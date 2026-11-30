@@ -19,7 +19,7 @@ win32flags! {
 #[win32_derive::dllexport]
 pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
     let state = kernel32::lock();
-    let heap = state.heaps.get(&hHeap).unwrap();
+    let heap = state.heap(hHeap);
     let addr = heap.alloc(&mut ctx.memory, dwBytes);
     drop(state);
     if addr != 0 && dwFlags.contains(HEAP_FLAGS::ZERO_MEMORY) {
@@ -61,7 +61,7 @@ pub fn HeapSize(
         log::warn!("HeapFree flags {dwFlags:x}");
     }
     let state = kernel32::lock();
-    let heap = state.heaps.get(&hHeap).unwrap();
+    let heap = state.heap(hHeap);
     heap.size(&mut ctx.memory, lpMem.addr)
 }
 
@@ -76,40 +76,43 @@ pub fn HeapFree(
         log::warn!("HeapFree flags {dwFlags:x}");
     }
     let state = kernel32::lock();
-    let heap = state.heaps.get(&hHeap).unwrap();
+    let heap = state.heap(hHeap);
     heap.free(&mut ctx.memory, lpMem.addr);
     true
 }
 
 #[win32_derive::dllexport]
 pub fn HeapReAlloc(
-    _ctx: &mut Context,
-    _hHeap: HANDLE,
-    dwFlags: u32, /* HEAP_FLAGS */
-    _lpMem: Ptr<()>,
-    _dwBytes: u32,
+    ctx: &mut Context,
+    hHeap: HANDLE,
+    dwFlags: HEAP_FLAGS,
+    lpMem: Ptr<()>,
+    dwBytes: u32,
 ) -> u32 {
-    if dwFlags != 0 {
-        log::warn!("HeapReAlloc flags: {:x}", dwFlags);
+    let state = kernel32::lock();
+    let heap = state.heap(hHeap);
+    let old_size = heap.size(&mut ctx.memory, lpMem.addr);
+    let new_addr = heap.alloc(&mut ctx.memory, dwBytes);
+    if new_addr == 0 {
+        return 0;
     }
-    stub!(0)
-    /*
-    let memory = sys.memory();
-    let heap = match memory.heaps.get(&hHeap) {
-        None => {
-            log::error!("HeapSize({hHeap:x}): no such heap");
-            return 0;
-        }
-        Some(heap) => heap,
-    };
-    let mem = memory.mem();
-    let old_size = heap.size(mem, lpMem);
-    let new_addr = heap.alloc(mem, dwBytes);
-    let copy_size = old_size.min(dwBytes);
-    mem.copy(lpMem, new_addr, copy_size);
-    heap.free(mem, lpMem);
+    let n = old_size.min(dwBytes) as usize;
+    ctx.memory.bytes.copy_within(lpMem.addr as usize..lpMem.addr as usize + n, new_addr as usize);
+    if dwFlags.contains(HEAP_FLAGS::ZERO_MEMORY) && dwBytes > old_size {
+        ctx.memory[new_addr + old_size..][..(dwBytes - old_size) as usize].fill(0);
+    }
+    heap.free(&mut ctx.memory, lpMem.addr);
     new_addr
-    */
+}
+
+impl kernel32::State {
+    /// The heap behind a heap handle: one from HeapCreate, or the process heap.
+    pub fn heap(&self, hHeap: HANDLE) -> &Heap {
+        if hHeap == self.process_heap.addr {
+            return &self.process_heap;
+        }
+        self.heaps.get(&hHeap).unwrap_or_else(|| panic!("unknown heap handle {hHeap:#x}"))
+    }
 }
 
 win32flags! {

@@ -4,6 +4,7 @@
 
 pub mod advapi32;
 pub mod bitmap_format;
+pub mod comctl32;
 pub mod ddraw;
 pub mod dinput;
 mod dllexport;

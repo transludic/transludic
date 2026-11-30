@@ -200,110 +200,119 @@ pub fn LCMapStringW(
     len as i32
 }
 
+/// Windows-1252's 0x80..0x9f (elsewhere it matches Latin-1); 0 = undefined.
+const CP1252_HIGH: [u16; 32] = [
+    0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0, 0x017d, 0, 0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc,
+    0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
+];
+
+const CP_UTF8: u32 = 65001;
+
+fn cp1252_to_unicode(b: u8) -> u16 {
+    match b {
+        0x80..=0x9f => match CP1252_HIGH[(b - 0x80) as usize] {
+            0 => b as u16,
+            u => u,
+        },
+        _ => b as u16,
+    }
+}
+
+fn unicode_to_cp1252(u: u16) -> Option<u8> {
+    match u {
+        0..=0x7f | 0xa0..=0xff => Some(u as u8),
+        _ => CP1252_HIGH.iter().position(|&c| c == u && c != 0).map(|i| 0x80 + i as u8),
+    }
+}
+
+/// Convert between the ANSI code page (Windows-1252, or UTF-8 when asked for) and UTF-16.
+/// Lengths of -1 mean "nul-terminated, including the nul"; a destination size of 0 asks for
+/// the size needed.
 #[win32_derive::dllexport]
 pub fn MultiByteToWideChar(
-    _ctx: &mut Context,
-    _CodePage: u32,
+    ctx: &mut Context,
+    CodePage: u32,
     _dwFlags: u32, /* MULTI_BYTE_TO_WIDE_CHAR_FLAGS */
-    _lpMultiByteStr: Ptr<u8>,
-    _cbMultiByte: i32,
-    _lpWideCharStr: Ptr<u16>,
-    _cchWideChar: i32,
+    lpMultiByteStr: Ptr<u8>,
+    cbMultiByte: i32,
+    lpWideCharStr: Ptr<u16>,
+    cchWideChar: i32,
 ) -> i32 {
-    0
-    /*
-    match CodePage {
-        Err(value) => unimplemented!("MultiByteToWideChar code page {value}"),
-        _ => {} // treat all others as ansi for now
-    }
-    // TODO: obey dwFlags
-    dwFlags.unwrap();
-
-    let src_addr = lpMultiByteStr;
-    let src_len = match cbMultiByte {
-        0 => return 0,                                     // TODO: invalid param
-        -1 => sys.mem().slicez(src_addr).len() as u32 + 1, // include nul
-        len => len as u32,
+    let src: Vec<u8> = match cbMultiByte {
+        0 => return 0,
+        n if n < 0 => {
+            let mut v = ctx.memory.read_cstr(lpMultiByteStr.addr).to_vec();
+            v.push(0);
+            v
+        }
+        n => ctx.memory[lpMultiByteStr.addr..][..n as usize].to_vec(),
     };
-
-    let dst = &mut lpWideCharStr;
-    if let Some(buf) = dst {
-        if buf.len() == 0 {
-            *dst = None;
-        }
+    let out: Vec<u16> = if CodePage == CP_UTF8 {
+        String::from_utf8_lossy(&src).encode_utf16().collect()
+    } else {
+        src.iter().map(|&b| cp1252_to_unicode(b)).collect()
+    };
+    if cchWideChar == 0 {
+        return out.len() as i32;
     }
-
-    // TODO: reuse the conversion in winapi/string.rs.
-    match dst {
-        None => src_len,
-        Some(dst) => {
-            let src = sys.mem().sub32(src_addr, src_len);
-            let mut len = 0;
-            for &c in src {
-                if c > 0x7f {
-                    unimplemented!("unicode");
-                }
-                dst.put_pod(len, c as u16);
-                len += 1;
-            }
-            len
-        }
+    if (cchWideChar as usize) < out.len() {
+        super::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
     }
-    */
+    for (i, u) in out.iter().enumerate() {
+        ctx.memory.write::<u16>(lpWideCharStr.addr + 2 * i as u32, *u);
+    }
+    out.len() as i32
 }
-
 #[win32_derive::dllexport]
 pub fn WideCharToMultiByte(
-    _ctx: &mut Context,
-    _CodePage: u32,
+    ctx: &mut Context,
+    CodePage: u32,
     _dwFlags: u32,
-    _lpWideCharStr: Ptr<u16>,
-    _cchWideChar: i32,
-    _lpMultiByteStr: Ptr<u8>,
-    _cbMultiByte: i32,
-    _lpDefaultChar: Ptr<u8>,
-    _lpUsedDefaultChar: Ptr<bool>,
+    lpWideCharStr: Ptr<u16>,
+    cchWideChar: i32,
+    lpMultiByteStr: Ptr<u8>,
+    cbMultiByte: i32,
+    lpDefaultChar: Ptr<u8>,
+    lpUsedDefaultChar: Ptr<bool>,
 ) -> i32 {
-    0
-    /*
-    match CodePage {
-        Err(value) => unimplemented!("WideCharToMultiByte code page {value}"),
-        _ => {} // treat all others as ansi for now
-    }
-    dwFlags.unwrap();
-
-    let src = {
-        let len = match cchWideChar {
-            0 => todo!(),
-            -1 => strlen16(sys.mem().slice(lpWideCharStr..)) + 1, // include nul
-            len => len as usize,
-        };
-        sys.mem().sub32(lpWideCharStr, len as u32 * 2)
+    let src: Vec<u16> = match cchWideChar {
+        0 => return 0,
+        n if n < 0 => {
+            let mut v = ctx.memory.read_wstr(lpWideCharStr.addr).into_vec();
+            v.push(0);
+            v
+        }
+        n => (0..n as u32).map(|i| ctx.memory.read::<u16>(lpWideCharStr.addr + 2 * i)).collect(),
     };
-
-    let dst = if cbMultiByte > 0 {
-        sys.mem().sub32_mut(lpMultiByteStr, cbMultiByte as u32)
+    let default = if lpDefaultChar.addr != 0 { ctx.memory.read::<u8>(lpDefaultChar.addr) } else { b'?' };
+    let mut used_default = false;
+    let out: Vec<u8> = if CodePage == CP_UTF8 {
+        String::from_utf16_lossy(&src).into_bytes()
     } else {
-        &mut []
+        src.iter()
+            .map(|&u| {
+                unicode_to_cp1252(u).unwrap_or_else(|| {
+                    used_default = true;
+                    default
+                })
+            })
+            .collect()
     };
-
-    for (i, c) in src.into_iter_pod::<u16>().enumerate() {
-        if c > 0x7f {
-            unimplemented!("unicode");
-        }
-        if i < dst.len() {
-            dst[i] = c as u8;
-        }
+    if lpUsedDefaultChar.addr != 0 {
+        ctx.memory.write::<u32>(lpUsedDefaultChar.addr, used_default as u32);
     }
-
-    if let Some(used) = lpUsedDefaultChar {
-        *used = 0;
+    if cbMultiByte == 0 {
+        return out.len() as i32;
     }
-
-    src.len() as u32 / 2
-    */
+    if (cbMultiByte as usize) < out.len() {
+        super::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    ctx.memory[lpMultiByteStr.addr..][..out.len()].copy_from_slice(&out);
+    out.len() as i32
 }
-
 #[win32_derive::dllexport]
 pub fn GetOEMCP(_ctx: &mut Context) -> u32 {
     todo!()
