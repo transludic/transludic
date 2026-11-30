@@ -1,3 +1,6 @@
 /target
 /scratch
 /deploy
+
+# Translations of game binaries: private, never commit
+out/dx/
