@@ -111,7 +111,8 @@ pub fn run(
     runtime::set_tsc_source(|| host::host().time_ns());
     crate::trace::init(&host::trace_spec());
 
-    let memory_size = 512 << 20;
+    // Deus Ex's maps take a few hundred MB of heap.
+    let memory_size = 1 << 30;
     let mut memory = Memory::leak_new(memory_size);
     kernel32::init_state(exe.base, exe.resources.clone());
 

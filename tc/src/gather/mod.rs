@@ -243,9 +243,13 @@ impl<'a> Traverse<'a> {
                 break;
             };
             // Never split an existing block based on a mere scan hit; direct
-            // control flow that reaches the address will do that instead.
-            if self.find_containing_block(addr).is_some() {
-                continue;
+            // control flow that reaches the address will do that instead. The exception is
+            // a hit right after alignment padding: a function placed after one that ends in
+            // a no-return call, which the padding block runs into.
+            if let Some(baddr) = self.find_containing_block(addr) {
+                if !self.follows_padding(baddr, addr) {
+                    continue;
+                }
             }
             if !self.looks_like_code(addr) {
                 continue;
@@ -277,6 +281,15 @@ impl<'a> Traverse<'a> {
                 self.queue.invalid.insert(addr);
             }
         }
+    }
+
+    /// Whether the instruction ending at `addr` in block `baddr` is padding (nop, int3).
+    fn follows_padding(&self, baddr: u32, addr: u32) -> bool {
+        let BlockType::Instrs(instrs) = &self.blocks[&baddr].ty else { return false };
+        instrs.iter().any(|i| {
+            i.next_ip().to_addr() == addr
+                && matches!(i.iced.mnemonic(), iced_x86::Mnemonic::Nop | iced_x86::Mnemonic::Int3)
+        })
     }
 
     /// If addr falls in the middle of an existing block, return that block's address.

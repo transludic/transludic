@@ -228,6 +228,9 @@ impl MessageQueue {
 
     /// Read one pending host message, if any available.
     fn poll_host(&mut self) {
+        for message in super::script::due_events() {
+            self.enqueue_message(message);
+        }
         let Some(message) = host::host().poll() else {
             return;
         };
@@ -237,6 +240,9 @@ impl MessageQueue {
     /// Read every pending host message. DirectInput calls this to refresh
     /// input state without going through the window message queue.
     pub fn poll_host_all(&mut self) {
+        for message in super::script::due_events() {
+            self.enqueue_message(message);
+        }
         while let Some(message) = host::host().poll() {
             self.enqueue_message(message);
         }
@@ -354,37 +360,36 @@ pub fn PeekMessageA(
     ctx: &mut Context,
     lpMsg: Ptr<MSG>,
     hWnd: HWND,
-    _wMsgFilterMin: u32,
-    _wMsgFilterMax: u32,
+    wMsgFilterMin: u32,
+    wMsgFilterMax: u32,
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
-    let remove = match wRemoveMsg {
-        0 => false,   // PM_NOREMOVE
-        1 => true,    // PM_REMOVE
-        _ => todo!(), // e.g. PM_NOYIELD
-    };
+    let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
     // Games poll for messages every frame; keep the audio mixer fed from here
     // too, in case the app renders without flipping.
     crate::dsound::pump(ctx);
 
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
-    let Some(msg) = queue.peek() else {
-        return false;
+    // Filters: a message range (0, 0 = all) and a window (null = any, -1 = thread messages).
+    // Games use them, e.g. UE1 collects WM_MOUSEMOVE separately before reading keys.
+    let unfiltered = wMsgFilterMin == 0 && wMsgFilterMax == 0;
+    let in_range = |m: u32| unfiltered || (wMsgFilterMin..=wMsgFilterMax).contains(&m);
+    let for_hwnd = |h: HWND| hWnd.is_null() || h == hWnd || (hWnd.is_invalid() && h.is_null());
+    let found = queue.messages.iter().position(|m| in_range(m.message) && for_hwnd(m.hwnd));
+    let msg = match found {
+        Some(i) if remove => queue.messages.remove(i).unwrap(),
+        Some(i) => queue.messages[i],
+        // Quit and paint messages live outside the queue.
+        None if unfiltered && hWnd.is_null() => {
+            let Some(msg) = (if remove { queue.pop() } else { queue.peek() }) else {
+                return false;
+            };
+            msg
+        }
+        None => return false,
     };
-
-    if hWnd.is_null() {
-    } else if hWnd.is_invalid() {
-        // TODO: only null hwnd messages
-        assert!(msg.hwnd.is_null());
-    } else {
-        // TODO: only matching messages
-        assert_eq!(msg.hwnd, hWnd);
-    }
     lpMsg.write(&mut ctx.memory, msg).unwrap();
-    if remove {
-        queue.pop();
-    }
     true
 }
 

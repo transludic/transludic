@@ -5,6 +5,7 @@ mod message;
 mod misc;
 mod rect;
 mod resource;
+mod script;
 mod window;
 mod wnd;
 
