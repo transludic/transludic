@@ -55,6 +55,7 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
         bit_count: 1,
         palette: Box::new([COLORREF::default()]),
         pixels: 0,
+        bgrx: false,
     };
     let new_hdc = gdi32::lock().new_memory_dc(bitmap);
     if hdc.is_null() {

@@ -1,4 +1,5 @@
 mod dialog;
+mod display;
 mod extra;
 mod input;
 mod message;
@@ -15,6 +16,7 @@ use std::{
 };
 
 pub use dialog::*;
+pub use display::*;
 pub use extra::*;
 pub use input::*;
 pub use message::*;

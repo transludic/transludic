@@ -398,6 +398,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dxp_opengldrv"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
 name = "dxp_prog"
 version = "0.1.0"
 dependencies = [
@@ -411,6 +418,7 @@ dependencies = [
  "dxp_fire",
  "dxp_ipdrv",
  "dxp_msvcrt",
+ "dxp_opengldrv",
  "dxp_render",
  "dxp_softdrv",
  "dxp_window",

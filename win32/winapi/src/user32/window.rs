@@ -606,5 +606,10 @@ pub fn MapWindowPoints(
 
 #[win32_derive::dllexport]
 pub fn ValidateRect(_ctx: &mut Context, _hWnd: HWND, _lpRect: Ptr<RECT>) -> bool {
-    stub!(true)
+    // Painted (UE1's WM_PAINT handler validates instead of BeginPaint/EndPaint): stop
+    // sending WM_PAINT. Without this the viewport redraws forever inside one tick.
+    if let Some(window) = state().window.borrow().as_ref() {
+        window.borrow_mut().dirty = false;
+    }
+    true
 }

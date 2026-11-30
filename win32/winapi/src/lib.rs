@@ -17,6 +17,7 @@ mod locked_state;
 pub mod msacm32;
 pub mod msvcrt;
 pub mod ole32;
+pub mod opengl32;
 mod point;
 pub mod program;
 mod ptr;
@@ -37,6 +38,13 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     (
         "user32",
         &["MessageBoxA", "GetActiveWindow", "GetLastActivePopup"],
+    ),
+    // OpenGL drivers load OpenGL and its GDI helpers by name (program layouts opt in with
+    // "dynamic opengl32").
+    ("opengl32", opengl32::EXPORTS),
+    (
+        "gdi32",
+        &["ChoosePixelFormat", "DescribePixelFormat", "GetPixelFormat", "SetPixelFormat", "SwapBuffers"],
     ),
 ];
 

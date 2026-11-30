@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "out/dx/p/opengldrv",
   "out/dx/p/ipdrv",
   "out/dx/p/prog",
   "out/dx/p/deusextext",
@@ -138,3 +139,7 @@ debug = "line-tables-only"
 
 [profile.release.package.toy_toydll]
 debug = "line-tables-only"
+
+[profile.release.package.dxp_opengldrv]
+debug = "line-tables-only"
+

@@ -87,6 +87,9 @@ pub struct Bitmap {
     pub bit_count: u8,
     pub palette: Box<[COLORREF]>,
     pub pixels: u32,
+    /// 32-bit pixels in Windows' B,G,R,X order (bitmaps the app describes), rather than the
+    /// RGBA that our own surfaces use.
+    pub bgrx: bool,
 }
 
 impl std::fmt::Debug for Bitmap {
@@ -114,6 +117,7 @@ impl Bitmap {
             bit_count: 32,
             palette: Box::new([]),
             pixels,
+            bgrx: false,
         }
     }
 
@@ -178,6 +182,7 @@ impl Bitmap {
             bit_count: header.bcBitCount as u8,
             palette,
             pixels: 0,
+            bgrx: true,
         };
         (bitmap, pixels)
     }
@@ -214,6 +219,7 @@ impl Bitmap {
             bit_count: header.biBitCount as u8,
             palette,
             pixels: 0,
+            bgrx: true,
         };
         (bitmap, pixels)
     }
@@ -222,7 +228,14 @@ impl Bitmap {
         match self.bit_count {
             32 => {
                 let len = ((x2 - x1) * 4) as usize;
-                dst[..len].copy_from_slice(&pixels[(y * self.stride() + x1 * 4) as usize..][..len]);
+                let src = &pixels[(y * self.stride() + x1 * 4) as usize..][..len];
+                if self.bgrx {
+                    for (d, s) in dst[..len].chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                        d.copy_from_slice(&[s[2], s[1], s[0], 0xff]);
+                    }
+                } else {
+                    dst[..len].copy_from_slice(src);
+                }
             }
             8 => {
                 let src = &pixels[(y * self.stride()) as usize..];

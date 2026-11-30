@@ -26,13 +26,23 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     //   let foo = read(esp + 0);
     //   let bar = read(esp + 4);
     //   ...
+    // Each argument takes 4 bytes of stack, except f64 (e.g. glOrtho's), which takes 8.
+    let mut stack_bytes = 0u32;
     let fetch_args = {
         let mut v = vec![];
-        for (i, (arg, ty)) in args.iter().enumerate() {
-            let offset = i as u32 * 4;
-            v.push(quote! {
-                let #arg = <#ty>::from_abi(ctx.memory.read::<u32>(ctx.cpu.regs.esp + #offset));
-            });
+        for (arg, ty) in args.iter() {
+            let offset = stack_bytes;
+            if matches!(ty, Type::Path(p) if p.path.is_ident("f64")) {
+                v.push(quote! {
+                    let #arg = f64::from_bits(ctx.memory.read::<u64>(ctx.cpu.regs.esp + #offset));
+                });
+                stack_bytes += 8;
+            } else {
+                v.push(quote! {
+                    let #arg = <#ty>::from_abi(ctx.memory.read::<u32>(ctx.cpu.regs.esp + #offset));
+                });
+                stack_bytes += 4;
+            }
         }
         quote!(#(#v)*)
     };
@@ -54,7 +64,6 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     let trace_cache = format_ident!("{}_trace", name);
 
     let wrapper_name = format_ident!("{}_stdcall", name);
-    let stack_popped = args.len() as u32;
     let mut call_args = args.iter().map(|(arg, _)| arg);
     call_args.next(); // skip return_addr
 
@@ -71,7 +80,7 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             }
             let ret: ABIReturn = #name(ctx, #(#call_args),*).into();
             ctx.cpu.regs.eax = ret.to_abi_return();
-            ctx.cpu.regs.esp += #stack_popped * 4;
+            ctx.cpu.regs.esp += #stack_bytes;
             ctx.indirect32(return_addr)
         }
     }

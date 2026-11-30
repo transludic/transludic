@@ -80,10 +80,17 @@ impl Layout {
         let text = std::fs::read_to_string(path)?;
         let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
         let mut modules = Vec::new();
+        let mut dynamic = Vec::new();
         let mut next_dll = DLL_BASE;
         for line in text.lines() {
             let line = line.split('#').next().unwrap().trim();
             if line.is_empty() {
+                continue;
+            }
+            // "dynamic <dll>": the program loads <dll> by name (LoadLibrary), so include
+            // winapi's dynamic exports for it even though nothing imports it.
+            if let Some(dll) = line.strip_prefix("dynamic ") {
+                dynamic.push(stem(dll.trim()));
                 continue;
             }
             let (file, win_path) = line
@@ -164,7 +171,7 @@ impl Layout {
             }
         }
         for (dll, funcs) in winapi::DYNAMIC_EXPORTS {
-            if names.iter().any(|(d, _)| d == dll) {
+            if names.iter().any(|(d, _)| d == dll) || dynamic.iter().any(|d| d == dll) {
                 for f in funcs.iter() {
                     names.insert((dll.to_string(), f.to_string()));
                 }

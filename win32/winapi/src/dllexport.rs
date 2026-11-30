@@ -53,6 +53,12 @@ impl FromABIParam for bool {
     }
 }
 
+impl FromABIParam for f32 {
+    fn from_abi(val: u32) -> Self {
+        f32::from_bits(val)
+    }
+}
+
 impl FromABIParam for u32 {
     fn from_abi(val: u32) -> Self {
         val
