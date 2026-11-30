@@ -187,7 +187,9 @@ impl<'a> CodeGen<'a> {
                 self.line(self.fpu_set_op(instr, 1, "t".into()));
             }
 
-            Fcom | Fcomp => {
+            // FUCOM* only differ from FCOM* in raising invalid-operation on QNaN operands,
+            // and FPU exceptions are not modelled.
+            Fcom | Fcomp | Fucom | Fucomp => {
                 let (arg0, arg1) = match instr.op_count() {
                     1 => (self.fpu_get_reg(0), self.fpu_get_op(instr, 0)),
                     2 => (self.fpu_get_op(instr, 0), self.fpu_get_op(instr, 1)),
@@ -197,9 +199,19 @@ impl<'a> CodeGen<'a> {
                     "ctx.cpu.fpu.cmp = {}.partial_cmp(&({}));",
                     arg0, arg1
                 ));
-                if instr.mnemonic() == Fcomp {
+                if matches!(instr.mnemonic(), Fcomp | Fucomp) {
                     self.line("ctx.cpu.fpu.pop();");
                 }
+            }
+
+            Fcompp | Fucompp => {
+                self.line(format!(
+                    "ctx.cpu.fpu.cmp = {}.partial_cmp(&({}));",
+                    self.fpu_get_reg(0),
+                    self.fpu_get_reg(1)
+                ));
+                self.line("ctx.cpu.fpu.pop();");
+                self.line("ctx.cpu.fpu.pop();");
             }
 
             Fnstsw => {

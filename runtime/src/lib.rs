@@ -10,7 +10,7 @@ mod registers;
 mod segofs;
 
 pub use exe::EXEData;
-pub use flags::Flags;
+pub use flags::{FlagSet, Flags, LFlags};
 pub use machine::{BlockCache, CPU, Context};
 pub use mapping::{Mapping, Mappings, round_to_page};
 pub use memory::Memory;
@@ -20,8 +20,16 @@ pub use segofs::{SegOfs, segofs};
 
 pub type ContFn = fn(&mut Context) -> Cont;
 
+/// A function translated as a whole (tc --functions): runs the guest from `pc`, which must be
+/// one of its blocks, until the guest executes `ret`, and returns the address that `ret`
+/// popped, i.e. where execution continues. A caller that expected a different address
+/// (exceptions, longjmp, stack switching) propagates it upward unchanged.
+pub type FuncFn = fn(&mut Context, u32) -> u32;
+
+/// A continuation for the trampoline loop. The second field is the guest address it stands
+/// for when the ContFn is the shared function-mode entry (`Context::enter_func`), 0 otherwise.
 #[derive(Clone, Copy)]
-pub struct Cont(pub ContFn);
+pub struct Cont(pub ContFn, pub u32);
 
 /// When making a call from host to to x86 code, we need a valid return address
 /// that is associated with a real function so that the final 'ret' from the
@@ -75,8 +83,17 @@ impl Context {
         while self.cpu.regs.esp != target_esp {
             self.recent[i] = f.0;
             i = (i + 1) % self.recent.len();
+            self.cont_pc = f.1;
             f = f.0(self);
         }
+    }
+
+    /// The ContFn for every function-mode Cont: run the translated function containing
+    /// `cont_pc` until it returns, then continue at the address it returned to.
+    pub fn enter_func(&mut self) -> Cont {
+        let pc = self.cont_pc;
+        let ret = self.dispatch(pc);
+        self.indirect32(ret)
     }
 
     pub fn return_from_x86(&mut self) -> Cont {

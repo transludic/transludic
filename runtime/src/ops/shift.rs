@@ -1,7 +1,7 @@
 use super::int::Int;
-use crate::Flags;
+use crate::{FlagSet, Flags};
 
-pub fn shl<I: Int + num_traits::WrappingShl>(x: I, y: u8, flags: &mut Flags) -> I {
+pub fn shl<I: Int + num_traits::WrappingShl>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     let bits = I::bits() as u8;
     assert!(I::bits() < 64);
     let y = y % 32;
@@ -33,7 +33,7 @@ pub fn shl<I: Int + num_traits::WrappingShl>(x: I, y: u8, flags: &mut Flags) -> 
     val
 }
 
-pub fn shld(x: u32, y: u32, count: u8, flags: &mut Flags) -> u32 {
+pub fn shld(x: u32, y: u32, count: u8, flags: &mut impl FlagSet) -> u32 {
     let count = count % 32;
     if count == 0 {
         return x;
@@ -51,7 +51,7 @@ pub fn shld(x: u32, y: u32, count: u8, flags: &mut Flags) -> u32 {
     result
 }
 
-pub fn shrd(x: u32, y: u32, count: u8, flags: &mut Flags) -> u32 {
+pub fn shrd(x: u32, y: u32, count: u8, flags: &mut impl FlagSet) -> u32 {
     let count = count % 32;
     if count == 0 {
         return x;
@@ -68,7 +68,7 @@ pub fn shrd(x: u32, y: u32, count: u8, flags: &mut Flags) -> u32 {
     result
 }
 
-pub fn shr<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
+pub fn shr<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     assert!(I::bits() < 64);
     let y = y % 32;
     if y == 0 {
@@ -86,7 +86,7 @@ pub fn shr<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
     val
 }
 
-pub fn sar<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
+pub fn sar<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     assert!(I::bits() < 64);
     let y = y % 32;
     if y == 0 {
@@ -105,7 +105,7 @@ pub fn sar<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
     result
 }
 
-pub fn rol<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
+pub fn rol<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     let y = y % 32;
     if y == 0 {
         return x;
@@ -118,7 +118,7 @@ pub fn rol<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
     result
 }
 
-pub fn ror<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
+pub fn ror<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     let y = y % 32;
     if y == 0 {
         return x;
@@ -133,7 +133,7 @@ pub fn ror<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
     result
 }
 
-pub fn rcl<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
+pub fn rcl<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     assert!(I::bits() < 64);
     let y = y % 32;
     let count = y as usize % (I::bits() + 1);
@@ -156,7 +156,7 @@ pub fn rcl<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
     result
 }
 
-pub fn rcr<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
+pub fn rcr<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     assert!(I::bits() < 64);
     let y = y % 32;
     let count = y as usize % (I::bits() + 1);

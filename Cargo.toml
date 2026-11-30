@@ -6,6 +6,8 @@ members = [
   "host",
   "logger",
   "out/basicdd",
+  "out/bench",
+  "out/benchfn",
   "out/chillin",
   "out/chillin-unpack",
   "out/dos/magixfly",

@@ -78,8 +78,12 @@ pub fn load(exe: &EXEData) -> Context {
         thread_id: 1,
         memory,
         blocks: exe.blocks,
+        funcs: exe.funcs,
         cache: Default::default(),
+        func_cache: Context::new_func_cache(),
         recent: [Context::return_from_x86; 4],
+        cont_pc: 0,
+        redirect: 0,
     };
     ctx.cpu.regs = regs;
     lock.init_process(&mut ctx);

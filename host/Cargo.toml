@@ -9,7 +9,7 @@ log = { workspace = true }
 logger = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-sdl3-sys = { version = "0.6.5", features = ["debug-impls"] }
+sdl3-sys = { version = "0.6.5", features = ["debug-impls", "build-from-source"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 console_error_panic_hook = { workspace = true }

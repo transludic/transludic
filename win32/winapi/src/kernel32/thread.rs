@@ -70,8 +70,12 @@ impl kernel32::State {
             // See docstring on Memory about the unsafety of sharing memory in this way.
             memory: ctx.memory.unsafe_clone(),
             blocks: ctx.blocks,
-            cache: Default::default(),
+            funcs: ctx.funcs,
+        cache: Default::default(),
+        func_cache: Context::new_func_cache(),
             recent: [Context::return_from_x86; 4],
+        cont_pc: 0,
+        redirect: 0,
         };
         self.next_thread_id += 1;
         self.init_thread(&mut new_ctx, teb(ctx).Peb);

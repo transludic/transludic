@@ -138,8 +138,12 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
         thread_id: 1,
         memory,
         blocks: exe.blocks,
+        funcs: exe.funcs,
         cache: Default::default(),
+        func_cache: Context::new_func_cache(),
         recent: [Context::return_from_x86; 4],
+        cont_pc: 0,
+        redirect: 0,
     };
     ctx.cpu.regs = regs;
     ctx.cpu.real_mode = true;
@@ -395,5 +399,5 @@ pub fn exit(_ctx: &mut Context) -> runtime::Cont {
     state()
         .exited
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    runtime::Cont(Context::return_from_x86)
+    runtime::Cont(Context::return_from_x86, 0)
 }

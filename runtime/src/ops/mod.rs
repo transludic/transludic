@@ -8,6 +8,7 @@ mod shift;
 mod string;
 
 pub use flags::*;
+pub use misc::{pop32, push32};
 pub use math::*;
 pub use mmx::*;
 pub use shift::*;

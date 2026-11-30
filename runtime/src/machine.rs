@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use crate::{Cont, ContFn, Flags, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
+use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
 #[derive(Default)]
 pub struct CPU {
@@ -29,7 +29,7 @@ impl CPU {
 /// had cache hits on 99.7% of lookups.
 pub struct BlockCache {
     /// Simple hash table based on low bits of address.
-    slots: [Option<(u32, ContFn)>; BlockCache::SIZE],
+    slots: [Option<(u32, Cont)>; BlockCache::SIZE],
 }
 
 impl BlockCache {
@@ -39,15 +39,15 @@ impl BlockCache {
         addr as usize & (Self::SIZE - 1)
     }
 
-    fn get(&self, addr: u32) -> Option<ContFn> {
+    fn get(&self, addr: u32) -> Option<Cont> {
         match self.slots[Self::slot(addr)] {
-            Some((cached, func)) if cached == addr => Some(func),
+            Some((cached, cont)) if cached == addr => Some(cont),
             _ => None,
         }
     }
 
-    fn insert(&mut self, addr: u32, func: ContFn) {
-        self.slots[Self::slot(addr)] = Some((addr, func));
+    fn insert(&mut self, addr: u32, cont: Cont) {
+        self.slots[Self::slot(addr)] = Some((addr, cont));
     }
 }
 
@@ -66,8 +66,17 @@ pub struct Context {
     // TODO: we currently use a single leaked static memory to allow it to be shared between threads.
     pub memory: Memory<'static>,
     pub blocks: &'static [(u32, ContFn)],
+    /// Function mode: block address -> containing translated function (see EXEData::funcs).
+    pub funcs: &'static [(u32, FuncFn)],
     pub cache: RefCell<BlockCache>,
+    /// Small direct-mapped cache for `dispatch`.
+    pub func_cache: [(u32, Option<FuncFn>); 256],
     pub recent: [ContFn; 4],
+    /// The pc of the Cont the trampoline is about to run (see `Cont`).
+    pub cont_pc: u32,
+    /// Set by a builtin that transfers control somewhere other than its return address
+    /// (exception dispatch, longjmp); translated code checks it after every builtin call.
+    pub redirect: u32,
 }
 
 impl Context {
@@ -88,11 +97,15 @@ impl Context {
             panic!("jmp to null ptr");
         }
         let mut cache = self.cache.borrow_mut();
-        if let Some(func) = cache.get(addr) {
-            return Cont(func);
+        if let Some(cont) = cache.get(addr) {
+            return cont;
         }
         // TODO: this would be faster as a perfect hash if we really cared.
-        let Ok(index) = self.blocks.binary_search_by_key(&addr, |(addr, _)| *addr) else {
+        let cont = if let Ok(index) = self.blocks.binary_search_by_key(&addr, |(addr, _)| *addr) {
+            Cont(self.blocks[index].1, 0)
+        } else if self.funcs.binary_search_by_key(&addr, |(addr, _)| *addr).is_ok() {
+            Cont(Context::enter_func, addr)
+        } else {
             self.dump();
             crate::log_missing_addr(addr);
             panic!(
@@ -101,9 +114,53 @@ impl Context {
                 addr_str()
             );
         };
-        let func = self.blocks[index].1;
-        cache.insert(addr, func);
-        Cont(func)
+        cache.insert(addr, cont);
+        cont
+    }
+
+    /// Function mode: find the translated function containing block `addr`.
+    #[inline]
+    pub fn lookup_func(&mut self, addr: u32) -> Option<FuncFn> {
+        let slot = (addr as usize ^ (addr as usize >> 8)) & 0xff;
+        if self.func_cache[slot].0 == addr {
+            if let Some(f) = self.func_cache[slot].1 {
+                return Some(f);
+            }
+        }
+        let index = self.funcs.binary_search_by_key(&addr, |(addr, _)| *addr).ok()?;
+        let f = self.funcs[index].1;
+        self.func_cache[slot] = (addr, Some(f));
+        Some(f)
+    }
+
+    /// Function mode: transfer control to `pc` as `jmp` would, with the return address the
+    /// guest expects already on the stack. Returns where execution continues once that code
+    /// returns. Also used for indirect calls, after pushing the return address.
+    pub fn dispatch(&mut self, pc: u32) -> u32 {
+        if let Some(f) = self.lookup_func(pc) {
+            return f(self, pc);
+        }
+        if let Ok(index) = self.blocks.binary_search_by_key(&pc, |(addr, _)| *addr) {
+            // A builtin (stdcall ContFn). It pops a return address and its arguments; run it
+            // against a marker return address and hand back the real one.
+            let ret = self.pop32();
+            self.call_builtin(pc, self.blocks[index].1);
+            if self.redirect != 0 {
+                return std::mem::take(&mut self.redirect);
+            }
+            return ret;
+        }
+        self.dump();
+        crate::log_missing_addr(pc);
+        panic!(
+            "jmp to unknown addr {pc:x}; \
+            re-run tc with --entry-points-file (see THESEUS_MISSING_ADDRS)"
+        );
+    }
+
+    /// Fresh per-thread state for the function-mode fields.
+    pub fn new_func_cache() -> [(u32, Option<FuncFn>); 256] {
+        [(0, None); 256]
     }
 
     pub fn proc_addr(&mut self, func: ContFn) -> u32 {

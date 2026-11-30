@@ -28,7 +28,7 @@ fi
 
 
 desired="$1"
-for package in winapi-exe mine basicdd; do
+for package in winapi-exe mine basicdd bench benchfn; do
     file=$(sed -e 's/-exe//' -e 's/-/_/' <<< "$package")
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
         continue
@@ -39,7 +39,7 @@ for package in winapi-exe mine basicdd; do
 
     if [[ $build_mode == "--release" ]]; then
         path=web/exe/${file}/${file}_bg.wasm
-        wasm-opt -Oz -o "$path" "$path"
+        if command -v wasm-opt >/dev/null; then wasm-opt -Oz -o "$path" "$path"; fi
     fi
 done
 
@@ -56,6 +56,6 @@ for package in sbaitso-sbtalker; do
 
     if [[ $build_mode == "--release" ]]; then
         path=web/exe/${file}/${file}_bg.wasm
-        wasm-opt -Oz -o "$path" "$path"
+        if command -v wasm-opt >/dev/null; then wasm-opt -Oz -o "$path" "$path"; fi
     fi
 done

@@ -38,3 +38,17 @@ pub fn FileTimeToSystemTime(
     ctx.memory[lpSystemTime.addr..][..16].fill(0);
     true
 }
+
+/// Millisecond-resolution performance counter backed by the host clock.
+#[win32_derive::dllexport]
+pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr<u64>) -> bool {
+    let now = host::host().time() as u64;
+    lpPerformanceCount.write(&mut ctx.memory, now).unwrap();
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn QueryPerformanceFrequency(ctx: &mut Context, lpFrequency: crate::Ptr<u64>) -> bool {
+    lpFrequency.write(&mut ctx.memory, 1000).unwrap();
+    true
+}

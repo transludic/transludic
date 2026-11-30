@@ -174,6 +174,8 @@ const PROGRAMS = new Map([
   ["mine", {}],
   ["basicdd", {}],
   ["winapi", {}],
+  ["bench", {}],
+  ["benchfn", {}],
 ]);
 
 async function main() {

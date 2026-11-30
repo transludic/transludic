@@ -87,6 +87,9 @@ struct Args {
     /// emit output that traces each basic block as it's executed
     #[argh(switch)]
     trace: bool,
+    /// translate whole functions (registers in locals, native calls) instead of single blocks
+    #[argh(switch)]
+    functions: bool,
 }
 
 fn run() -> anyhow::Result<()> {
@@ -191,7 +194,7 @@ fn run() -> anyhow::Result<()> {
         entry_points,
     });
 
-    state.generate(args.trace, &args.out)
+    state.generate(args.trace, args.functions, &args.out)
 }
 
 fn main() {

@@ -176,6 +176,14 @@ pub fn pmullw(x: u64, y: u64) -> u64 {
     .pack()
 }
 
+/// Signed 16x16 multiply, keeping the high 16 bits of each 32-bit product.
+pub fn pmulhw(x: u64, y: u64) -> u64 {
+    let x: [u16; 4] = x.unpack();
+    let y: [u16; 4] = y.unpack();
+    let hi = |a: u16, b: u16| (((a as i16 as i32) * (b as i16 as i32)) >> 16) as u16;
+    [hi(x[0], y[0]), hi(x[1], y[1]), hi(x[2], y[2]), hi(x[3], y[3])].pack()
+}
+
 pub fn psrlw(x: u64, y: u64) -> u64 {
     if y > 15 {
         return 0;

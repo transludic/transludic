@@ -1,5 +1,5 @@
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Regs {
     pub eax: u32,
     pub ecx: u32,
@@ -220,5 +220,60 @@ impl Regs {
             "cs={:04x} ds={:04x} es={:04x} fs={:04x} gs={:04x} ss={:04x}",
             self.cs, self.ds, self.es, self.fs, self.gs, self.ss
         );
+    }
+}
+
+/// Moving the general registers between function-mode locals and the CPU state.
+///
+/// These use one 4-byte access per register on both sides. A plain struct copy lets LLVM use
+/// 16-byte vector loads to read back registers the callee just stored one at a time, which
+/// defeats store-to-load forwarding and stalls on every call return. Volatile keeps the
+/// accesses as written.
+impl Regs {
+    /// Function entry: a local copy of the whole register file.
+    #[inline(always)]
+    pub fn entry(src: &Regs) -> Regs {
+        let mut r = Regs::default();
+        r.reload(src);
+        unsafe {
+            r.cs = std::ptr::read_volatile(&src.cs);
+            r.ds = std::ptr::read_volatile(&src.ds);
+            r.es = std::ptr::read_volatile(&src.es);
+            r.fs = std::ptr::read_volatile(&src.fs);
+            r.gs = std::ptr::read_volatile(&src.gs);
+            r.ss = std::ptr::read_volatile(&src.ss);
+            r.fs_base = std::ptr::read_volatile(&src.fs_base);
+        }
+        r
+    }
+
+    /// Write the general registers back to the CPU state (before a call or exit).
+    #[inline(always)]
+    pub fn spill(&self, dst: &mut Regs) {
+        unsafe {
+            std::ptr::write_volatile(&mut dst.eax, self.eax);
+            std::ptr::write_volatile(&mut dst.ecx, self.ecx);
+            std::ptr::write_volatile(&mut dst.edx, self.edx);
+            std::ptr::write_volatile(&mut dst.ebx, self.ebx);
+            std::ptr::write_volatile(&mut dst.esi, self.esi);
+            std::ptr::write_volatile(&mut dst.edi, self.edi);
+            std::ptr::write_volatile(&mut dst.esp, self.esp);
+            std::ptr::write_volatile(&mut dst.ebp, self.ebp);
+        }
+    }
+
+    /// Read the general registers back from the CPU state (after a call).
+    #[inline(always)]
+    pub fn reload(&mut self, src: &Regs) {
+        unsafe {
+            self.eax = std::ptr::read_volatile(&src.eax);
+            self.ecx = std::ptr::read_volatile(&src.ecx);
+            self.edx = std::ptr::read_volatile(&src.edx);
+            self.ebx = std::ptr::read_volatile(&src.ebx);
+            self.esi = std::ptr::read_volatile(&src.esi);
+            self.edi = std::ptr::read_volatile(&src.edi);
+            self.esp = std::ptr::read_volatile(&src.esp);
+            self.ebp = std::ptr::read_volatile(&src.ebp);
+        }
     }
 }
