@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+  "out/toy/prog",
+  "out/toy/toydll",
+  "out/toy/toyexe",
   "dos",
   "exe",
   "host",
@@ -11,6 +14,14 @@ members = [
   "out/pathsf",
   "out/pathsb",
   "out/benchfn",
+  "out/dx/deusextext",
+  "out/dx/consys",
+  "out/dx/fire",
+  "out/dx/extension",
+  "out/dx/deusex",
+  "out/dx/windrv",
+  "out/dx/window",
+  "out/dx/msvcrt",
   "out/dx/engine",
   "out/dx/core",
   "out/dx/render",

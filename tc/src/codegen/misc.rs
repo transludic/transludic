@@ -23,7 +23,20 @@ impl<'a> CodeGen<'a> {
             }
             Pushad => self.line("ctx.pushad();"),
             Popad => self.line("ctx.popad();"),
-            Mov => self.line(self.set_op(instr, 0, self.get_op(instr, 1))),
+            Mov => {
+                // mov r32, sreg zero-extends; mov sreg, r32 takes the low 16 bits.
+                let is_sreg = |n: u32| {
+                    instr.op_kind(n) == iced_x86::OpKind::Register
+                        && instr.op_register(n).is_segment_register()
+                };
+                let src = self.get_op(instr, 1);
+                let src = if is_sreg(0) || is_sreg(1) {
+                    format!("({src} as u{})", op_size(instr, 0))
+                } else {
+                    src
+                };
+                self.line(self.set_op(instr, 0, src));
+            }
 
             // Conditions are emitted inline (not as ctx methods) so function mode applies them
             // to its local flags.
@@ -130,6 +143,21 @@ impl<'a> CodeGen<'a> {
                 // address bits outside the operand; only handle the in-range forms.
                 if instr.op0_kind() == iced_x86::OpKind::Memory
                     && instr.op1_kind() == iced_x86::OpKind::Register
+                    && !self.module.segment_addressed()
+                {
+                    // Bit-string addressing: the signed bit offset selects a dword relative to
+                    // the operand's address.
+                    let off = get_reg(instr.op1_register());
+                    let addr = self.gen_addr(instr);
+                    self.line(format!("let off = {off} as i32;"));
+                    self.line(format!(
+                        "let dw = ctx.memory.read::<u32>(({addr}).wrapping_add(((off >> 5) * 4) as u32));"
+                    ));
+                    self.line("ctx.cpu.flags.set(Flags::CF, (dw >> (off & 31)) & 1 != 0);");
+                    return true;
+                }
+                if instr.op0_kind() == iced_x86::OpKind::Memory
+                    && instr.op1_kind() == iced_x86::OpKind::Register
                 {
                     self.todo(format!("{instr}"));
                     return true;
@@ -142,6 +170,18 @@ impl<'a> CodeGen<'a> {
                 self.line(format!(
                     "ctx.cpu.flags.set(Flags::CF, ({} >> bit) & 1 != 0);",
                     self.get_op(instr, 0)
+                ));
+            }
+
+            Lahf => {
+                // AH = SF ZF 0 AF 0 PF 1 CF (AF isn't modelled).
+                let f = |n: &str| format!("ctx.cpu.flags.contains(Flags::{n})");
+                self.line(format!(
+                    "ctx.cpu.regs.set_ah((({} as u8) << 7) | (({} as u8) << 6) | (({} as u8) << 2) | 2 | ({} as u8));",
+                    f("SF"),
+                    f("ZF"),
+                    f("PF"),
+                    f("CF")
                 ));
             }
 

@@ -241,6 +241,8 @@ pub struct CodeGen<'a> {
     /// Statically-known jump targets with no discovered block; each gets a
     /// panicking stub function so the output still compiles and runs.
     unknown: std::collections::BTreeSet<u32>,
+    /// tc --layout: the program and this module's index in it.
+    layout: Option<&'a (crate::layout::Layout, usize)>,
     /// Output buffer.
     buf: String,
 }
@@ -258,6 +260,7 @@ impl<'a> CodeGen<'a> {
             abi_trust,
             fpu_fallbacks: Default::default(),
             unknown: Default::default(),
+            layout: state.layout.as_ref(),
             buf: Default::default(),
         }
     }
@@ -326,6 +329,13 @@ impl<'a> CodeGen<'a> {
     fn gen_instr(&mut self, instr: &Instr) -> anyhow::Result<()> {
         // log::info!("gen: {:08x} {}", instr.iced.ip32(), instr.iced);
         self.line(format!("// {} {}", instr.ip, instr.iced));
+        // 16-bit addressing in flat 32-bit code only comes from data decoded as code.
+        if !self.module.segment_addressed()
+            && (0..instr.iced.op_count()).any(|n| instr.iced.op_kind(n) == iced_x86::OpKind::Memory)
+            && (instr.iced.memory_base().size() == 2 || instr.iced.memory_index().size() == 2)
+        {
+            anyhow::bail!("16-bit addressing in 32-bit code");
+        }
         if self.codegen_control_flow(instr) {
         } else if self.codegen_math(&instr.iced) {
         } else if self.codegen_string(&instr.iced) {
@@ -350,6 +360,10 @@ impl<'a> CodeGen<'a> {
 
         for map in self.mem.mappings.vec().iter() {
             let addr = map.addr;
+            // In a program, only the exe reserves the null page.
+            if addr == 0 && self.layout.is_some_and(|(_, i)| *i != 0) {
+                continue;
+            }
             let buf = self.mem.slice(map.addr, map.size);
             let zeroed = buf.iter().all(|&b| b == 0);
 
@@ -624,6 +638,55 @@ regs.esp = {stack_pointer:#x};
             Module::Windows(m) => m.resources.clone().unwrap_or(0..0),
         };
 
+        if let (Some((layout, index)), Module::Windows(m)) = (self.layout, self.module) {
+            if !self.functions {
+                bail!("--layout requires --functions");
+            }
+            let me = &layout.modules[*index];
+            let entry = if m.entry_point == m.image_base { 0 } else { m.entry_point };
+            if entry != 0 && !self.blocks.contains_key(&entry) {
+                bail!("entry point {entry:x} not found in parsed blocks");
+            }
+            let name = std::path::Path::new(&me.file).file_name().unwrap().to_string_lossy().to_string();
+            let mut deps: Vec<&str> = m
+                .imports
+                .iter()
+                .filter(|i| layout.module(&i.dll).is_some())
+                .map(|i| layout.module(&i.dll).unwrap().stem.as_str())
+                .collect();
+            deps.sort();
+            deps.dedup();
+            let mut exports = m.export_names.clone();
+            exports.sort();
+            let exports: String =
+                exports.iter().map(|(n, a)| format!("({n:?}, {a:#x}),")).collect();
+            let ordinals: String =
+                m.export_ordinals.iter().map(|(n, a)| format!("({n}, {a:#x}),")).collect();
+            let res = m.resources.clone().unwrap_or(0..0);
+            self.line(format!(
+                "pub static MODULE: runtime::ModuleData = runtime::ModuleData {{
+                name: {name:?},
+                path: {path:?},
+                base: {base:#x},
+                size: {size:#x},
+                entry: {entry:#x},
+                is_dll: {is_dll},
+                exports: &[{exports}],
+                ordinals: &[{ordinals}],
+                imports: &{deps:?},
+                resources: {rs:#x}..{re:#x},
+                blocks: &BLOCKS,
+                funcs: &FUNCS,
+                init,
+            }};\n",
+                path = me.win_path,
+                base = m.image_base,
+                size = m.image_size,
+                is_dll = m.is_dll,
+                rs = res.start,
+                re = res.end,
+            ));
+        } else {
         let entry_addr = self.module.entry_point().to_addr();
         let entry_point = self
             .blocks
@@ -647,6 +710,7 @@ regs.esp = {stack_pointer:#x};
             res_start = resources.start,
             res_end = resources.end,
         ));
+        }
 
         std::fs::create_dir_all(format!("{outdir}/src"))?;
         let path = format!("{outdir}/src/generated.rs");

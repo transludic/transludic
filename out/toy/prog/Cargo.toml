@@ -1,0 +1,24 @@
+[package]
+name = "toy_prog"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "toy_prog"
+path = "src/main.rs"
+
+[dependencies]
+host = { workspace = true }
+runtime = { workspace = true }
+winapi = { workspace = true }
+toy_toyexe = { path = "../toyexe" }
+toy_toydll = { path = "../toydll" }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen = { workspace = true }
+
+[features]
+wasm_worker = ['host/wasm_worker']

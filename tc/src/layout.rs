@@ -1,0 +1,195 @@
+//! Multi-module programs (tc --layout): an exe plus the DLLs it loads, each translated by its
+//! own tc run into its own crate. Every run reads the same layout file and derives the same
+//! facts from it, so the separately translated modules agree on:
+//!   - where each module's image lives (DLLs are rebased into one compact range, since several
+//!     share a preferred base);
+//!   - every module's export addresses, so an import from another module of the program is
+//!     resolved statically to real code or data;
+//!   - one program-wide numbering of builtins (system imports provided by winapi), so the
+//!     synthetic addresses of different modules don't collide.
+//!
+//! Layout file: one module per line, `<file on disk> <Windows path>`, the exe first; '#' starts
+//! a comment.
+
+use std::collections::{BTreeSet, HashMap};
+
+/// Where the first DLL goes; the rest follow it.
+const DLL_BASE: u32 = 0x0100_0000;
+/// First builtin (system import) address.
+pub const BUILTIN_BASE: u32 = 0xfafb_0000;
+
+/// Imports that stay builtins although the program has the module that exports them: their
+/// calls are emitted inline (see codegen::func), and the translated module's own copy is
+/// only reached from inside that module.
+pub fn is_intrinsic(dll: &str, func: &str) -> bool {
+    dll == "msvcrt" && func == "_ftol"
+}
+
+pub struct LayoutModule {
+    pub file: String,
+    pub win_path: String,
+    /// Lowercased file name without extension, as import tables name it.
+    pub stem: String,
+    pub base: u32,
+    pub size: u32,
+    /// Export name -> address, and ordinal -> address, at `base`.
+    pub exports: HashMap<String, u32>,
+    pub ordinals: HashMap<u32, u32>,
+    /// (dll stem, function) for every import.
+    pub imports: Vec<(String, String)>,
+}
+
+impl LayoutModule {
+    /// The page after the image, for the module's import-related data (data imports, COM
+    /// vtables, dynamic exports).
+    pub fn extra_page(&self) -> u32 {
+        self.base + runtime::round_to_page(self.size)
+    }
+}
+
+pub struct Layout {
+    pub modules: Vec<LayoutModule>,
+    /// Program-wide builtin addresses, by (dll stem, function).
+    pub builtins: HashMap<(String, String), u32>,
+}
+
+pub fn stem(name: &str) -> String {
+    let name = name.rsplit(['\\', '/']).next().unwrap_or(name).to_ascii_lowercase();
+    match name.rsplit_once('.') {
+        Some((s, _)) => s.to_string(),
+        None => name,
+    }
+}
+
+/// The PE image as the loader would map it at its preferred base (headers and sections).
+fn map_image(buf: &[u8], pe: &exe::PE) -> Vec<u8> {
+    let mut img = vec![0u8; pe.opt_header.SizeOfImage as usize];
+    let hdr = 0x1000.min(buf.len()).min(img.len());
+    img[..hdr].copy_from_slice(&buf[..hdr]);
+    for sec in &pe.sections {
+        let raw = &buf[sec.PointerToRawData as usize..][..sec.SizeOfRawData as usize];
+        let at = sec.VirtualAddress as usize;
+        let n = raw.len().min(img.len().saturating_sub(at));
+        img[at..at + n].copy_from_slice(&raw[..n]);
+    }
+    img
+}
+
+impl Layout {
+    pub fn load(path: &str) -> anyhow::Result<Layout> {
+        let text = std::fs::read_to_string(path)?;
+        let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
+        let mut modules = Vec::new();
+        let mut next_dll = DLL_BASE;
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap().trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (file, win_path) = line
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| anyhow::anyhow!("{path}: expected '<file> <windows path>': {line}"))?;
+            let file = dir.join(file).to_string_lossy().to_string();
+            let buf = std::fs::read(&file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+            let exe::Parse::PE(pe) = exe::parse(&buf)? else {
+                anyhow::bail!("{file}: not a PE file");
+            };
+            let img = map_image(&buf, &pe);
+            let size = pe.opt_header.SizeOfImage;
+            let base = if modules.is_empty() {
+                pe.opt_header.ImageBase // the exe stays put (usually it has no relocations)
+            } else {
+                let b = next_dll;
+                // The image, its extra page, then 64K alignment like Windows.
+                next_dll = (b + runtime::round_to_page(size) + 0x1000 + 0xffff) & !0xffff;
+                b
+            };
+
+            let mut exports = HashMap::new();
+            let mut ordinals = HashMap::new();
+            if let Some(d) = pe.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::EXPORT) {
+                if let Some(section) = d.as_slice(&img) {
+                    let ex = exe::read_exports(section);
+                    let fns: Vec<u32> = ex.fns(&img).collect();
+                    for (i, &rva) in fns.iter().enumerate() {
+                        if rva != 0 {
+                            ordinals.insert(ex.Base + i as u32, base.wrapping_add(rva));
+                        }
+                    }
+                    for (name, index) in ex.names(&img) {
+                        if let Some(&rva) = fns.get(index as usize) {
+                            exports.insert(
+                                String::from_utf8_lossy(name).to_string(),
+                                base.wrapping_add(rva),
+                            );
+                        }
+                    }
+                }
+            }
+            let mut imports = Vec::new();
+            if let Some(d) = pe.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::IMPORT) {
+                for imp in exe::read_imports(d.as_slice(&img).unwrap()) {
+                    let dll = stem(std::str::from_utf8(imp.image_name(&img))?);
+                    for (_, entry) in imp.iat_iter(&img) {
+                        let func = match entry.as_import_symbol(&img) {
+                            exe::ImportSymbol::Name(n) => String::from_utf8_lossy(n).to_string(),
+                            exe::ImportSymbol::Ordinal(n) => format!("ordinal{n}"),
+                        };
+                        imports.push((dll.clone(), func));
+                    }
+                }
+            }
+            modules.push(LayoutModule {
+                stem: stem(&file),
+                file,
+                win_path: win_path.trim().to_string(),
+                base,
+                size,
+                exports,
+                ordinals,
+                imports,
+            });
+        }
+        if modules.is_empty() {
+            anyhow::bail!("{path}: no modules");
+        }
+
+        let mut layout = Layout { modules, builtins: HashMap::new() };
+        let mut names = BTreeSet::new();
+        for m in &layout.modules {
+            for (dll, func) in &m.imports {
+                if layout.module(dll).is_none() || is_intrinsic(dll, func) {
+                    names.insert((dll.clone(), func.clone()));
+                }
+            }
+        }
+        for (dll, funcs) in winapi::DYNAMIC_EXPORTS {
+            if names.iter().any(|(d, _)| d == dll) {
+                for f in funcs.iter() {
+                    names.insert((dll.to_string(), f.to_string()));
+                }
+            }
+        }
+        layout.builtins = names
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, BUILTIN_BASE + i as u32))
+            .collect();
+        Ok(layout)
+    }
+
+    /// The program's module with this import-table name (e.g. "core" or "Core.dll").
+    pub fn module(&self, name: &str) -> Option<&LayoutModule> {
+        let s = stem(name);
+        self.modules.iter().find(|m| m.stem == s)
+    }
+
+    /// Where an import from a module of the program resolves to.
+    pub fn resolve(&self, dll: &str, func: &str) -> Option<u32> {
+        let m = self.module(dll)?;
+        match func.strip_prefix("ordinal").and_then(|n| n.parse::<u32>().ok()) {
+            Some(n) => m.ordinals.get(&n).copied(),
+            None => m.exports.get(func).copied(),
+        }
+    }
+}

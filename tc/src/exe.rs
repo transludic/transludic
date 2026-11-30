@@ -7,8 +7,19 @@ use crate::{DOSModule, Import, Module, WindowsModule, memory::Memory};
 // TODO: change load api to first load a dos exe then a windows one
 // so we don't have this weird load param
 pub fn load_exe(mem: &mut Memory, buf: Vec<u8>, load_segment: Option<u16>) -> Module {
+    load_exe_at(mem, buf, load_segment, None)
+}
+
+/// Like load_exe, placing a PE image at `base` (applying its relocations) instead of its
+/// preferred base when given.
+pub fn load_exe_at(
+    mem: &mut Memory,
+    buf: Vec<u8>,
+    load_segment: Option<u16>,
+    base: Option<u32>,
+) -> Module {
     match exe::parse(&buf).unwrap() {
-        exe::Parse::PE(pe) => Module::Windows(load_pe(mem, &buf, pe)),
+        exe::Parse::PE(pe) => Module::Windows(load_pe(mem, &buf, pe, base)),
         exe::Parse::DOS(dos) => Module::DOS(load_dos(mem, &buf, dos, load_segment)),
     }
 }
@@ -50,10 +61,11 @@ fn load_dos(
     }
 }
 
-fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE) -> WindowsModule {
+fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> WindowsModule {
     mem.mappings.alloc("null page".into(), 0x1000);
 
-    let image_base = f.opt_header.ImageBase;
+    let preferred_base = f.opt_header.ImageBase;
+    let image_base = base.unwrap_or(preferred_base);
     mem.reserve("exe header".into(), image_base, 0x1000);
     mem.write_bytes(image_base, &buf[..0x1000.min(buf.len())]);
     let mut code_range = None;
@@ -88,19 +100,50 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE) -> WindowsModule {
             addr..(addr + dir.Size)
         });
 
-    let imports = read_imports(&f, mem);
+    if image_base != preferred_base {
+        // Rebase: every absolute address in the image moves with it.
+        let dir = f
+            .get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::BASERELOC)
+            .expect("rebasing a module without relocations");
+        let relocs = dir.as_slice(mem.slice_all(image_base)).unwrap().to_vec();
+        let mut writes = Vec::new();
+        exe::apply_relocs(
+            preferred_base,
+            image_base,
+            &relocs,
+            |rva| mem.read::<u32>(image_base.wrapping_add(rva)),
+            |rva, v| writes.push((image_base.wrapping_add(rva), v)),
+        );
+        for (addr, v) in writes {
+            mem.write_bytes(addr, &v.to_le_bytes());
+        }
+    }
+
+    let imports = read_imports(&f, mem, image_base);
     let code = code_range.clone().unwrap();
 
     // Exported functions are entry points (a DLL is mostly reached through them).
     let mut exports = Vec::new();
+    let mut export_names = Vec::new();
+    let mut export_ordinals = Vec::new();
     if let Some(dir) = f.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::EXPORT) {
         let image = mem.slice_all(image_base);
         if let Some(section) = dir.as_slice(image) {
             let ex = exe::read_exports(section);
-            for rva in ex.fns(image) {
+            let fns: Vec<u32> = ex.fns(image).collect();
+            for (i, &rva) in fns.iter().enumerate() {
                 let addr = image_base.wrapping_add(rva);
+                if rva != 0 {
+                    export_ordinals.push((ex.Base + i as u32, addr));
+                }
                 if rva != 0 && code.contains(&addr) {
                     exports.push(addr);
+                }
+            }
+            for (name, index) in ex.names(image) {
+                if let Some(&rva) = fns.get(index as usize) {
+                    let name = String::from_utf8_lossy(name).to_string();
+                    export_names.push((name, image_base.wrapping_add(rva)));
                 }
             }
         }
@@ -140,6 +183,10 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE) -> WindowsModule {
         dynamic_exports: Default::default(),
         exports,
         reloc_pointers,
+        export_names,
+        export_ordinals,
+        image_size: f.opt_header.SizeOfImage,
+        is_dll: f.header.Characteristics.contains(exe::pe::IMAGE_FILE::DLL),
     }
 }
 
@@ -151,12 +198,11 @@ fn is_data(dll: &str, func: &str) -> bool {
 }
 
 /// Read the file's imported symbols.
-fn read_imports(pe_file: &exe::PE, mem: &Memory) -> Vec<Import> {
+fn read_imports(pe_file: &exe::PE, mem: &Memory, image_base: u32) -> Vec<Import> {
     let mut imports = vec![];
     let Some(dir) = pe_file.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::IMPORT) else {
         return imports;
     };
-    let image_base = pe_file.opt_header.ImageBase;
     let image = mem.slice_all(image_base);
     for imp in exe::read_imports(dir.as_slice(image).unwrap()) {
         let name = std::str::from_utf8(imp.image_name(image))
@@ -179,6 +225,7 @@ fn read_imports(pe_file: &exe::PE, mem: &Memory) -> Vec<Import> {
                 iat_addr: image_base + addr,
                 addr: 0,
                 data,
+                module: false,
             });
         }
     }

@@ -1,0 +1,12 @@
+[package]
+name = "toy_toyexe"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+host = { workspace = true }
+runtime = { workspace = true }
+winapi = { workspace = true }

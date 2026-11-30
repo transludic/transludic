@@ -98,6 +98,10 @@ struct Args {
     /// imports winapi doesn't provide, e.g. to check that its code translates and compiles)
     #[argh(switch)]
     stub_imports: bool,
+    /// multi-module program layout (see tc/src/layout.rs); --exe must be one of its modules,
+    /// which is then translated at its layout base with imports from the others resolved
+    #[argh(option)]
+    layout: Option<String>,
 }
 
 fn run() -> anyhow::Result<()> {
@@ -126,7 +130,21 @@ fn run() -> anyhow::Result<()> {
     } else if args.exe.to_ascii_lowercase().ends_with(".exe")
         || args.exe.to_ascii_lowercase().ends_with(".dll")
     {
-        state.module = tc::exe::load_exe(&mut state.mem, buf, None);
+        let mut base = None;
+        if let Some(path) = &args.layout {
+            let layout = tc::layout::Layout::load(path)?;
+            let me = std::fs::canonicalize(&args.exe)?;
+            let index = layout
+                .modules
+                .iter()
+                .position(|m| std::fs::canonicalize(&m.file).ok().as_ref() == Some(&me))
+                .ok_or_else(|| anyhow!("{} is not in the layout {path}", args.exe))?;
+            base = Some(layout.modules[index].base);
+            log::info!("layout: {} at {:#x}", layout.modules[index].stem, layout.modules[index].base);
+            state.layout = Some((layout, index));
+        }
+        state.module = tc::exe::load_exe_at(&mut state.mem, buf, None, base);
+        state.apply_layout()?;
         if args.stub_imports {
             state.stub_imports();
         }

@@ -9,7 +9,7 @@ mod ops;
 mod registers;
 mod segofs;
 
-pub use exe::EXEData;
+pub use exe::{EXEData, ModuleData};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{FPU, fpu_stack_overflow, fpu_stack_underflow};
 pub use mmx::MMX;

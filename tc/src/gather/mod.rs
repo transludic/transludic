@@ -152,6 +152,9 @@ impl<'a> Traverse<'a> {
     fn run(&mut self) {
         if let Module::Windows(module) = self.module {
             for import in &module.imports {
+                if import.module {
+                    continue; // real code in another module of the program
+                }
                 if !import.data {
                     let func = format!("{}::{}", import.dll, import.func);
                     self.blocks.insert(

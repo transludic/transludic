@@ -17,6 +17,7 @@ pub mod msacm32;
 pub mod msvcrt;
 pub mod ole32;
 mod point;
+pub mod program;
 mod ptr;
 mod rect;
 pub mod shell32;

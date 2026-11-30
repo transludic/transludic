@@ -71,3 +71,14 @@ pub fn rand(_ctx: &mut Context) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn srand(_ctx: &mut Context) {}
+
+/// _ftol: convert st(0) to a 64-bit integer in edx:eax, truncating, and pop it. Its argument
+/// is on the x87 stack (tc --functions inlines it at call sites; this serves the rest).
+#[win32_derive::dllexport]
+pub fn _ftol(ctx: &mut Context) -> u32 {
+    let t = ctx.cpu.fpu.get(0).trunc();
+    ctx.cpu.fpu.pop();
+    let v: i64 = if t >= -9.223372036854776e18 && t < 9.223372036854776e18 { t as i64 } else { i64::MIN };
+    ctx.cpu.regs.edx = (v >> 32) as u32;
+    v as u32
+}

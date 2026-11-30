@@ -286,6 +286,10 @@ impl<'a> CodeGen<'a> {
                 }
             }
 
+            Ftst => {
+                self.line(format!("ctx.cpu.fpu.cmp = {}.partial_cmp(&0.0);", self.fpu_get_reg(0)));
+            }
+
             Fcompp | Fucompp => {
                 self.line(format!(
                     "ctx.cpu.fpu.cmp = {}.partial_cmp(&({}));",

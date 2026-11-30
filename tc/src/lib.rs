@@ -6,6 +6,7 @@ mod codegen;
 pub mod com;
 pub mod exe;
 mod gather;
+pub mod layout;
 mod memory;
 pub use gather::{EntryPoint, Gather, IP};
 use runtime::segofs;
@@ -36,6 +37,11 @@ pub struct WindowsModule {
     pub exports: Vec<u32>,
     /// Pointer values found through the relocation table that point into code.
     pub reloc_pointers: Vec<u32>,
+    /// Exported (name, address) pairs, and (ordinal, address) pairs.
+    pub export_names: Vec<(String, u32)>,
+    pub export_ordinals: Vec<(u32, u32)>,
+    pub image_size: u32,
+    pub is_dll: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +54,9 @@ pub struct Import {
     pub addr: u32,
     /// when true, data, not code
     pub data: bool,
+    /// Resolved to another module of the program (tc --layout): `addr` is the export's real
+    /// address, not a builtin.
+    pub module: bool,
 }
 
 pub enum Module {
@@ -117,6 +126,8 @@ pub struct State {
     pub report: gather::Report,
     /// Switch dispatch: jmp instruction address -> the blocks its jump table targets.
     pub jump_targets: HashMap<u32, Vec<u32>>,
+    /// tc --layout: the program this module is part of, and which module it is.
+    pub layout: Option<(layout::Layout, usize)>,
 }
 
 impl Default for State {
@@ -128,6 +139,7 @@ impl Default for State {
             blocks: Default::default(),
             report: Default::default(),
             jump_targets: Default::default(),
+            layout: None,
         }
     }
 }
@@ -221,6 +233,9 @@ impl State {
             if !module.imports.iter().any(|imp| imp.dll == dll) {
                 continue;
             }
+            if self.layout.is_some() {
+                panic!("tc --layout: COM vtables ({dll}) are not supported yet");
+            }
             if addr == 0 {
                 addr = self.mem.mappings.alloc("vtables".into(), 0x1000);
                 assert!(addr != 0);
@@ -234,6 +249,7 @@ impl State {
                         iat_addr: addr,
                         addr: 0,
                         data: false,
+                        module: false,
                     });
                     addr += 4;
                 }
@@ -258,7 +274,10 @@ impl State {
                     continue;
                 }
                 if addr == 0 {
-                    addr = self.mem.mappings.alloc("vtables".into(), 0x1000);
+                    addr = match &self.layout {
+                        Some((l, i)) => l.modules[*i].extra_page(),
+                        None => self.mem.mappings.alloc("vtables".into(), 0x1000),
+                    };
                     assert!(addr != 0);
                 }
                 module.imports.push(Import {
@@ -267,6 +286,7 @@ impl State {
                     iat_addr: addr,
                     addr: 0,
                     data: false,
+                    module: false,
                 });
                 addr += 4;
             }
@@ -285,6 +305,21 @@ impl State {
             if import.iat_addr == 0 {
                 panic!("{import:#x?}");
             }
+            if let Some((l, i)) = &self.layout {
+                if !import.module && !import.data && import.addr == 0 {
+                    // Dynamic exports added after apply_layout.
+                    import.addr = l.builtins[&(import.dll.clone(), import.func.clone())];
+                }
+                if import.data && import.addr == 0 {
+                    if data_addr == 0 {
+                        data_addr = l.modules[*i].extra_page() + 0x800;
+                    }
+                    import.addr = data_addr;
+                    data_addr += 4;
+                }
+                self.mem.write::<u32>(import.iat_addr, import.addr);
+                continue;
+            }
             if import.data {
                 import.addr = data_addr;
                 data_addr += 4;
@@ -296,11 +331,32 @@ impl State {
         }
     }
 
+    /// tc --layout: resolve imports from the program's other modules to their export
+    /// addresses, and give the rest (builtins) their program-wide addresses.
+    pub fn apply_layout(&mut self) -> anyhow::Result<()> {
+        let Some((l, me)) = &self.layout else { return Ok(()) };
+        // The page after the image holds data imports and dynamic-export slots.
+        self.mem.reserve("imports".into(), l.modules[*me].extra_page(), 0x1000);
+        let Module::Windows(module) = &mut self.module else { return Ok(()) };
+        for imp in module.imports.iter_mut() {
+            if l.module(&imp.dll).is_some() && !layout::is_intrinsic(&imp.dll, &imp.func) {
+                imp.addr = l.resolve(&imp.dll, &imp.func).ok_or_else(|| {
+                    anyhow::anyhow!("import {}!{} not exported by the module", imp.dll, imp.func)
+                })?;
+                imp.module = true;
+                imp.data = false;
+            } else if !imp.data {
+                imp.addr = l.builtins[&(imp.dll.clone(), imp.func.clone())];
+            }
+        }
+        Ok(())
+    }
+
     /// Point every import at a generated stub (see tc --stub-imports).
     pub fn stub_imports(&mut self) {
         let Module::Windows(module) = &mut self.module else { return };
         for imp in module.imports.iter_mut() {
-            if imp.data {
+            if imp.data || imp.module {
                 continue;
             }
             let clean: String = format!("{}__{}", imp.dll, imp.func)
@@ -344,6 +400,29 @@ impl State {
         self.jump_targets = jump_targets;
     }
 
+    /// TC_BLOCKS_OUT=<path>: write every discovered block as "start end" (hex, end
+    /// exclusive), to compare static discovery with addresses seen executing.
+    fn dump_blocks(&self) {
+        let Some(path) = std::env::var_os("TC_BLOCKS_OUT") else { return };
+        let mut out = String::new();
+        let mut v: Vec<(u32, u32)> = self
+            .blocks
+            .values()
+            .filter_map(|b| match &b.ty {
+                BlockType::Instrs(i) => Some((
+                    i[0].ip.to_addr(),
+                    i.last().unwrap().next_ip().to_addr(),
+                )),
+                _ => None,
+            })
+            .collect();
+        v.sort();
+        for (a, b) in v {
+            out.push_str(&format!("{a:x} {b:x}\n"));
+        }
+        let _ = std::fs::write(path, out);
+    }
+
     pub fn generate(
         mut self,
         trace: bool,
@@ -351,6 +430,7 @@ impl State {
         abi_trust: bool,
         out_dir: &str,
     ) -> anyhow::Result<()> {
+        self.dump_blocks();
         let mut codegen = codegen::CodeGen::new(&mut self, trace, functions, abi_trust);
         codegen.gen_file(out_dir)?;
 

@@ -220,6 +220,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dx_consys"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "runtime",
+ "winapi 0.1.0",
+]
+
+[[package]]
 name = "dx_core"
 version = "0.1.0"
 dependencies = [
@@ -229,7 +238,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "dx_deusex"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "runtime",
+ "winapi 0.1.0",
+]
+
+[[package]]
+name = "dx_deusextext"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "runtime",
+ "winapi 0.1.0",
+]
+
+[[package]]
 name = "dx_engine"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "runtime",
+ "winapi 0.1.0",
+]
+
+[[package]]
+name = "dx_extension"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "runtime",
+ "winapi 0.1.0",
+]
+
+[[package]]
+name = "dx_fire"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "runtime",
+ "winapi 0.1.0",
+]
+
+[[package]]
+name = "dx_msvcrt"
 version = "0.1.0"
 dependencies = [
  "host",
@@ -248,6 +302,24 @@ dependencies = [
 
 [[package]]
 name = "dx_softdrv"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "runtime",
+ "winapi 0.1.0",
+]
+
+[[package]]
+name = "dx_window"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "runtime",
+ "winapi 0.1.0",
+]
+
+[[package]]
+name = "dx_windrv"
 version = "0.1.0"
 dependencies = [
  "host",
@@ -751,6 +823,36 @@ dependencies = [
 name = "thread-exe"
 version = "0.1.0"
 dependencies = [
+ "runtime",
+ "winapi 0.1.0",
+]
+
+[[package]]
+name = "toy_prog"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "runtime",
+ "toy_toydll",
+ "toy_toyexe",
+ "wasm-bindgen",
+ "winapi 0.1.0",
+]
+
+[[package]]
+name = "toy_toydll"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "runtime",
+ "winapi 0.1.0",
+]
+
+[[package]]
+name = "toy_toyexe"
+version = "0.1.0"
+dependencies = [
+ "host",
  "runtime",
  "winapi 0.1.0",
 ]

@@ -14,15 +14,17 @@ impl Context {
             .write::<u16>(segofs(self.cpu.regs.ss, self.cpu.regs.get_sp()), x);
     }
 
-    /// cpuid, describing a plain Pentium: an FPU and nothing else (no TSC, no
-    /// MMX), so programs take the paths this runtime implements.
+    /// cpuid, describing a Pentium II-class CPU with FPU, TSC and MMX (no SSE, no
+    /// 3DNow!, no CMOV), so programs take the paths this runtime implements.
     #[inline]
     pub fn cpuid(&mut self) {
         let (eax, ebx, ecx, edx) = match self.cpu.regs.eax {
             // Highest leaf, and "GenuineIntel" in ebx:edx:ecx.
             0 => (1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
-            // Family 5 model 4 stepping 3; feature flags: FPU.
-            1 => (0x543, 0, 0, 0x1),
+            // Family 6 (a Pentium II-class part) with FPU, TSC and MMX: the code paths the
+            // translator implements and that Deus Ex's profiles and benchmarks exercise.
+            // SSE/KNI, 3DNow! and CMOV stay off, since those instructions aren't translated.
+            1 => (0x633, 0, 0, (1 << 0) | (1 << 4) | (1 << 23)),
             _ => (0, 0, 0, 0),
         };
         self.cpu.regs.eax = eax;

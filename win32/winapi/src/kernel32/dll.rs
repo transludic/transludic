@@ -107,8 +107,39 @@ pub fn GetModuleFileNameA(
     stub!(0)
 }
 
+fn module_handle(name: Option<String>) -> HMODULE {
+    let kernel32 = lock();
+    let Some(name) = name else {
+        // A null name asks for the running executable itself.
+        return kernel32.image_base;
+    };
+    if let Some(data) = crate::program::find_by_name(&name) {
+        return if crate::program::is_loaded(data) { data.base } else { 0 };
+    }
+    match kernel32.dlls.module_handle(&name) {
+        Some(handle) => handle,
+        None => {
+            log::warn!("GetModuleHandle({name}): not loaded");
+            0
+        }
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn GetModuleHandleW(ctx: &mut Context, lpModuleName: Ptr<u16>) -> HMODULE {
+    let name = (lpModuleName.addr != 0)
+        .then(|| ctx.memory.read_wstr(lpModuleName.addr).to_string_lossy());
+    module_handle(name)
+}
+
 #[win32_derive::dllexport]
 pub fn GetModuleHandleA(ctx: &mut Context, lpModuleName: Ptr<u8>) -> HMODULE {
+    if lpModuleName.addr != 0 {
+        let name = ctx.memory.read_str(lpModuleName.addr);
+        if crate::program::find_by_name(&name).is_some() {
+            return module_handle(Some(name));
+        }
+    }
     let kernel32 = lock();
     let Some(name) = (lpModuleName.addr != 0).then(|| ctx.memory.read_str(lpModuleName.addr))
     else {
@@ -124,9 +155,30 @@ pub fn GetModuleHandleA(ctx: &mut Context, lpModuleName: Ptr<u8>) -> HMODULE {
     }
 }
 
+fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
+    // A translated module of the program: run its DllMain (with no lock held).
+    if let Some(base) = crate::program::load(ctx, filename) {
+        return base;
+    }
+    let addr = lock().dlls.load_library(filename);
+    if addr == 0 {
+        log::warn!("LoadLibrary({filename}): not supported, returning null");
+    }
+    addr
+}
+
+#[win32_derive::dllexport]
+pub fn LoadLibraryW(ctx: &mut Context, lpLibFileName: Ptr<u16>) -> HMODULE {
+    let filename = ctx.memory.read_wstr(lpLibFileName.addr).to_string_lossy();
+    load_library(ctx, &filename)
+}
+
 #[win32_derive::dllexport]
 pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
     let filename = ctx.memory.read_str(lpLibFileName.addr);
+    if crate::program::find_by_name(&filename).is_some() {
+        return load_library(ctx, &filename);
+    }
     let addr = lock().dlls.load_library(&filename);
     if addr == 0 {
         log::warn!("LoadLibrary({filename}): not supported, returning null");
@@ -148,6 +200,13 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
     } else {
         ctx.memory.read_str(lpProcName.addr)
     };
+    if crate::program::find_by_base(hModule).is_some() {
+        let addr = crate::program::get_proc_address(hModule, &name).unwrap_or(0);
+        if addr == 0 {
+            log::warn!("GetProcAddress({hModule:#x}, {name}): no such export");
+        }
+        return addr;
+    }
     let addr = lock().dlls.get_proc_address(hModule, &name);
     if addr == 0 {
         log::warn!("GetProcAddress({hModule:#x}, {name}): not supported, returning null");
