@@ -126,6 +126,7 @@ pub fn run(
     let mut blocks: Vec<(u32, ContFn)> = all.iter().flat_map(|m| m.blocks.iter().copied()).collect();
     blocks.extend_from_slice(builtins);
     blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
+    blocks.push((kernel32::SEH_AFTER_HANDLER, kernel32::seh_after_handler));
     blocks.sort_by_key(|(a, _)| *a);
     blocks.dedup_by_key(|(a, _)| *a);
     let mut funcs: Vec<(u32, FuncFn)> = all.iter().flat_map(|m| m.funcs.iter().copied()).collect();

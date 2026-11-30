@@ -50,7 +50,15 @@ pub struct Partition {
     pub owner: BTreeMap<u32, u32>,
     /// total block instances emitted, counting blocks shared by several functions
     pub emitted_blocks: usize,
+    /// Chunks of functions too big to compile as one (see MAX_FUNC_BLOCKS): chunk entry ->
+    /// the entry of the function it was split from.
+    pub split: HashMap<u32, u32>,
 }
+
+/// Functions with more blocks than this are split into chunks of consecutive blocks, each
+/// compiled as its own function. LLVM's time grows faster than linearly with function size
+/// (SoftDrv's 2127-block DrawComplexSurface took 20+ minutes on its own).
+const MAX_FUNC_BLOCKS: usize = 400;
 
 fn instrs(block: &Block) -> Option<&[Instr]> {
     match &block.ty {
@@ -172,6 +180,35 @@ pub fn partition(
             None => break,
         }
     }
+    let mut split = HashMap::new();
+    let mut chunks = Vec::new();
+    let mut new_entries = Vec::new();
+    // TC_MAX_FUNC_BLOCKS overrides the limit (tiny values exercise splitting in tests).
+    let max = std::env::var("TC_MAX_FUNC_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_FUNC_BLOCKS);
+    funcs.retain(|f| {
+        if f.blocks.len() <= max {
+            return true;
+        }
+        let all: Vec<u32> = f.blocks.iter().copied().collect();
+        for c in all.chunks(max) {
+            // A chunk is named by (and dispatched through) the function's own entry if it has
+            // it, else by its first block that isn't some other function's (or chunk's) entry.
+            // Blocks
+            // that are other functions' entries are reached through those functions.
+            let name = if c.contains(&f.entry) {
+                Some(f.entry)
+            } else {
+                c.iter().copied().find(|b| !entries.contains(b) && !new_entries.contains(b))
+            };
+            let Some(name) = name else { continue };
+            new_entries.push(name);
+            split.insert(name, f.entry);
+            chunks.push(Func { entry: name, blocks: c.iter().copied().collect() });
+        }
+        false
+    });
+    entries.extend(new_entries);
+    funcs.extend(chunks);
     funcs.sort_by_key(|f| f.entry);
 
     let mut owner = BTreeMap::new();
@@ -186,7 +223,7 @@ pub fn partition(
             }
         }
     }
-    Partition { jump_targets: jump_targets.clone(), funcs, owner, emitted_blocks }
+    Partition { jump_targets: jump_targets.clone(), funcs, owner, emitted_blocks, split }
 }
 
 /// The ABI has DF clear at every call and return, and flags dead there; translated code
@@ -592,7 +629,13 @@ impl<'a> CodeGen<'a> {
             return format!("pc = {t:#x};");
         }
         let spill = self.spill_full(mode);
+        let group = |e: u32| part.split.get(&e).copied();
         match part.owner.get(&t) {
+            // To a sibling chunk: return the address to the trampoline, which dispatches it,
+            // instead of calling the chunk (a loop across chunks would grow the Rust stack).
+            Some(&o) if group(f.entry).is_some() && group(f.entry) == group(o) => format!(
+                "{spill} ctx.cpu.flags = flags.to_flags(); return {t:#x};"
+            ),
             Some(&o) => format!(
                 "{spill} ctx.cpu.flags = flags.to_flags(); return {}(ctx, {t:#x});",
                 Self::func_name(o)
@@ -828,7 +871,9 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
-        let fpu = if function_has_fpu(f, blocks) {
+        // A chunk can be entered with values on the x87 stack, which the static plan assumes
+        // away, so chunks keep the dynamic stack.
+        let fpu = if function_has_fpu(f, blocks) && !part.split.contains_key(&f.entry) {
             match analyze_fpu_why(f, part, blocks, ret_depths) {
                 Ok(p) => Some(p),
                 Err(why) => {
@@ -902,7 +947,12 @@ impl<'a> CodeGen<'a> {
             self.gen_func_block(f, part, &mode, blocks, b);
         }
         let spill = self.spill_full(&mode);
-        self.line(format!("_ => {{ {spill} return ctx.dispatch(pc); }}"));
+        if part.split.contains_key(&f.entry) {
+            // Most likely a computed jump into a sibling chunk: go through the trampoline.
+            self.line(format!("_ => {{ {spill} return pc; }}"));
+        } else {
+            self.line(format!("_ => {{ {spill} return ctx.dispatch(pc); }}"));
+        }
         self.line("} }");
         self.line("}\n");
         self.fpu_depth.set(None);

@@ -1345,7 +1345,7 @@ pub fn f_401370(ctx: &mut Context, entry: u32) -> u32 {
     }
 }
 
-pub fn f_401390(ctx: &mut Context, entry: u32) -> u32 {
+pub fn f_401380(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
     let mut flags = LFlags::default();
     let mut pc = entry;
@@ -1374,9 +1374,26 @@ pub fn f_401390(ctx: &mut Context, entry: u32) -> u32 {
                 regs.spill(&mut ctx.cpu.regs);
                 return ret;
             }
+            _ => {
+                regs.spill(&mut ctx.cpu.regs);
+                return ctx.dispatch(pc);
+            }
+        }
+    }
+}
+
+pub fn f_401390(ctx: &mut Context, entry: u32) -> u32 {
+    let mut regs = Regs::entry(&ctx.cpu.regs);
+    let mut flags = LFlags::default();
+    let mut pc = entry;
+    let mut mem = ctx.memory.unsafe_clone();
+    loop {
+        match pc {
             0x401390 => {
                 // 00401390 jmp near ptr 00401380h
-                pc = 0x401380;
+                regs.spill(&mut ctx.cpu.regs);
+                ctx.cpu.flags = flags.to_flags();
+                return f_401380(ctx, 0x401380);
             }
             _ => {
                 regs.spill(&mut ctx.cpu.regs);
@@ -2988,7 +3005,7 @@ pub fn f_4013a0(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401801 call 00401390h
                 push32(&mut regs, &mut mem, 0x401806);
                 regs.spill(&mut ctx.cpu.regs);
-                let ret = f_401390(ctx, 0x401380);
+                let ret = f_401380(ctx, 0x401380);
                 regs.reload(&ctx.cpu.regs);
                 if ret != 0x401806 {
                     return ret;
@@ -3407,7 +3424,7 @@ const FUNCS: [(u32, FuncFn); 118] = [
     (0x401362, f_401362),
     (0x401369, f_401350),
     (0x401370, f_401370),
-    (0x401380, f_401390),
+    (0x401380, f_401380),
     (0x401390, f_401390),
     (0x4013a0, f_4013a0),
     (0x4013c0, f_4013a0),

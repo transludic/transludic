@@ -197,17 +197,6 @@ pub fn OutputDebugStringA(_ctx: &mut Context, _lpOutputString: Ptr<u8>) {
 }
 
 #[win32_derive::dllexport]
-pub fn RtlUnwind(
-    _ctx: &mut Context,
-    _TargetFrame: Ptr<()>,
-    _TargetIp: Ptr<()>,
-    _ExceptionRecord: Ptr<()>,
-    _ReturnValue: Ptr<()>,
-) {
-    todo!()
-}
-
-#[win32_derive::dllexport]
 pub fn lstrcpyW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> u32 /* WSTR */ {
     let buf = &ctx.memory[lpString2.addr..];
     let len = buf.chunks_exact(2).position(|c| c == &[0, 0]).unwrap();

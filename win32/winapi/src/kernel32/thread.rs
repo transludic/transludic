@@ -97,7 +97,9 @@ impl kernel32::State {
         teb.Tib._Self = teb_addr;
         ctx.cpu.regs.fs_base = teb_addr;
 
-        let stack_size = 64 << 10;
+        // MSVC's default reservation is 1 MB; UE1 recurses deeply and keeps large buffers on
+        // the stack.
+        let stack_size = 4 << 20;
         let stack_addr = self
             .mappings
             .alloc(format!("thread {} stack", ctx.thread_id), stack_size);
