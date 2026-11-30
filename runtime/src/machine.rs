@@ -77,6 +77,10 @@ pub struct Context {
     /// Set by a builtin that transfers control somewhere other than its return address
     /// (exception dispatch, longjmp); translated code checks it after every builtin call.
     pub redirect: u32,
+    /// Set while a non-local transfer (a return to an unexpected address, or a builtin
+    /// redirect) propagates up through translated frames, so that only the innermost frame
+    /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
+    pub unwinding: bool,
 }
 
 impl Context {
@@ -161,6 +165,7 @@ impl Context {
             let ret = self.pop32();
             self.call_builtin(pc, self.blocks[index].1);
             if self.redirect != 0 {
+                self.unwinding = true;
                 return std::mem::take(&mut self.redirect);
             }
             return ret;

@@ -187,6 +187,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x40102c, kernel32::CreateFileA_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -222,6 +223,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401048, kernel32::GetStdHandle_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -388,6 +390,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x4010e3, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -439,6 +442,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401102, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -509,6 +513,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x40112f, user32::wsprintfA_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -591,6 +596,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401163, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -642,6 +648,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x40117c, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -671,6 +678,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401194, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -688,6 +696,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x40119b, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -780,6 +789,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x4011fc, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -799,6 +809,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401207, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -864,6 +875,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401255, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -881,6 +893,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x40125c, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1021,6 +1034,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401316, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1040,6 +1054,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401321, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1105,6 +1120,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x40136f, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1122,6 +1138,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401376, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1258,7 +1275,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401422 fistp dword ptr [esp+48h]
                 mem.write::<u32>(
                     regs.esp.wrapping_add(0x48u32),
-                    ctx.cpu.fpu.round(f5) as i32 as u32,
+                    ctx.cpu.fpu.to_i32(f5) as u32,
                 );
 
                 // 00401426 fxch st(3)
@@ -1350,6 +1367,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401478, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1367,6 +1385,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x40147f, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1432,6 +1451,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x4014cd, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1449,6 +1469,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x4014d4, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1577,6 +1598,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401566, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1596,6 +1618,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401571, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1681,6 +1704,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x4015c1, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1730,6 +1754,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x4015db, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1759,6 +1784,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x4015eb, kernel32::CloseHandle_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1776,6 +1802,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x4015f3, kernel32::ExitProcess_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -1956,7 +1983,7 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401684 fistp dword ptr [esp+14h]
                 mem.write::<u32>(
                     regs.esp.wrapping_add(0x14u32),
-                    ctx.cpu.fpu.round(f2) as i32 as u32,
+                    ctx.cpu.fpu.to_i32(f2) as u32,
                 );
 
                 // 00401688 fldcw [esp+8]
@@ -1980,7 +2007,7 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 004016af fistp dword ptr [esp+18h]
                 mem.write::<u32>(
                     regs.esp.wrapping_add(0x18u32),
-                    ctx.cpu.fpu.round(f1) as i32 as u32,
+                    ctx.cpu.fpu.to_i32(f1) as u32,
                 );
 
                 // 004016b3 fldcw [esp+6]
@@ -2024,7 +2051,7 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 004016f6 fistp dword ptr [esp+10h]
                 mem.write::<u32>(
                     regs.esp.wrapping_add(0x10u32),
-                    ctx.cpu.fpu.round(f0) as i32 as u32,
+                    ctx.cpu.fpu.to_i32(f0) as u32,
                 );
 
                 // 004016fa fldcw [esp+4]
@@ -2077,6 +2104,7 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401717, user32::wsprintfA_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -2151,6 +2179,7 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x401743, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
@@ -2202,6 +2231,7 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.call_builtin(0x40175c, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
+                    ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 

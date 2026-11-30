@@ -144,6 +144,7 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
         recent: [Context::return_from_x86; 4],
         cont_pc: 0,
         redirect: 0,
+        unwinding: false,
     };
     ctx.cpu.regs = regs;
     ctx.cpu.real_mode = true;

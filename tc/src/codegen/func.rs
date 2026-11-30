@@ -44,6 +44,7 @@ pub struct Func {
 }
 
 pub struct Partition {
+    pub jump_targets: HashMap<u32, Vec<u32>>,
     pub funcs: Vec<Func>,
     /// block address -> entry of the function that dispatch uses for it
     pub owner: BTreeMap<u32, u32>,
@@ -66,8 +67,9 @@ fn near_target(instr: &iced_x86::Instruction) -> Option<u32> {
     }
 }
 
-/// Intra-procedural successors and direct call targets of a block.
-fn edges(block: &[Instr]) -> (Vec<u32>, Vec<u32>) {
+/// Intra-procedural successors and direct call targets of a block. `jump_targets` gives the
+/// switch-table targets of indirect jumps, when gather found the table.
+fn edges(block: &[Instr], jump_targets: &HashMap<u32, Vec<u32>>) -> (Vec<u32>, Vec<u32>) {
     let last = block.last().unwrap();
     let next = last.next_ip().to_addr();
     let mut succ = Vec::new();
@@ -86,19 +88,28 @@ fn edges(block: &[Instr]) -> (Vec<u32>, Vec<u32>) {
             succ.push(next);
         }
         FlowControl::UnconditionalBranch => succ.extend(near_target(&last.iced)),
+        FlowControl::IndirectBranch => {
+            if let Some(t) = jump_targets.get(&last.ip.to_addr()) {
+                succ.extend(t.iter().copied());
+            }
+        }
         FlowControl::Interrupt if last.iced.mnemonic() == Mnemonic::Int => succ.push(next),
         _ => {}
     }
     (succ, calls)
 }
 
-pub fn partition(blocks: &HashMap<u32, Block>, module_entry: u32) -> Partition {
+pub fn partition(
+    blocks: &HashMap<u32, Block>,
+    jump_targets: &HashMap<u32, Vec<u32>>,
+    module_entry: u32,
+) -> Partition {
     let mut succs: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut has_pred: BTreeSet<u32> = BTreeSet::new();
     let mut entries: BTreeSet<u32> = BTreeSet::new();
     for (&addr, block) in blocks {
         let Some(instrs) = instrs(block) else { continue };
-        let (s, c) = edges(instrs);
+        let (s, c) = edges(instrs, jump_targets);
         for &t in &s {
             if t != addr {
                 has_pred.insert(t);
@@ -164,7 +175,7 @@ pub fn partition(blocks: &HashMap<u32, Block>, module_entry: u32) -> Partition {
             }
         }
     }
-    Partition { funcs, owner, emitted_blocks }
+    Partition { jump_targets: jump_targets.clone(), funcs, owner, emitted_blocks }
 }
 
 /// The ABI has DF clear at every call and return, and flags dead there; translated code
@@ -352,6 +363,16 @@ fn analyze_fpu(
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
 ) -> Option<FpuPlan> {
+    analyze_fpu_why(f, part, blocks, ret_depths).ok()
+}
+
+/// analyze_fpu, with the reason a plan was rejected.
+fn analyze_fpu_why(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+) -> Result<FpuPlan, &'static str> {
     let mut plan = FpuPlan { depth_in: HashMap::new(), after_call: HashMap::new(), ret: None };
     plan.depth_in.insert(f.entry, 0);
     let mut work = VecDeque::from([f.entry]);
@@ -367,7 +388,7 @@ fn analyze_fpu(
                             .unwrap_or_else(|| returns_float(&block[k + 1..]) as i32);
                     } else {
                         if d != 0 {
-                            return None; // the ABI empties the stack at calls
+                            return Err("values on the stack at a call"); // ABI: empty at calls
                         }
                         let next = instr.next_ip().to_addr();
                         let following = blocks.get(&next).and_then(instrs).unwrap_or(&[]);
@@ -379,34 +400,44 @@ fn analyze_fpu(
                     plan.after_call.insert(instr.ip.to_addr(), d.max(0) as usize);
                 }
                 FlowControl::Return => {
-                    if m != Mnemonic::Ret || plan.ret.is_some_and(|r| r as i32 != d) {
-                        return None;
+                    if m != Mnemonic::Ret {
+                        return Err("far/interrupt return");
+                    }
+                    if plan.ret.is_some_and(|r| r as i32 != d) {
+                        return Err("returns with different depths");
                     }
                     plan.ret = Some(d.max(0) as usize);
                 }
-                FlowControl::IndirectBranch if d != 0 => return None,
+                FlowControl::IndirectBranch
+                    if d != 0 && !part.jump_targets.contains_key(&instr.ip.to_addr()) =>
+                {
+                    return Err("computed jump with values on the stack");
+                }
                 _ if is_fpu(&instr.iced) => {
                     let info = instr.iced.fpu_stack_increment_info();
                     if info.conditional() {
-                        return None;
+                        return Err("conditional stack effect");
                     }
                     d -= info.increment();
                 }
                 _ => {}
             }
-            if !(0..=8).contains(&d) {
-                return None;
+            if d < 0 {
+                return Err("depth below zero");
+            }
+            if d > 8 {
+                return Err("depth above eight");
             }
         }
-        for s in edges(block).0 {
+        for s in edges(block, &part.jump_targets).0 {
             if !f.blocks.contains(&s) {
                 if d != 0 && part.owner.contains_key(&s) {
-                    return None; // tail call with values on the stack
+                    return Err("tail jump with values on the stack");
                 }
                 continue;
             }
             match plan.depth_in.get(&s) {
-                Some(&e) if e as i32 != d => return None,
+                Some(&e) if e as i32 != d => return Err("paths merge with different depths"),
                 Some(_) => {}
                 None => {
                     plan.depth_in.insert(s, d as usize);
@@ -415,7 +446,7 @@ fn analyze_fpu(
             }
         }
     }
-    Some(plan)
+    Ok(plan)
 }
 
 /// Return depth (0, or 1 for a float result) of every function whose x87 use analyzes
@@ -485,12 +516,22 @@ impl<'a> CodeGen<'a> {
             .join(" ")
     }
 
+    /// Full spill, for exits that aren't a call or `ret` (tail jumps, dispatch of a computed
+    /// target): the target may be any code, so even under --abi-trust it gets every register.
+    fn spill_full(&self, mode: &FnMode) -> String {
+        let mut s = "regs.spill(&mut ctx.cpu.regs);".to_string();
+        if mode.mmx {
+            s.push_str(" mmx.spill(&mut ctx.cpu.mmx);");
+        }
+        s
+    }
+
     /// Code for transferring control to block `t` from inside function `f`.
     fn goto(&mut self, f: &Func, part: &Partition, mode: &FnMode, t: u32) -> String {
         if f.blocks.contains(&t) {
             return format!("pc = {t:#x};");
         }
-        let spill = self.spill(mode);
+        let spill = self.spill_full(mode);
         match part.owner.get(&t) {
             Some(&o) => format!(
                 "{spill} ctx.cpu.flags = flags.to_flags(); return {}(ctx, {t:#x});",
@@ -517,7 +558,7 @@ impl<'a> CodeGen<'a> {
                     "{spill} ctx.call_builtin({:#x}, {func}); {reload}",
                     instr.next_ip().to_addr()
                 ));
-                self.line("if ctx.redirect != 0 { return std::mem::take(&mut ctx.redirect); }");
+                self.line("if ctx.redirect != 0 { ctx.unwinding = true; return std::mem::take(&mut ctx.redirect); }");
                 if depth.is_some() {
                     let after = mode.fpu.as_ref().unwrap().after_call[&instr.ip.to_addr()];
                     self.line(Self::fpu_from_ctx(after));
@@ -527,8 +568,22 @@ impl<'a> CodeGen<'a> {
             }
         }
         let start = self.buf.len();
-        if let Err(e) = self.gen_instr(instr) {
-            self.line(format!("panic!({:?});", e.to_string()));
+        // A codegen gap (todo!/unimplemented! deep in the generators) becomes a runtime panic
+        // in the output instead of aborting the whole translation.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gen_instr(instr)));
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.line(format!("panic!({:?});", e.to_string())),
+            Err(payload) => {
+                self.buf.truncate(start);
+                let msg = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                self.line(format!("// {} {}", instr.ip, instr.iced));
+                self.line(format!("panic!({:?});", format!("tc: {msg}")));
+            }
         }
         let text = self.buf.split_off(start);
         self.buf.push_str(&localize(&text, mode.mmx, mode.fpu.is_some()));
@@ -634,8 +689,16 @@ impl<'a> CodeGen<'a> {
                 self.line(format!(
                     "push32(&mut regs, &mut mem, {next:#x}); {spill} {SPILL_DF}"
                 ));
+                // A return to somewhere else: hand it upward. Under --abi-trust the callee-saved
+                // registers only live in our locals, so the first frame to see the transfer
+                // writes them back for whoever resumes.
+                let unwind = if self.abi_trust {
+                    "if !ctx.unwinding { regs.spill(&mut ctx.cpu.regs); ctx.unwinding = true; } "
+                } else {
+                    ""
+                };
                 self.line(format!(
-                    "let ret = {call}; {reload} if ret != {next:#x} {{ return ret; }}"
+                    "let ret = {call}; {reload} if ret != {next:#x} {{ {unwind}return ret; }}"
                 ));
                 if let Some(plan) = &mode.fpu {
                     let after = plan.after_call[&last.ip.to_addr()];
@@ -672,12 +735,41 @@ impl<'a> CodeGen<'a> {
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
         let fpu = if function_has_fpu(f, blocks) {
-            analyze_fpu(f, part, blocks, ret_depths)
+            match analyze_fpu_why(f, part, blocks, ret_depths) {
+                Ok(p) => Some(p),
+                Err(why) => {
+                    *self.fpu_fallbacks.entry(why).or_default() += 1;
+                    None
+                }
+            }
         } else {
             None
         };
-        let mode = FnMode { mmx: function_has_mmx(f, blocks), fpu };
-        let static_fpu = mode.fpu.is_some();
+        let mmx = function_has_mmx(f, blocks);
+        if fpu.is_some() {
+            // The depth analysis only checks stack heights. If an instruction still reads a
+            // slot below the mapped stack (real depth exceeds the assumed one), the plan is
+            // wrong: emit the function again against the dynamic stack.
+            let start = self.buf.len();
+            self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu });
+            let text = &self.buf[start..];
+            if !(text.contains("fpu_stack_underflow(") || text.contains("fpu_stack_overflow(")) {
+                return true;
+            }
+            *self.fpu_fallbacks.entry("reads below the mapped stack").or_default() += 1;
+            self.buf.truncate(start);
+        }
+        self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu: None });
+        false
+    }
+
+    fn gen_function_mode(
+        &mut self,
+        f: &Func,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+        mode: FnMode,
+    ) {
 
         self.line(format!(
             "pub fn {}(ctx: &mut Context, entry: u32) -> u32 {{",
@@ -715,12 +807,11 @@ impl<'a> CodeGen<'a> {
         for &b in &f.blocks {
             self.gen_func_block(f, part, &mode, blocks, b);
         }
-        let spill = self.spill(&mode);
+        let spill = self.spill_full(&mode);
         self.line(format!("_ => {{ {spill} return ctx.dispatch(pc); }}"));
         self.line("} }");
         self.line("}\n");
         self.fpu_depth.set(None);
-        static_fpu
     }
 }
 

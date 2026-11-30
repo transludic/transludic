@@ -26,15 +26,30 @@ pub struct Gather {
     pub scan_prologues: bool,
 
     pub entry_points: Vec<EntryPoint>,
+    /// Addresses that may be code; decoded only if they look like it.
+    pub candidates: Vec<u32>,
 }
 
 impl Gather {
-    pub fn run(self, state: &mut State) -> (HashMap<u32, Block>, Report) {
+    pub fn run(self, state: &mut State) -> (HashMap<u32, Block>, Report, HashMap<u32, Vec<u32>>) {
         let mut traverse = Traverse::new(state, &self);
         traverse.run();
         let report = traverse.generate_report();
+        let mut jump_targets = HashMap::new();
+        for (&jmp, table) in &traverse.jump_table_of {
+            if let Some(targets) = traverse.table_targets.get(table) {
+                let mut t: Vec<u32> = targets
+                    .iter()
+                    .copied()
+                    .filter(|a| traverse.blocks.contains_key(a))
+                    .collect();
+                t.sort();
+                t.dedup();
+                jump_targets.insert(jmp, t);
+            }
+        }
         let blocks = traverse.blocks.into_iter().collect();
-        (blocks, report)
+        (blocks, report, jump_targets)
     }
 }
 
@@ -110,6 +125,10 @@ struct Traverse<'a> {
     /// Ranges within code sections that are known to be data (e.g. jump tables).
     data_ranges: Vec<std::ops::Range<u32>>,
     blocks: BTreeMap<u32, Block>,
+    /// Switch dispatch: jmp instruction address -> its jump table.
+    jump_table_of: HashMap<u32, u32>,
+    /// Jump table address -> the code addresses read from it.
+    table_targets: HashMap<u32, Vec<u32>>,
 }
 
 impl<'a> Traverse<'a> {
@@ -125,6 +144,8 @@ impl<'a> Traverse<'a> {
             seen_tables: HashSet::new(),
             data_ranges: Vec::new(),
             blocks: Default::default(),
+            jump_table_of: Default::default(),
+            table_targets: Default::default(),
         }
     }
 
@@ -177,6 +198,9 @@ impl<'a> Traverse<'a> {
                     }
                 }
             }
+        }
+        for &addr in &self.gather.candidates {
+            self.queue.add_candidate(addr);
         }
         if self.gather.scan_memory {
             self.scan_for_pointers();

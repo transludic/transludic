@@ -32,6 +32,10 @@ pub struct WindowsModule {
     pub vtables: Vec<(String, u32)>,
     /// (dll, function) pairs the program may resolve through GetProcAddress.
     pub dynamic_exports: Vec<(String, String)>,
+    /// Addresses of exported code.
+    pub exports: Vec<u32>,
+    /// Pointer values found through the relocation table that point into code.
+    pub reloc_pointers: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +115,8 @@ pub struct State {
     pub addr_info: HashMap<u32, AddrInfo>,
     pub blocks: HashMap<u32, Block>,
     pub report: gather::Report,
+    /// Switch dispatch: jmp instruction address -> the blocks its jump table targets.
+    pub jump_targets: HashMap<u32, Vec<u32>>,
 }
 
 impl Default for State {
@@ -121,6 +127,7 @@ impl Default for State {
             addr_info: Default::default(),
             blocks: Default::default(),
             report: Default::default(),
+            jump_targets: Default::default(),
         }
     }
 }
@@ -289,6 +296,22 @@ impl State {
         }
     }
 
+    /// Point every import at a generated stub (see tc --stub-imports).
+    pub fn stub_imports(&mut self) {
+        let Module::Windows(module) = &mut self.module else { return };
+        for imp in module.imports.iter_mut() {
+            if imp.data {
+                continue;
+            }
+            let clean: String = format!("{}__{}", imp.dll, imp.func)
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            imp.func = clean;
+            imp.dll = "stub_imports".into();
+        }
+    }
+
     pub fn init_imports(&mut self) {
         if matches!(self.module, Module::Windows(_)) {
             let data_addr = self.add_vtables();
@@ -315,9 +338,10 @@ impl State {
     }
 
     pub fn gather(&mut self, gather: Gather) {
-        let (blocks, report) = gather.run(self);
+        let (blocks, report, jump_targets) = gather.run(self);
         self.blocks = blocks;
         self.report = report;
+        self.jump_targets = jump_targets;
     }
 
     pub fn generate(

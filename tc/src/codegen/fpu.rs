@@ -139,10 +139,7 @@ impl<'a> CodeGen<'a> {
                 self.line(self.set_op(
                     instr,
                     0,
-                    format!(
-                        "ctx.cpu.fpu.round({}) as i{size} as u{size}",
-                        self.fpu_get_reg(0)
-                    ),
+                    format!("ctx.cpu.fpu.to_i{size}({}) as u{size}", self.fpu_get_reg(0)),
                 ));
                 if instr.mnemonic() == Fistp {
                     { let pop = self.fpu_pop(); self.line(pop); }
@@ -190,13 +187,18 @@ impl<'a> CodeGen<'a> {
                 }
             }
 
-            Fimul => {
+            Fimul | Fiadd | Fisub | Fisubr | Fidiv | Fidivr => {
                 let size = op_size(instr, 0);
-                let expr = format!(
-                    "{} * {} as i{size} as f64",
-                    self.fpu_get_reg(0),
-                    self.get_op(instr, 0)
-                );
+                let int = format!("({} as i{size} as f64)", self.get_op(instr, 0));
+                let st0 = self.fpu_get_reg(0);
+                let expr = match instr.mnemonic() {
+                    Fimul => format!("{st0} * {int}"),
+                    Fiadd => format!("{st0} + {int}"),
+                    Fisub => format!("{st0} - {int}"),
+                    Fisubr => format!("{int} - {st0}"),
+                    Fidiv => format!("{st0} / {int}"),
+                    _ => format!("{int} / {st0}"),
+                };
                 self.line(self.fpu_set_reg(0, expr));
             }
 
@@ -205,6 +207,45 @@ impl<'a> CodeGen<'a> {
                     0,
                     format!("{} % {}", self.fpu_get_reg(0), self.fpu_get_reg(1)),
                 ));
+            }
+
+            Fabs => {
+                self.line(self.fpu_set_reg(0, format!("{}.abs()", self.fpu_get_reg(0))));
+            }
+            Frndint => {
+                self.line(self.fpu_set_reg(0, format!("ctx.cpu.fpu.round({})", self.fpu_get_reg(0))));
+            }
+            Fscale => {
+                // st0 * 2^trunc(st1)
+                self.line(self.fpu_set_reg(
+                    0,
+                    format!("{} * 2f64.powf({}.trunc())", self.fpu_get_reg(0), self.fpu_get_reg(1)),
+                ));
+            }
+            F2xm1 => {
+                self.line(self.fpu_set_reg(0, format!("{}.exp2() - 1.0", self.fpu_get_reg(0))));
+            }
+            Fyl2x => {
+                // st1 = st1 * log2(st0), then pop
+                let expr = format!("{} * {}.log2()", self.fpu_get_reg(1), self.fpu_get_reg(0));
+                self.line(self.fpu_set_reg(1, expr));
+                { let pop = self.fpu_pop(); self.line(pop); }
+            }
+            Fptan => {
+                self.line(self.fpu_set_reg(0, format!("{}.tan()", self.fpu_get_reg(0))));
+                let push = self.fpu_push("1.0".into());
+                self.line(push);
+            }
+            Fldpi | Fldl2e | Fldln2 | Fldl2t | Fldlg2 => {
+                let c = match instr.mnemonic() {
+                    Fldpi => "std::f64::consts::PI",
+                    Fldl2e => "std::f64::consts::LOG2_E",
+                    Fldln2 => "std::f64::consts::LN_2",
+                    Fldl2t => "std::f64::consts::LOG2_10",
+                    _ => "std::f64::consts::LOG10_2",
+                };
+                let push = self.fpu_push(c.into());
+                self.line(push);
             }
 
             Fchs => {

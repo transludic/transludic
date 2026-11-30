@@ -76,6 +76,7 @@ impl kernel32::State {
             recent: [Context::return_from_x86; 4],
         cont_pc: 0,
         redirect: 0,
+        unwinding: false,
         };
         self.next_thread_id += 1;
         self.init_thread(&mut new_ctx, teb(ctx).Peb);

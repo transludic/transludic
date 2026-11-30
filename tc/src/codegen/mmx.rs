@@ -75,16 +75,23 @@ impl<'a> CodeGen<'a> {
             Movd => self.line(self.mmx_set_32(instr, 0, self.mmx_get_32(instr, 1))),
             Movq => self.line(self.mmx_set(instr, 0, self.mmx_get(instr, 1))),
 
-            Pxor => {
-                self.line(self.mmx_set(
-                    instr,
-                    0,
-                    format!("{} ^ {}", self.mmx_get(instr, 0), self.mmx_get(instr, 1)),
-                ));
+            Pxor | Pand | Por | Pandn => {
+                let (a, b) = (self.mmx_get(instr, 0), self.mmx_get(instr, 1));
+                let expr = match instr.mnemonic() {
+                    Pxor => format!("{a} ^ {b}"),
+                    Pand => format!("{a} & {b}"),
+                    Por => format!("{a} | {b}"),
+                    _ => format!("!{a} & {b}"),
+                };
+                self.line(self.mmx_set(instr, 0, expr));
             }
 
             // Binary operations, all implemented with same name as mnemonic.
-            Paddsb | Paddsw | Paddusb | Pmullw | Pmulhw | Psrlw | Packuswb | Psubusb | Psubw | Psraw => {
+            Paddsb | Paddsw | Paddusb | Pmullw | Pmulhw | Psrlw | Packuswb | Psubusb | Psubw
+            | Psraw | Paddb | Paddw | Paddd | Paddusw | Psubb | Psubd | Psubsb | Psubsw
+            | Psubusw | Psllw | Pslld | Psllq | Psrld | Psrlq | Psrad | Pmaddwd | Packsswb
+            | Packssdw | Punpckhbw | Punpckhwd | Punpckhdq | Pcmpeqb | Pcmpeqw | Pcmpeqd
+            | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
                 let func = instr_name(instr);
                 self.line(self.mmx_set(
                     instr,
@@ -97,13 +104,14 @@ impl<'a> CodeGen<'a> {
                 ));
             }
 
-            // Punpcklbw special because it only reads 4 bytes of memory.
-            Punpcklbw => {
+            // The low unpacks only read 4 bytes of memory.
+            Punpcklbw | Punpcklwd | Punpckldq => {
+                let func = instr_name(instr);
                 self.line(self.mmx_set(
                     instr,
                     0,
                     format!(
-                        "punpcklbw({}, {})",
+                        "{func}({}, {})",
                         self.mmx_get_32(instr, 0),
                         self.mmx_get_32(instr, 1)
                     ),

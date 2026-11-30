@@ -94,6 +94,7 @@ impl Context {
     /// `cont_pc` until it returns, then continue at the address it returned to.
     pub fn enter_func(&mut self) -> Cont {
         let pc = self.cont_pc;
+        self.unwinding = false;
         let ret = self.dispatch(pc);
         self.indirect32(ret)
     }
@@ -102,4 +103,16 @@ impl Context {
         // This should never be called; it's a marker that the trampoline loop should stop.
         panic!();
     }
+}
+
+/// Time source for `rdtsc`, installed by the platform layer (nanoseconds, i.e. a 1 GHz TSC).
+static TSC: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+
+pub fn set_tsc_source(f: fn() -> u64) {
+    let _ = TSC.set(f);
+}
+
+#[inline]
+pub fn rdtsc() -> u64 {
+    TSC.get().map_or(0, |f| f())
 }

@@ -121,11 +121,35 @@ impl FPU {
         status.bits()
     }
 
+    /// Round to an integer per the control word's rounding-control field.
     #[inline]
     pub fn round(&self, val: f64) -> f64 {
-        // TODO: rounding modes?
-        // This implements default rounding mode of round towards even.
-        val.round_ties_even()
+        match (self.control >> 10) & 3 {
+            0 => val.round_ties_even(),
+            1 => val.floor(),
+            2 => val.ceil(),
+            _ => val.trunc(),
+        }
+    }
+
+    /// fist/fistp to a 32-bit integer: the rounded value, or the "integer indefinite"
+    /// 0x80000000 when it's out of range or NaN (where a Rust `as` would saturate).
+    #[inline]
+    pub fn to_i32(&self, val: f64) -> i32 {
+        let r = self.round(val);
+        if r >= -2147483648.0 && r < 2147483648.0 { r as i32 } else { i32::MIN }
+    }
+
+    #[inline]
+    pub fn to_i16(&self, val: f64) -> i16 {
+        let r = self.round(val);
+        if r >= -32768.0 && r < 32768.0 { r as i16 } else { i16::MIN }
+    }
+
+    #[inline]
+    pub fn to_i64(&self, val: f64) -> i64 {
+        let r = self.round(val);
+        if r >= -9.223372036854776e18 && r < 9.223372036854776e18 { r as i64 } else { i64::MIN }
     }
 }
 

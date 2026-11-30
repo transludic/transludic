@@ -89,6 +89,46 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE) -> WindowsModule {
         });
 
     let imports = read_imports(&f, mem);
+    let code = code_range.clone().unwrap();
+
+    // Exported functions are entry points (a DLL is mostly reached through them).
+    let mut exports = Vec::new();
+    if let Some(dir) = f.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::EXPORT) {
+        let image = mem.slice_all(image_base);
+        if let Some(section) = dir.as_slice(image) {
+            let ex = exe::read_exports(section);
+            for rva in ex.fns(image) {
+                let addr = image_base.wrapping_add(rva);
+                if rva != 0 && code.contains(&addr) {
+                    exports.push(addr);
+                }
+            }
+        }
+    }
+    // Every absolute pointer the image contains is listed in its relocations; the ones that
+    // land in code are likely function pointers (vtables, callbacks, function tables).
+    let mut reloc_pointers = Vec::new();
+    if let Some(dir) = f.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::BASERELOC) {
+        let image = mem.slice_all(image_base);
+        if let Some(relocs) = dir.as_slice(image) {
+            exe::apply_relocs(
+                image_base,
+                image_base,
+                relocs,
+                |rva| {
+                    let at = image_base.wrapping_add(rva);
+                    let v = mem.read::<u32>(at);
+                    if code.contains(&v) {
+                        reloc_pointers.push(v);
+                    }
+                    v
+                },
+                |_, _| {},
+            );
+        }
+    }
+    reloc_pointers.sort();
+    reloc_pointers.dedup();
 
     WindowsModule {
         imports,
@@ -98,6 +138,8 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE) -> WindowsModule {
         resources,
         vtables: Default::default(),
         dynamic_exports: Default::default(),
+        exports,
+        reloc_pointers,
     }
 }
 

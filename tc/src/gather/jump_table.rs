@@ -55,6 +55,7 @@ impl<'a> Traverse<'a> {
                 break;
             }
             if valid {
+                self.table_targets.entry(table).or_default().push(target);
                 if direction > 0 {
                     self.queue.enqueue(self.module.local_addr(target));
                 } else {

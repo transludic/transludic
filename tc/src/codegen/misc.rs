@@ -25,8 +25,36 @@ impl<'a> CodeGen<'a> {
             Popad => self.line("ctx.popad();"),
             Mov => self.line(self.set_op(instr, 0, self.get_op(instr, 1))),
 
-            Sete | Setne | Setg | Setge | Setl | Setle | Seta | Setae | Setb | Setbe => {
-                self.line(self.set_op(instr, 0, format!("ctx.{}()", instr_name(instr))))
+            // Conditions are emitted inline (not as ctx methods) so function mode applies them
+            // to its local flags.
+            Sete | Setne | Setg | Setge | Setl | Setle | Seta | Setae | Setb | Setbe | Sets
+            | Setns | Seto | Setno | Setp | Setnp => {
+                let f = |n: &str| format!("ctx.cpu.flags.contains(Flags::{n})");
+                let cond = match instr.mnemonic() {
+                    Sete => f("ZF"),
+                    Setne => format!("!{}", f("ZF")),
+                    Setb => f("CF"),
+                    Setae => format!("!{}", f("CF")),
+                    Seta => format!("(!{} && !{})", f("CF"), f("ZF")),
+                    Setbe => format!("({} || {})", f("CF"), f("ZF")),
+                    Sets => f("SF"),
+                    Setns => format!("!{}", f("SF")),
+                    Setl => format!("({} != {})", f("SF"), f("OF")),
+                    Setge => format!("({} == {})", f("SF"), f("OF")),
+                    Setg => format!("(!{} && {} == {})", f("ZF"), f("SF"), f("OF")),
+                    Setle => format!("({} || {} != {})", f("ZF"), f("SF"), f("OF")),
+                    Seto => f("OF"),
+                    Setno => format!("!{}", f("OF")),
+                    Setp => f("PF"),
+                    _ => format!("!{}", f("PF")),
+                };
+                self.line(self.set_op(instr, 0, format!("({cond}) as u8")))
+            }
+
+            Rdtsc => {
+                self.line("let tsc = rdtsc();");
+                self.line("ctx.cpu.regs.eax = tsc as u32;");
+                self.line("ctx.cpu.regs.edx = (tsc >> 32) as u32;");
             }
 
             Cmp => {
@@ -157,6 +185,8 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("ctx.{}();", instr_name(instr)));
             }
 
+            // Port I/O only exists for DOS; in Windows code it's data decoded as code.
+            In | Out if !self.module.is_dos() => self.todo(instr_name(instr)),
             In => {
                 assert_eq!(instr.op_count(), 2);
 

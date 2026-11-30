@@ -1,9 +1,7 @@
 pub trait Int:
     num_traits::PrimInt + num_traits::ops::overflowing::OverflowingSub + num_traits::WrappingAdd
 {
-    #[inline]
     fn bits() -> usize;
-    #[inline]
     fn low_byte(&self) -> u8;
 
     #[inline]

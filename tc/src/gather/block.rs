@@ -96,7 +96,8 @@ pub struct BlockDecoder<'a, 'b> {
     // Code addresses noticed along the way, processed after the decode loop
     // (decoding borrows self.mem).
     // (table address, entry count if a bounds check revealed it)
-    found_tables: Vec<(u32, Option<usize>)>,
+    /// (jmp instruction address, table address, known length)
+    found_tables: Vec<(u32, u32, Option<usize>)>,
     // Index bounds seen so far in this block, keyed by register.
     index_bounds: HashMap<iced_x86::Register, usize>,
 }
@@ -236,7 +237,8 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             break;
         }
 
-        for (table, count) in self.found_tables.iter().copied() {
+        for (jmp, table, count) in self.found_tables.iter().copied() {
+            self.traverse.jump_table_of.insert(jmp, table);
             let n = self.traverse.scan_jump_table(table, count);
             log::info!("jump table at {table:08x}: {n} entries");
         }
@@ -298,7 +300,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             }
         } else if let Some((table, index)) = is_jump_table_ref(&instr) {
             let count = self.index_bounds.get(&index.full_register()).copied();
-            self.found_tables.push((table, count));
+            self.found_tables.push((instr.ip32(), table, count));
         } else {
             log::warn!("{ip} {instr}  ; indirect via memory");
         }

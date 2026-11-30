@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Result, anyhow, bail};
 mod control_flow;
@@ -186,8 +186,9 @@ pub fn mem_size(instr: &iced_x86::Instruction) -> usize {
         UInt64 | Int64 => 64,
         Float32 => 32,
         Float64 => 64,
-        Packed32_UInt8 => 32,
-        Packed64_Int8 | Packed64_Int16 => 64,
+        Packed32_UInt8 | Packed32_Int8 | Packed32_UInt16 | Packed32_Int16 => 32,
+        Packed64_Int8 | Packed64_Int16 | Packed64_UInt8 | Packed64_UInt16 | Packed64_Int32
+        | Packed64_UInt32 | Packed64_Float32 => 64,
         DwordOffset => 32, // e.g. `call dword ptr [...]`
         s => todo!("{s:?}"),
     }
@@ -225,6 +226,7 @@ pub struct CodeGen<'a> {
     module: &'a Module,
     mem: &'a Memory,
     blocks: &'a HashMap<u32, Block>,
+    jump_targets: &'a HashMap<u32, Vec<u32>>,
     trace: bool,
     /// Translate whole functions instead of single blocks (see func.rs).
     functions: bool,
@@ -234,6 +236,8 @@ pub struct CodeGen<'a> {
     /// Function mode: trust the calling convention (ebx/esi/edi/ebp preserved by callees,
     /// not used to pass values), so only eax/ecx/edx/esp cross calls and returns.
     abi_trust: bool,
+    /// Function mode: why functions using x87 kept the dynamic stack (for the log).
+    fpu_fallbacks: BTreeMap<&'static str, usize>,
     /// Statically-known jump targets with no discovered block; each gets a
     /// panicking stub function so the output still compiles and runs.
     unknown: std::collections::BTreeSet<u32>,
@@ -247,10 +251,12 @@ impl<'a> CodeGen<'a> {
             module: &state.module,
             mem: &state.mem,
             blocks: &state.blocks,
+            jump_targets: &state.jump_targets,
             trace,
             functions,
             fpu_depth: Default::default(),
             abi_trust,
+            fpu_fallbacks: Default::default(),
             unknown: Default::default(),
             buf: Default::default(),
         }
@@ -466,11 +472,14 @@ regs.esp = {stack_pointer:#x};
 
     /// Function mode counterpart of gen_blocks: one Rust function per recovered x86 function.
     fn gen_funcs(&mut self, outdir: &str) -> Result<Vec<String>> {
+        // Codegen gaps are caught per instruction (see gen_func_instr); keep their panic
+        // messages out of the log.
+        std::panic::set_hook(Box::new(|_| {}));
         if self.blocks.values().any(|b| matches!(b.ty, BlockType::Extern(_))) {
             bail!("--extern blocks are not supported with --functions");
         }
         let blocks = self.blocks;
-        let part = func::partition(blocks, self.module.entry_point().to_addr());
+        let part = func::partition(blocks, self.jump_targets, self.module.entry_point().to_addr());
         log::info!(
             "functions: {} functions, {} blocks ({} emitted incl. shared)",
             part.funcs.len(),
@@ -486,8 +495,9 @@ regs.esp = {stack_pointer:#x};
             boundaries.push(self.buf.len());
         }
         log::info!(
-            "functions: x87 stack mapped statically in {static_fpu}; {} return a float",
-            ret_depths.values().filter(|&&d| d == 1).count()
+            "functions: x87 stack mapped statically in {static_fpu}; {} return a float; dynamic: {:?}",
+            ret_depths.values().filter(|&&d| d == 1).count(),
+            self.fpu_fallbacks
         );
         let text = std::mem::replace(&mut self.buf, module_buf);
         let parts = self.write_parts(outdir, text, &boundaries)?;
@@ -573,6 +583,30 @@ regs.esp = {stack_pointer:#x};
         self.line("");
     }
 
+    /// With --stub-imports, a module of import functions that panic when called.
+    fn gen_stub_imports(&mut self) {
+        let Module::Windows(module) = self.module else { return };
+        let mut names: Vec<&str> = module
+            .imports
+            .iter()
+            .filter(|i| i.dll == "stub_imports")
+            .map(|i| i.func.as_str())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        names.sort();
+        names.dedup();
+        self.line("pub mod stub_imports {");
+        self.line("use runtime::*;");
+        for name in names {
+            self.line(format!(
+                "pub fn {name}_stdcall(_ctx: &mut Context) -> Cont {{ panic!(\"import {name} is a stub\") }}"
+            ));
+        }
+        self.line("}");
+    }
+
     pub fn gen_file(&mut self, outdir: &str) -> Result<()> {
         self.line(HEADER);
         if self.module.is_windows() {
@@ -580,6 +614,7 @@ regs.esp = {stack_pointer:#x};
         }
 
         self.gen_init();
+        self.gen_stub_imports();
 
         let parts = self.gen_blocks(outdir)?;
 

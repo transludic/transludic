@@ -55,6 +55,7 @@ pub(crate) use stub;
 
 pub fn load(exe: &EXEData) -> Context {
     host::init();
+    runtime::set_tsc_source(|| host::host().time_ns());
     crate::trace::init(&host::trace_spec());
 
     // Room for the program's image, its heaps and the flat pool games of this
@@ -84,6 +85,7 @@ pub fn load(exe: &EXEData) -> Context {
         recent: [Context::return_from_x86; 4],
         cont_pc: 0,
         redirect: 0,
+        unwinding: false,
     };
     ctx.cpu.regs = regs;
     lock.init_process(&mut ctx);

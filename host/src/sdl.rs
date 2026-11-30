@@ -508,6 +508,11 @@ impl Host {
         unsafe { sdl::timer::SDL_GetTicks() as u32 }
     }
 
+    /// Monotonic time in nanoseconds (for rdtsc).
+    pub fn time_ns(&self) -> u64 {
+        unsafe { sdl::timer::SDL_GetTicksNS() }
+    }
+
     pub fn console_write(&self, text: &[u8]) {
         use std::io::Write;
         std::io::stdout().write_all(text).unwrap();

@@ -94,6 +94,10 @@ struct Args {
     /// them, so only eax/ecx/edx/esp cross calls (unsafe for hand-written asm conventions)
     #[argh(switch)]
     abi_trust: bool,
+    /// route every import to a generated stub that panics (for translating a module whose
+    /// imports winapi doesn't provide, e.g. to check that its code translates and compiles)
+    #[argh(switch)]
+    stub_imports: bool,
 }
 
 fn run() -> anyhow::Result<()> {
@@ -119,8 +123,13 @@ fn run() -> anyhow::Result<()> {
     let buf = std::fs::read(&args.exe).unwrap();
     if args.exe.to_ascii_lowercase().ends_with(".com") {
         state.module = Module::DOS(tc::com::load_com(&mut state.mem, buf));
-    } else if args.exe.to_ascii_lowercase().ends_with(".exe") {
+    } else if args.exe.to_ascii_lowercase().ends_with(".exe")
+        || args.exe.to_ascii_lowercase().ends_with(".dll")
+    {
         state.module = tc::exe::load_exe(&mut state.mem, buf, None);
+        if args.stub_imports {
+            state.stub_imports();
+        }
         state.init_imports();
     } else {
         anyhow::bail!("unexpected file extension");
@@ -191,11 +200,19 @@ fn run() -> anyhow::Result<()> {
         entry_points.push(tc::EntryPoint::Range(range));
     }
 
+    let mut candidates = Vec::new();
+    if let Module::Windows(m) = &state.module {
+        entry_points.extend(m.exports.iter().map(|&a| tc::EntryPoint::Single(IP::Flat(a))));
+        candidates = m.reloc_pointers.clone();
+        log::info!("{} exports, {} relocated code pointers", m.exports.len(), candidates.len());
+    }
+
     state.gather(tc::Gather {
         scan_immediates: args.scan_immediates,
         scan_memory: args.scan_memory,
         scan_prologues: args.scan_prologues,
         entry_points,
+        candidates,
     });
 
     state.generate(args.trace, args.functions, args.abi_trust, &args.out)

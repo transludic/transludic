@@ -112,6 +112,17 @@ impl Host {
         todo!()
     }
 
+    /// Monotonic time in nanoseconds (for rdtsc); performance.now() has microsecond-ish
+    /// resolution.
+    pub fn time_ns(&self) -> u64 {
+        (js_sys::global()
+            .unchecked_into::<web_sys::WorkerGlobalScope>()
+            .performance()
+            .unwrap()
+            .now()
+            * 1e6) as u64
+    }
+
     pub fn time(&self) -> u32 {
         js_sys::global()
             .unchecked_into::<web_sys::WorkerGlobalScope>()
