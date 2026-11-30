@@ -7,9 +7,13 @@ edition = "2024"
 bitflags = { workspace = true }
 bitflags-derive = { workspace = true }
 exe = { workspace = true }
+glow = "0.18.0"
 host = { workspace = true }
 log = { workspace = true }
 runtime = { workspace = true }
 widestring = { workspace = true }
 win32-derive = { path = "../derive" }
 zerocopy = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+khronos-egl = { version = "6.0.0", features = ["dynamic"] }

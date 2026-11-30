@@ -1,0 +1,542 @@
+//! The GL 1.x front end: the fixed-function state OpenGlDrv uses, with immediate mode
+//! (glBegin/glEnd) and client-side vertex arrays turned into triangle batches. Draws are
+//! appended to the pending batch; any state change flushes it first, so consecutive draws
+//! with the same state become one draw call.
+
+#![allow(non_snake_case)]
+
+use super::render::{Draw, Renderer, Vertex};
+use crate::Context;
+use std::cell::RefCell;
+
+// Enums used here (the rest pass straight through to GLES, which shares them).
+const GL_TEXTURE_2D: u32 = 0x0de1;
+const GL_ALPHA_TEST: u32 = 0x0bc0;
+const GL_VERTEX_ARRAY: u32 = 0x8074;
+const GL_COLOR_ARRAY: u32 = 0x8076;
+const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078;
+const GL_MODELVIEW: u32 = 0x1700;
+const GL_PROJECTION: u32 = 0x1701;
+const GL_FLOAT: u32 = 0x1406;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+/// Capabilities GLES has; others (fog, lighting, texture gen...) are fixed-function only.
+const GLES_CAPS: [u32; 7] = [0x0be2, 0x0b71, 0x0b44, 0x8037, 0x0c11, 0x0bd0, 0x0b90]; // blend depth cull offset scissor dither stencil
+
+/// A client array set with gl*Pointer.
+#[derive(Clone, Copy, Default)]
+struct Array {
+    enabled: bool,
+    size: u32,
+    ty: u32,
+    stride: u32,
+    ptr: u32,
+}
+
+pub struct Gl {
+    pub r: Renderer,
+    pending: Vec<Vertex>,
+    texturing: bool,
+    bound: u32,
+    alpha_test: bool,
+    alpha_func: u32,
+    alpha_ref: f32,
+    matrix_mode: u32,
+    modelview: [f32; 16],
+    projection: [f32; 16],
+    color: [f32; 4],
+    uv: [f32; 2],
+    /// Between glBegin and glEnd: the mode and the vertices so far.
+    immediate: Option<(u32, Vec<Vertex>)>,
+    vertex_array: Array,
+    color_array: Array,
+    uv_array: Array,
+    frame: Vec<u8>,
+}
+
+thread_local! {
+    pub static GL: RefCell<Option<Gl>> = const { RefCell::new(None) };
+}
+
+/// Run `f` on the current context (OpenGlDrv only calls GL with one current).
+fn with<R: Default>(f: impl FnOnce(&mut Gl) -> R) -> R {
+    GL.with_borrow_mut(|g| g.as_mut().map(f).unwrap_or_default())
+}
+
+/// A state change: draw what's pending with the old state, then apply `f`.
+fn change(f: impl FnOnce(&mut Gl)) {
+    with(|g| {
+        g.flush();
+        f(g)
+    })
+}
+
+const IDENTITY: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+
+/// Column-major a * b, as GL composes matrices.
+fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    std::array::from_fn(|i| {
+        let (c, r) = (i / 4, i % 4);
+        (0..4).map(|k| a[k * 4 + r] * b[c * 4 + k]).sum()
+    })
+}
+
+impl Gl {
+    pub fn new(r: Renderer) -> Self {
+        Gl {
+            r,
+            pending: Vec::new(),
+            texturing: false,
+            bound: 0,
+            alpha_test: false,
+            alpha_func: 0x207, // GL_ALWAYS
+            alpha_ref: 0.,
+            matrix_mode: GL_MODELVIEW,
+            modelview: IDENTITY,
+            projection: IDENTITY,
+            color: [1.; 4],
+            uv: [0.; 2],
+            immediate: None,
+            vertex_array: Array::default(),
+            color_array: Array::default(),
+            uv_array: Array::default(),
+            frame: Vec::new(),
+        }
+    }
+
+    pub fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let d = Draw {
+            mvp: mul(&self.projection, &self.modelview),
+            texture: self.texturing.then_some(self.bound),
+            alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
+            alpha_ref: self.alpha_ref,
+        };
+        self.r.draw(&d, &self.pending);
+        self.pending.clear();
+    }
+
+    fn matrix(&mut self) -> &mut [f32; 16] {
+        if self.matrix_mode == GL_PROJECTION { &mut self.projection } else { &mut self.modelview }
+    }
+
+    fn mult_matrix(&mut self, m: &[f32; 16]) {
+        let cur = *self.matrix();
+        *self.matrix() = mul(&cur, m);
+    }
+
+    /// Append a primitive as triangles.
+    fn add(&mut self, mode: u32, v: &[Vertex]) {
+        let n = v.len();
+        let tri = |p: &mut Vec<Vertex>, a: usize, b: usize, c: usize| p.extend([v[a], v[b], v[c]]);
+        let p = &mut self.pending;
+        match mode {
+            4 => p.extend_from_slice(&v[..n / 3 * 3]),              // GL_TRIANGLES
+            6 | 9 => (1..n.saturating_sub(1)).for_each(|i| tri(p, 0, i, i + 1)), // FAN, POLYGON
+            5 => (0..n.saturating_sub(2)).for_each(|i| {             // TRIANGLE_STRIP
+                if i % 2 == 0 { tri(p, i, i + 1, i + 2) } else { tri(p, i + 1, i, i + 2) }
+            }),
+            7 => (0..n / 4).for_each(|q| {                            // QUADS
+                tri(p, 4 * q, 4 * q + 1, 4 * q + 2);
+                tri(p, 4 * q, 4 * q + 2, 4 * q + 3);
+            }),
+            8 => (0..n.saturating_sub(2) / 2).for_each(|q| {          // QUAD_STRIP
+                let i = 2 * q;
+                tri(p, i, i + 1, i + 3);
+                tri(p, i, i + 3, i + 2);
+            }),
+            _ => log::warn!("OpenGL: primitive {mode} not drawn"),
+        }
+    }
+
+    fn vertex(&mut self, x: f32, y: f32, z: f32, w: f32) {
+        let v = [x, y, z, w, self.uv[0], self.uv[1], self.color[0], self.color[1], self.color[2], self.color[3]];
+        if let Some((_, vs)) = &mut self.immediate {
+            vs.push(v);
+        }
+    }
+}
+
+/// Element `i` of a client array as floats (unsigned bytes are normalized, as for colors).
+fn read_array(ctx: &Context, a: &Array, i: u32, out: &mut [f32]) {
+    let elem = match a.ty {
+        GL_UNSIGNED_BYTE => 1,
+        _ => 4,
+    };
+    let stride = if a.stride != 0 { a.stride } else { a.size * elem };
+    let base = a.ptr + i * stride;
+    for k in 0..a.size.min(out.len() as u32) {
+        out[k as usize] = match a.ty {
+            GL_FLOAT => ctx.memory.read::<f32>(base + 4 * k),
+            GL_UNSIGNED_BYTE => ctx.memory.read::<u8>(base + k) as f32 / 255.,
+            t => {
+                log::warn!("OpenGL: array type {t:#x}");
+                0.
+            }
+        };
+    }
+}
+
+fn read_f32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
+    std::array::from_fn(|i| ctx.memory.read::<f32>(p + 4 * i as u32))
+}
+
+/// Present the frame: natively, read it back into the window; the browser shows its canvas.
+pub fn swap_buffers(ctx: &mut Context) {
+    let frame = GL.with_borrow_mut(|g| {
+        let g = g.as_mut()?;
+        g.flush();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut frame = std::mem::take(&mut g.frame);
+            g.r.read_frame(&mut frame);
+            return Some((frame, g.r.width, g.r.height));
+        }
+        #[allow(unreachable_code)]
+        None
+    });
+    if let Some((frame, w, h)) = frame {
+        crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
+        GL.with_borrow_mut(|g| g.as_mut().map(|g| g.frame = frame));
+    }
+}
+
+// ---- Entry points.
+
+#[win32_derive::dllexport]
+pub fn glBegin(_ctx: &mut Context, mode: u32) {
+    with(|g| g.immediate = Some((mode, Vec::new())));
+}
+
+#[win32_derive::dllexport]
+pub fn glEnd(_ctx: &mut Context) {
+    with(|g| {
+        if let Some((mode, vs)) = g.immediate.take() {
+            g.add(mode, &vs);
+        }
+    });
+}
+
+#[win32_derive::dllexport]
+pub fn glVertex2f(_ctx: &mut Context, x: f32, y: f32) {
+    with(|g| g.vertex(x, y, 0., 1.));
+}
+
+#[win32_derive::dllexport]
+pub fn glVertex3f(_ctx: &mut Context, x: f32, y: f32, z: f32) {
+    with(|g| g.vertex(x, y, z, 1.));
+}
+
+#[win32_derive::dllexport]
+pub fn glVertex3fv(ctx: &mut Context, v: u32) {
+    let [x, y, z] = read_f32s(ctx, v);
+    with(|g| g.vertex(x, y, z, 1.));
+}
+
+#[win32_derive::dllexport]
+pub fn glTexCoord2f(_ctx: &mut Context, s: f32, t: f32) {
+    with(|g| g.uv = [s, t]);
+}
+
+#[win32_derive::dllexport]
+pub fn glTexCoord2fv(ctx: &mut Context, v: u32) {
+    let uv = read_f32s(ctx, v);
+    with(|g| g.uv = uv);
+}
+
+#[win32_derive::dllexport]
+pub fn glColor3f(_ctx: &mut Context, r: f32, gr: f32, b: f32) {
+    with(|g| g.color = [r, gr, b, 1.]);
+}
+
+#[win32_derive::dllexport]
+pub fn glColor4f(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
+    with(|g| g.color = [r, gr, b, a]);
+}
+
+#[win32_derive::dllexport]
+pub fn glColor3fv(ctx: &mut Context, v: u32) {
+    let [r, gr, b] = read_f32s(ctx, v);
+    with(|g| g.color = [r, gr, b, 1.]);
+}
+
+#[win32_derive::dllexport]
+pub fn glColor4fv(ctx: &mut Context, v: u32) {
+    let c = read_f32s(ctx, v);
+    with(|g| g.color = c);
+}
+
+#[win32_derive::dllexport]
+pub fn glColor4ub(_ctx: &mut Context, r: u32, gr: u32, b: u32, a: u32) {
+    let f = |x: u32| (x & 0xff) as f32 / 255.;
+    with(|g| g.color = [f(r), f(gr), f(b), f(a)]);
+}
+
+#[win32_derive::dllexport]
+pub fn glColor4ubv(ctx: &mut Context, v: u32) {
+    let c: [f32; 4] = std::array::from_fn(|i| ctx.memory.read::<u8>(v + i as u32) as f32 / 255.);
+    with(|g| g.color = c);
+}
+
+#[win32_derive::dllexport]
+pub fn glEnableClientState(_ctx: &mut Context, array: u32) {
+    set_client_state(array, true);
+}
+
+#[win32_derive::dllexport]
+pub fn glDisableClientState(_ctx: &mut Context, array: u32) {
+    set_client_state(array, false);
+}
+
+fn set_client_state(array: u32, on: bool) {
+    with(|g| match array {
+        GL_VERTEX_ARRAY => g.vertex_array.enabled = on,
+        GL_COLOR_ARRAY => g.color_array.enabled = on,
+        GL_TEXTURE_COORD_ARRAY => g.uv_array.enabled = on,
+        _ => {}
+    });
+}
+
+fn set_pointer(which: u32, size: i32, ty: u32, stride: i32, ptr: u32) {
+    let a = Array { enabled: false, size: size as u32, ty, stride: stride as u32, ptr };
+    with(|g| {
+        let slot = match which {
+            GL_VERTEX_ARRAY => &mut g.vertex_array,
+            GL_COLOR_ARRAY => &mut g.color_array,
+            _ => &mut g.uv_array,
+        };
+        *slot = Array { enabled: slot.enabled, ..a };
+    });
+}
+
+#[win32_derive::dllexport]
+pub fn glVertexPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, ptr: u32) {
+    set_pointer(GL_VERTEX_ARRAY, size, ty, stride, ptr);
+}
+
+#[win32_derive::dllexport]
+pub fn glColorPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, ptr: u32) {
+    set_pointer(GL_COLOR_ARRAY, size, ty, stride, ptr);
+}
+
+#[win32_derive::dllexport]
+pub fn glTexCoordPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, ptr: u32) {
+    set_pointer(GL_TEXTURE_COORD_ARRAY, size, ty, stride, ptr);
+}
+
+#[win32_derive::dllexport]
+pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
+    with(|g| {
+        if !g.vertex_array.enabled {
+            return;
+        }
+        let vs: Vec<Vertex> = (first.max(0) as u32..(first + count).max(0) as u32)
+            .map(|i| {
+                let mut pos = [0., 0., 0., 1.];
+                read_array(ctx, &g.vertex_array, i, &mut pos);
+                let mut uv = g.uv;
+                if g.uv_array.enabled {
+                    read_array(ctx, &g.uv_array, i, &mut uv);
+                }
+                let mut c = g.color;
+                if g.color_array.enabled {
+                    read_array(ctx, &g.color_array, i, &mut c);
+                }
+                [pos[0], pos[1], pos[2], pos[3], uv[0], uv[1], c[0], c[1], c[2], c[3]]
+            })
+            .collect();
+        g.add(mode, &vs);
+    });
+}
+
+#[win32_derive::dllexport]
+pub fn glEnable(_ctx: &mut Context, cap: u32) {
+    set_cap(cap, true);
+}
+
+#[win32_derive::dllexport]
+pub fn glDisable(_ctx: &mut Context, cap: u32) {
+    set_cap(cap, false);
+}
+
+fn set_cap(cap: u32, on: bool) {
+    change(|g| match cap {
+        GL_TEXTURE_2D => g.texturing = on,
+        GL_ALPHA_TEST => g.alpha_test = on,
+        c if GLES_CAPS.contains(&c) => unsafe {
+            use glow::HasContext;
+            if on { g.r.gl.enable(c) } else { g.r.gl.disable(c) }
+        },
+        _ => {}
+    });
+}
+
+#[win32_derive::dllexport]
+pub fn glAlphaFunc(_ctx: &mut Context, func: u32, r: f32) {
+    change(|g| (g.alpha_func, g.alpha_ref) = (func, r));
+}
+
+#[win32_derive::dllexport]
+pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
+    with(|g| {
+        if g.bound != texture {
+            g.flush();
+            g.bound = texture;
+        }
+    });
+}
+
+#[win32_derive::dllexport]
+pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
+    let names: Vec<u32> = (0..n.max(0) as u32).map(|i| ctx.memory.read::<u32>(textures + 4 * i)).collect();
+    change(|g| names.iter().for_each(|&t| g.r.delete_texture(t)));
+}
+
+/// Bytes per pixel of the client formats OpenGlDrv uploads (all GL_UNSIGNED_BYTE).
+fn format_bytes(format: u32, ty: u32) -> Option<u32> {
+    if ty != GL_UNSIGNED_BYTE {
+        return None;
+    }
+    match format {
+        0x1908 => Some(4),          // GL_RGBA
+        0x1907 => Some(3),          // GL_RGB
+        0x1906 | 0x1909 => Some(1), // GL_ALPHA, GL_LUMINANCE
+        0x190a => Some(2),          // GL_LUMINANCE_ALPHA
+        _ => None,
+    }
+}
+
+fn upload(ctx: &Context, level: i32, offset: Option<(i32, i32)>, w: i32, h: i32, format: u32, ty: u32, pixels: u32) {
+    let Some(bpp) = format_bytes(format, ty) else {
+        log::warn!("OpenGL: texture format {format:#x}/{ty:#x} not supported");
+        return;
+    };
+    let row = (w as u32 * bpp + 3) & !3; // GL_UNPACK_ALIGNMENT 4
+    let data = (pixels != 0).then(|| &ctx.memory.bytes[pixels as usize..][..(row * h as u32) as usize]);
+    change(|g| {
+        let name = g.bound;
+        g.r.upload(name, level, offset, w, h, format, data)
+    });
+}
+
+#[win32_derive::dllexport]
+pub fn glTexImage2D(ctx: &mut Context, target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, ty: u32, pixels: u32) {
+    upload(ctx, level, None, w, h, format, ty, pixels);
+}
+
+#[win32_derive::dllexport]
+pub fn glTexSubImage2D(ctx: &mut Context, target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, pixels: u32) {
+    upload(ctx, level, Some((x, y)), w, h, format, ty, pixels);
+}
+
+#[win32_derive::dllexport]
+pub fn glTexParameteri(_ctx: &mut Context, target: u32, pname: u32, value: i32) {
+    change(|g| {
+        let name = g.bound;
+        g.r.tex_parameter(name, pname, value)
+    });
+}
+
+#[win32_derive::dllexport]
+pub fn glMatrixMode(_ctx: &mut Context, mode: u32) {
+    with(|g| g.matrix_mode = mode);
+}
+
+#[win32_derive::dllexport]
+pub fn glLoadIdentity(_ctx: &mut Context) {
+    change(|g| *g.matrix() = IDENTITY);
+}
+
+#[win32_derive::dllexport]
+pub fn glLoadMatrixf(ctx: &mut Context, m: u32) {
+    let m = read_f32s(ctx, m);
+    change(|g| *g.matrix() = m);
+}
+
+#[win32_derive::dllexport]
+pub fn glMultMatrixf(ctx: &mut Context, m: u32) {
+    let m = read_f32s(ctx, m);
+    change(|g| g.mult_matrix(&m));
+}
+
+#[win32_derive::dllexport]
+pub fn glFrustum(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) {
+    let m = [
+        2. * n / (r - l), 0., 0., 0.,
+        0., 2. * n / (t - b), 0., 0.,
+        (r + l) / (r - l), (t + b) / (t - b), -(f + n) / (f - n), -1.,
+        0., 0., -2. * f * n / (f - n), 0.,
+    ]
+    .map(|x| x as f32);
+    change(|g| g.mult_matrix(&m));
+}
+
+#[win32_derive::dllexport]
+pub fn glOrtho(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) {
+    let m = [
+        2. / (r - l), 0., 0., 0.,
+        0., 2. / (t - b), 0., 0.,
+        0., 0., -2. / (f - n), 0.,
+        -(r + l) / (r - l), -(t + b) / (t - b), -(f + n) / (f - n), 1.,
+    ]
+    .map(|x| x as f32);
+    change(|g| g.mult_matrix(&m));
+}
+
+// ---- State GLES shares: flush, then pass it on.
+
+#[win32_derive::dllexport]
+pub fn glBlendFunc(_ctx: &mut Context, s: u32, d: u32) {
+    change(|g| unsafe { glow::HasContext::blend_func(&g.r.gl, s, d) });
+}
+
+#[win32_derive::dllexport]
+pub fn glDepthFunc(_ctx: &mut Context, f: u32) {
+    change(|g| unsafe { glow::HasContext::depth_func(&g.r.gl, f) });
+}
+
+#[win32_derive::dllexport]
+pub fn glDepthMask(_ctx: &mut Context, m: u32) {
+    change(|g| unsafe { glow::HasContext::depth_mask(&g.r.gl, m != 0) });
+}
+
+#[win32_derive::dllexport]
+pub fn glDepthRange(_ctx: &mut Context, n: f64, f: f64) {
+    change(|g| unsafe { glow::HasContext::depth_range_f32(&g.r.gl, n as f32, f as f32) });
+}
+
+#[win32_derive::dllexport]
+pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
+    change(|g| unsafe { glow::HasContext::polygon_offset(&g.r.gl, factor, units) });
+}
+
+#[win32_derive::dllexport]
+pub fn glViewport(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
+    change(|g| unsafe { glow::HasContext::viewport(&g.r.gl, x, y, w, h) });
+}
+
+#[win32_derive::dllexport]
+pub fn glScissor(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
+    change(|g| unsafe { glow::HasContext::scissor(&g.r.gl, x, y, w, h) });
+}
+
+#[win32_derive::dllexport]
+pub fn glCullFace(_ctx: &mut Context, mode: u32) {
+    change(|g| unsafe { glow::HasContext::cull_face(&g.r.gl, mode) });
+}
+
+#[win32_derive::dllexport]
+pub fn glClearColor(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
+    change(|g| unsafe { glow::HasContext::clear_color(&g.r.gl, r, gr, b, a) });
+}
+
+#[win32_derive::dllexport]
+pub fn glClearDepth(_ctx: &mut Context, d: f64) {
+    change(|g| unsafe { glow::HasContext::clear_depth_f32(&g.r.gl, d as f32) });
+}
+
+#[win32_derive::dllexport]
+pub fn glClear(_ctx: &mut Context, mask: u32) {
+    change(|g| unsafe { glow::HasContext::clear(&g.r.gl, mask) });
+}

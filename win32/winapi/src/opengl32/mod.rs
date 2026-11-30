@@ -8,6 +8,13 @@
 use crate::Context;
 use std::sync::Mutex;
 
+#[cfg(not(target_family = "wasm"))]
+mod egl;
+mod front;
+mod render;
+pub use front::*;
+use render::Renderer;
+
 /// Every name OpenGlDrv resolves; UE1 disables OpenGL if any of them is missing.
 pub const EXPORTS: &[&str] = &[
     "glAccum",
@@ -488,7 +495,27 @@ const HGLRC: u32 = 0x6c_0001;
 
 #[win32_derive::dllexport]
 pub fn wglCreateContext(_ctx: &mut Context, hdc: u32) -> u32 {
-    HGLRC
+    let made = GL.with_borrow_mut(|g| {
+        if g.is_none() {
+            match create_renderer() {
+                Ok(r) => *g = Some(Gl::new(r)),
+                Err(e) => log::error!("OpenGL: {e}"),
+            }
+        }
+        g.is_some()
+    });
+    if made { HGLRC } else { 0 }
+}
+
+fn create_renderer() -> Result<Renderer, String> {
+    let (w, h) = crate::user32::host_window_size().ok_or("no window")?;
+    #[cfg(not(target_family = "wasm"))]
+    let gl = egl::create()?;
+    #[cfg(target_family = "wasm")]
+    let gl: glow::Context = return Err("WebGL context: not yet".into());
+    let r = Renderer::new(gl, w, h)?;
+    log::info!("OpenGL: {w}x{h} renderer ready");
+    Ok(r)
 }
 
 #[win32_derive::dllexport]
@@ -523,385 +550,441 @@ pub fn wglGetProcAddress(_ctx: &mut Context, name: u32) -> u32 {
     0
 }
 
-// ---- No-op drawing and state for the first pass.
 
-#[win32_derive::dllexport]
-pub fn glBegin(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glEnd(_ctx: &mut Context) {}
-
-#[win32_derive::dllexport]
-pub fn glVertex2f(_ctx: &mut Context, a0: f32, a1: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glVertex3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glVertex4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glVertex2fv(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glVertex3fv(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glVertex4fv(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexCoord2f(_ctx: &mut Context, a0: f32, a1: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexCoord2fv(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexCoord3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexCoord4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glColor3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glColor4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glColor3fv(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glColor4fv(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glColor3ub(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glColor4ub(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glColor3ubv(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glColor4ubv(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glNormal3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glNormal3fv(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glBindTexture(_ctx: &mut Context, a0: u32, a1: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glDeleteTextures(_ctx: &mut Context, a0: i32, a1: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexImage1D(_ctx: &mut Context, a0: u32, a1: i32, a2: i32, a3: i32, a4: i32, a5: u32, a6: u32, a7: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexImage2D(_ctx: &mut Context, a0: u32, a1: i32, a2: i32, a3: i32, a4: i32, a5: i32, a6: u32, a7: u32, a8: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexSubImage2D(_ctx: &mut Context, a0: u32, a1: i32, a2: i32, a3: i32, a4: i32, a5: i32, a6: u32, a7: u32, a8: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexParameteri(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexEnvi(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {}
 
-#[win32_derive::dllexport]
-pub fn glTexEnvf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexEnviv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexEnvfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexGeni(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexGenf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
-
-#[win32_derive::dllexport]
-pub fn glTexGenfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glBlendFunc(_ctx: &mut Context, a0: u32, a1: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glEnable(_ctx: &mut Context, a0: u32) {}
+static COUNTS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 
-#[win32_derive::dllexport]
-pub fn glDisable(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glDepthFunc(_ctx: &mut Context, a0: u32) {}
+fn count(name: &'static str) {
+    let mut c = COUNTS.lock().unwrap();
+    match c.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, k)) => *k += 1,
+        None => c.push((name, 1)),
+    }
+}
 
-#[win32_derive::dllexport]
-pub fn glDepthMask(_ctx: &mut Context, a0: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glAlphaFunc(_ctx: &mut Context, a0: u32, a1: f32) {}
+/// Called per SwapBuffers: every 500 frames, log GL calls per frame.
+pub fn frame_done() {
+    static FRAMES: Mutex<u64> = Mutex::new(0);
+    let mut f = FRAMES.lock().unwrap();
+    *f += 1;
+    if *f % 500 == 0 {
+        let mut c = COUNTS.lock().unwrap();
+        c.sort_by_key(|(_, k)| std::cmp::Reverse(*k));
+        let line: Vec<String> = c.iter().map(|(n, k)| format!("{n} {:.1}", *k as f64 / 500.0)).collect();
+        log::info!("GL calls per frame: {}", line.join(", "));
+        c.clear();
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glClear(_ctx: &mut Context, a0: u32) {}
+pub fn glVertex4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
+    count("glVertex4f");
+}
 
 #[win32_derive::dllexport]
-pub fn glClearColor(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
+pub fn glVertex2fv(_ctx: &mut Context, a0: u32) {
+    count("glVertex2fv");
+}
 
 #[win32_derive::dllexport]
-pub fn glClearDepth(_ctx: &mut Context, a0: f64) {}
+pub fn glVertex4fv(_ctx: &mut Context, a0: u32) {
+    count("glVertex4fv");
+}
 
 #[win32_derive::dllexport]
-pub fn glClearStencil(_ctx: &mut Context, a0: i32) {}
+pub fn glTexCoord3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
+    count("glTexCoord3f");
+}
 
 #[win32_derive::dllexport]
-pub fn glViewport(_ctx: &mut Context, a0: i32, a1: i32, a2: i32, a3: i32) {}
+pub fn glTexCoord4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
+    count("glTexCoord4f");
+}
 
 #[win32_derive::dllexport]
-pub fn glScissor(_ctx: &mut Context, a0: i32, a1: i32, a2: i32, a3: i32) {}
+pub fn glColor3ub(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    count("glColor3ub");
+}
 
 #[win32_derive::dllexport]
-pub fn glMatrixMode(_ctx: &mut Context, a0: u32) {}
+pub fn glColor3ubv(_ctx: &mut Context, a0: u32) {
+    count("glColor3ubv");
+}
 
 #[win32_derive::dllexport]
-pub fn glLoadIdentity(_ctx: &mut Context) {}
+pub fn glNormal3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
+    count("glNormal3f");
+}
 
 #[win32_derive::dllexport]
-pub fn glLoadMatrixf(_ctx: &mut Context, a0: u32) {}
+pub fn glNormal3fv(_ctx: &mut Context, a0: u32) {
+    count("glNormal3fv");
+}
 
 #[win32_derive::dllexport]
-pub fn glLoadMatrixd(_ctx: &mut Context, a0: u32) {}
+pub fn glTexImage1D(_ctx: &mut Context, a0: u32, a1: i32, a2: i32, a3: i32, a4: i32, a5: u32, a6: u32, a7: u32) {
+    count("glTexImage1D");
+}
 
 #[win32_derive::dllexport]
-pub fn glMultMatrixf(_ctx: &mut Context, a0: u32) {}
+pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
+    count("glTexParameterf");
+}
 
 #[win32_derive::dllexport]
-pub fn glMultMatrixd(_ctx: &mut Context, a0: u32) {}
+pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    count("glTexParameteriv");
+}
 
 #[win32_derive::dllexport]
-pub fn glOrtho(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64) {}
+pub fn glTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    count("glTexParameterfv");
+}
 
 #[win32_derive::dllexport]
-pub fn glFrustum(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64) {}
+pub fn glTexEnvi(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {
+    count("glTexEnvi");
+}
 
 #[win32_derive::dllexport]
-pub fn glTranslatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
+pub fn glTexEnvf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
+    count("glTexEnvf");
+}
 
 #[win32_derive::dllexport]
-pub fn glTranslated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {}
+pub fn glTexEnviv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    count("glTexEnviv");
+}
 
 #[win32_derive::dllexport]
-pub fn glScalef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
+pub fn glTexEnvfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    count("glTexEnvfv");
+}
 
 #[win32_derive::dllexport]
-pub fn glScaled(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {}
+pub fn glTexGeni(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {
+    count("glTexGeni");
+}
 
 #[win32_derive::dllexport]
-pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
+pub fn glTexGenf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
+    count("glTexGenf");
+}
 
 #[win32_derive::dllexport]
-pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {}
+pub fn glTexGenfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    count("glTexGenfv");
+}
 
 #[win32_derive::dllexport]
-pub fn glPushMatrix(_ctx: &mut Context) {}
+pub fn glClearStencil(_ctx: &mut Context, a0: i32) {
+    count("glClearStencil");
+}
 
 #[win32_derive::dllexport]
-pub fn glPopMatrix(_ctx: &mut Context) {}
+pub fn glLoadMatrixd(_ctx: &mut Context, a0: u32) {
+    count("glLoadMatrixd");
+}
 
 #[win32_derive::dllexport]
-pub fn glPolygonOffset(_ctx: &mut Context, a0: f32, a1: f32) {}
+pub fn glMultMatrixd(_ctx: &mut Context, a0: u32) {
+    count("glMultMatrixd");
+}
 
 #[win32_derive::dllexport]
-pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {}
+pub fn glTranslatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
+    count("glTranslatef");
+}
 
 #[win32_derive::dllexport]
-pub fn glShadeModel(_ctx: &mut Context, a0: u32) {}
+pub fn glTranslated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
+    count("glTranslated");
+}
 
 #[win32_derive::dllexport]
-pub fn glCullFace(_ctx: &mut Context, a0: u32) {}
+pub fn glScalef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
+    count("glScalef");
+}
 
 #[win32_derive::dllexport]
-pub fn glFrontFace(_ctx: &mut Context, a0: u32) {}
+pub fn glScaled(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
+    count("glScaled");
+}
 
 #[win32_derive::dllexport]
-pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
+    count("glRotatef");
+}
 
 #[win32_derive::dllexport]
-pub fn glPixelStorei(_ctx: &mut Context, a0: u32, a1: i32) {}
+pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {
+    count("glRotated");
+}
 
 #[win32_derive::dllexport]
-pub fn glPixelStoref(_ctx: &mut Context, a0: u32, a1: f32) {}
+pub fn glPushMatrix(_ctx: &mut Context) {
+    count("glPushMatrix");
+}
 
 #[win32_derive::dllexport]
-pub fn glReadPixels(_ctx: &mut Context, a0: i32, a1: i32, a2: i32, a3: i32, a4: u32, a5: u32, a6: u32) {}
+pub fn glPopMatrix(_ctx: &mut Context) {
+    count("glPopMatrix");
+}
 
 #[win32_derive::dllexport]
-pub fn glFlush(_ctx: &mut Context) {}
+pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
+    count("glColorMask");
+}
 
 #[win32_derive::dllexport]
-pub fn glFinish(_ctx: &mut Context) {}
+pub fn glShadeModel(_ctx: &mut Context, a0: u32) {
+    count("glShadeModel");
+}
 
 #[win32_derive::dllexport]
-pub fn glDepthRange(_ctx: &mut Context, a0: f64, a1: f64) {}
+pub fn glFrontFace(_ctx: &mut Context, a0: u32) {
+    count("glFrontFace");
+}
 
 #[win32_derive::dllexport]
-pub fn glFogf(_ctx: &mut Context, a0: u32, a1: f32) {}
+pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {
+    count("glHint");
+}
 
 #[win32_derive::dllexport]
-pub fn glFogi(_ctx: &mut Context, a0: u32, a1: i32) {}
+pub fn glPixelStorei(_ctx: &mut Context, a0: u32, a1: i32) {
+    count("glPixelStorei");
+}
 
 #[win32_derive::dllexport]
-pub fn glFogfv(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glPixelStoref(_ctx: &mut Context, a0: u32, a1: f32) {
+    count("glPixelStoref");
+}
 
 #[win32_derive::dllexport]
-pub fn glFogiv(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glReadPixels(_ctx: &mut Context, a0: i32, a1: i32, a2: i32, a3: i32, a4: u32, a5: u32, a6: u32) {
+    count("glReadPixels");
+}
 
 #[win32_derive::dllexport]
-pub fn glLineWidth(_ctx: &mut Context, a0: f32) {}
+pub fn glFlush(_ctx: &mut Context) {
+    count("glFlush");
+}
 
 #[win32_derive::dllexport]
-pub fn glPointSize(_ctx: &mut Context, a0: f32) {}
+pub fn glFinish(_ctx: &mut Context) {
+    count("glFinish");
+}
 
 #[win32_derive::dllexport]
-pub fn glPolygonMode(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glFogf(_ctx: &mut Context, a0: u32, a1: f32) {
+    count("glFogf");
+}
 
 #[win32_derive::dllexport]
-pub fn glEnableClientState(_ctx: &mut Context, a0: u32) {}
+pub fn glFogi(_ctx: &mut Context, a0: u32, a1: i32) {
+    count("glFogi");
+}
 
 #[win32_derive::dllexport]
-pub fn glDisableClientState(_ctx: &mut Context, a0: u32) {}
+pub fn glFogfv(_ctx: &mut Context, a0: u32, a1: u32) {
+    count("glFogfv");
+}
 
 #[win32_derive::dllexport]
-pub fn glVertexPointer(_ctx: &mut Context, a0: i32, a1: u32, a2: i32, a3: u32) {}
+pub fn glFogiv(_ctx: &mut Context, a0: u32, a1: u32) {
+    count("glFogiv");
+}
 
 #[win32_derive::dllexport]
-pub fn glColorPointer(_ctx: &mut Context, a0: i32, a1: u32, a2: i32, a3: u32) {}
+pub fn glLineWidth(_ctx: &mut Context, a0: f32) {
+    count("glLineWidth");
+}
 
 #[win32_derive::dllexport]
-pub fn glTexCoordPointer(_ctx: &mut Context, a0: i32, a1: u32, a2: i32, a3: u32) {}
+pub fn glPointSize(_ctx: &mut Context, a0: f32) {
+    count("glPointSize");
+}
 
 #[win32_derive::dllexport]
-pub fn glNormalPointer(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {}
+pub fn glPolygonMode(_ctx: &mut Context, a0: u32, a1: u32) {
+    count("glPolygonMode");
+}
 
 #[win32_derive::dllexport]
-pub fn glDrawArrays(_ctx: &mut Context, a0: u32, a1: i32, a2: i32) {}
+pub fn glNormalPointer(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
+    count("glNormalPointer");
+}
 
 #[win32_derive::dllexport]
-pub fn glDrawElements(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {}
+pub fn glDrawElements(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {
+    count("glDrawElements");
+}
 
 #[win32_derive::dllexport]
-pub fn glArrayElement(_ctx: &mut Context, a0: i32) {}
+pub fn glArrayElement(_ctx: &mut Context, a0: i32) {
+    count("glArrayElement");
+}
 
 #[win32_derive::dllexport]
-pub fn glPushAttrib(_ctx: &mut Context, a0: u32) {}
+pub fn glPushAttrib(_ctx: &mut Context, a0: u32) {
+    count("glPushAttrib");
+}
 
 #[win32_derive::dllexport]
-pub fn glPopAttrib(_ctx: &mut Context) {}
+pub fn glPopAttrib(_ctx: &mut Context) {
+    count("glPopAttrib");
+}
 
 #[win32_derive::dllexport]
-pub fn glPushClientAttrib(_ctx: &mut Context, a0: u32) {}
+pub fn glPushClientAttrib(_ctx: &mut Context, a0: u32) {
+    count("glPushClientAttrib");
+}
 
 #[win32_derive::dllexport]
-pub fn glPopClientAttrib(_ctx: &mut Context) {}
+pub fn glPopClientAttrib(_ctx: &mut Context) {
+    count("glPopClientAttrib");
+}
 
 #[win32_derive::dllexport]
-pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {}
+pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
+    count("glStencilFunc");
+}
 
 #[win32_derive::dllexport]
-pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    count("glStencilOp");
+}
 
 #[win32_derive::dllexport]
-pub fn glStencilMask(_ctx: &mut Context, a0: u32) {}
+pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
+    count("glStencilMask");
+}
 
 #[win32_derive::dllexport]
-pub fn glLightModeli(_ctx: &mut Context, a0: u32, a1: i32) {}
+pub fn glLightModeli(_ctx: &mut Context, a0: u32, a1: i32) {
+    count("glLightModeli");
+}
 
 #[win32_derive::dllexport]
-pub fn glLightModelfv(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glLightModelfv(_ctx: &mut Context, a0: u32, a1: u32) {
+    count("glLightModelfv");
+}
 
 #[win32_derive::dllexport]
-pub fn glLightf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
+pub fn glLightf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
+    count("glLightf");
+}
 
 #[win32_derive::dllexport]
-pub fn glLightfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glLightfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    count("glLightfv");
+}
 
 #[win32_derive::dllexport]
-pub fn glMaterialfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glMaterialfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    count("glMaterialfv");
+}
 
 #[win32_derive::dllexport]
-pub fn glColorMaterial(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glColorMaterial(_ctx: &mut Context, a0: u32, a1: u32) {
+    count("glColorMaterial");
+}
 
 
 
 
 #[win32_derive::dllexport]
-pub fn glGetTexLevelParameteriv(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {}
+pub fn glGetTexLevelParameteriv(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {
+    count("glGetTexLevelParameteriv");
+}
 
 #[win32_derive::dllexport]
-pub fn glGetTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glGetTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    count("glGetTexParameteriv");
+}
 
 #[win32_derive::dllexport]
-pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {}
+pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
+    count("glReadBuffer");
+}
 
 #[win32_derive::dllexport]
-pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {}
+pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {
+    count("glDrawBuffer");
+}
 
 #[win32_derive::dllexport]
-pub fn glClipPlane(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glClipPlane(_ctx: &mut Context, a0: u32, a1: u32) {
+    count("glClipPlane");
+}
 
 #[win32_derive::dllexport]
-pub fn glLockArraysEXT(_ctx: &mut Context, a0: i32, a1: i32) {}
+pub fn glLockArraysEXT(_ctx: &mut Context, a0: i32, a1: i32) {
+    count("glLockArraysEXT");
+}
 
 #[win32_derive::dllexport]
-pub fn glUnlockArraysEXT(_ctx: &mut Context) {}
+pub fn glUnlockArraysEXT(_ctx: &mut Context) {
+    count("glUnlockArraysEXT");
+}
 
 #[win32_derive::dllexport]
-pub fn glActiveTextureARB(_ctx: &mut Context, a0: u32) {}
+pub fn glActiveTextureARB(_ctx: &mut Context, a0: u32) {
+    count("glActiveTextureARB");
+}
 
 #[win32_derive::dllexport]
-pub fn glClientActiveTextureARB(_ctx: &mut Context, a0: u32) {}
+pub fn glClientActiveTextureARB(_ctx: &mut Context, a0: u32) {
+    count("glClientActiveTextureARB");
+}
 
 #[win32_derive::dllexport]
-pub fn glMultiTexCoord2fARB(_ctx: &mut Context, a0: u32, a1: f32, a2: f32) {}
+pub fn glMultiTexCoord2fARB(_ctx: &mut Context, a0: u32, a1: f32, a2: f32) {
+    count("glMultiTexCoord2fARB");
+}
 
 #[win32_derive::dllexport]
-pub fn glMultiTexCoord2fvARB(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glMultiTexCoord2fvARB(_ctx: &mut Context, a0: u32, a1: u32) {
+    count("glMultiTexCoord2fvARB");
+}
 
 #[win32_derive::dllexport]
-pub fn glColorTableEXT(_ctx: &mut Context, a0: u32, a1: u32, a2: i32, a3: u32, a4: u32, a5: u32) {}
+pub fn glColorTableEXT(_ctx: &mut Context, a0: u32, a1: u32, a2: i32, a3: u32, a4: u32, a5: u32) {
+    count("glColorTableEXT");
+}
 
 #[win32_derive::dllexport]
-pub fn glPrioritizeTextures(_ctx: &mut Context, a0: i32, a1: u32, a2: u32) {}
+pub fn glPrioritizeTextures(_ctx: &mut Context, a0: i32, a1: u32, a2: u32) {
+    count("glPrioritizeTextures");
+}
 
 #[win32_derive::dllexport]
-pub fn glRasterPos2i(_ctx: &mut Context, a0: i32, a1: i32) {}
+pub fn glRasterPos2i(_ctx: &mut Context, a0: i32, a1: i32) {
+    count("glRasterPos2i");
+}
 
 #[win32_derive::dllexport]
-pub fn glRasterPos2f(_ctx: &mut Context, a0: f32, a1: f32) {}
+pub fn glRasterPos2f(_ctx: &mut Context, a0: f32, a1: f32) {
+    count("glRasterPos2f");
+}
 
 #[win32_derive::dllexport]
-pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32, a5: f32, a6: u32) {}
+pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32, a5: f32, a6: u32) {
+    count("glBitmap");
+}
 
 #[win32_derive::dllexport]
-pub fn glDrawPixels(_ctx: &mut Context, a0: i32, a1: i32, a2: u32, a3: u32, a4: u32) {}
+pub fn glDrawPixels(_ctx: &mut Context, a0: i32, a1: i32, a2: u32, a3: u32, a4: u32) {
+    count("glDrawPixels");
+}
 
 #[win32_derive::dllexport]
-pub fn glLogicOp(_ctx: &mut Context, a0: u32) {}
+pub fn glLogicOp(_ctx: &mut Context, a0: u32) {
+    count("glLogicOp");
+}
 
 #[win32_derive::dllexport]
-pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {}
+pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {
+    count("glLineStipple");
+}

@@ -1,0 +1,217 @@
+//! The GL backend: GLES 3.0 natively, WebGL2 in the browser, both through glow. The front
+//! end (super) hands it triangle batches with the fixed-function state that GLES lacks
+//! (matrices, texturing on/off, alpha test) and passes the rest of the GL state straight on.
+
+use glow::HasContext;
+use std::collections::HashMap;
+
+/// Position (x, y, z, w), texture coordinates, color.
+pub type Vertex = [f32; 10];
+
+/// Per-batch state that the shader implements.
+pub struct Draw {
+    pub mvp: [f32; 16],
+    pub texture: Option<u32>,
+    /// GL alpha test function (GL_LESS...), or 0 for no test.
+    pub alpha_func: u32,
+    pub alpha_ref: f32,
+}
+
+const VERTEX: &str = "#version 300 es
+uniform mat4 u_mvp;
+in vec4 a_pos;
+in vec2 a_uv;
+in vec4 a_color;
+out vec2 v_uv;
+out vec4 v_color;
+void main() {
+    gl_Position = u_mvp * a_pos;
+    v_uv = a_uv;
+    v_color = a_color;
+}";
+
+const FRAGMENT: &str = "#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform bool u_textured;
+uniform int u_alpha_func;
+uniform float u_alpha_ref;
+in vec2 v_uv;
+in vec4 v_color;
+out vec4 o_color;
+void main() {
+    vec4 c = v_color;
+    if (u_textured) c *= texture(u_tex, v_uv); // GL_MODULATE
+    float a = c.a, r = u_alpha_ref;
+    bool pass = true;
+    switch (u_alpha_func) {
+        case 0x200: pass = false; break;
+        case 0x201: pass = a < r; break;
+        case 0x202: pass = a == r; break;
+        case 0x203: pass = a <= r; break;
+        case 0x204: pass = a > r; break;
+        case 0x205: pass = a != r; break;
+        case 0x206: pass = a >= r; break;
+    }
+    if (!pass) discard;
+    o_color = c;
+}";
+
+pub struct Renderer {
+    pub gl: glow::Context,
+    program: glow::Program,
+    u_mvp: Option<glow::UniformLocation>,
+    u_textured: Option<glow::UniformLocation>,
+    u_alpha_func: Option<glow::UniformLocation>,
+    u_alpha_ref: Option<glow::UniformLocation>,
+    vbo: glow::Buffer,
+    /// Guest texture name -> GL texture, and the highest mip level uploaded.
+    textures: HashMap<u32, (glow::Texture, i32)>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Renderer {
+    /// Set up the shader and buffers; natively, also an offscreen framebuffer of the
+    /// window's size (the browser draws to its canvas instead).
+    pub fn new(gl: glow::Context, width: u32, height: u32) -> Result<Self, String> {
+        unsafe {
+            let program = gl.create_program()?;
+            for (kind, src) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
+                let s = gl.create_shader(kind)?;
+                gl.shader_source(s, src);
+                gl.compile_shader(s);
+                if !gl.get_shader_compile_status(s) {
+                    return Err(gl.get_shader_info_log(s));
+                }
+                gl.attach_shader(program, s);
+            }
+            for (i, name) in ["a_pos", "a_uv", "a_color"].iter().enumerate() {
+                gl.bind_attrib_location(program, i as u32, name);
+            }
+            gl.link_program(program);
+            if !gl.get_program_link_status(program) {
+                return Err(gl.get_program_info_log(program));
+            }
+            gl.use_program(Some(program));
+            let vao = gl.create_vertex_array()?;
+            gl.bind_vertex_array(Some(vao));
+            let vbo = gl.create_buffer()?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            let stride = std::mem::size_of::<Vertex>() as i32;
+            for (i, (size, offset)) in [(4, 0), (2, 16), (4, 24)].into_iter().enumerate() {
+                gl.enable_vertex_attrib_array(i as u32);
+                gl.vertex_attrib_pointer_f32(i as u32, size, glow::FLOAT, false, stride, offset);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let fbo = gl.create_framebuffer()?;
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                for (format, attachment) in
+                    [(glow::RGBA8, glow::COLOR_ATTACHMENT0), (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL_ATTACHMENT)]
+                {
+                    let rb = gl.create_renderbuffer()?;
+                    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
+                    gl.renderbuffer_storage(glow::RENDERBUFFER, format, width as i32, height as i32);
+                    gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(rb));
+                }
+            }
+            gl.viewport(0, 0, width as i32, height as i32);
+            Ok(Renderer {
+                u_mvp: gl.get_uniform_location(program, "u_mvp"),
+                u_textured: gl.get_uniform_location(program, "u_textured"),
+                u_alpha_func: gl.get_uniform_location(program, "u_alpha_func"),
+                u_alpha_ref: gl.get_uniform_location(program, "u_alpha_ref"),
+                gl,
+                program,
+                vbo,
+                textures: HashMap::new(),
+                width,
+                height,
+            })
+        }
+    }
+
+    pub fn draw(&mut self, d: &Draw, vertices: &[Vertex]) {
+        let gl = &self.gl;
+        unsafe {
+            gl.use_program(Some(self.program));
+            gl.uniform_matrix_4_f32_slice(self.u_mvp.as_ref(), false, &d.mvp);
+            let tex = d.texture.and_then(|t| self.textures.get(&t)).map(|t| t.0);
+            gl.uniform_1_i32(self.u_textured.as_ref(), tex.is_some() as i32);
+            gl.bind_texture(glow::TEXTURE_2D, tex);
+            gl.uniform_1_i32(self.u_alpha_func.as_ref(), d.alpha_func as i32);
+            gl.uniform_1_f32(self.u_alpha_ref.as_ref(), d.alpha_ref);
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            let bytes = std::slice::from_raw_parts(vertices.as_ptr() as *const u8, std::mem::size_of_val(vertices));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
+            gl.draw_arrays(glow::TRIANGLES, 0, vertices.len() as i32);
+        }
+    }
+
+    /// The GL texture for a guest texture name, created on first use and left bound.
+    fn bind(&mut self, name: u32) -> glow::Texture {
+        let gl = &self.gl;
+        let t = self.textures.entry(name).or_insert_with(|| unsafe {
+            let t = gl.create_texture().unwrap();
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            // GL 1.x defaults that GLES doesn't share.
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+            (t, 0)
+        });
+        unsafe { gl.bind_texture(glow::TEXTURE_2D, Some(t.0)) };
+        t.0
+    }
+
+    /// glTexImage2D/glTexSubImage2D: `format` is GL_RGBA, GL_RGB, GL_LUMINANCE or GL_ALPHA with
+    /// GL_UNSIGNED_BYTE data; `offset` is None for a whole level.
+    pub fn upload(&mut self, name: u32, level: i32, offset: Option<(i32, i32)>, w: i32, h: i32, format: u32, data: Option<&[u8]>) {
+        self.bind(name);
+        let gl = &self.gl;
+        unsafe {
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            let pixels = glow::PixelUnpackData::Slice(data);
+            match offset {
+                None => {
+                    gl.tex_image_2d(glow::TEXTURE_2D, level, format as i32, w, h, 0, format, glow::UNSIGNED_BYTE, pixels);
+                    let t = self.textures.get_mut(&name).unwrap();
+                    if level > t.1 {
+                        t.1 = level;
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, level);
+                    }
+                }
+                Some((x, y)) => gl.tex_sub_image_2d(glow::TEXTURE_2D, level, x, y, w, h, format, glow::UNSIGNED_BYTE, pixels),
+            }
+        }
+    }
+
+    pub fn tex_parameter(&mut self, name: u32, pname: u32, value: i32) {
+        const GL_CLAMP: i32 = 0x2900; // not in GLES
+        let value = if value == GL_CLAMP { glow::CLAMP_TO_EDGE as i32 } else { value };
+        self.bind(name);
+        unsafe { self.gl.tex_parameter_i32(glow::TEXTURE_2D, pname, value) };
+    }
+
+    pub fn delete_texture(&mut self, name: u32) {
+        if let Some((t, _)) = self.textures.remove(&name) {
+            unsafe { self.gl.delete_texture(t) };
+        }
+    }
+
+    /// The finished frame as RGBA rows, bottom row first.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn read_frame(&self, out: &mut Vec<u8>) {
+        out.resize((self.width * self.height * 4) as usize, 0);
+        unsafe {
+            self.gl.read_pixels(
+                0,
+                0,
+                self.width as i32,
+                self.height as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(out)),
+            );
+        }
+    }
+}

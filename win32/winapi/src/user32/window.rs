@@ -68,6 +68,30 @@ impl Window {
     }
 }
 
+/// The host window's size, once it exists.
+pub fn host_window_size() -> Option<(u32, u32)> {
+    let w = state().window.borrow();
+    w.as_ref().map(|w| {
+        let w = w.borrow();
+        (w.width, w.height)
+    })
+}
+
+/// Show a frame rendered elsewhere (OpenGL): RGBA rows, bottom row first as GL reads them.
+pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height: u32) {
+    let w = state().window.borrow();
+    let Some(window) = w.as_ref() else { return };
+    let mut window = window.borrow_mut();
+    let pixels = window.ensure_pixels(ctx);
+    let stride = 4 * width.min(window.width) as usize;
+    for y in 0..height.min(window.height) {
+        let src = &rgba[(height - 1 - y) as usize * 4 * width as usize..][..stride];
+        let dst = pixels + y * 4 * window.width;
+        ctx.memory[dst..][..stride].copy_from_slice(src);
+    }
+    window.flush(ctx);
+}
+
 /// THESEUS_SHOT_DIR=<dir> (native runs): write every THESEUS_SHOT_EVERY-th presented frame
 /// (default 250) to <dir>/frame-NNNNN.ppm, for looking at headless runs.
 fn dump_frame(pixels: &[u8], width: u32, height: u32) {
