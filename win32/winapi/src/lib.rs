@@ -19,8 +19,6 @@ pub mod msvcrt;
 pub mod ole32;
 mod point;
 pub mod program;
-#[cfg(target_os = "linux")]
-pub mod profile;
 mod ptr;
 mod rect;
 pub mod shell32;

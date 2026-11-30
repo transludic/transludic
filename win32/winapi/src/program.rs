@@ -110,8 +110,6 @@ pub fn run(
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     crate::trace::init(&host::trace_spec());
-    #[cfg(target_os = "linux")]
-    crate::profile::start();
 
     // Deus Ex's maps take a few hundred MB of heap.
     let memory_size = 1 << 30;

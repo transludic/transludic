@@ -1101,7 +1101,6 @@ dependencies = [
  "bitflags-derive",
  "exe",
  "host",
- "libc",
  "log",
  "runtime",
  "widestring",
