@@ -328,6 +328,120 @@ dependencies = [
 ]
 
 [[package]]
+name = "dxp_consys"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_core"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_deusex"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_deusextext"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_dxlaunch"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_engine"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_extension"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_fire"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_msvcrt"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_prog"
+version = "0.1.0"
+dependencies = [
+ "dxp_consys",
+ "dxp_core",
+ "dxp_deusex",
+ "dxp_deusextext",
+ "dxp_dxlaunch",
+ "dxp_engine",
+ "dxp_extension",
+ "dxp_fire",
+ "dxp_msvcrt",
+ "dxp_render",
+ "dxp_softdrv",
+ "dxp_window",
+ "dxp_windrv",
+ "host",
+ "runtime",
+ "wasm-bindgen",
+ "winapi 0.1.0",
+]
+
+[[package]]
+name = "dxp_render"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_softdrv"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_window"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
+name = "dxp_windrv"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
 name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -843,18 +957,14 @@ dependencies = [
 name = "toy_toydll"
 version = "0.1.0"
 dependencies = [
- "host",
  "runtime",
- "winapi 0.1.0",
 ]
 
 [[package]]
 name = "toy_toyexe"
 version = "0.1.0"
 dependencies = [
- "host",
  "runtime",
- "winapi 0.1.0",
 ]
 
 [[package]]

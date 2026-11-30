@@ -1,5 +1,6 @@
 mod dll;
 mod env;
+mod extra;
 mod event;
 mod file;
 mod heap;
@@ -11,9 +12,11 @@ mod state;
 mod strings;
 mod thread;
 mod time;
+mod wide;
 
 pub use dll::*;
 pub use env::*;
+pub use extra::*;
 pub use event::*;
 pub use file::*;
 pub use heap::*;
@@ -25,3 +28,4 @@ pub use state::{Lock, State, init_state, lock};
 pub use strings::*;
 pub use thread::*;
 pub use time::*;
+pub use wide::*;

@@ -1,0 +1,353 @@
+//! Wide-character (W) file, directory and environment functions, plus the attribute, move
+//! and time functions the A side was missing. Paths go through resolve_path like the A
+//! versions: the initial host cwd is C:\.
+
+use std::io::{Seek, SeekFrom};
+
+use runtime::Context;
+
+use super::file::{CreationDisposition, FindEntry, FindHandle, create_file, current_dir_win, find_entries, resolve_path};
+use super::{Object, io_error_code, lock, set_last_error};
+use crate::Ptr;
+
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const INVALID_FILE_ATTRIBUTES: u32 = 0xffff_ffff;
+
+fn wstr(ctx: &Context, p: Ptr<u16>) -> String {
+    ctx.memory.read_wstr(p.addr).to_string_lossy()
+}
+
+/// Write `s` plus a terminator into a buffer of `size` units, GetCurrentDirectory-style:
+/// returns the length written, or the size needed (with terminator) if it doesn't fit.
+fn put_wstr(ctx: &mut Context, buf: Ptr<u16>, size: u32, s: &str) -> u32 {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    if (size as usize) < units.len() + 1 {
+        return units.len() as u32 + 1;
+    }
+    for (i, u) in units.iter().chain(std::iter::once(&0)).enumerate() {
+        ctx.memory.write::<u16>(buf.addr + 2 * i as u32, *u);
+    }
+    units.len() as u32
+}
+
+fn ok_or_error<T>(r: std::io::Result<T>, what: &str, name: &str) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(err) => {
+            log::warn!("{what}({name:?}): {err}");
+            set_last_error(io_error_code(&err));
+            false
+        }
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn GetCommandLineW(_ctx: &mut Context) -> u32 {
+    lock().command_line.command_line_16
+}
+
+#[win32_derive::dllexport]
+pub fn GetCurrentDirectoryW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u16>) -> u32 {
+    put_wstr(ctx, lpBuffer, nBufferLength, &current_dir_win())
+}
+
+#[win32_derive::dllexport]
+pub fn SetCurrentDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
+    let name = wstr(ctx, lpPathName);
+    ok_or_error(host::fs::set_current_dir(&resolve_path(&name)), "SetCurrentDirectoryW", &name)
+}
+
+fn file_attributes(name: &str) -> u32 {
+    let path = resolve_path(name);
+    if !host::fs::exists(&path) {
+        set_last_error(2); // ERROR_FILE_NOT_FOUND
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    if host::fs::is_dir(&path) { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL }
+}
+
+#[win32_derive::dllexport]
+pub fn GetFileAttributesA(ctx: &mut Context, lpFileName: Ptr<u8>) -> u32 {
+    let name = ctx.memory.read_str(lpFileName.addr);
+    file_attributes(&name)
+}
+
+#[win32_derive::dllexport]
+pub fn GetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>) -> u32 {
+    let name = wstr(ctx, lpFileName);
+    file_attributes(&name)
+}
+
+#[win32_derive::dllexport]
+pub fn SetFileAttributesA(ctx: &mut Context, lpFileName: Ptr<u8>, _dwFileAttributes: u32) -> bool {
+    // Attributes (read-only, hidden...) aren't modelled; succeed if the file exists.
+    let name = ctx.memory.read_str(lpFileName.addr);
+    file_attributes(&name) != INVALID_FILE_ATTRIBUTES
+}
+
+#[win32_derive::dllexport]
+pub fn SetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>, _dwFileAttributes: u32) -> bool {
+    let name = wstr(ctx, lpFileName);
+    file_attributes(&name) != INVALID_FILE_ATTRIBUTES
+}
+
+#[win32_derive::dllexport]
+pub fn CreateFileW(
+    ctx: &mut Context,
+    lpFileName: Ptr<u16>,
+    dwDesiredAccess: u32,
+    _dwShareMode: u32,
+    _lpSecurityAttributes: Ptr<()>,
+    dwCreationDisposition: CreationDisposition,
+    _dwFlagsAndAttributes: u32,
+    _hTemplateFile: u32,
+) -> crate::HANDLE {
+    let name = wstr(ctx, lpFileName);
+    create_file(&name, dwDesiredAccess, dwCreationDisposition)
+}
+
+#[win32_derive::dllexport]
+pub fn GetFileSize(ctx: &mut Context, hFile: crate::HANDLE, lpFileSizeHigh: Ptr<u32>) -> u32 {
+    let mut kernel32 = lock();
+    let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
+        log::warn!("GetFileSize({hFile:?}): unknown handle");
+        return 0xffff_ffff;
+    };
+    let pos = file.stream_position().unwrap_or(0);
+    let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(pos));
+    drop(kernel32);
+    if lpFileSizeHigh.addr != 0 {
+        ctx.memory.write::<u32>(lpFileSizeHigh.addr, (len >> 32) as u32);
+    }
+    len as u32
+}
+
+#[repr(C)]
+#[derive(zerocopy::IntoBytes, zerocopy::Immutable)]
+pub struct WIN32_FIND_DATAW {
+    dwFileAttributes: u32,
+    ftCreationTime: [u32; 2],
+    ftLastAccessTime: [u32; 2],
+    ftLastWriteTime: [u32; 2],
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+    dwReserved0: u32,
+    dwReserved1: u32,
+    cFileName: [u16; 260],
+    cAlternateFileName: [u16; 14],
+}
+
+fn find_data_w(entry: &FindEntry) -> WIN32_FIND_DATAW {
+    let mut cFileName = [0u16; 260];
+    for (i, u) in entry.name.encode_utf16().take(259).enumerate() {
+        cFileName[i] = u;
+    }
+    WIN32_FIND_DATAW {
+        dwFileAttributes: if entry.is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL },
+        ftCreationTime: [0; 2],
+        ftLastAccessTime: [0; 2],
+        ftLastWriteTime: [0; 2],
+        nFileSizeHigh: (entry.size >> 32) as u32,
+        nFileSizeLow: entry.size as u32,
+        dwReserved0: 0,
+        dwReserved1: 0,
+        cFileName,
+        cAlternateFileName: [0; 14],
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn FindFirstFileW(
+    ctx: &mut Context,
+    lpFileName: Ptr<u16>,
+    lpFindFileData: Ptr<WIN32_FIND_DATAW>,
+) -> crate::HANDLE {
+    let pattern = wstr(ctx, lpFileName);
+    let entries = find_entries(&pattern);
+    if entries.is_empty() {
+        return crate::HANDLE::invalid();
+    }
+    lpFindFileData.write(&mut ctx.memory, find_data_w(&entries[0])).unwrap();
+    lock().objects.add(Object::FindHandle(FindHandle { entries, index: 1 }))
+}
+
+#[win32_derive::dllexport]
+pub fn FindNextFileW(
+    ctx: &mut Context,
+    hFindFile: crate::HANDLE,
+    lpFindFileData: Ptr<WIN32_FIND_DATAW>,
+) -> bool {
+    let mut kernel32 = lock();
+    let Some(Object::FindHandle(find)) = kernel32.objects.get_mut(hFindFile) else {
+        log::warn!("FindNextFileW({hFindFile:?}): unknown handle");
+        return false;
+    };
+    let Some(entry) = find.entries.get(find.index) else {
+        drop(kernel32);
+        set_last_error(18); // ERROR_NO_MORE_FILES
+        return false;
+    };
+    let data = find_data_w(entry);
+    find.index += 1;
+    drop(kernel32);
+    lpFindFileData.write(&mut ctx.memory, data).unwrap();
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn GetEnvironmentVariableW(
+    _ctx: &mut Context,
+    _lpName: Ptr<u16>,
+    _lpBuffer: Ptr<u16>,
+    _nSize: u32,
+) -> u32 {
+    // No environment variables are defined.
+    set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
+    0
+}
+
+#[win32_derive::dllexport]
+pub fn CreateDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>, _lpSecurityAttributes: u32) -> bool {
+    let name = ctx.memory.read_str(lpPathName.addr);
+    ok_or_error(host::fs::create_dir(&resolve_path(&name)), "CreateDirectoryA", &name)
+}
+
+#[win32_derive::dllexport]
+pub fn CreateDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>, _lpSecurityAttributes: u32) -> bool {
+    let name = wstr(ctx, lpPathName);
+    ok_or_error(host::fs::create_dir(&resolve_path(&name)), "CreateDirectoryW", &name)
+}
+
+#[win32_derive::dllexport]
+pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
+    let name = ctx.memory.read_str(lpPathName.addr);
+    ok_or_error(host::fs::remove_dir(&resolve_path(&name)), "RemoveDirectoryA", &name)
+}
+
+#[win32_derive::dllexport]
+pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
+    let name = wstr(ctx, lpPathName);
+    ok_or_error(host::fs::remove_dir(&resolve_path(&name)), "RemoveDirectoryW", &name)
+}
+
+#[win32_derive::dllexport]
+pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
+    let name = wstr(ctx, lpFileName);
+    ok_or_error(host::fs::remove_file(&resolve_path(&name)), "DeleteFileW", &name)
+}
+
+/// MoveFile/MoveFileEx: rename, replacing an existing target only when asked to.
+fn move_file(from: &str, to: &str, replace: bool) -> bool {
+    let (src, dst) = (resolve_path(from), resolve_path(to));
+    if host::fs::exists(&dst) {
+        if !replace {
+            set_last_error(183); // ERROR_ALREADY_EXISTS
+            return false;
+        }
+        let _ = host::fs::remove_file(&dst);
+    }
+    ok_or_error(host::fs::rename(&src, &dst), "MoveFile", from)
+}
+
+#[win32_derive::dllexport]
+pub fn MoveFileA(ctx: &mut Context, lpExistingFileName: Ptr<u8>, lpNewFileName: Ptr<u8>) -> bool {
+    let (from, to) = (ctx.memory.read_str(lpExistingFileName.addr), ctx.memory.read_str(lpNewFileName.addr));
+    move_file(&from, &to, false)
+}
+
+#[win32_derive::dllexport]
+pub fn MoveFileW(ctx: &mut Context, lpExistingFileName: Ptr<u16>, lpNewFileName: Ptr<u16>) -> bool {
+    let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
+    move_file(&from, &to, false)
+}
+
+#[win32_derive::dllexport]
+pub fn MoveFileExW(
+    ctx: &mut Context,
+    lpExistingFileName: Ptr<u16>,
+    lpNewFileName: Ptr<u16>,
+    dwFlags: u32,
+) -> bool {
+    let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
+    move_file(&from, &to, dwFlags & 1 != 0) // MOVEFILE_REPLACE_EXISTING
+}
+
+#[win32_derive::dllexport]
+pub fn CopyFileW(
+    ctx: &mut Context,
+    lpExistingFileName: Ptr<u16>,
+    lpNewFileName: Ptr<u16>,
+    bFailIfExists: bool,
+) -> bool {
+    let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
+    let dst = resolve_path(&to);
+    if bFailIfExists && host::fs::exists(&dst) {
+        set_last_error(80); // ERROR_FILE_EXISTS
+        return false;
+    }
+    ok_or_error(host::fs::copy(&resolve_path(&from), &dst), "CopyFileW", &from)
+}
+
+#[win32_derive::dllexport]
+pub fn SetUnhandledExceptionFilter(_ctx: &mut Context, _lpTopLevelExceptionFilter: u32) -> u32 {
+    0 // no previous filter
+}
+
+#[win32_derive::dllexport]
+pub fn SetErrorMode(_ctx: &mut Context, _uMode: u32) -> u32 {
+    0
+}
+
+/// SYSTEMTIME for now; local time is UTC.
+fn system_time() -> [u16; 8] {
+    #[cfg(not(target_family = "wasm"))]
+    let (secs, ms) = {
+        let d = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        (d.as_secs() as i64, d.subsec_millis() as u16)
+    };
+    #[cfg(target_family = "wasm")]
+    let (secs, ms) = (978_307_200i64, 0u16); // 2001-01-01; TODO: the page's clock
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + (month <= 2) as i64;
+    let dow = (days + 4).rem_euclid(7); // 1970-01-01 was a Thursday
+    [
+        year as u16,
+        month as u16,
+        dow as u16,
+        day as u16,
+        (rem / 3600) as u16,
+        (rem / 60 % 60) as u16,
+        (rem % 60) as u16,
+        ms,
+    ]
+}
+
+fn write_system_time(ctx: &mut Context, p: Ptr<u16>) {
+    for (i, v) in system_time().iter().enumerate() {
+        ctx.memory.write::<u16>(p.addr + 2 * i as u32, *v);
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn GetLocalTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
+    write_system_time(ctx, lpSystemTime);
+}
+
+#[win32_derive::dllexport]
+pub fn GetSystemTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
+    write_system_time(ctx, lpSystemTime);
+}

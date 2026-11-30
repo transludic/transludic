@@ -224,7 +224,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                         self.traverse.queue.enqueue(ip);
                     }
                 }
-                Ret | Retf | Iret => {}
+                Ret | Retf | Iret | Iretd | Iretq => {}
                 Into => {}        // terminates
                 Int1 | Int3 => {} // breakpoint
                 Int => {
@@ -232,7 +232,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     self.traverse.queue.enqueue(ip);
                 }
                 Syscall | Sysexit | Sysret => anyhow::bail!("syscall not implemented"),
-                _ => todo!("{ip} control flow {}", instr),
+                // Anything else is data decoded as code: end the block; codegen turns the
+                // instruction into a runtime panic.
+                _ => log::warn!("{ip} unexpected control flow {}", instr),
             }
             break;
         }

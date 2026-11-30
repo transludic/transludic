@@ -9,7 +9,6 @@
 
 use runtime::*;
 
-use winapi::*;
 fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut runtime::Mappings) {
     mappings.reserve(runtime::Mapping {
         desc: "null page".to_string(),
@@ -68,9 +67,6 @@ fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut r
     let bytes = include_bytes!("../data/00405000.raw").as_slice();
     let out = &mut memory.bytes[0x405000..][..bytes.len()];
     out.copy_from_slice(bytes);
-    winapi::kernel32::register_export("user32", "MessageBoxA", 0xfafb0008);
-    winapi::kernel32::register_export("user32", "GetActiveWindow", 0xfafb0006);
-    winapi::kernel32::register_export("user32", "GetLastActivePopup", 0xfafb0007);
 }
 
 pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
@@ -172,7 +168,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401032 call dword ptr ds:[402108h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401038, kernel32::LoadLibraryA_stdcall);
+                ctx.call_builtin_at(0x401038, 0xfafb0004);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
@@ -189,7 +185,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040103f call dword ptr ds:[4020FCh]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401045, kernel32::GetModuleHandleA_stdcall);
+                ctx.call_builtin_at(0x401045, 0xfafb0001);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
@@ -211,7 +207,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040104d call dword ptr ds:[402100h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401053, kernel32::GetProcAddress_stdcall);
+                ctx.call_builtin_at(0x401053, 0xfafb0002);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
@@ -347,7 +343,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004010c6 call dword ptr ds:[402114h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x4010cc, user32::wsprintfA_stdcall);
+                ctx.call_builtin_at(0x4010cc, 0xfafb0009);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
@@ -386,7 +382,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004010dc call dword ptr ds:[402104h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x4010e2, kernel32::GetStdHandle_stdcall);
+                ctx.call_builtin_at(0x4010e2, 0xfafb0003);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
@@ -423,7 +419,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004010ec call dword ptr ds:[40210Ch]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x4010f2, kernel32::WriteFile_stdcall);
+                ctx.call_builtin_at(0x4010f2, 0xfafb0005);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
@@ -438,7 +434,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004010f4 call dword ptr ds:[4020F8h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x4010fa, kernel32::ExitProcess_stdcall);
+                ctx.call_builtin_at(0x4010fa, 0xfafb0000);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
@@ -478,19 +474,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
     }
 }
 
-const BLOCKS: [(u32, ContFn); 11] = [
-    (0xfafb0000, kernel32::ExitProcess_stdcall),
-    (0xfafb0001, kernel32::GetModuleHandleA_stdcall),
-    (0xfafb0002, kernel32::GetProcAddress_stdcall),
-    (0xfafb0003, kernel32::GetStdHandle_stdcall),
-    (0xfafb0004, kernel32::LoadLibraryA_stdcall),
-    (0xfafb0005, kernel32::WriteFile_stdcall),
-    (0xfafb0006, user32::GetActiveWindow_stdcall),
-    (0xfafb0007, user32::GetLastActivePopup_stdcall),
-    (0xfafb0008, user32::MessageBoxA_stdcall),
-    (0xfafb0009, user32::wsprintfA_stdcall),
-    (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
-];
+const BLOCKS: [(u32, ContFn); 1] = [(runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86)];
 
 const FUNCS: [(u32, FuncFn); 7] = [
     (0x401000, f_401000),

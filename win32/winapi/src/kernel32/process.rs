@@ -84,7 +84,15 @@ impl kernel32::State {
         let origin = ctx.memory.as_ptr() as usize;
         let buf = &mut ctx.memory[process_data_addr..][..0x1000];
 
-        let command_line = "TODO\0";
+        // THESEUS_CMDLINE (native runs), else the quoted exe path, as Windows starts it.
+        let command_line = std::env::var("THESEUS_CMDLINE")
+            .ok()
+            .or_else(|| {
+                crate::program::find_by_base(self.image_base).map(|m| format!("\"{}\"", m.path))
+            })
+            .unwrap_or_else(|| "TODO".into());
+        let command_line = format!("{command_line}\0");
+        let command_line = command_line.as_str();
 
         let len = align_to_4(command_line.len());
         let (command_line_16, buf) = buf.split_at_mut(len * 2);

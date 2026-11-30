@@ -35,8 +35,11 @@ pub struct WindowsModule {
     pub dynamic_exports: Vec<(String, String)>,
     /// Addresses of exported code.
     pub exports: Vec<u32>,
-    /// Pointer values found through the relocation table that point into code.
+    /// Pointer values found through the relocation table that point into code, stored in
+    /// code (instruction operands: weak candidates).
     pub reloc_pointers: Vec<u32>,
+    /// The same, stored outside code (vtables, initializer tables): entry points.
+    pub reloc_entries: Vec<u32>,
     /// Exported (name, address) pairs, and (ordinal, address) pairs.
     pub export_names: Vec<(String, u32)>,
     pub export_ordinals: Vec<(u32, u32)>,
@@ -352,11 +355,15 @@ impl State {
         Ok(())
     }
 
-    /// Point every import at a generated stub (see tc --stub-imports).
-    pub fn stub_imports(&mut self) {
+    /// Point every import at a generated stub (see tc --stub-imports), or with `available`,
+    /// only those winapi doesn't provide ("dll::func" names, see tc --builtins).
+    pub fn stub_imports(&mut self, available: Option<&std::collections::HashSet<String>>) {
         let Module::Windows(module) = &mut self.module else { return };
         for imp in module.imports.iter_mut() {
             if imp.data || imp.module {
+                continue;
+            }
+            if available.is_some_and(|a| a.contains(&format!("{}::{}", imp.dll, imp.func))) {
                 continue;
             }
             let clean: String = format!("{}__{}", imp.dll, imp.func)

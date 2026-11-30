@@ -140,6 +140,26 @@ mod imp {
     pub fn set_current_dir(path: &Path) -> Result<()> {
         std::env::set_current_dir(path)
     }
+
+    pub fn is_dir(path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    pub fn create_dir(path: &Path) -> Result<()> {
+        std::fs::create_dir(path)
+    }
+
+    pub fn remove_dir(path: &Path) -> Result<()> {
+        std::fs::remove_dir(path)
+    }
+
+    pub fn rename(from: &Path, to: &Path) -> Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    pub fn copy(from: &Path, to: &Path) -> Result<()> {
+        std::fs::copy(from, to).map(|_| ())
+    }
 }
 
 #[cfg(target_family = "wasm")]
@@ -152,10 +172,12 @@ mod imp {
     use super::*;
 
     /// An in-memory filesystem, keyed by absolute '/'-separated path.
-    /// Directories are implied by the paths of the files inside them.
+    /// Directories are implied by the paths of the files inside them, or created empty.
     #[derive(Default)]
     struct MemFs {
         files: BTreeMap<String, Vec<u8>>,
+        /// Directories made with create_dir (they may have no files yet).
+        dirs: std::collections::BTreeSet<String>,
         cwd: String,
     }
 
@@ -166,6 +188,7 @@ mod imp {
         if fs.is_none() {
             *fs = Some(MemFs {
                 files: Default::default(),
+                dirs: Default::default(),
                 cwd: "/".into(),
             });
         }
@@ -376,9 +399,56 @@ mod imp {
         }
         let fs = fs();
         let files = &fs.as_ref().unwrap().files;
-        // Either a file, or a directory that has something in it.
+        // Either a file, or a directory that has something in it or was created.
         let prefix = dir_prefix(&path);
-        files.contains_key(&path) || files.keys().any(|key| key.starts_with(&prefix))
+        files.contains_key(&path)
+            || fs.as_ref().unwrap().dirs.contains(&path)
+            || files.keys().any(|key| key.starts_with(&prefix))
+    }
+
+    pub fn is_dir(path: &Path) -> bool {
+        let p = normalize(path);
+        exists(path) && !fs().as_ref().unwrap().files.contains_key(&p)
+    }
+
+    pub fn create_dir(path: &Path) -> Result<()> {
+        if exists(path) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists"));
+        }
+        let p = normalize(path);
+        fs().as_mut().unwrap().dirs.insert(p);
+        Ok(())
+    }
+
+    pub fn remove_dir(path: &Path) -> Result<()> {
+        let p = normalize(path);
+        let prefix = dir_prefix(&p);
+        let mut fs = fs();
+        let fs = fs.as_mut().unwrap();
+        if fs.files.keys().any(|k| k.starts_with(&prefix)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "directory not empty"));
+        }
+        if fs.dirs.remove(&p) { Ok(()) } else { Err(not_found()) }
+    }
+
+    pub fn rename(from: &Path, to: &Path) -> Result<()> {
+        let (from, to) = (normalize(from), normalize(to));
+        let mut fs = fs();
+        let fs = fs.as_mut().unwrap();
+        let data = fs.files.remove(&from).ok_or_else(not_found)?;
+        crate::host().persist_file(&to, &data);
+        fs.files.insert(to, data);
+        Ok(())
+    }
+
+    pub fn copy(from: &Path, to: &Path) -> Result<()> {
+        let (from, to) = (normalize(from), normalize(to));
+        let mut fs = fs();
+        let fs = fs.as_mut().unwrap();
+        let data = fs.files.get(&from).cloned().ok_or_else(not_found)?;
+        crate::host().persist_file(&to, &data);
+        fs.files.insert(to, data);
+        Ok(())
     }
 
     pub fn current_dir() -> Result<PathBuf> {
@@ -397,4 +467,7 @@ mod imp {
 
 #[cfg(target_family = "wasm")]
 pub use imp::mount;
-pub use imp::{File, current_dir, exists, open, read_dir, remove_file, set_current_dir};
+pub use imp::{
+    File, copy, create_dir, current_dir, exists, is_dir, open, read_dir, remove_dir, remove_file,
+    rename, set_current_dir,
+};

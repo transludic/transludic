@@ -130,6 +130,17 @@ pub fn partition(
             entries.insert(addr);
         }
     }
+    // An entry that is a jmp thunk (incremental linking: exports, vtables and calls all point
+    // at thunks) stands for the thunk's target: make that a function of its own, or every
+    // thunk's function would absorb the body behind it, and the bodies it tail-jumps into.
+    let thunk_targets: Vec<u32> = entries
+        .iter()
+        .filter_map(|&e| match resolve_call(blocks, e) {
+            CallTarget::Code(real) if real != e && succs.contains_key(&real) => Some(real),
+            _ => None,
+        })
+        .collect();
+    entries.extend(thunk_targets);
 
     let mut funcs = Vec::new();
     let mut assigned: BTreeSet<u32> = BTreeSet::new();
@@ -614,10 +625,12 @@ impl<'a> CodeGen<'a> {
             self.line(Self::fpu_to_ctx(d));
         }
         let (spill, reload) = (self.spill(mode), self.reload(mode));
-        self.line(format!(
-            "{spill} ctx.call_builtin({:#x}, {func}); {reload}",
-            instr.next_ip().to_addr()
-        ));
+        let call = match self.builtin_addrs.get(func) {
+            Some(addr) => format!("ctx.call_builtin_at({:#x}, {addr:#x})", instr.next_ip().to_addr()),
+            None if self.layout.is_some() => panic!("no builtin address for {func}"),
+            None => format!("ctx.call_builtin({:#x}, {func})", instr.next_ip().to_addr()),
+        };
+        self.line(format!("{spill} {call}; {reload}"));
         self.line("if ctx.redirect != 0 { ctx.unwinding = true; return std::mem::take(&mut ctx.redirect); }");
         if depth.is_some() {
             let after = mode.fpu.as_ref().unwrap().after_call[&instr.ip.to_addr()];

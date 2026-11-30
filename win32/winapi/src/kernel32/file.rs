@@ -116,7 +116,15 @@ pub fn CreateFileA(
     _hTemplateFile: u32,
 ) -> crate::HANDLE {
     let name = ctx.memory.read_str(lpFileName.addr);
-    let path = resolve_path(&name);
+    create_file(&name, dwDesiredAccess, dwCreationDisposition)
+}
+
+pub(super) fn create_file(
+    name: &str,
+    dwDesiredAccess: u32,
+    dwCreationDisposition: CreationDisposition,
+) -> crate::HANDLE {
+    let path = resolve_path(name);
     let write = dwDesiredAccess & GENERIC_WRITE != 0;
     let read = dwDesiredAccess & GENERIC_READ != 0;
     let mut opts = host::fs::OpenOptions::new();
@@ -140,9 +148,15 @@ pub fn CreateFileA(
         }
     }
     match opts.open(&path) {
-        Ok(file) => lock().objects.add(Object::File(file)),
+        Ok(file) => {
+            if matches!(dwCreationDisposition, CreationDisposition::OPEN_ALWAYS | CreationDisposition::CREATE_ALWAYS) {
+                super::set_last_error(0);
+            }
+            lock().objects.add(Object::File(file))
+        }
         Err(err) => {
-            log::warn!("CreateFileA({name:?} => {path:?}): {err}");
+            log::warn!("CreateFile({name:?} => {path:?}): {err}");
+            super::set_last_error(super::io_error_code(&err));
             crate::HANDLE::invalid()
         }
     }
@@ -329,17 +343,7 @@ pub fn SetHandleCount(_ctx: &mut Context, uNumber: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u8>) -> u32 {
-    let cur = host::fs::current_dir().unwrap_or_default();
-    let rel = cur
-        .strip_prefix(initial_cwd())
-        .unwrap_or(std::path::Path::new(""))
-        .to_string_lossy()
-        .replace('/', "\\");
-    let path = if rel.is_empty() {
-        "C:\\".to_string()
-    } else {
-        format!("C:\\{rel}")
-    };
+    let path = current_dir_win();
     let bytes = path.as_bytes();
     if (nBufferLength as usize) < bytes.len() + 1 {
         return bytes.len() as u32 + 1;
@@ -348,6 +352,21 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
     ctx.memory
         .write::<u8>(lpBuffer.addr + bytes.len() as u32, 0);
     bytes.len() as u32
+}
+
+/// The current directory as a Windows path (the initial host cwd is C:\).
+pub(super) fn current_dir_win() -> String {
+    let cur = host::fs::current_dir().unwrap_or_default();
+    let rel = cur
+        .strip_prefix(initial_cwd())
+        .unwrap_or(std::path::Path::new(""))
+        .to_string_lossy()
+        .replace('/', "\\");
+    if rel.is_empty() {
+        "C:\\".to_string()
+    } else {
+        format!("C:\\{rel}")
+    }
 }
 
 #[win32_derive::dllexport]
@@ -458,6 +477,20 @@ pub fn FindFirstFileA(
     lpFindFileData: Ptr<WIN32_FIND_DATAA>,
 ) -> crate::HANDLE {
     let pattern = ctx.memory.read_str(lpFileName.addr);
+    let entries = find_entries(&pattern);
+    if entries.is_empty() {
+        return crate::HANDLE::invalid();
+    }
+    lpFindFileData
+        .write(&mut ctx.memory, find_data(&entries[0]))
+        .unwrap();
+    lock()
+        .objects
+        .add(Object::FindHandle(FindHandle { entries, index: 1 }))
+}
+
+/// The directory entries a FindFirstFile pattern matches, sorted by name.
+pub(super) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let pattern = pattern.replace('\\', "/");
     let (dir, file_pattern) = match pattern.rfind('/') {
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
@@ -479,14 +512,9 @@ pub fn FindFirstFileA(
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     if entries.is_empty() {
-        return crate::HANDLE::invalid();
+        super::set_last_error(2); // ERROR_FILE_NOT_FOUND
     }
-    lpFindFileData
-        .write(&mut ctx.memory, find_data(&entries[0]))
-        .unwrap();
-    lock()
-        .objects
-        .add(Object::FindHandle(FindHandle { entries, index: 1 }))
+    entries
 }
 
 #[win32_derive::dllexport]
@@ -501,6 +529,8 @@ pub fn FindNextFileA(
         return false;
     };
     let Some(entry) = find.entries.get(find.index) else {
+        drop(kernel32);
+        super::set_last_error(18); // ERROR_NO_MORE_FILES
         return false;
     };
     let data = find_data(entry);

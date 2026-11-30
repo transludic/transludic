@@ -243,6 +243,9 @@ pub struct CodeGen<'a> {
     unknown: std::collections::BTreeSet<u32>,
     /// tc --layout: the program and this module's index in it.
     layout: Option<&'a (crate::layout::Layout, usize)>,
+    /// tc --layout: builtin call hint ("dll::func_stdcall") -> its program-wide address. A
+    /// module crate calls builtins by address, so it doesn't depend on winapi.
+    builtin_addrs: HashMap<String, u32>,
     /// Output buffer.
     buf: String,
 }
@@ -261,6 +264,15 @@ impl<'a> CodeGen<'a> {
             fpu_fallbacks: Default::default(),
             unknown: Default::default(),
             layout: state.layout.as_ref(),
+            builtin_addrs: match (&state.layout, &state.module) {
+                (Some(_), Module::Windows(m)) => m
+                    .imports
+                    .iter()
+                    .filter(|i| !i.module && !i.data)
+                    .map(|i| (format!("{}::{}_stdcall", i.dll, i.func), i.addr))
+                    .collect(),
+                _ => Default::default(),
+            },
             buf: Default::default(),
         }
     }
@@ -396,7 +408,10 @@ out.copy_from_slice(bytes);",
                     }
                     self.line("}");
                 }
-                for (dll, func) in &module.dynamic_exports {
+                // In a program, the program crate registers dynamic exports (see
+                // layout::emit_builtins).
+                let in_program = self.layout.is_some();
+                for (dll, func) in module.dynamic_exports.iter().filter(|_| !in_program) {
                     let addr = module
                         .imports
                         .iter()
@@ -519,7 +534,7 @@ regs.esp = {stack_pointer:#x};
         // Builtins stay ContFns in BLOCKS; translated code is reached through FUNCS.
         let mut builtins: Vec<(u32, String)> = blocks
             .iter()
-            .filter(|(_, b)| matches!(b.ty, BlockType::Stdcall(_)))
+            .filter(|(_, b)| matches!(b.ty, BlockType::Stdcall(_)) && self.layout.is_none())
             .map(|(&a, b)| (a, b.name()))
             .collect();
         builtins.sort();
@@ -624,11 +639,15 @@ regs.esp = {stack_pointer:#x};
     pub fn gen_file(&mut self, outdir: &str) -> Result<()> {
         self.line(HEADER);
         if self.module.is_windows() {
-            self.line("use winapi::*;");
+            if self.layout.is_none() {
+                self.line("use winapi::*;");
+            }
         }
 
         self.gen_init();
-        self.gen_stub_imports();
+        if self.layout.is_none() {
+            self.gen_stub_imports();
+        }
 
         let parts = self.gen_blocks(outdir)?;
 

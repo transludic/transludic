@@ -1,6 +1,20 @@
 [workspace]
 resolver = "2"
 members = [
+  "out/dx/p/prog",
+  "out/dx/p/deusextext",
+  "out/dx/p/consys",
+  "out/dx/p/fire",
+  "out/dx/p/extension",
+  "out/dx/p/deusex",
+  "out/dx/p/softdrv",
+  "out/dx/p/render",
+  "out/dx/p/windrv",
+  "out/dx/p/window",
+  "out/dx/p/engine",
+  "out/dx/p/core",
+  "out/dx/p/msvcrt",
+  "out/dx/p/dxlaunch",
   "out/toy/prog",
   "out/toy/toydll",
   "out/toy/toyexe",
@@ -75,3 +89,42 @@ overflow-checks = false
 
 [profile.release]
 debug = true
+
+[profile.release.package.dxp_dxlaunch]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_msvcrt]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_core]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_engine]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_window]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_windrv]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_render]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_softdrv]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_deusex]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_extension]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_fire]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_consys]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_deusextext]
+debug = "line-tables-only"

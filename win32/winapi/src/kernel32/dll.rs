@@ -94,17 +94,58 @@ pub fn register_export(dll: &str, func: &str, addr: u32) {
     lock().dlls.register_export(dll, func, addr);
 }
 
+/// The Windows path of a translated module of the program (null = the exe).
+fn module_path(hModule: HMODULE) -> Option<&'static str> {
+    let base = if hModule == 0 { lock().image_base } else { hModule };
+    crate::program::find_by_base(base).map(|m| m.path)
+}
+
+/// Copy `units` (without terminator) into a buffer of `size` units, as GetModuleFileName does:
+/// truncated output still gets a terminator and returns `size`.
+fn copy_module_path<T: Copy + Default>(units: &[T], size: u32) -> (Vec<T>, u32) {
+    if size == 0 {
+        return (Vec::new(), 0);
+    }
+    let n = units.len().min(size as usize - 1);
+    let mut out = units[..n].to_vec();
+    out.push(T::default());
+    let ret = if units.len() >= size as usize { size } else { n as u32 };
+    (out, ret)
+}
+
 #[win32_derive::dllexport]
 pub fn GetModuleFileNameA(
-    _ctx: &mut Context,
-    _hModule: HMODULE,
-    _lpFilename: Ptr<u8>,
-    _nSize: u32,
+    ctx: &mut Context,
+    hModule: HMODULE,
+    lpFilename: Ptr<u8>,
+    nSize: u32,
 ) -> u32 {
-    /*
-    get_module_file_name(sys, hModule, &mut EncoderAnsi::new(&mut filename))
-    */
-    stub!(0)
+    let Some(path) = module_path(hModule) else {
+        return stub!(0);
+    };
+    let (out, ret) = copy_module_path(path.as_bytes(), nSize);
+    for (i, b) in out.iter().enumerate() {
+        ctx.memory.write::<u8>(lpFilename.addr + i as u32, *b);
+    }
+    ret
+}
+
+#[win32_derive::dllexport]
+pub fn GetModuleFileNameW(
+    ctx: &mut Context,
+    hModule: HMODULE,
+    lpFilename: Ptr<u16>,
+    nSize: u32,
+) -> u32 {
+    let Some(path) = module_path(hModule) else {
+        return stub!(0);
+    };
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let (out, ret) = copy_module_path(&units, nSize);
+    for (i, u) in out.iter().enumerate() {
+        ctx.memory.write::<u16>(lpFilename.addr + 2 * i as u32, *u);
+    }
+    ret
 }
 
 fn module_handle(name: Option<String>) -> HMODULE {

@@ -1,0 +1,414 @@
+//! kernel32 functions the Visual C++ 5 runtime (translated MSVCRT.dll) and Unreal's Core call
+//! while starting up: critical sections, interlocked operations, locale queries, path and
+//! drive queries, and system information. Threads aren't preemptive with respect to each
+//! other's guest state here, so critical sections are no-ops.
+
+use runtime::Context;
+
+use super::file::current_dir_win;
+use super::set_last_error;
+use crate::Ptr;
+
+fn write_u16s(ctx: &mut Context, addr: u32, units: &[u16]) {
+    for (i, u) in units.iter().enumerate() {
+        ctx.memory.write::<u16>(addr + 2 * i as u32, *u);
+    }
+}
+
+/// Copy a string with terminator into a buffer of `size` units (bytes for A), returning the
+/// length without terminator, or 0 if it doesn't fit (GetLocaleInfo/GetComputerName style
+/// callers size with a first call of size 0, which returns the needed size with terminator).
+fn put_str(ctx: &mut Context, buf: u32, size: u32, s: &str, wide: bool) -> u32 {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let need = units.len() as u32 + 1;
+    if size == 0 {
+        return need;
+    }
+    if size < need {
+        set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    if wide {
+        write_u16s(ctx, buf, &units);
+        ctx.memory.write::<u16>(buf + 2 * units.len() as u32, 0);
+    } else {
+        for (i, u) in units.iter().enumerate() {
+            ctx.memory.write::<u8>(buf + i as u32, *u as u8);
+        }
+        ctx.memory.write::<u8>(buf + units.len() as u32, 0);
+    }
+    need
+}
+
+// ---- critical sections and interlocked operations
+
+#[win32_derive::dllexport]
+pub fn InitializeCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
+    for i in 0..6 {
+        ctx.memory.write::<u32>(lpCriticalSection + 4 * i, 0);
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn DeleteCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {}
+
+#[win32_derive::dllexport]
+pub fn EnterCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {}
+
+#[win32_derive::dllexport]
+pub fn LeaveCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {}
+
+#[win32_derive::dllexport]
+pub fn InterlockedIncrement(ctx: &mut Context, lpAddend: u32) -> u32 {
+    let v = ctx.memory.read::<u32>(lpAddend).wrapping_add(1);
+    ctx.memory.write::<u32>(lpAddend, v);
+    v
+}
+
+#[win32_derive::dllexport]
+pub fn InterlockedDecrement(ctx: &mut Context, lpAddend: u32) -> u32 {
+    let v = ctx.memory.read::<u32>(lpAddend).wrapping_sub(1);
+    ctx.memory.write::<u32>(lpAddend, v);
+    v
+}
+
+#[win32_derive::dllexport]
+pub fn TlsFree(_ctx: &mut Context, _dwTlsIndex: u32) -> bool {
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn GetCurrentProcessId(_ctx: &mut Context) -> u32 {
+    0x100
+}
+
+// ---- pointer checks
+
+fn bad_ptr(ctx: &Context, p: u32, n: u32) -> bool {
+    p == 0 || (p as usize).saturating_add(n as usize) > ctx.memory.bytes.len()
+}
+
+#[win32_derive::dllexport]
+pub fn IsBadReadPtr(ctx: &mut Context, lp: u32, ucb: u32) -> bool {
+    ucb != 0 && bad_ptr(ctx, lp, ucb)
+}
+
+#[win32_derive::dllexport]
+pub fn IsBadWritePtr(ctx: &mut Context, lp: u32, ucb: u32) -> bool {
+    ucb != 0 && bad_ptr(ctx, lp, ucb)
+}
+
+#[win32_derive::dllexport]
+pub fn IsBadCodePtr(ctx: &mut Context, lpfn: u32) -> bool {
+    bad_ptr(ctx, lpfn, 1)
+}
+
+// ---- console
+
+#[win32_derive::dllexport]
+pub fn SetConsoleCtrlHandler(_ctx: &mut Context, _HandlerRoutine: u32, _Add: bool) -> bool {
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn GetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _lpMode: u32) -> bool {
+    false // not a console
+}
+
+#[win32_derive::dllexport]
+pub fn SetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _dwMode: u32) -> bool {
+    false
+}
+
+// ---- locale: US English, code page 1252
+
+const LCID_EN_US: u32 = 0x409;
+
+#[win32_derive::dllexport]
+pub fn IsValidCodePage(_ctx: &mut Context, CodePage: u32) -> bool {
+    matches!(CodePage, 437 | 850 | 1252 | 65001)
+}
+
+#[win32_derive::dllexport]
+pub fn GetUserDefaultLCID(_ctx: &mut Context) -> u32 {
+    LCID_EN_US
+}
+
+#[win32_derive::dllexport]
+pub fn GetSystemDefaultLangID(_ctx: &mut Context) -> u16 {
+    LCID_EN_US as u16
+}
+
+#[win32_derive::dllexport]
+pub fn GetUserDefaultLangID(_ctx: &mut Context) -> u16 {
+    LCID_EN_US as u16
+}
+
+#[win32_derive::dllexport]
+pub fn IsValidLocale(_ctx: &mut Context, Locale: u32, _dwFlags: u32) -> bool {
+    Locale & 0xffff == LCID_EN_US
+}
+
+#[win32_derive::dllexport]
+pub fn EnumSystemLocalesA(_ctx: &mut Context, _lpLocaleEnumProc: u32, _dwFlags: u32) -> bool {
+    // Only reached for setlocale() with a named locale; report none.
+    log::warn!("EnumSystemLocalesA: no locales enumerated");
+    true
+}
+
+fn locale_info(lctype: u32) -> Option<&'static str> {
+    Some(match lctype & 0x0fff_ffff {
+        0x01 => "0409",          // LOCALE_ILANGUAGE
+        0x02 => "English (United States)", // LOCALE_SLANGUAGE
+        0x03 => "ENU",           // LOCALE_SABBREVLANGNAME
+        0x05 => "1",             // LOCALE_ICOUNTRY
+        0x06 => "United States", // LOCALE_SCOUNTRY
+        0x07 => "USA",           // LOCALE_SABBREVCTRYNAME
+        0x09 => "0409",          // LOCALE_IDEFAULTLANGUAGE
+        0x0a => "1",             // LOCALE_IDEFAULTCOUNTRY
+        0x0b => "437",           // LOCALE_IDEFAULTCODEPAGE (OEM)
+        0x0c => ",",             // LOCALE_SLIST
+        0x0e => ".",             // LOCALE_SDECIMAL
+        0x0f => ",",             // LOCALE_STHOUSAND
+        0x10 => "3;0",           // LOCALE_SGROUPING
+        0x11 => "2",             // LOCALE_IDIGITS
+        0x14 => "$",             // LOCALE_SCURRENCY
+        0x15 => "USD",           // LOCALE_SINTLSYMBOL
+        0x16 => ".",             // LOCALE_SMONDECIMALSEP
+        0x17 => ",",             // LOCALE_SMONTHOUSANDSEP
+        0x18 => "3;0",           // LOCALE_SMONGROUPING
+        0x19 => "2",             // LOCALE_ICURRDIGITS
+        0x1b => "0",             // LOCALE_ICURRENCY
+        0x1c => "0",             // LOCALE_INEGCURR
+        0x1d => "/",             // LOCALE_SDATE
+        0x1e => ":",             // LOCALE_STIME
+        0x1f => "M/d/yyyy",      // LOCALE_SSHORTDATE
+        0x20 => "dddd, MMMM dd, yyyy", // LOCALE_SLONGDATE
+        0x28 => "AM",            // LOCALE_S1159
+        0x29 => "PM",            // LOCALE_S2359
+        0x50 => "",              // LOCALE_SPOSITIVESIGN
+        0x51 => "-",             // LOCALE_SNEGATIVESIGN
+        0x1001 => "English",     // LOCALE_SENGLANGUAGE
+        0x1002 => "United States", // LOCALE_SENGCOUNTRY
+        0x1004 => "1252",        // LOCALE_IDEFAULTANSICODEPAGE
+        _ => return None,
+    })
+}
+
+fn get_locale_info(ctx: &mut Context, lctype: u32, buf: u32, size: u32, wide: bool) -> u32 {
+    match locale_info(lctype) {
+        Some(s) => put_str(ctx, buf, size, s, wide),
+        None => {
+            log::warn!("GetLocaleInfo({lctype:#x}): unknown");
+            set_last_error(87); // ERROR_INVALID_PARAMETER
+            0
+        }
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn GetLocaleInfoA(ctx: &mut Context, _Locale: u32, LCType: u32, lpLCData: u32, cchData: u32) -> u32 {
+    get_locale_info(ctx, LCType, lpLCData, cchData, false)
+}
+
+#[win32_derive::dllexport]
+pub fn GetLocaleInfoW(ctx: &mut Context, _Locale: u32, LCType: u32, lpLCData: u32, cchData: u32) -> u32 {
+    get_locale_info(ctx, LCType, lpLCData, cchData, true)
+}
+
+// ---- heap extras
+
+#[win32_derive::dllexport]
+pub fn HeapValidate(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32, _lpMem: u32) -> bool {
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn HeapCompact(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32) -> u32 {
+    0x10_0000
+}
+
+#[win32_derive::dllexport]
+pub fn HeapWalk(_ctx: &mut Context, _hHeap: u32, _lpEntry: u32) -> bool {
+    set_last_error(259); // ERROR_NO_MORE_ITEMS
+    false
+}
+
+// ---- paths and drives
+
+/// Absolute, normalized Windows path for `name` (relative to the current directory).
+fn full_path(name: &str) -> String {
+    let name = name.replace('/', "\\");
+    let joined = if name.len() >= 2 && name.as_bytes()[1] == b':' {
+        name
+    } else if name.starts_with('\\') {
+        format!("C:{name}")
+    } else {
+        format!("{}\\{name}", current_dir_win().trim_end_matches('\\'))
+    };
+    let (drive, rest) = joined.split_at(2);
+    let mut parts: Vec<&str> = Vec::new();
+    for p in rest.split('\\') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let mut out = format!("{drive}\\{}", parts.join("\\"));
+    if joined.ends_with('\\') && !parts.is_empty() {
+        out.push('\\');
+    }
+    out
+}
+
+fn get_full_path_name(ctx: &mut Context, name: &str, size: u32, buf: u32, file_part: u32, wide: bool) -> u32 {
+    let full = full_path(name);
+    let len = full.encode_utf16().count() as u32;
+    if size < len + 1 {
+        return len + 1;
+    }
+    put_str(ctx, buf, size, &full, wide);
+    if file_part != 0 {
+        let unit = if wide { 2 } else { 1 };
+        let ptr = match full.rfind('\\') {
+            Some(i) if i + 1 < full.len() => buf + (full[..i + 1].encode_utf16().count() as u32) * unit,
+            _ => 0,
+        };
+        ctx.memory.write::<u32>(file_part, ptr);
+    }
+    len
+}
+
+#[win32_derive::dllexport]
+pub fn GetFullPathNameA(ctx: &mut Context, lpFileName: Ptr<u8>, nBufferLength: u32, lpBuffer: u32, lpFilePart: u32) -> u32 {
+    let name = ctx.memory.read_str(lpFileName.addr);
+    get_full_path_name(ctx, &name, nBufferLength, lpBuffer, lpFilePart, false)
+}
+
+#[win32_derive::dllexport]
+pub fn GetFullPathNameW(ctx: &mut Context, lpFileName: Ptr<u16>, nBufferLength: u32, lpBuffer: u32, lpFilePart: u32) -> u32 {
+    let name = ctx.memory.read_wstr(lpFileName.addr).to_string_lossy();
+    get_full_path_name(ctx, &name, nBufferLength, lpBuffer, lpFilePart, true)
+}
+
+#[win32_derive::dllexport]
+pub fn GetDriveTypeA(_ctx: &mut Context, _lpRootPathName: u32) -> u32 {
+    3 // DRIVE_FIXED
+}
+
+#[win32_derive::dllexport]
+pub fn GetDriveTypeW(_ctx: &mut Context, _lpRootPathName: u32) -> u32 {
+    3 // DRIVE_FIXED
+}
+
+#[win32_derive::dllexport]
+pub fn GetLogicalDrives(_ctx: &mut Context) -> u32 {
+    1 << 2 // C:
+}
+
+fn disk_free(ctx: &mut Context, spc: u32, bps: u32, free: u32, total: u32) -> bool {
+    // 2 GB free of 4 GB, in 4K clusters (the most the 32-bit fields can describe sensibly).
+    for (p, v) in [(spc, 8u32), (bps, 512), (free, 0x8_0000), (total, 0x10_0000)] {
+        if p != 0 {
+            ctx.memory.write::<u32>(p, v);
+        }
+    }
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn GetDiskFreeSpaceA(ctx: &mut Context, _lpRootPathName: u32, lpSectorsPerCluster: u32, lpBytesPerSector: u32, lpNumberOfFreeClusters: u32, lpTotalNumberOfClusters: u32) -> bool {
+    disk_free(ctx, lpSectorsPerCluster, lpBytesPerSector, lpNumberOfFreeClusters, lpTotalNumberOfClusters)
+}
+
+#[win32_derive::dllexport]
+pub fn GetDiskFreeSpaceW(ctx: &mut Context, _lpRootPathName: u32, lpSectorsPerCluster: u32, lpBytesPerSector: u32, lpNumberOfFreeClusters: u32, lpTotalNumberOfClusters: u32) -> bool {
+    disk_free(ctx, lpSectorsPerCluster, lpBytesPerSector, lpNumberOfFreeClusters, lpTotalNumberOfClusters)
+}
+
+#[win32_derive::dllexport]
+pub fn SetEnvironmentVariableW(_ctx: &mut Context, _lpName: u32, _lpValue: u32) -> bool {
+    true
+}
+
+// ---- system information
+
+#[win32_derive::dllexport]
+pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
+    let p = lpSystemInfo;
+    ctx.memory.write::<u32>(p, 0); // PROCESSOR_ARCHITECTURE_INTEL, reserved
+    ctx.memory.write::<u32>(p + 4, 0x1000); // dwPageSize
+    ctx.memory.write::<u32>(p + 8, 0x1_0000); // lpMinimumApplicationAddress
+    ctx.memory.write::<u32>(p + 12, 0x7ffe_ffff); // lpMaximumApplicationAddress
+    ctx.memory.write::<u32>(p + 16, 1); // dwActiveProcessorMask
+    ctx.memory.write::<u32>(p + 20, 1); // dwNumberOfProcessors
+    ctx.memory.write::<u32>(p + 24, 586); // dwProcessorType: PROCESSOR_INTEL_PENTIUM
+    ctx.memory.write::<u32>(p + 28, 0x1_0000); // dwAllocationGranularity
+    ctx.memory.write::<u16>(p + 32, 6); // wProcessorLevel
+    ctx.memory.write::<u16>(p + 34, 0x0303); // wProcessorRevision
+}
+
+#[win32_derive::dllexport]
+pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
+    let vals = [
+        32u32,        // dwLength
+        10,           // dwMemoryLoad
+        256 << 20,    // dwTotalPhys
+        192 << 20,    // dwAvailPhys
+        512 << 20,    // dwTotalPageFile
+        384 << 20,    // dwAvailPageFile
+        0x7ffe_0000,  // dwTotalVirtual
+        0x6000_0000,  // dwAvailVirtual
+    ];
+    for (i, v) in vals.iter().enumerate() {
+        ctx.memory.write::<u32>(lpBuffer + 4 * i as u32, *v);
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn GetVersionExW(ctx: &mut Context, lpVersionInformation: u32) -> bool {
+    // OSVERSIONINFOW: size, major, minor, build, platform, szCSDVersion[128]. Matches
+    // GetVersionExA (NT 6.0).
+    let p = lpVersionInformation;
+    for (i, v) in [6u32, 0, 0, 2].iter().enumerate() {
+        ctx.memory.write::<u32>(p + 4 + 4 * i as u32, *v);
+    }
+    ctx.memory.write::<u16>(p + 20, 0);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn GetComputerNameW(ctx: &mut Context, lpBuffer: u32, nSize: Ptr<u32>) -> bool {
+    let size = ctx.memory.read::<u32>(nSize.addr);
+    let name = "THESEUS";
+    if size < name.len() as u32 + 1 {
+        ctx.memory.write::<u32>(nSize.addr, name.len() as u32 + 1);
+        set_last_error(111); // ERROR_BUFFER_OVERFLOW
+        return false;
+    }
+    put_str(ctx, lpBuffer, size, name, true);
+    ctx.memory.write::<u32>(nSize.addr, name.len() as u32);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn GetProcessWorkingSetSize(ctx: &mut Context, _hProcess: u32, lpMinimum: u32, lpMaximum: u32) -> bool {
+    ctx.memory.write::<u32>(lpMinimum, 200 << 10);
+    ctx.memory.write::<u32>(lpMaximum, 1380 << 10);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn FormatMessageA(_ctx: &mut Context, _dwFlags: u32, _lpSource: u32, dwMessageId: u32, _dwLanguageId: u32, _lpBuffer: u32, _nSize: u32, _Arguments: u32) -> u32 {
+    log::warn!("FormatMessageA({dwMessageId}): no message tables");
+    0
+}
+
+#[win32_derive::dllexport]
+pub fn FormatMessageW(_ctx: &mut Context, _dwFlags: u32, _lpSource: u32, dwMessageId: u32, _dwLanguageId: u32, _lpBuffer: u32, _nSize: u32, _Arguments: u32) -> u32 {
+    log::warn!("FormatMessageW({dwMessageId}): no message tables");
+    0
+}

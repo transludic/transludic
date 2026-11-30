@@ -102,6 +102,14 @@ struct Args {
     /// which is then translated at its layout base with imports from the others resolved
     #[argh(option)]
     layout: Option<String>,
+    /// file listing the builtins winapi provides ("dll::func" per line); other system imports
+    /// become generated stubs that panic when called
+    #[argh(option)]
+    builtins: Option<String>,
+    /// with --layout and --builtins: write the program crate's builtin table to this file
+    /// and exit (--exe is ignored)
+    #[argh(option)]
+    emit_builtins: Option<String>,
 }
 
 fn run() -> anyhow::Result<()> {
@@ -124,6 +132,16 @@ fn run() -> anyhow::Result<()> {
         );
     }
 
+    if let Some(out) = &args.emit_builtins {
+        let (Some(layout), Some(have)) = (&args.layout, &args.builtins) else {
+            anyhow::bail!("--emit-builtins needs --layout and --builtins");
+        };
+        let layout = tc::layout::Layout::load(layout)?;
+        let have: std::collections::HashSet<String> =
+            std::fs::read_to_string(have)?.lines().map(|l| l.trim().to_string()).collect();
+        std::fs::write(out, layout.emit_builtins(&have))?;
+        return Ok(());
+    }
     let buf = std::fs::read(&args.exe).unwrap();
     if args.exe.to_ascii_lowercase().ends_with(".com") {
         state.module = Module::DOS(tc::com::load_com(&mut state.mem, buf));
@@ -146,7 +164,11 @@ fn run() -> anyhow::Result<()> {
         state.module = tc::exe::load_exe_at(&mut state.mem, buf, None, base);
         state.apply_layout()?;
         if args.stub_imports {
-            state.stub_imports();
+            state.stub_imports(None);
+        } else if let (Some(path), None) = (&args.builtins, &args.layout) {
+            let have: std::collections::HashSet<String> =
+                std::fs::read_to_string(path)?.lines().map(|l| l.trim().to_string()).collect();
+            state.stub_imports(Some(&have));
         }
         state.init_imports();
     } else {
@@ -221,8 +243,14 @@ fn run() -> anyhow::Result<()> {
     let mut candidates = Vec::new();
     if let Module::Windows(m) = &state.module {
         entry_points.extend(m.exports.iter().map(|&a| tc::EntryPoint::Single(IP::Flat(a))));
+        entry_points.extend(m.reloc_entries.iter().map(|&a| tc::EntryPoint::Single(IP::Flat(a))));
         candidates = m.reloc_pointers.clone();
-        log::info!("{} exports, {} relocated code pointers", m.exports.len(), candidates.len());
+        log::info!(
+            "{} exports, {} code pointers in data, {} in code",
+            m.exports.len(),
+            m.reloc_entries.len(),
+            candidates.len()
+        );
     }
 
     state.gather(tc::Gather {

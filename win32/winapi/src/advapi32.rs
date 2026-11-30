@@ -94,3 +94,17 @@ pub fn RegSetValueExW(
 ) -> u32 /* WIN32_ERROR */ {
     stub!(0)
 }
+
+#[win32_derive::dllexport]
+pub fn GetUserNameW(ctx: &mut Context, lpBuffer: crate::Ptr<u16>, pcbBuffer: crate::Ptr<u32>) -> bool {
+    let name: Vec<u16> = "user".encode_utf16().collect();
+    let size = ctx.memory.read::<u32>(pcbBuffer.addr);
+    ctx.memory.write::<u32>(pcbBuffer.addr, name.len() as u32 + 1);
+    if size < name.len() as u32 + 1 {
+        return false;
+    }
+    for (i, u) in name.iter().chain(std::iter::once(&0)).enumerate() {
+        ctx.memory.write::<u16>(lpBuffer.addr + 2 * i as u32, *u);
+    }
+    true
+}

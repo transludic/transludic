@@ -143,104 +143,109 @@ pub fn SetTimer(
     stub!(0) // fail
 }
 
-// XXX: cdecl
-#[win32_derive::dllexport]
-pub fn wsprintfW(
-    _ctx: &mut Context,
-    _param0: Ptr<u16>, /* WSTR */
-    _param1: Ptr<u16>, /* WSTR */
-) -> i32 {
-    todo!()
-}
+/// Documented maximum output of wsprintf, including the nul.
+const WSPRINTF_MAX_LEN: usize = 1024;
 
-#[win32_derive::dllexport]
-pub fn wsprintfA(ctx: &mut Context) -> i32 {
-    /// Documented maximum output of wsprintf, including the nul.
-    const MAX_LEN: usize = 1024;
-
-    // Cdecl varargs: declared with no args so the wrapper leaves the caller's
-    // stack alone; read everything manually.
-    // [esp] = return addr, [esp+4] = dst, [esp+8] = fmt, [esp+12...] = args.
-    let esp = ctx.cpu.regs.esp;
-    let dst = ctx.memory.read::<u32>(esp + 4);
-    let fmt_addr = ctx.memory.read::<u32>(esp + 8);
-    let fmt = ctx.memory.read_cstr(fmt_addr).to_vec();
-    let mut arg_addr = esp + 12;
-
-    let bytes = fmt.as_slice();
-    let mut out: Vec<u8> = Vec::new();
+/// The formatting shared by wsprintfA/W, over UTF-16 code units (bytes for the A version).
+/// `wide`: %s takes a wide string and %S a narrow one (the W version), else the reverse.
+fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> Vec<u16> {
+    let bytes = fmt;
+    let mut out: Vec<u16> = Vec::new();
     let mut i = 0;
+    let is = |c: Option<&u16>, ch: u8| c == Some(&(ch as u16));
     while i < bytes.len() {
         let c = bytes[i];
         i += 1;
-        if c != b'%' {
+        if c != b'%' as u16 {
             out.push(c);
             continue;
         }
         let mut left = false;
         let mut zero = false;
         loop {
-            match bytes.get(i) {
-                Some(b'-') => {
+            match bytes.get(i).map(|&c| c as u8 as char) {
+                Some('-') => {
                     left = true;
                     i += 1;
                 }
-                Some(b'0') => {
+                Some('0') => {
                     zero = true;
                     i += 1;
                 }
-                Some(b'#') => i += 1,
+                Some('#') => i += 1,
                 _ => break,
             }
         }
+        let digit = |c: Option<&u16>| c.filter(|&&c| (b'0' as u16..=b'9' as u16).contains(&c)).map(|&c| (c - b'0' as u16) as usize);
         let mut width = 0usize;
-        while let Some(&d @ b'1'..=b'9') = bytes.get(i) {
-            width = width * 10 + (d - b'0') as usize;
+        while let Some(d) = digit(bytes.get(i)) {
+            // Clamped because the width sizes an allocation here, and a format string can
+            // ask for gigabytes of padding.
+            width = (width * 10 + d).min(WSPRINTF_MAX_LEN);
             i += 1;
-            while let Some(&d @ b'0'..=b'9') = bytes.get(i) {
-                // Clamped because the width sizes an allocation here, and a
-                // format string can ask for gigabytes of padding.
-                width = (width * 10 + (d - b'0') as usize).min(MAX_LEN);
+        }
+        let mut precision = None;
+        if is(bytes.get(i), b'.') {
+            i += 1;
+            let mut p = 0usize;
+            while let Some(d) = digit(bytes.get(i)) {
+                p = (p * 10 + d).min(WSPRINTF_MAX_LEN);
                 i += 1;
             }
+            precision = Some(p);
         }
-        if bytes.get(i) == Some(&b'.') {
+        let mut long = false;
+        let mut short = false;
+        while is(bytes.get(i), b'l') || is(bytes.get(i), b'h') {
+            long |= is(bytes.get(i), b'l');
+            short |= is(bytes.get(i), b'h');
             i += 1;
-            while matches!(bytes.get(i), Some(b'0'..=b'9')) {
-                i += 1;
-            }
         }
-        while matches!(bytes.get(i), Some(b'l') | Some(b'h')) {
-            i += 1;
-        }
-        let spec = *bytes.get(i).unwrap_or(&b'%');
+        let spec = bytes.get(i).copied().unwrap_or(b'%' as u16) as u8;
         i += 1;
         let mut next_arg = || {
             let value = ctx.memory.read::<u32>(arg_addr);
             arg_addr += 4;
             value
         };
-        let formatted: Vec<u8> = match spec {
-            b'%' => vec![b'%'],
-            b'd' | b'i' => format!("{}", next_arg() as i32).into_bytes(),
-            b'u' => format!("{}", next_arg()).into_bytes(),
-            b'x' => format!("{:x}", next_arg()).into_bytes(),
-            b'X' => format!("{:X}", next_arg()).into_bytes(),
-            b'c' => vec![next_arg() as u8],
-            b's' => {
+        let units = |s: String| -> Vec<u16> { s.encode_utf16().collect() };
+        // String arguments: hs is always narrow, ls always wide, plain s/S per the version.
+        let wide_str = |spec: u8| match spec {
+            b's' => if short { false } else if long { true } else { wide },
+            _ => if short { false } else if long { true } else { !wide },
+        };
+        let mut formatted: Vec<u16> = match spec {
+            b'%' => vec![b'%' as u16],
+            b'd' | b'i' => units(format!("{}", next_arg() as i32)),
+            b'u' => units(format!("{}", next_arg())),
+            b'x' => units(format!("{:x}", next_arg())),
+            b'X' => units(format!("{:X}", next_arg())),
+            b'c' | b'C' => vec![next_arg() as u16],
+            b's' | b'S' => {
                 let addr = next_arg();
-                ctx.memory.read_cstr(addr).to_vec()
+                if addr == 0 {
+                    units("(null)".into())
+                } else if wide_str(spec) {
+                    ctx.memory.read_wstr(addr).into_vec()
+                } else {
+                    ctx.memory.read_cstr(addr).iter().map(|&b| b as u16).collect()
+                }
             }
             _ => {
-                // Consume the arg anyway: skipping it would shift every
-                // argument after this one.
+                // Consume the arg anyway: skipping it would shift every argument after
+                // this one.
                 next_arg();
-                log::warn!("wsprintfA: unhandled %{}", spec as char);
-                vec![b'%', spec]
+                log::warn!("wsprintf: unhandled %{}", spec as char);
+                vec![b'%' as u16, spec as u16]
             }
         };
+        if matches!(spec, b's' | b'S') {
+            if let Some(p) = precision {
+                formatted.truncate(p);
+            }
+        }
         if formatted.len() < width {
-            let pad = if zero && !left { b'0' } else { b' ' };
+            let pad = if zero && !left { b'0' } else { b' ' } as u16;
             let padding = std::iter::repeat(pad).take(width - formatted.len());
             if left {
                 out.extend(formatted);
@@ -253,11 +258,39 @@ pub fn wsprintfA(ctx: &mut Context) -> i32 {
             out.extend(formatted);
         }
     }
+    // The real wsprintf writes at most 1024 characters including the nul, and callers
+    // size their buffers for that.
+    out.truncate(WSPRINTF_MAX_LEN - 1);
+    out
+}
 
-    // The real wsprintfA writes at most 1024 characters including the nul, and
-    // callers size their buffers for that.
-    out.truncate(MAX_LEN - 1);
-    ctx.memory[dst..][..out.len()].copy_from_slice(&out);
-    ctx.memory.write::<u8>(dst + out.len() as u32, 0);
+#[win32_derive::dllexport]
+pub fn wsprintfW(ctx: &mut Context) -> i32 {
+    // Cdecl varargs: declared with no args so the wrapper leaves the caller's stack alone.
+    // [esp] = return addr, [esp+4] = dst, [esp+8] = fmt, [esp+12...] = args.
+    let esp = ctx.cpu.regs.esp;
+    let dst = ctx.memory.read::<u32>(esp + 4);
+    let fmt = ctx.memory.read_wstr(ctx.memory.read::<u32>(esp + 8)).into_vec();
+    let out = wsprintf_core(ctx, &fmt, esp + 12, true);
+    for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
+        ctx.memory.write::<u16>(dst + 2 * i as u32, *u);
+    }
+    out.len() as i32
+}
+
+#[win32_derive::dllexport]
+pub fn wsprintfA(ctx: &mut Context) -> i32 {
+    let esp = ctx.cpu.regs.esp;
+    let dst = ctx.memory.read::<u32>(esp + 4);
+    let fmt: Vec<u16> = ctx
+        .memory
+        .read_cstr(ctx.memory.read::<u32>(esp + 8))
+        .iter()
+        .map(|&b| b as u16)
+        .collect();
+    let out = wsprintf_core(ctx, &fmt, esp + 12, false);
+    for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
+        ctx.memory.write::<u8>(dst + i as u32, *u as u8);
+    }
     out.len() as i32
 }

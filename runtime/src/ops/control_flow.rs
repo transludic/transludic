@@ -19,6 +19,16 @@ impl Context {
     }
 
     /// Call a ContFn (builtin implementation) synchronously, without returning a continuation.
+    /// Call the builtin at a program-wide builtin address (tc --layout module crates call
+    /// builtins this way, so they don't depend on winapi). `self.blocks` is sorted.
+    pub fn call_builtin_at(&mut self, from: u32, addr: u32) {
+        let func = match self.blocks.binary_search_by_key(&addr, |(a, _)| *a) {
+            Ok(i) => self.blocks[i].1,
+            Err(_) => panic!("no builtin at {addr:#x} (called from {from:#x})"),
+        };
+        self.call_builtin(from, func);
+    }
+
     pub fn call_builtin(&mut self, from: u32, func: ContFn) {
         // Because ContFn is stdcall it expects to pop a return address off the stack.
         // Ensure it is valid, though we ignore it.

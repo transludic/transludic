@@ -6,7 +6,32 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 #[win32_derive::dllexport]
 pub fn GetLastError(_ctx: &mut Context) -> u32 {
-    0
+    LAST_ERROR.with(|e| e.get())
+}
+
+thread_local! {
+    static LAST_ERROR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub fn set_last_error(code: u32) {
+    LAST_ERROR.with(|e| e.set(code));
+}
+
+/// The Windows error code for a host I/O error.
+pub fn io_error_code(err: &std::io::Error) -> u32 {
+    use std::io::ErrorKind::*;
+    match err.kind() {
+        NotFound => 2,          // ERROR_FILE_NOT_FOUND
+        PermissionDenied => 5,  // ERROR_ACCESS_DENIED
+        AlreadyExists => 183,   // ERROR_ALREADY_EXISTS
+        DirectoryNotEmpty => 145, // ERROR_DIR_NOT_EMPTY
+        _ => 31,                // ERROR_GEN_FAILURE
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn SetLastError(_ctx: &mut Context, dwErrCode: u32) {
+    set_last_error(dwErrCode);
 }
 
 #[win32_derive::dllexport]

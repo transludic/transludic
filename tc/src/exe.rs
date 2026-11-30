@@ -151,6 +151,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     // Every absolute pointer the image contains is listed in its relocations; the ones that
     // land in code are likely function pointers (vtables, callbacks, function tables).
     let mut reloc_pointers = Vec::new();
+    let mut reloc_entries = Vec::new();
     if let Some(dir) = f.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::BASERELOC) {
         let image = mem.slice_all(image_base);
         if let Some(relocs) = dir.as_slice(image) {
@@ -162,7 +163,14 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
                     let at = image_base.wrapping_add(rva);
                     let v = mem.read::<u32>(at);
                     if code.contains(&v) {
-                        reloc_pointers.push(v);
+                        // Stored in data (vtables, initializer and callback tables): an exact
+                        // code address. Stored in code: an instruction operand, which may also
+                        // be the address of data in code (a jump table).
+                        if code.contains(&at) {
+                            reloc_pointers.push(v);
+                        } else {
+                            reloc_entries.push(v);
+                        }
                     }
                     v
                 },
@@ -172,6 +180,8 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     }
     reloc_pointers.sort();
     reloc_pointers.dedup();
+    reloc_entries.sort();
+    reloc_entries.dedup();
 
     WindowsModule {
         imports,
@@ -183,6 +193,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
         dynamic_exports: Default::default(),
         exports,
         reloc_pointers,
+        reloc_entries,
         export_names,
         export_ordinals,
         image_size: f.opt_header.SizeOfImage,
