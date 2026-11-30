@@ -384,6 +384,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dxp_ipdrv"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+]
+
+[[package]]
 name = "dxp_msvcrt"
 version = "0.1.0"
 dependencies = [
@@ -402,6 +409,7 @@ dependencies = [
  "dxp_engine",
  "dxp_extension",
  "dxp_fire",
+ "dxp_ipdrv",
  "dxp_msvcrt",
  "dxp_render",
  "dxp_softdrv",

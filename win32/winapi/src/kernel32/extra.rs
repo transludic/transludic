@@ -412,3 +412,55 @@ pub fn FormatMessageW(_ctx: &mut Context, _dwFlags: u32, _lpSource: u32, dwMessa
     log::warn!("FormatMessageW({dwMessageId}): no message tables");
     0
 }
+
+// ---- arithmetic, atoms, time conversion
+
+#[win32_derive::dllexport]
+pub fn MulDiv(_ctx: &mut Context, nNumber: i32, nNumerator: i32, nDenominator: i32) -> i32 {
+    if nDenominator == 0 {
+        return -1;
+    }
+    // Rounded to nearest, halves away from zero.
+    let p = nNumber as i64 * nNumerator as i64;
+    let d = nDenominator as i64;
+    let q = (p.abs() + d.abs() / 2) / d.abs();
+    let q = if (p < 0) != (d < 0) { -q } else { q };
+    i32::try_from(q).unwrap_or(-1)
+}
+
+#[win32_derive::dllexport]
+pub fn GlobalAddAtomW(_ctx: &mut Context, _lpString: u32) -> u16 {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0xc000);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// FILETIME (100 ns units since 1601) for a SYSTEMTIME.
+#[win32_derive::dllexport]
+pub fn SystemTimeToFileTime(ctx: &mut Context, lpSystemTime: u32, lpFileTime: u32) -> bool {
+    let f = |i: u32| ctx.memory.read::<u16>(lpSystemTime + 2 * i) as i64;
+    let (y, m, d) = (f(0), f(1), f(3));
+    let (hh, mm, ss, ms) = (f(4), f(5), f(6), f(7));
+    // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let ms_total = ((days * 86400 + hh * 3600 + mm * 60 + ss) * 1000) + ms;
+    let ft = (ms_total * 10_000 + 116_444_736_000_000_000) as u64;
+    ctx.memory.write::<u32>(lpFileTime, ft as u32);
+    ctx.memory.write::<u32>(lpFileTime + 4, (ft >> 32) as u32);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn LocalFileTimeToFileTime(ctx: &mut Context, lpLocalFileTime: u32, lpFileTime: u32) -> bool {
+    // Local time is UTC.
+    let lo = ctx.memory.read::<u32>(lpLocalFileTime);
+    let hi = ctx.memory.read::<u32>(lpLocalFileTime + 4);
+    ctx.memory.write::<u32>(lpFileTime, lo);
+    ctx.memory.write::<u32>(lpFileTime + 4, hi);
+    true
+}

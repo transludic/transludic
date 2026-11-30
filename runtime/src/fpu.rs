@@ -205,3 +205,59 @@ mod tests {
         assert!(Flags::from_bits_retain(ah).contains(Flags::PF));
     }
 }
+
+/// An 80-bit extended-precision value (as `fld tbyte` reads it) as f64, the precision this
+/// FPU model keeps.
+pub fn f80_to_f64(b: [u8; 10]) -> f64 {
+    let mant = u64::from_le_bytes(b[..8].try_into().unwrap());
+    let se = u16::from_le_bytes([b[8], b[9]]);
+    let sign = if se & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = (se & 0x7fff) as i32;
+    if exp == 0x7fff {
+        return if mant << 1 == 0 { sign * f64::INFINITY } else { f64::NAN };
+    }
+    if mant == 0 {
+        return sign * 0.0;
+    }
+    // value = mant * 2^(exp - 16383 - 63); scale in two steps to stay in range.
+    let e = exp - 16383 - 63;
+    let half = e / 2;
+    sign * (mant as f64) * 2f64.powi(half) * 2f64.powi(e - half)
+}
+
+/// An f64 as the 80-bit extended format `fstp tbyte` writes (exact: every f64 fits).
+pub fn f64_to_f80(v: f64) -> [u8; 10] {
+    let bits = v.to_bits();
+    let sign = ((bits >> 63) as u16) << 15;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (e80, mant) = match exp {
+        0 if frac == 0 => (0u16, 0u64),
+        0 => {
+            // Denormal: normalize. value = frac * 2^-1074 = (frac << lz) * 2^(-1074 - lz).
+            let lz = frac.leading_zeros() as i32;
+            ((16383 + 63 - 1074 - lz) as u16, frac << lz)
+        }
+        0x7ff => (0x7fff, (1u64 << 63) | (frac << 11)),
+        _ => ((exp - 1023 + 16383) as u16, (1u64 << 63) | (frac << 11)),
+    };
+    let mut out = [0u8; 10];
+    out[..8].copy_from_slice(&mant.to_le_bytes());
+    out[8..].copy_from_slice(&(sign | e80).to_le_bytes());
+    out
+}
+
+#[cfg(test)]
+mod f80_tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        for v in [0.0, -0.0, 1.0, -2.5, 1e300, -1e-300, 5e-324, 3.141592653589793, f64::INFINITY] {
+            assert_eq!(f80_to_f64(f64_to_f80(v)).to_bits(), v.to_bits(), "{v}");
+        }
+        assert!(f80_to_f64(f64_to_f80(f64::NAN)).is_nan());
+        // 1.0 in extended: exponent 0x3fff, explicit integer bit.
+        assert_eq!(f64_to_f80(1.0), [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f]);
+    }
+}

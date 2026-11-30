@@ -59,12 +59,31 @@ impl Window {
         let stride = self.width * 4;
         let pixels = self.pixels.unwrap();
         let pixels = &mut ctx.memory[pixels..][..(self.height * stride) as usize];
+        dump_frame(pixels, self.width, self.height);
         let surface = self
             .surface
             .get_or_insert_with(|| self.host.create_surface(self.width, self.height));
         surface.set_pixels(pixels, stride);
         self.host.render(surface);
     }
+}
+
+/// THESEUS_SHOT_DIR=<dir> (native runs): write every THESEUS_SHOT_EVERY-th presented frame
+/// (default 250) to <dir>/frame-NNNNN.ppm, for looking at headless runs.
+fn dump_frame(pixels: &[u8], width: u32, height: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FRAME: AtomicU64 = AtomicU64::new(0);
+    let n = FRAME.fetch_add(1, Ordering::Relaxed);
+    let Ok(dir) = std::env::var("THESEUS_SHOT_DIR") else { return };
+    let every = std::env::var("THESEUS_SHOT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(250);
+    if n % every != 0 {
+        return;
+    }
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for px in pixels.chunks_exact(4) {
+        out.extend_from_slice(&px[..3]);
+    }
+    let _ = std::fs::write(format!("{dir}/frame-{n:05}.ppm"), out);
 }
 
 #[derive(Default)]
@@ -105,24 +124,27 @@ impl std::fmt::Debug for CW {
 
 impl State {
     fn create_window(&self, args: CreateWindowArgs) -> HWND {
-        let width = args.width.unwrap_or(640);
-        let height = args.height.unwrap_or(480);
-
         let hwnd = HWND::from_raw(1);
+        let (w, h) = (args.width.unwrap_or(640), args.height.unwrap_or(480));
+        self.create_host_window(hwnd, &args.name, args.x, args.y, w, h);
+        stub!(hwnd)
+    }
+
+    /// Show `hwnd` as the host window: the one that's painted and receives input.
+    pub fn create_host_window(&self, hwnd: HWND, name: &str, x: i32, y: i32, width: u32, height: u32) {
         let window = Rc::new(RefCell::new(Window {
             hwnd,
             dirty: true,
-            x: args.x,
-            y: args.y,
+            x,
+            y,
             width,
             height,
-            host: host::host().create_window(&args.name, width, height),
+            host: host::host().create_window(name, width, height),
             pixels: None,
             surface: None,
         }));
         *self.window.borrow_mut() = Some(window.clone());
         self.message_queue.borrow_mut().window = Some(window);
-        stub!(hwnd)
     }
 }
 
@@ -142,6 +164,10 @@ pub fn CreateWindowExA(
     _hInstance: HINSTANCE,
     _lpParam: Ptr<()>,
 ) -> HWND {
+    let xywh = [X, Y, nWidth.0 as i32, nHeight.0 as i32];
+    if let Some(hwnd) = super::create_window_ex(ctx, _dwExStyle, _lpClassName.addr, lpWindowName.addr, _dwStyle, xywh, _hWndParent.to_raw(), _hMenu, _hInstance, _lpParam.addr, false) {
+        return hwnd;
+    }
     let name = ctx.memory.read_str(lpWindowName.addr);
     state().create_window(CreateWindowArgs {
         name: name.into(),
@@ -168,6 +194,10 @@ pub fn CreateWindowExW(
     _hInstance: HINSTANCE,
     _lpParam: Ptr<()>,
 ) -> HWND {
+    let xywh = [X, Y, nWidth.0 as i32, nHeight.0 as i32];
+    if let Some(hwnd) = super::create_window_ex(ctx, _dwExStyle, _lpClassName.addr, lpWindowName.addr, _dwStyle, xywh, _hWndParent.to_raw(), _hMenu, _hInstance, _lpParam.addr, true) {
+        return hwnd;
+    }
     let name = ctx.memory.read_wstr(lpWindowName.addr);
     state().create_window(CreateWindowArgs {
         name: name.to_string_lossy(),
@@ -179,16 +209,16 @@ pub fn CreateWindowExW(
 }
 
 #[win32_derive::dllexport]
-pub fn DestroyWindow(_ctx: &mut Context, _hWnd: HWND) -> bool {
-    stub!(true)
-}
-
-#[win32_derive::dllexport]
 pub fn ShowWindow(
     _ctx: &mut Context,
     hWnd: HWND,
     _nCmdShow: u32, /* SHOW_WINDOW_CMD */
 ) -> bool {
+    let was_visible = super::set_visible(hWnd, _nCmdShow);
+    let is_host = state().window.borrow().as_ref().is_some_and(|w| w.borrow().hwnd == hWnd);
+    if !is_host {
+        return was_visible;
+    }
     // The window comes up focused; games often wait for activation before
     // running their main loop.
     use super::message::{WM, post_message};
@@ -211,7 +241,11 @@ pub fn MoveWindow(
 ) -> bool {
     let state = state();
     let window = state.window.borrow();
-    let mut window = window.as_ref().unwrap().borrow_mut();
+    super::set_rect(_hWnd, RECT { left: X, top: Y, right: X + nWidth, bottom: Y + nHeight });
+    let Some(window) = window.as_ref().filter(|w| w.borrow().hwnd == _hWnd) else {
+        return true;
+    };
+    let mut window = window.borrow_mut();
     window.x = X;
     window.y = Y;
     window.resize(ctx, nWidth as u32, nHeight as u32);
@@ -247,6 +281,8 @@ pub fn DefWindowProcW(
 ) -> u32 {
     let msg = match msg {
         Ok(msg) => msg,
+        // WM_NCCREATE: TRUE lets creation proceed.
+        Err(0x81) => return 1,
         Err(n) => {
             log::warn!("DefWindowProc: unhandled message type {:x}", n);
             return 0;
@@ -423,8 +459,9 @@ pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bo
 #[win32_derive::dllexport]
 pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
     if hWnd.is_null() {
-        // desktop window
-        return stub!(HDC::null());
+        // The screen: only used as a reference DC (device caps, CreateDIBSection), so a
+        // memory DC will do.
+        return gdi32::CreateCompatibleDC(ctx, HDC::null());
     }
 
     let state = state();

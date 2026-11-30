@@ -11,7 +11,7 @@ mod segofs;
 
 pub use exe::{EXEData, ModuleData};
 pub use flags::{FlagSet, Flags, LFlags};
-pub use fpu::{FPU, fpu_stack_overflow, fpu_stack_underflow};
+pub use fpu::{FPU, f64_to_f80, f80_to_f64, fpu_stack_overflow, fpu_stack_underflow};
 pub use mmx::MMX;
 pub use machine::{BlockCache, CPU, Context};
 pub use mapping::{Mapping, Mappings, round_to_page};

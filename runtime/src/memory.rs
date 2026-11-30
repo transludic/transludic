@@ -37,15 +37,27 @@ impl<'a> Memory<'a> {
         }
     }
 
+    /// An access to the null page: a crash on Windows. Logged with a backtrace (naming the
+    /// translated function) the first few times, then counted.
+    #[cold]
     #[inline(never)]
-    pub fn null_ptr(&self) {
-        log::error!("null page read/write");
+    pub fn null_ptr(&self, addr: u32) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        if n < 3 {
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let frames: Vec<&str> = bt.lines().filter(|l| l.contains("::f_") || l.contains("winapi::")).take(6).collect();
+            log::error!("null page access at {addr:#x}; in {}", frames.join(" <- "));
+        } else if n.is_power_of_two() {
+            log::error!("null page accesses: {n}");
+        }
     }
 
     #[inline]
     fn check_access(&self, addr: u32) {
         if addr < 0x1000 && self.null_page {
-            self.null_ptr();
+            self.null_ptr(addr);
         }
     }
 

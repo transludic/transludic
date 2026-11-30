@@ -184,15 +184,19 @@ impl Bitmap {
 
     /// buf is the bytes following the header.
     fn parseBMPv3<'a>(header: &BITMAPINFOHEADER, buf: &'a [u8]) -> (Self, &'a [u8]) {
-        if header.biCompression != BI::RGB as u32 {
-            todo!("compression {:?}", header.biCompression);
-        }
+        // BI_BITFIELDS (3): three color masks follow the header. Only the standard layouts
+        // (565 / 888) are expected, so the masks are skipped.
+        let buf = match header.biCompression {
+            c if c == BI::RGB as u32 => buf,
+            3 => &buf[12..],
+            c => todo!("compression {c:?}"),
+        };
         let palette_len = if header.biClrUsed > 0 {
             header.biClrUsed as usize
         } else if header.biBitCount <= 8 {
             2usize.pow(header.biBitCount as u32)
         } else {
-            todo!()
+            0 // true color
         };
 
         let (palette, buf) = <[[u8; 4]]>::ref_from_prefix_with_elems(buf, palette_len).unwrap(); // RGBQUAD

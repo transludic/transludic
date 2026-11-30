@@ -318,8 +318,12 @@ pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
-    let wndproc = state().wndclass.borrow().as_ref().unwrap().wndproc.clone();
     let msg = lpMsg.read(&ctx.memory).unwrap();
+    let hwnd = msg.hwnd.to_raw();
+    if state().windows.borrow().windows.contains_key(&hwnd) {
+        return super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam);
+    }
+    let wndproc = state().wndclass.borrow().as_ref().unwrap().wndproc.clone();
     // WNDPROC
     ctx.call32_x86(
         wndproc,
@@ -481,12 +485,11 @@ pub fn PostMessageA(
 }
 
 #[win32_derive::dllexport]
-pub fn SendMessageW(
-    _ctx: &mut Context,
-    _hWnd: HWND,
-    _Msg: u32,
-    _wParam: WPARAM,
-    _lParam: LPARAM,
-) -> u32 {
-    todo!()
+pub fn SendMessageW(ctx: &mut Context, hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> u32 {
+    super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+}
+
+#[win32_derive::dllexport]
+pub fn SendMessageA(ctx: &mut Context, hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> u32 {
+    super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
 }

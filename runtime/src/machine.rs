@@ -163,7 +163,7 @@ impl Context {
             // A builtin (stdcall ContFn). It pops a return address and its arguments; run it
             // against a marker return address and hand back the real one.
             let ret = self.pop32();
-            self.call_builtin(pc, self.blocks[index].1);
+            self.call_builtin(ret, self.blocks[index].1);
             if self.redirect != 0 {
                 self.unwinding = true;
                 return std::mem::take(&mut self.redirect);

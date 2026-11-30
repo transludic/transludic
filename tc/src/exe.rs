@@ -69,6 +69,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     mem.reserve("exe header".into(), image_base, 0x1000);
     mem.write_bytes(image_base, &buf[..0x1000.min(buf.len())]);
     let mut code_range = None;
+    let mut writable = Vec::new();
     for sec in &f.sections {
         let addr = image_base + sec.VirtualAddress;
         let size = runtime::round_to_page(sec.SizeOfRawData.max(sec.VirtualSize));
@@ -76,6 +77,9 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
 
         use exe::pe::IMAGE_SCN;
         let flags = sec.characteristics().unwrap();
+        if flags.contains(IMAGE_SCN::MEM_WRITE) {
+            writable.push(addr..addr + size);
+        }
         let load_data =
             flags.contains(IMAGE_SCN::CODE) || flags.contains(IMAGE_SCN::INITIALIZED_DATA);
         if load_data {
@@ -197,6 +201,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
         export_names,
         export_ordinals,
         image_size: f.opt_header.SizeOfImage,
+        writable,
         is_dll: f.header.Characteristics.contains(exe::pe::IMAGE_FILE::DLL),
     }
 }

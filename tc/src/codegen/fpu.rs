@@ -17,6 +17,9 @@ fn reg_to_index(register: iced_x86::Register) -> usize {
 
 impl<'a> CodeGen<'a> {
     fn fpu_get_mem(&self, instr: &iced_x86::Instruction) -> String {
+        if instr.memory_size() == iced_x86::MemorySize::Float80 {
+            return format!("f80_to_f64(ctx.memory.read::<[u8; 10]>({}))", self.gen_addr(instr));
+        }
         let size = mem_size(instr);
         if size != 64 {
             format!(
@@ -88,6 +91,10 @@ impl<'a> CodeGen<'a> {
     fn fpu_set_op(&self, instr: &iced_x86::Instruction, n: u32, expr: String) -> String {
         use iced_x86::OpKind::*;
         match instr.op_kind(n) {
+            Memory if instr.memory_size() == iced_x86::MemorySize::Float80 => format!(
+                "ctx.memory.write::<[u8; 10]>({}, f64_to_f80({expr}));",
+                self.gen_addr(instr)
+            ),
             Memory => {
                 let size = mem_size(instr);
                 let expr = if size != 64 {

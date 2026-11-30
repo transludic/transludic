@@ -76,6 +76,16 @@ pub fn GetDeviceCaps(_ctx: &mut Context, _hdc: HDC, index: GetDeviceCapsArg) -> 
     use GetDeviceCapsArg::*;
     match index {
         NUMCOLORS => -1i32, // true color
-        _ => todo!("{:?}", index),
+        BITSPIXEL => 32,
+        PLANES => 1,
+        LOGPIXELSX | LOGPIXELSY => 96,
+        HORZRES | DESKTOPHORZRES => 1024,
+        VERTRES | DESKTOPVERTRES => 768,
+        VREFRESH => 60,
+        RASTERCAPS => 0x7e99, // bitblt, DIBs, stretchblt...
+        _ => {
+            log::warn!("GetDeviceCaps({index:?}): 0");
+            0
+        }
     }
 }

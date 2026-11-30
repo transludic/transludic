@@ -4,13 +4,15 @@ use super::*;
 use crate::{Ptr, dllexport::win32flags, gdi32, handle::HANDLE, kernel32, stub};
 
 #[win32_derive::dllexport]
-pub fn LoadCursorA(_ctx: &mut Context, _hInstance: HINSTANCE, _lpCursorName: Ptr<u8>) -> HCURSOR {
-    stub!(0)
+pub fn LoadCursorA(_ctx: &mut Context, _hInstance: HINSTANCE, lpCursorName: Ptr<u8>) -> HCURSOR {
+    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
+    0xc_0000 | (lpCursorName.addr & 0xffff)
 }
 
 #[win32_derive::dllexport]
-pub fn LoadIconA(_ctx: &mut Context, _hInstance: HINSTANCE, _lpIconName: Ptr<u8>) -> HICON {
-    stub!(0)
+pub fn LoadIconA(_ctx: &mut Context, _hInstance: HINSTANCE, lpIconName: Ptr<u8>) -> HICON {
+    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
+    0xc_0000 | (lpIconName.addr & 0xffff)
 }
 
 #[derive(Debug, PartialEq, Eq, win32_derive::ABIEnum)]
@@ -84,21 +86,15 @@ pub fn LoadAcceleratorsW(
 }
 
 #[win32_derive::dllexport]
-pub fn LoadCursorW(
-    _ctx: &mut Context,
-    _hInstance: HINSTANCE,
-    _lpCursorName: Ptr<u16>, /* WSTR */
-) -> HCURSOR {
-    stub!(0)
+pub fn LoadCursorW(_ctx: &mut Context, _hInstance: HINSTANCE, lpCursorName: Ptr<u16>) -> HCURSOR {
+    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
+    0xc_0000 | (lpCursorName.addr & 0xffff)
 }
 
 #[win32_derive::dllexport]
-pub fn LoadIconW(
-    _ctx: &mut Context,
-    _hInstance: HINSTANCE,
-    _lpIconName: Ptr<u16>, /* WSTR */
-) -> HICON {
-    stub!(0)
+pub fn LoadIconW(_ctx: &mut Context, _hInstance: HINSTANCE, lpIconName: Ptr<u16>) -> HICON {
+    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
+    0xc_0000 | (lpIconName.addr & 0xffff)
 }
 
 #[win32_derive::dllexport]

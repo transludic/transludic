@@ -9,6 +9,8 @@ pub use wave::*;
 mod misc;
 pub use misc::*;
 mod mmio;
+mod joy;
+pub use joy::*;
 pub use mmio::*;
 
 #[derive(Default)]

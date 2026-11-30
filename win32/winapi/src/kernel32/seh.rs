@@ -21,11 +21,15 @@ const CXX_EXCEPTION: u32 = 0xe06d_7363;
 
 /// Where handlers called by RaiseException return to (see program::run).
 pub const SEH_AFTER_HANDLER: u32 = 0xfafa_0001;
+/// The handler of the dispatcher's own registration frame (see call_handler).
+pub const SEH_NESTED_HANDLER: u32 = 0xfafa_0002;
 
 const RECORD_SIZE: u32 = 80; // EXCEPTION_RECORD: code flags record address nparams info[15]
 const CONTEXT_SIZE: u32 = 0x2cc;
-// Dispatch state after the record and context: current frame, dispatcher context.
+// Dispatch state after the record and context: current frame, dispatcher context, and the
+// dispatcher's registration frame (next, handler).
 const STATE_SIZE: u32 = 16;
+const STATE_DISPATCHER_FRAME: u32 = 8;
 
 // CONTEXT offsets.
 const CTX_EDI: u32 = 0x9c;
@@ -116,6 +120,14 @@ fn call_handler(ctx: &mut Context, base: u32, frame: u32) -> u32 {
     let state = base + RECORD_SIZE + CONTEXT_SIZE;
     ctx.memory.write::<u32>(state, frame);
     let handler = ctx.memory.read::<u32>(frame + 4);
+    // Like Windows' dispatcher, register a frame of our own while the handler runs: the
+    // Visual C++ runtime relies on it (_UnwindNestedFrames saves and re-links fs:[0] around
+    // RtlUnwind, and _JumpToContinuation unlinks one frame, "NT's frame", before resuming).
+    let d = state + STATE_DISPATCHER_FRAME;
+    let head = chain_head(ctx);
+    ctx.memory.write::<u32>(d, head);
+    ctx.memory.write::<u32>(d + 4, SEH_NESTED_HANDLER);
+    set_chain_head(ctx, d);
     ctx.cpu.regs.esp = base;
     // handler(record, frame, context, dispatcher_context), cdecl.
     ctx.push32(state + 4);
@@ -171,6 +183,10 @@ pub fn seh_after_handler(ctx: &mut Context) -> Cont {
     let base = ctx.memory.read::<u32>(ctx.cpu.regs.esp);
     let state = base + RECORD_SIZE + CONTEXT_SIZE;
     let frame = ctx.memory.read::<u32>(state);
+    // Unlink the dispatcher's frame (see call_handler).
+    let d = state + STATE_DISPATCHER_FRAME;
+    let next = ctx.memory.read::<u32>(d);
+    set_chain_head(ctx, next);
     match ctx.cpu.regs.eax {
         1 => {
             // ExceptionContinueSearch: on to the next frame.
@@ -199,6 +215,13 @@ pub fn seh_after_handler(ctx: &mut Context) -> Cont {
         }
         d => panic!("exception handler disposition {d} for {}", describe(ctx, base)),
     }
+}
+
+/// The dispatcher frame's handler: nothing to do, for exceptions or unwinds.
+pub fn seh_nested_handler(ctx: &mut Context) -> Cont {
+    let ret = ctx.pop32(); // cdecl: the caller removes the arguments
+    ctx.cpu.regs.eax = 1; // ExceptionContinueSearch
+    ctx.indirect32(ret)
 }
 
 /// RtlUnwind: call each handler above `TargetFrame` in unwind mode and unlink it. Unwind
@@ -238,10 +261,13 @@ pub fn RtlUnwind(
     while !is_chain_end(frame) && frame != TargetFrame {
         let handler = ctx.memory.read::<u32>(frame + 4);
         let esp = ctx.cpu.regs.esp;
-        ctx.call32_x86(
-            Cont(Context::enter_func, handler),
-            vec![record, frame, ctx_addr, ctx_addr + CONTEXT_SIZE],
-        );
+        // Handlers are cdecl: push the arguments here so that call32_x86's run ends when the
+        // handler returns (it waits for esp to come back to where it was).
+        for a in [ctx_addr + CONTEXT_SIZE, ctx_addr, frame, record] {
+            ctx.push32(a);
+        }
+        let f = ctx.indirect32(handler);
+        ctx.call32_x86(f, vec![]);
         ctx.cpu.regs.esp = esp;
         let next = ctx.memory.read::<u32>(frame);
         set_chain_head(ctx, next);

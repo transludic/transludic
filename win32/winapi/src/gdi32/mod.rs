@@ -6,6 +6,8 @@ mod bitmap;
 pub use bitmap::*;
 mod dc;
 pub use dc::*;
+mod extra;
+pub use extra::*;
 mod misc;
 pub use misc::*;
 mod object;

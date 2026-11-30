@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "out/dx/p/ipdrv",
   "out/dx/p/prog",
   "out/dx/p/deusextext",
   "out/dx/p/consys",
@@ -127,4 +128,7 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.release.package.dxp_deusextext]
+debug = "line-tables-only"
+
+[profile.release.package.dxp_ipdrv]
 debug = "line-tables-only"

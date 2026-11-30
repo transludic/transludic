@@ -1,10 +1,12 @@
 mod dialog;
+mod extra;
 mod input;
 mod message;
 mod misc;
 mod rect;
 mod resource;
 mod window;
+mod wnd;
 
 use std::{
     cell::{OnceCell, RefCell},
@@ -12,12 +14,14 @@ use std::{
 };
 
 pub use dialog::*;
+pub use extra::*;
 pub use input::*;
 pub use message::*;
 pub use misc::*;
 pub use rect::*;
 pub use resource::*;
 pub use window::*;
+pub use wnd::*;
 
 use crate::HANDLE;
 
@@ -33,6 +37,7 @@ pub struct State {
     pub window: RefCell<Option<Rc<RefCell<Window>>>>,
     message_queue: RefCell<MessageQueue>,
     pub input: RefCell<Input>,
+    pub windows: RefCell<Windows>,
 }
 
 // TODO: reuse locking pattern from kernel32
@@ -48,5 +53,6 @@ pub fn state() -> &'static State {
         wndclass: Default::default(),
         message_queue: Default::default(),
         input: Default::default(),
+        windows: Default::default(),
     })
 }

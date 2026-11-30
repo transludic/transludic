@@ -106,8 +106,19 @@ impl<'a> CodeGen<'a> {
             }
         }
         let offset = instr.memory_displacement32();
-        if offset != 0 || expr.is_empty() {
-            expr.push(format!("{offset:#x}u{}", self.module.bitness()));
+        match self.smc_offsets(instr).filter(|c| c.has_displacement()) {
+            Some(co) if co.displacement_size() == 4 => {
+                expr.push(Self::smc_read(instr, co.displacement_offset(), "u32"))
+            }
+            Some(co) if co.displacement_size() == 1 => expr.push(format!(
+                "({} as i8 as i32 as u32)",
+                Self::smc_read(instr, co.displacement_offset(), "u8")
+            )),
+            _ => {
+                if offset != 0 || expr.is_empty() {
+                    expr.push(format!("{offset:#x}u{}", self.module.bitness()));
+                }
+            }
         }
 
         expr.into_iter()
@@ -150,8 +161,39 @@ pub fn set_mem(typ: String, addr: String, expr: String) -> String {
 }
 
 impl<'a> CodeGen<'a> {
+    /// For an instruction in a writable section, where its displacement and immediate bytes
+    /// are. Such code may patch its own operands (UE1's Fire.dll writes table addresses into
+    /// its span loops), so they're read from guest memory at run time instead of baked in.
+    fn smc_offsets(&self, instr: &iced_x86::Instruction) -> Option<iced_x86::ConstantOffsets> {
+        let Module::Windows(m) = self.module else { return None };
+        let ip = instr.ip32();
+        if !m.writable.iter().any(|r| r.contains(&ip)) {
+            return None;
+        }
+        let bytes = &self.mem.bytes[ip as usize..ip as usize + instr.len()];
+        let mut d = iced_x86::Decoder::with_ip(32, bytes, ip as u64, iced_x86::DecoderOptions::NONE);
+        let i = d.decode();
+        Some(d.get_constant_offsets(&i))
+    }
+
+    /// A patchable constant: the bytes at `offset` within the instruction, as `typ`.
+    fn smc_read(instr: &iced_x86::Instruction, offset: usize, typ: &str) -> String {
+        format!("ctx.memory.read::<{typ}>({:#x})", instr.ip32() + offset as u32)
+    }
+
     pub fn get_op(&self, instr: &iced_x86::Instruction, n: u32) -> String {
         use iced_x86::OpKind::*;
+        if let Some(co) = self.smc_offsets(instr).filter(|c| c.has_immediate()) {
+            let o = co.immediate_offset();
+            match instr.op_kind(n) {
+                Immediate8 => return Self::smc_read(instr, o, "u8"),
+                Immediate16 => return Self::smc_read(instr, o, "u16"),
+                Immediate32 => return Self::smc_read(instr, o, "u32"),
+                Immediate8to16 => return format!("({} as i8 as i16 as u16)", Self::smc_read(instr, o, "u8")),
+                Immediate8to32 => return format!("({} as i8 as i32 as u32)", Self::smc_read(instr, o, "u8")),
+                _ => {}
+            }
+        }
         match instr.op_kind(n) {
             Immediate8 => format!("{:#x}u8", instr.immediate8()),
             Immediate16 => format!("{:#x}u16", instr.immediate16()),

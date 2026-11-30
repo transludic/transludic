@@ -45,6 +45,9 @@ pub struct WindowsModule {
     pub export_ordinals: Vec<(u32, u32)>,
     pub image_size: u32,
     pub is_dll: bool,
+    /// Writable sections: code found there may be patched at run time (see codegen's
+    /// self-modifying-code handling).
+    pub writable: Vec<std::ops::Range<u32>>,
 }
 
 #[derive(Debug, Clone)]

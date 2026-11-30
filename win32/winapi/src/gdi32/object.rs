@@ -30,6 +30,8 @@ pub enum Object {
     Bitmap(Arc<Bitmap>),
     Brush(Brush),
     Pen(Pen),
+    /// Text isn't drawn; fonts only need to exist.
+    Font,
 }
 
 impl Object {
@@ -99,9 +101,14 @@ pub enum GetStockObjectArg {
 pub fn GetStockObject(_ctx: &mut Context, i: GetStockObjectArg) -> HGDIOBJ {
     use GetStockObjectArg::*;
     let object = match i {
+        WHITE_BRUSH | NULL_BRUSH | DC_BRUSH => Object::Brush(Brush(COLORREF::from_rgb(0xff, 0xff, 0xff))),
         LTGRAY_BRUSH => Object::Brush(Brush(COLORREF::from_rgb(0xc0, 0xc0, 0xc0))),
+        GRAY_BRUSH => Object::Brush(Brush(COLORREF::from_rgb(0x80, 0x80, 0x80))),
+        DKGRAY_BRUSH => Object::Brush(Brush(COLORREF::from_rgb(0x40, 0x40, 0x40))),
         BLACK_BRUSH => Object::Brush(Brush(COLORREF::from_rgb(0x00, 0x00, 0x00))),
-        _ => todo!("{:?}", i),
+        WHITE_PEN => Object::Pen(Pen(COLORREF::from_rgb(0xff, 0xff, 0xff))),
+        BLACK_PEN | NULL_PEN | DC_PEN => Object::Pen(Pen(COLORREF::from_rgb(0, 0, 0))),
+        _ => Object::Font, // the fonts, and DEFAULT_PALETTE
     };
     gdi32::lock().objects.add(object)
 }
@@ -126,6 +133,7 @@ pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
             dc.pen = (h, pen.clone());
             prev
         }
-        _ => todo!(),
+        // Brushes and fonts don't affect anything drawn here.
+        Object::Brush(_) | Object::Font => HGDIOBJ::null(),
     }
 }
