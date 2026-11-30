@@ -50,6 +50,8 @@ pub struct Gl {
     vertex_array: Array,
     color_array: Array,
     uv_array: Array,
+    /// Native: the read-back frame, reused.
+    #[allow(dead_code)]
     frame: Vec<u8>,
 }
 
@@ -182,24 +184,26 @@ fn read_f32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
     std::array::from_fn(|i| ctx.memory.read::<f32>(p + 4 * i as u32))
 }
 
-/// Present the frame: natively, read it back into the window; the browser shows its canvas.
+/// Present the frame: natively, read it back into the window.
+#[cfg(not(target_family = "wasm"))]
 pub fn swap_buffers(ctx: &mut Context) {
     let frame = GL.with_borrow_mut(|g| {
         let g = g.as_mut()?;
         g.flush();
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let mut frame = std::mem::take(&mut g.frame);
-            g.r.read_frame(&mut frame);
-            return Some((frame, g.r.width, g.r.height));
-        }
-        #[allow(unreachable_code)]
-        None
+        let mut frame = std::mem::take(&mut g.frame);
+        g.r.read_frame(&mut frame);
+        Some((frame, g.r.width, g.r.height))
     });
     if let Some((frame, w, h)) = frame {
         crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
         GL.with_borrow_mut(|g| g.as_mut().map(|g| g.frame = frame));
     }
+}
+
+/// Present the frame: the browser shows the canvas once this frame's work is done.
+#[cfg(target_family = "wasm")]
+pub fn swap_buffers(_ctx: &mut Context) {
+    with(|g| g.flush());
 }
 
 // ---- Entry points.
