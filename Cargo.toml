@@ -132,3 +132,9 @@ debug = "line-tables-only"
 
 [profile.release.package.dxp_ipdrv]
 debug = "line-tables-only"
+
+[profile.release.package.toy_toyexe]
+debug = "line-tables-only"
+
+[profile.release.package.toy_toydll]
+debug = "line-tables-only"

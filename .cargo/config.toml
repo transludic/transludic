@@ -1,3 +1,7 @@
 [target.aarch64-apple-darwin]
 # expose symbols to lldb
 rustflags = ["-C", "link-args=-rdynamic"]
+
+[target.wasm32-unknown-unknown]
+# Fixed-width SIMD (all current browsers): MMX ops map onto it (runtime/src/ops/mmx.rs).
+rustflags = ["-C", "target-feature=+simd128"]
