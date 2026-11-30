@@ -320,7 +320,7 @@ pub fn x4010c2(ctx: &mut Context) -> Cont {
     // 004010db fistp dword ptr [ebp-8]
     ctx.memory.write::<u32>(
         ctx.cpu.regs.ebp.wrapping_add(0xfffffff8u32),
-        ctx.cpu.fpu.round(ctx.cpu.fpu.get(0)) as i32 as u32,
+        ctx.cpu.fpu.to_i32(ctx.cpu.fpu.get(0)) as u32,
     );
     ctx.cpu.fpu.pop();
     // 004010de fldcw [ebp-2]
@@ -895,7 +895,7 @@ pub fn x401296(ctx: &mut Context) -> Cont {
     // 004012a9 fistp dword ptr [ebp-14h]
     ctx.memory.write::<u32>(
         ctx.cpu.regs.ebp.wrapping_add(0xffffffecu32),
-        ctx.cpu.fpu.round(ctx.cpu.fpu.get(0)) as i32 as u32,
+        ctx.cpu.fpu.to_i32(ctx.cpu.fpu.get(0)) as u32,
     );
     ctx.cpu.fpu.pop();
     // 004012ac fldcw [ebp-0Ah]
@@ -1553,7 +1553,7 @@ pub fn x401523(ctx: &mut Context) -> Cont {
     // 00401563 fistp dword ptr [esp+1Ch]
     ctx.memory.write::<u32>(
         ctx.cpu.regs.esp.wrapping_add(0x1cu32),
-        ctx.cpu.fpu.round(ctx.cpu.fpu.get(0)) as i32 as u32,
+        ctx.cpu.fpu.to_i32(ctx.cpu.fpu.get(0)) as u32,
     );
     ctx.cpu.fpu.pop();
     // 00401567 fldcw [esp+0Ah]
@@ -1792,7 +1792,7 @@ pub fn x40162a(ctx: &mut Context) -> Cont {
     // 00401666 fistp dword ptr [esp+18h]
     ctx.memory.write::<u32>(
         ctx.cpu.regs.esp.wrapping_add(0x18u32),
-        ctx.cpu.fpu.round(ctx.cpu.fpu.get(0)) as i32 as u32,
+        ctx.cpu.fpu.to_i32(ctx.cpu.fpu.get(0)) as u32,
     );
     ctx.cpu.fpu.pop();
     // 0040166a fldcw [esp+8]

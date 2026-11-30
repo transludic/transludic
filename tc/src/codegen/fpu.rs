@@ -38,7 +38,7 @@ impl<'a> CodeGen<'a> {
     // In function mode with a statically known stack depth d (see func.rs), st(i) is the
     // local f{d-1-i}; otherwise these go through the dynamic FPU state in ctx.
 
-    fn fpu_get_reg(&self, index: usize) -> String {
+    pub fn fpu_get_reg(&self, index: usize) -> String {
         match self.fpu_depth.get() {
             Some(d) if index < d => format!("f{}", d - 1 - index),
             Some(_) => "fpu_stack_underflow()".into(),

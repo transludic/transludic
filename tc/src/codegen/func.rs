@@ -309,10 +309,48 @@ fn is_fpu(instr: &iced_x86::Instruction) -> bool {
     n.starts_with('F') && !is_fpu_control(instr.mnemonic())
 }
 
-/// Known x87 stack effect of a builtin (msvcrt helper) call.
-fn builtin_fpu_effect(hint: &str) -> Option<i32> {
+/// Where a direct call really goes once single-instruction jump thunks are followed.
+pub enum CallTarget<'b> {
+    /// `jmp [IAT]` thunk: a builtin, by its hint.
+    Builtin(&'b str),
+    /// Translated code (possibly reached through `jmp rel32` thunks, e.g. incremental-link ones).
+    Code(u32),
+}
+
+pub fn resolve_call(blocks: &HashMap<u32, Block>, mut t: u32) -> CallTarget<'_> {
+    for _ in 0..4 {
+        let Some(BlockType::Instrs(instrs)) = blocks.get(&t).map(|b| &b.ty) else { break };
+        let [only] = instrs.as_slice() else { break };
+        if only.iced.mnemonic() != Mnemonic::Jmp {
+            break;
+        }
+        if let Some(h) = &only.hint {
+            return CallTarget::Builtin(h);
+        }
+        match near_target(&only.iced) {
+            Some(next) if next != t => t = next,
+            _ => break,
+        }
+    }
+    CallTarget::Code(t)
+}
+
+/// The plain function name of a builtin call hint: "msvcrt::_ftol_stdcall" and
+/// "stub_imports::msvcrt___ftol_stdcall" (tc --stub-imports) both give "_ftol".
+pub fn builtin_base_name(hint: &str) -> &str {
     let name = hint.rsplit("::").next().unwrap_or(hint);
     let name = name.strip_suffix("_stdcall").unwrap_or(name);
+    name.strip_prefix("msvcrt__").unwrap_or(name)
+}
+
+/// Builtins whose effect is emitted inline instead of as a call (see gen_func_instr).
+fn is_inlined_builtin(hint: &str) -> bool {
+    matches!(builtin_base_name(hint), "_ftol")
+}
+
+/// Known x87 stack effect of a builtin (msvcrt helper) call.
+fn builtin_fpu_effect(hint: &str) -> Option<i32> {
+    let name = builtin_base_name(hint);
     Some(match name {
         "_ftol" | "_ftol2" => -1,
         "_CIpow" | "_CIfmod" | "_CIatan2" => -1,
@@ -383,16 +421,27 @@ fn analyze_fpu_why(
             let m = instr.iced.mnemonic();
             match instr.iced.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
-                    if let Some(hint) = &instr.hint {
+                    let thunk_hint = match near_target(&instr.iced).map(|t| resolve_call(blocks, t)) {
+                        Some(CallTarget::Builtin(h)) => Some(h),
+                        _ => None,
+                    };
+                    if let Some(hint) = instr.hint.as_deref().or(thunk_hint) {
                         d += builtin_fpu_effect(hint)
                             .unwrap_or_else(|| returns_float(&block[k + 1..]) as i32);
                     } else {
                         if d != 0 {
+                            if std::env::var_os("TC_FPU_DEBUG").is_some() {
+                                eprintln!("fpu: {:x} depth {d} at {} {}", f.entry, instr.ip, instr.iced);
+                            }
                             return Err("values on the stack at a call"); // ABI: empty at calls
                         }
                         let next = instr.next_ip().to_addr();
                         let following = blocks.get(&next).and_then(instrs).unwrap_or(&[]);
-                        d = match near_target(&instr.iced).and_then(|t| part.owner.get(&t)) {
+                        let target = near_target(&instr.iced).map(|t| match resolve_call(blocks, t) {
+                            CallTarget::Code(c) => c,
+                            CallTarget::Builtin(_) => t,
+                        });
+                        d = match target.and_then(|t| part.owner.get(&t)) {
                             Some(o) => ret_depths.get(o).copied().unwrap_or(0) as i32,
                             None => returns_float(following) as i32,
                         };
@@ -545,25 +594,42 @@ impl<'a> CodeGen<'a> {
     }
 
     /// Emit one non-terminator instruction (including builtin calls, which don't end blocks).
+    /// A call to builtin `func` (directly through the IAT, or through a `jmp [IAT]` thunk).
+    fn gen_builtin_call(&mut self, instr: &Instr, func: &str, mode: &FnMode) {
+        if is_inlined_builtin(func) {
+            // _ftol: truncate st(0) to a 64-bit integer in edx:eax and pop. MSVC calls it
+            // for every float-to-int conversion, with the argument on the x87 stack.
+            self.line(format!("// {} {}  (inlined {func})", instr.ip, instr.iced));
+            let st0 = self.fpu_get_reg(0);
+            self.line(format!(
+                "{{ let t = {st0}.trunc(); let v: i64 = if t >= -9.223372036854776e18 && t < 9.223372036854776e18 {{ t as i64 }} else {{ i64::MIN }}; regs.eax = v as u32; regs.edx = (v >> 32) as u32; }}"
+            ));
+            let pop = self.fpu_pop();
+            self.line(pop);
+            return;
+        }
+        self.line(format!("// {} {}", instr.ip, instr.iced));
+        let depth = self.fpu_depth.get();
+        if let Some(d) = depth {
+            self.line(Self::fpu_to_ctx(d));
+        }
+        let (spill, reload) = (self.spill(mode), self.reload(mode));
+        self.line(format!(
+            "{spill} ctx.call_builtin({:#x}, {func}); {reload}",
+            instr.next_ip().to_addr()
+        ));
+        self.line("if ctx.redirect != 0 { ctx.unwinding = true; return std::mem::take(&mut ctx.redirect); }");
+        if depth.is_some() {
+            let after = mode.fpu.as_ref().unwrap().after_call[&instr.ip.to_addr()];
+            self.line(Self::fpu_from_ctx(after));
+            self.fpu_depth.set(Some(after));
+        }
+    }
+
     fn gen_func_instr(&mut self, instr: &Instr, mode: &FnMode) {
         if instr.iced.mnemonic() == Mnemonic::Call {
             if let Some(func) = &instr.hint {
-                self.line(format!("// {} {}", instr.ip, instr.iced));
-                let depth = self.fpu_depth.get();
-                if let Some(d) = depth {
-                    self.line(Self::fpu_to_ctx(d));
-                }
-                let (spill, reload) = (self.spill(mode), self.reload(mode));
-                self.line(format!(
-                    "{spill} ctx.call_builtin({:#x}, {func}); {reload}",
-                    instr.next_ip().to_addr()
-                ));
-                self.line("if ctx.redirect != 0 { ctx.unwinding = true; return std::mem::take(&mut ctx.redirect); }");
-                if depth.is_some() {
-                    let after = mode.fpu.as_ref().unwrap().after_call[&instr.ip.to_addr()];
-                    self.line(Self::fpu_from_ctx(after));
-                    self.fpu_depth.set(Some(after));
-                }
+                self.gen_builtin_call(instr, func, mode);
                 return;
             }
         }
@@ -674,9 +740,24 @@ impl<'a> CodeGen<'a> {
                 let t = self.indirect_target(last);
                 self.line(format!("let target = {t}; ctx.cpu.flags = flags.to_flags(); pc = target;"));
             }
+            FlowControl::Call | FlowControl::IndirectCall
+                if matches!(
+                    near_target(&last.iced).map(|t| resolve_call(blocks, t)),
+                    Some(CallTarget::Builtin(_))
+                ) =>
+            {
+                let Some(CallTarget::Builtin(func)) =
+                    near_target(&last.iced).map(|t| resolve_call(blocks, t))
+                else {
+                    unreachable!()
+                };
+                self.gen_builtin_call(last, func, mode);
+                let g = self.goto(f, part, mode, next);
+                self.line(g);
+            }
             FlowControl::Call | FlowControl::IndirectCall => {
-                let call = match (flow, near_target(&last.iced)) {
-                    (FlowControl::Call, Some(t)) => match part.owner.get(&t) {
+                let call = match (flow, near_target(&last.iced).map(|t| resolve_call(blocks, t))) {
+                    (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
                         Some(&o) => format!("{}(ctx, {t:#x})", Self::func_name(o)),
                         None => format!("ctx.dispatch({t:#x})"),
                     },

@@ -2988,7 +2988,7 @@ pub fn f_4013a0(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401801 call 00401390h
                 push32(&mut regs, &mut mem, 0x401806);
                 regs.spill(&mut ctx.cpu.regs);
-                let ret = f_401390(ctx, 0x401390);
+                let ret = f_401390(ctx, 0x401380);
                 regs.reload(&ctx.cpu.regs);
                 if ret != 0x401806 {
                     return ret;
