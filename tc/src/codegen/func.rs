@@ -167,7 +167,10 @@ pub fn partition(blocks: &HashMap<u32, Block>, module_entry: u32) -> Partition {
     Partition { funcs, owner, emitted_blocks }
 }
 
-const SPILL_DF: &str = "ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));";
+/// The ABI has DF clear at every call and return, and flags dead there; translated code
+/// starts with default flags (DF=0), so nothing needs to cross. String ops, which do read DF,
+/// sync the full flags through ctx themselves.
+const SPILL_DF: &str = "";
 
 fn flag(f: &str) -> String {
     format!("flags.contains(Flags::{f})")
@@ -244,12 +247,12 @@ fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
         let mut line = line.to_string();
         if let Some(inner) = t.strip_prefix("ctx.push32(").and_then(|r| r.strip_suffix(");")) {
             line = format!(
-                "{{ let pushed: u32 = {inner}; push32(&mut regs, &mut ctx.memory, pushed); }}"
+                "{{ let pushed: u32 = {inner}; push32(&mut regs, &mut mem, pushed); }}"
             );
         }
         if line.contains("ctx.pop32()") {
             line = format!(
-                "let popped = pop32(&mut regs, &ctx.memory); {}",
+                "let popped = pop32(&mut regs, &mem); {}",
                 line.replace("ctx.pop32()", "popped")
             );
         }
@@ -263,7 +266,8 @@ fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
             "regs.spill(&mut ctx.cpu.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload(&ctx.cpu.regs); flags = LFlags::from_flags(ctx.cpu.flags);\n"
         );
     }
-    out.replace("ctx.cpu.regs", "regs")
+    out.replace("ctx.memory.", "mem.")
+        .replace("ctx.cpu.regs", "regs")
         .replace("ctx.cpu.flags = Flags::from_bits_retain(", "flags = LFlags::from_bits_retain(")
         .replace("ctx.cpu.flags", "flags")
 }
@@ -447,6 +451,9 @@ impl<'a> CodeGen<'a> {
 
     fn spill(&self, mode: &FnMode) -> String {
         let mut s = "regs.spill(&mut ctx.cpu.regs);".to_string();
+        if self.abi_trust {
+            s = "regs.spill_volatile(&mut ctx.cpu.regs);".to_string();
+        }
         if mode.mmx {
             s.push_str(" mmx.spill(&mut ctx.cpu.mmx);");
         }
@@ -455,6 +462,9 @@ impl<'a> CodeGen<'a> {
 
     fn reload(&self, mode: &FnMode) -> String {
         let mut s = "regs.reload(&ctx.cpu.regs);".to_string();
+        if self.abi_trust {
+            s = "regs.reload_volatile(&ctx.cpu.regs);".to_string();
+        }
         if mode.mmx {
             s.push_str(" mmx.reload(&ctx.cpu.mmx);");
         }
@@ -527,7 +537,7 @@ impl<'a> CodeGen<'a> {
     /// Code for an indirect operand (call/jmp target) as a u32 expression on local regs.
     fn indirect_target(&self, instr: &Instr) -> String {
         let expr = match instr.iced.op0_kind() {
-            OpKind::Memory => format!("ctx.memory.read::<u32>({})", self.gen_addr(&instr.iced)),
+            OpKind::Memory => format!("mem.read::<u32>({})", self.gen_addr(&instr.iced)),
             OpKind::Register => get_reg(instr.iced.op0_register()),
             k => format!("todo!(\"indirect target {k:?}\")"),
         };
@@ -622,7 +632,7 @@ impl<'a> CodeGen<'a> {
                     }
                 };
                 self.line(format!(
-                    "push32(&mut regs, &mut ctx.memory, {next:#x}); {spill} {SPILL_DF}"
+                    "push32(&mut regs, &mut mem, {next:#x}); {spill} {SPILL_DF}"
                 ));
                 self.line(format!(
                     "let ret = {call}; {reload} if ret != {next:#x} {{ return ret; }}"
@@ -640,7 +650,7 @@ impl<'a> CodeGen<'a> {
                     self.line(Self::fpu_to_ctx(d));
                 }
                 self.line(format!(
-                    "let ret = pop32(&mut regs, &ctx.memory); regs.esp = regs.esp.wrapping_add({n}); \
+                    "let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add({n}); \
                      {spill} {SPILL_DF} return ret;"
                 ));
             }
@@ -673,7 +683,10 @@ impl<'a> CodeGen<'a> {
             "pub fn {}(ctx: &mut Context, entry: u32) -> u32 {{",
             Self::func_name(f.entry)
         ));
-        self.line("let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = LFlags::from_flags(ctx.cpu.flags); let mut pc = entry;");
+        self.line("let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = LFlags::default(); let mut pc = entry;");
+        // Guest memory never moves, so a local handle keeps its base, length and null-page
+        // setting in registers instead of reloading them from ctx after every guest store.
+        self.line("let mut mem = ctx.memory.unsafe_clone();");
         if mode.mmx {
             self.line("let mut mmx = MMX::entry(&ctx.cpu.mmx);");
         }

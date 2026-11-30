@@ -320,8 +320,14 @@ impl State {
         self.report = report;
     }
 
-    pub fn generate(mut self, trace: bool, functions: bool, out_dir: &str) -> anyhow::Result<()> {
-        let mut codegen = codegen::CodeGen::new(&mut self, trace, functions);
+    pub fn generate(
+        mut self,
+        trace: bool,
+        functions: bool,
+        abi_trust: bool,
+        out_dir: &str,
+    ) -> anyhow::Result<()> {
+        let mut codegen = codegen::CodeGen::new(&mut self, trace, functions, abi_trust);
         codegen.gen_file(out_dir)?;
 
         let data_dir = format!("{out_dir}/data");

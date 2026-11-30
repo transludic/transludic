@@ -286,15 +286,14 @@ impl Regs {
     pub fn entry(src: &Regs) -> Regs {
         let mut r = Regs::default();
         r.reload(src);
-        unsafe {
-            r.cs = std::ptr::read_volatile(&src.cs);
-            r.ds = std::ptr::read_volatile(&src.ds);
-            r.es = std::ptr::read_volatile(&src.es);
-            r.fs = std::ptr::read_volatile(&src.fs);
-            r.gs = std::ptr::read_volatile(&src.gs);
-            r.ss = std::ptr::read_volatile(&src.ss);
-            r.fs_base = std::ptr::read_volatile(&src.fs_base);
-        }
+        // Rarely used, so plain loads: the unused ones disappear.
+        r.cs = src.cs;
+        r.ds = src.ds;
+        r.es = src.es;
+        r.fs = src.fs;
+        r.gs = src.gs;
+        r.ss = src.ss;
+        r.fs_base = src.fs_base;
         r
     }
 
@@ -325,6 +324,29 @@ impl Regs {
             self.edi = std::ptr::read_volatile(&src.edi);
             self.esp = std::ptr::read_volatile(&src.esp);
             self.ebp = std::ptr::read_volatile(&src.ebp);
+        }
+    }
+
+    /// `spill` for code that trusts the calling convention: only the registers a call may
+    /// read or change (eax/ecx/edx and esp); callee-saved ones stay in the caller's locals.
+    #[inline(always)]
+    pub fn spill_volatile(&self, dst: &mut Regs) {
+        unsafe {
+            std::ptr::write_volatile(&mut dst.eax, self.eax);
+            std::ptr::write_volatile(&mut dst.ecx, self.ecx);
+            std::ptr::write_volatile(&mut dst.edx, self.edx);
+            std::ptr::write_volatile(&mut dst.esp, self.esp);
+        }
+    }
+
+    /// `reload` counterpart of `spill_volatile`.
+    #[inline(always)]
+    pub fn reload_volatile(&mut self, src: &Regs) {
+        unsafe {
+            self.eax = std::ptr::read_volatile(&src.eax);
+            self.ecx = std::ptr::read_volatile(&src.ecx);
+            self.edx = std::ptr::read_volatile(&src.edx);
+            self.esp = std::ptr::read_volatile(&src.esp);
         }
     }
 }

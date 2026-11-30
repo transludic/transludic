@@ -136,7 +136,22 @@ impl Context {
     /// Function mode: transfer control to `pc` as `jmp` would, with the return address the
     /// guest expects already on the stack. Returns where execution continues once that code
     /// returns. Also used for indirect calls, after pushing the return address.
+    #[inline(always)]
     pub fn dispatch(&mut self, pc: u32) -> u32 {
+        // Fast path, inlined at every call site: a hit in the direct-mapped cache.
+        let slot = (pc as usize ^ (pc as usize >> 8)) & 0xff;
+        let (cached, f) = self.func_cache[slot];
+        if cached == pc {
+            if let Some(f) = f {
+                return f(self, pc);
+            }
+        }
+        self.dispatch_slow(pc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dispatch_slow(&mut self, pc: u32) -> u32 {
         if let Some(f) = self.lookup_func(pc) {
             return f(self, pc);
         }

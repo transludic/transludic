@@ -90,6 +90,10 @@ struct Args {
     /// translate whole functions (registers in locals, native calls) instead of single blocks
     #[argh(switch)]
     functions: bool,
+    /// with --functions: assume callees preserve ebx/esi/edi/ebp and take no arguments in
+    /// them, so only eax/ecx/edx/esp cross calls (unsafe for hand-written asm conventions)
+    #[argh(switch)]
+    abi_trust: bool,
 }
 
 fn run() -> anyhow::Result<()> {
@@ -194,7 +198,7 @@ fn run() -> anyhow::Result<()> {
         entry_points,
     });
 
-    state.generate(args.trace, args.functions, &args.out)
+    state.generate(args.trace, args.functions, args.abi_trust, &args.out)
 }
 
 fn main() {

@@ -8,6 +8,7 @@ members = [
   "out/basicdd",
   "out/bench",
   "out/benchfn",
+  "out/benchfnt",
   "out/chillin",
   "out/chillin-unpack",
   "out/dos/magixfly",

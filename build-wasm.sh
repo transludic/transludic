@@ -28,7 +28,7 @@ fi
 
 
 desired="$1"
-for package in winapi-exe mine basicdd bench benchfn; do
+for package in winapi-exe mine basicdd bench benchfn benchfnt; do
     file=$(sed -e 's/-exe//' -e 's/-/_/' <<< "$package")
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
         continue

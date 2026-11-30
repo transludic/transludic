@@ -176,6 +176,7 @@ const PROGRAMS = new Map([
   ["winapi", {}],
   ["bench", {}],
   ["benchfn", {}],
+  ["benchfnt", {}],
 ]);
 
 async function main() {

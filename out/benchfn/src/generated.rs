@@ -78,8 +78,9 @@ fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut r
 
 pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
-    let mut flags = LFlags::from_flags(ctx.cpu.flags);
+    let mut flags = LFlags::default();
     let mut pc = entry;
+    let mut mem = ctx.memory.unsafe_clone();
     let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) =
         (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
     let mut fcmp: Option<std::cmp::Ordering> = ctx.cpu.fpu.cmp;
@@ -122,24 +123,24 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401000 push ebp
                 {
                     let pushed: u32 = regs.ebp;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401001 mov ebp,esp
                 regs.ebp = regs.esp;
                 // 00401003 push ebx
                 {
                     let pushed: u32 = regs.ebx;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401004 push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401005 push esi
                 {
                     let pushed: u32 = regs.esi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401006 and esp,0FFFFFFF8h
                 regs.esp = and(regs.esp, 0xfffffff8u32, &mut flags);
@@ -148,37 +149,37 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040100f push 0
                 {
                     let pushed: u32 = 0x0u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401011 push 80h
                 {
                     let pushed: u32 = 0x80u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401016 push 2
                 {
                     let pushed: u32 = 0x2u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401018 push 0
                 {
                     let pushed: u32 = 0x0u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040101a push 1
                 {
                     let pushed: u32 = 0x1u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040101c push 40000000h
                 {
                     let pushed: u32 = 0x40000000u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401021 push 40203Ch
                 {
                     let pushed: u32 = 0x40203cu32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401026 call dword ptr ds:[402130h]
 
@@ -209,11 +210,11 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x40103a => {
                 // 0040103a mov ds:[403038h],ecx
-                ctx.memory.write::<u32>(0x403038u32, regs.ecx);
+                mem.write::<u32>(0x403038u32, regs.ecx);
                 // 00401040 push 0FFFFFFF4h
                 {
                     let pushed: u32 = 0xfffffff4u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401042 call dword ptr ds:[402138h]
 
@@ -242,7 +243,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x401054 => {
                 // 00401054 mov ds:[40303Ch],ecx
-                ctx.memory.write::<u32>(0x40303cu32, regs.ecx);
+                mem.write::<u32>(0x40303cu32, regs.ecx);
                 // 0040105a mov eax,0FFFFFD7Ch
                 regs.eax = 0xfffffd7cu32;
                 // 0040105f nop
@@ -253,15 +254,13 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     // 00401060 lea edx,[eax-7F7F7CFCh]
                     regs.edx = regs.eax.wrapping_add(0x80808304u32);
                     // 00401066 mov [eax*4+403A50h],edx
-                    ctx.memory
-                        .write::<u32>((regs.eax * 4).wrapping_add(0x403a50u32), regs.edx);
+                    mem.write::<u32>((regs.eax * 4).wrapping_add(0x403a50u32), regs.edx);
                     // 0040106d mov edx,esi
                     regs.edx = regs.esi;
                     // 0040106f xor edx,40C0A0E0h
                     regs.edx = xor(regs.edx, 0x40c0a0e0u32, &mut flags);
                     // 00401075 mov [eax*4+404460h],edx
-                    ctx.memory
-                        .write::<u32>((regs.eax * 4).wrapping_add(0x404460u32), regs.edx);
+                    mem.write::<u32>((regs.eax * 4).wrapping_add(0x404460u32), regs.edx);
                     // 0040107c add esi,9E3779B1h
                     regs.esi = add(regs.esi, 0x9e3779b1u32, &mut flags);
                     // 00401082 inc eax
@@ -288,7 +287,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             0x401090 => {
                 loop {
                     // 00401090 mov [edx],eax
-                    ctx.memory.write::<u32>(regs.edx, regs.eax);
+                    mem.write::<u32>(regs.edx, regs.eax);
                     // 00401092 add eax,10101h
                     regs.eax = add(regs.eax, 0x10101u32, &mut flags);
                     // 00401097 add edx,4
@@ -328,8 +327,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     // 004010b2 add bl,al
                     regs.set_bl(add(regs.get_bl(), regs.get_al(), &mut flags));
                     // 004010b4 mov [edx+404860h],bl
-                    ctx.memory
-                        .write::<u8>(regs.edx.wrapping_add(0x404860u32), regs.get_bl());
+                    mem.write::<u8>(regs.edx.wrapping_add(0x404860u32), regs.get_bl());
                     // 004010ba inc edx
                     regs.edx = inc(regs.edx, &mut flags);
                     // 004010bb add al,7
@@ -346,7 +344,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x4010c5 => {
                 // 004010c5 mov eax,ds:[403038h]
-                regs.eax = ctx.memory.read::<u32>(0x403038u32);
+                regs.eax = mem.read::<u32>(0x403038u32);
                 // 004010ca test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
                 // 004010cc je short 004010E9h
@@ -362,27 +360,27 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004010d2 push 0
                 {
                     let pushed: u32 = 0x0u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010d4 push ecx
                 {
                     let pushed: u32 = regs.ecx;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010d5 push 0Eh
                 {
                     let pushed: u32 = 0xeu32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010d7 push 402062h
                 {
                     let pushed: u32 = 0x402062u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010dc push eax
                 {
                     let pushed: u32 = regs.eax;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010dd call dword ptr ds:[402144h]
 
@@ -394,7 +392,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
 
                 // 004010e3 mov ecx,ds:[40303Ch]
-                regs.ecx = ctx.memory.read::<u32>(0x40303cu32);
+                regs.ecx = mem.read::<u32>(0x40303cu32);
                 pc = 0x4010e9;
             }
             0x4010e9 => {
@@ -413,27 +411,27 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004010f1 push 0
                 {
                     let pushed: u32 = 0x0u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010f3 push eax
                 {
                     let pushed: u32 = regs.eax;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010f4 push 0Eh
                 {
                     let pushed: u32 = 0xeu32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010f6 push 402062h
                 {
                     let pushed: u32 = 0x402062u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010fb push ecx
                 {
                     let pushed: u32 = regs.ecx;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010fc call dword ptr ds:[402144h]
 
@@ -448,9 +446,8 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x401102 => {
                 // 00401102 call 00401600h
-                push32(&mut regs, &mut ctx.memory, 0x401107);
+                push32(&mut regs, &mut mem, 0x401107);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 let ret = f_401600(ctx, 0x401600);
                 regs.reload(&ctx.cpu.regs);
                 if ret != 0x401107 {
@@ -475,7 +472,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     // 00401113 xor eax,[ecx+403A40h]
                     regs.eax = xor(
                         regs.eax,
-                        ctx.memory.read::<u32>(regs.ecx.wrapping_add(0x403a40u32)),
+                        mem.read::<u32>(regs.ecx.wrapping_add(0x403a40u32)),
                         &mut flags,
                     );
                     // 00401119 add ecx,4
@@ -494,17 +491,17 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401122 push eax
                 {
                     let pushed: u32 = regs.eax;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401123 push 4020B1h
                 {
                     let pushed: u32 = 0x4020b1u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401128 push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401129 call dword ptr ds:[40214Ch]
 
@@ -534,8 +531,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 loop {
                     // 00401140 cmp byte ptr [esp+esi+49h],0
                     sub(
-                        ctx.memory
-                            .read::<u8>(regs.esp.wrapping_add(regs.esi).wrapping_add(0x49u32)),
+                        mem.read::<u8>(regs.esp.wrapping_add(regs.esi).wrapping_add(0x49u32)),
                         0x0u8,
                         &mut flags,
                     );
@@ -551,7 +547,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x40114a => {
                 // 0040114a mov eax,ds:[403038h]
-                regs.eax = ctx.memory.read::<u32>(0x403038u32);
+                regs.eax = mem.read::<u32>(0x403038u32);
                 // 0040114f test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
                 // 00401151 je short 00401163h
@@ -567,27 +563,27 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401157 push 0
                 {
                     let pushed: u32 = 0x0u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401159 push ecx
                 {
                     let pushed: u32 = regs.ecx;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040115a push esi
                 {
                     let pushed: u32 = regs.esi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040115b push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040115c push eax
                 {
                     let pushed: u32 = regs.eax;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040115d call dword ptr ds:[402144h]
 
@@ -602,7 +598,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x401163 => {
                 // 00401163 mov eax,ds:[40303Ch]
-                regs.eax = ctx.memory.read::<u32>(0x40303cu32);
+                regs.eax = mem.read::<u32>(0x40303cu32);
                 // 00401168 test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
                 // 0040116a je short 0040117Ch
@@ -618,27 +614,27 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401170 push 0
                 {
                     let pushed: u32 = 0x0u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401172 push ecx
                 {
                     let pushed: u32 = regs.ecx;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401173 push esi
                 {
                     let pushed: u32 = regs.esi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401174 push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401175 push eax
                 {
                     let pushed: u32 = regs.eax;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401176 call dword ptr ds:[402144h]
 
@@ -653,9 +649,9 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x40117c => {
                 // 0040117c mov eax,ds:[414868h]
-                regs.eax = ctx.memory.read::<u32>(0x414868u32);
+                regs.eax = mem.read::<u32>(0x414868u32);
                 // 00401181 or eax,ds:[41486Ch]
-                regs.eax = or(regs.eax, ctx.memory.read::<u32>(0x41486cu32), &mut flags);
+                regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
                 // 00401187 jne short 00401194h
                 if !flags.contains(Flags::ZF) {
                     pc = 0x401194;
@@ -667,7 +663,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401189 push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040118e call dword ptr ds:[402140h]
 
@@ -684,7 +680,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401194 push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401195 call dword ptr ds:[40213Ch]
 
@@ -696,13 +692,13 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
 
                 // 0040119b mov esi,[esp+48h]
-                regs.esi = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x48u32));
+                regs.esi = mem.read::<u32>(regs.esp.wrapping_add(0x48u32));
                 // 0040119f mov edi,[esp+4Ch]
-                regs.edi = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x4cu32));
+                regs.edi = mem.read::<u32>(regs.esp.wrapping_add(0x4cu32));
                 // 004011a3 fild qword ptr ds:[414868h]
-                f0 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
+                f0 = mem.read::<u64>(0x414868u32) as i64 as f64;
                 // 004011a9 fstp qword ptr [esp+4]
-                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+                mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
 
                 // 004011ad mov ebx,9C40h
                 regs.ebx = 0x9c40u32;
@@ -724,9 +720,8 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x4011c0 => {
                 // 004011c0 call 00401600h
-                push32(&mut regs, &mut ctx.memory, 0x4011c5);
+                push32(&mut regs, &mut mem, 0x4011c5);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 let ret = f_401600(ctx, 0x401600);
                 regs.reload(&ctx.cpu.regs);
                 if ret != 0x4011c5 {
@@ -747,27 +742,25 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x4011c8 => {
                 // 004011c8 mov [esp+40h],esi
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x40u32), regs.esi);
+                mem.write::<u32>(regs.esp.wrapping_add(0x40u32), regs.esi);
                 // 004011cc mov [esp+44h],edi
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x44u32), regs.edi);
+                mem.write::<u32>(regs.esp.wrapping_add(0x44u32), regs.edi);
                 // 004011d0 fild qword ptr [esp+40h]
-                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x40u32)) as i64 as f64;
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x40u32)) as i64 as f64;
                 // 004011d4 fld qword ptr [esp+4]
-                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
+                f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 004011d8 fdivp
                 f0 = f0 / f1;
 
                 // 004011da fstp qword ptr [esp+4]
-                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+                mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
 
                 // 004011de mov esi,ds:[403084h]
-                regs.esi = ctx.memory.read::<u32>(0x403084u32);
+                regs.esi = mem.read::<u32>(0x403084u32);
                 // 004011e4 mov eax,ds:[414868h]
-                regs.eax = ctx.memory.read::<u32>(0x414868u32);
+                regs.eax = mem.read::<u32>(0x414868u32);
                 // 004011e9 or eax,ds:[41486Ch]
-                regs.eax = or(regs.eax, ctx.memory.read::<u32>(0x41486cu32), &mut flags);
+                regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
                 // 004011ef jne short 004011FCh
                 if !flags.contains(Flags::ZF) {
                     pc = 0x4011fc;
@@ -779,7 +772,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004011f1 push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004011f6 call dword ptr ds:[402140h]
 
@@ -798,7 +791,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401200 push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401201 call dword ptr ds:[40213Ch]
 
@@ -810,36 +803,33 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
 
                 // 00401207 fild qword ptr [esp+48h]
-                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
                 // 0040120b fild qword ptr ds:[414868h]
-                f1 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
+                f1 = mem.read::<u64>(0x414868u32) as i64 as f64;
                 // 00401211 fdivp
                 f0 = f0 / f1;
 
                 // 00401213 fld qword ptr [esp+4]
-                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
+                f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 00401217 fsubp
                 f0 = f0 - f1;
 
                 // 00401219 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
                 // 0040121c mov [esp+0Ch],esi
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
+                mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
                 // 00401220 fstp qword ptr [esp]
-                ctx.memory.write::<f64>(regs.esp, f0);
+                mem.write::<f64>(regs.esp, f0);
 
                 // 00401223 mov dword ptr [esp+8],0
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
+                mem.write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
                 // 0040122b mov ecx,402046h
                 regs.ecx = 0x402046u32;
                 // 00401230 mov edx,186A000h
                 regs.edx = 0x186a000u32;
                 // 00401235 call 00401640h
-                push32(&mut regs, &mut ctx.memory, 0x40123a);
+                push32(&mut regs, &mut mem, 0x40123a);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 let ret = f_401640(ctx, 0x401640);
                 regs.reload(&ctx.cpu.regs);
                 if ret != 0x40123a {
@@ -852,9 +842,9 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040123a add esp,10h
                 regs.esp = add(regs.esp, 0x10u32, &mut flags);
                 // 0040123d mov eax,ds:[414868h]
-                regs.eax = ctx.memory.read::<u32>(0x414868u32);
+                regs.eax = mem.read::<u32>(0x414868u32);
                 // 00401242 or eax,ds:[41486Ch]
-                regs.eax = or(regs.eax, ctx.memory.read::<u32>(0x41486cu32), &mut flags);
+                regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
                 // 00401248 jne short 00401255h
                 if !flags.contains(Flags::ZF) {
                     pc = 0x401255;
@@ -866,7 +856,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040124a push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040124f call dword ptr ds:[402140h]
 
@@ -883,7 +873,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401255 push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401256 call dword ptr ds:[40213Ch]
 
@@ -895,33 +885,27 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
 
                 // 0040125c mov eax,[esp+48h]
-                regs.eax = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x48u32));
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x48u32));
                 // 00401260 mov [esp+10h],eax
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x10u32), regs.eax);
+                mem.write::<u32>(regs.esp.wrapping_add(0x10u32), regs.eax);
                 // 00401264 mov eax,[esp+4Ch]
-                regs.eax = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x4cu32));
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x4cu32));
                 // 00401268 mov [esp+18h],eax
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x18u32), regs.eax);
+                mem.write::<u32>(regs.esp.wrapping_add(0x18u32), regs.eax);
                 // 0040126c mov eax,ds:[41486Ch]
-                regs.eax = ctx.memory.read::<u32>(0x41486cu32);
+                regs.eax = mem.read::<u32>(0x41486cu32);
                 // 00401271 mov ecx,ds:[414868h]
-                regs.ecx = ctx.memory.read::<u32>(0x414868u32);
+                regs.ecx = mem.read::<u32>(0x414868u32);
                 // 00401277 mov [esp+4],eax
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x4u32), regs.eax);
+                mem.write::<u32>(regs.esp.wrapping_add(0x4u32), regs.eax);
                 // 0040127b mov [esp+3Ch],eax
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x3cu32), regs.eax);
+                mem.write::<u32>(regs.esp.wrapping_add(0x3cu32), regs.eax);
                 // 0040127f mov [esp+0Ch],ecx
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0xcu32), regs.ecx);
+                mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.ecx);
                 // 00401283 mov [esp+38h],ecx
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x38u32), regs.ecx);
+                mem.write::<u32>(regs.esp.wrapping_add(0x38u32), regs.ecx);
                 // 00401287 fild qword ptr [esp+38h]
-                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x38u32)) as i64 as f64;
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x38u32)) as i64 as f64;
                 // 0040128b xor ecx,ecx
                 regs.ecx = xor(regs.ecx, regs.ecx, &mut flags);
                 // 0040128d nop
@@ -958,17 +942,13 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     // 004012b0 movzx ebx,bl
                     regs.ebx = regs.get_bl() as _;
                     // 004012b3 movzx edi,byte ptr [edi+ebx+404860h]
-                    regs.edi = ctx
-                        .memory
+                    regs.edi = mem
                         .read::<u8>(regs.edi.wrapping_add(regs.ebx).wrapping_add(0x404860u32))
                         as _;
                     // 004012bb mov edi,[edi*4+404460h]
-                    regs.edi = ctx
-                        .memory
-                        .read::<u32>((regs.edi * 4).wrapping_add(0x404460u32));
+                    regs.edi = mem.read::<u32>((regs.edi * 4).wrapping_add(0x404460u32));
                     // 004012c2 mov [esi+403A40h],edi
-                    ctx.memory
-                        .write::<u32>(regs.esi.wrapping_add(0x403a40u32), regs.edi);
+                    mem.write::<u32>(regs.esi.wrapping_add(0x403a40u32), regs.edi);
                     // 004012c8 add eax,13579h
                     regs.eax = add(regs.eax, 0x13579u32, &mut flags);
                     // 004012cd add edx,2468h
@@ -997,31 +977,29 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x4012e1 => {
                 // 004012e1 mov eax,[esp+10h]
-                regs.eax = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x10u32));
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x10u32));
                 // 004012e5 mov [esp+30h],eax
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x30u32), regs.eax);
+                mem.write::<u32>(regs.esp.wrapping_add(0x30u32), regs.eax);
                 // 004012e9 mov eax,[esp+18h]
-                regs.eax = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x18u32));
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x18u32));
                 // 004012ed mov [esp+34h],eax
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x34u32), regs.eax);
+                mem.write::<u32>(regs.esp.wrapping_add(0x34u32), regs.eax);
                 // 004012f1 fild qword ptr [esp+30h]
-                f1 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x30u32)) as i64 as f64;
+                f1 = mem.read::<u64>(regs.esp.wrapping_add(0x30u32)) as i64 as f64;
                 // 004012f5 fdivrp
                 f0 = f1 / f0;
 
                 // 004012f7 fstp qword ptr [esp+10h]
-                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x10u32), f0);
+                mem.write::<f64>(regs.esp.wrapping_add(0x10u32), f0);
 
                 // 004012fb mov esi,ds:[4030C4h]
-                regs.esi = ctx.memory.read::<u32>(0x4030c4u32);
+                regs.esi = mem.read::<u32>(0x4030c4u32);
                 // 00401301 mov eax,[esp+0Ch]
-                regs.eax = ctx.memory.read::<u32>(regs.esp.wrapping_add(0xcu32));
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0xcu32));
                 // 00401305 or eax,[esp+4]
                 regs.eax = or(
                     regs.eax,
-                    ctx.memory.read::<u32>(regs.esp.wrapping_add(0x4u32)),
+                    mem.read::<u32>(regs.esp.wrapping_add(0x4u32)),
                     &mut flags,
                 );
                 // 00401309 jne short 00401316h
@@ -1035,7 +1013,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040130b push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401310 call dword ptr ds:[402140h]
 
@@ -1054,7 +1032,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040131a push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040131b call dword ptr ds:[40213Ch]
 
@@ -1066,36 +1044,33 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
 
                 // 00401321 fild qword ptr [esp+48h]
-                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
                 // 00401325 fild qword ptr ds:[414868h]
-                f1 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
+                f1 = mem.read::<u64>(0x414868u32) as i64 as f64;
                 // 0040132b fdivp
                 f0 = f0 / f1;
 
                 // 0040132d fld qword ptr [esp+10h]
-                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x10u32));
+                f1 = mem.read::<f64>(regs.esp.wrapping_add(0x10u32));
                 // 00401331 fsubp
                 f0 = f0 - f1;
 
                 // 00401333 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
                 // 00401336 mov [esp+0Ch],esi
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
+                mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
                 // 0040133a fstp qword ptr [esp]
-                ctx.memory.write::<f64>(regs.esp, f0);
+                mem.write::<f64>(regs.esp, f0);
 
                 // 0040133d mov dword ptr [esp+8],0
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
+                mem.write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
                 // 00401345 mov ecx,40204Fh
                 regs.ecx = 0x40204fu32;
                 // 0040134a mov edx,7A12000h
                 regs.edx = 0x7a12000u32;
                 // 0040134f call 00401640h
-                push32(&mut regs, &mut ctx.memory, 0x401354);
+                push32(&mut regs, &mut mem, 0x401354);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 let ret = f_401640(ctx, 0x401640);
                 regs.reload(&ctx.cpu.regs);
                 if ret != 0x401354 {
@@ -1108,9 +1083,9 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401354 add esp,10h
                 regs.esp = add(regs.esp, 0x10u32, &mut flags);
                 // 00401357 mov eax,ds:[414868h]
-                regs.eax = ctx.memory.read::<u32>(0x414868u32);
+                regs.eax = mem.read::<u32>(0x414868u32);
                 // 0040135c or eax,ds:[41486Ch]
-                regs.eax = or(regs.eax, ctx.memory.read::<u32>(0x41486cu32), &mut flags);
+                regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
                 // 00401362 jne short 0040136Fh
                 if !flags.contains(Flags::ZF) {
                     pc = 0x40136f;
@@ -1122,7 +1097,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401364 push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401369 call dword ptr ds:[402140h]
 
@@ -1139,7 +1114,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040136f push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401370 call dword ptr ds:[40213Ch]
 
@@ -1151,28 +1126,28 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
 
                 // 00401376 mov ecx,[esp+48h]
-                regs.ecx = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x48u32));
+                regs.ecx = mem.read::<u32>(regs.esp.wrapping_add(0x48u32));
                 // 0040137a mov edx,[esp+4Ch]
-                regs.edx = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x4cu32));
+                regs.edx = mem.read::<u32>(regs.esp.wrapping_add(0x4cu32));
                 // 0040137e fild qword ptr ds:[414868h]
-                f0 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
+                f0 = mem.read::<u64>(0x414868u32) as i64 as f64;
                 // 00401384 fstp qword ptr [esp+4]
-                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+                mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
 
                 // 00401388 fld dword ptr ds:[402000h]
-                f0 = ctx.memory.read::<f32>(0x402000u32) as f64;
+                f0 = mem.read::<f32>(0x402000u32) as f64;
                 // 0040138e fldz
                 f1 = 0.0;
                 // 00401390 xor esi,esi
                 regs.esi = xor(regs.esi, regs.esi, &mut flags);
                 // 00401392 fld dword ptr ds:[402004h]
-                f2 = ctx.memory.read::<f32>(0x402004u32) as f64;
+                f2 = mem.read::<f32>(0x402004u32) as f64;
                 // 00401398 fld1
                 f3 = 1.0;
                 // 0040139a mov ebx,0FECED300h
                 regs.ebx = 0xfeced300u32;
                 // 0040139f fld dword ptr ds:[402030h]
-                f4 = ctx.memory.read::<f32>(0x402030u32) as f64;
+                f4 = mem.read::<f32>(0x402030u32) as f64;
                 // 004013a5 jmp short 004013C4h
                 pc = 0x4013c4;
             }
@@ -1181,7 +1156,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 f4 = f5;
 
                 // 004013b2 movzx eax,byte ptr [esp+48h]
-                regs.eax = ctx.memory.read::<u8>(regs.esp.wrapping_add(0x48u32)) as _;
+                regs.eax = mem.read::<u8>(regs.esp.wrapping_add(0x48u32)) as _;
                 // 004013b7 add esi,eax
                 regs.esi = add(regs.esi, regs.eax, &mut flags);
                 // 004013b9 inc ebx
@@ -1213,24 +1188,24 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004013c4 fld st(2)
                 f5 = f2;
                 // 004013c6 fmul dword ptr ds:[402008h]
-                f5 = f5 * ctx.memory.read::<f32>(0x402008u32) as f64;
+                f5 = f5 * mem.read::<f32>(0x402008u32) as f64;
                 // 004013cc fld st(2)
                 f6 = f3;
                 // 004013ce fmul dword ptr ds:[40200Ch]
-                f6 = f6 * ctx.memory.read::<f32>(0x40200cu32) as f64;
+                f6 = f6 * mem.read::<f32>(0x40200cu32) as f64;
                 // 004013d4 faddp
                 f5 = f5 + f6;
 
                 // 004013d6 fld st(5)
                 f6 = f0;
                 // 004013d8 fmul dword ptr ds:[402010h]
-                f6 = f6 * ctx.memory.read::<f32>(0x402010u32) as f64;
+                f6 = f6 * mem.read::<f32>(0x402010u32) as f64;
                 // 004013de fxch st(4)
                 let t = f6;
                 f6 = f2;
                 f2 = t;
                 // 004013e0 fmul dword ptr ds:[402014h]
-                f6 = f6 * ctx.memory.read::<f32>(0x402014u32) as f64;
+                f6 = f6 * mem.read::<f32>(0x402014u32) as f64;
                 // 004013e6 faddp st(4),st
                 f2 = f2 + f6;
 
@@ -1239,13 +1214,13 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 f5 = f3;
                 f3 = t;
                 // 004013ea fmul dword ptr ds:[402018h]
-                f5 = f5 * ctx.memory.read::<f32>(0x402018u32) as f64;
+                f5 = f5 * mem.read::<f32>(0x402018u32) as f64;
                 // 004013f0 fxch st(5)
                 let t = f5;
                 f5 = f0;
                 f0 = t;
                 // 004013f2 fmul dword ptr ds:[40201Ch]
-                f5 = f5 * ctx.memory.read::<f32>(0x40201cu32) as f64;
+                f5 = f5 * mem.read::<f32>(0x40201cu32) as f64;
                 // 004013f8 faddp st(5),st
                 f0 = f0 + f5;
 
@@ -1254,19 +1229,19 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 f4 = f3;
                 f3 = t;
                 // 004013fc fadd dword ptr ds:[402020h]
-                f4 = f4 + ctx.memory.read::<f32>(0x402020u32) as f64;
+                f4 = f4 + mem.read::<f32>(0x402020u32) as f64;
                 // 00401402 fxch st(2)
                 let t = f4;
                 f4 = f2;
                 f2 = t;
                 // 00401404 fadd dword ptr ds:[402024h]
-                f4 = f4 + ctx.memory.read::<f32>(0x402024u32) as f64;
+                f4 = f4 + mem.read::<f32>(0x402024u32) as f64;
                 // 0040140a fxch st(4)
                 let t = f4;
                 f4 = f0;
                 f0 = t;
                 // 0040140c fadd dword ptr ds:[402028h]
-                f4 = f4 + ctx.memory.read::<f32>(0x402028u32) as f64;
+                f4 = f4 + mem.read::<f32>(0x402028u32) as f64;
                 // 00401412 fld st(2)
                 f5 = f2;
                 // 00401414 fmul st,st(5)
@@ -1279,9 +1254,9 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040141a fld st(3)
                 f5 = f1;
                 // 0040141c fmul dword ptr ds:[40202Ch]
-                f5 = f5 * ctx.memory.read::<f32>(0x40202cu32) as f64;
+                f5 = f5 * mem.read::<f32>(0x40202cu32) as f64;
                 // 00401422 fistp dword ptr [esp+48h]
-                ctx.memory.write::<u32>(
+                mem.write::<u32>(
                     regs.esp.wrapping_add(0x48u32),
                     ctx.cpu.fpu.round(f5) as i32 as u32,
                 );
@@ -1339,25 +1314,23 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 f0 = f0;
 
                 // 0040144a mov [esp+28h],ecx
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x28u32), regs.ecx);
+                mem.write::<u32>(regs.esp.wrapping_add(0x28u32), regs.ecx);
                 // 0040144e mov [esp+2Ch],edx
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x2cu32), regs.edx);
+                mem.write::<u32>(regs.esp.wrapping_add(0x2cu32), regs.edx);
                 // 00401452 fild qword ptr [esp+28h]
-                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x28u32)) as i64 as f64;
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x28u32)) as i64 as f64;
                 // 00401456 fld qword ptr [esp+4]
-                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
+                f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 0040145a fdivp
                 f0 = f0 / f1;
 
                 // 0040145c fstp qword ptr [esp+4]
-                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+                mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
 
                 // 00401460 mov eax,ds:[414868h]
-                regs.eax = ctx.memory.read::<u32>(0x414868u32);
+                regs.eax = mem.read::<u32>(0x414868u32);
                 // 00401465 or eax,ds:[41486Ch]
-                regs.eax = or(regs.eax, ctx.memory.read::<u32>(0x41486cu32), &mut flags);
+                regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
                 // 0040146b jne short 00401478h
                 if !flags.contains(Flags::ZF) {
                     pc = 0x401478;
@@ -1369,7 +1342,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040146d push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401472 call dword ptr ds:[402140h]
 
@@ -1386,7 +1359,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401478 push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401479 call dword ptr ds:[40213Ch]
 
@@ -1398,36 +1371,33 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
 
                 // 0040147f fild qword ptr [esp+48h]
-                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
                 // 00401483 fild qword ptr ds:[414868h]
-                f1 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
+                f1 = mem.read::<u64>(0x414868u32) as i64 as f64;
                 // 00401489 fdivp
                 f0 = f0 / f1;
 
                 // 0040148b fld qword ptr [esp+4]
-                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
+                f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 0040148f fsubp
                 f0 = f0 - f1;
 
                 // 00401491 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
                 // 00401494 mov [esp+0Ch],esi
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
+                mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
                 // 00401498 fstp qword ptr [esp]
-                ctx.memory.write::<f64>(regs.esp, f0);
+                mem.write::<f64>(regs.esp, f0);
 
                 // 0040149b mov dword ptr [esp+8],0
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
+                mem.write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
                 // 004014a3 mov ecx,40205Eh
                 regs.ecx = 0x40205eu32;
                 // 004014a8 mov edx,1312D00h
                 regs.edx = 0x1312d00u32;
                 // 004014ad call 00401640h
-                push32(&mut regs, &mut ctx.memory, 0x4014b2);
+                push32(&mut regs, &mut mem, 0x4014b2);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 let ret = f_401640(ctx, 0x401640);
                 regs.reload(&ctx.cpu.regs);
                 if ret != 0x4014b2 {
@@ -1440,9 +1410,9 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004014b2 add esp,10h
                 regs.esp = add(regs.esp, 0x10u32, &mut flags);
                 // 004014b5 mov eax,ds:[414868h]
-                regs.eax = ctx.memory.read::<u32>(0x414868u32);
+                regs.eax = mem.read::<u32>(0x414868u32);
                 // 004014ba or eax,ds:[41486Ch]
-                regs.eax = or(regs.eax, ctx.memory.read::<u32>(0x41486cu32), &mut flags);
+                regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
                 // 004014c0 jne short 004014CDh
                 if !flags.contains(Flags::ZF) {
                     pc = 0x4014cd;
@@ -1454,7 +1424,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004014c2 push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004014c7 call dword ptr ds:[402140h]
 
@@ -1471,7 +1441,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004014cd push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004014ce call dword ptr ds:[40213Ch]
 
@@ -1483,19 +1453,17 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
 
                 // 004014d4 mov eax,[esp+48h]
-                regs.eax = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x48u32));
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x48u32));
                 // 004014d8 mov [esp+0Ch],eax
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0xcu32), regs.eax);
+                mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.eax);
                 // 004014dc mov eax,[esp+4Ch]
-                regs.eax = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x4cu32));
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x4cu32));
                 // 004014e0 mov [esp+10h],eax
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x10u32), regs.eax);
+                mem.write::<u32>(regs.esp.wrapping_add(0x10u32), regs.eax);
                 // 004014e4 fild qword ptr ds:[414868h]
-                f0 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
+                f0 = mem.read::<u64>(0x414868u32) as i64 as f64;
                 // 004014ea fstp qword ptr [esp+4]
-                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+                mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
 
                 // 004014ee xor ebx,ebx
                 regs.ebx = xor(regs.ebx, regs.ebx, &mut flags);
@@ -1533,23 +1501,18 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401511 lea ecx,[edx*8+403000h]
                 regs.ecx = (regs.edx * 8).wrapping_add(0x403000u32);
                 // 00401518 mov edx,[edx*8+403000h]
-                regs.edx = ctx
-                    .memory
-                    .read::<u32>((regs.edx * 8).wrapping_add(0x403000u32));
+                regs.edx = mem.read::<u32>((regs.edx * 8).wrapping_add(0x403000u32));
                 // 0040151f sub edx,eax
                 regs.edx = sub(regs.edx, regs.eax, &mut flags);
                 // 00401521 push esi
                 {
                     let pushed: u32 = regs.esi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401522 call dword ptr [edx+esi*4]
-                let target = ctx
-                    .memory
-                    .read::<u32>(regs.edx.wrapping_add((regs.esi * 4)));
-                push32(&mut regs, &mut ctx.memory, 0x401525);
+                let target = mem.read::<u32>(regs.edx.wrapping_add((regs.esi * 4)));
+                push32(&mut regs, &mut mem, 0x401525);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 let ret = ctx.dispatch(target);
                 regs.reload(&ctx.cpu.regs);
                 if ret != 0x401525 {
@@ -1574,29 +1537,27 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x401530 => {
                 // 00401530 mov eax,[esp+0Ch]
-                regs.eax = ctx.memory.read::<u32>(regs.esp.wrapping_add(0xcu32));
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0xcu32));
                 // 00401534 mov [esp+20h],eax
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x20u32), regs.eax);
+                mem.write::<u32>(regs.esp.wrapping_add(0x20u32), regs.eax);
                 // 00401538 mov eax,[esp+10h]
-                regs.eax = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x10u32));
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x10u32));
                 // 0040153c mov [esp+24h],eax
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x24u32), regs.eax);
+                mem.write::<u32>(regs.esp.wrapping_add(0x24u32), regs.eax);
                 // 00401540 fild qword ptr [esp+20h]
-                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
                 // 00401544 fld qword ptr [esp+4]
-                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
+                f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 00401548 fdivp
                 f0 = f0 / f1;
 
                 // 0040154a fstp qword ptr [esp+4]
-                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+                mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
 
                 // 0040154e mov eax,ds:[414868h]
-                regs.eax = ctx.memory.read::<u32>(0x414868u32);
+                regs.eax = mem.read::<u32>(0x414868u32);
                 // 00401553 or eax,ds:[41486Ch]
-                regs.eax = or(regs.eax, ctx.memory.read::<u32>(0x41486cu32), &mut flags);
+                regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
                 // 00401559 jne short 00401566h
                 if !flags.contains(Flags::ZF) {
                     pc = 0x401566;
@@ -1608,7 +1569,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040155b push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401560 call dword ptr ds:[402140h]
 
@@ -1627,7 +1588,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040156a push esi
                 {
                     let pushed: u32 = regs.esi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040156b call dword ptr ds:[40213Ch]
 
@@ -1639,36 +1600,33 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
 
                 // 00401571 fild qword ptr [esp+48h]
-                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
                 // 00401575 fild qword ptr ds:[414868h]
-                f1 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
+                f1 = mem.read::<u64>(0x414868u32) as i64 as f64;
                 // 0040157b fdivp
                 f0 = f0 / f1;
 
                 // 0040157d fld qword ptr [esp+4]
-                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
+                f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 00401581 fsubp
                 f0 = f0 - f1;
 
                 // 00401583 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
                 // 00401586 mov [esp+0Ch],ebx
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0xcu32), regs.ebx);
+                mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.ebx);
                 // 0040158a fstp qword ptr [esp]
-                ctx.memory.write::<f64>(regs.esp, f0);
+                mem.write::<f64>(regs.esp, f0);
 
                 // 0040158d mov dword ptr [esp+8],0
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
+                mem.write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
                 // 00401595 mov ecx,402058h
                 regs.ecx = 0x402058u32;
                 // 0040159a mov edx,2625A00h
                 regs.edx = 0x2625a00u32;
                 // 0040159f call 00401640h
-                push32(&mut regs, &mut ctx.memory, 0x4015a4);
+                push32(&mut regs, &mut mem, 0x4015a4);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 let ret = f_401640(ctx, 0x401640);
                 regs.reload(&ctx.cpu.regs);
                 if ret != 0x4015a4 {
@@ -1681,7 +1639,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004015a4 add esp,10h
                 regs.esp = add(regs.esp, 0x10u32, &mut flags);
                 // 004015a7 mov eax,ds:[403038h]
-                regs.eax = ctx.memory.read::<u32>(0x403038u32);
+                regs.eax = mem.read::<u32>(0x403038u32);
                 // 004015ac test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
                 // 004015ae je short 004015C1h
@@ -1695,27 +1653,27 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004015b0 push 0
                 {
                     let pushed: u32 = 0x0u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015b2 push esi
                 {
                     let pushed: u32 = regs.esi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015b3 push 0Dh
                 {
                     let pushed: u32 = 0xdu32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015b5 push 402071h
                 {
                     let pushed: u32 = 0x402071u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015ba push eax
                 {
                     let pushed: u32 = regs.eax;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015bb call dword ptr ds:[402144h]
 
@@ -1730,7 +1688,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x4015c1 => {
                 // 004015c1 mov eax,ds:[40303Ch]
-                regs.eax = ctx.memory.read::<u32>(0x40303cu32);
+                regs.eax = mem.read::<u32>(0x40303cu32);
                 // 004015c6 test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
                 // 004015c8 je short 004015DBh
@@ -1744,27 +1702,27 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004015ca push 0
                 {
                     let pushed: u32 = 0x0u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015cc push esi
                 {
                     let pushed: u32 = regs.esi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015cd push 0Dh
                 {
                     let pushed: u32 = 0xdu32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015cf push 402071h
                 {
                     let pushed: u32 = 0x402071u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015d4 push eax
                 {
                     let pushed: u32 = regs.eax;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015d5 call dword ptr ds:[402144h]
 
@@ -1779,7 +1737,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x4015db => {
                 // 004015db mov eax,ds:[403038h]
-                regs.eax = ctx.memory.read::<u32>(0x403038u32);
+                regs.eax = mem.read::<u32>(0x403038u32);
                 // 004015e0 test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
                 // 004015e2 je short 004015EBh
@@ -1793,7 +1751,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004015e4 push eax
                 {
                     let pushed: u32 = regs.eax;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015e5 call dword ptr ds:[40212Ch]
 
@@ -1810,7 +1768,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004015eb push 0
                 {
                     let pushed: u32 = 0x0u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 004015ed call dword ptr ds:[402134h]
 
@@ -1824,27 +1782,26 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004015f3 lea esp,[ebp-0Ch]
                 regs.esp = regs.ebp.wrapping_add(0xfffffff4u32);
                 // 004015f6 pop esi
-                let popped = pop32(&mut regs, &ctx.memory);
+                let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.esi = x;
                 // 004015f7 pop edi
-                let popped = pop32(&mut regs, &ctx.memory);
+                let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.edi = x;
                 // 004015f8 pop ebx
-                let popped = pop32(&mut regs, &ctx.memory);
+                let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.ebx = x;
                 // 004015f9 pop ebp
-                let popped = pop32(&mut regs, &ctx.memory);
+                let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.ebp = x;
                 // 004015fa ret
 
-                let ret = pop32(&mut regs, &ctx.memory);
+                let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(0);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 return ret;
             }
             _ => {
@@ -1857,8 +1814,9 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
 
 pub fn f_401600(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
-    let mut flags = LFlags::from_flags(ctx.cpu.flags);
+    let mut flags = LFlags::default();
     let mut pc = entry;
+    let mut mem = ctx.memory.unsafe_clone();
     let mut mmx = MMX::entry(&ctx.cpu.mmx);
     loop {
         match pc {
@@ -1876,13 +1834,13 @@ pub fn f_401600(ctx: &mut Context, entry: u32) -> u32 {
             0x401612 => {
                 loop {
                     // 00401612 movd mm1,dword ptr [ecx]
-                    mmx.mm1 = ctx.memory.read::<u32>(regs.ecx) as u64;
+                    mmx.mm1 = mem.read::<u32>(regs.ecx) as u64;
                     // 00401615 punpcklbw mm1,mm0
                     mmx.mm1 = punpcklbw(mmx.mm1 as u32, mmx.mm0 as u32);
                     // 00401618 pxor mm2,mm2
                     mmx.mm2 = mmx.mm2 ^ mmx.mm2;
                     // 0040161b punpcklbw mm2,[eax]
-                    mmx.mm2 = punpcklbw(mmx.mm2 as u32, ctx.memory.read::<u32>(regs.eax));
+                    mmx.mm2 = punpcklbw(mmx.mm2 as u32, mem.read::<u32>(regs.eax));
                     // 0040161e psrlw mm1,1
                     mmx.mm1 = psrlw(mmx.mm1, 0x1u64);
                     // 00401622 psrlw mm2,1
@@ -1894,7 +1852,7 @@ pub fn f_401600(ctx: &mut Context, entry: u32) -> u32 {
                     // 0040162d packuswb mm2,mm2
                     mmx.mm2 = packuswb(mmx.mm2, mmx.mm2);
                     // 00401630 movd dword ptr [eax],mm2
-                    ctx.memory.write::<u32>(regs.eax, mmx.mm2 as u32);
+                    mem.write::<u32>(regs.eax, mmx.mm2 as u32);
                     // 00401633 add eax,4
                     regs.eax = add(regs.eax, 0x4u32, &mut flags);
                     // 00401636 add ecx,4
@@ -1913,11 +1871,10 @@ pub fn f_401600(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040163c emms
                 // no-op
                 // 0040163e ret
-                let ret = pop32(&mut regs, &ctx.memory);
+                let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(0);
                 regs.spill(&mut ctx.cpu.regs);
                 mmx.spill(&mut ctx.cpu.mmx);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 return ret;
             }
             _ => {
@@ -1931,8 +1888,9 @@ pub fn f_401600(ctx: &mut Context, entry: u32) -> u32 {
 
 pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
-    let mut flags = LFlags::from_flags(ctx.cpu.flags);
+    let mut flags = LFlags::default();
     let mut pc = entry;
+    let mut mem = ctx.memory.unsafe_clone();
     let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) =
         (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
     let mut fcmp: Option<std::cmp::Ordering> = ctx.cpu.fpu.cmp;
@@ -1942,111 +1900,103 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401640 push ebp
                 {
                     let pushed: u32 = regs.ebp;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401641 mov ebp,esp
                 regs.ebp = regs.esp;
                 // 00401643 push ebx
                 {
                     let pushed: u32 = regs.ebx;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401644 push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401645 push esi
                 {
                     let pushed: u32 = regs.esi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401646 and esp,0FFFFFFF8h
                 regs.esp = and(regs.esp, 0xfffffff8u32, &mut flags);
                 // 00401649 sub esp,0D0h
                 regs.esp = sub(regs.esp, 0xd0u32, &mut flags);
                 // 0040164f mov eax,[ebp+10h]
-                regs.eax = ctx.memory.read::<u32>(regs.ebp.wrapping_add(0x10u32));
+                regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0x10u32));
                 // 00401652 fld qword ptr [ebp+8]
-                f0 = ctx.memory.read::<f64>(regs.ebp.wrapping_add(0x8u32));
+                f0 = mem.read::<f64>(regs.ebp.wrapping_add(0x8u32));
                 // 00401655 fld st(0)
                 f1 = f0;
                 // 00401657 fmul dword ptr ds:[402034h]
-                f1 = f1 * ctx.memory.read::<f32>(0x402034u32) as f64;
+                f1 = f1 * mem.read::<f32>(0x402034u32) as f64;
                 // 0040165d mov [esp+24h],eax
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x24u32), regs.eax);
+                mem.write::<u32>(regs.esp.wrapping_add(0x24u32), regs.eax);
                 // 00401661 mov [esp+20h],edx
-                ctx.memory
-                    .write::<u32>(regs.esp.wrapping_add(0x20u32), regs.edx);
+                mem.write::<u32>(regs.esp.wrapping_add(0x20u32), regs.edx);
                 // 00401665 fild qword ptr [esp+20h]
-                f2 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
+                f2 = mem.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
                 // 00401669 fdiv st(1),st
                 f1 = f1 / f2;
                 // 0040166b fnstcw [esp+8]
-                ctx.memory
-                    .write::<u16>(regs.esp.wrapping_add(0x8u32), ctx.cpu.fpu.control);
+                mem.write::<u16>(regs.esp.wrapping_add(0x8u32), ctx.cpu.fpu.control);
                 // 0040166f movzx eax,word ptr [esp+8]
-                regs.eax = ctx.memory.read::<u16>(regs.esp.wrapping_add(0x8u32)) as _;
+                regs.eax = mem.read::<u16>(regs.esp.wrapping_add(0x8u32)) as _;
                 // 00401674 or eax,0C00h
                 regs.eax = or(regs.eax, 0xc00u32, &mut flags);
                 // 00401679 mov [esp+0Eh],ax
-                ctx.memory
-                    .write::<u16>(regs.esp.wrapping_add(0xeu32), regs.get_ax());
+                mem.write::<u16>(regs.esp.wrapping_add(0xeu32), regs.get_ax());
                 // 0040167e fldcw [esp+0Eh]
-                ctx.cpu.fpu.control = ctx.memory.read::<u16>(regs.esp.wrapping_add(0xeu32));
+                ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0xeu32));
                 // 00401682 fxch
                 let t = f2;
                 f2 = f1;
                 f1 = t;
                 // 00401684 fistp dword ptr [esp+14h]
-                ctx.memory.write::<u32>(
+                mem.write::<u32>(
                     regs.esp.wrapping_add(0x14u32),
                     ctx.cpu.fpu.round(f2) as i32 as u32,
                 );
 
                 // 00401688 fldcw [esp+8]
-                ctx.cpu.fpu.control = ctx.memory.read::<u16>(regs.esp.wrapping_add(0x8u32));
+                ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0x8u32));
                 // 0040168c mov esi,[esp+14h]
-                regs.esi = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x14u32));
+                regs.esi = mem.read::<u32>(regs.esp.wrapping_add(0x14u32));
                 // 00401690 fdiv st,st(1)
                 f1 = f1 / f0;
                 // 00401692 fdiv dword ptr ds:[402038h]
-                f1 = f1 / ctx.memory.read::<f32>(0x402038u32) as f64;
+                f1 = f1 / mem.read::<f32>(0x402038u32) as f64;
                 // 00401698 fnstcw [esp+6]
-                ctx.memory
-                    .write::<u16>(regs.esp.wrapping_add(0x6u32), ctx.cpu.fpu.control);
+                mem.write::<u16>(regs.esp.wrapping_add(0x6u32), ctx.cpu.fpu.control);
                 // 0040169c movzx eax,word ptr [esp+6]
-                regs.eax = ctx.memory.read::<u16>(regs.esp.wrapping_add(0x6u32)) as _;
+                regs.eax = mem.read::<u16>(regs.esp.wrapping_add(0x6u32)) as _;
                 // 004016a1 or eax,0C00h
                 regs.eax = or(regs.eax, 0xc00u32, &mut flags);
                 // 004016a6 mov [esp+0Ch],ax
-                ctx.memory
-                    .write::<u16>(regs.esp.wrapping_add(0xcu32), regs.get_ax());
+                mem.write::<u16>(regs.esp.wrapping_add(0xcu32), regs.get_ax());
                 // 004016ab fldcw [esp+0Ch]
-                ctx.cpu.fpu.control = ctx.memory.read::<u16>(regs.esp.wrapping_add(0xcu32));
+                ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0xcu32));
                 // 004016af fistp dword ptr [esp+18h]
-                ctx.memory.write::<u32>(
+                mem.write::<u32>(
                     regs.esp.wrapping_add(0x18u32),
                     ctx.cpu.fpu.round(f1) as i32 as u32,
                 );
 
                 // 004016b3 fldcw [esp+6]
-                ctx.cpu.fpu.control = ctx.memory.read::<u16>(regs.esp.wrapping_add(0x6u32));
+                ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0x6u32));
                 // 004016b7 mov ebx,[esp+18h]
-                regs.ebx = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x18u32));
+                regs.ebx = mem.read::<u32>(regs.esp.wrapping_add(0x18u32));
                 // 004016bb fmul dword ptr ds:[402030h]
-                f0 = f0 * ctx.memory.read::<f32>(0x402030u32) as f64;
+                f0 = f0 * mem.read::<f32>(0x402030u32) as f64;
                 // 004016c1 fnstcw [esp+4]
-                ctx.memory
-                    .write::<u16>(regs.esp.wrapping_add(0x4u32), ctx.cpu.fpu.control);
+                mem.write::<u16>(regs.esp.wrapping_add(0x4u32), ctx.cpu.fpu.control);
                 // 004016c5 movzx eax,word ptr [esp+4]
-                regs.eax = ctx.memory.read::<u16>(regs.esp.wrapping_add(0x4u32)) as _;
+                regs.eax = mem.read::<u16>(regs.esp.wrapping_add(0x4u32)) as _;
                 // 004016ca or eax,0C00h
                 regs.eax = or(regs.eax, 0xc00u32, &mut flags);
                 // 004016cf mov [esp+0Ah],ax
-                ctx.memory
-                    .write::<u16>(regs.esp.wrapping_add(0xau32), regs.get_ax());
+                mem.write::<u16>(regs.esp.wrapping_add(0xau32), regs.get_ax());
                 // 004016d4 mov edx,66666667h
                 regs.edx = 0x66666667u32;
                 // 004016d9 mov eax,esi
@@ -2068,58 +2018,58 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 004016ed sub esi,eax
                 regs.esi = sub(regs.esi, regs.eax, &mut flags);
                 // 004016ef mov eax,[ebp+14h]
-                regs.eax = ctx.memory.read::<u32>(regs.ebp.wrapping_add(0x14u32));
+                regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0x14u32));
                 // 004016f2 fldcw [esp+0Ah]
-                ctx.cpu.fpu.control = ctx.memory.read::<u16>(regs.esp.wrapping_add(0xau32));
+                ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0xau32));
                 // 004016f6 fistp dword ptr [esp+10h]
-                ctx.memory.write::<u32>(
+                mem.write::<u32>(
                     regs.esp.wrapping_add(0x10u32),
                     ctx.cpu.fpu.round(f0) as i32 as u32,
                 );
 
                 // 004016fa fldcw [esp+4]
-                ctx.cpu.fpu.control = ctx.memory.read::<u16>(regs.esp.wrapping_add(0x4u32));
+                ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0x4u32));
                 // 004016fe lea edi,[esp+2Ch]
                 regs.edi = regs.esp.wrapping_add(0x2cu32);
                 // 00401702 push eax
                 {
                     let pushed: u32 = regs.eax;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401703 push dword ptr [esp+14h]
                 {
-                    let pushed: u32 = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x14u32));
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    let pushed: u32 = mem.read::<u32>(regs.esp.wrapping_add(0x14u32));
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401707 push ebx
                 {
                     let pushed: u32 = regs.ebx;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401708 push esi
                 {
                     let pushed: u32 = regs.esi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401709 push edx
                 {
                     let pushed: u32 = regs.edx;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040170a push ecx
                 {
                     let pushed: u32 = regs.ecx;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040170b push 40207Fh
                 {
                     let pushed: u32 = 0x40207fu32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401710 push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401711 call dword ptr ds:[40214Ch]
 
@@ -2141,8 +2091,7 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 loop {
                     // 00401720 cmp byte ptr [esp+esi+2Dh],0
                     sub(
-                        ctx.memory
-                            .read::<u8>(regs.esp.wrapping_add(regs.esi).wrapping_add(0x2du32)),
+                        mem.read::<u8>(regs.esp.wrapping_add(regs.esi).wrapping_add(0x2du32)),
                         0x0u8,
                         &mut flags,
                     );
@@ -2158,7 +2107,7 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x40172a => {
                 // 0040172a mov eax,ds:[403038h]
-                regs.eax = ctx.memory.read::<u32>(0x403038u32);
+                regs.eax = mem.read::<u32>(0x403038u32);
                 // 0040172f test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
                 // 00401731 je short 00401743h
@@ -2174,27 +2123,27 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401737 push 0
                 {
                     let pushed: u32 = 0x0u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401739 push ecx
                 {
                     let pushed: u32 = regs.ecx;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040173a push esi
                 {
                     let pushed: u32 = regs.esi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040173b push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040173c push eax
                 {
                     let pushed: u32 = regs.eax;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 0040173d call dword ptr ds:[402144h]
 
@@ -2209,7 +2158,7 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x401743 => {
                 // 00401743 mov eax,ds:[40303Ch]
-                regs.eax = ctx.memory.read::<u32>(0x40303cu32);
+                regs.eax = mem.read::<u32>(0x40303cu32);
                 // 00401748 test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
                 // 0040174a je short 0040175Ch
@@ -2225,27 +2174,27 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401750 push 0
                 {
                     let pushed: u32 = 0x0u32;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401752 push ecx
                 {
                     let pushed: u32 = regs.ecx;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401753 push esi
                 {
                     let pushed: u32 = regs.esi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401754 push edi
                 {
                     let pushed: u32 = regs.edi;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401755 push eax
                 {
                     let pushed: u32 = regs.eax;
-                    push32(&mut regs, &mut ctx.memory, pushed);
+                    push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401756 call dword ptr ds:[402144h]
 
@@ -2262,27 +2211,26 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040175c lea esp,[ebp-0Ch]
                 regs.esp = regs.ebp.wrapping_add(0xfffffff4u32);
                 // 0040175f pop esi
-                let popped = pop32(&mut regs, &ctx.memory);
+                let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.esi = x;
                 // 00401760 pop edi
-                let popped = pop32(&mut regs, &ctx.memory);
+                let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.edi = x;
                 // 00401761 pop ebx
-                let popped = pop32(&mut regs, &ctx.memory);
+                let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.ebx = x;
                 // 00401762 pop ebp
-                let popped = pop32(&mut regs, &ctx.memory);
+                let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.ebp = x;
                 // 00401763 ret
 
-                let ret = pop32(&mut regs, &ctx.memory);
+                let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(0);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 return ret;
             }
             _ => {
@@ -2295,27 +2243,26 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
 
 pub fn f_401770(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
-    let mut flags = LFlags::from_flags(ctx.cpu.flags);
+    let mut flags = LFlags::default();
     let mut pc = entry;
+    let mut mem = ctx.memory.unsafe_clone();
     loop {
         match pc {
             0x401770 => {
                 // 00401770 mov eax,[ecx+4]
-                regs.eax = ctx.memory.read::<u32>(regs.ecx.wrapping_add(0x4u32));
+                regs.eax = mem.read::<u32>(regs.ecx.wrapping_add(0x4u32));
                 // 00401773 add eax,[esp+4]
                 regs.eax = add(
                     regs.eax,
-                    ctx.memory.read::<u32>(regs.esp.wrapping_add(0x4u32)),
+                    mem.read::<u32>(regs.esp.wrapping_add(0x4u32)),
                     &mut flags,
                 );
                 // 00401777 mov [ecx+4],eax
-                ctx.memory
-                    .write::<u32>(regs.ecx.wrapping_add(0x4u32), regs.eax);
+                mem.write::<u32>(regs.ecx.wrapping_add(0x4u32), regs.eax);
                 // 0040177a ret 4
-                let ret = pop32(&mut regs, &ctx.memory);
+                let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(4);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 return ret;
             }
             _ => {
@@ -2328,27 +2275,26 @@ pub fn f_401770(ctx: &mut Context, entry: u32) -> u32 {
 
 pub fn f_401780(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
-    let mut flags = LFlags::from_flags(ctx.cpu.flags);
+    let mut flags = LFlags::default();
     let mut pc = entry;
+    let mut mem = ctx.memory.unsafe_clone();
     loop {
         match pc {
             0x401780 => {
                 // 00401780 mov eax,[ecx+4]
-                regs.eax = ctx.memory.read::<u32>(regs.ecx.wrapping_add(0x4u32));
+                regs.eax = mem.read::<u32>(regs.ecx.wrapping_add(0x4u32));
                 // 00401783 xor eax,[esp+4]
                 regs.eax = xor(
                     regs.eax,
-                    ctx.memory.read::<u32>(regs.esp.wrapping_add(0x4u32)),
+                    mem.read::<u32>(regs.esp.wrapping_add(0x4u32)),
                     &mut flags,
                 );
                 // 00401787 mov [ecx+4],eax
-                ctx.memory
-                    .write::<u32>(regs.ecx.wrapping_add(0x4u32), regs.eax);
+                mem.write::<u32>(regs.ecx.wrapping_add(0x4u32), regs.eax);
                 // 0040178a ret 4
-                let ret = pop32(&mut regs, &ctx.memory);
+                let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(4);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 return ret;
             }
             _ => {
@@ -2361,27 +2307,26 @@ pub fn f_401780(ctx: &mut Context, entry: u32) -> u32 {
 
 pub fn f_401790(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
-    let mut flags = LFlags::from_flags(ctx.cpu.flags);
+    let mut flags = LFlags::default();
     let mut pc = entry;
+    let mut mem = ctx.memory.unsafe_clone();
     loop {
         match pc {
             0x401790 => {
                 // 00401790 mov edx,[esp+4]
-                regs.edx = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x4u32));
+                regs.edx = mem.read::<u32>(regs.esp.wrapping_add(0x4u32));
                 // 00401794 sar edx,1
                 regs.edx = sar(regs.edx, 0x1u8, &mut flags);
                 // 00401796 mov eax,[ecx+4]
-                regs.eax = ctx.memory.read::<u32>(regs.ecx.wrapping_add(0x4u32));
+                regs.eax = mem.read::<u32>(regs.ecx.wrapping_add(0x4u32));
                 // 00401799 sub eax,edx
                 regs.eax = sub(regs.eax, regs.edx, &mut flags);
                 // 0040179b mov [ecx+4],eax
-                ctx.memory
-                    .write::<u32>(regs.ecx.wrapping_add(0x4u32), regs.eax);
+                mem.write::<u32>(regs.ecx.wrapping_add(0x4u32), regs.eax);
                 // 0040179e ret 4
-                let ret = pop32(&mut regs, &ctx.memory);
+                let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(4);
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 return ret;
             }
             _ => {

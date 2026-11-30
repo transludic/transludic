@@ -231,6 +231,9 @@ pub struct CodeGen<'a> {
     /// Function mode: the statically known x87 stack depth at the instruction being
     /// generated, when the current function's stack is mapped to locals.
     fpu_depth: std::cell::Cell<Option<usize>>,
+    /// Function mode: trust the calling convention (ebx/esi/edi/ebp preserved by callees,
+    /// not used to pass values), so only eax/ecx/edx/esp cross calls and returns.
+    abi_trust: bool,
     /// Statically-known jump targets with no discovered block; each gets a
     /// panicking stub function so the output still compiles and runs.
     unknown: std::collections::BTreeSet<u32>,
@@ -239,7 +242,7 @@ pub struct CodeGen<'a> {
 }
 
 impl<'a> CodeGen<'a> {
-    pub fn new(state: &'a State, trace: bool, functions: bool) -> Self {
+    pub fn new(state: &'a State, trace: bool, functions: bool, abi_trust: bool) -> Self {
         Self {
             module: &state.module,
             mem: &state.mem,
@@ -247,6 +250,7 @@ impl<'a> CodeGen<'a> {
             trace,
             functions,
             fpu_depth: Default::default(),
+            abi_trust,
             unknown: Default::default(),
             buf: Default::default(),
         }
