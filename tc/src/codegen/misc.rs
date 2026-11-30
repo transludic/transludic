@@ -138,8 +138,19 @@ impl<'a> CodeGen<'a> {
             Cwd => self.line("ctx.cpu.regs.set_dx_ax(ctx.cpu.regs.get_ax() as i16 as i32 as u32);"),
             Cdq => self.line("ctx.cpu.regs.set_edx_eax(ctx.cpu.regs.eax as i32 as i64 as u64);"),
 
-            Stc | Clc | Std | Cld | Sahf => {
-                self.line(format!("{}(ctx);", instr_name(instr)));
+            // Emitted inline rather than as ctx helpers, so function mode can apply them to
+            // its local flags.
+            Stc => self.line("ctx.cpu.flags.set(Flags::CF, true);"),
+            Clc => self.line("ctx.cpu.flags.set(Flags::CF, false);"),
+            Std => self.line("ctx.cpu.flags.set(Flags::DF, true);"),
+            Cld => self.line("ctx.cpu.flags.set(Flags::DF, false);"),
+            Sahf => {
+                // Only SF ZF (AF) PF CF come from AH.
+                self.line("let ah = ctx.cpu.regs.get_ah() as u32;");
+                self.line("ctx.cpu.flags.set(Flags::SF, ah & 0x80 != 0);");
+                self.line("ctx.cpu.flags.set(Flags::ZF, ah & 0x40 != 0);");
+                self.line("ctx.cpu.flags.set(Flags::PF, ah & 0x04 != 0);");
+                self.line("ctx.cpu.flags.set(Flags::CF, ah & 0x01 != 0);");
             }
 
             Cli | Sti => {

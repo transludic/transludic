@@ -25,6 +25,7 @@ pub struct FPU {
 }
 
 impl Default for FPU {
+    #[inline]
     fn default() -> Self {
         Self {
             st: [0.; 8],
@@ -36,6 +37,7 @@ impl Default for FPU {
 }
 
 impl FPU {
+    #[inline]
     fn exception(_msg: &str) {
         // TODO: modify state bits etc.
         // At least ignoring these may allow programs to make some progress.
@@ -47,10 +49,12 @@ impl FPU {
     }
 
     /// Get st(0), the current top of the FPU stack.
+    #[inline]
     pub fn st0(&mut self) -> &mut f64 {
         &mut self.st[self.st_top]
     }
 
+    #[inline]
     pub fn push(&mut self, val: f64) {
         if self.st_top == 0 {
             Self::exception("fpu stack overflow");
@@ -60,6 +64,7 @@ impl FPU {
         self.st[self.st_top] = val;
     }
 
+    #[inline]
     pub fn pop(&mut self) {
         if self.st_top == 8 {
             Self::exception("fpu stack underflow");
@@ -69,6 +74,7 @@ impl FPU {
     }
 
     /// Index in self.st for a given ST0, ST1 etc reg.
+    #[inline]
     fn st_offset(&self, ofs: usize) -> usize {
         let new = self.st_top + ofs;
         if new >= 8 {
@@ -78,22 +84,33 @@ impl FPU {
         new
     }
 
+    #[inline]
     pub fn swap(&mut self, o1: usize, o2: usize) {
         let o1 = self.st_offset(o1);
         let o2 = self.st_offset(o2);
         self.st.swap(o1, o2);
     }
 
+    #[inline]
     pub fn get(&self, ofs: usize) -> f64 {
         self.st[self.st_offset(ofs)]
     }
 
+    #[inline]
     pub fn set(&mut self, ofs: usize, val: f64) {
         self.st[self.st_offset(ofs)] = val;
     }
 
+    #[inline]
     pub fn status(&self) -> u16 {
-        let status = match self.cmp {
+        // Our status register impl doesn't include st_top so include it here.
+        Self::status_for(self.cmp) | (self.st_top as u16 & 0b111) << 11
+    }
+
+    /// The condition-code bits of the status word after a compare with result `cmp`.
+    #[inline]
+    pub fn status_for(cmp: Option<std::cmp::Ordering>) -> u16 {
+        let status = match cmp {
             Some(std::cmp::Ordering::Less) => Status::C0,
             Some(std::cmp::Ordering::Equal) => Status::C3,
             Some(std::cmp::Ordering::Greater) => Status::empty(),
@@ -101,17 +118,30 @@ impl FPU {
             // which is what the jp following a float compare tests for.
             None => Status::C0 | Status::C2 | Status::C3,
         };
-        // Our status register impl doesn't include st_top so include it here.
-        let mut status = status.bits();
-        status |= (self.st_top as u16 & 0b111) << 11;
-        status
+        status.bits()
     }
 
+    #[inline]
     pub fn round(&self, val: f64) -> f64 {
         // TODO: rounding modes?
         // This implements default rounding mode of round towards even.
         val.round_ties_even()
     }
+}
+
+/// Function-mode code with a statically mapped x87 stack reached an access the static analysis
+/// said was impossible (tc only maps a function when its stack depth is consistent).
+#[cold]
+#[inline(never)]
+pub fn fpu_stack_underflow() -> f64 {
+    log::error!("x87 stack underflow in statically mapped code");
+    f64::NAN
+}
+
+#[cold]
+#[inline(never)]
+pub fn fpu_stack_overflow() {
+    log::error!("x87 stack overflow in statically mapped code");
 }
 
 #[cfg(test)]

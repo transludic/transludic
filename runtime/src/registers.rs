@@ -26,6 +26,7 @@ pub struct Regs {
 }
 
 impl Regs {
+    #[inline]
     pub const fn default() -> Regs {
         Regs {
             eax: 0,
@@ -50,164 +51,213 @@ impl Regs {
         }
     }
 
+    #[inline]
     pub fn get_ax(&self) -> u16 {
         self.eax as u16
     }
+    #[inline]
     pub fn get_cx(&self) -> u16 {
         self.ecx as u16
     }
+    #[inline]
     pub fn get_dx(&self) -> u16 {
         self.edx as u16
     }
+    #[inline]
     pub fn get_bx(&self) -> u16 {
         self.ebx as u16
     }
+    #[inline]
     pub fn get_si(&self) -> u16 {
         self.esi as u16
     }
+    #[inline]
     pub fn get_di(&self) -> u16 {
         self.edi as u16
     }
+    #[inline]
     pub fn get_sp(&self) -> u16 {
         self.esp as u16
     }
+    #[inline]
     pub fn get_bp(&self) -> u16 {
         self.ebp as u16
     }
 
+    #[inline]
     pub fn set_ax(&mut self, val: u16) {
         self.eax = (self.eax & 0xFFFF_0000) | (val as u32);
     }
+    #[inline]
     pub fn set_cx(&mut self, val: u16) {
         self.ecx = (self.ecx & 0xFFFF_0000) | (val as u32);
     }
+    #[inline]
     pub fn set_dx(&mut self, val: u16) {
         self.edx = (self.edx & 0xFFFF_0000) | (val as u32);
     }
+    #[inline]
     pub fn set_bx(&mut self, val: u16) {
         self.ebx = (self.ebx & 0xFFFF_0000) | (val as u32);
     }
+    #[inline]
     pub fn set_si(&mut self, val: u16) {
         self.esi = (self.esi & 0xFFFF_0000) | (val as u32);
     }
+    #[inline]
     pub fn set_di(&mut self, val: u16) {
         self.edi = (self.edi & 0xFFFF_0000) | (val as u32);
     }
+    #[inline]
     pub fn set_sp(&mut self, val: u16) {
         self.esp = (self.esp & 0xFFFF_0000) | (val as u32);
     }
+    #[inline]
     pub fn set_bp(&mut self, val: u16) {
         self.ebp = (self.ebp & 0xFFFF_0000) | (val as u32);
     }
 
+    #[inline]
     pub fn get_cs(&self) -> u16 {
         self.cs
     }
+    #[inline]
     pub fn get_ds(&self) -> u16 {
         self.ds
     }
+    #[inline]
     pub fn get_es(&self) -> u16 {
         self.es
     }
+    #[inline]
     pub fn get_fs(&self) -> u16 {
         self.fs
     }
+    #[inline]
     pub fn get_gs(&self) -> u16 {
         self.gs
     }
+    #[inline]
     pub fn get_ss(&self) -> u16 {
         self.ss
     }
 
+    #[inline]
     pub fn set_cs(&mut self, val: u16) {
         self.cs = val;
     }
+    #[inline]
     pub fn set_ds(&mut self, val: u16) {
         self.ds = val;
     }
+    #[inline]
     pub fn set_es(&mut self, val: u16) {
         self.es = val;
     }
+    #[inline]
     pub fn set_fs(&mut self, val: u16) {
         self.fs = val;
     }
+    #[inline]
     pub fn set_gs(&mut self, val: u16) {
         self.gs = val;
     }
+    #[inline]
     pub fn set_ss(&mut self, val: u16) {
         self.ss = val;
     }
 
+    #[inline]
     pub fn get_al(&self) -> u8 {
         self.eax as u8
     }
+    #[inline]
     pub fn get_cl(&self) -> u8 {
         self.ecx as u8
     }
+    #[inline]
     pub fn get_dl(&self) -> u8 {
         self.edx as u8
     }
+    #[inline]
     pub fn get_bl(&self) -> u8 {
         self.ebx as u8
     }
 
+    #[inline]
     pub fn set_al(&mut self, val: u8) {
         self.eax = (self.eax & 0xFFFF_FF00) | (val as u32)
     }
+    #[inline]
     pub fn set_cl(&mut self, val: u8) {
         self.ecx = (self.ecx & 0xFFFF_FF00) | (val as u32)
     }
+    #[inline]
     pub fn set_dl(&mut self, val: u8) {
         self.edx = (self.edx & 0xFFFF_FF00) | (val as u32)
     }
+    #[inline]
     pub fn set_bl(&mut self, val: u8) {
         self.ebx = (self.ebx & 0xFFFF_FF00) | (val as u32)
     }
 
+    #[inline]
     pub fn get_ah(&self) -> u8 {
         (self.eax >> 8) as u8
     }
+    #[inline]
     pub fn get_ch(&self) -> u8 {
         (self.ecx >> 8) as u8
     }
+    #[inline]
     pub fn get_dh(&self) -> u8 {
         (self.edx >> 8) as u8
     }
+    #[inline]
     pub fn get_bh(&self) -> u8 {
         (self.ebx >> 8) as u8
     }
 
+    #[inline]
     pub fn set_ah(&mut self, val: u8) {
         self.eax = (self.eax & 0xFFFF_00FF) | ((val as u32) << 8)
     }
+    #[inline]
     pub fn set_ch(&mut self, val: u8) {
         self.ecx = (self.ecx & 0xFFFF_00FF) | ((val as u32) << 8)
     }
+    #[inline]
     pub fn set_dh(&mut self, val: u8) {
         self.edx = (self.edx & 0xFFFF_00FF) | ((val as u32) << 8)
     }
+    #[inline]
     pub fn set_bh(&mut self, val: u8) {
         self.ebx = (self.ebx & 0xFFFF_00FF) | ((val as u32) << 8)
     }
 
+    #[inline]
     pub fn get_edx_eax(&self) -> u64 {
         ((self.edx as u64) << 32) | self.eax as u64
     }
 
+    #[inline]
     pub fn set_edx_eax(&mut self, val: u64) {
         self.edx = (val >> 32) as u32;
         self.eax = val as u32;
     }
 
+    #[inline]
     pub fn get_dx_ax(&self) -> u32 {
         ((self.edx as u32) << 16) | self.eax as u32
     }
 
+    #[inline]
     pub fn set_dx_ax(&mut self, val: u32) {
         self.set_dx((val >> 16) as u16);
         self.set_ax(val as u16);
     }
 
+    #[inline]
     pub fn dump(&self) {
         println!(
             "eax={:08x} ecx={:08x} edx={:08x} ebx={:08x}\nesi={:08x} edi={:08x} esp={:08x} ebp={:08x}",
@@ -215,6 +265,7 @@ impl Regs {
         );
     }
 
+    #[inline]
     pub fn dump_segments(&self) {
         println!(
             "cs={:04x} ds={:04x} es={:04x} fs={:04x} gs={:04x} ss={:04x}",

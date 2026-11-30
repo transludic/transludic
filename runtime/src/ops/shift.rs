@@ -1,6 +1,7 @@
 use super::int::Int;
 use crate::{FlagSet, Flags};
 
+#[inline]
 pub fn shl<I: Int + num_traits::WrappingShl>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     let bits = I::bits() as u8;
     assert!(I::bits() < 64);
@@ -33,6 +34,7 @@ pub fn shl<I: Int + num_traits::WrappingShl>(x: I, y: u8, flags: &mut impl FlagS
     val
 }
 
+#[inline]
 pub fn shld(x: u32, y: u32, count: u8, flags: &mut impl FlagSet) -> u32 {
     let count = count % 32;
     if count == 0 {
@@ -51,6 +53,7 @@ pub fn shld(x: u32, y: u32, count: u8, flags: &mut impl FlagSet) -> u32 {
     result
 }
 
+#[inline]
 pub fn shrd(x: u32, y: u32, count: u8, flags: &mut impl FlagSet) -> u32 {
     let count = count % 32;
     if count == 0 {
@@ -68,6 +71,7 @@ pub fn shrd(x: u32, y: u32, count: u8, flags: &mut impl FlagSet) -> u32 {
     result
 }
 
+#[inline]
 pub fn shr<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     assert!(I::bits() < 64);
     let y = y % 32;
@@ -86,6 +90,7 @@ pub fn shr<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     val
 }
 
+#[inline]
 pub fn sar<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     assert!(I::bits() < 64);
     let y = y % 32;
@@ -105,6 +110,7 @@ pub fn sar<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     result
 }
 
+#[inline]
 pub fn rol<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     let y = y % 32;
     if y == 0 {
@@ -118,6 +124,7 @@ pub fn rol<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     result
 }
 
+#[inline]
 pub fn ror<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     let y = y % 32;
     if y == 0 {
@@ -133,6 +140,7 @@ pub fn ror<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     result
 }
 
+#[inline]
 pub fn rcl<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     assert!(I::bits() < 64);
     let y = y % 32;
@@ -156,6 +164,7 @@ pub fn rcl<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     result
 }
 
+#[inline]
 pub fn rcr<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     assert!(I::bits() < 64);
     let y = y % 32;

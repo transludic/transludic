@@ -1,21 +1,26 @@
 use crate::{Context, Flags};
 
+#[inline]
 pub fn stc(ctx: &mut Context) {
     ctx.cpu.flags.insert(Flags::CF);
 }
 
+#[inline]
 pub fn clc(ctx: &mut Context) {
     ctx.cpu.flags.remove(Flags::CF);
 }
 
+#[inline]
 pub fn std(ctx: &mut Context) {
     ctx.cpu.flags.insert(Flags::DF);
 }
 
+#[inline]
 pub fn cld(ctx: &mut Context) {
     ctx.cpu.flags.remove(Flags::DF);
 }
 
+#[inline]
 pub fn sahf(ctx: &mut Context) {
     // This constructs flags from the AH register, but only specific flags.
     let flags = Flags::from_bits(ctx.cpu.regs.get_ah() as u32).unwrap();

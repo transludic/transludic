@@ -25,8 +25,13 @@
 //!   (dead by ABI) except DF, so LLVM can delete flag computations nothing reads.
 //! - A block that branches to itself becomes an inner `loop`, so simple loops never go
 //!   through the `match`.
+//! - MMX registers become locals too in functions that use them.
+//! - x87: when a function's stack depth is statically consistent (it starts empty, as the
+//!   ABI requires at calls), st(i) becomes the local f{depth-1-i}. Values cross to the
+//!   dynamic stack in ctx only around builtin calls, float returns and `ret`. Functions
+//!   that don't analyze cleanly keep using ctx.cpu.fpu.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use iced_x86::{FlowControl, Mnemonic, OpKind};
 
@@ -217,8 +222,17 @@ fn needs_sync(text: &str) -> bool {
     false
 }
 
-/// Rewrite block-mode instruction text to operate on the function's local registers/flags.
-fn localize(text: &str) -> String {
+/// Rewrite block-mode instruction text to operate on the function's local registers/flags
+/// (and MMX registers, when the function keeps them in locals).
+fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
+    let mut text = if mmx { text.replace("ctx.cpu.mmx", "mmx") } else { text.to_string() };
+    if static_fpu {
+        // The last compare result lives in a local too (fcom -> fnstsw -> sahf -> jcc).
+        text = text
+            .replace("ctx.cpu.fpu.cmp", "fcmp")
+            .replace("ctx.cpu.fpu.status()", "FPU::status_for(fcmp)");
+    }
+    let text = text.as_str();
     let mut out = String::new();
     for line in text.lines() {
         let t = line.trim();
@@ -254,38 +268,251 @@ fn localize(text: &str) -> String {
         .replace("ctx.cpu.flags", "flags")
 }
 
+// ---------------------------------------------------------------------------------------
+// x87 stack depth analysis
+
+/// Static x87 plan for one function: the stack depth on entry to each block, and after each
+/// call instruction.
+pub struct FpuPlan {
+    depth_in: HashMap<u32, usize>,
+    after_call: HashMap<u32, usize>,
+    ret: Option<usize>,
+}
+
+fn mnemonic_name(m: Mnemonic) -> String {
+    format!("{m:?}")
+}
+
+/// x87 instructions that don't touch the register stack.
+fn is_fpu_control(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(m, Fnstsw | Fstsw | Fnstcw | Fstcw | Fldcw | Fnclex | Fclex | Wait | Fnstenv | Fldenv)
+}
+
+fn is_fpu(instr: &iced_x86::Instruction) -> bool {
+    let n = mnemonic_name(instr.mnemonic());
+    n.starts_with('F') && !is_fpu_control(instr.mnemonic())
+}
+
+/// Known x87 stack effect of a builtin (msvcrt helper) call.
+fn builtin_fpu_effect(hint: &str) -> Option<i32> {
+    let name = hint.rsplit("::").next().unwrap_or(hint);
+    let name = name.strip_suffix("_stdcall").unwrap_or(name);
+    Some(match name {
+        "_ftol" | "_ftol2" => -1,
+        "_CIpow" | "_CIfmod" | "_CIatan2" => -1,
+        n if n.starts_with("_CI") => 0,
+        "atof" | "floor" | "ceil" | "sqrt" | "pow" | "fabs" | "sin" | "cos" | "tan" | "atan"
+        | "atan2" | "exp" | "log" | "log10" | "fmod" | "acos" | "asin" | "strtod" | "_hypot"
+        | "ldexp" | "modf" | "frexp" => 1,
+        _ => return None,
+    })
+}
+
+/// Did a call whose effect is unknown leave a float in st(0)? Guess from the code that
+/// follows: if the first x87 instruction reads the stack instead of pushing, it did.
+fn returns_float(following: &[Instr]) -> usize {
+    for instr in following {
+        if is_fpu(&instr.iced) {
+            return if instr.iced.fpu_stack_increment_info().increment() < 0 { 0 } else { 1 };
+        }
+        if matches!(instr.iced.flow_control(), FlowControl::Call | FlowControl::IndirectCall)
+            && instr.hint.is_none()
+        {
+            return 0;
+        }
+    }
+    0
+}
+
+fn function_has_fpu(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
+    f.blocks
+        .iter()
+        .any(|b| instrs(&blocks[b]).unwrap().iter().any(|i| is_fpu(&i.iced)))
+}
+
+fn function_has_mmx(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
+    f.blocks.iter().any(|b| {
+        instrs(&blocks[b]).unwrap().iter().any(|i| {
+            (0..i.iced.op_count()).any(|n| {
+                i.iced.op_kind(n) == OpKind::Register && i.iced.op_register(n).is_mm()
+            })
+        })
+    })
+}
+
+/// Compute the static x87 plan for `f`, or None if its stack depth isn't consistent.
+fn analyze_fpu(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+) -> Option<FpuPlan> {
+    let mut plan = FpuPlan { depth_in: HashMap::new(), after_call: HashMap::new(), ret: None };
+    plan.depth_in.insert(f.entry, 0);
+    let mut work = VecDeque::from([f.entry]);
+    while let Some(b) = work.pop_front() {
+        let block = instrs(&blocks[&b]).unwrap();
+        let mut d = plan.depth_in[&b] as i32;
+        for (k, instr) in block.iter().enumerate() {
+            let m = instr.iced.mnemonic();
+            match instr.iced.flow_control() {
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    if let Some(hint) = &instr.hint {
+                        d += builtin_fpu_effect(hint)
+                            .unwrap_or_else(|| returns_float(&block[k + 1..]) as i32);
+                    } else {
+                        if d != 0 {
+                            return None; // the ABI empties the stack at calls
+                        }
+                        let next = instr.next_ip().to_addr();
+                        let following = blocks.get(&next).and_then(instrs).unwrap_or(&[]);
+                        d = match near_target(&instr.iced).and_then(|t| part.owner.get(&t)) {
+                            Some(o) => ret_depths.get(o).copied().unwrap_or(0) as i32,
+                            None => returns_float(following) as i32,
+                        };
+                    }
+                    plan.after_call.insert(instr.ip.to_addr(), d.max(0) as usize);
+                }
+                FlowControl::Return => {
+                    if m != Mnemonic::Ret || plan.ret.is_some_and(|r| r as i32 != d) {
+                        return None;
+                    }
+                    plan.ret = Some(d.max(0) as usize);
+                }
+                FlowControl::IndirectBranch if d != 0 => return None,
+                _ if is_fpu(&instr.iced) => {
+                    let info = instr.iced.fpu_stack_increment_info();
+                    if info.conditional() {
+                        return None;
+                    }
+                    d -= info.increment();
+                }
+                _ => {}
+            }
+            if !(0..=8).contains(&d) {
+                return None;
+            }
+        }
+        for s in edges(block).0 {
+            if !f.blocks.contains(&s) {
+                if d != 0 && part.owner.contains_key(&s) {
+                    return None; // tail call with values on the stack
+                }
+                continue;
+            }
+            match plan.depth_in.get(&s) {
+                Some(&e) if e as i32 != d => return None,
+                Some(_) => {}
+                None => {
+                    plan.depth_in.insert(s, d as usize);
+                    work.push_back(s);
+                }
+            }
+        }
+    }
+    Some(plan)
+}
+
+/// Return depth (0, or 1 for a float result) of every function whose x87 use analyzes
+/// cleanly, iterated to a fixed point since a function may return its callee's result.
+fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, usize> {
+    let mut ret_depths = HashMap::new();
+    for _ in 0..8 {
+        let mut changed = false;
+        for f in &part.funcs {
+            if let Some(r) = analyze_fpu(f, part, blocks, &ret_depths).and_then(|p| p.ret) {
+                if ret_depths.insert(f.entry, r) != Some(r) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    ret_depths
+}
+
+/// Per-function codegen settings.
+struct FnMode {
+    mmx: bool,
+    fpu: Option<FpuPlan>,
+}
+
 impl<'a> CodeGen<'a> {
     pub fn func_name(entry: u32) -> String {
         format!("f_{entry:x}")
     }
 
+    fn spill(&self, mode: &FnMode) -> String {
+        let mut s = "regs.spill(&mut ctx.cpu.regs);".to_string();
+        if mode.mmx {
+            s.push_str(" mmx.spill(&mut ctx.cpu.mmx);");
+        }
+        s
+    }
+
+    fn reload(&self, mode: &FnMode) -> String {
+        let mut s = "regs.reload(&ctx.cpu.regs);".to_string();
+        if mode.mmx {
+            s.push_str(" mmx.reload(&ctx.cpu.mmx);");
+        }
+        s
+    }
+
+    /// Move the statically mapped x87 stack (depth d) onto the dynamic stack in ctx.
+    fn fpu_to_ctx(d: usize) -> String {
+        (0..d).map(|k| format!("ctx.cpu.fpu.push(f{k});")).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Take d values off the dynamic stack in ctx into the statically mapped locals.
+    fn fpu_from_ctx(d: usize) -> String {
+        (0..d)
+            .rev()
+            .map(|k| format!("f{k} = ctx.cpu.fpu.get(0); ctx.cpu.fpu.pop();"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// Code for transferring control to block `t` from inside function `f`.
-    fn goto(&mut self, f: &Func, part: &Partition, t: u32) -> String {
+    fn goto(&mut self, f: &Func, part: &Partition, mode: &FnMode, t: u32) -> String {
         if f.blocks.contains(&t) {
             return format!("pc = {t:#x};");
         }
+        let spill = self.spill(mode);
         match part.owner.get(&t) {
             Some(&o) => format!(
-                "regs.spill(&mut ctx.cpu.regs); ctx.cpu.flags = flags.to_flags(); return {}(ctx, {t:#x});",
+                "{spill} ctx.cpu.flags = flags.to_flags(); return {}(ctx, {t:#x});",
                 Self::func_name(o)
             ),
             None => {
                 log::warn!("function-mode jump to unknown block {t:08x}");
-                format!("regs.spill(&mut ctx.cpu.regs); return ctx.dispatch({t:#x});")
+                format!("{spill} return ctx.dispatch({t:#x});")
             }
         }
     }
 
     /// Emit one non-terminator instruction (including builtin calls, which don't end blocks).
-    fn gen_func_instr(&mut self, instr: &Instr) {
+    fn gen_func_instr(&mut self, instr: &Instr, mode: &FnMode) {
         if instr.iced.mnemonic() == Mnemonic::Call {
             if let Some(func) = &instr.hint {
                 self.line(format!("// {} {}", instr.ip, instr.iced));
+                let depth = self.fpu_depth.get();
+                if let Some(d) = depth {
+                    self.line(Self::fpu_to_ctx(d));
+                }
+                let (spill, reload) = (self.spill(mode), self.reload(mode));
                 self.line(format!(
-                    "regs.spill(&mut ctx.cpu.regs); ctx.call_builtin({:#x}, {func}); regs.reload(&ctx.cpu.regs);",
+                    "{spill} ctx.call_builtin({:#x}, {func}); {reload}",
                     instr.next_ip().to_addr()
                 ));
                 self.line("if ctx.redirect != 0 { return std::mem::take(&mut ctx.redirect); }");
+                if depth.is_some() {
+                    let after = mode.fpu.as_ref().unwrap().after_call[&instr.ip.to_addr()];
+                    self.line(Self::fpu_from_ctx(after));
+                    self.fpu_depth.set(Some(after));
+                }
                 return;
             }
         }
@@ -294,7 +521,7 @@ impl<'a> CodeGen<'a> {
             self.line(format!("panic!({:?});", e.to_string()));
         }
         let text = self.buf.split_off(start);
-        self.buf.push_str(&localize(&text));
+        self.buf.push_str(&localize(&text, mode.mmx, mode.fpu.is_some()));
     }
 
     /// Code for an indirect operand (call/jmp target) as a u32 expression on local regs.
@@ -307,7 +534,14 @@ impl<'a> CodeGen<'a> {
         expr.replace("ctx.cpu.regs", "regs")
     }
 
-    fn gen_func_block(&mut self, f: &Func, part: &Partition, blocks: &HashMap<u32, Block>, addr: u32) {
+    fn gen_func_block(
+        &mut self,
+        f: &Func,
+        part: &Partition,
+        mode: &FnMode,
+        blocks: &HashMap<u32, Block>,
+        addr: u32,
+    ) {
         let instrs = instrs(&blocks[&addr]).unwrap();
         let last = instrs.last().unwrap();
         let next = last.next_ip().to_addr();
@@ -319,16 +553,18 @@ impl<'a> CodeGen<'a> {
         let self_loop = flow == FlowControl::ConditionalBranch
             && near_target(&last.iced) == Some(addr)
             && next != addr;
+        self.fpu_depth
+            .set(mode.fpu.as_ref().map(|p| p.depth_in.get(&addr).copied().unwrap_or(0)));
 
         self.line(format!("{addr:#x} => {{"));
         if self_loop {
             self.line("loop {");
         }
         for instr in body {
-            self.gen_func_instr(instr);
+            self.gen_func_instr(instr, mode);
         }
         if !is_terminator {
-            let g = self.goto(f, part, next);
+            let g = self.goto(f, part, mode, next);
             self.line(g);
             self.line("}");
             return;
@@ -346,6 +582,7 @@ impl<'a> CodeGen<'a> {
             )),
             _ => jcc_cond(m),
         };
+        let (spill, reload) = (self.spill(mode), self.reload(mode));
         match flow {
             FlowControl::ConditionalBranch => {
                 let cond = cond.unwrap_or_else(|| format!("todo!(\"{m:?}\")"));
@@ -354,16 +591,16 @@ impl<'a> CodeGen<'a> {
                     self.line(format!("if {cond} {{ continue; }}"));
                     self.line("break;");
                     self.line("}");
-                    let g = self.goto(f, part, next);
+                    let g = self.goto(f, part, mode, next);
                     self.line(g);
                 } else {
-                    let gt = self.goto(f, part, target);
-                    let gn = self.goto(f, part, next);
+                    let gt = self.goto(f, part, mode, target);
+                    let gn = self.goto(f, part, mode, next);
                     self.line(format!("if {cond} {{ {gt} }} else {{ {gn} }}"));
                 }
             }
             FlowControl::UnconditionalBranch => {
-                let g = self.goto(f, part, near_target(&last.iced).unwrap());
+                let g = self.goto(f, part, mode, near_target(&last.iced).unwrap());
                 self.line(g);
             }
             FlowControl::IndirectBranch => {
@@ -385,19 +622,26 @@ impl<'a> CodeGen<'a> {
                     }
                 };
                 self.line(format!(
-                    "push32(&mut regs, &mut ctx.memory, {next:#x}); regs.spill(&mut ctx.cpu.regs); {SPILL_DF}"
+                    "push32(&mut regs, &mut ctx.memory, {next:#x}); {spill} {SPILL_DF}"
                 ));
                 self.line(format!(
-                    "let ret = {call}; regs.reload(&ctx.cpu.regs); if ret != {next:#x} {{ return ret; }}"
+                    "let ret = {call}; {reload} if ret != {next:#x} {{ return ret; }}"
                 ));
-                let g = self.goto(f, part, next);
+                if let Some(plan) = &mode.fpu {
+                    let after = plan.after_call[&last.ip.to_addr()];
+                    self.line(Self::fpu_from_ctx(after));
+                }
+                let g = self.goto(f, part, mode, next);
                 self.line(g);
             }
             FlowControl::Return if m == Mnemonic::Ret => {
                 let n = if last.iced.op_count() == 1 { last.iced.immediate16() as u32 } else { 0 };
+                if let Some(d) = self.fpu_depth.get() {
+                    self.line(Self::fpu_to_ctx(d));
+                }
                 self.line(format!(
                     "let ret = pop32(&mut regs, &ctx.memory); regs.esp = regs.esp.wrapping_add({n}); \
-                     regs.spill(&mut ctx.cpu.regs); {SPILL_DF} return ret;"
+                     {spill} {SPILL_DF} return ret;"
                 ));
             }
             _ => {
@@ -410,18 +654,63 @@ impl<'a> CodeGen<'a> {
         self.line("}");
     }
 
-    pub fn gen_function(&mut self, f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) {
+    pub fn gen_function(
+        &mut self,
+        f: &Func,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+        ret_depths: &HashMap<u32, usize>,
+    ) -> bool {
+        let fpu = if function_has_fpu(f, blocks) {
+            analyze_fpu(f, part, blocks, ret_depths)
+        } else {
+            None
+        };
+        let mode = FnMode { mmx: function_has_mmx(f, blocks), fpu };
+        let static_fpu = mode.fpu.is_some();
+
         self.line(format!(
             "pub fn {}(ctx: &mut Context, entry: u32) -> u32 {{",
             Self::func_name(f.entry)
         ));
         self.line("let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = LFlags::from_flags(ctx.cpu.flags); let mut pc = entry;");
+        if mode.mmx {
+            self.line("let mut mmx = MMX::entry(&ctx.cpu.mmx);");
+        }
+        if let Some(plan) = &mode.fpu {
+            self.line("let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);");
+            self.line("let mut fcmp: Option<std::cmp::Ordering> = ctx.cpu.fpu.cmp;");
+            // Entering mid-function (a resumed return address) with values on the stack:
+            // take them from the dynamic stack.
+            let mut by_depth: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+            for (&b, &d) in &plan.depth_in {
+                if d > 0 {
+                    by_depth.entry(d).or_default().push(b);
+                }
+            }
+            if !by_depth.is_empty() {
+                self.line("match entry {");
+                for (d, mut addrs) in by_depth {
+                    addrs.sort();
+                    let pats = addrs.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" | ");
+                    self.line(format!("{pats} => {{ {} }}", Self::fpu_from_ctx(d)));
+                }
+                self.line("_ => {} }");
+            }
+        }
         self.line("loop { match pc {");
         for &b in &f.blocks {
-            self.gen_func_block(f, part, blocks, b);
+            self.gen_func_block(f, part, &mode, blocks, b);
         }
-        self.line("_ => { regs.spill(&mut ctx.cpu.regs); return ctx.dispatch(pc); }");
+        let spill = self.spill(&mode);
+        self.line(format!("_ => {{ {spill} return ctx.dispatch(pc); }}"));
         self.line("} }");
         self.line("}\n");
+        self.fpu_depth.set(None);
+        static_fpu
     }
+}
+
+pub fn ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, usize> {
+    fpu_ret_depths(part, blocks)
 }

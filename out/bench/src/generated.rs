@@ -1041,7 +1041,11 @@ pub fn x4013c4(ctx: &mut Context) -> Cont {
     // 0040142a fnstsw ax
     ctx.cpu.regs.set_ax(ctx.cpu.fpu.status());
     // 0040142c sahf
-    sahf(ctx);
+    let ah = ctx.cpu.regs.get_ah() as u32;
+    ctx.cpu.flags.set(Flags::SF, ah & 0x80 != 0);
+    ctx.cpu.flags.set(Flags::ZF, ah & 0x40 != 0);
+    ctx.cpu.flags.set(Flags::PF, ah & 0x04 != 0);
+    ctx.cpu.flags.set(Flags::CF, ah & 0x01 != 0);
     // 0040142d fldz
     ctx.cpu.fpu.push(0.0);
     // 0040142f ja near ptr 004013B0h

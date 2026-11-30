@@ -1,11 +1,13 @@
 use crate::{Context, Flags, segofs};
 
 impl Context {
+    #[inline]
     pub fn push32(&mut self, x: u32) {
         self.cpu.regs.esp -= 4;
         self.memory.write::<u32>(self.cpu.regs.esp, x);
     }
 
+    #[inline]
     pub fn push16(&mut self, x: u16) {
         self.cpu.regs.esp -= 2;
         self.memory
@@ -14,6 +16,7 @@ impl Context {
 
     /// cpuid, describing a plain Pentium: an FPU and nothing else (no TSC, no
     /// MMX), so programs take the paths this runtime implements.
+    #[inline]
     pub fn cpuid(&mut self) {
         let (eax, ebx, ecx, edx) = match self.cpu.regs.eax {
             // Highest leaf, and "GenuineIntel" in ebx:edx:ecx.
@@ -28,12 +31,14 @@ impl Context {
         self.cpu.regs.edx = edx;
     }
 
+    #[inline]
     pub fn pop32(&mut self) -> u32 {
         let x = self.memory.read::<u32>(self.cpu.regs.esp);
         self.cpu.regs.esp += 4;
         x
     }
 
+    #[inline]
     pub fn pop16(&mut self) -> u16 {
         let x = self
             .memory
@@ -42,6 +47,7 @@ impl Context {
         x
     }
 
+    #[inline]
     pub fn pushad(&mut self) {
         let esp = self.cpu.regs.esp;
         self.push32(self.cpu.regs.eax);
@@ -54,6 +60,7 @@ impl Context {
         self.push32(self.cpu.regs.edi);
     }
 
+    #[inline]
     pub fn popad(&mut self) {
         self.cpu.regs.edi = self.pop32();
         self.cpu.regs.esi = self.pop32();
@@ -65,6 +72,7 @@ impl Context {
         self.cpu.regs.eax = self.pop32();
     }
 
+    #[inline]
     pub fn enter(&mut self, bytes: u16, nesting: u8) {
         assert_eq!(nesting, 0);
         self.push32(self.cpu.regs.ebp);
@@ -72,63 +80,77 @@ impl Context {
         self.cpu.regs.esp -= bytes as u32;
     }
 
+    #[inline]
     pub fn leave(self: &mut Context) {
         self.cpu.regs.esp = self.cpu.regs.ebp;
         self.cpu.regs.ebp = self.pop32();
     }
 
+    #[inline]
     pub fn sete(self: &Context) -> u8 {
         self.cpu.flags.contains(Flags::ZF) as u8
     }
 
+    #[inline]
     pub fn setne(self: &Context) -> u8 {
         !self.cpu.flags.contains(Flags::ZF) as u8
     }
 
+    #[inline]
     pub fn setg(self: &Context) -> u8 {
         (!self.cpu.flags.contains(Flags::ZF)
             && self.cpu.flags.contains(Flags::SF) == self.cpu.flags.contains(Flags::OF))
             as u8
     }
 
+    #[inline]
     pub fn setge(self: &Context) -> u8 {
         (self.cpu.flags.contains(Flags::SF) == self.cpu.flags.contains(Flags::OF)) as u8
     }
 
+    #[inline]
     pub fn setl(self: &Context) -> u8 {
         (self.cpu.flags.contains(Flags::SF) != self.cpu.flags.contains(Flags::OF)) as u8
     }
 
+    #[inline]
     pub fn setle(self: &Context) -> u8 {
         (self.cpu.flags.contains(Flags::ZF)
             || self.cpu.flags.contains(Flags::SF) != self.cpu.flags.contains(Flags::OF))
             as u8
     }
 
+    #[inline]
     pub fn seta(self: &Context) -> u8 {
         (!self.cpu.flags.contains(Flags::CF) && !self.cpu.flags.contains(Flags::ZF)) as u8
     }
 
+    #[inline]
     pub fn setae(self: &Context) -> u8 {
         !self.cpu.flags.contains(Flags::CF) as u8
     }
 
+    #[inline]
     pub fn setb(self: &Context) -> u8 {
         self.cpu.flags.contains(Flags::CF) as u8
     }
 
+    #[inline]
     pub fn setbe(self: &Context) -> u8 {
         (self.cpu.flags.contains(Flags::CF) || self.cpu.flags.contains(Flags::ZF)) as u8
     }
 
+    #[inline]
     pub fn sti(&mut self) {
         // TODO: self.cpu.flags.insert(Flags::IF);
     }
 
+    #[inline]
     pub fn cli(&mut self) {
         // TODO: self.cpu.flags.remove(Flags::IF);
     }
 
+    #[inline]
     pub fn xlat(&mut self, segment: u16) {
         let offset = if self.cpu.real_mode {
             self.cpu.regs.get_bx() as u32

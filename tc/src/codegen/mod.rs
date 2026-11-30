@@ -228,6 +228,9 @@ pub struct CodeGen<'a> {
     trace: bool,
     /// Translate whole functions instead of single blocks (see func.rs).
     functions: bool,
+    /// Function mode: the statically known x87 stack depth at the instruction being
+    /// generated, when the current function's stack is mapped to locals.
+    fpu_depth: std::cell::Cell<Option<usize>>,
     /// Statically-known jump targets with no discovered block; each gets a
     /// panicking stub function so the output still compiles and runs.
     unknown: std::collections::BTreeSet<u32>,
@@ -243,6 +246,7 @@ impl<'a> CodeGen<'a> {
             blocks: &state.blocks,
             trace,
             functions,
+            fpu_depth: Default::default(),
             unknown: Default::default(),
             buf: Default::default(),
         }
@@ -469,12 +473,18 @@ regs.esp = {stack_pointer:#x};
             part.owner.len(),
             part.emitted_blocks
         );
+        let ret_depths = func::ret_depths(&part, blocks);
         let module_buf = std::mem::take(&mut self.buf);
         let mut boundaries = vec![0usize];
+        let mut static_fpu = 0;
         for f in &part.funcs {
-            self.gen_function(f, &part, blocks);
+            static_fpu += self.gen_function(f, &part, blocks, &ret_depths) as usize;
             boundaries.push(self.buf.len());
         }
+        log::info!(
+            "functions: x87 stack mapped statically in {static_fpu}; {} return a float",
+            ret_depths.values().filter(|&&d| d == 1).count()
+        );
         let text = std::mem::replace(&mut self.buf, module_buf);
         let parts = self.write_parts(outdir, text, &boundaries)?;
 

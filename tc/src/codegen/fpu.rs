@@ -35,12 +35,45 @@ impl<'a> CodeGen<'a> {
         format!("ctx.memory.write::<f{size}>({addr}, {expr});")
     }
 
+    // In function mode with a statically known stack depth d (see func.rs), st(i) is the
+    // local f{d-1-i}; otherwise these go through the dynamic FPU state in ctx.
+
     fn fpu_get_reg(&self, index: usize) -> String {
-        format!("ctx.cpu.fpu.get({index})")
+        match self.fpu_depth.get() {
+            Some(d) if index < d => format!("f{}", d - 1 - index),
+            Some(_) => "fpu_stack_underflow()".into(),
+            None => format!("ctx.cpu.fpu.get({index})"),
+        }
     }
 
     fn fpu_set_reg(&self, index: usize, expr: String) -> String {
-        format!("ctx.cpu.fpu.set({index}, {expr});")
+        match self.fpu_depth.get() {
+            Some(d) if index < d => format!("f{} = {expr};", d - 1 - index),
+            Some(_) => format!("let _ = {expr}; fpu_stack_underflow();"),
+            None => format!("ctx.cpu.fpu.set({index}, {expr});"),
+        }
+    }
+
+    pub fn fpu_push(&self, expr: String) -> String {
+        match self.fpu_depth.get() {
+            Some(d) if d < 8 => {
+                self.fpu_depth.set(Some(d + 1));
+                format!("f{d} = {expr};")
+            }
+            Some(_) => format!("let _ = {expr}; fpu_stack_overflow();"),
+            None => format!("ctx.cpu.fpu.push({expr});"),
+        }
+    }
+
+    pub fn fpu_pop(&self) -> String {
+        match self.fpu_depth.get() {
+            Some(d) if d > 0 => {
+                self.fpu_depth.set(Some(d - 1));
+                String::new()
+            }
+            Some(_) => "fpu_stack_underflow();".into(),
+            None => "ctx.cpu.fpu.pop();".into(),
+        }
     }
 
     fn fpu_get_op(&self, instr: &iced_x86::Instruction, n: u32) -> String {
@@ -74,22 +107,30 @@ impl<'a> CodeGen<'a> {
         match instr.mnemonic() {
             Fld => {
                 let expr = self.fpu_get_op(instr, 0);
-                self.line(format!("ctx.cpu.fpu.push({expr});"));
+                let push = self.fpu_push(expr);
+                self.line(push);
             }
             Fild => {
-                self.line(format!(
-                    "ctx.cpu.fpu.push({} as i{size} as f64);",
+                let push = self.fpu_push(format!(
+                    "{} as i{size} as f64",
                     self.get_op(instr, 0),
                     size = op_size(instr, 0)
                 ));
+                self.line(push);
             }
-            Fldz => self.line("ctx.cpu.fpu.push(0.0);"),
-            Fld1 => self.line("ctx.cpu.fpu.push(1.0);"),
+            Fldz => {
+                let push = self.fpu_push("0.0".into());
+                self.line(push);
+            }
+            Fld1 => {
+                let push = self.fpu_push("1.0".into());
+                self.line(push);
+            }
 
             Fst | Fstp => {
                 self.line(self.fpu_set_op(instr, 0, self.fpu_get_reg(0)));
                 if instr.mnemonic() == Fstp {
-                    self.line("ctx.cpu.fpu.pop();");
+                    { let pop = self.fpu_pop(); self.line(pop); }
                 }
             }
 
@@ -104,7 +145,7 @@ impl<'a> CodeGen<'a> {
                     ),
                 ));
                 if instr.mnemonic() == Fistp {
-                    self.line("ctx.cpu.fpu.pop();");
+                    { let pop = self.fpu_pop(); self.line(pop); }
                 }
             }
 
@@ -145,7 +186,7 @@ impl<'a> CodeGen<'a> {
                     instr.mnemonic(),
                     Faddp | Fsubp | Fsubrp | Fmulp | Fdivp | Fdivrp
                 ) {
-                    self.line("ctx.cpu.fpu.pop();");
+                    { let pop = self.fpu_pop(); self.line(pop); }
                 }
             }
 
@@ -200,7 +241,7 @@ impl<'a> CodeGen<'a> {
                     arg0, arg1
                 ));
                 if matches!(instr.mnemonic(), Fcomp | Fucomp) {
-                    self.line("ctx.cpu.fpu.pop();");
+                    { let pop = self.fpu_pop(); self.line(pop); }
                 }
             }
 
@@ -210,8 +251,8 @@ impl<'a> CodeGen<'a> {
                     self.fpu_get_reg(0),
                     self.fpu_get_reg(1)
                 ));
-                self.line("ctx.cpu.fpu.pop();");
-                self.line("ctx.cpu.fpu.pop();");
+                { let pop = self.fpu_pop(); self.line(pop); }
+                { let pop = self.fpu_pop(); self.line(pop); }
             }
 
             Fnstsw => {
@@ -227,6 +268,9 @@ impl<'a> CodeGen<'a> {
                 // leaving values on it.
                 self.line("ctx.cpu.fpu.control = 0x037f;");
                 self.line("ctx.cpu.fpu.st_top = 8;");
+                if self.fpu_depth.get().is_some() {
+                    self.fpu_depth.set(Some(0));
+                }
             }
 
             Fnstcw => {
@@ -240,9 +284,9 @@ impl<'a> CodeGen<'a> {
             }
 
             Fpatan => {
-                self.line("let t = ctx.cpu.fpu.get(0);");
-                self.line("ctx.cpu.fpu.pop();");
-                self.line("ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0).atan2(t));");
+                self.line(format!("let t = {};", self.fpu_get_reg(0)));
+                { let pop = self.fpu_pop(); self.line(pop); }
+                self.line(self.fpu_set_reg(0, format!("{}.atan2(t)", self.fpu_get_reg(0))));
             }
             _ => return false,
         }

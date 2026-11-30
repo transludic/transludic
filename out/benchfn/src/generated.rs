@@ -80,6 +80,42 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
     let mut flags = LFlags::from_flags(ctx.cpu.flags);
     let mut pc = entry;
+    let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) =
+        (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+    let mut fcmp: Option<std::cmp::Ordering> = ctx.cpu.fpu.cmp;
+    match entry {
+        0x401290 | 0x4012a0 | 0x4012d8 | 0x4012e1 => {
+            f0 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+        }
+        0x4013c4 | 0x401440 => {
+            f4 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+            f3 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+            f2 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+            f1 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+            f0 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+        }
+        0x4013b0 | 0x401435 => {
+            f5 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+            f4 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+            f3 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+            f2 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+            f1 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+            f0 = ctx.cpu.fpu.get(0);
+            ctx.cpu.fpu.pop();
+        }
+        _ => {}
+    }
     loop {
         match pc {
             0x401000 => {
@@ -145,12 +181,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401026 call dword ptr ds:[402130h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40102c, kernel32::CreateFileA_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 0040102c xor esi,esi
                 regs.esi = xor(regs.esi, regs.esi, &mut flags);
                 // 0040102e cmp eax,0FFFFFFFFh
@@ -178,12 +216,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401042 call dword ptr ds:[402138h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401048, kernel32::GetStdHandle_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 00401048 cmp eax,0FFFFFFFFh
                 sub(regs.eax, 0xffffffffu32, &mut flags);
                 // 0040104b mov ecx,0
@@ -345,12 +385,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 004010dd call dword ptr ds:[402144h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x4010e3, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 004010e3 mov ecx,ds:[40303Ch]
                 regs.ecx = ctx.memory.read::<u32>(0x40303cu32);
                 pc = 0x4010e9;
@@ -394,12 +436,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 004010fc call dword ptr ds:[402144h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401102, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x401102;
             }
             0x401102 => {
@@ -412,6 +456,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 if ret != 0x401107 {
                     return ret;
                 }
+
                 pc = 0x401107;
             }
             0x401107 => {
@@ -462,12 +507,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401129 call dword ptr ds:[40214Ch]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40112f, user32::wsprintfA_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 0040112f add esp,0Ch
                 regs.esp = add(regs.esp, 0xcu32, &mut flags);
                 // 00401132 mov esi,0FFFFFFFFh
@@ -543,12 +590,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 0040115d call dword ptr ds:[402144h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401163, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x401163;
             }
             0x401163 => {
@@ -592,12 +641,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401176 call dword ptr ds:[402144h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40117c, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x40117c;
             }
             0x40117c => {
@@ -619,12 +670,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 0040118e call dword ptr ds:[402140h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401194, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x401194;
             }
             0x401194 => {
@@ -634,24 +687,23 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401195 call dword ptr ds:[40213Ch]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40119b, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 0040119b mov esi,[esp+48h]
                 regs.esi = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x48u32));
                 // 0040119f mov edi,[esp+4Ch]
                 regs.edi = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x4cu32));
                 // 004011a3 fild qword ptr ds:[414868h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(0x414868u32) as i64 as f64);
+                f0 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
                 // 004011a9 fstp qword ptr [esp+4]
-                ctx.memory
-                    .write::<f64>(regs.esp.wrapping_add(0x4u32), ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+
                 // 004011ad mov ebx,9C40h
                 regs.ebx = 0x9c40u32;
                 // 004011b2 nop
@@ -680,6 +732,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 if ret != 0x4011c5 {
                     return ret;
                 }
+
                 pc = 0x4011c5;
             }
             0x4011c5 => {
@@ -700,20 +753,15 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x44u32), regs.edi);
                 // 004011d0 fild qword ptr [esp+40h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(regs.esp.wrapping_add(0x40u32)) as i64 as f64);
+                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x40u32)) as i64 as f64;
                 // 004011d4 fld qword ptr [esp+4]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32)));
+                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 004011d8 fdivp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) / ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 / f1;
+
                 // 004011da fstp qword ptr [esp+4]
-                ctx.memory
-                    .write::<f64>(regs.esp.wrapping_add(0x4u32), ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+
                 // 004011de mov esi,ds:[403084h]
                 regs.esi = ctx.memory.read::<u32>(0x403084u32);
                 // 004011e4 mov eax,ds:[414868h]
@@ -734,12 +782,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 004011f6 call dword ptr ds:[402140h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x4011fc, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x4011fc;
             }
             0x4011fc => {
@@ -751,38 +801,34 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401201 call dword ptr ds:[40213Ch]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401207, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 00401207 fild qword ptr [esp+48h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64);
+                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
                 // 0040120b fild qword ptr ds:[414868h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(0x414868u32) as i64 as f64);
+                f1 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
                 // 00401211 fdivp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) / ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 / f1;
+
                 // 00401213 fld qword ptr [esp+4]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32)));
+                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 00401217 fsubp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) - ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 - f1;
+
                 // 00401219 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
                 // 0040121c mov [esp+0Ch],esi
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
                 // 00401220 fstp qword ptr [esp]
-                ctx.memory.write::<f64>(regs.esp, ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                ctx.memory.write::<f64>(regs.esp, f0);
+
                 // 00401223 mov dword ptr [esp+8],0
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
@@ -799,6 +845,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 if ret != 0x40123a {
                     return ret;
                 }
+
                 pc = 0x40123a;
             }
             0x40123a => {
@@ -822,12 +869,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 0040124f call dword ptr ds:[402140h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401255, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x401255;
             }
             0x401255 => {
@@ -837,12 +886,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401256 call dword ptr ds:[40213Ch]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40125c, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 0040125c mov eax,[esp+48h]
                 regs.eax = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x48u32));
                 // 00401260 mov [esp+10h],eax
@@ -870,9 +921,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x38u32), regs.ecx);
                 // 00401287 fild qword ptr [esp+38h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(regs.esp.wrapping_add(0x38u32)) as i64 as f64);
+                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x38u32)) as i64 as f64;
                 // 0040128b xor ecx,ecx
                 regs.ecx = xor(regs.ecx, regs.ecx, &mut flags);
                 // 0040128d nop
@@ -958,16 +1007,13 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x34u32), regs.eax);
                 // 004012f1 fild qword ptr [esp+30h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(regs.esp.wrapping_add(0x30u32)) as i64 as f64);
+                f1 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x30u32)) as i64 as f64;
                 // 004012f5 fdivrp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(0) / ctx.cpu.fpu.get(1));
-                ctx.cpu.fpu.pop();
+                f0 = f1 / f0;
+
                 // 004012f7 fstp qword ptr [esp+10h]
-                ctx.memory
-                    .write::<f64>(regs.esp.wrapping_add(0x10u32), ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x10u32), f0);
+
                 // 004012fb mov esi,ds:[4030C4h]
                 regs.esi = ctx.memory.read::<u32>(0x4030c4u32);
                 // 00401301 mov eax,[esp+0Ch]
@@ -992,12 +1038,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401310 call dword ptr ds:[402140h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401316, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x401316;
             }
             0x401316 => {
@@ -1009,38 +1057,34 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 0040131b call dword ptr ds:[40213Ch]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401321, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 00401321 fild qword ptr [esp+48h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64);
+                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
                 // 00401325 fild qword ptr ds:[414868h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(0x414868u32) as i64 as f64);
+                f1 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
                 // 0040132b fdivp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) / ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 / f1;
+
                 // 0040132d fld qword ptr [esp+10h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<f64>(regs.esp.wrapping_add(0x10u32)));
+                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x10u32));
                 // 00401331 fsubp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) - ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 - f1;
+
                 // 00401333 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
                 // 00401336 mov [esp+0Ch],esi
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
                 // 0040133a fstp qword ptr [esp]
-                ctx.memory.write::<f64>(regs.esp, ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                ctx.memory.write::<f64>(regs.esp, f0);
+
                 // 0040133d mov dword ptr [esp+8],0
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
@@ -1057,6 +1101,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 if ret != 0x401354 {
                     return ret;
                 }
+
                 pc = 0x401354;
             }
             0x401354 => {
@@ -1080,12 +1125,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401369 call dword ptr ds:[402140h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40136f, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x40136f;
             }
             0x40136f => {
@@ -1095,45 +1142,44 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401370 call dword ptr ds:[40213Ch]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401376, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 00401376 mov ecx,[esp+48h]
                 regs.ecx = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x48u32));
                 // 0040137a mov edx,[esp+4Ch]
                 regs.edx = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x4cu32));
                 // 0040137e fild qword ptr ds:[414868h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(0x414868u32) as i64 as f64);
+                f0 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
                 // 00401384 fstp qword ptr [esp+4]
-                ctx.memory
-                    .write::<f64>(regs.esp.wrapping_add(0x4u32), ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+
                 // 00401388 fld dword ptr ds:[402000h]
-                ctx.cpu.fpu.push(ctx.memory.read::<f32>(0x402000u32) as f64);
+                f0 = ctx.memory.read::<f32>(0x402000u32) as f64;
                 // 0040138e fldz
-                ctx.cpu.fpu.push(0.0);
+                f1 = 0.0;
                 // 00401390 xor esi,esi
                 regs.esi = xor(regs.esi, regs.esi, &mut flags);
                 // 00401392 fld dword ptr ds:[402004h]
-                ctx.cpu.fpu.push(ctx.memory.read::<f32>(0x402004u32) as f64);
+                f2 = ctx.memory.read::<f32>(0x402004u32) as f64;
                 // 00401398 fld1
-                ctx.cpu.fpu.push(1.0);
+                f3 = 1.0;
                 // 0040139a mov ebx,0FECED300h
                 regs.ebx = 0xfeced300u32;
                 // 0040139f fld dword ptr ds:[402030h]
-                ctx.cpu.fpu.push(ctx.memory.read::<f32>(0x402030u32) as f64);
+                f4 = ctx.memory.read::<f32>(0x402030u32) as f64;
                 // 004013a5 jmp short 004013C4h
                 pc = 0x4013c4;
             }
             0x4013b0 => {
                 // 004013b0 fstp st(1)
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f4 = f5;
+
                 // 004013b2 movzx eax,byte ptr [esp+48h]
                 regs.eax = ctx.memory.read::<u8>(regs.esp.wrapping_add(0x48u32)) as _;
                 // 004013b7 add esi,eax
@@ -1141,21 +1187,21 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 // 004013b9 inc ebx
                 regs.ebx = inc(regs.ebx, &mut flags);
                 // 004013ba fxch st(3)
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(3));
-                ctx.cpu.fpu.set(3, t);
+                let t = f4;
+                f4 = f1;
+                f1 = t;
                 // 004013bc fxch st(4)
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(4));
-                ctx.cpu.fpu.set(4, t);
+                let t = f4;
+                f4 = f0;
+                f0 = t;
                 // 004013be fxch st(2)
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(2));
-                ctx.cpu.fpu.set(2, t);
+                let t = f4;
+                f4 = f2;
+                f2 = t;
                 // 004013c0 fxch
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(1));
-                ctx.cpu.fpu.set(1, t);
+                let t = f4;
+                f4 = f3;
+                f3 = t;
                 // 004013c2 je short 00401440h
                 if flags.contains(Flags::ZF) {
                     pc = 0x401440;
@@ -1165,127 +1211,97 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x4013c4 => {
                 // 004013c4 fld st(2)
-                ctx.cpu.fpu.push(ctx.cpu.fpu.get(2));
+                f5 = f2;
                 // 004013c6 fmul dword ptr ds:[402008h]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) * ctx.memory.read::<f32>(0x402008u32) as f64,
-                );
+                f5 = f5 * ctx.memory.read::<f32>(0x402008u32) as f64;
                 // 004013cc fld st(2)
-                ctx.cpu.fpu.push(ctx.cpu.fpu.get(2));
+                f6 = f3;
                 // 004013ce fmul dword ptr ds:[40200Ch]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) * ctx.memory.read::<f32>(0x40200cu32) as f64,
-                );
+                f6 = f6 * ctx.memory.read::<f32>(0x40200cu32) as f64;
                 // 004013d4 faddp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) + ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f5 = f5 + f6;
+
                 // 004013d6 fld st(5)
-                ctx.cpu.fpu.push(ctx.cpu.fpu.get(5));
+                f6 = f0;
                 // 004013d8 fmul dword ptr ds:[402010h]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) * ctx.memory.read::<f32>(0x402010u32) as f64,
-                );
+                f6 = f6 * ctx.memory.read::<f32>(0x402010u32) as f64;
                 // 004013de fxch st(4)
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(4));
-                ctx.cpu.fpu.set(4, t);
+                let t = f6;
+                f6 = f2;
+                f2 = t;
                 // 004013e0 fmul dword ptr ds:[402014h]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) * ctx.memory.read::<f32>(0x402014u32) as f64,
-                );
+                f6 = f6 * ctx.memory.read::<f32>(0x402014u32) as f64;
                 // 004013e6 faddp st(4),st
-                ctx.cpu.fpu.set(4, ctx.cpu.fpu.get(4) + ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f2 = f2 + f6;
+
                 // 004013e8 fxch st(2)
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(2));
-                ctx.cpu.fpu.set(2, t);
+                let t = f5;
+                f5 = f3;
+                f3 = t;
                 // 004013ea fmul dword ptr ds:[402018h]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) * ctx.memory.read::<f32>(0x402018u32) as f64,
-                );
+                f5 = f5 * ctx.memory.read::<f32>(0x402018u32) as f64;
                 // 004013f0 fxch st(5)
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(5));
-                ctx.cpu.fpu.set(5, t);
+                let t = f5;
+                f5 = f0;
+                f0 = t;
                 // 004013f2 fmul dword ptr ds:[40201Ch]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) * ctx.memory.read::<f32>(0x40201cu32) as f64,
-                );
+                f5 = f5 * ctx.memory.read::<f32>(0x40201cu32) as f64;
                 // 004013f8 faddp st(5),st
-                ctx.cpu.fpu.set(5, ctx.cpu.fpu.get(5) + ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 + f5;
+
                 // 004013fa fxch
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(1));
-                ctx.cpu.fpu.set(1, t);
+                let t = f4;
+                f4 = f3;
+                f3 = t;
                 // 004013fc fadd dword ptr ds:[402020h]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) + ctx.memory.read::<f32>(0x402020u32) as f64,
-                );
+                f4 = f4 + ctx.memory.read::<f32>(0x402020u32) as f64;
                 // 00401402 fxch st(2)
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(2));
-                ctx.cpu.fpu.set(2, t);
+                let t = f4;
+                f4 = f2;
+                f2 = t;
                 // 00401404 fadd dword ptr ds:[402024h]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) + ctx.memory.read::<f32>(0x402024u32) as f64,
-                );
+                f4 = f4 + ctx.memory.read::<f32>(0x402024u32) as f64;
                 // 0040140a fxch st(4)
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(4));
-                ctx.cpu.fpu.set(4, t);
+                let t = f4;
+                f4 = f0;
+                f0 = t;
                 // 0040140c fadd dword ptr ds:[402028h]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) + ctx.memory.read::<f32>(0x402028u32) as f64,
-                );
+                f4 = f4 + ctx.memory.read::<f32>(0x402028u32) as f64;
                 // 00401412 fld st(2)
-                ctx.cpu.fpu.push(ctx.cpu.fpu.get(2));
+                f5 = f2;
                 // 00401414 fmul st,st(5)
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) * ctx.cpu.fpu.get(5));
+                f5 = f5 * f0;
                 // 00401416 fadd st,st(1)
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) + ctx.cpu.fpu.get(1));
+                f5 = f5 + f4;
                 // 00401418 faddp st(4),st
-                ctx.cpu.fpu.set(4, ctx.cpu.fpu.get(4) + ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f1 = f1 + f5;
+
                 // 0040141a fld st(3)
-                ctx.cpu.fpu.push(ctx.cpu.fpu.get(3));
+                f5 = f1;
                 // 0040141c fmul dword ptr ds:[40202Ch]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) * ctx.memory.read::<f32>(0x40202cu32) as f64,
-                );
+                f5 = f5 * ctx.memory.read::<f32>(0x40202cu32) as f64;
                 // 00401422 fistp dword ptr [esp+48h]
                 ctx.memory.write::<u32>(
                     regs.esp.wrapping_add(0x48u32),
-                    ctx.cpu.fpu.round(ctx.cpu.fpu.get(0)) as i32 as u32,
+                    ctx.cpu.fpu.round(f5) as i32 as u32,
                 );
-                ctx.cpu.fpu.pop();
+
                 // 00401426 fxch st(3)
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(3));
-                ctx.cpu.fpu.set(3, t);
+                let t = f4;
+                f4 = f1;
+                f1 = t;
                 // 00401428 fucom
-                ctx.cpu.fpu.cmp = ctx.cpu.fpu.get(0).partial_cmp(&(ctx.cpu.fpu.get(1)));
+                fcmp = f4.partial_cmp(&(f3));
                 // 0040142a fnstsw ax
-                regs.set_ax(ctx.cpu.fpu.status());
-                regs.spill(&mut ctx.cpu.regs);
-                ctx.cpu.flags = flags.to_flags();
+                regs.set_ax(FPU::status_for(fcmp));
                 // 0040142c sahf
-                sahf(ctx);
-                regs.reload(&ctx.cpu.regs);
-                flags = LFlags::from_flags(ctx.cpu.flags);
+                let ah = regs.get_ah() as u32;
+                flags.set(Flags::SF, ah & 0x80 != 0);
+                flags.set(Flags::ZF, ah & 0x40 != 0);
+                flags.set(Flags::PF, ah & 0x04 != 0);
+                flags.set(Flags::CF, ah & 0x01 != 0);
                 // 0040142d fldz
-                ctx.cpu.fpu.push(0.0);
+                f5 = 0.0;
                 // 0040142f ja near ptr 004013B0h
                 if !flags.contains(Flags::CF) && !flags.contains(Flags::ZF) {
                     pc = 0x4013b0;
@@ -1295,33 +1311,33 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x401435 => {
                 // 00401435 fstp st(0)
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f5 = f5;
+
                 // 00401437 fldz
-                ctx.cpu.fpu.push(0.0);
+                f5 = 0.0;
                 // 00401439 fxch
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(1));
-                ctx.cpu.fpu.set(1, t);
+                let t = f5;
+                f5 = f4;
+                f4 = t;
                 // 0040143b jmp near ptr 004013B0h
                 pc = 0x4013b0;
             }
             0x401440 => {
                 // 00401440 fstp st(3)
-                ctx.cpu.fpu.set(3, ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f1 = f4;
+
                 // 00401442 fstp st(3)
-                ctx.cpu.fpu.set(3, ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f3;
+
                 // 00401444 fstp st(1)
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f1 = f2;
+
                 // 00401446 fstp st(1)
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f1;
+
                 // 00401448 fstp st(0)
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0;
+
                 // 0040144a mov [esp+28h],ecx
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x28u32), regs.ecx);
@@ -1329,20 +1345,15 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x2cu32), regs.edx);
                 // 00401452 fild qword ptr [esp+28h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(regs.esp.wrapping_add(0x28u32)) as i64 as f64);
+                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x28u32)) as i64 as f64;
                 // 00401456 fld qword ptr [esp+4]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32)));
+                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 0040145a fdivp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) / ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 / f1;
+
                 // 0040145c fstp qword ptr [esp+4]
-                ctx.memory
-                    .write::<f64>(regs.esp.wrapping_add(0x4u32), ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+
                 // 00401460 mov eax,ds:[414868h]
                 regs.eax = ctx.memory.read::<u32>(0x414868u32);
                 // 00401465 or eax,ds:[41486Ch]
@@ -1361,12 +1372,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401472 call dword ptr ds:[402140h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401478, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x401478;
             }
             0x401478 => {
@@ -1376,38 +1389,34 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401479 call dword ptr ds:[40213Ch]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40147f, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 0040147f fild qword ptr [esp+48h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64);
+                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
                 // 00401483 fild qword ptr ds:[414868h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(0x414868u32) as i64 as f64);
+                f1 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
                 // 00401489 fdivp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) / ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 / f1;
+
                 // 0040148b fld qword ptr [esp+4]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32)));
+                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 0040148f fsubp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) - ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 - f1;
+
                 // 00401491 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
                 // 00401494 mov [esp+0Ch],esi
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
                 // 00401498 fstp qword ptr [esp]
-                ctx.memory.write::<f64>(regs.esp, ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                ctx.memory.write::<f64>(regs.esp, f0);
+
                 // 0040149b mov dword ptr [esp+8],0
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
@@ -1424,6 +1433,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 if ret != 0x4014b2 {
                     return ret;
                 }
+
                 pc = 0x4014b2;
             }
             0x4014b2 => {
@@ -1447,12 +1457,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 004014c7 call dword ptr ds:[402140h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x4014cd, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x4014cd;
             }
             0x4014cd => {
@@ -1462,12 +1474,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 004014ce call dword ptr ds:[40213Ch]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x4014d4, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 004014d4 mov eax,[esp+48h]
                 regs.eax = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x48u32));
                 // 004014d8 mov [esp+0Ch],eax
@@ -1479,13 +1493,10 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x10u32), regs.eax);
                 // 004014e4 fild qword ptr ds:[414868h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(0x414868u32) as i64 as f64);
+                f0 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
                 // 004014ea fstp qword ptr [esp+4]
-                ctx.memory
-                    .write::<f64>(regs.esp.wrapping_add(0x4u32), ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+
                 // 004014ee xor ebx,ebx
                 regs.ebx = xor(regs.ebx, regs.ebx, &mut flags);
                 // 004014f0 mov edi,0AAAAAAABh
@@ -1544,6 +1555,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 if ret != 0x401525 {
                     return ret;
                 }
+
                 pc = 0x401525;
             }
             0x401525 => {
@@ -1572,20 +1584,15 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x24u32), regs.eax);
                 // 00401540 fild qword ptr [esp+20h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64);
+                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
                 // 00401544 fld qword ptr [esp+4]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32)));
+                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 00401548 fdivp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) / ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 / f1;
+
                 // 0040154a fstp qword ptr [esp+4]
-                ctx.memory
-                    .write::<f64>(regs.esp.wrapping_add(0x4u32), ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                ctx.memory.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+
                 // 0040154e mov eax,ds:[414868h]
                 regs.eax = ctx.memory.read::<u32>(0x414868u32);
                 // 00401553 or eax,ds:[41486Ch]
@@ -1604,12 +1611,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401560 call dword ptr ds:[402140h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401566, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x401566;
             }
             0x401566 => {
@@ -1621,38 +1630,34 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 0040156b call dword ptr ds:[40213Ch]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401571, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 00401571 fild qword ptr [esp+48h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64);
+                f0 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
                 // 00401575 fild qword ptr ds:[414868h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(0x414868u32) as i64 as f64);
+                f1 = ctx.memory.read::<u64>(0x414868u32) as i64 as f64;
                 // 0040157b fdivp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) / ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 / f1;
+
                 // 0040157d fld qword ptr [esp+4]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32)));
+                f1 = ctx.memory.read::<f64>(regs.esp.wrapping_add(0x4u32));
                 // 00401581 fsubp
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) - ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                f0 = f0 - f1;
+
                 // 00401583 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
                 // 00401586 mov [esp+0Ch],ebx
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0xcu32), regs.ebx);
                 // 0040158a fstp qword ptr [esp]
-                ctx.memory.write::<f64>(regs.esp, ctx.cpu.fpu.get(0));
-                ctx.cpu.fpu.pop();
+                ctx.memory.write::<f64>(regs.esp, f0);
+
                 // 0040158d mov dword ptr [esp+8],0
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
@@ -1669,6 +1674,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 if ret != 0x4015a4 {
                     return ret;
                 }
+
                 pc = 0x4015a4;
             }
             0x4015a4 => {
@@ -1712,12 +1718,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 004015bb call dword ptr ds:[402144h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x4015c1, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x4015c1;
             }
             0x4015c1 => {
@@ -1759,12 +1767,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 004015d5 call dword ptr ds:[402144h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x4015db, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x4015db;
             }
             0x4015db => {
@@ -1786,12 +1796,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 004015e5 call dword ptr ds:[40212Ch]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x4015eb, kernel32::CloseHandle_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x4015eb;
             }
             0x4015eb => {
@@ -1801,12 +1813,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 004015ed call dword ptr ds:[402134h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x4015f3, kernel32::ExitProcess_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 004015f3 lea esp,[ebp-0Ch]
                 regs.esp = regs.ebp.wrapping_add(0xfffffff4u32);
                 // 004015f6 pop esi
@@ -1826,6 +1840,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 let x = popped;
                 regs.ebp = x;
                 // 004015fa ret
+
                 let ret = pop32(&mut regs, &ctx.memory);
                 regs.esp = regs.esp.wrapping_add(0);
                 regs.spill(&mut ctx.cpu.regs);
@@ -1844,6 +1859,7 @@ pub fn f_401600(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
     let mut flags = LFlags::from_flags(ctx.cpu.flags);
     let mut pc = entry;
+    let mut mmx = MMX::entry(&ctx.cpu.mmx);
     loop {
         match pc {
             0x401600 => {
@@ -1854,32 +1870,31 @@ pub fn f_401600(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040160a mov edx,280h
                 regs.edx = 0x280u32;
                 // 0040160f pxor mm0,mm0
-                ctx.cpu.mmx.mm0 = ctx.cpu.mmx.mm0 ^ ctx.cpu.mmx.mm0;
+                mmx.mm0 = mmx.mm0 ^ mmx.mm0;
                 pc = 0x401612;
             }
             0x401612 => {
                 loop {
                     // 00401612 movd mm1,dword ptr [ecx]
-                    ctx.cpu.mmx.mm1 = ctx.memory.read::<u32>(regs.ecx) as u64;
+                    mmx.mm1 = ctx.memory.read::<u32>(regs.ecx) as u64;
                     // 00401615 punpcklbw mm1,mm0
-                    ctx.cpu.mmx.mm1 = punpcklbw(ctx.cpu.mmx.mm1 as u32, ctx.cpu.mmx.mm0 as u32);
+                    mmx.mm1 = punpcklbw(mmx.mm1 as u32, mmx.mm0 as u32);
                     // 00401618 pxor mm2,mm2
-                    ctx.cpu.mmx.mm2 = ctx.cpu.mmx.mm2 ^ ctx.cpu.mmx.mm2;
+                    mmx.mm2 = mmx.mm2 ^ mmx.mm2;
                     // 0040161b punpcklbw mm2,[eax]
-                    ctx.cpu.mmx.mm2 =
-                        punpcklbw(ctx.cpu.mmx.mm2 as u32, ctx.memory.read::<u32>(regs.eax));
+                    mmx.mm2 = punpcklbw(mmx.mm2 as u32, ctx.memory.read::<u32>(regs.eax));
                     // 0040161e psrlw mm1,1
-                    ctx.cpu.mmx.mm1 = psrlw(ctx.cpu.mmx.mm1, 0x1u64);
+                    mmx.mm1 = psrlw(mmx.mm1, 0x1u64);
                     // 00401622 psrlw mm2,1
-                    ctx.cpu.mmx.mm2 = psrlw(ctx.cpu.mmx.mm2, 0x1u64);
+                    mmx.mm2 = psrlw(mmx.mm2, 0x1u64);
                     // 00401626 pmulhw mm2,mm1
-                    ctx.cpu.mmx.mm2 = pmulhw(ctx.cpu.mmx.mm2, ctx.cpu.mmx.mm1);
+                    mmx.mm2 = pmulhw(mmx.mm2, mmx.mm1);
                     // 00401629 psrlw mm2,5
-                    ctx.cpu.mmx.mm2 = psrlw(ctx.cpu.mmx.mm2, 0x5u64);
+                    mmx.mm2 = psrlw(mmx.mm2, 0x5u64);
                     // 0040162d packuswb mm2,mm2
-                    ctx.cpu.mmx.mm2 = packuswb(ctx.cpu.mmx.mm2, ctx.cpu.mmx.mm2);
+                    mmx.mm2 = packuswb(mmx.mm2, mmx.mm2);
                     // 00401630 movd dword ptr [eax],mm2
-                    ctx.memory.write::<u32>(regs.eax, ctx.cpu.mmx.mm2 as u32);
+                    ctx.memory.write::<u32>(regs.eax, mmx.mm2 as u32);
                     // 00401633 add eax,4
                     regs.eax = add(regs.eax, 0x4u32, &mut flags);
                     // 00401636 add ecx,4
@@ -1901,11 +1916,13 @@ pub fn f_401600(ctx: &mut Context, entry: u32) -> u32 {
                 let ret = pop32(&mut regs, &ctx.memory);
                 regs.esp = regs.esp.wrapping_add(0);
                 regs.spill(&mut ctx.cpu.regs);
+                mmx.spill(&mut ctx.cpu.mmx);
                 ctx.cpu.flags.set(Flags::DF, flags.contains(Flags::DF));
                 return ret;
             }
             _ => {
                 regs.spill(&mut ctx.cpu.regs);
+                mmx.spill(&mut ctx.cpu.mmx);
                 return ctx.dispatch(pc);
             }
         }
@@ -1916,6 +1933,9 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
     let mut flags = LFlags::from_flags(ctx.cpu.flags);
     let mut pc = entry;
+    let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) =
+        (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+    let mut fcmp: Option<std::cmp::Ordering> = ctx.cpu.fpu.cmp;
     loop {
         match pc {
             0x401640 => {
@@ -1948,16 +1968,11 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040164f mov eax,[ebp+10h]
                 regs.eax = ctx.memory.read::<u32>(regs.ebp.wrapping_add(0x10u32));
                 // 00401652 fld qword ptr [ebp+8]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<f64>(regs.ebp.wrapping_add(0x8u32)));
+                f0 = ctx.memory.read::<f64>(regs.ebp.wrapping_add(0x8u32));
                 // 00401655 fld st(0)
-                ctx.cpu.fpu.push(ctx.cpu.fpu.get(0));
+                f1 = f0;
                 // 00401657 fmul dword ptr ds:[402034h]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) * ctx.memory.read::<f32>(0x402034u32) as f64,
-                );
+                f1 = f1 * ctx.memory.read::<f32>(0x402034u32) as f64;
                 // 0040165d mov [esp+24h],eax
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x24u32), regs.eax);
@@ -1965,11 +1980,9 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.memory
                     .write::<u32>(regs.esp.wrapping_add(0x20u32), regs.edx);
                 // 00401665 fild qword ptr [esp+20h]
-                ctx.cpu
-                    .fpu
-                    .push(ctx.memory.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64);
+                f2 = ctx.memory.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
                 // 00401669 fdiv st(1),st
-                ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(1) / ctx.cpu.fpu.get(0));
+                f1 = f1 / f2;
                 // 0040166b fnstcw [esp+8]
                 ctx.memory
                     .write::<u16>(regs.esp.wrapping_add(0x8u32), ctx.cpu.fpu.control);
@@ -1983,26 +1996,23 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040167e fldcw [esp+0Eh]
                 ctx.cpu.fpu.control = ctx.memory.read::<u16>(regs.esp.wrapping_add(0xeu32));
                 // 00401682 fxch
-                let t = ctx.cpu.fpu.get(0);
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(1));
-                ctx.cpu.fpu.set(1, t);
+                let t = f2;
+                f2 = f1;
+                f1 = t;
                 // 00401684 fistp dword ptr [esp+14h]
                 ctx.memory.write::<u32>(
                     regs.esp.wrapping_add(0x14u32),
-                    ctx.cpu.fpu.round(ctx.cpu.fpu.get(0)) as i32 as u32,
+                    ctx.cpu.fpu.round(f2) as i32 as u32,
                 );
-                ctx.cpu.fpu.pop();
+
                 // 00401688 fldcw [esp+8]
                 ctx.cpu.fpu.control = ctx.memory.read::<u16>(regs.esp.wrapping_add(0x8u32));
                 // 0040168c mov esi,[esp+14h]
                 regs.esi = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x14u32));
                 // 00401690 fdiv st,st(1)
-                ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) / ctx.cpu.fpu.get(1));
+                f1 = f1 / f0;
                 // 00401692 fdiv dword ptr ds:[402038h]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) / ctx.memory.read::<f32>(0x402038u32) as f64,
-                );
+                f1 = f1 / ctx.memory.read::<f32>(0x402038u32) as f64;
                 // 00401698 fnstcw [esp+6]
                 ctx.memory
                     .write::<u16>(regs.esp.wrapping_add(0x6u32), ctx.cpu.fpu.control);
@@ -2018,18 +2028,15 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 004016af fistp dword ptr [esp+18h]
                 ctx.memory.write::<u32>(
                     regs.esp.wrapping_add(0x18u32),
-                    ctx.cpu.fpu.round(ctx.cpu.fpu.get(0)) as i32 as u32,
+                    ctx.cpu.fpu.round(f1) as i32 as u32,
                 );
-                ctx.cpu.fpu.pop();
+
                 // 004016b3 fldcw [esp+6]
                 ctx.cpu.fpu.control = ctx.memory.read::<u16>(regs.esp.wrapping_add(0x6u32));
                 // 004016b7 mov ebx,[esp+18h]
                 regs.ebx = ctx.memory.read::<u32>(regs.esp.wrapping_add(0x18u32));
                 // 004016bb fmul dword ptr ds:[402030h]
-                ctx.cpu.fpu.set(
-                    0,
-                    ctx.cpu.fpu.get(0) * ctx.memory.read::<f32>(0x402030u32) as f64,
-                );
+                f0 = f0 * ctx.memory.read::<f32>(0x402030u32) as f64;
                 // 004016c1 fnstcw [esp+4]
                 ctx.memory
                     .write::<u16>(regs.esp.wrapping_add(0x4u32), ctx.cpu.fpu.control);
@@ -2067,9 +2074,9 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 // 004016f6 fistp dword ptr [esp+10h]
                 ctx.memory.write::<u32>(
                     regs.esp.wrapping_add(0x10u32),
-                    ctx.cpu.fpu.round(ctx.cpu.fpu.get(0)) as i32 as u32,
+                    ctx.cpu.fpu.round(f0) as i32 as u32,
                 );
-                ctx.cpu.fpu.pop();
+
                 // 004016fa fldcw [esp+4]
                 ctx.cpu.fpu.control = ctx.memory.read::<u16>(regs.esp.wrapping_add(0x4u32));
                 // 004016fe lea edi,[esp+2Ch]
@@ -2115,12 +2122,14 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401711 call dword ptr ds:[40214Ch]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401717, user32::wsprintfA_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 00401717 add esp,20h
                 regs.esp = add(regs.esp, 0x20u32, &mut flags);
                 // 0040171a mov esi,0FFFFFFFFh
@@ -2188,12 +2197,14 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 0040173d call dword ptr ds:[402144h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401743, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x401743;
             }
             0x401743 => {
@@ -2237,12 +2248,14 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                     push32(&mut regs, &mut ctx.memory, pushed);
                 }
                 // 00401756 call dword ptr ds:[402144h]
+
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40175c, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 pc = 0x40175c;
             }
             0x40175c => {
@@ -2265,6 +2278,7 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
                 let x = popped;
                 regs.ebp = x;
                 // 00401763 ret
+
                 let ret = pop32(&mut regs, &ctx.memory);
                 regs.esp = regs.esp.wrapping_add(0);
                 regs.spill(&mut ctx.cpu.regs);
