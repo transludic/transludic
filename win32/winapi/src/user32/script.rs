@@ -1,4 +1,4 @@
-//! THESEUS_INPUT (native runs): scripted input for headless runs, in the syntax tools/xinput.py
+//! THESEUS_INPUT (see host::env_var): scripted input for headless runs, in the syntax tools/xinput.py
 //! uses for the Wine baseline, e.g. "wait:20 move:320,240 click wait:2 key:Escape".
 //! `wait:S` delays the steps after it by S seconds; the others run when reached. The events
 //! enter the same queue as real host input.
@@ -76,7 +76,7 @@ pub fn due_events() -> Vec<Message> {
     let mut guard = SCRIPT.lock().unwrap();
     let now = host::host().time();
     let script = guard.get_or_insert_with(|| Script {
-        steps: std::env::var("THESEUS_INPUT").map(|s| parse(&s)).unwrap_or_default(),
+        steps: host::env_var("THESEUS_INPUT").map(|s| parse(&s)).unwrap_or_default(),
         next_at: now,
         mouse: (0, 0),
     });

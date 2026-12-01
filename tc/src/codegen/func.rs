@@ -812,15 +812,15 @@ impl<'a> CodeGen<'a> {
                 self.line(g);
             }
             FlowControl::Call | FlowControl::IndirectCall => {
-                let call = match (flow, near_target(&last.iced).map(|t| resolve_call(blocks, t))) {
+                let (call, target) = match (flow, near_target(&last.iced).map(|t| resolve_call(blocks, t))) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
-                        Some(&o) => format!("{}(ctx, {t:#x})", Self::func_name(o)),
-                        None => format!("ctx.dispatch({t:#x})"),
+                        Some(&o) => (format!("{}(ctx, {t:#x})", Self::func_name(o)), format!("{t:#x}")),
+                        None => (format!("ctx.dispatch({t:#x})"), format!("{t:#x}")),
                     },
                     _ => {
                         let t = self.indirect_target(last);
                         self.line(format!("let target = {t};"));
-                        "ctx.dispatch(target)".to_string()
+                        ("ctx.dispatch(target)".to_string(), "target".to_string())
                     }
                 };
                 self.line(format!(
@@ -834,8 +834,11 @@ impl<'a> CodeGen<'a> {
                 } else {
                     ""
                 };
+                // Too deep: let the trampoline make the call (see Context::depth).
                 self.line(format!(
-                    "let ret = {call}; {reload} if ret != {next:#x} {{ {unwind}return ret; }}"
+                    "if ctx.depth >= ctx.max_depth {{ return {target}; }} \
+                     ctx.depth += 1; let ret = {call}; ctx.depth -= 1; \
+                     {reload} if ret != {next:#x} {{ {unwind}return ret; }}"
                 ));
                 if let Some(plan) = &mode.fpu {
                     let after = plan.after_call[&last.ip.to_addr()];

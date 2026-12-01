@@ -197,15 +197,22 @@ pub fn FindNextFileW(
 }
 
 #[win32_derive::dllexport]
-pub fn GetEnvironmentVariableW(
-    _ctx: &mut Context,
-    _lpName: Ptr<u16>,
-    _lpBuffer: Ptr<u16>,
-    _nSize: u32,
-) -> u32 {
-    // No environment variables are defined.
-    set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
-    0
+pub fn GetEnvironmentVariableW(ctx: &mut Context, lpName: Ptr<u16>, lpBuffer: Ptr<u16>, nSize: u32) -> u32 {
+    // The guest's environment is just what's passed as THESEUS_ENV_<name> (see host::env_var);
+    // the host's own variables (PATH, TEMP...) mean nothing to Windows code.
+    let name = ctx.memory.read_wstr(lpName.addr).to_string_lossy();
+    let Some(value) = host::env_var(&format!("THESEUS_ENV_{name}")) else {
+        set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
+        return 0;
+    };
+    let units: Vec<u16> = value.encode_utf16().collect();
+    if units.len() as u32 >= nSize {
+        return units.len() as u32 + 1; // the size needed, with the terminator
+    }
+    for (i, &u) in units.iter().chain(&[0]).enumerate() {
+        ctx.memory.write::<u16>(lpBuffer.addr + 2 * i as u32, u);
+    }
+    units.len() as u32
 }
 
 #[win32_derive::dllexport]

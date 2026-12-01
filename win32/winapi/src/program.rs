@@ -97,6 +97,15 @@ pub fn get_proc_address(base: u32, name: &str) -> Option<u32> {
     data.exports.iter().find(|(n, _)| *n == name).map(|(_, a)| *a)
 }
 
+/// How many translated calls may nest as host calls (see Context::depth): THESEUS_MAX_DEPTH,
+/// else a bound that fits a browser worker's stack, else (natively) effectively none.
+pub fn max_call_depth() -> u32 {
+    if let Some(n) = host::env_var("THESEUS_MAX_DEPTH").and_then(|v| v.parse().ok()) {
+        return n;
+    }
+    if cfg!(target_family = "wasm") { 200 } else { u32::MAX }
+}
+
 /// Run a program: map every module, merge their code tables, initialize the exe's imports,
 /// then run the exe's entry point.
 /// `builtins`: the program's system imports by address, and `register` registers winapi's
@@ -156,6 +165,8 @@ pub fn run(
         cont_pc: 0,
         redirect: 0,
         unwinding: false,
+        depth: 0,
+        max_depth: crate::program::max_call_depth(),
     };
     ctx.cpu.regs = regs;
     lock.init_process(&mut ctx);

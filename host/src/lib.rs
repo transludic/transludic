@@ -75,6 +75,27 @@ pub enum Message {
     KeyUp(KeyMessage),
 }
 
+/// A configuration variable (THESEUS_CMDLINE, THESEUS_INPUT...): the environment natively;
+/// on the web, which has none, values the page sets with `set_env` before starting.
+#[cfg(not(target_family = "wasm"))]
+pub fn env_var(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+#[cfg(target_family = "wasm")]
+static ENV: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_family = "wasm")]
+pub fn env_var(key: &str) -> Option<String> {
+    ENV.lock().unwrap().iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone()) // the last set wins
+}
+
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn set_env(key: &str, value: &str) {
+    ENV.lock().unwrap().push((key.to_string(), value.to_string()));
+}
+
 /// Which winapi calls to trace, in the syntax `trace::init` parses.
 #[cfg(not(target_family = "wasm"))]
 pub fn trace_spec() -> String {

@@ -5,14 +5,15 @@ set -e
 # For worker wasm output we need to pass a bunch of flags to Rust.
 # Linker flags end up looking like `-Clink-args=--XXX`, and these two loops accumulate the prefixes.
 
-link_flags="--shared-memory --max-memory=1073741824 --import-memory --export=__heap_base --export=__wasm_init_tls --export=__tls_size --export=__tls_align --export=__tls_base"
+link_flags="--shared-memory --max-memory=4294967296 --import-memory --export=__heap_base --export=__wasm_init_tls --export=__tls_size --export=__tls_align --export=__tls_base"
 link_args=""
 for arg in $link_flags; do
     link_args="$link_args link-args=$arg"
 done
 
 RUSTFLAGS=""
-for arg in target-feature=+atomics $link_args; do
+# RUSTFLAGS replaces .cargo/config.toml's rustflags, so simd128 (MMX ops) is repeated here.
+for arg in target-feature=+atomics,+simd128 $link_args; do
     RUSTFLAGS="$RUSTFLAGS -C$arg"
 done
 
@@ -28,7 +29,7 @@ fi
 
 
 desired="$1"
-for package in winapi-exe mine basicdd bench benchfn benchfnt; do
+for package in winapi-exe mine basicdd bench benchfn benchfnt dxp_prog; do
     file=$(sed -e 's/-exe//' -e 's/-/_/' <<< "$package")
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
         continue

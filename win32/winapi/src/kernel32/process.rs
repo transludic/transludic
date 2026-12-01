@@ -87,9 +87,8 @@ impl kernel32::State {
         let origin = ctx.memory.as_ptr() as usize;
         let buf = &mut ctx.memory[process_data_addr..][..0x1000];
 
-        // THESEUS_CMDLINE (native runs), else the quoted exe path, as Windows starts it.
-        let command_line = std::env::var("THESEUS_CMDLINE")
-            .ok()
+        // THESEUS_CMDLINE (see host::env_var), else the quoted exe path, as Windows starts it.
+        let command_line = host::env_var("THESEUS_CMDLINE")
             .or_else(|| {
                 crate::program::find_by_base(self.image_base).map(|m| format!("\"{}\"", m.path))
             })

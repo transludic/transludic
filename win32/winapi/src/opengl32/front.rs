@@ -204,6 +204,7 @@ pub fn swap_buffers(ctx: &mut Context) {
 #[cfg(target_family = "wasm")]
 pub fn swap_buffers(_ctx: &mut Context) {
     with(|g| g.flush());
+    host::host().present_gl();
 }
 
 // ---- Entry points.

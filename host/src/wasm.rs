@@ -141,6 +141,47 @@ impl Host {
     }
 }
 
+thread_local! {
+    /// The canvas the program's OpenGL renders into (see Host::create_gl).
+    static GL_CANVAS: std::cell::RefCell<Option<web_sys::OffscreenCanvas>> = const { std::cell::RefCell::new(None) };
+}
+
+#[wasm_bindgen]
+extern "C" {
+    /// Hand a finished frame to the page (worker.ts transfers it, without a copy).
+    fn present_bitmap(bitmap: web_sys::ImageBitmap);
+}
+
+impl Host {
+    /// A WebGL2 context on an OffscreenCanvas in this worker. The worker never returns to its
+    /// event loop, so frames aren't presented automatically: see present_gl.
+    pub fn create_gl(&self, width: u32, height: u32) -> Result<glow::Context, String> {
+        let err = |e: JsValue| format!("{e:?}");
+        let canvas = web_sys::OffscreenCanvas::new(width, height).map_err(err)?;
+        let opts = js_sys::Object::new();
+        for (k, v) in [("alpha", false), ("antialias", false), ("depth", true), ("stencil", true)] {
+            js_sys::Reflect::set(&opts, &k.into(), &v.into()).map_err(err)?;
+        }
+        let ctx = canvas
+            .get_context_with_context_options("webgl2", &opts)
+            .map_err(err)?
+            .ok_or("no WebGL2")?
+            .dyn_into::<web_sys::WebGl2RenderingContext>()
+            .map_err(|_| "not a WebGL2 context")?;
+        GL_CANVAS.with_borrow_mut(|c| *c = Some(canvas));
+        Ok(glow::Context::from_webgl2_context(ctx))
+    }
+
+    /// Show the frame drawn since the last call.
+    pub fn present_gl(&self) {
+        GL_CANVAS.with_borrow(|c| {
+            if let Some(bitmap) = c.as_ref().and_then(|c| c.transfer_to_image_bitmap().ok()) {
+                present_bitmap(bitmap);
+            }
+        });
+    }
+}
+
 /// Add a file to the program's filesystem. The page calls this for each file
 /// of the program's data before starting it.
 #[wasm_bindgen]
@@ -168,7 +209,7 @@ export interface Msg {
 }
 
 export interface WasmHost {
-    console_write(ptr: number, len: number): void;
+    console_write(text: string): void;
 
     create_surface(width: number, height: number): number;
 
@@ -196,9 +237,10 @@ impl WebHostSendChannel {
     }
 
     pub fn console_write(&mut self, text: &[u8]) {
+        // Sent as a copy: the call is asynchronous and the caller's buffer may be reused
+        // before the page reads it.
         let args = js_sys::Array::new();
-        args.push(&JsValue::from(text.as_ptr()));
-        args.push(&JsValue::from(text.len()));
+        args.push(&JsValue::from(String::from_utf8_lossy(text).as_ref()));
         self.send_async("console_write", args);
     }
 

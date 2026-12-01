@@ -512,7 +512,7 @@ fn create_renderer() -> Result<Renderer, String> {
     #[cfg(not(target_family = "wasm"))]
     let gl = egl::create()?;
     #[cfg(target_family = "wasm")]
-    let gl: glow::Context = return Err("WebGL context: not yet".into());
+    let gl = host::host().create_gl(w, h)?;
     let r = Renderer::new(gl, w, h)?;
     log::info!("OpenGL: {w}x{h} renderer ready");
     Ok(r)

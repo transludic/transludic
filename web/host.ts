@@ -80,10 +80,10 @@ class Host implements exe.WasmHost {
     Atomics.notify(ints, 0, 1);
   }
 
-  console_write(ptr: number, len: number): void {
-    // We must copy from wasm memory to decode.
-    const inBuf = new Uint8Array(this.wasmMemory.buffer, ptr, len).slice();
-    this.consoleOutput += this.consoleOutputDecoder.decode(inBuf, { stream: true });
+  console_write(text: string): void {
+    this.consoleOutput += text;
+    // Long-running programs log a lot: keep the tail.
+    if (this.consoleOutput.length > 65536) this.consoleOutput = this.consoleOutput.slice(-32768);
     this.consoleDom.innerText = this.consoleOutput;
   }
 
@@ -166,11 +166,36 @@ class Host implements exe.WasmHost {
   write_file(_path: string, _ptr: number, _len: number): number {
     throw new Error("unimplemented");
   }
+
+  /** An OpenGL frame from the worker: shown on a canvas that takes ImageBitmaps whole. */
+  glCanvas: HTMLCanvasElement | undefined;
+  present_bitmap(bitmap: ImageBitmap): void {
+    if (!this.glCanvas) {
+      // Replace the window's canvas, which may already hold a 2D context.
+      const c = document.createElement("canvas");
+      c.className = "window";
+      c.width = bitmap.width;
+      c.height = bitmap.height;
+      this.window_?.replaceWith(c);
+      this.window_ = c;
+      this.messageQueue.listen(c);
+      this.glCanvas = c;
+    }
+    this.glCanvas.getContext("bitmaprenderer")!.transferFromImageBitmap(bitmap);
+  }
 }
 
-/// Programs to run, chosen with `?exe=`.
-// TODO: we'll put program params in the values of this map.
-const PROGRAMS = new Map([
+/// Programs to run, chosen with `?exe=`, with their start parameters.
+const PROGRAMS = new Map<string, Partial<worker.StartMessage>>([
+  // Deus Ex (deusex-web): the game files are served from public/dx, listed in dx-files.json.
+  // ?cmdline= and ?input= (scripted input, see user32/script.rs) override the defaults.
+  ["dxp_prog", {
+    files: { list: "/dx-files.json", base: "/dx" },
+    env: [
+      ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" -nosound INI=DeusExGL.ini'],
+      ["THESEUS_ENV_DXL_LOG_STDERR", "1"],
+    ],
+  }],
   ["mine", {}],
   ["basicdd", {}],
   ["winapi", {}],
@@ -188,8 +213,8 @@ async function main() {
   const wasmPageSize = 64 << 10;
   const memory = new WebAssembly.Memory({
     // memory args are in units of wasm page size
-    initial: (2 << 20) / wasmPageSize,
-    maximum: (512 << 20) / wasmPageSize,
+    initial: (64 << 20) / wasmPageSize, // above the largest module's static data (Deus Ex: 11 MB)
+    maximum: 65536, // 4 GB, all of wasm32 (Deus Ex alone has 1 GB of guest memory)
     shared: true,
   });
 
@@ -205,8 +230,14 @@ async function main() {
     return;
   }
 
+  const env = [...(program.env ?? [])];
+  for (const [param, key] of [["cmdline", "THESEUS_CMDLINE"], ["input", "THESEUS_INPUT"]]) {
+    const value = params.get(param);
+    if (value !== null) env.push([key, value]);
+  }
   const message: worker.StartMessage = {
     ...program,
+    env,
     name,
     memory,
   };
