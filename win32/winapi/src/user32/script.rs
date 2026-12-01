@@ -93,6 +93,11 @@ fn parse(spec: &str) -> VecDeque<Step> {
 /// The scripted events due now.
 pub fn due_events() -> Vec<Message> {
     let mut guard = SCRIPT.lock().unwrap();
+    // Called on every message poll: without steps left, don't read the clock (in a browser
+    // that is a call out to JavaScript).
+    if guard.as_ref().is_some_and(|s| s.steps.is_empty()) {
+        return Vec::new();
+    }
     let now = host::host().time();
     let script = guard.get_or_insert_with(|| Script {
         steps: host::env_var("THESEUS_INPUT").map(|s| parse(&s)).unwrap_or_default(),
