@@ -660,10 +660,6 @@ impl<'a> CodeGen<'a> {
     /// After an instruction in an escaping function: if it stored into the local area,
     /// reload the live slots (it may have been through a pointer to a local).
     fn frame_store_check(&self, x: &iced_x86::Instruction) -> String {
-        // TC_LIFT_NO_STORE_CHECK=1: unsound, for measuring what the checks cost.
-        if std::env::var_os("TC_LIFT_NO_STORE_CHECK").is_some() {
-            return String::new();
-        }
         let reload = self.frame_reload(x.ip32());
         if reload.is_empty() || !super::frame::stores(x) || self.slot(x).is_some() {
             return String::new();

@@ -70,6 +70,8 @@ pub struct Renderer {
     /// What the last draw set (None: unknown), so a draw only sends what changed: in the
     /// browser each GL call is a call out to JavaScript.
     last: Option<Draw>,
+    /// The u_textured value last sent.
+    textured: Option<bool>,
     /// The texture bound now.
     bound: Option<glow::Texture>,
 }
@@ -130,6 +132,7 @@ impl Renderer {
                 width,
                 height,
                 last: None,
+                textured: None,
                 bound: None,
             })
         }
@@ -144,9 +147,9 @@ impl Renderer {
             if last.is_none_or(|l| l.mvp != d.mvp) {
                 gl.uniform_matrix_4_f32_slice(self.u_mvp.as_ref(), false, &d.mvp);
             }
-            let textured = |t: Option<u32>| t.and_then(|t| self.textures.get(&t)).is_some();
-            if last.is_none_or(|l| textured(l.texture) != tex.is_some()) {
+            if self.textured != Some(tex.is_some()) {
                 gl.uniform_1_i32(self.u_textured.as_ref(), tex.is_some() as i32);
+                self.textured = Some(tex.is_some());
             }
             if self.bound != tex || last.is_none() {
                 gl.bind_texture(glow::TEXTURE_2D, tex);
