@@ -33,7 +33,8 @@ impl Analysis for FlagLive {
                 *s = 0;
                 continue;
             }
-            *s = (*s & !x.rflags_modified()) | (x.rflags_read() & ALL);
+            let kills = if may_keep_flags(x) { 0 } else { x.rflags_modified() };
+            *s = (*s & !kills) | (x.rflags_read() & ALL);
         }
         Ok(())
     }
@@ -41,6 +42,20 @@ impl Analysis for FlagLive {
         let old = *into;
         *into |= *s;
         Ok(*into != old)
+    }
+}
+
+/// Instructions that leave the flags alone for a zero count: shifts and rotates by cl (or by
+/// an immediate that masks to 0), and rep cmps/scas with ecx = 0. They don't end liveness.
+fn may_keep_flags(x: &iced_x86::Instruction) -> bool {
+    use Mnemonic::*;
+    match x.mnemonic() {
+        Shl | Shr | Sar | Sal | Rol | Ror | Rcl | Rcr | Shld | Shrd => {
+            let n = x.op_count() - 1;
+            x.op_kind(n) != iced_x86::OpKind::Immediate8 || x.immediate8() & 31 == 0
+        }
+        Cmpsb | Cmpsw | Cmpsd | Scasb | Scasw | Scasd => x.has_rep_prefix() || x.has_repne_prefix(),
+        _ => false,
     }
 }
 
