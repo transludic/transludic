@@ -151,13 +151,12 @@ mod tests {
     const HEAP_SIZE: u32 = 64;
     const BACKING: usize = 0x1040;
 
-    /// Build a Memory over a locally owned byte buffer, with the null page
-    /// check disabled since the heap starts at 0x1000.
-    fn make_memory<'a>(bytes: &'a mut [u8]) -> Memory<'a> {
-        Memory {
-            bytes,
-            null_page: false,
-        }
+    /// Guest memory for a test, with the null page check disabled since the heap starts
+    /// at 0x1000.
+    fn make_memory() -> Memory<'static> {
+        let mut m = Memory::leak_new(BACKING);
+        m.null_page = false;
+        m
     }
 
     /// Snapshot of the free-list nodes as (addr, size) pairs.
@@ -207,8 +206,7 @@ mod tests {
     /// require exactly one region covering the whole heap, then verify a
     /// 60-byte payload allocation succeeds and exhausts it.
     fn check_order(order: &[u8; 3]) {
-        let mut bytes = [0u8; BACKING];
-        let mut mem = make_memory(&mut bytes);
+        let mut mem = make_memory();
         let mut free = FreeList::new(BASE, HEAP_SIZE);
 
         let a = alloc(&mut free, &mut mem, 12);
@@ -249,8 +247,7 @@ mod tests {
     /// freeing B cannot fully coalesce and the final 60-byte allocation fails.
     #[test]
     fn regression_free_highest_address_block() {
-        let mut bytes = [0u8; BACKING];
-        let mut mem = make_memory(&mut bytes);
+        let mut mem = make_memory();
         let mut free = FreeList::new(BASE, HEAP_SIZE);
 
         let a = alloc(&mut free, &mut mem, 12);
@@ -288,8 +285,7 @@ mod tests {
     /// live, must leave the free-list state unchanged.
     #[test]
     fn repeated_free_of_same_block_is_ignored() {
-        let mut bytes = [0u8; BACKING];
-        let mut mem = make_memory(&mut bytes);
+        let mut mem = make_memory();
         let mut free = FreeList::new(BASE, HEAP_SIZE);
 
         let a = alloc(&mut free, &mut mem, 12);

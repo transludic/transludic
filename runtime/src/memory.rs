@@ -5,12 +5,25 @@ use widestring::U16String;
 /// It is unsafely mutably shared across multiple threads.  In principle any mangling
 /// that multi-threaded access can do could just as well be done by single-threaded code,
 /// since it is fully under the control of the target executable.
+///
+/// `read`/`write` take any u32 address without a bounds check: the allocation behind `base`
+/// covers every address `& mask` (plus room for the widest access), so they can't leave it.
+/// Natively that is the whole 4 GiB space (pages are only committed when touched); on wasm,
+/// where it can't be, the guest size is a power of two and addresses wrap within it.
 pub struct Memory<'a> {
     pub bytes: &'a mut [u8],
-    /// When true, panic on access to low memory.
-    /// TODO: full memory mapping access controls etc.
+    /// When true (and with the null_page_check feature), log accesses to low memory.
     pub null_page: bool,
+    base: *mut u8,
+    mask: u32,
 }
+
+// Shared across threads like the &mut [u8] it extends (see above).
+unsafe impl Send for Memory<'_> {}
+unsafe impl Sync for Memory<'_> {}
+
+/// Slack past `mask` for the widest access (16-byte vectors).
+const SLACK: usize = 64;
 
 /// A trait for types that can be read from memory with .read().
 pub trait MemRead: zerocopy::FromBytes {}
@@ -21,19 +34,14 @@ pub trait MemWrite: zerocopy::IntoBytes + zerocopy::Immutable {}
 impl<T: zerocopy::IntoBytes + zerocopy::Immutable> MemWrite for T {}
 
 impl<'a> Memory<'a> {
-    pub fn new(bytes: &'static mut [u8]) -> Self {
-        Memory {
-            bytes,
-            null_page: true,
-        }
-    }
-
     pub fn unsafe_clone(&mut self) -> Memory<'a> {
         Memory {
             bytes: unsafe {
                 std::slice::from_raw_parts_mut(self.bytes.as_mut_ptr(), self.bytes.len())
             },
             null_page: self.null_page,
+            base: self.base,
+            mask: self.mask,
         }
     }
 
@@ -54,24 +62,34 @@ impl<'a> Memory<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn check_access(&self, addr: u32) {
-        if addr < 0x1000 && self.null_page {
+        if cfg!(feature = "null_page_check") && addr < 0x1000 && self.null_page {
             self.null_ptr(addr);
         }
     }
 
+    #[inline(always)]
     pub fn read<T: MemRead>(&self, addr: u32) -> T {
         self.check_access(addr);
-        let addr = addr as usize;
-        T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap()
+        if std::mem::size_of::<T>() > SLACK {
+            let addr = addr as usize;
+            return T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
+        }
+        // Safety: base..base + mask + 1 + SLACK is allocated (see the struct).
+        unsafe { std::ptr::read_unaligned(self.base.add((addr & self.mask) as usize) as *const T) }
     }
 
+    #[inline(always)]
     pub fn write<T: MemWrite>(&mut self, addr: u32, val: T) {
         self.check_access(addr);
-        let addr = addr as usize;
-        val.write_to(&mut self.bytes[addr..addr + std::mem::size_of::<T>()])
-            .unwrap();
+        if std::mem::size_of::<T>() > SLACK {
+            let addr = addr as usize;
+            val.write_to(&mut self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
+            return;
+        }
+        // Safety: as in read.
+        unsafe { std::ptr::write_unaligned(self.base.add((addr & self.mask) as usize) as *mut T, val) }
     }
 
     /// Read the bytes of a NUL-terminated string, without the terminator.
@@ -115,11 +133,16 @@ impl<'a> Memory<'a> {
 }
 
 impl Memory<'static> {
+    /// Guest memory of `size` bytes (`bytes`), in an allocation covering every address
+    /// `read`/`write` can form (see the struct).
     pub fn leak_new(size: usize) -> Self {
-        // safety: safe to assume_init on zeroed u8
-        let memory: Box<[u8]> = unsafe { Box::<[u8]>::new_zeroed_slice(size).assume_init() };
-        let static_memory: &'static mut [u8] = Box::leak(memory);
-        Memory::new(static_memory)
+        let mask = if cfg!(target_pointer_width = "64") { u32::MAX } else { (size.next_power_of_two() - 1) as u32 };
+        let total = mask as usize + 1 + SLACK;
+        // Safety: zeroed u8 is initialized. Natively the zeroed allocation is mapped lazily.
+        let memory: Box<[u8]> = unsafe { Box::<[u8]>::new_zeroed_slice(total).assume_init() };
+        let base = Box::leak(memory).as_mut_ptr();
+        let bytes = unsafe { std::slice::from_raw_parts_mut(base, size) };
+        Memory { bytes, null_page: true, base, mask }
     }
 }
 

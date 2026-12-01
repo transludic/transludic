@@ -21,4 +21,5 @@ wee_alloc = { optional = true, version = "0.4.5" }
 
 [features]
 wasm = ["dep:wee_alloc"]
+null_page_check = []
 serde = ["dep:serde", "dep:ts-rs", "dep:schemars"]
