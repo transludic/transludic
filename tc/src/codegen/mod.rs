@@ -379,8 +379,8 @@ impl<'a> CodeGen<'a> {
                     .collect(),
                 _ => Default::default(),
             },
-            // Not with --abi-trust: its unwind path hasn't been tested with lifted frames.
-            lift: if abi_trust { frame::Lift::Off } else { frame::mode() },
+            // Lifting is independent of --abi-trust: slots are written through, so unwinding needs nothing.
+            lift: frame::mode(),
             frame: Default::default(),
             frame_bypass: Default::default(),
             frame_stats: Default::default(),

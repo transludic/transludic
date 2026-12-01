@@ -132,3 +132,24 @@ pub fn check_slot<T: PartialEq + Copy + Into<u64>>(local: T, mem: T, ip: u32) ->
 fn slot_mismatch(ip: u32, local: u64, mem: u64) -> ! {
     panic!("lifted frame slot read at {ip:#x}: local {local:#x}, memory {mem:#x}");
 }
+
+/// tc TC_ABI=check: a call returned with a callee-saved register (ebx, esi, edi, ebp)
+/// changed, which `--abi-trust` code would get wrong. Reported once per call site.
+pub fn abi_check(ip: u32, before: [u32; 4], after: [u32; 4]) {
+    if before != after {
+        abi_violation(ip, before, after);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn abi_violation(ip: u32, before: [u32; 4], after: [u32; 4]) {
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if !seen.contains(&ip) {
+        seen.push(ip);
+        let names = ["ebx", "esi", "edi", "ebp"];
+        let changed: Vec<_> = (0..4).filter(|&i| before[i] != after[i]).map(|i| names[i]).collect();
+        eprintln!("abi: call at {ip:#x} changed {changed:?}");
+    }
+}

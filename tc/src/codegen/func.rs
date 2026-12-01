@@ -598,10 +598,14 @@ impl<'a> CodeGen<'a> {
         s
     }
 
-    fn reload(&self, mode: &FnMode) -> String {
+    /// After a call at `ip`. TC_ABI=check (survey for --abi-trust): reload everything, but
+    /// report call sites where the callee changed ebx/esi/edi/ebp.
+    fn reload(&self, mode: &FnMode, ip: u32) -> String {
         let mut s = "regs.reload(&ctx.cpu.regs);".to_string();
         if self.abi_trust {
             s = "regs.reload_volatile(&ctx.cpu.regs);".to_string();
+        } else if std::env::var("TC_ABI").as_deref() == Ok("check") {
+            s = format!("{{ let saved = [regs.ebx, regs.esi, regs.edi, regs.ebp]; regs.reload(&ctx.cpu.regs); abi_check({ip:#x}, saved, [regs.ebx, regs.esi, regs.edi, regs.ebp]); }}");
         }
         if mode.mmx {
             s.push_str(" mmx.reload(&ctx.cpu.mmx);");
@@ -704,7 +708,7 @@ impl<'a> CodeGen<'a> {
         if let Some(d) = depth {
             self.line(Self::fpu_to_ctx(d));
         }
-        let (spill, reload) = (self.spill(mode), self.reload(mode));
+        let (spill, reload) = (self.spill(mode), self.reload(mode, instr.iced.ip32()));
         let call = match self.builtin_addrs.get(func) {
             Some(addr) => format!("ctx.call_builtin_at({:#x}, {addr:#x})", instr.next_ip().to_addr()),
             None if self.layout.is_some() => panic!("no builtin address for {func}"),
@@ -810,7 +814,7 @@ impl<'a> CodeGen<'a> {
             )),
             _ => jcc_cond(m),
         };
-        let (spill, reload) = (self.spill(mode), self.reload(mode));
+        let (spill, reload) = (self.spill(mode), self.reload(mode, last.iced.ip32()));
         match flow {
             FlowControl::ConditionalBranch => {
                 let cond = cond.unwrap_or_else(|| format!("todo!(\"{m:?}\")"));
