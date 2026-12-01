@@ -188,7 +188,6 @@ class Host implements exe.WasmHost {
 /// Programs to run, chosen with `?exe=`, with their start parameters.
 const PROGRAMS = new Map<string, Partial<worker.StartMessage>>([
   // Deus Ex (deusex-web): the game files are served from public/dx, listed in dx-files.json.
-  // ?cmdline= and ?input= (scripted input, see user32/script.rs) override the defaults.
   ["dxp_prog", {
     files: { list: "/dx-files.json", base: "/dx" },
     env: [
@@ -230,10 +229,10 @@ async function main() {
     return;
   }
 
+  // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
   const env = [...(program.env ?? [])];
-  for (const [param, key] of [["cmdline", "THESEUS_CMDLINE"], ["input", "THESEUS_INPUT"]]) {
-    const value = params.get(param);
-    if (value !== null) env.push([key, value]);
+  for (const [param, value] of params) {
+    if (param.startsWith("env.")) env.push([param.slice(4), value]);
   }
   const message: worker.StartMessage = {
     ...program,
