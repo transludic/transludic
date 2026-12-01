@@ -115,20 +115,11 @@ impl Host {
     /// Monotonic time in nanoseconds (for rdtsc); performance.now() has microsecond-ish
     /// resolution.
     pub fn time_ns(&self) -> u64 {
-        (js_sys::global()
-            .unchecked_into::<web_sys::WorkerGlobalScope>()
-            .performance()
-            .unwrap()
-            .now()
-            * 1e6) as u64
+        (now_ms() * 1e6) as u64
     }
 
     pub fn time(&self) -> u32 {
-        js_sys::global()
-            .unchecked_into::<web_sys::WorkerGlobalScope>()
-            .performance()
-            .unwrap()
-            .now() as u32
+        now_ms() as u32
     }
 
     pub fn console_write(&self, text: &[u8]) {
@@ -139,6 +130,18 @@ impl Host {
     pub fn persist_file(&self, path: &str, data: &[u8]) {
         self.chan.lock().unwrap().write_file(path, data);
     }
+}
+
+/// performance.now(). Programs read the clock constantly (rdtsc), so the Performance object
+/// is looked up once per worker: fetching it each time cost as much as the call itself.
+fn now_ms() -> f64 {
+    thread_local! {
+        static PERF: web_sys::Performance = js_sys::global()
+            .unchecked_into::<web_sys::WorkerGlobalScope>()
+            .performance()
+            .unwrap();
+    }
+    PERF.with(|p| p.now())
 }
 
 thread_local! {
