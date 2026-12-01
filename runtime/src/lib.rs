@@ -108,7 +108,7 @@ impl Context {
 /// Time source for `rdtsc`, installed by the platform layer (nanoseconds, i.e. a 1 GHz TSC).
 static TSC: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
 
-/// The next rdtsc reads the clock (called on every system call).
+/// The next rdtsc reads the clock (winapi: Sleep, waits, GetMessage, clock queries).
 #[inline]
 pub fn tsc_resync() {
     TSC_LAST.with(|c| c.set((0, c.get().1)));
@@ -123,8 +123,8 @@ thread_local! {
     static TSC_LAST: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// The clock is read on every 32nd call, and on the first after any system call; calls in
-/// between advance 1 ns. So the counter stays monotonic, a wait between two reads (calibrating
+/// The clock is read on every 32nd call, and on the first after a wait or a clock query
+/// (winapi calls tsc_resync); calls in between advance 1 ns. So the counter stays monotonic, a wait between two reads (calibrating
 /// cycles per second against Sleep or QueryPerformanceCounter) is measured exactly, and
 /// straight-line code sees time pass slowly. Programs read the TSC constantly (UE1 brackets
 /// every stat-timed scope with it), and in a browser each clock read is a call out to

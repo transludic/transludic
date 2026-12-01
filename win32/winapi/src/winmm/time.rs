@@ -14,6 +14,7 @@ pub struct Timer {
 
 #[win32_derive::dllexport]
 pub fn timeGetTime(_ctx: &mut Context) -> u32 {
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     host::host().time()
 }
 

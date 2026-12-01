@@ -34,7 +34,6 @@ impl Context {
         // Ensure it is valid, though we ignore it.
         self.push32(RETURN_FROM_X86_ADDR32);
         self.cpu.regs.eip_context = from;
-        crate::tsc_resync();
         func(self); // pops the above return address
     }
 

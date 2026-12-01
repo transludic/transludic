@@ -172,6 +172,7 @@ pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
 
 #[win32_derive::dllexport]
 pub fn WaitMessage(_ctx: &mut Context) -> bool {
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let mut queue = state().message_queue.borrow_mut();
     if queue.peek().is_none() {
         queue.wait_host();
@@ -440,6 +441,7 @@ pub fn GetMessageA(
     wMsgFilterMin: u32,
     wMsgFilterMax: u32,
 ) -> i32 {
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     GetMessageW(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax)
 }
 
@@ -451,6 +453,7 @@ pub fn GetMessageW(
     _wMsgFilterMin: u32,
     _wMsgFilterMax: u32,
 ) -> i32 {
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let msg = state().message_queue.borrow_mut().read();
     if msg.message == WM::QUIT as u32 {
         return 0;

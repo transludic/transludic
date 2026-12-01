@@ -22,6 +22,7 @@ pub struct Event {
 #[win32_derive::dllexport]
 pub fn WaitForSingleObject(_ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
 {
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let event = {
         let kernel32 = lock();
         let Object::Event(event) = kernel32.objects.get(hHandle).unwrap() else {
@@ -90,6 +91,7 @@ pub fn WaitForMultipleObjects(
     _bWaitAll: bool,
     _dwMilliseconds: u32,
 ) -> u32 /* WAIT_EVENT */ {
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     crate::stub!(0) // WAIT_OBJECT_0
 }
 

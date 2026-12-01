@@ -2,11 +2,13 @@ use runtime::Context;
 
 #[win32_derive::dllexport]
 pub fn GetTickCount(_ctx: &mut Context) -> u32 {
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     host::host().time()
 }
 
 #[win32_derive::dllexport]
 pub fn Sleep(_ctx: &mut Context, dwMilliseconds: u32) {
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     std::thread::sleep(std::time::Duration::from_millis(dwMilliseconds as u64));
 }
 
@@ -42,6 +44,7 @@ pub fn FileTimeToSystemTime(
 /// Millisecond-resolution performance counter backed by the host clock.
 #[win32_derive::dllexport]
 pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr<u64>) -> bool {
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let now = host::host().time() as u64;
     lpPerformanceCount.write(&mut ctx.memory, now).unwrap();
     true
