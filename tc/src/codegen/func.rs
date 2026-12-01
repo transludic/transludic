@@ -68,7 +68,7 @@ fn instrs(block: &Block) -> Option<&[Instr]> {
     }
 }
 
-fn near_target(instr: &iced_x86::Instruction) -> Option<u32> {
+pub(super) fn near_target(instr: &iced_x86::Instruction) -> Option<u32> {
     match instr.op0_kind() {
         OpKind::NearBranch32 => Some(instr.near_branch32()),
         OpKind::NearBranch16 => Some(instr.near_branch16() as u32),

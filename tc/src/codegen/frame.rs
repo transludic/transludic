@@ -69,7 +69,7 @@ pub fn slot_name(d: i32) -> String {
     format!("fs_{:x}", -d)
 }
 
-fn writes(a: OpAccess) -> bool {
+pub(super) fn writes(a: OpAccess) -> bool {
     matches!(a, OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite)
 }
 
