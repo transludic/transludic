@@ -171,11 +171,37 @@ mod imp {
 
     use super::*;
 
+    /// A file's contents: in memory (mounted or written), or held by the page and read on
+    /// each open (host read_file), so only open files take memory.
+    enum Content {
+        Data(Vec<u8>),
+        Remote(u64),
+    }
+
+    impl Content {
+        fn len(&self) -> u64 {
+            match self {
+                Content::Data(d) => d.len() as u64,
+                Content::Remote(n) => *n,
+            }
+        }
+    }
+
+    /// The contents of `path`, fetched from the page if remote. The fs lock isn't held
+    /// while the page is asked.
+    fn contents(path: &str) -> Option<Result<Vec<u8>>> {
+        let len = match fs().as_ref().unwrap().files.get(path)? {
+            Content::Data(d) => return Some(Ok(d.clone())),
+            Content::Remote(n) => *n,
+        };
+        Some(crate::host().read_file(path, len).ok_or_else(not_found))
+    }
+
     /// An in-memory filesystem, keyed by absolute '/'-separated path.
     /// Directories are implied by the paths of the files inside them, or created empty.
     #[derive(Default)]
     struct MemFs {
-        files: BTreeMap<String, Vec<u8>>,
+        files: BTreeMap<String, Content>,
         /// Directories made with create_dir (they may have no files yet).
         dirs: std::collections::BTreeSet<String>,
         cwd: String,
@@ -222,7 +248,13 @@ mod imp {
     /// file of the program's data before starting it.
     pub fn mount(path: &str, data: Vec<u8>) {
         let path = normalize(Path::new(path));
-        fs().as_mut().unwrap().files.insert(path, data);
+        fs().as_mut().unwrap().files.insert(path, Content::Data(data));
+    }
+
+    /// Add a file of `len` bytes whose contents the page supplies when it's opened.
+    pub fn mount_remote(path: &str, len: u64) {
+        let path = normalize(Path::new(path));
+        fs().as_mut().unwrap().files.insert(path, Content::Remote(len));
     }
 
     pub struct File {
@@ -248,7 +280,7 @@ mod imp {
             fs().as_mut()
                 .unwrap()
                 .files
-                .insert(self.path.clone(), self.data.clone());
+                .insert(self.path.clone(), Content::Data(self.data.clone()));
             crate::host().persist_file(&self.path, &self.data);
         }
     }
@@ -314,18 +346,18 @@ mod imp {
 
     pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
         let path = normalize(path);
-        let existing = fs().as_ref().unwrap().files.get(&path).cloned();
-        if existing.is_some() && options.create_new {
+        let exists = fs().as_ref().unwrap().files.contains_key(&path);
+        if exists && options.create_new {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 "file exists",
             ));
         }
-        let data = match existing {
-            Some(data) if !options.truncate => data,
-            Some(_) => Vec::new(),
-            None if options.create || options.create_new => Vec::new(),
-            None => return Err(not_found()),
+        let data = match exists {
+            true if !options.truncate => contents(&path).ok_or_else(not_found)??,
+            true => Vec::new(),
+            false if options.create || options.create_new => Vec::new(),
+            false => return Err(not_found()),
         };
         Ok(File {
             path,
@@ -353,7 +385,7 @@ mod imp {
                         DirEntry {
                             name: rest.to_string(),
                             is_dir: false,
-                            len: data.len() as u64,
+                            len: data.len(),
                         },
                     );
                 }
@@ -433,21 +465,20 @@ mod imp {
 
     pub fn rename(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
+        let data = contents(&from).ok_or_else(not_found)??;
+        crate::host().persist_file(&to, &data);
         let mut fs = fs();
         let fs = fs.as_mut().unwrap();
-        let data = fs.files.remove(&from).ok_or_else(not_found)?;
-        crate::host().persist_file(&to, &data);
-        fs.files.insert(to, data);
+        fs.files.remove(&from);
+        fs.files.insert(to, Content::Data(data));
         Ok(())
     }
 
     pub fn copy(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
-        let mut fs = fs();
-        let fs = fs.as_mut().unwrap();
-        let data = fs.files.get(&from).cloned().ok_or_else(not_found)?;
+        let data = contents(&from).ok_or_else(not_found)??;
         crate::host().persist_file(&to, &data);
-        fs.files.insert(to, data);
+        fs().as_mut().unwrap().files.insert(to, Content::Data(data));
         Ok(())
     }
 
@@ -466,7 +497,7 @@ mod imp {
 }
 
 #[cfg(target_family = "wasm")]
-pub use imp::mount;
+pub use imp::{mount, mount_remote};
 pub use imp::{
     File, copy, create_dir, current_dir, exists, is_dir, open, read_dir, remove_dir, remove_file,
     rename, set_current_dir,

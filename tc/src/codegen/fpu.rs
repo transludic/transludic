@@ -209,11 +209,14 @@ impl<'a> CodeGen<'a> {
                 self.line(self.fpu_set_reg(0, expr));
             }
 
-            Fprem => {
-                self.line(self.fpu_set_reg(
-                    0,
-                    format!("{} % {}", self.fpu_get_reg(0), self.fpu_get_reg(1)),
+            Fprem | Fprem1 => {
+                let nearest = instr.mnemonic() == Fprem1;
+                self.line(format!(
+                    "let (r, cc) = FPU::remainder({}, {}, {nearest}); ctx.cpu.fpu.cc = cc;",
+                    self.fpu_get_reg(0),
+                    self.fpu_get_reg(1)
                 ));
+                self.line(self.fpu_set_reg(0, "r".into()));
             }
 
             Fabs => {

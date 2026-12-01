@@ -127,6 +127,11 @@ impl Host {
     }
 
     /// Hand a written file to the page, which keeps it across reloads.
+    /// A file's contents from the page (see fs::mount_remote): `len` bytes, or None.
+    pub fn read_file(&self, path: &str, len: u64) -> Option<Vec<u8>> {
+        self.chan.lock().unwrap().read_file(path, len)
+    }
+
     pub fn persist_file(&self, path: &str, data: &[u8]) {
         self.chan.lock().unwrap().write_file(path, data);
     }
@@ -192,6 +197,12 @@ pub fn mount_file(path: &str, data: &[u8]) {
     crate::fs::mount(path, data.to_vec());
 }
 
+/// Add a file the page supplies when the program opens it (its `read_file`).
+#[wasm_bindgen]
+pub fn mount_remote_file(path: &str, len: u32) {
+    crate::fs::mount_remote(path, len as u64);
+}
+
 /// Set the directory the program starts in, the equivalent of launching it
 /// from that directory natively.
 #[wasm_bindgen]
@@ -222,7 +233,8 @@ export interface WasmHost {
 
     set_pixels(surface_id: number, ptr: number, len: number): void;
 
-    write_file(path: string, ptr: number, len: number): number;
+    read_file(path: string, ptr: number, len: number): number | Promise<number>;
+    write_file(path: string, ptr: number, len: number): number | Promise<number>;
 
     poll_message(): number[];
     wait_message(): Promise<number[]>;
@@ -275,6 +287,16 @@ impl WebHostSendChannel {
         args.push(&JsValue::from(window_id));
         args.push(&JsValue::from(surface_id));
         self.send_async("render", args);
+    }
+
+    pub fn read_file(&mut self, path: &str, len: u64) -> Option<Vec<u8>> {
+        let mut data = vec![0u8; len as usize];
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from(path));
+        args.push(&JsValue::from(data.as_mut_ptr() as u32));
+        args.push(&JsValue::from(data.len()));
+        // 1: filled in; 2: the page couldn't get it.
+        (self.send_sync("read_file", args) == 1).then_some(data)
     }
 
     pub fn write_file(&mut self, path: &str, data: &[u8]) {

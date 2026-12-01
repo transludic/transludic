@@ -121,6 +121,28 @@ impl FPU {
         (class | sign).bits()
     }
 
+    /// fprem (`nearest` false: quotient truncated) or fprem1 (rounded to nearest even): the
+    /// remainder of a / b, and the condition codes. The reduction is always complete here
+    /// (C2 clear, so a `fprem; fnstsw; sahf; jp` loop ends), and C0, C3, C1 hold the low three
+    /// bits of the quotient, which trig routines use to find the octant.
+    pub fn remainder(a: f64, b: f64, nearest: bool) -> (f64, u16) {
+        let mut r = a % b;
+        if !r.is_finite() {
+            return (r, 0);
+        }
+        let mut q = ((a - r) / b).round().abs() as u64;
+        let half = r.abs() * 2.0;
+        if nearest && (half > b.abs() || (half == b.abs() && q & 1 == 1)) {
+            r -= b.abs().copysign(r);
+            q += 1;
+        }
+        let mut cc = Status::empty();
+        cc.set(Status::C0, q & 4 != 0);
+        cc.set(Status::C3, q & 1 != 0);
+        cc.set(Status::C1, q & 2 != 0);
+        (r, cc.bits())
+    }
+
     /// The condition codes after a compare with result `cmp` (None: unordered).
     #[inline]
     pub fn compared(cmp: Option<std::cmp::Ordering>) -> u16 {
@@ -205,6 +227,16 @@ mod tests {
             condition_codes(&fpu),
             (Status::C0 | Status::C2 | Status::C3).bits()
         );
+    }
+
+    #[test]
+    fn remainder_codes() {
+        // 7 / 2: quotient 3 (C3 and C1), remainder 1; fprem1 rounds to 4 (C0): -1.
+        assert_eq!(FPU::remainder(7.0, 2.0, false), (1.0, (Status::C3 | Status::C1).bits()));
+        assert_eq!(FPU::remainder(7.0, 2.0, true), (-1.0, Status::C0.bits()));
+        assert_eq!(FPU::remainder(-5.5, 2.0, false), (-1.5, Status::C1.bits()));
+        // Never leaves C2 set, which reads as "call me again".
+        assert_eq!(FPU::remainder(1e300, 3.0, false).1 & Status::C2.bits(), 0);
     }
 
     #[test]

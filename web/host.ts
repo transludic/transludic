@@ -2,6 +2,7 @@
 import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
 import { KEYS } from "./keys.js";
+import { fileHandle, programDir } from "./opfs.js";
 
 class MessageQueue {
   private messages: Event[] = [];
@@ -218,8 +219,39 @@ class Host implements exe.WasmHost {
     return this.serializeMessage(event);
   }
 
-  write_file(_path: string, _ptr: number, _len: number): number {
-    throw new Error("unimplemented");
+  /** The program's files (see worker.ts): its OPFS directory, and the server to fetch from. */
+  files: { dir: Promise<FileSystemDirectoryHandle>; base: string } | undefined;
+
+  /** Fill len bytes at ptr with the file at `path`: from OPFS, else fetched and cached there. */
+  async read_file(path: string, ptr: number, len: number): Promise<number> {
+    if (!this.files) return 2;
+    path = path.replace(/^\//, "");
+    const dir = await this.files.dir;
+    let data: ArrayBuffer | undefined;
+    const cached = await (await fileHandle(dir, path, false))?.getFile();
+    if (cached?.size === len) {
+      data = await cached.arrayBuffer();
+    } else {
+      const response = await fetch(`${this.files.base}/${path}`);
+      if (!response.ok) return 2;
+      data = await response.arrayBuffer();
+      const writable = await (await fileHandle(dir, path, true))?.createWritable();
+      await writable?.write(data);
+      await writable?.close();
+    }
+    if (data.byteLength !== len) return 2;
+    new Uint8Array(this.wasmMemory.buffer, ptr, len).set(new Uint8Array(data));
+    return 1;
+  }
+
+  /** A file the program wrote: kept in OPFS, so it's there next time. */
+  async write_file(path: string, ptr: number, len: number): Promise<number> {
+    if (!this.files) return 1;
+    const data = new Uint8Array(this.wasmMemory.buffer, ptr, len).slice();
+    const writable = await (await fileHandle(await this.files.dir, path.replace(/^\//, ""), true))?.createWritable();
+    await writable?.write(data);
+    await writable?.close();
+    return 1;
   }
 
   /** An OpenGL frame from the worker: shown on a canvas that takes ImageBitmaps whole. */
@@ -242,9 +274,10 @@ class Host implements exe.WasmHost {
 
 /// Programs to run, chosen with `?exe=`, with their start parameters.
 const PROGRAMS = new Map<string, Partial<worker.StartMessage>>([
-  // Deus Ex (deusex-web): the game files are served from public/dx, listed in dx-files.json.
+  // Deus Ex (deusex-web): the game files are served from public/dx, listed with their sizes
+  // in dx-index.json, and read when the game opens them (see Host.read_file).
   ["dxp_prog", {
-    files: { list: "/dx-files.json", base: "/dx" },
+    files: { index: "/dx-index.json", base: "/dx" },
     env: [
       ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" -nosound INI=DeusExGL.ini'],
       ["THESEUS_ENV_DXL_LOG_STDERR", "1"],
@@ -288,6 +321,11 @@ async function main() {
   const env = [...(program.env ?? [])];
   for (const [param, value] of params) {
     if (param.startsWith("env.")) env.push([param.slice(4), value]);
+  }
+  // ?reset clears the program's saved files and download cache (before the worker looks).
+  if (program.files) {
+    host.files = { dir: programDir(name, params.has("reset")), base: program.files.base };
+    await host.files.dir;
   }
   const message: worker.StartMessage = {
     ...program,

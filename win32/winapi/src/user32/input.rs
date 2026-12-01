@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use runtime::Context;
 
-use crate::user32::state;
+use crate::user32::{state, WM};
 
 /// "Key is down" bit, both in GetKeyState's result and in a DirectInput device
 /// state array.
@@ -159,6 +159,10 @@ impl EventBuffer {
 
 pub struct Input {
     /// Indexed by VK_* code, holding GetKeyState's KEY_DOWN|KEY_TOGGLED bits.
+    /// The keyboard as of the last key message the app retrieved, which is what GetKeyState
+    /// and TranslateMessage report on Windows. `keys` is the physical state, ahead of it
+    /// when messages are queued (GetAsyncKeyState, DirectInput).
+    msg_keys: [u8; 256],
     keys: [u8; 256],
     /// Indexed by DirectInput scan code, holding KEY_DOWN.
     dik: [u8; 256],
@@ -173,6 +177,7 @@ pub struct Input {
 impl Default for Input {
     fn default() -> Self {
         Input {
+            msg_keys: [0; 256],
             keys: [0; 256],
             dik: [0; 256],
             async_pressed: [false; 256],
@@ -211,12 +216,53 @@ fn is_toggle_key(vkey: u8) -> bool {
 }
 
 impl Input {
+    /// The physical state of a key (GetAsyncKeyState).
     pub fn key_state(&self, vkey: u8) -> u8 {
         self.keys[vkey as usize]
     }
 
     pub fn key_down(&self, vkey: u8) -> bool {
         self.keys[vkey as usize] & KEY_DOWN != 0
+    }
+
+    /// A key's state as of the messages retrieved so far (GetKeyState).
+    pub fn msg_key_state(&self, vkey: u8) -> u8 {
+        self.msg_keys[vkey as usize]
+    }
+
+    /// The app took a message from the queue: a key message brings msg_keys up to it.
+    pub fn retrieved(&mut self, message: u32, w_param: u32, l_param: u32) {
+        let down = match message {
+            m if m == WM::KEYDOWN as u32 || m == WM::SYSKEYDOWN as u32 => true,
+            m if m == WM::KEYUP as u32 || m == WM::SYSKEYUP as u32 => false,
+            _ => return,
+        };
+        let vkey = w_param as u8;
+        let repeat = l_param & (1 << 30) != 0 && down;
+        let set = |keys: &mut [u8; 256], vkey: u8| {
+            let state = &mut keys[vkey as usize];
+            if down && !repeat && is_toggle_key(vkey) {
+                *state ^= KEY_TOGGLED;
+            }
+            if down { *state |= KEY_DOWN } else { *state &= !KEY_DOWN }
+        };
+        // The side of shift/ctrl/alt, from the scan code and extended bit in lParam.
+        let (scancode, extended) = ((l_param >> 16) as u8, l_param & (1 << 24) != 0);
+        let side = match vkey {
+            0x10 => Some(if scancode == 0x36 { 0xa1 } else { 0xa0 }),
+            0x11 => Some(if extended { 0xa3 } else { 0xa2 }),
+            0x12 => Some(if extended { 0xa5 } else { 0xa4 }),
+            _ => None,
+        };
+        match side.and_then(|s| Some((s, key_sides(s)?.1))) {
+            Some((side, other)) => {
+                set(&mut self.msg_keys, side);
+                if down || self.msg_keys[other as usize] & KEY_DOWN == 0 {
+                    set(&mut self.msg_keys, vkey);
+                }
+            }
+            None => set(&mut self.msg_keys, vkey),
+        }
     }
 
     /// The 256-byte array a DirectInput keyboard reports.
@@ -412,14 +458,14 @@ fn shifted(shift: bool, plain: u8, shifted: u8) -> u8 {
 /// text. Used by TranslateMessage.
 pub fn char_for_key(vkey: u8) -> Option<u8> {
     let input = state().input.borrow();
-    let shift = input.key_down(0x10);
-    let caps = input.key_state(0x14) & KEY_TOGGLED != 0;
+    let shift = input.msg_key_state(0x10) & KEY_DOWN != 0;
+    let caps = input.msg_key_state(0x14) & KEY_TOGGLED != 0;
     vkey_to_char(vkey, shift, caps)
 }
 
 #[win32_derive::dllexport]
 pub fn GetKeyState(_ctx: &mut Context, nVirtKey: u32) -> i16 {
-    let state = state().input.borrow().key_state(nVirtKey as u8);
+    let state = state().input.borrow().msg_key_state(nVirtKey as u8);
     ((state as i16) << 8) | (state & KEY_TOGGLED) as i16
 }
 

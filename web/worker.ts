@@ -1,3 +1,4 @@
+import { listFiles, programDir } from "./opfs.js";
 // Note that the specific exe here doesn't matter, we just need the same types found in all of them.
 import type * as exe from "./exe/basicdd/basicdd.js";
 
@@ -19,15 +20,15 @@ async function run(start: StartMessage) {
   for (const [key, value] of start.env ?? []) {
     exe.set_env(key, value);
   }
-  // The program's files: a JSON list of paths under `files.base`, mounted at the same
-  // paths under / (which the program sees as C:\).
+  // The program's files, at the same paths under / (which it sees as C:\): the server's
+  // index of [path, size], plus what the program wrote before (saved in OPFS, which wins).
+  // Contents are read only when a file is opened (the page's read_file).
   if (start.files) {
-    const paths: string[] = await (await fetch(start.files.list)).json();
-    for (const path of paths) {
-      const data = new Uint8Array(await (await fetch(`${start.files.base}/${path}`)).arrayBuffer());
-      exe.mount_file(`/${path}`, data);
-    }
-    console.log(`mounted ${paths.length} files`);
+    const files = new Map<string, number>(await (await fetch(start.files.index)).json());
+    const written = await listFiles(await programDir(start.name));
+    for (const [path, size] of written) files.set(path, size);
+    for (const [path, size] of files) exe.mount_remote_file(`/${path}`, size);
+    console.log(`${files.size} files (${written.length} in OPFS)`);
   }
   exe.main();
 }
@@ -36,7 +37,8 @@ export interface StartMessage {
   name: string;
   memory: WebAssembly.Memory;
   env?: [string, string][];
-  files?: { list: string; base: string };
+  /** `index`: URL of a JSON [path, size] list of the files under URL `base`. */
+  files?: { index: string; base: string };
 }
 
 self.onmessage = (e: MessageEvent<StartMessage>) => {

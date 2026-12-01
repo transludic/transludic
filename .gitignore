@@ -5,4 +5,4 @@
 # Translations of game binaries: private, never commit
 out/dx/
 web/public/dx
-web/public/dx-files.json
+web/public/dx-index.json

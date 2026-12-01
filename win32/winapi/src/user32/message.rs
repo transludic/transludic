@@ -208,6 +208,7 @@ impl MessageQueue {
 
     fn pop(&mut self) -> Option<MSG> {
         if let Some(msg) = self.messages.pop_front() {
+            state().input.borrow_mut().retrieved(msg.message, msg.wParam, msg.lParam);
             Some(msg)
         } else if self.quit.is_some() {
             self.quit.take()
@@ -364,9 +365,16 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     let Some(ch) = char_for_key(msg.wParam as u8) else {
         return false;
     };
-    // The character message follows the key message in the queue, so the app
-    // sees it on its next pump.
-    post_message(msg.hwnd, WM::CHAR as u32, ch as u32, msg.lParam);
+    // The character is the next message the app gets: Windows retrieves posted messages
+    // before pending input, so it arrives ahead of any keys pressed after this one.
+    state().message_queue.borrow_mut().messages.push_front(MSG {
+        hwnd: msg.hwnd,
+        message: WM::CHAR as u32,
+        wParam: ch as u32,
+        lParam: msg.lParam,
+        time: 0,
+        pt: POINT::default(),
+    });
     true
 }
 
@@ -393,7 +401,11 @@ pub fn PeekMessageA(
     let for_hwnd = |h: HWND| hWnd.is_null() || h == hWnd || (hWnd.is_invalid() && h.is_null());
     let found = queue.messages.iter().position(|m| in_range(m.message) && for_hwnd(m.hwnd));
     let msg = match found {
-        Some(i) if remove => queue.messages.remove(i).unwrap(),
+        Some(i) if remove => {
+            let msg = queue.messages.remove(i).unwrap();
+            state().input.borrow_mut().retrieved(msg.message, msg.wParam, msg.lParam);
+            msg
+        }
         Some(i) => queue.messages[i],
         // Quit and paint messages live outside the queue.
         None if unfiltered && hWnd.is_null() => {
