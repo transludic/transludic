@@ -359,9 +359,20 @@ impl WebHostSendChannel {
         })
     }
 
+    /// A round trip to the page only when it has queued input: it counts its queue in
+    /// PENDING (in shared wasm memory; its address goes along with the first poll). Programs
+    /// poll for messages several times a frame, and each trip costs tens of microseconds.
     pub fn poll_message(&mut self) -> Option<host::Message> {
+        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+        static PENDING: AtomicI32 = AtomicI32::new(0);
+        static REGISTERED: AtomicBool = AtomicBool::new(false);
+        if REGISTERED.load(Ordering::Relaxed) && PENDING.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let mut buf = [0i32; 4];
-        self.send_sync_buf("poll_message", js_sys::Array::new(), &mut buf);
+        let addr = PENDING.as_ptr() as u32;
+        self.send_sync_buf("poll_message", js_sys::Array::of1(&addr.into()), &mut buf);
+        REGISTERED.store(true, Ordering::Relaxed);
         Self::parse_message(&buf)
     }
 

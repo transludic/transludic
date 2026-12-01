@@ -7,9 +7,18 @@ import { fileHandle, programDir } from "./opfs.js";
 class MessageQueue {
   private messages: Event[] = [];
   private waiter: ((value: Event) => void) | undefined;
+  /** The worker's count of queued messages (an i32 in wasm memory), so it only asks when
+   * there are some (see host/src/wasm.rs poll_message). */
+  pending: { view: Int32Array; index: number } | undefined;
 
   poll(): Event | undefined {
-    return this.messages.shift();
+    const e = this.messages.shift();
+    if (e !== undefined && this.pending) Atomics.sub(this.pending.view, this.pending.index, 1);
+    return e;
+  }
+
+  queued(): number {
+    return this.messages.length;
   }
 
   wait(): Promise<Event> {
@@ -29,6 +38,7 @@ class MessageQueue {
       this.waiter = undefined;
     } else {
       this.messages.push(e);
+      if (this.pending) Atomics.add(this.pending.view, this.pending.index, 1);
     }
   };
   private discard = (e: Event) => {
@@ -209,7 +219,13 @@ class Host implements exe.WasmHost {
     }
   }
 
-  poll_message(): number[] {
+  poll_message(pendingAddr?: number): number[] {
+    if (pendingAddr !== undefined && !this.messageQueue.pending) {
+      const view = new Int32Array(this.wasmMemory.buffer);
+      const index = pendingAddr >> 2;
+      Atomics.store(view, index, this.messageQueue.queued());
+      this.messageQueue.pending = { view, index };
+    }
     const event = this.messageQueue.poll();
     return event ? this.serializeMessage(event) : [-1];
   }
