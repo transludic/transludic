@@ -7,9 +7,8 @@
 //!   pushed to is restored. A function's summary is its stack cleanup (`ret N`, only if esp is
 //!   known and back at the return address at every ret and tail jump) and the registers it may
 //!   change. A call to anything without a cleanup (indirect calls, imports) leaves esp unknown
-//!   unless the caller pops the arguments (cdecl: `add esp, N` follows, maybe after other
-//!   instructions not using the stack, or `pop ecx`). Assumes stores not addressed
-//!   by esp, or by ebp while it holds a stack address, don't hit the slots of saved registers.
+//!   unless `add esp, N` follows (cdecl). Assumes stores not addressed by esp, or by ebp while
+//!   it holds a stack address, don't hit the slots of saved registers.
 //! - `Live` (backward): liveness of eax..edi (not esp; flags are ignored). A function's
 //!   summary is the registers it reads before writing them, not counting prologue pushes of
 //!   registers it preserves. At a call site, the registers live after the call that the callee
@@ -17,7 +16,9 @@
 //!
 //! Summaries are iterated over the module to a fixed point. Unknown callees read and change
 //! every register; the "abi" row assumes instead that they read ecx/edx, change eax/ecx/edx,
-//! and pop what was pushed for them (`St::args`). A function split into chunks (func::MAX_FUNC_BLOCKS) is analyzed whole.
+//! and pop what was pushed for them (`St::args`) unless the caller pops it (`caller_pops`
+//! looks further). Liveness is an upper bound: calls kill nothing (except ABI-volatile
+//! registers at unknown callees in the "abi" row). A function split into chunks (func::MAX_FUNC_BLOCKS) is analyzed whole.
 
 use super::dataflow::{self, Analysis, Cfg};
 use super::frame::{stores, writes};
@@ -77,16 +78,17 @@ impl<'a> Module<'a> {
     }
 
     /// Whether the caller pops the arguments of the call at code[k] (cdecl): `add esp, N`
-    /// before anything else uses the stack, or MSVC's `pop ecx` right after the call.
+    /// right after it; in the "abi" row also later, before anything else uses the stack, or
+    /// MSVC's `pop ecx` right after the call.
     fn caller_pops(&self, code: &'a [Instr], k: usize) -> bool {
         let mut at = self.next(code, k);
-        for n in 0..32 {
+        for n in 0..if self.abi { 32 } else { 1 } {
             let Some((c, j)) = at else { break };
             let x = &c[j].iced;
             let r0 = (x.op_kind(0) == OpKind::Register).then(|| x.op_register(0));
             match (x.mnemonic(), r0) {
                 (Mnemonic::Add, Some(R::ESP)) => return true,
-                (Mnemonic::Pop, Some(R::ECX)) if n == 0 => return true,
+                (Mnemonic::Pop, Some(R::ECX)) if n == 0 && self.abi => return true,
                 _ if x.flow_control() != FlowControl::Next || x.stack_pointer_increment() != 0 || r0 == Some(R::ESP) => return false,
                 _ => at = self.next(c, j),
             }
@@ -488,6 +490,9 @@ pub fn stats(part: &Partition, blocks: &HashMap<u32, Block>) {
 
         // esp at every instruction.
         let (mut known, mut fpo, mut fpo_acc, mut fpo_ok, mut acc, mut acc_ok, mut bad) = (0, 0, 0, 0, 0, 0, 0);
+        // Calls at a known esp to callees without a known cleanup, and those after which
+        // esp stays known.
+        let (mut ucalls, mut ukept) = (0, 0);
         let mut lost: BTreeMap<&str, usize> = BTreeMap::new();
         for f in &funcs {
             let cfg = m.cfg(f);
@@ -505,9 +510,12 @@ pub fn stats(part: &Partition, blocks: &HashMap<u32, Block>) {
                         accesses += 1;
                         resolved += s.esp.is_some() as usize;
                     }
+                    let ucall = x.mnemonic() == Mnemonic::Call && s.esp.is_some() && m.callee(&code[k]).and_then(|c| c.cleanup).is_none();
                     if let Some(w) = a.step(code, k, &mut s) {
                         why.get_or_insert(w);
                     }
+                    ucalls += ucall as usize;
+                    ukept += (ucall && s.esp.is_some()) as usize;
                 }
             }
             // A return at another esp means a wrong cleanup somewhere: count nothing as known.
@@ -528,13 +536,14 @@ pub fn stats(part: &Partition, blocks: &HashMap<u32, Block>) {
             }
         }
         log::info!(
-            "dataflow: esp ({}): known everywhere in {}; first lost by {lost:?}; [esp+x] accesses resolved {}; FPO functions {fpo}, {} with [esp+x] accesses, all resolved in {}; stack cleanup known for {}; returns at esp other than 0 in {bad}",
+            "dataflow: esp ({}): known everywhere in {}; first lost by {lost:?}; [esp+x] accesses resolved {}; FPO functions {fpo}, {} with [esp+x] accesses, all resolved in {}; stack cleanup known for {}; returns at esp other than 0 in {bad}; calls without a known cleanup after which esp stays known {}",
             if abi { "abi" } else { "strict" },
             pct(known, funcs.len()),
             pct(acc_ok, acc),
             fpo_acc,
             pct(fpo_ok, fpo_acc),
             pct(m.sums.values().filter(|s| s.cleanup.is_some()).count(), funcs.len()),
+            pct(ukept, ucalls),
         );
     }
 }
