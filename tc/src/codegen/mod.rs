@@ -2,12 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Result, anyhow, bail};
 mod control_flow;
+mod dataflow;
 mod fpu;
 mod frame;
 mod func;
 mod math;
 mod misc;
 mod mmx;
+mod regflow;
 mod string;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
@@ -639,6 +641,9 @@ regs.esp = {stack_pointer:#x};
         );
         if self.lift != frame::Lift::Off {
             log::info!("frames: {:?}", self.frame_stats);
+        }
+        if std::env::var_os("TC_DATAFLOW_STATS").is_some() {
+            regflow::stats(&part, blocks);
         }
         let text = std::mem::replace(&mut self.buf, module_buf);
         let parts = self.write_parts(outdir, text, &boundaries)?;
