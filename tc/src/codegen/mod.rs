@@ -696,6 +696,7 @@ regs.esp = {stack_pointer:#x};
         // Cut at the first block boundary past each part's size limit.
         std::fs::create_dir_all(format!("{outdir}/src/generated"))?;
         let mut parts = Vec::new();
+        let mut ranges = Vec::new();
         let mut start = 0;
         while start < blocks_text.len() {
             let target = start + MAX_PART_BYTES;
@@ -703,14 +704,26 @@ regs.esp = {stack_pointer:#x};
                 Some(&end) => end,
                 None => blocks_text.len(),
             };
-            let name = format!("part_{:02}", parts.len());
-            let path = format!("{outdir}/src/generated/{name}.rs");
-            let text = format!("{}\n{}", PART_HEADER, &blocks_text[start..end]);
-            write_if_changed(&path, rustfmt(&text)?.as_bytes())
-                .map_err(|err| anyhow!("write {path}: {err}"))?;
-            parts.push(name);
+            parts.push(format!("part_{:02}", parts.len()));
+            ranges.push(start..end);
             start = end;
         }
+        // Formatting is most of tc's time: run rustfmt on the parts in parallel.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        std::thread::scope(|scope| -> Result<()> {
+            let work = || -> Result<()> {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(range) = ranges.get(k) else { return Ok(()) };
+                    let path = format!("{outdir}/src/generated/{}.rs", parts[k]);
+                    let text = format!("{}\n{}", PART_HEADER, &blocks_text[range.clone()]);
+                    write_if_changed(&path, rustfmt(&text)?.as_bytes()).map_err(|err| anyhow!("write {path}: {err}"))?;
+                }
+            };
+            let handles: Vec<_> = (0..threads.min(ranges.len())).map(|_| scope.spawn(work)).collect();
+            handles.into_iter().try_for_each(|h| h.join().unwrap())
+        })?;
 
         for name in &parts {
             self.line(format!("mod {name};"));
