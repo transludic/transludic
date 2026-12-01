@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Result, anyhow, bail};
 mod control_flow;
 mod dataflow;
+mod flaglive;
 mod fpu;
 mod frame;
 mod func;

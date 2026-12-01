@@ -577,9 +577,18 @@ fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
 }
 
 /// Per-function codegen settings.
+fn flags_live_in(f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, u32> {
+    if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
+        return HashMap::new();
+    }
+    super::flaglive::live_in(&Cfg::new(f, blocks, &part.jump_targets))
+}
+
 struct FnMode {
     mmx: bool,
     fpu: Option<FpuPlan>,
+    /// Flags live at each block's start (flaglive); TC_FLAGS_LIVE=0 turns it off (all live).
+    flags_in: HashMap<u32, u32>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -598,19 +607,29 @@ impl<'a> CodeGen<'a> {
         s
     }
 
-    /// After a call at `ip`. TC_ABI=check (survey for --abi-trust): reload everything, but
-    /// report call sites where the callee changed ebx/esi/edi/ebp.
-    fn reload(&self, mode: &FnMode, ip: u32) -> String {
+    /// After a call. TC_ABI=check (survey for --abi-trust): reload everything, keeping the
+    /// callee-saved registers for abi_after to compare.
+    fn reload(&self, mode: &FnMode) -> String {
         let mut s = "regs.reload(&ctx.cpu.regs);".to_string();
         if self.abi_trust {
             s = "regs.reload_volatile(&ctx.cpu.regs);".to_string();
         } else if std::env::var("TC_ABI").as_deref() == Ok("check") {
-            s = format!("{{ let saved = [regs.ebx, regs.esi, regs.edi, regs.ebp]; regs.reload(&ctx.cpu.regs); abi_check({ip:#x}, saved, [regs.ebx, regs.esi, regs.edi, regs.ebp]); }}");
+            // The comparison (abi_after) goes after the check for a return elsewhere (an
+            // exception unwinding past the call), where the registers legitimately differ.
+            s = "let abi_saved = [regs.ebx, regs.esi, regs.edi, regs.ebp]; regs.reload(&ctx.cpu.regs);".to_string();
         }
         if mode.mmx {
             s.push_str(" mmx.reload(&ctx.cpu.mmx);");
         }
         s
+    }
+
+    /// TC_ABI=check: compare the callee-saved registers with their values before the call.
+    fn abi_after(&self, ip: u32) -> String {
+        if self.abi_trust || std::env::var("TC_ABI").as_deref() != Ok("check") {
+            return String::new();
+        }
+        format!("abi_check({ip:#x}, abi_saved, [regs.ebx, regs.esi, regs.edi, regs.ebp]);")
     }
 
     /// Move the statically mapped x87 stack (depth d) onto the dynamic stack in ctx.
@@ -641,6 +660,10 @@ impl<'a> CodeGen<'a> {
     /// After an instruction in an escaping function: if it stored into the local area,
     /// reload the live slots (it may have been through a pointer to a local).
     fn frame_store_check(&self, x: &iced_x86::Instruction) -> String {
+        // TC_LIFT_NO_STORE_CHECK=1: unsound, for measuring what the checks cost.
+        if std::env::var_os("TC_LIFT_NO_STORE_CHECK").is_some() {
+            return String::new();
+        }
         let reload = self.frame_reload(x.ip32());
         if reload.is_empty() || !super::frame::stores(x) || self.slot(x).is_some() {
             return String::new();
@@ -667,7 +690,7 @@ impl<'a> CodeGen<'a> {
     /// Code for transferring control to block `t` from inside function `f`.
     fn goto(&mut self, f: &Func, part: &Partition, mode: &FnMode, t: u32) -> String {
         if f.blocks.contains(&t) {
-            return format!("pc = {t:#x};");
+            return format!("{}pc = {t:#x};", super::flaglive::kill_dead(&mode.flags_in, t));
         }
         let spill = self.spill_full(mode);
         let group = |e: u32| part.split.get(&e).copied();
@@ -708,13 +731,14 @@ impl<'a> CodeGen<'a> {
         if let Some(d) = depth {
             self.line(Self::fpu_to_ctx(d));
         }
-        let (spill, reload) = (self.spill(mode), self.reload(mode, instr.iced.ip32()));
+        let (spill, reload) = (self.spill(mode), self.reload(mode));
         let call = match self.builtin_addrs.get(func) {
             Some(addr) => format!("ctx.call_builtin_at({:#x}, {addr:#x})", instr.next_ip().to_addr()),
             None if self.layout.is_some() => panic!("no builtin address for {func}"),
             None => format!("ctx.call_builtin({:#x}, {func})", instr.next_ip().to_addr()),
         };
-        self.line(format!("{spill} {call}; {reload}"));
+        let abi = self.abi_after(instr.iced.ip32());
+        self.line(format!("{spill} {call}; {reload} {abi}"));
         self.line("if ctx.redirect != 0 { ctx.unwinding = true; return std::mem::take(&mut ctx.redirect); }");
         let slots = self.frame_reload(instr.iced.ip32());
         self.line(slots);
@@ -814,7 +838,7 @@ impl<'a> CodeGen<'a> {
             )),
             _ => jcc_cond(m),
         };
-        let (spill, reload) = (self.spill(mode), self.reload(mode, last.iced.ip32()));
+        let (spill, reload) = (self.spill(mode), self.reload(mode));
         match flow {
             FlowControl::ConditionalBranch => {
                 let cond = cond.unwrap_or_else(|| format!("todo!(\"{m:?}\")"));
@@ -881,10 +905,11 @@ impl<'a> CodeGen<'a> {
                 };
                 // Too deep: let the trampoline make the call (see Context::depth).
                 let slots = self.frame_reload(last.iced.ip32());
+                let abi = self.abi_after(last.iced.ip32());
                 self.line(format!(
                     "if ctx.depth >= ctx.max_depth {{ return {target}; }} \
                      ctx.depth += 1; let ret = {call}; ctx.depth -= 1; \
-                     {reload} if ret != {next:#x} {{ {unwind}return ret; }} {slots}"
+                     {reload} if ret != {next:#x} {{ {unwind}return ret; }} {abi} {slots}"
                 ));
                 if let Some(plan) = &mode.fpu {
                     let after = plan.after_call[&last.ip.to_addr()];
@@ -989,7 +1014,8 @@ impl<'a> CodeGen<'a> {
             // slot below the mapped stack (real depth exceeds the assumed one), the plan is
             // wrong: emit the function again against the dynamic stack.
             let start = self.buf.len();
-            self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu });
+            let flags_in = flags_live_in(f, part, blocks);
+            self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu, flags_in });
             let text = &self.buf[start..];
             if !(text.contains("fpu_stack_underflow(") || text.contains("fpu_stack_overflow(")) {
                 return true;
@@ -997,7 +1023,8 @@ impl<'a> CodeGen<'a> {
             *self.fpu_fallbacks.entry("reads below the mapped stack").or_default() += 1;
             self.buf.truncate(start);
         }
-        self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu: None });
+        let flags_in = flags_live_in(f, part, blocks);
+        self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu: None, flags_in });
         false
     }
 
