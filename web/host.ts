@@ -300,7 +300,9 @@ async function main() {
   const wasmPageSize = 64 << 10;
   const memory = new WebAssembly.Memory({
     // memory args are in units of wasm page size
-    initial: (64 << 20) / wasmPageSize, // above the largest module's static data (Deus Ex: 11 MB)
+    // Above the largest module's static data: the 1 GB guest memory (runtime/src/memory.rs)
+    // plus Deus Ex's 11 MB.
+    initial: (1088 << 20) / wasmPageSize,
     maximum: 65536, // 4 GB, all of wasm32 (Deus Ex alone has 1 GB of guest memory)
     shared: true,
   });

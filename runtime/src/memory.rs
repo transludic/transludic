@@ -26,6 +26,25 @@ unsafe impl Sync for Memory<'_> {}
 /// Slack past the end for the widest access (16-byte vectors).
 const SLACK: usize = 64;
 
+/// On wasm the guest memory is a static, at an address known when linking, so each access is
+/// one load or store with the base folded into its offset (rather than an add of a base held
+/// in a local). Zero-initialized, it takes no space in the module, but the program's memory
+/// must start at least this large (web/host.ts).
+#[cfg(target_arch = "wasm32")]
+pub const WASM_GUEST_SIZE: usize = 1 << 30;
+#[cfg(target_arch = "wasm32")]
+static mut WASM_GUEST: [u8; WASM_GUEST_SIZE + SLACK] = [0; WASM_GUEST_SIZE + SLACK];
+
+impl Memory<'_> {
+    #[inline(always)]
+    fn base(&self) -> *mut u8 {
+        #[cfg(target_arch = "wasm32")]
+        return (&raw mut WASM_GUEST).cast::<u8>();
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.base;
+    }
+}
+
 /// A trait for types that can be read from memory with .read().
 pub trait MemRead: zerocopy::FromBytes {}
 impl<T: zerocopy::FromBytes> MemRead for T {}
@@ -77,7 +96,7 @@ impl<'a> Memory<'a> {
             return T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
         }
         // Safety: natively base..base + 4 GiB + SLACK is allocated; on wasm see the struct.
-        unsafe { std::ptr::read_unaligned(self.base.add(addr as usize) as *const T) }
+        unsafe { std::ptr::read_unaligned(self.base().add(addr as usize) as *const T) }
     }
 
     #[inline(always)]
@@ -89,7 +108,7 @@ impl<'a> Memory<'a> {
             return;
         }
         // Safety: as in read.
-        unsafe { std::ptr::write_unaligned(self.base.add(addr as usize) as *mut T, val) }
+        unsafe { std::ptr::write_unaligned(self.base().add(addr as usize) as *mut T, val) }
     }
 
     /// Read the bytes of a NUL-terminated string, without the terminator.
@@ -136,14 +155,18 @@ impl Memory<'static> {
     /// Guest memory of `size` bytes (`bytes`), in an allocation covering every address
     /// `read`/`write` can form (see the struct).
     pub fn leak_new(size: usize) -> Self {
-        #[cfg(target_pointer_width = "64")]
-        let span = 1usize << 32;
-        #[cfg(not(target_pointer_width = "64"))]
-        let span = size;
-        let total = span + SLACK;
-        // Safety: zeroed u8 is initialized. Natively the zeroed allocation is mapped lazily.
-        let memory: Box<[u8]> = unsafe { Box::<[u8]>::new_zeroed_slice(total).assume_init() };
-        let base = Box::leak(memory).as_mut_ptr();
+        #[cfg(target_arch = "wasm32")]
+        let base = {
+            static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            assert!(size <= WASM_GUEST_SIZE && !TAKEN.swap(true, std::sync::atomic::Ordering::Relaxed));
+            (&raw mut WASM_GUEST).cast::<u8>()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let base = {
+            // Safety: zeroed u8 is initialized. The zeroed allocation is mapped lazily.
+            let memory: Box<[u8]> = unsafe { Box::<[u8]>::new_zeroed_slice((1usize << 32) + SLACK).assume_init() };
+            Box::leak(memory).as_mut_ptr()
+        };
         let bytes = unsafe { std::slice::from_raw_parts_mut(base, size) };
         Memory { bytes, null_page: true, base }
     }
