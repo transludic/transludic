@@ -25,6 +25,30 @@ pub struct Regs {
     pub eip_context: u32,
 }
 
+/// Register spills and reloads: volatile natively (see above), plain on wasm, where LLVM
+/// then drops the ones that change nothing (a register stored back as it was loaded).
+#[inline(always)]
+unsafe fn vol_write(dst: &mut u32, v: u32) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        *dst = v;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    unsafe {
+        std::ptr::write_volatile(dst, v)
+    }
+}
+
+#[inline(always)]
+unsafe fn vol_read(src: &u32) -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    return *src;
+    #[cfg(not(target_arch = "wasm32"))]
+    unsafe {
+        std::ptr::read_volatile(src)
+    }
+}
+
 impl Regs {
     #[inline]
     pub const fn default() -> Regs {
@@ -301,14 +325,14 @@ impl Regs {
     #[inline(always)]
     pub fn spill(&self, dst: &mut Regs) {
         unsafe {
-            std::ptr::write_volatile(&mut dst.eax, self.eax);
-            std::ptr::write_volatile(&mut dst.ecx, self.ecx);
-            std::ptr::write_volatile(&mut dst.edx, self.edx);
-            std::ptr::write_volatile(&mut dst.ebx, self.ebx);
-            std::ptr::write_volatile(&mut dst.esi, self.esi);
-            std::ptr::write_volatile(&mut dst.edi, self.edi);
-            std::ptr::write_volatile(&mut dst.esp, self.esp);
-            std::ptr::write_volatile(&mut dst.ebp, self.ebp);
+            vol_write(&mut dst.eax, self.eax);
+            vol_write(&mut dst.ecx, self.ecx);
+            vol_write(&mut dst.edx, self.edx);
+            vol_write(&mut dst.ebx, self.ebx);
+            vol_write(&mut dst.esi, self.esi);
+            vol_write(&mut dst.edi, self.edi);
+            vol_write(&mut dst.esp, self.esp);
+            vol_write(&mut dst.ebp, self.ebp);
         }
     }
 
@@ -316,14 +340,14 @@ impl Regs {
     #[inline(always)]
     pub fn reload(&mut self, src: &Regs) {
         unsafe {
-            self.eax = std::ptr::read_volatile(&src.eax);
-            self.ecx = std::ptr::read_volatile(&src.ecx);
-            self.edx = std::ptr::read_volatile(&src.edx);
-            self.ebx = std::ptr::read_volatile(&src.ebx);
-            self.esi = std::ptr::read_volatile(&src.esi);
-            self.edi = std::ptr::read_volatile(&src.edi);
-            self.esp = std::ptr::read_volatile(&src.esp);
-            self.ebp = std::ptr::read_volatile(&src.ebp);
+            self.eax = vol_read(&src.eax);
+            self.ecx = vol_read(&src.ecx);
+            self.edx = vol_read(&src.edx);
+            self.ebx = vol_read(&src.ebx);
+            self.esi = vol_read(&src.esi);
+            self.edi = vol_read(&src.edi);
+            self.esp = vol_read(&src.esp);
+            self.ebp = vol_read(&src.ebp);
         }
     }
 
@@ -332,10 +356,10 @@ impl Regs {
     #[inline(always)]
     pub fn spill_volatile(&self, dst: &mut Regs) {
         unsafe {
-            std::ptr::write_volatile(&mut dst.eax, self.eax);
-            std::ptr::write_volatile(&mut dst.ecx, self.ecx);
-            std::ptr::write_volatile(&mut dst.edx, self.edx);
-            std::ptr::write_volatile(&mut dst.esp, self.esp);
+            vol_write(&mut dst.eax, self.eax);
+            vol_write(&mut dst.ecx, self.ecx);
+            vol_write(&mut dst.edx, self.edx);
+            vol_write(&mut dst.esp, self.esp);
         }
     }
 
@@ -343,10 +367,10 @@ impl Regs {
     #[inline(always)]
     pub fn reload_volatile(&mut self, src: &Regs) {
         unsafe {
-            self.eax = std::ptr::read_volatile(&src.eax);
-            self.ecx = std::ptr::read_volatile(&src.ecx);
-            self.edx = std::ptr::read_volatile(&src.edx);
-            self.esp = std::ptr::read_volatile(&src.esp);
+            self.eax = vol_read(&src.eax);
+            self.ecx = vol_read(&src.ecx);
+            self.edx = vol_read(&src.edx);
+            self.esp = vol_read(&src.esp);
         }
     }
 }

@@ -289,6 +289,7 @@ const PROGRAMS = new Map<string, Partial<worker.StartMessage>>([
   ["bench", {}],
   ["benchfn", {}],
   ["benchfnt", {}],
+  ["pathsf", {}],
 ]);
 
 async function main() {
