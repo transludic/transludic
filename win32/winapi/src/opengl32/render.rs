@@ -59,16 +59,19 @@ void main() {
 
 pub struct Renderer {
     pub gl: glow::Context,
-    program: glow::Program,
     u_mvp: Option<glow::UniformLocation>,
     u_textured: Option<glow::UniformLocation>,
     u_alpha_func: Option<glow::UniformLocation>,
     u_alpha_ref: Option<glow::UniformLocation>,
-    vbo: glow::Buffer,
     /// Guest texture name -> GL texture, and the highest mip level uploaded.
     textures: HashMap<u32, (glow::Texture, i32)>,
     pub width: u32,
     pub height: u32,
+    /// What the last draw set (None: unknown), so a draw only sends what changed: in the
+    /// browser each GL call is a call out to JavaScript.
+    last: Option<Draw>,
+    /// The texture bound now.
+    bound: Option<glow::Texture>,
 }
 
 impl Renderer {
@@ -123,26 +126,39 @@ impl Renderer {
                 u_alpha_func: gl.get_uniform_location(program, "u_alpha_func"),
                 u_alpha_ref: gl.get_uniform_location(program, "u_alpha_ref"),
                 gl,
-                program,
-                vbo,
                 textures: HashMap::new(),
                 width,
                 height,
+                last: None,
+                bound: None,
             })
         }
     }
 
     pub fn draw(&mut self, d: &Draw, vertices: &[Vertex]) {
         let gl = &self.gl;
+        let tex = d.texture.and_then(|t| self.textures.get(&t)).map(|t| t.0);
         unsafe {
-            gl.use_program(Some(self.program));
-            gl.uniform_matrix_4_f32_slice(self.u_mvp.as_ref(), false, &d.mvp);
-            let tex = d.texture.and_then(|t| self.textures.get(&t)).map(|t| t.0);
-            gl.uniform_1_i32(self.u_textured.as_ref(), tex.is_some() as i32);
-            gl.bind_texture(glow::TEXTURE_2D, tex);
-            gl.uniform_1_i32(self.u_alpha_func.as_ref(), d.alpha_func as i32);
-            gl.uniform_1_f32(self.u_alpha_ref.as_ref(), d.alpha_ref);
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            // The program, vertex buffer and attributes are set once (new) and never change.
+            let last = self.last.as_ref();
+            if last.is_none_or(|l| l.mvp != d.mvp) {
+                gl.uniform_matrix_4_f32_slice(self.u_mvp.as_ref(), false, &d.mvp);
+            }
+            let textured = |t: Option<u32>| t.and_then(|t| self.textures.get(&t)).is_some();
+            if last.is_none_or(|l| textured(l.texture) != tex.is_some()) {
+                gl.uniform_1_i32(self.u_textured.as_ref(), tex.is_some() as i32);
+            }
+            if self.bound != tex || last.is_none() {
+                gl.bind_texture(glow::TEXTURE_2D, tex);
+                self.bound = tex;
+            }
+            if last.is_none_or(|l| l.alpha_func != d.alpha_func) {
+                gl.uniform_1_i32(self.u_alpha_func.as_ref(), d.alpha_func as i32);
+            }
+            if last.is_none_or(|l| l.alpha_ref != d.alpha_ref) {
+                gl.uniform_1_f32(self.u_alpha_ref.as_ref(), d.alpha_ref);
+            }
+            self.last = Some(Draw { mvp: d.mvp, texture: d.texture, alpha_func: d.alpha_func, alpha_ref: d.alpha_ref });
             let bytes = std::slice::from_raw_parts(vertices.as_ptr() as *const u8, std::mem::size_of_val(vertices));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
             gl.draw_arrays(glow::TRIANGLES, 0, vertices.len() as i32);
@@ -159,8 +175,10 @@ impl Renderer {
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
             (t, 0)
         });
-        unsafe { gl.bind_texture(glow::TEXTURE_2D, Some(t.0)) };
-        t.0
+        let t = t.0;
+        unsafe { gl.bind_texture(glow::TEXTURE_2D, Some(t)) };
+        self.bound = Some(t);
+        t
     }
 
     /// glTexImage2D/glTexSubImage2D: `format` is GL_RGBA, GL_RGB, GL_LUMINANCE or GL_ALPHA with
@@ -195,6 +213,10 @@ impl Renderer {
     pub fn delete_texture(&mut self, name: u32) {
         if let Some((t, _)) = self.textures.remove(&name) {
             unsafe { self.gl.delete_texture(t) };
+            if self.bound == Some(t) {
+                self.bound = None;
+            }
+            self.last = None;
         }
     }
 
