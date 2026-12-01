@@ -85,11 +85,11 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
         (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
     let mut fcc: u16 = ctx.cpu.fpu.cc;
     match entry {
-        0x401290 | 0x4012a0 | 0x4012d8 | 0x4012e1 => {
+        0x4012a0 | 0x4012b0 | 0x4012e8 | 0x4012f1 => {
             f0 = ctx.cpu.fpu.get(0);
             ctx.cpu.fpu.pop();
         }
-        0x4013c4 | 0x401440 => {
+        0x4014b4 | 0x401530 => {
             f4 = ctx.cpu.fpu.get(0);
             ctx.cpu.fpu.pop();
             f3 = ctx.cpu.fpu.get(0);
@@ -101,7 +101,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             f0 = ctx.cpu.fpu.get(0);
             ctx.cpu.fpu.pop();
         }
-        0x4013b0 | 0x401435 => {
+        0x4014a0 | 0x401525 => {
             f5 = ctx.cpu.fpu.get(0);
             ctx.cpu.fpu.pop();
             f4 = ctx.cpu.fpu.get(0);
@@ -144,8 +144,8 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
                 // 00401006 and esp,0FFFFFFF8h
                 regs.esp = and(regs.esp, 0xfffffff8u32, &mut flags);
-                // 00401009 sub esp,90h
-                regs.esp = sub(regs.esp, 0x90u32, &mut flags);
+                // 00401009 sub esp,98h
+                regs.esp = sub(regs.esp, 0x98u32, &mut flags);
                 // 0040100f push 0
                 {
                     let pushed: u32 = 0x0u32;
@@ -181,7 +181,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     let pushed: u32 = 0x40203cu32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401026 call dword ptr ds:[402130h]
+                // 00401026 call dword ptr ds:[402138h]
 
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40102c, kernel32::CreateFileA_stdcall);
@@ -217,7 +217,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     let pushed: u32 = 0xfffffff4u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401042 call dword ptr ds:[402138h]
+                // 00401042 call dword ptr ds:[402140h]
 
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401048, kernel32::GetStdHandle_stdcall);
@@ -357,8 +357,8 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
             }
             0x4010ce => {
-                // 004010ce lea ecx,[esp+48h]
-                regs.ecx = regs.esp.wrapping_add(0x48u32);
+                // 004010ce lea ecx,[esp+20h]
+                regs.ecx = regs.esp.wrapping_add(0x20u32);
                 // 004010d2 push 0
                 {
                     let pushed: u32 = 0x0u32;
@@ -374,9 +374,9 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     let pushed: u32 = 0xeu32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004010d7 push 402062h
+                // 004010d7 push 40206Bh
                 {
-                    let pushed: u32 = 0x402062u32;
+                    let pushed: u32 = 0x40206bu32;
                     push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010dc push eax
@@ -384,7 +384,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     let pushed: u32 = regs.eax;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004010dd call dword ptr ds:[402144h]
+                // 004010dd call dword ptr ds:[40214Ch]
 
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x4010e3, kernel32::WriteFile_stdcall);
@@ -409,8 +409,8 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
             }
             0x4010ed => {
-                // 004010ed lea eax,[esp+48h]
-                regs.eax = regs.esp.wrapping_add(0x48u32);
+                // 004010ed lea eax,[esp+20h]
+                regs.eax = regs.esp.wrapping_add(0x20u32);
                 // 004010f1 push 0
                 {
                     let pushed: u32 = 0x0u32;
@@ -426,9 +426,9 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     let pushed: u32 = 0xeu32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004010f6 push 402062h
+                // 004010f6 push 40206Bh
                 {
-                    let pushed: u32 = 0x402062u32;
+                    let pushed: u32 = 0x40206bu32;
                     push32(&mut regs, &mut mem, pushed);
                 }
                 // 004010fb push ecx
@@ -436,7 +436,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     let pushed: u32 = regs.ecx;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004010fc call dword ptr ds:[402144h]
+                // 004010fc call dword ptr ds:[40214Ch]
 
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401102, kernel32::WriteFile_stdcall);
@@ -449,14 +449,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 pc = 0x401102;
             }
             0x401102 => {
-                // 00401102 call 00401600h
+                // 00401102 call 004016F0h
                 push32(&mut regs, &mut mem, 0x401107);
                 regs.spill(&mut ctx.cpu.regs);
                 if ctx.depth >= ctx.max_depth {
-                    return 0x401600;
+                    return 0x4016f0;
                 }
                 ctx.depth += 1;
-                let ret = f_401600(ctx, 0x401600);
+                let ret = f_4016f0(ctx, 0x4016f0);
                 ctx.depth -= 1;
                 regs.reload(&ctx.cpu.regs);
                 if ret != 0x401107 {
@@ -495,16 +495,16 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 pc = 0x40111e;
             }
             0x40111e => {
-                // 0040111e lea edi,[esp+48h]
-                regs.edi = regs.esp.wrapping_add(0x48u32);
+                // 0040111e lea edi,[esp+20h]
+                regs.edi = regs.esp.wrapping_add(0x20u32);
                 // 00401122 push eax
                 {
                     let pushed: u32 = regs.eax;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401123 push 4020B1h
+                // 00401123 push 4020BAh
                 {
-                    let pushed: u32 = 0x4020b1u32;
+                    let pushed: u32 = 0x4020bau32;
                     push32(&mut regs, &mut mem, pushed);
                 }
                 // 00401128 push edi
@@ -512,7 +512,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401129 call dword ptr ds:[40214Ch]
+                // 00401129 call dword ptr ds:[402154h]
 
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40112f, user32::wsprintfA_stdcall);
@@ -539,9 +539,9 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
             }
             0x401140 => {
                 loop {
-                    // 00401140 cmp byte ptr [esp+esi+49h],0
+                    // 00401140 cmp byte ptr [esp+esi+21h],0
                     sub(
-                        mem.read::<u8>(regs.esp.wrapping_add(regs.esi).wrapping_add(0x49u32)),
+                        mem.read::<u8>(regs.esp.wrapping_add(regs.esi).wrapping_add(0x21u32)),
                         0x0u8,
                         &mut flags,
                     );
@@ -595,7 +595,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     let pushed: u32 = regs.eax;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 0040115d call dword ptr ds:[402144h]
+                // 0040115d call dword ptr ds:[40214Ch]
 
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401163, kernel32::WriteFile_stdcall);
@@ -647,7 +647,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     let pushed: u32 = regs.eax;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401176 call dword ptr ds:[402144h]
+                // 00401176 call dword ptr ds:[40214Ch]
 
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40117c, kernel32::WriteFile_stdcall);
@@ -677,7 +677,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     let pushed: u32 = 0x414868u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 0040118e call dword ptr ds:[402140h]
+                // 0040118e call dword ptr ds:[402148h]
 
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x401194, kernel32::QueryPerformanceFrequency_stdcall);
@@ -695,7 +695,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401195 call dword ptr ds:[40213Ch]
+                // 00401195 call dword ptr ds:[402144h]
 
                 regs.spill(&mut ctx.cpu.regs);
                 ctx.call_builtin(0x40119b, kernel32::QueryPerformanceCounter_stdcall);
@@ -705,10 +705,10 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                // 0040119b mov esi,[esp+48h]
-                regs.esi = mem.read::<u32>(regs.esp.wrapping_add(0x48u32));
-                // 0040119f mov edi,[esp+4Ch]
-                regs.edi = mem.read::<u32>(regs.esp.wrapping_add(0x4cu32));
+                // 0040119b mov esi,[esp+20h]
+                regs.esi = mem.read::<u32>(regs.esp.wrapping_add(0x20u32));
+                // 0040119f mov edi,[esp+24h]
+                regs.edi = mem.read::<u32>(regs.esp.wrapping_add(0x24u32));
                 // 004011a3 fild qword ptr ds:[414868h]
                 f0 = mem.read::<u64>(0x414868u32) as i64 as f64;
                 // 004011a9 fstp qword ptr [esp+4]
@@ -733,14 +733,14 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 pc = 0x4011c0;
             }
             0x4011c0 => {
-                // 004011c0 call 00401600h
+                // 004011c0 call 004016F0h
                 push32(&mut regs, &mut mem, 0x4011c5);
                 regs.spill(&mut ctx.cpu.regs);
                 if ctx.depth >= ctx.max_depth {
-                    return 0x401600;
+                    return 0x4016f0;
                 }
                 ctx.depth += 1;
-                let ret = f_401600(ctx, 0x401600);
+                let ret = f_4016f0(ctx, 0x4016f0);
                 ctx.depth -= 1;
                 regs.reload(&ctx.cpu.regs);
                 if ret != 0x4011c5 {
@@ -760,804 +760,1031 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 }
             }
             0x4011c8 => {
-                // 004011c8 mov [esp+40h],esi
-                mem.write::<u32>(regs.esp.wrapping_add(0x40u32), regs.esi);
-                // 004011cc mov [esp+44h],edi
-                mem.write::<u32>(regs.esp.wrapping_add(0x44u32), regs.edi);
-                // 004011d0 fild qword ptr [esp+40h]
-                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x40u32)) as i64 as f64;
-                // 004011d4 fld qword ptr [esp+4]
+                // 004011c8 mov [esp+88h],esi
+                mem.write::<u32>(regs.esp.wrapping_add(0x88u32), regs.esi);
+                // 004011cf mov [esp+8Ch],edi
+                mem.write::<u32>(regs.esp.wrapping_add(0x8cu32), regs.edi);
+                // 004011d6 fild qword ptr [esp+88h]
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x88u32)) as i64 as f64;
+                // 004011dd fld qword ptr [esp+4]
                 f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
-                // 004011d8 fdivp
+                // 004011e1 fdivp
                 f0 = f0 / f1;
 
-                // 004011da fstp qword ptr [esp+4]
+                // 004011e3 fstp qword ptr [esp+4]
                 mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
 
-                // 004011de mov esi,ds:[403084h]
+                // 004011e7 mov esi,ds:[403084h]
                 regs.esi = mem.read::<u32>(0x403084u32);
-                // 004011e4 mov eax,ds:[414868h]
+                // 004011ed mov eax,ds:[414868h]
                 regs.eax = mem.read::<u32>(0x414868u32);
-                // 004011e9 or eax,ds:[41486Ch]
+                // 004011f2 or eax,ds:[41486Ch]
                 regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
-                // 004011ef jne short 004011FCh
+                // 004011f8 jne short 00401205h
                 if !flags.contains(Flags::ZF) {
-                    pc = 0x4011fc;
+                    pc = 0x401205;
                 } else {
-                    pc = 0x4011f1;
+                    pc = 0x4011fa;
                 }
             }
-            0x4011f1 => {
-                // 004011f1 push 414868h
+            0x4011fa => {
+                // 004011fa push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004011f6 call dword ptr ds:[402140h]
+                // 004011ff call dword ptr ds:[402148h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x4011fc, kernel32::QueryPerformanceFrequency_stdcall);
+                ctx.call_builtin(0x401205, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x4011fc;
+                pc = 0x401205;
             }
-            0x4011fc => {
-                // 004011fc lea edi,[esp+48h]
-                regs.edi = regs.esp.wrapping_add(0x48u32);
-                // 00401200 push edi
+            0x401205 => {
+                // 00401205 lea edi,[esp+20h]
+                regs.edi = regs.esp.wrapping_add(0x20u32);
+                // 00401209 push edi
                 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401201 call dword ptr ds:[40213Ch]
+                // 0040120a call dword ptr ds:[402144h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401207, kernel32::QueryPerformanceCounter_stdcall);
+                ctx.call_builtin(0x401210, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                // 00401207 fild qword ptr [esp+48h]
-                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
-                // 0040120b fild qword ptr ds:[414868h]
+                // 00401210 fild qword ptr [esp+20h]
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
+                // 00401214 fild qword ptr ds:[414868h]
                 f1 = mem.read::<u64>(0x414868u32) as i64 as f64;
-                // 00401211 fdivp
+                // 0040121a fdivp
                 f0 = f0 / f1;
 
-                // 00401213 fld qword ptr [esp+4]
+                // 0040121c fld qword ptr [esp+4]
                 f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
-                // 00401217 fsubp
+                // 00401220 fsubp
                 f0 = f0 - f1;
 
-                // 00401219 sub esp,10h
+                // 00401222 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
-                // 0040121c mov [esp+0Ch],esi
+                // 00401225 mov [esp+0Ch],esi
                 mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
-                // 00401220 fstp qword ptr [esp]
+                // 00401229 fstp qword ptr [esp]
                 mem.write::<f64>(regs.esp, f0);
 
-                // 00401223 mov dword ptr [esp+8],0
+                // 0040122c mov dword ptr [esp+8],0
                 mem.write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
-                // 0040122b mov ecx,402046h
+                // 00401234 mov ecx,402046h
                 regs.ecx = 0x402046u32;
-                // 00401230 mov edx,186A000h
+                // 00401239 mov edx,186A000h
                 regs.edx = 0x186a000u32;
-                // 00401235 call 00401640h
-                push32(&mut regs, &mut mem, 0x40123a);
+                // 0040123e call 00401730h
+                push32(&mut regs, &mut mem, 0x401243);
                 regs.spill(&mut ctx.cpu.regs);
                 if ctx.depth >= ctx.max_depth {
-                    return 0x401640;
+                    return 0x401730;
                 }
                 ctx.depth += 1;
-                let ret = f_401640(ctx, 0x401640);
+                let ret = f_401730(ctx, 0x401730);
                 ctx.depth -= 1;
                 regs.reload(&ctx.cpu.regs);
-                if ret != 0x40123a {
+                if ret != 0x401243 {
                     return ret;
                 }
 
-                pc = 0x40123a;
+                pc = 0x401243;
             }
-            0x40123a => {
-                // 0040123a add esp,10h
+            0x401243 => {
+                // 00401243 add esp,10h
                 regs.esp = add(regs.esp, 0x10u32, &mut flags);
-                // 0040123d mov eax,ds:[414868h]
+                // 00401246 mov eax,ds:[414868h]
                 regs.eax = mem.read::<u32>(0x414868u32);
-                // 00401242 or eax,ds:[41486Ch]
+                // 0040124b or eax,ds:[41486Ch]
                 regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
-                // 00401248 jne short 00401255h
+                // 00401251 jne short 0040125Eh
                 if !flags.contains(Flags::ZF) {
-                    pc = 0x401255;
+                    pc = 0x40125e;
                 } else {
-                    pc = 0x40124a;
+                    pc = 0x401253;
                 }
             }
-            0x40124a => {
-                // 0040124a push 414868h
+            0x401253 => {
+                // 00401253 push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 0040124f call dword ptr ds:[402140h]
+                // 00401258 call dword ptr ds:[402148h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401255, kernel32::QueryPerformanceFrequency_stdcall);
+                ctx.call_builtin(0x40125e, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x401255;
+                pc = 0x40125e;
             }
-            0x401255 => {
-                // 00401255 push edi
+            0x40125e => {
+                // 0040125e push edi
                 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401256 call dword ptr ds:[40213Ch]
+                // 0040125f call dword ptr ds:[402144h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x40125c, kernel32::QueryPerformanceCounter_stdcall);
+                ctx.call_builtin(0x401265, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                // 0040125c mov eax,[esp+48h]
-                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x48u32));
-                // 00401260 mov [esp+10h],eax
+                // 00401265 mov eax,[esp+20h]
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x20u32));
+                // 00401269 mov [esp+10h],eax
                 mem.write::<u32>(regs.esp.wrapping_add(0x10u32), regs.eax);
-                // 00401264 mov eax,[esp+4Ch]
-                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x4cu32));
-                // 00401268 mov [esp+18h],eax
+                // 0040126d mov eax,[esp+24h]
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x24u32));
+                // 00401271 mov [esp+18h],eax
                 mem.write::<u32>(regs.esp.wrapping_add(0x18u32), regs.eax);
-                // 0040126c mov eax,ds:[41486Ch]
+                // 00401275 mov eax,ds:[41486Ch]
                 regs.eax = mem.read::<u32>(0x41486cu32);
-                // 00401271 mov ecx,ds:[414868h]
+                // 0040127a mov ecx,ds:[414868h]
                 regs.ecx = mem.read::<u32>(0x414868u32);
-                // 00401277 mov [esp+4],eax
+                // 00401280 mov [esp+4],eax
                 mem.write::<u32>(regs.esp.wrapping_add(0x4u32), regs.eax);
-                // 0040127b mov [esp+3Ch],eax
-                mem.write::<u32>(regs.esp.wrapping_add(0x3cu32), regs.eax);
-                // 0040127f mov [esp+0Ch],ecx
+                // 00401284 mov [esp+84h],eax
+                mem.write::<u32>(regs.esp.wrapping_add(0x84u32), regs.eax);
+                // 0040128b mov [esp+0Ch],ecx
                 mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.ecx);
-                // 00401283 mov [esp+38h],ecx
-                mem.write::<u32>(regs.esp.wrapping_add(0x38u32), regs.ecx);
-                // 00401287 fild qword ptr [esp+38h]
-                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x38u32)) as i64 as f64;
-                // 0040128b xor ecx,ecx
+                // 0040128f mov [esp+80h],ecx
+                mem.write::<u32>(regs.esp.wrapping_add(0x80u32), regs.ecx);
+                // 00401296 fild qword ptr [esp+80h]
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x80u32)) as i64 as f64;
+                // 0040129d xor ecx,ecx
                 regs.ecx = xor(regs.ecx, regs.ecx, &mut flags);
-                // 0040128d nop
-                // 0040128e nop
-                // 0040128f nop
-                pc = 0x401290;
-            }
-            0x401290 => {
-                // 00401290 mov edx,ecx
-                regs.edx = regs.ecx;
-                // 00401292 shl edx,0Ch
-                regs.edx = shl(regs.edx, 0xcu8, &mut flags);
-                // 00401295 mov eax,ecx
-                regs.eax = regs.ecx;
-                // 00401297 shl eax,0Ah
-                regs.eax = shl(regs.eax, 0xau8, &mut flags);
-                // 0040129a mov esi,0FFFFF600h
-                regs.esi = 0xfffff600u32;
                 // 0040129f nop
                 pc = 0x4012a0;
             }
             0x4012a0 => {
+                // 004012a0 mov edx,ecx
+                regs.edx = regs.ecx;
+                // 004012a2 shl edx,0Ch
+                regs.edx = shl(regs.edx, 0xcu8, &mut flags);
+                // 004012a5 mov eax,ecx
+                regs.eax = regs.ecx;
+                // 004012a7 shl eax,0Ah
+                regs.eax = shl(regs.eax, 0xau8, &mut flags);
+                // 004012aa mov esi,0FFFFF600h
+                regs.esi = 0xfffff600u32;
+                // 004012af nop
+                pc = 0x4012b0;
+            }
+            0x4012b0 => {
                 loop {
-                    // 004012a0 mov edi,edx
+                    // 004012b0 mov edi,edx
                     regs.edi = regs.edx;
-                    // 004012a2 shr edi,8
+                    // 004012b2 shr edi,8
                     regs.edi = shr(regs.edi, 0x8u8, &mut flags);
-                    // 004012a5 and edi,0FF00h
+                    // 004012b5 and edi,0FF00h
                     regs.edi = and(regs.edi, 0xff00u32, &mut flags);
-                    // 004012ab mov ebx,eax
+                    // 004012bb mov ebx,eax
                     regs.ebx = regs.eax;
-                    // 004012ad shr ebx,10h
+                    // 004012bd shr ebx,10h
                     regs.ebx = shr(regs.ebx, 0x10u8, &mut flags);
-                    // 004012b0 movzx ebx,bl
+                    // 004012c0 movzx ebx,bl
                     regs.ebx = regs.get_bl() as _;
-                    // 004012b3 movzx edi,byte ptr [edi+ebx+404860h]
+                    // 004012c3 movzx edi,byte ptr [edi+ebx+404860h]
                     regs.edi = mem
                         .read::<u8>(regs.edi.wrapping_add(regs.ebx).wrapping_add(0x404860u32))
                         as _;
-                    // 004012bb mov edi,[edi*4+404460h]
+                    // 004012cb mov edi,[edi*4+404460h]
                     regs.edi = mem.read::<u32>((regs.edi * 4).wrapping_add(0x404460u32));
-                    // 004012c2 mov [esi+403A40h],edi
+                    // 004012d2 mov [esi+403A40h],edi
                     mem.write::<u32>(regs.esi.wrapping_add(0x403a40u32), regs.edi);
-                    // 004012c8 add eax,13579h
+                    // 004012d8 add eax,13579h
                     regs.eax = add(regs.eax, 0x13579u32, &mut flags);
-                    // 004012cd add edx,2468h
+                    // 004012dd add edx,2468h
                     regs.edx = add(regs.edx, 0x2468u32, &mut flags);
-                    // 004012d3 add esi,4
+                    // 004012e3 add esi,4
                     regs.esi = add(regs.esi, 0x4u32, &mut flags);
-                    // 004012d6 jne short 004012A0h
+                    // 004012e6 jne short 004012B0h
                     if !flags.contains(Flags::ZF) {
                         continue;
                     }
                     break;
                 }
-                pc = 0x4012d8;
+                pc = 0x4012e8;
             }
-            0x4012d8 => {
-                // 004012d8 inc ecx
+            0x4012e8 => {
+                // 004012e8 inc ecx
                 regs.ecx = inc(regs.ecx, &mut flags);
-                // 004012d9 cmp ecx,30D40h
+                // 004012e9 cmp ecx,30D40h
                 sub(regs.ecx, 0x30d40u32, &mut flags);
-                // 004012df jne short 00401290h
+                // 004012ef jne short 004012A0h
                 if !flags.contains(Flags::ZF) {
-                    pc = 0x401290;
+                    pc = 0x4012a0;
                 } else {
-                    pc = 0x4012e1;
+                    pc = 0x4012f1;
                 }
             }
-            0x4012e1 => {
-                // 004012e1 mov eax,[esp+10h]
+            0x4012f1 => {
+                // 004012f1 mov eax,[esp+10h]
                 regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x10u32));
-                // 004012e5 mov [esp+30h],eax
-                mem.write::<u32>(regs.esp.wrapping_add(0x30u32), regs.eax);
-                // 004012e9 mov eax,[esp+18h]
+                // 004012f5 mov [esp+78h],eax
+                mem.write::<u32>(regs.esp.wrapping_add(0x78u32), regs.eax);
+                // 004012f9 mov eax,[esp+18h]
                 regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x18u32));
-                // 004012ed mov [esp+34h],eax
-                mem.write::<u32>(regs.esp.wrapping_add(0x34u32), regs.eax);
-                // 004012f1 fild qword ptr [esp+30h]
-                f1 = mem.read::<u64>(regs.esp.wrapping_add(0x30u32)) as i64 as f64;
-                // 004012f5 fdivrp
+                // 004012fd mov [esp+7Ch],eax
+                mem.write::<u32>(regs.esp.wrapping_add(0x7cu32), regs.eax);
+                // 00401301 fild qword ptr [esp+78h]
+                f1 = mem.read::<u64>(regs.esp.wrapping_add(0x78u32)) as i64 as f64;
+                // 00401305 fdivrp
                 f0 = f1 / f0;
 
-                // 004012f7 fstp qword ptr [esp+10h]
+                // 00401307 fstp qword ptr [esp+10h]
                 mem.write::<f64>(regs.esp.wrapping_add(0x10u32), f0);
 
-                // 004012fb mov esi,ds:[4030C4h]
+                // 0040130b mov esi,ds:[4030C4h]
                 regs.esi = mem.read::<u32>(0x4030c4u32);
-                // 00401301 mov eax,[esp+0Ch]
+                // 00401311 mov eax,[esp+0Ch]
                 regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0xcu32));
-                // 00401305 or eax,[esp+4]
+                // 00401315 or eax,[esp+4]
                 regs.eax = or(
                     regs.eax,
                     mem.read::<u32>(regs.esp.wrapping_add(0x4u32)),
                     &mut flags,
                 );
-                // 00401309 jne short 00401316h
+                // 00401319 jne short 00401326h
                 if !flags.contains(Flags::ZF) {
-                    pc = 0x401316;
+                    pc = 0x401326;
                 } else {
-                    pc = 0x40130b;
+                    pc = 0x40131b;
                 }
             }
-            0x40130b => {
-                // 0040130b push 414868h
+            0x40131b => {
+                // 0040131b push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401310 call dword ptr ds:[402140h]
+                // 00401320 call dword ptr ds:[402148h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401316, kernel32::QueryPerformanceFrequency_stdcall);
+                ctx.call_builtin(0x401326, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x401316;
+                pc = 0x401326;
             }
-            0x401316 => {
-                // 00401316 lea edi,[esp+48h]
-                regs.edi = regs.esp.wrapping_add(0x48u32);
-                // 0040131a push edi
+            0x401326 => {
+                // 00401326 lea edi,[esp+20h]
+                regs.edi = regs.esp.wrapping_add(0x20u32);
+                // 0040132a push edi
                 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 0040131b call dword ptr ds:[40213Ch]
+                // 0040132b call dword ptr ds:[402144h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401321, kernel32::QueryPerformanceCounter_stdcall);
+                ctx.call_builtin(0x401331, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                // 00401321 fild qword ptr [esp+48h]
-                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
-                // 00401325 fild qword ptr ds:[414868h]
+                // 00401331 fild qword ptr [esp+20h]
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
+                // 00401335 fild qword ptr ds:[414868h]
                 f1 = mem.read::<u64>(0x414868u32) as i64 as f64;
-                // 0040132b fdivp
+                // 0040133b fdivp
                 f0 = f0 / f1;
 
-                // 0040132d fld qword ptr [esp+10h]
+                // 0040133d fld qword ptr [esp+10h]
                 f1 = mem.read::<f64>(regs.esp.wrapping_add(0x10u32));
-                // 00401331 fsubp
+                // 00401341 fsubp
                 f0 = f0 - f1;
 
-                // 00401333 sub esp,10h
+                // 00401343 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
-                // 00401336 mov [esp+0Ch],esi
+                // 00401346 mov [esp+0Ch],esi
                 mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
-                // 0040133a fstp qword ptr [esp]
+                // 0040134a fstp qword ptr [esp]
                 mem.write::<f64>(regs.esp, f0);
 
-                // 0040133d mov dword ptr [esp+8],0
+                // 0040134d mov dword ptr [esp+8],0
                 mem.write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
-                // 00401345 mov ecx,40204Fh
+                // 00401355 mov ecx,40204Fh
                 regs.ecx = 0x40204fu32;
-                // 0040134a mov edx,7A12000h
+                // 0040135a mov edx,7A12000h
                 regs.edx = 0x7a12000u32;
-                // 0040134f call 00401640h
-                push32(&mut regs, &mut mem, 0x401354);
+                // 0040135f call 00401730h
+                push32(&mut regs, &mut mem, 0x401364);
                 regs.spill(&mut ctx.cpu.regs);
                 if ctx.depth >= ctx.max_depth {
-                    return 0x401640;
+                    return 0x401730;
                 }
                 ctx.depth += 1;
-                let ret = f_401640(ctx, 0x401640);
+                let ret = f_401730(ctx, 0x401730);
                 ctx.depth -= 1;
                 regs.reload(&ctx.cpu.regs);
-                if ret != 0x401354 {
+                if ret != 0x401364 {
                     return ret;
                 }
 
-                pc = 0x401354;
-            }
-            0x401354 => {
-                // 00401354 add esp,10h
-                regs.esp = add(regs.esp, 0x10u32, &mut flags);
-                // 00401357 mov eax,ds:[414868h]
-                regs.eax = mem.read::<u32>(0x414868u32);
-                // 0040135c or eax,ds:[41486Ch]
-                regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
-                // 00401362 jne short 0040136Fh
-                if !flags.contains(Flags::ZF) {
-                    pc = 0x40136f;
-                } else {
-                    pc = 0x401364;
-                }
+                pc = 0x401364;
             }
             0x401364 => {
-                // 00401364 push 414868h
+                // 00401364 add esp,10h
+                regs.esp = add(regs.esp, 0x10u32, &mut flags);
+                // 00401367 mov eax,ds:[414868h]
+                regs.eax = mem.read::<u32>(0x414868u32);
+                // 0040136c or eax,ds:[41486Ch]
+                regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
+                // 00401372 jne short 0040137Fh
+                if !flags.contains(Flags::ZF) {
+                    pc = 0x40137f;
+                } else {
+                    pc = 0x401374;
+                }
+            }
+            0x401374 => {
+                // 00401374 push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401369 call dword ptr ds:[402140h]
+                // 00401379 call dword ptr ds:[402148h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x40136f, kernel32::QueryPerformanceFrequency_stdcall);
+                ctx.call_builtin(0x40137f, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x40136f;
+                pc = 0x40137f;
             }
-            0x40136f => {
-                // 0040136f push edi
+            0x40137f => {
+                // 0040137f push edi
                 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401370 call dword ptr ds:[40213Ch]
+                // 00401380 call dword ptr ds:[402144h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401376, kernel32::QueryPerformanceCounter_stdcall);
+                ctx.call_builtin(0x401386, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                // 00401376 mov ecx,[esp+48h]
-                regs.ecx = mem.read::<u32>(regs.esp.wrapping_add(0x48u32));
-                // 0040137a mov edx,[esp+4Ch]
-                regs.edx = mem.read::<u32>(regs.esp.wrapping_add(0x4cu32));
-                // 0040137e fild qword ptr ds:[414868h]
+                // 00401386 mov esi,[esp+20h]
+                regs.esi = mem.read::<u32>(regs.esp.wrapping_add(0x20u32));
+                // 0040138a mov edi,[esp+24h]
+                regs.edi = mem.read::<u32>(regs.esp.wrapping_add(0x24u32));
+                // 0040138e fild qword ptr ds:[414868h]
                 f0 = mem.read::<u64>(0x414868u32) as i64 as f64;
-                // 00401384 fstp qword ptr [esp+4]
+                // 00401394 fstp qword ptr [esp+4]
                 mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
 
-                // 00401388 fld dword ptr ds:[402000h]
-                f0 = mem.read::<f32>(0x402000u32) as f64;
-                // 0040138e fldz
-                f1 = 0.0;
-                // 00401390 xor esi,esi
-                regs.esi = xor(regs.esi, regs.esi, &mut flags);
-                // 00401392 fld dword ptr ds:[402004h]
-                f2 = mem.read::<f32>(0x402004u32) as f64;
-                // 00401398 fld1
-                f3 = 1.0;
-                // 0040139a mov ebx,0FECED300h
-                regs.ebx = 0xfeced300u32;
-                // 0040139f fld dword ptr ds:[402030h]
-                f4 = mem.read::<f32>(0x402030u32) as f64;
-                // 004013a5 jmp short 004013C4h
-                pc = 0x4013c4;
+                // 00401398 xor ebx,ebx
+                regs.ebx = xor(regs.ebx, regs.ebx, &mut flags);
+                // 0040139a nop
+                // 0040139b nop
+                // 0040139c nop
+                // 0040139d nop
+                // 0040139e nop
+                // 0040139f nop
+                pc = 0x4013a0;
             }
-            0x4013b0 => {
-                // 004013b0 fstp st(1)
+            0x4013a0 => {
+                // 004013a0 mov eax,ebx
+                regs.eax = regs.ebx;
+                // 004013a2 and eax,0FF00h
+                regs.eax = and(regs.eax, 0xff00u32, &mut flags);
+                // 004013a7 lea eax,[eax+404860h]
+                regs.eax = regs.eax.wrapping_add(0x404860u32);
+                // 004013ad push 280h
+                {
+                    let pushed: u32 = 0x280u32;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 004013b2 push 404460h
+                {
+                    let pushed: u32 = 0x404460u32;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 004013b7 push eax
+                {
+                    let pushed: u32 = regs.eax;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 004013b8 push 403040h
+                {
+                    let pushed: u32 = 0x403040u32;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 004013bd call 00401860h
+                push32(&mut regs, &mut mem, 0x4013c2);
+                regs.spill(&mut ctx.cpu.regs);
+                if ctx.depth >= ctx.max_depth {
+                    return 0x401860;
+                }
+                ctx.depth += 1;
+                let ret = f_401860(ctx, 0x401860);
+                ctx.depth -= 1;
+                regs.reload(&ctx.cpu.regs);
+                if ret != 0x4013c2 {
+                    return ret;
+                }
+
+                pc = 0x4013c2;
+            }
+            0x4013c2 => {
+                // 004013c2 add esp,10h
+                regs.esp = add(regs.esp, 0x10u32, &mut flags);
+                // 004013c5 inc ebx
+                regs.ebx = inc(regs.ebx, &mut flags);
+                // 004013c6 cmp ebx,30D40h
+                sub(regs.ebx, 0x30d40u32, &mut flags);
+                // 004013cc jne short 004013A0h
+                if !flags.contains(Flags::ZF) {
+                    pc = 0x4013a0;
+                } else {
+                    pc = 0x4013ce;
+                }
+            }
+            0x4013ce => {
+                // 004013ce mov [esp+70h],esi
+                mem.write::<u32>(regs.esp.wrapping_add(0x70u32), regs.esi);
+                // 004013d2 mov [esp+74h],edi
+                mem.write::<u32>(regs.esp.wrapping_add(0x74u32), regs.edi);
+                // 004013d6 fild qword ptr [esp+70h]
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x70u32)) as i64 as f64;
+                // 004013da fld qword ptr [esp+4]
+                f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
+                // 004013de fdivp
+                f0 = f0 / f1;
+
+                // 004013e0 fstp qword ptr [esp+4]
+                mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+
+                // 004013e4 mov esi,ds:[4030C4h]
+                regs.esi = mem.read::<u32>(0x4030c4u32);
+                // 004013ea mov eax,ds:[414868h]
+                regs.eax = mem.read::<u32>(0x414868u32);
+                // 004013ef or eax,ds:[41486Ch]
+                regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
+                // 004013f5 jne short 00401402h
+                if !flags.contains(Flags::ZF) {
+                    pc = 0x401402;
+                } else {
+                    pc = 0x4013f7;
+                }
+            }
+            0x4013f7 => {
+                // 004013f7 push 414868h
+                {
+                    let pushed: u32 = 0x414868u32;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 004013fc call dword ptr ds:[402148h]
+
+                regs.spill(&mut ctx.cpu.regs);
+                ctx.call_builtin(0x401402, kernel32::QueryPerformanceFrequency_stdcall);
+                regs.reload(&ctx.cpu.regs);
+                if ctx.redirect != 0 {
+                    ctx.unwinding = true;
+                    return std::mem::take(&mut ctx.redirect);
+                }
+
+                pc = 0x401402;
+            }
+            0x401402 => {
+                // 00401402 lea edi,[esp+20h]
+                regs.edi = regs.esp.wrapping_add(0x20u32);
+                // 00401406 push edi
+                {
+                    let pushed: u32 = regs.edi;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 00401407 call dword ptr ds:[402144h]
+
+                regs.spill(&mut ctx.cpu.regs);
+                ctx.call_builtin(0x40140d, kernel32::QueryPerformanceCounter_stdcall);
+                regs.reload(&ctx.cpu.regs);
+                if ctx.redirect != 0 {
+                    ctx.unwinding = true;
+                    return std::mem::take(&mut ctx.redirect);
+                }
+
+                // 0040140d fild qword ptr [esp+20h]
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
+                // 00401411 fild qword ptr ds:[414868h]
+                f1 = mem.read::<u64>(0x414868u32) as i64 as f64;
+                // 00401417 fdivp
+                f0 = f0 / f1;
+
+                // 00401419 fld qword ptr [esp+4]
+                f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
+                // 0040141d fsubp
+                f0 = f0 - f1;
+
+                // 0040141f sub esp,10h
+                regs.esp = sub(regs.esp, 0x10u32, &mut flags);
+                // 00401422 mov [esp+0Ch],esi
+                mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
+                // 00401426 fstp qword ptr [esp]
+                mem.write::<f64>(regs.esp, f0);
+
+                // 00401429 mov dword ptr [esp+8],0
+                mem.write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
+                // 00401431 mov ecx,402058h
+                regs.ecx = 0x402058u32;
+                // 00401436 mov edx,7A12000h
+                regs.edx = 0x7a12000u32;
+                // 0040143b call 00401730h
+                push32(&mut regs, &mut mem, 0x401440);
+                regs.spill(&mut ctx.cpu.regs);
+                if ctx.depth >= ctx.max_depth {
+                    return 0x401730;
+                }
+                ctx.depth += 1;
+                let ret = f_401730(ctx, 0x401730);
+                ctx.depth -= 1;
+                regs.reload(&ctx.cpu.regs);
+                if ret != 0x401440 {
+                    return ret;
+                }
+
+                pc = 0x401440;
+            }
+            0x401440 => {
+                // 00401440 add esp,10h
+                regs.esp = add(regs.esp, 0x10u32, &mut flags);
+                // 00401443 mov eax,ds:[414868h]
+                regs.eax = mem.read::<u32>(0x414868u32);
+                // 00401448 or eax,ds:[41486Ch]
+                regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
+                // 0040144e jne short 0040145Bh
+                if !flags.contains(Flags::ZF) {
+                    pc = 0x40145b;
+                } else {
+                    pc = 0x401450;
+                }
+            }
+            0x401450 => {
+                // 00401450 push 414868h
+                {
+                    let pushed: u32 = 0x414868u32;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 00401455 call dword ptr ds:[402148h]
+
+                regs.spill(&mut ctx.cpu.regs);
+                ctx.call_builtin(0x40145b, kernel32::QueryPerformanceFrequency_stdcall);
+                regs.reload(&ctx.cpu.regs);
+                if ctx.redirect != 0 {
+                    ctx.unwinding = true;
+                    return std::mem::take(&mut ctx.redirect);
+                }
+
+                pc = 0x40145b;
+            }
+            0x40145b => {
+                // 0040145b push edi
+                {
+                    let pushed: u32 = regs.edi;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 0040145c call dword ptr ds:[402144h]
+
+                regs.spill(&mut ctx.cpu.regs);
+                ctx.call_builtin(0x401462, kernel32::QueryPerformanceCounter_stdcall);
+                regs.reload(&ctx.cpu.regs);
+                if ctx.redirect != 0 {
+                    ctx.unwinding = true;
+                    return std::mem::take(&mut ctx.redirect);
+                }
+
+                // 00401462 mov ecx,[esp+20h]
+                regs.ecx = mem.read::<u32>(regs.esp.wrapping_add(0x20u32));
+                // 00401466 mov edx,[esp+24h]
+                regs.edx = mem.read::<u32>(regs.esp.wrapping_add(0x24u32));
+                // 0040146a fild qword ptr ds:[414868h]
+                f0 = mem.read::<u64>(0x414868u32) as i64 as f64;
+                // 00401470 fstp qword ptr [esp+4]
+                mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
+
+                // 00401474 fld dword ptr ds:[402000h]
+                f0 = mem.read::<f32>(0x402000u32) as f64;
+                // 0040147a fldz
+                f1 = 0.0;
+                // 0040147c xor esi,esi
+                regs.esi = xor(regs.esi, regs.esi, &mut flags);
+                // 0040147e fld dword ptr ds:[402004h]
+                f2 = mem.read::<f32>(0x402004u32) as f64;
+                // 00401484 fld1
+                f3 = 1.0;
+                // 00401486 mov ebx,0FECED300h
+                regs.ebx = 0xfeced300u32;
+                // 0040148b fld dword ptr ds:[402030h]
+                f4 = mem.read::<f32>(0x402030u32) as f64;
+                // 00401491 jmp short 004014B4h
+                pc = 0x4014b4;
+            }
+            0x4014a0 => {
+                // 004014a0 fstp st(1)
                 f4 = f5;
 
-                // 004013b2 movzx eax,byte ptr [esp+48h]
-                regs.eax = mem.read::<u8>(regs.esp.wrapping_add(0x48u32)) as _;
-                // 004013b7 add esi,eax
+                // 004014a2 movzx eax,byte ptr [esp+20h]
+                regs.eax = mem.read::<u8>(regs.esp.wrapping_add(0x20u32)) as _;
+                // 004014a7 add esi,eax
                 regs.esi = add(regs.esi, regs.eax, &mut flags);
-                // 004013b9 inc ebx
+                // 004014a9 inc ebx
                 regs.ebx = inc(regs.ebx, &mut flags);
-                // 004013ba fxch st(3)
+                // 004014aa fxch st(3)
                 let t = f4;
                 f4 = f1;
                 f1 = t;
-                // 004013bc fxch st(4)
+                // 004014ac fxch st(4)
                 let t = f4;
                 f4 = f0;
                 f0 = t;
-                // 004013be fxch st(2)
+                // 004014ae fxch st(2)
                 let t = f4;
                 f4 = f2;
                 f2 = t;
-                // 004013c0 fxch
+                // 004014b0 fxch
                 let t = f4;
                 f4 = f3;
                 f3 = t;
-                // 004013c2 je short 00401440h
+                // 004014b2 je short 00401530h
                 if flags.contains(Flags::ZF) {
-                    pc = 0x401440;
+                    pc = 0x401530;
                 } else {
-                    pc = 0x4013c4;
+                    pc = 0x4014b4;
                 }
             }
-            0x4013c4 => {
-                // 004013c4 fld st(2)
+            0x4014b4 => {
+                // 004014b4 fld st(2)
                 f5 = f2;
-                // 004013c6 fmul dword ptr ds:[402008h]
+                // 004014b6 fmul dword ptr ds:[402008h]
                 f5 = f5 * mem.read::<f32>(0x402008u32) as f64;
-                // 004013cc fld st(2)
+                // 004014bc fld st(2)
                 f6 = f3;
-                // 004013ce fmul dword ptr ds:[40200Ch]
+                // 004014be fmul dword ptr ds:[40200Ch]
                 f6 = f6 * mem.read::<f32>(0x40200cu32) as f64;
-                // 004013d4 faddp
+                // 004014c4 faddp
                 f5 = f5 + f6;
 
-                // 004013d6 fld st(5)
+                // 004014c6 fld st(5)
                 f6 = f0;
-                // 004013d8 fmul dword ptr ds:[402010h]
+                // 004014c8 fmul dword ptr ds:[402010h]
                 f6 = f6 * mem.read::<f32>(0x402010u32) as f64;
-                // 004013de fxch st(4)
+                // 004014ce fxch st(4)
                 let t = f6;
                 f6 = f2;
                 f2 = t;
-                // 004013e0 fmul dword ptr ds:[402014h]
+                // 004014d0 fmul dword ptr ds:[402014h]
                 f6 = f6 * mem.read::<f32>(0x402014u32) as f64;
-                // 004013e6 faddp st(4),st
+                // 004014d6 faddp st(4),st
                 f2 = f2 + f6;
 
-                // 004013e8 fxch st(2)
+                // 004014d8 fxch st(2)
                 let t = f5;
                 f5 = f3;
                 f3 = t;
-                // 004013ea fmul dword ptr ds:[402018h]
+                // 004014da fmul dword ptr ds:[402018h]
                 f5 = f5 * mem.read::<f32>(0x402018u32) as f64;
-                // 004013f0 fxch st(5)
+                // 004014e0 fxch st(5)
                 let t = f5;
                 f5 = f0;
                 f0 = t;
-                // 004013f2 fmul dword ptr ds:[40201Ch]
+                // 004014e2 fmul dword ptr ds:[40201Ch]
                 f5 = f5 * mem.read::<f32>(0x40201cu32) as f64;
-                // 004013f8 faddp st(5),st
+                // 004014e8 faddp st(5),st
                 f0 = f0 + f5;
 
-                // 004013fa fxch
+                // 004014ea fxch
                 let t = f4;
                 f4 = f3;
                 f3 = t;
-                // 004013fc fadd dword ptr ds:[402020h]
+                // 004014ec fadd dword ptr ds:[402020h]
                 f4 = f4 + mem.read::<f32>(0x402020u32) as f64;
-                // 00401402 fxch st(2)
+                // 004014f2 fxch st(2)
                 let t = f4;
                 f4 = f2;
                 f2 = t;
-                // 00401404 fadd dword ptr ds:[402024h]
+                // 004014f4 fadd dword ptr ds:[402024h]
                 f4 = f4 + mem.read::<f32>(0x402024u32) as f64;
-                // 0040140a fxch st(4)
+                // 004014fa fxch st(4)
                 let t = f4;
                 f4 = f0;
                 f0 = t;
-                // 0040140c fadd dword ptr ds:[402028h]
+                // 004014fc fadd dword ptr ds:[402028h]
                 f4 = f4 + mem.read::<f32>(0x402028u32) as f64;
-                // 00401412 fld st(2)
+                // 00401502 fld st(2)
                 f5 = f2;
-                // 00401414 fmul st,st(5)
+                // 00401504 fmul st,st(5)
                 f5 = f5 * f0;
-                // 00401416 fadd st,st(1)
+                // 00401506 fadd st,st(1)
                 f5 = f5 + f4;
-                // 00401418 faddp st(4),st
+                // 00401508 faddp st(4),st
                 f1 = f1 + f5;
 
-                // 0040141a fld st(3)
+                // 0040150a fld st(3)
                 f5 = f1;
-                // 0040141c fmul dword ptr ds:[40202Ch]
+                // 0040150c fmul dword ptr ds:[40202Ch]
                 f5 = f5 * mem.read::<f32>(0x40202cu32) as f64;
-                // 00401422 fistp dword ptr [esp+48h]
+                // 00401512 fistp dword ptr [esp+20h]
                 mem.write::<u32>(
-                    regs.esp.wrapping_add(0x48u32),
+                    regs.esp.wrapping_add(0x20u32),
                     ctx.cpu.fpu.to_i32(f5) as u32,
                 );
 
-                // 00401426 fxch st(3)
+                // 00401516 fxch st(3)
                 let t = f4;
                 f4 = f1;
                 f1 = t;
-                // 00401428 fucom
+                // 00401518 fucom
                 fcc = FPU::compared(f4.partial_cmp(&(f3)));
-                // 0040142a fnstsw ax
+                // 0040151a fnstsw ax
                 regs.set_ax(fcc);
-                // 0040142c sahf
+                // 0040151c sahf
                 let ah = regs.get_ah() as u32;
                 flags.set(Flags::SF, ah & 0x80 != 0);
                 flags.set(Flags::ZF, ah & 0x40 != 0);
                 flags.set(Flags::PF, ah & 0x04 != 0);
                 flags.set(Flags::CF, ah & 0x01 != 0);
-                // 0040142d fldz
+                // 0040151d fldz
                 f5 = 0.0;
-                // 0040142f ja near ptr 004013B0h
+                // 0040151f ja near ptr 004014A0h
                 if !flags.contains(Flags::CF) && !flags.contains(Flags::ZF) {
-                    pc = 0x4013b0;
+                    pc = 0x4014a0;
                 } else {
-                    pc = 0x401435;
+                    pc = 0x401525;
                 }
             }
-            0x401435 => {
-                // 00401435 fstp st(0)
+            0x401525 => {
+                // 00401525 fstp st(0)
                 f5 = f5;
 
-                // 00401437 fldz
+                // 00401527 fldz
                 f5 = 0.0;
-                // 00401439 fxch
+                // 00401529 fxch
                 let t = f5;
                 f5 = f4;
                 f4 = t;
-                // 0040143b jmp near ptr 004013B0h
-                pc = 0x4013b0;
+                // 0040152b jmp near ptr 004014A0h
+                pc = 0x4014a0;
             }
-            0x401440 => {
-                // 00401440 fstp st(3)
+            0x401530 => {
+                // 00401530 fstp st(3)
                 f1 = f4;
 
-                // 00401442 fstp st(3)
+                // 00401532 fstp st(3)
                 f0 = f3;
 
-                // 00401444 fstp st(1)
+                // 00401534 fstp st(1)
                 f1 = f2;
 
-                // 00401446 fstp st(1)
+                // 00401536 fstp st(1)
                 f0 = f1;
 
-                // 00401448 fstp st(0)
+                // 00401538 fstp st(0)
                 f0 = f0;
 
-                // 0040144a mov [esp+28h],ecx
-                mem.write::<u32>(regs.esp.wrapping_add(0x28u32), regs.ecx);
-                // 0040144e mov [esp+2Ch],edx
-                mem.write::<u32>(regs.esp.wrapping_add(0x2cu32), regs.edx);
-                // 00401452 fild qword ptr [esp+28h]
-                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x28u32)) as i64 as f64;
-                // 00401456 fld qword ptr [esp+4]
+                // 0040153a mov [esp+68h],ecx
+                mem.write::<u32>(regs.esp.wrapping_add(0x68u32), regs.ecx);
+                // 0040153e mov [esp+6Ch],edx
+                mem.write::<u32>(regs.esp.wrapping_add(0x6cu32), regs.edx);
+                // 00401542 fild qword ptr [esp+68h]
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x68u32)) as i64 as f64;
+                // 00401546 fld qword ptr [esp+4]
                 f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
-                // 0040145a fdivp
+                // 0040154a fdivp
                 f0 = f0 / f1;
 
-                // 0040145c fstp qword ptr [esp+4]
+                // 0040154c fstp qword ptr [esp+4]
                 mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
 
-                // 00401460 mov eax,ds:[414868h]
+                // 00401550 mov eax,ds:[414868h]
                 regs.eax = mem.read::<u32>(0x414868u32);
-                // 00401465 or eax,ds:[41486Ch]
+                // 00401555 or eax,ds:[41486Ch]
                 regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
-                // 0040146b jne short 00401478h
+                // 0040155b jne short 00401568h
                 if !flags.contains(Flags::ZF) {
-                    pc = 0x401478;
+                    pc = 0x401568;
                 } else {
-                    pc = 0x40146d;
+                    pc = 0x40155d;
                 }
             }
-            0x40146d => {
-                // 0040146d push 414868h
+            0x40155d => {
+                // 0040155d push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401472 call dword ptr ds:[402140h]
+                // 00401562 call dword ptr ds:[402148h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401478, kernel32::QueryPerformanceFrequency_stdcall);
+                ctx.call_builtin(0x401568, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x401478;
+                pc = 0x401568;
             }
-            0x401478 => {
-                // 00401478 push edi
+            0x401568 => {
+                // 00401568 push edi
                 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401479 call dword ptr ds:[40213Ch]
+                // 00401569 call dword ptr ds:[402144h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x40147f, kernel32::QueryPerformanceCounter_stdcall);
+                ctx.call_builtin(0x40156f, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                // 0040147f fild qword ptr [esp+48h]
-                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
-                // 00401483 fild qword ptr ds:[414868h]
+                // 0040156f fild qword ptr [esp+20h]
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
+                // 00401573 fild qword ptr ds:[414868h]
                 f1 = mem.read::<u64>(0x414868u32) as i64 as f64;
-                // 00401489 fdivp
+                // 00401579 fdivp
                 f0 = f0 / f1;
 
-                // 0040148b fld qword ptr [esp+4]
+                // 0040157b fld qword ptr [esp+4]
                 f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
-                // 0040148f fsubp
+                // 0040157f fsubp
                 f0 = f0 - f1;
 
-                // 00401491 sub esp,10h
+                // 00401581 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
-                // 00401494 mov [esp+0Ch],esi
+                // 00401584 mov [esp+0Ch],esi
                 mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.esi);
-                // 00401498 fstp qword ptr [esp]
+                // 00401588 fstp qword ptr [esp]
                 mem.write::<f64>(regs.esp, f0);
 
-                // 0040149b mov dword ptr [esp+8],0
+                // 0040158b mov dword ptr [esp+8],0
                 mem.write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
-                // 004014a3 mov ecx,40205Eh
-                regs.ecx = 0x40205eu32;
-                // 004014a8 mov edx,1312D00h
+                // 00401593 mov ecx,402067h
+                regs.ecx = 0x402067u32;
+                // 00401598 mov edx,1312D00h
                 regs.edx = 0x1312d00u32;
-                // 004014ad call 00401640h
-                push32(&mut regs, &mut mem, 0x4014b2);
+                // 0040159d call 00401730h
+                push32(&mut regs, &mut mem, 0x4015a2);
                 regs.spill(&mut ctx.cpu.regs);
                 if ctx.depth >= ctx.max_depth {
-                    return 0x401640;
+                    return 0x401730;
                 }
                 ctx.depth += 1;
-                let ret = f_401640(ctx, 0x401640);
+                let ret = f_401730(ctx, 0x401730);
                 ctx.depth -= 1;
                 regs.reload(&ctx.cpu.regs);
-                if ret != 0x4014b2 {
+                if ret != 0x4015a2 {
                     return ret;
                 }
 
-                pc = 0x4014b2;
+                pc = 0x4015a2;
             }
-            0x4014b2 => {
-                // 004014b2 add esp,10h
+            0x4015a2 => {
+                // 004015a2 add esp,10h
                 regs.esp = add(regs.esp, 0x10u32, &mut flags);
-                // 004014b5 mov eax,ds:[414868h]
+                // 004015a5 mov eax,ds:[414868h]
                 regs.eax = mem.read::<u32>(0x414868u32);
-                // 004014ba or eax,ds:[41486Ch]
+                // 004015aa or eax,ds:[41486Ch]
                 regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
-                // 004014c0 jne short 004014CDh
+                // 004015b0 jne short 004015BDh
                 if !flags.contains(Flags::ZF) {
-                    pc = 0x4014cd;
+                    pc = 0x4015bd;
                 } else {
-                    pc = 0x4014c2;
+                    pc = 0x4015b2;
                 }
             }
-            0x4014c2 => {
-                // 004014c2 push 414868h
+            0x4015b2 => {
+                // 004015b2 push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004014c7 call dword ptr ds:[402140h]
+                // 004015b7 call dword ptr ds:[402148h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x4014cd, kernel32::QueryPerformanceFrequency_stdcall);
+                ctx.call_builtin(0x4015bd, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x4014cd;
+                pc = 0x4015bd;
             }
-            0x4014cd => {
-                // 004014cd push edi
+            0x4015bd => {
+                // 004015bd push edi
                 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004014ce call dword ptr ds:[40213Ch]
+                // 004015be call dword ptr ds:[402144h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x4014d4, kernel32::QueryPerformanceCounter_stdcall);
+                ctx.call_builtin(0x4015c4, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                // 004014d4 mov eax,[esp+48h]
-                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x48u32));
-                // 004014d8 mov [esp+0Ch],eax
+                // 004015c4 mov eax,[esp+20h]
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x20u32));
+                // 004015c8 mov [esp+0Ch],eax
                 mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.eax);
-                // 004014dc mov eax,[esp+4Ch]
-                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x4cu32));
-                // 004014e0 mov [esp+10h],eax
+                // 004015cc mov eax,[esp+24h]
+                regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x24u32));
+                // 004015d0 mov [esp+10h],eax
                 mem.write::<u32>(regs.esp.wrapping_add(0x10u32), regs.eax);
-                // 004014e4 fild qword ptr ds:[414868h]
+                // 004015d4 fild qword ptr ds:[414868h]
                 f0 = mem.read::<u64>(0x414868u32) as i64 as f64;
-                // 004014ea fstp qword ptr [esp+4]
+                // 004015da fstp qword ptr [esp+4]
                 mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
 
-                // 004014ee xor ebx,ebx
+                // 004015de xor ebx,ebx
                 regs.ebx = xor(regs.ebx, regs.ebx, &mut flags);
-                // 004014f0 mov edi,0AAAAAAABh
+                // 004015e0 mov edi,0AAAAAAABh
                 regs.edi = 0xaaaaaaabu32;
-                // 004014f5 xor esi,esi
+                // 004015e5 xor esi,esi
                 regs.esi = xor(regs.esi, regs.esi, &mut flags);
-                // 004014f7 nop
-                // 004014f8 nop
-                // 004014f9 nop
-                // 004014fa nop
-                // 004014fb nop
-                // 004014fc nop
-                // 004014fd nop
-                // 004014fe nop
-                // 004014ff nop
-                pc = 0x401500;
+                // 004015e7 nop
+                // 004015e8 nop
+                // 004015e9 nop
+                // 004015ea nop
+                // 004015eb nop
+                // 004015ec nop
+                // 004015ed nop
+                // 004015ee nop
+                // 004015ef nop
+                pc = 0x4015f0;
             }
-            0x401500 => {
-                // 00401500 mov eax,esi
+            0x4015f0 => {
+                // 004015f0 mov eax,esi
                 regs.eax = regs.esi;
-                // 00401502 mul edi
+                // 004015f2 mul edi
                 let res = mul(regs.eax as u32 as u64, regs.edi as u64, &mut flags);
                 regs.set_edx_eax(res);
-                // 00401504 add edx,edx
+                // 004015f4 add edx,edx
                 regs.edx = add(regs.edx, regs.edx, &mut flags);
-                // 00401506 and edx,0FFFFFFFCh
+                // 004015f6 and edx,0FFFFFFFCh
                 regs.edx = and(regs.edx, 0xfffffffcu32, &mut flags);
-                // 00401509 lea eax,[edx+edx*2]
+                // 004015f9 lea eax,[edx+edx*2]
                 regs.eax = regs.edx.wrapping_add((regs.edx * 2));
-                // 0040150c mov edx,esi
+                // 004015fc mov edx,esi
                 regs.edx = regs.esi;
-                // 0040150e and edx,3
+                // 004015fe and edx,3
                 regs.edx = and(regs.edx, 0x3u32, &mut flags);
-                // 00401511 lea ecx,[edx*8+403000h]
+                // 00401601 lea ecx,[edx*8+403000h]
                 regs.ecx = (regs.edx * 8).wrapping_add(0x403000u32);
-                // 00401518 mov edx,[edx*8+403000h]
+                // 00401608 mov edx,[edx*8+403000h]
                 regs.edx = mem.read::<u32>((regs.edx * 8).wrapping_add(0x403000u32));
-                // 0040151f sub edx,eax
+                // 0040160f sub edx,eax
                 regs.edx = sub(regs.edx, regs.eax, &mut flags);
-                // 00401521 push esi
+                // 00401611 push esi
                 {
                     let pushed: u32 = regs.esi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401522 call dword ptr [edx+esi*4]
+                // 00401612 call dword ptr [edx+esi*4]
                 let target = mem.read::<u32>(regs.edx.wrapping_add((regs.esi * 4)));
-                push32(&mut regs, &mut mem, 0x401525);
+                push32(&mut regs, &mut mem, 0x401615);
                 regs.spill(&mut ctx.cpu.regs);
                 if ctx.depth >= ctx.max_depth {
                     return target;
@@ -1566,300 +1793,300 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 let ret = ctx.dispatch(target);
                 ctx.depth -= 1;
                 regs.reload(&ctx.cpu.regs);
-                if ret != 0x401525 {
+                if ret != 0x401615 {
                     return ret;
                 }
 
-                pc = 0x401525;
+                pc = 0x401615;
             }
-            0x401525 => {
-                // 00401525 add ebx,eax
+            0x401615 => {
+                // 00401615 add ebx,eax
                 regs.ebx = add(regs.ebx, regs.eax, &mut flags);
-                // 00401527 inc esi
+                // 00401617 inc esi
                 regs.esi = inc(regs.esi, &mut flags);
-                // 00401528 cmp esi,2625A00h
+                // 00401618 cmp esi,2625A00h
                 sub(regs.esi, 0x2625a00u32, &mut flags);
-                // 0040152e jne short 00401500h
+                // 0040161e jne short 004015F0h
                 if !flags.contains(Flags::ZF) {
-                    pc = 0x401500;
+                    pc = 0x4015f0;
                 } else {
-                    pc = 0x401530;
+                    pc = 0x401620;
                 }
             }
-            0x401530 => {
-                // 00401530 mov eax,[esp+0Ch]
+            0x401620 => {
+                // 00401620 mov eax,[esp+0Ch]
                 regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0xcu32));
-                // 00401534 mov [esp+20h],eax
-                mem.write::<u32>(regs.esp.wrapping_add(0x20u32), regs.eax);
-                // 00401538 mov eax,[esp+10h]
+                // 00401624 mov [esp+60h],eax
+                mem.write::<u32>(regs.esp.wrapping_add(0x60u32), regs.eax);
+                // 00401628 mov eax,[esp+10h]
                 regs.eax = mem.read::<u32>(regs.esp.wrapping_add(0x10u32));
-                // 0040153c mov [esp+24h],eax
-                mem.write::<u32>(regs.esp.wrapping_add(0x24u32), regs.eax);
-                // 00401540 fild qword ptr [esp+20h]
-                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
-                // 00401544 fld qword ptr [esp+4]
+                // 0040162c mov [esp+64h],eax
+                mem.write::<u32>(regs.esp.wrapping_add(0x64u32), regs.eax);
+                // 00401630 fild qword ptr [esp+60h]
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x60u32)) as i64 as f64;
+                // 00401634 fld qword ptr [esp+4]
                 f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
-                // 00401548 fdivp
+                // 00401638 fdivp
                 f0 = f0 / f1;
 
-                // 0040154a fstp qword ptr [esp+4]
+                // 0040163a fstp qword ptr [esp+4]
                 mem.write::<f64>(regs.esp.wrapping_add(0x4u32), f0);
 
-                // 0040154e mov eax,ds:[414868h]
+                // 0040163e mov eax,ds:[414868h]
                 regs.eax = mem.read::<u32>(0x414868u32);
-                // 00401553 or eax,ds:[41486Ch]
+                // 00401643 or eax,ds:[41486Ch]
                 regs.eax = or(regs.eax, mem.read::<u32>(0x41486cu32), &mut flags);
-                // 00401559 jne short 00401566h
+                // 00401649 jne short 00401656h
                 if !flags.contains(Flags::ZF) {
-                    pc = 0x401566;
+                    pc = 0x401656;
                 } else {
-                    pc = 0x40155b;
+                    pc = 0x40164b;
                 }
             }
-            0x40155b => {
-                // 0040155b push 414868h
+            0x40164b => {
+                // 0040164b push 414868h
                 {
                     let pushed: u32 = 0x414868u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401560 call dword ptr ds:[402140h]
+                // 00401650 call dword ptr ds:[402148h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401566, kernel32::QueryPerformanceFrequency_stdcall);
+                ctx.call_builtin(0x401656, kernel32::QueryPerformanceFrequency_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x401566;
+                pc = 0x401656;
             }
-            0x401566 => {
-                // 00401566 lea esi,[esp+48h]
-                regs.esi = regs.esp.wrapping_add(0x48u32);
-                // 0040156a push esi
+            0x401656 => {
+                // 00401656 lea esi,[esp+20h]
+                regs.esi = regs.esp.wrapping_add(0x20u32);
+                // 0040165a push esi
                 {
                     let pushed: u32 = regs.esi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 0040156b call dword ptr ds:[40213Ch]
+                // 0040165b call dword ptr ds:[402144h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401571, kernel32::QueryPerformanceCounter_stdcall);
+                ctx.call_builtin(0x401661, kernel32::QueryPerformanceCounter_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                // 00401571 fild qword ptr [esp+48h]
-                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x48u32)) as i64 as f64;
-                // 00401575 fild qword ptr ds:[414868h]
+                // 00401661 fild qword ptr [esp+20h]
+                f0 = mem.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
+                // 00401665 fild qword ptr ds:[414868h]
                 f1 = mem.read::<u64>(0x414868u32) as i64 as f64;
-                // 0040157b fdivp
+                // 0040166b fdivp
                 f0 = f0 / f1;
 
-                // 0040157d fld qword ptr [esp+4]
+                // 0040166d fld qword ptr [esp+4]
                 f1 = mem.read::<f64>(regs.esp.wrapping_add(0x4u32));
-                // 00401581 fsubp
+                // 00401671 fsubp
                 f0 = f0 - f1;
 
-                // 00401583 sub esp,10h
+                // 00401673 sub esp,10h
                 regs.esp = sub(regs.esp, 0x10u32, &mut flags);
-                // 00401586 mov [esp+0Ch],ebx
+                // 00401676 mov [esp+0Ch],ebx
                 mem.write::<u32>(regs.esp.wrapping_add(0xcu32), regs.ebx);
-                // 0040158a fstp qword ptr [esp]
+                // 0040167a fstp qword ptr [esp]
                 mem.write::<f64>(regs.esp, f0);
 
-                // 0040158d mov dword ptr [esp+8],0
+                // 0040167d mov dword ptr [esp+8],0
                 mem.write::<u32>(regs.esp.wrapping_add(0x8u32), 0x0u32);
-                // 00401595 mov ecx,402058h
-                regs.ecx = 0x402058u32;
-                // 0040159a mov edx,2625A00h
+                // 00401685 mov ecx,402061h
+                regs.ecx = 0x402061u32;
+                // 0040168a mov edx,2625A00h
                 regs.edx = 0x2625a00u32;
-                // 0040159f call 00401640h
-                push32(&mut regs, &mut mem, 0x4015a4);
+                // 0040168f call 00401730h
+                push32(&mut regs, &mut mem, 0x401694);
                 regs.spill(&mut ctx.cpu.regs);
                 if ctx.depth >= ctx.max_depth {
-                    return 0x401640;
+                    return 0x401730;
                 }
                 ctx.depth += 1;
-                let ret = f_401640(ctx, 0x401640);
+                let ret = f_401730(ctx, 0x401730);
                 ctx.depth -= 1;
                 regs.reload(&ctx.cpu.regs);
-                if ret != 0x4015a4 {
+                if ret != 0x401694 {
                     return ret;
                 }
 
-                pc = 0x4015a4;
+                pc = 0x401694;
             }
-            0x4015a4 => {
-                // 004015a4 add esp,10h
+            0x401694 => {
+                // 00401694 add esp,10h
                 regs.esp = add(regs.esp, 0x10u32, &mut flags);
-                // 004015a7 mov eax,ds:[403038h]
+                // 00401697 mov eax,ds:[403038h]
                 regs.eax = mem.read::<u32>(0x403038u32);
-                // 004015ac test eax,eax
+                // 0040169c test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
-                // 004015ae je short 004015C1h
+                // 0040169e je short 004016B1h
                 if flags.contains(Flags::ZF) {
-                    pc = 0x4015c1;
+                    pc = 0x4016b1;
                 } else {
-                    pc = 0x4015b0;
+                    pc = 0x4016a0;
                 }
             }
-            0x4015b0 => {
-                // 004015b0 push 0
+            0x4016a0 => {
+                // 004016a0 push 0
                 {
                     let pushed: u32 = 0x0u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015b2 push esi
+                // 004016a2 push esi
                 {
                     let pushed: u32 = regs.esi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015b3 push 0Dh
+                // 004016a3 push 0Dh
                 {
                     let pushed: u32 = 0xdu32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015b5 push 402071h
+                // 004016a5 push 40207Ah
                 {
-                    let pushed: u32 = 0x402071u32;
+                    let pushed: u32 = 0x40207au32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015ba push eax
+                // 004016aa push eax
                 {
                     let pushed: u32 = regs.eax;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015bb call dword ptr ds:[402144h]
+                // 004016ab call dword ptr ds:[40214Ch]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x4015c1, kernel32::WriteFile_stdcall);
+                ctx.call_builtin(0x4016b1, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x4015c1;
+                pc = 0x4016b1;
             }
-            0x4015c1 => {
-                // 004015c1 mov eax,ds:[40303Ch]
+            0x4016b1 => {
+                // 004016b1 mov eax,ds:[40303Ch]
                 regs.eax = mem.read::<u32>(0x40303cu32);
-                // 004015c6 test eax,eax
+                // 004016b6 test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
-                // 004015c8 je short 004015DBh
+                // 004016b8 je short 004016CBh
                 if flags.contains(Flags::ZF) {
-                    pc = 0x4015db;
+                    pc = 0x4016cb;
                 } else {
-                    pc = 0x4015ca;
+                    pc = 0x4016ba;
                 }
             }
-            0x4015ca => {
-                // 004015ca push 0
+            0x4016ba => {
+                // 004016ba push 0
                 {
                     let pushed: u32 = 0x0u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015cc push esi
+                // 004016bc push esi
                 {
                     let pushed: u32 = regs.esi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015cd push 0Dh
+                // 004016bd push 0Dh
                 {
                     let pushed: u32 = 0xdu32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015cf push 402071h
+                // 004016bf push 40207Ah
                 {
-                    let pushed: u32 = 0x402071u32;
+                    let pushed: u32 = 0x40207au32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015d4 push eax
+                // 004016c4 push eax
                 {
                     let pushed: u32 = regs.eax;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015d5 call dword ptr ds:[402144h]
+                // 004016c5 call dword ptr ds:[40214Ch]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x4015db, kernel32::WriteFile_stdcall);
+                ctx.call_builtin(0x4016cb, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x4015db;
+                pc = 0x4016cb;
             }
-            0x4015db => {
-                // 004015db mov eax,ds:[403038h]
+            0x4016cb => {
+                // 004016cb mov eax,ds:[403038h]
                 regs.eax = mem.read::<u32>(0x403038u32);
-                // 004015e0 test eax,eax
+                // 004016d0 test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
-                // 004015e2 je short 004015EBh
+                // 004016d2 je short 004016DBh
                 if flags.contains(Flags::ZF) {
-                    pc = 0x4015eb;
+                    pc = 0x4016db;
                 } else {
-                    pc = 0x4015e4;
+                    pc = 0x4016d4;
                 }
             }
-            0x4015e4 => {
-                // 004015e4 push eax
+            0x4016d4 => {
+                // 004016d4 push eax
                 {
                     let pushed: u32 = regs.eax;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015e5 call dword ptr ds:[40212Ch]
+                // 004016d5 call dword ptr ds:[402134h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x4015eb, kernel32::CloseHandle_stdcall);
+                ctx.call_builtin(0x4016db, kernel32::CloseHandle_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x4015eb;
+                pc = 0x4016db;
             }
-            0x4015eb => {
-                // 004015eb push 0
+            0x4016db => {
+                // 004016db push 0
                 {
                     let pushed: u32 = 0x0u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 004015ed call dword ptr ds:[402134h]
+                // 004016dd call dword ptr ds:[40213Ch]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x4015f3, kernel32::ExitProcess_stdcall);
+                ctx.call_builtin(0x4016e3, kernel32::ExitProcess_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                // 004015f3 lea esp,[ebp-0Ch]
+                // 004016e3 lea esp,[ebp-0Ch]
                 regs.esp = regs.ebp.wrapping_add(0xfffffff4u32);
-                // 004015f6 pop esi
+                // 004016e6 pop esi
                 let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.esi = x;
-                // 004015f7 pop edi
+                // 004016e7 pop edi
                 let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.edi = x;
-                // 004015f8 pop ebx
+                // 004016e8 pop ebx
                 let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.ebx = x;
-                // 004015f9 pop ebp
+                // 004016e9 pop ebp
                 let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.ebp = x;
-                // 004015fa ret
+                // 004016ea ret
 
                 let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(0);
@@ -1874,7 +2101,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
     }
 }
 
-pub fn f_401600(ctx: &mut Context, entry: u32) -> u32 {
+pub fn f_4016f0(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
     let mut flags = LFlags::default();
     let mut pc = entry;
@@ -1882,57 +2109,57 @@ pub fn f_401600(ctx: &mut Context, entry: u32) -> u32 {
     let mut mmx = MMX::entry(&ctx.cpu.mmx);
     loop {
         match pc {
-            0x401600 => {
-                // 00401600 mov eax,403040h
+            0x4016f0 => {
+                // 004016f0 mov eax,403040h
                 regs.eax = 0x403040u32;
-                // 00401605 mov ecx,403A50h
+                // 004016f5 mov ecx,403A50h
                 regs.ecx = 0x403a50u32;
-                // 0040160a mov edx,280h
+                // 004016fa mov edx,280h
                 regs.edx = 0x280u32;
-                // 0040160f pxor mm0,mm0
+                // 004016ff pxor mm0,mm0
                 mmx.mm0 = mmx.mm0 ^ mmx.mm0;
-                pc = 0x401612;
+                pc = 0x401702;
             }
-            0x401612 => {
+            0x401702 => {
                 loop {
-                    // 00401612 movd mm1,dword ptr [ecx]
+                    // 00401702 movd mm1,dword ptr [ecx]
                     mmx.mm1 = mem.read::<u32>(regs.ecx) as u64;
-                    // 00401615 punpcklbw mm1,mm0
+                    // 00401705 punpcklbw mm1,mm0
                     mmx.mm1 = punpcklbw(mmx.mm1 as u32, mmx.mm0 as u32);
-                    // 00401618 pxor mm2,mm2
+                    // 00401708 pxor mm2,mm2
                     mmx.mm2 = mmx.mm2 ^ mmx.mm2;
-                    // 0040161b punpcklbw mm2,[eax]
+                    // 0040170b punpcklbw mm2,[eax]
                     mmx.mm2 = punpcklbw(mmx.mm2 as u32, mem.read::<u32>(regs.eax));
-                    // 0040161e psrlw mm1,1
+                    // 0040170e psrlw mm1,1
                     mmx.mm1 = psrlw(mmx.mm1, 0x1u64);
-                    // 00401622 psrlw mm2,1
+                    // 00401712 psrlw mm2,1
                     mmx.mm2 = psrlw(mmx.mm2, 0x1u64);
-                    // 00401626 pmulhw mm2,mm1
+                    // 00401716 pmulhw mm2,mm1
                     mmx.mm2 = pmulhw(mmx.mm2, mmx.mm1);
-                    // 00401629 psrlw mm2,5
+                    // 00401719 psrlw mm2,5
                     mmx.mm2 = psrlw(mmx.mm2, 0x5u64);
-                    // 0040162d packuswb mm2,mm2
+                    // 0040171d packuswb mm2,mm2
                     mmx.mm2 = packuswb(mmx.mm2, mmx.mm2);
-                    // 00401630 movd dword ptr [eax],mm2
+                    // 00401720 movd dword ptr [eax],mm2
                     mem.write::<u32>(regs.eax, mmx.mm2 as u32);
-                    // 00401633 add eax,4
+                    // 00401723 add eax,4
                     regs.eax = add(regs.eax, 0x4u32, &mut flags);
-                    // 00401636 add ecx,4
+                    // 00401726 add ecx,4
                     regs.ecx = add(regs.ecx, 0x4u32, &mut flags);
-                    // 00401639 dec edx
+                    // 00401729 dec edx
                     regs.edx = dec(regs.edx, &mut flags);
-                    // 0040163a jne short 00401612h
+                    // 0040172a jne short 00401702h
                     if !flags.contains(Flags::ZF) {
                         continue;
                     }
                     break;
                 }
-                pc = 0x40163c;
+                pc = 0x40172c;
             }
-            0x40163c => {
-                // 0040163c emms
+            0x40172c => {
+                // 0040172c emms
                 // no-op
-                // 0040163e ret
+                // 0040172e ret
                 let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(0);
                 regs.spill(&mut ctx.cpu.regs);
@@ -1948,7 +2175,7 @@ pub fn f_401600(ctx: &mut Context, entry: u32) -> u32 {
     }
 }
 
-pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
+pub fn f_401730(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
     let mut flags = LFlags::default();
     let mut pc = entry;
@@ -1958,340 +2185,340 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
     let mut fcc: u16 = ctx.cpu.fpu.cc;
     loop {
         match pc {
-            0x401640 => {
-                // 00401640 push ebp
+            0x401730 => {
+                // 00401730 push ebp
                 {
                     let pushed: u32 = regs.ebp;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401641 mov ebp,esp
+                // 00401731 mov ebp,esp
                 regs.ebp = regs.esp;
-                // 00401643 push ebx
+                // 00401733 push ebx
                 {
                     let pushed: u32 = regs.ebx;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401644 push edi
+                // 00401734 push edi
                 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401645 push esi
+                // 00401735 push esi
                 {
                     let pushed: u32 = regs.esi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401646 and esp,0FFFFFFF8h
+                // 00401736 and esp,0FFFFFFF8h
                 regs.esp = and(regs.esp, 0xfffffff8u32, &mut flags);
-                // 00401649 sub esp,0D0h
+                // 00401739 sub esp,0D0h
                 regs.esp = sub(regs.esp, 0xd0u32, &mut flags);
-                // 0040164f mov eax,[ebp+10h]
+                // 0040173f mov eax,[ebp+10h]
                 regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0x10u32));
-                // 00401652 fld qword ptr [ebp+8]
+                // 00401742 fld qword ptr [ebp+8]
                 f0 = mem.read::<f64>(regs.ebp.wrapping_add(0x8u32));
-                // 00401655 fld st(0)
+                // 00401745 fld st(0)
                 f1 = f0;
-                // 00401657 fmul dword ptr ds:[402034h]
+                // 00401747 fmul dword ptr ds:[402034h]
                 f1 = f1 * mem.read::<f32>(0x402034u32) as f64;
-                // 0040165d mov [esp+24h],eax
+                // 0040174d mov [esp+24h],eax
                 mem.write::<u32>(regs.esp.wrapping_add(0x24u32), regs.eax);
-                // 00401661 mov [esp+20h],edx
+                // 00401751 mov [esp+20h],edx
                 mem.write::<u32>(regs.esp.wrapping_add(0x20u32), regs.edx);
-                // 00401665 fild qword ptr [esp+20h]
+                // 00401755 fild qword ptr [esp+20h]
                 f2 = mem.read::<u64>(regs.esp.wrapping_add(0x20u32)) as i64 as f64;
-                // 00401669 fdiv st(1),st
+                // 00401759 fdiv st(1),st
                 f1 = f1 / f2;
-                // 0040166b fnstcw [esp+8]
+                // 0040175b fnstcw [esp+8]
                 mem.write::<u16>(regs.esp.wrapping_add(0x8u32), ctx.cpu.fpu.control);
-                // 0040166f movzx eax,word ptr [esp+8]
+                // 0040175f movzx eax,word ptr [esp+8]
                 regs.eax = mem.read::<u16>(regs.esp.wrapping_add(0x8u32)) as _;
-                // 00401674 or eax,0C00h
+                // 00401764 or eax,0C00h
                 regs.eax = or(regs.eax, 0xc00u32, &mut flags);
-                // 00401679 mov [esp+0Eh],ax
+                // 00401769 mov [esp+0Eh],ax
                 mem.write::<u16>(regs.esp.wrapping_add(0xeu32), regs.get_ax());
-                // 0040167e fldcw [esp+0Eh]
+                // 0040176e fldcw [esp+0Eh]
                 ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0xeu32));
-                // 00401682 fxch
+                // 00401772 fxch
                 let t = f2;
                 f2 = f1;
                 f1 = t;
-                // 00401684 fistp dword ptr [esp+14h]
+                // 00401774 fistp dword ptr [esp+14h]
                 mem.write::<u32>(
                     regs.esp.wrapping_add(0x14u32),
                     ctx.cpu.fpu.to_i32(f2) as u32,
                 );
 
-                // 00401688 fldcw [esp+8]
+                // 00401778 fldcw [esp+8]
                 ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0x8u32));
-                // 0040168c mov esi,[esp+14h]
+                // 0040177c mov esi,[esp+14h]
                 regs.esi = mem.read::<u32>(regs.esp.wrapping_add(0x14u32));
-                // 00401690 fdiv st,st(1)
+                // 00401780 fdiv st,st(1)
                 f1 = f1 / f0;
-                // 00401692 fdiv dword ptr ds:[402038h]
+                // 00401782 fdiv dword ptr ds:[402038h]
                 f1 = f1 / mem.read::<f32>(0x402038u32) as f64;
-                // 00401698 fnstcw [esp+6]
+                // 00401788 fnstcw [esp+6]
                 mem.write::<u16>(regs.esp.wrapping_add(0x6u32), ctx.cpu.fpu.control);
-                // 0040169c movzx eax,word ptr [esp+6]
+                // 0040178c movzx eax,word ptr [esp+6]
                 regs.eax = mem.read::<u16>(regs.esp.wrapping_add(0x6u32)) as _;
-                // 004016a1 or eax,0C00h
+                // 00401791 or eax,0C00h
                 regs.eax = or(regs.eax, 0xc00u32, &mut flags);
-                // 004016a6 mov [esp+0Ch],ax
+                // 00401796 mov [esp+0Ch],ax
                 mem.write::<u16>(regs.esp.wrapping_add(0xcu32), regs.get_ax());
-                // 004016ab fldcw [esp+0Ch]
+                // 0040179b fldcw [esp+0Ch]
                 ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0xcu32));
-                // 004016af fistp dword ptr [esp+18h]
+                // 0040179f fistp dword ptr [esp+18h]
                 mem.write::<u32>(
                     regs.esp.wrapping_add(0x18u32),
                     ctx.cpu.fpu.to_i32(f1) as u32,
                 );
 
-                // 004016b3 fldcw [esp+6]
+                // 004017a3 fldcw [esp+6]
                 ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0x6u32));
-                // 004016b7 mov ebx,[esp+18h]
+                // 004017a7 mov ebx,[esp+18h]
                 regs.ebx = mem.read::<u32>(regs.esp.wrapping_add(0x18u32));
-                // 004016bb fmul dword ptr ds:[402030h]
+                // 004017ab fmul dword ptr ds:[402030h]
                 f0 = f0 * mem.read::<f32>(0x402030u32) as f64;
-                // 004016c1 fnstcw [esp+4]
+                // 004017b1 fnstcw [esp+4]
                 mem.write::<u16>(regs.esp.wrapping_add(0x4u32), ctx.cpu.fpu.control);
-                // 004016c5 movzx eax,word ptr [esp+4]
+                // 004017b5 movzx eax,word ptr [esp+4]
                 regs.eax = mem.read::<u16>(regs.esp.wrapping_add(0x4u32)) as _;
-                // 004016ca or eax,0C00h
+                // 004017ba or eax,0C00h
                 regs.eax = or(regs.eax, 0xc00u32, &mut flags);
-                // 004016cf mov [esp+0Ah],ax
+                // 004017bf mov [esp+0Ah],ax
                 mem.write::<u16>(regs.esp.wrapping_add(0xau32), regs.get_ax());
-                // 004016d4 mov edx,66666667h
+                // 004017c4 mov edx,66666667h
                 regs.edx = 0x66666667u32;
-                // 004016d9 mov eax,esi
+                // 004017c9 mov eax,esi
                 regs.eax = regs.esi;
-                // 004016db imul edx
+                // 004017cb imul edx
                 regs.set_edx_eax(imul1_32(regs.eax as u32, regs.edx, &mut flags));
-                // 004016dd mov eax,edx
+                // 004017cd mov eax,edx
                 regs.eax = regs.edx;
-                // 004016df shr eax,1Fh
+                // 004017cf shr eax,1Fh
                 regs.eax = shr(regs.eax, 0x1fu8, &mut flags);
-                // 004016e2 sar edx,2
+                // 004017d2 sar edx,2
                 regs.edx = sar(regs.edx, 0x2u8, &mut flags);
-                // 004016e5 add edx,eax
+                // 004017d5 add edx,eax
                 regs.edx = add(regs.edx, regs.eax, &mut flags);
-                // 004016e7 lea eax,[edx+edx]
+                // 004017d7 lea eax,[edx+edx]
                 regs.eax = regs.edx.wrapping_add(regs.edx);
-                // 004016ea lea eax,[eax+eax*4]
+                // 004017da lea eax,[eax+eax*4]
                 regs.eax = regs.eax.wrapping_add((regs.eax * 4));
-                // 004016ed sub esi,eax
+                // 004017dd sub esi,eax
                 regs.esi = sub(regs.esi, regs.eax, &mut flags);
-                // 004016ef mov eax,[ebp+14h]
+                // 004017df mov eax,[ebp+14h]
                 regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0x14u32));
-                // 004016f2 fldcw [esp+0Ah]
+                // 004017e2 fldcw [esp+0Ah]
                 ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0xau32));
-                // 004016f6 fistp dword ptr [esp+10h]
+                // 004017e6 fistp dword ptr [esp+10h]
                 mem.write::<u32>(
                     regs.esp.wrapping_add(0x10u32),
                     ctx.cpu.fpu.to_i32(f0) as u32,
                 );
 
-                // 004016fa fldcw [esp+4]
+                // 004017ea fldcw [esp+4]
                 ctx.cpu.fpu.control = mem.read::<u16>(regs.esp.wrapping_add(0x4u32));
-                // 004016fe lea edi,[esp+2Ch]
+                // 004017ee lea edi,[esp+2Ch]
                 regs.edi = regs.esp.wrapping_add(0x2cu32);
-                // 00401702 push eax
+                // 004017f2 push eax
                 {
                     let pushed: u32 = regs.eax;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401703 push dword ptr [esp+14h]
+                // 004017f3 push dword ptr [esp+14h]
                 {
                     let pushed: u32 = mem.read::<u32>(regs.esp.wrapping_add(0x14u32));
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401707 push ebx
+                // 004017f7 push ebx
                 {
                     let pushed: u32 = regs.ebx;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401708 push esi
+                // 004017f8 push esi
                 {
                     let pushed: u32 = regs.esi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401709 push edx
+                // 004017f9 push edx
                 {
                     let pushed: u32 = regs.edx;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 0040170a push ecx
+                // 004017fa push ecx
                 {
                     let pushed: u32 = regs.ecx;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 0040170b push 40207Fh
+                // 004017fb push 402088h
                 {
-                    let pushed: u32 = 0x40207fu32;
+                    let pushed: u32 = 0x402088u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401710 push edi
+                // 00401800 push edi
                 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401711 call dword ptr ds:[40214Ch]
+                // 00401801 call dword ptr ds:[402154h]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401717, user32::wsprintfA_stdcall);
+                ctx.call_builtin(0x401807, user32::wsprintfA_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                // 00401717 add esp,20h
+                // 00401807 add esp,20h
                 regs.esp = add(regs.esp, 0x20u32, &mut flags);
-                // 0040171a mov esi,0FFFFFFFFh
+                // 0040180a mov esi,0FFFFFFFFh
                 regs.esi = 0xffffffffu32;
-                // 0040171f nop
-                pc = 0x401720;
+                // 0040180f nop
+                pc = 0x401810;
             }
-            0x401720 => {
+            0x401810 => {
                 loop {
-                    // 00401720 cmp byte ptr [esp+esi+2Dh],0
+                    // 00401810 cmp byte ptr [esp+esi+2Dh],0
                     sub(
                         mem.read::<u8>(regs.esp.wrapping_add(regs.esi).wrapping_add(0x2du32)),
                         0x0u8,
                         &mut flags,
                     );
-                    // 00401725 lea esi,[esi+1]
+                    // 00401815 lea esi,[esi+1]
                     regs.esi = regs.esi.wrapping_add(0x1u32);
-                    // 00401728 jne short 00401720h
+                    // 00401818 jne short 00401810h
                     if !flags.contains(Flags::ZF) {
                         continue;
                     }
                     break;
                 }
-                pc = 0x40172a;
+                pc = 0x40181a;
             }
-            0x40172a => {
-                // 0040172a mov eax,ds:[403038h]
+            0x40181a => {
+                // 0040181a mov eax,ds:[403038h]
                 regs.eax = mem.read::<u32>(0x403038u32);
-                // 0040172f test eax,eax
+                // 0040181f test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
-                // 00401731 je short 00401743h
+                // 00401821 je short 00401833h
                 if flags.contains(Flags::ZF) {
-                    pc = 0x401743;
+                    pc = 0x401833;
                 } else {
-                    pc = 0x401733;
+                    pc = 0x401823;
                 }
             }
-            0x401733 => {
-                // 00401733 lea ecx,[esp+1Ch]
+            0x401823 => {
+                // 00401823 lea ecx,[esp+1Ch]
                 regs.ecx = regs.esp.wrapping_add(0x1cu32);
-                // 00401737 push 0
+                // 00401827 push 0
                 {
                     let pushed: u32 = 0x0u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401739 push ecx
+                // 00401829 push ecx
                 {
                     let pushed: u32 = regs.ecx;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 0040173a push esi
+                // 0040182a push esi
                 {
                     let pushed: u32 = regs.esi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 0040173b push edi
+                // 0040182b push edi
                 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 0040173c push eax
+                // 0040182c push eax
                 {
                     let pushed: u32 = regs.eax;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 0040173d call dword ptr ds:[402144h]
+                // 0040182d call dword ptr ds:[40214Ch]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x401743, kernel32::WriteFile_stdcall);
+                ctx.call_builtin(0x401833, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x401743;
+                pc = 0x401833;
             }
-            0x401743 => {
-                // 00401743 mov eax,ds:[40303Ch]
+            0x401833 => {
+                // 00401833 mov eax,ds:[40303Ch]
                 regs.eax = mem.read::<u32>(0x40303cu32);
-                // 00401748 test eax,eax
+                // 00401838 test eax,eax
                 and(regs.eax, regs.eax, &mut flags);
-                // 0040174a je short 0040175Ch
+                // 0040183a je short 0040184Ch
                 if flags.contains(Flags::ZF) {
-                    pc = 0x40175c;
+                    pc = 0x40184c;
                 } else {
-                    pc = 0x40174c;
+                    pc = 0x40183c;
                 }
             }
-            0x40174c => {
-                // 0040174c lea ecx,[esp+1Ch]
+            0x40183c => {
+                // 0040183c lea ecx,[esp+1Ch]
                 regs.ecx = regs.esp.wrapping_add(0x1cu32);
-                // 00401750 push 0
+                // 00401840 push 0
                 {
                     let pushed: u32 = 0x0u32;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401752 push ecx
+                // 00401842 push ecx
                 {
                     let pushed: u32 = regs.ecx;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401753 push esi
+                // 00401843 push esi
                 {
                     let pushed: u32 = regs.esi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401754 push edi
+                // 00401844 push edi
                 {
                     let pushed: u32 = regs.edi;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401755 push eax
+                // 00401845 push eax
                 {
                     let pushed: u32 = regs.eax;
                     push32(&mut regs, &mut mem, pushed);
                 }
-                // 00401756 call dword ptr ds:[402144h]
+                // 00401846 call dword ptr ds:[40214Ch]
 
                 regs.spill(&mut ctx.cpu.regs);
-                ctx.call_builtin(0x40175c, kernel32::WriteFile_stdcall);
+                ctx.call_builtin(0x40184c, kernel32::WriteFile_stdcall);
                 regs.reload(&ctx.cpu.regs);
                 if ctx.redirect != 0 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
 
-                pc = 0x40175c;
+                pc = 0x40184c;
             }
-            0x40175c => {
-                // 0040175c lea esp,[ebp-0Ch]
+            0x40184c => {
+                // 0040184c lea esp,[ebp-0Ch]
                 regs.esp = regs.ebp.wrapping_add(0xfffffff4u32);
-                // 0040175f pop esi
+                // 0040184f pop esi
                 let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.esi = x;
-                // 00401760 pop edi
+                // 00401850 pop edi
                 let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.edi = x;
-                // 00401761 pop ebx
+                // 00401851 pop ebx
                 let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.ebx = x;
-                // 00401762 pop ebp
+                // 00401852 pop ebp
                 let popped = pop32(&mut regs, &mem);
                 let x = popped;
                 regs.ebp = x;
-                // 00401763 ret
+                // 00401853 ret
 
                 let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(0);
@@ -2306,25 +2533,154 @@ pub fn f_401640(ctx: &mut Context, entry: u32) -> u32 {
     }
 }
 
-pub fn f_401770(ctx: &mut Context, entry: u32) -> u32 {
+pub fn f_401860(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
     let mut flags = LFlags::default();
     let mut pc = entry;
     let mut mem = ctx.memory.unsafe_clone();
     loop {
         match pc {
-            0x401770 => {
-                // 00401770 mov eax,[ecx+4]
+            0x401860 => {
+                // 00401860 push ebp
+                {
+                    let pushed: u32 = regs.ebp;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 00401861 mov ebp,esp
+                regs.ebp = regs.esp;
+                // 00401863 sub esp,20h
+                regs.esp = sub(regs.esp, 0x20u32, &mut flags);
+                // 00401866 push ebx
+                {
+                    let pushed: u32 = regs.ebx;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 00401867 push esi
+                {
+                    let pushed: u32 = regs.esi;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 00401868 push edi
+                {
+                    let pushed: u32 = regs.edi;
+                    push32(&mut regs, &mut mem, pushed);
+                }
+                // 00401869 mov eax,[ebp+8]
+                regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0x8u32));
+                // 0040186c mov [ebp-14h],eax
+                mem.write::<u32>(regs.ebp.wrapping_add(0xffffffecu32), regs.eax);
+                // 0040186f mov eax,[ebp+0Ch]
+                regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0xcu32));
+                // 00401872 mov [ebp-10h],eax
+                mem.write::<u32>(regs.ebp.wrapping_add(0xfffffff0u32), regs.eax);
+                // 00401875 mov eax,[ebp+10h]
+                regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0x10u32));
+                // 00401878 mov [ebp-8],eax
+                mem.write::<u32>(regs.ebp.wrapping_add(0xfffffff8u32), regs.eax);
+                // 0040187b mov dword ptr [ebp-4],0FFFFFFFFh
+                mem.write::<u32>(regs.ebp.wrapping_add(0xfffffffcu32), 0xffffffffu32);
+                // 00401882 mov dword ptr [ebp-1Ch],0
+                mem.write::<u32>(regs.ebp.wrapping_add(0xffffffe4u32), 0x0u32);
+                pc = 0x401889;
+            }
+            0x401889 => {
+                // 00401889 mov ebx,[ebp-1Ch]
+                regs.ebx = mem.read::<u32>(regs.ebp.wrapping_add(0xffffffe4u32));
+                // 0040188c mov eax,[ebp+14h]
+                regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0x14u32));
+                // 0040188f cmp ebx,eax
+                sub(regs.ebx, regs.eax, &mut flags);
+                // 00401891 jge short 004018BAh
+                if (flags.contains(Flags::SF) == flags.contains(Flags::OF)) {
+                    pc = 0x4018ba;
+                } else {
+                    pc = 0x401893;
+                }
+            }
+            0x401893 => {
+                // 00401893 mov eax,[ebp-4]
+                regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0xfffffffcu32));
+                // 00401896 xor ecx,ecx
+                regs.ecx = xor(regs.ecx, regs.ecx, &mut flags);
+                // 00401898 and ebx,eax
+                regs.ebx = and(regs.ebx, regs.eax, &mut flags);
+                // 0040189a mov eax,[ebp-10h]
+                regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0xfffffff0u32));
+                // 0040189d mov cl,[ebx+eax]
+                regs.set_cl(mem.read::<u8>(regs.ebx.wrapping_add(regs.eax)));
+                // 004018a0 mov eax,[ebp-8]
+                regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0xfffffff8u32));
+                // 004018a3 mov ebx,[ebp-1Ch]
+                regs.ebx = mem.read::<u32>(regs.ebp.wrapping_add(0xffffffe4u32));
+                // 004018a6 mov ecx,[eax+ecx*4]
+                regs.ecx = mem.read::<u32>(regs.eax.wrapping_add((regs.ecx * 4)));
+                // 004018a9 mov eax,[ebp-14h]
+                regs.eax = mem.read::<u32>(regs.ebp.wrapping_add(0xffffffecu32));
+                // 004018ac mov [eax],ecx
+                mem.write::<u32>(regs.eax, regs.ecx);
+                // 004018ae add eax,4
+                regs.eax = add(regs.eax, 0x4u32, &mut flags);
+                // 004018b1 mov [ebp-14h],eax
+                mem.write::<u32>(regs.ebp.wrapping_add(0xffffffecu32), regs.eax);
+                // 004018b4 inc ebx
+                regs.ebx = inc(regs.ebx, &mut flags);
+                // 004018b5 mov [ebp-1Ch],ebx
+                mem.write::<u32>(regs.ebp.wrapping_add(0xffffffe4u32), regs.ebx);
+                // 004018b8 jmp short 00401889h
+                pc = 0x401889;
+            }
+            0x4018ba => {
+                // 004018ba pop edi
+                let popped = pop32(&mut regs, &mem);
+                let x = popped;
+                regs.edi = x;
+                // 004018bb pop esi
+                let popped = pop32(&mut regs, &mem);
+                let x = popped;
+                regs.esi = x;
+                // 004018bc pop ebx
+                let popped = pop32(&mut regs, &mem);
+                let x = popped;
+                regs.ebx = x;
+                // 004018bd mov esp,ebp
+                regs.esp = regs.ebp;
+                // 004018bf pop ebp
+                let popped = pop32(&mut regs, &mem);
+                let x = popped;
+                regs.ebp = x;
+                // 004018c0 ret
+                let ret = pop32(&mut regs, &mem);
+                regs.esp = regs.esp.wrapping_add(0);
+                regs.spill(&mut ctx.cpu.regs);
+                return ret;
+            }
+            _ => {
+                regs.spill(&mut ctx.cpu.regs);
+                return ctx.dispatch(pc);
+            }
+        }
+    }
+}
+
+pub fn f_4018d0(ctx: &mut Context, entry: u32) -> u32 {
+    let mut regs = Regs::entry(&ctx.cpu.regs);
+    let mut flags = LFlags::default();
+    let mut pc = entry;
+    let mut mem = ctx.memory.unsafe_clone();
+    loop {
+        match pc {
+            0x4018d0 => {
+                // 004018d0 mov eax,[ecx+4]
                 regs.eax = mem.read::<u32>(regs.ecx.wrapping_add(0x4u32));
-                // 00401773 add eax,[esp+4]
+                // 004018d3 add eax,[esp+4]
                 regs.eax = add(
                     regs.eax,
                     mem.read::<u32>(regs.esp.wrapping_add(0x4u32)),
                     &mut flags,
                 );
-                // 00401777 mov [ecx+4],eax
+                // 004018d7 mov [ecx+4],eax
                 mem.write::<u32>(regs.ecx.wrapping_add(0x4u32), regs.eax);
-                // 0040177a ret 4
+                // 004018da ret 4
                 let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(4);
                 regs.spill(&mut ctx.cpu.regs);
@@ -2338,25 +2694,25 @@ pub fn f_401770(ctx: &mut Context, entry: u32) -> u32 {
     }
 }
 
-pub fn f_401780(ctx: &mut Context, entry: u32) -> u32 {
+pub fn f_4018e0(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
     let mut flags = LFlags::default();
     let mut pc = entry;
     let mut mem = ctx.memory.unsafe_clone();
     loop {
         match pc {
-            0x401780 => {
-                // 00401780 mov eax,[ecx+4]
+            0x4018e0 => {
+                // 004018e0 mov eax,[ecx+4]
                 regs.eax = mem.read::<u32>(regs.ecx.wrapping_add(0x4u32));
-                // 00401783 xor eax,[esp+4]
+                // 004018e3 xor eax,[esp+4]
                 regs.eax = xor(
                     regs.eax,
                     mem.read::<u32>(regs.esp.wrapping_add(0x4u32)),
                     &mut flags,
                 );
-                // 00401787 mov [ecx+4],eax
+                // 004018e7 mov [ecx+4],eax
                 mem.write::<u32>(regs.ecx.wrapping_add(0x4u32), regs.eax);
-                // 0040178a ret 4
+                // 004018ea ret 4
                 let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(4);
                 regs.spill(&mut ctx.cpu.regs);
@@ -2370,25 +2726,25 @@ pub fn f_401780(ctx: &mut Context, entry: u32) -> u32 {
     }
 }
 
-pub fn f_401790(ctx: &mut Context, entry: u32) -> u32 {
+pub fn f_4018f0(ctx: &mut Context, entry: u32) -> u32 {
     let mut regs = Regs::entry(&ctx.cpu.regs);
     let mut flags = LFlags::default();
     let mut pc = entry;
     let mut mem = ctx.memory.unsafe_clone();
     loop {
         match pc {
-            0x401790 => {
-                // 00401790 mov edx,[esp+4]
+            0x4018f0 => {
+                // 004018f0 mov edx,[esp+4]
                 regs.edx = mem.read::<u32>(regs.esp.wrapping_add(0x4u32));
-                // 00401794 sar edx,1
+                // 004018f4 sar edx,1
                 regs.edx = sar(regs.edx, 0x1u8, &mut flags);
-                // 00401796 mov eax,[ecx+4]
+                // 004018f6 mov eax,[ecx+4]
                 regs.eax = mem.read::<u32>(regs.ecx.wrapping_add(0x4u32));
-                // 00401799 sub eax,edx
+                // 004018f9 sub eax,edx
                 regs.eax = sub(regs.eax, regs.edx, &mut flags);
-                // 0040179b mov [ecx+4],eax
+                // 004018fb mov [ecx+4],eax
                 mem.write::<u32>(regs.ecx.wrapping_add(0x4u32), regs.eax);
-                // 0040179e ret 4
+                // 004018fe ret 4
                 let ret = pop32(&mut regs, &mem);
                 regs.esp = regs.esp.wrapping_add(4);
                 regs.spill(&mut ctx.cpu.regs);
@@ -2417,7 +2773,7 @@ const BLOCKS: [(u32, ContFn); 12] = [
     (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
 ];
 
-const FUNCS: [(u32, FuncFn); 77] = [
+const FUNCS: [(u32, FuncFn); 89] = [
     (0x401000, f_401000),
     (0x401038, f_401000),
     (0x40103a, f_401000),
@@ -2447,54 +2803,66 @@ const FUNCS: [(u32, FuncFn); 77] = [
     (0x4011c0, f_401000),
     (0x4011c5, f_401000),
     (0x4011c8, f_401000),
-    (0x4011f1, f_401000),
-    (0x4011fc, f_401000),
-    (0x40123a, f_401000),
-    (0x40124a, f_401000),
-    (0x401255, f_401000),
-    (0x401290, f_401000),
+    (0x4011fa, f_401000),
+    (0x401205, f_401000),
+    (0x401243, f_401000),
+    (0x401253, f_401000),
+    (0x40125e, f_401000),
     (0x4012a0, f_401000),
-    (0x4012d8, f_401000),
-    (0x4012e1, f_401000),
-    (0x40130b, f_401000),
-    (0x401316, f_401000),
-    (0x401354, f_401000),
+    (0x4012b0, f_401000),
+    (0x4012e8, f_401000),
+    (0x4012f1, f_401000),
+    (0x40131b, f_401000),
+    (0x401326, f_401000),
     (0x401364, f_401000),
-    (0x40136f, f_401000),
-    (0x4013b0, f_401000),
-    (0x4013c4, f_401000),
-    (0x401435, f_401000),
+    (0x401374, f_401000),
+    (0x40137f, f_401000),
+    (0x4013a0, f_401000),
+    (0x4013c2, f_401000),
+    (0x4013ce, f_401000),
+    (0x4013f7, f_401000),
+    (0x401402, f_401000),
     (0x401440, f_401000),
-    (0x40146d, f_401000),
-    (0x401478, f_401000),
-    (0x4014b2, f_401000),
-    (0x4014c2, f_401000),
-    (0x4014cd, f_401000),
-    (0x401500, f_401000),
+    (0x401450, f_401000),
+    (0x40145b, f_401000),
+    (0x4014a0, f_401000),
+    (0x4014b4, f_401000),
     (0x401525, f_401000),
     (0x401530, f_401000),
-    (0x40155b, f_401000),
-    (0x401566, f_401000),
-    (0x4015a4, f_401000),
-    (0x4015b0, f_401000),
-    (0x4015c1, f_401000),
-    (0x4015ca, f_401000),
-    (0x4015db, f_401000),
-    (0x4015e4, f_401000),
-    (0x4015eb, f_401000),
-    (0x401600, f_401600),
-    (0x401612, f_401600),
-    (0x40163c, f_401600),
-    (0x401640, f_401640),
-    (0x401720, f_401640),
-    (0x40172a, f_401640),
-    (0x401733, f_401640),
-    (0x401743, f_401640),
-    (0x40174c, f_401640),
-    (0x40175c, f_401640),
-    (0x401770, f_401770),
-    (0x401780, f_401780),
-    (0x401790, f_401790),
+    (0x40155d, f_401000),
+    (0x401568, f_401000),
+    (0x4015a2, f_401000),
+    (0x4015b2, f_401000),
+    (0x4015bd, f_401000),
+    (0x4015f0, f_401000),
+    (0x401615, f_401000),
+    (0x401620, f_401000),
+    (0x40164b, f_401000),
+    (0x401656, f_401000),
+    (0x401694, f_401000),
+    (0x4016a0, f_401000),
+    (0x4016b1, f_401000),
+    (0x4016ba, f_401000),
+    (0x4016cb, f_401000),
+    (0x4016d4, f_401000),
+    (0x4016db, f_401000),
+    (0x4016f0, f_4016f0),
+    (0x401702, f_4016f0),
+    (0x40172c, f_4016f0),
+    (0x401730, f_401730),
+    (0x401810, f_401730),
+    (0x40181a, f_401730),
+    (0x401823, f_401730),
+    (0x401833, f_401730),
+    (0x40183c, f_401730),
+    (0x40184c, f_401730),
+    (0x401860, f_401860),
+    (0x401889, f_401860),
+    (0x401893, f_401860),
+    (0x4018ba, f_401860),
+    (0x4018d0, f_4018d0),
+    (0x4018e0, f_4018e0),
+    (0x4018f0, f_4018f0),
 ];
 
 pub const EXEDATA: EXEData = EXEData {

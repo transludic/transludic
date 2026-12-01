@@ -613,6 +613,32 @@ impl<'a> CodeGen<'a> {
             .join(" ")
     }
 
+    /// Lifted frame slots read again from guest memory (`all`: whether or not the function
+    /// escapes, as at entry; see frame.rs).
+    fn frame_reload(&self, all: bool) -> String {
+        let frame = self.frame.borrow();
+        let Some(frame) = frame.as_ref().filter(|f| all || f.escapes) else { return String::new() };
+        frame.slots.iter().map(|(&d, &bits)| {
+            format!("{} = mem.read::<u{bits}>(fb.wrapping_add({:#x})); ", super::frame::slot_name(d), d as u32)
+        }).collect()
+    }
+
+    /// After an instruction in an escaping function: if it stored into the local area,
+    /// reload the slots (it may have been through a pointer to a local).
+    fn frame_store_check(&self, x: &iced_x86::Instruction) -> String {
+        let reload = self.frame_reload(false);
+        if reload.is_empty() || !super::frame::stores(x) || self.slot(x).is_some() {
+            return String::new();
+        }
+        let has_mem = (0..x.op_count()).any(|n| x.op_kind(n) == OpKind::Memory);
+        if !has_mem || super::frame::moves_own_address(x) {
+            return format!("{reload}\n");
+        }
+        let (lo, hi) = self.frame.borrow().as_ref().map(|f| (f.lo, f.hi)).unwrap();
+        let addr = self.gen_addr_raw(x).replace("ctx.cpu.regs", "regs").replace("ctx.memory.", "mem.");
+        format!("if ({addr}).wrapping_sub(fb.wrapping_add({:#x})) < {:#x} {{ {reload}}}\n", lo as u32, hi - lo)
+    }
+
     /// Full spill, for exits that aren't a call or `ret` (tail jumps, dispatch of a computed
     /// target): the target may be any code, so even under --abi-trust it gets every register.
     fn spill_full(&self, mode: &FnMode) -> String {
@@ -675,6 +701,8 @@ impl<'a> CodeGen<'a> {
         };
         self.line(format!("{spill} {call}; {reload}"));
         self.line("if ctx.redirect != 0 { ctx.unwinding = true; return std::mem::take(&mut ctx.redirect); }");
+        let slots = self.frame_reload(false);
+        self.line(slots);
         if depth.is_some() {
             let after = mode.fpu.as_ref().unwrap().after_call[&instr.ip.to_addr()];
             self.line(Self::fpu_from_ctx(after));
@@ -709,6 +737,8 @@ impl<'a> CodeGen<'a> {
         }
         let text = self.buf.split_off(start);
         self.buf.push_str(&localize(&text, mode.mmx, mode.fpu.is_some()));
+        let check = self.frame_store_check(&instr.iced);
+        self.buf.push_str(&check);
     }
 
     /// Code for an indirect operand (call/jmp target) as a u32 expression on local regs.
@@ -835,10 +865,11 @@ impl<'a> CodeGen<'a> {
                     ""
                 };
                 // Too deep: let the trampoline make the call (see Context::depth).
+                let slots = self.frame_reload(false);
                 self.line(format!(
                     "if ctx.depth >= ctx.max_depth {{ return {target}; }} \
                      ctx.depth += 1; let ret = {call}; ctx.depth -= 1; \
-                     {reload} if ret != {next:#x} {{ {unwind}return ret; }}"
+                     {reload} if ret != {next:#x} {{ {unwind}return ret; }} {slots}"
                 ));
                 if let Some(plan) = &mode.fpu {
                     let after = plan.after_call[&last.ip.to_addr()];
@@ -868,6 +899,47 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn gen_function(
+        &mut self,
+        f: &Func,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+        ret_depths: &HashMap<u32, usize>,
+    ) -> bool {
+        // Try with the stack frame lifted; if some instruction's code computed a lifted
+        // slot's address anyway (a path that doesn't know about slots), do it again without.
+        if self.lift != super::frame::Lift::Off && !part.split.contains_key(&f.entry) && super::frame::in_range(f.entry) {
+            match super::frame::analyze(f, blocks) {
+                Ok(frame) => {
+                    let (start, slots) = (self.buf.len(), frame.slots.len());
+                    *self.frame.borrow_mut() = Some(frame);
+                    self.frame_bypass.set(false);
+                    let r = self.gen_function_unlifted(f, part, blocks, ret_depths);
+                    *self.frame.borrow_mut() = None;
+                    if !self.frame_bypass.get() {
+                        *self.frame_stats.entry("lifted functions").or_default() += 1;
+                        *self.frame_stats.entry("lifted slots").or_default() += slots;
+                        return r;
+                    }
+                    *self.frame_stats.entry("slot address computed directly").or_default() += 1;
+                    self.buf.truncate(start);
+                }
+                Err(why) => {
+                    if std::env::var_os("TC_LIFT_WHY").is_some() {
+                        eprintln!("frame {:x}: {why}", f.entry);
+                        let mut fates = BTreeMap::new();
+                        super::frame::classify_escapes(f, blocks, &mut fates);
+                        for (fate, n) in fates {
+                            eprintln!("lea-fate {fate}: {n}");
+                        }
+                    }
+                    *self.frame_stats.entry(why).or_default() += 1
+                }
+            }
+        }
+        self.gen_function_unlifted(f, part, blocks, ret_depths)
+    }
+
+    fn gen_function_unlifted(
         &mut self,
         f: &Func,
         part: &Partition,
@@ -921,6 +993,16 @@ impl<'a> CodeGen<'a> {
         // Guest memory never moves, so a local handle keeps its base, length and null-page
         // setting in registers instead of reloading them from ctx after every guest store.
         self.line("let mut mem = ctx.memory.unsafe_clone();");
+        if let Some(frame) = self.frame.borrow().as_ref() {
+            // The frame base: ebp once the prologue has run. Entering mid-function (a resumed
+            // return address), the slots are in guest memory, where the exit wrote them.
+            let e = f.entry;
+            self.buf.push_str(&format!("let fb: u32 = if entry == {e:#x} {{ regs.esp.wrapping_sub(4) }} else {{ regs.ebp }};\n"));
+            for (&d, &bits) in &frame.slots {
+                let load = format!("mem.read::<u{bits}>(fb.wrapping_add({:#x}))", d as u32);
+                self.buf.push_str(&format!("let mut {}: u{bits} = {load};\n", super::frame::slot_name(d)));
+            }
+        }
         if mode.mmx {
             self.line("let mut mmx = MMX::entry(&ctx.cpu.mmx);");
         }

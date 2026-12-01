@@ -3379,6 +3379,7 @@ pub fn f_401880(ctx: &mut Context, entry: u32) -> u32 {
                     ctx.unwinding = true;
                     return std::mem::take(&mut ctx.redirect);
                 }
+
                 // 004018c3 xor eax,eax
                 regs.eax = xor(regs.eax, regs.eax, &mut flags);
                 // 004018c5 pop esi

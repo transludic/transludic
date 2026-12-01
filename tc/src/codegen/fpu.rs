@@ -1,4 +1,4 @@
-use crate::codegen::{CodeGen, get_mem, mem_size, op_size};
+use crate::codegen::{CodeGen, mem_size, op_size};
 
 fn reg_to_index(register: iced_x86::Register) -> usize {
     use iced_x86::Register::*;
@@ -22,20 +22,16 @@ impl<'a> CodeGen<'a> {
         }
         let size = mem_size(instr);
         if size != 64 {
-            format!(
-                "{} as f64",
-                get_mem(format!("f{size}"), self.gen_addr(instr))
-            )
+            format!("{} as f64", self.read_mem(instr, &format!("f{size}")))
         } else {
-            get_mem(format!("f{}", mem_size(instr)), self.gen_addr(instr))
+            self.read_mem(instr, "f64")
         }
     }
 
     fn fpu_set_mem(&self, instr: &iced_x86::Instruction, expr: String) -> String {
         // TODO: is this only needed by fst?
-        let addr = self.gen_addr(instr);
         let size = mem_size(instr);
-        format!("ctx.memory.write::<f{size}>({addr}, {expr});")
+        self.write_mem(instr, &format!("f{size}"), expr)
     }
 
     // In function mode with a statically known stack depth d (see func.rs), st(i) is the

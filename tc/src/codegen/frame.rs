@@ -1,0 +1,259 @@
+//! Stack-frame lifting (function mode): a function's locals at [ebp-d] become Rust locals,
+//! which the compiler keeps in registers, instead of guest memory traffic.
+//!
+//! Frames: `push ebp; mov ebp, esp; sub esp, N`, or MSVC's C++ exception-handling one
+//! (`push ebp; mov ebp,esp; push -1; push handler; mov eax,fs:[0]; push eax; mov fs:[0],esp;
+//! sub esp,N`, nearly every UE1 function through guard/unguard), whose 16-byte registration
+//! record below ebp is never lifted. A slot is lifted when every direct `[ebp-d]` access to its
+//! bytes has the same offset and size.
+//!
+//! Writes go to the local and through to guest memory, so memory is always current: callees,
+//! catch blocks, the exception dispatcher, re-entry at a resumed return address and faults all
+//! see the right values, and nothing needs writing back on any exit. Only reads are lifted.
+//! Locals are loaded from memory on entry (any entry point).
+//!
+//! A function where frame memory may change other than through its own slots "escapes": a
+//! local's address is taken (`lea`; three quarters of them are passed straight to a call),
+//! ebp/esp is read as a value, or something stores esp-relative or to an indexed local. Its
+//! slots are reloaded after every call, and after every store whose address falls in the
+//! local area (one compare per store; unconditionally after string ops and stores that move
+//! their own address registers). Other guest threads writing to the frame through an escaped
+//! pointer aren't covered.
+//!
+//! Not lifted: ebp written outside the prologue/epilogue, jumps back to the entry,
+//! enter/pushad/popad. Env: TC_LIFT=1 enables it; TC_LIFT=check also checks every lifted read
+//! against memory; TC_LIFT_RANGE=lo-hi (hex) limits it to functions whose entry is in
+//! [lo, hi), for bisecting; TC_LIFT_WHY prints why functions aren't lifted.
+
+use super::func::Func;
+use crate::{Block, BlockType};
+use iced_x86::{InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
+use std::collections::{BTreeMap, HashMap};
+
+pub struct Frame {
+    /// Offset from ebp (negative) -> size in bits.
+    pub slots: BTreeMap<i32, usize>,
+    /// Frame memory may change other than through the slots (see above).
+    pub escapes: bool,
+    /// The local area, as offsets from ebp: [lo, hi).
+    pub lo: i32,
+    pub hi: i32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Lift {
+    Off,
+    On,
+    Check,
+}
+
+pub fn mode() -> Lift {
+    match std::env::var("TC_LIFT").as_deref() {
+        Ok("1") => Lift::On,
+        Ok("check") => Lift::Check,
+        _ => Lift::Off,
+    }
+}
+
+pub fn in_range(entry: u32) -> bool {
+    let Ok(r) = std::env::var("TC_LIFT_RANGE") else { return true };
+    let parse = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+    match r.split_once('-').and_then(|(lo, hi)| Some((parse(lo)?, parse(hi)?))) {
+        Some((lo, hi)) => (lo..hi).contains(&entry),
+        None => true,
+    }
+}
+
+pub fn slot_name(d: i32) -> String {
+    format!("fs_{:x}", -d)
+}
+
+fn writes(a: OpAccess) -> bool {
+    matches!(a, OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite)
+}
+
+/// Whether the instruction stores to memory (other than push/call's stack writes).
+pub fn stores(x: &iced_x86::Instruction) -> bool {
+    if matches!(x.mnemonic(), Mnemonic::Push | Mnemonic::Call) {
+        return false;
+    }
+    InstructionInfoFactory::new().info(x).used_memory().iter().any(|m| writes(m.access()))
+}
+
+/// Whether the instruction changes a register its memory operand's address uses.
+pub fn moves_own_address(x: &iced_x86::Instruction) -> bool {
+    let (b, i) = (x.memory_base(), x.memory_index());
+    InstructionInfoFactory::new().info(x).used_registers().iter().any(|u| {
+        writes(u.access()) && (u.register().full_register32() == b.full_register32() && b != Register::None
+            || u.register().full_register32() == i.full_register32() && i != Register::None)
+    })
+}
+
+/// The function's liftable slots, or why it has none.
+pub fn analyze(f: &Func, blocks: &HashMap<u32, Block>) -> Result<Frame, &'static str> {
+    let instrs = |b: u32| match &blocks[&b].ty {
+        BlockType::Instrs(i) => Some(i),
+        _ => None,
+    };
+    let entry = instrs(f.entry).ok_or("no code")?;
+    let is = |i: usize, m: Mnemonic, ops: &[Register]| {
+        entry.get(i).is_some_and(|x| {
+            x.iced.mnemonic() == m && ops.iter().enumerate().all(|(n, &r)| x.iced.op_kind(n as u32) == OpKind::Register && x.iced.op_register(n as u32) == r)
+        })
+    };
+    let fs0 = |i: usize, op: u32| entry.get(i).is_some_and(|x| x.iced.mnemonic() == Mnemonic::Mov && x.iced.memory_segment() == Register::FS && x.iced.op_kind(op) == OpKind::Memory && x.iced.memory_displacement32() == 0);
+    let base = is(0, Mnemonic::Push, &[Register::EBP]) && is(1, Mnemonic::Mov, &[Register::EBP, Register::ESP]);
+    let eh = base
+        && is(2, Mnemonic::Push, &[])
+        && is(3, Mnemonic::Push, &[])
+        && fs0(4, 1)
+        && is(5, Mnemonic::Push, &[Register::EAX])
+        && fs0(6, 0)
+        && entry[6].iced.op_register(1) == Register::ESP;
+    let prologue = if eh { 8 } else { 3 };
+    if !(base && is(prologue - 1, Mnemonic::Sub, &[Register::ESP])) {
+        return Err("no push ebp; mov ebp,esp; sub esp,N frame");
+    }
+    let size = match entry[prologue - 1].iced.op_kind(1) {
+        OpKind::Immediate8to32 | OpKind::Immediate32 => entry[prologue - 1].iced.immediate32() as i32,
+        _ => return Err("no push ebp; mov ebp,esp; sub esp,N frame"),
+    };
+    // The local area: below the registration record (and its saved-esp slot) in an EH frame.
+    let (lo, hi) = if eh { (-12 - size, -16) } else { (-size, 0) };
+
+    let mut info = InstructionInfoFactory::new();
+    let mut escapes = false;
+    // (offset, bytes) of every direct access to the frame below ebp.
+    let mut accesses: Vec<(i32, i32)> = Vec::new();
+    for &b in &f.blocks {
+        let Some(block) = instrs(b) else { continue };
+        for (k, instr) in block.iter().enumerate() {
+            if b == f.entry && k < prologue {
+                continue;
+            }
+            let x = &instr.iced;
+            let m = x.mnemonic();
+            if matches!(m, Mnemonic::Enter | Mnemonic::Pushad | Mnemonic::Popad) {
+                return Err("enter/pushad/popad");
+            }
+            if x.near_branch_target() == f.entry as u64 && x.near_branch_target() != 0 {
+                return Err("jumps back to its entry");
+            }
+            let reg = |n: u32| (x.op_kind(n) == OpKind::Register).then(|| x.op_register(n));
+            let writes_ebp = info.info(x).used_registers().iter().any(|u| u.register() == Register::EBP && writes(u.access()));
+            if writes_ebp && !matches!((m, reg(0)), (Mnemonic::Pop, Some(Register::EBP)) | (Mnemonic::Leave, _)) {
+                return Err("writes ebp mid-function");
+            }
+            // ebp/esp as register operands, other than the epilogue and esp adjustments: the
+            // frame's address is in a register, so stores may land in it.
+            let frame_reg = |r: Option<Register>| matches!(r, Some(Register::EBP | Register::BP | Register::ESP | Register::SP));
+            if (0..x.op_count()).any(|n| frame_reg(reg(n))) {
+                let saves_esp = x.op_kind(0) == OpKind::Memory && x.memory_base() == Register::EBP && x.memory_displacement32() as i32 == -16;
+                escapes |= !match (m, reg(0), reg(1)) {
+                    (Mnemonic::Mov, None, Some(Register::ESP)) => eh && saves_esp,
+                    (Mnemonic::Pop, Some(Register::EBP), _) => true,
+                    (Mnemonic::Mov, Some(Register::ESP), Some(Register::EBP)) => true,
+                    (Mnemonic::Add | Mnemonic::Sub | Mnemonic::And, Some(Register::ESP), r) => !frame_reg(r),
+                    _ => false,
+                };
+            }
+            if m == Mnemonic::Lea && matches!(x.memory_base(), Register::EBP | Register::ESP) {
+                escapes = true;
+                continue;
+            }
+            if !(0..x.op_count()).any(|n| x.op_kind(n) == OpKind::Memory) {
+                continue;
+            }
+            match x.memory_base() {
+                Register::ESP | Register::SP => escapes |= stores(x),
+                Register::EBP if x.memory_index() != Register::None => escapes |= stores(x),
+                Register::EBP => {
+                    let d = x.memory_displacement32() as i32;
+                    if d < 0 {
+                        accesses.push((d, x.memory_size().size() as i32));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut slots = BTreeMap::new();
+    for &(d, n) in &accesses {
+        let liftable = matches!(n, 1 | 2 | 4 | 8)
+            && d >= lo
+            && d + n <= hi
+            && accesses.iter().all(|&(d2, n2)| (d2, n2) == (d, n) || d2 + n2 <= d || d + n <= d2);
+        if liftable {
+            slots.insert(d, n as usize * 8);
+        }
+    }
+    if slots.is_empty() {
+        return Err("no liftable locals");
+    }
+    Ok(Frame { slots, escapes, lo, hi })
+}
+
+/// What happens to each `lea r, [ebp/esp+X]` address (TC_LIFT_WHY statistics): followed
+/// through register copies and constant adjustments to the end of its block.
+pub fn classify_escapes(f: &Func, blocks: &HashMap<u32, Block>, stats: &mut BTreeMap<&'static str, usize>) {
+    use iced_x86::Register as R;
+    for &b in &f.blocks {
+        let BlockType::Instrs(block) = &blocks[&b].ty else { continue };
+        for (k, lea) in block.iter().enumerate() {
+            let x = &lea.iced;
+            if x.mnemonic() != Mnemonic::Lea || !matches!(x.memory_base(), R::EBP | R::ESP) {
+                continue;
+            }
+            let mut held = vec![x.op_register(0)];
+            let mut fate = "flows out of its block";
+            for i in &block[k + 1..] {
+                let y = &i.iced;
+                let reads = |r: R| (0..y.op_count()).any(|n| y.op_kind(n) == OpKind::Register && y.op_register(n) == r && n > 0)
+                    || (y.op_count() == 1 && y.op_kind(0) == OpKind::Register && y.op_register(0) == r && y.mnemonic() == Mnemonic::Push);
+                let based = (0..y.op_count()).any(|n| y.op_kind(n) == OpKind::Memory)
+                    && (held.contains(&y.memory_base()) || held.contains(&y.memory_index()));
+                if y.mnemonic() == Mnemonic::Push && held.iter().any(|&r| reads(r)) {
+                    fate = "pushed as a call argument";
+                    break;
+                }
+                if matches!(y.mnemonic(), Mnemonic::Call) {
+                    fate = if held.iter().any(|r| matches!(r, R::ECX | R::EDX | R::EAX)) { "passed in a register to a call" } else { "flows out of its block" };
+                    if fate != "flows out of its block" { break; }
+                    held.retain(|r| !matches!(r, R::EAX | R::ECX | R::EDX));
+                    if held.is_empty() { fate = "dead after a call"; break; }
+                    continue;
+                }
+                if y.flow_control() == iced_x86::FlowControl::Return {
+                    fate = if held.contains(&R::EAX) { "returned" } else { "dead at return" };
+                    break;
+                }
+                // A store of the address itself.
+                if y.op_count() == 2 && y.op_kind(0) == OpKind::Memory && y.op_kind(1) == OpKind::Register && held.contains(&y.op_register(1)) {
+                    fate = "stored to memory";
+                    break;
+                }
+                if based {
+                    *stats.entry("deref (local use)").or_default() += 1;
+                }
+                // Copies and overwrites of the registers holding it.
+                if y.op_count() >= 1 && y.op_kind(0) == OpKind::Register {
+                    let dst = y.op_register(0);
+                    let src_held = y.op_count() == 2 && y.op_kind(1) == OpKind::Register && held.contains(&y.op_register(1));
+                    match y.mnemonic() {
+                        Mnemonic::Mov if src_held => held.push(dst),
+                        Mnemonic::Add | Mnemonic::Sub | Mnemonic::Inc | Mnemonic::Dec if held.contains(&dst) && !src_held => {}
+                        _ if held.contains(&dst) && y.mnemonic() != Mnemonic::Cmp && y.mnemonic() != Mnemonic::Test => held.retain(|&r| r != dst),
+                        _ if src_held => { fate = "other arithmetic"; break; }
+                        _ => {}
+                    }
+                    if held.is_empty() {
+                        fate = "overwritten (local use only)";
+                        break;
+                    }
+                }
+            }
+            *stats.entry(fate).or_default() += 1;
+        }
+    }
+}

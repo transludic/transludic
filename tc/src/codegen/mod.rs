@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Result, anyhow, bail};
 mod control_flow;
 mod fpu;
+mod frame;
 mod func;
 mod math;
 mod misc;
@@ -138,6 +139,15 @@ impl<'a> CodeGen<'a> {
     /// Even for 16-bit code we generate a 32-bit memory address, because the computed
     /// address can go beyond a 16-bit address range.
     pub fn gen_addr(&self, instr: &iced_x86::Instruction) -> String {
+        // A lifted slot's address is computed only by code that bypassed read_mem/write_mem:
+        // the function is generated again without lifting (see func::gen_function).
+        if self.slot(instr).is_some() {
+            self.frame_bypass.set(true);
+        }
+        self.gen_addr_raw(instr)
+    }
+
+    pub fn gen_addr_raw(&self, instr: &iced_x86::Instruction) -> String {
         let addr = self.gen_addr_offset(instr);
         if self.module.segment_addressed() {
             // The above offset expression will be a u16 in real mode.
@@ -149,6 +159,56 @@ impl<'a> CodeGen<'a> {
         } else {
             addr
         }
+    }
+}
+
+impl<'a> CodeGen<'a> {
+    /// The lifted frame slot (local name, bits) this instruction's memory operand is, if any.
+    pub fn slot(&self, instr: &iced_x86::Instruction) -> Option<(String, usize)> {
+        let frame = self.frame.borrow();
+        let frame = frame.as_ref()?;
+        let mem = (0..instr.op_count()).any(|n| instr.op_kind(n) == iced_x86::OpKind::Memory);
+        if !mem || instr.memory_base() != iced_x86::Register::EBP || instr.memory_index() != iced_x86::Register::None {
+            return None;
+        }
+        let d = instr.memory_displacement32() as i32;
+        let bits = *frame.slots.get(&d)?;
+        (bits == instr.memory_size().size() * 8).then(|| (frame::slot_name(d), bits))
+    }
+
+    /// The memory operand's value as `typ` (u8..u64, f32, f64): a lifted slot or guest memory.
+    pub fn read_mem(&self, instr: &iced_x86::Instruction, typ: &str) -> String {
+        let Some((name, bits)) = self.slot(instr) else {
+            return get_mem(typ.into(), self.gen_addr(instr));
+        };
+        let value = match typ {
+            t if t == format!("u{bits}") => name.clone(),
+            "f32" | "f64" => format!("{typ}::from_bits({name})"),
+            _ => return get_mem(typ.into(), self.gen_addr(instr)), // bypass: regenerated unlifted
+        };
+        if self.lift == frame::Lift::Check {
+            let addr = self.gen_addr_raw(instr);
+            return format!(
+                "{{ assert_eq!({name}, ctx.memory.read::<u{bits}>({addr}), \"lifted slot {name} at {:#x}\"); {value} }}",
+                instr.ip32()
+            );
+        }
+        value
+    }
+
+    /// Store `expr` (of type `typ`) to the memory operand: a lifted slot or guest memory.
+    pub fn write_mem(&self, instr: &iced_x86::Instruction, typ: &str, expr: String) -> String {
+        let Some((name, bits)) = self.slot(instr) else {
+            return set_mem(typ.into(), self.gen_addr(instr), expr);
+        };
+        let bits_of = match typ {
+            t if t == format!("u{bits}") => "v",
+            "f32" | "f64" => "v.to_bits()",
+            _ => return set_mem(typ.into(), self.gen_addr(instr), expr),
+        };
+        // Written through: guest memory is always current (see frame.rs).
+        let through = format!(" ctx.memory.write::<{typ}>({}, v);", self.gen_addr_raw(instr));
+        format!("{{ let v: {typ} = {expr}; {name} = {bits_of};{through} }}")
     }
 }
 
@@ -201,7 +261,7 @@ impl<'a> CodeGen<'a> {
             Immediate8to32 => format!("{:#x}u32", instr.immediate8to32()),
             Immediate32 => format!("{:#x}u32", instr.immediate32()),
             Register => get_reg(instr.op_register(n)),
-            Memory => get_mem(format!("u{}", mem_size(instr)), self.gen_addr(instr)),
+            Memory => self.read_mem(instr, &format!("u{}", mem_size(instr))),
             k => todo!("{:?}", k),
         }
     }
@@ -254,11 +314,7 @@ impl<'a> CodeGen<'a> {
         use iced_x86::OpKind::*;
         match instr.op_kind(n) {
             Register => set_reg(instr.op_register(n), expr),
-            Memory => {
-                let addr = self.gen_addr(instr);
-                let size = mem_size(instr);
-                set_mem(format!("u{size}"), addr, expr)
-            }
+            Memory => self.write_mem(instr, &format!("u{}", mem_size(instr)), expr),
             k => todo!("{:?}", k),
         }
     }
@@ -288,6 +344,12 @@ pub struct CodeGen<'a> {
     /// tc --layout: builtin call hint ("dll::func_stdcall") -> its program-wide address. A
     /// module crate calls builtins by address, so it doesn't depend on winapi.
     builtin_addrs: HashMap<String, u32>,
+    /// Function mode: stack-frame lifting (see frame.rs), the current function's lifted
+    /// slots, whether its code computed a slot's address anyway, and counts for the log.
+    lift: frame::Lift,
+    frame: std::cell::RefCell<Option<frame::Frame>>,
+    frame_bypass: std::cell::Cell<bool>,
+    frame_stats: BTreeMap<&'static str, usize>,
     /// Output buffer.
     buf: String,
 }
@@ -315,6 +377,11 @@ impl<'a> CodeGen<'a> {
                     .collect(),
                 _ => Default::default(),
             },
+            // Not with --abi-trust: its unwind path hasn't been tested with lifted frames.
+            lift: if abi_trust { frame::Lift::Off } else { frame::mode() },
+            frame: Default::default(),
+            frame_bypass: Default::default(),
+            frame_stats: Default::default(),
             buf: Default::default(),
         }
     }
@@ -570,6 +637,9 @@ regs.esp = {stack_pointer:#x};
             ret_depths.values().filter(|&&d| d == 1).count(),
             self.fpu_fallbacks
         );
+        if self.lift != frame::Lift::Off {
+            log::info!("frames: {:?}", self.frame_stats);
+        }
         let text = std::mem::replace(&mut self.buf, module_buf);
         let parts = self.write_parts(outdir, text, &boundaries)?;
 
