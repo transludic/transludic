@@ -462,7 +462,7 @@ fn analyze_fpu_why(
 ) -> Result<FpuPlan, &'static str> {
     let cfg = Cfg::new(f, blocks, &part.jump_targets);
     let mut a = FpuDepth { part, ret_depths, after_call: HashMap::new(), ret: None };
-    let depth_in = dataflow::forward(&cfg, &mut a, 0)?;
+    let depth_in = dataflow::forward(&cfg, &mut a, f.entry, 0)?;
     Ok(FpuPlan { depth_in, after_call: a.after_call, ret: a.ret })
 }
 
@@ -937,7 +937,7 @@ impl<'a> CodeGen<'a> {
                     if std::env::var_os("TC_LIFT_WHY").is_some() {
                         eprintln!("frame {:x}: {why}", f.entry);
                         let mut fates = BTreeMap::new();
-                        super::frame::classify_escapes(f, blocks, &mut fates);
+                        super::frame::classify_escapes(&Cfg::new(f, blocks, &part.jump_targets), &mut fates);
                         for (fate, n) in fates {
                             eprintln!("lea-fate {fate}: {n}");
                         }

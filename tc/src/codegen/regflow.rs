@@ -428,7 +428,7 @@ pub fn stats(part: &Partition, blocks: &HashMap<u32, Block>) {
             for f in &funcs {
                 let cfg = m.cfg(f);
                 let mut a = Stack { m: &m, info: InstructionInfoFactory::new() };
-                let Ok(at) = dataflow::forward(&cfg, &mut a, init.clone());
+                let Ok(at) = dataflow::forward(&cfg, &mut a, f.entry, init.clone());
                 let (cleanup, clobbers) = a.summarize(&cfg, &at);
                 let s = m.sums.get_mut(&f.entry).unwrap();
                 changed |= (s.cleanup, s.clobbers) != (cleanup, clobbers);
@@ -492,7 +492,7 @@ pub fn stats(part: &Partition, blocks: &HashMap<u32, Block>) {
         for f in &funcs {
             let cfg = m.cfg(f);
             let mut a = Stack { m: &m, info: InstructionInfoFactory::new() };
-            let Ok(at) = dataflow::forward(&cfg, &mut a, init.clone());
+            let Ok(at) = dataflow::forward(&cfg, &mut a, f.entry, init.clone());
             let (mut all_known, mut accesses, mut resolved, mut why, mut bad_ret) = (at.len() == f.blocks.len(), 0, 0, None, false);
             for &b in &f.blocks {
                 let Some(s) = at.get(&b) else { continue };

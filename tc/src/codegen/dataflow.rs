@@ -54,10 +54,11 @@ pub trait Analysis {
     }
 }
 
-/// Fixpoint from `init` at the entry: the state at the start of every reachable block.
-pub fn forward<A: Analysis>(cfg: &Cfg, a: &mut A, init: A::State) -> Result<HashMap<u32, A::State>, A::Err> {
-    let mut at = HashMap::from([(cfg.f.entry, init)]);
-    let mut work = VecDeque::from([cfg.f.entry]);
+/// Fixpoint from `init` at block `start` (usually the entry): the state at the start of every
+/// block reachable from it.
+pub fn forward<A: Analysis>(cfg: &Cfg, a: &mut A, start: u32, init: A::State) -> Result<HashMap<u32, A::State>, A::Err> {
+    let mut at = HashMap::from([(start, init)]);
+    let mut work = VecDeque::from([start]);
     while let Some(b) = work.pop_front() {
         let mut s = at[&b].clone();
         a.transfer(cfg, b, &mut s)?;
