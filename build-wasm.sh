@@ -12,8 +12,9 @@ for arg in $link_flags; do
 done
 
 RUSTFLAGS=""
-# RUSTFLAGS replaces .cargo/config.toml's rustflags, so simd128 (MMX ops) is repeated here.
-for arg in target-feature=+atomics,+simd128 $link_args; do
+# RUSTFLAGS replaces .cargo/config.toml's rustflags, so simd128 (MMX ops) and DFA jump
+# threading are repeated here.
+for arg in target-feature=+atomics,+simd128 llvm-args=-enable-dfa-jump-thread $link_args; do
     RUSTFLAGS="$RUSTFLAGS -C$arg"
 done
 

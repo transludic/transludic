@@ -2,6 +2,12 @@
 # expose symbols to lldb
 rustflags = ["-C", "link-args=-rdynamic"]
 
+# Translated functions are `loop { match pc }` state machines: LLVM's DFA jump threading turns
+# `pc = <constant>` followed by the dispatch into a direct branch (Deus Ex +11% natively;
+# bench pal_span 4.0 -> 2.3 ns). Off by default in LLVM.
+[build]
+rustflags = ["-C", "llvm-args=-enable-dfa-jump-thread"]
+
 [target.wasm32-unknown-unknown]
 # Fixed-width SIMD (all current browsers): MMX ops map onto it (runtime/src/ops/mmx.rs).
-rustflags = ["-C", "target-feature=+simd128"]
+rustflags = ["-C", "target-feature=+simd128", "-C", "llvm-args=-enable-dfa-jump-thread"]
