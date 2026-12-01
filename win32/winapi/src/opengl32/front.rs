@@ -187,6 +187,7 @@ fn read_f32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
 /// Present the frame: natively, read it back into the window.
 #[cfg(not(target_family = "wasm"))]
 pub fn swap_buffers(ctx: &mut Context) {
+    stats(None);
     let frame = GL.with_borrow_mut(|g| {
         let g = g.as_mut()?;
         g.flush();
@@ -203,6 +204,7 @@ pub fn swap_buffers(ctx: &mut Context) {
 /// Present the frame: the browser shows the canvas once this frame's work is done.
 #[cfg(target_family = "wasm")]
 pub fn swap_buffers(_ctx: &mut Context) {
+    stats(None);
     with(|g| g.flush());
     host::host().present_gl();
 }
@@ -412,11 +414,35 @@ fn format_bytes(format: u32, ty: u32) -> Option<u32> {
     }
 }
 
+/// THESEUS_GL_STATS: texture uploads (calls, texels) per frame, logged every 100 frames.
+fn stats(event: Option<u64>) {
+    use std::cell::Cell;
+    thread_local! {
+        static ON: bool = host::env_var("THESEUS_GL_STATS").is_some();
+        static COUNTS: Cell<(u64, u64, u64)> = Cell::new((0, 0, 0)); // frames, uploads, texels
+    }
+    if !ON.with(|on| *on) {
+        return;
+    }
+    COUNTS.with(|c| {
+        let (frames, uploads, texels) = c.get();
+        match event {
+            Some(n) => c.set((frames, uploads + 1, texels + n)),
+            None if frames + 1 == 100 => {
+                log::info!("OpenGL: per frame: {} texture uploads, {} texels", uploads / 100, texels / 100);
+                c.set((0, 0, 0));
+            }
+            None => c.set((frames + 1, uploads, texels)),
+        }
+    });
+}
+
 fn upload(ctx: &Context, level: i32, offset: Option<(i32, i32)>, w: i32, h: i32, format: u32, ty: u32, pixels: u32) {
     let Some(bpp) = format_bytes(format, ty) else {
         log::warn!("OpenGL: texture format {format:#x}/{ty:#x} not supported");
         return;
     };
+    stats(Some((w * h) as u64));
     let row = (w as u32 * bpp + 3) & !3; // GL_UNPACK_ALIGNMENT 4
     let data = (pixels != 0).then(|| &ctx.memory.bytes[pixels as usize..][..(row * h as u32) as usize]);
     change(|g| {
