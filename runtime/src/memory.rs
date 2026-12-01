@@ -6,23 +6,24 @@ use widestring::U16String;
 /// that multi-threaded access can do could just as well be done by single-threaded code,
 /// since it is fully under the control of the target executable.
 ///
-/// `read`/`write` take any u32 address without a bounds check: the allocation behind `base`
-/// covers every address `& mask` (plus room for the widest access), so they can't leave it.
-/// Natively that is the whole 4 GiB space (pages are only committed when touched); on wasm,
-/// where it can't be, the guest size is a power of two and addresses wrap within it.
+/// `read`/`write` take any u32 address without a bounds check. Natively the allocation behind
+/// `base` covers the whole 4 GiB space (pages are only committed when touched), so no guest
+/// address leaves it. On wasm it can't: there an address past the guest size reaches whatever
+/// follows in linear memory (or traps), as a stray pointer in the program itself would. A
+/// mask would contain it, but costs ~9% of a Deus Ex frame in Chrome (it stops displacements
+/// folding into the access and address arithmetic being shared).
 pub struct Memory<'a> {
     pub bytes: &'a mut [u8],
     /// When true (and with the null_page_check feature), log accesses to low memory.
     pub null_page: bool,
     base: *mut u8,
-    mask: u32,
 }
 
 // Shared across threads like the &mut [u8] it extends (see above).
 unsafe impl Send for Memory<'_> {}
 unsafe impl Sync for Memory<'_> {}
 
-/// Slack past `mask` for the widest access (16-byte vectors).
+/// Slack past the end for the widest access (16-byte vectors).
 const SLACK: usize = 64;
 
 /// A trait for types that can be read from memory with .read().
@@ -41,7 +42,6 @@ impl<'a> Memory<'a> {
             },
             null_page: self.null_page,
             base: self.base,
-            mask: self.mask,
         }
     }
 
@@ -76,8 +76,8 @@ impl<'a> Memory<'a> {
             let addr = addr as usize;
             return T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
         }
-        // Safety: base..base + mask + 1 + SLACK is allocated (see the struct).
-        unsafe { std::ptr::read_unaligned(self.base.add((addr & self.mask) as usize) as *const T) }
+        // Safety: natively base..base + 4 GiB + SLACK is allocated; on wasm see the struct.
+        unsafe { std::ptr::read_unaligned(self.base.add(addr as usize) as *const T) }
     }
 
     #[inline(always)]
@@ -89,7 +89,7 @@ impl<'a> Memory<'a> {
             return;
         }
         // Safety: as in read.
-        unsafe { std::ptr::write_unaligned(self.base.add((addr & self.mask) as usize) as *mut T, val) }
+        unsafe { std::ptr::write_unaligned(self.base.add(addr as usize) as *mut T, val) }
     }
 
     /// Read the bytes of a NUL-terminated string, without the terminator.
@@ -136,13 +136,16 @@ impl Memory<'static> {
     /// Guest memory of `size` bytes (`bytes`), in an allocation covering every address
     /// `read`/`write` can form (see the struct).
     pub fn leak_new(size: usize) -> Self {
-        let mask = if cfg!(target_pointer_width = "64") { u32::MAX } else { (size.next_power_of_two() - 1) as u32 };
-        let total = mask as usize + 1 + SLACK;
+        #[cfg(target_pointer_width = "64")]
+        let span = 1usize << 32;
+        #[cfg(not(target_pointer_width = "64"))]
+        let span = size;
+        let total = span + SLACK;
         // Safety: zeroed u8 is initialized. Natively the zeroed allocation is mapped lazily.
         let memory: Box<[u8]> = unsafe { Box::<[u8]>::new_zeroed_slice(total).assume_init() };
         let base = Box::leak(memory).as_mut_ptr();
         let bytes = unsafe { std::slice::from_raw_parts_mut(base, size) };
-        Memory { bytes, null_page: true, base, mask }
+        Memory { bytes, null_page: true, base }
     }
 }
 
