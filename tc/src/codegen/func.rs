@@ -625,18 +625,19 @@ impl<'a> CodeGen<'a> {
 
     /// Lifted frame slots read again from guest memory (`all`: whether or not the function
     /// escapes, as at entry; see frame.rs).
-    fn frame_reload(&self, all: bool) -> String {
+    fn frame_reload(&self, ip: u32) -> String {
         let frame = self.frame.borrow();
-        let Some(frame) = frame.as_ref().filter(|f| all || f.escapes) else { return String::new() };
-        frame.slots.iter().map(|(&d, &bits)| {
-            format!("{} = mem.read::<u{bits}>(fb.wrapping_add({:#x})); ", super::frame::slot_name(d), d as u32)
+        let Some(frame) = frame.as_ref().filter(|f| f.escapes) else { return String::new() };
+        let live = frame.live_after.get(&ip).map(|v| v.as_slice()).unwrap_or(&[]);
+        live.iter().map(|&d| {
+            format!("{} = mem.read::<u{}>(fb.wrapping_add({:#x})); ", super::frame::slot_name(d), frame.slots[&d], d as u32)
         }).collect()
     }
 
     /// After an instruction in an escaping function: if it stored into the local area,
-    /// reload the slots (it may have been through a pointer to a local).
+    /// reload the live slots (it may have been through a pointer to a local).
     fn frame_store_check(&self, x: &iced_x86::Instruction) -> String {
-        let reload = self.frame_reload(false);
+        let reload = self.frame_reload(x.ip32());
         if reload.is_empty() || !super::frame::stores(x) || self.slot(x).is_some() {
             return String::new();
         }
@@ -711,7 +712,7 @@ impl<'a> CodeGen<'a> {
         };
         self.line(format!("{spill} {call}; {reload}"));
         self.line("if ctx.redirect != 0 { ctx.unwinding = true; return std::mem::take(&mut ctx.redirect); }");
-        let slots = self.frame_reload(false);
+        let slots = self.frame_reload(instr.iced.ip32());
         self.line(slots);
         if depth.is_some() {
             let after = mode.fpu.as_ref().unwrap().after_call[&instr.ip.to_addr()];
@@ -875,7 +876,7 @@ impl<'a> CodeGen<'a> {
                     ""
                 };
                 // Too deep: let the trampoline make the call (see Context::depth).
-                let slots = self.frame_reload(false);
+                let slots = self.frame_reload(last.iced.ip32());
                 self.line(format!(
                     "if ctx.depth >= ctx.max_depth {{ return {target}; }} \
                      ctx.depth += 1; let ret = {call}; ctx.depth -= 1; \
@@ -1013,13 +1014,16 @@ impl<'a> CodeGen<'a> {
         // setting in registers instead of reloading them from ctx after every guest store.
         self.line("let mut mem = ctx.memory.unsafe_clone();");
         if let Some(frame) = self.frame.borrow().as_ref() {
-            // The frame base: ebp once the prologue has run. Entering mid-function (a resumed
-            // return address), the slots are in guest memory, where the exit wrote them.
+            // The frame base: ebp once the prologue has run. Slots are written through, so guest
+            // memory holds them whichever block the function is entered at.
             let e = f.entry;
             self.buf.push_str(&format!("let fb: u32 = if entry == {e:#x} {{ regs.esp.wrapping_sub(4) }} else {{ regs.ebp }};\n"));
+            // Entering at the start, only slots read before being written need loading;
+            // entering mid-way (rare), all of them.
             for (&d, &bits) in &frame.slots {
                 let load = format!("mem.read::<u{bits}>(fb.wrapping_add({:#x}))", d as u32);
-                self.buf.push_str(&format!("let mut {}: u{bits} = {load};\n", super::frame::slot_name(d)));
+                let init = if frame.live_at_entry.contains(&d) { load } else { format!("if entry == {e:#x} {{ 0 }} else {{ {load} }}") };
+                self.buf.push_str(&format!("let mut {}: u{bits} = {init};\n", super::frame::slot_name(d)));
             }
         }
         if mode.mmx {

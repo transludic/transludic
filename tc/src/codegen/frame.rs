@@ -37,6 +37,83 @@ pub struct Frame {
     /// The local area, as offsets from ebp: [lo, hi).
     pub lo: i32,
     pub hi: i32,
+    /// Slot liveness: the slots read again (before being overwritten) after each instruction,
+    /// by address, and at the entry. Reloads and the entry load only need those.
+    pub live_after: std::collections::HashMap<u32, Vec<i32>>,
+    pub live_at_entry: Vec<i32>,
+}
+
+/// How an instruction uses a slot: (reads, writes).
+fn slot_use(x: &iced_x86::Instruction, slots: &BTreeMap<i32, usize>, info: &mut InstructionInfoFactory) -> Option<(i32, bool, bool)> {
+    let mem = (0..x.op_count()).any(|n| x.op_kind(n) == OpKind::Memory);
+    if !mem || x.memory_base() != Register::EBP || x.memory_index() != Register::None {
+        return None;
+    }
+    let d = x.memory_displacement32() as i32;
+    if slots.get(&d) != Some(&(x.memory_size().size() * 8)) {
+        return None;
+    }
+    let access = info.info(x).used_memory().iter().find(|m| m.base() == Register::EBP).map(|m| m.access())?;
+    // A conditional write keeps the old value on one path: a read as far as liveness goes.
+    let reads = !matches!(access, OpAccess::Write | OpAccess::NoMemAccess);
+    let writes = matches!(access, OpAccess::Write | OpAccess::ReadWrite);
+    Some((d, reads, writes))
+}
+
+/// Backward liveness of slots over the function (see Frame::live_after).
+struct SlotLiveness<'s> {
+    slots: &'s BTreeMap<i32, usize>,
+    info: InstructionInfoFactory,
+}
+
+impl super::dataflow::Analysis for SlotLiveness<'_> {
+    type State = BTreeSet<i32>;
+    type Err = ();
+    fn transfer(&mut self, cfg: &Cfg, b: u32, s: &mut BTreeSet<i32>) -> Result<(), ()> {
+        for i in cfg.code(b).iter().rev() {
+            if let Some((d, reads, writes)) = slot_use(&i.iced, self.slots, &mut self.info) {
+                if writes && !reads {
+                    s.remove(&d);
+                }
+                if reads {
+                    s.insert(d);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn join(&mut self, into: &mut BTreeSet<i32>, s: &BTreeSet<i32>) -> Result<bool, ()> {
+        let n = into.len();
+        into.extend(s.iter().copied());
+        Ok(into.len() != n)
+    }
+}
+
+fn liveness(cfg: &Cfg, slots: &BTreeMap<i32, usize>) -> (std::collections::HashMap<u32, Vec<i32>>, Vec<i32>) {
+    let mut a = SlotLiveness { slots, info: InstructionInfoFactory::new() };
+    let live_in = super::dataflow::backward(cfg, &mut a).unwrap_or_default();
+    let mut after = std::collections::HashMap::new();
+    for &b in &cfg.f.blocks {
+        let mut s: BTreeSet<i32> = BTreeSet::new();
+        for t in cfg.succs(b) {
+            if let Some(l) = live_in.get(&t).filter(|_| cfg.f.blocks.contains(&t)) {
+                s.extend(l.iter().copied());
+            }
+        }
+        for i in cfg.code(b).iter().rev() {
+            after.insert(i.iced.ip32(), s.iter().copied().collect());
+            if let Some((d, reads, writes)) = slot_use(&i.iced, slots, &mut a.info) {
+                if writes && !reads {
+                    s.remove(&d);
+                }
+                if reads {
+                    s.insert(d);
+                }
+            }
+        }
+    }
+    let entry = live_in.get(&cfg.f.entry).map(|s| s.iter().copied().collect()).unwrap_or_default();
+    (after, entry)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -187,7 +264,8 @@ pub fn analyze(cfg: &Cfg) -> Result<Frame, &'static str> {
     if slots.is_empty() {
         return Err("no liftable locals");
     }
-    Ok(Frame { slots, escapes, lo, hi })
+    let (live_after, live_at_entry) = liveness(cfg, &slots);
+    Ok(Frame { slots, escapes, lo, hi, live_after, live_at_entry })
 }
 
 /// What happens to each `lea r, [ebp/esp+X]` address (TC_LIFT_WHY statistics): followed
