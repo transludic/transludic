@@ -7,7 +7,7 @@
 
 use super::func::{Func, edges};
 use crate::{Block, BlockType, Instr};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 /// One function's control-flow graph.
 pub struct Cfg<'a> {
@@ -118,4 +118,88 @@ where
         }
     }
     Ok(at)
+}
+
+/// Innermost loops: strongly connected sets of at least two blocks, at most `max` of them.
+/// Codegen gives each its own small `loop { match pc }`, so a hot loop's blocks pass control
+/// among themselves instead of through the function-wide switch, where every local of the
+/// function meets. A loop with one entry is opened up (without its header) to find loops
+/// nested in it; those are preferred.
+pub fn inner_loops(cfg: &Cfg, max: usize) -> Vec<Vec<u32>> {
+    let all: BTreeSet<u32> = cfg.f.blocks.iter().copied().collect();
+    let mut out = Vec::new();
+    loops_in(cfg, &all, max, &mut out);
+    out
+}
+
+fn loops_in(cfg: &Cfg, set: &BTreeSet<u32>, max: usize, out: &mut Vec<Vec<u32>>) {
+    for scc in sccs(cfg, set) {
+        if scc.len() < 2 {
+            continue;
+        }
+        let entries: Vec<u32> = scc
+            .iter()
+            .copied()
+            .filter(|&b| b == cfg.f.entry || set.iter().any(|&p| !scc.contains(&p) && cfg.succs(p).contains(&b)))
+            .collect();
+        let n = out.len();
+        if entries.len() == 1 {
+            let mut rest = scc.clone();
+            rest.remove(&entries[0]);
+            loops_in(cfg, &rest, max, out);
+        }
+        if out.len() == n && scc.len() <= max {
+            out.push(scc.into_iter().collect());
+        }
+    }
+}
+
+/// Strongly connected components of the graph restricted to `set` (Tarjan).
+fn sccs(cfg: &Cfg, set: &BTreeSet<u32>) -> Vec<BTreeSet<u32>> {
+    struct T<'c, 'a> {
+        cfg: &'c Cfg<'a>,
+        set: &'c BTreeSet<u32>,
+        index: HashMap<u32, usize>,
+        low: HashMap<u32, usize>,
+        stack: Vec<u32>,
+        on: std::collections::HashSet<u32>,
+        out: Vec<BTreeSet<u32>>,
+    }
+    impl T<'_, '_> {
+        fn visit(&mut self, v: u32) {
+            let i = self.index.len();
+            self.index.insert(v, i);
+            self.low.insert(v, i);
+            self.stack.push(v);
+            self.on.insert(v);
+            for w in self.cfg.succs(v).into_iter().filter(|w| self.set.contains(w)) {
+                if !self.index.contains_key(&w) {
+                    self.visit(w);
+                    let l = self.low[&v].min(self.low[&w]);
+                    self.low.insert(v, l);
+                } else if self.on.contains(&w) {
+                    let l = self.low[&v].min(self.index[&w]);
+                    self.low.insert(v, l);
+                }
+            }
+            if self.low[&v] == self.index[&v] {
+                let mut c = BTreeSet::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on.remove(&w);
+                    c.insert(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                self.out.push(c);
+            }
+        }
+    }
+    let mut t = T { cfg, set, index: HashMap::new(), low: HashMap::new(), stack: Vec::new(), on: Default::default(), out: Vec::new() };
+    for &b in set {
+        if !t.index.contains_key(&b) {
+            t.visit(b);
+        }
+    }
+    t.out
 }

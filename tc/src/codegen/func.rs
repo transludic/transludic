@@ -1082,8 +1082,24 @@ impl<'a> CodeGen<'a> {
             }
         }
         self.line("loop { match pc {");
+        // Inner loops get an arm of their own with a nested dispatch (dataflow::inner_loops);
+        // TC_INNER_LOOPS=<max blocks>, 0 for none.
+        let max: usize = std::env::var("TC_INNER_LOOPS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+        let loops = super::dataflow::inner_loops(&Cfg::new(f, blocks, &part.jump_targets), max);
+        let in_loop: HashMap<u32, usize> = loops.iter().enumerate().flat_map(|(i, l)| l.iter().map(move |&b| (b, i))).collect();
         for &b in &f.blocks {
-            self.gen_func_block(f, part, &mode, blocks, b);
+            match in_loop.get(&b) {
+                None => self.gen_func_block(f, part, &mode, blocks, b),
+                Some(&i) if loops[i][0] == b => {
+                    let pats = loops[i].iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" | ");
+                    self.line(format!("{pats} => loop {{ match pc {{"));
+                    for &lb in &loops[i] {
+                        self.gen_func_block(f, part, &mode, blocks, lb);
+                    }
+                    self.line("_ => break, } },");
+                }
+                Some(_) => {}
+            }
         }
         let spill = self.spill_full(&mode);
         if part.split.contains_key(&f.entry) {
