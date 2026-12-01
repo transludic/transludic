@@ -31,10 +31,11 @@
 //!   dynamic stack in ctx only around builtin calls, float returns and `ret`. Functions
 //!   that don't analyze cleanly keep using ctx.cpu.fpu.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iced_x86::{FlowControl, Mnemonic, OpKind};
 
+use super::dataflow::{self, Analysis, Cfg};
 use super::{CodeGen, get_reg};
 use crate::{Block, BlockType, Instr};
 
@@ -77,7 +78,7 @@ fn near_target(instr: &iced_x86::Instruction) -> Option<u32> {
 
 /// Intra-procedural successors and direct call targets of a block. `jump_targets` gives the
 /// switch-table targets of indirect jumps, when gather found the table.
-fn edges(block: &[Instr], jump_targets: &HashMap<u32, Vec<u32>>) -> (Vec<u32>, Vec<u32>) {
+pub(super) fn edges(block: &[Instr], jump_targets: &HashMap<u32, Vec<u32>>) -> (Vec<u32>, Vec<u32>) {
     let last = block.last().unwrap();
     let next = last.next_ip().to_addr();
     let mut succ = Vec::new();
@@ -459,12 +460,28 @@ fn analyze_fpu_why(
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
 ) -> Result<FpuPlan, &'static str> {
-    let mut plan = FpuPlan { depth_in: HashMap::new(), after_call: HashMap::new(), ret: None };
-    plan.depth_in.insert(f.entry, 0);
-    let mut work = VecDeque::from([f.entry]);
-    while let Some(b) = work.pop_front() {
-        let block = instrs(&blocks[&b]).unwrap();
-        let mut d = plan.depth_in[&b] as i32;
+    let cfg = Cfg::new(f, blocks, &part.jump_targets);
+    let mut a = FpuDepth { part, ret_depths, after_call: HashMap::new(), ret: None };
+    let depth_in = dataflow::forward(&cfg, &mut a, 0)?;
+    Ok(FpuPlan { depth_in, after_call: a.after_call, ret: a.ret })
+}
+
+/// The x87 stack depth at block entry: one consistent value, or the plan is rejected.
+struct FpuDepth<'p> {
+    part: &'p Partition,
+    ret_depths: &'p HashMap<u32, usize>,
+    after_call: HashMap<u32, usize>,
+    ret: Option<usize>,
+}
+
+impl Analysis for FpuDepth<'_> {
+    type State = usize;
+    type Err = &'static str;
+
+    fn transfer(&mut self, cfg: &Cfg, b: u32, depth: &mut usize) -> Result<(), &'static str> {
+        let (part, blocks) = (self.part, cfg.blocks);
+        let block = cfg.code(b);
+        let mut d = *depth as i32;
         for (k, instr) in block.iter().enumerate() {
             let m = instr.iced.mnemonic();
             match instr.iced.flow_control() {
@@ -479,7 +496,7 @@ fn analyze_fpu_why(
                     } else {
                         if d != 0 {
                             if std::env::var_os("TC_FPU_DEBUG").is_some() {
-                                eprintln!("fpu: {:x} depth {d} at {} {}", f.entry, instr.ip, instr.iced);
+                                eprintln!("fpu: {:x} depth {d} at {} {}", cfg.f.entry, instr.ip, instr.iced);
                             }
                             return Err("values on the stack at a call"); // ABI: empty at calls
                         }
@@ -490,20 +507,20 @@ fn analyze_fpu_why(
                             CallTarget::Builtin(_) => t,
                         });
                         d = match target.and_then(|t| part.owner.get(&t)) {
-                            Some(o) => ret_depths.get(o).copied().unwrap_or(0) as i32,
+                            Some(o) => self.ret_depths.get(o).copied().unwrap_or(0) as i32,
                             None => returns_float(following) as i32,
                         };
                     }
-                    plan.after_call.insert(instr.ip.to_addr(), d.max(0) as usize);
+                    self.after_call.insert(instr.ip.to_addr(), d.max(0) as usize);
                 }
                 FlowControl::Return => {
                     if m != Mnemonic::Ret {
                         return Err("far/interrupt return");
                     }
-                    if plan.ret.is_some_and(|r| r as i32 != d) {
+                    if self.ret.is_some_and(|r| r as i32 != d) {
                         return Err("returns with different depths");
                     }
-                    plan.ret = Some(d.max(0) as usize);
+                    self.ret = Some(d.max(0) as usize);
                 }
                 FlowControl::IndirectBranch
                     if d != 0 && !part.jump_targets.contains_key(&instr.ip.to_addr()) =>
@@ -526,24 +543,17 @@ fn analyze_fpu_why(
                 return Err("depth above eight");
             }
         }
-        for s in edges(block, &part.jump_targets).0 {
-            if !f.blocks.contains(&s) {
-                if d != 0 && part.owner.contains_key(&s) {
-                    return Err("tail jump with values on the stack");
-                }
-                continue;
-            }
-            match plan.depth_in.get(&s) {
-                Some(&e) if e as i32 != d => return Err("paths merge with different depths"),
-                Some(_) => {}
-                None => {
-                    plan.depth_in.insert(s, d as usize);
-                    work.push_back(s);
-                }
-            }
-        }
+        *depth = d as usize;
+        Ok(())
     }
-    Ok(plan)
+
+    fn join(&mut self, into: &mut usize, d: &usize) -> Result<bool, &'static str> {
+        if into != d { Err("paths merge with different depths") } else { Ok(false) }
+    }
+
+    fn exit(&mut self, to: u32, &d: &usize) -> Result<(), &'static str> {
+        if d != 0 && self.part.owner.contains_key(&to) { Err("tail jump with values on the stack") } else { Ok(()) }
+    }
 }
 
 /// Return depth (0, or 1 for a float result) of every function whose x87 use analyzes
@@ -908,7 +918,7 @@ impl<'a> CodeGen<'a> {
         // Try with the stack frame lifted; if some instruction's code computed a lifted
         // slot's address anyway (a path that doesn't know about slots), do it again without.
         if self.lift != super::frame::Lift::Off && !part.split.contains_key(&f.entry) && super::frame::in_range(f.entry) {
-            match super::frame::analyze(f, blocks) {
+            match super::frame::analyze(&Cfg::new(f, blocks, &part.jump_targets)) {
                 Ok(frame) => {
                     let (start, slots) = (self.buf.len(), frame.slots.len());
                     *self.frame.borrow_mut() = Some(frame);

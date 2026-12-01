@@ -25,6 +25,7 @@
 //! against memory; TC_LIFT_RANGE=lo-hi (hex) limits it to functions whose entry is in
 //! [lo, hi), for bisecting; TC_LIFT_WHY prints why functions aren't lifted.
 
+use super::dataflow::Cfg;
 use super::func::Func;
 use crate::{Block, BlockType};
 use iced_x86::{InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
@@ -90,12 +91,12 @@ pub fn moves_own_address(x: &iced_x86::Instruction) -> bool {
 }
 
 /// The function's liftable slots, or why it has none.
-pub fn analyze(f: &Func, blocks: &HashMap<u32, Block>) -> Result<Frame, &'static str> {
-    let instrs = |b: u32| match &blocks[&b].ty {
-        BlockType::Instrs(i) => Some(i),
-        _ => None,
-    };
-    let entry = instrs(f.entry).ok_or("no code")?;
+pub fn analyze(cfg: &Cfg) -> Result<Frame, &'static str> {
+    let f = cfg.f;
+    let entry = cfg.code(f.entry);
+    if entry.is_empty() {
+        return Err("no code");
+    }
     let is = |i: usize, m: Mnemonic, ops: &[Register]| {
         entry.get(i).is_some_and(|x| {
             x.iced.mnemonic() == m && ops.iter().enumerate().all(|(n, &r)| x.iced.op_kind(n as u32) == OpKind::Register && x.iced.op_register(n as u32) == r)
@@ -125,56 +126,53 @@ pub fn analyze(f: &Func, blocks: &HashMap<u32, Block>) -> Result<Frame, &'static
     let mut escapes = false;
     // (offset, bytes) of every direct access to the frame below ebp.
     let mut accesses: Vec<(i32, i32)> = Vec::new();
-    for &b in &f.blocks {
-        let Some(block) = instrs(b) else { continue };
-        for (k, instr) in block.iter().enumerate() {
-            if b == f.entry && k < prologue {
-                continue;
-            }
-            let x = &instr.iced;
-            let m = x.mnemonic();
-            if matches!(m, Mnemonic::Enter | Mnemonic::Pushad | Mnemonic::Popad) {
-                return Err("enter/pushad/popad");
-            }
-            if x.near_branch_target() == f.entry as u64 && x.near_branch_target() != 0 {
-                return Err("jumps back to its entry");
-            }
-            let reg = |n: u32| (x.op_kind(n) == OpKind::Register).then(|| x.op_register(n));
-            let writes_ebp = info.info(x).used_registers().iter().any(|u| u.register() == Register::EBP && writes(u.access()));
-            if writes_ebp && !matches!((m, reg(0)), (Mnemonic::Pop, Some(Register::EBP)) | (Mnemonic::Leave, _)) {
-                return Err("writes ebp mid-function");
-            }
-            // ebp/esp as register operands, other than the epilogue and esp adjustments: the
-            // frame's address is in a register, so stores may land in it.
-            let frame_reg = |r: Option<Register>| matches!(r, Some(Register::EBP | Register::BP | Register::ESP | Register::SP));
-            if (0..x.op_count()).any(|n| frame_reg(reg(n))) {
-                let saves_esp = x.op_kind(0) == OpKind::Memory && x.memory_base() == Register::EBP && x.memory_displacement32() as i32 == -16;
-                escapes |= !match (m, reg(0), reg(1)) {
-                    (Mnemonic::Mov, None, Some(Register::ESP)) => eh && saves_esp,
-                    (Mnemonic::Pop, Some(Register::EBP), _) => true,
-                    (Mnemonic::Mov, Some(Register::ESP), Some(Register::EBP)) => true,
-                    (Mnemonic::Add | Mnemonic::Sub | Mnemonic::And, Some(Register::ESP), r) => !frame_reg(r),
-                    _ => false,
-                };
-            }
-            if m == Mnemonic::Lea && matches!(x.memory_base(), Register::EBP | Register::ESP) {
-                escapes = true;
-                continue;
-            }
-            if !(0..x.op_count()).any(|n| x.op_kind(n) == OpKind::Memory) {
-                continue;
-            }
-            match x.memory_base() {
-                Register::ESP | Register::SP => escapes |= stores(x),
-                Register::EBP if x.memory_index() != Register::None => escapes |= stores(x),
-                Register::EBP => {
-                    let d = x.memory_displacement32() as i32;
-                    if d < 0 {
-                        accesses.push((d, x.memory_size().size() as i32));
-                    }
+    for (b, k, instr) in cfg.instrs() {
+        if b == f.entry && k < prologue {
+            continue;
+        }
+        let x = &instr.iced;
+        let m = x.mnemonic();
+        if matches!(m, Mnemonic::Enter | Mnemonic::Pushad | Mnemonic::Popad) {
+            return Err("enter/pushad/popad");
+        }
+        if x.near_branch_target() == f.entry as u64 && x.near_branch_target() != 0 {
+            return Err("jumps back to its entry");
+        }
+        let reg = |n: u32| (x.op_kind(n) == OpKind::Register).then(|| x.op_register(n));
+        let writes_ebp = info.info(x).used_registers().iter().any(|u| u.register() == Register::EBP && writes(u.access()));
+        if writes_ebp && !matches!((m, reg(0)), (Mnemonic::Pop, Some(Register::EBP)) | (Mnemonic::Leave, _)) {
+            return Err("writes ebp mid-function");
+        }
+        // ebp/esp as register operands, other than the epilogue and esp adjustments: the
+        // frame's address is in a register, so stores may land in it.
+        let frame_reg = |r: Option<Register>| matches!(r, Some(Register::EBP | Register::BP | Register::ESP | Register::SP));
+        if (0..x.op_count()).any(|n| frame_reg(reg(n))) {
+            let saves_esp = x.op_kind(0) == OpKind::Memory && x.memory_base() == Register::EBP && x.memory_displacement32() as i32 == -16;
+            escapes |= !match (m, reg(0), reg(1)) {
+                (Mnemonic::Mov, None, Some(Register::ESP)) => eh && saves_esp,
+                (Mnemonic::Pop, Some(Register::EBP), _) => true,
+                (Mnemonic::Mov, Some(Register::ESP), Some(Register::EBP)) => true,
+                (Mnemonic::Add | Mnemonic::Sub | Mnemonic::And, Some(Register::ESP), r) => !frame_reg(r),
+                _ => false,
+            };
+        }
+        if m == Mnemonic::Lea && matches!(x.memory_base(), Register::EBP | Register::ESP) {
+            escapes = true;
+            continue;
+        }
+        if !(0..x.op_count()).any(|n| x.op_kind(n) == OpKind::Memory) {
+            continue;
+        }
+        match x.memory_base() {
+            Register::ESP | Register::SP => escapes |= stores(x),
+            Register::EBP if x.memory_index() != Register::None => escapes |= stores(x),
+            Register::EBP => {
+                let d = x.memory_displacement32() as i32;
+                if d < 0 {
+                    accesses.push((d, x.memory_size().size() as i32));
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
 
