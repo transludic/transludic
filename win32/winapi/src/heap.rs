@@ -48,22 +48,45 @@ impl Heap {
     }
 }
 
+/// Free blocks sorted by address (coalesced), plus bins of recently freed small blocks by exact
+/// size: programs free and allocate the same sizes over and over, and first-fit over a
+/// fragmented list (and a linear search to free) was a few percent of a game's frame. Binned
+/// blocks go back into the list when an allocation would otherwise fail.
 #[derive(Default)]
 struct FreeList {
     nodes: Vec<FreeNode>,
+    bins: std::collections::HashMap<u32, Vec<u32>>,
 }
+
+/// Largest block (with its header) kept in a bin.
+const BIN_MAX: u32 = 1024;
 
 impl FreeList {
     fn new(addr: u32, size: u32) -> Self {
         FreeList {
             nodes: vec![FreeNode { addr, size }],
+            bins: Default::default(),
         }
     }
 
     fn alloc(&mut self, mem: &mut Memory, size: u32) -> Option<u32> {
         // TODO: align
         let size = size + 4;
-        let i = self.nodes.iter().position(|f| f.size >= size)?;
+        if let Some(addr) = self.bins.get_mut(&size).and_then(|b| b.pop()) {
+            return Some(addr + 4);
+        }
+        let i = match self.nodes.iter().position(|f| f.size >= size) {
+            Some(i) => i,
+            None if !self.bins.is_empty() => {
+                for (_, addrs) in std::mem::take(&mut self.bins) {
+                    for a in addrs {
+                        self.release(mem, a);
+                    }
+                }
+                return self.alloc(mem, size - 4);
+            }
+            None => return None,
+        };
         let free = &mut self.nodes[i];
         let addr = free.addr;
         free.size -= size;
@@ -78,18 +101,21 @@ impl FreeList {
     fn free(&mut self, mem: &mut Memory, addr: u32) {
         let addr = addr - 4;
         let size = mem.read::<u32>(addr);
+        if size <= BIN_MAX {
+            self.bins.entry(size).or_default().push(addr);
+            return;
+        }
+        self.release(mem, addr);
+    }
 
-        let mut insert_index = self.nodes.len();
-        for (i, node) in self.nodes.iter().enumerate() {
-            if node.range().contains(&addr) {
-                // address is within already free block
-                log::warn!("ignoring double free");
-                return;
-            }
-            if node.addr > addr {
-                insert_index = i;
-                break;
-            }
+    /// Return the block with its header at `addr` to the sorted list, coalescing.
+    fn release(&mut self, mem: &mut Memory, addr: u32) {
+        let size = mem.read::<u32>(addr);
+        let insert_index = self.nodes.partition_point(|n| n.addr <= addr);
+        if insert_index > 0 && self.nodes[insert_index - 1].range().contains(&addr) {
+            // address is within already free block
+            log::warn!("ignoring double free");
+            return;
         }
 
         let mut joined = false;
@@ -159,6 +185,22 @@ mod tests {
         m
     }
 
+    /// Small blocks are recycled by size, and go back into the list (coalescing) when an
+    /// allocation would otherwise fail.
+    #[test]
+    fn bins_reuse_and_flush() {
+        let mut mem = make_memory();
+        let mut free = FreeList::new(BASE, HEAP_SIZE);
+        let a = alloc(&mut free, &mut mem, 12);
+        let b = alloc(&mut free, &mut mem, 12);
+        free.free(&mut mem, a);
+        assert_eq!(alloc(&mut free, &mut mem, 12), a);
+        free.free(&mut mem, a);
+        free.free(&mut mem, b);
+        // 32 bytes left in the list; the two binned 16-byte blocks must coalesce for this.
+        assert_eq!(free.alloc(&mut mem, HEAP_SIZE - 4), Some(BASE + 4));
+    }
+
     /// Snapshot of the free-list nodes as (addr, size) pairs.
     fn nodes(free: &FreeList) -> Vec<(u32, u32)> {
         free.nodes.iter().map(|n| (n.addr, n.size)).collect()
@@ -222,7 +264,7 @@ mod tests {
                 2 => c,
                 _ => unreachable!(),
             };
-            free.free(&mut mem, addr);
+            free.release(&mut mem, addr - 4);
             freed_bytes += match which {
                 0 => 16, // 12 payload + 4 header
                 1 => 16,
@@ -255,13 +297,13 @@ mod tests {
         let c = alloc(&mut free, &mut mem, 28);
         assert_eq!((a, b, c), (BASE + 4, BASE + 20, BASE + 36));
 
-        free.free(&mut mem, a);
+        free.release(&mut mem, a - 4);
         assert_eq!(nodes(&free), [(BASE, 16)]);
 
-        free.free(&mut mem, c);
+        free.release(&mut mem, c - 4);
         assert_eq!(nodes(&free), [(BASE, 16), (BASE + 32, 32)]);
 
-        free.free(&mut mem, b);
+        free.release(&mut mem, b - 4);
         assert_eq!(nodes(&free), [(BASE, HEAP_SIZE)]);
 
         let big = free.alloc(&mut mem, 60);
@@ -292,9 +334,9 @@ mod tests {
         let b = alloc(&mut free, &mut mem, 12);
         let c = alloc(&mut free, &mut mem, 28);
 
-        free.free(&mut mem, a);
+        free.release(&mut mem, a - 4);
         let before = nodes(&free);
-        free.free(&mut mem, a);
+        free.release(&mut mem, a - 4);
         assert_eq!(nodes(&free), before);
 
         // B and C are still live.
