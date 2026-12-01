@@ -103,10 +103,12 @@ pub enum Target {
     Builtin(ContFn),
 }
 
-/// Cache slot of a function address. Entries are mostly 16-byte aligned, so skip the low bits.
+/// Cache slot of an address. Function entries are mostly 16-byte aligned, but builtins are
+/// numbered consecutively and return addresses fall anywhere: mix all the bits (Fibonacci
+/// hashing), or neighbours share a slot and evict each other on every call.
 #[inline(always)]
 fn func_slot(addr: u32) -> usize {
-    ((addr >> 4) ^ (addr >> 16)) as usize & (FUNC_CACHE - 1)
+    (addr.wrapping_mul(0x9E37_79B1) >> (32 - FUNC_CACHE.trailing_zeros())) as usize
 }
 
 impl Context {

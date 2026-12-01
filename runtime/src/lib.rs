@@ -108,13 +108,35 @@ impl Context {
 /// Time source for `rdtsc`, installed by the platform layer (nanoseconds, i.e. a 1 GHz TSC).
 static TSC: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
 
+/// The next rdtsc reads the clock (called on every system call).
+#[inline]
+pub fn tsc_resync() {
+    TSC_LAST.with(|c| c.set((0, c.get().1)));
+}
+
 pub fn set_tsc_source(f: fn() -> u64) {
     let _ = TSC.set(f);
 }
 
+thread_local! {
+    /// rdtsc: calls since the clock was last read, and the value returned last.
+    static TSC_LAST: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The clock is read on every 32nd call, and on the first after any system call; calls in
+/// between advance 1 ns. So the counter stays monotonic, a wait between two reads (calibrating
+/// cycles per second against Sleep or QueryPerformanceCounter) is measured exactly, and
+/// straight-line code sees time pass slowly. Programs read the TSC constantly (UE1 brackets
+/// every stat-timed scope with it), and in a browser each clock read is a call out to
+/// performance.now(): ~6% of a Deus Ex frame.
 #[inline]
 pub fn rdtsc() -> u64 {
-    TSC.get().map_or(0, |f| f())
+    TSC_LAST.with(|c| {
+        let (n, last) = c.get();
+        let t = if n % 32 == 0 { TSC.get().map_or(0, |f| f()).max(last + 1) } else { last + 1 };
+        c.set((n.wrapping_add(1), t));
+        t
+    })
 }
 
 /// tc TC_LIFT=check: a lifted stack-frame slot must equal guest memory at every read.
