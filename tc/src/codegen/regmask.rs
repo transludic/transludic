@@ -44,7 +44,7 @@ fn is_write(a: OpAccess) -> bool {
 }
 
 /// (registers used, registers written) by one instruction, implicit operands included.
-fn regs_of(i: &Instr) -> (u8, u8) {
+fn regs_of(blocks: &HashMap<u32, Block>, i: &Instr) -> (u8, u8) {
     let (mut used, mut written) = (0, 0);
     for u in InstructionInfoFactory::new().info(&i.iced).used_registers() {
         let b = bit(u.register());
@@ -53,24 +53,29 @@ fn regs_of(i: &Instr) -> (u8, u8) {
             written |= b;
         }
     }
-    if i.iced.mnemonic() == Mnemonic::Call && i.hint.is_some() {
-        // Builtins return in eax (edx:eax for _ftol, which is emitted inline).
+    if i.iced.mnemonic() == Mnemonic::Call && builtin_name(blocks, i).is_some() {
+        // Builtins (called through the import table or a jmp thunk) return in eax, edx:eax for
+        // _ftol, which is emitted inline.
         used |= BUILTIN;
         written |= BUILTIN;
     }
     (used, written)
 }
 
-/// A call emitted inline (_ftol), with no sync around it.
-fn inline_builtin(blocks: &HashMap<u32, Block>, i: &Instr) -> bool {
-    let name = match &i.hint {
+/// The builtin a call instruction reaches, directly or through jmp thunks.
+fn builtin_name<'b>(blocks: &'b HashMap<u32, Block>, i: &'b Instr) -> Option<&'b str> {
+    match &i.hint {
         Some(h) => Some(h.as_str()),
         None => match near_target(&i.iced).map(|t| resolve_call(blocks, t)) {
             Some(CallTarget::Builtin(h)) => Some(h),
             _ => None,
         },
-    };
-    name.is_some_and(super::func::is_inlined_builtin)
+    }
+}
+
+/// A call emitted inline (_ftol), with no sync around it.
+fn inline_builtin(blocks: &HashMap<u32, Block>, i: &Instr) -> bool {
+    builtin_name(blocks, i).is_some_and(super::func::is_inlined_builtin)
 }
 
 /// Registers a system call may change.
@@ -84,7 +89,7 @@ pub fn local(f: &Func, blocks: &HashMap<u32, Block>, part: &Partition) -> u8 {
     let cfg = Cfg::new(f, blocks, &part.jump_targets);
     let mut m = ESP;
     for (_, _, i) in cfg.instrs() {
-        m |= regs_of(i).0;
+        m |= regs_of(blocks, i).0;
     }
     m
 }
@@ -119,7 +124,7 @@ pub fn dirty_at(f: &Func, blocks: &HashMap<u32, Block>, part: &Partition) -> Has
                     // Synced: dirty registers stored, the callee's changes reloaded.
                     *s = 0;
                 } else {
-                    *s |= regs_of(i).1;
+                    *s |= regs_of(cfg.blocks, i).1;
                 }
             }
             Ok(())

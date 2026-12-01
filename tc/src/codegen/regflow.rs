@@ -216,7 +216,10 @@ impl<'a> Stack<'_, 'a> {
                 if let Some(e) = s.esp {
                     s.saved.retain(|&(o, _)| o + 4 <= e || e - spi <= o);
                     match reg(0) {
-                        Some(r) if r.size() == 4 && s.orig & bit(r) != 0 => s.saved.push((e, bit(r))),
+                        // Only callee-saved registers: compilers push those to preserve them,
+                        // but `push ecx` reserves a local, which may be written through a
+                        // pointer before `pop ecx` frees it.
+                        Some(r) if r.size() == 4 && s.orig & bit(r) & SAVED != 0 => s.saved.push((e, bit(r))),
                         _ => {}
                     }
                 }
