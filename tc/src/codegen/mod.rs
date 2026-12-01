@@ -11,6 +11,7 @@ mod math;
 mod misc;
 mod mmx;
 mod regflow;
+mod regmask;
 mod string;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
@@ -353,6 +354,9 @@ pub struct CodeGen<'a> {
     frame: std::cell::RefCell<Option<frame::Frame>>,
     frame_bypass: std::cell::Cell<bool>,
     frame_stats: BTreeMap<&'static str, usize>,
+    /// Function mode: per function, the registers it (or its callees) may change (regmask.rs);
+    /// empty when register masks are off.
+    reg_writes: HashMap<u32, u8>,
     /// Output buffer.
     buf: String,
 }
@@ -385,6 +389,7 @@ impl<'a> CodeGen<'a> {
             frame: Default::default(),
             frame_bypass: Default::default(),
             frame_stats: Default::default(),
+            reg_writes: Default::default(),
             buf: Default::default(),
         }
     }
@@ -628,6 +633,13 @@ regs.esp = {stack_pointer:#x};
             part.emitted_blocks
         );
         let ret_depths = func::ret_depths(&part, blocks);
+        // Register masks (regmask.rs); TC_REGMASK=0 for full spills. Not combined with frame
+        // lifting or --abi-trust, which have their own spill rules.
+        if self.lift == frame::Lift::Off && !self.abi_trust && std::env::var("TC_REGMASK").map_or(true, |v| v != "0") && std::env::var("TC_ABI").as_deref() != Ok("check") {
+            self.reg_writes = regmask::writes(&part, blocks);
+            let all = self.reg_writes.values().filter(|&&w| w == regmask::ALL).count();
+            log::info!("regmask: {} functions, {all} may change every register", self.reg_writes.len());
+        }
         let module_buf = std::mem::take(&mut self.buf);
         let mut boundaries = vec![0usize];
         let mut static_fpu = 0;

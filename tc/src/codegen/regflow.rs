@@ -50,6 +50,9 @@ struct Module<'a> {
     jump_targets: &'a HashMap<u32, Vec<u32>>,
     sums: HashMap<u32, Summary>,
     abi: bool,
+    /// Take an unknown callee's stack cleanup to be the arguments pushed for it (as the
+    /// compiler did); set with `abi`, and for `clobbers`.
+    guess: bool,
 }
 
 impl<'a> Module<'a> {
@@ -58,6 +61,22 @@ impl<'a> Module<'a> {
         match resolve_call(self.blocks, near_target(&i.iced).filter(|_| i.hint.is_none())?) {
             CallTarget::Code(c) => self.sums.get(&c).copied(),
             CallTarget::Builtin(_) => None,
+        }
+    }
+
+    /// What the call at `i` may do: its summary, a builtin's (system calls keep ebx, esi, edi
+    /// and ebp, except the ones restoring whole register contexts), or an unknown callee's.
+    fn effect(&self, i: &Instr) -> Summary {
+        if let Some(s) = self.callee(i) {
+            return s;
+        }
+        let name = i.hint.as_deref().or_else(|| match near_target(&i.iced).map(|t| resolve_call(self.blocks, t)) {
+            Some(CallTarget::Builtin(h)) => Some(h),
+            _ => None,
+        });
+        match name {
+            Some(n) if !self.abi => Summary { cleanup: None, clobbers: super::regmask::builtin_writes(n) & ALL, inputs: ALL },
+            _ => self.unknown(),
         }
     }
 
@@ -82,13 +101,13 @@ impl<'a> Module<'a> {
     /// MSVC's `pop ecx` right after the call.
     fn caller_pops(&self, code: &'a [Instr], k: usize) -> bool {
         let mut at = self.next(code, k);
-        for n in 0..if self.abi { 32 } else { 1 } {
+        for n in 0..if self.guess { 32 } else { 1 } {
             let Some((c, j)) = at else { break };
             let x = &c[j].iced;
             let r0 = (x.op_kind(0) == OpKind::Register).then(|| x.op_register(0));
             match (x.mnemonic(), r0) {
                 (Mnemonic::Add, Some(R::ESP)) => return true,
-                (Mnemonic::Pop, Some(R::ECX)) if n == 0 && self.abi => return true,
+                (Mnemonic::Pop, Some(R::ECX)) if n == 0 && self.guess => return true,
                 _ if x.flow_control() != FlowControl::Next || x.stack_pointer_increment() != 0 || r0 == Some(R::ESP) => return false,
                 _ => at = self.next(c, j),
             }
@@ -169,9 +188,9 @@ impl<'a> Stack<'_, 'a> {
         match m {
             Mnemonic::Call => {
                 let sum = self.m.callee(i);
-                s.orig &= !sum.unwrap_or(self.m.unknown()).clobbers;
+                s.orig &= !self.m.effect(i).clobbers;
                 let cdecl = self.m.caller_pops(code, k);
-                let guess = s.args.filter(|_| self.m.abi).map(|n| n as u16);
+                let guess = s.args.filter(|_| self.m.guess).map(|n| n as u16);
                 let cleanup = sum.and_then(|c| c.cleanup).or(cdecl.then_some(0)).or(guess);
                 s.args = Some(0);
                 if let Some(e) = s.esp {
@@ -395,6 +414,38 @@ impl Analysis for Live<'_, '_> {
 // ---------------------------------------------------------------------------------------
 // Driver
 
+/// Per function, the registers it may change (eax..edi, esp not included) as its caller sees
+/// them: a register it saves with push and restores with pop before every ret counts as kept,
+/// whatever its callees do. Unknown callees change every register (system calls: see
+/// `effect`) and pop what was pushed for them; stores through pointers other than esp/ebp are
+/// assumed to miss the saved registers' slots (tc TC_REGMASK=check verifies this at run
+/// time). Chunked functions change everything. None if the summaries didn't converge.
+pub fn clobbers(part: &Partition, blocks: &HashMap<u32, Block>) -> Option<HashMap<u32, u8>> {
+    let mut m = Module { blocks, jump_targets: &part.jump_targets, sums: HashMap::new(), abi: false, guess: true };
+    let init = St { esp: Some(0), ebp: None, orig: ALL, saved: Vec::new(), args: Some(0) };
+    let chunk = |f: &Func| part.split.contains_key(&f.entry);
+    for f in &part.funcs {
+        let c = if chunk(f) { m.unknown().clobbers } else { 0 };
+        m.sums.insert(f.entry, Summary { cleanup: None, clobbers: c, inputs: ALL });
+    }
+    for _ in 0..50 {
+        let mut changed = false;
+        for f in part.funcs.iter().filter(|f| !chunk(f)) {
+            let cfg = m.cfg(f);
+            let mut a = Stack { m: &m, info: InstructionInfoFactory::new() };
+            let Ok(at) = dataflow::forward(&cfg, &mut a, f.entry, init.clone());
+            let (cleanup, clobbers) = a.summarize(&cfg, &at);
+            let s = m.sums.get_mut(&f.entry).unwrap();
+            changed |= (s.cleanup, s.clobbers) != (cleanup, clobbers);
+            (s.cleanup, s.clobbers) = (cleanup, clobbers);
+        }
+        if !changed {
+            return Some(m.sums.into_iter().map(|(e, s)| (e, s.clobbers)).collect());
+        }
+    }
+    None
+}
+
 fn is_fpo(code: &[Instr]) -> bool {
     let is = |k: usize, m: Mnemonic, ops: &[R]| {
         code.get(k).is_some_and(|i| i.iced.mnemonic() == m && ops.iter().enumerate().all(|(n, &r)| i.iced.op_kind(n as u32) == OpKind::Register && i.iced.op_register(n as u32) == r))
@@ -415,7 +466,7 @@ pub fn stats(part: &Partition, blocks: &HashMap<u32, Block>) {
     let funcs: Vec<Func> = whole.into_iter().map(|(entry, blocks)| Func { entry, blocks }).collect();
     let init = St { esp: Some(0), ebp: None, orig: ALL, saved: Vec::new(), args: Some(0) };
     for abi in [false, true] {
-        let mut m = Module { blocks, jump_targets: &part.jump_targets, sums: HashMap::new(), abi };
+        let mut m = Module { blocks, jump_targets: &part.jump_targets, sums: HashMap::new(), abi, guess: abi };
         // Optimistic start: every ret's immediate, nothing changed, nothing read.
         for f in &funcs {
             let rets: BTreeSet<u16> = m.cfg(f).instrs().filter(|(_, _, i)| i.iced.mnemonic() == Mnemonic::Ret)

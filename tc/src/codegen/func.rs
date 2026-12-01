@@ -393,7 +393,7 @@ pub fn builtin_base_name(hint: &str) -> &str {
 }
 
 /// Builtins whose effect is emitted inline instead of as a call (see gen_func_instr).
-fn is_inlined_builtin(hint: &str) -> bool {
+pub fn is_inlined_builtin(hint: &str) -> bool {
     matches!(builtin_base_name(hint), "_ftol")
 }
 
@@ -589,11 +589,55 @@ struct FnMode {
     fpu: Option<FpuPlan>,
     /// Flags live at each block's start (flaglive); TC_FLAGS_LIVE=0 turns it off (all live).
     flags_in: HashMap<u32, u32>,
+    /// Register masks (regmask.rs): the registers kept in locals, and the dirty ones at each
+    /// call and ret. None: every spill and reload moves all eight.
+    regs: Option<(u8, HashMap<u32, u8>)>,
 }
 
 impl<'a> CodeGen<'a> {
     pub fn func_name(entry: u32) -> String {
         format!("f_{entry:x}")
+    }
+
+    fn reg_plan(&self, f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> Option<(u8, HashMap<u32, u8>)> {
+        if self.reg_writes.is_empty() {
+            return None;
+        }
+        Some((super::regmask::local(f, blocks, part), super::regmask::dirty_at(f, blocks, part)))
+    }
+
+    /// Store the registers dirty at call or ret `ip` (plus esp, which the call's push or the
+    /// ret's pop just changed); everything the function keeps if `ip` wasn't analyzed.
+    fn spill_at(&self, mode: &FnMode, ip: u32) -> String {
+        let Some((local, dirty)) = &mode.regs else { return self.spill(mode) };
+        let m = dirty.get(&ip).map_or(*local, |d| (d | 1 << 4) & local);
+        let mut s = format!("regs.spill_m::<{m:#x}>(&mut ctx.cpu.regs);");
+        if mode.mmx {
+            s.push_str(" mmx.spill(&mut ctx.cpu.mmx);");
+        }
+        s
+    }
+
+    /// After a call: reload the registers the callee may change (`changes`) that this
+    /// function keeps in locals.
+    fn reload_after(&self, mode: &FnMode, changes: u8) -> String {
+        let Some((local, _)) = &mode.regs else { return self.reload(mode) };
+        let mut s = format!("regs.reload_m::<{:#x}>(&ctx.cpu.regs);", changes & local);
+        if mode.mmx {
+            s.push_str(" mmx.reload(&ctx.cpu.mmx);");
+        }
+        s
+    }
+
+    /// TC_REGMASK=check: after a call returns normally, the registers kept in locals that the
+    /// callee's summary says it doesn't change must equal ctx's (runtime::regmask_check).
+    fn regmask_check(&self, mode: &FnMode, ip: u32, changes: u8) -> String {
+        match &mode.regs {
+            Some((local, _)) if local & !changes != 0 && std::env::var("TC_REGMASK").as_deref() == Ok("check") => {
+                format!("regmask_check({ip:#x}, {:#x}, &regs, &ctx.cpu.regs);", local & !changes)
+            }
+            _ => String::new(),
+        }
     }
 
     fn spill(&self, mode: &FnMode) -> String {
@@ -727,7 +771,8 @@ impl<'a> CodeGen<'a> {
         if let Some(d) = depth {
             self.line(Self::fpu_to_ctx(d));
         }
-        let (spill, reload) = (self.spill(mode), self.reload(mode));
+        let (spill, reload) =
+            (self.spill_at(mode, instr.iced.ip32()), self.reload_after(mode, super::regmask::builtin_writes(func)));
         let call = match self.builtin_addrs.get(func) {
             Some(addr) => format!("ctx.call_builtin_at({:#x}, {addr:#x})", instr.next_ip().to_addr()),
             None if self.layout.is_some() => panic!("no builtin address for {func}"),
@@ -834,7 +879,7 @@ impl<'a> CodeGen<'a> {
             )),
             _ => jcc_cond(m),
         };
-        let (spill, reload) = (self.spill(mode), self.reload(mode));
+        let spill = self.spill_at(mode, last.iced.ip32());
         match flow {
             FlowControl::ConditionalBranch => {
                 let cond = cond.unwrap_or_else(|| format!("todo!(\"{m:?}\")"));
@@ -877,17 +922,24 @@ impl<'a> CodeGen<'a> {
                 self.line(g);
             }
             FlowControl::Call | FlowControl::IndirectCall => {
-                let (call, target) = match (flow, near_target(&last.iced).map(|t| resolve_call(blocks, t))) {
+                let (call, target, changes) = match (flow, near_target(&last.iced).map(|t| resolve_call(blocks, t))) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
-                        Some(&o) => (format!("{}(ctx, {t:#x})", Self::func_name(o)), format!("{t:#x}")),
-                        None => (format!("ctx.dispatch({t:#x})"), format!("{t:#x}")),
+                        Some(&o) => (
+                            format!("{}(ctx, {t:#x})", Self::func_name(o)),
+                            format!("{t:#x}"),
+                            // A call into the middle of a function: its summary doesn't apply.
+                            if part.split.contains_key(&o) || t != o { 0xff } else { self.reg_writes.get(&o).copied().unwrap_or(0xff) },
+                        ),
+                        None => (format!("ctx.dispatch({t:#x})"), format!("{t:#x}"), 0xff),
                     },
                     _ => {
                         let t = self.indirect_target(last);
                         self.line(format!("let target = {t};"));
-                        ("ctx.dispatch(target)".to_string(), "target".to_string())
+                        ("ctx.dispatch(target)".to_string(), "target".to_string(), 0xff)
                     }
                 };
+                let reload = self.reload_after(mode, changes);
+                let check = self.regmask_check(mode, last.iced.ip32(), changes);
                 self.line(format!(
                     "push32(&mut regs, &mut mem, {next:#x}); {spill} {SPILL_DF}"
                 ));
@@ -905,7 +957,7 @@ impl<'a> CodeGen<'a> {
                 self.line(format!(
                     "if ctx.depth >= ctx.max_depth {{ return {target}; }} \
                      ctx.depth += 1; let ret = {call}; ctx.depth -= 1; \
-                     {reload} if ret != {next:#x} {{ {unwind}return ret; }} {abi} {slots}"
+                     {reload} if ret != {next:#x} {{ {unwind}return ret; }} {check} {abi} {slots}"
                 ));
                 if let Some(plan) = &mode.fpu {
                     let after = plan.after_call[&last.ip.to_addr()];
@@ -1011,7 +1063,7 @@ impl<'a> CodeGen<'a> {
             // wrong: emit the function again against the dynamic stack.
             let start = self.buf.len();
             let flags_in = flags_live_in(f, part, blocks);
-            self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu, flags_in });
+            self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu, flags_in, regs: self.reg_plan(f, part, blocks) });
             let text = &self.buf[start..];
             if !(text.contains("fpu_stack_underflow(") || text.contains("fpu_stack_overflow(")) {
                 return true;
@@ -1020,7 +1072,7 @@ impl<'a> CodeGen<'a> {
             self.buf.truncate(start);
         }
         let flags_in = flags_live_in(f, part, blocks);
-        self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu: None, flags_in });
+        self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu: None, flags_in, regs: self.reg_plan(f, part, blocks) });
         false
     }
 
@@ -1031,7 +1083,7 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         mode: FnMode,
     ) {
-
+        let start = self.buf.len();
         self.line(format!(
             "pub fn {}(ctx: &mut Context, entry: u32) -> u32 {{",
             Self::func_name(f.entry)
@@ -1107,6 +1159,15 @@ impl<'a> CodeGen<'a> {
         self.line("} }");
         self.line("}\n");
         self.fpu_depth.set(None);
+        // Every remaining full sync (entry, exits, instructions run on ctx) moves only the
+        // registers this function keeps in locals: ctx holds the others (regmask.rs).
+        if let Some((local, _)) = &mode.regs {
+            let text = self.buf.split_off(start)
+                .replace("Regs::entry(&ctx.cpu.regs)", &format!("Regs::entry_m::<{local:#x}>(&ctx.cpu.regs)"))
+                .replace("regs.spill(&mut ctx.cpu.regs)", &format!("regs.spill_m::<{local:#x}>(&mut ctx.cpu.regs)"))
+                .replace("regs.reload(&ctx.cpu.regs)", &format!("regs.reload_m::<{local:#x}>(&ctx.cpu.regs)"));
+            self.buf.push_str(&text);
+        }
     }
 }
 

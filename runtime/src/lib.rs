@@ -157,6 +157,32 @@ fn slot_mismatch(ip: u32, local: u64, mem: u64) -> ! {
 
 /// tc TC_ABI=check: a call returned with a callee-saved register (ebx, esi, edi, ebp)
 /// changed, which `--abi-trust` code would get wrong. Reported once per call site.
+/// tc TC_REGMASK=check: after the call at `ip`, the registers in `mask` (eax ecx edx ebx esp
+/// ebp esi edi) were assumed unchanged by the callee and not reloaded; report any whose
+/// value in ctx differs from the caller's copy.
+#[inline(always)]
+pub fn regmask_check(ip: u32, mask: u8, local: &Regs, ctx: &Regs) {
+    let l = [local.eax, local.ecx, local.edx, local.ebx, local.esp, local.ebp, local.esi, local.edi];
+    let c = [ctx.eax, ctx.ecx, ctx.edx, ctx.ebx, ctx.esp, ctx.ebp, ctx.esi, ctx.edi];
+    let bad = (0..8).filter(|&i| mask & (1 << i) != 0 && l[i] != c[i]).fold(0u8, |m, i| m | 1 << i);
+    if bad != 0 {
+        regmask_violation(ip, bad);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn regmask_violation(ip: u32, bad: u8) {
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if !seen.contains(&ip) {
+        seen.push(ip);
+        let names = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+        let changed: Vec<_> = (0..8).filter(|&i| bad & (1 << i) != 0).map(|i| names[i]).collect();
+        eprintln!("regmask: call at {ip:#x} changed {changed:?}");
+    }
+}
+
 pub fn abi_check(ip: u32, before: [u32; 4], after: [u32; 4]) {
     if before != after {
         abi_violation(ip, before, after);

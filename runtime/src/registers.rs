@@ -308,8 +308,14 @@ impl Regs {
     /// Function entry: a local copy of the whole register file.
     #[inline(always)]
     pub fn entry(src: &Regs) -> Regs {
-        let mut r = Regs::default();
+        let mut r = Regs::entry_segments(src);
         r.reload(src);
+        r
+    }
+
+    #[inline(always)]
+    fn entry_segments(src: &Regs) -> Regs {
+        let mut r = Regs::default();
         // Rarely used, so plain loads: the unused ones disappear.
         r.cs = src.cs;
         r.ds = src.ds;
@@ -348,6 +354,45 @@ impl Regs {
             self.edi = vol_read(&src.edi);
             self.esp = vol_read(&src.esp);
             self.ebp = vol_read(&src.ebp);
+        }
+    }
+
+    /// `entry` loading only the registers in mask `M` (bits in x86 encoding order: eax ecx edx
+    /// ebx esp ebp esi edi); the others stay 0 and the code never reads them (tc regmask.rs).
+    #[inline(always)]
+    pub fn entry_m<const M: u8>(src: &Regs) -> Regs {
+        let mut r = Regs::entry_segments(src);
+        r.reload_m::<M>(src);
+        r
+    }
+
+    /// `spill` of the registers in mask `M` only.
+    #[inline(always)]
+    pub fn spill_m<const M: u8>(&self, dst: &mut Regs) {
+        unsafe {
+            if M & 1 != 0 { vol_write(&mut dst.eax, self.eax) }
+            if M & 2 != 0 { vol_write(&mut dst.ecx, self.ecx) }
+            if M & 4 != 0 { vol_write(&mut dst.edx, self.edx) }
+            if M & 8 != 0 { vol_write(&mut dst.ebx, self.ebx) }
+            if M & 16 != 0 { vol_write(&mut dst.esp, self.esp) }
+            if M & 32 != 0 { vol_write(&mut dst.ebp, self.ebp) }
+            if M & 64 != 0 { vol_write(&mut dst.esi, self.esi) }
+            if M & 128 != 0 { vol_write(&mut dst.edi, self.edi) }
+        }
+    }
+
+    /// `reload` of the registers in mask `M` only.
+    #[inline(always)]
+    pub fn reload_m<const M: u8>(&mut self, src: &Regs) {
+        unsafe {
+            if M & 1 != 0 { self.eax = vol_read(&src.eax) }
+            if M & 2 != 0 { self.ecx = vol_read(&src.ecx) }
+            if M & 4 != 0 { self.edx = vol_read(&src.edx) }
+            if M & 8 != 0 { self.ebx = vol_read(&src.ebx) }
+            if M & 16 != 0 { self.esp = vol_read(&src.esp) }
+            if M & 32 != 0 { self.ebp = vol_read(&src.ebp) }
+            if M & 64 != 0 { self.esi = vol_read(&src.esi) }
+            if M & 128 != 0 { self.edi = vol_read(&src.edi) }
         }
     }
 
