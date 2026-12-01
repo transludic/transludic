@@ -70,7 +70,7 @@ pub struct Context {
     pub funcs: &'static [(u32, FuncFn)],
     pub cache: RefCell<BlockCache>,
     /// Small direct-mapped cache for `dispatch`.
-    pub func_cache: [(u32, Option<FuncFn>); 256],
+    pub func_cache: [(u32, Option<Target>); FUNC_CACHE],
     pub recent: [ContFn; 4],
     /// The pc of the Cont the trampoline is about to run (see `Cont`).
     pub cont_pc: u32,
@@ -88,6 +88,25 @@ pub struct Context {
     /// worker has about half a megabyte of stack.
     pub depth: u32,
     pub max_depth: u32,
+}
+
+/// Entries in the direct-mapped cache of function entry points (Context::dispatch). A miss is
+/// a binary search over every function, and a game's indirect-call working set is in the
+/// thousands.
+pub const FUNC_CACHE: usize = 4096;
+
+/// A cached dispatch target: a translated function, or a builtin reached through a pointer
+/// (e.g. GL entry points a driver got from GetProcAddress, called for every vertex).
+#[derive(Clone, Copy)]
+pub enum Target {
+    Func(FuncFn),
+    Builtin(ContFn),
+}
+
+/// Cache slot of a function address. Entries are mostly 16-byte aligned, so skip the low bits.
+#[inline(always)]
+fn func_slot(addr: u32) -> usize {
+    ((addr >> 4) ^ (addr >> 16)) as usize & (FUNC_CACHE - 1)
 }
 
 impl Context {
@@ -132,15 +151,15 @@ impl Context {
     /// Function mode: find the translated function containing block `addr`.
     #[inline]
     pub fn lookup_func(&mut self, addr: u32) -> Option<FuncFn> {
-        let slot = (addr as usize ^ (addr as usize >> 8)) & 0xff;
-        if self.func_cache[slot].0 == addr {
-            if let Some(f) = self.func_cache[slot].1 {
+        let slot = func_slot(addr);
+        if let (a, Some(Target::Func(f))) = self.func_cache[slot] {
+            if a == addr {
                 return Some(f);
             }
         }
         let index = self.funcs.binary_search_by_key(&addr, |(addr, _)| *addr).ok()?;
         let f = self.funcs[index].1;
-        self.func_cache[slot] = (addr, Some(f));
+        self.func_cache[slot] = (addr, Some(Target::Func(f)));
         Some(f)
     }
 
@@ -150,14 +169,12 @@ impl Context {
     #[inline(always)]
     pub fn dispatch(&mut self, pc: u32) -> u32 {
         // Fast path, inlined at every call site: a hit in the direct-mapped cache.
-        let slot = (pc as usize ^ (pc as usize >> 8)) & 0xff;
-        let (cached, f) = self.func_cache[slot];
-        if cached == pc {
-            if let Some(f) = f {
-                return f(self, pc);
-            }
+        let slot = func_slot(pc);
+        match self.func_cache[slot] {
+            (cached, Some(Target::Func(f))) if cached == pc => f(self, pc),
+            (cached, Some(Target::Builtin(b))) if cached == pc => self.run_builtin(b),
+            _ => self.dispatch_slow(pc),
         }
-        self.dispatch_slow(pc)
     }
 
     #[cold]
@@ -167,15 +184,9 @@ impl Context {
             return f(self, pc);
         }
         if let Ok(index) = self.blocks.binary_search_by_key(&pc, |(addr, _)| *addr) {
-            // A builtin (stdcall ContFn). It pops a return address and its arguments; run it
-            // against a marker return address and hand back the real one.
-            let ret = self.pop32();
-            self.call_builtin(ret, self.blocks[index].1);
-            if self.redirect != 0 {
-                self.unwinding = true;
-                return std::mem::take(&mut self.redirect);
-            }
-            return ret;
+            let b = self.blocks[index].1;
+            self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
+            return self.run_builtin(b);
         }
         self.dump();
         crate::log_missing_addr(pc);
@@ -185,9 +196,22 @@ impl Context {
         );
     }
 
+    /// A builtin (stdcall ContFn) reached by dispatch. It pops a return address and its
+    /// arguments; run it against a marker return address and hand back the real one.
+    #[inline(never)]
+    fn run_builtin(&mut self, b: ContFn) -> u32 {
+        let ret = self.pop32();
+        self.call_builtin(ret, b);
+        if self.redirect != 0 {
+            self.unwinding = true;
+            return std::mem::take(&mut self.redirect);
+        }
+        ret
+    }
+
     /// Fresh per-thread state for the function-mode fields.
-    pub fn new_func_cache() -> [(u32, Option<FuncFn>); 256] {
-        [(0, None); 256]
+    pub fn new_func_cache() -> [(u32, Option<Target>); FUNC_CACHE] {
+        [(0, None); FUNC_CACHE]
     }
 
     pub fn proc_addr(&mut self, func: ContFn) -> u32 {
