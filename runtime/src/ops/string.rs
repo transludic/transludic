@@ -72,6 +72,58 @@ impl Context {
         }
     }
 
+    /// `rep movs` (element size 1, 2 or 4) in 32-bit code: one bulk copy when that is what the
+    /// element loop would do (flat addressing, forward direction, in bounds, past the null
+    /// page, and no overlap the loop would replicate: memmove semantics hold when the
+    /// destination starts at or below the source). MSVC's memcpy/memmove are built on it.
+    pub fn rep_movs32(&mut self, size: u32, segment: u16) {
+        let (s, d) = (self.cpu.regs.esi as usize, self.cpu.regs.edi as usize);
+        let n = self.cpu.regs.ecx as usize * size as usize;
+        let len = self.memory.bytes.len();
+        if !self.cpu.real_mode
+            && !self.cpu.flags.contains(Flags::DF)
+            && s >= 0x1000
+            && d >= 0x1000
+            && s + n <= len
+            && d + n <= len
+            && (d <= s || d >= s + n)
+        {
+            self.memory.bytes.copy_within(s..s + n, d);
+            self.cpu.regs.esi = (s + n) as u32;
+            self.cpu.regs.edi = (d + n) as u32;
+            self.cpu.regs.ecx = 0;
+            return;
+        }
+        match size {
+            1 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsb(segment)),
+            2 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsw(segment)),
+            _ => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsd(segment)),
+        }
+    }
+
+    /// `rep stos` counterpart of `rep_movs32`.
+    pub fn rep_stos32(&mut self, size: u32) {
+        let d = self.cpu.regs.edi as usize;
+        let n = self.cpu.regs.ecx as usize * size as usize;
+        if !self.cpu.real_mode && !self.cpu.flags.contains(Flags::DF) && d >= 0x1000 && d + n <= self.memory.bytes.len() {
+            let v = self.cpu.regs.eax.to_le_bytes();
+            let dst = &mut self.memory.bytes[d..d + n];
+            match size {
+                1 => dst.fill(v[0]),
+                2 => dst.chunks_exact_mut(2).for_each(|c| c.copy_from_slice(&v[..2])),
+                _ => dst.chunks_exact_mut(4).for_each(|c| c.copy_from_slice(&v)),
+            }
+            self.cpu.regs.edi = (d + n) as u32;
+            self.cpu.regs.ecx = 0;
+            return;
+        }
+        match size {
+            1 => self.rep32(Rep::REP, Context::stosb),
+            2 => self.rep32(Rep::REP, Context::stosw),
+            _ => self.rep32(Rep::REP, Context::stosd),
+        }
+    }
+
     pub fn addr(&self, seg: u16, offset: u32) -> u32 {
         if self.cpu.real_mode {
             segofs(seg, offset as u16)
