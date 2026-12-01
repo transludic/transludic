@@ -106,8 +106,13 @@ pub fn writes(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, u8
 
 /// Registers possibly written since the last sync with ctx, at each call (before its return
 /// address is pushed) and `ret` of the function. Points only reachable through mid-function
-/// entries are missing; callers then store every local.
+/// entries are missing; callers then store every local. A chunk of a split function is entered
+/// at many blocks its own entry doesn't reach, whose writes can then meet entry paths at a
+/// call or ret without showing in this analysis: chunks store every local everywhere.
 pub fn dirty_at(f: &Func, blocks: &HashMap<u32, Block>, part: &Partition) -> HashMap<u32, u8> {
+    if part.split.contains_key(&f.entry) {
+        return HashMap::new();
+    }
     struct Dirty {
         at: HashMap<u32, u8>,
     }

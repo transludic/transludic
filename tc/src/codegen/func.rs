@@ -61,6 +61,12 @@ pub struct Partition {
 /// (SoftDrv's 2127-block DrawComplexSurface took 20+ minutes on its own).
 const MAX_FUNC_BLOCKS: usize = 400;
 
+thread_local! {
+    /// Set while gen_func_instr catches a codegen panic, whose message the panic hook (see
+    /// gen_funcs) keeps out of the log; other panics are reported.
+    pub(super) static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn instrs(block: &Block) -> Option<&[Instr]> {
     match &block.ty {
         BlockType::Instrs(i) => Some(i),
@@ -800,7 +806,9 @@ impl<'a> CodeGen<'a> {
         let start = self.buf.len();
         // A codegen gap (todo!/unimplemented! deep in the generators) becomes a runtime panic
         // in the output instead of aborting the whole translation.
+        CATCHING.with(|c| c.set(true));
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gen_instr(instr)));
+        CATCHING.with(|c| c.set(false));
         match res {
             Ok(Ok(())) => {}
             Ok(Err(e)) => self.line(format!("panic!({:?});", e.to_string())),
@@ -1088,7 +1096,19 @@ impl<'a> CodeGen<'a> {
             "pub fn {}(ctx: &mut Context, entry: u32) -> u32 {{",
             Self::func_name(f.entry)
         ));
-        self.line("let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = LFlags::default(); let mut pc = entry;");
+        // TC_HOOK=<hex address>[,...]: benchmark hook (runtime hookbench.rs, native only).
+        if std::env::var("TC_HOOK").is_ok_and(|v| v.split(',').any(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16) == Ok(f.entry))) {
+            let e = f.entry;
+            self.line(format!("if entry == {e:#x} {{ entry_hook(ctx, {e:#x}); }}"));
+        }
+        // A chunk of a split function is entered mid-function from its siblings (goto stores
+        // the flags in ctx), where arithmetic flags may still be live; DF stays the ABI's 0.
+        let flags = if part.split.contains_key(&f.entry) {
+            "{ let mut f = LFlags::from_flags(ctx.cpu.flags); f.df = false; f }"
+        } else {
+            "LFlags::default()"
+        };
+        self.line(format!("let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = {flags}; let mut pc = entry;"));
         // Guest memory never moves, so a local handle keeps its base, length and null-page
         // setting in registers instead of reloading them from ctx after every guest store.
         self.line("let mut mem = ctx.memory.unsafe_clone();");

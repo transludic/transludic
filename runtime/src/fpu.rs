@@ -11,6 +11,7 @@ bitflags! {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct FPU {
     /// FPU ST0 through ST7 registers.
     pub st: [f64; 8],
@@ -136,10 +137,11 @@ impl FPU {
             r -= b.abs().copysign(r);
             q += 1;
         }
+        // Intel: C0 = Q2, C3 = Q1, C1 = Q0.
         let mut cc = Status::empty();
         cc.set(Status::C0, q & 4 != 0);
-        cc.set(Status::C3, q & 1 != 0);
-        cc.set(Status::C1, q & 2 != 0);
+        cc.set(Status::C3, q & 2 != 0);
+        cc.set(Status::C1, q & 1 != 0);
         (r, cc.bits())
     }
 
@@ -234,7 +236,8 @@ mod tests {
         // 7 / 2: quotient 3 (C3 and C1), remainder 1; fprem1 rounds to 4 (C0): -1.
         assert_eq!(FPU::remainder(7.0, 2.0, false), (1.0, (Status::C3 | Status::C1).bits()));
         assert_eq!(FPU::remainder(7.0, 2.0, true), (-1.0, Status::C0.bits()));
-        assert_eq!(FPU::remainder(-5.5, 2.0, false), (-1.5, Status::C1.bits()));
+        // Quotient 2 (Q1): C3.
+        assert_eq!(FPU::remainder(-5.5, 2.0, false), (-1.5, Status::C3.bits()));
         // Never leaves C2 set, which reads as "call me again".
         assert_eq!(FPU::remainder(1e300, 3.0, false).1 & Status::C2.bits(), 0);
     }

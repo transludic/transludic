@@ -8,6 +8,8 @@ mod mmx;
 mod ops;
 mod registers;
 mod segofs;
+mod hookbench;
+pub use hookbench::{entry_hook, set_entry_hook};
 
 pub use exe::{EXEData, ModuleData};
 pub use flags::{FlagSet, Flags, LFlags};

@@ -78,16 +78,18 @@ impl Context {
     /// destination starts at or below the source). MSVC's memcpy/memmove are built on it.
     pub fn rep_movs32(&mut self, size: u32, segment: u16) {
         let (s, d) = (self.cpu.regs.esi as usize, self.cpu.regs.edi as usize);
-        let n = self.cpu.regs.ecx as usize * size as usize;
-        let len = self.memory.bytes.len();
+        // In u64: on wasm32, usize can't hold ecx * size or an end past 4 GiB.
+        let n = self.cpu.regs.ecx as u64 * size as u64;
+        let len = self.memory.bytes.len() as u64;
         if !self.cpu.real_mode
             && !self.cpu.flags.contains(Flags::DF)
             && s >= 0x1000
             && d >= 0x1000
-            && s + n <= len
-            && d + n <= len
-            && (d <= s || d >= s + n)
+            && s as u64 + n <= len
+            && d as u64 + n <= len
+            && (d <= s || d as u64 >= s as u64 + n)
         {
+            let n = n as usize;
             self.memory.bytes.copy_within(s..s + n, d);
             self.cpu.regs.esi = (s + n) as u32;
             self.cpu.regs.edi = (d + n) as u32;
@@ -104,8 +106,13 @@ impl Context {
     /// `rep stos` counterpart of `rep_movs32`.
     pub fn rep_stos32(&mut self, size: u32) {
         let d = self.cpu.regs.edi as usize;
-        let n = self.cpu.regs.ecx as usize * size as usize;
-        if !self.cpu.real_mode && !self.cpu.flags.contains(Flags::DF) && d >= 0x1000 && d + n <= self.memory.bytes.len() {
+        let n = self.cpu.regs.ecx as u64 * size as u64; // u64: see rep_movs32
+        if !self.cpu.real_mode
+            && !self.cpu.flags.contains(Flags::DF)
+            && d >= 0x1000
+            && d as u64 + n <= self.memory.bytes.len() as u64
+        {
+            let n = n as usize;
             let v = self.cpu.regs.eax.to_le_bytes();
             let dst = &mut self.memory.bytes[d..d + n];
             match size {

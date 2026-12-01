@@ -147,10 +147,14 @@ pub(super) fn create_file(
             opts.truncate(true);
         }
     }
+    let opens_or_creates =
+        matches!(dwCreationDisposition, CreationDisposition::OPEN_ALWAYS | CreationDisposition::CREATE_ALWAYS);
+    let existed = opens_or_creates && host::fs::exists(&path);
     match opts.open(&path) {
         Ok(file) => {
-            if matches!(dwCreationDisposition, CreationDisposition::OPEN_ALWAYS | CreationDisposition::CREATE_ALWAYS) {
-                super::set_last_error(0);
+            if opens_or_creates {
+                // These succeed either way; the last error says whether the file was there.
+                super::set_last_error(if existed { 183 } else { 0 }); // ERROR_ALREADY_EXISTS
             }
             lock().objects.add(Object::File(file))
         }

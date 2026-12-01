@@ -119,6 +119,20 @@ pub fn run(
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     crate::trace::init(&host::trace_spec());
+    #[cfg(not(target_family = "wasm"))]
+    {
+        #[cfg(target_os = "linux")]
+        crate::hookbench::install();
+        // THESEUS_EXIT_AFTER=<seconds>: exit normally after that long (atexit handlers run, e.g.
+        // the one writing a PGO profile, which a timeout's signal would skip).
+        if let Some(secs) = std::env::var("THESEUS_EXIT_AFTER").ok().and_then(|s| s.parse::<f64>().ok()) {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+                log::info!("THESEUS_EXIT_AFTER: exiting");
+                std::process::exit(0);
+            });
+        }
+    }
 
     // Deus Ex's maps take a few hundred MB of heap.
     let memory_size = 1 << 30;

@@ -13,6 +13,7 @@ win32flags! {
         const NO_SERIALIZE        = 0x01;
         const GENERATE_EXCEPTIONS = 0x04;
         const ZERO_MEMORY         = 0x08;
+        const REALLOC_IN_PLACE_ONLY = 0x10;
     }
 }
 
@@ -92,6 +93,10 @@ pub fn HeapReAlloc(
     let state = kernel32::lock();
     let heap = state.heap(hHeap);
     let old_size = heap.size(&mut ctx.memory, lpMem.addr);
+    if dwFlags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY) {
+        // The block must not move (msvcrt's _expand): a shrink keeps it as it is, a growth fails.
+        return if dwBytes <= old_size { lpMem.addr } else { 0 };
+    }
     let new_addr = heap.alloc(&mut ctx.memory, dwBytes);
     if new_addr == 0 {
         return 0;

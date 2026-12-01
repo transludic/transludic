@@ -618,9 +618,6 @@ regs.esp = {stack_pointer:#x};
 
     /// Function mode counterpart of gen_blocks: one Rust function per recovered x86 function.
     fn gen_funcs(&mut self, outdir: &str) -> Result<Vec<String>> {
-        // Codegen gaps are caught per instruction (see gen_func_instr); keep their panic
-        // messages out of the log.
-        std::panic::set_hook(Box::new(|_| {}));
         if self.blocks.values().any(|b| matches!(b.ty, BlockType::Extern(_))) {
             bail!("--extern blocks are not supported with --functions");
         }
@@ -643,6 +640,14 @@ regs.esp = {stack_pointer:#x};
         let module_buf = std::mem::take(&mut self.buf);
         let mut boundaries = vec![0usize];
         let mut static_fpu = 0;
+        // Codegen gaps are caught per instruction (see gen_func_instr); keep those panics' messages
+        // out of the log, and report any other panic as usual.
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !func::CATCHING.with(|c| c.get()) {
+                default_hook(info)
+            }
+        }));
         for f in &part.funcs {
             static_fpu += self.gen_function(f, &part, blocks, &ret_depths) as usize;
             boundaries.push(self.buf.len());

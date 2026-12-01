@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct CPU {
     pub regs: Regs,
     pub flags: Flags,

@@ -60,6 +60,9 @@ struct FreeList {
 
 /// Largest block (with its header) kept in a bin.
 const BIN_MAX: u32 = 1024;
+/// Set in the size header of a block waiting in a bin, so that freeing it again is caught
+/// (the sorted list catches that by address; a bin would hand the block out twice).
+const BINNED: u32 = 1 << 31;
 
 impl FreeList {
     fn new(addr: u32, size: u32) -> Self {
@@ -73,6 +76,7 @@ impl FreeList {
         // TODO: align
         let size = size + 4;
         if let Some(addr) = self.bins.get_mut(&size).and_then(|b| b.pop()) {
+            mem.write::<u32>(addr, size);
             return Some(addr + 4);
         }
         let i = match self.nodes.iter().position(|f| f.size >= size) {
@@ -80,6 +84,8 @@ impl FreeList {
             None if !self.bins.is_empty() => {
                 for (_, addrs) in std::mem::take(&mut self.bins) {
                     for a in addrs {
+                        let s = mem.read::<u32>(a) & !BINNED;
+                        mem.write::<u32>(a, s);
                         self.release(mem, a);
                     }
                 }
@@ -101,7 +107,12 @@ impl FreeList {
     fn free(&mut self, mem: &mut Memory, addr: u32) {
         let addr = addr - 4;
         let size = mem.read::<u32>(addr);
+        if size & BINNED != 0 {
+            log::warn!("ignoring double free");
+            return;
+        }
         if size <= BIN_MAX {
+            mem.write::<u32>(addr, size | BINNED);
             self.bins.entry(size).or_default().push(addr);
             return;
         }
@@ -183,6 +194,18 @@ mod tests {
         let mut m = Memory::leak_new(BACKING);
         m.null_page = false;
         m
+    }
+
+    /// Freeing a binned block again must not bin it twice, which would hand it out twice.
+    #[test]
+    fn double_free_of_binned_block_is_ignored() {
+        let mut mem = make_memory();
+        let mut free = FreeList::new(BASE, HEAP_SIZE);
+        let a = alloc(&mut free, &mut mem, 12);
+        free.free(&mut mem, a);
+        free.free(&mut mem, a);
+        assert_eq!(alloc(&mut free, &mut mem, 12), a);
+        assert_ne!(alloc(&mut free, &mut mem, 12), a);
     }
 
     /// Small blocks are recycled by size, and go back into the list (coalescing) when an

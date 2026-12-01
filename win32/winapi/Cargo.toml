@@ -17,3 +17,5 @@ zerocopy = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 khronos-egl = { version = "6.0.0", features = ["dynamic"] }
+# hookbench.rs: fork and perf_event_open.
+libc = "0.2"

@@ -1,6 +1,7 @@
 [target.aarch64-apple-darwin]
-# expose symbols to lldb
-rustflags = ["-C", "link-args=-rdynamic"]
+# expose symbols to lldb. (Target rustflags replace [build]'s, so DFA jump threading is
+# repeated here.)
+rustflags = ["-C", "link-args=-rdynamic", "-C", "llvm-args=-enable-dfa-jump-thread"]
 
 # Translated functions are `loop { match pc }` state machines: LLVM's DFA jump threading turns
 # `pc = <constant>` followed by the dispatch into a direct branch (Deus Ex +11% natively;

@@ -12,6 +12,8 @@ pub mod dsound;
 pub mod gdi32;
 mod handle;
 mod heap;
+#[cfg(target_os = "linux")]
+pub mod hookbench;
 pub mod kernel32;
 mod locked_state;
 pub mod msacm32;
