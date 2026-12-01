@@ -116,3 +116,19 @@ pub fn set_tsc_source(f: fn() -> u64) {
 pub fn rdtsc() -> u64 {
     TSC.get().map_or(0, |f| f())
 }
+
+/// tc TC_LIFT=check: a lifted stack-frame slot must equal guest memory at every read.
+/// Out of line, so checked builds stay close in size to normal ones.
+#[inline]
+pub fn check_slot<T: PartialEq + Copy + Into<u64>>(local: T, mem: T, ip: u32) -> T {
+    if local != mem {
+        slot_mismatch(ip, local.into(), mem.into());
+    }
+    local
+}
+
+#[cold]
+#[inline(never)]
+fn slot_mismatch(ip: u32, local: u64, mem: u64) -> ! {
+    panic!("lifted frame slot read at {ip:#x}: local {local:#x}, memory {mem:#x}");
+}

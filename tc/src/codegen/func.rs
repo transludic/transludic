@@ -915,6 +915,15 @@ impl<'a> CodeGen<'a> {
                     self.frame_bypass.set(false);
                     let r = self.gen_function_unlifted(f, part, blocks, ret_depths);
                     *self.frame.borrow_mut() = None;
+                    // Each reload re-reads every slot; until reloads are limited to live slots,
+                    // cap their code (TC_LIFT_MAX_RELOADS statements, default 5000).
+                    let max: usize = std::env::var("TC_LIFT_MAX_RELOADS").ok().and_then(|v| v.parse().ok()).unwrap_or(5000);
+                    let reloads = self.buf[start..].matches("(fb.wrapping_add(").count().saturating_sub(slots);
+                    if reloads > max {
+                        *self.frame_stats.entry("too many reloads").or_default() += 1;
+                        self.buf.truncate(start);
+                        return self.gen_function_unlifted(f, part, blocks, ret_depths);
+                    }
                     if !self.frame_bypass.get() {
                         *self.frame_stats.entry("lifted functions").or_default() += 1;
                         *self.frame_stats.entry("lifted slots").or_default() += slots;

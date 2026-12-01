@@ -189,7 +189,7 @@ impl<'a> CodeGen<'a> {
         if self.lift == frame::Lift::Check {
             let addr = self.gen_addr_raw(instr);
             return format!(
-                "{{ assert_eq!({name}, ctx.memory.read::<u{bits}>({addr}), \"lifted slot {name} at {:#x}\"); {value} }}",
+                "{{ check_slot({name}, ctx.memory.read::<u{bits}>({addr}), {:#x}); {value} }}",
                 instr.ip32()
             );
         }
