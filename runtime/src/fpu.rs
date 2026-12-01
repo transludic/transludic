@@ -16,9 +16,8 @@ pub struct FPU {
     pub st: [f64; 8],
     /// Index of top of FPU stack; 8 when stack empty.
     pub st_top: usize,
-    /// The result of the last fcom, used to generate the status word.
-    /// None is unordered: one of the operands was a NaN.
-    pub cmp: Option<std::cmp::Ordering>,
+    /// The status word's condition codes (C0-C3), as the last fcom/ftst/fxam set them.
+    pub cc: u16,
     /// Control word, as managed by fldcw/fnstcw. We only round-trip the value;
     /// precision/rounding control bits are not honored.
     pub control: u16,
@@ -30,7 +29,7 @@ impl Default for FPU {
         Self {
             st: [0.; 8],
             st_top: 8,
-            cmp: Some(std::cmp::Ordering::Equal),
+            cc: Status::C3.bits(),
             control: 0x037f,
         }
     }
@@ -104,12 +103,27 @@ impl FPU {
     #[inline]
     pub fn status(&self) -> u16 {
         // Our status register impl doesn't include st_top so include it here.
-        Self::status_for(self.cmp) | (self.st_top as u16 & 0b111) << 11
+        self.cc | (self.st_top as u16 & 0b111) << 11
     }
 
-    /// The condition-code bits of the status word after a compare with result `cmp`.
+    /// The condition codes after fxam of `v`: its class, and its sign in C1. (Empty
+    /// registers aren't tracked, so they report their stale value's class.)
+    pub fn examine(v: f64) -> u16 {
+        use std::num::FpCategory::*;
+        let class = match v.classify() {
+            Nan => Status::C0,
+            Infinite => Status::C2 | Status::C0,
+            Zero => Status::C3,
+            Subnormal => Status::C3 | Status::C2,
+            Normal => Status::C2,
+        };
+        let sign = if v.is_sign_negative() { Status::C1 } else { Status::empty() };
+        (class | sign).bits()
+    }
+
+    /// The condition codes after a compare with result `cmp` (None: unordered).
     #[inline]
-    pub fn status_for(cmp: Option<std::cmp::Ordering>) -> u16 {
+    pub fn compared(cmp: Option<std::cmp::Ordering>) -> u16 {
         let status = match cmp {
             Some(std::cmp::Ordering::Less) => Status::C0,
             Some(std::cmp::Ordering::Equal) => Status::C3,
@@ -180,13 +194,13 @@ mod tests {
     #[test]
     fn compare_condition_codes() {
         let mut fpu = FPU::default();
-        fpu.cmp = 1.0f64.partial_cmp(&2.0);
+        fpu.cc = FPU::compared(1.0f64.partial_cmp(&2.0));
         assert_eq!(condition_codes(&fpu), Status::C0.bits());
-        fpu.cmp = 2.0f64.partial_cmp(&2.0);
+        fpu.cc = FPU::compared(2.0f64.partial_cmp(&2.0));
         assert_eq!(condition_codes(&fpu), Status::C3.bits());
-        fpu.cmp = 2.0f64.partial_cmp(&1.0);
+        fpu.cc = FPU::compared(2.0f64.partial_cmp(&1.0));
         assert_eq!(condition_codes(&fpu), 0);
-        fpu.cmp = f64::NAN.partial_cmp(&1.0);
+        fpu.cc = FPU::compared(f64::NAN.partial_cmp(&1.0));
         assert_eq!(
             condition_codes(&fpu),
             (Status::C0 | Status::C2 | Status::C3).bits()
@@ -194,13 +208,24 @@ mod tests {
     }
 
     #[test]
+    fn examine_classes() {
+        let c = |v: f64| FPU::examine(v);
+        assert_eq!(c(1.5), Status::C2.bits());
+        assert_eq!(c(-1.5), (Status::C2 | Status::C1).bits());
+        assert_eq!(c(0.0), Status::C3.bits());
+        assert_eq!(c(f64::INFINITY), (Status::C2 | Status::C0).bits());
+        assert_eq!(c(f64::NAN), Status::C0.bits());
+        assert_eq!(c(f64::MIN_POSITIVE / 2.0), (Status::C3 | Status::C2).bits());
+    }
+
+    #[test]
     fn unordered_reaches_parity_flag() {
         // fnstsw ax; sahf copies the high byte of the status word into flags.
         let mut fpu = FPU::default();
-        fpu.cmp = 1.0f64.partial_cmp(&1.0);
+        fpu.cc = FPU::compared(1.0f64.partial_cmp(&1.0));
         let ah = (fpu.status() >> 8) as u32;
         assert!(!Flags::from_bits_retain(ah).contains(Flags::PF));
-        fpu.cmp = f64::NAN.partial_cmp(&1.0);
+        fpu.cc = FPU::compared(f64::NAN.partial_cmp(&1.0));
         let ah = (fpu.status() >> 8) as u32;
         assert!(Flags::from_bits_retain(ah).contains(Flags::PF));
     }

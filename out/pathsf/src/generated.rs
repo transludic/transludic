@@ -83,7 +83,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
     let mut mem = ctx.memory.unsafe_clone();
     let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) =
         (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
-    let mut fcmp: Option<std::cmp::Ordering> = ctx.cpu.fpu.cmp;
+    let mut fcc: u16 = ctx.cpu.fpu.cc;
     match entry {
         0x40102b | 0x401035 | 0x40103c | 0x40104a | 0x401052 | 0x401067 | 0x40106f | 0x401077
         | 0x401085 | 0x401093 | 0x4010a0 | 0x4010c2 => {
@@ -245,12 +245,12 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
                 f1 = f0;
                 f0 = t;
                 // 004010a8 fucom
-                fcmp = f1.partial_cmp(&(f0));
+                fcc = FPU::compared(f1.partial_cmp(&(f0)));
                 // 004010aa fstp st(1)
                 f0 = f1;
 
                 // 004010ac fnstsw ax
-                regs.set_ax(FPU::status_for(fcmp));
+                regs.set_ax(fcc);
                 // 004010ae sahf
                 let ah = regs.get_ah() as u32;
                 flags.set(Flags::SF, ah & 0x80 != 0);
@@ -742,7 +742,7 @@ pub fn f_4011f0(ctx: &mut Context, entry: u32) -> u32 {
     let mut mem = ctx.memory.unsafe_clone();
     let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) =
         (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
-    let mut fcmp: Option<std::cmp::Ordering> = ctx.cpu.fpu.cmp;
+    let mut fcc: u16 = ctx.cpu.fpu.cc;
     loop {
         match pc {
             0x4011f0 => {
@@ -796,7 +796,7 @@ pub fn f_401210(ctx: &mut Context, entry: u32) -> u32 {
     let mut mem = ctx.memory.unsafe_clone();
     let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) =
         (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
-    let mut fcmp: Option<std::cmp::Ordering> = ctx.cpu.fpu.cmp;
+    let mut fcc: u16 = ctx.cpu.fpu.cc;
     loop {
         match pc {
             0x401210 => {
@@ -957,7 +957,8 @@ pub fn f_401230(ctx: &mut Context, entry: u32) -> u32 {
                 ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(1));
                 ctx.cpu.fpu.set(1, t);
                 // 0040127d fucom
-                ctx.cpu.fpu.cmp = ctx.cpu.fpu.get(0).partial_cmp(&(ctx.cpu.fpu.get(1)));
+                ctx.cpu.fpu.cc =
+                    FPU::compared(ctx.cpu.fpu.get(0).partial_cmp(&(ctx.cpu.fpu.get(1))));
                 // 0040127f fstp st(1)
                 ctx.cpu.fpu.set(1, ctx.cpu.fpu.get(0));
                 ctx.cpu.fpu.pop();
@@ -1425,7 +1426,7 @@ pub fn f_4013a0(ctx: &mut Context, entry: u32) -> u32 {
     let mut mem = ctx.memory.unsafe_clone();
     let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) =
         (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
-    let mut fcmp: Option<std::cmp::Ordering> = ctx.cpu.fpu.cmp;
+    let mut fcc: u16 = ctx.cpu.fpu.cc;
     loop {
         match pc {
             0x4013a0 => {

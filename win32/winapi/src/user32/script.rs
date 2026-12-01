@@ -1,7 +1,9 @@
 //! THESEUS_INPUT (see host::env_var): scripted input for headless runs, in the syntax tools/xinput.py
 //! uses for the Wine baseline, e.g. "wait:20 move:320,240 click wait:2 key:Escape".
-//! `wait:S` delays the steps after it by S seconds; the others run when reached. The events
-//! enter the same queue as real host input.
+//! `wait:S` delays the steps after it by S seconds; the others run when reached. `key:K`
+//! presses and releases K; `down:K` and `up:K` hold and release it; `look:DX,DY` is relative
+//! mouse motion (as under a browser's pointer lock). The events enter the same queue as real
+//! host input.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -12,7 +14,16 @@ enum Step {
     Wait(u32),
     Move(u32, u32),
     Click,
-    Key(u8, u8, bool),
+    /// vkey, scancode, extended; then whether to press, release, or both.
+    Key(u8, u8, bool, Press),
+    Look(i32, i32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Press {
+    Down,
+    Up,
+    Both,
 }
 
 struct Script {
@@ -27,6 +38,8 @@ static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
 fn key(name: &str) -> Option<(u8, u8, bool)> {
     Some(match name {
         "Escape" => (0x1b, 0x01, false),
+        "Shift" => (0xa0, 0x2a, false),
+        "Control" => (0xa2, 0x1d, false),
         "Return" => (0x0d, 0x1c, false),
         "space" => (0x20, 0x39, false),
         "grave" => (0xc0, 0x29, false),
@@ -60,7 +73,11 @@ fn parse(spec: &str) -> VecDeque<Step> {
             "wait" => arg.parse::<f64>().ok().map(|s| Step::Wait((s * 1000.0) as u32)),
             "move" => arg.split_once(',').and_then(|(x, y)| Some(Step::Move(x.parse().ok()?, y.parse().ok()?))),
             "click" => Some(Step::Click),
-            "key" => key(arg).map(|(v, s, e)| Step::Key(v, s, e)),
+            "key" | "down" | "up" => {
+                let press = match cmd { "down" => Press::Down, "up" => Press::Up, _ => Press::Both };
+                key(arg).map(|(v, s, e)| Step::Key(v, s, e, press))
+            }
+            "look" => arg.split_once(',').and_then(|(x, y)| Some(Step::Look(x.parse().ok()?, y.parse().ok()?))),
             _ => None,
         };
         match step {
@@ -94,11 +111,16 @@ pub fn due_events() -> Vec<Message> {
                 out.push(Message::MouseDown(mouse(MouseButton::Left, MouseButton::Left, script.mouse)));
                 out.push(Message::MouseUp(mouse(MouseButton::Left, MouseButton::empty(), script.mouse)));
             }
-            Step::Key(vkey, scancode, extended) => {
-                let k = |repeat| KeyMessage { scancode, vkey, extended, repeat };
-                out.push(Message::KeyDown(k(false)));
-                out.push(Message::KeyUp(k(false)));
+            Step::Key(vkey, scancode, extended, press) => {
+                let k = || KeyMessage { scancode, vkey, extended, repeat: false };
+                if press != Press::Up {
+                    out.push(Message::KeyDown(k()));
+                }
+                if press != Press::Down {
+                    out.push(Message::KeyUp(k()));
+                }
             }
+            Step::Look(dx, dy) => out.push(Message::MouseMotion(dx, dy)),
         }
         log::info!("THESEUS_INPUT: step at {now} ms");
     }

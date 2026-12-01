@@ -255,6 +255,20 @@ impl MessageQueue {
     }
 
     fn enqueue_message(&mut self, msg: host::Message) {
+        // Pointer-lock input, relative to the cursor user32 tracks.
+        let msg = {
+            let cursor = |m: host::MouseMessage| {
+                let mouse = &state().input.borrow().mouse;
+                host::MouseMessage { x: mouse.x as u32, y: mouse.y as u32, ..m }
+            };
+            use host::Message::*;
+            match msg {
+                MouseMotion(dx, dy) => MouseMove(state().input.borrow().mouse.moved(dx, dy)),
+                MouseDown(m) if m.x == host::AT_CURSOR => MouseDown(cursor(m)),
+                MouseUp(m) if m.x == host::AT_CURSOR => MouseUp(cursor(m)),
+                msg => msg,
+            }
+        };
         #[cfg(not(target_family = "wasm"))]
         if matches!(msg, host::Message::Paint) {
             if let Some(window) = &self.window {
@@ -298,6 +312,7 @@ impl MessageQueue {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
             MouseMove(mouse) => mouse_msg(WM::MOUSEMOVE, hwnd, &mouse),
+            MouseMotion(..) => unreachable!("converted in enqueue_message"),
             KeyDown(key) => key_msg(hwnd, &key, true),
             KeyUp(key) => key_msg(hwnd, &key, false),
             #[cfg(not(target_family = "wasm"))]

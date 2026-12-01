@@ -38,6 +38,10 @@ bitflags::bitflags! {
     }
 }
 
+/// x and y of a button event without a position (under a browser's pointer lock): it
+/// happened wherever user32's tracked cursor is.
+pub const AT_CURSOR: u32 = u32::MAX;
+
 pub struct MouseMessage {
     pub x: u32,
     pub y: u32,
@@ -71,6 +75,9 @@ pub enum Message {
     MouseDown(MouseMessage),
     MouseUp(MouseMessage),
     MouseMove(MouseMessage),
+    /// Motion without a position (a browser's pointer lock): user32 moves the cursor it
+    /// tracks by (dx, dy), so a game that re-centers it with SetCursorPos sees the deltas.
+    MouseMotion(i32, i32),
     KeyDown(KeyMessage),
     KeyUp(KeyMessage),
 }

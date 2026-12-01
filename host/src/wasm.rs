@@ -332,6 +332,7 @@ impl WebHostSendChannel {
                     host::Message::KeyUp(key)
                 }
             }
+            7 => host::Message::MouseMotion(buf[1], buf[2]),
             msg => todo!("host message {msg}"),
         })
     }

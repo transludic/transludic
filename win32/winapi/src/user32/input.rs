@@ -91,6 +91,25 @@ impl Mouse {
         motion
     }
 
+    /// The cursor moved by (dx, dy) from where it is, kept inside the window, with the
+    /// buttons held as they are.
+    pub fn moved(&self, dx: i32, dy: i32) -> host::MouseMessage {
+        let (w, h) = crate::user32::host_window_size().unwrap_or((640, 480));
+        let mut buttons = host::MouseButton::empty();
+        // Indexed as DIMOUSESTATE::rgbButtons: left, right, middle.
+        for (held, b) in self.buttons.iter().zip([host::MouseButton::Left, host::MouseButton::Right, host::MouseButton::Middle]) {
+            if *held != 0 {
+                buttons |= b;
+            }
+        }
+        host::MouseMessage {
+            x: (self.x + dx).clamp(0, w as i32 - 1) as u32,
+            y: (self.y + dy).clamp(0, h as i32 - 1) as u32,
+            button: host::MouseButton::empty(),
+            buttons,
+        }
+    }
+
     /// Move the tracked cursor without generating relative motion, so a
     /// SetCursorPos warp isn't mistaken for the user moving the mouse.
     pub fn warp(&mut self, x: i32, y: i32) {

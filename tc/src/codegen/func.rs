@@ -291,8 +291,8 @@ fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
     if static_fpu {
         // The last compare result lives in a local too (fcom -> fnstsw -> sahf -> jcc).
         text = text
-            .replace("ctx.cpu.fpu.cmp", "fcmp")
-            .replace("ctx.cpu.fpu.status()", "FPU::status_for(fcmp)");
+            .replace("ctx.cpu.fpu.cc", "fcc")
+            .replace("ctx.cpu.fpu.status()", "fcc");
     }
     let text = text.as_str();
     let mut out = String::new();
@@ -926,7 +926,7 @@ impl<'a> CodeGen<'a> {
         }
         if let Some(plan) = &mode.fpu {
             self.line("let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);");
-            self.line("let mut fcmp: Option<std::cmp::Ordering> = ctx.cpu.fpu.cmp;");
+            self.line("let mut fcc: u16 = ctx.cpu.fpu.cc;");
             // Entering mid-function (a resumed return address) with values on the stack:
             // take them from the dynamic stack.
             let mut by_depth: BTreeMap<usize, Vec<u32>> = BTreeMap::new();

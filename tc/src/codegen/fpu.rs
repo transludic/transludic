@@ -285,7 +285,7 @@ impl<'a> CodeGen<'a> {
                     _ => unreachable!(),
                 };
                 self.line(format!(
-                    "ctx.cpu.fpu.cmp = {}.partial_cmp(&({}));",
+                    "ctx.cpu.fpu.cc = FPU::compared({}.partial_cmp(&({})));",
                     arg0, arg1
                 ));
                 if matches!(instr.mnemonic(), Fcomp | Fucomp) {
@@ -294,12 +294,16 @@ impl<'a> CodeGen<'a> {
             }
 
             Ftst => {
-                self.line(format!("ctx.cpu.fpu.cmp = {}.partial_cmp(&0.0);", self.fpu_get_reg(0)));
+                self.line(format!("ctx.cpu.fpu.cc = FPU::compared({}.partial_cmp(&0.0));", self.fpu_get_reg(0)));
+            }
+
+            Fxam => {
+                self.line(format!("ctx.cpu.fpu.cc = FPU::examine({});", self.fpu_get_reg(0)));
             }
 
             Fcompp | Fucompp => {
                 self.line(format!(
-                    "ctx.cpu.fpu.cmp = {}.partial_cmp(&({}));",
+                    "ctx.cpu.fpu.cc = FPU::compared({}.partial_cmp(&({})));",
                     self.fpu_get_reg(0),
                     self.fpu_get_reg(1)
                 ));

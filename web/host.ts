@@ -1,6 +1,7 @@
 // Note that the specific exe here doesn't matter, we just need the same types found in all of them.
 import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
+import { KEYS } from "./keys.js";
 
 class MessageQueue {
   private messages: Event[] = [];
@@ -34,11 +35,46 @@ class MessageQueue {
   };
 
   listen(dom: HTMLCanvasElement) {
-    dom.onmousedown = this.enqueue;
+    dom.onmousedown = (e) => {
+      // A click captures the pointer, so the game gets unbounded motion for mouse-look.
+      if (document.pointerLockElement !== dom) dom.requestPointerLock()?.catch?.(() => {});
+      this.enqueue(e);
+    };
     dom.onmouseup = this.enqueue;
     dom.onmousemove = this.enqueue;
     dom.oncontextmenu = this.discard;
   }
+
+  /** Keys held, by KeyboardEvent.code, released if the page loses focus. */
+  private held = new Set<string>();
+  private lastEscape = 0;
+
+  listenKeys() {
+    const key = (e: KeyboardEvent) => {
+      if (!(e.code in KEYS)) return;
+      if (e.type === "keydown") this.held.add(e.code);
+      else this.held.delete(e.code);
+      if (e.code === "Escape") this.lastEscape = performance.now();
+      this.enqueue(e);
+    };
+    window.addEventListener("keydown", key);
+    window.addEventListener("keyup", key);
+    window.addEventListener("blur", () => {
+      for (const code of this.held) this.enqueue(new KeyboardEvent("keyup", { code }));
+      this.held.clear();
+    });
+    // The browser takes Escape to release the pointer and doesn't pass it on; the game's
+    // Escape (its menu) is what the player meant, so send one.
+    document.addEventListener("pointerlockchange", () => {
+      if (document.pointerLockElement || performance.now() - this.lastEscape < 200) return;
+      for (const type of ["keydown", "keyup"]) this.enqueue(new KeyboardEvent(type, { code: "Escape" }));
+    });
+  }
+}
+
+/** MouseEvent.buttons (1 left, 2 right, 4 middle) as host::MouseButton (1 left, 2 middle, 4 right). */
+function hostButtons(b: number): number {
+  return (b & 1) | ((b & 4) >> 1) | ((b & 2) << 1);
 }
 
 class Host implements exe.WasmHost {
@@ -50,10 +86,10 @@ class Host implements exe.WasmHost {
   surfaces: Map<number, HTMLCanvasElement> = new Map();
   nextSurface = 1;
   messageQueue = new MessageQueue();
-
   constructor(public wasmMemory: WebAssembly.Memory) {
     this.consoleDom.id = "console";
     document.body.appendChild(this.consoleDom);
+    this.messageQueue.listenKeys();
   }
 
   onMessage(e: MessageEvent<exe.Msg>) {
@@ -138,6 +174,8 @@ class Host implements exe.WasmHost {
       mousedown: 2,
       mouseup: 3,
       mousemove: 4,
+      keydown: 5,
+      keyup: 6,
     };
     const code = typeToCode[event.type];
     if (code === undefined) throw new Error();
@@ -146,7 +184,24 @@ class Host implements exe.WasmHost {
       case "mouseup":
       case "mousemove": {
         const e = event as MouseEvent;
-        return [typeToCode[e.type]!, e.offsetX, e.offsetY, 1 << e.button];
+        const canvas = e.target as HTMLCanvasElement;
+        if (document.pointerLockElement === canvas) {
+          // No position under pointer lock: motion (7), or a button where the guest's
+          // cursor is (-1, see host::AT_CURSOR).
+          if (e.type === "mousemove") return [7, e.movementX, e.movementY, 0];
+          return [code, -1, -1, (1 << e.button) | (hostButtons(e.buttons) << 16)];
+        }
+        // The canvas may be shown scaled.
+        const x = Math.floor((e.offsetX * canvas.width) / canvas.clientWidth);
+        const y = Math.floor((e.offsetY * canvas.height) / canvas.clientHeight);
+        const button = e.type === "mousemove" ? 0 : 1 << e.button;
+        return [code, x, y, button | (hostButtons(e.buttons) << 16)];
+      }
+      case "keydown":
+      case "keyup": {
+        const e = event as KeyboardEvent;
+        const [scancode, vkey, extended] = KEYS[e.code]!;
+        return [code, scancode, vkey, (extended ? 1 : 0) | (e.repeat ? 2 : 0)];
       }
       default:
         throw new Error();
