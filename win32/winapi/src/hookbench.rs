@@ -41,7 +41,9 @@ fn config() -> Option<(When, u32)> {
 
 fn hook(ctx: &mut Context, addr: u32) {
     static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let Some((when, children)) = config() else { return };
+    let Some((when, children)) = config() else {
+        return;
+    };
     if INSIDE.load(Ordering::Relaxed) {
         return;
     }
@@ -144,7 +146,10 @@ fn bench(ctx: &mut Context, addr: u32, children: u32) -> ! {
         }
         if r[0] == 0 {
             if incomplete == 0 {
-                eprintln!("hookbench {addr:#x}: returned to {:#x}, not {:#x} (depth {})", r[1], r[2], r[3]);
+                eprintln!(
+                    "hookbench {addr:#x}: returned to {:#x}, not {:#x} (depth {})",
+                    r[1], r[2], r[3]
+                );
             }
             incomplete += 1;
             r = [0; 4];

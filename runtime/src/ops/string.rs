@@ -118,7 +118,9 @@ impl Context {
             let dst = &mut self.memory.bytes[d..d + n];
             match size {
                 1 => dst.fill(v[0]),
-                2 => dst.chunks_exact_mut(2).for_each(|c| c.copy_from_slice(&v[..2])),
+                2 => dst
+                    .chunks_exact_mut(2)
+                    .for_each(|c| c.copy_from_slice(&v[..2])),
                 _ => dst.chunks_exact_mut(4).for_each(|c| c.copy_from_slice(&v)),
             }
             self.cpu.regs.edi = (d + n) as u32;

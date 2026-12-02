@@ -248,13 +248,19 @@ mod imp {
     /// file of the program's data before starting it.
     pub fn mount(path: &str, data: Vec<u8>) {
         let path = normalize(Path::new(path));
-        fs().as_mut().unwrap().files.insert(path, Content::Data(data));
+        fs().as_mut()
+            .unwrap()
+            .files
+            .insert(path, Content::Data(data));
     }
 
     /// Add a file of `len` bytes whose contents the page supplies when it's opened.
     pub fn mount_remote(path: &str, len: u64) {
         let path = normalize(Path::new(path));
-        fs().as_mut().unwrap().files.insert(path, Content::Remote(len));
+        fs().as_mut()
+            .unwrap()
+            .files
+            .insert(path, Content::Remote(len));
     }
 
     pub struct File {
@@ -309,10 +315,13 @@ mod imp {
                 if n == 0 {
                     return Ok(0);
                 }
-                let in_window = self.pos >= self.window && self.pos + n <= self.window + self.data.len() as u64;
+                let in_window =
+                    self.pos >= self.window && self.pos + n <= self.window + self.data.len() as u64;
                 if !in_window {
                     let want = n.max(READ_AHEAD).min(len - self.pos);
-                    self.data = crate::host().read_file_range(&self.path, self.pos, want).ok_or_else(not_found)?;
+                    self.data = crate::host()
+                        .read_file_range(&self.path, self.pos, want)
+                        .ok_or_else(not_found)?;
                     self.window = self.pos;
                 }
                 let start = (self.pos - self.window) as usize;
@@ -483,7 +492,10 @@ mod imp {
 
     pub fn create_dir(path: &Path) -> Result<()> {
         if exists(path) {
-            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exists",
+            ));
         }
         let p = normalize(path);
         fs().as_mut().unwrap().dirs.insert(p);
@@ -496,9 +508,16 @@ mod imp {
         let mut fs = fs();
         let fs = fs.as_mut().unwrap();
         if fs.files.keys().any(|k| k.starts_with(&prefix)) {
-            return Err(std::io::Error::new(std::io::ErrorKind::Other, "directory not empty"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "directory not empty",
+            ));
         }
-        if fs.dirs.remove(&p) { Ok(()) } else { Err(not_found()) }
+        if fs.dirs.remove(&p) {
+            Ok(())
+        } else {
+            Err(not_found())
+        }
     }
 
     pub fn rename(from: &Path, to: &Path) -> Result<()> {
@@ -537,9 +556,9 @@ mod imp {
     }
 }
 
-#[cfg(target_family = "wasm")]
-pub use imp::{mount, mount_remote};
 pub use imp::{
     File, copy, create_dir, current_dir, exists, is_dir, open, read_dir, remove_dir, remove_file,
     rename, set_current_dir,
 };
+#[cfg(target_family = "wasm")]
+pub use imp::{mount, mount_remote};

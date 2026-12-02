@@ -25,7 +25,12 @@ pub fn SetParent(_ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HW
 }
 
 #[win32_derive::dllexport]
-pub fn EnumChildWindows(_ctx: &mut Context, _hWndParent: HWND, _lpEnumFunc: u32, _lParam: u32) -> bool {
+pub fn EnumChildWindows(
+    _ctx: &mut Context,
+    _hWndParent: HWND,
+    _lpEnumFunc: u32,
+    _lParam: u32,
+) -> bool {
     true
 }
 
@@ -76,34 +81,76 @@ pub fn GetIconInfo(_ctx: &mut Context, _hIcon: u32, _piconinfo: u32) -> bool {
 
 /// DrawText returns the height of the text drawn (nothing is drawn).
 #[win32_derive::dllexport]
-pub fn DrawTextW(_ctx: &mut Context, _hdc: u32, _lpchText: u32, _cchText: i32, _lprc: u32, _format: u32) -> i32 {
+pub fn DrawTextW(
+    _ctx: &mut Context,
+    _hdc: u32,
+    _lpchText: u32,
+    _cchText: i32,
+    _lprc: u32,
+    _format: u32,
+) -> i32 {
     16
 }
 
 #[win32_derive::dllexport]
-pub fn DrawTextA(_ctx: &mut Context, _hdc: u32, _lpchText: u32, _cchText: i32, _lprc: u32, _format: u32) -> i32 {
+pub fn DrawTextA(
+    _ctx: &mut Context,
+    _hdc: u32,
+    _lpchText: u32,
+    _cchText: i32,
+    _lprc: u32,
+    _format: u32,
+) -> i32 {
     16
 }
 
 #[win32_derive::dllexport]
-pub fn DrawTextExW(_ctx: &mut Context, _hdc: u32, _lpchText: u32, _cchText: i32, _lprc: u32, _format: u32, _lpdtp: u32) -> i32 {
+pub fn DrawTextExW(
+    _ctx: &mut Context,
+    _hdc: u32,
+    _lpchText: u32,
+    _cchText: i32,
+    _lprc: u32,
+    _format: u32,
+    _lpdtp: u32,
+) -> i32 {
     16
 }
 
 #[win32_derive::dllexport]
-pub fn DrawTextExA(_ctx: &mut Context, _hdc: u32, _lpchText: u32, _cchText: i32, _lprc: u32, _format: u32, _lpdtp: u32) -> i32 {
+pub fn DrawTextExA(
+    _ctx: &mut Context,
+    _hdc: u32,
+    _lpchText: u32,
+    _cchText: i32,
+    _lprc: u32,
+    _format: u32,
+    _lpdtp: u32,
+) -> i32 {
     16
 }
 
 // ---- menus: none exist, so they're always empty.
 
 #[win32_derive::dllexport]
-pub fn AppendMenuW(_ctx: &mut Context, _hMenu: u32, _uFlags: u32, _uIDNewItem: u32, _lpNewItem: u32) -> bool {
+pub fn AppendMenuW(
+    _ctx: &mut Context,
+    _hMenu: u32,
+    _uFlags: u32,
+    _uIDNewItem: u32,
+    _lpNewItem: u32,
+) -> bool {
     true
 }
 
 #[win32_derive::dllexport]
-pub fn AppendMenuA(_ctx: &mut Context, _hMenu: u32, _uFlags: u32, _uIDNewItem: u32, _lpNewItem: u32) -> bool {
+pub fn AppendMenuA(
+    _ctx: &mut Context,
+    _hMenu: u32,
+    _uFlags: u32,
+    _uIDNewItem: u32,
+    _lpNewItem: u32,
+) -> bool {
     true
 }
 
@@ -133,22 +180,46 @@ pub fn GetSubMenu(_ctx: &mut Context, _hMenu: u32, _nPos: i32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn GetMenuItemInfoW(_ctx: &mut Context, _hmenu: u32, _item: u32, _fByPosition: bool, _lpmii: u32) -> bool {
+pub fn GetMenuItemInfoW(
+    _ctx: &mut Context,
+    _hmenu: u32,
+    _item: u32,
+    _fByPosition: bool,
+    _lpmii: u32,
+) -> bool {
     false
 }
 
 #[win32_derive::dllexport]
-pub fn GetMenuItemInfoA(_ctx: &mut Context, _hmenu: u32, _item: u32, _fByPosition: bool, _lpmii: u32) -> bool {
+pub fn GetMenuItemInfoA(
+    _ctx: &mut Context,
+    _hmenu: u32,
+    _item: u32,
+    _fByPosition: bool,
+    _lpmii: u32,
+) -> bool {
     false
 }
 
 #[win32_derive::dllexport]
-pub fn SetMenuItemInfoW(_ctx: &mut Context, _hmenu: u32, _item: u32, _fByPositon: bool, _lpmii: u32) -> bool {
+pub fn SetMenuItemInfoW(
+    _ctx: &mut Context,
+    _hmenu: u32,
+    _item: u32,
+    _fByPositon: bool,
+    _lpmii: u32,
+) -> bool {
     true
 }
 
 #[win32_derive::dllexport]
-pub fn SetMenuItemInfoA(_ctx: &mut Context, _hmenu: u32, _item: u32, _fByPositon: bool, _lpmii: u32) -> bool {
+pub fn SetMenuItemInfoA(
+    _ctx: &mut Context,
+    _hmenu: u32,
+    _item: u32,
+    _fByPositon: bool,
+    _lpmii: u32,
+) -> bool {
     true
 }
 
@@ -185,7 +256,13 @@ pub fn SetClipboardData(_ctx: &mut Context, _uFormat: u32, _hMem: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn RegisterHotKey(_ctx: &mut Context, _hWnd: HWND, _id: i32, _fsModifiers: u32, _vk: u32) -> bool {
+pub fn RegisterHotKey(
+    _ctx: &mut Context,
+    _hWnd: HWND,
+    _id: i32,
+    _fsModifiers: u32,
+    _vk: u32,
+) -> bool {
     true
 }
 

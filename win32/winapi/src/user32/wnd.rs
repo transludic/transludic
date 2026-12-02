@@ -74,7 +74,11 @@ fn class_key(ctx: &Context, p: u32, wide: bool) -> Result<u16, String> {
     if p < 0x1_0000 {
         Ok(p as u16)
     } else if wide {
-        Err(ctx.memory.read_wstr(p).to_string_lossy().to_ascii_lowercase())
+        Err(ctx
+            .memory
+            .read_wstr(p)
+            .to_string_lossy()
+            .to_ascii_lowercase())
     } else {
         Err(ctx.memory.read_str(p).to_ascii_lowercase())
     }
@@ -83,9 +87,23 @@ fn class_key(ctx: &Context, p: u32, wide: bool) -> Result<u16, String> {
 /// Windows' predefined control classes, which Unreal subclasses: registered on first use,
 /// handled by DefWindowProc.
 const SYSTEM_CLASSES: &[&str] = &[
-    "button", "combobox", "edit", "listbox", "mdiclient", "scrollbar", "static", "#32770",
-    "richedit", "richedit20a", "richedit20w", "msctls_progress32", "msctls_trackbar32",
-    "systreeview32", "syslistview32", "systabcontrol32", "tooltips_class32",
+    "button",
+    "combobox",
+    "edit",
+    "listbox",
+    "mdiclient",
+    "scrollbar",
+    "static",
+    "#32770",
+    "richedit",
+    "richedit20a",
+    "richedit20w",
+    "msctls_progress32",
+    "msctls_trackbar32",
+    "systreeview32",
+    "syslistview32",
+    "systabcontrol32",
+    "tooltips_class32",
 ];
 
 fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
@@ -138,7 +156,12 @@ pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32
 
 /// SendMessage: run the window's procedure on this message now.
 pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
-    let wndproc = state().windows.borrow().windows.get(&hwnd).map(|w| w.wndproc);
+    let wndproc = state()
+        .windows
+        .borrow()
+        .windows
+        .get(&hwnd)
+        .map(|w| w.wndproc);
     match wndproc {
         Some(p) if p != 0 => call_wndproc(ctx, p, hwnd, msg, w, l),
         _ => {
@@ -184,7 +207,10 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     let wndproc = ctx.indirect32(class.wndproc);
     ws.classes.push(class);
     drop(ws);
-    *state().wndclass.borrow_mut() = Some(WndClass { wndproc, background: None });
+    *state().wndclass.borrow_mut() = Some(WndClass {
+        wndproc,
+        background: None,
+    });
     atom
 }
 
@@ -208,8 +234,18 @@ fn get_class_info_ex(ctx: &mut Context, name: u32, out: u32, wide: bool) -> u32 
         return 0;
     };
     let vals = [
-        48, c.style, c.wndproc, c.cls_extra as u32, c.wnd_extra as u32, c.hinstance, c.hicon,
-        c.hcursor, c.hbr_background, c.menu_name, name, c.hicon_sm,
+        48,
+        c.style,
+        c.wndproc,
+        c.cls_extra as u32,
+        c.wnd_extra as u32,
+        c.hinstance,
+        c.hicon,
+        c.hcursor,
+        c.hbr_background,
+        c.menu_name,
+        name,
+        c.hicon_sm,
     ];
     let atom = c.atom;
     drop(ws);
@@ -282,7 +318,12 @@ pub fn create_window_ex(
                 hinstance,
                 userdata: 0,
                 extra: vec![0; wnd_extra],
-                rect: RECT { left: x, top: y, right: x + w, bottom: y + h },
+                rect: RECT {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
                 visible: style & WS_VISIBLE != 0,
             },
         );
@@ -297,9 +338,12 @@ pub fn create_window_ex(
     let saved_esp = ctx.cpu.regs.esp;
     let cs = (saved_esp - 0x40) & !0xf;
     ctx.cpu.regs.esp = cs;
-    for (i, v) in [param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, style, name, class, ex_style]
-        .iter()
-        .enumerate()
+    for (i, v) in [
+        param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, style, name, class,
+        ex_style,
+    ]
+    .iter()
+    .enumerate()
     {
         ctx.memory.write::<u32>(cs + 4 * i as u32, *v);
     }
@@ -311,8 +355,20 @@ pub fn create_window_ex(
         state().windows.borrow_mut().windows.remove(&hwnd);
         return Some(HWND::null());
     }
-    send_message(ctx, hwnd, WM_SIZE, 0, (h as u32) << 16 | (w as u32 & 0xffff));
-    send_message(ctx, hwnd, WM_MOVE, 0, (y as u32) << 16 | (x as u32 & 0xffff));
+    send_message(
+        ctx,
+        hwnd,
+        WM_SIZE,
+        0,
+        (h as u32) << 16 | (w as u32 & 0xffff),
+    );
+    send_message(
+        ctx,
+        hwnd,
+        WM_MOVE,
+        0,
+        (y as u32) << 16 | (x as u32 & 0xffff),
+    );
     Some(HWND::from_raw(hwnd))
 }
 
@@ -329,7 +385,12 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
 }
 
 fn with_window<R>(hwnd: HWND, f: impl FnOnce(&mut WndInfo) -> R) -> Option<R> {
-    state().windows.borrow_mut().windows.get_mut(&hwnd.to_raw()).map(f)
+    state()
+        .windows
+        .borrow_mut()
+        .windows
+        .get_mut(&hwnd.to_raw())
+        .map(f)
 }
 
 fn get_window_long(hwnd: HWND, index: i32) -> u32 {
@@ -399,18 +460,36 @@ pub fn SetWindowLongA(_ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u3
 }
 
 #[win32_derive::dllexport]
-pub fn CallWindowProcW(ctx: &mut Context, lpPrevWndFunc: u32, hWnd: HWND, Msg: u32, wParam: u32, lParam: u32) -> u32 {
+pub fn CallWindowProcW(
+    ctx: &mut Context,
+    lpPrevWndFunc: u32,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: u32,
+    lParam: u32,
+) -> u32 {
     call_wndproc(ctx, lpPrevWndFunc, hWnd.to_raw(), Msg, wParam, lParam)
 }
 
 #[win32_derive::dllexport]
-pub fn CallWindowProcA(ctx: &mut Context, lpPrevWndFunc: u32, hWnd: HWND, Msg: u32, wParam: u32, lParam: u32) -> u32 {
+pub fn CallWindowProcA(
+    ctx: &mut Context,
+    lpPrevWndFunc: u32,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: u32,
+    lParam: u32,
+) -> u32 {
     call_wndproc(ctx, lpPrevWndFunc, hWnd.to_raw(), Msg, wParam, lParam)
 }
 
 #[win32_derive::dllexport]
 pub fn IsWindow(_ctx: &mut Context, hWnd: HWND) -> bool {
-    state().windows.borrow().windows.contains_key(&hWnd.to_raw())
+    state()
+        .windows
+        .borrow()
+        .windows
+        .contains_key(&hWnd.to_raw())
 }
 
 #[win32_derive::dllexport]
@@ -430,7 +509,9 @@ pub fn IsZoomed(_ctx: &mut Context, _hWnd: HWND) -> bool {
 
 #[win32_derive::dllexport]
 pub fn GetWindowRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
-    let Some(rect) = with_window(hWnd, |w| w.rect) else { return false };
+    let Some(rect) = with_window(hWnd, |w| w.rect) else {
+        return false;
+    };
     lpRect.write(&mut ctx.memory, rect).is_some()
 }
 
@@ -445,7 +526,13 @@ pub fn AdjustWindowRect(_ctx: &mut Context, _lpRect: u32, _dwStyle: u32, _bMenu:
 }
 
 #[win32_derive::dllexport]
-pub fn AdjustWindowRectEx(_ctx: &mut Context, _lpRect: u32, _dwStyle: u32, _bMenu: bool, _dwExStyle: u32) -> bool {
+pub fn AdjustWindowRectEx(
+    _ctx: &mut Context,
+    _lpRect: u32,
+    _dwStyle: u32,
+    _bMenu: bool,
+    _dwExStyle: u32,
+) -> bool {
     true
 }
 
@@ -501,7 +588,11 @@ pub fn RegisterWindowMessageA(ctx: &mut Context, lpString: Ptr<u8>) -> u32 {
 
 fn register_window_message(name: String) -> u32 {
     let mut ws = state().windows.borrow_mut();
-    let i = match ws.messages.iter().position(|m| m.eq_ignore_ascii_case(&name)) {
+    let i = match ws
+        .messages
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(&name))
+    {
         Some(i) => i,
         None => {
             ws.messages.push(name);
@@ -512,7 +603,13 @@ fn register_window_message(name: String) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn SystemParametersInfoW(ctx: &mut Context, uiAction: u32, _uiParam: u32, pvParam: u32, _fWinIni: u32) -> bool {
+pub fn SystemParametersInfoW(
+    ctx: &mut Context,
+    uiAction: u32,
+    _uiParam: u32,
+    pvParam: u32,
+    _fWinIni: u32,
+) -> bool {
     const SPI_GETWORKAREA: u32 = 0x30;
     match uiAction {
         SPI_GETWORKAREA if pvParam != 0 => {
@@ -534,6 +631,12 @@ pub fn SystemParametersInfoW(ctx: &mut Context, uiAction: u32, _uiParam: u32, pv
 }
 
 #[win32_derive::dllexport]
-pub fn SystemParametersInfoA(ctx: &mut Context, uiAction: u32, uiParam: u32, pvParam: u32, fWinIni: u32) -> bool {
+pub fn SystemParametersInfoA(
+    ctx: &mut Context,
+    uiAction: u32,
+    uiParam: u32,
+    pvParam: u32,
+    fWinIni: u32,
+) -> bool {
     SystemParametersInfoW(ctx, uiAction, uiParam, pvParam, fWinIni)
 }

@@ -158,7 +158,12 @@ fn from_b8(b: [u8; 8]) -> u64 {
 }
 #[inline(always)]
 fn w4(x: u64) -> [u16; 4] {
-    [x as u16, (x >> 16) as u16, (x >> 32) as u16, (x >> 48) as u16]
+    [
+        x as u16,
+        (x >> 16) as u16,
+        (x >> 32) as u16,
+        (x >> 48) as u16,
+    ]
 }
 #[inline(always)]
 fn from_w4(w: [u16; 4]) -> u64 {
@@ -216,7 +221,16 @@ pub fn psrlq(x: u64, n: u64) -> u64 {
 pub fn packsswb(x: u64, y: u64) -> u64 {
     let s = |v: u16| (v as i16).clamp(-128, 127) as i8 as u8;
     let (a, b) = (w4(x), w4(y));
-    from_b8([s(a[0]), s(a[1]), s(a[2]), s(a[3]), s(b[0]), s(b[1]), s(b[2]), s(b[3])])
+    from_b8([
+        s(a[0]),
+        s(a[1]),
+        s(a[2]),
+        s(a[3]),
+        s(b[0]),
+        s(b[1]),
+        s(b[2]),
+        s(b[3]),
+    ])
 }
 /// Interleave the low words of x and y (the memory form reads only 32 bits).
 #[inline]
@@ -256,11 +270,19 @@ pub fn pcmpeqd(x: u64, y: u64) -> u64 {
 }
 #[inline]
 pub fn pcmpgtb(x: u64, y: u64) -> u64 {
-    zip8(b8(x), b8(y), |a, b| if (a as i8) > (b as i8) { 0xff } else { 0 })
+    zip8(
+        b8(x),
+        b8(y),
+        |a, b| if (a as i8) > (b as i8) { 0xff } else { 0 },
+    )
 }
 #[inline]
 pub fn pcmpgtw(x: u64, y: u64) -> u64 {
-    zip16(x, y, |a, b| if (a as i16) > (b as i16) { 0xffff } else { 0 })
+    zip16(
+        x,
+        y,
+        |a, b| if (a as i16) > (b as i16) { 0xffff } else { 0 },
+    )
 }
 #[inline]
 pub fn pcmpgtd(x: u64, y: u64) -> u64 {
@@ -271,10 +293,10 @@ pub fn pcmpgtd(x: u64, y: u64) -> u64 {
 // x86-64 (always present) and simd128 in wasm, with the lane-by-lane version as fallback
 // and test reference (`<op>::scalar`). Only the low 64 bits of the vector are used.
 
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use std::arch::wasm32::*;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -353,33 +375,33 @@ simd!(pmulhw(x, y: u64; a, b) sse: _mm_mulhi_epi16(a, b),
     scalar: |x, y| zip16(x, y, |a, b| (((a as i16 as i32) * (b as i16 as i32)) >> 16) as u16));
 // Multiply signed words and add adjacent pairs into dwords.
 simd!(pmaddwd(x, y: u64; a, b) sse: _mm_madd_epi16(a, b), wasm: i32x4_dot_i16x8(a, b),
-    scalar: |x, y| {
-        let (a, b) = (w4(x), w4(y));
-        let p = |i: usize| (a[i] as i16 as i32).wrapping_mul(b[i] as i16 as i32);
-        from_d2([p(0).wrapping_add(p(1)) as u32, p(2).wrapping_add(p(3)) as u32])
-    });
+scalar: |x, y| {
+    let (a, b) = (w4(x), w4(y));
+    let p = |i: usize| (a[i] as i16 as i32).wrapping_mul(b[i] as i16 as i32);
+    from_d2([p(0).wrapping_add(p(1)) as u32, p(2).wrapping_add(p(3)) as u32])
+});
 // Packs take x's lanes then y's: put both in one vector first.
 simd!(packuswb(x, y: u64; a, b) sse: { let c = _mm_unpacklo_epi64(a, b); _mm_packus_epi16(c, c) },
-    wasm: { let c = i64x2(x as i64, y as i64); u8x16_narrow_i16x8(c, c) },
-    scalar: |x, y| {
-        let s = |v: u16| (v as i16).clamp(0, 0xff) as u8;
-        let (a, b) = (w4(x), w4(y));
-        from_b8([s(a[0]), s(a[1]), s(a[2]), s(a[3]), s(b[0]), s(b[1]), s(b[2]), s(b[3])])
-    });
+wasm: { let c = i64x2(x as i64, y as i64); u8x16_narrow_i16x8(c, c) },
+scalar: |x, y| {
+    let s = |v: u16| (v as i16).clamp(0, 0xff) as u8;
+    let (a, b) = (w4(x), w4(y));
+    from_b8([s(a[0]), s(a[1]), s(a[2]), s(a[3]), s(b[0]), s(b[1]), s(b[2]), s(b[3])])
+});
 simd!(packssdw(x, y: u64; a, b) sse: { let c = _mm_unpacklo_epi64(a, b); _mm_packs_epi32(c, c) },
-    wasm: { let c = i64x2(x as i64, y as i64); i16x8_narrow_i32x4(c, c) },
-    scalar: |x, y| {
-        let s = |v: u32| (v as i32).clamp(-32768, 32767) as i16 as u16;
-        let (a, b) = (d2(x), d2(y));
-        from_w4([s(a[0]), s(a[1]), s(b[0]), s(b[1])])
-    });
+wasm: { let c = i64x2(x as i64, y as i64); i16x8_narrow_i32x4(c, c) },
+scalar: |x, y| {
+    let s = |v: u32| (v as i32).clamp(-32768, 32767) as i16 as u16;
+    let (a, b) = (d2(x), d2(y));
+    from_w4([s(a[0]), s(a[1]), s(b[0]), s(b[1])])
+});
 // The memory forms read only 32 bits.
 simd!(punpcklbw(x, y: u32; a, b) sse: _mm_unpacklo_epi8(a, b),
-    wasm: i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(a, b),
-    scalar: |x: u32, y: u32| {
-        let (a, b) = (x.to_le_bytes(), y.to_le_bytes());
-        from_b8([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]])
-    });
+wasm: i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(a, b),
+scalar: |x: u32, y: u32| {
+    let (a, b) = (x.to_le_bytes(), y.to_le_bytes());
+    from_b8([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]])
+});
 
 // Shifts by a count (x86 semantics: an over-wide count clears the lanes, or fills them with
 // the sign bit for arithmetic shifts; SSE matches, wasm takes the count modulo the width).
@@ -408,18 +430,35 @@ mod simd_tests {
     #[test]
     fn simd_matches_scalar() {
         let ops: [(&str, fn(u64, u64) -> u64, fn(u64, u64) -> u64); 20] = [
-            ("paddw", paddw, paddw::scalar), ("paddd", paddd, paddd::scalar),
-            ("psubw", psubw, psubw::scalar), ("psubd", psubd, psubd::scalar),
-            ("paddsw", paddsw, paddsw::scalar), ("psubsw", psubsw, psubsw::scalar),
-            ("paddusw", paddusw, paddusw::scalar), ("paddusb", paddusb, paddusb::scalar),
-            ("psubusb", psubusb, psubusb::scalar), ("pmullw", pmullw, pmullw::scalar),
-            ("pmulhw", pmulhw, pmulhw::scalar), ("pmaddwd", pmaddwd, pmaddwd::scalar),
-            ("packuswb", packuswb, packuswb::scalar), ("packssdw", packssdw, packssdw::scalar),
-            ("psllw", psllw, psllw::scalar), ("psrlw", psrlw, psrlw::scalar),
-            ("psraw", psraw, psraw::scalar), ("pslld", pslld, pslld::scalar),
-            ("psrld", psrld, psrld::scalar), ("psrad", psrad, psrad::scalar),
+            ("paddw", paddw, paddw::scalar),
+            ("paddd", paddd, paddd::scalar),
+            ("psubw", psubw, psubw::scalar),
+            ("psubd", psubd, psubd::scalar),
+            ("paddsw", paddsw, paddsw::scalar),
+            ("psubsw", psubsw, psubsw::scalar),
+            ("paddusw", paddusw, paddusw::scalar),
+            ("paddusb", paddusb, paddusb::scalar),
+            ("psubusb", psubusb, psubusb::scalar),
+            ("pmullw", pmullw, pmullw::scalar),
+            ("pmulhw", pmulhw, pmulhw::scalar),
+            ("pmaddwd", pmaddwd, pmaddwd::scalar),
+            ("packuswb", packuswb, packuswb::scalar),
+            ("packssdw", packssdw, packssdw::scalar),
+            ("psllw", psllw, psllw::scalar),
+            ("psrlw", psrlw, psrlw::scalar),
+            ("psraw", psraw, psraw::scalar),
+            ("pslld", pslld, pslld::scalar),
+            ("psrld", psrld, psrld::scalar),
+            ("psrad", psrad, psrad::scalar),
         ];
-        let edge = [0, 1, 0x7fff_8000_ffff_0001, 0x8000_7fff_0080_ff7f, u64::MAX, 0x0123_4567_89ab_cdef];
+        let edge = [
+            0,
+            1,
+            0x7fff_8000_ffff_0001,
+            0x8000_7fff_0080_ff7f,
+            u64::MAX,
+            0x0123_4567_89ab_cdef,
+        ];
         let mut r = 0x9e37_79b9_7f4a_7c15u64;
         let mut vals: Vec<u64> = edge.to_vec();
         for _ in 0..2000 {
@@ -430,9 +469,14 @@ mod simd_tests {
         }
         let counts = [0u64, 1, 4, 15, 16, 31, 32, 63, 64, 1000];
         for (name, f, g) in ops {
-            let shift = name.starts_with("ps") && (name.contains("ll") || name.contains("rl") || name.contains("ra"));
+            let shift = name.starts_with("ps")
+                && (name.contains("ll") || name.contains("rl") || name.contains("ra"));
             for (i, &x) in vals.iter().enumerate() {
-                let ys: Vec<u64> = if shift { counts.to_vec() } else { vec![vals[(i * 7 + 3) % vals.len()], x] };
+                let ys: Vec<u64> = if shift {
+                    counts.to_vec()
+                } else {
+                    vec![vals[(i * 7 + 3) % vals.len()], x]
+                };
                 for y in ys {
                     assert_eq!(f(x, y), g(x, y), "{name}({x:#x}, {y:#x})");
                 }
@@ -450,13 +494,28 @@ mod more_tests {
     use super::*;
     #[test]
     fn mmx_lanes() {
-        assert_eq!(paddw(0xffff_0001_7fff_0002, 0x0001_0001_0001_0003), 0x0000_0002_8000_0005);
-        assert_eq!(psubsw(0x8000_0000_0000_7fff, 0x0001_0000_0000_ffff), 0x8000_0000_0000_7fff);
-        assert_eq!(pmaddwd(0x0002_0003_0004_0005, 0x0010_0010_0001_0001), 0x50_0000_0009);
+        assert_eq!(
+            paddw(0xffff_0001_7fff_0002, 0x0001_0001_0001_0003),
+            0x0000_0002_8000_0005
+        );
+        assert_eq!(
+            psubsw(0x8000_0000_0000_7fff, 0x0001_0000_0000_ffff),
+            0x8000_0000_0000_7fff
+        );
+        assert_eq!(
+            pmaddwd(0x0002_0003_0004_0005, 0x0010_0010_0001_0001),
+            0x50_0000_0009
+        );
         assert_eq!(packssdw(0x0001_0000_ffff_8000, 0), 0x7fff_8000);
         assert_eq!(punpcklwd(0x2222_1111, 0x4444_3333), 0x4444_2222_3333_1111);
-        assert_eq!(punpckhdq(0x1111_2222_3333_4444, 0x5555_6666_7777_8888), 0x5555_6666_1111_2222);
+        assert_eq!(
+            punpckhdq(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+            0x5555_6666_1111_2222
+        );
         assert_eq!(psrad(0x8000_0000_0000_0010, 4), 0xf800_0000_0000_0001);
-        assert_eq!(pcmpgtw(0x0001_ffff_0000_0005, 0x0000_0000_0000_0005), 0xffff_0000_0000_0000);
+        assert_eq!(
+            pcmpgtw(0x0001_ffff_0000_0005, 0x0000_0000_0000_0005),
+            0xffff_0000_0000_0000
+        );
     }
 }

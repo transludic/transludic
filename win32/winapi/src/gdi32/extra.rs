@@ -4,9 +4,10 @@
 use runtime::Context;
 
 use crate::{
+    Ptr,
     bitmap_format::Bitmap,
     gdi32::{self, Brush, COLORREF, HBITMAP, HDC, HGDIOBJ, Object},
-    kernel32, Ptr,
+    kernel32,
 };
 
 #[win32_derive::dllexport]
@@ -16,22 +17,43 @@ pub fn CreateSolidBrush(_ctx: &mut Context, color: COLORREF) -> HGDIOBJ {
 
 #[win32_derive::dllexport]
 pub fn CreatePatternBrush(_ctx: &mut Context, _hbm: HBITMAP) -> HGDIOBJ {
-    gdi32::lock().objects.add(Object::Brush(Brush(COLORREF::from_rgb(0x80, 0x80, 0x80))))
+    gdi32::lock()
+        .objects
+        .add(Object::Brush(Brush(COLORREF::from_rgb(0x80, 0x80, 0x80))))
 }
 
 fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
-    let pixels = kernel32::lock().process_heap.alloc(&mut ctx.memory, (w * h * 4).max(4));
-    gdi32::lock().new_bitmap_handle(Bitmap::new_simple(w, h, pixels)).0
+    let pixels = kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, (w * h * 4).max(4));
+    gdi32::lock()
+        .new_bitmap_handle(Bitmap::new_simple(w, h, pixels))
+        .0
 }
 
 /// Monochrome and device bitmaps (patterns, icons): their contents aren't needed.
 #[win32_derive::dllexport]
-pub fn CreateBitmap(ctx: &mut Context, nWidth: i32, nHeight: i32, _nPlanes: u32, _nBitCount: u32, _lpBits: u32) -> HBITMAP {
+pub fn CreateBitmap(
+    ctx: &mut Context,
+    nWidth: i32,
+    nHeight: i32,
+    _nPlanes: u32,
+    _nBitCount: u32,
+    _lpBits: u32,
+) -> HBITMAP {
     new_bitmap(ctx, nWidth.max(1) as u32, nHeight.max(1) as u32)
 }
 
 #[win32_derive::dllexport]
-pub fn CreateDIBitmap(ctx: &mut Context, _hdc: HDC, pbmih: u32, _flInit: u32, _pjBits: u32, _pbmi: u32, _iUsage: u32) -> HBITMAP {
+pub fn CreateDIBitmap(
+    ctx: &mut Context,
+    _hdc: HDC,
+    pbmih: u32,
+    _flInit: u32,
+    _pjBits: u32,
+    _pbmi: u32,
+    _iUsage: u32,
+) -> HBITMAP {
     // BITMAPINFOHEADER: size, width, height (negative = top-down)
     let w = ctx.memory.read::<i32>(pbmih + 4).unsigned_abs().max(1);
     let h = ctx.memory.read::<i32>(pbmih + 8).unsigned_abs().max(1);
@@ -41,13 +63,23 @@ pub fn CreateDIBitmap(ctx: &mut Context, _hdc: HDC, pbmih: u32, _flInit: u32, _p
 /// A DIB the application draws into directly: its pixels live in guest memory and are
 /// returned through ppvBits.
 #[win32_derive::dllexport]
-pub fn CreateDIBSection(ctx: &mut Context, _hdc: HDC, pbmi: Ptr<u8>, usage: u32, ppvBits: Ptr<u32>, _hSection: u32, _offset: u32) -> HBITMAP {
+pub fn CreateDIBSection(
+    ctx: &mut Context,
+    _hdc: HDC,
+    pbmi: Ptr<u8>,
+    usage: u32,
+    ppvBits: Ptr<u32>,
+    _hSection: u32,
+    _offset: u32,
+) -> HBITMAP {
     if usage != 0 {
         log::warn!("CreateDIBSection: palette usage {usage}");
     }
     let (mut bitmap, _) = Bitmap::parse(&ctx.memory[pbmi.addr..]);
     let size = bitmap.stride() * bitmap.height;
-    let pixels = kernel32::lock().process_heap.alloc(&mut ctx.memory, size.max(4));
+    let pixels = kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, size.max(4));
     ctx.memory[pixels..][..size as usize].fill(0);
     bitmap.pixels = pixels;
     log::info!("CreateDIBSection: {bitmap:?}");
@@ -60,9 +92,20 @@ pub fn CreateDIBSection(ctx: &mut Context, _hdc: HDC, pbmi: Ptr<u8>, usage: u32,
 #[win32_derive::dllexport]
 pub fn CreateFontW(
     _ctx: &mut Context,
-    _cHeight: i32, _cWidth: i32, _cEscapement: i32, _cOrientation: i32, _cWeight: i32,
-    _bItalic: u32, _bUnderline: u32, _bStrikeOut: u32, _iCharSet: u32, _iOutPrecision: u32,
-    _iClipPrecision: u32, _iQuality: u32, _iPitchAndFamily: u32, _pszFaceName: u32,
+    _cHeight: i32,
+    _cWidth: i32,
+    _cEscapement: i32,
+    _cOrientation: i32,
+    _cWeight: i32,
+    _bItalic: u32,
+    _bUnderline: u32,
+    _bStrikeOut: u32,
+    _iCharSet: u32,
+    _iOutPrecision: u32,
+    _iClipPrecision: u32,
+    _iQuality: u32,
+    _iPitchAndFamily: u32,
+    _pszFaceName: u32,
 ) -> HGDIOBJ {
     gdi32::lock().objects.add(Object::Font)
 }
@@ -85,16 +128,36 @@ fn text_extent(ctx: &mut Context, n: i32, size: u32) -> bool {
 }
 
 #[win32_derive::dllexport]
-pub fn GetTextExtentPoint32W(ctx: &mut Context, _hdc: HDC, _lpString: u32, c: i32, psizl: u32) -> bool {
+pub fn GetTextExtentPoint32W(
+    ctx: &mut Context,
+    _hdc: HDC,
+    _lpString: u32,
+    c: i32,
+    psizl: u32,
+) -> bool {
     text_extent(ctx, c, psizl)
 }
 
 #[win32_derive::dllexport]
-pub fn GetTextExtentPoint32A(ctx: &mut Context, _hdc: HDC, _lpString: u32, c: i32, psizl: u32) -> bool {
+pub fn GetTextExtentPoint32A(
+    ctx: &mut Context,
+    _hdc: HDC,
+    _lpString: u32,
+    c: i32,
+    psizl: u32,
+) -> bool {
     text_extent(ctx, c, psizl)
 }
 
 #[win32_derive::dllexport]
-pub fn PatBlt(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _w: i32, _h: i32, _rop: u32) -> bool {
+pub fn PatBlt(
+    _ctx: &mut Context,
+    _hdc: HDC,
+    _x: i32,
+    _y: i32,
+    _w: i32,
+    _h: i32,
+    _rop: u32,
+) -> bool {
     true
 }

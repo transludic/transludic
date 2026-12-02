@@ -2,6 +2,7 @@ mod code_copy;
 mod exe;
 mod flags;
 mod fpu;
+mod hookbench;
 mod machine;
 mod mapping;
 mod memory;
@@ -9,7 +10,6 @@ mod mmx;
 mod ops;
 mod registers;
 mod segofs;
-mod hookbench;
 pub use hookbench::{entry_hook, set_entry_hook};
 pub mod interrupt;
 pub use interrupt::max_depth;
@@ -17,10 +17,10 @@ pub use interrupt::max_depth;
 pub use exe::{EXEData, ModuleData};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{FPU, f64_to_f80, f80_to_f64, fpu_stack_overflow, fpu_stack_underflow};
-pub use mmx::MMX;
 pub use machine::{BlockCache, CPU, Context};
 pub use mapping::{Mapping, Mappings, round_to_page};
 pub use memory::Memory;
+pub use mmx::MMX;
 pub use ops::*;
 pub use registers::Regs;
 pub use segofs::{SegOfs, segofs};
@@ -152,7 +152,11 @@ thread_local! {
 pub fn rdtsc() -> u64 {
     TSC_LAST.with(|c| {
         let (n, last) = c.get();
-        let t = if n % 32 == 0 { TSC.get().map_or(0, |f| f()).max(last + 1) } else { last + 1 };
+        let t = if n % 32 == 0 {
+            TSC.get().map_or(0, |f| f()).max(last + 1)
+        } else {
+            last + 1
+        };
         c.set((n.wrapping_add(1), t));
         t
     })
@@ -181,9 +185,15 @@ fn slot_mismatch(ip: u32, local: u64, mem: u64) -> ! {
 /// value in ctx differs from the caller's copy.
 #[inline(always)]
 pub fn regmask_check(ip: u32, mask: u8, local: &Regs, ctx: &Regs) {
-    let l = [local.eax, local.ecx, local.edx, local.ebx, local.esp, local.ebp, local.esi, local.edi];
-    let c = [ctx.eax, ctx.ecx, ctx.edx, ctx.ebx, ctx.esp, ctx.ebp, ctx.esi, ctx.edi];
-    let bad = (0..8).filter(|&i| mask & (1 << i) != 0 && l[i] != c[i]).fold(0u8, |m, i| m | 1 << i);
+    let l = [
+        local.eax, local.ecx, local.edx, local.ebx, local.esp, local.ebp, local.esi, local.edi,
+    ];
+    let c = [
+        ctx.eax, ctx.ecx, ctx.edx, ctx.ebx, ctx.esp, ctx.ebp, ctx.esi, ctx.edi,
+    ];
+    let bad = (0..8)
+        .filter(|&i| mask & (1 << i) != 0 && l[i] != c[i])
+        .fold(0u8, |m, i| m | 1 << i);
     if bad != 0 {
         regmask_violation(ip, bad);
     }
@@ -197,7 +207,10 @@ fn regmask_violation(ip: u32, bad: u8) {
     if !seen.contains(&ip) {
         seen.push(ip);
         let names = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
-        let changed: Vec<_> = (0..8).filter(|&i| bad & (1 << i) != 0).map(|i| names[i]).collect();
+        let changed: Vec<_> = (0..8)
+            .filter(|&i| bad & (1 << i) != 0)
+            .map(|i| names[i])
+            .collect();
         eprintln!("regmask: call at {ip:#x} changed {changed:?}");
     }
 }
@@ -216,7 +229,10 @@ fn abi_violation(ip: u32, before: [u32; 4], after: [u32; 4]) {
     if !seen.contains(&ip) {
         seen.push(ip);
         let names = ["ebx", "esi", "edi", "ebp"];
-        let changed: Vec<_> = (0..4).filter(|&i| before[i] != after[i]).map(|i| names[i]).collect();
+        let changed: Vec<_> = (0..4)
+            .filter(|&i| before[i] != after[i])
+            .map(|i| names[i])
+            .collect();
         eprintln!("abi: call at {ip:#x} changed {changed:?}");
     }
 }

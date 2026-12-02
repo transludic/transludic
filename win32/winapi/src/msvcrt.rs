@@ -78,7 +78,11 @@ pub fn srand(_ctx: &mut Context) {}
 pub fn _ftol(ctx: &mut Context) -> u32 {
     let t = ctx.cpu.fpu.get(0).trunc();
     ctx.cpu.fpu.pop();
-    let v: i64 = if t >= -9.223372036854776e18 && t < 9.223372036854776e18 { t as i64 } else { i64::MIN };
+    let v: i64 = if t >= -9.223372036854776e18 && t < 9.223372036854776e18 {
+        t as i64
+    } else {
+        i64::MIN
+    };
     ctx.cpu.regs.edx = (v >> 32) as u32;
     v as u32
 }

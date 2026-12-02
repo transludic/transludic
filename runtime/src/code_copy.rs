@@ -26,7 +26,12 @@ static COPIES: Mutex<Vec<CodeCopy>> = Mutex::new(Vec::new());
 pub(crate) fn record(dst: u32, len: u32, src: u32) {
     let mut copies = COPIES.lock().unwrap();
     copies.retain(|c| c.dst >= dst.wrapping_add(len) || dst >= c.dst.wrapping_add(c.len));
-    copies.push(CodeCopy { dst, len, src, checked: false });
+    copies.push(CodeCopy {
+        dst,
+        len,
+        src,
+        checked: false,
+    });
 }
 
 impl Context {
@@ -59,7 +64,11 @@ impl Context {
         if src < first.0 || src > last.0 {
             return;
         }
-        if self.funcs.binary_search_by_key(&src, |(addr, _)| *addr).is_ok() {
+        if self
+            .funcs
+            .binary_search_by_key(&src, |(addr, _)| *addr)
+            .is_ok()
+        {
             log::info!("code at {src:#x} copied to {dst:#x} ({len} bytes)");
             record(dst, len, src);
         }

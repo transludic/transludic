@@ -340,10 +340,15 @@ impl State {
     /// tc --layout: resolve imports from the program's other modules to their export
     /// addresses, and give the rest (builtins) their program-wide addresses.
     pub fn apply_layout(&mut self) -> anyhow::Result<()> {
-        let Some((l, me)) = &self.layout else { return Ok(()) };
+        let Some((l, me)) = &self.layout else {
+            return Ok(());
+        };
         // The page after the image holds data imports and dynamic-export slots.
-        self.mem.reserve("imports".into(), l.modules[*me].extra_page(), 0x1000);
-        let Module::Windows(module) = &mut self.module else { return Ok(()) };
+        self.mem
+            .reserve("imports".into(), l.modules[*me].extra_page(), 0x1000);
+        let Module::Windows(module) = &mut self.module else {
+            return Ok(());
+        };
         for imp in module.imports.iter_mut() {
             if l.module(&imp.dll).is_some() && !layout::is_intrinsic(&imp.dll, &imp.func) {
                 imp.addr = l.resolve(&imp.dll, &imp.func).ok_or_else(|| {
@@ -361,7 +366,9 @@ impl State {
     /// Point every import at a generated stub (see tc --stub-imports), or with `available`,
     /// only those winapi doesn't provide ("dll::func" names, see tc --builtins).
     pub fn stub_imports(&mut self, available: Option<&std::collections::HashSet<String>>) {
-        let Module::Windows(module) = &mut self.module else { return };
+        let Module::Windows(module) = &mut self.module else {
+            return;
+        };
         for imp in module.imports.iter_mut() {
             if imp.data || imp.module {
                 continue;
@@ -413,16 +420,17 @@ impl State {
     /// TC_BLOCKS_OUT=<path>: write every discovered block as "start end" (hex, end
     /// exclusive), to compare static discovery with addresses seen executing.
     fn dump_blocks(&self) {
-        let Some(path) = std::env::var_os("TC_BLOCKS_OUT") else { return };
+        let Some(path) = std::env::var_os("TC_BLOCKS_OUT") else {
+            return;
+        };
         let mut out = String::new();
         let mut v: Vec<(u32, u32)> = self
             .blocks
             .values()
             .filter_map(|b| match &b.ty {
-                BlockType::Instrs(i) => Some((
-                    i[0].ip.to_addr(),
-                    i.last().unwrap().next_ip().to_addr(),
-                )),
+                BlockType::Instrs(i) => {
+                    Some((i[0].ip.to_addr(), i.last().unwrap().next_ip().to_addr()))
+                }
                 _ => None,
             })
             .collect();

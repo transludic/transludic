@@ -32,7 +32,11 @@ pub fn CoCreateInstance(
         }
     };
     ctx.memory.write::<u32>(ppv, obj);
-    if obj == 0 { REGDB_E_CLASSNOTREG } else { 0 /* S_OK */ }
+    if obj == 0 {
+        REGDB_E_CLASSNOTREG
+    } else {
+        0 /* S_OK */
+    }
 }
 
 /// A GUID as the number its usual text form spells (Data1-Data2-Data3-Data4).
@@ -52,7 +56,9 @@ pub fn CoCreateGuid(ctx: &mut Context, pguid: u32) -> u32 /* HRESULT */ {
     let t = host::host().time_ns();
     let mut x = t ^ (n.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     for i in 0..4 {
-        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ctx.memory.write::<u32>(pguid + 4 * i, (x >> 32) as u32);
     }
     0 // S_OK

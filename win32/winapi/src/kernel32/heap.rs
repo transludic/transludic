@@ -102,7 +102,10 @@ pub fn HeapReAlloc(
         return 0;
     }
     let n = old_size.min(dwBytes) as usize;
-    ctx.memory.bytes.copy_within(lpMem.addr as usize..lpMem.addr as usize + n, new_addr as usize);
+    ctx.memory.bytes.copy_within(
+        lpMem.addr as usize..lpMem.addr as usize + n,
+        new_addr as usize,
+    );
     if dwFlags.contains(HEAP_FLAGS::ZERO_MEMORY) && dwBytes > old_size {
         ctx.memory[new_addr + old_size..][..(dwBytes - old_size) as usize].fill(0);
     }
@@ -116,7 +119,9 @@ impl kernel32::State {
         if hHeap == self.process_heap.addr {
             return &self.process_heap;
         }
-        self.heaps.get(&hHeap).unwrap_or_else(|| panic!("unknown heap handle {hHeap:#x}"))
+        self.heaps
+            .get(&hHeap)
+            .unwrap_or_else(|| panic!("unknown heap handle {hHeap:#x}"))
     }
 }
 

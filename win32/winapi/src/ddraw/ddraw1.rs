@@ -13,31 +13,34 @@ use crate::{
 pub mod IDirectDraw {
     use super::*;
 
-    com_methods!("IDirectDraw", [
-        "QueryInterface",
-        "AddRef",
-        "Release",
-        "Compact",
-        "CreateClipper",
-        "CreatePalette",
-        "CreateSurface",
-        "DuplicateSurface",
-        "EnumDisplayModes",
-        "EnumSurfaces",
-        "FlipToGDISurface",
-        "GetCaps",
-        "GetDisplayMode",
-        "GetFourCCCodes",
-        "GetGDISurface",
-        "GetMonitorFrequency",
-        "GetScanLine",
-        "GetVerticalBlankStatus",
-        "Initialize",
-        "RestoreDisplayMode",
-        "SetCooperativeLevel",
-        "SetDisplayMode",
-        "WaitForVerticalBlank",
-    ]);
+    com_methods!(
+        "IDirectDraw",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "Compact",
+            "CreateClipper",
+            "CreatePalette",
+            "CreateSurface",
+            "DuplicateSurface",
+            "EnumDisplayModes",
+            "EnumSurfaces",
+            "FlipToGDISurface",
+            "GetCaps",
+            "GetDisplayMode",
+            "GetFourCCCodes",
+            "GetGDISurface",
+            "GetMonitorFrequency",
+            "GetScanLine",
+            "GetVerticalBlankStatus",
+            "Initialize",
+            "RestoreDisplayMode",
+            "SetCooperativeLevel",
+            "SetDisplayMode",
+            "WaitForVerticalBlank",
+        ]
+    );
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, _ppvObject: u32) -> DD {
@@ -209,7 +212,8 @@ pub mod IDirectDraw {
             }
             let size = ctx.memory.read::<u32>(caps).clamp(68, 0x200);
             ctx.memory[caps + 4..][..size as usize - 4].fill(0);
-            ctx.memory.write::<u32>(caps + 4, DDCAPS_BLT | DDCAPS_PALETTE | DDCAPS_BLTCOLORFILL);
+            ctx.memory
+                .write::<u32>(caps + 4, DDCAPS_BLT | DDCAPS_PALETTE | DDCAPS_BLTCOLORFILL);
             ctx.memory.write::<u32>(caps + 60, 8 << 20); // dwVidMemTotal
             ctx.memory.write::<u32>(caps + 64, 8 << 20); // dwVidMemFree
         }
@@ -229,7 +233,8 @@ pub mod IDirectDraw {
             ddpfPixelFormat: pixel_format(ddraw.bytes_per_pixel * 8),
             ..DDSURFACEDESC::default()
         };
-        desc.write_to_prefix(&mut ctx.memory[lpDDSurfaceDesc..]).unwrap();
+        desc.write_to_prefix(&mut ctx.memory[lpDDSurfaceDesc..])
+            .unwrap();
         DD::OK
     }
 
@@ -305,51 +310,59 @@ pub mod IDirectDraw {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(ctx, "ddraw", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
+        com::new_object(
+            ctx,
+            "ddraw",
+            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            EXPORTS,
+        )
     }
 }
 
 pub mod IDirectDrawSurface {
     use super::*;
 
-    com_methods!("IDirectDrawSurface", [
-        "QueryInterface",
-        "AddRef",
-        "Release",
-        "AddAttachedSurface",
-        "AddOverlayDirtyRect",
-        "Blt",
-        "BltBatch",
-        "BltFast",
-        "DeleteAttachedSurface",
-        "EnumAttachedSurfaces",
-        "EnumOverlayZOrders",
-        "Flip",
-        "GetAttachedSurface",
-        "GetBltStatus",
-        "GetCaps",
-        "GetClipper",
-        "GetColorKey",
-        "GetDC",
-        "GetFlipStatus",
-        "GetOverlayPosition",
-        "GetPalette",
-        "GetPixelFormat",
-        "GetSurfaceDesc",
-        "Initialize",
-        "IsLost",
-        "Lock",
-        "ReleaseDC",
-        "Restore",
-        "SetClipper",
-        "SetColorKey",
-        "SetOverlayPosition",
-        "SetPalette",
-        "Unlock",
-        "UpdateOverlay",
-        "UpdateOverlayDisplay",
-        "UpdateOverlayZOrder",
-    ]);
+    com_methods!(
+        "IDirectDrawSurface",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "AddAttachedSurface",
+            "AddOverlayDirtyRect",
+            "Blt",
+            "BltBatch",
+            "BltFast",
+            "DeleteAttachedSurface",
+            "EnumAttachedSurfaces",
+            "EnumOverlayZOrders",
+            "Flip",
+            "GetAttachedSurface",
+            "GetBltStatus",
+            "GetCaps",
+            "GetClipper",
+            "GetColorKey",
+            "GetDC",
+            "GetFlipStatus",
+            "GetOverlayPosition",
+            "GetPalette",
+            "GetPixelFormat",
+            "GetSurfaceDesc",
+            "Initialize",
+            "IsLost",
+            "Lock",
+            "ReleaseDC",
+            "Restore",
+            "SetClipper",
+            "SetColorKey",
+            "SetOverlayPosition",
+            "SetPalette",
+            "Unlock",
+            "UpdateOverlay",
+            "UpdateOverlayDisplay",
+            "UpdateOverlayZOrder",
+        ]
+    );
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, _ppvObject: u32) -> DD {
@@ -399,7 +412,9 @@ pub mod IDirectDrawSurface {
     #[win32_derive::dllexport]
     pub fn AddAttachedSurface(_ctx: &mut Context, this: u32, lpDDSAttachedSurface: u32) -> DD {
         let surfaces = state().surf.borrow();
-        let (Some(surface), Some(attached)) = (surfaces.get(&this), surfaces.get(&lpDDSAttachedSurface)) else {
+        let (Some(surface), Some(attached)) =
+            (surfaces.get(&this), surfaces.get(&lpDDSAttachedSurface))
+        else {
             return DD::ERR_GENERIC;
         };
         attached.borrow_mut().primary = Some(surface.clone());
@@ -679,22 +694,30 @@ pub mod IDirectDrawSurface {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(ctx, "ddraw", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
+        com::new_object(
+            ctx,
+            "ddraw",
+            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            EXPORTS,
+        )
     }
 }
 
 pub mod IDirectDrawPalette {
     use super::*;
 
-    com_methods!("IDirectDrawPalette", [
-        "QueryInterface",
-        "AddRef",
-        "Release",
-        "GetCaps",
-        "GetEntries",
-        "Initialize",
-        "SetEntries",
-    ]);
+    com_methods!(
+        "IDirectDrawPalette",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "GetCaps",
+            "GetEntries",
+            "Initialize",
+            "SetEntries",
+        ]
+    );
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, _ppvObject: u32) -> DD {
@@ -786,7 +809,11 @@ pub mod IDirectDrawPalette {
         // The screen shows the new colors (palette fades change nothing else).
         for surface in state().surf.borrow().values() {
             let mut surface = surface.borrow_mut();
-            if surface.palette.as_ref().is_some_and(|p| Rc::ptr_eq(p, &palette)) {
+            if surface
+                .palette
+                .as_ref()
+                .is_some_and(|p| Rc::ptr_eq(p, &palette))
+            {
                 surface.present(&mut ctx.memory);
             }
         }
@@ -796,6 +823,11 @@ pub mod IDirectDrawPalette {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(ctx, "ddraw", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
+        com::new_object(
+            ctx,
+            "ddraw",
+            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            EXPORTS,
+        )
     }
 }

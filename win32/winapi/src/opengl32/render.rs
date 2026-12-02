@@ -85,7 +85,10 @@ impl Renderer {
     pub fn new(gl: glow::Context, width: u32, height: u32) -> Result<Self, String> {
         unsafe {
             let program = gl.create_program()?;
-            for (kind, src) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
+            for (kind, src) in [
+                (glow::VERTEX_SHADER, VERTEX),
+                (glow::FRAGMENT_SHADER, FRAGMENT),
+            ] {
                 let s = gl.create_shader(kind)?;
                 gl.shader_source(s, src);
                 gl.compile_shader(s);
@@ -117,13 +120,24 @@ impl Renderer {
             {
                 let fbo = gl.create_framebuffer()?;
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                for (format, attachment) in
-                    [(glow::RGBA8, glow::COLOR_ATTACHMENT0), (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL_ATTACHMENT)]
-                {
+                for (format, attachment) in [
+                    (glow::RGBA8, glow::COLOR_ATTACHMENT0),
+                    (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL_ATTACHMENT),
+                ] {
                     let rb = gl.create_renderbuffer()?;
                     gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
-                    gl.renderbuffer_storage(glow::RENDERBUFFER, format, width as i32, height as i32);
-                    gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(rb));
+                    gl.renderbuffer_storage(
+                        glow::RENDERBUFFER,
+                        format,
+                        width as i32,
+                        height as i32,
+                    );
+                    gl.framebuffer_renderbuffer(
+                        glow::FRAMEBUFFER,
+                        attachment,
+                        glow::RENDERBUFFER,
+                        Some(rb),
+                    );
                     storage.push((format, rb));
                 }
             }
@@ -169,8 +183,16 @@ impl Renderer {
             if last.is_none_or(|l| l.alpha_ref != d.alpha_ref) {
                 gl.uniform_1_f32(self.u_alpha_ref.as_ref(), d.alpha_ref);
             }
-            self.last = Some(Draw { mvp: d.mvp, texture: d.texture, alpha_func: d.alpha_func, alpha_ref: d.alpha_ref });
-            let bytes = std::slice::from_raw_parts(vertices.as_ptr() as *const u8, std::mem::size_of_val(vertices));
+            self.last = Some(Draw {
+                mvp: d.mvp,
+                texture: d.texture,
+                alpha_func: d.alpha_func,
+                alpha_ref: d.alpha_ref,
+            });
+            let bytes = std::slice::from_raw_parts(
+                vertices.as_ptr() as *const u8,
+                std::mem::size_of_val(vertices),
+            );
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
             gl.draw_arrays(glow::TRIANGLES, 0, vertices.len() as i32);
         }
@@ -194,7 +216,16 @@ impl Renderer {
 
     /// glTexImage2D/glTexSubImage2D: `format` is GL_RGBA, GL_RGB, GL_LUMINANCE or GL_ALPHA with
     /// GL_UNSIGNED_BYTE data; `offset` is None for a whole level.
-    pub fn upload(&mut self, name: u32, level: i32, offset: Option<(i32, i32)>, w: i32, h: i32, format: u32, data: Option<&[u8]>) {
+    pub fn upload(
+        &mut self,
+        name: u32,
+        level: i32,
+        offset: Option<(i32, i32)>,
+        w: i32,
+        h: i32,
+        format: u32,
+        data: Option<&[u8]>,
+    ) {
         self.bind(name);
         let gl = &self.gl;
         unsafe {
@@ -202,21 +233,45 @@ impl Renderer {
             let pixels = glow::PixelUnpackData::Slice(data);
             match offset {
                 None => {
-                    gl.tex_image_2d(glow::TEXTURE_2D, level, format as i32, w, h, 0, format, glow::UNSIGNED_BYTE, pixels);
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        level,
+                        format as i32,
+                        w,
+                        h,
+                        0,
+                        format,
+                        glow::UNSIGNED_BYTE,
+                        pixels,
+                    );
                     let t = self.textures.get_mut(&name).unwrap();
                     if level > t.1 {
                         t.1 = level;
                         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, level);
                     }
                 }
-                Some((x, y)) => gl.tex_sub_image_2d(glow::TEXTURE_2D, level, x, y, w, h, format, glow::UNSIGNED_BYTE, pixels),
+                Some((x, y)) => gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    level,
+                    x,
+                    y,
+                    w,
+                    h,
+                    format,
+                    glow::UNSIGNED_BYTE,
+                    pixels,
+                ),
             }
         }
     }
 
     pub fn tex_parameter(&mut self, name: u32, pname: u32, value: i32) {
         const GL_CLAMP: i32 = 0x2900; // not in GLES
-        let value = if value == GL_CLAMP { glow::CLAMP_TO_EDGE as i32 } else { value };
+        let value = if value == GL_CLAMP {
+            glow::CLAMP_TO_EDGE as i32
+        } else {
+            value
+        };
         self.bind(name);
         unsafe { self.gl.tex_parameter_i32(glow::TEXTURE_2D, pname, value) };
     }
@@ -242,7 +297,12 @@ impl Renderer {
         unsafe {
             for &(format, rb) in &self.storage {
                 self.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
-                self.gl.renderbuffer_storage(glow::RENDERBUFFER, format, width as i32, height as i32);
+                self.gl.renderbuffer_storage(
+                    glow::RENDERBUFFER,
+                    format,
+                    width as i32,
+                    height as i32,
+                );
             }
         }
         #[cfg(target_family = "wasm")]
@@ -259,7 +319,15 @@ impl Renderer {
     /// A rectangle of what is drawn so far as RGBA rows, bottom row first.
     pub fn read_rect(&self, x: i32, y: i32, width: i32, height: i32, out: &mut [u8]) {
         unsafe {
-            self.gl.read_pixels(x, y, width, height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(out)));
+            self.gl.read_pixels(
+                x,
+                y,
+                width,
+                height,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(out)),
+            );
         }
     }
 }

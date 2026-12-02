@@ -101,7 +101,9 @@ pub enum GetStockObjectArg {
 pub fn GetStockObject(_ctx: &mut Context, i: GetStockObjectArg) -> HGDIOBJ {
     use GetStockObjectArg::*;
     let object = match i {
-        WHITE_BRUSH | NULL_BRUSH | DC_BRUSH => Object::Brush(Brush(COLORREF::from_rgb(0xff, 0xff, 0xff))),
+        WHITE_BRUSH | NULL_BRUSH | DC_BRUSH => {
+            Object::Brush(Brush(COLORREF::from_rgb(0xff, 0xff, 0xff)))
+        }
         LTGRAY_BRUSH => Object::Brush(Brush(COLORREF::from_rgb(0xc0, 0xc0, 0xc0))),
         GRAY_BRUSH => Object::Brush(Brush(COLORREF::from_rgb(0x80, 0x80, 0x80))),
         DKGRAY_BRUSH => Object::Brush(Brush(COLORREF::from_rgb(0x40, 0x40, 0x40))),

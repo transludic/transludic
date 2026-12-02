@@ -1,7 +1,7 @@
 mod dll;
 mod env;
-mod extra;
 mod event;
+mod extra;
 mod file;
 mod heap;
 mod misc;
@@ -17,8 +17,8 @@ mod wide;
 
 pub use dll::*;
 pub use env::*;
-pub use extra::*;
 pub use event::*;
+pub use extra::*;
 pub use file::*;
 pub use heap::*;
 pub use misc::*;

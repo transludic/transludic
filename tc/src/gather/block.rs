@@ -58,7 +58,9 @@ fn is_code_lea(instr: &iced_x86::Instruction, code: &std::ops::Range<u32>) -> Op
     if instr.mnemonic() != iced_x86::Mnemonic::Lea {
         return None;
     }
-    if instr.memory_base() == iced_x86::Register::None && instr.memory_index() == iced_x86::Register::None {
+    if instr.memory_base() == iced_x86::Register::None
+        && instr.memory_index() == iced_x86::Register::None
+    {
         return None;
     }
     let x = instr.memory_displacement32();
@@ -217,7 +219,10 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 self.code_leas.push(end);
             }
             if instr.mnemonic() == iced_x86::Mnemonic::Jmp
-                && matches!(instr.op0_kind(), iced_x86::OpKind::Register | iced_x86::OpKind::Memory)
+                && matches!(
+                    instr.op0_kind(),
+                    iced_x86::OpKind::Register | iced_x86::OpKind::Memory
+                )
             {
                 self.unrolled.append(&mut self.code_leas);
             }

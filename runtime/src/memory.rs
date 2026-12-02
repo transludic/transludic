@@ -74,7 +74,11 @@ impl<'a> Memory<'a> {
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
         if n < 3 {
             let bt = std::backtrace::Backtrace::force_capture().to_string();
-            let frames: Vec<&str> = bt.lines().filter(|l| l.contains("::f_") || l.contains("winapi::")).take(6).collect();
+            let frames: Vec<&str> = bt
+                .lines()
+                .filter(|l| l.contains("::f_") || l.contains("winapi::"))
+                .take(6)
+                .collect();
             log::error!("null page access at {addr:#x}; in {}", frames.join(" <- "));
         } else if n.is_power_of_two() {
             log::error!("null page accesses: {n}");
@@ -104,7 +108,8 @@ impl<'a> Memory<'a> {
         self.check_access(addr);
         if std::mem::size_of::<T>() > SLACK {
             let addr = addr as usize;
-            val.write_to(&mut self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
+            val.write_to(&mut self.bytes[addr..addr + std::mem::size_of::<T>()])
+                .unwrap();
             return;
         }
         // Safety: as in read.
@@ -158,17 +163,24 @@ impl Memory<'static> {
         #[cfg(target_arch = "wasm32")]
         let base = {
             static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            assert!(size <= WASM_GUEST_SIZE && !TAKEN.swap(true, std::sync::atomic::Ordering::Relaxed));
+            assert!(
+                size <= WASM_GUEST_SIZE && !TAKEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+            );
             (&raw mut WASM_GUEST).cast::<u8>()
         };
         #[cfg(not(target_arch = "wasm32"))]
         let base = {
             // Safety: zeroed u8 is initialized. The zeroed allocation is mapped lazily.
-            let memory: Box<[u8]> = unsafe { Box::<[u8]>::new_zeroed_slice((1usize << 32) + SLACK).assume_init() };
+            let memory: Box<[u8]> =
+                unsafe { Box::<[u8]>::new_zeroed_slice((1usize << 32) + SLACK).assume_init() };
             Box::leak(memory).as_mut_ptr()
         };
         let bytes = unsafe { std::slice::from_raw_parts_mut(base, size) };
-        Memory { bytes, null_page: true, base }
+        Memory {
+            bytes,
+            null_page: true,
+            base,
+        }
     }
 }
 

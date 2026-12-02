@@ -4,8 +4,8 @@ mod block;
 mod coverage;
 mod ip;
 mod jump_table;
-mod unrolled;
 mod report;
+mod unrolled;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -286,10 +286,15 @@ impl<'a> Traverse<'a> {
 
     /// Whether the instruction ending at `addr` in block `baddr` is padding (nop, int3).
     fn follows_padding(&self, baddr: u32, addr: u32) -> bool {
-        let BlockType::Instrs(instrs) = &self.blocks[&baddr].ty else { return false };
+        let BlockType::Instrs(instrs) = &self.blocks[&baddr].ty else {
+            return false;
+        };
         instrs.iter().any(|i| {
             i.next_ip().to_addr() == addr
-                && matches!(i.iced.mnemonic(), iced_x86::Mnemonic::Nop | iced_x86::Mnemonic::Int3)
+                && matches!(
+                    i.iced.mnemonic(),
+                    iced_x86::Mnemonic::Nop | iced_x86::Mnemonic::Int3
+                )
         })
     }
 

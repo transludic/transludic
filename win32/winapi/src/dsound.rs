@@ -47,7 +47,9 @@ const MAX_CHUNKS_PER_PUMP: usize = 12;
 fn target_queue_bytes() -> u32 {
     static BYTES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
-        let ms = host::env_var("THESEUS_AUDIO_MS").and_then(|v| v.parse().ok()).unwrap_or(100u32);
+        let ms = host::env_var("THESEUS_AUDIO_MS")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100u32);
         ms.clamp(10, 1000) * HOST_RATE / 1000 * HOST_FRAME_BYTES
     })
 }
@@ -157,7 +159,11 @@ impl Buffer {
         if self.playing {
             let step = self.format.rate as f64 / HOST_RATE as f64;
             play -= (host_queued_frames as f64 * step).min(self.mixed);
-            play = if self.looping { play.rem_euclid(frames) } else { play.max(0.0) };
+            play = if self.looping {
+                play.rem_euclid(frames)
+            } else {
+                play.max(0.0)
+            };
         }
         let play = (play.floor() as u32).min(frames as u32 - 1);
         (play * frame_bytes, read as u32 * frame_bytes)
@@ -413,19 +419,22 @@ pub fn DirectSoundEnumerateA(_ctx: &mut Context, _lpCallback: u32, _lpContext: u
 pub mod IDirectSound {
     use super::*;
 
-    com_methods!("IDirectSound", [
-        "QueryInterface",
-        "AddRef",
-        "Release",
-        "CreateSoundBuffer",
-        "GetCaps",
-        "DuplicateSoundBuffer",
-        "SetCooperativeLevel",
-        "Compact",
-        "GetSpeakerConfig",
-        "SetSpeakerConfig",
-        "Initialize",
-    ]);
+    com_methods!(
+        "IDirectSound",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "CreateSoundBuffer",
+            "GetCaps",
+            "DuplicateSoundBuffer",
+            "SetCooperativeLevel",
+            "Compact",
+            "GetSpeakerConfig",
+            "SetSpeakerConfig",
+            "Initialize",
+        ]
+    );
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, _riid: u32, ppv: u32) -> u32 {
@@ -601,36 +610,44 @@ pub mod IDirectSound {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(ctx, "dsound", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
+        com::new_object(
+            ctx,
+            "dsound",
+            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            EXPORTS,
+        )
     }
 }
 
 pub mod IDirectSoundBuffer {
     use super::*;
 
-    com_methods!("IDirectSoundBuffer", [
-        "QueryInterface",
-        "AddRef",
-        "Release",
-        "GetCaps",
-        "GetCurrentPosition",
-        "GetFormat",
-        "GetVolume",
-        "GetPan",
-        "GetFrequency",
-        "GetStatus",
-        "Initialize",
-        "Lock",
-        "Play",
-        "SetCurrentPosition",
-        "SetFormat",
-        "SetVolume",
-        "SetPan",
-        "SetFrequency",
-        "Stop",
-        "Unlock",
-        "Restore",
-    ]);
+    com_methods!(
+        "IDirectSoundBuffer",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "GetCaps",
+            "GetCurrentPosition",
+            "GetFormat",
+            "GetVolume",
+            "GetPan",
+            "GetFrequency",
+            "GetStatus",
+            "Initialize",
+            "Lock",
+            "Play",
+            "SetCurrentPosition",
+            "SetFormat",
+            "SetVolume",
+            "SetPan",
+            "SetFrequency",
+            "Stop",
+            "Unlock",
+            "Restore",
+        ]
+    );
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, _riid: u32, ppv: u32) -> u32 {
@@ -1009,7 +1026,12 @@ pub mod IDirectSoundBuffer {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(ctx, "dsound", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
+        com::new_object(
+            ctx,
+            "dsound",
+            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            EXPORTS,
+        )
     }
 }
 

@@ -46,11 +46,20 @@ pub fn dispatch() -> String {
 
 /// The jump targets in block code, in order, with repeats.
 fn targets(code: &str) -> Vec<u32> {
-    code.split(MARK).skip(1).map(|s| u32::from_str_radix(&s[..s.find(MARK_END).unwrap()], 16).unwrap()).collect()
+    code.split(MARK)
+        .skip(1)
+        .map(|s| u32::from_str_radix(&s[..s.find(MARK_END).unwrap()], 16).unwrap())
+        .collect()
 }
 
 /// Expand the placeholders of `code`, with `jump` giving each jump's code.
-fn expand(code: &str, else_: &str, else_end: &str, dispatch: &str, mut jump: impl FnMut(u32, &mut String)) -> String {
+fn expand(
+    code: &str,
+    else_: &str,
+    else_end: &str,
+    dispatch: &str,
+    mut jump: impl FnMut(u32, &mut String),
+) -> String {
     let mut out = String::with_capacity(code.len());
     let mut rest = code;
     while let Some(k) = rest.find([MARK, ELSE, ELSE_END, DISPATCH]) {
@@ -104,9 +113,11 @@ impl Graph {
                 return Err("jump to a block outside the function");
             }
             let mut seen = Vec::new();
-            s.retain(|t| !seen.contains(t) && {
-                seen.push(*t);
-                true
+            s.retain(|t| {
+                !seen.contains(t) && {
+                    seen.push(*t);
+                    true
+                }
             });
             succs.insert(b, s);
         }
@@ -171,7 +182,15 @@ impl Graph {
 
         // Back edges must go to a dominator (reducible); forward in-edges count every jump in
         // the code, so a block jumped to twice by one predecessor isn't emitted twice.
-        let mut g = Graph { order, rpo, succs, preds, idom, header: Vec::new(), forward_in: Vec::new() };
+        let mut g = Graph {
+            order,
+            rpo,
+            succs,
+            preds,
+            idom,
+            header: Vec::new(),
+            forward_in: Vec::new(),
+        };
         let n = g.order.len();
         let (mut header, mut forward_in) = (vec![false; n], vec![0usize; n]);
         for (k, b) in g.order.iter().enumerate() {
@@ -251,16 +270,34 @@ pub struct Layout {
 /// outside loops, and at the headers of outermost loops, through a `match entry` in an entry
 /// node; everything else is in `inner`. These entry edges keep the graph reducible, since
 /// they only enter loops at their headers. None: only `entry` (every block is `inner`).
-pub fn structure(entry: u32, code: &BTreeMap<u32, String>, dispatch: &str, enter: Option<&str>) -> Result<Layout, Why> {
+pub fn structure(
+    entry: u32,
+    code: &BTreeMap<u32, String>,
+    dispatch: &str,
+    enter: Option<&str>,
+) -> Result<Layout, Why> {
     let g = Graph::new(entry, code)?;
     let Some(unknown) = enter else {
-        return Ok(Layout { body: emit(&g, code, dispatch), inner: code.keys().copied().collect() });
+        return Ok(Layout {
+            body: emit(&g, code, dispatch),
+            inner: code.keys().copied().collect(),
+        });
     };
     let inner_k = g.inner();
     // Blocks the entry doesn't reach (e.g. after an `int` whose codegen doesn't continue) can
     // still be dispatched to: the dispatcher form has them too.
-    let inner: Vec<u32> = code.keys().copied().filter(|b| g.rpo.get(b).is_none_or(|&k| inner_k[k])).collect();
-    let mut entries: Vec<u32> = g.order.iter().enumerate().filter(|&(k, _)| !inner_k[k] && k != 0).map(|(_, &b)| b).collect();
+    let inner: Vec<u32> = code
+        .keys()
+        .copied()
+        .filter(|b| g.rpo.get(b).is_none_or(|&k| inner_k[k]))
+        .collect();
+    let mut entries: Vec<u32> = g
+        .order
+        .iter()
+        .enumerate()
+        .filter(|&(k, _)| !inner_k[k] && k != 0)
+        .map(|(_, &b)| b)
+        .collect();
     entries.sort();
     let mut node = String::new();
     if !entries.is_empty() {
@@ -274,7 +311,10 @@ pub fn structure(entry: u32, code: &BTreeMap<u32, String>, dispatch: &str, enter
     let mut code = code.clone();
     code.insert(ENTRY_NODE, node);
     let g = Graph::new(ENTRY_NODE, &code)?;
-    Ok(Layout { body: emit(&g, &code, dispatch), inner })
+    Ok(Layout {
+        body: emit(&g, &code, dispatch),
+        inner,
+    })
 }
 
 fn emit(g: &Graph, code: &BTreeMap<u32, String>, dispatch: &str) -> String {
@@ -295,21 +335,31 @@ fn emit(g: &Graph, code: &BTreeMap<u32, String>, dispatch: &str) -> String {
             if self.g.header[k] {
                 out.push_str(&format!("'l_{b:x}: loop {{\n"));
             }
-            let merges: Vec<usize> = self.children[k].iter().copied().filter(|&c| self.merge[c]).collect();
+            let merges: Vec<usize> = self.children[k]
+                .iter()
+                .copied()
+                .filter(|&c| self.merge[c])
+                .collect();
             for &m in merges.iter().rev() {
                 out.push_str(&format!("'b_{:x}: {{\n", self.g.order[m]));
             }
-            out.push_str(&expand(&self.code[&b], "\n", "", self.dispatch, |t, out| {
-                let j = self.g.rpo[&t];
-                if j <= k {
-                    out.push_str(&format!("continue 'l_{t:x};"));
-                } else if self.merge[j] {
-                    out.push_str(&format!("break 'b_{t:x};"));
-                } else {
-                    out.push('\n');
-                    self.tree(j, out);
-                }
-            }));
+            out.push_str(&expand(
+                &self.code[&b],
+                "\n",
+                "",
+                self.dispatch,
+                |t, out| {
+                    let j = self.g.rpo[&t];
+                    if j <= k {
+                        out.push_str(&format!("continue 'l_{t:x};"));
+                    } else if self.merge[j] {
+                        out.push_str(&format!("break 'b_{t:x};"));
+                    } else {
+                        out.push('\n');
+                        self.tree(j, out);
+                    }
+                },
+            ));
             for &m in &merges {
                 out.push_str("\n}\n");
                 self.tree(m, out);
@@ -319,11 +369,21 @@ fn emit(g: &Graph, code: &BTreeMap<u32, String>, dispatch: &str) -> String {
             }
         }
     }
-    let e = Emit { g, code, merge: g.forward_in.iter().map(|&n| n >= 2).collect(), children, dispatch };
+    let e = Emit {
+        g,
+        code,
+        merge: g.forward_in.iter().map(|&n| n >= 2).collect(),
+        children,
+        dispatch,
+    };
     let mut out = String::new();
     e.tree(0, &mut out);
     // rustfmt rejects trailing whitespace on lines it can't fit (deeply nested ones).
-    out.lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n") + "\n"
+    out.lines()
+        .map(|l| l.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
 }
 
 #[cfg(test)]
@@ -350,7 +410,10 @@ mod tests {
             s,
             "'l_1: loop { 'b_4: { a; if c1 { b; break 'b_4; } x; break 'b_4; } d; if c2 { continue 'l_1; } return 0; unreachable!() }"
         );
-        assert_eq!(switch(&c[&4], |t| format!("pc = {t:#x};")), "d; if c2 { pc = 0x1; } else { pc = 0x5; }");
+        assert_eq!(
+            switch(&c[&4], |t| format!("pc = {t:#x};")),
+            "d; if c2 { pc = 0x1; } else { pc = 0x5; }"
+        );
     }
 
     #[test]
@@ -381,7 +444,11 @@ mod tests {
     #[test]
     fn irreducible() {
         // Two entries into the cycle 2 <-> 3.
-        let c = code(&[(1, &cond("c", &mark(2), &mark(3))), (2, &mark(3)), (3, &mark(2))]);
+        let c = code(&[
+            (1, &cond("c", &mark(2), &mark(3))),
+            (2, &mark(3)),
+            (3, &mark(2)),
+        ]);
         assert_eq!(structure(1, &c, "D", None).err(), Some("irreducible"));
     }
 

@@ -105,7 +105,10 @@ impl AudioStream {
         let mut idle = self.idle.lock().unwrap();
         if ring.running.load(Ordering::Acquire) != 0 {
             idle.1 = true;
-            return ring.write.load(Ordering::Relaxed).wrapping_sub(ring.read.load(Ordering::Acquire));
+            return ring
+                .write
+                .load(Ordering::Relaxed)
+                .wrapping_sub(ring.read.load(Ordering::Acquire));
         }
         if idle.1 {
             // Stopped: what was waiting in the ring won't play.
@@ -118,7 +121,11 @@ impl AudioStream {
     pub fn put_data(&self, data: &[u8]) {
         let ring = self.ring;
         if ring.running.load(Ordering::Acquire) == 0 {
-            self.idle.lock().unwrap().0.put(host::host().time(), data.len());
+            self.idle
+                .lock()
+                .unwrap()
+                .0
+                .put(host::host().time(), data.len());
             return;
         }
         let write = ring.write.load(Ordering::Relaxed);
@@ -133,7 +140,8 @@ impl AudioStream {
             std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(at), first);
             std::ptr::copy_nonoverlapping(data.as_ptr().add(first), base, len - first);
         }
-        ring.write.store(write.wrapping_add(len as u32), Ordering::Release);
+        ring.write
+            .store(write.wrapping_add(len as u32), Ordering::Release);
     }
 
     pub fn resume(&self) {}
@@ -168,7 +176,11 @@ impl Host {
         // Zeroed in place: the ring is too big for a worker's stack.
         let ring: &'static Ring = Box::leak(unsafe { Box::<Ring>::new_zeroed().assume_init() });
         self.chan.lock().unwrap().audio_open(ring, spec);
-        AudioStream { ring, idle: Mutex::new((host::Drain::new(spec), false)), spec }
+        AudioStream {
+            ring,
+            idle: Mutex::new((host::Drain::new(spec), false)),
+            spec,
+        }
     }
 
     /// Monotonic time in nanoseconds (for rdtsc); performance.now() has microsecond-ish
@@ -195,7 +207,12 @@ impl Host {
         grace_ms: u32,
     ) {
         let origin = PERF.with(|p| p.time_origin());
-        self.chan.lock().unwrap().ticker(request.as_ptr() as u32, due.as_ptr() as u32, grace_ms, origin);
+        self.chan.lock().unwrap().ticker(
+            request.as_ptr() as u32,
+            due.as_ptr() as u32,
+            grace_ms,
+            origin,
+        );
     }
 
     /// Hand a written file to the page, which keeps it across reloads.
@@ -248,7 +265,10 @@ struct Frame {
     busy: AtomicU32,
     pixels: Mutex<Vec<u8>>,
 }
-static FRAME: Frame = Frame { busy: AtomicU32::new(0), pixels: Mutex::new(Vec::new()) };
+static FRAME: Frame = Frame {
+    busy: AtomicU32::new(0),
+    pixels: Mutex::new(Vec::new()),
+};
 
 impl Host {
     /// A WebGL2 context on an OffscreenCanvas in this worker. The worker never returns to its
@@ -257,7 +277,12 @@ impl Host {
         let err = |e: JsValue| format!("{e:?}");
         let canvas = web_sys::OffscreenCanvas::new(width, height).map_err(err)?;
         let opts = js_sys::Object::new();
-        for (k, v) in [("alpha", false), ("antialias", false), ("depth", true), ("stencil", true)] {
+        for (k, v) in [
+            ("alpha", false),
+            ("antialias", false),
+            ("depth", true),
+            ("stencil", true),
+        ] {
             js_sys::Reflect::set(&opts, &k.into(), &v.into()).map_err(err)?;
         }
         let ctx = canvas
@@ -293,12 +318,21 @@ impl Host {
         let mut pixels = FRAME.pixels.lock().unwrap();
         let row = 4 * width as usize;
         pixels.resize(row * height as usize, 0);
-        for (dst, src) in pixels.chunks_exact_mut(row).zip(rgba.chunks_exact(row).rev()) {
+        for (dst, src) in pixels
+            .chunks_exact_mut(row)
+            .zip(rgba.chunks_exact(row).rev())
+        {
             dst.copy_from_slice(src);
         }
         FRAME.busy.store(1, Ordering::Release);
         let args = js_sys::Array::new();
-        for v in [pixels.as_ptr() as u32, pixels.len() as u32, width, height, &FRAME.busy as *const _ as u32] {
+        for v in [
+            pixels.as_ptr() as u32,
+            pixels.len() as u32,
+            width,
+            height,
+            &FRAME.busy as *const _ as u32,
+        ] {
             args.push(&JsValue::from(v));
         }
         send_to_host("present_frame", args, 0);
@@ -511,7 +545,11 @@ impl WebHostSendChannel {
                 }
             }
             7 => host::Message::MouseMotion(buf[1], buf[2]),
-            8 => host::Message::MouseTo { x: buf[1], y: buf[2], home: buf[3] & 1 != 0 },
+            8 => host::Message::MouseTo {
+                x: buf[1],
+                y: buf[2],
+                home: buf[3] & 1 != 0,
+            },
             9 => host::Message::MouseWheel(buf[1]),
             msg => todo!("host message {msg}"),
         })

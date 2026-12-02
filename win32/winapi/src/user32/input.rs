@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use runtime::Context;
 
-use crate::user32::{state, WM};
+use crate::user32::{WM, state};
 
 /// "Key is down" bit, both in GetKeyState's result and in a DirectInput device
 /// state array.
@@ -106,7 +106,11 @@ impl Mouse {
     pub fn held(&self) -> host::MouseButton {
         let mut buttons = host::MouseButton::empty();
         // Indexed as DIMOUSESTATE::rgbButtons: left, right, middle.
-        for (held, b) in self.buttons.iter().zip([host::MouseButton::Left, host::MouseButton::Right, host::MouseButton::Middle]) {
+        for (held, b) in self.buttons.iter().zip([
+            host::MouseButton::Left,
+            host::MouseButton::Right,
+            host::MouseButton::Middle,
+        ]) {
             if *held != 0 {
                 buttons |= b;
             }
@@ -273,7 +277,11 @@ impl Input {
             if down && !repeat && is_toggle_key(vkey) {
                 *state ^= KEY_TOGGLED;
             }
-            if down { *state |= KEY_DOWN } else { *state &= !KEY_DOWN }
+            if down {
+                *state |= KEY_DOWN
+            } else {
+                *state &= !KEY_DOWN
+            }
         };
         // The side of shift/ctrl/alt, from the scan code and extended bit in lParam.
         let (scancode, extended) = ((l_param >> 16) as u8, l_param & (1 << 24) != 0);
@@ -386,11 +394,7 @@ impl Input {
             host::MouseButton::Middle,
         ];
         for (index, button) in buttons.into_iter().enumerate() {
-            let down = if held.contains(button) {
-                KEY_DOWN
-            } else {
-                0
-            };
+            let down = if held.contains(button) { KEY_DOWN } else { 0 };
             if self.mouse.buttons[index] == down {
                 continue;
             }
@@ -503,11 +507,36 @@ pub fn char_for_key(vkey: u8) -> Option<u8> {
 /// Set-1 scan codes of a US keyboard, by virtual key: (vkey, scancode). Extended keys (arrows,
 /// insert/delete...) share their keypad scan codes.
 const SCANCODES: &[(u8, u8)] = &[
-    (0x1b, 0x01), (0x08, 0x0e), (0x09, 0x0f), (0x0d, 0x1c), (0x11, 0x1d), (0x10, 0x2a),
-    (0x12, 0x38), (0x20, 0x39), (0x14, 0x3a), (0xc0, 0x29), (0xdc, 0x2b), (0xa0, 0x2a),
-    (0xa1, 0x36), (0xa2, 0x1d), (0xa3, 0x1d), (0xa4, 0x38), (0xa5, 0x38), (0x90, 0x45),
-    (0x91, 0x46), (0x24, 0x47), (0x26, 0x48), (0x21, 0x49), (0x25, 0x4b), (0x27, 0x4d),
-    (0x23, 0x4f), (0x28, 0x50), (0x22, 0x51), (0x2d, 0x52), (0x2e, 0x53), (0x7a, 0x57),
+    (0x1b, 0x01),
+    (0x08, 0x0e),
+    (0x09, 0x0f),
+    (0x0d, 0x1c),
+    (0x11, 0x1d),
+    (0x10, 0x2a),
+    (0x12, 0x38),
+    (0x20, 0x39),
+    (0x14, 0x3a),
+    (0xc0, 0x29),
+    (0xdc, 0x2b),
+    (0xa0, 0x2a),
+    (0xa1, 0x36),
+    (0xa2, 0x1d),
+    (0xa3, 0x1d),
+    (0xa4, 0x38),
+    (0xa5, 0x38),
+    (0x90, 0x45),
+    (0x91, 0x46),
+    (0x24, 0x47),
+    (0x26, 0x48),
+    (0x21, 0x49),
+    (0x25, 0x4b),
+    (0x27, 0x4d),
+    (0x23, 0x4f),
+    (0x28, 0x50),
+    (0x22, 0x51),
+    (0x2d, 0x52),
+    (0x2e, 0x53),
+    (0x7a, 0x57),
     (0x7b, 0x58),
 ];
 
@@ -526,7 +555,10 @@ fn vkey_scancode(vkey: u8) -> u8 {
     }
     match vkey {
         0x70..=0x79 => 0x3b + (vkey - 0x70), // F1-F10
-        _ => SCANCODES.iter().find(|&&(v, _)| v == vkey).map_or(0, |&(_, s)| s),
+        _ => SCANCODES
+            .iter()
+            .find(|&&(v, _)| v == vkey)
+            .map_or(0, |&(_, s)| s),
     }
 }
 
@@ -534,7 +566,9 @@ fn vkey_scancode(vkey: u8) -> u8 {
 pub fn MapVirtualKeyA(_ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
     match uMapType {
         0 => vkey_scancode(uCode as u8) as u32, // MAPVK_VK_TO_VSC
-        1 => (1..=0xfe).find(|&v| vkey_scancode(v) == uCode as u8 && uCode != 0).map_or(0, |v| message_vkey(v) as u32),
+        1 => (1..=0xfe)
+            .find(|&v| vkey_scancode(v) == uCode as u8 && uCode != 0)
+            .map_or(0, |v| message_vkey(v) as u32),
         2 => vkey_to_char(uCode as u8, false, false).map_or(0, |c| c.to_ascii_uppercase() as u32),
         _ => 0,
     }
@@ -543,9 +577,19 @@ pub fn MapVirtualKeyA(_ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
 /// The character a key makes given a keyboard state (256 bytes, high bit = down, low bit of
 /// caps lock = toggled): 1 and the character, or 0 for keys that make none.
 #[win32_derive::dllexport]
-pub fn ToAscii(ctx: &mut Context, uVirtKey: u32, _uScanCode: u32, lpKeyState: u32, lpChar: u32, _uFlags: u32) -> i32 {
+pub fn ToAscii(
+    ctx: &mut Context,
+    uVirtKey: u32,
+    _uScanCode: u32,
+    lpKeyState: u32,
+    lpChar: u32,
+    _uFlags: u32,
+) -> i32 {
     let (shift, caps) = if lpKeyState != 0 {
-        (ctx.memory.read::<u8>(lpKeyState + 0x10) & 0x80 != 0, ctx.memory.read::<u8>(lpKeyState + 0x14) & 1 != 0)
+        (
+            ctx.memory.read::<u8>(lpKeyState + 0x10) & 0x80 != 0,
+            ctx.memory.read::<u8>(lpKeyState + 0x14) & 1 != 0,
+        )
     } else {
         (false, false)
     };

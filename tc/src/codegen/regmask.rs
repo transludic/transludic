@@ -40,7 +40,10 @@ fn bit(r: R) -> u8 {
 }
 
 fn is_write(a: OpAccess) -> bool {
-    matches!(a, OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite)
+    matches!(
+        a,
+        OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+    )
 }
 
 /// (registers used, registers written) by one instruction, implicit operands included.
@@ -80,8 +83,19 @@ fn inline_builtin(blocks: &HashMap<u32, Block>, i: &Instr) -> bool {
 
 /// Registers a system call may change.
 pub fn builtin_writes(name: &str) -> u8 {
-    const WHOLE_CONTEXT: [&str; 6] = ["RaiseException", "RtlUnwind", "Unwind", "longjmp", "Context", "seh_"];
-    if WHOLE_CONTEXT.iter().any(|w| name.contains(w)) { ALL } else { BUILTIN }
+    const WHOLE_CONTEXT: [&str; 6] = [
+        "RaiseException",
+        "RtlUnwind",
+        "Unwind",
+        "longjmp",
+        "Context",
+        "seh_",
+    ];
+    if WHOLE_CONTEXT.iter().any(|w| name.contains(w)) {
+        ALL
+    } else {
+        BUILTIN
+    }
 }
 
 /// Registers the function's own instructions use: the ones it keeps in locals.
@@ -122,10 +136,15 @@ pub fn dirty_at(f: &Func, blocks: &HashMap<u32, Block>, part: &Partition) -> Has
         fn transfer(&mut self, cfg: &Cfg, b: u32, s: &mut u8) -> Result<(), Infallible> {
             for i in cfg.code(b) {
                 let fc = i.iced.flow_control();
-                if matches!(fc, FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return) {
+                if matches!(
+                    fc,
+                    FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
+                ) {
                     self.at.insert(i.iced.ip32(), *s);
                 }
-                if matches!(fc, FlowControl::Call | FlowControl::IndirectCall) && !inline_builtin(cfg.blocks, i) {
+                if matches!(fc, FlowControl::Call | FlowControl::IndirectCall)
+                    && !inline_builtin(cfg.blocks, i)
+                {
                     // Synced: dirty registers stored, the callee's changes reloaded.
                     *s = 0;
                 } else {

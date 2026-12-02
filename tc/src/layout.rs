@@ -54,7 +54,11 @@ pub struct Layout {
 }
 
 pub fn stem(name: &str) -> String {
-    let name = name.rsplit(['\\', '/']).next().unwrap_or(name).to_ascii_lowercase();
+    let name = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
     match name.rsplit_once('.') {
         Some((s, _)) => s.to_string(),
         None => name,
@@ -78,7 +82,9 @@ fn map_image(buf: &[u8], pe: &exe::PE) -> Vec<u8> {
 impl Layout {
     pub fn load(path: &str) -> anyhow::Result<Layout> {
         let text = std::fs::read_to_string(path)?;
-        let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
+        let dir = std::path::Path::new(path)
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
         let mut modules = Vec::new();
         let mut dynamic = Vec::new();
         let mut next_dll = DLL_BASE;
@@ -93,9 +99,9 @@ impl Layout {
                 dynamic.push(stem(dll.trim()));
                 continue;
             }
-            let (file, win_path) = line
-                .split_once(char::is_whitespace)
-                .ok_or_else(|| anyhow::anyhow!("{path}: expected '<file> <windows path>': {line}"))?;
+            let (file, win_path) = line.split_once(char::is_whitespace).ok_or_else(|| {
+                anyhow::anyhow!("{path}: expected '<file> <windows path>': {line}")
+            })?;
             let file = dir.join(file).to_string_lossy().to_string();
             let buf = std::fs::read(&file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
             let exe::Parse::PE(pe) = exe::parse(&buf)? else {
@@ -161,7 +167,10 @@ impl Layout {
             anyhow::bail!("{path}: no modules");
         }
 
-        let mut layout = Layout { modules, builtins: HashMap::new() };
+        let mut layout = Layout {
+            modules,
+            builtins: HashMap::new(),
+        };
         let mut names = BTreeSet::new();
         for m in &layout.modules {
             for (dll, func) in &m.imports {
@@ -194,7 +203,10 @@ impl Layout {
     /// Where an import from a module of the program resolves to.
     pub fn resolve(&self, dll: &str, func: &str) -> Option<u32> {
         let m = self.module(dll)?;
-        match func.strip_prefix("ordinal").and_then(|n| n.parse::<u32>().ok()) {
+        match func
+            .strip_prefix("ordinal")
+            .and_then(|n| n.parse::<u32>().ok())
+        {
             Some(n) => m.ordinals.get(&n).copied(),
             None => m.exports.get(func).copied(),
         }
@@ -209,7 +221,9 @@ impl Layout {
         let mut v: Vec<(&(String, String), &u32)> = self.builtins.iter().collect();
         v.sort_by_key(|(_, a)| **a);
         let ident = |s: &str| -> String {
-            s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+            s.chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect()
         };
         let mut stubs = String::new();
         let mut table = String::new();
@@ -217,7 +231,9 @@ impl Layout {
         for ((dll, func), addr) in &v {
             let key = format!("{dll}::{func}");
             if available.contains(&key) {
-                table.push_str(&format!("({addr:#x}, winapi::{dll}::{func}_stdcall as ContFn),\n"));
+                table.push_str(&format!(
+                    "({addr:#x}, winapi::{dll}::{func}_stdcall as ContFn),\n"
+                ));
             } else {
                 missing += 1;
                 let name = format!("{}__{}", ident(dll), ident(func));

@@ -79,8 +79,14 @@ static DUE: AtomicU32 = AtomicU32::new(0);
 
 fn publish(timers: &[Timer]) {
     let now = host::host().time();
-    let first = timers.iter().map(|t| t.next).min_by_key(|&next| next.wrapping_sub(now) as i32);
-    DUE.store(first.map_or(0, |next| next.wrapping_add(1).max(1)), Ordering::Relaxed);
+    let first = timers
+        .iter()
+        .map(|t| t.next)
+        .min_by_key(|&next| next.wrapping_sub(now) as i32);
+    DUE.store(
+        first.map_or(0, |next| next.wrapping_add(1).max(1)),
+        Ordering::Relaxed,
+    );
 }
 
 /// The thread that set the first timer, which runs their callbacks on interrupts.
@@ -108,7 +114,9 @@ fn start_interrupts(ctx: &Context) {
 /// The interrupt handler: due timer callbacks, unless this thread is inside a critical section,
 /// which a timer thread would wait for.
 fn on_interrupt(ctx: &mut Context) {
-    if ctx.thread_id == TIMER_THREAD.load(Ordering::Relaxed) && !crate::kernel32::in_critical_section() {
+    if ctx.thread_id == TIMER_THREAD.load(Ordering::Relaxed)
+        && !crate::kernel32::in_critical_section()
+    {
         run_timers(ctx);
     }
 }
@@ -119,7 +127,11 @@ pub fn timeKillEvent(_ctx: &mut Context, uTimerID: u32) -> u32 {
     let count = state.timers.len();
     state.timers.retain(|t| t.id != uTimerID);
     publish(&state.timers);
-    if state.timers.len() < count { TIMERR_NOERROR } else { MMSYSERR_INVALPARAM }
+    if state.timers.len() < count {
+        TIMERR_NOERROR
+    } else {
+        MMSYSERR_INVALPARAM
+    }
 }
 
 thread_local! {
@@ -154,7 +166,11 @@ pub fn next_timer_in(now: u32) -> Option<i32> {
     if in_timer() {
         return None;
     }
-    state().timers.iter().map(|t| (t.next.wrapping_sub(now) as i32).max(0)).min()
+    state()
+        .timers
+        .iter()
+        .map(|t| (t.next.wrapping_sub(now) as i32).max(0))
+        .min()
 }
 
 /// Run the callbacks that service DirectSound buffers, due or not: the mixer calls this before

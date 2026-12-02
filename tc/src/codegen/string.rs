@@ -7,9 +7,14 @@ impl<'a> CodeGen<'a> {
             Movsb | Movsw | Movsd => {
                 let name = instr_name(instr);
                 // Note: repe/repne behaves the same as rep for these instructions,
-                if (instr.has_rep_prefix() || instr.has_repne_prefix()) && self.module.bitness() == 32 {
+                if (instr.has_rep_prefix() || instr.has_repne_prefix())
+                    && self.module.bitness() == 32
+                {
                     let size = instr.memory_size().size();
-                    self.line(format!("ctx.rep_movs32({size}, {});", get_reg(instr.memory_segment())));
+                    self.line(format!(
+                        "ctx.rep_movs32({size}, {});",
+                        get_reg(instr.memory_segment())
+                    ));
                 } else if instr.has_rep_prefix() || instr.has_repne_prefix() {
                     let bitness = self.module.bitness();
                     self.line(format!("let seg = {};", get_reg(instr.memory_segment())));
@@ -27,7 +32,9 @@ impl<'a> CodeGen<'a> {
             Stosb | Stosw | Stosd => {
                 let name = instr_name(instr);
                 // Note: repe/repne behaves the same as rep for these instructions,
-                if (instr.has_rep_prefix() || instr.has_repne_prefix()) && self.module.bitness() == 32 {
+                if (instr.has_rep_prefix() || instr.has_repne_prefix())
+                    && self.module.bitness() == 32
+                {
                     self.line(format!("ctx.rep_stos32({});", instr.memory_size().size()));
                 } else if instr.has_rep_prefix() || instr.has_repne_prefix() {
                     let bitness = self.module.bitness();

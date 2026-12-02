@@ -118,7 +118,11 @@ impl FPU {
             Subnormal => Status::C3 | Status::C2,
             Normal => Status::C2,
         };
-        let sign = if v.is_sign_negative() { Status::C1 } else { Status::empty() };
+        let sign = if v.is_sign_negative() {
+            Status::C1
+        } else {
+            Status::empty()
+        };
         (class | sign).bits()
     }
 
@@ -175,19 +179,31 @@ impl FPU {
     #[inline]
     pub fn to_i32(&self, val: f64) -> i32 {
         let r = self.round(val);
-        if r >= -2147483648.0 && r < 2147483648.0 { r as i32 } else { i32::MIN }
+        if r >= -2147483648.0 && r < 2147483648.0 {
+            r as i32
+        } else {
+            i32::MIN
+        }
     }
 
     #[inline]
     pub fn to_i16(&self, val: f64) -> i16 {
         let r = self.round(val);
-        if r >= -32768.0 && r < 32768.0 { r as i16 } else { i16::MIN }
+        if r >= -32768.0 && r < 32768.0 {
+            r as i16
+        } else {
+            i16::MIN
+        }
     }
 
     #[inline]
     pub fn to_i64(&self, val: f64) -> i64 {
         let r = self.round(val);
-        if r >= -9.223372036854776e18 && r < 9.223372036854776e18 { r as i64 } else { i64::MIN }
+        if r >= -9.223372036854776e18 && r < 9.223372036854776e18 {
+            r as i64
+        } else {
+            i64::MIN
+        }
     }
 }
 
@@ -234,7 +250,10 @@ mod tests {
     #[test]
     fn remainder_codes() {
         // 7 / 2: quotient 3 (C3 and C1), remainder 1; fprem1 rounds to 4 (C0): -1.
-        assert_eq!(FPU::remainder(7.0, 2.0, false), (1.0, (Status::C3 | Status::C1).bits()));
+        assert_eq!(
+            FPU::remainder(7.0, 2.0, false),
+            (1.0, (Status::C3 | Status::C1).bits())
+        );
         assert_eq!(FPU::remainder(7.0, 2.0, true), (-1.0, Status::C0.bits()));
         // Quotient 2 (Q1): C3.
         assert_eq!(FPU::remainder(-5.5, 2.0, false), (-1.5, Status::C3.bits()));
@@ -274,7 +293,11 @@ pub fn f80_to_f64(b: [u8; 10]) -> f64 {
     let sign = if se & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = (se & 0x7fff) as i32;
     if exp == 0x7fff {
-        return if mant << 1 == 0 { sign * f64::INFINITY } else { f64::NAN };
+        return if mant << 1 == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        };
     }
     if mant == 0 {
         return sign * 0.0;
@@ -313,7 +336,17 @@ mod f80_tests {
 
     #[test]
     fn round_trip() {
-        for v in [0.0, -0.0, 1.0, -2.5, 1e300, -1e-300, 5e-324, 3.141592653589793, f64::INFINITY] {
+        for v in [
+            0.0,
+            -0.0,
+            1.0,
+            -2.5,
+            1e300,
+            -1e-300,
+            5e-324,
+            3.141592653589793,
+            f64::INFINITY,
+        ] {
             assert_eq!(f80_to_f64(f64_to_f80(v)).to_bits(), v.to_bits(), "{v}");
         }
         assert!(f80_to_f64(f64_to_f80(f64::NAN)).is_nan());

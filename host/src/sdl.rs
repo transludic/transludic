@@ -259,8 +259,15 @@ impl MainThread {
             ));
             // THESEUS_VSYNC=0: present without waiting for (or simulating, with the dummy
             // video driver) the display's refresh, e.g. to measure frame rates above 60.
-            let vsync = if std::env::var("THESEUS_VSYNC").as_deref() == Ok("0") { c"0" } else { c"1" };
-            check(sdl::hints::SDL_SetHint(sdl::hints::SDL_HINT_RENDER_VSYNC, vsync.as_ptr()));
+            let vsync = if std::env::var("THESEUS_VSYNC").as_deref() == Ok("0") {
+                c"0"
+            } else {
+                c"1"
+            };
+            check(sdl::hints::SDL_SetHint(
+                sdl::hints::SDL_HINT_RENDER_VSYNC,
+                vsync.as_ptr(),
+            ));
             check(sdl::init::SDL_Init(if headless {
                 sdl::init::SDL_INIT_EVENTS
             } else {
@@ -431,7 +438,10 @@ impl Host {
 /// An audio output stream. Null when the host has no usable audio device, in which case
 /// writes are discarded at the rate they would play (see `host::Drain`): a machine without
 /// sound shouldn't stop a program from running.
-pub struct AudioStream(*mut sdl::audio::SDL_AudioStream, std::sync::Mutex<host::Drain>);
+pub struct AudioStream(
+    *mut sdl::audio::SDL_AudioStream,
+    std::sync::Mutex<host::Drain>,
+);
 unsafe impl Send for AudioStream {}
 
 impl AudioStream {
@@ -534,7 +544,10 @@ impl Host {
                 request.store(0, Relaxed);
             }
         };
-        if let Err(err) = std::thread::Builder::new().name("ticker".into()).spawn(ticker) {
+        if let Err(err) = std::thread::Builder::new()
+            .name("ticker".into())
+            .spawn(ticker)
+        {
             log::warn!("no ticker thread: {err}");
         }
     }

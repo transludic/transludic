@@ -61,7 +61,10 @@ pub fn cdrom() -> Option<&'static CdRom> {
             let mut parts = spec.splitn(3, ',');
             let letter = parts.next()?.bytes().next()?.to_ascii_uppercase();
             let label = parts.next()?.to_string();
-            let dir = parts.next()?.trim_matches(|c| c == '\\' || c == '/').to_string();
+            let dir = parts
+                .next()?
+                .trim_matches(|c| c == '\\' || c == '/')
+                .to_string();
             Some(CdRom { letter, label, dir })
         })
         .as_ref()
@@ -180,8 +183,10 @@ pub(super) fn create_file(
             opts.truncate(true);
         }
     }
-    let opens_or_creates =
-        matches!(dwCreationDisposition, CreationDisposition::OPEN_ALWAYS | CreationDisposition::CREATE_ALWAYS);
+    let opens_or_creates = matches!(
+        dwCreationDisposition,
+        CreationDisposition::OPEN_ALWAYS | CreationDisposition::CREATE_ALWAYS
+    );
     let existed = opens_or_creates && host::fs::exists(&path);
     match opts.open(&path) {
         Ok(file) => {

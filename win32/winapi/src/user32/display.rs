@@ -15,7 +15,8 @@ fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units:
         _ => return false,
     };
     let fields = devmode + name_units; // dmSpecVersion
-    ctx.memory.write::<u32>(fields + 8, 0x0004_0000 | 0x0008_0000 | 0x0010_0000); // BITSPERPEL|PELSWIDTH|PELSHEIGHT
+    ctx.memory
+        .write::<u32>(fields + 8, 0x0004_0000 | 0x0008_0000 | 0x0010_0000); // BITSPERPEL|PELSWIDTH|PELSHEIGHT
     let tail = fields + 38 + name_units; // after dmFormName: dmLogPixels
     ctx.memory.write::<u32>(tail + 2, 32); // dmBitsPerPel
     ctx.memory.write::<u32>(tail + 6, w);

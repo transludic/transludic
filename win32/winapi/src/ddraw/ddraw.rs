@@ -293,7 +293,9 @@ impl Surface {
         };
         let (width, height) = (self.width, self.height);
         let mut window = window.borrow_mut();
-        let screen = self.screen.get_or_insert_with(|| window.host.create_surface(width, height));
+        let screen = self
+            .screen
+            .get_or_insert_with(|| window.host.create_surface(width, height));
         screen.set_pixels(&pixels, width * 4);
         window.host.render(screen);
         user32::dump_frame(&pixels, width, height);

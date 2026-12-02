@@ -210,7 +210,10 @@ impl MessageQueue {
 
     fn pop(&mut self) -> Option<MSG> {
         if let Some(msg) = self.messages.pop_front() {
-            state().input.borrow_mut().retrieved(msg.message, msg.wParam, msg.lParam);
+            state()
+                .input
+                .borrow_mut()
+                .retrieved(msg.message, msg.wParam, msg.lParam);
             Some(msg)
         } else if self.quit.is_some() {
             self.quit.take()
@@ -270,7 +273,11 @@ impl MessageQueue {
         let msg = {
             let cursor = |m: host::MouseMessage| {
                 let mouse = &state().input.borrow().mouse;
-                host::MouseMessage { x: mouse.x as u32, y: mouse.y as u32, ..m }
+                host::MouseMessage {
+                    x: mouse.x as u32,
+                    y: mouse.y as u32,
+                    ..m
+                }
             };
             use host::Message::*;
             match msg {
@@ -335,7 +342,9 @@ impl MessageQueue {
     ///
     /// Any other program gets an ordinary move to (x, y).
     fn cursor_to(&mut self, x: i32, y: i32, home: bool) {
-        let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else { return };
+        let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else {
+            return;
+        };
         let (w, h) = super::host_window_size().unwrap_or((640, 480));
         let (x, y) = (x.clamp(0, w as i32 - 1), y.clamp(0, h as i32 - 1));
         let mut input = state().input.borrow_mut();
@@ -346,7 +355,10 @@ impl MessageQueue {
             return self.enqueue_message(host::Message::MouseMove(mouse));
         }
         static STEP: LazyLock<i32> = LazyLock::new(|| {
-            host::env_var("THESEUS_CURSOR_STEP").and_then(|s| s.parse().ok()).filter(|&s| s > 0).unwrap_or(1)
+            host::env_var("THESEUS_CURSOR_STEP")
+                .and_then(|s| s.parse().ok())
+                .filter(|&s| s > 0)
+                .unwrap_or(1)
         });
         let (x0, y0) = (input.mouse.x, input.mouse.y);
         let mut path = Vec::new();
@@ -368,7 +380,11 @@ impl MessageQueue {
             path.push((sx + dx * i / n, sy + dy * i / n));
         }
         if *LOG_MESSAGES {
-            log::info!("MouseTo {x},{y} home={home}: {} moves from {:?}", path.len(), (fx, fy));
+            log::info!(
+                "MouseTo {x},{y} home={home}: {} moves from {:?}",
+                path.len(),
+                (fx, fy)
+            );
         }
         input.mouse.own_cursor = Some((x, y));
         let wParam = mouse_msg(WM::MOUSEMOVE, hwnd, &input.mouse.at(0, 0)).wParam;
@@ -387,9 +403,15 @@ impl MessageQueue {
 
     /// The wheel turned (host::Message::MouseWheel): WM_MOUSEWHEEL, at the cursor.
     fn wheel(&mut self, delta: i32) {
-        let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else { return };
+        let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else {
+            return;
+        };
         let input = state().input.borrow();
-        let mut msg = mouse_msg(WM::MOUSEWHEEL, hwnd, &input.mouse.at(input.mouse.x, input.mouse.y));
+        let mut msg = mouse_msg(
+            WM::MOUSEWHEEL,
+            hwnd,
+            &input.mouse.at(input.mouse.x, input.mouse.y),
+        );
         msg.wParam |= (delta as i16 as u16 as u32) << 16;
         drop(input);
         self.messages.push_back(msg);
@@ -402,7 +424,9 @@ impl MessageQueue {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
             MouseMove(mouse) => mouse_msg(WM::MOUSEMOVE, hwnd, &mouse),
-            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) => unreachable!("converted in enqueue_message"),
+            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) => {
+                unreachable!("converted in enqueue_message")
+            }
             KeyDown(key) => key_msg(hwnd, &key, true),
             KeyUp(key) => key_msg(hwnd, &key, false),
             #[cfg(not(target_family = "wasm"))]
@@ -489,11 +513,17 @@ pub fn PeekMessageA(
     let unfiltered = wMsgFilterMin == 0 && wMsgFilterMax == 0;
     let in_range = |m: u32| unfiltered || (wMsgFilterMin..=wMsgFilterMax).contains(&m);
     let for_hwnd = |h: HWND| hWnd.is_null() || h == hWnd || (hWnd.is_invalid() && h.is_null());
-    let found = queue.messages.iter().position(|m| in_range(m.message) && for_hwnd(m.hwnd));
+    let found = queue
+        .messages
+        .iter()
+        .position(|m| in_range(m.message) && for_hwnd(m.hwnd));
     let msg = match found {
         Some(i) if remove => {
             let msg = queue.messages.remove(i).unwrap();
-            state().input.borrow_mut().retrieved(msg.message, msg.wParam, msg.lParam);
+            state()
+                .input
+                .borrow_mut()
+                .retrieved(msg.message, msg.wParam, msg.lParam);
             msg
         }
         Some(i) => queue.messages[i],
@@ -586,20 +616,39 @@ fn read_thread_message(thread_id: u32) -> MSG {
 }
 
 #[win32_derive::dllexport]
-pub fn PostThreadMessageA(_ctx: &mut Context, idThread: u32, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> bool {
+pub fn PostThreadMessageA(
+    _ctx: &mut Context,
+    idThread: u32,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> bool {
     if idThread == MAIN_THREAD_ID {
         post_message(HWND::null(), Msg, wParam, lParam);
         return true;
     }
     log::debug!("PostThreadMessage({idThread}, {Msg:#x}, {wParam:#x}, {lParam:#x})");
-    let msg = MSG { hwnd: HWND::null(), message: Msg, wParam, lParam, time: 0, pt: POINT::default() };
+    let msg = MSG {
+        hwnd: HWND::null(),
+        message: Msg,
+        wParam,
+        lParam,
+        time: 0,
+        pt: POINT::default(),
+    };
     THREAD_MESSAGES.lock().unwrap().push((idThread, msg));
     THREAD_MESSAGE_POSTED.notify_all();
     true
 }
 
 #[win32_derive::dllexport]
-pub fn PostThreadMessageW(ctx: &mut Context, idThread: u32, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> bool {
+pub fn PostThreadMessageW(
+    ctx: &mut Context,
+    idThread: u32,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> bool {
     PostThreadMessageA(ctx, idThread, Msg, wParam, lParam)
 }
 
@@ -651,11 +700,23 @@ pub fn PostMessageA(
 }
 
 #[win32_derive::dllexport]
-pub fn SendMessageW(ctx: &mut Context, hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> u32 {
+pub fn SendMessageW(
+    ctx: &mut Context,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> u32 {
     super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
 }
 
 #[win32_derive::dllexport]
-pub fn SendMessageA(ctx: &mut Context, hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> u32 {
+pub fn SendMessageA(
+    ctx: &mut Context,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> u32 {
     super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
 }

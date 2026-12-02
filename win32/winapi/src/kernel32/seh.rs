@@ -88,7 +88,11 @@ fn describe(ctx: &Context, record: u32) -> String {
         let object = ctx.memory.read::<u32>(record + 24);
         let throw_info = ctx.memory.read::<u32>(record + 28);
         // ThrowInfo: attributes, pmfnUnwind, pForwardCompat, pCatchableTypeArray.
-        let types = if throw_info != 0 { ctx.memory.read::<u32>(throw_info + 12) } else { 0 };
+        let types = if throw_info != 0 {
+            ctx.memory.read::<u32>(throw_info + 12)
+        } else {
+            0
+        };
         if types != 0 && ctx.memory.read::<u32>(types) > 0 {
             let ct = ctx.memory.read::<u32>(types + 4);
             let td = ctx.memory.read::<u32>(ct + 4);
@@ -145,16 +149,19 @@ fn raise(ctx: &mut Context, code: u32, flags: u32, args: &[u32], ret: u32, esp_a
     let below = ctx.cpu.regs.esp.min(esp_after);
     let base = (below - 0x40 - RECORD_SIZE - CONTEXT_SIZE - STATE_SIZE) & !0xf;
     ctx.memory.write::<u32>(base, code);
-    ctx.memory.write::<u32>(base + 4, flags & EXCEPTION_NONCONTINUABLE);
+    ctx.memory
+        .write::<u32>(base + 4, flags & EXCEPTION_NONCONTINUABLE);
     ctx.memory.write::<u32>(base + 8, 0);
     ctx.memory.write::<u32>(base + 12, ret);
     let n = args.len().min(15);
     ctx.memory.write::<u32>(base + 16, n as u32);
     for i in 0..15 {
-        ctx.memory.write::<u32>(base + 20 + 4 * i as u32, args.get(i).copied().unwrap_or(0));
+        ctx.memory
+            .write::<u32>(base + 20 + 4 * i as u32, args.get(i).copied().unwrap_or(0));
     }
     write_context(ctx, base + RECORD_SIZE, ret, esp_after);
-    ctx.memory.write::<u32>(base + RECORD_SIZE + CONTEXT_SIZE + 4, 0);
+    ctx.memory
+        .write::<u32>(base + RECORD_SIZE + CONTEXT_SIZE + 4, 0);
     log::info!("RaiseException: {}", describe(ctx, base));
     let head = chain_head(ctx);
     call_handler(ctx, base, head)
@@ -170,7 +177,13 @@ pub fn RaiseException_stdcall(ctx: &mut Context) -> Cont {
     let nargs = ctx.memory.read::<u32>(esp + 12).min(15);
     let pargs = ctx.memory.read::<u32>(esp + 16);
     let args: Vec<u32> = (0..nargs)
-        .map(|i| if pargs != 0 { ctx.memory.read::<u32>(pargs + 4 * i) } else { 0 })
+        .map(|i| {
+            if pargs != 0 {
+                ctx.memory.read::<u32>(pargs + 4 * i)
+            } else {
+                0
+            }
+        })
         .collect();
     let handler = raise(ctx, code, flags, &args, ret, esp + 4 + 16);
     ctx.redirect = handler;
@@ -213,7 +226,10 @@ pub fn seh_after_handler(ctx: &mut Context) -> Cont {
             let eip = m.read::<u32>(c + CTX_EIP);
             ctx.indirect32(eip)
         }
-        d => panic!("exception handler disposition {d} for {}", describe(ctx, base)),
+        d => panic!(
+            "exception handler disposition {d} for {}",
+            describe(ctx, base)
+        ),
     }
 }
 

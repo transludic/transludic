@@ -59,7 +59,8 @@ pub fn SwapBuffers(ctx: &mut Context, hdc: u32) -> bool {
 pub fn GetDeviceGammaRamp(ctx: &mut Context, hdc: u32, ramp: u32) -> bool {
     for c in 0..3u32 {
         for i in 0..256u32 {
-            ctx.memory.write::<u16>(ramp + 2 * (c * 256 + i), (i * 257) as u16);
+            ctx.memory
+                .write::<u16>(ramp + 2 * (c * 256 + i), (i * 257) as u16);
         }
     }
     true

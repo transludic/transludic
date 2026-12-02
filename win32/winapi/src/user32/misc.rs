@@ -191,7 +191,10 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> V
                 _ => break,
             }
         }
-        let digit = |c: Option<&u16>| c.filter(|&&c| (b'0' as u16..=b'9' as u16).contains(&c)).map(|&c| (c - b'0' as u16) as usize);
+        let digit = |c: Option<&u16>| {
+            c.filter(|&&c| (b'0' as u16..=b'9' as u16).contains(&c))
+                .map(|&c| (c - b'0' as u16) as usize)
+        };
         let mut width = 0usize;
         while let Some(d) = digit(bytes.get(i)) {
             // Clamped because the width sizes an allocation here, and a format string can
@@ -226,8 +229,24 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> V
         let units = |s: String| -> Vec<u16> { s.encode_utf16().collect() };
         // String arguments: hs is always narrow, ls always wide, plain s/S per the version.
         let wide_str = |spec: u8| match spec {
-            b's' => if short { false } else if long { true } else { wide },
-            _ => if short { false } else if long { true } else { !wide },
+            b's' => {
+                if short {
+                    false
+                } else if long {
+                    true
+                } else {
+                    wide
+                }
+            }
+            _ => {
+                if short {
+                    false
+                } else if long {
+                    true
+                } else {
+                    !wide
+                }
+            }
         };
         let mut formatted: Vec<u16> = match spec {
             b'%' => vec![b'%' as u16],
@@ -243,7 +262,11 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> V
                 } else if wide_str(spec) {
                     ctx.memory.read_wstr(addr).into_vec()
                 } else {
-                    ctx.memory.read_cstr(addr).iter().map(|&b| b as u16).collect()
+                    ctx.memory
+                        .read_cstr(addr)
+                        .iter()
+                        .map(|&b| b as u16)
+                        .collect()
                 }
             }
             _ => {
@@ -285,7 +308,10 @@ pub fn wsprintfW(ctx: &mut Context) -> i32 {
     // [esp] = return addr, [esp+4] = dst, [esp+8] = fmt, [esp+12...] = args.
     let esp = ctx.cpu.regs.esp;
     let dst = ctx.memory.read::<u32>(esp + 4);
-    let fmt = ctx.memory.read_wstr(ctx.memory.read::<u32>(esp + 8)).into_vec();
+    let fmt = ctx
+        .memory
+        .read_wstr(ctx.memory.read::<u32>(esp + 8))
+        .into_vec();
     let out = wsprintf_core(ctx, &fmt, esp + 12, true);
     for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
         ctx.memory.write::<u16>(dst + 2 * i as u32, *u);

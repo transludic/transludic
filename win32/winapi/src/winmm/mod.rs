@@ -6,8 +6,8 @@ mod wave;
 pub use wave::*;
 mod misc;
 pub use misc::*;
-mod mmio;
 mod joy;
+mod mmio;
 pub use joy::*;
 pub use mmio::*;
 

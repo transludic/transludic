@@ -21,11 +21,11 @@ pub fn set_last_error(code: u32) {
 pub fn io_error_code(err: &std::io::Error) -> u32 {
     use std::io::ErrorKind::*;
     match err.kind() {
-        NotFound => 2,          // ERROR_FILE_NOT_FOUND
-        PermissionDenied => 5,  // ERROR_ACCESS_DENIED
-        AlreadyExists => 183,   // ERROR_ALREADY_EXISTS
+        NotFound => 2,            // ERROR_FILE_NOT_FOUND
+        PermissionDenied => 5,    // ERROR_ACCESS_DENIED
+        AlreadyExists => 183,     // ERROR_ALREADY_EXISTS
         DirectoryNotEmpty => 145, // ERROR_DIR_NOT_EMPTY
-        _ => 31,                // ERROR_GEN_FAILURE
+        _ => 31,                  // ERROR_GEN_FAILURE
     }
 }
 
@@ -193,7 +193,10 @@ pub fn VirtualFree(
 
 #[win32_derive::dllexport]
 pub fn OutputDebugStringA(ctx: &mut Context, lpOutputString: Ptr<u8>) {
-    log::debug!("OutputDebugString: {}", ctx.memory.read_str(lpOutputString.addr).trim_end());
+    log::debug!(
+        "OutputDebugString: {}",
+        ctx.memory.read_str(lpOutputString.addr).trim_end()
+    );
 }
 
 #[win32_derive::dllexport]

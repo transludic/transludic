@@ -134,7 +134,10 @@ impl Context {
         // TODO: this would be faster as a perfect hash if we really cared.
         let cont = if let Ok(index) = self.blocks.binary_search_by_key(&addr, |(addr, _)| *addr) {
             Cont(self.blocks[index].1, 0)
-        } else if self.funcs.binary_search_by_key(&addr, |(addr, _)| *addr).is_ok()
+        } else if self
+            .funcs
+            .binary_search_by_key(&addr, |(addr, _)| *addr)
+            .is_ok()
             || self.copied_code(addr).is_some()
         {
             Cont(Context::enter_func, addr)
@@ -160,7 +163,10 @@ impl Context {
                 return Some(f);
             }
         }
-        let index = self.funcs.binary_search_by_key(&addr, |(addr, _)| *addr).ok()?;
+        let index = self
+            .funcs
+            .binary_search_by_key(&addr, |(addr, _)| *addr)
+            .ok()?;
         let f = self.funcs[index].1;
         self.func_cache[slot] = (addr, Some(Target::Func(f)));
         Some(f)

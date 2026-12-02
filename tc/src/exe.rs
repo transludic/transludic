@@ -109,7 +109,9 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     let reloc_dir = f.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::BASERELOC);
     if image_base != preferred_base && reloc_dir.is_none() {
         assert!(
-            !f.header.Characteristics.contains(exe::pe::IMAGE_FILE::RELOCS_STRIPPED),
+            !f.header
+                .Characteristics
+                .contains(exe::pe::IMAGE_FILE::RELOCS_STRIPPED),
             "rebasing a module without relocations"
         );
     }
@@ -179,7 +181,10 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
                         // table's address: Watcom puts jump tables just before their function,
                         // and decoding one as code swallows the function's first instructions.
                         if code.contains(&at) {
-                            let (modrm, sib) = (mem.read::<u8>(at.wrapping_sub(2)), mem.read::<u8>(at.wrapping_sub(1)));
+                            let (modrm, sib) = (
+                                mem.read::<u8>(at.wrapping_sub(2)),
+                                mem.read::<u8>(at.wrapping_sub(1)),
+                            );
                             if !(modrm & 0xc7 == 0x04 && sib & 7 == 5) {
                                 reloc_pointers.push(v);
                             }

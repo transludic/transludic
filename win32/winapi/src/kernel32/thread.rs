@@ -71,13 +71,13 @@ impl kernel32::State {
             memory: ctx.memory.unsafe_clone(),
             blocks: ctx.blocks,
             funcs: ctx.funcs,
-        cache: Default::default(),
-        func_cache: Context::new_func_cache(),
+            cache: Default::default(),
+            func_cache: Context::new_func_cache(),
             recent: [Context::return_from_x86; 4],
-        cont_pc: 0,
-        redirect: 0,
-        unwinding: false,
-        depth: 0,
+            cont_pc: 0,
+            redirect: 0,
+            unwinding: false,
+            depth: 0,
         };
         self.next_thread_id += 1;
         self.init_thread(&mut new_ctx, teb(ctx).Peb);

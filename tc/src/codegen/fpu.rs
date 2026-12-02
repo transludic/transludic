@@ -18,7 +18,10 @@ fn reg_to_index(register: iced_x86::Register) -> usize {
 impl<'a> CodeGen<'a> {
     fn fpu_get_mem(&self, instr: &iced_x86::Instruction) -> String {
         if instr.memory_size() == iced_x86::MemorySize::Float80 {
-            return format!("f80_to_f64(ctx.memory.read::<[u8; 10]>({}))", self.gen_addr(instr));
+            return format!(
+                "f80_to_f64(ctx.memory.read::<[u8; 10]>({}))",
+                self.gen_addr(instr)
+            );
         }
         let size = mem_size(instr);
         if size != 64 {
@@ -133,7 +136,10 @@ impl<'a> CodeGen<'a> {
             Fst | Fstp => {
                 self.line(self.fpu_set_op(instr, 0, self.fpu_get_reg(0)));
                 if instr.mnemonic() == Fstp {
-                    { let pop = self.fpu_pop(); self.line(pop); }
+                    {
+                        let pop = self.fpu_pop();
+                        self.line(pop);
+                    }
                 }
             }
 
@@ -145,7 +151,10 @@ impl<'a> CodeGen<'a> {
                     format!("ctx.cpu.fpu.to_i{size}({}) as u{size}", self.fpu_get_reg(0)),
                 ));
                 if instr.mnemonic() == Fistp {
-                    { let pop = self.fpu_pop(); self.line(pop); }
+                    {
+                        let pop = self.fpu_pop();
+                        self.line(pop);
+                    }
                 }
             }
 
@@ -186,7 +195,10 @@ impl<'a> CodeGen<'a> {
                     instr.mnemonic(),
                     Faddp | Fsubp | Fsubrp | Fmulp | Fdivp | Fdivrp
                 ) {
-                    { let pop = self.fpu_pop(); self.line(pop); }
+                    {
+                        let pop = self.fpu_pop();
+                        self.line(pop);
+                    }
                 }
             }
 
@@ -219,13 +231,19 @@ impl<'a> CodeGen<'a> {
                 self.line(self.fpu_set_reg(0, format!("{}.abs()", self.fpu_get_reg(0))));
             }
             Frndint => {
-                self.line(self.fpu_set_reg(0, format!("ctx.cpu.fpu.round({})", self.fpu_get_reg(0))));
+                self.line(
+                    self.fpu_set_reg(0, format!("ctx.cpu.fpu.round({})", self.fpu_get_reg(0))),
+                );
             }
             Fscale => {
                 // st0 * 2^trunc(st1)
                 self.line(self.fpu_set_reg(
                     0,
-                    format!("{} * 2f64.powf({}.trunc())", self.fpu_get_reg(0), self.fpu_get_reg(1)),
+                    format!(
+                        "{} * 2f64.powf({}.trunc())",
+                        self.fpu_get_reg(0),
+                        self.fpu_get_reg(1)
+                    ),
                 ));
             }
             F2xm1 => {
@@ -235,7 +253,10 @@ impl<'a> CodeGen<'a> {
                 // st1 = st1 * log2(st0), then pop
                 let expr = format!("{} * {}.log2()", self.fpu_get_reg(1), self.fpu_get_reg(0));
                 self.line(self.fpu_set_reg(1, expr));
-                { let pop = self.fpu_pop(); self.line(pop); }
+                {
+                    let pop = self.fpu_pop();
+                    self.line(pop);
+                }
             }
             Fptan => {
                 self.line(self.fpu_set_reg(0, format!("{}.tan()", self.fpu_get_reg(0))));
@@ -288,7 +309,10 @@ impl<'a> CodeGen<'a> {
                     arg0, arg1
                 ));
                 if matches!(instr.mnemonic(), Fcomp | Fucomp) {
-                    { let pop = self.fpu_pop(); self.line(pop); }
+                    {
+                        let pop = self.fpu_pop();
+                        self.line(pop);
+                    }
                 }
             }
 
@@ -306,11 +330,17 @@ impl<'a> CodeGen<'a> {
             }
 
             Ftst => {
-                self.line(format!("ctx.cpu.fpu.cc = FPU::compared({}.partial_cmp(&0.0));", self.fpu_get_reg(0)));
+                self.line(format!(
+                    "ctx.cpu.fpu.cc = FPU::compared({}.partial_cmp(&0.0));",
+                    self.fpu_get_reg(0)
+                ));
             }
 
             Fxam => {
-                self.line(format!("ctx.cpu.fpu.cc = FPU::examine({});", self.fpu_get_reg(0)));
+                self.line(format!(
+                    "ctx.cpu.fpu.cc = FPU::examine({});",
+                    self.fpu_get_reg(0)
+                ));
             }
 
             Fcompp | Fucompp => {
@@ -319,8 +349,14 @@ impl<'a> CodeGen<'a> {
                     self.fpu_get_reg(0),
                     self.fpu_get_reg(1)
                 ));
-                { let pop = self.fpu_pop(); self.line(pop); }
-                { let pop = self.fpu_pop(); self.line(pop); }
+                {
+                    let pop = self.fpu_pop();
+                    self.line(pop);
+                }
+                {
+                    let pop = self.fpu_pop();
+                    self.line(pop);
+                }
             }
 
             Fnstsw => {
@@ -353,7 +389,10 @@ impl<'a> CodeGen<'a> {
 
             Fpatan => {
                 self.line(format!("let t = {};", self.fpu_get_reg(0)));
-                { let pop = self.fpu_pop(); self.line(pop); }
+                {
+                    let pop = self.fpu_pop();
+                    self.line(pop);
+                }
                 self.line(self.fpu_set_reg(0, format!("{}.atan2(t)", self.fpu_get_reg(0))));
             }
             _ => return false,

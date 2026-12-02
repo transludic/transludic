@@ -222,7 +222,10 @@ fn cp1252_to_unicode(b: u8) -> u16 {
 fn unicode_to_cp1252(u: u16) -> Option<u8> {
     match u {
         0..=0x7f | 0xa0..=0xff => Some(u as u8),
-        _ => CP1252_HIGH.iter().position(|&c| c == u && c != 0).map(|i| 0x80 + i as u8),
+        _ => CP1252_HIGH
+            .iter()
+            .position(|&c| c == u && c != 0)
+            .map(|i| 0x80 + i as u8),
     }
 }
 
@@ -259,7 +262,8 @@ pub fn MultiByteToWideChar(
     // A buffer that is too small is filled before the call fails, as on Windows.
     let n = out.len().min(cchWideChar as usize);
     for (i, u) in out[..n].iter().enumerate() {
-        ctx.memory.write::<u16>(lpWideCharStr.addr + 2 * i as u32, *u);
+        ctx.memory
+            .write::<u16>(lpWideCharStr.addr + 2 * i as u32, *u);
     }
     if n < out.len() {
         super::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
@@ -286,9 +290,15 @@ pub fn WideCharToMultiByte(
             v.push(0);
             v
         }
-        n => (0..n as u32).map(|i| ctx.memory.read::<u16>(lpWideCharStr.addr + 2 * i)).collect(),
+        n => (0..n as u32)
+            .map(|i| ctx.memory.read::<u16>(lpWideCharStr.addr + 2 * i))
+            .collect(),
     };
-    let default = if lpDefaultChar.addr != 0 { ctx.memory.read::<u8>(lpDefaultChar.addr) } else { b'?' };
+    let default = if lpDefaultChar.addr != 0 {
+        ctx.memory.read::<u8>(lpDefaultChar.addr)
+    } else {
+        b'?'
+    };
     let mut used_default = false;
     let out: Vec<u8> = if CodePage == CP_UTF8 {
         String::from_utf16_lossy(&src).into_bytes()
@@ -303,7 +313,8 @@ pub fn WideCharToMultiByte(
             .collect()
     };
     if lpUsedDefaultChar.addr != 0 {
-        ctx.memory.write::<u32>(lpUsedDefaultChar.addr, used_default as u32);
+        ctx.memory
+            .write::<u32>(lpUsedDefaultChar.addr, used_default as u32);
     }
     if cbMultiByte == 0 {
         return out.len() as i32;

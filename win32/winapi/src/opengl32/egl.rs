@@ -17,27 +17,48 @@ pub fn create() -> Result<glow::Context, String> {
             }
         }
         let mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
-        if std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none() && std::path::Path::new(mesa).exists() {
+        if std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none()
+            && std::path::Path::new(mesa).exists()
+        {
             std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", mesa);
         }
     }
-    let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }.map_err(|e| format!("libEGL: {e}"))?;
+    let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }
+        .map_err(|e| format!("libEGL: {e}"))?;
     // The library stays loaded for the life of the process.
     let egl: &'static egl::DynamicInstance<egl::EGL1_4> = Box::leak(Box::new(egl));
     let display = unsafe { egl.get_display(egl::DEFAULT_DISPLAY) }.ok_or("no EGL display")?;
-    egl.initialize(display).map_err(|e| format!("eglInitialize: {e}"))?;
-    egl.bind_api(egl::OPENGL_ES_API).map_err(|e| format!("eglBindAPI: {e}"))?;
+    egl.initialize(display)
+        .map_err(|e| format!("eglInitialize: {e}"))?;
+    egl.bind_api(egl::OPENGL_ES_API)
+        .map_err(|e| format!("eglBindAPI: {e}"))?;
     let config = egl
-        .choose_first_config(display, &[egl::RENDERABLE_TYPE, egl::OPENGL_ES3_BIT, egl::SURFACE_TYPE, egl::PBUFFER_BIT, egl::NONE])
+        .choose_first_config(
+            display,
+            &[
+                egl::RENDERABLE_TYPE,
+                egl::OPENGL_ES3_BIT,
+                egl::SURFACE_TYPE,
+                egl::PBUFFER_BIT,
+                egl::NONE,
+            ],
+        )
         .map_err(|e| format!("eglChooseConfig: {e}"))?
         .ok_or("no GLES3 config")?;
     let context = egl
-        .create_context(display, config, None, &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE])
+        .create_context(
+            display,
+            config,
+            None,
+            &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE],
+        )
         .map_err(|e| format!("eglCreateContext: {e}"))?;
-    egl.make_current(display, None, None, Some(context)).map_err(|e| format!("eglMakeCurrent: {e}"))?;
+    egl.make_current(display, None, None, Some(context))
+        .map_err(|e| format!("eglMakeCurrent: {e}"))?;
     let gl = unsafe {
         glow::Context::from_loader_function_cstr(|name| {
-            egl.get_proc_address(name.to_str().unwrap_or("")).map_or(std::ptr::null(), |p| p as *const _)
+            egl.get_proc_address(name.to_str().unwrap_or(""))
+                .map_or(std::ptr::null(), |p| p as *const _)
         })
     };
     Ok(gl)
@@ -46,7 +67,9 @@ pub fn create() -> Result<glow::Context, String> {
 /// The first GPU render node Mesa can drive (not NVIDIA's proprietary driver), as a DRI_PRIME
 /// value: Mesa's surfaceless platform otherwise stops at the first node, whatever it is.
 fn mesa_render_node() -> Option<String> {
-    let mut nodes: Vec<_> = std::fs::read_dir("/sys/class/drm").ok()?.flatten()
+    let mut nodes: Vec<_> = std::fs::read_dir("/sys/class/drm")
+        .ok()?
+        .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
         .map(|e| e.path())
         .collect();
@@ -57,7 +80,9 @@ fn mesa_render_node() -> Option<String> {
             return None;
         }
         let uevent = std::fs::read_to_string(n.join("device/uevent")).ok()?;
-        let slot = uevent.lines().find_map(|l| l.strip_prefix("PCI_SLOT_NAME="))?;
+        let slot = uevent
+            .lines()
+            .find_map(|l| l.strip_prefix("PCI_SLOT_NAME="))?;
         Some(format!("pci-{}", slot.replace([':', '.'], "_")))
     })
 }

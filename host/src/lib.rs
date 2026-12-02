@@ -41,7 +41,11 @@ pub struct Drain {
 impl Drain {
     pub fn new(spec: AudioSpec) -> Self {
         let bytes_per_ms = (spec.sample_rate * spec.channels * 2) as f64 / 1000.0; // 16-bit
-        Drain { bytes_per_ms, queued: 0.0, last_ms: None }
+        Drain {
+            bytes_per_ms,
+            queued: 0.0,
+            last_ms: None,
+        }
     }
 
     /// Bytes still queued at `now_ms`.
@@ -113,7 +117,11 @@ pub enum Message {
     /// For a program that draws its own cursor from relative motion, user32 drives that
     /// cursor there (see MessageQueue::cursor_to); `home` re-finds it first instead of trusting
     /// where the last MouseTo left it.
-    MouseTo { x: i32, y: i32, home: bool },
+    MouseTo {
+        x: i32,
+        y: i32,
+        home: bool,
+    },
     /// The mouse wheel turned by this many WHEEL_DELTA units (120 a notch; positive is away
     /// from the user), with the cursor where user32 tracks it.
     MouseWheel(i32),
@@ -133,13 +141,20 @@ static ENV: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec:
 
 #[cfg(target_family = "wasm")]
 pub fn env_var(key: &str) -> Option<String> {
-    ENV.lock().unwrap().iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone()) // the last set wins
+    ENV.lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone()) // the last set wins
 }
 
 #[cfg(target_family = "wasm")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn set_env(key: &str, value: &str) {
-    ENV.lock().unwrap().push((key.to_string(), value.to_string()));
+    ENV.lock()
+        .unwrap()
+        .push((key.to_string(), value.to_string()));
 }
 
 /// Which winapi calls to trace, in the syntax `trace::init` parses.
@@ -184,7 +199,9 @@ pub fn wall_clock() -> (f64, i32) {
     }
     #[cfg(not(target_family = "wasm"))]
     {
-        let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let d = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
         (d.as_millis() as f64, 0)
     }
 }

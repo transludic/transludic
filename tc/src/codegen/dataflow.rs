@@ -17,8 +17,16 @@ pub struct Cfg<'a> {
 }
 
 impl<'a> Cfg<'a> {
-    pub fn new(f: &'a Func, blocks: &'a HashMap<u32, Block>, jump_targets: &'a HashMap<u32, Vec<u32>>) -> Self {
-        Cfg { f, blocks, jump_targets }
+    pub fn new(
+        f: &'a Func,
+        blocks: &'a HashMap<u32, Block>,
+        jump_targets: &'a HashMap<u32, Vec<u32>>,
+    ) -> Self {
+        Cfg {
+            f,
+            blocks,
+            jump_targets,
+        }
     }
 
     /// A block's instructions (none for a block that isn't code).
@@ -32,12 +40,19 @@ impl<'a> Cfg<'a> {
     /// Successors of a block, including ones outside the function (tail jumps).
     pub fn succs(&self, b: u32) -> Vec<u32> {
         let code = self.code(b);
-        if code.is_empty() { Vec::new() } else { edges(code, self.jump_targets).0 }
+        if code.is_empty() {
+            Vec::new()
+        } else {
+            edges(code, self.jump_targets).0
+        }
     }
 
     /// Every instruction as (block, index, instruction), in address order.
     pub fn instrs(&self) -> impl Iterator<Item = (u32, usize, &'a Instr)> + '_ {
-        self.f.blocks.iter().flat_map(move |&b| self.code(b).iter().enumerate().map(move |(k, i)| (b, k, i)))
+        self.f
+            .blocks
+            .iter()
+            .flat_map(move |&b| self.code(b).iter().enumerate().map(move |(k, i)| (b, k, i)))
     }
 }
 
@@ -56,7 +71,12 @@ pub trait Analysis {
 
 /// Fixpoint from `init` at block `start` (usually the entry): the state at the start of every
 /// block reachable from it.
-pub fn forward<A: Analysis>(cfg: &Cfg, a: &mut A, start: u32, init: A::State) -> Result<HashMap<u32, A::State>, A::Err> {
+pub fn forward<A: Analysis>(
+    cfg: &Cfg,
+    a: &mut A,
+    start: u32,
+    init: A::State,
+) -> Result<HashMap<u32, A::State>, A::Err> {
     let mut at = HashMap::from([(start, init)]);
     let mut work = VecDeque::from([start]);
     while let Some(b) = work.pop_front() {
@@ -140,7 +160,12 @@ fn loops_in(cfg: &Cfg, set: &BTreeSet<u32>, max: usize, out: &mut Vec<Vec<u32>>)
         let entries: Vec<u32> = scc
             .iter()
             .copied()
-            .filter(|&b| b == cfg.f.entry || set.iter().any(|&p| !scc.contains(&p) && cfg.succs(p).contains(&b)))
+            .filter(|&b| {
+                b == cfg.f.entry
+                    || set
+                        .iter()
+                        .any(|&p| !scc.contains(&p) && cfg.succs(p).contains(&b))
+            })
             .collect();
         let n = out.len();
         if entries.len() == 1 {
@@ -172,7 +197,12 @@ fn sccs(cfg: &Cfg, set: &BTreeSet<u32>) -> Vec<BTreeSet<u32>> {
             self.low.insert(v, i);
             self.stack.push(v);
             self.on.insert(v);
-            for w in self.cfg.succs(v).into_iter().filter(|w| self.set.contains(w)) {
+            for w in self
+                .cfg
+                .succs(v)
+                .into_iter()
+                .filter(|w| self.set.contains(w))
+            {
                 if !self.index.contains_key(&w) {
                     self.visit(w);
                     let l = self.low[&v].min(self.low[&w]);
@@ -195,7 +225,15 @@ fn sccs(cfg: &Cfg, set: &BTreeSet<u32>) -> Vec<BTreeSet<u32>> {
             }
         }
     }
-    let mut t = T { cfg, set, index: HashMap::new(), low: HashMap::new(), stack: Vec::new(), on: Default::default(), out: Vec::new() };
+    let mut t = T {
+        cfg,
+        set,
+        index: HashMap::new(),
+        low: HashMap::new(),
+        stack: Vec::new(),
+        on: Default::default(),
+        out: Vec::new(),
+    };
     for &b in set {
         if !t.index.contains_key(&b) {
             t.visit(b);

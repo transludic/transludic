@@ -3,8 +3,8 @@
 #![allow(non_upper_case_globals)]
 
 pub mod advapi32;
-mod com;
 pub mod bitmap_format;
+mod com;
 pub mod comctl32;
 pub mod ddraw;
 pub mod dinput;
@@ -47,7 +47,13 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("opengl32", opengl32::EXPORTS),
     (
         "gdi32",
-        &["ChoosePixelFormat", "DescribePixelFormat", "GetPixelFormat", "SetPixelFormat", "SwapBuffers"],
+        &[
+            "ChoosePixelFormat",
+            "DescribePixelFormat",
+            "GetPixelFormat",
+            "SetPixelFormat",
+            "SwapBuffers",
+        ],
     ),
     // DirectSound's COM methods, for programs that create its objects through
     // CoCreateInstance (layouts opt in with "dynamic dsound"; see dsound::new_object).

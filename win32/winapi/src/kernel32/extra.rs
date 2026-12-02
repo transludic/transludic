@@ -173,39 +173,39 @@ pub fn EnumSystemLocalesA(_ctx: &mut Context, _lpLocaleEnumProc: u32, _dwFlags: 
 
 fn locale_info(lctype: u32) -> Option<&'static str> {
     Some(match lctype & 0x0fff_ffff {
-        0x01 => "0409",          // LOCALE_ILANGUAGE
+        0x01 => "0409",                    // LOCALE_ILANGUAGE
         0x02 => "English (United States)", // LOCALE_SLANGUAGE
-        0x03 => "ENU",           // LOCALE_SABBREVLANGNAME
-        0x05 => "1",             // LOCALE_ICOUNTRY
-        0x06 => "United States", // LOCALE_SCOUNTRY
-        0x07 => "USA",           // LOCALE_SABBREVCTRYNAME
-        0x09 => "0409",          // LOCALE_IDEFAULTLANGUAGE
-        0x0a => "1",             // LOCALE_IDEFAULTCOUNTRY
-        0x0b => "437",           // LOCALE_IDEFAULTCODEPAGE (OEM)
-        0x0c => ",",             // LOCALE_SLIST
-        0x0e => ".",             // LOCALE_SDECIMAL
-        0x0f => ",",             // LOCALE_STHOUSAND
-        0x10 => "3;0",           // LOCALE_SGROUPING
-        0x11 => "2",             // LOCALE_IDIGITS
-        0x14 => "$",             // LOCALE_SCURRENCY
-        0x15 => "USD",           // LOCALE_SINTLSYMBOL
-        0x16 => ".",             // LOCALE_SMONDECIMALSEP
-        0x17 => ",",             // LOCALE_SMONTHOUSANDSEP
-        0x18 => "3;0",           // LOCALE_SMONGROUPING
-        0x19 => "2",             // LOCALE_ICURRDIGITS
-        0x1b => "0",             // LOCALE_ICURRENCY
-        0x1c => "0",             // LOCALE_INEGCURR
-        0x1d => "/",             // LOCALE_SDATE
-        0x1e => ":",             // LOCALE_STIME
-        0x1f => "M/d/yyyy",      // LOCALE_SSHORTDATE
-        0x20 => "dddd, MMMM dd, yyyy", // LOCALE_SLONGDATE
-        0x28 => "AM",            // LOCALE_S1159
-        0x29 => "PM",            // LOCALE_S2359
-        0x50 => "",              // LOCALE_SPOSITIVESIGN
-        0x51 => "-",             // LOCALE_SNEGATIVESIGN
-        0x1001 => "English",     // LOCALE_SENGLANGUAGE
-        0x1002 => "United States", // LOCALE_SENGCOUNTRY
-        0x1004 => "1252",        // LOCALE_IDEFAULTANSICODEPAGE
+        0x03 => "ENU",                     // LOCALE_SABBREVLANGNAME
+        0x05 => "1",                       // LOCALE_ICOUNTRY
+        0x06 => "United States",           // LOCALE_SCOUNTRY
+        0x07 => "USA",                     // LOCALE_SABBREVCTRYNAME
+        0x09 => "0409",                    // LOCALE_IDEFAULTLANGUAGE
+        0x0a => "1",                       // LOCALE_IDEFAULTCOUNTRY
+        0x0b => "437",                     // LOCALE_IDEFAULTCODEPAGE (OEM)
+        0x0c => ",",                       // LOCALE_SLIST
+        0x0e => ".",                       // LOCALE_SDECIMAL
+        0x0f => ",",                       // LOCALE_STHOUSAND
+        0x10 => "3;0",                     // LOCALE_SGROUPING
+        0x11 => "2",                       // LOCALE_IDIGITS
+        0x14 => "$",                       // LOCALE_SCURRENCY
+        0x15 => "USD",                     // LOCALE_SINTLSYMBOL
+        0x16 => ".",                       // LOCALE_SMONDECIMALSEP
+        0x17 => ",",                       // LOCALE_SMONTHOUSANDSEP
+        0x18 => "3;0",                     // LOCALE_SMONGROUPING
+        0x19 => "2",                       // LOCALE_ICURRDIGITS
+        0x1b => "0",                       // LOCALE_ICURRENCY
+        0x1c => "0",                       // LOCALE_INEGCURR
+        0x1d => "/",                       // LOCALE_SDATE
+        0x1e => ":",                       // LOCALE_STIME
+        0x1f => "M/d/yyyy",                // LOCALE_SSHORTDATE
+        0x20 => "dddd, MMMM dd, yyyy",     // LOCALE_SLONGDATE
+        0x28 => "AM",                      // LOCALE_S1159
+        0x29 => "PM",                      // LOCALE_S2359
+        0x50 => "",                        // LOCALE_SPOSITIVESIGN
+        0x51 => "-",                       // LOCALE_SNEGATIVESIGN
+        0x1001 => "English",               // LOCALE_SENGLANGUAGE
+        0x1002 => "United States",         // LOCALE_SENGCOUNTRY
+        0x1004 => "1252",                  // LOCALE_IDEFAULTANSICODEPAGE
         _ => return None,
     })
 }
@@ -222,12 +222,24 @@ fn get_locale_info(ctx: &mut Context, lctype: u32, buf: u32, size: u32, wide: bo
 }
 
 #[win32_derive::dllexport]
-pub fn GetLocaleInfoA(ctx: &mut Context, _Locale: u32, LCType: u32, lpLCData: u32, cchData: u32) -> u32 {
+pub fn GetLocaleInfoA(
+    ctx: &mut Context,
+    _Locale: u32,
+    LCType: u32,
+    lpLCData: u32,
+    cchData: u32,
+) -> u32 {
     get_locale_info(ctx, LCType, lpLCData, cchData, false)
 }
 
 #[win32_derive::dllexport]
-pub fn GetLocaleInfoW(ctx: &mut Context, _Locale: u32, LCType: u32, lpLCData: u32, cchData: u32) -> u32 {
+pub fn GetLocaleInfoW(
+    ctx: &mut Context,
+    _Locale: u32,
+    LCType: u32,
+    lpLCData: u32,
+    cchData: u32,
+) -> u32 {
     get_locale_info(ctx, LCType, lpLCData, cchData, true)
 }
 
@@ -279,7 +291,14 @@ fn full_path(name: &str) -> String {
     out
 }
 
-fn get_full_path_name(ctx: &mut Context, name: &str, size: u32, buf: u32, file_part: u32, wide: bool) -> u32 {
+fn get_full_path_name(
+    ctx: &mut Context,
+    name: &str,
+    size: u32,
+    buf: u32,
+    file_part: u32,
+    wide: bool,
+) -> u32 {
     let full = full_path(name);
     let len = full.encode_utf16().count() as u32;
     if size < len + 1 {
@@ -289,7 +308,9 @@ fn get_full_path_name(ctx: &mut Context, name: &str, size: u32, buf: u32, file_p
     if file_part != 0 {
         let unit = if wide { 2 } else { 1 };
         let ptr = match full.rfind('\\') {
-            Some(i) if i + 1 < full.len() => buf + (full[..i + 1].encode_utf16().count() as u32) * unit,
+            Some(i) if i + 1 < full.len() => {
+                buf + (full[..i + 1].encode_utf16().count() as u32) * unit
+            }
             _ => 0,
         };
         ctx.memory.write::<u32>(file_part, ptr);
@@ -298,13 +319,25 @@ fn get_full_path_name(ctx: &mut Context, name: &str, size: u32, buf: u32, file_p
 }
 
 #[win32_derive::dllexport]
-pub fn GetFullPathNameA(ctx: &mut Context, lpFileName: Ptr<u8>, nBufferLength: u32, lpBuffer: u32, lpFilePart: u32) -> u32 {
+pub fn GetFullPathNameA(
+    ctx: &mut Context,
+    lpFileName: Ptr<u8>,
+    nBufferLength: u32,
+    lpBuffer: u32,
+    lpFilePart: u32,
+) -> u32 {
     let name = ctx.memory.read_str(lpFileName.addr);
     get_full_path_name(ctx, &name, nBufferLength, lpBuffer, lpFilePart, false)
 }
 
 #[win32_derive::dllexport]
-pub fn GetFullPathNameW(ctx: &mut Context, lpFileName: Ptr<u16>, nBufferLength: u32, lpBuffer: u32, lpFilePart: u32) -> u32 {
+pub fn GetFullPathNameW(
+    ctx: &mut Context,
+    lpFileName: Ptr<u16>,
+    nBufferLength: u32,
+    lpBuffer: u32,
+    lpFilePart: u32,
+) -> u32 {
     let name = ctx.memory.read_wstr(lpFileName.addr).to_string_lossy();
     get_full_path_name(ctx, &name, nBufferLength, lpBuffer, lpFilePart, true)
 }
@@ -326,7 +359,8 @@ pub fn GetDriveTypeA(ctx: &mut Context, lpRootPathName: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn GetDriveTypeW(ctx: &mut Context, lpRootPathName: u32) -> u32 {
-    let root = (lpRootPathName != 0).then(|| ctx.memory.read_wstr(lpRootPathName).to_string_lossy());
+    let root =
+        (lpRootPathName != 0).then(|| ctx.memory.read_wstr(lpRootPathName).to_string_lossy());
     drive_type(root)
 }
 
@@ -355,13 +389,19 @@ pub fn GetVolumeInformationA(
         Some(cd) if is_cdrom(root) => (cd.label.as_str(), 0x1996_1108, 110, 0x8_0004, "CDFS"),
         _ => ("", 0x1234_5678, 255, 0x0000_00ff, "NTFS"),
     };
-    for (p, v) in [(lpVolumeSerialNumber, serial), (lpMaximumComponentLength, max_len), (lpFileSystemFlags, flags)] {
+    for (p, v) in [
+        (lpVolumeSerialNumber, serial),
+        (lpMaximumComponentLength, max_len),
+        (lpFileSystemFlags, flags),
+    ] {
         if p != 0 {
             ctx.memory.write::<u32>(p, v);
         }
     }
     let fits = |buf: u32, size: u32, s: &str| buf == 0 || size as usize > s.len();
-    if !fits(lpVolumeNameBuffer, nVolumeNameSize, label) || !fits(lpFileSystemNameBuffer, nFileSystemNameSize, fs) {
+    if !fits(lpVolumeNameBuffer, nVolumeNameSize, label)
+        || !fits(lpFileSystemNameBuffer, nFileSystemNameSize, fs)
+    {
         set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return false;
     }
@@ -389,13 +429,39 @@ fn disk_free(ctx: &mut Context, spc: u32, bps: u32, free: u32, total: u32) -> bo
 }
 
 #[win32_derive::dllexport]
-pub fn GetDiskFreeSpaceA(ctx: &mut Context, _lpRootPathName: u32, lpSectorsPerCluster: u32, lpBytesPerSector: u32, lpNumberOfFreeClusters: u32, lpTotalNumberOfClusters: u32) -> bool {
-    disk_free(ctx, lpSectorsPerCluster, lpBytesPerSector, lpNumberOfFreeClusters, lpTotalNumberOfClusters)
+pub fn GetDiskFreeSpaceA(
+    ctx: &mut Context,
+    _lpRootPathName: u32,
+    lpSectorsPerCluster: u32,
+    lpBytesPerSector: u32,
+    lpNumberOfFreeClusters: u32,
+    lpTotalNumberOfClusters: u32,
+) -> bool {
+    disk_free(
+        ctx,
+        lpSectorsPerCluster,
+        lpBytesPerSector,
+        lpNumberOfFreeClusters,
+        lpTotalNumberOfClusters,
+    )
 }
 
 #[win32_derive::dllexport]
-pub fn GetDiskFreeSpaceW(ctx: &mut Context, _lpRootPathName: u32, lpSectorsPerCluster: u32, lpBytesPerSector: u32, lpNumberOfFreeClusters: u32, lpTotalNumberOfClusters: u32) -> bool {
-    disk_free(ctx, lpSectorsPerCluster, lpBytesPerSector, lpNumberOfFreeClusters, lpTotalNumberOfClusters)
+pub fn GetDiskFreeSpaceW(
+    ctx: &mut Context,
+    _lpRootPathName: u32,
+    lpSectorsPerCluster: u32,
+    lpBytesPerSector: u32,
+    lpNumberOfFreeClusters: u32,
+    lpTotalNumberOfClusters: u32,
+) -> bool {
+    disk_free(
+        ctx,
+        lpSectorsPerCluster,
+        lpBytesPerSector,
+        lpNumberOfFreeClusters,
+        lpTotalNumberOfClusters,
+    )
 }
 
 #[win32_derive::dllexport]
@@ -423,14 +489,14 @@ pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
 #[win32_derive::dllexport]
 pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
     let vals = [
-        32u32,        // dwLength
-        10,           // dwMemoryLoad
-        256 << 20,    // dwTotalPhys
-        192 << 20,    // dwAvailPhys
-        512 << 20,    // dwTotalPageFile
-        384 << 20,    // dwAvailPageFile
-        0x7ffe_0000,  // dwTotalVirtual
-        0x6000_0000,  // dwAvailVirtual
+        32u32,       // dwLength
+        10,          // dwMemoryLoad
+        256 << 20,   // dwTotalPhys
+        192 << 20,   // dwAvailPhys
+        512 << 20,   // dwTotalPageFile
+        384 << 20,   // dwAvailPageFile
+        0x7ffe_0000, // dwTotalVirtual
+        0x6000_0000, // dwAvailVirtual
     ];
     for (i, v) in vals.iter().enumerate() {
         ctx.memory.write::<u32>(lpBuffer + 4 * i as u32, *v);
@@ -464,20 +530,43 @@ pub fn GetComputerNameW(ctx: &mut Context, lpBuffer: u32, nSize: Ptr<u32>) -> bo
 }
 
 #[win32_derive::dllexport]
-pub fn GetProcessWorkingSetSize(ctx: &mut Context, _hProcess: u32, lpMinimum: u32, lpMaximum: u32) -> bool {
+pub fn GetProcessWorkingSetSize(
+    ctx: &mut Context,
+    _hProcess: u32,
+    lpMinimum: u32,
+    lpMaximum: u32,
+) -> bool {
     ctx.memory.write::<u32>(lpMinimum, 200 << 10);
     ctx.memory.write::<u32>(lpMaximum, 1380 << 10);
     true
 }
 
 #[win32_derive::dllexport]
-pub fn FormatMessageA(_ctx: &mut Context, _dwFlags: u32, _lpSource: u32, dwMessageId: u32, _dwLanguageId: u32, _lpBuffer: u32, _nSize: u32, _Arguments: u32) -> u32 {
+pub fn FormatMessageA(
+    _ctx: &mut Context,
+    _dwFlags: u32,
+    _lpSource: u32,
+    dwMessageId: u32,
+    _dwLanguageId: u32,
+    _lpBuffer: u32,
+    _nSize: u32,
+    _Arguments: u32,
+) -> u32 {
     log::warn!("FormatMessageA({dwMessageId}): no message tables");
     0
 }
 
 #[win32_derive::dllexport]
-pub fn FormatMessageW(_ctx: &mut Context, _dwFlags: u32, _lpSource: u32, dwMessageId: u32, _dwLanguageId: u32, _lpBuffer: u32, _nSize: u32, _Arguments: u32) -> u32 {
+pub fn FormatMessageW(
+    _ctx: &mut Context,
+    _dwFlags: u32,
+    _lpSource: u32,
+    dwMessageId: u32,
+    _dwLanguageId: u32,
+    _lpBuffer: u32,
+    _nSize: u32,
+    _Arguments: u32,
+) -> u32 {
     log::warn!("FormatMessageW({dwMessageId}): no message tables");
     0
 }

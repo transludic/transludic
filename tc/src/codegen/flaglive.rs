@@ -14,8 +14,13 @@ use iced_x86::{Mnemonic, RflagsBits};
 use std::collections::HashMap;
 
 /// The flags tracked, as iced RflagsBits, with their LFlags field names.
-pub const FLAGS: [(u32, &str); 5] =
-    [(RflagsBits::CF, "cf"), (RflagsBits::PF, "pf"), (RflagsBits::ZF, "zf"), (RflagsBits::SF, "sf"), (RflagsBits::OF, "of")];
+pub const FLAGS: [(u32, &str); 5] = [
+    (RflagsBits::CF, "cf"),
+    (RflagsBits::PF, "pf"),
+    (RflagsBits::ZF, "zf"),
+    (RflagsBits::SF, "sf"),
+    (RflagsBits::OF, "of"),
+];
 const ALL: u32 = RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
 
 struct FlagLive;
@@ -33,7 +38,11 @@ impl Analysis for FlagLive {
                 *s = 0;
                 continue;
             }
-            let kills = if may_keep_flags(x) { 0 } else { x.rflags_modified() };
+            let kills = if may_keep_flags(x) {
+                0
+            } else {
+                x.rflags_modified()
+            };
             *s = (*s & !kills) | (x.rflags_read() & ALL);
         }
         Ok(())
@@ -62,7 +71,9 @@ fn may_keep_flags(x: &iced_x86::Instruction) -> bool {
 /// An indirect jump with no known targets (pc goes to the dispatcher with the flags in ctx).
 fn ends_unknown(cfg: &Cfg, b: u32) -> bool {
     let code = cfg.code(b);
-    code.last().is_some_and(|l| l.iced.flow_control() == iced_x86::FlowControl::IndirectBranch && cfg.succs(b).is_empty())
+    code.last().is_some_and(|l| {
+        l.iced.flow_control() == iced_x86::FlowControl::IndirectBranch && cfg.succs(b).is_empty()
+    })
 }
 
 /// Flags live at the start of each block (RflagsBits).
@@ -73,5 +84,9 @@ pub fn live_in(cfg: &Cfg) -> HashMap<u32, u32> {
 /// Statements killing the flags dead on entry to `t` (live_in as from `live_in`).
 pub fn kill_dead(live_in: &HashMap<u32, u32>, t: u32) -> String {
     let live = live_in.get(&t).copied().unwrap_or(ALL);
-    FLAGS.iter().filter(|(bit, _)| live & bit == 0).map(|(_, name)| format!("flags.{name} = false; ")).collect()
+    FLAGS
+        .iter()
+        .filter(|(bit, _)| live & bit == 0)
+        .map(|(_, name)| format!("flags.{name} = false; "))
+        .collect()
 }

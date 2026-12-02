@@ -391,7 +391,11 @@ struct State {
     dc: u32,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { next_texture: 1, strings: [0; 4], dc: 0 });
+static STATE: Mutex<State> = Mutex::new(State {
+    next_texture: 1,
+    strings: [0; 4],
+    dc: 0,
+});
 
 const GL_VENDOR: u32 = 0x1f00;
 const GL_MAX_TEXTURE_SIZE: u32 = 0x0d33;
@@ -411,7 +415,9 @@ pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
     };
     let mut s = STATE.lock().unwrap();
     if s.strings[i] == 0 {
-        let addr = crate::kernel32::lock().process_heap.alloc(&mut ctx.memory, text.len() as u32);
+        let addr = crate::kernel32::lock()
+            .process_heap
+            .alloc(&mut ctx.memory, text.len() as u32);
         for (k, &b) in text.iter().enumerate() {
             ctx.memory.write::<u8>(addr + k as u32, b);
         }
@@ -434,7 +440,13 @@ pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
 }
 
 /// Queries the driver makes: matrices read back as identity, anything else as zeros.
-fn get_values(ctx: &mut Context, pname: u32, params: u32, size: u32, write: fn(&mut Context, u32, f64)) {
+fn get_values(
+    ctx: &mut Context,
+    pname: u32,
+    params: u32,
+    size: u32,
+    write: fn(&mut Context, u32, f64),
+) {
     const GL_MODELVIEW_MATRIX: u32 = 0x0ba6;
     const GL_PROJECTION_MATRIX: u32 = 0x0ba7;
     const GL_TEXTURE_MATRIX: u32 = 0x0ba8;
@@ -453,17 +465,23 @@ fn get_values(ctx: &mut Context, pname: u32, params: u32, size: u32, write: fn(&
 
 #[win32_derive::dllexport]
 pub fn glGetFloatv(ctx: &mut Context, pname: u32, params: u32) {
-    get_values(ctx, pname, params, 4, |ctx, a, v| ctx.memory.write::<f32>(a, v as f32));
+    get_values(ctx, pname, params, 4, |ctx, a, v| {
+        ctx.memory.write::<f32>(a, v as f32)
+    });
 }
 
 #[win32_derive::dllexport]
 pub fn glGetDoublev(ctx: &mut Context, pname: u32, params: u32) {
-    get_values(ctx, pname, params, 8, |ctx, a, v| ctx.memory.write::<f64>(a, v));
+    get_values(ctx, pname, params, 8, |ctx, a, v| {
+        ctx.memory.write::<f64>(a, v)
+    });
 }
 
 #[win32_derive::dllexport]
 pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
-    get_values(ctx, pname, params, 1, |ctx, a, v| ctx.memory.write::<u8>(a, v as u8));
+    get_values(ctx, pname, params, 1, |ctx, a, v| {
+        ctx.memory.write::<u8>(a, v as u8)
+    });
 }
 
 #[win32_derive::dllexport]
@@ -550,9 +568,6 @@ pub fn wglGetProcAddress(_ctx: &mut Context, name: u32) -> u32 {
     0
 }
 
-
-
-
 #[win32_derive::dllexport]
 pub fn glVertex4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
 
@@ -581,7 +596,18 @@ pub fn glNormal3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
 pub fn glNormal3fv(_ctx: &mut Context, a0: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glTexImage1D(_ctx: &mut Context, a0: u32, a1: i32, a2: i32, a3: i32, a4: i32, a5: u32, a6: u32, a7: u32) {}
+pub fn glTexImage1D(
+    _ctx: &mut Context,
+    a0: u32,
+    a1: i32,
+    a2: i32,
+    a3: i32,
+    a4: i32,
+    a5: u32,
+    a6: u32,
+    a7: u32,
+) {
+}
 
 #[win32_derive::dllexport]
 pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
@@ -665,7 +691,16 @@ pub fn glPixelStorei(_ctx: &mut Context, a0: u32, a1: i32) {}
 pub fn glPixelStoref(_ctx: &mut Context, a0: u32, a1: f32) {}
 
 #[win32_derive::dllexport]
-pub fn glReadPixels(ctx: &mut Context, x: i32, y: i32, width: i32, height: i32, format: u32, ty: u32, pixels: u32) {
+pub fn glReadPixels(
+    ctx: &mut Context,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
     front::read_pixels(ctx, x, y, width, height, format, ty, pixels);
 }
 
@@ -744,9 +779,6 @@ pub fn glMaterialfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
 #[win32_derive::dllexport]
 pub fn glColorMaterial(_ctx: &mut Context, a0: u32, a1: u32) {}
 
-
-
-
 #[win32_derive::dllexport]
 pub fn glGetTexLevelParameteriv(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {}
 
@@ -793,7 +825,8 @@ pub fn glRasterPos2i(_ctx: &mut Context, a0: i32, a1: i32) {}
 pub fn glRasterPos2f(_ctx: &mut Context, a0: f32, a1: f32) {}
 
 #[win32_derive::dllexport]
-pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32, a5: f32, a6: u32) {}
+pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32, a5: f32, a6: u32) {
+}
 
 #[win32_derive::dllexport]
 pub fn glDrawPixels(_ctx: &mut Context, a0: i32, a1: i32, a2: u32, a3: u32, a4: u32) {}

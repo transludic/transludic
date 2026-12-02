@@ -2,8 +2,8 @@ use runtime::*;
 use zerocopy::FromBytes;
 
 use crate::{
-    com::{self, com_methods},
     Ptr, RECT,
+    com::{self, com_methods},
     ddraw::{GUID, state, types::*},
     gdi32,
     gdi32::HDC,
@@ -21,38 +21,41 @@ pub const IID_IDirectDraw7: GUID = GUID((
 pub mod IDirectDraw7 {
     use super::*;
 
-    com_methods!("IDirectDraw7", [
-        "QueryInterface",
-        "AddRef",
-        "Release",
-        "Compact",
-        "CreateClipper",
-        "CreatePalette",
-        "CreateSurface",
-        "DuplicateSurface",
-        "EnumDisplayModes",
-        "EnumSurfaces",
-        "FlipToGDISurface",
-        "GetCaps",
-        "GetDisplayMode",
-        "GetFourCCCodes",
-        "GetGDISurface",
-        "GetMonitorFrequency",
-        "GetScanLine",
-        "GetVerticalBlankStatus",
-        "Initialize",
-        "RestoreDisplayMode",
-        "SetCooperativeLevel",
-        "SetDisplayMode",
-        "WaitForVerticalBlank",
-        "GetAvailableVidMem",
-        "GetSurfaceFromDC",
-        "RestoreAllSurfaces",
-        "TestCooperativeLevel",
-        "GetDeviceIdentifier",
-        "StartModeTest",
-        "EvaluateMode",
-    ]);
+    com_methods!(
+        "IDirectDraw7",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "Compact",
+            "CreateClipper",
+            "CreatePalette",
+            "CreateSurface",
+            "DuplicateSurface",
+            "EnumDisplayModes",
+            "EnumSurfaces",
+            "FlipToGDISurface",
+            "GetCaps",
+            "GetDisplayMode",
+            "GetFourCCCodes",
+            "GetGDISurface",
+            "GetMonitorFrequency",
+            "GetScanLine",
+            "GetVerticalBlankStatus",
+            "Initialize",
+            "RestoreDisplayMode",
+            "SetCooperativeLevel",
+            "SetDisplayMode",
+            "WaitForVerticalBlank",
+            "GetAvailableVidMem",
+            "GetSurfaceFromDC",
+            "RestoreAllSurfaces",
+            "TestCooperativeLevel",
+            "GetDeviceIdentifier",
+            "StartModeTest",
+            "EvaluateMode",
+        ]
+    );
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> DD {
@@ -284,64 +287,72 @@ pub mod IDirectDraw7 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(ctx, "ddraw", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
+        com::new_object(
+            ctx,
+            "ddraw",
+            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            EXPORTS,
+        )
     }
 }
 
 pub mod IDirectDrawSurface7 {
     use super::*;
 
-    com_methods!("IDirectDrawSurface7", [
-        "QueryInterface",
-        "AddRef",
-        "Release",
-        "AddAttachedSurface",
-        "AddOverlayDirtyRect",
-        "Blt",
-        "BltBatch",
-        "BltFast",
-        "DeleteAttachedSurface",
-        "EnumAttachedSurfaces",
-        "EnumOverlayZOrders",
-        "Flip",
-        "GetAttachedSurface",
-        "GetBltStatus",
-        "GetCaps",
-        "GetClipper",
-        "GetColorKey",
-        "GetDC",
-        "GetFlipStatus",
-        "GetOverlayPosition",
-        "GetPalette",
-        "GetPixelFormat",
-        "GetSurfaceDesc",
-        "Initialize",
-        "IsLost",
-        "Lock",
-        "ReleaseDC",
-        "Restore",
-        "SetClipper",
-        "SetColorKey",
-        "SetOverlayPosition",
-        "SetPalette",
-        "Unlock",
-        "UpdateOverlay",
-        "UpdateOverlayDisplay",
-        "UpdateOverlayZOrder",
-        "GetDDInterface",
-        "PageLock",
-        "PageUnlock",
-        "SetSurfaceDesc",
-        "SetPrivateData",
-        "GetPrivateData",
-        "FreePrivateData",
-        "GetUniquenessValue",
-        "ChangeUniquenessValue",
-        "SetPriority",
-        "GetPriority",
-        "SetLOD",
-        "GetLOD",
-    ]);
+    com_methods!(
+        "IDirectDrawSurface7",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "AddAttachedSurface",
+            "AddOverlayDirtyRect",
+            "Blt",
+            "BltBatch",
+            "BltFast",
+            "DeleteAttachedSurface",
+            "EnumAttachedSurfaces",
+            "EnumOverlayZOrders",
+            "Flip",
+            "GetAttachedSurface",
+            "GetBltStatus",
+            "GetCaps",
+            "GetClipper",
+            "GetColorKey",
+            "GetDC",
+            "GetFlipStatus",
+            "GetOverlayPosition",
+            "GetPalette",
+            "GetPixelFormat",
+            "GetSurfaceDesc",
+            "Initialize",
+            "IsLost",
+            "Lock",
+            "ReleaseDC",
+            "Restore",
+            "SetClipper",
+            "SetColorKey",
+            "SetOverlayPosition",
+            "SetPalette",
+            "Unlock",
+            "UpdateOverlay",
+            "UpdateOverlayDisplay",
+            "UpdateOverlayZOrder",
+            "GetDDInterface",
+            "PageLock",
+            "PageUnlock",
+            "SetSurfaceDesc",
+            "SetPrivateData",
+            "GetPrivateData",
+            "FreePrivateData",
+            "GetUniquenessValue",
+            "ChangeUniquenessValue",
+            "SetPriority",
+            "GetPriority",
+            "SetLOD",
+            "GetLOD",
+        ]
+    );
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> DD {
@@ -741,6 +752,11 @@ pub mod IDirectDrawSurface7 {
 
     pub static mut VTABLE: u32 = 0;
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(ctx, "ddraw", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
+        com::new_object(
+            ctx,
+            "ddraw",
+            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            EXPORTS,
+        )
     }
 }

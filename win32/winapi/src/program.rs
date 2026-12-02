@@ -27,7 +27,11 @@ struct Module {
 static MODULES: Mutex<Vec<Module>> = Mutex::new(Vec::new());
 
 fn normalize(name: &str) -> String {
-    let name = name.rsplit(['\\', '/']).next().unwrap_or(name).to_ascii_lowercase();
+    let name = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
     match name.rsplit_once('.') {
         Some((stem, "dll" | "exe")) => stem.to_string(),
         _ => name,
@@ -38,7 +42,9 @@ fn normalize(name: &str) -> String {
 pub fn find_by_name(name: &str) -> Option<&'static ModuleData> {
     let want = normalize(name);
     let mods = MODULES.lock().unwrap();
-    mods.iter().map(|m| m.data).find(|d| normalize(d.name) == want)
+    mods.iter()
+        .map(|m| m.data)
+        .find(|d| normalize(d.name) == want)
 }
 
 /// The translated module whose image starts at `base` (an HMODULE).
@@ -50,7 +56,8 @@ pub fn find_by_base(base: u32) -> Option<&'static ModuleData> {
 /// Whether this module's DllMain has run (GetModuleHandle only finds loaded modules).
 pub fn is_loaded(data: &'static ModuleData) -> bool {
     let mods = MODULES.lock().unwrap();
-    mods.iter().any(|m| std::ptr::eq(m.data, data) && m.state != InitState::NotLoaded)
+    mods.iter()
+        .any(|m| std::ptr::eq(m.data, data) && m.state != InitState::NotLoaded)
 }
 
 /// LoadLibrary of a translated module: make sure it and its imports are initialized.
@@ -64,7 +71,10 @@ pub fn load(ctx: &mut Context, name: &str) -> Option<u32> {
 fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
     {
         let mut mods = MODULES.lock().unwrap();
-        let m = mods.iter_mut().find(|m| std::ptr::eq(m.data, data)).unwrap();
+        let m = mods
+            .iter_mut()
+            .find(|m| std::ptr::eq(m.data, data))
+            .unwrap();
         if m.state != InitState::NotLoaded {
             return;
         }
@@ -73,7 +83,10 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
     for dep in data.imports {
         match find_by_name(dep) {
             Some(d) => ensure_init(ctx, d),
-            None => log::warn!("{}: imported module {dep} is not part of the program", data.name),
+            None => log::warn!(
+                "{}: imported module {dep} is not part of the program",
+                data.name
+            ),
         }
     }
     if data.is_dll && data.entry != 0 {
@@ -85,16 +98,25 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
         }
     }
     let mut mods = MODULES.lock().unwrap();
-    mods.iter_mut().find(|m| std::ptr::eq(m.data, data)).unwrap().state = InitState::Ready;
+    mods.iter_mut()
+        .find(|m| std::ptr::eq(m.data, data))
+        .unwrap()
+        .state = InitState::Ready;
 }
 
 /// GetProcAddress on a translated module; `name` is an export name or "ordinalN".
 pub fn get_proc_address(base: u32, name: &str) -> Option<u32> {
     let data = find_by_base(base)?;
-    if let Some(n) = name.strip_prefix("ordinal").and_then(|n| n.parse::<u32>().ok()) {
+    if let Some(n) = name
+        .strip_prefix("ordinal")
+        .and_then(|n| n.parse::<u32>().ok())
+    {
         return data.ordinals.iter().find(|(o, _)| *o == n).map(|(_, a)| *a);
     }
-    data.exports.iter().find(|(n, _)| *n == name).map(|(_, a)| *a)
+    data.exports
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, a)| *a)
 }
 
 /// How many translated calls may nest as host calls (see Context::depth): THESEUS_MAX_DEPTH,
@@ -103,7 +125,11 @@ pub fn max_call_depth() -> u32 {
     if let Some(n) = host::env_var("THESEUS_MAX_DEPTH").and_then(|v| v.parse().ok()) {
         return n;
     }
-    if cfg!(target_family = "wasm") { 200 } else { u32::MAX }
+    if cfg!(target_family = "wasm") {
+        200
+    } else {
+        u32::MAX
+    }
 }
 
 /// Run a program: map every module, merge their code tables, initialize the exe's imports,
@@ -125,7 +151,10 @@ pub fn run(
         crate::hookbench::install();
         // THESEUS_EXIT_AFTER=<seconds>: exit normally after that long (atexit handlers run, e.g.
         // the one writing a PGO profile, which a timeout's signal would skip).
-        if let Some(secs) = std::env::var("THESEUS_EXIT_AFTER").ok().and_then(|s| s.parse::<f64>().ok()) {
+        if let Some(secs) = std::env::var("THESEUS_EXIT_AFTER")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+        {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs_f64(secs));
                 log::info!("THESEUS_EXIT_AFTER: exiting");
@@ -147,7 +176,8 @@ pub fn run(
     }
 
     // One table of builtins and one of translated code for the whole program.
-    let mut blocks: Vec<(u32, ContFn)> = all.iter().flat_map(|m| m.blocks.iter().copied()).collect();
+    let mut blocks: Vec<(u32, ContFn)> =
+        all.iter().flat_map(|m| m.blocks.iter().copied()).collect();
     blocks.extend_from_slice(builtins);
     blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
     blocks.push((kernel32::SEH_AFTER_HANDLER, kernel32::seh_after_handler));
@@ -160,8 +190,13 @@ pub fn run(
     let blocks: &'static [(u32, ContFn)] = Box::leak(blocks.into_boxed_slice());
     let funcs: &'static [(u32, FuncFn)] = Box::leak(funcs.into_boxed_slice());
 
-    *MODULES.lock().unwrap() =
-        all.iter().map(|&data| Module { data, state: InitState::NotLoaded }).collect();
+    *MODULES.lock().unwrap() = all
+        .iter()
+        .map(|&data| Module {
+            data,
+            state: InitState::NotLoaded,
+        })
+        .collect();
 
     register();
     let mut lock = kernel32::lock();
@@ -190,12 +225,18 @@ pub fn run(
     for dep in exe.imports {
         match find_by_name(dep) {
             Some(d) => ensure_init(&mut ctx, d),
-            None => log::warn!("{}: imported module {dep} is not part of the program", exe.name),
+            None => log::warn!(
+                "{}: imported module {dep} is not part of the program",
+                exe.name
+            ),
         }
     }
     {
         let mut mods = MODULES.lock().unwrap();
-        mods.iter_mut().find(|m| std::ptr::eq(m.data, exe)).unwrap().state = InitState::Ready;
+        mods.iter_mut()
+            .find(|m| std::ptr::eq(m.data, exe))
+            .unwrap()
+            .state = InitState::Ready;
     }
     ctx.call32_x86(Cont(Context::enter_func, exe.entry), vec![]);
 }

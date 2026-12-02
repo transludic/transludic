@@ -6,7 +6,13 @@ use runtime::Context;
 const DMLERR_SYS_ERROR: u32 = 0x400f;
 
 #[win32_derive::dllexport]
-pub fn DdeInitializeA(ctx: &mut Context, pidInst: u32, _pfnCallback: u32, _afCmd: u32, _ulRes: u32) -> u32 {
+pub fn DdeInitializeA(
+    ctx: &mut Context,
+    pidInst: u32,
+    _pfnCallback: u32,
+    _afCmd: u32,
+    _ulRes: u32,
+) -> u32 {
     if pidInst != 0 {
         ctx.memory.write::<u32>(pidInst, 0);
     }
@@ -24,17 +30,36 @@ pub fn DdeCreateStringHandleA(_ctx: &mut Context, _idInst: u32, _psz: u32, _iCod
 }
 
 #[win32_derive::dllexport]
-pub fn DdeQueryStringA(_ctx: &mut Context, _idInst: u32, _hsz: u32, _psz: u32, _cchMax: u32, _iCodePage: i32) -> u32 {
+pub fn DdeQueryStringA(
+    _ctx: &mut Context,
+    _idInst: u32,
+    _hsz: u32,
+    _psz: u32,
+    _cchMax: u32,
+    _iCodePage: i32,
+) -> u32 {
     0
 }
 
 #[win32_derive::dllexport]
-pub fn DdeNameService(_ctx: &mut Context, _idInst: u32, _hsz1: u32, _hsz2: u32, _afCmd: u32) -> u32 {
+pub fn DdeNameService(
+    _ctx: &mut Context,
+    _idInst: u32,
+    _hsz1: u32,
+    _hsz2: u32,
+    _afCmd: u32,
+) -> u32 {
     0
 }
 
 #[win32_derive::dllexport]
-pub fn DdeConnect(_ctx: &mut Context, _idInst: u32, _hszService: u32, _hszTopic: u32, _pCC: u32) -> u32 {
+pub fn DdeConnect(
+    _ctx: &mut Context,
+    _idInst: u32,
+    _hszService: u32,
+    _hszTopic: u32,
+    _pCC: u32,
+) -> u32 {
     0
 }
 

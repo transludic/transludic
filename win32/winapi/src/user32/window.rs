@@ -98,8 +98,13 @@ pub(crate) fn dump_frame(pixels: &[u8], width: u32, height: u32) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static FRAME: AtomicU64 = AtomicU64::new(0);
     let n = FRAME.fetch_add(1, Ordering::Relaxed);
-    let Ok(dir) = std::env::var("THESEUS_SHOT_DIR") else { return };
-    let every = std::env::var("THESEUS_SHOT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(250);
+    let Ok(dir) = std::env::var("THESEUS_SHOT_DIR") else {
+        return;
+    };
+    let every = std::env::var("THESEUS_SHOT_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(250);
     if n % every != 0 {
         return;
     }
@@ -155,7 +160,15 @@ impl State {
     }
 
     /// Show `hwnd` as the host window: the one that's painted and receives input.
-    pub fn create_host_window(&self, hwnd: HWND, name: &str, x: i32, y: i32, width: u32, height: u32) {
+    pub fn create_host_window(
+        &self,
+        hwnd: HWND,
+        name: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) {
         let window = Rc::new(RefCell::new(Window {
             hwnd,
             dirty: true,
@@ -189,7 +202,19 @@ pub fn CreateWindowExA(
     _lpParam: Ptr<()>,
 ) -> HWND {
     let xywh = [X, Y, nWidth.0 as i32, nHeight.0 as i32];
-    if let Some(hwnd) = super::create_window_ex(ctx, _dwExStyle, _lpClassName.addr, lpWindowName.addr, _dwStyle, xywh, _hWndParent.to_raw(), _hMenu, _hInstance, _lpParam.addr, false) {
+    if let Some(hwnd) = super::create_window_ex(
+        ctx,
+        _dwExStyle,
+        _lpClassName.addr,
+        lpWindowName.addr,
+        _dwStyle,
+        xywh,
+        _hWndParent.to_raw(),
+        _hMenu,
+        _hInstance,
+        _lpParam.addr,
+        false,
+    ) {
         return hwnd;
     }
     let name = ctx.memory.read_str(lpWindowName.addr);
@@ -219,7 +244,19 @@ pub fn CreateWindowExW(
     _lpParam: Ptr<()>,
 ) -> HWND {
     let xywh = [X, Y, nWidth.0 as i32, nHeight.0 as i32];
-    if let Some(hwnd) = super::create_window_ex(ctx, _dwExStyle, _lpClassName.addr, lpWindowName.addr, _dwStyle, xywh, _hWndParent.to_raw(), _hMenu, _hInstance, _lpParam.addr, true) {
+    if let Some(hwnd) = super::create_window_ex(
+        ctx,
+        _dwExStyle,
+        _lpClassName.addr,
+        lpWindowName.addr,
+        _dwStyle,
+        xywh,
+        _hWndParent.to_raw(),
+        _hMenu,
+        _hInstance,
+        _lpParam.addr,
+        true,
+    ) {
         return hwnd;
     }
     let name = ctx.memory.read_wstr(lpWindowName.addr);
@@ -239,7 +276,11 @@ pub fn ShowWindow(
     _nCmdShow: u32, /* SHOW_WINDOW_CMD */
 ) -> bool {
     let was_visible = super::set_visible(hWnd, _nCmdShow);
-    let is_host = state().window.borrow().as_ref().is_some_and(|w| w.borrow().hwnd == hWnd);
+    let is_host = state()
+        .window
+        .borrow()
+        .as_ref()
+        .is_some_and(|w| w.borrow().hwnd == hWnd);
     if !is_host {
         return was_visible;
     }
@@ -265,7 +306,15 @@ pub fn MoveWindow(
 ) -> bool {
     let state = state();
     let window = state.window.borrow();
-    super::set_rect(_hWnd, RECT { left: X, top: Y, right: X + nWidth, bottom: Y + nHeight });
+    super::set_rect(
+        _hWnd,
+        RECT {
+            left: X,
+            top: Y,
+            right: X + nWidth,
+            bottom: Y + nHeight,
+        },
+    );
     let Some(window) = window.as_ref().filter(|w| w.borrow().hwnd == _hWnd) else {
         return true;
     };
@@ -561,9 +610,25 @@ pub fn SetWindowPos(
         return true;
     };
     let mut window = window.borrow_mut();
-    let (x, y) = if uFlags & SWP_NOMOVE != 0 { (window.x, window.y) } else { (X, Y) };
-    let (w, h) = if uFlags & SWP_NOSIZE != 0 { (window.width, window.height) } else { (cx as u32, cy as u32) };
-    super::set_rect(hWnd, RECT { left: x, top: y, right: x + w as i32, bottom: y + h as i32 });
+    let (x, y) = if uFlags & SWP_NOMOVE != 0 {
+        (window.x, window.y)
+    } else {
+        (X, Y)
+    };
+    let (w, h) = if uFlags & SWP_NOSIZE != 0 {
+        (window.width, window.height)
+    } else {
+        (cx as u32, cy as u32)
+    };
+    super::set_rect(
+        hWnd,
+        RECT {
+            left: x,
+            top: y,
+            right: x + w as i32,
+            bottom: y + h as i32,
+        },
+    );
     (window.x, window.y) = (x, y);
     if (w, h) != (window.width, window.height) && w > 0 && h > 0 {
         window.resize(ctx, w, h);

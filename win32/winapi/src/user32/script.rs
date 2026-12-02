@@ -65,9 +65,15 @@ fn key(name: &str) -> Option<(u8, u8, bool)> {
         c if c.len() == 1 && c.as_bytes()[0].is_ascii_alphanumeric() => {
             let c = c.as_bytes()[0].to_ascii_uppercase();
             // PC set-1 scan codes for the QWERTY rows.
-            const ROWS: [(&[u8], u8); 4] =
-                [(b"1234567890", 0x02), (b"QWERTYUIOP", 0x10), (b"ASDFGHJKL", 0x1e), (b"ZXCVBNM", 0x2c)];
-            let scan = ROWS.iter().find_map(|(row, base)| row.iter().position(|&k| k == c).map(|i| base + i as u8))?;
+            const ROWS: [(&[u8], u8); 4] = [
+                (b"1234567890", 0x02),
+                (b"QWERTYUIOP", 0x10),
+                (b"ASDFGHJKL", 0x1e),
+                (b"ZXCVBNM", 0x2c),
+            ];
+            let scan = ROWS
+                .iter()
+                .find_map(|(row, base)| row.iter().position(|&k| k == c).map(|i| base + i as u8))?;
             (c, scan, false)
         }
         _ => return None,
@@ -79,18 +85,31 @@ fn parse(spec: &str) -> VecDeque<Step> {
     for tok in spec.split_whitespace() {
         let (cmd, arg) = tok.split_once(':').unwrap_or((tok, ""));
         let step = match cmd {
-            "wait" => arg.parse::<f64>().ok().map(|s| Step::Wait((s * 1000.0) as u32)),
-            "move" => arg.split_once(',').and_then(|(x, y)| Some(Step::Move(x.parse().ok()?, y.parse().ok()?))),
+            "wait" => arg
+                .parse::<f64>()
+                .ok()
+                .map(|s| Step::Wait((s * 1000.0) as u32)),
+            "move" => arg
+                .split_once(',')
+                .and_then(|(x, y)| Some(Step::Move(x.parse().ok()?, y.parse().ok()?))),
             "click" => Some(Step::Click(MouseButton::Left)),
             "rclick" => Some(Step::Click(MouseButton::Right)),
             "key" | "down" | "up" => {
-                let press = match cmd { "down" => Press::Down, "up" => Press::Up, _ => Press::Both };
+                let press = match cmd {
+                    "down" => Press::Down,
+                    "up" => Press::Up,
+                    _ => Press::Both,
+                };
                 key(arg).map(|(v, s, e)| Step::Key(v, s, e, press))
             }
-            "look" => arg.split_once(',').and_then(|(x, y)| Some(Step::Look(x.parse().ok()?, y.parse().ok()?))),
+            "look" => arg
+                .split_once(',')
+                .and_then(|(x, y)| Some(Step::Look(x.parse().ok()?, y.parse().ok()?))),
             "tap" | "point" | "to" => {
                 let (home, click) = (cmd != "to", cmd == "tap");
-                arg.split_once(',').and_then(|(x, y)| Some(Step::To(x.parse().ok()?, y.parse().ok()?, home, click)))
+                arg.split_once(',').and_then(|(x, y)| {
+                    Some(Step::To(x.parse().ok()?, y.parse().ok()?, home, click))
+                })
             }
             "wheel" => arg.parse().ok().map(Step::Wheel),
             _ => None,
@@ -113,26 +132,48 @@ pub fn due_events() -> Vec<Message> {
     }
     let now = host::host().time();
     let script = guard.get_or_insert_with(|| Script {
-        steps: host::env_var("THESEUS_INPUT").map(|s| parse(&s)).unwrap_or_default(),
+        steps: host::env_var("THESEUS_INPUT")
+            .map(|s| parse(&s))
+            .unwrap_or_default(),
         next_at: now,
         mouse: (0, 0),
     });
     let mut out = Vec::new();
     while now >= script.next_at {
-        let Some(step) = script.steps.pop_front() else { break };
-        let mouse = |button, buttons, (x, y): (u32, u32)| MouseMessage { x, y, button, buttons };
+        let Some(step) = script.steps.pop_front() else {
+            break;
+        };
+        let mouse = |button, buttons, (x, y): (u32, u32)| MouseMessage {
+            x,
+            y,
+            button,
+            buttons,
+        };
         match step {
             Step::Wait(ms) => script.next_at = now + ms,
             Step::Move(x, y) => {
                 script.mouse = (x, y);
-                out.push(Message::MouseMove(mouse(MouseButton::empty(), MouseButton::empty(), (x, y))));
+                out.push(Message::MouseMove(mouse(
+                    MouseButton::empty(),
+                    MouseButton::empty(),
+                    (x, y),
+                )));
             }
             Step::Click(button) => {
                 out.push(Message::MouseDown(mouse(button, button, script.mouse)));
-                out.push(Message::MouseUp(mouse(button, MouseButton::empty(), script.mouse)));
+                out.push(Message::MouseUp(mouse(
+                    button,
+                    MouseButton::empty(),
+                    script.mouse,
+                )));
             }
             Step::Key(vkey, scancode, extended, press) => {
-                let k = || KeyMessage { scancode, vkey, extended, repeat: false };
+                let k = || KeyMessage {
+                    scancode,
+                    vkey,
+                    extended,
+                    repeat: false,
+                };
                 if press != Press::Up {
                     out.push(Message::KeyDown(k()));
                 }
@@ -145,8 +186,16 @@ pub fn due_events() -> Vec<Message> {
                 out.push(Message::MouseTo { x, y, home });
                 if click {
                     let at = (host::AT_CURSOR, host::AT_CURSOR);
-                    out.push(Message::MouseDown(mouse(MouseButton::Left, MouseButton::Left, at)));
-                    out.push(Message::MouseUp(mouse(MouseButton::Left, MouseButton::empty(), at)));
+                    out.push(Message::MouseDown(mouse(
+                        MouseButton::Left,
+                        MouseButton::Left,
+                        at,
+                    )));
+                    out.push(Message::MouseUp(mouse(
+                        MouseButton::Left,
+                        MouseButton::empty(),
+                        at,
+                    )));
                 }
             }
             Step::Wheel(n) => out.push(Message::MouseWheel(120 * n)),

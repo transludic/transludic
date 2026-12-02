@@ -103,7 +103,11 @@ pub fn lookup_export(dll: &str, func: &str) -> Option<u32> {
 
 /// The Windows path of a translated module of the program (null = the exe).
 fn module_path(hModule: HMODULE) -> Option<&'static str> {
-    let base = if hModule == 0 { lock().image_base } else { hModule };
+    let base = if hModule == 0 {
+        lock().image_base
+    } else {
+        hModule
+    };
     crate::program::find_by_base(base).map(|m| m.path)
 }
 
@@ -116,7 +120,11 @@ fn copy_module_path<T: Copy + Default>(units: &[T], size: u32) -> (Vec<T>, u32) 
     let n = units.len().min(size as usize - 1);
     let mut out = units[..n].to_vec();
     out.push(T::default());
-    let ret = if units.len() >= size as usize { size } else { n as u32 };
+    let ret = if units.len() >= size as usize {
+        size
+    } else {
+        n as u32
+    };
     (out, ret)
 }
 
@@ -162,7 +170,11 @@ fn module_handle(name: Option<String>) -> HMODULE {
         return kernel32.image_base;
     };
     if let Some(data) = crate::program::find_by_name(&name) {
-        return if crate::program::is_loaded(data) { data.base } else { 0 };
+        return if crate::program::is_loaded(data) {
+            data.base
+        } else {
+            0
+        };
     }
     match kernel32.dlls.module_handle(&name) {
         Some(handle) => handle,
@@ -175,8 +187,8 @@ fn module_handle(name: Option<String>) -> HMODULE {
 
 #[win32_derive::dllexport]
 pub fn GetModuleHandleW(ctx: &mut Context, lpModuleName: Ptr<u16>) -> HMODULE {
-    let name = (lpModuleName.addr != 0)
-        .then(|| ctx.memory.read_wstr(lpModuleName.addr).to_string_lossy());
+    let name =
+        (lpModuleName.addr != 0).then(|| ctx.memory.read_wstr(lpModuleName.addr).to_string_lossy());
     module_handle(name)
 }
 

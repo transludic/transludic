@@ -90,7 +90,10 @@ pub(super) fn near_target(instr: &iced_x86::Instruction) -> Option<u32> {
 
 /// Intra-procedural successors and direct call targets of a block. `jump_targets` gives the
 /// switch-table targets of indirect jumps, when gather found the table.
-pub(super) fn edges(block: &[Instr], jump_targets: &HashMap<u32, Vec<u32>>) -> (Vec<u32>, Vec<u32>) {
+pub(super) fn edges(
+    block: &[Instr],
+    jump_targets: &HashMap<u32, Vec<u32>>,
+) -> (Vec<u32>, Vec<u32>) {
     let last = block.last().unwrap();
     let next = last.next_ip().to_addr();
     let mut succ = Vec::new();
@@ -129,7 +132,9 @@ pub fn partition(
     let mut has_pred: BTreeSet<u32> = BTreeSet::new();
     let mut entries: BTreeSet<u32> = BTreeSet::new();
     for (&addr, block) in blocks {
-        let Some(instrs) = instrs(block) else { continue };
+        let Some(instrs) = instrs(block) else {
+            continue;
+        };
         let (s, c) = edges(instrs, jump_targets);
         for &t in &s {
             if t != addr {
@@ -197,7 +202,10 @@ pub fn partition(
     let mut chunks = Vec::new();
     let mut new_entries = Vec::new();
     // TC_MAX_FUNC_BLOCKS overrides the limit (tiny values exercise splitting in tests).
-    let max = std::env::var("TC_MAX_FUNC_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_FUNC_BLOCKS);
+    let max = std::env::var("TC_MAX_FUNC_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(MAX_FUNC_BLOCKS);
     funcs.retain(|f| {
         if f.blocks.len() <= max {
             return true;
@@ -213,12 +221,17 @@ pub fn partition(
             let name = if c.contains(&f.entry) {
                 Some(f.entry)
             } else {
-                c.iter().copied().find(|b| !entries.contains(b) && !new_entries.contains(b))
+                c.iter()
+                    .copied()
+                    .find(|b| !entries.contains(b) && !new_entries.contains(b))
             };
             let Some(name) = name else { continue };
             new_entries.push(name);
             split.insert(name, f.entry);
-            chunks.push(Func { entry: name, blocks: c.iter().copied().collect() });
+            chunks.push(Func {
+                entry: name,
+                blocks: c.iter().copied().collect(),
+            });
         }
         false
     });
@@ -238,7 +251,13 @@ pub fn partition(
             }
         }
     }
-    Partition { jump_targets: jump_targets.clone(), funcs, owner, emitted_blocks, split }
+    Partition {
+        jump_targets: jump_targets.clone(),
+        funcs,
+        owner,
+        emitted_blocks,
+        split,
+    }
 }
 
 /// The ABI has DF clear at every call and return, and flags dead there; translated code
@@ -302,7 +321,11 @@ fn needs_sync(text: &str) -> bool {
 /// Rewrite block-mode instruction text to operate on the function's local registers/flags
 /// (and MMX registers, when the function keeps them in locals).
 fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
-    let mut text = if mmx { text.replace("ctx.cpu.mmx", "mmx") } else { text.to_string() };
+    let mut text = if mmx {
+        text.replace("ctx.cpu.mmx", "mmx")
+    } else {
+        text.to_string()
+    };
     if static_fpu {
         // The last compare result lives in a local too (fcom -> fnstsw -> sahf -> jcc).
         text = text
@@ -319,10 +342,11 @@ fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
             continue;
         }
         let mut line = line.to_string();
-        if let Some(inner) = t.strip_prefix("ctx.push32(").and_then(|r| r.strip_suffix(");")) {
-            line = format!(
-                "{{ let pushed: u32 = {inner}; push32(&mut regs, &mut mem, pushed); }}"
-            );
+        if let Some(inner) = t
+            .strip_prefix("ctx.push32(")
+            .and_then(|r| r.strip_suffix(");"))
+        {
+            line = format!("{{ let pushed: u32 = {inner}; push32(&mut regs, &mut mem, pushed); }}");
         }
         if line.contains("ctx.pop32()") {
             line = format!(
@@ -342,7 +366,10 @@ fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
     }
     out.replace("ctx.memory.", "mem.")
         .replace("ctx.cpu.regs", "regs")
-        .replace("ctx.cpu.flags = Flags::from_bits_retain(", "flags = LFlags::from_bits_retain(")
+        .replace(
+            "ctx.cpu.flags = Flags::from_bits_retain(",
+            "flags = LFlags::from_bits_retain(",
+        )
         .replace("ctx.cpu.flags", "flags")
 }
 
@@ -364,7 +391,10 @@ fn mnemonic_name(m: Mnemonic) -> String {
 /// x87 instructions that don't touch the register stack.
 fn is_fpu_control(m: Mnemonic) -> bool {
     use Mnemonic::*;
-    matches!(m, Fnstsw | Fstsw | Fnstcw | Fstcw | Fldcw | Fnclex | Fclex | Wait | Fnstenv | Fldenv)
+    matches!(
+        m,
+        Fnstsw | Fstsw | Fnstcw | Fstcw | Fldcw | Fnclex | Fclex | Wait | Fnstenv | Fldenv
+    )
 }
 
 fn is_fpu(instr: &iced_x86::Instruction) -> bool {
@@ -382,7 +412,9 @@ pub enum CallTarget<'b> {
 
 pub fn resolve_call(blocks: &HashMap<u32, Block>, mut t: u32) -> CallTarget<'_> {
     for _ in 0..4 {
-        let Some(BlockType::Instrs(instrs)) = blocks.get(&t).map(|b| &b.ty) else { break };
+        let Some(BlockType::Instrs(instrs)) = blocks.get(&t).map(|b| &b.ty) else {
+            break;
+        };
         let [only] = instrs.as_slice() else { break };
         if only.iced.mnemonic() != Mnemonic::Jmp {
             break;
@@ -430,10 +462,16 @@ fn builtin_fpu_effect(hint: &str) -> Option<i32> {
 fn returns_float(following: &[Instr]) -> usize {
     for instr in following {
         if is_fpu(&instr.iced) {
-            return if instr.iced.fpu_stack_increment_info().increment() < 0 { 0 } else { 1 };
+            return if instr.iced.fpu_stack_increment_info().increment() < 0 {
+                0
+            } else {
+                1
+            };
         }
-        if matches!(instr.iced.flow_control(), FlowControl::Call | FlowControl::IndirectCall)
-            && instr.hint.is_none()
+        if matches!(
+            instr.iced.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) && instr.hint.is_none()
         {
             return 0;
         }
@@ -450,9 +488,8 @@ fn function_has_fpu(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
 fn function_has_mmx(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
     f.blocks.iter().any(|b| {
         instrs(&blocks[b]).unwrap().iter().any(|i| {
-            (0..i.iced.op_count()).any(|n| {
-                i.iced.op_kind(n) == OpKind::Register && i.iced.op_register(n).is_mm()
-            })
+            (0..i.iced.op_count())
+                .any(|n| i.iced.op_kind(n) == OpKind::Register && i.iced.op_register(n).is_mm())
         })
     })
 }
@@ -475,9 +512,18 @@ fn analyze_fpu_why(
     ret_depths: &HashMap<u32, usize>,
 ) -> Result<FpuPlan, &'static str> {
     let cfg = Cfg::new(f, blocks, &part.jump_targets);
-    let mut a = FpuDepth { part, ret_depths, after_call: HashMap::new(), ret: None };
+    let mut a = FpuDepth {
+        part,
+        ret_depths,
+        after_call: HashMap::new(),
+        ret: None,
+    };
     let depth_in = dataflow::forward(&cfg, &mut a, f.entry, 0)?;
-    Ok(FpuPlan { depth_in, after_call: a.after_call, ret: a.ret })
+    Ok(FpuPlan {
+        depth_in,
+        after_call: a.after_call,
+        ret: a.ret,
+    })
 }
 
 /// The x87 stack depth at block entry: one consistent value, or the plan is rejected.
@@ -500,7 +546,8 @@ impl Analysis for FpuDepth<'_> {
             let m = instr.iced.mnemonic();
             match instr.iced.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
-                    let thunk_hint = match near_target(&instr.iced).map(|t| resolve_call(blocks, t)) {
+                    let thunk_hint = match near_target(&instr.iced).map(|t| resolve_call(blocks, t))
+                    {
                         Some(CallTarget::Builtin(h)) => Some(h),
                         _ => None,
                     };
@@ -510,22 +557,27 @@ impl Analysis for FpuDepth<'_> {
                     } else {
                         if d != 0 {
                             if std::env::var_os("TC_FPU_DEBUG").is_some() {
-                                eprintln!("fpu: {:x} depth {d} at {} {}", cfg.f.entry, instr.ip, instr.iced);
+                                eprintln!(
+                                    "fpu: {:x} depth {d} at {} {}",
+                                    cfg.f.entry, instr.ip, instr.iced
+                                );
                             }
                             return Err("values on the stack at a call"); // ABI: empty at calls
                         }
                         let next = instr.next_ip().to_addr();
                         let following = blocks.get(&next).and_then(instrs).unwrap_or(&[]);
-                        let target = near_target(&instr.iced).map(|t| match resolve_call(blocks, t) {
-                            CallTarget::Code(c) => c,
-                            CallTarget::Builtin(_) => t,
-                        });
+                        let target =
+                            near_target(&instr.iced).map(|t| match resolve_call(blocks, t) {
+                                CallTarget::Code(c) => c,
+                                CallTarget::Builtin(_) => t,
+                            });
                         d = match target.and_then(|t| part.owner.get(&t)) {
                             Some(o) => self.ret_depths.get(o).copied().unwrap_or(0) as i32,
                             None => returns_float(following) as i32,
                         };
                     }
-                    self.after_call.insert(instr.ip.to_addr(), d.max(0) as usize);
+                    self.after_call
+                        .insert(instr.ip.to_addr(), d.max(0) as usize);
                 }
                 FlowControl::Return => {
                     if m != Mnemonic::Ret {
@@ -562,11 +614,19 @@ impl Analysis for FpuDepth<'_> {
     }
 
     fn join(&mut self, into: &mut usize, d: &usize) -> Result<bool, &'static str> {
-        if into != d { Err("paths merge with different depths") } else { Ok(false) }
+        if into != d {
+            Err("paths merge with different depths")
+        } else {
+            Ok(false)
+        }
     }
 
     fn exit(&mut self, to: u32, &d: &usize) -> Result<(), &'static str> {
-        if d != 0 && self.part.owner.contains_key(&to) { Err("tail jump with values on the stack") } else { Ok(()) }
+        if d != 0 && self.part.owner.contains_key(&to) {
+            Err("tail jump with values on the stack")
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -615,17 +675,27 @@ impl<'a> CodeGen<'a> {
         format!("f_{entry:x}")
     }
 
-    fn reg_plan(&self, f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> Option<(u8, HashMap<u32, u8>)> {
+    fn reg_plan(
+        &self,
+        f: &Func,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+    ) -> Option<(u8, HashMap<u32, u8>)> {
         if self.reg_writes.is_empty() {
             return None;
         }
-        Some((super::regmask::local(f, blocks, part), super::regmask::dirty_at(f, blocks, part)))
+        Some((
+            super::regmask::local(f, blocks, part),
+            super::regmask::dirty_at(f, blocks, part),
+        ))
     }
 
     /// Store the registers dirty at call or ret `ip` (plus esp, which the call's push or the
     /// ret's pop just changed); everything the function keeps if `ip` wasn't analyzed.
     fn spill_at(&self, mode: &FnMode, ip: u32) -> String {
-        let Some((local, dirty)) = &mode.regs else { return self.spill(mode) };
+        let Some((local, dirty)) = &mode.regs else {
+            return self.spill(mode);
+        };
         let m = dirty.get(&ip).map_or(*local, |d| (d | 1 << 4) & local);
         let mut s = format!("regs.spill_m::<{m:#x}>(&mut ctx.cpu.regs);");
         if mode.mmx {
@@ -637,7 +707,9 @@ impl<'a> CodeGen<'a> {
     /// After a call: reload the registers the callee may change (`changes`) that this
     /// function keeps in locals.
     fn reload_after(&self, mode: &FnMode, changes: u8) -> String {
-        let Some((local, _)) = &mode.regs else { return self.reload(mode) };
+        let Some((local, _)) = &mode.regs else {
+            return self.reload(mode);
+        };
         let mut s = format!("regs.reload_m::<{:#x}>(&ctx.cpu.regs);", changes & local);
         if mode.mmx {
             s.push_str(" mmx.reload(&ctx.cpu.mmx);");
@@ -649,8 +721,14 @@ impl<'a> CodeGen<'a> {
     /// callee's summary says it doesn't change must equal ctx's (runtime::regmask_check).
     fn regmask_check(&self, mode: &FnMode, ip: u32, changes: u8) -> String {
         match &mode.regs {
-            Some((local, _)) if local & !changes != 0 && std::env::var("TC_REGMASK").as_deref() == Ok("check") => {
-                format!("regmask_check({ip:#x}, {:#x}, &regs, &ctx.cpu.regs);", local & !changes)
+            Some((local, _))
+                if local & !changes != 0
+                    && std::env::var("TC_REGMASK").as_deref() == Ok("check") =>
+            {
+                format!(
+                    "regmask_check({ip:#x}, {:#x}, &regs, &ctx.cpu.regs);",
+                    local & !changes
+                )
             }
             _ => String::new(),
         }
@@ -694,7 +772,10 @@ impl<'a> CodeGen<'a> {
 
     /// Move the statically mapped x87 stack (depth d) onto the dynamic stack in ctx.
     fn fpu_to_ctx(d: usize) -> String {
-        (0..d).map(|k| format!("ctx.cpu.fpu.push(f{k});")).collect::<Vec<_>>().join(" ")
+        (0..d)
+            .map(|k| format!("ctx.cpu.fpu.push(f{k});"))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Take d values off the dynamic stack in ctx into the statically mapped locals.
@@ -710,11 +791,24 @@ impl<'a> CodeGen<'a> {
     /// escapes, as at entry; see frame.rs).
     fn frame_reload(&self, ip: u32) -> String {
         let frame = self.frame.borrow();
-        let Some(frame) = frame.as_ref().filter(|f| f.escapes) else { return String::new() };
-        let live = frame.live_after.get(&ip).map(|v| v.as_slice()).unwrap_or(&[]);
-        live.iter().map(|&d| {
-            format!("{} = mem.read::<u{}>(fb.wrapping_add({:#x})); ", super::frame::slot_name(d), frame.slots[&d], d as u32)
-        }).collect()
+        let Some(frame) = frame.as_ref().filter(|f| f.escapes) else {
+            return String::new();
+        };
+        let live = frame
+            .live_after
+            .get(&ip)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        live.iter()
+            .map(|&d| {
+                format!(
+                    "{} = mem.read::<u{}>(fb.wrapping_add({:#x})); ",
+                    super::frame::slot_name(d),
+                    frame.slots[&d],
+                    d as u32
+                )
+            })
+            .collect()
     }
 
     /// After an instruction in an escaping function: if it stored into the local area,
@@ -729,8 +823,15 @@ impl<'a> CodeGen<'a> {
             return format!("{reload}\n");
         }
         let (lo, hi) = self.frame.borrow().as_ref().map(|f| (f.lo, f.hi)).unwrap();
-        let addr = self.gen_addr_raw(x).replace("ctx.cpu.regs", "regs").replace("ctx.memory.", "mem.");
-        format!("if ({addr}).wrapping_sub(fb.wrapping_add({:#x})) < {:#x} {{ {reload}}}\n", lo as u32, hi - lo)
+        let addr = self
+            .gen_addr_raw(x)
+            .replace("ctx.cpu.regs", "regs")
+            .replace("ctx.memory.", "mem.");
+        format!(
+            "if ({addr}).wrapping_sub(fb.wrapping_add({:#x})) < {:#x} {{ {reload}}}\n",
+            lo as u32,
+            hi - lo
+        )
     }
 
     /// Full spill, for exits that aren't a call or `ret` (tail jumps, dispatch of a computed
@@ -757,9 +858,9 @@ impl<'a> CodeGen<'a> {
         match part.owner.get(&t) {
             // To a sibling chunk: return the address to the trampoline, which dispatches it,
             // instead of calling the chunk (a loop across chunks would grow the Rust stack).
-            Some(&o) if group(f.entry).is_some() && group(f.entry) == group(o) => format!(
-                "{spill} ctx.cpu.flags = flags.to_flags(); return {t:#x};"
-            ),
+            Some(&o) if group(f.entry).is_some() && group(f.entry) == group(o) => {
+                format!("{spill} ctx.cpu.flags = flags.to_flags(); return {t:#x};")
+            }
             Some(&o) => format!(
                 "{spill} ctx.cpu.flags = flags.to_flags(); return {}(ctx, {t:#x});",
                 Self::func_name(o)
@@ -791,10 +892,15 @@ impl<'a> CodeGen<'a> {
         if let Some(d) = depth {
             self.line(Self::fpu_to_ctx(d));
         }
-        let (spill, reload) =
-            (self.spill_at(mode, instr.iced.ip32()), self.reload_after(mode, super::regmask::builtin_writes(func)));
+        let (spill, reload) = (
+            self.spill_at(mode, instr.iced.ip32()),
+            self.reload_after(mode, super::regmask::builtin_writes(func)),
+        );
         let call = match self.builtin_addrs.get(func) {
-            Some(addr) => format!("ctx.call_builtin_at({:#x}, {addr:#x})", instr.next_ip().to_addr()),
+            Some(addr) => format!(
+                "ctx.call_builtin_at({:#x}, {addr:#x})",
+                instr.next_ip().to_addr()
+            ),
             None if self.layout.is_some() => panic!("no builtin address for {func}"),
             None => format!("ctx.call_builtin({:#x}, {func})", instr.next_ip().to_addr()),
         };
@@ -838,7 +944,8 @@ impl<'a> CodeGen<'a> {
             }
         }
         let text = self.buf.split_off(start);
-        self.buf.push_str(&localize(&text, mode.mmx, mode.fpu.is_some()));
+        self.buf
+            .push_str(&localize(&text, mode.mmx, mode.fpu.is_some()));
         let check = self.frame_store_check(&instr.iced);
         self.buf.push_str(&check);
     }
@@ -866,18 +973,29 @@ impl<'a> CodeGen<'a> {
         let next = last.next_ip().to_addr();
         let m = last.iced.mnemonic();
         let flow = last.iced.flow_control();
-        let is_terminator = !(flow == FlowControl::Next
-            || (m == Mnemonic::Call && last.hint.is_some()));
-        let body = if is_terminator { &instrs[..instrs.len() - 1] } else { &instrs[..] };
+        let is_terminator =
+            !(flow == FlowControl::Next || (m == Mnemonic::Call && last.hint.is_some()));
+        let body = if is_terminator {
+            &instrs[..instrs.len() - 1]
+        } else {
+            &instrs[..]
+        };
         let self_loop = flow == FlowControl::ConditionalBranch
             && near_target(&last.iced) == Some(addr)
             && next != addr
             && !mode.structured;
-        self.fpu_depth
-            .set(mode.fpu.as_ref().map(|p| p.depth_in.get(&addr).copied().unwrap_or(0)));
+        self.fpu_depth.set(
+            mode.fpu
+                .as_ref()
+                .map(|p| p.depth_in.get(&addr).copied().unwrap_or(0)),
+        );
 
         // Structured mode: just the block's code (see structure.rs).
-        let (open, close) = if mode.structured { (String::new(), "") } else { (format!("{addr:#x} => {{"), "}") };
+        let (open, close) = if mode.structured {
+            (String::new(), "")
+        } else {
+            (format!("{addr:#x} => {{"), "}")
+        };
         self.line(open);
         if self_loop {
             self.line("loop {");
@@ -893,7 +1011,9 @@ impl<'a> CodeGen<'a> {
         }
         self.line(format!("// {} {}", last.ip, last.iced));
         let cond = match m {
-            Mnemonic::Loop => Some("{ regs.ecx = regs.ecx.wrapping_sub(1); regs.ecx != 0 }".to_string()),
+            Mnemonic::Loop => {
+                Some("{ regs.ecx = regs.ecx.wrapping_sub(1); regs.ecx != 0 }".to_string())
+            }
             Mnemonic::Loopne => Some(format!(
                 "{{ regs.ecx = regs.ecx.wrapping_sub(1); regs.ecx != 0 && !{} }}",
                 flag("ZF")
@@ -935,17 +1055,25 @@ impl<'a> CodeGen<'a> {
                 let t = self.indirect_target(last);
                 if mode.structured {
                     // The switch table's targets; anything else leaves through dispatch.
-                    let mut targets = part.jump_targets.get(&last.ip.to_addr()).cloned().unwrap_or_default();
+                    let mut targets = part
+                        .jump_targets
+                        .get(&last.ip.to_addr())
+                        .cloned()
+                        .unwrap_or_default();
                     targets.sort();
                     targets.dedup();
-                    let arms: String =
-                        targets.into_iter().map(|t| format!("{t:#x} => {{ {} }}\n", self.goto(f, part, mode, t))).collect();
+                    let arms: String = targets
+                        .into_iter()
+                        .map(|t| format!("{t:#x} => {{ {} }}\n", self.goto(f, part, mode, t)))
+                        .collect();
                     self.line(format!(
                         "let target = {t}; ctx.cpu.flags = flags.to_flags(); match target {{\n{arms}_ => {{ pc = target; {} }} }}",
                         structure::dispatch()
                     ));
                 } else {
-                    self.line(format!("let target = {t}; ctx.cpu.flags = flags.to_flags(); pc = target;"));
+                    self.line(format!(
+                        "let target = {t}; ctx.cpu.flags = flags.to_flags(); pc = target;"
+                    ));
                 }
             }
             FlowControl::Call | FlowControl::IndirectCall
@@ -964,20 +1092,31 @@ impl<'a> CodeGen<'a> {
                 self.line(g);
             }
             FlowControl::Call | FlowControl::IndirectCall => {
-                let (call, target, changes) = match (flow, near_target(&last.iced).map(|t| resolve_call(blocks, t))) {
+                let (call, target, changes) = match (
+                    flow,
+                    near_target(&last.iced).map(|t| resolve_call(blocks, t)),
+                ) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
                         Some(&o) => (
                             format!("{}(ctx, {t:#x})", Self::func_name(o)),
                             format!("{t:#x}"),
                             // A call into the middle of a function: its summary doesn't apply.
-                            if part.split.contains_key(&o) || t != o { 0xff } else { self.reg_writes.get(&o).copied().unwrap_or(0xff) },
+                            if part.split.contains_key(&o) || t != o {
+                                0xff
+                            } else {
+                                self.reg_writes.get(&o).copied().unwrap_or(0xff)
+                            },
                         ),
                         None => (format!("ctx.dispatch({t:#x})"), format!("{t:#x}"), 0xff),
                     },
                     _ => {
                         let t = self.indirect_target(last);
                         self.line(format!("let target = {t};"));
-                        ("ctx.dispatch(target)".to_string(), "target".to_string(), 0xff)
+                        (
+                            "ctx.dispatch(target)".to_string(),
+                            "target".to_string(),
+                            0xff,
+                        )
                     }
                 };
                 let reload = self.reload_after(mode, changes);
@@ -1009,7 +1148,11 @@ impl<'a> CodeGen<'a> {
                 self.line(g);
             }
             FlowControl::Return if m == Mnemonic::Ret => {
-                let n = if last.iced.op_count() == 1 { last.iced.immediate16() as u32 } else { 0 };
+                let n = if last.iced.op_count() == 1 {
+                    last.iced.immediate16() as u32
+                } else {
+                    0
+                };
                 if let Some(d) = self.fpu_depth.get() {
                     self.line(Self::fpu_to_ctx(d));
                 }
@@ -1037,7 +1180,10 @@ impl<'a> CodeGen<'a> {
     ) -> bool {
         // Try with the stack frame lifted; if some instruction's code computed a lifted
         // slot's address anyway (a path that doesn't know about slots), do it again without.
-        if self.lift != super::frame::Lift::Off && !part.split.contains_key(&f.entry) && super::frame::in_range(f.entry) {
+        if self.lift != super::frame::Lift::Off
+            && !part.split.contains_key(&f.entry)
+            && super::frame::in_range(f.entry)
+        {
             match super::frame::analyze(&Cfg::new(f, blocks, &part.jump_targets)) {
                 Ok(frame) => {
                     let (start, slots) = (self.buf.len(), frame.slots.len());
@@ -1047,8 +1193,14 @@ impl<'a> CodeGen<'a> {
                     *self.frame.borrow_mut() = None;
                     // Each reload re-reads every slot; until reloads are limited to live slots,
                     // cap their code (TC_LIFT_MAX_RELOADS statements, default 5000).
-                    let max: usize = std::env::var("TC_LIFT_MAX_RELOADS").ok().and_then(|v| v.parse().ok()).unwrap_or(5000);
-                    let reloads = self.buf[start..].matches("(fb.wrapping_add(").count().saturating_sub(slots);
+                    let max: usize = std::env::var("TC_LIFT_MAX_RELOADS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(5000);
+                    let reloads = self.buf[start..]
+                        .matches("(fb.wrapping_add(")
+                        .count()
+                        .saturating_sub(slots);
                     if reloads > max {
                         *self.frame_stats.entry("too many reloads").or_default() += 1;
                         self.buf.truncate(start);
@@ -1059,14 +1211,20 @@ impl<'a> CodeGen<'a> {
                         *self.frame_stats.entry("lifted slots").or_default() += slots;
                         return r;
                     }
-                    *self.frame_stats.entry("slot address computed directly").or_default() += 1;
+                    *self
+                        .frame_stats
+                        .entry("slot address computed directly")
+                        .or_default() += 1;
                     self.buf.truncate(start);
                 }
                 Err(why) => {
                     if std::env::var_os("TC_LIFT_WHY").is_some() {
                         eprintln!("frame {:x}: {why}", f.entry);
                         let mut fates = BTreeMap::new();
-                        super::frame::classify_escapes(&Cfg::new(f, blocks, &part.jump_targets), &mut fates);
+                        super::frame::classify_escapes(
+                            &Cfg::new(f, blocks, &part.jump_targets),
+                            &mut fates,
+                        );
                         for (fate, n) in fates {
                             eprintln!("lea-fate {fate}: {n}");
                         }
@@ -1105,16 +1263,41 @@ impl<'a> CodeGen<'a> {
             // wrong: emit the function again against the dynamic stack.
             let start = self.buf.len();
             let flags_in = flags_live_in(f, part, blocks);
-            self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu, flags_in, regs: self.reg_plan(f, part, blocks), structured: false });
+            self.gen_function_mode(
+                f,
+                part,
+                blocks,
+                FnMode {
+                    mmx,
+                    fpu,
+                    flags_in,
+                    regs: self.reg_plan(f, part, blocks),
+                    structured: false,
+                },
+            );
             let text = &self.buf[start..];
             if !(text.contains("fpu_stack_underflow(") || text.contains("fpu_stack_overflow(")) {
                 return true;
             }
-            *self.fpu_fallbacks.entry("reads below the mapped stack").or_default() += 1;
+            *self
+                .fpu_fallbacks
+                .entry("reads below the mapped stack")
+                .or_default() += 1;
             self.buf.truncate(start);
         }
         let flags_in = flags_live_in(f, part, blocks);
-        self.gen_function_mode(f, part, blocks, FnMode { mmx, fpu: None, flags_in, regs: self.reg_plan(f, part, blocks), structured: false });
+        self.gen_function_mode(
+            f,
+            part,
+            blocks,
+            FnMode {
+                mmx,
+                fpu: None,
+                flags_in,
+                regs: self.reg_plan(f, part, blocks),
+                structured: false,
+            },
+        );
         false
     }
 
@@ -1129,7 +1312,10 @@ impl<'a> CodeGen<'a> {
         // TC_STRUCT_RANGE=<lo>-<hi> (hex): structure only functions in [lo, hi), for bisecting.
         if let Ok(r) = std::env::var("TC_STRUCT_RANGE") {
             let parse = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
-            if let Some((lo, hi)) = r.split_once('-').and_then(|(lo, hi)| Some((parse(lo)?, parse(hi)?))) {
+            if let Some((lo, hi)) = r
+                .split_once('-')
+                .and_then(|(lo, hi)| Some((parse(lo)?, parse(hi)?)))
+            {
                 if !(lo..hi).contains(&f.entry) {
                     return Some("outside TC_STRUCT_RANGE");
                 }
@@ -1151,7 +1337,10 @@ impl<'a> CodeGen<'a> {
         let flags = if part.split.contains_key(&f.entry) {
             ctx_flags.to_string()
         } else if mid {
-            format!("if entry == {:#x} {{ LFlags::default() }} else {ctx_flags}", f.entry)
+            format!(
+                "if entry == {:#x} {{ LFlags::default() }} else {ctx_flags}",
+                f.entry
+            )
         } else {
             "LFlags::default()".to_string()
         };
@@ -1168,8 +1357,15 @@ impl<'a> CodeGen<'a> {
             // entering mid-way (rare), all of them.
             for (&d, &bits) in &frame.slots {
                 let load = format!("mem.read::<u{bits}>(fb.wrapping_add({:#x}))", d as u32);
-                let init = if frame.live_at_entry.contains(&d) { load } else { format!("if entry == {e:#x} {{ 0 }} else {{ {load} }}") };
-                self.buf.push_str(&format!("let mut {}: u{bits} = {init};\n", super::frame::slot_name(d)));
+                let init = if frame.live_at_entry.contains(&d) {
+                    load
+                } else {
+                    format!("if entry == {e:#x} {{ 0 }} else {{ {load} }}")
+                };
+                self.buf.push_str(&format!(
+                    "let mut {}: u{bits} = {init};\n",
+                    super::frame::slot_name(d)
+                ));
             }
         }
         if mode.mmx {
@@ -1190,7 +1386,11 @@ impl<'a> CodeGen<'a> {
                 self.line("match entry {");
                 for (d, mut addrs) in by_depth {
                     addrs.sort();
-                    let pats = addrs.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" | ");
+                    let pats = addrs
+                        .iter()
+                        .map(|a| format!("{a:#x}"))
+                        .collect::<Vec<_>>()
+                        .join(" | ");
                     self.line(format!("{pats} => {{ {} }}", Self::fpu_from_ctx(d)));
                 }
                 self.line("_ => {} }");
@@ -1205,7 +1405,13 @@ impl<'a> CodeGen<'a> {
     /// as it reaches a block `f_X` can be entered at. Mid-function entries are rare (return
     /// addresses resumed by the trampoline after a depth bail-out or an unwind, computed
     /// jumps). None if the function can't be structured (the reason is in struct_last).
-    fn gen_structured(&mut self, f: &Func, part: &Partition, blocks: &HashMap<u32, Block>, mode: &mut FnMode) -> Option<()> {
+    fn gen_structured(
+        &mut self,
+        f: &Func,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+        mode: &mut FnMode,
+    ) -> Option<()> {
         let why_log = std::env::var_os("TC_STRUCT_WHY").is_some();
         if let Some(why) = self.struct_skip(f, part) {
             if why_log {
@@ -1237,7 +1443,11 @@ impl<'a> CodeGen<'a> {
                 return None;
             }
         };
-        self.struct_last = if layout.body.contains(": loop {") { "structured, with loops" } else { "structured, loop-free" };
+        self.struct_last = if layout.body.contains(": loop {") {
+            "structured, with loops"
+        } else {
+            "structured, loop-free"
+        };
         if why_log {
             let (mut depth, mut max) = (0usize, 0usize);
             for c in layout.body.chars() {
@@ -1250,14 +1460,28 @@ impl<'a> CodeGen<'a> {
                     _ => {}
                 }
             }
-            eprintln!("struct {e:x}: {}, {} blocks, {} inner, nesting {max}", self.struct_last, f.blocks.len(), layout.inner.len());
+            eprintln!(
+                "struct {e:x}: {}, {} blocks, {} inner, nesting {max}",
+                self.struct_last,
+                f.blocks.len(),
+                layout.inner.len()
+            );
         }
-        self.line(format!("#[allow(unused_labels)]\npub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{"));
+        self.line(format!(
+            "#[allow(unused_labels)]\npub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{"
+        ));
         self.gen_hook(f);
         if !layout.inner.is_empty() {
             // Before the prologue, which takes an entry's x87 values off the dynamic stack.
-            let pats = layout.inner.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" | ");
-            self.line(format!("if entry != {e:#x} && matches!(entry, {pats}) {{ return {name}_r(ctx, entry); }}"));
+            let pats = layout
+                .inner
+                .iter()
+                .map(|a| format!("{a:#x}"))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            self.line(format!(
+                "if entry != {e:#x} && matches!(entry, {pats}) {{ return {name}_r(ctx, entry); }}"
+            ));
         }
         self.gen_prologue(f, part, mode, true);
         self.buf.push_str(&layout.body);
@@ -1265,7 +1489,9 @@ impl<'a> CodeGen<'a> {
         if layout.inner.is_empty() {
             return Some(());
         }
-        self.line(format!("#[cold]\n#[inline(never)]\nfn {name}_r(ctx: &mut Context, entry: u32) -> u32 {{"));
+        self.line(format!(
+            "#[cold]\n#[inline(never)]\nfn {name}_r(ctx: &mut Context, entry: u32) -> u32 {{"
+        ));
         self.gen_prologue(f, part, mode, true);
         self.line("loop { match pc {");
         let inner: BTreeSet<u32> = layout.inner.iter().copied().collect();
@@ -1282,8 +1508,14 @@ impl<'a> CodeGen<'a> {
                     ),
                     None => String::new(),
                 };
-                let trace = if std::env::var_os("TC_STRUCT_TRACE").is_some() { format!("eprintln!(\"handoff {name} {t:#x}\");") } else { String::new() };
-                format!("{spill} ctx.cpu.flags = flags.to_flags(); {fpu} {trace} return {name}(ctx, {t:#x});")
+                let trace = if std::env::var_os("TC_STRUCT_TRACE").is_some() {
+                    format!("eprintln!(\"handoff {name} {t:#x}\");")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{spill} ctx.cpu.flags = flags.to_flags(); {fpu} {trace} return {name}(ctx, {t:#x});"
+                )
             };
             let c = structure::switch(&code[&b], handoff);
             let c: Vec<&str> = c.lines().map(|l| l.trim_end()).collect();
@@ -1297,7 +1529,10 @@ impl<'a> CodeGen<'a> {
 
     /// TC_HOOK=<hex address>[,...]: benchmark hook (runtime hookbench.rs, native only).
     fn gen_hook(&mut self, f: &Func) {
-        if std::env::var("TC_HOOK").is_ok_and(|v| v.split(',').any(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16) == Ok(f.entry))) {
+        if std::env::var("TC_HOOK").is_ok_and(|v| {
+            v.split(',')
+                .any(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16) == Ok(f.entry))
+        }) {
             let e = f.entry;
             self.line(format!("if entry == {e:#x} {{ entry_hook(ctx, {e:#x}); }}"));
         }
@@ -1318,16 +1553,33 @@ impl<'a> CodeGen<'a> {
         // Every remaining full sync (entry, exits, instructions run on ctx) moves only the
         // registers this function keeps in locals: ctx holds the others (regmask.rs).
         if let Some((local, _)) = &mode.regs {
-            let text = self.buf.split_off(start)
-                .replace("Regs::entry(&ctx.cpu.regs)", &format!("Regs::entry_m::<{local:#x}>(&ctx.cpu.regs)"))
-                .replace("regs.spill(&mut ctx.cpu.regs)", &format!("regs.spill_m::<{local:#x}>(&mut ctx.cpu.regs)"))
-                .replace("regs.reload(&ctx.cpu.regs)", &format!("regs.reload_m::<{local:#x}>(&ctx.cpu.regs)"));
+            let text = self
+                .buf
+                .split_off(start)
+                .replace(
+                    "Regs::entry(&ctx.cpu.regs)",
+                    &format!("Regs::entry_m::<{local:#x}>(&ctx.cpu.regs)"),
+                )
+                .replace(
+                    "regs.spill(&mut ctx.cpu.regs)",
+                    &format!("regs.spill_m::<{local:#x}>(&mut ctx.cpu.regs)"),
+                )
+                .replace(
+                    "regs.reload(&ctx.cpu.regs)",
+                    &format!("regs.reload_m::<{local:#x}>(&ctx.cpu.regs)"),
+                );
             self.buf.push_str(&text);
         }
     }
 
     /// The dispatcher form: `loop { match pc { ... } }` over every block.
-    fn gen_dispatcher(&mut self, f: &Func, part: &Partition, blocks: &HashMap<u32, Block>, mode: &FnMode) {
+    fn gen_dispatcher(
+        &mut self,
+        f: &Func,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+        mode: &FnMode,
+    ) {
         self.line(format!(
             "pub fn {}(ctx: &mut Context, entry: u32) -> u32 {{",
             Self::func_name(f.entry)
@@ -1337,14 +1589,25 @@ impl<'a> CodeGen<'a> {
         self.line("loop { match pc {");
         // Inner loops get an arm of their own with a nested dispatch (dataflow::inner_loops);
         // TC_INNER_LOOPS=<max blocks>, 0 for none.
-        let max: usize = std::env::var("TC_INNER_LOOPS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+        let max: usize = std::env::var("TC_INNER_LOOPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(32);
         let loops = super::dataflow::inner_loops(&Cfg::new(f, blocks, &part.jump_targets), max);
-        let in_loop: HashMap<u32, usize> = loops.iter().enumerate().flat_map(|(i, l)| l.iter().map(move |&b| (b, i))).collect();
+        let in_loop: HashMap<u32, usize> = loops
+            .iter()
+            .enumerate()
+            .flat_map(|(i, l)| l.iter().map(move |&b| (b, i)))
+            .collect();
         for &b in &f.blocks {
             match in_loop.get(&b) {
                 None => self.gen_func_block(f, part, mode, blocks, b),
                 Some(&i) if loops[i][0] == b => {
-                    let pats = loops[i].iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" | ");
+                    let pats = loops[i]
+                        .iter()
+                        .map(|a| format!("{a:#x}"))
+                        .collect::<Vec<_>>()
+                        .join(" | ");
                     self.line(format!("{pats} => loop {{ match pc {{"));
                     for &lb in &loops[i] {
                         self.gen_func_block(f, part, mode, blocks, lb);

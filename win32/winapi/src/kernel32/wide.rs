@@ -6,7 +6,10 @@ use std::io::{Seek, SeekFrom};
 
 use runtime::Context;
 
-use super::file::{CreationDisposition, FindEntry, FindHandle, create_file, current_dir_win, find_entries, resolve_path};
+use super::file::{
+    CreationDisposition, FindEntry, FindHandle, create_file, current_dir_win, find_entries,
+    resolve_path,
+};
 use super::{Object, io_error_code, lock, set_last_error};
 use crate::Ptr;
 
@@ -55,7 +58,11 @@ pub fn GetCurrentDirectoryW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
-    ok_or_error(host::fs::set_current_dir(&resolve_path(&name)), "SetCurrentDirectoryW", &name)
+    ok_or_error(
+        host::fs::set_current_dir(&resolve_path(&name)),
+        "SetCurrentDirectoryW",
+        &name,
+    )
 }
 
 fn file_attributes(name: &str) -> u32 {
@@ -64,7 +71,11 @@ fn file_attributes(name: &str) -> u32 {
         set_last_error(2); // ERROR_FILE_NOT_FOUND
         return INVALID_FILE_ATTRIBUTES;
     }
-    if host::fs::is_dir(&path) { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL }
+    if host::fs::is_dir(&path) {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    }
 }
 
 #[win32_derive::dllexport]
@@ -119,7 +130,8 @@ pub fn GetFileSize(ctx: &mut Context, hFile: crate::HANDLE, lpFileSizeHigh: Ptr<
     let _ = file.seek(SeekFrom::Start(pos));
     drop(kernel32);
     if lpFileSizeHigh.addr != 0 {
-        ctx.memory.write::<u32>(lpFileSizeHigh.addr, (len >> 32) as u32);
+        ctx.memory
+            .write::<u32>(lpFileSizeHigh.addr, (len >> 32) as u32);
     }
     len as u32
 }
@@ -145,7 +157,11 @@ fn find_data_w(entry: &FindEntry) -> WIN32_FIND_DATAW {
         cFileName[i] = u;
     }
     WIN32_FIND_DATAW {
-        dwFileAttributes: if entry.is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL },
+        dwFileAttributes: if entry.is_dir {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        },
         ftCreationTime: [0; 2],
         ftLastAccessTime: [0; 2],
         ftLastWriteTime: [0; 2],
@@ -169,8 +185,12 @@ pub fn FindFirstFileW(
     if entries.is_empty() {
         return crate::HANDLE::invalid();
     }
-    lpFindFileData.write(&mut ctx.memory, find_data_w(&entries[0])).unwrap();
-    lock().objects.add(Object::FindHandle(FindHandle { entries, index: 1 }))
+    lpFindFileData
+        .write(&mut ctx.memory, find_data_w(&entries[0]))
+        .unwrap();
+    lock()
+        .objects
+        .add(Object::FindHandle(FindHandle { entries, index: 1 }))
 }
 
 #[win32_derive::dllexport]
@@ -197,7 +217,12 @@ pub fn FindNextFileW(
 }
 
 #[win32_derive::dllexport]
-pub fn GetEnvironmentVariableW(ctx: &mut Context, lpName: Ptr<u16>, lpBuffer: Ptr<u16>, nSize: u32) -> u32 {
+pub fn GetEnvironmentVariableW(
+    ctx: &mut Context,
+    lpName: Ptr<u16>,
+    lpBuffer: Ptr<u16>,
+    nSize: u32,
+) -> u32 {
     // The guest's environment is just what's passed as THESEUS_ENV_<name> (see host::env_var);
     // the host's own variables (PATH, TEMP...) mean nothing to Windows code.
     let name = ctx.memory.read_wstr(lpName.addr).to_string_lossy();
@@ -216,33 +241,61 @@ pub fn GetEnvironmentVariableW(ctx: &mut Context, lpName: Ptr<u16>, lpBuffer: Pt
 }
 
 #[win32_derive::dllexport]
-pub fn CreateDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>, _lpSecurityAttributes: u32) -> bool {
+pub fn CreateDirectoryA(
+    ctx: &mut Context,
+    lpPathName: Ptr<u8>,
+    _lpSecurityAttributes: u32,
+) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    ok_or_error(host::fs::create_dir(&resolve_path(&name)), "CreateDirectoryA", &name)
+    ok_or_error(
+        host::fs::create_dir(&resolve_path(&name)),
+        "CreateDirectoryA",
+        &name,
+    )
 }
 
 #[win32_derive::dllexport]
-pub fn CreateDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>, _lpSecurityAttributes: u32) -> bool {
+pub fn CreateDirectoryW(
+    ctx: &mut Context,
+    lpPathName: Ptr<u16>,
+    _lpSecurityAttributes: u32,
+) -> bool {
     let name = wstr(ctx, lpPathName);
-    ok_or_error(host::fs::create_dir(&resolve_path(&name)), "CreateDirectoryW", &name)
+    ok_or_error(
+        host::fs::create_dir(&resolve_path(&name)),
+        "CreateDirectoryW",
+        &name,
+    )
 }
 
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    ok_or_error(host::fs::remove_dir(&resolve_path(&name)), "RemoveDirectoryA", &name)
+    ok_or_error(
+        host::fs::remove_dir(&resolve_path(&name)),
+        "RemoveDirectoryA",
+        &name,
+    )
 }
 
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
-    ok_or_error(host::fs::remove_dir(&resolve_path(&name)), "RemoveDirectoryW", &name)
+    ok_or_error(
+        host::fs::remove_dir(&resolve_path(&name)),
+        "RemoveDirectoryW",
+        &name,
+    )
 }
 
 #[win32_derive::dllexport]
 pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpFileName);
-    ok_or_error(host::fs::remove_file(&resolve_path(&name)), "DeleteFileW", &name)
+    ok_or_error(
+        host::fs::remove_file(&resolve_path(&name)),
+        "DeleteFileW",
+        &name,
+    )
 }
 
 /// MoveFile/MoveFileEx: rename, replacing an existing target only when asked to.
@@ -260,7 +313,10 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
 
 #[win32_derive::dllexport]
 pub fn MoveFileA(ctx: &mut Context, lpExistingFileName: Ptr<u8>, lpNewFileName: Ptr<u8>) -> bool {
-    let (from, to) = (ctx.memory.read_str(lpExistingFileName.addr), ctx.memory.read_str(lpNewFileName.addr));
+    let (from, to) = (
+        ctx.memory.read_str(lpExistingFileName.addr),
+        ctx.memory.read_str(lpNewFileName.addr),
+    );
     move_file(&from, &to, false)
 }
 
@@ -294,7 +350,11 @@ pub fn CopyFileW(
         set_last_error(80); // ERROR_FILE_EXISTS
         return false;
     }
-    ok_or_error(host::fs::copy(&resolve_path(&from), &dst), "CopyFileW", &from)
+    ok_or_error(
+        host::fs::copy(&resolve_path(&from), &dst),
+        "CopyFileW",
+        &from,
+    )
 }
 
 #[win32_derive::dllexport]

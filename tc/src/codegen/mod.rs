@@ -173,7 +173,10 @@ impl<'a> CodeGen<'a> {
         let frame = self.frame.borrow();
         let frame = frame.as_ref()?;
         let mem = (0..instr.op_count()).any(|n| instr.op_kind(n) == iced_x86::OpKind::Memory);
-        if !mem || instr.memory_base() != iced_x86::Register::EBP || instr.memory_index() != iced_x86::Register::None {
+        if !mem
+            || instr.memory_base() != iced_x86::Register::EBP
+            || instr.memory_index() != iced_x86::Register::None
+        {
             return None;
         }
         let d = instr.memory_displacement32() as i32;
@@ -212,7 +215,10 @@ impl<'a> CodeGen<'a> {
             _ => return set_mem(typ.into(), self.gen_addr(instr), expr),
         };
         // Written through: guest memory is always current (see frame.rs).
-        let through = format!(" ctx.memory.write::<{typ}>({}, v);", self.gen_addr_raw(instr));
+        let through = format!(
+            " ctx.memory.write::<{typ}>({}, v);",
+            self.gen_addr_raw(instr)
+        );
         format!("{{ let v: {typ} = {expr}; {name} = {bits_of};{through} }}")
     }
 }
@@ -230,20 +236,26 @@ impl<'a> CodeGen<'a> {
     /// are. Such code may patch its own operands (UE1's Fire.dll writes table addresses into
     /// its span loops), so they're read from guest memory at run time instead of baked in.
     fn smc_offsets(&self, instr: &iced_x86::Instruction) -> Option<iced_x86::ConstantOffsets> {
-        let Module::Windows(m) = self.module else { return None };
+        let Module::Windows(m) = self.module else {
+            return None;
+        };
         let ip = instr.ip32();
         if !m.writable.iter().any(|r| r.contains(&ip)) {
             return None;
         }
         let bytes = &self.mem.bytes[ip as usize..ip as usize + instr.len()];
-        let mut d = iced_x86::Decoder::with_ip(32, bytes, ip as u64, iced_x86::DecoderOptions::NONE);
+        let mut d =
+            iced_x86::Decoder::with_ip(32, bytes, ip as u64, iced_x86::DecoderOptions::NONE);
         let i = d.decode();
         Some(d.get_constant_offsets(&i))
     }
 
     /// A patchable constant: the bytes at `offset` within the instruction, as `typ`.
     fn smc_read(instr: &iced_x86::Instruction, offset: usize, typ: &str) -> String {
-        format!("ctx.memory.read::<{typ}>({:#x})", instr.ip32() + offset as u32)
+        format!(
+            "ctx.memory.read::<{typ}>({:#x})",
+            instr.ip32() + offset as u32
+        )
     }
 
     pub fn get_op(&self, instr: &iced_x86::Instruction, n: u32) -> String {
@@ -254,8 +266,12 @@ impl<'a> CodeGen<'a> {
                 Immediate8 => return Self::smc_read(instr, o, "u8"),
                 Immediate16 => return Self::smc_read(instr, o, "u16"),
                 Immediate32 => return Self::smc_read(instr, o, "u32"),
-                Immediate8to16 => return format!("({} as i8 as i16 as u16)", Self::smc_read(instr, o, "u8")),
-                Immediate8to32 => return format!("({} as i8 as i32 as u32)", Self::smc_read(instr, o, "u8")),
+                Immediate8to16 => {
+                    return format!("({} as i8 as i16 as u16)", Self::smc_read(instr, o, "u8"));
+                }
+                Immediate8to32 => {
+                    return format!("({} as i8 as i32 as u32)", Self::smc_read(instr, o, "u8"));
+                }
                 _ => {}
             }
         }
@@ -625,11 +641,19 @@ regs.esp = {stack_pointer:#x};
 
     /// Function mode counterpart of gen_blocks: one Rust function per recovered x86 function.
     fn gen_funcs(&mut self, outdir: &str) -> Result<Vec<String>> {
-        if self.blocks.values().any(|b| matches!(b.ty, BlockType::Extern(_))) {
+        if self
+            .blocks
+            .values()
+            .any(|b| matches!(b.ty, BlockType::Extern(_)))
+        {
             bail!("--extern blocks are not supported with --functions");
         }
         let blocks = self.blocks;
-        let part = func::partition(blocks, self.jump_targets, self.module.entry_point().to_addr());
+        let part = func::partition(
+            blocks,
+            self.jump_targets,
+            self.module.entry_point().to_addr(),
+        );
         log::info!(
             "functions: {} functions, {} blocks ({} emitted incl. shared)",
             part.funcs.len(),
@@ -639,10 +663,21 @@ regs.esp = {stack_pointer:#x};
         let ret_depths = func::ret_depths(&part, blocks);
         // Register masks (regmask.rs); TC_REGMASK=0 for full spills. Not combined with frame
         // lifting or --abi-trust, which have their own spill rules.
-        if self.lift == frame::Lift::Off && !self.abi_trust && std::env::var("TC_REGMASK").map_or(true, |v| v != "0") && std::env::var("TC_ABI").as_deref() != Ok("check") {
+        if self.lift == frame::Lift::Off
+            && !self.abi_trust
+            && std::env::var("TC_REGMASK").map_or(true, |v| v != "0")
+            && std::env::var("TC_ABI").as_deref() != Ok("check")
+        {
             self.reg_writes = regmask::writes(&part, blocks);
-            let all = self.reg_writes.values().filter(|&&w| w == regmask::ALL).count();
-            log::info!("regmask: {} functions, {all} may change every register", self.reg_writes.len());
+            let all = self
+                .reg_writes
+                .values()
+                .filter(|&&w| w == regmask::ALL)
+                .count();
+            log::info!(
+                "regmask: {} functions, {all} may change every register",
+                self.reg_writes.len()
+            );
         }
         let module_buf = std::mem::take(&mut self.buf);
         let mut boundaries = vec![0usize];
@@ -682,25 +717,40 @@ regs.esp = {stack_pointer:#x};
             .map(|(&a, b)| (a, b.name()))
             .collect();
         builtins.sort();
-        self.line(format!("const BLOCKS: [(u32, ContFn); {}] = [", builtins.len() + 1));
+        self.line(format!(
+            "const BLOCKS: [(u32, ContFn); {}] = [",
+            builtins.len() + 1
+        ));
         for (addr, name) in &builtins {
             self.line(format!("({addr:#x}, {name}),"));
         }
         self.line("(runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),");
-        self.line("];
-");
-        self.line(format!("const FUNCS: [(u32, FuncFn); {}] = [", part.owner.len()));
+        self.line(
+            "];
+",
+        );
+        self.line(format!(
+            "const FUNCS: [(u32, FuncFn); {}] = [",
+            part.owner.len()
+        ));
         for (addr, owner) in &part.owner {
             self.line(format!("({addr:#x}, {}),", Self::func_name(*owner)));
         }
-        self.line("];
-");
+        self.line(
+            "];
+",
+        );
         Ok(parts)
     }
 
     /// Write generated functions to the module buffer, or split them across
     /// `generated/part_NN.rs` at the given boundaries once they get large.
-    fn write_parts(&mut self, outdir: &str, blocks_text: String, boundaries: &[usize]) -> Result<Vec<String>> {
+    fn write_parts(
+        &mut self,
+        outdir: &str,
+        blocks_text: String,
+        boundaries: &[usize],
+    ) -> Result<Vec<String>> {
         const MAX_PART_BYTES: usize = 512 << 10;
         if blocks_text.len() <= MAX_PART_BYTES {
             self.buf.push_str(&blocks_text);
@@ -729,13 +779,18 @@ regs.esp = {stack_pointer:#x};
             let work = || -> Result<()> {
                 loop {
                     let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(range) = ranges.get(k) else { return Ok(()) };
+                    let Some(range) = ranges.get(k) else {
+                        return Ok(());
+                    };
                     let path = format!("{outdir}/src/generated/{}.rs", parts[k]);
                     let text = format!("{}\n{}", PART_HEADER, &blocks_text[range.clone()]);
-                    write_if_changed(&path, rustfmt(&text)?.as_bytes()).map_err(|err| anyhow!("write {path}: {err}"))?;
+                    write_if_changed(&path, rustfmt(&text)?.as_bytes())
+                        .map_err(|err| anyhow!("write {path}: {err}"))?;
                 }
             };
-            let handles: Vec<_> = (0..threads.min(ranges.len())).map(|_| scope.spawn(work)).collect();
+            let handles: Vec<_> = (0..threads.min(ranges.len()))
+                .map(|_| scope.spawn(work))
+                .collect();
             handles.into_iter().try_for_each(|h| h.join().unwrap())
         })?;
 
@@ -771,7 +826,9 @@ regs.esp = {stack_pointer:#x};
 
     /// With --stub-imports, a module of import functions that panic when called.
     fn gen_stub_imports(&mut self) {
-        let Module::Windows(module) = self.module else { return };
+        let Module::Windows(module) = self.module else {
+            return;
+        };
         let mut names: Vec<&str> = module
             .imports
             .iter()
@@ -819,11 +876,19 @@ regs.esp = {stack_pointer:#x};
                 bail!("--layout requires --functions");
             }
             let me = &layout.modules[*index];
-            let entry = if m.entry_point == m.image_base { 0 } else { m.entry_point };
+            let entry = if m.entry_point == m.image_base {
+                0
+            } else {
+                m.entry_point
+            };
             if entry != 0 && !self.blocks.contains_key(&entry) {
                 bail!("entry point {entry:x} not found in parsed blocks");
             }
-            let name = std::path::Path::new(&me.file).file_name().unwrap().to_string_lossy().to_string();
+            let name = std::path::Path::new(&me.file)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
             let mut deps: Vec<&str> = m
                 .imports
                 .iter()
@@ -834,10 +899,15 @@ regs.esp = {stack_pointer:#x};
             deps.dedup();
             let mut exports = m.export_names.clone();
             exports.sort();
-            let exports: String =
-                exports.iter().map(|(n, a)| format!("({n:?}, {a:#x}),")).collect();
-            let ordinals: String =
-                m.export_ordinals.iter().map(|(n, a)| format!("({n}, {a:#x}),")).collect();
+            let exports: String = exports
+                .iter()
+                .map(|(n, a)| format!("({n:?}, {a:#x}),"))
+                .collect();
+            let ordinals: String = m
+                .export_ordinals
+                .iter()
+                .map(|(n, a)| format!("({n}, {a:#x}),"))
+                .collect();
             let res = m.resources.clone().unwrap_or(0..0);
             self.line(format!(
                 "pub static MODULE: runtime::ModuleData = runtime::ModuleData {{
@@ -863,18 +933,21 @@ regs.esp = {stack_pointer:#x};
                 re = res.end,
             ));
         } else {
-        let entry_addr = self.module.entry_point().to_addr();
-        let entry_point = self
-            .blocks
-            .get(&entry_addr)
-            .ok_or_else(|| anyhow!("entry point {entry_addr:x} not found in parsed blocks"))?;
-        let (entry_cont, funcs) = if self.functions {
-            (format!("Cont(Context::enter_func, {entry_addr:#x})"), "&FUNCS")
-        } else {
-            (format!("Cont({}, 0)", entry_point.name()), "&[]")
-        };
-        self.line(format!(
-            "pub const EXEDATA: EXEData = EXEData {{
+            let entry_addr = self.module.entry_point().to_addr();
+            let entry_point = self
+                .blocks
+                .get(&entry_addr)
+                .ok_or_else(|| anyhow!("entry point {entry_addr:x} not found in parsed blocks"))?;
+            let (entry_cont, funcs) = if self.functions {
+                (
+                    format!("Cont(Context::enter_func, {entry_addr:#x})"),
+                    "&FUNCS",
+                )
+            } else {
+                (format!("Cont({}, 0)", entry_point.name()), "&[]")
+            };
+            self.line(format!(
+                "pub const EXEDATA: EXEData = EXEData {{
             image_base: {image_base:#x},
             resources: {res_start:#x}..{res_end:#x},
             blocks: &BLOCKS,
@@ -882,10 +955,10 @@ regs.esp = {stack_pointer:#x};
             entry_point: {entry_cont},
             funcs: {funcs},
         }};\n\n",
-            image_base = self.module.image_base(),
-            res_start = resources.start,
-            res_end = resources.end,
-        ));
+                image_base = self.module.image_base(),
+                res_start = resources.start,
+                res_end = resources.end,
+            ));
         }
 
         std::fs::create_dir_all(format!("{outdir}/src"))?;

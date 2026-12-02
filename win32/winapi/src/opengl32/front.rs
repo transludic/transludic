@@ -71,7 +71,9 @@ fn change(f: impl FnOnce(&mut Gl)) {
     })
 }
 
-const IDENTITY: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+const IDENTITY: [f32; 16] = [
+    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+];
 
 /// Column-major a * b, as GL composes matrices.
 fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
@@ -119,7 +121,11 @@ impl Gl {
     }
 
     fn matrix(&mut self) -> &mut [f32; 16] {
-        if self.matrix_mode == GL_PROJECTION { &mut self.projection } else { &mut self.modelview }
+        if self.matrix_mode == GL_PROJECTION {
+            &mut self.projection
+        } else {
+            &mut self.modelview
+        }
     }
 
     fn mult_matrix(&mut self, m: &[f32; 16]) {
@@ -133,16 +139,23 @@ impl Gl {
         let tri = |p: &mut Vec<Vertex>, a: usize, b: usize, c: usize| p.extend([v[a], v[b], v[c]]);
         let p = &mut self.pending;
         match mode {
-            4 => p.extend_from_slice(&v[..n / 3 * 3]),              // GL_TRIANGLES
+            4 => p.extend_from_slice(&v[..n / 3 * 3]), // GL_TRIANGLES
             6 | 9 => (1..n.saturating_sub(1)).for_each(|i| tri(p, 0, i, i + 1)), // FAN, POLYGON
-            5 => (0..n.saturating_sub(2)).for_each(|i| {             // TRIANGLE_STRIP
-                if i % 2 == 0 { tri(p, i, i + 1, i + 2) } else { tri(p, i + 1, i, i + 2) }
+            5 => (0..n.saturating_sub(2)).for_each(|i| {
+                // TRIANGLE_STRIP
+                if i % 2 == 0 {
+                    tri(p, i, i + 1, i + 2)
+                } else {
+                    tri(p, i + 1, i, i + 2)
+                }
             }),
-            7 => (0..n / 4).for_each(|q| {                            // QUADS
+            7 => (0..n / 4).for_each(|q| {
+                // QUADS
                 tri(p, 4 * q, 4 * q + 1, 4 * q + 2);
                 tri(p, 4 * q, 4 * q + 2, 4 * q + 3);
             }),
-            8 => (0..n.saturating_sub(2) / 2).for_each(|q| {          // QUAD_STRIP
+            8 => (0..n.saturating_sub(2) / 2).for_each(|q| {
+                // QUAD_STRIP
                 let i = 2 * q;
                 tri(p, i, i + 1, i + 3);
                 tri(p, i, i + 3, i + 2);
@@ -152,7 +165,18 @@ impl Gl {
     }
 
     fn vertex(&mut self, x: f32, y: f32, z: f32, w: f32) {
-        let v = [x, y, z, w, self.uv[0], self.uv[1], self.color[0], self.color[1], self.color[2], self.color[3]];
+        let v = [
+            x,
+            y,
+            z,
+            w,
+            self.uv[0],
+            self.uv[1],
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            self.color[3],
+        ];
         if let Some((_, vs)) = &mut self.immediate {
             vs.push(v);
         }
@@ -165,7 +189,11 @@ fn read_array(ctx: &Context, a: &Array, i: u32, out: &mut [f32]) {
         GL_UNSIGNED_BYTE => 1,
         _ => 4,
     };
-    let stride = if a.stride != 0 { a.stride } else { a.size * elem };
+    let stride = if a.stride != 0 {
+        a.stride
+    } else {
+        a.size * elem
+    };
     let base = a.ptr + i * stride;
     for k in 0..a.size.min(out.len() as u32) {
         out[k as usize] = match a.ty {
@@ -212,7 +240,16 @@ pub fn swap_buffers(ctx: &mut Context) {
 
 /// glReadPixels, for RGBA bytes (what OpenGlDrv reads for screenshots, such as a saved game's
 /// picture).
-pub fn read_pixels(ctx: &mut Context, x: i32, y: i32, width: i32, height: i32, format: u32, ty: u32, pixels: u32) {
+pub fn read_pixels(
+    ctx: &mut Context,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
     if format != glow::RGBA || ty != glow::UNSIGNED_BYTE || width <= 0 || height <= 0 {
         log::warn!("glReadPixels: format {format:#x} type {ty:#x} {width}x{height} not supported");
         return;
@@ -330,14 +367,23 @@ fn set_client_state(array: u32, on: bool) {
 }
 
 fn set_pointer(which: u32, size: i32, ty: u32, stride: i32, ptr: u32) {
-    let a = Array { enabled: false, size: size as u32, ty, stride: stride as u32, ptr };
+    let a = Array {
+        enabled: false,
+        size: size as u32,
+        ty,
+        stride: stride as u32,
+        ptr,
+    };
     with(|g| {
         let slot = match which {
             GL_VERTEX_ARRAY => &mut g.vertex_array,
             GL_COLOR_ARRAY => &mut g.color_array,
             _ => &mut g.uv_array,
         };
-        *slot = Array { enabled: slot.enabled, ..a };
+        *slot = Array {
+            enabled: slot.enabled,
+            ..a
+        };
     });
 }
 
@@ -374,7 +420,9 @@ pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
                 if g.color_array.enabled {
                     read_array(ctx, &g.color_array, i, &mut c);
                 }
-                [pos[0], pos[1], pos[2], pos[3], uv[0], uv[1], c[0], c[1], c[2], c[3]]
+                [
+                    pos[0], pos[1], pos[2], pos[3], uv[0], uv[1], c[0], c[1], c[2], c[3],
+                ]
             })
             .collect();
         g.add(mode, &vs);
@@ -397,7 +445,11 @@ fn set_cap(cap: u32, on: bool) {
         GL_ALPHA_TEST => g.alpha_test = on,
         c if GLES_CAPS.contains(&c) => unsafe {
             use glow::HasContext;
-            if on { g.r.gl.enable(c) } else { g.r.gl.disable(c) }
+            if on {
+                g.r.gl.enable(c)
+            } else {
+                g.r.gl.disable(c)
+            }
         },
         _ => {}
     });
@@ -420,7 +472,9 @@ pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
 
 #[win32_derive::dllexport]
 pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
-    let names: Vec<u32> = (0..n.max(0) as u32).map(|i| ctx.memory.read::<u32>(textures + 4 * i)).collect();
+    let names: Vec<u32> = (0..n.max(0) as u32)
+        .map(|i| ctx.memory.read::<u32>(textures + 4 * i))
+        .collect();
     change(|g| names.iter().for_each(|&t| g.r.delete_texture(t)));
 }
 
@@ -453,7 +507,11 @@ fn stats(event: Option<u64>) {
         match event {
             Some(n) => c.set((frames, uploads + 1, texels + n)),
             None if frames + 1 == 100 => {
-                log::info!("OpenGL: per frame: {} texture uploads, {} texels", uploads / 100, texels / 100);
+                log::info!(
+                    "OpenGL: per frame: {} texture uploads, {} texels",
+                    uploads / 100,
+                    texels / 100
+                );
                 c.set((0, 0, 0));
             }
             None => c.set((frames + 1, uploads, texels)),
@@ -461,14 +519,24 @@ fn stats(event: Option<u64>) {
     });
 }
 
-fn upload(ctx: &Context, level: i32, offset: Option<(i32, i32)>, w: i32, h: i32, format: u32, ty: u32, pixels: u32) {
+fn upload(
+    ctx: &Context,
+    level: i32,
+    offset: Option<(i32, i32)>,
+    w: i32,
+    h: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
     let Some(bpp) = format_bytes(format, ty) else {
         log::warn!("OpenGL: texture format {format:#x}/{ty:#x} not supported");
         return;
     };
     stats(Some((w * h) as u64));
     let row = (w as u32 * bpp + 3) & !3; // GL_UNPACK_ALIGNMENT 4
-    let data = (pixels != 0).then(|| &ctx.memory.bytes[pixels as usize..][..(row * h as u32) as usize]);
+    let data =
+        (pixels != 0).then(|| &ctx.memory.bytes[pixels as usize..][..(row * h as u32) as usize]);
     change(|g| {
         let name = g.bound;
         g.r.upload(name, level, offset, w, h, format, data)
@@ -476,12 +544,34 @@ fn upload(ctx: &Context, level: i32, offset: Option<(i32, i32)>, w: i32, h: i32,
 }
 
 #[win32_derive::dllexport]
-pub fn glTexImage2D(ctx: &mut Context, target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, ty: u32, pixels: u32) {
+pub fn glTexImage2D(
+    ctx: &mut Context,
+    target: u32,
+    level: i32,
+    internal: i32,
+    w: i32,
+    h: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
     upload(ctx, level, None, w, h, format, ty, pixels);
 }
 
 #[win32_derive::dllexport]
-pub fn glTexSubImage2D(ctx: &mut Context, target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, pixels: u32) {
+pub fn glTexSubImage2D(
+    ctx: &mut Context,
+    target: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
     upload(ctx, level, Some((x, y)), w, h, format, ty, pixels);
 }
 
@@ -518,10 +608,22 @@ pub fn glMultMatrixf(ctx: &mut Context, m: u32) {
 #[win32_derive::dllexport]
 pub fn glFrustum(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) {
     let m = [
-        2. * n / (r - l), 0., 0., 0.,
-        0., 2. * n / (t - b), 0., 0.,
-        (r + l) / (r - l), (t + b) / (t - b), -(f + n) / (f - n), -1.,
-        0., 0., -2. * f * n / (f - n), 0.,
+        2. * n / (r - l),
+        0.,
+        0.,
+        0.,
+        0.,
+        2. * n / (t - b),
+        0.,
+        0.,
+        (r + l) / (r - l),
+        (t + b) / (t - b),
+        -(f + n) / (f - n),
+        -1.,
+        0.,
+        0.,
+        -2. * f * n / (f - n),
+        0.,
     ]
     .map(|x| x as f32);
     change(|g| g.mult_matrix(&m));
@@ -530,10 +632,22 @@ pub fn glFrustum(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: 
 #[win32_derive::dllexport]
 pub fn glOrtho(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) {
     let m = [
-        2. / (r - l), 0., 0., 0.,
-        0., 2. / (t - b), 0., 0.,
-        0., 0., -2. / (f - n), 0.,
-        -(r + l) / (r - l), -(t + b) / (t - b), -(f + n) / (f - n), 1.,
+        2. / (r - l),
+        0.,
+        0.,
+        0.,
+        0.,
+        2. / (t - b),
+        0.,
+        0.,
+        0.,
+        0.,
+        -2. / (f - n),
+        0.,
+        -(r + l) / (r - l),
+        -(t + b) / (t - b),
+        -(f + n) / (f - n),
+        1.,
     ]
     .map(|x| x as f32);
     change(|g| g.mult_matrix(&m));

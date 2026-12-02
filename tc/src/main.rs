@@ -141,8 +141,10 @@ fn run() -> anyhow::Result<()> {
             anyhow::bail!("--emit-builtins needs --layout and --builtins");
         };
         let layout = tc::layout::Layout::load(layout)?;
-        let have: std::collections::HashSet<String> =
-            std::fs::read_to_string(have)?.lines().map(|l| l.trim().to_string()).collect();
+        let have: std::collections::HashSet<String> = std::fs::read_to_string(have)?
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect();
         std::fs::write(out, layout.emit_builtins(&have))?;
         return Ok(());
     }
@@ -162,7 +164,11 @@ fn run() -> anyhow::Result<()> {
                 .position(|m| std::fs::canonicalize(&m.file).ok().as_ref() == Some(&me))
                 .ok_or_else(|| anyhow!("{} is not in the layout {path}", args.exe))?;
             base = Some(layout.modules[index].base);
-            log::info!("layout: {} at {:#x}", layout.modules[index].stem, layout.modules[index].base);
+            log::info!(
+                "layout: {} at {:#x}",
+                layout.modules[index].stem,
+                layout.modules[index].base
+            );
             state.layout = Some((layout, index));
         }
         state.module = tc::exe::load_exe_at(&mut state.mem, buf, None, base);
@@ -170,8 +176,10 @@ fn run() -> anyhow::Result<()> {
         if args.stub_imports {
             state.stub_imports(None);
         } else if let (Some(path), None) = (&args.builtins, &args.layout) {
-            let have: std::collections::HashSet<String> =
-                std::fs::read_to_string(path)?.lines().map(|l| l.trim().to_string()).collect();
+            let have: std::collections::HashSet<String> = std::fs::read_to_string(path)?
+                .lines()
+                .map(|l| l.trim().to_string())
+                .collect();
             state.stub_imports(Some(&have));
         }
         state.init_imports();
@@ -246,8 +254,16 @@ fn run() -> anyhow::Result<()> {
 
     let mut candidates = Vec::new();
     if let Module::Windows(m) = &state.module {
-        entry_points.extend(m.exports.iter().map(|&a| tc::EntryPoint::Single(IP::Flat(a))));
-        entry_points.extend(m.reloc_entries.iter().map(|&a| tc::EntryPoint::Single(IP::Flat(a))));
+        entry_points.extend(
+            m.exports
+                .iter()
+                .map(|&a| tc::EntryPoint::Single(IP::Flat(a))),
+        );
+        entry_points.extend(
+            m.reloc_entries
+                .iter()
+                .map(|&a| tc::EntryPoint::Single(IP::Flat(a))),
+        );
         candidates = m.reloc_pointers.clone();
         log::info!(
             "{} exports, {} code pointers in data, {} in code",

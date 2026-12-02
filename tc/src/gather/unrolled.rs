@@ -18,7 +18,8 @@ impl<'a> Traverse<'a> {
         }
         let code = self.module.code_memory();
         let unit_eq = |a: u32, b: u32, len: u32| {
-            code.contains(&b) && (0..len).all(|i| self.mem.read::<u8>(a + i) == self.mem.read::<u8>(b + i))
+            code.contains(&b)
+                && (0..len).all(|i| self.mem.read::<u8>(a + i) == self.mem.read::<u8>(b + i))
         };
         for unit in 2..=256u32 {
             let Some(first) = end.checked_sub(unit).filter(|a| code.contains(a)) else {
