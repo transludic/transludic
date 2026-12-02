@@ -34,11 +34,11 @@ export const LAYOUTS: Record<string, PadLayout> = {
     buttons: {
       0: { mouse: 0 }, // A: left button (menus: click; play: ParseLeftClick|Fire)
       1: { key: "Space" }, // B: Jump
-      2: { key: "Semicolon" }, // X: ReloadWeapon
+      2: { mouse: 2 }, // X: right button (ParseRightClick: use, pick up, open, talk)
       3: { key: "F1" }, // Y: ShowInventoryWindow
       4: { wheel: 1 }, // LB: PrevBeltItem (MouseWheelUp)
       5: { wheel: -1 }, // RB: NextBeltItem (MouseWheelDown)
-      6: { mouse: 2 }, // LT: right button (ParseRightClick: use, pick up, talk)
+      6: { key: "Semicolon" }, // LT: ReloadWeapon
       7: { mouse: 0 }, // RT: left button (Fire)
       8: { key: "F2" }, // Back: ShowGoalsWindow
       9: { key: "Escape" }, // Start: ShowMainMenu; closes menus
