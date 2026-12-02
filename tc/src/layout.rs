@@ -49,6 +49,8 @@ impl LayoutModule {
 
 pub struct Layout {
     pub modules: Vec<LayoutModule>,
+    /// 32, or 64 for a program of x86-64 modules: builtins are their `_win64` wrappers.
+    pub bits: u32,
     /// Program-wide builtin addresses, by (dll stem, function).
     pub builtins: HashMap<(String, String), u32>,
 }
@@ -88,6 +90,7 @@ impl Layout {
         let mut modules = Vec::new();
         let mut dynamic = Vec::new();
         let mut next_dll = DLL_BASE;
+        let mut bits = 32;
         for line in text.lines() {
             let line = line.split('#').next().unwrap().trim();
             if line.is_empty() {
@@ -109,6 +112,11 @@ impl Layout {
             };
             let img = map_image(&buf, &pe);
             let size = pe.opt_header.SizeOfImage;
+            if modules.is_empty() {
+                bits = pe.bits;
+            } else if pe.bits != bits {
+                anyhow::bail!("{file}: a {}-bit module in a {bits}-bit program", pe.bits);
+            }
             let base = if modules.is_empty() {
                 // The exe stays put (usually it has no relocations), unless it is a 64-bit
                 // image above 4 GB, which is rebased like the DLLs (see x64/PLAN.md).
@@ -171,6 +179,7 @@ impl Layout {
 
         let mut layout = Layout {
             modules,
+            bits,
             builtins: HashMap::new(),
         };
         let mut names = BTreeSet::new();
@@ -233,8 +242,13 @@ impl Layout {
         for ((dll, func), addr) in &v {
             let key = format!("{dll}::{func}");
             if available.contains(&key) {
+                let suffix = if self.bits == 64 {
+                    "_win64"
+                } else {
+                    "_stdcall"
+                };
                 table.push_str(&format!(
-                    "({addr:#x}, winapi::{dll}::{func}_stdcall as ContFn),\n"
+                    "({addr:#x}, winapi::{dll}::{func}{suffix} as ContFn),\n"
                 ));
             } else {
                 missing += 1;
@@ -246,6 +260,9 @@ impl Layout {
             }
         }
         let mut register = String::new();
+        if self.bits == 64 {
+            register.push_str("winapi::program::set_x64();\n");
+        }
         for (dll, funcs) in winapi::DYNAMIC_EXPORTS {
             for f in funcs.iter() {
                 if let Some(addr) = self.builtins.get(&(dll.to_string(), f.to_string())) {

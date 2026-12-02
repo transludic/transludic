@@ -135,11 +135,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
-    if ctx.cpu.long_mode {
-        ctx.call_x64(exe.entry_point, &[]);
-    } else {
-        ctx.call32_x86(exe.entry_point, vec![]);
-    }
+    ctx.call_guest(exe.entry_point, &[]);
     // TODO: per Windows, we need to join any spawned threads here.
 }
 

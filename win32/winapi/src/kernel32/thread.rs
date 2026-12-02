@@ -158,11 +158,7 @@ pub fn CreateThread(
     let name = format!("thread {}@{:x}", id, lpStartAddress.addr);
     lock.create_thread(ctx, name, move |ctx| {
         let f = ctx.indirect32(lpStartAddress.addr);
-        if ctx.cpu.long_mode {
-            ctx.call_x64(f, &[lpParameter.addr as u64]);
-        } else {
-            ctx.call32_x86(f, vec![lpParameter.addr]);
-        }
+        ctx.call_guest(f, &[lpParameter.addr]);
     });
     HANDLE::from_raw(id)
 }

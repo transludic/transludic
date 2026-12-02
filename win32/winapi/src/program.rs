@@ -92,7 +92,7 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
     if data.is_dll && data.entry != 0 {
         log::info!("{}: DllMain(PROCESS_ATTACH)", data.name);
         // No lock is held here: DllMain runs guest code that calls back into the API.
-        ctx.call32_x86(Cont(Context::enter_func, data.entry), vec![data.base, 1, 0]);
+        ctx.call_guest(Cont(Context::enter_func, data.entry), &[data.base, 1, 0]);
         if ctx.cpu.regs.eax == 0 {
             log::warn!("{}: DllMain returned FALSE", data.name);
         }
@@ -218,6 +218,7 @@ pub fn run(
     };
     runtime::interrupt::set_max_depth(max_call_depth());
     ctx.cpu.regs = regs;
+    ctx.cpu.long_mode = X64.load(std::sync::atomic::Ordering::Relaxed);
     lock.init_process(&mut ctx);
     drop(lock);
 
@@ -238,5 +239,12 @@ pub fn run(
             .unwrap()
             .state = InitState::Ready;
     }
-    ctx.call32_x86(Cont(Context::enter_func, exe.entry), vec![]);
+    ctx.call_guest(Cont(Context::enter_func, exe.entry), &[]);
+}
+
+/// The program's modules are 64-bit code (tc --emit-builtins puts the call in `register`).
+static X64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_x64() {
+    X64.store(true, std::sync::atomic::Ordering::Relaxed);
 }

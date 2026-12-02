@@ -209,7 +209,7 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
         CURRENT.set(Some(id));
         let f = ctx.indirect32(callback);
         // LPTIMECALLBACK(uTimerID, uMsg, dwUser, dw1, dw2)
-        ctx.call32_x86(f, vec![id, 0, user_data, 0, 0]);
+        ctx.call_guest(f, &[id, 0, user_data, 0, 0]);
         CURRENT.set(None);
         (ctx.cpu.regs, ctx.cpu.flags) = (regs, flags);
     }
