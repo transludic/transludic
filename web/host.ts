@@ -5,7 +5,7 @@ import { openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, touchLayoutFor } from "./touchui.js";
-import { fileHandle, programDir } from "./opfs.js";
+import { ProgramFiles } from "./opfs.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -316,7 +316,14 @@ class Host implements exe.WasmHost {
     const ret = (this as any)[msg.func](...msg.args);
     if (msg.retAddr) {
       if (ret instanceof Promise) {
-        ret.then((ret) => this.finishSync(msg.retAddr, ret));
+        // The worker waits for an answer: a call that fails gets 2 (failure, for the file calls).
+        ret.then(
+          (ret) => this.finishSync(msg.retAddr, ret),
+          (e) => {
+            console.error(`${msg.func}: ${e}`);
+            this.finishSync(msg.retAddr, 2);
+          },
+        );
         return;
       }
       this.finishSync(msg.retAddr, ret);
@@ -496,68 +503,27 @@ class Host implements exe.WasmHost {
     }, 4);
   }
 
-  /** The program's files (see worker.ts): its OPFS directory, and the server to fetch from. */
-  files: { dir: Promise<FileSystemDirectoryHandle>; base: string } | undefined;
+  /** The program's files (opfs.ts), if it has a file tree. */
+  files: ProgramFiles | undefined;
 
-  /** Bytes and requests fetched from the server, in all and by file (globalThis.fileStats, for
-   * test harnesses). */
-  fileStats = (globalThis as any).fileStats = { fetched: 0, requests: 0, byPath: {} as Record<string, number> };
-  countFetch(path: string, bytes: number) {
-    this.fileStats.fetched += bytes;
-    this.fileStats.requests++;
-    this.fileStats.byPath[path] = (this.fileStats.byPath[path] ?? 0) + bytes;
-  }
-
-  /** Fill len bytes at ptr with the file at `path`: from OPFS, else fetched and cached there.
-   * With an offset, that part of a large file (read on demand, see host/src/fs.rs): from OPFS
-   * if the whole file is there, else fetched with a Range request and not cached. */
+  /** Fill len bytes at ptr with the file at `path`, from `offset` if given (a part of a large
+   * file, see host/src/fs.rs): 1, or 2 if there's no such file. */
   async read_file(path: string, ptr: number, len: number, offset?: number): Promise<number> {
-    if (!this.files) return 2;
-    path = path.replace(/^\//, "");
-    const dir = await this.files.dir;
-    if (offset !== undefined) {
-      const file = await (await fileHandle(dir, path, false))?.getFile();
-      let part: ArrayBuffer;
-      if (file) {
-        part = await file.slice(offset, offset + len).arrayBuffer();
-      } else {
-        const range = `bytes=${offset}-${offset + len - 1}`;
-        const response = await fetch(`${this.files.base}/${path}`, { headers: { Range: range } });
-        if (!response.ok) return 2;
-        part = await response.arrayBuffer();
-        this.countFetch(path, part.byteLength);
-        // A server that ignores Range sends the whole file.
-        if (response.status === 200) part = part.slice(offset, offset + len);
-      }
-      if (part.byteLength !== len) return 2;
-      new Uint8Array(this.wasmMemory.buffer, ptr, len).set(new Uint8Array(part));
-      return 1;
-    }
-    let data: ArrayBuffer | undefined;
-    const cached = await (await fileHandle(dir, path, false))?.getFile();
-    if (cached?.size === len) {
-      data = await cached.arrayBuffer();
-    } else {
-      const response = await fetch(`${this.files.base}/${path}`);
-      if (!response.ok) return 2;
-      data = await response.arrayBuffer();
-      this.countFetch(path, data.byteLength);
-      const writable = await (await fileHandle(dir, path, true))?.createWritable();
-      await writable?.write(data);
-      await writable?.close();
-    }
-    if (data.byteLength !== len) return 2;
-    new Uint8Array(this.wasmMemory.buffer, ptr, len).set(new Uint8Array(data));
+    const data = await this.files?.read(path.replace(/^\//, ""), len, offset);
+    if (!data) return 2;
+    new Uint8Array(this.wasmMemory.buffer, ptr, len).set(data);
     return 1;
   }
 
-  /** A file the program wrote: kept in OPFS, so it's there next time. */
+  /** A file the program wrote (or rewrote): kept, so it's there next time. */
   async write_file(path: string, ptr: number, len: number): Promise<number> {
-    if (!this.files) return 1;
-    const data = new Uint8Array(this.wasmMemory.buffer, ptr, len).slice();
-    const writable = await (await fileHandle(await this.files.dir, path.replace(/^\//, ""), true))?.createWritable();
-    await writable?.write(data);
-    await writable?.close();
+    await this.files?.write(path.replace(/^\//, ""), new Uint8Array(this.wasmMemory.buffer, ptr, len).slice());
+    return 1;
+  }
+
+  /** A file the program deleted, or renamed away. */
+  async delete_file(path: string): Promise<number> {
+    await this.files?.remove(path.replace(/^\//, ""));
     return 1;
   }
 
@@ -586,9 +552,12 @@ class Host implements exe.WasmHost {
 }
 
 /// Programs to run, chosen with `?exe=`, with their start parameters.
-const PROGRAMS = new Map<string, Partial<worker.StartMessage>>([
-  // Deus Ex (deusex-web): the game files are served from public/dx, listed with their sizes
-  // in dx-index.json, and read when the game opens them (see Host.read_file).
+/// `files`: the program's file tree, from URL `base`, listed in JSON at URL `index`
+/// ([path, size, hash] for each file, see opfs.ts).
+type Program = { env?: [string, string][]; files?: { index: string; base: string } };
+const PROGRAMS = new Map<string, Program>([
+  // Deus Ex (deusex-web): the game files are served from public/dx, listed in dx-index.json,
+  // and read when the game opens them (see Host.read_file).
   ["dxp_prog", {
     files: { index: "/dx-index.json", base: "/dx" },
     env: [
@@ -655,17 +624,12 @@ async function main() {
   for (const [param, value] of params) {
     if (param.startsWith("env.")) env.push([param.slice(4), value]);
   }
-  // ?reset clears the program's saved files and download cache (before the worker looks).
+  // ?reset deletes the program's saved files and downloads.
   if (program.files) {
-    host.files = { dir: programDir(name, params.has("reset")), base: program.files.base };
-    await host.files.dir;
+    const { index, base } = program.files;
+    host.files = await ProgramFiles.open(name, index, base, params.has("reset"), (text) => host.console_write(text));
   }
-  const message: worker.StartMessage = {
-    ...program,
-    env,
-    name,
-    memory,
-  };
+  const message: worker.StartMessage = { env, name, memory, files: host.files?.list() };
   worker.postMessage(message);
 }
 main().catch((e) => console.error(e));

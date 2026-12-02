@@ -441,8 +441,12 @@ mod imp {
 
     pub fn remove_file(path: &Path) -> Result<()> {
         let path = normalize(path);
-        match fs().as_mut().unwrap().files.remove(&path) {
-            Some(_) => Ok(()),
+        let removed = fs().as_mut().unwrap().files.remove(&path);
+        match removed {
+            Some(_) => {
+                crate::host().forget_file(&path);
+                Ok(())
+            }
             None => Err(not_found()),
         }
     }
@@ -501,6 +505,9 @@ mod imp {
         let (from, to) = (normalize(from), normalize(to));
         let data = contents(&from).ok_or_else(not_found)??;
         crate::host().persist_file(&to, &data);
+        if from != to {
+            crate::host().forget_file(&from);
+        }
         let mut fs = fs();
         let fs = fs.as_mut().unwrap();
         fs.files.remove(&from);
