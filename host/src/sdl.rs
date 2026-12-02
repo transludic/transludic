@@ -257,10 +257,10 @@ impl MainThread {
                 sdl::hints::SDL_HINT_NO_SIGNAL_HANDLERS,
                 c"1".as_ptr(),
             ));
-            check(sdl::hints::SDL_SetHint(
-                sdl::hints::SDL_HINT_RENDER_VSYNC,
-                c"1".as_ptr(),
-            ));
+            // THESEUS_VSYNC=0: present without waiting for (or simulating, with the dummy
+            // video driver) the display's refresh, e.g. to measure frame rates above 60.
+            let vsync = if std::env::var("THESEUS_VSYNC").as_deref() == Ok("0") { c"0" } else { c"1" };
+            check(sdl::hints::SDL_SetHint(sdl::hints::SDL_HINT_RENDER_VSYNC, vsync.as_ptr()));
             check(sdl::init::SDL_Init(if headless {
                 sdl::init::SDL_INIT_EVENTS
             } else {
