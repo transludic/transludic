@@ -164,6 +164,9 @@ const WSPRINTF_MAX_LEN: usize = 1024;
 /// The formatting shared by wsprintfA/W, over UTF-16 code units (bytes for the A version).
 /// `wide`: %s takes a wide string and %S a narrow one (the W version), else the reverse.
 fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> Vec<u16> {
+    // Varargs are 4-byte slots in 32-bit code, 8-byte ones in 64-bit code (win64_home put
+    // the register arguments in their slots); 32-bit values and addresses are the low half.
+    let slot = varargs_slot(ctx);
     let bytes = fmt;
     let mut out: Vec<u16> = Vec::new();
     let mut i = 0;
@@ -223,7 +226,7 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> V
         i += 1;
         let mut next_arg = || {
             let value = ctx.memory.read::<u32>(arg_addr);
-            arg_addr += 4;
+            arg_addr += slot;
             value
         };
         let units = |s: String| -> Vec<u16> { s.encode_utf16().collect() };
@@ -302,17 +305,32 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> V
     out
 }
 
+/// The size of a varargs slot: 4 bytes in 32-bit code, 8 in 64-bit code.
+fn varargs_slot(ctx: &Context) -> u32 {
+    if ctx.cpu.long_mode { 8 } else { 4 }
+}
+
+/// The stack pointer a varargs builtin's arguments are found at: [sp] is the return
+/// address, then one slot per argument.
+fn varargs_sp(ctx: &Context) -> u32 {
+    if ctx.cpu.long_mode {
+        ctx.cpu.regs.rsp as u32
+    } else {
+        ctx.cpu.regs.esp
+    }
+}
+
 #[win32_derive::dllexport]
 pub fn wsprintfW(ctx: &mut Context) -> i32 {
     // Cdecl varargs: declared with no args so the wrapper leaves the caller's stack alone.
-    // [esp] = return addr, [esp+4] = dst, [esp+8] = fmt, [esp+12...] = args.
-    let esp = ctx.cpu.regs.esp;
-    let dst = ctx.memory.read::<u32>(esp + 4);
+    // [sp] = return addr, [sp+slot] = dst, [sp+2*slot] = fmt, [sp+3*slot...] = args.
+    let (sp, slot) = (varargs_sp(ctx), varargs_slot(ctx));
+    let dst = ctx.memory.read::<u32>(sp + slot);
     let fmt = ctx
         .memory
-        .read_wstr(ctx.memory.read::<u32>(esp + 8))
+        .read_wstr(ctx.memory.read::<u32>(sp + 2 * slot))
         .into_vec();
-    let out = wsprintf_core(ctx, &fmt, esp + 12, true);
+    let out = wsprintf_core(ctx, &fmt, sp + 3 * slot, true);
     for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
         ctx.memory.write::<u16>(dst + 2 * i as u32, *u);
     }
@@ -321,15 +339,15 @@ pub fn wsprintfW(ctx: &mut Context) -> i32 {
 
 #[win32_derive::dllexport]
 pub fn wsprintfA(ctx: &mut Context) -> i32 {
-    let esp = ctx.cpu.regs.esp;
-    let dst = ctx.memory.read::<u32>(esp + 4);
+    let (sp, slot) = (varargs_sp(ctx), varargs_slot(ctx));
+    let dst = ctx.memory.read::<u32>(sp + slot);
     let fmt: Vec<u16> = ctx
         .memory
-        .read_cstr(ctx.memory.read::<u32>(esp + 8))
+        .read_cstr(ctx.memory.read::<u32>(sp + 2 * slot))
         .iter()
         .map(|&b| b as u16)
         .collect();
-    let out = wsprintf_core(ctx, &fmt, esp + 12, false);
+    let out = wsprintf_core(ctx, &fmt, sp + 3 * slot, false);
     for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
         ctx.memory.write::<u8>(dst + i as u32, *u as u8);
     }

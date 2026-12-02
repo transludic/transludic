@@ -12,6 +12,8 @@ pub struct CPU {
     /// Running 64-bit (x86-64) code: registers are rax..r15, stack slots 8 bytes, builtins
     /// take the Win64 convention.
     pub long_mode: bool,
+    /// SSE registers xmm0-15 (64-bit code; see sse.rs).
+    pub xmm: [u128; 16],
 }
 
 impl CPU {

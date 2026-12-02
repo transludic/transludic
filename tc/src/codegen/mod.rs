@@ -12,6 +12,7 @@ mod misc;
 mod mmx;
 mod regflow;
 mod regmask;
+mod sse;
 mod string;
 mod structure;
 
@@ -617,6 +618,7 @@ impl<'a> CodeGen<'a> {
             anyhow::bail!("16-bit addressing in 32-bit code");
         }
         if self.codegen_control_flow(instr) {
+        } else if self.codegen_sse(&instr.iced) {
         } else if self.codegen_math(&instr.iced) {
         } else if self.codegen_string(&instr.iced) {
         } else if self.codegen_misc(&instr.iced) {

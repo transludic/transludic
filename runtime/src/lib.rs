@@ -10,6 +10,7 @@ mod mmx;
 mod ops;
 mod registers;
 mod segofs;
+mod sse;
 pub use hookbench::{entry_hook, set_entry_hook};
 pub mod interrupt;
 pub use interrupt::max_depth;
@@ -24,6 +25,7 @@ pub use mmx::MMX;
 pub use ops::*;
 pub use registers::Regs;
 pub use segofs::{SegOfs, segofs};
+pub use sse::*;
 
 pub type ContFn = fn(&mut Context) -> Cont;
 
