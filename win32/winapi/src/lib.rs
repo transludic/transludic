@@ -48,6 +48,10 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
         "gdi32",
         &["ChoosePixelFormat", "DescribePixelFormat", "GetPixelFormat", "SetPixelFormat", "SwapBuffers"],
     ),
+    // DirectSound's COM methods, for programs that create its objects through
+    // CoCreateInstance (layouts opt in with "dynamic dsound"; see dsound::new_object).
+    ("dsound", dsound::IDirectSound::EXPORTS),
+    ("dsound", dsound::IDirectSoundBuffer::EXPORTS),
 ];
 
 pub use dllexport::{ABIReturn, FromABIParam};

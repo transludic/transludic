@@ -27,14 +27,24 @@ fn wav_debug_path() -> Option<String> {
 
 /// Host mix rate, in stereo i16.
 const HOST_RATE: u32 = 44100;
-/// Stereo frames produced per mixer chunk (~23ms).
+/// Most stereo frames produced per mixer chunk (~23ms). Programs that stream into a buffer
+/// write ahead of the write cursor by their latency (Galaxy: 40 ms by default), and the mixer
+/// runs their timers before each chunk (see `pump`), so a chunk must stay shorter than that.
 const CHUNK_FRAMES: usize = 1024;
-/// How far ahead of playback we keep the host queue, in stereo frames (~140ms).
-/// Enough slack that playback never runs dry between pumps.
-const TARGET_QUEUE_FRAMES: u32 = 6144;
 /// Safety cap on chunks produced in a single pump, in case a buffer is
 /// misconfigured and the queue never fills.
 const MAX_CHUNKS_PER_PUMP: usize = 12;
+
+/// How far ahead of playback the host queue is kept, in bytes: the longest gap between pumps
+/// (about a frame of the game) that plays without a dropout. THESEUS_AUDIO_MS sets it in
+/// milliseconds (default 100); sounds start this much late.
+fn target_queue_bytes() -> u32 {
+    static BYTES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let ms = host::env_var("THESEUS_AUDIO_MS").and_then(|v| v.parse().ok()).unwrap_or(100u32);
+        ms.clamp(10, 1000) * HOST_RATE / 1000 * HOST_FRAME_BYTES
+    })
+}
 /// Bytes per stereo i16 frame.
 const HOST_FRAME_BYTES: u32 = 4;
 
@@ -109,8 +119,12 @@ struct Buffer {
     caps_flags: DSBCAPS_FLAGS,
     playing: bool,
     looping: bool,
-    /// Playback position in source frames; fractional so resampling works.
+    /// Where the mixer reads next, in source frames; fractional so resampling works. What
+    /// was read before it may still be waiting in the host's queue (see `mixed`).
     cursor: f64,
+    /// Source frames mixed since Play: the part of what the host has queued that came from
+    /// this buffer, at most.
+    mixed: f64,
     volume: i32,
     pan: i32,
 }
@@ -118,6 +132,29 @@ struct Buffer {
 impl Buffer {
     fn frame_count(&self) -> f64 {
         (self.size / self.format.frame_bytes()) as f64
+    }
+
+    /// The play and write cursors, in bytes, given the host's queued frames. Play is what is
+    /// being heard: the read position less what still waits in the host queue. Write is the
+    /// read position, the first byte the mixer hasn't taken yet and so safe to change.
+    fn positions(&self, host_queued_frames: u32) -> (u32, u32) {
+        let frame_bytes = self.format.frame_bytes();
+        let frames = self.frame_count();
+        if frames == 0.0 {
+            return (0, 0);
+        }
+        let mut read = self.cursor.ceil();
+        if read >= frames {
+            read = if self.looping { 0.0 } else { frames - 1.0 };
+        }
+        let mut play = self.cursor;
+        if self.playing {
+            let step = self.format.rate as f64 / HOST_RATE as f64;
+            play -= (host_queued_frames as f64 * step).min(self.mixed);
+            play = if self.looping { play.rem_euclid(frames) } else { play.max(0.0) };
+        }
+        let play = (play.floor() as u32).min(frames as u32 - 1);
+        (play * frame_bytes, read as u32 * frame_bytes)
     }
 
     /// Per-channel amplitude, combining volume and pan.
@@ -231,9 +268,10 @@ impl State {
         })
     }
 
-    /// Mix one chunk of every playing buffer and hand it to the host.
-    fn mix_chunk(&mut self, mem: &Memory) {
+    /// Mix `frames` (at most CHUNK_FRAMES) of every playing buffer and hand them to the host.
+    fn mix_chunk(&mut self, mem: &Memory, frames: usize) {
         let mut mixed = [(0f32, 0f32); CHUNK_FRAMES];
+        let mixed = &mut mixed[..frames];
         for buffer in self.buffers.values_mut() {
             if !buffer.playing || buffer.primary || buffer.size == 0 {
                 continue;
@@ -257,11 +295,12 @@ impl State {
                 slot.0 += left * left_gain;
                 slot.1 += right * right_gain;
                 buffer.cursor += step;
+                buffer.mixed += step;
             }
         }
 
-        let mut bytes = Vec::with_capacity(CHUNK_FRAMES * HOST_FRAME_BYTES as usize);
-        for (left, right) in mixed {
+        let mut bytes = Vec::with_capacity(frames * HOST_FRAME_BYTES as usize);
+        for &mut (left, right) in mixed {
             for sample in [left, right] {
                 let sample = sample.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
                 bytes.extend_from_slice(&sample.to_le_bytes());
@@ -274,11 +313,28 @@ impl State {
     }
 }
 
-/// Top the host's output queue up to [`TARGET_QUEUE_FRAMES`].
+/// Top the host's output queue up to `target_queue_bytes`.
 ///
 /// Cheap and safe to call as often as you like: with a full queue it does
-/// nothing, and with no sound buffers it returns immediately.
+/// nothing, and with no sound buffers it returns immediately. Call it where the
+/// program is between tasks (message pump, presenting a frame): it may run the
+/// program's audio timer callbacks.
 pub fn pump(ctx: &mut Context) {
+    pump_with(ctx, true);
+}
+
+/// `pump` for a buffer method the program calls in the middle of its own work: no
+/// timer callbacks then, since winapi's critical sections don't keep them out.
+fn pump_from_app(ctx: &mut Context) {
+    pump_with(ctx, false);
+}
+
+fn pump_with(ctx: &mut Context, run_timers: bool) {
+    // A timer callback asking where playback is sees it as of the callback's start. Mixing
+    // here would take what the callback is about to write.
+    if crate::winmm::in_timer() {
+        return;
+    }
     let Ok(state) = STATE.lock() else { return };
     let idle = match state.as_ref() {
         Some(state) => state.buffers.is_empty(),
@@ -289,18 +345,26 @@ pub fn pump(ctx: &mut Context) {
         return;
     }
 
-    let mut state = lock();
-    if !state.stream().is_open() {
-        // No audio device: mixing would just burn cpu, since the queue below
-        // never fills.
-        return;
-    }
+    let target = target_queue_bytes();
     for _ in 0..MAX_CHUNKS_PER_PUMP {
-        if state.stream().queued_bytes() >= TARGET_QUEUE_FRAMES * HOST_FRAME_BYTES {
+        let queued = lock().stream().queued_bytes();
+        if queued >= target {
             break;
         }
-        state.mix_chunk(&ctx.memory);
+        // Programs that mix for themselves keep a streaming buffer filled a little ahead of
+        // the write cursor from a timer. Run those timers before taking each chunk, so the
+        // chunk is one they have written, however long the program went between pumps.
+        if run_timers {
+            crate::winmm::run_audio_timers(ctx);
+        }
+        let frames = ((target - queued) / HOST_FRAME_BYTES) as usize;
+        lock().mix_chunk(&ctx.memory, frames.min(CHUNK_FRAMES));
     }
+}
+
+/// The host's queued output, in host frames.
+fn host_queued_frames(state: &mut State) -> u32 {
+    state.stream().queued_bytes() / HOST_FRAME_BYTES
 }
 
 #[win32_derive::dllexport]
@@ -308,13 +372,58 @@ pub fn DirectSoundCreate(ctx: &mut Context, lpGuid: u32, ppDS: u32, pUnkOuter: u
     assert_eq!(lpGuid, 0);
     assert_eq!(pUnkOuter, 0);
 
-    init();
-
-    let mut kernel32 = kernel32::lock();
-    let addr = IDirectSound::new(ctx, &mut kernel32.process_heap);
-    drop(kernel32);
+    let addr = create(ctx);
     ctx.memory.write(ppDS, addr);
     DS_OK
+}
+
+/// A new IDirectSound object (DirectSoundCreate, or CoCreateInstance of CLSID_DirectSound).
+pub fn create(ctx: &mut Context) -> u32 {
+    init();
+    IDirectSound::new(ctx)
+}
+
+/// QueryInterface for an interface we don't implement (IKsPropertySet for EAX, 3D buffers...).
+fn no_interface(ctx: &mut Context, ppv: u32) -> u32 {
+    const E_NOINTERFACE: u32 = 0x8000_4002;
+    if ppv != 0 {
+        ctx.memory.write::<u32>(ppv, 0);
+    }
+    E_NOINTERFACE
+}
+
+/// A COM interface's method names in vtable order (`VTABLE_ENTRIES`), and the same qualified
+/// with the interface (`EXPORTS`, "IDirectSound::QueryInterface"): the names the methods'
+/// addresses are registered under in a program translated whole (see `new_object`).
+macro_rules! com_methods {
+    ($iface:literal, [$($m:literal),* $(,)?]) => {
+        pub const VTABLE_ENTRIES: &[&str] = &[$($m),*];
+        pub const EXPORTS: &[&str] = &[$(concat!($iface, "::", $m)),*];
+    };
+}
+
+/// A new COM object: a pointer to the interface's vtable.
+///
+/// A single translated exe gets its vtables from the translator (`VTABLE`, set by generated
+/// code). In a program translated whole (tc --layout), the layout's "dynamic dsound" reserves
+/// an address for each method instead, registered as an export (see DYNAMIC_EXPORTS), and the
+/// vtable is built from those on first use.
+fn new_object(ctx: &mut Context, vtable: &mut u32, methods: &[&str]) -> u32 {
+    if *vtable == 0 {
+        let addr = kernel32::lock()
+            .process_heap
+            .alloc(&mut ctx.memory, 4 * methods.len() as u32);
+        for (i, name) in methods.iter().enumerate() {
+            let method = kernel32::lookup_export("dsound", name).unwrap_or_else(|| {
+                panic!("dsound: no address for {name}; add \"dynamic dsound\" to the layout")
+            });
+            ctx.memory.write::<u32>(addr + 4 * i as u32, method);
+        }
+        *vtable = addr;
+    }
+    let addr = kernel32::lock().process_heap.alloc(&mut ctx.memory, 4);
+    ctx.memory.write(addr, *vtable);
+    addr
 }
 
 #[win32_derive::dllexport]
@@ -332,7 +441,7 @@ pub fn DirectSoundEnumerateA(_ctx: &mut Context, _lpCallback: u32, _lpContext: u
 pub mod IDirectSound {
     use super::*;
 
-    pub const VTABLE_ENTRIES: [&'static str; 11] = [
+    com_methods!("IDirectSound", [
         "QueryInterface",
         "AddRef",
         "Release",
@@ -344,11 +453,11 @@ pub mod IDirectSound {
         "GetSpeakerConfig",
         "SetSpeakerConfig",
         "Initialize",
-    ];
+    ]);
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> u32 {
-        DSERR_INVALIDPARAM
+    pub fn QueryInterface(ctx: &mut Context, _this: u32, _riid: u32, ppv: u32) -> u32 {
+        no_interface(ctx, ppv)
     }
 
     #[win32_derive::dllexport]
@@ -374,9 +483,7 @@ pub mod IDirectSound {
             .unwrap()
             .0;
 
-        let mut kernel32 = kernel32::lock();
-        let addr = IDirectSoundBuffer::new(ctx, &mut kernel32.process_heap);
-        drop(kernel32);
+        let addr = IDirectSoundBuffer::new(ctx);
 
         let primary = desc.dwFlags.contains(DSBCAPS_FLAGS::PRIMARYBUFFER);
         let format = if desc.lpwfxFormat != 0 {
@@ -392,6 +499,15 @@ pub mod IDirectSound {
             WaveFormat::default()
         };
 
+        log::info!(
+            "dsound: {} buffer, {} bytes, {} Hz, {} ch, {} bit, flags {:#x}",
+            if primary { "primary" } else { "secondary" },
+            desc.dwBufferBytes,
+            format.rate,
+            format.channels,
+            format.bits,
+            desc.dwFlags.bits()
+        );
         let mut state = lock();
         // The primary buffer describes the output mix rather than holding
         // samples, so it gets no memory of its own.
@@ -413,6 +529,7 @@ pub mod IDirectSound {
                 playing: false,
                 looping: false,
                 cursor: 0.0,
+                mixed: 0.0,
                 volume: 0,
                 pan: 0,
             },
@@ -451,9 +568,7 @@ pub mod IDirectSound {
         pDSBufferOriginal: u32,
         ppDSBufferDuplicate: u32,
     ) -> u32 {
-        let mut kernel32 = kernel32::lock();
-        let addr = IDirectSoundBuffer::new(ctx, &mut kernel32.process_heap);
-        drop(kernel32);
+        let addr = IDirectSoundBuffer::new(ctx);
 
         let mut state = lock();
         let Some(original) = state.buffers.get(&pDSBufferOriginal) else {
@@ -470,6 +585,7 @@ pub mod IDirectSound {
             playing: false,
             looping: false,
             cursor: 0.0,
+            mixed: 0.0,
             volume: original.volume,
             pan: original.pan,
         };
@@ -512,17 +628,15 @@ pub mod IDirectSound {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context, heap: &mut Heap) -> u32 {
-        let addr = heap.alloc(&mut ctx.memory, 4);
-        ctx.memory.write(addr, unsafe { VTABLE });
-        addr
+    pub fn new(ctx: &mut Context) -> u32 {
+        new_object(ctx, unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
     }
 }
 
 pub mod IDirectSoundBuffer {
     use super::*;
 
-    pub const VTABLE_ENTRIES: [&'static str; 21] = [
+    com_methods!("IDirectSoundBuffer", [
         "QueryInterface",
         "AddRef",
         "Release",
@@ -544,11 +658,11 @@ pub mod IDirectSoundBuffer {
         "Stop",
         "Unlock",
         "Restore",
-    ];
+    ]);
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> u32 {
-        DSERR_INVALIDPARAM
+    pub fn QueryInterface(ctx: &mut Context, _this: u32, _riid: u32, ppv: u32) -> u32 {
+        no_interface(ctx, ppv)
     }
 
     #[win32_derive::dllexport]
@@ -621,27 +735,20 @@ pub mod IDirectSoundBuffer {
     ) -> u32 {
         // Asking where playback is has to move it along first, or an app that
         // polls in a tight loop would never see it advance.
-        pump(ctx);
-        let state = lock();
+        pump_from_app(ctx);
+        crate::winmm::mark_audio_timer();
+        let mut state = lock();
+        let queued = host_queued_frames(&mut state);
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
         };
-        let frame_bytes = buffer.format.frame_bytes();
-        let size = buffer.size;
-        let play = ((buffer.cursor as u32).saturating_mul(frame_bytes)).min(size.saturating_sub(1));
+        let (play, write) = buffer.positions(queued);
         drop(state);
 
         if pdwCurrentPlayCursor != 0 {
             ctx.memory.write(pdwCurrentPlayCursor, play);
         }
         if pdwCurrentWriteCursor != 0 {
-            // Real hardware keeps the write cursor a little ahead of playback,
-            // wrapping like the play cursor does.
-            let write = if size > 0 {
-                (play + frame_bytes) % size
-            } else {
-                0
-            };
             ctx.memory.write(pdwCurrentWriteCursor, write);
         }
         DS_OK
@@ -730,7 +837,7 @@ pub mod IDirectSoundBuffer {
         // Games wait for a sound to finish by polling this, without pumping
         // messages meanwhile. Mixing here is what lets that wait end: otherwise
         // the app waits for playback that only advances when the app moves on.
-        pump(ctx);
+        pump_from_app(ctx);
         let state = lock();
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
@@ -757,9 +864,10 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
-    /// Hand out a pointer straight into the buffer's memory. The app writes
+    /// Hand out pointers straight into the buffer's memory. The app writes
     /// samples there and the mixer reads them from the same place, so Unlock
-    /// has nothing to copy back.
+    /// has nothing to copy back. A region running past the end of the buffer
+    /// continues at its start, in the second pointer.
     #[win32_derive::dllexport]
     pub fn Lock(
         ctx: &mut Context,
@@ -772,29 +880,35 @@ pub mod IDirectSoundBuffer {
         pdwAudioBytes2: u32,
         dwFlags: DSBLOCK,
     ) -> u32 {
-        let state = lock();
+        crate::winmm::mark_audio_timer();
+        let mut state = lock();
+        let queued = host_queued_frames(&mut state);
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
         };
 
+        let size = buffer.size;
         let (offset, len) = if dwFlags.contains(DSBLOCK::ENTIREBUFFER) {
-            (0, buffer.size)
+            (0, size)
+        } else if dwFlags.contains(DSBLOCK::FROMWRITECURSOR) {
+            (buffer.positions(queued).1, dwBytes.min(size))
         } else {
-            let offset = dwOffset.min(buffer.size);
-            (offset, dwBytes.min(buffer.size - offset))
+            (dwOffset.min(size), dwBytes.min(size))
         };
+        let len1 = len.min(size - offset);
+        let len2 = len - len1;
         // Some callers rely on getting null back for an empty region.
-        let addr = if len == 0 { 0 } else { buffer.addr + offset };
+        let ptr = |len: u32, at: u32| if len == 0 { 0 } else { buffer.addr + at };
+        let (ptr1, ptr2) = (ptr(len1, offset), ptr(len2, 0));
         drop(state);
 
-        ctx.memory.write(ppvAudioPtr1, addr);
-        ctx.memory.write(pdwAudioBytes1, len);
-        // We never split a locked region, so the second one is always empty.
+        ctx.memory.write(ppvAudioPtr1, ptr1);
+        ctx.memory.write(pdwAudioBytes1, len1);
         if ppvAudioPtr2 != 0 {
-            ctx.memory.write(ppvAudioPtr2, 0u32);
+            ctx.memory.write(ppvAudioPtr2, ptr2);
         }
         if pdwAudioBytes2 != 0 {
-            ctx.memory.write(pdwAudioBytes2, 0u32);
+            ctx.memory.write(pdwAudioBytes2, len2);
         }
         DS_OK
     }
@@ -830,6 +944,9 @@ pub mod IDirectSoundBuffer {
         // for a fresh buffer and where Stop left off otherwise. A buffer
         // stopped exactly at its end has nothing left to resume, so start it
         // over instead of playing nothing.
+        if !buffer.playing {
+            buffer.mixed = 0.0;
+        }
         buffer.playing = true;
         buffer.looping = dwFlags & DSBPLAY_LOOPING != 0;
         if buffer.cursor >= buffer.frame_count() {
@@ -919,10 +1036,8 @@ pub mod IDirectSoundBuffer {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context, heap: &mut Heap) -> u32 {
-        let addr = heap.alloc(&mut ctx.memory, 4);
-        ctx.memory.write(addr, unsafe { VTABLE });
-        addr
+    pub fn new(ctx: &mut Context) -> u32 {
+        new_object(ctx, unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
     }
 }
 
@@ -994,11 +1109,8 @@ pub struct WAVEFORMATEX {
 }
 
 pub const VTABLES: [(&'static str, &[&str]); 2] = [
-    ("IDirectSound", IDirectSound::VTABLE_ENTRIES.as_slice()),
-    (
-        "IDirectSoundBuffer",
-        IDirectSoundBuffer::VTABLE_ENTRIES.as_slice(),
-    ),
+    ("IDirectSound", IDirectSound::VTABLE_ENTRIES),
+    ("IDirectSoundBuffer", IDirectSoundBuffer::VTABLE_ENTRIES),
 ];
 
 /// Debug helper: dumps the mixed output to a .wav.

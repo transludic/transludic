@@ -1,6 +1,7 @@
 // Note that the specific exe here doesn't matter, we just need the same types found in all of them.
 import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
+import { openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
 import { fileHandle, programDir } from "./opfs.js";
 
@@ -369,6 +370,11 @@ class Host implements exe.WasmHost {
     return this.serializeMessage(event);
   }
 
+  audio_open(counters: number, data: number, size: number, rate: number, channels: number): void {
+    const log = (text: string) => this.console_write(text + "\n");
+    openAudio(this.wasmMemory, counters, data, size, rate, channels, log).catch((e) => log(`audio: ${e}`));
+  }
+
   /** The program's files (see worker.ts): its OPFS directory, and the server to fetch from. */
   files: { dir: Promise<FileSystemDirectoryHandle>; base: string } | undefined;
 
@@ -429,7 +435,7 @@ const PROGRAMS = new Map<string, Partial<worker.StartMessage>>([
   ["dxp_prog", {
     files: { index: "/dx-index.json", base: "/dx" },
     env: [
-      ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" -nosound INI=DeusExGL.ini'],
+      ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" INI=DeusExGL.ini'],
       ["THESEUS_ENV_DXL_LOG_STDERR", "1"],
     ],
   }],
