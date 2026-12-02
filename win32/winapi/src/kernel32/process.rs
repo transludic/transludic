@@ -140,6 +140,25 @@ pub fn GetCurrentProcess(_ctx: &mut Context) -> HANDLE {
     CURRENT_PROCESS_HANDLE
 }
 
+/// Handles aren't reference counted here, so a duplicate is the same handle (closing either
+/// closes the object). Programs duplicate their thread handle to keep one past the call.
+#[win32_derive::dllexport]
+pub fn DuplicateHandle(
+    ctx: &mut Context,
+    _hSourceProcessHandle: u32,
+    hSourceHandle: u32,
+    _hTargetProcessHandle: u32,
+    lpTargetHandle: u32,
+    _dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    _dwOptions: u32,
+) -> bool {
+    if lpTargetHandle != 0 {
+        ctx.memory.write::<u32>(lpTargetHandle, hSourceHandle);
+    }
+    true
+}
+
 #[allow(unused)]
 fn peb_mut<'a>(ctx: &'a mut Context) -> &'a mut PEB {
     let peb_addr = teb(ctx).Peb;
@@ -155,6 +174,11 @@ pub fn GetProcessHeap(_ctx: &mut Context) -> HANDLE {
 #[win32_derive::dllexport]
 pub fn TerminateProcess(_ctx: &mut Context, _hProcess: HANDLE, _uExitCode: u32) -> bool {
     todo!();
+}
+
+#[win32_derive::dllexport]
+pub fn GetPriorityClass(_ctx: &mut Context, _hProcess: HANDLE) -> u32 {
+    0x20 // NORMAL_PRIORITY_CLASS
 }
 
 #[win32_derive::dllexport]

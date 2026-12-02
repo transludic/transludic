@@ -108,6 +108,14 @@ pub fn MessageBoxA(
     IDOK
 }
 
+/// No other program's windows exist, so a lookup by class or title (typically "is another copy
+/// of me, or a companion program, running?", before the program makes its own window) finds
+/// nothing.
+#[win32_derive::dllexport]
+pub fn FindWindowA(_ctx: &mut Context, _lpClassName: u32, _lpWindowName: u32) -> HWND {
+    HWND::null()
+}
+
 #[win32_derive::dllexport]
 pub fn GetActiveWindow(_ctx: &mut Context) -> HWND {
     // Only ever one window, and it's always the active one.

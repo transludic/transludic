@@ -4,8 +4,8 @@ use runtime::Context;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::{
-    ddraw::{DD, GUID, Palette, get_pixel_format, state, types::*},
-    heap::Heap,
+    com::{self, com_methods},
+    ddraw::{DD, GUID, Palette, pixel_format, state, types::*},
     kernel32, stub,
     user32::HWND,
 };
@@ -13,7 +13,7 @@ use crate::{
 pub mod IDirectDraw {
     use super::*;
 
-    pub const VTABLE_ENTRIES: [&str; 23] = [
+    com_methods!("IDirectDraw", [
         "QueryInterface",
         "AddRef",
         "Release",
@@ -37,7 +37,7 @@ pub mod IDirectDraw {
         "SetCooperativeLevel",
         "SetDisplayMode",
         "WaitForVerticalBlank",
-    ];
+    ]);
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, _ppvObject: u32) -> DD {
@@ -80,8 +80,7 @@ pub mod IDirectDraw {
         assert_eq!(pUnkOuter, 0);
         assert!(flags.contains(DDPCAPS::_8BIT));
 
-        let mut kernel32 = kernel32::lock();
-        let ptr = IDirectDrawPalette::new(ctx, &mut kernel32.process_heap);
+        let ptr = IDirectDrawPalette::new(ctx);
 
         let entries = <[PALETTEENTRY]>::ref_from_prefix_with_elems(&ctx.memory[lpEntries..], 256)
             .unwrap()
@@ -110,10 +109,7 @@ pub mod IDirectDraw {
             .unwrap()
             .0;
         let desc2 = DDSURFACEDESC2::from_desc(&desc);
-        let mut state = kernel32::lock();
-        let surface = ddraw.create_surface(&desc2, &mut || {
-            IDirectDrawSurface::new(ctx, &mut state.process_heap)
-        });
+        let surface = ddraw.create_surface(&desc2, &mut || IDirectDrawSurface::new(ctx));
         ctx.memory.write(lplpDDSurface, surface.borrow().addr);
 
         DD::OK
@@ -197,17 +193,44 @@ pub mod IDirectDraw {
 
     #[win32_derive::dllexport]
     pub fn FlipToGDISurface(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+        DD::OK // the window always shows the primary surface
+    }
+
+    /// Driver and emulation capabilities (DDCAPS, sized by its dwSize): blits, color fills and
+    /// 8 MB of video memory (surfaces actually live in guest memory).
+    #[win32_derive::dllexport]
+    pub fn GetCaps(ctx: &mut Context, _this: u32, lpDDDriverCaps: u32, lpDDHELCaps: u32) -> DD {
+        const DDCAPS_BLT: u32 = 0x40;
+        const DDCAPS_PALETTE: u32 = 0x8000;
+        const DDCAPS_BLTCOLORFILL: u32 = 0x0400_0000;
+        for caps in [lpDDDriverCaps, lpDDHELCaps] {
+            if caps == 0 {
+                continue;
+            }
+            let size = ctx.memory.read::<u32>(caps).clamp(68, 0x200);
+            ctx.memory[caps + 4..][..size as usize - 4].fill(0);
+            ctx.memory.write::<u32>(caps + 4, DDCAPS_BLT | DDCAPS_PALETTE | DDCAPS_BLTCOLORFILL);
+            ctx.memory.write::<u32>(caps + 60, 8 << 20); // dwVidMemTotal
+            ctx.memory.write::<u32>(caps + 64, 8 << 20); // dwVidMemFree
+        }
+        DD::OK
     }
 
     #[win32_derive::dllexport]
-    pub fn GetCaps(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
-    }
-
-    #[win32_derive::dllexport]
-    pub fn GetDisplayMode(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn GetDisplayMode(ctx: &mut Context, this: u32, lpDDSurfaceDesc: u32) -> DD {
+        let ddraw = state().get_ddraw(this);
+        let window = ddraw.window.as_ref().unwrap().borrow();
+        let desc = DDSURFACEDESC {
+            dwSize: std::mem::size_of::<DDSURFACEDESC>() as u32,
+            dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PITCH | DDSD::PIXELFORMAT,
+            dwWidth: window.width,
+            dwHeight: window.height,
+            lPitch_dwLinearSize: window.width * ddraw.bytes_per_pixel,
+            ddpfPixelFormat: pixel_format(ddraw.bytes_per_pixel * 8),
+            ..DDSURFACEDESC::default()
+        };
+        desc.write_to_prefix(&mut ctx.memory[lpDDSurfaceDesc..]).unwrap();
+        DD::OK
     }
 
     #[win32_derive::dllexport]
@@ -221,8 +244,9 @@ pub mod IDirectDraw {
     }
 
     #[win32_derive::dllexport]
-    pub fn GetMonitorFrequency(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn GetMonitorFrequency(ctx: &mut Context, _this: u32, lpdwFrequency: u32) -> DD {
+        ctx.memory.write::<u32>(lpdwFrequency, 60);
+        DD::OK
     }
 
     #[win32_derive::dllexport]
@@ -231,8 +255,9 @@ pub mod IDirectDraw {
     }
 
     #[win32_derive::dllexport]
-    pub fn GetVerticalBlankStatus(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn GetVerticalBlankStatus(ctx: &mut Context, _this: u32, lpbIsInVB: u32) -> DD {
+        ctx.memory.write::<u32>(lpbIsInVB, 1);
+        DD::OK
     }
 
     #[win32_derive::dllexport]
@@ -249,7 +274,7 @@ pub mod IDirectDraw {
 
     #[win32_derive::dllexport]
     pub fn RestoreDisplayMode(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+        DD::OK
     }
 
     #[win32_derive::dllexport]
@@ -279,17 +304,15 @@ pub mod IDirectDraw {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context, heap: &mut Heap) -> u32 {
-        let addr = heap.alloc(&mut ctx.memory, 4);
-        ctx.memory.write(addr, unsafe { VTABLE });
-        addr
+    pub fn new(ctx: &mut Context) -> u32 {
+        com::new_object(ctx, "ddraw", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
     }
 }
 
 pub mod IDirectDrawSurface {
     use super::*;
 
-    pub const VTABLE_ENTRIES: [&str; 36] = [
+    com_methods!("IDirectDrawSurface", [
         "QueryInterface",
         "AddRef",
         "Release",
@@ -326,7 +349,7 @@ pub mod IDirectDrawSurface {
         "UpdateOverlay",
         "UpdateOverlayDisplay",
         "UpdateOverlayZOrder",
-    ];
+    ]);
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, _ppvObject: u32) -> DD {
@@ -374,8 +397,14 @@ pub mod IDirectDrawSurface {
     }
 
     #[win32_derive::dllexport]
-    pub fn AddAttachedSurface(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn AddAttachedSurface(_ctx: &mut Context, this: u32, lpDDSAttachedSurface: u32) -> DD {
+        let surfaces = state().surf.borrow();
+        let (Some(surface), Some(attached)) = (surfaces.get(&this), surfaces.get(&lpDDSAttachedSurface)) else {
+            return DD::ERR_GENERIC;
+        };
+        attached.borrow_mut().primary = Some(surface.clone());
+        surface.borrow_mut().attached = Some(attached.clone());
+        DD::OK
     }
 
     #[win32_derive::dllexport]
@@ -472,8 +501,8 @@ pub mod IDirectDrawSurface {
     }
 
     #[win32_derive::dllexport]
-    pub fn GetBltStatus(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn GetBltStatus(_ctx: &mut Context, _this: u32, _dwFlags: u32) -> DD {
+        DD::OK // blits complete immediately
     }
 
     #[win32_derive::dllexport]
@@ -504,8 +533,8 @@ pub mod IDirectDrawSurface {
     }
 
     #[win32_derive::dllexport]
-    pub fn GetFlipStatus(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn GetFlipStatus(_ctx: &mut Context, _this: u32, _dwFlags: u32) -> DD {
+        DD::OK // flips complete immediately
     }
 
     #[win32_derive::dllexport]
@@ -519,8 +548,9 @@ pub mod IDirectDrawSurface {
     }
 
     #[win32_derive::dllexport]
-    pub fn GetPixelFormat(ctx: &mut Context, _this: u32, lpDDPixelFormat: u32) -> DD {
-        ctx.memory.write(lpDDPixelFormat, get_pixel_format());
+    pub fn GetPixelFormat(ctx: &mut Context, this: u32, lpDDPixelFormat: u32) -> DD {
+        let bpp = state().surf.borrow()[&this].borrow().bytes_per_pixel * 8;
+        ctx.memory.write(lpDDPixelFormat, pixel_format(bpp));
         DD::OK
     }
 
@@ -529,21 +559,7 @@ pub mod IDirectDrawSurface {
         let desc = {
             let surfaces = state().surf.borrow_mut();
             let surface = surfaces.get(&this).unwrap().borrow();
-            let bpp = surface.bytes_per_pixel * 8;
-            let pixel_format = if bpp == 8 {
-                DDPIXELFORMAT {
-                    dwSize: std::mem::size_of::<DDPIXELFORMAT>() as u32,
-                    dwFlags: 0x40 | 0x20, // DDPF_RGB | DDPF_PALETTEINDEXED8
-                    dwFourCC: 0,
-                    dwRGBBitCount: 8,
-                    dwRBitMask: 0,
-                    dwGBitMask: 0,
-                    dwBBitMask: 0,
-                    dwRGBAlphaBitMask: 0,
-                }
-            } else {
-                get_pixel_format()
-            };
+            let pixel_format = pixel_format(surface.bytes_per_pixel * 8);
             DDSURFACEDESC {
                 dwSize: std::mem::size_of::<DDSURFACEDESC>() as u32,
                 dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PITCH | DDSD::PIXELFORMAT,
@@ -587,12 +603,17 @@ pub mod IDirectDrawSurface {
     ) -> DD {
         let surfaces = state().surf.borrow_mut();
         let mut surface = surfaces.get(&this).unwrap().borrow_mut();
-        assert_eq!(rect, 0);
 
-        let pixels = surface.lock(&mut ctx.memory);
+        // With a rect, the pointer is to its top left pixel.
+        let pitch = surface.width * surface.bytes_per_pixel;
+        let offset = match crate::ddraw::ddraw::read_rect(ctx, rect) {
+            Some(r) => r.top as u32 * pitch + r.left as u32 * surface.bytes_per_pixel,
+            None => 0,
+        };
+        let pixels = surface.lock(&mut ctx.memory) + offset;
         let desc = DDSURFACEDESC {
             dwSize: std::mem::size_of::<DDSURFACEDESC>() as u32,
-            lPitch_dwLinearSize: surface.width * surface.bytes_per_pixel,
+            lPitch_dwLinearSize: pitch,
             lpSurface: pixels,
             ..DDSURFACEDESC::default()
         };
@@ -607,12 +628,12 @@ pub mod IDirectDrawSurface {
 
     #[win32_derive::dllexport]
     pub fn Restore(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+        DD::OK // our surfaces are never lost
     }
 
     #[win32_derive::dllexport]
-    pub fn SetClipper(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn SetClipper(_ctx: &mut Context, _this: u32, _lpDDClipper: u32) -> DD {
+        DD::OK // blits are clipped to the surface regardless
     }
 
     #[win32_derive::dllexport]
@@ -657,17 +678,15 @@ pub mod IDirectDrawSurface {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context, heap: &mut Heap) -> u32 {
-        let addr = heap.alloc(&mut ctx.memory, 4);
-        ctx.memory.write(addr, unsafe { VTABLE });
-        addr
+    pub fn new(ctx: &mut Context) -> u32 {
+        com::new_object(ctx, "ddraw", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
     }
 }
 
 pub mod IDirectDrawPalette {
     use super::*;
 
-    pub const VTABLE_ENTRIES: [&str; 7] = [
+    com_methods!("IDirectDrawPalette", [
         "QueryInterface",
         "AddRef",
         "Release",
@@ -675,7 +694,7 @@ pub mod IDirectDrawPalette {
         "GetEntries",
         "Initialize",
         "SetEntries",
-    ];
+    ]);
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, _ppvObject: u32) -> DD {
@@ -757,12 +776,18 @@ pub mod IDirectDrawPalette {
         .unwrap()
         .0
         .to_vec();
-        let palettes = state().palette.borrow_mut();
-        let mut palette = palettes.get(&this).unwrap().borrow_mut();
+        let palette = state().palette.borrow()[&this].clone();
         for (i, entry) in new_entries.into_iter().enumerate() {
             let index = dwStartingEntry as usize + i;
-            if index < palette.entries.len() {
-                palette.entries[index] = entry;
+            if index < palette.borrow().entries.len() {
+                palette.borrow_mut().entries[index] = entry;
+            }
+        }
+        // The screen shows the new colors (palette fades change nothing else).
+        for surface in state().surf.borrow().values() {
+            let mut surface = surface.borrow_mut();
+            if surface.palette.as_ref().is_some_and(|p| Rc::ptr_eq(p, &palette)) {
+                surface.present(&mut ctx.memory);
             }
         }
         DD::OK
@@ -770,9 +795,7 @@ pub mod IDirectDrawPalette {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context, heap: &mut Heap) -> u32 {
-        let addr = heap.alloc(&mut ctx.memory, 4);
-        ctx.memory.write(addr, unsafe { VTABLE });
-        addr
+    pub fn new(ctx: &mut Context) -> u32 {
+        com::new_object(ctx, "ddraw", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
     }
 }

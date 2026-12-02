@@ -1,0 +1,41 @@
+//! COM objects implemented in winapi (DirectDraw, DirectSound): their vtables.
+
+use runtime::Context;
+
+use crate::kernel32;
+
+/// A COM interface's method names in vtable order (`VTABLE_ENTRIES`), and the same qualified
+/// with the interface (`EXPORTS`, "IDirectSound::QueryInterface"): the names the methods'
+/// addresses are registered under in a program translated whole (see `new_object`).
+macro_rules! com_methods {
+    ($iface:literal, [$($m:literal),* $(,)?]) => {
+        pub const VTABLE_ENTRIES: &[&str] = &[$($m),*];
+        pub const EXPORTS: &[&str] = &[$(concat!($iface, "::", $m)),*];
+    };
+}
+pub(crate) use com_methods;
+
+/// A new COM object of `dll`: a pointer to the interface's vtable.
+///
+/// A single translated exe gets its vtables from the translator (`VTABLE`, set by generated
+/// code). In a program translated whole (tc --layout), the layout reserves an address for each
+/// method instead, registered as an export of `dll` (see DYNAMIC_EXPORTS; a program that only
+/// creates the objects through CoCreateInstance opts in with "dynamic <dll>"), and the vtable
+/// is built from those on first use.
+pub fn new_object(ctx: &mut Context, dll: &str, vtable: &mut u32, methods: &[&str]) -> u32 {
+    if *vtable == 0 {
+        let addr = kernel32::lock()
+            .process_heap
+            .alloc(&mut ctx.memory, 4 * methods.len() as u32);
+        for (i, name) in methods.iter().enumerate() {
+            let method = kernel32::lookup_export(dll, name).unwrap_or_else(|| {
+                panic!("{dll}: no address for {name}; add \"dynamic {dll}\" to the layout")
+            });
+            ctx.memory.write::<u32>(addr + 4 * i as u32, method);
+        }
+        *vtable = addr;
+    }
+    let addr = kernel32::lock().process_heap.alloc(&mut ctx.memory, 4);
+    ctx.memory.write(addr, *vtable);
+    addr
+}

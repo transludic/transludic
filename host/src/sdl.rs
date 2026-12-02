@@ -515,4 +515,27 @@ impl Host {
         use std::io::Write;
         std::io::stdout().write_all(text).unwrap();
     }
+
+    /// Runtime interrupts (see runtime::interrupt): store 0 to `*request` whenever the time in
+    /// `*due` (this host's `time()` + 1, or 0 for none) is `grace_ms` past, checked every
+    /// millisecond from a thread of its own.
+    pub fn start_ticker(
+        &self,
+        request: &'static std::sync::atomic::AtomicU32,
+        due: &'static std::sync::atomic::AtomicU32,
+        grace_ms: u32,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ticker = move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let d = due.load(Relaxed);
+            let now = unsafe { sdl::timer::SDL_GetTicks() as u32 };
+            if d != 0 && now.wrapping_sub(d.wrapping_sub(1)) as i32 >= grace_ms as i32 {
+                request.store(0, Relaxed);
+            }
+        };
+        if let Err(err) = std::thread::Builder::new().name("ticker".into()).spawn(ticker) {
+            log::warn!("no ticker thread: {err}");
+        }
+    }
 }

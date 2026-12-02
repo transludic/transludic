@@ -2,12 +2,12 @@ use runtime::*;
 use zerocopy::FromBytes;
 
 use crate::{
+    com::{self, com_methods},
     Ptr, RECT,
     ddraw::{GUID, state, types::*},
     gdi32,
     gdi32::HDC,
-    heap::Heap,
-    kernel32, stub,
+    stub,
     user32::HWND,
 };
 
@@ -21,7 +21,7 @@ pub const IID_IDirectDraw7: GUID = GUID((
 pub mod IDirectDraw7 {
     use super::*;
 
-    pub const VTABLE_ENTRIES: [&str; 30] = [
+    com_methods!("IDirectDraw7", [
         "QueryInterface",
         "AddRef",
         "Release",
@@ -52,7 +52,7 @@ pub mod IDirectDraw7 {
         "GetDeviceIdentifier",
         "StartModeTest",
         "EvaluateMode",
-    ];
+    ]);
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> DD {
@@ -110,10 +110,7 @@ pub mod IDirectDraw7 {
             .unwrap()
             .0;
 
-        let mut lock = kernel32::lock();
-        let surface = ddraw.create_surface(&desc, &mut || {
-            IDirectDrawSurface7::new(ctx, &mut lock.process_heap)
-        });
+        let surface = ddraw.create_surface(&desc, &mut || IDirectDrawSurface7::new(ctx));
         ctx.memory.write(lplpDDSurface, surface.borrow().addr);
 
         DD::OK
@@ -286,17 +283,15 @@ pub mod IDirectDraw7 {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context, heap: &mut Heap) -> u32 {
-        let addr = heap.alloc(&mut ctx.memory, 4);
-        ctx.memory.write(addr, unsafe { VTABLE });
-        addr
+    pub fn new(ctx: &mut Context) -> u32 {
+        com::new_object(ctx, "ddraw", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
     }
 }
 
 pub mod IDirectDrawSurface7 {
     use super::*;
 
-    pub const VTABLE_ENTRIES: [&str; 49] = [
+    com_methods!("IDirectDrawSurface7", [
         "QueryInterface",
         "AddRef",
         "Release",
@@ -346,7 +341,7 @@ pub mod IDirectDrawSurface7 {
         "GetPriority",
         "SetLOD",
         "GetLOD",
-    ];
+    ]);
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> DD {
@@ -745,9 +740,7 @@ pub mod IDirectDrawSurface7 {
     }
 
     pub static mut VTABLE: u32 = 0;
-    pub fn new(ctx: &mut Context, heap: &mut Heap) -> u32 {
-        let addr = heap.alloc(&mut ctx.memory, 4);
-        ctx.memory.write(addr, unsafe { VTABLE });
-        addr
+    pub fn new(ctx: &mut Context) -> u32 {
+        com::new_object(ctx, "ddraw", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
     }
 }

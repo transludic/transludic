@@ -470,6 +470,19 @@ class Host implements exe.WasmHost {
     openAudio(this.wasmMemory, counters, data, size, rate, channels, log).catch((e) => log(`audio: ${e}`));
   }
 
+  /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
+   * `request` whenever the time in the word at `due` (the worker's performance.now() in ms, + 1;
+   * 0 for none) is `grace` ms past. The worker running the program never yields, so the page
+   * does it in their shared memory; `origin` is the worker's time origin. */
+  ticker(request: number, due: number, grace: number, origin: number): void {
+    setInterval(() => {
+      const words = new Int32Array(this.wasmMemory.buffer);
+      const d = Atomics.load(words, due >> 2) >>> 0;
+      const now = Math.floor(performance.timeOrigin + performance.now() - origin) >>> 0;
+      if (d !== 0 && ((now - (d - 1)) | 0) >= grace) Atomics.store(words, request >> 2, 0);
+    }, 4);
+  }
+
   /** The program's files (see worker.ts): its OPFS directory, and the server to fetch from. */
   files: { dir: Promise<FileSystemDirectoryHandle>; base: string } | undefined;
 

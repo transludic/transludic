@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use runtime::Context;
 
@@ -43,7 +44,7 @@ pub fn timeEndPeriod(_ctx: &mut Context, _uPeriod: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn timeSetEvent(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     uDelay: u32,
     _uResolution: u32,
     lpTimeProc: u32,
@@ -67,7 +68,49 @@ pub fn timeSetEvent(
         user_data: dwUser,
         audio: false,
     });
+    publish(&state.timers);
+    start_interrupts(ctx);
     id
+}
+
+/// When the earliest timer is due (host time, ms), plus 1; 0 when there are no timers. The ticker
+/// requests an interrupt once it's overdue (see start_interrupts).
+static DUE: AtomicU32 = AtomicU32::new(0);
+
+fn publish(timers: &[Timer]) {
+    let now = host::host().time();
+    let first = timers.iter().map(|t| t.next).min_by_key(|&next| next.wrapping_sub(now) as i32);
+    DUE.store(first.map_or(0, |next| next.wrapping_add(1).max(1)), Ordering::Relaxed);
+}
+
+/// The thread that set the first timer, which runs their callbacks on interrupts.
+static TIMER_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// Timers also run as interrupts (runtime::interrupt): a program that busy-waits for a counter
+/// its timer callback advances, without passing through the message calls where timers
+/// otherwise run, sees it advance, as it would with the callback on a thread of its own. Only
+/// timers overdue by GRACE_MS are run this way: a program that polls its messages often runs
+/// them first, and isn't interrupted. THESEUS_TIMER_INTERRUPTS=0 turns this off.
+const GRACE_MS: u32 = 8;
+
+fn start_interrupts(ctx: &Context) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if host::env_var("THESEUS_TIMER_INTERRUPTS").as_deref() == Some("0") {
+            return;
+        }
+        TIMER_THREAD.store(ctx.thread_id, Ordering::Relaxed);
+        runtime::interrupt::set_handler(on_interrupt);
+        host::host().start_ticker(&runtime::interrupt::MAX_DEPTH, &DUE, GRACE_MS);
+    });
+}
+
+/// The interrupt handler: due timer callbacks, unless this thread is inside a critical section,
+/// which a timer thread would wait for.
+fn on_interrupt(ctx: &mut Context) {
+    if ctx.thread_id == TIMER_THREAD.load(Ordering::Relaxed) && !crate::kernel32::in_critical_section() {
+        run_timers(ctx);
+    }
 }
 
 #[win32_derive::dllexport]
@@ -75,6 +118,7 @@ pub fn timeKillEvent(_ctx: &mut Context, uTimerID: u32) -> u32 {
     let mut state = state();
     let count = state.timers.len();
     state.timers.retain(|t| t.id != uTimerID);
+    publish(&state.timers);
     if state.timers.len() < count { TIMERR_NOERROR } else { MMSYSERR_INVALPARAM }
 }
 
@@ -104,6 +148,15 @@ pub fn run_timers(ctx: &mut Context) {
     run(ctx, |t| now.wrapping_sub(t.next) as i32 >= 0, now);
 }
 
+/// Milliseconds from `now` until the next timer is due (0 if one is due), if any timer is set
+/// and may run (not from inside a timer callback).
+pub fn next_timer_in(now: u32) -> Option<i32> {
+    if in_timer() {
+        return None;
+    }
+    state().timers.iter().map(|t| (t.next.wrapping_sub(now) as i32).max(0)).min()
+}
+
 /// Run the callbacks that service DirectSound buffers, due or not: the mixer calls this before
 /// each chunk it takes from the buffers, so a program that refills a streaming buffer a little
 /// ahead of the play position has done so, however long since its timer last ran.
@@ -131,6 +184,7 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
             }
             t.periodic
         });
+        publish(&state.timers);
         calls
     };
     for (id, callback, user_data) in calls {

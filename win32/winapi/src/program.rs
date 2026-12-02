@@ -180,8 +180,8 @@ pub fn run(
         redirect: 0,
         unwinding: false,
         depth: 0,
-        max_depth: crate::program::max_call_depth(),
     };
+    runtime::interrupt::set_max_depth(max_call_depth());
     ctx.cpu.regs = regs;
     lock.init_process(&mut ctx);
     drop(lock);

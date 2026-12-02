@@ -6,10 +6,22 @@ pub fn GetTickCount(_ctx: &mut Context) -> u32 {
     host::host().time()
 }
 
+/// Timer callbacks (timeSetEvent) would run beside the sleep on their own thread: here the
+/// ones that come due run during it (programs check that their timer ticks across a Sleep).
 #[win32_derive::dllexport]
-pub fn Sleep(_ctx: &mut Context, dwMilliseconds: u32) {
+pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    std::thread::sleep(std::time::Duration::from_millis(dwMilliseconds as u64));
+    let end = host::host().time().wrapping_add(dwMilliseconds);
+    loop {
+        crate::winmm::run_timers(ctx);
+        let now = host::host().time();
+        let left = end.wrapping_sub(now) as i32;
+        if left <= 0 {
+            break;
+        }
+        let wait = crate::winmm::next_timer_in(now).map_or(left, |due| due.clamp(1, left));
+        std::thread::sleep(std::time::Duration::from_millis(wait as u64));
+    }
 }
 
 #[win32_derive::dllexport]

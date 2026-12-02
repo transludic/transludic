@@ -15,20 +15,11 @@ pub use ddraw7::*;
 pub use types::DD;
 
 pub const VTABLES: [(&'static str, &[&str]); 5] = [
-    ("IDirectDraw", IDirectDraw::VTABLE_ENTRIES.as_slice()),
-    (
-        "IDirectDrawSurface",
-        IDirectDrawSurface::VTABLE_ENTRIES.as_slice(),
-    ),
-    ("IDirectDraw7", IDirectDraw7::VTABLE_ENTRIES.as_slice()),
-    (
-        "IDirectDrawSurface7",
-        IDirectDrawSurface7::VTABLE_ENTRIES.as_slice(),
-    ),
-    (
-        "IDirectDrawPalette",
-        IDirectDrawPalette::VTABLE_ENTRIES.as_slice(),
-    ),
+    ("IDirectDraw", IDirectDraw::VTABLE_ENTRIES),
+    ("IDirectDrawSurface", IDirectDrawSurface::VTABLE_ENTRIES),
+    ("IDirectDraw7", IDirectDraw7::VTABLE_ENTRIES),
+    ("IDirectDrawSurface7", IDirectDrawSurface7::VTABLE_ENTRIES),
+    ("IDirectDrawPalette", IDirectDrawPalette::VTABLE_ENTRIES),
 ];
 
 #[repr(C)]
