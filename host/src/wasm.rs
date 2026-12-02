@@ -355,6 +355,8 @@ impl WebHostSendChannel {
                 }
             }
             7 => host::Message::MouseMotion(buf[1], buf[2]),
+            8 => host::Message::MouseTo { x: buf[1], y: buf[2], home: buf[3] & 1 != 0 },
+            9 => host::Message::MouseWheel(buf[1]),
             msg => todo!("host message {msg}"),
         })
     }

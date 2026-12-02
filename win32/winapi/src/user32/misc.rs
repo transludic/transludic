@@ -18,7 +18,14 @@ pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX 
 
 #[win32_derive::dllexport]
 pub fn ShowCursor(_ctx: &mut Context, bShow: bool) -> i32 {
-    if bShow { stub!(1) } else { stub!(0) }
+    // The display counter (the host's cursor isn't touched). Programs that draw their own
+    // cursor hide this one; see Mouse::drives_own.
+    let mouse = &mut state().input.borrow_mut().mouse;
+    mouse.show_count += if bShow { 1 } else { -1 };
+    if mouse.show_count >= 0 {
+        mouse.warped = false;
+    }
+    mouse.show_count
 }
 
 #[win32_derive::dllexport]

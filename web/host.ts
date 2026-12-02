@@ -2,9 +2,10 @@
 import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
 import { KEYS } from "./keys.js";
+import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { fileHandle, programDir } from "./opfs.js";
 
-class MessageQueue {
+class MessageQueue implements PadSink {
   private messages: Event[] = [];
   private waiter: ((value: Event) => void) | undefined;
   /** The worker's count of queued messages (an i32 in wasm memory), so it only asks when
@@ -62,6 +63,9 @@ class MessageQueue {
             // No pointer lock after all: RELATIVE handles motion.
           }
         }
+        // Without pointer lock, the button acts where the pointer is: the game's cursor is
+        // put there first (see pointerTo).
+        if (RELATIVE) this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), true);
         return this.enqueue(e);
       }
       // A second finger: Escape (the game's menu; skips cutscenes), for touch-only devices.
@@ -72,7 +76,7 @@ class MessageQueue {
       if (RELATIVE) {
         // Touch as a trackpad: dragging moves the game's cursor, a tap clicks where it is.
         this.last = canvasPos(dom, e.clientX, e.clientY);
-        this.tap = { at: performance.now(), moved: 0 };
+        this.tap = { at: performance.now(), moved: 0, pos: this.last };
         return;
       }
       this.touch(() => this.enqueue(new PointerEvent("pointermove", e)));
@@ -103,6 +107,8 @@ class MessageQueue {
         const tap = this.tap;
         this.tap = undefined;
         if (tap && tap.moved < 12 && performance.now() - tap.at < 400) {
+          // Select what was tapped: the game's cursor goes where the finger touched, then clicks.
+          this.touch(() => this.pointerTo(...tap.pos, true));
           const at = { button: 0, buttons: 1, pointerType: "touch", clientX: e.clientX, clientY: e.clientY };
           this.touch(() => this.enqueue(new PointerEvent("pointerdown", at)));
           this.touch(() => this.enqueue(new PointerEvent("pointerup", { ...at, buttons: 0 })));
@@ -116,10 +122,45 @@ class MessageQueue {
     dom.onpointermove = other;
     dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e));
     dom.oncontextmenu = this.discard;
+    // The wheel (and two-finger trackpad scrolling) in notches: Deus Ex switches belt items,
+    // lists scroll. Pixel deltas add up to a notch every WHEEL_PX.
+    dom.onwheel = (e) => {
+      e.preventDefault();
+      this.wheelPx -= e.deltaMode === 0 ? e.deltaY : e.deltaY * WHEEL_PX;
+      const notches = Math.trunc(this.wheelPx / WHEEL_PX);
+      if (!notches) return;
+      this.wheelPx -= notches * WHEEL_PX;
+      this.wheel(notches);
+    };
+  }
+  private wheelPx = 0;
+
+  /** Put the game's cursor at canvas pixel (x, y): user32 drives a cursor the game draws itself
+   * there (host::Message::MouseTo); `home` re-finds it first. */
+  private pointerTo(x: number, y: number, home: boolean) {
+    this.enqueue(new CustomEvent("pointerto", { detail: [x, y, home ? 1 : 0] }));
   }
 
-  /** A touch that may be a tap (RELATIVE): when it began, how far it has moved. */
-  private tap: { at: number; moved: number } | undefined;
+  // PadSink: a gamepad's input (gamepad.ts), as keys and mouse buttons the program knows.
+  key(code: string, down: boolean) {
+    this.enqueue(new KeyboardEvent(down ? "keydown" : "keyup", { code }));
+  }
+  /** Mouse buttons a gamepad holds (MouseEvent.buttons bits). */
+  private padButtons = 0;
+  mouse(button: 0 | 1 | 2, down: boolean) {
+    const bit = [1, 4, 2][button]!;
+    this.padButtons = down ? this.padButtons | bit : this.padButtons & ~bit;
+    this.enqueue(new CustomEvent("mousebutton", { detail: [down, button, this.padButtons] }));
+  }
+  wheel(notches: number) {
+    this.enqueue(new CustomEvent("mousewheel", { detail: 120 * notches }));
+  }
+  motion(dx: number, dy: number) {
+    this.relative(dx, dy);
+  }
+
+  /** A touch that may be a tap (RELATIVE): when it began, how far it has moved, where. */
+  private tap: { at: number; moved: number; pos: [number, number] } | undefined;
   /** The last pointer position, canvas pixels (RELATIVE). */
   private last: [number, number] | undefined;
   /** Relative motion, in steps of at most 32 pixels (few enough for a DirectInput buffer). */
@@ -187,6 +228,8 @@ const RELATIVE = NO_LOCK && !new URLSearchParams(window.location.search).has("ab
 /** Time between touch steps (?touchstep=ms): long enough for the game to see each. */
 const TOUCH_STEP_MS = Number(new URLSearchParams(window.location.search).get("touchstep") ?? 40);
 const TOUCH_GAIN = Number(new URLSearchParams(window.location.search).get("touchgain") ?? 2);
+/** Wheel pixels (trackpad scrolling) to a notch. */
+const WHEEL_PX = 40;
 
 
 /** ?debug: show the last pointer event (to diagnose input on devices without a console). */
@@ -312,6 +355,9 @@ class Host implements exe.WasmHost {
       pointerup: 3,
       pointermove: 4,
       pointerrel: 7,
+      pointerto: 8,
+      mousewheel: 9,
+      mousebutton: 2,
       keydown: 5,
       keyup: 6,
     };
@@ -321,6 +367,17 @@ class Host implements exe.WasmHost {
       case "pointerrel": {
         const [dx, dy] = (event as CustomEvent).detail;
         return [7, dx, dy, 0];
+      }
+      case "pointerto": {
+        const [x, y, home] = (event as CustomEvent).detail;
+        return [8, x, y, home];
+      }
+      case "mousewheel":
+        return [9, (event as CustomEvent).detail, 0, 0];
+      case "mousebutton": {
+        // A gamepad's button, where the guest's cursor is.
+        const [down, button, buttons] = (event as CustomEvent).detail;
+        return [down ? 2 : 3, -1, -1, (1 << button) | (hostButtons(buttons) << 16)];
       }
       case "pointerdown":
       case "pointerup":
@@ -431,6 +488,8 @@ const PROGRAMS = new Map<string, Partial<worker.StartMessage>>([
     env: [
       ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" -nosound INI=DeusExGL.ini'],
       ["THESEUS_ENV_DXL_LOG_STDERR", "1"],
+      // Deus Ex doubles cursor steps over 2 pixels: user32 drives its cursor in steps of 2.
+      ["THESEUS_CURSOR_STEP", "2"],
     ],
   }],
   ["mine", {}],
@@ -471,6 +530,7 @@ async function main() {
     document.body.innerText = `no such program ${name}`;
     return;
   }
+  new Gamepads(layoutFor(name), host.messageQueue);
 
   // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
   const env = [...(program.env ?? [])];
