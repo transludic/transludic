@@ -46,6 +46,7 @@ fn key(name: &str) -> Option<(u8, u8, bool)> {
         "Escape" => (0x1b, 0x01, false),
         "Shift" => (0xa0, 0x2a, false),
         "BackSpace" => (0x08, 0x0e, false),
+        "Tab" => (0x09, 0x0f, false),
         "minus" => (0xbd, 0x0c, false),
         "Control" => (0xa2, 0x1d, false),
         "Return" => (0x0d, 0x1c, false),
