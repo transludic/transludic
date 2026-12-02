@@ -2,7 +2,7 @@ mod code_copy;
 mod exe;
 mod flags;
 mod fpu;
-mod hookbench;
+mod hooks;
 mod machine;
 mod mapping;
 mod memory;
@@ -10,7 +10,10 @@ mod mmx;
 mod ops;
 mod registers;
 mod segofs;
-pub use hookbench::{entry_hook, set_entry_hook};
+pub use hooks::{
+    EntryHook, Lifted, entry_hook, register_lifted, run_lifted, run_translated, set_entry_hook,
+    set_lift_enabled,
+};
 pub mod interrupt;
 pub use interrupt::max_depth;
 
@@ -137,6 +140,14 @@ pub fn set_tsc_source(f: fn() -> u64) {
     let _ = TSC.set(f);
 }
 
+static TSC_FROZEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop rdtsc from reading the clock: from now on each call returns the previous value + 1,
+/// so two runs of the same code from the same state see the same values (differential tests).
+pub fn set_tsc_frozen(on: bool) {
+    TSC_FROZEN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 thread_local! {
     /// rdtsc: calls since the clock was last read, and the value returned last.
     static TSC_LAST: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
@@ -152,7 +163,8 @@ thread_local! {
 pub fn rdtsc() -> u64 {
     TSC_LAST.with(|c| {
         let (n, last) = c.get();
-        let t = if n % 32 == 0 {
+        let frozen = TSC_FROZEN.load(std::sync::atomic::Ordering::Relaxed);
+        let t = if n % 32 == 0 && !frozen {
             TSC.get().map_or(0, |f| f()).max(last + 1)
         } else {
             last + 1
