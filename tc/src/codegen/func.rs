@@ -23,6 +23,9 @@
 //!   trampoline (`Context::enter_func`) eventually dispatches it.
 //! - Registers are spilled to `ctx` around calls and exits. Flags are not spilled at call/ret
 //!   (dead by ABI) except DF, so LLVM can delete flag computations nothing reads.
+//! - That dispatcher form is the fallback. Functions whose control flow is reducible are
+//!   emitted as structured Rust (loops, labeled blocks, ifs) instead; see structure.rs and
+//!   gen_structured (TC_STRUCT=0 turns it off).
 //! - A block that branches to itself becomes an inner `loop`, so simple loops never go
 //!   through the `match`.
 //! - MMX registers become locals too in functions that use them.
@@ -59,8 +62,10 @@ pub struct Partition {
 
 /// Functions with more blocks than this are split into chunks of consecutive blocks, each
 /// compiled as its own function. LLVM's time grows faster than linearly with function size
-/// (SoftDrv's 2127-block DrawComplexSurface took 20+ minutes on its own).
-const MAX_FUNC_BLOCKS: usize = 400;
+/// (SoftDrv's 2127-block DrawComplexSurface took 20+ minutes on its own). A chunk can't be
+/// structured, and every call into a split function returns through the trampoline, so its
+/// caller resumes mid-function. Render's OccludeBsp has 485 blocks.
+const MAX_FUNC_BLOCKS: usize = 500;
 
 thread_local! {
     /// Set while gen_func_instr catches a codegen panic, whose message the panic hook (see
@@ -198,7 +203,9 @@ pub fn partition(
             return true;
         }
         let all: Vec<u32> = f.blocks.iter().copied().collect();
-        for c in all.chunks(max) {
+        // Chunks of equal size (the largest function body is what LLVM and wasm tiers mind).
+        let size = all.len().div_ceil(all.len().div_ceil(max));
+        for c in all.chunks(size) {
             // A chunk is named by (and dispatched through) the function's own entry if it has
             // it, else by its first block that isn't some other function's (or chunk's) entry.
             // Blocks
@@ -1197,9 +1204,7 @@ impl<'a> CodeGen<'a> {
     /// just the blocks inside loops, which hands over to `f_X` (with its state in ctx) as soon
     /// as it reaches a block `f_X` can be entered at. Mid-function entries are rare (return
     /// addresses resumed by the trampoline after a depth bail-out or an unwind, computed
-    /// jumps). TC_STRUCT=dual: `f_X` structured for the start only, `f_X_r` the whole
-    /// dispatcher form. None if the function can't be structured (the reason is in
-    /// struct_last).
+    /// jumps). None if the function can't be structured (the reason is in struct_last).
     fn gen_structured(&mut self, f: &Func, part: &Partition, blocks: &HashMap<u32, Block>, mode: &mut FnMode) -> Option<()> {
         let why_log = std::env::var_os("TC_STRUCT_WHY").is_some();
         if let Some(why) = self.struct_skip(f, part) {
@@ -1219,11 +1224,10 @@ impl<'a> CodeGen<'a> {
         mode.structured = false;
         let spill = self.spill_full(mode);
         let (name, e) = (Self::func_name(f.entry), f.entry);
-        let dual = std::env::var("TC_STRUCT").as_deref() == Ok("dual");
         // An unknown entry (not a block of this function) is dispatched, as by the dispatcher.
         let unknown = format!("{spill} return ctx.dispatch(entry);");
         let dispatch = format!("{spill} return ctx.dispatch(pc);");
-        let layout = match structure::structure(e, &code, &dispatch, (!dual).then_some(unknown.as_str())) {
+        let layout = match structure::structure(e, &code, &dispatch, Some(&unknown)) {
             Ok(l) => l,
             Err(why) => {
                 if why_log {
@@ -1250,14 +1254,12 @@ impl<'a> CodeGen<'a> {
         }
         self.line(format!("#[allow(unused_labels)]\npub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{"));
         self.gen_hook(f);
-        if dual {
-            self.line(format!("if entry != {e:#x} {{ return {name}_r(ctx, entry); }}"));
-        } else if !layout.inner.is_empty() {
+        if !layout.inner.is_empty() {
             // Before the prologue, which takes an entry's x87 values off the dynamic stack.
             let pats = layout.inner.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" | ");
             self.line(format!("if entry != {e:#x} && matches!(entry, {pats}) {{ return {name}_r(ctx, entry); }}"));
         }
-        self.gen_prologue(f, part, mode, !dual);
+        self.gen_prologue(f, part, mode, true);
         self.buf.push_str(&layout.body);
         self.line("}\n");
         if layout.inner.is_empty() {
