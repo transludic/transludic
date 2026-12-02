@@ -35,6 +35,8 @@ class MessageQueue implements PadSink {
 
   private enqueue = (e: Event) => {
     e.preventDefault();
+    // Keys (held for walking, repeating) don't move the cursor; other input may.
+    if (e.type !== "pointerto" && !(e instanceof KeyboardEvent)) this.following = false;
     if (this.waiter) {
       this.waiter(e);
       this.waiter = undefined;
@@ -68,7 +70,6 @@ class MessageQueue implements PadSink {
         // Without pointer lock, the button acts where the pointer is: the game's cursor is
         // put there first (see pointerTo).
         if (RELATIVE) this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), true);
-        this.lastKind = "mouse";
         return this.enqueue(e);
       }
       // A second finger: Escape (the game's menu; skips cutscenes), for touch-only devices.
@@ -80,7 +81,6 @@ class MessageQueue implements PadSink {
         // Touch as a trackpad: dragging moves the game's cursor, a tap clicks where it is.
         this.last = canvasPos(dom, e.clientX, e.clientY);
         this.tap = { at: performance.now(), moved: 0, pos: this.last };
-        this.lastKind = "touch";
         return;
       }
       this.touch(() => this.enqueue(new PointerEvent("pointermove", e)));
@@ -102,9 +102,11 @@ class MessageQueue implements PadSink {
           this.relative(dx / TOUCH_GAIN, dy / TOUCH_GAIN);
         } else {
           // A mouse or trackpad: the game's cursor follows the pointer exactly (a 3D view
-          // turns by as much as the pointer moves). Re-found after touch input.
-          this.pointerTo(x, y, this.lastKind !== "mouse");
-          this.lastKind = "mouse";
+          // turns by as much as the pointer moves). It is re-found (homed) after other input
+          // or a pause, either of which may have moved it (a menu that opened, say).
+          const now = performance.now();
+          this.pointerTo(x, y, !this.following || now - this.followed > 500);
+          [this.following, this.followed] = [true, now];
         }
         return;
       }
@@ -168,8 +170,10 @@ class MessageQueue implements PadSink {
 
   /** A touch that may be a tap (RELATIVE): when it began, how far it has moved, where. */
   private tap: { at: number; moved: number; pos: [number, number] } | undefined;
-  /** What moved the game's cursor last (RELATIVE). */
-  private lastKind: "mouse" | "touch" | undefined;
+  /** The game's cursor is where the last pointer move put it: only pointer moves came since
+   * (RELATIVE; see enqueue). */
+  private following = false;
+  private followed = 0;
   /** The last pointer position, canvas pixels (RELATIVE). */
   private last: [number, number] | undefined;
   /** Relative motion, in steps of at most 32 pixels (few enough for a DirectInput buffer). */
