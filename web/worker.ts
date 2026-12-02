@@ -1,4 +1,3 @@
-import { listFiles, programDir } from "./opfs.js";
 // Note that the specific exe here doesn't matter, we just need the same types found in all of them.
 import type * as exe from "./exe/basicdd/basicdd.js";
 
@@ -16,16 +15,9 @@ async function run(start: StartMessage) {
     // ?env.THESEUS_TRACE=<spec>: winapi call tracing, as natively.
     if (key === "THESEUS_TRACE") exe.set_trace(value);
   }
-  // The program's files, at the same paths under / (which it sees as C:\): the server's
-  // index of [path, size], plus what the program wrote before (saved in OPFS, which wins).
-  // Contents are read only when a file is opened (the page's read_file).
-  if (start.files) {
-    const files = new Map<string, number>(await (await fetch(start.files.index)).json());
-    const written = await listFiles(await programDir(start.name));
-    for (const [path, size] of written) files.set(path, size);
-    for (const [path, size] of files) exe.mount_remote_file(`/${path}`, size);
-    console.log(`${files.size} files (${written.length} in OPFS)`);
-  }
+  // The program's files, at the same paths under / (which it sees as C:\), with their sizes:
+  // read when the program opens them (the page's read_file, opfs.ts).
+  for (const [path, size] of start.files ?? []) exe.mount_remote_file(`/${path}`, size);
   exe.main();
 }
 
@@ -33,8 +25,8 @@ export interface StartMessage {
   name: string;
   memory: WebAssembly.Memory;
   env?: [string, string][];
-  /** `index`: URL of a JSON [path, size] list of the files under URL `base`. */
-  files?: { index: string; base: string };
+  /** The program's files, as [path, size] (see opfs.ts). */
+  files?: [string, number][];
 }
 
 self.onmessage = (e: MessageEvent<StartMessage>) => {

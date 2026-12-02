@@ -212,6 +212,11 @@ impl Host {
     pub fn persist_file(&self, path: &str, data: &[u8]) {
         self.chan.lock().unwrap().write_file(path, data);
     }
+
+    /// The program deleted a file (or renamed it away): the page forgets what it kept of it.
+    pub fn forget_file(&self, path: &str) {
+        self.chan.lock().unwrap().delete_file(path);
+    }
 }
 
 thread_local! {
@@ -450,6 +455,12 @@ impl WebHostSendChannel {
         args.push(&JsValue::from(data.as_ptr() as u32));
         args.push(&JsValue::from(data.len()));
         self.send_sync("write_file", args);
+    }
+
+    pub fn delete_file(&mut self, path: &str) {
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from(path));
+        self.send_sync("delete_file", args);
     }
 
     pub fn set_pixels(&mut self, id: i32, pixels: &[u8]) {
