@@ -263,7 +263,18 @@ mod imp {
         pos: u64,
         writable: bool,
         dirty: bool,
+        /// A large remote file opened for reading: its length; reads fetch the bytes they need
+        /// from the page (into `data`, a read-ahead window starting at `window`) instead of
+        /// holding the whole file.
+        remote: Option<u64>,
+        window: u64,
     }
+
+    /// Remote files at least this big are read on demand (see File::remote), e.g. a game's
+    /// 450 MB archive of which a session reads a fraction.
+    const ON_DEMAND: u64 = 32 << 20;
+    /// Bytes fetched per read of an on-demand file, at least.
+    const READ_AHEAD: u64 = 256 << 10;
 
     impl File {
         pub fn set_len(&mut self, len: u64) -> Result<()> {
@@ -293,6 +304,22 @@ mod imp {
 
     impl Read for File {
         fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            if let Some(len) = self.remote {
+                let n = (buf.len() as u64).min(len.saturating_sub(self.pos));
+                if n == 0 {
+                    return Ok(0);
+                }
+                let in_window = self.pos >= self.window && self.pos + n <= self.window + self.data.len() as u64;
+                if !in_window {
+                    let want = n.max(READ_AHEAD).min(len - self.pos);
+                    self.data = crate::host().read_file_range(&self.path, self.pos, want).ok_or_else(not_found)?;
+                    self.window = self.pos;
+                }
+                let start = (self.pos - self.window) as usize;
+                buf[..n as usize].copy_from_slice(&self.data[start..start + n as usize]);
+                self.pos += n;
+                return Ok(n as usize);
+            }
             let start = (self.pos as usize).min(self.data.len());
             let n = buf.len().min(self.data.len() - start);
             buf[..n].copy_from_slice(&self.data[start..start + n]);
@@ -331,7 +358,7 @@ mod imp {
             let base = match pos {
                 Start(n) => n as i64,
                 Current(n) => self.pos as i64 + n,
-                End(n) => self.data.len() as i64 + n,
+                End(n) => self.remote.unwrap_or(self.data.len() as u64) as i64 + n,
             };
             if base < 0 {
                 return Err(std::io::Error::new(
@@ -353,7 +380,12 @@ mod imp {
                 "file exists",
             ));
         }
+        let remote = match fs().as_ref().unwrap().files.get(&path) {
+            Some(Content::Remote(n)) if *n >= ON_DEMAND && !options.write => Some(*n),
+            _ => None,
+        };
         let data = match exists {
+            _ if remote.is_some() => Vec::new(),
             true if !options.truncate => contents(&path).ok_or_else(not_found)??,
             true => Vec::new(),
             false if options.create || options.create_new => Vec::new(),
@@ -366,6 +398,8 @@ mod imp {
             writable: options.write,
             // A newly created file exists even if nothing is written to it.
             dirty: options.create || options.create_new || options.truncate,
+            remote,
+            window: 0,
         })
     }
 

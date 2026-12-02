@@ -201,7 +201,12 @@ impl Host {
     /// Hand a written file to the page, which keeps it across reloads.
     /// A file's contents from the page (see fs::mount_remote): `len` bytes, or None.
     pub fn read_file(&self, path: &str, len: u64) -> Option<Vec<u8>> {
-        self.chan.lock().unwrap().read_file(path, len)
+        self.chan.lock().unwrap().read_file(path, len, None)
+    }
+
+    /// `len` bytes of a file from the page, from `offset` (see fs::File::remote).
+    pub fn read_file_range(&self, path: &str, offset: u64, len: u64) -> Option<Vec<u8>> {
+        self.chan.lock().unwrap().read_file(path, len, Some(offset))
     }
 
     pub fn persist_file(&self, path: &str, data: &[u8]) {
@@ -342,7 +347,7 @@ export interface WasmHost {
 
     ticker(request: number, due: number, grace: number, origin: number): void;
 
-    read_file(path: string, ptr: number, len: number): number | Promise<number>;
+    read_file(path: string, ptr: number, len: number, offset?: number): number | Promise<number>;
     write_file(path: string, ptr: number, len: number): number | Promise<number>;
 
     poll_message(): number[];
@@ -425,12 +430,16 @@ impl WebHostSendChannel {
         self.send_async("render", args);
     }
 
-    pub fn read_file(&mut self, path: &str, len: u64) -> Option<Vec<u8>> {
+    /// The whole file (`len` bytes), or with an offset that part of it.
+    pub fn read_file(&mut self, path: &str, len: u64, offset: Option<u64>) -> Option<Vec<u8>> {
         let mut data = vec![0u8; len as usize];
         let args = js_sys::Array::new();
         args.push(&JsValue::from(path));
         args.push(&JsValue::from(data.as_mut_ptr() as u32));
         args.push(&JsValue::from(data.len()));
+        if let Some(offset) = offset {
+            args.push(&JsValue::from(offset as f64));
+        }
         // 1: filled in; 2: the page couldn't get it.
         (self.send_sync("read_file", args) == 1).then_some(data)
     }

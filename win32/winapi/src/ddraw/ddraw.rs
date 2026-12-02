@@ -234,11 +234,12 @@ impl Surface {
                 let mut buf = Vec::with_capacity(pixels.len() * 4);
                 for &p in pixels {
                     let entry = &entries[p as usize];
-                    // ABGR8888 layout: R,G,B,A in byte order.
+                    // ABGR8888 layout: R,G,B,A in byte order, opaque (a web page's canvas
+                    // honors alpha).
                     buf.push(entry.peRed);
                     buf.push(entry.peGreen);
                     buf.push(entry.peBlue);
-                    buf.push(0);
+                    buf.push(0xff);
                 }
                 buf.into()
             }
@@ -253,7 +254,7 @@ impl Surface {
                     buf.push((r << 3 | r >> 2) as u8);
                     buf.push((g << 2 | g >> 4) as u8);
                     buf.push((b << 3 | b >> 2) as u8);
-                    buf.push(0);
+                    buf.push(0xff);
                 }
                 buf.into()
             }

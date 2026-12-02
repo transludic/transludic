@@ -13,6 +13,8 @@ async function run(start: StartMessage) {
   await exe.default(/* module */ undefined, memory);
   for (const [key, value] of start.env ?? []) {
     exe.set_env(key, value);
+    // ?env.THESEUS_TRACE=<spec>: winapi call tracing, as natively.
+    if (key === "THESEUS_TRACE") exe.set_trace(value);
   }
   // The program's files, at the same paths under / (which it sees as C:\): the server's
   // index of [path, size], plus what the program wrote before (saved in OPFS, which wins).
