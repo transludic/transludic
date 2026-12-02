@@ -14,12 +14,17 @@
 //! GL driver or scheduler noise, and the counters don't depend on clock speed.
 //!
 //! THESEUS_DIFFTEST=<samples>[,<every>[,t<s>]]: every `every`-th hooked call (from s seconds
-//! after the first one) of a function with a lifted replacement, run it twice in forked
-//! children, translated (A) and lifted (B), from the same state with rdtsc frozen, and compare
-//! where they return, eax ebx esi edi ebp esp, the x87 stack, and all of guest memory except
-//! the dead stack below the entry esp. A mismatch is replayed to print the differing bytes.
+//! after the first one), run the function twice in forked children, translated (A) and lifted
+//! (B; the translation again if it has none), from the same state with rdtsc frozen, and
+//! compare where they return, eax ebx esi edi ebp esp, the x87 stack, and all of guest memory
+//! except the dead stack below the entry esp. A mismatch is replayed to print the differing bytes.
 //! Exits after `samples` samples with a summary. THESEUS_DIFFTEST_SELF=1 runs the translation
 //! in both children (checks the harness itself: the comparison must find nothing).
+//!
+//! THESEUS_HOOKFN=<hex address>: only calls of that hooked function count, are benchmarked or
+//! sampled (the others just run their replacements); otherwise calls of all hooked functions.
+//! THESEUS_HOOKCOUNT=<s>: every s seconds, print how often each hooked function was called in
+//! that time (divide by the frames in the same time for calls per frame).
 
 use runtime::Context;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -27,14 +32,38 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 static CALLS: AtomicU32 = AtomicU32::new(0);
 static INSIDE: AtomicBool = AtomicBool::new(false);
 
-/// Install the hook if THESEUS_HOOKBENCH or THESEUS_DIFFTEST is set.
+/// Install the hook if THESEUS_HOOKBENCH, THESEUS_DIFFTEST or THESEUS_HOOKCOUNT is set.
 pub fn install() {
     if std::env::var("THESEUS_LIFT").is_ok_and(|v| v == "0") {
         runtime::set_lift_enabled(false);
     }
-    if bench_config().is_some() || difftest_config().is_some() {
+    let c = config();
+    if c.bench.is_some() || c.diff.is_some() || c.count.is_some() {
         runtime::set_entry_hook(hook);
     }
+}
+
+/// The environment, read once.
+struct Config {
+    bench: Option<(When, u32)>,
+    diff: Option<DiffConfig>,
+    only: Option<u32>,
+    count: Option<std::time::Duration>,
+}
+
+fn config() -> &'static Config {
+    static C: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
+    C.get_or_init(|| Config {
+        bench: bench_config(),
+        diff: difftest_config(),
+        only: std::env::var("THESEUS_HOOKFN")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
+        count: std::env::var("THESEUS_HOOKCOUNT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(std::time::Duration::from_secs_f64),
+    })
 }
 
 /// When to run: at the n-th call, or at the first call after some time.
@@ -79,26 +108,55 @@ fn difftest_config() -> Option<DiffConfig> {
 
 fn hook(ctx: &mut Context, addr: u32) -> Option<u32> {
     static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    if INSIDE.load(Ordering::Relaxed) {
+    let cfg = config();
+    if INSIDE.load(Ordering::Relaxed) || cfg.only.is_some_and(|a| a != addr) {
         return runtime::run_lifted(ctx, addr);
     }
     let first = *FIRST.get_or_init(std::time::Instant::now);
     let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-    if let Some((when, children)) = bench_config() {
+    if let Some(period) = cfg.count {
+        count(addr, first, period);
+    }
+    if let Some((when, children)) = &cfg.bench {
         let now = match when {
-            When::Call(nth) => n == nth,
-            When::After(d) => first.elapsed() >= d,
+            When::Call(nth) => n == *nth,
+            When::After(d) => first.elapsed() >= *d,
         };
         if now {
-            bench(ctx, addr, children);
+            bench(ctx, addr, *children);
         }
-    } else if let Some(cfg) = difftest_config() {
+    } else if let Some(diff) = &cfg.diff {
         static SEEN: AtomicU32 = AtomicU32::new(0);
-        if first.elapsed() >= cfg.after && SEEN.fetch_add(1, Ordering::Relaxed) % cfg.every == 0 {
-            difftest(ctx, addr, &cfg);
+        if first.elapsed() >= diff.after && SEEN.fetch_add(1, Ordering::Relaxed) % diff.every == 0 {
+            difftest(ctx, addr, diff);
         }
     }
     runtime::run_lifted(ctx, addr)
+}
+
+/// THESEUS_HOOKCOUNT: calls per hooked function, printed and reset every `period` (at the
+/// first hooked call after it ends; the line gives the actual time since the last one).
+fn count(addr: u32, first: std::time::Instant, period: std::time::Duration) {
+    static COUNTS: std::sync::Mutex<(Vec<(u32, u32)>, Option<std::time::Instant>)> =
+        std::sync::Mutex::new((Vec::new(), None));
+    let mut c = COUNTS.lock().unwrap();
+    let (counts, since) = &mut *c;
+    match counts.iter_mut().find(|e| e.0 == addr) {
+        Some(e) => e.1 += 1,
+        None => counts.push((addr, 1)),
+    }
+    let since = since.get_or_insert(first);
+    if since.elapsed() >= period {
+        counts.sort();
+        let s: Vec<String> = counts.iter().map(|(a, n)| format!("{a:#x}={n}")).collect();
+        eprintln!(
+            "hookcount {:.2}s: {}",
+            since.elapsed().as_secs_f64(),
+            s.join(" ")
+        );
+        counts.clear();
+        *since = std::time::Instant::now();
+    }
 }
 
 /// A user-space hardware counter of this process (perf_event_open), on the P-core PMU of a
