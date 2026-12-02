@@ -4,6 +4,7 @@ mod block;
 mod coverage;
 mod ip;
 mod jump_table;
+mod unrolled;
 mod report;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
