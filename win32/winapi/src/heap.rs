@@ -34,9 +34,11 @@ impl Heap {
             .unwrap_or_else(|| panic!("heap size {:x} oom {:x}", self.size, size))
     }
 
+    /// The size the block at `addr` was allocated with.
     #[allow(unused)]
     pub fn size(&self, mem: &mut Memory, addr: u32) -> u32 {
-        mem.read::<u32>(addr - 4) - 4
+        let header = mem.read::<u32>(addr - 4) & !BINNED;
+        (header & !SLACK) - 4 - (header & SLACK)
     }
 
     pub fn free(&self, mem: &mut Memory, addr: u32) {
@@ -63,20 +65,28 @@ const BIN_MAX: u32 = 1024;
 /// Set in the size header of a block waiting in a bin, so that freeing it again is caught
 /// (the sorted list catches that by address; a bin would hand the block out twice).
 const BINNED: u32 = 1 << 31;
+/// Blocks are 8-byte aligned, as 32-bit Windows heaps guarantee (before, the data of most
+/// objects a program allocated sat at odd addresses): a block is its 4-byte size header, at
+/// 4 mod 8, then the data, and block sizes are multiples of 8. The header's low bits hold the slack, the bytes beyond the
+/// requested size, so that HeapSize is exact.
+const ALIGN: u32 = 8;
+const SLACK: u32 = ALIGN - 1;
 
 impl FreeList {
     fn new(addr: u32, size: u32) -> Self {
+        let start = addr + (4u32.wrapping_sub(addr) & SLACK);
+        let size = (size - (start - addr)) & !SLACK;
         FreeList {
-            nodes: vec![FreeNode { addr, size }],
+            nodes: vec![FreeNode { addr: start, size }],
             bins: Default::default(),
         }
     }
 
-    fn alloc(&mut self, mem: &mut Memory, size: u32) -> Option<u32> {
-        // TODO: align
-        let size = size + 4;
+    fn alloc(&mut self, mem: &mut Memory, requested: u32) -> Option<u32> {
+        let size = requested.checked_add(4 + SLACK)? & !SLACK;
+        let header = size | (size - 4 - requested);
         if let Some(addr) = self.bins.get_mut(&size).and_then(|b| b.pop()) {
-            mem.write::<u32>(addr, size);
+            mem.write::<u32>(addr, header);
             return Some(addr + 4);
         }
         let i = match self.nodes.iter().position(|f| f.size >= size) {
@@ -89,7 +99,7 @@ impl FreeList {
                         self.release(mem, a);
                     }
                 }
-                return self.alloc(mem, size - 4);
+                return self.alloc(mem, requested);
             }
             None => return None,
         };
@@ -100,17 +110,18 @@ impl FreeList {
         if free.size == 0 {
             self.nodes.remove(i);
         }
-        mem.write::<u32>(addr, size);
+        mem.write::<u32>(addr, header);
         Some(addr + 4)
     }
 
     fn free(&mut self, mem: &mut Memory, addr: u32) {
         let addr = addr - 4;
-        let size = mem.read::<u32>(addr);
-        if size & BINNED != 0 {
+        let header = mem.read::<u32>(addr);
+        if header & BINNED != 0 {
             log::warn!("ignoring double free");
             return;
         }
+        let size = header & !SLACK;
         if size <= BIN_MAX {
             mem.write::<u32>(addr, size | BINNED);
             self.bins.entry(size).or_default().push(addr);
@@ -121,7 +132,7 @@ impl FreeList {
 
     /// Return the block with its header at `addr` to the sorted list, coalescing.
     fn release(&mut self, mem: &mut Memory, addr: u32) {
-        let size = mem.read::<u32>(addr);
+        let size = mem.read::<u32>(addr) & !SLACK;
         let insert_index = self.nodes.partition_point(|n| n.addr <= addr);
         if insert_index > 0 && self.nodes[insert_index - 1].range().contains(&addr) {
             // address is within already free block
@@ -181,12 +192,12 @@ impl FreeNode {
 mod tests {
     use super::*;
 
-    /// Heap base and size for the regression fixtures. A 64-byte region at
-    /// 0x1000 requires guest-memory backing covering 0x1000..0x1040, so the
-    /// byte buffer must be at least 0x1040 long.
-    const BASE: u32 = 0x1000;
+    /// Heap base and size for the regression fixtures: 4 mod 8, where a block (its header)
+    /// starts. A 64-byte region at 0x1004 requires guest-memory backing covering
+    /// 0x1004..0x1044.
+    const BASE: u32 = 0x1004;
     const HEAP_SIZE: u32 = 64;
-    const BACKING: usize = 0x1040;
+    const BACKING: usize = 0x1048;
 
     /// Guest memory for a test, with the null page check disabled since the heap starts
     /// at 0x1000.
@@ -206,6 +217,18 @@ mod tests {
         free.free(&mut mem, a);
         assert_eq!(alloc(&mut free, &mut mem, 12), a);
         assert_ne!(alloc(&mut free, &mut mem, 12), a);
+    }
+
+    /// Blocks are 8-byte aligned whatever the sizes asked for, and HeapSize is the size asked.
+    #[test]
+    fn aligned_with_exact_size() {
+        let mut mem = make_memory();
+        let heap = Heap::new(BASE - 4, HEAP_SIZE + 4);
+        for n in [5, 1, 12, 3] {
+            let a = heap.alloc(&mut mem, n);
+            assert_eq!(a % 8, 0, "{n}: {a:#x}");
+            assert_eq!(heap.size(&mut mem, a), n);
+        }
     }
 
     /// Small blocks are recycled by size, and go back into the list (coalescing) when an
