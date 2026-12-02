@@ -1,6 +1,7 @@
 //! THESEUS_INPUT (see host::env_var): scripted input for headless runs, in the syntax tools/xinput.py
 //! uses for the Wine baseline, e.g. "wait:20 move:320,240 click wait:2 key:Escape".
-//! `wait:S` delays the steps after it by S seconds; the others run when reached. `key:K`
+//! `wait:S` delays the steps after it by S seconds; the others run when reached. `click` and
+//! `rclick` press and release the left or right button where the cursor is. `key:K`
 //! presses and releases K; `down:K` and `up:K` hold and release it; `look:DX,DY` is relative
 //! mouse motion (as under a browser's pointer lock). `tap:X,Y` is a touch: MouseTo (X,Y),
 //! homing, then a click at the cursor; `point:X,Y` the same without the click; `to:X,Y` a
@@ -15,7 +16,7 @@ use host::{KeyMessage, Message, MouseButton, MouseMessage};
 enum Step {
     Wait(u32),
     Move(u32, u32),
-    Click,
+    Click(MouseButton),
     /// vkey, scancode, extended; then whether to press, release, or both.
     Key(u8, u8, bool, Press),
     Look(i32, i32),
@@ -45,6 +46,7 @@ fn key(name: &str) -> Option<(u8, u8, bool)> {
         "Escape" => (0x1b, 0x01, false),
         "Shift" => (0xa0, 0x2a, false),
         "BackSpace" => (0x08, 0x0e, false),
+        "Tab" => (0x09, 0x0f, false),
         "minus" => (0xbd, 0x0c, false),
         "Control" => (0xa2, 0x1d, false),
         "Return" => (0x0d, 0x1c, false),
@@ -79,7 +81,8 @@ fn parse(spec: &str) -> VecDeque<Step> {
         let step = match cmd {
             "wait" => arg.parse::<f64>().ok().map(|s| Step::Wait((s * 1000.0) as u32)),
             "move" => arg.split_once(',').and_then(|(x, y)| Some(Step::Move(x.parse().ok()?, y.parse().ok()?))),
-            "click" => Some(Step::Click),
+            "click" => Some(Step::Click(MouseButton::Left)),
+            "rclick" => Some(Step::Click(MouseButton::Right)),
             "key" | "down" | "up" => {
                 let press = match cmd { "down" => Press::Down, "up" => Press::Up, _ => Press::Both };
                 key(arg).map(|(v, s, e)| Step::Key(v, s, e, press))
@@ -124,9 +127,9 @@ pub fn due_events() -> Vec<Message> {
                 script.mouse = (x, y);
                 out.push(Message::MouseMove(mouse(MouseButton::empty(), MouseButton::empty(), (x, y))));
             }
-            Step::Click => {
-                out.push(Message::MouseDown(mouse(MouseButton::Left, MouseButton::Left, script.mouse)));
-                out.push(Message::MouseUp(mouse(MouseButton::Left, MouseButton::empty(), script.mouse)));
+            Step::Click(button) => {
+                out.push(Message::MouseDown(mouse(button, button, script.mouse)));
+                out.push(Message::MouseUp(mouse(button, MouseButton::empty(), script.mouse)));
             }
             Step::Key(vkey, scancode, extended, press) => {
                 let k = || KeyMessage { scancode, vkey, extended, repeat: false };
