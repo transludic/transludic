@@ -53,10 +53,25 @@ pub fn InitializeCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
 pub fn DeleteCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {}
 
 #[win32_derive::dllexport]
-pub fn EnterCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {}
+pub fn EnterCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {
+    CRITICAL_SECTIONS.set(CRITICAL_SECTIONS.get() + 1);
+}
 
 #[win32_derive::dllexport]
-pub fn LeaveCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {}
+pub fn LeaveCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {
+    CRITICAL_SECTIONS.set(CRITICAL_SECTIONS.get().saturating_sub(1));
+}
+
+thread_local! {
+    /// Critical sections this thread is inside (entered and not yet left).
+    static CRITICAL_SECTIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread is inside a critical section: code that another thread (e.g. a timer
+/// callback run as an interrupt, see winmm) would have to wait for.
+pub fn in_critical_section() -> bool {
+    CRITICAL_SECTIONS.get() != 0
+}
 
 #[win32_derive::dllexport]
 pub fn InterlockedIncrement(ctx: &mut Context, lpAddend: u32) -> u32 {
@@ -294,27 +309,78 @@ pub fn GetFullPathNameW(ctx: &mut Context, lpFileName: Ptr<u16>, nBufferLength: 
     get_full_path_name(ctx, &name, nBufferLength, lpBuffer, lpFilePart, true)
 }
 
-#[win32_derive::dllexport]
-pub fn GetDriveTypeA(_ctx: &mut Context, _lpRootPathName: u32) -> u32 {
-    3 // DRIVE_FIXED
+/// The drive a root path names (null: the current drive, C:): the CD-ROM (file::cdrom) or not.
+fn is_cdrom(root: Option<String>) -> bool {
+    let letter = root.as_deref().and_then(super::file::drive_letter);
+    super::file::cdrom().is_some_and(|cd| letter == Some(cd.letter))
+}
+
+fn drive_type(root: Option<String>) -> u32 {
+    if is_cdrom(root) { 5 } else { 3 } // DRIVE_CDROM, DRIVE_FIXED
 }
 
 #[win32_derive::dllexport]
-pub fn GetDriveTypeW(_ctx: &mut Context, _lpRootPathName: u32) -> u32 {
-    3 // DRIVE_FIXED
+pub fn GetDriveTypeA(ctx: &mut Context, lpRootPathName: u32) -> u32 {
+    drive_type((lpRootPathName != 0).then(|| ctx.memory.read_str(lpRootPathName)))
+}
+
+#[win32_derive::dllexport]
+pub fn GetDriveTypeW(ctx: &mut Context, lpRootPathName: u32) -> u32 {
+    let root = (lpRootPathName != 0).then(|| ctx.memory.read_wstr(lpRootPathName).to_string_lossy());
+    drive_type(root)
 }
 
 #[win32_derive::dllexport]
 pub fn GetLogicalDrives(_ctx: &mut Context) -> u32 {
-    1 << 2 // C:
+    let cd = super::file::cdrom().map_or(0, |cd| 1 << (cd.letter - b'A'));
+    1 << 2 | cd // C:
+}
+
+/// Volume label, serial number, longest file name component, flags and file system: the
+/// CD-ROM's label (file::cdrom) on a CDFS volume, otherwise an unlabelled NTFS volume.
+#[win32_derive::dllexport]
+pub fn GetVolumeInformationA(
+    ctx: &mut Context,
+    lpRootPathName: u32,
+    lpVolumeNameBuffer: u32,
+    nVolumeNameSize: u32,
+    lpVolumeSerialNumber: u32,
+    lpMaximumComponentLength: u32,
+    lpFileSystemFlags: u32,
+    lpFileSystemNameBuffer: u32,
+    nFileSystemNameSize: u32,
+) -> bool {
+    let root = (lpRootPathName != 0).then(|| ctx.memory.read_str(lpRootPathName));
+    let (label, serial, max_len, flags, fs) = match super::file::cdrom() {
+        Some(cd) if is_cdrom(root) => (cd.label.as_str(), 0x1996_1108, 110, 0x8_0004, "CDFS"),
+        _ => ("", 0x1234_5678, 255, 0x0000_00ff, "NTFS"),
+    };
+    for (p, v) in [(lpVolumeSerialNumber, serial), (lpMaximumComponentLength, max_len), (lpFileSystemFlags, flags)] {
+        if p != 0 {
+            ctx.memory.write::<u32>(p, v);
+        }
+    }
+    let fits = |buf: u32, size: u32, s: &str| buf == 0 || size as usize > s.len();
+    if !fits(lpVolumeNameBuffer, nVolumeNameSize, label) || !fits(lpFileSystemNameBuffer, nFileSystemNameSize, fs) {
+        set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return false;
+    }
+    if lpVolumeNameBuffer != 0 {
+        put_str(ctx, lpVolumeNameBuffer, nVolumeNameSize, label, false);
+    }
+    if lpFileSystemNameBuffer != 0 {
+        put_str(ctx, lpFileSystemNameBuffer, nFileSystemNameSize, fs, false);
+    }
+    true
 }
 
 fn disk_free(ctx: &mut Context, spc: u32, bps: u32, free: u32, total: u32) -> bool {
-    // Just under 2 GB free and total, in 4K clusters: what Windows 95 OSR2 reports for large
-    // disks, so that programs multiplying these into a signed 32-bit byte count don't overflow
-    // (exactly 2 GB did: Deus Ex showed -2048 MB free and refused to save).
-    const CLUSTERS: u32 = 0x7fff_8000 / 4096;
-    for (p, v) in [(spc, 8u32), (bps, 512), (free, CLUSTERS), (total, CLUSTERS)] {
+    // Just under 2 GB free and total (0x7fff8000 bytes), what Windows 95 OSR2 reports for large
+    // disks: 65535 clusters of 32 KB, as on the largest FAT16 drive. Programs multiplying these
+    // into a signed 32-bit byte count don't overflow (exactly 2 GB did: Deus Ex showed -2048 MB
+    // free and refused to save), and cluster counts fit in 16 bits (Watcom's diskfree_t keeps
+    // them in shorts: with more, Red Alert saw almost no free space).
+    for (p, v) in [(spc, 64u32), (bps, 512), (free, 0xffff), (total, 0xffff)] {
         if p != 0 {
             ctx.memory.write::<u32>(p, v);
         }

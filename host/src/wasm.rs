@@ -185,10 +185,28 @@ impl Host {
         self.chan.lock().unwrap().console_write(text);
     }
 
+    /// Runtime interrupts: store 0 to `*request` whenever the time in `*due` (this host's
+    /// `time()` + 1, or 0 for none) is `grace_ms` past. Done by the page, in shared memory, since
+    /// this worker never yields; it gets this worker's time origin to read the same clock.
+    pub fn start_ticker(
+        &self,
+        request: &'static std::sync::atomic::AtomicU32,
+        due: &'static std::sync::atomic::AtomicU32,
+        grace_ms: u32,
+    ) {
+        let origin = PERF.with(|p| p.time_origin());
+        self.chan.lock().unwrap().ticker(request.as_ptr() as u32, due.as_ptr() as u32, grace_ms, origin);
+    }
+
     /// Hand a written file to the page, which keeps it across reloads.
     /// A file's contents from the page (see fs::mount_remote): `len` bytes, or None.
     pub fn read_file(&self, path: &str, len: u64) -> Option<Vec<u8>> {
-        self.chan.lock().unwrap().read_file(path, len)
+        self.chan.lock().unwrap().read_file(path, len, None)
+    }
+
+    /// `len` bytes of a file from the page, from `offset` (see fs::File::remote).
+    pub fn read_file_range(&self, path: &str, offset: u64, len: u64) -> Option<Vec<u8>> {
+        self.chan.lock().unwrap().read_file(path, len, Some(offset))
     }
 
     pub fn persist_file(&self, path: &str, data: &[u8]) {
@@ -196,15 +214,17 @@ impl Host {
     }
 }
 
-/// performance.now(). Programs read the clock constantly (rdtsc), so the Performance object
-/// is looked up once per worker: fetching it each time cost as much as the call itself.
+thread_local! {
+    /// This worker's Performance object. Programs read the clock constantly (rdtsc), so it is
+    /// looked up once per worker: fetching it each time cost as much as the call itself.
+    static PERF: web_sys::Performance = js_sys::global()
+        .unchecked_into::<web_sys::WorkerGlobalScope>()
+        .performance()
+        .unwrap();
+}
+
+/// performance.now().
 fn now_ms() -> f64 {
-    thread_local! {
-        static PERF: web_sys::Performance = js_sys::global()
-            .unchecked_into::<web_sys::WorkerGlobalScope>()
-            .performance()
-            .unwrap();
-    }
     PERF.with(|p| p.now())
 }
 
@@ -325,7 +345,9 @@ export interface WasmHost {
 
     audio_open(counters: number, data: number, size: number, rate: number, channels: number): void;
 
-    read_file(path: string, ptr: number, len: number): number | Promise<number>;
+    ticker(request: number, due: number, grace: number, origin: number): void;
+
+    read_file(path: string, ptr: number, len: number, offset?: number): number | Promise<number>;
     write_file(path: string, ptr: number, len: number): number | Promise<number>;
 
     poll_message(): number[];
@@ -374,6 +396,17 @@ impl WebHostSendChannel {
         self.send_async("audio_open", args);
     }
 
+    /// Have the page store 0 to the u32 at `request` whenever the time in the u32 at `due` is
+    /// `grace_ms` past, on this worker's clock (`origin`: its performance.timeOrigin).
+    fn ticker(&mut self, request: u32, due: u32, grace_ms: u32, origin: f64) {
+        let args = js_sys::Array::new();
+        for v in [request, due, grace_ms] {
+            args.push(&JsValue::from(v));
+        }
+        args.push(&JsValue::from(origin));
+        self.send_async("ticker", args);
+    }
+
     pub fn create_window(&mut self, title: &str, width: u32, height: u32) -> i32 {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(title));
@@ -397,12 +430,16 @@ impl WebHostSendChannel {
         self.send_async("render", args);
     }
 
-    pub fn read_file(&mut self, path: &str, len: u64) -> Option<Vec<u8>> {
+    /// The whole file (`len` bytes), or with an offset that part of it.
+    pub fn read_file(&mut self, path: &str, len: u64, offset: Option<u64>) -> Option<Vec<u8>> {
         let mut data = vec![0u8; len as usize];
         let args = js_sys::Array::new();
         args.push(&JsValue::from(path));
         args.push(&JsValue::from(data.as_mut_ptr() as u32));
         args.push(&JsValue::from(data.len()));
+        if let Some(offset) = offset {
+            args.push(&JsValue::from(offset as f64));
+        }
         // 1: filled in; 2: the page couldn't get it.
         (self.send_sync("read_file", args) == 1).then_some(data)
     }

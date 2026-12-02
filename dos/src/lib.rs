@@ -146,7 +146,6 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
         redirect: 0,
         unwinding: false,
         depth: 0,
-        max_depth: u32::MAX,
     };
     ctx.cpu.regs = regs;
     ctx.cpu.real_mode = true;

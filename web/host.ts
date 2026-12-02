@@ -362,9 +362,13 @@ class Host implements exe.WasmHost {
     this.window_!.height = height;
   }
 
+  /** Frames drawn to the window (globalThis.renderStats, for test harnesses). */
+  renderStats = (globalThis as any).renderStats = { frames: 0 };
+
   render(_window_id: number, surface_id: number) {
     const surface = this.surfaces.get(surface_id)!;
     this.window_!.getContext("2d")!.drawImage(surface, 0, 0);
+    this.renderStats.frames++;
   }
 
   set_pixels(id: number, ptr: number, len: number): number {
@@ -470,14 +474,56 @@ class Host implements exe.WasmHost {
     openAudio(this.wasmMemory, counters, data, size, rate, channels, log).catch((e) => log(`audio: ${e}`));
   }
 
+  /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
+   * `request` whenever the time in the word at `due` (the worker's performance.now() in ms, + 1;
+   * 0 for none) is `grace` ms past. The worker running the program never yields, so the page
+   * does it in their shared memory; `origin` is the worker's time origin. */
+  ticker(request: number, due: number, grace: number, origin: number): void {
+    setInterval(() => {
+      const words = new Int32Array(this.wasmMemory.buffer);
+      const d = Atomics.load(words, due >> 2) >>> 0;
+      const now = Math.floor(performance.timeOrigin + performance.now() - origin) >>> 0;
+      if (d !== 0 && ((now - (d - 1)) | 0) >= grace) Atomics.store(words, request >> 2, 0);
+    }, 4);
+  }
+
   /** The program's files (see worker.ts): its OPFS directory, and the server to fetch from. */
   files: { dir: Promise<FileSystemDirectoryHandle>; base: string } | undefined;
 
-  /** Fill len bytes at ptr with the file at `path`: from OPFS, else fetched and cached there. */
-  async read_file(path: string, ptr: number, len: number): Promise<number> {
+  /** Bytes and requests fetched from the server, in all and by file (globalThis.fileStats, for
+   * test harnesses). */
+  fileStats = (globalThis as any).fileStats = { fetched: 0, requests: 0, byPath: {} as Record<string, number> };
+  countFetch(path: string, bytes: number) {
+    this.fileStats.fetched += bytes;
+    this.fileStats.requests++;
+    this.fileStats.byPath[path] = (this.fileStats.byPath[path] ?? 0) + bytes;
+  }
+
+  /** Fill len bytes at ptr with the file at `path`: from OPFS, else fetched and cached there.
+   * With an offset, that part of a large file (read on demand, see host/src/fs.rs): from OPFS
+   * if the whole file is there, else fetched with a Range request and not cached. */
+  async read_file(path: string, ptr: number, len: number, offset?: number): Promise<number> {
     if (!this.files) return 2;
     path = path.replace(/^\//, "");
     const dir = await this.files.dir;
+    if (offset !== undefined) {
+      const file = await (await fileHandle(dir, path, false))?.getFile();
+      let part: ArrayBuffer;
+      if (file) {
+        part = await file.slice(offset, offset + len).arrayBuffer();
+      } else {
+        const range = `bytes=${offset}-${offset + len - 1}`;
+        const response = await fetch(`${this.files.base}/${path}`, { headers: { Range: range } });
+        if (!response.ok) return 2;
+        part = await response.arrayBuffer();
+        this.countFetch(path, part.byteLength);
+        // A server that ignores Range sends the whole file.
+        if (response.status === 200) part = part.slice(offset, offset + len);
+      }
+      if (part.byteLength !== len) return 2;
+      new Uint8Array(this.wasmMemory.buffer, ptr, len).set(new Uint8Array(part));
+      return 1;
+    }
     let data: ArrayBuffer | undefined;
     const cached = await (await fileHandle(dir, path, false))?.getFile();
     if (cached?.size === len) {
@@ -486,6 +532,7 @@ class Host implements exe.WasmHost {
       const response = await fetch(`${this.files.base}/${path}`);
       if (!response.ok) return 2;
       data = await response.arrayBuffer();
+      this.countFetch(path, data.byteLength);
       const writable = await (await fileHandle(dir, path, true))?.createWritable();
       await writable?.write(data);
       await writable?.close();
@@ -540,6 +587,16 @@ const PROGRAMS = new Map<string, Partial<worker.StartMessage>>([
       ["THESEUS_ENV_DXL_LOG_STDERR", "1"],
       // Deus Ex doubles cursor steps over 2 pixels: user32 drives its cursor in steps of 2.
       ["THESEUS_CURSOR_STEP", "2"],
+    ],
+  }],
+  // Red Alert for Windows 95 (deusex-web/ra): the C:\ tree (game in C:\WESTWOOD\REDALERT, the
+  // Allied disc's files in C:\CD1, which is drive D:) served from public/ra, listed in
+  // ra-index.json.
+  ["rap_prog", {
+    files: { index: "/ra-index.json", base: "/ra" },
+    env: [
+      ["THESEUS_CMDLINE", "C:\\WESTWOOD\\REDALERT\\RA95.EXE"],
+      ["THESEUS_CDROM", "D,CD1,CD1"],
     ],
   }],
   ["mine", {}],

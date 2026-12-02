@@ -1,3 +1,4 @@
+mod dde;
 mod dialog;
 mod display;
 mod extra;
@@ -15,6 +16,7 @@ use std::{
     rc::Rc,
 };
 
+pub use dde::*;
 pub use dialog::*;
 pub use display::*;
 pub use extra::*;

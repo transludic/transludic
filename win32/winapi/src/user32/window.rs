@@ -94,7 +94,7 @@ pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height
 
 /// THESEUS_SHOT_DIR=<dir> (native runs): write every THESEUS_SHOT_EVERY-th presented frame
 /// (default 250) to <dir>/frame-NNNNN.ppm, for looking at headless runs.
-fn dump_frame(pixels: &[u8], width: u32, height: u32) {
+pub(crate) fn dump_frame(pixels: &[u8], width: u32, height: u32) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static FRAME: AtomicU64 = AtomicU64::new(0);
     let n = FRAME.fetch_add(1, Ordering::Relaxed);

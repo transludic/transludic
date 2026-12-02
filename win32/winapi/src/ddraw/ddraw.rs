@@ -132,6 +132,7 @@ impl DirectDraw {
             palette: None,
             src_color_key: None,
             dst_color_key: None,
+            screen: None,
         }));
         // TODO: move surf to ddraw
         state().surf.borrow_mut().insert(addr, surf.clone());
@@ -186,6 +187,9 @@ pub struct Surface {
     /// Pixel values that may be overwritten when this surface is the
     /// destination of a blit.
     pub dst_color_key: Option<ColorKey>,
+
+    /// The host texture a primary surface's own pixels are shown through (see `present`).
+    pub screen: Option<host::Surface>,
 }
 
 impl Surface {
@@ -230,11 +234,12 @@ impl Surface {
                 let mut buf = Vec::with_capacity(pixels.len() * 4);
                 for &p in pixels {
                     let entry = &entries[p as usize];
-                    // ABGR8888 layout: R,G,B,A in byte order.
+                    // ABGR8888 layout: R,G,B,A in byte order, opaque (a web page's canvas
+                    // honors alpha).
                     buf.push(entry.peRed);
                     buf.push(entry.peGreen);
                     buf.push(entry.peBlue);
-                    buf.push(0);
+                    buf.push(0xff);
                 }
                 buf.into()
             }
@@ -249,7 +254,7 @@ impl Surface {
                     buf.push((r << 3 | r >> 2) as u8);
                     buf.push((g << 2 | g >> 4) as u8);
                     buf.push((b << 3 | b >> 2) as u8);
-                    buf.push(0);
+                    buf.push(0xff);
                 }
                 buf.into()
             }
@@ -278,24 +283,20 @@ impl Surface {
 
     /// Present this surface's own pixel buffer to the window it targets, used
     /// when an app draws directly to the primary surface (via Lock or Blt)
-    /// instead of flipping. No-op for non-primary surfaces.
+    /// instead of flipping, or changes its palette. No-op for non-primary surfaces.
     pub fn present(&mut self, mem: &mut Memory) {
         let Target::Window(window) = &self.target else {
-            return;
-        };
-        // We have no texture of our own; borrow the back buffer's.
-        let Some(back) = self.attached.clone() else {
             return;
         };
         let Some(pixels) = self.to_rgba(mem, &self.palette) else {
             return;
         };
-        let mut back = back.borrow_mut();
-        let Target::Texture(texture) = &mut back.target else {
-            return;
-        };
-        texture.set_pixels(&pixels, self.width * 4);
-        window.borrow_mut().host.render(texture);
+        let (width, height) = (self.width, self.height);
+        let mut window = window.borrow_mut();
+        let screen = self.screen.get_or_insert_with(|| window.host.create_surface(width, height));
+        screen.set_pixels(&pixels, width * 4);
+        window.host.render(screen);
+        user32::dump_frame(&pixels, width, height);
     }
 
     pub fn flip(&mut self, mem: &mut Memory) {
@@ -319,6 +320,24 @@ impl Surface {
 
 pub struct Palette {
     pub entries: Vec<PALETTEENTRY>,
+}
+
+/// The pixel format of a surface or display mode with this many bits per pixel: 8 is
+/// palettized, anything else the 32-bit format.
+pub fn pixel_format(bpp: u32) -> DDPIXELFORMAT {
+    if bpp != 8 {
+        return get_pixel_format();
+    }
+    DDPIXELFORMAT {
+        dwSize: std::mem::size_of::<DDPIXELFORMAT>() as u32,
+        dwFlags: 0x40 | 0x20, // DDPF_RGB | DDPF_PALETTEINDEXED8
+        dwFourCC: 0,
+        dwRGBBitCount: 8,
+        dwRBitMask: 0,
+        dwGBitMask: 0,
+        dwBBitMask: 0,
+        dwRGBAlphaBitMask: 0,
+    }
 }
 
 pub fn get_pixel_format() -> DDPIXELFORMAT {
@@ -354,12 +373,9 @@ pub fn DirectDrawCreateEx(
         Some(ctx.memory.read::<GUID>(iid))
     };
 
-    let mut kernel32 = kernel32::lock();
     let addr: u32 = match iid {
-        None => ddraw1::IDirectDraw::new(ctx, &mut kernel32.process_heap),
-        Some(ddraw7::IID_IDirectDraw7) => {
-            ddraw7::IDirectDraw7::new(ctx, &mut kernel32.process_heap)
-        }
+        None => ddraw1::IDirectDraw::new(ctx),
+        Some(ddraw7::IID_IDirectDraw7) => ddraw7::IDirectDraw7::new(ctx),
         _ => panic!(),
     };
 

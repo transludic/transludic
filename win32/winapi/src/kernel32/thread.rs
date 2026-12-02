@@ -78,7 +78,6 @@ impl kernel32::State {
         redirect: 0,
         unwinding: false,
         depth: 0,
-        max_depth: crate::program::max_call_depth(),
         };
         self.next_thread_id += 1;
         self.init_thread(&mut new_ctx, teb(ctx).Peb);

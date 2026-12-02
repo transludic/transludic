@@ -500,6 +500,64 @@ pub fn char_for_key(vkey: u8) -> Option<u8> {
     vkey_to_char(vkey, shift, caps)
 }
 
+/// Set-1 scan codes of a US keyboard, by virtual key: (vkey, scancode). Extended keys (arrows,
+/// insert/delete...) share their keypad scan codes.
+const SCANCODES: &[(u8, u8)] = &[
+    (0x1b, 0x01), (0x08, 0x0e), (0x09, 0x0f), (0x0d, 0x1c), (0x11, 0x1d), (0x10, 0x2a),
+    (0x12, 0x38), (0x20, 0x39), (0x14, 0x3a), (0xc0, 0x29), (0xdc, 0x2b), (0xa0, 0x2a),
+    (0xa1, 0x36), (0xa2, 0x1d), (0xa3, 0x1d), (0xa4, 0x38), (0xa5, 0x38), (0x90, 0x45),
+    (0x91, 0x46), (0x24, 0x47), (0x26, 0x48), (0x21, 0x49), (0x25, 0x4b), (0x27, 0x4d),
+    (0x23, 0x4f), (0x28, 0x50), (0x22, 0x51), (0x2d, 0x52), (0x2e, 0x53), (0x7a, 0x57),
+    (0x7b, 0x58),
+];
+
+/// The scan code of a virtual key (MAPVK_VK_TO_VSC), 0 if it has none.
+fn vkey_scancode(vkey: u8) -> u8 {
+    // Keyboard rows: digits, then letters and punctuation.
+    for (first, row) in [
+        (0x02, b"1234567890\xbd\xbb".as_slice()),
+        (0x10, b"QWERTYUIOP\xdb\xdd"),
+        (0x1e, b"ASDFGHJKL\xba\xde"),
+        (0x2c, b"ZXCVBNM\xbc\xbe\xbf"),
+    ] {
+        if let Some(i) = row.iter().position(|&k| k == vkey) {
+            return first + i as u8;
+        }
+    }
+    match vkey {
+        0x70..=0x79 => 0x3b + (vkey - 0x70), // F1-F10
+        _ => SCANCODES.iter().find(|&&(v, _)| v == vkey).map_or(0, |&(_, s)| s),
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn MapVirtualKeyA(_ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
+    match uMapType {
+        0 => vkey_scancode(uCode as u8) as u32, // MAPVK_VK_TO_VSC
+        1 => (1..=0xfe).find(|&v| vkey_scancode(v) == uCode as u8 && uCode != 0).map_or(0, |v| message_vkey(v) as u32),
+        2 => vkey_to_char(uCode as u8, false, false).map_or(0, |c| c.to_ascii_uppercase() as u32),
+        _ => 0,
+    }
+}
+
+/// The character a key makes given a keyboard state (256 bytes, high bit = down, low bit of
+/// caps lock = toggled): 1 and the character, or 0 for keys that make none.
+#[win32_derive::dllexport]
+pub fn ToAscii(ctx: &mut Context, uVirtKey: u32, _uScanCode: u32, lpKeyState: u32, lpChar: u32, _uFlags: u32) -> i32 {
+    let (shift, caps) = if lpKeyState != 0 {
+        (ctx.memory.read::<u8>(lpKeyState + 0x10) & 0x80 != 0, ctx.memory.read::<u8>(lpKeyState + 0x14) & 1 != 0)
+    } else {
+        (false, false)
+    };
+    match vkey_to_char(uVirtKey as u8, shift, caps) {
+        Some(c) => {
+            ctx.memory.write::<u16>(lpChar, c as u16);
+            1
+        }
+        None => 0,
+    }
+}
+
 #[win32_derive::dllexport]
 pub fn GetKeyState(_ctx: &mut Context, nVirtKey: u32) -> i16 {
     let state = state().input.borrow().msg_key_state(nVirtKey as u8);

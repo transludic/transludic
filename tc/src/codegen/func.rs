@@ -997,7 +997,7 @@ impl<'a> CodeGen<'a> {
                 let slots = self.frame_reload(last.iced.ip32());
                 let abi = self.abi_after(last.iced.ip32());
                 self.line(format!(
-                    "if ctx.depth >= ctx.max_depth {{ return {target}; }} \
+                    "if ctx.depth >= runtime::max_depth() {{ return {target}; }} \
                      ctx.depth += 1; let ret = {call}; ctx.depth -= 1; \
                      {reload} if ret != {next:#x} {{ {unwind}return ret; }} {check} {abi} {slots}"
                 ));

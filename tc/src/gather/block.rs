@@ -50,6 +50,21 @@ fn is_jump_table_ref(instr: &iced_x86::Instruction) -> Option<(u32, iced_x86::Re
     Some((table, instr.memory_index()))
 }
 
+/// If the instruction looks like
+///   lea reg, [x + index*scale]  or  lea reg, [x + reg]
+/// where x is in `code`, return x: with an indirect jmp after it, a jump into an unrolled loop
+/// that ends at x (see gather/unrolled.rs).
+fn is_code_lea(instr: &iced_x86::Instruction, code: &std::ops::Range<u32>) -> Option<u32> {
+    if instr.mnemonic() != iced_x86::Mnemonic::Lea {
+        return None;
+    }
+    if instr.memory_base() == iced_x86::Register::None && instr.memory_index() == iced_x86::Register::None {
+        return None;
+    }
+    let x = instr.memory_displacement32();
+    code.contains(&x).then_some(x)
+}
+
 /// If the instruction bounds a register to a small range — `and reg, mask` or
 /// `cmp reg, limit` — return how many values it can then hold. Compilers emit
 /// one of these right before a switch dispatch, which tells us exactly how long
@@ -100,6 +115,10 @@ pub struct BlockDecoder<'a, 'b> {
     found_tables: Vec<(u32, u32, Option<usize>)>,
     // Index bounds seen so far in this block, keyed by register.
     index_bounds: HashMap<iced_x86::Register, usize>,
+    /// Code addresses computed by `lea` so far in this block (is_code_lea).
+    code_leas: Vec<u32>,
+    /// The ones an indirect jmp followed: ends of unrolled loops.
+    unrolled: Vec<u32>,
 }
 
 impl<'a, 'b> BlockDecoder<'a, 'b> {
@@ -109,6 +128,8 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             block_ip,
             found_tables: Default::default(),
             index_bounds: Default::default(),
+            code_leas: Default::default(),
+            unrolled: Default::default(),
         }
     }
 
@@ -192,6 +213,14 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             if let Some((reg, count)) = is_index_bound(&instr) {
                 self.index_bounds.insert(reg, count);
             }
+            if let Some(end) = is_code_lea(&instr, &self.traverse.module.code_memory()) {
+                self.code_leas.push(end);
+            }
+            if instr.mnemonic() == iced_x86::Mnemonic::Jmp
+                && matches!(instr.op0_kind(), iced_x86::OpKind::Register | iced_x86::OpKind::Memory)
+            {
+                self.unrolled.append(&mut self.code_leas);
+            }
 
             instrs.push(Instr {
                 ip,
@@ -243,6 +272,10 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             self.traverse.jump_table_of.insert(jmp, table);
             let n = self.traverse.scan_jump_table(table, count);
             log::info!("jump table at {table:08x}: {n} entries");
+        }
+        for end in std::mem::take(&mut self.unrolled) {
+            let n = self.traverse.scan_unrolled_loop(end);
+            log::info!("unrolled loop ending at {end:08x}: {n} entries");
         }
 
         Ok(instrs)

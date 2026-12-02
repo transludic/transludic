@@ -44,10 +44,43 @@ fn initial_cwd() -> &'static std::path::Path {
     CWD.get_or_init(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
 }
 
+/// A CD-ROM drive, for programs that look for their disc: THESEUS_CDROM=<letter>,<label>,<dir>
+/// makes drive <letter>: a CD-ROM with volume label <label>, whose root is the directory <dir>
+/// of C:\ (e.g. "D,CD1,CD1"). Every other drive letter is the C: drive.
+pub struct CdRom {
+    pub letter: u8,
+    pub label: String,
+    dir: String,
+}
+
+pub fn cdrom() -> Option<&'static CdRom> {
+    static CDROM: std::sync::OnceLock<Option<CdRom>> = std::sync::OnceLock::new();
+    CDROM
+        .get_or_init(|| {
+            let spec = host::env_var("THESEUS_CDROM")?;
+            let mut parts = spec.splitn(3, ',');
+            let letter = parts.next()?.bytes().next()?.to_ascii_uppercase();
+            let label = parts.next()?.to_string();
+            let dir = parts.next()?.trim_matches(|c| c == '\\' || c == '/').to_string();
+            Some(CdRom { letter, label, dir })
+        })
+        .as_ref()
+}
+
+/// The drive letter (uppercase) a path or root ("D:\\", "d:") names, if it names one.
+pub fn drive_letter(path: &str) -> Option<u8> {
+    let b = path.as_bytes();
+    (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()).then(|| b[0].to_ascii_uppercase())
+}
+
 /// Resolve a Windows-style path against the host filesystem, ignoring case
 /// (game data files and the paths that reference them often disagree on it).
 pub fn resolve_path(path: &str) -> std::path::PathBuf {
-    let path = path.replace('\\', "/");
+    let mut path = path.replace('\\', "/");
+    // The CD-ROM's root is a directory of C:.
+    if let Some(cd) = cdrom().filter(|cd| drive_letter(&path) == Some(cd.letter)) {
+        path = format!("/{}/{}", cd.dir, path[2..].trim_start_matches('/'));
+    }
     // Strip any drive prefix; the initial cwd acts as the root of C:.
     let path = if path.len() >= 2 && path.as_bytes()[1] == b':' {
         &path[2..]

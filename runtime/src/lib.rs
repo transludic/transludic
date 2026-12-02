@@ -11,6 +11,8 @@ mod registers;
 mod segofs;
 mod hookbench;
 pub use hookbench::{entry_hook, set_entry_hook};
+pub mod interrupt;
+pub use interrupt::max_depth;
 
 pub use exe::{EXEData, ModuleData};
 pub use flags::{FlagSet, Flags, LFlags};
@@ -98,6 +100,7 @@ impl Context {
     pub fn enter_func(&mut self) -> Cont {
         let pc = self.cont_pc;
         self.unwinding = false;
+        interrupt::serve(self);
         let ret = self.dispatch(pc);
         self.indirect32(ret)
     }
@@ -105,6 +108,19 @@ impl Context {
     pub fn return_from_x86(&mut self) -> Cont {
         // This should never be called; it's a marker that the trampoline loop should stop.
         panic!();
+    }
+}
+
+/// `in` from Windows code. Windows 95 let applications read the VGA input status register
+/// (0x3da, or 0x3ba in mono mode) to wait for the vertical retrace (bit 3): emulated from the
+/// clock, 60 Hz with the retrace a twelfth of each frame. Other ports read as an empty bus.
+pub fn port_in(port: u16) -> u32 {
+    match port {
+        0x3da | 0x3ba => {
+            let in_frame = rdtsc() % 16_666_667; // ns
+            if in_frame < 1_400_000 { 0x09 } else { 0x00 } // retrace, display disabled
+        }
+        _ => 0xffff_ffff,
     }
 }
 

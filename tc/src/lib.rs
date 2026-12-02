@@ -237,11 +237,10 @@ impl State {
             ("dsound", winapi::dsound::VTABLES.as_slice()),
             ("dinput", winapi::dinput::VTABLES.as_slice()),
         ] {
-            if !module.imports.iter().any(|imp| imp.dll == dll) {
+            // In a program (--layout), winapi builds COM vtables at run time from the
+            // methods' builtin addresses, registered as dynamic exports (DYNAMIC_EXPORTS).
+            if self.layout.is_some() || !module.imports.iter().any(|imp| imp.dll == dll) {
                 continue;
-            }
-            if self.layout.is_some() {
-                panic!("tc --layout: COM vtables ({dll}) are not supported yet");
             }
             if addr == 0 {
                 addr = self.mem.mappings.alloc("vtables".into(), 0x1000);

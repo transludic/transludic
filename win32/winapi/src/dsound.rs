@@ -17,7 +17,13 @@ use std::{collections::HashMap, sync::Mutex};
 use runtime::{Context, Memory};
 use zerocopy::FromBytes;
 
-use crate::{dllexport::win32flags, heap::Heap, kernel32, locked_state::LockedState};
+use crate::{
+    com::{self, com_methods},
+    dllexport::win32flags,
+    heap::Heap,
+    kernel32,
+    locked_state::LockedState,
+};
 
 /// Set THESEUS_DSOUND_WAV to a path to dump the mixed output there, for
 /// checking what the mixer actually produced.
@@ -392,40 +398,6 @@ fn no_interface(ctx: &mut Context, ppv: u32) -> u32 {
     E_NOINTERFACE
 }
 
-/// A COM interface's method names in vtable order (`VTABLE_ENTRIES`), and the same qualified
-/// with the interface (`EXPORTS`, "IDirectSound::QueryInterface"): the names the methods'
-/// addresses are registered under in a program translated whole (see `new_object`).
-macro_rules! com_methods {
-    ($iface:literal, [$($m:literal),* $(,)?]) => {
-        pub const VTABLE_ENTRIES: &[&str] = &[$($m),*];
-        pub const EXPORTS: &[&str] = &[$(concat!($iface, "::", $m)),*];
-    };
-}
-
-/// A new COM object: a pointer to the interface's vtable.
-///
-/// A single translated exe gets its vtables from the translator (`VTABLE`, set by generated
-/// code). In a program translated whole (tc --layout), the layout's "dynamic dsound" reserves
-/// an address for each method instead, registered as an export (see DYNAMIC_EXPORTS), and the
-/// vtable is built from those on first use.
-fn new_object(ctx: &mut Context, vtable: &mut u32, methods: &[&str]) -> u32 {
-    if *vtable == 0 {
-        let addr = kernel32::lock()
-            .process_heap
-            .alloc(&mut ctx.memory, 4 * methods.len() as u32);
-        for (i, name) in methods.iter().enumerate() {
-            let method = kernel32::lookup_export("dsound", name).unwrap_or_else(|| {
-                panic!("dsound: no address for {name}; add \"dynamic dsound\" to the layout")
-            });
-            ctx.memory.write::<u32>(addr + 4 * i as u32, method);
-        }
-        *vtable = addr;
-    }
-    let addr = kernel32::lock().process_heap.alloc(&mut ctx.memory, 4);
-    ctx.memory.write(addr, *vtable);
-    addr
-}
-
 #[win32_derive::dllexport]
 pub fn ordinal1(ctx: &mut Context, lpGuid: u32, ppDS: u32, pUnkOuter: u32) -> u32 {
     DirectSoundCreate(ctx, lpGuid, ppDS, pUnkOuter)
@@ -629,7 +601,7 @@ pub mod IDirectSound {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        new_object(ctx, unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
+        com::new_object(ctx, "dsound", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
     }
 }
 
@@ -1037,7 +1009,7 @@ pub mod IDirectSoundBuffer {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        new_object(ctx, unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
+        com::new_object(ctx, "dsound", unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) }, EXPORTS)
     }
 }
 

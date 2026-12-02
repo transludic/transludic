@@ -81,13 +81,12 @@ pub struct Context {
     /// redirect) propagates up through translated frames, so that only the innermost frame
     /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
     pub unwinding: bool,
-    /// Translated calls currently nested as host calls. A call made at `max_depth` returns its
-    /// target to the trampoline instead (see tc's call codegen), unwinding the host stack:
-    /// every frame's state is in ctx and guest memory, and the trampoline resumes callers at
-    /// their return addresses. This bounds host stack use in deep guest recursion; a browser
-    /// worker has about half a megabyte of stack.
+    /// Translated calls currently nested as host calls. A call made at `interrupt::max_depth()`
+    /// returns its target to the trampoline instead (see tc's call codegen), unwinding the host
+    /// stack: every frame's state is in ctx and guest memory, and the trampoline resumes callers
+    /// at their return addresses. This bounds host stack use in deep guest recursion (a browser
+    /// worker has about half a megabyte of stack), and serves interrupts (see interrupt.rs).
     pub depth: u32,
-    pub max_depth: u32,
 }
 
 /// Entries in the direct-mapped cache of function entry points (Context::dispatch). A miss is

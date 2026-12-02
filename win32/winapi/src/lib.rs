@@ -3,6 +3,7 @@
 #![allow(non_upper_case_globals)]
 
 pub mod advapi32;
+mod com;
 pub mod bitmap_format;
 pub mod comctl32;
 pub mod ddraw;
@@ -52,6 +53,12 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // CoCreateInstance (layouts opt in with "dynamic dsound"; see dsound::new_object).
     ("dsound", dsound::IDirectSound::EXPORTS),
     ("dsound", dsound::IDirectSoundBuffer::EXPORTS),
+    // DirectDraw's COM methods (see com::new_object), for programs that import ddraw.
+    ("ddraw", ddraw::IDirectDraw::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawPalette::EXPORTS),
+    ("ddraw", ddraw::IDirectDraw7::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface7::EXPORTS),
 ];
 
 pub use dllexport::{ABIReturn, FromABIParam};
@@ -103,8 +110,8 @@ pub fn load(exe: &EXEData) -> Context {
         redirect: 0,
         unwinding: false,
         depth: 0,
-        max_depth: crate::program::max_call_depth(),
     };
+    runtime::interrupt::set_max_depth(crate::program::max_call_depth());
     ctx.cpu.regs = regs;
     lock.init_process(&mut ctx);
     ctx
