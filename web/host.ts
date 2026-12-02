@@ -4,6 +4,7 @@ import type * as worker from "./worker.js";
 import { openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
+import { TouchControls, touchLayoutFor } from "./touchui.js";
 import { fileHandle, programDir } from "./opfs.js";
 
 class MessageQueue implements PadSink {
@@ -76,8 +77,10 @@ class MessageQueue implements PadSink {
         [this.following, this.followed] = [true, performance.now()];
         return;
       }
-      // A second finger: Escape (the game's menu; skips cutscenes), for touch-only devices.
-      if (!e.isPrimary) {
+      // A second finger on the game: Escape (the game's menu; skips cutscenes), for touch-only
+      // devices, unless on-screen controls (touchui.ts) offer it; fingers on those don't count.
+      if (RELATIVE ? this.finger !== undefined : !e.isPrimary) {
+        if (!this.secondFingerEscape) return;
         // Not a tap or a drag by the first finger, then.
         if (this.tap) {
           clearTimeout(this.tap.press);
@@ -92,6 +95,7 @@ class MessageQueue implements PadSink {
         // doesn't turn) and follows it. Lifting a finger that stayed put clicks there; holding
         // it still for a moment presses the button, so the drag that follows drags (a slider,
         // an inventory item). A finger that moves right away moves the cursor or turns the view.
+        this.finger = e.pointerId;
         const pos = canvasPos(dom, e.clientX, e.clientY);
         this.touch(() => this.pointerTo(...pos, true), 0);
         const press = setTimeout(() => {
@@ -110,7 +114,7 @@ class MessageQueue implements PadSink {
       const touch = e.pointerType !== "mouse";
       if (RELATIVE && e.type === "pointermove") {
         // Only the first finger, while down, drags the cursor (and the view).
-        if (touch && (!e.isPrimary || !(e.buttons & 1))) return;
+        if (touch && e.pointerId !== this.finger) return;
         const [x, y] = canvasPos(dom, e.clientX, e.clientY);
         if (touch) {
           const tap = this.tap;
@@ -130,7 +134,8 @@ class MessageQueue implements PadSink {
         return;
       }
       if (RELATIVE && touch && e.type === "pointerup") {
-        if (!e.isPrimary) return;
+        if (e.pointerId !== this.finger) return;
+        this.finger = undefined;
         const tap = this.tap;
         this.tap = undefined;
         if (!tap) return;
@@ -191,6 +196,10 @@ class MessageQueue implements PadSink {
   /** The finger down (RELATIVE): where it landed, whether it has moved off there, whether it
    * holds the button down (pressed and held still), and the timer that presses it. */
   private tap: { from: [number, number]; moved: boolean; held: boolean; press: number } | undefined;
+  /** Whether a second finger on the game's canvas sends Escape. */
+  secondFingerEscape = true;
+  /** The finger on the game's canvas (RELATIVE), by pointerId. */
+  private finger: number | undefined;
   /** The left button, pressed or released by touch, where the game's cursor is. */
   private touchButton(down: boolean) {
     const at = { button: 0, buttons: down ? 1 : 0, pointerType: "touch" };
@@ -581,6 +590,8 @@ async function main() {
     return;
   }
   new Gamepads(layoutFor(name), host.messageQueue);
+  const touchLayout = touchLayoutFor(name);
+  if (touchLayout) new TouchControls(touchLayout, host.messageQueue);
 
   // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
   const env = [...(program.env ?? [])];
