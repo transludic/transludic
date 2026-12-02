@@ -310,8 +310,11 @@ pub fn GetLogicalDrives(_ctx: &mut Context) -> u32 {
 }
 
 fn disk_free(ctx: &mut Context, spc: u32, bps: u32, free: u32, total: u32) -> bool {
-    // 2 GB free of 4 GB, in 4K clusters (the most the 32-bit fields can describe sensibly).
-    for (p, v) in [(spc, 8u32), (bps, 512), (free, 0x8_0000), (total, 0x10_0000)] {
+    // Just under 2 GB free and total, in 4K clusters: what Windows 95 OSR2 reports for large
+    // disks, so that programs multiplying these into a signed 32-bit byte count don't overflow
+    // (exactly 2 GB did: Deus Ex showed -2048 MB free and refused to save).
+    const CLUSTERS: u32 = 0x7fff_8000 / 4096;
+    for (p, v) in [(spc, 8u32), (bps, 512), (free, CLUSTERS), (total, CLUSTERS)] {
         if p != 0 {
             ctx.memory.write::<u32>(p, v);
         }
