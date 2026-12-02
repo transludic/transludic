@@ -352,6 +352,11 @@ impl<'a> CodeGen<'a> {
                 iced_x86::Register::EAX,
                 format!("{} as i16 as i32 as u32", get_reg(iced_x86::Register::AX)),
             )),
+            Bswap => {
+                let size = op_size(instr, 0);
+                let v = format!("({} as u{size}).swap_bytes()", self.get_op(instr, 0));
+                self.line(self.set_op(instr, 0, v));
+            }
             Cdqe => self.line(set_reg(
                 iced_x86::Register::RAX,
                 format!("{} as i32 as i64 as u64", get_reg(iced_x86::Register::EAX)),

@@ -1,3 +1,6 @@
+//! MMX, and the SSE2 integer forms of the same instructions on XMM registers: the runtime's
+//! ops are generic over the register width (u64 or u128).
+
 use crate::codegen::{self, CodeGen, instr_name};
 
 fn is_mmx_reg(reg: iced_x86::Register) -> bool {
@@ -16,8 +19,15 @@ fn mmx_reg(reg: iced_x86::Register) -> String {
         MM5 => "ctx.cpu.mmx.mm5".into(),
         MM6 => "ctx.cpu.mmx.mm6".into(),
         MM7 => "ctx.cpu.mmx.mm7".into(),
+        r if r.is_xmm() => format!("ctx.cpu.xmm[{}]", r as usize - XMM0 as usize),
         _ => unreachable!(),
     }
+}
+
+/// An SSE2 form (XMM operands, 128-bit memory) rather than MMX.
+fn is_wide(instr: &iced_x86::Instruction) -> bool {
+    (0..instr.op_count())
+        .any(|n| instr.op_kind(n) == iced_x86::OpKind::Register && instr.op_register(n).is_xmm())
 }
 
 impl<'a> CodeGen<'a> {
@@ -27,6 +37,16 @@ impl<'a> CodeGen<'a> {
             Register => mmx_reg(instr.op_register(n)),
             Memory => {
                 let addr = self.gen_addr(instr);
+                if is_wide(instr) {
+                    // m128, or the 64/32/16-bit memory of some forms, as a u128.
+                    let size = instr.memory_size().size() * 8;
+                    let v = codegen::get_mem(format!("u{size}"), addr);
+                    return if size == 128 {
+                        v
+                    } else {
+                        format!("({v} as u128)")
+                    };
+                }
                 let size = codegen::mem_size(instr);
                 codegen::get_mem(format!("u{size}"), addr)
             }
@@ -52,7 +72,8 @@ impl<'a> CodeGen<'a> {
             Register => format!("{} = {};", mmx_reg(instr.op_register(n)), expr),
             Memory => {
                 let addr = self.gen_addr(instr);
-                codegen::set_mem("u64".into(), addr, expr)
+                let typ = if is_wide(instr) { "u128" } else { "u64" };
+                codegen::set_mem(typ.into(), addr, expr)
             }
             _ => unreachable!(),
         }
@@ -87,11 +108,12 @@ impl<'a> CodeGen<'a> {
             }
 
             // Binary operations, all implemented with same name as mnemonic.
-            Paddsb | Paddsw | Paddusb | Pmullw | Pmulhw | Psrlw | Packuswb | Psubusb | Psubw
-            | Psraw | Paddb | Paddw | Paddd | Paddusw | Psubb | Psubd | Psubsb | Psubsw
-            | Psubusw | Psllw | Pslld | Psllq | Psrld | Psrlq | Psrad | Pmaddwd | Packsswb
-            | Packssdw | Punpckhbw | Punpckhwd | Punpckhdq | Pcmpeqb | Pcmpeqw | Pcmpeqd
-            | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
+            Paddsb | Paddsw | Paddusb | Pmullw | Pmulhw | Packuswb | Psubusb | Psubw | Paddb
+            | Paddw | Paddd | Paddusw | Psubb | Psubd | Psubsb | Psubsw | Psubusw | Pmaddwd
+            | Packsswb | Packssdw | Punpckhbw | Punpckhwd | Punpckhdq | Pcmpeqb | Pcmpeqw
+            | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Paddq | Psubq | Pmuludq | Pmulhuw
+            | Pminub | Pmaxub | Pminsw | Pmaxsw | Pavgb | Pavgw | Psadbw | Punpcklqdq
+            | Punpckhqdq => {
                 let func = instr_name(instr);
                 self.line(self.mmx_set(
                     instr,
@@ -104,18 +126,59 @@ impl<'a> CodeGen<'a> {
                 ));
             }
 
-            // The low unpacks only read 4 bytes of memory.
-            Punpcklbw | Punpcklwd | Punpckldq => {
+            // Shifts by a count: the count is 64 bits (the low half of an XMM source).
+            Psrlw | Psraw | Psllw | Pslld | Psllq | Psrld | Psrlq | Psrad => {
                 let func = instr_name(instr);
+                let mut count = self.mmx_get(instr, 1);
+                if is_wide(instr) && instr.op_kind(1) != iced_x86::OpKind::Immediate8 {
+                    count = format!("({count}) as u64");
+                }
                 self.line(self.mmx_set(
                     instr,
                     0,
-                    format!(
-                        "{func}({}, {})",
-                        self.mmx_get_32(instr, 0),
-                        self.mmx_get_32(instr, 1)
-                    ),
+                    format!("{func}({}, {count})", self.mmx_get(instr, 0)),
                 ));
+            }
+
+            // The low unpacks only read 4 bytes of memory (MMX), or 16 (SSE2).
+            Punpcklbw | Punpcklwd | Punpckldq => {
+                let func = instr_name(instr);
+                let (a, b) = if is_wide(instr) {
+                    (self.mmx_get(instr, 0), self.mmx_get(instr, 1))
+                } else {
+                    (self.mmx_get_32(instr, 0), self.mmx_get_32(instr, 1))
+                };
+                self.line(self.mmx_set(instr, 0, format!("{func}({a}, {b})")));
+            }
+
+            // Shuffles and byte shifts with an immediate.
+            Pshufd | Pshuflw | Pshufhw | Pshufw => {
+                let func = instr_name(instr);
+                let src = self.mmx_get(instr, 1);
+                let imm = instr.immediate8();
+                self.line(self.mmx_set(instr, 0, format!("{func}({src}, {imm:#x})")));
+            }
+            Psrldq | Pslldq => {
+                let func = instr_name(instr);
+                let (x, imm) = (self.mmx_get(instr, 0), instr.immediate8());
+                self.line(self.mmx_set(instr, 0, format!("{func}({x}, {imm:#x})")));
+            }
+            Pinsrw => {
+                let (x, imm) = (self.mmx_get(instr, 0), instr.immediate8());
+                let v = self.get_op(instr, 1);
+                self.line(self.mmx_set(instr, 0, format!("pinsrw({x}, ({v}) as u32, {imm:#x})")));
+            }
+            // To a general register.
+            Pextrw | Pmovmskb => {
+                let func = instr_name(instr);
+                let size = codegen::op_size(instr, 0);
+                let src = self.mmx_get(instr, 1);
+                let args = if instr.mnemonic() == Pextrw {
+                    format!("{src}, {:#x}", instr.immediate8())
+                } else {
+                    src
+                };
+                self.line(self.set_op(instr, 0, format!("{func}({args}) as u{size}")));
             }
 
             Emms => {

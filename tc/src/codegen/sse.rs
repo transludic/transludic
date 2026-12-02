@@ -1,6 +1,7 @@
-//! SSE/SSE2: the float math of 64-bit code (x86-64 uses SSE, not x87), and the 128-bit moves
-//! and logic around it. XMM registers are u128s in `ctx.cpu.xmm` (runtime sse.rs); scalar ops
-//! work on the low lane and keep the rest. Packed arithmetic isn't translated yet.
+//! SSE/SSE2/SSE3: the float math of 64-bit code (x86-64 uses SSE, not x87), and the 128-bit
+//! moves and logic around it. XMM registers are u128s in `ctx.cpu.xmm` (runtime sse.rs); scalar
+//! ops work on the low lane and keep the rest, packed ops are runtime functions named after the
+//! mnemonic. The integer forms shared with MMX are in mmx.rs.
 
 use crate::codegen::{CodeGen, get_mem, set_mem};
 
@@ -38,12 +39,18 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    /// Operand `n` as a u128 (register or 16-byte memory).
+    /// Operand `n` as a u128: a register, or memory of the instruction's size (16 bytes, or 8
+    /// or 4 for the forms that read only the low lanes), zero-extended.
     fn sse_full(&self, instr: &iced_x86::Instruction, n: u32) -> String {
         if is_xmm(instr, n) {
-            xmm(instr.op_register(n))
+            return xmm(instr.op_register(n));
+        }
+        let size = instr.memory_size().size() * 8;
+        let v = get_mem(format!("u{size}"), self.gen_addr(instr));
+        if size == 128 {
+            v
         } else {
-            get_mem("u128".into(), self.gen_addr(instr))
+            format!("({v} as u128)")
         }
     }
 
@@ -56,11 +63,18 @@ impl<'a> CodeGen<'a> {
 
     pub fn codegen_sse(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
+        let m = instr.mnemonic();
+        // Without an XMM operand only these are SSE: movd/movq and the integer ops are then
+        // MMX, movsd/cmpsd string instructions.
         let any_xmm = (0..instr.op_count()).any(|n| is_xmm(instr, n));
-        if !any_xmm && !matches!(instr.mnemonic(), Ldmxcsr | Stmxcsr) {
+        if !any_xmm
+            && !matches!(
+                m,
+                Ldmxcsr | Stmxcsr | Cvttss2si | Cvtss2si | Cvttsd2si | Cvtsd2si
+            )
+        {
             return false;
         }
-        let m = instr.mnemonic();
         let double = matches!(
             m,
             Movsd
@@ -188,6 +202,71 @@ impl<'a> CodeGen<'a> {
                     "{x} = {set}({x}, if cmp_pred({a} as f64, {b} as f64, {:#x}) {{ {bits}::MAX }} else {{ 0 }});",
                     instr.immediate8()
                 ));
+            }
+            // Packed float arithmetic and conversions: runtime functions of (dest, src), or of
+            // src alone, or with an immediate.
+            Addps | Addpd | Subps | Subpd | Mulps | Mulpd | Divps | Divpd | Minps | Minpd
+            | Maxps | Maxpd | Haddps | Haddpd | Hsubps | Hsubpd | Addsubps | Addsubpd => {
+                let (a, b) = (self.sse_full(instr, 0), self.sse_full(instr, 1));
+                let name = super::instr_name(instr);
+                self.line(format!("{} = {name}({a}, {b});", xmm(instr.op0_register())));
+            }
+            Sqrtps | Sqrtpd | Rcpps | Rsqrtps | Cvtps2pd | Cvtpd2ps | Cvtdq2ps | Cvttps2dq
+            | Cvtps2dq | Cvtdq2pd | Cvttpd2dq | Cvtpd2dq | Movsldup | Movshdup => {
+                let v = self.sse_full(instr, 1);
+                let name = super::instr_name(instr);
+                self.line(format!("{} = {name}({v});", xmm(instr.op0_register())));
+            }
+            Shufps | Shufpd | Cmpps | Cmppd => {
+                let (a, b) = (self.sse_full(instr, 0), self.sse_full(instr, 1));
+                let name = super::instr_name(instr);
+                let imm = instr.immediate8();
+                self.line(format!(
+                    "{} = {name}({a}, {b}, {imm:#x});",
+                    xmm(instr.op0_register())
+                ));
+            }
+            // The float unpacks are the integer ones on dword/qword lanes.
+            Unpcklps | Unpckhps | Unpcklpd | Unpckhpd => {
+                let (a, b) = (self.sse_full(instr, 0), self.sse_full(instr, 1));
+                let name = match m {
+                    Unpcklps => "punpckldq",
+                    Unpckhps => "punpckhdq",
+                    Unpcklpd => "punpcklqdq",
+                    _ => "punpckhqdq",
+                };
+                self.line(format!("{} = {name}({a}, {b});", xmm(instr.op0_register())));
+            }
+            Movmskps | Movmskpd => {
+                let size = super::op_size(instr, 0);
+                let v = self.sse_full(instr, 1);
+                let name = super::instr_name(instr);
+                self.line(self.set_op(instr, 0, format!("{name}({v}) as u{size}")));
+            }
+            // Moves of one 64-bit half. To memory they store it; between registers and from
+            // memory they replace the low or high half of the destination.
+            Movhps | Movhpd | Movlps | Movlpd | Movhlps | Movlhps | Movddup => {
+                const LO: &str = "0xffff_ffff_ffff_ffffu128";
+                let high = matches!(m, Movhps | Movhpd);
+                if !is_xmm(instr, 0) {
+                    let x = xmm(instr.op1_register());
+                    let v = if high {
+                        format!("({x} >> 64) as u64")
+                    } else {
+                        format!("{x} as u64")
+                    };
+                    self.line(set_mem("u64".into(), self.gen_addr(instr), v));
+                    return true;
+                }
+                let d = xmm(instr.op0_register());
+                let s = self.sse_full(instr, 1);
+                self.line(match m {
+                    Movhps | Movhpd => format!("{d} = {d} & {LO} | ({s} as u64 as u128) << 64;"),
+                    Movlps | Movlpd => format!("{d} = {d} & !{LO} | {s} as u64 as u128;"),
+                    Movhlps => format!("{d} = {d} & !{LO} | {s} >> 64;"),
+                    Movlhps => format!("{d} = {d} & {LO} | {s} << 64;"),
+                    _ => format!("{d} = {{ let v = {s} as u64 as u128; v | v << 64 }};"),
+                });
             }
             // MXCSR: round-to-nearest with all exceptions masked is all we model.
             Stmxcsr => self.line(set_mem("u32".into(), self.gen_addr(instr), "0x1f80".into())),

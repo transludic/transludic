@@ -37,14 +37,24 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             // Win64: [rsp] is the return address, argument k (from 0) is at rsp + 8 + 8k once
             // the register arguments are homed (see winapi::win64_home).
             let offset64 = 8 * i as u32;
+            // Win64 passes the first four float arguments in xmm0-3 (by position) instead.
+            let xmm = i.wrapping_sub(1);
             if matches!(ty, Type::Path(p) if p.path.is_ident("f64")) {
                 v.push(quote! {
                     let #arg = f64::from_bits(ctx.memory.read::<u64>(ctx.cpu.regs.esp + #offset));
                 });
-                fetch_args64.push(quote! {
-                    let #arg = f64::from_bits(ctx.memory.read::<u64>(sp + #offset64));
+                fetch_args64.push(if xmm < 4 {
+                    quote! { let #arg = f64::from_bits(ctx.cpu.xmm[#xmm] as u64); }
+                } else {
+                    quote! { let #arg = f64::from_bits(ctx.memory.read::<u64>(sp + #offset64)); }
                 });
                 stack_bytes += 8;
+            } else if i > 0 && xmm < 4 && matches!(ty, Type::Path(p) if p.path.is_ident("f32")) {
+                v.push(quote! {
+                    let #arg = <#ty>::from_abi(ctx.memory.read::<u32>(ctx.cpu.regs.esp + #offset));
+                });
+                fetch_args64.push(quote! { let #arg = f32::from_bits(ctx.cpu.xmm[#xmm] as u32); });
+                stack_bytes += 4;
             } else if i == 0 {
                 // The return address: 8 bytes, below 4 GB.
                 v.push(quote! {
@@ -91,6 +101,33 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     call_args.next(); // skip return_addr
     let call_args: Vec<_> = call_args.collect();
 
+    // Float results: st0 for stdcall, xmm0 for Win64.
+    let float_ret = matches!(&func.sig.output,
+        ReturnType::Type(_, t) if matches!(&**t, Type::Path(p) if p.path.is_ident("f32") || p.path.is_ident("f64")));
+    let (set_ret, set_ret64) = if float_ret {
+        (
+            quote! {
+                let ret = #name(ctx, #(#call_args),*);
+                ctx.cpu.fpu.push(ret as f64);
+            },
+            quote! {
+                let ret = #name(ctx, #(#call_args),*);
+                ctx.cpu.xmm[0] = ret.to_bits() as u128;
+            },
+        )
+    } else {
+        (
+            quote! {
+                let ret: ABIReturn = #name(ctx, #(#call_args),*).into();
+                ctx.cpu.regs.eax = ret.to_abi_return();
+            },
+            quote! {
+                let ret: ABIReturn = #name(ctx, #(#call_args),*).into();
+                ctx.cpu.regs.rax = ret.to_abi_return64();
+            },
+        )
+    };
+
     let out: TokenStream = quote! {
         static mut #trace_cache: Option<crate::trace::Trace> = None;
         #[allow(static_mut_refs)]
@@ -102,8 +139,7 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             if matches!(trace, crate::trace::Trace::Before) {
                 #trace
             }
-            let ret: ABIReturn = #name(ctx, #(#call_args),*).into();
-            ctx.cpu.regs.eax = ret.to_abi_return();
+            #set_ret
             ctx.cpu.regs.esp += #stack_bytes;
             ctx.indirect32(return_addr)
         }
@@ -120,8 +156,7 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             if matches!(trace, crate::trace::Trace::Before) {
                 #trace
             }
-            let ret: ABIReturn = #name(ctx, #(#call_args),*).into();
-            ctx.cpu.regs.rax = ret.to_abi_return64();
+            #set_ret64
             ctx.cpu.regs.rsp += 8;
             ctx.indirect32(return_addr)
         }
