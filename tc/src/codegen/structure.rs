@@ -239,8 +239,8 @@ const ENTRY_NODE: u32 = u32::MAX;
 pub struct Layout {
     /// The function body (after the prologue).
     pub body: String,
-    /// Blocks the body can't be entered at (inside loops): entries there need the dispatcher
-    /// form. Every block, if the layout was asked for the entry only.
+    /// Blocks the body can't be entered at (inside loops, or not reachable from the entry):
+    /// entries there need the dispatcher form. Every block, if the layout was asked for the entry only.
     pub inner: Vec<u32>,
 }
 
@@ -257,7 +257,9 @@ pub fn structure(entry: u32, code: &BTreeMap<u32, String>, dispatch: &str, enter
         return Ok(Layout { body: emit(&g, code, dispatch), inner: code.keys().copied().collect() });
     };
     let inner_k = g.inner();
-    let inner: Vec<u32> = code.keys().copied().filter(|b| g.rpo.get(b).is_some_and(|&k| inner_k[k])).collect();
+    // Blocks the entry doesn't reach (e.g. after an `int` whose codegen doesn't continue) can
+    // still be dispatched to: the dispatcher form has them too.
+    let inner: Vec<u32> = code.keys().copied().filter(|b| g.rpo.get(b).is_none_or(|&k| inner_k[k])).collect();
     let mut entries: Vec<u32> = g.order.iter().enumerate().filter(|&(k, _)| !inner_k[k] && k != 0).map(|(_, &b)| b).collect();
     entries.sort();
     let mut node = String::new();
@@ -367,6 +369,13 @@ mod tests {
             s,
             "'b_4: { 'b_2: { if entry != 0x1 { match entry { 0x2 => { break 'b_2; } 0x4 => { break 'b_4; } _ => { U } } } a; break 'b_2; } 'l_2: loop { b; if c { x; continue 'l_2; } break 'b_4; unreachable!() } } return 0;"
         );
+    }
+
+    #[test]
+    fn unreachable_block_is_inner() {
+        // 3 has no jump to it (only a dispatch could reach it).
+        let c = code(&[(1, &mark(2)), (2, "return 0;"), (3, &mark(2))]);
+        assert_eq!(structure(1, &c, "D", Some("U")).unwrap().inner, vec![3]);
     }
 
     #[test]
