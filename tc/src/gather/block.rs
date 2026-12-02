@@ -17,6 +17,10 @@ fn is_abs_memory_ref(instr: &iced_x86::Instruction) -> Option<u32> {
     let iced_x86::OpKind::Memory = instr.op0_kind() else {
         return None;
     };
+    // 64-bit code: `call [rip+X]` (imports) addresses X relative to the next instruction.
+    if instr.is_ip_rel_memory_operand() {
+        return Some(instr.ip_rel_memory_address() as u32);
+    }
     let iced_x86::Register::None = instr.memory_base() else {
         return None;
     };
@@ -60,6 +64,7 @@ fn is_code_lea(instr: &iced_x86::Instruction, code: &std::ops::Range<u32>) -> Op
     }
     if instr.memory_base() == iced_x86::Register::None
         && instr.memory_index() == iced_x86::Register::None
+        || instr.is_ip_rel_memory_operand()
     {
         return None;
     }
@@ -105,6 +110,51 @@ fn is_index_bound(instr: &iced_x86::Instruction) -> Option<(iced_x86::Register, 
     Some((reg.full_register(), count))
 }
 
+/// 64-bit code: what is known about registers at a point in the code, carried along the
+/// branches gather follows. x64 switch dispatch addresses its table through a register
+/// loaded with `lea reg, [rip+X]` (the table, or the image base for MSVC), often before the
+/// loop the switch is in, so a single block doesn't show it.
+#[derive(Clone, Default)]
+pub struct EdgeState {
+    /// Full register -> constant address it holds.
+    consts: HashMap<iced_x86::Register, u64>,
+    /// Full register -> how many values a bounds check before the switch leaves it.
+    bounds: HashMap<iced_x86::Register, usize>,
+}
+
+impl EdgeState {
+    /// Keep what both paths agree on.
+    fn merge(&mut self, other: &EdgeState) {
+        self.consts.retain(|r, v| other.consts.get(r) == Some(v));
+        self.bounds.retain(|r, v| other.bounds.get(r) == Some(v));
+    }
+
+    fn kill(&mut self, reg: iced_x86::Register) {
+        let reg = reg.full_register();
+        self.consts.remove(&reg);
+        self.bounds.remove(&reg);
+    }
+}
+
+/// x64 switch dispatch in progress: `movsxd/mov dest, dword [base + index*4 + disp]` (an
+/// entry of a table of offsets from `base`), then `add dest, base`, then `jmp dest`.
+/// clang's tables hold offsets from the table itself (disp 0); MSVC's hold RVAs, with the
+/// image base in `base`.
+#[derive(Clone, Copy)]
+struct TableLoad {
+    dest: iced_x86::Register,
+    table: u32,
+    base: u64,
+    count: Option<usize>,
+    added: bool,
+}
+
+/// Registers the Win64 calling convention lets a callee change.
+const VOLATILE64: [iced_x86::Register; 7] = {
+    use iced_x86::Register::*;
+    [RAX, RCX, RDX, R8, R9, R10, R11]
+};
+
 /// Data gathered while decoding one block.
 pub struct BlockDecoder<'a, 'b> {
     traverse: &'a mut Traverse<'b>,
@@ -121,6 +171,12 @@ pub struct BlockDecoder<'a, 'b> {
     code_leas: Vec<u32>,
     /// The ones an indirect jmp followed: ends of unrolled loops.
     unrolled: Vec<u32>,
+    /// 64-bit code: register facts at the current instruction (see EdgeState).
+    state: EdgeState,
+    table_load: Option<TableLoad>,
+    /// x64 switch tables found: (jmp address, table, base its offsets are relative to,
+    /// entry count if known).
+    found_rel_tables: Vec<(u32, u32, u32, Option<usize>)>,
 }
 
 impl<'a, 'b> BlockDecoder<'a, 'b> {
@@ -132,6 +188,118 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             index_bounds: Default::default(),
             code_leas: Default::default(),
             unrolled: Default::default(),
+            state: Default::default(),
+            table_load: None,
+            found_rel_tables: Default::default(),
+        }
+    }
+
+    fn is64(&self) -> bool {
+        self.traverse.module.bitness() == 64
+    }
+
+    /// 64-bit code: pass the register facts at a branch to its target.
+    fn pass_state(&mut self, target: u32) {
+        if !self.is64() {
+            return;
+        }
+        match self.traverse.edge_states.entry(target) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().merge(&self.state),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(self.state.clone());
+            }
+        }
+    }
+
+    /// 64-bit code: update the register facts for one instruction, and recognize switch
+    /// dispatch (see TableLoad).
+    fn track64(&mut self, instr: &iced_x86::Instruction) {
+        use iced_x86::{Mnemonic::*, OpKind, Register};
+        let full = |r: Register| r.full_register();
+        let reg_op = |n: u32| (instr.op_kind(n) == OpKind::Register).then(|| instr.op_register(n));
+
+        // A table entry load through a register holding a known address.
+        let load = match (instr.mnemonic(), reg_op(0)) {
+            (Movsxd | Mov, Some(dest))
+                if instr.op1_kind() == OpKind::Memory
+                    && instr.memory_size().size() == 4
+                    && instr.memory_index() != Register::None
+                    && instr.memory_index_scale() == 4 =>
+            {
+                self.state
+                    .consts
+                    .get(&full(instr.memory_base()))
+                    .map(|&base| TableLoad {
+                        dest: full(dest),
+                        table: base.wrapping_add(instr.memory_displacement64()) as u32,
+                        base,
+                        count: self.state.bounds.get(&full(instr.memory_index())).copied(),
+                        added: false,
+                    })
+            }
+            _ => None,
+        };
+        // `add dest, base` after it.
+        let adds_base = matches!((instr.mnemonic(), self.table_load, reg_op(0), reg_op(1)),
+            (Add, Some(t), Some(d), Some(b)) if full(d) == t.dest && self.state.consts.get(&full(b)) == Some(&t.base));
+        if adds_base {
+            self.table_load.as_mut().unwrap().added = true;
+        }
+
+        // Registers written: their facts die (and a pending table load whose register is
+        // overwritten by anything else).
+        let mut factory = iced_x86::InstructionInfoFactory::new();
+        let info = factory.info(instr);
+        for used in info.used_registers() {
+            use iced_x86::OpAccess;
+            if matches!(
+                used.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            ) {
+                let r = full(used.register());
+                self.state.kill(r);
+                if !adds_base && self.table_load.is_some_and(|t| t.dest == r) {
+                    self.table_load = None;
+                }
+            }
+        }
+        if matches!(
+            instr.flow_control(),
+            iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall
+        ) {
+            for r in VOLATILE64 {
+                self.state.kill(r);
+            }
+        }
+
+        if let Some(l) = load {
+            self.table_load = Some(l);
+        }
+        match (instr.mnemonic(), reg_op(0)) {
+            (Lea, Some(dest)) if instr.is_ip_rel_memory_operand() && dest.size() == 8 => {
+                let addr = instr.ip_rel_memory_address();
+                self.state.consts.insert(full(dest), addr);
+                // An address of code taken RIP-relative: a callback, a thread procedure.
+                if self.traverse.module.code_memory().contains(&(addr as u32)) {
+                    self.traverse.queue.add_candidate(addr as u32);
+                }
+            }
+            (Jmp, Some(target)) => {
+                if let Some(t) = self
+                    .table_load
+                    .filter(|t| t.added && t.dest == full(target))
+                {
+                    self.found_rel_tables
+                        .push((instr.ip32(), t.table, t.base as u32, t.count));
+                }
+            }
+            _ => {}
+        }
+        if let Some((reg, count)) = is_index_bound(instr) {
+            self.state.bounds.insert(reg, count);
         }
     }
 
@@ -192,6 +360,14 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         }
         let data = self.traverse.mem.slice_all(block_addr);
 
+        if self.is64() {
+            self.state = self
+                .traverse
+                .edge_states
+                .get(&block_addr)
+                .cloned()
+                .unwrap_or_default();
+        }
         let mut instrs = Vec::new();
         let mut decoder = iced_x86::Decoder::with_ip(
             self.traverse.module.bitness(),
@@ -203,6 +379,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             let ip = block_ip.with_local(decoder.ip() as u32);
             if self.traverse.blocks.contains_key(&ip.to_addr()) {
                 // Hit a point covered by another block, e.g. a jump target
+                self.pass_state(ip.to_addr());
                 break;
             }
             Self::check_empty(&data[decoder.position()..])?;
@@ -214,6 +391,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
 
             if let Some((reg, count)) = is_index_bound(&instr) {
                 self.index_bounds.insert(reg, count);
+            }
+            if self.is64() {
+                self.track64(&instr);
             }
             if let Some(end) = is_code_lea(&instr, &self.traverse.module.code_memory()) {
                 self.code_leas.push(end);
@@ -255,6 +435,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     if instr.mnemonic() != Jmp {
                         // enqueue next instruction as a new block
                         let ip = self.block_ip.with_local(instr.next_ip32());
+                        self.pass_state(ip.to_addr());
                         self.traverse.queue.enqueue(ip);
                     }
                 }
@@ -278,6 +459,11 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             let n = self.traverse.scan_jump_table(table, count);
             log::info!("jump table at {table:08x}: {n} entries");
         }
+        for (jmp, table, base, count) in std::mem::take(&mut self.found_rel_tables) {
+            self.traverse.jump_table_of.insert(jmp, table);
+            let n = self.traverse.scan_rel_jump_table(table, base, count);
+            log::info!("jump table at {table:08x} (offsets from {base:08x}): {n} entries");
+        }
         for end in std::mem::take(&mut self.unrolled) {
             let n = self.traverse.scan_unrolled_loop(end);
             log::info!("unrolled loop ending at {end:08x}: {n} entries");
@@ -297,6 +483,16 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             iced_x86::OpKind::NearBranch32 => {
                 let ip = self.block_ip.with_local(instr.near_branch32());
                 self.traverse.queue.enqueue(ip)
+            }
+            iced_x86::OpKind::NearBranch64 => {
+                // Code lives below 4 GB (see x64/PLAN.md).
+                let target = instr.near_branch64() as u32;
+                if instr.mnemonic() != iced_x86::Mnemonic::Call {
+                    self.pass_state(target);
+                }
+                self.traverse
+                    .queue
+                    .enqueue(self.block_ip.with_local(target))
             }
             iced_x86::OpKind::FarBranch16 => {
                 let ip = IP::Seg((instr.far_branch_selector(), instr.far_branch16()).into());
@@ -327,7 +523,12 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             // `jmp [addr]` for some constant addr
             if let Some(imp) = self.traverse.iat_refs.get(&addr) {
                 // `call [foo@IAT]` means `call foo`, the IAT is the pointer to the real function.
-                new_instr.hint = Some(format!("{}::{}_stdcall", imp.dll, imp.func));
+                new_instr.hint = Some(format!(
+                    "{}::{}{}",
+                    imp.dll,
+                    imp.func,
+                    self.traverse.module.builtin_suffix()
+                ));
             } else {
                 if addr as usize + 4 > self.traverse.mem.bytes.len() {
                     anyhow::bail!("jmp to invalid address");

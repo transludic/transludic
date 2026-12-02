@@ -1,8 +1,88 @@
-use crate::codegen::{CodeGen, get_reg, instr_name, op_size};
+use crate::codegen::{CodeGen, get_reg, instr_name, long_mode, op_size, set_reg};
+
+/// The accumulator and its high half (al/ah, ax/dx, eax/edx, rax/rdx) for one-operand
+/// mul/imul/div/idiv of `size` bits.
+fn acc_pair(size: usize) -> (iced_x86::Register, iced_x86::Register) {
+    use iced_x86::Register::*;
+    match size {
+        8 => (AL, AH),
+        16 => (AX, DX),
+        32 => (EAX, EDX),
+        64 => (RAX, RDX),
+        _ => unreachable!(),
+    }
+}
+
+impl<'a> CodeGen<'a> {
+    /// 64-bit code: one-operand mul, imul (`imul` is the runtime's imul1_N), div and idiv
+    /// on the accumulator pair, through the register helpers (so 32-bit halves zero-extend).
+    /// 32-bit code keeps the forms below, written against eax/edx directly.
+    fn codegen_muldiv64(&mut self, instr: &iced_x86::Instruction) {
+        use iced_x86::Mnemonic::*;
+        let size = op_size(instr, 0);
+        let size2 = size * 2;
+        let (lo, hi) = acc_pair(size);
+        let src = self.get_op(instr, 0);
+        let set_pair = |me: &mut Self, v: &str| {
+            if size == 8 {
+                me.line(set_reg(iced_x86::Register::AX, format!("{v} as u16")));
+            } else {
+                me.line(set_reg(hi, format!("({v} >> {size}) as u{size}")));
+                me.line(set_reg(lo, format!("{v} as u{size}")));
+            }
+        };
+        let dividend = if size == 8 {
+            format!("{} as u16", get_reg(iced_x86::Register::AX))
+        } else {
+            format!(
+                "(({} as u{size2}) << {size} | {} as u{size2})",
+                get_reg(hi),
+                get_reg(lo)
+            )
+        };
+        match instr.mnemonic() {
+            Mul => {
+                self.line(format!(
+                    "let res = mul({} as u{size2}, {src} as u{size2}, &mut ctx.cpu.flags);",
+                    get_reg(lo)
+                ));
+                set_pair(self, "res");
+            }
+            Imul => {
+                self.line(format!(
+                    "let res = imul1_{size}({}, {src}, &mut ctx.cpu.flags);",
+                    get_reg(lo)
+                ));
+                set_pair(self, "res");
+            }
+            Div => {
+                self.line(format!(
+                    "let (quot, rem) = div({dividend}, {src} as u{size2});"
+                ));
+                self.line(set_reg(lo, format!("quot as u{size}")));
+                self.line(set_reg(hi, format!("rem as u{size}")));
+            }
+            Idiv => {
+                self.line(format!("let x = {dividend} as i{size2};"));
+                self.line(format!("let y = {src} as i{size} as i{size2};"));
+                self.line(set_reg(lo, format!("(x / y) as i{size} as u{size}")));
+                self.line(set_reg(hi, format!("(x % y) as i{size} as u{size}")));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
 
 impl<'a> CodeGen<'a> {
     pub fn codegen_math(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
+        if long_mode()
+            && (matches!(instr.mnemonic(), Mul | Div | Idiv)
+                || instr.mnemonic() == Imul && instr.op_count() == 1)
+        {
+            self.codegen_muldiv64(instr);
+            return true;
+        }
         match instr.mnemonic() {
             // Binary operations.
             And | Or | Add | Sub | Sbb | Xor | Shl | Shr | Sar | Rol | Ror | Rcl | Rcr => {

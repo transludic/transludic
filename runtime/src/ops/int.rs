@@ -10,6 +10,17 @@ pub trait Int:
     }
 }
 
+impl Int for u128 {
+    #[inline]
+    fn bits() -> usize {
+        128
+    }
+    #[inline]
+    fn low_byte(&self) -> u8 {
+        *self as u8
+    }
+}
+
 impl Int for u64 {
     #[inline]
     fn bits() -> usize {

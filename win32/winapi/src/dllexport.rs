@@ -4,6 +4,33 @@ impl ABIReturn {
     pub fn to_abi_return(&self) -> u32 {
         self.0
     }
+
+    /// The result in rax for 64-bit code. Values in the top page (-4096..-1) are
+    /// sign-extended: Windows' handle and error results (INVALID_HANDLE_VALUE, pseudo-handles,
+    /// LRESULT -1) are 64-bit negatives on x64, which callers compare against, and no address
+    /// winapi returns is that high (guest memory stays below 4 GB). Everything else is
+    /// zero-extended, like a 32-bit result in eax.
+    pub fn to_abi_return64(&self) -> u64 {
+        if self.0 >= 0xffff_f000 {
+            self.0 as i32 as i64 as u64
+        } else {
+            self.0 as u64
+        }
+    }
+}
+
+/// Win64 builtin entry: store the four register arguments (rcx, rdx, r8, r9) in the caller's
+/// shadow space above the return address, so that every argument, register or stack, is an
+/// 8-byte slot at rsp + 8 + 8k, which is also how varargs functions (wsprintfA) walk them.
+/// Returns rsp. (Float arguments in xmm0-3 come with SSE support.)
+pub fn win64_home(ctx: &mut runtime::Context) -> u32 {
+    let sp = ctx.cpu.regs.rsp as u32;
+    let regs = &ctx.cpu.regs;
+    let home = [regs.rcx, regs.rdx, regs.r8, regs.r9];
+    for (k, v) in home.into_iter().enumerate() {
+        ctx.memory.write::<u64>(sp + 8 + 8 * k as u32, v);
+    }
+    sp
 }
 
 impl From<u32> for ABIReturn {

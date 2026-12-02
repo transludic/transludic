@@ -253,6 +253,9 @@ fn run() -> anyhow::Result<()> {
     }
 
     let mut candidates = Vec::new();
+    if state.module.bitness() == 64 && !args.functions {
+        anyhow::bail!("64-bit code is translated in function mode only (--functions)");
+    }
     if let Module::Windows(m) = &state.module {
         entry_points.extend(
             m.exports
@@ -261,6 +264,12 @@ fn run() -> anyhow::Result<()> {
         );
         entry_points.extend(
             m.reloc_entries
+                .iter()
+                .map(|&a| tc::EntryPoint::Single(IP::Flat(a))),
+        );
+        // x64: every function the exception directory lists.
+        entry_points.extend(
+            m.func_starts
                 .iter()
                 .map(|&a| tc::EntryPoint::Single(IP::Flat(a))),
         );

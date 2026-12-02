@@ -9,10 +9,17 @@ pub struct CPU {
     pub fpu: FPU,
     pub mmx: MMX,
     pub real_mode: bool,
+    /// Running 64-bit (x86-64) code: registers are rax..r15, stack slots 8 bytes, builtins
+    /// take the Win64 convention.
+    pub long_mode: bool,
 }
 
 impl CPU {
     pub fn dump(&self) {
+        if self.long_mode {
+            self.regs.dump64();
+            return;
+        }
         self.regs.dump();
         if self.real_mode {
             self.regs.dump_segments();
@@ -215,6 +222,15 @@ impl Context {
     /// arguments; run it against a marker return address and hand back the real one.
     #[inline(never)]
     fn run_builtin(&mut self, b: ContFn) -> u32 {
+        if self.cpu.long_mode {
+            let ret = self.pop64() as u32;
+            self.call_builtin64(ret, b);
+            if self.redirect != 0 {
+                self.unwinding = true;
+                return std::mem::take(&mut self.redirect);
+            }
+            return ret;
+        }
         let ret = self.pop32();
         self.call_builtin(ret, b);
         if self.redirect != 0 {

@@ -120,6 +120,52 @@ pub struct IMAGE_OPTIONAL_HEADER32 {
     pub NumberOfRvaAndSizes: u32,
 }
 
+/// The PE32+ (64-bit) optional header: ImageBase and the stack/heap sizes are 8 bytes, and
+/// BaseOfData is gone.
+#[repr(C)]
+#[derive(Debug, zerocopy::FromBytes)]
+pub struct IMAGE_OPTIONAL_HEADER64 {
+    pub Magic: u16,
+    pub MajorLinkerVersion: u8,
+    pub MinorLinkerVersion: u8,
+    pub SizeOfCode: u32,
+    pub SizeOfInitializedData: u32,
+    pub SizeOfUninitializedData: u32,
+    pub AddressOfEntryPoint: u32,
+    pub BaseOfCode: u32,
+    pub ImageBase: u64,
+    pub SectionAlignment: u32,
+    pub FileAlignment: u32,
+    pub MajorOperatingSystemVersion: u16,
+    pub MinorOperatingSystemVersion: u16,
+    pub MajorImageVersion: u16,
+    pub MinorImageVersion: u16,
+    pub MajorSubsystemVersion: u16,
+    pub MinorSubsystemVersion: u16,
+    pub Win32VersionValue: u32,
+    pub SizeOfImage: u32,
+    pub SizeOfHeaders: u32,
+    pub CheckSum: u32,
+    pub Subsystem: u16,
+    pub DllCharacteristics: IMAGE_DLL_CHARACTERISTICS,
+    pub SizeOfStackReserve: u64,
+    pub SizeOfStackCommit: u64,
+    pub SizeOfHeapReserve: u64,
+    pub SizeOfHeapCommit: u64,
+    pub LoaderFlags: u32,
+    pub NumberOfRvaAndSizes: u32,
+}
+
+/// An entry of the x64 exception directory (.pdata): one function's code range and unwind
+/// information.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, zerocopy::FromBytes)]
+pub struct RUNTIME_FUNCTION {
+    pub BeginAddress: u32,
+    pub EndAddress: u32,
+    pub UnwindInfoAddress: u32,
+}
+
 #[derive(Debug, zerocopy::FromBytes)]
 pub struct IMAGE_DLL_CHARACTERISTICS(u16);
 bitflags! {

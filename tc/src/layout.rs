@@ -110,7 +110,9 @@ impl Layout {
             let img = map_image(&buf, &pe);
             let size = pe.opt_header.SizeOfImage;
             let base = if modules.is_empty() {
-                pe.opt_header.ImageBase // the exe stays put (usually it has no relocations)
+                // The exe stays put (usually it has no relocations), unless it is a 64-bit
+                // image above 4 GB, which is rebased like the DLLs (see x64/PLAN.md).
+                u32::try_from(pe.image_base).unwrap_or(crate::exe::X64_EXE_BASE)
             } else {
                 let b = next_dll;
                 // The image, its extra page, then 64K alignment like Windows.
@@ -143,7 +145,7 @@ impl Layout {
             if let Some(d) = pe.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::IMPORT) {
                 for imp in exe::read_imports(d.as_slice(&img).unwrap()) {
                     let dll = stem(std::str::from_utf8(imp.image_name(&img))?);
-                    for (_, entry) in imp.iat_iter(&img) {
+                    for (_, entry) in imp.iat_iter(&img, pe.bits) {
                         let func = match entry.as_import_symbol(&img) {
                             exe::ImportSymbol::Name(n) => String::from_utf8_lossy(n).to_string(),
                             exe::ImportSymbol::Ordinal(n) => format!("ordinal{n}"),

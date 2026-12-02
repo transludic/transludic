@@ -49,6 +49,10 @@ pub struct WindowsModule {
     /// Writable sections: code found there may be patched at run time (see codegen's
     /// self-modifying-code handling).
     pub writable: Vec<std::ops::Range<u32>>,
+    /// 32 (PE32, i386) or 64 (PE32+, x86-64).
+    pub bits: u32,
+    /// x64: function starts from the exception directory (.pdata), entry points.
+    pub func_starts: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,7 +80,17 @@ impl Module {
     pub fn bitness(&self) -> u32 {
         match self {
             Module::DOS(_) => 16,
-            Module::Windows(_) => 32,
+            Module::Windows(m) => m.bits,
+        }
+    }
+
+    /// Suffix of the winapi wrapper a builtin call goes to: the stdcall stack convention for
+    /// 32-bit code, the Win64 register convention for 64-bit (see win32/derive).
+    pub fn builtin_suffix(&self) -> &'static str {
+        if self.bitness() == 64 {
+            "_win64"
+        } else {
+            "_stdcall"
         }
     }
     fn is_dos(&self) -> bool {
@@ -170,6 +184,7 @@ pub struct Block {
 
 pub enum BlockType {
     Instrs(Vec<Instr>),
+    /// A builtin, by its full wrapper name ("dll::func_stdcall" or "dll::func_win64").
     Stdcall(String),
     Extern(u32), // TODO: use ip instead
 }
@@ -184,7 +199,7 @@ impl Block {
                 IP::Flat(addr) => format!("x{:x}", addr),
                 IP::Seg(addr) => format!("x{:04x}_{:04x}", addr.seg, addr.ofs),
             },
-            BlockType::Stdcall(func) => format!("{}_stdcall", func),
+            BlockType::Stdcall(func) => func.clone(),
             BlockType::Extern(ip) => format!("x{:x}", ip),
         }
     }
@@ -231,6 +246,7 @@ impl State {
         let Module::Windows(module) = &mut self.module else {
             unreachable!()
         };
+        let slot = module.bits / 8; // pointer size
         let mut addr = 0; // only set up if vtables are needd
         for (dll, vtables) in [
             ("ddraw", winapi::ddraw::VTABLES.as_slice()),
@@ -257,7 +273,7 @@ impl State {
                         data: false,
                         module: false,
                     });
-                    addr += 4;
+                    addr += slot;
                 }
             }
         }
@@ -294,11 +310,21 @@ impl State {
                     data: false,
                     module: false,
                 });
-                addr += 4;
+                addr += slot;
             }
         }
 
         addr
+    }
+
+    /// Store an address in a pointer-sized slot (an IAT entry): 8 bytes in a 64-bit image,
+    /// where addresses stay below 4 GB.
+    fn write_slot(mem: &mut Memory, bits: u32, at: u32, addr: u32) {
+        if bits == 64 {
+            mem.write::<u64>(at, addr as u64);
+        } else {
+            mem.write::<u32>(at, addr);
+        }
     }
 
     fn write_iat(&mut self, data_addr: u32) {
@@ -306,6 +332,7 @@ impl State {
             unreachable!()
         };
         let mut data_addr = data_addr;
+        let slot = module.bits / 8; // pointer size
         let mut func_addr = 0xfafbfc00;
         for import in module.imports.iter_mut() {
             if import.iat_addr == 0 {
@@ -321,19 +348,19 @@ impl State {
                         data_addr = l.modules[*i].extra_page() + 0x800;
                     }
                     import.addr = data_addr;
-                    data_addr += 4;
+                    data_addr += slot;
                 }
-                self.mem.write::<u32>(import.iat_addr, import.addr);
+                Self::write_slot(&mut self.mem, module.bits, import.iat_addr, import.addr);
                 continue;
             }
             if import.data {
                 import.addr = data_addr;
-                data_addr += 4;
+                data_addr += slot;
             } else {
                 import.addr = func_addr;
                 func_addr += 1;
             }
-            self.mem.write::<u32>(import.iat_addr, import.addr);
+            Self::write_slot(&mut self.mem, module.bits, import.iat_addr, import.addr);
         }
     }
 

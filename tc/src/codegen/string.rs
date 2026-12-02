@@ -1,8 +1,48 @@
-use crate::codegen::{CodeGen, get_reg, instr_name};
+use crate::codegen::{CodeGen, get_reg, instr_name, long_mode};
 
 impl<'a> CodeGen<'a> {
+    /// 64-bit code's string instructions: rsi/rdi/rcx, through the runtime's *64 ops with
+    /// the element size.
+    fn codegen_string64(&mut self, instr: &iced_x86::Instruction) -> bool {
+        use iced_x86::Mnemonic::*;
+        let op = match instr.mnemonic() {
+            Movsb | Movsw | Movsd | Movsq => "movs",
+            Stosb | Stosw | Stosd | Stosq => "stos",
+            Lodsb | Lodsw | Lodsd | Lodsq => "lods",
+            Scasb | Scasw | Scasd | Scasq => "scas",
+            Cmpsb | Cmpsw | Cmpsd | Cmpsq => "cmps",
+            _ => return false,
+        };
+        let size = instr.memory_size().size();
+        let rep = instr.has_rep_prefix() || instr.has_repne_prefix();
+        let cond = matches!(op, "scas" | "cmps");
+        if !rep {
+            self.line(format!("ctx.{op}64({size});"));
+        } else if !cond && matches!(op, "movs" | "stos") {
+            // Note: repe/repne behaves the same as rep for these instructions.
+            self.line(format!("ctx.rep_{op}64({size});"));
+        } else {
+            let rep = match (cond, instr.has_repe_prefix()) {
+                (false, _) => "REP",
+                (true, true) => "REPE",
+                (true, false) => "REPNE",
+            };
+            self.line(format!(
+                "ctx.rep64(Rep::{rep}, |ctx: &mut Context| ctx.{op}64({size}));"
+            ));
+        }
+        true
+    }
+
     pub fn codegen_string(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
+        // SSE2's movsd/cmpsd share mnemonics with the string instructions.
+        if instr.op0_kind() == iced_x86::OpKind::Register && instr.op0_register().is_xmm() {
+            return false;
+        }
+        if long_mode() {
+            return self.codegen_string64(instr);
+        }
         match instr.mnemonic() {
             Movsb | Movsw | Movsd => {
                 let name = instr_name(instr);

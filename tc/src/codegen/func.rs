@@ -40,7 +40,7 @@ use iced_x86::{FlowControl, Mnemonic, OpKind};
 
 use super::dataflow::{self, Analysis, Cfg};
 use super::structure;
-use super::{CodeGen, get_reg};
+use super::{CodeGen, get_reg, long_mode};
 use crate::{Block, BlockType, Instr};
 
 pub struct Func {
@@ -84,6 +84,8 @@ pub(super) fn near_target(instr: &iced_x86::Instruction) -> Option<u32> {
     match instr.op0_kind() {
         OpKind::NearBranch32 => Some(instr.near_branch32()),
         OpKind::NearBranch16 => Some(instr.near_branch16() as u32),
+        // 64-bit code: code lives below 4 GB.
+        OpKind::NearBranch64 => Some(instr.near_branch64() as u32),
         _ => None,
     }
 }
@@ -289,6 +291,8 @@ fn jcc_cond(m: Mnemonic) -> Option<String> {
         Jnp => format!("!{}", flag("PF")),
         Jo => flag("OF"),
         Jno => format!("!{}", flag("OF")),
+        Jecxz if long_mode() => "(regs.rcx as u32) == 0".into(),
+        Jrcxz => "regs.rcx == 0".into(),
         Jecxz => "regs.ecx == 0".into(),
         Jcxz => "(regs.ecx & 0xffff) == 0".into(),
         _ => return None,
@@ -342,17 +346,22 @@ fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
             continue;
         }
         let mut line = line.to_string();
-        if let Some(inner) = t
-            .strip_prefix("ctx.push32(")
-            .and_then(|r| r.strip_suffix(");"))
-        {
-            line = format!("{{ let pushed: u32 = {inner}; push32(&mut regs, &mut mem, pushed); }}");
-        }
-        if line.contains("ctx.pop32()") {
-            line = format!(
-                "let popped = pop32(&mut regs, &mem); {}",
-                line.replace("ctx.pop32()", "popped")
-            );
+        for w in ["32", "64"] {
+            if let Some(inner) = t
+                .strip_prefix(&format!("ctx.push{w}("))
+                .and_then(|r| r.strip_suffix(");"))
+            {
+                line = format!(
+                    "{{ let pushed: u{w} = {inner}; push{w}(&mut regs, &mut mem, pushed); }}"
+                );
+            }
+            let pop = format!("ctx.pop{w}()");
+            if line.contains(&pop) {
+                line = format!(
+                    "let popped = pop{w}(&mut regs, &mem); {}",
+                    line.replace(&pop, "popped")
+                );
+            }
         }
         out.push_str(&line);
         out.push('\n');
@@ -360,8 +369,9 @@ fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
     if needs_sync(&out) {
         // Rare instructions implemented as Context methods (string ops, cpuid, enter/leave,
         // pushad...): run them on the real CPU state. Inner text keeps using ctx.cpu.
+        let w = if long_mode() { "64" } else { "" };
         return format!(
-            "regs.spill(&mut ctx.cpu.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload(&ctx.cpu.regs); flags = LFlags::from_flags(ctx.cpu.flags);\n"
+            "regs.spill{w}(&mut ctx.cpu.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload{w}(&ctx.cpu.regs); flags = LFlags::from_flags(ctx.cpu.flags);\n"
         );
     }
     out.replace("ctx.memory.", "mem.")
@@ -435,6 +445,7 @@ pub fn resolve_call(blocks: &HashMap<u32, Block>, mut t: u32) -> CallTarget<'_> 
 pub fn builtin_base_name(hint: &str) -> &str {
     let name = hint.rsplit("::").next().unwrap_or(hint);
     let name = name.strip_suffix("_stdcall").unwrap_or(name);
+    let name = name.strip_suffix("_win64").unwrap_or(name);
     name.strip_prefix("msvcrt__").unwrap_or(name)
 }
 
@@ -736,6 +747,9 @@ impl<'a> CodeGen<'a> {
 
     fn spill(&self, mode: &FnMode) -> String {
         let mut s = "regs.spill(&mut ctx.cpu.regs);".to_string();
+        if long_mode() {
+            s = "regs.spill64(&mut ctx.cpu.regs);".to_string();
+        }
         if self.abi_trust {
             s = "regs.spill_volatile(&mut ctx.cpu.regs);".to_string();
         }
@@ -749,7 +763,9 @@ impl<'a> CodeGen<'a> {
     /// callee-saved registers for abi_after to compare.
     fn reload(&self, mode: &FnMode) -> String {
         let mut s = "regs.reload(&ctx.cpu.regs);".to_string();
-        if self.abi_trust {
+        if long_mode() {
+            s = "regs.reload64(&ctx.cpu.regs);".to_string();
+        } else if self.abi_trust {
             s = "regs.reload_volatile(&ctx.cpu.regs);".to_string();
         } else if std::env::var("TC_ABI").as_deref() == Ok("check") {
             // The comparison (abi_after) goes after the check for a return elsewhere (an
@@ -838,6 +854,9 @@ impl<'a> CodeGen<'a> {
     /// target): the target may be any code, so even under --abi-trust it gets every register.
     fn spill_full(&self, mode: &FnMode) -> String {
         let mut s = "regs.spill(&mut ctx.cpu.regs);".to_string();
+        if long_mode() {
+            s = "regs.spill64(&mut ctx.cpu.regs);".to_string();
+        }
         if mode.mmx {
             s.push_str(" mmx.spill(&mut ctx.cpu.mmx);");
         }
@@ -896,13 +915,17 @@ impl<'a> CodeGen<'a> {
             self.spill_at(mode, instr.iced.ip32()),
             self.reload_after(mode, super::regmask::builtin_writes(func)),
         );
+        let w = if long_mode() { "64" } else { "" };
         let call = match self.builtin_addrs.get(func) {
             Some(addr) => format!(
-                "ctx.call_builtin_at({:#x}, {addr:#x})",
+                "ctx.call_builtin_at{w}({:#x}, {addr:#x})",
                 instr.next_ip().to_addr()
             ),
             None if self.layout.is_some() => panic!("no builtin address for {func}"),
-            None => format!("ctx.call_builtin({:#x}, {func})", instr.next_ip().to_addr()),
+            None => format!(
+                "ctx.call_builtin{w}({:#x}, {func})",
+                instr.next_ip().to_addr()
+            ),
         };
         let abi = self.abi_after(instr.iced.ip32());
         self.line(format!("{spill} {call}; {reload} {abi}"));
@@ -952,8 +975,13 @@ impl<'a> CodeGen<'a> {
 
     /// Code for an indirect operand (call/jmp target) as a u32 expression on local regs.
     fn indirect_target(&self, instr: &Instr) -> String {
+        // 64-bit code: the low half of the pointer (code is below 4 GB), which is also what
+        // a u32 read of a 64-bit slot gives.
         let expr = match instr.iced.op0_kind() {
             OpKind::Memory => format!("mem.read::<u32>({})", self.gen_addr(&instr.iced)),
+            OpKind::Register if long_mode() => {
+                format!("({} as u32)", get_reg(instr.iced.op0_register()))
+            }
             OpKind::Register => get_reg(instr.iced.op0_register()),
             k => format!("todo!(\"indirect target {k:?}\")"),
         };
@@ -1010,16 +1038,17 @@ impl<'a> CodeGen<'a> {
             return;
         }
         self.line(format!("// {} {}", last.ip, last.iced));
+        let c = if long_mode() { "rcx" } else { "ecx" };
         let cond = match m {
-            Mnemonic::Loop => {
-                Some("{ regs.ecx = regs.ecx.wrapping_sub(1); regs.ecx != 0 }".to_string())
-            }
+            Mnemonic::Loop => Some(format!(
+                "{{ regs.{c} = regs.{c}.wrapping_sub(1); regs.{c} != 0 }}"
+            )),
             Mnemonic::Loopne => Some(format!(
-                "{{ regs.ecx = regs.ecx.wrapping_sub(1); regs.ecx != 0 && !{} }}",
+                "{{ regs.{c} = regs.{c}.wrapping_sub(1); regs.{c} != 0 && !{} }}",
                 flag("ZF")
             )),
             Mnemonic::Loope => Some(format!(
-                "{{ regs.ecx = regs.ecx.wrapping_sub(1); regs.ecx != 0 && {} }}",
+                "{{ regs.{c} = regs.{c}.wrapping_sub(1); regs.{c} != 0 && {} }}",
                 flag("ZF")
             )),
             _ => jcc_cond(m),
@@ -1121,9 +1150,12 @@ impl<'a> CodeGen<'a> {
                 };
                 let reload = self.reload_after(mode, changes);
                 let check = self.regmask_check(mode, last.iced.ip32(), changes);
-                self.line(format!(
-                    "push32(&mut regs, &mut mem, {next:#x}); {spill} {SPILL_DF}"
-                ));
+                let push = if long_mode() {
+                    format!("push64(&mut regs, &mut mem, {next:#x})")
+                } else {
+                    format!("push32(&mut regs, &mut mem, {next:#x})")
+                };
+                self.line(format!("{push}; {spill} {SPILL_DF}"));
                 // A return to somewhere else: hand it upward. Under --abi-trust the callee-saved
                 // registers only live in our locals, so the first frame to see the transfer
                 // writes them back for whoever resumes.
@@ -1156,10 +1188,16 @@ impl<'a> CodeGen<'a> {
                 if let Some(d) = self.fpu_depth.get() {
                     self.line(Self::fpu_to_ctx(d));
                 }
-                self.line(format!(
-                    "let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add({n}); \
-                     {spill} {SPILL_DF} return ret;"
-                ));
+                let pop = if long_mode() {
+                    format!(
+                        "let ret = pop64(&mut regs, &mem) as u32; regs.rsp = regs.rsp.wrapping_add({n});"
+                    )
+                } else {
+                    format!(
+                        "let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add({n});"
+                    )
+                };
+                self.line(format!("{pop} {spill} {SPILL_DF} return ret;"));
             }
             _ => {
                 self.line(format!(
@@ -1344,7 +1382,8 @@ impl<'a> CodeGen<'a> {
         } else {
             "LFlags::default()".to_string()
         };
-        self.line(format!("let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = {flags}; let mut pc = entry;"));
+        let entry = if long_mode() { "entry64" } else { "entry" };
+        self.line(format!("let mut regs = Regs::{entry}(&ctx.cpu.regs); let mut flags = {flags}; let mut pc = entry;"));
         // Guest memory never moves, so a local handle keeps its base, length and null-page
         // setting in registers instead of reloading them from ctx after every guest store.
         self.line("let mut mem = ctx.memory.unsafe_clone();");

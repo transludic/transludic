@@ -63,8 +63,10 @@ impl kernel32::State {
         proc: impl FnOnce(&mut Context) + Send + 'static,
     ) {
         let handle = self.objects.add(Object::Thread);
+        let mut cpu = runtime::CPU::default();
+        cpu.long_mode = ctx.cpu.long_mode;
         let mut new_ctx = Context {
-            cpu: runtime::CPU::default(),
+            cpu,
             thread_handle: handle.to_raw(),
             thread_id: self.next_thread_id,
             // See docstring on Memory about the unsafety of sharing memory in this way.
@@ -112,6 +114,29 @@ impl kernel32::State {
         let stack_pointer = stack_addr + stack_size;
         ctx.cpu.regs.esp = stack_pointer;
         ctx.cpu.regs.ebp = stack_pointer;
+        if ctx.cpu.long_mode {
+            self.init_thread64(ctx, peb_addr, stack_addr, stack_pointer);
+        }
+    }
+
+    /// 64-bit code: a TEB at the x64 offsets, addressed through gs (gs:[0x30] is its own
+    /// address), and the stack in rsp.
+    fn init_thread64(&mut self, ctx: &mut Context, peb_addr: u32, stack_lo: u32, stack_hi: u32) {
+        const TEB64_SIZE: u32 = 0x2000;
+        let teb = self
+            .mappings
+            .alloc(format!("thread {} TEB64", ctx.thread_id), TEB64_SIZE);
+        let m = &mut ctx.memory;
+        m.write::<u64>(teb + 0x08, stack_hi as u64); // StackBase
+        m.write::<u64>(teb + 0x10, stack_lo as u64); // StackLimit
+        m.write::<u64>(teb + 0x30, teb as u64); // Self
+        m.write::<u64>(teb + 0x40, 1); // ClientId.UniqueProcess
+        m.write::<u64>(teb + 0x48, ctx.thread_id as u64); // ClientId.UniqueThread
+        // TODO: a PEB64 (this is the 32-bit layout's address).
+        m.write::<u64>(teb + 0x60, peb_addr as u64); // ProcessEnvironmentBlock
+        ctx.cpu.regs.gs_base = teb as u64;
+        ctx.cpu.regs.rsp = stack_hi as u64;
+        ctx.cpu.regs.rbp = 0;
     }
 }
 
@@ -133,7 +158,11 @@ pub fn CreateThread(
     let name = format!("thread {}@{:x}", id, lpStartAddress.addr);
     lock.create_thread(ctx, name, move |ctx| {
         let f = ctx.indirect32(lpStartAddress.addr);
-        ctx.call32_x86(f, vec![lpParameter.addr]);
+        if ctx.cpu.long_mode {
+            ctx.call_x64(f, &[lpParameter.addr as u64]);
+        } else {
+            ctx.call32_x86(f, vec![lpParameter.addr]);
+        }
     });
     HANDLE::from_raw(id)
 }

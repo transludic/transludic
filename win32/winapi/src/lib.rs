@@ -67,7 +67,7 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("ddraw", ddraw::IDirectDrawSurface7::EXPORTS),
 ];
 
-pub use dllexport::{ABIReturn, FromABIParam};
+pub use dllexport::{ABIReturn, FromABIParam, win64_home};
 pub use handle::{HANDLE, Handles};
 pub use point::POINT;
 pub use ptr::Ptr;
@@ -83,6 +83,15 @@ use runtime::{CPU, Context, EXEData, Mappings, Memory, Regs};
 pub(crate) use stub;
 
 pub fn load(exe: &EXEData) -> Context {
+    load_bits(exe, false)
+}
+
+/// `load` for a 64-bit (x86-64) program: 64-bit registers, stack and TEB (see x64/PLAN.md).
+pub fn load_x64(exe: &EXEData) -> Context {
+    load_bits(exe, true)
+}
+
+fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     crate::trace::init(&host::trace_spec());
@@ -119,14 +128,25 @@ pub fn load(exe: &EXEData) -> Context {
     };
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());
     ctx.cpu.regs = regs;
+    ctx.cpu.long_mode = long_mode;
     lock.init_process(&mut ctx);
     ctx
 }
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
-    ctx.call32_x86(exe.entry_point, vec![]);
+    if ctx.cpu.long_mode {
+        ctx.call_x64(exe.entry_point, &[]);
+    } else {
+        ctx.call32_x86(exe.entry_point, vec![]);
+    }
     // TODO: per Windows, we need to join any spawned threads here.
+}
+
+/// `run` for a 64-bit program (its main.rs calls this instead of `run`).
+pub fn run_x64(exe: &EXEData) {
+    let mut ctx = load_x64(exe);
+    start(&mut ctx, exe);
 }
 
 pub fn run(exe: &EXEData) {

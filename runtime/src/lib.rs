@@ -85,6 +85,37 @@ impl Context {
         self.cpu_loop(f, esp);
     }
 
+    /// Call a function of 64-bit code with the Win64 convention (first four arguments in
+    /// rcx, rdx, r8, r9, the rest on the stack above 32 bytes of shadow space), only
+    /// returning once the function returns.
+    pub fn call_x64(&mut self, f: Cont, args: &[u64]) {
+        let rsp = self.cpu.regs.rsp;
+        let slots = args.len().max(4) as u64;
+        // At the call, rsp is 16-byte aligned with the arguments' slots at [rsp].
+        let mut sp = (rsp - 8 * slots) & !15;
+        for (i, &a) in args.iter().enumerate() {
+            match i {
+                0 => self.cpu.regs.rcx = a,
+                1 => self.cpu.regs.rdx = a,
+                2 => self.cpu.regs.r8 = a,
+                3 => self.cpu.regs.r9 = a,
+                _ => self.memory.write::<u64>((sp + 8 * i as u64) as u32, a),
+            }
+        }
+        sp -= 8;
+        self.memory
+            .write::<u64>(sp as u32, RETURN_FROM_X86_ADDR32 as u64);
+        self.cpu.regs.rsp = sp;
+        // The callee's `ret` pops the marker: rsp is then sp + 8.
+        let target = sp + 8;
+        let mut f = f;
+        while self.cpu.regs.rsp != target {
+            self.cont_pc = f.1;
+            f = f.0(self);
+        }
+        self.cpu.regs.rsp = rsp;
+    }
+
     pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
         let mut i = 0;
         while self.cpu.regs.esp != target_esp {
