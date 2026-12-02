@@ -77,6 +77,16 @@ pub struct Renderer {
     /// Natively, the offscreen framebuffer's color and depth/stencil storage (format, buffer).
     #[cfg(not(target_family = "wasm"))]
     storage: Vec<(u32, glow::Renderbuffer)>,
+    /// The pixel buffer each frame is copied into (read_frame_late), and its size in bytes.
+    pbo: glow::Buffer,
+    pbo_size: usize,
+    /// The size of the frame in `pbo`, if its copy was started.
+    pending: Option<(u32, u32)>,
+    /// Read each frame back at once (waiting for the GPU to finish it) instead of a frame late:
+    /// the default in the browser, where collecting the late copy stalls just the same (WebGL
+    /// only sees a fence pass between tasks, and the game's worker never ends its task).
+    /// THESEUS_READBACK=sync or late chooses.
+    sync_readback: bool,
 }
 
 impl Renderer {
@@ -142,6 +152,7 @@ impl Renderer {
                 }
             }
             gl.viewport(0, 0, width as i32, height as i32);
+            let pbo = gl.create_buffer()?;
             Ok(Renderer {
                 u_mvp: gl.get_uniform_location(program, "u_mvp"),
                 u_textured: gl.get_uniform_location(program, "u_textured"),
@@ -156,6 +167,14 @@ impl Renderer {
                 bound: None,
                 #[cfg(not(target_family = "wasm"))]
                 storage,
+                pbo,
+                pbo_size: 0,
+                pending: None,
+                sync_readback: match host::env_var("THESEUS_READBACK").as_deref() {
+                    Some("sync") => true,
+                    Some("late") => false,
+                    _ => cfg!(target_family = "wasm"),
+                },
             })
         }
     }
@@ -310,10 +329,65 @@ impl Renderer {
         (self.width, self.height) = (width, height);
     }
 
-    /// The finished frame as RGBA rows, bottom row first.
-    pub fn read_frame(&self, out: &mut Vec<u8>) {
-        out.resize((self.width * self.height * 4) as usize, 0);
-        self.read_rect(0, 0, self.width as i32, self.height as i32, out);
+    /// The previous frame as RGBA rows, bottom row first, and its size (None for the first).
+    /// A frame read back at once makes the CPU wait until the GPU has drawn it, so the two never
+    /// work at the same time: instead this frame's copy into a pixel buffer starts here, and is
+    /// collected at the next call, long after the GPU finished it (one frame of latency).
+    /// `wanted` false: nothing is collected (the page is still busy with the last frame).
+    pub fn read_frame_late(&mut self, out: &mut Vec<u8>, wanted: bool) -> Option<(u32, u32)> {
+        if self.sync_readback {
+            if !wanted {
+                return None;
+            }
+            out.resize((self.width * self.height * 4) as usize, 0);
+            self.read_rect(0, 0, self.width as i32, self.height as i32, out);
+            return Some((self.width, self.height));
+        }
+        let gl = &self.gl;
+        let mut got = None;
+        unsafe {
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.pbo));
+            if let (true, Some((w, h))) = (wanted, self.pending) {
+                out.resize((w * h * 4) as usize, 0);
+                // WebGL can't map buffers; GLES has no glGetBufferSubData.
+                #[cfg(target_family = "wasm")]
+                gl.get_buffer_sub_data(glow::PIXEL_PACK_BUFFER, 0, out);
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let p = gl.map_buffer_range(
+                        glow::PIXEL_PACK_BUFFER,
+                        0,
+                        out.len() as i32,
+                        glow::MAP_READ_BIT,
+                    );
+                    if !p.is_null() {
+                        std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len());
+                    }
+                    gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+                }
+                got = Some((w, h));
+            }
+            let size = (self.width * self.height * 4) as usize;
+            if size != self.pbo_size {
+                gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, size as i32, glow::STREAM_READ);
+                self.pbo_size = size;
+            }
+            let (w, h) = (self.width as i32, self.height as i32);
+            gl.read_pixels(
+                0,
+                0,
+                w,
+                h,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::BufferOffset(0),
+            );
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            // Send the copy on its own, so collecting it waits for nothing drawn after it.
+            gl.flush();
+        }
+        self.pending = Some((self.width, self.height));
+        got
     }
 
     /// A rectangle of what is drawn so far as RGBA rows, bottom row first.

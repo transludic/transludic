@@ -52,6 +52,8 @@ pub struct Gl {
     uv_array: Array,
     /// The read-back frame, reused.
     frame: Vec<u8>,
+    /// glDrawArrays' vertices, kept between calls (OpenGlDrv draws each polygon with one).
+    scratch: Vec<Vertex>,
 }
 
 thread_local! {
@@ -103,6 +105,7 @@ impl Gl {
             color_array: Array::default(),
             uv_array: Array::default(),
             frame: Vec::new(),
+            scratch: Vec::new(),
         }
     }
 
@@ -211,22 +214,24 @@ fn read_f32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
     std::array::from_fn(|i| ctx.memory.read::<f32>(p + 4 * i as u32))
 }
 
-/// Present the frame: read it back and show it (natively in the window; in the browser, on
-/// the page's canvas, skipping the readback while the page is still busy with the last one).
+/// Present the frame: show the one before it, read back without waiting (natively in the
+/// window; in the browser on the page's canvas, unless the page is still busy with the last).
 pub fn swap_buffers(ctx: &mut Context) {
     stats(None);
     #[cfg(target_family = "wasm")]
-    if !host::host().frame_wanted() {
-        with(|g| g.flush());
-        follow_window_size();
-        return;
-    }
+    let wanted = host::host().frame_wanted();
+    #[cfg(not(target_family = "wasm"))]
+    let wanted = true;
     let frame = GL.with_borrow_mut(|g| {
         let g = g.as_mut()?;
         g.flush();
         let mut frame = std::mem::take(&mut g.frame);
-        g.r.read_frame(&mut frame);
-        Some((frame, g.r.width, g.r.height))
+        let size = g.r.read_frame_late(&mut frame, wanted);
+        let Some((w, h)) = size else {
+            g.frame = frame;
+            return None;
+        };
+        Some((frame, w, h))
     });
     if let Some((frame, w, h)) = frame {
         #[cfg(not(target_family = "wasm"))]
@@ -408,8 +413,10 @@ pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
         if !g.vertex_array.enabled {
             return;
         }
-        let vs: Vec<Vertex> = (first.max(0) as u32..(first + count).max(0) as u32)
-            .map(|i| {
+        let mut vs = std::mem::take(&mut g.scratch);
+        vs.clear();
+        vs.extend(
+            (first.max(0) as u32..(first + count).max(0) as u32).map(|i| {
                 let mut pos = [0., 0., 0., 1.];
                 read_array(ctx, &g.vertex_array, i, &mut pos);
                 let mut uv = g.uv;
@@ -423,9 +430,10 @@ pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
                 [
                     pos[0], pos[1], pos[2], pos[3], uv[0], uv[1], c[0], c[1], c[2], c[3],
                 ]
-            })
-            .collect();
+            }),
+        );
         g.add(mode, &vs);
+        g.scratch = vs;
     });
 }
 
