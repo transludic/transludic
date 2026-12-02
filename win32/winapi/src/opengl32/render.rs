@@ -251,7 +251,6 @@ impl Renderer {
     }
 
     /// The finished frame as RGBA rows, bottom row first.
-    #[cfg(not(target_family = "wasm"))]
     pub fn read_frame(&self, out: &mut Vec<u8>) {
         out.resize((self.width * self.height * 4) as usize, 0);
         unsafe {

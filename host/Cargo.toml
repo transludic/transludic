@@ -15,7 +15,7 @@ sdl3-sys = { version = "0.6.5", features = ["debug-impls", "build-from-source"] 
 console_error_panic_hook = { workspace = true }
 wasm-bindgen = { workspace = true }
 js-sys = { workspace = true }
-web-sys = { workspace = true, features = ["Performance", "WorkerGlobalScope", "OffscreenCanvas", "ImageBitmap", "WebGl2RenderingContext"] }
+web-sys = { workspace = true, features = ["Performance", "WorkerGlobalScope", "OffscreenCanvas", "WebGl2RenderingContext"] }
 glow = "0.18.0"
 
 [features]

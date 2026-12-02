@@ -50,8 +50,7 @@ pub struct Gl {
     vertex_array: Array,
     color_array: Array,
     uv_array: Array,
-    /// Native: the read-back frame, reused.
-    #[allow(dead_code)]
+    /// The read-back frame, reused.
     frame: Vec<u8>,
 }
 
@@ -184,10 +183,16 @@ fn read_f32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
     std::array::from_fn(|i| ctx.memory.read::<f32>(p + 4 * i as u32))
 }
 
-/// Present the frame: natively, read it back into the window.
-#[cfg(not(target_family = "wasm"))]
+/// Present the frame: read it back and show it (natively in the window; in the browser, on
+/// the page's canvas, skipping the readback while the page is still busy with the last one).
 pub fn swap_buffers(ctx: &mut Context) {
     stats(None);
+    #[cfg(target_family = "wasm")]
+    if !host::host().frame_wanted() {
+        with(|g| g.flush());
+        follow_window_size();
+        return;
+    }
     let frame = GL.with_borrow_mut(|g| {
         let g = g.as_mut()?;
         g.flush();
@@ -196,7 +201,10 @@ pub fn swap_buffers(ctx: &mut Context) {
         Some((frame, g.r.width, g.r.height))
     });
     if let Some((frame, w, h)) = frame {
+        #[cfg(not(target_family = "wasm"))]
         crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
+        #[cfg(target_family = "wasm")]
+        host::host().present_frame(&frame, w, h);
         GL.with_borrow_mut(|g| g.as_mut().map(|g| g.frame = frame));
     }
     follow_window_size();
@@ -208,15 +216,6 @@ fn follow_window_size() {
     if let Some((w, h)) = crate::user32::host_window_size() {
         GL.with_borrow_mut(|g| g.as_mut().map(|g| g.r.resize(w, h)));
     }
-}
-
-/// Present the frame: the browser shows the canvas once this frame's work is done.
-#[cfg(target_family = "wasm")]
-pub fn swap_buffers(_ctx: &mut Context) {
-    stats(None);
-    with(|g| g.flush());
-    host::host().present_gl();
-    follow_window_size();
 }
 
 // ---- Entry points.

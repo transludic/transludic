@@ -7,12 +7,6 @@ import type * as exe from "./exe/basicdd/basicdd.js";
   self.postMessage(obj);
 };
 
-// OpenGL frames (host::present_gl): transferred to the page, not copied.
-(self as any).present_bitmap = (bitmap: ImageBitmap) => {
-  const obj: exe.Msg = { func: "present_bitmap", args: [bitmap], retAddr: 0 };
-  self.postMessage(obj, [bitmap]);
-};
-
 async function run(start: StartMessage) {
   const { name, memory } = start;
   const exe = await import(`./exe/${name}/${name}.js`);

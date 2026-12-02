@@ -410,26 +410,27 @@ class Host implements exe.WasmHost {
     return 1;
   }
 
-  /** An OpenGL frame from the worker: shown on a canvas that takes ImageBitmaps whole. */
+  /** An OpenGL frame from the worker (host/src/wasm.rs Frame): RGBA rows in wasm memory,
+   * top row first, painted on the game's canvas; then `busy` is cleared for the next one. */
   glCanvas: HTMLCanvasElement | undefined;
-  present_bitmap(bitmap: ImageBitmap): void {
+  present_frame(ptr: number, len: number, width: number, height: number, busy: number): void {
     if (!this.glCanvas) {
       // Replace the window's canvas, which may already hold a 2D context.
       const c = document.createElement("canvas");
       c.className = "window game";
-      c.width = bitmap.width;
-      c.height = bitmap.height;
       this.window_?.replaceWith(c);
       this.window_ = c;
       this.messageQueue.listen(c);
       this.glCanvas = c;
     }
     // The program changed resolution: the canvas (and input mapping) follow.
-    if (this.glCanvas.width !== bitmap.width || this.glCanvas.height !== bitmap.height) {
-      this.glCanvas.width = bitmap.width;
-      this.glCanvas.height = bitmap.height;
+    if (this.glCanvas.width !== width || this.glCanvas.height !== height) {
+      this.glCanvas.width = width;
+      this.glCanvas.height = height;
     }
-    this.glCanvas.getContext("bitmaprenderer")!.transferFromImageBitmap(bitmap);
+    const pixels = new Uint8ClampedArray(this.wasmMemory.buffer, ptr, len).slice();
+    this.glCanvas.getContext("2d", { alpha: false })!.putImageData(new ImageData(pixels, width, height), 0, 0);
+    Atomics.store(new Int32Array(this.wasmMemory.buffer, busy, 1), 0, 0);
   }
 }
 
