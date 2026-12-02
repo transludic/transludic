@@ -253,16 +253,13 @@ impl Renderer {
     /// The finished frame as RGBA rows, bottom row first.
     pub fn read_frame(&self, out: &mut Vec<u8>) {
         out.resize((self.width * self.height * 4) as usize, 0);
+        self.read_rect(0, 0, self.width as i32, self.height as i32, out);
+    }
+
+    /// A rectangle of what is drawn so far as RGBA rows, bottom row first.
+    pub fn read_rect(&self, x: i32, y: i32, width: i32, height: i32, out: &mut [u8]) {
         unsafe {
-            self.gl.read_pixels(
-                0,
-                0,
-                self.width as i32,
-                self.height as i32,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(out)),
-            );
+            self.gl.read_pixels(x, y, width, height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(out)));
         }
     }
 }

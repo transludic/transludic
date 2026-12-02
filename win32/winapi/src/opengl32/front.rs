@@ -210,6 +210,21 @@ pub fn swap_buffers(ctx: &mut Context) {
     follow_window_size();
 }
 
+/// glReadPixels, for RGBA bytes (what OpenGlDrv reads for screenshots, such as a saved game's
+/// picture).
+pub fn read_pixels(ctx: &mut Context, x: i32, y: i32, width: i32, height: i32, format: u32, ty: u32, pixels: u32) {
+    if format != glow::RGBA || ty != glow::UNSIGNED_BYTE || width <= 0 || height <= 0 {
+        log::warn!("glReadPixels: format {format:#x} type {ty:#x} {width}x{height} not supported");
+        return;
+    }
+    let mut out = vec![0; (width * height * 4) as usize];
+    with(|g| {
+        g.flush();
+        g.r.read_rect(x, y, width, height, &mut out)
+    });
+    ctx.memory[pixels..][..out.len()].copy_from_slice(&out);
+}
+
 /// After a frame: if the program resized its window (a resolution change), draw the next
 /// frames at the new size.
 fn follow_window_size() {
