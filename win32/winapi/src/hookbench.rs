@@ -7,11 +7,15 @@
 //! the hook here; the forked children see the whole program state (guest memory and the host's
 //! own) and must not need other threads (only the forking thread exists in a child).
 //!
-//! THESEUS_HOOKBENCH=<n>,<k>: the n-th hooked call (t<s>,<k>: the first call s seconds after
-//! the first hooked call) forks k children one after another; each runs the function twice
-//! from that exact state and counts its user-space cycles and instructions on the performance
-//! cores. The program then prints the medians and exits. Same work every time: no frame loop,
-//! GL driver or scheduler noise, and the counters don't depend on clock speed.
+//! THESEUS_HOOKBENCH=<n>,<k>[,ab]: the n-th hooked call (t<s>,<k>: the first call s seconds
+//! after the first hooked call) forks k children one after another; each runs the function
+//! twice from that exact state and counts its user-space cycles and instructions on the
+//! performance cores. The program then prints the medians and exits. Same work every time: no
+//! frame loop, GL driver or scheduler noise, and the counters don't depend on clock speed. The
+//! guest memory a run writes (found by a trial run in another child) is restored before each
+//! run, so the second run repeats the first (state outside guest memory isn't restored), and
+//! rdtsc is frozen. `ab`: alternate children run the translation (A) and the lifted function
+//! (B), with medians for each.
 //!
 //! THESEUS_DIFFTEST=<samples>[,<every>[,t<s>]]: every `every`-th hooked call (from s seconds
 //! after the first one), run the function twice in forked children, translated (A) and lifted
@@ -45,7 +49,7 @@ pub fn install() {
 
 /// The environment, read once.
 struct Config {
-    bench: Option<(When, u32)>,
+    bench: Option<(When, u32, bool)>,
     diff: Option<DiffConfig>,
     only: Option<u32>,
     count: Option<std::time::Duration>,
@@ -72,14 +76,16 @@ enum When {
     After(std::time::Duration),
 }
 
-fn bench_config() -> Option<(When, u32)> {
+fn bench_config() -> Option<(When, u32, bool)> {
     let v = std::env::var("THESEUS_HOOKBENCH").ok()?;
-    let (n, k) = v.split_once(',')?;
+    let mut it = v.split(',');
+    let n = it.next()?;
     let when = match n.strip_prefix('t') {
         Some(s) => When::After(std::time::Duration::from_secs_f64(s.parse().ok()?)),
         None => When::Call(n.parse().ok()?),
     };
-    Some((when, k.parse().ok()?))
+    let k = it.next()?.parse().ok()?;
+    Some((when, k, it.next() == Some("ab")))
 }
 
 struct DiffConfig {
@@ -117,13 +123,13 @@ fn hook(ctx: &mut Context, addr: u32) -> Option<u32> {
     if let Some(period) = cfg.count {
         count(addr, first, period);
     }
-    if let Some((when, children)) = &cfg.bench {
+    if let Some((when, children, ab)) = &cfg.bench {
         let now = match when {
             When::Call(nth) => n == *nth,
             When::After(d) => first.elapsed() >= *d,
         };
         if now {
-            bench(ctx, addr, *children);
+            bench(ctx, addr, *children, *ab);
         }
     } else if let Some(diff) = &cfg.diff {
         static SEEN: AtomicU32 = AtomicU32::new(0);
@@ -248,17 +254,69 @@ fn write_all(fd: i32, mut b: &[u8]) {
     }
 }
 
-fn bench(ctx: &mut Context, addr: u32, children: u32) -> ! {
+/// The 64 KiB chunks of guest memory that running the function from `saved` writes (a trial
+/// run in a child, rdtsc frozen, lifting as `lift` says): by their hashes before and after.
+fn written_chunks(
+    ctx: &mut Context,
+    saved: &runtime::CPU,
+    addr: u32,
+    ret_addr: u32,
+    lift: Option<bool>,
+) -> Vec<usize> {
+    let out = in_child(|fd| {
+        runtime::set_tsc_frozen(true);
+        if let Some(on) = lift {
+            runtime::set_lift_enabled(on);
+        }
+        let before: Vec<u64> = ctx.memory.bytes.chunks(CHUNK).map(chunk_hash).collect();
+        ctx.cpu = saved.clone();
+        run_to_return(ctx, addr, ret_addr);
+        let changed: Vec<u64> = (ctx.memory.bytes.chunks(CHUNK).map(chunk_hash))
+            .zip(before)
+            .enumerate()
+            .filter(|(_, (x, y))| x != y)
+            .map(|(k, _)| k as u64)
+            .collect();
+        write_all(fd, changed.as_bytes());
+    });
+    words(&out).into_iter().map(|k| k as usize).collect()
+}
+
+fn bench(ctx: &mut Context, addr: u32, children: u32, ab: bool) -> ! {
     let saved = ctx.cpu.clone();
     let ret_addr = ctx.memory.read::<u32>(saved.regs.esp);
+    // Both variants' writes in A/B mode (a lifted function may write less, or elsewhere).
+    let mut chunks = written_chunks(ctx, &saved, addr, ret_addr, ab.then_some(false));
+    if ab {
+        chunks.extend(written_chunks(ctx, &saved, addr, ret_addr, Some(true)));
+        chunks.sort();
+        chunks.dedup();
+    }
     let mut incomplete = 0;
-    let mut results: Vec<[u64; 4]> = Vec::new();
-    for _ in 0..children {
+    // [cycles, instructions] of the first and second run, per variant (A, B).
+    let mut results: [Vec<[u64; 4]>; 2] = [Vec::new(), Vec::new()];
+    for child in 0..children {
+        let lifted = ab && child % 2 == 1;
         let out = in_child(|fd| {
+            runtime::set_tsc_frozen(true);
+            if ab {
+                runtime::set_lift_enabled(lifted);
+            }
+            let snapshot: Vec<u8> = chunks
+                .iter()
+                .flat_map(|&k| ctx.memory.bytes.chunks(CHUNK).nth(k).unwrap().to_vec())
+                .collect();
             let (cycles, instrs) = (Counter::new(0), Counter::new(1));
             let mut r = [0u64; 4];
             if let (Some(c), Some(i)) = (cycles, instrs) {
                 for run in 0..2 {
+                    // Restoring also takes the copy-on-write faults before the timed region.
+                    for (n, &k) in chunks.iter().enumerate() {
+                        let mem = &mut ctx.memory.bytes;
+                        let end = ((k + 1) * CHUNK).min(mem.len());
+                        mem[k * CHUNK..end]
+                            .copy_from_slice(&snapshot[n * CHUNK..][..end - k * CHUNK]);
+                    }
                     ctx.cpu = saved.clone();
                     c.start();
                     i.start();
@@ -275,34 +333,56 @@ fn bench(ctx: &mut Context, addr: u32, children: u32) -> ! {
             write_all(fd, r.as_bytes());
         });
         let mut r = [0u64; 4];
-        r.as_mut_bytes().copy_from_slice(&out[..32]);
+        if out.len() == 32 {
+            r.as_mut_bytes().copy_from_slice(&out);
+        }
         if r[0] == 0 {
             if incomplete == 0 {
                 eprintln!(
-                    "hookbench {addr:#x}: returned to {:#x}, not {:#x} (depth {})",
-                    r[1], r[2], r[3]
+                    "hookbench {addr:#x}: returned to {:#x}, not {:#x} (depth {}){}",
+                    r[1],
+                    r[2],
+                    r[3],
+                    if out.len() == 32 {
+                        ""
+                    } else {
+                        "; the child crashed"
+                    }
                 );
             }
             incomplete += 1;
-            r = [0; 4];
+            continue;
         }
-        results.push(r);
+        results[lifted as usize].push(r);
     }
-    // Median, and the spread between the 10th and 90th percentiles.
-    let median = |k: usize| {
-        let mut v: Vec<u64> = results.iter().map(|r| r[k]).filter(|&x| x != 0).collect();
-        v.sort();
-        let at = |q: usize| v.get((v.len().max(1) - 1) * q / 100).copied().unwrap_or(0);
-        format!("{} [{}..{}]", at(50), at(10), at(90))
-    };
     eprintln!(
-        "hookbench {addr:#x}: {} runs ({incomplete} didn't return normally); first run {} cycles {} instructions; second run {} cycles {} instructions (medians)",
-        results.len(),
-        median(0),
-        median(1),
-        median(2),
-        median(3)
+        "hookbench {addr:#x}: {children} runs ({incomplete} didn't return normally), {} KiB of guest memory restored before each",
+        chunks.len() * CHUNK / 1024
     );
+    for (k, res) in results.iter().enumerate().filter(|(_, r)| !r.is_empty()) {
+        // Median, and the spread between the 10th and 90th percentiles.
+        let median = |j: usize| {
+            let mut v: Vec<u64> = res.iter().map(|r| r[j]).collect();
+            v.sort();
+            let at = |q: usize| v[(v.len() - 1) * q / 100];
+            format!("{} [{}..{}]", at(50), at(10), at(90))
+        };
+        let label = if !ab {
+            ""
+        } else if k == 0 {
+            " A (translation)"
+        } else {
+            " B (lifted)"
+        };
+        eprintln!(
+            "hookbench {addr:#x}{label}: first run {} cycles {} instructions; second run {} cycles {} instructions (medians of {})",
+            median(0),
+            median(1),
+            median(2),
+            median(3),
+            res.len()
+        );
+    }
     std::process::exit(0);
 }
 
@@ -398,13 +478,7 @@ fn difftest(ctx: &mut Context, addr: u32, cfg: &DiffConfig) {
     let b = words(&diff_child(ctx, &saved, addr, lifted, &[]));
     let k = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
     let calls = CALLS.load(Ordering::Relaxed);
-    let stats = |w: &[u64]| {
-        format!(
-            "{:.2}M cycles {:.2}M instructions",
-            w[17] as f64 / 1e6,
-            w[18] as f64 / 1e6
-        )
-    };
+    let stats = |w: &[u64]| format!("{} cycles {} instructions", w[17], w[18]);
     let mut bad = Vec::new();
     if a.len() != b.len() || a.len() < HEADER {
         bad.push(format!(
