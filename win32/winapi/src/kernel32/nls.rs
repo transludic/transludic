@@ -256,14 +256,16 @@ pub fn MultiByteToWideChar(
     if cchWideChar == 0 {
         return out.len() as i32;
     }
-    if (cchWideChar as usize) < out.len() {
+    // A buffer that is too small is filled before the call fails, as on Windows.
+    let n = out.len().min(cchWideChar as usize);
+    for (i, u) in out[..n].iter().enumerate() {
+        ctx.memory.write::<u16>(lpWideCharStr.addr + 2 * i as u32, *u);
+    }
+    if n < out.len() {
         super::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return 0;
     }
-    for (i, u) in out.iter().enumerate() {
-        ctx.memory.write::<u16>(lpWideCharStr.addr + 2 * i as u32, *u);
-    }
-    out.len() as i32
+    n as i32
 }
 #[win32_derive::dllexport]
 pub fn WideCharToMultiByte(
@@ -306,12 +308,16 @@ pub fn WideCharToMultiByte(
     if cbMultiByte == 0 {
         return out.len() as i32;
     }
-    if (cbMultiByte as usize) < out.len() {
+    // A buffer that is too small is filled before the call fails, as on Windows. MSVCRT's
+    // _wtol relies on it: it converts into a 20-byte buffer and parses what is there, so
+    // _wtoi("11]=...") (a longer string) must still give 11.
+    let n = out.len().min(cbMultiByte as usize);
+    ctx.memory[lpMultiByteStr.addr..][..n].copy_from_slice(&out[..n]);
+    if n < out.len() {
         super::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return 0;
     }
-    ctx.memory[lpMultiByteStr.addr..][..out.len()].copy_from_slice(&out);
-    out.len() as i32
+    n as i32
 }
 #[win32_derive::dllexport]
 pub fn GetOEMCP(_ctx: &mut Context) -> u32 {
