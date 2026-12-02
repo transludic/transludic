@@ -9,8 +9,23 @@
 
 type Dir = FileSystemDirectoryHandle;
 
-/** The server's index (tools/web_index.py in deusex-web): [path, size, hash] for each file. */
-type Index = Map<string, { size: number; hash?: string }>;
+/** fetch with the response's body, tried again a few times when the request or its body fails
+ * without an HTTP answer (a dropped connection, the COOP/COEP service worker stopped mid-response):
+ * one lost read of a game file ends the game (Unreal Tournament's loader stops at a short read).
+ * An HTTP error status is returned as is. */
+async function fetchRetried(url: string, init: RequestInit): Promise<{ status: number; data?: ArrayBuffer }> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(url, init);
+      if (!response.ok) return { status: response.status };
+      return { status: response.status, data: await response.arrayBuffer() };
+    } catch (e) {
+      if (attempt === 5) throw e;
+      console.log(`fetch ${url}: ${e}; trying again`);
+      await new Promise((ok) => setTimeout(ok, 250 * 2 ** attempt));
+    }
+  }
+}
 
 export class ProgramFiles {
   /** What the program wrote, by path, with its size. */
@@ -69,9 +84,9 @@ export class ProgramFiles {
       // The hash in the URL: an HTTP cache can't answer with an older version.
       const url = `${this.base}/${path.split("/").map(encodeURIComponent).join("/")}?v=${entry.hash ?? entry.size}`;
       const range = offset === undefined ? undefined : `bytes=${offset}-${offset + len - 1}`;
-      const response = await fetch(url, range ? { headers: { Range: range } } : {});
-      if (!response.ok) return undefined;
-      data = await response.arrayBuffer();
+      const response = await fetchRetried(url, range ? { headers: { Range: range } } : {});
+      if (!response.data) return undefined;
+      data = response.data;
       this.stats.fetched += data.byteLength;
       this.stats.requests++;
       this.stats.byPath[path] = (this.stats.byPath[path] ?? 0) + data.byteLength;

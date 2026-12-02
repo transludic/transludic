@@ -61,6 +61,13 @@ pub fn create() -> Result<glow::Context, String> {
                 .map_or(std::ptr::null(), |p| p as *const _)
         })
     };
+    // Which GPU and driver render (timings depend on it).
+    use glow::HasContext;
+    log::info!(
+        "EGL: {} ({})",
+        unsafe { gl.get_parameter_string(glow::RENDERER) },
+        unsafe { gl.get_parameter_string(glow::VERSION) }
+    );
     Ok(gl)
 }
 

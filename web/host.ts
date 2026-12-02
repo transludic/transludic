@@ -553,8 +553,9 @@ class Host implements exe.WasmHost {
 
 /// Programs to run, chosen with `?exe=`, with their start parameters.
 /// `files`: the program's file tree, from URL `base`, listed in JSON at URL `index`
-/// ([path, size, hash] for each file, see opfs.ts).
-type Program = { env?: [string, string][]; files?: { index: string; base: string } };
+/// ([path, size, hash] for each file, see opfs.ts); `discard`: files the program wrote that are
+/// deleted before it starts.
+type Program = { env?: [string, string][]; files?: { index: string; base: string; discard?: string[] } };
 const PROGRAMS = new Map<string, Program>([
   // Deus Ex (deusex-web): the game files are served from public/dx, listed in dx-index.json,
   // and read when the game opens them (see Host.read_file).
@@ -575,6 +576,17 @@ const PROGRAMS = new Map<string, Program>([
     env: [
       ["THESEUS_CMDLINE", "C:\\WESTWOOD\\REDALERT\\RA95.EXE"],
       ["THESEUS_CDROM", "D,CD1,CD1"],
+    ],
+  }],
+  // Unreal Tournament (deusex-web/ut99, GOTY CD version 432): the C:\ tree served from
+  // public/ut99, listed in ut99-index.json. The game's log is mirrored to the page's log.
+  ["utp_prog", {
+    // The game creates Running.ini at start and deletes it when it exits. Closing the tab
+    // leaves it, and the next start would open the safe-mode wizard (a modal dialog).
+    files: { index: "/ut99-index.json", base: "/ut99", discard: ["System/Running.ini"] },
+    env: [
+      ["THESEUS_CMDLINE", "C:\\System\\UnrealTournament.exe"],
+      ["THESEUS_ECHO_FILE", "UnrealTournament.log"],
     ],
   }],
   ["mine", {}],
@@ -626,8 +638,9 @@ async function main() {
   }
   // ?reset deletes the program's saved files and downloads.
   if (program.files) {
-    const { index, base } = program.files;
+    const { index, base, discard = [] } = program.files;
     host.files = await ProgramFiles.open(name, index, base, params.has("reset"), (text) => host.console_write(text));
+    for (const path of discard) await host.files.remove(path);
   }
   const message: worker.StartMessage = { env, name, memory, files: host.files?.list() };
   worker.postMessage(message);
