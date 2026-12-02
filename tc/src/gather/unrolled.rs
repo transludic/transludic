@@ -9,8 +9,9 @@ use super::Traverse;
 
 impl<'a> Traverse<'a> {
     /// Queue the starts of the units of an unrolled loop that ends at `end` (the code address a
-    /// block computed a jump from), returning how many. The unit is the shortest period, 2 to 64
-    /// bytes, with which the bytes before `end` repeat at least 4 times.
+    /// block computed a jump from), returning how many. The unit is the shortest period, 2 to 256
+    /// bytes, with which the bytes before `end` repeat at least 4 times; a run of one repeated
+    /// byte (padding) isn't a loop.
     pub fn scan_unrolled_loop(&mut self, end: u32) -> usize {
         if !self.seen_tables.insert(end) {
             return 0;
@@ -19,7 +20,14 @@ impl<'a> Traverse<'a> {
         let unit_eq = |a: u32, b: u32, len: u32| {
             code.contains(&b) && (0..len).all(|i| self.mem.read::<u8>(a + i) == self.mem.read::<u8>(b + i))
         };
-        for unit in 2..=64u32 {
+        for unit in 2..=256u32 {
+            let Some(first) = end.checked_sub(unit).filter(|a| code.contains(a)) else {
+                break;
+            };
+            // A run of one repeated byte is padding, not a loop.
+            if (first..end).all(|a| self.mem.read::<u8>(a) == self.mem.read::<u8>(first)) {
+                continue;
+            }
             // Identical units counted back from the end.
             let mut count = 1;
             while let Some(prev) = end.checked_sub(unit * (count + 1)) {
