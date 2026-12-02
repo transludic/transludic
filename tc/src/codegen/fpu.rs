@@ -292,6 +292,19 @@ impl<'a> CodeGen<'a> {
                 }
             }
 
+            Ficom | Ficomp => {
+                self.line(format!(
+                    "ctx.cpu.fpu.cc = FPU::compared({}.partial_cmp(&({} as i{size} as f64)));",
+                    self.fpu_get_reg(0),
+                    self.get_op(instr, 0),
+                    size = op_size(instr, 0)
+                ));
+                if instr.mnemonic() == Ficomp {
+                    let pop = self.fpu_pop();
+                    self.line(pop);
+                }
+            }
+
             Ftst => {
                 self.line(format!("ctx.cpu.fpu.cc = FPU::compared({}.partial_cmp(&0.0));", self.fpu_get_reg(0)));
             }

@@ -104,11 +104,16 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
             addr..(addr + dir.Size)
         });
 
-    if image_base != preferred_base {
-        // Rebase: every absolute address in the image moves with it.
-        let dir = f
-            .get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::BASERELOC)
-            .expect("rebasing a module without relocations");
+    // Rebase: every absolute address in the image moves with it. An image without a relocation
+    // directory that isn't marked as stripped has no absolute addresses to fix.
+    let reloc_dir = f.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::BASERELOC);
+    if image_base != preferred_base && reloc_dir.is_none() {
+        assert!(
+            !f.header.Characteristics.contains(exe::pe::IMAGE_FILE::RELOCS_STRIPPED),
+            "rebasing a module without relocations"
+        );
+    }
+    if let Some(dir) = reloc_dir.filter(|_| image_base != preferred_base) {
         let relocs = dir.as_slice(mem.slice_all(image_base)).unwrap().to_vec();
         let mut writes = Vec::new();
         exe::apply_relocs(
@@ -169,9 +174,15 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
                     if code.contains(&v) {
                         // Stored in data (vtables, initializer and callback tables): an exact
                         // code address. Stored in code: an instruction operand, which may also
-                        // be the address of data in code (a jump table).
+                        // be the address of data in code (a jump table). The displacement of a
+                        // [index*scale+disp32] operand (ModRM mod 00 rm 100, SIB base 101) is a
+                        // table's address: Watcom puts jump tables just before their function,
+                        // and decoding one as code swallows the function's first instructions.
                         if code.contains(&at) {
-                            reloc_pointers.push(v);
+                            let (modrm, sib) = (mem.read::<u8>(at.wrapping_sub(2)), mem.read::<u8>(at.wrapping_sub(1)));
+                            if !(modrm & 0xc7 == 0x04 && sib & 7 == 5) {
+                                reloc_pointers.push(v);
+                            }
                         } else {
                             reloc_entries.push(v);
                         }

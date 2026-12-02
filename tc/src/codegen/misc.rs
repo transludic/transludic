@@ -138,6 +138,46 @@ impl<'a> CodeGen<'a> {
 
             Cpuid => self.line("ctx.cpuid();"),
 
+            // Test a bit (CF) and set, clear or flip it.
+            Bts | Btr | Btc => {
+                let new = match instr.mnemonic() {
+                    Bts => "v | (1 << bit)",
+                    Btr => "v & !(1 << bit)",
+                    _ => "v ^ (1 << bit)",
+                };
+                if instr.op0_kind() == iced_x86::OpKind::Memory
+                    && instr.op1_kind() == iced_x86::OpKind::Register
+                {
+                    if self.module.segment_addressed() {
+                        self.todo(format!("{instr}"));
+                        return true;
+                    }
+                    // Bit-string addressing, as for Bt.
+                    let off = get_reg(instr.op1_register());
+                    let addr = self.gen_addr(instr);
+                    self.line(format!("let off = {off} as i32;"));
+                    self.line(format!("let at = ({addr}).wrapping_add(((off >> 5) * 4) as u32);"));
+                    self.line("let (v, bit) = (ctx.memory.read::<u32>(at), (off & 31) as u32);");
+                    self.line("ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);");
+                    self.line(format!("ctx.memory.write::<u32>(at, {new});"));
+                    return true;
+                }
+                let size = op_size(instr, 0);
+                self.line(format!("let bit = ({} as u32) % {size};", self.get_op(instr, 1)));
+                self.line(format!("let v = {} as u32;", self.get_op(instr, 0)));
+                self.line("ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);");
+                self.line(self.set_op(instr, 0, format!("(({new}) as u{size})")));
+            }
+
+            // Bit scans: ZF set and the destination unchanged when the source is 0.
+            Bsf | Bsr => {
+                let size = op_size(instr, 0);
+                self.line(format!("let v = {} as u32;", self.get_op(instr, 1)));
+                self.line("ctx.cpu.flags.set(Flags::ZF, v == 0);");
+                let index = if instr.mnemonic() == Bsf { "v.trailing_zeros()" } else { "31 - v.leading_zeros()" };
+                self.line(format!("if v != 0 {{ {} }}", self.set_op(instr, 0, format!("({index} as u{size})"))));
+            }
+
             Bt => {
                 // With a memory operand and a register index the hardware can
                 // address bits outside the operand; only handle the in-range forms.
@@ -210,6 +250,7 @@ impl<'a> CodeGen<'a> {
             // its local flags.
             Stc => self.line("ctx.cpu.flags.set(Flags::CF, true);"),
             Clc => self.line("ctx.cpu.flags.set(Flags::CF, false);"),
+            Cmc => self.line("let cf = ctx.cpu.flags.contains(Flags::CF); ctx.cpu.flags.set(Flags::CF, !cf);"),
             Std => self.line("ctx.cpu.flags.set(Flags::DF, true);"),
             Cld => self.line("ctx.cpu.flags.set(Flags::DF, false);"),
             Sahf => {
@@ -225,8 +266,13 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("ctx.{}();", instr_name(instr)));
             }
 
-            // Port I/O only exists for DOS; in Windows code it's data decoded as code.
-            In | Out if !self.module.is_dos() => self.todo(instr_name(instr)),
+            // Port I/O in Windows code: Windows 95 virtualized some ports for applications
+            // (runtime::port_in); writes are ignored.
+            In if !self.module.is_dos() => {
+                self.line(format!("let input = runtime::port_in({} as u16);", self.get_op(instr, 1)));
+                self.line(self.set_op(instr, 0, format!("input as u{}", op_size(instr, 0))));
+            }
+            Out if !self.module.is_dos() => {}
             In => {
                 assert_eq!(instr.op_count(), 2);
 
