@@ -46,14 +46,97 @@ class MessageQueue {
   };
 
   listen(dom: HTMLCanvasElement) {
-    dom.onmousedown = (e) => {
-      // A click captures the pointer, so the game gets unbounded motion for mouse-look.
-      if (document.pointerLockElement !== dom) dom.requestPointerLock()?.catch?.(() => {});
-      this.enqueue(e);
+    // Pointer events cover mouse, trackpad, pen and touch (iPad). A mouse or trackpad click
+    // takes pointer lock where there is one, so the game gets unbounded motion for
+    // mouse-look. Without it (iPad Safari; ?nolock), input is relative motion anyway
+    // (RELATIVE): games that draw their own cursor from DirectInput motion misread absolute
+    // positions. A touch then first moves the game's cursor to where the finger lands.
+    dom.style.touchAction = "none";
+    dom.onpointerdown = (e) => {
+      debug(e);
+      if (e.pointerType === "mouse") {
+        if (!NO_LOCK && document.pointerLockElement !== dom) {
+          try {
+            (dom.requestPointerLock() as any)?.catch?.(() => {});
+          } catch {
+            // No pointer lock after all: RELATIVE handles motion.
+          }
+        }
+        return this.enqueue(e);
+      }
+      // A second finger: Escape (the game's menu; skips cutscenes), for touch-only devices.
+      if (!e.isPrimary) {
+        for (const type of ["keydown", "keyup"]) this.touch(() => this.enqueue(new KeyboardEvent(type, { code: "Escape" })));
+        return;
+      }
+      if (RELATIVE) {
+        // Touch as a trackpad: dragging moves the game's cursor, a tap clicks where it is.
+        this.last = canvasPos(dom, e.clientX, e.clientY);
+        this.tap = { at: performance.now(), moved: 0 };
+        return;
+      }
+      this.touch(() => this.enqueue(new PointerEvent("pointermove", e)));
+      this.touch(() => this.enqueue(e));
     };
-    dom.onmouseup = this.enqueue;
-    dom.onmousemove = this.enqueue;
+    const other = (e: PointerEvent) => {
+      debug(e);
+      const touch = e.pointerType !== "mouse";
+      if (RELATIVE && e.type === "pointermove") {
+        // Only the first finger, while down, drags the cursor (and the view).
+        if (touch && (!e.isPrimary || !(e.buttons & 1))) return;
+        const [x, y] = canvasPos(dom, e.clientX, e.clientY);
+        const last = this.last;
+        this.last = [x, y];
+        if (!last) return;
+        const [dx, dy] = [x - last[0], y - last[1]];
+        if (touch) {
+          if (this.tap) this.tap.moved += Math.hypot(dx, dy);
+          this.relative(dx / TOUCH_GAIN, dy / TOUCH_GAIN);
+        } else {
+          this.relative(dx, dy);
+        }
+        return;
+      }
+      if (RELATIVE && touch && e.type === "pointerup") {
+        if (!e.isPrimary) return;
+        // A short touch that barely moved: a click, down and up a frame or more apart.
+        const tap = this.tap;
+        this.tap = undefined;
+        if (tap && tap.moved < 12 && performance.now() - tap.at < 400) {
+          const at = { button: 0, buttons: 1, pointerType: "touch", clientX: e.clientX, clientY: e.clientY };
+          this.touch(() => this.enqueue(new PointerEvent("pointerdown", at)));
+          this.touch(() => this.enqueue(new PointerEvent("pointerup", { ...at, buttons: 0 })));
+        }
+        return;
+      }
+      if (!touch) return this.enqueue(e);
+      if (e.isPrimary) this.touch(() => this.enqueue(e));
+    };
+    dom.onpointerup = other;
+    dom.onpointermove = other;
+    dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e));
     dom.oncontextmenu = this.discard;
+  }
+
+  /** A touch that may be a tap (RELATIVE): when it began, how far it has moved. */
+  private tap: { at: number; moved: number } | undefined;
+  /** The last pointer position, canvas pixels (RELATIVE). */
+  private last: [number, number] | undefined;
+  /** Relative motion, in steps of at most 32 pixels (few enough for a DirectInput buffer). */
+  private relative(dx: number, dy: number) {
+    const n = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 32));
+    let [sx, sy] = [0, 0];
+    for (let i = 1; i <= n; i++) {
+      const [tx, ty] = [Math.round((dx * i) / n), Math.round((dy * i) / n)];
+      if (tx !== sx || ty !== sy) this.enqueue(new CustomEvent("pointerrel", { detail: [tx - sx, ty - sy] }));
+      [sx, sy] = [tx, ty];
+    }
+  }
+
+  /** Touch input, in order, each step a frame or two after the last (see listen). */
+  private touchSteps: Promise<void> = Promise.resolve();
+  private touch(step: () => void, ms = TOUCH_STEP_MS) {
+    this.touchSteps = this.touchSteps.then(() => new Promise((ok) => setTimeout(() => (step(), ok()), ms)));
   }
 
   /** Keys held, by KeyboardEvent.code, released if the page loses focus. */
@@ -81,6 +164,40 @@ class MessageQueue {
       for (const type of ["keydown", "keyup"]) this.enqueue(new KeyboardEvent(type, { code: "Escape" }));
     });
   }
+}
+
+/** A page position as a pixel of the canvas, which may be shown scaled and letterboxed
+ * (object-fit: contain). */
+function canvasPos(canvas: HTMLCanvasElement, clientX: number, clientY: number): [number, number] {
+  const r = canvas.getBoundingClientRect();
+  const scale = Math.min(r.width / canvas.width, r.height / canvas.height);
+  const left = r.left + (r.width - canvas.width * scale) / 2;
+  const top = r.top + (r.height - canvas.height * scale) / 2;
+  const clamp = (v: number, max: number) => Math.min(Math.max(Math.floor(v), 0), max - 1);
+  return [clamp((clientX - left) / scale, canvas.width), clamp((clientY - top) / scale, canvas.height)];
+}
+
+/** ?nolock: never take pointer lock (as on iPad Safari, which has none). */
+const NO_LOCK = new URLSearchParams(window.location.search).has("nolock") || !("requestPointerLock" in Element.prototype);
+/** Mouse input as relative motion even without pointer lock (?absolute turns it off). */
+const RELATIVE = NO_LOCK && !new URLSearchParams(window.location.search).has("absolute");
+
+/** How far the game moves its cursor per unit of motion (Deus Ex's menus: about 2), so a
+ * dragged cursor follows the finger; ?touchgain= to adjust. */
+/** Time between touch steps (?touchstep=ms): long enough for the game to see each. */
+const TOUCH_STEP_MS = Number(new URLSearchParams(window.location.search).get("touchstep") ?? 40);
+const TOUCH_GAIN = Number(new URLSearchParams(window.location.search).get("touchgain") ?? 2);
+
+
+/** ?debug: show the last pointer event (to diagnose input on devices without a console). */
+const debugDom = new URLSearchParams(window.location.search).has("debug") ? document.createElement("div") : undefined;
+function debug(e: PointerEvent) {
+  if (!debugDom) return;
+  if (!debugDom.isConnected) {
+    debugDom.id = "debug";
+    document.body.appendChild(debugDom);
+  }
+  debugDom.innerText = `${e.type} ${e.pointerType} button=${e.button} buttons=${e.buttons} client=${Math.round(e.clientX)},${Math.round(e.clientY)} movement=${e.movementX},${e.movementY} lock=${document.pointerLockElement ? "yes" : "no"}`;
 }
 
 /** MouseEvent.buttons (1 left, 2 right, 4 middle) as host::MouseButton (1 left, 2 middle, 4 right). */
@@ -131,7 +248,10 @@ class Host implements exe.WasmHost {
     this.consoleOutput += text;
     // Long-running programs log a lot: keep the tail.
     if (this.consoleOutput.length > 65536) this.consoleOutput = this.consoleOutput.slice(-32768);
-    this.consoleDom.innerText = this.consoleOutput;
+    // Over a full-screen game (?log), only the last lines fit.
+    this.consoleDom.innerText = this.glCanvas
+      ? this.consoleOutput.split("\n").slice(-16).join("\n")
+      : this.consoleOutput;
   }
 
   create_surface(width: number, height: number): number {
@@ -180,33 +300,47 @@ class Host implements exe.WasmHost {
   }
 
   private serializeMessage(event: Event): number[] {
+    const msg = this.serializeEvent(event);
+    if (debugDom) console.log(`input ${event.type} ${(event as PointerEvent).pointerType ?? ""} -> ${msg}`);
+    return msg;
+  }
+
+  private serializeEvent(event: Event): number[] {
     // see wasm.rs:parse_message
     const typeToCode: Record<string, number> = {
-      mousedown: 2,
-      mouseup: 3,
-      mousemove: 4,
+      pointerdown: 2,
+      pointerup: 3,
+      pointermove: 4,
+      pointerrel: 7,
       keydown: 5,
       keyup: 6,
     };
     const code = typeToCode[event.type];
     if (code === undefined) throw new Error();
     switch (event.type) {
-      case "mousedown":
-      case "mouseup":
-      case "mousemove": {
-        const e = event as MouseEvent;
-        const canvas = e.target as HTMLCanvasElement;
+      case "pointerrel": {
+        const [dx, dy] = (event as CustomEvent).detail;
+        return [7, dx, dy, 0];
+      }
+      case "pointerdown":
+      case "pointerup":
+      case "pointermove": {
+        const e = event as PointerEvent;
+        const canvas = this.window_!;
+        // Touch presses the left button (button 0; buttons is 1 while touching).
+        const button = Math.max(e.button, 0);
+        const atCursor = [code, -1, -1, (1 << button) | (hostButtons(e.buttons) << 16)];
         if (document.pointerLockElement === canvas) {
           // No position under pointer lock: motion (7), or a button where the guest's
           // cursor is (-1, see host::AT_CURSOR).
-          if (e.type === "mousemove") return [7, e.movementX, e.movementY, 0];
-          return [code, -1, -1, (1 << e.button) | (hostButtons(e.buttons) << 16)];
+          if (e.type === "pointermove") return [7, e.movementX, e.movementY, 0];
+          return atCursor;
         }
-        // The canvas may be shown scaled.
-        const x = Math.floor((e.offsetX * canvas.width) / canvas.clientWidth);
-        const y = Math.floor((e.offsetY * canvas.height) / canvas.clientHeight);
-        const button = e.type === "mousemove" ? 0 : 1 << e.button;
-        return [code, x, y, button | (hostButtons(e.buttons) << 16)];
+        // Motion arrives as pointerrel (listen); buttons where the guest's cursor is.
+        if (RELATIVE) return e.type === "pointermove" ? [7, 0, 0, 0] : atCursor;
+        const [x, y] = canvasPos(canvas, e.clientX, e.clientY);
+        const down = e.type === "pointermove" ? 0 : 1 << button;
+        return [code, x, y, down | (hostButtons(e.buttons) << 16)];
       }
       case "keydown":
       case "keyup": {
@@ -276,7 +410,7 @@ class Host implements exe.WasmHost {
     if (!this.glCanvas) {
       // Replace the window's canvas, which may already hold a 2D context.
       const c = document.createElement("canvas");
-      c.className = "window";
+      c.className = "window game";
       c.width = bitmap.width;
       c.height = bitmap.height;
       this.window_?.replaceWith(c);
@@ -329,6 +463,8 @@ async function main() {
   worker.onmessage = (e) => host.onMessage(e);
 
   const params = new URLSearchParams(window.location.search);
+  // ?log: the program's log over a full-screen game (index.html).
+  if (params.has("log")) document.body.classList.add("log");
   const name = params.get("exe") ?? "mine";
   const program = PROGRAMS.get(name);
   if (!program) {
