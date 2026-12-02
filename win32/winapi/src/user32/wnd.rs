@@ -51,6 +51,8 @@ pub struct Windows {
     pub next_hwnd: u32,
     pub focus: u32,
     pub messages: Vec<String>,
+    /// Window properties (SetProp): (hwnd, lowercase name or "#atom") -> value.
+    pub props: BTreeMap<(u32, String), u32>,
 }
 
 const WS_CHILD: u32 = 0x4000_0000;
@@ -332,6 +334,8 @@ pub fn create_window_ex(
     log::info!("CreateWindowEx({key:?}, {title:?}, {w}x{h}, style {style:#x}) = {hwnd:#x}");
     if top_level && state().window.borrow().is_none() {
         state().create_host_window(HWND::from_raw(hwnd), &title, x, y, w as u32, h as u32);
+    } else if top_level && style & WS_VISIBLE != 0 {
+        take_host_window(ctx, hwnd);
     }
 
     // CREATESTRUCT on the guest stack, for WM_NCCREATE and WM_CREATE.
@@ -380,7 +384,9 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     }
     send_message(ctx, hwnd, WM_DESTROY, 0, 0);
     send_message(ctx, hwnd, WM_NCDESTROY, 0, 0);
-    state().windows.borrow_mut().windows.remove(&hwnd);
+    let mut ws = state().windows.borrow_mut();
+    ws.windows.remove(&hwnd);
+    ws.props.retain(|(h, _), _| *h != hwnd);
     true
 }
 
@@ -500,6 +506,40 @@ pub fn IsWindowVisible(_ctx: &mut Context, hWnd: HWND) -> bool {
 /// ShowWindow's bookkeeping (window.rs posts the activation messages).
 pub fn set_visible(hwnd: HWND, cmd: u32) -> bool {
     with_window(hwnd, |w| std::mem::replace(&mut w.visible, cmd != 0)).unwrap_or(false)
+}
+
+/// The host window shows the program's first top-level window. When another top-level window
+/// becomes visible while that one is hidden or gone (Unreal's launcher first creates its log
+/// window, hidden, then the game's viewport), the host window moves over to it: it takes the
+/// new window's handle (painting and input go there) and size.
+pub fn take_host_window(ctx: &mut Context, hwnd: u32) {
+    let (top_level, rect) = match state().windows.borrow().windows.get(&hwnd) {
+        Some(w) => (w.style & WS_CHILD == 0, w.rect),
+        None => return,
+    };
+    let host = state().window.borrow().clone();
+    let Some(host) = host else { return };
+    let old = host.borrow().hwnd.to_raw();
+    let old_shown = state()
+        .windows
+        .borrow()
+        .windows
+        .get(&old)
+        .is_some_and(|w| w.visible);
+    if !top_level || old == hwnd || old_shown {
+        return;
+    }
+    log::info!("host window: {old:#x} -> {hwnd:#x}");
+    let mut host = host.borrow_mut();
+    host.hwnd = HWND::from_raw(hwnd);
+    host.dirty = true;
+    let (w, h) = (
+        (rect.right - rect.left).max(1) as u32,
+        (rect.bottom - rect.top).max(1) as u32,
+    );
+    if (w, h) != (host.width, host.height) {
+        host.resize(ctx, w, h);
+    }
 }
 
 #[win32_derive::dllexport]
@@ -639,4 +679,186 @@ pub fn SystemParametersInfoA(
     fWinIni: u32,
 ) -> bool {
     SystemParametersInfoW(ctx, uiAction, uiParam, pvParam, fWinIni)
+}
+
+/// A property name argument: an atom (below 0x10000) or a string; names are case-insensitive.
+fn prop_key(ctx: &Context, hwnd: HWND, name: u32, wide: bool) -> (u32, String) {
+    let name = match class_key(ctx, name, wide) {
+        Ok(atom) => format!("#{atom}"),
+        Err(name) => name,
+    };
+    (hwnd.to_raw(), name)
+}
+
+fn set_prop(ctx: &Context, hwnd: HWND, name: u32, data: u32, wide: bool) -> bool {
+    let key = prop_key(ctx, hwnd, name, wide);
+    state().windows.borrow_mut().props.insert(key, data);
+    true
+}
+
+fn get_prop(ctx: &Context, hwnd: HWND, name: u32, wide: bool) -> u32 {
+    let key = prop_key(ctx, hwnd, name, wide);
+    state()
+        .windows
+        .borrow()
+        .props
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn remove_prop(ctx: &Context, hwnd: HWND, name: u32, wide: bool) -> u32 {
+    let key = prop_key(ctx, hwnd, name, wide);
+    state().windows.borrow_mut().props.remove(&key).unwrap_or(0)
+}
+
+#[win32_derive::dllexport]
+pub fn SetPropA(ctx: &mut Context, hWnd: HWND, lpString: u32, hData: u32) -> bool {
+    set_prop(ctx, hWnd, lpString, hData, false)
+}
+
+#[win32_derive::dllexport]
+pub fn SetPropW(ctx: &mut Context, hWnd: HWND, lpString: u32, hData: u32) -> bool {
+    set_prop(ctx, hWnd, lpString, hData, true)
+}
+
+#[win32_derive::dllexport]
+pub fn GetPropA(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
+    get_prop(ctx, hWnd, lpString, false)
+}
+
+#[win32_derive::dllexport]
+pub fn GetPropW(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
+    get_prop(ctx, hWnd, lpString, true)
+}
+
+#[win32_derive::dllexport]
+pub fn RemovePropA(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
+    remove_prop(ctx, hWnd, lpString, false)
+}
+
+#[win32_derive::dllexport]
+pub fn RemovePropW(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
+    remove_prop(ctx, hWnd, lpString, true)
+}
+
+/// The parent of a child window, or the owner of a top-level one.
+#[win32_derive::dllexport]
+pub fn GetParent(_ctx: &mut Context, hWnd: HWND) -> HWND {
+    HWND::from_raw(with_window(hWnd, |w| w.parent).unwrap_or(0))
+}
+
+#[win32_derive::dllexport]
+pub fn IsWindowEnabled(_ctx: &mut Context, hWnd: HWND) -> bool {
+    const WS_DISABLED: u32 = 0x0800_0000;
+    with_window(hWnd, |w| w.style & WS_DISABLED == 0).unwrap_or(false)
+}
+
+/// Windows are never minimized here.
+#[win32_derive::dllexport]
+pub fn IsIconic(_ctx: &mut Context, _hWnd: HWND) -> bool {
+    false
+}
+
+/// The program's windows are the only ones, all on one thread (id 1) of one process (id 1).
+#[win32_derive::dllexport]
+pub fn GetWindowThreadProcessId(ctx: &mut Context, hWnd: HWND, lpdwProcessId: u32) -> u32 {
+    if !state()
+        .windows
+        .borrow()
+        .windows
+        .contains_key(&hWnd.to_raw())
+    {
+        return 0;
+    }
+    if lpdwProcessId != 0 {
+        ctx.memory.write::<u32>(lpdwProcessId, 1);
+    }
+    1
+}
+
+/// SendMessage that can't time out: the target is always this thread's own window.
+#[win32_derive::dllexport]
+pub fn SendMessageTimeoutW(
+    ctx: &mut Context,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: u32,
+    lParam: u32,
+    _fuFlags: u32,
+    _uTimeout: u32,
+    lpdwResult: u32,
+) -> u32 {
+    if !state()
+        .windows
+        .borrow()
+        .windows
+        .contains_key(&hWnd.to_raw())
+    {
+        return 0;
+    }
+    let r = send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam);
+    if lpdwResult != 0 {
+        ctx.memory.write::<u32>(lpdwResult, r);
+    }
+    1
+}
+
+/// No other program's windows exist (see FindWindowA).
+#[win32_derive::dllexport]
+pub fn FindWindowExA(
+    _ctx: &mut Context,
+    _hWndParent: HWND,
+    _hWndChildAfter: HWND,
+    _lpszClass: u32,
+    _lpszWindow: u32,
+) -> HWND {
+    HWND::null()
+}
+
+#[win32_derive::dllexport]
+pub fn FindWindowExW(
+    _ctx: &mut Context,
+    _hWndParent: HWND,
+    _hWndChildAfter: HWND,
+    _lpszClass: u32,
+    _lpszWindow: u32,
+) -> HWND {
+    HWND::null()
+}
+
+/// A modeless dialog (CreateDialogParam) without its template's controls: a hidden "#32770"
+/// window whose messages go straight to the dialog procedure, which gets WM_INITDIALOG.
+/// Enough for splash screens; dialogs never become the host window.
+pub fn create_dialog(ctx: &mut Context, parent: u32, dlgproc: u32, param: u32) -> HWND {
+    const WM_INITDIALOG: u32 = 0x0110;
+    const WS_POPUP: u32 = 0x8000_0000;
+    let Some(atom) = find_class(ctx, &Err("#32770".into())) else {
+        return HWND::null();
+    };
+    let hwnd = {
+        let mut ws = state().windows.borrow_mut();
+        ws.next_hwnd = ws.next_hwnd.max(0x1_0010) + 4;
+        let hwnd = ws.next_hwnd;
+        ws.windows.insert(
+            hwnd,
+            WndInfo {
+                class: atom,
+                wndproc: dlgproc,
+                style: WS_POPUP,
+                ex_style: 0,
+                parent,
+                id: 0,
+                hinstance: 0,
+                userdata: 0,
+                extra: vec![0; 30], // DLGWINDOWEXTRA
+                rect: RECT::default(),
+                visible: false,
+            },
+        );
+        hwnd
+    };
+    log::info!("CreateDialogParam: dialog {hwnd:#x} (no controls)");
+    call_wndproc(ctx, dlgproc, hwnd, WM_INITDIALOG, 0, param);
+    HWND::from_raw(hwnd)
 }

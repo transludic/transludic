@@ -34,9 +34,16 @@ enum Press {
 
 struct Script {
     steps: VecDeque<Step>,
+    /// Script time (ms): host time, except that a gap between two polls counts as at most
+    /// MAX_GAP_MS. A process that was stopped meanwhile (a frozen cgroup, a debugger) didn't run
+    /// the game either, so the steps keep their timing relative to the game.
+    clock: u32,
+    last_poll: u32,
     next_at: u32,
     mouse: (u32, u32),
 }
+
+const MAX_GAP_MS: u32 = 1000;
 
 static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
 
@@ -130,14 +137,19 @@ pub fn due_events() -> Vec<Message> {
     if guard.as_ref().is_some_and(|s| s.steps.is_empty()) {
         return Vec::new();
     }
-    let now = host::host().time();
+    let host_now = host::host().time();
     let script = guard.get_or_insert_with(|| Script {
         steps: host::env_var("THESEUS_INPUT")
             .map(|s| parse(&s))
             .unwrap_or_default(),
-        next_at: now,
+        clock: host_now,
+        last_poll: host_now,
+        next_at: host_now,
         mouse: (0, 0),
     });
+    script.clock += host_now.wrapping_sub(script.last_poll).min(MAX_GAP_MS);
+    script.last_poll = host_now;
+    let now = script.clock;
     let mut out = Vec::new();
     while now >= script.next_at {
         let Some(step) = script.steps.pop_front() else {

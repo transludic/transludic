@@ -79,6 +79,16 @@ pub fn CreateMutexA(
 }
 
 #[win32_derive::dllexport]
+pub fn CreateMutexW(
+    ctx: &mut Context,
+    lpMutexAttributes: Ptr<()>,
+    bInitialOwner: bool,
+    _lpName: Ptr<u16>,
+) -> HANDLE {
+    CreateMutexA(ctx, lpMutexAttributes, bInitialOwner, Ptr::new(0))
+}
+
+#[win32_derive::dllexport]
 pub fn ReleaseMutex(_ctx: &mut Context, _hMutex: HANDLE) -> bool {
     true
 }

@@ -276,6 +276,9 @@ pub fn ShowWindow(
     _nCmdShow: u32, /* SHOW_WINDOW_CMD */
 ) -> bool {
     let was_visible = super::set_visible(hWnd, _nCmdShow);
+    if _nCmdShow != 0 {
+        super::take_host_window(_ctx, hWnd.to_raw());
+    }
     let is_host = state()
         .window
         .borrow()
