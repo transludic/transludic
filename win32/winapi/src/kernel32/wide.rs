@@ -307,17 +307,11 @@ pub fn SetErrorMode(_ctx: &mut Context, _uMode: u32) -> u32 {
     0
 }
 
-/// SYSTEMTIME for now; local time is UTC.
-fn system_time() -> [u16; 8] {
-    #[cfg(not(target_family = "wasm"))]
-    let (secs, ms) = {
-        let d = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        (d.as_secs() as i64, d.subsec_millis() as u16)
-    };
-    #[cfg(target_family = "wasm")]
-    let (secs, ms) = (978_307_200i64, 0u16); // 2001-01-01; TODO: the page's clock
+/// SYSTEMTIME for now, UTC or local (host::wall_clock).
+fn system_time(local: bool) -> [u16; 8] {
+    let (ms, offset_min) = host::wall_clock();
+    let ms = ms as i64 + if local { offset_min as i64 * 60_000 } else { 0 };
+    let (secs, ms) = (ms.div_euclid(1000), ms.rem_euclid(1000) as u16);
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
@@ -343,18 +337,18 @@ fn system_time() -> [u16; 8] {
     ]
 }
 
-fn write_system_time(ctx: &mut Context, p: Ptr<u16>) {
-    for (i, v) in system_time().iter().enumerate() {
+fn write_system_time(ctx: &mut Context, p: Ptr<u16>, local: bool) {
+    for (i, v) in system_time(local).iter().enumerate() {
         ctx.memory.write::<u16>(p.addr + 2 * i as u32, *v);
     }
 }
 
 #[win32_derive::dllexport]
 pub fn GetLocalTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
-    write_system_time(ctx, lpSystemTime);
+    write_system_time(ctx, lpSystemTime, true);
 }
 
 #[win32_derive::dllexport]
 pub fn GetSystemTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
-    write_system_time(ctx, lpSystemTime);
+    write_system_time(ctx, lpSystemTime, false);
 }
