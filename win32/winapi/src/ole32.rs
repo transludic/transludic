@@ -8,16 +8,40 @@ pub fn CoInitialize(_ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
 #[win32_derive::dllexport]
 pub fn CoUninitialize(_ctx: &mut Context) {}
 
+/// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
+/// starts the same). Others, such as the A3D and EAX drivers that audio libraries probe for,
+/// are reported as not registered.
 #[win32_derive::dllexport]
 pub fn CoCreateInstance(
-    _ctx: &mut Context,
-    _rclsid: u32,
+    ctx: &mut Context,
+    rclsid: u32,
     _pUnkOuter: u32,
     _dwClsContext: u32,
     _riid: u32,
-    _ppv: u32,
+    ppv: u32,
 ) -> u32 /* HRESULT */ {
-    todo!("CoCreateInstance")
+    const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
+    const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
+    const REGDB_E_CLASSNOTREG: u32 = 0x8004_0154;
+    let clsid = read_guid(ctx, rclsid);
+    let obj = match clsid {
+        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 => crate::dsound::create(ctx),
+        _ => {
+            log::info!("CoCreateInstance: class {clsid:032x} not available");
+            0
+        }
+    };
+    ctx.memory.write::<u32>(ppv, obj);
+    if obj == 0 { REGDB_E_CLASSNOTREG } else { 0 /* S_OK */ }
+}
+
+/// A GUID as the number its usual text form spells (Data1-Data2-Data3-Data4).
+fn read_guid(ctx: &Context, addr: u32) -> u128 {
+    let data1 = ctx.memory.read::<u32>(addr) as u128;
+    let data2 = ctx.memory.read::<u16>(addr + 4) as u128;
+    let data3 = ctx.memory.read::<u16>(addr + 6) as u128;
+    let data4 = u64::from_be_bytes(ctx.memory[addr + 8..][..8].try_into().unwrap()) as u128;
+    data1 << 96 | data2 << 80 | data3 << 64 | data4
 }
 
 #[win32_derive::dllexport]

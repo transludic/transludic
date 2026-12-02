@@ -192,8 +192,14 @@ pub fn VirtualFree(
 }
 
 #[win32_derive::dllexport]
-pub fn OutputDebugStringA(_ctx: &mut Context, _lpOutputString: Ptr<u8>) {
-    todo!()
+pub fn OutputDebugStringA(ctx: &mut Context, lpOutputString: Ptr<u8>) {
+    log::debug!("OutputDebugString: {}", ctx.memory.read_str(lpOutputString.addr).trim_end());
+}
+
+#[win32_derive::dllexport]
+pub fn OutputDebugStringW(ctx: &mut Context, lpOutputString: Ptr<u16>) {
+    let text = ctx.memory.read_wstr(lpOutputString.addr).to_string_lossy();
+    log::debug!("OutputDebugString: {}", text.trim_end());
 }
 
 #[win32_derive::dllexport]

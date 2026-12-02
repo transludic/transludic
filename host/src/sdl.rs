@@ -428,30 +428,28 @@ impl Host {
     }
 }
 
-/// An audio output stream. Null when the host has no usable audio device, in
-/// which case writes are discarded — a machine without sound shouldn't stop a
-/// program from running.
-pub struct AudioStream(*mut sdl::audio::SDL_AudioStream);
+/// An audio output stream. Null when the host has no usable audio device, in which case
+/// writes are discarded at the rate they would play (see `host::Drain`): a machine without
+/// sound shouldn't stop a program from running.
+pub struct AudioStream(*mut sdl::audio::SDL_AudioStream, std::sync::Mutex<host::Drain>);
 unsafe impl Send for AudioStream {}
 
 impl AudioStream {
-    /// False when the host has no audio device. Callers should skip producing
-    /// audio entirely rather than mixing into nothing.
+    /// False when the host has no audio device.
     pub fn is_open(&self) -> bool {
         !self.0.is_null()
     }
 
     pub fn queued_bytes(&self) -> u32 {
         if self.0.is_null() {
-            // Nothing is queued, because writes are discarded. Saying anything
-            // else strands callers that wait for the queue to drain.
-            return 0;
+            return self.1.lock().unwrap().queued(host::host().time());
         }
         unsafe { sdl::audio::SDL_GetAudioStreamQueued(self.0) as u32 }
     }
 
     pub fn put_data(&self, data: &[u8]) {
         if self.0.is_null() {
+            self.1.lock().unwrap().put(host::host().time(), data.len());
             return;
         }
         unsafe {
@@ -500,7 +498,7 @@ impl Host {
                 let err = std::ffi::CStr::from_ptr(sdl::error::SDL_GetError());
                 log::warn!("no audio output: {}", err.to_string_lossy());
             }
-            AudioStream(stream)
+            AudioStream(stream, std::sync::Mutex::new(host::Drain::new(spec)))
         }
     }
 

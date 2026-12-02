@@ -1,4 +1,7 @@
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU32, Ordering},
+};
 
 use web_sys::wasm_bindgen::prelude::*;
 
@@ -64,23 +67,76 @@ impl Window {
     }
 }
 
-pub struct AudioStream {}
+/// Audio for the page: a ring of 16-bit samples in wasm memory, which the page's AudioWorklet
+/// reads straight from the shared memory (web/audio.ts). The worker never yields to the page,
+/// so neither side waits: the program writes ahead, the worklet takes what it plays, and each
+/// moves its own counter.
+#[repr(C)]
+struct Ring {
+    /// Bytes written by the program and read by the worklet, from the start, wrapping at 2^32
+    /// (a multiple of the ring's size).
+    write: AtomicU32,
+    read: AtomicU32,
+    /// Set by the page while its AudioContext runs. Until the user first touches the page
+    /// (browsers start audio only then), or while the browser suspends it, nothing plays and
+    /// the stream drains on its own instead (see host::Drain).
+    running: AtomicU32,
+    data: std::cell::UnsafeCell<[u8; RING_BYTES]>,
+}
+unsafe impl Sync for Ring {}
+
+/// About 1.5 s of 44.1 kHz stereo.
+const RING_BYTES: usize = 1 << 18;
+
+pub struct AudioStream {
+    ring: &'static Ring,
+    /// The drain while nothing plays, and whether the page was playing at the last look.
+    idle: Mutex<(host::Drain, bool)>,
+    spec: host::AudioSpec,
+}
+
 impl AudioStream {
-    /// No audio in the wasm host yet; see the web front end.
     pub fn is_open(&self) -> bool {
-        false
+        true
     }
 
     pub fn queued_bytes(&self) -> u32 {
-        todo!()
-    }
-    pub fn put_data(&self, _data: &[u8]) {
-        todo!()
+        let ring = self.ring;
+        let mut idle = self.idle.lock().unwrap();
+        if ring.running.load(Ordering::Acquire) != 0 {
+            idle.1 = true;
+            return ring.write.load(Ordering::Relaxed).wrapping_sub(ring.read.load(Ordering::Acquire));
+        }
+        if idle.1 {
+            // Stopped: what was waiting in the ring won't play.
+            idle.1 = false;
+            idle.0 = host::Drain::new(self.spec);
+        }
+        idle.0.queued(host::host().time())
     }
 
-    pub fn resume(&self) {
-        todo!()
+    pub fn put_data(&self, data: &[u8]) {
+        let ring = self.ring;
+        if ring.running.load(Ordering::Acquire) == 0 {
+            self.idle.lock().unwrap().0.put(host::host().time(), data.len());
+            return;
+        }
+        let write = ring.write.load(Ordering::Relaxed);
+        let free = RING_BYTES - write.wrapping_sub(ring.read.load(Ordering::Acquire)) as usize;
+        let len = data.len().min(free);
+        let at = write as usize % RING_BYTES;
+        let first = len.min(RING_BYTES - at);
+        // Only the bytes past `write` change, which the worklet doesn't read until the store
+        // below publishes them.
+        unsafe {
+            let base = ring.data.get() as *mut u8;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(at), first);
+            std::ptr::copy_nonoverlapping(data.as_ptr().add(first), base, len - first);
+        }
+        ring.write.store(write.wrapping_add(len as u32), Ordering::Release);
     }
+
+    pub fn resume(&self) {}
 }
 
 pub struct Host {
@@ -108,8 +164,11 @@ impl Host {
         Window::new(title, width, height)
     }
 
-    pub fn create_audio_stream(&self, _spec: host::AudioSpec) -> AudioStream {
-        todo!()
+    pub fn create_audio_stream(&self, spec: host::AudioSpec) -> AudioStream {
+        // Zeroed in place: the ring is too big for a worker's stack.
+        let ring: &'static Ring = Box::leak(unsafe { Box::<Ring>::new_zeroed().assume_init() });
+        self.chan.lock().unwrap().audio_open(ring, spec);
+        AudioStream { ring, idle: Mutex::new((host::Drain::new(spec), false)), spec }
     }
 
     /// Monotonic time in nanoseconds (for rdtsc); performance.now() has microsecond-ish
@@ -233,6 +292,8 @@ export interface WasmHost {
 
     set_pixels(surface_id: number, ptr: number, len: number): void;
 
+    audio_open(counters: number, data: number, size: number, rate: number, channels: number): void;
+
     read_file(path: string, ptr: number, len: number): number | Promise<number>;
     write_file(path: string, ptr: number, len: number): number | Promise<number>;
 
@@ -264,6 +325,22 @@ impl WebHostSendChannel {
         args.push(&JsValue::from(width));
         args.push(&JsValue::from(height));
         self.send_sync("create_surface", args)
+    }
+
+    /// Have the page play `ring` (see AudioStream): the addresses of its counters (write,
+    /// read, running) and samples, its size, and the samples' rate and channels.
+    fn audio_open(&mut self, ring: &Ring, spec: host::AudioSpec) {
+        let args = js_sys::Array::new();
+        for v in [
+            ring as *const Ring as u32,
+            ring.data.get() as u32,
+            RING_BYTES as u32,
+            spec.sample_rate,
+            spec.channels,
+        ] {
+            args.push(&JsValue::from(v));
+        }
+        self.send_async("audio_open", args);
     }
 
     pub fn create_window(&mut self, title: &str, width: u32, height: u32) -> i32 {

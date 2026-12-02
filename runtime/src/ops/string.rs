@@ -90,6 +90,7 @@ impl Context {
             && (d <= s || d as u64 >= s as u64 + n)
         {
             let n = n as usize;
+            self.note_copy(d as u32, n as u32, s as u32);
             self.memory.bytes.copy_within(s..s + n, d);
             self.cpu.regs.esi = (s + n) as u32;
             self.cpu.regs.edi = (d + n) as u32;
