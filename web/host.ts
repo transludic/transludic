@@ -632,4 +632,8 @@ async function main() {
   const message: worker.StartMessage = { env, name, memory, files: host.files?.list() };
   worker.postMessage(message);
 }
-main().catch((e) => console.error(e));
+main().catch((e) => {
+  // On an iPad there's no console to read: say so on the page.
+  console.error(e);
+  document.body.innerText = `Couldn't start: ${e}`;
+});
