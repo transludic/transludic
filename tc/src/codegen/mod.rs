@@ -13,6 +13,7 @@ mod mmx;
 mod regflow;
 mod regmask;
 mod string;
+mod structure;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
 
@@ -357,6 +358,10 @@ pub struct CodeGen<'a> {
     /// Function mode: per function, the registers it (or its callees) may change (regmask.rs);
     /// empty when register masks are off.
     reg_writes: HashMap<u32, u8>,
+    /// Function mode: how the last function generated was laid out (structured, or why it
+    /// kept the dispatcher; see func::gen_structured), and counts for the log.
+    struct_last: &'static str,
+    struct_stats: BTreeMap<&'static str, usize>,
     /// Output buffer.
     buf: String,
 }
@@ -390,6 +395,8 @@ impl<'a> CodeGen<'a> {
             frame_bypass: Default::default(),
             frame_stats: Default::default(),
             reg_writes: Default::default(),
+            struct_last: "",
+            struct_stats: Default::default(),
             buf: Default::default(),
         }
     }
@@ -650,8 +657,10 @@ regs.esp = {stack_pointer:#x};
         }));
         for f in &part.funcs {
             static_fpu += self.gen_function(f, &part, blocks, &ret_depths) as usize;
+            *self.struct_stats.entry(self.struct_last).or_default() += 1;
             boundaries.push(self.buf.len());
         }
+        log::info!("control flow: {:?}", self.struct_stats);
         log::info!(
             "functions: x87 stack mapped statically in {static_fpu}; {} return a float; dynamic: {:?}",
             ret_depths.values().filter(|&&d| d == 1).count(),
