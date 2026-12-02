@@ -6,6 +6,7 @@ import { KEYS } from "./keys.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, touchLayoutFor } from "./touchui.js";
 import { ProgramFiles } from "./opfs.js";
+import { WebGL } from "./webgl.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -279,6 +280,12 @@ const TOUCH_SLOP = 10;
 /** Wheel pixels (trackpad scrolling) to a notch. */
 const WHEEL_PX = 40;
 
+/** ?fps=N: run the program at most N frames a second (see Host.gl_run), to save battery. */
+const FPS = Number(new URLSearchParams(window.location.search).get("fps") ?? 0);
+/** ?env.THESEUS_GL_STATS: log the time the page spends running GL commands, as the worker logs
+ * its side (opengl32's remote.rs). */
+const GL_STATS = new URLSearchParams(window.location.search).has("env.THESEUS_GL_STATS");
+
 
 /** ?debug: show the last pointer event (to diagnose input on devices without a console). */
 const debugDom = new URLSearchParams(window.location.search).has("debug") ? document.createElement("div") : undefined;
@@ -374,6 +381,8 @@ class Host implements exe.WasmHost {
   }
 
   resize_window(_id: number, width: number, height: number): void {
+    // The game's GL canvas changes size with its frames (webgl.ts).
+    if (this.window_ === this.glCanvas) return;
     this.window_!.width = width;
     this.window_!.height = height;
   }
@@ -527,27 +536,64 @@ class Host implements exe.WasmHost {
     return 1;
   }
 
-  /** An OpenGL frame from the worker (host/src/wasm.rs Frame): RGBA rows in wasm memory,
-   * top row first, painted on the game's canvas; then `busy` is cleared for the next one. */
+  /** The program's WebGL (webgl.ts), on the game's canvas, made when its first commands come. */
+  webgl: WebGL | undefined;
   glCanvas: HTMLCanvasElement | undefined;
-  present_frame(ptr: number, len: number, width: number, height: number, busy: number): void {
-    if (!this.glCanvas) {
-      // Replace the window's canvas, which may already hold a 2D context.
-      const c = document.createElement("canvas");
-      c.className = "window game";
-      this.window_?.replaceWith(c);
-      this.window_ = c;
-      this.messageQueue.listen(c);
-      this.glCanvas = c;
+  /** ?fps: when the last frame's buffer went (or goes) back to the worker. */
+  private glDue = 0;
+  /** GL_STATS: frames, and ms spent running their commands. */
+  private glStats = { frames: 0, ms: 0 };
+
+  /** GL commands from the worker (host/src/wasm.rs run_gl): `len` words at `ptr`, run on the
+   * game's canvas. Then the word at `busy` is cleared (and notified): the worker records the next
+   * frame meanwhile and waits for this buffer only to start the one after. `frame`: the commands
+   * end a frame; with ?fps=N, frames' buffers go back at most N times a second, which paces the
+   * program (and the page shows each frame as soon as it comes). */
+  gl_run(ptr: number, len: number, busy: number, frame: number): void {
+    const flag = new Int32Array(this.wasmMemory.buffer, busy, 1);
+    const start = performance.now();
+    try {
+      Atomics.load(flag, 0); // (The worker stored it after the commands.)
+      if (!this.glCanvas) {
+        const c = document.createElement("canvas");
+        c.className = "window game";
+        // Replace the window's canvas, which may already hold a 2D context.
+        if (this.window_) this.window_.replaceWith(c);
+        else document.body.appendChild(c);
+        this.window_ = c;
+        this.messageQueue.listen(c);
+        this.glCanvas = c;
+        this.webgl = new WebGL(this.wasmMemory, c, (text) => {
+          console.error(text);
+          this.console_write(text + "\n");
+        });
+      }
+      this.webgl?.run(ptr, len);
+    } catch (e) {
+      console.error(e);
+      this.console_write(`${e}\n`);
+    } finally {
+      const done = () => {
+        Atomics.store(flag, 0, 0);
+        Atomics.notify(flag, 0);
+      };
+      const now = performance.now();
+      if (frame && FPS > 0) {
+        // Against a schedule, so the rate doesn't drift; after a pause (a level loading), anew.
+        this.glDue = Math.max(this.glDue + 1000 / FPS, now);
+        if (this.glDue > now) setTimeout(done, this.glDue - now);
+        else done();
+      } else {
+        done();
+      }
+      if (GL_STATS) {
+        this.glStats.ms += now - start;
+        if (frame && ++this.glStats.frames === 100) {
+          this.console_write(`WebGL: page: ${(this.glStats.ms / 100).toFixed(2)} ms per frame running commands\n`);
+          this.glStats = { frames: 0, ms: 0 };
+        }
+      }
     }
-    // The program changed resolution: the canvas (and input mapping) follow.
-    if (this.glCanvas.width !== width || this.glCanvas.height !== height) {
-      this.glCanvas.width = width;
-      this.glCanvas.height = height;
-    }
-    const pixels = new Uint8ClampedArray(this.wasmMemory.buffer, ptr, len).slice();
-    this.glCanvas.getContext("2d", { alpha: false })!.putImageData(new ImageData(pixels, width, height), 0, 0);
-    Atomics.store(new Int32Array(this.wasmMemory.buffer, busy, 1), 0, 0);
   }
 }
 

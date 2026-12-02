@@ -1,0 +1,484 @@
+//! WebGL on the page, in the browser. The program runs in a worker that never returns to its
+//! event loop, so WebGL drawn there never reaches the page except by reading every frame back
+//! (glReadPixels: ~3 ms a frame in Chrome), and nothing it hands over may need that event loop to
+//! be freed (transferToImageBitmap leaked a GPU frame per frame, ~200 MB/s in Chrome). Instead,
+//! the GL calls render.rs makes are recorded here, into a buffer in (shared) wasm memory, and
+//! the page's main thread runs them on the game's canvas (web/webgl.ts). The methods mirror
+//! glow's HasContext, so render.rs is the same code natively and here.
+//!
+//! Objects are named here (handles), so recording never waits for the page. Queries answer
+//! without asking (shaders compile); the page logs failures instead. Data the caller passes
+//! (vertices, texels, shader sources) is copied into the buffer: the caller may reuse its memory
+//! as soon as the call returns.
+//!
+//! Each frame's buffer goes to the page at SwapBuffers, and the next frame is recorded in a
+//! second buffer meanwhile: the program runs at most one frame ahead of the page, which paces it
+//! (the page's ?fps=N, and a slow page). glReadPixels, which needs an answer, sends what is
+//! recorded so far and waits for the page to run it.
+
+use std::cell::{Cell, RefCell};
+use std::num::NonZeroU32;
+use std::sync::atomic::AtomicU32;
+
+/// A GL object (program, shader, buffer, texture...), named here; the page keeps the WebGL
+/// object for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handle(NonZeroU32);
+pub type Program = Handle;
+pub type Shader = Handle;
+pub type Buffer = Handle;
+pub type VertexArray = Handle;
+pub type Texture = Handle;
+pub type Framebuffer = Handle;
+pub type Renderbuffer = Handle;
+pub type UniformLocation = Handle;
+
+/// Commands: the opcode, then its arguments as 32-bit words (floats as their bits, objects as
+/// handles or 0). Bytes go as their length and then the bytes, padded to a word. The numbers
+/// are the page's too (web/webgl.ts).
+#[repr(u32)]
+enum Op {
+    CreateProgram = 1,
+    CreateShader = 2,
+    ShaderSource = 3,
+    CompileShader = 4,
+    AttachShader = 5,
+    BindAttribLocation = 6,
+    LinkProgram = 7,
+    UseProgram = 8,
+    GetUniformLocation = 9,
+    CreateVertexArray = 10,
+    BindVertexArray = 11,
+    CreateBuffer = 12,
+    BindBuffer = 13,
+    BufferData = 14,
+    EnableVertexAttribArray = 15,
+    VertexAttribPointer = 16,
+    CreateFramebuffer = 17,
+    BindFramebuffer = 18,
+    CreateRenderbuffer = 19,
+    BindRenderbuffer = 20,
+    RenderbufferStorage = 21,
+    FramebufferRenderbuffer = 22,
+    CreateTexture = 23,
+    DeleteTexture = 24,
+    BindTexture = 25,
+    TexParameteri = 26,
+    PixelStorei = 27,
+    TexImage2D = 28,
+    TexSubImage2D = 29,
+    UniformMatrix4fv = 30,
+    Uniform1i = 31,
+    Uniform1f = 32,
+    DrawArrays = 33,
+    Enable = 34,
+    Disable = 35,
+    BlendFunc = 36,
+    DepthFunc = 37,
+    DepthMask = 38,
+    DepthRange = 39,
+    PolygonOffset = 40,
+    Viewport = 41,
+    Scissor = 42,
+    CullFace = 43,
+    ClearColor = 44,
+    ClearDepth = 45,
+    Clear = 46,
+    ReadPixels = 47,
+    /// Show the frame drawn into a framebuffer (its handle, width, height) on the canvas.
+    Present = 48,
+    /// Resize the canvas (width, height).
+    Canvas = 49,
+}
+
+/// A command argument as a word.
+trait Word {
+    fn word(self) -> u32;
+}
+impl Word for u32 {
+    fn word(self) -> u32 {
+        self
+    }
+}
+impl Word for i32 {
+    fn word(self) -> u32 {
+        self as u32
+    }
+}
+impl Word for f32 {
+    fn word(self) -> u32 {
+        self.to_bits()
+    }
+}
+impl Word for bool {
+    fn word(self) -> u32 {
+        self as u32
+    }
+}
+impl Word for Handle {
+    fn word(self) -> u32 {
+        self.0.get()
+    }
+}
+impl Word for Option<Handle> {
+    fn word(self) -> u32 {
+        self.map_or(0, |h| h.0.get())
+    }
+}
+impl Word for Option<&Handle> {
+    fn word(self) -> u32 {
+        self.copied().word()
+    }
+}
+
+/// Set while the page runs a buffer, one flag per buffer (see Host::run_gl).
+static BUSY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// A buffer this big goes to the page before the frame ends (a level's textures, uploaded in
+/// one frame), so buffers stay small: wasm memory never shrinks.
+const SEND_BYTES: usize = 4 << 20;
+
+pub struct Gl {
+    /// The commands being recorded, and the buffer sent before them (which the page may still be
+    /// running); `slot` is the BUSY flag of the one being recorded.
+    cmds: RefCell<Vec<u32>>,
+    sent: RefCell<Vec<u32>>,
+    slot: Cell<usize>,
+    /// The last handle given out.
+    handles: Cell<u32>,
+    /// THESEUS_GL_STATS: frames, command bytes and nanoseconds spent waiting for the page.
+    stats: Option<Cell<(u32, u64, u64)>>,
+}
+
+/// Commands with only word arguments: the method, its opcode and its arguments.
+macro_rules! calls {
+    ($($name:ident = $op:ident($($arg:ident: $ty:ty),*);)*) => {
+        impl Gl {
+            $(pub unsafe fn $name(&self, $($arg: $ty),*) {
+                self.call(Op::$op, &[$($arg.word()),*]);
+            })*
+        }
+    };
+}
+
+impl Gl {
+    /// A context drawing to a canvas of this size.
+    pub fn new(width: u32, height: u32) -> Self {
+        let gl = Gl {
+            cmds: RefCell::new(Vec::new()),
+            sent: RefCell::new(Vec::new()),
+            slot: Cell::new(0),
+            handles: Cell::new(0),
+            stats: host::env_var("THESEUS_GL_STATS").map(|_| Cell::new((0, 0, 0))),
+        };
+        gl.resize_canvas(width, height);
+        gl
+    }
+
+    fn call(&self, op: Op, args: &[u32]) {
+        let mut cmds = self.cmds.borrow_mut();
+        cmds.push(op as u32);
+        cmds.extend_from_slice(args);
+    }
+
+    /// A command with bytes after its arguments (None: no bytes, unlike empty ones).
+    fn call_bytes(&self, op: Op, args: &[u32], bytes: Option<&[u8]>) {
+        let size = {
+            let mut cmds = self.cmds.borrow_mut();
+            cmds.push(op as u32);
+            cmds.extend_from_slice(args);
+            match bytes {
+                None => cmds.push(u32::MAX),
+                Some(bytes) => {
+                    cmds.push(bytes.len() as u32);
+                    let at = cmds.len();
+                    cmds.resize(at + bytes.len().div_ceil(4), 0);
+                    // Safety: the words just added hold at least bytes.len() bytes.
+                    unsafe {
+                        let dst = cmds.as_mut_ptr().add(at) as *mut u8;
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                    }
+                }
+            }
+            cmds.len() * 4
+        };
+        if size >= SEND_BYTES {
+            self.send(false);
+        }
+    }
+
+    fn handle(&self) -> Handle {
+        let h = self.handles.get() + 1;
+        self.handles.set(h);
+        Handle(NonZeroU32::new(h).unwrap())
+    }
+
+    /// A new object: the command names it (its first argument).
+    fn create(&self, op: Op, args: &[u32]) -> Handle {
+        let h = self.handle();
+        let mut cmds = self.cmds.borrow_mut();
+        cmds.extend([op as u32, h.word()]);
+        cmds.extend_from_slice(args);
+        h
+    }
+
+    /// Have the page run what is recorded (`frame`: a whole frame), and go on recording in the
+    /// other buffer once the page is done with it.
+    fn send(&self, frame: bool) {
+        let slot = self.slot.get();
+        let bytes = {
+            let cmds = self.cmds.borrow();
+            host::host().run_gl(&cmds, &BUSY[slot], frame);
+            cmds.len() * 4
+        };
+        let start = self.stats.as_ref().map(|_| host::host().time_ns());
+        host::host().wait_gl(&BUSY[slot ^ 1]);
+        self.slot.set(slot ^ 1);
+        self.sent.swap(&self.cmds);
+        self.cmds.borrow_mut().clear();
+        if let (Some(stats), Some(start)) = (&self.stats, start) {
+            let (frames, total, waited) = stats.get();
+            let waited = waited + (host::host().time_ns() - start);
+            let total = total + bytes as u64;
+            let frames = frames + frame as u32;
+            if frames == 100 {
+                log::info!(
+                    "WebGL: per frame: {} KB of commands, {:.2} ms waiting for the page",
+                    total / 100 / 1024,
+                    waited as f64 / 100. / 1e6
+                );
+                stats.set((0, 0, 0));
+            } else {
+                stats.set((frames, total, waited));
+            }
+        }
+    }
+
+    /// The frame drawn into `fbo` is done: the page shows it.
+    pub fn present(&self, fbo: Framebuffer, width: u32, height: u32) {
+        self.call(Op::Present, &[fbo.word(), width, height]);
+        self.send(true);
+    }
+
+    /// Resize the page's canvas (the program changed resolution).
+    pub fn resize_canvas(&self, width: u32, height: u32) {
+        self.call(Op::Canvas, &[width, height]);
+    }
+
+    // ---- glow's HasContext, as far as render.rs uses it.
+
+    pub unsafe fn create_program(&self) -> Result<Program, String> {
+        Ok(self.create(Op::CreateProgram, &[]))
+    }
+
+    pub unsafe fn create_shader(&self, kind: u32) -> Result<Shader, String> {
+        Ok(self.create(Op::CreateShader, &[kind]))
+    }
+
+    pub unsafe fn shader_source(&self, shader: Shader, source: &str) {
+        self.call_bytes(Op::ShaderSource, &[shader.word()], Some(source.as_bytes()));
+    }
+
+    /// The page checks (and logs failures).
+    pub unsafe fn get_shader_compile_status(&self, _shader: Shader) -> bool {
+        true
+    }
+
+    pub unsafe fn get_shader_info_log(&self, _shader: Shader) -> String {
+        String::new()
+    }
+
+    pub unsafe fn bind_attrib_location(&self, program: Program, index: u32, name: &str) {
+        self.call_bytes(
+            Op::BindAttribLocation,
+            &[program.word(), index],
+            Some(name.as_bytes()),
+        );
+    }
+
+    /// The page checks (and logs failures).
+    pub unsafe fn get_program_link_status(&self, _program: Program) -> bool {
+        true
+    }
+
+    pub unsafe fn get_program_info_log(&self, _program: Program) -> String {
+        String::new()
+    }
+
+    pub unsafe fn get_uniform_location(
+        &self,
+        program: Program,
+        name: &str,
+    ) -> Option<UniformLocation> {
+        let h = self.handle();
+        self.call_bytes(
+            Op::GetUniformLocation,
+            &[h.word(), program.word()],
+            Some(name.as_bytes()),
+        );
+        Some(h)
+    }
+
+    pub unsafe fn create_vertex_array(&self) -> Result<VertexArray, String> {
+        Ok(self.create(Op::CreateVertexArray, &[]))
+    }
+
+    pub unsafe fn create_buffer(&self) -> Result<Buffer, String> {
+        Ok(self.create(Op::CreateBuffer, &[]))
+    }
+
+    pub unsafe fn buffer_data_u8_slice(&self, target: u32, data: &[u8], usage: u32) {
+        self.call_bytes(Op::BufferData, &[target, usage], Some(data));
+    }
+
+    pub unsafe fn create_framebuffer(&self) -> Result<Framebuffer, String> {
+        Ok(self.create(Op::CreateFramebuffer, &[]))
+    }
+
+    pub unsafe fn create_renderbuffer(&self) -> Result<Renderbuffer, String> {
+        Ok(self.create(Op::CreateRenderbuffer, &[]))
+    }
+
+    pub unsafe fn create_texture(&self) -> Result<Texture, String> {
+        Ok(self.create(Op::CreateTexture, &[]))
+    }
+
+    pub unsafe fn tex_image_2d(
+        &self,
+        target: u32,
+        level: i32,
+        internal_format: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        ty: u32,
+        pixels: glow::PixelUnpackData,
+    ) {
+        let glow::PixelUnpackData::Slice(data) = pixels else {
+            unimplemented!("tex_image_2d from a buffer")
+        };
+        let args = [
+            target,
+            level.word(),
+            internal_format.word(),
+            width.word(),
+            height.word(),
+            border.word(),
+            format,
+            ty,
+        ];
+        self.call_bytes(Op::TexImage2D, &args, data);
+    }
+
+    pub unsafe fn tex_sub_image_2d(
+        &self,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        pixels: glow::PixelUnpackData,
+    ) {
+        let glow::PixelUnpackData::Slice(data) = pixels else {
+            unimplemented!("tex_sub_image_2d from a buffer")
+        };
+        let args = [
+            target,
+            level.word(),
+            x.word(),
+            y.word(),
+            width.word(),
+            height.word(),
+            format,
+            ty,
+        ];
+        self.call_bytes(Op::TexSubImage2D, &args, data);
+    }
+
+    pub unsafe fn uniform_matrix_4_f32_slice(
+        &self,
+        location: Option<&UniformLocation>,
+        transpose: bool,
+        v: &[f32],
+    ) {
+        let mut cmds = self.cmds.borrow_mut();
+        cmds.extend([
+            Op::UniformMatrix4fv as u32,
+            location.word(),
+            transpose.word(),
+        ]);
+        cmds.extend(v[..16].iter().map(|f| f.to_bits()));
+    }
+
+    /// The page runs everything recorded so far and writes the pixels to `pixels`: this waits
+    /// for it.
+    pub unsafe fn read_pixels(
+        &self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        pixels: glow::PixelPackData,
+    ) {
+        let glow::PixelPackData::Slice(Some(out)) = pixels else {
+            unimplemented!("read_pixels into a buffer")
+        };
+        let args = [
+            x.word(),
+            y.word(),
+            width.word(),
+            height.word(),
+            format,
+            ty,
+            out.as_mut_ptr() as u32,
+            out.len() as u32,
+        ];
+        self.call(Op::ReadPixels, &args);
+        let slot = self.slot.get();
+        self.send(false);
+        host::host().wait_gl(&BUSY[slot]);
+    }
+}
+
+calls! {
+    compile_shader = CompileShader(shader: Shader);
+    attach_shader = AttachShader(program: Program, shader: Shader);
+    link_program = LinkProgram(program: Program);
+    use_program = UseProgram(program: Option<Program>);
+    bind_vertex_array = BindVertexArray(vao: Option<VertexArray>);
+    bind_buffer = BindBuffer(target: u32, buffer: Option<Buffer>);
+    enable_vertex_attrib_array = EnableVertexAttribArray(index: u32);
+    vertex_attrib_pointer_f32 = VertexAttribPointer(
+        index: u32, size: i32, ty: u32, normalized: bool, stride: i32, offset: i32);
+    bind_framebuffer = BindFramebuffer(target: u32, fbo: Option<Framebuffer>);
+    bind_renderbuffer = BindRenderbuffer(target: u32, rb: Option<Renderbuffer>);
+    renderbuffer_storage = RenderbufferStorage(target: u32, format: u32, width: i32, height: i32);
+    framebuffer_renderbuffer = FramebufferRenderbuffer(
+        target: u32, attachment: u32, rb_target: u32, rb: Option<Renderbuffer>);
+    delete_texture = DeleteTexture(texture: Texture);
+    bind_texture = BindTexture(target: u32, texture: Option<Texture>);
+    tex_parameter_i32 = TexParameteri(target: u32, pname: u32, value: i32);
+    pixel_store_i32 = PixelStorei(pname: u32, value: i32);
+    uniform_1_i32 = Uniform1i(location: Option<&UniformLocation>, x: i32);
+    uniform_1_f32 = Uniform1f(location: Option<&UniformLocation>, x: f32);
+    draw_arrays = DrawArrays(mode: u32, first: i32, count: i32);
+    enable = Enable(cap: u32);
+    disable = Disable(cap: u32);
+    blend_func = BlendFunc(src: u32, dst: u32);
+    depth_func = DepthFunc(func: u32);
+    depth_mask = DepthMask(flag: bool);
+    depth_range_f32 = DepthRange(near: f32, far: f32);
+    polygon_offset = PolygonOffset(factor: f32, units: f32);
+    viewport = Viewport(x: i32, y: i32, width: i32, height: i32);
+    scissor = Scissor(x: i32, y: i32, width: i32, height: i32);
+    cull_face = CullFace(mode: u32);
+    clear_color = ClearColor(r: f32, g: f32, b: f32, a: f32);
+    clear_depth_f32 = ClearDepth(depth: f32);
+    clear = Clear(mask: u32);
+}
