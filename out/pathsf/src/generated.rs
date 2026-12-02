@@ -653,7 +653,7 @@ pub fn f_401190(ctx: &mut Context, entry: u32) -> u32 {
                 // 004011c8 call 00401130h
                 push32(&mut regs, &mut mem, 0x4011cd);
                 regs.spill(&mut ctx.cpu.regs);
-                if ctx.depth >= ctx.max_depth {
+                if ctx.depth >= runtime::max_depth() {
                     return 0x401130;
                 }
                 ctx.depth += 1;
@@ -930,7 +930,7 @@ pub fn f_401230(ctx: &mut Context, entry: u32) -> u32 {
                 let target = mem.read::<u32>(regs.eax);
                 push32(&mut regs, &mut mem, 0x401270);
                 regs.spill(&mut ctx.cpu.regs);
-                if ctx.depth >= ctx.max_depth {
+                if ctx.depth >= runtime::max_depth() {
                     return target;
                 }
                 ctx.depth += 1;
@@ -1260,7 +1260,7 @@ pub fn f_401350(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401356 call 00401370h
                 push32(&mut regs, &mut mem, 0x40135b);
                 regs.spill(&mut ctx.cpu.regs);
-                if ctx.depth >= ctx.max_depth {
+                if ctx.depth >= runtime::max_depth() {
                     return 0x401370;
                 }
                 ctx.depth += 1;
@@ -1531,7 +1531,7 @@ pub fn f_4013a0(ctx: &mut Context, entry: u32) -> u32 {
                 // 004013da call 00401000h
                 push32(&mut regs, &mut mem, 0x4013df);
                 regs.spill(&mut ctx.cpu.regs);
-                if ctx.depth >= ctx.max_depth {
+                if ctx.depth >= runtime::max_depth() {
                     return 0x401000;
                 }
                 ctx.depth += 1;
@@ -1669,7 +1669,7 @@ pub fn f_4013a0(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040142b call 004010F0h
                 push32(&mut regs, &mut mem, 0x401430);
                 regs.spill(&mut ctx.cpu.regs);
-                if ctx.depth >= ctx.max_depth {
+                if ctx.depth >= runtime::max_depth() {
                     return 0x4010f0;
                 }
                 ctx.depth += 1;
@@ -1808,7 +1808,7 @@ pub fn f_4013a0(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040147b call 004010F0h
                 push32(&mut regs, &mut mem, 0x401480);
                 regs.spill(&mut ctx.cpu.regs);
-                if ctx.depth >= ctx.max_depth {
+                if ctx.depth >= runtime::max_depth() {
                     return 0x4010f0;
                 }
                 ctx.depth += 1;
@@ -2005,7 +2005,7 @@ pub fn f_4013a0(ctx: &mut Context, entry: u32) -> u32 {
                 // 0040150a call 00401190h
                 push32(&mut regs, &mut mem, 0x40150f);
                 regs.spill(&mut ctx.cpu.regs);
-                if ctx.depth >= ctx.max_depth {
+                if ctx.depth >= runtime::max_depth() {
                     return 0x401190;
                 }
                 ctx.depth += 1;
@@ -2314,7 +2314,7 @@ pub fn f_4013a0(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401608 call 00401230h
                 push32(&mut regs, &mut mem, 0x40160d);
                 regs.spill(&mut ctx.cpu.regs);
-                if ctx.depth >= ctx.max_depth {
+                if ctx.depth >= runtime::max_depth() {
                     return 0x401230;
                 }
                 ctx.depth += 1;
@@ -2565,7 +2565,7 @@ pub fn f_4013a0(ctx: &mut Context, entry: u32) -> u32 {
                 // 004016d9 call 004012C0h
                 push32(&mut regs, &mut mem, 0x4016de);
                 regs.spill(&mut ctx.cpu.regs);
-                if ctx.depth >= ctx.max_depth {
+                if ctx.depth >= runtime::max_depth() {
                     return 0x4012c0;
                 }
                 ctx.depth += 1;
@@ -2899,7 +2899,7 @@ pub fn f_4013a0(ctx: &mut Context, entry: u32) -> u32 {
                 // 004017a4 call 00401350h
                 push32(&mut regs, &mut mem, 0x4017a9);
                 regs.spill(&mut ctx.cpu.regs);
-                if ctx.depth >= ctx.max_depth {
+                if ctx.depth >= runtime::max_depth() {
                     return 0x401350;
                 }
                 ctx.depth += 1;
@@ -3056,7 +3056,7 @@ pub fn f_4013a0(ctx: &mut Context, entry: u32) -> u32 {
                 // 00401801 call 00401390h
                 push32(&mut regs, &mut mem, 0x401806);
                 regs.spill(&mut ctx.cpu.regs);
-                if ctx.depth >= ctx.max_depth {
+                if ctx.depth >= runtime::max_depth() {
                     return 0x401380;
                 }
                 ctx.depth += 1;
