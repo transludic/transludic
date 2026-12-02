@@ -69,8 +69,12 @@ class MessageQueue implements PadSink {
         }
         // Without pointer lock, the button acts where the pointer is: the game's cursor is
         // put there first (see pointerTo).
-        if (RELATIVE) this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), true);
-        return this.enqueue(e);
+        if (!RELATIVE) return this.enqueue(e);
+        this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), true);
+        this.enqueue(e);
+        // Moves while the button is held follow on from here (drags), never homing.
+        [this.following, this.followed] = [true, performance.now()];
+        return;
       }
       // A second finger: Escape (the game's menu; skips cutscenes), for touch-only devices.
       if (!e.isPrimary) {
@@ -105,7 +109,7 @@ class MessageQueue implements PadSink {
           // turns by as much as the pointer moves). It is re-found (homed) after other input
           // or a pause, either of which may have moved it (a menu that opened, say).
           const now = performance.now();
-          this.pointerTo(x, y, !this.following || now - this.followed > 500);
+          this.pointerTo(x, y, e.buttons === 0 && (!this.following || now - this.followed > 500));
           [this.following, this.followed] = [true, now];
         }
         return;
