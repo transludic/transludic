@@ -375,10 +375,12 @@ pub fn GetVolumeInformationA(
 }
 
 fn disk_free(ctx: &mut Context, spc: u32, bps: u32, free: u32, total: u32) -> bool {
-    // 1 GB free of 2 GB in 32K clusters, as Windows 95 reported a FAT16 drive: cluster counts
-    // fit in 16 bits (DOS-style runtimes keep them in shorts), and the byte counts in a signed
-    // 32-bit product.
-    for (p, v) in [(spc, 64u32), (bps, 512), (free, 0x8000), (total, 0xffff)] {
+    // Just under 2 GB free and total (0x7fff8000 bytes), what Windows 95 OSR2 reports for large
+    // disks: 65535 clusters of 32 KB, as on the largest FAT16 drive. Programs multiplying these
+    // into a signed 32-bit byte count don't overflow (exactly 2 GB did: Deus Ex showed -2048 MB
+    // free and refused to save), and cluster counts fit in 16 bits (Watcom's diskfree_t keeps
+    // them in shorts: with more, Red Alert saw almost no free space).
+    for (p, v) in [(spc, 64u32), (bps, 512), (free, 0xffff), (total, 0xffff)] {
         if p != 0 {
             ctx.memory.write::<u32>(p, v);
         }
