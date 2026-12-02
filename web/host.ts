@@ -424,6 +424,11 @@ class Host implements exe.WasmHost {
       this.messageQueue.listen(c);
       this.glCanvas = c;
     }
+    // The program changed resolution: the canvas (and input mapping) follow.
+    if (this.glCanvas.width !== bitmap.width || this.glCanvas.height !== bitmap.height) {
+      this.glCanvas.width = bitmap.width;
+      this.glCanvas.height = bitmap.height;
+    }
     this.glCanvas.getContext("bitmaprenderer")!.transferFromImageBitmap(bitmap);
   }
 }

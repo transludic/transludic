@@ -74,6 +74,9 @@ pub struct Renderer {
     textured: Option<bool>,
     /// The texture bound now.
     bound: Option<glow::Texture>,
+    /// Natively, the offscreen framebuffer's color and depth/stencil storage (format, buffer).
+    #[cfg(not(target_family = "wasm"))]
+    storage: Vec<(u32, glow::Renderbuffer)>,
 }
 
 impl Renderer {
@@ -109,6 +112,8 @@ impl Renderer {
                 gl.vertex_attrib_pointer_f32(i as u32, size, glow::FLOAT, false, stride, offset);
             }
             #[cfg(not(target_family = "wasm"))]
+            let mut storage = Vec::new();
+            #[cfg(not(target_family = "wasm"))]
             {
                 let fbo = gl.create_framebuffer()?;
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
@@ -119,6 +124,7 @@ impl Renderer {
                     gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
                     gl.renderbuffer_storage(glow::RENDERBUFFER, format, width as i32, height as i32);
                     gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(rb));
+                    storage.push((format, rb));
                 }
             }
             gl.viewport(0, 0, width as i32, height as i32);
@@ -134,6 +140,8 @@ impl Renderer {
                 last: None,
                 textured: None,
                 bound: None,
+                #[cfg(not(target_family = "wasm"))]
+                storage,
             })
         }
     }
@@ -221,6 +229,25 @@ impl Renderer {
             }
             self.last = None;
         }
+    }
+
+    /// Follow a change of the window's size (the program changed resolution): resize what
+    /// is drawn into. The program sets its own viewport.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if (width, height) == (self.width, self.height) || width == 0 || height == 0 {
+            return;
+        }
+        log::info!("OpenGL: {}x{} -> {width}x{height}", self.width, self.height);
+        #[cfg(not(target_family = "wasm"))]
+        unsafe {
+            for &(format, rb) in &self.storage {
+                self.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
+                self.gl.renderbuffer_storage(glow::RENDERBUFFER, format, width as i32, height as i32);
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        host::host().resize_gl(width, height);
+        (self.width, self.height) = (width, height);
     }
 
     /// The finished frame as RGBA rows, bottom row first.

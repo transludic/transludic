@@ -539,16 +539,36 @@ pub fn GetClientRect(ctx: &mut Context, _hWnd: HWND, lpRect: Ptr<RECT>) -> bool 
 
 #[win32_derive::dllexport]
 pub fn SetWindowPos(
-    _ctx: &mut Context,
-    _hWnd: HWND,
+    ctx: &mut Context,
+    hWnd: HWND,
     _hWndInsertAfter: u32,
-    _X: i32,
-    _Y: i32,
-    _cx: i32,
-    _cy: i32,
-    _uFlags: u32,
+    X: i32,
+    Y: i32,
+    cx: i32,
+    cy: i32,
+    uFlags: u32,
 ) -> bool {
-    stub!(true)
+    // Moves and resizes like MoveWindow (programs change resolution this way, e.g. UE1's
+    // SetRes); z-order, activation and frame changes don't apply to the single window.
+    const SWP_NOSIZE: u32 = 0x1;
+    const SWP_NOMOVE: u32 = 0x2;
+    if uFlags & (SWP_NOSIZE | SWP_NOMOVE) == SWP_NOSIZE | SWP_NOMOVE {
+        return true;
+    }
+    let state = state();
+    let window = state.window.borrow();
+    let Some(window) = window.as_ref().filter(|w| w.borrow().hwnd == hWnd) else {
+        return true;
+    };
+    let mut window = window.borrow_mut();
+    let (x, y) = if uFlags & SWP_NOMOVE != 0 { (window.x, window.y) } else { (X, Y) };
+    let (w, h) = if uFlags & SWP_NOSIZE != 0 { (window.width, window.height) } else { (cx as u32, cy as u32) };
+    super::set_rect(hWnd, RECT { left: x, top: y, right: x + w as i32, bottom: y + h as i32 });
+    (window.x, window.y) = (x, y);
+    if (w, h) != (window.width, window.height) && w > 0 && h > 0 {
+        window.resize(ctx, w, h);
+    }
+    true
 }
 
 #[win32_derive::dllexport]

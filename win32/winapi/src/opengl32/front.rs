@@ -199,6 +199,15 @@ pub fn swap_buffers(ctx: &mut Context) {
         crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
         GL.with_borrow_mut(|g| g.as_mut().map(|g| g.frame = frame));
     }
+    follow_window_size();
+}
+
+/// After a frame: if the program resized its window (a resolution change), draw the next
+/// frames at the new size.
+fn follow_window_size() {
+    if let Some((w, h)) = crate::user32::host_window_size() {
+        GL.with_borrow_mut(|g| g.as_mut().map(|g| g.r.resize(w, h)));
+    }
 }
 
 /// Present the frame: the browser shows the canvas once this frame's work is done.
@@ -207,6 +216,7 @@ pub fn swap_buffers(_ctx: &mut Context) {
     stats(None);
     with(|g| g.flush());
     host::host().present_gl();
+    follow_window_size();
 }
 
 // ---- Entry points.

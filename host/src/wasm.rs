@@ -239,6 +239,16 @@ impl Host {
         Ok(glow::Context::from_webgl2_context(ctx))
     }
 
+    /// Resize the OpenGL canvas (the program changed resolution); its contents are cleared.
+    pub fn resize_gl(&self, width: u32, height: u32) {
+        GL_CANVAS.with_borrow(|c| {
+            if let Some(c) = c {
+                c.set_width(width);
+                c.set_height(height);
+            }
+        });
+    }
+
     /// Show the frame drawn since the last call.
     pub fn present_gl(&self) {
         GL_CANVAS.with_borrow(|c| {
