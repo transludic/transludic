@@ -1137,12 +1137,16 @@ impl<'a> CodeGen<'a> {
     fn gen_prologue(&mut self, f: &Func, part: &Partition, mode: &FnMode, mid: bool) {
         // A chunk of a split function is entered mid-function from its siblings (goto stores
         // the flags in ctx), where arithmetic flags may still be live; DF stays the ABI's 0.
-        // Likewise a structured function's dispatcher form, entered by a computed jump that
-        // left the structured form through dispatch.
-        let flags = if mid || part.split.contains_key(&f.entry) {
-            "{ let mut f = LFlags::from_flags(ctx.cpu.flags); f.df = false; f }"
+        // Likewise structured code entered mid-function (`mid`): its dispatcher form, entered
+        // by a computed jump that left through dispatch, and the structured form itself,
+        // entered from the dispatcher form (see gen_structured).
+        let ctx_flags = "{ let mut f = LFlags::from_flags(ctx.cpu.flags); f.df = false; f }";
+        let flags = if part.split.contains_key(&f.entry) {
+            ctx_flags.to_string()
+        } else if mid {
+            format!("if entry == {:#x} {{ LFlags::default() }} else {ctx_flags}", f.entry)
         } else {
-            "LFlags::default()"
+            "LFlags::default()".to_string()
         };
         self.line(format!("let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = {flags}; let mut pc = entry;"));
         // Guest memory never moves, so a local handle keeps its base, length and null-page
@@ -1187,15 +1191,20 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    /// Structured form (structure.rs): `f_X` runs entries at the function's start as Rust
-    /// loops and blocks; any other entry (a return address resumed by the trampoline after a
-    /// depth bail-out or an unwind, a computed jump into the middle) goes to the dispatcher
-    /// form, `f_X_r`, cold. None if the function can't be structured (the reason is in
+    /// Structured form (structure.rs). `f_X` is structured code that can be entered at the
+    /// function's start, at any block outside loops and at the header of an outermost loop.
+    /// Entries at other blocks (inside loops) go to `f_X_r`, #[cold]: the dispatcher form of
+    /// just the blocks inside loops, which hands over to `f_X` (with its state in ctx) as soon
+    /// as it reaches a block `f_X` can be entered at. Mid-function entries are rare (return
+    /// addresses resumed by the trampoline after a depth bail-out or an unwind, computed
+    /// jumps). TC_STRUCT=dual: `f_X` structured for the start only, `f_X_r` the whole
+    /// dispatcher form. None if the function can't be structured (the reason is in
     /// struct_last).
     fn gen_structured(&mut self, f: &Func, part: &Partition, blocks: &HashMap<u32, Block>, mode: &mut FnMode) -> Option<()> {
+        let why_log = std::env::var_os("TC_STRUCT_WHY").is_some();
         if let Some(why) = self.struct_skip(f, part) {
-            if std::env::var_os("TC_STRUCT_WHY").is_some() {
-                eprintln!("struct {:x}: {why}, {} blocks (of {:x?})", f.entry, f.blocks.len(), part.split.get(&f.entry));
+            if why_log {
+                eprintln!("struct {:x}: {why}, {} blocks", f.entry, f.blocks.len());
             }
             self.struct_last = why;
             return None;
@@ -1209,21 +1218,25 @@ impl<'a> CodeGen<'a> {
         }
         mode.structured = false;
         let spill = self.spill_full(mode);
-        let body = match structure::structure(f.entry, &code, &format!("{spill} return ctx.dispatch(pc);")) {
-            Ok(body) => body,
+        let (name, e) = (Self::func_name(f.entry), f.entry);
+        let dual = std::env::var("TC_STRUCT").as_deref() == Ok("dual");
+        // An unknown entry (not a block of this function) is dispatched, as by the dispatcher.
+        let unknown = format!("{spill} return ctx.dispatch(entry);");
+        let dispatch = format!("{spill} return ctx.dispatch(pc);");
+        let layout = match structure::structure(e, &code, &dispatch, (!dual).then_some(unknown.as_str())) {
+            Ok(l) => l,
             Err(why) => {
-                if std::env::var_os("TC_STRUCT_WHY").is_some() {
-                    eprintln!("struct {:x}: {why}, {} blocks", f.entry, f.blocks.len());
+                if why_log {
+                    eprintln!("struct {e:x}: {why}, {} blocks", f.blocks.len());
                 }
                 self.struct_last = why;
                 return None;
             }
         };
-        self.struct_last = if body.contains(": loop {") { "structured, with loops" } else { "structured, loop-free" };
-        let (name, e) = (Self::func_name(f.entry), f.entry);
-        if std::env::var_os("TC_STRUCT_WHY").is_some() {
+        self.struct_last = if layout.body.contains(": loop {") { "structured, with loops" } else { "structured, loop-free" };
+        if why_log {
             let (mut depth, mut max) = (0usize, 0usize);
-            for c in body.chars() {
+            for c in layout.body.chars() {
                 match c {
                     '{' => {
                         depth += 1;
@@ -1233,19 +1246,44 @@ impl<'a> CodeGen<'a> {
                     _ => {}
                 }
             }
-            eprintln!("struct {e:x}: {}, {} blocks, nesting {max}", self.struct_last, f.blocks.len());
+            eprintln!("struct {e:x}: {}, {} blocks, {} inner, nesting {max}", self.struct_last, f.blocks.len(), layout.inner.len());
         }
         self.line(format!("#[allow(unused_labels)]\npub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{"));
         self.gen_hook(f);
-        self.line(format!("if entry != {e:#x} {{ return {name}_r(ctx, entry); }}"));
-        self.gen_prologue(f, part, mode, false);
-        self.buf.push_str(&body);
+        if dual {
+            self.line(format!("if entry != {e:#x} {{ return {name}_r(ctx, entry); }}"));
+        } else if !layout.inner.is_empty() {
+            // Before the prologue, which takes an entry's x87 values off the dynamic stack.
+            let pats = layout.inner.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" | ");
+            self.line(format!("if entry != {e:#x} && matches!(entry, {pats}) {{ return {name}_r(ctx, entry); }}"));
+        }
+        self.gen_prologue(f, part, mode, !dual);
+        self.buf.push_str(&layout.body);
         self.line("}\n");
+        if layout.inner.is_empty() {
+            return Some(());
+        }
         self.line(format!("#[cold]\n#[inline(never)]\nfn {name}_r(ctx: &mut Context, entry: u32) -> u32 {{"));
         self.gen_prologue(f, part, mode, true);
         self.line("loop { match pc {");
-        for (b, c) in &code {
-            let c = structure::switch(c);
+        let inner: BTreeSet<u32> = layout.inner.iter().copied().collect();
+        for &b in &layout.inner {
+            // A jump out of the inner blocks enters f_X there, with the state in ctx.
+            let handoff = |t: u32| {
+                if inner.contains(&t) {
+                    return format!("pc = {t:#x};");
+                }
+                let fpu = match &mode.fpu {
+                    Some(plan) => format!(
+                        "ctx.cpu.fpu.cc = fcc; {}",
+                        Self::fpu_to_ctx(plan.depth_in.get(&t).copied().unwrap_or(0))
+                    ),
+                    None => String::new(),
+                };
+                let trace = if std::env::var_os("TC_STRUCT_TRACE").is_some() { format!("eprintln!(\"handoff {name} {t:#x}\");") } else { String::new() };
+                format!("{spill} ctx.cpu.flags = flags.to_flags(); {fpu} {trace} return {name}(ctx, {t:#x});")
+            };
+            let c = structure::switch(&code[&b], handoff);
             let c: Vec<&str> = c.lines().map(|l| l.trim_end()).collect();
             self.line(format!("{b:#x} => {{\n{}\n}}", c.join("\n")));
         }
