@@ -135,7 +135,9 @@ impl Context {
         // TODO: this would be faster as a perfect hash if we really cared.
         let cont = if let Ok(index) = self.blocks.binary_search_by_key(&addr, |(addr, _)| *addr) {
             Cont(self.blocks[index].1, 0)
-        } else if self.funcs.binary_search_by_key(&addr, |(addr, _)| *addr).is_ok() {
+        } else if self.funcs.binary_search_by_key(&addr, |(addr, _)| *addr).is_ok()
+            || self.copied_code(addr).is_some()
+        {
             Cont(Context::enter_func, addr)
         } else {
             self.dump();
@@ -189,6 +191,12 @@ impl Context {
             let b = self.blocks[index].1;
             self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
             return self.run_builtin(b);
+        }
+        // Not cached: the cache would call the function with the copy's address.
+        if let Some(src) = self.copied_code(pc) {
+            if let Some(f) = self.lookup_func(src) {
+                return f(self, src);
+            }
         }
         self.dump();
         crate::log_missing_addr(pc);

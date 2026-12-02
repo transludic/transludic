@@ -94,6 +94,13 @@ pub fn register_export(dll: &str, func: &str, addr: u32) {
     lock().dlls.register_export(dll, func, addr);
 }
 
+/// The address registered for a function with `register_export`, if any.
+pub fn lookup_export(dll: &str, func: &str) -> Option<u32> {
+    let mut state = lock();
+    let hmodule = state.dlls.module_handle(dll)?;
+    Some(state.dlls.get_proc_address(hmodule, func)).filter(|&addr| addr != 0)
+}
+
 /// The Windows path of a translated module of the program (null = the exe).
 fn module_path(hModule: HMODULE) -> Option<&'static str> {
     let base = if hModule == 0 { lock().image_base } else { hModule };

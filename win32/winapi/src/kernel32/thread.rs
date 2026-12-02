@@ -82,10 +82,15 @@ impl kernel32::State {
         };
         self.next_thread_id += 1;
         self.init_thread(&mut new_ctx, teb(ctx).Peb);
-        std::thread::Builder::new()
-            .name(name)
+        // Hosts without threads (the web) leave the thread unstarted. That suits threads that
+        // wait for work that never comes, like an audio library's helper waiting for
+        // messages.
+        if let Err(err) = std::thread::Builder::new()
+            .name(name.clone())
             .spawn(move || proc(&mut new_ctx))
-            .unwrap();
+        {
+            log::warn!("{name} not started: {err}");
+        }
     }
 
     // shared between the process initial thread and create_thread
@@ -119,10 +124,13 @@ pub fn CreateThread(
     lpStartAddress: Ptr<()>,
     lpParameter: Ptr<()>,
     _dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
-    _lpThreadId: Ptr<u32>,
+    lpThreadId: Ptr<u32>,
 ) -> HANDLE {
     let mut lock = kernel32::lock();
     let id = lock.next_thread_id;
+    if lpThreadId.addr != 0 {
+        lpThreadId.write(&mut ctx.memory, id).unwrap();
+    }
     let name = format!("thread {}@{:x}", id, lpStartAddress.addr);
     lock.create_thread(ctx, name, move |ctx| {
         let f = ctx.indirect32(lpStartAddress.addr);

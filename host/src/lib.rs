@@ -29,6 +29,37 @@ pub struct AudioSpec {
     pub channels: u32,
 }
 
+/// Paces an audio stream that nothing plays (no device, or a web page the user hasn't touched
+/// yet): its queue drains at the real-time rate. A program that waits for its sounds to end,
+/// or refills a buffer as playback advances, then keeps going as if they were heard.
+pub struct Drain {
+    bytes_per_ms: f64,
+    queued: f64,
+    last_ms: Option<u32>,
+}
+
+impl Drain {
+    pub fn new(spec: AudioSpec) -> Self {
+        let bytes_per_ms = (spec.sample_rate * spec.channels * 2) as f64 / 1000.0; // 16-bit
+        Drain { bytes_per_ms, queued: 0.0, last_ms: None }
+    }
+
+    /// Bytes still queued at `now_ms`.
+    pub fn queued(&mut self, now_ms: u32) -> u32 {
+        if let Some(last) = self.last_ms {
+            let elapsed = now_ms.wrapping_sub(last) as f64;
+            self.queued = (self.queued - elapsed * self.bytes_per_ms).max(0.0);
+        }
+        self.last_ms = Some(now_ms);
+        self.queued as u32
+    }
+
+    pub fn put(&mut self, now_ms: u32, len: usize) {
+        self.queued(now_ms);
+        self.queued += len as f64;
+    }
+}
+
 bitflags::bitflags! {
     #[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
     pub struct MouseButton: u16 {

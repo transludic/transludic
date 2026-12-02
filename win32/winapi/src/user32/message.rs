@@ -477,8 +477,9 @@ pub fn PeekMessageA(
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
-    // Games poll for messages every frame; keep the audio mixer fed from here
-    // too, in case the app renders without flipping.
+    // Games poll for messages every frame: run due timer callbacks here, between the game's
+    // tasks, and keep the audio mixer fed, in case the app renders without flipping.
+    crate::winmm::run_timers(ctx);
     crate::dsound::pump(ctx);
 
     let mut queue = state().message_queue.borrow_mut();
@@ -542,6 +543,12 @@ pub fn GetMessageW(
     _wMsgFilterMax: u32,
 ) -> i32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    if ctx.thread_id != MAIN_THREAD_ID {
+        let msg = read_thread_message(ctx.thread_id);
+        lpMsg.write(&mut ctx.memory, msg).unwrap();
+        return (msg.message != WM::QUIT as u32) as i32;
+    }
+    crate::winmm::run_timers(ctx);
     let msg = state().message_queue.borrow_mut().read();
     if msg.message == WM::QUIT as u32 {
         return 0;
@@ -558,6 +565,42 @@ pub fn GetMessageW(
     lpMsg.write(&mut ctx.memory, msg).unwrap();
 
     1 // no error, no WM_QUIT
+}
+
+/// The thread the program starts on, which owns the windows and their message queue.
+const MAIN_THREAD_ID: u32 = 1;
+
+/// Messages posted to the program's other threads (PostThreadMessage), which they read with
+/// GetMessage.
+static THREAD_MESSAGES: std::sync::Mutex<Vec<(u32, MSG)>> = std::sync::Mutex::new(Vec::new());
+static THREAD_MESSAGE_POSTED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn read_thread_message(thread_id: u32) -> MSG {
+    let mut queue = THREAD_MESSAGES.lock().unwrap();
+    loop {
+        if let Some(i) = queue.iter().position(|(id, _)| *id == thread_id) {
+            return queue.remove(i).1;
+        }
+        queue = THREAD_MESSAGE_POSTED.wait(queue).unwrap();
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn PostThreadMessageA(_ctx: &mut Context, idThread: u32, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> bool {
+    if idThread == MAIN_THREAD_ID {
+        post_message(HWND::null(), Msg, wParam, lParam);
+        return true;
+    }
+    log::debug!("PostThreadMessage({idThread}, {Msg:#x}, {wParam:#x}, {lParam:#x})");
+    let msg = MSG { hwnd: HWND::null(), message: Msg, wParam, lParam, time: 0, pt: POINT::default() };
+    THREAD_MESSAGES.lock().unwrap().push((idThread, msg));
+    THREAD_MESSAGE_POSTED.notify_all();
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn PostThreadMessageW(ctx: &mut Context, idThread: u32, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> bool {
+    PostThreadMessageA(ctx, idThread, Msg, wParam, lParam)
 }
 
 #[win32_derive::dllexport]
