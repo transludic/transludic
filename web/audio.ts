@@ -67,6 +67,8 @@ registerProcessor("ring-player", RingPlayer);
 
 let ctx: AudioContext | undefined;
 let counters: Int32Array | undefined;
+/** Where to say what audio is doing: the page's console, visible on a tablet. */
+let report: (text: string) => void = console.log;
 
 /** Running totals from the worklet: frames played, frames with sound, underruns. */
 export const audioStats = { frames: 0, audible: 0, underruns: 0 };
@@ -78,6 +80,7 @@ function context(): AudioContext {
     if (session) session.type = "playback";
     ctx = new AudioContext({ sampleRate: 44100, latencyHint: "interactive" });
     ctx.onstatechange = () => {
+      report(`audio: ${ctx!.state}`);
       if (!counters) return;
       const running = ctx!.state === "running";
       // Starting over: skip what was left in the ring when it stopped. The program doesn't
@@ -100,7 +103,8 @@ for (const type of ["pointerdown", "pointerup", "touchend", "keydown", "click"])
   window.addEventListener(type, resume, { capture: true });
 }
 
-/** The program opened its audio stream (host::create_audio_stream): play its ring. */
+/** The program opened its audio stream (host::create_audio_stream): play its ring. Progress
+ * and errors go to `log`. */
 export async function openAudio(
   memory: WebAssembly.Memory,
   countersAddr: number,
@@ -108,7 +112,9 @@ export async function openAudio(
   size: number,
   rate: number,
   channels: number,
+  log: (text: string) => void,
 ) {
+  report = log;
   const c = context();
   const url = URL.createObjectURL(new Blob([processor], { type: "text/javascript" }));
   await c.audioWorklet.addModule(url);
@@ -121,9 +127,12 @@ export async function openAudio(
     processorOptions: { memory: buffer, counters: countersAddr, data, size, rate, channels },
   });
   node.port.onmessage = (e) => Object.assign(audioStats, e.data);
+  node.onprocessorerror = () => report("audio: the player stopped with an error");
   node.connect(c.destination);
   counters = new Int32Array(buffer, countersAddr, 3);
   Atomics.store(counters, RUNNING, c.state === "running" ? 1 : 0);
-  console.log(`audio: ${rate} Hz, ${channels} ch, context ${c.sampleRate} Hz, ${c.state}`);
+  report(`audio: ${rate} Hz, ${channels} ch, context ${c.sampleRate} Hz, ${c.state}` +
+    (c.state === "running" ? "" : " (tap to start)"));
   (globalThis as any).audioStats = audioStats;
+  (globalThis as any).audioContext = c; // for tests (tools/dx_web.mjs)
 }

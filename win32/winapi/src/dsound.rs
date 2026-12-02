@@ -316,8 +316,20 @@ impl State {
 /// Top the host's output queue up to `target_queue_bytes`.
 ///
 /// Cheap and safe to call as often as you like: with a full queue it does
-/// nothing, and with no sound buffers it returns immediately.
+/// nothing, and with no sound buffers it returns immediately. Call it where the
+/// program is between tasks (message pump, presenting a frame): it may run the
+/// program's audio timer callbacks.
 pub fn pump(ctx: &mut Context) {
+    pump_with(ctx, true);
+}
+
+/// `pump` for a buffer method the program calls in the middle of its own work: no
+/// timer callbacks then, since winapi's critical sections don't keep them out.
+fn pump_from_app(ctx: &mut Context) {
+    pump_with(ctx, false);
+}
+
+fn pump_with(ctx: &mut Context, run_timers: bool) {
     // A timer callback asking where playback is sees it as of the callback's start. Mixing
     // here would take what the callback is about to write.
     if crate::winmm::in_timer() {
@@ -342,7 +354,9 @@ pub fn pump(ctx: &mut Context) {
         // Programs that mix for themselves keep a streaming buffer filled a little ahead of
         // the write cursor from a timer. Run those timers before taking each chunk, so the
         // chunk is one they have written, however long the program went between pumps.
-        crate::winmm::run_audio_timers(ctx);
+        if run_timers {
+            crate::winmm::run_audio_timers(ctx);
+        }
         let frames = ((target - queued) / HOST_FRAME_BYTES) as usize;
         lock().mix_chunk(&ctx.memory, frames.min(CHUNK_FRAMES));
     }
@@ -721,7 +735,7 @@ pub mod IDirectSoundBuffer {
     ) -> u32 {
         // Asking where playback is has to move it along first, or an app that
         // polls in a tight loop would never see it advance.
-        pump(ctx);
+        pump_from_app(ctx);
         crate::winmm::mark_audio_timer();
         let mut state = lock();
         let queued = host_queued_frames(&mut state);
@@ -823,7 +837,7 @@ pub mod IDirectSoundBuffer {
         // Games wait for a sound to finish by polling this, without pumping
         // messages meanwhile. Mixing here is what lets that wait end: otherwise
         // the app waits for playback that only advances when the app moves on.
-        pump(ctx);
+        pump_from_app(ctx);
         let state = lock();
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;

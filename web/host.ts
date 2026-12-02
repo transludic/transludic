@@ -237,7 +237,8 @@ class Host implements exe.WasmHost {
   }
 
   audio_open(counters: number, data: number, size: number, rate: number, channels: number): void {
-    openAudio(this.wasmMemory, counters, data, size, rate, channels).catch((e) => console.error("audio:", e));
+    const log = (text: string) => this.console_write(text + "\n");
+    openAudio(this.wasmMemory, counters, data, size, rate, channels, log).catch((e) => log(`audio: ${e}`));
   }
 
   /** The program's files (see worker.ts): its OPFS directory, and the server to fetch from. */
