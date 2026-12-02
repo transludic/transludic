@@ -3,8 +3,10 @@
 //! `wait:S` delays the steps after it by S seconds; the others run when reached. `click` and
 //! `rclick` press and release the left or right button where the cursor is. `key:K`
 //! presses and releases K; `down:K` and `up:K` hold and release it; `look:DX,DY` is relative
-//! mouse motion (as under a browser's pointer lock). The events enter the same queue as real
-//! host input.
+//! mouse motion (as under a browser's pointer lock). `tap:X,Y` is a touch: MouseTo (X,Y),
+//! homing, then a click at the cursor; `point:X,Y` the same without the click; `to:X,Y` a
+//! MouseTo without homing; `wheel:N` turns the
+//! wheel N notches. The events enter the same queue as real host input.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -18,6 +20,9 @@ enum Step {
     /// vkey, scancode, extended; then whether to press, release, or both.
     Key(u8, u8, bool, Press),
     Look(i32, i32),
+    /// MouseTo, with home; a tap also clicks.
+    To(i32, i32, bool, bool),
+    Wheel(i32),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,6 +87,11 @@ fn parse(spec: &str) -> VecDeque<Step> {
                 key(arg).map(|(v, s, e)| Step::Key(v, s, e, press))
             }
             "look" => arg.split_once(',').and_then(|(x, y)| Some(Step::Look(x.parse().ok()?, y.parse().ok()?))),
+            "tap" | "point" | "to" => {
+                let (home, click) = (cmd != "to", cmd == "tap");
+                arg.split_once(',').and_then(|(x, y)| Some(Step::To(x.parse().ok()?, y.parse().ok()?, home, click)))
+            }
+            "wheel" => arg.parse().ok().map(Step::Wheel),
             _ => None,
         };
         match step {
@@ -130,6 +140,15 @@ pub fn due_events() -> Vec<Message> {
                 }
             }
             Step::Look(dx, dy) => out.push(Message::MouseMotion(dx, dy)),
+            Step::To(x, y, home, click) => {
+                out.push(Message::MouseTo { x, y, home });
+                if click {
+                    let at = (host::AT_CURSOR, host::AT_CURSOR);
+                    out.push(Message::MouseDown(mouse(MouseButton::Left, MouseButton::Left, at)));
+                    out.push(Message::MouseUp(mouse(MouseButton::Left, MouseButton::empty(), at)));
+                }
+            }
+            Step::Wheel(n) => out.push(Message::MouseWheel(120 * n)),
         }
         log::info!("THESEUS_INPUT: step at {now} ms");
     }

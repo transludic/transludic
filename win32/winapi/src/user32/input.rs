@@ -66,6 +66,14 @@ pub struct Mouse {
     /// False until the first host mouse event, so the initial position doesn't
     /// register as a jump.
     have_position: bool,
+    /// ShowCursor's display counter: the cursor shows while it is >= 0.
+    pub show_count: i32,
+    /// The program moved the cursor (SetCursorPos) since it last showed it: with the cursor
+    /// hidden, that is a program re-centering it to read relative motion (see `drives_own`).
+    pub warped: bool,
+    /// Where the program's own cursor is, as far as MouseTo knows: set by MouseTo, forgotten
+    /// on other motion (see MessageQueue::cursor_to).
+    pub own_cursor: Option<(i32, i32)>,
 }
 
 impl Default for Mouse {
@@ -77,6 +85,9 @@ impl Default for Mouse {
             dy: 0,
             buttons: [0; MOUSE_BUTTONS],
             have_position: false,
+            show_count: 0,
+            warped: false,
+            own_cursor: None,
         }
     }
 }
@@ -91,10 +102,8 @@ impl Mouse {
         motion
     }
 
-    /// The cursor moved by (dx, dy) from where it is, kept inside the window, with the
-    /// buttons held as they are.
-    pub fn moved(&self, dx: i32, dy: i32) -> host::MouseMessage {
-        let (w, h) = crate::user32::host_window_size().unwrap_or((640, 480));
+    /// The buttons held, as host::MouseButton.
+    pub fn held(&self) -> host::MouseButton {
         let mut buttons = host::MouseButton::empty();
         // Indexed as DIMOUSESTATE::rgbButtons: left, right, middle.
         for (held, b) in self.buttons.iter().zip([host::MouseButton::Left, host::MouseButton::Right, host::MouseButton::Middle]) {
@@ -102,12 +111,31 @@ impl Mouse {
                 buttons |= b;
             }
         }
+        buttons
+    }
+
+    /// The cursor at (x, y), kept inside the window, with the buttons held as they are.
+    pub fn at(&self, x: i32, y: i32) -> host::MouseMessage {
+        let (w, h) = crate::user32::host_window_size().unwrap_or((640, 480));
         host::MouseMessage {
-            x: (self.x + dx).clamp(0, w as i32 - 1) as u32,
-            y: (self.y + dy).clamp(0, h as i32 - 1) as u32,
+            x: x.clamp(0, w as i32 - 1) as u32,
+            y: y.clamp(0, h as i32 - 1) as u32,
             button: host::MouseButton::empty(),
-            buttons,
+            buttons: self.held(),
         }
+    }
+
+    /// The cursor moved by (dx, dy) from where it is, kept inside the window, with the
+    /// buttons held as they are.
+    pub fn moved(&self, dx: i32, dy: i32) -> host::MouseMessage {
+        self.at(self.x + dx, self.y + dy)
+    }
+
+    /// Whether the program draws its own cursor from relative motion: it hid the system
+    /// cursor and re-centers it (SetCursorPos), reading how far each WM_MOUSEMOVE is from
+    /// there, as UE1's WinDrv does while it has the mouse captured.
+    pub fn drives_own(&self) -> bool {
+        self.show_count < 0 && self.warped
     }
 
     /// Move the tracked cursor without generating relative motion, so a
@@ -116,6 +144,7 @@ impl Mouse {
         self.x = x;
         self.y = y;
         self.have_position = true;
+        self.warped = true;
     }
 }
 
@@ -320,7 +349,13 @@ impl Input {
     }
 
     pub fn on_mouse(&mut self, mouse: &host::MouseMessage) {
-        let (x, y) = (mouse.x as i32, mouse.y as i32);
+        self.move_to(mouse.x as i32, mouse.y as i32);
+        self.set_buttons(mouse.buttons);
+    }
+
+    /// The cursor is at (x, y), which may be outside the window (MouseTo): DirectInput sees
+    /// the motion.
+    pub fn move_to(&mut self, x: i32, y: i32) {
         if self.mouse.have_position {
             let (dx, dy) = (x - self.mouse.x, y - self.mouse.y);
             for (ofs, delta) in [(MOUSE_AXIS_X, dx), (MOUSE_AXIS_Y, dy)] {
@@ -341,7 +376,9 @@ impl Input {
         self.mouse.have_position = true;
         self.mouse.x = x;
         self.mouse.y = y;
+    }
 
+    fn set_buttons(&mut self, held: host::MouseButton) {
         // DIMOUSESTATE orders buttons left, right, middle.
         let buttons = [
             host::MouseButton::Left,
@@ -349,7 +386,7 @@ impl Input {
             host::MouseButton::Middle,
         ];
         for (index, button) in buttons.into_iter().enumerate() {
-            let down = if mouse.buttons.contains(button) {
+            let down = if held.contains(button) {
                 KEY_DOWN
             } else {
                 0
