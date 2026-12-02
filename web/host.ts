@@ -54,8 +54,8 @@ class MessageQueue implements PadSink {
     // takes pointer lock where there is one, so the game gets unbounded motion for
     // mouse-look. Without it (iPad Safari; ?nolock: RELATIVE), the pointer's positions go as
     // MouseTo, which user32 turns into the motion that puts a cursor the game draws itself
-    // (from relative motion, as Deus Ex does) under the pointer. Touch: a drag moves the
-    // cursor (and the view) as a trackpad would; a tap selects what is under the finger.
+    // (from relative motion, as Deus Ex does) under the pointer. Touch is direct too: the
+    // cursor goes under the finger, and a tap clicks what is there.
     dom.style.touchAction = "none";
     dom.onpointerdown = (e) => {
       debug(e);
@@ -78,13 +78,28 @@ class MessageQueue implements PadSink {
       }
       // A second finger: Escape (the game's menu; skips cutscenes), for touch-only devices.
       if (!e.isPrimary) {
+        // Not a tap or a drag by the first finger, then.
+        if (this.tap) {
+          clearTimeout(this.tap.press);
+          if (this.tap.held) this.touch(() => this.touchButton(false), 0);
+          [this.tap.moved, this.tap.held] = [true, false];
+        }
         for (const type of ["keydown", "keyup"]) this.touch(() => this.enqueue(new KeyboardEvent(type, { code: "Escape" })));
         return;
       }
       if (RELATIVE) {
-        // Touch as a trackpad: dragging moves the game's cursor, a tap clicks where it is.
-        this.last = canvasPos(dom, e.clientX, e.clientY);
-        this.tap = { at: performance.now(), moved: 0, pos: this.last };
+        // Touch is direct: the game's cursor jumps under the finger (homed: in a 3D view it
+        // doesn't turn) and follows it. Lifting a finger that stayed put clicks there; holding
+        // it still for a moment presses the button, so the drag that follows drags (a slider,
+        // an inventory item). A finger that moves right away moves the cursor or turns the view.
+        const pos = canvasPos(dom, e.clientX, e.clientY);
+        this.touch(() => this.pointerTo(...pos, true), 0);
+        const press = setTimeout(() => {
+          if (this.tap?.press !== press || this.tap.moved) return;
+          this.tap.held = true;
+          this.touch(() => this.touchButton(true), 0);
+        }, TOUCH_HOLD_MS);
+        this.tap = { from: pos, moved: false, held: false, press };
         return;
       }
       this.touch(() => this.enqueue(new PointerEvent("pointermove", e)));
@@ -97,13 +112,13 @@ class MessageQueue implements PadSink {
         // Only the first finger, while down, drags the cursor (and the view).
         if (touch && (!e.isPrimary || !(e.buttons & 1))) return;
         const [x, y] = canvasPos(dom, e.clientX, e.clientY);
-        const last = this.last;
-        this.last = [x, y];
-        if (!last) return;
-        const [dx, dy] = [x - last[0], y - last[1]];
         if (touch) {
-          if (this.tap) this.tap.moved += Math.hypot(dx, dy);
-          this.relative(dx / TOUCH_GAIN, dy / TOUCH_GAIN);
+          const tap = this.tap;
+          if (!tap) return;
+          // Jitter within a few pixels of where the finger landed is still a tap.
+          if (!tap.moved && Math.hypot(x - tap.from[0], y - tap.from[1]) < TOUCH_SLOP) return;
+          tap.moved = true;
+          this.touch(() => this.pointerTo(x, y, false), 0);
         } else {
           // A mouse or trackpad: the game's cursor follows the pointer exactly (a 3D view
           // turns by as much as the pointer moves). It is re-found (homed) after other input
@@ -116,15 +131,16 @@ class MessageQueue implements PadSink {
       }
       if (RELATIVE && touch && e.type === "pointerup") {
         if (!e.isPrimary) return;
-        // A short touch that barely moved: a click, down and up a frame or more apart.
         const tap = this.tap;
         this.tap = undefined;
-        if (tap && tap.moved < 12 && performance.now() - tap.at < 400) {
-          // Select what was tapped: the game's cursor goes where the finger touched, then clicks.
-          this.touch(() => this.pointerTo(...tap.pos, true));
-          const at = { button: 0, buttons: 1, pointerType: "touch", clientX: e.clientX, clientY: e.clientY };
-          this.touch(() => this.enqueue(new PointerEvent("pointerdown", at)));
-          this.touch(() => this.enqueue(new PointerEvent("pointerup", { ...at, buttons: 0 })));
+        if (!tap) return;
+        clearTimeout(tap.press);
+        if (tap.held) {
+          this.touch(() => this.touchButton(false), 0);
+        } else if (!tap.moved) {
+          // A tap: a click where the cursor already is, down and up a frame or more apart.
+          this.touch(() => this.touchButton(true), 0);
+          this.touch(() => this.touchButton(false));
         }
         return;
       }
@@ -172,14 +188,18 @@ class MessageQueue implements PadSink {
     this.relative(dx, dy);
   }
 
-  /** A touch that may be a tap (RELATIVE): when it began, how far it has moved, where. */
-  private tap: { at: number; moved: number; pos: [number, number] } | undefined;
+  /** The finger down (RELATIVE): where it landed, whether it has moved off there, whether it
+   * holds the button down (pressed and held still), and the timer that presses it. */
+  private tap: { from: [number, number]; moved: boolean; held: boolean; press: number } | undefined;
+  /** The left button, pressed or released by touch, where the game's cursor is. */
+  private touchButton(down: boolean) {
+    const at = { button: 0, buttons: down ? 1 : 0, pointerType: "touch" };
+    this.enqueue(new PointerEvent(down ? "pointerdown" : "pointerup", at));
+  }
   /** The game's cursor is where the last pointer move put it: only pointer moves came since
    * (RELATIVE; see enqueue). */
   private following = false;
   private followed = 0;
-  /** The last pointer position, canvas pixels (RELATIVE). */
-  private last: [number, number] | undefined;
   /** Relative motion, in steps of at most 32 pixels (few enough for a DirectInput buffer). */
   private relative(dx: number, dy: number) {
     const n = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 32));
@@ -237,15 +257,16 @@ function canvasPos(canvas: HTMLCanvasElement, clientX: number, clientY: number):
 
 /** ?nolock: never take pointer lock (as on iPad Safari, which has none). */
 const NO_LOCK = new URLSearchParams(window.location.search).has("nolock") || !("requestPointerLock" in Element.prototype);
-/** Without pointer lock: pointer positions as MouseTo, touch drags as relative motion
- * (?absolute: plain positions). */
+/** Without pointer lock: pointer and touch positions as MouseTo (?absolute: plain positions). */
 const RELATIVE = NO_LOCK && !new URLSearchParams(window.location.search).has("absolute");
 
-/** Time between touch steps (?touchstep=ms): long enough for the game to see each. */
+/** Time between a tap's button down and up (?touchstep=ms): long enough for the game to see
+ * each in its own frame. */
 const TOUCH_STEP_MS = Number(new URLSearchParams(window.location.search).get("touchstep") ?? 40);
-/** How far the game moves its cursor per unit of motion (Deus Ex's menus: about 2), so a
- * dragged cursor follows the finger; ?touchgain= to adjust. */
-const TOUCH_GAIN = Number(new URLSearchParams(window.location.search).get("touchgain") ?? 2);
+/** How long a finger held still presses the button for a drag (?touchhold=ms). */
+const TOUCH_HOLD_MS = Number(new URLSearchParams(window.location.search).get("touchhold") ?? 350);
+/** How far (canvas pixels) a finger may wander and still tap. */
+const TOUCH_SLOP = 10;
 /** Wheel pixels (trackpad scrolling) to a notch. */
 const WHEEL_PX = 40;
 
