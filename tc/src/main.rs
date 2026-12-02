@@ -102,6 +102,10 @@ struct Args {
     /// which is then translated at its layout base with imports from the others resolved
     #[argh(option)]
     layout: Option<String>,
+    /// write the generated Rust as emitted, without running rustfmt over it (rustfmt is most
+    /// of tc's time on large programs)
+    #[argh(switch)]
+    no_rustfmt: bool,
     /// file listing the builtins winapi provides ("dll::func" per line); other system imports
     /// become generated stubs that panic when called
     #[argh(option)]
@@ -261,6 +265,7 @@ fn run() -> anyhow::Result<()> {
         candidates,
     });
 
+    tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
     state.generate(args.trace, args.functions, args.abi_trust, &args.out)
 }
 

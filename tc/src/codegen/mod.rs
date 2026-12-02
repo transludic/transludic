@@ -910,8 +910,14 @@ regs.esp = {stack_pointer:#x};
     }
 }
 
+/// Whether generated code goes through rustfmt (tc --no-rustfmt turns it off).
+pub static RUSTFMT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 fn rustfmt(text: &str) -> Result<String> {
     use std::io::Write;
+    if !RUSTFMT.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(text.to_string());
+    }
     // Stolen from https://github.com/microsoft/windows-rs/blob/master/crates/tools/lib/src/lib.rs
     let mut child = std::process::Command::new("rustfmt")
         .arg("--edition")
