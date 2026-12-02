@@ -212,7 +212,7 @@ pub fn due_events() -> Vec<Message> {
             }
             Step::Wheel(n) => out.push(Message::MouseWheel(120 * n)),
         }
-        log::info!("THESEUS_INPUT: step at {now} ms");
+        log::info!("THESEUS_INPUT: step at {now} ms (host clock {host_now} ms)");
     }
     out
 }

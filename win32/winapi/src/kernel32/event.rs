@@ -31,20 +31,22 @@ pub fn WaitForSingleObject(_ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: 
         event.clone()
     };
 
-    let mut signaled = event.signaled.lock().unwrap();
-    while !*signaled {
-        signaled = event
-            .cond
-            .wait_timeout(
-                signaled,
-                std::time::Duration::from_millis(dwMilliseconds as u64),
-            )
-            .unwrap()
-            .0;
-    }
-    if !event.manual_reset {
-        *signaled = false;
-    }
+    crate::gil::blocking(|| {
+        let mut signaled = event.signaled.lock().unwrap();
+        while !*signaled {
+            signaled = event
+                .cond
+                .wait_timeout(
+                    signaled,
+                    std::time::Duration::from_millis(dwMilliseconds as u64),
+                )
+                .unwrap()
+                .0;
+        }
+        if !event.manual_reset {
+            *signaled = false;
+        }
+    });
     0
 }
 

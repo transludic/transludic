@@ -12,6 +12,7 @@ pub mod dinput;
 mod dllexport;
 pub mod dsound;
 pub mod gdi32;
+mod gil;
 mod handle;
 mod heap;
 #[cfg(target_os = "linux")]

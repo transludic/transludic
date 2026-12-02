@@ -218,6 +218,7 @@ fn read_f32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
 /// window; in the browser on the page's canvas, unless the page is still busy with the last).
 pub fn swap_buffers(ctx: &mut Context) {
     stats(None);
+    fps_log();
     #[cfg(target_family = "wasm")]
     let wanted = host::host().frame_wanted();
     #[cfg(not(target_family = "wasm"))]
@@ -498,6 +499,29 @@ fn format_bytes(format: u32, ty: u32) -> Option<u32> {
         0x190a => Some(2),          // GL_LUMINANCE_ALPHA
         _ => None,
     }
+}
+
+/// THESEUS_FPS_LOG: the number of frames presented so far, logged about once a second with the
+/// host clock (ms since start), to line frames up with outside counters (`perf stat -I`).
+fn fps_log() {
+    use std::cell::Cell;
+    thread_local! {
+        static ON: bool = host::env_var("THESEUS_FPS_LOG").is_some();
+        static STATE: Cell<(u64, u32)> = const { Cell::new((0, 0)) }; // frames, last line (ms)
+    }
+    if !ON.with(|on| *on) {
+        return;
+    }
+    STATE.with(|s| {
+        let (frames, last) = s.get();
+        let now = host::host().time();
+        if now.wrapping_sub(last) >= 1000 {
+            log::info!("fps-log: {} frames at {now} ms", frames + 1);
+            s.set((frames + 1, now));
+        } else {
+            s.set((frames + 1, last));
+        }
+    });
 }
 
 /// THESEUS_GL_STATS: texture uploads (calls, texels) per frame, logged every 100 frames.

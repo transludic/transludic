@@ -359,6 +359,9 @@ pub fn DefWindowProcW(
         Ok(msg) => msg,
         // WM_NCCREATE: TRUE lets creation proceed.
         Err(0x81) => return 1,
+        // Predefined controls' messages (WM_SETREDRAW, WM_GETTEXT, WM_GETTEXTLENGTH, the edit
+        // control's EM_*: Unreal's log window appends to one): the controls are empty here.
+        Err(0x0b | 0x0d | 0x0e | 0xb0..=0xda) => return 0,
         Err(n) => {
             log::warn!("DefWindowProc: unhandled message type {:x}", n);
             return 0;
