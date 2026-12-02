@@ -109,6 +109,14 @@ pub enum Message {
     /// Motion without a position (a browser's pointer lock): user32 moves the cursor it
     /// tracks by (dx, dy), so a game that re-centers it with SetCursorPos sees the deltas.
     MouseMotion(i32, i32),
+    /// Put the program's cursor at (x, y), client pixels: a touch, or a pointer without lock.
+    /// For a program that draws its own cursor from relative motion, user32 drives that
+    /// cursor there (see MessageQueue::cursor_to); `home` re-finds it first instead of trusting
+    /// where the last MouseTo left it.
+    MouseTo { x: i32, y: i32, home: bool },
+    /// The mouse wheel turned by this many WHEEL_DELTA units (120 a notch; positive is away
+    /// from the user), with the cursor where user32 tracks it.
+    MouseWheel(i32),
     KeyDown(KeyMessage),
     KeyUp(KeyMessage),
 }

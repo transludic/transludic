@@ -36,6 +36,7 @@ pub enum WM {
     RBUTTONUP = 0x205,
     MBUTTONDOWN = 0x207,
     MBUTTONUP = 0x208,
+    MOUSEWHEEL = 0x20a,
 }
 
 #[repr(C)]
@@ -257,6 +258,14 @@ impl MessageQueue {
     }
 
     fn enqueue_message(&mut self, msg: host::Message) {
+        match msg {
+            host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
+            host::Message::MouseWheel(delta) => return self.wheel(delta),
+            host::Message::MouseMotion(..) | host::Message::MouseMove(..) => {
+                state().input.borrow_mut().mouse.own_cursor = None;
+            }
+            _ => {}
+        }
         // Pointer-lock input, relative to the cursor user32 tracks.
         let msg = {
             let cursor = |m: host::MouseMessage| {
@@ -307,6 +316,85 @@ impl MessageQueue {
         }
     }
 
+    /// Put the program's cursor at (x, y) (host::Message::MouseTo).
+    ///
+    /// A program that draws its own cursor from relative motion (Mouse::drives_own) keeps it
+    /// where user32 can't see: it adds each WM_MOUSEMOVE's distance from the previous one (the
+    /// first from the window center it re-centers to) to its cursor, clamped to the screen,
+    /// and may accelerate large steps (Deus Ex doubles those over 2 pixels). So:
+    /// - Home (or the cursor not known): one move far right/down, which pins the program's
+    ///   cursor in the bottom-right corner, then one far left/up to (center - target), which
+    ///   pins it in the top-left corner. Overshooting just clamps, so acceleration doesn't
+    ///   matter for these.
+    /// - Then moves of at most THESEUS_CURSOR_STEP pixels (default 1; too small to be
+    ///   accelerated) from where the cursor is to the target.
+    /// When homing, the moves end where they started, the window center: a game that turns the
+    /// view by the total motion doesn't turn (no SetCursorPos follows either), so a tap in a 3D
+    /// view only clicks. All the moves are queued at once, so the program reads them as one
+    /// batch (WinDrv drains every queued WM_MOUSEMOVE per frame).
+    ///
+    /// Any other program gets an ordinary move to (x, y).
+    fn cursor_to(&mut self, x: i32, y: i32, home: bool) {
+        let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else { return };
+        let (w, h) = super::host_window_size().unwrap_or((640, 480));
+        let (x, y) = (x.clamp(0, w as i32 - 1), y.clamp(0, h as i32 - 1));
+        let mut input = state().input.borrow_mut();
+        if !input.mouse.drives_own() {
+            let mouse = input.mouse.at(x, y);
+            input.mouse.own_cursor = None;
+            drop(input);
+            return self.enqueue_message(host::Message::MouseMove(mouse));
+        }
+        static STEP: LazyLock<i32> = LazyLock::new(|| {
+            host::env_var("THESEUS_CURSOR_STEP").and_then(|s| s.parse().ok()).filter(|&s| s > 0).unwrap_or(1)
+        });
+        let (x0, y0) = (input.mouse.x, input.mouse.y);
+        let mut path = Vec::new();
+        let (fx, fy) = match input.mouse.own_cursor {
+            Some(at) if !home => at,
+            _ => {
+                // Far enough to cross the screen even if the program's cursor moved in
+                // finer units than pixels; within lParam's 16 bits.
+                let far = (4 * w.max(h) as i32).min(8000);
+                path.push((x0 + far, y0 + far));
+                path.push((x0 - x, y0 - y));
+                (0, 0)
+            }
+        };
+        let (sx, sy) = *path.last().unwrap_or(&(x0, y0));
+        let (dx, dy) = (x - fx, y - fy);
+        let n = (dx.abs().max(dy.abs()) + *STEP - 1) / *STEP;
+        for i in 1..=n {
+            path.push((sx + dx * i / n, sy + dy * i / n));
+        }
+        if *LOG_MESSAGES {
+            log::info!("MouseTo {x},{y} home={home}: {} moves from {:?}", path.len(), (fx, fy));
+        }
+        input.mouse.own_cursor = Some((x, y));
+        let wParam = mouse_msg(WM::MOUSEMOVE, hwnd, &input.mouse.at(0, 0)).wParam;
+        for &(px, py) in &path {
+            input.move_to(px, py);
+            self.messages.push_back(MSG {
+                hwnd,
+                message: WM::MOUSEMOVE as u32,
+                wParam,
+                lParam: (py as u16 as u32) << 16 | px as u16 as u32,
+                time: 0,
+                pt: POINT { x: px, y: py },
+            });
+        }
+    }
+
+    /// The wheel turned (host::Message::MouseWheel): WM_MOUSEWHEEL, at the cursor.
+    fn wheel(&mut self, delta: i32) {
+        let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else { return };
+        let input = state().input.borrow();
+        let mut msg = mouse_msg(WM::MOUSEWHEEL, hwnd, &input.mouse.at(input.mouse.x, input.mouse.y));
+        msg.wParam |= (delta as i16 as u16 as u32) << 16;
+        drop(input);
+        self.messages.push_back(msg);
+    }
+
     fn msg_from_message(&self, message: host::Message) -> MSG {
         use host::Message::*;
         let hwnd = self.window.as_ref().unwrap().borrow().hwnd;
@@ -314,7 +402,7 @@ impl MessageQueue {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
             MouseMove(mouse) => mouse_msg(WM::MOUSEMOVE, hwnd, &mouse),
-            MouseMotion(..) => unreachable!("converted in enqueue_message"),
+            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) => unreachable!("converted in enqueue_message"),
             KeyDown(key) => key_msg(hwnd, &key, true),
             KeyUp(key) => key_msg(hwnd, &key, false),
             #[cfg(not(target_family = "wasm"))]
