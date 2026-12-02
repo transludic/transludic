@@ -665,7 +665,9 @@ pub fn glPixelStorei(_ctx: &mut Context, a0: u32, a1: i32) {}
 pub fn glPixelStoref(_ctx: &mut Context, a0: u32, a1: f32) {}
 
 #[win32_derive::dllexport]
-pub fn glReadPixels(_ctx: &mut Context, a0: i32, a1: i32, a2: i32, a3: i32, a4: u32, a5: u32, a6: u32) {}
+pub fn glReadPixels(ctx: &mut Context, x: i32, y: i32, width: i32, height: i32, format: u32, ty: u32, pixels: u32) {
+    front::read_pixels(ctx, x, y, width, height, format, ty, pixels);
+}
 
 #[win32_derive::dllexport]
 pub fn glFlush(_ctx: &mut Context) {}
