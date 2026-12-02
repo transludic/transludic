@@ -78,6 +78,9 @@ const STYLE = `
 .touchui .chip { height: 28px; padding: 0 12px; border-radius: 14px; display: flex; align-items: center; background: rgba(10,14,20,0.4); border: 1px solid rgba(255,255,255,0.35); font-size: 10px; }
 .touchui.hidden > :not(.keep) { display: none; }
 .touchui:not(.hidden) > .back { display: none; }
+/* With the controls hidden (a menu up), Back and the toggle sit bottom left, clear of the game's
+   menus (Deus Ex: its screens' tab bars and Exit are along the top). */
+.touchui.hidden > .toggle { top: auto !important; right: auto !important; left: calc(env(safe-area-inset-left) + ${THUMB * 0.25}px) !important; bottom: calc(env(safe-area-inset-bottom) + ${THUMB}px) !important; }
 `;
 
 /** Where a control sits: `at` from its corner of the safe area. */
@@ -114,7 +117,7 @@ export class TouchControls {
     if (this.layout.stick) this.addStick(this.layout.stick);
     for (const b of this.layout.buttons) this.addButton(b);
     if (this.layout.back) {
-      const back = this.chip("‹ Back", ["tl", 0.25, 0.3]);
+      const back = this.chip("‹ Back", ["bl", 0.25, 0.3]);
       back.classList.add("keep", "back");
       this.press(back, () => {
         this.tap(this.layout.back!);
@@ -122,7 +125,7 @@ export class TouchControls {
       });
     }
     const toggle = this.chip("Controls", ["tr", 0.25, 0.3]);
-    toggle.classList.add("keep");
+    toggle.classList.add("keep", "toggle");
     this.press(toggle, () => this.root.classList.toggle("hidden"));
     document.body.appendChild(this.root);
     this.sink.secondFingerEscape = false;
