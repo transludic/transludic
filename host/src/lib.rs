@@ -173,3 +173,18 @@ pub fn init() {
 pub fn host() -> &'static Host {
     &*HOST
 }
+
+/// The wall clock: milliseconds since 1970-01-01 UTC, and the local time's offset from UTC in
+/// minutes (natively 0: local time is UTC there).
+pub fn wall_clock() -> (f64, i32) {
+    #[cfg(target_family = "wasm")]
+    {
+        let now = js_sys::Date::new_0();
+        (now.get_time(), -(now.get_timezone_offset() as i32))
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        (d.as_millis() as f64, 0)
+    }
+}

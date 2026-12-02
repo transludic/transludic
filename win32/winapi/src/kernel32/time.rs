@@ -15,8 +15,10 @@ pub fn Sleep(_ctx: &mut Context, dwMilliseconds: u32) {
 #[win32_derive::dllexport]
 pub fn GetTimeZoneInformation(ctx: &mut Context, lpTimeZoneInformation: crate::Ptr<u8>) -> u32 /* TIME_ZONE_ID */
 {
-    // TIME_ZONE_INFORMATION is 172 bytes; report UTC by zeroing it.
+    // TIME_ZONE_INFORMATION is 172 bytes: only the bias (UTC = local + bias, in minutes), as
+    // GetLocalTime uses it; no names or daylight saving rules.
     ctx.memory[lpTimeZoneInformation.addr..][..172].fill(0);
+    ctx.memory.write::<i32>(lpTimeZoneInformation.addr, -host::wall_clock().1);
     0 // TIME_ZONE_ID_UNKNOWN
 }
 
