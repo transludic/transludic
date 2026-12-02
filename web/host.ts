@@ -50,9 +50,10 @@ class MessageQueue implements PadSink {
   listen(dom: HTMLCanvasElement) {
     // Pointer events cover mouse, trackpad, pen and touch (iPad). A mouse or trackpad click
     // takes pointer lock where there is one, so the game gets unbounded motion for
-    // mouse-look. Without it (iPad Safari; ?nolock), input is relative motion anyway
-    // (RELATIVE): games that draw their own cursor from DirectInput motion misread absolute
-    // positions. A touch then first moves the game's cursor to where the finger lands.
+    // mouse-look. Without it (iPad Safari; ?nolock: RELATIVE), the pointer's positions go as
+    // MouseTo, which user32 turns into the motion that puts a cursor the game draws itself
+    // (from relative motion, as Deus Ex does) under the pointer. Touch: a drag moves the
+    // cursor (and the view) as a trackpad would; a tap selects what is under the finger.
     dom.style.touchAction = "none";
     dom.onpointerdown = (e) => {
       debug(e);
@@ -67,6 +68,7 @@ class MessageQueue implements PadSink {
         // Without pointer lock, the button acts where the pointer is: the game's cursor is
         // put there first (see pointerTo).
         if (RELATIVE) this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), true);
+        this.lastKind = "mouse";
         return this.enqueue(e);
       }
       // A second finger: Escape (the game's menu; skips cutscenes), for touch-only devices.
@@ -78,6 +80,7 @@ class MessageQueue implements PadSink {
         // Touch as a trackpad: dragging moves the game's cursor, a tap clicks where it is.
         this.last = canvasPos(dom, e.clientX, e.clientY);
         this.tap = { at: performance.now(), moved: 0, pos: this.last };
+        this.lastKind = "touch";
         return;
       }
       this.touch(() => this.enqueue(new PointerEvent("pointermove", e)));
@@ -98,7 +101,10 @@ class MessageQueue implements PadSink {
           if (this.tap) this.tap.moved += Math.hypot(dx, dy);
           this.relative(dx / TOUCH_GAIN, dy / TOUCH_GAIN);
         } else {
-          this.relative(dx, dy);
+          // A mouse or trackpad: the game's cursor follows the pointer exactly (a 3D view
+          // turns by as much as the pointer moves). Re-found after touch input.
+          this.pointerTo(x, y, this.lastKind !== "mouse");
+          this.lastKind = "mouse";
         }
         return;
       }
@@ -162,6 +168,8 @@ class MessageQueue implements PadSink {
 
   /** A touch that may be a tap (RELATIVE): when it began, how far it has moved, where. */
   private tap: { at: number; moved: number; pos: [number, number] } | undefined;
+  /** What moved the game's cursor last (RELATIVE). */
+  private lastKind: "mouse" | "touch" | undefined;
   /** The last pointer position, canvas pixels (RELATIVE). */
   private last: [number, number] | undefined;
   /** Relative motion, in steps of at most 32 pixels (few enough for a DirectInput buffer). */
@@ -221,13 +229,14 @@ function canvasPos(canvas: HTMLCanvasElement, clientX: number, clientY: number):
 
 /** ?nolock: never take pointer lock (as on iPad Safari, which has none). */
 const NO_LOCK = new URLSearchParams(window.location.search).has("nolock") || !("requestPointerLock" in Element.prototype);
-/** Mouse input as relative motion even without pointer lock (?absolute turns it off). */
+/** Without pointer lock: pointer positions as MouseTo, touch drags as relative motion
+ * (?absolute: plain positions). */
 const RELATIVE = NO_LOCK && !new URLSearchParams(window.location.search).has("absolute");
 
-/** How far the game moves its cursor per unit of motion (Deus Ex's menus: about 2), so a
- * dragged cursor follows the finger; ?touchgain= to adjust. */
 /** Time between touch steps (?touchstep=ms): long enough for the game to see each. */
 const TOUCH_STEP_MS = Number(new URLSearchParams(window.location.search).get("touchstep") ?? 40);
+/** How far the game moves its cursor per unit of motion (Deus Ex's menus: about 2), so a
+ * dragged cursor follows the finger; ?touchgain= to adjust. */
 const TOUCH_GAIN = Number(new URLSearchParams(window.location.search).get("touchgain") ?? 2);
 /** Wheel pixels (trackpad scrolling) to a notch. */
 const WHEEL_PX = 40;
@@ -394,7 +403,7 @@ class Host implements exe.WasmHost {
           if (e.type === "pointermove") return [7, e.movementX, e.movementY, 0];
           return atCursor;
         }
-        // Motion arrives as pointerrel (listen); buttons where the guest's cursor is.
+        // Motion arrives as pointerto/pointerrel (listen); buttons where the guest's cursor is.
         if (RELATIVE) return e.type === "pointermove" ? [7, 0, 0, 0] : atCursor;
         const [x, y] = canvasPos(canvas, e.clientX, e.clientY);
         const down = e.type === "pointermove" ? 0 : 1 << button;
