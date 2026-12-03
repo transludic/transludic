@@ -535,7 +535,7 @@ fn create_renderer() -> Result<Renderer, String> {
     #[cfg(not(target_family = "wasm"))]
     let gl = egl::create()?;
     #[cfg(target_family = "wasm")]
-    let gl = remote::Gl::new(w, h);
+    let gl = remote::Gl::new();
     let r = Renderer::new(gl, w, h)?;
     // Natively the GLES device (Mesa's driver or llvmpipe); in the browser the page's WebGL.
     #[cfg(not(target_family = "wasm"))]

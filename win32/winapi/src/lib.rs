@@ -31,6 +31,7 @@ pub mod program;
 pub mod psapi;
 mod ptr;
 mod rect;
+mod resample;
 pub mod sdl2;
 pub mod shell32;
 pub mod trace;

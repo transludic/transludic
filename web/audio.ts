@@ -6,10 +6,14 @@
 // resumed on every tap, click or key until it runs. Until then the program's audio drains
 // unheard at the real-time rate (see host::Drain).
 
+import { Resampler } from "./resample.js";
+
 // Counters at the ring's start, as i32 slots: bytes written, bytes read, page playing.
 const WRITE = 0, READ = 1, RUNNING = 2;
 
 const processor = `
+const Resampler = ${Resampler.toString()};
+
 class RingPlayer extends AudioWorkletProcessor {
   constructor(options) {
     super();
@@ -17,41 +21,33 @@ class RingPlayer extends AudioWorkletProcessor {
     this.counters = new Int32Array(memory, counters, 3);
     this.samples = new Int16Array(memory, data, size >> 1);
     this.size = size;
-    this.channels = channels;
     this.frameBytes = 2 * channels;
-    this.step = rate / sampleRate; // source frames per output frame
-    this.pos = 0; // fraction of a source frame past the read counter
+    this.resampler = new Resampler(rate, sampleRate, channels);
+    // The read counter as this player last left it: if it moved since, the page skipped the ring
+    // ahead (resuming), and what the resampler holds from before doesn't lead into it.
+    this.read = undefined;
     this.stats = { frames: 0, audible: 0, underruns: 0 };
     this.lastReport = 0;
-  }
-  /** Sample c of the frame n frames past the read counter. */
-  at(read, n, c) {
-    return this.samples[((read + n * this.frameBytes) % this.size >> 1) + c] / 32768;
   }
   process(_inputs, outputs) {
     const out = outputs[0];
     const n = out[0].length;
+    const rs = this.resampler;
     const read = Atomics.load(this.counters, ${READ}) >>> 0;
+    if (read !== this.read) rs.reset();
     const avail = Math.floor(((Atomics.load(this.counters, ${WRITE}) - read) >>> 0) / this.frameBytes);
-    const need = Math.ceil(this.pos + n * this.step) + 1;
+    // The frames these n need, including the filter's lookahead past the last of them.
+    const need = rs.need(n);
     if (avail < need) {
       // Underrun: play silence and wait for more, rather than repeat stale samples.
       this.stats.underruns++;
       for (const ch of out) ch.fill(0);
+      this.read = read;
     } else {
-      let peak = 0;
-      for (let i = 0; i < n; i++) {
-        const p = this.pos + i * this.step, k = Math.floor(p), f = p - k;
-        for (let c = 0; c < out.length; c++) {
-          const sc = Math.min(c, this.channels - 1);
-          const v = this.at(read, k, sc) * (1 - f) + this.at(read, k + 1, sc) * f;
-          out[c][i] = v;
-          peak = Math.max(peak, Math.abs(v));
-        }
-      }
-      const end = this.pos + n * this.step, used = Math.floor(end);
-      this.pos = end - used;
-      Atomics.store(this.counters, ${READ}, (read + used * this.frameBytes) | 0);
+      rs.push(this.samples, (read % this.size) >> 1, need, this.size >> 1, 1 / 32768);
+      const peak = rs.render(out, n);
+      this.read = (read + need * this.frameBytes) >>> 0;
+      Atomics.store(this.counters, ${READ}, this.read | 0);
       this.stats.frames += n;
       if (peak > 1 / 256) this.stats.audible += n;
     }

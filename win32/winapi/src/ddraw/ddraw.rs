@@ -266,18 +266,39 @@ impl Surface {
         })
     }
 
+    /// This surface's pixels as the host takes them: 8-bit ones as palette indices plus the
+    /// palette's colors (the host looks them up as it draws, so a frame crosses as a quarter of
+    /// the bytes), others as RGBA. None when there is nothing to show (see to_rgba).
+    fn frame<'a>(
+        &self,
+        mem: &'a Memory,
+        palette: &Option<Rc<RefCell<Palette>>>,
+    ) -> Option<Frame<'a>> {
+        if self.bytes_per_pixel != 1 {
+            return self.to_rgba(mem, palette).map(Frame::Rgba);
+        }
+        let addr = self.pixels?;
+        let mut colors = [0u8; 1024];
+        for (c, e) in colors
+            .chunks_exact_mut(4)
+            .zip(&palette.as_ref()?.borrow().entries)
+        {
+            c.copy_from_slice(&[e.peRed, e.peGreen, e.peBlue, 0xff]);
+        }
+        let pixels = &mem[addr..][..(self.width * self.height) as usize];
+        Some(Frame::Indexed(pixels, colors))
+    }
+
     // App can write pixels to back buffer but attach palette to front buffer,
     // so take palette as an argument.
     fn update_texture(&mut self, mem: &mut Memory, palette: &Option<Rc<RefCell<Palette>>>) {
-        let Some(pixels) = self.to_rgba(mem, palette) else {
+        let Some(frame) = self.frame(mem, palette) else {
             return;
         };
         let width = self.width;
         match &mut self.target {
             Target::Window(_) => unreachable!(),
-            Target::Texture(texture) => {
-                texture.set_pixels(&pixels, width * 4);
-            }
+            Target::Texture(texture) => frame.send(texture, width),
         }
     }
 
@@ -288,7 +309,7 @@ impl Surface {
         let Target::Window(window) = &self.target else {
             return;
         };
-        let Some(pixels) = self.to_rgba(mem, &self.palette) else {
+        let Some(frame) = self.frame(mem, &self.palette) else {
             return;
         };
         let (width, height) = (self.width, self.height);
@@ -296,9 +317,9 @@ impl Surface {
         let screen = self
             .screen
             .get_or_insert_with(|| window.host.create_surface(width, height));
-        screen.set_pixels(&pixels, width * 4);
+        frame.send(screen, width);
         window.host.render(screen);
-        user32::dump_frame(&pixels, width, height);
+        user32::dump_frame(width, height, || self.to_rgba(mem, &self.palette));
     }
 
     pub fn flip(&mut self, mem: &mut Memory) {
@@ -317,6 +338,22 @@ impl Surface {
 
         let mut window = window.borrow_mut();
         window.host.render(texture);
+    }
+}
+
+/// A surface's pixels for the host (Surface::frame).
+enum Frame<'a> {
+    /// Palette indices, and the palette as R, G, B, 0xff.
+    Indexed(&'a [u8], [u8; 1024]),
+    Rgba(std::borrow::Cow<'a, [u8]>),
+}
+
+impl Frame<'_> {
+    fn send(&self, texture: &mut host::Surface, width: u32) {
+        match self {
+            Frame::Indexed(pixels, palette) => texture.set_indexed(pixels, width, palette),
+            Frame::Rgba(pixels) => texture.set_pixels(pixels, width * 4),
+        }
     }
 }
 

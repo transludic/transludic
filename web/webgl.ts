@@ -6,6 +6,8 @@
  * Commands are 32-bit words: the opcode, then its arguments (floats as their bits, objects as
  * the worker's handles, 0 for none). Bytes go as their length (0xffffffff: none) and then the
  * bytes, padded to a word. */
+import { setGameSize } from "./screen.js";
+
 export class WebGL {
   readonly gl: WebGL2RenderingContext;
   /** GL objects by the worker's handles. */
@@ -267,13 +269,20 @@ export class WebGL {
           p += 3;
           break;
         }
-        case 49: { // Canvas(width, height): the program changed resolution.
+        case 49: { // Canvas(width, height, scale): the program changed resolution.
           const c = this.canvas;
           if (c.width !== u[p]) c.width = u[p]!;
           if (c.height !== u[p + 1]) c.height = u[p + 1]!;
-          p += 2;
+          // Frames are drawn at `scale` times the program's size (?res): input positions and
+          // the remote control's are in the program's pixels (screen.ts gameSize).
+          setGameSize(c, u[p]! / u[p + 2]!, u[p + 1]! / u[p + 2]!);
+          p += 3;
           break;
         }
+        case 60: // BlitFramebuffer(source x0, y0, x1, y1, destination x0, y0, x1, y1, mask, filter)
+          gl.blitFramebuffer(i[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!, i[p + 6]!, i[p + 7]!, u[p + 8]!, u[p + 9]!);
+          p += 10;
+          break;
         default:
           throw new Error(`WebGL: unknown command ${op} at word ${p - 1 - (ptr >>> 2)} of ${len}`);
       }

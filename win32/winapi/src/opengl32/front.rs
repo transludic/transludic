@@ -548,13 +548,7 @@ fn set_cap(cap: u32, on: bool) {
     change(|g| match cap {
         GL_TEXTURE_2D => g.texturing = on,
         GL_ALPHA_TEST => g.alpha_test = on,
-        c if GLES_CAPS.contains(&c) => unsafe {
-            if on {
-                g.r.gl.enable(c)
-            } else {
-                g.r.gl.disable(c)
-            }
-        },
+        c if GLES_CAPS.contains(&c) => g.r.set_cap(c, on),
         _ => {}
     });
 }
@@ -850,14 +844,15 @@ pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
     change(|g| unsafe { g.r.gl.polygon_offset(factor, units) });
 }
 
+/// In the program's pixels, which may be drawn at a higher resolution (render.rs).
 #[win32_derive::dllexport]
 pub fn glViewport(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
-    change(|g| unsafe { g.r.gl.viewport(x, y, w, h) });
+    change(|g| g.r.viewport(x, y, w, h));
 }
 
 #[win32_derive::dllexport]
 pub fn glScissor(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
-    change(|g| unsafe { g.r.gl.scissor(x, y, w, h) });
+    change(|g| g.r.scissor(x, y, w, h));
 }
 
 #[win32_derive::dllexport]

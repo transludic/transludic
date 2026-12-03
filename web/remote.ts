@@ -2,8 +2,10 @@
 // development machine (an iPad): the page asks the server that serves it for commands (the dev
 // server's /__remote endpoints), feeds them to the program as this device's own input would be,
 // and posts back what they return (a screenshot, statistics). Commands act on the program only,
-// in the canvas's pixels. Nothing happens without the parameter, and a server without the
-// endpoints just answers the polls with errors, which are ignored.
+// in its frame's pixels (the game's: screen.ts). Nothing happens without the parameter, and a
+// server without the endpoints just answers the polls with errors, which are ignored.
+
+import { frameBox } from "./screen.js";
 
 /** What the remote control needs from the page (host.ts). */
 export interface RemoteHost {
@@ -19,7 +21,7 @@ export interface RemoteHost {
   window_?: HTMLCanvasElement;
 }
 
-/** A finger going down, moving or lifting (canvas pixels), `ms` after the previous step. */
+/** A finger going down, moving or lifting (the game's pixels), `ms` after the previous step. */
 type Touch = { type: "down" | "move" | "up"; id: number; x: number; y: number; ms?: number };
 
 export interface Shot {
@@ -136,7 +138,8 @@ export class Remote {
         const down = new Set<number>();
         for (const t of c.steps) {
           await sleep(t.ms ?? 0);
-          const r = canvas.getBoundingClientRect();
+          // The game's pixel (t.x, t.y) on the page: the frame is letterboxed in its canvas.
+          const box = frameBox(canvas);
           const type = { down: "pointerdown", move: "pointermove", up: "pointerup" }[t.type];
           if (t.type === "down") down.add(t.id);
           canvas.dispatchEvent(
@@ -144,8 +147,8 @@ export class Remote {
               pointerId: 100 + t.id,
               pointerType: "touch",
               isPrimary: t.id === Math.min(...down),
-              clientX: r.left + (t.x / canvas.width) * r.width,
-              clientY: r.top + (t.y / canvas.height) * r.height,
+              clientX: box.left + (t.x + 0.5) * box.scale,
+              clientY: box.top + (t.y + 0.5) * box.scale,
               buttons: t.type === "up" ? 0 : 1,
               bubbles: true,
             }),

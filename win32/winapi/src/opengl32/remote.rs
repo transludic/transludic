@@ -87,8 +87,10 @@ enum Op {
     ReadPixels = 47,
     /// Show the frame drawn into a framebuffer (its handle, width, height) on the canvas.
     Present = 48,
-    /// Resize the canvas (width, height).
+    /// Resize the canvas (width, height, and the scale the program's frames are drawn at).
     Canvas = 49,
+    /// glBlitFramebuffer. (Numbered apart from the ops above, which other branches extend.)
+    BlitFramebuffer = 60,
 }
 
 /// A command argument as a word.
@@ -162,17 +164,15 @@ macro_rules! calls {
 }
 
 impl Gl {
-    /// A context drawing to a canvas of this size.
-    pub fn new(width: u32, height: u32) -> Self {
-        let gl = Gl {
+    /// A context drawing to the canvas (sized with `resize_canvas`).
+    pub fn new() -> Self {
+        Gl {
             cmds: RefCell::new(Vec::new()),
             sent: RefCell::new(Vec::new()),
             slot: Cell::new(0),
             handles: Cell::new(0),
             stats: host::env_var("THESEUS_GL_STATS").map(|_| Cell::new((0, 0, 0))),
-        };
-        gl.resize_canvas(width, height);
-        gl
+        }
     }
 
     fn call(&self, op: Op, args: &[u32]) {
@@ -260,9 +260,10 @@ impl Gl {
         self.send(true);
     }
 
-    /// Resize the page's canvas (the program changed resolution).
-    pub fn resize_canvas(&self, width: u32, height: u32) {
-        self.call(Op::Canvas, &[width, height]);
+    /// Size the page's canvas for frames of this size, drawn at `scale` times the program's
+    /// (which the page needs for input positions, in the program's pixels).
+    pub fn resize_canvas(&self, width: u32, height: u32, scale: u32) {
+        self.call(Op::Canvas, &[width, height, scale]);
     }
 
     // ---- glow's HasContext, as far as render.rs uses it.
@@ -481,4 +482,7 @@ calls! {
     clear_color = ClearColor(r: f32, g: f32, b: f32, a: f32);
     clear_depth_f32 = ClearDepth(depth: f32);
     clear = Clear(mask: u32);
+    blit_framebuffer = BlitFramebuffer(
+        src_x0: i32, src_y0: i32, src_x1: i32, src_y1: i32,
+        dst_x0: i32, dst_y0: i32, dst_x1: i32, dst_y1: i32, mask: u32, filter: u32);
 }

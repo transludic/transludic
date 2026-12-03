@@ -314,6 +314,22 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// 8-bit pixels, `width` to a row, and their palette (256 entries of R, G, B and a flags
+    /// byte), shown as RGBA (headless: not at all).
+    pub fn set_indexed(&mut self, pixels: &[u8], width: u32, palette: &[u8; 1024]) {
+        if self.texture.is_null() {
+            return;
+        }
+        let rgba: Vec<u8> = pixels
+            .iter()
+            .flat_map(|&p| {
+                let c = &palette[p as usize * 4..][..3];
+                [c[0], c[1], c[2], 0xff]
+            })
+            .collect();
+        self.set_pixels(&rgba, width * 4);
+    }
+
     /// pixels are RGBA in memory
     pub fn set_pixels(&mut self, pixels: &[u8], stride: u32) {
         if self.texture.is_null() {
