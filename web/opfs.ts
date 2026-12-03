@@ -4,10 +4,17 @@
 //   files/<path>  what the program wrote, laid out like its file tree; it persists.
 //   cache/<hash>  downloaded files by the content hash in the index, so a file that changes on
 //                 the server is downloaded again. Entries the index no longer lists are deleted.
-// Files the program reads in parts (32 MB and more, host/src/fs.rs) are fetched with Range
-// requests and not cached.
+//   cache/<hash>.<n>  the n-th 1 MB chunk of a file the program reads in parts (32 MB and more,
+//                 host/src/fs.rs), fetched with a Range request the first time it's needed.
 
 type Dir = FileSystemDirectoryHandle;
+
+/** Files read in parts are fetched and kept in chunks of this size: reads scattered over a file
+ * (Unreal's package loader seeks all over a 39 MB package, thousands of times) fetch each chunk
+ * once, instead of a read-ahead window per read (1.6 GB per start), and never again. */
+const CHUNK = 1 << 20;
+/** Chunks kept in memory as well (most recently used), so reading one costs no OPFS read. */
+const CHUNKS_IN_MEMORY = 64;
 
 /** fetch with the response's body, tried again a few times when the request or its body fails
  * without an HTTP answer (a dropped connection, the COOP/COEP service worker stopped mid-response):
@@ -31,6 +38,9 @@ export class ProgramFiles {
   /** What the program wrote, by path, with its size. */
   private written = new Map<string, number>();
   private persistAsked = false;
+
+  /** Chunks of files read in parts, by "<hash>.<n>", least recently used first. */
+  private chunks = new Map<string, Uint8Array>();
 
   /** Bytes and requests fetched from the server, in all and by file (for test harnesses). */
   stats = ((globalThis as any).fileStats = { fetched: 0, requests: 0, byPath: {} as Record<string, number> });
@@ -80,11 +90,11 @@ export class ProgramFiles {
     let data: ArrayBuffer;
     if (local) {
       data = await (offset === undefined ? local : local.slice(offset, offset + len)).arrayBuffer();
+    } else if (entry && offset !== undefined && entry.hash) {
+      return this.readChunks(path, entry as { size: number; hash: string }, len, offset);
     } else if (entry) {
-      // The hash in the URL: an HTTP cache can't answer with an older version.
-      const url = `${this.base}/${path.split("/").map(encodeURIComponent).join("/")}?v=${entry.hash ?? entry.size}`;
       const range = offset === undefined ? undefined : `bytes=${offset}-${offset + len - 1}`;
-      const response = await fetchRetried(url, range ? { headers: { Range: range } } : {});
+      const response = await fetchRetried(this.url(path, entry), range ? { headers: { Range: range } } : {});
       if (!response.data) return undefined;
       data = response.data;
       this.stats.fetched += data.byteLength;
@@ -97,6 +107,61 @@ export class ProgramFiles {
       return undefined;
     }
     return data.byteLength === len ? new Uint8Array(data) : undefined;
+  }
+
+  /** The server's URL of a file. The hash in it: an HTTP cache can't answer with an older
+   * version. */
+  private url(path: string, entry: { size: number; hash?: string }): string {
+    return `${this.base}/${path.split("/").map(encodeURIComponent).join("/")}?v=${entry.hash ?? entry.size}`;
+  }
+
+  /** `len` bytes at `offset` of a file read in parts, from its chunks (see CHUNK). */
+  private async readChunks(path: string, entry: { size: number; hash: string }, len: number, offset: number) {
+    if (offset + len > entry.size) return undefined;
+    const out = new Uint8Array(len);
+    for (let at = offset; at < offset + len; ) {
+      const n = Math.floor(at / CHUNK);
+      const chunk = await this.chunk(path, entry, n);
+      if (!chunk) return undefined;
+      const from = at - n * CHUNK;
+      const take = Math.min(chunk.length - from, offset + len - at);
+      out.set(chunk.subarray(from, from + take), at - offset);
+      at += take;
+    }
+    return out;
+  }
+
+  /** Chunk `n` of a file read in parts: from memory, else the OPFS cache, else the server. */
+  private async chunk(path: string, entry: { size: number; hash: string }, n: number) {
+    const key = `${entry.hash}.${n}`;
+    const size = Math.min(CHUNK, entry.size - n * CHUNK);
+    let data = this.chunks.get(key);
+    if (data) {
+      this.chunks.delete(key); // most recently used: last
+    } else {
+      try {
+        const file = await (await this.cache.getFileHandle(key)).getFile();
+        if (file.size === size) data = new Uint8Array(await file.arrayBuffer());
+      } catch {
+        // Not cached yet.
+      }
+    }
+    if (!data) {
+      const start = n * CHUNK;
+      const response = await fetchRetried(this.url(path, entry), { headers: { Range: `bytes=${start}-${start + size - 1}` } });
+      if (!response.data) return undefined;
+      // A server that ignores Range sends the whole file.
+      const bytes = response.status === 200 ? response.data.slice(start, start + size) : response.data;
+      this.stats.fetched += response.data.byteLength;
+      this.stats.requests++;
+      this.stats.byPath[path] = (this.stats.byPath[path] ?? 0) + response.data.byteLength;
+      if (bytes.byteLength !== size) return undefined;
+      data = new Uint8Array(bytes);
+      await this.store(this.cache, key, data);
+    }
+    this.chunks.set(key, data);
+    if (this.chunks.size > CHUNKS_IN_MEMORY) this.chunks.delete(this.chunks.keys().next().value!);
+    return data;
   }
 
   /** A file the program wrote: kept, so it's there next time. */
@@ -155,7 +220,8 @@ export class ProgramFiles {
   private async prune() {
     const current = new Set([...this.index.values()].map((e) => e.hash));
     const old: string[] = [];
-    for await (const [name] of entries(this.cache)) if (!current.has(name)) old.push(name);
+    // A whole file is <hash>, a chunk <hash>.<n>.
+    for await (const [name] of entries(this.cache)) if (!current.has(name.split(".")[0])) old.push(name);
     for (const name of old) await this.cache.removeEntry(name).catch(() => {});
   }
 
