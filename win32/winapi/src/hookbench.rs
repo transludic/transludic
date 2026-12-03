@@ -3,9 +3,10 @@
 //!
 //! tc TC_HOOK=<hex address>,... makes the functions at those addresses call runtime::entry_hook
 //! on entry, which runs a lifted replacement when one is registered (runtime hooks.rs).
-//! THESEUS_LIFT=0 turns the replacements off. With either variable below set, `install` points
-//! the hook here; the forked children see the whole program state (guest memory and the host's
-//! own) and must not need other threads (only the forking thread exists in a child).
+//! THESEUS_LIFT=0 turns the replacements off (program.rs). With either variable below set,
+//! `install` points the hook here; the forked children see the whole program state (guest memory
+//! and the host's own) and must not need other threads (only the forking thread exists in a
+//! child).
 //!
 //! THESEUS_HOOKBENCH=<n>,<k>[,ab]: the n-th hooked call (t<s>,<k>: the first call s seconds
 //! after the first hooked call) forks k children one after another; each runs the function
@@ -38,9 +39,6 @@ static INSIDE: AtomicBool = AtomicBool::new(false);
 
 /// Install the hook if THESEUS_HOOKBENCH, THESEUS_DIFFTEST or THESEUS_HOOKCOUNT is set.
 pub fn install() {
-    if std::env::var("THESEUS_LIFT").is_ok_and(|v| v == "0") {
-        runtime::set_lift_enabled(false);
-    }
     let c = config();
     if c.bench.is_some() || c.diff.is_some() || c.count.is_some() {
         runtime::set_entry_hook(hook);

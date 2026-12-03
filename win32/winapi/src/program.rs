@@ -145,6 +145,11 @@ pub fn run(
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     crate::trace::init(&host::trace_spec());
+    // THESEUS_LIFT=0: lifted replacements of hooked functions off, the translations run (A/B of
+    // one build, natively or on the web).
+    if host::env_var("THESEUS_LIFT").as_deref() == Some("0") {
+        runtime::set_lift_enabled(false);
+    }
     #[cfg(not(target_family = "wasm"))]
     {
         #[cfg(target_os = "linux")]
