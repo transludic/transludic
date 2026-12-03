@@ -1,8 +1,8 @@
-//! Math functions: the `libm` crate (Rust ports of the FreeBSD code musl, and so Wine's
-//! msvcrt, also uses), except exp, log and pow (see musl.rs); plus msvcrt's error reporting as
-//! Wine's copy of musl does it: the program's matherr handler (__setusermatherr) sees each
-//! domain, singularity, overflow and underflow error, and errno is set when it doesn't take
-//! over.
+//! Math functions: the `libm` crate (Rust ports of FreeBSD's msun), except exp, log and pow
+//! (see musl.rs); plus msvcrt's error reporting: the program's matherr handler
+//! (__setusermatherr) sees each domain, singularity, overflow and underflow error, and errno
+//! is set when it doesn't take over. Which inputs are errors follows msvcrt's documented
+//! _matherr cases, as Wine's msvcrt reproduces them.
 
 use runtime::Context;
 
@@ -25,7 +25,7 @@ fn quiet(x: f64) -> f64 {
     f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000)
 }
 
-/// Report a math error (Wine's math_error) and return the result: struct _exception goes
+/// Report a math error (msvcrt's _matherr protocol) and return the result: struct _exception goes
 /// to the program's handler, which may replace retval; errno is set unless it returns
 /// nonzero.
 fn math_error(

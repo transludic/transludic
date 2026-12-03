@@ -26,7 +26,7 @@ pub(super) struct Fd {
     target: Target,
     text: bool,
     append: bool,
-    /// A Ctrl-Z or the end was reached in text mode (Wine's WX_ATEOF).
+    /// A Ctrl-Z or the end was reached in text mode: reads give 0 until a seek.
     at_eof: bool,
 }
 
@@ -226,51 +226,48 @@ fn fd_read(ctx: &mut Context, fd: i32, dst: u32, count: u32) -> Result<u32, i32>
     if !text {
         return Ok(raw as u32);
     }
-    // Wine's read_i: a "\r" ending the chunk looks at the next byte, and gives it back
-    // unless it completes a "\r\n" at the start of the output.
-    let mut j = 0;
+    // Text mode, as Microsoft documents _read: each "\r\n" becomes "\n" and Ctrl-Z ends the
+    // file. A "\r" that is the last byte read needs the next one to tell: it is read, and
+    // given back to the file unless it is the "\n".
+    let mut kept = 0;
     let mut eof = raw == 0;
-    let mut back = false;
     for i in 0..raw {
         let c = buf[i];
         if c == 0x1a {
             eof = true;
             break;
         }
-        if c == b'\r' && i + 1 == raw {
-            let mut next = [0u8];
-            match with_file(h, |file| file.read(&mut next)) {
-                Some(Ok(1)) => {
-                    if next[0] == b'\n' && j == 0 {
-                        buf[j] = b'\n';
-                        j += 1;
-                    } else {
-                        if next[0] != b'\n' {
-                            buf[j] = b'\r';
-                            j += 1;
-                        }
-                        back = true;
+        if c == b'\r' {
+            let next = if i + 1 < raw {
+                Some(buf[i + 1])
+            } else {
+                let mut one = [0u8];
+                match with_file(h, |file| file.read(&mut one)) {
+                    Some(Ok(1)) if one[0] == b'\n' => {
+                        buf[kept] = b'\n';
+                        kept += 1;
+                        continue;
                     }
+                    Some(Ok(1)) => {
+                        let _ = with_file(h, |file| file.seek(SeekFrom::Current(-1)));
+                        None
+                    }
+                    _ => None,
                 }
-                _ => {
-                    buf[j] = b'\r';
-                    j += 1;
-                }
+            };
+            if next == Some(b'\n') {
+                continue; // the "\n" comes next
             }
-        } else if c != b'\r' || buf[i + 1] != b'\n' {
-            buf[j] = c;
-            j += 1;
         }
-    }
-    if back {
-        let _ = with_file(h, |file| file.seek(SeekFrom::Current(-1)));
+        buf[kept] = c;
+        kept += 1;
     }
     if eof {
         if let Some(f) = state().fd(fd) {
             f.at_eof = true;
         }
     }
-    Ok(j as u32)
+    Ok(kept as u32)
 }
 
 fn read_full(file: &mut host::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
