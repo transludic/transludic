@@ -131,7 +131,11 @@ impl Layout {
             let base = if modules.is_empty() {
                 // The exe stays put (usually it has no relocations), unless it is a 64-bit
                 // image above 4 GB, which is rebased like the DLLs (see x64/PLAN.md).
-                u32::try_from(pe.image_base).unwrap_or(crate::exe::X64_EXE_BASE)
+                let b = u32::try_from(pe.image_base).unwrap_or(crate::exe::X64_EXE_BASE);
+                // DLLs go after it if it reaches DLL_BASE (ioquake3's 29 MB of bss does).
+                let end = (b + runtime::round_to_page(size) + 0x1000 + 0xffff) & !0xffff;
+                next_dll = next_dll.max(end);
+                b
             } else {
                 let b = next_dll;
                 // The image, its extra page, then 64K alignment like Windows.

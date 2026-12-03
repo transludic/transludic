@@ -45,12 +45,13 @@ pub fn CommandLineToArgvW(ctx: &mut Context, lpCmdLine: u32, pNumArgs: u32) -> u
                     quoted = !quoted;
                 }
                 i += 1;
-            } else {
+            } else if n > 0 {
+                // Backslashes not before a quote are literal; the next character is looked at
+                // again (it may end the argument).
                 arg.extend(std::iter::repeat_n(bs, n));
-                if i < line.len() {
-                    arg.push(line[i]);
-                    i += 1;
-                }
+            } else {
+                arg.push(line[i]);
+                i += 1;
             }
         }
         args.push(arg);

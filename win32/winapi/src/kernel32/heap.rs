@@ -144,7 +144,7 @@ win32flags! {
 
 #[win32_derive::dllexport]
 pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
-    assert!(!uFlags.contains(GMEM::MOVEABLE));
+    // Movable memory is fixed here: GlobalLock returns the handle, which is the pointer.
     let ptr = lock().process_heap.alloc(&mut ctx.memory, dwBytes);
     if uFlags.contains(GMEM::ZEROINIT) {
         ctx.memory[ptr..][..dwBytes as usize].fill(0);
