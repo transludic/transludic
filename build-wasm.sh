@@ -36,17 +36,20 @@ desired="$1"
 # CARGO_TARGET_DIR=<dir>: build elsewhere than target/, e.g. so a long wasm build doesn't hold
 # the lock native builds in target/ wait for.
 target_dir=${CARGO_TARGET_DIR:-target}
+# WASM_OUT=<dir>: where the page's modules go (default web/exe, which the dev server serves), e.g.
+# to stage a build while pages still run the one there.
+out_dir=${WASM_OUT:-web/exe}
 for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf dxp_prog rap_prog utp_prog; do
     file=$(sed -e 's/-exe//' -e 's/-/_/' <<< "$package")
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
         continue
     fi
     cargo +nightly build -F wasm_worker --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
-    wasm-bindgen --out-dir web/exe/${file} --typescript --target web --reference-types \
+    wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
         $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
     if [[ $build_mode == "--release" ]]; then
-        path=web/exe/${file}/${file}_bg.wasm
+        path=$out_dir/${file}/${file}_bg.wasm
         if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
     fi
 done
