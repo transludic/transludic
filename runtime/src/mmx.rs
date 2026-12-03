@@ -1,31 +1,41 @@
-#[derive(Default, Clone, Copy)]
+use crate::{M64, M64_ZERO};
+
+/// The MMX registers (ops/mmx.rs: a vector in wasm, a u64 elsewhere).
+#[derive(Clone, Copy)]
 pub struct MMX {
-    pub mm0: u64,
-    pub mm1: u64,
-    pub mm2: u64,
-    pub mm3: u64,
-    pub mm4: u64,
-    pub mm5: u64,
-    pub mm6: u64,
-    pub mm7: u64,
+    pub mm0: M64,
+    pub mm1: M64,
+    pub mm2: M64,
+    pub mm3: M64,
+    pub mm4: M64,
+    pub mm5: M64,
+    pub mm6: M64,
+    pub mm7: M64,
 }
 
 impl MMX {
+    const ZERO: MMX = MMX {
+        mm0: M64_ZERO,
+        mm1: M64_ZERO,
+        mm2: M64_ZERO,
+        mm3: M64_ZERO,
+        mm4: M64_ZERO,
+        mm5: M64_ZERO,
+        mm6: M64_ZERO,
+        mm7: M64_ZERO,
+    };
     pub const fn default() -> MMX {
-        MMX {
-            mm0: 0,
-            mm1: 0,
-            mm2: 0,
-            mm3: 0,
-            mm4: 0,
-            mm5: 0,
-            mm6: 0,
-            mm7: 0,
-        }
+        MMX::ZERO
     }
 }
 
-/// Moving MMX registers between function-mode locals and the CPU state; one 8-byte access per
+impl Default for MMX {
+    fn default() -> MMX {
+        MMX::ZERO
+    }
+}
+
+/// Moving MMX registers between function-mode locals and the CPU state; one access per
 /// register on both sides, for the same store-forwarding reason as `Regs::spill`.
 impl MMX {
     #[inline(always)]

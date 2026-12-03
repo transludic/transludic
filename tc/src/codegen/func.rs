@@ -40,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use iced_x86::{FlowControl, Mnemonic, OpKind};
 
 use super::dataflow::{self, Analysis, Cfg};
+use super::guards;
 use super::structure;
 use super::{CodeGen, get_reg};
 use crate::{Block, BlockType, Instr};
@@ -72,6 +73,11 @@ thread_local! {
     /// Set while gen_func_instr catches a codegen panic, whose message the panic hook (see
     /// gen_funcs) keeps out of the log; other panics are reported.
     pub(super) static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// TC_CALL_PROFILE=1: count calls at run time (runtime::call_profile).
+fn call_profile_on() -> bool {
+    std::env::var_os("TC_CALL_PROFILE").is_some()
 }
 
 fn instrs(block: &Block) -> Option<&[Instr]> {
@@ -1037,6 +1043,53 @@ impl<'a> CodeGen<'a> {
         Some(cond)
     }
 
+    /// tc --layout: the code in another module that a `call [abs]` through an import table slot
+    /// reaches (unless the program patches its imports, which the guard allows for).
+    fn iat_slot(&self, instr: &Instr) -> Option<u32> {
+        let x = &instr.iced;
+        if x.op0_kind() != OpKind::Memory
+            || x.memory_base() != iced_x86::Register::None
+            || x.memory_index() != iced_x86::Register::None
+            || x.memory_segment() != iced_x86::Register::DS
+        {
+            return None;
+        }
+        self.iat_code.get(&x.memory_displacement32()).copied()
+    }
+
+    /// A guarded direct call to `a` (guards.rs): (a, the call, the registers it may change).
+    fn guarded_call(
+        &mut self,
+        a: u32,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+    ) -> Option<(u32, String, u8)> {
+        let other = self
+            .layout
+            .and_then(|(l, me)| guards::module_at(l, a).filter(|m| m != me));
+        if let (Some(m), Some((l, _))) = (other, self.layout) {
+            // Another module's code, through its crate's exports, if it can be a dependency.
+            if !self.callable.get(m).copied().unwrap_or(false) {
+                return None;
+            }
+            let name = guards::crate_name(&l.modules[m].stem);
+            let call = format!("m_{name}::exports::x_{a:x}(ctx)");
+            self.deps_used.insert(name);
+            return Some((a, call, 0xff));
+        }
+        // Translated code of this module, past jmp thunks (as for direct calls).
+        let CallTarget::Code(c) = resolve_call(blocks, a) else {
+            return None;
+        };
+        let o = *part.owner.get(&c)?;
+        let w = if part.split.contains_key(&o) || c != o {
+            0xff
+        } else {
+            self.reg_writes.get(&o).copied().unwrap_or(0xff)
+        };
+        Some((a, format!("{}(ctx, {c:#x})", Self::func_name(o)), w))
+    }
+
     /// Code for an indirect operand (call/jmp target) as a u32 expression on local regs.
     fn indirect_target(&self, instr: &Instr) -> String {
         let expr = match instr.iced.op0_kind() {
@@ -1140,18 +1193,34 @@ impl<'a> CodeGen<'a> {
                 // pc may land in this function (switch tables); otherwise the default arm
                 // dispatches it. Flags may be live across a jump out, so spill them here.
                 let t = self.indirect_target(last);
+                // The switch table's targets; anything else leaves through dispatch (the
+                // dispatcher's default arm).
+                let mut targets = part
+                    .jump_targets
+                    .get(&last.ip.to_addr())
+                    .cloned()
+                    .unwrap_or_default();
+                targets.sort();
+                targets.dedup();
+                if call_profile_on() {
+                    let pats: Vec<String> = targets.iter().map(|t| format!("{t:#x}")).collect();
+                    let profile = format!(
+                        "call_profile(CallKind::IndirectJump, {:#x}, target);",
+                        last.iced.ip32()
+                    );
+                    let line = if pats.is_empty() {
+                        format!("{{ let target = {t}; {profile} }}")
+                    } else {
+                        format!(
+                            "{{ let target = {t}; if !matches!(target, {}) {{ {profile} }} }}",
+                            pats.join(" | ")
+                        )
+                    };
+                    self.line(line);
+                }
                 // Values on the x87 stack: a target in a sibling chunk takes them from ctx (goto).
                 let fpu_values = self.fpu_depth.get().is_some_and(|d| d > 0);
                 if mode.structured || fpu_values {
-                    // The switch table's targets; anything else leaves through dispatch (the
-                    // dispatcher's default arm).
-                    let mut targets = part
-                        .jump_targets
-                        .get(&last.ip.to_addr())
-                        .cloned()
-                        .unwrap_or_default();
-                    targets.sort();
-                    targets.dedup();
                     let arms: String = targets
                         .into_iter()
                         .map(|t| format!("{t:#x} => {{ {} }}\n", self.goto(f, part, mode, t)))
@@ -1186,26 +1255,60 @@ impl<'a> CodeGen<'a> {
                 self.line(g);
             }
             FlowControl::Call | FlowControl::IndirectCall => {
+                // Guarded direct calls (guards.rs): (expected target, call, registers it changes).
+                let mut guards: Vec<(u32, String, u8)> = Vec::new();
                 let (call, target, changes) = match (
                     flow,
                     near_target(&last.iced).map(|t| resolve_call(blocks, t)),
                 ) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
-                        Some(&o) => (
-                            format!("{}(ctx, {t:#x})", Self::func_name(o)),
-                            format!("{t:#x}"),
-                            // A call into the middle of a function: its summary doesn't apply.
-                            if part.split.contains_key(&o) || t != o {
-                                0xff
-                            } else {
-                                self.reg_writes.get(&o).copied().unwrap_or(0xff)
-                            },
-                        ),
+                        Some(&o) => {
+                            if call_profile_on() {
+                                self.line(format!(
+                                    "call_profile(CallKind::Direct, {:#x}, {t:#x});",
+                                    last.iced.ip32()
+                                ));
+                            }
+                            (
+                                format!("{}(ctx, {t:#x})", Self::func_name(o)),
+                                format!("{t:#x}"),
+                                // A call into the middle of a function: its summary doesn't apply.
+                                if part.split.contains_key(&o) || t != o {
+                                    0xff
+                                } else {
+                                    self.reg_writes.get(&o).copied().unwrap_or(0xff)
+                                },
+                            )
+                        }
                         None => (format!("ctx.dispatch({t:#x})"), format!("{t:#x}"), 0xff),
                     },
                     _ => {
                         let t = self.indirect_target(last);
                         self.line(format!("let target = {t};"));
+                        if call_profile_on() {
+                            self.line(format!(
+                                "call_profile(CallKind::Indirect, {:#x}, target);",
+                                last.iced.ip32()
+                            ));
+                        }
+                        // Expected targets: what the loader put in an import table slot, and
+                        // the profile's.
+                        let mut expected: Vec<u32> = self.iat_slot(last).into_iter().collect();
+                        for &a in self
+                            .call_guards
+                            .get(&last.iced.ip32())
+                            .into_iter()
+                            .flatten()
+                        {
+                            if !expected.contains(&a) {
+                                expected.push(a);
+                            }
+                        }
+                        for a in expected {
+                            if let Some(g) = self.guarded_call(a, part, blocks) {
+                                guards.push(g);
+                            }
+                        }
                         (
                             "ctx.dispatch(target)".to_string(),
                             "target".to_string(),
@@ -1213,8 +1316,31 @@ impl<'a> CodeGen<'a> {
                         )
                     }
                 };
-                let reload = self.reload_after(mode, changes);
-                let check = self.regmask_check(mode, last.iced.ip32(), changes);
+                let mut reload = format!("ctx.depth -= 1; {}", self.reload_after(mode, changes));
+                let mut check = self.regmask_check(mode, last.iced.ip32(), changes);
+                let mut call = call;
+                if !guards.is_empty() {
+                    // Each arm reloads what its callee may change.
+                    let ip = last.iced.ip32();
+                    let arm = |call: &str, w: u8| {
+                        let check = self.regmask_check(mode, ip, w);
+                        let check = if check.is_empty() {
+                            check
+                        } else {
+                            format!("if r == {next:#x} {{ {check} }}")
+                        };
+                        format!(
+                            "{{ let r = {call}; ctx.depth -= 1; {} {check} r }}",
+                            self.reload_after(mode, w)
+                        )
+                    };
+                    let arms: String = guards
+                        .iter()
+                        .map(|(a, c, w)| format!("{a:#x} => {}, ", arm(c, *w)))
+                        .collect();
+                    call = format!("match target {{ {arms}_ => {} }}", arm(&call, changes));
+                    (reload, check) = (String::new(), String::new());
+                }
                 self.line(format!(
                     "push32(&mut regs, &mut mem, {next:#x}); {spill} {SPILL_DF}"
                 ));
@@ -1231,7 +1357,7 @@ impl<'a> CodeGen<'a> {
                 let abi = self.abi_after(last.iced.ip32());
                 self.line(format!(
                     "if ctx.depth >= runtime::max_depth() {{ return {target}; }} \
-                     ctx.depth += 1; let ret = {call}; ctx.depth -= 1; \
+                     ctx.depth += 1; let ret = {call}; \
                      {reload} if ret != {next:#x} {{ {unwind}return ret; }} {check} {abi} {slots}"
                 ));
                 if let Some(plan) = &mode.fpu {
