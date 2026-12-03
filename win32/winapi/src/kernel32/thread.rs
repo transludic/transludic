@@ -194,3 +194,10 @@ pub fn SetThreadPriority(
 ) -> bool {
     stub!(true)
 }
+
+/// Threads start as they're created (CreateThread doesn't keep CREATE_SUSPENDED), so none is
+/// suspended: the previous suspend count is 0.
+#[win32_derive::dllexport]
+pub fn ResumeThread(_ctx: &mut Context, _hThread: u32) -> u32 {
+    0
+}

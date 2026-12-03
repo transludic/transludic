@@ -191,3 +191,103 @@ pub fn SetPriorityClass(
 ) -> bool {
     stub!(true)
 }
+
+/// Other programs (a web browser for a menu's link, a tool, a chat client): there are none, as
+/// for ShellExecute. The program sees the file as missing.
+#[win32_derive::dllexport]
+pub fn CreateProcessA(
+    ctx: &mut Context,
+    lpApplicationName: u32,
+    lpCommandLine: u32,
+    _lpProcessAttributes: u32,
+    _lpThreadAttributes: u32,
+    _bInheritHandles: bool,
+    _dwCreationFlags: u32,
+    _lpEnvironment: u32,
+    _lpCurrentDirectory: u32,
+    _lpStartupInfo: u32,
+    _lpProcessInformation: u32,
+) -> bool {
+    let s = |p: u32| {
+        if p == 0 {
+            String::new()
+        } else {
+            ctx.memory.read_str(p)
+        }
+    };
+    log::warn!(
+        "CreateProcess({:?}, {:?}): no other programs",
+        s(lpApplicationName),
+        s(lpCommandLine)
+    );
+    kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+    false
+}
+
+#[win32_derive::dllexport]
+pub fn CreateProcessW(
+    ctx: &mut Context,
+    lpApplicationName: u32,
+    lpCommandLine: u32,
+    _lpProcessAttributes: u32,
+    _lpThreadAttributes: u32,
+    _bInheritHandles: bool,
+    _dwCreationFlags: u32,
+    _lpEnvironment: u32,
+    _lpCurrentDirectory: u32,
+    _lpStartupInfo: u32,
+    _lpProcessInformation: u32,
+) -> bool {
+    let s = |p: u32| {
+        if p == 0 {
+            String::new()
+        } else {
+            ctx.memory.read_wstr(p).to_string_lossy()
+        }
+    };
+    log::warn!(
+        "CreateProcess({:?}, {:?}): no other programs",
+        s(lpApplicationName),
+        s(lpCommandLine)
+    );
+    kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+    false
+}
+
+/// No process was ever started (CreateProcess), so no handle is one.
+#[win32_derive::dllexport]
+pub fn GetExitCodeProcess(_ctx: &mut Context, _hProcess: u32, _lpExitCode: u32) -> bool {
+    kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    false
+}
+
+/// Pipes connect to other programs' standard streams (CreateProcess): not supported.
+#[win32_derive::dllexport]
+pub fn CreatePipe(
+    _ctx: &mut Context,
+    _hReadPipe: u32,
+    _hWritePipe: u32,
+    _lpPipeAttributes: u32,
+    _nSize: u32,
+) -> bool {
+    kernel32::set_last_error(ERROR_NOT_SUPPORTED);
+    false
+}
+
+#[win32_derive::dllexport]
+pub fn PeekNamedPipe(
+    _ctx: &mut Context,
+    _hNamedPipe: u32,
+    _lpBuffer: u32,
+    _nBufferSize: u32,
+    _lpBytesRead: u32,
+    _lpTotalBytesAvail: u32,
+    _lpBytesLeftThisMessage: u32,
+) -> bool {
+    kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    false
+}
+
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_SUPPORTED: u32 = 50;

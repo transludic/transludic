@@ -645,3 +645,28 @@ mod tests {
         }
     }
 }
+
+/// One program: no other process to keep out of a file's byte range.
+#[win32_derive::dllexport]
+pub fn LockFile(
+    _ctx: &mut Context,
+    _hFile: u32,
+    _dwFileOffsetLow: u32,
+    _dwFileOffsetHigh: u32,
+    _nNumberOfBytesToLockLow: u32,
+    _nNumberOfBytesToLockHigh: u32,
+) -> bool {
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn UnlockFile(
+    _ctx: &mut Context,
+    _hFile: u32,
+    _dwFileOffsetLow: u32,
+    _dwFileOffsetHigh: u32,
+    _nNumberOfBytesToUnlockLow: u32,
+    _nNumberOfBytesToUnlockHigh: u32,
+) -> bool {
+    true
+}
