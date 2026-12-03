@@ -2,11 +2,16 @@
 //! va_list.
 //!
 //! Provenance: `format` is a Rust port of FreeBSD libc's format engine,
-//! lib/libc/stdio/vfprintf.c (`__vfprintf`), BSD-3-Clause (notice below): its conversion
-//! switch and its output layout (blank padding, sign, 0x prefix, zero padding, precision
-//! zeros, the text, the floating-point digit layout, left-adjust padding). Float digits come
-//! from Rust's exact float formatting instead of dtoa. Added for msvcrt.dll, following
-//! Microsoft's documentation and what Windows does in Wine's msvcrt conformance tests:
+//! lib/libc/stdio/vfprintf.c (`__vfprintf`), and `ujtoa` of __ujtoa in printfcommon.h, both
+//! BSD-3-Clause (notice below): the conversion switch and the output layout (blank padding,
+//! sign, 0x prefix, zero padding, precision zeros, the text, the floating-point digit layout,
+//! left-adjust padding). One engine serves the wide functions too (vfwprintf.c is the same
+//! code over wchar_t). Float digits come from Rust's exact float formatting instead of dtoa;
+//! %a (`hex_float`) is written for msvcrt's form, not taken from FreeBSD. Unlike Microsoft's
+//! msvcrt, which prints at most 17 significant digits and then zeros ("%.20f" of 0.1 is
+//! 0.10000000000000001000), all digits are exact. Added for msvcrt.dll, following
+//! Microsoft's documentation, what Windows does in Wine's msvcrt conformance tests, and
+//! where those say nothing, Microsoft's MSVCRT.dll 5.00.7303 (32-bit, run under Wine):
 //! - size prefixes I64, I32, I (pointer-sized), z and t only before an integer conversion,
 //!   hh as h, L/F/N ignored, w (wide); flags, width, precision and size in that order;
 //! - %s/%c narrow and %S/%C wide in the narrow functions, the other way around in the wide
