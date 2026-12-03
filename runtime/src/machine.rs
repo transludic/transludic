@@ -234,6 +234,15 @@ impl Context {
         }
     }
 
+    /// `dispatch` for exits translated code rarely takes (an entry point or jump target it
+    /// doesn't know): out of line, so the 26k such sites in Deus Ex don't each carry the
+    /// inlined fast path.
+    #[cold]
+    #[inline(never)]
+    pub fn dispatch_cold(&mut self, pc: u32) -> u32 {
+        self.dispatch(pc)
+    }
+
     #[cold]
     #[inline(never)]
     fn dispatch_slow(&mut self, pc: u32) -> u32 {

@@ -11,7 +11,7 @@
 //!     loop {
 //!         match pc {
 //!             0x... => { ...block...; pc = <successor>; }
-//!             _ => { regs.spill(&mut ctx.cpu.regs); return ctx.dispatch(pc); }
+//!             _ => { regs.spill(&mut ctx.cpu.regs); return ctx.dispatch_cold(pc); }
 //!         }
 //!     }
 //! }
@@ -1662,8 +1662,8 @@ impl<'a> CodeGen<'a> {
         let spill = self.spill_full(mode);
         let (name, e) = (Self::func_name(f.entry), f.entry);
         // An unknown entry (not a block of this function) is dispatched, as by the dispatcher.
-        let unknown = format!("{spill} return ctx.dispatch(entry);");
-        let dispatch = format!("{spill} return ctx.dispatch(pc);");
+        let unknown = format!("{spill} return ctx.dispatch_cold(entry);");
+        let dispatch = format!("{spill} return ctx.dispatch_cold(pc);");
         let layout = match structure::structure(e, &code, &dispatch, Some(&unknown)) {
             Ok(l) => l,
             Err(why) => {
@@ -1752,7 +1752,7 @@ impl<'a> CodeGen<'a> {
             let c: Vec<&str> = c.lines().map(|l| l.trim_end()).collect();
             self.line(format!("{b:#x} => {{\n{}\n}}", c.join("\n")));
         }
-        self.line(format!("_ => {{ {spill} return ctx.dispatch(pc); }}"));
+        self.line(format!("_ => {{ {spill} return ctx.dispatch_cold(pc); }}"));
         self.line("} }");
         self.line("}\n");
         Some(())
@@ -1853,7 +1853,7 @@ impl<'a> CodeGen<'a> {
             // Most likely a computed jump into a sibling chunk: go through the trampoline.
             self.line(format!("_ => {{ {spill} return pc; }}"));
         } else {
-            self.line(format!("_ => {{ {spill} return ctx.dispatch(pc); }}"));
+            self.line(format!("_ => {{ {spill} return ctx.dispatch_cold(pc); }}"));
         }
         self.line("} }");
         self.line("}\n");
