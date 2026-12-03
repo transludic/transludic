@@ -8,6 +8,7 @@ import { TouchControls, touchLayoutFor } from "./touchui.js";
 import { ProgramFiles } from "./opfs.js";
 import { WebGL } from "./webgl.js";
 import { Telemetry } from "./telemetry.js";
+import { Remote, type Shot } from "./remote.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -216,6 +217,10 @@ class MessageQueue implements PadSink {
    * there (host::Message::MouseTo); `home` re-finds it first. */
   private pointerTo(x: number, y: number, home: boolean) {
     this.enqueue(new CustomEvent("pointerto", { detail: [x, y, home ? 1 : 0] }));
+  }
+  /** The remote control's cursor (remote.ts), at canvas pixel (x, y). */
+  cursorTo(x: number, y: number, home = true) {
+    this.pointerTo(x, y, home);
   }
 
   // PadSink: a gamepad's input (gamepad.ts), as keys and mouse buttons the program knows.
@@ -452,6 +457,16 @@ class Host implements exe.WasmHost {
   /** ?telemetry: measurements posted to the server (telemetry.ts). */
   telemetry: Telemetry | undefined;
 
+  /** Screenshots asked for (?remote, remote.ts), answered with the next frame drawn: a WebGL
+   * canvas can only be read in the task that drew it (gl_run). */
+  private captures: ((shot: Shot) => void)[] = [];
+  capture(): Promise<Shot> {
+    const canvas = this.window_;
+    if (!canvas) return Promise.reject(new Error("no window yet"));
+    if (canvas !== this.glCanvas) return Promise.resolve(shotOf(canvas));
+    return new Promise((ok) => this.captures.push(ok));
+  }
+
   /** A start-up milestone, from the page or the worker (worker.ts). */
   mark(name: string, ms?: number): void {
     this.telemetry?.mark(name, ms);
@@ -682,6 +697,10 @@ class Host implements exe.WasmHost {
         });
       }
       this.webgl?.run(ptr, len);
+      if (frame && this.captures.length && this.glCanvas) {
+        const shot = shotOf(this.glCanvas);
+        for (const ok of this.captures.splice(0)) ok(shot);
+      }
     } catch (e) {
       console.error(e);
       this.console_write(`${e}\n`);
@@ -709,6 +728,11 @@ class Host implements exe.WasmHost {
       }
     }
   }
+}
+
+/** A canvas as a JPEG, for the remote control. */
+function shotOf(canvas: HTMLCanvasElement): Shot {
+  return { url: canvas.toDataURL("image/jpeg", 0.85), width: canvas.width, height: canvas.height };
 }
 
 /// Programs to run, chosen with `?exe=`, with their start parameters.
@@ -781,6 +805,8 @@ async function main() {
   // ?log: the program's log over a full-screen game (index.html).
   if (params.has("log")) document.body.classList.add("log");
   if (params.has("telemetry")) host.telemetry = new Telemetry("./__telemetry");
+  // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
+  if (params.has("remote")) new Remote(host, "./__remote");
   // Safari ignores user-scalable=no: a pinch or double tap can still zoom the page and leave
   // part of the game off screen. Its own gesture events can be cancelled.
   for (const type of ["gesturestart", "gesturechange", "dblclick"]) {
