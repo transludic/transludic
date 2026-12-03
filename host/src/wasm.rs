@@ -673,8 +673,24 @@ impl WebHostSendChannel {
         send_to_host(msg, args, buf.as_ptr() as *mut i32 as u32);
         let start = now_ms();
         #[cfg(feature = "wasm_worker")]
-        unsafe {
-            std::arch::wasm32::memory_atomic_wait32(buf.as_ptr() as *mut _, 0, -1);
+        {
+            // The answer is a nonzero first word (the page's finishSync). A wait can end before
+            // it's there; taken for the answer, a file read failed ("no such file") and the
+            // page's late answer landed in a stack frame that was gone. So: wait until it is.
+            let first = unsafe { &*(buf.as_ptr() as *const std::sync::atomic::AtomicI32) };
+            let mut early = 0;
+            while first.load(Ordering::Acquire) == 0 {
+                unsafe {
+                    std::arch::wasm32::memory_atomic_wait32(buf.as_ptr() as *mut _, 0, -1);
+                }
+                if first.load(Ordering::Acquire) == 0 {
+                    early += 1;
+                }
+            }
+            if early > 0 {
+                let text = format!("host: {msg}: woke {early} time(s) before the page's answer\n");
+                self.console_write(text.as_bytes());
+            }
         }
         note_wait(now_ms() - start);
 
