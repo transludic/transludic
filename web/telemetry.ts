@@ -34,6 +34,13 @@ export class Telemetry {
     addEventListener("unhandledrejection", (e) => this.push({ kind: "error", message: String(e.reason) }));
     // A hidden tab's timers and frames slow down: mark it, so those windows aren't misread.
     document.addEventListener("visibilitychange", () => this.push({ kind: "visibility", state: document.visibilityState }));
+    // Page zoom and resizes (rotation, Safari's bars): what the player actually sees.
+    const viewport = () => {
+      const v = visualViewport;
+      this.push({ kind: "viewport", inner: [innerWidth, innerHeight], ...(v ? { scale: +v.scale.toFixed(3), visible: [Math.round(v.width), Math.round(v.height)], offset: [Math.round(v.offsetLeft), Math.round(v.offsetTop)] } : {}) });
+    };
+    visualViewport?.addEventListener("resize", viewport);
+    addEventListener("resize", viewport);
     navigator.storage?.estimate?.().then((s) => this.push({ kind: "storage", usage: s.usage, quota: s.quota }));
     setInterval(() => this.summarize(), SUMMARY_MS);
     // The last window, when the tab goes away (sendBeacon survives the page closing).

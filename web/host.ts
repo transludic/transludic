@@ -669,6 +669,11 @@ async function main() {
   // ?log: the program's log over a full-screen game (index.html).
   if (params.has("log")) document.body.classList.add("log");
   if (params.has("telemetry")) host.telemetry = new Telemetry("./__telemetry");
+  // Safari ignores user-scalable=no: a pinch or double tap can still zoom the page and leave
+  // part of the game off screen. Its own gesture events can be cancelled.
+  for (const type of ["gesturestart", "gesturechange", "dblclick"]) {
+    document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
+  }
   const name = params.get("exe") ?? "mine";
   const program = PROGRAMS.get(name);
   if (!program) {
