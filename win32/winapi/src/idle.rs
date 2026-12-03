@@ -10,8 +10,9 @@
 //!
 //! A poll (PeekMessage finding no message, a clock read) waits when the program has done
 //! nothing but poll for a while: since the last frame it showed, message it got or file it read
-//! (`progress`), its polls have come close together (its own time between two polls at most
-//! `gap` for PeekMessage, `clock_gap` for a clock read; a longer stretch is work) for at least
+//! (`progress`), its polls have come close together (its own time between two polls, not
+//! counting what PeekMessage itself runs, at most `gap` for PeekMessage, `clock_gap` for a
+//! clock read; a longer stretch is work) for at least
 //! `spin`. Other calls in between don't count: Red Alert's loop also asks for the cursor (3
 //! times), the keys and its sound buffers' positions. The wait is short, so the program sees
 //! what it waits for as soon as it would have spinning: it ends when the next timer callback is
@@ -206,45 +207,74 @@ pub fn progress(what: Progress) {
     }
 }
 
+fn enabled() -> bool {
+    let config = &*CONFIG;
+    config.on || config.stats
+}
+
+thread_local! {
+    /// When the running PeekMessage began (host µs).
+    static PEEK_ENTERED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// PeekMessage begins: the program's own time since its last poll ends here. What PeekMessage
+/// itself does (timer callbacks, mixing sound) isn't the program's time between polls.
+#[inline]
+pub fn peek_enter() {
+    // Not from a timer callback's PeekMessage, inside the program's.
+    if enabled() && !crate::winmm::in_timer() {
+        PEEK_ENTERED.set(now_us());
+    }
+}
+
 /// PeekMessage found nothing to do. If the program has been spinning, wait (see the module
 /// comment) and return true: PeekMessage then looks again.
 pub fn peek() -> bool {
-    let config = &*CONFIG;
-    if !config.on && !config.stats {
-        return false;
+    enabled() && poll(Poll::Peek, PEEK_ENTERED.get(), now_us())
+}
+
+/// PeekMessage returns: the program's time to the next poll begins.
+#[inline]
+pub fn peek_leave() {
+    if enabled() && !crate::winmm::in_timer() {
+        STREAK.with(|s| {
+            let mut streak = s.get();
+            streak.last = now_us();
+            s.set(streak);
+        });
     }
-    poll(Poll::Peek, now_us())
 }
 
 /// A clock read (timeGetTime, GetTickCount, QueryPerformanceCounter): the host's time (ns), read
 /// after waiting if the program has been spinning.
 pub fn clock_ns() -> u64 {
     let now = host::host().time_ns();
-    let config = &*CONFIG;
-    if !config.on && !config.stats {
+    if !enabled() {
         return now;
     }
-    if poll(Poll::Clock, now / 1000) {
+    if poll(Poll::Clock, now / 1000, now / 1000) {
         host::host().time_ns()
     } else {
         now
     }
 }
 
-fn poll(what: Poll, now: u64) -> bool {
+/// A poll that began at `entered` and found nothing to do at `now` (host µs).
+fn poll(what: Poll, entered: u64, now: u64) -> bool {
     let config = &*CONFIG;
     // A timer callback runs on the program's thread here: it can't wait for its own tick.
     if crate::winmm::in_timer() {
         return false;
     }
     let mut streak = STREAK.get();
-    let gap = now.saturating_sub(streak.last);
+    let gap = entered.saturating_sub(streak.last);
     let l = config.limits;
     let gap_limit = match what {
         Poll::Peek => l.gap_us,
         Poll::Clock => l.clock_gap_us,
     };
-    let (spinning, ended) = streak.poll(now, l.spin_us, gap_limit);
+    let (spinning, ended) = streak.poll(entered, l.spin_us, gap_limit);
+    streak.last = now;
     if config.stats {
         record(what, now, gap, ended.unwrap_or(0));
     }

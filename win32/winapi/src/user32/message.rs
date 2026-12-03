@@ -502,15 +502,17 @@ pub fn PeekMessageA(
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
     let peek = |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove);
+    crate::idle::peek_enter();
     let msg = match peek(ctx) {
-        Some(msg) => msg,
+        Some(msg) => Some(msg),
         // Nothing to do. A program that keeps asking waits a little (crate::idle), then gets
         // whatever came meanwhile: input, or a timer's callback run.
-        None if crate::idle::peek() => match peek(ctx) {
-            Some(msg) => msg,
-            None => return false,
-        },
-        None => return false,
+        None if crate::idle::peek() => peek(ctx),
+        None => None,
+    };
+    crate::idle::peek_leave();
+    let Some(msg) = msg else {
+        return false;
     };
     crate::idle::progress(crate::idle::Progress::Message);
     lpMsg.write(&mut ctx.memory, msg).unwrap();
