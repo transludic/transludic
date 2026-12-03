@@ -1008,6 +1008,35 @@ impl<'a> CodeGen<'a> {
         self.buf.push_str(&check);
     }
 
+    /// A signed jcc right after `cmp a, b`: compare a and b as signed integers. Through the
+    /// flags (SF == OF) LLVM computes the sign and the overflow of a - b, six instructions
+    /// where one compare does. The flags are still set for anyone else reading them.
+    /// TC_CMP=check evaluates both and checks they agree (runtime::check_cmp).
+    fn cmp_cond(&self, body: &[Instr], jcc: &Instr) -> Option<String> {
+        let m = jcc.iced.mnemonic();
+        let op = match m {
+            Mnemonic::Jl => "<",
+            Mnemonic::Jge => ">=",
+            Mnemonic::Jg => ">",
+            Mnemonic::Jle => "<=",
+            _ => return None,
+        };
+        let cmp = &body.last()?.iced;
+        if cmp.mnemonic() != Mnemonic::Cmp {
+            return None;
+        }
+        let size = super::op_size(cmp, 0);
+        let (a, b) = (self.get_op(cmp, 0), self.get_op(cmp, 1));
+        let mut cond = format!("((({a}) as i{size}) {op} (({b}) as i{size}))")
+            .replace("ctx.memory.", "mem.")
+            .replace("ctx.cpu.regs", "regs");
+        if std::env::var("TC_CMP").as_deref() == Ok("check") {
+            let flags = jcc_cond(m)?;
+            cond = format!("check_cmp({cond}, {flags}, {:#x})", jcc.iced.ip32());
+        }
+        Some(cond)
+    }
+
     /// Code for an indirect operand (call/jmp target) as a u32 expression on local regs.
     fn indirect_target(&self, instr: &Instr) -> String {
         let expr = match instr.iced.op0_kind() {
@@ -1080,7 +1109,7 @@ impl<'a> CodeGen<'a> {
                 "{{ regs.ecx = regs.ecx.wrapping_sub(1); regs.ecx != 0 && {} }}",
                 flag("ZF")
             )),
-            _ => jcc_cond(m),
+            _ => self.cmp_cond(body, last).or_else(|| jcc_cond(m)),
         };
         let spill = self.spill_at(mode, last.iced.ip32());
         match flow {
