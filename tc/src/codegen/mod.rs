@@ -682,7 +682,7 @@ out.copy_from_slice(bytes);",
                 // their storage before the entry point runs.
                 for imp in module.imports.iter().filter(|i| i.data && !i.module) {
                     self.line(format!(
-                        "winapi::register_data_import({:#x}, {:?}, {:?});",
+                        "runtime::register_data_import({:#x}, {:?}, {:?});",
                         imp.iat_addr, imp.dll, imp.func
                     ));
                 }

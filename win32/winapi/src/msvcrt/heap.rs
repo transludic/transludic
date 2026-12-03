@@ -6,13 +6,18 @@ use runtime::Context;
 
 use crate::kernel32;
 
-/// Allocate `size` bytes, 16-byte aligned (0 for an impossible size).
+/// Allocate `size` bytes, 16-byte aligned; 0 (errno ENOMEM) if the heap can't.
 pub(super) fn alloc(ctx: &mut Context, size: u32) -> u32 {
-    let Some(total) = size.checked_add(16) else {
+    let raw = size.checked_add(16).and_then(|total| {
+        kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, total)
+    });
+    let Some(raw) = raw else {
+        super::set_errno(ctx, super::ENOMEM);
         return 0;
     };
     // The heap's blocks are 8-byte aligned: 8 or 16 bytes of room before the aligned address.
-    let raw = kernel32::lock().process_heap.alloc(&mut ctx.memory, total);
     let p = (raw + 8 + 15) & !15;
     ctx.memory.write::<u32>(p - 8, raw);
     ctx.memory.write::<u32>(p - 4, size);
@@ -38,7 +43,7 @@ pub fn malloc(ctx: &mut Context, size: u32) -> u32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn calloc(ctx: &mut Context, count: u32, size: u32) -> u32 {
     let Some(total) = count.checked_mul(size) else {
-        super::set_errno(ctx, 12); // ENOMEM
+        super::set_errno(ctx, super::ENOMEM);
         return 0;
     };
     let p = alloc(ctx, total);

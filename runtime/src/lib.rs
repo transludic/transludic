@@ -15,7 +15,7 @@ pub use hookbench::{entry_hook, set_entry_hook};
 pub mod interrupt;
 pub use interrupt::max_depth;
 
-pub use exe::{EXEData, ModuleData};
+pub use exe::{EXEData, ModuleData, register_data_import, take_data_imports};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{FPU, f64_to_f80, f80_to_f64, fpu_stack_overflow, fpu_stack_underflow};
 pub use machine::{BlockCache, CPU, Context};

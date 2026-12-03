@@ -72,7 +72,7 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("ddraw", ddraw::IDirectDrawSurface7::EXPORTS),
 ];
 
-pub use data_imports::{DATA_EXPORTS, is_data_export, register_data_import};
+pub use data_imports::{DATA_EXPORTS, is_data_export};
 pub use dllexport::{ABIReturn, FromABIParam, win64_home};
 pub use handle::{HANDLE, Handles};
 pub use point::POINT;

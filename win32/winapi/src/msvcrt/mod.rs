@@ -176,6 +176,7 @@ const ENOENT: i32 = 2;
 const EBADF: i32 = 9;
 const EACCES: i32 = 13;
 const EEXIST: i32 = 17;
+const ENOMEM: i32 = 12;
 const EINVAL: i32 = 22;
 const EDOM: i32 = 33;
 const ERANGE: i32 = 34;

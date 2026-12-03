@@ -100,14 +100,13 @@ pub fn __setusermatherr(_ctx: &mut Context, handler: u32) {
     state().matherr = handler;
 }
 
-/// Wine's value on x86-64: every exception masked (_EM_DENORMAL too), round to nearest.
-const CONTROL_DEFAULT: u32 = 0x8001f;
-
+/// The initial control word, as Wine reports it: every exception masked (_EM_DENORMAL too),
+/// round to nearest, and for 32-bit code the x87's 53-bit precision (_PC_53).
 #[win32_derive::dllexport(cdecl)]
-pub fn _controlfp(_ctx: &mut Context, new: u32, mask: u32) -> u32 {
+pub fn _controlfp(ctx: &mut Context, new: u32, mask: u32) -> u32 {
     let mut st = state();
     if st.control_word == 0 {
-        st.control_word = CONTROL_DEFAULT;
+        st.control_word = if ctx.cpu.long_mode { 0x8001f } else { 0x9001f };
     }
     st.control_word = (st.control_word & !mask) | (new & mask);
     st.control_word
