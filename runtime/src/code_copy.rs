@@ -8,9 +8,9 @@
 //! That is only right while the copy is byte-identical to its source: position-independent
 //! code with no patched-in constants. The first call into a copy checks this.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
-use crate::Context;
+use crate::{Context, FuncFn};
 
 struct CodeCopy {
     dst: u32,
@@ -20,6 +20,37 @@ struct CodeCopy {
 }
 
 static COPIES: Mutex<Vec<CodeCopy>> = Mutex::new(Vec::new());
+
+/// The 4 KiB pages that hold translated code, as a bitmap over the address space (128 KiB).
+/// Nearly every `rep movs` copies data, and one load turns those away. Before it, a test
+/// against the first and last block address let most of them through to a binary search
+/// over every translated block, which took about 90% of `rep movs`' samples in Deus Ex.
+struct CodePages {
+    /// The function table the bitmap describes (a program has one).
+    table: usize,
+    bits: Box<[u64]>,
+}
+
+static CODE_PAGES: OnceLock<CodePages> = OnceLock::new();
+
+impl CodePages {
+    fn new(funcs: &[(u32, FuncFn)]) -> Self {
+        let mut bits = vec![0u64; 1 << 14].into_boxed_slice();
+        for &(addr, _) in funcs {
+            let page = (addr >> 12) as usize;
+            bits[page / 64] |= 1 << (page % 64);
+        }
+        CodePages {
+            table: funcs.as_ptr() as usize,
+            bits,
+        }
+    }
+
+    fn has_code(&self, addr: u32) -> bool {
+        let page = (addr >> 12) as usize;
+        self.bits[page / 64] & (1 << (page % 64)) != 0
+    }
+}
 
 /// Note that `len` bytes at `dst` are a copy of the code at `src`. Replaces any earlier copy
 /// the range overlaps.
@@ -58,10 +89,8 @@ impl Context {
     /// entry of a translated function.
     #[inline]
     pub(crate) fn note_copy(&self, dst: u32, len: u32, src: u32) {
-        let (Some(first), Some(last)) = (self.funcs.first(), self.funcs.last()) else {
-            return;
-        };
-        if src < first.0 || src > last.0 {
+        let pages = CODE_PAGES.get_or_init(|| CodePages::new(self.funcs));
+        if pages.table == self.funcs.as_ptr() as usize && !pages.has_code(src) {
             return;
         }
         if self
@@ -71,6 +100,27 @@ impl Context {
         {
             log::info!("code at {src:#x} copied to {dst:#x} ({len} bytes)");
             record(dst, len, src);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(_: &mut Context, pc: u32) -> u32 {
+        pc
+    }
+
+    #[test]
+    fn code_pages() {
+        let funcs: &[(u32, FuncFn)] = &[(0x401000, f), (0x401ff0, f), (0x1062_0dc0, f)];
+        let pages = CodePages::new(funcs);
+        for a in [0x401000, 0x401fff, 0x1062_0000, 0x1062_0dc0, 0x1062_0fff] {
+            assert!(pages.has_code(a), "{a:#x}");
+        }
+        for a in [0, 0x400fff, 0x402000, 0x1062_1000, 0xffff_f000] {
+            assert!(!pages.has_code(a), "{a:#x}");
         }
     }
 }
