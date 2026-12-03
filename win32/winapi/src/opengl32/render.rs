@@ -128,16 +128,18 @@ fn scale_for(width: u32, height: u32) -> u32 {
         return 1;
     };
     let k = match v.split_once('x') {
+        // (A display smaller than the program's size: 1.)
         Some((w, h)) => match (w.parse::<u32>(), h.parse::<u32>()) {
-            (Ok(w), Ok(h)) => (w / width.max(1)).min(h / height.max(1)),
-            _ => 0,
+            (Ok(w), Ok(h)) => Some((w / width.max(1)).min(h / height.max(1)).max(1)),
+            _ => None,
         },
-        None => v.parse().unwrap_or(0),
+        None => v.parse().ok().filter(|&k| k > 0),
     };
-    if k == 0 {
+    let Some(k) = k else {
         log::warn!("THESEUS_GL_SCALE={v}: drawing at 1x");
-    }
-    k.clamp(1, MAX)
+        return 1;
+    };
+    k.min(MAX)
 }
 
 /// New storage of this format and size for an attachment of the bound framebuffer.

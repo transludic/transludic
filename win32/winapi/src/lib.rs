@@ -6,15 +6,18 @@ pub mod advapi32;
 pub mod bitmap_format;
 mod com;
 pub mod comctl32;
+pub mod comdlg32;
 pub mod ddraw;
 pub mod dinput;
 mod dllexport;
 pub mod dsound;
 pub mod gdi32;
+mod gil;
 mod handle;
 mod heap;
 #[cfg(target_os = "linux")]
 pub mod hookbench;
+pub mod imm32;
 pub mod kernel32;
 mod locked_state;
 pub mod msacm32;
@@ -25,10 +28,12 @@ mod point;
 pub mod program;
 mod ptr;
 mod rect;
+mod resample;
 pub mod shell32;
 pub mod trace;
 pub mod user32;
 pub mod winmm;
+pub mod wsock32;
 
 /// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
 /// instead of importing statically. The translator reserves a callable address

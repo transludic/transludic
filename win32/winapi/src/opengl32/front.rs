@@ -45,6 +45,9 @@ pub struct Gl {
     matrix_mode: u32,
     modelview: [f32; 16],
     projection: [f32; 16],
+    /// glDepthRange with near > far, which WebGL refuses (INVALID_OPERATION): the range is set
+    /// the right way round and clip-space z negated, which maps depth the same way.
+    flip_depth: bool,
     color: [f32; 4],
     uv: [f32; 2],
     /// Between glBegin and glEnd: the mode and the vertices so far.
@@ -101,6 +104,7 @@ impl Gl {
             matrix_mode: GL_MODELVIEW,
             modelview: IDENTITY,
             projection: IDENTITY,
+            flip_depth: false,
             color: [1.; 4],
             uv: [0.; 2],
             immediate: None,
@@ -117,8 +121,14 @@ impl Gl {
         if self.pending.is_empty() {
             return;
         }
+        let mut mvp = mul(&self.projection, &self.modelview);
+        if self.flip_depth {
+            for i in [2, 6, 10, 14] {
+                mvp[i] = -mvp[i]; // row 2 (z) of the column-major matrix
+            }
+        }
         let d = Draw {
-            mvp: mul(&self.projection, &self.modelview),
+            mvp,
             texture: self.texturing.then_some(self.bound),
             alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
             alpha_ref: self.alpha_ref,
@@ -221,6 +231,7 @@ fn read_f32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
 /// Present the frame.
 pub fn swap_buffers(ctx: &mut Context) {
     stats(None);
+    fps_log();
     with(|g| g.flush());
     present(ctx);
     follow_window_size();
@@ -500,6 +511,37 @@ fn format_bytes(format: u32, ty: u32) -> Option<u32> {
     }
 }
 
+/// THESEUS_FPS_LOG: the number of frames presented so far, logged about once a second with the
+/// host clock (ms since start), to line frames up with outside counters (`perf stat -I`).
+fn fps_log() {
+    use std::cell::Cell;
+    thread_local! {
+        static ON: bool = host::env_var("THESEUS_FPS_LOG").is_some();
+        static STATE: Cell<(u64, u32)> = const { Cell::new((0, 0)) }; // frames, last line (ms)
+    }
+    if !ON.with(|on| *on) {
+        return;
+    }
+    STATE.with(|s| {
+        let (frames, last) = s.get();
+        let now = host::host().time();
+        // The first frame's wall-clock time, to time startup against the launch (natively).
+        #[cfg(not(target_family = "wasm"))]
+        if frames == 0 {
+            let epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            log::info!("fps-log: first frame at epoch {:.3} s", epoch.as_secs_f64());
+        }
+        if now.wrapping_sub(last) >= 1000 {
+            log::info!("fps-log: {} frames at {now} ms", frames + 1);
+            s.set((frames + 1, now));
+        } else {
+            s.set((frames + 1, last));
+        }
+    });
+}
+
 /// THESEUS_GL_STATS: texture uploads (calls, texels) per frame, logged every 100 frames.
 fn stats(event: Option<u64>) {
     use std::cell::Cell;
@@ -680,7 +722,12 @@ pub fn glDepthMask(_ctx: &mut Context, m: u32) {
 
 #[win32_derive::dllexport]
 pub fn glDepthRange(_ctx: &mut Context, n: f64, f: f64) {
-    change(|g| unsafe { g.r.gl.depth_range_f32(n as f32, f as f32) });
+    // Unreal Tournament's OpenGLDrv sets near > far; WebGL allows only near <= far (see
+    // Gl::flip_depth).
+    change(|g| unsafe {
+        g.flip_depth = n > f;
+        g.r.gl.depth_range_f32(n.min(f) as f32, n.max(f) as f32)
+    });
 }
 
 #[win32_derive::dllexport]

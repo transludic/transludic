@@ -56,10 +56,12 @@ impl Window {
         if self.width == 0 || self.height == 0 {
             return;
         }
+        // Nothing drawn with GDI yet: nothing to show (in the browser, OpenGL frames don't go
+        // through these pixels, and a paint of the game's window came before any).
+        let Some(pixels) = self.pixels else { return };
         let stride = self.width * 4;
-        let pixels = self.pixels.unwrap();
         let pixels = &mut ctx.memory[pixels..][..(self.height * stride) as usize];
-        dump_frame(pixels, self.width, self.height);
+        dump_frame(self.width, self.height, || Some((&*pixels).into()));
         let surface = self
             .surface
             .get_or_insert_with(|| self.host.create_surface(self.width, self.height));
@@ -94,7 +96,12 @@ pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height
 
 /// THESEUS_SHOT_DIR=<dir> (native runs): write every THESEUS_SHOT_EVERY-th presented frame
 /// (default 250) to <dir>/frame-NNNNN.ppm, for looking at headless runs.
-pub(crate) fn dump_frame(pixels: &[u8], width: u32, height: u32) {
+/// `rgba` is only called for a frame that is dumped (8-bit surfaces reach the host as indices).
+pub(crate) fn dump_frame<'a>(
+    width: u32,
+    height: u32,
+    rgba: impl FnOnce() -> Option<std::borrow::Cow<'a, [u8]>>,
+) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static FRAME: AtomicU64 = AtomicU64::new(0);
     let n = FRAME.fetch_add(1, Ordering::Relaxed);
@@ -108,6 +115,9 @@ pub(crate) fn dump_frame(pixels: &[u8], width: u32, height: u32) {
     if n % every != 0 {
         return;
     }
+    let Some(pixels) = rgba() else {
+        return;
+    };
     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
     for px in pixels.chunks_exact(4) {
         out.extend_from_slice(&px[..3]);
@@ -276,6 +286,9 @@ pub fn ShowWindow(
     _nCmdShow: u32, /* SHOW_WINDOW_CMD */
 ) -> bool {
     let was_visible = super::set_visible(hWnd, _nCmdShow);
+    if _nCmdShow != 0 {
+        super::take_host_window(_ctx, hWnd.to_raw());
+    }
     let is_host = state()
         .window
         .borrow()
@@ -356,6 +369,9 @@ pub fn DefWindowProcW(
         Ok(msg) => msg,
         // WM_NCCREATE: TRUE lets creation proceed.
         Err(0x81) => return 1,
+        // Predefined controls' messages (WM_SETREDRAW, WM_GETTEXT, WM_GETTEXTLENGTH, the edit
+        // control's EM_*: Unreal's log window appends to one): the controls are empty here.
+        Err(0x0b | 0x0d | 0x0e | 0xb0..=0xda) => return 0,
         Err(n) => {
             log::warn!("DefWindowProc: unhandled message type {:x}", n);
             return 0;

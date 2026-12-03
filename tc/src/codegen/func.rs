@@ -31,7 +31,8 @@
 //! - MMX registers become locals too in functions that use them.
 //! - x87: when a function's stack depth is statically consistent (it starts empty, as the
 //!   ABI requires at calls), st(i) becomes the local f{depth-1-i}. Values cross to the
-//!   dynamic stack in ctx only around builtin calls, float returns and `ret`. Functions
+//!   dynamic stack in ctx only around builtin calls, float returns and `ret`, and between
+//!   the chunks of a split function (which share the whole function's plan). Functions
 //!   that don't analyze cleanly keep using ctx.cpu.fpu.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -39,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use iced_x86::{FlowControl, Mnemonic, OpKind};
 
 use super::dataflow::{self, Analysis, Cfg};
+use super::guards;
 use super::structure;
 use super::{CodeGen, get_reg};
 use crate::{Block, BlockType, Instr};
@@ -71,6 +73,11 @@ thread_local! {
     /// Set while gen_func_instr catches a codegen panic, whose message the panic hook (see
     /// gen_funcs) keeps out of the log; other panics are reported.
     pub(super) static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// TC_CALL_PROFILE=1: count calls at run time (runtime::call_profile).
+fn call_profile_on() -> bool {
+    std::env::var_os("TC_CALL_PROFILE").is_some()
 }
 
 fn instrs(block: &Block) -> Option<&[Instr]> {
@@ -458,8 +465,10 @@ fn builtin_fpu_effect(hint: &str) -> Option<i32> {
 }
 
 /// Did a call whose effect is unknown leave a float in st(0)? Guess from the code that
-/// follows: if the first x87 instruction reads the stack instead of pushing, it did.
-fn returns_float(following: &[Instr]) -> usize {
+/// follows: if the first x87 instruction reads the stack instead of pushing, it did. A
+/// builtin that takes its argument in st(0) (`_ftol`, `_CIsin`...) counts as such a read;
+/// one that pushes its own result (`floor`...), or unknown code, ends the guess.
+fn returns_float(blocks: &HashMap<u32, Block>, following: &[Instr]) -> usize {
     for instr in following {
         if is_fpu(&instr.iced) {
             return if instr.iced.fpu_stack_increment_info().increment() < 0 {
@@ -471,9 +480,16 @@ fn returns_float(following: &[Instr]) -> usize {
         if matches!(
             instr.iced.flow_control(),
             FlowControl::Call | FlowControl::IndirectCall
-        ) && instr.hint.is_none()
-        {
-            return 0;
+        ) {
+            let thunk_hint = match near_target(&instr.iced).map(|t| resolve_call(blocks, t)) {
+                Some(CallTarget::Builtin(h)) => Some(h),
+                _ => None,
+            };
+            match instr.hint.as_deref().or(thunk_hint).map(builtin_fpu_effect) {
+                Some(Some(e)) => return (e <= 0) as usize,
+                Some(None) => {} // a builtin without x87 use
+                None => return 0,
+            }
         }
     }
     0
@@ -526,6 +542,17 @@ fn analyze_fpu_why(
     })
 }
 
+/// TC_FPU_DEBUG: log where a function's static x87 plan was rejected, and why.
+fn reject(cfg: &Cfg, instr: &Instr, d: i32, why: &'static str) -> &'static str {
+    if std::env::var_os("TC_FPU_DEBUG").is_some() {
+        eprintln!(
+            "fpu {:x}: {why} at {} {} (depth {d})",
+            cfg.f.entry, instr.ip, instr.iced
+        );
+    }
+    why
+}
+
 /// The x87 stack depth at block entry: one consistent value, or the plan is rejected.
 struct FpuDepth<'p> {
     part: &'p Partition,
@@ -553,16 +580,11 @@ impl Analysis for FpuDepth<'_> {
                     };
                     if let Some(hint) = instr.hint.as_deref().or(thunk_hint) {
                         d += builtin_fpu_effect(hint)
-                            .unwrap_or_else(|| returns_float(&block[k + 1..]) as i32);
+                            .unwrap_or_else(|| returns_float(blocks, &block[k + 1..]) as i32);
                     } else {
                         if d != 0 {
-                            if std::env::var_os("TC_FPU_DEBUG").is_some() {
-                                eprintln!(
-                                    "fpu: {:x} depth {d} at {} {}",
-                                    cfg.f.entry, instr.ip, instr.iced
-                                );
-                            }
-                            return Err("values on the stack at a call"); // ABI: empty at calls
+                            // ABI: empty at calls
+                            return Err(reject(cfg, instr, d, "values on the stack at a call"));
                         }
                         let next = instr.next_ip().to_addr();
                         let following = blocks.get(&next).and_then(instrs).unwrap_or(&[]);
@@ -571,9 +593,12 @@ impl Analysis for FpuDepth<'_> {
                                 CallTarget::Code(c) => c,
                                 CallTarget::Builtin(_) => t,
                             });
+                        // A callee without a known return depth (its own x87 use doesn't
+                        // analyze, or it is a thunk into another module): guess, as for
+                        // indirect calls.
                         d = match target.and_then(|t| part.owner.get(&t)) {
-                            Some(o) => self.ret_depths.get(o).copied().unwrap_or(0) as i32,
-                            None => returns_float(following) as i32,
+                            Some(o) if self.ret_depths.contains_key(o) => self.ret_depths[o] as i32,
+                            _ => returns_float(blocks, following) as i32,
                         };
                     }
                     self.after_call
@@ -581,32 +606,37 @@ impl Analysis for FpuDepth<'_> {
                 }
                 FlowControl::Return => {
                     if m != Mnemonic::Ret {
-                        return Err("far/interrupt return");
+                        return Err(reject(cfg, instr, d, "far/interrupt return"));
                     }
                     if self.ret.is_some_and(|r| r as i32 != d) {
-                        return Err("returns with different depths");
+                        return Err(reject(cfg, instr, d, "returns with different depths"));
                     }
                     self.ret = Some(d.max(0) as usize);
                 }
                 FlowControl::IndirectBranch
                     if d != 0 && !part.jump_targets.contains_key(&instr.ip.to_addr()) =>
                 {
-                    return Err("computed jump with values on the stack");
+                    return Err(reject(
+                        cfg,
+                        instr,
+                        d,
+                        "computed jump with values on the stack",
+                    ));
                 }
                 _ if is_fpu(&instr.iced) => {
                     let info = instr.iced.fpu_stack_increment_info();
                     if info.conditional() {
-                        return Err("conditional stack effect");
+                        return Err(reject(cfg, instr, d, "conditional stack effect"));
                     }
                     d -= info.increment();
                 }
                 _ => {}
             }
             if d < 0 {
-                return Err("depth below zero");
+                return Err(reject(cfg, instr, d, "depth below zero"));
             }
             if d > 8 {
-                return Err("depth above eight");
+                return Err(reject(cfg, instr, d, "depth above eight"));
             }
         }
         *depth = d as usize;
@@ -630,6 +660,24 @@ impl Analysis for FpuDepth<'_> {
     }
 }
 
+/// The function a chunk of a split function was cut from (all its chunks' blocks, from the
+/// original entry): the chunks share its x87 plan. None for an unsplit function, or with
+/// TC_CHUNK_FPU=0 (chunks keep the dynamic stack).
+fn whole_function(f: &Func, part: &Partition) -> Option<Func> {
+    let &orig = part.split.get(&f.entry)?;
+    if std::env::var("TC_CHUNK_FPU").as_deref() == Ok("0") {
+        return None;
+    }
+    let chunks = part
+        .funcs
+        .iter()
+        .filter(|c| part.split.get(&c.entry) == Some(&orig));
+    Some(Func {
+        entry: orig,
+        blocks: chunks.flat_map(|c| c.blocks.iter().copied()).collect(),
+    })
+}
+
 /// Return depth (0, or 1 for a float result) of every function whose x87 use analyzes
 /// cleanly, iterated to a fixed point since a function may return its callee's result.
 fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, usize> {
@@ -637,6 +685,16 @@ fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
     for _ in 0..8 {
         let mut changed = false;
         for f in &part.funcs {
+            // A split function's return depth is the whole function's, under its entry.
+            let whole = match part.split.get(&f.entry) {
+                Some(&orig) if orig != f.entry => continue,
+                Some(_) => match whole_function(f, part) {
+                    Some(w) => Some(w),
+                    None => continue,
+                },
+                None => None,
+            };
+            let f = whole.as_ref().unwrap_or(f);
             if let Some(r) = analyze_fpu(f, part, blocks, &ret_depths).and_then(|p| p.ret) {
                 if ret_depths.insert(f.entry, r) != Some(r) {
                     changed = true;
@@ -853,8 +911,14 @@ impl<'a> CodeGen<'a> {
             }
             return format!("{kill}pc = {t:#x};");
         }
-        let spill = self.spill_full(mode);
+        let mut spill = self.spill_full(mode);
         let group = |e: u32| part.split.get(&e).copied();
+        // A chunk leaving its statically mapped x87 stack (to a sibling, which enters at a block
+        // the plan may have values on the stack at): the values, and the last compare result,
+        // go to ctx for the target's prologue.
+        if let Some(d) = self.fpu_depth.get().filter(|_| group(f.entry).is_some()) {
+            spill = format!("{} ctx.cpu.fpu.cc = fcc; {spill}", Self::fpu_to_ctx(d));
+        }
         match part.owner.get(&t) {
             // To a sibling chunk: return the address to the trampoline, which dispatches it,
             // instead of calling the chunk (a loop across chunks would grow the Rust stack).
@@ -948,6 +1012,53 @@ impl<'a> CodeGen<'a> {
             .push_str(&localize(&text, mode.mmx, mode.fpu.is_some()));
         let check = self.frame_store_check(&instr.iced);
         self.buf.push_str(&check);
+    }
+
+    /// tc --layout: the code in another module that a `call [abs]` through an import table slot
+    /// reaches (unless the program patches its imports, which the guard allows for).
+    fn iat_slot(&self, instr: &Instr) -> Option<u32> {
+        let x = &instr.iced;
+        if x.op0_kind() != OpKind::Memory
+            || x.memory_base() != iced_x86::Register::None
+            || x.memory_index() != iced_x86::Register::None
+            || x.memory_segment() != iced_x86::Register::DS
+        {
+            return None;
+        }
+        self.iat_code.get(&x.memory_displacement32()).copied()
+    }
+
+    /// A guarded direct call to `a` (guards.rs): (a, the call, the registers it may change).
+    fn guarded_call(
+        &mut self,
+        a: u32,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+    ) -> Option<(u32, String, u8)> {
+        let other = self
+            .layout
+            .and_then(|(l, me)| guards::module_at(l, a).filter(|m| m != me));
+        if let (Some(m), Some((l, _))) = (other, self.layout) {
+            // Another module's code, through its crate's exports, if it can be a dependency.
+            if !self.callable.get(m).copied().unwrap_or(false) {
+                return None;
+            }
+            let name = guards::crate_name(&l.modules[m].stem);
+            let call = format!("m_{name}::exports::x_{a:x}(ctx)");
+            self.deps_used.insert(name);
+            return Some((a, call, 0xff));
+        }
+        // Translated code of this module, past jmp thunks (as for direct calls).
+        let CallTarget::Code(c) = resolve_call(blocks, a) else {
+            return None;
+        };
+        let o = *part.owner.get(&c)?;
+        let w = if part.split.contains_key(&o) || c != o {
+            0xff
+        } else {
+            self.reg_writes.get(&o).copied().unwrap_or(0xff)
+        };
+        Some((a, format!("{}(ctx, {c:#x})", Self::func_name(o)), w))
     }
 
     /// Code for an indirect operand (call/jmp target) as a u32 expression on local regs.
@@ -1053,22 +1164,45 @@ impl<'a> CodeGen<'a> {
                 // pc may land in this function (switch tables); otherwise the default arm
                 // dispatches it. Flags may be live across a jump out, so spill them here.
                 let t = self.indirect_target(last);
-                if mode.structured {
-                    // The switch table's targets; anything else leaves through dispatch.
-                    let mut targets = part
-                        .jump_targets
-                        .get(&last.ip.to_addr())
-                        .cloned()
-                        .unwrap_or_default();
-                    targets.sort();
-                    targets.dedup();
+                // The switch table's targets; anything else leaves through dispatch (the
+                // dispatcher's default arm).
+                let mut targets = part
+                    .jump_targets
+                    .get(&last.ip.to_addr())
+                    .cloned()
+                    .unwrap_or_default();
+                targets.sort();
+                targets.dedup();
+                if call_profile_on() {
+                    let pats: Vec<String> = targets.iter().map(|t| format!("{t:#x}")).collect();
+                    let profile = format!(
+                        "call_profile(CallKind::IndirectJump, {:#x}, target);",
+                        last.iced.ip32()
+                    );
+                    let line = if pats.is_empty() {
+                        format!("{{ let target = {t}; {profile} }}")
+                    } else {
+                        format!(
+                            "{{ let target = {t}; if !matches!(target, {}) {{ {profile} }} }}",
+                            pats.join(" | ")
+                        )
+                    };
+                    self.line(line);
+                }
+                // Values on the x87 stack: a target in a sibling chunk takes them from ctx (goto).
+                let fpu_values = self.fpu_depth.get().is_some_and(|d| d > 0);
+                if mode.structured || fpu_values {
                     let arms: String = targets
                         .into_iter()
                         .map(|t| format!("{t:#x} => {{ {} }}\n", self.goto(f, part, mode, t)))
                         .collect();
-                    self.line(format!(
-                        "let target = {t}; ctx.cpu.flags = flags.to_flags(); match target {{\n{arms}_ => {{ pc = target; {} }} }}",
+                    let other = if mode.structured {
                         structure::dispatch()
+                    } else {
+                        String::new()
+                    };
+                    self.line(format!(
+                        "let target = {t}; ctx.cpu.flags = flags.to_flags(); match target {{\n{arms}_ => {{ pc = target; {other} }} }}"
                     ));
                 } else {
                     self.line(format!(
@@ -1092,26 +1226,60 @@ impl<'a> CodeGen<'a> {
                 self.line(g);
             }
             FlowControl::Call | FlowControl::IndirectCall => {
+                // Guarded direct calls (guards.rs): (expected target, call, registers it changes).
+                let mut guards: Vec<(u32, String, u8)> = Vec::new();
                 let (call, target, changes) = match (
                     flow,
                     near_target(&last.iced).map(|t| resolve_call(blocks, t)),
                 ) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
-                        Some(&o) => (
-                            format!("{}(ctx, {t:#x})", Self::func_name(o)),
-                            format!("{t:#x}"),
-                            // A call into the middle of a function: its summary doesn't apply.
-                            if part.split.contains_key(&o) || t != o {
-                                0xff
-                            } else {
-                                self.reg_writes.get(&o).copied().unwrap_or(0xff)
-                            },
-                        ),
+                        Some(&o) => {
+                            if call_profile_on() {
+                                self.line(format!(
+                                    "call_profile(CallKind::Direct, {:#x}, {t:#x});",
+                                    last.iced.ip32()
+                                ));
+                            }
+                            (
+                                format!("{}(ctx, {t:#x})", Self::func_name(o)),
+                                format!("{t:#x}"),
+                                // A call into the middle of a function: its summary doesn't apply.
+                                if part.split.contains_key(&o) || t != o {
+                                    0xff
+                                } else {
+                                    self.reg_writes.get(&o).copied().unwrap_or(0xff)
+                                },
+                            )
+                        }
                         None => (format!("ctx.dispatch({t:#x})"), format!("{t:#x}"), 0xff),
                     },
                     _ => {
                         let t = self.indirect_target(last);
                         self.line(format!("let target = {t};"));
+                        if call_profile_on() {
+                            self.line(format!(
+                                "call_profile(CallKind::Indirect, {:#x}, target);",
+                                last.iced.ip32()
+                            ));
+                        }
+                        // Expected targets: what the loader put in an import table slot, and
+                        // the profile's.
+                        let mut expected: Vec<u32> = self.iat_slot(last).into_iter().collect();
+                        for &a in self
+                            .call_guards
+                            .get(&last.iced.ip32())
+                            .into_iter()
+                            .flatten()
+                        {
+                            if !expected.contains(&a) {
+                                expected.push(a);
+                            }
+                        }
+                        for a in expected {
+                            if let Some(g) = self.guarded_call(a, part, blocks) {
+                                guards.push(g);
+                            }
+                        }
                         (
                             "ctx.dispatch(target)".to_string(),
                             "target".to_string(),
@@ -1119,8 +1287,31 @@ impl<'a> CodeGen<'a> {
                         )
                     }
                 };
-                let reload = self.reload_after(mode, changes);
-                let check = self.regmask_check(mode, last.iced.ip32(), changes);
+                let mut reload = format!("ctx.depth -= 1; {}", self.reload_after(mode, changes));
+                let mut check = self.regmask_check(mode, last.iced.ip32(), changes);
+                let mut call = call;
+                if !guards.is_empty() {
+                    // Each arm reloads what its callee may change.
+                    let ip = last.iced.ip32();
+                    let arm = |call: &str, w: u8| {
+                        let check = self.regmask_check(mode, ip, w);
+                        let check = if check.is_empty() {
+                            check
+                        } else {
+                            format!("if r == {next:#x} {{ {check} }}")
+                        };
+                        format!(
+                            "{{ let r = {call}; ctx.depth -= 1; {} {check} r }}",
+                            self.reload_after(mode, w)
+                        )
+                    };
+                    let arms: String = guards
+                        .iter()
+                        .map(|(a, c, w)| format!("{a:#x} => {}, ", arm(c, *w)))
+                        .collect();
+                    call = format!("match target {{ {arms}_ => {} }}", arm(&call, changes));
+                    (reload, check) = (String::new(), String::new());
+                }
                 self.line(format!(
                     "push32(&mut regs, &mut mem, {next:#x}); {spill} {SPILL_DF}"
                 ));
@@ -1137,12 +1328,13 @@ impl<'a> CodeGen<'a> {
                 let abi = self.abi_after(last.iced.ip32());
                 self.line(format!(
                     "if ctx.depth >= runtime::max_depth() {{ return {target}; }} \
-                     ctx.depth += 1; let ret = {call}; ctx.depth -= 1; \
+                     ctx.depth += 1; let ret = {call}; \
                      {reload} if ret != {next:#x} {{ {unwind}return ret; }} {check} {abi} {slots}"
                 ));
                 if let Some(plan) = &mode.fpu {
                     let after = plan.after_call[&last.ip.to_addr()];
                     self.line(Self::fpu_from_ctx(after));
+                    self.fpu_depth.set(Some(after)); // for goto: next may be in a sibling chunk
                 }
                 let g = self.goto(f, part, mode, next);
                 self.line(g);
@@ -1243,12 +1435,22 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
-        // A chunk can be entered with values on the x87 stack, which the static plan assumes
-        // away, so chunks keep the dynamic stack.
-        let fpu = if function_has_fpu(f, blocks) && !part.split.contains_key(&f.entry) {
-            match analyze_fpu_why(f, part, blocks, ret_depths) {
+        // A chunk of a split function uses the whole function's plan: a sibling chunk jumping
+        // in leaves the stack in ctx (goto), and the prologue takes it from there at the depth
+        // the plan has for the block it enters at.
+        let whole = whole_function(f, part);
+        let plan_of = match &whole {
+            Some(w) => Some(w),
+            None if part.split.contains_key(&f.entry) => None,
+            None => Some(f),
+        };
+        let fpu = if let Some(pf) = plan_of.filter(|_| function_has_fpu(f, blocks)) {
+            match analyze_fpu_why(pf, part, blocks, ret_depths) {
                 Ok(p) => Some(p),
                 Err(why) => {
+                    if std::env::var_os("TC_FPU_DEBUG").is_some() {
+                        eprintln!("fpu {:x}: dynamic ({why})", f.entry);
+                    }
                     *self.fpu_fallbacks.entry(why).or_default() += 1;
                     None
                 }
@@ -1378,7 +1580,7 @@ impl<'a> CodeGen<'a> {
             // take them from the dynamic stack.
             let mut by_depth: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
             for (&b, &d) in &plan.depth_in {
-                if d > 0 {
+                if d > 0 && f.blocks.contains(&b) {
                     by_depth.entry(d).or_default().push(b);
                 }
             }

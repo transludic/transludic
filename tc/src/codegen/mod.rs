@@ -7,6 +7,7 @@ mod flaglive;
 mod fpu;
 mod frame;
 mod func;
+mod guards;
 mod math;
 mod misc;
 mod mmx;
@@ -374,6 +375,15 @@ pub struct CodeGen<'a> {
     /// Function mode: per function, the registers it (or its callees) may change (regmask.rs);
     /// empty when register masks are off.
     reg_writes: HashMap<u32, u8>,
+    /// Function mode: indirect call site -> the targets it gets guarded direct calls for
+    /// (guards.rs).
+    call_guards: HashMap<u32, Vec<u32>>,
+    /// tc --layout: import table slot -> the code in another module of the program it holds.
+    iat_code: HashMap<u32, u32>,
+    /// tc --layout: the modules this one's code may call directly (guards::callable), and the
+    /// crates of those it did call (written to `<out>/deps` for translate_program.sh).
+    callable: Vec<bool>,
+    deps_used: std::collections::BTreeSet<String>,
     /// Function mode: how the last function generated was laid out (structured, or why it
     /// kept the dispatcher; see func::gen_structured), and counts for the log.
     struct_last: &'static str,
@@ -411,6 +421,25 @@ impl<'a> CodeGen<'a> {
             frame_bypass: Default::default(),
             frame_stats: Default::default(),
             reg_writes: Default::default(),
+            call_guards: if functions {
+                guards::load()
+            } else {
+                Default::default()
+            },
+            iat_code: match (&state.layout, &state.module) {
+                (Some(_), Module::Windows(m)) => m
+                    .imports
+                    .iter()
+                    .filter(|i| i.module && !i.data)
+                    .map(|i| (i.iat_addr, i.addr))
+                    .collect(),
+                _ => Default::default(),
+            },
+            callable: match &state.layout {
+                Some((l, me)) => guards::callable(l, *me),
+                None => Vec::new(),
+            },
+            deps_used: Default::default(),
             struct_last: "",
             struct_stats: Default::default(),
             buf: Default::default(),
@@ -740,7 +769,50 @@ regs.esp = {stack_pointer:#x};
             "];
 ",
         );
+        self.gen_exports(&part, blocks);
         Ok(parts)
+    }
+
+    /// tc --layout: `pub mod exports`, the entry points other modules' crates call directly
+    /// (guards.rs): `x_<addr>` for every export, and for each target here of another module's
+    /// guarded call site. One that isn't translated code here is dispatched.
+    fn gen_exports(&mut self, part: &func::Partition, blocks: &HashMap<u32, Block>) {
+        let Some((l, me)) = self.layout else {
+            return;
+        };
+        let m = &l.modules[*me];
+        let mut addrs: std::collections::BTreeSet<u32> = m
+            .exports
+            .values()
+            .chain(m.ordinals.values())
+            .copied()
+            .collect();
+        for (&site, targets) in &self.call_guards {
+            if guards::module_at(l, site) != Some(*me) {
+                addrs.extend(
+                    targets
+                        .iter()
+                        .filter(|&&t| guards::module_at(l, t) == Some(*me)),
+                );
+            }
+        }
+        self.line(
+            "pub mod exports {
+use super::*;
+use runtime::Context;",
+        );
+        for a in addrs {
+            let body = match func::resolve_call(blocks, a) {
+                func::CallTarget::Code(c) if part.owner.contains_key(&c) => {
+                    format!("{}(ctx, {c:#x})", Self::func_name(part.owner[&c]))
+                }
+                _ => format!("ctx.dispatch({a:#x})"),
+            };
+            self.line(format!(
+                "#[inline]\npub fn x_{a:x}(ctx: &mut Context) -> u32 {{ {body} }}"
+            ));
+        }
+        self.line("}\n");
     }
 
     /// Write generated functions to the module buffer, or split them across
@@ -965,6 +1037,11 @@ regs.esp = {stack_pointer:#x};
         let path = format!("{outdir}/src/generated.rs");
         let text = rustfmt(&self.buf)?;
         write_if_changed(&path, text.as_bytes()).map_err(|err| anyhow!("write {path}: {err}"))?;
+        if self.layout.is_some() {
+            // The crates this module's code calls directly (guards.rs), one per line.
+            let deps: String = self.deps_used.iter().map(|d| format!("{d}\n")).collect();
+            write_if_changed(&format!("{outdir}/deps"), deps.as_bytes())?;
+        }
 
         // Drop parts left over from a previous run that produced more of them,
         // which would otherwise fail to compile against the current output.

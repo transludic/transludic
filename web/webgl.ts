@@ -6,6 +6,8 @@
  * Commands are 32-bit words: the opcode, then its arguments (floats as their bits, objects as
  * the worker's handles, 0 for none). Bytes go as their length (0xffffffff: none) and then the
  * bytes, padded to a word. */
+import { setGameSize } from "./screen.js";
+
 export class WebGL {
   readonly gl: WebGL2RenderingContext;
   /** GL objects by the worker's handles. */
@@ -271,9 +273,9 @@ export class WebGL {
           const c = this.canvas;
           if (c.width !== u[p]) c.width = u[p]!;
           if (c.height !== u[p + 1]) c.height = u[p + 1]!;
-          // Frames are drawn at `scale` times the program's size (?res): input positions are
-          // in the program's pixels (host.ts canvasPos).
-          c.dataset.scale = String(u[p + 2]);
+          // Frames are drawn at `scale` times the program's size (?res): input positions and
+          // the remote control's are in the program's pixels (screen.ts gameSize).
+          setGameSize(c, u[p]! / u[p + 2]!, u[p + 1]! / u[p + 2]!);
           p += 3;
           break;
         }

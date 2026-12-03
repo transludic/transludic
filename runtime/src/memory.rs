@@ -32,8 +32,14 @@ const SLACK: usize = 64;
 /// must start at least this large (web/host.ts).
 #[cfg(target_arch = "wasm32")]
 pub const WASM_GUEST_SIZE: usize = 1 << 30;
+/// Page-aligned, so guest addresses keep their alignment on the host: a bare byte array has
+/// alignment 1, and the linker once put it at an odd address (every aligned guest access
+/// misaligned; zerocopy's u16 view of the command line panicked).
 #[cfg(target_arch = "wasm32")]
-static mut WASM_GUEST: [u8; WASM_GUEST_SIZE + SLACK] = [0; WASM_GUEST_SIZE + SLACK];
+#[repr(C, align(4096))]
+struct WasmGuest([u8; WASM_GUEST_SIZE + SLACK]);
+#[cfg(target_arch = "wasm32")]
+static mut WASM_GUEST: WasmGuest = WasmGuest([0; WASM_GUEST_SIZE + SLACK]);
 
 impl Memory<'_> {
     #[inline(always)]
