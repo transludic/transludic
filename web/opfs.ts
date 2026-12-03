@@ -86,6 +86,17 @@ export class ProgramFiles {
 
   /** `len` bytes of the file at `path`, from `offset` if given, else all of it. */
   async read(path: string, len: number, offset?: number): Promise<Uint8Array | undefined> {
+    const data = await this.readAny(path, len, offset);
+    // The program takes a failed read for a missing file (a game may stop on it): say so.
+    if (!data) {
+      const entry = this.index.get(path);
+      console.warn(`read ${path}: ${len} bytes${offset === undefined ? "" : ` at ${offset}`} not available` +
+        ` (${this.written.has(path) ? `written, ${this.written.get(path)} bytes` : entry ? `${entry.size} bytes on the server` : "no such file"})`);
+    }
+    return data;
+  }
+
+  private async readAny(path: string, len: number, offset?: number): Promise<Uint8Array | undefined> {
     const entry = this.index.get(path);
     const local = await this.local(path);
     let data: ArrayBuffer;
