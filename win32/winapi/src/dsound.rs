@@ -23,6 +23,7 @@ use crate::{
     heap::Heap,
     kernel32,
     locked_state::LockedState,
+    resample::{self, Filter},
 };
 
 /// Set THESEUS_DSOUND_WAV to a path to dump the mixed output there, for
@@ -151,14 +152,29 @@ impl Buffer {
         if frames == 0.0 {
             return (0, 0);
         }
+        // The first frame the mixer hasn't read: resampling reads a few past the cursor.
         let mut read = self.cursor.ceil();
+        if self.format.rate != HOST_RATE {
+            read += resample::lookahead(self.format.rate, HOST_RATE) as f64;
+        }
         if read >= frames {
-            read = if self.looping { 0.0 } else { frames - 1.0 };
+            read = if self.looping {
+                read.rem_euclid(frames)
+            } else {
+                frames - 1.0
+            };
         }
         let mut play = self.cursor;
         if self.playing {
             let step = self.format.rate as f64 / HOST_RATE as f64;
-            play -= (host_queued_frames as f64 * step).min(self.mixed);
+            // Behind the cursor: what the host still holds, but at least the frames the filter
+            // reads before it, which a program refilling up to the play cursor mustn't rewrite.
+            let mut behind = host_queued_frames as f64 * step;
+            if self.format.rate != HOST_RATE {
+                let history = resample::history(self.format.rate, HOST_RATE) as f64;
+                behind = behind.max(history + self.cursor.fract());
+            }
+            play -= behind.min(self.mixed);
             play = if self.looping {
                 play.rem_euclid(frames)
             } else {
@@ -202,30 +218,90 @@ impl Buffer {
         }
     }
 
-    /// The sample pair at the current cursor, in i16 scale, interpolated
-    /// between the frames it falls between.
+    /// Mix this buffer's next frames into `out` at its volume and pan. A one-shot that reaches
+    /// its end stops and rewinds, so playing it again starts it over rather than replaying the
+    /// silence past its end.
     ///
-    /// These sounds are recorded at 11 or 22 kHz and play out at 44.1, so most
-    /// output samples land between two source frames. Repeating the nearer one
-    /// instead — the obvious thing — turns each source sample into a little
-    /// staircase, and those steps are audible as a gritty edge on every sound.
-    fn sample(&self, mem: &Memory) -> (f32, f32) {
-        let index = self.cursor.floor();
-        let frac = (self.cursor - index) as f32;
-        let current = self.frame_at(mem, index as u32);
-        let next_index = index + 1.0;
-        let next = if next_index < self.frame_count() {
-            self.frame_at(mem, next_index as u32)
-        } else if self.looping {
-            // The frame after the last is the first one again.
-            self.frame_at(mem, 0)
-        } else {
-            // A one-shot ends here; hold rather than interpolate into
-            // whatever memory follows the buffer.
-            current
-        };
-        let blend = |a: i32, b: i32| a as f32 + (b - a) as f32 * frac;
-        (blend(current.0, next.0), blend(current.1, next.1))
+    /// At a rate other than the host's, `filter` resamples it (resample.rs). Its frames for this
+    /// chunk are decoded into `scratch` first: each output reads 32 or more of them.
+    fn mix(
+        &mut self,
+        mem: &Memory,
+        out: &mut [(f32, f32)],
+        filter: &Filter,
+        scratch: &mut [Vec<f32>; 2],
+    ) {
+        let frames = self.frame_count();
+        let step = self.format.rate as f64 / HOST_RATE as f64;
+        let (left_gain, right_gain) = self.gains();
+        if step == 1.0 && self.cursor.fract() == 0.0 {
+            // The host's rate: the frames as they are.
+            for slot in out.iter_mut() {
+                if self.cursor >= frames {
+                    if !self.looping {
+                        self.playing = false;
+                        self.cursor = 0.0;
+                        return;
+                    }
+                    self.cursor %= frames;
+                }
+                let (left, right) = self.frame_at(mem, self.cursor as u32);
+                slot.0 += left as f32 * left_gain;
+                slot.1 += right as f32 * right_gain;
+                self.cursor += 1.0;
+                self.mixed += 1.0;
+            }
+            return;
+        }
+
+        // The frames the outputs read, from the filter's span before the cursor's frame to its
+        // span past the last output's. Frames from before this Play read as silence: neither
+        // what a looping buffer holds at its end nor memory before a one-shot is part of the
+        // sound. Past a one-shot's end is silence too, so it decays rather than stops dead.
+        let first = self.cursor.floor() - filter.before() as f64;
+        let count = ((out.len() - 1) as f64 * step + self.cursor.fract()) as usize + filter.taps;
+        let played_from = (self.cursor - self.mixed).floor();
+        let stereo = self.format.channels >= 2;
+        for s in scratch.iter_mut() {
+            s.clear();
+        }
+        for i in 0..count {
+            let at = first + i as f64;
+            let (left, right) = if at < played_from || (!self.looping && at >= frames) {
+                (0, 0)
+            } else {
+                self.frame_at(mem, at.rem_euclid(frames) as u32)
+            };
+            scratch[0].push(left as f32);
+            if stereo {
+                scratch[1].push(right as f32);
+            }
+        }
+
+        let start = self.cursor.floor();
+        for slot in out.iter_mut() {
+            if self.cursor >= frames && !self.looping {
+                self.playing = false;
+                self.cursor = 0.0;
+                return;
+            }
+            // (A looping buffer's cursor wraps after the chunk: scratch is in unwrapped frames.)
+            let k = (self.cursor.floor() - start) as usize;
+            let frac = self.cursor.fract();
+            let left = filter.apply(&scratch[0][k..], frac);
+            let right = if stereo {
+                filter.apply(&scratch[1][k..], frac)
+            } else {
+                left
+            };
+            slot.0 += left * left_gain;
+            slot.1 += right * right_gain;
+            self.cursor += step;
+            self.mixed += step;
+        }
+        if self.looping && self.cursor >= frames {
+            self.cursor %= frames;
+        }
     }
 }
 
@@ -235,6 +311,10 @@ struct State {
     /// Heap holding the buffers' PCM data.
     heap: Option<Heap>,
     write: Option<WavWrite>,
+    /// Resampling filters by source rate (all rates below the host's share one, see
+    /// `mix_chunk`), and the frames a buffer's chunk reads.
+    filters: HashMap<u32, Filter>,
+    scratch: [Vec<f32>; 2],
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -252,6 +332,8 @@ fn init() {
             stream: None,
             heap: None,
             write: wav_debug_path().map(|path| WavWrite::new(&path)),
+            filters: HashMap::default(),
+            scratch: Default::default(),
         });
     }
 }
@@ -288,27 +370,14 @@ impl State {
             if !buffer.playing || buffer.primary || buffer.size == 0 {
                 continue;
             }
-            let frames = buffer.frame_count();
-            let step = buffer.format.rate as f64 / HOST_RATE as f64;
-            let (left_gain, right_gain) = buffer.gains();
-            for slot in mixed.iter_mut() {
-                if buffer.cursor >= frames {
-                    if !buffer.looping {
-                        // Reaching the end stops playback and rewinds, so
-                        // playing the same sound again starts it over rather
-                        // than replaying the silence past its end.
-                        buffer.playing = false;
-                        buffer.cursor = 0.0;
-                        break;
-                    }
-                    buffer.cursor %= frames;
-                }
-                let (left, right) = buffer.sample(mem);
-                slot.0 += left * left_gain;
-                slot.1 += right * right_gain;
-                buffer.cursor += step;
-                buffer.mixed += step;
-            }
+            // Upsampling filters depend only on the source's Nyquist frequency relative to its
+            // rate, so every rate up to the host's shares one; downsampling ones are per rate.
+            let rate = buffer.format.rate.max(HOST_RATE);
+            let filter = self
+                .filters
+                .entry(rate)
+                .or_insert_with(|| Filter::new(rate, HOST_RATE));
+            buffer.mix(mem, mixed, filter, &mut self.scratch);
         }
 
         let mut bytes = Vec::with_capacity(frames * HOST_FRAME_BYTES as usize);
@@ -1188,5 +1257,177 @@ impl WavWrite {
     fn write(&mut self, data: &[u8]) {
         use std::io::Write;
         self.f.write_all(data).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADDR: u32 = 0x10000;
+
+    /// A playing 16-bit buffer at `rate` holding `frames` frames of `tone(channel, frame)`.
+    fn buffer(mem: &mut Memory, rate: u32, channels: u32, frames: u32, looping: bool) -> Buffer {
+        for i in 0..frames {
+            for c in 0..channels {
+                let at = ADDR + (i * channels + c) * 2;
+                mem.write::<i16>(at, tone(c, i as f64 / rate as f64) as i16);
+            }
+        }
+        Buffer {
+            refs: 1,
+            addr: ADDR,
+            size: frames * channels * 2,
+            format: WaveFormat {
+                channels,
+                bits: 16,
+                rate,
+            },
+            primary: false,
+            caps_flags: DSBCAPS_FLAGS::empty(),
+            playing: true,
+            looping,
+            cursor: 0.0,
+            mixed: 0.0,
+            volume: 0,
+            pan: 0,
+        }
+    }
+
+    /// 1 kHz on the left, 9 kHz (near the top of 22 kHz sound) on the right, at time `t`.
+    fn tone(channel: u32, t: f64) -> f64 {
+        8000.0 * (2.0 * std::f64::consts::PI * frequency(channel) * t).sin()
+    }
+
+    fn frequency(channel: u32) -> f64 {
+        if channel == 0 { 1000.0 } else { 9000.0 }
+    }
+
+    /// The tone `channel` of `out` over host frames `range`, fitted to the source's tone (least
+    /// squares on a sine and cosine): its gain in dB, its phase in radians (0: in time with the
+    /// source), and what the fit leaves (images, clicks, noise) in dB relative to the tone.
+    fn fit(out: &[(f32, f32)], range: std::ops::Range<usize>, channel: u32) -> (f64, f64, f64) {
+        let w = 2.0 * std::f64::consts::PI * frequency(channel) / HOST_RATE as f64;
+        let sample = |n: usize| if channel == 0 { out[n].0 } else { out[n].1 } as f64;
+        let (mut ss, mut sc, mut cc, mut ys, mut yc) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for n in range.clone() {
+            let (s, c, y) = ((w * n as f64).sin(), (w * n as f64).cos(), sample(n));
+            (ss, sc, cc, ys, yc) = (ss + s * s, sc + s * c, cc + c * c, ys + y * s, yc + y * c);
+        }
+        let det = ss * cc - sc * sc;
+        let (a, b) = ((ys * cc - yc * sc) / det, (yc * ss - ys * sc) / det);
+        let (mut left, mut tone) = (0.0, 0.0);
+        for n in range {
+            let (s, c) = ((w * n as f64).sin(), (w * n as f64).cos());
+            left += (sample(n) - a * s - b * c).powi(2);
+            tone += (8000.0 * s).powi(2);
+        }
+        let gain = 20.0 * (a.hypot(b) / 8000.0).log10();
+        (gain, b.atan2(a), 10.0 * (left / tone).log10())
+    }
+
+    /// In time with the source (a 1/256-frame shift at 9 kHz is 0.01 rad), at its level (the
+    /// filter is down 0.04 dB at 9 kHz, the top of its passband), and nothing else above -70 dB.
+    fn check(out: &[(f32, f32)], range: std::ops::Range<usize>, what: &str) {
+        for channel in [0, 1] {
+            let (gain, phase, left) = fit(out, range.clone(), channel);
+            let msg = format!(
+                "{what}, {} Hz: gain {gain:.3} dB, phase {phase:.4}, rest {left:.1} dB",
+                frequency(channel)
+            );
+            println!("{msg}"); // (cargo test -- --nocapture)
+            assert!(
+                gain.abs() < 0.1 && phase.abs() < 0.002 && left < -70.0,
+                "{msg}"
+            );
+        }
+    }
+
+    /// Mixing a chunk at a time gives what mixing everything at once does, and the output is
+    /// the source's tones at the host's rate, in time with them: the filter's span is centered
+    /// on each output's position, from a row of the table (22050 Hz: half-frame steps) or
+    /// between rows (22000 Hz).
+    #[test]
+    fn resampled_in_chunks_is_the_tone() {
+        for rate in [22050, 22000] {
+            let mut mem = Memory::leak_new(1 << 20);
+            let frames = 8000;
+            let filter = Filter::new(HOST_RATE, HOST_RATE);
+            let mut scratch = Default::default();
+            let mut whole = buffer(&mut mem, rate, 2, frames, false);
+            let n = 15000;
+            let mut once = vec![(0f32, 0f32); n];
+            whole.mix(&mem, &mut once, &filter, &mut scratch);
+
+            let mut chunked = buffer(&mut mem, rate, 2, frames, false);
+            let mut out = vec![(0f32, 0f32); n];
+            let mut at = 0;
+            for size in [1024, 7, 333, 1].iter().cycle() {
+                let end = (at + size).min(n);
+                chunked.mix(&mem, &mut out[at..end], &filter, &mut scratch);
+                at = end;
+                if at == n {
+                    break;
+                }
+            }
+            assert_eq!(once, out, "{rate} Hz");
+
+            // Away from the start, where the sound starts from silence.
+            check(&out, 64..n, &format!("{rate} Hz"));
+        }
+    }
+
+    /// A looping buffer plays on across its end with nothing lost or repeated, and its
+    /// cursor wraps.
+    #[test]
+    fn loops_seamlessly() {
+        let mut mem = Memory::leak_new(1 << 20);
+        // 100 cycles of 1 kHz, 900 of 9 kHz: the tones run on across the loop.
+        let frames = 2205;
+        let mut buf = buffer(&mut mem, 22050, 2, frames, true);
+        let filter = Filter::new(HOST_RATE, HOST_RATE);
+        let mut scratch = Default::default();
+        let n = 3 * 2 * frames as usize + 100;
+        let mut out = vec![(0f32, 0f32); n];
+        for chunk in out.chunks_mut(CHUNK_FRAMES) {
+            buf.mix(&mem, chunk, &filter, &mut scratch);
+        }
+        assert!(buf.playing && buf.cursor < frames as f64);
+        check(&out, 64..n, "looping");
+    }
+
+    /// A streaming buffer (music, a movie's sound): the program refills a looping buffer behind
+    /// the play cursor as it goes, with sound that doesn't repeat with the loop. Whatever the
+    /// host has queued, nothing it writes may be what the filter still reads.
+    #[test]
+    fn streams() {
+        for queued in [0, 1, 2048] {
+            let mut mem = Memory::leak_new(1 << 20);
+            let frames = 4400; // not a whole number of either tone's cycles
+            let mut buf = buffer(&mut mem, 22050, 2, frames, true);
+            let filter = Filter::new(HOST_RATE, HOST_RATE);
+            let mut scratch = Default::default();
+            let mut written = frames as u64; // frames of the stream written so far
+            let n = 4 * 2 * frames as usize;
+            let mut out = vec![(0f32, 0f32); n];
+            for chunk in out.chunks_mut(CHUNK_FRAMES) {
+                buf.mix(&mem, chunk, &filter, &mut scratch);
+                // Up to the play cursor, a loop on: the stream's frame `played + frames`.
+                let (play, _) = buf.positions(queued);
+                let lap = buf.mixed as u64 - buf.cursor as u64; // stream frames before this loop
+                let mut played = lap + (play / 4) as u64;
+                if played > buf.mixed as u64 {
+                    played -= frames as u64; // the play cursor is still in the previous loop
+                }
+                while written < played + frames as u64 {
+                    for c in 0..2 {
+                        let at = ADDR + ((written % frames as u64) as u32 * 2 + c) * 2;
+                        mem.write::<i16>(at, tone(c, written as f64 / 22050.0) as i16);
+                    }
+                    written += 1;
+                }
+            }
+            check(&out, 64..n, &format!("streaming, {queued} frames queued"));
+        }
     }
 }
