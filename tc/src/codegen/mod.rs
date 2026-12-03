@@ -375,9 +375,9 @@ pub struct CodeGen<'a> {
     /// Function mode: per function, the registers it (or its callees) may change (regmask.rs);
     /// empty when register masks are off.
     reg_writes: HashMap<u32, u8>,
-    /// Function mode: indirect call site -> the profile's targets for guarded direct calls and
-    /// their shares of its calls (guards.rs).
-    call_guards: HashMap<u32, Vec<(u32, f64)>>,
+    /// Function mode: indirect call site -> the targets it gets guarded direct calls for
+    /// (guards.rs).
+    call_guards: HashMap<u32, Vec<u32>>,
     /// tc --layout: import table slot -> the code in another module of the program it holds.
     iat_code: HashMap<u32, u32>,
     /// tc --layout: the modules this one's code may call directly (guards::callable), and the
@@ -792,8 +792,7 @@ regs.esp = {stack_pointer:#x};
                 addrs.extend(
                     targets
                         .iter()
-                        .map(|&(t, _)| t)
-                        .filter(|&t| guards::module_at(l, t) == Some(*me)),
+                        .filter(|&&t| guards::module_at(l, t) == Some(*me)),
                 );
             }
         }
