@@ -637,6 +637,12 @@ pub fn PostThreadMessageA(
     // pile up for good (Deus Ex's sound library posts to its thread about 50 times a second).
     // Accepted as if it read and ignored them.
     if crate::kernel32::unstarted(idThread) {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!(
+                "PostThreadMessage({idThread}, {Msg:#x}): thread never started, dropped (said once)"
+            );
+        }
         return true;
     }
     log::debug!("PostThreadMessage({idThread}, {Msg:#x}, {wParam:#x}, {lParam:#x})");
