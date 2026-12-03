@@ -138,9 +138,28 @@ pub fn UnhandledExceptionFilter(_ctx: &mut Context, _ExceptionInfo: Ptr<()>) -> 
     0 // EXCEPTION_CONTINUE_SEARCH
 }
 
+/// Windows' allocation granularity: VirtualAlloc hands out whole 64 KiB units. Allocators rely
+/// on it: Unreal's FMallocWindows finds a block's pool from its address >> 16, so two
+/// allocations sharing a 64 KiB unit corrupt each other.
+const GRANULARITY: u32 = 0x1_0000;
+
+/// A free, GRANULARITY-aligned range of `size` bytes (rounded up to whole units), from 64 KiB
+/// up as on Windows.
+fn find_aligned(mappings: &runtime::Mappings, size: u32) -> u32 {
+    let up = |a: u32| (a + GRANULARITY - 1) & !(GRANULARITY - 1);
+    let mut start = GRANULARITY;
+    for m in mappings.vec() {
+        if m.addr >= start && m.addr - start >= size {
+            break;
+        }
+        start = start.max(up(m.addr + m.size));
+    }
+    start
+}
+
 #[win32_derive::dllexport]
 pub fn VirtualAlloc(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     lpAddress: Ptr<()>,
     dwSize: u32,
     _flAllocationType: u32, /* VIRTUAL_ALLOCATION_TYPE */
@@ -151,44 +170,50 @@ pub fn VirtualAlloc(
         // memory is always committed, so just say yes.
         return lpAddress.addr;
     }
-    lock().mappings.alloc("VirtualAlloc".into(), dwSize)
-    /*
-    let memory = sys.memory_mut();
-    if lpAddress != 0 {
-        // Changing flags on an existing address, hopefully.
-        match memory
-            .mappings
-            .vec()
-            .iter()
-            .find(|&mapping| mapping.contains(lpAddress))
-        {
-            None => {
-                log::error!("failing VirtualAlloc({lpAddress:x}, ...) refers to unknown mapping");
-                return 0;
-            }
-            Some(_) => {
-                // adjusting flags on existing mapping, ignore.
-                return lpAddress;
-            }
-        }
+    let size = (dwSize.max(1) + GRANULARITY - 1) & !(GRANULARITY - 1);
+    let mut k = lock();
+    let addr = find_aligned(&k.mappings, size);
+    let end = addr as usize + dwSize as usize;
+    if end > ctx.memory.bytes.len() {
+        log::warn!("VirtualAlloc({dwSize:#x}): out of guest memory");
+        return 0;
     }
-    // TODO round dwSize to page boundary
-
-    let mapping = memory
-        .mappings
-        .alloc(memory.imp.mem(), dwSize, "VirtualAlloc".into());
-    mapping.addr
-    */
+    k.mappings.reserve(runtime::Mapping {
+        desc: "VirtualAlloc".into(),
+        addr,
+        size,
+        section: false,
+    });
+    drop(k);
+    // Fresh pages are zero; released ranges get reused.
+    ctx.memory.bytes[addr as usize..end].fill(0);
+    addr
 }
 
 #[win32_derive::dllexport]
 pub fn VirtualFree(
     _ctx: &mut Context,
-    _lpAddress: Ptr<()>,
+    lpAddress: Ptr<()>,
     _dwSize: u32,
-    _dwFreeType: u32, /* VIRTUAL_FREE_TYPE */
+    dwFreeType: u32, /* VIRTUAL_FREE_TYPE */
 ) -> bool {
-    true // success
+    const MEM_RELEASE: u32 = 0x8000;
+    if dwFreeType & MEM_RELEASE == 0 {
+        return true; // MEM_DECOMMIT: memory stays committed
+    }
+    // MEM_RELEASE frees a whole allocation, given its base address.
+    let mut k = lock();
+    let all = k.mappings.vec();
+    let Some(i) = all
+        .iter()
+        .position(|m| m.addr == lpAddress.addr && m.desc == "VirtualAlloc")
+    else {
+        return false;
+    };
+    let mut all = all.clone();
+    all.remove(i);
+    k.mappings = runtime::Mappings::from(all);
+    true
 }
 
 #[win32_derive::dllexport]

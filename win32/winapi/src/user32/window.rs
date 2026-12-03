@@ -56,8 +56,10 @@ impl Window {
         if self.width == 0 || self.height == 0 {
             return;
         }
+        // Nothing drawn with GDI yet: nothing to show (in the browser, OpenGL frames don't go
+        // through these pixels, and a paint of the game's window came before any).
+        let Some(pixels) = self.pixels else { return };
         let stride = self.width * 4;
-        let pixels = self.pixels.unwrap();
         let pixels = &mut ctx.memory[pixels..][..(self.height * stride) as usize];
         dump_frame(self.width, self.height, || Some((&*pixels).into()));
         let surface = self
@@ -284,6 +286,9 @@ pub fn ShowWindow(
     _nCmdShow: u32, /* SHOW_WINDOW_CMD */
 ) -> bool {
     let was_visible = super::set_visible(hWnd, _nCmdShow);
+    if _nCmdShow != 0 {
+        super::take_host_window(_ctx, hWnd.to_raw());
+    }
     let is_host = state()
         .window
         .borrow()
@@ -364,6 +369,9 @@ pub fn DefWindowProcW(
         Ok(msg) => msg,
         // WM_NCCREATE: TRUE lets creation proceed.
         Err(0x81) => return 1,
+        // Predefined controls' messages (WM_SETREDRAW, WM_GETTEXT, WM_GETTEXTLENGTH, the edit
+        // control's EM_*: Unreal's log window appends to one): the controls are empty here.
+        Err(0x0b | 0x0d | 0x0e | 0xb0..=0xda) => return 0,
         Err(n) => {
             log::warn!("DefWindowProc: unhandled message type {:x}", n);
             return 0;

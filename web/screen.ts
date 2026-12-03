@@ -14,6 +14,16 @@ export function gameSize(canvas: HTMLCanvasElement): [number, number] {
   return width && height ? [Number(width), Number(height)] : [canvas.width, canvas.height];
 }
 
+/** Where the game's frame is on the page: its top left (client px), CSS px per game pixel, and
+ * the game's size. The frame is letterboxed in the canvas's box, as drawn here or as
+ * object-fit: contain shows a canvas at the game's size. */
+export function frameBox(canvas: HTMLCanvasElement) {
+  const [w, h] = gameSize(canvas);
+  const r = canvas.getBoundingClientRect();
+  const scale = Math.min(r.width / w, r.height / h);
+  return { left: r.left + (r.width - w * scale) / 2, top: r.top + (r.height - h * scale) / 2, scale, w, h };
+}
+
 export function setGameSize(canvas: HTMLCanvasElement, width: number, height: number) {
   if (canvas.dataset["width"] !== String(width)) canvas.dataset["width"] = String(width);
   if (canvas.dataset["height"] !== String(height)) canvas.dataset["height"] = String(height);

@@ -412,3 +412,60 @@ pub fn GetLocalTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
 pub fn GetSystemTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
     write_system_time(ctx, lpSystemTime, false);
 }
+
+#[win32_derive::dllexport]
+pub fn CopyFileA(
+    ctx: &mut Context,
+    lpExistingFileName: Ptr<u8>,
+    lpNewFileName: Ptr<u8>,
+    bFailIfExists: bool,
+) -> bool {
+    let from = ctx.memory.read_str(lpExistingFileName.addr);
+    let to = ctx.memory.read_str(lpNewFileName.addr);
+    let dst = resolve_path(&to);
+    if bFailIfExists && host::fs::exists(&dst) {
+        set_last_error(80); // ERROR_FILE_EXISTS
+        return false;
+    }
+    ok_or_error(
+        host::fs::copy(&resolve_path(&from), &dst),
+        "CopyFileA",
+        &from,
+    )
+}
+
+/// Write `s` plus a terminator into a buffer of `size` bytes (see put_wstr).
+fn put_str(ctx: &mut Context, buf: Ptr<u8>, size: u32, s: &str) -> u32 {
+    if (size as usize) < s.len() + 1 {
+        return s.len() as u32 + 1;
+    }
+    for (i, b) in s.bytes().chain(std::iter::once(0)).enumerate() {
+        ctx.memory.write::<u8>(buf.addr + i as u32, b);
+    }
+    s.len() as u32
+}
+
+// The Windows directories, as on Windows 98. Nothing is there: programs ask for them to find
+// system files (Unreal's first-run setup looks for DirectX and 3D drivers in them).
+const WINDOWS_DIR: &str = "C:\\WINDOWS";
+const SYSTEM_DIR: &str = "C:\\WINDOWS\\SYSTEM";
+
+#[win32_derive::dllexport]
+pub fn GetWindowsDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) -> u32 {
+    put_str(ctx, lpBuffer, uSize, WINDOWS_DIR)
+}
+
+#[win32_derive::dllexport]
+pub fn GetWindowsDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) -> u32 {
+    put_wstr(ctx, lpBuffer, uSize, WINDOWS_DIR)
+}
+
+#[win32_derive::dllexport]
+pub fn GetSystemDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) -> u32 {
+    put_str(ctx, lpBuffer, uSize, SYSTEM_DIR)
+}
+
+#[win32_derive::dllexport]
+pub fn GetSystemDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) -> u32 {
+    put_wstr(ctx, lpBuffer, uSize, SYSTEM_DIR)
+}

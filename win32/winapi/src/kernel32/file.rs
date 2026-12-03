@@ -155,6 +155,21 @@ pub fn CreateFileA(
     create_file(&name, dwDesiredAccess, dwCreationDisposition)
 }
 
+/// THESEUS_ECHO_FILE=<file name>: what the program writes to files of that name (in any
+/// directory, any case) is also written to the host's console (stdout natively, the page's log
+/// in a browser). For a game's own log file, e.g. Unreal's "UnrealTournament.log".
+fn echoed(name: &str) -> bool {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(want) = NAME.get_or_init(|| host::env_var("THESEUS_ECHO_FILE")) else {
+        return false;
+    };
+    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    base.eq_ignore_ascii_case(want)
+}
+
+/// Handles of files whose writes are echoed (see echoed).
+static ECHO: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
 pub(super) fn create_file(
     name: &str,
     dwDesiredAccess: u32,
@@ -194,7 +209,11 @@ pub(super) fn create_file(
                 // These succeed either way; the last error says whether the file was there.
                 super::set_last_error(if existed { 183 } else { 0 }); // ERROR_ALREADY_EXISTS
             }
-            lock().objects.add(Object::File(file))
+            let handle = lock().objects.add(Object::File(file));
+            if write && echoed(name) {
+                ECHO.lock().unwrap().push(handle.to_raw());
+            }
+            handle
         }
         Err(err) => {
             log::warn!("CreateFile({name:?} => {path:?}): {err}");
@@ -267,6 +286,9 @@ pub fn WriteFile(
         return 0;
     };
     let buf = &ctx.memory[lpBuffer.addr..][..nNumberOfBytesToWrite as usize];
+    if ECHO.lock().unwrap().contains(&hFile) {
+        host::host().console_write(buf);
+    }
     match file.write_all(buf) {
         Ok(()) => {
             drop(kernel32);
@@ -351,6 +373,7 @@ pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
 pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     // Also called for handles we don't track (stdio etc.); succeed regardless.
     lock().objects.remove(hObject);
+    ECHO.lock().unwrap().retain(|&h| h != hObject.to_raw());
     true
 }
 
