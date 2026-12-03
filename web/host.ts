@@ -8,6 +8,7 @@ import { TouchControls, touchLayoutFor } from "./touchui.js";
 import { ProgramFiles } from "./opfs.js";
 import { WebGL } from "./webgl.js";
 import { Telemetry } from "./telemetry.js";
+import { draw2d, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -255,15 +256,16 @@ class MessageQueue implements PadSink {
   }
 }
 
-/** A page position as a pixel of the canvas, which may be shown scaled and letterboxed
- * (object-fit: contain). */
+/** A page position as a pixel of the game's frame, which is shown scaled and letterboxed in its
+ * canvas (by screen.ts at the screen's pixels, or object-fit: contain). */
 function canvasPos(canvas: HTMLCanvasElement, clientX: number, clientY: number): [number, number] {
+  const [w, h] = gameSize(canvas);
   const r = canvas.getBoundingClientRect();
-  const scale = Math.min(r.width / canvas.width, r.height / canvas.height);
-  const left = r.left + (r.width - canvas.width * scale) / 2;
-  const top = r.top + (r.height - canvas.height * scale) / 2;
+  const scale = Math.min(r.width / w, r.height / h);
+  const left = r.left + (r.width - w * scale) / 2;
+  const top = r.top + (r.height - h * scale) / 2;
   const clamp = (v: number, max: number) => Math.min(Math.max(Math.floor(v), 0), max - 1);
-  return [clamp((clientX - left) / scale, canvas.width), clamp((clientY - top) / scale, canvas.height)];
+  return [clamp((clientX - left) / scale, w), clamp((clientY - top) / scale, h)];
 }
 
 /** ?nolock: never take pointer lock (as on iPad Safari, which has none). */
@@ -364,7 +366,7 @@ class Host implements exe.WasmHost {
     // Long-running programs log a lot: keep the tail.
     if (this.consoleOutput.length > 65536) this.consoleOutput = this.consoleOutput.slice(-32768);
     // Over a full-screen game (?log), only the last lines fit.
-    this.consoleDom.innerText = this.glCanvas
+    this.consoleDom.innerText = this.window_
       ? this.consoleOutput.split("\n").slice(-16).join("\n")
       : this.consoleOutput;
   }
@@ -380,31 +382,50 @@ class Host implements exe.WasmHost {
     return id;
   }
 
+  /** Full screen and letterboxed, like a GL game's canvas (index.html canvas.game), but its
+   * pixels are the screen's (screen.ts): frames are drawn scaled into it, not stretched by the
+   * browser. */
   create_window(_title: string, width: number, height: number): number {
-    this.window_ = document.createElement("canvas");
-    // Full screen and letterboxed, like a GL game's canvas (index.html canvas.game).
-    this.window_.className = "window game";
-    this.window_.width = width;
-    this.window_.height = height;
-    document.body.appendChild(this.window_);
-    this.messageQueue.listen(this.window_);
+    const c = document.createElement("canvas");
+    c.className = "window game";
+    setGameSize(c, width, height);
+    document.body.appendChild(c);
+    // A change of size clears the canvas: draw the last frame again.
+    trackDevicePixels(c, () => this.shown && this.window_ === c && draw2d(c, this.shown, this.big));
+    this.window_ = c;
+    this.messageQueue.listen(c);
     return 1;
   }
 
   resize_window(_id: number, width: number, height: number): void {
     // The game's GL canvas changes size with its frames (webgl.ts).
     if (this.window_ === this.glCanvas) return;
-    this.window_!.width = width;
-    this.window_!.height = height;
+    setGameSize(this.window_!, width, height);
   }
 
   /** Frames drawn to the window (globalThis.renderStats, for test harnesses). */
   renderStats = (globalThis as any).renderStats = { frames: 0 };
 
+  /** The frame the window shows, at the game's size (globalThis.shownFrame, for test harnesses
+   * that wait for a screen or compare scalers). */
+  shownFrame = (globalThis as any).shownFrame = (): { w: number; h: number; rgba: Uint8ClampedArray } | undefined => {
+    const s = this.shown;
+    if (!s) return undefined;
+    return { w: s.width, h: s.height, rgba: s.getContext("2d")!.getImageData(0, 0, s.width, s.height).data };
+  };
+
+  /** The surface the window shows, and scratch for scaling it (screen.ts draw2d). */
+  private shown: HTMLCanvasElement | undefined;
+  private big = document.createElement("canvas");
+
   render(_window_id: number, surface_id: number) {
     const surface = this.surfaces.get(surface_id)!;
     const start = performance.now();
-    this.window_!.getContext("2d")!.drawImage(surface, 0, 0);
+    // Input maps to the frame's pixels (a DirectDraw display mode may differ from the window's
+    // size).
+    setGameSize(this.window_!, surface.width, surface.height);
+    this.shown = surface;
+    draw2d(this.window_!, surface, this.big);
     this.renderStats.frames++;
     this.telemetry?.frame(performance.now() - start);
   }
