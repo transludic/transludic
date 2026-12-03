@@ -44,6 +44,8 @@ pub fn RegCreateKeyExW(
     stub!(0)
 }
 
+/// There is no registry: no key exists (as RegOpenKeyExW). Reporting success without a key had
+/// Red Alert go on to read values through unimplemented calls (RegQueryValueA, RegEnumKeyExA).
 #[win32_derive::dllexport]
 pub fn RegOpenKeyExA(
     _ctx: &mut Context,
@@ -53,7 +55,7 @@ pub fn RegOpenKeyExA(
     _samDesired: u32, /* REG_SAM_FLAGS */
     _phkResult: HKEY,
 ) -> u32 /* WIN32_ERROR */ {
-    stub!(0)
+    ERROR_FILE_NOT_FOUND
 }
 
 #[win32_derive::dllexport]
