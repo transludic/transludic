@@ -584,6 +584,23 @@ const PROGRAMS = new Map<string, Program>([
   ["benchfn", {}],
   ["benchfnt", {}],
   ["pathsf", {}],
+  // OpenArena 0.8.8 on ioquake3's official Windows x86-64 build (deusex-web x64/oa, rung 4):
+  // C:\ is public/oa (game-oa/web: the exe, the renderer DLL, baseoa's pk3s), listed in
+  // oa-index.json. Silent, no network, QVMs interpreted, the opengl1 renderer.
+  ["oa_prog", {
+    files: { index: "/oa-index.json", base: "/oa" },
+    env: [
+      ["THESEUS_CMDLINE", '"C:\\ioquake3.x86_64.exe" +set fs_basepath C:\\ +set fs_homepath C:\\home ' +
+        "+set com_basegame baseoa +set s_initsound 0 +set cl_renderer opengl1 +set r_fullscreen 0 " +
+        "+set r_mode -1 +set r_customwidth 800 +set r_customheight 600 +set vm_game 1 +set vm_cgame 1 " +
+        "+set vm_ui 1 +set net_enabled 0"],
+    ],
+  }],
+  // 64-bit (x86-64) test programs, deusex-web x64/tests.
+  ["hello64", {}],
+  ["bench64", {}],
+  ["paths64", {}],
+  ["sse64", {}],
 ]);
 
 async function main() {

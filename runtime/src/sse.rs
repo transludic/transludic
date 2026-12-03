@@ -253,6 +253,11 @@ pub fn cvtpd2ps(x: u128) -> u128 {
 }
 #[inline]
 pub fn cvtdq2ps(x: u128) -> u128 {
+    // LLVM's WebAssembly backend fails on this conversion when its input is a sign-extended
+    // half of a vector (pcmpgtw + punpckhwd, as in ioquake3 at 0x415a70): "Cannot select:
+    // v4f32 = WebAssemblyISD::CONVERT_LOW_S". An opaque input keeps that combine away.
+    #[cfg(target_family = "wasm")]
+    let x = std::hint::black_box(x);
     from_ps(d(x).map(|l| l as i32 as f32))
 }
 #[inline]

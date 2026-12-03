@@ -92,8 +92,8 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
     if data.is_dll && data.entry != 0 {
         log::info!("{}: DllMain(PROCESS_ATTACH)", data.name);
         // No lock is held here: DllMain runs guest code that calls back into the API.
-        ctx.call_guest(Cont(Context::enter_func, data.entry), &[data.base, 1, 0]);
-        if ctx.cpu.regs.eax == 0 {
+        let ok = ctx.call_guest(Cont(Context::enter_func, data.entry), &[data.base, 1, 0]);
+        if ok == 0 {
             log::warn!("{}: DllMain returned FALSE", data.name);
         }
     }

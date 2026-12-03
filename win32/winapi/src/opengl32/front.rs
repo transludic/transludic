@@ -56,6 +56,10 @@ pub struct Gl {
     frame: Vec<u8>,
     /// glDrawArrays' vertices, kept between calls (OpenGlDrv draws each polygon with one).
     scratch: Vec<Vertex>,
+    /// glPixelStorei's GL_PACK_ALIGNMENT and GL_UNPACK_ALIGNMENT: the row alignment of the
+    /// program's pixel data for glReadPixels and texture uploads.
+    pack_align: u32,
+    unpack_align: u32,
 }
 
 thread_local! {
@@ -109,6 +113,8 @@ impl Gl {
             uv_array: Array::default(),
             frame: Vec::new(),
             scratch: Vec::new(),
+            pack_align: 4,
+            unpack_align: 4,
         }
     }
 
@@ -258,16 +264,50 @@ pub fn read_pixels(
     ty: u32,
     pixels: u32,
 ) {
-    if format != glow::RGBA || ty != glow::UNSIGNED_BYTE || width <= 0 || height <= 0 {
+    let bpp = match format {
+        glow::RGBA => 4,
+        glow::RGB => 3,
+        _ => 0,
+    };
+    if bpp == 0 || ty != glow::UNSIGNED_BYTE || width <= 0 || height <= 0 {
         log::warn!("glReadPixels: format {format:#x} type {ty:#x} {width}x{height} not supported");
         return;
     }
-    let mut out = vec![0; (width * height * 4) as usize];
-    with(|g| {
+    let (w, h) = (width as usize, height as usize);
+    let mut rgba = vec![0; w * h * 4];
+    let align = with(|g| {
         g.flush();
-        g.r.read_rect(x, y, width, height, &mut out)
+        g.r.read_rect(x, y, width, height, &mut rgba);
+        g.pack_align as usize
     });
-    ctx.memory[pixels..][..out.len()].copy_from_slice(&out);
+    // The program's rows: `bpp` bytes per pixel, padded to the pack alignment.
+    let row = (w * bpp).next_multiple_of(align.max(1));
+    let out = &mut ctx.memory[pixels..][..row * h];
+    for (src, dst) in rgba.chunks_exact(w * 4).zip(out.chunks_mut(row)) {
+        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(bpp)) {
+            d.copy_from_slice(&s[..bpp]);
+        }
+    }
+}
+
+/// glPixelStorei: the row alignments of pixel data read back and uploaded.
+pub fn pixel_store(pname: u32, value: i32) {
+    const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5;
+    const GL_PACK_ALIGNMENT: u32 = 0x0d05;
+    let v = value.max(1) as u32;
+    with(|g| match pname {
+        GL_PACK_ALIGNMENT => g.pack_align = v,
+        GL_UNPACK_ALIGNMENT => g.unpack_align = v,
+        _ => {}
+    });
+}
+
+/// glGetIntegerv for the pixel-store alignments.
+pub fn alignment(pack: bool) -> u32 {
+    GL.with_borrow(|g| {
+        g.as_ref()
+            .map_or(4, |g| if pack { g.pack_align } else { g.unpack_align })
+    })
 }
 
 /// After a frame: if the program resized its window (a resolution change), draw the next
@@ -581,12 +621,13 @@ fn upload(
         return;
     };
     stats(Some((w * h) as u64));
-    let row = (w as u32 * bpp + 3) & !3; // GL_UNPACK_ALIGNMENT 4
+    let align = alignment(false);
+    let row = (w as u32 * bpp).next_multiple_of(align);
     let data =
         (pixels != 0).then(|| &ctx.memory.bytes[pixels as usize..][..(row * h as u32) as usize]);
     change(|g| {
         let name = g.bound;
-        g.r.upload(name, level, offset, w, h, format, data)
+        g.r.upload(name, level, offset, w, h, format, align, data)
     });
 }
 

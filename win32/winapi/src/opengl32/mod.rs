@@ -431,6 +431,8 @@ pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
     let v = match pname {
         GL_MAX_TEXTURE_SIZE => 2048,
         GL_MAX_TEXTURE_UNITS_ARB => 1,
+        0x0d05 => front::alignment(true) as i32, // GL_PACK_ALIGNMENT
+        0x0cf5 => front::alignment(false) as i32, // GL_UNPACK_ALIGNMENT
         _ => {
             log::warn!("glGetIntegerv({pname:#x}): 0");
             0
@@ -532,7 +534,8 @@ fn create_renderer() -> Result<Renderer, String> {
     #[cfg(target_family = "wasm")]
     let gl = host::host().create_gl(w, h)?;
     let r = Renderer::new(gl, w, h)?;
-    log::info!("OpenGL: {w}x{h} renderer ready");
+    let device = unsafe { glow::HasContext::get_parameter_string(&r.gl, glow::RENDERER) };
+    log::info!("OpenGL: {w}x{h} renderer ready on {device}");
     Ok(r)
 }
 
@@ -673,7 +676,9 @@ pub fn glFrontFace(_ctx: &mut Context, a0: u32) {}
 pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glPixelStorei(_ctx: &mut Context, a0: u32, a1: i32) {}
+pub fn glPixelStorei(_ctx: &mut Context, pname: u32, value: i32) {
+    front::pixel_store(pname, value);
+}
 
 #[win32_derive::dllexport]
 pub fn glPixelStoref(_ctx: &mut Context, a0: u32, a1: f32) {}
