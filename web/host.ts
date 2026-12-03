@@ -54,6 +54,7 @@ class MessageQueue implements PadSink {
   };
 
   listen(dom: HTMLCanvasElement) {
+    this.canvas = dom;
     // Pointer events cover mouse, trackpad, pen and touch (iPad). A mouse or trackpad click
     // takes pointer lock where there is one, so the game gets unbounded motion for
     // mouse-look. Without it (iPad Safari; ?nolock: RELATIVE), the pointer's positions go as
@@ -95,7 +96,8 @@ class MessageQueue implements PadSink {
             [this.finger, this.fingerAt],
             [e.pointerId, [e.clientX, e.clientY]],
           ]);
-          this.scroll = { at, from: centroid(at), keys: new Set(), ended: false };
+          const rest = this.tap?.from ?? [dom.width / 2, dom.height / 2];
+          this.scroll = { at, from: centroid(at), rest, ended: false };
           return;
         }
         if (!this.secondFingerEscape) return;
@@ -135,7 +137,7 @@ class MessageQueue implements PadSink {
         if (touch && this.scroll) {
           if (this.scroll.at.has(e.pointerId)) {
             this.scroll.at.set(e.pointerId, [e.clientX, e.clientY]);
-            this.scrollKeys();
+            this.scrollEdge();
           }
           return;
         }
@@ -174,7 +176,7 @@ class MessageQueue implements PadSink {
           // The first finger up ends the scroll; the other's moves wait for it to lift too.
           if (!this.scroll.at.delete(e.pointerId)) return;
           this.scroll.ended = true;
-          this.setScrollKeys(new Set());
+          this.setScrollEdge(undefined);
           if (this.scroll.at.size === 0) [this.scroll, this.finger, this.tap] = [undefined, undefined, undefined];
           return;
         }
@@ -249,48 +251,45 @@ class MessageQueue implements PadSink {
   /** A finger that moves holds the left button from where it landed (Program.dragPresses), so a
    * drag drags at once (a strategy game's selection box) instead of only moving the cursor. */
   dragPresses = false;
-  /** Two fingers scroll (Program.twoFingerScroll): the arrow keys are held, repeating, in the
-   * direction the fingers have moved from where they landed, the map following them as on a
-   * touch map (fingers moving left show what lies to the right). */
+  /** Two fingers scroll (Program.twoFingerScroll), the map following them as on a touch map
+   * (fingers moving left show what lies to the right): the game's cursor waits on the screen's
+   * edge on that side, where games of the time scroll (Red Alert: only on the edge pixel, and not
+   * with the arrow keys), while the fingers stay moved from where they landed. */
   twoFingerScroll = false;
-  /** While two fingers scroll: where each is, the centre they started from, the arrow keys held
-   * and their repeat timer, and whether a finger has lifted (scrolling stopped). */
+  /** While two fingers scroll: where each is (page px), the centre they started from, where the
+   * cursor was (canvas px) and goes back to, the edge it waits on, and whether a finger has lifted
+   * (scrolling stopped). */
   private scroll:
-    | { at: Map<number, [number, number]>; from: [number, number]; keys: Set<string>; repeat?: number; ended: boolean }
+    | {
+        at: Map<number, [number, number]>;
+        from: [number, number];
+        rest: [number, number];
+        edge?: [number, number];
+        ended: boolean;
+      }
     | undefined;
   /** Where the first finger is (page px), for a scroll a second finger starts. */
   private fingerAt: [number, number] = [0, 0];
+  private canvas: HTMLCanvasElement | undefined;
 
-  private scrollKeys() {
+  private scrollEdge() {
     const s = this.scroll!;
-    if (s.ended) return;
+    if (s.ended || !this.canvas) return;
     const [x, y] = centroid(s.at);
     const [dx, dy] = [x - s.from[0], y - s.from[1]];
-    const want = new Set<string>();
-    if (dx < -SCROLL_SLOP) want.add("ArrowRight");
-    else if (dx > SCROLL_SLOP) want.add("ArrowLeft");
-    if (dy < -SCROLL_SLOP) want.add("ArrowDown");
-    else if (dy > SCROLL_SLOP) want.add("ArrowUp");
-    this.setScrollKeys(want);
+    const [right, bottom] = [this.canvas.width - 1, this.canvas.height - 1];
+    const ex = dx < -SCROLL_SLOP ? right : dx > SCROLL_SLOP ? 0 : undefined;
+    const ey = dy < -SCROLL_SLOP ? bottom : dy > SCROLL_SLOP ? 0 : undefined;
+    this.setScrollEdge(ex === undefined && ey === undefined ? undefined : [ex ?? s.rest[0], ey ?? s.rest[1]]);
   }
 
-  /** Hold exactly the arrow keys in `want`. Held keys repeat as the keyboard's would: games of
-   * the time scroll once per key event. */
-  private setScrollKeys(want: Set<string>) {
+  /** Put the cursor on `edge`, or back where it was. */
+  private setScrollEdge(edge: [number, number] | undefined) {
     const s = this.scroll!;
-    const key = (type: string, code: string, repeat = false) =>
-      this.touch(() => this.enqueue(new KeyboardEvent(type, { code, repeat })), 0);
-    for (const k of s.keys) if (!want.has(k)) key("keyup", k);
-    for (const k of want) if (!s.keys.has(k)) key("keydown", k);
-    s.keys = want;
-    if (want.size && s.repeat === undefined) {
-      s.repeat = setInterval(() => {
-        for (const k of s.keys) key("keydown", k, true);
-      }, SCROLL_REPEAT_MS);
-    } else if (!want.size && s.repeat !== undefined) {
-      clearInterval(s.repeat);
-      s.repeat = undefined;
-    }
+    if (edge?.[0] === s.edge?.[0] && edge?.[1] === s.edge?.[1]) return;
+    s.edge = edge;
+    const [x, y] = edge ?? s.rest;
+    this.touch(() => this.pointerTo(x, y, true), 0);
   }
   /** The finger on the game's canvas (RELATIVE), by pointerId. */
   private finger: number | undefined;
@@ -366,14 +365,13 @@ const RELATIVE = NO_LOCK && !new URLSearchParams(window.location.search).has("ab
 /** Time between a tap's button down and up (?touchstep=ms): long enough for the game to see
  * each in its own frame. */
 const TOUCH_STEP_MS = Number(new URLSearchParams(window.location.search).get("touchstep") ?? 40);
-/** How long a finger held still presses the button for a drag (?touchhold=ms). */
-/** Page px two fingers move before they scroll, and how often a held arrow key repeats. */
+/** Page px two fingers move before they scroll. */
 const SCROLL_SLOP = 24;
-const SCROLL_REPEAT_MS = 50;
 const centroid = (at: Map<number, [number, number]>): [number, number] => {
   const ps = [...at.values()];
   return [ps.reduce((a, p) => a + p[0], 0) / ps.length, ps.reduce((a, p) => a + p[1], 0) / ps.length];
 };
+/** How long a finger held still presses the button for a drag (?touchhold=ms). */
 const TOUCH_HOLD_MS = Number(new URLSearchParams(window.location.search).get("touchhold") ?? 350);
 /** How far (canvas pixels) a finger may wander and still tap. */
 const TOUCH_SLOP = 10;
@@ -739,7 +737,7 @@ function shotOf(canvas: HTMLCanvasElement): Shot {
 /// `files`: the program's file tree, from URL `base`, listed in JSON at URL `index`
 /// ([path, size, hash] for each file, see opfs.ts).
 /// `dragPresses`: on touch, a drag holds the left button from the start; `twoFingerScroll`: two
-/// fingers scroll with the arrow keys (see MessageQueue).
+/// fingers scroll by holding the cursor on the screen's edge (see MessageQueue).
 type Program = {
   env?: [string, string][];
   files?: { index: string; base: string };
@@ -765,7 +763,7 @@ const PROGRAMS = new Map<string, Program>([
     files: { index: "/ra-index.json", base: "/ra" },
     // Dragging draws the selection box; moving the cursor alone does nothing in Red Alert.
     dragPresses: true,
-    // Two fingers scroll the map (its arrow keys) instead of sending Escape.
+    // Two fingers scroll the map (the cursor on the screen's edge) instead of sending Escape.
     twoFingerScroll: true,
     env: [
       ["THESEUS_CMDLINE", "C:\\WESTWOOD\\REDALERT\\RA95.EXE"],
@@ -787,24 +785,37 @@ async function main() {
     return;
   }
 
+  const params = new URLSearchParams(window.location.search);
+  // Before anything can fail, so the failure is reported.
+  const telemetry = params.has("telemetry") ? new Telemetry("./__telemetry") : undefined;
+
   const wasmPageSize = 64 << 10;
-  const memory = new WebAssembly.Memory({
-    // memory args are in units of wasm page size
-    // Above the largest module's static data: the 1 GB guest memory (runtime/src/memory.rs)
-    // plus Deus Ex's 11 MB.
-    initial: (1088 << 20) / wasmPageSize,
-    maximum: 65536, // 4 GB, all of wasm32 (Deus Ex alone has 1 GB of guest memory)
-    shared: true,
-  });
+  const memorySize = { initial: (1088 << 20) / wasmPageSize, maximum: 65536 };
+  let memory: WebAssembly.Memory;
+  try {
+    memory = new WebAssembly.Memory({
+      // memory args are in units of wasm page size
+      // Above the largest module's static data: the 1 GB guest memory (runtime/src/memory.rs)
+      // plus Deus Ex's 11 MB.
+      ...memorySize, // maximum 4 GB, all of wasm32 (Deus Ex alone has 1 GB of guest memory)
+      shared: true,
+    });
+  } catch (e) {
+    // Seen on an iPad with two games open, reloading one: each holds over a gigabyte, and the
+    // page being replaced still held its own.
+    telemetry?.error(`memory: ${e}`, memorySize);
+    document.body.innerText = `Not enough memory for the game (${e}). Close other tabs running games, then reload.`;
+    return;
+  }
+  telemetry?.memory(memory);
 
   const host = new Host(memory);
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   worker.onmessage = (e) => host.onMessage(e);
 
-  const params = new URLSearchParams(window.location.search);
   // ?log: the program's log over a full-screen game (index.html).
   if (params.has("log")) document.body.classList.add("log");
-  if (params.has("telemetry")) host.telemetry = new Telemetry("./__telemetry");
+  host.telemetry = telemetry;
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
   if (params.has("remote")) new Remote(host, "./__remote");
   // Safari ignores user-scalable=no: a pinch or double tap can still zoom the page and leave

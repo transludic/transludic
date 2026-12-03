@@ -18,6 +18,7 @@ export class Telemetry {
   private workerMs: number[] = [];
   private lastFrame = 0;
   private log = "";
+  private wasmMemory: WebAssembly.Memory | undefined;
 
   constructor(private readonly url: string) {
     this.push({
@@ -57,6 +58,17 @@ export class Telemetry {
     this.push({ kind: "mark", name, ...(ms === undefined ? {} : { ms: Math.round(ms) }) });
   }
 
+  /** The program's memory, whose size each summary reports. */
+  memory(memory: WebAssembly.Memory): void {
+    this.wasmMemory = memory;
+  }
+
+  /** A failure the page handled, with what it was doing. */
+  error(message: string, detail?: Record<string, unknown>): void {
+    this.push({ kind: "error", message, ...detail });
+    this.post(false);
+  }
+
   /** Text the program logged (the page's console). */
   write(text: string): void {
     this.log += text;
@@ -92,6 +104,7 @@ export class Telemetry {
         ...percentiles("worker", this.workerMs),
         files: (globalThis as any).fileStats,
         audio: (globalThis as any).audioStats,
+        memory: this.memoryStats(),
       });
     }
     this.intervals = [];
@@ -102,6 +115,17 @@ export class Telemetry {
       this.log = "";
     }
     if (post) this.post(false);
+  }
+
+  /** MB: the program's wasm memory (reserved, not all of it touched), and the page's JavaScript
+   * heap where the browser says (Chrome; Safari reports neither the heap nor the process). */
+  private memoryStats(): Record<string, number> {
+    const mb = (bytes: number) => Math.round(bytes / (1 << 20));
+    const heap = (performance as any).memory;
+    return {
+      ...(this.wasmMemory ? { wasm: mb(this.wasmMemory.buffer.byteLength) } : {}),
+      ...(heap ? { jsHeap: mb(heap.usedJSHeapSize) } : {}),
+    };
   }
 
   private push(sample: Sample): void {

@@ -15,7 +15,12 @@ export interface RemoteHost {
   };
   /** The next frame the program shows, as an image. */
   capture(): Promise<Shot>;
+  /** The program's window (its canvas), for touches. */
+  window_?: HTMLCanvasElement;
 }
+
+/** A finger going down, moving or lifting (canvas pixels), `ms` after the previous step. */
+type Touch = { type: "down" | "move" | "up"; id: number; x: number; y: number; ms?: number };
 
 export interface Shot {
   url: string;
@@ -29,6 +34,7 @@ type Command = { id: number } & (
   | { op: "drag"; from: [number, number]; to: [number, number]; ms?: number }
   | { op: "key"; code: string; ms?: number }
   | { op: "wheel"; notches: number }
+  | { op: "touch"; steps: Touch[] }
   | { op: "shot" }
   | { op: "stats" }
   | { op: "reload"; search?: string }
@@ -51,7 +57,9 @@ export class Remote {
   private async poll(): Promise<never> {
     for (;;) {
       try {
-        const reply = await fetch(`${this.base}/next`, { cache: "no-store" });
+        // Which program this page runs: with several tabs open, each takes only its own commands.
+        const exe = new URLSearchParams(location.search).get("exe") ?? "";
+        const reply = await fetch(`${this.base}/next?exe=${encodeURIComponent(exe)}`, { cache: "no-store" });
         const commands: Command[] = reply.ok ? await reply.json() : [];
         for (const command of commands) await this.run(command);
       } catch {
@@ -113,6 +121,31 @@ export class Remote {
       case "wheel":
         q.wheel(c.notches);
         return;
+      case "touch": {
+        // As the fingers' pointer events, through the page's own touch handling (host.ts).
+        const canvas = this.host.window_;
+        if (!canvas) throw new Error("no window yet");
+        const down = new Set<number>();
+        for (const t of c.steps) {
+          await sleep(t.ms ?? 0);
+          const r = canvas.getBoundingClientRect();
+          const type = { down: "pointerdown", move: "pointermove", up: "pointerup" }[t.type];
+          if (t.type === "down") down.add(t.id);
+          canvas.dispatchEvent(
+            new PointerEvent(type, {
+              pointerId: 100 + t.id,
+              pointerType: "touch",
+              isPrimary: t.id === Math.min(...down),
+              clientX: r.left + (t.x / canvas.width) * r.width,
+              clientY: r.top + (t.y / canvas.height) * r.height,
+              buttons: t.type === "up" ? 0 : 1,
+              bubbles: true,
+            }),
+          );
+          if (t.type === "up") down.delete(t.id);
+        }
+        return;
+      }
       case "shot":
         return await Promise.race([
           this.host.capture(),
