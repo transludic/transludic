@@ -84,11 +84,12 @@ pub struct Context {
     /// redirect) propagates up through translated frames, so that only the innermost frame
     /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
     pub unwinding: bool,
-    /// Translated calls currently nested as host calls. A call made at `interrupt::max_depth()`
-    /// returns its target to the trampoline instead (see tc's call codegen), unwinding the host
-    /// stack: every frame's state is in ctx and guest memory, and the trampoline resumes callers
-    /// at their return addresses. This bounds host stack use in deep guest recursion (a browser
-    /// worker has about half a megabyte of stack), and serves interrupts (see interrupt.rs).
+    /// Translated calls currently nested as host calls. A translated function (or a builtin
+    /// reached by dispatch) entered at `interrupt::max_depth()` returns its own address to the
+    /// trampoline instead (see tc's gen_wrapper), unwinding the host stack: every frame's state is
+    /// in ctx and guest memory, and the trampoline resumes callers at their return addresses.
+    /// This bounds host stack use in deep guest recursion (a browser worker has about half a
+    /// megabyte of stack), and serves interrupts (see interrupt.rs).
     pub depth: u32,
 }
 
@@ -229,9 +230,18 @@ impl Context {
         let slot = func_slot(pc);
         match self.func_cache[slot] {
             (cached, Some(Target::Func(f, entry))) if cached == pc => f(self, entry),
-            (cached, Some(Target::Builtin(b))) if cached == pc => self.run_builtin(b),
+            (cached, Some(Target::Builtin(b))) if cached == pc => self.run_builtin(pc, b),
             _ => self.dispatch_slow(pc),
         }
+    }
+
+    /// `dispatch` for exits translated code rarely takes (an entry point or jump target it
+    /// doesn't know): out of line, so the 26k such sites in Deus Ex don't each carry the
+    /// inlined fast path.
+    #[cold]
+    #[inline(never)]
+    pub fn dispatch_cold(&mut self, pc: u32) -> u32 {
+        self.dispatch(pc)
     }
 
     #[cold]
@@ -242,7 +252,7 @@ impl Context {
         }
         if let Some(b) = self.find_block(pc) {
             self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
-            return self.run_builtin(b);
+            return self.run_builtin(pc, b);
         }
         // Not cached under the copy's address: the copy is checked against the original once,
         // and could be replaced later.
@@ -259,10 +269,15 @@ impl Context {
         );
     }
 
-    /// A builtin (stdcall ContFn) reached by dispatch. It pops a return address and its
+    /// A builtin (stdcall ContFn) reached by dispatch, at `pc`. It pops a return address and its
     /// arguments; run it against a marker return address and hand back the real one.
+    /// Refused at the depth bound like a translated function (tc's gen_wrapper), so a program
+    /// polling through a function pointer, e.g. a COM method, is still interrupted.
     #[inline(never)]
-    fn run_builtin(&mut self, b: ContFn) -> u32 {
+    fn run_builtin(&mut self, pc: u32, b: ContFn) -> u32 {
+        if self.depth >= crate::interrupt::max_depth() {
+            return pc;
+        }
         let ret = self.pop32();
         self.call_builtin(ret, b);
         if self.redirect != 0 {

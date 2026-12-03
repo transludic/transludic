@@ -104,7 +104,14 @@ impl Context {
         let pc = self.cont_pc;
         self.unwinding = false;
         interrupt::serve(self);
+        // A callback's trampoline (call32_x86 from a builtin) runs at its caller's depth, which
+        // can be the bound, where translated functions refuse entry (Context::depth): the
+        // function the trampoline enters must run, so it enters below the bound and only its
+        // calls unwind back here.
+        let depth = self.depth;
+        self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let ret = self.dispatch(pc);
+        self.depth = depth;
         self.indirect32(ret)
     }
 
