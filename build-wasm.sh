@@ -17,6 +17,8 @@ RUSTFLAGS=""
 for arg in target-feature=+atomics,+simd128 llvm-args=-enable-dfa-jump-thread $link_args; do
     RUSTFLAGS="$RUSTFLAGS -C$arg"
 done
+# WASM_RUSTFLAGS: more flags for the worker builds (e.g. -Cprofile-use=<profdata>).
+RUSTFLAGS="$RUSTFLAGS ${WASM_RUSTFLAGS:-}"
 
 export RUSTFLAGS
 # Binaryen's wasm-opt (WASM_OPT=<path> if it isn't on PATH): -Oz is as fast as -O3 on Deus Ex (3-4% fewer
@@ -32,6 +34,9 @@ if [[ "$1" == "--release" ]]; then\
 fi
 
 
+target_dir=${CARGO_TARGET_DIR:-target}
+# WASM_OUT_DIR: where the wasm-bindgen output goes (default web/exe), so variant builds don't clobber each other.
+out_dir=${WASM_OUT_DIR:-web/exe}
 desired="$1"
 for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf dxp_prog rap_prog; do
     file=$(sed -e 's/-exe//' -e 's/-/_/' <<< "$package")
@@ -39,11 +44,11 @@ for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf dxp_prog ra
         continue
     fi
     cargo +nightly build -F wasm_worker --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
-    wasm-bindgen --out-dir web/exe/${file} --typescript --target web --reference-types \
-        target/wasm32-unknown-unknown/$build_path/${file}.wasm
+    wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
+        $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
     if [[ $build_mode == "--release" ]]; then
-        path=web/exe/${file}/${file}_bg.wasm
+        path=$out_dir/${file}/${file}_bg.wasm
         if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
     fi
 done
@@ -57,7 +62,7 @@ for package in sbaitso-sbtalker; do
     fi
     cargo build --lib $build_mode --target wasm32-unknown-unknown -p $package
     wasm-bindgen --out-dir web/exe/${file} --typescript --target web --reference-types \
-        target/wasm32-unknown-unknown/$build_path/${file}.wasm
+        $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
     if [[ $build_mode == "--release" ]]; then
         path=web/exe/${file}/${file}_bg.wasm
