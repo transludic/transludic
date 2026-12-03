@@ -501,6 +501,29 @@ pub fn PeekMessageA(
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
+    let peek = |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove);
+    let msg = match peek(ctx) {
+        Some(msg) => msg,
+        // Nothing to do. A program that keeps asking waits a little (crate::idle), then gets
+        // whatever came meanwhile: input, or a timer's callback run.
+        None if crate::idle::peek() => match peek(ctx) {
+            Some(msg) => msg,
+            None => return false,
+        },
+        None => return false,
+    };
+    crate::idle::progress(crate::idle::Progress::Message);
+    lpMsg.write(&mut ctx.memory, msg).unwrap();
+    true
+}
+
+fn peek_message(
+    ctx: &mut Context,
+    hWnd: HWND,
+    wMsgFilterMin: u32,
+    wMsgFilterMax: u32,
+    remove: bool,
+) -> Option<MSG> {
     // Games poll for messages every frame: run due timer callbacks here, between the game's
     // tasks, and keep the audio mixer fed, in case the app renders without flipping.
     crate::winmm::run_timers(ctx);
@@ -517,27 +540,26 @@ pub fn PeekMessageA(
         .messages
         .iter()
         .position(|m| in_range(m.message) && for_hwnd(m.hwnd));
-    let msg = match found {
+    match found {
         Some(i) if remove => {
             let msg = queue.messages.remove(i).unwrap();
             state()
                 .input
                 .borrow_mut()
                 .retrieved(msg.message, msg.wParam, msg.lParam);
-            msg
+            Some(msg)
         }
-        Some(i) => queue.messages[i],
+        Some(i) => Some(queue.messages[i]),
         // Quit and paint messages live outside the queue.
         None if unfiltered && hWnd.is_null() => {
-            let Some(msg) = (if remove { queue.pop() } else { queue.peek() }) else {
-                return false;
-            };
-            msg
+            if remove {
+                queue.pop()
+            } else {
+                queue.peek()
+            }
         }
-        None => return false,
-    };
-    lpMsg.write(&mut ctx.memory, msg).unwrap();
-    true
+        None => None,
+    }
 }
 
 #[win32_derive::dllexport]
@@ -580,6 +602,7 @@ pub fn GetMessageW(
     }
     crate::winmm::run_timers(ctx);
     let msg = state().message_queue.borrow_mut().read();
+    crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {
         return 0;
     }

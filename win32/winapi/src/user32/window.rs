@@ -67,6 +67,7 @@ impl Window {
             .get_or_insert_with(|| self.host.create_surface(self.width, self.height));
         surface.set_pixels(pixels, stride);
         self.host.render(surface);
+        crate::idle::progress(crate::idle::Progress::Frame);
     }
 }
 

@@ -319,6 +319,7 @@ impl Surface {
             .get_or_insert_with(|| window.host.create_surface(width, height));
         frame.send(screen, width);
         window.host.render(screen);
+        crate::idle::progress(crate::idle::Progress::Frame);
         user32::dump_frame(width, height, || self.to_rgba(mem, &self.palette));
     }
 
@@ -338,6 +339,7 @@ impl Surface {
 
         let mut window = window.borrow_mut();
         window.host.render(texture);
+        crate::idle::progress(crate::idle::Progress::Frame);
     }
 }
 

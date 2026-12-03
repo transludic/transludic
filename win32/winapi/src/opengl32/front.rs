@@ -230,6 +230,7 @@ fn read_f32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
 
 /// Present the frame.
 pub fn swap_buffers(ctx: &mut Context) {
+    crate::idle::progress(crate::idle::Progress::Frame);
     stats(None);
     fps_log();
     with(|g| g.flush());

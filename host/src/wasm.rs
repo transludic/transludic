@@ -261,6 +261,26 @@ pub(crate) fn now_ms() -> f64 {
     PERF.with(|p| p.now())
 }
 
+/// How many input events the page has queued for the program (see poll_message), in shared
+/// memory: the page adds to it and notifies waiters (wait_input) as input arrives.
+static PENDING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// The page knows PENDING's address (it gets it with the first poll).
+static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Block for up to `ms`, or until the page has input queued for the program (it notifies
+/// PENDING). Before the first poll the page can't notify, and this just sleeps.
+pub(crate) fn wait_input(ms: f64) {
+    if REGISTERED.load(Ordering::Relaxed) && PENDING.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    #[cfg(feature = "wasm_worker")]
+    unsafe {
+        std::arch::wasm32::memory_atomic_wait32(PENDING.as_ptr(), 0, (ms * 1e6) as i64);
+    }
+    #[cfg(not(feature = "wasm_worker"))]
+    unimplemented!("synchronous blocking requires worker mode");
+}
+
 thread_local! {
     /// When the last frame ended, and how long this worker has been blocked since (waiting for
     /// the page, or sleeping): what's left of the interval is the program's own work.
@@ -562,9 +582,6 @@ impl WebHostSendChannel {
     /// PENDING (in shared wasm memory; its address goes along with the first poll). Programs
     /// poll for messages several times a frame, and each trip costs tens of microseconds.
     pub fn poll_message(&mut self) -> Option<host::Message> {
-        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-        static PENDING: AtomicI32 = AtomicI32::new(0);
-        static REGISTERED: AtomicBool = AtomicBool::new(false);
         if REGISTERED.load(Ordering::Relaxed) && PENDING.load(Ordering::Acquire) == 0 {
             return None;
         }

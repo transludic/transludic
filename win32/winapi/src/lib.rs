@@ -17,6 +17,7 @@ mod handle;
 mod heap;
 #[cfg(target_os = "linux")]
 pub mod hookbench;
+pub mod idle;
 pub mod imm32;
 pub mod kernel32;
 mod locked_state;

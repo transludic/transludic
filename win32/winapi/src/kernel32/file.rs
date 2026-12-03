@@ -251,6 +251,7 @@ pub fn ReadFile(
         }
     }
     drop(kernel32);
+    crate::idle::progress(crate::idle::Progress::Read);
     if lpNumberOfBytesRead.addr != 0 {
         lpNumberOfBytesRead
             .write(&mut ctx.memory, total as u32)

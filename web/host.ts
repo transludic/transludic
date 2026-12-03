@@ -16,12 +16,23 @@ class MessageQueue implements PadSink {
   private messages: Event[] = [];
   private waiter: ((value: Event) => void) | undefined;
   /** The worker's count of queued messages (an i32 in wasm memory), so it only asks when
-   * there are some (see host/src/wasm.rs poll_message). */
+   * there are some, and can wait for some (see host/src/wasm.rs poll_message, wait_input). */
   pending: { view: Int32Array; index: number } | undefined;
+  /** When each queued message arrived (performance.now()), beside `messages`. */
+  private arrived: number[] = [];
+  /** How long input waited in the queue for the program to take it (globalThis.inputStats, for
+   * test harnesses): events, total and longest ms. */
+  inputStats = ((globalThis as any).inputStats = { events: 0, waitedMs: 0, maxMs: 0 });
 
   poll(): Event | undefined {
     const e = this.messages.shift();
-    if (e !== undefined && this.pending) Atomics.sub(this.pending.view, this.pending.index, 1);
+    if (e !== undefined) {
+      const waited = performance.now() - (this.arrived.shift() ?? performance.now());
+      this.inputStats.events++;
+      this.inputStats.waitedMs += waited;
+      this.inputStats.maxMs = Math.max(this.inputStats.maxMs, waited);
+      if (this.pending) Atomics.sub(this.pending.view, this.pending.index, 1);
+    }
     return e;
   }
 
@@ -48,7 +59,12 @@ class MessageQueue implements PadSink {
       this.waiter = undefined;
     } else {
       this.messages.push(e);
-      if (this.pending) Atomics.add(this.pending.view, this.pending.index, 1);
+      this.arrived.push(performance.now());
+      if (this.pending) {
+        Atomics.add(this.pending.view, this.pending.index, 1);
+        // A program waiting while idle (host/src/wasm.rs wait_input) wakes for it.
+        Atomics.notify(this.pending.view, this.pending.index);
+      }
     }
   };
   private discard = (e: Event) => {

@@ -26,7 +26,7 @@ pub struct Timer {
 #[win32_derive::dllexport]
 pub fn timeGetTime(_ctx: &mut Context) -> u32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    host::host().time()
+    (crate::idle::clock_ns() / 1_000_000) as u32 // host().time(), unless the program spins on it
 }
 
 const TIMERR_NOERROR: u32 = 0;
@@ -181,6 +181,18 @@ pub fn run_audio_timers(ctx: &mut Context) {
     run(ctx, |t| t.audio, now);
 }
 
+/// Timer callbacks run and ticks dropped (see `run`), for crate::idle's statistics.
+static RUNS: AtomicU32 = AtomicU32::new(0);
+static DROPPED: AtomicU32 = AtomicU32::new(0);
+
+/// Timer callbacks run and ticks dropped since the last call.
+pub fn take_timer_counts() -> (u32, u32) {
+    (
+        RUNS.swap(0, Ordering::Relaxed),
+        DROPPED.swap(0, Ordering::Relaxed),
+    )
+}
+
 fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
     if in_timer() {
         return; // no nesting: a callback that pumps messages doesn't run timers again
@@ -196,10 +208,13 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
             // Ticks missed while the program was busy are dropped, not run in a burst.
             t.next = t.next.wrapping_add(t.period);
             if now.wrapping_sub(t.next) as i32 >= 0 {
+                let missed = now.wrapping_sub(t.next) / t.period + 1;
+                DROPPED.fetch_add(missed, Ordering::Relaxed);
                 t.next = now.wrapping_add(t.period);
             }
             t.periodic
         });
+        RUNS.fetch_add(calls.len() as u32, Ordering::Relaxed);
         publish(&state.timers);
         calls
     };

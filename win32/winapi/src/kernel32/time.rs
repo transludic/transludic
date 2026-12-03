@@ -3,7 +3,7 @@ use runtime::Context;
 #[win32_derive::dllexport]
 pub fn GetTickCount(_ctx: &mut Context) -> u32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    host::host().time()
+    (crate::idle::clock_ns() / 1_000_000) as u32 // host().time(), unless the program spins on it
 }
 
 /// Timer callbacks (timeSetEvent) would run beside the sleep on their own thread: here the
@@ -60,7 +60,7 @@ pub fn FileTimeToSystemTime(
 #[win32_derive::dllexport]
 pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr<u64>) -> bool {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    let now = host::host().time() as u64;
+    let now = crate::idle::clock_ns() / 1_000_000; // host().time(), unless the program spins on it
     lpPerformanceCount.write(&mut ctx.memory, now).unwrap();
     true
 }

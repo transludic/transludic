@@ -33,6 +33,19 @@ pub fn sleep(duration: std::time::Duration) {
     wasm::note_wait(wasm::now_ms() - start);
 }
 
+/// `sleep`, but on the web it ends early when the page has input for the program (natively,
+/// input waits for the sleep to end). Counted as waiting, as `sleep` is.
+pub fn sleep_or_input(duration: std::time::Duration) {
+    #[cfg(target_family = "wasm")]
+    {
+        let start = wasm::now_ms();
+        wasm::wait_input(duration.as_secs_f64() * 1e3);
+        wasm::note_wait(wasm::now_ms() - start);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    std::thread::sleep(duration);
+}
+
 #[derive(Clone, Copy)]
 pub struct AudioSpec {
     pub sample_rate: u32,
