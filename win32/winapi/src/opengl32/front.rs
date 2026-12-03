@@ -7,6 +7,8 @@
 
 use super::render::{Draw, Renderer, Vertex};
 use crate::Context;
+#[cfg(not(target_family = "wasm"))]
+use glow::HasContext;
 use std::cell::RefCell;
 
 // Enums used here (the rest pass straight through to GLES, which shares them).
@@ -50,7 +52,8 @@ pub struct Gl {
     vertex_array: Array,
     color_array: Array,
     uv_array: Array,
-    /// The read-back frame, reused.
+    /// Natively, the read-back frame, reused.
+    #[cfg(not(target_family = "wasm"))]
     frame: Vec<u8>,
     /// glDrawArrays' vertices, kept between calls (OpenGlDrv draws each polygon with one).
     scratch: Vec<Vertex>,
@@ -104,6 +107,7 @@ impl Gl {
             vertex_array: Array::default(),
             color_array: Array::default(),
             uv_array: Array::default(),
+            #[cfg(not(target_family = "wasm"))]
             frame: Vec::new(),
             scratch: Vec::new(),
         }
@@ -214,38 +218,41 @@ fn read_f32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
     std::array::from_fn(|i| ctx.memory.read::<f32>(p + 4 * i as u32))
 }
 
-/// Present the frame: show the one before it, read back without waiting (natively in the
-/// window; in the browser on the page's canvas, unless the page is still busy with the last).
+/// Present the frame.
 pub fn swap_buffers(ctx: &mut Context) {
     stats(None);
     fps_log();
-    #[cfg(target_family = "wasm")]
-    let wanted = host::host().frame_wanted();
-    #[cfg(not(target_family = "wasm"))]
-    let wanted = true;
+    with(|g| g.flush());
+    present(ctx);
+    follow_window_size();
+}
+
+/// In the browser, the page shows the frame (render.rs, remote.rs).
+#[cfg(target_family = "wasm")]
+fn present(_ctx: &mut Context) {
+    with(|g| g.r.present());
+}
+
+/// Natively, the window shows the frame before this one, read back without waiting.
+#[cfg(not(target_family = "wasm"))]
+fn present(ctx: &mut Context) {
     let frame = GL.with_borrow_mut(|g| {
         let g = g.as_mut()?;
-        g.flush();
         let mut frame = std::mem::take(&mut g.frame);
-        let size = g.r.read_frame_late(&mut frame, wanted);
-        let Some((w, h)) = size else {
+        let Some((w, h)) = g.r.read_frame_late(&mut frame) else {
             g.frame = frame;
             return None;
         };
         Some((frame, w, h))
     });
     if let Some((frame, w, h)) = frame {
-        #[cfg(not(target_family = "wasm"))]
         crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
-        #[cfg(target_family = "wasm")]
-        host::host().present_frame(&frame, w, h);
         GL.with_borrow_mut(|g| g.as_mut().map(|g| g.frame = frame));
     }
-    follow_window_size();
 }
 
-/// glReadPixels, for RGBA bytes (what OpenGlDrv reads for screenshots, such as a saved game's
-/// picture).
+/// glReadPixels, for RGBA bytes: what OpenGlDrv reads for screenshots (the console's `shot`; a
+/// quicksave's picture is made without it). In the browser this waits for the page (remote.rs).
 pub fn read_pixels(
     ctx: &mut Context,
     x: i32,
@@ -453,7 +460,6 @@ fn set_cap(cap: u32, on: bool) {
         GL_TEXTURE_2D => g.texturing = on,
         GL_ALPHA_TEST => g.alpha_test = on,
         c if GLES_CAPS.contains(&c) => unsafe {
-            use glow::HasContext;
             if on {
                 g.r.gl.enable(c)
             } else {
@@ -697,55 +703,55 @@ pub fn glOrtho(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f6
 
 #[win32_derive::dllexport]
 pub fn glBlendFunc(_ctx: &mut Context, s: u32, d: u32) {
-    change(|g| unsafe { glow::HasContext::blend_func(&g.r.gl, s, d) });
+    change(|g| unsafe { g.r.gl.blend_func(s, d) });
 }
 
 #[win32_derive::dllexport]
 pub fn glDepthFunc(_ctx: &mut Context, f: u32) {
-    change(|g| unsafe { glow::HasContext::depth_func(&g.r.gl, f) });
+    change(|g| unsafe { g.r.gl.depth_func(f) });
 }
 
 #[win32_derive::dllexport]
 pub fn glDepthMask(_ctx: &mut Context, m: u32) {
-    change(|g| unsafe { glow::HasContext::depth_mask(&g.r.gl, m != 0) });
+    change(|g| unsafe { g.r.gl.depth_mask(m != 0) });
 }
 
 #[win32_derive::dllexport]
 pub fn glDepthRange(_ctx: &mut Context, n: f64, f: f64) {
-    change(|g| unsafe { glow::HasContext::depth_range_f32(&g.r.gl, n as f32, f as f32) });
+    change(|g| unsafe { g.r.gl.depth_range_f32(n as f32, f as f32) });
 }
 
 #[win32_derive::dllexport]
 pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
-    change(|g| unsafe { glow::HasContext::polygon_offset(&g.r.gl, factor, units) });
+    change(|g| unsafe { g.r.gl.polygon_offset(factor, units) });
 }
 
 #[win32_derive::dllexport]
 pub fn glViewport(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
-    change(|g| unsafe { glow::HasContext::viewport(&g.r.gl, x, y, w, h) });
+    change(|g| unsafe { g.r.gl.viewport(x, y, w, h) });
 }
 
 #[win32_derive::dllexport]
 pub fn glScissor(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
-    change(|g| unsafe { glow::HasContext::scissor(&g.r.gl, x, y, w, h) });
+    change(|g| unsafe { g.r.gl.scissor(x, y, w, h) });
 }
 
 #[win32_derive::dllexport]
 pub fn glCullFace(_ctx: &mut Context, mode: u32) {
-    change(|g| unsafe { glow::HasContext::cull_face(&g.r.gl, mode) });
+    change(|g| unsafe { g.r.gl.cull_face(mode) });
 }
 
 #[win32_derive::dllexport]
 pub fn glClearColor(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
-    change(|g| unsafe { glow::HasContext::clear_color(&g.r.gl, r, gr, b, a) });
+    change(|g| unsafe { g.r.gl.clear_color(r, gr, b, a) });
 }
 
 #[win32_derive::dllexport]
 pub fn glClearDepth(_ctx: &mut Context, d: f64) {
-    change(|g| unsafe { glow::HasContext::clear_depth_f32(&g.r.gl, d as f32) });
+    change(|g| unsafe { g.r.gl.clear_depth_f32(d as f32) });
 }
 
 #[win32_derive::dllexport]
 pub fn glClear(_ctx: &mut Context, mask: u32) {
-    change(|g| unsafe { glow::HasContext::clear(&g.r.gl, mask) });
+    change(|g| unsafe { g.r.gl.clear(mask) });
 }

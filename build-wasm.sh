@@ -19,6 +19,9 @@ for arg in target-feature=+atomics,+simd128 llvm-args=-enable-dfa-jump-thread $l
 done
 
 export RUSTFLAGS
+# Binaryen's wasm-opt (WASM_OPT=<path> if it isn't on PATH): -Oz is as fast as -O3 on Deus Ex (3-4% fewer
+# cycles per frame than none) and 13% smaller. -g keeps the function names, for profiles and stacks.
+wasm_opt=${WASM_OPT:-wasm-opt}
 
 build_mode=
 build_path=debug
@@ -44,7 +47,7 @@ for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf dxp_prog ra
 
     if [[ $build_mode == "--release" ]]; then
         path=web/exe/${file}/${file}_bg.wasm
-        if command -v wasm-opt >/dev/null; then wasm-opt -Oz -o "$path" "$path"; fi
+        if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
     fi
 done
 
@@ -61,6 +64,6 @@ for package in sbaitso-sbtalker; do
 
     if [[ $build_mode == "--release" ]]; then
         path=web/exe/${file}/${file}_bg.wasm
-        if command -v wasm-opt >/dev/null; then wasm-opt -Oz -o "$path" "$path"; fi
+        if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
     fi
 done
