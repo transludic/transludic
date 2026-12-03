@@ -8,8 +8,11 @@ import type * as exe from "./exe/basicdd/basicdd.js";
 
 async function run(start: StartMessage) {
   const { name, memory } = start;
+  const begin = performance.now();
   const exe = await import(`./exe/${name}/${name}.js`);
   await exe.default(/* module */ undefined, memory);
+  // Fetching and compiling the module: the page's telemetry (?telemetry) records it.
+  self.postMessage({ func: "mark", args: ["wasm-ready", performance.now() - begin], retAddr: 0 });
   for (const [key, value] of start.env ?? []) {
     exe.set_env(key, value);
     // ?env.THESEUS_TRACE=<spec>: winapi call tracing, as natively.
