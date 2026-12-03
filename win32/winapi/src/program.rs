@@ -174,6 +174,8 @@ pub fn run(
     for m in &all {
         (m.init)(&mut regs, &mut memory, &mut mappings);
     }
+    // Failure reports and (coverage builds) coverage readout, now that every module registered.
+    crate::crash::install();
 
     // One table of builtins and one of translated code for the whole program.
     let mut blocks: Vec<(u32, ContFn)> =
@@ -216,6 +218,7 @@ pub fn run(
         unwinding: false,
         depth: 0,
     };
+    crate::crash::set_context(&ctx);
     runtime::interrupt::set_max_depth(max_call_depth());
     if host::env_var("THESEUS_THUNKS").as_deref() == Some("0") {
         runtime::set_follow_thunks(false);
