@@ -19,6 +19,8 @@ export class Telemetry {
   private lastFrame = 0;
   private log = "";
   private wasmMemory: WebAssembly.Memory | undefined;
+  /** What the page knows about the game when its frames stop (host.ts). */
+  stall: (() => Record<string, unknown>) | undefined;
 
   constructor(private readonly url: string) {
     this.push({
@@ -88,6 +90,10 @@ export class Telemetry {
 
   private summarize(post = true): void {
     const n = this.intervals.length;
+    if (!n && this.lastFrame && document.visibilityState === "visible") {
+      // No frame for a whole window while the page shows: the game is stuck, waiting or loading.
+      this.push({ kind: "stall", sinceFrameMs: Math.round(performance.now() - this.lastFrame), ...this.stall?.() });
+    }
     if (n) {
       const sorted = [...this.intervals].sort((a, b) => a - b);
       const at = (q: number) => +sorted[Math.min(n - 1, Math.floor(q * n))].toFixed(1);

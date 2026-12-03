@@ -421,9 +421,23 @@ class Host implements exe.WasmHost {
     this.messageQueue.listenKeys();
   }
 
+  /** The worker's last call, and whether it still waits for the answer (telemetry, when frames
+   * stop: a game blocked on the page, or busy by itself). */
+  lastCall = { func: "", at: 0, waiting: false };
+
   onMessage(e: MessageEvent<exe.Msg>) {
     const msg = e.data;
-    const ret = (this as any)[msg.func](...msg.args);
+    this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
+    let ret;
+    try {
+      ret = (this as any)[msg.func](...msg.args);
+    } catch (err) {
+      // Answer anyway (failure, as for a promise that fails): the worker would wait forever.
+      console.error(`${msg.func}: ${err}`);
+      this.telemetry?.error(`${msg.func}: ${err}`);
+      if (msg.retAddr) this.finishSync(msg.retAddr, 2);
+      return;
+    }
     if (msg.retAddr) {
       if (ret instanceof Promise) {
         // The worker waits for an answer: a call that fails gets 2 (failure, for the file calls).
@@ -441,6 +455,7 @@ class Host implements exe.WasmHost {
   }
 
   finishSync(retAddr: number, ret: number | number[]): void {
+    this.lastCall.waiting = false;
     const arr = Array.isArray(ret) ? ret : [ret];
     if (!Number.isFinite(arr[0]) || arr[0] == 0) {
       // For synchronization to work, we must put a non-zero value in the first slot.
@@ -812,10 +827,21 @@ async function main() {
   const host = new Host(memory);
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   worker.onmessage = (e) => host.onMessage(e);
+  // The game stopped by an error (a trap, a panic): the worker's own console isn't the page's.
+  worker.onerror = (e) => {
+    console.error(`worker: ${e.message}`);
+    telemetry?.error(`worker: ${e.message}`, { at: `${e.filename}:${e.lineno}` });
+  };
 
   // ?log: the program's log over a full-screen game (index.html).
   if (params.has("log")) document.body.classList.add("log");
   host.telemetry = telemetry;
+  if (telemetry) {
+    telemetry.stall = () => {
+      const { func, at, waiting } = host.lastCall;
+      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting };
+    };
+  }
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
   if (params.has("remote")) new Remote(host, "./__remote");
   // Safari ignores user-scalable=no: a pinch or double tap can still zoom the page and leave

@@ -57,8 +57,10 @@ export class Remote {
   private async poll(): Promise<never> {
     for (;;) {
       try {
-        // Which program this page runs: with several tabs open, each takes only its own commands.
-        const exe = new URLSearchParams(location.search).get("exe") ?? "";
+        // Which program this page runs: with several tabs open, each takes only its own commands
+        // (or ?remote=<name>'s, to tell apart pages running the same program).
+        const params = new URLSearchParams(location.search);
+        const exe = params.get("remote") || (params.get("exe") ?? "");
         const reply = await fetch(`${this.base}/next?exe=${encodeURIComponent(exe)}`, { cache: "no-store" });
         const commands: Command[] = reply.ok ? await reply.json() : [];
         for (const command of commands) await this.run(command);
