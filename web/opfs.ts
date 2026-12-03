@@ -19,11 +19,12 @@ const CHUNKS_IN_MEMORY = 64;
 /** fetch with the response's body, tried again a few times when the request or its body fails
  * without an HTTP answer (a dropped connection, the COOP/COEP service worker stopped mid-response):
  * one lost read of a game file ends the game (Unreal Tournament's loader stops at a short read).
- * An HTTP error status is returned as is. */
+ * So is a server error (5xx); another HTTP error status is returned as is. */
 async function fetchRetried(url: string, init: RequestInit): Promise<{ status: number; data?: ArrayBuffer }> {
   for (let attempt = 1; ; attempt++) {
     try {
       const response = await fetch(url, init);
+      if (response.status >= 500 && attempt < 5) throw new Error(`HTTP ${response.status}`);
       if (!response.ok) return { status: response.status };
       return { status: response.status, data: await response.arrayBuffer() };
     } catch (e) {
@@ -95,7 +96,10 @@ export class ProgramFiles {
     } else if (entry) {
       const range = offset === undefined ? undefined : `bytes=${offset}-${offset + len - 1}`;
       const response = await fetchRetried(this.url(path, entry), range ? { headers: { Range: range } } : {});
-      if (!response.data) return undefined;
+      if (!response.data) {
+        console.warn(`read ${path}: HTTP ${response.status}`);
+        return undefined;
+      }
       data = response.data;
       this.stats.fetched += data.byteLength;
       this.stats.requests++;
@@ -149,13 +153,20 @@ export class ProgramFiles {
     if (!data) {
       const start = n * CHUNK;
       const response = await fetchRetried(this.url(path, entry), { headers: { Range: `bytes=${start}-${start + size - 1}` } });
-      if (!response.data) return undefined;
+      // The program sees a failed read as a missing file: say why here.
+      if (!response.data) {
+        console.warn(`read ${path}, part ${n}: HTTP ${response.status}`);
+        return undefined;
+      }
       // A server that ignores Range sends the whole file.
       const bytes = response.status === 200 ? response.data.slice(start, start + size) : response.data;
       this.stats.fetched += response.data.byteLength;
       this.stats.requests++;
       this.stats.byPath[path] = (this.stats.byPath[path] ?? 0) + response.data.byteLength;
-      if (bytes.byteLength !== size) return undefined;
+      if (bytes.byteLength !== size) {
+        console.warn(`read ${path}, part ${n}: ${bytes.byteLength} bytes (HTTP ${response.status}), not ${size}`);
+        return undefined;
+      }
       data = new Uint8Array(bytes);
       await this.store(this.cache, key, data);
     }
