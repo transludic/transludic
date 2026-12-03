@@ -56,8 +56,10 @@ impl Window {
         if self.width == 0 || self.height == 0 {
             return;
         }
+        // Nothing drawn with GDI yet: nothing to show (in the browser, OpenGL frames don't go
+        // through these pixels, and a paint of the game's window came before any).
+        let Some(pixels) = self.pixels else { return };
         let stride = self.width * 4;
-        let pixels = self.pixels.unwrap();
         let pixels = &mut ctx.memory[pixels..][..(self.height * stride) as usize];
         dump_frame(pixels, self.width, self.height);
         let surface = self

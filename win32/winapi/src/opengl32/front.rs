@@ -515,6 +515,14 @@ fn fps_log() {
     STATE.with(|s| {
         let (frames, last) = s.get();
         let now = host::host().time();
+        // The first frame's wall-clock time, to time startup against the launch (natively).
+        #[cfg(not(target_family = "wasm"))]
+        if frames == 0 {
+            let epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            log::info!("fps-log: first frame at epoch {:.3} s", epoch.as_secs_f64());
+        }
         if now.wrapping_sub(last) >= 1000 {
             log::info!("fps-log: {} frames at {now} ms", frames + 1);
             s.set((frames + 1, now));
