@@ -226,14 +226,20 @@ export class ProgramFiles {
 
   /** Write `data` to `path` under `dir`; false (and the reason in the console) if it failed. */
   private async store(dir: Dir, path: string, data: BufferSource): Promise<boolean> {
+    let created: [Dir, string] | undefined;
     try {
       const [at, name] = await parent(dir, path, true);
+      if (!(await at.getFileHandle(name).then(() => true, () => false))) created = [at, name];
       const writable = await (await at.getFileHandle(name, { create: true })).createWritable();
       await writable.write(data);
       await writable.close();
       return true;
     } catch (e) {
       console.error(`couldn't store ${path}: ${e}`);
+      // Not left behind empty (WebKitGTK has no createWritable, so getFileHandle made an empty
+      // file): the next start would take it for what the program wrote, e.g. Unreal Tournament's
+      // settings, which then read as empty and open its first-run wizard.
+      if (created) await created[0].removeEntry(created[1]).catch(() => {});
       return false;
     }
   }
