@@ -254,15 +254,18 @@ class MessageQueue implements PadSink {
   }
 }
 
-/** A page position as a pixel of the canvas, which may be shown scaled and letterboxed
- * (object-fit: contain). */
+/** A page position as a pixel of the program's window on the canvas, which may be shown scaled
+ * and letterboxed (object-fit: contain), and hold the program's OpenGL frames drawn at a higher
+ * resolution (webgl.ts: data-scale). */
 function canvasPos(canvas: HTMLCanvasElement, clientX: number, clientY: number): [number, number] {
+  const k = Number(canvas.dataset.scale ?? 1);
+  const [w, h] = [canvas.width / k, canvas.height / k];
   const r = canvas.getBoundingClientRect();
-  const scale = Math.min(r.width / canvas.width, r.height / canvas.height);
-  const left = r.left + (r.width - canvas.width * scale) / 2;
-  const top = r.top + (r.height - canvas.height * scale) / 2;
+  const scale = Math.min(r.width / w, r.height / h);
+  const left = r.left + (r.width - w * scale) / 2;
+  const top = r.top + (r.height - h * scale) / 2;
   const clamp = (v: number, max: number) => Math.min(Math.max(Math.floor(v), 0), max - 1);
-  return [clamp((clientX - left) / scale, canvas.width), clamp((clientY - top) / scale, canvas.height)];
+  return [clamp((clientX - left) / scale, w), clamp((clientY - top) / scale, h)];
 }
 
 /** ?nolock: never take pointer lock (as on iPad Safari, which has none). */
@@ -285,6 +288,7 @@ const FPS = Number(new URLSearchParams(window.location.search).get("fps") ?? 0);
 /** ?env.THESEUS_GL_STATS: log the time the page spends running GL commands, as the worker logs
  * its side (opengl32's remote.rs). */
 const GL_STATS = new URLSearchParams(window.location.search).has("env.THESEUS_GL_STATS");
+const ONE_PIXEL = new Uint8Array(4);
 
 
 /** ?debug: show the last pointer event (to diagnose input on devices without a console). */
@@ -569,6 +573,9 @@ class Host implements exe.WasmHost {
         });
       }
       this.webgl?.run(ptr, len);
+      // Count the GPU's time too, what drawing at a higher resolution (?res) costs: reading a
+      // pixel waits for everything drawn before it (finish() didn't wait, in Chrome).
+      if (GL_STATS && frame) this.webgl?.gl.readPixels(0, 0, 1, 1, WebGL2RenderingContext.RGBA, WebGL2RenderingContext.UNSIGNED_BYTE, ONE_PIXEL);
     } catch (e) {
       console.error(e);
       this.console_write(`${e}\n`);
@@ -665,8 +672,16 @@ async function main() {
   const touchLayout = touchLayoutFor(name);
   if (touchLayout) new TouchControls(touchLayout, host.messageQueue);
 
-  // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
   const env = [...(program.env ?? [])];
+  // ?res=k: draw OpenGL at k times the program's resolution, sharper on a high-DPI screen
+  // (k=1 by default); ?res=native: as many times as the screen's pixels allow (opengl32's
+  // render.rs). The game's canvas fills the page (index.html).
+  const res = params.get("res");
+  if (res) {
+    const [w, h] = [innerWidth, innerHeight].map((v) => Math.round(v * devicePixelRatio));
+    env.push(["THESEUS_GL_SCALE", res === "native" ? `${w}x${h}` : res]);
+  }
+  // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
   for (const [param, value] of params) {
     if (param.startsWith("env.")) env.push([param.slice(4), value]);
   }
