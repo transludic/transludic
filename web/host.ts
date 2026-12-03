@@ -390,6 +390,7 @@ const FPS = Number(new URLSearchParams(window.location.search).get("fps") ?? (AP
 /** ?env.THESEUS_GL_STATS: log the time the page spends running GL commands, as the worker logs
  * its side (opengl32's remote.rs). */
 const GL_STATS = new URLSearchParams(window.location.search).has("env.THESEUS_GL_STATS");
+const ONE_PIXEL = new Uint8Array(4);
 
 
 /** ?debug: show the last pointer event (to diagnose input on devices without a console). */
@@ -798,6 +799,9 @@ class Host implements exe.WasmHost {
         });
       }
       this.webgl?.run(ptr, len);
+      // Count the GPU's time too, what drawing at a higher resolution (?res) costs: reading a
+      // pixel waits for everything drawn before it (finish() didn't wait, in Chrome).
+      if (GL_STATS && frame) this.webgl?.gl.readPixels(0, 0, 1, 1, WebGL2RenderingContext.RGBA, WebGL2RenderingContext.UNSIGNED_BYTE, ONE_PIXEL);
       if (frame && this.captures.length && this.glCanvas) {
         const shot = shotOf(this.glCanvas);
         for (const ok of this.captures.splice(0)) ok(shot);
@@ -831,9 +835,19 @@ class Host implements exe.WasmHost {
   }
 }
 
-/** A canvas as a JPEG, for the remote control. */
+/** A canvas as a JPEG, for the remote control: at the game's size, whose pixels its commands
+ * use (a GL game's canvas holds frames drawn at a higher resolution with ?res). */
 function shotOf(canvas: HTMLCanvasElement): Shot {
-  return { url: canvas.toDataURL("image/jpeg", 0.85), width: canvas.width, height: canvas.height };
+  const [w, h] = gameSize(canvas);
+  let c = canvas;
+  if (c.width !== w || c.height !== h) {
+    c = document.createElement("canvas");
+    [c.width, c.height] = [w, h];
+    const ctx = c.getContext("2d")!;
+    ctx.imageSmoothingQuality = "high"; // (An average, not every k-th pixel.)
+    ctx.drawImage(canvas, 0, 0, w, h);
+  }
+  return { url: c.toDataURL("image/jpeg", 0.85), width: w, height: h };
 }
 
 /// Programs to run, chosen with `?exe=`, with their start parameters.
@@ -963,8 +977,16 @@ async function main() {
   const touchLayout = touchLayoutFor(name);
   if (touchLayout) new TouchControls(touchLayout, host.messageQueue);
 
-  // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
   const env = [...(program.env ?? [])];
+  // ?res=k: draw OpenGL at k times the program's resolution, sharper on a high-DPI screen
+  // (k=1 by default); ?res=native: as many times as the screen's pixels allow (opengl32's
+  // render.rs). The game's canvas fills the page (index.html).
+  const res = params.get("res");
+  if (res) {
+    const [w, h] = [innerWidth, innerHeight].map((v) => Math.round(v * devicePixelRatio));
+    env.push(["THESEUS_GL_SCALE", res === "native" ? `${w}x${h}` : res]);
+  }
+  // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
   for (const [param, value] of params) {
     if (param.startsWith("env.")) env.push([param.slice(4), value]);
   }

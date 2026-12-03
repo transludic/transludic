@@ -10,7 +10,7 @@ use super::remote::{Framebuffer, Renderbuffer, Texture, UniformLocation};
 #[cfg(not(target_family = "wasm"))]
 pub use glow::Context as Gl;
 #[cfg(not(target_family = "wasm"))]
-use glow::{Buffer, HasContext, Renderbuffer, Texture, UniformLocation};
+use glow::{Buffer, Framebuffer, HasContext, Renderbuffer, Texture, UniformLocation};
 use std::collections::HashMap;
 
 /// Position (x, y, z, w), texture coordinates, color.
@@ -73,8 +73,16 @@ pub struct Renderer {
     u_alpha_ref: Option<UniformLocation>,
     /// Guest texture name -> GL texture, and the highest mip level uploaded.
     textures: HashMap<u32, (Texture, i32)>,
+    /// The program's size: its window's, which its viewports and scissor boxes are in.
     pub width: u32,
     pub height: u32,
+    /// Frames are drawn at `scale` times the program's size (see `scale_for`), as emulators
+    /// render at a higher internal resolution: the program's viewports and scissor boxes are
+    /// multiplied by it, and the projection maps what it draws to them, so the same calls draw
+    /// sharper on a high-DPI screen.
+    scale: u32,
+    /// Whether the scissor test is on: it would clip copies between framebuffers.
+    scissor: bool,
     /// What the last draw set (None: unknown), so a draw only sends what changed: in the
     /// browser each GL call is a call out to JavaScript.
     last: Option<Draw>,
@@ -83,13 +91,15 @@ pub struct Renderer {
     /// The texture bound now.
     bound: Option<Texture>,
     /// The color and depth/stencil storage (format, buffer) of the offscreen framebuffer frames
-    /// are drawn into, of the window's size. Natively frames are read back from it; in the
-    /// browser the page copies each finished one (`fbo`) to its canvas, so the canvas shows only
-    /// whole frames (one may reach the page in parts, see remote.rs) and, as natively, what is
-    /// drawn stays until drawn over.
+    /// are drawn into (`fbo`), of the window's size times `scale`. Natively frames are read back
+    /// from it; in the browser the page copies each finished one to its canvas, so the canvas
+    /// shows only whole frames (one may reach the page in parts, see remote.rs) and, as
+    /// natively, what is drawn stays until drawn over.
     storage: Vec<(u32, Renderbuffer)>,
-    #[cfg(target_family = "wasm")]
     fbo: Framebuffer,
+    /// At a scale above 1: a framebuffer of the program's size and its color storage, made
+    /// when first needed, which frames are downsampled into to be read back (`bind_read`).
+    small: Option<(Framebuffer, Renderbuffer)>,
     #[cfg(not(target_family = "wasm"))]
     readback: Readback,
 }
@@ -107,8 +117,57 @@ struct Readback {
     sync: bool,
 }
 
+/// The factor frames are drawn at, for a program of this size, from THESEUS_GL_SCALE: a whole
+/// number, or `<W>x<H>`, the device pixels the frame is shown on (the page's ?res=native), for
+/// the largest factor that fits. Whole factors keep every program pixel the same number of
+/// pixels (text drawn with GL_NEAREST stays even); at most 4, which is 16 times the pixels to
+/// fill.
+fn scale_for(width: u32, height: u32) -> u32 {
+    const MAX: u32 = 4;
+    let Some(v) = host::env_var("THESEUS_GL_SCALE") else {
+        return 1;
+    };
+    let k = match v.split_once('x') {
+        // (A display smaller than the program's size: 1.)
+        Some((w, h)) => match (w.parse::<u32>(), h.parse::<u32>()) {
+            (Ok(w), Ok(h)) => Some((w / width.max(1)).min(h / height.max(1)).max(1)),
+            _ => None,
+        },
+        None => v.parse().ok().filter(|&k| k > 0),
+    };
+    let Some(k) = k else {
+        log::warn!("THESEUS_GL_SCALE={v}: drawing at 1x");
+        return 1;
+    };
+    k.min(MAX)
+}
+
+/// New storage of this format and size for an attachment of the bound framebuffer.
+unsafe fn attach(
+    gl: &Gl,
+    attachment: u32,
+    format: u32,
+    width: u32,
+    height: u32,
+) -> Result<Renderbuffer, String> {
+    unsafe {
+        let rb = gl.create_renderbuffer()?;
+        size(gl, rb, format, width, height);
+        gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(rb));
+        Ok(rb)
+    }
+}
+
+unsafe fn size(gl: &Gl, rb: Renderbuffer, format: u32, width: u32, height: u32) {
+    unsafe {
+        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
+        gl.renderbuffer_storage(glow::RENDERBUFFER, format, width as i32, height as i32);
+    }
+}
+
 impl Renderer {
-    /// Set up the shader and buffers, and an offscreen framebuffer of the window's size.
+    /// Set up the shader and buffers, and an offscreen framebuffer of the window's size times
+    /// the scale.
     pub fn new(gl: Gl, width: u32, height: u32) -> Result<Self, String> {
         unsafe {
             let program = gl.create_program()?;
@@ -141,6 +200,8 @@ impl Renderer {
                 gl.enable_vertex_attrib_array(i as u32);
                 gl.vertex_attrib_pointer_f32(i as u32, size, glow::FLOAT, false, stride, offset);
             }
+            let scale = scale_for(width, height);
+            let (w, h) = (width * scale, height * scale);
             let mut storage = Vec::new();
             let fbo = gl.create_framebuffer()?;
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
@@ -148,18 +209,11 @@ impl Renderer {
                 (glow::RGBA8, glow::COLOR_ATTACHMENT0),
                 (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL_ATTACHMENT),
             ] {
-                let rb = gl.create_renderbuffer()?;
-                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
-                gl.renderbuffer_storage(glow::RENDERBUFFER, format, width as i32, height as i32);
-                gl.framebuffer_renderbuffer(
-                    glow::FRAMEBUFFER,
-                    attachment,
-                    glow::RENDERBUFFER,
-                    Some(rb),
-                );
-                storage.push((format, rb));
+                storage.push((format, attach(&gl, attachment, format, w, h)?));
             }
-            gl.viewport(0, 0, width as i32, height as i32);
+            gl.viewport(0, 0, w as i32, h as i32);
+            #[cfg(target_family = "wasm")]
+            gl.resize_canvas(w, h, scale);
             #[cfg(not(target_family = "wasm"))]
             let readback = Readback {
                 pbo: gl.create_buffer()?,
@@ -176,12 +230,14 @@ impl Renderer {
                 textures: HashMap::new(),
                 width,
                 height,
+                scale,
+                scissor: false,
                 last: None,
                 textured: None,
                 bound: None,
                 storage,
-                #[cfg(target_family = "wasm")]
                 fbo,
+                small: None,
                 #[cfg(not(target_family = "wasm"))]
                 readback,
             })
@@ -320,27 +376,100 @@ impl Renderer {
         if (width, height) == (self.width, self.height) || width == 0 || height == 0 {
             return;
         }
-        log::info!("OpenGL: {}x{} -> {width}x{height}", self.width, self.height);
+        let scale = scale_for(width, height);
+        log::info!(
+            "OpenGL: {}x{} -> {width}x{height}, drawn at {scale}x",
+            self.width,
+            self.height
+        );
+        let (w, h) = (width * scale, height * scale);
         unsafe {
             for &(format, rb) in &self.storage {
-                self.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
-                self.gl.renderbuffer_storage(
-                    glow::RENDERBUFFER,
-                    format,
-                    width as i32,
-                    height as i32,
-                );
+                size(&self.gl, rb, format, w, h);
+            }
+            if let Some((_, rb)) = self.small {
+                size(&self.gl, rb, glow::RGBA8, width, height);
             }
         }
         #[cfg(target_family = "wasm")]
-        self.gl.resize_canvas(width, height);
-        (self.width, self.height) = (width, height);
+        self.gl.resize_canvas(w, h, scale);
+        (self.width, self.height, self.scale) = (width, height, scale);
+    }
+
+    /// glViewport, in the program's pixels.
+    pub fn viewport(&self, x: i32, y: i32, width: i32, height: i32) {
+        let k = self.scale as i32;
+        unsafe { self.gl.viewport(x * k, y * k, width * k, height * k) };
+    }
+
+    /// glScissor, in the program's pixels.
+    pub fn scissor(&self, x: i32, y: i32, width: i32, height: i32) {
+        let k = self.scale as i32;
+        unsafe { self.gl.scissor(x * k, y * k, width * k, height * k) };
+    }
+
+    /// glEnable/glDisable of a capability GLES has.
+    pub fn set_cap(&mut self, cap: u32, on: bool) {
+        if cap == glow::SCISSOR_TEST {
+            self.scissor = on;
+        }
+        unsafe {
+            if on {
+                self.gl.enable(cap)
+            } else {
+                self.gl.disable(cap)
+            }
+        }
     }
 
     /// In the browser: the frame is done, and the page shows it.
     #[cfg(target_family = "wasm")]
     pub fn present(&self) {
-        self.gl.present(self.fbo, self.width, self.height);
+        let k = self.scale;
+        self.gl.present(self.fbo, self.width * k, self.height * k);
+    }
+
+    /// Have reads read the frame at the program's size: at a scale above 1, a copy of it
+    /// downsampled with linear filtering (an average of 2x2 pixels at scale 2), so the program
+    /// gets the pixels it asked for (glReadPixels: Deus Ex's `shot`). `done_reading` goes back
+    /// to drawing.
+    fn bind_read(&mut self) -> Result<(), String> {
+        if self.scale == 1 {
+            return Ok(());
+        }
+        let gl = &self.gl;
+        let (w, h, k) = (self.width as i32, self.height as i32, self.scale as i32);
+        unsafe {
+            let small = match self.small {
+                Some((fb, _)) => fb,
+                None => {
+                    let fb = gl.create_framebuffer()?;
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
+                    let (format, attachment) = (glow::RGBA8, glow::COLOR_ATTACHMENT0);
+                    let rb = attach(gl, attachment, format, self.width, self.height)?;
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fbo));
+                    self.small = Some((fb, rb));
+                    fb
+                }
+            };
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(small));
+            if self.scissor {
+                gl.disable(glow::SCISSOR_TEST);
+            }
+            let (mask, filter) = (glow::COLOR_BUFFER_BIT, glow::LINEAR);
+            gl.blit_framebuffer(0, 0, w * k, h * k, 0, 0, w, h, mask, filter);
+            if self.scissor {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(small));
+        }
+        Ok(())
+    }
+
+    fn done_reading(&self) {
+        if self.scale != 1 {
+            unsafe { self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo)) };
+        }
     }
 
     /// Natively, the previous frame as RGBA rows, bottom row first, and its size (None for the
@@ -354,6 +483,12 @@ impl Renderer {
             out.resize((self.width * self.height * 4) as usize, 0);
             self.read_rect(0, 0, self.width as i32, self.height as i32, out);
             return Some((self.width, self.height));
+        }
+        // The window shows frames at the program's size (its pixels are in guest memory, see
+        // user32): drawn at a higher scale, they are downsampled first. (The browser's canvas
+        // shows them whole.)
+        if let Err(e) = self.bind_read() {
+            log::error!("OpenGL: {e}");
         }
         let gl = &self.gl;
         let rb = &mut self.readback;
@@ -395,11 +530,16 @@ impl Renderer {
             gl.flush();
         }
         rb.pending = Some((self.width, self.height));
+        self.done_reading();
         got
     }
 
-    /// A rectangle of what is drawn so far as RGBA rows, bottom row first.
-    pub fn read_rect(&self, x: i32, y: i32, width: i32, height: i32, out: &mut [u8]) {
+    /// A rectangle of what is drawn so far, in the program's pixels, as RGBA rows, bottom row
+    /// first.
+    pub fn read_rect(&mut self, x: i32, y: i32, width: i32, height: i32, out: &mut [u8]) {
+        if let Err(e) = self.bind_read() {
+            log::error!("OpenGL: {e}");
+        }
         unsafe {
             self.gl.read_pixels(
                 x,
@@ -411,5 +551,6 @@ impl Renderer {
                 glow::PixelPackData::Slice(Some(out)),
             );
         }
+        self.done_reading();
     }
 }
