@@ -5,6 +5,8 @@ set -e
 # For worker wasm output we need to pass a bunch of flags to Rust.
 # Linker flags end up looking like `-Clink-args=--XXX`, and these two loops accumulate the prefixes.
 
+# The module's memory maximum is all of wasm32; the page creates the memory with a smaller one per
+# program (web/host.ts PROGRAMS), which an import allows.
 link_flags="--shared-memory --max-memory=4294967296 --import-memory --export=__heap_base --export=__wasm_init_tls --export=__tls_size --export=__tls_align --export=__tls_base"
 link_args=""
 for arg in $link_flags; do
@@ -32,6 +34,17 @@ if [[ "$1" == "--release" ]]; then\
 fi
 
 
+# The guest memory per program (runtime GUEST_SIZE, a static array in the module's memory): what
+# the game needs with room to spare (NOTES.md "Memory footprint"); others keep the default 1 GB.
+# web/host.ts PROGRAMS creates each program's memory at least as large as the module says.
+guest_feature() {
+    case $1 in
+        rap_prog) echo "-F runtime/guest-256m" ;;
+        utp_prog) echo "-F runtime/guest-384m" ;;
+        dxp_prog) echo "-F runtime/guest-512m" ;;
+    esac
+}
+
 desired="$1"
 # CARGO_TARGET_DIR=<dir>: build elsewhere than target/, e.g. so a long wasm build doesn't hold
 # the lock native builds in target/ wait for.
@@ -41,7 +54,7 @@ for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf dxp_prog ra
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
         continue
     fi
-    cargo +nightly build -F wasm_worker --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
+    cargo +nightly build -F wasm_worker $(guest_feature $package) --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
     wasm-bindgen --out-dir web/exe/${file} --typescript --target web --reference-types \
         $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
@@ -49,6 +62,7 @@ for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf dxp_prog ra
         path=web/exe/${file}/${file}_bg.wasm
         if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
     fi
+    echo "$file: wasm memory minimum and maximum (MB): $(python3 -I web/wasm_memory.py web/exe/$file/${file}_bg.wasm)"
 done
 
 # build sbaitso in non-worker mode

@@ -1,9 +1,14 @@
 // Note that the specific exe here doesn't matter, we just need the same types found in all of them.
 import type * as exe from "./exe/basicdd/basicdd.js";
 
+/** The program's file worker (io.ts), which answers its file calls; the page answers the rest. */
+let io: MessagePort | undefined;
+const FILE_CALLS = new Set(["read_file", "write_file", "delete_file"]);
+
 (self as any).send_to_host = (func: string, args: any[], retAddr: number) => {
   const obj: exe.Msg = { func, args, retAddr };
-  self.postMessage(obj);
+  if (io && FILE_CALLS.has(func)) io.postMessage(obj);
+  else self.postMessage(obj);
 };
 
 // Errors here (a Rust panic's message, then the trap that ends the program) also go to the page,
@@ -17,6 +22,7 @@ console.error = (...args: unknown[]) => {
 
 async function run(start: StartMessage) {
   const { name, memory } = start;
+  io = start.io;
   const begin = performance.now();
   const exe = await import(`./exe/${name}/${name}.js`);
   await exe.default(/* module */ undefined, memory);
@@ -43,6 +49,8 @@ export interface StartMessage {
   env?: [string, string][];
   /** The program's files, as [path, size] (see opfs.ts). */
   files?: [string, number][];
+  /** Its file worker (io.ts), which reads them. */
+  io?: MessagePort;
 }
 
 self.onmessage = (e: MessageEvent<StartMessage>) => {

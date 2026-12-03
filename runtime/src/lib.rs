@@ -22,7 +22,7 @@ pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{FPU, f64_to_f80, f80_to_f64, fpu_stack_overflow, fpu_stack_underflow};
 pub use machine::{BlockCache, CPU, Context, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};
-pub use memory::Memory;
+pub use memory::{GUEST_SIZE, GUEST_TOP, Memory, note_guest_top};
 pub use mmx::MMX;
 pub use ops::*;
 pub use registers::Regs;

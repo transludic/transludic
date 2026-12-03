@@ -80,9 +80,12 @@ fn align_to_4(x: usize) -> usize {
 impl kernel32::State {
     pub fn init_process(&mut self, ctx: &mut Context) {
         let process_data_addr = self.mappings.alloc("process data".into(), 0x1000);
-        // Games of this era load whole asset archives into the process heap,
-        // so give it room: half the address space, which is ours to spend.
-        let heap_size = (ctx.memory.bytes.len() / 2) as u32;
+        // Games of this era load whole asset archives into the process heap, so give it room:
+        // half the guest memory, which is ours to spend, or the largest free range if that's
+        // less (the modules may sit in the middle of a smaller guest memory), whose rest stays
+        // for VirtualAlloc, stacks and other heaps.
+        let largest_free = self.mappings.largest_free().map_or(0, |(_, size)| size);
+        let heap_size = ((ctx.memory.bytes.len() / 2) as u32).min(largest_free & !0xfff);
 
         let origin = ctx.memory.as_ptr() as usize;
         let buf = &mut ctx.memory[process_data_addr..][..0x1000];
@@ -122,7 +125,7 @@ impl kernel32::State {
         let (peb, _buf) = PEB::mut_from_prefix(buf).unwrap();
         peb.ProcessParameters = (params as *const _ as usize - origin) as u32;
 
-        let heap_addr = self.mappings.alloc("process heap".into(), heap_size);
+        let heap_addr = self.mappings.alloc_heap("process heap".into(), heap_size);
         let process_heap = Heap::new(heap_addr, heap_size);
         peb.ProcessHeap = process_heap.addr;
         self.process_heap = process_heap;

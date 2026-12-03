@@ -29,6 +29,10 @@ impl std::fmt::Debug for Mapping {
 #[derive(Debug, Default)]
 pub struct Mappings {
     mappings: Vec<Mapping>,
+    /// The guest memory's size, if set: no mapping may reach past it. Guest memory accesses
+    /// aren't bounds checked (memory.rs), so on wasm one past the end would land in the host's
+    /// own memory.
+    limit: u32,
 }
 
 pub fn round_to_page(size: u32) -> u32 {
@@ -36,14 +40,28 @@ pub fn round_to_page(size: u32) -> u32 {
 }
 
 impl Mappings {
+    /// Mappings within the first `limit` bytes only (the guest memory's size).
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.min(u32::MAX as usize) as u32;
+    }
+
     pub fn reserve(&mut self, mut mapping: Mapping) -> u32 {
         let index = self.insert_index(&mut mapping);
         let addr = mapping.addr;
+        crate::note_guest_top(addr + mapping.size);
         self.mappings.insert(index, mapping);
         return addr;
     }
 
     pub fn alloc(&mut self, desc: String, size: u32) -> u32 {
+        let addr = self.alloc_heap(desc, size);
+        crate::note_guest_top(addr + round_to_page(size));
+        addr
+    }
+
+    /// As alloc, for a heap: its blocks count as in use (GUEST_TOP) as they're handed out
+    /// (heap.rs), not the whole reservation.
+    pub fn alloc_heap(&mut self, desc: String, size: u32) -> u32 {
         let size = round_to_page(size);
         let mut new_mapping = Mapping {
             desc,
@@ -54,8 +72,42 @@ impl Mappings {
 
         let index = self.insert_index(&mut new_mapping);
         let addr = new_mapping.addr;
+        log::debug!("mapping {new_mapping:x?}");
         self.mappings.insert(index, new_mapping);
         return addr;
+    }
+
+    /// Unmap the mapping at `addr` described as `desc`; false if there's none.
+    pub fn remove(&mut self, addr: u32, desc: &str) -> bool {
+        match self
+            .mappings
+            .iter()
+            .position(|m| m.addr == addr && m.desc == desc)
+        {
+            Some(i) => {
+                self.mappings.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The largest free range, as (address, size), or None if nothing is free.
+    pub fn largest_free(&self) -> Option<(u32, u32)> {
+        let mut best: Option<(u32, u32)> = None;
+        let mut prev_end = 0;
+        let ends = self
+            .mappings
+            .iter()
+            .map(|m| (m.addr, m.addr + m.size))
+            .chain(std::iter::once((self.limit, self.limit)));
+        for (start, end) in ends {
+            if start > prev_end && best.is_none_or(|b| start - prev_end > b.1) {
+                best = Some((prev_end, start - prev_end));
+            }
+            prev_end = prev_end.max(end);
+        }
+        best
     }
 
     /// Choose the index into self.mappings to add this mapping, potentially assigning it an address.
@@ -83,6 +135,13 @@ impl Mappings {
         } else {
             new_mapping.addr = prev_end;
         }
+        if self.limit != 0 && new_mapping.addr as u64 + new_mapping.size as u64 > self.limit as u64
+        {
+            panic!(
+                "out of guest memory: no room for {new_mapping:x?} below {:#x} (the guest memory's size, runtime GUEST_SIZE)",
+                self.limit
+            );
+        }
         self.mappings.len()
     }
 
@@ -95,6 +154,6 @@ impl Mappings {
     }
 
     pub fn from(mappings: Vec<Mapping>) -> Self {
-        Self { mappings }
+        Self { mappings, limit: 0 }
     }
 }

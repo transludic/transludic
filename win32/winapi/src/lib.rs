@@ -94,13 +94,14 @@ pub fn load(exe: &EXEData) -> Context {
 
     // Room for the program's image, its heaps and the flat pool games of this
     // era carve out for themselves.
-    let memory_size = 256 << 20;
+    let memory_size = (256 << 20).min(runtime::GUEST_SIZE);
     let mut memory = Memory::leak_new(memory_size);
 
     kernel32::init_state(exe.image_base, exe.resources.clone());
 
     let mut regs = Regs::default();
     let mut mappings = Mappings::default();
+    mappings.set_limit(memory_size);
     (exe.init)(&mut regs, &mut memory, &mut mappings);
 
     let mut lock = kernel32::lock();

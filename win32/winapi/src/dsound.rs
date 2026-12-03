@@ -346,7 +346,7 @@ impl State {
             const HEAP_SIZE: u32 = 64 << 20;
             let addr = kernel32::lock()
                 .mappings
-                .alloc("dsound buffers".into(), HEAP_SIZE);
+                .alloc_heap("dsound buffers".into(), HEAP_SIZE);
             Heap::new(addr, HEAP_SIZE)
         })
     }

@@ -226,19 +226,23 @@ impl Host {
         );
     }
 
-    /// Hand a written file to the page, which keeps it across reloads.
-    /// A file's contents from the page (see fs::mount_remote): `len` bytes, or None.
-    pub fn read_file(&self, path: &str, len: u64) -> Option<Vec<u8>> {
-        self.chan.lock().unwrap().read_file(path, len, None)
+    /// Fill `buf` with a file's bytes from the page (see fs::mount_remote): all of it, or with an
+    /// offset the part there (fs::File's reads on demand). The page writes straight into `buf`,
+    /// which may be the guest's own buffer (ReadFile). False if the page couldn't.
+    pub fn read_file(&self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
+        self.chan.lock().unwrap().read_file(path, offset, buf)
     }
 
-    /// `len` bytes of a file from the page, from `offset` (see fs::File::remote).
-    pub fn read_file_range(&self, path: &str, offset: u64, len: u64) -> Option<Vec<u8>> {
-        self.chan.lock().unwrap().read_file(path, len, Some(offset))
+    /// The guest memory in use (runtime GUEST_TOP): the page reads it for its telemetry.
+    pub fn guest_top(&self, top: &'static AtomicU32) {
+        let args = js_sys::Array::of1(&JsValue::from(top.as_ptr() as u32));
+        self.chan.lock().unwrap().send_async("guest_top", args);
     }
 
-    pub fn persist_file(&self, path: &str, data: &[u8]) {
-        self.chan.lock().unwrap().write_file(path, data);
+    /// Hand a written file to the page, which keeps it across reloads. True if it did (then it
+    /// can give it back with read_file).
+    pub fn persist_file(&self, path: &str, data: &[u8]) -> bool {
+        self.chan.lock().unwrap().write_file(path, data)
     }
 
     /// The program deleted a file (or renamed it away): the page forgets what it kept of it.
@@ -462,26 +466,26 @@ impl WebHostSendChannel {
         self.send_async("render", args);
     }
 
-    /// The whole file (`len` bytes), or with an offset that part of it.
-    pub fn read_file(&mut self, path: &str, len: u64, offset: Option<u64>) -> Option<Vec<u8>> {
-        let mut data = vec![0u8; len as usize];
+    /// `buf.len()` bytes of the file, from the start or from `offset`, into `buf`.
+    pub fn read_file(&mut self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(path));
-        args.push(&JsValue::from(data.as_mut_ptr() as u32));
-        args.push(&JsValue::from(data.len()));
+        args.push(&JsValue::from(buf.as_mut_ptr() as u32));
+        args.push(&JsValue::from(buf.len()));
         if let Some(offset) = offset {
             args.push(&JsValue::from(offset as f64));
         }
         // 1: filled in; 2: the page couldn't get it.
-        (self.send_sync("read_file", args) == 1).then_some(data)
+        self.send_sync("read_file", args) == 1
     }
 
-    pub fn write_file(&mut self, path: &str, data: &[u8]) {
+    /// 1: stored; 2: not (no file tree, or the browser couldn't write it).
+    pub fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(path));
         args.push(&JsValue::from(data.as_ptr() as u32));
         args.push(&JsValue::from(data.len()));
-        self.send_sync("write_file", args);
+        self.send_sync("write_file", args) == 1
     }
 
     pub fn delete_file(&mut self, path: &str) {
