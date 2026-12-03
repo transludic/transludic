@@ -87,9 +87,7 @@ impl Default for BlockCache {
 /// `repr(C)`, in the order rustc chose for main's (32-bit only) Context in wasm, with the
 /// 64-bit state last: what 32-bit code touches on every call (`cpu`, `depth`, the dispatch
 /// cache) stays at main's offsets. Rustc's own order put `cpu64` among the 16-byte-aligned
-/// fields and moved everything after it. `cpu64` is boxed, so that in wasm its pointer fills
-/// the end padding and Context keeps main's size: programs keep their Context in a stack
-/// frame, and a larger one would move every deeper frame of the shadow stack.
+/// fields and moved everything after it.
 #[repr(C)]
 pub struct Context {
     /// Small direct-mapped cache for `dispatch`.
@@ -120,7 +118,7 @@ pub struct Context {
     /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
     pub unwinding: bool,
     /// 64-bit code's registers (unused by 32-bit code).
-    pub cpu64: Box<Cpu64>,
+    pub cpu64: Cpu64,
 }
 
 /// Entries in the direct-mapped cache of function entry points (Context::dispatch). A miss
