@@ -825,6 +825,8 @@ async function main() {
     return;
   }
   telemetry?.memory(memory);
+  // Test harnesses read its size: it only grows, so that's the peak so far.
+  (globalThis as any).wasmMemory = memory;
 
   const host = new Host(memory);
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
