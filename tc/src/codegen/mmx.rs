@@ -1,11 +1,15 @@
 //! MMX, and the SSE2 integer forms of the same instructions on XMM registers: the runtime's
-//! ops are generic over the register width (u64 or u128).
+//! ops are generic over the register (`M64` for MMX, u128 for XMM).
 
 use crate::codegen::{self, CodeGen, instr_name};
 
 fn is_mmx_reg(reg: iced_x86::Register) -> bool {
     use iced_x86::Register::*;
     matches!(reg, MM0 | MM1 | MM2 | MM3 | MM4 | MM5 | MM6 | MM7)
+}
+
+fn is_mmx_operand(instr: &iced_x86::Instruction, n: u32) -> bool {
+    instr.op_kind(n) == iced_x86::OpKind::Register && is_mmx_reg(instr.op_register(n))
 }
 
 fn mmx_reg(reg: iced_x86::Register) -> String {
@@ -31,6 +35,8 @@ fn is_wide(instr: &iced_x86::Instruction) -> bool {
 }
 
 impl<'a> CodeGen<'a> {
+    /// Operand n as a register value: an MMX register or 64 bits of memory (the runtime's
+    /// `M64`), or for the SSE2 forms an XMM register or memory as a u128.
     fn mmx_get(&self, instr: &iced_x86::Instruction, n: u32) -> String {
         use iced_x86::OpKind::*;
         match instr.op_kind(n) {
@@ -47,23 +53,29 @@ impl<'a> CodeGen<'a> {
                         format!("({v} as u128)")
                     };
                 }
-                let size = codegen::mem_size(instr);
-                codegen::get_mem(format!("u{size}"), addr)
+                format!("m64({})", codegen::get_mem("u64".into(), addr))
             }
-            Immediate8 => format!("{:#x}u64", instr.immediate8()),
             k => todo!("{k:?}"),
         }
     }
 
-    fn mmx_get_32(&self, instr: &iced_x86::Instruction, n: u32) -> String {
+    /// Operand n of punpckl*, whose MMX memory form reads only 32 bits.
+    fn mmx_get_low(&self, instr: &iced_x86::Instruction, n: u32) -> String {
         use iced_x86::OpKind::*;
-        if matches!(instr.op_kind(n), Register) {
-            let reg = instr.op_register(n);
-            if is_mmx_reg(reg) {
-                return format!("{} as u32", mmx_reg(instr.op_register(n)));
-            }
+        match instr.op_kind(n) {
+            Memory if !is_wide(instr) => format!("m64_from_u32({})", self.get_op(instr, n)),
+            _ => self.mmx_get(instr, n),
         }
-        self.get_op(instr, n)
+    }
+
+    /// A shift count operand, as a u64 (an immediate stays a literal, so range checks fold;
+    /// an XMM count is its low 64 bits).
+    fn mmx_count(&self, instr: &iced_x86::Instruction, n: u32) -> String {
+        match instr.op_kind(n) {
+            iced_x86::OpKind::Immediate8 => format!("{:#x}u64", instr.immediate8()),
+            _ if is_wide(instr) => format!("({}) as u64", self.mmx_get(instr, n)),
+            _ => format!("m64_to_u64({})", self.mmx_get(instr, n)),
+        }
     }
 
     fn mmx_set(&self, instr: &iced_x86::Instruction, n: u32, expr: String) -> String {
@@ -72,83 +84,69 @@ impl<'a> CodeGen<'a> {
             Register => format!("{} = {};", mmx_reg(instr.op_register(n)), expr),
             Memory => {
                 let addr = self.gen_addr(instr);
-                let typ = if is_wide(instr) { "u128" } else { "u64" };
-                codegen::set_mem(typ.into(), addr, expr)
+                if is_wide(instr) {
+                    codegen::set_mem("u128".into(), addr, expr)
+                } else {
+                    codegen::set_mem("u64".into(), addr, format!("m64_to_u64({expr})"))
+                }
             }
             _ => unreachable!(),
         }
     }
 
-    fn mmx_set_32(&self, instr: &iced_x86::Instruction, n: u32, expr: String) -> String {
-        use iced_x86::OpKind::*;
-        if matches!(instr.op_kind(n), Register) {
-            let reg = instr.op_register(n);
-            if is_mmx_reg(reg) {
-                return format!("{} = {} as u64;", mmx_reg(reg), expr);
-            }
-        }
-        self.set_op(instr, n, expr)
-    }
-
     pub fn codegen_mmx(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
         match instr.mnemonic() {
-            Movd => self.line(self.mmx_set_32(instr, 0, self.mmx_get_32(instr, 1))),
+            // movd moves 32 bits: zero-extended into an MMX register, or its low half out.
+            // (The XMM forms of movd/movq are sse.rs's.)
+            Movd => {
+                let line = if is_mmx_operand(instr, 0) {
+                    let src = self.get_op(instr, 1);
+                    format!("{} = m64_from_u32({src});", mmx_reg(instr.op_register(0)))
+                } else {
+                    let src = mmx_reg(instr.op_register(1));
+                    self.set_op(instr, 0, format!("m64_to_u32({src})"))
+                };
+                self.line(line);
+            }
             Movq => self.line(self.mmx_set(instr, 0, self.mmx_get(instr, 1))),
 
-            Pxor | Pand | Por | Pandn => {
-                let (a, b) = (self.mmx_get(instr, 0), self.mmx_get(instr, 1));
-                let expr = match instr.mnemonic() {
-                    Pxor => format!("{a} ^ {b}"),
-                    Pand => format!("{a} & {b}"),
-                    Por => format!("{a} | {b}"),
-                    _ => format!("!{a} & {b}"),
-                };
+            // Shifts by an immediate or a register/memory count.
+            Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => {
+                let func = instr_name(instr);
+                let expr = format!(
+                    "{func}({}, {})",
+                    self.mmx_get(instr, 0),
+                    self.mmx_count(instr, 1)
+                );
                 self.line(self.mmx_set(instr, 0, expr));
             }
 
             // Binary operations, all implemented with same name as mnemonic.
-            Paddsb | Paddsw | Paddusb | Pmullw | Pmulhw | Packuswb | Psubusb | Psubw | Paddb
-            | Paddw | Paddd | Paddusw | Psubb | Psubd | Psubsb | Psubsw | Psubusw | Pmaddwd
-            | Packsswb | Packssdw | Punpckhbw | Punpckhwd | Punpckhdq | Pcmpeqb | Pcmpeqw
-            | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Paddq | Psubq | Pmuludq | Pmulhuw
-            | Pminub | Pmaxub | Pminsw | Pmaxsw | Pavgb | Pavgw | Psadbw | Punpcklqdq
-            | Punpckhqdq => {
+            Pxor | Pand | Por | Pandn | Paddsb | Paddsw | Paddusb | Pmullw | Pmulhw | Packuswb
+            | Psubusb | Psubw | Paddb | Paddw | Paddd | Paddusw | Psubb | Psubd | Psubsb
+            | Psubsw | Psubusw | Pmaddwd | Packsswb | Packssdw | Punpckhbw | Punpckhwd
+            | Punpckhdq | Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Paddq
+            | Psubq | Pmuludq | Pmulhuw | Pminub | Pmaxub | Pminsw | Pmaxsw | Pavgb | Pavgw
+            | Psadbw | Punpcklqdq | Punpckhqdq => {
                 let func = instr_name(instr);
-                self.line(self.mmx_set(
-                    instr,
-                    0,
-                    format!(
-                        "{func}({}, {})",
-                        self.mmx_get(instr, 0),
-                        self.mmx_get(instr, 1)
-                    ),
-                ));
-            }
-
-            // Shifts by a count: the count is 64 bits (the low half of an XMM source).
-            Psrlw | Psraw | Psllw | Pslld | Psllq | Psrld | Psrlq | Psrad => {
-                let func = instr_name(instr);
-                let mut count = self.mmx_get(instr, 1);
-                if is_wide(instr) && instr.op_kind(1) != iced_x86::OpKind::Immediate8 {
-                    count = format!("({count}) as u64");
-                }
-                self.line(self.mmx_set(
-                    instr,
-                    0,
-                    format!("{func}({}, {count})", self.mmx_get(instr, 0)),
-                ));
+                let expr = format!(
+                    "{func}({}, {})",
+                    self.mmx_get(instr, 0),
+                    self.mmx_get(instr, 1)
+                );
+                self.line(self.mmx_set(instr, 0, expr));
             }
 
             // The low unpacks only read 4 bytes of memory (MMX), or 16 (SSE2).
             Punpcklbw | Punpcklwd | Punpckldq => {
                 let func = instr_name(instr);
-                let (a, b) = if is_wide(instr) {
-                    (self.mmx_get(instr, 0), self.mmx_get(instr, 1))
-                } else {
-                    (self.mmx_get_32(instr, 0), self.mmx_get_32(instr, 1))
-                };
-                self.line(self.mmx_set(instr, 0, format!("{func}({a}, {b})")));
+                let expr = format!(
+                    "{func}({}, {})",
+                    self.mmx_get(instr, 0),
+                    self.mmx_get_low(instr, 1)
+                );
+                self.line(self.mmx_set(instr, 0, expr));
             }
 
             // Shuffles and byte shifts with an immediate.

@@ -1,7 +1,13 @@
-//! MMX and SSE2 integer ops. Each works on an MMX register (u64) or an XMM register (u128),
+//! MMX and SSE2 integer ops. Each works on an MMX register (`M64`) or an XMM register (u128),
 //! the two `Vector`s: the same lane operation over 8 or 16 bytes. Most run in one or two
 //! SSE2 instructions natively and simd128 instructions in wasm, with the lane-by-lane version
 //! (`<op>::scalar`) as fallback and test reference.
+//!
+//! In wasm with simd128 an `M64` is a `v128` whose low 64 bits hold the register (the upper half
+//! is don't-care). Registers then stay in vector locals between instructions and across loop
+//! iterations; as u64 they went through i64x2.splat / extract_lane around every op, which V8
+//! turns into GPR<->XMM moves (SoftDrv's span loops carry MMX accumulators from one iteration to
+//! the next). Elsewhere an `M64` is a `u64`.
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use std::arch::wasm32::*;
@@ -13,14 +19,57 @@ pub type V128 = __m128i;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub type V128 = v128;
 
-/// An MMX (u64) or XMM (u128) register's bits.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub type M64 = v128;
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+pub type M64 = u64;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub const M64_ZERO: M64 = u64x2(0, 0);
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+pub const M64_ZERO: M64 = 0;
+
+// ---- Moves between MMX registers and 32/64-bit values (movd, movq, memory operands).
+
+/// A 64-bit value (movq from memory) as a register.
+#[inline(always)]
+pub fn m64(x: u64) -> M64 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return u64x2(x, 0);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    return x;
+}
+/// A 32-bit value as a register, zero-extended (movd; the 32-bit memory form of punpckl*).
+#[inline(always)]
+pub fn m64_from_u32(x: u32) -> M64 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return u32x4(x, 0, 0, 0);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    return x as u64;
+}
+#[inline(always)]
+pub fn m64_to_u64(x: M64) -> u64 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return u64x2_extract_lane::<0>(x);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    return x;
+}
+#[inline(always)]
+pub fn m64_to_u32(x: M64) -> u32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return u32x4_extract_lane::<0>(x);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    return x as u32;
+}
+
+/// An MMX (`M64`, or u64) or XMM (u128) register's bits.
 pub trait Vector: Copy {
     /// 8 or 16.
     const BYTES: usize;
     fn to_bytes(self) -> [u8; 16];
     fn from_bytes(b: [u8; 16]) -> Self;
-    /// As a SIMD vector. An MMX value is the low half; the high half is zero natively and a
-    /// copy in wasm, so only lane-wise results of the low half are meaningful.
+    /// As a SIMD vector. An MMX value is the low half; the high half is zero natively and
+    /// anything in wasm, so only lane-wise results of the low half are meaningful.
     #[cfg(any(
         target_arch = "x86_64",
         all(target_arch = "wasm32", target_feature = "simd128")
@@ -65,6 +114,28 @@ impl Vector for u64 {
     }
 }
 
+/// wasm's `M64`: the register in the low half of a v128, the high half ignored.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+impl Vector for v128 {
+    const BYTES: usize = 8;
+    #[inline(always)]
+    fn to_bytes(self) -> [u8; 16] {
+        (u64x2_extract_lane::<0>(self) as u128).to_le_bytes()
+    }
+    #[inline(always)]
+    fn from_bytes(b: [u8; 16]) -> Self {
+        m64(u128::from_le_bytes(b) as u64)
+    }
+    #[inline(always)]
+    fn v(self) -> V128 {
+        self
+    }
+    #[inline(always)]
+    fn u(x: V128) -> v128 {
+        x
+    }
+}
+
 impl Vector for u128 {
     const BYTES: usize = 16;
     #[inline(always)]
@@ -94,27 +165,6 @@ impl Vector for u128 {
     #[inline(always)]
     fn u(x: V128) -> u128 {
         u64x2_extract_lane::<0>(x) as u128 | (u64x2_extract_lane::<1>(x) as u128) << 64
-    }
-}
-
-/// The source of a low unpack: the low 32 bits of an MMX register (the memory form reads
-/// only those), or a whole XMM register.
-pub trait UnpackLow: Copy {
-    type V: Vector;
-    fn widen(self) -> Self::V;
-}
-impl UnpackLow for u32 {
-    type V = u64;
-    #[inline(always)]
-    fn widen(self) -> u64 {
-        self as u64
-    }
-}
-impl UnpackLow for u128 {
-    type V = u128;
-    #[inline(always)]
-    fn widen(self) -> u128 {
-        self
     }
 }
 
@@ -244,6 +294,18 @@ macro_rules! simd {
     };
 }
 
+// ---- Bitwise.
+
+simd!(pxor(x, y; a, b) sse: _mm_xor_si128(a, b), wasm: v128_xor(a, b),
+    scalar: |x, y| zip(x, y, |a: u64, b| a ^ b));
+simd!(pand(x, y; a, b) sse: _mm_and_si128(a, b), wasm: v128_and(a, b),
+    scalar: |x, y| zip(x, y, |a: u64, b| a & b));
+simd!(por(x, y; a, b) sse: _mm_or_si128(a, b), wasm: v128_or(a, b),
+    scalar: |x, y| zip(x, y, |a: u64, b| a | b));
+// x86's pandn inverts the destination; wasm's andnot(a, b) is a & !b.
+simd!(pandn(x, y; a, b) sse: _mm_andnot_si128(a, b), wasm: v128_andnot(b, a),
+    scalar: |x, y| zip(x, y, |a: u64, b| !a & b));
+
 // ---- Lane-wise arithmetic.
 
 simd!(paddb(x, y; a, b) sse: _mm_add_epi8(a, b), wasm: i8x16_add(a, b),
@@ -347,29 +409,18 @@ simd!(packssdw(x, y; a, b)
     wasm: if V::BYTES == 16 { i16x8_narrow_i32x4(a, b) } else { let c = i64x2_shuffle::<0, 2>(a, b); i16x8_narrow_i32x4(c, c) },
     scalar: |x, y| pack(x, y, |v: u32| (v as i32).clamp(-32768, 32767) as u16));
 
-// ---- Unpacks. The low ones take `UnpackLow`s; for MMX the high half is the upper 32 bits.
+// ---- Unpacks: the low halves' lanes interleaved (the MMX memory forms read only 32 bits,
+// which codegen zero-extends), or the high halves' (for MMX the upper 32 bits).
 
-simd!(unpacklo8(x, y; a, b) sse: _mm_unpacklo_epi8(a, b),
+simd!(punpcklbw(x, y; a, b) sse: _mm_unpacklo_epi8(a, b),
     wasm: i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(a, b),
     scalar: |x, y| interleave::<u8, _>(x, y, false));
-simd!(unpacklo16(x, y; a, b) sse: _mm_unpacklo_epi16(a, b),
+simd!(punpcklwd(x, y; a, b) sse: _mm_unpacklo_epi16(a, b),
     wasm: i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(a, b),
     scalar: |x, y| interleave::<u16, _>(x, y, false));
-simd!(unpacklo32(x, y; a, b) sse: _mm_unpacklo_epi32(a, b),
+simd!(punpckldq(x, y; a, b) sse: _mm_unpacklo_epi32(a, b),
     wasm: i32x4_shuffle::<0, 4, 1, 5>(a, b),
     scalar: |x, y| interleave::<u32, _>(x, y, false));
-#[inline]
-pub fn punpcklbw<L: UnpackLow>(x: L, y: L) -> L::V {
-    unpacklo8(x.widen(), y.widen())
-}
-#[inline]
-pub fn punpcklwd<L: UnpackLow>(x: L, y: L) -> L::V {
-    unpacklo16(x.widen(), y.widen())
-}
-#[inline]
-pub fn punpckldq<L: UnpackLow>(x: L, y: L) -> L::V {
-    unpacklo32(x.widen(), y.widen())
-}
 #[inline]
 pub fn punpcklqdq(x: u128, y: u128) -> u128 {
     x as u64 as u128 | (y as u64 as u128) << 64
@@ -440,15 +491,19 @@ pub fn pshufd(x: u128, imm: u8) -> u128 {
 /// pshuflw/pshufhw: pshufw on the low or high four words, the other half kept.
 #[inline]
 pub fn pshuflw(x: u128, imm: u8) -> u128 {
-    x & !0xffff_ffff_ffff_ffff | pshufw(x as u64, imm) as u128
+    x & !0xffff_ffff_ffff_ffff | shuffle_words(x as u64, imm) as u128
 }
 #[inline]
 pub fn pshufhw(x: u128, imm: u8) -> u128 {
-    x as u64 as u128 | (pshufw((x >> 64) as u64, imm) as u128) << 64
+    x as u64 as u128 | (shuffle_words((x >> 64) as u64, imm) as u128) << 64
 }
 /// pshufw (MMX): word i of the result is word `imm >> 2i & 3` of x.
 #[inline]
-pub fn pshufw(x: u64, imm: u8) -> u64 {
+pub fn pshufw(x: M64, imm: u8) -> M64 {
+    m64(shuffle_words(m64_to_u64(x), imm))
+}
+#[inline]
+fn shuffle_words(x: u64, imm: u8) -> u64 {
     let w = |i: u32| (x >> ((imm as u32 >> (2 * i) & 3) * 16)) as u16 as u64;
     w(0) | w(1) << 16 | w(2) << 32 | w(3) << 48
 }
@@ -530,18 +585,18 @@ mod simd_tests {
     #[test]
     fn simd_matches_scalar() {
         let vals = values();
-        let lanewise64 = ops!(u64; paddb, paddw, paddd, paddq, psubb, psubw, psubd, psubq,
+        let lanewise64 = ops!(u64; pxor, pand, por, pandn, paddb, paddw, paddd, paddq, psubb, psubw, psubd, psubq,
             paddsb, paddsw, psubsb, psubsw, paddusb, paddusw, psubusb, psubusw, pmullw, pmulhw,
             pmulhuw, pmaddwd, pmuludq, pminub, pmaxub, pminsw, pmaxsw, pavgb, pavgw, pcmpeqb,
             pcmpeqw, pcmpeqd, pcmpgtb, pcmpgtw, pcmpgtd);
-        let lanewise128 = ops!(u128; paddb, paddw, paddd, paddq, psubb, psubw, psubd, psubq,
+        let lanewise128 = ops!(u128; pxor, pand, por, pandn, paddb, paddw, paddd, paddq, psubb, psubw, psubd, psubq,
             paddsb, paddsw, psubsb, psubsw, paddusb, paddusw, psubusb, psubusw, pmullw, pmulhw,
             pmulhuw, pmaddwd, pmuludq, pminub, pmaxub, pminsw, pmaxsw, pavgb, pavgw, pcmpeqb,
             pcmpeqw, pcmpeqd, pcmpgtb, pcmpgtw, pcmpgtd);
-        let other64 = ops!(u64; packsswb, packuswb, packssdw, unpacklo8, unpacklo16,
-            unpacklo32, punpckhbw, punpckhwd, punpckhdq);
-        let other128 = ops!(u128; packsswb, packuswb, packssdw, unpacklo8, unpacklo16,
-            unpacklo32, punpckhbw, punpckhwd, punpckhdq);
+        let other64 = ops!(u64; packsswb, packuswb, packssdw, punpcklbw, punpcklwd,
+            punpckldq, punpckhbw, punpckhwd, punpckhdq);
+        let other128 = ops!(u128; packsswb, packuswb, packssdw, punpcklbw, punpcklwd,
+            punpckldq, punpckhbw, punpckhwd, punpckhdq);
         for (i, &x) in vals.iter().enumerate() {
             let y = vals[(i * 7 + 3) % vals.len()];
             let (z, w) = (
@@ -581,10 +636,6 @@ mod simd_tests {
                     );
                 }
             }
-            let (a, b) = (x as u32, (x >> 32) as u32);
-            assert_eq!(punpcklbw(a, b), unpacklo8::scalar(a as u64, b as u64));
-            assert_eq!(punpcklwd(a, b), unpacklo16::scalar(a as u64, b as u64));
-            assert_eq!(punpckldq(a, b), unpacklo32::scalar(a as u64, b as u64));
         }
     }
 }
@@ -608,7 +659,7 @@ mod more_tests {
         );
         assert_eq!(packssdw(0x0001_0000_ffff_8000u64, 0), 0x7fff_8000);
         assert_eq!(
-            punpcklwd(0x2222_1111u32, 0x4444_3333),
+            punpcklwd(0x2222_1111u64, 0x4444_3333),
             0x4444_2222_3333_1111
         );
         assert_eq!(
@@ -643,5 +694,142 @@ mod more_tests {
             pmuludq(0x2_0000_0003u128 | 5 << 64, 7 | 11 << 64),
             21 | 55 << 64
         );
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// A register holding x, with junk in the upper half where registers have one (wasm): the ops
+    /// must not depend on it.
+    #[allow(unused_variables)]
+    fn reg(x: u64, junk: u64) -> M64 {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        return u64x2(x, junk);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        return x;
+    }
+
+    /// Every MMX op on `M64` registers against its scalar reference, on edge values and
+    /// pseudo-random lanes, the registers' upper halves holding junk where they have one (wasm);
+    /// returns the first mismatch. Public so a wasm build can run it too (the vector versions
+    /// there differ from the native ones).
+    pub fn check_all() -> Option<String> {
+        let ops: [(&str, fn(M64, M64) -> M64, fn(u64, u64) -> u64); 33] = [
+            ("pxor", pxor, pxor::scalar),
+            ("pand", pand, pand::scalar),
+            ("por", por, por::scalar),
+            ("pandn", pandn, pandn::scalar),
+            ("paddb", paddb, paddb::scalar),
+            ("paddw", paddw, paddw::scalar),
+            ("paddd", paddd, paddd::scalar),
+            ("psubb", psubb, psubb::scalar),
+            ("psubw", psubw, psubw::scalar),
+            ("psubd", psubd, psubd::scalar),
+            ("paddsb", paddsb, paddsb::scalar),
+            ("paddsw", paddsw, paddsw::scalar),
+            ("paddusb", paddusb, paddusb::scalar),
+            ("paddusw", paddusw, paddusw::scalar),
+            ("psubsb", psubsb, psubsb::scalar),
+            ("psubsw", psubsw, psubsw::scalar),
+            ("psubusb", psubusb, psubusb::scalar),
+            ("psubusw", psubusw, psubusw::scalar),
+            ("pmullw", pmullw, pmullw::scalar),
+            ("pmulhw", pmulhw, pmulhw::scalar),
+            ("pmaddwd", pmaddwd, pmaddwd::scalar),
+            ("packsswb", packsswb, packsswb::scalar),
+            ("packuswb", packuswb, packuswb::scalar),
+            ("packssdw", packssdw, packssdw::scalar),
+            ("punpcklbw", punpcklbw, punpcklbw::scalar),
+            ("punpcklwd", punpcklwd, punpcklwd::scalar),
+            ("punpckldq", punpckldq, punpckldq::scalar),
+            ("punpckhbw", punpckhbw, punpckhbw::scalar),
+            ("punpckhwd", punpckhwd, punpckhwd::scalar),
+            ("punpckhdq", punpckhdq, punpckhdq::scalar),
+            ("pcmpeqb", pcmpeqb, pcmpeqb::scalar),
+            ("pcmpeqw", pcmpeqw, pcmpeqw::scalar),
+            ("pcmpeqd", pcmpeqd, pcmpeqd::scalar),
+        ];
+        let more: [(&str, fn(M64, M64) -> M64, fn(u64, u64) -> u64); 3] = [
+            ("pcmpgtb", pcmpgtb, pcmpgtb::scalar),
+            ("pcmpgtw", pcmpgtw, pcmpgtw::scalar),
+            ("pcmpgtd", pcmpgtd, pcmpgtd::scalar),
+        ];
+        let shifts: [(&str, fn(M64, u64) -> M64, fn(u64, u64) -> u64); 8] = [
+            ("psllw", psllw, psllw::scalar),
+            ("psrlw", psrlw, psrlw::scalar),
+            ("psraw", psraw, psraw::scalar),
+            ("pslld", pslld, pslld::scalar),
+            ("psrld", psrld, psrld::scalar),
+            ("psrad", psrad, psrad::scalar),
+            ("psllq", psllq, psllq::scalar),
+            ("psrlq", psrlq, psrlq::scalar),
+        ];
+        let edge = [
+            0,
+            1,
+            0x7fff_8000_ffff_0001,
+            0x8000_7fff_0080_ff7f,
+            u64::MAX,
+            0x0123_4567_89ab_cdef,
+            0x8000_8000_8000_8000,
+            0x7f80_017f_ff00_8081,
+        ];
+        let mut r = 0x9e37_79b9_7f4a_7c15u64;
+        let mut vals: Vec<u64> = edge.to_vec();
+        for _ in 0..2000 {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            vals.push(r);
+        }
+        let n = vals.len();
+        for (name, f, g) in ops.iter().chain(more.iter()) {
+            for (i, &x) in vals.iter().enumerate() {
+                for y in [vals[(i * 7 + 3) % n], x] {
+                    let got = m64_to_u64(f(reg(x, vals[(i + 1) % n]), reg(y, vals[(i + 2) % n])));
+                    if got != g(x, y) {
+                        return Some(format!(
+                            "{name}({x:#x}, {y:#x}) = {got:#x}, not {:#x}",
+                            g(x, y)
+                        ));
+                    }
+                }
+            }
+        }
+        let mut counts: Vec<u64> = (0..=65).collect();
+        counts.extend([255, 1000, 1 << 32, u64::MAX]);
+        for (name, f, g) in shifts {
+            for (i, &x) in vals.iter().enumerate() {
+                for &c in &counts {
+                    let got = m64_to_u64(f(reg(x, vals[(i + 1) % n]), c));
+                    if got != g(x, c) {
+                        return Some(format!(
+                            "{name}({x:#x}, {c}) = {got:#x}, not {:#x}",
+                            g(x, c)
+                        ));
+                    }
+                }
+            }
+        }
+        for (i, &x) in vals.iter().enumerate() {
+            let junk = reg(x, vals[(i + 1) % n]);
+            let ok = m64_to_u64(m64(x)) == x
+                && m64_to_u64(m64_from_u32(x as u32)) == x as u32 as u64
+                && m64_to_u32(junk) == x as u32
+                && m64_to_u64(junk) == x;
+            if !ok {
+                return Some(format!("conversions of {x:#x}"));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn m64_matches_scalar() {
+        if let Some(e) = check_all() {
+            panic!("{e}");
+        }
     }
 }

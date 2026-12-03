@@ -217,6 +217,9 @@ pub fn run(
         depth: 0,
     };
     runtime::interrupt::set_max_depth(max_call_depth());
+    if host::env_var("THESEUS_THUNKS").as_deref() == Some("0") {
+        runtime::set_follow_thunks(false);
+    }
     ctx.cpu.regs = regs;
     ctx.cpu.long_mode = X64.load(std::sync::atomic::Ordering::Relaxed);
     lock.init_process(&mut ctx);

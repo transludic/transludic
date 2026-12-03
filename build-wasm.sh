@@ -19,6 +19,9 @@ for arg in target-feature=+atomics,+simd128 llvm-args=-enable-dfa-jump-thread $l
 done
 
 export RUSTFLAGS
+# Binaryen's wasm-opt (WASM_OPT=<path> if it isn't on PATH): -Oz is as fast as -O3 on Deus Ex (3-4% fewer
+# cycles per frame than none) and 13% smaller. -g keeps the function names, for profiles and stacks.
+wasm_opt=${WASM_OPT:-wasm-opt}
 
 build_mode=
 build_path=debug
@@ -30,18 +33,21 @@ fi
 
 
 desired="$1"
-for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf dxp_prog rap_prog; do
+# CARGO_TARGET_DIR=<dir>: build elsewhere than target/, e.g. so a long wasm build doesn't hold
+# the lock native builds in target/ wait for.
+target_dir=${CARGO_TARGET_DIR:-target}
+for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf dxp_prog rap_prog utp_prog; do
     file=$(sed -e 's/-exe//' -e 's/-/_/' <<< "$package")
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
         continue
     fi
     cargo +nightly build -F wasm_worker --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
     wasm-bindgen --out-dir web/exe/${file} --typescript --target web --reference-types \
-        target/wasm32-unknown-unknown/$build_path/${file}.wasm
+        $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
     if [[ $build_mode == "--release" ]]; then
         path=web/exe/${file}/${file}_bg.wasm
-        if command -v wasm-opt >/dev/null; then wasm-opt -Oz -o "$path" "$path"; fi
+        if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
     fi
 done
 
@@ -58,6 +64,6 @@ for package in sbaitso-sbtalker; do
 
     if [[ $build_mode == "--release" ]]; then
         path=web/exe/${file}/${file}_bg.wasm
-        if command -v wasm-opt >/dev/null; then wasm-opt -Oz -o "$path" "$path"; fi
+        if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
     fi
 done

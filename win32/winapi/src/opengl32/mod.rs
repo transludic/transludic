@@ -1,6 +1,7 @@
 //! opengl32.dll: OpenGL 1.1 for OpenGlDrv, which loads it with LoadLibrary and looks every
 //! entry point up by name (see EXPORTS). The context, strings and queries are here; drawing
-//! is in front.rs (GL 1.x state) and render.rs (GLES3/WebGL2). Entry points OpenGlDrv
+//! is in front.rs (GL 1.x state) and render.rs (GLES3/WebGL2, which in the browser the page
+//! runs, see remote.rs). Entry points OpenGlDrv
 //! resolves but never calls are no-ops; names nothing provides are stubs that stop.
 
 #![allow(non_snake_case, non_upper_case_globals, unused_variables)]
@@ -11,6 +12,8 @@ use std::sync::Mutex;
 #[cfg(not(target_family = "wasm"))]
 mod egl;
 mod front;
+#[cfg(target_family = "wasm")]
+mod remote;
 mod render;
 pub use front::*;
 use render::Renderer;
@@ -532,7 +535,7 @@ fn create_renderer() -> Result<Renderer, String> {
     #[cfg(not(target_family = "wasm"))]
     let gl = egl::create()?;
     #[cfg(target_family = "wasm")]
-    let gl = host::host().create_gl(w, h)?;
+    let gl = remote::Gl::new(w, h);
     let r = Renderer::new(gl, w, h)?;
     let device = unsafe { glow::HasContext::get_parameter_string(&r.gl, glow::RENDERER) };
     log::info!("OpenGL: {w}x{h} renderer ready on {device}");

@@ -246,96 +246,76 @@ thread_local! {
 }
 
 /// performance.now().
-fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     PERF.with(|p| p.now())
 }
 
 thread_local! {
-    /// The canvas the program's OpenGL renders into (see Host::create_gl).
-    static GL_CANVAS: std::cell::RefCell<Option<web_sys::OffscreenCanvas>> = const { std::cell::RefCell::new(None) };
+    /// When the last frame ended, and how long this worker has been blocked since (waiting for
+    /// the page, or sleeping): what's left of the interval is the program's own work.
+    static FRAME_CLOCK: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
 }
 
-/// The OpenGL frame shown on the page: top row first, read by the page from wasm memory.
-/// One frame is in flight at a time: `busy` is set until the page has painted it, and frames
-/// finished meanwhile are dropped (the page shows at most one per display refresh anyway).
-/// Frames go through memory rather than as ImageBitmaps (transferToImageBitmap): the browser
-/// frees a transferred bitmap's GPU buffer only on the worker's event loop, which the program
-/// never returns to, so every frame leaked one (Chrome: ~200 MB/s, until the machine ran out).
-struct Frame {
-    busy: AtomicU32,
-    pixels: Mutex<Vec<u8>>,
+/// Count `ms` of blocking against the current frame.
+pub(crate) fn note_wait(ms: f64) {
+    FRAME_CLOCK.with(|c| {
+        let (end, waited) = c.get();
+        c.set((end, waited + ms));
+    });
 }
-static FRAME: Frame = Frame {
-    busy: AtomicU32::new(0),
-    pixels: Mutex::new(Vec::new()),
-};
+
+/// A frame ends: the ms the program worked on it (time since the last frame, less waits), for
+/// the page's telemetry (?telemetry), which reports it as the worker's time per frame. On a
+/// device that caps the frame rate this, not fps, is what optimisations save (battery).
+fn frame_busy_ms() -> f64 {
+    let now = now_ms();
+    FRAME_CLOCK.with(|c| {
+        let (end, waited) = c.get();
+        c.set((now, 0.0));
+        if end == 0.0 {
+            0.0
+        } else {
+            (now - end - waited).max(0.0)
+        }
+    })
+}
 
 impl Host {
-    /// A WebGL2 context on an OffscreenCanvas in this worker. The worker never returns to its
-    /// event loop, so its canvas is never presented: frames are read back (see Frame).
-    pub fn create_gl(&self, width: u32, height: u32) -> Result<glow::Context, String> {
-        let err = |e: JsValue| format!("{e:?}");
-        let canvas = web_sys::OffscreenCanvas::new(width, height).map_err(err)?;
-        let opts = js_sys::Object::new();
-        for (k, v) in [
-            ("alpha", false),
-            ("antialias", false),
-            ("depth", true),
-            ("stencil", true),
-        ] {
-            js_sys::Reflect::set(&opts, &k.into(), &v.into()).map_err(err)?;
-        }
-        let ctx = canvas
-            .get_context_with_context_options("webgl2", &opts)
-            .map_err(err)?
-            .ok_or("no WebGL2")?
-            .dyn_into::<web_sys::WebGl2RenderingContext>()
-            .map_err(|_| "not a WebGL2 context")?;
-        GL_CANVAS.with_borrow_mut(|c| *c = Some(canvas));
-        Ok(glow::Context::from_webgl2_context(ctx))
-    }
-
-    /// Resize the OpenGL canvas (the program changed resolution); its contents are cleared.
-    pub fn resize_gl(&self, width: u32, height: u32) {
-        GL_CANVAS.with_borrow(|c| {
-            if let Some(c) = c {
-                c.set_width(width);
-                c.set_height(height);
-            }
-        });
-    }
-
-    /// Whether the page is ready for another frame (see Frame).
-    pub fn frame_wanted(&self) -> bool {
-        FRAME.busy.load(Ordering::Acquire) == 0
-    }
-
-    /// Show an OpenGL frame: RGBA rows, bottom row first as GL reads them.
-    pub fn present_frame(&self, rgba: &[u8], width: u32, height: u32) {
-        if !self.frame_wanted() {
-            return;
-        }
-        let mut pixels = FRAME.pixels.lock().unwrap();
-        let row = 4 * width as usize;
-        pixels.resize(row * height as usize, 0);
-        for (dst, src) in pixels
-            .chunks_exact_mut(row)
-            .zip(rgba.chunks_exact(row).rev())
-        {
-            dst.copy_from_slice(src);
-        }
-        FRAME.busy.store(1, Ordering::Release);
+    /// WebGL runs on the page (see opengl32's remote.rs): have it run the GL commands in `cmds`,
+    /// then store 0 to `busy` and notify it. `frame`: they end a frame (the page may hold
+    /// `busy` back to pace the program, see ?fps). The commands stay untouched until then.
+    pub fn run_gl(&self, cmds: &[u32], busy: &AtomicU32, frame: bool) {
+        busy.store(1, Ordering::Release);
         let args = js_sys::Array::new();
         for v in [
-            pixels.as_ptr() as u32,
-            pixels.len() as u32,
-            width,
-            height,
-            &FRAME.busy as *const _ as u32,
+            cmds.as_ptr() as u32,
+            cmds.len() as u32,
+            busy.as_ptr() as u32,
+            frame as u32,
         ] {
             args.push(&JsValue::from(v));
         }
-        send_to_host("present_frame", args, 0);
+        if frame {
+            args.push(&JsValue::from(frame_busy_ms()));
+        }
+        send_to_host("gl_run", args, 0);
+    }
+
+    /// Wait until the page is done with the commands sent with `busy` (run_gl).
+    pub fn wait_gl(&self, busy: &AtomicU32) {
+        if busy.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let start = now_ms();
+        while busy.load(Ordering::Acquire) != 0 {
+            #[cfg(feature = "wasm_worker")]
+            unsafe {
+                std::arch::wasm32::memory_atomic_wait32(busy.as_ptr() as *mut i32, 1, -1);
+            }
+            #[cfg(not(feature = "wasm_worker"))]
+            unimplemented!("synchronous blocking requires worker mode");
+        }
+        note_wait(now_ms() - start);
     }
 }
 
@@ -466,6 +446,7 @@ impl WebHostSendChannel {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(window_id));
         args.push(&JsValue::from(surface_id));
+        args.push(&JsValue::from(frame_busy_ms()));
         self.send_async("render", args);
     }
 
@@ -586,10 +567,12 @@ impl WebHostSendChannel {
 
     fn send_sync_buf(&mut self, msg: &str, args: js_sys::Array, buf: &mut [i32]) {
         send_to_host(msg, args, buf.as_ptr() as *mut i32 as u32);
+        let start = now_ms();
         #[cfg(feature = "wasm_worker")]
         unsafe {
             std::arch::wasm32::memory_atomic_wait32(buf.as_ptr() as *mut _, 0, -1);
         }
+        note_wait(now_ms() - start);
 
         #[cfg(not(feature = "wasm_worker"))]
         unimplemented!("synchronous blocking requires worker mode");

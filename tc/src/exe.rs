@@ -182,8 +182,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     }
     // Every absolute pointer the image contains is listed in its relocations; the ones that
     // land in code are likely function pointers (vtables, callbacks, function tables).
-    let mut reloc_pointers = Vec::new();
-    let mut reloc_entries = Vec::new();
+    let mut relocated = Vec::new();
     if let Some(dir) = f.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::BASERELOC) {
         let image = mem.slice_all(image_base);
         if let Some(relocs) = dir.as_slice(image) {
@@ -192,32 +191,53 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
                 image_base as u64,
                 relocs,
                 |rva| {
-                    let at = image_base.wrapping_add(rva);
-                    let v = mem.read::<u32>(at);
-                    if code.contains(&v) {
-                        // Stored in data (vtables, initializer and callback tables): an exact
-                        // code address. Stored in code: an instruction operand, which may also
-                        // be the address of data in code (a jump table). The displacement of a
-                        // [index*scale+disp32] operand (ModRM mod 00 rm 100, SIB base 101) is a
-                        // table's address: Watcom puts jump tables just before their function,
-                        // and decoding one as code swallows the function's first instructions.
-                        if code.contains(&at) {
-                            let (modrm, sib) = (
-                                mem.read::<u8>(at.wrapping_sub(2)),
-                                mem.read::<u8>(at.wrapping_sub(1)),
-                            );
-                            if !(modrm & 0xc7 == 0x04 && sib & 7 == 5) {
-                                reloc_pointers.push(v);
-                            }
-                        } else {
-                            reloc_entries.push(v);
-                        }
-                    }
-                    v
+                    relocated.push(image_base.wrapping_add(rva));
+                    mem.read::<u32>(image_base.wrapping_add(rva))
                 },
                 |_, _| {},
             );
         }
+    }
+    relocated.sort();
+    let is_relocated = |at: u32| relocated.binary_search(&at).is_ok();
+    let mut reloc_pointers = Vec::new();
+    let mut reloc_entries = Vec::new();
+    for &at in &relocated {
+        let v = mem.read::<u32>(at);
+        if !code.contains(&v) {
+            continue;
+        }
+        if !code.contains(&at) {
+            // Stored in data (vtables, initializer and callback tables): an exact code address.
+            reloc_entries.push(v);
+            continue;
+        }
+        // Stored in code: an instruction operand, which may also be the address of data in
+        // code (a table). Decoding a table as code swallows what follows it (Watcom puts jump
+        // tables just before their function), so these aren't code candidates:
+        // - the displacement of [index*scale+disp32] (ModRM mod 00 rm 100, SIB base 101);
+        // - the displacement of an indirect call or jmp through [reg+disp32] (FF /2, FF /4,
+        //   ModRM mod 10, with or without SIB): a table of code pointers, whose entries are
+        //   exact code addresses (RA95's `call cs:[esi+5a88cc]`).
+        let byte = |back: u32| mem.read::<u8>(at.wrapping_sub(back));
+        let (modrm, sib) = (byte(2), byte(1));
+        if modrm & 0xc7 == 0x04 && sib & 7 == 5 {
+            continue;
+        }
+        let branch =
+            |op: u8, modrm: u8| op == 0xff && modrm >> 6 == 2 && matches!((modrm >> 3) & 7, 2 | 4);
+        // [FF][ModRM][disp32] or [FF][ModRM][SIB][disp32].
+        let table = (branch(byte(2), byte(1)) && byte(1) & 7 != 4)
+            || (branch(byte(3), byte(2)) && byte(2) & 7 == 4);
+        if table {
+            let mut entry = v;
+            while is_relocated(entry) && code.contains(&mem.read::<u32>(entry)) {
+                reloc_entries.push(mem.read::<u32>(entry));
+                entry = entry.wrapping_add(4);
+            }
+            continue;
+        }
+        reloc_pointers.push(v);
     }
     reloc_pointers.sort();
     reloc_pointers.dedup();

@@ -353,3 +353,62 @@ pub fn wsprintfA(ctx: &mut Context) -> i32 {
     }
     out.len() as i32
 }
+
+#[win32_derive::dllexport]
+pub fn GetForegroundWindow(ctx: &mut Context) -> HWND {
+    GetActiveWindow(ctx)
+}
+
+/// The Windows 98 "Windows Standard" scheme.
+#[win32_derive::dllexport]
+pub fn GetSysColor(_ctx: &mut Context, nIndex: i32) -> u32 {
+    const COLORS: [u32; 25] = [
+        0xc0c0c0, 0x808000, 0x800000, 0x808080, 0xc0c0c0, 0xffffff, 0x000000, 0x000000, 0x000000,
+        0xffffff, 0xc0c0c0, 0xc0c0c0, 0x808080, 0x800000, 0xffffff, 0xc0c0c0, 0x808080, 0x808080,
+        0x000000, 0xc0c0c0, 0xffffff, 0x000000, 0xdfdfdf, 0x000000, 0xe1ffff,
+    ];
+    COLORS.get(nIndex as usize).copied().unwrap_or(0)
+}
+
+/// Window chrome isn't drawn here.
+#[win32_derive::dllexport]
+pub fn DrawFocusRect(_ctx: &mut Context, _hDC: u32, _lprc: u32) -> bool {
+    true
+}
+
+/// No menus are shown: as if the user dismissed it.
+#[win32_derive::dllexport]
+pub fn TrackPopupMenu(
+    _ctx: &mut Context,
+    _hMenu: u32,
+    _uFlags: u32,
+    _x: i32,
+    _y: i32,
+    _nReserved: i32,
+    _hWnd: HWND,
+    _prcRect: u32,
+) -> u32 {
+    stub!(0)
+}
+
+#[win32_derive::dllexport]
+pub fn DefMDIChildProcA(
+    ctx: &mut Context,
+    hWnd: HWND,
+    msg: Result<WM, u32>,
+    wParam: u32,
+    lParam: u32,
+) -> u32 {
+    DefWindowProcW(ctx, hWnd, msg, wParam, lParam)
+}
+
+#[win32_derive::dllexport]
+pub fn DefMDIChildProcW(
+    ctx: &mut Context,
+    hWnd: HWND,
+    msg: Result<WM, u32>,
+    wParam: u32,
+    lParam: u32,
+) -> u32 {
+    DefWindowProcW(ctx, hWnd, msg, wParam, lParam)
+}

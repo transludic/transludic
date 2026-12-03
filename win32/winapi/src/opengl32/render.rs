@@ -1,8 +1,16 @@
-//! The GL backend: GLES 3.0 natively, WebGL2 in the browser, both through glow. The front
-//! end (super) hands it triangle batches with the fixed-function state that GLES lacks
-//! (matrices, texturing on/off, alpha test) and passes the rest of the GL state straight on.
+//! The GL backend: GLES 3.0 natively, through glow, and WebGL2 in the browser, recorded for
+//! the page to run (remote.rs, whose methods are glow's). The front end (super) hands it
+//! triangle batches with the fixed-function state that GLES lacks (matrices, texturing on/off,
+//! alpha test) and passes the rest of the GL state straight on.
 
-use glow::HasContext;
+#[cfg(target_family = "wasm")]
+pub use super::remote::Gl;
+#[cfg(target_family = "wasm")]
+use super::remote::{Framebuffer, Renderbuffer, Texture, UniformLocation};
+#[cfg(not(target_family = "wasm"))]
+pub use glow::Context as Gl;
+#[cfg(not(target_family = "wasm"))]
+use glow::{Buffer, HasContext, Renderbuffer, Texture, UniformLocation};
 use std::collections::HashMap;
 
 /// Position (x, y, z, w), texture coordinates, color.
@@ -58,13 +66,13 @@ void main() {
 }";
 
 pub struct Renderer {
-    pub gl: glow::Context,
-    u_mvp: Option<glow::UniformLocation>,
-    u_textured: Option<glow::UniformLocation>,
-    u_alpha_func: Option<glow::UniformLocation>,
-    u_alpha_ref: Option<glow::UniformLocation>,
+    pub gl: Gl,
+    u_mvp: Option<UniformLocation>,
+    u_textured: Option<UniformLocation>,
+    u_alpha_func: Option<UniformLocation>,
+    u_alpha_ref: Option<UniformLocation>,
     /// Guest texture name -> GL texture, and the highest mip level uploaded.
-    textures: HashMap<u32, (glow::Texture, i32)>,
+    textures: HashMap<u32, (Texture, i32)>,
     pub width: u32,
     pub height: u32,
     /// What the last draw set (None: unknown), so a draw only sends what changed: in the
@@ -73,26 +81,35 @@ pub struct Renderer {
     /// The u_textured value last sent.
     textured: Option<bool>,
     /// The texture bound now.
-    bound: Option<glow::Texture>,
-    /// Natively, the offscreen framebuffer's color and depth/stencil storage (format, buffer).
+    bound: Option<Texture>,
+    /// The color and depth/stencil storage (format, buffer) of the offscreen framebuffer frames
+    /// are drawn into, of the window's size. Natively frames are read back from it; in the
+    /// browser the page copies each finished one (`fbo`) to its canvas, so the canvas shows only
+    /// whole frames (one may reach the page in parts, see remote.rs) and, as natively, what is
+    /// drawn stays until drawn over.
+    storage: Vec<(u32, Renderbuffer)>,
+    #[cfg(target_family = "wasm")]
+    fbo: Framebuffer,
     #[cfg(not(target_family = "wasm"))]
-    storage: Vec<(u32, glow::Renderbuffer)>,
-    /// The pixel buffer each frame is copied into (read_frame_late), and its size in bytes.
-    pbo: glow::Buffer,
-    pbo_size: usize,
+    readback: Readback,
+}
+
+/// Natively, frames are read back a frame late (see Renderer::read_frame_late).
+#[cfg(not(target_family = "wasm"))]
+struct Readback {
+    /// The pixel buffer each frame is copied into, and its size in bytes.
+    pbo: Buffer,
+    size: usize,
     /// The size of the frame in `pbo`, if its copy was started.
     pending: Option<(u32, u32)>,
-    /// Read each frame back at once (waiting for the GPU to finish it) instead of a frame late:
-    /// the default in the browser, where collecting the late copy stalls just the same (WebGL
-    /// only sees a fence pass between tasks, and the game's worker never ends its task).
-    /// THESEUS_READBACK=sync or late chooses.
-    sync_readback: bool,
+    /// THESEUS_READBACK=sync: read each frame back at once instead (waiting for the GPU to
+    /// finish it).
+    sync: bool,
 }
 
 impl Renderer {
-    /// Set up the shader and buffers; natively, also an offscreen framebuffer of the
-    /// window's size (the browser draws to its canvas instead).
-    pub fn new(gl: glow::Context, width: u32, height: u32) -> Result<Self, String> {
+    /// Set up the shader and buffers, and an offscreen framebuffer of the window's size.
+    pub fn new(gl: Gl, width: u32, height: u32) -> Result<Self, String> {
         unsafe {
             let program = gl.create_program()?;
             for (kind, src) in [
@@ -124,35 +141,32 @@ impl Renderer {
                 gl.enable_vertex_attrib_array(i as u32);
                 gl.vertex_attrib_pointer_f32(i as u32, size, glow::FLOAT, false, stride, offset);
             }
-            #[cfg(not(target_family = "wasm"))]
             let mut storage = Vec::new();
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let fbo = gl.create_framebuffer()?;
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                for (format, attachment) in [
-                    (glow::RGBA8, glow::COLOR_ATTACHMENT0),
-                    (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL_ATTACHMENT),
-                ] {
-                    let rb = gl.create_renderbuffer()?;
-                    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
-                    gl.renderbuffer_storage(
-                        glow::RENDERBUFFER,
-                        format,
-                        width as i32,
-                        height as i32,
-                    );
-                    gl.framebuffer_renderbuffer(
-                        glow::FRAMEBUFFER,
-                        attachment,
-                        glow::RENDERBUFFER,
-                        Some(rb),
-                    );
-                    storage.push((format, rb));
-                }
+            let fbo = gl.create_framebuffer()?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            for (format, attachment) in [
+                (glow::RGBA8, glow::COLOR_ATTACHMENT0),
+                (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL_ATTACHMENT),
+            ] {
+                let rb = gl.create_renderbuffer()?;
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
+                gl.renderbuffer_storage(glow::RENDERBUFFER, format, width as i32, height as i32);
+                gl.framebuffer_renderbuffer(
+                    glow::FRAMEBUFFER,
+                    attachment,
+                    glow::RENDERBUFFER,
+                    Some(rb),
+                );
+                storage.push((format, rb));
             }
             gl.viewport(0, 0, width as i32, height as i32);
-            let pbo = gl.create_buffer()?;
+            #[cfg(not(target_family = "wasm"))]
+            let readback = Readback {
+                pbo: gl.create_buffer()?,
+                size: 0,
+                pending: None,
+                sync: host::env_var("THESEUS_READBACK").as_deref() == Some("sync"),
+            };
             Ok(Renderer {
                 u_mvp: gl.get_uniform_location(program, "u_mvp"),
                 u_textured: gl.get_uniform_location(program, "u_textured"),
@@ -165,16 +179,11 @@ impl Renderer {
                 last: None,
                 textured: None,
                 bound: None,
-                #[cfg(not(target_family = "wasm"))]
                 storage,
-                pbo,
-                pbo_size: 0,
-                pending: None,
-                sync_readback: match host::env_var("THESEUS_READBACK").as_deref() {
-                    Some("sync") => true,
-                    Some("late") => false,
-                    _ => cfg!(target_family = "wasm"),
-                },
+                #[cfg(target_family = "wasm")]
+                fbo,
+                #[cfg(not(target_family = "wasm"))]
+                readback,
             })
         }
     }
@@ -218,7 +227,7 @@ impl Renderer {
     }
 
     /// The GL texture for a guest texture name, created on first use and left bound.
-    fn bind(&mut self, name: u32) -> glow::Texture {
+    fn bind(&mut self, name: u32) -> Texture {
         let gl = &self.gl;
         let t = self.textures.entry(name).or_insert_with(|| unsafe {
             let t = gl.create_texture().unwrap();
@@ -313,7 +322,6 @@ impl Renderer {
             return;
         }
         log::info!("OpenGL: {}x{} -> {width}x{height}", self.width, self.height);
-        #[cfg(not(target_family = "wasm"))]
         unsafe {
             for &(format, rb) in &self.storage {
                 self.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
@@ -326,52 +334,52 @@ impl Renderer {
             }
         }
         #[cfg(target_family = "wasm")]
-        host::host().resize_gl(width, height);
+        self.gl.resize_canvas(width, height);
         (self.width, self.height) = (width, height);
     }
 
-    /// The previous frame as RGBA rows, bottom row first, and its size (None for the first).
-    /// A frame read back at once makes the CPU wait until the GPU has drawn it, so the two never
-    /// work at the same time: instead this frame's copy into a pixel buffer starts here, and is
-    /// collected at the next call, long after the GPU finished it (one frame of latency).
-    /// `wanted` false: nothing is collected (the page is still busy with the last frame).
-    pub fn read_frame_late(&mut self, out: &mut Vec<u8>, wanted: bool) -> Option<(u32, u32)> {
-        if self.sync_readback {
-            if !wanted {
-                return None;
-            }
+    /// In the browser: the frame is done, and the page shows it.
+    #[cfg(target_family = "wasm")]
+    pub fn present(&self) {
+        self.gl.present(self.fbo, self.width, self.height);
+    }
+
+    /// Natively, the previous frame as RGBA rows, bottom row first, and its size (None for the
+    /// first). A frame read back at once makes the CPU wait until the GPU has drawn it, so the
+    /// two never work at the same time: instead this frame's copy into a pixel buffer starts
+    /// here, and is collected at the next call, long after the GPU finished it (one frame of
+    /// latency).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn read_frame_late(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        if self.readback.sync {
             out.resize((self.width * self.height * 4) as usize, 0);
             self.read_rect(0, 0, self.width as i32, self.height as i32, out);
             return Some((self.width, self.height));
         }
         let gl = &self.gl;
+        let rb = &mut self.readback;
         let mut got = None;
         unsafe {
-            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.pbo));
-            if let (true, Some((w, h))) = (wanted, self.pending) {
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(rb.pbo));
+            if let Some((w, h)) = rb.pending {
                 out.resize((w * h * 4) as usize, 0);
-                // WebGL can't map buffers; GLES has no glGetBufferSubData.
-                #[cfg(target_family = "wasm")]
-                gl.get_buffer_sub_data(glow::PIXEL_PACK_BUFFER, 0, out);
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    let p = gl.map_buffer_range(
-                        glow::PIXEL_PACK_BUFFER,
-                        0,
-                        out.len() as i32,
-                        glow::MAP_READ_BIT,
-                    );
-                    if !p.is_null() {
-                        std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len());
-                    }
-                    gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+                // GLES has no glGetBufferSubData.
+                let p = gl.map_buffer_range(
+                    glow::PIXEL_PACK_BUFFER,
+                    0,
+                    out.len() as i32,
+                    glow::MAP_READ_BIT,
+                );
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len());
                 }
+                gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
                 got = Some((w, h));
             }
             let size = (self.width * self.height * 4) as usize;
-            if size != self.pbo_size {
+            if size != rb.size {
                 gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, size as i32, glow::STREAM_READ);
-                self.pbo_size = size;
+                rb.size = size;
             }
             let (w, h) = (self.width as i32, self.height as i32);
             gl.read_pixels(
@@ -387,7 +395,7 @@ impl Renderer {
             // Send the copy on its own, so collecting it waits for nothing drawn after it.
             gl.flush();
         }
-        self.pending = Some((self.width, self.height));
+        rb.pending = Some((self.width, self.height));
         got
     }
 

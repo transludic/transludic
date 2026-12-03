@@ -623,13 +623,17 @@ static THREAD_MESSAGES: std::sync::Mutex<Vec<(u32, MSG)>> = std::sync::Mutex::ne
 static THREAD_MESSAGE_POSTED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn read_thread_message(thread_id: u32) -> MSG {
-    let mut queue = THREAD_MESSAGES.lock().unwrap();
-    loop {
-        if let Some(i) = queue.iter().position(|(id, _)| *id == thread_id) {
-            return queue.remove(i).1;
+    // Other threads run while this one waits (crate::gil); the queue's lock is dropped before
+    // this thread takes its turn back.
+    crate::gil::blocking(|| {
+        let mut queue = THREAD_MESSAGES.lock().unwrap();
+        loop {
+            if let Some(i) = queue.iter().position(|(id, _)| *id == thread_id) {
+                return queue.remove(i).1;
+            }
+            queue = THREAD_MESSAGE_POSTED.wait(queue).unwrap();
         }
-        queue = THREAD_MESSAGE_POSTED.wait(queue).unwrap();
-    }
+    })
 }
 
 #[win32_derive::dllexport]

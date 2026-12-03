@@ -1,5 +1,8 @@
 use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::codemap::{self, Index};
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
 #[derive(Default, Clone)]
@@ -98,18 +101,30 @@ pub struct Context {
     pub depth: u32,
 }
 
-/// Entries in the direct-mapped cache of function entry points (Context::dispatch). A miss is
-/// a binary search over every function, and a game's indirect-call working set is in the
-/// thousands.
+/// Entries in the direct-mapped cache of function entry points (Context::dispatch). A miss
+/// looks the address up in the program's code index (codemap.rs).
 pub const FUNC_CACHE: usize = 4096;
 
-/// A cached dispatch target: a translated function, or a builtin reached through a pointer
-/// (e.g. GL entry points a driver got from GetProcAddress, called for every vertex).
+/// A cached dispatch target: a translated function and the address to enter it at (see
+/// `follow_thunks`), or a builtin reached through a pointer (e.g. GL entry points a driver got
+/// from GetProcAddress, called for every vertex).
 #[derive(Clone, Copy)]
 pub enum Target {
-    Func(FuncFn),
+    Func(FuncFn, u32),
     Builtin(ContFn),
 }
+
+/// Whether dispatch enters code past `jmp rel32` thunks (`follow_thunks`); THESEUS_THUNKS=0
+/// turns it off (winapi), to compare with one binary.
+static FOLLOW_THUNKS: AtomicBool = AtomicBool::new(true);
+
+pub fn set_follow_thunks(on: bool) {
+    FOLLOW_THUNKS.store(on, Ordering::Relaxed);
+}
+
+/// Code indexes of `Context::funcs` and `Context::blocks` (codemap.rs).
+static FUNCS_INDEX: OnceLock<(usize, Index)> = OnceLock::new();
+static BLOCKS_INDEX: OnceLock<(usize, Index)> = OnceLock::new();
 
 /// Cache slot of an address. Function entries are mostly 16-byte aligned, but builtins are
 /// numbered consecutively and return addresses fall anywhere: mix all the bits (Fibonacci
@@ -140,15 +155,9 @@ impl Context {
         if let Some(cont) = cache.get(addr) {
             return cont;
         }
-        // TODO: this would be faster as a perfect hash if we really cared.
-        let cont = if let Ok(index) = self.blocks.binary_search_by_key(&addr, |(addr, _)| *addr) {
-            Cont(self.blocks[index].1, 0)
-        } else if self
-            .funcs
-            .binary_search_by_key(&addr, |(addr, _)| *addr)
-            .is_ok()
-            || self.copied_code(addr).is_some()
-        {
+        let cont = if let Some(b) = self.find_block(addr) {
+            Cont(b, 0)
+        } else if self.find_func(addr).is_some() || self.copied_code(addr).is_some() {
             Cont(Context::enter_func, addr)
         } else {
             self.dump();
@@ -163,22 +172,61 @@ impl Context {
         cont
     }
 
-    /// Function mode: find the translated function containing block `addr`.
-    #[inline]
-    pub fn lookup_func(&mut self, addr: u32) -> Option<FuncFn> {
-        let slot = func_slot(addr);
-        if let (a, Some(Target::Func(f))) = self.func_cache[slot] {
-            if a == addr {
-                return Some(f);
+    /// The block-mode block or builtin at `addr` (codemap.rs).
+    pub fn find_block(&self, addr: u32) -> Option<ContFn> {
+        let i = match codemap::index_of(&BLOCKS_INDEX, self.blocks) {
+            Some(index) => index.find(addr, |i| self.blocks[i].0)?,
+            None => self.blocks.binary_search_by_key(&addr, |(a, _)| *a).ok()?,
+        };
+        Some(self.blocks[i].1)
+    }
+
+    /// Function mode: the translated function containing block `addr` (codemap.rs).
+    pub fn find_func(&self, addr: u32) -> Option<FuncFn> {
+        let i = match codemap::index_of(&FUNCS_INDEX, self.funcs) {
+            Some(index) => index.find(addr, |i| self.funcs[i].0)?,
+            None => self.funcs.binary_search_by_key(&addr, |(a, _)| *a).ok()?,
+        };
+        Some(self.funcs[i].1)
+    }
+
+    /// Where control really goes from `pc`, function `f`: past `jmp rel32` instructions into
+    /// other translated code. MSVC's incremental linking routes calls, vtable entries and
+    /// exports through such thunks, so nearly every indirect call in Deus Ex lands on one;
+    /// entering the code it leads to directly saves a translated function call per call. The
+    /// jump changes nothing else (registers, flags, stack), so this is exact.
+    fn follow_thunks(&self, mut pc: u32, mut f: FuncFn) -> (FuncFn, u32) {
+        if !FOLLOW_THUNKS.load(Ordering::Relaxed) {
+            return (f, pc);
+        }
+        for _ in 0..4 {
+            if self.memory.read::<u8>(pc) != 0xe9 {
+                break;
+            }
+            let to = pc
+                .wrapping_add(5)
+                .wrapping_add(self.memory.read::<u32>(pc.wrapping_add(1)));
+            match self.find_func(to) {
+                Some(g) => (f, pc) = (g, to),
+                None => break,
             }
         }
-        let index = self
-            .funcs
-            .binary_search_by_key(&addr, |(addr, _)| *addr)
-            .ok()?;
-        let f = self.funcs[index].1;
-        self.func_cache[slot] = (addr, Some(Target::Func(f)));
-        Some(f)
+        (f, pc)
+    }
+
+    /// Function mode: the translated function to run for block `addr`, and the block to enter
+    /// it at (see `follow_thunks`).
+    #[inline]
+    pub fn lookup_func(&mut self, addr: u32) -> Option<(FuncFn, u32)> {
+        let slot = func_slot(addr);
+        if let (a, Some(Target::Func(f, entry))) = self.func_cache[slot] {
+            if a == addr {
+                return Some((f, entry));
+            }
+        }
+        let (f, entry) = self.follow_thunks(addr, self.find_func(addr)?);
+        self.func_cache[slot] = (addr, Some(Target::Func(f, entry)));
+        Some((f, entry))
     }
 
     /// Function mode: transfer control to `pc` as `jmp` would, with the return address the
@@ -189,7 +237,7 @@ impl Context {
         // Fast path, inlined at every call site: a hit in the direct-mapped cache.
         let slot = func_slot(pc);
         match self.func_cache[slot] {
-            (cached, Some(Target::Func(f))) if cached == pc => f(self, pc),
+            (cached, Some(Target::Func(f, entry))) if cached == pc => f(self, entry),
             (cached, Some(Target::Builtin(b))) if cached == pc => self.run_builtin(b),
             _ => self.dispatch_slow(pc),
         }
@@ -198,18 +246,18 @@ impl Context {
     #[cold]
     #[inline(never)]
     fn dispatch_slow(&mut self, pc: u32) -> u32 {
-        if let Some(f) = self.lookup_func(pc) {
-            return f(self, pc);
+        if let Some((f, entry)) = self.lookup_func(pc) {
+            return f(self, entry);
         }
-        if let Ok(index) = self.blocks.binary_search_by_key(&pc, |(addr, _)| *addr) {
-            let b = self.blocks[index].1;
+        if let Some(b) = self.find_block(pc) {
             self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
             return self.run_builtin(b);
         }
-        // Not cached: the cache would call the function with the copy's address.
+        // Not cached under the copy's address: the copy is checked against the original once,
+        // and could be replaced later.
         if let Some(src) = self.copied_code(pc) {
-            if let Some(f) = self.lookup_func(src) {
-                return f(self, src);
+            if let Some((f, entry)) = self.lookup_func(src) {
+                return f(self, entry);
             }
         }
         self.dump();

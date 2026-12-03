@@ -102,17 +102,6 @@ pub fn ExpandEnvironmentStringsA(ctx: &mut Context, lpSrc: u32, lpDst: u32, nSiz
     n
 }
 
-#[win32_derive::dllexport]
-pub fn GetSystemDirectoryA(ctx: &mut Context, lpBuffer: u32, uSize: u32) -> u32 {
-    let dir = b"C:\\Windows\\System32";
-    if uSize as usize <= dir.len() {
-        return dir.len() as u32 + 1;
-    }
-    ctx.memory[lpBuffer..][..dir.len()].copy_from_slice(dir);
-    ctx.memory.write::<u8>(lpBuffer + dir.len() as u32, 0);
-    dir.len() as u32
-}
-
 /// No named shared memory (SDL looks for another instance's, for example).
 #[win32_derive::dllexport]
 pub fn OpenFileMappingW(

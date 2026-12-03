@@ -23,28 +23,47 @@ pub struct Event {
 pub fn WaitForSingleObject(_ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    const WAIT_TIMEOUT: u32 = 0x102;
+    const WAIT_FAILED: u32 = 0xffff_ffff;
     let event = {
         let kernel32 = lock();
-        let Object::Event(event) = kernel32.objects.get(hHandle).unwrap() else {
-            panic!()
-        };
-        event.clone()
+        match kernel32.objects.get(hHandle) {
+            Some(Object::Event(event)) => event.clone(),
+            // Mutexes are always free: threads take turns (crate::gil) and none is preempted
+            // while it holds one (Unreal's Galaxy guards its mixer with one).
+            Some(Object::Mutex) => return 0,
+            // A thread runs until it ends, which isn't tracked: a wait with a timeout times out,
+            // an infinite one returns as if it had ended.
+            Some(Object::Thread) => {
+                return if dwMilliseconds == u32::MAX {
+                    0
+                } else {
+                    WAIT_TIMEOUT
+                };
+            }
+            _ => {
+                log::warn!("WaitForSingleObject({hHandle:?}): not a waitable object");
+                return WAIT_FAILED;
+            }
+        }
     };
 
-    let mut signaled = event.signaled.lock().unwrap();
-    while !*signaled {
-        signaled = event
-            .cond
-            .wait_timeout(
-                signaled,
-                std::time::Duration::from_millis(dwMilliseconds as u64),
-            )
-            .unwrap()
-            .0;
-    }
-    if !event.manual_reset {
-        *signaled = false;
-    }
+    crate::gil::blocking(|| {
+        let mut signaled = event.signaled.lock().unwrap();
+        while !*signaled {
+            signaled = event
+                .cond
+                .wait_timeout(
+                    signaled,
+                    std::time::Duration::from_millis(dwMilliseconds as u64),
+                )
+                .unwrap()
+                .0;
+        }
+        if !event.manual_reset {
+            *signaled = false;
+        }
+    });
     0
 }
 
@@ -76,6 +95,16 @@ pub fn CreateMutexA(
 ) -> HANDLE {
     // Single x86 thread; no contention possible.
     lock().objects.add(Object::Mutex)
+}
+
+#[win32_derive::dllexport]
+pub fn CreateMutexW(
+    ctx: &mut Context,
+    lpMutexAttributes: Ptr<()>,
+    bInitialOwner: bool,
+    _lpName: Ptr<u16>,
+) -> HANDLE {
+    CreateMutexA(ctx, lpMutexAttributes, bInitialOwner, Ptr::new(0))
 }
 
 #[win32_derive::dllexport]

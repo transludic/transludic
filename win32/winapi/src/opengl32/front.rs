@@ -7,6 +7,8 @@
 
 use super::render::{Draw, Renderer, Vertex};
 use crate::Context;
+#[cfg(not(target_family = "wasm"))]
+use glow::HasContext;
 use std::cell::RefCell;
 
 // Enums used here (the rest pass straight through to GLES, which shares them).
@@ -45,6 +47,9 @@ pub struct Gl {
     projection: [f32; 16],
     /// glPushMatrix's saved matrices: modelview, projection.
     stacks: [Vec<[f32; 16]>; 2],
+    /// glDepthRange with near > far, which WebGL refuses (INVALID_OPERATION): the range is set
+    /// the right way round and clip-space z negated, which maps depth the same way.
+    flip_depth: bool,
     color: [f32; 4],
     uv: [f32; 2],
     /// Between glBegin and glEnd: the mode and the vertices so far.
@@ -52,7 +57,8 @@ pub struct Gl {
     vertex_array: Array,
     color_array: Array,
     uv_array: Array,
-    /// The read-back frame, reused.
+    /// Natively, the read-back frame, reused.
+    #[cfg(not(target_family = "wasm"))]
     frame: Vec<u8>,
     /// glDrawArrays' vertices, kept between calls (OpenGlDrv draws each polygon with one).
     scratch: Vec<Vertex>,
@@ -105,12 +111,14 @@ impl Gl {
             modelview: IDENTITY,
             projection: IDENTITY,
             stacks: Default::default(),
+            flip_depth: false,
             color: [1.; 4],
             uv: [0.; 2],
             immediate: None,
             vertex_array: Array::default(),
             color_array: Array::default(),
             uv_array: Array::default(),
+            #[cfg(not(target_family = "wasm"))]
             frame: Vec::new(),
             scratch: Vec::new(),
             pack_align: 4,
@@ -122,8 +130,14 @@ impl Gl {
         if self.pending.is_empty() {
             return;
         }
+        let mut mvp = mul(&self.projection, &self.modelview);
+        if self.flip_depth {
+            for i in [2, 6, 10, 14] {
+                mvp[i] = -mvp[i]; // row 2 (z) of the column-major matrix
+            }
+        }
         let d = Draw {
-            mvp: mul(&self.projection, &self.modelview),
+            mvp,
             texture: self.texturing.then_some(self.bound),
             alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
             alpha_ref: self.alpha_ref,
@@ -223,37 +237,41 @@ fn read_f32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
     std::array::from_fn(|i| ctx.memory.read::<f32>(p + 4 * i as u32))
 }
 
-/// Present the frame: show the one before it, read back without waiting (natively in the
-/// window; in the browser on the page's canvas, unless the page is still busy with the last).
+/// Present the frame.
 pub fn swap_buffers(ctx: &mut Context) {
     stats(None);
-    #[cfg(target_family = "wasm")]
-    let wanted = host::host().frame_wanted();
-    #[cfg(not(target_family = "wasm"))]
-    let wanted = true;
+    fps_log();
+    with(|g| g.flush());
+    present(ctx);
+    follow_window_size();
+}
+
+/// In the browser, the page shows the frame (render.rs, remote.rs).
+#[cfg(target_family = "wasm")]
+fn present(_ctx: &mut Context) {
+    with(|g| g.r.present());
+}
+
+/// Natively, the window shows the frame before this one, read back without waiting.
+#[cfg(not(target_family = "wasm"))]
+fn present(ctx: &mut Context) {
     let frame = GL.with_borrow_mut(|g| {
         let g = g.as_mut()?;
-        g.flush();
         let mut frame = std::mem::take(&mut g.frame);
-        let size = g.r.read_frame_late(&mut frame, wanted);
-        let Some((w, h)) = size else {
+        let Some((w, h)) = g.r.read_frame_late(&mut frame) else {
             g.frame = frame;
             return None;
         };
         Some((frame, w, h))
     });
     if let Some((frame, w, h)) = frame {
-        #[cfg(not(target_family = "wasm"))]
         crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
-        #[cfg(target_family = "wasm")]
-        host::host().present_frame(&frame, w, h);
         GL.with_borrow_mut(|g| g.as_mut().map(|g| g.frame = frame));
     }
-    follow_window_size();
 }
 
-/// glReadPixels, for RGBA bytes (what OpenGlDrv reads for screenshots, such as a saved game's
-/// picture).
+/// glReadPixels, for RGBA bytes: what OpenGlDrv reads for screenshots (the console's `shot`; a
+/// quicksave's picture is made without it). In the browser this waits for the page (remote.rs).
 pub fn read_pixels(
     ctx: &mut Context,
     x: i32,
@@ -531,7 +549,6 @@ fn set_cap(cap: u32, on: bool) {
         GL_TEXTURE_2D => g.texturing = on,
         GL_ALPHA_TEST => g.alpha_test = on,
         c if GLES_CAPS.contains(&c) => unsafe {
-            use glow::HasContext;
             if on {
                 g.r.gl.enable(c)
             } else {
@@ -577,6 +594,37 @@ fn format_bytes(format: u32, ty: u32) -> Option<u32> {
         0x190a => Some(2),          // GL_LUMINANCE_ALPHA
         _ => None,
     }
+}
+
+/// THESEUS_FPS_LOG: the number of frames presented so far, logged about once a second with the
+/// host clock (ms since start), to line frames up with outside counters (`perf stat -I`).
+fn fps_log() {
+    use std::cell::Cell;
+    thread_local! {
+        static ON: bool = host::env_var("THESEUS_FPS_LOG").is_some();
+        static STATE: Cell<(u64, u32)> = const { Cell::new((0, 0)) }; // frames, last line (ms)
+    }
+    if !ON.with(|on| *on) {
+        return;
+    }
+    STATE.with(|s| {
+        let (frames, last) = s.get();
+        let now = host::host().time();
+        // The first frame's wall-clock time, to time startup against the launch (natively).
+        #[cfg(not(target_family = "wasm"))]
+        if frames == 0 {
+            let epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            log::info!("fps-log: first frame at epoch {:.3} s", epoch.as_secs_f64());
+        }
+        if now.wrapping_sub(last) >= 1000 {
+            log::info!("fps-log: {} frames at {now} ms", frames + 1);
+            s.set((frames + 1, now));
+        } else {
+            s.set((frames + 1, last));
+        }
+    });
 }
 
 /// THESEUS_GL_STATS: texture uploads (calls, texels) per frame, logged every 100 frames.
@@ -774,55 +822,60 @@ pub fn glOrtho(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f6
 
 #[win32_derive::dllexport]
 pub fn glBlendFunc(_ctx: &mut Context, s: u32, d: u32) {
-    change(|g| unsafe { glow::HasContext::blend_func(&g.r.gl, s, d) });
+    change(|g| unsafe { g.r.gl.blend_func(s, d) });
 }
 
 #[win32_derive::dllexport]
 pub fn glDepthFunc(_ctx: &mut Context, f: u32) {
-    change(|g| unsafe { glow::HasContext::depth_func(&g.r.gl, f) });
+    change(|g| unsafe { g.r.gl.depth_func(f) });
 }
 
 #[win32_derive::dllexport]
 pub fn glDepthMask(_ctx: &mut Context, m: u32) {
-    change(|g| unsafe { glow::HasContext::depth_mask(&g.r.gl, m != 0) });
+    change(|g| unsafe { g.r.gl.depth_mask(m != 0) });
 }
 
 #[win32_derive::dllexport]
 pub fn glDepthRange(_ctx: &mut Context, n: f64, f: f64) {
-    change(|g| unsafe { glow::HasContext::depth_range_f32(&g.r.gl, n as f32, f as f32) });
+    // Unreal Tournament's OpenGLDrv sets near > far; WebGL allows only near <= far (see
+    // Gl::flip_depth).
+    change(|g| unsafe {
+        g.flip_depth = n > f;
+        g.r.gl.depth_range_f32(n.min(f) as f32, n.max(f) as f32)
+    });
 }
 
 #[win32_derive::dllexport]
 pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
-    change(|g| unsafe { glow::HasContext::polygon_offset(&g.r.gl, factor, units) });
+    change(|g| unsafe { g.r.gl.polygon_offset(factor, units) });
 }
 
 #[win32_derive::dllexport]
 pub fn glViewport(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
-    change(|g| unsafe { glow::HasContext::viewport(&g.r.gl, x, y, w, h) });
+    change(|g| unsafe { g.r.gl.viewport(x, y, w, h) });
 }
 
 #[win32_derive::dllexport]
 pub fn glScissor(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
-    change(|g| unsafe { glow::HasContext::scissor(&g.r.gl, x, y, w, h) });
+    change(|g| unsafe { g.r.gl.scissor(x, y, w, h) });
 }
 
 #[win32_derive::dllexport]
 pub fn glCullFace(_ctx: &mut Context, mode: u32) {
-    change(|g| unsafe { glow::HasContext::cull_face(&g.r.gl, mode) });
+    change(|g| unsafe { g.r.gl.cull_face(mode) });
 }
 
 #[win32_derive::dllexport]
 pub fn glClearColor(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
-    change(|g| unsafe { glow::HasContext::clear_color(&g.r.gl, r, gr, b, a) });
+    change(|g| unsafe { g.r.gl.clear_color(r, gr, b, a) });
 }
 
 #[win32_derive::dllexport]
 pub fn glClearDepth(_ctx: &mut Context, d: f64) {
-    change(|g| unsafe { glow::HasContext::clear_depth_f32(&g.r.gl, d as f32) });
+    change(|g| unsafe { g.r.gl.clear_depth_f32(d as f32) });
 }
 
 #[win32_derive::dllexport]
 pub fn glClear(_ctx: &mut Context, mask: u32) {
-    change(|g| unsafe { glow::HasContext::clear(&g.r.gl, mask) });
+    change(|g| unsafe { g.r.gl.clear(mask) });
 }
