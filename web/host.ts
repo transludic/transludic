@@ -532,6 +532,11 @@ class Host implements exe.WasmHost {
   glCanvas: HTMLCanvasElement | undefined;
   present_frame(ptr: number, len: number, width: number, height: number, busy: number): void {
     if (!this.glCanvas) {
+      // Startup timing: the first frame, from the page's navigation start, and the game files
+      // fetched so far (opfs.ts; the rest came from the OPFS cache).
+      const stats = this.files?.stats;
+      console.log(`first frame at ${Math.round(performance.now())} ms` +
+        (stats ? `; game files fetched: ${stats.fetched} bytes in ${stats.requests} requests` : ""));
       // Replace the window's canvas, which may already hold a 2D context.
       const c = document.createElement("canvas");
       c.className = "window game";

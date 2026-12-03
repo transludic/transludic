@@ -8,8 +8,14 @@ import type * as exe from "./exe/basicdd/basicdd.js";
 
 async function run(start: StartMessage) {
   const { name, memory } = start;
+  const loadStart = performance.now();
   const exe = await import(`./exe/${name}/${name}.js`);
   await exe.default(/* module */ undefined, memory);
+  // Startup timing: fetching, compiling and instantiating the wasm (the bytes transferred are
+  // small when it came from the browser's cache).
+  const wasm = performance.getEntriesByType("resource").find((e) => e.name.includes(".wasm")) as PerformanceResourceTiming | undefined;
+  console.log(`${name}.wasm: loaded, compiled and instantiated in ${Math.round(performance.now() - loadStart)} ms` +
+    (wasm ? ` (${wasm.encodedBodySize} bytes, ${wasm.transferSize} transferred)` : ""));
   for (const [key, value] of start.env ?? []) {
     exe.set_env(key, value);
     // ?env.THESEUS_TRACE=<spec>: winapi call tracing, as natively.
