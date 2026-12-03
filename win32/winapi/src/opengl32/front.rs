@@ -45,6 +45,9 @@ pub struct Gl {
     matrix_mode: u32,
     modelview: [f32; 16],
     projection: [f32; 16],
+    /// glDepthRange with near > far, which WebGL refuses (INVALID_OPERATION): the range is set
+    /// the right way round and clip-space z negated, which maps depth the same way.
+    flip_depth: bool,
     color: [f32; 4],
     uv: [f32; 2],
     /// Between glBegin and glEnd: the mode and the vertices so far.
@@ -101,6 +104,7 @@ impl Gl {
             matrix_mode: GL_MODELVIEW,
             modelview: IDENTITY,
             projection: IDENTITY,
+            flip_depth: false,
             color: [1.; 4],
             uv: [0.; 2],
             immediate: None,
@@ -117,8 +121,14 @@ impl Gl {
         if self.pending.is_empty() {
             return;
         }
+        let mut mvp = mul(&self.projection, &self.modelview);
+        if self.flip_depth {
+            for i in [2, 6, 10, 14] {
+                mvp[i] = -mvp[i]; // row 2 (z) of the column-major matrix
+            }
+        }
         let d = Draw {
-            mvp: mul(&self.projection, &self.modelview),
+            mvp,
             texture: self.texturing.then_some(self.bound),
             alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
             alpha_ref: self.alpha_ref,
@@ -718,7 +728,12 @@ pub fn glDepthMask(_ctx: &mut Context, m: u32) {
 
 #[win32_derive::dllexport]
 pub fn glDepthRange(_ctx: &mut Context, n: f64, f: f64) {
-    change(|g| unsafe { g.r.gl.depth_range_f32(n as f32, f as f32) });
+    // Unreal Tournament's OpenGLDrv sets near > far; WebGL allows only near <= far (see
+    // Gl::flip_depth).
+    change(|g| unsafe {
+        g.flip_depth = n > f;
+        g.r.gl.depth_range_f32(n.min(f) as f32, n.max(f) as f32)
+    });
 }
 
 #[win32_derive::dllexport]
