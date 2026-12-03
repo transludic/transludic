@@ -537,7 +537,11 @@ fn create_renderer() -> Result<Renderer, String> {
     #[cfg(target_family = "wasm")]
     let gl = remote::Gl::new(w, h);
     let r = Renderer::new(gl, w, h)?;
+    // Natively the GLES device (Mesa's driver or llvmpipe); in the browser the page's WebGL.
+    #[cfg(not(target_family = "wasm"))]
     let device = unsafe { glow::HasContext::get_parameter_string(&r.gl, glow::RENDERER) };
+    #[cfg(target_family = "wasm")]
+    let device = "the page's WebGL2";
     log::info!("OpenGL: {w}x{h} renderer ready on {device}");
     Ok(r)
 }
