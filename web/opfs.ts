@@ -22,11 +22,12 @@ const OPEN_HANDLES = 128;
 /** fetch with the response's body, tried again a few times when the request or its body fails
  * without an HTTP answer (a dropped connection, the COOP/COEP service worker stopped mid-response):
  * one lost read of a game file ends the game (Unreal Tournament's loader stops at a short read).
- * An HTTP error status is returned as is. */
+ * So is a server error (5xx); another HTTP error status is returned as is. */
 async function fetchRetried(url: string, init: RequestInit): Promise<{ status: number; data?: ArrayBuffer }> {
   for (let attempt = 1; ; attempt++) {
     try {
       const response = await fetch(url, init);
+      if (response.status >= 500 && attempt < 5) throw new Error(`HTTP ${response.status}`);
       if (!response.ok) return { status: response.status };
       return { status: response.status, data: await response.arrayBuffer() };
     } catch (e) {
@@ -101,6 +102,17 @@ export class ProgramFiles {
   /** Fill `into` (a view of the program's memory) with the file at `path` from `offset`; false
    * if there's no such file or it's shorter. */
   async read(path: string, into: Uint8Array, offset = 0): Promise<boolean> {
+    const ok = await this.readInto(path, into, offset);
+    // The program takes a failed read for a missing file (a game may stop on it): say so.
+    if (!ok) {
+      const entry = this.index.get(path);
+      console.warn(`read ${path}: ${into.length} bytes at ${offset} not available` +
+        ` (${this.written.has(path) ? `written, ${this.written.get(path)} bytes` : entry ? `${entry.size} bytes on the server` : "no such file"})`);
+    }
+    return ok;
+  }
+
+  private async readInto(path: string, into: Uint8Array, offset: number): Promise<boolean> {
     this.stats.reads++;
     const end = offset + into.length;
     if (this.written.has(path)) {
@@ -152,13 +164,21 @@ export class ProgramFiles {
   private async download(path: string, entry: { size: number; hash?: string }, offset?: number, len?: number) {
     const range = offset === undefined ? undefined : `bytes=${offset}-${offset + len! - 1}`;
     const response = await fetchRetried(this.url(path, entry), range ? { headers: { Range: range } } : {});
-    if (!response.data) return undefined;
+    // The program sees a failed read as a missing file: say why here.
+    if (!response.data) {
+      console.warn(`read ${path}${range ? ` (${range})` : ""}: HTTP ${response.status}`);
+      return undefined;
+    }
     this.stats.fetched += response.data.byteLength;
     this.stats.requests++;
     this.stats.byPath[path] = (this.stats.byPath[path] ?? 0) + response.data.byteLength;
     // A server that ignores Range sends the whole file.
     const data = offset !== undefined && response.status === 200 ? response.data.slice(offset, offset + len!) : response.data;
-    return offset === undefined || data.byteLength === len ? new Uint8Array(data) : undefined;
+    if (offset !== undefined && data.byteLength !== len) {
+      console.warn(`read ${path} (${range}): ${data.byteLength} bytes (HTTP ${response.status}), not ${len}`);
+      return undefined;
+    }
+    return new Uint8Array(data);
   }
 
   /** The server's URL of a file. The hash in it: an HTTP cache can't answer with an older
@@ -260,8 +280,10 @@ export class ProgramFiles {
   /** Write `data` to `path` under `dir`; false (and the reason in the console) if it failed.
    * Through a sync access handle where the browser has no createWritable (Safari before 26). */
   private async store(dir: Dir, path: string, data: Uint8Array | ArrayBuffer): Promise<boolean> {
+    let created: [Dir, string] | undefined;
     try {
       const [at, name] = await parent(dir, path, true);
+      if (!(await at.getFileHandle(name).then(() => true, () => false))) created = [at, name];
       const handle = await at.getFileHandle(name, { create: true });
       if (!("createWritable" in handle)) {
         const sync = await (handle as any).createSyncAccessHandle();
@@ -281,6 +303,9 @@ export class ProgramFiles {
       return true;
     } catch (e) {
       console.error(`couldn't store ${path}: ${e}`);
+      // Not left behind empty or partial: the next start would take it for what the program wrote,
+      // e.g. Unreal Tournament's settings, which then read as empty and open its first-run wizard.
+      if (created) await created[0].removeEntry(created[1]).catch(() => {});
       return false;
     }
   }

@@ -231,6 +231,11 @@ impl Buffer {
         filter: &Filter,
         scratch: &mut [Vec<f32>; 2],
     ) {
+        // Nothing to mix: below, `out.len() - 1` would wrap and the scratch frames grow until the
+        // allocation fails (UT on the web: "capacity overflow" at 3.2 GB of wasm memory).
+        if out.is_empty() {
+            return;
+        }
         let frames = self.frame_count();
         let step = self.format.rate as f64 / HOST_RATE as f64;
         let (left_gain, right_gain) = self.gains();
@@ -438,7 +443,12 @@ fn pump_with(ctx: &mut Context, run_timers: bool) {
         if run_timers {
             crate::winmm::run_audio_timers(ctx);
         }
+        // Less than a frame short (the queue's estimate while the host's output is stopped
+        // needn't be whole frames): full enough.
         let frames = ((target - queued) / HOST_FRAME_BYTES) as usize;
+        if frames == 0 {
+            break;
+        }
         lock().mix_chunk(&ctx.memory, frames.min(CHUNK_FRAMES));
     }
 }
@@ -1375,6 +1385,18 @@ mod tests {
             // Away from the start, where the sound starts from silence.
             check(&out, 64..n, &format!("{rate} Hz"));
         }
+    }
+
+    /// An empty chunk mixes nothing, even for a buffer that needs resampling (it used to read
+    /// frames until the allocation failed).
+    #[test]
+    fn empty_chunk() {
+        let mut mem = Memory::leak_new(1 << 20);
+        let mut buf = buffer(&mut mem, 22050, 2, 4400, true);
+        let filter = Filter::new(HOST_RATE, HOST_RATE);
+        let mut scratch: [Vec<f32>; 2] = Default::default();
+        buf.mix(&mem, &mut [], &filter, &mut scratch);
+        assert!(scratch[0].len() < 1 << 16 && buf.playing && buf.cursor == 0.0);
     }
 
     /// A looping buffer plays on across its end with nothing lost or repeated, and its

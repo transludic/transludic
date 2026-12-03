@@ -7,6 +7,7 @@ pub mod bitmap_format;
 mod com;
 pub mod comctl32;
 pub mod comdlg32;
+pub mod crash;
 pub mod ddraw;
 pub mod dinput;
 mod dllexport;
@@ -103,6 +104,7 @@ pub fn load(exe: &EXEData) -> Context {
     let mut mappings = Mappings::default();
     mappings.set_limit(memory_size);
     (exe.init)(&mut regs, &mut memory, &mut mappings);
+    crash::install();
 
     let mut lock = kernel32::lock();
     // The mappings the program declared have to reach the state, or every
@@ -131,6 +133,7 @@ pub fn load(exe: &EXEData) -> Context {
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
+    crash::set_context(ctx);
     ctx.call32_x86(exe.entry_point, vec![]);
     // TODO: per Windows, we need to join any spawned threads here.
 }

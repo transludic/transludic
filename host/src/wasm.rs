@@ -165,6 +165,20 @@ pub struct Host {
 impl Host {
     pub fn new() -> Self {
         std::panic::set_hook(Box::new(console_error_panic_hook::hook));
+        // An allocation that fails (wasm memory can't grow) aborts without a panic: report it
+        // first, without allocating.
+        #[cfg(feature = "wasm_worker")]
+        std::alloc::set_alloc_error_hook(|layout| {
+            use std::fmt::Write;
+            let mut msg = FixedStr::<200>::new();
+            let mb = core::arch::wasm32::memory_size(0) >> 4;
+            let _ = write!(
+                msg,
+                "{{\"kind\":\"oom\",\"msg\":\"memory allocation of {} bytes failed\",\"wasmMB\":{mb}}}",
+                layout.size()
+            );
+            report("fail", msg.as_str());
+        });
 
         Host {
             chan: Mutex::new(WebHostSendChannel::new()),
@@ -249,6 +263,74 @@ impl Host {
     pub fn forget_file(&self, path: &str) {
         self.chan.lock().unwrap().delete_file(path);
     }
+}
+
+/// Text formatted without allocating (for the allocation failure hook).
+struct FixedStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedStr<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for FixedStr<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        if end > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// A report for test runs (winapi crash.rs): `kind` "fail" (a failure, as a JSON object) or
+/// "coverage" (where a coverage build's arrays are). The page prints failures as
+/// `THESEUS_FAIL {json}` lines on its console (web/testrun.ts). Allocates nothing here.
+pub fn report(kind: &str, json: &str) {
+    let args = js_sys::Array::new();
+    args.push(&JsValue::from(kind));
+    args.push(&JsValue::from(json));
+    send_to_host("report", args, 0);
+}
+
+static CRASH_CONTEXT: std::sync::OnceLock<fn() -> (u32, u32)> = std::sync::OnceLock::new();
+static CRASH_LEN: AtomicU32 = AtomicU32::new(0);
+
+/// The guest state for a failure the program couldn't report itself (a trap, the host stack
+/// overflowing): `f` writes it as JSON somewhere static, returning address and length. The
+/// worker asks for it after the program stopped (web/worker.ts).
+pub fn set_crash_context(f: fn() -> (u32, u32)) {
+    let _ = CRASH_CONTEXT.set(f);
+}
+
+/// The guest state as JSON (see set_crash_context): its address in memory, or 0 for none; the
+/// length is crash_context_len's.
+#[wasm_bindgen]
+pub fn crash_context() -> u32 {
+    let Some(f) = CRASH_CONTEXT.get() else {
+        return 0;
+    };
+    let (ptr, len) = f();
+    CRASH_LEN.store(len, Ordering::Relaxed);
+    ptr
+}
+
+#[wasm_bindgen]
+pub fn crash_context_len() -> u32 {
+    CRASH_LEN.load(Ordering::Relaxed)
 }
 
 thread_local! {
@@ -595,8 +677,24 @@ impl WebHostSendChannel {
         send_to_host(msg, args, buf.as_ptr() as *mut i32 as u32);
         let start = now_ms();
         #[cfg(feature = "wasm_worker")]
-        unsafe {
-            std::arch::wasm32::memory_atomic_wait32(buf.as_ptr() as *mut _, 0, -1);
+        {
+            // The answer is a nonzero first word (the page's finishSync). A wait can end before
+            // it's there; taken for the answer, a file read failed ("no such file") and the
+            // page's late answer landed in a stack frame that was gone. So: wait until it is.
+            let first = unsafe { &*(buf.as_ptr() as *const std::sync::atomic::AtomicI32) };
+            let mut early = 0;
+            while first.load(Ordering::Acquire) == 0 {
+                unsafe {
+                    std::arch::wasm32::memory_atomic_wait32(buf.as_ptr() as *mut _, 0, -1);
+                }
+                if first.load(Ordering::Acquire) == 0 {
+                    early += 1;
+                }
+            }
+            if early > 0 {
+                let text = format!("host: {msg}: woke {early} time(s) before the page's answer\n");
+                self.console_write(text.as_bytes());
+            }
         }
         note_wait(now_ms() - start);
 

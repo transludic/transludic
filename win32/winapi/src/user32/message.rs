@@ -505,6 +505,7 @@ pub fn PeekMessageA(
     // tasks, and keep the audio mixer fed, in case the app renders without flipping.
     crate::winmm::run_timers(ctx);
     crate::dsound::pump(ctx);
+    crate::crash::poll(ctx);
 
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
@@ -573,6 +574,7 @@ pub fn GetMessageW(
     _wMsgFilterMax: u32,
 ) -> i32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    crate::crash::poll(ctx);
     if ctx.thread_id != MAIN_THREAD_ID {
         let msg = read_thread_message(ctx.thread_id);
         lpMsg.write(&mut ctx.memory, msg).unwrap();
@@ -629,6 +631,18 @@ pub fn PostThreadMessageA(
 ) -> bool {
     if idThread == MAIN_THREAD_ID {
         post_message(HWND::null(), Msg, wParam, lParam);
+        return true;
+    }
+    // A thread that never started (on the web) never reads its queue: kept, the messages would
+    // pile up for good (Deus Ex's sound library posts to its thread about 50 times a second).
+    // Accepted as if it read and ignored them.
+    if crate::kernel32::unstarted(idThread) {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!(
+                "PostThreadMessage({idThread}, {Msg:#x}): thread never started, dropped (said once)"
+            );
+        }
         return true;
     }
     log::debug!("PostThreadMessage({idThread}, {Msg:#x}, {wParam:#x}, {lParam:#x})");

@@ -49,6 +49,11 @@ async function answer(call: Call) {
   let ok = false;
   try {
     ok = await calls[call.func]!(...call.args);
+    // The program takes a failed read for a missing file (opfs.ts says why).
+    if (!ok && call.func === "read_file") {
+      const [path, , len, offset] = call.args;
+      console.warn(`read_file ${path}: ${len} bytes${offset === undefined ? "" : ` at ${offset}`}: failed`);
+    }
   } catch (e) {
     console.error(`${call.func}(${call.args[0]}): ${e}`);
     log(`${call.func}(${call.args[0]}): ${e}\n`);

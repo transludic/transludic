@@ -8,6 +8,7 @@ import { TouchControls, touchLayoutFor } from "./touchui.js";
 import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
 import { Telemetry } from "./telemetry.js";
+import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
@@ -494,6 +495,14 @@ class Host implements exe.WasmHost {
     return new Promise((ok) => this.captures.push(ok));
   }
 
+  /** Failures, memory and coverage for test runs (testrun.ts). */
+  testRun: TestRun | undefined;
+
+  /** A report from the program or the worker (host's `report`, worker.ts): see testrun.ts. */
+  report(kind: string, json: string): void {
+    this.testRun?.report(kind, json);
+  }
+
   /** An error in the worker (worker.ts): a panic's message, the trap that ended the program. */
   worker_error(text: string): void {
     // The first few: a program that logs errors in a loop would flood the telemetry.
@@ -746,7 +755,8 @@ class Host implements exe.WasmHost {
 
   /** A program with a file tree has a file worker (io.ts) for its file calls. Without one, there
    * are no files to read (2), and what the program writes isn't kept (2: it keeps it itself). */
-  read_file(): number {
+  read_file(path: string, _ptr: number, len: number, offset?: number): number {
+    console.warn(`read_file ${path}: ${len} bytes${offset === undefined ? "" : ` at ${offset}`}: failed (no files)`);
     return 2;
   }
 
@@ -972,6 +982,7 @@ async function main() {
   for (const type of ["gesturestart", "gesturechange", "dblclick"]) {
     document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
   }
+  host.testRun = new TestRun(memory, name, telemetry);
   if (!program) {
     document.body.innerText = `no such program ${name}`;
     return;
@@ -990,6 +1001,20 @@ async function main() {
   if (res) {
     const [w, h] = [innerWidth, innerHeight].map((v) => Math.round(v * devicePixelRatio));
     env.push(["THESEUS_GL_SCALE", res === "native" ? `${w}x${h}` : res]);
+  }
+  // ?args=...: arguments for the program's command line (GetCommandLine: THESEUS_CMDLINE), put
+  // right after the program's path and before its own arguments, where Unreal games take a map
+  // (UE1 starts the first token that isn't an option), e.g. ?exe=utp_prog&args=DM-Deck16][
+  // (Deus Ex ignores a map there: it always starts DX.dx). Only for programs that set a
+  // command line (the others' path is the runtime's default).
+  const args = params.get("args");
+  const cmdIndex = env.findIndex(([k]) => k === "THESEUS_CMDLINE");
+  if (args && cmdIndex >= 0) {
+    const cmdline = env[cmdIndex][1].trim();
+    // The path: quoted, or up to the first space.
+    const path = cmdline.match(/^("[^"]*"|\S*)/)![1];
+    const rest = cmdline.slice(path.length).trim();
+    env[cmdIndex] = ["THESEUS_CMDLINE", [path, args, rest].filter(Boolean).join(" ")];
   }
   // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
   for (const [param, value] of params) {

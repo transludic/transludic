@@ -16,6 +16,7 @@ use crate::Ptr;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const INVALID_FILE_ATTRIBUTES: u32 = 0xffff_ffff;
+const ERROR_INVALID_HANDLE: u32 = 6;
 
 fn wstr(ctx: &Context, p: Ptr<u16>) -> String {
     ctx.memory.read_wstr(p.addr).to_string_lossy()
@@ -134,6 +135,84 @@ pub fn GetFileSize(ctx: &mut Context, hFile: crate::HANDLE, lpFileSizeHigh: Ptr<
             .write::<u32>(lpFileSizeHigh.addr, (len >> 32) as u32);
     }
     len as u32
+}
+
+/// Whether `h` is an open file (not a console handle or anything else).
+fn is_file(h: crate::HANDLE) -> bool {
+    matches!(lock().objects.get(h), Some(Object::File(_)))
+}
+
+/// File times aren't kept: zero, as file searches report them.
+#[win32_derive::dllexport]
+pub fn GetFileTime(
+    ctx: &mut Context,
+    hFile: crate::HANDLE,
+    lpCreationTime: Ptr<u64>,
+    lpLastAccessTime: Ptr<u64>,
+    lpLastWriteTime: Ptr<u64>,
+) -> bool {
+    if !is_file(hFile) {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    for p in [lpCreationTime, lpLastAccessTime, lpLastWriteTime] {
+        if p.addr != 0 {
+            p.write(&mut ctx.memory, 0);
+        }
+    }
+    true
+}
+
+/// File times aren't kept (GetFileTime): accepted and dropped.
+#[win32_derive::dllexport]
+pub fn SetFileTime(
+    _ctx: &mut Context,
+    hFile: crate::HANDLE,
+    _lpCreationTime: u32,
+    _lpLastAccessTime: u32,
+    _lpLastWriteTime: u32,
+) -> bool {
+    if !is_file(hFile) {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    true
+}
+
+/// BY_HANDLE_FILE_INFORMATION for an open file: its size, a normal file's attributes, one
+/// link, and zero times (GetFileTime), volume serial number and file index.
+#[win32_derive::dllexport]
+pub fn GetFileInformationByHandle(
+    ctx: &mut Context,
+    hFile: crate::HANDLE,
+    lpFileInformation: Ptr<u8>,
+) -> bool {
+    if !is_file(hFile) {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    let len = {
+        let mut kernel32 = lock();
+        let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
+            return false;
+        };
+        let pos = file.stream_position().unwrap_or(0);
+        let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(pos));
+        len
+    };
+    if lpFileInformation.addr < 0x1000 {
+        return false;
+    }
+    let info = &mut ctx.memory[lpFileInformation.addr..][..52];
+    info.fill(0);
+    let mut put =
+        |offset: usize, value: u32| info[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    put(0, FILE_ATTRIBUTE_NORMAL); // dwFileAttributes; then three FILETIMEs
+    put(32, (len >> 32) as u32); // nFileSizeHigh (after dwVolumeSerialNumber)
+    put(36, len as u32);
+    put(40, 1); // nNumberOfLinks
+    true
 }
 
 #[repr(C)]

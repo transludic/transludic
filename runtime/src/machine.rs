@@ -141,6 +141,7 @@ impl Context {
     fn indirect(&self, addr: u32, addr_str: impl FnOnce() -> String) -> Cont {
         if addr == 0 {
             self.dump();
+            crate::note_failure("unknown-addr", 0);
             panic!("jmp to null ptr");
         }
         let mut cache = self.cache.borrow_mut();
@@ -154,6 +155,7 @@ impl Context {
         } else {
             self.dump();
             crate::log_missing_addr(addr);
+            crate::note_failure("unknown-addr", addr);
             panic!(
                 "jmp to unknown addr {}; \
                 re-run tc with --entry-points-file (see THESEUS_MISSING_ADDRS)",
@@ -263,6 +265,7 @@ impl Context {
         }
         self.dump();
         crate::log_missing_addr(pc);
+        crate::note_failure("unknown-addr", pc);
         panic!(
             "jmp to unknown addr {pc:x}; \
             re-run tc with --entry-points-file (see THESEUS_MISSING_ADDRS)"
