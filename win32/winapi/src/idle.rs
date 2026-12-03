@@ -10,20 +10,31 @@
 //!
 //! A poll (PeekMessage finding no message, a clock read) waits when the program has done
 //! nothing but poll for a while: since the last frame it showed, message it got or file it read
-//! (`progress`), its polls have come at most `gap` apart (its own time between two polls; a
-//! longer stretch is work) for at least `spin`. The wait is short, so the program sees what it
-//! waits for as soon as it would have spinning: it ends when the next timer callback is due
-//! (PeekMessage runs it on its second look), when input arrives (on the web; natively within
+//! (`progress`), its polls have come close together (its own time between two polls at most
+//! `gap` for PeekMessage, `clock_gap` for a clock read; a longer stretch is work) for at least
+//! `spin`. Other calls in between don't count: Red Alert's loop also asks for the cursor (3
+//! times), the keys and its sound buffers' positions. The wait is short, so the program sees
+//! what it waits for as soon as it would have spinning: it ends when the next timer callback is
+//! due (PeekMessage runs it on its second look), when input arrives (on the web; natively within
 //! the wait), or after at most `wait`, the most a program watching the clock sees it late.
 //!
 //! A program that renders flat out (Deus Ex, Unreal Tournament) shows a frame between any two
 //! polls a frame apart, and polls only a few times in a row, far under `spin`: it never waits.
 //!
-//! THESEUS_IDLE=0 turns waiting off; THESEUS_IDLE=<spin>,<gap>,<wait> (microseconds) tunes it.
+//! What it can't tell from a spin: work in pieces shorter than the gap, with a poll after each
+//! and nothing shown or read. Such a loop gets one piece done per wait (e.g. one that counts how
+//! many times it can read the clock in a while, to calibrate delay loops). Red Alert's loop takes
+//! 2-15 µs natively and in the browser, well under `gap`; the clock's gap is tighter, since a
+//! loop that only reads the clock takes well under a microsecond.
+//!
+//! THESEUS_IDLE=0 turns waiting off; THESEUS_IDLE=<spin>,<gap>,<wait>,<clock_gap> (µs) tunes it.
 //! THESEUS_IDLE_STATS=1 logs, every second, what the program polled and how long it waited.
 
 use std::cell::{Cell, RefCell};
 use std::sync::LazyLock;
+
+/// How long a program polls with nothing else going on before its polls wait (µs).
+const SPIN_US: u64 = 500;
 
 struct Config {
     on: bool,
@@ -35,7 +46,9 @@ struct Config {
 #[derive(Clone, Copy)]
 struct Limits {
     spin_us: u64,
+    /// For PeekMessage, and for clock reads.
     gap_us: u64,
+    clock_gap_us: u64,
 }
 
 /// The host clock's step (µs), measured: a browser may reduce performance.now()'s precision,
@@ -66,19 +79,23 @@ static CONFIG: LazyLock<Config> = LazyLock::new(|| {
         on: spec != "0",
         stats: host::env_var("THESEUS_IDLE_STATS").is_some_and(|s| s != "0"),
         limits: Limits {
-            spin_us: next(2000),
-            gap_us: next(500),
+            spin_us: next(SPIN_US),
+            gap_us: next(100),
+            clock_gap_us: 0,
         },
         wait_us: next(1000),
     };
+    config.limits.clock_gap_us = next(20);
     let step = clock_step_us();
     config.limits.gap_us = config.limits.gap_us.max(2 * step);
+    config.limits.clock_gap_us = config.limits.clock_gap_us.max(2 * step);
     if config.stats {
         log::info!(
-            "idle: waiting {}, spin {} us, gap {} us (clock step {} us), wait {} us",
+            "idle: waiting {}, spin {} us, gap {} us, clock gap {} us (clock step {} us), wait {} us",
             if config.on { "on" } else { "off" },
             config.limits.spin_us,
             config.limits.gap_us,
+            config.limits.clock_gap_us,
             step,
             config.wait_us
         );
@@ -124,18 +141,19 @@ impl Streak {
         progress: false,
     };
 
-    /// A poll at `now`. Returns whether the program has been spinning (it should wait), and
-    /// the length of the run this poll ended, if it ended one.
-    fn poll(&mut self, now: u64, limits: Limits) -> (bool, Option<u64>) {
-        let gap = now.saturating_sub(self.last);
-        let ended = self.progress || gap > limits.gap_us;
+    /// A poll at `now`, which counts as part of the run if it came at most `gap` after the last.
+    /// Returns whether the program has been spinning (it should wait), and the length of the
+    /// run this poll ended, if it ended one.
+    fn poll(&mut self, now: u64, spin: u64, gap: u64) -> (bool, Option<u64>) {
+        let since = now.saturating_sub(self.last);
+        let ended = self.progress || since > gap;
         let run = ended.then(|| self.last.saturating_sub(self.start));
         if ended {
             self.start = now;
             self.progress = false;
         }
         self.last = now;
-        (now.saturating_sub(self.start) >= limits.spin_us, run)
+        (now.saturating_sub(self.start) >= spin, run)
     }
 }
 
@@ -221,7 +239,12 @@ fn poll(what: Poll, now: u64) -> bool {
     }
     let mut streak = STREAK.get();
     let gap = now.saturating_sub(streak.last);
-    let (spinning, ended) = streak.poll(now, config.limits);
+    let l = config.limits;
+    let gap_limit = match what {
+        Poll::Peek => l.gap_us,
+        Poll::Clock => l.clock_gap_us,
+    };
+    let (spinning, ended) = streak.poll(now, l.spin_us, gap_limit);
     if config.stats {
         record(what, now, gap, ended.unwrap_or(0));
     }
@@ -298,18 +321,19 @@ fn record(what: Poll, now: u64, gap: u64, ended_us: u64) {
 mod tests {
     use super::*;
 
-    const LIMITS: Limits = Limits {
-        spin_us: 2000,
-        gap_us: 500,
-    };
+    const SPIN: u64 = 500;
+    const GAP: u64 = 100;
+    const CLOCK_GAP: u64 = 20;
 
-    /// Polls every `every` µs from `from` until `until`, with progress before the polls at
-    /// which `progress_at` is true; the time of the first poll that would wait.
+    /// Polls every `every` µs from `from` until `until` (each allowed `gap` after the last), with
+    /// progress before the polls at which `progress_at` is true; the time of the first poll that
+    /// would wait.
     fn first_wait(
         s: &mut Streak,
         from: u64,
         until: u64,
         every: u64,
+        gap: u64,
         progress_at: impl Fn(u64) -> bool,
     ) -> Option<u64> {
         let mut t = from;
@@ -317,7 +341,7 @@ mod tests {
             if progress_at(t) {
                 s.progress = true;
             }
-            if s.poll(t, LIMITS).0 {
+            if s.poll(t, SPIN, gap).0 {
                 return Some(t);
             }
             t += every;
@@ -327,11 +351,17 @@ mod tests {
 
     #[test]
     fn spin_waits_after_spin_us() {
-        // Red Alert between game frames: a poll every 20 µs and nothing else.
+        // Red Alert between game frames: a PeekMessage every 10 µs and nothing else.
         let mut s = Streak::NEW;
         assert_eq!(
-            first_wait(&mut s, 1_000_000, 1_100_000, 20, |_| false),
-            Some(1_002_000)
+            first_wait(&mut s, 1_000_000, 1_100_000, 10, GAP, |_| false),
+            Some(1_000_000 + SPIN)
+        );
+        // A loop on GetTickCount alone.
+        let mut s = Streak::NEW;
+        assert_eq!(
+            first_wait(&mut s, 1_000_000, 1_100_000, 1, CLOCK_GAP, |_| false),
+            Some(1_000_000 + SPIN)
         );
     }
 
@@ -344,7 +374,7 @@ mod tests {
         for _ in 0..10_000 {
             s.progress = true;
             for i in 0..4 {
-                assert!(!s.poll(t + i * 5, LIMITS).0);
+                assert!(!s.poll(t + i * 5, SPIN, GAP).0);
             }
             t += 2000;
         }
@@ -352,24 +382,30 @@ mod tests {
 
     #[test]
     fn work_between_polls_never_waits() {
-        // A loop that polls between 600 µs pieces of work, showing nothing.
+        // Loops that do 150 µs pieces of work between PeekMessages, or 30 µs pieces between clock
+        // reads, showing nothing.
         let mut s = Streak::NEW;
         assert_eq!(
-            first_wait(&mut s, 1_000_000, 2_000_000, 600, |_| false),
+            first_wait(&mut s, 1_000_000, 2_000_000, 150, GAP, |_| false),
+            None
+        );
+        let mut s = Streak::NEW;
+        assert_eq!(
+            first_wait(&mut s, 1_000_000, 2_000_000, 30, CLOCK_GAP, |_| false),
             None
         );
     }
 
     #[test]
     fn progress_restarts_the_run() {
-        // A frame every 10 ms between spins: each spin waits after 2 ms of its own.
+        // A frame every 10 ms between spins: each spin waits after `spin` of its own.
         let mut s = Streak::NEW;
         for frame in 0..100u64 {
             let start = 1_000_000 + frame * 10_000;
             s.progress = true;
             assert_eq!(
-                first_wait(&mut s, start, start + 10_000, 20, |_| false),
-                Some(start + 2000)
+                first_wait(&mut s, start, start + 10_000, 10, GAP, |_| false),
+                Some(start + SPIN)
             );
         }
     }
@@ -378,19 +414,15 @@ mod tests {
     fn coarse_clock_still_spins() {
         // A clock that only moves in 1 ms steps: a spin's polls read 0 or 1000 µs apart, and
         // the gap allows two steps.
-        let limits = Limits {
-            gap_us: 2000,
-            ..LIMITS
-        };
         let mut s = Streak::NEW;
         let mut waited_at = None;
         for i in 0..5000u64 {
             let t = 1_000_000 + (i * 20) / 1000 * 1000;
-            if s.poll(t, limits).0 {
+            if s.poll(t, SPIN, 2000).0 {
                 waited_at = Some(t);
                 break;
             }
         }
-        assert_eq!(waited_at, Some(1_002_000));
+        assert_eq!(waited_at, Some(1_001_000));
     }
 }
