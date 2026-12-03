@@ -174,10 +174,19 @@ impl FPU {
         }
     }
 
+    /// Whether the control word rounds to nearest, as it does unless a program changes it.
+    #[inline(always)]
+    fn rounds_to_nearest(&self) -> bool {
+        self.control & 0xc00 == 0
+    }
+
     /// fist/fistp to a 32-bit integer: the rounded value, or the "integer indefinite"
     /// 0x80000000 when it's out of range or NaN (where a Rust `as` would saturate).
     #[inline]
     pub fn to_i32(&self, val: f64) -> i32 {
+        if self.rounds_to_nearest() {
+            return nearest_i32(val);
+        }
         let r = self.round(val);
         if r >= -2147483648.0 && r < 2147483648.0 {
             r as i32
@@ -188,6 +197,14 @@ impl FPU {
 
     #[inline]
     pub fn to_i16(&self, val: f64) -> i16 {
+        if self.rounds_to_nearest() {
+            let i = nearest_i32(val);
+            return if i as i16 as i32 == i {
+                i as i16
+            } else {
+                i16::MIN
+            };
+        }
         let r = self.round(val);
         if r >= -32768.0 && r < 32768.0 {
             r as i16
@@ -198,7 +215,53 @@ impl FPU {
 
     #[inline]
     pub fn to_i64(&self, val: f64) -> i64 {
+        if self.rounds_to_nearest() {
+            return nearest_i64(val);
+        }
         let r = self.round(val);
+        if r >= -9.223372036854776e18 && r < 9.223372036854776e18 {
+            r as i64
+        } else {
+            i64::MIN
+        }
+    }
+}
+
+// fist's default case, rounding to nearest (ties to even), without the jump on the rounding
+// mode. On x86-64 that is exactly cvtsd2si: SSE rounds to nearest (Rust never changes MXCSR),
+// and an out-of-range or NaN input gives the same "integer indefinite" (the type's minimum).
+// Elsewhere (wasm: f64.nearest), round and check the range.
+
+#[inline(always)]
+fn nearest_i32(val: f64) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cvtsd_si32, _mm_set_sd};
+        // SAFETY: SSE2 is part of x86-64.
+        unsafe { _mm_cvtsd_si32(_mm_set_sd(val)) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let r = val.round_ties_even();
+        if r >= -2147483648.0 && r < 2147483648.0 {
+            r as i32
+        } else {
+            i32::MIN
+        }
+    }
+}
+
+#[inline(always)]
+fn nearest_i64(val: f64) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cvtsd_si64, _mm_set_sd};
+        // SAFETY: SSE2 is part of x86-64.
+        unsafe { _mm_cvtsd_si64(_mm_set_sd(val)) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let r = val.round_ties_even();
         if r >= -9.223372036854776e18 && r < 9.223372036854776e18 {
             r as i64
         } else {
@@ -270,6 +333,84 @@ mod tests {
         assert_eq!(c(f64::INFINITY), (Status::C2 | Status::C0).bits());
         assert_eq!(c(f64::NAN), Status::C0.bits());
         assert_eq!(c(f64::MIN_POSITIVE / 2.0), (Status::C3 | Status::C2).bits());
+    }
+
+    #[test]
+    fn fist_rounds_to_nearest() {
+        // The fast path against the general one (rounding mode 0 through FPU::round).
+        let fpu = FPU::default();
+        let general = |v: f64| {
+            let r = v.round_ties_even();
+            let i32_ = if r >= -2147483648.0 && r < 2147483648.0 {
+                r as i32
+            } else {
+                i32::MIN
+            };
+            let i16_ = if r >= -32768.0 && r < 32768.0 {
+                r as i16
+            } else {
+                i16::MIN
+            };
+            let i64_ = if r >= -9.223372036854776e18 && r < 9.223372036854776e18 {
+                r as i64
+            } else {
+                i64::MIN
+            };
+            (i32_, i16_, i64_)
+        };
+        for v in [
+            0.0,
+            -0.0,
+            0.5,
+            1.5,
+            2.5,
+            -0.5,
+            -1.5,
+            -2.5,
+            0.49999999999999994,
+            1e-300,
+            123.456,
+            -123.456,
+            32766.5,
+            32767.4,
+            32767.5,
+            -32768.5,
+            -32768.6,
+            -32769.0,
+            2147483647.4,
+            2147483647.5,
+            2147483648.0,
+            -2147483648.5,
+            -2147483648.6,
+            -2147483649.0,
+            4294967296.5,
+            9.223372036854775e18,
+            9.223372036854776e18,
+            -9.223372036854776e18,
+            1e300,
+            -1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            let got = (fpu.to_i32(v), fpu.to_i16(v), fpu.to_i64(v));
+            assert_eq!(got, general(v), "{v}");
+        }
+        // Random bit patterns, and random values at the scale of each integer type.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..1_000_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let v = match i % 4 {
+                0 => f64::from_bits(x),
+                1 => (x as i64 as f64) / 4.0,
+                2 => (x as i32 as f64) / 4.0,
+                _ => (x as i16 as f64 * 4.0 + (x >> 48) as f64) / 4.0,
+            };
+            let got = (fpu.to_i32(v), fpu.to_i16(v), fpu.to_i64(v));
+            assert_eq!(got, general(v), "{v} ({:#x})", v.to_bits());
+        }
     }
 
     #[test]
