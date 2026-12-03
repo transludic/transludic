@@ -1297,12 +1297,9 @@ impl<'a> CodeGen<'a> {
                         // Expected targets: what the loader put in an import table slot, and
                         // the profile's.
                         let mut expected: Vec<u32> = self.iat_slot(last).into_iter().collect();
-                        for &a in self
-                            .call_guards
-                            .get(&last.iced.ip32())
-                            .into_iter()
-                            .flatten()
-                        {
+                        let profiled = self.call_guards.get(&last.iced.ip32());
+                        let table = guards::is_table_call(&last.iced);
+                        for a in profiled.into_iter().flat_map(|t| guards::pick(t, table)) {
                             if !expected.contains(&a) {
                                 expected.push(a);
                             }
