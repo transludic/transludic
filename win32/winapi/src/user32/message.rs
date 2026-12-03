@@ -633,6 +633,12 @@ pub fn PostThreadMessageA(
         post_message(HWND::null(), Msg, wParam, lParam);
         return true;
     }
+    // A thread that never started (on the web) never reads its queue: kept, the messages would
+    // pile up for good (Deus Ex's sound library posts to its thread about 50 times a second).
+    // Accepted as if it read and ignored them.
+    if crate::kernel32::unstarted(idThread) {
+        return true;
+    }
     log::debug!("PostThreadMessage({idThread}, {Msg:#x}, {wParam:#x}, {lParam:#x})");
     let msg = MSG {
         hwnd: HWND::null(),
