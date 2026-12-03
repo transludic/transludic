@@ -6,6 +6,15 @@ import type * as exe from "./exe/basicdd/basicdd.js";
   self.postMessage(obj);
 };
 
+// Errors here (a Rust panic's message, then the trap that ends the program) also go to the page,
+// whose telemetry reports them: the worker's console is its own, and a failed run is a rejected
+// promise, which the page's worker.onerror doesn't see.
+const consoleError = console.error;
+console.error = (...args: unknown[]) => {
+  consoleError(...args);
+  self.postMessage({ func: "worker_error", args: [args.map(String).join(" ")], retAddr: 0 });
+};
+
 async function run(start: StartMessage) {
   const { name, memory } = start;
   const begin = performance.now();

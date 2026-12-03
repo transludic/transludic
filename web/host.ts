@@ -480,6 +480,13 @@ class Host implements exe.WasmHost {
     return new Promise((ok) => this.captures.push(ok));
   }
 
+  /** An error in the worker (worker.ts): a panic's message, the trap that ended the program. */
+  worker_error(text: string): void {
+    // The first few: a program that logs errors in a loop would flood the telemetry.
+    if (this.workerErrors++ < 20) this.telemetry?.error(`worker: ${text.slice(0, 4000)}`);
+  }
+  private workerErrors = 0;
+
   /** A start-up milestone, from the page or the worker (worker.ts). */
   mark(name: string, ms?: number): void {
     this.telemetry?.mark(name, ms);

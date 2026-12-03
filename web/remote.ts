@@ -32,7 +32,7 @@ type Command = { id: number } & (
   | { op: "move"; x: number; y: number }
   | { op: "click"; x: number; y: number; button?: 0 | 2 }
   | { op: "drag"; from: [number, number]; to: [number, number]; ms?: number }
-  | { op: "key"; code: string; ms?: number }
+  | { op: "key"; code: string; ms?: number; mods?: string[] }
   | { op: "wheel"; notches: number }
   | { op: "touch"; steps: Touch[] }
   | { op: "shot" }
@@ -115,11 +115,17 @@ export class Remote {
         q.mouse(0, false);
         return;
       }
-      case "key":
+      case "key": {
+        // Modifiers (ControlLeft, ShiftLeft...) held around the key: a chord like Ctrl+1.
+        const mods = c.mods ?? [];
+        for (const m of mods) q.key(m, true);
+        if (mods.length) await sleep(PRESS_MS);
         q.key(c.code, true);
         await sleep(c.ms ?? PRESS_MS);
         q.key(c.code, false);
+        for (const m of [...mods].reverse()) q.key(m, false);
         return;
+      }
       case "wheel":
         q.wheel(c.notches);
         return;
