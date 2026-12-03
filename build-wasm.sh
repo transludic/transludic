@@ -39,8 +39,8 @@ fi
 # web/host.ts PROGRAMS creates each program's memory at least as large as the module says.
 guest_feature() {
     case $1 in
-        rap_prog) echo "-F runtime/guest-256m" ;;
-        utp_prog) echo "-F runtime/guest-384m" ;;
+        rap_prog) echo "-F runtime/guest-384m" ;;
+        utp_prog) echo "-F runtime/guest-512m" ;;
         dxp_prog) echo "-F runtime/guest-512m" ;;
     esac
 }

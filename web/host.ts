@@ -881,7 +881,7 @@ const PROGRAMS = new Map<string, Program>([
   // ra-index.json.
   ["rap_prog", {
     files: { index: "/ra-index.json", base: "/ra" },
-    memory: [288, 768],
+    memory: [416, 768],
     // Dragging draws the selection box; moving the cursor alone does nothing in Red Alert.
     dragPresses: true,
     // Two fingers scroll the map (the cursor on the screen's edge) instead of sending Escape.
@@ -897,7 +897,7 @@ const PROGRAMS = new Map<string, Program>([
     // The game creates Running.ini at start and deletes it when it exits. Closing the tab
     // leaves it, and the next start would open the safe-mode wizard (a modal dialog).
     files: { index: "/ut99-index.json", base: "/ut99", discard: ["System/Running.ini"] },
-    memory: [416, 1536],
+    memory: [576, 1536],
     env: [
       ["THESEUS_CMDLINE", "C:\\System\\UnrealTournament.exe"],
       ["THESEUS_ECHO_FILE", "UnrealTournament.log"],
