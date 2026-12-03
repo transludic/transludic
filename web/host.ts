@@ -8,6 +8,7 @@ import { TouchControls, touchLayoutFor } from "./touchui.js";
 import { ProgramFiles } from "./opfs.js";
 import { WebGL } from "./webgl.js";
 import { Telemetry } from "./telemetry.js";
+import { Remote, type Shot } from "./remote.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -53,6 +54,7 @@ class MessageQueue implements PadSink {
   };
 
   listen(dom: HTMLCanvasElement) {
+    this.canvas = dom;
     // Pointer events cover mouse, trackpad, pen and touch (iPad). A mouse or trackpad click
     // takes pointer lock where there is one, so the game gets unbounded motion for
     // mouse-look. Without it (iPad Safari; ?nolock: RELATIVE), the pointer's positions go as
@@ -82,6 +84,22 @@ class MessageQueue implements PadSink {
       // A second finger on the game: Escape (the game's menu; skips cutscenes), for touch-only
       // devices, unless on-screen controls (touchui.ts) offer it; fingers on those don't count.
       if (RELATIVE ? this.finger !== undefined : !e.isPrimary) {
+        if (RELATIVE && this.twoFingerScroll) {
+          if (this.scroll || this.finger === undefined) return; // a third finger
+          // Not a tap or a drag by the first finger: let go of what it pressed, and scroll.
+          if (this.tap) {
+            clearTimeout(this.tap.press);
+            if (this.tap.held) this.touch(() => this.touchButton(false), 0);
+            [this.tap.moved, this.tap.held] = [true, false];
+          }
+          const at = new Map<number, [number, number]>([
+            [this.finger, this.fingerAt],
+            [e.pointerId, [e.clientX, e.clientY]],
+          ]);
+          const rest = this.tap?.from ?? [dom.width / 2, dom.height / 2];
+          this.scroll = { at, from: centroid(at), rest, ended: false };
+          return;
+        }
         if (!this.secondFingerEscape) return;
         // Not a tap or a drag by the first finger, then.
         if (this.tap) {
@@ -98,6 +116,7 @@ class MessageQueue implements PadSink {
         // it still for a moment presses the button, so the drag that follows drags (a slider,
         // an inventory item). A finger that moves right away moves the cursor or turns the view.
         this.finger = e.pointerId;
+        this.fingerAt = [e.clientX, e.clientY];
         const pos = canvasPos(dom, e.clientX, e.clientY);
         this.touch(() => this.pointerTo(...pos, true), 0);
         const press = setTimeout(() => {
@@ -115,14 +134,31 @@ class MessageQueue implements PadSink {
       debug(e);
       const touch = e.pointerType !== "mouse";
       if (RELATIVE && e.type === "pointermove") {
+        if (touch && this.scroll) {
+          if (this.scroll.at.has(e.pointerId)) {
+            this.scroll.at.set(e.pointerId, [e.clientX, e.clientY]);
+            this.scrollEdge();
+          }
+          return;
+        }
         // Only the first finger, while down, drags the cursor (and the view).
         if (touch && e.pointerId !== this.finger) return;
+        if (touch) this.fingerAt = [e.clientX, e.clientY];
         const [x, y] = canvasPos(dom, e.clientX, e.clientY);
         if (touch) {
           const tap = this.tap;
           if (!tap) return;
           // Jitter within a few pixels of where the finger landed is still a tap.
           if (!tap.moved && Math.hypot(x - tap.from[0], y - tap.from[1]) < TOUCH_SLOP) return;
+          if (!tap.moved && this.dragPresses && !tap.held) {
+            // Press where the finger landed (the cursor is there), and move a step later, so the
+            // game sees the press before the drag.
+            clearTimeout(tap.press);
+            tap.moved = tap.held = true;
+            this.touch(() => this.touchButton(true), 0);
+            this.touch(() => this.pointerTo(x, y, false));
+            return;
+          }
           tap.moved = true;
           this.touch(() => this.pointerTo(x, y, false), 0);
         } else {
@@ -136,6 +172,14 @@ class MessageQueue implements PadSink {
         return;
       }
       if (RELATIVE && touch && e.type === "pointerup") {
+        if (this.scroll) {
+          // The first finger up ends the scroll; the other's moves wait for it to lift too.
+          if (!this.scroll.at.delete(e.pointerId)) return;
+          this.scroll.ended = true;
+          this.setScrollEdge(undefined);
+          if (this.scroll.at.size === 0) [this.scroll, this.finger, this.tap] = [undefined, undefined, undefined];
+          return;
+        }
         if (e.pointerId !== this.finger) return;
         this.finger = undefined;
         const tap = this.tap;
@@ -176,6 +220,10 @@ class MessageQueue implements PadSink {
   private pointerTo(x: number, y: number, home: boolean) {
     this.enqueue(new CustomEvent("pointerto", { detail: [x, y, home ? 1 : 0] }));
   }
+  /** The remote control's cursor (remote.ts), at canvas pixel (x, y). */
+  cursorTo(x: number, y: number, home = true) {
+    this.pointerTo(x, y, home);
+  }
 
   // PadSink: a gamepad's input (gamepad.ts), as keys and mouse buttons the program knows.
   key(code: string, down: boolean) {
@@ -200,6 +248,49 @@ class MessageQueue implements PadSink {
   private tap: { from: [number, number]; moved: boolean; held: boolean; press: number } | undefined;
   /** Whether a second finger on the game's canvas sends Escape. */
   secondFingerEscape = true;
+  /** A finger that moves holds the left button from where it landed (Program.dragPresses), so a
+   * drag drags at once (a strategy game's selection box) instead of only moving the cursor. */
+  dragPresses = false;
+  /** Two fingers scroll (Program.twoFingerScroll), the map following them as on a touch map
+   * (fingers moving left show what lies to the right): the game's cursor waits on the screen's
+   * edge on that side, where games of the time scroll (Red Alert: only on the edge pixel, and not
+   * with the arrow keys), while the fingers stay moved from where they landed. */
+  twoFingerScroll = false;
+  /** While two fingers scroll: where each is (page px), the centre they started from, where the
+   * cursor was (canvas px) and goes back to, the edge it waits on, and whether a finger has lifted
+   * (scrolling stopped). */
+  private scroll:
+    | {
+        at: Map<number, [number, number]>;
+        from: [number, number];
+        rest: [number, number];
+        edge?: [number, number];
+        ended: boolean;
+      }
+    | undefined;
+  /** Where the first finger is (page px), for a scroll a second finger starts. */
+  private fingerAt: [number, number] = [0, 0];
+  private canvas: HTMLCanvasElement | undefined;
+
+  private scrollEdge() {
+    const s = this.scroll!;
+    if (s.ended || !this.canvas) return;
+    const [x, y] = centroid(s.at);
+    const [dx, dy] = [x - s.from[0], y - s.from[1]];
+    const [right, bottom] = [this.canvas.width - 1, this.canvas.height - 1];
+    const ex = dx < -SCROLL_SLOP ? right : dx > SCROLL_SLOP ? 0 : undefined;
+    const ey = dy < -SCROLL_SLOP ? bottom : dy > SCROLL_SLOP ? 0 : undefined;
+    this.setScrollEdge(ex === undefined && ey === undefined ? undefined : [ex ?? s.rest[0], ey ?? s.rest[1]]);
+  }
+
+  /** Put the cursor on `edge`, or back where it was. */
+  private setScrollEdge(edge: [number, number] | undefined) {
+    const s = this.scroll!;
+    if (edge?.[0] === s.edge?.[0] && edge?.[1] === s.edge?.[1]) return;
+    s.edge = edge;
+    const [x, y] = edge ?? s.rest;
+    this.touch(() => this.pointerTo(x, y, true), 0);
+  }
   /** The finger on the game's canvas (RELATIVE), by pointerId. */
   private finger: number | undefined;
   /** The left button, pressed or released by touch, where the game's cursor is. */
@@ -274,6 +365,12 @@ const RELATIVE = NO_LOCK && !new URLSearchParams(window.location.search).has("ab
 /** Time between a tap's button down and up (?touchstep=ms): long enough for the game to see
  * each in its own frame. */
 const TOUCH_STEP_MS = Number(new URLSearchParams(window.location.search).get("touchstep") ?? 40);
+/** Page px two fingers move before they scroll. */
+const SCROLL_SLOP = 24;
+const centroid = (at: Map<number, [number, number]>): [number, number] => {
+  const ps = [...at.values()];
+  return [ps.reduce((a, p) => a + p[0], 0) / ps.length, ps.reduce((a, p) => a + p[1], 0) / ps.length];
+};
 /** How long a finger held still presses the button for a drag (?touchhold=ms). */
 const TOUCH_HOLD_MS = Number(new URLSearchParams(window.location.search).get("touchhold") ?? 350);
 /** How far (canvas pixels) a finger may wander and still tap. */
@@ -358,6 +455,16 @@ class Host implements exe.WasmHost {
   /** ?telemetry: measurements posted to the server (telemetry.ts). */
   telemetry: Telemetry | undefined;
 
+  /** Screenshots asked for (?remote, remote.ts), answered with the next frame drawn: a WebGL
+   * canvas can only be read in the task that drew it (gl_run). */
+  private captures: ((shot: Shot) => void)[] = [];
+  capture(): Promise<Shot> {
+    const canvas = this.window_;
+    if (!canvas) return Promise.reject(new Error("no window yet"));
+    if (canvas !== this.glCanvas) return Promise.resolve(shotOf(canvas));
+    return new Promise((ok) => this.captures.push(ok));
+  }
+
   /** A start-up milestone, from the page or the worker (worker.ts). */
   mark(name: string, ms?: number): void {
     this.telemetry?.mark(name, ms);
@@ -406,12 +513,13 @@ class Host implements exe.WasmHost {
   /** Frames drawn to the window (globalThis.renderStats, for test harnesses). */
   renderStats = (globalThis as any).renderStats = { frames: 0 };
 
-  render(_window_id: number, surface_id: number) {
+  /** `workerMs`: the program's own work on this frame (host/src/wasm.rs frame_busy_ms). */
+  render(_window_id: number, surface_id: number, workerMs?: number) {
     const surface = this.surfaces.get(surface_id)!;
     const start = performance.now();
     this.window_!.getContext("2d")!.drawImage(surface, 0, 0);
     this.renderStats.frames++;
-    this.telemetry?.frame(performance.now() - start);
+    this.telemetry?.frame(performance.now() - start, workerMs);
   }
 
   set_pixels(id: number, ptr: number, len: number): number {
@@ -567,7 +675,7 @@ class Host implements exe.WasmHost {
    * frame meanwhile and waits for this buffer only to start the one after. `frame`: the commands
    * end a frame; with ?fps=N, frames' buffers go back at most N times a second, which paces the
    * program (and the page shows each frame as soon as it comes). */
-  gl_run(ptr: number, len: number, busy: number, frame: number): void {
+  gl_run(ptr: number, len: number, busy: number, frame: number, workerMs?: number): void {
     const flag = new Int32Array(this.wasmMemory.buffer, busy, 1);
     const start = performance.now();
     try {
@@ -592,6 +700,10 @@ class Host implements exe.WasmHost {
         });
       }
       this.webgl?.run(ptr, len);
+      if (frame && this.captures.length && this.glCanvas) {
+        const shot = shotOf(this.glCanvas);
+        for (const ok of this.captures.splice(0)) ok(shot);
+      }
     } catch (e) {
       console.error(e);
       this.console_write(`${e}\n`);
@@ -609,7 +721,7 @@ class Host implements exe.WasmHost {
       } else {
         done();
       }
-      if (frame) this.telemetry?.frame(now - start);
+      if (frame) this.telemetry?.frame(now - start, workerMs);
       if (GL_STATS) {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {
@@ -621,11 +733,23 @@ class Host implements exe.WasmHost {
   }
 }
 
+/** A canvas as a JPEG, for the remote control. */
+function shotOf(canvas: HTMLCanvasElement): Shot {
+  return { url: canvas.toDataURL("image/jpeg", 0.85), width: canvas.width, height: canvas.height };
+}
+
 /// Programs to run, chosen with `?exe=`, with their start parameters.
 /// `files`: the program's file tree, from URL `base`, listed in JSON at URL `index`
 /// ([path, size, hash] for each file, see opfs.ts); `discard`: files the program wrote that are
 /// deleted before it starts.
-type Program = { env?: [string, string][]; files?: { index: string; base: string; discard?: string[] } };
+/// `dragPresses`: on touch, a drag holds the left button from the start; `twoFingerScroll`: two
+/// fingers scroll by holding the cursor on the screen's edge (see MessageQueue).
+type Program = {
+  env?: [string, string][];
+  files?: { index: string; base: string; discard?: string[] };
+  dragPresses?: boolean;
+  twoFingerScroll?: boolean;
+};
 const PROGRAMS = new Map<string, Program>([
   // Deus Ex (deusex-web): the game files are served from public/dx, listed in dx-index.json,
   // and read when the game opens them (see Host.read_file).
@@ -643,6 +767,10 @@ const PROGRAMS = new Map<string, Program>([
   // ra-index.json.
   ["rap_prog", {
     files: { index: "/ra-index.json", base: "/ra" },
+    // Dragging draws the selection box; moving the cursor alone does nothing in Red Alert.
+    dragPresses: true,
+    // Two fingers scroll the map (the cursor on the screen's edge) instead of sending Escape.
+    twoFingerScroll: true,
     env: [
       ["THESEUS_CMDLINE", "C:\\WESTWOOD\\REDALERT\\RA95.EXE"],
       ["THESEUS_CDROM", "D,CD1,CD1"],
@@ -674,24 +802,39 @@ async function main() {
     return;
   }
 
+  const params = new URLSearchParams(window.location.search);
+  // Before anything can fail, so the failure is reported.
+  const telemetry = params.has("telemetry") ? new Telemetry("./__telemetry") : undefined;
+
   const wasmPageSize = 64 << 10;
-  const memory = new WebAssembly.Memory({
-    // memory args are in units of wasm page size
-    // Above the largest module's static data: the 1 GB guest memory (runtime/src/memory.rs)
-    // plus Deus Ex's 11 MB.
-    initial: (1088 << 20) / wasmPageSize,
-    maximum: 65536, // 4 GB, all of wasm32 (Deus Ex alone has 1 GB of guest memory)
-    shared: true,
-  });
+  const memorySize = { initial: (1088 << 20) / wasmPageSize, maximum: 65536 };
+  let memory: WebAssembly.Memory;
+  try {
+    memory = new WebAssembly.Memory({
+      // memory args are in units of wasm page size
+      // Above the largest module's static data: the 1 GB guest memory (runtime/src/memory.rs)
+      // plus Deus Ex's 11 MB.
+      ...memorySize, // maximum 4 GB, all of wasm32 (Deus Ex alone has 1 GB of guest memory)
+      shared: true,
+    });
+  } catch (e) {
+    // Seen on an iPad with two games open, reloading one: each holds over a gigabyte, and the
+    // page being replaced still held its own.
+    telemetry?.error(`memory: ${e}`, memorySize);
+    document.body.innerText = `Not enough memory for the game (${e}). Close other tabs running games, then reload.`;
+    return;
+  }
+  telemetry?.memory(memory);
 
   const host = new Host(memory);
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   worker.onmessage = (e) => host.onMessage(e);
 
-  const params = new URLSearchParams(window.location.search);
   // ?log: the program's log over a full-screen game (index.html).
   if (params.has("log")) document.body.classList.add("log");
-  if (params.has("telemetry")) host.telemetry = new Telemetry("./__telemetry");
+  host.telemetry = telemetry;
+  // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
+  if (params.has("remote")) new Remote(host, "./__remote");
   // Safari ignores user-scalable=no: a pinch or double tap can still zoom the page and leave
   // part of the game off screen. Its own gesture events can be cancelled.
   for (const type of ["gesturestart", "gesturechange", "dblclick"]) {
@@ -704,6 +847,8 @@ async function main() {
     return;
   }
   new Gamepads(layoutFor(name), host.messageQueue);
+  host.messageQueue.dragPresses = program.dragPresses ?? false;
+  host.messageQueue.twoFingerScroll = program.twoFingerScroll ?? false;
   const touchLayout = touchLayoutFor(name);
   if (touchLayout) new TouchControls(touchLayout, host.messageQueue);
 
