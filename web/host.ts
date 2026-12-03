@@ -7,6 +7,7 @@ import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, touchLayoutFor } from "./touchui.js";
 import { ProgramFiles } from "./opfs.js";
 import { WebGL } from "./webgl.js";
+import { Telemetry } from "./telemetry.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -349,7 +350,16 @@ class Host implements exe.WasmHost {
     Atomics.notify(ints, 0, 1);
   }
 
+  /** ?telemetry: measurements posted to the server (telemetry.ts). */
+  telemetry: Telemetry | undefined;
+
+  /** A start-up milestone, from the page or the worker (worker.ts). */
+  mark(name: string, ms?: number): void {
+    this.telemetry?.mark(name, ms);
+  }
+
   console_write(text: string): void {
+    this.telemetry?.write(text);
     this.consoleOutput += text;
     // Long-running programs log a lot: keep the tail.
     if (this.consoleOutput.length > 65536) this.consoleOutput = this.consoleOutput.slice(-32768);
@@ -392,8 +402,10 @@ class Host implements exe.WasmHost {
 
   render(_window_id: number, surface_id: number) {
     const surface = this.surfaces.get(surface_id)!;
+    const start = performance.now();
     this.window_!.getContext("2d")!.drawImage(surface, 0, 0);
     this.renderStats.frames++;
+    this.telemetry?.frame(performance.now() - start);
   }
 
   set_pixels(id: number, ptr: number, len: number): number {
@@ -586,6 +598,7 @@ class Host implements exe.WasmHost {
       } else {
         done();
       }
+      if (frame) this.telemetry?.frame(now - start);
       if (GL_STATS) {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {
@@ -655,6 +668,7 @@ async function main() {
   const params = new URLSearchParams(window.location.search);
   // ?log: the program's log over a full-screen game (index.html).
   if (params.has("log")) document.body.classList.add("log");
+  if (params.has("telemetry")) host.telemetry = new Telemetry("./__telemetry");
   const name = params.get("exe") ?? "mine";
   const program = PROGRAMS.get(name);
   if (!program) {
@@ -674,6 +688,7 @@ async function main() {
   if (program.files) {
     const { index, base } = program.files;
     host.files = await ProgramFiles.open(name, index, base, params.has("reset"), (text) => host.console_write(text));
+    host.mark("files-listed");
   }
   const message: worker.StartMessage = { env, name, memory, files: host.files?.list() };
   worker.postMessage(message);
