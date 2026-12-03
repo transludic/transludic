@@ -7,6 +7,7 @@ pub mod bitmap_format;
 mod com;
 pub mod comctl32;
 pub mod crypt32;
+mod data_imports;
 pub mod ddraw;
 pub mod dinput;
 mod dllexport;
@@ -71,6 +72,7 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("ddraw", ddraw::IDirectDrawSurface7::EXPORTS),
 ];
 
+pub use data_imports::{DATA_EXPORTS, is_data_export, register_data_import};
 pub use dllexport::{ABIReturn, FromABIParam, win64_home};
 pub use handle::{HANDLE, Handles};
 pub use point::POINT;
@@ -134,6 +136,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     ctx.cpu.regs = regs;
     ctx.cpu.long_mode = long_mode;
     lock.init_process(&mut ctx);
+    drop(lock);
+    data_imports::bind(&mut ctx);
     ctx
 }
 

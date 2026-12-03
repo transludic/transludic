@@ -221,6 +221,7 @@ pub fn run(
     ctx.cpu.long_mode = X64.load(std::sync::atomic::Ordering::Relaxed);
     lock.init_process(&mut ctx);
     drop(lock);
+    crate::data_imports::bind(&mut ctx);
     if ctx.cpu.long_mode {
         let bases: Vec<u32> = all.iter().map(|m| m.base).collect();
         kernel32::init_static_tls(&mut ctx, &bases);

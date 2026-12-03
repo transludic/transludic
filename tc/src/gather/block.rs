@@ -428,8 +428,14 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 Call | Jmp | Jcxz | Je | Jne | Jb | Js | Jns | Ja | Jae | Jl | Jge | Jecxz | Jg
                 | Jle | Jo | Jno | Jp | Jnp | Jbe | Loop | Loope | Loopne => {
                     self.control_flow(ip, new_instr)?;
-                    if instr.mnemonic() == iced_x86::Mnemonic::Call && new_instr.hint.is_some() {
+                    if instr.mnemonic() == iced_x86::Mnemonic::Call
+                        && new_instr
+                            .hint
+                            .as_deref()
+                            .is_some_and(|h| !crate::codegen::func::returns_twice(h))
+                    {
                         // call was resolved to a builtin function call, don't end block here
+                        // (unless the builtin can return again later, like setjmp)
                         continue;
                     }
                     if instr.mnemonic() != Jmp {

@@ -6,7 +6,7 @@ mod dataflow;
 mod flaglive;
 mod fpu;
 mod frame;
-mod func;
+pub(crate) mod func;
 mod math;
 mod misc;
 mod mmx;
@@ -677,6 +677,14 @@ out.copy_from_slice(bytes);",
                         self.line(format!("winapi::{module}::VTABLE = {val:#x};"));
                     }
                     self.line("}");
+                }
+                // Variables imported from winapi's DLLs: the loader points their slots at
+                // their storage before the entry point runs.
+                for imp in module.imports.iter().filter(|i| i.data && !i.module) {
+                    self.line(format!(
+                        "winapi::register_data_import({:#x}, {:?}, {:?});",
+                        imp.iat_addr, imp.dll, imp.func
+                    ));
                 }
                 // In a program, the program crate registers dynamic exports (see
                 // layout::emit_builtins).

@@ -40,8 +40,8 @@ pub struct LayoutModule {
 }
 
 impl LayoutModule {
-    /// The page after the image, for the module's import-related data (data imports, COM
-    /// vtables, dynamic exports).
+    /// The page after the image, for the module's import-related data (COM vtables, dynamic
+    /// exports).
     pub fn extra_page(&self) -> u32 {
         self.base + runtime::round_to_page(self.size)
     }
@@ -196,7 +196,9 @@ impl Layout {
         let mut names = BTreeSet::new();
         for m in &layout.modules {
             for (dll, func) in &m.imports {
-                if layout.module(dll).is_none() || is_intrinsic(dll, func) {
+                if (layout.module(dll).is_none() || is_intrinsic(dll, func))
+                    && !crate::exe::is_data(dll, func)
+                {
                     names.insert((dll.clone(), func.clone()));
                 }
             }

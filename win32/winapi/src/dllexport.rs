@@ -1,17 +1,26 @@
-pub struct ABIReturn(u32);
+/// A builtin's result: 32 bits, or 64 (`__int64`, `__time64_t`), which 32-bit code gets in
+/// edx:eax.
+pub struct ABIReturn(u32, Option<u32>);
 
 impl ABIReturn {
     pub fn to_abi_return(&self) -> u32 {
         self.0
     }
 
+    /// The high half of a 64-bit result (edx for 32-bit code).
+    pub fn high(&self) -> Option<u32> {
+        self.1
+    }
+
     /// The result in rax for 64-bit code. Values in the top page (-4096..-1) are
     /// sign-extended: Windows' handle and error results (INVALID_HANDLE_VALUE, pseudo-handles,
     /// LRESULT -1) are 64-bit negatives on x64, which callers compare against, and no address
     /// winapi returns is that high (guest memory stays below 4 GB). Everything else is
-    /// zero-extended, like a 32-bit result in eax.
+    /// zero-extended, like a 32-bit result in eax. 64-bit results are returned whole.
     pub fn to_abi_return64(&self) -> u64 {
-        if self.0 >= 0xffff_f000 {
+        if let Some(hi) = self.1 {
+            (hi as u64) << 32 | self.0 as u64
+        } else if self.0 >= 0xffff_f000 {
             self.0 as i32 as i64 as u64
         } else {
             self.0 as u64
@@ -35,38 +44,50 @@ pub fn win64_home(ctx: &mut runtime::Context) -> u32 {
 
 impl From<u32> for ABIReturn {
     fn from(value: u32) -> Self {
-        Self(value)
+        Self(value, None)
     }
 }
 
 impl From<i32> for ABIReturn {
     fn from(value: i32) -> Self {
-        Self(value as u32)
+        Self(value as u32, None)
     }
 }
 
 impl From<u16> for ABIReturn {
     fn from(value: u16) -> Self {
-        Self(value as u32)
+        Self(value as u32, None)
     }
 }
 
 impl From<i16> for ABIReturn {
     fn from(value: i16) -> Self {
         // Sign-extends, as a function returning SHORT does.
-        Self(value as i32 as u32)
+        Self(value as i32 as u32, None)
     }
 }
 
 impl From<bool> for ABIReturn {
     fn from(value: bool) -> Self {
-        Self(if value { 1 } else { 0 })
+        Self(if value { 1 } else { 0 }, None)
     }
 }
 
 impl From<()> for ABIReturn {
     fn from(_: ()) -> Self {
-        Self(0)
+        Self(0, None)
+    }
+}
+
+impl From<u64> for ABIReturn {
+    fn from(value: u64) -> Self {
+        Self(value as u32, Some((value >> 32) as u32))
+    }
+}
+
+impl From<i64> for ABIReturn {
+    fn from(value: i64) -> Self {
+        (value as u64).into()
     }
 }
 

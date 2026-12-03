@@ -2,8 +2,15 @@ use proc_macro::TokenStream;
 use quote::*;
 use syn::*;
 
+/// `#[dllexport]`: a stdcall function (it pops its arguments). `#[dllexport(cdecl)]`: the
+/// caller pops them (the C runtime's functions); only the 32-bit wrapper differs.
 #[proc_macro_attribute]
-pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
+pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
+    let cdecl = match attr.to_string().trim() {
+        "" => false,
+        "cdecl" => true,
+        other => panic!("dllexport: unknown option {other:?}"),
+    };
     let input = tokens.clone();
 
     let func: ItemFn = syn::parse_macro_input!(input);
@@ -78,6 +85,8 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
         quote!(#(#v)*)
     };
     let fetch_args64 = quote!(#(#fetch_args64)*);
+    // The 32-bit wrapper pops the return address, and for stdcall the arguments too.
+    let pop32 = if cdecl { 4 } else { stack_bytes };
 
     // generate
     //    println!("00401000 FooBar(baz=3 blah=4)");
@@ -120,6 +129,9 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             quote! {
                 let ret: ABIReturn = #name(ctx, #(#call_args),*).into();
                 ctx.cpu.regs.eax = ret.to_abi_return();
+                if let Some(hi) = ret.high() {
+                    ctx.cpu.regs.edx = hi;
+                }
             },
             quote! {
                 let ret: ABIReturn = #name(ctx, #(#call_args),*).into();
@@ -140,7 +152,7 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 #trace
             }
             #set_ret
-            ctx.cpu.regs.esp += #stack_bytes;
+            ctx.cpu.regs.esp += #pop32;
             ctx.indirect32(return_addr)
         }
 

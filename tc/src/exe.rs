@@ -245,11 +245,10 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     }
 }
 
-fn is_data(dll: &str, func: &str) -> bool {
-    if dll == "msvcrt" {
-        return matches!(func, "_adjust_fdiv" | "_acmdln");
-    }
-    false
+/// An import of a variable (msvcrt's `_acmdln`, ...): the loader points its slot at the
+/// variable (see winapi's data_imports).
+pub fn is_data(dll: &str, func: &str) -> bool {
+    winapi::is_data_export(dll, func)
 }
 
 /// Read the file's imported symbols.

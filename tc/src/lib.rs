@@ -242,7 +242,7 @@ impl State {
     /// For any dll used by the module, reserve executable-memory addresses for
     /// the things it can't import statically: COM vtable entries, and the
     /// functions it may look up through GetProcAddress.
-    fn add_vtables(&mut self) -> u32 {
+    fn add_vtables(&mut self) {
         let Module::Windows(module) = &mut self.module else {
             unreachable!()
         };
@@ -313,8 +313,6 @@ impl State {
                 addr += slot;
             }
         }
-
-        addr
     }
 
     /// Store an address in a pointer-sized slot (an IAT entry): 8 bytes in a 64-bit image,
@@ -327,36 +325,23 @@ impl State {
         }
     }
 
-    fn write_iat(&mut self, data_addr: u32) {
+    /// Fill the IAT: builtins get their synthetic addresses. Data imports stay 0 until the
+    /// loader binds them (codegen registers them, see winapi's data_imports).
+    fn write_iat(&mut self) {
         let Module::Windows(module) = &mut self.module else {
             unreachable!()
         };
-        let mut data_addr = data_addr;
-        let slot = module.bits / 8; // pointer size
         let mut func_addr = 0xfafbfc00;
         for import in module.imports.iter_mut() {
             if import.iat_addr == 0 {
                 panic!("{import:#x?}");
             }
-            if let Some((l, i)) = &self.layout {
+            if let Some((l, _)) = &self.layout {
                 if !import.module && !import.data && import.addr == 0 {
                     // Dynamic exports added after apply_layout.
                     import.addr = l.builtins[&(import.dll.clone(), import.func.clone())];
                 }
-                if import.data && import.addr == 0 {
-                    if data_addr == 0 {
-                        data_addr = l.modules[*i].extra_page() + 0x800;
-                    }
-                    import.addr = data_addr;
-                    data_addr += slot;
-                }
-                Self::write_slot(&mut self.mem, module.bits, import.iat_addr, import.addr);
-                continue;
-            }
-            if import.data {
-                import.addr = data_addr;
-                data_addr += slot;
-            } else {
+            } else if !import.data {
                 import.addr = func_addr;
                 func_addr += 1;
             }
@@ -370,7 +355,7 @@ impl State {
         let Some((l, me)) = &self.layout else {
             return Ok(());
         };
-        // The page after the image holds data imports and dynamic-export slots.
+        // The page after the image holds dynamic-export slots.
         self.mem
             .reserve("imports".into(), l.modules[*me].extra_page(), 0x1000);
         let Module::Windows(module) = &mut self.module else {
@@ -417,11 +402,11 @@ impl State {
     /// winapi lacks that a program could look up (GetProcAddress) is a stub too.
     pub fn init_imports(&mut self, stub: Option<Option<&std::collections::HashSet<String>>>) {
         if matches!(self.module, Module::Windows(_)) {
-            let data_addr = self.add_vtables();
+            self.add_vtables();
             if let Some(available) = stub {
                 self.stub_imports(available);
             }
-            self.write_iat(data_addr);
+            self.write_iat();
         }
     }
 

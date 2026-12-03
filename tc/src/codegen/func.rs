@@ -454,6 +454,16 @@ pub fn is_inlined_builtin(hint: &str) -> bool {
     matches!(builtin_base_name(hint), "_ftol")
 }
 
+/// Builtins that return a second time through longjmp (msvcrt's setjmp family): the
+/// instruction after a call to one must start a block, so that the trampoline can resume
+/// there (see winapi's msvcrt::setjmp).
+pub fn returns_twice(hint: &str) -> bool {
+    matches!(
+        builtin_base_name(hint),
+        "_setjmp" | "_setjmp3" | "_setjmpex" | "setjmp"
+    )
+}
+
 /// Known x87 stack effect of a builtin (msvcrt helper) call.
 fn builtin_fpu_effect(hint: &str) -> Option<i32> {
     let name = builtin_base_name(hint);
