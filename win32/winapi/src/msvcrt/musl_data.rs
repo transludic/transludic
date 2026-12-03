@@ -1,6 +1,6 @@
-//! Tables of the exp, log and pow ports in musl.rs: Wine's libs/musl (Arm Limited's
-//! optimized-routines, MIT license) exp_data.c, log_data.c and pow_data.c, as bit patterns.
-//! Generated from those files; do not edit.
+//! Tables of the exp, log and pow ports in musl.rs: Arm Limited's optimized-routines data as
+//! musl ships it (src/math/exp_data.c, log_data.c, pow_data.c), as bit patterns, generated
+//! from those files (MIT; the notice is in musl.rs). Do not edit.
 
 pub(super) const EXP_CONST: [u64; 4] = [
     0x40671547652b82fe,

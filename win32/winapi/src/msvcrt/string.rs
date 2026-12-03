@@ -317,51 +317,52 @@ pub fn toupper(_ctx: &mut Context, c: i32) -> i32 {
     }
 }
 
-/// strerror's messages (Wine's, glibc's wording) and their count.
+/// strerror's messages, msvcrt's _sys_errlist wording (as Microsoft documents the errno
+/// constants), and their count.
 const ERRLIST: [&str; 44] = [
-    "Success",
+    "No error",
     "Operation not permitted",
     "No such file or directory",
     "No such process",
-    "Interrupted system call",
+    "Interrupted function call",
     "Input/output error",
     "No such device or address",
-    "Argument list too long",
+    "Arg list too long",
     "Exec format error",
     "Bad file descriptor",
     "No child processes",
     "Resource temporarily unavailable",
-    "Cannot allocate memory",
+    "Not enough space",
     "Permission denied",
     "Bad address",
     "Unknown error",
-    "Device or resource busy",
+    "Resource device",
     "File exists",
-    "Invalid cross-device link",
+    "Improper link",
     "No such device",
     "Not a directory",
     "Is a directory",
     "Invalid argument",
     "Too many open files in system",
     "Too many open files",
-    "Inappropriate ioctl for device",
+    "Inappropriate I/O control operation",
     "Unknown error",
     "File too large",
     "No space left on device",
-    "Illegal seek",
+    "Invalid seek",
     "Read-only file system",
     "Too many links",
     "Broken pipe",
-    "Numerical argument out of domain",
-    "Numerical result out of range",
+    "Domain error",
+    "Result too large",
     "Unknown error",
     "Resource deadlock avoided",
     "Unknown error",
-    "File name too long",
+    "Filename too long",
     "No locks available",
     "Function not implemented",
     "Directory not empty",
-    "Invalid or incomplete multibyte or wide character",
+    "Illegal byte sequence",
     "Unknown error",
 ];
 pub(super) const SYS_NERR: u32 = ERRLIST.len() as u32 - 1;
@@ -380,51 +381,58 @@ pub fn strerror(ctx: &mut Context, err: i32) -> u32 {
     buf
 }
 
-/// Wine's _strtoi64_l: blanks, sign, 0x for base 16 (and base 0), digits; saturates at the
-/// 64-bit limits with ERANGE. Returns the value and the bytes taken (0: no number).
-fn parse_int(ctx: &mut Context, s: &[u8], mut base: u32) -> (i64, usize) {
+/// strtol's parsing, in 64 bits (_strtoi64): a port of FreeBSD libc's
+/// lib/libc/stdlib/strtoll.c (Copyright (c) 1992, 1993 The Regents of the University of
+/// California; Copyright (c) 2011 The FreeBSD Foundation, portions by David Chisnall; under
+/// the BSD-3-Clause terms reproduced in printf.rs): blanks, sign, 0x for base 16 (and base
+/// 0), digits, saturating at the 64-bit limits with ERANGE. For msvcrt: no 0b prefix, no
+/// EINVAL when nothing converts, and a "0x" not followed by a digit is no number at all (C
+/// would take the 0). Returns the value and the bytes taken (0: no number).
+fn parse_int(ctx: &mut Context, s: &[u8], base: u32) -> (i64, usize) {
+    let at = |i: usize| s.get(i).copied().unwrap_or(0);
     let mut i = 0;
-    while i < s.len() && is_space(s[i]) {
+    while is_space(at(i)) {
         i += 1;
     }
-    let negative = s.get(i) == Some(&b'-');
-    if matches!(s.get(i), Some(b'-' | b'+')) {
+    let neg = at(i) == b'-';
+    if neg || at(i) == b'+' {
         i += 1;
     }
-    if (base == 0 || base == 16)
-        && s.get(i) == Some(&b'0')
-        && s.get(i + 1).map(|c| c.to_ascii_lowercase()) == Some(b'x')
-    {
-        base = 16;
+    let mut base = base;
+    if (base == 0 || base == 16) && at(i) == b'0' && (at(i + 1) | 0x20) == b'x' {
         i += 2;
+        base = 16;
     }
     if base == 0 {
-        base = if s.get(i) == Some(&b'0') { 8 } else { 10 };
+        base = if at(i) == b'0' { 8 } else { 10 };
     }
-    let (mut ret, mut got) = (0i64, false);
-    while let Some(&c) = s.get(i) {
-        let Some(v) = (c as char).to_digit(36).filter(|&v| v < base) else {
-            break;
-        };
-        got = true;
+    if !(2..=36).contains(&base) {
+        return (0, 0);
+    }
+    // The largest legal magnitude divided by the base, and the last digit allowed after it.
+    let limit: u64 = if neg { 1 << 63 } else { i64::MAX as u64 };
+    let (cutoff, cutlim) = (limit / base as u64, limit % base as u64);
+    // `any`: digits consumed; negative after an overflow.
+    let (mut acc, mut any) = (0u64, 0i32);
+    while let Some(c) = (at(i) as char).to_digit(36).filter(|&c| c < base) {
+        let c = c as u64;
+        if any < 0 || acc > cutoff || (acc == cutoff && c > cutlim) {
+            any = -1;
+        } else {
+            any = 1;
+            acc = acc * base as u64 + c;
+        }
         i += 1;
-        let v = v as i64;
-        let next = ret.checked_mul(base as i64).and_then(|r| {
-            if negative {
-                r.checked_sub(v)
-            } else {
-                r.checked_add(v)
-            }
-        });
-        ret = match next {
-            Some(r) => r,
-            None => {
-                set_errno(ctx, ERANGE);
-                if negative { i64::MIN } else { i64::MAX }
-            }
-        };
     }
-    (ret, if got { i } else { 0 })
+    let v = if any < 0 {
+        set_errno(ctx, ERANGE);
+        if neg { i64::MIN } else { i64::MAX }
+    } else if neg {
+        (acc as i64).wrapping_neg()
+    } else {
+        acc as i64
+    };
+    (v, if any != 0 { i } else { 0 })
 }
 
 fn store_end(ctx: &mut Context, end: u32, s: u32, used: usize) {
@@ -501,7 +509,7 @@ pub fn _atoi64(ctx: &mut Context, s: u32) -> i64 {
     parse_int(ctx, &text, 10).0
 }
 
-/// msvcrt's decimal number syntax (Wine's fpnum_parse for msvcrt: no inf, nan or hex):
+/// msvcrt's strtod syntax (decimal only: no inf, nan or hexadecimal, unlike C99):
 /// [sign] digits [. digits] [e|E|d|D [sign] digits]. Returns the correctly rounded value, the
 /// bytes taken (0 if there is no number) and whether it over- or underflowed (ERANGE).
 pub(super) fn parse_float(s: &[u8]) -> (f64, usize, bool) {

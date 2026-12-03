@@ -2,7 +2,10 @@
 //! and return guest pointers, so everything a program can see lives in guest memory: FILE
 //! structures, errno, the environment, struct tm, jmp_buf contents, heap blocks. Host-side state
 //! (`State`) only holds what msvcrt keeps private: file descriptors, handler tables, and where
-//! its guest blocks are. Wine's dlls/msvcrt is the reference for behaviour details.
+//! its guest blocks are. Behaviour follows Microsoft's documentation and, where it says
+//! nothing, what Windows does in Wine's msvcrt conformance tests (and Wine's msvcrt). No Wine
+//! code is used; printf, scanf and qsort are ports of FreeBSD's libc, exp/log/pow of Arm's
+//! optimized-routines (see each file).
 //!
 //! The same Rust serves 32-bit and 64-bit programs: pointers are guest addresses (below 4 GB),
 //! read and written at the program's pointer size (`ptr_size`); variadic functions read their
@@ -13,6 +16,7 @@ mod math;
 mod musl;
 mod musl_data;
 mod printf;
+mod qsort;
 mod scanf;
 mod setjmp;
 mod startup;
@@ -23,6 +27,7 @@ mod time;
 pub use heap::*;
 pub use math::*;
 pub use printf::*;
+pub use qsort::*;
 pub use scanf::*;
 pub use setjmp::*;
 pub use startup::*;
@@ -243,7 +248,7 @@ pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
             let (_, argv) = startup::args(ctx);
             block(ctx, "__argv", ps, |ctx, a| write_ptr(ctx, a, argv))
         }
-        // Wine starts it at _O_TEXT.
+        // "The default setting of _fmode is _O_TEXT" (Microsoft's documentation).
         "_fmode" => block(ctx, "_fmode", 4, |ctx, a| {
             ctx.memory.write::<u32>(a, 0x4000)
         }),

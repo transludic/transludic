@@ -1,10 +1,36 @@
-//! exp, log and pow as Wine's msvcrt computes them: ports of its libs/musl copies of Arm
-//! Limited's optimized-routines (MIT license; the variants without fused multiply-add, as an
-//! x86-64 build has them), so results match bit for bit. The libm crate has the older FreeBSD
-//! versions of these three, which differ in the last bit now and then (exp(1.0) for one).
-//! The other math functions are the same FreeBSD code in musl and in libm.
+//! exp, log and pow: Rust ports of Arm Limited's optimized-routines (MIT, notice below) as
+//! musl ships them (src/math/exp.c, log.c, pow.c; read from the copy in Wine's libs/musl),
+//! the variants without fused multiply-add, as an x86-64 build has them. They give what
+//! msvcrt's exp, log and pow give under Wine (whose copy rounds exp's reduction with round()
+//! instead of the shift; that only differs when x*128/ln2 is exactly halfway); the libm crate
+//! has the older FreeBSD versions of these three, which differ in the last bit now and then
+//! (exp(1.0) for one). The other math functions are the same FreeBSD code in musl and libm.
 //!
-//! Errors come back as `Err((kind, default result))` for the caller's math_error.
+//! Errors come back as `Err((kind, default result))` for the caller's math_error, from the
+//! places where the upstream code calls __math_oflow, __math_uflow, __math_divzero and
+//! __math_invalid. Added for msvcrt, which reports more than errno does: overflow and
+//! underflow in exp's and pow's near-limit special cases, and pow(0, y < 0) as a
+//! singularity.
+//!
+//! Arm's notice (MIT):
+//!
+//! Copyright (c) 2018, Arm Limited.
+//!
+//! Permission is hereby granted, free of charge, to any person obtaining a copy of this
+//! software and associated documentation files (the "Software"), to deal in the Software
+//! without restriction, including without limitation the rights to use, copy, modify, merge,
+//! publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+//! to whom the Software is furnished to do so, subject to the following conditions:
+//!
+//! The above copyright notice and this permission notice shall be included in all copies or
+//! substantial portions of the Software.
+//!
+//! THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+//! INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+//! PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+//! FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+//! OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+//! DEALINGS IN THE SOFTWARE.
 
 use super::musl_data::*;
 
@@ -97,9 +123,12 @@ fn exp_inline(x: f64, xtail: f64, sign_bias: u64) -> MathResult {
         // Large x is special-cased below.
         abstop = 0;
     }
-    // exp(x) = 2^(k/N) * exp(r), with exp(r) in [2^(-1/2N),2^(1/2N)].
-    let kd = (invln2n * x).round();
-    let ki = kd as i64 as u64;
+    // exp(x) = 2^(k/N) * exp(r), with exp(r) in [2^(-1/2N),2^(1/2N)]. k = round(x N/ln2)
+    // through the 1.5*2^52 shift: ki's low bits are k.
+    let shift = d(EXP_CONST[1]);
+    let kd = invln2n * x + shift;
+    let ki = kd.to_bits();
+    let kd = kd - shift;
     let r = x + kd * negln2hin + kd * negln2lon + xtail;
     let idx = 2 * (ki % (1 << EXP_BITS)) as usize;
     let top = ki.wrapping_add(sign_bias) << (52 - EXP_BITS);
@@ -166,11 +195,13 @@ pub(super) fn log(x: f64) -> MathResult {
         if ix == INF {
             return Ok(x);
         }
-        if (top & 0x7ff0) == 0x7ff0 && (ix & 0xf_ffff_ffff_ffff) != 0 {
-            return Ok(x);
-        }
-        if top & 0x8000 != 0 {
-            return Err((DOMAIN, default_nan()));
+        if (top & 0x8000) != 0 || (top & 0x7ff0) == 0x7ff0 {
+            // __math_invalid: NaN stays NaN without an error.
+            return if x.is_nan() {
+                Ok(x + x)
+            } else {
+                Err((DOMAIN, default_nan()))
+            };
         }
         // Subnormal: normalize.
         ix = (x * d(P52)).to_bits().wrapping_sub(52 << 52);

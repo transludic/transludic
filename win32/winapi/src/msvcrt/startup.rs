@@ -7,9 +7,11 @@ use super::{
 };
 use crate::kernel32;
 
-/// argc and argv (a guest char*[]) from the command line, parsed once by msvcrt's rules
-/// (Wine's cmdline_to_argv): blanks separate arguments, quotes group, backslashes escape
-/// quotes only.
+/// argc and argv (a guest char*[]) from the command line, split as Microsoft documents for
+/// the C runtime ("Parsing C command-line arguments"): blanks outside quotes separate
+/// arguments; quotes group and aren't kept; 2n backslashes before a quote are n backslashes
+/// (and the quote groups), 2n+1 are n and a literal quote; other backslashes are literal;
+/// inside quotes a doubled quote is a literal quote.
 pub(super) fn args(ctx: &mut Context) -> (u32, u32) {
     {
         let st = state();
@@ -22,45 +24,44 @@ pub(super) fn args(ctx: &mut Context) -> (u32, u32) {
         ctx.memory.read_cstr(addr).to_vec()
     };
     let mut list: Vec<Vec<u8>> = Vec::new();
-    let (mut arg, mut in_quotes, mut bcount) = (Vec::new(), false, 0);
-    let mut i = 0;
-    while i < cmd.len() {
-        let c = cmd[i];
-        if (c == b' ' || c == b'\t') && !in_quotes {
-            while i < cmd.len() && (cmd[i] == b' ' || cmd[i] == b'\t') {
-                i += 1;
-            }
-            if i == cmd.len() {
-                break;
-            }
-            list.push(std::mem::take(&mut arg));
-            bcount = 0;
-            continue;
-        }
-        if c == b'\\' {
-            arg.push(c);
-            bcount += 1;
-        } else if c == b'"' {
-            if bcount % 2 == 0 {
-                arg.truncate(arg.len() - bcount / 2);
-                if in_quotes && cmd.get(i + 1) == Some(&b'"') {
-                    arg.push(b'"');
-                    i += 1;
-                } else {
-                    in_quotes = !in_quotes;
+    let mut arg: Option<Vec<u8>> = None; // the argument being built, if one has started
+    let mut quoted = false;
+    let mut rest = cmd.as_slice();
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        match c {
+            b' ' | b'\t' if !quoted => {
+                if let Some(a) = arg.take() {
+                    list.push(a);
                 }
-            } else {
-                arg.truncate(arg.len() - bcount / 2 - 1);
-                arg.push(b'"');
             }
-            bcount = 0;
-        } else {
-            arg.push(c);
-            bcount = 0;
+            b'\\' => {
+                let run = 1 + rest.iter().take_while(|&&b| b == b'\\').count();
+                rest = &rest[run - 1..];
+                let a = arg.get_or_insert_with(Vec::new);
+                if rest.first() == Some(&b'"') {
+                    a.extend(std::iter::repeat_n(b'\\', run / 2));
+                    if run % 2 == 1 {
+                        a.push(b'"');
+                        rest = &rest[1..];
+                    }
+                } else {
+                    a.extend(std::iter::repeat_n(b'\\', run));
+                }
+            }
+            b'"' => {
+                let a = arg.get_or_insert_with(Vec::new);
+                if quoted && rest.first() == Some(&b'"') {
+                    a.push(b'"');
+                    rest = &rest[1..];
+                } else {
+                    quoted = !quoted;
+                }
+            }
+            _ => arg.get_or_insert_with(Vec::new).push(c),
         }
-        i += 1;
     }
-    list.push(arg);
+    list.extend(arg);
     let ps = ptr_size(ctx);
     let arr = galloc(ctx, ps * (list.len() as u32 + 1));
     for (k, a) in list.iter().enumerate() {
@@ -100,7 +101,7 @@ pub fn __setusermatherr(_ctx: &mut Context, handler: u32) {
     state().matherr = handler;
 }
 
-/// The initial control word, as Wine reports it: every exception masked (_EM_DENORMAL too),
+/// The initial control word, as msvcrt reports it: every exception masked (_EM_DENORMAL too),
 /// round to nearest, and for 32-bit code the x87's 53-bit precision (_PC_53).
 #[win32_derive::dllexport(cdecl)]
 pub fn _controlfp(ctx: &mut Context, new: u32, mask: u32) -> u32 {
@@ -340,7 +341,7 @@ pub fn setlocale(ctx: &mut Context, _category: i32, locale: u32) -> u32 {
     super::static_str(ctx, "C")
 }
 
-/// struct lconv of the C locale: ten strings, then eight chars, 0xff (unset) as Wine has them.
+/// struct lconv of the C locale: ten strings, then eight chars, 0xff (unset) as msvcrt has them.
 #[win32_derive::dllexport(cdecl)]
 pub fn localeconv(ctx: &mut Context) -> u32 {
     let ps = ptr_size(ctx);
@@ -352,94 +353,6 @@ pub fn localeconv(ctx: &mut Context) -> u32 {
         }
         ctx.memory[a + 10 * ps..][..8].fill(0xff);
     })
-}
-
-/// msvcrt's qsort (Wine's port, which makes the same comparisons as native): quicksort with a
-/// median of three, small ranges by selection.
-#[win32_derive::dllexport(cdecl)]
-pub fn qsort(ctx: &mut Context, base: u32, nmemb: u32, size: u32, compar: u32) {
-    if nmemb < 2 || size == 0 {
-        return;
-    }
-    let x = |i: u32| base + size * i;
-    let cmp = |ctx: &mut Context, a: u32, b: u32| call_cdecl(ctx, compar, &[a, b]);
-    let swap = |ctx: &mut Context, a: u32, b: u32| {
-        if a != b {
-            for k in 0..size {
-                let (ca, cb) = (ctx.memory[a + k], ctx.memory[b + k]);
-                ctx.memory[a + k] = cb;
-                ctx.memory[b + k] = ca;
-            }
-        }
-    };
-    let mut stack: Vec<(u32, u32)> = vec![(0, nmemb - 1)];
-    while let Some((beg, end)) = stack.pop() {
-        if end - beg < 8 {
-            // small_sort: move the maximum of [beg, e) to its end, shrinking.
-            for e in (2..=end - beg + 1).rev() {
-                let mut max = x(beg);
-                let mut p = max;
-                for i in 1..e {
-                    p = x(beg + i);
-                    if cmp(ctx, p, max) > 0 {
-                        max = p;
-                    }
-                }
-                swap(ctx, p, max);
-            }
-            continue;
-        }
-        let (mut lo, mut hi) = (beg, end);
-        let mut med = lo + (hi - lo + 1) / 2;
-        if cmp(ctx, x(lo), x(med)) > 0 {
-            swap(ctx, x(lo), x(med));
-        }
-        if cmp(ctx, x(lo), x(hi)) > 0 {
-            swap(ctx, x(lo), x(hi));
-        }
-        if cmp(ctx, x(med), x(hi)) > 0 {
-            swap(ctx, x(med), x(hi));
-        }
-        lo += 1;
-        hi -= 1;
-        loop {
-            while lo <= hi {
-                if lo != med && cmp(ctx, x(lo), x(med)) > 0 {
-                    break;
-                }
-                lo += 1;
-            }
-            while med != hi {
-                if cmp(ctx, x(hi), x(med)) <= 0 {
-                    break;
-                }
-                hi -= 1;
-            }
-            if hi < lo {
-                break;
-            }
-            swap(ctx, x(lo), x(hi));
-            if hi == med {
-                med = lo;
-            }
-            lo += 1;
-            hi -= 1;
-        }
-        while hi > beg {
-            if hi != med && cmp(ctx, x(hi), x(med)) != 0 {
-                break;
-            }
-            hi -= 1;
-        }
-        // Push the larger part first: the smaller one is sorted next.
-        if hi - beg >= end - lo {
-            stack.push((beg, hi));
-            stack.push((lo, end));
-        } else {
-            stack.push((lo, end));
-            stack.push((beg, hi));
-        }
-    }
 }
 
 /// msvcrt's rand: a per-thread linear congruential generator, seeded with 1.
