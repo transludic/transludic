@@ -406,12 +406,13 @@ class Host implements exe.WasmHost {
   /** Frames drawn to the window (globalThis.renderStats, for test harnesses). */
   renderStats = (globalThis as any).renderStats = { frames: 0 };
 
-  render(_window_id: number, surface_id: number) {
+  /** `workerMs`: the program's own work on this frame (host/src/wasm.rs frame_busy_ms). */
+  render(_window_id: number, surface_id: number, workerMs?: number) {
     const surface = this.surfaces.get(surface_id)!;
     const start = performance.now();
     this.window_!.getContext("2d")!.drawImage(surface, 0, 0);
     this.renderStats.frames++;
-    this.telemetry?.frame(performance.now() - start);
+    this.telemetry?.frame(performance.now() - start, workerMs);
   }
 
   set_pixels(id: number, ptr: number, len: number): number {
@@ -567,7 +568,7 @@ class Host implements exe.WasmHost {
    * frame meanwhile and waits for this buffer only to start the one after. `frame`: the commands
    * end a frame; with ?fps=N, frames' buffers go back at most N times a second, which paces the
    * program (and the page shows each frame as soon as it comes). */
-  gl_run(ptr: number, len: number, busy: number, frame: number): void {
+  gl_run(ptr: number, len: number, busy: number, frame: number, workerMs?: number): void {
     const flag = new Int32Array(this.wasmMemory.buffer, busy, 1);
     const start = performance.now();
     try {
@@ -604,7 +605,7 @@ class Host implements exe.WasmHost {
       } else {
         done();
       }
-      if (frame) this.telemetry?.frame(now - start);
+      if (frame) this.telemetry?.frame(now - start, workerMs);
       if (GL_STATS) {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {

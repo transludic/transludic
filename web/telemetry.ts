@@ -14,6 +14,8 @@ export class Telemetry {
   /** Frame-to-frame intervals and the page's time per frame (drawing or replaying GL), in ms. */
   private intervals: number[] = [];
   private pageMs: number[] = [];
+  /** The program's own work per frame in the worker, less its waits (host/src/wasm.rs). */
+  private workerMs: number[] = [];
   private lastFrame = 0;
   private log = "";
 
@@ -61,8 +63,10 @@ export class Telemetry {
     if (this.log.length > 65536) this.log = this.log.slice(-32768);
   }
 
-  /** A frame reached the screen; `pageMs` is what drawing it cost the page. */
-  frame(pageMs: number): void {
+  /** A frame reached the screen; `pageMs` is what drawing it cost the page, `workerMs` what
+   * computing it cost the worker, if the program reports it. */
+  frame(pageMs: number, workerMs?: number): void {
+    if (workerMs !== undefined && workerMs > 0) this.workerMs.push(workerMs);
     const now = performance.now();
     if (this.lastFrame) this.intervals.push(now - this.lastFrame);
     else this.mark("first-frame");
@@ -85,12 +89,14 @@ export class Telemetry {
         max: at(1),
         pageAvg: +(this.pageMs.reduce((a, b) => a + b, 0) / this.pageMs.length).toFixed(2),
         pageMax: +Math.max(...this.pageMs).toFixed(2),
+        ...percentiles("worker", this.workerMs),
         files: (globalThis as any).fileStats,
         audio: (globalThis as any).audioStats,
       });
     }
     this.intervals = [];
     this.pageMs = [];
+    this.workerMs = [];
     if (this.log) {
       this.push({ kind: "log", text: this.log });
       this.log = "";
@@ -110,4 +116,13 @@ export class Telemetry {
     // keepalive (so a post survives navigation) only takes bodies under 64 KiB.
     else fetch(this.url, { method: "POST", body, keepalive: body.length < 60000 }).catch(() => {});
   }
+}
+
+/** `{<name>Avg, <name>P50, <name>P95}` of `values` (ms), or nothing if there are none. */
+function percentiles(name: string, values: number[]): Record<string, number> {
+  if (!values.length) return {};
+  const sorted = [...values].sort((a, b) => a - b);
+  const at = (q: number) => +sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))].toFixed(2);
+  const avg = values.reduce((a, b) => a + b, 0) / values.length;
+  return { [`${name}Avg`]: +avg.toFixed(2), [`${name}P50`]: at(0.5), [`${name}P95`]: at(0.95) };
 }

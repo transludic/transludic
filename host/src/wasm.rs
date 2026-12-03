@@ -246,8 +246,38 @@ thread_local! {
 }
 
 /// performance.now().
-fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     PERF.with(|p| p.now())
+}
+
+thread_local! {
+    /// When the last frame ended, and how long this worker has been blocked since (waiting for
+    /// the page, or sleeping): what's left of the interval is the program's own work.
+    static FRAME_CLOCK: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
+}
+
+/// Count `ms` of blocking against the current frame.
+pub(crate) fn note_wait(ms: f64) {
+    FRAME_CLOCK.with(|c| {
+        let (end, waited) = c.get();
+        c.set((end, waited + ms));
+    });
+}
+
+/// A frame ends: the ms the program worked on it (time since the last frame, less waits), for
+/// the page's telemetry (?telemetry), which reports it as the worker's time per frame. On a
+/// device that caps the frame rate this, not fps, is what optimisations save (battery).
+fn frame_busy_ms() -> f64 {
+    let now = now_ms();
+    FRAME_CLOCK.with(|c| {
+        let (end, waited) = c.get();
+        c.set((now, 0.0));
+        if end == 0.0 {
+            0.0
+        } else {
+            (now - end - waited).max(0.0)
+        }
+    })
 }
 
 impl Host {
@@ -265,11 +295,18 @@ impl Host {
         ] {
             args.push(&JsValue::from(v));
         }
+        if frame {
+            args.push(&JsValue::from(frame_busy_ms()));
+        }
         send_to_host("gl_run", args, 0);
     }
 
     /// Wait until the page is done with the commands sent with `busy` (run_gl).
     pub fn wait_gl(&self, busy: &AtomicU32) {
+        if busy.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let start = now_ms();
         while busy.load(Ordering::Acquire) != 0 {
             #[cfg(feature = "wasm_worker")]
             unsafe {
@@ -278,6 +315,7 @@ impl Host {
             #[cfg(not(feature = "wasm_worker"))]
             unimplemented!("synchronous blocking requires worker mode");
         }
+        note_wait(now_ms() - start);
     }
 }
 
@@ -408,6 +446,7 @@ impl WebHostSendChannel {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(window_id));
         args.push(&JsValue::from(surface_id));
+        args.push(&JsValue::from(frame_busy_ms()));
         self.send_async("render", args);
     }
 
@@ -528,10 +567,12 @@ impl WebHostSendChannel {
 
     fn send_sync_buf(&mut self, msg: &str, args: js_sys::Array, buf: &mut [i32]) {
         send_to_host(msg, args, buf.as_ptr() as *mut i32 as u32);
+        let start = now_ms();
         #[cfg(feature = "wasm_worker")]
         unsafe {
             std::arch::wasm32::memory_atomic_wait32(buf.as_ptr() as *mut _, 0, -1);
         }
+        note_wait(now_ms() - start);
 
         #[cfg(not(feature = "wasm_worker"))]
         unimplemented!("synchronous blocking requires worker mode");

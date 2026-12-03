@@ -23,6 +23,16 @@ pub use wasm::*;
 
 static HOST: LazyLock<Host> = LazyLock::new(Host::new);
 
+/// `std::thread::sleep`, counted as time the program waited rather than worked: on the web, the
+/// page's telemetry reports the program's own work per frame (see wasm.rs `frame_busy_ms`).
+pub fn sleep(duration: std::time::Duration) {
+    #[cfg(target_family = "wasm")]
+    let start = wasm::now_ms();
+    std::thread::sleep(duration);
+    #[cfg(target_family = "wasm")]
+    wasm::note_wait(wasm::now_ms() - start);
+}
+
 #[derive(Clone, Copy)]
 pub struct AudioSpec {
     pub sample_rate: u32,
