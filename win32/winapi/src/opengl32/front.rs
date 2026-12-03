@@ -43,6 +43,8 @@ pub struct Gl {
     matrix_mode: u32,
     modelview: [f32; 16],
     projection: [f32; 16],
+    /// glPushMatrix's saved matrices: modelview, projection.
+    stacks: [Vec<[f32; 16]>; 2],
     color: [f32; 4],
     uv: [f32; 2],
     /// Between glBegin and glEnd: the mode and the vertices so far.
@@ -98,6 +100,7 @@ impl Gl {
             matrix_mode: GL_MODELVIEW,
             modelview: IDENTITY,
             projection: IDENTITY,
+            stacks: Default::default(),
             color: [1.; 4],
             uv: [0.; 2],
             immediate: None,
@@ -407,33 +410,69 @@ pub fn glTexCoordPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, pt
     set_pointer(GL_TEXTURE_COORD_ARRAY, size, ty, stride, ptr);
 }
 
-#[win32_derive::dllexport]
-pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
+/// Element `i` of the enabled client arrays as a vertex.
+fn array_vertex(ctx: &Context, g: &Gl, i: u32) -> Vertex {
+    let mut pos = [0., 0., 0., 1.];
+    read_array(ctx, &g.vertex_array, i, &mut pos);
+    let mut uv = g.uv;
+    if g.uv_array.enabled {
+        read_array(ctx, &g.uv_array, i, &mut uv);
+    }
+    let mut c = g.color;
+    if g.color_array.enabled {
+        read_array(ctx, &g.color_array, i, &mut c);
+    }
+    [
+        pos[0], pos[1], pos[2], pos[3], uv[0], uv[1], c[0], c[1], c[2], c[3],
+    ]
+}
+
+/// Draw the client arrays' elements `indices`.
+fn draw_arrays(ctx: &Context, mode: u32, indices: impl Iterator<Item = u32>) {
     with(|g| {
         if !g.vertex_array.enabled {
             return;
         }
         let mut vs = std::mem::take(&mut g.scratch);
         vs.clear();
-        vs.extend(
-            (first.max(0) as u32..(first + count).max(0) as u32).map(|i| {
-                let mut pos = [0., 0., 0., 1.];
-                read_array(ctx, &g.vertex_array, i, &mut pos);
-                let mut uv = g.uv;
-                if g.uv_array.enabled {
-                    read_array(ctx, &g.uv_array, i, &mut uv);
-                }
-                let mut c = g.color;
-                if g.color_array.enabled {
-                    read_array(ctx, &g.color_array, i, &mut c);
-                }
-                [
-                    pos[0], pos[1], pos[2], pos[3], uv[0], uv[1], c[0], c[1], c[2], c[3],
-                ]
-            }),
-        );
+        vs.extend(indices.map(|i| array_vertex(ctx, g, i)));
         g.add(mode, &vs);
         g.scratch = vs;
+    });
+}
+
+#[win32_derive::dllexport]
+pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
+    draw_arrays(
+        ctx,
+        mode,
+        first.max(0) as u32..(first + count).max(0) as u32,
+    );
+}
+
+/// glDrawElements: `count` indices of type `ty` (unsigned byte/short/int) at `indices`.
+#[win32_derive::dllexport]
+pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices: u32) {
+    const GL_UNSIGNED_SHORT: u32 = 0x1403;
+    const GL_UNSIGNED_INT: u32 = 0x1405;
+    let m = &ctx.memory;
+    let index = |k: u32| match ty {
+        GL_UNSIGNED_BYTE => m.read::<u8>(indices + k) as u32,
+        GL_UNSIGNED_SHORT => m.read::<u16>(indices + 2 * k) as u32,
+        GL_UNSIGNED_INT => m.read::<u32>(indices + 4 * k),
+        _ => 0,
+    };
+    draw_arrays(ctx, mode, (0..count.max(0) as u32).map(index));
+}
+
+/// glArrayElement: one vertex from the client arrays, between glBegin and glEnd.
+#[win32_derive::dllexport]
+pub fn glArrayElement(ctx: &mut Context, i: i32) {
+    with(|g| {
+        let v = array_vertex(ctx, g, i as u32);
+        if let Some((_, vs)) = g.immediate.as_mut() {
+            vs.push(v);
+        }
     });
 }
 
@@ -605,6 +644,35 @@ pub fn glLoadIdentity(_ctx: &mut Context) {
 pub fn glLoadMatrixf(ctx: &mut Context, m: u32) {
     let m = read_f32s(ctx, m);
     change(|g| *g.matrix() = m);
+}
+
+#[win32_derive::dllexport]
+pub fn glPushMatrix(_ctx: &mut Context) {
+    with(|g| {
+        let m = *g.matrix();
+        g.stacks[(g.matrix_mode == GL_PROJECTION) as usize].push(m);
+    });
+}
+
+#[win32_derive::dllexport]
+pub fn glPopMatrix(_ctx: &mut Context) {
+    change(|g| {
+        if let Some(m) = g.stacks[(g.matrix_mode == GL_PROJECTION) as usize].pop() {
+            *g.matrix() = m;
+        }
+    });
+}
+
+#[win32_derive::dllexport]
+pub fn glTranslatef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
+    let mut m = IDENTITY;
+    m[12..15].copy_from_slice(&[x, y, z]);
+    change(|g| g.mult_matrix(&m));
+}
+
+#[win32_derive::dllexport]
+pub fn glTexParameterf(ctx: &mut Context, target: u32, pname: u32, value: f32) {
+    glTexParameteri(ctx, target, pname, value as i32);
 }
 
 #[win32_derive::dllexport]

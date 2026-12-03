@@ -55,6 +55,17 @@ pub struct Layout {
     pub builtins: HashMap<(String, String), u32>,
 }
 
+/// The winapi module that provides an import-table DLL name (a stem, e.g. "kernel32"): its
+/// own, except for DLLs that are another build of a winapi module (SDL2's 64-bit Windows
+/// build is SDL264.dll).
+pub fn winapi_dll(stem: &str) -> String {
+    match stem {
+        "sdl264" => "sdl2",
+        s => s,
+    }
+    .to_string()
+}
+
 pub fn stem(name: &str) -> String {
     let name = name
         .rsplit(['\\', '/'])
@@ -152,7 +163,7 @@ impl Layout {
             let mut imports = Vec::new();
             if let Some(d) = pe.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::IMPORT) {
                 for imp in exe::read_imports(d.as_slice(&img).unwrap()) {
-                    let dll = stem(std::str::from_utf8(imp.image_name(&img))?);
+                    let dll = winapi_dll(&stem(std::str::from_utf8(imp.image_name(&img))?));
                     for (_, entry) in imp.iat_iter(&img, pe.bits) {
                         let func = match entry.as_import_symbol(&img) {
                             exe::ImportSymbol::Name(n) => String::from_utf8_lossy(n).to_string(),

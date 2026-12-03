@@ -249,9 +249,17 @@ impl<'a> CodeGen<'a> {
             F2xm1 => {
                 self.line(self.fpu_set_reg(0, format!("{}.exp2() - 1.0", self.fpu_get_reg(0))));
             }
-            Fyl2x => {
-                // st1 = st1 * log2(st0), then pop
-                let expr = format!("{} * {}.log2()", self.fpu_get_reg(1), self.fpu_get_reg(0));
+            Fyl2x | Fyl2xp1 => {
+                // st1 = st1 * log2(st0) (fyl2xp1: log2(st0 + 1), precise near 0), then pop
+                let expr = if instr.mnemonic() == Fyl2x {
+                    format!("{} * {}.log2()", self.fpu_get_reg(1), self.fpu_get_reg(0))
+                } else {
+                    format!(
+                        "{} * ({}.ln_1p() * std::f64::consts::LOG2_E)",
+                        self.fpu_get_reg(1),
+                        self.fpu_get_reg(0)
+                    )
+                };
                 self.line(self.fpu_set_reg(1, expr));
                 {
                     let pop = self.fpu_pop();

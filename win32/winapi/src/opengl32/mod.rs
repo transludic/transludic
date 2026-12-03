@@ -610,9 +610,6 @@ pub fn glTexImage1D(
 }
 
 #[win32_derive::dllexport]
-pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
-
-#[win32_derive::dllexport]
 pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
 
 #[win32_derive::dllexport]
@@ -649,9 +646,6 @@ pub fn glLoadMatrixd(_ctx: &mut Context, a0: u32) {}
 pub fn glMultMatrixd(_ctx: &mut Context, a0: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glTranslatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
-
-#[win32_derive::dllexport]
 pub fn glTranslated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {}
 
 #[win32_derive::dllexport]
@@ -665,12 +659,6 @@ pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
 
 #[win32_derive::dllexport]
 pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {}
-
-#[win32_derive::dllexport]
-pub fn glPushMatrix(_ctx: &mut Context) {}
-
-#[win32_derive::dllexport]
-pub fn glPopMatrix(_ctx: &mut Context) {}
 
 #[win32_derive::dllexport]
 pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {}
@@ -733,12 +721,6 @@ pub fn glPolygonMode(_ctx: &mut Context, a0: u32, a1: u32) {}
 
 #[win32_derive::dllexport]
 pub fn glNormalPointer(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glDrawElements(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glArrayElement(_ctx: &mut Context, a0: i32) {}
 
 #[win32_derive::dllexport]
 pub fn glPushAttrib(_ctx: &mut Context, a0: u32) {}

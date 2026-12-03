@@ -268,6 +268,8 @@ fn read_imports(pe_file: &exe::PE, mem: &Memory, image_base: u32) -> Vec<Import>
         let name = name
             .rsplit_once('.')
             .map_or(name.as_str(), |(stem, _)| stem);
+        let name = crate::layout::winapi_dll(name);
+        let name = name.as_str();
         for (addr, entry) in imp.iat_iter(image, pe_file.bits) {
             let func = match entry.as_import_symbol(image) {
                 exe::ImportSymbol::Name(name) => std::str::from_utf8(name).unwrap().to_string(),

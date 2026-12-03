@@ -113,3 +113,62 @@ pub fn GetUserNameW(
     }
     true
 }
+
+// ---- CryptoAPI: no cryptographic provider. Programs then use their own fallbacks (e.g.
+// ioquake3's Sys_RandomBytes reports failure and seeds from the time).
+
+#[win32_derive::dllexport]
+pub fn CryptAcquireContextA(
+    _ctx: &mut Context,
+    _phProv: u32,
+    _szContainer: u32,
+    _szProvider: u32,
+    _dwProvType: u32,
+    _dwFlags: u32,
+) -> bool {
+    false
+}
+#[win32_derive::dllexport]
+pub fn CryptReleaseContext(_ctx: &mut Context, _hProv: u32, _dwFlags: u32) -> bool {
+    true
+}
+#[win32_derive::dllexport]
+pub fn CryptGenRandom(_ctx: &mut Context, _hProv: u32, _dwLen: u32, _pbBuffer: u32) -> bool {
+    false
+}
+#[win32_derive::dllexport]
+pub fn CryptCreateHash(
+    _ctx: &mut Context,
+    _hProv: u32,
+    _Algid: u32,
+    _hKey: u32,
+    _dwFlags: u32,
+    _phHash: u32,
+) -> bool {
+    false
+}
+#[win32_derive::dllexport]
+pub fn CryptHashData(
+    _ctx: &mut Context,
+    _hHash: u32,
+    _pbData: u32,
+    _dwDataLen: u32,
+    _dwFlags: u32,
+) -> bool {
+    false
+}
+#[win32_derive::dllexport]
+pub fn CryptGetHashParam(
+    _ctx: &mut Context,
+    _hHash: u32,
+    _dwParam: u32,
+    _pbData: u32,
+    _pdwDataLen: u32,
+    _dwFlags: u32,
+) -> bool {
+    false
+}
+#[win32_derive::dllexport]
+pub fn CryptDestroyHash(_ctx: &mut Context, _hHash: u32) -> bool {
+    true
+}

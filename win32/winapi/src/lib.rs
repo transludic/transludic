@@ -6,6 +6,7 @@ pub mod advapi32;
 pub mod bitmap_format;
 mod com;
 pub mod comctl32;
+pub mod crypt32;
 pub mod ddraw;
 pub mod dinput;
 mod dllexport;
@@ -23,12 +24,15 @@ pub mod ole32;
 pub mod opengl32;
 mod point;
 pub mod program;
+pub mod psapi;
 mod ptr;
 mod rect;
+pub mod sdl2;
 pub mod shell32;
 pub mod trace;
 pub mod user32;
 pub mod winmm;
+pub mod ws2_32;
 
 /// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
 /// instead of importing statically. The translator reserves a callable address
@@ -135,6 +139,10 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
+    if ctx.cpu.long_mode {
+        kernel32::init_static_tls(ctx, &[exe.image_base]);
+        kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
+    }
     ctx.call_guest(exe.entry_point, &[]);
     // TODO: per Windows, we need to join any spawned threads here.
 }

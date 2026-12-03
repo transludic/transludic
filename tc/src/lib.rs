@@ -412,9 +412,15 @@ impl State {
         }
     }
 
-    pub fn init_imports(&mut self) {
+    /// Give every import (and dynamic export) its IAT entry. With `stub`, first point imports
+    /// at generated stubs as `stub_imports` does: dynamic exports included, so a function
+    /// winapi lacks that a program could look up (GetProcAddress) is a stub too.
+    pub fn init_imports(&mut self, stub: Option<Option<&std::collections::HashSet<String>>>) {
         if matches!(self.module, Module::Windows(_)) {
             let data_addr = self.add_vtables();
+            if let Some(available) = stub {
+                self.stub_imports(available);
+            }
             self.write_iat(data_addr);
         }
     }

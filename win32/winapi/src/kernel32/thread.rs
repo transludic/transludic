@@ -137,6 +137,91 @@ impl kernel32::State {
         ctx.cpu.regs.gs_base = teb as u64;
         ctx.cpu.regs.rsp = stack_hi as u64;
         ctx.cpu.regs.rbp = 0;
+        self.alloc_static_tls(ctx);
+    }
+
+    /// The current thread's copies of the modules' static TLS, in the array at
+    /// gs:[0x58] (ThreadLocalStoragePointer) that compiled `__thread` accesses index.
+    fn alloc_static_tls(&mut self, ctx: &mut Context) {
+        if self.static_tls.is_empty() {
+            return;
+        }
+        let n = self.static_tls.len() as u32;
+        let array = self.process_heap.alloc(&mut ctx.memory, 8 * n);
+        for (i, t) in self.static_tls.iter().enumerate() {
+            let len = t.end - t.start;
+            let block = self.process_heap.alloc(&mut ctx.memory, len + t.zero_fill);
+            let data = ctx.memory[t.start..][..len as usize].to_vec();
+            ctx.memory[block..][..len as usize].copy_from_slice(&data);
+            ctx.memory[block + len..][..t.zero_fill as usize].fill(0);
+            ctx.memory.write::<u64>(array + 8 * i as u32, block as u64);
+        }
+        let teb = ctx.cpu.regs.gs_base as u32;
+        ctx.memory.write::<u64>(teb + 0x58, array as u64);
+    }
+}
+
+/// A module's static TLS: its .tls directory (IMAGE_TLS_DIRECTORY64), absolute addresses.
+#[derive(Clone, Copy, Debug)]
+pub struct TlsTemplate {
+    pub start: u32,
+    pub end: u32,
+    pub zero_fill: u32,
+    /// The null-terminated array of TLS callbacks, or 0.
+    pub callbacks: u32,
+    pub base: u32,
+}
+
+/// Set up the static TLS of the program's 64-bit modules (mapped at `bases`, headers
+/// included): give each a TLS index (written to its _tls_index), and the current thread its
+/// copies. Call once the first thread exists, before any module code runs.
+pub fn init_static_tls(ctx: &mut Context, bases: &[u32]) {
+    let mut templates = vec![];
+    for &base in bases {
+        let m = &ctx.memory;
+        let pe = base + m.read::<u32>(base + 0x3c);
+        if m.read::<u32>(pe) != 0x4550 || m.read::<u16>(pe + 24) != 0x20b {
+            continue; // not PE32+
+        }
+        let dir = pe + 24 + 112 + 9 * 8; // DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS]
+        let rva = m.read::<u32>(dir);
+        if rva == 0 {
+            continue;
+        }
+        let d = base + rva;
+        let t = TlsTemplate {
+            start: m.read::<u64>(d) as u32,
+            end: m.read::<u64>(d + 8) as u32,
+            zero_fill: m.read::<u32>(d + 32),
+            callbacks: m.read::<u64>(d + 24) as u32,
+            base,
+        };
+        let index_addr = m.read::<u64>(d + 16) as u32;
+        if index_addr != 0 {
+            ctx.memory.write::<u32>(index_addr, templates.len() as u32);
+        }
+        log::info!("static TLS of module {base:#x}: {t:x?}");
+        templates.push(t);
+    }
+    let mut lock = kernel32::lock();
+    lock.static_tls = templates;
+    lock.alloc_static_tls(ctx);
+}
+
+/// Run the modules' TLS callbacks (reason: DLL_PROCESS_ATTACH 1, DLL_THREAD_ATTACH 2).
+pub fn run_tls_callbacks(ctx: &mut Context, reason: u32) {
+    let templates = kernel32::lock().static_tls.clone();
+    for t in templates {
+        let mut p = t.callbacks;
+        while p != 0 {
+            let f = ctx.memory.read::<u64>(p) as u32;
+            if f == 0 {
+                break;
+            }
+            let cont = ctx.indirect32(f);
+            ctx.call_guest(cont, &[t.base, reason, 0]);
+            p += 8;
+        }
     }
 }
 
@@ -157,6 +242,7 @@ pub fn CreateThread(
     }
     let name = format!("thread {}@{:x}", id, lpStartAddress.addr);
     lock.create_thread(ctx, name, move |ctx| {
+        run_tls_callbacks(ctx, 2); // DLL_THREAD_ATTACH
         let f = ctx.indirect32(lpStartAddress.addr);
         ctx.call_guest(f, &[lpParameter.addr]);
     });

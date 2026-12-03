@@ -85,9 +85,14 @@ impl<'a> CodeGen<'a> {
         }
         match instr.mnemonic() {
             // Binary operations.
-            And | Or | Add | Sub | Sbb | Xor | Shl | Shr | Sar | Rol | Ror | Rcl | Rcr => {
+            And | Or | Add | Sub | Sbb | Xor | Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr => {
                 assert_eq!(instr.op_count(), 2);
-                let func = instr_name(instr);
+                // sal is another encoding of shl.
+                let func = if instr.mnemonic() == Sal {
+                    "shl".into()
+                } else {
+                    instr_name(instr)
+                };
                 let op0 = self.get_op(instr, 0);
                 let op1 = self.get_op(instr, 1);
                 self.line(self.set_op(

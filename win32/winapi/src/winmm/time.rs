@@ -214,3 +214,14 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
         (ctx.cpu.regs, ctx.cpu.flags) = (regs, flags);
     }
 }
+
+/// timeGetDevCaps: TIMECAPS {wPeriodMin, wPeriodMax} in ms.
+#[win32_derive::dllexport]
+pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
+    if cbtc < 8 {
+        return 97; // TIMERR_STRUCT
+    }
+    ctx.memory.write::<u32>(ptc, 1);
+    ctx.memory.write::<u32>(ptc + 4, 1_000_000);
+    TIMERR_NOERROR
+}

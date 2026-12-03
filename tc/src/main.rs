@@ -173,16 +173,21 @@ fn run() -> anyhow::Result<()> {
         }
         state.module = tc::exe::load_exe_at(&mut state.mem, buf, None, base);
         state.apply_layout()?;
-        if args.stub_imports {
-            state.stub_imports(None);
-        } else if let (Some(path), None) = (&args.builtins, &args.layout) {
-            let have: std::collections::HashSet<String> = std::fs::read_to_string(path)?
-                .lines()
-                .map(|l| l.trim().to_string())
-                .collect();
-            state.stub_imports(Some(&have));
-        }
-        state.init_imports();
+        let have: Option<std::collections::HashSet<String>> = match (&args.builtins, &args.layout) {
+            (Some(path), None) if !args.stub_imports => Some(
+                std::fs::read_to_string(path)?
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let stub = if args.stub_imports {
+            Some(None)
+        } else {
+            have.as_ref().map(Some)
+        };
+        state.init_imports(stub);
     } else {
         anyhow::bail!("unexpected file extension");
     }

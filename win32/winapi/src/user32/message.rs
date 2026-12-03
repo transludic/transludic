@@ -171,6 +171,23 @@ pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
     });
 }
 
+/// The next queued window message as (message, wParam, lParam), after reading pending host
+/// input (and running due timers, as PeekMessage does). For layers that consume input
+/// themselves (sdl2): paint messages are left out.
+pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
+    crate::winmm::run_timers(ctx);
+    let mut queue = state().message_queue.borrow_mut();
+    queue.poll_host_all();
+    if let Some(msg) = queue.messages.pop_front() {
+        state()
+            .input
+            .borrow_mut()
+            .retrieved(msg.message, msg.wParam, msg.lParam);
+        return Some((msg.message, msg.wParam, msg.lParam));
+    }
+    queue.quit.take().map(|m| (m.message, m.wParam, m.lParam))
+}
+
 #[win32_derive::dllexport]
 pub fn WaitMessage(_ctx: &mut Context) -> bool {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock

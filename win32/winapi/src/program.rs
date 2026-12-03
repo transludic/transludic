@@ -221,6 +221,11 @@ pub fn run(
     ctx.cpu.long_mode = X64.load(std::sync::atomic::Ordering::Relaxed);
     lock.init_process(&mut ctx);
     drop(lock);
+    if ctx.cpu.long_mode {
+        let bases: Vec<u32> = all.iter().map(|m| m.base).collect();
+        kernel32::init_static_tls(&mut ctx, &bases);
+        kernel32::run_tls_callbacks(&mut ctx, 1); // DLL_PROCESS_ATTACH
+    }
 
     // The exe's own imports load before it runs, as the Windows loader would do.
     for dep in exe.imports {

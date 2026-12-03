@@ -682,10 +682,18 @@ out.copy_from_slice(bytes);",
                 // layout::emit_builtins).
                 let in_program = self.layout.is_some();
                 for (dll, func) in module.dynamic_exports.iter().filter(|_| !in_program) {
+                    // One winapi lacks is registered too, as its stub (see stub_imports).
+                    let stub: String = format!("{dll}__{func}")
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                        .collect();
                     let addr = module
                         .imports
                         .iter()
-                        .find(|imp| imp.dll == *dll && imp.func == *func)
+                        .find(|imp| {
+                            (imp.dll == *dll && imp.func == *func)
+                                || (imp.dll == "stub_imports" && imp.func == stub)
+                        })
                         .expect("dynamic export without a reserved address")
                         .addr;
                     self.line(format!(
