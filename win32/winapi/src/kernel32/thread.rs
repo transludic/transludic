@@ -80,6 +80,7 @@ impl kernel32::State {
             redirect: 0,
             unwinding: false,
             depth: 0,
+            cpu64: Default::default(),
         };
         self.next_thread_id += 1;
         self.init_thread(&mut new_ctx, teb(ctx).Peb);
@@ -137,9 +138,9 @@ impl kernel32::State {
         m.write::<u64>(teb + 0x48, ctx.thread_id as u64); // ClientId.UniqueThread
         // TODO: a PEB64 (this is the 32-bit layout's address).
         m.write::<u64>(teb + 0x60, peb_addr as u64); // ProcessEnvironmentBlock
-        ctx.cpu.regs.gs_base = teb as u64;
-        ctx.cpu.regs.rsp = stack_hi as u64;
-        ctx.cpu.regs.rbp = 0;
+        ctx.cpu64.regs.gs_base = teb as u64;
+        ctx.cpu64.regs.rsp = stack_hi as u64;
+        ctx.cpu64.regs.rbp = 0;
         self.alloc_static_tls(ctx);
     }
 
@@ -159,7 +160,7 @@ impl kernel32::State {
             ctx.memory[block + len..][..t.zero_fill as usize].fill(0);
             ctx.memory.write::<u64>(array + 8 * i as u32, block as u64);
         }
-        let teb = ctx.cpu.regs.gs_base as u32;
+        let teb = ctx.cpu64.regs.gs_base as u32;
         ctx.memory.write::<u64>(teb + 0x58, array as u64);
     }
 }

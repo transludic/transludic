@@ -180,9 +180,9 @@ impl<'a> CodeGen<'a> {
             }
 
             Leave if long_mode() => {
-                self.line("ctx.cpu.regs.rsp = ctx.cpu.regs.rbp;");
+                self.line("ctx.cpu64.regs.rsp = ctx.cpu64.regs.rbp;");
                 self.line("let x = ctx.pop64();");
-                self.line("ctx.cpu.regs.rbp = x;");
+                self.line("ctx.cpu64.regs.rbp = x;");
             }
             Leave => self.line("ctx.leave();"),
             Enter => {

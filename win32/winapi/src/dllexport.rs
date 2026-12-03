@@ -33,8 +33,8 @@ impl ABIReturn {
 /// 8-byte slot at rsp + 8 + 8k, which is also how varargs functions (wsprintfA) walk them.
 /// Returns rsp. (Float arguments in xmm0-3 come with SSE support.)
 pub fn win64_home(ctx: &mut runtime::Context) -> u32 {
-    let sp = ctx.cpu.regs.rsp as u32;
-    let regs = &ctx.cpu.regs;
+    let sp = ctx.cpu64.regs.rsp as u32;
+    let regs = &ctx.cpu64.regs;
     let home = [regs.rcx, regs.rdx, regs.r8, regs.r9];
     for (k, v) in home.into_iter().enumerate() {
         ctx.memory.write::<u64>(sp + 8 + 8 * k as u32, v);

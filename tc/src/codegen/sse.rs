@@ -1,5 +1,5 @@
 //! SSE/SSE2/SSE3: the float math of 64-bit code (x86-64 uses SSE, not x87), and the 128-bit
-//! moves and logic around it. XMM registers are u128s in `ctx.cpu.xmm` (runtime sse.rs); scalar
+//! moves and logic around it. XMM registers are u128s in `ctx.cpu64.xmm` (runtime sse.rs); scalar
 //! ops work on the low lane and keep the rest, packed ops are runtime functions named after the
 //! mnemonic. The integer forms shared with MMX are in mmx.rs.
 
@@ -11,7 +11,7 @@ fn is_xmm(instr: &iced_x86::Instruction, n: u32) -> bool {
 
 fn xmm(reg: iced_x86::Register) -> String {
     format!(
-        "ctx.cpu.xmm[{}]",
+        "ctx.cpu64.xmm[{}]",
         reg as usize - iced_x86::Register::XMM0 as usize
     )
 }

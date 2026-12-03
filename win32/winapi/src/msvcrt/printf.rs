@@ -69,7 +69,7 @@ impl Args {
     /// first). Its return address is at the stack pointer (see the dllexport wrappers).
     pub fn stack(ctx: &Context, index: u32) -> Args {
         let (sp, slot) = if ctx.cpu.long_mode {
-            (ctx.cpu.regs.rsp as u32, 8)
+            (ctx.cpu64.regs.rsp as u32, 8)
         } else {
             (ctx.cpu.regs.esp, 4)
         };

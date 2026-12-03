@@ -23,7 +23,7 @@ fn mmx_reg(reg: iced_x86::Register) -> String {
         MM5 => "ctx.cpu.mmx.mm5".into(),
         MM6 => "ctx.cpu.mmx.mm6".into(),
         MM7 => "ctx.cpu.mmx.mm7".into(),
-        r if r.is_xmm() => format!("ctx.cpu.xmm[{}]", r as usize - XMM0 as usize),
+        r if r.is_xmm() => format!("ctx.cpu64.xmm[{}]", r as usize - XMM0 as usize),
         _ => unreachable!(),
     }
 }

@@ -42,21 +42,22 @@ fn save(ctx: &mut Context, buf: u32, frame: u32) -> i32 {
     let m = &mut ctx.memory;
     let r = &ctx.cpu.regs;
     if ctx.cpu.long_mode {
+        let r64 = &ctx.cpu64.regs;
         m.write::<u64>(buf + x64::FRAME, frame as u64);
-        m.write::<u64>(buf + x64::RBX, r.rbx);
+        m.write::<u64>(buf + x64::RBX, r64.rbx);
         // [rsp] is the builtin's return address: the caller's rsp is above it.
-        m.write::<u64>(buf + x64::RSP, r.rsp + 8);
-        m.write::<u64>(buf + x64::RBP, r.rbp);
-        m.write::<u64>(buf + x64::RSI, r.rsi);
-        m.write::<u64>(buf + x64::RDI, r.rdi);
-        for (i, v) in [r.r12, r.r13, r.r14, r.r15].into_iter().enumerate() {
+        m.write::<u64>(buf + x64::RSP, r64.rsp + 8);
+        m.write::<u64>(buf + x64::RBP, r64.rbp);
+        m.write::<u64>(buf + x64::RSI, r64.rsi);
+        m.write::<u64>(buf + x64::RDI, r64.rdi);
+        for (i, v) in [r64.r12, r64.r13, r64.r14, r64.r15].into_iter().enumerate() {
             m.write::<u64>(buf + x64::R12 + 8 * i as u32, v);
         }
         m.write::<u64>(buf + x64::RIP, r.eip_context as u64);
         m.write::<u32>(buf + x64::MXCSR, 0x1f80);
         m.write::<u16>(buf + x64::FPCSR, 0x27f);
         for i in 0..10 {
-            let x = ctx.cpu.xmm[6 + i];
+            let x = ctx.cpu64.xmm[6 + i];
             m.write::<u128>(buf + x64::XMM6 + 16 * i as u32, x);
         }
     } else {
@@ -100,8 +101,8 @@ pub fn longjmp(ctx: &mut Context, buf: u32, val: i32) -> i32 {
     );
     let val = if val == 0 { 1 } else { val };
     let m = &ctx.memory;
-    let r = &mut ctx.cpu.regs;
     let target = if ctx.cpu.long_mode {
+        let r = &mut ctx.cpu64.regs;
         r.rbx = m.read::<u64>(buf + x64::RBX);
         r.rbp = m.read::<u64>(buf + x64::RBP);
         r.rsi = m.read::<u64>(buf + x64::RSI);
@@ -113,10 +114,11 @@ pub fn longjmp(ctx: &mut Context, buf: u32, val: i32) -> i32 {
         // The wrapper pops the 8-byte return address after this.
         r.rsp = m.read::<u64>(buf + x64::RSP) - 8;
         for i in 0..10 {
-            ctx.cpu.xmm[6 + i] = m.read::<u128>(buf + x64::XMM6 + 16 * i as u32);
+            ctx.cpu64.xmm[6 + i] = m.read::<u128>(buf + x64::XMM6 + 16 * i as u32);
         }
         m.read::<u64>(buf + x64::RIP) as u32
     } else {
+        let r = &mut ctx.cpu.regs;
         r.ebp = m.read::<u32>(buf + x86::EBP);
         r.ebx = m.read::<u32>(buf + x86::EBX);
         r.edi = m.read::<u32>(buf + x86::EDI);

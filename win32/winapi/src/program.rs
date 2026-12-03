@@ -215,6 +215,7 @@ pub fn run(
         redirect: 0,
         unwinding: false,
         depth: 0,
+        cpu64: Default::default(),
     };
     runtime::interrupt::set_max_depth(max_call_depth());
     if host::env_var("THESEUS_THUNKS").as_deref() == Some("0") {

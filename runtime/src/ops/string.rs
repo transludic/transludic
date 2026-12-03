@@ -299,27 +299,27 @@ impl Context {
     }
 
     pub fn movs64(&mut self, size: u32) {
-        let v = self.read_n(self.cpu.regs.rsi, size);
-        self.write_n(self.cpu.regs.rdi, size, v);
+        let v = self.read_n(self.cpu64.regs.rsi, size);
+        self.write_n(self.cpu64.regs.rdi, size, v);
         let step = self.step64(size);
-        self.cpu.regs.rsi = self.cpu.regs.rsi.wrapping_add(step);
-        self.cpu.regs.rdi = self.cpu.regs.rdi.wrapping_add(step);
+        self.cpu64.regs.rsi = self.cpu64.regs.rsi.wrapping_add(step);
+        self.cpu64.regs.rdi = self.cpu64.regs.rdi.wrapping_add(step);
     }
 
     pub fn stos64(&mut self, size: u32) {
-        self.write_n(self.cpu.regs.rdi, size, self.cpu.regs.rax);
-        self.cpu.regs.rdi = self.cpu.regs.rdi.wrapping_add(self.step64(size));
+        self.write_n(self.cpu64.regs.rdi, size, self.cpu64.regs.rax);
+        self.cpu64.regs.rdi = self.cpu64.regs.rdi.wrapping_add(self.step64(size));
     }
 
     pub fn lods64(&mut self, size: u32) {
-        let v = self.read_n(self.cpu.regs.rsi, size);
-        let rax = self.cpu.regs.rax;
-        self.cpu.regs.rax = match size {
+        let v = self.read_n(self.cpu64.regs.rsi, size);
+        let rax = self.cpu64.regs.rax;
+        self.cpu64.regs.rax = match size {
             1 => rax & !0xff | v,
             2 => rax & !0xffff | v,
             _ => v,
         };
-        self.cpu.regs.rsi = self.cpu.regs.rsi.wrapping_add(self.step64(size));
+        self.cpu64.regs.rsi = self.cpu64.regs.rsi.wrapping_add(self.step64(size));
     }
 
     /// Flags of `x - y` at the element size.
@@ -334,24 +334,24 @@ impl Context {
     }
 
     pub fn scas64(&mut self, size: u32) {
-        let mem = self.read_n(self.cpu.regs.rdi, size);
-        self.cmp_n(self.cpu.regs.rax, mem, size);
-        self.cpu.regs.rdi = self.cpu.regs.rdi.wrapping_add(self.step64(size));
+        let mem = self.read_n(self.cpu64.regs.rdi, size);
+        self.cmp_n(self.cpu64.regs.rax, mem, size);
+        self.cpu64.regs.rdi = self.cpu64.regs.rdi.wrapping_add(self.step64(size));
     }
 
     pub fn cmps64(&mut self, size: u32) {
-        let src = self.read_n(self.cpu.regs.rsi, size);
-        let dst = self.read_n(self.cpu.regs.rdi, size);
+        let src = self.read_n(self.cpu64.regs.rsi, size);
+        let dst = self.read_n(self.cpu64.regs.rdi, size);
         self.cmp_n(src, dst, size);
         let step = self.step64(size);
-        self.cpu.regs.rsi = self.cpu.regs.rsi.wrapping_add(step);
-        self.cpu.regs.rdi = self.cpu.regs.rdi.wrapping_add(step);
+        self.cpu64.regs.rsi = self.cpu64.regs.rsi.wrapping_add(step);
+        self.cpu64.regs.rdi = self.cpu64.regs.rdi.wrapping_add(step);
     }
 
     pub fn rep64(&mut self, rep: Rep, func: impl Fn(&mut Context)) {
-        while self.cpu.regs.rcx != 0 {
+        while self.cpu64.regs.rcx != 0 {
             func(self);
-            self.cpu.regs.rcx = self.cpu.regs.rcx.wrapping_sub(1);
+            self.cpu64.regs.rcx = self.cpu64.regs.rcx.wrapping_sub(1);
             match rep {
                 Rep::REPE if !self.cpu.flags.contains(Flags::ZF) => break,
                 Rep::REPNE if self.cpu.flags.contains(Flags::ZF) => break,
@@ -363,8 +363,8 @@ impl Context {
     /// `rep movs` in 64-bit code: one bulk copy when the element loop would do the same (see
     /// rep_movs32). MSVC's x64 memcpy and inlined copies use `rep movsb`.
     pub fn rep_movs64(&mut self, size: u32) {
-        let (s, d) = (self.cpu.regs.rsi, self.cpu.regs.rdi);
-        let n = self.cpu.regs.rcx.saturating_mul(size as u64);
+        let (s, d) = (self.cpu64.regs.rsi, self.cpu64.regs.rdi);
+        let n = self.cpu64.regs.rcx.saturating_mul(size as u64);
         let len = self.memory.bytes.len() as u64;
         if !self.cpu.flags.contains(Flags::DF)
             && s >= 0x1000
@@ -376,9 +376,9 @@ impl Context {
             self.note_copy(d as u32, n as u32, s as u32);
             let (s, d, n) = (s as usize, d as usize, n as usize);
             self.memory.bytes.copy_within(s..s + n, d);
-            self.cpu.regs.rsi += n as u64;
-            self.cpu.regs.rdi += n as u64;
-            self.cpu.regs.rcx = 0;
+            self.cpu64.regs.rsi += n as u64;
+            self.cpu64.regs.rdi += n as u64;
+            self.cpu64.regs.rcx = 0;
             return;
         }
         self.rep64(Rep::REP, |ctx: &mut Context| ctx.movs64(size));
@@ -386,19 +386,19 @@ impl Context {
 
     /// `rep stos` counterpart of `rep_movs64` (MSVC's inlined memset is `rep stosb`).
     pub fn rep_stos64(&mut self, size: u32) {
-        let d = self.cpu.regs.rdi;
-        let n = self.cpu.regs.rcx.saturating_mul(size as u64);
+        let d = self.cpu64.regs.rdi;
+        let n = self.cpu64.regs.rcx.saturating_mul(size as u64);
         if !self.cpu.flags.contains(Flags::DF)
             && d >= 0x1000
             && d.saturating_add(n) <= self.memory.bytes.len() as u64
         {
-            let v = self.cpu.regs.rax.to_le_bytes();
+            let v = self.cpu64.regs.rax.to_le_bytes();
             let dst = &mut self.memory.bytes[d as usize..(d + n) as usize];
             let size = size as usize;
             dst.chunks_exact_mut(size)
                 .for_each(|c| c.copy_from_slice(&v[..size]));
-            self.cpu.regs.rdi += n;
-            self.cpu.regs.rcx = 0;
+            self.cpu64.regs.rdi += n;
+            self.cpu64.regs.rcx = 0;
             return;
         }
         self.rep64(Rep::REP, |ctx: &mut Context| ctx.stos64(size));

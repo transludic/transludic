@@ -51,7 +51,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                     let #arg = f64::from_bits(ctx.memory.read::<u64>(ctx.cpu.regs.esp + #offset));
                 });
                 fetch_args64.push(if xmm < 4 {
-                    quote! { let #arg = f64::from_bits(ctx.cpu.xmm[#xmm] as u64); }
+                    quote! { let #arg = f64::from_bits(ctx.cpu64.xmm[#xmm] as u64); }
                 } else {
                     quote! { let #arg = f64::from_bits(ctx.memory.read::<u64>(sp + #offset64)); }
                 });
@@ -60,7 +60,8 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 v.push(quote! {
                     let #arg = <#ty>::from_abi(ctx.memory.read::<u32>(ctx.cpu.regs.esp + #offset));
                 });
-                fetch_args64.push(quote! { let #arg = f32::from_bits(ctx.cpu.xmm[#xmm] as u32); });
+                fetch_args64
+                    .push(quote! { let #arg = f32::from_bits(ctx.cpu64.xmm[#xmm] as u32); });
                 stack_bytes += 4;
             } else if i == 0 {
                 // The return address: 8 bytes, below 4 GB.
@@ -121,7 +122,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             },
             quote! {
                 let ret = #name(ctx, #(#call_args),*);
-                ctx.cpu.xmm[0] = ret.to_bits() as u128;
+                ctx.cpu64.xmm[0] = ret.to_bits() as u128;
             },
         )
     } else {
@@ -135,7 +136,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             },
             quote! {
                 let ret: ABIReturn = #name(ctx, #(#call_args),*).into();
-                ctx.cpu.regs.rax = ret.to_abi_return64();
+                ctx.cpu64.regs.rax = ret.to_abi_return64();
             },
         )
     };
@@ -169,7 +170,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 #trace
             }
             #set_ret64
-            ctx.cpu.regs.rsp += 8;
+            ctx.cpu64.regs.rsp += 8;
             ctx.indirect32(return_addr)
         }
     }

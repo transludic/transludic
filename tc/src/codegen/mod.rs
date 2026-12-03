@@ -59,16 +59,16 @@ fn reg64_name(r: iced_x86::Register) -> String {
     format!("{:?}", r.full_register()).to_ascii_lowercase()
 }
 
-/// 64-bit code: a register read. Registers live in the u64 fields rax..r15.
+/// 64-bit code: a register read. Registers live in the u64 fields rax..r15 of ctx.cpu64.regs.
 fn get_reg64(r: iced_x86::Register) -> String {
     use iced_x86::Register::*;
     let n = reg64_name(r);
     match r {
-        AH | CH | DH | BH => format!("((ctx.cpu.regs.{n} >> 8) as u8)"),
-        r if r.is_gpr64() => format!("ctx.cpu.regs.{n}"),
-        r if r.is_gpr32() => format!("(ctx.cpu.regs.{n} as u32)"),
-        r if r.is_gpr16() => format!("(ctx.cpu.regs.{n} as u16)"),
-        r if r.is_gpr8() => format!("(ctx.cpu.regs.{n} as u8)"),
+        AH | CH | DH | BH => format!("((ctx.cpu64.regs.{n} >> 8) as u8)"),
+        r if r.is_gpr64() => format!("ctx.cpu64.regs.{n}"),
+        r if r.is_gpr32() => format!("(ctx.cpu64.regs.{n} as u32)"),
+        r if r.is_gpr16() => format!("(ctx.cpu64.regs.{n} as u16)"),
+        r if r.is_gpr8() => format!("(ctx.cpu64.regs.{n} as u8)"),
         r => todo!("{r:?} in 64-bit code"),
     }
 }
@@ -80,13 +80,13 @@ fn set_reg64(r: iced_x86::Register, expr: String) -> String {
     let n = reg64_name(r);
     let merge = |ty: &str, mask: &str, shift: &str| {
         format!(
-            "{{ let v: {ty} = {expr}; ctx.cpu.regs.{n} = ctx.cpu.regs.{n} & !{mask} | (v as u64){shift}; }}"
+            "{{ let v: {ty} = {expr}; ctx.cpu64.regs.{n} = ctx.cpu64.regs.{n} & !{mask} | (v as u64){shift}; }}"
         )
     };
     match r {
         AH | CH | DH | BH => merge("u8", "0xff00", " << 8"),
-        r if r.is_gpr64() => format!("ctx.cpu.regs.{n} = {expr};"),
-        r if r.is_gpr32() => format!("ctx.cpu.regs.{n} = {{ let v: u32 = {expr}; v as u64 }};"),
+        r if r.is_gpr64() => format!("ctx.cpu64.regs.{n} = {expr};"),
+        r if r.is_gpr32() => format!("ctx.cpu64.regs.{n} = {{ let v: u32 = {expr}; v as u64 }};"),
         r if r.is_gpr16() => merge("u16", "0xffff", ""),
         r if r.is_gpr8() => merge("u8", "0xff", ""),
         r => todo!("{r:?} in 64-bit code"),
@@ -210,7 +210,7 @@ impl<'a> CodeGen<'a> {
         let mut expr = Vec::new();
         match instr.memory_segment() {
             CS | DS | ES | SS | None => {}
-            GS => expr.push(format!("(ctx.cpu.regs.gs_base as {ty})")),
+            GS => expr.push(format!("(ctx.cpu64.regs.gs_base as {ty})")),
             r => todo!("{r:?} in {instr}"),
         }
         if instr.memory_base() != None {

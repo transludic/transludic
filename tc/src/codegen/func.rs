@@ -376,12 +376,17 @@ fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
     if needs_sync(&out) {
         // Rare instructions implemented as Context methods (string ops, cpuid, enter/leave,
         // pushad...): run them on the real CPU state. Inner text keeps using ctx.cpu.
-        let w = if long_mode() { "64" } else { "" };
+        let (w, cpu) = if long_mode() {
+            ("64", "cpu64")
+        } else {
+            ("", "cpu")
+        };
         return format!(
-            "regs.spill{w}(&mut ctx.cpu.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload{w}(&ctx.cpu.regs); flags = LFlags::from_flags(ctx.cpu.flags);\n"
+            "regs.spill{w}(&mut ctx.{cpu}.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload{w}(&ctx.{cpu}.regs); flags = LFlags::from_flags(ctx.cpu.flags);\n"
         );
     }
     out.replace("ctx.memory.", "mem.")
+        .replace("ctx.cpu64.regs", "regs")
         .replace("ctx.cpu.regs", "regs")
         .replace(
             "ctx.cpu.flags = Flags::from_bits_retain(",
@@ -816,7 +821,7 @@ impl<'a> CodeGen<'a> {
     fn spill(&self, mode: &FnMode) -> String {
         let mut s = "regs.spill(&mut ctx.cpu.regs);".to_string();
         if long_mode() {
-            s = "regs.spill64(&mut ctx.cpu.regs);".to_string();
+            s = "regs.spill64(&mut ctx.cpu64.regs);".to_string();
         }
         if self.abi_trust {
             s = "regs.spill_volatile(&mut ctx.cpu.regs);".to_string();
@@ -832,7 +837,7 @@ impl<'a> CodeGen<'a> {
     fn reload(&self, mode: &FnMode) -> String {
         let mut s = "regs.reload(&ctx.cpu.regs);".to_string();
         if long_mode() {
-            s = "regs.reload64(&ctx.cpu.regs);".to_string();
+            s = "regs.reload64(&ctx.cpu64.regs);".to_string();
         } else if self.abi_trust {
             s = "regs.reload_volatile(&ctx.cpu.regs);".to_string();
         } else if std::env::var("TC_ABI").as_deref() == Ok("check") {
@@ -909,6 +914,7 @@ impl<'a> CodeGen<'a> {
         let (lo, hi) = self.frame.borrow().as_ref().map(|f| (f.lo, f.hi)).unwrap();
         let addr = self
             .gen_addr_raw(x)
+            .replace("ctx.cpu64.regs", "regs")
             .replace("ctx.cpu.regs", "regs")
             .replace("ctx.memory.", "mem.");
         format!(
@@ -923,7 +929,7 @@ impl<'a> CodeGen<'a> {
     fn spill_full(&self, mode: &FnMode) -> String {
         let mut s = "regs.spill(&mut ctx.cpu.regs);".to_string();
         if long_mode() {
-            s = "regs.spill64(&mut ctx.cpu.regs);".to_string();
+            s = "regs.spill64(&mut ctx.cpu64.regs);".to_string();
         }
         if mode.mmx {
             s.push_str(" mmx.spill(&mut ctx.cpu.mmx);");
@@ -1068,6 +1074,7 @@ impl<'a> CodeGen<'a> {
         let (a, b) = (self.get_op(cmp, 0), self.get_op(cmp, 1));
         let mut cond = format!("((({a}) as i{size}) {op} (({b}) as i{size}))")
             .replace("ctx.memory.", "mem.")
+            .replace("ctx.cpu64.regs", "regs")
             .replace("ctx.cpu.regs", "regs");
         if std::env::var("TC_CMP").as_deref() == Ok("check") {
             let flags = jcc_cond(m)?;
@@ -1135,7 +1142,8 @@ impl<'a> CodeGen<'a> {
             OpKind::Register => get_reg(instr.iced.op0_register()),
             k => format!("todo!(\"indirect target {k:?}\")"),
         };
-        expr.replace("ctx.cpu.regs", "regs")
+        expr.replace("ctx.cpu64.regs", "regs")
+            .replace("ctx.cpu.regs", "regs")
     }
 
     fn gen_func_block(
@@ -1623,8 +1631,14 @@ impl<'a> CodeGen<'a> {
         } else {
             "LFlags::default()".to_string()
         };
-        let entry = if long_mode() { "entry64" } else { "entry" };
-        self.line(format!("let mut regs = Regs::{entry}(&ctx.cpu.regs); let mut flags = {flags}; let mut pc = entry;"));
+        let entry = if long_mode() {
+            "Regs64::entry64(&ctx.cpu64.regs)"
+        } else {
+            "Regs::entry(&ctx.cpu.regs)"
+        };
+        self.line(format!(
+            "let mut regs = {entry}; let mut flags = {flags}; let mut pc = entry;"
+        ));
         // Guest memory never moves, so a local handle keeps its base, length and null-page
         // setting in registers instead of reloading them from ctx after every guest store.
         self.line("let mut mem = ctx.memory.unsafe_clone();");

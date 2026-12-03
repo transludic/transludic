@@ -3,7 +3,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::codemap::{self, Index};
-use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
+use crate::{
+    Cont, ContFn, Flags, FuncFn, Memory, Regs, Regs64, SegOfs, fpu::FPU, mmx::MMX, segofs,
+};
 
 #[derive(Default, Clone)]
 pub struct CPU {
@@ -12,19 +14,30 @@ pub struct CPU {
     pub fpu: FPU,
     pub mmx: MMX,
     pub real_mode: bool,
-    /// Running 64-bit (x86-64) code: registers are rax..r15, stack slots 8 bytes, builtins
-    /// take the Win64 convention.
+    /// Running 64-bit (x86-64) code (its registers are in `Context::cpu64`): stack slots 8
+    /// bytes, builtins take the Win64 convention.
     pub long_mode: bool,
-    /// SSE registers xmm0-15 (64-bit code; see sse.rs).
+}
+
+/// 64-bit (x86-64) code's own state: rax..r15 and gs_base, and xmm0-15 (see sse.rs). Kept out
+/// of `CPU`, at the end of `Context`, so that 32-bit code's state keeps main's layout.
+#[derive(Clone)]
+pub struct Cpu64 {
+    pub regs: Regs64,
     pub xmm: [u128; 16],
+}
+
+impl Default for Cpu64 {
+    fn default() -> Self {
+        Cpu64 {
+            regs: Regs64::default(),
+            xmm: [0; 16],
+        }
+    }
 }
 
 impl CPU {
     pub fn dump(&self) {
-        if self.long_mode {
-            self.regs.dump64();
-            return;
-        }
         self.regs.dump();
         if self.real_mode {
             self.regs.dump_segments();
@@ -71,34 +84,41 @@ impl Default for BlockCache {
     }
 }
 
+/// `repr(C)`, in the order rustc chose for main's (32-bit only) Context in wasm, with the
+/// 64-bit state last: what 32-bit code touches on every call (`cpu`, `depth`, the dispatch
+/// cache) stays at main's offsets. Rustc's own order put `cpu64` among the 16-byte-aligned
+/// fields and moved everything after it.
+#[repr(C)]
 pub struct Context {
-    pub cpu: CPU,
-    pub thread_handle: u32,
-    pub thread_id: u32,
+    /// Small direct-mapped cache for `dispatch`.
+    pub func_cache: [(u32, Option<Target>); FUNC_CACHE],
     // TODO: we currently use a single leaked static memory to allow it to be shared between threads.
     pub memory: Memory<'static>,
+    pub cpu: CPU,
+    pub recent: [ContFn; 4],
     pub blocks: &'static [(u32, ContFn)],
     /// Function mode: block address -> containing translated function (see EXEData::funcs).
     pub funcs: &'static [(u32, FuncFn)],
+    pub thread_handle: u32,
+    pub thread_id: u32,
     pub cache: RefCell<BlockCache>,
-    /// Small direct-mapped cache for `dispatch`.
-    pub func_cache: [(u32, Option<Target>); FUNC_CACHE],
-    pub recent: [ContFn; 4],
     /// The pc of the Cont the trampoline is about to run (see `Cont`).
     pub cont_pc: u32,
     /// Set by a builtin that transfers control somewhere other than its return address
     /// (exception dispatch, longjmp); translated code checks it after every builtin call.
     pub redirect: u32,
-    /// Set while a non-local transfer (a return to an unexpected address, or a builtin
-    /// redirect) propagates up through translated frames, so that only the innermost frame
-    /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
-    pub unwinding: bool,
     /// Translated calls currently nested as host calls. A call made at `interrupt::max_depth()`
     /// returns its target to the trampoline instead (see tc's call codegen), unwinding the host
     /// stack: every frame's state is in ctx and guest memory, and the trampoline resumes callers
     /// at their return addresses. This bounds host stack use in deep guest recursion (a browser
     /// worker has about half a megabyte of stack), and serves interrupts (see interrupt.rs).
     pub depth: u32,
+    /// Set while a non-local transfer (a return to an unexpected address, or a builtin
+    /// redirect) propagates up through translated frames, so that only the innermost frame
+    /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
+    pub unwinding: bool,
+    /// 64-bit code's registers (unused by 32-bit code).
+    pub cpu64: Cpu64,
 }
 
 /// Entries in the direct-mapped cache of function entry points (Context::dispatch). A miss
@@ -338,7 +358,11 @@ impl Context {
     }
 
     pub fn dump(&self) {
-        self.cpu.dump();
+        if self.cpu.long_mode {
+            self.cpu64.regs.dump64();
+        } else {
+            self.cpu.dump();
+        }
         if self.cpu.real_mode {
             self.dump_stack16();
         } else {

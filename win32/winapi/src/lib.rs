@@ -136,6 +136,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
         redirect: 0,
         unwinding: false,
         depth: 0,
+        cpu64: Default::default(),
     };
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());
     ctx.cpu.regs = regs;

@@ -314,7 +314,7 @@ fn varargs_slot(ctx: &Context) -> u32 {
 /// address, then one slot per argument.
 fn varargs_sp(ctx: &Context) -> u32 {
     if ctx.cpu.long_mode {
-        ctx.cpu.regs.rsp as u32
+        ctx.cpu64.regs.rsp as u32
     } else {
         ctx.cpu.regs.esp
     }
