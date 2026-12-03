@@ -5,6 +5,10 @@
 //!
 //! ```ignore
 //! pub fn f_X(ctx: &mut Context, entry: u32) -> u32 {
+//!     if ctx.depth >= runtime::max_depth() { return entry; } // see gen_wrapper
+//!     ctx.depth += 1; let r = f_X_b(ctx, entry); ctx.depth -= 1; r
+//! }
+//! fn f_X_b(ctx: &mut Context, entry: u32) -> u32 {
 //!     let mut regs = Regs::entry(&ctx.cpu.regs); // registers and flags live in locals
 //!     let mut flags = LFlags::from_flags(ctx.cpu.flags);
 //!     let mut pc = entry;
@@ -1257,7 +1261,7 @@ impl<'a> CodeGen<'a> {
             FlowControl::Call | FlowControl::IndirectCall => {
                 // Guarded direct calls (guards.rs): (expected target, call, registers it changes).
                 let mut guards: Vec<(u32, String, u8)> = Vec::new();
-                let (call, target, changes) = match (
+                let (call, changes) = match (
                     flow,
                     near_target(&last.iced).map(|t| resolve_call(blocks, t)),
                 ) {
@@ -1271,7 +1275,6 @@ impl<'a> CodeGen<'a> {
                             }
                             (
                                 format!("{}(ctx, {t:#x})", Self::func_name(o)),
-                                format!("{t:#x}"),
                                 // A call into the middle of a function: its summary doesn't apply.
                                 if part.split.contains_key(&o) || t != o {
                                     0xff
@@ -1280,7 +1283,7 @@ impl<'a> CodeGen<'a> {
                                 },
                             )
                         }
-                        None => (format!("ctx.dispatch({t:#x})"), format!("{t:#x}"), 0xff),
+                        None => (format!("ctx.dispatch({t:#x})"), 0xff),
                     },
                     _ => {
                         let t = self.indirect_target(last);
@@ -1309,14 +1312,10 @@ impl<'a> CodeGen<'a> {
                                 guards.push(g);
                             }
                         }
-                        (
-                            "ctx.dispatch(target)".to_string(),
-                            "target".to_string(),
-                            0xff,
-                        )
+                        ("ctx.dispatch(target)".to_string(), 0xff)
                     }
                 };
-                let mut reload = format!("ctx.depth -= 1; {}", self.reload_after(mode, changes));
+                let mut reload = self.reload_after(mode, changes);
                 let mut check = self.regmask_check(mode, last.iced.ip32(), changes);
                 let mut call = call;
                 if !guards.is_empty() {
@@ -1330,7 +1329,7 @@ impl<'a> CodeGen<'a> {
                             format!("if r == {next:#x} {{ {check} }}")
                         };
                         format!(
-                            "{{ let r = {call}; ctx.depth -= 1; {} {check} r }}",
+                            "{{ let r = {call}; {} {check} r }}",
                             self.reload_after(mode, w)
                         )
                     };
@@ -1352,12 +1351,11 @@ impl<'a> CodeGen<'a> {
                 } else {
                     ""
                 };
-                // Too deep: let the trampoline make the call (see Context::depth).
+                // The depth check (see Context::depth) is the callee's: gen_wrapper.
                 let slots = self.frame_reload(last.iced.ip32());
                 let abi = self.abi_after(last.iced.ip32());
                 self.line(format!(
-                    "if ctx.depth >= runtime::max_depth() {{ return {target}; }} \
-                     ctx.depth += 1; let ret = {call}; \
+                    "let ret = {call}; \
                      {reload} if ret != {next:#x} {{ {unwind}return ret; }} {check} {abi} {slots}"
                 ));
                 if let Some(plan) = &mode.fpu {
@@ -1699,7 +1697,7 @@ impl<'a> CodeGen<'a> {
             );
         }
         self.line(format!(
-            "#[allow(unused_labels)]\npub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{"
+            "#[allow(unused_labels)]\n#[inline(always)]\nfn {name}_b(ctx: &mut Context, entry: u32) -> u32 {{"
         ));
         self.gen_hook(f);
         if !layout.inner.is_empty() {
@@ -1777,6 +1775,7 @@ impl<'a> CodeGen<'a> {
         mut mode: FnMode,
     ) {
         let start = self.buf.len();
+        self.gen_wrapper(f, blocks);
         if self.gen_structured(f, part, blocks, &mut mode).is_none() {
             self.gen_dispatcher(f, part, blocks, &mode);
         }
@@ -1803,6 +1802,31 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// f_X itself, around its body f_X_b: the depth check (Context::depth, interrupt.rs). A call
+    /// it refuses returns its own entry, which every frame hands upward like a return elsewhere,
+    /// and the trampoline (enter_func) serves the interrupt and calls it again. Checked here, once
+    /// per function, rather than at each of the 64k call sites in Deus Ex: that was 7% of the
+    /// wasm. A leaf (no calls) still checks, for interrupts, but adds no host stack frames to
+    /// count beyond its own.
+    fn gen_wrapper(&mut self, f: &Func, blocks: &HashMap<u32, Block>) {
+        let leaf = f.blocks.iter().all(|b| {
+            blocks
+                .get(b)
+                .and_then(instrs)
+                .is_none_or(|i| i.iter().all(|x| x.iced.mnemonic() != Mnemonic::Call))
+        });
+        let name = Self::func_name(f.entry);
+        let body = if leaf {
+            format!("{name}_b(ctx, entry)")
+        } else {
+            format!("ctx.depth += 1; let r = {name}_b(ctx, entry); ctx.depth -= 1; r")
+        };
+        self.line(format!(
+            "pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ \
+             if ctx.depth >= runtime::max_depth() {{ return entry; }} {body} }}"
+        ));
+    }
+
     /// The dispatcher form: `loop { match pc { ... } }` over every block.
     fn gen_dispatcher(
         &mut self,
@@ -1812,7 +1836,7 @@ impl<'a> CodeGen<'a> {
         mode: &FnMode,
     ) {
         self.line(format!(
-            "pub fn {}(ctx: &mut Context, entry: u32) -> u32 {{",
+            "#[inline(always)]\nfn {}_b(ctx: &mut Context, entry: u32) -> u32 {{",
             Self::func_name(f.entry)
         ));
         self.gen_hook(f);
