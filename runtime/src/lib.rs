@@ -181,6 +181,22 @@ fn slot_mismatch(ip: u32, local: u64, mem: u64) -> ! {
     panic!("lifted frame slot read at {ip:#x}: local {local:#x}, memory {mem:#x}");
 }
 
+/// tc TC_CMP=check: a signed jcc after `cmp`, translated to a direct compare (`direct`), must
+/// branch as the flags (SF == OF) do. Each newly reached jcc is printed, as coverage.
+#[inline(never)]
+pub fn check_cmp(direct: bool, flags: bool, ip: u32) -> bool {
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if direct != flags {
+        panic!("signed jcc at {ip:#x}: direct compare {direct}, flags {flags}");
+    }
+    let mut seen = SEEN.lock().unwrap();
+    if seen.insert(ip) {
+        eprintln!("cmp check: {ip:#x} agrees ({} jcc so far)", seen.len());
+    }
+    direct
+}
+
 /// tc TC_ABI=check: a call returned with a callee-saved register (ebx, esi, edi, ebp)
 /// changed, which `--abi-trust` code would get wrong. Reported once per call site.
 /// tc TC_REGMASK=check: after the call at `ip`, the registers in `mask` (eax ecx edx ebx esp
