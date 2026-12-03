@@ -25,6 +25,7 @@ mod point;
 pub mod program;
 mod ptr;
 mod rect;
+mod resample;
 pub mod shell32;
 pub mod trace;
 pub mod user32;

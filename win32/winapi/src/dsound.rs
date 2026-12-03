@@ -23,6 +23,7 @@ use crate::{
     heap::Heap,
     kernel32,
     locked_state::LockedState,
+    resample::{self, Filter},
 };
 
 /// Set THESEUS_DSOUND_WAV to a path to dump the mixed output there, for
@@ -151,9 +152,17 @@ impl Buffer {
         if frames == 0.0 {
             return (0, 0);
         }
+        // The first frame the mixer hasn't read: resampling reads a few past the cursor.
         let mut read = self.cursor.ceil();
+        if self.format.rate != HOST_RATE {
+            read += resample::lookahead(self.format.rate, HOST_RATE) as f64;
+        }
         if read >= frames {
-            read = if self.looping { 0.0 } else { frames - 1.0 };
+            read = if self.looping {
+                read.rem_euclid(frames)
+            } else {
+                frames - 1.0
+            };
         }
         let mut play = self.cursor;
         if self.playing {
@@ -202,30 +211,90 @@ impl Buffer {
         }
     }
 
-    /// The sample pair at the current cursor, in i16 scale, interpolated
-    /// between the frames it falls between.
+    /// Mix this buffer's next frames into `out` at its volume and pan. A one-shot that reaches
+    /// its end stops and rewinds, so playing it again starts it over rather than replaying the
+    /// silence past its end.
     ///
-    /// These sounds are recorded at 11 or 22 kHz and play out at 44.1, so most
-    /// output samples land between two source frames. Repeating the nearer one
-    /// instead — the obvious thing — turns each source sample into a little
-    /// staircase, and those steps are audible as a gritty edge on every sound.
-    fn sample(&self, mem: &Memory) -> (f32, f32) {
-        let index = self.cursor.floor();
-        let frac = (self.cursor - index) as f32;
-        let current = self.frame_at(mem, index as u32);
-        let next_index = index + 1.0;
-        let next = if next_index < self.frame_count() {
-            self.frame_at(mem, next_index as u32)
-        } else if self.looping {
-            // The frame after the last is the first one again.
-            self.frame_at(mem, 0)
-        } else {
-            // A one-shot ends here; hold rather than interpolate into
-            // whatever memory follows the buffer.
-            current
-        };
-        let blend = |a: i32, b: i32| a as f32 + (b - a) as f32 * frac;
-        (blend(current.0, next.0), blend(current.1, next.1))
+    /// At a rate other than the host's, `filter` resamples it (resample.rs). Its frames for this
+    /// chunk are decoded into `scratch` first: each output reads 32 or more of them.
+    fn mix(
+        &mut self,
+        mem: &Memory,
+        out: &mut [(f32, f32)],
+        filter: &Filter,
+        scratch: &mut [Vec<f32>; 2],
+    ) {
+        let frames = self.frame_count();
+        let step = self.format.rate as f64 / HOST_RATE as f64;
+        let (left_gain, right_gain) = self.gains();
+        if step == 1.0 && self.cursor.fract() == 0.0 {
+            // The host's rate: the frames as they are.
+            for slot in out.iter_mut() {
+                if self.cursor >= frames {
+                    if !self.looping {
+                        self.playing = false;
+                        self.cursor = 0.0;
+                        return;
+                    }
+                    self.cursor %= frames;
+                }
+                let (left, right) = self.frame_at(mem, self.cursor as u32);
+                slot.0 += left as f32 * left_gain;
+                slot.1 += right as f32 * right_gain;
+                self.cursor += 1.0;
+                self.mixed += 1.0;
+            }
+            return;
+        }
+
+        // The frames the outputs read, from the filter's span before the cursor's frame to its
+        // span past the last output's. Frames from before this Play read as silence: neither
+        // what a looping buffer holds at its end nor memory before a one-shot is part of the
+        // sound. Past a one-shot's end is silence too, so it decays rather than stops dead.
+        let first = self.cursor.floor() - filter.before() as f64;
+        let count = ((out.len() - 1) as f64 * step + self.cursor.fract()) as usize + filter.taps;
+        let played_from = (self.cursor - self.mixed).floor();
+        let stereo = self.format.channels >= 2;
+        for s in scratch.iter_mut() {
+            s.clear();
+        }
+        for i in 0..count {
+            let at = first + i as f64;
+            let (left, right) = if at < played_from || (!self.looping && at >= frames) {
+                (0, 0)
+            } else {
+                self.frame_at(mem, at.rem_euclid(frames) as u32)
+            };
+            scratch[0].push(left as f32);
+            if stereo {
+                scratch[1].push(right as f32);
+            }
+        }
+
+        let start = self.cursor.floor();
+        for slot in out.iter_mut() {
+            if self.cursor >= frames && !self.looping {
+                self.playing = false;
+                self.cursor = 0.0;
+                return;
+            }
+            // (A looping buffer's cursor wraps after the chunk: scratch is in unwrapped frames.)
+            let k = (self.cursor.floor() - start) as usize;
+            let frac = self.cursor.fract();
+            let left = filter.apply(&scratch[0][k..], frac);
+            let right = if stereo {
+                filter.apply(&scratch[1][k..], frac)
+            } else {
+                left
+            };
+            slot.0 += left * left_gain;
+            slot.1 += right * right_gain;
+            self.cursor += step;
+            self.mixed += step;
+        }
+        if self.looping && self.cursor >= frames {
+            self.cursor %= frames;
+        }
     }
 }
 
@@ -235,6 +304,10 @@ struct State {
     /// Heap holding the buffers' PCM data.
     heap: Option<Heap>,
     write: Option<WavWrite>,
+    /// Resampling filters by source rate (all rates below the host's share one, see
+    /// `mix_chunk`), and the frames a buffer's chunk reads.
+    filters: HashMap<u32, Filter>,
+    scratch: [Vec<f32>; 2],
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -252,6 +325,8 @@ fn init() {
             stream: None,
             heap: None,
             write: wav_debug_path().map(|path| WavWrite::new(&path)),
+            filters: HashMap::default(),
+            scratch: Default::default(),
         });
     }
 }
@@ -288,27 +363,14 @@ impl State {
             if !buffer.playing || buffer.primary || buffer.size == 0 {
                 continue;
             }
-            let frames = buffer.frame_count();
-            let step = buffer.format.rate as f64 / HOST_RATE as f64;
-            let (left_gain, right_gain) = buffer.gains();
-            for slot in mixed.iter_mut() {
-                if buffer.cursor >= frames {
-                    if !buffer.looping {
-                        // Reaching the end stops playback and rewinds, so
-                        // playing the same sound again starts it over rather
-                        // than replaying the silence past its end.
-                        buffer.playing = false;
-                        buffer.cursor = 0.0;
-                        break;
-                    }
-                    buffer.cursor %= frames;
-                }
-                let (left, right) = buffer.sample(mem);
-                slot.0 += left * left_gain;
-                slot.1 += right * right_gain;
-                buffer.cursor += step;
-                buffer.mixed += step;
-            }
+            // Upsampling filters depend only on the source's Nyquist frequency relative to its
+            // rate, so every rate up to the host's shares one; downsampling ones are per rate.
+            let rate = buffer.format.rate.max(HOST_RATE);
+            let filter = self
+                .filters
+                .entry(rate)
+                .or_insert_with(|| Filter::new(rate, HOST_RATE));
+            buffer.mix(mem, mixed, filter, &mut self.scratch);
         }
 
         let mut bytes = Vec::with_capacity(frames * HOST_FRAME_BYTES as usize);
