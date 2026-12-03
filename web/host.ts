@@ -123,6 +123,15 @@ class MessageQueue implements PadSink {
           if (!tap) return;
           // Jitter within a few pixels of where the finger landed is still a tap.
           if (!tap.moved && Math.hypot(x - tap.from[0], y - tap.from[1]) < TOUCH_SLOP) return;
+          if (!tap.moved && this.dragPresses && !tap.held) {
+            // Press where the finger landed (the cursor is there), and move a step later, so the
+            // game sees the press before the drag.
+            clearTimeout(tap.press);
+            tap.moved = tap.held = true;
+            this.touch(() => this.touchButton(true), 0);
+            this.touch(() => this.pointerTo(x, y, false));
+            return;
+          }
           tap.moved = true;
           this.touch(() => this.pointerTo(x, y, false), 0);
         } else {
@@ -200,6 +209,9 @@ class MessageQueue implements PadSink {
   private tap: { from: [number, number]; moved: boolean; held: boolean; press: number } | undefined;
   /** Whether a second finger on the game's canvas sends Escape. */
   secondFingerEscape = true;
+  /** A finger that moves holds the left button from where it landed (Program.dragPresses), so a
+   * drag drags at once (a strategy game's selection box) instead of only moving the cursor. */
+  dragPresses = false;
   /** The finger on the game's canvas (RELATIVE), by pointerId. */
   private finger: number | undefined;
   /** The left button, pressed or released by touch, where the game's cursor is. */
@@ -620,7 +632,8 @@ class Host implements exe.WasmHost {
 /// Programs to run, chosen with `?exe=`, with their start parameters.
 /// `files`: the program's file tree, from URL `base`, listed in JSON at URL `index`
 /// ([path, size, hash] for each file, see opfs.ts).
-type Program = { env?: [string, string][]; files?: { index: string; base: string } };
+/// `dragPresses`: on touch, a drag holds the left button from the start (see MessageQueue).
+type Program = { env?: [string, string][]; files?: { index: string; base: string }; dragPresses?: boolean };
 const PROGRAMS = new Map<string, Program>([
   // Deus Ex (deusex-web): the game files are served from public/dx, listed in dx-index.json,
   // and read when the game opens them (see Host.read_file).
@@ -638,6 +651,8 @@ const PROGRAMS = new Map<string, Program>([
   // ra-index.json.
   ["rap_prog", {
     files: { index: "/ra-index.json", base: "/ra" },
+    // Dragging draws the selection box; moving the cursor alone does nothing in Red Alert.
+    dragPresses: true,
     env: [
       ["THESEUS_CMDLINE", "C:\\WESTWOOD\\REDALERT\\RA95.EXE"],
       ["THESEUS_CDROM", "D,CD1,CD1"],
@@ -688,6 +703,7 @@ async function main() {
     return;
   }
   new Gamepads(layoutFor(name), host.messageQueue);
+  host.messageQueue.dragPresses = program.dragPresses ?? false;
   const touchLayout = touchLayoutFor(name);
   if (touchLayout) new TouchControls(touchLayout, host.messageQueue);
 
