@@ -373,7 +373,7 @@ class Host implements exe.WasmHost {
     const surface = document.createElement("canvas");
     surface.width = width;
     surface.height = height;
-    document.body.appendChild(surface);
+    // Off the page: surfaces are drawn into the window (render), never shown themselves.
 
     const id = this.nextSurface++;
     this.surfaces.set(id, surface);
@@ -382,7 +382,8 @@ class Host implements exe.WasmHost {
 
   create_window(_title: string, width: number, height: number): number {
     this.window_ = document.createElement("canvas");
-    this.window_.className = "window";
+    // Full screen and letterboxed, like a GL game's canvas (index.html canvas.game).
+    this.window_.className = "window game";
     this.window_.width = width;
     this.window_.height = height;
     document.body.appendChild(this.window_);
