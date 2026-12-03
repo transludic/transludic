@@ -71,6 +71,17 @@ export class Telemetry {
     this.post(false);
   }
 
+  /** A sample of the caller's own (testrun.ts), posted with the next batch, or now with `post`. */
+  sample(sample: Sample, post = false): void {
+    this.push(sample);
+    if (post) void this.post(false);
+  }
+
+  /** Post what is queued now, and wait for the server to take it. */
+  async flush(): Promise<void> {
+    await this.post(false);
+  }
+
   /** Text the program logged (the page's console). */
   write(text: string): void {
     this.log += text;
@@ -138,13 +149,13 @@ export class Telemetry {
     this.queue.push({ t: Math.round(performance.now()), ...sample });
   }
 
-  private post(final: boolean): void {
+  private post(final: boolean): Promise<void> | undefined {
     if (!this.queue.length) return;
     const body = JSON.stringify({ session: this.session, samples: this.queue });
     this.queue = [];
     if (final) navigator.sendBeacon(this.url, body);
     // keepalive (so a post survives navigation) only takes bodies under 64 KiB.
-    else fetch(this.url, { method: "POST", body, keepalive: body.length < 60000 }).catch(() => {});
+    else return fetch(this.url, { method: "POST", body, keepalive: body.length < 60000 }).then(() => {}, () => {});
   }
 }
 

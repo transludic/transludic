@@ -8,6 +8,7 @@ import { TouchControls, touchLayoutFor } from "./touchui.js";
 import { ProgramFiles } from "./opfs.js";
 import { WebGL } from "./webgl.js";
 import { Telemetry } from "./telemetry.js";
+import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
@@ -494,6 +495,14 @@ class Host implements exe.WasmHost {
     return new Promise((ok) => this.captures.push(ok));
   }
 
+  /** Failures, memory and coverage for test runs (testrun.ts). */
+  testRun: TestRun | undefined;
+
+  /** A report from the program or the worker (host's `report`, worker.ts): see testrun.ts. */
+  report(kind: string, json: string): void {
+    this.testRun?.report(kind, json);
+  }
+
   /** An error in the worker (worker.ts): a panic's message, the trap that ended the program. */
   worker_error(text: string): void {
     // The first few: a program that logs errors in a loop would flood the telemetry.
@@ -966,6 +975,7 @@ async function main() {
     document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
   }
   const name = params.get("exe") ?? "mine";
+  host.testRun = new TestRun(memory, name, telemetry);
   const program = PROGRAMS.get(name);
   if (!program) {
     document.body.innerText = `no such program ${name}`;

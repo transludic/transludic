@@ -39,6 +39,8 @@ type Command = { id: number } & (
   | { op: "touch"; steps: Touch[] }
   | { op: "shot" }
   | { op: "stats" }
+  | { op: "coverage" }
+  | { op: "failures" }
   | { op: "reload"; search?: string }
 );
 
@@ -171,8 +173,16 @@ export class Remote {
           files: g.fileStats,
           audio: g.audioStats,
           frames: g.renderStats,
+          wasmMB: g.theseusMemoryMB?.(),
+          failures: g.theseusFailures?.length,
         };
       }
+      // Test runs (testrun.ts): a coverage build's blocks run so far (null in other builds), and
+      // the program's failures.
+      case "coverage":
+        return (globalThis as any).theseusCoverage?.() ?? null;
+      case "failures":
+        return (globalThis as any).theseusFailures ?? [];
       case "reload":
         return; // after the result is posted (run)
     }

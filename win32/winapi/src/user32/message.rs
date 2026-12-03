@@ -505,6 +505,7 @@ pub fn PeekMessageA(
     // tasks, and keep the audio mixer fed, in case the app renders without flipping.
     crate::winmm::run_timers(ctx);
     crate::dsound::pump(ctx);
+    crate::crash::poll(ctx);
 
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
@@ -573,6 +574,7 @@ pub fn GetMessageW(
     _wMsgFilterMax: u32,
 ) -> i32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    crate::crash::poll(ctx);
     if ctx.thread_id != MAIN_THREAD_ID {
         let msg = read_thread_message(ctx.thread_id);
         lpMsg.write(&mut ctx.memory, msg).unwrap();

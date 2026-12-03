@@ -1,0 +1,449 @@
+//! Test runs: what unattended runs looking for crashes (the tours) and tools/coverage_report.py
+//! need from the program.
+//!
+//! **Failures.** Each panic is reported once as a JSON object through `host::report("fail")`:
+//! natively a `THESEUS_FAIL {json}` line on stderr, on the web a message to the page, which
+//! prints the same line on its console and posts it to telemetry (web/testrun.ts). Fields:
+//! - `kind`: "unknown-addr" (a jump or call to code tc never found; `addr` is the target),
+//!   "panic" (any other Rust panic, `api` naming an unimplemented import), "exit" (ExitProcess,
+//!   with `code`), "fatal" (the program's own fatal error box, MessageBoxA/W). The page adds
+//!   "trap", "stack" and "oom" for failures the program can't report itself (web/worker.ts).
+//! - `msg`, `at` (the Rust source location), `addr`;
+//! - the guest's state, when the thread has a context: `ret` (the return address of the last
+//!   system call, i.e. the call site of a failing one), `esp`, `depth` (translated calls nested
+//!   as host calls), `thread`, and `chain`: up to 16 return addresses found on the guest stack,
+//!   innermost first (a dword is one if it follows a call instruction and starts translated
+//!   code).
+//!
+//! **Coverage** (coverage builds, tc TC_COVERAGE=1, which register one byte per block with the
+//! runtime): natively `THESEUS_COVERAGE=<file>` writes them at exit, on a panic and every
+//! THESEUS_COVERAGE_EVERY seconds (default 30), as JSON (`coverage_json`); on the web the page
+//! gets where the arrays are and reads them itself from the shared memory, at any time.
+//!
+//! **Self-test.** `THESEUS_FAIL_TEST=<kind>[@<seconds>]` provokes a failure that long after start
+//! (default 5 s), the next time the program polls for messages: unknown-addr (a dispatch to an
+//! address with no code), panic, exit, fatal, stack (unbounded host recursion), trap, oom.
+
+use std::cell::Cell;
+use std::fmt::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use runtime::{Context, Memory};
+
+thread_local! {
+    static CTX: Cell<*const Context> = const { Cell::new(std::ptr::null()) };
+}
+
+/// This thread's guest context, for reports from the panic hook (which has none). Set where the
+/// context stays put for the thread's life.
+pub fn set_context(ctx: &Context) {
+    CTX.with(|c| c.set(ctx));
+}
+
+/// How far up the guest stack to look for return addresses.
+const STACK_SCAN: u32 = 64 << 10;
+
+/// Whether the bytes before `ret` are a call instruction (rel32, or `call r/m32` in any form).
+fn after_call(mem: &Memory, ret: u32) -> bool {
+    let b = |k: u32| mem.read::<u8>(ret - k);
+    let call_rm = |k: u32| b(k) == 0xff && (b(k - 1) >> 3) & 7 == 2;
+    let md = |k: u32| (b(k) >> 6, b(k) & 7);
+    if b(5) == 0xe8 {
+        return true;
+    }
+    if call_rm(2) {
+        let (m, r) = md(1);
+        if m == 3 || (m == 0 && r != 4 && r != 5) {
+            return true;
+        }
+    }
+    if call_rm(3) {
+        let (m, r) = md(2);
+        if (m == 1 && r != 4) || (m == 0 && r == 4 && b(1) & 7 != 5) {
+            return true;
+        }
+    }
+    if call_rm(4) && md(3) == (1, 4) {
+        return true;
+    }
+    if call_rm(6) {
+        let (m, r) = md(5);
+        if (m == 2 && r != 4) || (m == 0 && r == 5) {
+            return true;
+        }
+    }
+    if call_rm(7) {
+        let (m, r) = md(6);
+        if (m == 2 && r == 4) || (m == 0 && r == 4 && b(5) & 7 == 5) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The guest's state as JSON fields (each preceded by a comma), if this thread has a context.
+/// Allocates nothing and takes no locks: the page also asks for it after the program trapped
+/// (`crash_context`), possibly in the middle of anything.
+fn guest_state(out: &mut impl Write) -> std::fmt::Result {
+    let p = CTX.with(|c| c.get());
+    if p.is_null() {
+        return Ok(());
+    }
+    // Read through the pointer while the thread's code holds `&mut Context` further up: only
+    // when it panicked or trapped, to report it.
+    let ctx = unsafe { &*p };
+    let r = &ctx.cpu.regs;
+    write!(
+        out,
+        ",\"esp\":\"{:#x}\",\"ret\":\"{:#x}\",\"depth\":{},\"thread\":{},\"chain\":[",
+        r.esp, r.eip_context, ctx.depth, ctx.thread_id
+    )?;
+    let limit = ctx.memory.bytes.len() as u32;
+    let (mut at, mut n) = (r.esp & !3, 0);
+    let end = at.saturating_add(STACK_SCAN).min(limit.saturating_sub(4));
+    while at < end && n < 16 {
+        let v = ctx.memory.read::<u32>(at);
+        if v >= 8 && v < limit && after_call(&ctx.memory, v) && ctx.find_func(v).is_some() {
+            write!(out, "{}\"{v:#x}\"", if n > 0 { "," } else { "" })?;
+            n += 1;
+        }
+        at += 4;
+    }
+    out.write_str("]")
+}
+
+/// `s` as a JSON string, at most `max` characters of it.
+pub fn json_str(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max) + 2);
+    out.push('"');
+    for c in s.chars().take(max) {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Report a failure: `fields` are its JSON fields after the kind (each preceded by a comma).
+/// The guest's state is added.
+pub fn report_failure(kind: &str, fields: &str) {
+    let mut json = format!("{{\"kind\":{}{fields}", json_str(kind, 40));
+    let _ = guest_state(&mut json);
+    json.push('}');
+    host::report("fail", &json);
+}
+
+/// Set once the run's end was reported (a panic, or the program's exit): later panics, e.g.
+/// the web's std::process::exit, aren't new failures.
+static ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The program exits (ExitProcess): not a crash, but the end of the run.
+pub fn report_exit(code: u32) {
+    ENDED.store(true, Ordering::Relaxed);
+    report_failure(
+        "exit",
+        &format!(",\"code\":{code},\"msg\":\"ExitProcess({code})\""),
+    );
+    #[cfg(not(target_family = "wasm"))]
+    dump_coverage();
+}
+
+/// The program's fatal error box (MessageBox): reported as kind "fatal".
+pub fn report_fatal(caption: &str, text: &str) {
+    let msg = format!("MessageBox: {caption}: {text}");
+    report_failure("fatal", &format!(",\"msg\":{}", json_str(&msg, 2000)));
+}
+
+fn panic_fields(info: &std::panic::PanicHookInfo) -> (&'static str, String) {
+    let msg = info
+        .payload()
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| info.payload().downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    let mut fields = format!(",\"msg\":{}", json_str(&msg, 2000));
+    if let Some(l) = info.location() {
+        let at = format!("{}:{}", l.file(), l.line());
+        let _ = write!(fields, ",\"at\":{}", json_str(&at, 300));
+    }
+    // builtins.rs's stubs: "import <dll>!<func> is not implemented".
+    if let Some(api) = msg
+        .strip_prefix("import ")
+        .and_then(|m| m.strip_suffix(" is not implemented"))
+    {
+        let _ = write!(fields, ",\"api\":{}", json_str(api, 200));
+    }
+    match runtime::take_failure() {
+        Some((kind, addr)) => {
+            let _ = write!(fields, ",\"addr\":\"{addr:#x}\"");
+            (kind, fields)
+        }
+        None => ("panic", fields),
+    }
+}
+
+/// Install the panic hook and (coverage builds) the coverage readout. After the modules'
+/// `init`, which registers their coverage arrays.
+pub fn install() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Reported once, by the first panic: a panic while reporting must not recurse.
+        if !ENDED.swap(true, Ordering::Relaxed) {
+            let (kind, fields) = panic_fields(info);
+            report_failure(kind, &fields);
+            #[cfg(not(target_family = "wasm"))]
+            dump_coverage();
+        }
+        prev(info);
+    }));
+
+    if let Some(test) = host::env_var("THESEUS_FAIL_TEST") {
+        let secs = test
+            .split_once('@')
+            .and_then(|(_, s)| s.parse::<f64>().ok())
+            .unwrap_or(5.0);
+        FAIL_TEST_AT.store(now_ms() + (secs * 1000.0) as u64, Ordering::Relaxed);
+        *FAIL_TEST.lock().unwrap() = test.split('@').next().unwrap_or("").to_string();
+    }
+
+    #[cfg(target_family = "wasm")]
+    host::set_crash_context(crash_context);
+
+    let modules = runtime::coverage_modules();
+    if modules.is_empty() {
+        return;
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        // The page reads the arrays out of the shared memory (web/testrun.ts).
+        let mut json = String::from("{\"modules\":[");
+        for (i, m) in modules.iter().enumerate() {
+            let _ = write!(
+                json,
+                "{}{{\"name\":{},\"base\":\"{:#x}\",\"hash\":\"{:#x}\",\"ptr\":{},\"len\":{}}}",
+                if i > 0 { "," } else { "" },
+                json_str(m.name, 200),
+                m.base,
+                m.hash,
+                m.ptr as usize,
+                m.len
+            );
+        }
+        json.push_str("]}");
+        host::report("coverage", &json);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let blocks: usize = modules.iter().map(|m| m.len).sum();
+        let Some(path) = std::env::var_os("THESEUS_COVERAGE") else {
+            log::info!(
+                "coverage build: {} modules, {blocks} blocks; THESEUS_COVERAGE=<file> writes what ran",
+                modules.len()
+            );
+            return;
+        };
+        log::info!(
+            "coverage: {} modules, {blocks} blocks, written to {}",
+            modules.len(),
+            path.to_string_lossy()
+        );
+        extern "C" fn at_exit() {
+            dump_coverage();
+        }
+        unsafe { libc::atexit(at_exit) };
+        let every: f64 = std::env::var("THESEUS_COVERAGE_EVERY")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30.0);
+        if every > 0.0 {
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(every));
+                    dump_coverage();
+                }
+            });
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    host::host().time() as u64
+}
+
+/// The coverage arrays as the JSON the page also produces (web/testrun.ts) and
+/// tools/coverage_report.py reads: per module its name, base, block-list hash, block count,
+/// blocks run and a bitmap of them (bit i of byte i/8 is block i), in base64.
+pub fn coverage_json(exe: &str, source: &str) -> String {
+    let mut json = format!(
+        "{{\"format\":\"theseus-coverage/1\",\"exe\":{},\"source\":{},\"t\":{},\"modules\":[",
+        json_str(exe, 200),
+        json_str(source, 40),
+        now_ms()
+    );
+    for (i, m) in runtime::coverage_modules().iter().enumerate() {
+        let bytes = m.bytes();
+        let mut bits = vec![0u8; bytes.len().div_ceil(8)];
+        let mut hit = 0;
+        for (k, &b) in bytes.iter().enumerate() {
+            if b != 0 {
+                bits[k / 8] |= 1 << (k % 8);
+                hit += 1;
+            }
+        }
+        let _ = write!(
+            json,
+            "{}{{\"name\":{},\"base\":\"{:#x}\",\"hash\":\"{:#x}\",\"blocks\":{},\"hit\":{hit},\"bits\":\"{}\"}}",
+            if i > 0 { "," } else { "" },
+            json_str(m.name, 200),
+            m.base,
+            m.hash,
+            m.len,
+            base64(&bits)
+        );
+    }
+    json.push_str("]}");
+    json
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            out.push(if k <= c.len() {
+                T[(n >> (18 - 6 * k) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// Natively, THESEUS_COVERAGE=<file>: write the coverage there (through a temporary file, so a
+/// reader never sees half of it).
+#[cfg(not(target_family = "wasm"))]
+pub fn dump_coverage() {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(path) = std::env::var_os("THESEUS_COVERAGE") else {
+        return;
+    };
+    if runtime::coverage_modules().is_empty() {
+        return;
+    }
+    let Ok(_guard) = LOCK.try_lock() else {
+        return;
+    };
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+        .unwrap_or_default();
+    let json = coverage_json(&exe, "native");
+    let path = std::path::PathBuf::from(path);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+static FAIL_TEST_AT: AtomicU64 = AtomicU64::new(0);
+static FAIL_TEST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Where the program polls for messages: the self-test (THESEUS_FAIL_TEST), when due.
+#[inline]
+pub fn poll(ctx: &mut Context) {
+    let at = FAIL_TEST_AT.load(Ordering::Relaxed);
+    if at != 0 && now_ms() >= at {
+        FAIL_TEST_AT.store(0, Ordering::Relaxed);
+        fail_test(ctx);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fail_test(ctx: &mut Context) {
+    let kind = FAIL_TEST.lock().unwrap().clone();
+    log::warn!("THESEUS_FAIL_TEST: {kind}");
+    match kind.as_str() {
+        // As a call through a bad function pointer: the real dispatch path.
+        "unknown-addr" => {
+            ctx.push32(ctx.cpu.regs.eip_context);
+            ctx.dispatch(0x0bad_c0de);
+        }
+        "exit" => {
+            crate::kernel32::ExitProcess(ctx, 3);
+        }
+        "fatal" => report_fatal("Critical Error", "THESEUS_FAIL_TEST"),
+        "stack" => {
+            // Scalars only, so the frames grow the host's stack (wasm: the engine's), not the
+            // shadow stack in linear memory, which has no guard.
+            static DEPTH: AtomicU64 = AtomicU64::new(0);
+            fn recurse(n: u64) -> u64 {
+                DEPTH.store(n, Ordering::Relaxed);
+                if n == u64::MAX {
+                    return 0;
+                }
+                recurse(n + 1).rotate_left(1) ^ n
+            }
+            log::warn!("{}", recurse(0));
+        }
+        "trap" => {
+            #[cfg(target_family = "wasm")]
+            core::arch::wasm32::unreachable();
+            #[cfg(not(target_family = "wasm"))]
+            std::process::abort();
+        }
+        "oom" => {
+            // Reserved, never touched: wasm memory grows to its limit without using the pages.
+            let mut hold = Vec::new();
+            loop {
+                hold.push(Vec::<u8>::with_capacity(256 << 20));
+                std::hint::black_box(&hold);
+            }
+        }
+        _ => panic!("THESEUS_FAIL_TEST: {kind}"),
+    }
+}
+
+/// After the program trapped (wasm): the guest's state as JSON (an object), written into a
+/// static buffer: its address and length. Allocates nothing and takes no locks, since the trap may
+/// have hit anywhere (host's crash_context export, web/worker.ts).
+#[cfg(target_family = "wasm")]
+fn crash_context() -> (u32, u32) {
+    struct Buf {
+        len: usize,
+    }
+    static mut BUF: [u8; 2048] = [0; 2048];
+    impl Write for Buf {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let buf = unsafe { &mut *(&raw mut BUF) };
+            let end = self.len + s.len();
+            if end > buf.len() - 1 {
+                return Err(std::fmt::Error);
+            }
+            buf[self.len..end].copy_from_slice(s.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+    let mut b = Buf { len: 0 };
+    let _ = b.write_str("{\"_\":0");
+    if guest_state(&mut b).is_err() {
+        b.len = 0;
+        let _ = b.write_str("{\"_\":0");
+    }
+    let _ = b.write_str("}");
+    ((&raw const BUF).cast::<u8>() as u32, b.len as u32)
+}

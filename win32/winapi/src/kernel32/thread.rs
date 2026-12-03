@@ -88,7 +88,12 @@ impl kernel32::State {
         crate::gil::thread_created();
         if let Err(err) = std::thread::Builder::new()
             .name(name.clone())
-            .spawn(move || crate::gil::thread_body(|| proc(&mut new_ctx)))
+            .spawn(move || {
+                crate::gil::thread_body(|| {
+                    crate::crash::set_context(&new_ctx);
+                    proc(&mut new_ctx)
+                })
+            })
         {
             log::warn!("{name} not started: {err}");
             crate::gil::thread_failed();

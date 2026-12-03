@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Result, anyhow, bail};
 mod control_flow;
+mod coverage;
 mod dataflow;
 mod flaglive;
 mod fpu;
@@ -388,6 +389,8 @@ pub struct CodeGen<'a> {
     /// kept the dispatcher; see func::gen_structured), and counts for the log.
     struct_last: &'static str,
     struct_stats: BTreeMap<&'static str, usize>,
+    /// Function mode, TC_COVERAGE=1: each block's coverage byte (coverage.rs).
+    coverage: Option<coverage::Coverage>,
     /// Output buffer.
     buf: String,
 }
@@ -442,6 +445,7 @@ impl<'a> CodeGen<'a> {
             deps_used: Default::default(),
             struct_last: "",
             struct_stats: Default::default(),
+            coverage: None,
             buf: Default::default(),
         }
     }
@@ -538,6 +542,9 @@ impl<'a> CodeGen<'a> {
         // file, maybe.
 
         self.line("fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut runtime::Mappings) {");
+        if self.functions && coverage::on() {
+            self.line("cov_register();");
+        }
 
         for map in self.mem.mappings.vec().iter() {
             let addr = map.addr;
@@ -708,6 +715,9 @@ regs.esp = {stack_pointer:#x};
                 self.reg_writes.len()
             );
         }
+        if coverage::on() {
+            self.coverage = Some(coverage::Coverage::new(part.owner.keys().copied()));
+        }
         let module_buf = std::mem::take(&mut self.buf);
         let mut boundaries = vec![0usize];
         let mut static_fpu = 0;
@@ -770,7 +780,54 @@ regs.esp = {stack_pointer:#x};
 ",
         );
         self.gen_exports(&part, blocks);
+        if let Some(cov) = self.coverage.take() {
+            self.gen_coverage(outdir, &part, cov)?;
+        }
         Ok(parts)
+    }
+
+    /// TC_COVERAGE=1: the module's coverage array and its registration, and coverage.map.
+    fn gen_coverage(
+        &mut self,
+        outdir: &str,
+        part: &func::Partition,
+        cov: coverage::Coverage,
+    ) -> Result<()> {
+        let (name, base, size) = match (self.layout, self.module) {
+            (Some((l, me)), Module::Windows(m)) => (
+                std::path::Path::new(&l.modules[*me].file)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string(),
+                m.image_base,
+                m.image_size,
+            ),
+            (None, Module::Windows(m)) => ("exe".to_string(), m.image_base, m.image_size),
+            _ => ("exe".to_string(), self.module.image_base(), 0),
+        };
+        let addrs: Vec<u32> = part.owner.keys().copied().collect();
+        let hash = coverage::hash(&name, &addrs);
+        self.buf
+            .push_str(&coverage::statics(&name, base, hash, addrs.len()));
+        coverage::write_map(
+            outdir,
+            &name,
+            base,
+            size,
+            hash,
+            &part.owner,
+            &part.split,
+            self.blocks,
+            self.jump_targets,
+            &self.builtin_addrs,
+            &cov.gaps,
+        )?;
+        log::info!(
+            "coverage: {} blocks, map in {outdir}/coverage.map",
+            addrs.len()
+        );
+        Ok(())
     }
 
     /// tc --layout: `pub mod exports`, the entry points other modules' crates call directly
