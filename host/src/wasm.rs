@@ -30,6 +30,17 @@ impl Surface {
             .unwrap()
             .set_pixels(self.id, pixels);
     }
+
+    /// 8-bit pixels, `width` to a row, and their palette (256 entries of R, G, B and a flags
+    /// byte): the page looks the colors up as it draws (web/present.ts), so a frame crosses as
+    /// a quarter of the bytes of RGBA.
+    pub fn set_indexed(&mut self, pixels: &[u8], _width: u32, palette: &[u8; 1024]) {
+        host::host()
+            .chan
+            .lock()
+            .unwrap()
+            .set_indexed(self.id, pixels, palette);
+    }
 }
 
 pub struct Window {
@@ -323,6 +334,7 @@ export interface WasmHost {
     render(window_id: number, surface_id: number): void;
 
     set_pixels(surface_id: number, ptr: number, len: number): void;
+    set_indexed(surface_id: number, ptr: number, len: number, palette: number): void;
 
     audio_open(counters: number, data: number, size: number, rate: number, channels: number): void;
 
@@ -445,6 +457,16 @@ impl WebHostSendChannel {
         args.push(&JsValue::from(pixels.as_ptr() as u32));
         args.push(&JsValue::from(pixels.len()));
         self.send_sync("set_pixels", args);
+    }
+
+    /// Pixels and palette are read before the page answers.
+    pub fn set_indexed(&mut self, id: i32, pixels: &[u8], palette: &[u8; 1024]) {
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from(id));
+        args.push(&JsValue::from(pixels.as_ptr() as u32));
+        args.push(&JsValue::from(pixels.len()));
+        args.push(&JsValue::from(palette.as_ptr() as u32));
+        self.send_sync("set_indexed", args);
     }
 
     fn parse_message(buf: &[i32; 4]) -> Option<host::Message> {

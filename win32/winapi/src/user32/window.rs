@@ -59,7 +59,7 @@ impl Window {
         let stride = self.width * 4;
         let pixels = self.pixels.unwrap();
         let pixels = &mut ctx.memory[pixels..][..(self.height * stride) as usize];
-        dump_frame(pixels, self.width, self.height);
+        dump_frame(self.width, self.height, || Some((&*pixels).into()));
         let surface = self
             .surface
             .get_or_insert_with(|| self.host.create_surface(self.width, self.height));
@@ -94,7 +94,12 @@ pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height
 
 /// THESEUS_SHOT_DIR=<dir> (native runs): write every THESEUS_SHOT_EVERY-th presented frame
 /// (default 250) to <dir>/frame-NNNNN.ppm, for looking at headless runs.
-pub(crate) fn dump_frame(pixels: &[u8], width: u32, height: u32) {
+/// `rgba` is only called for a frame that is dumped (8-bit surfaces reach the host as indices).
+pub(crate) fn dump_frame<'a>(
+    width: u32,
+    height: u32,
+    rgba: impl FnOnce() -> Option<std::borrow::Cow<'a, [u8]>>,
+) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static FRAME: AtomicU64 = AtomicU64::new(0);
     let n = FRAME.fetch_add(1, Ordering::Relaxed);
@@ -108,6 +113,9 @@ pub(crate) fn dump_frame(pixels: &[u8], width: u32, height: u32) {
     if n % every != 0 {
         return;
     }
+    let Some(pixels) = rgba() else {
+        return;
+    };
     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
     for px in pixels.chunks_exact(4) {
         out.extend_from_slice(&px[..3]);

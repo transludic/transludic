@@ -9,6 +9,7 @@ import { ProgramFiles } from "./opfs.js";
 import { WebGL } from "./webgl.js";
 import { Telemetry } from "./telemetry.js";
 import { draw2d, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
+import { Presenter } from "./present.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -372,6 +373,16 @@ class Host implements exe.WasmHost {
   }
 
   create_surface(width: number, height: number): number {
+    // The presenter starts with the first surface (always after the window), so a GL game,
+    // which has none, doesn't hold a second WebGL context. (On the GL game's own canvas,
+    // getContext would hand it the game's context.)
+    const gl = this.window_ === this.glCanvas;
+    if (!this.presenter && this.window_ && !gl && !new URLSearchParams(window.location.search).has("2d")) {
+      this.presenter = Presenter.create(this.window_, (text) => this.console_write(text + "\n"));
+      // For test harnesses: switching scalers (presenter.scaler) while a game runs.
+      (globalThis as any).presenter = this.presenter;
+    }
+    if (this.presenter) return this.presenter.createSurface(width, height);
     const surface = document.createElement("canvas");
     surface.width = width;
     surface.height = height;
@@ -382,16 +393,30 @@ class Host implements exe.WasmHost {
     return id;
   }
 
+  /** Draws the window's frames with WebGL through a scaler (present.ts, ?scale=), unless
+   * there's no WebGL2 (or ?2d): then `surfaces` are canvases, drawn with draw2d. */
+  private presenter: Presenter | undefined;
+
   /** Full screen and letterboxed, like a GL game's canvas (index.html canvas.game), but its
    * pixels are the screen's (screen.ts): frames are drawn scaled into it, not stretched by the
    * browser. */
   create_window(_title: string, width: number, height: number): number {
+    // The page is one screen, which every window's frames are drawn to (see render): a later
+    // window keeps the presenter's canvas, and with it the surfaces' textures.
+    if (this.presenter && this.window_) {
+      setGameSize(this.window_, width, height);
+      return 1;
+    }
     const c = document.createElement("canvas");
     c.className = "window game";
     setGameSize(c, width, height);
     document.body.appendChild(c);
     // A change of size clears the canvas: draw the last frame again.
-    trackDevicePixels(c, () => this.shown && this.window_ === c && draw2d(c, this.shown, this.big));
+    trackDevicePixels(c, () => {
+      if (this.window_ !== c) return;
+      if (this.presenter) this.presenter.redraw();
+      else if (this.shown) draw2d(c, this.shown, this.big);
+    });
     this.window_ = c;
     this.messageQueue.listen(c);
     return 1;
@@ -408,7 +433,8 @@ class Host implements exe.WasmHost {
 
   /** The frame the window shows, at the game's size (globalThis.shownFrame, for test harnesses
    * that wait for a screen or compare scalers). */
-  shownFrame = (globalThis as any).shownFrame = (): { w: number; h: number; rgba: Uint8ClampedArray } | undefined => {
+  shownFrame = (globalThis as any).shownFrame = (): { w: number; h: number; rgba: Uint8Array | Uint8ClampedArray } | undefined => {
+    if (this.presenter) return this.presenter.readShown();
     const s = this.shown;
     if (!s) return undefined;
     return { w: s.width, h: s.height, rgba: s.getContext("2d")!.getImageData(0, 0, s.width, s.height).data };
@@ -419,29 +445,48 @@ class Host implements exe.WasmHost {
   private big = document.createElement("canvas");
 
   render(_window_id: number, surface_id: number) {
-    const surface = this.surfaces.get(surface_id)!;
     const start = performance.now();
-    // Input maps to the frame's pixels (a DirectDraw display mode may differ from the window's
-    // size).
-    setGameSize(this.window_!, surface.width, surface.height);
-    this.shown = surface;
-    draw2d(this.window_!, surface, this.big);
+    if (this.presenter) {
+      this.presenter.show(surface_id);
+    } else {
+      const surface = this.surfaces.get(surface_id)!;
+      // Input maps to the frame's pixels (a DirectDraw display mode may differ from the
+      // window's size).
+      setGameSize(this.window_!, surface.width, surface.height);
+      this.shown = surface;
+      draw2d(this.window_!, surface, this.big);
+    }
     this.renderStats.frames++;
     this.telemetry?.frame(performance.now() - start);
   }
 
+  /** RGBA pixels (len bytes at ptr), read before the worker goes on. */
   set_pixels(id: number, ptr: number, len: number): number {
-    // TODO: investigate using OffscreenCanvas here instead,
-    // https://news.ycombinator.com/item?id=48297805
-    const copy = new Uint8ClampedArray(
-      this.wasmMemory.buffer,
-      ptr,
-      len,
-    ).slice();
-    const surface = this.surfaces.get(id)!;
-    const imageData = new ImageData(copy, surface.width);
-    surface.getContext("2d")!.putImageData(imageData, 0, 0);
+    const pixels = new Uint8Array(this.wasmMemory.buffer, ptr, len);
+    if (this.presenter) this.presenter.setRgba(id, pixels);
+    else this.putPixels(id, new Uint8ClampedArray(pixels));
     return 1;
+  }
+
+  /** 8-bit pixels (len bytes at ptr) and their palette (256 entries of R, G, B and flags at
+   * `palette`), read before the worker goes on. The presenter looks the colors up as it draws;
+   * a 2D canvas needs RGBA. */
+  set_indexed(id: number, ptr: number, len: number, palette: number): number {
+    const pixels = new Uint8Array(this.wasmMemory.buffer, ptr, len);
+    if (this.presenter) {
+      this.presenter.setIndexed(id, pixels, new Uint8Array(this.wasmMemory.buffer, palette, 1024));
+      return 1;
+    }
+    const colors = new Uint32Array(this.wasmMemory.buffer.slice(palette, palette + 1024));
+    const rgba = new Uint32Array(len);
+    for (let i = 0; i < len; i++) rgba[i] = colors[pixels[i]!]! | 0xff000000; // opaque (little-endian)
+    this.putPixels(id, new Uint8ClampedArray(rgba.buffer));
+    return 1;
+  }
+
+  private putPixels(id: number, rgba: Uint8ClampedArray<ArrayBuffer>) {
+    const surface = this.surfaces.get(id)!;
+    surface.getContext("2d")!.putImageData(new ImageData(rgba, surface.width), 0, 0);
   }
 
   private serializeMessage(event: Event): number[] {

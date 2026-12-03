@@ -1,0 +1,277 @@
+/** A program's 2D frames (DirectDraw surfaces, GDI windows) shown with WebGL2: each surface is a
+ * texture, and the window's canvas (screen.ts: the device's own pixels) shows the one presented
+ * through a scaler, ?scale=:
+ * - `sharp` (default), `pixel`, `smooth`: see screen.ts SCALE.
+ * - `xbr`: Hyllian's xBR-lv2, at the largest whole multiple that fits, then sharp for the rest.
+ * - `scalefx`: Sp00kyFox's ScaleFX (3x), then sharp.
+ * - `mmpx`: McGuire and Gagiu's MMPX (2x; again while the doubled picture still fits), then sharp.
+ * - `crt`: Lottes' CRT scanlines and shadow mask, at the output's size.
+ * - `fsr`: AMD's FSR 1 (EASU upsampling, then RCAS sharpening), at the output's size.
+ * The shaders and their licences are in scalers.ts.
+ *
+ * 8-bit surfaces come as palette indices plus their palette (a quarter of the bytes of RGBA), and
+ * a pass looks the colors up into the surface's RGBA texture, which every scaler starts from.
+ * Without WebGL2 the page draws with a 2D canvas instead (screen.ts draw2d). */
+import { SCALE, fit, setGameSize } from "./screen.js";
+import * as shaders from "./scalers.js";
+
+/** A texture and its size; a pass's output also has its framebuffer. */
+type Image = { tex: WebGLTexture; w: number; h: number };
+type Target = Image & { fb: WebGLFramebuffer };
+
+/** A surface: its colors (RGBA, the scalers' input), and for 8-bit ones the indices and palette. */
+type Surface = { w: number; h: number; rgba: Target; index?: Image; palette?: Image };
+
+/** A pass's input: an image, how it's sampled, and the sampler's name in the shader (Source if
+ * none). */
+type Input = [Image, WebGLSampler, string?];
+
+const VERTEX = `#version 300 es
+// One triangle covering the viewport; vTex runs from 0 to 1 across it with v = 0 at the image's
+// top row, which on the canvas (flipY) is at the top but in a texture is row 0, at the bottom.
+uniform float flipY;
+out vec2 vTex;
+void main() {
+  vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+  vTex = p * 0.5 + 0.5;
+  if (flipY > 0.5) vTex.y = 1.0 - vTex.y;
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
+
+export const SCALERS = ["sharp", "pixel", "smooth", "xbr", "scalefx", "mmpx", "crt", "fsr"];
+
+export class Presenter {
+  /** The scaler (?scale=; see the header). */
+  scaler: string;
+  /** Programs by fragment shader. */
+  private programs = new Map<string, { program: WebGLProgram; uniforms: Map<string, WebGLUniformLocation | null> }>();
+  private surfaces = new Map<number, Surface>();
+  private nextId = 1;
+  private shown: Surface | undefined;
+  /** Textures drawn into, by name: surfaces' colors and passes' outputs. */
+  private targets = new Map<string, Target>();
+  private nearest: WebGLSampler;
+  private linear: WebGLSampler;
+  /** Whether float textures can be drawn into (ScaleFX keeps distances in its first passes). */
+  private floatTargets: boolean;
+  /** Whether WebGL rejected a view of shared memory (then uploads go through a copy). */
+  private copyShared = false;
+
+  /** A presenter on `canvas`, or undefined without WebGL2. */
+  static create(canvas: HTMLCanvasElement, log: (text: string) => void): Presenter | undefined {
+    const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false });
+    return gl ? new Presenter(gl, canvas, log) : undefined;
+  }
+
+  private constructor(readonly gl: WebGL2RenderingContext, readonly canvas: HTMLCanvasElement, private log: (text: string) => void) {
+    this.scaler = SCALERS.includes(SCALE) ? SCALE : "sharp";
+    if (this.scaler !== SCALE) log(`scale: no scaler ${SCALE}, using sharp`);
+    this.floatTargets = !!gl.getExtension("EXT_color_buffer_float");
+    if (!this.floatTargets && this.scaler === "scalefx") log("WebGL: no float render targets: ScaleFX keeps its distances in 8 bits");
+    const sampler = (filter: number) => {
+      const s = gl.createSampler()!;
+      gl.samplerParameteri(s, gl.TEXTURE_MIN_FILTER, filter);
+      gl.samplerParameteri(s, gl.TEXTURE_MAG_FILTER, filter);
+      gl.samplerParameteri(s, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.samplerParameteri(s, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return s;
+    };
+    this.nearest = sampler(gl.NEAREST);
+    this.linear = sampler(gl.LINEAR);
+    gl.bindVertexArray(gl.createVertexArray()); // the triangle has no attributes
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    canvas.addEventListener("webglcontextlost", () => log("WebGL: context lost"));
+  }
+
+  createSurface(w: number, h: number): number {
+    const id = this.nextId++;
+    this.surfaces.set(id, { w, h, rgba: this.target(`surface${id}`, w, h) });
+    return id;
+  }
+
+  /** RGBA pixels (a view of wasm memory, read now). */
+  setRgba(id: number, pixels: Uint8Array) {
+    const gl = this.gl, s = this.surfaces.get(id)!;
+    gl.bindTexture(gl.TEXTURE_2D, s.rgba.tex);
+    this.upload(pixels, (data) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, s.w, s.h, gl.RGBA, gl.UNSIGNED_BYTE, data));
+  }
+
+  /** 8-bit pixels and their palette (256 entries of R, G, B and a flags byte; views of wasm
+   * memory, read now): the colors are looked up here, into the surface's RGBA texture. */
+  setIndexed(id: number, pixels: Uint8Array, palette: Uint8Array) {
+    const gl = this.gl, s = this.surfaces.get(id)!;
+    s.index ??= this.texture(s.w, s.h, gl.R8UI);
+    s.palette ??= this.texture(256, 1, gl.RGBA8);
+    gl.bindTexture(gl.TEXTURE_2D, s.index.tex);
+    this.upload(pixels, (data) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, s.w, s.h, gl.RED_INTEGER, gl.UNSIGNED_BYTE, data));
+    gl.bindTexture(gl.TEXTURE_2D, s.palette.tex);
+    this.upload(palette, (data) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, data));
+    this.pass(shaders.RESOLVE, [[s.palette, this.nearest], [s.index, this.nearest, "Index"]], s.rgba);
+  }
+
+  /** Show surface `id` (and keep showing it when the canvas changes size, see redraw). */
+  show(id: number) {
+    this.shown = this.surfaces.get(id);
+    this.redraw();
+  }
+
+  /** Draw the shown surface to the canvas again, through the scaler. */
+  redraw() {
+    const s = this.shown;
+    if (!s) return;
+    const { gl, canvas } = this;
+    // Input maps to this frame's pixels (a DirectDraw display mode may differ from the window).
+    setGameSize(canvas, s.w, s.h);
+    const [x, y, w, h] = fit(s.w, s.h, canvas.width, canvas.height);
+    const whole = Math.max(1, Math.floor(Math.min(w / s.w, h / s.h)));
+    const n = this.nearest;
+    let src: Image = s.rgba;
+    // The last pass, to the canvas, and how it samples: sharp bilinear unless the scaler says.
+    let last = shaders.SHARP, filter = this.linear;
+    switch (this.scaler) {
+      case "pixel":
+        [last, filter] = [shaders.COPY, n];
+        break;
+      case "smooth":
+        last = shaders.COPY;
+        break;
+      case "xbr": {
+        const k = Math.max(2, whole);
+        src = this.pass(shaders.XBR, [[src, n]], this.target("xbr", k * s.w, k * s.h), { Scale: k });
+        break;
+      }
+      case "scalefx": {
+        // Passes 0 and 1 keep color distances and corner strengths, which want float targets.
+        const kind = this.floatTargets ? gl.RGBA16F : gl.RGBA8;
+        const m0 = this.pass(shaders.SFX0, [[src, n]], this.target("sfx0", s.w, s.h, kind));
+        const m1 = this.pass(shaders.SFX1, [[m0, n]], this.target("sfx1", s.w, s.h, kind));
+        const m2 = this.pass(shaders.SFX2, [[m1, n], [m0, n, "Metric"]], this.target("sfx2", s.w, s.h));
+        const m3 = this.pass(shaders.SFX3, [[m2, n]], this.target("sfx3", s.w, s.h));
+        src = this.pass(shaders.SFX4, [[m3, n], [s.rgba, n, "Original"]], this.target("sfx4", 3 * s.w, 3 * s.h));
+        break;
+      }
+      case "mmpx":
+        // Doubled, and doubled again while that still fits.
+        for (let k = 2; k === 2 || k <= whole; k *= 2) {
+          src = this.pass(shaders.MMPX, [[src, n]], this.target(`mmpx${k}`, k * s.w, k * s.h));
+        }
+        break;
+      case "crt":
+        [last, filter] = [shaders.CRT, n];
+        break;
+      case "fsr":
+        src = this.pass(shaders.EASU, [[src, this.linear]], this.target("easu", w, h));
+        [last, filter] = [shaders.RCAS, n];
+        break;
+    }
+    // To the canvas: black bars, and the frame in its place (the canvas's rows run bottom up).
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.viewport(x, canvas.height - y - h, w, h);
+    this.draw(last, [[src, filter]], w, h, true, {});
+  }
+
+  /** The shown surface's RGBA pixels, top row first (for comparing scalers). */
+  readShown(): { w: number; h: number; rgba: Uint8Array } | undefined {
+    const s = this.shown;
+    if (!s) return undefined;
+    const gl = this.gl, rgba = new Uint8Array(s.w * s.h * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, s.rgba.fb);
+    gl.readPixels(0, 0, s.w, s.h, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    return { w: s.w, h: s.h, rgba };
+  }
+
+  /** Upload from a view of (shared) wasm memory, or from a copy where WebGL won't take one. */
+  private upload(view: Uint8Array, put: (data: Uint8Array) => void) {
+    if (!this.copyShared) {
+      try {
+        return put(view);
+      } catch (e) {
+        if (!(e instanceof TypeError)) throw e;
+        this.copyShared = true;
+        this.log(`WebGL: no uploads from shared memory (${e.message}): copying`);
+      }
+    }
+    put(view.slice());
+  }
+
+  private texture(w: number, h: number, format: number): Image {
+    const gl = this.gl, tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, format, w, h);
+    return { tex, w, h };
+  }
+
+  /** A texture to draw into, w×h, by name: made again when the size changes. */
+  private target(name: string, w: number, h: number, format: number = this.gl.RGBA8): Target {
+    const gl = this.gl;
+    let t = this.targets.get(name);
+    if (!t || t.w !== w || t.h !== h) {
+      if (t) {
+        gl.deleteTexture(t.tex);
+        gl.deleteFramebuffer(t.fb);
+      }
+      const fb = gl.createFramebuffer()!;
+      t = { ...this.texture(w, h, format), fb };
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0);
+      this.targets.set(name, t);
+    }
+    return t;
+  }
+
+  /** Run shader `frag` on `inputs` into `out`, which it returns. */
+  private pass(frag: string, inputs: Input[], out: Target, floats: Record<string, number> = {}): Target {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
+    gl.viewport(0, 0, out.w, out.h);
+    this.draw(frag, inputs, out.w, out.h, false, floats);
+    return out;
+  }
+
+  /** Draw the triangle with shader `frag`: its inputs bound to units in order (the first is
+   * Source, whose size is SourceSize), OutputSize w×h, and `floats` as uniforms. */
+  private draw(frag: string, inputs: Input[], w: number, h: number, flipY: boolean, floats: Record<string, number>) {
+    const gl = this.gl;
+    const p = this.program(frag);
+    gl.useProgram(p.program);
+    const u = (name: string) => {
+      if (!p.uniforms.has(name)) p.uniforms.set(name, gl.getUniformLocation(p.program, name));
+      return p.uniforms.get(name)!;
+    };
+    inputs.forEach(([image, sampler, name], unit) => {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, image.tex);
+      gl.bindSampler(unit, sampler);
+      gl.uniform1i(u(name ?? "Source"), unit);
+    });
+    gl.uniform2f(u("SourceSize"), inputs[0]![0].w, inputs[0]![0].h);
+    gl.uniform2f(u("OutputSize"), w, h);
+    gl.uniform1f(u("flipY"), flipY ? 1 : 0);
+    for (const [name, v] of Object.entries(floats)) gl.uniform1f(u(name), v);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  private program(frag: string) {
+    let p = this.programs.get(frag);
+    if (p) return p;
+    const gl = this.gl;
+    const compile = (kind: number, source: string) => {
+      const sh = gl.createShader(kind)!;
+      gl.shaderSource(sh, source);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) this.log(`WebGL: shader doesn't compile: ${gl.getShaderInfoLog(sh)}`);
+      return sh;
+    };
+    const program = gl.createProgram()!;
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, shaders.PRELUDE + frag));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) this.log(`WebGL: program doesn't link: ${gl.getProgramInfoLog(program)}`);
+    p = { program, uniforms: new Map() };
+    this.programs.set(frag, p);
+    return p;
+  }
+}
