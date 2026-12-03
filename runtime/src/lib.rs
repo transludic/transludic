@@ -1,3 +1,4 @@
+mod callprof;
 mod code_copy;
 mod exe;
 mod flags;
@@ -10,6 +11,7 @@ mod mmx;
 mod ops;
 mod registers;
 mod segofs;
+pub use callprof::{CallKind, call_profile};
 pub use hookbench::{entry_hook, set_entry_hook};
 pub mod interrupt;
 pub use interrupt::max_depth;

@@ -73,6 +73,11 @@ thread_local! {
     pub(super) static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// TC_CALL_PROFILE=1: count calls at run time (runtime::call_profile).
+fn call_profile_on() -> bool {
+    std::env::var_os("TC_CALL_PROFILE").is_some()
+}
+
 fn instrs(block: &Block) -> Option<&[Instr]> {
     match &block.ty {
         BlockType::Instrs(i) => Some(i),
@@ -1053,15 +1058,31 @@ impl<'a> CodeGen<'a> {
                 // pc may land in this function (switch tables); otherwise the default arm
                 // dispatches it. Flags may be live across a jump out, so spill them here.
                 let t = self.indirect_target(last);
+                // The switch table's targets; anything else leaves through dispatch.
+                let mut targets = part
+                    .jump_targets
+                    .get(&last.ip.to_addr())
+                    .cloned()
+                    .unwrap_or_default();
+                targets.sort();
+                targets.dedup();
+                if call_profile_on() {
+                    let pats: Vec<String> = targets.iter().map(|t| format!("{t:#x}")).collect();
+                    let profile = format!(
+                        "call_profile(CallKind::IndirectJump, {:#x}, target);",
+                        last.iced.ip32()
+                    );
+                    let line = if pats.is_empty() {
+                        format!("{{ let target = {t}; {profile} }}")
+                    } else {
+                        format!(
+                            "{{ let target = {t}; if !matches!(target, {}) {{ {profile} }} }}",
+                            pats.join(" | ")
+                        )
+                    };
+                    self.line(line);
+                }
                 if mode.structured {
-                    // The switch table's targets; anything else leaves through dispatch.
-                    let mut targets = part
-                        .jump_targets
-                        .get(&last.ip.to_addr())
-                        .cloned()
-                        .unwrap_or_default();
-                    targets.sort();
-                    targets.dedup();
                     let arms: String = targets
                         .into_iter()
                         .map(|t| format!("{t:#x} => {{ {} }}\n", self.goto(f, part, mode, t)))
@@ -1097,21 +1118,35 @@ impl<'a> CodeGen<'a> {
                     near_target(&last.iced).map(|t| resolve_call(blocks, t)),
                 ) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
-                        Some(&o) => (
-                            format!("{}(ctx, {t:#x})", Self::func_name(o)),
-                            format!("{t:#x}"),
-                            // A call into the middle of a function: its summary doesn't apply.
-                            if part.split.contains_key(&o) || t != o {
-                                0xff
-                            } else {
-                                self.reg_writes.get(&o).copied().unwrap_or(0xff)
-                            },
-                        ),
+                        Some(&o) => {
+                            if call_profile_on() {
+                                self.line(format!(
+                                    "call_profile(CallKind::Direct, {:#x}, {t:#x});",
+                                    last.iced.ip32()
+                                ));
+                            }
+                            (
+                                format!("{}(ctx, {t:#x})", Self::func_name(o)),
+                                format!("{t:#x}"),
+                                // A call into the middle of a function: its summary doesn't apply.
+                                if part.split.contains_key(&o) || t != o {
+                                    0xff
+                                } else {
+                                    self.reg_writes.get(&o).copied().unwrap_or(0xff)
+                                },
+                            )
+                        }
                         None => (format!("ctx.dispatch({t:#x})"), format!("{t:#x}"), 0xff),
                     },
                     _ => {
                         let t = self.indirect_target(last);
                         self.line(format!("let target = {t};"));
+                        if call_profile_on() {
+                            self.line(format!(
+                                "call_profile(CallKind::Indirect, {:#x}, target);",
+                                last.iced.ip32()
+                            ));
+                        }
                         (
                             "ctx.dispatch(target)".to_string(),
                             "target".to_string(),
