@@ -95,6 +95,12 @@ pub fn lookahead(from: u32, to: u32) -> usize {
     stretched(32, (from as f64 / to as f64).max(1.0)) / 2 + 1
 }
 
+/// Frames the filter for `from` to `to` reads before an output's frame (Filter::before): they
+/// mustn't change before the output after them is mixed.
+pub fn history(from: u32, to: u32) -> usize {
+    stretched(32, (from as f64 / to as f64).max(1.0)) / 2 - 1
+}
+
 /// An even number of taps, `taps` times `stretch`.
 fn stretched(taps: usize, stretch: f64) -> usize {
     2 * ((taps as f64 * stretch) / 2.0).ceil() as usize

@@ -167,7 +167,14 @@ impl Buffer {
         let mut play = self.cursor;
         if self.playing {
             let step = self.format.rate as f64 / HOST_RATE as f64;
-            play -= (host_queued_frames as f64 * step).min(self.mixed);
+            // Behind the cursor: what the host still holds, but at least the frames the filter
+            // reads before it, which a program refilling up to the play cursor mustn't rewrite.
+            let mut behind = host_queued_frames as f64 * step;
+            if self.format.rate != HOST_RATE {
+                let history = resample::history(self.format.rate, HOST_RATE) as f64;
+                behind = behind.max(history + self.cursor.fract());
+            }
+            play -= behind.min(self.mixed);
             play = if self.looping {
                 play.rem_euclid(frames)
             } else {
@@ -1387,5 +1394,40 @@ mod tests {
         }
         assert!(buf.playing && buf.cursor < frames as f64);
         check(&out, 64..n, "looping");
+    }
+
+    /// A streaming buffer (music, a movie's sound): the program refills a looping buffer behind
+    /// the play cursor as it goes, with sound that doesn't repeat with the loop. Whatever the
+    /// host has queued, nothing it writes may be what the filter still reads.
+    #[test]
+    fn streams() {
+        for queued in [0, 1, 2048] {
+            let mut mem = Memory::leak_new(1 << 20);
+            let frames = 4400; // not a whole number of either tone's cycles
+            let mut buf = buffer(&mut mem, 22050, 2, frames, true);
+            let filter = Filter::new(HOST_RATE, HOST_RATE);
+            let mut scratch = Default::default();
+            let mut written = frames as u64; // frames of the stream written so far
+            let n = 4 * 2 * frames as usize;
+            let mut out = vec![(0f32, 0f32); n];
+            for chunk in out.chunks_mut(CHUNK_FRAMES) {
+                buf.mix(&mem, chunk, &filter, &mut scratch);
+                // Up to the play cursor, a loop on: the stream's frame `played + frames`.
+                let (play, _) = buf.positions(queued);
+                let lap = buf.mixed as u64 - buf.cursor as u64; // stream frames before this loop
+                let mut played = lap + (play / 4) as u64;
+                if played > buf.mixed as u64 {
+                    played -= frames as u64; // the play cursor is still in the previous loop
+                }
+                while written < played + frames as u64 {
+                    for c in 0..2 {
+                        let at = ADDR + ((written % frames as u64) as u32 * 2 + c) * 2;
+                        mem.write::<i16>(at, tone(c, written as f64 / 22050.0) as i16);
+                    }
+                    written += 1;
+                }
+            }
+            check(&out, 64..n, &format!("streaming, {queued} frames queued"));
+        }
     }
 }
