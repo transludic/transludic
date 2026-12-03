@@ -281,8 +281,13 @@ const TOUCH_SLOP = 10;
 /** Wheel pixels (trackpad scrolling) to a notch. */
 const WHEEL_PX = 40;
 
-/** ?fps=N: run the program at most N frames a second (see Host.gl_run), to save battery. */
-const FPS = Number(new URLSearchParams(window.location.search).get("fps") ?? 0);
+/** An iPad or iPhone. iPadOS Safari presents itself as a Mac; its touch points give it away. */
+const APPLE_MOBILE =
+  /iPad|iPhone/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+/** ?fps=N: run the program at most N frames a second (see Host.gl_run), to save battery; 0 is
+ * uncapped. 60 by default on iPads and iPhones, where Deus Ex otherwise runs 300+ frames a second
+ * on battery. */
+const FPS = Number(new URLSearchParams(window.location.search).get("fps") ?? (APPLE_MOBILE ? 60 : 0));
 /** ?env.THESEUS_GL_STATS: log the time the page spends running GL commands, as the worker logs
  * its side (opengl32's remote.rs). */
 const GL_STATS = new URLSearchParams(window.location.search).has("env.THESEUS_GL_STATS");
