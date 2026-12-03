@@ -986,6 +986,20 @@ async function main() {
     const [w, h] = [innerWidth, innerHeight].map((v) => Math.round(v * devicePixelRatio));
     env.push(["THESEUS_GL_SCALE", res === "native" ? `${w}x${h}` : res]);
   }
+  // ?args=...: arguments for the program's command line (GetCommandLine: THESEUS_CMDLINE), put
+  // right after the program's path and before its own arguments, where Unreal games take a map
+  // (UE1 starts the first token that isn't an option), e.g. ?exe=utp_prog&args=DM-Deck16][
+  // (Deus Ex ignores a map there: it always starts DX.dx). Only for programs that set a
+  // command line (the others' path is the runtime's default).
+  const args = params.get("args");
+  const cmdIndex = env.findIndex(([k]) => k === "THESEUS_CMDLINE");
+  if (args && cmdIndex >= 0) {
+    const cmdline = env[cmdIndex][1].trim();
+    // The path: quoted, or up to the first space.
+    const path = cmdline.match(/^("[^"]*"|\S*)/)![1];
+    const rest = cmdline.slice(path.length).trim();
+    env[cmdIndex] = ["THESEUS_CMDLINE", [path, args, rest].filter(Boolean).join(" ")];
+  }
   // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
   for (const [param, value] of params) {
     if (param.startsWith("env.")) env.push([param.slice(4), value]);
