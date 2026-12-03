@@ -16,6 +16,8 @@ use crate::user32::{WM, state};
 pub const KEY_DOWN: u8 = 0x80;
 /// "Key is toggled on" bit of GetKeyState's result (caps lock and friends).
 const KEY_TOGGLED: u8 = 0x01;
+/// VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, in DIMOUSESTATE's order (left, right, middle).
+const MOUSE_BUTTON_KEYS: [u8; 3] = [0x01, 0x02, 0x04];
 
 /// DirectInput drops the oldest events when a device's buffer fills. Apps ask
 /// for a size via DIPROP_BUFFERSIZE; this caps what we'll honor so an app that
@@ -263,8 +265,20 @@ impl Input {
         self.msg_keys[vkey as usize]
     }
 
-    /// The app took a message from the queue: a key message brings msg_keys up to it.
+    /// The app took a message from the queue: a key message brings msg_keys up to it, and a
+    /// mouse message (its MK_ flags) the mouse buttons'.
     pub fn retrieved(&mut self, message: u32, w_param: u32, l_param: u32) {
+        if (WM::MOUSEMOVE as u32..=WM::MOUSEWHEEL as u32).contains(&message) {
+            for (vkey, mk) in MOUSE_BUTTON_KEYS.into_iter().zip([0x1, 0x2, 0x10]) {
+                let state = &mut self.msg_keys[vkey as usize];
+                *state = if w_param & mk != 0 {
+                    *state | KEY_DOWN
+                } else {
+                    *state & !KEY_DOWN
+                };
+            }
+            return;
+        }
         let down = match message {
             m if m == WM::KEYDOWN as u32 || m == WM::SYSKEYDOWN as u32 => true,
             m if m == WM::KEYUP as u32 || m == WM::SYSKEYUP as u32 => false,
@@ -399,6 +413,8 @@ impl Input {
                 continue;
             }
             self.mouse.buttons[index] = down;
+            // GetAsyncKeyState(VK_LBUTTON): Red Alert holds a selection box while it says so.
+            self.set_key(MOUSE_BUTTON_KEYS[index], down != 0, false);
             let sequence = self.next_sequence();
             self.mouse_buffer.push(DeviceEvent {
                 ofs: MOUSE_BUTTON_0 + index as u32,

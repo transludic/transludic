@@ -161,3 +161,30 @@ pub fn PatBlt(
 ) -> bool {
     true
 }
+
+// Text output: Window.dll draws its log window and dialogs with these. Those windows aren't shown
+// (only the game's viewport is), so the text is dropped.
+#[win32_derive::dllexport]
+pub fn ExtTextOutA(
+    _ctx: &mut Context,
+    _hdc: HDC,
+    _x: i32,
+    _y: i32,
+    _options: u32,
+    _lprect: u32,
+    _lpString: u32,
+    _c: u32,
+    _lpDx: u32,
+) -> bool {
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn TextOutW(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _lpString: u32, _c: i32) -> bool {
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn SetBkColor(_ctx: &mut Context, _hdc: HDC, _color: COLORREF) -> u32 {
+    0xffffff // the default, white, was the previous color
+}

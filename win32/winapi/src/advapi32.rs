@@ -113,3 +113,16 @@ pub fn GetUserNameW(
     }
     true
 }
+
+/// There is no registry: no key exists.
+#[win32_derive::dllexport]
+pub fn RegOpenKeyExW(
+    _ctx: &mut Context,
+    _hKey: HKEY,
+    _lpSubKey: u32, /* WSTR */
+    _ulOptions: u32,
+    _samDesired: u32, /* REG_SAM_FLAGS */
+    _phkResult: u32,
+) -> u32 /* WIN32_ERROR */ {
+    ERROR_FILE_NOT_FOUND
+}

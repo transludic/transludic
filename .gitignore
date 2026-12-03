@@ -1,4 +1,5 @@
 /target
+/target-wasm
 /scratch
 /deploy
 
@@ -9,3 +10,6 @@ web/public/dx-index.json
 out/ra/
 web/public/ra
 web/public/ra-index.json
+out/ut99/
+web/public/ut99
+web/public/ut99-index.json
