@@ -84,11 +84,14 @@ impl kernel32::State {
         // Hosts without threads (the web) leave the thread unstarted. That suits threads that
         // wait for work that never comes, like an audio library's helper waiting for
         // messages.
+        // Threads take turns (crate::gil): the new one runs when the others block.
+        crate::gil::thread_created();
         if let Err(err) = std::thread::Builder::new()
             .name(name.clone())
-            .spawn(move || proc(&mut new_ctx))
+            .spawn(move || crate::gil::thread_body(|| proc(&mut new_ctx)))
         {
             log::warn!("{name} not started: {err}");
+            crate::gil::thread_failed();
         }
     }
 

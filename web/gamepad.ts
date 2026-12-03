@@ -50,6 +50,30 @@ export const LAYOUTS: Record<string, PadLayout> = {
       15: { nudge: [2, 0] },
     },
   },
+  // Unreal Tournament: its default bindings (System/User.ini, [Engine.Input]: the arrows move
+  // and strafe, the mouse wheel switches weapons). As for Deus Ex, A clicks in menus and fires
+  // in play.
+  utp_prog: {
+    move: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], // MoveForward/Backward, Strafe
+    look: 900,
+    buttons: {
+      0: { mouse: 0 }, // A: left button (menus: click; play: Fire)
+      1: { key: "Space" }, // B: Jump
+      2: { mouse: 2 }, // X: right button (AltFire)
+      3: { key: "F1" }, // Y: ShowScores
+      4: { wheel: 1 }, // LB: PrevWeapon
+      5: { wheel: -1 }, // RB: NextWeapon
+      6: { mouse: 2 }, // LT: AltFire
+      7: { mouse: 0 }, // RT: Fire
+      8: { key: "F1" }, // Back: ShowScores
+      9: { key: "Escape" }, // Start: ShowMenu; closes menus
+      10: { key: "KeyC" }, // left stick press: Duck, held
+      12: { nudge: [0, -2] }, // d-pad: fine cursor steps in menus
+      13: { nudge: [0, 2] },
+      14: { nudge: [-2, 0] },
+      15: { nudge: [2, 0] },
+    },
+  },
   default: {
     move: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"],
     look: 900,

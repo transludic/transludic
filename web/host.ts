@@ -703,6 +703,11 @@ class Host implements exe.WasmHost {
     try {
       Atomics.load(flag, 0); // (The worker stored it after the commands.)
       if (!this.glCanvas) {
+        // Startup timing: the first frame, from the page's navigation start, and the game files
+        // fetched so far (opfs.ts; the rest came from the OPFS cache).
+        const stats = this.files?.stats;
+        console.log(`first frame at ${Math.round(performance.now())} ms` +
+          (stats ? `; game files fetched: ${stats.fetched} bytes in ${stats.requests} requests` : ""));
         const c = document.createElement("canvas");
         c.className = "window game";
         // Replace the window's canvas, which may already hold a 2D context.
@@ -757,12 +762,13 @@ function shotOf(canvas: HTMLCanvasElement): Shot {
 
 /// Programs to run, chosen with `?exe=`, with their start parameters.
 /// `files`: the program's file tree, from URL `base`, listed in JSON at URL `index`
-/// ([path, size, hash] for each file, see opfs.ts).
+/// ([path, size, hash] for each file, see opfs.ts); `discard`: files the program wrote that are
+/// deleted before it starts.
 /// `dragPresses`: on touch, a drag holds the left button from the start; `twoFingerScroll`: two
 /// fingers scroll by holding the cursor on the screen's edge (see MessageQueue).
 type Program = {
   env?: [string, string][];
-  files?: { index: string; base: string };
+  files?: { index: string; base: string; discard?: string[] };
   dragPresses?: boolean;
   twoFingerScroll?: boolean;
 };
@@ -790,6 +796,17 @@ const PROGRAMS = new Map<string, Program>([
     env: [
       ["THESEUS_CMDLINE", "C:\\WESTWOOD\\REDALERT\\RA95.EXE"],
       ["THESEUS_CDROM", "D,CD1,CD1"],
+    ],
+  }],
+  // Unreal Tournament (deusex-web/ut99, GOTY CD version 432): the C:\ tree served from
+  // public/ut99, listed in ut99-index.json. The game's log is mirrored to the page's log.
+  ["utp_prog", {
+    // The game creates Running.ini at start and deletes it when it exits. Closing the tab
+    // leaves it, and the next start would open the safe-mode wizard (a modal dialog).
+    files: { index: "/ut99-index.json", base: "/ut99", discard: ["System/Running.ini"] },
+    env: [
+      ["THESEUS_CMDLINE", "C:\\System\\UnrealTournament.exe"],
+      ["THESEUS_ECHO_FILE", "UnrealTournament.log"],
     ],
   }],
   ["mine", {}],
@@ -830,6 +847,8 @@ async function main() {
     return;
   }
   telemetry?.memory(memory);
+  // Test harnesses read its size: it only grows, so that's the peak so far.
+  (globalThis as any).wasmMemory = memory;
 
   const host = new Host(memory);
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
@@ -875,8 +894,9 @@ async function main() {
   }
   // ?reset deletes the program's saved files and downloads.
   if (program.files) {
-    const { index, base } = program.files;
+    const { index, base, discard = [] } = program.files;
     host.files = await ProgramFiles.open(name, index, base, params.has("reset"), (text) => host.console_write(text));
+    for (const path of discard) await host.files.remove(path);
     host.mark("files-listed");
   }
   const message: worker.StartMessage = { env, name, memory, files: host.files?.list() };

@@ -110,3 +110,27 @@ pub fn SetDlgItemTextW(
 ) -> bool {
     todo!()
 }
+
+#[win32_derive::dllexport]
+pub fn CreateDialogParamA(
+    ctx: &mut Context,
+    _hInstance: HINSTANCE,
+    _lpTemplateName: u32,
+    hWndParent: HWND,
+    lpDialogFunc: u32, /* DLGPROC */
+    dwInitParam: u32,
+) -> HWND {
+    super::create_dialog(ctx, hWndParent.to_raw(), lpDialogFunc, dwInitParam)
+}
+
+#[win32_derive::dllexport]
+pub fn CreateDialogParamW(
+    ctx: &mut Context,
+    _hInstance: HINSTANCE,
+    _lpTemplateName: u32,
+    hWndParent: HWND,
+    lpDialogFunc: u32, /* DLGPROC */
+    dwInitParam: u32,
+) -> HWND {
+    super::create_dialog(ctx, hWndParent.to_raw(), lpDialogFunc, dwInitParam)
+}

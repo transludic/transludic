@@ -20,7 +20,7 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
             break;
         }
         let wait = crate::winmm::next_timer_in(now).map_or(left, |due| due.clamp(1, left));
-        host::sleep(std::time::Duration::from_millis(wait as u64));
+        crate::gil::blocking(|| host::sleep(std::time::Duration::from_millis(wait as u64)));
     }
 }
 

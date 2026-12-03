@@ -20,8 +20,12 @@ async function run(start: StartMessage) {
   const begin = performance.now();
   const exe = await import(`./exe/${name}/${name}.js`);
   await exe.default(/* module */ undefined, memory);
-  // Fetching and compiling the module: the page's telemetry (?telemetry) records it.
+  // Fetching and compiling the module: the page's telemetry (?telemetry) records it, and the
+  // console says it with the wasm's size (and bytes transferred: few when it came from the cache).
   self.postMessage({ func: "mark", args: ["wasm-ready", performance.now() - begin], retAddr: 0 });
+  const wasm = performance.getEntriesByType("resource").find((e) => e.name.includes(".wasm")) as PerformanceResourceTiming | undefined;
+  console.log(`${name}.wasm: loaded, compiled and instantiated in ${Math.round(performance.now() - begin)} ms` +
+    (wasm ? ` (${wasm.encodedBodySize} bytes, ${wasm.transferSize} transferred)` : ""));
   for (const [key, value] of start.env ?? []) {
     exe.set_env(key, value);
     // ?env.THESEUS_TRACE=<spec>: winapi call tracing, as natively.

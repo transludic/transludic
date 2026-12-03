@@ -59,6 +59,22 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true },
     ],
   },
+  // Unreal Tournament, its default bindings (User.ini, [Engine.Input]). Dragging on the game
+  // looks; Fire is a button, held to keep firing (UT's weapons fire while it is down).
+  utp_prog: {
+    stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], walkKey: "ShiftLeft", walk: 0.6 },
+    back: "Escape",
+    buttons: [
+      { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], big: true },
+      { label: "Alt", action: { mouse: 2 }, at: ["br", 2.5, 0.75] }, // AltFire
+      { label: "Jump", action: { key: "Space" }, at: ["br", 0.75, 2.75] },
+      { label: "Crouch", action: { key: "KeyC" }, at: ["br", 2.35, 2.2], toggle: true }, // Duck
+      { label: "‹ Weapon", action: { wheel: 1 }, at: ["bl", 0.75, 3.35] }, // PrevWeapon
+      { label: "Weapon ›", action: { wheel: -1 }, at: ["bl", 1.95, 3.35] }, // NextWeapon
+      { label: "Scores", action: { key: "F1" }, at: ["tr", 0.75, 1.75] },
+      { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true },
+    ],
+  },
 };
 
 /** Button size, CSS pixels (a thumb). */
