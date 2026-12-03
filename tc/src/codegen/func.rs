@@ -1021,6 +1021,7 @@ impl<'a> CodeGen<'a> {
         if x.op0_kind() != OpKind::Memory
             || x.memory_base() != iced_x86::Register::None
             || x.memory_index() != iced_x86::Register::None
+            || x.memory_segment() != iced_x86::Register::DS
         {
             return None;
         }
