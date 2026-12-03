@@ -1112,6 +1112,26 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         addr: u32,
     ) {
+        let start = self.buf.len();
+        self.gen_func_block_code(f, part, mode, blocks, addr);
+        // TC_COVERAGE: a block whose code panics (codegen gap, unsupported instruction) is
+        // tagged in coverage.map.
+        if let Some(cov) = &mut self.coverage {
+            let text = &self.buf[start..];
+            if text.contains("panic!(") || text.contains("todo!(") {
+                cov.gaps.insert(addr);
+            }
+        }
+    }
+
+    fn gen_func_block_code(
+        &mut self,
+        f: &Func,
+        part: &Partition,
+        mode: &FnMode,
+        blocks: &HashMap<u32, Block>,
+        addr: u32,
+    ) {
         let instrs = instrs(&blocks[&addr]).unwrap();
         let last = instrs.last().unwrap();
         let next = last.next_ip().to_addr();
@@ -1141,6 +1161,10 @@ impl<'a> CodeGen<'a> {
             (format!("{addr:#x} => {{"), "}")
         };
         self.line(open);
+        if let Some(cov) = &self.coverage {
+            let mark = cov.mark(addr);
+            self.line(mark);
+        }
         if self_loop {
             self.line("loop {");
         }
