@@ -753,7 +753,10 @@ class Host implements exe.WasmHost {
    * file, see host/src/fs.rs): 1, or 2 if there's no such file. */
   async read_file(path: string, ptr: number, len: number, offset?: number): Promise<number> {
     const data = await this.files?.read(path.replace(/^\//, ""), len, offset);
-    if (!data) return 2;
+    if (!data) {
+      console.warn(`read_file ${path}: ${len} bytes${offset === undefined ? "" : ` at ${offset}`}: failed${this.files ? "" : " (no files)"}`);
+      return 2;
+    }
     new Uint8Array(this.wasmMemory.buffer, ptr, len).set(data);
     return 1;
   }
