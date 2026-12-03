@@ -1252,3 +1252,140 @@ impl WavWrite {
         self.f.write_all(data).unwrap();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADDR: u32 = 0x10000;
+
+    /// A playing 16-bit buffer at `rate` holding `frames` frames of `tone(channel, frame)`.
+    fn buffer(mem: &mut Memory, rate: u32, channels: u32, frames: u32, looping: bool) -> Buffer {
+        for i in 0..frames {
+            for c in 0..channels {
+                let at = ADDR + (i * channels + c) * 2;
+                mem.write::<i16>(at, tone(c, i as f64 / rate as f64) as i16);
+            }
+        }
+        Buffer {
+            refs: 1,
+            addr: ADDR,
+            size: frames * channels * 2,
+            format: WaveFormat {
+                channels,
+                bits: 16,
+                rate,
+            },
+            primary: false,
+            caps_flags: DSBCAPS_FLAGS::empty(),
+            playing: true,
+            looping,
+            cursor: 0.0,
+            mixed: 0.0,
+            volume: 0,
+            pan: 0,
+        }
+    }
+
+    /// 1 kHz on the left, 9 kHz (near the top of 22 kHz sound) on the right, at time `t`.
+    fn tone(channel: u32, t: f64) -> f64 {
+        8000.0 * (2.0 * std::f64::consts::PI * frequency(channel) * t).sin()
+    }
+
+    fn frequency(channel: u32) -> f64 {
+        if channel == 0 { 1000.0 } else { 9000.0 }
+    }
+
+    /// The tone `channel` of `out` over host frames `range`, fitted to the source's tone (least
+    /// squares on a sine and cosine): its gain in dB, its phase in radians (0: in time with the
+    /// source), and what the fit leaves (images, clicks, noise) in dB relative to the tone.
+    fn fit(out: &[(f32, f32)], range: std::ops::Range<usize>, channel: u32) -> (f64, f64, f64) {
+        let w = 2.0 * std::f64::consts::PI * frequency(channel) / HOST_RATE as f64;
+        let sample = |n: usize| if channel == 0 { out[n].0 } else { out[n].1 } as f64;
+        let (mut ss, mut sc, mut cc, mut ys, mut yc) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for n in range.clone() {
+            let (s, c, y) = ((w * n as f64).sin(), (w * n as f64).cos(), sample(n));
+            (ss, sc, cc, ys, yc) = (ss + s * s, sc + s * c, cc + c * c, ys + y * s, yc + y * c);
+        }
+        let det = ss * cc - sc * sc;
+        let (a, b) = ((ys * cc - yc * sc) / det, (yc * ss - ys * sc) / det);
+        let (mut left, mut tone) = (0.0, 0.0);
+        for n in range {
+            let (s, c) = ((w * n as f64).sin(), (w * n as f64).cos());
+            left += (sample(n) - a * s - b * c).powi(2);
+            tone += (8000.0 * s).powi(2);
+        }
+        let gain = 20.0 * (a.hypot(b) / 8000.0).log10();
+        (gain, b.atan2(a), 10.0 * (left / tone).log10())
+    }
+
+    /// In time with the source (a 1/256-frame shift at 9 kHz is 0.01 rad), at its level (the
+    /// filter is down 0.04 dB at 9 kHz, the top of its passband), and nothing else above -70 dB.
+    fn check(out: &[(f32, f32)], range: std::ops::Range<usize>, what: &str) {
+        for channel in [0, 1] {
+            let (gain, phase, left) = fit(out, range.clone(), channel);
+            let msg = format!(
+                "{what}, {} Hz: gain {gain:.3} dB, phase {phase:.4}, rest {left:.1} dB",
+                frequency(channel)
+            );
+            println!("{msg}"); // (cargo test -- --nocapture)
+            assert!(
+                gain.abs() < 0.1 && phase.abs() < 0.002 && left < -70.0,
+                "{msg}"
+            );
+        }
+    }
+
+    /// Mixing a chunk at a time gives what mixing everything at once does, and the output is
+    /// the source's tones at the host's rate, in time with them: the filter's span is centered
+    /// on each output's position, from a row of the table (22050 Hz: half-frame steps) or
+    /// between rows (22000 Hz).
+    #[test]
+    fn resampled_in_chunks_is_the_tone() {
+        for rate in [22050, 22000] {
+            let mut mem = Memory::leak_new(1 << 20);
+            let frames = 8000;
+            let filter = Filter::new(HOST_RATE, HOST_RATE);
+            let mut scratch = Default::default();
+            let mut whole = buffer(&mut mem, rate, 2, frames, false);
+            let n = 15000;
+            let mut once = vec![(0f32, 0f32); n];
+            whole.mix(&mem, &mut once, &filter, &mut scratch);
+
+            let mut chunked = buffer(&mut mem, rate, 2, frames, false);
+            let mut out = vec![(0f32, 0f32); n];
+            let mut at = 0;
+            for size in [1024, 7, 333, 1].iter().cycle() {
+                let end = (at + size).min(n);
+                chunked.mix(&mem, &mut out[at..end], &filter, &mut scratch);
+                at = end;
+                if at == n {
+                    break;
+                }
+            }
+            assert_eq!(once, out, "{rate} Hz");
+
+            // Away from the start, where the sound starts from silence.
+            check(&out, 64..n, &format!("{rate} Hz"));
+        }
+    }
+
+    /// A looping buffer plays on across its end with nothing lost or repeated, and its
+    /// cursor wraps.
+    #[test]
+    fn loops_seamlessly() {
+        let mut mem = Memory::leak_new(1 << 20);
+        // 100 cycles of 1 kHz, 900 of 9 kHz: the tones run on across the loop.
+        let frames = 2205;
+        let mut buf = buffer(&mut mem, 22050, 2, frames, true);
+        let filter = Filter::new(HOST_RATE, HOST_RATE);
+        let mut scratch = Default::default();
+        let n = 3 * 2 * frames as usize + 100;
+        let mut out = vec![(0f32, 0f32); n];
+        for chunk in out.chunks_mut(CHUNK_FRAMES) {
+            buf.mix(&mem, chunk, &filter, &mut scratch);
+        }
+        assert!(buf.playing && buf.cursor < frames as f64);
+        check(&out, 64..n, "looping");
+    }
+}
