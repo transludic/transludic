@@ -342,10 +342,16 @@ simd!(psubusw(x, y; a, b) sse: _mm_subs_epu16(a, b), wasm: u16x8_sub_sat(a, b),
     scalar: |x, y| zip(x, y, |a: u16, b| a.saturating_sub(b)));
 simd!(pmullw(x, y; a, b) sse: _mm_mullo_epi16(a, b), wasm: i16x8_mul(a, b),
     scalar: |x, y| zip(x, y, |a: u16, b| a.wrapping_mul(b)));
-// 16x16 multiplies keeping the high 16 bits of each 32-bit product.
+// 16x16 multiplies keeping the high 16 bits of each 32-bit product. An MMX register's four
+// words need only the low extmul (main's form).
 simd!(pmulhw(x, y; a, b) sse: _mm_mulhi_epi16(a, b),
-    wasm: i16x8_narrow_i32x4(i32x4_shr(i32x4_extmul_low_i16x8(a, b), 16),
-        i32x4_shr(i32x4_extmul_high_i16x8(a, b), 16)),
+    wasm: if V::BYTES == 16 {
+        i16x8_narrow_i32x4(i32x4_shr(i32x4_extmul_low_i16x8(a, b), 16),
+            i32x4_shr(i32x4_extmul_high_i16x8(a, b), 16))
+    } else {
+        let p = i32x4_shr(i32x4_extmul_low_i16x8(a, b), 16);
+        i16x8_narrow_i32x4(p, p)
+    },
     scalar: |x, y| zip(x, y, |a: u16, b| (((a as i16 as i32) * (b as i16 as i32)) >> 16) as u16));
 simd!(pmulhuw(x, y; a, b) sse: _mm_mulhi_epu16(a, b),
     wasm: i16x8_shuffle::<1, 3, 5, 7, 9, 11, 13, 15>(u32x4_extmul_low_u16x8(a, b),
@@ -410,7 +416,8 @@ simd!(packssdw(x, y; a, b)
     scalar: |x, y| pack(x, y, |v: u32| (v as i32).clamp(-32768, 32767) as u16));
 
 // ---- Unpacks: the low halves' lanes interleaved (the MMX memory forms read only 32 bits,
-// which codegen zero-extends), or the high halves' (for MMX the upper 32 bits).
+// which codegen zero-extends), or the high halves' (for MMX the upper 32 bits; the wasm
+// shuffles are main's, so V8 lowers them the same way).
 
 simd!(punpcklbw(x, y; a, b) sse: _mm_unpacklo_epi8(a, b),
     wasm: i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(a, b),
@@ -429,16 +436,16 @@ pub fn punpcklqdq(x: u128, y: u128) -> u128 {
 simd!(punpckhbw(x, y; a, b)
     sse: if V::BYTES == 16 { _mm_unpackhi_epi8(a, b) } else { _mm_unpacklo_epi8(_mm_srli_si128::<4>(a), _mm_srli_si128::<4>(b)) },
     wasm: if V::BYTES == 16 { i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(a, b) }
-        else { i8x16_shuffle::<4, 20, 5, 21, 6, 22, 7, 23, 0, 0, 0, 0, 0, 0, 0, 0>(a, b) },
+        else { i8x16_shuffle::<4, 20, 5, 21, 6, 22, 7, 23, 4, 20, 5, 21, 6, 22, 7, 23>(a, b) },
     scalar: |x, y| interleave::<u8, _>(x, y, true));
 simd!(punpckhwd(x, y; a, b)
     sse: if V::BYTES == 16 { _mm_unpackhi_epi16(a, b) } else { _mm_unpacklo_epi16(_mm_srli_si128::<4>(a), _mm_srli_si128::<4>(b)) },
     wasm: if V::BYTES == 16 { i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(a, b) }
-        else { i16x8_shuffle::<2, 10, 3, 11, 0, 0, 0, 0>(a, b) },
+        else { i16x8_shuffle::<2, 10, 3, 11, 2, 10, 3, 11>(a, b) },
     scalar: |x, y| interleave::<u16, _>(x, y, true));
 simd!(punpckhdq(x, y; a, b)
     sse: if V::BYTES == 16 { _mm_unpackhi_epi32(a, b) } else { _mm_unpacklo_epi32(_mm_srli_si128::<4>(a), _mm_srli_si128::<4>(b)) },
-    wasm: if V::BYTES == 16 { i32x4_shuffle::<2, 6, 3, 7>(a, b) } else { i32x4_shuffle::<1, 5, 0, 0>(a, b) },
+    wasm: if V::BYTES == 16 { i32x4_shuffle::<2, 6, 3, 7>(a, b) } else { i32x4_shuffle::<1, 5, 1, 5>(a, b) },
     scalar: |x, y| interleave::<u32, _>(x, y, true));
 #[inline]
 pub fn punpckhqdq(x: u128, y: u128) -> u128 {
