@@ -68,6 +68,8 @@ export class Presenter {
     if (this.scaler !== SCALE) log(`scale: no scaler ${SCALE}, using sharp`);
     this.floatTargets = !!gl.getExtension("EXT_color_buffer_float");
     if (!this.floatTargets && this.scaler === "scalefx") log("WebGL: no float render targets: ScaleFX keeps its distances in 8 bits");
+    // Which path draws (the 2D canvas fallback says nothing), for a device's console.
+    console.info(`present: WebGL2, scale=${this.scaler}, float targets ${this.floatTargets ? "yes" : "no"}`);
     const sampler = (filter: number) => {
       const s = gl.createSampler()!;
       gl.samplerParameteri(s, gl.TEXTURE_MIN_FILTER, filter);
@@ -80,7 +82,10 @@ export class Presenter {
     this.linear = sampler(gl.LINEAR);
     gl.bindVertexArray(gl.createVertexArray()); // the triangle has no attributes
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    canvas.addEventListener("webglcontextlost", () => log("WebGL: context lost"));
+    canvas.addEventListener("webglcontextlost", () => {
+      log("WebGL: context lost");
+      console.warn("present: WebGL context lost");
+    });
   }
 
   createSurface(w: number, h: number): number {
