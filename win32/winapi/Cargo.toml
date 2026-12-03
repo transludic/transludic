@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# The Rust port of musl's libm (msvcrt's math), vendored in third_party/libm (MIT).
+libm = { path = "../../third_party/libm" }
 bitflags = { workspace = true }
 bitflags-derive = { workspace = true }
 exe = { workspace = true }
