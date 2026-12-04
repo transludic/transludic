@@ -565,6 +565,8 @@ pub struct CodeGen<'a> {
     coverage: Option<coverage::Coverage>,
     /// Output buffer.
     buf: String,
+    /// Flat DOS: the function whose loop heads `loop_heads` holds, and those blocks.
+    loop_heads: std::cell::RefCell<(u32, std::collections::HashSet<u32>)>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -635,6 +637,7 @@ impl<'a> CodeGen<'a> {
             struct_stats: Default::default(),
             coverage: None,
             buf: Default::default(),
+            loop_heads: Default::default(),
         }
     }
 

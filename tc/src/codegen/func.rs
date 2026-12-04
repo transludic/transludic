@@ -279,6 +279,31 @@ pub fn partition(
 const SPILL_DF: &str = "";
 
 impl CodeGen<'_> {
+    /// Whether `addr` is the target of a jump back from a later block of `f` (a loop head).
+    fn is_loop_head(
+        &self,
+        f: &Func,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+        addr: u32,
+    ) -> bool {
+        let mut heads = self.loop_heads.borrow_mut();
+        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
+            let mut set = std::collections::HashSet::new();
+            for &b in &f.blocks {
+                if let Some(is) = instrs(&blocks[&b]) {
+                    for t in edges(is, &part.jump_targets).0 {
+                        if t <= b && f.blocks.contains(&t) {
+                            set.insert(t);
+                        }
+                    }
+                }
+            }
+            *heads = (f.entry, set);
+        }
+        heads.1.contains(&addr)
+    }
+
     /// What crosses calls and returns of the flags: nothing, by the ABI (SPILL_DF); in a flat
     /// DOS program, all of them (asm helpers pass CF, see gen_prologue).
     fn spill_flags(&self) -> &'static str {
@@ -1265,6 +1290,16 @@ impl<'a> CodeGen<'a> {
         }
         if self_loop {
             self.line("loop {");
+        }
+        if self.module.is_flat_dos() && self.is_loop_head(f, part, blocks, addr) {
+            // Flat DOS programs busy-wait on what their interrupt handlers change (the timer
+            // tick, the keyboard state) in loops without calls, where runtime interrupts can't
+            // reach them (see runtime::interrupt): each loop iteration checks for one.
+            self.line(
+                "if runtime::interrupt::max_depth() == 0 { regs.spill(&mut ctx.cpu.regs); \
+                 ctx.cpu.flags = flags.to_flags(); runtime::interrupt::serve(ctx); \
+                 regs.reload(&ctx.cpu.regs); flags = LFlags::from_flags(ctx.cpu.flags); }",
+            );
         }
         for instr in body {
             self.gen_func_instr(instr, mode);

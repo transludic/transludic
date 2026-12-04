@@ -218,6 +218,13 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             let h = ctx.cpu.regs.get_bx();
             let at = ds.wrapping_add(edx) as usize;
             // Past the end of guest memory: as much as fits (DOS would fault or wrap).
+            if ctx.cpu.regs.ecx > 0x100_0000 {
+                log::warn!(
+                    "dos: read({h}) of {:#x} bytes to {at:#x}, from {:x?}",
+                    ctx.cpu.regs.ecx,
+                    super::stack_trail(ctx)
+                );
+            }
             let n =
                 (ctx.cpu.regs.ecx as usize).min(ctx.memory.bytes.len().saturating_sub(at)) as u32;
             if h == files::STDIN {
@@ -235,6 +242,11 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 None => Err(6),
             };
             drop(st);
+            if let Some(w) = super::watch_addr() {
+                if (at as u32..at as u32 + n).contains(&w) {
+                    log::warn!("watch: read({h}) of {n:#x} to {at:#x} covers {w:#x}");
+                }
+            }
             match res {
                 Ok(n) => {
                     ctx.cpu.regs.eax = n as u32;
@@ -384,7 +396,14 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             }
         }
         // Resize: the program's own block (es = the PSP) always fits.
-        0x4a => ok(ctx),
+        0x4a => {
+            log::debug!(
+                "dos: resize es={:x} to {:#x} paragraphs/pages",
+                ctx.get_sreg(0),
+                ctx.cpu.regs.ebx
+            );
+            ok(ctx)
+        }
         // Exec: no other programs.
         0x4b => {
             let path = ctx.memory.read_str(ds.wrapping_add(edx));

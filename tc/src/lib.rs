@@ -489,40 +489,87 @@ impl State {
             let BlockType::Instrs(is) = &b.ty else {
                 continue;
             };
+            // Registers holding a constant from `mov r32, imm32` earlier in the block: AudioLib's
+            // mixers patch themselves through one (`mov eax, OFFSET apatch1+4; mov [eax], ebx`).
+            let mut consts: HashMap<iced_x86::Register, u32> = HashMap::new();
             for i in is {
                 let x = &i.iced;
                 instrs.push((x.ip32(), x.next_ip32()));
-                if x.memory_base() != iced_x86::Register::None
-                    || x.memory_index() != iced_x86::Register::None
-                {
-                    continue;
-                }
-                for mem in info.info(x).used_memory() {
-                    let writes = matches!(
-                        mem.access(),
-                        iced_x86::OpAccess::Write
-                            | iced_x86::OpAccess::ReadWrite
-                            | iced_x86::OpAccess::CondWrite
-                            | iced_x86::OpAccess::ReadCondWrite
-                    );
-                    let at = mem.displacement() as u32;
-                    if writes && code.contains(&at) {
-                        targets.push((at, mem.memory_size().size() as u32, x.ip32()));
+                let base_const = match x.memory_base() {
+                    iced_x86::Register::None => Some(0),
+                    r => consts.get(&r).copied(),
+                };
+                let mem_ok = base_const.is_some() && x.memory_index() == iced_x86::Register::None;
+                if mem_ok {
+                    for mem in info.info(x).used_memory() {
+                        let writes = matches!(
+                            mem.access(),
+                            iced_x86::OpAccess::Write
+                                | iced_x86::OpAccess::ReadWrite
+                                | iced_x86::OpAccess::CondWrite
+                                | iced_x86::OpAccess::ReadCondWrite
+                        );
+                        let at = (mem.displacement() as u32).wrapping_add(base_const.unwrap());
+                        if writes && code.contains(&at) {
+                            targets.push((at, mem.memory_size().size() as u32, x.ip32()));
+                        }
                     }
+                }
+                // Track constants: a mov of an immediate sets one; any other write forgets it.
+                let set_const = x.mnemonic() == iced_x86::Mnemonic::Mov
+                    && x.op0_kind() == iced_x86::OpKind::Register
+                    && x.op0_register().size() == 4
+                    && matches!(x.op1_kind(), iced_x86::OpKind::Immediate32);
+                for u in info.info(x).used_registers() {
+                    if !matches!(
+                        u.access(),
+                        iced_x86::OpAccess::Read | iced_x86::OpAccess::CondRead
+                    ) {
+                        consts.remove(&u.register().full_register32());
+                    }
+                }
+                if set_const {
+                    consts.insert(x.op0_register(), x.immediate32());
                 }
             }
         }
+        // Code tc hasn't found (yet) may patch too: A.ASM's setup routines, reached through
+        // pointers, store the shift counts and table addresses of found inner loops. A byte
+        // scan for `mov [abs32], reg` (88/89 with ModRM disp32, A2/A3 moffs, C6/C7 imm) whose
+        // address lies in code finds them; a false match only makes an instruction read its
+        // operands from memory.
+        let bytes = self.mem.slice(code.start, code.end - code.start).to_vec();
+        let mut scanned = Vec::new();
+        let rd =
+            |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        for i in 0..bytes.len().saturating_sub(10) {
+            let (op, modrm) = (bytes[i], bytes[i + 1]);
+            let (at, size) = match op {
+                0x88 | 0x89 | 0xc6 | 0xc7 if modrm & 0xc7 == 0x05 => {
+                    let size = if op & 1 == 0 { 1 } else { 4 };
+                    (rd(i + 2), size)
+                }
+                0xa2 | 0xa3 => (rd(i + 1), if op == 0xa2 { 1 } else { 4 }),
+                _ => continue,
+            };
+            let from = code.start + i as u32;
+            if code.contains(&at) && (at as i64 - from as i64).abs() < 0x1_0000 {
+                scanned.push((at, size, from));
+            }
+        }
+        let found = targets.len();
+        targets.extend(scanned);
         instrs.sort();
         instrs.dedup();
         let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
-        for (at, size, from) in targets {
+        for (k, (at, size, from)) in targets.into_iter().enumerate() {
             // Every instruction the store overlaps.
             let first = instrs.partition_point(|&(_, end)| end <= at);
             let hit: Vec<_> = instrs[first..]
                 .iter()
                 .take_while(|&&(start, _)| start < at + size)
                 .collect();
-            if hit.is_empty() {
+            if hit.is_empty() && k < found {
                 log::warn!("smc: store at {from:x} to {at:x}, which holds no translated code");
             }
             for &&(start, end) in &hit {

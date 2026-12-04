@@ -295,6 +295,7 @@ impl Mouse {
 pub fn int33(ctx: &mut Context) {
     super::hw::poll_host(ctx);
     let ax = ctx.cpu.regs.get_ax();
+
     let mut st = state();
     let m = &mut st.mouse;
     match ax {

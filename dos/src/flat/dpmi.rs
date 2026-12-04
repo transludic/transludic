@@ -10,16 +10,19 @@ pub struct Arena {
     start: u32,
     end: u32,
     align: u32,
-    /// Allocated blocks (address, size), sorted by address.
+    /// Free bytes kept before each block.
+    guard: u32,
+    /// Allocated blocks (address, size, guard included), sorted by address.
     used: Vec<(u32, u32)>,
 }
 
 impl Arena {
-    pub fn new(start: u32, end: u32, align: u32) -> Self {
+    pub fn new(start: u32, end: u32, align: u32, guard: u32) -> Self {
         Arena {
             start,
             end,
             align,
+            guard,
             used: Vec::new(),
         }
     }
@@ -45,14 +48,15 @@ impl Arena {
     }
 
     pub fn alloc(&mut self, size: u32) -> Option<u32> {
-        let size = self.round(size);
+        let size = self.round(size) + self.guard;
         let (addr, _) = self.gaps().into_iter().find(|&(_, s)| s >= size)?;
         let i = self.used.partition_point(|&(a, _)| a < addr);
         self.used.insert(i, (addr, size));
-        Some(addr)
+        Some(addr + self.guard)
     }
 
     pub fn free(&mut self, addr: u32) -> bool {
+        let addr = addr.wrapping_sub(self.guard);
         match self.used.iter().position(|&(a, _)| a == addr) {
             Some(i) => {
                 self.used.remove(i);
@@ -63,20 +67,26 @@ impl Arena {
     }
 
     pub fn size_of(&self, addr: u32) -> Option<u32> {
-        self.used.iter().find(|&&(a, _)| a == addr).map(|&(_, s)| s)
+        let addr = addr.wrapping_sub(self.guard);
+        self.used
+            .iter()
+            .find(|&&(a, _)| a == addr)
+            .map(|&(_, s)| s - self.guard)
     }
 
     /// Resize in place if the space after the block allows, else move it: the new address.
     pub fn resize(&mut self, addr: u32, size: u32) -> Option<u32> {
-        let size = self.round(size);
+        let user = addr;
+        let addr = addr.wrapping_sub(self.guard);
+        let size = self.round(size) + self.guard;
         let i = self.used.iter().position(|&(a, _)| a == addr)?;
         let limit = self.used.get(i + 1).map_or(self.end, |&(a, _)| a);
         if addr + size <= limit {
             self.used[i].1 = size;
-            return Some(addr);
+            return Some(user);
         }
         let old = self.used.remove(i);
-        match self.alloc(size) {
+        match self.alloc(size - self.guard) {
             Some(a) => Some(a),
             None => {
                 self.used.insert(i, old);

@@ -392,7 +392,14 @@ impl<'a> CodeGen<'a> {
 
             // We don't model FPU exceptions, so clearing them is a no-op.
             Fnclex => {}
-            // Tags aren't modelled: freeing a register changes nothing we track.
+            // Tags aren't modelled. `ffree st(0)` discards the top value (Build's slopevlin
+            // ends with it rather than a pop): without tags, the stack only stays balanced if
+            // it pops, else every call leaves one value and the stack fills (pushes are then
+            // dropped). Freeing a deeper register changes nothing we track.
+            Ffree if instr.op0_register() == iced_x86::Register::ST0 => {
+                let pop = self.fpu_pop();
+                self.line(pop);
+            }
             Ffree | Fnop => {}
 
             Fninit => {

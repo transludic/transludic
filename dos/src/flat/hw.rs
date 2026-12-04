@@ -41,6 +41,9 @@ pub struct Pit {
     lobyte: Option<u8>,
     latch: Option<u16>,
     latch_hi: bool,
+    /// PIT ticks of the timer interrupts delivered: the program's time, which stands still
+    /// while it is stopped (scripted input waits by it).
+    pub delivered: u64,
 }
 
 impl Default for Pit {
@@ -51,6 +54,7 @@ impl Default for Pit {
             lobyte: None,
             latch: None,
             latch_hi: false,
+            delivered: 0,
         }
     }
 }
@@ -120,7 +124,13 @@ impl Pit {
             self.last = now - d;
         }
         self.last += d;
+        self.delivered += d;
         true
+    }
+
+    /// The program's time in milliseconds: see `delivered`.
+    pub fn guest_ms(&self) -> u32 {
+        (self.delivered * 1000 / PIT_HZ) as u32
     }
 
     /// When the next tick is due, in host milliseconds.
@@ -144,6 +154,16 @@ pub struct Hardware {
 }
 
 impl Hardware {
+    pub fn status(&self) -> String {
+        format!(
+            "pic mask={:02x?} isr={:04x} pit divisor={} kbd queue={}",
+            self.pic.mask,
+            self.pic.in_service,
+            self.pit.divisor,
+            self.kbd_queue.len()
+        )
+    }
+
     /// The next hardware interrupt to deliver, if any: marks it in service.
     pub fn next_irq(&mut self, sb: &mut sb::SoundBlaster, memory: &Memory) -> Option<u8> {
         if self.pic.in_service != 0 {
@@ -377,7 +397,8 @@ pub fn poll_host(ctx: &mut Context) {
         }
         st.hw.last_poll = now;
     }
-    let mut msgs = script::due_events();
+    let guest_ms = state().hw.pit.guest_ms();
+    let mut msgs = script::due_events(guest_ms);
     while let Some(m) = host::host().poll() {
         msgs.push(m);
     }

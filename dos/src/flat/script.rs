@@ -1,6 +1,7 @@
-//! THESEUS_INPUT: scripted input for headless runs, in the syntax winapi's script uses:
+//! THESEUS_INPUT: scripted input for headless runs, in the syntax winapi's script uses (times
+//! are the program's: timer interrupts delivered):
 //! `wait:S` delays the steps after it by S seconds; `key:K` presses and releases K (held for
-//! 100 ms, so a program polling its key table sees it); `down:K` and `up:K` hold and release
+//! KEY_HOLD_MS, so a program polling its key table once a frame sees it); `down:K` and `up:K` hold and release
 //! it; `look:DX,DY` is relative mouse motion; `click` and `rclick` press and release a mouse
 //! button.
 
@@ -20,6 +21,9 @@ struct Script {
     steps: VecDeque<Step>,
     next_at: u32,
 }
+
+/// How long `key:K` holds the key: longer than a slow frame.
+const KEY_HOLD_MS: u32 = 1000;
 
 static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
 
@@ -84,7 +88,7 @@ fn parse(spec: &str) -> VecDeque<Step> {
                         steps.push_back(Step::Key(s, e, true));
                     }
                     if cmd == "key" {
-                        steps.push_back(Step::Wait(100));
+                        steps.push_back(Step::Wait(KEY_HOLD_MS));
                     }
                     if cmd != "down" {
                         steps.push_back(Step::Key(s, e, false));
@@ -116,7 +120,9 @@ fn parse(spec: &str) -> VecDeque<Step> {
 }
 
 /// The scripted events due now.
-pub fn due_events() -> Vec<Message> {
+/// The scripted events due at `now`, the program's time in ms (so a stopped or slow run
+/// keeps the script in step with the program).
+pub fn due_events(now: u32) -> Vec<Message> {
     let mut guard = SCRIPT.lock().unwrap();
     if guard.is_none() {
         let Some(spec) = host::env_var("THESEUS_INPUT") else {
@@ -128,7 +134,7 @@ pub fn due_events() -> Vec<Message> {
         };
         *guard = Some(Script {
             steps: parse(&spec),
-            next_at: host::host().time(),
+            next_at: now,
         });
     }
     let s = guard.as_mut().unwrap();
@@ -136,7 +142,6 @@ pub fn due_events() -> Vec<Message> {
     if s.steps.is_empty() {
         return out;
     }
-    let now = host::host().time();
     while let Some(step) = s.steps.front() {
         if (now.wrapping_sub(s.next_at) as i32) < 0 {
             break;

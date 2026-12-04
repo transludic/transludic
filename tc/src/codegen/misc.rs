@@ -211,10 +211,6 @@ impl<'a> CodeGen<'a> {
                 self.line(self.set_op(instr, 1, "t".into()));
             }
             Nop => {}
-            Bswap => {
-                let v = self.get_op(instr, 0);
-                self.line(self.set_op(instr, 0, format!("({v}).swap_bytes()")));
-            }
             // x87 exception sync; our FPU never raises.
             Wait => {}
 
@@ -355,14 +351,20 @@ impl<'a> CodeGen<'a> {
             // A flat DOS program's interrupt flag lives in runtime::dos (IF), since function-mode
             // code doesn't carry the flags across calls: cli/sti set it, pushfd/popfd save and
             // restore it (Watcom's DisableInterrupts/RestoreInterrupts).
-            Cli if self.module.is_flat_dos() => self.line("runtime::dos::set_if(false);"),
+            Cli if self.module.is_flat_dos() => self.line(format!(
+                "runtime::dos::set_if_at(false, {:#x});",
+                instr.ip32()
+            )),
             Sti if self.module.is_flat_dos() => self.line("runtime::dos::set_if(true);"),
             Pushfd if self.module.is_flat_dos() => {
                 self.line("ctx.push32((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit());")
             }
             Popfd if self.module.is_flat_dos() => {
                 self.line("let popped_flags = ctx.pop32();");
-                self.line("runtime::dos::set_if(popped_flags & 0x200 != 0);");
+                self.line(format!(
+                    "runtime::dos::set_if_at(popped_flags & 0x200 != 0, {:#x});",
+                    instr.ip32()
+                ));
                 self.line("ctx.cpu.flags = Flags::from_bits_retain(popped_flags);");
             }
             Pushf => self.line("ctx.push16(ctx.cpu.flags.bits() as u16);"),

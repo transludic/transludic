@@ -95,6 +95,19 @@ pub fn set_if(on: bool) {
     IF.store(on, Ordering::Relaxed);
 }
 
+/// Where the interrupt flag was last cleared (for diagnosing a program left with interrupts
+/// off).
+pub static LAST_CLEAR: AtomicU32 = AtomicU32::new(0);
+
+/// set_if from translated code at `ip`.
+#[inline]
+pub fn set_if_at(on: bool, ip: u32) {
+    if !on {
+        LAST_CLEAR.store(ip, Ordering::Relaxed);
+    }
+    set_if(on);
+}
+
 #[inline]
 pub fn interrupts_enabled() -> bool {
     IF.load(Ordering::Relaxed)

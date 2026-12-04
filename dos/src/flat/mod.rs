@@ -43,8 +43,16 @@ pub const SEL_ENV: u16 = 0x2c;
 /// Real-mode memory.
 const PSP: u32 = 0x1000;
 const ENV: u32 = 0x1200;
-/// Conventional memory handed out by DPMI 0100h / int 21h 48h, in paragraphs.
-const DOS_ARENA: (u32, u32) = (0x2000, 0x9f000);
+/// Conventional memory handed out by DPMI 0100h, from 64 KB as above a real DOS's kernel and
+/// drivers.
+const DOS_ARENA: (u32, u32) = (0x10000, 0x9f000);
+/// The stack hardware interrupt handlers start on (below the DOS arena; nested ones continue
+/// on it).
+const ISR_STACK: (u32, u32) = (0x4000, 0xf000);
+/// Free space before each conventional-memory block: a cushion between AudioLib's interrupt
+/// stack and mix buffers. (Writes seen below a mix buffer were most likely interrupts pushing
+/// at Build's borrowed ESP, before hardware interrupts moved to ISR_STACK.)
+const DOS_GUARD: u32 = 0x1000;
 /// The extended-memory heap (DPMI 0501h): from here to HEAP_END (capped by the guest size).
 const HEAP_START: u32 = 0x80_0000;
 const HEAP_MAX: u32 = 0x380_0000;
@@ -98,8 +106,8 @@ impl State {
                     )
                 })
                 .collect(),
-            dos_mem: dpmi::Arena::new(DOS_ARENA.0, DOS_ARENA.1, 16),
-            heap: dpmi::Arena::new(HEAP_START, heap_end, 0x1000),
+            dos_mem: dpmi::Arena::new(DOS_ARENA.0, DOS_ARENA.1, 16, DOS_GUARD),
+            heap: dpmi::Arena::new(HEAP_START, heap_end, 0x1000, 0),
             next_selector: 0x200,
             files: files::Files::new(),
             hw: hw::Hardware::default(),
@@ -202,6 +210,26 @@ pub fn run(exe: &'static EXEData, exe_path: &str) {
             std::thread::sleep(std::time::Duration::from_secs_f64(secs));
             log::info!("THESEUS_EXIT_AFTER: exiting");
             std::process::exit(0);
+        });
+    }
+    // THESEUS_DOS_STATUS: also a watchdog for hangs where no interrupt is delivered.
+    #[cfg(not(target_family = "wasm"))]
+    if std::env::var("THESEUS_DOS_STATUS").is_ok() {
+        std::thread::spawn(|| {
+            let mut last = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let n = IRQS.load(Ordering::Relaxed);
+                if n == last {
+                    log::warn!(
+                        "dos watchdog: no interrupt delivered in 5 s; in handler {:x}, delivering {}, IF {}",
+                        HANDLER_NOW.load(Ordering::Relaxed),
+                        DELIVERING.load(Ordering::Relaxed),
+                        runtime::dos::interrupts_enabled()
+                    );
+                }
+                last = n;
+            }
         });
     }
 
@@ -338,9 +366,24 @@ fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
 /// Call a protected-mode interrupt handler with an iretd frame, preserving the interrupted
 /// state (registers, flags, interrupt flag).
 pub fn call_handler(ctx: &mut Context, handler: u32, hw: bool) {
+    watch_check(ctx, "before handler");
+    let outer = HANDLER_NOW.swap(handler, Ordering::Relaxed);
+    call_handler_inner(ctx, handler, hw);
+    HANDLER_NOW.store(outer, Ordering::Relaxed);
+    watch_check(ctx, "in handler");
+}
+
+fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool) {
     let saved_regs = ctx.cpu.regs;
     let saved_flags = ctx.cpu.flags;
     let saved_if = runtime::dos::interrupts_enabled();
+    let saved_fpu = ctx.cpu.fpu;
+    // Hardware interrupts run on the host's locked stack, as DPMI hosts provide: the program's
+    // ESP may not point at a stack at all (Build's slopevlin walks ESP through a table).
+    if hw && !(ISR_STACK.0..ISR_STACK.1).contains(&ctx.cpu.regs.esp) {
+        ctx.cpu.regs.esp = ISR_STACK.1;
+        ctx.cpu.regs.ss = SEL_DATA;
+    }
     let esp = ctx.cpu.regs.esp;
     ctx.push32(saved_flags.bits() & !0x200 | runtime::dos::if_bit());
     ctx.push32(SEL_CODE as u32);
@@ -355,6 +398,7 @@ pub fn call_handler(ctx: &mut Context, handler: u32, hw: bool) {
     if hw {
         ctx.cpu.regs = saved_regs;
         ctx.cpu.flags = saved_flags;
+        ctx.cpu.fpu = saved_fpu;
     }
     runtime::dos::set_if(saved_if);
 }
@@ -363,6 +407,49 @@ pub fn call_handler(ctx: &mut Context, handler: u32, hw: bool) {
 fn serve_interrupts(ctx: &mut Context) {
     deliver_pending(ctx);
 }
+
+/// THESEUS_DOS_STATUS=1: every 2 s, a line on the interrupt state (finding hangs).
+fn status_log(ctx: &Context) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    if !*ON.get_or_init(|| host::env_var("THESEUS_DOS_STATUS").is_some()) {
+        return;
+    }
+    let now = host::host().time();
+    if now.wrapping_sub(LAST.load(Ordering::Relaxed)) < 2000 {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let trail = stack_trail(ctx);
+    let vram: u32 = ctx.memory.bytes[0xa0000..0xb0000]
+        .chunks(4096)
+        .map(|c| c.iter().map(|&b| b as u32).sum::<u32>())
+        .fold(0, |a, b| a.wrapping_mul(31).wrapping_add(b));
+    let st = state();
+    log::info!(
+        "dos status: at {:x}, stack {trail:x?}, vram sum {vram:08x}, crtc start {:02x}{:02x}, seq4 {:02x}",
+        ctx.cont_pc,
+        st.vga.crtc[0xc],
+        st.vga.crtc[0xd],
+        st.vga.seq[4]
+    );
+    drop(st);
+    let st = state();
+    log::info!(
+        "dos status: IF={} (last cleared at {:x}) in_irq={} {} frames={} ticks={}",
+        runtime::dos::interrupts_enabled(),
+        runtime::dos::LAST_CLEAR.load(Ordering::Relaxed),
+        st.in_irq,
+        st.hw.status(),
+        st.vga.frames,
+        IRQS.load(Ordering::Relaxed),
+    );
+}
+
+/// Hardware interrupts delivered (for the status line).
+static IRQS: AtomicU32 = AtomicU32::new(0);
+/// The handler running (0: none), for the watchdog.
+static HANDLER_NOW: AtomicU32 = AtomicU32::new(0);
 
 static DELIVERING: AtomicU32 = AtomicU32::new(0);
 
@@ -373,6 +460,7 @@ pub fn deliver_pending(ctx: &mut Context) {
         return;
     }
     hw::poll_host(ctx);
+    status_log(ctx);
     loop {
         if !runtime::dos::interrupts_enabled() {
             break;
@@ -393,6 +481,13 @@ pub fn deliver_pending(ctx: &mut Context) {
             break;
         };
         state().in_irq = true;
+        IRQS.fetch_add(1, Ordering::Relaxed);
+        if irq == 1 {
+            log::debug!(
+                "dos: irq 1, scancode {:02x}, handler {handler:x}",
+                state().hw.port60
+            );
+        }
         match handler {
             DEFAULT_TIMER => {
                 let t = ctx.memory.read::<u32>(0x46c);
@@ -407,4 +502,38 @@ pub fn deliver_pending(ctx: &mut Context) {
     }
     DELIVERING.store(0, Ordering::Relaxed);
     hw::update_ticker(&state().hw);
+}
+
+/// THESEUS_WATCH=hex: a guest address whose u32 is checked at every interrupt (debugging).
+pub fn watch_addr() -> Option<u32> {
+    static W: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *W.get_or_init(|| host::env_var("THESEUS_WATCH").and_then(|v| u32::from_str_radix(&v, 16).ok()))
+}
+
+fn watch_check(ctx: &Context, when: &str) {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    if let Some(w) = watch_addr() {
+        let v = ctx.memory.read::<u32>(w);
+        let old = LAST.swap(v, Ordering::Relaxed);
+        if v != old {
+            log::warn!(
+                "watch: [{w:x}] {old:x} -> {v:x} ({when}, at {:x})",
+                ctx.cont_pc
+            );
+        }
+    }
+}
+
+/// Return addresses into the program found on the stack: roughly where the program is.
+pub fn stack_trail(ctx: &Context) -> Vec<u32> {
+    let mut trail = Vec::new();
+    let mut at = ctx.cpu.regs.esp;
+    while trail.len() < 10 && at < ctx.cpu.regs.esp.wrapping_add(0x400) {
+        let v = ctx.memory.read::<u32>(at);
+        if (0x40_0000..0x4a_0000).contains(&v) {
+            trail.push(v);
+        }
+        at += 4;
+    }
+    trail
 }
