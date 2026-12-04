@@ -4,26 +4,30 @@
 //   files/<path>  what the program wrote, laid out like its file tree; it persists.
 //   cache/<hash>  downloaded files by the content hash in the index, so a file that changes on
 //                 the server is downloaded again. Entries the index no longer lists are deleted.
-//   cache/<hash>.<n>  the n-th 1 MB chunk of a file the program reads in parts (32 MB and more,
-//                 host/src/fs.rs), fetched with a Range request the first time it's needed.
+//   cache/<hash>.<n>  the n-th 1 MB chunk of a file the program reads in parts (32 MB and more),
+//                 fetched with a Range request the first time it's needed.
+// This runs in its own worker (io.ts), which reads the program's files straight into its wasm
+// memory, where host/src/fs.rs caches what it reads in parts: the bytes are held once, there.
 
 type Dir = FileSystemDirectoryHandle;
+type SyncHandle = { read(into: Uint8Array, options: { at: number }): number; getSize(): number; close(): void };
 
-/** Files read in parts are fetched and kept in chunks of this size: reads scattered over a file
- * (Unreal's package loader seeks all over a 39 MB package, thousands of times) fetch each chunk
- * once, instead of a read-ahead window per read (1.6 GB per start), and never again. */
+/** Files this big and larger are fetched and kept in chunks of this size, so a session downloads
+ * the parts of a 450 MB archive it reads, not all of it. */
 const CHUNK = 1 << 20;
-/** Chunks kept in memory as well (most recently used), so reading one costs no OPFS read. */
-const CHUNKS_IN_MEMORY = 64;
+const CHUNKED = 32 << 20;
+/** Downloads (cache/) held open for reading, at most: the most recently read. */
+const OPEN_HANDLES = 128;
 
 /** fetch with the response's body, tried again a few times when the request or its body fails
  * without an HTTP answer (a dropped connection, the COOP/COEP service worker stopped mid-response):
  * one lost read of a game file ends the game (Unreal Tournament's loader stops at a short read).
- * An HTTP error status is returned as is. */
+ * So is a server error (5xx); another HTTP error status is returned as is. */
 async function fetchRetried(url: string, init: RequestInit): Promise<{ status: number; data?: ArrayBuffer }> {
   for (let attempt = 1; ; attempt++) {
     try {
       const response = await fetch(url, init);
+      if (response.status >= 500 && attempt < 5) throw new Error(`HTTP ${response.status}`);
       if (!response.ok) return { status: response.status };
       return { status: response.status, data: await response.arrayBuffer() };
     } catch (e) {
@@ -37,16 +41,22 @@ async function fetchRetried(url: string, init: RequestInit): Promise<{ status: n
 export class ProgramFiles {
   /** What the program wrote, by path, with its size. */
   private written = new Map<string, number>();
-  private persistAsked = false;
 
-  /** Chunks of files read in parts, by "<hash>.<n>", least recently used first. */
-  private chunks = new Map<string, Uint8Array>();
+  /** Downloads open for reading, by name in cache/, least recently used first: sync access
+   * handles (a read is a system call, straight into the wasm memory), or where the browser has
+   * none, or won't give one (another tab of the program holds it), the file. */
+  private open = new Map<string, SyncHandle | File>();
+  /** When a download's sync access handle was refused, so it isn't asked for at every read. */
+  private refused = new Map<string, number>();
+  /** The browser's sync access handles don't read into a SharedArrayBuffer: read into this, then copy. */
+  private bounce: Uint8Array | undefined;
 
-  /** Bytes and requests fetched from the server, in all and by file (for test harnesses). */
-  stats = ((globalThis as any).fileStats = { fetched: 0, requests: 0, byPath: {} as Record<string, number> });
+  /** Bytes and requests fetched from the server, in all and by file, and reads by kind (for test
+   * harnesses and telemetry). */
+  stats = { fetched: 0, requests: 0, byPath: {} as Record<string, number>, reads: 0, handleReads: 0, fileReads: 0 };
 
   private constructor(
-    private index: Index,
+    private index: Map<string, { size: number; hash?: string }>,
     private base: string,
     private files: Dir,
     private cache: Dir,
@@ -57,18 +67,24 @@ export class ProgramFiles {
    * deletes what it wrote and the downloads. Problems are reported through `log`. */
   static async open(name: string, index: string, base: string, reset: boolean, log: (text: string) => void) {
     const root = await navigator.storage.getDirectory();
-    if (reset) await root.removeEntry(name, { recursive: true }).catch(() => {});
+    if (reset) {
+      // Fails while another tab of the program has its files open.
+      await root.removeEntry(name, { recursive: true }).catch((e) => {
+        if (e?.name !== "NotFoundError") log(`Couldn't delete the saved files and downloads (${e}): close other tabs running the game.\n`);
+      });
+    }
     const dir = await root.getDirectoryHandle(name, { create: true });
     // The index is what says a file changed: never an old copy of it.
     const list: [string, number, string?][] = await (await fetch(index, { cache: "no-cache" })).json();
     const files = new ProgramFiles(
-      new Map(list.map(([path, size, hash]) => [path, { size, hash }])),
+      new Map(list.map(([path, size, hash]) => [path, hash === undefined ? { size } : { size, hash }])),
       base,
       await dir.getDirectoryHandle("files", { create: true }),
       await dir.getDirectoryHandle("cache", { create: true }),
       log,
     );
-    if (!("createWritable" in FileSystemFileHandle.prototype)) log("This browser can't save files: saves won't be kept.\n");
+    const proto = FileSystemFileHandle.prototype;
+    if (!("createWritable" in proto) && !("createSyncAccessHandle" in proto)) log("This browser can't save files: saves won't be kept.\n");
     await files.migrate(dir);
     await files.prune();
     for (const [path, size] of await listFiles(files.files)) files.written.set(path, size);
@@ -83,30 +99,86 @@ export class ProgramFiles {
     return [...sizes];
   }
 
-  /** `len` bytes of the file at `path`, from `offset` if given, else all of it. */
-  async read(path: string, len: number, offset?: number): Promise<Uint8Array | undefined> {
+  /** Fill `into` (a view of the program's memory) with the file at `path` from `offset`; false
+   * if there's no such file or it's shorter. */
+  async read(path: string, into: Uint8Array, offset = 0): Promise<boolean> {
+    const ok = await this.readInto(path, into, offset);
+    // The program takes a failed read for a missing file (a game may stop on it): say so.
+    if (!ok) {
+      const entry = this.index.get(path);
+      console.warn(`read ${path}: ${into.length} bytes at ${offset} not available` +
+        ` (${this.written.has(path) ? `written, ${this.written.get(path)} bytes` : entry ? `${entry.size} bytes on the server` : "no such file"})`);
+    }
+    return ok;
+  }
+
+  private async readInto(path: string, into: Uint8Array, offset: number): Promise<boolean> {
+    this.stats.reads++;
+    const end = offset + into.length;
+    if (this.written.has(path)) {
+      // What the program wrote changes, so it's read from a fresh File each time.
+      try {
+        const [dir, name] = await parent(this.files, path, false);
+        const file = await (await dir.getFileHandle(name)).getFile();
+        if (end > file.size) return false;
+        into.set(new Uint8Array(await file.slice(offset, end).arrayBuffer()));
+        return true;
+      } catch {
+        return false;
+      }
+    }
     const entry = this.index.get(path);
-    const local = await this.local(path);
-    let data: ArrayBuffer;
-    if (local) {
-      data = await (offset === undefined ? local : local.slice(offset, offset + len)).arrayBuffer();
-    } else if (entry && offset !== undefined && entry.hash) {
-      return this.readChunks(path, entry as { size: number; hash: string }, len, offset);
-    } else if (entry) {
-      const range = offset === undefined ? undefined : `bytes=${offset}-${offset + len - 1}`;
-      const response = await fetchRetried(this.url(path, entry), range ? { headers: { Range: range } } : {});
-      if (!response.data) return undefined;
-      data = response.data;
-      this.stats.fetched += data.byteLength;
-      this.stats.requests++;
-      this.stats.byPath[path] = (this.stats.byPath[path] ?? 0) + data.byteLength;
-      // A server that ignores Range sends the whole file.
-      if (offset !== undefined && response.status === 200) data = data.slice(offset, offset + len);
-      if (offset === undefined && entry.hash && data.byteLength === entry.size) await this.store(this.cache, entry.hash, data);
-    } else {
+    if (!entry || end > entry.size) return false;
+    if (!entry.hash) {
+      // Not in the index's cacheable form: from the server each time.
+      const data = await this.download(path, entry, offset, into.length);
+      if (!data) return false;
+      into.set(data);
+      return true;
+    }
+    if (entry.size < CHUNKED) {
+      if (await this.readCached(entry.hash, entry.size, into, offset)) return true;
+      const data = await this.download(path, entry);
+      if (!data || data.length !== entry.size) return false;
+      await this.store(this.cache, entry.hash, data);
+      into.set(data.subarray(offset, end));
+      return true;
+    }
+    for (let at = offset; at < end; ) {
+      const n = Math.floor(at / CHUNK);
+      const size = Math.min(CHUNK, entry.size - n * CHUNK);
+      const piece = into.subarray(at - offset, Math.min(end, n * CHUNK + size) - offset);
+      const from = at - n * CHUNK;
+      if (!(await this.readCached(`${entry.hash}.${n}`, size, piece, from))) {
+        const data = await this.download(path, entry, n * CHUNK, size);
+        if (!data) return false;
+        await this.store(this.cache, `${entry.hash}.${n}`, data);
+        piece.set(data.subarray(from, from + piece.length));
+      }
+      at += piece.length;
+    }
+    return true;
+  }
+
+  /** `len` bytes of a file from the server at `offset`, or all of it. */
+  private async download(path: string, entry: { size: number; hash?: string }, offset?: number, len?: number) {
+    const range = offset === undefined ? undefined : `bytes=${offset}-${offset + len! - 1}`;
+    const response = await fetchRetried(this.url(path, entry), range ? { headers: { Range: range } } : {});
+    // The program sees a failed read as a missing file: say why here.
+    if (!response.data) {
+      console.warn(`read ${path}${range ? ` (${range})` : ""}: HTTP ${response.status}`);
       return undefined;
     }
-    return data.byteLength === len ? new Uint8Array(data) : undefined;
+    this.stats.fetched += response.data.byteLength;
+    this.stats.requests++;
+    this.stats.byPath[path] = (this.stats.byPath[path] ?? 0) + response.data.byteLength;
+    // A server that ignores Range sends the whole file.
+    const data = offset !== undefined && response.status === 200 ? response.data.slice(offset, offset + len!) : response.data;
+    if (offset !== undefined && data.byteLength !== len) {
+      console.warn(`read ${path} (${range}): ${data.byteLength} bytes (HTTP ${response.status}), not ${len}`);
+      return undefined;
+    }
+    return new Uint8Array(data);
   }
 
   /** The server's URL of a file. The hash in it: an HTTP cache can't answer with an older
@@ -115,64 +187,83 @@ export class ProgramFiles {
     return `${this.base}/${path.split("/").map(encodeURIComponent).join("/")}?v=${entry.hash ?? entry.size}`;
   }
 
-  /** `len` bytes at `offset` of a file read in parts, from its chunks (see CHUNK). */
-  private async readChunks(path: string, entry: { size: number; hash: string }, len: number, offset: number) {
-    if (offset + len > entry.size) return undefined;
-    const out = new Uint8Array(len);
-    for (let at = offset; at < offset + len; ) {
-      const n = Math.floor(at / CHUNK);
-      const chunk = await this.chunk(path, entry, n);
-      if (!chunk) return undefined;
-      const from = at - n * CHUNK;
-      const take = Math.min(chunk.length - from, offset + len - at);
-      out.set(chunk.subarray(from, from + take), at - offset);
-      at += take;
+  /** Fill `into` from the download `name` in cache/ (`size` bytes when complete) at `at`; false
+   * if it isn't there (yet). */
+  private async readCached(name: string, size: number, into: Uint8Array, at: number): Promise<boolean> {
+    let source = this.open.get(name);
+    // A file read without a handle because another tab held it: ask again now and then.
+    const refused = this.refused.get(name);
+    if (source instanceof File && refused !== undefined && performance.now() - refused > 2000) source = undefined;
+    source ??= await this.openCached(name, size);
+    if (!source) return false;
+    this.open.delete(name); // most recently used: last
+    this.open.set(name, source);
+    if (this.open.size > OPEN_HANDLES) {
+      const [oldest, old] = this.open.entries().next().value!;
+      this.open.delete(oldest);
+      if (!(old instanceof File)) old.close();
     }
-    return out;
-  }
-
-  /** Chunk `n` of a file read in parts: from memory, else the OPFS cache, else the server. */
-  private async chunk(path: string, entry: { size: number; hash: string }, n: number) {
-    const key = `${entry.hash}.${n}`;
-    const size = Math.min(CHUNK, entry.size - n * CHUNK);
-    let data = this.chunks.get(key);
-    if (data) {
-      this.chunks.delete(key); // most recently used: last
-    } else {
+    if (source instanceof File) {
+      this.stats.fileReads++;
+      into.set(new Uint8Array(await source.slice(at, at + into.length).arrayBuffer()));
+      return true;
+    }
+    this.stats.handleReads++;
+    if (!this.bounce) {
       try {
-        const file = await (await this.cache.getFileHandle(key)).getFile();
-        if (file.size === size) data = new Uint8Array(await file.arrayBuffer());
-      } catch {
-        // Not cached yet.
+        return source.read(into, { at }) === into.length;
+      } catch (e) {
+        if (!(e instanceof TypeError)) throw e;
+        console.log(`sync access handles don't read into shared memory (${e}): copying`);
+        this.bounce = new Uint8Array(CHUNK);
       }
     }
-    if (!data) {
-      const start = n * CHUNK;
-      const response = await fetchRetried(this.url(path, entry), { headers: { Range: `bytes=${start}-${start + size - 1}` } });
-      if (!response.data) return undefined;
-      // A server that ignores Range sends the whole file.
-      const bytes = response.status === 200 ? response.data.slice(start, start + size) : response.data;
-      this.stats.fetched += response.data.byteLength;
-      this.stats.requests++;
-      this.stats.byPath[path] = (this.stats.byPath[path] ?? 0) + response.data.byteLength;
-      if (bytes.byteLength !== size) return undefined;
-      data = new Uint8Array(bytes);
-      await this.store(this.cache, key, data);
+    for (let done = 0; done < into.length; ) {
+      if (this.bounce.length < into.length - done) this.bounce = new Uint8Array(into.length - done);
+      const n = source.read(this.bounce.subarray(0, into.length - done), { at: at + done });
+      if (n <= 0) return false;
+      into.set(this.bounce.subarray(0, n), done);
+      done += n;
     }
-    this.chunks.set(key, data);
-    if (this.chunks.size > CHUNKS_IN_MEMORY) this.chunks.delete(this.chunks.keys().next().value!);
-    return data;
+    return true;
   }
 
-  /** A file the program wrote: kept, so it's there next time. */
-  async write(path: string, data: Uint8Array): Promise<void> {
-    if (!this.persistAsked) {
-      // Ask the browser not to clear the saves when it needs space (Safari may decline).
-      this.persistAsked = true;
-      navigator.storage.persist?.().then((granted) => console.log(`persistent storage: ${granted}`));
+  /** A sync access handle on the download `name`, else the file; undefined if it's missing or
+   * incomplete. */
+  private async openCached(name: string, size: number): Promise<SyncHandle | File | undefined> {
+    let handle: FileSystemFileHandle;
+    try {
+      handle = await this.cache.getFileHandle(name);
+    } catch {
+      return undefined;
     }
-    if (await this.store(this.files, path, data)) this.written.set(path, data.byteLength);
-    else this.log(`Couldn't save ${path}.\n`);
+    const refused = this.refused.get(name);
+    if ("createSyncAccessHandle" in handle && !(refused && performance.now() - refused < 2000)) {
+      try {
+        // Read-only where the browser has the mode (Chrome): other tabs of the program can read too.
+        const sync = (await (handle as any).createSyncAccessHandle({ mode: "read-only" })) as SyncHandle;
+        this.refused.delete(name);
+        if (sync.getSize() === size) return sync;
+        sync.close();
+        return undefined;
+      } catch (e) {
+        // Held by another tab (or a reloaded page's worker not gone yet): read the file for now.
+        this.refused.set(name, performance.now());
+        console.log(`no sync access handle for ${name} (${e}): reading the file`);
+      }
+    }
+    const file = await handle.getFile();
+    return file.size === size ? file : undefined;
+  }
+
+  /** A file the program wrote: kept, so it's there next time (true), and read back from here. */
+  async write(path: string, data: Uint8Array): Promise<boolean> {
+    if (await this.store(this.files, path, data)) {
+      this.written.set(path, data.byteLength);
+      return true;
+    }
+    this.log(`Couldn't save ${path}.\n`);
+    return false;
   }
 
   /** The program deleted `path` (or renamed it). A file the server has comes back next time. */
@@ -186,33 +277,127 @@ export class ProgramFiles {
     }
   }
 
-  /** The copy of `path` here: what the program wrote, else the current download. */
-  private async local(path: string): Promise<File | undefined> {
-    try {
-      if (this.written.has(path)) {
-        const [dir, name] = await parent(this.files, path, false);
-        return await (await dir.getFileHandle(name)).getFile();
-      }
-      const entry = this.index.get(path);
-      if (!entry?.hash) return undefined;
-      const file = await (await this.cache.getFileHandle(entry.hash)).getFile();
-      return file.size === entry.size ? file : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** Write `data` to `path` under `dir`; false (and the reason in the console) if it failed. */
-  private async store(dir: Dir, path: string, data: BufferSource): Promise<boolean> {
+  /** Write `data` to `path` under `dir`; false (and the reason in the console) if it failed.
+   * Through a sync access handle where the browser has no createWritable (Safari before 26). */
+  private async store(dir: Dir, path: string, data: Uint8Array | ArrayBuffer): Promise<boolean> {
+    let created: [Dir, string] | undefined;
     try {
       const [at, name] = await parent(dir, path, true);
-      const writable = await (await at.getFileHandle(name, { create: true })).createWritable();
-      await writable.write(data);
+      if (!(await at.getFileHandle(name).then(() => true, () => false))) created = [at, name];
+      const handle = await at.getFileHandle(name, { create: true });
+      if (!("createWritable" in handle)) {
+        const sync = await (handle as any).createSyncAccessHandle();
+        try {
+          sync.truncate(0);
+          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          if (sync.write(bytes, { at: 0 }) !== bytes.length) throw new Error("short write");
+          sync.flush();
+        } finally {
+          sync.close();
+        }
+        return true;
+      }
+      const writable = await handle.createWritable();
+      await writable.write(data as BufferSource);
       await writable.close();
       return true;
     } catch (e) {
       console.error(`couldn't store ${path}: ${e}`);
+      // Not left behind empty or partial: the next start would take it for what the program wrote,
+      // e.g. Unreal Tournament's settings, which then read as empty and open its first-run wizard.
+      if (created) await created[0].removeEntry(created[1]).catch(() => {});
       return false;
+    }
+  }
+
+  /** What the program wrote (saves, settings), as [path, bytes] (saves.ts exports them). */
+  async readWritten(): Promise<[string, Uint8Array][]> {
+    const out: [string, Uint8Array][] = [];
+    for (const path of [...this.written.keys()].sort()) {
+      const [dir, name] = await parent(this.files, path, false);
+      out.push([path, new Uint8Array(await (await (await dir.getFileHandle(name)).getFile()).arrayBuffer())]);
+    }
+    return out;
+  }
+
+  /** Download every file of the index that isn't here yet (whole, or in its chunks), so the
+   * program runs with no network (offline.ts). `progress` gets the bytes there and in all, now and
+   * then. Returns them, and the files that failed. */
+  async downloadAll(progress: (have: number, total: number) => void): Promise<{ have: number; total: number; failed: string[] }> {
+    const proto = FileSystemFileHandle.prototype;
+    // (WebKitGTK: neither, so nothing downloaded could be kept.)
+    if (!("createWritable" in proto) && !("createSyncAccessHandle" in proto)) throw new Error("this browser can't store files (no createWritable or createSyncAccessHandle)");
+    // What's here, by name in cache/ with its size: a complete download has its whole size.
+    const here = new Map<string, number>();
+    for await (const [name, handle] of entries(this.cache)) {
+      if (handle.kind === "file") here.set(name, (await (handle as FileSystemFileHandle).getFile()).size);
+    }
+    // The pieces to get: [path, entry, name in cache/, offset, size] (no offset: the whole file).
+    type Piece = [string, { size: number; hash?: string }, string, number | undefined, number];
+    const todo: Piece[] = [];
+    let total = 0, have = 0;
+    const failed: string[] = [];
+    for (const [path, entry] of this.index) {
+      if (this.written.has(path)) continue; // the program's own copy is the one it reads
+      total += entry.size;
+      if (!entry.hash) {
+        // Read from the server every time: it can't be played offline.
+        failed.push(path);
+        continue;
+      }
+      if (entry.size < CHUNKED) {
+        if (here.get(entry.hash) === entry.size) have += entry.size;
+        else todo.push([path, entry, entry.hash, undefined, entry.size]);
+        continue;
+      }
+      for (let n = 0; n * CHUNK < entry.size; n++) {
+        const size = Math.min(CHUNK, entry.size - n * CHUNK);
+        const name = `${entry.hash}.${n}`;
+        if (here.get(name) === size) have += size;
+        else todo.push([path, entry, name, n * CHUNK, size]);
+      }
+    }
+    progress(have, total);
+    let last = 0;
+    const one = async ([path, entry, name, offset, size]: Piece) => {
+      // The program may have downloaded it meanwhile (its own reads go on during this).
+      if (this.open.has(name) || (await this.cachedSize(name)) === size) {
+        have += size;
+        return;
+      }
+      const data = offset === undefined ? await this.download(path, entry) : await this.download(path, entry, offset, size);
+      if (!data || data.length !== size || !(await this.store(this.cache, name, data))) {
+        if (!failed.includes(path)) failed.push(path);
+        return;
+      }
+      have += size;
+      if (performance.now() - last > 200) {
+        last = performance.now();
+        progress(have, total);
+      }
+    };
+    // A few at a time: many small files, and the big ones in 1 MB chunks.
+    let next = 0;
+    const lanes = Array.from({ length: 6 }, async () => {
+      while (next < todo.length) {
+        const piece = todo[next++]!;
+        await one(piece).catch((e) => {
+          console.error(`download ${piece[0]}: ${e}`);
+          if (!failed.includes(piece[0])) failed.push(piece[0]);
+        });
+      }
+    });
+    await Promise.all(lanes);
+    progress(have, total);
+    return { have, total, failed };
+  }
+
+  /** The size of download `name` in cache/, or undefined if there's none. */
+  private async cachedSize(name: string): Promise<number | undefined> {
+    try {
+      return (await (await this.cache.getFileHandle(name)).getFile()).size;
+    } catch {
+      return undefined;
     }
   }
 

@@ -165,6 +165,20 @@ pub struct Host {
 impl Host {
     pub fn new() -> Self {
         std::panic::set_hook(Box::new(console_error_panic_hook::hook));
+        // An allocation that fails (wasm memory can't grow) aborts without a panic: report it
+        // first, without allocating.
+        #[cfg(feature = "wasm_worker")]
+        std::alloc::set_alloc_error_hook(|layout| {
+            use std::fmt::Write;
+            let mut msg = FixedStr::<200>::new();
+            let mb = core::arch::wasm32::memory_size(0) >> 4;
+            let _ = write!(
+                msg,
+                "{{\"kind\":\"oom\",\"msg\":\"memory allocation of {} bytes failed\",\"wasmMB\":{mb}}}",
+                layout.size()
+            );
+            report("fail", msg.as_str());
+        });
 
         Host {
             chan: Mutex::new(WebHostSendChannel::new()),
@@ -226,25 +240,97 @@ impl Host {
         );
     }
 
-    /// Hand a written file to the page, which keeps it across reloads.
-    /// A file's contents from the page (see fs::mount_remote): `len` bytes, or None.
-    pub fn read_file(&self, path: &str, len: u64) -> Option<Vec<u8>> {
-        self.chan.lock().unwrap().read_file(path, len, None)
+    /// Fill `buf` with a file's bytes from the page (see fs::mount_remote): all of it, or with an
+    /// offset the part there (fs::File's reads on demand). The page writes straight into `buf`,
+    /// which may be the guest's own buffer (ReadFile). False if the page couldn't.
+    pub fn read_file(&self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
+        self.chan.lock().unwrap().read_file(path, offset, buf)
     }
 
-    /// `len` bytes of a file from the page, from `offset` (see fs::File::remote).
-    pub fn read_file_range(&self, path: &str, offset: u64, len: u64) -> Option<Vec<u8>> {
-        self.chan.lock().unwrap().read_file(path, len, Some(offset))
+    /// The guest memory in use (runtime GUEST_TOP): the page reads it for its telemetry.
+    pub fn guest_top(&self, top: &'static AtomicU32) {
+        let args = js_sys::Array::of1(&JsValue::from(top.as_ptr() as u32));
+        self.chan.lock().unwrap().send_async("guest_top", args);
     }
 
-    pub fn persist_file(&self, path: &str, data: &[u8]) {
-        self.chan.lock().unwrap().write_file(path, data);
+    /// Hand a written file to the page, which keeps it across reloads. True if it did (then it
+    /// can give it back with read_file).
+    pub fn persist_file(&self, path: &str, data: &[u8]) -> bool {
+        self.chan.lock().unwrap().write_file(path, data)
     }
 
     /// The program deleted a file (or renamed it away): the page forgets what it kept of it.
     pub fn forget_file(&self, path: &str) {
         self.chan.lock().unwrap().delete_file(path);
     }
+}
+
+/// Text formatted without allocating (for the allocation failure hook).
+struct FixedStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedStr<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for FixedStr<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        if end > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// A report for test runs (winapi crash.rs): `kind` "fail" (a failure, as a JSON object) or
+/// "coverage" (where a coverage build's arrays are). The page prints failures as
+/// `THESEUS_FAIL {json}` lines on its console (web/testrun.ts). Allocates nothing here.
+pub fn report(kind: &str, json: &str) {
+    let args = js_sys::Array::new();
+    args.push(&JsValue::from(kind));
+    args.push(&JsValue::from(json));
+    send_to_host("report", args, 0);
+}
+
+static CRASH_CONTEXT: std::sync::OnceLock<fn() -> (u32, u32)> = std::sync::OnceLock::new();
+static CRASH_LEN: AtomicU32 = AtomicU32::new(0);
+
+/// The guest state for a failure the program couldn't report itself (a trap, the host stack
+/// overflowing): `f` writes it as JSON somewhere static, returning address and length. The
+/// worker asks for it after the program stopped (web/worker.ts).
+pub fn set_crash_context(f: fn() -> (u32, u32)) {
+    let _ = CRASH_CONTEXT.set(f);
+}
+
+/// The guest state as JSON (see set_crash_context): its address in memory, or 0 for none; the
+/// length is crash_context_len's.
+#[wasm_bindgen]
+pub fn crash_context() -> u32 {
+    let Some(f) = CRASH_CONTEXT.get() else {
+        return 0;
+    };
+    let (ptr, len) = f();
+    CRASH_LEN.store(len, Ordering::Relaxed);
+    ptr
+}
+
+#[wasm_bindgen]
+pub fn crash_context_len() -> u32 {
+    CRASH_LEN.load(Ordering::Relaxed)
 }
 
 thread_local! {
@@ -259,6 +345,26 @@ thread_local! {
 /// performance.now().
 pub(crate) fn now_ms() -> f64 {
     PERF.with(|p| p.now())
+}
+
+/// How many input events the page has queued for the program (see poll_message), in shared
+/// memory: the page adds to it and notifies waiters (wait_input) as input arrives.
+static PENDING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// The page knows PENDING's address (it gets it with the first poll).
+static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Block for up to `ms`, or until the page has input queued for the program (it notifies
+/// PENDING). Before the first poll the page can't notify, and this just sleeps.
+pub(crate) fn wait_input(ms: f64) {
+    if REGISTERED.load(Ordering::Relaxed) && PENDING.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    #[cfg(feature = "wasm_worker")]
+    unsafe {
+        std::arch::wasm32::memory_atomic_wait32(PENDING.as_ptr(), 0, (ms * 1e6) as i64);
+    }
+    #[cfg(not(feature = "wasm_worker"))]
+    unimplemented!("synchronous blocking requires worker mode");
 }
 
 thread_local! {
@@ -462,26 +568,26 @@ impl WebHostSendChannel {
         self.send_async("render", args);
     }
 
-    /// The whole file (`len` bytes), or with an offset that part of it.
-    pub fn read_file(&mut self, path: &str, len: u64, offset: Option<u64>) -> Option<Vec<u8>> {
-        let mut data = vec![0u8; len as usize];
+    /// `buf.len()` bytes of the file, from the start or from `offset`, into `buf`.
+    pub fn read_file(&mut self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(path));
-        args.push(&JsValue::from(data.as_mut_ptr() as u32));
-        args.push(&JsValue::from(data.len()));
+        args.push(&JsValue::from(buf.as_mut_ptr() as u32));
+        args.push(&JsValue::from(buf.len()));
         if let Some(offset) = offset {
             args.push(&JsValue::from(offset as f64));
         }
         // 1: filled in; 2: the page couldn't get it.
-        (self.send_sync("read_file", args) == 1).then_some(data)
+        self.send_sync("read_file", args) == 1
     }
 
-    pub fn write_file(&mut self, path: &str, data: &[u8]) {
+    /// 1: stored; 2: not (no file tree, or the browser couldn't write it).
+    pub fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(path));
         args.push(&JsValue::from(data.as_ptr() as u32));
         args.push(&JsValue::from(data.len()));
-        self.send_sync("write_file", args);
+        self.send_sync("write_file", args) == 1
     }
 
     pub fn delete_file(&mut self, path: &str) {
@@ -562,9 +668,6 @@ impl WebHostSendChannel {
     /// PENDING (in shared wasm memory; its address goes along with the first poll). Programs
     /// poll for messages several times a frame, and each trip costs tens of microseconds.
     pub fn poll_message(&mut self) -> Option<host::Message> {
-        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-        static PENDING: AtomicI32 = AtomicI32::new(0);
-        static REGISTERED: AtomicBool = AtomicBool::new(false);
         if REGISTERED.load(Ordering::Relaxed) && PENDING.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -591,8 +694,24 @@ impl WebHostSendChannel {
         send_to_host(msg, args, buf.as_ptr() as *mut i32 as u32);
         let start = now_ms();
         #[cfg(feature = "wasm_worker")]
-        unsafe {
-            std::arch::wasm32::memory_atomic_wait32(buf.as_ptr() as *mut _, 0, -1);
+        {
+            // The answer is a nonzero first word (the page's finishSync). A wait can end before
+            // it's there; taken for the answer, a file read failed ("no such file") and the
+            // page's late answer landed in a stack frame that was gone. So: wait until it is.
+            let first = unsafe { &*(buf.as_ptr() as *const std::sync::atomic::AtomicI32) };
+            let mut early = 0;
+            while first.load(Ordering::Acquire) == 0 {
+                unsafe {
+                    std::arch::wasm32::memory_atomic_wait32(buf.as_ptr() as *mut _, 0, -1);
+                }
+                if first.load(Ordering::Acquire) == 0 {
+                    early += 1;
+                }
+            }
+            if early > 0 {
+                let text = format!("host: {msg}: woke {early} time(s) before the page's answer\n");
+                self.console_write(text.as_bytes());
+            }
         }
         note_wait(now_ms() - start);
 

@@ -7,6 +7,7 @@ pub mod bitmap_format;
 mod com;
 pub mod comctl32;
 pub mod comdlg32;
+pub mod crash;
 pub mod crypt32;
 mod data_imports;
 pub mod ddraw;
@@ -19,6 +20,7 @@ mod handle;
 mod heap;
 #[cfg(target_os = "linux")]
 pub mod hookbench;
+pub mod idle;
 pub mod imm32;
 pub mod kernel32;
 mod locked_state;
@@ -125,14 +127,16 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
 
     // Room for the program's image, its heaps and the flat pool games of this
     // era carve out for themselves.
-    let memory_size = 256 << 20;
+    let memory_size = (256 << 20).min(runtime::GUEST_SIZE);
     let mut memory = Memory::leak_new(memory_size);
 
     kernel32::init_state(exe.image_base, exe.resources.clone());
 
     let mut regs = Regs::default();
     let mut mappings = Mappings::default();
+    mappings.set_limit(memory_size);
     (exe.init)(&mut regs, &mut memory, &mut mappings);
+    crash::install();
 
     let mut lock = kernel32::lock();
     // The mappings the program declared have to reach the state, or every
@@ -163,6 +167,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
+    crash::set_context(ctx);
     #[cfg(feature = "x64")]
     if ctx.cpu.long_mode() {
         kernel32::init_static_tls(ctx, &[exe.image_base]);

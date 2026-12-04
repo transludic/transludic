@@ -5,28 +5,54 @@ import { openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, touchLayoutFor } from "./touchui.js";
-import { ProgramFiles } from "./opfs.js";
+import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
 import { Telemetry } from "./telemetry.js";
+import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
+import { Pause } from "./lifecycle.js";
+import { IoClient, setupMenu } from "./menu.js";
+import { registerServiceWorker } from "./offline.js";
+import { setupFullscreen } from "./fullscreen.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
   private waiter: ((value: Event) => void) | undefined;
   /** The worker's count of queued messages (an i32 in wasm memory), so it only asks when
-   * there are some (see host/src/wasm.rs poll_message). */
+   * there are some, and can wait for some (see host/src/wasm.rs poll_message, wait_input). */
   pending: { view: Int32Array; index: number } | undefined;
+  /** When each queued message arrived (performance.now()), beside `messages`. */
+  private arrived: number[] = [];
+  /** How long input waited in the queue for the program to take it (globalThis.inputStats, for
+   * test harnesses): events, total and longest ms. */
+  inputStats = ((globalThis as any).inputStats = { events: 0, waitedMs: 0, maxMs: 0 });
 
   poll(): Event | undefined {
     const e = this.messages.shift();
-    if (e !== undefined && this.pending) Atomics.sub(this.pending.view, this.pending.index, 1);
+    if (e !== undefined) {
+      const waited = performance.now() - (this.arrived.shift() ?? performance.now());
+      this.inputStats.events++;
+      this.inputStats.waitedMs += waited;
+      this.inputStats.maxMs = Math.max(this.inputStats.maxMs, waited);
+      if (this.pending) Atomics.sub(this.pending.view, this.pending.index, 1);
+    }
     return e;
   }
 
   queued(): number {
     return this.messages.length;
+  }
+
+  /** While paused (lifecycle.ts), one more message than there is, so a program that spins asks
+   * for it (poll_message), and waits there: the page holds the answer. */
+  private nudged = false;
+  nudge(on: boolean) {
+    if (!this.pending || on === this.nudged) return;
+    this.nudged = on;
+    if (on) Atomics.add(this.pending.view, this.pending.index, 1);
+    else Atomics.sub(this.pending.view, this.pending.index, 1);
   }
 
   wait(): Promise<Event> {
@@ -48,7 +74,12 @@ class MessageQueue implements PadSink {
       this.waiter = undefined;
     } else {
       this.messages.push(e);
-      if (this.pending) Atomics.add(this.pending.view, this.pending.index, 1);
+      this.arrived.push(performance.now());
+      if (this.pending) {
+        Atomics.add(this.pending.view, this.pending.index, 1);
+        // A program waiting while idle (host/src/wasm.rs wait_input) wakes for it.
+        Atomics.notify(this.pending.view, this.pending.index);
+      }
     }
   };
   private discard = (e: Event) => {
@@ -428,7 +459,12 @@ class Host implements exe.WasmHost {
    * stop: a game blocked on the page, or busy by itself). */
   lastCall = { func: "", at: 0, waiting: false };
 
+  /** Pauses the program while the page is hidden (lifecycle.ts). */
+  pause: Pause | undefined;
+
   onMessage(e: MessageEvent<exe.Msg>) {
+    // Paused: the call waits, and the program with it if it waits for the answer.
+    if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr)) return;
     const msg = e.data;
     this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
     let ret;
@@ -492,6 +528,14 @@ class Host implements exe.WasmHost {
       return Promise.resolve(shotOf(c));
     }
     return new Promise((ok) => this.captures.push(ok));
+  }
+
+  /** Failures, memory and coverage for test runs (testrun.ts). */
+  testRun: TestRun | undefined;
+
+  /** A report from the program or the worker (host's `report`, worker.ts): see testrun.ts. */
+  report(kind: string, json: string): void {
+    this.testRun?.report(kind, json);
   }
 
   /** An error in the worker (worker.ts): a panic's message, the trap that ended the program. */
@@ -724,6 +768,13 @@ class Host implements exe.WasmHost {
     openAudio(this.wasmMemory, counters, data, size, rate, channels, log).catch((e) => log(`audio: ${e}`));
   }
 
+  /** The word in wasm memory holding the end of the guest memory the program uses (runtime
+   * GUEST_TOP): telemetry reports it, test harnesses read it (globalThis.guestTopMB). */
+  guest_top(addr: number): void {
+    const word = new Uint32Array(this.wasmMemory.buffer, addr, 1);
+    Object.defineProperty(globalThis, "guestTopMB", { get: () => Math.round(Atomics.load(word, 0) / 2 ** 20), configurable: true });
+  }
+
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
    * `request` whenever the time in the word at `due` (the worker's performance.now() in ms, + 1;
    * 0 for none) is `grace` ms past. The worker running the program never yields, so the page
@@ -732,32 +783,25 @@ class Host implements exe.WasmHost {
     setInterval(() => {
       const words = new Int32Array(this.wasmMemory.buffer);
       const d = Atomics.load(words, due >> 2) >>> 0;
-      const now = Math.floor(performance.timeOrigin + performance.now() - origin) >>> 0;
+      // The worker's clock stands still while paused (lifecycle.ts).
+      const paused = this.pause ? this.pause.clock[0]! : 0;
+      const now = Math.floor(performance.timeOrigin + performance.now() - origin - paused) >>> 0;
       if (d !== 0 && ((now - (d - 1)) | 0) >= grace) Atomics.store(words, request >> 2, 0);
     }, 4);
   }
 
-  /** The program's files (opfs.ts), if it has a file tree. */
-  files: ProgramFiles | undefined;
-
-  /** Fill len bytes at ptr with the file at `path`, from `offset` if given (a part of a large
-   * file, see host/src/fs.rs): 1, or 2 if there's no such file. */
-  async read_file(path: string, ptr: number, len: number, offset?: number): Promise<number> {
-    const data = await this.files?.read(path.replace(/^\//, ""), len, offset);
-    if (!data) return 2;
-    new Uint8Array(this.wasmMemory.buffer, ptr, len).set(data);
-    return 1;
+  /** A program with a file tree has a file worker (io.ts) for its file calls. Without one, there
+   * are no files to read (2), and what the program writes isn't kept (2: it keeps it itself). */
+  read_file(path: string, _ptr: number, len: number, offset?: number): number {
+    console.warn(`read_file ${path}: ${len} bytes${offset === undefined ? "" : ` at ${offset}`}: failed (no files)`);
+    return 2;
   }
 
-  /** A file the program wrote (or rewrote): kept, so it's there next time. */
-  async write_file(path: string, ptr: number, len: number): Promise<number> {
-    await this.files?.write(path.replace(/^\//, ""), new Uint8Array(this.wasmMemory.buffer, ptr, len).slice());
-    return 1;
+  write_file(): number {
+    return 2;
   }
 
-  /** A file the program deleted, or renamed away. */
-  async delete_file(path: string): Promise<number> {
-    await this.files?.remove(path.replace(/^\//, ""));
+  delete_file(): number {
     return 1;
   }
 
@@ -781,8 +825,8 @@ class Host implements exe.WasmHost {
       Atomics.load(flag, 0); // (The worker stored it after the commands.)
       if (!this.glCanvas) {
         // Startup timing: the first frame, from the page's navigation start, and the game files
-        // fetched so far (opfs.ts; the rest came from the OPFS cache).
-        const stats = this.files?.stats;
+        // fetched so far (opfs.ts, through io.ts; the rest came from the OPFS cache).
+        const stats = (globalThis as any).fileStats;
         console.log(`first frame at ${Math.round(performance.now())} ms` +
           (stats ? `; game files fetched: ${stats.fetched} bytes in ${stats.requests} requests` : ""));
         const c = document.createElement("canvas");
@@ -811,6 +855,8 @@ class Host implements exe.WasmHost {
       this.console_write(`${e}\n`);
     } finally {
       const done = () => {
+        // Paused (lifecycle.ts): the program waits for this buffer until it resumes.
+        if (this.pause?.hold(done, true)) return;
         Atomics.store(flag, 0, 0);
         Atomics.notify(flag, 0);
       };
@@ -824,6 +870,8 @@ class Host implements exe.WasmHost {
         done();
       }
       if (frame) this.telemetry?.frame(now - start, workerMs);
+      // For test harnesses: GL frames run (renderStats counts 2D ones).
+      if (frame) (globalThis as any).glFrames = ((globalThis as any).glFrames ?? 0) + 1;
       if (GL_STATS) {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {
@@ -856,8 +904,12 @@ function shotOf(canvas: HTMLCanvasElement): Shot {
 /// deleted before it starts.
 /// `dragPresses`: on touch, a drag holds the left button from the start; `twoFingerScroll`: two
 /// fingers scroll by holding the cursor on the screen's edge (see MessageQueue).
+/// `memory`: the wasm memory's initial size and maximum, in MB. At least the module's minimum (its
+/// static data, mostly the guest memory: build-wasm.sh prints it), with room for the program's
+/// first allocations; the maximum, for all the program can ever allocate (DEFAULT_MEMORY if not set).
 type Program = {
   env?: [string, string][];
+  memory?: [number, number];
   files?: { index: string; base: string; discard?: string[] };
   dragPresses?: boolean;
   twoFingerScroll?: boolean;
@@ -867,6 +919,7 @@ const PROGRAMS = new Map<string, Program>([
   // and read when the game opens them (see Host.read_file).
   ["dxp_prog", {
     files: { index: "/dx-index.json", base: "/dx" },
+    memory: [576, 1536],
     env: [
       ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" INI=DeusExGL.ini'],
       ["THESEUS_ENV_DXL_LOG_STDERR", "1"],
@@ -879,6 +932,7 @@ const PROGRAMS = new Map<string, Program>([
   // ra-index.json.
   ["rap_prog", {
     files: { index: "/ra-index.json", base: "/ra" },
+    memory: [416, 768],
     // Dragging draws the selection box; moving the cursor alone does nothing in Red Alert.
     dragPresses: true,
     // Two fingers scroll the map (the cursor on the screen's edge) instead of sending Escape.
@@ -894,6 +948,7 @@ const PROGRAMS = new Map<string, Program>([
     // The game creates Running.ini at start and deletes it when it exits. Closing the tab
     // leaves it, and the next start would open the safe-mode wizard (a modal dialog).
     files: { index: "/ut99-index.json", base: "/ut99", discard: ["System/Running.ini"] },
+    memory: [576, 1536],
     env: [
       ["THESEUS_CMDLINE", "C:\\System\\UnrealTournament.exe"],
       ["THESEUS_ECHO_FILE", "UnrealTournament.log"],
@@ -925,7 +980,15 @@ const PROGRAMS = new Map<string, Program>([
   ["sse64", {}],
 ]);
 
+/** A program's wasm memory unless it says (Program.memory): the default 1 GB guest memory
+ * (runtime/src/memory.rs) and the module's static data, and all of wasm32 as the maximum. */
+const DEFAULT_MEMORY: [number, number] = [1088, 4096];
+
 async function main() {
+  // Offline play and cross-origin isolation (offline.ts); false: the page reloads to get them.
+  if (!(await registerServiceWorker())) return;
+  // Full screen from the first tap (fullscreen.ts): set up before anything waits for one.
+  setupFullscreen();
   if (!window.SharedArrayBuffer) {
     document.body.innerText = "SharedArrayBuffer is not supported; possibly try reloading";
     return;
@@ -935,20 +998,19 @@ async function main() {
   // Before anything can fail, so the failure is reported.
   const telemetry = params.has("telemetry") ? new Telemetry("./__telemetry") : undefined;
 
-  const wasmPageSize = 64 << 10;
-  const memorySize = { initial: (1088 << 20) / wasmPageSize, maximum: 65536 };
+  const name = params.get("exe") ?? "mine";
+  const program = PROGRAMS.get(name);
+  // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
+  // against a limit per process, and reserves address space for the maximum when it can't use a
+  // 4 GB "fast memory" (at most 3 per process on iOS): NOTES.md "Memory footprint".
+  const [initialMB, maximumMB] = program?.memory ?? DEFAULT_MEMORY;
+  const memorySize = { initial: initialMB * 16, maximum: maximumMB * 16 };
   let memory: WebAssembly.Memory;
   try {
-    memory = new WebAssembly.Memory({
-      // memory args are in units of wasm page size
-      // Above the largest module's static data: the 1 GB guest memory (runtime/src/memory.rs)
-      // plus Deus Ex's 11 MB.
-      ...memorySize, // maximum 4 GB, all of wasm32 (Deus Ex alone has 1 GB of guest memory)
-      shared: true,
-    });
+    memory = new WebAssembly.Memory({ ...memorySize, shared: true });
   } catch (e) {
-    // Seen on an iPad with two games open, reloading one: each holds over a gigabyte, and the
-    // page being replaced still held its own.
+    // Seen on an iPad with two games open, reloading one: each held over a gigabyte (1 GB of guest
+    // memory each until December 2026), and the page being replaced still held its own.
     telemetry?.error(`memory: ${e}`, memorySize);
     document.body.innerText = `Not enough memory for the game (${e}). Close other tabs running games, then reload.`;
     return;
@@ -958,6 +1020,10 @@ async function main() {
   (globalThis as any).wasmMemory = memory;
 
   const host = new Host(memory);
+  host.pause = new Pause((text) => host.console_write(text + "\n"));
+  host.pause.onChange = (paused) => host.messageQueue.nudge(paused);
+  // For test harnesses: the worker's last call to the page.
+  (globalThis as any).hostLastCall = () => ({ ...host.lastCall, agoMs: Math.round(performance.now() - host.lastCall.at) });
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   worker.onmessage = (e) => host.onMessage(e);
   // The game stopped by an error (a trap, a panic): the worker's own console isn't the page's.
@@ -972,7 +1038,8 @@ async function main() {
   if (telemetry) {
     telemetry.stall = () => {
       const { func, at, waiting } = host.lastCall;
-      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting };
+      // (Paused by the page's menu: not a stall of the game's own.)
+      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting, ...(host.pause?.paused ? { paused: true } : {}) };
     };
   }
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
@@ -982,8 +1049,7 @@ async function main() {
   for (const type of ["gesturestart", "gesturechange", "dblclick"]) {
     document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
   }
-  const name = params.get("exe") ?? "mine";
-  const program = PROGRAMS.get(name);
+  host.testRun = new TestRun(memory, name, telemetry);
   if (!program) {
     document.body.innerText = `no such program ${name}`;
     return;
@@ -1003,19 +1069,57 @@ async function main() {
     const [w, h] = [innerWidth, innerHeight].map((v) => Math.round(v * devicePixelRatio));
     env.push(["THESEUS_GL_SCALE", res === "native" ? `${w}x${h}` : res]);
   }
+  // ?args=...: arguments for the program's command line (GetCommandLine: THESEUS_CMDLINE), put
+  // right after the program's path and before its own arguments, where Unreal games take a map
+  // (UE1 starts the first token that isn't an option), e.g. ?exe=utp_prog&args=DM-Deck16][
+  // (Deus Ex ignores a map there: it always starts DX.dx). Only for programs that set a
+  // command line (the others' path is the runtime's default).
+  const args = params.get("args");
+  const cmdIndex = env.findIndex(([k]) => k === "THESEUS_CMDLINE");
+  if (args && cmdIndex >= 0) {
+    const cmdline = env[cmdIndex][1].trim();
+    // The path: quoted, or up to the first space.
+    const path = cmdline.match(/^("[^"]*"|\S*)/)![1];
+    const rest = cmdline.slice(path.length).trim();
+    env[cmdIndex] = ["THESEUS_CMDLINE", [path, args, rest].filter(Boolean).join(" ")];
+  }
   // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
   for (const [param, value] of params) {
     if (param.startsWith("env.")) env.push([param.slice(4), value]);
   }
+  // The program's files: its file worker (io.ts) lists them, then reads and writes them for it.
   // ?reset deletes the program's saved files and downloads.
+  let files: [string, number][] | undefined;
+  let io: MessagePort | undefined;
+  let ioClient: IoClient | undefined;
   if (program.files) {
     const { index, base, discard = [] } = program.files;
-    host.files = await ProgramFiles.open(name, index, base, params.has("reset"), (text) => host.console_write(text));
-    for (const path of discard) await host.files.remove(path);
+    const ioWorker = new Worker(new URL("./io.js", import.meta.url), { type: "module" });
+    ioClient = new IoClient(ioWorker);
+    files = await new Promise<[string, number][]>((ready, fail) => {
+      ioWorker.onmessage = (e) => {
+        const m = e.data;
+        if (m.ready) ready(m.ready);
+        else if (m.error) fail(new Error(m.error));
+        else if (m.log) host.console_write(m.log);
+        else if (m.stats) (globalThis as any).fileStats = m.stats;
+        else if (m.reply !== undefined || m.offline) ioClient!.answer(m);
+        // Ask the browser not to clear the saves when it needs space (Safari may decline).
+        else if (m.wrote) navigator.storage.persist?.().then((granted) => console.log(`persistent storage: ${granted}`));
+      };
+      ioWorker.onerror = (e) => fail(new Error(`file worker: ${e.message}`));
+      const init: IoInit = { name, index, base, reset: params.has("reset"), discard, memory };
+      ioWorker.postMessage({ init });
+    });
     host.mark("files-listed");
+    const channel = new MessageChannel();
+    ioWorker.postMessage({ port: channel.port1 }, [channel.port1]);
+    io = channel.port2;
   }
-  const message: worker.StartMessage = { env, name, memory, files: host.files?.list() };
-  worker.postMessage(message);
+  // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
+  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause);
+  const message: worker.StartMessage = { env, name, memory, files, ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
+  worker.postMessage(message, io ? [io] : []);
 }
 main().catch((e) => {
   // On an iPad there's no console to read: say so on the page.

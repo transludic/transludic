@@ -103,7 +103,11 @@ pub fn MessageBoxA(
             ctx.memory.read_str(ptr.addr)
         }
     };
-    log::warn!("MessageBox: {} / {}", read(lpCaption), read(lpText));
+    let (caption, text) = (read(lpCaption), read(lpText));
+    log::warn!("MessageBox: {caption} / {text}");
+    // Programs show fatal errors this way (UE1's appError, the C runtime's): a failure for
+    // test runs (crash.rs).
+    crate::crash::report_fatal(&caption, &text);
     const IDOK: u32 = 1;
     IDOK
 }
@@ -133,12 +137,22 @@ pub fn GetLastActivePopup(_ctx: &mut Context, hWnd: HWND) -> HWND {
 
 #[win32_derive::dllexport]
 pub fn MessageBoxW(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _hWnd: HWND,
-    _lpText: Ptr<u16>,    /* WSTR */
-    _lpCaption: Ptr<u16>, /* WSTR */
-    _uType: u32,          /* MESSAGEBOX_STYLE */
+    lpText: Ptr<u16>,    /* WSTR */
+    lpCaption: Ptr<u16>, /* WSTR */
+    _uType: u32,         /* MESSAGEBOX_STYLE */
 ) -> u32 /* MESSAGEBOX_RESULT */ {
+    let read = |ptr: Ptr<u16>| {
+        if ptr.addr == 0 {
+            String::new()
+        } else {
+            ctx.memory.read_wstr(ptr.addr).to_string_lossy()
+        }
+    };
+    let (caption, text) = (read(lpCaption), read(lpText));
+    log::warn!("MessageBoxW: {caption} / {text}");
+    crate::crash::report_fatal(&caption, &text);
     stub!(0)
 }
 

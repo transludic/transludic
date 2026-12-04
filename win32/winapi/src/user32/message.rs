@@ -518,10 +518,36 @@ pub fn PeekMessageA(
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
+    let peek = |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove);
+    crate::idle::peek_enter();
+    let msg = match peek(ctx) {
+        Some(msg) => Some(msg),
+        // Nothing to do. A program that keeps asking waits a little (crate::idle), then gets
+        // whatever came meanwhile: input, or a timer's callback run.
+        None if crate::idle::peek() => peek(ctx),
+        None => None,
+    };
+    crate::idle::peek_leave();
+    let Some(msg) = msg else {
+        return false;
+    };
+    crate::idle::progress(crate::idle::Progress::Message);
+    lpMsg.write(&mut ctx.memory, msg).unwrap();
+    true
+}
+
+fn peek_message(
+    ctx: &mut Context,
+    hWnd: HWND,
+    wMsgFilterMin: u32,
+    wMsgFilterMax: u32,
+    remove: bool,
+) -> Option<MSG> {
     // Games poll for messages every frame: run due timer callbacks here, between the game's
     // tasks, and keep the audio mixer fed, in case the app renders without flipping.
     crate::winmm::run_timers(ctx);
     crate::dsound::pump(ctx);
+    crate::crash::poll(ctx);
 
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
@@ -534,27 +560,26 @@ pub fn PeekMessageA(
         .messages
         .iter()
         .position(|m| in_range(m.message) && for_hwnd(m.hwnd));
-    let msg = match found {
+    match found {
         Some(i) if remove => {
             let msg = queue.messages.remove(i).unwrap();
             state()
                 .input
                 .borrow_mut()
                 .retrieved(msg.message, msg.wParam, msg.lParam);
-            msg
+            Some(msg)
         }
-        Some(i) => queue.messages[i],
+        Some(i) => Some(queue.messages[i]),
         // Quit and paint messages live outside the queue.
         None if unfiltered && hWnd.is_null() => {
-            let Some(msg) = (if remove { queue.pop() } else { queue.peek() }) else {
-                return false;
-            };
-            msg
+            if remove {
+                queue.pop()
+            } else {
+                queue.peek()
+            }
         }
-        None => return false,
-    };
-    lpMsg.write(&mut ctx.memory, msg).unwrap();
-    true
+        None => None,
+    }
 }
 
 #[win32_derive::dllexport]
@@ -590,6 +615,7 @@ pub fn GetMessageW(
     _wMsgFilterMax: u32,
 ) -> i32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    crate::crash::poll(ctx);
     if ctx.thread_id != MAIN_THREAD_ID {
         let msg = read_thread_message(ctx.thread_id);
         lpMsg.write(&mut ctx.memory, msg).unwrap();
@@ -597,6 +623,7 @@ pub fn GetMessageW(
     }
     crate::winmm::run_timers(ctx);
     let msg = state().message_queue.borrow_mut().read();
+    crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {
         return 0;
     }
@@ -646,6 +673,18 @@ pub fn PostThreadMessageA(
 ) -> bool {
     if idThread == MAIN_THREAD_ID {
         post_message(HWND::null(), Msg, wParam, lParam);
+        return true;
+    }
+    // A thread that never started (on the web) never reads its queue: kept, the messages would
+    // pile up for good (Deus Ex's sound library posts to its thread about 50 times a second).
+    // Accepted as if it read and ignored them.
+    if crate::kernel32::unstarted(idThread) {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!(
+                "PostThreadMessage({idThread}, {Msg:#x}): thread never started, dropped (said once)"
+            );
+        }
         return true;
     }
     log::debug!("PostThreadMessage({idThread}, {Msg:#x}, {wParam:#x}, {lParam:#x})");

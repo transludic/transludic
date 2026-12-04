@@ -44,6 +44,86 @@ pub fn RegCreateKeyExW(
     stub!(0)
 }
 
+const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+/// Write `value` through `ptr` unless it is null (an optional out parameter).
+fn put(ctx: &mut Context, ptr: crate::Ptr<u32>, value: u32) {
+    if ptr.addr != 0 {
+        ptr.write(&mut ctx.memory, value);
+    }
+}
+
+/// There is no registry: every key is empty. Red Alert looks for Westwood Chat (Internet Game)
+/// and modems by listing a root key's subkeys (Get_Registry_Sub_Key: RegQueryInfoKey, then
+/// RegEnumKeyEx for each), and finds none.
+#[win32_derive::dllexport]
+pub fn RegQueryInfoKeyA(
+    ctx: &mut Context,
+    _hKey: HKEY,
+    lpClass: crate::Ptr<u8>,
+    lpcchClass: crate::Ptr<u32>,
+    _lpReserved: u32,
+    lpcSubKeys: crate::Ptr<u32>,
+    lpcbMaxSubKeyLen: crate::Ptr<u32>,
+    lpcbMaxClassLen: crate::Ptr<u32>,
+    lpcValues: crate::Ptr<u32>,
+    lpcbMaxValueNameLen: crate::Ptr<u32>,
+    lpcbMaxValueLen: crate::Ptr<u32>,
+    lpcbSecurityDescriptor: crate::Ptr<u32>,
+    lpftLastWriteTime: u32, /* FILETIME */
+) -> u32 /* WIN32_ERROR */ {
+    // An empty class name, if there is room for its terminator.
+    if lpClass.addr != 0 && lpcchClass.addr != 0 && lpcchClass.read(&ctx.memory).unwrap_or(0) > 0 {
+        ctx.memory.write::<u8>(lpClass.addr, 0);
+    }
+    for ptr in [
+        lpcchClass,
+        lpcSubKeys,
+        lpcbMaxSubKeyLen,
+        lpcbMaxClassLen,
+        lpcValues,
+        lpcbMaxValueNameLen,
+        lpcbMaxValueLen,
+        lpcbSecurityDescriptor,
+    ] {
+        put(ctx, ptr, 0);
+    }
+    if lpftLastWriteTime != 0 {
+        ctx.memory.write::<u64>(lpftLastWriteTime, 0);
+    }
+    0 // ERROR_SUCCESS
+}
+
+/// There is no registry: a key has no subkeys.
+#[win32_derive::dllexport]
+pub fn RegEnumKeyExA(
+    _ctx: &mut Context,
+    _hKey: HKEY,
+    _dwIndex: u32,
+    _lpName: u32,
+    _lpcchName: u32,
+    _lpReserved: u32,
+    _lpClass: u32,
+    _lpcchClass: u32,
+    _lpftLastWriteTime: u32,
+) -> u32 /* WIN32_ERROR */ {
+    ERROR_NO_MORE_ITEMS
+}
+
+/// There is no registry: no value exists.
+#[win32_derive::dllexport]
+pub fn RegQueryValueA(
+    _ctx: &mut Context,
+    _hKey: HKEY,
+    _lpSubKey: u32,
+    _lpData: u32,
+    _lpcbData: u32,
+) -> u32 /* WIN32_ERROR */ {
+    ERROR_FILE_NOT_FOUND
+}
+
+/// There is no registry: no key exists (as RegOpenKeyExW). Reporting success without a key had
+/// Red Alert go on to read values through unimplemented calls (RegQueryValueA, RegEnumKeyExA).
 #[win32_derive::dllexport]
 pub fn RegOpenKeyExA(
     _ctx: &mut Context,
@@ -53,7 +133,7 @@ pub fn RegOpenKeyExA(
     _samDesired: u32, /* REG_SAM_FLAGS */
     _phkResult: HKEY,
 ) -> u32 /* WIN32_ERROR */ {
-    stub!(0)
+    ERROR_FILE_NOT_FOUND
 }
 
 #[win32_derive::dllexport]

@@ -21,6 +21,13 @@ wee_alloc = { optional = true, version = "0.4.5" }
 
 [features]
 wasm = ["dep:wee_alloc"]
+# The guest's memory (memory.rs GUEST_SIZE): 1 GB, unless one of these picks less (build-wasm.sh,
+# per program). Set more than one and the largest wins.
+guest-1g = []
+guest-512m = []
+guest-384m = []
+guest-256m = []
+guest-128m = []
 null_page_check = []
 serde = ["dep:serde", "dep:ts-rs", "dep:schemars"]
 # 64-bit (x86-64) programs: `Context::cpu64`, `CPU::long_mode` and the 64-bit ops. Off, the

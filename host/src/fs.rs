@@ -165,25 +165,35 @@ mod imp {
 #[cfg(target_family = "wasm")]
 mod imp {
     use std::{
-        collections::BTreeMap,
-        sync::{Mutex, MutexGuard},
+        collections::{BTreeMap, HashMap},
+        sync::{
+            Mutex, MutexGuard,
+            atomic::{AtomicU32, Ordering},
+        },
     };
 
     use super::*;
 
-    /// A file's contents: in memory (mounted or written), or held by the page and read on
-    /// each open (host read_file), so only open files take memory.
+    /// A file's contents: in memory (mounted, or written where the page couldn't keep it), or
+    /// held by the page (the program's files, and what it wrote), which reads them into wasm
+    /// memory when the program does (host read_file): a large file is never all in memory.
     enum Content {
         Data(Vec<u8>),
-        Remote(u64),
+        /// The length, and an id naming this version of the file in the block cache.
+        Remote(u64, u32),
     }
 
     impl Content {
         fn len(&self) -> u64 {
             match self {
                 Content::Data(d) => d.len() as u64,
-                Content::Remote(n) => *n,
+                Content::Remote(n, _) => *n,
             }
+        }
+
+        fn remote(len: u64) -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(1);
+            Content::Remote(len, NEXT.fetch_add(1, Ordering::Relaxed))
         }
     }
 
@@ -192,9 +202,24 @@ mod imp {
     fn contents(path: &str) -> Option<Result<Vec<u8>>> {
         let len = match fs().as_ref().unwrap().files.get(path)? {
             Content::Data(d) => return Some(Ok(d.clone())),
-            Content::Remote(n) => *n,
+            Content::Remote(n, _) => *n,
         };
-        Some(crate::host().read_file(path, len).ok_or_else(not_found))
+        let mut data = vec![0; len as usize];
+        Some(if crate::host().read_file(path, None, &mut data) {
+            Ok(data)
+        } else {
+            Err(not_found())
+        })
+    }
+
+    /// `path` now holds `data`: given to the page to keep, and then read back from it like the
+    /// program's other files, or kept here if the page couldn't.
+    fn persist(path: &str, data: &[u8]) -> Content {
+        if crate::host().persist_file(path, data) {
+            Content::remote(data.len() as u64)
+        } else {
+            Content::Data(data.to_vec())
+        }
     }
 
     /// An in-memory filesystem, keyed by absolute '/'-separated path.
@@ -260,7 +285,91 @@ mod imp {
         fs().as_mut()
             .unwrap()
             .files
-            .insert(path, Content::Remote(len));
+            .insert(path, Content::remote(len));
+    }
+
+    /// Blocks of the remote files the program reads in parts (File::remote), all files sharing
+    /// CACHE_BLOCKS of them, least recently used replaced first. Unreal games keep every package
+    /// they load open (158 MB in Unreal Tournament) and read them in pieces of 1-64 KB, seeking
+    /// all over; Deus Ex reads 64 KB again after every seek, 2 GB of reads to reach Liberty
+    /// Island. Whole files in memory took 120-180 MB of wasm memory (which never shrinks), and
+    /// a read-ahead window per file missed on most reads; this misses on few, nearly all while
+    /// a level loads (each miss is a trip to the page).
+    const BLOCK: u64 = 256 << 10;
+    const CACHE_BLOCKS: usize = 128;
+    /// Reads at least this long go straight into the caller's buffer.
+    const DIRECT: u64 = 1 << 20;
+
+    #[derive(Default)]
+    struct BlockCache {
+        /// (file id, block number) -> index into `blocks`.
+        index: HashMap<(u32, u64), usize>,
+        blocks: Vec<Block>,
+        clock: u64,
+    }
+
+    struct Block {
+        key: (u32, u64),
+        data: Vec<u8>,
+        used: u64,
+    }
+
+    static CACHE: Mutex<Option<BlockCache>> = Mutex::new(None);
+
+    impl BlockCache {
+        /// `buf.len()` bytes of the file (`id`, `len` bytes, at `path`) from `pos`.
+        fn read(&mut self, path: &str, id: u32, len: u64, pos: u64, buf: &mut [u8]) -> Result<()> {
+            let mut done = 0;
+            while done < buf.len() {
+                let at = pos + done as u64;
+                let block = self.block(path, id, len, at / BLOCK)?;
+                let off = (at % BLOCK) as usize;
+                let take = (block.len() - off).min(buf.len() - done);
+                buf[done..done + take].copy_from_slice(&block[off..off + take]);
+                done += take;
+            }
+            Ok(())
+        }
+
+        /// Block `n` of the file, from the page if it isn't here.
+        fn block(&mut self, path: &str, id: u32, len: u64, n: u64) -> Result<&[u8]> {
+            self.clock += 1;
+            let i = match self.index.get(&(id, n)) {
+                Some(&i) => i,
+                None => {
+                    let i = if self.blocks.len() < CACHE_BLOCKS {
+                        self.blocks.push(Block {
+                            key: (id, n),
+                            data: Vec::new(),
+                            used: 0,
+                        });
+                        self.blocks.len() - 1
+                    } else {
+                        let (i, old) = self
+                            .blocks
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, b)| b.used)
+                            .unwrap();
+                        self.index.remove(&old.key);
+                        i
+                    };
+                    let block = &mut self.blocks[i];
+                    block.key = (id, n);
+                    block.data.resize(BLOCK.min(len - n * BLOCK) as usize, 0);
+                    if !crate::host().read_file(path, Some(n * BLOCK), &mut block.data) {
+                        block.used = 0;
+                        block.key = (0, 0);
+                        return Err(not_found());
+                    }
+                    self.index.insert((id, n), i);
+                    i
+                }
+            };
+            let block = &mut self.blocks[i];
+            block.used = self.clock;
+            Ok(&block.data)
+        }
     }
 
     pub struct File {
@@ -269,18 +378,12 @@ mod imp {
         pos: u64,
         writable: bool,
         dirty: bool,
-        /// A large remote file opened for reading: its length; reads fetch the bytes they need
-        /// from the page (into `data`, a read-ahead window starting at `window`) instead of
-        /// holding the whole file.
-        remote: Option<u64>,
-        window: u64,
+        /// A remote file larger than a block, opened for reading: its length and id. Reads go
+        /// through the block cache (or, if long, straight into the caller's buffer) instead of
+        /// the file being held whole. Smaller files are read whole when opened: one trip to the
+        /// page either way, and a reader keeps what it opened if the program rewrites the file.
+        remote: Option<(u64, u32)>,
     }
-
-    /// Remote files at least this big are read on demand (see File::remote), e.g. a game's
-    /// 450 MB archive of which a session reads a fraction.
-    const ON_DEMAND: u64 = 32 << 20;
-    /// Bytes fetched per read of an on-demand file, at least.
-    const READ_AHEAD: u64 = 256 << 10;
 
     impl File {
         pub fn set_len(&mut self, len: u64) -> Result<()> {
@@ -294,11 +397,11 @@ mod imp {
                 return;
             }
             self.dirty = false;
+            let content = persist(&self.path, &self.data);
             fs().as_mut()
                 .unwrap()
                 .files
-                .insert(self.path.clone(), Content::Data(self.data.clone()));
-            crate::host().persist_file(&self.path, &self.data);
+                .insert(self.path.clone(), content);
         }
     }
 
@@ -310,22 +413,24 @@ mod imp {
 
     impl Read for File {
         fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-            if let Some(len) = self.remote {
+            if let Some((len, id)) = self.remote {
                 let n = (buf.len() as u64).min(len.saturating_sub(self.pos));
                 if n == 0 {
                     return Ok(0);
                 }
-                let in_window =
-                    self.pos >= self.window && self.pos + n <= self.window + self.data.len() as u64;
-                if !in_window {
-                    let want = n.max(READ_AHEAD).min(len - self.pos);
-                    self.data = crate::host()
-                        .read_file_range(&self.path, self.pos, want)
-                        .ok_or_else(not_found)?;
-                    self.window = self.pos;
+                let buf = &mut buf[..n as usize];
+                if n >= DIRECT {
+                    // Straight into the caller's buffer (for ReadFile, the guest's).
+                    if !crate::host().read_file(&self.path, Some(self.pos), buf) {
+                        return Err(not_found());
+                    }
+                } else {
+                    CACHE
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(Default::default)
+                        .read(&self.path, id, len, self.pos, buf)?;
                 }
-                let start = (self.pos - self.window) as usize;
-                buf[..n as usize].copy_from_slice(&self.data[start..start + n as usize]);
                 self.pos += n;
                 return Ok(n as usize);
             }
@@ -367,7 +472,7 @@ mod imp {
             let base = match pos {
                 Start(n) => n as i64,
                 Current(n) => self.pos as i64 + n,
-                End(n) => self.remote.unwrap_or(self.data.len() as u64) as i64 + n,
+                End(n) => self.remote.map_or(self.data.len() as u64, |r| r.0) as i64 + n,
             };
             if base < 0 {
                 return Err(std::io::Error::new(
@@ -390,7 +495,7 @@ mod imp {
             ));
         }
         let remote = match fs().as_ref().unwrap().files.get(&path) {
-            Some(Content::Remote(n)) if *n >= ON_DEMAND && !options.write => Some(*n),
+            Some(Content::Remote(n, id)) if *n > BLOCK && !options.write => Some((*n, *id)),
             _ => None,
         };
         let data = match exists {
@@ -408,7 +513,6 @@ mod imp {
             // A newly created file exists even if nothing is written to it.
             dirty: options.create || options.create_new || options.truncate,
             remote,
-            window: 0,
         })
     }
 
@@ -523,22 +627,22 @@ mod imp {
     pub fn rename(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
         let data = contents(&from).ok_or_else(not_found)??;
-        crate::host().persist_file(&to, &data);
+        let content = persist(&to, &data);
         if from != to {
             crate::host().forget_file(&from);
         }
         let mut fs = fs();
         let fs = fs.as_mut().unwrap();
         fs.files.remove(&from);
-        fs.files.insert(to, Content::Data(data));
+        fs.files.insert(to, content);
         Ok(())
     }
 
     pub fn copy(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
         let data = contents(&from).ok_or_else(not_found)??;
-        crate::host().persist_file(&to, &data);
-        fs().as_mut().unwrap().files.insert(to, Content::Data(data));
+        let content = persist(&to, &data);
+        fs().as_mut().unwrap().files.insert(to, content);
         Ok(())
     }
 

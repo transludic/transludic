@@ -202,18 +202,7 @@ pub fn VirtualFree(
         return true; // MEM_DECOMMIT: memory stays committed
     }
     // MEM_RELEASE frees a whole allocation, given its base address.
-    let mut k = lock();
-    let all = k.mappings.vec();
-    let Some(i) = all
-        .iter()
-        .position(|m| m.addr == lpAddress.addr && m.desc == "VirtualAlloc")
-    else {
-        return false;
-    };
-    let mut all = all.clone();
-    all.remove(i);
-    k.mappings = runtime::Mappings::from(all);
-    true
+    lock().mappings.remove(lpAddress.addr, "VirtualAlloc")
 }
 
 #[win32_derive::dllexport]

@@ -26,12 +26,47 @@ unsafe impl Sync for Memory<'_> {}
 /// Slack past the end for the widest access (16-byte vectors).
 const SLACK: usize = 64;
 
+/// The guest's memory: 1 GB unless the program is built with a `guest-<n>m` feature (build-wasm.sh
+/// picks one per program). On wasm it is a static array of this size (below), part of the memory
+/// the page must create (web/host.ts); natively the bound of the addresses handed out.
+pub const GUEST_SIZE: usize = if cfg!(feature = "guest-1g") {
+    1 << 30
+} else if cfg!(feature = "guest-512m") {
+    512 << 20
+} else if cfg!(feature = "guest-384m") {
+    384 << 20
+} else if cfg!(feature = "guest-256m") {
+    256 << 20
+} else if cfg!(feature = "guest-128m") {
+    128 << 20
+} else {
+    1 << 30
+};
+
 /// On wasm the guest memory is a static, at an address known when linking, so each access is
 /// one load or store with the base folded into its offset (rather than an add of a base held
 /// in a local). Zero-initialized, it takes no space in the module, but the program's memory
 /// must start at least this large (web/host.ts).
 #[cfg(target_arch = "wasm32")]
-pub const WASM_GUEST_SIZE: usize = 1 << 30;
+pub const WASM_GUEST_SIZE: usize = GUEST_SIZE;
+
+/// The end of the highest guest memory the program has been given so far (mappings, and blocks
+/// of its heaps), which hosts report (the page's telemetry; a log line natively at every 16 MB):
+/// what a program needs of GUEST_SIZE.
+pub static GUEST_TOP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Guest memory up to `end` is in use (see GUEST_TOP).
+pub fn note_guest_top(end: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let old = GUEST_TOP.fetch_max(end, Relaxed);
+    if end > old && (end >> 24) != (old >> 24) {
+        log::info!(
+            "guest memory: in use up to {} MB of {} MB",
+            end >> 20,
+            GUEST_SIZE >> 20
+        );
+    }
+}
 /// Page-aligned, so guest addresses keep their alignment on the host: a bare byte array has
 /// alignment 1, and the linker once put it at an odd address (every aligned guest access
 /// misaligned; zerocopy's u16 view of the command line panicked).

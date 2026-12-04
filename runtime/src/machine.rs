@@ -161,7 +161,12 @@ pub struct Context {
     /// redirect) propagates up through translated frames, so that only the innermost frame
     /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
     pub unwinding: bool,
-    /// Translated calls currently nested as host calls (see the x64 version above).
+    /// Translated calls currently nested as host calls. A translated function (or a builtin
+    /// reached by dispatch) entered at `interrupt::max_depth()` returns its own address to the
+    /// trampoline instead (see tc's gen_wrapper), unwinding the host stack: every frame's state is
+    /// in ctx and guest memory, and the trampoline resumes callers at their return addresses.
+    /// This bounds host stack use in deep guest recursion (a browser worker has about half a
+    /// megabyte of stack), and serves interrupts (see interrupt.rs).
     pub depth: u32,
 }
 
@@ -213,6 +218,7 @@ impl Context {
     fn indirect(&self, addr: u32, addr_str: impl FnOnce() -> String) -> Cont {
         if addr == 0 {
             self.dump();
+            crate::note_failure("unknown-addr", 0);
             panic!("jmp to null ptr");
         }
         let mut cache = self.cache.borrow_mut();
@@ -226,6 +232,7 @@ impl Context {
         } else {
             self.dump();
             crate::log_missing_addr(addr);
+            crate::note_failure("unknown-addr", addr);
             panic!(
                 "jmp to unknown addr {}; \
                 re-run tc with --entry-points-file (see THESEUS_MISSING_ADDRS)",
@@ -302,9 +309,18 @@ impl Context {
         let slot = func_slot(pc);
         match self.func_cache[slot] {
             (cached, Some(Target::Func(f, entry))) if cached == pc => f(self, entry),
-            (cached, Some(Target::Builtin(b))) if cached == pc => self.run_builtin(b),
+            (cached, Some(Target::Builtin(b))) if cached == pc => self.run_builtin(pc, b),
             _ => self.dispatch_slow(pc),
         }
+    }
+
+    /// `dispatch` for exits translated code rarely takes (an entry point or jump target it
+    /// doesn't know): out of line, so the 26k such sites in Deus Ex don't each carry the
+    /// inlined fast path.
+    #[cold]
+    #[inline(never)]
+    pub fn dispatch_cold(&mut self, pc: u32) -> u32 {
+        self.dispatch(pc)
     }
 
     #[cold]
@@ -315,7 +331,7 @@ impl Context {
         }
         if let Some(b) = self.find_block(pc) {
             self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
-            return self.run_builtin(b);
+            return self.run_builtin(pc, b);
         }
         // Not cached under the copy's address: the copy is checked against the original once,
         // and could be replaced later.
@@ -326,16 +342,22 @@ impl Context {
         }
         self.dump();
         crate::log_missing_addr(pc);
+        crate::note_failure("unknown-addr", pc);
         panic!(
             "jmp to unknown addr {pc:x}; \
             re-run tc with --entry-points-file (see THESEUS_MISSING_ADDRS)"
         );
     }
 
-    /// A builtin (stdcall ContFn) reached by dispatch. It pops a return address and its
+    /// A builtin (stdcall ContFn) reached by dispatch, at `pc`. It pops a return address and its
     /// arguments; run it against a marker return address and hand back the real one.
+    /// Refused at the depth bound like a translated function (tc's gen_wrapper), so a program
+    /// polling through a function pointer, e.g. a COM method, is still interrupted.
     #[inline(never)]
-    fn run_builtin(&mut self, b: ContFn) -> u32 {
+    fn run_builtin(&mut self, pc: u32, b: ContFn) -> u32 {
+        if self.depth >= crate::interrupt::max_depth() {
+            return pc;
+        }
         #[cfg(feature = "x64")]
         if self.cpu.long_mode {
             let ret = self.pop64() as u32;

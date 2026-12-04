@@ -61,6 +61,11 @@ impl Heap {
 struct FreeList {
     nodes: Vec<FreeNode>,
     bins: std::collections::HashMap<u32, Vec<u32>>,
+    /// The heap's range, and the end of the highest block handed out so far, logged as it
+    /// grows (for sizing the guest memory per program: runtime GUEST_SIZE).
+    base: u32,
+    size: u32,
+    top: u32,
 }
 
 /// Largest block (with its header) kept in a bin.
@@ -82,6 +87,9 @@ impl FreeList {
         FreeList {
             nodes: vec![FreeNode { addr: start, size }],
             bins: Default::default(),
+            base: addr,
+            size,
+            top: addr,
         }
     }
 
@@ -112,6 +120,19 @@ impl FreeList {
         free.addr += size;
         if free.size == 0 {
             self.nodes.remove(i);
+        }
+        let end = addr + size;
+        if end > self.top {
+            if (end - self.base) >> 24 != (self.top - self.base) >> 24 {
+                log::info!(
+                    "heap at {:#x}: in use up to {} MB of {} MB",
+                    self.base,
+                    (end - self.base) >> 20,
+                    self.size >> 20
+                );
+            }
+            self.top = end;
+            runtime::note_guest_top(end);
         }
         mem.write::<u32>(addr, header);
         Some(addr + 4)

@@ -163,17 +163,20 @@ pub fn run(
         }
     }
 
-    // Deus Ex's maps take a few hundred MB of heap.
-    let memory_size = 1 << 30;
+    // The guest memory: 1 GB, or what the program was built with (runtime GUEST_SIZE).
+    let memory_size = runtime::GUEST_SIZE;
     let mut memory = Memory::leak_new(memory_size);
     kernel32::init_state(exe.base, exe.resources.clone());
 
     let mut regs = Regs::default();
     let mut mappings = Mappings::default();
+    mappings.set_limit(memory_size);
     let all: Vec<&'static ModuleData> = std::iter::once(exe).chain(dlls.iter().copied()).collect();
     for m in &all {
         (m.init)(&mut regs, &mut memory, &mut mappings);
     }
+    // Failure reports and (coverage builds) coverage readout, now that every module registered.
+    crate::crash::install();
 
     // One table of builtins and one of translated code for the whole program.
     let mut blocks: Vec<(u32, ContFn)> =
@@ -209,7 +212,10 @@ pub fn run(
         blocks,
         funcs,
     );
+    crate::crash::set_context(&ctx);
     runtime::interrupt::set_max_depth(max_call_depth());
+    // The page reports how much of the guest memory the program uses (telemetry).
+    host::host().guest_top(&runtime::GUEST_TOP);
     if host::env_var("THESEUS_THUNKS").as_deref() == Some("0") {
         runtime::set_follow_thunks(false);
     }

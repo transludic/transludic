@@ -3,7 +3,7 @@
 
 #![cfg_attr(
     all(target_family = "wasm", feature = "wasm_worker"),
-    feature(stdarch_wasm_atomic_wait)
+    feature(stdarch_wasm_atomic_wait, alloc_error_hook)
 )]
 
 use std::sync::LazyLock;
@@ -31,6 +31,19 @@ pub fn sleep(duration: std::time::Duration) {
     std::thread::sleep(duration);
     #[cfg(target_family = "wasm")]
     wasm::note_wait(wasm::now_ms() - start);
+}
+
+/// `sleep`, but on the web it ends early when the page has input for the program (natively,
+/// input waits for the sleep to end). Counted as waiting, as `sleep` is.
+pub fn sleep_or_input(duration: std::time::Duration) {
+    #[cfg(target_family = "wasm")]
+    {
+        let start = wasm::now_ms();
+        wasm::wait_input(duration.as_secs_f64() * 1e3);
+        wasm::note_wait(wasm::now_ms() - start);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    std::thread::sleep(duration);
 }
 
 #[derive(Clone, Copy)]
@@ -141,6 +154,14 @@ pub enum Message {
 
 /// A configuration variable (THESEUS_CMDLINE, THESEUS_INPUT...): the environment natively;
 /// on the web, which has none, values the page sets with `set_env` before starting.
+/// A report for test runs (winapi crash.rs): `kind` "fail" (a failure: a JSON object) or
+/// "coverage" (a coverage build's arrays). Natively a `THESEUS_FAIL {json}` line on stderr; on
+/// the web a message to the page (web/testrun.ts), which prints that line on its console.
+#[cfg(not(target_family = "wasm"))]
+pub fn report(kind: &str, json: &str) {
+    eprintln!("THESEUS_{} {json}", kind.to_ascii_uppercase());
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok()

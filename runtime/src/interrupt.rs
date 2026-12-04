@@ -1,11 +1,12 @@
 //! Interrupts: running something on the program's thread between two of its instructions, as a
 //! thread of its own would (timer callbacks while the program busy-waits on what they update).
 //!
-//! The bound on nested translated calls doubles as the request. Every translated call compares
-//! its depth with `max_depth()` (see Context::depth and tc's call codegen); `request` sets the
-//! bound to 0 from outside the program's thread (natively a host thread, on the web the page
-//! through shared memory), so the program's next call unwinds to the trampoline, which restores
-//! the bound and runs the handler before continuing. Code that makes no calls isn't interrupted.
+//! The bound on nested translated calls doubles as the request. Every translated function
+//! compares the depth with `max_depth()` on entry (see Context::depth and tc's gen_wrapper);
+//! `request` sets the bound to 0 from outside the program's thread (natively a host thread, on
+//! the web the page through shared memory), so the program's next call unwinds to the
+//! trampoline, which restores the bound and runs the handler before continuing. Code that makes
+//! no calls isn't interrupted.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
