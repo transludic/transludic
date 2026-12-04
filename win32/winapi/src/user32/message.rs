@@ -701,9 +701,39 @@ pub fn PostThreadMessageA(
         time: 0,
         pt: POINT::default(),
     };
-    THREAD_MESSAGES.lock().unwrap().push((idThread, msg));
+    let depth = {
+        let mut queue = THREAD_MESSAGES.lock().unwrap();
+        queue.push((idThread, msg));
+        queue.len()
+    };
     THREAD_MESSAGE_POSTED.notify_all();
+    thread_stats(depth);
     true
+}
+
+/// THESEUS_THREAD_STATS=1: once a second (at a PostThreadMessage), the messages posted to
+/// threads, the queue's depth, and the turns handed over and yields (crate::gil).
+fn thread_stats(depth: usize) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| host::env_var("THESEUS_THREAD_STATS").as_deref() == Some("1")) {
+        return;
+    }
+    static POSTS: AtomicU32 = AtomicU32::new(0);
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    POSTS.fetch_add(1, Relaxed);
+    let now = host::host().time();
+    let last = LAST.load(Relaxed);
+    if now.wrapping_sub(last) < 1000 {
+        return;
+    }
+    LAST.store(now, Relaxed);
+    log::info!(
+        "thread stats: {} posts, queue {depth}, {} hand-overs, {} yields",
+        POSTS.swap(0, Relaxed),
+        crate::gil::HANDOVERS.swap(0, Relaxed),
+        crate::gil::YIELDS.swap(0, Relaxed)
+    );
 }
 
 #[win32_derive::dllexport]

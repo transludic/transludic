@@ -37,7 +37,12 @@ static OTHERS: AtomicU32 = AtomicU32::new(0);
 /// Threads waiting for their turn (ready to run).
 static WAITING: AtomicU32 = AtomicU32::new(0);
 
+/// Turns taken after waiting (hand-overs), and yields that handed over (THESEUS_THREAD_STATS).
+pub static HANDOVERS: AtomicU32 = AtomicU32::new(0);
+pub static YIELDS: AtomicU32 = AtomicU32::new(0);
+
 fn acquire() {
+    HANDOVERS.fetch_add(1, Ordering::Relaxed);
     let mut turn = TURN.lock().unwrap();
     let ticket = turn.next;
     turn.next += 1;
@@ -75,6 +80,7 @@ pub fn yield_now() -> bool {
     if WAITING.load(Ordering::Relaxed) == 0 {
         return false;
     }
+    YIELDS.fetch_add(1, Ordering::Relaxed);
     release();
     acquire();
     true
