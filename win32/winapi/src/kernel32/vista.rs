@@ -554,7 +554,7 @@ pub fn MapViewOfFile(
     };
     let len = len as u32;
     let desc = format!("view {hFileMappingObject:?}+{offset:#x}");
-    let addr = k.mappings.alloc(desc.clone(), len.max(1));
+    let addr = super::state::mappings().alloc(desc.clone(), len.max(1));
     let Some(Object::File(file)) = k.objects.get_mut(file_h) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
@@ -585,7 +585,7 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     };
     let (addr, desc) = views.remove(i);
     drop(views);
-    lock().mappings.remove(addr, &desc);
+    super::state::mappings().remove(addr, &desc);
     true
 }
 
