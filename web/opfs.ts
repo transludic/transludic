@@ -28,10 +28,13 @@ const AHEAD = 2;
 const STREAK = 2;
 const PREFETCH_LANES = 2;
 const READERS = 4;
-/** Downloads that couldn't be stored (a browser that can't write OPFS, a full disk) are kept in
- * memory instead, at most this many bytes, least recently read dropped first; otherwise every
- * read of them would download them again (WebKitGTK fetched a 25 MB archive 47 times). */
+/** Downloads that couldn't be stored (a full disk) are kept in memory instead, at most this many
+ * bytes, least recently read dropped first; otherwise every read of them would download them
+ * again (WebKitGTK fetched a 25 MB archive 47 times). Where the browser can't store any
+ * (WebKitGTK), up to MEM_BYTES_NO_STORAGE: a game's whole working set (Deus Ex reads ~190 MB
+ * into its first map, Unreal Tournament ~190 MB), else the large packages thrash it. */
 const MEM_BYTES = 96 << 20;
+const MEM_BYTES_NO_STORAGE = 256 << 20;
 
 /** fetch with the response's body, tried again a few times when the request or its body fails
  * without an HTTP answer (a dropped connection, the COOP/COEP service worker stopped mid-response):
@@ -274,16 +277,17 @@ export class ProgramFiles {
     return stored ? stored : false;
   }
 
-  /** Keep the download `name` in memory (it couldn't be stored), within MEM_BYTES. */
+  /** Keep the download `name` in memory (it couldn't be stored), within the limit. */
   private keep(name: string, data: Uint8Array) {
-    if (data.length > MEM_BYTES / 2) return;
+    const limit = this.canStore ? MEM_BYTES : MEM_BYTES_NO_STORAGE;
+    if (data.length > limit / 2) return;
     const had = this.mem.get(name);
     if (had) this.memBytes -= had.length;
     this.mem.delete(name);
     this.mem.set(name, data);
     this.memBytes += data.length;
     for (const [old, d] of this.mem) {
-      if (this.memBytes <= MEM_BYTES) break;
+      if (this.memBytes <= limit) break;
       this.mem.delete(old);
       this.memBytes -= d.length;
     }
