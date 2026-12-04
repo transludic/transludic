@@ -40,8 +40,8 @@ fi
 guest_feature() {
     case $1 in
         rap_prog) echo "-F runtime/guest-384m" ;;
-        utp_prog) echo "-F runtime/guest-512m" ;;
-        dxp_prog) echo "-F runtime/guest-512m" ;;
+        utp_prog) echo "-F runtime/guest-256m" ;;
+        dxp_prog) echo "-F runtime/guest-256m" ;;
     esac
 }
 

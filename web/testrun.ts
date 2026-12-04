@@ -7,8 +7,9 @@
 //   exit (ExitProcess, with `code`), fatal (its fatal error box), oom; from the worker when the
 //   program stopped without saying why (worker.ts): trap, stack. globalThis.theseusFailures
 //   lists them; telemetry gets {kind: "fail", fail: <kind>, ...the rest}.
-// - `THESEUS_MEM {"wasmMB":N,"t":ms}` whenever the wasm memory grew (checked every second), so
-//   the last one is the peak; globalThis.theseusMemoryMB() reads it now.
+// - `THESEUS_MEM {"wasmMB":N,"guestTopMB":G,"t":ms}` whenever the wasm memory or the guest memory
+//   in use (runtime GUEST_TOP, what the guest size must cover) grew (checked every second), so the
+//   last one has the peaks; globalThis.theseusMemoryMB() reads the first now.
 // - globalThis.theseusCoverage(): a coverage build's blocks that ran so far, read straight out of
 //   the shared memory (the worker may be busy or dead), as the JSON object a native run writes
 //   (THESEUS_COVERAGE) and tools/coverage_report.py reads; undefined in other builds. The remote
@@ -53,6 +54,7 @@ export class TestRun {
   readonly failures: Failure[] = [];
   private regions: Region[] | undefined;
   private memoryMB = 0;
+  private guestTopMB = 0;
 
   constructor(
     private readonly memory: WebAssembly.Memory,
@@ -100,10 +102,12 @@ export class TestRun {
   /** The wasm memory's size in MB, which only grows: the peak so far. */
   private checkMemory(): number {
     const mb = Math.round(this.memory.buffer.byteLength / (1 << 20));
-    if (mb > this.memoryMB) {
-      this.memoryMB = mb;
+    const top = Number((globalThis as any).guestTopMB ?? 0);
+    if (mb > this.memoryMB || top > this.guestTopMB) {
+      this.memoryMB = Math.max(mb, this.memoryMB);
+      this.guestTopMB = Math.max(top, this.guestTopMB);
       const t = Math.round(performance.now());
-      console.log(`THESEUS_MEM ${JSON.stringify({ wasmMB: mb, t })}`);
+      console.log(`THESEUS_MEM ${JSON.stringify({ wasmMB: mb, guestTopMB: top, t })}`);
       this.telemetry?.sample({ kind: "memory", wasmMB: mb });
     }
     return this.memoryMB;

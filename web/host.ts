@@ -919,7 +919,7 @@ const PROGRAMS = new Map<string, Program>([
   // and read when the game opens them (see Host.read_file).
   ["dxp_prog", {
     files: { index: "/dx-index.json", base: "/dx" },
-    memory: [576, 1536],
+    memory: [320, 1024],
     env: [
       ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" INI=DeusExGL.ini'],
       ["THESEUS_ENV_DXL_LOG_STDERR", "1"],
@@ -948,7 +948,7 @@ const PROGRAMS = new Map<string, Program>([
     // The game creates Running.ini at start and deletes it when it exits. Closing the tab
     // leaves it, and the next start would open the safe-mode wizard (a modal dialog).
     files: { index: "/ut99-index.json", base: "/ut99", discard: ["System/Running.ini"] },
-    memory: [576, 1536],
+    memory: [320, 1024],
     env: [
       ["THESEUS_CMDLINE", "C:\\System\\UnrealTournament.exe"],
       ["THESEUS_ECHO_FILE", "UnrealTournament.log"],
