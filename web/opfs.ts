@@ -324,6 +324,9 @@ export class ProgramFiles {
    * program runs with no network (offline.ts). `progress` gets the bytes there and in all, now and
    * then. Returns them, and the files that failed. */
   async downloadAll(progress: (have: number, total: number) => void): Promise<{ have: number; total: number; failed: string[] }> {
+    const proto = FileSystemFileHandle.prototype;
+    // (WebKitGTK: neither, so nothing downloaded could be kept.)
+    if (!("createWritable" in proto) && !("createSyncAccessHandle" in proto)) throw new Error("this browser can't store files (no createWritable or createSyncAccessHandle)");
     // What's here, by name in cache/ with its size: a complete download has its whole size.
     const here = new Map<string, number>();
     for await (const [name, handle] of entries(this.cache)) {

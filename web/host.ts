@@ -853,6 +853,8 @@ class Host implements exe.WasmHost {
         done();
       }
       if (frame) this.telemetry?.frame(now - start, workerMs);
+      // For test harnesses: GL frames run (renderStats counts 2D ones).
+      if (frame) (globalThis as any).glFrames = ((globalThis as any).glFrames ?? 0) + 1;
       if (GL_STATS) {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {
@@ -1000,7 +1002,8 @@ async function main() {
   if (telemetry) {
     telemetry.stall = () => {
       const { func, at, waiting } = host.lastCall;
-      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting };
+      // (Paused by the page's menu: not a stall of the game's own.)
+      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting, ...(host.pause?.paused ? { paused: true } : {}) };
     };
   }
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.

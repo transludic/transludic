@@ -5,8 +5,9 @@
 // - The page, scripts, styles, the programs' wasm and file indexes are kept in the Cache API as
 //   they load, by URL without the query (offline.ts cacheKey): the network first (so a new build
 //   is used as soon as it's there), the cache when the network fails.
-// - Game files (?v=<hash or size>, opfs.ts) and Range requests are passed through untouched: the
-//   file worker keeps those in OPFS ("Download for offline").
+// - Game files (?v=<hash or size>, opfs.ts; any other origin's file that isn't a module, wasm or
+//   index) and Range requests are passed through untouched: the file worker keeps those in OPFS
+//   ("Download for offline").
 // Written for this project; coi-serviceworker (MIT, public/coi-serviceworker.min.js) showed the
 // header technique.
 
@@ -65,5 +66,8 @@ self.addEventListener("fetch", (e) => {
   const url = new URL(r.url);
   if (url.protocol !== "http:" && url.protocol !== "https:") return;
   if (r.headers.has("range") || isGameFile(url)) return;
+  // Another origin's files other than modules, wasm and indexes: game data (a data server or an
+  // archive whose URLs may carry no ?v=), never kept here.
+  if (url.origin !== self.location.origin && !/\.(wasm|js|mjs|json)$/.test(url.pathname)) return;
   e.respondWith(answer(r));
 });
