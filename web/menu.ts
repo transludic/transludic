@@ -227,6 +227,10 @@ export function setupMenu(name: string, io: IoClient | undefined, index: string 
     panel.hidden = !on;
     pause?.set("menu", on);
     if (on) scaleSetting.hidden = !document.querySelector("canvas.game");
+    // Closing: the ⋯ button or a panel control keeps the focus, and their keydown/keyup stop
+    // propagation (see el), so a hardware keyboard's keys would never reach the game's window
+    // listeners again. Hand the focus back to the page.
+    else if (document.activeElement instanceof HTMLElement && (document.activeElement === button || panel.contains(document.activeElement))) document.activeElement.blur();
   };
   button.addEventListener("click", () => open(panel.hidden));
   closeButton.addEventListener("click", () => open(false));
