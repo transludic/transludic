@@ -1,0 +1,69 @@
+// The page's service worker (registered by offline.ts): offline play and cross-origin isolation.
+//
+// - Every response it passes on gets COOP/COEP (and CORP), so the page is cross-origin isolated
+//   (SharedArrayBuffer) even on a server that doesn't send them, and offline.
+// - The page, scripts, styles, the programs' wasm and file indexes are kept in the Cache API as
+//   they load, by URL without the query (offline.ts cacheKey): the network first (so a new build
+//   is used as soon as it's there), the cache when the network fails.
+// - Game files (?v=<hash or size>, opfs.ts) and Range requests are passed through untouched: the
+//   file worker keeps those in OPFS ("Download for offline").
+// Written for this project; coi-serviceworker (MIT, public/coi-serviceworker.min.js) showed the
+// header technique.
+
+const CACHE = "theseus-offline-v1"; // offline.ts CACHE
+
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+
+/** offline.ts isGameFile. */
+function isGameFile(url) {
+  const v = url.searchParams.get("v");
+  return v !== null && /^([0-9a-f]{16}|\d+)$/.test(v) && !/\.(js|mjs|ts|wasm|json|css|html|webmanifest)$/.test(url.pathname);
+}
+
+function cacheKey(url) {
+  const u = new URL(url);
+  u.search = "";
+  u.hash = "";
+  return u.href;
+}
+
+/** `response` with the isolation headers (an opaque response can't be changed: as it is). */
+function isolated(response) {
+  if (response.status === 0) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+  headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+async function answer(request) {
+  const key = cacheKey(request.url);
+  try {
+    const response = await fetch(request);
+    // Kept: whole, readable answers (same origin, or CORS from the data server), not the dev
+    // server's internals (/__telemetry, /__remote, Vite's websocket client keeps trying).
+    const url = new URL(request.url);
+    if (response.status === 200 && (response.type === "basic" || response.type === "cors") && !url.pathname.startsWith("/__")) {
+      const copy = response.clone();
+      caches.open(CACHE).then((cache) => cache.put(key, copy)).catch(() => {});
+    }
+    return isolated(response);
+  } catch (e) {
+    const cached = await caches.match(key, { cacheName: CACHE });
+    if (cached) return isolated(cached);
+    throw e;
+  }
+}
+
+self.addEventListener("fetch", (e) => {
+  const r = e.request;
+  if (r.method !== "GET") return;
+  // (A Chrome DevTools quirk: such requests fail when a service worker answers them.)
+  if (r.cache === "only-if-cached" && r.mode !== "same-origin") return;
+  const url = new URL(r.url);
+  if (url.protocol !== "http:" && url.protocol !== "https:") return;
+  if (r.headers.has("range") || isGameFile(url)) return;
+  e.respondWith(answer(r));
+});

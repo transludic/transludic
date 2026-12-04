@@ -50,8 +50,8 @@ export class Presenter {
   private shown: Surface | undefined;
   /** Textures drawn into, by name: surfaces' colors and passes' outputs. */
   private targets = new Map<string, Target>();
-  private nearest: WebGLSampler;
-  private linear: WebGLSampler;
+  private nearest!: WebGLSampler;
+  private linear!: WebGLSampler;
   /** Whether float textures can be drawn into (ScaleFX keeps distances in its first passes). */
   private floatTargets: boolean;
   /** Whether WebGL rejected a view of shared memory (then uploads go through a copy). */
@@ -70,6 +70,25 @@ export class Presenter {
     if (!this.floatTargets && this.scaler === "scalefx") log("WebGL: no float render targets: ScaleFX keeps its distances in 8 bits");
     // Which path draws (the 2D canvas fallback says nothing), for a device's console.
     console.info(`present: WebGL2, scale=${this.scaler}, float targets ${this.floatTargets ? "yes" : "no"}`);
+    this.init();
+    // A lost context (the GPU reset, or the browser reclaiming memory while the page was in the
+    // background) comes back if the page asks (preventDefault): then everything here is made again,
+    // and the next frame the program draws fills the surfaces.
+    canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      log("WebGL: context lost");
+      console.warn("present: WebGL context lost");
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      this.restore();
+      log("WebGL: context restored");
+    });
+  }
+
+  /** The samplers and state every pass uses. */
+  private init() {
+    const gl = this.gl;
+    this.floatTargets = !!gl.getExtension("EXT_color_buffer_float");
     const sampler = (filter: number) => {
       const s = gl.createSampler()!;
       gl.samplerParameteri(s, gl.TEXTURE_MIN_FILTER, filter);
@@ -82,10 +101,20 @@ export class Presenter {
     this.linear = sampler(gl.LINEAR);
     gl.bindVertexArray(gl.createVertexArray()); // the triangle has no attributes
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    canvas.addEventListener("webglcontextlost", () => {
-      log("WebGL: context lost");
-      console.warn("present: WebGL context lost");
-    });
+  }
+
+  /** After a lost context: all objects are gone. Make the surfaces' textures again (their pixels
+   * come with the program's next frame) and show the last surface (black until then). */
+  private restore() {
+    this.programs.clear();
+    this.targets.clear();
+    this.init();
+    for (const [id, s] of this.surfaces) {
+      s.rgba = this.target(`surface${id}`, s.w, s.h);
+      delete s.index;
+      delete s.palette;
+    }
+    this.redraw();
   }
 
   createSurface(w: number, h: number): number {
@@ -267,14 +296,14 @@ export class Presenter {
       const sh = gl.createShader(kind)!;
       gl.shaderSource(sh, source);
       gl.compileShader(sh);
-      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) this.log(`WebGL: shader doesn't compile: ${gl.getShaderInfoLog(sh)}`);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS) && !gl.isContextLost()) this.log(`WebGL: shader doesn't compile: ${gl.getShaderInfoLog(sh)}`);
       return sh;
     };
     const program = gl.createProgram()!;
     gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX));
     gl.attachShader(program, compile(gl.FRAGMENT_SHADER, shaders.PRELUDE + frag));
     gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) this.log(`WebGL: program doesn't link: ${gl.getProgramInfoLog(program)}`);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS) && !gl.isContextLost()) this.log(`WebGL: program doesn't link: ${gl.getProgramInfoLog(program)}`);
     p = { program, uniforms: new Map() };
     this.programs.set(frag, p);
     return p;
