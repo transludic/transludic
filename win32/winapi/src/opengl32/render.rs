@@ -308,12 +308,13 @@ impl Renderer {
         w: i32,
         h: i32,
         format: u32,
+        align: u32,
         data: Option<&[u8]>,
     ) {
         self.bind(name);
         let gl = &self.gl;
         unsafe {
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, align as i32);
             let pixels = glow::PixelUnpackData::Slice(data);
             match offset {
                 None => {

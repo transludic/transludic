@@ -133,6 +133,25 @@ pub fn div<I: Int>(x: I, y: I) -> (I, I) {
     (x / y, x % y)
 }
 
+/// One-argument imul, 64 bit inputs: the 128-bit product (rdx:rax).
+#[inline]
+pub fn imul1_64(x: u64, y: u64, flags: &mut impl FlagSet) -> u128 {
+    let res = (x as i64 as i128 * y as i64 as i128) as u128;
+    let flag = res != (res as u64 as i64 as i128 as u128);
+    flags.set(Flags::CF, flag);
+    flags.set(Flags::OF, flag);
+    res
+}
+
+/// Two or three-argument imul, 64 bit inputs.
+#[inline]
+pub fn imul2_64(x: u64, y: u64, flags: &mut impl FlagSet) -> u64 {
+    let (res, overflow) = (x as i64).overflowing_mul(y as i64);
+    flags.set(Flags::CF, overflow);
+    flags.set(Flags::OF, overflow);
+    res as u64
+}
+
 /// One-argument imul, 32 bit inputs.
 #[inline]
 pub fn imul1_32(x: u32, y: u32, flags: &mut impl FlagSet) -> u64 {

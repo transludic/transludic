@@ -29,9 +29,11 @@ fn block_iter(mut buf: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     })
 }
 
+/// Rebase an image from `prev_base` to `base`. `read` and `write` access 32-bit words at an
+/// RVA; a 64-bit (DIR64) relocation is applied to the word pair at rva, rva + 4.
 pub fn apply_relocs(
-    prev_base: u32,
-    base: u32,
+    prev_base: u64,
+    base: u64,
     relocs: &[u8],
     mut read: impl FnMut(u32) -> u32,
     mut write: impl FnMut(u32, u32),
@@ -56,8 +58,15 @@ pub fn apply_relocs(
                     // despite the image base being 0x6fac000, so it is a reference to memory
                     // before the image?!
                     let old = read(addr);
-                    let new = old.wrapping_add(offset);
+                    let new = old.wrapping_add(offset as u32);
                     write(addr, new);
+                }
+                10 => {
+                    // IMAGE_REL_BASED_DIR64, 64-bit adjustment
+                    let old = read(addr) as u64 | (read(addr + 4) as u64) << 32;
+                    let new = old.wrapping_add(offset);
+                    write(addr, new as u32);
+                    write(addr + 4, (new >> 32) as u32);
                 }
                 _ => panic!("unhandled relocation type {etype}"),
             }

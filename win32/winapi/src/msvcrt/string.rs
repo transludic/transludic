@@ -1,0 +1,668 @@
+//! Strings, memory, character classes (the C locale) and number parsing.
+
+use runtime::Context;
+
+use super::{ERANGE, Tls, set_errno, state, tls};
+
+fn cstr(ctx: &Context, addr: u32) -> &[u8] {
+    ctx.memory.read_cstr(addr)
+}
+
+fn strlen_at(ctx: &Context, addr: u32) -> u32 {
+    cstr(ctx, addr).len() as u32
+}
+
+/// Copy `n` bytes within guest memory (overlap allowed).
+fn copy(ctx: &mut Context, dst: u32, src: u32, n: u32) {
+    if n != 0 {
+        ctx.memory
+            .bytes
+            .copy_within(src as usize..(src + n) as usize, dst as usize);
+    }
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strlen(ctx: &mut Context, s: u32) -> u32 {
+    strlen_at(ctx, s)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strnlen(ctx: &mut Context, s: u32, max: u32) -> u32 {
+    (0..max)
+        .find(|&i| ctx.memory.read::<u8>(s + i) == 0)
+        .unwrap_or(max)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strcpy(ctx: &mut Context, dst: u32, src: u32) -> u32 {
+    let n = strlen_at(ctx, src) + 1;
+    copy(ctx, dst, src, n);
+    dst
+}
+
+/// Copies at most n bytes and pads with NULs to n; no terminator if src is that long.
+#[win32_derive::dllexport(cdecl)]
+pub fn strncpy(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+    let len = strnlen(ctx, src, n);
+    copy(ctx, dst, src, len);
+    ctx.memory[dst + len..][..(n - len) as usize].fill(0);
+    dst
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strcat(ctx: &mut Context, dst: u32, src: u32) -> u32 {
+    let end = dst + strlen_at(ctx, dst);
+    strcpy(ctx, end, src);
+    dst
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strncat(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+    let end = dst + strlen_at(ctx, dst);
+    let len = strnlen(ctx, src, n);
+    copy(ctx, end, src, len);
+    ctx.memory.write::<u8>(end + len, 0);
+    dst
+}
+
+fn sign(o: std::cmp::Ordering) -> i32 {
+    o as i32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strcmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
+    sign(cstr(ctx, a).cmp(cstr(ctx, b)))
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strncmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+    let (a, b) = (cstr(ctx, a), cstr(ctx, b));
+    let n = n as usize;
+    sign(a[..a.len().min(n)].cmp(&b[..b.len().min(n)]))
+}
+
+/// The difference of the first differing characters, lowercased.
+fn icmp(a: &[u8], b: &[u8], n: usize) -> i32 {
+    for i in 0..n {
+        let c1 = a.get(i).copied().unwrap_or(0).to_ascii_lowercase() as i32;
+        let c2 = b.get(i).copied().unwrap_or(0).to_ascii_lowercase() as i32;
+        if c1 != c2 || c1 == 0 {
+            return c1 - c2;
+        }
+    }
+    0
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn _stricmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
+    icmp(cstr(ctx, a), cstr(ctx, b), usize::MAX)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn _strnicmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+    icmp(cstr(ctx, a), cstr(ctx, b), n as usize)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn _strcmpi(ctx: &mut Context, a: u32, b: u32) -> i32 {
+    _stricmp(ctx, a, b)
+}
+
+/// strchr finds the terminator too.
+#[win32_derive::dllexport(cdecl)]
+pub fn strchr(ctx: &mut Context, s: u32, c: i32) -> u32 {
+    let bytes = cstr(ctx, s);
+    let c = c as u8;
+    match bytes.iter().position(|&b| b == c) {
+        Some(i) => s + i as u32,
+        None if c == 0 => s + bytes.len() as u32,
+        None => 0,
+    }
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strrchr(ctx: &mut Context, s: u32, c: i32) -> u32 {
+    let bytes = cstr(ctx, s);
+    let c = c as u8;
+    if c == 0 {
+        return s + bytes.len() as u32;
+    }
+    bytes
+        .iter()
+        .rposition(|&b| b == c)
+        .map_or(0, |i| s + i as u32)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strstr(ctx: &mut Context, s: u32, sub: u32) -> u32 {
+    let (hay, needle) = (cstr(ctx, s), cstr(ctx, sub));
+    if needle.is_empty() {
+        return s;
+    }
+    hay.windows(needle.len())
+        .position(|w| w == needle)
+        .map_or(0, |i| s + i as u32)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strpbrk(ctx: &mut Context, s: u32, accept: u32) -> u32 {
+    let set = cstr(ctx, accept);
+    cstr(ctx, s)
+        .iter()
+        .position(|c| set.contains(c))
+        .map_or(0, |i| s + i as u32)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strspn(ctx: &mut Context, s: u32, accept: u32) -> u32 {
+    let set = cstr(ctx, accept);
+    cstr(ctx, s).iter().take_while(|c| set.contains(c)).count() as u32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strcspn(ctx: &mut Context, s: u32, reject: u32) -> u32 {
+    let set = cstr(ctx, reject);
+    cstr(ctx, s).iter().take_while(|c| !set.contains(c)).count() as u32
+}
+
+/// strtok keeps its position per thread, as msvcrt does.
+#[win32_derive::dllexport(cdecl)]
+pub fn strtok(ctx: &mut Context, s: u32, delim: u32) -> u32 {
+    let id = ctx.thread_id;
+    let mut p = if s != 0 {
+        s
+    } else {
+        match state().strtok.get(&id) {
+            Some(&p) if p != 0 => p,
+            _ => return 0,
+        }
+    };
+    let set = cstr(ctx, delim).to_vec();
+    let is_delim = |ctx: &Context, p: u32| {
+        let c = ctx.memory.read::<u8>(p);
+        c != 0 && set.contains(&c)
+    };
+    while is_delim(ctx, p) {
+        p += 1;
+    }
+    if ctx.memory.read::<u8>(p) == 0 {
+        state().strtok.insert(id, p);
+        return 0;
+    }
+    let token = p;
+    p += 1;
+    while ctx.memory.read::<u8>(p) != 0 && !is_delim(ctx, p) {
+        p += 1;
+    }
+    if ctx.memory.read::<u8>(p) != 0 {
+        ctx.memory.write::<u8>(p, 0);
+        p += 1;
+    }
+    state().strtok.insert(id, p);
+    token
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn memcpy(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+    copy(ctx, dst, src, n);
+    dst
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn memmove(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+    copy(ctx, dst, src, n);
+    dst
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn memset(ctx: &mut Context, dst: u32, c: i32, n: u32) -> u32 {
+    ctx.memory[dst..][..n as usize].fill(c as u8);
+    dst
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn memcmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+    let n = n as usize;
+    sign(ctx.memory[a..][..n].cmp(&ctx.memory[b..][..n]))
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn memchr(ctx: &mut Context, s: u32, c: i32, n: u32) -> u32 {
+    ctx.memory[s..][..n as usize]
+        .iter()
+        .position(|&b| b == c as u8)
+        .map_or(0, |i| s + i as u32)
+}
+
+/// Character classes of the C locale: ASCII only, nothing above 127 or for EOF.
+fn class(c: i32, f: fn(u8) -> bool) -> bool {
+    (0..128).contains(&c) && f(c as u8)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn isalnum(_ctx: &mut Context, c: i32) -> i32 {
+    class(c, |c| c.is_ascii_alphanumeric()) as i32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn isalpha(_ctx: &mut Context, c: i32) -> i32 {
+    class(c, |c| c.is_ascii_alphabetic()) as i32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn isdigit(_ctx: &mut Context, c: i32) -> i32 {
+    class(c, |c| c.is_ascii_digit()) as i32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn isgraph(_ctx: &mut Context, c: i32) -> i32 {
+    class(c, |c| c.is_ascii_graphic()) as i32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn islower(_ctx: &mut Context, c: i32) -> i32 {
+    class(c, |c| c.is_ascii_lowercase()) as i32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn isupper(_ctx: &mut Context, c: i32) -> i32 {
+    class(c, |c| c.is_ascii_uppercase()) as i32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn isprint(_ctx: &mut Context, c: i32) -> i32 {
+    class(c, |c| (0x20..0x7f).contains(&c)) as i32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn ispunct(_ctx: &mut Context, c: i32) -> i32 {
+    class(c, |c| c.is_ascii_punctuation()) as i32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn iscntrl(_ctx: &mut Context, c: i32) -> i32 {
+    class(c, |c| c.is_ascii_control()) as i32
+}
+
+/// Space, \t \n \v \f \r.
+pub(super) fn is_space(c: u8) -> bool {
+    c == b' ' || (9..=13).contains(&c)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn isspace(_ctx: &mut Context, c: i32) -> i32 {
+    class(c, is_space) as i32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn isxdigit(_ctx: &mut Context, c: i32) -> i32 {
+    class(c, |c| c.is_ascii_hexdigit()) as i32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn tolower(_ctx: &mut Context, c: i32) -> i32 {
+    if (b'A' as i32..=b'Z' as i32).contains(&c) {
+        c + 32
+    } else {
+        c
+    }
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn toupper(_ctx: &mut Context, c: i32) -> i32 {
+    if (b'a' as i32..=b'z' as i32).contains(&c) {
+        c - 32
+    } else {
+        c
+    }
+}
+
+/// strerror's messages, msvcrt's _sys_errlist wording (as Microsoft documents the errno
+/// constants), and their count.
+const ERRLIST: [&str; 44] = [
+    "No error",
+    "Operation not permitted",
+    "No such file or directory",
+    "No such process",
+    "Interrupted function call",
+    "Input/output error",
+    "No such device or address",
+    "Arg list too long",
+    "Exec format error",
+    "Bad file descriptor",
+    "No child processes",
+    "Resource temporarily unavailable",
+    "Not enough space",
+    "Permission denied",
+    "Bad address",
+    "Unknown error",
+    "Resource device",
+    "File exists",
+    "Improper link",
+    "No such device",
+    "Not a directory",
+    "Is a directory",
+    "Invalid argument",
+    "Too many open files in system",
+    "Too many open files",
+    "Inappropriate I/O control operation",
+    "Unknown error",
+    "File too large",
+    "No space left on device",
+    "Invalid seek",
+    "Read-only file system",
+    "Too many links",
+    "Broken pipe",
+    "Domain error",
+    "Result too large",
+    "Unknown error",
+    "Resource deadlock avoided",
+    "Unknown error",
+    "Filename too long",
+    "No locks available",
+    "Function not implemented",
+    "Directory not empty",
+    "Illegal byte sequence",
+    "Unknown error",
+];
+pub(super) const SYS_NERR: u32 = ERRLIST.len() as u32 - 1;
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strerror(ctx: &mut Context, err: i32) -> u32 {
+    let i = if (0..=SYS_NERR as i32).contains(&err) {
+        err as usize
+    } else {
+        SYS_NERR as usize
+    };
+    let msg = ERRLIST[i].as_bytes();
+    let buf = tls(ctx) + Tls::STRERROR;
+    ctx.memory[buf..][..msg.len()].copy_from_slice(msg);
+    ctx.memory.write::<u8>(buf + msg.len() as u32, 0);
+    buf
+}
+
+/// strtol's parsing, in 64 bits (_strtoi64): a port of FreeBSD libc's
+/// lib/libc/stdlib/strtoll.c (Copyright (c) 1992, 1993 The Regents of the University of
+/// California; Copyright (c) 2011 The FreeBSD Foundation, portions by David Chisnall; under
+/// the BSD-3-Clause terms reproduced in printf.rs): blanks, sign, 0x for base 16 (and base
+/// 0), digits, saturating at the 64-bit limits with ERANGE. For msvcrt: no 0b prefix, no
+/// EINVAL when nothing converts, and a "0x" not followed by a digit is no number at all (C
+/// would take the 0). Returns the value and the bytes taken (0: no number).
+fn parse_int(ctx: &mut Context, s: &[u8], base: u32) -> (i64, usize) {
+    let at = |i: usize| s.get(i).copied().unwrap_or(0);
+    let mut i = 0;
+    while is_space(at(i)) {
+        i += 1;
+    }
+    let neg = at(i) == b'-';
+    if neg || at(i) == b'+' {
+        i += 1;
+    }
+    let mut base = base;
+    if (base == 0 || base == 16) && at(i) == b'0' && (at(i + 1) | 0x20) == b'x' {
+        i += 2;
+        base = 16;
+    }
+    if base == 0 {
+        base = if at(i) == b'0' { 8 } else { 10 };
+    }
+    if !(2..=36).contains(&base) {
+        return (0, 0);
+    }
+    // The largest legal magnitude divided by the base, and the last digit allowed after it.
+    let limit: u64 = if neg { 1 << 63 } else { i64::MAX as u64 };
+    let (cutoff, cutlim) = (limit / base as u64, limit % base as u64);
+    // `any`: digits consumed; negative after an overflow.
+    let (mut acc, mut any) = (0u64, 0i32);
+    while let Some(c) = (at(i) as char).to_digit(36).filter(|&c| c < base) {
+        let c = c as u64;
+        if any < 0 || acc > cutoff || (acc == cutoff && c > cutlim) {
+            any = -1;
+        } else {
+            any = 1;
+            acc = acc * base as u64 + c;
+        }
+        i += 1;
+    }
+    let v = if any < 0 {
+        set_errno(ctx, ERANGE);
+        if neg { i64::MIN } else { i64::MAX }
+    } else if neg {
+        (acc as i64).wrapping_neg()
+    } else {
+        acc as i64
+    };
+    (v, if any != 0 { i } else { 0 })
+}
+
+fn store_end(ctx: &mut Context, end: u32, s: u32, used: usize) {
+    if end != 0 {
+        super::write_ptr(ctx, end, s + used as u32);
+    }
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strtol(ctx: &mut Context, s: u32, end: u32, base: i32) -> i32 {
+    let text = cstr(ctx, s).to_vec();
+    let (v, used) = parse_int(ctx, &text, base as u32);
+    store_end(ctx, end, s, used);
+    if v > i32::MAX as i64 {
+        set_errno(ctx, ERANGE);
+        i32::MAX
+    } else if v < i32::MIN as i64 {
+        set_errno(ctx, ERANGE);
+        i32::MIN
+    } else {
+        v as i32
+    }
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strtoul(ctx: &mut Context, s: u32, end: u32, base: i32) -> u32 {
+    let text = cstr(ctx, s).to_vec();
+    let (v, used) = parse_int(ctx, &text, base as u32);
+    store_end(ctx, end, s, used);
+    if v > u32::MAX as i64 {
+        set_errno(ctx, ERANGE);
+        u32::MAX
+    } else if v < -(u32::MAX as i64) {
+        set_errno(ctx, ERANGE);
+        1
+    } else {
+        v as u32
+    }
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn _strtoi64(ctx: &mut Context, s: u32, end: u32, base: i32) -> i64 {
+    let text = cstr(ctx, s).to_vec();
+    let (v, used) = parse_int(ctx, &text, base as u32);
+    store_end(ctx, end, s, used);
+    v
+}
+
+/// msvcrt's atoi: no overflow check (the value wraps).
+#[win32_derive::dllexport(cdecl)]
+pub fn atoi(ctx: &mut Context, s: u32) -> i32 {
+    let s = cstr(ctx, s);
+    let mut i = s.iter().take_while(|&&c| is_space(c)).count();
+    let minus = s.get(i) == Some(&b'-');
+    if matches!(s.get(i), Some(b'-' | b'+')) {
+        i += 1;
+    }
+    let mut v = 0i32;
+    while let Some(c) = s.get(i).filter(|c| c.is_ascii_digit()) {
+        v = v.wrapping_mul(10).wrapping_add((c - b'0') as i32);
+        i += 1;
+    }
+    if minus { v.wrapping_neg() } else { v }
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn atol(ctx: &mut Context, s: u32) -> i32 {
+    atoi(ctx, s)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn _atoi64(ctx: &mut Context, s: u32) -> i64 {
+    let text = cstr(ctx, s).to_vec();
+    parse_int(ctx, &text, 10).0
+}
+
+/// msvcrt's strtod syntax (decimal only: no inf, nan or hexadecimal, unlike C99):
+/// [sign] digits [. digits] [e|E|d|D [sign] digits]. Returns the correctly rounded value, the
+/// bytes taken (0 if there is no number) and whether it over- or underflowed (ERANGE).
+pub(super) fn parse_float(s: &[u8]) -> (f64, usize, bool) {
+    let at = |i: usize| s.get(i).copied().unwrap_or(0);
+    let mut i = 0;
+    let negative = at(i) == b'-';
+    if matches!(at(i), b'-' | b'+') {
+        i += 1;
+    }
+    let int_start = i;
+    while at(i).is_ascii_digit() {
+        i += 1;
+    }
+    let int = &s[int_start..i];
+    let mut frac: &[u8] = &[];
+    if at(i) == b'.' {
+        let start = i + 1;
+        let mut j = start;
+        while at(j).is_ascii_digit() {
+            j += 1;
+        }
+        frac = &s[start..j];
+        if !int.is_empty() || !frac.is_empty() {
+            i = j;
+        }
+    }
+    if int.is_empty() && frac.is_empty() {
+        return (0.0, 0, false);
+    }
+    let mut exp: i64 = 0;
+    if matches!(at(i), b'e' | b'E' | b'd' | b'D') {
+        let mut j = i + 1;
+        let neg_exp = at(j) == b'-';
+        if matches!(at(j), b'-' | b'+') {
+            j += 1;
+        }
+        if at(j).is_ascii_digit() {
+            while at(j).is_ascii_digit() {
+                exp = (exp * 10 + (at(j) - b'0') as i64).min(1 << 40);
+                j += 1;
+            }
+            if neg_exp {
+                exp = -exp;
+            }
+            i = j;
+        }
+    }
+    let text = format!(
+        "{}{}.{}e{}",
+        if negative { "-" } else { "" },
+        if int.is_empty() {
+            "0"
+        } else {
+            std::str::from_utf8(int).unwrap()
+        },
+        if frac.is_empty() {
+            "0"
+        } else {
+            std::str::from_utf8(frac).unwrap()
+        },
+        exp.clamp(-100_000, 100_000)
+    );
+    let v: f64 = text.parse().unwrap();
+    let nonzero = int.iter().chain(frac).any(|&c| c != b'0');
+    let erange = v.is_infinite() || (v == 0.0 && nonzero);
+    (v, i, erange)
+}
+
+/// strtod and atof: leading blanks, then parse_float. msvcrt clears errno first.
+fn strtod_at(ctx: &mut Context, s: u32, end: u32) -> f64 {
+    set_errno(ctx, 0);
+    let text = cstr(ctx, s);
+    let blanks = text.iter().take_while(|&&c| is_space(c)).count();
+    let (v, used, erange) = parse_float(&text[blanks..]);
+    store_end(ctx, end, s, if used == 0 { 0 } else { blanks + used });
+    if erange {
+        set_errno(ctx, ERANGE);
+    }
+    v
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn strtod(ctx: &mut Context, s: u32, end: u32) -> f64 {
+    strtod_at(ctx, s, end)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn atof(ctx: &mut Context, s: u32) -> f64 {
+    strtod_at(ctx, s, 0)
+}
+
+fn wstr(ctx: &Context, addr: u32) -> Vec<u16> {
+    ctx.memory.read_wstr(addr).into_vec()
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn wcslen(ctx: &mut Context, s: u32) -> u32 {
+    wstr(ctx, s).len() as u32
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn wcscpy(ctx: &mut Context, dst: u32, src: u32) -> u32 {
+    let n = wstr(ctx, src).len() as u32 + 1;
+    copy(ctx, dst, src, 2 * n);
+    dst
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn wcscat(ctx: &mut Context, dst: u32, src: u32) -> u32 {
+    let end = dst + 2 * wstr(ctx, dst).len() as u32;
+    wcscpy(ctx, end, src);
+    dst
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn wcscmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
+    sign(wstr(ctx, a).cmp(&wstr(ctx, b)))
+}
+
+/// The C locale's multibyte characters are bytes.
+#[win32_derive::dllexport(cdecl)]
+pub fn mbstowcs(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+    let s = cstr(ctx, src).to_vec();
+    if dst == 0 {
+        return s.len() as u32;
+    }
+    let count = (s.len() as u32).min(n);
+    for i in 0..count {
+        ctx.memory.write::<u16>(dst + 2 * i, s[i as usize] as u16);
+    }
+    if count < n {
+        ctx.memory.write::<u16>(dst + 2 * count, 0);
+    }
+    count
+}
+
+/// Characters above U+00FF have no C-locale byte: -1 (EILSEQ).
+#[win32_derive::dllexport(cdecl)]
+pub fn wcstombs(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+    let s = wstr(ctx, src);
+    if s.iter().any(|&c| c > 0xff) {
+        set_errno(ctx, 42); // EILSEQ
+        return u32::MAX;
+    }
+    if dst == 0 {
+        return s.len() as u32;
+    }
+    let count = (s.len() as u32).min(n);
+    for i in 0..count {
+        ctx.memory.write::<u8>(dst + i, s[i as usize] as u8);
+    }
+    if count < n {
+        ctx.memory.write::<u8>(dst + count, 0);
+    }
+    count
+}

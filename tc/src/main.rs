@@ -110,6 +110,10 @@ struct Args {
     /// become generated stubs that panic when called
     #[argh(option)]
     builtins: Option<String>,
+    /// translate SSE/SSE2/SSE3 in 32-bit code (and report SSE2 and CMOV in cpuid); the program
+    /// then needs the runtime's x64 feature, for the xmm registers
+    #[argh(switch)]
+    sse: bool,
     /// with --layout and --builtins: write the program crate's builtin table to this file
     /// and exit (--exe is ignored)
     #[argh(option)]
@@ -173,16 +177,21 @@ fn run() -> anyhow::Result<()> {
         }
         state.module = tc::exe::load_exe_at(&mut state.mem, buf, None, base);
         state.apply_layout()?;
-        if args.stub_imports {
-            state.stub_imports(None);
-        } else if let (Some(path), None) = (&args.builtins, &args.layout) {
-            let have: std::collections::HashSet<String> = std::fs::read_to_string(path)?
-                .lines()
-                .map(|l| l.trim().to_string())
-                .collect();
-            state.stub_imports(Some(&have));
-        }
-        state.init_imports();
+        let have: Option<std::collections::HashSet<String>> = match (&args.builtins, &args.layout) {
+            (Some(path), None) if !args.stub_imports => Some(
+                std::fs::read_to_string(path)?
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let stub = if args.stub_imports {
+            Some(None)
+        } else {
+            have.as_ref().map(Some)
+        };
+        state.init_imports(stub);
     } else {
         anyhow::bail!("unexpected file extension");
     }
@@ -253,6 +262,9 @@ fn run() -> anyhow::Result<()> {
     }
 
     let mut candidates = Vec::new();
+    if state.module.bitness() == 64 && !args.functions {
+        anyhow::bail!("64-bit code is translated in function mode only (--functions)");
+    }
     if let Module::Windows(m) = &state.module {
         entry_points.extend(
             m.exports
@@ -261,6 +273,12 @@ fn run() -> anyhow::Result<()> {
         );
         entry_points.extend(
             m.reloc_entries
+                .iter()
+                .map(|&a| tc::EntryPoint::Single(IP::Flat(a))),
+        );
+        // x64: every function the exception directory lists.
+        entry_points.extend(
+            m.func_starts
                 .iter()
                 .map(|&a| tc::EntryPoint::Single(IP::Flat(a))),
         );
@@ -282,6 +300,7 @@ fn run() -> anyhow::Result<()> {
     });
 
     tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
+    tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
     state.generate(args.trace, args.functions, args.abi_trust, &args.out)
 }
 

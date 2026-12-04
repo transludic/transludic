@@ -45,6 +45,11 @@ pub struct Gl {
     matrix_mode: u32,
     modelview: [f32; 16],
     projection: [f32; 16],
+    /// glPushMatrix's saved matrices: modelview, projection. (This and the pixel-store
+    /// alignments come with the x64 feature, for OpenArena: off, Gl, a thread-local, keeps
+    /// the layout of a build without them.)
+    #[cfg(feature = "x64")]
+    stacks: [Vec<[f32; 16]>; 2],
     /// glDepthRange with near > far, which WebGL refuses (INVALID_OPERATION): the range is set
     /// the right way round and clip-space z negated, which maps depth the same way.
     flip_depth: bool,
@@ -60,6 +65,12 @@ pub struct Gl {
     frame: Vec<u8>,
     /// glDrawArrays' vertices, kept between calls (OpenGlDrv draws each polygon with one).
     scratch: Vec<Vertex>,
+    /// glPixelStorei's GL_PACK_ALIGNMENT and GL_UNPACK_ALIGNMENT: the row alignment of the
+    /// program's pixel data for glReadPixels and texture uploads.
+    #[cfg(feature = "x64")]
+    pack_align: u32,
+    #[cfg(feature = "x64")]
+    unpack_align: u32,
 }
 
 thread_local! {
@@ -104,6 +115,8 @@ impl Gl {
             matrix_mode: GL_MODELVIEW,
             modelview: IDENTITY,
             projection: IDENTITY,
+            #[cfg(feature = "x64")]
+            stacks: Default::default(),
             flip_depth: false,
             color: [1.; 4],
             uv: [0.; 2],
@@ -114,6 +127,10 @@ impl Gl {
             #[cfg(not(target_family = "wasm"))]
             frame: Vec::new(),
             scratch: Vec::new(),
+            #[cfg(feature = "x64")]
+            pack_align: 4,
+            #[cfg(feature = "x64")]
+            unpack_align: 4,
         }
     }
 
@@ -274,16 +291,65 @@ pub fn read_pixels(
     ty: u32,
     pixels: u32,
 ) {
-    if format != glow::RGBA || ty != glow::UNSIGNED_BYTE || width <= 0 || height <= 0 {
+    let bpp = match format {
+        glow::RGBA => 4,
+        glow::RGB => 3,
+        _ => 0,
+    };
+    if bpp == 0 || ty != glow::UNSIGNED_BYTE || width <= 0 || height <= 0 {
         log::warn!("glReadPixels: format {format:#x} type {ty:#x} {width}x{height} not supported");
         return;
     }
-    let mut out = vec![0; (width * height * 4) as usize];
-    with(|g| {
+    let (w, h) = (width as usize, height as usize);
+    let mut rgba = vec![0; w * h * 4];
+    let align = with(|g| {
         g.flush();
-        g.r.read_rect(x, y, width, height, &mut out)
+        g.r.read_rect(x, y, width, height, &mut rgba);
+        #[cfg(feature = "x64")]
+        return g.pack_align as usize;
+        #[cfg(not(feature = "x64"))]
+        4
     });
-    ctx.memory[pixels..][..out.len()].copy_from_slice(&out);
+    // The program's rows: `bpp` bytes per pixel, padded to the pack alignment.
+    let row = (w * bpp).next_multiple_of(align.max(1));
+    let out = &mut ctx.memory[pixels..][..row * h];
+    for (src, dst) in rgba.chunks_exact(w * 4).zip(out.chunks_mut(row)) {
+        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(bpp)) {
+            d.copy_from_slice(&s[..bpp]);
+        }
+    }
+}
+
+/// glPixelStorei: the row alignments of pixel data read back and uploaded.
+#[cfg(feature = "x64")]
+pub fn pixel_store(pname: u32, value: i32) {
+    const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5;
+    const GL_PACK_ALIGNMENT: u32 = 0x0d05;
+    let v = value.max(1) as u32;
+    with(|g| match pname {
+        GL_PACK_ALIGNMENT => g.pack_align = v,
+        GL_UNPACK_ALIGNMENT => g.unpack_align = v,
+        _ => {}
+    });
+}
+
+/// glPixelStorei without the x64 feature: the alignments stay 4.
+#[cfg(not(feature = "x64"))]
+pub fn pixel_store(_pname: u32, _value: i32) {}
+
+/// glGetIntegerv for the pixel-store alignments.
+#[cfg(not(feature = "x64"))]
+pub fn alignment(_pack: bool) -> u32 {
+    4
+}
+
+/// glGetIntegerv for the pixel-store alignments.
+#[cfg(feature = "x64")]
+pub fn alignment(pack: bool) -> u32 {
+    GL.with_borrow(|g| {
+        g.as_ref()
+            .map_or(4, |g| if pack { g.pack_align } else { g.unpack_align })
+    })
 }
 
 /// After a frame: if the program resized its window (a resolution change), draw the next
@@ -426,33 +492,71 @@ pub fn glTexCoordPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, pt
     set_pointer(GL_TEXTURE_COORD_ARRAY, size, ty, stride, ptr);
 }
 
-#[win32_derive::dllexport]
-pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
+/// Element `i` of the enabled client arrays as a vertex.
+fn array_vertex(ctx: &Context, g: &Gl, i: u32) -> Vertex {
+    let mut pos = [0., 0., 0., 1.];
+    read_array(ctx, &g.vertex_array, i, &mut pos);
+    let mut uv = g.uv;
+    if g.uv_array.enabled {
+        read_array(ctx, &g.uv_array, i, &mut uv);
+    }
+    let mut c = g.color;
+    if g.color_array.enabled {
+        read_array(ctx, &g.color_array, i, &mut c);
+    }
+    [
+        pos[0], pos[1], pos[2], pos[3], uv[0], uv[1], c[0], c[1], c[2], c[3],
+    ]
+}
+
+/// Draw the client arrays' elements `indices`.
+fn draw_arrays(ctx: &Context, mode: u32, indices: impl Iterator<Item = u32>) {
     with(|g| {
         if !g.vertex_array.enabled {
             return;
         }
         let mut vs = std::mem::take(&mut g.scratch);
         vs.clear();
-        vs.extend(
-            (first.max(0) as u32..(first + count).max(0) as u32).map(|i| {
-                let mut pos = [0., 0., 0., 1.];
-                read_array(ctx, &g.vertex_array, i, &mut pos);
-                let mut uv = g.uv;
-                if g.uv_array.enabled {
-                    read_array(ctx, &g.uv_array, i, &mut uv);
-                }
-                let mut c = g.color;
-                if g.color_array.enabled {
-                    read_array(ctx, &g.color_array, i, &mut c);
-                }
-                [
-                    pos[0], pos[1], pos[2], pos[3], uv[0], uv[1], c[0], c[1], c[2], c[3],
-                ]
-            }),
-        );
+        vs.extend(indices.map(|i| array_vertex(ctx, g, i)));
         g.add(mode, &vs);
         g.scratch = vs;
+    });
+}
+
+#[win32_derive::dllexport]
+pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
+    draw_arrays(
+        ctx,
+        mode,
+        first.max(0) as u32..(first + count).max(0) as u32,
+    );
+}
+
+/// glDrawElements: `count` indices of type `ty` (unsigned byte/short/int) at `indices`.
+#[cfg(feature = "x64")]
+#[win32_derive::dllexport]
+pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices: u32) {
+    const GL_UNSIGNED_SHORT: u32 = 0x1403;
+    const GL_UNSIGNED_INT: u32 = 0x1405;
+    let m = &ctx.memory;
+    let index = |k: u32| match ty {
+        GL_UNSIGNED_BYTE => m.read::<u8>(indices + k) as u32,
+        GL_UNSIGNED_SHORT => m.read::<u16>(indices + 2 * k) as u32,
+        GL_UNSIGNED_INT => m.read::<u32>(indices + 4 * k),
+        _ => 0,
+    };
+    draw_arrays(ctx, mode, (0..count.max(0) as u32).map(index));
+}
+
+/// glArrayElement: one vertex from the client arrays, between glBegin and glEnd.
+#[cfg(feature = "x64")]
+#[win32_derive::dllexport]
+pub fn glArrayElement(ctx: &mut Context, i: i32) {
+    with(|g| {
+        let v = array_vertex(ctx, g, i as u32);
+        if let Some((_, vs)) = g.immediate.as_mut() {
+            vs.push(v);
+        }
     });
 }
 
@@ -585,12 +689,13 @@ fn upload(
         return;
     };
     stats(Some((w * h) as u64));
-    let row = (w as u32 * bpp + 3) & !3; // GL_UNPACK_ALIGNMENT 4
+    let align = alignment(false);
+    let row = (w as u32 * bpp).next_multiple_of(align);
     let data =
         (pixels != 0).then(|| &ctx.memory.bytes[pixels as usize..][..(row * h as u32) as usize]);
     change(|g| {
         let name = g.bound;
-        g.r.upload(name, level, offset, w, h, format, data)
+        g.r.upload(name, level, offset, w, h, format, align, data)
     });
 }
 
@@ -648,6 +753,39 @@ pub fn glLoadIdentity(_ctx: &mut Context) {
 pub fn glLoadMatrixf(ctx: &mut Context, m: u32) {
     let m = read_f32s(ctx, m);
     change(|g| *g.matrix() = m);
+}
+
+#[cfg(feature = "x64")]
+#[win32_derive::dllexport]
+pub fn glPushMatrix(_ctx: &mut Context) {
+    with(|g| {
+        let m = *g.matrix();
+        g.stacks[(g.matrix_mode == GL_PROJECTION) as usize].push(m);
+    });
+}
+
+#[cfg(feature = "x64")]
+#[win32_derive::dllexport]
+pub fn glPopMatrix(_ctx: &mut Context) {
+    change(|g| {
+        if let Some(m) = g.stacks[(g.matrix_mode == GL_PROJECTION) as usize].pop() {
+            *g.matrix() = m;
+        }
+    });
+}
+
+#[cfg(feature = "x64")]
+#[win32_derive::dllexport]
+pub fn glTranslatef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
+    let mut m = IDENTITY;
+    m[12..15].copy_from_slice(&[x, y, z]);
+    change(|g| g.mult_matrix(&m));
+}
+
+#[cfg(feature = "x64")]
+#[win32_derive::dllexport]
+pub fn glTexParameterf(ctx: &mut Context, target: u32, pname: u32, value: f32) {
+    glTexParameteri(ctx, target, pname, value as i32);
 }
 
 #[win32_derive::dllexport]

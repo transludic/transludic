@@ -61,11 +61,18 @@ fn load_dos(
     }
 }
 
+/// Where a 64-bit image whose preferred base is above 4 GB goes: guest addresses stay 32-bit
+/// (see x64/PLAN.md), so the image is rebased with its relocations.
+pub const X64_EXE_BASE: u32 = 0x40_0000;
+
 fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> WindowsModule {
     mem.mappings.alloc("null page".into(), 0x1000);
 
-    let preferred_base = f.opt_header.ImageBase;
-    let image_base = base.unwrap_or(preferred_base);
+    let preferred_base = f.image_base;
+    let image_base = base.unwrap_or(match u32::try_from(preferred_base) {
+        Ok(b) => b,
+        Err(_) => X64_EXE_BASE,
+    });
     mem.reserve("exe header".into(), image_base, 0x1000);
     mem.write_bytes(image_base, &buf[..0x1000.min(buf.len())]);
     let mut code_range = None;
@@ -107,7 +114,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     // Rebase: every absolute address in the image moves with it. An image without a relocation
     // directory that isn't marked as stripped has no absolute addresses to fix.
     let reloc_dir = f.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::BASERELOC);
-    if image_base != preferred_base && reloc_dir.is_none() {
+    if image_base as u64 != preferred_base && reloc_dir.is_none() {
         assert!(
             !f.header
                 .Characteristics
@@ -115,12 +122,12 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
             "rebasing a module without relocations"
         );
     }
-    if let Some(dir) = reloc_dir.filter(|_| image_base != preferred_base) {
+    if let Some(dir) = reloc_dir.filter(|_| image_base as u64 != preferred_base) {
         let relocs = dir.as_slice(mem.slice_all(image_base)).unwrap().to_vec();
         let mut writes = Vec::new();
         exe::apply_relocs(
             preferred_base,
-            image_base,
+            image_base as u64,
             &relocs,
             |rva| mem.read::<u32>(image_base.wrapping_add(rva)),
             |rva, v| writes.push((image_base.wrapping_add(rva), v)),
@@ -131,6 +138,20 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     }
 
     let imports = read_imports(&f, mem, image_base);
+    // x64: every non-leaf function's start, from the exception directory.
+    let mut func_starts: Vec<u32> =
+        match f.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::EXCEPTION) {
+            Some(dir) if f.bits == 64 => dir
+                .as_slice(mem.slice_all(image_base))
+                .map(|s| exe::runtime_functions(s))
+                .unwrap_or_default()
+                .iter()
+                .map(|rf| image_base + rf.BeginAddress)
+                .collect(),
+            _ => Vec::new(),
+        };
+    func_starts.sort();
+    func_starts.dedup();
     let code = code_range.clone().unwrap();
 
     // Exported functions are entry points (a DLL is mostly reached through them).
@@ -166,8 +187,8 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
         let image = mem.slice_all(image_base);
         if let Some(relocs) = dir.as_slice(image) {
             exe::apply_relocs(
-                image_base,
-                image_base,
+                image_base as u64,
+                image_base as u64,
                 relocs,
                 |rva| {
                     relocated.push(image_base.wrapping_add(rva));
@@ -239,14 +260,15 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
         image_size: f.opt_header.SizeOfImage,
         writable,
         is_dll: f.header.Characteristics.contains(exe::pe::IMAGE_FILE::DLL),
+        bits: f.bits,
+        func_starts,
     }
 }
 
-fn is_data(dll: &str, func: &str) -> bool {
-    if dll == "msvcrt" {
-        return matches!(func, "_adjust_fdiv" | "_acmdln");
-    }
-    false
+/// An import of a variable (msvcrt's `_acmdln`, ...): the loader points its slot at the
+/// variable (see winapi's data_imports).
+pub fn is_data(dll: &str, func: &str) -> bool {
+    winapi::is_data_export(dll, func)
 }
 
 /// Read the file's imported symbols.
@@ -265,7 +287,9 @@ fn read_imports(pe_file: &exe::PE, mem: &Memory, image_base: u32) -> Vec<Import>
         let name = name
             .rsplit_once('.')
             .map_or(name.as_str(), |(stem, _)| stem);
-        for (addr, entry) in imp.iat_iter(image) {
+        let name = crate::layout::winapi_dll(name);
+        let name = name.as_str();
+        for (addr, entry) in imp.iat_iter(image, pe_file.bits) {
             let func = match entry.as_import_symbol(image) {
                 exe::ImportSymbol::Name(name) => std::str::from_utf8(name).unwrap().to_string(),
                 exe::ImportSymbol::Ordinal(n) => format!("ordinal{n}"),

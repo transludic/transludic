@@ -28,10 +28,13 @@ impl Heap {
     }
 
     pub fn alloc(&self, mem: &mut Memory, size: u32) -> u32 {
-        self.freelist
-            .borrow_mut()
-            .alloc(mem, size)
+        self.try_alloc(mem, size)
             .unwrap_or_else(|| panic!("heap size {:x} oom {:x}", self.size, size))
+    }
+
+    /// `alloc`, or None when the heap is full (malloc's NULL).
+    pub fn try_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
+        self.freelist.borrow_mut().alloc(mem, size)
     }
 
     /// The size the block at `addr` was allocated with.

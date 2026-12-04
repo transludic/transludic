@@ -1,0 +1,194 @@
+//! ws2_32.dll (Winsock 2): no network. WSAStartup fails, so programs run without networking
+//! (a game then plays locally); anything that gets further fails as a network that is down.
+
+#![allow(non_snake_case, unused_variables)]
+
+use runtime::Context;
+
+const WSASYSNOTREADY: i32 = 10091;
+const WSAENETDOWN: i32 = 10050;
+const WSAHOST_NOT_FOUND: i32 = 11001;
+/// INVALID_SOCKET and SOCKET_ERROR: all ones (sign-extended to 64 bits for x64 code).
+const FAIL: i32 = -1;
+
+#[win32_derive::dllexport]
+pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> i32 {
+    log::warn!("WSAStartup: no network");
+    WSASYSNOTREADY
+}
+#[win32_derive::dllexport]
+pub fn WSACleanup(_ctx: &mut Context) -> i32 {
+    0
+}
+#[win32_derive::dllexport]
+pub fn WSAGetLastError(_ctx: &mut Context) -> i32 {
+    WSAENETDOWN
+}
+#[win32_derive::dllexport]
+pub fn WSASetLastError(_ctx: &mut Context, iError: i32) {}
+#[win32_derive::dllexport]
+pub fn WSAIoctl(
+    _ctx: &mut Context,
+    s: u32,
+    dwIoControlCode: u32,
+    lpvInBuffer: u32,
+    cbInBuffer: u32,
+    lpvOutBuffer: u32,
+    cbOutBuffer: u32,
+    lpcbBytesReturned: u32,
+    lpOverlapped: u32,
+    lpCompletionRoutine: u32,
+) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn socket(_ctx: &mut Context, af: i32, ty: i32, protocol: i32) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn closesocket(_ctx: &mut Context, s: u32) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn bind(_ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn connect(_ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn listen(_ctx: &mut Context, s: u32, backlog: i32) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn accept(_ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn send(_ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn recv(_ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn sendto(
+    _ctx: &mut Context,
+    s: u32,
+    buf: u32,
+    len: i32,
+    flags: i32,
+    to: u32,
+    tolen: i32,
+) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn recvfrom(
+    _ctx: &mut Context,
+    s: u32,
+    buf: u32,
+    len: i32,
+    flags: i32,
+    from: u32,
+    fromlen: u32,
+) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn select(
+    _ctx: &mut Context,
+    nfds: i32,
+    readfds: u32,
+    writefds: u32,
+    exceptfds: u32,
+    timeout: u32,
+) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn __WSAFDIsSet(_ctx: &mut Context, fd: u32, set: u32) -> i32 {
+    0
+}
+#[win32_derive::dllexport]
+pub fn ioctlsocket(_ctx: &mut Context, s: u32, cmd: i32, argp: u32) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn setsockopt(
+    _ctx: &mut Context,
+    s: u32,
+    level: i32,
+    optname: i32,
+    optval: u32,
+    optlen: i32,
+) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn getsockopt(
+    _ctx: &mut Context,
+    s: u32,
+    level: i32,
+    optname: i32,
+    optval: u32,
+    optlen: u32,
+) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn getsockname(_ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn getpeername(_ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn htons(_ctx: &mut Context, hostshort: u32) -> u32 {
+    (hostshort as u16).swap_bytes() as u32
+}
+#[win32_derive::dllexport]
+pub fn ntohs(_ctx: &mut Context, netshort: u32) -> u32 {
+    (netshort as u16).swap_bytes() as u32
+}
+#[win32_derive::dllexport]
+pub fn gethostname(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
+    let host = b"localhost\0";
+    if (namelen as usize) < host.len() {
+        return FAIL;
+    }
+    ctx.memory[name..][..host.len()].copy_from_slice(host);
+    0
+}
+#[win32_derive::dllexport]
+pub fn gethostbyname(_ctx: &mut Context, name: u32) -> u32 {
+    0
+}
+#[win32_derive::dllexport]
+pub fn getaddrinfo(
+    _ctx: &mut Context,
+    pNodeName: u32,
+    pServiceName: u32,
+    pHints: u32,
+    ppResult: u32,
+) -> i32 {
+    WSAHOST_NOT_FOUND
+}
+#[win32_derive::dllexport]
+pub fn freeaddrinfo(_ctx: &mut Context, pAddrInfo: u32) {}
+#[win32_derive::dllexport]
+pub fn getnameinfo(
+    _ctx: &mut Context,
+    pSockaddr: u32,
+    SockaddrLength: i32,
+    pNodeBuffer: u32,
+    NodeBufferSize: u32,
+    pServiceBuffer: u32,
+    ServiceBufferSize: u32,
+    Flags: i32,
+) -> i32 {
+    WSAHOST_NOT_FOUND
+}

@@ -1,0 +1,330 @@
+//! The C runtime, msvcrt.dll, as builtins (see x64/PLAN.md, "C runtime"). Its functions take
+//! and return guest pointers, so everything a program can see lives in guest memory: FILE
+//! structures, errno, the environment, struct tm, jmp_buf contents, heap blocks. Host-side state
+//! (`State`) only holds what msvcrt keeps private: file descriptors, handler tables, and where
+//! its guest blocks are. Behaviour follows Microsoft's documentation and, where it says
+//! nothing, what Windows does in Wine's msvcrt conformance tests (and Wine's msvcrt). No Wine
+//! code is used; printf, scanf and qsort are ports of FreeBSD's libc, exp/log/pow of Arm's
+//! optimized-routines (see each file).
+//!
+//! The same Rust serves 32-bit and 64-bit programs: pointers are guest addresses (below 4 GB),
+//! read and written at the program's pointer size (`ptr_size`); variadic functions read their
+//! arguments through `Args`.
+
+mod heap;
+mod math;
+mod musl;
+mod musl_data;
+mod printf;
+mod qsort;
+mod scanf;
+mod setjmp;
+mod startup;
+mod stdio;
+mod string;
+mod time;
+
+pub use heap::*;
+pub use math::*;
+pub use printf::*;
+pub use qsort::*;
+pub use scanf::*;
+pub use setjmp::*;
+pub use startup::*;
+pub use stdio::*;
+pub use string::*;
+pub use time::*;
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+
+use runtime::{Cont, Context, RETURN_FROM_X86_ADDR32};
+
+use crate::kernel32;
+
+/// msvcrt's variables (data exports): their import slots hold the variable's address (see
+/// crate::data_imports).
+pub const DATA_EXPORTS: &[&str] = &[
+    "_acmdln",
+    "_wcmdln",
+    "__initenv",
+    "_environ",
+    "__argc",
+    "__argv",
+    "_fmode",
+    "_commode",
+    "_sys_nerr",
+    "_iob",
+    "_adjust_fdiv",
+    "__mb_cur_max",
+];
+
+/// Host-side C runtime state, for the whole process.
+#[derive(Default)]
+struct State {
+    /// Guest storage of data exports and other blocks allocated once, by name.
+    blocks: HashMap<&'static str, u32>,
+    /// Per-thread guest block (see `Tls`), by thread id.
+    threads: HashMap<u32, u32>,
+    /// Per-thread rand() and strtok() state, by thread id.
+    rand: HashMap<u32, u32>,
+    strtok: HashMap<u32, u32>,
+    /// atexit/_onexit functions, in registration order.
+    onexit: Vec<u32>,
+    /// The program's math error handler (__setusermatherr), 0 if none.
+    matherr: u32,
+    signals: HashMap<i32, u32>,
+    /// The environment ("NAME=value"), as _putenv leaves it.
+    env: Vec<Vec<u8>>,
+    /// _controlfp's control word.
+    control_word: u32,
+    /// File descriptors (lowio): index = fd.
+    fds: Vec<Option<stdio::Fd>>,
+    /// FILE structures in use beyond the _iob array (fopen'ed after its 20 are taken).
+    extra_files: Vec<u32>,
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+
+/// The C runtime's host state. Never held while guest code runs (callbacks): the guest may
+/// call back into msvcrt.
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap()
+}
+
+/// Bytes in a guest pointer.
+fn ptr_size(ctx: &Context) -> u32 {
+    if ctx.cpu.long_mode() { 8 } else { 4 }
+}
+
+fn read_ptr(ctx: &Context, addr: u32) -> u32 {
+    ctx.memory.read::<u32>(addr)
+}
+
+fn write_ptr(ctx: &mut Context, addr: u32, value: u32) {
+    if ctx.cpu.long_mode() {
+        ctx.memory.write::<u64>(addr, value as u64);
+    } else {
+        ctx.memory.write::<u32>(addr, value);
+    }
+}
+
+/// Zeroed guest memory from the process heap (for blocks that live as long as the process).
+fn galloc(ctx: &mut Context, size: u32) -> u32 {
+    let addr = kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, size.max(1));
+    ctx.memory[addr..][..size as usize].fill(0);
+    addr
+}
+
+/// A NUL-terminated copy of `bytes` in guest memory.
+fn gstr(ctx: &mut Context, bytes: &[u8]) -> u32 {
+    let addr = galloc(ctx, bytes.len() as u32 + 1);
+    ctx.memory[addr..][..bytes.len()].copy_from_slice(bytes);
+    addr
+}
+
+/// A guest block allocated once, the first time it is asked for, and set up by `init`.
+fn block(
+    ctx: &mut Context,
+    name: &'static str,
+    size: u32,
+    init: impl FnOnce(&mut Context, u32),
+) -> u32 {
+    if let Some(&addr) = state().blocks.get(name) {
+        return addr;
+    }
+    let addr = galloc(ctx, size);
+    init(ctx, addr);
+    state().blocks.insert(name, addr);
+    addr
+}
+
+/// A constant guest string (setlocale's result, math function names), allocated once.
+fn static_str(ctx: &mut Context, s: &'static str) -> u32 {
+    block(ctx, s, s.len() as u32 + 1, |ctx, addr| {
+        ctx.memory[addr..][..s.len()].copy_from_slice(s.as_bytes())
+    })
+}
+
+/// The calling thread's guest block: errno and the buffers msvcrt returns pointers into.
+struct Tls;
+impl Tls {
+    const ERRNO: u32 = 0;
+    const DOSERRNO: u32 = 4;
+    /// struct tm (36 bytes) for gmtime/localtime.
+    const TM: u32 = 8;
+    /// asctime/ctime's 26 characters.
+    const ASCTIME: u32 = 48;
+    /// strerror's message.
+    const STRERROR: u32 = 80;
+    const SIZE: u32 = 192;
+}
+
+fn tls(ctx: &mut Context) -> u32 {
+    let id = ctx.thread_id;
+    if let Some(&addr) = state().threads.get(&id) {
+        return addr;
+    }
+    let addr = galloc(ctx, Tls::SIZE);
+    state().threads.insert(id, addr);
+    addr
+}
+
+fn set_errno(ctx: &mut Context, err: i32) {
+    let at = tls(ctx) + Tls::ERRNO;
+    ctx.memory.write::<i32>(at, err);
+}
+
+const ENOENT: i32 = 2;
+const EBADF: i32 = 9;
+const EACCES: i32 = 13;
+const EEXIST: i32 = 17;
+const ENOMEM: i32 = 12;
+const EINVAL: i32 = 22;
+const EDOM: i32 = 33;
+const ERANGE: i32 = 34;
+const ENOTEMPTY: i32 = 41;
+
+/// errno for a host I/O error.
+fn io_errno(err: &std::io::Error) -> i32 {
+    use std::io::ErrorKind::*;
+    match err.kind() {
+        NotFound => ENOENT,
+        PermissionDenied => EACCES,
+        AlreadyExists => EEXIST,
+        DirectoryNotEmpty => ENOTEMPTY,
+        _ => EINVAL,
+    }
+}
+
+/// Call a cdecl function of the program (qsort's comparator, atexit functions, handlers) and
+/// return its int result. 32-bit cdecl callees leave their arguments on the stack, which
+/// `call_guest` (stdcall) doesn't expect.
+fn call_cdecl(ctx: &mut Context, f: u32, args: &[u32]) -> i32 {
+    let cont: Cont = ctx.indirect32(f);
+    if ctx.cpu.long_mode() {
+        return ctx.call_guest(cont, args) as i32;
+    }
+    let esp = ctx.cpu.regs.esp;
+    for &arg in args.iter().rev() {
+        ctx.push32(arg);
+    }
+    // The callee's `ret` pops only the marker return address.
+    let after = ctx.cpu.regs.esp;
+    ctx.push32(RETURN_FROM_X86_ADDR32);
+    ctx.cpu_loop(cont, after);
+    ctx.cpu.regs.esp = esp;
+    ctx.cpu.regs.eax as i32
+}
+
+/// The storage of a data export, allocated and initialized the first time a module imports
+/// it. None if msvcrt has no such variable.
+pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
+    let ps = ptr_size(ctx);
+    Some(match name {
+        "_acmdln" => {
+            let cmd = kernel32::lock().command_line.command_line_8;
+            block(ctx, "_acmdln", ps, |ctx, a| write_ptr(ctx, a, cmd))
+        }
+        "_wcmdln" => {
+            let cmd = kernel32::lock().command_line.command_line_16;
+            block(ctx, "_wcmdln", ps, |ctx, a| write_ptr(ctx, a, cmd))
+        }
+        "__initenv" => {
+            let env = environ_array(ctx);
+            block(ctx, "__initenv", ps, |ctx, a| write_ptr(ctx, a, env))
+        }
+        "_environ" => {
+            let env = environ_array(ctx);
+            block(ctx, "_environ", ps, |ctx, a| write_ptr(ctx, a, env))
+        }
+        "__argc" => {
+            let (argc, _) = startup::args(ctx);
+            block(ctx, "__argc", 4, |ctx, a| ctx.memory.write::<u32>(a, argc))
+        }
+        "__argv" => {
+            let (_, argv) = startup::args(ctx);
+            block(ctx, "__argv", ps, |ctx, a| write_ptr(ctx, a, argv))
+        }
+        // "The default setting of _fmode is _O_TEXT" (Microsoft's documentation).
+        "_fmode" => block(ctx, "_fmode", 4, |ctx, a| {
+            ctx.memory.write::<u32>(a, 0x4000)
+        }),
+        "_commode" => block(ctx, "_commode", 4, |_, _| {}),
+        "_adjust_fdiv" => block(ctx, "_adjust_fdiv", 4, |_, _| {}),
+        "__mb_cur_max" => block(ctx, "__mb_cur_max", 4, |ctx, a| {
+            ctx.memory.write::<u32>(a, 1)
+        }),
+        "_sys_nerr" => block(ctx, "_sys_nerr", 4, |ctx, a| {
+            ctx.memory.write::<u32>(a, string::SYS_NERR)
+        }),
+        "_iob" => stdio::iob(ctx),
+        _ => return None,
+    })
+}
+
+/// The environment as a guest char*[] (NULL-terminated), rebuilt after each _putenv.
+fn environ_array(ctx: &mut Context) -> u32 {
+    if let Some(&a) = state().blocks.get("environ") {
+        return a;
+    }
+    let env = state().env.clone();
+    let ps = ptr_size(ctx);
+    let arr = galloc(ctx, ps * (env.len() as u32 + 1));
+    for (i, var) in env.iter().enumerate() {
+        let s = gstr(ctx, var);
+        write_ptr(ctx, arr + ps * i as u32, s);
+    }
+    state().blocks.insert("environ", arr);
+    if let Some(&var) = state().blocks.get("_environ") {
+        write_ptr(ctx, var, arr);
+    }
+    arr
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn __p__fmode(ctx: &mut Context) -> u32 {
+    data_export(ctx, "_fmode").unwrap()
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn __p__commode(ctx: &mut Context) -> u32 {
+    data_export(ctx, "_commode").unwrap()
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn _errno(ctx: &mut Context) -> u32 {
+    tls(ctx) + Tls::ERRNO
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn __doserrno(ctx: &mut Context) -> u32 {
+    tls(ctx) + Tls::DOSERRNO
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn _XcptFilter(_ctx: &mut Context) {
+    todo!()
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn _except_handler3(_ctx: &mut Context) {
+    todo!()
+}
+
+/// _ftol: convert st(0) to a 64-bit integer in edx:eax, truncating, and pop it. Its argument
+/// is on the x87 stack (tc --functions inlines it at call sites; this serves the rest).
+#[win32_derive::dllexport(cdecl)]
+pub fn _ftol(ctx: &mut Context) -> u32 {
+    let t = ctx.cpu.fpu.get(0).trunc();
+    ctx.cpu.fpu.pop();
+    let v: i64 = if t >= -9.223372036854776e18 && t < 9.223372036854776e18 {
+        t as i64
+    } else {
+        i64::MIN
+    };
+    ctx.cpu.regs.edx = (v >> 32) as u32;
+    v as u32
+}
