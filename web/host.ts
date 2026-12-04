@@ -981,7 +981,18 @@ async function main() {
   // Before anything can fail, so the failure is reported.
   const telemetry = params.has("telemetry") ? new Telemetry("./__telemetry") : undefined;
 
-  const name = params.get("exe") ?? "mine";
+  if (!params.has("exe")) {
+    // No program named (a bookmark or home-screen icon of the bare page): a list of the games
+    // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"]];
+    const keep = params.toString();
+    document.body.innerHTML =
+      `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +
+      games.map(([exe, title]) => `<p><a style="color:#8cf" href="?exe=${exe}${keep ? `&${keep}` : ""}">${title}</a></p>`).join("") +
+      `</div>`;
+    return;
+  }
+  const name = params.get("exe")!;
   const program = PROGRAMS.get(name);
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
   // against a limit per process, and reserves address space for the maximum when it can't use a
