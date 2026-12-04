@@ -22,7 +22,8 @@
 //!
 //! **Self-test.** `THESEUS_FAIL_TEST=<kind>[@<seconds>]` provokes a failure that long after start
 //! (default 5 s), the next time the program polls for messages: unknown-addr (a dispatch to an
-//! address with no code), panic, exit, fatal, stack (unbounded host recursion), trap, oom.
+//! address with no code), panic, exit, fatal, stack (unbounded host recursion), trap, oom,
+//! guest-range (a guest read past the guest memory: natively reported by guard_guest).
 
 use std::cell::Cell;
 use std::fmt::Write;
@@ -406,6 +407,13 @@ fn fail_test(ctx: &mut Context) {
             #[cfg(not(target_family = "wasm"))]
             std::process::abort();
         }
+        "guest-range" => {
+            // A guest read 16 MB past the guest memory: natively the guard (guard_guest)
+            // reports it; on the web it reads the host's own memory.
+            let addr = runtime::GUEST_SIZE as u32 + (16 << 20);
+            let v = ctx.memory.read::<u32>(std::hint::black_box(addr));
+            log::warn!("THESEUS_FAIL_TEST guest-range: read {v:#x} at {addr:#x}");
+        }
         "oom" => {
             // Reserved, never touched: wasm memory grows to its limit without using the pages.
             let mut hold = Vec::new();
@@ -454,38 +462,25 @@ fn crash_context() -> (u32, u32) {
 /// behind it (runtime memory.rs). On the web such an access lands in the host's own memory past
 /// the guest's (or traps past the wasm memory), so a native run catches what a web run would
 /// corrupt silently. The fault is reported as a failure of kind "guest-range" with the guest
-/// address, then the program aborts. THESEUS_GUARD=0 turns it off; THESEUS_GUARD=null also
-/// faults on the null page (Windows would; translated code otherwise reads zeros there).
+/// address, then the program aborts. THESEUS_GUARD=0 turns it off. (The null page can't be
+/// guarded the same way: the allocation doesn't start on a page boundary.)
 #[cfg(target_os = "linux")]
 pub fn guard_guest(mem: &Memory) {
-    let mode = host::env_var("THESEUS_GUARD").unwrap_or_default();
-    if mode == "0" {
+    if host::env_var("THESEUS_GUARD").as_deref() == Some("0") {
         return;
     }
     let page = 0x1000usize;
     let base = mem.as_ptr() as usize;
-    let lo = (mem.bytes.len() + (64 << 10) + page - 1) & !(page - 1);
-    let hi = 1usize << 32;
-    let mut ranges = vec![(lo, hi)];
-    if mode == "null" {
-        ranges.push((0, page));
+    // Host addresses, page aligned, inside the allocation.
+    let from = (base + mem.bytes.len() + (64 << 10) + page - 1) & !(page - 1);
+    let to = (base + (1usize << 32)) & !(page - 1);
+    // Safety: whole pages inside the guest memory's own allocation, which nothing else uses.
+    let r = unsafe { libc::mprotect(from as *mut libc::c_void, to - from, libc::PROT_NONE) };
+    if r != 0 {
+        log::warn!("guest memory guard: mprotect failed");
+        return;
     }
-    for &(from, to) in &ranges {
-        // Safety: inside the guest memory's own allocation, page aligned (the allocation is
-        // mmap'd, page aligned, being 4 GiB).
-        let r = unsafe {
-            libc::mprotect(
-                (base + from) as *mut libc::c_void,
-                to - from,
-                libc::PROT_NONE,
-            )
-        };
-        if r != 0 {
-            log::warn!("guest memory guard: mprotect failed");
-            return;
-        }
-    }
-    *GUARD.lock().unwrap() = Some((base, ranges));
+    *GUARD.lock().unwrap() = Some((base, vec![(from - base, to - base)]));
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_segv as *const () as usize;
@@ -514,14 +509,10 @@ extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_v
     });
     if let Some(off) = hit {
         ENDED.store(true, Ordering::Relaxed);
-        let what = if off < 0x1000 {
-            "the null page"
-        } else {
-            "past the guest memory (runtime GUEST_SIZE)"
-        };
+        let what = "past the guest memory (runtime GUEST_SIZE)";
         report_failure(
             "guest-range",
-            &format!(",\"addr\":{off},\"msg\":\"guest access at {off:#x}: {what}\""),
+            &format!(",\"addr\":\"{off:#x}\",\"msg\":\"guest access at {off:#x}: {what}\""),
         );
         unsafe { libc::abort() };
     }
