@@ -20,8 +20,10 @@ fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed={VAR}");
-    // The setting file may not exist, and a missing file would rerun this script on every build;
-    // the package's directory always does (and the script is cheap).
+    // The setting file may not exist, and a missing file would rerun this script, and so rebuild
+    // winapi, on every build. The package's directory always exists: a change to any file in it
+    // reruns the script and rebuilds winapi, as a change to its sources or Cargo.toml would anyway
+    // (README.md is the one other file there).
     println!("cargo:rerun-if-changed={}", manifest.display());
 
     let entries: Vec<(String, PathBuf)> = match std::env::var_os(VAR) {
@@ -92,7 +94,7 @@ pub const EXTERN_DIRS: &[(&str, &str)] = &[
 {dirs}];
 "
     );
-    // Rewritten only when it changes, so rerunning this script doesn't rebuild anything.
+    // Rewritten only when it changes (rustc's dependency tracking sees the file).
     if std::fs::read_to_string(&out).ok().as_deref() != Some(glue.as_str()) {
         std::fs::write(&out, glue).unwrap();
     }

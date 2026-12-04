@@ -84,7 +84,8 @@ Then:
 
 ## Using one from a program
 
-Only `tc --layout` programs (multi-module programs with a program crate) use extern modules.
+Only `tc --layout` programs (multi-module programs with a program crate) use extern modules; a
+single exe translated without a layout gets winapi's DLLs only.
 
 - A program that imports the DLL statically gets its functions as builtins, and its `EXPORTS`
   as dynamic exports, as for winapi's DLLs.
@@ -120,17 +121,19 @@ fails, and WSAGetLastError stays winapi's.
 - A program crate's `builtins.rs` generated while a module is used names it
   (`winapi::ext::<name>::...`), and so do the translated program's out/ directories: don't commit
   them for such a program.
-- `win32/winapi/extern-check.sh` warns when a configured module directory is in the checkout and
+- `extern-builtins-check.sh` warns when a configured module directory is in the checkout and
   not ignored, when a tracked or staged file has the content of a module file, when tracked files
   call extern builtins (`winapi::ext::<name>::`), or when the setting file is tracked.
   build-wasm.sh runs it on each build. As a pre-commit hook, it refuses such a commit:
 
   ```
-  printf '#!/bin/sh\nexec win32/winapi/extern-check.sh --strict\n' > "$(git rev-parse --git-common-dir)/hooks/pre-commit"
+  printf '#!/bin/sh\n[ -f extern-builtins-check.sh ] || exit 0\nexec bash extern-builtins-check.sh --strict\n' \
+      > "$(git rev-parse --git-common-dir)/hooks/pre-commit"
   chmod +x "$(git rev-parse --git-common-dir)/hooks/pre-commit"
   ```
 
-  (The hooks directory is shared by all worktrees of the repository.)
+  (The hooks directory is shared by all worktrees of the repository; one without the script
+  commits unchecked.)
 
 ## The test: win32/tests/exthello
 
