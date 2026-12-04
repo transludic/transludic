@@ -38,6 +38,14 @@ void main() {
   gl_Position = vec4(p, 0.0, 1.0);
 }`;
 
+/** Keep a copy of a surface's last pixels (and palette), to upload again after a lost context
+ * (the program's buffer may be reused by then). Into the same arrays each frame. */
+function keep(s: Surface, pixels: Uint8Array, palette?: Uint8Array) {
+  const last = s.last?.pixels.length === pixels.length && !!s.last.palette === !!palette ? s.last : (s.last = { pixels: new Uint8Array(pixels.length), ...(palette ? { palette: new Uint8Array(palette.length) } : {}) });
+  last.pixels.set(pixels);
+  if (palette) last.palette!.set(palette);
+}
+
 export const SCALERS = ["sharp", "pixel", "smooth", "xbr", "scalefx", "mmpx", "crt", "fsr"];
 
 export class Presenter {
@@ -103,9 +111,8 @@ export class Presenter {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   }
 
-  /** After a lost context: all objects are gone. Make the surfaces' textures again, with the
-   * pixels the program's surfaces hold now (views of its memory: a game showing a still screen
-   * draws no new frame), and show the last surface. */
+  /** After a lost context: all objects are gone. Make the surfaces' textures again, with their
+   * last pixels (a game showing a still screen draws no new frame), and show the last surface. */
   private restore() {
     this.programs.clear();
     this.targets.clear();
@@ -129,8 +136,7 @@ export class Presenter {
   /** RGBA pixels (a view of wasm memory, read now). */
   setRgba(id: number, pixels: Uint8Array) {
     const gl = this.gl, s = this.surfaces.get(id)!;
-    // (The view, not a copy: what the program's surface holds, to upload again after a lost context.)
-    s.last = { pixels };
+    keep(s, pixels);
     gl.bindTexture(gl.TEXTURE_2D, s.rgba.tex);
     this.upload(pixels, (data) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, s.w, s.h, gl.RGBA, gl.UNSIGNED_BYTE, data));
   }
@@ -139,7 +145,7 @@ export class Presenter {
    * memory, read now): the colors are looked up here, into the surface's RGBA texture. */
   setIndexed(id: number, pixels: Uint8Array, palette: Uint8Array) {
     const gl = this.gl, s = this.surfaces.get(id)!;
-    s.last = { pixels, palette };
+    keep(s, pixels, palette);
     s.index ??= this.texture(s.w, s.h, gl.R8UI);
     s.palette ??= this.texture(256, 1, gl.RGBA8);
     gl.bindTexture(gl.TEXTURE_2D, s.index.tex);
