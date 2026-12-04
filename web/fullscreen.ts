@@ -1,9 +1,9 @@
-// Full screen while playing: the page (its root, so the game's canvas, which a GL game replaces,
-// and the on-screen controls and menu stay in it) goes full screen at the first tap, click or key,
-// which browsers require (on the hosted site that's the start screen's tap), and again at the
-// next one after the player left it (Safari's ✕, Escape) while the setting is on. The menu's
-// "Full screen" button turns the setting on or off, remembered (localStorage); ?fullscreen=0 turns
-// it off for this visit. Where the page can't go full screen (iPhone Safari, and an installed
+// Full screen only when the player asks: the menu's "Full screen" button turns it on or off and
+// the choice is remembered (localStorage). While it's on, a later visit goes full screen at its
+// first tap, click or key, which browsers require. Leaving full screen any other way (Safari's ✕,
+// Escape) turns the setting off, so the page never re-enters it on its own. The page is its root,
+// so the game's canvas (which a GL game replaces), the on-screen controls and the menu stay in it.
+// ?fullscreen=0 turns it off for this visit. Where the page can't go full screen (iPhone Safari, and an installed
 // home-screen app, which has no browser UI to hide anyway) nothing happens.
 //
 // The canvases follow the size change by themselves (screen.ts trackDevicePixels, a
@@ -33,13 +33,13 @@ export function canFullscreen(): boolean {
   return !!api().request && (doc.fullscreenEnabled ?? doc.webkitFullscreenEnabled ?? true) !== false;
 }
 
-/** The remembered setting (on unless turned off), and ?fullscreen=0 for this visit. */
+/** The remembered setting (off unless the player turned it on), and ?fullscreen=0 for this visit. */
 export function fullscreenWanted(): boolean {
   if (new URLSearchParams(location.search).get("fullscreen") === "0") return false;
   try {
-    return localStorage.getItem(KEY) !== "off";
+    return localStorage.getItem(KEY) === "on";
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -63,22 +63,30 @@ export async function setFullscreen(on: boolean, remember = true): Promise<void>
   }
 }
 
-/** Go full screen at each gesture while it's wanted and the page isn't (the first tap, and again
- * after the player left it). Called before anything waits for the player's first tap (host.ts
+/** While the setting is on, go full screen at the visit's first gesture (once). Leaving full
+ * screen turns the setting off. Called before anything waits for the player's first tap (host.ts
  * main, before the hosted start screen). */
 export function setupFullscreen() {
   if (!canFullscreen()) return;
+  const types = ["pointerup", "click", "keyup"];
   const gesture = (e: Event) => {
     // Not from the page's own menu (its button toggles it).
     if ((e.target as Element | null)?.closest?.(".tmenu, .tmenu-button, .tmenu-note")) return;
-    // Escape is how a desktop browser leaves full screen: its key-up mustn't enter it again.
-    if (e instanceof KeyboardEvent && e.code === "Escape") return;
+    for (const type of types) window.removeEventListener(type, gesture, { capture: true });
     if (fullscreenWanted() && !isFullscreen()) setFullscreen(true, false);
   };
   // Capture: before anything else handles the gesture (the hosted start screen's tap too), and in
   // the gesture's own task, as browsers require. pointerup/click/keyup: Safari counts the end of
   // a tap or key as the activation.
-  for (const type of ["pointerup", "click", "keyup"]) window.addEventListener(type, gesture, { capture: true });
+  for (const type of types) window.addEventListener(type, gesture, { capture: true });
+  // The player left full screen (✕, Escape, or the menu's button, which already stored "off").
+  onFullscreenChange((on) => {
+    if (!on) {
+      try {
+        localStorage.setItem(KEY, "off");
+      } catch {}
+    }
+  });
 }
 
 /** Call `f` when the page enters or leaves full screen. */
