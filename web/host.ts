@@ -568,6 +568,8 @@ class Host implements exe.WasmHost {
         const starts: number[] = ((globalThis as any).threadStarts ??= []);
         if (starts.length === 0) this.mark("thread-start", ms);
         if (starts.length < 1000) starts.push(Math.round(ms * 10) / 10);
+        // ?parkthreads (a measurement): each one's start time on the console too.
+        if (threadName.startsWith("parked")) console.log(`${threadName}: started in ${Math.round(ms)} ms`);
       } else this.onMessage(e);
     };
     w.onerror = (e) => {
