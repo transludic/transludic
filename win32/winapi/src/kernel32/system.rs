@@ -114,23 +114,6 @@ pub fn OpenFileMappingW(
 }
 
 #[win32_derive::dllexport]
-pub fn MapViewOfFile(
-    ctx: &mut Context,
-    hFileMappingObject: u32,
-    dwDesiredAccess: u32,
-    dwFileOffsetHigh: u32,
-    dwFileOffsetLow: u32,
-    dwNumberOfBytesToMap: u32,
-) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
 pub fn VerSetConditionMask(
     _ctx: &mut Context,
     ConditionMask: u32,

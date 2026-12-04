@@ -26,20 +26,55 @@ pub fn GetEnvironmentStrings(_ctx: &mut Context) -> u32 {
     addr
 }
 
+/// An empty block, as GetEnvironmentStrings's (the UCRT needs one: it has no ANSI fallback).
 #[win32_derive::dllexport]
-pub fn GetEnvironmentStringsW(_ctx: &mut Context) -> u32 {
-    // Returning 0 pushes the CRT towards the ANSI fallback (GetEnvironmentStrings).
-    stub!(0)
+pub fn GetEnvironmentStringsW(ctx: &mut Context) -> u32 {
+    let addr = lock().process_heap.alloc(&mut ctx.memory, 4);
+    ctx.memory[addr..][..4].fill(0);
+    addr
+}
+
+/// The guest's environment variables: what the program set, else what's passed as
+/// THESEUS_ENV_<name> (see host::env_var). The host's own variables (PATH, TEMP...) mean
+/// nothing to Windows code. Names are case-insensitive.
+static SET_VARS: std::sync::Mutex<Option<std::collections::HashMap<String, Option<String>>>> =
+    std::sync::Mutex::new(None);
+
+pub fn env_get(name: &str) -> Option<String> {
+    let key = name.to_ascii_uppercase();
+    if let Some(v) = SET_VARS.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
+        return v.clone();
+    }
+    host::env_var(&format!("THESEUS_ENV_{name}"))
+}
+
+pub fn env_set(name: &str, value: Option<String>) {
+    SET_VARS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(name.to_ascii_uppercase(), value);
 }
 
 #[win32_derive::dllexport]
 pub fn GetEnvironmentVariableA(
-    _ctx: &mut Context,
-    _lpName: Ptr<u8>,
-    _lpBuffer: Ptr<u8>,
-    _nSize: u32,
+    ctx: &mut Context,
+    lpName: Ptr<u8>,
+    lpBuffer: Ptr<u8>,
+    nSize: u32,
 ) -> u32 {
-    stub!(lock().environ.get())
+    let name = ctx.memory.read_str(lpName.addr).to_string();
+    let Some(value) = env_get(&name) else {
+        crate::kernel32::set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
+        return 0;
+    };
+    let b = value.as_bytes();
+    if b.len() as u32 >= nSize {
+        return b.len() as u32 + 1; // the size needed, with the terminator
+    }
+    ctx.memory[lpBuffer.addr..][..b.len()].copy_from_slice(b);
+    ctx.memory.write::<u8>(lpBuffer.addr + b.len() as u32, 0);
+    b.len() as u32
 }
 
 #[win32_derive::dllexport]

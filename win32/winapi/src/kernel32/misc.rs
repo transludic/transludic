@@ -48,8 +48,11 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
 }
 
 #[win32_derive::dllexport]
-pub fn SetEnvironmentVariableA(_ctx: &mut Context, _lpName: Ptr<u8>, _lpValue: Ptr<u8>) -> bool {
-    stub!(true)
+pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<u8>) -> bool {
+    let name = ctx.memory.read_str(lpName.addr).to_string();
+    let value = (lpValue.addr != 0).then(|| ctx.memory.read_str(lpValue.addr).to_string());
+    super::env_set(&name, value);
+    true
 }
 
 #[win32_derive::dllexport]

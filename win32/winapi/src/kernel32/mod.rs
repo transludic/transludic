@@ -15,6 +15,7 @@ mod sync;
 mod system;
 mod thread;
 mod time;
+mod vista;
 mod wide;
 
 pub use dll::*;
@@ -34,4 +35,8 @@ pub use sync::*;
 pub use system::*;
 pub use thread::*;
 pub use time::*;
+pub use vista::*;
 pub use wide::*;
+
+mod unimpl;
+pub use unimpl::*;
