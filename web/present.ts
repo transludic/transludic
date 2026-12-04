@@ -20,7 +20,7 @@ type Image = { tex: WebGLTexture; w: number; h: number };
 type Target = Image & { fb: WebGLFramebuffer };
 
 /** A surface: its colors (RGBA, the scalers' input), and for 8-bit ones the indices and palette. */
-type Surface = { w: number; h: number; rgba: Target; index?: Image; palette?: Image };
+type Surface = { w: number; h: number; rgba: Target; index?: Image; palette?: Image; last?: { pixels: Uint8Array; palette?: Uint8Array } };
 
 /** A pass's input: an image, how it's sampled, and the sampler's name in the shader (Source if
  * none). */
@@ -38,6 +38,14 @@ void main() {
   gl_Position = vec4(p, 0.0, 1.0);
 }`;
 
+/** Keep a copy of a surface's last pixels (and palette), to upload again after a lost context
+ * (the program's buffer may be reused by then). Into the same arrays each frame. */
+function keep(s: Surface, pixels: Uint8Array, palette?: Uint8Array) {
+  const last = s.last?.pixels.length === pixels.length && !!s.last.palette === !!palette ? s.last : (s.last = { pixels: new Uint8Array(pixels.length), ...(palette ? { palette: new Uint8Array(palette.length) } : {}) });
+  last.pixels.set(pixels);
+  if (palette) last.palette!.set(palette);
+}
+
 export const SCALERS = ["sharp", "pixel", "smooth", "xbr", "scalefx", "mmpx", "crt", "fsr"];
 
 export class Presenter {
@@ -50,8 +58,8 @@ export class Presenter {
   private shown: Surface | undefined;
   /** Textures drawn into, by name: surfaces' colors and passes' outputs. */
   private targets = new Map<string, Target>();
-  private nearest: WebGLSampler;
-  private linear: WebGLSampler;
+  private nearest!: WebGLSampler;
+  private linear!: WebGLSampler;
   /** Whether float textures can be drawn into (ScaleFX keeps distances in its first passes). */
   private floatTargets: boolean;
   /** Whether WebGL rejected a view of shared memory (then uploads go through a copy). */
@@ -70,6 +78,25 @@ export class Presenter {
     if (!this.floatTargets && this.scaler === "scalefx") log("WebGL: no float render targets: ScaleFX keeps its distances in 8 bits");
     // Which path draws (the 2D canvas fallback says nothing), for a device's console.
     console.info(`present: WebGL2, scale=${this.scaler}, float targets ${this.floatTargets ? "yes" : "no"}`);
+    this.init();
+    // A lost context (the GPU reset, or the browser reclaiming memory while the page was in the
+    // background) comes back if the page asks (preventDefault): then everything here is made again,
+    // and the next frame the program draws fills the surfaces.
+    canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      log("WebGL: context lost");
+      console.warn("present: WebGL context lost");
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      this.restore();
+      log("WebGL: context restored");
+    });
+  }
+
+  /** The samplers and state every pass uses. */
+  private init() {
+    const gl = this.gl;
+    this.floatTargets = !!gl.getExtension("EXT_color_buffer_float");
     const sampler = (filter: number) => {
       const s = gl.createSampler()!;
       gl.samplerParameteri(s, gl.TEXTURE_MIN_FILTER, filter);
@@ -82,10 +109,22 @@ export class Presenter {
     this.linear = sampler(gl.LINEAR);
     gl.bindVertexArray(gl.createVertexArray()); // the triangle has no attributes
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    canvas.addEventListener("webglcontextlost", () => {
-      log("WebGL: context lost");
-      console.warn("present: WebGL context lost");
-    });
+  }
+
+  /** After a lost context: all objects are gone. Make the surfaces' textures again, with their
+   * last pixels (a game showing a still screen draws no new frame), and show the last surface. */
+  private restore() {
+    this.programs.clear();
+    this.targets.clear();
+    this.init();
+    for (const [id, s] of this.surfaces) {
+      s.rgba = this.target(`surface${id}`, s.w, s.h);
+      delete s.index;
+      delete s.palette;
+      if (s.last?.palette) this.setIndexed(id, s.last.pixels, s.last.palette);
+      else if (s.last) this.setRgba(id, s.last.pixels);
+    }
+    this.redraw();
   }
 
   createSurface(w: number, h: number): number {
@@ -97,6 +136,7 @@ export class Presenter {
   /** RGBA pixels (a view of wasm memory, read now). */
   setRgba(id: number, pixels: Uint8Array) {
     const gl = this.gl, s = this.surfaces.get(id)!;
+    keep(s, pixels);
     gl.bindTexture(gl.TEXTURE_2D, s.rgba.tex);
     this.upload(pixels, (data) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, s.w, s.h, gl.RGBA, gl.UNSIGNED_BYTE, data));
   }
@@ -105,6 +145,7 @@ export class Presenter {
    * memory, read now): the colors are looked up here, into the surface's RGBA texture. */
   setIndexed(id: number, pixels: Uint8Array, palette: Uint8Array) {
     const gl = this.gl, s = this.surfaces.get(id)!;
+    keep(s, pixels, palette);
     s.index ??= this.texture(s.w, s.h, gl.R8UI);
     s.palette ??= this.texture(256, 1, gl.RGBA8);
     gl.bindTexture(gl.TEXTURE_2D, s.index.tex);
@@ -267,14 +308,14 @@ export class Presenter {
       const sh = gl.createShader(kind)!;
       gl.shaderSource(sh, source);
       gl.compileShader(sh);
-      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) this.log(`WebGL: shader doesn't compile: ${gl.getShaderInfoLog(sh)}`);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS) && !gl.isContextLost()) this.log(`WebGL: shader doesn't compile: ${gl.getShaderInfoLog(sh)}`);
       return sh;
     };
     const program = gl.createProgram()!;
     gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX));
     gl.attachShader(program, compile(gl.FRAGMENT_SHADER, shaders.PRELUDE + frag));
     gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) this.log(`WebGL: program doesn't link: ${gl.getProgramInfoLog(program)}`);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS) && !gl.isContextLost()) this.log(`WebGL: program doesn't link: ${gl.getProgramInfoLog(program)}`);
     p = { program, uniforms: new Map() };
     this.programs.set(frag, p);
     return p;

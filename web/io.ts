@@ -63,7 +63,37 @@ async function answer(call: Call) {
   Atomics.notify(word, 0, 1);
 }
 
-self.onmessage = async (e: MessageEvent<{ init?: IoInit; port?: MessagePort }>) => {
+/** Requests from the page's menu (menu.ts), answered with `reply` (the same id) and the result
+ * or `error`. Downloads post `offline` progress meanwhile. */
+export type IoRequest =
+  | { req: number; op: "export" }
+  | { req: number; op: "import"; files: [string, Uint8Array][] }
+  | { req: number; op: "download" };
+
+async function request(r: IoRequest): Promise<unknown> {
+  if (!files) throw new Error("the game's files aren't open yet");
+  switch (r.op) {
+    case "export":
+      return files.readWritten();
+    case "import": {
+      const failed: string[] = [];
+      for (const [path, data] of r.files) if (!(await files.write(path, data))) failed.push(path);
+      return { failed };
+    }
+    case "download":
+      return files.downloadAll((have, total) => postMessage({ offline: { have, total } }));
+  }
+}
+
+self.onmessage = async (e: MessageEvent<{ init?: IoInit; port?: MessagePort } & Partial<IoRequest>>) => {
+  if (e.data.req !== undefined) {
+    const r = e.data as IoRequest;
+    request(r).then(
+      (result) => postMessage({ reply: r.req, result }),
+      (err) => postMessage({ reply: r.req, error: String(err) }),
+    );
+    return;
+  }
   const { init, port } = e.data;
   if (init) {
     memory = init.memory;
