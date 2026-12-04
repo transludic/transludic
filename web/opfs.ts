@@ -50,10 +50,18 @@ export class ProgramFiles {
   private refused = new Map<string, number>();
   /** The browser's sync access handles don't read into a SharedArrayBuffer: read into this, then copy. */
   private bounce: Uint8Array | undefined;
+  /** The read under way waited on the network (stats). */
+  private netWait = false;
 
   /** Bytes and requests fetched from the server, in all and by file, and reads by kind (for test
    * harnesses and telemetry). */
-  stats = { fetched: 0, requests: 0, byPath: {} as Record<string, number>, reads: 0, handleReads: 0, fileReads: 0 };
+  stats = {
+    fetched: 0, requests: 0, byPath: {} as Record<string, number>, reads: 0, handleReads: 0, fileReads: 0,
+    /** The program's time waiting on reads (ms; it is blocked for each): in all, the longest, and
+     * the part and number of reads that waited on the network (a request made for them, or one
+     * already under way), and the reads that took over a frame (16 ms). */
+    waitMs: 0, waitMax: 0, netWaitMs: 0, netWaits: 0, slowWaits: 0,
+  };
 
   private constructor(
     private index: Map<string, { size: number; hash?: string }>,
@@ -102,7 +110,17 @@ export class ProgramFiles {
   /** Fill `into` (a view of the program's memory) with the file at `path` from `offset`; false
    * if there's no such file or it's shorter. */
   async read(path: string, into: Uint8Array, offset = 0): Promise<boolean> {
+    const begin = performance.now();
+    this.netWait = false;
     const ok = await this.readInto(path, into, offset);
+    const ms = performance.now() - begin;
+    this.stats.waitMs += ms;
+    this.stats.waitMax = Math.max(this.stats.waitMax, ms);
+    if (this.netWait) {
+      this.stats.netWaitMs += ms;
+      this.stats.netWaits++;
+    }
+    if (ms > 16) this.stats.slowWaits++;
     // The program takes a failed read for a missing file (a game may stop on it): say so.
     if (!ok) {
       const entry = this.index.get(path);
@@ -162,6 +180,7 @@ export class ProgramFiles {
 
   /** `len` bytes of a file from the server at `offset`, or all of it. */
   private async download(path: string, entry: { size: number; hash?: string }, offset?: number, len?: number) {
+    this.netWait = true;
     const range = offset === undefined ? undefined : `bytes=${offset}-${offset + len! - 1}`;
     const response = await fetchRetried(this.url(path, entry), range ? { headers: { Range: range } } : {});
     // The program sees a failed read as a missing file: say why here.
