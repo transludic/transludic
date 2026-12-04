@@ -42,9 +42,12 @@ class RingPlayer extends AudioWorkletProcessor {
     this.resumeMax = rate * 0.05;
     this.lead = 0;
     this.fadeIn = 1 / (sampleRate * 0.01);
-    // Holding: since when, and the fill then (with no lead known yet, at the start, a fill that
-    // stays put for 150 ms plays; and anything held 3 s plays, whatever it is).
+    // Holding: since when, the write counter then, and since when the fill stayed put. A fill that
+    // stays put for 150 ms plays with no lead known yet (the start), or 1 s into holding if the
+    // program has written since it began (a lead that overstates its queue target): whatever is
+    // left while the program doesn't write at all stays held.
     this.heldSince = undefined;
+    this.heldWrite = 0;
     this.waitAvail = 0;
     this.waitSince = 0;
     // The last output samples, which a cut-off decays from (a starve with nothing left to fade).
@@ -110,10 +113,11 @@ class RingPlayer extends AudioWorkletProcessor {
       // (Starved above.)
     } else if (this.fade && this.muted && avail < need + resumeAt) {
       // Holding after a fade (or at the start), until the program has written RESUME ahead.
-      this.heldSince ??= currentTime;
+      if (this.heldSince === undefined) [this.heldSince, this.heldWrite] = [currentTime, write];
       if (avail !== this.waitAvail) [this.waitAvail, this.waitSince] = [avail, currentTime];
-      const settled = !this.lead && currentTime - this.waitSince >= 0.15;
-      if (settled || currentTime - this.heldSince >= 3) this.muted = false;
+      const settled = currentTime - this.waitSince >= 0.15 &&
+        (!this.lead || (write !== this.heldWrite && currentTime - this.heldSince >= 1));
+      if (settled) this.muted = false;
       else this.starve(out, n);
     } else {
       this.muted = false;
