@@ -35,6 +35,7 @@ impl Context {
 
     /// cpuid for 64-bit code: the x86-64 baseline (FPU, TSC, CX8, CMOV, MMX, FXSR, SSE, SSE2)
     /// and long mode. Higher SSE levels and AVX stay off until translated (see x64/PLAN.md).
+    #[cfg(feature = "x64")]
     #[inline]
     pub fn cpuid64(&mut self) {
         let (eax, ebx, ecx, edx): (u32, u32, u32, u32) = match self.cpu64.regs.rax as u32 {
@@ -62,12 +63,14 @@ impl Context {
         self.cpu64.regs.rdx = edx as u64;
     }
 
+    #[cfg(feature = "x64")]
     #[inline]
     pub fn push64(&mut self, x: u64) {
         self.cpu64.regs.rsp = self.cpu64.regs.rsp.wrapping_sub(8);
         self.memory.write::<u64>(self.cpu64.regs.rsp as u32, x);
     }
 
+    #[cfg(feature = "x64")]
     #[inline]
     pub fn pop64(&mut self) -> u64 {
         let x = self.memory.read::<u64>(self.cpu64.regs.rsp as u32);

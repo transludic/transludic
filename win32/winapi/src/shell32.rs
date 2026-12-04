@@ -56,7 +56,7 @@ pub fn CommandLineToArgvW(ctx: &mut Context, lpCmdLine: u32, pNumArgs: u32) -> u
         }
         args.push(arg);
     }
-    let ptr = if ctx.cpu.long_mode { 8 } else { 4 };
+    let ptr = if ctx.cpu.long_mode() { 8 } else { 4 };
     let table = (args.len() as u32 + 1) * ptr;
     let chars: u32 = args.iter().map(|a| a.len() as u32 + 1).sum();
     let block = crate::kernel32::lock()

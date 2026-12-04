@@ -159,6 +159,8 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
 
         /// The same function called from 64-bit code (Win64 convention): arguments in rcx,
         /// rdx, r8, r9 and then the stack, result in rax, the caller pops the arguments.
+        /// Only in winapi built with the x64 feature (64-bit programs).
+        #[cfg(feature = "x64")]
         #[allow(static_mut_refs)]
         pub fn #wrapper64_name(ctx: &mut crate::Context) -> runtime::Cont {
             use crate::{ABIReturn, FromABIParam};

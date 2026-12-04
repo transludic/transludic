@@ -18,7 +18,9 @@ pub use hookbench::{entry_hook, set_entry_hook};
 pub mod interrupt;
 pub use interrupt::max_depth;
 
-pub use exe::{EXEData, ModuleData, register_data_import, take_data_imports};
+pub use exe::{EXEData, ModuleData};
+#[cfg(feature = "x64")]
+pub use exe::{register_data_import, take_data_imports};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{FPU, f64_to_f80, f80_to_f64, fpu_stack_overflow, fpu_stack_underflow};
 pub use machine::{BlockCache, CPU, Context, set_follow_thunks};
@@ -94,6 +96,12 @@ impl Context {
     /// the convention of the running code: stdcall for 32-bit code, Win64 for 64-bit code.
     /// Returns the result (eax, or rax's low half).
     pub fn call_guest(&mut self, f: Cont, args: &[u32]) -> u32 {
+        #[cfg(not(feature = "x64"))]
+        {
+            self.call32_x86(f, args.to_vec());
+            self.cpu.regs.eax
+        }
+        #[cfg(feature = "x64")]
         if self.cpu.long_mode {
             let args: Vec<u64> = args.iter().map(|&a| a as u64).collect();
             self.call_x64(f, &args);
@@ -107,6 +115,7 @@ impl Context {
     /// Call a function of 64-bit code with the Win64 convention (first four arguments in
     /// rcx, rdx, r8, r9, the rest on the stack above 32 bytes of shadow space), only
     /// returning once the function returns.
+    #[cfg(feature = "x64")]
     pub fn call_x64(&mut self, f: Cont, args: &[u64]) {
         let rsp = self.cpu64.regs.rsp;
         let slots = args.len().max(4) as u64;

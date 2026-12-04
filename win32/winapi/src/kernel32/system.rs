@@ -14,7 +14,7 @@ const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 #[win32_derive::dllexport]
 pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: u32) -> u32 {
     let base = lpAddress & !0xfff;
-    let (size, fields): (u32, &[(u32, u32)]) = if ctx.cpu.long_mode {
+    let (size, fields): (u32, &[(u32, u32)]) = if ctx.cpu.long_mode() {
         // BaseAddress, AllocationBase (u64), AllocationProtect, RegionSize (u64), State,
         // Protect, Type.
         (

@@ -43,14 +43,17 @@ pub struct ModuleData {
 /// A module's imports of variables (msvcrt's `_acmdln`, ...): IAT slot, DLL, name. The
 /// module's init registers them (generated code; module crates depend only on runtime), and
 /// winapi's loader points each slot at the variable once the process exists.
+#[cfg(feature = "x64")]
 static DATA_IMPORTS: std::sync::Mutex<Vec<(u32, &'static str, &'static str)>> =
     std::sync::Mutex::new(Vec::new());
 
+#[cfg(feature = "x64")]
 pub fn register_data_import(iat: u32, dll: &'static str, name: &'static str) {
     DATA_IMPORTS.lock().unwrap().push((iat, dll, name));
 }
 
 /// The data imports registered since the last call.
+#[cfg(feature = "x64")]
 pub fn take_data_imports() -> Vec<(u32, &'static str, &'static str)> {
     std::mem::take(&mut *DATA_IMPORTS.lock().unwrap())
 }

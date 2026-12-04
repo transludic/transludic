@@ -23,3 +23,7 @@ wee_alloc = { optional = true, version = "0.4.5" }
 wasm = ["dep:wee_alloc"]
 null_page_check = []
 serde = ["dep:serde", "dep:ts-rs", "dep:schemars"]
+# 64-bit (x86-64) programs: `Context::cpu64`, `CPU::long_mode` and the 64-bit ops. Off, the
+# runtime's data (Context, statics, TLS) is laid out as a 32-bit-only build's; tc-generated
+# 64-bit program crates turn it on (through winapi/x64).
+x64 = []

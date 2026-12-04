@@ -307,14 +307,14 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> V
 
 /// The size of a varargs slot: 4 bytes in 32-bit code, 8 in 64-bit code.
 fn varargs_slot(ctx: &Context) -> u32 {
-    if ctx.cpu.long_mode { 8 } else { 4 }
+    if ctx.cpu.long_mode() { 8 } else { 4 }
 }
 
 /// The stack pointer a varargs builtin's arguments are found at: [sp] is the return
 /// address, then one slot per argument.
 fn varargs_sp(ctx: &Context) -> u32 {
-    if ctx.cpu.long_mode {
-        ctx.cpu64.regs.rsp as u32
+    if ctx.cpu.long_mode() {
+        crate::rsp(ctx)
     } else {
         ctx.cpu.regs.esp
     }

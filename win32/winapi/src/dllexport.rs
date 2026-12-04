@@ -32,6 +32,7 @@ impl ABIReturn {
 /// shadow space above the return address, so that every argument, register or stack, is an
 /// 8-byte slot at rsp + 8 + 8k, which is also how varargs functions (wsprintfA) walk them.
 /// Returns rsp. (Float arguments in xmm0-3 come with SSE support.)
+#[cfg(feature = "x64")]
 pub fn win64_home(ctx: &mut runtime::Context) -> u32 {
     let sp = ctx.cpu64.regs.rsp as u32;
     let regs = &ctx.cpu64.regs;

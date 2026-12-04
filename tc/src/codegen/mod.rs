@@ -647,7 +647,10 @@ impl<'a> CodeGen<'a> {
             anyhow::bail!("16-bit addressing in 32-bit code");
         }
         if self.codegen_control_flow(instr) {
-        } else if self.codegen_sse(&instr.iced) {
+        } else if long_mode() && self.codegen_sse(&instr.iced) {
+            // SSE in 32-bit code stays untranslated, as before 64-bit support: its xmm
+            // registers would live in Context::cpu64, which only the x64 runtime has (32-bit
+            // programs keep the data layout of a build without 64-bit support).
         } else if self.codegen_math(&instr.iced) {
         } else if self.codegen_string(&instr.iced) {
         } else if self.codegen_misc(&instr.iced) {

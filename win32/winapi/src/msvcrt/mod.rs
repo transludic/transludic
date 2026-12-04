@@ -94,7 +94,7 @@ fn state() -> MutexGuard<'static, State> {
 
 /// Bytes in a guest pointer.
 fn ptr_size(ctx: &Context) -> u32 {
-    if ctx.cpu.long_mode { 8 } else { 4 }
+    if ctx.cpu.long_mode() { 8 } else { 4 }
 }
 
 fn read_ptr(ctx: &Context, addr: u32) -> u32 {
@@ -102,7 +102,7 @@ fn read_ptr(ctx: &Context, addr: u32) -> u32 {
 }
 
 fn write_ptr(ctx: &mut Context, addr: u32, value: u32) {
-    if ctx.cpu.long_mode {
+    if ctx.cpu.long_mode() {
         ctx.memory.write::<u64>(addr, value as u64);
     } else {
         ctx.memory.write::<u32>(addr, value);
@@ -204,7 +204,7 @@ fn io_errno(err: &std::io::Error) -> i32 {
 /// `call_guest` (stdcall) doesn't expect.
 fn call_cdecl(ctx: &mut Context, f: u32, args: &[u32]) -> i32 {
     let cont: Cont = ctx.indirect32(f);
-    if ctx.cpu.long_mode {
+    if ctx.cpu.long_mode() {
         return ctx.call_guest(cont, args) as i32;
     }
     let esp = ctx.cpu.regs.esp;

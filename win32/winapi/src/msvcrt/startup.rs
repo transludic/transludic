@@ -107,7 +107,11 @@ pub fn __setusermatherr(_ctx: &mut Context, handler: u32) {
 pub fn _controlfp(ctx: &mut Context, new: u32, mask: u32) -> u32 {
     let mut st = state();
     if st.control_word == 0 {
-        st.control_word = if ctx.cpu.long_mode { 0x8001f } else { 0x9001f };
+        st.control_word = if ctx.cpu.long_mode() {
+            0x8001f
+        } else {
+            0x9001f
+        };
     }
     st.control_word = (st.control_word & !mask) | (new & mask);
     st.control_word

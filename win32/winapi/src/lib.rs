@@ -78,7 +78,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
 ];
 
 pub use data_imports::{DATA_EXPORTS, is_data_export};
-pub use dllexport::{ABIReturn, FromABIParam, win64_home};
+#[cfg(feature = "x64")]
+pub use dllexport::win64_home;
+pub use dllexport::{ABIReturn, FromABIParam};
 pub use handle::{HANDLE, Handles};
 pub use point::POINT;
 pub use ptr::Ptr;
@@ -93,11 +95,25 @@ macro_rules! stub {
 use runtime::{CPU, Context, EXEData, Mappings, Memory, Regs};
 pub(crate) use stub;
 
+/// 64-bit code's stack pointer (the low half: guest memory is below 4 GB). Only for
+/// `ctx.cpu.long_mode()`, which is never true without the x64 feature.
+#[inline(always)]
+pub(crate) fn rsp(ctx: &Context) -> u32 {
+    #[cfg(feature = "x64")]
+    return ctx.cpu64.regs.rsp as u32;
+    #[cfg(not(feature = "x64"))]
+    {
+        let _ = ctx;
+        unreachable!()
+    }
+}
+
 pub fn load(exe: &EXEData) -> Context {
     load_bits(exe, false)
 }
 
 /// `load` for a 64-bit (x86-64) program: 64-bit registers, stack and TEB (see x64/PLAN.md).
+#[cfg(feature = "x64")]
 pub fn load_x64(exe: &EXEData) -> Context {
     load_bits(exe, true)
 }
@@ -122,34 +138,33 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     // The mappings the program declared have to reach the state, or every
     // later allocation hands out addresses the program is already using.
     lock.mappings = mappings;
-    let mut ctx = Context {
-        cpu: CPU::default(),
-        thread_handle: lock.objects.add(kernel32::Object::Thread).to_raw(),
-        thread_id: 1,
+    let mut ctx = Context::new(
+        CPU::default(),
+        lock.objects.add(kernel32::Object::Thread).to_raw(),
+        1,
         memory,
-        blocks: exe.blocks,
-        funcs: exe.funcs,
-        cache: Default::default(),
-        func_cache: Context::new_func_cache(),
-        recent: [Context::return_from_x86; 4],
-        cont_pc: 0,
-        redirect: 0,
-        unwinding: false,
-        depth: 0,
-        cpu64: Default::default(),
-    };
+        exe.blocks,
+        exe.funcs,
+    );
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());
     ctx.cpu.regs = regs;
-    ctx.cpu.long_mode = long_mode;
+    #[cfg(feature = "x64")]
+    {
+        ctx.cpu.long_mode = long_mode;
+    }
+    #[cfg(not(feature = "x64"))]
+    let _ = long_mode;
     lock.init_process(&mut ctx);
     drop(lock);
+    #[cfg(feature = "x64")]
     data_imports::bind(&mut ctx);
     ctx
 }
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
-    if ctx.cpu.long_mode {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
         kernel32::init_static_tls(ctx, &[exe.image_base]);
         kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
     }
@@ -158,6 +173,7 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
 }
 
 /// `run` for a 64-bit program (its main.rs calls this instead of `run`).
+#[cfg(feature = "x64")]
 pub fn run_x64(exe: &EXEData) {
     let mut ctx = load_x64(exe);
     start(&mut ctx, exe);

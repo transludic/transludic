@@ -266,6 +266,7 @@ impl Context {
 
 /// String instructions in 64-bit code: rsi/rdi/rcx, element size 1, 2, 4 or 8, flat memory.
 /// A 32-bit element written to a register zero-extends it (lodsd), as any 32-bit write does.
+#[cfg(feature = "x64")]
 impl Context {
     #[inline]
     fn step64(&self, size: u32) -> u64 {

@@ -5,6 +5,7 @@
 //! allocate in guest memory and initialize. Every module importing a variable gets the same
 //! storage.
 
+#[cfg(feature = "x64")]
 use runtime::Context;
 
 /// The variables winapi's DLLs export, by DLL (tc tells data imports from functions by this).
@@ -16,7 +17,9 @@ pub fn is_data_export(dll: &str, name: &str) -> bool {
         .any(|(d, names)| d.eq_ignore_ascii_case(dll) && names.contains(&name))
 }
 
-/// Point the registered slots at their variables (once the process heap exists).
+/// Point the registered slots at their variables (once the process heap exists). Data imports
+/// come with the x64 feature (tc enables it for programs that have them).
+#[cfg(feature = "x64")]
 pub(crate) fn bind(ctx: &mut Context) {
     for (iat, dll, name) in runtime::take_data_imports() {
         let addr = match dll {
@@ -26,7 +29,7 @@ pub(crate) fn bind(ctx: &mut Context) {
         let Some(addr) = addr else {
             panic!("data import {dll}!{name} is not implemented");
         };
-        if ctx.cpu.long_mode {
+        if ctx.cpu.long_mode() {
             ctx.memory.write::<u64>(iat, addr as u64);
         } else {
             ctx.memory.write::<u32>(iat, addr);

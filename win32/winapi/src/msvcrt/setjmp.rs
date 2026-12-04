@@ -12,6 +12,7 @@
 use runtime::Context;
 
 /// x64 _JUMP_BUFFER offsets.
+#[cfg(feature = "x64")]
 mod x64 {
     pub const FRAME: u32 = 0x00;
     pub const RBX: u32 = 0x08;
@@ -39,28 +40,11 @@ mod x86 {
 }
 
 fn save(ctx: &mut Context, buf: u32, frame: u32) -> i32 {
-    let m = &mut ctx.memory;
-    let r = &ctx.cpu.regs;
-    if ctx.cpu.long_mode {
-        let r64 = &ctx.cpu64.regs;
-        m.write::<u64>(buf + x64::FRAME, frame as u64);
-        m.write::<u64>(buf + x64::RBX, r64.rbx);
-        // [rsp] is the builtin's return address: the caller's rsp is above it.
-        m.write::<u64>(buf + x64::RSP, r64.rsp + 8);
-        m.write::<u64>(buf + x64::RBP, r64.rbp);
-        m.write::<u64>(buf + x64::RSI, r64.rsi);
-        m.write::<u64>(buf + x64::RDI, r64.rdi);
-        for (i, v) in [r64.r12, r64.r13, r64.r14, r64.r15].into_iter().enumerate() {
-            m.write::<u64>(buf + x64::R12 + 8 * i as u32, v);
-        }
-        m.write::<u64>(buf + x64::RIP, r.eip_context as u64);
-        m.write::<u32>(buf + x64::MXCSR, 0x1f80);
-        m.write::<u16>(buf + x64::FPCSR, 0x27f);
-        for i in 0..10 {
-            let x = ctx.cpu64.xmm[6 + i];
-            m.write::<u128>(buf + x64::XMM6 + 16 * i as u32, x);
-        }
+    if ctx.cpu.long_mode() {
+        save64(ctx, buf, frame);
     } else {
+        let m = &mut ctx.memory;
+        let r = &ctx.cpu.regs;
         let seh = m.read::<u32>(r.fs_base);
         m.write::<u32>(buf + x86::EBP, r.ebp);
         m.write::<u32>(buf + x86::EBX, r.ebx);
@@ -75,10 +59,40 @@ fn save(ctx: &mut Context, buf: u32, frame: u32) -> i32 {
     0
 }
 
+/// `save` for 64-bit code.
+#[cfg(feature = "x64")]
+fn save64(ctx: &mut Context, buf: u32, frame: u32) {
+    let m = &mut ctx.memory;
+    let r = &ctx.cpu.regs;
+    let r64 = &ctx.cpu64.regs;
+    m.write::<u64>(buf + x64::FRAME, frame as u64);
+    m.write::<u64>(buf + x64::RBX, r64.rbx);
+    // [rsp] is the builtin's return address: the caller's rsp is above it.
+    m.write::<u64>(buf + x64::RSP, r64.rsp + 8);
+    m.write::<u64>(buf + x64::RBP, r64.rbp);
+    m.write::<u64>(buf + x64::RSI, r64.rsi);
+    m.write::<u64>(buf + x64::RDI, r64.rdi);
+    for (i, v) in [r64.r12, r64.r13, r64.r14, r64.r15].into_iter().enumerate() {
+        m.write::<u64>(buf + x64::R12 + 8 * i as u32, v);
+    }
+    m.write::<u64>(buf + x64::RIP, r.eip_context as u64);
+    m.write::<u32>(buf + x64::MXCSR, 0x1f80);
+    m.write::<u16>(buf + x64::FPCSR, 0x27f);
+    for i in 0..10 {
+        let x = ctx.cpu64.xmm[6 + i];
+        m.write::<u128>(buf + x64::XMM6 + 16 * i as u32, x);
+    }
+}
+
+#[cfg(not(feature = "x64"))]
+fn save64(_ctx: &mut Context, _buf: u32, _frame: u32) {
+    unreachable!()
+}
+
 #[win32_derive::dllexport(cdecl)]
 pub fn _setjmp(ctx: &mut Context, buf: u32, frame: u32) -> i32 {
     // 32-bit _setjmp has no frame argument: `frame` is whatever follows on the stack.
-    let frame = if ctx.cpu.long_mode { frame } else { 0 };
+    let frame = if ctx.cpu.long_mode() { frame } else { 0 };
     save(ctx, buf, frame)
 }
 
@@ -100,24 +114,10 @@ pub fn longjmp(ctx: &mut Context, buf: u32, val: i32) -> i32 {
         "longjmp needs function-mode code (tc --functions)"
     );
     let val = if val == 0 { 1 } else { val };
-    let m = &ctx.memory;
-    let target = if ctx.cpu.long_mode {
-        let r = &mut ctx.cpu64.regs;
-        r.rbx = m.read::<u64>(buf + x64::RBX);
-        r.rbp = m.read::<u64>(buf + x64::RBP);
-        r.rsi = m.read::<u64>(buf + x64::RSI);
-        r.rdi = m.read::<u64>(buf + x64::RDI);
-        r.r12 = m.read::<u64>(buf + x64::R12);
-        r.r13 = m.read::<u64>(buf + x64::R12 + 8);
-        r.r14 = m.read::<u64>(buf + x64::R12 + 16);
-        r.r15 = m.read::<u64>(buf + x64::R12 + 24);
-        // The wrapper pops the 8-byte return address after this.
-        r.rsp = m.read::<u64>(buf + x64::RSP) - 8;
-        for i in 0..10 {
-            ctx.cpu64.xmm[6 + i] = m.read::<u128>(buf + x64::XMM6 + 16 * i as u32);
-        }
-        m.read::<u64>(buf + x64::RIP) as u32
+    let target = if ctx.cpu.long_mode() {
+        longjmp64(ctx, buf)
     } else {
+        let m = &ctx.memory;
         let r = &mut ctx.cpu.regs;
         r.ebp = m.read::<u32>(buf + x86::EBP);
         r.ebx = m.read::<u32>(buf + x86::EBX);
@@ -135,4 +135,30 @@ pub fn longjmp(ctx: &mut Context, buf: u32, val: i32) -> i32 {
     ctx.redirect = target;
     // The result register: _setjmp's second return value.
     val
+}
+
+/// `longjmp`'s register restore for 64-bit code: returns the target.
+#[cfg(feature = "x64")]
+fn longjmp64(ctx: &mut Context, buf: u32) -> u32 {
+    let m = &ctx.memory;
+    let r = &mut ctx.cpu64.regs;
+    r.rbx = m.read::<u64>(buf + x64::RBX);
+    r.rbp = m.read::<u64>(buf + x64::RBP);
+    r.rsi = m.read::<u64>(buf + x64::RSI);
+    r.rdi = m.read::<u64>(buf + x64::RDI);
+    r.r12 = m.read::<u64>(buf + x64::R12);
+    r.r13 = m.read::<u64>(buf + x64::R12 + 8);
+    r.r14 = m.read::<u64>(buf + x64::R12 + 16);
+    r.r15 = m.read::<u64>(buf + x64::R12 + 24);
+    // The wrapper pops the 8-byte return address after this.
+    r.rsp = m.read::<u64>(buf + x64::RSP) - 8;
+    for i in 0..10 {
+        ctx.cpu64.xmm[6 + i] = m.read::<u128>(buf + x64::XMM6 + 16 * i as u32);
+    }
+    m.read::<u64>(buf + x64::RIP) as u32
+}
+
+#[cfg(not(feature = "x64"))]
+fn longjmp64(_ctx: &mut Context, _buf: u32) -> u32 {
+    unreachable!()
 }

@@ -201,32 +201,29 @@ pub fn run(
     register();
     let mut lock = kernel32::lock();
     lock.mappings = mappings;
-    let mut ctx = Context {
-        cpu: CPU::default(),
-        thread_handle: lock.objects.add(kernel32::Object::Thread).to_raw(),
-        thread_id: 1,
+    let mut ctx = Context::new(
+        CPU::default(),
+        lock.objects.add(kernel32::Object::Thread).to_raw(),
+        1,
         memory,
         blocks,
         funcs,
-        cache: Default::default(),
-        func_cache: Context::new_func_cache(),
-        recent: [Context::return_from_x86; 4],
-        cont_pc: 0,
-        redirect: 0,
-        unwinding: false,
-        depth: 0,
-        cpu64: Default::default(),
-    };
+    );
     runtime::interrupt::set_max_depth(max_call_depth());
     if host::env_var("THESEUS_THUNKS").as_deref() == Some("0") {
         runtime::set_follow_thunks(false);
     }
     ctx.cpu.regs = regs;
-    ctx.cpu.long_mode = X64.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "x64")]
+    {
+        ctx.cpu.long_mode = X64.load(std::sync::atomic::Ordering::Relaxed);
+    }
     lock.init_process(&mut ctx);
     drop(lock);
+    #[cfg(feature = "x64")]
     crate::data_imports::bind(&mut ctx);
-    if ctx.cpu.long_mode {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
         let bases: Vec<u32> = all.iter().map(|m| m.base).collect();
         kernel32::init_static_tls(&mut ctx, &bases);
         kernel32::run_tls_callbacks(&mut ctx, 1); // DLL_PROCESS_ATTACH
@@ -252,9 +249,12 @@ pub fn run(
     ctx.call_guest(Cont(Context::enter_func, exe.entry), &[]);
 }
 
-/// The program's modules are 64-bit code (tc --emit-builtins puts the call in `register`).
+/// The program's modules are 64-bit code (tc --emit-builtins puts the call in `register`;
+/// such programs build winapi with the x64 feature).
+#[cfg(feature = "x64")]
 static X64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(feature = "x64")]
 pub fn set_x64() {
     X64.store(true, std::sync::atomic::Ordering::Relaxed);
 }

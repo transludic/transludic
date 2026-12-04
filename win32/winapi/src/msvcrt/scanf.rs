@@ -258,7 +258,7 @@ fn store_char(ctx: &mut Context, at: u32, c: u8, wide: bool) -> u32 {
 /// Returns the count of fields assigned, or EOF (-1) if the input ended before the first
 /// conversion.
 fn scan(ctx: &mut Context, input: &[u8], fmt: &[u8], args: &mut Args) -> i32 {
-    let ptr64 = ctx.cpu.long_mode;
+    let ptr64 = ctx.cpu.long_mode();
     let f = |i: usize| fmt.get(i).copied().unwrap_or(0);
     let mut inp = Input { s: input, pos: 0 };
     let (mut nassigned, mut nconversions) = (0, 0);

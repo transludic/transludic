@@ -830,3 +830,28 @@ pub fn glLogicOp(_ctx: &mut Context, a0: u32) {}
 
 #[win32_derive::dllexport]
 pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {}
+
+// Without the x64 feature these are stubs (see front.rs's versions).
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
+
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glTranslatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
+
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glPushMatrix(_ctx: &mut Context) {}
+
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glPopMatrix(_ctx: &mut Context) {}
+
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glDrawElements(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {}
+
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glArrayElement(_ctx: &mut Context, a0: i32) {}

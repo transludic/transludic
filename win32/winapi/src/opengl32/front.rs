@@ -45,7 +45,10 @@ pub struct Gl {
     matrix_mode: u32,
     modelview: [f32; 16],
     projection: [f32; 16],
-    /// glPushMatrix's saved matrices: modelview, projection.
+    /// glPushMatrix's saved matrices: modelview, projection. (This and the pixel-store
+    /// alignments come with the x64 feature, for OpenArena: off, Gl, a thread-local, keeps
+    /// the layout of a build without them.)
+    #[cfg(feature = "x64")]
     stacks: [Vec<[f32; 16]>; 2],
     /// glDepthRange with near > far, which WebGL refuses (INVALID_OPERATION): the range is set
     /// the right way round and clip-space z negated, which maps depth the same way.
@@ -64,7 +67,9 @@ pub struct Gl {
     scratch: Vec<Vertex>,
     /// glPixelStorei's GL_PACK_ALIGNMENT and GL_UNPACK_ALIGNMENT: the row alignment of the
     /// program's pixel data for glReadPixels and texture uploads.
+    #[cfg(feature = "x64")]
     pack_align: u32,
+    #[cfg(feature = "x64")]
     unpack_align: u32,
 }
 
@@ -110,6 +115,7 @@ impl Gl {
             matrix_mode: GL_MODELVIEW,
             modelview: IDENTITY,
             projection: IDENTITY,
+            #[cfg(feature = "x64")]
             stacks: Default::default(),
             flip_depth: false,
             color: [1.; 4],
@@ -121,7 +127,9 @@ impl Gl {
             #[cfg(not(target_family = "wasm"))]
             frame: Vec::new(),
             scratch: Vec::new(),
+            #[cfg(feature = "x64")]
             pack_align: 4,
+            #[cfg(feature = "x64")]
             unpack_align: 4,
         }
     }
@@ -296,7 +304,10 @@ pub fn read_pixels(
     let align = with(|g| {
         g.flush();
         g.r.read_rect(x, y, width, height, &mut rgba);
-        g.pack_align as usize
+        #[cfg(feature = "x64")]
+        return g.pack_align as usize;
+        #[cfg(not(feature = "x64"))]
+        4
     });
     // The program's rows: `bpp` bytes per pixel, padded to the pack alignment.
     let row = (w * bpp).next_multiple_of(align.max(1));
@@ -309,6 +320,7 @@ pub fn read_pixels(
 }
 
 /// glPixelStorei: the row alignments of pixel data read back and uploaded.
+#[cfg(feature = "x64")]
 pub fn pixel_store(pname: u32, value: i32) {
     const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5;
     const GL_PACK_ALIGNMENT: u32 = 0x0d05;
@@ -320,7 +332,18 @@ pub fn pixel_store(pname: u32, value: i32) {
     });
 }
 
+/// glPixelStorei without the x64 feature: the alignments stay 4.
+#[cfg(not(feature = "x64"))]
+pub fn pixel_store(_pname: u32, _value: i32) {}
+
 /// glGetIntegerv for the pixel-store alignments.
+#[cfg(not(feature = "x64"))]
+pub fn alignment(_pack: bool) -> u32 {
+    4
+}
+
+/// glGetIntegerv for the pixel-store alignments.
+#[cfg(feature = "x64")]
 pub fn alignment(pack: bool) -> u32 {
     GL.with_borrow(|g| {
         g.as_ref()
@@ -509,6 +532,7 @@ pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
 }
 
 /// glDrawElements: `count` indices of type `ty` (unsigned byte/short/int) at `indices`.
+#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices: u32) {
     const GL_UNSIGNED_SHORT: u32 = 0x1403;
@@ -524,6 +548,7 @@ pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices
 }
 
 /// glArrayElement: one vertex from the client arrays, between glBegin and glEnd.
+#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glArrayElement(ctx: &mut Context, i: i32) {
     with(|g| {
@@ -729,6 +754,7 @@ pub fn glLoadMatrixf(ctx: &mut Context, m: u32) {
     change(|g| *g.matrix() = m);
 }
 
+#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glPushMatrix(_ctx: &mut Context) {
     with(|g| {
@@ -737,6 +763,7 @@ pub fn glPushMatrix(_ctx: &mut Context) {
     });
 }
 
+#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glPopMatrix(_ctx: &mut Context) {
     change(|g| {
@@ -746,6 +773,7 @@ pub fn glPopMatrix(_ctx: &mut Context) {
     });
 }
 
+#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glTranslatef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
     let mut m = IDENTITY;
@@ -753,6 +781,7 @@ pub fn glTranslatef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
     change(|g| g.mult_matrix(&m));
 }
 
+#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glTexParameterf(ctx: &mut Context, target: u32, pname: u32, value: f32) {
     glTexParameteri(ctx, target, pname, value as i32);

@@ -68,14 +68,14 @@ impl Args {
     /// The arguments of the running varargs builtin from its `index`th parameter on (0 is the
     /// first). Its return address is at the stack pointer (see the dllexport wrappers).
     pub fn stack(ctx: &Context, index: u32) -> Args {
-        let (sp, slot) = if ctx.cpu.long_mode {
-            (ctx.cpu64.regs.rsp as u32, 8)
+        let (sp, slot) = if ctx.cpu.long_mode() {
+            (crate::rsp(ctx), 8)
         } else {
             (ctx.cpu.regs.esp, 4)
         };
         Args {
             addr: sp + slot * (index + 1),
-            long_mode: ctx.cpu.long_mode,
+            long_mode: ctx.cpu.long_mode(),
         }
     }
 
@@ -83,7 +83,7 @@ impl Args {
     pub fn va_list(ctx: &Context, va: u32) -> Args {
         Args {
             addr: va,
-            long_mode: ctx.cpu.long_mode,
+            long_mode: ctx.cpu.long_mode(),
         }
     }
 
@@ -341,7 +341,7 @@ pub fn format(
             b'p' => {
                 // msvcrt: as %X with every digit of a pointer.
                 let v = args.native(ctx);
-                let digits = if ctx.cpu.long_mode { 16 } else { 8 };
+                let digits = if ctx.cpu.long_mode() { 16 } else { 8 };
                 if f.alt && v != 0 {
                     ox = C(b'X');
                 }
