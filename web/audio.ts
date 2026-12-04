@@ -30,15 +30,17 @@ class RingPlayer extends AudioWorkletProcessor {
     // Fading (fade: the default; ?audiofade=0 plays as before, for comparison). The program keeps
     // the ring about THESEUS_AUDIO_MS (100 ms) ahead, topping it up as it is read; when it stops
     // writing (a level loading synchronously), what is left runs out. Instead of cutting off
-    // mid-wave (a click), the player fades out over the last of it (below LOW), then holds what
-    // remains until the program has written RESUME again, and fades back in. Holding keeps the
-    // sound continuous: what plays next follows what played last. LOW and RESUME are at most 25
-    // and 50 ms, and at most a quarter and 60% of the program's lead (the ring's fill while
-    // playing, a slowly decaying maximum), so a smaller queue target still plays and resumes.
+    // mid-wave (a click), the player fades out over the last of it (below LOW, over ~5 ms: enough
+    // to remove the step), then holds what remains until the program has written RESUME again,
+    // and fades back in. Holding keeps the sound continuous: what plays next follows what played
+    // last. LOW is small (8 ms) so slow but steady frames (a program writing every 95 ms) still
+    // play at full level. LOW and RESUME are at most 8 and 50 ms, and at most a quarter and 60%
+    // of the program's lead (the ring's fill while playing, a slowly decaying maximum), so a
+    // smaller queue target still plays and resumes.
     this.fade = fade;
     this.gain = 0; // fades in at the start too
     this.muted = true;
-    this.lowMax = rate * 0.025;
+    this.lowMax = rate * 0.008;
     this.resumeMax = rate * 0.05;
     this.lead = 0;
     this.fadeIn = 1 / (sampleRate * 0.01);
@@ -136,7 +138,7 @@ class RingPlayer extends AudioWorkletProcessor {
         const target = left < low ? 0 : 1;
         let g = this.gain;
         if (g !== target || target !== 1) {
-          // Out within 60% of LOW (at most 15 ms), so it ends before the ring does.
+          // Out within 60% of LOW, so it ends before the ring does.
           const step = target ? this.fadeIn : -1 / Math.max(64, Math.min(sampleRate * 0.015, (0.6 * low * sampleRate) / this.rate));
           peak = 0;
           for (let i = 0; i < n; i++) {

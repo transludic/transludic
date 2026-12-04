@@ -49,10 +49,14 @@ export function renderScale(program: string, params: URLSearchParams): RenderSca
   const choice = get(choiceKey(program));
   if (!param && choice && choice !== "auto") return { env: choice === "native" ? native() : choice, from: "choice", auto: false };
   if (param !== "auto" && !APPLE_MOBILE) return { env: undefined, from: "default", auto: false };
-  // Automatic: a step-down measured before, else the screen's pixels on a high-DPI screen.
+  // Automatic: a step-down measured before, else the screen's pixels on a high-DPI screen: the
+  // whole screen in its current orientation, not the page's size now (Safari's bars, before the
+  // first tap enters full screen, would cost a step on a 1024x768 iPad).
   const lowered = Number(get(autoKey(program)));
   if (lowered >= 1) return { env: String(lowered), from: "auto", auto: true };
-  return { env: devicePixelRatio >= 2 ? native() : undefined, from: "auto", auto: true };
+  const [long, short] = [Math.max(screen.width, screen.height), Math.min(screen.width, screen.height)];
+  const [w, h] = (innerWidth >= innerHeight ? [long, short] : [short, long]).map((v) => Math.round(v * devicePixelRatio));
+  return { env: devicePixelRatio >= 2 ? `${w}x${h}` : undefined, from: "auto", auto: true };
 }
 
 /** The menu's choices (menu.ts): [value, label]. */

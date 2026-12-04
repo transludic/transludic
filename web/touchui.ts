@@ -261,10 +261,10 @@ export class TouchControls {
         el.classList.toggle("on", on);
         this.act(b.action, on);
       } else if (b.opens) {
-        // A menu opens: Mouse mode, so taps reach it.
+        // A menu opens: Mouse mode, so taps reach it (first: switching lets go of what is held).
+        this.setPlaying(false);
         this.act(b.action, true);
         this.act(b.action, false);
-        this.setPlaying(false);
       } else {
         el.classList.add("down");
         this.act(b.action, true);
