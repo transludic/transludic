@@ -42,7 +42,8 @@ fi
 # web/host.ts PROGRAMS creates each program's memory at least as large as the module says.
 guest_feature() {
     case $1 in
-        rap_prog) echo "-F runtime/guest-384m" ;;
+        # Red Alert: its guest top is 61 MB at the menu and 73 MB in a mission (NOTES.md, lane gofs).
+        rap_prog) echo "-F runtime/guest-128m" ;;
         utp_prog) echo "-F runtime/guest-256m" ;;
         dxp_prog) echo "-F runtime/guest-256m" ;;
         # Duke Nukem 3D: its heap ends near 14 MB (duke3d/NOTES.md).

@@ -1034,7 +1034,8 @@ const PROGRAMS = new Map<string, Program>([
   // ra-index.json.
   ["rap_prog", {
     files: { index: "/ra-index.json", base: "/ra" },
-    memory: [416, 768],
+    // A 128 MB guest (build-wasm.sh): the module's minimum is about 132 MB.
+    memory: [160, 512],
     // Dragging draws the selection box; moving the cursor alone does nothing in Red Alert.
     dragPresses: true,
     // Two fingers scroll the map (the cursor on the screen's edge) instead of sending Escape.
