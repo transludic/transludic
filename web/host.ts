@@ -575,6 +575,9 @@ class Host implements exe.WasmHost {
     w.onerror = (e) => {
       console.error(`${threadName}: ${e.message}`);
       this.telemetry?.error(`${threadName}: ${e.message}`, { at: `${e.filename}:${e.lineno}` });
+      // A thread that never runs (its worker didn't load) would leave whoever waits for it
+      // waiting for good: the run failed.
+      this.report("fail", JSON.stringify({ kind: "thread", msg: `${threadName}: ${e.message}` }));
     };
     let io: MessagePort | undefined;
     if (init.ioWorker) {
