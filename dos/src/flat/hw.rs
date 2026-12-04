@@ -533,7 +533,8 @@ fn trace_mem(memory: &Memory, frame: u64) -> Option<u32> {
 
 /// THESEUS_TRACE_SHOT=<n>:<dir> (with THESEUS_TRACE_MEM): the frame, as
 /// <dir>/f<frame>-v<value>.ppm,
-/// whenever the first traced value changes to one in 1..=n (e.g. a demo's last inputs).
+/// whenever the first traced value changes to one in 1..=n (e.g. a demo's last inputs);
+/// `<n>/<step>:<dir>` only to multiples of step.
 #[cfg(not(target_family = "wasm"))]
 fn trace_shot(vga: &super::vga::Vga, memory: &Memory, first: u32, frame: u64) {
     let Some(spec) = host::env_var("THESEUS_TRACE_SHOT") else {
@@ -542,7 +543,10 @@ fn trace_shot(vga: &super::vga::Vga, memory: &Memory, first: u32, frame: u64) {
     let Some((n, dir)) = spec.split_once(':') else {
         return;
     };
-    if (1..=n.parse::<u32>().unwrap_or(0)).contains(&first) {
+    // <n>/<step>: only values that are multiples of step.
+    let (n, step) = n.split_once('/').unwrap_or((n, "1"));
+    let step = step.parse::<u32>().unwrap_or(1).max(1);
+    if (1..=n.parse::<u32>().unwrap_or(0)).contains(&first) && first % step == 0 {
         let _ = std::fs::write(
             format!("{dir}/f{frame:06}-v{first:05}.ppm"),
             vga.ppm(memory),
