@@ -973,6 +973,8 @@ const PROGRAMS = new Map<string, Program>([
         "+set vm_ui 1 +set net_enabled 0"],
     ],
   }],
+  // OpenGL 4.6 core-profile test (win32/tests/gl4test).
+  ["gl4_prog", {}],
   // 64-bit (x86-64) test programs, deusex-web x64/tests.
   ["hello64", {}],
   ["bench64", {}],

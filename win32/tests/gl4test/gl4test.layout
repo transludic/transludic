@@ -1,0 +1,5 @@
+# gl4test (build.sh) as a tc --layout program: opengl32 is loaded by name and the GL 4.6
+# entry points come from wglGetProcAddress (opengl32_core).
+gl4test.exe C:\gl4test.exe
+dynamic opengl32
+dynamic opengl32_core
