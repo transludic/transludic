@@ -529,11 +529,22 @@ impl Host {
     }
 
     pub fn time(&self) -> u32 {
+        if crate::vclock::on() {
+            return (crate::vclock::now_ns() / 1_000_000) as u32;
+        }
         unsafe { sdl::timer::SDL_GetTicks() as u32 }
+    }
+
+    /// Monotonic time in nanoseconds, real even under the virtual clock (crate::vclock).
+    pub fn real_time_ns(&self) -> u64 {
+        unsafe { sdl::timer::SDL_GetTicksNS() }
     }
 
     /// Monotonic time in nanoseconds (for rdtsc).
     pub fn time_ns(&self) -> u64 {
+        if crate::vclock::on() {
+            return crate::vclock::now_ns();
+        }
         unsafe { sdl::timer::SDL_GetTicksNS() }
     }
 

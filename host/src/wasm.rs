@@ -208,13 +208,24 @@ impl Host {
         }
     }
 
+    /// Monotonic time in nanoseconds, real even under the virtual clock (crate::vclock).
+    pub fn real_time_ns(&self) -> u64 {
+        (now_ms() * 1e6) as u64
+    }
+
     /// Monotonic time in nanoseconds (for rdtsc); performance.now() has microsecond-ish
     /// resolution.
     pub fn time_ns(&self) -> u64 {
+        if crate::vclock::on() {
+            return crate::vclock::now_ns();
+        }
         (now_ms() * 1e6) as u64
     }
 
     pub fn time(&self) -> u32 {
+        if crate::vclock::on() {
+            return (crate::vclock::now_ns() / 1_000_000) as u32;
+        }
         now_ms() as u32
     }
 

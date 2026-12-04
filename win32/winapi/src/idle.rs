@@ -58,11 +58,11 @@ struct Limits {
 fn clock_step_us() -> u64 {
     let mut step = u64::MAX;
     for _ in 0..3 {
-        let t0 = host::host().time_ns();
+        let t0 = host::host().real_time_ns();
         let mut t = t0;
         // At most ~10 ms: a clock coarser than that (or stopped) is taken as 10 ms.
         for _ in 0..1_000_000 {
-            t = host::host().time_ns();
+            t = host::host().real_time_ns();
             if t != t0 {
                 break;
             }
@@ -77,7 +77,9 @@ static CONFIG: LazyLock<Config> = LazyLock::new(|| {
     let mut v = spec.split(',').map(|s| s.trim().parse::<u64>().ok());
     let mut next = |default| v.next().flatten().unwrap_or(default);
     let mut config = Config {
-        on: spec != "0",
+        // On the virtual clock (host::vclock) time stands still between waits: every poll
+        // would look like a spin.
+        on: spec != "0" && !host::vclock::on(),
         stats: host::env_var("THESEUS_IDLE_STATS").is_some_and(|s| s != "0"),
         limits: Limits {
             spin_us: next(SPIN_US),
@@ -248,6 +250,12 @@ pub fn peek_leave() {
 /// A clock read (timeGetTime, GetTickCount, QueryPerformanceCounter): the host's time (ns), read
 /// after waiting if the program has been spinning.
 pub fn clock_ns() -> u64 {
+    if host::vclock::on() {
+        // A program may wait for the clock to change by reading it (timer calibration): on the
+        // virtual clock each read moves it on a little, so the wait ends, as deterministically.
+        host::vclock::advance(std::time::Duration::from_nanos(host::vclock::QUERY_NS));
+        return host::vclock::now_ns();
+    }
     let now = host::host().time_ns();
     if !enabled() {
         return now;
