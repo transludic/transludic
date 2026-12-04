@@ -37,12 +37,6 @@ pub fn SwitchToThread(_ctx: &mut Context) -> bool {
 }
 
 #[win32_derive::dllexport]
-pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, _bAlertable: bool) -> u32 {
-    Sleep(ctx, dwMilliseconds);
-    0
-}
-
-#[win32_derive::dllexport]
 pub fn GetTimeZoneInformation(ctx: &mut Context, lpTimeZoneInformation: crate::Ptr<u8>) -> u32 /* TIME_ZONE_ID */
 {
     // TIME_ZONE_INFORMATION is 172 bytes: only the bias (UTC = local + bias, in minutes), as

@@ -144,7 +144,9 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     lock.mappings = mappings;
     let mut ctx = Context::new(
         CPU::default(),
-        lock.objects.add(kernel32::Object::thread(1, false)).to_raw(),
+        lock.objects
+            .add(kernel32::Object::thread(1, false))
+            .to_raw(),
         1,
         memory,
         exe.blocks,

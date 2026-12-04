@@ -277,7 +277,6 @@ fn return_value(ctx: &Context) -> u32 {
     ctx.cpu.regs.eax
 }
 
-
 /// The calling thread (not the first) ends with `code`: it is signalled, its TEB and stack go,
 /// and it hands over its turn for good. Returns only to `create_thread`'s body, which then
 /// returns through gil::thread_body.
@@ -290,6 +289,11 @@ fn end_thread(ctx: &mut Context, code: u32) {
         k.mappings.remove(teb_addr, &format!("thread {id} TEB"));
         let stack = teb(ctx).Tib.StackLimit;
         k.mappings.remove(stack, &format!("thread {id} stack"));
+        #[cfg(feature = "x64")]
+        if ctx.cpu.long_mode() {
+            let teb64 = ctx.cpu64.regs.gs_base as u32;
+            k.mappings.remove(teb64, &format!("thread {id} TEB64"));
+        }
     }
     kernel32::thread_ended(HANDLE::from_raw(ctx.thread_handle), ctx.thread_id, code);
 }
