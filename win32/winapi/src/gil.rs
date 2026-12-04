@@ -40,6 +40,29 @@ static WAITING: AtomicU32 = AtomicU32::new(0);
 /// Turns taken after waiting (hand-overs), and yields that handed over (THESEUS_THREAD_STATS).
 pub static HANDOVERS: AtomicU32 = AtomicU32::new(0);
 pub static YIELDS: AtomicU32 = AtomicU32::new(0);
+/// Blocking calls that handed the turn over (`blocking` with other threads).
+pub static BLOCKING: AtomicU32 = AtomicU32::new(0);
+
+/// THESEUS_THREAD_STATS=1: once a second (at a blocking call), the blocking calls, hand-overs
+/// and yields since the last line. (user32's PostThreadMessage logs the same with its posts.)
+fn stats_tick() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| host::env_var("THESEUS_THREAD_STATS").as_deref() == Some("1")) {
+        return;
+    }
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let now = host::host().time();
+    if now.wrapping_sub(LAST.load(Ordering::Relaxed)) < 1000 {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    log::info!(
+        "turn stats: {} blocking calls, {} hand-overs, {} yields",
+        BLOCKING.swap(0, Ordering::Relaxed),
+        HANDOVERS.swap(0, Ordering::Relaxed),
+        YIELDS.swap(0, Ordering::Relaxed)
+    );
+}
 
 fn acquire() {
     HANDOVERS.fetch_add(1, Ordering::Relaxed);
@@ -68,6 +91,8 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
     if !threaded() {
         return f();
     }
+    BLOCKING.fetch_add(1, Ordering::Relaxed);
+    stats_tick();
     release();
     let r = f();
     acquire();
