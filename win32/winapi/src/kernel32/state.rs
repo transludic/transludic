@@ -24,6 +24,9 @@ pub struct State {
     pub tebs: Vec<u32>,
     /// Named events, mutexes and semaphores.
     pub names: HashMap<String, crate::HANDLE>,
+    /// The static TLS (.tls) templates of the program's 64-bit modules, by TLS index.
+    #[cfg(feature = "x64")]
+    pub static_tls: Vec<kernel32::TlsTemplate>,
     pub dlls: Box<dyn kernel32::DLLs>,
     pub objects: Handles<Object>,
 }
@@ -44,6 +47,8 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         tls_used: 0,
         tebs: Vec::new(),
         names: HashMap::new(),
+        #[cfg(feature = "x64")]
+        static_tls: Vec::new(),
         dlls: Box::new(kernel32::Exports::default()),
         objects: Handles::new(0x1000),
     });

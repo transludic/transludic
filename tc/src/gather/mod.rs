@@ -130,6 +130,9 @@ struct Traverse<'a> {
     jump_table_of: HashMap<u32, u32>,
     /// Jump table address -> the code addresses read from it.
     table_targets: HashMap<u32, Vec<u32>>,
+    /// 64-bit code: what is known at the start of a block from the blocks that branch to it
+    /// (see block::EdgeState), for recognizing switch tables addressed through a register.
+    edge_states: HashMap<u32, block::EdgeState>,
 }
 
 impl<'a> Traverse<'a> {
@@ -147,6 +150,7 @@ impl<'a> Traverse<'a> {
             blocks: Default::default(),
             jump_table_of: Default::default(),
             table_targets: Default::default(),
+            edge_states: Default::default(),
         }
     }
 
@@ -157,7 +161,12 @@ impl<'a> Traverse<'a> {
                     continue; // real code in another module of the program
                 }
                 if !import.data {
-                    let func = format!("{}::{}", import.dll, import.func);
+                    let func = format!(
+                        "{}::{}{}",
+                        import.dll,
+                        import.func,
+                        self.module.builtin_suffix()
+                    );
                     self.blocks.insert(
                         import.addr,
                         Block {

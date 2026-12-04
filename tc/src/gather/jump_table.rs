@@ -82,4 +82,41 @@ impl<'a> Traverse<'a> {
         }
         found
     }
+
+    /// Queue the targets of an x64 switch table of 32-bit offsets from `base` (see
+    /// block::TableLoad), returning how many it had.
+    pub fn scan_rel_jump_table(
+        &mut self,
+        table: u32,
+        base: u32,
+        known_len: Option<usize>,
+    ) -> usize {
+        if !self.seen_tables.insert(table) {
+            return 0;
+        }
+        let code = self.module.code_memory();
+        let limit = known_len.unwrap_or(2048);
+        let (mut addr, mut found) = (table, 0);
+        for _ in 0..limit {
+            if addr as usize + 4 > self.mem.bytes.len() {
+                break;
+            }
+            // Sign doesn't matter: the sum is taken modulo 2^32 either way.
+            let target = base.wrapping_add(self.mem.read::<u32>(addr));
+            let valid = code.contains(&target) && self.looks_like_code(target);
+            if !valid && known_len.is_none() {
+                break;
+            }
+            if valid {
+                self.table_targets.entry(table).or_default().push(target);
+                self.queue.enqueue(self.module.local_addr(target));
+                found += 1;
+            }
+            addr += 4;
+        }
+        if found > 0 {
+            self.data_ranges.push(table..addr);
+        }
+        found
+    }
 }

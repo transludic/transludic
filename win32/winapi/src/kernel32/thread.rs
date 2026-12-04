@@ -82,22 +82,21 @@ impl kernel32::State {
         let thread_id = self.next_thread_id;
         self.next_thread_id += 1;
         let handle = self.objects.add(Object::thread(thread_id, suspended));
-        let mut new_ctx = Box::new(Context {
-            cpu: runtime::CPU::default(),
-            thread_handle: handle.to_raw(),
+        #[allow(unused_mut)]
+        let mut cpu = runtime::CPU::default();
+        #[cfg(feature = "x64")]
+        {
+            cpu.long_mode = ctx.cpu.long_mode();
+        }
+        let mut new_ctx = Box::new(Context::new(
+            cpu,
+            handle.to_raw(),
             thread_id,
             // See docstring on Memory about the unsafety of sharing memory in this way.
-            memory: ctx.memory.unsafe_clone(),
-            blocks: ctx.blocks,
-            funcs: ctx.funcs,
-            cache: Default::default(),
-            func_cache: Context::new_func_cache(),
-            recent: [Context::return_from_x86; 4],
-            cont_pc: 0,
-            redirect: 0,
-            unwinding: false,
-            depth: 0,
-        });
+            ctx.memory.unsafe_clone(),
+            ctx.blocks,
+            ctx.funcs,
+        ));
         self.init_thread(&mut new_ctx, teb(ctx).Peb);
         crate::gil::thread_created();
         let body = Box::new(move || {
@@ -115,7 +114,8 @@ impl kernel32::State {
                     );
                 }
                 proc(ctx);
-                end_thread(ctx, ctx.cpu.regs.eax);
+                let code = return_value(ctx);
+                end_thread(ctx, code);
             })
         });
         if let Err(err) = host::spawn_thread(name.clone(), body) {
@@ -152,8 +152,131 @@ impl kernel32::State {
         ctx.cpu.regs.ebp = stack_pointer;
         teb.Tib.StackBase = stack_pointer;
         teb.Tib.StackLimit = stack_addr;
+        #[cfg(feature = "x64")]
+        if ctx.cpu.long_mode() {
+            self.init_thread64(ctx, peb_addr, stack_addr, stack_pointer);
+        }
+    }
+    /// 64-bit code: a TEB at the x64 offsets, addressed through gs (gs:[0x30] is its own
+    /// address), and the stack in rsp.
+    #[cfg(feature = "x64")]
+    fn init_thread64(&mut self, ctx: &mut Context, peb_addr: u32, stack_lo: u32, stack_hi: u32) {
+        const TEB64_SIZE: u32 = 0x2000;
+        let teb = self
+            .mappings
+            .alloc(format!("thread {} TEB64", ctx.thread_id), TEB64_SIZE);
+        let m = &mut ctx.memory;
+        m.write::<u64>(teb + 0x08, stack_hi as u64); // StackBase
+        m.write::<u64>(teb + 0x10, stack_lo as u64); // StackLimit
+        m.write::<u64>(teb + 0x30, teb as u64); // Self
+        m.write::<u64>(teb + 0x40, 1); // ClientId.UniqueProcess
+        m.write::<u64>(teb + 0x48, ctx.thread_id as u64); // ClientId.UniqueThread
+        // TODO: a PEB64 (this is the 32-bit layout's address).
+        m.write::<u64>(teb + 0x60, peb_addr as u64); // ProcessEnvironmentBlock
+        ctx.cpu64.regs.gs_base = teb as u64;
+        ctx.cpu64.regs.rsp = stack_hi as u64;
+        ctx.cpu64.regs.rbp = 0;
+        self.alloc_static_tls(ctx);
+    }
+
+    /// The current thread's copies of the modules' static TLS, in the array at
+    /// gs:[0x58] (ThreadLocalStoragePointer) that compiled `__thread` accesses index.
+    #[cfg(feature = "x64")]
+    fn alloc_static_tls(&mut self, ctx: &mut Context) {
+        if self.static_tls.is_empty() {
+            return;
+        }
+        let n = self.static_tls.len() as u32;
+        let array = self.process_heap.alloc(&mut ctx.memory, 8 * n);
+        for (i, t) in self.static_tls.iter().enumerate() {
+            let len = t.end - t.start;
+            let block = self.process_heap.alloc(&mut ctx.memory, len + t.zero_fill);
+            let data = ctx.memory[t.start..][..len as usize].to_vec();
+            ctx.memory[block..][..len as usize].copy_from_slice(&data);
+            ctx.memory[block + len..][..t.zero_fill as usize].fill(0);
+            ctx.memory.write::<u64>(array + 8 * i as u32, block as u64);
+        }
+        let teb = ctx.cpu64.regs.gs_base as u32;
+        ctx.memory.write::<u64>(teb + 0x58, array as u64);
     }
 }
+
+/// A module's static TLS: its .tls directory (IMAGE_TLS_DIRECTORY64), absolute addresses.
+#[cfg(feature = "x64")]
+#[derive(Clone, Copy, Debug)]
+pub struct TlsTemplate {
+    pub start: u32,
+    pub end: u32,
+    pub zero_fill: u32,
+    /// The null-terminated array of TLS callbacks, or 0.
+    pub callbacks: u32,
+    pub base: u32,
+}
+
+/// Set up the static TLS of the program's 64-bit modules (mapped at `bases`, headers
+/// included): give each a TLS index (written to its _tls_index), and the current thread its
+/// copies. Call once the first thread exists, before any module code runs.
+#[cfg(feature = "x64")]
+pub fn init_static_tls(ctx: &mut Context, bases: &[u32]) {
+    let mut templates = vec![];
+    for &base in bases {
+        let m = &ctx.memory;
+        let pe = base + m.read::<u32>(base + 0x3c);
+        if m.read::<u32>(pe) != 0x4550 || m.read::<u16>(pe + 24) != 0x20b {
+            continue; // not PE32+
+        }
+        let dir = pe + 24 + 112 + 9 * 8; // DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS]
+        let rva = m.read::<u32>(dir);
+        if rva == 0 {
+            continue;
+        }
+        let d = base + rva;
+        let t = TlsTemplate {
+            start: m.read::<u64>(d) as u32,
+            end: m.read::<u64>(d + 8) as u32,
+            zero_fill: m.read::<u32>(d + 32),
+            callbacks: m.read::<u64>(d + 24) as u32,
+            base,
+        };
+        let index_addr = m.read::<u64>(d + 16) as u32;
+        if index_addr != 0 {
+            ctx.memory.write::<u32>(index_addr, templates.len() as u32);
+        }
+        log::info!("static TLS of module {base:#x}: {t:x?}");
+        templates.push(t);
+    }
+    let mut lock = kernel32::lock();
+    lock.static_tls = templates;
+    lock.alloc_static_tls(ctx);
+}
+
+/// Run the modules' TLS callbacks (reason: DLL_PROCESS_ATTACH 1, DLL_THREAD_ATTACH 2).
+#[cfg(feature = "x64")]
+pub fn run_tls_callbacks(ctx: &mut Context, reason: u32) {
+    let templates = kernel32::lock().static_tls.clone();
+    for t in templates {
+        let mut p = t.callbacks;
+        while p != 0 {
+            let f = ctx.memory.read::<u64>(p) as u32;
+            if f == 0 {
+                break;
+            }
+            let cont = ctx.indirect32(f);
+            ctx.call_guest(cont, &[t.base, reason, 0]);
+            p += 8;
+        }
+    }
+}
+
+/// The thread procedure's return value: eax (rax in 64-bit code).
+fn return_value(ctx: &Context) -> u32 {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        return ctx.cpu64.regs.rax as u32;
+    }
+    ctx.cpu.regs.eax
+}
+
 
 /// The calling thread (not the first) ends with `code`: it is signalled, its TEB and stack go,
 /// and it hands over its turn for good. Returns only to `create_thread`'s body, which then
@@ -198,8 +321,10 @@ pub fn CreateThread(
     let name = format!("thread {}@{:x}", lock.next_thread_id, lpStartAddress.addr);
     let suspended = dwCreationFlags & CREATE_SUSPENDED != 0;
     let (handle, id) = lock.create_thread(ctx, name, suspended, move |ctx| {
+        #[cfg(feature = "x64")]
+        run_tls_callbacks(ctx, 2); // DLL_THREAD_ATTACH
         let f = ctx.indirect32(lpStartAddress.addr);
-        ctx.call32_x86(f, vec![lpParameter.addr]);
+        ctx.call_guest(f, &[lpParameter.addr]);
     });
     drop(lock);
     if lpThreadId.addr != 0 {

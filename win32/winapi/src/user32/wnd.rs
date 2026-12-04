@@ -152,8 +152,7 @@ fn find_class_registered(key: &Result<u16, String>) -> Option<u16> {
 /// result.
 pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
     let f: Cont = ctx.indirect32(wndproc);
-    ctx.call32_x86(f, vec![hwnd, msg, w, l]);
-    ctx.cpu.regs.eax
+    ctx.call_guest(f, &[hwnd, msg, w, l])
 }
 
 /// SendMessage: run the window's procedure on this message now.

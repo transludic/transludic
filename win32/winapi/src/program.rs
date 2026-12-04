@@ -92,8 +92,8 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
     if data.is_dll && data.entry != 0 {
         log::info!("{}: DllMain(PROCESS_ATTACH)", data.name);
         // No lock is held here: DllMain runs guest code that calls back into the API.
-        ctx.call32_x86(Cont(Context::enter_func, data.entry), vec![data.base, 1, 0]);
-        if ctx.cpu.regs.eax == 0 {
+        let ok = ctx.call_guest(Cont(Context::enter_func, data.entry), &[data.base, 1, 0]);
+        if ok == 0 {
             log::warn!("{}: DllMain returned FALSE", data.name);
         }
     }
@@ -204,24 +204,14 @@ pub fn run(
     register();
     let mut lock = kernel32::lock();
     lock.mappings = mappings;
-    let mut ctx = Context {
-        cpu: CPU::default(),
-        thread_handle: lock
-            .objects
-            .add(kernel32::Object::thread(1, false))
-            .to_raw(),
-        thread_id: 1,
+    let mut ctx = Context::new(
+        CPU::default(),
+        lock.objects.add(kernel32::Object::thread(1, false)).to_raw(),
+        1,
         memory,
         blocks,
         funcs,
-        cache: Default::default(),
-        func_cache: Context::new_func_cache(),
-        recent: [Context::return_from_x86; 4],
-        cont_pc: 0,
-        redirect: 0,
-        unwinding: false,
-        depth: 0,
-    };
+    );
     crate::crash::set_context(&ctx);
     runtime::interrupt::set_max_depth(max_call_depth());
     // The page reports how much of the guest memory the program uses (telemetry).
@@ -230,8 +220,20 @@ pub fn run(
         runtime::set_follow_thunks(false);
     }
     ctx.cpu.regs = regs;
+    #[cfg(feature = "x64")]
+    {
+        ctx.cpu.long_mode = X64.load(std::sync::atomic::Ordering::Relaxed);
+    }
     lock.init_process(&mut ctx);
     drop(lock);
+    #[cfg(feature = "x64")]
+    crate::data_imports::bind(&mut ctx);
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let bases: Vec<u32> = all.iter().map(|m| m.base).collect();
+        kernel32::init_static_tls(&mut ctx, &bases);
+        kernel32::run_tls_callbacks(&mut ctx, 1); // DLL_PROCESS_ATTACH
+    }
 
     // The exe's own imports load before it runs, as the Windows loader would do.
     for dep in exe.imports {
@@ -250,5 +252,15 @@ pub fn run(
             .unwrap()
             .state = InitState::Ready;
     }
-    ctx.call32_x86(Cont(Context::enter_func, exe.entry), vec![]);
+    ctx.call_guest(Cont(Context::enter_func, exe.entry), &[]);
+}
+
+/// The program's modules are 64-bit code (tc --emit-builtins puts the call in `register`;
+/// such programs build winapi with the x64 feature).
+#[cfg(feature = "x64")]
+static X64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "x64")]
+pub fn set_x64() {
+    X64.store(true, std::sync::atomic::Ordering::Relaxed);
 }

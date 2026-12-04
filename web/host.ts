@@ -1015,6 +1015,25 @@ const PROGRAMS = new Map<string, Program>([
   ["benchfnt", {}],
   ["pathsf", {}],
   ["threadsf", {}],
+  // OpenArena 0.8.8 on ioquake3's official Windows x86-64 build (deusex-web x64/oa, rung 4):
+  // C:\ is public/oa (game-oa/web: the exe, the renderer DLL, baseoa's pk3s), listed in
+  // oa-index.json. Silent, no network, QVMs interpreted, the opengl1 renderer.
+  ["oa_prog", {
+    files: { index: "/oa-index.json", base: "/oa" },
+    env: [
+      ["THESEUS_CMDLINE", '"C:\\ioquake3.x86_64.exe" +set fs_basepath C:\\ +set fs_homepath C:\\home ' +
+        "+set com_basegame baseoa +set s_initsound 0 +set cl_renderer opengl1 +set r_fullscreen 0 " +
+        "+set r_mode -1 +set r_customwidth 800 +set r_customheight 600 +set vm_game 1 +set vm_cgame 1 " +
+        "+set vm_ui 1 +set net_enabled 0"],
+    ],
+  }],
+  // 64-bit (x86-64) test programs, deusex-web x64/tests.
+  ["hello64", {}],
+  ["bench64", {}],
+  ["paths64", {}],
+  ["sse64", {}],
+  // 32-bit SSE3/CMOV test (sse64.c for i686), translated with tc --sse.
+  ["sse32", {}],
 ]);
 
 /** A program's wasm memory unless it says (Program.memory): the default 1 GB guest memory
@@ -1035,7 +1054,18 @@ async function main() {
   // Before anything can fail, so the failure is reported.
   const telemetry = params.has("telemetry") ? new Telemetry("./__telemetry") : undefined;
 
-  const name = params.get("exe") ?? "mine";
+  if (!params.has("exe")) {
+    // No program named (a bookmark or home-screen icon of the bare page): a list of the games
+    // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"]];
+    const keep = params.toString();
+    document.body.innerHTML =
+      `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +
+      games.map(([exe, title]) => `<p><a style="color:#8cf" href="?exe=${exe}${keep ? `&${keep}` : ""}">${title}</a></p>`).join("") +
+      `</div>`;
+    return;
+  }
+  const name = params.get("exe")!;
   const program = PROGRAMS.get(name);
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
   // against a limit per process, and reserves address space for the maximum when it can't use a

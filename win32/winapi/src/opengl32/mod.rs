@@ -434,6 +434,8 @@ pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
     let v = match pname {
         GL_MAX_TEXTURE_SIZE => 2048,
         GL_MAX_TEXTURE_UNITS_ARB => 1,
+        0x0d05 => front::alignment(true) as i32, // GL_PACK_ALIGNMENT
+        0x0cf5 => front::alignment(false) as i32, // GL_UNPACK_ALIGNMENT
         _ => {
             log::warn!("glGetIntegerv({pname:#x}): 0");
             0
@@ -535,7 +537,12 @@ fn create_renderer() -> Result<Renderer, String> {
     #[cfg(target_family = "wasm")]
     let gl = remote::Gl::new();
     let r = Renderer::new(gl, w, h)?;
-    log::info!("OpenGL: {w}x{h} renderer ready");
+    // Natively the GLES device (Mesa's driver or llvmpipe); in the browser the page's WebGL.
+    #[cfg(not(target_family = "wasm"))]
+    let device = unsafe { glow::HasContext::get_parameter_string(&r.gl, glow::RENDERER) };
+    #[cfg(target_family = "wasm")]
+    let device = "the page's WebGL2";
+    log::info!("OpenGL: {w}x{h} renderer ready on {device}");
     Ok(r)
 }
 
@@ -613,9 +620,6 @@ pub fn glTexImage1D(
 }
 
 #[win32_derive::dllexport]
-pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
-
-#[win32_derive::dllexport]
 pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
 
 #[win32_derive::dllexport]
@@ -652,9 +656,6 @@ pub fn glLoadMatrixd(_ctx: &mut Context, a0: u32) {}
 pub fn glMultMatrixd(_ctx: &mut Context, a0: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glTranslatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
-
-#[win32_derive::dllexport]
 pub fn glTranslated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {}
 
 #[win32_derive::dllexport]
@@ -670,12 +671,6 @@ pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
 pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {}
 
 #[win32_derive::dllexport]
-pub fn glPushMatrix(_ctx: &mut Context) {}
-
-#[win32_derive::dllexport]
-pub fn glPopMatrix(_ctx: &mut Context) {}
-
-#[win32_derive::dllexport]
 pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {}
 
 #[win32_derive::dllexport]
@@ -688,7 +683,9 @@ pub fn glFrontFace(_ctx: &mut Context, a0: u32) {}
 pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glPixelStorei(_ctx: &mut Context, a0: u32, a1: i32) {}
+pub fn glPixelStorei(_ctx: &mut Context, pname: u32, value: i32) {
+    front::pixel_store(pname, value);
+}
 
 #[win32_derive::dllexport]
 pub fn glPixelStoref(_ctx: &mut Context, a0: u32, a1: f32) {}
@@ -736,12 +733,6 @@ pub fn glPolygonMode(_ctx: &mut Context, a0: u32, a1: u32) {}
 
 #[win32_derive::dllexport]
 pub fn glNormalPointer(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glDrawElements(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {}
-
-#[win32_derive::dllexport]
-pub fn glArrayElement(_ctx: &mut Context, a0: i32) {}
 
 #[win32_derive::dllexport]
 pub fn glPushAttrib(_ctx: &mut Context, a0: u32) {}
@@ -839,3 +830,28 @@ pub fn glLogicOp(_ctx: &mut Context, a0: u32) {}
 
 #[win32_derive::dllexport]
 pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {}
+
+// Without the x64 feature these are stubs (see front.rs's versions).
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
+
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glTranslatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
+
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glPushMatrix(_ctx: &mut Context) {}
+
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glPopMatrix(_ctx: &mut Context) {}
+
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glDrawElements(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {}
+
+#[cfg(not(feature = "x64"))]
+#[win32_derive::dllexport]
+pub fn glArrayElement(_ctx: &mut Context, a0: i32) {}

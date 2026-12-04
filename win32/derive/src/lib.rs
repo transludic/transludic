@@ -2,8 +2,15 @@ use proc_macro::TokenStream;
 use quote::*;
 use syn::*;
 
+/// `#[dllexport]`: a stdcall function (it pops its arguments). `#[dllexport(cdecl)]`: the
+/// caller pops them (the C runtime's functions); only the 32-bit wrapper differs.
 #[proc_macro_attribute]
-pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
+pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
+    let cdecl = match attr.to_string().trim() {
+        "" => false,
+        "cdecl" => true,
+        other => panic!("dllexport: unknown option {other:?}"),
+    };
     let input = tokens.clone();
 
     let func: ItemFn = syn::parse_macro_input!(input);
@@ -27,25 +34,60 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     //   let bar = read(esp + 4);
     //   ...
     // Each argument takes 4 bytes of stack, except f64 (e.g. glOrtho's), which takes 8.
+    // The Win64 wrapper reads the same arguments from 8-byte slots (see fetch_args64).
     let mut stack_bytes = 0u32;
+    let mut fetch_args64 = vec![];
     let fetch_args = {
         let mut v = vec![];
-        for (arg, ty) in args.iter() {
+        for (i, (arg, ty)) in args.iter().enumerate() {
             let offset = stack_bytes;
+            // Win64: [rsp] is the return address, argument k (from 0) is at rsp + 8 + 8k once
+            // the register arguments are homed (see winapi::win64_home).
+            let offset64 = 8 * i as u32;
+            // Win64 passes the first four float arguments in xmm0-3 (by position) instead.
+            let xmm = i.wrapping_sub(1);
             if matches!(ty, Type::Path(p) if p.path.is_ident("f64")) {
                 v.push(quote! {
                     let #arg = f64::from_bits(ctx.memory.read::<u64>(ctx.cpu.regs.esp + #offset));
                 });
+                fetch_args64.push(if xmm < 4 {
+                    quote! { let #arg = f64::from_bits(ctx.cpu64.xmm[#xmm] as u64); }
+                } else {
+                    quote! { let #arg = f64::from_bits(ctx.memory.read::<u64>(sp + #offset64)); }
+                });
                 stack_bytes += 8;
+            } else if i > 0 && xmm < 4 && matches!(ty, Type::Path(p) if p.path.is_ident("f32")) {
+                v.push(quote! {
+                    let #arg = <#ty>::from_abi(ctx.memory.read::<u32>(ctx.cpu.regs.esp + #offset));
+                });
+                fetch_args64
+                    .push(quote! { let #arg = f32::from_bits(ctx.cpu64.xmm[#xmm] as u32); });
+                stack_bytes += 4;
+            } else if i == 0 {
+                // The return address: 8 bytes, below 4 GB.
+                v.push(quote! {
+                    let #arg = <#ty>::from_abi(ctx.memory.read::<u32>(ctx.cpu.regs.esp + #offset));
+                });
+                fetch_args64.push(quote! {
+                    let #arg = ctx.memory.read::<u64>(sp) as u32;
+                });
+                stack_bytes += 4;
             } else {
                 v.push(quote! {
                     let #arg = <#ty>::from_abi(ctx.memory.read::<u32>(ctx.cpu.regs.esp + #offset));
+                });
+                // The low half of the slot: 32-bit values, and addresses (below 4 GB).
+                fetch_args64.push(quote! {
+                    let #arg = <#ty>::from_abi(ctx.memory.read::<u32>(sp + #offset64));
                 });
                 stack_bytes += 4;
             }
         }
         quote!(#(#v)*)
     };
+    let fetch_args64 = quote!(#(#fetch_args64)*);
+    // The 32-bit wrapper pops the return address, and for stdcall the arguments too.
+    let pop32 = if cdecl { 4 } else { stack_bytes };
 
     // generate
     //    println!("00401000 FooBar(baz=3 blah=4)");
@@ -64,8 +106,40 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     let trace_cache = format_ident!("{}_trace", name);
 
     let wrapper_name = format_ident!("{}_stdcall", name);
+    let wrapper64_name = format_ident!("{}_win64", name);
     let mut call_args = args.iter().map(|(arg, _)| arg);
     call_args.next(); // skip return_addr
+    let call_args: Vec<_> = call_args.collect();
+
+    // Float results: st0 for stdcall, xmm0 for Win64.
+    let float_ret = matches!(&func.sig.output,
+        ReturnType::Type(_, t) if matches!(&**t, Type::Path(p) if p.path.is_ident("f32") || p.path.is_ident("f64")));
+    let (set_ret, set_ret64) = if float_ret {
+        (
+            quote! {
+                let ret = #name(ctx, #(#call_args),*);
+                ctx.cpu.fpu.push(ret as f64);
+            },
+            quote! {
+                let ret = #name(ctx, #(#call_args),*);
+                ctx.cpu64.xmm[0] = ret.to_bits() as u128;
+            },
+        )
+    } else {
+        (
+            quote! {
+                let ret: ABIReturn = #name(ctx, #(#call_args),*).into();
+                ctx.cpu.regs.eax = ret.to_abi_return();
+                if let Some(hi) = ret.high() {
+                    ctx.cpu.regs.edx = hi;
+                }
+            },
+            quote! {
+                let ret: ABIReturn = #name(ctx, #(#call_args),*).into();
+                ctx.cpu64.regs.rax = ret.to_abi_return64();
+            },
+        )
+    };
 
     let out: TokenStream = quote! {
         static mut #trace_cache: Option<crate::trace::Trace> = None;
@@ -78,9 +152,27 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             if matches!(trace, crate::trace::Trace::Before) {
                 #trace
             }
-            let ret: ABIReturn = #name(ctx, #(#call_args),*).into();
-            ctx.cpu.regs.eax = ret.to_abi_return();
-            ctx.cpu.regs.esp += #stack_bytes;
+            #set_ret
+            ctx.cpu.regs.esp += #pop32;
+            ctx.indirect32(return_addr)
+        }
+
+        /// The same function called from 64-bit code (Win64 convention): arguments in rcx,
+        /// rdx, r8, r9 and then the stack, result in rax, the caller pops the arguments.
+        /// Only in winapi built with the x64 feature (64-bit programs).
+        #[cfg(feature = "x64")]
+        #[allow(static_mut_refs)]
+        pub fn #wrapper64_name(ctx: &mut crate::Context) -> runtime::Cont {
+            use crate::{ABIReturn, FromABIParam};
+            use runtime::*;
+            let sp = crate::win64_home(ctx);
+            #fetch_args64
+            let trace = crate::trace::get(unsafe { &mut #trace_cache }, file!());
+            if matches!(trace, crate::trace::Trace::Before) {
+                #trace
+            }
+            #set_ret64
+            ctx.cpu64.regs.rsp += 8;
             ctx.indirect32(return_addr)
         }
     }

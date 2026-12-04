@@ -8,7 +8,7 @@ pub mod exe;
 mod gather;
 pub mod layout;
 mod memory;
-pub use codegen::RUSTFMT;
+pub use codegen::{RUSTFMT, SSE32};
 pub use gather::{EntryPoint, Gather, IP};
 use runtime::segofs;
 
@@ -49,6 +49,10 @@ pub struct WindowsModule {
     /// Writable sections: code found there may be patched at run time (see codegen's
     /// self-modifying-code handling).
     pub writable: Vec<std::ops::Range<u32>>,
+    /// 32 (PE32, i386) or 64 (PE32+, x86-64).
+    pub bits: u32,
+    /// x64: function starts from the exception directory (.pdata), entry points.
+    pub func_starts: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,7 +80,17 @@ impl Module {
     pub fn bitness(&self) -> u32 {
         match self {
             Module::DOS(_) => 16,
-            Module::Windows(_) => 32,
+            Module::Windows(m) => m.bits,
+        }
+    }
+
+    /// Suffix of the winapi wrapper a builtin call goes to: the stdcall stack convention for
+    /// 32-bit code, the Win64 register convention for 64-bit (see win32/derive).
+    pub fn builtin_suffix(&self) -> &'static str {
+        if self.bitness() == 64 {
+            "_win64"
+        } else {
+            "_stdcall"
         }
     }
     fn is_dos(&self) -> bool {
@@ -170,6 +184,7 @@ pub struct Block {
 
 pub enum BlockType {
     Instrs(Vec<Instr>),
+    /// A builtin, by its full wrapper name ("dll::func_stdcall" or "dll::func_win64").
     Stdcall(String),
     Extern(u32), // TODO: use ip instead
 }
@@ -184,7 +199,7 @@ impl Block {
                 IP::Flat(addr) => format!("x{:x}", addr),
                 IP::Seg(addr) => format!("x{:04x}_{:04x}", addr.seg, addr.ofs),
             },
-            BlockType::Stdcall(func) => format!("{}_stdcall", func),
+            BlockType::Stdcall(func) => func.clone(),
             BlockType::Extern(ip) => format!("x{:x}", ip),
         }
     }
@@ -227,10 +242,11 @@ impl State {
     /// For any dll used by the module, reserve executable-memory addresses for
     /// the things it can't import statically: COM vtable entries, and the
     /// functions it may look up through GetProcAddress.
-    fn add_vtables(&mut self) -> u32 {
+    fn add_vtables(&mut self) {
         let Module::Windows(module) = &mut self.module else {
             unreachable!()
         };
+        let slot = module.bits / 8; // pointer size
         let mut addr = 0; // only set up if vtables are needd
         for (dll, vtables) in [
             ("ddraw", winapi::ddraw::VTABLES.as_slice()),
@@ -257,7 +273,7 @@ impl State {
                         data: false,
                         module: false,
                     });
-                    addr += 4;
+                    addr += slot;
                 }
             }
         }
@@ -294,46 +310,42 @@ impl State {
                     data: false,
                     module: false,
                 });
-                addr += 4;
+                addr += slot;
             }
         }
-
-        addr
     }
 
-    fn write_iat(&mut self, data_addr: u32) {
+    /// Store an address in a pointer-sized slot (an IAT entry): 8 bytes in a 64-bit image,
+    /// where addresses stay below 4 GB.
+    fn write_slot(mem: &mut Memory, bits: u32, at: u32, addr: u32) {
+        if bits == 64 {
+            mem.write::<u64>(at, addr as u64);
+        } else {
+            mem.write::<u32>(at, addr);
+        }
+    }
+
+    /// Fill the IAT: builtins get their synthetic addresses. Data imports stay 0 until the
+    /// loader binds them (codegen registers them, see winapi's data_imports).
+    fn write_iat(&mut self) {
         let Module::Windows(module) = &mut self.module else {
             unreachable!()
         };
-        let mut data_addr = data_addr;
         let mut func_addr = 0xfafbfc00;
         for import in module.imports.iter_mut() {
             if import.iat_addr == 0 {
                 panic!("{import:#x?}");
             }
-            if let Some((l, i)) = &self.layout {
+            if let Some((l, _)) = &self.layout {
                 if !import.module && !import.data && import.addr == 0 {
                     // Dynamic exports added after apply_layout.
                     import.addr = l.builtins[&(import.dll.clone(), import.func.clone())];
                 }
-                if import.data && import.addr == 0 {
-                    if data_addr == 0 {
-                        data_addr = l.modules[*i].extra_page() + 0x800;
-                    }
-                    import.addr = data_addr;
-                    data_addr += 4;
-                }
-                self.mem.write::<u32>(import.iat_addr, import.addr);
-                continue;
-            }
-            if import.data {
-                import.addr = data_addr;
-                data_addr += 4;
-            } else {
+            } else if !import.data {
                 import.addr = func_addr;
                 func_addr += 1;
             }
-            self.mem.write::<u32>(import.iat_addr, import.addr);
+            Self::write_slot(&mut self.mem, module.bits, import.iat_addr, import.addr);
         }
     }
 
@@ -343,7 +355,7 @@ impl State {
         let Some((l, me)) = &self.layout else {
             return Ok(());
         };
-        // The page after the image holds data imports and dynamic-export slots.
+        // The page after the image holds dynamic-export slots.
         self.mem
             .reserve("imports".into(), l.modules[*me].extra_page(), 0x1000);
         let Module::Windows(module) = &mut self.module else {
@@ -385,10 +397,16 @@ impl State {
         }
     }
 
-    pub fn init_imports(&mut self) {
+    /// Give every import (and dynamic export) its IAT entry. With `stub`, first point imports
+    /// at generated stubs as `stub_imports` does: dynamic exports included, so a function
+    /// winapi lacks that a program could look up (GetProcAddress) is a stub too.
+    pub fn init_imports(&mut self, stub: Option<Option<&std::collections::HashSet<String>>>) {
         if matches!(self.module, Module::Windows(_)) {
-            let data_addr = self.add_vtables();
-            self.write_iat(data_addr);
+            self.add_vtables();
+            if let Some(available) = stub {
+                self.stub_imports(available);
+            }
+            self.write_iat();
         }
     }
 
