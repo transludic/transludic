@@ -436,6 +436,37 @@ impl Host {
     }
 }
 
+/// Start `f` on a worker of its own (see host::spawn_thread): the page creates it on this memory
+/// and it calls `thread_entry` with the closure's address. The program's worker adds its
+/// compiled module and clock origin to the message (web/worker.ts).
+#[cfg(feature = "wasm_worker")]
+pub(crate) fn spawn_thread(name: &str, f: Box<dyn FnOnce() + Send>) -> Result<(), String> {
+    let ptr = Box::into_raw(Box::new(f)) as u32;
+    let args = js_sys::Array::new();
+    args.push(&JsValue::from(ptr));
+    args.push(&JsValue::from(name));
+    send_to_host("spawn_thread", args, 0);
+    Ok(())
+}
+
+/// A thread worker's start: run the closure spawn_thread sent.
+#[wasm_bindgen]
+pub fn thread_entry(ptr: u32) {
+    let f = unsafe { Box::from_raw(ptr as *mut Box<dyn FnOnce() + Send>) };
+    f();
+}
+
+/// What a thread worker throws to end its thread mid-stack (see exit_thread); web/worker.ts
+/// takes it for the thread's end, not a failure.
+const THREAD_EXIT: &str = "theseus: thread exit";
+
+/// End this worker's thread from anywhere in its stack: a JavaScript exception through the wasm
+/// frames back to the worker (web/worker.ts), which frees this instance's stack and TLS and
+/// asks the page to end the worker.
+pub(crate) fn exit_thread() -> ! {
+    wasm_bindgen::throw_str(THREAD_EXIT)
+}
+
 /// Add a file to the program's filesystem. The page calls this for each file
 /// of the program's data before starting it.
 #[wasm_bindgen]

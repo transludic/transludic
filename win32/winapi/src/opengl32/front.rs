@@ -251,7 +251,9 @@ pub fn swap_buffers(ctx: &mut Context) {
     stats(None);
     fps_log();
     with(|g| g.flush());
+    crate::opengl32_core::before_present(ctx);
     present(ctx);
+    crate::opengl32_core::after_present();
     follow_window_size();
 }
 
@@ -525,6 +527,10 @@ fn draw_arrays(ctx: &Context, mode: u32, indices: impl Iterator<Item = u32>) {
 
 #[win32_derive::dllexport]
 pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::draw_arrays(ctx, mode, first, count, 1);
+    }
+
     draw_arrays(
         ctx,
         mode,
@@ -536,6 +542,10 @@ pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
 #[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::draw_elements(ctx, mode, count, ty, indices, 1);
+    }
+
     const GL_UNSIGNED_SHORT: u32 = 0x1403;
     const GL_UNSIGNED_INT: u32 = 0x1405;
     let m = &ctx.memory;
@@ -562,11 +572,19 @@ pub fn glArrayElement(ctx: &mut Context, i: i32) {
 
 #[win32_derive::dllexport]
 pub fn glEnable(_ctx: &mut Context, cap: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::set_cap(cap, true);
+    }
+
     set_cap(cap, true);
 }
 
 #[win32_derive::dllexport]
 pub fn glDisable(_ctx: &mut Context, cap: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::set_cap(cap, false);
+    }
+
     set_cap(cap, false);
 }
 
@@ -586,6 +604,10 @@ pub fn glAlphaFunc(_ctx: &mut Context, func: u32, r: f32) {
 
 #[win32_derive::dllexport]
 pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::bind_texture(target, texture);
+    }
+
     with(|g| {
         if g.bound != texture {
             g.flush();
@@ -596,6 +618,10 @@ pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
 
 #[win32_derive::dllexport]
 pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::delete_textures(ctx, n, textures);
+    }
+
     let names: Vec<u32> = (0..n.max(0) as u32)
         .map(|i| ctx.memory.read::<u32>(textures + 4 * i))
         .collect();
@@ -712,6 +738,20 @@ pub fn glTexImage2D(
     ty: u32,
     pixels: u32,
 ) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::tex_image_2d(
+            ctx,
+            target,
+            level,
+            internal as u32,
+            w,
+            h,
+            format,
+            ty,
+            pixels,
+        );
+    }
+
     upload(ctx, level, None, w, h, format, ty, pixels);
 }
 
@@ -728,11 +768,34 @@ pub fn glTexSubImage2D(
     ty: u32,
     pixels: u32,
 ) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::tex_sub_image(
+            ctx,
+            None,
+            target,
+            level,
+            (x, y, 0),
+            (w, h, 1),
+            format,
+            ty,
+            pixels,
+        );
+    }
+
     upload(ctx, level, Some((x, y)), w, h, format, ty, pixels);
 }
 
 #[win32_derive::dllexport]
 pub fn glTexParameteri(_ctx: &mut Context, target: u32, pname: u32, value: i32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::tex_parameter(
+            None,
+            target,
+            pname,
+            crate::opengl32_core::shared::TexParam::I(value),
+        );
+    }
+
     change(|g| {
         let name = g.bound;
         g.r.tex_parameter(name, pname, value)
@@ -785,6 +848,15 @@ pub fn glTranslatef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
 #[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glTexParameterf(ctx: &mut Context, target: u32, pname: u32, value: f32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::tex_parameter(
+            None,
+            target,
+            pname,
+            crate::opengl32_core::shared::TexParam::F(value),
+        );
+    }
+
     glTexParameteri(ctx, target, pname, value as i32);
 }
 
@@ -846,21 +918,37 @@ pub fn glOrtho(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f6
 
 #[win32_derive::dllexport]
 pub fn glBlendFunc(_ctx: &mut Context, s: u32, d: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::blend_func(s, d);
+    }
+
     change(|g| unsafe { g.r.gl.blend_func(s, d) });
 }
 
 #[win32_derive::dllexport]
 pub fn glDepthFunc(_ctx: &mut Context, f: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::depth_func(f);
+    }
+
     change(|g| unsafe { g.r.gl.depth_func(f) });
 }
 
 #[win32_derive::dllexport]
 pub fn glDepthMask(_ctx: &mut Context, m: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::depth_mask(m != 0);
+    }
+
     change(|g| unsafe { g.r.gl.depth_mask(m != 0) });
 }
 
 #[win32_derive::dllexport]
 pub fn glDepthRange(_ctx: &mut Context, n: f64, f: f64) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::depth_range(n, f);
+    }
+
     // Unreal Tournament's OpenGLDrv sets near > far; WebGL allows only near <= far (see
     // Gl::flip_depth).
     change(|g| unsafe {
@@ -871,36 +959,64 @@ pub fn glDepthRange(_ctx: &mut Context, n: f64, f: f64) {
 
 #[win32_derive::dllexport]
 pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::polygon_offset(factor, units);
+    }
+
     change(|g| unsafe { g.r.gl.polygon_offset(factor, units) });
 }
 
 /// In the program's pixels, which may be drawn at a higher resolution (render.rs).
 #[win32_derive::dllexport]
 pub fn glViewport(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::viewport(x, y, w, h);
+    }
+
     change(|g| g.r.viewport(x, y, w, h));
 }
 
 #[win32_derive::dllexport]
 pub fn glScissor(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::scissor(x, y, w, h);
+    }
+
     change(|g| g.r.scissor(x, y, w, h));
 }
 
 #[win32_derive::dllexport]
 pub fn glCullFace(_ctx: &mut Context, mode: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::cull_face(mode);
+    }
+
     change(|g| unsafe { g.r.gl.cull_face(mode) });
 }
 
 #[win32_derive::dllexport]
 pub fn glClearColor(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::clear_color(r, gr, b, a);
+    }
+
     change(|g| unsafe { g.r.gl.clear_color(r, gr, b, a) });
 }
 
 #[win32_derive::dllexport]
 pub fn glClearDepth(_ctx: &mut Context, d: f64) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::clear_depth(d);
+    }
+
     change(|g| unsafe { g.r.gl.clear_depth_f32(d as f32) });
 }
 
 #[win32_derive::dllexport]
 pub fn glClear(_ctx: &mut Context, mask: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::clear(_ctx, mask);
+    }
+
     change(|g| unsafe { g.r.gl.clear(mask) });
 }

@@ -145,8 +145,9 @@ pub fn GetCurrentProcess(_ctx: &mut Context) -> HANDLE {
     CURRENT_PROCESS_HANDLE
 }
 
-/// Handles aren't reference counted here, so a duplicate is the same handle (closing either
-/// closes the object). Programs duplicate their thread handle to keep one past the call.
+/// A duplicate is the same handle, counted once more: threads, events, mutexes and semaphores
+/// live until it is closed as often as it was opened (other objects go at the first close).
+/// Programs duplicate their thread handle to keep one past the call.
 #[win32_derive::dllexport]
 pub fn DuplicateHandle(
     ctx: &mut Context,
@@ -161,6 +162,8 @@ pub fn DuplicateHandle(
     if lpTargetHandle != 0 {
         ctx.memory.write::<u32>(lpTargetHandle, hSourceHandle);
     }
+    // Both must be closed before the object goes.
+    kernel32::add_ref(crate::HANDLE::from_raw(hSourceHandle));
     true
 }
 

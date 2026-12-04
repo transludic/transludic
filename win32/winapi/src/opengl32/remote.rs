@@ -91,6 +91,60 @@ enum Op {
     Canvas = 49,
     /// glBlitFramebuffer. (Numbered apart from the ops above, which other branches extend.)
     BlitFramebuffer = 60,
+    // The OpenGL 4.6 core-profile front (opengl32_core), numbered from 100 apart from the ops
+    // above, which other branches extend.
+    /// A core-profile context starts: the page stops keeping its context-loss journal, which
+    /// models the GL 1.x renderer's objects only.
+    CoreProfile = 100,
+    DeleteBuffer = 101,
+    BufferDataSize = 102,
+    BufferSubData = 103,
+    BindBufferBase = 104,
+    BindBufferRange = 105,
+    CopyBufferSubData = 106,
+    DeleteVertexArray = 107,
+    DisableVertexAttribArray = 108,
+    VertexAttribIPointer = 109,
+    VertexAttribDivisor = 110,
+    ActiveTexture = 111,
+    TexStorage2D = 112,
+    TexParameterf = 113,
+    GenerateMipmap = 114,
+    CreateSampler = 115,
+    DeleteSampler = 116,
+    BindSampler = 117,
+    SamplerParameteri = 118,
+    SamplerParameterf = 119,
+    DeleteFramebuffer = 120,
+    FramebufferTexture2D = 121,
+    DeleteRenderbuffer = 122,
+    DrawBuffers = 123,
+    ReadBuffer = 124,
+    /// clearBuffer{fv,iv,uiv}: (kind 0/1/2, buffer, drawbuffer, 4 words).
+    ClearBuffer = 125,
+    ClearBufferfi = 126,
+    DeleteShader = 127,
+    DeleteProgram = 128,
+    DetachShader = 129,
+    /// uniform*: (kind, location, transpose, count of words, words); kinds in webgl.ts.
+    Uniform = 130,
+    /// uniformBlockBinding by the block's name: (program, binding, name).
+    UniformBlockBinding = 131,
+    DrawElements = 132,
+    DrawArraysInstanced = 133,
+    DrawElementsInstanced = 134,
+    BlendFuncSeparate = 135,
+    BlendEquationSeparate = 136,
+    BlendColor = 137,
+    ColorMask = 138,
+    FrontFace = 139,
+    StencilFuncSeparate = 140,
+    StencilOpSeparate = 141,
+    StencilMaskSeparate = 142,
+    ClearStencil = 143,
+    LineWidth = 144,
+    TexStorage3D = 146,
+    TexSubImage3D = 147,
 }
 
 /// A command argument as a word.
@@ -485,4 +539,194 @@ calls! {
     blit_framebuffer = BlitFramebuffer(
         src_x0: i32, src_y0: i32, src_x1: i32, src_y1: i32,
         dst_x0: i32, dst_y0: i32, dst_x1: i32, dst_y1: i32, mask: u32, filter: u32);
+}
+
+/// What the core-profile front (opengl32_core) uses beyond render.rs, with glow's names where
+/// glow has the call.
+impl Gl {
+    pub fn core_profile(&self) {
+        self.call(Op::CoreProfile, &[]);
+    }
+
+    pub unsafe fn create_sampler(&self) -> Result<Handle, String> {
+        Ok(self.create(Op::CreateSampler, &[]))
+    }
+
+    pub unsafe fn buffer_sub_data_u8_slice(&self, target: u32, offset: i32, data: &[u8]) {
+        self.call_bytes(Op::BufferSubData, &[target, offset.word()], Some(data));
+    }
+
+    pub unsafe fn draw_buffers(&self, buffers: &[u32]) {
+        let mut args = vec![buffers.len() as u32];
+        args.extend_from_slice(buffers);
+        self.call(Op::DrawBuffers, &args);
+    }
+
+    fn clear_buffer(&self, kind: u32, buffer: u32, draw_buffer: u32, words: &[u32]) {
+        let mut args = [kind, buffer, draw_buffer, 0, 0, 0, 0];
+        for (a, w) in args[3..].iter_mut().zip(words) {
+            *a = *w;
+        }
+        self.call(Op::ClearBuffer, &args);
+    }
+
+    pub unsafe fn clear_buffer_f32_slice(&self, buffer: u32, draw_buffer: u32, v: &[f32]) {
+        let w: Vec<u32> = v.iter().map(|f| f.to_bits()).collect();
+        self.clear_buffer(0, buffer, draw_buffer, &w);
+    }
+
+    pub unsafe fn clear_buffer_i32_slice(&self, buffer: u32, draw_buffer: u32, v: &[i32]) {
+        let w: Vec<u32> = v.iter().map(|&i| i as u32).collect();
+        self.clear_buffer(1, buffer, draw_buffer, &w);
+    }
+
+    pub unsafe fn clear_buffer_u32_slice(&self, buffer: u32, draw_buffer: u32, v: &[u32]) {
+        self.clear_buffer(2, buffer, draw_buffer, v);
+    }
+
+    /// uniform{1,2,3,4}{f,i,ui}v and uniformMatrix{2,3,4}fv in one command: `kind` numbers them
+    /// as opengl32_core's UniformKind does (and webgl.ts).
+    pub fn uniform_words(
+        &self,
+        kind: u32,
+        location: Option<&UniformLocation>,
+        transpose: bool,
+        words: &[u32],
+    ) {
+        let mut cmds = self.cmds.borrow_mut();
+        cmds.extend([
+            Op::Uniform as u32,
+            kind,
+            location.word(),
+            transpose.word(),
+            words.len() as u32,
+        ]);
+        cmds.extend_from_slice(words);
+    }
+
+    /// The page looks the block up by name (no round trip for its index).
+    pub fn uniform_block_binding_by_name(&self, program: Program, name: &str, binding: u32) {
+        self.call_bytes(
+            Op::UniformBlockBinding,
+            &[program.word(), binding],
+            Some(name.as_bytes()),
+        );
+    }
+
+    pub unsafe fn tex_storage_2d(
+        &self,
+        target: u32,
+        levels: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+    ) {
+        self.call(
+            Op::TexStorage2D,
+            &[
+                target,
+                levels.word(),
+                internal_format,
+                width.word(),
+                height.word(),
+            ],
+        );
+    }
+
+    pub unsafe fn tex_storage_3d(
+        &self,
+        target: u32,
+        levels: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+    ) {
+        let args = [
+            target,
+            levels.word(),
+            internal_format,
+            width.word(),
+            height.word(),
+            depth.word(),
+        ];
+        self.call(Op::TexStorage3D, &args);
+    }
+
+    pub unsafe fn tex_sub_image_3d(
+        &self,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        ty: u32,
+        pixels: glow::PixelUnpackData,
+    ) {
+        let glow::PixelUnpackData::Slice(data) = pixels else {
+            unimplemented!("tex_sub_image_3d from a buffer")
+        };
+        let args = [
+            target,
+            level.word(),
+            x.word(),
+            y.word(),
+            z.word(),
+            width.word(),
+            height.word(),
+            depth.word(),
+            format,
+            ty,
+        ];
+        self.call_bytes(Op::TexSubImage3D, &args, data);
+    }
+}
+
+calls! {
+    delete_buffer = DeleteBuffer(buffer: Buffer);
+    buffer_data_size = BufferDataSize(target: u32, size: i32, usage: u32);
+    bind_buffer_base = BindBufferBase(target: u32, index: u32, buffer: Option<Buffer>);
+    bind_buffer_range = BindBufferRange(
+        target: u32, index: u32, buffer: Option<Buffer>, offset: i32, size: i32);
+    copy_buffer_sub_data = CopyBufferSubData(
+        src_target: u32, dst_target: u32, src_offset: i32, dst_offset: i32, size: i32);
+    delete_vertex_array = DeleteVertexArray(vao: VertexArray);
+    disable_vertex_attrib_array = DisableVertexAttribArray(index: u32);
+    vertex_attrib_pointer_i32 = VertexAttribIPointer(
+        index: u32, size: i32, ty: u32, stride: i32, offset: i32);
+    vertex_attrib_divisor = VertexAttribDivisor(index: u32, divisor: u32);
+    active_texture = ActiveTexture(unit: u32);
+    tex_parameter_f32 = TexParameterf(target: u32, pname: u32, value: f32);
+    generate_mipmap = GenerateMipmap(target: u32);
+    delete_sampler = DeleteSampler(sampler: Handle);
+    bind_sampler = BindSampler(unit: u32, sampler: Option<Handle>);
+    sampler_parameter_i32 = SamplerParameteri(sampler: Handle, pname: u32, value: i32);
+    sampler_parameter_f32 = SamplerParameterf(sampler: Handle, pname: u32, value: f32);
+    delete_framebuffer = DeleteFramebuffer(fbo: Framebuffer);
+    framebuffer_texture_2d = FramebufferTexture2D(
+        target: u32, attachment: u32, tex_target: u32, texture: Option<Texture>, level: i32);
+    delete_renderbuffer = DeleteRenderbuffer(rb: Renderbuffer);
+    read_buffer = ReadBuffer(src: u32);
+    clear_buffer_depth_stencil = ClearBufferfi(buffer: u32, draw_buffer: u32, depth: f32, stencil: i32);
+    delete_shader = DeleteShader(shader: Shader);
+    delete_program = DeleteProgram(program: Program);
+    detach_shader = DetachShader(program: Program, shader: Shader);
+    draw_elements = DrawElements(mode: u32, count: i32, ty: u32, offset: i32);
+    draw_arrays_instanced = DrawArraysInstanced(mode: u32, first: i32, count: i32, instances: i32);
+    draw_elements_instanced = DrawElementsInstanced(
+        mode: u32, count: i32, ty: u32, offset: i32, instances: i32);
+    blend_func_separate = BlendFuncSeparate(src_rgb: u32, dst_rgb: u32, src_a: u32, dst_a: u32);
+    blend_equation_separate = BlendEquationSeparate(rgb: u32, alpha: u32);
+    blend_color = BlendColor(r: f32, g: f32, b: f32, a: f32);
+    color_mask = ColorMask(r: bool, g: bool, b: bool, a: bool);
+    front_face = FrontFace(mode: u32);
+    stencil_func_separate = StencilFuncSeparate(face: u32, func: u32, reference: i32, mask: u32);
+    stencil_op_separate = StencilOpSeparate(face: u32, fail: u32, zfail: u32, zpass: u32);
+    stencil_mask_separate = StencilMaskSeparate(face: u32, mask: u32);
+    clear_stencil = ClearStencil(s: i32);
+    line_width = LineWidth(width: f32);
 }

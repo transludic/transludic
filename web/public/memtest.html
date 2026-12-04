@@ -1,0 +1,80 @@
+<!doctype html>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Memory test</title>
+<style>
+  body { font: 18px system-ui; background: #111; color: #ddd; padding: 1.5em; }
+  a { color: #8cf; display: block; margin: 0.6em 0; }
+  pre { white-space: pre-wrap; }
+</style>
+<!-- Does Safari charge a tab for wasm memory it reserves but never touches? Each test creates a
+     shared WebAssembly.Memory (as the games do), optionally touches every page or compiles a game
+     module beside it, then reloads itself up to 15 times, counting successes and failures in
+     sessionStorage. Results are shown and posted to the dev server's telemetry. -->
+<div id="out"></div>
+<script>
+const out = document.getElementById("out");
+const q = new URLSearchParams(location.search);
+const mode = q.get("mode");
+const mb = Number(q.get("mb") || 512);
+const RUNS = 15;
+
+function post(obj) {
+  fetch("./__telemetry", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ session: "memtest", samples: [{ kind: "memtest", ...obj }] }) }).catch(() => {});
+}
+
+if (!mode) {
+  const tests = [
+    ["untouched", 512, "512 MB, untouched"],
+    ["touched", 512, "512 MB, every page touched"],
+    ["untouched", 1024, "1024 MB, untouched"],
+    ["touched", 1024, "1024 MB, every page touched"],
+    ["compile", 512, "Deus Ex module compiled + 512 MB untouched"],
+  ];
+  out.innerHTML = "<p>Close other game tabs first. Each test reloads itself " + RUNS +
+    " times, then shows its result here.</p>" +
+    tests.map(([m, n, t]) => `<a href="?mode=${m}&mb=${n}&run=1">${t}</a>`).join("") +
+    `<pre>${sessionStorage.getItem("memtest-log") || ""}</pre>`;
+} else {
+  const run = Number(q.get("run") || 1);
+  const key = `memtest ${mode} ${mb} MB`;
+  const log = (line) => {
+    const all = (sessionStorage.getItem("memtest-log") || "") + line + "\n";
+    sessionStorage.setItem("memtest-log", all);
+    out.innerHTML = `<pre>${all}</pre><a href="?">Back</a>`;
+  };
+  (async () => {
+    const t0 = performance.now();
+    try {
+      const pages = mb * 16;
+      const mem = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true });
+      if (mode === "touched") {
+        const u8 = new Uint8Array(mem.buffer);
+        for (let i = 0; i < u8.length; i += 4096) u8[i] = 1;
+      }
+      let extra = "";
+      if (mode === "compile") {
+        const r = await fetch("./exe/dxp_prog/dxp_prog_bg.wasm");
+        const bytes = await r.arrayBuffer();
+        globalThis.keep = await WebAssembly.compile(bytes);
+        extra = `, module ${(bytes.byteLength / 2 ** 20).toFixed(1)} MB`;
+      }
+      globalThis.keepMem = mem;
+      const ms = Math.round(performance.now() - t0);
+      post({ mode, mb, run, ok: true, ms });
+      if (run < RUNS) {
+        out.textContent = `${key}: run ${run} ok (${ms} ms${extra}), reloading…`;
+        setTimeout(() => location.replace(`?mode=${mode}&mb=${mb}&run=${run + 1}`), 700);
+      } else {
+        log(`${key}: all ${RUNS} runs ok (last ${ms} ms${extra})`);
+      }
+    } catch (e) {
+      post({ mode, mb, run, ok: false, error: String(e) });
+      log(`${key}: FAILED at run ${run}: ${e}`);
+    }
+  })();
+}
+// A run the tab dies in never logs: the page reopens fresh (or shows Safari's error), and the
+// log shows no line for that test. The telemetry has the last run that got through.
+</script>

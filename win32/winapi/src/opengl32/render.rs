@@ -397,6 +397,16 @@ impl Renderer {
         (self.width, self.height, self.scale) = (width, height, scale);
     }
 
+    /// The framebuffer frames are drawn into (the core profile's framebuffer 0).
+    pub fn frame_fbo(&self) -> Framebuffer {
+        self.fbo
+    }
+
+    /// The factor frames are drawn at (see `scale_for`).
+    pub fn scale(&self) -> u32 {
+        self.scale
+    }
+
     /// glViewport, in the program's pixels.
     pub fn viewport(&self, x: i32, y: i32, width: i32, height: i32) {
         let k = self.scale as i32;
