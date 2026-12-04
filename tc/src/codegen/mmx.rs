@@ -1,3 +1,6 @@
+//! MMX, and the SSE2 integer forms of the same instructions on XMM registers: the runtime's
+//! ops are generic over the register (`M64` for MMX, u128 for XMM).
+
 use crate::codegen::{self, CodeGen, instr_name};
 
 fn is_mmx_reg(reg: iced_x86::Register) -> bool {
@@ -20,37 +23,57 @@ fn mmx_reg(reg: iced_x86::Register) -> String {
         MM5 => "ctx.cpu.mmx.mm5".into(),
         MM6 => "ctx.cpu.mmx.mm6".into(),
         MM7 => "ctx.cpu.mmx.mm7".into(),
+        r if r.is_xmm() => format!("ctx.cpu64.xmm[{}]", r as usize - XMM0 as usize),
         _ => unreachable!(),
     }
 }
 
+/// An SSE2 form (XMM operands, 128-bit memory) rather than MMX.
+fn is_wide(instr: &iced_x86::Instruction) -> bool {
+    (0..instr.op_count())
+        .any(|n| instr.op_kind(n) == iced_x86::OpKind::Register && instr.op_register(n).is_xmm())
+}
+
 impl<'a> CodeGen<'a> {
-    /// Operand n as a register value (the runtime's `M64`): an MMX register or 64 bits of memory.
+    /// Operand n as a register value: an MMX register or 64 bits of memory (the runtime's
+    /// `M64`), or for the SSE2 forms an XMM register or memory as a u128.
     fn mmx_get(&self, instr: &iced_x86::Instruction, n: u32) -> String {
         use iced_x86::OpKind::*;
         match instr.op_kind(n) {
             Register => mmx_reg(instr.op_register(n)),
             Memory => {
                 let addr = self.gen_addr(instr);
+                if is_wide(instr) {
+                    // m128, or the 64/32/16-bit memory of some forms, as a u128.
+                    let size = instr.memory_size().size() * 8;
+                    let v = codegen::get_mem(format!("u{size}"), addr);
+                    return if size == 128 {
+                        v
+                    } else {
+                        format!("({v} as u128)")
+                    };
+                }
                 format!("m64({})", codegen::get_mem("u64".into(), addr))
             }
             k => todo!("{k:?}"),
         }
     }
 
-    /// Operand n of punpckl*, whose memory form reads only 32 bits.
+    /// Operand n of punpckl*, whose MMX memory form reads only 32 bits.
     fn mmx_get_low(&self, instr: &iced_x86::Instruction, n: u32) -> String {
         use iced_x86::OpKind::*;
         match instr.op_kind(n) {
-            Memory => format!("m64_from_u32({})", self.get_op(instr, n)),
+            Memory if !is_wide(instr) => format!("m64_from_u32({})", self.get_op(instr, n)),
             _ => self.mmx_get(instr, n),
         }
     }
 
-    /// A shift count operand, as a u64 (an immediate stays a literal, so range checks fold).
+    /// A shift count operand, as a u64 (an immediate stays a literal, so range checks fold;
+    /// an XMM count is its low 64 bits).
     fn mmx_count(&self, instr: &iced_x86::Instruction, n: u32) -> String {
         match instr.op_kind(n) {
             iced_x86::OpKind::Immediate8 => format!("{:#x}u64", instr.immediate8()),
+            _ if is_wide(instr) => format!("({}) as u64", self.mmx_get(instr, n)),
             _ => format!("m64_to_u64({})", self.mmx_get(instr, n)),
         }
     }
@@ -61,7 +84,11 @@ impl<'a> CodeGen<'a> {
             Register => format!("{} = {};", mmx_reg(instr.op_register(n)), expr),
             Memory => {
                 let addr = self.gen_addr(instr);
-                codegen::set_mem("u64".into(), addr, format!("m64_to_u64({expr})"))
+                if is_wide(instr) {
+                    codegen::set_mem("u128".into(), addr, expr)
+                } else {
+                    codegen::set_mem("u64".into(), addr, format!("m64_to_u64({expr})"))
+                }
             }
             _ => unreachable!(),
         }
@@ -71,6 +98,7 @@ impl<'a> CodeGen<'a> {
         use iced_x86::Mnemonic::*;
         match instr.mnemonic() {
             // movd moves 32 bits: zero-extended into an MMX register, or its low half out.
+            // (The XMM forms of movd/movq are sse.rs's.)
             Movd => {
                 let line = if is_mmx_operand(instr, 0) {
                     let src = self.get_op(instr, 1);
@@ -98,7 +126,9 @@ impl<'a> CodeGen<'a> {
             Pxor | Pand | Por | Pandn | Paddsb | Paddsw | Paddusb | Pmullw | Pmulhw | Packuswb
             | Psubusb | Psubw | Paddb | Paddw | Paddd | Paddusw | Psubb | Psubd | Psubsb
             | Psubsw | Psubusw | Pmaddwd | Packsswb | Packssdw | Punpckhbw | Punpckhwd
-            | Punpckhdq | Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
+            | Punpckhdq | Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Paddq
+            | Psubq | Pmuludq | Pmulhuw | Pminub | Pmaxub | Pminsw | Pmaxsw | Pavgb | Pavgw
+            | Psadbw | Punpcklqdq | Punpckhqdq => {
                 let func = instr_name(instr);
                 let expr = format!(
                     "{func}({}, {})",
@@ -108,7 +138,7 @@ impl<'a> CodeGen<'a> {
                 self.line(self.mmx_set(instr, 0, expr));
             }
 
-            // The low unpacks only read 4 bytes of memory.
+            // The low unpacks only read 4 bytes of memory (MMX), or 16 (SSE2).
             Punpcklbw | Punpcklwd | Punpckldq => {
                 let func = instr_name(instr);
                 let expr = format!(
@@ -117,6 +147,36 @@ impl<'a> CodeGen<'a> {
                     self.mmx_get_low(instr, 1)
                 );
                 self.line(self.mmx_set(instr, 0, expr));
+            }
+
+            // Shuffles and byte shifts with an immediate.
+            Pshufd | Pshuflw | Pshufhw | Pshufw => {
+                let func = instr_name(instr);
+                let src = self.mmx_get(instr, 1);
+                let imm = instr.immediate8();
+                self.line(self.mmx_set(instr, 0, format!("{func}({src}, {imm:#x})")));
+            }
+            Psrldq | Pslldq => {
+                let func = instr_name(instr);
+                let (x, imm) = (self.mmx_get(instr, 0), instr.immediate8());
+                self.line(self.mmx_set(instr, 0, format!("{func}({x}, {imm:#x})")));
+            }
+            Pinsrw => {
+                let (x, imm) = (self.mmx_get(instr, 0), instr.immediate8());
+                let v = self.get_op(instr, 1);
+                self.line(self.mmx_set(instr, 0, format!("pinsrw({x}, ({v}) as u32, {imm:#x})")));
+            }
+            // To a general register.
+            Pextrw | Pmovmskb => {
+                let func = instr_name(instr);
+                let size = codegen::op_size(instr, 0);
+                let src = self.mmx_get(instr, 1);
+                let args = if instr.mnemonic() == Pextrw {
+                    format!("{src}, {:#x}", instr.immediate8())
+                } else {
+                    src
+                };
+                self.line(self.set_op(instr, 0, format!("{func}({args}) as u{size}")));
             }
 
             Emms => {

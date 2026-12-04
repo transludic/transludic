@@ -33,6 +33,78 @@ impl Context {
         self.cpu.regs.edx = edx;
     }
 
+    /// cpuid for 32-bit code translated with tc --sse: as `cpuid`, plus the instructions that
+    /// adds (CX8, CMOV, FXSR, SSE, SSE2), as a Pentium 4-class part.
+    #[inline]
+    pub fn cpuid_sse2(&mut self) {
+        let (eax, ebx, ecx, edx) = match self.cpu.regs.eax {
+            0 => (1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
+            1 => (
+                0x0f29, // family 15
+                0,
+                0,
+                (1 << 0)
+                    | (1 << 4)
+                    | (1 << 8)
+                    | (1 << 15)
+                    | (1 << 23)
+                    | (1 << 24)
+                    | (1 << 25)
+                    | (1 << 26),
+            ),
+            _ => (0, 0, 0, 0),
+        };
+        self.cpu.regs.eax = eax;
+        self.cpu.regs.ebx = ebx;
+        self.cpu.regs.ecx = ecx;
+        self.cpu.regs.edx = edx;
+    }
+
+    /// cpuid for 64-bit code: the x86-64 baseline (FPU, TSC, CX8, CMOV, MMX, FXSR, SSE, SSE2)
+    /// and long mode. Higher SSE levels and AVX stay off until translated (see x64/PLAN.md).
+    #[cfg(feature = "x64")]
+    #[inline]
+    pub fn cpuid64(&mut self) {
+        let (eax, ebx, ecx, edx): (u32, u32, u32, u32) = match self.cpu64.regs.rax as u32 {
+            0 => (1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
+            1 => (
+                0x0006_06a0, // family 6
+                0,
+                0,
+                (1 << 0)
+                    | (1 << 4)
+                    | (1 << 8)
+                    | (1 << 15)
+                    | (1 << 23)
+                    | (1 << 24)
+                    | (1 << 25)
+                    | (1 << 26),
+            ),
+            0x8000_0000 => (0x8000_0001, 0, 0, 0),
+            0x8000_0001 => (0, 0, 1, 1 << 29), // LAHF in long mode; long mode
+            _ => (0, 0, 0, 0),
+        };
+        self.cpu64.regs.rax = eax as u64;
+        self.cpu64.regs.rbx = ebx as u64;
+        self.cpu64.regs.rcx = ecx as u64;
+        self.cpu64.regs.rdx = edx as u64;
+    }
+
+    #[cfg(feature = "x64")]
+    #[inline]
+    pub fn push64(&mut self, x: u64) {
+        self.cpu64.regs.rsp = self.cpu64.regs.rsp.wrapping_sub(8);
+        self.memory.write::<u64>(self.cpu64.regs.rsp as u32, x);
+    }
+
+    #[cfg(feature = "x64")]
+    #[inline]
+    pub fn pop64(&mut self) -> u64 {
+        let x = self.memory.read::<u64>(self.cpu64.regs.rsp as u32);
+        self.cpu64.regs.rsp = self.cpu64.regs.rsp.wrapping_add(8);
+        x
+    }
+
     #[inline]
     pub fn pop32(&mut self) -> u32 {
         let x = self.memory.read::<u32>(self.cpu.regs.esp);
@@ -177,5 +249,20 @@ pub fn push32(regs: &mut crate::Regs, memory: &mut crate::Memory, x: u32) {
 pub fn pop32(regs: &mut crate::Regs, memory: &crate::Memory) -> u32 {
     let x = memory.read::<u32>(regs.esp);
     regs.esp = regs.esp.wrapping_add(4);
+    x
+}
+
+/// push64 on a function-local copy of the registers (tc --functions, 64-bit code).
+#[inline(always)]
+pub fn push64(regs: &mut crate::Regs64, memory: &mut crate::Memory, x: u64) {
+    regs.rsp = regs.rsp.wrapping_sub(8);
+    memory.write::<u64>(regs.rsp as u32, x);
+}
+
+/// pop64 on a function-local copy of the registers (tc --functions, 64-bit code).
+#[inline(always)]
+pub fn pop64(regs: &mut crate::Regs64, memory: &crate::Memory) -> u64 {
+    let x = memory.read::<u64>(regs.rsp as u32);
+    regs.rsp = regs.rsp.wrapping_add(8);
     x
 }

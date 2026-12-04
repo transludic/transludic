@@ -43,7 +43,8 @@ impl IMAGE_IMPORT_DESCRIPTOR {
     }
 
     /// Return an iterator over entries in the ILT, which describe imported functions.
-    pub fn ilt<'m>(&self, image: &'m [u8]) -> impl Iterator<Item = ILTEntry> + 'm {
+    /// Entries are 4 bytes in a 32-bit image and 8 in a 64-bit one (`bits`).
+    pub fn ilt<'m>(&self, image: &'m [u8], bits: u32) -> impl Iterator<Item = ILTEntry> + 'm {
         // Officially OriginalFirstThunk (ILT) should have all the data, but in one
         // executable they're all 0, possibly a Borland compiler thing.
         // Meanwhile, win2k's msvcrt.dll has invalid FirstThunk (IAT) data...
@@ -54,16 +55,33 @@ impl IMAGE_IMPORT_DESCRIPTOR {
         };
 
         // Import Lookup Table (section 6.4.2)
-        iter_pod::<ILTEntry>(&image[addr as usize..]).take_while(|entry| entry.0 != 0)
+        let buf = &image[addr as usize..];
+        let entries: Box<dyn Iterator<Item = ILTEntry>> = if bits == 64 {
+            Box::new(iter_pod::<u64>(buf).map(|e| ILTEntry {
+                value: e,
+                ordinal_flag: 1 << 63,
+            }))
+        } else {
+            Box::new(iter_pod::<u32>(buf).map(|e| ILTEntry {
+                value: e as u64,
+                ordinal_flag: 1 << 31,
+            }))
+        };
+        entries.take_while(|entry| entry.value != 0)
     }
 
     /// Return an iterator over (IAT entry address, ILT entry) pairs.
     /// IAT addresses are relative to the image base.
     /// Caller should update IAT address with the address of the function referred to in the entry.
-    pub fn iat_iter<'m>(&self, image: &'m [u8]) -> impl Iterator<Item = (u32, ILTEntry)> {
+    pub fn iat_iter<'m>(
+        &self,
+        image: &'m [u8],
+        bits: u32,
+    ) -> impl Iterator<Item = (u32, ILTEntry)> + 'm {
         let iat_addr = self.FirstThunk;
-        let iat_iter = (0..).map(move |i| iat_addr + (i * 4));
-        iat_iter.zip(self.ilt(image))
+        let size = bits / 8;
+        let iat_iter = (0..).map(move |i| iat_addr + (i * size));
+        iat_iter.zip(self.ilt(image, bits))
     }
 }
 
@@ -71,9 +89,12 @@ pub fn read_imports<'m>(buf: &'m [u8]) -> impl Iterator<Item = IMAGE_IMPORT_DESC
     iter_pod::<IMAGE_IMPORT_DESCRIPTOR>(buf).take_while(|desc| desc.Name != 0)
 }
 
-#[repr(transparent)]
-#[derive(zerocopy::FromBytes)]
-pub struct ILTEntry(u32);
+/// An ILT entry: an ordinal (flag bit set) or the RVA of a hint/name entry.
+pub struct ILTEntry {
+    value: u64,
+    /// The top bit of the entry: bit 31 in a 32-bit image, 63 in a 64-bit one.
+    ordinal_flag: u64,
+}
 
 #[derive(Debug)]
 pub enum ImportSymbol<'a> {
@@ -94,14 +115,14 @@ impl<'a> std::fmt::Display for ImportSymbol<'a> {
 
 impl ILTEntry {
     pub fn as_import_symbol(self, image: &[u8]) -> ImportSymbol<'_> {
-        let entry = self.0;
-        if entry & (1 << 31) != 0 {
-            let ordinal = entry & 0xFFFF;
+        let entry = self.value;
+        if entry & self.ordinal_flag != 0 {
+            let ordinal = (entry & 0xFFFF) as u32;
             ImportSymbol::Ordinal(ordinal)
         } else {
             // First two bytes at offset are hint/name table index, used to look up
             // the name faster in the DLL; we just skip them.
-            let sym_name = c_str(&image[entry as usize + 2..]);
+            let sym_name = c_str(&image[(entry as u32) as usize + 2..]);
             ImportSymbol::Name(sym_name)
         }
     }

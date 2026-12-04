@@ -421,7 +421,7 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 }
 
 /// The current directory as a Windows path (the initial host cwd is C:\).
-pub(super) fn current_dir_win() -> String {
+pub(crate) fn current_dir_win() -> String {
     let cur = host::fs::current_dir().unwrap_or_default();
     let rel = cur
         .strip_prefix(initial_cwd())
@@ -556,7 +556,7 @@ pub fn FindFirstFileA(
 }
 
 /// The directory entries a FindFirstFile pattern matches, sorted by name.
-pub(super) fn find_entries(pattern: &str) -> Vec<FindEntry> {
+pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let pattern = pattern.replace('\\', "/");
     let (dir, file_pattern) = match pattern.rfind('/') {
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),

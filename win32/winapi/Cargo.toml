@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# The Rust port of musl's libm (msvcrt's math), vendored in third_party/libm (MIT).
+libm = { path = "../../third_party/libm" }
 bitflags = { workspace = true }
 bitflags-derive = { workspace = true }
 exe = { workspace = true }
@@ -19,3 +21,8 @@ zerocopy = { workspace = true }
 khronos-egl = { version = "6.0.0", features = ["dynamic"] }
 # hookbench.rs: fork and perf_event_open.
 libc = "0.2"
+
+[features]
+# 64-bit (x86-64) programs: the Win64 wrappers, 64-bit threads and static TLS, data imports.
+# Off (32-bit programs), winapi's and runtime's data are laid out as without 64-bit support.
+x64 = ["runtime/x64"]

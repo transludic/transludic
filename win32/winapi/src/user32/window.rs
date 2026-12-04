@@ -72,6 +72,16 @@ impl Window {
 }
 
 /// The host window's size, once it exists.
+/// Make the host window (painted, receiving input) for a layer that has no Win32 window of
+/// its own (sdl2), unless there is one.
+pub fn create_host_window(title: &str, width: u32, height: u32) -> HWND {
+    let hwnd = HWND::from_raw(1);
+    if state().window.borrow().is_none() {
+        state().create_host_window(hwnd, title, 0, 0, width, height);
+    }
+    hwnd
+}
+
 pub fn host_window_size() -> Option<(u32, u32)> {
     let w = state().window.borrow();
     w.as_ref().map(|w| {

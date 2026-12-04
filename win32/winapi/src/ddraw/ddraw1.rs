@@ -173,8 +173,7 @@ pub mod IDirectDraw {
                     .alloc(&mut ctx.memory, desc.dwSize);
                 ctx.memory.write(desc_addr, desc);
                 let callback = ctx.indirect32(lpEnumCallback);
-                ctx.call32_x86(callback, vec![desc_addr, lpContext]);
-                let ret = ctx.cpu.regs.eax;
+                let ret = ctx.call_guest(callback, &[desc_addr, lpContext]);
                 kernel32::lock()
                     .process_heap
                     .free(&mut ctx.memory, desc_addr);

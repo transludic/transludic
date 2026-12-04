@@ -451,3 +451,129 @@ impl Regs {
         }
     }
 }
+
+#[inline(always)]
+unsafe fn vol_write64(dst: &mut u64, v: u64) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        *dst = v;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    unsafe {
+        std::ptr::write_volatile(dst, v)
+    }
+}
+
+#[inline(always)]
+unsafe fn vol_read64(src: &u64) -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    return *src;
+    #[cfg(not(target_arch = "wasm32"))]
+    unsafe {
+        std::ptr::read_volatile(src)
+    }
+}
+
+/// 64-bit code's general registers (x86-64), in encoding order, and gs_base. 32-bit code
+/// uses `Regs` instead; the two sets are separate (see x64/PLAN.md). They live in
+/// `Context::cpu64`, after everything 32-bit code touches, so 32-bit code sees main's layout.
+#[derive(Default, Clone)]
+pub struct Regs64 {
+    pub rax: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rbx: u64,
+    pub rsp: u64,
+    pub rbp: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    /// The flat address for gs-relative accesses (the TEB).
+    pub gs_base: u64,
+}
+
+/// The 64-bit counterparts of `entry`/`spill`/`reload`: the 16 general registers of x86-64
+/// code (and gs_base, read once at entry like the segments).
+impl Regs64 {
+    #[inline(always)]
+    pub fn entry64(src: &Regs64) -> Regs64 {
+        let mut r = Regs64::default();
+        r.gs_base = src.gs_base;
+        r.reload64(src);
+        r
+    }
+
+    #[inline(always)]
+    pub fn spill64(&self, dst: &mut Regs64) {
+        unsafe {
+            vol_write64(&mut dst.rax, self.rax);
+            vol_write64(&mut dst.rcx, self.rcx);
+            vol_write64(&mut dst.rdx, self.rdx);
+            vol_write64(&mut dst.rbx, self.rbx);
+            vol_write64(&mut dst.rsp, self.rsp);
+            vol_write64(&mut dst.rbp, self.rbp);
+            vol_write64(&mut dst.rsi, self.rsi);
+            vol_write64(&mut dst.rdi, self.rdi);
+            vol_write64(&mut dst.r8, self.r8);
+            vol_write64(&mut dst.r9, self.r9);
+            vol_write64(&mut dst.r10, self.r10);
+            vol_write64(&mut dst.r11, self.r11);
+            vol_write64(&mut dst.r12, self.r12);
+            vol_write64(&mut dst.r13, self.r13);
+            vol_write64(&mut dst.r14, self.r14);
+            vol_write64(&mut dst.r15, self.r15);
+        }
+    }
+
+    #[inline(always)]
+    pub fn reload64(&mut self, src: &Regs64) {
+        unsafe {
+            self.rax = vol_read64(&src.rax);
+            self.rcx = vol_read64(&src.rcx);
+            self.rdx = vol_read64(&src.rdx);
+            self.rbx = vol_read64(&src.rbx);
+            self.rsp = vol_read64(&src.rsp);
+            self.rbp = vol_read64(&src.rbp);
+            self.rsi = vol_read64(&src.rsi);
+            self.rdi = vol_read64(&src.rdi);
+            self.r8 = vol_read64(&src.r8);
+            self.r9 = vol_read64(&src.r9);
+            self.r10 = vol_read64(&src.r10);
+            self.r11 = vol_read64(&src.r11);
+            self.r12 = vol_read64(&src.r12);
+            self.r13 = vol_read64(&src.r13);
+            self.r14 = vol_read64(&src.r14);
+            self.r15 = vol_read64(&src.r15);
+        }
+    }
+
+    #[inline]
+    pub fn dump64(&self) {
+        println!(
+            "rax={:016x} rcx={:016x} rdx={:016x} rbx={:016x}\nrsp={:016x} rbp={:016x} rsi={:016x} rdi={:016x}\nr8={:016x} r9={:016x} r10={:016x} r11={:016x}\nr12={:016x} r13={:016x} r14={:016x} r15={:016x}",
+            self.rax,
+            self.rcx,
+            self.rdx,
+            self.rbx,
+            self.rsp,
+            self.rbp,
+            self.rsi,
+            self.rdi,
+            self.r8,
+            self.r9,
+            self.r10,
+            self.r11,
+            self.r12,
+            self.r13,
+            self.r14,
+            self.r15
+        );
+    }
+}

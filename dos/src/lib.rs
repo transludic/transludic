@@ -132,21 +132,7 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
     let mut mappings = Mappings::default();
     (exe.init)(&mut regs, &mut memory, &mut mappings);
 
-    let mut ctx = Context {
-        cpu: CPU::default(),
-        thread_handle: 0,
-        thread_id: 1,
-        memory,
-        blocks: exe.blocks,
-        funcs: exe.funcs,
-        cache: Default::default(),
-        func_cache: Context::new_func_cache(),
-        recent: [Context::return_from_x86; 4],
-        cont_pc: 0,
-        redirect: 0,
-        unwinding: false,
-        depth: 0,
-    };
+    let mut ctx = Context::new(CPU::default(), 0, 1, memory, exe.blocks, exe.funcs);
     ctx.cpu.regs = regs;
     ctx.cpu.real_mode = true;
     ctx
