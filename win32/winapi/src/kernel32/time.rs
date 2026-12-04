@@ -15,6 +15,7 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
         // Give the rest of the time slice to a thread that waits for its turn.
         crate::winmm::run_timers(ctx);
         crate::gil::yield_now();
+        vbench_after_sleep(ctx, 0);
         return;
     }
     let end = host::host().time().wrapping_add(dwMilliseconds);
@@ -28,6 +29,7 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
         let wait = crate::winmm::next_timer_in(now).map_or(left, |due| due.clamp(1, left));
         crate::gil::blocking(|| host::sleep(std::time::Duration::from_millis(wait as u64)));
     }
+    vbench_after_sleep(ctx, dwMilliseconds);
 }
 
 /// True if another thread ran.
@@ -158,6 +160,100 @@ pub fn DosDateTimeToFileTime(
     let secs = days * 86400 + (time >> 11) * 3600 + (time >> 5 & 63) * 60 + (time & 31) * 2;
     let filetime = (secs * 10_000_000 + UNIX_EPOCH_FILETIME) as u64;
     lpFileTime.write(&mut ctx.memory, filetime).is_some()
+}
+
+// A benchmark window on the virtual clock (host::vclock, `THESEUS_VCLOCK=1`).
+//
+// `THESEUS_VCLOCK_END=<start>,<end>` (virtual seconds since the clock started): Sleep counts the
+// program's paced waits (sleeps of 1 ms or more: one per tick of a game server's main loop)
+// between the two points, and at the second one prints
+//   `vclock: <ticks> ticks in <secs> virtual s, <wall> s wall, <rate> ticks/s`
+// and ends the process with exit code 0 (as ExitProcess does). The program's work between the
+// two points is the same in every run, so only the wall time differs between builds.
+//
+// `THESEUS_PERF_CTL=<fifo>` (natively): `enable` and `disable` are written to the fifo at the
+// two points, for `perf stat --delay=-1 --control fifo:<fifo>`, so the counters cover the
+// same window.
+
+/// Paced waits so far.
+static VB_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The window, in virtual ns.
+static VB_WINDOW: std::sync::LazyLock<Option<(u64, u64)>> = std::sync::LazyLock::new(|| {
+    let spec = host::env_var("THESEUS_VCLOCK_END")?;
+    let (start, end) = spec.split_once(',').unwrap_or(("0", &spec));
+    let secs = |s: &str| Some((s.trim().parse::<f64>().ok()? * 1e9) as u64);
+    match (secs(start), secs(end)) {
+        (Some(start), Some(end)) if start < end => Some((start, end)),
+        _ => {
+            log::error!("THESEUS_VCLOCK_END={spec:?}: expected <start>,<end> in seconds");
+            None
+        }
+    }
+});
+
+/// At the window's start: ticks and real time (ns).
+static VB_STARTED: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+
+fn vbench_perf_ctl(cmd: &str) {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(path) = host::env_var("THESEUS_PERF_CTL") {
+        use std::io::Write;
+        match std::fs::OpenOptions::new().write(true).open(&path) {
+            Ok(mut f) => {
+                let _ = f.write_all(format!("{cmd}\n").as_bytes());
+            }
+            Err(err) => log::warn!("THESEUS_PERF_CTL={path}: {err}"),
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = cmd;
+}
+
+/// Called by Sleep once it has waited `ms`.
+fn vbench_after_sleep(ctx: &mut Context, ms: u32) {
+    if !host::vclock::on() {
+        return;
+    }
+    if ms > 0 {
+        VB_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let Some((start, end)) = *VB_WINDOW else {
+        return;
+    };
+    let now = host::vclock::elapsed_ns();
+    let mut started = VB_STARTED.lock().unwrap();
+    if started.is_none() && now >= start {
+        vbench_perf_ctl("enable");
+        *started = Some((
+            VB_TICKS.load(std::sync::atomic::Ordering::Relaxed),
+            host::host().real_time_ns(),
+        ));
+    }
+    if now >= end {
+        let wall = host::host().real_time_ns();
+        vbench_perf_ctl("disable");
+        let (ticks0, wall0) = started.unwrap();
+        drop(started);
+        let ticks = VB_TICKS.load(std::sync::atomic::Ordering::Relaxed) - ticks0;
+        let secs = (wall - wall0) as f64 / 1e9;
+        let line = format!(
+            "vclock: {ticks} ticks in {:.3} virtual s, {secs:.4} s wall, {:.2} ticks/s\n",
+            (now - start) as f64 / 1e9,
+            ticks as f64 / secs
+        );
+        host::host().console_write(line.as_bytes());
+        // Files the program still has open keep what it wrote so far (on the web a file's
+        // contents reach storage only when it's flushed or closed): e.g. a game's log, to compare
+        // runs by.
+        for (_, object) in super::lock().objects.iter_mut() {
+            if let super::Object::File(file) = object {
+                use std::io::Write;
+                let _ = file.flush();
+            }
+        }
+        super::ExitProcess(ctx, 0);
+    }
 }
 
 #[cfg(test)]

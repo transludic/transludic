@@ -12,6 +12,7 @@ pub mod fs;
 #[cfg(not(target_family = "wasm"))]
 mod sdl;
 mod single_thread;
+pub mod vclock;
 #[cfg(not(target_family = "wasm"))]
 pub use sdl::*;
 pub use single_thread::SingleThreader;
@@ -26,6 +27,9 @@ static HOST: LazyLock<Host> = LazyLock::new(Host::new);
 /// `std::thread::sleep`, counted as time the program waited rather than worked: on the web, the
 /// page's telemetry reports the program's own work per frame (see wasm.rs `frame_busy_ms`).
 pub fn sleep(duration: std::time::Duration) {
+    if vclock::on() {
+        return vclock::advance(duration);
+    }
     #[cfg(target_family = "wasm")]
     let start = wasm::now_ms();
     std::thread::sleep(duration);
@@ -36,6 +40,9 @@ pub fn sleep(duration: std::time::Duration) {
 /// `sleep`, but on the web it ends early when the page has input for the program (natively,
 /// input waits for the sleep to end). Counted as waiting, as `sleep` is.
 pub fn sleep_or_input(duration: std::time::Duration) {
+    if vclock::on() {
+        return vclock::advance(duration);
+    }
     #[cfg(target_family = "wasm")]
     {
         let start = wasm::now_ms();
@@ -223,6 +230,9 @@ pub fn host() -> &'static Host {
 /// The wall clock: milliseconds since 1970-01-01 UTC, and the local time's offset from UTC in
 /// minutes (natively 0: local time is UTC there).
 pub fn wall_clock() -> (f64, i32) {
+    if vclock::on() {
+        return (vclock::wall_ms(), 0);
+    }
     #[cfg(target_family = "wasm")]
     {
         let now = js_sys::Date::new_0();
