@@ -456,8 +456,10 @@ pub fn poll_host(ctx: &mut Context) {
                     st.hw.last_abs = Some((x, y));
                 }
             }
-            host::Message::MouseTo { x, y, .. } => {
-                if let Some((lx, ly)) = st.hw.last_abs {
+            // A touch or a pointer without lock, at a frame pixel: motion from the last
+            // position, except when homed (a finger landing), which must not turn the view.
+            host::Message::MouseTo { x, y, home } => {
+                if let Some((lx, ly)) = st.hw.last_abs.filter(|_| !home) {
                     st.mouse.motion(x - lx, y - ly);
                 }
                 st.hw.last_abs = Some((x, y));
