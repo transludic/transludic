@@ -7,6 +7,7 @@
  * the worker's handles, 0 for none). Bytes go as their length (0xffffffff: none) and then the
  * bytes, padded to a word. */
 import { setGameSize } from "./screen.js";
+import { GlJournal } from "./gljournal.js";
 
 export class WebGL {
   readonly gl: WebGL2RenderingContext;
@@ -26,8 +27,39 @@ export class WebGL {
     const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false });
     if (!gl) throw new Error("no WebGL2");
     this.gl = gl;
-    canvas.addEventListener("webglcontextlost", () => log("WebGL: context lost"));
+    // A lost context (a GPU reset, the browser reclaiming memory) comes back if the page asks
+    // (preventDefault), with no objects: the journal (gljournal.ts) makes them again as the
+    // program left them. Meanwhile commands run on the lost context do nothing.
+    canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      log(`WebGL: context lost${this.journal ? "" : " (it can't be restored: the page has no copy of the textures)"}`);
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      if (!this.journal) return log("WebGL: context restored, but the textures are gone: reload the page");
+      const start = performance.now();
+      const words = this.journal.replay();
+      this.replaying = true;
+      try {
+        this.exec(words, 0, words.length);
+      } finally {
+        this.replaying = false;
+        this.u8 = new Uint8Array(0); // the program's memory again at the next run
+      }
+      log(`WebGL: context restored (${this.journal.objects()} objects, ${Math.round(words.byteLength / 2 ** 20)} MB, ${Math.round(performance.now() - start)} ms)`);
+    });
+    (globalThis as any).glJournal = () => this.journal?.stats();
   }
+
+  /** What's needed to make the program's objects and state again after a lost context; undefined
+   * once it would hold too much (?nogljournal: none). */
+  private journal: GlJournal | undefined = new URLSearchParams(location.search).has("nogljournal")
+    ? undefined
+    : new GlJournal(() => {
+        this.log(`WebGL: textures over ${GlJournal.LIMIT >> 20} MB: a lost context can't be restored`);
+        this.journal = undefined;
+      });
+  /** Running the journal: not recorded again. */
+  private replaying = false;
 
   /** The bytes at word `at` (their length, then them) as text. */
   private text(at: number): string {
@@ -39,19 +71,32 @@ export class WebGL {
   /** Run the `len` words of commands at `ptr`. */
   run(ptr: number, len: number) {
     const buffer = this.memory.buffer;
-    if (this.u8.byteLength !== buffer.byteLength) {
-      // Memory grew (or this is the first run): views of all of it.
-      this.u8 = new Uint8Array(buffer);
-      this.u32 = new Uint32Array(buffer);
-      this.i32 = new Int32Array(buffer);
-      this.f32 = new Float32Array(buffer);
+    if (this.u8.buffer !== buffer) {
+      // Memory grew (or this is the first run, or the journal ran): views of all of it.
+      this.views(buffer);
     }
+    this.exec(this.u32, ptr >>> 2, len);
+  }
+
+  private views(buffer: ArrayBuffer) {
+    this.u8 = new Uint8Array(buffer);
+    this.u32 = new Uint32Array(buffer);
+    this.i32 = new Int32Array(buffer);
+    this.f32 = new Float32Array(buffer);
+  }
+
+  /** Run `len` words of commands from word `start` of `words`: the program's memory, or the
+   * journal's (then views of it replace the memory's until the next run). */
+  private exec(cmds: Uint32Array, start: number, len: number) {
+    if (cmds !== this.u32) this.views(cmds.buffer as ArrayBuffer);
     const { gl, objs: o, u8, u32: u, i32: i, f32: f } = this;
+    const journal = this.replaying ? undefined : this.journal;
     /** Words of bytes at word `at` (their length and them). */
     const words = (at: number) => (u[at] === 0xffffffff ? 1 : 1 + ((u[at]! + 3) >>> 2));
-    let p = ptr >>> 2;
+    let p = start;
     const end = p + len;
     while (p < end) {
+      const at = p;
       const op = u[p++]!;
       switch (op) {
         case 1: // CreateProgram(h)
@@ -284,8 +329,9 @@ export class WebGL {
           p += 10;
           break;
         default:
-          throw new Error(`WebGL: unknown command ${op} at word ${p - 1 - (ptr >>> 2)} of ${len}`);
+          throw new Error(`WebGL: unknown command ${op} at word ${p - 1 - start} of ${len}`);
       }
+      if (journal && GlJournal.KEPT[op]) journal.note(u, at, p);
     }
     if (p !== end) throw new Error(`WebGL: commands overran their end by ${p - end} words`);
   }

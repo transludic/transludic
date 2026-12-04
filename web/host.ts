@@ -12,6 +12,10 @@ import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
+import { Pause } from "./lifecycle.js";
+import { IoClient, setupMenu } from "./menu.js";
+import { registerServiceWorker } from "./offline.js";
+import { setupFullscreen } from "./fullscreen.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -39,6 +43,16 @@ class MessageQueue implements PadSink {
 
   queued(): number {
     return this.messages.length;
+  }
+
+  /** While paused (lifecycle.ts), one more message than there is, so a program that spins asks
+   * for it (poll_message), and waits there: the page holds the answer. */
+  private nudged = false;
+  nudge(on: boolean) {
+    if (!this.pending || on === this.nudged) return;
+    this.nudged = on;
+    if (on) Atomics.add(this.pending.view, this.pending.index, 1);
+    else Atomics.sub(this.pending.view, this.pending.index, 1);
   }
 
   wait(): Promise<Event> {
@@ -445,7 +459,12 @@ class Host implements exe.WasmHost {
    * stop: a game blocked on the page, or busy by itself). */
   lastCall = { func: "", at: 0, waiting: false };
 
+  /** Pauses the program while the page is hidden (lifecycle.ts). */
+  pause: Pause | undefined;
+
   onMessage(e: MessageEvent<exe.Msg>) {
+    // Paused: the call waits, and the program with it if it waits for the answer.
+    if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr)) return;
     const msg = e.data;
     this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
     let ret;
@@ -764,7 +783,9 @@ class Host implements exe.WasmHost {
     setInterval(() => {
       const words = new Int32Array(this.wasmMemory.buffer);
       const d = Atomics.load(words, due >> 2) >>> 0;
-      const now = Math.floor(performance.timeOrigin + performance.now() - origin) >>> 0;
+      // The worker's clock stands still while paused (lifecycle.ts).
+      const paused = this.pause ? this.pause.clock[0]! : 0;
+      const now = Math.floor(performance.timeOrigin + performance.now() - origin - paused) >>> 0;
       if (d !== 0 && ((now - (d - 1)) | 0) >= grace) Atomics.store(words, request >> 2, 0);
     }, 4);
   }
@@ -834,6 +855,8 @@ class Host implements exe.WasmHost {
       this.console_write(`${e}\n`);
     } finally {
       const done = () => {
+        // Paused (lifecycle.ts): the program waits for this buffer until it resumes.
+        if (this.pause?.hold(done, true)) return;
         Atomics.store(flag, 0, 0);
         Atomics.notify(flag, 0);
       };
@@ -847,6 +870,8 @@ class Host implements exe.WasmHost {
         done();
       }
       if (frame) this.telemetry?.frame(now - start, workerMs);
+      // For test harnesses: GL frames run (renderStats counts 2D ones).
+      if (frame) (globalThis as any).glFrames = ((globalThis as any).glFrames ?? 0) + 1;
       if (GL_STATS) {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {
@@ -943,6 +968,10 @@ const PROGRAMS = new Map<string, Program>([
 const DEFAULT_MEMORY: [number, number] = [1088, 4096];
 
 async function main() {
+  // Offline play and cross-origin isolation (offline.ts); false: the page reloads to get them.
+  if (!(await registerServiceWorker())) return;
+  // Full screen from the first tap (fullscreen.ts): set up before anything waits for one.
+  setupFullscreen();
   if (!window.SharedArrayBuffer) {
     document.body.innerText = "SharedArrayBuffer is not supported; possibly try reloading";
     return;
@@ -952,7 +981,18 @@ async function main() {
   // Before anything can fail, so the failure is reported.
   const telemetry = params.has("telemetry") ? new Telemetry("./__telemetry") : undefined;
 
-  const name = params.get("exe") ?? "mine";
+  if (!params.has("exe")) {
+    // No program named (a bookmark or home-screen icon of the bare page): a list of the games
+    // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"]];
+    const keep = params.toString();
+    document.body.innerHTML =
+      `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +
+      games.map(([exe, title]) => `<p><a style="color:#8cf" href="?exe=${exe}${keep ? `&${keep}` : ""}">${title}</a></p>`).join("") +
+      `</div>`;
+    return;
+  }
+  const name = params.get("exe")!;
   const program = PROGRAMS.get(name);
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
   // against a limit per process, and reserves address space for the maximum when it can't use a
@@ -974,6 +1014,10 @@ async function main() {
   (globalThis as any).wasmMemory = memory;
 
   const host = new Host(memory);
+  host.pause = new Pause((text) => host.console_write(text + "\n"));
+  host.pause.onChange = (paused) => host.messageQueue.nudge(paused);
+  // For test harnesses: the worker's last call to the page.
+  (globalThis as any).hostLastCall = () => ({ ...host.lastCall, agoMs: Math.round(performance.now() - host.lastCall.at) });
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   worker.onmessage = (e) => host.onMessage(e);
   // The game stopped by an error (a trap, a panic): the worker's own console isn't the page's.
@@ -988,7 +1032,8 @@ async function main() {
   if (telemetry) {
     telemetry.stall = () => {
       const { func, at, waiting } = host.lastCall;
-      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting };
+      // (Paused by the page's menu: not a stall of the game's own.)
+      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting, ...(host.pause?.paused ? { paused: true } : {}) };
     };
   }
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
@@ -1040,9 +1085,11 @@ async function main() {
   // ?reset deletes the program's saved files and downloads.
   let files: [string, number][] | undefined;
   let io: MessagePort | undefined;
+  let ioClient: IoClient | undefined;
   if (program.files) {
     const { index, base, discard = [] } = program.files;
     const ioWorker = new Worker(new URL("./io.js", import.meta.url), { type: "module" });
+    ioClient = new IoClient(ioWorker);
     files = await new Promise<[string, number][]>((ready, fail) => {
       ioWorker.onmessage = (e) => {
         const m = e.data;
@@ -1050,6 +1097,7 @@ async function main() {
         else if (m.error) fail(new Error(m.error));
         else if (m.log) host.console_write(m.log);
         else if (m.stats) (globalThis as any).fileStats = m.stats;
+        else if (m.reply !== undefined || m.offline) ioClient!.answer(m);
         // Ask the browser not to clear the saves when it needs space (Safari may decline).
         else if (m.wrote) navigator.storage.persist?.().then((granted) => console.log(`persistent storage: ${granted}`));
       };
@@ -1062,7 +1110,9 @@ async function main() {
     ioWorker.postMessage({ port: channel.port1 }, [channel.port1]);
     io = channel.port2;
   }
-  const message: worker.StartMessage = { env, name, memory, files, ...(io ? { io } : {}) };
+  // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
+  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause);
+  const message: worker.StartMessage = { env, name, memory, files, ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
   worker.postMessage(message, io ? [io] : []);
 }
 main().catch((e) => {
