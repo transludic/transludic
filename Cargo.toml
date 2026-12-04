@@ -27,6 +27,7 @@ members = [
   "out/basicdd",
   "out/bench",
   "out/pathsft",
+  "out/threadsf",
   "out/pathsf",
   "out/pathsb",
   "out/benchfn",
