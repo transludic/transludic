@@ -118,8 +118,8 @@ class MessageQueue implements PadSink {
       }
       // A second finger on the game: Escape (the game's menu; skips cutscenes), for touch-only
       // devices, unless on-screen controls (touchui.ts) offer it; fingers on those don't count.
-      if (RELATIVE ? this.finger !== undefined : !e.isPrimary) {
-        if (RELATIVE && this.twoFingerScroll) {
+      if (TOUCH_RELATIVE ? this.finger !== undefined : !e.isPrimary) {
+        if (TOUCH_RELATIVE && this.twoFingerScroll) {
           if (this.scroll || this.finger === undefined) return; // a third finger
           // Not a tap or a drag by the first finger: let go of what it pressed, and scroll.
           if (this.tap) {
@@ -147,7 +147,7 @@ class MessageQueue implements PadSink {
         for (const type of ["keydown", "keyup"]) this.touch(() => this.enqueue(new KeyboardEvent(type, { code: "Escape" })));
         return;
       }
-      if (RELATIVE) {
+      if (TOUCH_RELATIVE) {
         // Touch is direct: the game's cursor jumps under the finger (homed: in a 3D view it
         // doesn't turn) and follows it. Lifting a finger that stayed put clicks there; holding
         // it still for a moment presses the button, so the drag that follows drags (a slider,
@@ -172,7 +172,7 @@ class MessageQueue implements PadSink {
     const other = (e: PointerEvent) => {
       debug(e);
       const touch = e.pointerType !== "mouse";
-      if (RELATIVE && e.type === "pointermove") {
+      if ((touch ? TOUCH_RELATIVE : RELATIVE) && e.type === "pointermove") {
         if (touch && this.scroll) {
           if (this.scroll.at.has(e.pointerId)) {
             this.scroll.at.set(e.pointerId, [e.clientX, e.clientY]);
@@ -217,7 +217,7 @@ class MessageQueue implements PadSink {
         }
         return;
       }
-      if (RELATIVE && touch && e.type === "pointerup") {
+      if (TOUCH_RELATIVE && touch && e.type === "pointerup") {
         if (this.scroll) {
           // The first finger up ends the scroll; the other's moves wait for it to lift too.
           if (!this.scroll.at.delete(e.pointerId)) return;
@@ -428,7 +428,12 @@ function canvasPos(canvas: HTMLCanvasElement, clientX: number, clientY: number):
 /** ?nolock: never take pointer lock (as on iPad Safari, which has none). */
 const NO_LOCK = new URLSearchParams(window.location.search).has("nolock") || !("requestPointerLock" in Element.prototype);
 /** Without pointer lock: pointer and touch positions as MouseTo (?absolute: plain positions). */
-const RELATIVE = NO_LOCK && !new URLSearchParams(window.location.search).has("absolute");
+const ABSOLUTE = new URLSearchParams(window.location.search).has("absolute");
+const RELATIVE = NO_LOCK && !ABSOLUTE;
+/** Touch is handled the same way whether or not the browser has pointer lock (which is for a
+ * mouse): the cursor under the finger, taps, holds, two-finger scrolling, looking (?absolute:
+ * plain positions). */
+const TOUCH_RELATIVE = !ABSOLUTE;
 
 /** Time between a tap's button down and up (?touchstep=ms): long enough for the game to see
  * each in its own frame. */
@@ -824,7 +829,8 @@ class Host implements exe.WasmHost {
           return atCursor;
         }
         // Motion arrives as pointerto/pointerrel (listen); buttons where the guest's cursor is.
-        if (RELATIVE) return e.type === "pointermove" ? [7, 0, 0, 0] : atCursor;
+        // (Touch: whether or not the browser has pointer lock, see TOUCH_RELATIVE.)
+        if (RELATIVE || (TOUCH_RELATIVE && e.pointerType !== "mouse")) return e.type === "pointermove" ? [7, 0, 0, 0] : atCursor;
         const [x, y] = canvasPos(canvas, e.clientX, e.clientY);
         const down = e.type === "pointermove" ? 0 : 1 << button;
         return [code, x, y, down | (hostButtons(e.buttons) << 16)];
