@@ -483,6 +483,45 @@ pub fn poll_host(ctx: &mut Context) {
     }
     let st = &mut *st;
     st.vga.present(&ctx.memory, now, false);
+    #[cfg(not(target_family = "wasm"))]
+    trace_mem(&ctx.memory, st.vga.frames);
     let ticks = st.hw.pit.delivered;
     st.sb.pump(&ctx.memory, ticks);
+}
+
+/// THESEUS_TRACE_MEM=<file>:<hex addr>,... (native runs, debugging): after each frame presented,
+/// a line with the frame number and the u32s at those addresses, when they changed: e.g. a
+/// demo's remaining input count and the player's position, to compare runs.
+#[cfg(not(target_family = "wasm"))]
+fn trace_mem(memory: &Memory, frame: u64) {
+    use std::io::Write;
+    struct Trace {
+        file: std::fs::File,
+        addrs: Vec<u32>,
+        last: Vec<u32>,
+    }
+    static TRACE: std::sync::Mutex<Option<Option<Trace>>> = std::sync::Mutex::new(None);
+    let mut t = TRACE.lock().unwrap();
+    let t = t.get_or_insert_with(|| {
+        let spec = host::env_var("THESEUS_TRACE_MEM")?;
+        let (path, addrs) = spec.rsplit_once(':')?;
+        let addrs = addrs
+            .split(',')
+            .filter_map(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+            .collect();
+        Some(Trace {
+            file: std::fs::File::create(path).ok()?,
+            addrs,
+            last: Vec::new(),
+        })
+    });
+    let Some(t) = t else {
+        return;
+    };
+    let vals: Vec<u32> = t.addrs.iter().map(|&a| memory.read::<u32>(a)).collect();
+    if vals != t.last {
+        let line: Vec<String> = vals.iter().map(|v| (*v as i32).to_string()).collect();
+        let _ = writeln!(t.file, "{frame} {}", line.join(" "));
+        t.last = vals;
+    }
 }

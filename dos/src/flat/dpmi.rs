@@ -486,11 +486,16 @@ pub fn int31(ctx: &mut Context) {
             ctx.cpu.regs.set_bx(0);
             ctx.cpu.regs.set_cx(4096);
         }
-        // Map a physical address (bx:cx, size si:di): the VGA and BIOS areas are themselves.
+        // Map a physical address (bx:cx, size si:di): the VGA and BIOS areas are themselves, the
+        // VBE framebuffer is at LFB_BASE.
         0x0800 => {
             let phys = bx_cx(ctx);
+            let lfb = super::vga::LFB_PHYS..super::vga::LFB_PHYS + super::vga::VRAM;
             if phys < 0x10_0000 {
                 set_bx_cx(ctx, phys);
+            } else if lfb.contains(&phys) {
+                // The VBE framebuffer (int 10h 4F01h's PhysBasePtr).
+                set_bx_cx(ctx, phys - lfb.start + super::vga::LFB_BASE);
             } else {
                 todo_once(format!("DPMI 0800h: map physical {phys:#x}"));
                 fail(ctx, 0x8021);

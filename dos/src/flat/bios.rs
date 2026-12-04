@@ -110,13 +110,186 @@ pub fn int10_real(ctx: &mut Context, real: Option<&Real>) {
             ctx.cpu.regs.set_al(0x1a);
             ctx.cpu.regs.set_bx(0x0008);
         }
-        // VESA BIOS extensions: not present (the program falls back to VGA modes).
+        // VESA BIOS extensions (VBE 2.0).
         0x4f => {
-            todo_once(format!("int 10h 4f{al:02x}h (VESA): not supported"));
-            ctx.cpu.regs.set_ax(0x014f);
+            let di = if real.is_some() {
+                ctx.cpu.regs.get_di() as u32
+            } else {
+                ctx.cpu.regs.edi
+            };
+            vbe(ctx, al, es.wrapping_add(di));
         }
         _ => todo_once(format!("int 10h {ah:02x}h (al={al:02x})")),
     }
+}
+
+/// Where the VBE info's strings and mode list are (real-mode memory, in the video BIOS's area).
+const VBE_ROM: u32 = 0xc0000;
+
+/// int 10h 4Fxx, function `al`; `buf` the linear address of es:di.
+fn vbe(ctx: &mut Context, al: u8, buf: u32) {
+    use super::vga::{LFB_PHYS, VESA_MODES, VRAM, Vesa};
+    if !super::vga::vesa_available() {
+        todo_once("int 10h 4Fh (VESA): no room for a framebuffer in guest memory".into());
+        ctx.cpu.regs.set_ax(0x014f);
+        return;
+    }
+    let mode_of = |m: u16| VESA_MODES.iter().find(|v| v.0 == m & 0x1ff).copied();
+    let m = &mut ctx.memory;
+    let ok = match al {
+        // Controller info (VbeInfoBlock, 512 bytes if the caller asked for "VBE2").
+        0x00 => {
+            let len = if &m.bytes[buf as usize..][..4] == b"VBE2" {
+                512
+            } else {
+                256
+            };
+            m.bytes[buf as usize..][..len].fill(0);
+            m.bytes[buf as usize..][..4].copy_from_slice(b"VESA");
+            m.write::<u16>(buf + 4, 0x0200);
+            // The OEM string and the mode list (ending in FFFFh), as far pointers.
+            let oem = b"Theseus dos::flat VBE\0";
+            m.bytes[VBE_ROM as usize..][..oem.len()].copy_from_slice(oem);
+            let list = VBE_ROM + 0x40;
+            for (i, v) in VESA_MODES.iter().enumerate() {
+                m.write::<u16>(list + i as u32 * 2, v.0);
+            }
+            m.write::<u16>(list + VESA_MODES.len() as u32 * 2, 0xffff);
+            let far = |a: u32| (a >> 4 << 16) | (a & 0xf);
+            m.write::<u32>(buf + 6, far(VBE_ROM));
+            m.write::<u32>(buf + 0xa, 0); // capabilities: 6-bit DAC, VGA compatible
+            m.write::<u32>(buf + 0xe, far(list));
+            m.write::<u16>(buf + 0x12, (VRAM >> 16) as u16);
+            m.write::<u16>(buf + 0x14, 0x0100);
+            true
+        }
+        // Mode info (ModeInfoBlock, 256 bytes).
+        0x01 => match mode_of(ctx.cpu.regs.get_cx()) {
+            Some((_, w, h)) => {
+                m.bytes[buf as usize..][..256].fill(0);
+                // Supported, optional info, color, graphics, VGA compatible, linear framebuffer.
+                m.write::<u16>(buf, 0x009b);
+                m.write::<u8>(buf + 2, 0x07); // window A: exists, readable, writable
+                m.write::<u16>(buf + 4, 64); // granularity, size (KB)
+                m.write::<u16>(buf + 6, 64);
+                m.write::<u16>(buf + 8, 0xa000);
+                m.write::<u16>(buf + 0x10, w as u16); // bytes per line
+                m.write::<u16>(buf + 0x12, w as u16);
+                m.write::<u16>(buf + 0x14, h as u16);
+                m.write::<u8>(buf + 0x16, 8);
+                m.write::<u8>(buf + 0x17, 16);
+                m.write::<u8>(buf + 0x18, 1); // planes
+                m.write::<u8>(buf + 0x19, 8); // bits per pixel
+                m.write::<u8>(buf + 0x1a, 1); // banks
+                m.write::<u8>(buf + 0x1b, 4); // packed pixel
+                m.write::<u8>(buf + 0x1d, (VRAM / (w * h)).min(64) as u8 - 1); // image pages - 1
+                m.write::<u8>(buf + 0x1e, 1);
+                m.write::<u32>(buf + 0x28, LFB_PHYS);
+                true
+            }
+            None => false,
+        },
+        // Set mode bx (bit 14: linear framebuffer, bit 15: don't clear).
+        0x02 => {
+            let bx = ctx.cpu.regs.get_bx();
+            if bx & 0x1ff < 0x100 {
+                state()
+                    .vga
+                    .set_mode(bx as u8 & 0x7f, bx & 0x8000 == 0, &mut ctx.memory);
+                true
+            } else if let Some((mode, width, height)) = mode_of(bx) {
+                if bx & 0x4000 == 0 {
+                    todo_once(
+                        "VBE banked (windowed) access: only the linear framebuffer is emulated"
+                            .into(),
+                    );
+                }
+                let v = Vesa {
+                    mode,
+                    width,
+                    height,
+                    start: 0,
+                };
+                state().vga.set_vesa(v, bx & 0x8000 == 0, &mut ctx.memory);
+                true
+            } else {
+                false
+            }
+        }
+        0x03 => {
+            let st = state();
+            let mode = st.vga.vesa.map_or(st.vga.mode as u16, |v| v.mode | 0x4000);
+            drop(st);
+            ctx.cpu.regs.set_bx(mode);
+            true
+        }
+        // Logical scan line length: fixed at the mode's width.
+        0x06 => match state().vga.vesa {
+            Some(v) => {
+                ctx.cpu.regs.set_bx(v.width as u16);
+                ctx.cpu.regs.set_cx(v.width as u16);
+                ctx.cpu.regs.set_dx((VRAM / v.width).min(0xffff) as u16);
+                true
+            }
+            None => false,
+        },
+        // Display start: bl 0/80h set to (cx, dx), 1 get.
+        0x07 => {
+            let mut st = state();
+            match &mut st.vga.vesa {
+                Some(v) => {
+                    if ctx.cpu.regs.get_bl() & 0x7f == 1 {
+                        let (x, y) = (v.start % v.width, v.start / v.width);
+                        ctx.cpu.regs.set_cx(x as u16);
+                        ctx.cpu.regs.set_dx(y as u16);
+                    } else {
+                        let (x, y) = (ctx.cpu.regs.get_cx() as u32, ctx.cpu.regs.get_dx() as u32);
+                        v.start = (y * v.width + x).min(VRAM - v.width * v.height);
+                    }
+                    true
+                }
+                None => false,
+            }
+        }
+        // DAC width: 6 bits only.
+        0x08 => {
+            ctx.cpu.regs.set_bh(6);
+            true
+        }
+        // Palette data: bl 0/80h set cx entries from dx, from es:di (blue, green, red, 0).
+        0x09 => {
+            let (first, n) = (ctx.cpu.regs.get_dx() as u32, ctx.cpu.regs.get_cx() as u32);
+            let mut st = state();
+            for i in 0..n.min(256) {
+                let at = buf + i * 4;
+                let i = ((first + i) & 0xff) as u8;
+                if ctx.cpu.regs.get_bl() & 0x7f == 1 {
+                    let [r, g, b] = st.vga.dac(i);
+                    for (k, c) in [b, g, r, 0].into_iter().enumerate() {
+                        ctx.memory.write::<u8>(at + k as u32, c);
+                    }
+                } else {
+                    let c = |k| ctx.memory.read::<u8>(at + k);
+                    st.vga.set_dac(i, [c(2), c(1), c(0)]);
+                }
+            }
+            true
+        }
+        // No protected-mode interface (callers fall back to int 10h).
+        0x0a => false,
+        // No state save, no banked windows.
+        _ => {
+            todo_once(format!("int 10h 4f{al:02x}h (VESA)"));
+            false
+        }
+    };
+    log::debug!(
+        "int 10h 4f{al:02x}h: bx={:04x} cx={:04x} dx={:04x} buf={buf:x} -> {ok}",
+        ctx.cpu.regs.get_bx(),
+        ctx.cpu.regs.get_cx(),
+        ctx.cpu.regs.get_dx()
+    );
+    ctx.cpu.regs.set_ax(if ok { 0x004f } else { 0x014f });
 }
 
 fn dx_or_edx(ctx: &Context, real: bool) -> u32 {

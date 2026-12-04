@@ -56,9 +56,10 @@ const ISR_STACK: (u32, u32) = (0x4000, 0xf000);
 /// stack and mix buffers. (Writes seen below a mix buffer were most likely interrupts pushing
 /// at Build's borrowed ESP, before hardware interrupts moved to ISR_STACK.)
 const DOS_GUARD: u32 = 0x1000;
-/// The extended-memory heap (DPMI 0501h): from here to HEAP_END (capped by the guest size).
+/// The extended-memory heap (DPMI 0501h): from here to HEAP_MAX (capped by the guest size).
+/// The VBE framebuffer follows (vga::LFB_BASE).
 const HEAP_START: u32 = 0x80_0000;
-const HEAP_MAX: u32 = 0x380_0000;
+const HEAP_MAX: u32 = vga::LFB_BASE;
 
 /// Where translated code jumps to call a default ("BIOS") interrupt handler: a vector the
 /// program never set, but chained to (Watcom's _chain_intr) or saved and restored.

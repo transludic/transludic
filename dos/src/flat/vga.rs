@@ -1,13 +1,46 @@
 //! The VGA: modes 03h (text, shown only as the console log) and 13h (320x200, 256 colors,
-//! chained), the DAC, the registers programs poll or set, and presenting frames to the host.
+//! chained), the DAC, the registers programs poll or set, and presenting frames to the host;
+//! and a VBE 2.0 BIOS's 8-bit modes with a linear framebuffer (int 10h 4Fxx in bios.rs).
 
 use std::sync::Mutex;
 
 use runtime::Memory;
 
+/// The VBE linear framebuffer: its "physical" address (as the mode info gives it; DPMI 0800h
+/// maps it), where it is in guest memory (above the DPMI heap, see mod.rs), and its size.
+pub const LFB_PHYS: u32 = 0xe000_0000;
+pub const LFB_BASE: u32 = 0x380_0000;
+pub const VRAM: u32 = 4 << 20;
+
+/// The VBE modes offered: number, width, height (8 bits per pixel, packed).
+pub const VESA_MODES: [(u16, u32, u32); 4] = [
+    (0x100, 640, 400),
+    (0x101, 640, 480),
+    (0x103, 800, 600),
+    (0x105, 1024, 768),
+];
+
+/// Whether the guest memory has room for the framebuffer (else there is no VBE).
+pub fn vesa_available() -> bool {
+    runtime::GUEST_SIZE as u64 >= (LFB_BASE + VRAM) as u64 + 0x10_0000
+}
+
+/// A VBE mode in use.
+#[derive(Clone, Copy, Debug)]
+pub struct Vesa {
+    pub mode: u16,
+    pub width: u32,
+    pub height: u32,
+    /// The display start (4F07h), bytes into the framebuffer.
+    pub start: u32,
+}
+
 pub struct Vga {
     pub mode: u8,
-    window: Option<(host::Window, host::Surface)>,
+    /// A VBE mode, if one is set (`mode` is then 0xff).
+    pub vesa: Option<Vesa>,
+    /// The window, its surface and the surface's size.
+    window: Option<(host::Window, host::Surface, (u32, u32))>,
     /// The DAC: 6-bit R, G, B.
     dac: [[u8; 3]; 256],
     /// Port 0x3c8/0x3c7 index and the component (0-2) the next 0x3c9 access is.
@@ -37,6 +70,7 @@ impl Vga {
         }
         Vga {
             mode: 3,
+            vesa: None,
             window: None,
             dac,
             write_index: (0, 0),
@@ -56,8 +90,28 @@ impl Vga {
         }
     }
 
+    /// The window and a surface of `width` x `height` pixels, shown at `scale`.
+    fn ensure_window(&mut self, width: u32, height: u32, scale: u32) {
+        match &mut self.window {
+            Some((window, surface, size)) => {
+                if *size != (width, height) {
+                    window.resize(width * scale, height * scale);
+                    *surface = window.create_surface(width, height);
+                    *size = (width, height);
+                }
+            }
+            None => {
+                let mut window =
+                    host::host().create_window("Duke Nukem 3D", width * scale, height * scale);
+                let surface = window.create_surface(width, height);
+                self.window = Some((window, surface, (width, height)));
+            }
+        }
+    }
+
     pub fn set_mode(&mut self, mode: u8, clear: bool, memory: &mut Memory) {
         self.mode = mode;
+        self.vesa = None;
         match mode {
             0x13 => {
                 self.seq[4] = 0x0e; // chain 4
@@ -65,15 +119,29 @@ impl Vga {
                 if clear {
                     memory.bytes[0xa0000..0xb0000].fill(0);
                 }
-                if self.window.is_none() {
-                    let mut window = host::host().create_window("Duke Nukem 3D", 640, 400);
-                    let surface = window.create_surface(320, 200);
-                    self.window = Some((window, surface));
-                }
+                self.ensure_window(320, 200, 2);
             }
             0x03 => {}
             m => super::todo_once(format!("video mode {m:02x}h")),
         }
+        self.palette_dirty = true;
+    }
+
+    /// Set VBE mode `vesa` (its framebuffer cleared unless `clear` is false).
+    pub fn set_vesa(&mut self, vesa: Vesa, clear: bool, memory: &mut Memory) {
+        log::info!(
+            "vga: VBE mode {:03x}h, {}x{}",
+            vesa.mode,
+            vesa.width,
+            vesa.height
+        );
+        self.mode = 0xff;
+        self.vesa = Some(vesa);
+        if clear {
+            memory.bytes[LFB_BASE as usize..][..VRAM as usize].fill(0);
+        }
+        runtime::note_guest_top(LFB_BASE + VRAM);
+        self.ensure_window(vesa.width, vesa.height, 1);
         self.palette_dirty = true;
     }
 
@@ -134,12 +202,48 @@ impl Vga {
         p
     }
 
+    /// The frame shown now as a PPM image (debugging).
+    pub fn ppm(&self, memory: &Memory) -> Vec<u8> {
+        let palette = self.palette();
+        if let Some(v) = self.vesa {
+            let pixels = &memory.bytes[(LFB_BASE + v.start) as usize..];
+            return ppm(
+                v.width,
+                v.height,
+                &pixels[..(v.width * v.height) as usize],
+                &palette,
+            );
+        }
+        let start = (((self.crtc[0x0c] as u32) << 8) | self.crtc[0x0d] as u32) * 4 % 0x10000;
+        ppm(
+            320,
+            200,
+            &memory.bytes[0xa0000 + start as usize..][..64000],
+            &palette,
+        )
+    }
+
     /// Show the frame in the VGA window, at most `fps` times a second (`force`: now).
     pub fn present(&mut self, memory: &Memory, now: u32, force: bool) {
-        if self.mode != 0x13 {
+        if self.mode != 0x13 && self.vesa.is_none() {
             return;
         }
         if !force && now.wrapping_sub(self.last_present) < 1000 / 70 {
+            return;
+        }
+        if let Some(v) = self.vesa {
+            self.last_present = now;
+            let size = v.width * v.height;
+            let start = v.start.min(VRAM - size);
+            let pixels = &memory.bytes[(LFB_BASE + start) as usize..][..size as usize];
+            let palette = self.palette();
+            self.palette_dirty = false;
+            if let Some((window, surface, _)) = &mut self.window {
+                surface.set_indexed(pixels, v.width, &palette);
+                window.render(surface);
+            }
+            self.frames += 1;
+            dump_frame(self.frames, v.width, v.height, pixels, &palette);
             return;
         }
         if self.seq[4] & 8 == 0 && !self.warned_unchained {
@@ -153,18 +257,18 @@ impl Vga {
         let pixels = &memory.bytes[base..base + 64000];
         let palette = self.palette();
         self.palette_dirty = false;
-        if let Some((window, surface)) = &mut self.window {
+        if let Some((window, surface, _)) = &mut self.window {
             surface.set_indexed(pixels, 320, &palette);
             window.render(surface);
         }
         self.frames += 1;
-        dump_frame(self.frames, pixels, &palette);
+        dump_frame(self.frames, 320, 200, pixels, &palette);
     }
 }
 
 /// THESEUS_SHOT_DIR=<dir> (native runs): every THESEUS_SHOT_EVERY-th presented frame (default
 /// 70, about a second) to <dir>/frame-NNNNN.ppm.
-fn dump_frame(n: u64, pixels: &[u8], palette: &[u8; 1024]) {
+fn dump_frame(n: u64, width: u32, height: u32, pixels: &[u8], palette: &[u8; 1024]) {
     #[cfg(not(target_family = "wasm"))]
     {
         let Ok(dir) = std::env::var("THESEUS_SHOT_DIR") else {
@@ -177,14 +281,21 @@ fn dump_frame(n: u64, pixels: &[u8], palette: &[u8; 1024]) {
         if n % every.max(1) != 0 {
             return;
         }
-        let mut out = b"P6\n320 200\n255\n".to_vec();
-        for &p in pixels {
-            out.extend_from_slice(&palette[p as usize * 4..][..3]);
-        }
-        let _ = std::fs::write(format!("{dir}/frame-{n:05}.ppm"), out);
+        let _ = std::fs::write(
+            format!("{dir}/frame-{n:05}.ppm"),
+            ppm(width, height, pixels, palette),
+        );
     }
     #[cfg(target_family = "wasm")]
-    let _ = (n, pixels, palette);
+    let _ = (n, width, height, pixels, palette);
+}
+
+fn ppm(width: u32, height: u32, pixels: &[u8], palette: &[u8; 1024]) -> Vec<u8> {
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for &p in pixels {
+        out.extend_from_slice(&palette[p as usize * 4..][..3]);
+    }
+    out
 }
 
 /// Text the program writes to the console (stdout, int 10h teletype): its log, by line.
