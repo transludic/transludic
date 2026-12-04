@@ -223,18 +223,34 @@ fn cmos(index: u8) -> u8 {
 /// apart than the retrace is long (a read can present a frame or run interrupt handlers), they
 /// would miss most retraces; so a read after a retrace began since the previous one sees it,
 /// unless the previous read already reported one.
+///
+/// Bit 0 also pulses with each scan line (31.5 kHz, set 4 us of every 31.7 us), which programs
+/// poll between palette entries so that writing them causes no snow: Duke waits for its end and
+/// then its start before every second entry, 256 waits per palette, and its screen tints (damage, pickups,
+/// explosions) set a palette every frame. A browser's clock moves in steps (20 us in WebKit with
+/// cross-origin isolation, 1 ms without), and on the host clock alone a wait for the 4 us pulse
+/// lasted until a step happened to land in it: 100-200 us per wait, ~20 ms per palette in WebKit
+/// (~250 ms with a 1 ms clock), which held Duke at ~35 frames a second whenever the screen was
+/// tinted. So each read also moves the scan line's clock by the pulse's width: a poll can't step
+/// over the pulse, a wait takes at most 8 reads however coarse the clock, and a palette takes
+/// 1.5-4 ms, about what it took on the hardware.
 fn vga_status() -> u8 {
     use std::sync::atomic::AtomicU64;
     // The frame of the last read, and whether that read reported the retrace (bit 63).
     static LAST: AtomicU64 = AtomicU64::new(0);
+    // Reads so far: 4 us each on the scan line's clock.
+    static READS: AtomicU64 = AtomicU64::new(0);
     const FRAME_NS: u64 = 14_285_714;
+    const LINE_NS: u64 = 31_746;
+    const PULSE_NS: u64 = 4_000;
     let now = host::host().time_ns() as u64;
     let (frame, t) = (now / FRAME_NS, now % FRAME_NS);
+    let line = (t + READS.fetch_add(1, Ordering::Relaxed) * PULSE_NS) % LINE_NS;
     let last = LAST.load(Ordering::Relaxed);
     let missed = frame != (last & !(1 << 63)) && last >> 63 == 0;
     let v = if t < 700_000 || missed {
         0x09
-    } else if t % 31_746 < 4_000 {
+    } else if line < PULSE_NS {
         0x01
     } else {
         0x00
