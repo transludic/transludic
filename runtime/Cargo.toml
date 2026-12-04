@@ -30,6 +30,10 @@ guest-256m = []
 guest-128m = []
 guest-64m = []
 null_page_check = []
+# Segment bases for string instructions in protected mode (dos.rs SEG_BASES): only flat DOS
+# programs' extenders hand out selectors with nonzero bases. The dos crate turns it on; off, the
+# bases are a constant 0 and string ops cost what they did before.
+seg-bases = []
 serde = ["dep:serde", "dep:ts-rs", "dep:schemars"]
 # 64-bit (x86-64) programs: `Context::cpu64`, `CPU::long_mode` and the 64-bit ops. Off, the
 # runtime's data (Context, statics, TLS) is laid out as a 32-bit-only build's; tc-generated

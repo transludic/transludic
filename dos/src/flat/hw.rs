@@ -176,7 +176,7 @@ impl Hardware {
             self.port60 = self.kbd_queue.pop_front().unwrap();
             pick = Some(1);
         } else {
-            sb.pump(memory);
+            sb.pump(memory, self.pit.delivered);
             if sb.irq_pending() && !self.pic.masked(sb::IRQ) {
                 // The handler acknowledges it (port 22Eh/22Fh); until then nothing new plays.
                 pick = Some(sb::IRQ);
@@ -218,15 +218,45 @@ fn cmos(index: u8) -> u8 {
 
 /// The VGA's input status register (3DAh): vertical retrace (bit 3) and display disabled
 /// (bit 0) at 70 Hz from the host clock, the retrace about a twentieth of the frame.
+///
+/// Programs wait for the retrace by polling (for its end, then its start). When reads are further
+/// apart than the retrace is long (a read can present a frame or run interrupt handlers), they
+/// would miss most retraces; so a read after a retrace began since the previous one sees it,
+/// unless the previous read already reported one.
+///
+/// Bit 0 also pulses with each scan line (31.5 kHz, set 4 us of every 31.7 us), which programs
+/// poll between palette entries so that writing them causes no snow: Duke waits for its end and
+/// then its start before every second entry, 256 waits per palette, and its screen tints (damage, pickups,
+/// explosions) set a palette every frame. A browser's clock moves in steps (20 us in WebKit with
+/// cross-origin isolation, 1 ms without), and on the host clock alone a wait for the 4 us pulse
+/// lasted until a step happened to land in it: 100-200 us per wait, ~20 ms per palette in WebKit
+/// (~250 ms with a 1 ms clock), which held Duke at ~35 frames a second whenever the screen was
+/// tinted. So each read also moves the scan line's clock by the pulse's width: a poll can't step
+/// over the pulse, a wait takes at most 8 reads however coarse the clock, and a palette takes
+/// 1.5-4 ms, about what it took on the hardware.
 fn vga_status() -> u8 {
-    let t = host::host().time_ns() as u64 % 14_285_714;
-    if t < 700_000 {
+    use std::sync::atomic::AtomicU64;
+    // The frame of the last read, and whether that read reported the retrace (bit 63).
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    // Reads so far: 4 us each on the scan line's clock.
+    static READS: AtomicU64 = AtomicU64::new(0);
+    const FRAME_NS: u64 = 14_285_714;
+    const LINE_NS: u64 = 31_746;
+    const PULSE_NS: u64 = 4_000;
+    let now = host::host().time_ns() as u64;
+    let (frame, t) = (now / FRAME_NS, now % FRAME_NS);
+    let line = (t + READS.fetch_add(1, Ordering::Relaxed) * PULSE_NS) % LINE_NS;
+    let last = LAST.load(Ordering::Relaxed);
+    let missed = frame != (last & !(1 << 63)) && last >> 63 == 0;
+    let v = if t < 700_000 || missed {
         0x09
-    } else if t % 31_746 < 4_000 {
+    } else if line < PULSE_NS {
         0x01
     } else {
         0x00
-    }
+    };
+    LAST.store(frame | ((v as u64 & 8) << 60), Ordering::Relaxed);
+    v
 }
 
 pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
@@ -257,9 +287,9 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
             }
         }
         0x71 => cmos(st.hw.cmos_index),
-        0x220..=0x22f => st.sb.in_(port),
-        // AdLib / OPL status: no timers fire (no FM chip yet).
-        0x388 => 0x06,
+        // The FM chip: AdLib ports, and the card's own (220h-223h, 228h-229h).
+        0x388..=0x38b | 0x220..=0x223 | 0x228 | 0x229 => st.sb.fm.read(port),
+        0x224..=0x22f => st.sb.in_(port),
         0x3c4 => st.vga.seq_index,
         0x3c5 => st.vga.seq[(st.vga.seq_index & 7) as usize],
         0x3c7..=0x3c9 => st.vga.dac_in(port),
@@ -323,8 +353,11 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
         0x61 => {}
         0x70 => st.hw.cmos_index = v,
         0x71 => {}
-        0x220..=0x22f => st.sb.out(port, v),
-        0x388..=0x38b => {} // OPL (FM music): not emulated yet
+        0x388..=0x38b | 0x220..=0x223 | 0x228 | 0x229 => {
+            let ticks = st.hw.pit.delivered;
+            st.sb.fm.write(port, v, ticks)
+        }
+        0x224..=0x22f => st.sb.out(port, v),
         0x3c0 => {
             if !st.vga.attr_flip {
                 st.vga.attr_index = v;
@@ -439,8 +472,10 @@ pub fn poll_host(ctx: &mut Context) {
                     st.hw.last_abs = Some((x, y));
                 }
             }
-            host::Message::MouseTo { x, y, .. } => {
-                if let Some((lx, ly)) = st.hw.last_abs {
+            // A touch or a pointer without lock, at a frame pixel: motion from the last
+            // position, except when homed (a finger landing), which must not turn the view.
+            host::Message::MouseTo { x, y, home } => {
+                if let Some((lx, ly)) = st.hw.last_abs.filter(|_| !home) {
                     st.mouse.motion(x - lx, y - ly);
                 }
                 st.hw.last_abs = Some((x, y));
@@ -466,5 +501,71 @@ pub fn poll_host(ctx: &mut Context) {
     }
     let st = &mut *st;
     st.vga.present(&ctx.memory, now, false);
-    st.sb.pump(&ctx.memory);
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(first) = trace_mem(&ctx.memory, st.vga.frames) {
+        trace_shot(&st.vga, &ctx.memory, first, st.vga.frames);
+    }
+    let ticks = st.hw.pit.delivered;
+    st.sb.pump(&ctx.memory, ticks);
+}
+
+/// THESEUS_TRACE_MEM=<file>:<hex addr>,... (native runs, debugging): after each frame presented,
+/// a line with the frame number and the u32s at those addresses, when they changed: e.g. a
+/// demo's remaining input count and the player's position, to compare runs. Returns the first
+/// value when the line is written.
+#[cfg(not(target_family = "wasm"))]
+fn trace_mem(memory: &Memory, frame: u64) -> Option<u32> {
+    use std::io::Write;
+    struct Trace {
+        file: std::fs::File,
+        addrs: Vec<u32>,
+        last: Vec<u32>,
+    }
+    static TRACE: std::sync::Mutex<Option<Option<Trace>>> = std::sync::Mutex::new(None);
+    let mut t = TRACE.lock().unwrap();
+    let t = t.get_or_insert_with(|| {
+        let spec = host::env_var("THESEUS_TRACE_MEM")?;
+        let (path, addrs) = spec.rsplit_once(':')?;
+        let addrs = addrs
+            .split(',')
+            .filter_map(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+            .collect();
+        Some(Trace {
+            file: std::fs::File::create(path).ok()?,
+            addrs,
+            last: Vec::new(),
+        })
+    });
+    let t = t.as_mut()?;
+    let vals: Vec<u32> = t.addrs.iter().map(|&a| memory.read::<u32>(a)).collect();
+    if vals == t.last {
+        return None;
+    }
+    let line: Vec<String> = vals.iter().map(|v| (*v as i32).to_string()).collect();
+    let _ = writeln!(t.file, "{frame} {}", line.join(" "));
+    t.last = vals;
+    t.last.first().copied()
+}
+
+/// THESEUS_TRACE_SHOT=<n>:<dir> (with THESEUS_TRACE_MEM): the frame, as
+/// <dir>/f<frame>-v<value>.ppm,
+/// whenever the first traced value changes to one in 1..=n (e.g. a demo's last inputs);
+/// `<n>/<step>:<dir>` only to multiples of step.
+#[cfg(not(target_family = "wasm"))]
+fn trace_shot(vga: &super::vga::Vga, memory: &Memory, first: u32, frame: u64) {
+    let Some(spec) = host::env_var("THESEUS_TRACE_SHOT") else {
+        return;
+    };
+    let Some((n, dir)) = spec.split_once(':') else {
+        return;
+    };
+    // <n>/<step>: only values that are multiples of step.
+    let (n, step) = n.split_once('/').unwrap_or((n, "1"));
+    let step = step.parse::<u32>().unwrap_or(1).max(1);
+    if (1..=n.parse::<u32>().unwrap_or(0)).contains(&first) && first % step == 0 {
+        let _ = std::fs::write(
+            format!("{dir}/f{frame:06}-v{first:05}.ppm"),
+            vga.ppm(memory),
+        );
+    }
 }

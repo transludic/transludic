@@ -8,6 +8,7 @@
 
 use runtime::Memory;
 
+use super::fm::Fm;
 use super::todo_once;
 
 /// IRQ and DMA channels, as in the BLASTER variable and the program's setup.
@@ -188,11 +189,18 @@ pub struct SoundBlaster {
     pub irq_status: u8,
     stream: Option<(host::AudioStream, u32)>,
     scratch: Vec<u8>,
+    frames: Vec<(i16, i16)>,
+    /// The FM chip (music), mixed into the output.
+    pub fm: Fm,
+    /// THESEUS_WAV=<path>: everything sent to the host, also to a WAV file (native only).
+    #[cfg(not(target_family = "wasm"))]
+    wav: Option<WavDump>,
 }
 
 impl SoundBlaster {
     pub fn new() -> Self {
         let mut mixer = [0u8; 256];
+        mixer_defaults(&mut mixer);
         mixer[0x80] = 0x02; // IRQ 5
         mixer[0x81] = 0x22; // DMA 1 and 5
         SoundBlaster {
@@ -210,6 +218,10 @@ impl SoundBlaster {
             irq_status: 0,
             stream: None,
             scratch: Vec::new(),
+            frames: Vec::new(),
+            fm: Fm::new(),
+            #[cfg(not(target_family = "wasm"))]
+            wav: None,
         }
     }
 
@@ -248,7 +260,7 @@ impl SoundBlaster {
             0x4 => self.mixer_index = v,
             0x5 => {
                 if self.mixer_index == 0x00 {
-                    // Mixer reset.
+                    mixer_defaults(&mut self.mixer);
                 } else if self.mixer_index != 0x82 {
                     self.mixer[self.mixer_index as usize] = v;
                 }
@@ -361,8 +373,61 @@ impl SoundBlaster {
 
     /// Feed the host stream from the DMA buffer: whole DSP blocks while the host has less than
     /// LEAD_MS queued and no block's interrupt is waiting to be acknowledged.
-    pub fn pump(&mut self, memory: &Memory) {
+    /// The host stream at `rate` (made, or remade for a new rate), and whether it wants more
+    /// (less than LEAD_MS queued).
+    fn stream_wants(&mut self, rate: u32) -> bool {
+        if self.stream.as_ref().is_none_or(|(_, r)| *r != rate) {
+            let s = host::host().create_audio_stream(host::AudioSpec {
+                sample_rate: rate,
+                channels: 2,
+            });
+            s.resume();
+            self.stream = Some((s, rate));
+        }
+        let lead = rate * 4 * LEAD_MS / 1000;
+        self.stream.as_ref().unwrap().0.queued_bytes() < lead
+    }
+
+    /// Send `self.frames` to the host, with the FM chip's music mixed in: each at its mixer
+    /// volume (voice 32h/33h, FM 34h/35h; the master volume is left to the host).
+    fn send(&mut self, rate: u32, ticks: u64) {
+        let voice = (gain(self.mixer[0x32]), gain(self.mixer[0x33]));
+        if voice != (1.0, 1.0) {
+            for f in &mut self.frames {
+                *f = ((f.0 as f32 * voice.0) as i16, (f.1 as f32 * voice.1) as i16);
+            }
+        }
+        let fm = (gain(self.mixer[0x34]), gain(self.mixer[0x35]));
+        self.fm.mix(&mut self.frames, rate, ticks, fm);
+        self.scratch.clear();
+        for &(l, r) in &self.frames {
+            self.scratch.extend_from_slice(&l.to_le_bytes());
+            self.scratch.extend_from_slice(&r.to_le_bytes());
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.wav.is_none() {
+                self.wav = host::env_var("THESEUS_WAV").map(|p| WavDump::create(&p, rate));
+            }
+            if let Some(w) = &mut self.wav {
+                w.put(&self.frames);
+            }
+        }
+        self.stream.as_ref().unwrap().0.put_data(&self.scratch);
+    }
+
+    /// Feed the host. `ticks`: the program's time (PIT ticks delivered), for the FM music.
+    pub fn pump(&mut self, memory: &Memory, ticks: u64) {
         let Some((fmt, block_len, auto)) = self.transfer else {
+            // No digital audio running: the music alone, in 10 ms blocks.
+            if self.fm.active {
+                let rate = self.stream.as_ref().map_or(22050, |s| s.1);
+                while self.stream_wants(rate) {
+                    self.frames.clear();
+                    self.frames.resize(rate as usize / 100, (0, 0));
+                    self.send(rate, ticks);
+                }
+            }
             return;
         };
         if self.paused || self.irq_pending() {
@@ -373,23 +438,14 @@ impl SoundBlaster {
             return;
         }
         let rate = self.rate.clamp(4000, 48000);
-        if self.stream.as_ref().is_none_or(|(_, r)| *r != rate) {
-            let s = host::host().create_audio_stream(host::AudioSpec {
-                sample_rate: rate,
-                channels: 2,
-            });
-            s.resume();
-            self.stream = Some((s, rate));
-        }
-        let lead = rate * 4 * LEAD_MS / 1000;
-        if self.stream.as_ref().unwrap().0.queued_bytes() >= lead {
+        if !self.stream_wants(rate) {
             return;
         }
         // One block: from the DMA channel's position, wrapping at its end.
         let (addr, len) = self.dma.buffer(c);
         let unit = if c >= 4 { 2 } else { 1 };
         let bytes = block_len * unit;
-        self.scratch.clear();
+        self.frames.clear();
         let frame = (if fmt.bits16 { 2 } else { 1 }) * (if fmt.stereo { 2 } else { 1 });
         let mut raw = Vec::with_capacity(bytes as usize);
         let ch = &mut self.dma.ch[c];
@@ -424,10 +480,9 @@ impl SoundBlaster {
             } else {
                 (sample(0), sample(0))
             };
-            self.scratch.extend_from_slice(&l.to_le_bytes());
-            self.scratch.extend_from_slice(&r.to_le_bytes());
+            self.frames.push((l, r));
         }
-        self.stream.as_ref().unwrap().0.put_data(&self.scratch);
+        self.send(rate, ticks);
         self.irq_status |= if fmt.bits16 { 2 } else { 1 };
         if !auto {
             self.transfer = None;
@@ -435,5 +490,83 @@ impl SoundBlaster {
         if end && !self.dma.ch[c].auto_init {
             self.dma.ch[c].masked = true;
         }
+    }
+}
+
+/// The SB16 mixer's volumes after a reset (master, voice, FM: level 24 of 31).
+fn mixer_defaults(mixer: &mut [u8; 256]) {
+    for r in 0x30..=0x35 {
+        mixer[r] = 0xc0;
+    }
+}
+
+/// An SB16 mixer volume register (level in bits 7-3, 2 dB steps down from 31) as a gain.
+fn gain(reg: u8) -> f32 {
+    let level = reg >> 3;
+    if level == 0 {
+        0.0
+    } else {
+        10f32.powf(-((31 - level) as f32) / 10.0)
+    }
+}
+
+/// A 16-bit stereo WAV file written as samples come (debugging and checks: THESEUS_WAV,
+/// THESEUS_OPL_WAV). The header's sizes are brought up to date every second of audio, since the
+/// program may end without unwinding.
+#[cfg(not(target_family = "wasm"))]
+pub struct WavDump {
+    file: std::fs::File,
+    rate: u32,
+    frames: u64,
+    buf: Vec<u8>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl WavDump {
+    pub fn create(path: &str, rate: u32) -> Self {
+        let file = std::fs::File::create(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        log::info!("audio: writing {rate} Hz to {path}");
+        let mut w = WavDump {
+            file,
+            rate,
+            frames: 0,
+            buf: Vec::new(),
+        };
+        w.flush();
+        w
+    }
+
+    pub fn put(&mut self, frames: &[(i16, i16)]) {
+        for &(l, r) in frames {
+            self.buf.extend_from_slice(&l.to_le_bytes());
+            self.buf.extend_from_slice(&r.to_le_bytes());
+        }
+        if self.buf.len() >= self.rate as usize * 4 {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        use std::io::{Seek, SeekFrom, Write};
+        self.frames += self.buf.len() as u64 / 4;
+        let data = (self.frames * 4) as u32;
+        let mut h = Vec::with_capacity(44);
+        h.extend_from_slice(b"RIFF");
+        h.extend_from_slice(&(36 + data).to_le_bytes());
+        h.extend_from_slice(b"WAVEfmt ");
+        h.extend_from_slice(&16u32.to_le_bytes());
+        h.extend_from_slice(&1u16.to_le_bytes());
+        h.extend_from_slice(&2u16.to_le_bytes());
+        h.extend_from_slice(&self.rate.to_le_bytes());
+        h.extend_from_slice(&(self.rate * 4).to_le_bytes());
+        h.extend_from_slice(&4u16.to_le_bytes());
+        h.extend_from_slice(&16u16.to_le_bytes());
+        h.extend_from_slice(b"data");
+        h.extend_from_slice(&data.to_le_bytes());
+        let _ = self.file.seek(SeekFrom::End(0));
+        let _ = self.file.write_all(&self.buf);
+        self.buf.clear();
+        let _ = self.file.seek(SeekFrom::Start(0));
+        let _ = self.file.write_all(&h);
     }
 }

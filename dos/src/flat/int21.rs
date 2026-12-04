@@ -188,6 +188,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
         // Create, open.
         0x3c | 0x3d | 0x5b => {
             let path = ctx.memory.read_str(ds.wrapping_add(edx));
+            dump_on_open(ctx, &path);
             let res = {
                 let mut st = state();
                 if ah == 0x5b && host::fs::exists(&st.files.host_path(&path)) {
@@ -496,4 +497,38 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
         }
     }
     let _ = PSP;
+}
+
+/// THESEUS_DUMP_ON_OPEN=<name>:<dir> (native runs, debugging): when the program opens a file
+/// whose name contains <name> (any case), write its first 16 MB of memory to
+/// <dir>/dump-<n>-<file>.bin, and the frame shown to .bin.ppm: the state just before, e.g. at the end of a demo when the game
+/// opens the next one.
+fn dump_on_open(ctx: &Context, path: &str) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let Some(spec) = host::env_var("THESEUS_DUMP_ON_OPEN") else {
+            return;
+        };
+        let Some((name, dir)) = spec.split_once(':') else {
+            return;
+        };
+        if !path
+            .to_ascii_lowercase()
+            .contains(&name.to_ascii_lowercase())
+        {
+            return;
+        }
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+        let out = format!("{dir}/dump-{n}-{file}.bin");
+        let len = ctx.memory.bytes.len().min(16 << 20);
+        let _ = std::fs::write(format!("{out}.ppm"), state().vga.ppm(&ctx.memory));
+        match std::fs::write(&out, &ctx.memory.bytes[..len]) {
+            Ok(()) => log::info!("dos: memory dumped to {out}"),
+            Err(e) => log::warn!("dos: {out}: {e}"),
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = (ctx, path);
 }

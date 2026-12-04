@@ -77,7 +77,13 @@ impl Context {
     /// page, and no overlap the loop would replicate: memmove semantics hold when the
     /// destination starts at or below the source). MSVC's memcpy/memmove are built on it.
     pub fn rep_movs32(&mut self, size: u32, segment: u16) {
-        let (s, d) = (self.cpu.regs.esi as usize, self.cpu.regs.edi as usize);
+        // Segment bases (nonzero only for a flat DOS program's selectors, see addr).
+        let (sb, db) = (
+            crate::dos::seg_base_of(segment),
+            crate::dos::seg_base_of(self.cpu.regs.es),
+        );
+        let s = self.cpu.regs.esi.wrapping_add(sb) as usize;
+        let d = self.cpu.regs.edi.wrapping_add(db) as usize;
         // In u64: on wasm32, usize can't hold ecx * size or an end past 4 GiB.
         let n = self.cpu.regs.ecx as u64 * size as u64;
         let len = self.memory.bytes.len() as u64;
@@ -92,8 +98,8 @@ impl Context {
             let n = n as usize;
             self.note_copy(d as u32, n as u32, s as u32);
             self.memory.bytes.copy_within(s..s + n, d);
-            self.cpu.regs.esi = (s + n) as u32;
-            self.cpu.regs.edi = (d + n) as u32;
+            self.cpu.regs.esi = ((s + n) as u32).wrapping_sub(sb);
+            self.cpu.regs.edi = ((d + n) as u32).wrapping_sub(db);
             self.cpu.regs.ecx = 0;
             return;
         }
@@ -106,7 +112,8 @@ impl Context {
 
     /// `rep stos` counterpart of `rep_movs32`.
     pub fn rep_stos32(&mut self, size: u32) {
-        let d = self.cpu.regs.edi as usize;
+        let db = crate::dos::seg_base_of(self.cpu.regs.es);
+        let d = self.cpu.regs.edi.wrapping_add(db) as usize;
         let n = self.cpu.regs.ecx as u64 * size as u64; // u64: see rep_movs32
         if !self.cpu.real_mode
             && !self.cpu.flags.contains(Flags::DF)
@@ -123,7 +130,7 @@ impl Context {
                     .for_each(|c| c.copy_from_slice(&v[..2])),
                 _ => dst.chunks_exact_mut(4).for_each(|c| c.copy_from_slice(&v)),
             }
-            self.cpu.regs.edi = (d + n) as u32;
+            self.cpu.regs.edi = ((d + n) as u32).wrapping_sub(db);
             self.cpu.regs.ecx = 0;
             return;
         }
@@ -134,11 +141,15 @@ impl Context {
         }
     }
 
+    /// A string instruction's address of `offset` in segment `seg`. In protected mode, the
+    /// selector's base: 0 except in a flat DOS program, whose extender hands out selectors for
+    /// other memory (e.g. DPMI 0100h's conventional memory, which Watcom's movedata copies to
+    /// with es and ds loaded).
     pub fn addr(&self, seg: u16, offset: u32) -> u32 {
         if self.cpu.real_mode {
             segofs(seg, offset as u16)
         } else {
-            offset
+            offset.wrapping_add(crate::dos::seg_base_of(seg))
         }
     }
 
