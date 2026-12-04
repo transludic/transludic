@@ -310,6 +310,97 @@ export class ProgramFiles {
     }
   }
 
+  /** What the program wrote (saves, settings), as [path, bytes] (saves.ts exports them). */
+  async readWritten(): Promise<[string, Uint8Array][]> {
+    const out: [string, Uint8Array][] = [];
+    for (const path of [...this.written.keys()].sort()) {
+      const [dir, name] = await parent(this.files, path, false);
+      out.push([path, new Uint8Array(await (await (await dir.getFileHandle(name)).getFile()).arrayBuffer())]);
+    }
+    return out;
+  }
+
+  /** Download every file of the index that isn't here yet (whole, or in its chunks), so the
+   * program runs with no network (offline.ts). `progress` gets the bytes there and in all, now and
+   * then. Returns them, and the files that failed. */
+  async downloadAll(progress: (have: number, total: number) => void): Promise<{ have: number; total: number; failed: string[] }> {
+    const proto = FileSystemFileHandle.prototype;
+    // (WebKitGTK: neither, so nothing downloaded could be kept.)
+    if (!("createWritable" in proto) && !("createSyncAccessHandle" in proto)) throw new Error("this browser can't store files (no createWritable or createSyncAccessHandle)");
+    // What's here, by name in cache/ with its size: a complete download has its whole size.
+    const here = new Map<string, number>();
+    for await (const [name, handle] of entries(this.cache)) {
+      if (handle.kind === "file") here.set(name, (await (handle as FileSystemFileHandle).getFile()).size);
+    }
+    // The pieces to get: [path, entry, name in cache/, offset, size] (no offset: the whole file).
+    type Piece = [string, { size: number; hash?: string }, string, number | undefined, number];
+    const todo: Piece[] = [];
+    let total = 0, have = 0;
+    const failed: string[] = [];
+    for (const [path, entry] of this.index) {
+      if (this.written.has(path)) continue; // the program's own copy is the one it reads
+      total += entry.size;
+      if (!entry.hash) {
+        // Read from the server every time: it can't be played offline.
+        failed.push(path);
+        continue;
+      }
+      if (entry.size < CHUNKED) {
+        if (here.get(entry.hash) === entry.size) have += entry.size;
+        else todo.push([path, entry, entry.hash, undefined, entry.size]);
+        continue;
+      }
+      for (let n = 0; n * CHUNK < entry.size; n++) {
+        const size = Math.min(CHUNK, entry.size - n * CHUNK);
+        const name = `${entry.hash}.${n}`;
+        if (here.get(name) === size) have += size;
+        else todo.push([path, entry, name, n * CHUNK, size]);
+      }
+    }
+    progress(have, total);
+    let last = 0;
+    const one = async ([path, entry, name, offset, size]: Piece) => {
+      // The program may have downloaded it meanwhile (its own reads go on during this).
+      if (this.open.has(name) || (await this.cachedSize(name)) === size) {
+        have += size;
+        return;
+      }
+      const data = offset === undefined ? await this.download(path, entry) : await this.download(path, entry, offset, size);
+      if (!data || data.length !== size || !(await this.store(this.cache, name, data))) {
+        if (!failed.includes(path)) failed.push(path);
+        return;
+      }
+      have += size;
+      if (performance.now() - last > 200) {
+        last = performance.now();
+        progress(have, total);
+      }
+    };
+    // A few at a time: many small files, and the big ones in 1 MB chunks.
+    let next = 0;
+    const lanes = Array.from({ length: 6 }, async () => {
+      while (next < todo.length) {
+        const piece = todo[next++]!;
+        await one(piece).catch((e) => {
+          console.error(`download ${piece[0]}: ${e}`);
+          if (!failed.includes(piece[0])) failed.push(piece[0]);
+        });
+      }
+    });
+    await Promise.all(lanes);
+    progress(have, total);
+    return { have, total, failed };
+  }
+
+  /** The size of download `name` in cache/, or undefined if there's none. */
+  private async cachedSize(name: string): Promise<number | undefined> {
+    try {
+      return (await (await this.cache.getFileHandle(name)).getFile()).size;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Delete downloads the index no longer lists: old versions of files. */
   private async prune() {
     const current = new Set([...this.index.values()].map((e) => e.hash));

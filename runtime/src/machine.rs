@@ -2,6 +2,8 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "x64")]
+use crate::Regs64;
 use crate::codemap::{self, Index};
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
@@ -12,6 +14,41 @@ pub struct CPU {
     pub fpu: FPU,
     pub mmx: MMX,
     pub real_mode: bool,
+    /// Running 64-bit (x86-64) code (its registers are in `Context::cpu64`): stack slots 8
+    /// bytes, builtins take the Win64 convention.
+    #[cfg(feature = "x64")]
+    pub long_mode: bool,
+}
+
+impl CPU {
+    /// Running 64-bit code: `long_mode`, or false in a build without the x64 feature, so that
+    /// 32-bit-only builds compile the 64-bit paths out.
+    #[inline(always)]
+    pub fn long_mode(&self) -> bool {
+        #[cfg(feature = "x64")]
+        return self.long_mode;
+        #[cfg(not(feature = "x64"))]
+        false
+    }
+}
+
+/// 64-bit (x86-64) code's own state: rax..r15 and gs_base, and xmm0-15 (see sse.rs). Kept out
+/// of `CPU`, at the end of `Context`, so that 32-bit code's state keeps main's layout.
+#[cfg(feature = "x64")]
+#[derive(Clone)]
+pub struct Cpu64 {
+    pub regs: Regs64,
+    pub xmm: [u128; 16],
+}
+
+#[cfg(feature = "x64")]
+impl Default for Cpu64 {
+    fn default() -> Self {
+        Cpu64 {
+            regs: Regs64::default(),
+            xmm: [0; 16],
+        }
+    }
 }
 
 impl CPU {
@@ -62,6 +99,46 @@ impl Default for BlockCache {
     }
 }
 
+/// With the x64 feature: `repr(C)`, in the order rustc chose for main's (32-bit only) Context
+/// in wasm, with the 64-bit state last: what 32-bit code touches on every call (`cpu`,
+/// `depth`, the dispatch cache) stays at main's offsets. Rustc's own order put `cpu64` among
+/// the 16-byte-aligned fields and moved everything after it.
+#[cfg(feature = "x64")]
+#[repr(C)]
+pub struct Context {
+    /// Small direct-mapped cache for `dispatch`.
+    pub func_cache: [(u32, Option<Target>); FUNC_CACHE],
+    // TODO: we currently use a single leaked static memory to allow it to be shared between threads.
+    pub memory: Memory<'static>,
+    pub cpu: CPU,
+    pub recent: [ContFn; 4],
+    pub blocks: &'static [(u32, ContFn)],
+    /// Function mode: block address -> containing translated function (see EXEData::funcs).
+    pub funcs: &'static [(u32, FuncFn)],
+    pub thread_handle: u32,
+    pub thread_id: u32,
+    pub cache: RefCell<BlockCache>,
+    /// The pc of the Cont the trampoline is about to run (see `Cont`).
+    pub cont_pc: u32,
+    /// Set by a builtin that transfers control somewhere other than its return address
+    /// (exception dispatch, longjmp); translated code checks it after every builtin call.
+    pub redirect: u32,
+    /// Translated calls currently nested as host calls. A call made at `interrupt::max_depth()`
+    /// returns its target to the trampoline instead (see tc's call codegen), unwinding the host
+    /// stack: every frame's state is in ctx and guest memory, and the trampoline resumes callers
+    /// at their return addresses. This bounds host stack use in deep guest recursion (a browser
+    /// worker has about half a megabyte of stack), and serves interrupts (see interrupt.rs).
+    pub depth: u32,
+    /// Set while a non-local transfer (a return to an unexpected address, or a builtin
+    /// redirect) propagates up through translated frames, so that only the innermost frame
+    /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
+    pub unwinding: bool,
+    /// 64-bit code's registers (unused by 32-bit code).
+    pub cpu64: Cpu64,
+}
+
+/// Without the x64 feature: no 64-bit state, and rustc's own layout, as in a 32-bit-only build.
+#[cfg(not(feature = "x64"))]
 pub struct Context {
     pub cpu: CPU,
     pub thread_handle: u32,
@@ -281,6 +358,16 @@ impl Context {
         if self.depth >= crate::interrupt::max_depth() {
             return pc;
         }
+        #[cfg(feature = "x64")]
+        if self.cpu.long_mode {
+            let ret = self.pop64() as u32;
+            self.call_builtin64(ret, b);
+            if self.redirect != 0 {
+                self.unwinding = true;
+                return std::mem::take(&mut self.redirect);
+            }
+            return ret;
+        }
         let ret = self.pop32();
         self.call_builtin(ret, b);
         if self.redirect != 0 {
@@ -293,6 +380,35 @@ impl Context {
     /// Fresh per-thread state for the function-mode fields.
     pub fn new_func_cache() -> [(u32, Option<Target>); FUNC_CACHE] {
         [(0, None); FUNC_CACHE]
+    }
+
+    /// A thread's context: its CPU state and the program's code tables, the rest as at the
+    /// thread's start.
+    pub fn new(
+        cpu: CPU,
+        thread_handle: u32,
+        thread_id: u32,
+        memory: Memory<'static>,
+        blocks: &'static [(u32, ContFn)],
+        funcs: &'static [(u32, FuncFn)],
+    ) -> Context {
+        Context {
+            cpu,
+            thread_handle,
+            thread_id,
+            memory,
+            blocks,
+            funcs,
+            cache: Default::default(),
+            func_cache: Context::new_func_cache(),
+            recent: [Context::return_from_x86; 4],
+            cont_pc: 0,
+            redirect: 0,
+            unwinding: false,
+            depth: 0,
+            #[cfg(feature = "x64")]
+            cpu64: Default::default(),
+        }
     }
 
     pub fn proc_addr(&mut self, func: ContFn) -> u32 {
@@ -338,6 +454,13 @@ impl Context {
     }
 
     pub fn dump(&self) {
+        #[cfg(feature = "x64")]
+        if self.cpu.long_mode {
+            self.cpu64.regs.dump64();
+        } else {
+            self.cpu.dump();
+        }
+        #[cfg(not(feature = "x64"))]
         self.cpu.dump();
         if self.cpu.real_mode {
             self.dump_stack16();

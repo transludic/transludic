@@ -24,6 +24,11 @@ pub(crate) fn c_str(buf: &[u8]) -> &[u8] {
     &buf[..len]
 }
 
+/// The entries of an x64 exception directory (.pdata): one per non-leaf function.
+pub fn runtime_functions(dir: &[u8]) -> Vec<file::RUNTIME_FUNCTION> {
+    iter::iter_pod::<file::RUNTIME_FUNCTION>(dir).collect()
+}
+
 pub enum Parse {
     PE(PE),
     /// A 32-bit LE image behind an MZ stub (DOS/4GW and other DOS extenders).

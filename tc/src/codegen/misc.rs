@@ -1,4 +1,29 @@
-use crate::codegen::{CodeGen, get_mem, get_reg, instr_name, op_size};
+use crate::codegen::{CodeGen, get_mem, get_reg, instr_name, long_mode, op_size, set_reg};
+
+/// The condition a cmovcc tests, on ctx.cpu.flags.
+fn cmov_cond(m: iced_x86::Mnemonic) -> Option<String> {
+    use iced_x86::Mnemonic::*;
+    let f = |n: &str| format!("ctx.cpu.flags.contains(Flags::{n})");
+    Some(match m {
+        Cmove => f("ZF"),
+        Cmovne => format!("!{}", f("ZF")),
+        Cmovb => f("CF"),
+        Cmovae => format!("!{}", f("CF")),
+        Cmova => format!("(!{} && !{})", f("CF"), f("ZF")),
+        Cmovbe => format!("({} || {})", f("CF"), f("ZF")),
+        Cmovs => f("SF"),
+        Cmovns => format!("!{}", f("SF")),
+        Cmovl => format!("({} != {})", f("SF"), f("OF")),
+        Cmovge => format!("({} == {})", f("SF"), f("OF")),
+        Cmovg => format!("(!{} && {} == {})", f("ZF"), f("SF"), f("OF")),
+        Cmovle => format!("({} || {} != {})", f("ZF"), f("SF"), f("OF")),
+        Cmovo => f("OF"),
+        Cmovno => format!("!{}", f("OF")),
+        Cmovp => f("PF"),
+        Cmovnp => format!("!{}", f("PF")),
+        _ => return None,
+    })
+}
 
 impl<'a> CodeGen<'a> {
     pub fn codegen_misc(&mut self, instr: &iced_x86::Instruction) -> bool {
@@ -22,6 +47,7 @@ impl<'a> CodeGen<'a> {
                 let func = match op_size(instr, 0) {
                     16 => "push16",
                     32 => "push32",
+                    64 => "push64",
                     _ => return false,
                 };
                 self.line(format!("ctx.{func}({});", self.get_op(instr, 0)));
@@ -30,6 +56,7 @@ impl<'a> CodeGen<'a> {
                 let func = match op_size(instr, 0) {
                     16 => "pop16",
                     32 => "pop32",
+                    64 => "pop64",
                     _ => return false,
                 };
                 self.line(format!("let x = ctx.{func}();"));
@@ -79,10 +106,53 @@ impl<'a> CodeGen<'a> {
             }
 
             Rdtsc => {
+                use iced_x86::Register::{EAX, EDX};
                 self.line("let tsc = rdtsc();");
-                self.line("ctx.cpu.regs.eax = tsc as u32;");
-                self.line("ctx.cpu.regs.edx = (tsc >> 32) as u32;");
+                self.line(set_reg(EAX, "tsc as u32".into()));
+                self.line(set_reg(EDX, "(tsc >> 32) as u32".into()));
             }
+
+            // cmovcc: a 32-bit destination is written (zero-extended in 64-bit code) whether
+            // or not the condition holds.
+            m if cmov_cond(m).is_some() => {
+                let cond = cmov_cond(m).unwrap();
+                let (op0, op1) = (self.get_op(instr, 0), self.get_op(instr, 1));
+                self.line(format!("let v = if {cond} {{ {op1} }} else {{ {op0} }};"));
+                self.line(self.set_op(instr, 0, "v".into()));
+            }
+
+            // xadd: dest gets the sum, src the old dest.
+            Xadd => {
+                let (op0, op1) = (self.get_op(instr, 0), self.get_op(instr, 1));
+                self.line(format!("let (old, other) = ({op0}, {op1});"));
+                self.line(format!("let sum = add(old, other, &mut ctx.cpu.flags);"));
+                self.line(self.set_op(instr, 1, "old".into()));
+                self.line(self.set_op(instr, 0, "sum".into()));
+            }
+
+            // cmpxchg: compare the accumulator with dest; equal: dest = src, else acc = dest.
+            // (Not atomic: guest threads share memory without it; see x64/PLAN.md.)
+            Cmpxchg => {
+                use iced_x86::Register::*;
+                let acc = match op_size(instr, 0) {
+                    8 => AL,
+                    16 => AX,
+                    32 => EAX,
+                    _ => RAX,
+                };
+                let (op0, op1) = (self.get_op(instr, 0), self.get_op(instr, 1));
+                self.line(format!("let (d, s) = ({op0}, {op1});"));
+                self.line(format!("sub({}, d, &mut ctx.cpu.flags);", get_reg(acc)));
+                self.line(format!(
+                    "if ctx.cpu.flags.contains(Flags::ZF) {{ {} }} else {{ {} }}",
+                    self.set_op(instr, 0, "s".into()),
+                    set_reg(acc, "d".into())
+                ));
+            }
+
+            // Hints and fences: nothing to do for one thread.
+            Pause | Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1
+            | Prefetcht2 | Prefetchw | Endbr64 => {}
 
             Cmp => {
                 let op0 = self.get_op(instr, 0);
@@ -100,13 +170,20 @@ impl<'a> CodeGen<'a> {
             Lea => {
                 // Note: in 16-bit mode lea ignores segment registers.
                 let addr = self.gen_addr_offset(instr);
+                // 64-bit code computes the address in u64; a smaller destination takes its
+                // low bits.
+                let addr = if long_mode() {
+                    format!("(({addr}) as u{})", op_size(instr, 0))
+                } else {
+                    addr
+                };
                 self.line(self.set_op(instr, 0, addr));
             }
 
             Movzx => {
                 self.line(self.set_op(instr, 0, format!("{} as _", self.get_op(instr, 1))));
             }
-            Movsx => {
+            Movsx | Movsxd => {
                 let read = format!(
                     "{read} as i{src} as i{dst} as u{dst}",
                     read = self.get_op(instr, 1),
@@ -116,6 +193,11 @@ impl<'a> CodeGen<'a> {
                 self.line(self.set_op(instr, 0, read));
             }
 
+            Leave if long_mode() => {
+                self.line("ctx.cpu64.regs.rsp = ctx.cpu64.regs.rbp;");
+                self.line("let x = ctx.pop64();");
+                self.line("ctx.cpu64.regs.rbp = x;");
+            }
             Leave => self.line("ctx.leave();"),
             Enter => {
                 assert!(instr.op1_kind() == iced_x86::OpKind::Immediate8_2nd);
@@ -160,8 +242,10 @@ impl<'a> CodeGen<'a> {
                     self.todo(format!("int {:#x}", instr.immediate8()));
                 }
             }
-            Int3 | Cmpxchg | Xgetbv | Div => self.todo(instr_name(instr)),
+            Int3 | Xgetbv | Div => self.todo(instr_name(instr)),
 
+            Cpuid if long_mode() => self.line("ctx.cpuid64();"),
+            Cpuid if super::sse() => self.line("ctx.cpuid_sse2();"),
             Cpuid => self.line("ctx.cpuid();"),
 
             // Test a bit (CF) and set, clear or flip it.
@@ -191,11 +275,12 @@ impl<'a> CodeGen<'a> {
                     return true;
                 }
                 let size = op_size(instr, 0);
+                let w = size.max(32);
                 self.line(format!(
                     "let bit = ({} as u32) % {size};",
                     self.get_op(instr, 1)
                 ));
-                self.line(format!("let v = {} as u32;", self.get_op(instr, 0)));
+                self.line(format!("let v = {} as u{w};", self.get_op(instr, 0)));
                 self.line("ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);");
                 self.line(self.set_op(instr, 0, format!("(({new}) as u{size})")));
             }
@@ -203,12 +288,13 @@ impl<'a> CodeGen<'a> {
             // Bit scans: ZF set and the destination unchanged when the source is 0.
             Bsf | Bsr => {
                 let size = op_size(instr, 0);
-                self.line(format!("let v = {} as u32;", self.get_op(instr, 1)));
+                let w = size.max(32);
+                self.line(format!("let v = {} as u{w};", self.get_op(instr, 1)));
                 self.line("ctx.cpu.flags.set(Flags::ZF, v == 0);");
                 let index = if instr.mnemonic() == Bsf {
-                    "v.trailing_zeros()"
+                    "v.trailing_zeros()".to_string()
                 } else {
-                    "31 - v.leading_zeros()"
+                    format!("{} - v.leading_zeros()", w - 1)
                 };
                 self.line(format!(
                     "if v != 0 {{ {} }}",
@@ -254,12 +340,15 @@ impl<'a> CodeGen<'a> {
             Lahf => {
                 // AH = SF ZF 0 AF 0 PF 1 CF (AF isn't modelled).
                 let f = |n: &str| format!("ctx.cpu.flags.contains(Flags::{n})");
-                self.line(format!(
-                    "ctx.cpu.regs.set_ah((({} as u8) << 7) | (({} as u8) << 6) | (({} as u8) << 2) | 2 | ({} as u8));",
-                    f("SF"),
-                    f("ZF"),
-                    f("PF"),
-                    f("CF")
+                self.line(set_reg(
+                    iced_x86::Register::AH,
+                    format!(
+                        "(({} as u8) << 7) | (({} as u8) << 6) | (({} as u8) << 2) | 2 | ({} as u8)",
+                        f("SF"),
+                        f("ZF"),
+                        f("PF"),
+                        f("CF")
+                    ),
                 ));
             }
 
@@ -278,6 +367,11 @@ impl<'a> CodeGen<'a> {
             }
             Pushf => self.line("ctx.push16(ctx.cpu.flags.bits() as u16);"),
             Pushfd => self.line("ctx.push32(ctx.cpu.flags.bits());"),
+            Pushfq => self.line("ctx.push64(ctx.cpu.flags.bits() as u64);"),
+            Popfq => {
+                self.line("let popped_flags = ctx.pop64() as u32;");
+                self.line("ctx.cpu.flags = Flags::from_bits_retain(popped_flags);");
+            }
             Popf => {
                 self.line("let popped_flags = ctx.pop16();");
                 self.line("ctx.cpu.flags = Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xFFFF_0000) | popped_flags as u32);");
@@ -289,11 +383,39 @@ impl<'a> CodeGen<'a> {
                 self.line("ctx.cpu.flags = Flags::from_bits_retain(popped_flags);");
             }
 
-            // CBW/CWDE: sign extend to next larger ax
-            Cbw => self.line("ctx.cpu.regs.set_ax(ctx.cpu.regs.get_al() as i8 as i16 as u16);"),
-            Cwde => self.line("ctx.cpu.regs.eax = ctx.cpu.regs.get_ax() as i16 as i32 as u32;"),
+            // CBW/CWDE/CDQE: sign extend to next larger ax
+            Cbw => self.line(set_reg(
+                iced_x86::Register::AX,
+                format!("{} as i8 as i16 as u16", get_reg(iced_x86::Register::AL)),
+            )),
+            Cwde => self.line(set_reg(
+                iced_x86::Register::EAX,
+                format!("{} as i16 as i32 as u32", get_reg(iced_x86::Register::AX)),
+            )),
+            Bswap => {
+                let size = op_size(instr, 0);
+                let v = format!("({} as u{size}).swap_bytes()", self.get_op(instr, 0));
+                self.line(self.set_op(instr, 0, v));
+            }
+            Cdqe => self.line(set_reg(
+                iced_x86::Register::RAX,
+                format!("{} as i32 as i64 as u64", get_reg(iced_x86::Register::EAX)),
+            )),
 
-            // CWD/CDQ: sign extend to dx:ax
+            // CWD/CDQ/CQO: sign extend to dx:ax (64-bit code: through the register helpers,
+            // so edx zero-extends).
+            Cwd | Cdq | Cqo if long_mode() => {
+                use iced_x86::Register::*;
+                let (lo, hi, bits) = match instr.mnemonic() {
+                    Cwd => (AX, DX, 16),
+                    Cdq => (EAX, EDX, 32),
+                    _ => (RAX, RDX, 64),
+                };
+                self.line(set_reg(
+                    hi,
+                    format!("(({} as i{bits}) >> {}) as u{bits}", get_reg(lo), bits - 1),
+                ));
+            }
             Cwd => self.line("ctx.cpu.regs.set_dx_ax(ctx.cpu.regs.get_ax() as i16 as i32 as u32);"),
             Cdq => self.line("ctx.cpu.regs.set_edx_eax(ctx.cpu.regs.eax as i32 as i64 as u64);"),
 
@@ -308,7 +430,10 @@ impl<'a> CodeGen<'a> {
             Cld => self.line("ctx.cpu.flags.set(Flags::DF, false);"),
             Sahf => {
                 // Only SF ZF (AF) PF CF come from AH.
-                self.line("let ah = ctx.cpu.regs.get_ah() as u32;");
+                self.line(format!(
+                    "let ah = {} as u32;",
+                    get_reg(iced_x86::Register::AH)
+                ));
                 self.line("ctx.cpu.flags.set(Flags::SF, ah & 0x80 != 0);");
                 self.line("ctx.cpu.flags.set(Flags::ZF, ah & 0x40 != 0);");
                 self.line("ctx.cpu.flags.set(Flags::PF, ah & 0x04 != 0);");

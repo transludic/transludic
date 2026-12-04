@@ -89,8 +89,20 @@ function context(): AudioContext {
 }
 
 function resume() {
+  // Not while the page is paused (lifecycle.ts): it resumes the audio itself.
+  if (paused) return;
   const c = context();
   if (c.state !== "running") c.resume().catch(() => {});
+}
+
+/** The page is hidden (lifecycle.ts): silence (suspend the context, which also tells the program
+ * the ring isn't playing, see onstatechange), or play again. */
+let paused = false;
+export function setAudioPaused(on: boolean) {
+  paused = on;
+  if (!ctx) return;
+  if (on) ctx.suspend().catch(() => {});
+  else ctx.resume().catch(() => {});
 }
 
 // Every gesture, not just the first: iOS also suspends audio ("interrupted") for calls and
@@ -125,6 +137,7 @@ export async function openAudio(
   node.port.onmessage = (e) => Object.assign(audioStats, e.data);
   node.onprocessorerror = () => report("audio: the player stopped with an error");
   node.connect(c.destination);
+  if (paused) await c.suspend();
   counters = new Int32Array(buffer, countersAddr, 3);
   Atomics.store(counters, RUNNING, c.state === "running" ? 1 : 0);
   report(`audio: ${rate} Hz, ${channels} ch, context ${c.sampleRate} Hz, ${c.state}` +

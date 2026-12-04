@@ -9,7 +9,7 @@ mod string;
 
 pub use flags::*;
 pub use math::*;
-pub use misc::{pop32, push32};
+pub use misc::{pop32, pop64, push32, push64};
 pub use mmx::*;
 pub use shift::*;
 pub use string::*;

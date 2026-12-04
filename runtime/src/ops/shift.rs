@@ -1,11 +1,16 @@
 use super::int::Int;
 use crate::{FlagSet, Flags};
 
+/// The bits of a shift or rotate count the hardware uses: 5, or 6 for 64-bit operands.
+#[inline(always)]
+fn count_mask<I: Int>() -> u8 {
+    if I::bits() == 64 { 63 } else { 31 }
+}
+
 #[inline]
 pub fn shl<I: Int + num_traits::WrappingShl>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     let bits = I::bits() as u8;
-    assert!(I::bits() < 64);
-    let y = y % 32;
+    let y = y & count_mask::<I>();
     if y == 0 {
         return x;
     }
@@ -73,8 +78,7 @@ pub fn shrd(x: u32, y: u32, count: u8, flags: &mut impl FlagSet) -> u32 {
 
 #[inline]
 pub fn shr<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
-    assert!(I::bits() < 64);
-    let y = y % 32;
+    let y = y & count_mask::<I>();
     if y == 0 {
         return x; // Don't affect flags.
     }
@@ -92,8 +96,7 @@ pub fn shr<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
 
 #[inline]
 pub fn sar<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
-    assert!(I::bits() < 64);
-    let y = y % 32;
+    let y = y & count_mask::<I>();
     if y == 0 {
         return x;
     }
@@ -112,7 +115,7 @@ pub fn sar<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
 
 #[inline]
 pub fn rol<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
-    let y = y % 32;
+    let y = y & count_mask::<I>();
     if y == 0 {
         return x;
     }
@@ -126,7 +129,7 @@ pub fn rol<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
 
 #[inline]
 pub fn ror<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
-    let y = y % 32;
+    let y = y & count_mask::<I>();
     if y == 0 {
         return x;
     }

@@ -13,6 +13,7 @@ mod mmx;
 mod ops;
 mod registers;
 mod segofs;
+mod sse;
 pub use callprof::{CallKind, call_profile};
 pub use coverage::{
     CoverageModule, coverage_modules, coverage_register, note_failure, take_failure,
@@ -23,6 +24,8 @@ pub mod interrupt;
 pub use interrupt::max_depth;
 
 pub use exe::{EXEData, ModuleData};
+#[cfg(feature = "x64")]
+pub use exe::{register_data_import, take_data_imports};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{FPU, f64_to_f80, f80_to_f64, fpu_stack_overflow, fpu_stack_underflow};
 pub use machine::{BlockCache, CPU, Context, set_follow_thunks};
@@ -30,8 +33,9 @@ pub use mapping::{Mapping, Mappings, round_to_page};
 pub use memory::{GUEST_SIZE, GUEST_TOP, Memory, note_guest_top};
 pub use mmx::MMX;
 pub use ops::*;
-pub use registers::Regs;
+pub use registers::{Regs, Regs64};
 pub use segofs::{SegOfs, segofs};
+pub use sse::*;
 
 pub type ContFn = fn(&mut Context) -> Cont;
 
@@ -92,6 +96,58 @@ impl Context {
         self.push32(RETURN_FROM_X86_ADDR32);
 
         self.cpu_loop(f, esp);
+    }
+
+    /// Call guest code from the host (entry points, DllMain, window procedures, callbacks) in
+    /// the convention of the running code: stdcall for 32-bit code, Win64 for 64-bit code.
+    /// Returns the result (eax, or rax's low half).
+    pub fn call_guest(&mut self, f: Cont, args: &[u32]) -> u32 {
+        #[cfg(not(feature = "x64"))]
+        {
+            self.call32_x86(f, args.to_vec());
+            self.cpu.regs.eax
+        }
+        #[cfg(feature = "x64")]
+        if self.cpu.long_mode {
+            let args: Vec<u64> = args.iter().map(|&a| a as u64).collect();
+            self.call_x64(f, &args);
+            self.cpu64.regs.rax as u32
+        } else {
+            self.call32_x86(f, args.to_vec());
+            self.cpu.regs.eax
+        }
+    }
+
+    /// Call a function of 64-bit code with the Win64 convention (first four arguments in
+    /// rcx, rdx, r8, r9, the rest on the stack above 32 bytes of shadow space), only
+    /// returning once the function returns.
+    #[cfg(feature = "x64")]
+    pub fn call_x64(&mut self, f: Cont, args: &[u64]) {
+        let rsp = self.cpu64.regs.rsp;
+        let slots = args.len().max(4) as u64;
+        // At the call, rsp is 16-byte aligned with the arguments' slots at [rsp].
+        let mut sp = (rsp - 8 * slots) & !15;
+        for (i, &a) in args.iter().enumerate() {
+            match i {
+                0 => self.cpu64.regs.rcx = a,
+                1 => self.cpu64.regs.rdx = a,
+                2 => self.cpu64.regs.r8 = a,
+                3 => self.cpu64.regs.r9 = a,
+                _ => self.memory.write::<u64>((sp + 8 * i as u64) as u32, a),
+            }
+        }
+        sp -= 8;
+        self.memory
+            .write::<u64>(sp as u32, RETURN_FROM_X86_ADDR32 as u64);
+        self.cpu64.regs.rsp = sp;
+        // The callee's `ret` pops the marker: rsp is then sp + 8.
+        let target = sp + 8;
+        let mut f = f;
+        while self.cpu64.regs.rsp != target {
+            self.cont_pc = f.1;
+            f = f.0(self);
+        }
+        self.cpu64.regs.rsp = rsp;
     }
 
     pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {

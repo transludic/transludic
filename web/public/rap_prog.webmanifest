@@ -1,0 +1,24 @@
+{
+  "name": "Red Alert",
+  "short_name": "Red Alert",
+  "id": "./?exe=rap_prog",
+  "start_url": "./?exe=rap_prog",
+  "scope": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [
+    {
+      "src": "icons/rap_prog-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/rap_prog-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

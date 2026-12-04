@@ -224,8 +224,19 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
         CURRENT.set(Some(id));
         let f = ctx.indirect32(callback);
         // LPTIMECALLBACK(uTimerID, uMsg, dwUser, dw1, dw2)
-        ctx.call32_x86(f, vec![id, 0, user_data, 0, 0]);
+        ctx.call_guest(f, &[id, 0, user_data, 0, 0]);
         CURRENT.set(None);
         (ctx.cpu.regs, ctx.cpu.flags) = (regs, flags);
     }
+}
+
+/// timeGetDevCaps: TIMECAPS {wPeriodMin, wPeriodMax} in ms.
+#[win32_derive::dllexport]
+pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
+    if cbtc < 8 {
+        return 97; // TIMERR_STRUCT
+    }
+    ctx.memory.write::<u32>(ptc, 1);
+    ctx.memory.write::<u32>(ptc + 4, 1_000_000);
+    TIMERR_NOERROR
 }

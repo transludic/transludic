@@ -40,8 +40,8 @@ pub struct LayoutModule {
 }
 
 impl LayoutModule {
-    /// The page after the image, for the module's import-related data (data imports, COM
-    /// vtables, dynamic exports).
+    /// The page after the image, for the module's import-related data (COM vtables, dynamic
+    /// exports).
     pub fn extra_page(&self) -> u32 {
         self.base + runtime::round_to_page(self.size)
     }
@@ -49,8 +49,21 @@ impl LayoutModule {
 
 pub struct Layout {
     pub modules: Vec<LayoutModule>,
+    /// 32, or 64 for a program of x86-64 modules: builtins are their `_win64` wrappers.
+    pub bits: u32,
     /// Program-wide builtin addresses, by (dll stem, function).
     pub builtins: HashMap<(String, String), u32>,
+}
+
+/// The winapi module that provides an import-table DLL name (a stem, e.g. "kernel32"): its
+/// own, except for DLLs that are another build of a winapi module (SDL2's 64-bit Windows
+/// build is SDL264.dll).
+pub fn winapi_dll(stem: &str) -> String {
+    match stem {
+        "sdl264" => "sdl2",
+        s => s,
+    }
+    .to_string()
 }
 
 pub fn stem(name: &str) -> String {
@@ -88,6 +101,7 @@ impl Layout {
         let mut modules = Vec::new();
         let mut dynamic = Vec::new();
         let mut next_dll = DLL_BASE;
+        let mut bits = 32;
         for line in text.lines() {
             let line = line.split('#').next().unwrap().trim();
             if line.is_empty() {
@@ -109,8 +123,22 @@ impl Layout {
             };
             let img = map_image(&buf, &pe);
             let size = pe.opt_header.SizeOfImage;
+            if modules.is_empty() {
+                bits = pe.bits;
+            } else if pe.bits != bits {
+                anyhow::bail!("{file}: a {}-bit module in a {bits}-bit program", pe.bits);
+            }
             let base = if modules.is_empty() {
-                pe.opt_header.ImageBase // the exe stays put (usually it has no relocations)
+                // The exe stays put (usually it has no relocations), unless it is a 64-bit
+                // image above 4 GB, which is rebased like the DLLs (see x64/PLAN.md).
+                let b = u32::try_from(pe.image_base).unwrap_or(crate::exe::X64_EXE_BASE);
+                // DLLs go after it if it starts below DLL_BASE and reaches it (ioquake3's 29 MB
+                // of bss does). An exe based above DLL_BASE (UnrealTournament.exe) leaves them.
+                let end = (b + runtime::round_to_page(size) + 0x1000 + 0xffff) & !0xffff;
+                if b < next_dll {
+                    next_dll = next_dll.max(end);
+                }
+                b
             } else {
                 let b = next_dll;
                 // The image, its extra page, then 64K alignment like Windows.
@@ -142,8 +170,8 @@ impl Layout {
             let mut imports = Vec::new();
             if let Some(d) = pe.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::IMPORT) {
                 for imp in exe::read_imports(d.as_slice(&img).unwrap()) {
-                    let dll = stem(std::str::from_utf8(imp.image_name(&img))?);
-                    for (_, entry) in imp.iat_iter(&img) {
+                    let dll = winapi_dll(&stem(std::str::from_utf8(imp.image_name(&img))?));
+                    for (_, entry) in imp.iat_iter(&img, pe.bits) {
                         let func = match entry.as_import_symbol(&img) {
                             exe::ImportSymbol::Name(n) => String::from_utf8_lossy(n).to_string(),
                             exe::ImportSymbol::Ordinal(n) => format!("ordinal{n}"),
@@ -169,12 +197,15 @@ impl Layout {
 
         let mut layout = Layout {
             modules,
+            bits,
             builtins: HashMap::new(),
         };
         let mut names = BTreeSet::new();
         for m in &layout.modules {
             for (dll, func) in &m.imports {
-                if layout.module(dll).is_none() || is_intrinsic(dll, func) {
+                if (layout.module(dll).is_none() || is_intrinsic(dll, func))
+                    && !crate::exe::is_data(dll, func)
+                {
                     names.insert((dll.clone(), func.clone()));
                 }
             }
@@ -231,8 +262,13 @@ impl Layout {
         for ((dll, func), addr) in &v {
             let key = format!("{dll}::{func}");
             if available.contains(&key) {
+                let suffix = if self.bits == 64 {
+                    "_win64"
+                } else {
+                    "_stdcall"
+                };
                 table.push_str(&format!(
-                    "({addr:#x}, winapi::{dll}::{func}_stdcall as ContFn),\n"
+                    "({addr:#x}, winapi::{dll}::{func}{suffix} as ContFn),\n"
                 ));
             } else {
                 missing += 1;
@@ -244,6 +280,9 @@ impl Layout {
             }
         }
         let mut register = String::new();
+        if self.bits == 64 {
+            register.push_str("winapi::program::set_x64();\n");
+        }
         for (dll, funcs) in winapi::DYNAMIC_EXPORTS {
             for f in funcs.iter() {
                 if let Some(addr) = self.builtins.get(&(dll.to_string(), f.to_string())) {
