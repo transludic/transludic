@@ -7,7 +7,8 @@
 //! - the BIOS (int 10h video including the VGA DAC, int 16h keyboard, int 1Ah clock, int 33h
 //!   mouse driver);
 //! - hardware: the 8259 PIC, the 8253 PIT, the keyboard controller, VGA registers, CMOS, and a
-//!   Sound Blaster 16 with its 8237 DMA.
+//!   Sound Blaster 16 with its 8237 DMA and its OPL3 FM chip (fm.rs; the synthesizer, opl3.rs, is
+//!   a port of ymfm's YMF262).
 //!
 //! Hardware interrupts (the PIT's IRQ0, the keyboard's IRQ1, the Sound Blaster's) call the
 //! handlers the program installed, with an iretd frame, at points where the guest's state is
@@ -21,8 +22,10 @@
 mod bios;
 mod dpmi;
 mod files;
+mod fm;
 mod hw;
 mod int21;
+mod opl3;
 mod sb;
 mod script;
 mod vga;
@@ -436,13 +439,14 @@ fn status_log(ctx: &Context) {
     drop(st);
     let st = state();
     log::info!(
-        "dos status: IF={} (last cleared at {:x}) in_irq={} {} frames={} ticks={}",
+        "dos status: IF={} (last cleared at {:x}) in_irq={} {} frames={} ticks={} guest_ms={}",
         runtime::dos::interrupts_enabled(),
         runtime::dos::LAST_CLEAR.load(Ordering::Relaxed),
         st.in_irq,
         st.hw.status(),
         st.vga.frames,
         IRQS.load(Ordering::Relaxed),
+        st.hw.pit.guest_ms(),
     );
 }
 

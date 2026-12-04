@@ -176,7 +176,7 @@ impl Hardware {
             self.port60 = self.kbd_queue.pop_front().unwrap();
             pick = Some(1);
         } else {
-            sb.pump(memory);
+            sb.pump(memory, self.pit.delivered);
             if sb.irq_pending() && !self.pic.masked(sb::IRQ) {
                 // The handler acknowledges it (port 22Eh/22Fh); until then nothing new plays.
                 pick = Some(sb::IRQ);
@@ -218,15 +218,29 @@ fn cmos(index: u8) -> u8 {
 
 /// The VGA's input status register (3DAh): vertical retrace (bit 3) and display disabled
 /// (bit 0) at 70 Hz from the host clock, the retrace about a twentieth of the frame.
+///
+/// Programs wait for the retrace by polling (for its end, then its start). When reads are further
+/// apart than the retrace is long (a read can present a frame or run interrupt handlers), they
+/// would miss most retraces; so a read after a retrace began since the previous one sees it,
+/// unless the previous read already reported one.
 fn vga_status() -> u8 {
-    let t = host::host().time_ns() as u64 % 14_285_714;
-    if t < 700_000 {
+    use std::sync::atomic::AtomicU64;
+    // The frame of the last read, and whether that read reported the retrace (bit 63).
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    const FRAME_NS: u64 = 14_285_714;
+    let now = host::host().time_ns() as u64;
+    let (frame, t) = (now / FRAME_NS, now % FRAME_NS);
+    let last = LAST.load(Ordering::Relaxed);
+    let missed = frame != (last & !(1 << 63)) && last >> 63 == 0;
+    let v = if t < 700_000 || missed {
         0x09
     } else if t % 31_746 < 4_000 {
         0x01
     } else {
         0x00
-    }
+    };
+    LAST.store(frame | ((v as u64 & 8) << 60), Ordering::Relaxed);
+    v
 }
 
 pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
@@ -257,9 +271,9 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
             }
         }
         0x71 => cmos(st.hw.cmos_index),
-        0x220..=0x22f => st.sb.in_(port),
-        // AdLib / OPL status: no timers fire (no FM chip yet).
-        0x388 => 0x06,
+        // The FM chip: AdLib ports, and the card's own (220h-223h, 228h-229h).
+        0x388..=0x38b | 0x220..=0x223 | 0x228 | 0x229 => st.sb.fm.read(port),
+        0x224..=0x22f => st.sb.in_(port),
         0x3c4 => st.vga.seq_index,
         0x3c5 => st.vga.seq[(st.vga.seq_index & 7) as usize],
         0x3c7..=0x3c9 => st.vga.dac_in(port),
@@ -323,8 +337,11 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
         0x61 => {}
         0x70 => st.hw.cmos_index = v,
         0x71 => {}
-        0x220..=0x22f => st.sb.out(port, v),
-        0x388..=0x38b => {} // OPL (FM music): not emulated yet
+        0x388..=0x38b | 0x220..=0x223 | 0x228 | 0x229 => {
+            let ticks = st.hw.pit.delivered;
+            st.sb.fm.write(port, v, ticks)
+        }
+        0x224..=0x22f => st.sb.out(port, v),
         0x3c0 => {
             if !st.vga.attr_flip {
                 st.vga.attr_index = v;
@@ -466,5 +483,6 @@ pub fn poll_host(ctx: &mut Context) {
     }
     let st = &mut *st;
     st.vga.present(&ctx.memory, now, false);
-    st.sb.pump(&ctx.memory);
+    let ticks = st.hw.pit.delivered;
+    st.sb.pump(&ctx.memory, ticks);
 }
