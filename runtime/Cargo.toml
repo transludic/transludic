@@ -28,6 +28,7 @@ guest-512m = []
 guest-384m = []
 guest-256m = []
 guest-128m = []
+guest-64m = []
 null_page_check = []
 serde = ["dep:serde", "dep:ts-rs", "dep:schemars"]
 # 64-bit (x86-64) programs: `Context::cpu64`, `CPU::long_mode` and the 64-bit ops. Off, the

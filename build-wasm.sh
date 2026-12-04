@@ -42,6 +42,8 @@ guest_feature() {
         rap_prog) echo "-F runtime/guest-384m" ;;
         utp_prog) echo "-F runtime/guest-512m" ;;
         dxp_prog) echo "-F runtime/guest-512m" ;;
+        # Duke Nukem 3D: its heap ends near 14 MB (duke3d/NOTES.md).
+        duk_prog) echo "-F runtime/guest-64m" ;;
     esac
 }
 
@@ -52,7 +54,7 @@ target_dir=${CARGO_TARGET_DIR:-target}
 # WASM_OUT=<dir>: where the page's modules go (default web/exe, which the dev server serves), e.g.
 # to stage a build while pages still run the one there.
 out_dir=${WASM_OUT:-web/exe}
-for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf dxp_prog rap_prog utp_prog oa_prog; do
+for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf dxp_prog rap_prog utp_prog oa_prog duk_prog; do
     file=$(sed -e 's/-exe//' -e 's/-/_/' <<< "$package")
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
         continue

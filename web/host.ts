@@ -954,6 +954,14 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_ECHO_FILE", "UnrealTournament.log"],
     ],
   }],
+  // Duke Nukem 3D shareware 1.3D (deusex-web/duke3d): DOS/4GW, translated whole; C:\ is
+  // public/duke (the 17 files of 3dduke13.zip's DN3DSW13.SHR and a DUKE3D.CFG), listed in
+  // duke-index.json. The guest is 64 MB (build-wasm.sh).
+  ["duk_prog", {
+    files: { index: "/duke-index.json", base: "/duke" },
+    memory: [96, 256],
+    env: [["THESEUS_CWD", "DUKE3D"]],
+  }],
   ["mine", {}],
   ["basicdd", {}],
   ["winapi", {}],
@@ -1003,7 +1011,7 @@ async function main() {
   if (!params.has("exe")) {
     // No program named (a bookmark or home-screen icon of the bare page): a list of the games
     // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
-    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"]];
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"]];
     const keep = params.toString();
     document.body.innerHTML =
       `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +

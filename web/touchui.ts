@@ -75,6 +75,21 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true },
     ],
   },
+  // Duke Nukem 3D (DOS), its default keys (DUKE3D.CFG). The arrows walk and turn; dragging on
+  // the game turns (the mouse). Its menus are keyboard only, so the controls stay up in them:
+  // the stick moves through a menu, Enter picks, Menu (Escape) backs out.
+  duk_prog: {
+    stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], walkKey: "ShiftLeft", walk: 0.6 },
+    buttons: [
+      { label: "Fire", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], big: true },
+      { label: "Open", action: { key: "Space" }, at: ["br", 2.5, 0.75] },
+      { label: "Jump", action: { key: "KeyA" }, at: ["br", 0.75, 2.75] },
+      { label: "Crouch", action: { key: "KeyZ" }, at: ["br", 2.35, 2.2] },
+      { label: "Kick", action: { key: "Backquote" }, at: ["br", 3.6, 1.6] },
+      { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+      { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+    ],
+  },
 };
 
 /** Button size, CSS pixels (a thumb). */

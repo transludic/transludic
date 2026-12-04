@@ -701,6 +701,17 @@ impl Analysis for FpuDepth<'_> {
                         "computed jump with values on the stack",
                     ));
                 }
+                // `ffree st(0)` pops as translated (fpu.rs), and a `fincstp` right after it is
+                // part of that pop.
+                _ if m == Mnemonic::Ffree
+                    && instr.iced.op0_register() == iced_x86::Register::ST0 =>
+                {
+                    d -= 1;
+                }
+                _ if m == Mnemonic::Fincstp
+                    && k > 0
+                    && block[k - 1].iced.mnemonic() == Mnemonic::Ffree
+                    && block[k - 1].iced.op0_register() == iced_x86::Register::ST0 => {}
                 _ if is_fpu(&instr.iced) => {
                     let info = instr.iced.fpu_stack_increment_info();
                     if info.conditional() {

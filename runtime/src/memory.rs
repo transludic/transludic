@@ -39,6 +39,8 @@ pub const GUEST_SIZE: usize = if cfg!(feature = "guest-1g") {
     256 << 20
 } else if cfg!(feature = "guest-128m") {
     128 << 20
+} else if cfg!(feature = "guest-64m") {
+    64 << 20
 } else {
     1 << 30
 };

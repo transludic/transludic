@@ -1,5 +1,10 @@
 use crate::codegen::{CodeGen, mem_size, op_size};
 
+thread_local! {
+    /// The end of the last `ffree st(0)` translated: a `fincstp` right there is part of the pop.
+    static FFREE_ST0_END: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 fn reg_to_index(register: iced_x86::Register) -> usize {
     use iced_x86::Register::*;
     match register {
@@ -392,14 +397,22 @@ impl<'a> CodeGen<'a> {
 
             // We don't model FPU exceptions, so clearing them is a no-op.
             Fnclex => {}
-            // Tags aren't modelled. `ffree st(0)` discards the top value (Build's slopevlin
-            // ends with it rather than a pop): without tags, the stack only stays balanced if
-            // it pops, else every call leaves one value and the stack fills (pushes are then
-            // dropped). Freeing a deeper register changes nothing we track.
+            // Tags aren't modelled, and the stack is linear rather than a ring of 8. `ffree st(0)`
+            // tags ST0 empty and leaves TOP; code that then never reads that slot (reading it
+            // would fault) sees the same as a pop, except for TOP in the status word, which we
+            // don't report. Build's slopevlin ends with it: not popping left a value per call
+            // until the stack filled and pushes were dropped. `ffree st(0); fincstp` (the usual
+            // pop idiom) is the same one pop, so that fincstp does nothing more.
+            // `ffree st(i)` for i > 0 is a no-op here, which is wrong for a program that later
+            // relies on that slot being empty (pushing until it wraps onto it, or checking the
+            // tag word): such a port needs real tags and a ring of 8 in runtime/src/fpu.rs.
+            // The depth analysis (func.rs FpuDepth) counts these the same way.
             Ffree if instr.op0_register() == iced_x86::Register::ST0 => {
+                FFREE_ST0_END.with(|e| e.set(Some(instr.next_ip32())));
                 let pop = self.fpu_pop();
                 self.line(pop);
             }
+            Fincstp if FFREE_ST0_END.with(|e| e.get()) == Some(instr.ip32()) => {}
             Ffree | Fnop => {}
 
             Fninit => {
