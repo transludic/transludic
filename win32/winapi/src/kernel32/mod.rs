@@ -27,7 +27,7 @@ pub use nls::*;
 pub use process::*;
 pub use resource::*;
 pub use seh::*;
-pub use state::{Lock, State, init_state, lock};
+pub use state::{Lock, State, init_state, lock, mappings};
 pub use strings::*;
 pub use system::*;
 pub use thread::*;

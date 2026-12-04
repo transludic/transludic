@@ -112,7 +112,7 @@ impl kernel32::State {
 
     // shared between the process initial thread and create_thread
     pub fn init_thread(&mut self, ctx: &mut Context, peb_addr: u32) {
-        let teb_addr = self.mappings.alloc(
+        let teb_addr = kernel32::mappings().alloc(
             format!("thread {} TEB", ctx.thread_id),
             std::mem::size_of::<TEB>() as u32,
         );
@@ -124,9 +124,8 @@ impl kernel32::State {
         // MSVC's default reservation is 1 MB; UE1 recurses deeply and keeps large buffers on
         // the stack.
         let stack_size = 4 << 20;
-        let stack_addr = self
-            .mappings
-            .alloc(format!("thread {} stack", ctx.thread_id), stack_size);
+        let stack_addr =
+            kernel32::mappings().alloc(format!("thread {} stack", ctx.thread_id), stack_size);
         let stack_pointer = stack_addr + stack_size;
         ctx.cpu.regs.esp = stack_pointer;
         ctx.cpu.regs.ebp = stack_pointer;
@@ -141,9 +140,7 @@ impl kernel32::State {
     #[cfg(feature = "x64")]
     fn init_thread64(&mut self, ctx: &mut Context, peb_addr: u32, stack_lo: u32, stack_hi: u32) {
         const TEB64_SIZE: u32 = 0x2000;
-        let teb = self
-            .mappings
-            .alloc(format!("thread {} TEB64", ctx.thread_id), TEB64_SIZE);
+        let teb = kernel32::mappings().alloc(format!("thread {} TEB64", ctx.thread_id), TEB64_SIZE);
         let m = &mut ctx.memory;
         m.write::<u64>(teb + 0x08, stack_hi as u64); // StackBase
         m.write::<u64>(teb + 0x10, stack_lo as u64); // StackLimit

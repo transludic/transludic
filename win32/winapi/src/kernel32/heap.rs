@@ -38,11 +38,11 @@ pub fn HeapCreate(
 ) -> HANDLE {
     // Currently none of the flags will affect behavior, but we might need to revisit this
     // with exceptions or threads support...
-    let size = dwInitialSize.max(20 << 20);
-    let mut state = kernel32::lock();
-    let addr = state.mappings.alloc_heap("HeapCreate".into(), size);
-    let heap = Heap::new(addr, size);
-    state.heaps.insert(addr, heap);
+    // The heap grows as needed (heap.rs), so its first segment needn't be large.
+    let size = dwInitialSize.max(1 << 20);
+    let heap = Heap::create("HeapCreate", size, 4 << 20);
+    let addr = heap.addr;
+    kernel32::lock().heaps.insert(addr, heap);
     addr
 }
 

@@ -108,13 +108,8 @@ pub struct State {
 impl State {
     /// The heap backing direct-access buffers, created on first use.
     fn heap(&mut self) -> &Heap {
-        self.heap.get_or_insert_with(|| {
-            const HEAP_SIZE: u32 = 16 << 20;
-            let addr = kernel32::lock()
-                .mappings
-                .alloc_heap("winmm mmio buffers".into(), HEAP_SIZE);
-            Heap::new(addr, HEAP_SIZE)
-        })
+        self.heap
+            .get_or_insert_with(|| Heap::create("winmm mmio buffers", 1 << 20, 1 << 20))
     }
 }
 

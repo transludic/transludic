@@ -141,7 +141,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     let mut lock = kernel32::lock();
     // The mappings the program declared have to reach the state, or every
     // later allocation hands out addresses the program is already using.
-    lock.mappings = mappings;
+    *kernel32::mappings() = mappings;
     let mut ctx = Context::new(
         CPU::default(),
         lock.objects.add(kernel32::Object::Thread).to_raw(),

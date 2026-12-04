@@ -21,7 +21,6 @@ use crate::{
     com::{self, com_methods},
     dllexport::win32flags,
     heap::Heap,
-    kernel32,
     locked_state::LockedState,
     resample::{self, Filter},
 };
@@ -346,13 +345,9 @@ fn init() {
 impl State {
     fn heap(&mut self) -> &Heap {
         self.heap.get_or_insert_with(|| {
-            // Games allocate a buffer per sound instance and are lax about
-            // releasing them, so leave plenty of room.
-            const HEAP_SIZE: u32 = 64 << 20;
-            let addr = kernel32::lock()
-                .mappings
-                .alloc_heap("dsound buffers".into(), HEAP_SIZE);
-            Heap::new(addr, HEAP_SIZE)
+            // Games allocate a buffer per sound instance and are lax about releasing them;
+            // the heap grows as they do (heap.rs).
+            Heap::create("dsound buffers", 4 << 20, 4 << 20)
         })
     }
 

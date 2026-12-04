@@ -166,6 +166,8 @@ pub fn run(
     // The guest memory: 1 GB, or what the program was built with (runtime GUEST_SIZE).
     let memory_size = runtime::GUEST_SIZE;
     let mut memory = Memory::leak_new(memory_size);
+    #[cfg(target_os = "linux")]
+    crate::crash::guard_guest(&memory);
     kernel32::init_state(exe.base, exe.resources.clone());
 
     let mut regs = Regs::default();
@@ -203,7 +205,7 @@ pub fn run(
 
     register();
     let mut lock = kernel32::lock();
-    lock.mappings = mappings;
+    *kernel32::mappings() = mappings;
     let mut ctx = Context::new(
         CPU::default(),
         lock.objects.add(kernel32::Object::Thread).to_raw(),
