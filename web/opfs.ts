@@ -258,6 +258,9 @@ export class ProgramFiles {
   /** Keep the download `name` in memory (it couldn't be stored), within MEM_BYTES. */
   private keep(name: string, data: Uint8Array) {
     if (data.length > MEM_BYTES / 2) return;
+    const had = this.mem.get(name);
+    if (had) this.memBytes -= had.length;
+    this.mem.delete(name);
     this.mem.set(name, data);
     this.memBytes += data.length;
     for (const [old, d] of this.mem) {
