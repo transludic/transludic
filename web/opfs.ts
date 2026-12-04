@@ -69,6 +69,8 @@ export class ProgramFiles {
   /** Downloads under way, by name in cache/, until stored: the program's reads and read-ahead
    * share them, so a piece is fetched once and never read while it's being written. */
   private inflight = new Map<string, Promise<Uint8Array | undefined>>();
+  /** The same downloads' writes to cache/: true once stored. */
+  private storing = new Map<string, Promise<boolean>>();
   /** Downloads that couldn't be stored, by name in cache/, least recently read first. */
   private mem = new Map<string, Uint8Array>();
   private memBytes = 0;
@@ -242,17 +244,34 @@ export class ProgramFiles {
     const data = (offset === undefined ? this.download(path, entry) : this.download(path, entry, offset, size))
       .then((d) => (d && d.length === size ? d : undefined));
     this.inflight.set(name, data);
-    data
+    const stored = data
       .then(async (d) => {
-        if (!d) return;
+        if (!d) return false;
         // A piece already open for reading is complete: not written over (it may be held).
-        if (this.open.has(name)) return;
-        if (this.canStore && (await this.store(this.cache, name, d))) this.have.add(name);
-        else this.keep(name, d);
+        if (this.open.has(name)) return true;
+        if (this.canStore && (await this.store(this.cache, name, d))) {
+          this.have.add(name);
+          return true;
+        }
+        this.keep(name, d);
+        return false;
       })
-      .catch(() => {})
-      .finally(() => this.inflight.delete(name));
+      .catch(() => false)
+      .finally(() => {
+        this.inflight.delete(name);
+        this.storing.delete(name);
+      });
+    this.storing.set(name, stored);
     return data;
+  }
+
+  /** Fetch and store the download `name` like fetchPiece (sharing a download under way); true
+   * once it's in cache/. */
+  private async fetchStored(path: string, entry: { size: number; hash?: string }, name: string, offset: number | undefined, size: number): Promise<boolean> {
+    const data = this.fetchPiece(path, entry, name, offset, size);
+    const stored = this.storing.get(name);
+    await data;
+    return stored ? stored : false;
   }
 
   /** Keep the download `name` in memory (it couldn't be stored), within MEM_BYTES. */
@@ -517,8 +536,8 @@ export class ProgramFiles {
         have += size;
         return;
       }
-      const data = offset === undefined ? await this.download(path, entry) : await this.download(path, entry, offset, size);
-      if (!data || data.length !== size || !(await this.store(this.cache, name, data))) {
+      // Shared with the program's reads and read-ahead: never two writes of one piece at once.
+      if (!(await this.fetchStored(path, entry, name, offset, size))) {
         if (!failed.includes(path)) failed.push(path);
         return;
       }
