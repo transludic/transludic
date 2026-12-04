@@ -113,7 +113,10 @@ pub fn load(exe: &EXEData) -> Context {
     lock.mappings = mappings;
     let mut ctx = Context {
         cpu: CPU::default(),
-        thread_handle: lock.objects.add(kernel32::Object::Thread).to_raw(),
+        thread_handle: lock
+            .objects
+            .add(kernel32::Object::thread(1, false))
+            .to_raw(),
         thread_id: 1,
         memory,
         blocks: exe.blocks,

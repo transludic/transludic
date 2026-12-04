@@ -9,6 +9,9 @@ const FILE_CALLS = new Set(["read_file", "write_file", "delete_file"]);
   // A failure the program reported itself (winapi crash.rs) ends the run, unless it is only its
   // fatal error box: the trap that follows isn't another failure (stopped, below).
   if (func === "report" && args[0] === "fail" && !/"kind":"fatal"/.test(args[1])) ended = true;
+  // A new guest thread (host's spawn_thread: the closure's address and the thread's name): the
+  // page starts its worker (threads/PLAN.md), which needs the compiled module and this clock.
+  if (func === "spawn_thread") args = [...args, wasmModule, clockOrigin];
   const obj: exe.Msg = { func, args, retAddr };
   if (io && FILE_CALLS.has(func)) io.postMessage(obj);
   else self.postMessage(obj);
@@ -18,6 +21,11 @@ const FILE_CALLS = new Set(["read_file", "write_file", "delete_file"]);
 let program: any;
 let programMemory: WebAssembly.Memory | undefined;
 let ended = false;
+/** The compiled module, shared with the program's thread workers. */
+let wasmModule: WebAssembly.Module | undefined;
+/** The time origin all the program's workers read performance.now() from: the program
+ * worker's (a thread worker's own origin is later). */
+let clockOrigin = performance.timeOrigin;
 
 /** The program stopped with `err`, a wasm trap or a JavaScript error (the host's stack overflowing:
  * a RangeError), without reporting why (a panic or exit reports first): report it as a failure
@@ -68,7 +76,17 @@ async function run(start: StartMessage) {
   }
   const begin = performance.now();
   const exe = await import(`./exe/${name}/${name}.js`);
-  await exe.default(/* module */ undefined, memory);
+  // Compiled here rather than by the module's init, to hand to the program's thread workers.
+  const url = new URL(`./exe/${name}/${name}_bg.wasm`, import.meta.url);
+  try {
+    wasmModule = await WebAssembly.compileStreaming(fetch(url));
+  } catch {
+    // (A server that doesn't send application/wasm.)
+    wasmModule = await WebAssembly.compile(await (await fetch(url)).arrayBuffer());
+  }
+  await exe.default({ module_or_path: wasmModule, memory });
+  // ?parkthreads=N: N idle thread workers on this module, to measure what each costs.
+  for (let i = 0; i < (start.park ?? 0); i++) (self as any).send_to_host("spawn_thread", [0, `parked ${i}`], 0);
   [program, programMemory] = [exe, memory];
   // Fetching and compiling the module: the page's telemetry (?telemetry) records it, and the
   // console says it with the wasm's size (and bytes transferred: few when it came from the cache).
@@ -87,6 +105,54 @@ async function run(start: StartMessage) {
   exe.main();
 }
 
+/** A guest thread's worker (threads/PLAN.md): the same module on the same memory, running the
+ * closure the program's spawn_thread sent. Its calls to the page go straight to the page (and
+ * its file calls to its own port to the file worker); its clock is the program worker's. */
+async function runThread(start: ThreadStart) {
+  const { name, memory, ptr, module, origin } = start;
+  io = start.io;
+  wasmModule = module;
+  clockOrigin = origin;
+  const now = performance.now.bind(performance);
+  const shift = performance.timeOrigin - origin;
+  const paused = start.clock;
+  let last = 0;
+  performance.now = () => (last = Math.max(last, now() + shift - (paused ? paused[0]! : 0)));
+  Object.defineProperty(performance, "timeOrigin", { value: origin });
+  const exe = await import(`./exe/${name}/${name}.js`);
+  // Its own shadow stack (1 MB, as the program worker's) and TLS block, in the shared memory.
+  const wasm = exe.initSync({ module, memory, thread_stack_size: THREAD_STACK });
+  [program, programMemory] = [exe, memory];
+  self.postMessage({ func: "thread_started", args: [], retAddr: 0 });
+  // ?parkthreads (a measurement): an instance that runs nothing and stays.
+  if (ptr === 0) return;
+  try {
+    exe.thread_entry(ptr);
+  } catch (e) {
+    // ExitThread ends the thread by throwing through its stack (host's exit_thread).
+    if (!String(e).includes("theseus: thread exit")) throw e;
+  }
+  wasm.__wbindgen_thread_destroy();
+  self.postMessage({ func: "thread_exit", args: [], retAddr: 0 });
+}
+
+/** Each thread worker's wasm shadow stack: the size the program's own instance gets (Rust's
+ * default for wasm, 1 MB). */
+const THREAD_STACK = 1 << 20;
+
+export interface ThreadStart {
+  /** The program's name (its module's directory). */
+  name: string;
+  memory: WebAssembly.Memory;
+  /** The closure to run (host's thread_entry). */
+  ptr: number;
+  module: WebAssembly.Module;
+  /** The program worker's performance.timeOrigin. */
+  origin: number;
+  io?: MessagePort;
+  clock?: Int32Array;
+}
+
 export interface StartMessage {
   name: string;
   memory: WebAssembly.Memory;
@@ -97,10 +163,13 @@ export interface StartMessage {
   io?: MessagePort;
   /** Whole ms the page has paused the program (lifecycle.ts), shared. */
   clock?: Int32Array;
+  /** ?parkthreads=N: start N thread workers that run nothing (a measurement). */
+  park?: number;
 }
 
-self.onmessage = (e: MessageEvent<StartMessage>) => {
-  run(e.data).catch((e) => {
+self.onmessage = (e: MessageEvent<StartMessage | { thread: ThreadStart }>) => {
+  const started = "thread" in e.data ? runThread(e.data.thread) : run(e.data);
+  started.catch((e) => {
     stopped(e);
     console.error(e);
   });

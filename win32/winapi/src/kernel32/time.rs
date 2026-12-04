@@ -11,6 +11,12 @@ pub fn GetTickCount(_ctx: &mut Context) -> u32 {
 #[win32_derive::dllexport]
 pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    if dwMilliseconds == 0 {
+        // Give the rest of the time slice to a thread that waits for its turn.
+        crate::winmm::run_timers(ctx);
+        crate::gil::yield_now();
+        return;
+    }
     let end = host::host().time().wrapping_add(dwMilliseconds);
     loop {
         crate::winmm::run_timers(ctx);
@@ -22,6 +28,18 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
         let wait = crate::winmm::next_timer_in(now).map_or(left, |due| due.clamp(1, left));
         crate::gil::blocking(|| host::sleep(std::time::Duration::from_millis(wait as u64)));
     }
+}
+
+/// True if another thread ran.
+#[win32_derive::dllexport]
+pub fn SwitchToThread(_ctx: &mut Context) -> bool {
+    crate::gil::yield_now()
+}
+
+#[win32_derive::dllexport]
+pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, _bAlertable: bool) -> u32 {
+    Sleep(ctx, dwMilliseconds);
+    0
 }
 
 #[win32_derive::dllexport]

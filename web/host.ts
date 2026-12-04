@@ -536,6 +536,59 @@ class Host implements exe.WasmHost {
   /** A report from the program or the worker (host's `report`, worker.ts): see testrun.ts. */
   report(kind: string, json: string): void {
     this.testRun?.report(kind, json);
+    // The program ended (an exit, or a failure in any of its workers other than its fatal error
+    // box): its threads go with it. A thread that stopped holding the turn would leave the
+    // others waiting for good.
+    if (kind === "exit" || (kind === "fail" && !/"kind":"fatal"/.test(json))) this.endThreads();
+  }
+
+  /** What a guest thread's worker needs from the page (threads/PLAN.md): the program's name, and
+   * its file worker and paused clock, if it has them. Set by main. */
+  threadInit: { name: string; ioWorker?: Worker; clock?: Int32Array } | undefined;
+  /** The program's thread workers, running. */
+  threads = new Set<Worker>();
+
+  /** The program starts a thread (host's spawn_thread): a worker of its own on the same memory,
+   * which runs the closure at `ptr`. Started by the page: the program's worker never returns to
+   * its event loop, so it couldn't serve a worker of its own (and Safari has nested workers
+   * only since 16.4). */
+  spawn_thread(ptr: number, threadName: string, module: WebAssembly.Module, origin: number): void {
+    const init = this.threadInit!;
+    const spawned = performance.now();
+    const w = new Worker(new URL("./worker.js", import.meta.url), { type: "module", name: threadName });
+    this.threads.add(w);
+    w.onmessage = (e) => {
+      if (e.data.func === "thread_exit") {
+        w.terminate();
+        this.threads.delete(w);
+      } else if (e.data.func === "thread_started") {
+        // From the request to the worker ready to run it (instantiated): for test harnesses
+        // (globalThis.threadStarts), and the first in the telemetry.
+        const ms = performance.now() - spawned;
+        const starts: number[] = ((globalThis as any).threadStarts ??= []);
+        if (starts.length === 0) this.mark("thread-start", ms);
+        if (starts.length < 1000) starts.push(Math.round(ms * 10) / 10);
+      } else this.onMessage(e);
+    };
+    w.onerror = (e) => {
+      console.error(`${threadName}: ${e.message}`);
+      this.telemetry?.error(`${threadName}: ${e.message}`, { at: `${e.filename}:${e.lineno}` });
+    };
+    let io: MessagePort | undefined;
+    if (init.ioWorker) {
+      // Its own line to the file worker, which answers each port's calls (io.ts).
+      const channel = new MessageChannel();
+      init.ioWorker.postMessage({ port: channel.port1 }, [channel.port1]);
+      io = channel.port2;
+    }
+    const thread: worker.ThreadStart = { name: init.name, memory: this.wasmMemory, ptr, module, origin, io, clock: init.clock };
+    w.postMessage({ thread }, io ? [io] : []);
+  }
+
+  /** End every thread worker (the program ended). */
+  endThreads(): void {
+    for (const w of this.threads) w.terminate();
+    this.threads.clear();
   }
 
   /** An error in the worker (worker.ts): a panic's message, the trap that ended the program. */
@@ -961,6 +1014,7 @@ const PROGRAMS = new Map<string, Program>([
   ["benchfn", {}],
   ["benchfnt", {}],
   ["pathsf", {}],
+  ["threadsf", {}],
 ]);
 
 /** A program's wasm memory unless it says (Program.memory): the default 1 GB guest memory
@@ -1011,6 +1065,7 @@ async function main() {
   worker.onmessage = (e) => host.onMessage(e);
   // The game stopped by an error (a trap, a panic): the worker's own console isn't the page's.
   worker.onerror = (e) => {
+    host.endThreads();
     console.error(`worker: ${e.message}`);
     telemetry?.error(`worker: ${e.message}`, { at: `${e.filename}:${e.lineno}` });
   };
@@ -1075,9 +1130,10 @@ async function main() {
   let files: [string, number][] | undefined;
   let io: MessagePort | undefined;
   let ioClient: IoClient | undefined;
+  let ioWorker: Worker | undefined;
   if (program.files) {
     const { index, base, discard = [] } = program.files;
-    const ioWorker = new Worker(new URL("./io.js", import.meta.url), { type: "module" });
+    ioWorker = new Worker(new URL("./io.js", import.meta.url), { type: "module" });
     ioClient = new IoClient(ioWorker);
     files = await new Promise<[string, number][]>((ready, fail) => {
       ioWorker.onmessage = (e) => {
@@ -1101,7 +1157,9 @@ async function main() {
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
   setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause);
-  const message: worker.StartMessage = { env, name, memory, files, ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
+  host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined };
+  const park = Number(params.get("parkthreads") ?? 0);
+  const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
   worker.postMessage(message, io ? [io] : []);
 }
 main().catch((e) => {

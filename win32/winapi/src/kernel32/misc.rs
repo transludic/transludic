@@ -53,11 +53,8 @@ pub fn SetEnvironmentVariableA(_ctx: &mut Context, _lpName: Ptr<u8>, _lpValue: P
 }
 
 #[win32_derive::dllexport]
-pub fn ExitThread(_ctx: &mut Context, dwExitCode: u32) {
-    // Wrong for a thread from CreateThread, which should end just that thread.
-    // Loud because getting here from a worker kills the process.
-    log::warn!("ExitThread({dwExitCode}): exiting the whole process");
-    std::process::exit(dwExitCode as i32);
+pub fn ExitThread(ctx: &mut Context, dwExitCode: u32) {
+    crate::kernel32::exit_thread(ctx, dwExitCode);
 }
 
 #[repr(C)]

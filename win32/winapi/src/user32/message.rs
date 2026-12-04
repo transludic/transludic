@@ -510,6 +510,11 @@ pub fn PeekMessageA(
         None if crate::idle::peek() => peek(ctx),
         None => None,
     };
+    if msg.is_none() {
+        // As Windows' PeekMessage does (without PM_NOYIELD): a thread waiting for its turn, e.g.
+        // one a message was just posted to, runs now (crate::gil). One load when none waits.
+        crate::gil::yield_now();
+    }
     crate::idle::peek_leave();
     let Some(msg) = msg else {
         return false;
