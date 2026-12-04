@@ -63,3 +63,27 @@ pub fn CoCreateGuid(ctx: &mut Context, pguid: u32) -> u32 /* HRESULT */ {
     }
     0 // S_OK
 }
+
+// --- unimplemented (generated: Warcraft II Remastered's imports) ---
+// Each reports the call and returns its failure value, or succeeds silently where doing
+// nothing is right.
+
+#[win32_derive::dllexport]
+pub fn CLSIDFromString(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
+    crate::unimplemented_call!("ole32!CLSIDFromString", 0x800401f3u32, a0, a1)
+}
+
+#[win32_derive::dllexport]
+pub fn CoInitializeEx(_ctx: &mut Context, _a0: u32, _a1: u32) -> u32 {
+    0x0
+}
+
+#[win32_derive::dllexport]
+pub fn CoTaskMemFree(_ctx: &mut Context, _a0: u32) -> u32 {
+    0x0
+}
+
+#[win32_derive::dllexport]
+pub fn PropVariantClear(_ctx: &mut Context, _a0: u32) -> u32 {
+    0x0
+}

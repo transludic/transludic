@@ -37,3 +37,6 @@ static STATE: Mutex<State> = Mutex::new(State {
 pub fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap()
 }
+
+mod unimpl;
+pub use unimpl::*;

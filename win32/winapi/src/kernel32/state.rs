@@ -10,7 +10,6 @@ use crate::{
 };
 
 pub struct State {
-    pub mappings: Mappings,
     pub heaps: HashMap<u32, Heap>,
     pub process_heap: Heap,
     pub image_base: u32,
@@ -24,8 +23,7 @@ pub struct State {
     pub tebs: Vec<u32>,
     /// Named events, mutexes and semaphores.
     pub names: HashMap<String, crate::HANDLE>,
-    /// The static TLS (.tls) templates of the program's 64-bit modules, by TLS index.
-    #[cfg(feature = "x64")]
+    /// The static TLS (.tls) templates of the program's modules, by TLS index.
     pub static_tls: Vec<kernel32::TlsTemplate>,
     pub dlls: Box<dyn kernel32::DLLs>,
     pub objects: Handles<Object>,
@@ -33,13 +31,21 @@ pub struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// The guest memory's mappings. A lock of its own, outside State, so that a heap can map
+/// another segment while its owner's state (often State) is locked. Take it last and briefly:
+/// nothing may lock State while holding it.
+static MAPPINGS: Mutex<Mappings> = Mutex::new(Mappings::new());
+
+pub fn mappings() -> std::sync::MutexGuard<'static, Mappings> {
+    MAPPINGS.lock().unwrap()
+}
+
 pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
     let mut state = STATE.lock().unwrap();
     *state = Some(State {
         image_base,
         resources,
         heaps: HashMap::new(),
-        mappings: Default::default(),
         process_heap: Default::default(),
         command_line: Default::default(),
         environ: Default::default(),
@@ -47,7 +53,6 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         tls_used: 0,
         tebs: Vec::new(),
         names: HashMap::new(),
-        #[cfg(feature = "x64")]
         static_tls: Vec::new(),
         dlls: Box::new(kernel32::Exports::default()),
         objects: Handles::new(0x1000),

@@ -347,6 +347,16 @@ impl<'a> CodeGen<'a> {
                 }
             }
 
+            // P6 FCOMI/FUCOMI(P): the compare goes to ZF PF CF (OF SF AF cleared), as ucomiss.
+            Fcomi | Fcomip | Fucomi | Fucomip => {
+                let (a, b) = (self.fpu_get_op(instr, 0), self.fpu_get_op(instr, 1));
+                self.line(format!("ucomi({a}, {b}, &mut ctx.cpu.flags);"));
+                if matches!(instr.mnemonic(), Fcomip | Fucomip) {
+                    let pop = self.fpu_pop();
+                    self.line(pop);
+                }
+            }
+
             Ficom | Ficomp => {
                 self.line(format!(
                     "ctx.cpu.fpu.cc = FPU::compared({}.partial_cmp(&({} as i{size} as f64)));",

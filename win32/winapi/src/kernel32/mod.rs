@@ -15,6 +15,7 @@ mod sync;
 mod system;
 mod thread;
 mod time;
+mod vista;
 mod wide;
 
 pub use dll::*;
@@ -28,10 +29,14 @@ pub use nls::*;
 pub use process::*;
 pub use resource::*;
 pub use seh::*;
-pub use state::{Lock, State, init_state, lock};
+pub use state::{Lock, State, init_state, lock, mappings};
 pub use strings::*;
 pub use sync::*;
 pub use system::*;
 pub use thread::*;
 pub use time::*;
+pub use vista::*;
 pub use wide::*;
+
+mod unimpl;
+pub use unimpl::*;

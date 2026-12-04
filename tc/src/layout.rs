@@ -9,7 +9,9 @@
 //!     synthetic addresses of different modules don't collide.
 //!
 //! Layout file: one module per line, `<file on disk> <Windows path>`, the exe first; '#' starts
-//! a comment.
+//! a comment. `exe_base <addr>` (before the exe's line) places the exe there instead of its
+//! preferred base, applying its relocations: UnrealTournament.exe prefers 0x10900000, which
+//! would leave the guest memory below it (runtime GUEST_SIZE) mostly unused.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -102,6 +104,7 @@ impl Layout {
         let mut dynamic = Vec::new();
         let mut next_dll = DLL_BASE;
         let mut bits = 32;
+        let mut exe_base: Option<u32> = None;
         for line in text.lines() {
             let line = line.split('#').next().unwrap().trim();
             if line.is_empty() {
@@ -111,6 +114,14 @@ impl Layout {
             // winapi's dynamic exports for it even though nothing imports it.
             if let Some(dll) = line.strip_prefix("dynamic ") {
                 dynamic.push(stem(dll.trim()));
+                continue;
+            }
+            if let Some(addr) = line.strip_prefix("exe_base ") {
+                let addr = addr.trim();
+                let addr = u32::from_str_radix(addr.trim_start_matches("0x"), 16)
+                    .map_err(|e| anyhow::anyhow!("{path}: exe_base {addr}: {e}"))?;
+                anyhow::ensure!(modules.is_empty(), "{path}: exe_base after the exe");
+                exe_base = Some(addr);
                 continue;
             }
             let (file, win_path) = line.split_once(char::is_whitespace).ok_or_else(|| {
@@ -131,7 +142,8 @@ impl Layout {
             let base = if modules.is_empty() {
                 // The exe stays put (usually it has no relocations), unless it is a 64-bit
                 // image above 4 GB, which is rebased like the DLLs (see x64/PLAN.md).
-                let b = u32::try_from(pe.image_base).unwrap_or(crate::exe::X64_EXE_BASE);
+                let b = exe_base
+                    .unwrap_or(u32::try_from(pe.image_base).unwrap_or(crate::exe::X64_EXE_BASE));
                 // DLLs go after it if it starts below DLL_BASE and reaches it (ioquake3's 29 MB
                 // of bss does). An exe based above DLL_BASE (UnrealTournament.exe) leaves them.
                 let end = (b + runtime::round_to_page(size) + 0x1000 + 0xffff) & !0xffff;
@@ -210,12 +222,24 @@ impl Layout {
                 }
             }
         }
-        for (dll, funcs) in winapi::DYNAMIC_EXPORTS {
+        // Extern modules' dynamic exports too (winapi::dynamic_exports): none unless configured.
+        for (dll, funcs) in winapi::dynamic_exports() {
             if names.iter().any(|(d, _)| d == dll) || dynamic.iter().any(|d| d == dll) {
                 for f in funcs.iter() {
                     names.insert((dll.to_string(), f.to_string()));
                 }
             }
+        }
+        for d in &dynamic {
+            if !winapi::dynamic_exports().any(|(dll, _)| dll == d) {
+                log::warn!(
+                    "{path}: dynamic {d}: winapi has no dynamic exports for it (an extern module \
+                     not configured when tc was built? doc/extern-builtins.md)"
+                );
+            }
+        }
+        for (dll, dir) in winapi::EXTERN_DIRS {
+            log::info!("extern builtins: {dll} ({dir})");
         }
         layout.builtins = names
             .into_iter()
@@ -261,12 +285,18 @@ impl Layout {
         let mut missing = 0;
         for ((dll, func), addr) in &v {
             let key = format!("{dll}::{func}");
-            if available.contains(&key) {
-                let suffix = if self.bits == 64 {
-                    "_win64"
-                } else {
-                    "_stdcall"
-                };
+            let suffix = if self.bits == 64 {
+                "_win64"
+            } else {
+                "_stdcall"
+            };
+            // An extern module's function comes first, then winapi's own, then a stub
+            // (doc/extern-builtins.md).
+            if winapi::is_extern_export(dll, func) {
+                table.push_str(&format!(
+                    "({addr:#x}, winapi::ext::{dll}::{func}{suffix} as ContFn),\n"
+                ));
+            } else if available.contains(&key) {
                 table.push_str(&format!(
                     "({addr:#x}, winapi::{dll}::{func}{suffix} as ContFn),\n"
                 ));
@@ -286,6 +316,22 @@ impl Layout {
         for (dll, funcs) in winapi::DYNAMIC_EXPORTS {
             for f in funcs.iter() {
                 if let Some(addr) = self.builtins.get(&(dll.to_string(), f.to_string())) {
+                    register.push_str(&format!(
+                        "winapi::kernel32::register_export({dll:?}, {f:?}, {addr:#x});\n"
+                    ));
+                }
+            }
+        }
+        // Then the extern modules', except names DYNAMIC_EXPORTS registered already (same
+        // address: one builtin per name).
+        for (dll, funcs) in winapi::EXTERN_EXPORTS {
+            for f in funcs.iter() {
+                let registered = winapi::DYNAMIC_EXPORTS
+                    .iter()
+                    .any(|(d, fs)| d == dll && fs.contains(f));
+                if let Some(addr) = self.builtins.get(&(dll.to_string(), f.to_string()))
+                    && !registered
+                {
                     register.push_str(&format!(
                         "winapi::kernel32::register_export({dll:?}, {f:?}, {addr:#x});\n"
                     ));

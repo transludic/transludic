@@ -69,3 +69,6 @@ impl COLORREF {
         [r, g, b]
     }
 }
+
+mod unimpl;
+pub use unimpl::*;

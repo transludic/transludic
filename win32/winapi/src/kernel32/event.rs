@@ -17,6 +17,7 @@ pub enum Object {
     Semaphore(Semaphore),
     File(host::fs::File),
     FindHandle(crate::kernel32::FindHandle),
+    FileMapping(crate::kernel32::FileMapping),
 }
 
 impl Object {

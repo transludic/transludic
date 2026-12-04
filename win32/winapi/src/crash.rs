@@ -22,7 +22,8 @@
 //!
 //! **Self-test.** `THESEUS_FAIL_TEST=<kind>[@<seconds>]` provokes a failure that long after start
 //! (default 5 s), the next time the program polls for messages: unknown-addr (a dispatch to an
-//! address with no code), panic, exit, fatal, stack (unbounded host recursion), trap, oom.
+//! address with no code), panic, exit, fatal, stack (unbounded host recursion), trap, oom,
+//! guest-range (a guest read past the guest memory: natively reported by guard_guest).
 
 use std::cell::Cell;
 use std::fmt::Write;
@@ -406,6 +407,13 @@ fn fail_test(ctx: &mut Context) {
             #[cfg(not(target_family = "wasm"))]
             std::process::abort();
         }
+        "guest-range" => {
+            // A guest read 16 MB past the guest memory: natively the guard (guard_guest)
+            // reports it; on the web it reads the host's own memory.
+            let addr = runtime::GUEST_SIZE as u32 + (16 << 20);
+            let v = ctx.memory.read::<u32>(std::hint::black_box(addr));
+            log::warn!("THESEUS_FAIL_TEST guest-range: read {v:#x} at {addr:#x}");
+        }
         "oom" => {
             // Reserved, never touched: wasm memory grows to its limit without using the pages.
             let mut hold = Vec::new();
@@ -447,4 +455,83 @@ fn crash_context() -> (u32, u32) {
     }
     let _ = b.write_str("}");
     ((&raw const BUF).cast::<u8>() as u32, b.len as u32)
+}
+
+/// Natively, guest addresses past the guest memory (runtime GUEST_SIZE, plus 64 KB for reads that
+/// run a little past a block's end) fault instead of reaching the rest of the 4 GiB allocation
+/// behind it (runtime memory.rs). On the web such an access lands in the host's own memory past
+/// the guest's (or traps past the wasm memory), so a native run catches what a web run would
+/// corrupt silently. The fault is reported as a failure of kind "guest-range" with the guest
+/// address, then the program aborts. THESEUS_GUARD=0 turns it off. (The null page can't be
+/// guarded the same way: the allocation doesn't start on a page boundary.)
+#[cfg(target_os = "linux")]
+pub fn guard_guest(mem: &Memory) {
+    if host::env_var("THESEUS_GUARD").as_deref() == Some("0") {
+        return;
+    }
+    let page = 0x1000usize;
+    let base = mem.as_ptr() as usize;
+    // Host addresses, page aligned, inside the allocation.
+    let from = (base + mem.bytes.len() + (64 << 10) + page - 1) & !(page - 1);
+    let to = (base + (1usize << 32)) & !(page - 1);
+    // Safety: whole pages inside the guest memory's own allocation, which nothing else uses.
+    let r = unsafe { libc::mprotect(from as *mut libc::c_void, to - from, libc::PROT_NONE) };
+    if r != 0 {
+        log::warn!("guest memory guard: mprotect failed");
+        return;
+    }
+    *GUARD.lock().unwrap() = Some((base, vec![(from - base, to - base)]));
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_segv as *const () as usize;
+        sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGSEGV, &sa, &mut old);
+        OLD_SEGV = Some(old);
+    }
+}
+
+#[cfg(target_os = "linux")]
+static GUARD: std::sync::Mutex<Option<(usize, Vec<(usize, usize)>)>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "linux")]
+static mut OLD_SEGV: Option<libc::sigaction> = None;
+
+#[cfg(target_os = "linux")]
+extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
+    let at = unsafe { (*info).si_addr() } as usize;
+    let hit = GUARD.try_lock().ok().and_then(|g| {
+        let (base, ranges) = g.as_ref()?;
+        let off = at.checked_sub(*base)?;
+        ranges
+            .iter()
+            .any(|&(f, t)| (f..t).contains(&off))
+            .then_some(off)
+    });
+    if let Some(off) = hit {
+        ENDED.store(true, Ordering::Relaxed);
+        let what = "past the guest memory (runtime GUEST_SIZE)";
+        report_failure(
+            "guest-range",
+            &format!(",\"addr\":\"{off:#x}\",\"msg\":\"guest access at {off:#x}: {what}\""),
+        );
+        unsafe { libc::abort() };
+    }
+    // Not ours (e.g. std's stack overflow guard): the previous handler, as if we weren't here.
+    unsafe {
+        match *(&raw const OLD_SEGV) {
+            Some(old) if old.sa_sigaction != libc::SIG_DFL && old.sa_sigaction != libc::SIG_IGN => {
+                if old.sa_flags & libc::SA_SIGINFO != 0 {
+                    let f: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) =
+                        std::mem::transmute(old.sa_sigaction);
+                    f(sig, info, uctx);
+                } else {
+                    let f: extern "C" fn(i32) = std::mem::transmute(old.sa_sigaction);
+                    f(sig);
+                }
+            }
+            _ => {
+                libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+            }
+        }
+    }
 }

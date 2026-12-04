@@ -49,3 +49,34 @@ pub fn SetRect(
     .unwrap();
     true
 }
+
+#[win32_derive::dllexport]
+pub fn IntersectRect(
+    ctx: &mut Context,
+    lprcDst: Ptr<RECT>,
+    lprcSrc1: Ptr<RECT>,
+    lprcSrc2: Ptr<RECT>,
+) -> bool {
+    let (Some(a), Some(b)) = (lprcSrc1.read(&ctx.memory), lprcSrc2.read(&ctx.memory)) else {
+        return false;
+    };
+    let r = RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    let empty = r.left >= r.right || r.top >= r.bottom;
+    let r = if empty {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        }
+    } else {
+        r
+    };
+    lprcDst.write(&mut ctx.memory, r);
+    !empty
+}

@@ -40,6 +40,13 @@ pub fn round_to_page(size: u32) -> u32 {
 }
 
 impl Mappings {
+    pub const fn new() -> Self {
+        Mappings {
+            mappings: Vec::new(),
+            limit: 0,
+        }
+    }
+
     /// Mappings within the first `limit` bytes only (the guest memory's size).
     pub fn set_limit(&mut self, limit: usize) {
         self.limit = limit.min(u32::MAX as usize) as u32;
@@ -90,6 +97,11 @@ impl Mappings {
             }
             None => false,
         }
+    }
+
+    /// Whether a mapping of `size` bytes fits (alloc would panic otherwise).
+    pub fn has_room(&self, size: u32) -> bool {
+        self.limit == 0 || self.largest_free().is_some_and(|(_, free)| free >= size)
     }
 
     /// The largest free range, as (address, size), or None if nothing is free.

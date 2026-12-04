@@ -265,3 +265,72 @@ pub fn RegOpenKeyExW(
 ) -> u32 /* WIN32_ERROR */ {
     ERROR_FILE_NOT_FOUND
 }
+
+// --- unimplemented (generated: Warcraft II Remastered's imports) ---
+// Each reports the call and returns its failure value, or succeeds silently where doing
+// nothing is right.
+
+#[win32_derive::dllexport]
+pub fn RegCreateKeyExA(
+    _ctx: &mut Context,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
+    a4: u32,
+    a5: u32,
+    a6: u32,
+    a7: u32,
+    a8: u32,
+) -> u32 {
+    crate::unimplemented_call!(
+        "advapi32!RegCreateKeyExA",
+        0x5u32,
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8
+    )
+}
+
+#[win32_derive::dllexport]
+pub fn RegDeleteValueA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
+    crate::unimplemented_call!("advapi32!RegDeleteValueA", 0x2u32, a0, a1)
+}
+
+#[win32_derive::dllexport]
+pub fn RegFlushKey(_ctx: &mut Context, _a0: u32) -> u32 {
+    0x0
+}
+
+#[win32_derive::dllexport]
+pub fn RegGetValueW(
+    _ctx: &mut Context,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
+    a4: u32,
+    a5: u32,
+    a6: u32,
+) -> u32 {
+    crate::unimplemented_call!("advapi32!RegGetValueW", 0x2u32, a0, a1, a2, a3, a4, a5, a6)
+}
+
+#[win32_derive::dllexport]
+pub fn RegSetValueExA(
+    _ctx: &mut Context,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
+    a4: u32,
+    a5: u32,
+) -> u32 {
+    crate::unimplemented_call!("advapi32!RegSetValueExA", 0x5u32, a0, a1, a2, a3, a4, a5)
+}

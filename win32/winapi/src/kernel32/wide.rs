@@ -18,13 +18,13 @@ const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const INVALID_FILE_ATTRIBUTES: u32 = 0xffff_ffff;
 const ERROR_INVALID_HANDLE: u32 = 6;
 
-fn wstr(ctx: &Context, p: Ptr<u16>) -> String {
+pub(super) fn wstr(ctx: &Context, p: Ptr<u16>) -> String {
     ctx.memory.read_wstr(p.addr).to_string_lossy()
 }
 
 /// Write `s` plus a terminator into a buffer of `size` units, GetCurrentDirectory-style:
 /// returns the length written, or the size needed (with terminator) if it doesn't fit.
-fn put_wstr(ctx: &mut Context, buf: Ptr<u16>, size: u32, s: &str) -> u32 {
+pub(super) fn put_wstr(ctx: &mut Context, buf: Ptr<u16>, size: u32, s: &str) -> u32 {
     let units: Vec<u16> = s.encode_utf16().collect();
     if (size as usize) < units.len() + 1 {
         return units.len() as u32 + 1;
@@ -66,7 +66,7 @@ pub fn SetCurrentDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     )
 }
 
-fn file_attributes(name: &str) -> u32 {
+pub(super) fn file_attributes(name: &str) -> u32 {
     let path = resolve_path(name);
     if !host::fs::exists(&path) {
         set_last_error(2); // ERROR_FILE_NOT_FOUND
@@ -230,7 +230,7 @@ pub struct WIN32_FIND_DATAW {
     cAlternateFileName: [u16; 14],
 }
 
-fn find_data_w(entry: &FindEntry) -> WIN32_FIND_DATAW {
+pub(super) fn find_data_w(entry: &FindEntry) -> WIN32_FIND_DATAW {
     let mut cFileName = [0u16; 260];
     for (i, u) in entry.name.encode_utf16().take(259).enumerate() {
         cFileName[i] = u;
@@ -302,10 +302,8 @@ pub fn GetEnvironmentVariableW(
     lpBuffer: Ptr<u16>,
     nSize: u32,
 ) -> u32 {
-    // The guest's environment is just what's passed as THESEUS_ENV_<name> (see host::env_var);
-    // the host's own variables (PATH, TEMP...) mean nothing to Windows code.
     let name = ctx.memory.read_wstr(lpName.addr).to_string_lossy();
-    let Some(value) = host::env_var(&format!("THESEUS_ENV_{name}")) else {
+    let Some(value) = super::env_get(&name) else {
         set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
         return 0;
     };

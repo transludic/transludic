@@ -166,6 +166,8 @@ pub fn run(
     // The guest memory: 1 GB, or what the program was built with (runtime GUEST_SIZE).
     let memory_size = runtime::GUEST_SIZE;
     let mut memory = Memory::leak_new(memory_size);
+    #[cfg(target_os = "linux")]
+    crate::crash::guard_guest(&memory);
     kernel32::init_state(exe.base, exe.resources.clone());
 
     let mut regs = Regs::default();
@@ -203,7 +205,7 @@ pub fn run(
 
     register();
     let mut lock = kernel32::lock();
-    lock.mappings = mappings;
+    *kernel32::mappings() = mappings;
     let mut ctx = Context::new(
         CPU::default(),
         lock.objects
@@ -228,10 +230,10 @@ pub fn run(
     }
     lock.init_process(&mut ctx);
     drop(lock);
+    kernel32::set_startup_dir();
     #[cfg(feature = "x64")]
     crate::data_imports::bind(&mut ctx);
-    #[cfg(feature = "x64")]
-    if ctx.cpu.long_mode() {
+    {
         let bases: Vec<u32> = all.iter().map(|m| m.base).collect();
         kernel32::init_static_tls(&mut ctx, &bases);
         kernel32::run_tls_callbacks(&mut ctx, 1); // DLL_PROCESS_ATTACH

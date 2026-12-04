@@ -413,7 +413,10 @@ pub fn GetDiskFreeSpaceW(
 }
 
 #[win32_derive::dllexport]
-pub fn SetEnvironmentVariableW(_ctx: &mut Context, _lpName: u32, _lpValue: u32) -> bool {
+pub fn SetEnvironmentVariableW(ctx: &mut Context, lpName: u32, lpValue: u32) -> bool {
+    let name = ctx.memory.read_wstr(lpName).to_string_lossy();
+    let value = (lpValue != 0).then(|| ctx.memory.read_wstr(lpValue).to_string_lossy());
+    super::env_set(&name, value);
     true
 }
 

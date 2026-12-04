@@ -6,35 +6,88 @@ use std::cell::RefCell;
 
 use runtime::Memory;
 
+/// A heap: blocks carved from segments of guest memory. It starts with one segment and, when
+/// a block doesn't fit, maps another (at least `grow` bytes) wherever the guest memory has
+/// room, so its reservation follows what the program uses rather than a guess made up front
+/// (the guest memory's size, runtime GUEST_SIZE, must cover every heap's reservation).
 #[derive(Default)]
 pub struct Heap {
-    #[allow(unused)]
+    /// The first segment's address, which is also the heap's handle.
     pub addr: u32,
-    pub size: u32,
+    desc: String,
+    grow: u32,
+    segments: RefCell<Vec<std::ops::Range<u32>>>,
     freelist: RefCell<FreeList>,
 }
 
 impl Heap {
+    /// A heap of one fixed range (no growth).
     pub fn new(addr: u32, size: u32) -> Self {
         Heap {
             addr,
-            size,
+            desc: String::new(),
+            grow: 0,
+            segments: RefCell::new(vec![addr..addr + size]),
             freelist: RefCell::new(FreeList::new(addr, size)),
         }
     }
 
-    fn range(&self) -> std::ops::Range<u32> {
-        self.addr..self.addr + self.size
+    /// A heap mapped as `desc` with a first segment of `size` bytes, which grows by segments of
+    /// at least `grow` bytes.
+    pub fn create(desc: &str, size: u32, grow: u32) -> Self {
+        let size = runtime::round_to_page(size.max(0x1000));
+        let addr = crate::kernel32::mappings().alloc_heap(desc.into(), size);
+        Heap {
+            grow,
+            desc: desc.into(),
+            ..Heap::new(addr, size)
+        }
     }
 
     pub fn alloc(&self, mem: &mut Memory, size: u32) -> u32 {
-        self.try_alloc(mem, size)
-            .unwrap_or_else(|| panic!("heap size {:x} oom {:x}", self.size, size))
+        self.try_alloc(mem, size).unwrap_or_else(|| {
+            panic!(
+                "heap {:#x} ({}) out of memory for {size:#x} bytes",
+                self.addr, self.desc
+            )
+        })
     }
 
-    /// `alloc`, or None when the heap is full (malloc's NULL).
+    /// `alloc`, or None when the heap is full and can't grow (malloc's NULL).
     pub fn try_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
-        self.freelist.borrow_mut().alloc(mem, size)
+        if let Some(addr) = self.freelist.borrow_mut().alloc(mem, size) {
+            return Some(addr);
+        }
+        if self.grow == 0 {
+            return None;
+        }
+        // A segment holding the block with its header and alignment, whatever the free list's
+        // leftovers: blocks don't span segments unless they happen to be adjacent.
+        let need = size.checked_add(4 + 2 * ALIGN)?;
+        let seg = runtime::round_to_page(need.max(self.grow));
+        let addr = {
+            let mut mappings = crate::kernel32::mappings();
+            if !mappings.has_room(seg) {
+                log::warn!(
+                    "heap {:#x} ({}): no guest memory left for a {} KB segment",
+                    self.addr,
+                    self.desc,
+                    seg >> 10
+                );
+                return None;
+            }
+            mappings.alloc_heap(self.desc.clone(), seg)
+        };
+        log::info!(
+            "heap {:#x} ({}): grew by {} KB at {addr:#x}",
+            self.addr,
+            self.desc,
+            seg >> 10
+        );
+        self.segments.borrow_mut().push(addr..addr + seg);
+        let mut freelist = self.freelist.borrow_mut();
+        freelist.add_segment(mem, addr, seg);
+        freelist.alloc(mem, size)
     }
 
     /// The size the block at `addr` was allocated with.
@@ -45,7 +98,8 @@ impl Heap {
     }
 
     pub fn free(&self, mem: &mut Memory, addr: u32) {
-        if !self.range().contains(&(addr - 4)) {
+        let at = addr.wrapping_sub(4);
+        if !self.segments.borrow().iter().any(|r| r.contains(&at)) {
             log::error!("free of addr not on heap");
             return;
         }
@@ -61,8 +115,9 @@ impl Heap {
 struct FreeList {
     nodes: Vec<FreeNode>,
     bins: std::collections::HashMap<u32, Vec<u32>>,
-    /// The heap's range, and the end of the highest block handed out so far, logged as it
-    /// grows (for sizing the guest memory per program: runtime GUEST_SIZE).
+    /// The heap's first address, its size (all segments), and the end of the highest block
+    /// handed out so far, logged as it grows (for sizing the guest memory per program: runtime
+    /// GUEST_SIZE).
     base: u32,
     size: u32,
     top: u32,
@@ -91,6 +146,15 @@ impl FreeList {
             size,
             top: addr,
         }
+    }
+
+    /// Another range of the heap's: free, after the blocks' alignment.
+    fn add_segment(&mut self, mem: &mut Memory, addr: u32, size: u32) {
+        let start = addr + (4u32.wrapping_sub(addr) & SLACK);
+        let size = (size - (start - addr)) & !SLACK;
+        self.size += size;
+        mem.write::<u32>(start, size);
+        self.release(mem, start);
     }
 
     fn alloc(&mut self, mem: &mut Memory, requested: u32) -> Option<u32> {
@@ -123,11 +187,11 @@ impl FreeList {
         }
         let end = addr + size;
         if end > self.top {
-            if (end - self.base) >> 24 != (self.top - self.base) >> 24 {
+            if (end >> 24) != (self.top >> 24) {
                 log::info!(
-                    "heap at {:#x}: in use up to {} MB of {} MB",
+                    "heap at {:#x}: in use up to {:#x} ({} MB reserved)",
                     self.base,
-                    (end - self.base) >> 20,
+                    end,
                     self.size >> 20
                 );
             }
@@ -411,5 +475,32 @@ mod tests {
 
         // B and C are still live.
         let _ = (b, c);
+    }
+
+    /// A heap that runs out maps another segment (where the guest memory has room) and keeps
+    /// handing out blocks; with no room left it fails like a full heap. The guest memory's
+    /// mappings are global, so this is the only test using them.
+    #[test]
+    fn grows_by_segments() {
+        let mut mem = Memory::leak_new(0x40_0000);
+        mem.null_page = false;
+        let mut m = runtime::Mappings::default();
+        m.set_limit(0x40_0000);
+        *crate::kernel32::mappings() = m;
+        crate::kernel32::mappings().alloc("low".into(), 0x1000);
+        let heap = Heap::create("test", 0x1000, 0x2000);
+        let a = heap.alloc(&mut mem, 0x800);
+        // Something else maps the memory after the first segment.
+        crate::kernel32::mappings().alloc("other".into(), 0x1000);
+        let b = heap.alloc(&mut mem, 0x1800);
+        assert!(b > a + 0x1000, "{a:#x} {b:#x}");
+        assert_eq!(heap.size(&mut mem, b), 0x1800);
+        heap.free(&mut mem, b);
+        assert_eq!(heap.alloc(&mut mem, 0x1800), b);
+        // A block larger than the growth step gets a segment of its own size.
+        let c = heap.alloc(&mut mem, 0x10000);
+        assert_eq!(heap.size(&mut mem, c), 0x10000);
+        // No room: None, not a panic.
+        assert!(heap.try_alloc(&mut mem, 0x40_0000).is_none());
     }
 }

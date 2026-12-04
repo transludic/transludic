@@ -1,6 +1,6 @@
 use runtime::Context;
 
-use crate::{Ptr, kernel32::lock, stub};
+use crate::{Ptr, kernel32, stub};
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 
@@ -48,8 +48,11 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
 }
 
 #[win32_derive::dllexport]
-pub fn SetEnvironmentVariableA(_ctx: &mut Context, _lpName: Ptr<u8>, _lpValue: Ptr<u8>) -> bool {
-    stub!(true)
+pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<u8>) -> bool {
+    let name = ctx.memory.read_str(lpName.addr).to_string();
+    let value = (lpValue.addr != 0).then(|| ctx.memory.read_str(lpValue.addr).to_string());
+    super::env_set(&name, value);
+    true
 }
 
 #[win32_derive::dllexport]
@@ -168,14 +171,14 @@ pub fn VirtualAlloc(
         return lpAddress.addr;
     }
     let size = (dwSize.max(1) + GRANULARITY - 1) & !(GRANULARITY - 1);
-    let mut k = lock();
-    let addr = find_aligned(&k.mappings, size);
+    let mut k = kernel32::mappings();
+    let addr = find_aligned(&k, size);
     let end = addr as usize + dwSize as usize;
     if end > ctx.memory.bytes.len() {
         log::warn!("VirtualAlloc({dwSize:#x}): out of guest memory");
         return 0;
     }
-    k.mappings.reserve(runtime::Mapping {
+    k.reserve(runtime::Mapping {
         desc: "VirtualAlloc".into(),
         addr,
         size,
@@ -199,7 +202,7 @@ pub fn VirtualFree(
         return true; // MEM_DECOMMIT: memory stays committed
     }
     // MEM_RELEASE frees a whole allocation, given its base address.
-    lock().mappings.remove(lpAddress.addr, "VirtualAlloc")
+    kernel32::mappings().remove(lpAddress.addr, "VirtualAlloc")
 }
 
 #[win32_derive::dllexport]
