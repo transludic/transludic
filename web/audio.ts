@@ -17,37 +17,136 @@ const Resampler = ${Resampler.toString()};
 class RingPlayer extends AudioWorkletProcessor {
   constructor(options) {
     super();
-    const { memory, counters, data, size, rate, channels } = options.processorOptions;
+    const { memory, counters, data, size, rate, channels, fade } = options.processorOptions;
     this.counters = new Int32Array(memory, counters, 3);
     this.samples = new Int16Array(memory, data, size >> 1);
     this.size = size;
     this.frameBytes = 2 * channels;
+    this.rate = rate;
     this.resampler = new Resampler(rate, sampleRate, channels);
     // The read counter as this player last left it: if it moved since, the page skipped the ring
     // ahead (resuming), and what the resampler holds from before doesn't lead into it.
     this.read = undefined;
-    this.stats = { frames: 0, audible: 0, underruns: 0 };
+    // Fading (fade: the default; ?audiofade=0 plays as before, for comparison). The program keeps
+    // the ring about THESEUS_AUDIO_MS (100 ms) ahead, topping it up as it is read; when it stops
+    // writing (a level loading synchronously), what is left runs out. Instead of cutting off
+    // mid-wave (a click), the player fades out over the last of it (below LOW), then holds what
+    // remains until the program has written RESUME again, and fades back in. Holding keeps the
+    // sound continuous: what plays next follows what played last. LOW and RESUME are at most 25
+    // and 50 ms, and at most a quarter and 60% of the program's lead (the ring's fill while
+    // playing, a slowly decaying maximum), so a smaller queue target still plays and resumes.
+    this.fade = fade;
+    this.gain = 0; // fades in at the start too
+    this.muted = true;
+    this.lowMax = rate * 0.025;
+    this.resumeMax = rate * 0.05;
+    this.lead = 0;
+    this.fadeIn = 1 / (sampleRate * 0.01);
+    // Holding: since when, and the fill then (with no lead known yet, at the start, a fill that
+    // stays put for 150 ms plays; and anything held 3 s plays, whatever it is).
+    this.heldSince = undefined;
+    this.waitAvail = 0;
+    this.waitSince = 0;
+    // The last output samples, which a cut-off decays from (a starve with nothing left to fade).
+    this.tail = [0, 0];
+    // frames played, frames with sound, underruns (quanta without enough to play), dropouts
+    // (episodes of silence for want of data), abrupt (dropouts that cut off sound mid-wave),
+    // starvedMs (their total time), longestMs (the longest).
+    this.stats = { frames: 0, audible: 0, underruns: 0, dropouts: 0, abrupt: 0, starvedMs: 0, longestMs: 0 };
+    this.starving = false;
+    this.starveStart = 0;
     this.lastReport = 0;
+  }
+  starve(out, n) {
+    // Silence for want of data: a decay from the last sample out (not a step), and the episode
+    // counted.
+    const st = this.stats;
+    st.underruns++;
+    if (!this.starving) {
+      this.starving = true;
+      this.starveStart = currentTime;
+      st.dropouts++;
+      if (Math.max(Math.abs(this.tail[0]), Math.abs(this.tail[1])) > 1 / 256) st.abrupt++;
+    }
+    const decay = this.fade ? Math.exp(-1 / (sampleRate * 0.002)) : 0;
+    for (let c = 0; c < out.length; c++) {
+      let v = this.tail[c] ?? 0;
+      const ch = out[c];
+      for (let i = 0; i < n; i++) ch[i] = v *= decay;
+      this.tail[c] = v;
+    }
+    this.gain = 0;
+    this.muted = true;
+  }
+  fed() {
+    if (!this.starving) return;
+    this.starving = false;
+    const ms = (currentTime - this.starveStart) * 1000;
+    this.stats.starvedMs += ms;
+    this.stats.longestMs = Math.max(this.stats.longestMs, Math.round(ms));
   }
   process(_inputs, outputs) {
     const out = outputs[0];
     const n = out[0].length;
     const rs = this.resampler;
     const read = Atomics.load(this.counters, ${READ}) >>> 0;
-    if (read !== this.read) rs.reset();
-    const avail = Math.floor(((Atomics.load(this.counters, ${WRITE}) - read) >>> 0) / this.frameBytes);
+    if (read !== this.read) {
+      rs.reset();
+      this.gain = 0;
+      this.muted = true;
+    }
+    const write = Atomics.load(this.counters, ${WRITE});
+    const avail = Math.floor(((write - read) >>> 0) / this.frameBytes);
     // The frames these n need, including the filter's lookahead past the last of them.
     const need = rs.need(n);
+    this.read = read;
     if (avail < need) {
-      // Underrun: play silence and wait for more, rather than repeat stale samples.
-      this.stats.underruns++;
-      for (const ch of out) ch.fill(0);
-      this.read = read;
+      // Underrun: silence, and wait for more, rather than repeat stale samples.
+      this.starve(out, n);
+    }
+    const low = this.lead ? Math.min(this.lowMax, this.lead * 0.25) : this.lowMax;
+    const resumeAt = this.lead ? Math.min(this.resumeMax, this.lead * 0.6) : this.resumeMax;
+    if (avail < need) {
+      // (Starved above.)
+    } else if (this.fade && this.muted && avail < need + resumeAt) {
+      // Holding after a fade (or at the start), until the program has written RESUME ahead.
+      this.heldSince ??= currentTime;
+      if (avail !== this.waitAvail) [this.waitAvail, this.waitSince] = [avail, currentTime];
+      const settled = !this.lead && currentTime - this.waitSince >= 0.15;
+      if (settled || currentTime - this.heldSince >= 3) this.muted = false;
+      else this.starve(out, n);
     } else {
+      this.muted = false;
+    }
+    if (!this.muted) this.heldSince = undefined;
+    if (avail >= need && !this.muted) {
+      this.fed();
       rs.push(this.samples, (read % this.size) >> 1, need, this.size >> 1, 1 / 32768);
-      const peak = rs.render(out, n);
+      let peak = rs.render(out, n);
       this.read = (read + need * this.frameBytes) >>> 0;
       Atomics.store(this.counters, ${READ}, this.read | 0);
+      if (this.fade) {
+        // Fade out while the ring runs low (the program stopped writing), in otherwise.
+        const left = avail - need;
+        this.lead = Math.max(left, this.lead * 0.998);
+        const target = left < low ? 0 : 1;
+        let g = this.gain;
+        if (g !== target || target !== 1) {
+          // Out within 60% of LOW (at most 15 ms), so it ends before the ring does.
+          const step = target ? this.fadeIn : -1 / Math.max(64, Math.min(sampleRate * 0.015, (0.6 * low * sampleRate) / this.rate));
+          peak = 0;
+          for (let i = 0; i < n; i++) {
+            g = Math.min(1, Math.max(0, g + step));
+            for (const ch of out) {
+              ch[i] *= g;
+              peak = Math.max(peak, Math.abs(ch[i]));
+            }
+          }
+          this.gain = g;
+          if (g === 0) this.muted = true; // faded out: hold the rest
+        }
+      }
+      for (let c = 0; c < out.length; c++) this.tail[c] = out[c][n - 1];
       this.stats.frames += n;
       if (peak > 1 / 256) this.stats.audible += n;
     }
@@ -66,8 +165,11 @@ let counters: Int32Array | undefined;
 /** Where to say what audio is doing: the page's console, visible on a tablet. */
 let report: (text: string) => void = console.log;
 
-/** Running totals from the worklet: frames played, frames with sound, underruns. */
-export const audioStats = { frames: 0, audible: 0, underruns: 0 };
+/** Running totals from the worklet (RingPlayer.stats): frames played, frames with sound,
+ * underruns (render quanta), dropouts, abrupt dropouts, starved time. */
+export const audioStats = { frames: 0, audible: 0, underruns: 0, dropouts: 0, abrupt: 0, starvedMs: 0, longestMs: 0 };
+/** ?audiofade=0: play as before fading (a dropout cuts off), for comparison. */
+const FADE = new URLSearchParams(location.search).get("audiofade") !== "0";
 
 function context(): AudioContext {
   if (!ctx) {
@@ -132,7 +234,7 @@ export async function openAudio(
   const node = new AudioWorkletNode(c, "ring-player", {
     numberOfInputs: 0,
     outputChannelCount: [2],
-    processorOptions: { memory: buffer, counters: countersAddr, data, size, rate, channels },
+    processorOptions: { memory: buffer, counters: countersAddr, data, size, rate, channels, fade: FADE },
   });
   node.port.onmessage = (e) => Object.assign(audioStats, e.data);
   node.onprocessorerror = () => report("audio: the player stopped with an error");
