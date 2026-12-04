@@ -208,7 +208,9 @@ pub fn run(
     *kernel32::mappings() = mappings;
     let mut ctx = Context::new(
         CPU::default(),
-        lock.objects.add(kernel32::Object::Thread).to_raw(),
+        lock.objects
+            .add(kernel32::Object::thread(1, false))
+            .to_raw(),
         1,
         memory,
         blocks,

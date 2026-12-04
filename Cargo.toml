@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+  "out/gl4test/prog",
+  "out/gl4test/gl4test",
   "out/dx/p/opengldrv",
   "out/dx/p/ipdrv",
   "out/dx/p/prog",
@@ -27,6 +29,7 @@ members = [
   "out/basicdd",
   "out/bench",
   "out/pathsft",
+  "out/threadsf",
   "out/pathsf",
   "out/pathsb",
   "out/benchfn",
@@ -143,3 +146,5 @@ debug = "line-tables-only"
 [profile.release.package.dxp_opengldrv]
 debug = "line-tables-only"
 
+[profile.release.package.gl4_gl4test]
+debug = "line-tables-only"

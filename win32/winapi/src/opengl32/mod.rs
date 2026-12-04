@@ -13,8 +13,8 @@ use std::sync::Mutex;
 mod egl;
 mod front;
 #[cfg(target_family = "wasm")]
-mod remote;
-mod render;
+pub(crate) mod remote;
+pub(crate) mod render;
 pub use front::*;
 use render::Renderer;
 
@@ -408,6 +408,10 @@ const GL_MAX_TEXTURE_UNITS_ARB: u32 = 0x84e2;
 /// no paletted textures, plain RGBA uploads.
 #[win32_derive::dllexport]
 pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::get_string(ctx, name);
+    }
+
     let i = name.wrapping_sub(GL_VENDOR) as usize;
     let text: &[u8] = match i {
         0 => b"Theseus\0",
@@ -431,6 +435,13 @@ pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
+    if crate::opengl32_core::active() {
+        let v = crate::opengl32_core::shared::get(pname).unwrap_or(vec![0.]);
+        for (i, x) in v.iter().enumerate() {
+            ctx.memory.write::<i32>(params + 4 * i as u32, *x as i32);
+        }
+        return;
+    }
     let v = match pname {
         GL_MAX_TEXTURE_SIZE => 2048,
         GL_MAX_TEXTURE_UNITS_ARB => 1,
@@ -470,6 +481,13 @@ fn get_values(
 
 #[win32_derive::dllexport]
 pub fn glGetFloatv(ctx: &mut Context, pname: u32, params: u32) {
+    if crate::opengl32_core::active() {
+        let v = crate::opengl32_core::shared::get(pname).unwrap_or(vec![0.]);
+        for (i, x) in v.iter().enumerate() {
+            ctx.memory.write::<f32>(params + 4 * i as u32, *x as f32);
+        }
+        return;
+    }
     get_values(ctx, pname, params, 4, |ctx, a, v| {
         ctx.memory.write::<f32>(a, v as f32)
     });
@@ -484,6 +502,13 @@ pub fn glGetDoublev(ctx: &mut Context, pname: u32, params: u32) {
 
 #[win32_derive::dllexport]
 pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
+    if crate::opengl32_core::active() {
+        let v = crate::opengl32_core::shared::get(pname).unwrap_or(vec![0.]);
+        for (i, x) in v.iter().enumerate() {
+            ctx.memory.write::<u8>(params + i as u32, (*x != 0.) as u8);
+        }
+        return;
+    }
     get_values(ctx, pname, params, 1, |ctx, a, v| {
         ctx.memory.write::<u8>(a, v as u8)
     });
@@ -491,6 +516,10 @@ pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
 
 #[win32_derive::dllexport]
 pub fn glGenTextures(ctx: &mut Context, n: i32, textures: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::gen_textures(ctx, n, textures);
+    }
+
     let mut s = STATE.lock().unwrap();
     for i in 0..n.max(0) as u32 {
         ctx.memory.write::<u32>(textures + 4 * i, s.next_texture);
@@ -505,6 +534,10 @@ pub fn glGetError(_ctx: &mut Context) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::is_enabled(cap);
+    }
+
     0
 }
 
@@ -553,12 +586,16 @@ pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
 
 #[win32_derive::dllexport]
 pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
+    crate::opengl32_core::make_current(hglrc);
     STATE.lock().unwrap().dc = if hglrc == 0 { 0 } else { hdc };
     true
 }
 
 #[win32_derive::dllexport]
 pub fn wglGetCurrentContext(_ctx: &mut Context) -> u32 {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::HGLRC_CORE;
+    }
     HGLRC
 }
 
@@ -572,10 +609,19 @@ pub fn wglShareLists(_ctx: &mut Context, a: u32, b: u32) -> bool {
     true
 }
 
-/// Extension entry points: none are advertised.
+/// Extension entry points: the core profile's (opengl32_core, when the program's layout has
+/// them); OpenGlDrv's GL 1.x path advertises no extensions.
 #[win32_derive::dllexport]
-pub fn wglGetProcAddress(_ctx: &mut Context, name: u32) -> u32 {
-    0
+pub fn wglGetProcAddress(ctx: &mut Context, name: u32) -> u32 {
+    if name < 0x1000 {
+        return 0;
+    }
+    let name = ctx.memory.read_str(name);
+    let addr = crate::opengl32_core::get_proc_address(&name);
+    if addr == 0 {
+        log::trace!("wglGetProcAddress({name}): not provided");
+    }
+    addr
 }
 
 #[win32_derive::dllexport]
@@ -647,7 +693,11 @@ pub fn glTexGenf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
 pub fn glTexGenfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glClearStencil(_ctx: &mut Context, a0: i32) {}
+pub fn glClearStencil(_ctx: &mut Context, a0: i32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::clear_stencil(a0);
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glLoadMatrixd(_ctx: &mut Context, a0: u32) {}
@@ -671,19 +721,31 @@ pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
 pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {}
 
 #[win32_derive::dllexport]
-pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {}
+pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::color_mask([a0 != 0, a1 != 0, a2 != 0, a3 != 0]);
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glShadeModel(_ctx: &mut Context, a0: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glFrontFace(_ctx: &mut Context, a0: u32) {}
+pub fn glFrontFace(_ctx: &mut Context, a0: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::front_face(a0);
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {}
 
 #[win32_derive::dllexport]
 pub fn glPixelStorei(_ctx: &mut Context, pname: u32, value: i32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::pixel_store(pname, value);
+    }
+
     front::pixel_store(pname, value);
 }
 
@@ -701,6 +763,12 @@ pub fn glReadPixels(
     ty: u32,
     pixels: u32,
 ) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::read_pixels(
+            ctx, x, y, width, height, format, ty, pixels,
+        );
+    }
+
     front::read_pixels(ctx, x, y, width, height, format, ty, pixels);
 }
 
@@ -723,7 +791,11 @@ pub fn glFogfv(_ctx: &mut Context, a0: u32, a1: u32) {}
 pub fn glFogiv(_ctx: &mut Context, a0: u32, a1: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glLineWidth(_ctx: &mut Context, a0: f32) {}
+pub fn glLineWidth(_ctx: &mut Context, a0: f32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::line_width(a0);
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glPointSize(_ctx: &mut Context, a0: f32) {}
@@ -747,13 +819,25 @@ pub fn glPushClientAttrib(_ctx: &mut Context, a0: u32) {}
 pub fn glPopClientAttrib(_ctx: &mut Context) {}
 
 #[win32_derive::dllexport]
-pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {}
+pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::stencil_func(a0, a1, a2);
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::stencil_op(a0, a1, a2);
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glStencilMask(_ctx: &mut Context, a0: u32) {}
+pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::stencil_mask(a0);
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glLightModeli(_ctx: &mut Context, a0: u32, a1: i32) {}
@@ -834,7 +918,16 @@ pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {}
 // Without the x64 feature these are stubs (see front.rs's versions).
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]
-pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
+pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::tex_parameter(
+            None,
+            a0,
+            a1,
+            crate::opengl32_core::shared::TexParam::F(a2),
+        );
+    }
+}
 
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]
@@ -850,7 +943,11 @@ pub fn glPopMatrix(_ctx: &mut Context) {}
 
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]
-pub fn glDrawElements(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {}
+pub fn glDrawElements(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::draw_elements(_ctx, a0, a1, a2, a3, 1);
+    }
+}
 
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]

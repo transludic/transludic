@@ -125,6 +125,10 @@ impl<V> Handles<V> {
         self.map.iter().map(|(k, v)| (*k, v))
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (HANDLE, &mut V)> {
+        self.map.iter_mut().map(|(k, v)| (*k, v))
+    }
+
     pub fn remove(&mut self, handle: HANDLE) -> Option<V> {
         self.map.remove(&handle)
     }

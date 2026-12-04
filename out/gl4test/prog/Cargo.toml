@@ -1,0 +1,23 @@
+[package]
+name = "gl4_prog"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "gl4_prog"
+path = "src/main.rs"
+
+[dependencies]
+host = { workspace = true }
+runtime = { workspace = true }
+winapi = { workspace = true }
+gl4_gl4test = { path = "../gl4test" }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen = { workspace = true }
+
+[features]
+wasm_worker = ['host/wasm_worker']

@@ -545,8 +545,25 @@ pub fn SDL_FreeSurface(ctx: &mut Context, surface: u32) {
 
 // ---- OpenGL: opengl32's context, presented in the host window.
 
+/// SDL_GL_CONTEXT_MAJOR_VERSION, _MINOR_VERSION, _FLAGS, _PROFILE_MASK as the program set them:
+/// they pick opengl32's GL 1.x context or the 4.6 core profile (opengl32_core).
+static GL_CONTEXT_ATTRS: Mutex<[i32; 4]> = Mutex::new([2, 1, 0, 0]);
+
+fn gl_context_attr(attr: u32) -> Option<usize> {
+    match attr {
+        17 => Some(0),
+        18 => Some(1),
+        20 => Some(2),
+        21 => Some(3),
+        _ => None,
+    }
+}
+
 #[win32_derive::dllexport]
 pub fn SDL_GL_SetAttribute(_ctx: &mut Context, attr: u32, value: i32) -> i32 {
+    if let Some(i) = gl_context_attr(attr) {
+        GL_CONTEXT_ATTRS.lock().unwrap()[i] = value;
+    }
     0
 }
 
@@ -558,6 +575,9 @@ pub fn SDL_GL_GetAttribute(ctx: &mut Context, attr: u32, value: u32) -> i32 {
     // SDL_GLattr: RED/GREEN/BLUE/ALPHA_SIZE 0-3, BUFFER_SIZE 4, DOUBLEBUFFER 5, DEPTH_SIZE 6,
     // STENCIL_SIZE 7; the rest (accumulation, stereo, multisampling, profile) are 0.
     let v = match attr {
+        a if gl_context_attr(a).is_some() => {
+            GL_CONTEXT_ATTRS.lock().unwrap()[gl_context_attr(a).unwrap()]
+        }
         0..=3 => 8,
         4 => 32,
         5 => 1,
@@ -571,7 +591,17 @@ pub fn SDL_GL_GetAttribute(ctx: &mut Context, attr: u32, value: u32) -> i32 {
 
 #[win32_derive::dllexport]
 pub fn SDL_GL_CreateContext(ctx: &mut Context, window: u32) -> u32 {
-    crate::opengl32::wglCreateContext(ctx, 0)
+    let [major, minor, ..] = *GL_CONTEXT_ATTRS.lock().unwrap();
+    let hglrc = crate::opengl32_core::create_context(ctx, 0, major as u32, minor as u32);
+    // SDL makes the new context current.
+    crate::opengl32_core::make_current(hglrc);
+    hglrc
+}
+
+#[win32_derive::dllexport]
+pub fn SDL_GL_MakeCurrent(_ctx: &mut Context, window: u32, context: u32) -> i32 {
+    crate::opengl32_core::make_current(context);
+    0
 }
 
 #[win32_derive::dllexport]
@@ -591,7 +621,11 @@ pub fn SDL_GL_SwapWindow(ctx: &mut Context, window: u32) {
 #[win32_derive::dllexport]
 pub fn SDL_GL_GetProcAddress(ctx: &mut Context, proc: u32) -> u32 {
     let name = ctx.memory.read_str(proc);
-    let addr = crate::kernel32::lookup_export("opengl32", &name).unwrap_or(0);
+    // The core profile's entry points first (layouts with `dynamic opengl32_core`).
+    let addr = Some(crate::opengl32_core::get_proc_address(&name))
+        .filter(|&a| a != 0)
+        .or_else(|| crate::kernel32::lookup_export("opengl32", &name))
+        .unwrap_or(0);
     if addr == 0 {
         log::info!("SDL_GL_GetProcAddress({name}): not available");
     }
@@ -600,7 +634,11 @@ pub fn SDL_GL_GetProcAddress(ctx: &mut Context, proc: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn SDL_GL_ExtensionSupported(ctx: &mut Context, extension: u32) -> u32 {
-    // opengl32 reports no extensions.
+    // opengl32's GL 1.x context reports no extensions; the core profile its list.
+    if crate::opengl32_core::active() {
+        let name = ctx.memory.read_str(extension);
+        return crate::opengl32_core::has_extension(&name) as u32;
+    }
     0
 }
 

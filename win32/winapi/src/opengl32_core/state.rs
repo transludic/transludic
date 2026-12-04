@@ -1,0 +1,1611 @@
+//! The OpenGL 4.6 core-profile state, kept on the program's side, and its mapping onto GLES 3.0
+//! (WebGL2): the one backend opengl32's renderer drives (glow natively, the page's WebGL2 in the
+//! browser, see opengl32/remote.rs).
+//!
+//! - **Names** are the program's; each object keeps its backend object.
+//! - **DSA** (glCreate*, glNamed*, glTexture*, glVertexArray*) works by binding to edit: textures
+//!   on a scratch unit no program samples (SCRATCH_UNIT), buffers on COPY_WRITE_BUFFER (index
+//!   buffers on ELEMENT_ARRAY_BUFFER with no vertex array bound), framebuffers on
+//!   DRAW_FRAMEBUFFER. The bindings the program sees are kept here and put back lazily, before
+//!   the draws, clears and blits that depend on them (`prepare`).
+//! - **Buffers** keep a copy of their contents. WebGL2 fixes a buffer's type at its first binding
+//!   (index data or other data, spec 5.1), but DSA fills a buffer before its use is known, so the
+//!   backend buffer is made at first use, from the copy, as the kind that use needs (both kinds if
+//!   it is used both ways). Mapping (glMapNamedBufferRange) hands out guest memory and uploads
+//!   what was written at unmap (or at each draw, for persistent mappings).
+//! - **Vertex formats** follow GL 4.3's model (formats, binding points, buffers): emitted as
+//!   vertexAttrib(I)Pointer at draw time, only where they changed.
+//! - **Shaders** are translated to GLSL ES 3.00 (glsl.rs) at glCompileShader. Uniform locations,
+//!   attribute locations and block indices are answered from the translation (no waiting for the
+//!   page); layout(binding=) becomes glUniform1i/glUniformBlockBinding after linking.
+//! - **Framebuffer 0** is renderer's offscreen framebuffer (frames are shown from it at
+//!   SwapBuffers); viewports and scissor boxes on it are scaled like the GL 1.x path's.
+
+#![allow(clippy::too_many_arguments)]
+
+use super::glsl::{self, Stage, Translated};
+use crate::Context;
+use crate::opengl32::render::{Gl, Renderer};
+#[cfg(not(target_family = "wasm"))]
+use glow::HasContext;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+#[cfg(target_family = "wasm")]
+use crate::opengl32::remote::{
+    Buffer, Framebuffer, Handle as Sampler, Program, Renderbuffer, Shader, Texture,
+    UniformLocation, VertexArray,
+};
+#[cfg(not(target_family = "wasm"))]
+use glow::{
+    Buffer, Framebuffer, Program, Renderbuffer, Sampler, Shader, Texture, UniformLocation,
+    VertexArray,
+};
+
+// ---- Enums used here.
+pub const ARRAY_BUFFER: u32 = 0x8892;
+pub const ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
+pub const UNIFORM_BUFFER: u32 = 0x8a11;
+pub const PIXEL_UNPACK_BUFFER: u32 = 0x88ec;
+pub const PIXEL_PACK_BUFFER: u32 = 0x88eb;
+pub const COPY_WRITE_BUFFER: u32 = 0x8f37;
+pub const TEXTURE_2D: u32 = 0x0de1;
+pub const TEXTURE_3D: u32 = 0x806f;
+pub const TEXTURE_2D_ARRAY: u32 = 0x8c1a;
+pub const TEXTURE_CUBE_MAP: u32 = 0x8513;
+pub const TEXTURE0: u32 = 0x84c0;
+pub const FRAMEBUFFER: u32 = 0x8d40;
+pub const READ_FRAMEBUFFER: u32 = 0x8ca8;
+pub const DRAW_FRAMEBUFFER: u32 = 0x8ca9;
+pub const RENDERBUFFER: u32 = 0x8d41;
+pub const COLOR_ATTACHMENT0: u32 = 0x8ce0;
+pub const COLOR: u32 = 0x1800;
+pub const FLOAT: u32 = 0x1406;
+pub const UNSIGNED_BYTE: u32 = 0x1401;
+const VERTEX_SHADER: u32 = 0x8b31;
+const FRAGMENT_SHADER: u32 = 0x8b30;
+const STATIC_DRAW: u32 = 0x88e4;
+const DYNAMIC_DRAW: u32 = 0x88e8;
+const UNPACK_ALIGNMENT: u32 = 0x0cf5;
+
+/// The texture unit DSA edits textures on: past what we report as MAX_COMBINED_TEXTURE_IMAGE_UNITS
+/// (31) and within WebGL2's minimum of 32, so no program samples it.
+const SCRATCH_UNIT: u32 = 31;
+pub const MAX_ATTRIBS: usize = 16;
+
+/// Log a warning once per message.
+pub fn warn_once(msg: String) {
+    thread_local! {
+        static SEEN: std::cell::RefCell<HashSet<String>> = Default::default();
+    }
+    SEEN.with_borrow_mut(|s| {
+        if s.insert(msg.clone()) {
+            log::warn!("OpenGL core: {msg}");
+        }
+    });
+}
+
+/// Which backend buffer a use needs (WebGL2 buffer types).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Data,
+    Index,
+}
+
+pub struct Mapping {
+    pub offset: u32,
+    pub len: u32,
+    pub access: u32,
+}
+
+#[derive(Default)]
+pub struct Buf {
+    pub data: Vec<u8>,
+    data_be: Option<Buffer>,
+    index_be: Option<Buffer>,
+    usage: u32,
+    pub map: Option<Mapping>,
+    /// Guest memory mappings are handed out from (the buffer's size), made at the first map.
+    map_mem: u32,
+    map_cap: u32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Attrib {
+    pub enabled: bool,
+    pub size: i32,
+    pub ty: u32,
+    pub normalized: bool,
+    pub integer: bool,
+    pub offset: u32,
+    pub binding: u32,
+}
+
+impl Default for Attrib {
+    fn default() -> Self {
+        Attrib {
+            enabled: false,
+            size: 4,
+            ty: FLOAT,
+            normalized: false,
+            integer: false,
+            offset: 0,
+            binding: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Binding {
+    pub buffer: u32,
+    pub offset: u32,
+    pub stride: i32,
+    pub divisor: u32,
+}
+
+/// An attribute as last given to the backend.
+#[derive(Clone, Copy, PartialEq)]
+struct Emitted {
+    enabled: bool,
+    buffer: Option<Buffer>,
+    attrib: Attrib,
+    stride: i32,
+    offset: u32,
+    divisor: u32,
+}
+
+pub struct Vao {
+    be: Option<VertexArray>,
+    pub attribs: [Attrib; MAX_ATTRIBS],
+    pub bindings: [Binding; MAX_ATTRIBS],
+    pub element: u32,
+    emitted: [Option<Emitted>; MAX_ATTRIBS],
+    emitted_element: Option<Option<Buffer>>,
+}
+
+impl Vao {
+    fn new(be: Option<VertexArray>) -> Self {
+        Vao {
+            be,
+            attribs: std::array::from_fn(|i| Attrib {
+                binding: i as u32,
+                ..Default::default()
+            }),
+            bindings: [Binding::default(); MAX_ATTRIBS],
+            element: 0,
+            emitted: [None; MAX_ATTRIBS],
+            emitted_element: None,
+        }
+    }
+}
+
+pub struct Tex {
+    be: Texture,
+    pub target: u32,
+    pub ifmt: u32,
+    pub size: (i32, i32, i32),
+}
+
+#[derive(Default)]
+pub struct Fb {
+    be: Option<Framebuffer>,
+    /// Texture names at the color attachments (for integer formats, which glClear can't clear).
+    pub color: [u32; 8],
+}
+
+pub struct Sh {
+    pub kind: u32,
+    pub source: String,
+    pub translated: Option<Translated>,
+    pub ok: bool,
+    pub compiled: bool,
+    pub log: String,
+    be: Option<Shader>,
+}
+
+pub struct Loc {
+    be: Option<UniformLocation>,
+}
+
+pub struct Prog {
+    be: Program,
+    pub shaders: Vec<u32>,
+    pub linked: bool,
+    pub log: String,
+    locs: Vec<Option<Loc>>,
+    /// Uniform base names (and "name[0]") -> location; arrays take consecutive locations.
+    pub uniforms: HashMap<String, (i32, u32)>,
+    pub uniform_types: Vec<(String, u32, u32)>,
+    /// Uniform blocks: name, binding, std140 size.
+    pub blocks: Vec<(String, u32, u32)>,
+    pub attribs: HashMap<String, u32>,
+    bound_attribs: Vec<(String, u32)>,
+    frag_locs: Vec<(String, u32)>,
+    /// A fragment shader translated again for this program (glBindFragDataLocation).
+    own_frag: Option<Shader>,
+}
+
+pub struct Core {
+    next: u32,
+    pub buffers: HashMap<u32, Buf>,
+    pub textures: HashMap<u32, Tex>,
+    samplers: HashMap<u32, Sampler>,
+    pub fbs: HashMap<u32, Fb>,
+    rbs: HashMap<u32, Renderbuffer>,
+    pub vaos: HashMap<u32, Vao>,
+    pub shaders: HashMap<u32, Sh>,
+    pub programs: HashMap<u32, Prog>,
+    // What the program has bound.
+    pub program: u32,
+    pub vao: u32,
+    pub active_unit: u32,
+    pub unit_tex: HashMap<(u32, u32), u32>,
+    pub unit_sampler: HashMap<u32, u32>,
+    pub bound: HashMap<u32, u32>,
+    pub indexed: HashMap<(u32, u32), u32>,
+    pub draw_fb: u32,
+    pub read_fb: u32,
+    pub rb: u32,
+    pub viewport: [i32; 4],
+    pub scissor: [i32; 4],
+    pub caps: HashSet<u32>,
+    pub unpack: [i32; 6],
+    pub pack_alignment: i32,
+    pub clear_color: [f32; 4],
+    pub clear_depth: f32,
+    pub blend: [u32; 6],
+    pub depth_func: u32,
+    pub depth_mask: bool,
+    pub color_mask: [bool; 4],
+    pub cull_face: u32,
+    pub front_face: u32,
+    /// The guest strings handed out (glGetString, glGetStringi), by key.
+    pub strings: HashMap<(u32, u32), u32>,
+    // What the backend has bound (None: unknown).
+    be_program: Option<u32>,
+    be_vao: Option<u32>,
+    be_unit: Option<u32>,
+    be_draw_fb: Option<u32>,
+    be_read_fb: Option<u32>,
+    be_viewport_default: Option<bool>,
+    /// Buffers mapped with MAP_PERSISTENT_BIT: uploaded from guest memory before each draw.
+    persistent: BTreeSet<u32>,
+}
+
+/// Sized internal formats as GLES takes them: the format and type to upload with, bytes per
+/// pixel, and whether it's an integer format.
+pub fn es_format(ifmt: u32) -> Option<(u32, u32, u32, bool)> {
+    const RGBA: u32 = 0x1908;
+    const RGB: u32 = 0x1907;
+    const RG: u32 = 0x8227;
+    const RED: u32 = 0x1903;
+    const RED_INT: u32 = 0x8d94;
+    const RG_INT: u32 = 0x8228;
+    const RGBA_INT: u32 = 0x8d99;
+    const UB: u32 = UNSIGNED_BYTE;
+    Some(match ifmt {
+        0x8058 | 0x8c43 => (RGBA, UB, 4, false), // RGBA8, SRGB8_ALPHA8
+        0x8051 | 0x8c41 => (RGB, UB, 3, false),  // RGB8, SRGB8
+        0x822b => (RG, UB, 2, false),            // RG8
+        0x8229 => (RED, UB, 1, false),           // R8
+        0x8d62 => (RGB, 0x8363, 2, false),       // RGB565
+        0x8056 => (RGBA, 0x8033, 2, false),      // RGBA4
+        0x8057 => (RGBA, 0x8034, 2, false),      // RGB5_A1
+        0x8232 => (RED_INT, UB, 1, true),        // R8UI
+        0x8231 => (RED_INT, 0x1400, 1, true),    // R8I
+        0x8234 => (RED_INT, 0x1403, 2, true),    // R16UI
+        0x8236 => (RED_INT, 0x1405, 4, true),    // R32UI
+        0x8235 => (RED_INT, 0x1404, 4, true),    // R32I
+        0x8238 => (RG_INT, UB, 2, true),         // RG8UI
+        0x8d7c => (RGBA_INT, UB, 4, true),       // RGBA8UI
+        0x8d70 => (RGBA_INT, 0x1405, 16, true),  // RGBA32UI
+        0x822e => (RED, FLOAT, 4, false),        // R32F
+        0x8230 => (RG, FLOAT, 8, false),         // RG32F
+        0x8815 => (RGB, FLOAT, 12, false),       // RGB32F
+        0x8814 => (RGBA, FLOAT, 16, false),      // RGBA32F
+        0x822d => (RED, 0x140b, 2, false),       // R16F
+        0x881a => (RGBA, 0x140b, 8, false),      // RGBA16F
+        0x81a6 => (0x1902, 0x1405, 4, false),    // DEPTH_COMPONENT24
+        0x81a5 => (0x1902, 0x1403, 2, false),    // DEPTH_COMPONENT16
+        0x8cac => (0x1902, FLOAT, 4, false),     // DEPTH_COMPONENT32F
+        0x88f0 => (0x84f9, 0x84fa, 4, false),    // DEPTH24_STENCIL8
+        _ => return None,
+    })
+}
+
+/// A sized format for an unsized one (glTexImage2D's internalformat).
+pub fn sized(ifmt: u32) -> u32 {
+    match ifmt {
+        0x1908 | 4 => 0x8058,      // RGBA -> RGBA8
+        0x1907 | 3 => 0x8051,      // RGB -> RGB8
+        0x8227 | 2 => 0x822b,      // RG -> RG8
+        0x1903 | 1 => 0x8229,      // RED -> R8
+        0x1902 | 0x81a7 => 0x81a6, // DEPTH_COMPONENT(32) -> 24
+        0x84f9 => 0x88f0,          // DEPTH_STENCIL
+        0x8c40 => 0x8c41,          // SRGB -> SRGB8
+        0x8c42 => 0x8c43,          // SRGB_ALPHA
+        0x8f97 | 0x805b => 0x881a, // RGBA16 (unorm, not in ES) -> RGBA16F
+        0x8229 | 0x822a => 0x8229, // R16 -> R8 (precision loss)
+        f => f,
+    }
+}
+
+/// A client pixel layout: (channels, bytes per channel), or None (packed types: bytes per pixel
+/// in .1 with 0 channels).
+fn src_layout(format: u32, ty: u32) -> Option<(u32, u32)> {
+    let channels = match format {
+        0x1903 | 0x8d94 | 0x1902 | 0x1906 => 1, // RED(_INTEGER), DEPTH, ALPHA
+        0x8227 | 0x8228 | 0x84f9 => 2,          // RG(_INTEGER), DEPTH_STENCIL (packed below)
+        0x1907 | 0x80e0 | 0x8d98 => 3,          // RGB, BGR, RGB_INTEGER
+        0x1908 | 0x80e1 | 0x8d99 | 0x8d9b => 4, // RGBA, BGRA, RGBA(BGRA)_INTEGER
+        _ => return None,
+    };
+    let size = match ty {
+        0x1400 | 0x1401 => 1,
+        0x1402 | 0x1403 | 0x140b => 2,
+        0x1404 | 0x1405 | 0x1406 => 4,
+        // Packed: one value per pixel.
+        0x8367 | 0x8035 | 0x84fa => return Some((0, 4)), // 8_8_8_8_REV, 8_8_8_8, 24_8
+        0x8363 | 0x8033 | 0x8034 => return Some((0, 2)),
+        _ => return None,
+    };
+    Some((channels, size))
+}
+
+fn is_bgra(format: u32) -> bool {
+    matches!(format, 0x80e0 | 0x80e1 | 0x8d9b)
+}
+
+/// Pixels of one format and type made into what a GLES texture of `ifmt` takes, or None.
+fn convert(data: Vec<u8>, format: u32, ty: u32, ifmt: u32, n: usize) -> Option<Vec<u8>> {
+    let (es_fmt, es_ty, es_bpp, _) = es_format(ifmt)?;
+    if format == es_fmt && ty == es_ty {
+        return Some(data);
+    }
+    let (ch, size) = src_layout(format, ty)?;
+    if ch == 0 {
+        // BGRA with UNSIGNED_INT_8_8_8_8_REV is B,G,R,A bytes: as BGRA bytes.
+        if ty == 0x8367 && is_bgra(format) && es_ty == UNSIGNED_BYTE && es_bpp == 4 {
+            return convert(data, 0x80e1, UNSIGNED_BYTE, ifmt, n);
+        }
+        return (size == es_bpp).then_some(data);
+    }
+    let es_ch = match src_layout(es_fmt, es_ty) {
+        Some((c, _)) if c > 0 => c,
+        _ => return (ch * size == es_bpp).then_some(data),
+    };
+    if size != es_bpp / es_ch.max(1) {
+        // A different component type (e.g. floats into RGBA8): only when the bytes agree.
+        warn_once(format!(
+            "texture upload {format:#x}/{ty:#x} into {ifmt:#x}: component types differ"
+        ));
+        return (ch * size == es_bpp).then_some(data);
+    }
+    let (ch, es_ch, size) = (ch as usize, es_ch as usize, size as usize);
+    let mut out = vec![0u8; n * es_ch * size];
+    let one = if size == 1 { 0xff } else { 0 };
+    for p in 0..n {
+        let src = &data[p * ch * size..][..ch * size];
+        let dst = &mut out[p * es_ch * size..][..es_ch * size];
+        for c in 0..es_ch {
+            let sc = if is_bgra(format) && c < 3 && ch >= 3 {
+                2 - c
+            } else {
+                c
+            };
+            if sc < ch {
+                dst[c * size..][..size].copy_from_slice(&src[sc * size..][..size]);
+            } else if c == 3 {
+                dst[c * size..][..size].fill(one);
+            }
+        }
+    }
+    Some(out)
+}
+
+impl Core {
+    pub fn new(r: &Renderer) -> Self {
+        unsafe {
+            #[cfg(target_family = "wasm")]
+            r.gl.core_profile();
+            // Uploads are packed here (the program's row length and alignment are applied
+            // reading its memory).
+            r.gl.pixel_store_i32(UNPACK_ALIGNMENT, 1);
+        }
+        let mut vaos = HashMap::new();
+        vaos.insert(0, Vao::new(None));
+        let mut fbs = HashMap::new();
+        fbs.insert(0, Fb::default());
+        let (w, h) = (r.width as i32, r.height as i32);
+        Core {
+            next: 1,
+            buffers: HashMap::new(),
+            textures: HashMap::new(),
+            samplers: HashMap::new(),
+            fbs,
+            rbs: HashMap::new(),
+            vaos,
+            shaders: HashMap::new(),
+            programs: HashMap::new(),
+            program: 0,
+            vao: 0,
+            active_unit: 0,
+            unit_tex: HashMap::new(),
+            unit_sampler: HashMap::new(),
+            bound: HashMap::new(),
+            indexed: HashMap::new(),
+            draw_fb: 0,
+            read_fb: 0,
+            rb: 0,
+            viewport: [0, 0, w, h],
+            scissor: [0, 0, w, h],
+            caps: HashSet::from([0x0bd0]), // DITHER
+            unpack: [4, 0, 0, 0, 0, 0],
+            pack_alignment: 4,
+            clear_color: [0.; 4],
+            clear_depth: 1.,
+            blend: [1, 0, 1, 0, 0x8006, 0x8006], // ONE ZERO ONE ZERO ADD ADD
+            depth_func: 0x0201,
+            depth_mask: true,
+            color_mask: [true; 4],
+            cull_face: 0x0405,
+            front_face: 0x0901,
+            strings: HashMap::new(),
+            be_program: None,
+            be_vao: None,
+            be_unit: None,
+            be_draw_fb: None,
+            be_read_fb: None,
+            be_viewport_default: None,
+            persistent: BTreeSet::new(),
+        }
+    }
+
+    pub fn name(&mut self) -> u32 {
+        let n = self.next;
+        self.next += 1;
+        n
+    }
+
+    // ---- Buffers.
+
+    pub fn new_buffer(&mut self) -> u32 {
+        let n = self.name();
+        self.buffers.insert(n, Buf::default());
+        n
+    }
+
+    /// The backend buffer of `name` for a use of this kind, made (from the copy) if needed.
+    fn be_buffer(&mut self, gl: &Gl, name: u32, kind: Kind) -> Option<Buffer> {
+        let vao_be = self.vaos.get(&self.vao).and_then(|v| v.be);
+        let b = self.buffers.get_mut(&name)?;
+        let slot = match kind {
+            Kind::Data => &mut b.data_be,
+            Kind::Index => &mut b.index_be,
+        };
+        if let Some(h) = *slot {
+            return Some(h);
+        }
+        unsafe {
+            let h = gl.create_buffer().ok()?;
+            let usage = if b.usage == 0 { DYNAMIC_DRAW } else { b.usage };
+            match kind {
+                Kind::Data => {
+                    gl.bind_buffer(ARRAY_BUFFER, Some(h));
+                    gl.buffer_data_u8_slice(ARRAY_BUFFER, &b.data, usage);
+                }
+                Kind::Index => {
+                    // Not into the bound vertex array's element binding.
+                    gl.bind_vertex_array(None);
+                    gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(h));
+                    gl.buffer_data_u8_slice(ELEMENT_ARRAY_BUFFER, &b.data, usage);
+                    self.be_vao = None;
+                    let _ = vao_be;
+                }
+            }
+            *slot = Some(h);
+            Some(h)
+        }
+    }
+
+    /// Send `data[offset..offset + len]` of a buffer's copy to its backend buffers (or all of it
+    /// with `whole`, after the size changed).
+    fn upload_buffer(&mut self, gl: &Gl, name: u32, offset: usize, len: usize, whole: bool) {
+        let Some(b) = self.buffers.get(&name) else {
+            return;
+        };
+        let usage = if b.usage == 0 { DYNAMIC_DRAW } else { b.usage };
+        let end = (offset + len).min(b.data.len());
+        if !whole && offset >= end {
+            return;
+        }
+        unsafe {
+            if let Some(h) = b.data_be {
+                gl.bind_buffer(COPY_WRITE_BUFFER, Some(h));
+                if whole {
+                    gl.buffer_data_u8_slice(COPY_WRITE_BUFFER, &b.data, usage);
+                } else {
+                    gl.buffer_sub_data_u8_slice(
+                        COPY_WRITE_BUFFER,
+                        offset as i32,
+                        &b.data[offset..end],
+                    );
+                }
+            }
+            if let Some(h) = b.index_be {
+                gl.bind_vertex_array(None);
+                gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(h));
+                if whole {
+                    gl.buffer_data_u8_slice(ELEMENT_ARRAY_BUFFER, &b.data, usage);
+                } else {
+                    gl.buffer_sub_data_u8_slice(
+                        ELEMENT_ARRAY_BUFFER,
+                        offset as i32,
+                        &b.data[offset..end],
+                    );
+                }
+                self.be_vao = None;
+            }
+        }
+    }
+
+    /// glBufferData/glBufferStorage/glNamedBuffer{Data,Storage}.
+    pub fn buffer_data(&mut self, gl: &Gl, name: u32, data: Vec<u8>, usage: u32) {
+        let Some(b) = self.buffers.get_mut(&name) else {
+            return warn_once(format!("buffer data for unknown buffer {name}"));
+        };
+        b.data = data;
+        b.usage = match usage {
+            0x88e0..=0x88ea => usage,
+            // glBufferStorage flags: dynamic if the program will change it.
+            f if f & (0x100 | 0x2) != 0 => DYNAMIC_DRAW, // DYNAMIC_STORAGE_BIT, MAP_WRITE_BIT
+            _ => STATIC_DRAW,
+        };
+        self.upload_buffer(gl, name, 0, 0, true);
+    }
+
+    pub fn buffer_sub_data(&mut self, gl: &Gl, name: u32, offset: usize, data: &[u8]) {
+        let Some(b) = self.buffers.get_mut(&name) else {
+            return warn_once(format!("buffer sub data for unknown buffer {name}"));
+        };
+        let Some(dst) = b.data.get_mut(offset..offset + data.len()) else {
+            return warn_once(format!("buffer {name}: sub data past its end"));
+        };
+        dst.copy_from_slice(data);
+        self.upload_buffer(gl, name, offset, data.len(), false);
+    }
+
+    pub fn copy_buffer(&mut self, gl: &Gl, src: u32, dst: u32, so: usize, d_o: usize, n: usize) {
+        let Some(bytes) = self.buffers.get(&src).and_then(|b| b.data.get(so..so + n)) else {
+            return;
+        };
+        let bytes = bytes.to_vec();
+        self.buffer_sub_data(gl, dst, d_o, &bytes);
+    }
+
+    pub fn delete_buffer(&mut self, gl: &Gl, name: u32) {
+        if let Some(b) = self.buffers.remove(&name) {
+            unsafe {
+                for h in [b.data_be, b.index_be].into_iter().flatten() {
+                    gl.delete_buffer(h);
+                }
+            }
+            self.persistent.remove(&name);
+        }
+    }
+
+    /// glMap(Named)BufferRange: guest memory holding the range (its current contents unless
+    /// the program said they may be discarded).
+    pub fn map(&mut self, ctx: &mut Context, name: u32, offset: u32, len: u32, access: u32) -> u32 {
+        let Some(b) = self.buffers.get_mut(&name) else {
+            return 0;
+        };
+        if offset as usize + len as usize > b.data.len() || b.map.is_some() {
+            warn_once(format!("buffer {name}: bad map {offset}+{len}"));
+            return 0;
+        }
+        let size = b.data.len() as u32;
+        if b.map_cap < size {
+            let heap = &crate::kernel32::lock().process_heap;
+            if b.map_mem != 0 {
+                heap.free(&mut ctx.memory, b.map_mem);
+            }
+            b.map_mem = heap.alloc(&mut ctx.memory, size.max(4));
+            b.map_cap = size;
+        }
+        let addr = b.map_mem + offset;
+        const INVALIDATE: u32 = 0x4 | 0x8;
+        if access & INVALIDATE == 0 || access & 1 != 0 {
+            ctx.memory[addr..][..len as usize]
+                .copy_from_slice(&b.data[offset as usize..][..len as usize]);
+        }
+        b.map = Some(Mapping {
+            offset,
+            len,
+            access,
+        });
+        if access & 0x40 != 0 {
+            self.persistent.insert(name);
+        }
+        addr
+    }
+
+    /// Take what the program wrote into a mapped range (`offset`/`len` relative to the buffer).
+    pub fn take_mapped(&mut self, ctx: &Context, gl: &Gl, name: u32, offset: u32, len: u32) {
+        let Some(b) = self.buffers.get_mut(&name) else {
+            return;
+        };
+        let (o, n) = (offset as usize, len as usize);
+        if o + n > b.data.len() || b.map_mem == 0 {
+            return;
+        }
+        let src = &ctx.memory[b.map_mem + offset..][..n];
+        if b.data[o..o + n] == *src {
+            return;
+        }
+        b.data[o..o + n].copy_from_slice(src);
+        self.upload_buffer(gl, name, o, n, false);
+    }
+
+    pub fn unmap(&mut self, ctx: &Context, gl: &Gl, name: u32) -> bool {
+        let Some(m) = self.buffers.get_mut(&name).and_then(|b| b.map.take()) else {
+            return false;
+        };
+        self.persistent.remove(&name);
+        // MAP_WRITE_BIT without MAP_FLUSH_EXPLICIT_BIT: everything mapped may have changed.
+        if m.access & 0x2 != 0 && m.access & 0x10 == 0 {
+            self.take_mapped(ctx, gl, name, m.offset, m.len);
+        }
+        true
+    }
+
+    pub fn flush_mapped(&mut self, ctx: &Context, gl: &Gl, name: u32, offset: u32, len: u32) {
+        let Some(base) = self
+            .buffers
+            .get(&name)
+            .and_then(|b| b.map.as_ref())
+            .map(|m| m.offset)
+        else {
+            return;
+        };
+        self.take_mapped(ctx, gl, name, base + offset, len);
+    }
+
+    // ---- Vertex arrays.
+
+    pub fn new_vao(&mut self, gl: &Gl) -> u32 {
+        let n = self.name();
+        let be = unsafe { gl.create_vertex_array().ok() };
+        self.vaos.insert(n, Vao::new(be));
+        n
+    }
+
+    pub fn delete_vao(&mut self, gl: &Gl, name: u32) {
+        if name == 0 {
+            return;
+        }
+        if let Some(v) = self.vaos.remove(&name) {
+            if let Some(be) = v.be {
+                unsafe { gl.delete_vertex_array(be) };
+            }
+            if self.vao == name {
+                self.vao = 0;
+            }
+            self.be_vao = None;
+        }
+    }
+
+    // ---- Textures.
+
+    pub fn new_texture(&mut self, gl: &Gl, target: u32) -> u32 {
+        let n = self.name();
+        if let Ok(be) = unsafe { gl.create_texture() } {
+            self.textures.insert(
+                n,
+                Tex {
+                    be,
+                    target,
+                    ifmt: 0,
+                    size: (0, 0, 0),
+                },
+            );
+        }
+        n
+    }
+
+    fn set_unit(&mut self, gl: &Gl, unit: u32) {
+        if self.be_unit != Some(unit) {
+            unsafe { gl.active_texture(TEXTURE0 + unit) };
+            self.be_unit = Some(unit);
+        }
+    }
+
+    /// Bind a texture for editing (on the scratch unit); its target.
+    pub fn edit_texture(&mut self, gl: &Gl, name: u32) -> Option<u32> {
+        let (be, target) = {
+            let t = self.textures.get(&name)?;
+            (t.be, if t.target == 0 { TEXTURE_2D } else { t.target })
+        };
+        self.set_unit(gl, SCRATCH_UNIT);
+        unsafe { gl.bind_texture(target, Some(be)) };
+        Some(target)
+    }
+
+    /// glBindTexture on a unit (glBindTextureUnit, or the active one).
+    pub fn bind_texture(&mut self, gl: &Gl, unit: u32, target: Option<u32>, name: u32) {
+        if name == 0 {
+            let targets = match target {
+                Some(t) => vec![t],
+                None => vec![TEXTURE_2D, TEXTURE_3D, TEXTURE_2D_ARRAY, TEXTURE_CUBE_MAP],
+            };
+            self.set_unit(gl, unit);
+            for t in targets {
+                if self.unit_tex.remove(&(unit, t)).is_some() {
+                    unsafe { gl.bind_texture(t, None) };
+                }
+            }
+            return;
+        }
+        let Some(t) = self.textures.get_mut(&name) else {
+            return warn_once(format!("bind of unknown texture {name}"));
+        };
+        if t.target == 0 {
+            t.target = target.unwrap_or(TEXTURE_2D);
+        }
+        let (be, target) = (t.be, t.target);
+        self.set_unit(gl, unit);
+        unsafe { gl.bind_texture(target, Some(be)) };
+        self.unit_tex.insert((unit, target), name);
+    }
+
+    pub fn delete_texture(&mut self, gl: &Gl, name: u32) {
+        if let Some(t) = self.textures.remove(&name) {
+            unsafe { gl.delete_texture(t.be) };
+            self.unit_tex.retain(|_, n| *n != name);
+        }
+    }
+
+    pub fn tex_storage(
+        &mut self,
+        gl: &Gl,
+        name: u32,
+        levels: i32,
+        ifmt: u32,
+        w: i32,
+        h: i32,
+        d: i32,
+    ) {
+        let Some(target) = self.edit_texture(gl, name) else {
+            return;
+        };
+        let ifmt = sized(ifmt);
+        if es_format(ifmt).is_none() {
+            warn_once(format!("texture format {ifmt:#x} not in WebGL2"));
+        }
+        unsafe {
+            if target == TEXTURE_3D || target == TEXTURE_2D_ARRAY {
+                gl.tex_storage_3d(target, levels, ifmt, w, h, d);
+            } else {
+                gl.tex_storage_2d(target, levels, ifmt, w, h);
+            }
+        }
+        let t = self.textures.get_mut(&name).unwrap();
+        (t.ifmt, t.size) = (ifmt, (w, h, d));
+    }
+
+    /// Pixels the program passes (from its memory, or from the bound PIXEL_UNPACK_BUFFER at an
+    /// offset), read with its unpack state (row length, skips, alignment), packed tightly and
+    /// made into what GLES takes for `ifmt`.
+    pub fn read_pixels_in(
+        &self,
+        ctx: &Context,
+        w: i32,
+        h: i32,
+        d: i32,
+        format: u32,
+        ty: u32,
+        ifmt: u32,
+        pixels: u32,
+    ) -> Option<Vec<u8>> {
+        let (ch, size) = src_layout(format, ty).or_else(|| {
+            warn_once(format!("texture upload format {format:#x} type {ty:#x}"));
+            None
+        })?;
+        let bpp = if ch == 0 { size } else { ch * size } as usize;
+        let [align, row_len, skip_rows, skip_px, img_h, skip_img] = self.unpack.map(|v| v as usize);
+        let (w, h, d) = (w.max(0) as usize, h.max(0) as usize, d.max(1) as usize);
+        let row_px = if row_len > 0 { row_len } else { w };
+        let stride = (row_px * bpp).div_ceil(align.max(1)) * align.max(1);
+        let img_rows = if img_h > 0 { img_h } else { h };
+        let mut out = Vec::with_capacity(w * h * d * bpp);
+        let pbo = self.bound.get(&PIXEL_UNPACK_BUFFER).copied().unwrap_or(0);
+        let src: &[u8] = if pbo != 0 {
+            let b = self.buffers.get(&pbo)?;
+            b.data.get(pixels as usize..)?
+        } else {
+            if pixels == 0 {
+                return None;
+            }
+            let need = ((skip_img + d - 1) * img_rows + skip_rows + h.max(1) - 1) * stride
+                + (skip_px + w) * bpp;
+            &ctx.memory[pixels..pixels + need as u32]
+        };
+        for z in 0..d {
+            for y in 0..h {
+                let at = ((skip_img + z) * img_rows + skip_rows + y) * stride + skip_px * bpp;
+                out.extend_from_slice(src.get(at..at + w * bpp)?);
+            }
+        }
+        convert(out, format, ty, ifmt, w * h * d)
+    }
+
+    // ---- Framebuffers.
+
+    pub fn new_fb(&mut self, gl: &Gl) -> u32 {
+        let n = self.name();
+        let be = unsafe { gl.create_framebuffer().ok() };
+        self.fbs.insert(
+            n,
+            Fb {
+                be,
+                ..Default::default()
+            },
+        );
+        n
+    }
+
+    fn be_fb(&self, r: &Renderer, name: u32) -> Option<Framebuffer> {
+        if name == 0 {
+            Some(r.frame_fbo())
+        } else {
+            self.fbs.get(&name).and_then(|f| f.be)
+        }
+    }
+
+    /// Bind a framebuffer for editing (as DRAW_FRAMEBUFFER).
+    pub fn edit_fb(&mut self, r: &Renderer, name: u32) -> bool {
+        let Some(be) = self.be_fb(r, name) else {
+            return false;
+        };
+        if self.be_draw_fb != Some(name) {
+            unsafe { r.gl.bind_framebuffer(DRAW_FRAMEBUFFER, Some(be)) };
+            self.be_draw_fb = Some(name);
+        }
+        true
+    }
+
+    pub fn delete_fb(&mut self, gl: &Gl, name: u32) {
+        if name == 0 {
+            return;
+        }
+        if let Some(f) = self.fbs.remove(&name) {
+            if let Some(be) = f.be {
+                unsafe { gl.delete_framebuffer(be) };
+            }
+            if self.draw_fb == name {
+                self.draw_fb = 0;
+            }
+            if self.read_fb == name {
+                self.read_fb = 0;
+            }
+            self.be_draw_fb = None;
+            self.be_read_fb = None;
+        }
+    }
+
+    pub fn new_rb(&mut self, gl: &Gl) -> u32 {
+        let n = self.name();
+        if let Ok(be) = unsafe { gl.create_renderbuffer() } {
+            self.rbs.insert(n, be);
+        }
+        n
+    }
+
+    pub fn rb_storage(&mut self, gl: &Gl, name: u32, samples: i32, ifmt: u32, w: i32, h: i32) {
+        let Some(&be) = self.rbs.get(&name) else {
+            return;
+        };
+        let ifmt = sized(ifmt);
+        unsafe {
+            gl.bind_renderbuffer(RENDERBUFFER, Some(be));
+            if samples > 0 {
+                #[cfg(not(target_family = "wasm"))]
+                gl.renderbuffer_storage_multisample(RENDERBUFFER, samples, ifmt, w, h);
+                #[cfg(target_family = "wasm")]
+                {
+                    warn_once("multisampled renderbuffers: single-sampled".into());
+                    gl.renderbuffer_storage(RENDERBUFFER, ifmt, w, h);
+                }
+            } else {
+                gl.renderbuffer_storage(RENDERBUFFER, ifmt, w, h);
+            }
+        }
+    }
+
+    pub fn delete_rb(&mut self, gl: &Gl, name: u32) {
+        if let Some(be) = self.rbs.remove(&name) {
+            unsafe { gl.delete_renderbuffer(be) };
+        }
+    }
+
+    pub fn fb_texture(&mut self, r: &Renderer, fb: u32, attachment: u32, tex: u32, level: i32) {
+        if !self.edit_fb(r, fb) {
+            return;
+        }
+        let (be, target) = match self.textures.get(&tex) {
+            Some(t) => (
+                Some(t.be),
+                if t.target == 0 { TEXTURE_2D } else { t.target },
+            ),
+            None => (None, TEXTURE_2D),
+        };
+        if target != TEXTURE_2D {
+            warn_once(format!("framebuffer attachment of a {target:#x} texture"));
+        }
+        unsafe {
+            r.gl.framebuffer_texture_2d(DRAW_FRAMEBUFFER, attachment, TEXTURE_2D, be, level)
+        };
+        let i = attachment.wrapping_sub(COLOR_ATTACHMENT0) as usize;
+        if let (Some(f), true) = (self.fbs.get_mut(&fb), i < 8) {
+            f.color[i] = tex;
+        }
+    }
+
+    pub fn fb_renderbuffer(&mut self, r: &Renderer, fb: u32, attachment: u32, rb: u32) {
+        if !self.edit_fb(r, fb) {
+            return;
+        }
+        let be = self.rbs.get(&rb).copied();
+        unsafe {
+            r.gl.framebuffer_renderbuffer(DRAW_FRAMEBUFFER, attachment, RENDERBUFFER, be)
+        };
+        let i = attachment.wrapping_sub(COLOR_ATTACHMENT0) as usize;
+        if let (Some(f), true) = (self.fbs.get_mut(&fb), i < 8) {
+            f.color[i] = 0;
+        }
+    }
+
+    /// Whether a framebuffer's first color attachment is an integer texture.
+    pub fn integer_color(&self, fb: u32) -> bool {
+        let tex = self.fbs.get(&fb).map_or(0, |f| f.color[0]);
+        self.textures
+            .get(&tex)
+            .and_then(|t| es_format(t.ifmt))
+            .is_some_and(|f| f.3)
+    }
+
+    // ---- Samplers.
+
+    pub fn new_sampler(&mut self, gl: &Gl) -> u32 {
+        let n = self.name();
+        if let Ok(be) = unsafe { gl.create_sampler() } {
+            self.samplers.insert(n, be);
+        }
+        n
+    }
+
+    pub fn sampler(&self, name: u32) -> Option<Sampler> {
+        self.samplers.get(&name).copied()
+    }
+
+    pub fn delete_sampler(&mut self, gl: &Gl, name: u32) {
+        if let Some(be) = self.samplers.remove(&name) {
+            unsafe { gl.delete_sampler(be) };
+        }
+    }
+
+    // ---- Shaders and programs.
+
+    pub fn new_shader(&mut self, kind: u32) -> u32 {
+        let n = self.name();
+        self.shaders.insert(
+            n,
+            Sh {
+                kind,
+                source: String::new(),
+                translated: None,
+                ok: false,
+                compiled: false,
+                log: String::new(),
+                be: None,
+            },
+        );
+        n
+    }
+
+    fn stage(kind: u32) -> Option<Stage> {
+        match kind {
+            VERTEX_SHADER => Some(Stage::Vertex),
+            FRAGMENT_SHADER => Some(Stage::Fragment),
+            _ => None,
+        }
+    }
+
+    /// Make a backend shader of this source (natively, its compile log too).
+    unsafe fn compile_be(gl: &Gl, kind: u32, src: &str) -> Result<Shader, String> {
+        unsafe {
+            let s = gl.create_shader(kind)?;
+            gl.shader_source(s, src);
+            gl.compile_shader(s);
+            if !gl.get_shader_compile_status(s) {
+                return Err(gl.get_shader_info_log(s));
+            }
+            Ok(s)
+        }
+    }
+
+    pub fn compile(&mut self, gl: &Gl, name: u32) {
+        let Some(sh) = self.shaders.get_mut(&name) else {
+            return;
+        };
+        sh.compiled = true;
+        let Some(stage) = Self::stage(sh.kind) else {
+            sh.ok = false;
+            sh.log = format!(
+                "ERROR: shader type {:#x} (geometry, tessellation, compute) is not in WebGL2\n",
+                sh.kind
+            );
+            log::warn!("OpenGL core: {}", sh.log.trim());
+            return;
+        };
+        match glsl::translate(&sh.source, stage, &[]) {
+            Err(e) => {
+                sh.ok = false;
+                sh.log = e;
+                sh.translated = None;
+                log::warn!("OpenGL core: shader {name} doesn't translate:\n{}", sh.log);
+            }
+            Ok(t) => {
+                if let Some(old) = sh.be.take() {
+                    unsafe { gl.delete_shader(old) };
+                }
+                match unsafe { Self::compile_be(gl, sh.kind, &t.source) } {
+                    Ok(s) => {
+                        sh.be = Some(s);
+                        sh.ok = true;
+                        sh.log = t.warnings.clone();
+                    }
+                    Err(e) => {
+                        sh.ok = false;
+                        sh.log = format!("ERROR: the translated shader doesn't compile: {e}\n");
+                        log::warn!(
+                            "OpenGL core: shader {name}: {}\n{}",
+                            sh.log.trim(),
+                            t.source
+                        );
+                    }
+                }
+                sh.translated = Some(t);
+            }
+        }
+    }
+
+    pub fn new_program(&mut self, gl: &Gl) -> u32 {
+        let n = self.name();
+        if let Ok(be) = unsafe { gl.create_program() } {
+            self.programs.insert(
+                n,
+                Prog {
+                    be,
+                    shaders: Vec::new(),
+                    linked: false,
+                    log: String::new(),
+                    locs: Vec::new(),
+                    uniforms: HashMap::new(),
+                    uniform_types: Vec::new(),
+                    blocks: Vec::new(),
+                    attribs: HashMap::new(),
+                    bound_attribs: Vec::new(),
+                    frag_locs: Vec::new(),
+                    own_frag: None,
+                },
+            );
+        }
+        n
+    }
+
+    pub fn attach(&mut self, gl: &Gl, prog: u32, shader: u32, on: bool) {
+        let Some(p) = self.programs.get_mut(&prog) else {
+            return;
+        };
+        if on {
+            if !p.shaders.contains(&shader) {
+                p.shaders.push(shader);
+            }
+        } else {
+            p.shaders.retain(|&s| s != shader);
+            if let Some(be) = self.shaders.get(&shader).and_then(|s| s.be) {
+                unsafe { gl.detach_shader(p.be, be) };
+            }
+        }
+    }
+
+    pub fn bind_attrib(&mut self, prog: u32, index: u32, name: String) {
+        if let Some(p) = self.programs.get_mut(&prog) {
+            p.bound_attribs.retain(|(n, _)| *n != name);
+            p.bound_attribs.push((name, index));
+        }
+    }
+
+    pub fn bind_frag_data(&mut self, prog: u32, index: u32, name: String) {
+        if let Some(p) = self.programs.get_mut(&prog) {
+            p.frag_locs.retain(|(n, _)| *n != name);
+            p.frag_locs.push((name, index));
+        }
+    }
+
+    pub fn link(&mut self, gl: &Gl, prog: u32) {
+        let Some(p) = self.programs.get_mut(&prog) else {
+            return;
+        };
+        p.linked = false;
+        p.log.clear();
+        let mut vs = None;
+        let mut fs = None;
+        let mut bad = Vec::new();
+        for &s in &p.shaders {
+            match self.shaders.get(&s) {
+                Some(sh) if sh.ok && sh.be.is_some() => {
+                    if sh.kind == VERTEX_SHADER {
+                        vs = Some(s)
+                    } else {
+                        fs = Some(s)
+                    }
+                }
+                _ => bad.push(s),
+            }
+        }
+        if !bad.is_empty() || vs.is_none() || fs.is_none() {
+            p.log = format!(
+                "ERROR: a vertex and a fragment shader, both compiled, are needed (bad: {bad:?})\n"
+            );
+            return;
+        }
+        let (vs, fs) = (&self.shaders[&vs.unwrap()], &self.shaders[&fs.unwrap()]);
+        let (vt, ft) = (
+            vs.translated.as_ref().unwrap(),
+            fs.translated.as_ref().unwrap(),
+        );
+        unsafe {
+            gl.attach_shader(p.be, vs.be.unwrap());
+            // glBindFragDataLocation: ES has only layout(location=) in the source.
+            let mut frag = fs.be.unwrap();
+            let mut ft_own = None;
+            if let Some(old) = p.own_frag.take() {
+                gl.detach_shader(p.be, old);
+                gl.delete_shader(old);
+            }
+            if !p.frag_locs.is_empty() {
+                match glsl::translate(&fs.source, Stage::Fragment, &p.frag_locs) {
+                    Ok(t) => match Self::compile_be(gl, FRAGMENT_SHADER, &t.source) {
+                        Ok(s) => {
+                            gl.detach_shader(p.be, frag);
+                            frag = s;
+                            p.own_frag = Some(s);
+                            ft_own = Some(t);
+                        }
+                        Err(e) => p.log.push_str(&e),
+                    },
+                    Err(e) => p.log.push_str(&e),
+                }
+            }
+            let ft = ft_own.as_ref().unwrap_or(ft);
+            gl.attach_shader(p.be, frag);
+            // Attributes: explicit locations, then the program's bindings, then the lowest free
+            // index, so locations are known here without asking the page.
+            p.attribs.clear();
+            let mut used: HashSet<u32> = vt.inputs.iter().filter_map(|(_, l)| *l).collect();
+            for (n, l) in &vt.inputs {
+                if let Some(l) = l {
+                    p.attribs.insert(n.clone(), *l);
+                }
+            }
+            for (n, i) in &p.bound_attribs {
+                if vt.inputs.iter().any(|(m, l)| m == n && l.is_none()) {
+                    used.insert(*i);
+                    p.attribs.insert(n.clone(), *i);
+                }
+            }
+            for (n, _) in &vt.inputs {
+                if p.attribs.contains_key(n) {
+                    continue;
+                }
+                let i = (0..).find(|i| !used.contains(i)).unwrap();
+                used.insert(i);
+                p.attribs.insert(n.clone(), i);
+            }
+            for (n, &i) in &p.attribs {
+                if vt.inputs.iter().any(|(m, l)| m == n && l.is_none()) {
+                    gl.bind_attrib_location(p.be, i, n);
+                }
+            }
+            gl.link_program(p.be);
+            if !gl.get_program_link_status(p.be) {
+                p.log.push_str(&gl.get_program_info_log(p.be));
+                log::warn!("OpenGL core: program {prog} doesn't link: {}", p.log);
+                return;
+            }
+            // Uniforms of both stages: locations as the program will see them.
+            let mut all: Vec<&glsl::Uniform> = Vec::new();
+            for u in vt.uniforms.iter().chain(ft.uniforms.iter()) {
+                if !all.iter().any(|v| v.name == u.name) {
+                    all.push(u);
+                }
+            }
+            p.uniforms.clear();
+            p.uniform_types.clear();
+            p.locs.clear();
+            let mut taken: HashSet<u32> = HashSet::new();
+            for u in &all {
+                if let Some(l) = u.location {
+                    for i in 0..u.array.unwrap_or(1) {
+                        taken.insert(l + i);
+                    }
+                }
+            }
+            let mut next = 0u32;
+            for u in &all {
+                let n = u.array.unwrap_or(1);
+                let base = match u.location {
+                    Some(l) => l,
+                    None => {
+                        while (next..next + n).any(|l| taken.contains(&l)) {
+                            next += 1;
+                        }
+                        let b = next;
+                        next += n;
+                        b
+                    }
+                };
+                for i in 0..n {
+                    let el = if u.array.is_some() {
+                        format!("{}[{i}]", u.name)
+                    } else {
+                        u.name.clone()
+                    };
+                    let be = gl.get_uniform_location(p.be, &el);
+                    let at = (base + i) as usize;
+                    if p.locs.len() <= at {
+                        p.locs.resize_with(at + 1, || None);
+                    }
+                    p.locs[at] = Some(Loc { be });
+                    if i > 0 {
+                        p.uniforms.insert(el, (at as i32, u.gl_type));
+                    }
+                }
+                p.uniforms.insert(u.name.clone(), (base as i32, u.gl_type));
+                if u.array.is_some() {
+                    p.uniforms
+                        .insert(format!("{}[0]", u.name), (base as i32, u.gl_type));
+                }
+                p.uniform_types.push((u.name.clone(), u.gl_type, n));
+            }
+            // layout(binding=) on samplers.
+            let bindings: Vec<(usize, i32)> = all
+                .iter()
+                .filter_map(|u| u.binding.map(|b| (u, b)))
+                .flat_map(|(u, b)| {
+                    let base = p.uniforms[&u.name].0 as usize;
+                    (0..u.array.unwrap_or(1)).map(move |i| (base + i as usize, (b + i) as i32))
+                })
+                .collect();
+            if !bindings.is_empty() {
+                gl.use_program(Some(p.be));
+                self.be_program = Some(prog);
+                for (at, unit) in bindings {
+                    if let Some(Some(l)) = p.locs.get(at) {
+                        gl.uniform_1_i32(l.be.as_ref(), unit);
+                    }
+                }
+            }
+            // Uniform blocks, and layout(binding=) on them.
+            p.blocks.clear();
+            for b in vt.blocks.iter().chain(ft.blocks.iter()) {
+                if p.blocks.iter().any(|(n, ..)| *n == b.name) {
+                    continue;
+                }
+                let binding = b.binding.unwrap_or(0);
+                p.blocks.push((b.name.clone(), binding, b.size));
+                if b.binding.is_some() {
+                    block_binding(gl, p.be, &b.name, binding);
+                }
+            }
+            p.linked = true;
+        }
+    }
+
+    pub fn delete_program(&mut self, gl: &Gl, name: u32) {
+        if let Some(p) = self.programs.remove(&name) {
+            unsafe {
+                gl.delete_program(p.be);
+                if let Some(s) = p.own_frag {
+                    gl.delete_shader(s);
+                }
+            }
+            if self.be_program == Some(name) {
+                self.be_program = None;
+            }
+        }
+    }
+
+    pub fn delete_shader(&mut self, gl: &Gl, name: u32) {
+        // Programs keep its source (for linking again); the backend object goes now (GLES
+        // defers it while attached, as GL does).
+        if let Some(sh) = self.shaders.get_mut(&name) {
+            if let Some(be) = sh.be.take() {
+                unsafe { gl.delete_shader(be) };
+            }
+            sh.ok = false;
+        }
+    }
+
+    pub fn block_binding(&mut self, gl: &Gl, prog: u32, index: u32, binding: u32) {
+        let Some(p) = self.programs.get_mut(&prog) else {
+            return;
+        };
+        let Some((name, b, _)) = p.blocks.get_mut(index as usize) else {
+            return;
+        };
+        *b = binding;
+        unsafe { block_binding(gl, p.be, name, binding) };
+    }
+
+    /// glUniform*/glProgramUniform* (`prog` 0: the current program).
+    pub fn uniform(
+        &mut self,
+        gl: &Gl,
+        prog: u32,
+        loc: i32,
+        kind: u32,
+        transpose: bool,
+        words: &[u32],
+    ) {
+        let prog = if prog == 0 { self.program } else { prog };
+        if loc < 0 {
+            return;
+        }
+        let Some(p) = self.programs.get(&prog) else {
+            return;
+        };
+        let Some(Some(l)) = p.locs.get(loc as usize) else {
+            return;
+        };
+        unsafe {
+            if self.be_program != Some(prog) {
+                gl.use_program(Some(p.be));
+                self.be_program = Some(prog);
+            }
+            uniform(gl, kind, l.be.as_ref(), transpose, words);
+        }
+    }
+
+    // ---- Drawing.
+
+    /// Viewport and scissor box, scaled on framebuffer 0 (frames are drawn at the renderer's
+    /// scale there), as the program set them.
+    pub fn emit_viewport(&mut self, r: &Renderer) {
+        let default = self.draw_fb == 0;
+        let [x, y, w, h] = self.viewport;
+        let [sx, sy, sw, sh] = self.scissor;
+        if default {
+            r.viewport(x, y, w, h);
+            r.scissor(sx, sy, sw, sh);
+        } else {
+            unsafe {
+                r.gl.viewport(x, y, w, h);
+                r.gl.scissor(sx, sy, sw, sh);
+            }
+        }
+        self.be_viewport_default = Some(default);
+    }
+
+    /// Put back the framebuffers the program has bound.
+    pub fn sync_fb(&mut self, r: &Renderer) {
+        unsafe {
+            if self.be_draw_fb != Some(self.draw_fb) {
+                r.gl.bind_framebuffer(DRAW_FRAMEBUFFER, self.be_fb(r, self.draw_fb));
+                self.be_draw_fb = Some(self.draw_fb);
+            }
+            if self.be_read_fb != Some(self.read_fb) {
+                r.gl.bind_framebuffer(READ_FRAMEBUFFER, self.be_fb(r, self.read_fb));
+                self.be_read_fb = Some(self.read_fb);
+            }
+        }
+        if self.be_viewport_default != Some(self.draw_fb == 0) {
+            self.emit_viewport(r);
+        }
+    }
+
+    /// Before a draw: the program's framebuffers, program, persistent mappings and vertex array
+    /// as the backend needs them.
+    pub fn prepare(&mut self, ctx: &Context, r: &Renderer) -> bool {
+        let gl = &r.gl;
+        self.sync_fb(r);
+        for name in self.persistent.clone() {
+            if let Some((o, n)) = self.buffers[&name].map.as_ref().map(|m| (m.offset, m.len)) {
+                self.take_mapped(ctx, gl, name, o, n);
+            }
+        }
+        if self.be_program != Some(self.program) {
+            let be = self.programs.get(&self.program).map(|p| p.be);
+            unsafe { gl.use_program(be) };
+            self.be_program = Some(self.program);
+        }
+        // Make the buffers first (making an index buffer unbinds the vertex array).
+        let Some(v) = self.vaos.get(&self.vao) else {
+            return false;
+        };
+        let element = v.element;
+        let mut used = Vec::new();
+        for a in v.attribs.iter().filter(|a| a.enabled) {
+            used.push(v.bindings[a.binding as usize % MAX_ATTRIBS].buffer);
+        }
+        let mut be_of = HashMap::new();
+        for b in used {
+            if b != 0 {
+                be_of.insert(b, self.be_buffer(gl, b, Kind::Data));
+            }
+        }
+        let element_be = if element != 0 {
+            self.be_buffer(gl, element, Kind::Index)
+        } else {
+            None
+        };
+        let v = self.vaos.get_mut(&self.vao).unwrap();
+        unsafe {
+            if self.be_vao != Some(self.vao) {
+                gl.bind_vertex_array(v.be);
+                self.be_vao = Some(self.vao);
+            }
+            if v.emitted_element != Some(element_be) {
+                gl.bind_buffer(ELEMENT_ARRAY_BUFFER, element_be);
+                v.emitted_element = Some(element_be);
+            }
+            for i in 0..MAX_ATTRIBS {
+                let a = v.attribs[i];
+                let b = v.bindings[a.binding as usize % MAX_ATTRIBS];
+                let e = Emitted {
+                    enabled: a.enabled,
+                    buffer: be_of.get(&b.buffer).copied().flatten(),
+                    attrib: Attrib { enabled: true, ..a },
+                    stride: b.stride,
+                    offset: b.offset + a.offset,
+                    divisor: b.divisor,
+                };
+                let last = v.emitted[i];
+                if last == Some(e) || (!a.enabled && last.is_none_or(|l| !l.enabled)) {
+                    continue;
+                }
+                let i32_ = i as u32;
+                if !a.enabled {
+                    gl.disable_vertex_attrib_array(i32_);
+                    v.emitted[i] = Some(e);
+                    continue;
+                }
+                if last.is_none_or(|l| {
+                    (l.buffer, l.attrib, l.stride, l.offset)
+                        != (e.buffer, e.attrib, e.stride, e.offset)
+                }) {
+                    gl.bind_buffer(ARRAY_BUFFER, e.buffer);
+                    if a.integer {
+                        gl.vertex_attrib_pointer_i32(i32_, a.size, a.ty, b.stride, e.offset as i32);
+                    } else {
+                        gl.vertex_attrib_pointer_f32(
+                            i32_,
+                            a.size,
+                            a.ty,
+                            a.normalized,
+                            b.stride,
+                            e.offset as i32,
+                        );
+                    }
+                }
+                if last.is_none_or(|l| l.divisor != e.divisor) {
+                    gl.vertex_attrib_divisor(i32_, e.divisor);
+                }
+                if last.is_none_or(|l| !l.enabled) {
+                    gl.enable_vertex_attrib_array(i32_);
+                }
+                v.emitted[i] = Some(e);
+            }
+        }
+        true
+    }
+
+    /// Before SwapBuffers: the frame is in framebuffer 0, which the renderer shows (and reads
+    /// back) bound as the read framebuffer.
+    pub fn before_present(&mut self, ctx: &Context, r: &Renderer) {
+        for name in self.persistent.clone() {
+            if let Some((o, n)) = self.buffers[&name].map.as_ref().map(|m| (m.offset, m.len)) {
+                self.take_mapped(ctx, &r.gl, name, o, n);
+            }
+        }
+        unsafe { r.gl.bind_framebuffer(FRAMEBUFFER, Some(r.frame_fbo())) };
+        self.be_draw_fb = Some(0);
+        self.be_read_fb = Some(0);
+    }
+
+    /// After SwapBuffers: the page (or the read back) may have changed bindings.
+    pub fn after_present(&mut self) {
+        self.be_draw_fb = None;
+        self.be_read_fb = None;
+        self.be_viewport_default = None;
+    }
+
+    pub fn vao_mut(&mut self, name: u32) -> Option<&mut Vao> {
+        let name = if name == u32::MAX { self.vao } else { name };
+        self.vaos.get_mut(&name)
+    }
+
+    /// Guest name of a backend vertex array binding change: the program bound another.
+    pub fn bind_vao(&mut self, name: u32) {
+        if self.vaos.contains_key(&name) {
+            self.vao = name;
+        } else {
+            warn_once(format!("bind of unknown vertex array {name}"));
+        }
+    }
+
+    pub fn bind_buffer_indexed(
+        &mut self,
+        gl: &Gl,
+        target: u32,
+        index: u32,
+        name: u32,
+        range: Option<(i32, i32)>,
+    ) {
+        self.indexed.insert((target, index), name);
+        self.bound.insert(target, name);
+        let be = if name == 0 {
+            None
+        } else {
+            self.be_buffer(gl, name, Kind::Data)
+        };
+        unsafe {
+            match range {
+                Some((o, n)) => gl.bind_buffer_range(target, index, be, o, n),
+                None => gl.bind_buffer_base(target, index, be),
+            }
+        }
+    }
+}
+
+unsafe fn block_binding(gl: &Gl, program: Program, name: &str, binding: u32) {
+    #[cfg(target_family = "wasm")]
+    gl.uniform_block_binding_by_name(program, name, binding);
+    #[cfg(not(target_family = "wasm"))]
+    unsafe {
+        match gl.get_uniform_block_index(program, name) {
+            Some(i) => gl.uniform_block_binding(program, i, binding),
+            None => warn_once(format!("uniform block {name} not in the program")),
+        }
+    }
+}
+
+/// Uniform kinds (as remote.rs and webgl.ts number them): 0-3 float vectors of 1-4, 4-7 int,
+/// 8-11 uint, 12-14 mat2, mat3, mat4.
+unsafe fn uniform(gl: &Gl, kind: u32, l: Option<&UniformLocation>, transpose: bool, w: &[u32]) {
+    #[cfg(target_family = "wasm")]
+    gl.uniform_words(kind, l, transpose, w);
+    #[cfg(not(target_family = "wasm"))]
+    unsafe {
+        let f: Vec<f32> = w.iter().map(|&x| f32::from_bits(x)).collect();
+        let i: Vec<i32> = w.iter().map(|&x| x as i32).collect();
+        match kind {
+            0 => gl.uniform_1_f32_slice(l, &f),
+            1 => gl.uniform_2_f32_slice(l, &f),
+            2 => gl.uniform_3_f32_slice(l, &f),
+            3 => gl.uniform_4_f32_slice(l, &f),
+            4 => gl.uniform_1_i32_slice(l, &i),
+            5 => gl.uniform_2_i32_slice(l, &i),
+            6 => gl.uniform_3_i32_slice(l, &i),
+            7 => gl.uniform_4_i32_slice(l, &i),
+            8 => gl.uniform_1_u32_slice(l, w),
+            9 => gl.uniform_2_u32_slice(l, w),
+            10 => gl.uniform_3_u32_slice(l, w),
+            11 => gl.uniform_4_u32_slice(l, w),
+            12 => gl.uniform_matrix_2_f32_slice(l, transpose, &f),
+            13 => gl.uniform_matrix_3_f32_slice(l, transpose, &f),
+            _ => gl.uniform_matrix_4_f32_slice(l, transpose, &f),
+        }
+    }
+}

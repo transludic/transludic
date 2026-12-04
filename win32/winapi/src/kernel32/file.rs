@@ -373,7 +373,7 @@ pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
 #[win32_derive::dllexport]
 pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     // Also called for handles we don't track (stdio etc.); succeed regardless.
-    lock().objects.remove(hObject);
+    super::close(hObject);
     ECHO.lock().unwrap().retain(|&h| h != hObject.to_raw());
     true
 }

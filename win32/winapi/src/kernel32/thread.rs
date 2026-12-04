@@ -55,8 +55,8 @@ pub fn teb_mut<'a>(ctx: &'a mut Context) -> &'a mut TEB {
     teb_ptr.aligned_mut(&mut ctx.memory)
 }
 
-/// Threads the host couldn't start (the web has no threads): their ids, so what is sent to them
-/// (PostThreadMessage) isn't kept for a reader that never comes.
+/// Threads the host couldn't start: their ids, so what is sent to them (PostThreadMessage)
+/// isn't kept for a reader that never comes.
 static UNSTARTED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
 /// Whether thread `id` was created but never started.
@@ -64,50 +64,66 @@ pub fn unstarted(id: u32) -> bool {
     UNSTARTED.lock().unwrap().contains(&id)
 }
 
+const CREATE_SUSPENDED: u32 = 4;
+const STILL_ACTIVE: u32 = 259;
+
 impl kernel32::State {
+    /// Start a thread running `proc` on a Context of its own; its exit code is eax when `proc`
+    /// returns (or ExitThread's). Natively a host thread, on the web a worker (host::spawn_thread).
+    /// It takes turns with the others (crate::gil), and with `suspended` waits for ResumeThread.
+    /// Returns its handle and id.
     pub fn create_thread(
         &mut self,
         ctx: &mut Context,
         name: String,
+        suspended: bool,
         proc: impl FnOnce(&mut Context) + Send + 'static,
-    ) {
-        let handle = self.objects.add(Object::Thread);
+    ) -> (HANDLE, u32) {
+        let thread_id = self.next_thread_id;
+        self.next_thread_id += 1;
+        let handle = self.objects.add(Object::thread(thread_id, suspended));
         #[allow(unused_mut)]
         let mut cpu = runtime::CPU::default();
         #[cfg(feature = "x64")]
         {
             cpu.long_mode = ctx.cpu.long_mode();
         }
-        let mut new_ctx = Context::new(
+        let mut new_ctx = Box::new(Context::new(
             cpu,
             handle.to_raw(),
-            self.next_thread_id,
+            thread_id,
             // See docstring on Memory about the unsafety of sharing memory in this way.
             ctx.memory.unsafe_clone(),
             ctx.blocks,
             ctx.funcs,
-        );
-        self.next_thread_id += 1;
+        ));
         self.init_thread(&mut new_ctx, teb(ctx).Peb);
-        // Hosts without threads (the web) leave the thread unstarted. That suits threads that
-        // wait for work that never comes, like an audio library's helper waiting for
-        // messages.
-        // Threads take turns (crate::gil): the new one runs when the others block.
         crate::gil::thread_created();
-        let thread_id = new_ctx.thread_id;
-        if let Err(err) = std::thread::Builder::new()
-            .name(name.clone())
-            .spawn(move || {
-                crate::gil::thread_body(|| {
-                    crate::crash::set_context(&new_ctx);
-                    proc(&mut new_ctx)
-                })
+        let body = Box::new(move || {
+            crate::gil::thread_body(|| {
+                let ctx = &mut *new_ctx;
+                crate::crash::set_context(ctx);
+                if suspended {
+                    crate::gil::wait_until(
+                        None,
+                        || match kernel32::lock().objects.get(handle) {
+                            Some(Object::Thread(t)) if t.suspend > 0 => None,
+                            _ => Some(()),
+                        },
+                        || None,
+                    );
+                }
+                proc(ctx);
+                let code = return_value(ctx);
+                end_thread(ctx, code);
             })
-        {
+        });
+        if let Err(err) = host::spawn_thread(name.clone(), body) {
             log::warn!("{name} not started: {err}");
             crate::gil::thread_failed();
             UNSTARTED.lock().unwrap().push(thread_id);
         }
+        (handle, thread_id)
     }
 
     // shared between the process initial thread and create_thread
@@ -117,9 +133,13 @@ impl kernel32::State {
             std::mem::size_of::<TEB>() as u32,
         );
         let teb = Ptr::<TEB>::new(teb_addr).aligned_mut(&mut ctx.memory);
+        // The mapping may be one an ended thread had.
+        *teb = zerocopy::FromZeros::new_zeroed();
         teb.Peb = peb_addr;
         teb.Tib._Self = teb_addr;
+        teb.ClientId_UniqueThread = ctx.thread_id;
         ctx.cpu.regs.fs_base = teb_addr;
+        self.tebs.push(teb_addr);
 
         // MSVC's default reservation is 1 MB; UE1 recurses deeply and keeps large buffers on
         // the stack.
@@ -129,12 +149,13 @@ impl kernel32::State {
         let stack_pointer = stack_addr + stack_size;
         ctx.cpu.regs.esp = stack_pointer;
         ctx.cpu.regs.ebp = stack_pointer;
+        teb.Tib.StackBase = stack_pointer;
+        teb.Tib.StackLimit = stack_addr;
         #[cfg(feature = "x64")]
         if ctx.cpu.long_mode() {
             self.init_thread64(ctx, peb_addr, stack_addr, stack_pointer);
         }
     }
-
     /// 64-bit code: a TEB at the x64 offsets, addressed through gs (gs:[0x30] is its own
     /// address), and the stack in rsp.
     #[cfg(feature = "x64")]
@@ -244,6 +265,49 @@ pub fn run_tls_callbacks(ctx: &mut Context, reason: u32) {
     }
 }
 
+/// The thread procedure's return value: eax (rax in 64-bit code).
+fn return_value(ctx: &Context) -> u32 {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        return ctx.cpu64.regs.rax as u32;
+    }
+    ctx.cpu.regs.eax
+}
+
+/// The calling thread (not the first) ends with `code`: it is signalled, its TEB and stack go,
+/// and it hands over its turn for good. Returns only to `create_thread`'s body, which then
+/// returns through gil::thread_body.
+fn end_thread(ctx: &mut Context, code: u32) {
+    let teb_addr = ctx.cpu.regs.fs_base;
+    {
+        kernel32::lock().tebs.retain(|&t| t != teb_addr);
+        let id = ctx.thread_id;
+        let mut m = kernel32::mappings();
+        m.remove(teb_addr, &format!("thread {id} TEB"));
+        let stack = teb(ctx).Tib.StackLimit;
+        m.remove(stack, &format!("thread {id} stack"));
+        #[cfg(feature = "x64")]
+        if ctx.cpu.long_mode() {
+            let teb64 = ctx.cpu64.regs.gs_base as u32;
+            m.remove(teb64, &format!("thread {id} TEB64"));
+        }
+    }
+    kernel32::thread_ended(HANDLE::from_raw(ctx.thread_handle), ctx.thread_id, code);
+}
+
+/// ExitThread: end the calling thread here, deep in its stack. The first thread's ends the
+/// process.
+pub fn exit_thread(ctx: &mut Context, code: u32) -> ! {
+    if ctx.thread_id == 1 {
+        log::warn!("ExitThread({code}) on the first thread: exiting the process");
+        crate::crash::report_exit(code);
+        std::process::exit(code as i32);
+    }
+    end_thread(ctx, code);
+    crate::gil::thread_gone();
+    host::exit_thread()
+}
+
 #[win32_derive::dllexport]
 pub fn CreateThread(
     ctx: &mut Context,
@@ -251,22 +315,23 @@ pub fn CreateThread(
     _dwStackSize: u32,
     lpStartAddress: Ptr<()>,
     lpParameter: Ptr<()>,
-    _dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
+    dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
     lpThreadId: Ptr<u32>,
 ) -> HANDLE {
     let mut lock = kernel32::lock();
-    let id = lock.next_thread_id;
-    if lpThreadId.addr != 0 {
-        lpThreadId.write(&mut ctx.memory, id).unwrap();
-    }
-    let name = format!("thread {}@{:x}", id, lpStartAddress.addr);
-    lock.create_thread(ctx, name, move |ctx| {
+    let name = format!("thread {}@{:x}", lock.next_thread_id, lpStartAddress.addr);
+    let suspended = dwCreationFlags & CREATE_SUSPENDED != 0;
+    let (handle, id) = lock.create_thread(ctx, name, suspended, move |ctx| {
         #[cfg(feature = "x64")]
         run_tls_callbacks(ctx, 2); // DLL_THREAD_ATTACH
         let f = ctx.indirect32(lpStartAddress.addr);
         ctx.call_guest(f, &[lpParameter.addr]);
     });
-    HANDLE::from_raw(id)
+    drop(lock);
+    if lpThreadId.addr != 0 {
+        lpThreadId.write(&mut ctx.memory, id).unwrap();
+    }
+    handle
 }
 
 #[win32_derive::dllexport]
@@ -280,20 +345,67 @@ pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
 }
 
 #[win32_derive::dllexport]
+pub fn GetExitCodeThread(ctx: &mut Context, hThread: HANDLE, lpExitCode: Ptr<u32>) -> bool {
+    let code = match kernel32::lock().objects.get(hThread) {
+        Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
+        _ => return false,
+    };
+    if lpExitCode.addr != 0 {
+        ctx.memory.write::<u32>(lpExitCode.addr, code);
+    }
+    true
+}
+
+const TLS_SLOTS: u32 = 64;
+const TLS_OUT_OF_INDEXES: u32 = 0xffff_ffff;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+#[win32_derive::dllexport]
 pub fn TlsAlloc(_ctx: &mut Context) -> u32 {
     let mut state = kernel32::lock();
-    let index = state.next_tls_index;
-    state.next_tls_index += 1;
+    let index = state.tls_used.trailing_ones();
+    if index >= TLS_SLOTS {
+        return TLS_OUT_OF_INDEXES;
+    }
+    state.tls_used |= 1 << index;
     index
+}
+
+/// Free a slot, clearing it in every thread (a later TlsAlloc of it reads 0 everywhere).
+#[win32_derive::dllexport]
+pub fn TlsFree(ctx: &mut Context, dwTlsIndex: u32) -> bool {
+    let mut state = kernel32::lock();
+    if dwTlsIndex >= TLS_SLOTS || state.tls_used & (1 << dwTlsIndex) == 0 {
+        drop(state);
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    state.tls_used &= !(1 << dwTlsIndex);
+    for &teb_addr in &state.tebs {
+        Ptr::<TEB>::new(teb_addr)
+            .aligned_mut(&mut ctx.memory)
+            .TlsSlots[dwTlsIndex as usize] = 0;
+    }
+    true
 }
 
 #[win32_derive::dllexport]
 pub fn TlsGetValue(ctx: &mut Context, dwTlsIndex: u32) -> u32 {
+    if dwTlsIndex >= TLS_SLOTS {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // Success clears the last error: 0 is a valid value, which callers tell apart this way.
+    kernel32::set_last_error(0);
     teb(ctx).TlsSlots[dwTlsIndex as usize]
 }
 
 #[win32_derive::dllexport]
 pub fn TlsSetValue(ctx: &mut Context, dwTlsIndex: u32, lpTlsValue: u32) -> bool {
+    if dwTlsIndex >= TLS_SLOTS {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     teb_mut(ctx).TlsSlots[dwTlsIndex as usize] = lpTlsValue;
     true
 }
@@ -307,9 +419,42 @@ pub fn SetThreadPriority(
     stub!(true)
 }
 
-/// Threads start as they're created (CreateThread doesn't keep CREATE_SUSPENDED), so none is
-/// suspended: the previous suspend count is 0.
 #[win32_derive::dllexport]
-pub fn ResumeThread(_ctx: &mut Context, _hThread: u32) -> u32 {
-    0
+pub fn GetThreadPriority(_ctx: &mut Context, _hThread: HANDLE) -> u32 {
+    0 // THREAD_PRIORITY_NORMAL
+}
+
+/// A suspended thread (CREATE_SUSPENDED) starts when its count reaches 0. Returns the previous
+/// count.
+#[win32_derive::dllexport]
+pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
+    let prev = match kernel32::lock().objects.get_mut(hThread) {
+        Some(Object::Thread(t)) => {
+            let prev = t.suspend;
+            t.suspend = prev.saturating_sub(1);
+            prev
+        }
+        _ => return u32::MAX,
+    };
+    if prev == 1 {
+        crate::gil::signal();
+    }
+    prev
+}
+
+/// Only a thread that hasn't started yet can be held back (its count goes up); one already
+/// running isn't stopped (threads switch only where they block). Returns the previous count.
+#[win32_derive::dllexport]
+pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
+    match kernel32::lock().objects.get_mut(hThread) {
+        Some(Object::Thread(t)) => {
+            if t.id != ctx.thread_id && t.suspend == 0 {
+                log::warn!("SuspendThread({hThread:?}): a running thread isn't stopped");
+            }
+            let prev = t.suspend;
+            t.suspend += 1;
+            prev
+        }
+        _ => u32::MAX,
+    }
 }

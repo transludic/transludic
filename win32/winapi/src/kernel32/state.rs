@@ -17,7 +17,12 @@ pub struct State {
     pub command_line: CommandLine,
     pub environ: Cell<u32>,
     pub next_thread_id: u32,
-    pub next_tls_index: u32,
+    /// TlsAlloc indexes in use (64 slots in each TEB).
+    pub tls_used: u64,
+    /// The live threads' TEBs (TlsFree clears its slot in each).
+    pub tebs: Vec<u32>,
+    /// Named events, mutexes and semaphores.
+    pub names: HashMap<String, crate::HANDLE>,
     /// The static TLS (.tls) templates of the program's 64-bit modules, by TLS index.
     #[cfg(feature = "x64")]
     pub static_tls: Vec<kernel32::TlsTemplate>,
@@ -46,7 +51,9 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         command_line: Default::default(),
         environ: Default::default(),
         next_thread_id: 2,
-        next_tls_index: 0,
+        tls_used: 0,
+        tebs: Vec::new(),
+        names: HashMap::new(),
         #[cfg(feature = "x64")]
         static_tls: Vec::new(),
         dlls: Box::new(kernel32::Exports::default()),

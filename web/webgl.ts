@@ -78,6 +78,22 @@ export class WebGL {
     this.exec(this.u32, ptr >>> 2, len);
   }
 
+  /** A view of the memory of the kind WebGL takes for pixels of this type, and the offset in it
+   * of the byte `at` (word-aligned). */
+  private pixels(ty: number, at: number): [ArrayBufferView, number] {
+    switch (ty) {
+      case 0x1400: return [new Int8Array(this.u8.buffer), at]; // BYTE
+      case 0x1402: return [new Int16Array(this.u8.buffer), at >>> 1]; // SHORT
+      case 0x1403: case 0x140b: case 0x8363: case 0x8033: case 0x8034: // UNSIGNED_SHORT, HALF_FLOAT, packed 16-bit
+        return [new Uint16Array(this.u8.buffer), at >>> 1];
+      case 0x1404: return [this.i32, at >>> 2]; // INT
+      case 0x1406: return [this.f32, at >>> 2]; // FLOAT
+      case 0x1405: case 0x84fa: case 0x8368: case 0x8c3b: case 0x8c3e: // UNSIGNED_INT and packed 32-bit
+        return [this.u32, at >>> 2];
+      default: return [this.u8, at];
+    }
+  }
+
   private views(buffer: ArrayBuffer) {
     this.u8 = new Uint8Array(buffer);
     this.u32 = new Uint32Array(buffer);
@@ -217,13 +233,16 @@ export class WebGL {
         case 28: { // TexImage2D(target, level, internal format, width, height, border, format, type, pixels)
           const [t, l, internal, w, h, b, fmt, ty] = [u[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!, u[p + 6]!, u[p + 7]!];
           if (u[p + 8] === 0xffffffff) gl.texImage2D(t, l, internal, w, h, b, fmt, ty, null);
-          else gl.texImage2D(t, l, internal, w, h, b, fmt, ty, u8, (p + 9) * 4);
+          else if (ty === gl.UNSIGNED_BYTE) gl.texImage2D(t, l, internal, w, h, b, fmt, ty, u8, (p + 9) * 4);
+          else gl.texImage2D(t, l, internal, w, h, b, fmt, ty, ...this.pixels(ty, (p + 9) * 4));
           p += 8 + words(p + 8);
           break;
         }
         case 29: { // TexSubImage2D(target, level, x, y, width, height, format, type, pixels)
           if (u[p + 8] !== 0xffffffff) {
-            gl.texSubImage2D(u[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!, u[p + 6]!, u[p + 7]!, u8, (p + 9) * 4);
+            const ty = u[p + 7]!;
+            const [view, at] = ty === gl.UNSIGNED_BYTE ? [u8, (p + 9) * 4] as const : this.pixels(ty, (p + 9) * 4);
+            gl.texSubImage2D(u[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!, u[p + 6]!, ty, view, at);
           }
           p += 8 + words(p + 8);
           break;
@@ -328,6 +347,234 @@ export class WebGL {
           gl.blitFramebuffer(i[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!, i[p + 6]!, i[p + 7]!, u[p + 8]!, u[p + 9]!);
           p += 10;
           break;
+        // ---- The OpenGL 4.6 core-profile front (opengl32_core, remote.rs ops from 100).
+        case 100: // CoreProfile: the journal models the GL 1.x renderer's objects only.
+          if (this.journal) {
+            this.log("WebGL: a core-profile (OpenGL 4.6) program: a lost context can't be restored");
+            this.journal = undefined;
+          }
+          break;
+        case 101: // DeleteBuffer(buffer)
+          gl.deleteBuffer(o[u[p]!]);
+          o[u[p]!] = null;
+          p += 1;
+          break;
+        case 102: // BufferDataSize(target, size, usage)
+          gl.bufferData(u[p]!, i[p + 1]!, u[p + 2]!);
+          p += 3;
+          break;
+        case 103: // BufferSubData(target, offset, data)
+          if (u[p + 2] !== 0xffffffff) gl.bufferSubData(u[p]!, i[p + 1]!, u8, (p + 3) * 4, u[p + 2]!);
+          p += 2 + words(p + 2);
+          break;
+        case 104: // BindBufferBase(target, index, buffer)
+          gl.bindBufferBase(u[p]!, u[p + 1]!, o[u[p + 2]!]);
+          p += 3;
+          break;
+        case 105: // BindBufferRange(target, index, buffer, offset, size)
+          gl.bindBufferRange(u[p]!, u[p + 1]!, o[u[p + 2]!], i[p + 3]!, i[p + 4]!);
+          p += 5;
+          break;
+        case 106: // CopyBufferSubData(read target, write target, read offset, write offset, size)
+          gl.copyBufferSubData(u[p]!, u[p + 1]!, i[p + 2]!, i[p + 3]!, i[p + 4]!);
+          p += 5;
+          break;
+        case 107: // DeleteVertexArray(vao)
+          gl.deleteVertexArray(o[u[p]!]);
+          o[u[p]!] = null;
+          p += 1;
+          break;
+        case 108: // DisableVertexAttribArray(index)
+          gl.disableVertexAttribArray(u[p]!);
+          p += 1;
+          break;
+        case 109: // VertexAttribIPointer(index, size, type, stride, offset)
+          gl.vertexAttribIPointer(u[p]!, i[p + 1]!, u[p + 2]!, i[p + 3]!, i[p + 4]!);
+          p += 5;
+          break;
+        case 110: // VertexAttribDivisor(index, divisor)
+          gl.vertexAttribDivisor(u[p]!, u[p + 1]!);
+          p += 2;
+          break;
+        case 111: // ActiveTexture(unit)
+          gl.activeTexture(u[p]!);
+          p += 1;
+          break;
+        case 112: // TexStorage2D(target, levels, internal format, width, height)
+          gl.texStorage2D(u[p]!, i[p + 1]!, u[p + 2]!, i[p + 3]!, i[p + 4]!);
+          p += 5;
+          break;
+        case 113: // TexParameterf(target, name, value)
+          gl.texParameterf(u[p]!, u[p + 1]!, f[p + 2]!);
+          p += 3;
+          break;
+        case 114: // GenerateMipmap(target)
+          gl.generateMipmap(u[p]!);
+          p += 1;
+          break;
+        case 115: // CreateSampler(h)
+          o[u[p]!] = gl.createSampler();
+          p += 1;
+          break;
+        case 116: // DeleteSampler(sampler)
+          gl.deleteSampler(o[u[p]!]);
+          o[u[p]!] = null;
+          p += 1;
+          break;
+        case 117: // BindSampler(unit, sampler)
+          gl.bindSampler(u[p]!, o[u[p + 1]!]);
+          p += 2;
+          break;
+        case 118: // SamplerParameteri(sampler, name, value)
+          gl.samplerParameteri(o[u[p]!], u[p + 1]!, i[p + 2]!);
+          p += 3;
+          break;
+        case 119: // SamplerParameterf(sampler, name, value)
+          gl.samplerParameterf(o[u[p]!], u[p + 1]!, f[p + 2]!);
+          p += 3;
+          break;
+        case 120: // DeleteFramebuffer(framebuffer)
+          gl.deleteFramebuffer(o[u[p]!]);
+          o[u[p]!] = null;
+          p += 1;
+          break;
+        case 121: // FramebufferTexture2D(target, attachment, texture target, texture, level)
+          gl.framebufferTexture2D(u[p]!, u[p + 1]!, u[p + 2]!, o[u[p + 3]!], i[p + 4]!);
+          p += 5;
+          break;
+        case 122: // DeleteRenderbuffer(renderbuffer)
+          gl.deleteRenderbuffer(o[u[p]!]);
+          o[u[p]!] = null;
+          p += 1;
+          break;
+        case 123: { // DrawBuffers(n, buffers...)
+          const n = u[p]!;
+          gl.drawBuffers(Array.from(u.subarray(p + 1, p + 1 + n)));
+          p += 1 + n;
+          break;
+        }
+        case 124: // ReadBuffer(source)
+          gl.readBuffer(u[p]!);
+          p += 1;
+          break;
+        case 125: { // ClearBuffer(kind, buffer, draw buffer, 4 words): fv, iv, uiv
+          const [kind, buf, draw] = [u[p]!, u[p + 1]!, i[p + 2]!];
+          if (kind === 0) gl.clearBufferfv(buf, draw, f, p + 3);
+          else if (kind === 1) gl.clearBufferiv(buf, draw, i, p + 3);
+          else gl.clearBufferuiv(buf, draw, u, p + 3);
+          p += 7;
+          break;
+        }
+        case 126: // ClearBufferfi(buffer, draw buffer, depth, stencil)
+          gl.clearBufferfi(u[p]!, i[p + 1]!, f[p + 2]!, i[p + 3]!);
+          p += 4;
+          break;
+        case 127: // DeleteShader(shader)
+          gl.deleteShader(o[u[p]!]);
+          p += 1;
+          break;
+        case 128: // DeleteProgram(program)
+          gl.deleteProgram(o[u[p]!]);
+          o[u[p]!] = null;
+          p += 1;
+          break;
+        case 129: // DetachShader(program, shader)
+          gl.detachShader(o[u[p]!], o[u[p + 1]!]);
+          p += 2;
+          break;
+        case 130: { // Uniform(kind, location, transpose, n, words): kinds as opengl32_core numbers them
+          const [kind, loc, tr, n] = [u[p]!, o[u[p + 1]!], u[p + 2] !== 0, u[p + 3]!];
+          const at = p + 4;
+          switch (kind) {
+            case 0: gl.uniform1fv(loc, f, at, n); break;
+            case 1: gl.uniform2fv(loc, f, at, n); break;
+            case 2: gl.uniform3fv(loc, f, at, n); break;
+            case 3: gl.uniform4fv(loc, f, at, n); break;
+            case 4: gl.uniform1iv(loc, i, at, n); break;
+            case 5: gl.uniform2iv(loc, i, at, n); break;
+            case 6: gl.uniform3iv(loc, i, at, n); break;
+            case 7: gl.uniform4iv(loc, i, at, n); break;
+            case 8: gl.uniform1uiv(loc, u, at, n); break;
+            case 9: gl.uniform2uiv(loc, u, at, n); break;
+            case 10: gl.uniform3uiv(loc, u, at, n); break;
+            case 11: gl.uniform4uiv(loc, u, at, n); break;
+            case 12: gl.uniformMatrix2fv(loc, tr, f, at, n); break;
+            case 13: gl.uniformMatrix3fv(loc, tr, f, at, n); break;
+            default: gl.uniformMatrix4fv(loc, tr, f, at, n); break;
+          }
+          p += 4 + n;
+          break;
+        }
+        case 131: { // UniformBlockBinding(program, binding, block name)
+          const prog = o[u[p]!];
+          const index = gl.getUniformBlockIndex(prog, this.text(p + 2));
+          if (index !== gl.INVALID_INDEX) gl.uniformBlockBinding(prog, index, u[p + 1]!);
+          p += 2 + words(p + 2);
+          break;
+        }
+        case 132: // DrawElements(mode, count, type, offset)
+          gl.drawElements(u[p]!, i[p + 1]!, u[p + 2]!, i[p + 3]!);
+          p += 4;
+          break;
+        case 133: // DrawArraysInstanced(mode, first, count, instances)
+          gl.drawArraysInstanced(u[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!);
+          p += 4;
+          break;
+        case 134: // DrawElementsInstanced(mode, count, type, offset, instances)
+          gl.drawElementsInstanced(u[p]!, i[p + 1]!, u[p + 2]!, i[p + 3]!, i[p + 4]!);
+          p += 5;
+          break;
+        case 135: // BlendFuncSeparate(source rgb, destination rgb, source alpha, destination alpha)
+          gl.blendFuncSeparate(u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!);
+          p += 4;
+          break;
+        case 136: // BlendEquationSeparate(rgb, alpha)
+          gl.blendEquationSeparate(u[p]!, u[p + 1]!);
+          p += 2;
+          break;
+        case 137: // BlendColor(r, g, b, a)
+          gl.blendColor(f[p]!, f[p + 1]!, f[p + 2]!, f[p + 3]!);
+          p += 4;
+          break;
+        case 138: // ColorMask(r, g, b, a)
+          gl.colorMask(u[p] !== 0, u[p + 1] !== 0, u[p + 2] !== 0, u[p + 3] !== 0);
+          p += 4;
+          break;
+        case 139: // FrontFace(mode)
+          gl.frontFace(u[p]!);
+          p += 1;
+          break;
+        case 140: // StencilFuncSeparate(face, func, reference, mask)
+          gl.stencilFuncSeparate(u[p]!, u[p + 1]!, i[p + 2]!, u[p + 3]!);
+          p += 4;
+          break;
+        case 141: // StencilOpSeparate(face, fail, depth fail, pass)
+          gl.stencilOpSeparate(u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!);
+          p += 4;
+          break;
+        case 142: // StencilMaskSeparate(face, mask)
+          gl.stencilMaskSeparate(u[p]!, u[p + 1]!);
+          p += 2;
+          break;
+        case 143: // ClearStencil(s)
+          gl.clearStencil(i[p]!);
+          p += 1;
+          break;
+        case 144: // LineWidth(width)
+          gl.lineWidth(f[p]!);
+          p += 1;
+          break;
+        case 146: // TexStorage3D(target, levels, internal format, width, height, depth)
+          gl.texStorage3D(u[p]!, i[p + 1]!, u[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!);
+          p += 6;
+          break;
+        case 147: { // TexSubImage3D(target, level, x, y, z, width, height, depth, format, type, pixels)
+          if (u[p + 10] !== 0xffffffff) {
+            gl.texSubImage3D(u[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!, i[p + 6]!, i[p + 7]!, u[p + 8]!, u[p + 9]!, ...this.pixels(u[p + 9]!, (p + 11) * 4));
+          }
+          p += 10 + words(p + 10);
+          break;
+        }
         default:
           throw new Error(`WebGL: unknown command ${op} at word ${p - 1 - start} of ${len}`);
       }
