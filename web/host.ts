@@ -5,7 +5,7 @@ import { openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, touchLayoutFor } from "./touchui.js";
-import { ProgramFiles } from "./opfs.js";
+import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
 import { Telemetry } from "./telemetry.js";
 import { TestRun } from "./testrun.js";
@@ -733,6 +733,13 @@ class Host implements exe.WasmHost {
     openAudio(this.wasmMemory, counters, data, size, rate, channels, log).catch((e) => log(`audio: ${e}`));
   }
 
+  /** The word in wasm memory holding the end of the guest memory the program uses (runtime
+   * GUEST_TOP): telemetry reports it, test harnesses read it (globalThis.guestTopMB). */
+  guest_top(addr: number): void {
+    const word = new Uint32Array(this.wasmMemory.buffer, addr, 1);
+    Object.defineProperty(globalThis, "guestTopMB", { get: () => Math.round(Atomics.load(word, 0) / 2 ** 20), configurable: true });
+  }
+
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
    * `request` whenever the time in the word at `due` (the worker's performance.now() in ms, + 1;
    * 0 for none) is `grace` ms past. The worker running the program never yields, so the page
@@ -746,30 +753,18 @@ class Host implements exe.WasmHost {
     }, 4);
   }
 
-  /** The program's files (opfs.ts), if it has a file tree. */
-  files: ProgramFiles | undefined;
-
-  /** Fill len bytes at ptr with the file at `path`, from `offset` if given (a part of a large
-   * file, see host/src/fs.rs): 1, or 2 if there's no such file. */
-  async read_file(path: string, ptr: number, len: number, offset?: number): Promise<number> {
-    const data = await this.files?.read(path.replace(/^\//, ""), len, offset);
-    if (!data) {
-      console.warn(`read_file ${path}: ${len} bytes${offset === undefined ? "" : ` at ${offset}`}: failed${this.files ? "" : " (no files)"}`);
-      return 2;
-    }
-    new Uint8Array(this.wasmMemory.buffer, ptr, len).set(data);
-    return 1;
+  /** A program with a file tree has a file worker (io.ts) for its file calls. Without one, there
+   * are no files to read (2), and what the program writes isn't kept (2: it keeps it itself). */
+  read_file(path: string, _ptr: number, len: number, offset?: number): number {
+    console.warn(`read_file ${path}: ${len} bytes${offset === undefined ? "" : ` at ${offset}`}: failed (no files)`);
+    return 2;
   }
 
-  /** A file the program wrote (or rewrote): kept, so it's there next time. */
-  async write_file(path: string, ptr: number, len: number): Promise<number> {
-    await this.files?.write(path.replace(/^\//, ""), new Uint8Array(this.wasmMemory.buffer, ptr, len).slice());
-    return 1;
+  write_file(): number {
+    return 2;
   }
 
-  /** A file the program deleted, or renamed away. */
-  async delete_file(path: string): Promise<number> {
-    await this.files?.remove(path.replace(/^\//, ""));
+  delete_file(): number {
     return 1;
   }
 
@@ -793,8 +788,8 @@ class Host implements exe.WasmHost {
       Atomics.load(flag, 0); // (The worker stored it after the commands.)
       if (!this.glCanvas) {
         // Startup timing: the first frame, from the page's navigation start, and the game files
-        // fetched so far (opfs.ts; the rest came from the OPFS cache).
-        const stats = this.files?.stats;
+        // fetched so far (opfs.ts, through io.ts; the rest came from the OPFS cache).
+        const stats = (globalThis as any).fileStats;
         console.log(`first frame at ${Math.round(performance.now())} ms` +
           (stats ? `; game files fetched: ${stats.fetched} bytes in ${stats.requests} requests` : ""));
         const c = document.createElement("canvas");
@@ -868,8 +863,12 @@ function shotOf(canvas: HTMLCanvasElement): Shot {
 /// deleted before it starts.
 /// `dragPresses`: on touch, a drag holds the left button from the start; `twoFingerScroll`: two
 /// fingers scroll by holding the cursor on the screen's edge (see MessageQueue).
+/// `memory`: the wasm memory's initial size and maximum, in MB. At least the module's minimum (its
+/// static data, mostly the guest memory: build-wasm.sh prints it), with room for the program's
+/// first allocations; the maximum, for all the program can ever allocate (DEFAULT_MEMORY if not set).
 type Program = {
   env?: [string, string][];
+  memory?: [number, number];
   files?: { index: string; base: string; discard?: string[] };
   dragPresses?: boolean;
   twoFingerScroll?: boolean;
@@ -879,6 +878,7 @@ const PROGRAMS = new Map<string, Program>([
   // and read when the game opens them (see Host.read_file).
   ["dxp_prog", {
     files: { index: "/dx-index.json", base: "/dx" },
+    memory: [576, 1536],
     env: [
       ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" INI=DeusExGL.ini'],
       ["THESEUS_ENV_DXL_LOG_STDERR", "1"],
@@ -891,6 +891,7 @@ const PROGRAMS = new Map<string, Program>([
   // ra-index.json.
   ["rap_prog", {
     files: { index: "/ra-index.json", base: "/ra" },
+    memory: [416, 768],
     // Dragging draws the selection box; moving the cursor alone does nothing in Red Alert.
     dragPresses: true,
     // Two fingers scroll the map (the cursor on the screen's edge) instead of sending Escape.
@@ -906,6 +907,7 @@ const PROGRAMS = new Map<string, Program>([
     // The game creates Running.ini at start and deletes it when it exits. Closing the tab
     // leaves it, and the next start would open the safe-mode wizard (a modal dialog).
     files: { index: "/ut99-index.json", base: "/ut99", discard: ["System/Running.ini"] },
+    memory: [576, 1536],
     env: [
       ["THESEUS_CMDLINE", "C:\\System\\UnrealTournament.exe"],
       ["THESEUS_ECHO_FILE", "UnrealTournament.log"],
@@ -920,6 +922,10 @@ const PROGRAMS = new Map<string, Program>([
   ["pathsf", {}],
 ]);
 
+/** A program's wasm memory unless it says (Program.memory): the default 1 GB guest memory
+ * (runtime/src/memory.rs) and the module's static data, and all of wasm32 as the maximum. */
+const DEFAULT_MEMORY: [number, number] = [1088, 4096];
+
 async function main() {
   if (!window.SharedArrayBuffer) {
     document.body.innerText = "SharedArrayBuffer is not supported; possibly try reloading";
@@ -930,20 +936,19 @@ async function main() {
   // Before anything can fail, so the failure is reported.
   const telemetry = params.has("telemetry") ? new Telemetry("./__telemetry") : undefined;
 
-  const wasmPageSize = 64 << 10;
-  const memorySize = { initial: (1088 << 20) / wasmPageSize, maximum: 65536 };
+  const name = params.get("exe") ?? "mine";
+  const program = PROGRAMS.get(name);
+  // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
+  // against a limit per process, and reserves address space for the maximum when it can't use a
+  // 4 GB "fast memory" (at most 3 per process on iOS): NOTES.md "Memory footprint".
+  const [initialMB, maximumMB] = program?.memory ?? DEFAULT_MEMORY;
+  const memorySize = { initial: initialMB * 16, maximum: maximumMB * 16 };
   let memory: WebAssembly.Memory;
   try {
-    memory = new WebAssembly.Memory({
-      // memory args are in units of wasm page size
-      // Above the largest module's static data: the 1 GB guest memory (runtime/src/memory.rs)
-      // plus Deus Ex's 11 MB.
-      ...memorySize, // maximum 4 GB, all of wasm32 (Deus Ex alone has 1 GB of guest memory)
-      shared: true,
-    });
+    memory = new WebAssembly.Memory({ ...memorySize, shared: true });
   } catch (e) {
-    // Seen on an iPad with two games open, reloading one: each holds over a gigabyte, and the
-    // page being replaced still held its own.
+    // Seen on an iPad with two games open, reloading one: each held over a gigabyte (1 GB of guest
+    // memory each until December 2026), and the page being replaced still held its own.
     telemetry?.error(`memory: ${e}`, memorySize);
     document.body.innerText = `Not enough memory for the game (${e}). Close other tabs running games, then reload.`;
     return;
@@ -977,9 +982,7 @@ async function main() {
   for (const type of ["gesturestart", "gesturechange", "dblclick"]) {
     document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
   }
-  const name = params.get("exe") ?? "mine";
   host.testRun = new TestRun(memory, name, telemetry);
-  const program = PROGRAMS.get(name);
   if (!program) {
     document.body.innerText = `no such program ${name}`;
     return;
@@ -1017,15 +1020,34 @@ async function main() {
   for (const [param, value] of params) {
     if (param.startsWith("env.")) env.push([param.slice(4), value]);
   }
+  // The program's files: its file worker (io.ts) lists them, then reads and writes them for it.
   // ?reset deletes the program's saved files and downloads.
+  let files: [string, number][] | undefined;
+  let io: MessagePort | undefined;
   if (program.files) {
     const { index, base, discard = [] } = program.files;
-    host.files = await ProgramFiles.open(name, index, base, params.has("reset"), (text) => host.console_write(text));
-    for (const path of discard) await host.files.remove(path);
+    const ioWorker = new Worker(new URL("./io.js", import.meta.url), { type: "module" });
+    files = await new Promise<[string, number][]>((ready, fail) => {
+      ioWorker.onmessage = (e) => {
+        const m = e.data;
+        if (m.ready) ready(m.ready);
+        else if (m.error) fail(new Error(m.error));
+        else if (m.log) host.console_write(m.log);
+        else if (m.stats) (globalThis as any).fileStats = m.stats;
+        // Ask the browser not to clear the saves when it needs space (Safari may decline).
+        else if (m.wrote) navigator.storage.persist?.().then((granted) => console.log(`persistent storage: ${granted}`));
+      };
+      ioWorker.onerror = (e) => fail(new Error(`file worker: ${e.message}`));
+      const init: IoInit = { name, index, base, reset: params.has("reset"), discard, memory };
+      ioWorker.postMessage({ init });
+    });
     host.mark("files-listed");
+    const channel = new MessageChannel();
+    ioWorker.postMessage({ port: channel.port1 }, [channel.port1]);
+    io = channel.port2;
   }
-  const message: worker.StartMessage = { env, name, memory, files: host.files?.list() };
-  worker.postMessage(message);
+  const message: worker.StartMessage = { env, name, memory, files, ...(io ? { io } : {}) };
+  worker.postMessage(message, io ? [io] : []);
 }
 main().catch((e) => {
   // On an iPad there's no console to read: say so on the page.
