@@ -70,3 +70,98 @@ pub fn QueryPerformanceFrequency(ctx: &mut Context, lpFrequency: crate::Ptr<u64>
     lpFrequency.write(&mut ctx.memory, 1000).unwrap();
     true
 }
+
+/// FILETIME units (100 ns) from 1601-01-01 to 1970-01-01.
+const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
+
+/// (year, month, day) for days since 1970-01-01 (Howard Hinnant's civil_from_days).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + (month <= 2) as i64, month, day)
+}
+
+/// Days since 1970-01-01 for a date (days_from_civil).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// The MS-DOS date and time (two-second steps, 1980 to 2107) of a FILETIME, clamped to that range.
+fn dos_date_time(filetime: u64) -> (u16, u16) {
+    let secs = (filetime as i64 - UNIX_EPOCH_FILETIME).div_euclid(10_000_000);
+    let (y, m, d) = civil_from_days(secs.div_euclid(86400));
+    let rem = secs.rem_euclid(86400);
+    if y < 1980 {
+        return (1 << 5 | 1, 0); // 1980-01-01 00:00:00
+    }
+    if y > 2107 {
+        return (127 << 9 | 12 << 5 | 31, 23 << 11 | 59 << 5 | 29); // 2107-12-31 23:59:58
+    }
+    let date = ((y - 1980) << 9 | m << 5 | d) as u16;
+    let time = ((rem / 3600) << 11 | (rem / 60 % 60) << 5 | (rem % 60) / 2) as u16;
+    (date, time)
+}
+
+/// Windows fails for a time outside the MS-DOS range; here it reads as the nearest end of it
+/// instead, since the file times this kernel32 reports are zero (1601): Red Alert's Load
+/// Mission list converts each save's time.
+#[win32_derive::dllexport]
+pub fn FileTimeToDosDateTime(
+    ctx: &mut Context,
+    lpFileTime: crate::Ptr<u64>,
+    lpFatDate: crate::Ptr<u16>,
+    lpFatTime: crate::Ptr<u16>,
+) -> bool {
+    let Some(filetime) = lpFileTime.read(&ctx.memory) else {
+        return false;
+    };
+    let (date, time) = dos_date_time(filetime);
+    lpFatDate.write(&mut ctx.memory, date).is_some()
+        && lpFatTime.write(&mut ctx.memory, time).is_some()
+}
+
+#[win32_derive::dllexport]
+pub fn DosDateTimeToFileTime(
+    ctx: &mut Context,
+    wFatDate: u32,
+    wFatTime: u32,
+    lpFileTime: crate::Ptr<u64>,
+) -> bool {
+    let (date, time) = (wFatDate as i64 & 0xffff, wFatTime as i64 & 0xffff);
+    let days = days_from_civil(
+        1980 + (date >> 9),
+        (date >> 5 & 15).max(1),
+        (date & 31).max(1),
+    );
+    let secs = days * 86400 + (time >> 11) * 3600 + (time >> 5 & 63) * 60 + (time & 31) * 2;
+    let filetime = (secs * 10_000_000 + UNIX_EPOCH_FILETIME) as u64;
+    lpFileTime.write(&mut ctx.memory, filetime).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dos_times() {
+        // 2026-12-03 12:34:56 UTC
+        let secs = days_from_civil(2026, 12, 3) * 86400 + 12 * 3600 + 34 * 60 + 56;
+        let ft = (secs * 10_000_000 + UNIX_EPOCH_FILETIME) as u64;
+        let (date, time) = dos_date_time(ft);
+        assert_eq!((date >> 9, date >> 5 & 15, date & 31), (46, 12, 3));
+        assert_eq!((time >> 11, time >> 5 & 63, time & 31), (12, 34, 28));
+        assert_eq!(dos_date_time(0), (0x21, 0));
+        assert_eq!(civil_from_days(days_from_civil(1980, 1, 1)), (1980, 1, 1));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+}

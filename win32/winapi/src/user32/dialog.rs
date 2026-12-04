@@ -5,28 +5,52 @@ use crate::{
     user32::{HINSTANCE, HWND},
 };
 
+/// IDOK: what a dialog's default (OK) button ends it with.
+const IDOK: i32 = 1;
+
+/// A modal dialog box isn't shown: dialogs here have no controls (see create_dialog), and a
+/// dialog procedure that sets up its controls would fail without them. It reads as answered
+/// with its default button, without its procedure running. Unreal Engine 1 games open one at
+/// start after an unclean exit (closing or reloading the tab leaves the Running.ini that a
+/// normal exit deletes: "safe mode?"): accepting it starts the game as usual.
+fn dialog_box(template: String) -> i32 {
+    log::warn!("DialogBox({template}): not shown; answered with the default button (IDOK)");
+    IDOK
+}
+
+/// A template name: a string, or a resource number (MAKEINTRESOURCE).
+fn template_name(ctx: &Context, p: u32, wide: bool) -> String {
+    if p < 0x1_0000 {
+        format!("#{p}")
+    } else if wide {
+        ctx.memory.read_wstr(p).to_string_lossy()
+    } else {
+        ctx.memory.read_str(p)
+    }
+}
+
 #[win32_derive::dllexport]
 pub fn DialogBoxParamA(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _hInstance: HINSTANCE,
-    _lpTemplateName: Ptr<u8>,
+    lpTemplateName: Ptr<u8>,
     _hWndParent: HWND,
     _lpDialogFunc: Ptr<()>, /* DLGPROC */
     _dwInitParam: u32,
 ) -> i32 {
-    stub!(1) // return value from dialog proc
+    dialog_box(template_name(ctx, lpTemplateName.addr, false))
 }
 
 #[win32_derive::dllexport]
 pub fn DialogBoxParamW(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _hInstance: HINSTANCE,
-    _lpTemplateName: Ptr<u16>, /* WSTR */
+    lpTemplateName: Ptr<u16>, /* WSTR */
     _hWndParent: HWND,
     _lpDialogFunc: Ptr<()>, /* DLGPROC */
     _dwInitParam: u32,
 ) -> i32 {
-    todo!()
+    dialog_box(template_name(ctx, lpTemplateName.addr, true))
 }
 
 #[win32_derive::dllexport]
@@ -36,12 +60,13 @@ pub fn CheckDlgButton(
     _nIDButton: i32,
     _uCheck: u32, /* DLG_BUTTON_CHECK_STATE */
 ) -> bool {
-    todo!()
+    false // no such control (see GetDlgItem)
 }
 
 #[win32_derive::dllexport]
 pub fn EndDialog(_ctx: &mut Context, _hDlg: HWND, _nResult: i32) -> bool {
-    todo!()
+    // Modal dialogs aren't run (DialogBoxParamA), so there is no dialog loop to end.
+    true
 }
 
 #[win32_derive::dllexport]
@@ -58,7 +83,7 @@ pub fn SendDlgItemMessageA(
 
 #[win32_derive::dllexport]
 pub fn IsDlgButtonChecked(_ctx: &mut Context, _hDlg: HWND, _nIDButton: i32) -> u32 {
-    todo!()
+    0 // BST_UNCHECKED: no such control
 }
 
 #[win32_derive::dllexport]
@@ -70,24 +95,32 @@ pub fn GetDlgItem(_ctx: &mut Context, _hDlg: HWND, _nIDDlgItem: i32) -> HWND {
 
 #[win32_derive::dllexport]
 pub fn GetDlgItemInt(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _hDlg: HWND,
     _nIDDlgItem: i32,
-    _lpTranslated: Ptr<u32>,
+    lpTranslated: Ptr<u32>,
     _bSigned: bool,
 ) -> u32 {
-    todo!()
+    // No such control: nothing translated.
+    if lpTranslated.addr != 0 {
+        lpTranslated.write(&mut ctx.memory, 0);
+    }
+    0
 }
 
 #[win32_derive::dllexport]
 pub fn GetDlgItemTextW(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _hDlg: HWND,
     _nIDDlgItem: i32,
-    _lpString: Ptr<u16>, /* WSTR */
-    _cchMax: i32,
+    lpString: Ptr<u16>, /* WSTR */
+    cchMax: i32,
 ) -> u32 {
-    todo!()
+    // No such control: an empty string.
+    if cchMax > 0 && lpString.addr != 0 {
+        lpString.write(&mut ctx.memory, 0);
+    }
+    0
 }
 
 #[win32_derive::dllexport]
@@ -98,7 +131,7 @@ pub fn SetDlgItemInt(
     _uValue: u32,
     _bSigned: bool,
 ) -> bool {
-    todo!()
+    false // no such control
 }
 
 #[win32_derive::dllexport]
@@ -108,7 +141,7 @@ pub fn SetDlgItemTextW(
     _nIDDlgItem: i32,
     _lpString: Ptr<u16>, /* WSTR */
 ) -> bool {
-    todo!()
+    false // no such control
 }
 
 #[win32_derive::dllexport]

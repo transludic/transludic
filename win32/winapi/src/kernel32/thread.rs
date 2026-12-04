@@ -55,6 +55,15 @@ pub fn teb_mut<'a>(ctx: &'a mut Context) -> &'a mut TEB {
     teb_ptr.aligned_mut(&mut ctx.memory)
 }
 
+/// Threads the host couldn't start (the web has no threads): their ids, so what is sent to them
+/// (PostThreadMessage) isn't kept for a reader that never comes.
+static UNSTARTED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether thread `id` was created but never started.
+pub fn unstarted(id: u32) -> bool {
+    UNSTARTED.lock().unwrap().contains(&id)
+}
+
 impl kernel32::State {
     pub fn create_thread(
         &mut self,
@@ -86,12 +95,19 @@ impl kernel32::State {
         // messages.
         // Threads take turns (crate::gil): the new one runs when the others block.
         crate::gil::thread_created();
+        let thread_id = new_ctx.thread_id;
         if let Err(err) = std::thread::Builder::new()
             .name(name.clone())
-            .spawn(move || crate::gil::thread_body(|| proc(&mut new_ctx)))
+            .spawn(move || {
+                crate::gil::thread_body(|| {
+                    crate::crash::set_context(&new_ctx);
+                    proc(&mut new_ctx)
+                })
+            })
         {
             log::warn!("{name} not started: {err}");
             crate::gil::thread_failed();
+            UNSTARTED.lock().unwrap().push(thread_id);
         }
     }
 
@@ -177,4 +193,11 @@ pub fn SetThreadPriority(
     _nPriority: u32, /* THREAD_PRIORITY */
 ) -> bool {
     stub!(true)
+}
+
+/// Threads start as they're created (CreateThread doesn't keep CREATE_SUSPENDED), so none is
+/// suspended: the previous suspend count is 0.
+#[win32_derive::dllexport]
+pub fn ResumeThread(_ctx: &mut Context, _hThread: u32) -> u32 {
+    0
 }

@@ -9,6 +9,8 @@ use crate::{
 
 #[win32_derive::dllexport]
 pub fn ExitProcess(_ctx: &mut Context, uExitCode: u32) -> u32 {
+    // Not a crash (the web build traps here): reported, so a run that ends is told apart.
+    crate::crash::report_exit(uExitCode);
     std::process::exit(uExitCode as i32);
 }
 
@@ -80,9 +82,12 @@ fn align_to_4(x: usize) -> usize {
 impl kernel32::State {
     pub fn init_process(&mut self, ctx: &mut Context) {
         let process_data_addr = self.mappings.alloc("process data".into(), 0x1000);
-        // Games of this era load whole asset archives into the process heap,
-        // so give it room: half the address space, which is ours to spend.
-        let heap_size = (ctx.memory.bytes.len() / 2) as u32;
+        // Games of this era load whole asset archives into the process heap, so give it room:
+        // half the guest memory, which is ours to spend, or the largest free range if that's
+        // less (the modules may sit in the middle of a smaller guest memory), whose rest stays
+        // for VirtualAlloc, stacks and other heaps.
+        let largest_free = self.mappings.largest_free().map_or(0, |(_, size)| size);
+        let heap_size = ((ctx.memory.bytes.len() / 2) as u32).min(largest_free & !0xfff);
 
         let origin = ctx.memory.as_ptr() as usize;
         let buf = &mut ctx.memory[process_data_addr..][..0x1000];
@@ -122,7 +127,7 @@ impl kernel32::State {
         let (peb, _buf) = PEB::mut_from_prefix(buf).unwrap();
         peb.ProcessParameters = (params as *const _ as usize - origin) as u32;
 
-        let heap_addr = self.mappings.alloc("process heap".into(), heap_size);
+        let heap_addr = self.mappings.alloc_heap("process heap".into(), heap_size);
         let process_heap = Heap::new(heap_addr, heap_size);
         peb.ProcessHeap = process_heap.addr;
         self.process_heap = process_heap;
@@ -189,3 +194,103 @@ pub fn SetPriorityClass(
 ) -> bool {
     stub!(true)
 }
+
+/// Other programs (a web browser for a menu's link, a tool, a chat client): there are none, as
+/// for ShellExecute. The program sees the file as missing.
+#[win32_derive::dllexport]
+pub fn CreateProcessA(
+    ctx: &mut Context,
+    lpApplicationName: u32,
+    lpCommandLine: u32,
+    _lpProcessAttributes: u32,
+    _lpThreadAttributes: u32,
+    _bInheritHandles: bool,
+    _dwCreationFlags: u32,
+    _lpEnvironment: u32,
+    _lpCurrentDirectory: u32,
+    _lpStartupInfo: u32,
+    _lpProcessInformation: u32,
+) -> bool {
+    let s = |p: u32| {
+        if p == 0 {
+            String::new()
+        } else {
+            ctx.memory.read_str(p)
+        }
+    };
+    log::warn!(
+        "CreateProcess({:?}, {:?}): no other programs",
+        s(lpApplicationName),
+        s(lpCommandLine)
+    );
+    kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+    false
+}
+
+#[win32_derive::dllexport]
+pub fn CreateProcessW(
+    ctx: &mut Context,
+    lpApplicationName: u32,
+    lpCommandLine: u32,
+    _lpProcessAttributes: u32,
+    _lpThreadAttributes: u32,
+    _bInheritHandles: bool,
+    _dwCreationFlags: u32,
+    _lpEnvironment: u32,
+    _lpCurrentDirectory: u32,
+    _lpStartupInfo: u32,
+    _lpProcessInformation: u32,
+) -> bool {
+    let s = |p: u32| {
+        if p == 0 {
+            String::new()
+        } else {
+            ctx.memory.read_wstr(p).to_string_lossy()
+        }
+    };
+    log::warn!(
+        "CreateProcess({:?}, {:?}): no other programs",
+        s(lpApplicationName),
+        s(lpCommandLine)
+    );
+    kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+    false
+}
+
+/// No process was ever started (CreateProcess), so no handle is one.
+#[win32_derive::dllexport]
+pub fn GetExitCodeProcess(_ctx: &mut Context, _hProcess: u32, _lpExitCode: u32) -> bool {
+    kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    false
+}
+
+/// Pipes connect to other programs' standard streams (CreateProcess): not supported.
+#[win32_derive::dllexport]
+pub fn CreatePipe(
+    _ctx: &mut Context,
+    _hReadPipe: u32,
+    _hWritePipe: u32,
+    _lpPipeAttributes: u32,
+    _nSize: u32,
+) -> bool {
+    kernel32::set_last_error(ERROR_NOT_SUPPORTED);
+    false
+}
+
+#[win32_derive::dllexport]
+pub fn PeekNamedPipe(
+    _ctx: &mut Context,
+    _hNamedPipe: u32,
+    _lpBuffer: u32,
+    _nBufferSize: u32,
+    _lpBytesRead: u32,
+    _lpTotalBytesAvail: u32,
+    _lpBytesLeftThisMessage: u32,
+) -> bool {
+    kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    false
+}
+
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_SUPPORTED: u32 = 50;

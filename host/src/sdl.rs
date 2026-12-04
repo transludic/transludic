@@ -545,6 +545,9 @@ impl Host {
     /// Runtime interrupts (see runtime::interrupt): store 0 to `*request` whenever the time in
     /// `*due` (this host's `time()` + 1, or 0 for none) is `grace_ms` past, checked every
     /// millisecond from a thread of its own.
+    /// The guest memory in use: natively runtime logs it as it grows.
+    pub fn guest_top(&self, _top: &'static std::sync::atomic::AtomicU32) {}
+
     pub fn start_ticker(
         &self,
         request: &'static std::sync::atomic::AtomicU32,

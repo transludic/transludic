@@ -71,6 +71,17 @@ export class Telemetry {
     this.post(false);
   }
 
+  /** A sample of the caller's own (testrun.ts), posted with the next batch, or now with `post`. */
+  sample(sample: Sample, post = false): void {
+    this.push(sample);
+    if (post) void this.post(false);
+  }
+
+  /** Post what is queued now, and wait for the server to take it. */
+  async flush(): Promise<void> {
+    await this.post(false);
+  }
+
   /** Text the program logged (the page's console). */
   write(text: string): void {
     this.log += text;
@@ -83,7 +94,10 @@ export class Telemetry {
     if (workerMs !== undefined && workerMs > 0) this.workerMs.push(workerMs);
     const now = performance.now();
     if (this.lastFrame) this.intervals.push(now - this.lastFrame);
-    else this.mark("first-frame");
+    else {
+      this.mark("first-frame");
+      this.push({ kind: "memory", at: "first-frame", ...this.memoryStats() });
+    }
     this.lastFrame = now;
     this.pageMs.push(pageMs);
   }
@@ -123,13 +137,17 @@ export class Telemetry {
     if (post) this.post(false);
   }
 
-  /** MB: the program's wasm memory (reserved, not all of it touched), and the page's JavaScript
-   * heap where the browser says (Chrome; Safari reports neither the heap nor the process). */
+  /** MB: the program's wasm memory (its size: reserved, not all of it touched), how much of the
+   * guest memory in it the program uses (the end of the highest part, runtime GUEST_TOP), and the
+   * page's JavaScript heap where the browser says (Chrome; Safari reports neither the heap nor
+   * the process). */
   private memoryStats(): Record<string, number> {
     const mb = (bytes: number) => Math.round(bytes / (1 << 20));
     const heap = (performance as any).memory;
+    const guest = (globalThis as any).guestTopMB;
     return {
       ...(this.wasmMemory ? { wasm: mb(this.wasmMemory.buffer.byteLength) } : {}),
+      ...(guest ? { guest } : {}),
       ...(heap ? { jsHeap: mb(heap.usedJSHeapSize) } : {}),
     };
   }
@@ -138,13 +156,13 @@ export class Telemetry {
     this.queue.push({ t: Math.round(performance.now()), ...sample });
   }
 
-  private post(final: boolean): void {
+  private post(final: boolean): Promise<void> | undefined {
     if (!this.queue.length) return;
     const body = JSON.stringify({ session: this.session, samples: this.queue });
     this.queue = [];
     if (final) navigator.sendBeacon(this.url, body);
     // keepalive (so a post survives navigation) only takes bodies under 64 KiB.
-    else fetch(this.url, { method: "POST", body, keepalive: body.length < 60000 }).catch(() => {});
+    else return fetch(this.url, { method: "POST", body, keepalive: body.length < 60000 }).then(() => {}, () => {});
   }
 }
 

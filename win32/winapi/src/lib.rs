@@ -7,6 +7,7 @@ pub mod bitmap_format;
 mod com;
 pub mod comctl32;
 pub mod comdlg32;
+pub mod crash;
 pub mod ddraw;
 pub mod dinput;
 mod dllexport;
@@ -95,14 +96,16 @@ pub fn load(exe: &EXEData) -> Context {
 
     // Room for the program's image, its heaps and the flat pool games of this
     // era carve out for themselves.
-    let memory_size = 256 << 20;
+    let memory_size = (256 << 20).min(runtime::GUEST_SIZE);
     let mut memory = Memory::leak_new(memory_size);
 
     kernel32::init_state(exe.image_base, exe.resources.clone());
 
     let mut regs = Regs::default();
     let mut mappings = Mappings::default();
+    mappings.set_limit(memory_size);
     (exe.init)(&mut regs, &mut memory, &mut mappings);
+    crash::install();
 
     let mut lock = kernel32::lock();
     // The mappings the program declared have to reach the state, or every
@@ -131,6 +134,7 @@ pub fn load(exe: &EXEData) -> Context {
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
+    crash::set_context(ctx);
     ctx.call32_x86(exe.entry_point, vec![]);
     // TODO: per Windows, we need to join any spawned threads here.
 }

@@ -112,7 +112,7 @@ impl State {
             const HEAP_SIZE: u32 = 16 << 20;
             let addr = kernel32::lock()
                 .mappings
-                .alloc("winmm mmio buffers".into(), HEAP_SIZE);
+                .alloc_heap("winmm mmio buffers".into(), HEAP_SIZE);
             Heap::new(addr, HEAP_SIZE)
         })
     }

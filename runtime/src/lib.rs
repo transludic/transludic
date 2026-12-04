@@ -1,6 +1,7 @@
 mod callprof;
 mod code_copy;
 mod codemap;
+mod coverage;
 mod exe;
 mod flags;
 mod fpu;
@@ -13,6 +14,9 @@ mod ops;
 mod registers;
 mod segofs;
 pub use callprof::{CallKind, call_profile};
+pub use coverage::{
+    CoverageModule, coverage_modules, coverage_register, note_failure, take_failure,
+};
 pub use hookbench::{entry_hook, set_entry_hook};
 pub mod interrupt;
 pub use interrupt::max_depth;
@@ -22,7 +26,7 @@ pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{FPU, f64_to_f80, f80_to_f64, fpu_stack_overflow, fpu_stack_underflow};
 pub use machine::{BlockCache, CPU, Context, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};
-pub use memory::Memory;
+pub use memory::{GUEST_SIZE, GUEST_TOP, Memory, note_guest_top};
 pub use mmx::MMX;
 pub use ops::*;
 pub use registers::Regs;
@@ -67,6 +71,7 @@ pub fn log_missing_addr(addr: u32) {
 /// analysis didn't produce a block for.
 pub fn unknown_block(addr: u32) -> Cont {
     log_missing_addr(addr);
+    note_failure("unknown-addr", addr);
     panic!(
         "jmp to unknown block {addr:#010x}; \
          re-run tc with --entry-points-file (see THESEUS_MISSING_ADDRS)"
