@@ -76,15 +76,19 @@ async function run(start: StartMessage) {
   }
   const begin = performance.now();
   const exe = await import(`./exe/${name}/${name}.js`);
-  // Compiled here rather than by the module's init, to hand to the program's thread workers.
-  const url = new URL(`./exe/${name}/${name}_bg.wasm`, import.meta.url);
+  // The compiled module, kept from the module's own init to hand to the program's thread
+  // workers. (Its URL is the glue's: built here, the bundler would make every program's a
+  // dependency of this worker.)
+  const { instantiateStreaming, instantiate } = WebAssembly;
+  const keep = (r: WebAssembly.WebAssemblyInstantiatedSource) => ((wasmModule = r.module), r);
+  WebAssembly.instantiateStreaming = (source, imports) => instantiateStreaming(source, imports).then(keep);
+  (WebAssembly as any).instantiate = (bytes: any, imports: any) =>
+    instantiate(bytes, imports).then((r: any) => (r instanceof WebAssembly.Instance ? r : keep(r)));
   try {
-    wasmModule = await WebAssembly.compileStreaming(fetch(url));
-  } catch {
-    // (A server that doesn't send application/wasm.)
-    wasmModule = await WebAssembly.compile(await (await fetch(url)).arrayBuffer());
+    await exe.default(/* module */ undefined, memory);
+  } finally {
+    Object.assign(WebAssembly, { instantiateStreaming, instantiate });
   }
-  await exe.default({ module_or_path: wasmModule, memory });
   // ?parkthreads=N: N idle thread workers on this module, to measure what each costs.
   for (let i = 0; i < (start.park ?? 0); i++) (self as any).send_to_host("spawn_thread", [0, `parked ${i}`], 0);
   [program, programMemory] = [exe, memory];
