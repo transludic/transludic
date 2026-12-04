@@ -642,3 +642,8 @@ pub fn GetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
     }
     true
 }
+
+#[win32_derive::dllexport]
+pub fn MapVirtualKeyW(ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
+    MapVirtualKeyA(ctx, uCode, uMapType)
+}

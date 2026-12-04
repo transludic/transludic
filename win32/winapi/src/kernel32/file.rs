@@ -44,6 +44,18 @@ fn initial_cwd() -> &'static std::path::Path {
     CWD.get_or_init(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
 }
 
+/// THESEUS_CWD=<Windows path>: the program's current directory at start (a launcher's working
+/// directory, e.g. C:\WC2R\x86), instead of C:\ (the host's cwd).
+pub fn set_startup_dir() {
+    let Some(dir) = host::env_var("THESEUS_CWD") else {
+        return;
+    };
+    initial_cwd();
+    if let Err(err) = host::fs::set_current_dir(&resolve_path(&dir)) {
+        log::warn!("THESEUS_CWD={dir}: {err}");
+    }
+}
+
 /// A CD-ROM drive, for programs that look for their disc: THESEUS_CDROM=<letter>,<label>,<dir>
 /// makes drive <letter>: a CD-ROM with volume label <label>, whose root is the directory <dir>
 /// of C:\ (e.g. "D,CD1,CD1"). Every other drive letter is the C: drive.

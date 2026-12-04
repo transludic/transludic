@@ -108,8 +108,10 @@ impl<'a> CodeGen<'a> {
                     self.line(format!("{} = {v} as u128;", xmm(instr.op0_register())));
                 }
             }
-            // 128-bit moves.
-            Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu | Lddqu => {
+            // 128-bit moves. The non-temporal stores (movntps/pd/dq) are plain stores: there's no
+            // cache to bypass.
+            Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu | Lddqu | Movntps | Movntpd
+            | Movntdq => {
                 if is_xmm(instr, 0) {
                     let v = self.sse_full(instr, 1);
                     self.line(format!("{} = {v};", xmm(instr.op0_register())));

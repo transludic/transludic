@@ -192,3 +192,73 @@ pub fn getnameinfo(
 ) -> i32 {
     WSAHOST_NOT_FOUND
 }
+
+// Imported by ordinal (Warcraft II Remastered): ws2_32's export ordinals.
+
+#[win32_derive::dllexport]
+pub fn ordinal2(ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
+    bind(ctx, s, name, namelen)
+}
+#[win32_derive::dllexport]
+pub fn ordinal3(ctx: &mut Context, s: u32) -> i32 {
+    closesocket(ctx, s)
+}
+#[win32_derive::dllexport]
+pub fn ordinal6(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
+    getsockname(ctx, s, name, namelen)
+}
+#[win32_derive::dllexport]
+pub fn ordinal9(ctx: &mut Context, hostshort: u32) -> u32 {
+    htons(ctx, hostshort)
+}
+#[win32_derive::dllexport]
+pub fn ordinal10(ctx: &mut Context, s: u32, cmd: i32, argp: u32) -> i32 {
+    ioctlsocket(ctx, s, cmd, argp)
+}
+#[win32_derive::dllexport]
+pub fn ordinal17(
+    ctx: &mut Context,
+    s: u32,
+    buf: u32,
+    len: i32,
+    flags: i32,
+    from: u32,
+    fromlen: u32,
+) -> i32 {
+    recvfrom(ctx, s, buf, len, flags, from, fromlen)
+}
+#[win32_derive::dllexport]
+pub fn ordinal20(
+    ctx: &mut Context,
+    s: u32,
+    buf: u32,
+    len: i32,
+    flags: i32,
+    to: u32,
+    tolen: i32,
+) -> i32 {
+    sendto(ctx, s, buf, len, flags, to, tolen)
+}
+#[win32_derive::dllexport]
+pub fn ordinal21(
+    ctx: &mut Context,
+    s: u32,
+    level: i32,
+    optname: i32,
+    optval: u32,
+    optlen: i32,
+) -> i32 {
+    setsockopt(ctx, s, level, optname, optval, optlen)
+}
+#[win32_derive::dllexport]
+pub fn ordinal23(ctx: &mut Context, af: i32, ty: i32, protocol: i32) -> i32 {
+    socket(ctx, af, ty, protocol)
+}
+#[win32_derive::dllexport]
+pub fn ordinal115(ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> i32 {
+    WSAStartup(ctx, wVersionRequested, lpWSAData)
+}
+#[win32_derive::dllexport]
+pub fn ordinal116(ctx: &mut Context) -> i32 {
+    WSACleanup(ctx)
+}

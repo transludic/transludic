@@ -4,6 +4,7 @@
 
 pub mod advapi32;
 pub mod bitmap_format;
+pub mod clientsdk;
 mod com;
 pub mod comctl32;
 pub mod comdlg32;
@@ -27,6 +28,7 @@ mod locked_state;
 pub mod msacm32;
 pub mod msvcrt;
 pub mod ole32;
+pub mod oleaut32;
 pub mod opengl32;
 pub mod opengl32_core;
 mod point;
@@ -36,9 +38,12 @@ mod ptr;
 mod rect;
 mod resample;
 pub mod sdl2;
+pub mod setupapi;
 pub mod shell32;
+pub mod tapi32;
 pub mod trace;
 pub mod user32;
+pub mod version;
 pub mod winmm;
 pub mod ws2_32;
 pub mod wsock32;
@@ -98,8 +103,29 @@ macro_rules! stub {
         $arg
     }};
 }
+/// A function winapi doesn't implement: report the call (the first few times, then at powers
+/// of two), set ERROR_CALL_NOT_IMPLEMENTED and return `ret`, the function's failure value.
+macro_rules! unimplemented_call {
+    ($name:expr, $ret:expr $(, $arg:expr)*) => {{
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 4 || n.is_power_of_two() {
+            let args: &[u32] = &[$($arg),*];
+            log::warn!(
+                "unimplemented: {}({}) fails with {:#x} (call {})",
+                $name,
+                args.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(", "),
+                $ret,
+                n + 1
+            );
+        }
+        crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+        $ret
+    }};
+}
 use runtime::{CPU, Context, EXEData, Mappings, Memory, Regs};
 pub(crate) use stub;
+pub(crate) use unimplemented_call;
 
 /// 64-bit code's stack pointer (the low half: guest memory is below 4 GB). Only for
 /// `ctx.cpu.long_mode()`, which is never true without the x64 feature.
@@ -174,11 +200,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
     crash::set_context(ctx);
-    #[cfg(feature = "x64")]
-    if ctx.cpu.long_mode() {
-        kernel32::init_static_tls(ctx, &[exe.image_base]);
-        kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
-    }
+    kernel32::init_static_tls(ctx, &[exe.image_base]);
+    kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
     ctx.call_guest(exe.entry_point, &[]);
     // TODO: per Windows, we need to join any spawned threads here.
 }

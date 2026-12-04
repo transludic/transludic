@@ -749,3 +749,39 @@ pub fn ValidateRect(_ctx: &mut Context, _hWnd: HWND, _lpRect: Ptr<RECT>) -> bool
     }
     true
 }
+
+/// Window text isn't kept: every window's is empty.
+#[win32_derive::dllexport]
+pub fn GetWindowTextA(ctx: &mut Context, _hWnd: u32, lpString: u32, nMaxCount: i32) -> i32 {
+    if nMaxCount > 0 {
+        ctx.memory.write::<u8>(lpString, 0);
+    }
+    0
+}
+
+#[win32_derive::dllexport]
+pub fn GetWindowTextW(ctx: &mut Context, _hWnd: u32, lpString: u32, nMaxCount: i32) -> i32 {
+    if nMaxCount > 0 {
+        ctx.memory.write::<u16>(lpString, 0);
+    }
+    0
+}
+
+/// SDL_WaitEventTimeout's wait for input. Handles (none in SDL's use) aren't waited on: after a
+/// short sleep it reports input, so the caller pumps its queue (PeekMessage hands over the
+/// turn and runs the timers).
+#[win32_derive::dllexport]
+pub fn MsgWaitForMultipleObjects(
+    ctx: &mut Context,
+    nCount: u32,
+    _pHandles: u32,
+    _fWaitAll: bool,
+    dwMilliseconds: u32,
+    _dwWakeMask: u32,
+) -> u32 {
+    if nCount != 0 {
+        log::warn!("MsgWaitForMultipleObjects: {nCount} handles aren't waited on");
+    }
+    crate::kernel32::Sleep(ctx, dwMilliseconds.min(1));
+    nCount // WAIT_OBJECT_0 + nCount: input is available
+}

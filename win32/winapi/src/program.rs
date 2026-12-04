@@ -228,10 +228,10 @@ pub fn run(
     }
     lock.init_process(&mut ctx);
     drop(lock);
+    kernel32::set_startup_dir();
     #[cfg(feature = "x64")]
     crate::data_imports::bind(&mut ctx);
-    #[cfg(feature = "x64")]
-    if ctx.cpu.long_mode() {
+    {
         let bases: Vec<u32> = all.iter().map(|m| m.base).collect();
         kernel32::init_static_tls(&mut ctx, &bases);
         kernel32::run_tls_callbacks(&mut ctx, 1); // DLL_PROCESS_ATTACH
