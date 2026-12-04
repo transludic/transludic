@@ -50,8 +50,13 @@ pub fn set_seg_base(selector: u16, base: u32) {
     SEG_BASES[(selector >> 3) as usize].store(base, Ordering::Relaxed);
 }
 
+#[inline(always)]
 pub fn seg_base_of(selector: u16) -> u32 {
-    SEG_BASES[(selector >> 3) as usize].load(Ordering::Relaxed)
+    if cfg!(feature = "seg-bases") {
+        SEG_BASES[(selector >> 3) as usize].load(Ordering::Relaxed)
+    } else {
+        0
+    }
 }
 
 impl Context {
