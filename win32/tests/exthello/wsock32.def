@@ -1,0 +1,4 @@
+LIBRARY wsock32.dll
+EXPORTS
+WSAStartup@8
+WSAGetLastError@0

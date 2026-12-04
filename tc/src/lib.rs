@@ -278,11 +278,26 @@ impl State {
             }
         }
 
-        for (dll, funcs) in winapi::DYNAMIC_EXPORTS {
+        // Extern modules' too (winapi::dynamic_exports), after winapi's own.
+        for (i, (dll, funcs)) in winapi::dynamic_exports().enumerate() {
             if !module.imports.iter().any(|imp| imp.dll == *dll) {
                 continue;
             }
+            let is_extern = i >= winapi::DYNAMIC_EXPORTS.len();
+            // Extern modules are for programs (--layout) only (doc/extern-builtins.md).
+            if is_extern && self.layout.is_none() {
+                continue;
+            }
             for func in funcs.iter() {
+                // An extern module standing in for a winapi DLL may repeat its names.
+                if is_extern
+                    && module
+                        .dynamic_exports
+                        .iter()
+                        .any(|(d, f)| d == dll && f == func)
+                {
+                    continue;
+                }
                 module
                     .dynamic_exports
                     .push((dll.to_string(), func.to_string()));

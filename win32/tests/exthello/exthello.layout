@@ -1,0 +1,4 @@
+# exthello (build.sh) as a tc --layout program. hello.dll is an extern builtin module
+# (doc/extern-builtins.md): configure win32/tests/exthello/hello (and .../wsock32) first.
+exthello.exe C:\exthello.exe
+dynamic hello

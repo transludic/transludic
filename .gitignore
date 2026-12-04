@@ -16,3 +16,6 @@ web/public/ut99-index.json
 out/wc2/
 web/public/wc2
 web/public/wc2-index.json
+
+# Out-of-tree builtin modules: this checkout's setting (doc/extern-builtins.md), never commit
+/win32/winapi/extern_builtins.local
