@@ -18,6 +18,20 @@ const CHUNK = 1 << 20;
 const CHUNKED = 32 << 20;
 /** Downloads (cache/) held open for reading, at most: the most recently read. */
 const OPEN_HANDLES = 128;
+/** Read-ahead: a file read in parts whose reads follow one another (each starts where the last
+ * ended, STREAK times in a row: two blocks read one after the other in an archive's index are no
+ * stream) gets its next chunks fetched before the program asks, this many ahead of the read, at
+ * most PREFETCH_LANES requests at a time. A file can have READERS such streams at once (an archive
+ * playing music and a movie); a new one replaces the least recently read, whose waiting
+ * prefetches are dropped. */
+const AHEAD = 2;
+const STREAK = 2;
+const PREFETCH_LANES = 2;
+const READERS = 4;
+/** Downloads that couldn't be stored (a browser that can't write OPFS, a full disk) are kept in
+ * memory instead, at most this many bytes, least recently read dropped first; otherwise every
+ * read of them would download them again (WebKitGTK fetched a 25 MB archive 47 times). */
+const MEM_BYTES = 96 << 20;
 
 /** fetch with the response's body, tried again a few times when the request or its body fails
  * without an HTTP answer (a dropped connection, the COOP/COEP service worker stopped mid-response):
@@ -52,6 +66,22 @@ export class ProgramFiles {
   private bounce: Uint8Array | undefined;
   /** The read under way waited on the network (stats). */
   private netWait = false;
+  /** Downloads under way, by name in cache/, until stored: the program's reads and read-ahead
+   * share them, so a piece is fetched once and never read while it's being written. */
+  private inflight = new Map<string, Promise<Uint8Array | undefined>>();
+  /** Downloads that couldn't be stored, by name in cache/, least recently read first. */
+  private mem = new Map<string, Uint8Array>();
+  private memBytes = 0;
+  /** Names in cache/ (complete or not: a read checks the size). */
+  private have = new Set<string>();
+  /** The browser can write OPFS files here (WebKitGTK's workers can't: no createWritable or
+   * createSyncAccessHandle), so downloads are stored, not kept in memory. */
+  private canStore = "createWritable" in FileSystemFileHandle.prototype || "createSyncAccessHandle" in FileSystemFileHandle.prototype;
+  /** Per file read in parts: where its recent reads ended, the most recently read last. */
+  private readers = new Map<string, Reader[]>();
+  /** Chunks to fetch ahead, in order, and how many fetches of them are under way. */
+  private ahead: Prefetch[] = [];
+  private aheadBusy = 0;
 
   /** Bytes and requests fetched from the server, in all and by file, and reads by kind (for test
    * harnesses and telemetry). */
@@ -61,6 +91,8 @@ export class ProgramFiles {
      * the part and number of reads that waited on the network (a request made for them, or one
      * already under way), and the reads that took over a frame (16 ms). */
     waitMs: 0, waitMax: 0, netWaitMs: 0, netWaits: 0, slowWaits: 0,
+    /** Read-ahead: chunks fetched ahead, and reads served from memory (unstorable downloads). */
+    prefetched: 0, memReads: 0,
   };
 
   private constructor(
@@ -155,27 +187,125 @@ export class ProgramFiles {
       return true;
     }
     if (entry.size < CHUNKED) {
-      if (await this.readCached(entry.hash, entry.size, into, offset)) return true;
-      const data = await this.download(path, entry);
-      if (!data || data.length !== entry.size) return false;
-      await this.store(this.cache, entry.hash, data);
+      // Whole: one request, then every read of it is local.
+      if (await this.readLocal(entry.hash, entry.size, into, offset)) return true;
+      const data = await this.fetchPiece(path, entry, entry.hash, undefined, entry.size);
+      if (!data) return false;
       into.set(data.subarray(offset, end));
       return true;
     }
+    this.readAhead(path, entry, offset, end);
     for (let at = offset; at < end; ) {
       const n = Math.floor(at / CHUNK);
       const size = Math.min(CHUNK, entry.size - n * CHUNK);
       const piece = into.subarray(at - offset, Math.min(end, n * CHUNK + size) - offset);
       const from = at - n * CHUNK;
-      if (!(await this.readCached(`${entry.hash}.${n}`, size, piece, from))) {
-        const data = await this.download(path, entry, n * CHUNK, size);
+      if (!(await this.readLocal(`${entry.hash}.${n}`, size, piece, from))) {
+        const data = await this.fetchPiece(path, entry, `${entry.hash}.${n}`, n * CHUNK, size);
         if (!data) return false;
-        await this.store(this.cache, `${entry.hash}.${n}`, data);
         piece.set(data.subarray(from, from + piece.length));
       }
       at += piece.length;
     }
     return true;
+  }
+
+  /** Fill `into` from the download `name` (`size` bytes) at `at`, from memory or cache/, waiting
+   * for it if it's being downloaded; false if it isn't here. */
+  private async readLocal(name: string, size: number, into: Uint8Array, at: number): Promise<boolean> {
+    const pending = this.inflight.get(name);
+    if (pending) {
+      this.netWait = true;
+      const data = await pending.catch(() => undefined);
+      if (data) {
+        into.set(data.subarray(at, at + into.length));
+        return true;
+      }
+    }
+    const kept = this.mem.get(name);
+    if (kept) {
+      this.mem.delete(name); // most recently read: last
+      this.mem.set(name, kept);
+      this.stats.memReads++;
+      into.set(kept.subarray(at, at + into.length));
+      return true;
+    }
+    return this.readCached(name, size, into, at);
+  }
+
+  /** The download `name` in cache/ (the piece of `path` at `offset`, `size` bytes, or the whole
+   * file): fetched once however many ask for it meanwhile, and stored after it's handed out, so
+   * the program doesn't wait on the write. Kept in memory if it can't be stored. */
+  private fetchPiece(path: string, entry: { size: number; hash?: string }, name: string, offset: number | undefined, size: number): Promise<Uint8Array | undefined> {
+    const pending = this.inflight.get(name);
+    if (pending) return pending;
+    const data = (offset === undefined ? this.download(path, entry) : this.download(path, entry, offset, size))
+      .then((d) => (d && d.length === size ? d : undefined));
+    this.inflight.set(name, data);
+    data
+      .then(async (d) => {
+        if (!d) return;
+        // A piece already open for reading is complete: not written over (it may be held).
+        if (this.open.has(name)) return;
+        if (this.canStore && (await this.store(this.cache, name, d))) this.have.add(name);
+        else this.keep(name, d);
+      })
+      .catch(() => {})
+      .finally(() => this.inflight.delete(name));
+    return data;
+  }
+
+  /** Keep the download `name` in memory (it couldn't be stored), within MEM_BYTES. */
+  private keep(name: string, data: Uint8Array) {
+    if (data.length > MEM_BYTES / 2) return;
+    this.mem.set(name, data);
+    this.memBytes += data.length;
+    for (const [old, d] of this.mem) {
+      if (this.memBytes <= MEM_BYTES) break;
+      this.mem.delete(old);
+      this.memBytes -= d.length;
+    }
+  }
+
+  /** Read-ahead for a read of `path` (chunked) from `offset` to `end`: if it starts where one of
+   * the file's recent reads ended, fetch the chunks after it that aren't here. */
+  private readAhead(path: string, entry: { size: number; hash?: string }, offset: number, end: number) {
+    let readers = this.readers.get(path);
+    if (!readers) this.readers.set(path, (readers = []));
+    const i = readers.findIndex((r) => r.end === offset);
+    if (i < 0) {
+      readers.push({ end, streak: 0, dropped: false });
+      if (readers.length > READERS) readers.shift()!.dropped = true;
+      return;
+    }
+    const reader = readers.splice(i, 1)[0]!;
+    reader.end = end;
+    readers.push(reader);
+    if (++reader.streak < STREAK) return;
+    const last = Math.min(Math.floor((end - 1) / CHUNK) + AHEAD, Math.ceil(entry.size / CHUNK) - 1);
+    for (let n = Math.floor((end - 1) / CHUNK) + 1; n <= last; n++) {
+      const name = `${entry.hash}.${n}`;
+      if (this.have.has(name) || this.inflight.has(name) || this.mem.has(name) || this.ahead.some((p) => p.name === name)) continue;
+      this.ahead.push({ path, entry, name, n, reader });
+    }
+    this.pumpAhead();
+  }
+
+  private pumpAhead() {
+    while (this.aheadBusy < PREFETCH_LANES && this.ahead.length) {
+      const p = this.ahead.shift()!;
+      // Its reader was replaced (the program stopped reading that way), or it came meanwhile.
+      if (p.reader.dropped || this.have.has(p.name) || this.inflight.has(p.name) || this.mem.has(p.name)) continue;
+      this.aheadBusy++;
+      const size = Math.min(CHUNK, p.entry.size - p.n * CHUNK);
+      this.stats.prefetched++;
+      this.fetchPiece(p.path, p.entry, p.name, p.n * CHUNK, size)
+        .catch((e) => console.log(`read-ahead ${p.name}: ${e}`))
+        .finally(() => {
+          this.aheadBusy--;
+          this.pumpAhead();
+        });
+    }
   }
 
   /** `len` bytes of a file from the server at `offset`, or all of it. */
@@ -334,7 +464,10 @@ export class ProgramFiles {
     const current = new Set([...this.index.values()].map((e) => e.hash));
     const old: string[] = [];
     // A whole file is <hash>, a chunk <hash>.<n>.
-    for await (const [name] of entries(this.cache)) if (!current.has(name.split(".")[0])) old.push(name);
+    for await (const [name] of entries(this.cache)) {
+      if (!current.has(name.split(".")[0])) old.push(name);
+      else this.have.add(name);
+    }
     for (const name of old) await this.cache.removeEntry(name).catch(() => {});
   }
 
@@ -357,6 +490,23 @@ export class ProgramFiles {
       await dir.removeEntry(name, { recursive: true });
     }
   }
+}
+
+/** A stream of reads in a file: where its last read ended, how many reads in a row followed
+ * the one before; `dropped` once it's replaced. */
+interface Reader {
+  end: number;
+  streak: number;
+  dropped: boolean;
+}
+
+/** A chunk to fetch ahead (`name` in cache/, chunk `n` of `path`) for `reader`. */
+interface Prefetch {
+  path: string;
+  entry: { size: number; hash?: string };
+  name: string;
+  n: number;
+  reader: Reader;
 }
 
 /** The first 16 hex digits of the SHA-256 of `data`, as tools/web_index.py writes them. */
