@@ -28,6 +28,7 @@ pub mod msacm32;
 pub mod msvcrt;
 pub mod ole32;
 pub mod opengl32;
+pub mod opengl32_core;
 mod point;
 pub mod program;
 pub mod psapi;
@@ -57,6 +58,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // OpenGL drivers load OpenGL and its GDI helpers by name (program layouts opt in with
     // "dynamic opengl32").
     ("opengl32", opengl32::EXPORTS),
+    // OpenGL 4.6 core profile, found through wglGetProcAddress (layouts opt in with
+    // "dynamic opengl32_core"; a separate list, so other programs' builtins keep their numbers).
+    ("opengl32_core", opengl32_core::EXPORTS),
     (
         "gdi32",
         &[
