@@ -52,7 +52,7 @@ target_dir=${CARGO_TARGET_DIR:-target}
 # WASM_OUT=<dir>: where the page's modules go (default web/exe, which the dev server serves), e.g.
 # to stage a build while pages still run the one there.
 out_dir=${WASM_OUT:-web/exe}
-for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf dxp_prog rap_prog utp_prog oa_prog gl4_prog; do
+for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf threadsf dxp_prog rap_prog utp_prog oa_prog gl4_prog; do
     file=$(sed -e 's/-exe//' -e 's/-/_/' <<< "$package")
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
         continue

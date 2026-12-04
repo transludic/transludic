@@ -236,3 +236,30 @@ pub fn wall_clock() -> (f64, i32) {
         (d.as_millis() as f64, 0)
     }
 }
+
+/// Run `f` on a thread of its own: a host thread natively, a worker on the web (the page starts
+/// it on the same memory, and it calls `thread_entry`). Err if it couldn't be started.
+pub fn spawn_thread(name: String, f: Box<dyn FnOnce() + Send>) -> Result<(), String> {
+    #[cfg(all(target_family = "wasm", feature = "wasm_worker"))]
+    return wasm::spawn_thread(&name, f);
+    #[cfg(all(target_family = "wasm", not(feature = "wasm_worker")))]
+    return Err(format!("{name}: no threads without worker mode"));
+    #[cfg(not(target_family = "wasm"))]
+    std::thread::Builder::new()
+        .name(name)
+        .spawn(f)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// End the calling thread (not the first) from anywhere in its stack, without returning. Its
+/// Rust frames are abandoned, not unwound: the caller holds no locks. Natively the host thread
+/// parks for good; on the web the worker's stack is thrown away and the page ends the worker.
+pub fn exit_thread() -> ! {
+    #[cfg(target_family = "wasm")]
+    wasm::exit_thread();
+    #[cfg(not(target_family = "wasm"))]
+    loop {
+        std::thread::park();
+    }
+}

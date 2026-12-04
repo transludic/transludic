@@ -1,7 +1,7 @@
 //! kernel32 functions the Visual C++ 5 runtime (translated MSVCRT.dll) and Unreal's Core call
 //! while starting up: critical sections, interlocked operations, locale queries, path and
-//! drive queries, and system information. Threads aren't preemptive with respect to each
-//! other's guest state here, so critical sections are no-ops.
+//! drive queries, and system information. (Critical sections and interlocked operations are in
+//! sync.rs.)
 
 use runtime::Context;
 
@@ -38,58 +38,6 @@ fn put_str(ctx: &mut Context, buf: u32, size: u32, s: &str, wide: bool) -> u32 {
         ctx.memory.write::<u8>(buf + units.len() as u32, 0);
     }
     need
-}
-
-// ---- critical sections and interlocked operations
-
-#[win32_derive::dllexport]
-pub fn InitializeCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
-    for i in 0..6 {
-        ctx.memory.write::<u32>(lpCriticalSection + 4 * i, 0);
-    }
-}
-
-#[win32_derive::dllexport]
-pub fn DeleteCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {}
-
-#[win32_derive::dllexport]
-pub fn EnterCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {
-    CRITICAL_SECTIONS.set(CRITICAL_SECTIONS.get() + 1);
-}
-
-#[win32_derive::dllexport]
-pub fn LeaveCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {
-    CRITICAL_SECTIONS.set(CRITICAL_SECTIONS.get().saturating_sub(1));
-}
-
-thread_local! {
-    /// Critical sections this thread is inside (entered and not yet left).
-    static CRITICAL_SECTIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// Whether this thread is inside a critical section: code that another thread (e.g. a timer
-/// callback run as an interrupt, see winmm) would have to wait for.
-pub fn in_critical_section() -> bool {
-    CRITICAL_SECTIONS.get() != 0
-}
-
-#[win32_derive::dllexport]
-pub fn InterlockedIncrement(ctx: &mut Context, lpAddend: u32) -> u32 {
-    let v = ctx.memory.read::<u32>(lpAddend).wrapping_add(1);
-    ctx.memory.write::<u32>(lpAddend, v);
-    v
-}
-
-#[win32_derive::dllexport]
-pub fn InterlockedDecrement(ctx: &mut Context, lpAddend: u32) -> u32 {
-    let v = ctx.memory.read::<u32>(lpAddend).wrapping_sub(1);
-    ctx.memory.write::<u32>(lpAddend, v);
-    v
-}
-
-#[win32_derive::dllexport]
-pub fn TlsFree(_ctx: &mut Context, _dwTlsIndex: u32) -> bool {
-    true
 }
 
 #[win32_derive::dllexport]

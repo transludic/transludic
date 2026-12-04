@@ -1,0 +1,362 @@
+//! Locks that live in the program's memory: critical sections, slim reader/writer locks and
+//! condition variables, plus the interlocked operations. Threads take turns (crate::gil), so
+//! their state is plain reads and writes of guest memory; a thread that can't take a lock
+//! hands the turn over until another lets one go (gil::wait_until).
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use runtime::Context;
+
+use crate::kernel32::set_last_error;
+
+thread_local! {
+    /// Locks this thread holds (critical section entries, mutexes, SRW locks).
+    static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub fn lock_taken() {
+    HELD.set(HELD.get() + 1);
+}
+
+pub fn lock_left() {
+    HELD.set(HELD.get().saturating_sub(1));
+}
+
+/// Whether this thread holds a lock: code that another thread (e.g. a timer callback run as an
+/// interrupt, see winmm) would have to wait for.
+pub fn in_critical_section() -> bool {
+    HELD.get() != 0
+}
+
+/// Threads waiting for a critical section or SRW lock: only then does letting one go wake them.
+static LOCK_WAITERS: AtomicU32 = AtomicU32::new(0);
+
+fn lock_freed() {
+    if LOCK_WAITERS.load(Ordering::Relaxed) != 0 {
+        crate::gil::signal();
+    }
+}
+
+/// Wait (handing over the turn) until `take` succeeds.
+fn wait_for_lock(ctx: &mut Context, mut take: impl FnMut(&mut Context) -> bool) {
+    LOCK_WAITERS.fetch_add(1, Ordering::Relaxed);
+    crate::gil::wait_until(None, || take(ctx).then_some(()), || None);
+    LOCK_WAITERS.fetch_sub(1, Ordering::Relaxed);
+}
+
+// ---- critical sections
+//
+// CRITICAL_SECTION: DebugInfo, LockCount, RecursionCount, OwningThread (the owner's thread id
+// here), LockSemaphore, SpinCount.
+
+const CS_RECURSION: u32 = 8;
+const CS_OWNER: u32 = 12;
+
+/// Enter `cs` if it is free or ours; false if another thread owns it.
+fn cs_try(ctx: &mut Context, cs: u32) -> bool {
+    let owner = ctx.memory.read::<u32>(cs + CS_OWNER);
+    let tid = ctx.thread_id;
+    if owner == tid {
+        let n = ctx.memory.read::<u32>(cs + CS_RECURSION);
+        ctx.memory.write::<u32>(cs + CS_RECURSION, n + 1);
+    } else if owner == 0 || !crate::gil::threaded() {
+        // (Alone, a section held by anyone else was left by a thread that ended, or never
+        // initialized: before threads were real, entering always worked.)
+        ctx.memory.write::<u32>(cs + CS_OWNER, tid);
+        ctx.memory.write::<u32>(cs + CS_RECURSION, 1);
+    } else {
+        return false;
+    }
+    lock_taken();
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn InitializeCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
+    for i in 0..6 {
+        ctx.memory.write::<u32>(lpCriticalSection + 4 * i, 0);
+    }
+    ctx.memory.write::<u32>(lpCriticalSection + 4, u32::MAX); // LockCount -1: free
+}
+
+#[win32_derive::dllexport]
+pub fn InitializeCriticalSectionAndSpinCount(
+    ctx: &mut Context,
+    lpCriticalSection: u32,
+    _dwSpinCount: u32,
+) -> bool {
+    InitializeCriticalSection(ctx, lpCriticalSection);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn InitializeCriticalSectionEx(
+    ctx: &mut Context,
+    lpCriticalSection: u32,
+    _dwSpinCount: u32,
+    _Flags: u32,
+) -> bool {
+    InitializeCriticalSection(ctx, lpCriticalSection);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn SetCriticalSectionSpinCount(
+    _ctx: &mut Context,
+    _lpCriticalSection: u32,
+    _dwSpinCount: u32,
+) -> u32 {
+    0
+}
+
+#[win32_derive::dllexport]
+pub fn DeleteCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {}
+
+#[win32_derive::dllexport]
+pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
+    if !cs_try(ctx, lpCriticalSection) {
+        wait_for_lock(ctx, |ctx| cs_try(ctx, lpCriticalSection));
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn TryEnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) -> bool {
+    cs_try(ctx, lpCriticalSection)
+}
+
+#[win32_derive::dllexport]
+pub fn LeaveCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
+    let cs = lpCriticalSection;
+    if ctx.memory.read::<u32>(cs + CS_OWNER) != ctx.thread_id {
+        // Not ours (a program bug, or a section memset after entering): as before threads were
+        // real, leaving does nothing to it.
+        lock_left();
+        return;
+    }
+    let n = ctx.memory.read::<u32>(cs + CS_RECURSION).saturating_sub(1);
+    ctx.memory.write::<u32>(cs + CS_RECURSION, n);
+    lock_left();
+    if n == 0 {
+        ctx.memory.write::<u32>(cs + CS_OWNER, 0);
+        lock_freed();
+    }
+}
+
+/// Leave `cs` completely (for a condition variable wait): its recursion count, to restore.
+fn cs_release_all(ctx: &mut Context, cs: u32) -> u32 {
+    if ctx.memory.read::<u32>(cs + CS_OWNER) != ctx.thread_id {
+        return 0;
+    }
+    let n = ctx.memory.read::<u32>(cs + CS_RECURSION);
+    ctx.memory.write::<u32>(cs + CS_RECURSION, 0);
+    ctx.memory.write::<u32>(cs + CS_OWNER, 0);
+    HELD.set(HELD.get().saturating_sub(n));
+    lock_freed();
+    n
+}
+
+fn cs_reacquire(ctx: &mut Context, cs: u32, n: u32) {
+    if n == 0 {
+        return;
+    }
+    EnterCriticalSection(ctx, cs);
+    ctx.memory.write::<u32>(cs + CS_RECURSION, n);
+    HELD.set(HELD.get() + n - 1);
+}
+
+// ---- slim reader/writer locks: one word, bit 0 held exclusively, the shared holders counted
+// from bit 1.
+
+fn srw_try(ctx: &mut Context, srw: u32, exclusive: bool) -> bool {
+    let v = ctx.memory.read::<u32>(srw);
+    let ok = if exclusive { v == 0 } else { v & 1 == 0 };
+    if ok {
+        ctx.memory
+            .write::<u32>(srw, if exclusive { 1 } else { v + 2 });
+        lock_taken();
+    }
+    ok
+}
+
+fn srw_acquire(ctx: &mut Context, srw: u32, exclusive: bool) {
+    if !srw_try(ctx, srw, exclusive) {
+        wait_for_lock(ctx, |ctx| srw_try(ctx, srw, exclusive));
+    }
+}
+
+fn srw_release(ctx: &mut Context, srw: u32, exclusive: bool) {
+    let v = ctx.memory.read::<u32>(srw);
+    let v = if exclusive { 0 } else { v.saturating_sub(2) };
+    ctx.memory.write::<u32>(srw, v);
+    lock_left();
+    if v == 0 {
+        lock_freed();
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn InitializeSRWLock(ctx: &mut Context, SRWLock: u32) {
+    ctx.memory.write::<u32>(SRWLock, 0);
+}
+
+#[win32_derive::dllexport]
+pub fn AcquireSRWLockExclusive(ctx: &mut Context, SRWLock: u32) {
+    srw_acquire(ctx, SRWLock, true);
+}
+
+#[win32_derive::dllexport]
+pub fn AcquireSRWLockShared(ctx: &mut Context, SRWLock: u32) {
+    srw_acquire(ctx, SRWLock, false);
+}
+
+#[win32_derive::dllexport]
+pub fn TryAcquireSRWLockExclusive(ctx: &mut Context, SRWLock: u32) -> bool {
+    srw_try(ctx, SRWLock, true)
+}
+
+#[win32_derive::dllexport]
+pub fn TryAcquireSRWLockShared(ctx: &mut Context, SRWLock: u32) -> bool {
+    srw_try(ctx, SRWLock, false)
+}
+
+#[win32_derive::dllexport]
+pub fn ReleaseSRWLockExclusive(ctx: &mut Context, SRWLock: u32) {
+    srw_release(ctx, SRWLock, true);
+}
+
+#[win32_derive::dllexport]
+pub fn ReleaseSRWLockShared(ctx: &mut Context, SRWLock: u32) {
+    srw_release(ctx, SRWLock, false);
+}
+
+// ---- condition variables: one word, counting wakes. A sleeper waits for it to change, so a
+// wake wakes every sleeper (Windows allows spurious wake-ups).
+
+const ERROR_TIMEOUT: u32 = 1460;
+
+/// Wait for a wake of `cv` (or `ms`), the caller's lock let go meanwhile by `release` and
+/// taken back by `reacquire`.
+fn cv_sleep(
+    ctx: &mut Context,
+    cv: u32,
+    ms: u32,
+    release: impl FnOnce(&mut Context) -> u32,
+    reacquire: impl FnOnce(&mut Context, u32),
+) -> bool {
+    let seen = ctx.memory.read::<u32>(cv);
+    let held = release(ctx);
+    let deadline = (ms != u32::MAX).then(|| host::host().time().wrapping_add(ms));
+    let woke = crate::gil::wait_until(
+        deadline,
+        || (ctx.memory.read::<u32>(cv) != seen).then_some(()),
+        || None,
+    )
+    .is_some();
+    reacquire(ctx, held);
+    if !woke {
+        set_last_error(ERROR_TIMEOUT);
+    }
+    woke
+}
+
+#[win32_derive::dllexport]
+pub fn InitializeConditionVariable(ctx: &mut Context, ConditionVariable: u32) {
+    ctx.memory.write::<u32>(ConditionVariable, 0);
+}
+
+#[win32_derive::dllexport]
+pub fn SleepConditionVariableCS(
+    ctx: &mut Context,
+    ConditionVariable: u32,
+    CriticalSection: u32,
+    dwMilliseconds: u32,
+) -> bool {
+    cv_sleep(
+        ctx,
+        ConditionVariable,
+        dwMilliseconds,
+        |ctx| cs_release_all(ctx, CriticalSection),
+        |ctx, n| cs_reacquire(ctx, CriticalSection, n),
+    )
+}
+
+/// CONDITION_VARIABLE_LOCKMODE_SHARED
+const LOCKMODE_SHARED: u32 = 1;
+
+#[win32_derive::dllexport]
+pub fn SleepConditionVariableSRW(
+    ctx: &mut Context,
+    ConditionVariable: u32,
+    SRWLock: u32,
+    dwMilliseconds: u32,
+    Flags: u32,
+) -> bool {
+    let exclusive = Flags & LOCKMODE_SHARED == 0;
+    cv_sleep(
+        ctx,
+        ConditionVariable,
+        dwMilliseconds,
+        |ctx| {
+            srw_release(ctx, SRWLock, exclusive);
+            1
+        },
+        |ctx, _| srw_acquire(ctx, SRWLock, exclusive),
+    )
+}
+
+#[win32_derive::dllexport]
+pub fn WakeConditionVariable(ctx: &mut Context, ConditionVariable: u32) {
+    WakeAllConditionVariable(ctx, ConditionVariable);
+}
+
+#[win32_derive::dllexport]
+pub fn WakeAllConditionVariable(ctx: &mut Context, ConditionVariable: u32) {
+    let v = ctx.memory.read::<u32>(ConditionVariable);
+    ctx.memory
+        .write::<u32>(ConditionVariable, v.wrapping_add(1));
+    crate::gil::signal();
+}
+
+// ---- interlocked operations: plain, since only one thread runs at a time.
+
+#[win32_derive::dllexport]
+pub fn InterlockedIncrement(ctx: &mut Context, lpAddend: u32) -> u32 {
+    let v = ctx.memory.read::<u32>(lpAddend).wrapping_add(1);
+    ctx.memory.write::<u32>(lpAddend, v);
+    v
+}
+
+#[win32_derive::dllexport]
+pub fn InterlockedDecrement(ctx: &mut Context, lpAddend: u32) -> u32 {
+    let v = ctx.memory.read::<u32>(lpAddend).wrapping_sub(1);
+    ctx.memory.write::<u32>(lpAddend, v);
+    v
+}
+
+#[win32_derive::dllexport]
+pub fn InterlockedExchange(ctx: &mut Context, Target: u32, Value: u32) -> u32 {
+    let old = ctx.memory.read::<u32>(Target);
+    ctx.memory.write::<u32>(Target, Value);
+    old
+}
+
+#[win32_derive::dllexport]
+pub fn InterlockedExchangeAdd(ctx: &mut Context, Addend: u32, Value: u32) -> u32 {
+    let old = ctx.memory.read::<u32>(Addend);
+    ctx.memory.write::<u32>(Addend, old.wrapping_add(Value));
+    old
+}
+
+#[win32_derive::dllexport]
+pub fn InterlockedCompareExchange(
+    ctx: &mut Context,
+    Destination: u32,
+    Exchange: u32,
+    Comperand: u32,
+) -> u32 {
+    let old = ctx.memory.read::<u32>(Destination);
+    if old == Comperand {
+        ctx.memory.write::<u32>(Destination, Exchange);
+    }
+    old
+}

@@ -1,70 +1,278 @@
-use std::sync::{Arc, Condvar, Mutex};
+//! Kernel objects that can be waited for (threads, events, mutexes, semaphores) and the waits.
+//! Threads take turns (crate::gil): an object's state only changes on the thread holding the
+//! turn, and a wait that can't be satisfied hands the turn over until something is signalled
+//! (gil::wait_until).
 
 use runtime::Context;
 
-use crate::{HANDLE, Ptr, kernel32::lock};
+use crate::{
+    HANDLE, Ptr,
+    kernel32::{lock, set_last_error},
+};
 
 pub enum Object {
-    Thread,
-    Event(Arc<Event>),
-    Mutex,
+    Thread(Thread),
+    Event(Event),
+    Mutex(Mutex),
+    Semaphore(Semaphore),
     File(host::fs::File),
     FindHandle(crate::kernel32::FindHandle),
 }
 
+impl Object {
+    /// Open handles to it (DuplicateHandle adds one, CloseHandle drops one); for objects
+    /// handles don't count, None.
+    fn refs(&mut self) -> Option<&mut u32> {
+        match self {
+            Object::Thread(t) => Some(&mut t.refs),
+            Object::Event(e) => Some(&mut e.refs),
+            Object::Mutex(m) => Some(&mut m.refs),
+            Object::Semaphore(s) => Some(&mut s.refs),
+            _ => None,
+        }
+    }
+
+    /// A running thread: its creator's handle, and its own until it ends.
+    pub fn thread(id: u32, suspended: bool) -> Self {
+        Object::Thread(Thread {
+            id,
+            exit_code: None,
+            suspend: suspended as u32,
+            refs: 2,
+        })
+    }
+}
+
+pub struct Thread {
+    pub id: u32,
+    /// Set when it ends: signalled.
+    pub exit_code: Option<u32>,
+    /// ResumeThread count (CREATE_SUSPENDED); it starts running at 0.
+    pub suspend: u32,
+    refs: u32,
+}
+
 pub struct Event {
-    _name: String,
     manual_reset: bool,
-    signaled: Mutex<bool>,
-    cond: Condvar,
+    signaled: bool,
+    refs: u32,
+}
+
+pub struct Mutex {
+    /// Owning thread id, 0 if free; acquisitions by the owner.
+    owner: u32,
+    count: u32,
+    refs: u32,
+}
+
+pub struct Semaphore {
+    count: u32,
+    max: u32,
+    refs: u32,
+}
+
+/// Another handle to the same object (DuplicateHandle): it lives until each is closed.
+pub fn add_ref(handle: HANDLE) {
+    if let Some(refs) = lock().objects.get_mut(handle).and_then(Object::refs) {
+        *refs += 1;
+    }
+}
+
+/// CloseHandle: drop the object with its last handle (a running thread keeps its own).
+pub fn close(handle: HANDLE) -> bool {
+    let mut k = lock();
+    match k.objects.get_mut(handle) {
+        None => false,
+        Some(obj) => {
+            if let Some(refs) = obj.refs() {
+                *refs -= 1;
+                if *refs > 0 {
+                    return true;
+                }
+            }
+            k.objects.remove(handle);
+            true
+        }
+    }
+}
+
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 0x102;
+const WAIT_FAILED: u32 = 0xffff_ffff;
+const INFINITE: u32 = u32::MAX;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_TOO_MANY_POSTS: u32 = 298;
+const ERROR_NOT_OWNER: u32 = 288;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+/// Whether `obj` is signalled for thread `tid`, and if `claim`, take it (reset an auto-reset
+/// event, own a mutex, take a semaphore count). None: not waitable.
+fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
+    Some(match obj {
+        Object::Thread(t) => t.exit_code.is_some(),
+        Object::Event(e) => {
+            let s = e.signaled;
+            if s && claim && !e.manual_reset {
+                e.signaled = false;
+            }
+            s
+        }
+        Object::Mutex(m) => {
+            let s = m.owner == 0 || m.owner == tid;
+            if s && claim {
+                m.owner = tid;
+                m.count += 1;
+                crate::kernel32::lock_taken();
+            }
+            s
+        }
+        Object::Semaphore(sem) => {
+            let s = sem.count > 0;
+            if s && claim {
+                sem.count -= 1;
+            }
+            s
+        }
+        _ => return None,
+    })
+}
+
+/// The deadline for a wait of `ms` (None: infinite).
+fn deadline(ms: u32) -> Option<u32> {
+    (ms != INFINITE).then(|| host::host().time().wrapping_add(ms))
+}
+
+/// Wait for any (or `all`) of `handles`: WAIT_OBJECT_0 + index, WAIT_TIMEOUT, or WAIT_FAILED.
+/// While waiting, due timer callbacks run (as in Sleep: their own thread would run them).
+pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -> u32 {
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    let tid = ctx.thread_id;
+    let mut first = true;
+    let r = crate::gil::wait_until(
+        deadline(ms),
+        || {
+            if ms != 0 && !std::mem::take(&mut first) {
+                crate::winmm::run_timers(ctx);
+            }
+            let mut k = lock();
+            if all {
+                for &h in handles {
+                    match k.objects.get_mut(h).and_then(|o| try_claim(o, tid, false)) {
+                        None => return Some(Err(h)),
+                        Some(false) => return None,
+                        Some(true) => {}
+                    }
+                }
+                for &h in handles {
+                    try_claim(k.objects.get_mut(h).unwrap(), tid, true);
+                }
+                return Some(Ok(WAIT_OBJECT_0));
+            }
+            for (i, &h) in handles.iter().enumerate() {
+                match k.objects.get_mut(h).and_then(|o| try_claim(o, tid, true)) {
+                    None => return Some(Err(h)),
+                    Some(true) => return Some(Ok(WAIT_OBJECT_0 + i as u32)),
+                    Some(false) => {}
+                }
+            }
+            None
+        },
+        || crate::winmm::next_timer_in(host::host().time()).map(|ms| ms as u32),
+    );
+    match r {
+        None => WAIT_TIMEOUT,
+        Some(Ok(r)) => r,
+        Some(Err(h)) => {
+            log::warn!("wait: {h:?} is not a waitable object");
+            set_last_error(ERROR_INVALID_HANDLE);
+            WAIT_FAILED
+        }
+    }
 }
 
 #[win32_derive::dllexport]
-pub fn WaitForSingleObject(_ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
+pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
 {
-    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    const WAIT_TIMEOUT: u32 = 0x102;
-    const WAIT_FAILED: u32 = 0xffff_ffff;
-    let event = {
-        let kernel32 = lock();
-        match kernel32.objects.get(hHandle) {
-            Some(Object::Event(event)) => event.clone(),
-            // Mutexes are always free: threads take turns (crate::gil) and none is preempted
-            // while it holds one (Unreal's Galaxy guards its mixer with one).
-            Some(Object::Mutex) => return 0,
-            // A thread runs until it ends, which isn't tracked: a wait with a timeout times out,
-            // an infinite one returns as if it had ended.
-            Some(Object::Thread) => {
-                return if dwMilliseconds == u32::MAX {
-                    0
-                } else {
-                    WAIT_TIMEOUT
-                };
-            }
-            _ => {
-                log::warn!("WaitForSingleObject({hHandle:?}): not a waitable object");
-                return WAIT_FAILED;
-            }
-        }
-    };
+    wait_handles(ctx, &[hHandle], false, dwMilliseconds)
+}
 
-    crate::gil::blocking(|| {
-        let mut signaled = event.signaled.lock().unwrap();
-        while !*signaled {
-            signaled = event
-                .cond
-                .wait_timeout(
-                    signaled,
-                    std::time::Duration::from_millis(dwMilliseconds as u64),
-                )
-                .unwrap()
-                .0;
+#[win32_derive::dllexport]
+pub fn WaitForSingleObjectEx(
+    ctx: &mut Context,
+    hHandle: HANDLE,
+    dwMilliseconds: u32,
+    _bAlertable: bool,
+) -> u32 /* WAIT_EVENT */ {
+    wait_handles(ctx, &[hHandle], false, dwMilliseconds)
+}
+
+fn read_handles(ctx: &Context, count: u32, handles: Ptr<u32>) -> Vec<HANDLE> {
+    (0..count.min(64))
+        .map(|i| HANDLE::from_raw(ctx.memory.read::<u32>(handles.addr + 4 * i)))
+        .collect()
+}
+
+#[win32_derive::dllexport]
+pub fn WaitForMultipleObjects(
+    ctx: &mut Context,
+    nCount: u32,
+    lpHandles: Ptr<u32>,
+    bWaitAll: bool,
+    dwMilliseconds: u32,
+) -> u32 /* WAIT_EVENT */ {
+    let handles = read_handles(ctx, nCount, lpHandles);
+    wait_handles(ctx, &handles, bWaitAll, dwMilliseconds)
+}
+
+#[win32_derive::dllexport]
+pub fn WaitForMultipleObjectsEx(
+    ctx: &mut Context,
+    nCount: u32,
+    lpHandles: Ptr<u32>,
+    bWaitAll: bool,
+    dwMilliseconds: u32,
+    _bAlertable: bool,
+) -> u32 /* WAIT_EVENT */ {
+    let handles = read_handles(ctx, nCount, lpHandles);
+    wait_handles(ctx, &handles, bWaitAll, dwMilliseconds)
+}
+
+/// A named object: the existing one (ERROR_ALREADY_EXISTS), or a new one, made by `make`.
+fn named(name: Option<String>, make: impl FnOnce() -> Object) -> HANDLE {
+    let mut k = lock();
+    if let Some(name) = &name {
+        if let Some(&h) = k.names.get(name) {
+            if let Some(refs) = k.objects.get_mut(h).and_then(Object::refs) {
+                *refs += 1;
+                drop(k);
+                set_last_error(ERROR_ALREADY_EXISTS);
+                return h;
+            }
         }
-        if !event.manual_reset {
-            *signaled = false;
-        }
-    });
-    0
+    }
+    let h = k.objects.add(make());
+    if let Some(name) = name {
+        k.names.insert(name, h);
+    }
+    drop(k);
+    set_last_error(0);
+    h
+}
+
+fn name_a(ctx: &Context, name: Ptr<u8>) -> Option<String> {
+    (name.addr != 0).then(|| ctx.memory.read_str(name.addr).to_string())
+}
+
+fn name_w(ctx: &Context, name: Ptr<u16>) -> Option<String> {
+    (name.addr != 0).then(|| ctx.memory.read_wstr(name.addr).to_string_lossy())
+}
+
+fn new_event(manual_reset: bool, signaled: bool) -> Object {
+    Object::Event(Event {
+        manual_reset,
+        signaled,
+        refs: 1,
+    })
 }
 
 #[win32_derive::dllexport]
@@ -75,74 +283,214 @@ pub fn CreateEventA(
     bInitialState: bool,
     lpName: Ptr<u8>,
 ) -> HANDLE {
-    let name = ctx.memory.read_str(lpName.addr);
-    let event = Event {
-        _name: name.to_string(),
-        manual_reset: bManualReset,
-        signaled: Mutex::new(bInitialState),
-        cond: Condvar::new(),
+    named(name_a(ctx, lpName), || {
+        new_event(bManualReset, bInitialState)
+    })
+}
+
+#[win32_derive::dllexport]
+pub fn CreateEventW(
+    ctx: &mut Context,
+    _lpEventAttributes: Ptr<()>,
+    bManualReset: bool,
+    bInitialState: bool,
+    lpName: Ptr<u16>,
+) -> HANDLE {
+    named(name_w(ctx, lpName), || {
+        new_event(bManualReset, bInitialState)
+    })
+}
+
+/// Change an event's state; false if `h` isn't one.
+fn set_event(h: HANDLE, f: impl FnOnce(&mut Event)) -> bool {
+    let ok = match lock().objects.get_mut(h) {
+        Some(Object::Event(e)) => {
+            f(e);
+            true
+        }
+        _ => false,
     };
-    let mut kernel32 = lock();
-    kernel32.objects.add(Object::Event(Arc::new(event)))
+    if !ok {
+        set_last_error(ERROR_INVALID_HANDLE);
+    }
+    ok
+}
+
+#[win32_derive::dllexport]
+pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
+    let ok = set_event(hEvent, |e| e.signaled = true);
+    crate::gil::signal();
+    ok
+}
+
+#[win32_derive::dllexport]
+pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
+    set_event(hEvent, |e| e.signaled = false)
+}
+
+/// Set, let the threads waiting now go (all of them, or one for an auto-reset event), reset.
+/// Threads hand over only as they block, so "waiting now" is those blocked on it: give each
+/// a turn, then reset.
+#[win32_derive::dllexport]
+pub fn PulseEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
+    let ok = set_event(hEvent, |e| e.signaled = true);
+    crate::gil::signal();
+    crate::gil::yield_now();
+    set_event(hEvent, |e| e.signaled = false);
+    ok
+}
+
+fn new_mutex(owner: u32) -> Object {
+    if owner != 0 {
+        crate::kernel32::lock_taken();
+    }
+    Object::Mutex(Mutex {
+        owner,
+        count: (owner != 0) as u32,
+        refs: 1,
+    })
 }
 
 #[win32_derive::dllexport]
 pub fn CreateMutexA(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _lpMutexAttributes: Ptr<()>,
-    _bInitialOwner: bool,
-    _lpName: Ptr<u8>,
+    bInitialOwner: bool,
+    lpName: Ptr<u8>,
 ) -> HANDLE {
-    // Single x86 thread; no contention possible.
-    lock().objects.add(Object::Mutex)
+    let owner = if bInitialOwner { ctx.thread_id } else { 0 };
+    named(name_a(ctx, lpName), || new_mutex(owner))
 }
 
 #[win32_derive::dllexport]
 pub fn CreateMutexW(
     ctx: &mut Context,
-    lpMutexAttributes: Ptr<()>,
+    _lpMutexAttributes: Ptr<()>,
     bInitialOwner: bool,
-    _lpName: Ptr<u16>,
+    lpName: Ptr<u16>,
 ) -> HANDLE {
-    CreateMutexA(ctx, lpMutexAttributes, bInitialOwner, Ptr::new(0))
+    let owner = if bInitialOwner { ctx.thread_id } else { 0 };
+    named(name_w(ctx, lpName), || new_mutex(owner))
 }
 
 #[win32_derive::dllexport]
-pub fn ReleaseMutex(_ctx: &mut Context, _hMutex: HANDLE) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn WaitForMultipleObjects(
-    _ctx: &mut Context,
-    _nCount: u32,
-    _lpHandles: Ptr<u32>,
-    _bWaitAll: bool,
-    _dwMilliseconds: u32,
-) -> u32 /* WAIT_EVENT */ {
-    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    crate::stub!(0) // WAIT_OBJECT_0
-}
-
-#[win32_derive::dllexport]
-pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let kernel32 = lock();
-    let Some(Object::Event(event)) = kernel32.objects.get(hEvent) else {
-        return false;
+pub fn ReleaseMutex(ctx: &mut Context, hMutex: HANDLE) -> bool {
+    let freed = match lock().objects.get_mut(hMutex) {
+        Some(Object::Mutex(m)) if m.owner == ctx.thread_id && m.count > 0 => {
+            m.count -= 1;
+            if m.count == 0 {
+                m.owner = 0;
+            }
+            Some(m.count == 0)
+        }
+        _ => None,
     };
-    *event.signaled.lock().unwrap() = false;
-    true
+    match freed {
+        None => {
+            set_last_error(ERROR_NOT_OWNER);
+            false
+        }
+        Some(freed) => {
+            crate::kernel32::lock_left();
+            if freed {
+                crate::gil::signal();
+            }
+            true
+        }
+    }
+}
+
+fn new_semaphore(initial: u32, max: u32) -> Object {
+    Object::Semaphore(Semaphore {
+        count: initial,
+        max,
+        refs: 1,
+    })
 }
 
 #[win32_derive::dllexport]
-pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let kernel32 = lock();
-    let Object::Event(event) = kernel32.objects.get(hEvent).unwrap() else {
-        panic!()
+pub fn CreateSemaphoreA(
+    ctx: &mut Context,
+    _lpSemaphoreAttributes: Ptr<()>,
+    lInitialCount: u32,
+    lMaximumCount: u32,
+    lpName: Ptr<u8>,
+) -> HANDLE {
+    named(name_a(ctx, lpName), || {
+        new_semaphore(lInitialCount, lMaximumCount)
+    })
+}
+
+#[win32_derive::dllexport]
+pub fn CreateSemaphoreW(
+    ctx: &mut Context,
+    _lpSemaphoreAttributes: Ptr<()>,
+    lInitialCount: u32,
+    lMaximumCount: u32,
+    lpName: Ptr<u16>,
+) -> HANDLE {
+    named(name_w(ctx, lpName), || {
+        new_semaphore(lInitialCount, lMaximumCount)
+    })
+}
+
+#[win32_derive::dllexport]
+pub fn ReleaseSemaphore(
+    ctx: &mut Context,
+    hSemaphore: HANDLE,
+    lReleaseCount: u32,
+    lpPreviousCount: Ptr<u32>,
+) -> bool {
+    let prev = match lock().objects.get_mut(hSemaphore) {
+        Some(Object::Semaphore(s)) => {
+            if s.count as u64 + lReleaseCount as u64 > s.max as u64 {
+                Err(ERROR_TOO_MANY_POSTS)
+            } else {
+                let prev = s.count;
+                s.count += lReleaseCount;
+                Ok(prev)
+            }
+        }
+        _ => Err(ERROR_INVALID_HANDLE),
     };
-    *event.signaled.lock().unwrap() = true;
-    // TODO: the number of threads notified are different between manual reset and auto reset events!
-    assert!(!event.manual_reset);
-    event.cond.notify_one();
-    true
+    match prev {
+        Err(e) => {
+            set_last_error(e);
+            false
+        }
+        Ok(prev) => {
+            if lpPreviousCount.addr != 0 {
+                ctx.memory.write::<u32>(lpPreviousCount.addr, prev);
+            }
+            crate::gil::signal();
+            true
+        }
+    }
+}
+
+/// Thread `handle` (id `tid`) ended with `code`: signal it, let go of the mutexes it owned
+/// (abandoned), and drop the thread's own handle to it.
+pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
+    let mut k = lock();
+    for (_, obj) in k.objects.iter_mut() {
+        if let Object::Mutex(m) = obj {
+            if m.owner == tid {
+                m.owner = 0;
+                m.count = 0;
+            }
+        }
+    }
+    let last = match k.objects.get_mut(handle) {
+        Some(Object::Thread(t)) => {
+            t.exit_code = Some(code);
+            t.refs -= 1;
+            t.refs == 0
+        }
+        _ => false,
+    };
+    if last {
+        k.objects.remove(handle);
+    }
+    drop(k);
+    crate::gil::signal();
 }
