@@ -32,7 +32,10 @@ export class Pause {
   onChange: ((paused: boolean) => void) | undefined;
   private reasons = new Set<string>();
 
-  constructor(private log: (text: string) => void, enabled = !new URLSearchParams(location.search).has("nopause")) {
+  /** `enabled`: false with ?nopause, which also leaves the program's clock alone (no shim in the
+   * worker: the clock is the plain performance.now(), for performance comparisons); the menu still
+   * pauses then, without a clock shift. */
+  constructor(private log: (text: string) => void, readonly enabled = !new URLSearchParams(location.search).has("nopause")) {
     if (enabled) {
       const update = () => this.set("hidden", document.visibilityState === "hidden");
       document.addEventListener("visibilitychange", update);
@@ -66,16 +69,18 @@ export class Pause {
     this.onChange?.(false);
     // The clock first: the worker reads it as soon as an answer wakes it.
     const stopped = this.since ? Math.round(performance.now() - this.since) : 0;
-    Atomics.add(this.clock, 0, stopped);
+    if (this.enabled) Atomics.add(this.clock, 0, stopped);
     this.log(`resumed (the program was stopped ${stopped} ms)`);
     const held = this.held.splice(0);
     for (const answer of held) answer();
   }
 
-  /** While paused, keep `answer` until the program resumes (true); else false: answer now. */
-  hold(answer: () => void): boolean {
+  /** While paused, keep `answer` until the program resumes (true); else false: answer now.
+   * `blocks`: the program waits for this answer (a call it waits on, a frame's buffer), so it
+   * stopped here; a message it doesn't wait for (its log) leaves it running. */
+  hold(answer: () => void, blocks: boolean): boolean {
     if (!this.paused) return false;
-    if (!this.since) this.since = performance.now();
+    if (blocks && !this.since) this.since = performance.now();
     this.held.push(answer);
     return true;
   }

@@ -447,7 +447,7 @@ class Host implements exe.WasmHost {
 
   onMessage(e: MessageEvent<exe.Msg>) {
     // Paused: the call waits, and the program with it if it waits for the answer.
-    if (this.pause?.hold(() => this.onMessage(e))) return;
+    if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr)) return;
     const msg = e.data;
     this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
     let ret;
@@ -839,7 +839,7 @@ class Host implements exe.WasmHost {
     } finally {
       const done = () => {
         // Paused (lifecycle.ts): the program waits for this buffer until it resumes.
-        if (this.pause?.hold(done)) return;
+        if (this.pause?.hold(done, true)) return;
         Atomics.store(flag, 0, 0);
         Atomics.notify(flag, 0);
       };
@@ -1082,7 +1082,7 @@ async function main() {
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
   setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause);
-  const message: worker.StartMessage = { env, name, memory, files, clock: host.pause.clock, ...(io ? { io } : {}) };
+  const message: worker.StartMessage = { env, name, memory, files, ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
   worker.postMessage(message, io ? [io] : []);
 }
 main().catch((e) => {

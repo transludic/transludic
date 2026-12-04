@@ -58,10 +58,13 @@ async function run(start: StartMessage) {
   // The program's clock stands still while the page is paused (lifecycle.ts): performance.now(),
   // which the program reads (host's now_ms), less the time paused. Before the program's module
   // looks up the clock.
+  // Never backwards: a worker still running when the page paused (a level loading) is stopped a
+  // little later than the page counts from.
   const paused = start.clock;
   if (paused) {
     const now = performance.now.bind(performance);
-    performance.now = () => now() - paused[0]!;
+    let last = 0;
+    performance.now = () => (last = Math.max(last, now() - paused[0]!));
   }
   const begin = performance.now();
   const exe = await import(`./exe/${name}/${name}.js`);
