@@ -15,6 +15,7 @@ import { Presenter } from "./present.js";
 import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { registerServiceWorker } from "./offline.js";
+import { setupFullscreen } from "./fullscreen.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -953,6 +954,8 @@ const DEFAULT_MEMORY: [number, number] = [1088, 4096];
 async function main() {
   // Offline play and cross-origin isolation (offline.ts); false: the page reloads to get them.
   if (!(await registerServiceWorker())) return;
+  // Full screen from the first tap (fullscreen.ts): set up before anything waits for one.
+  setupFullscreen();
   if (!window.SharedArrayBuffer) {
     document.body.innerText = "SharedArrayBuffer is not supported; possibly try reloading";
     return;

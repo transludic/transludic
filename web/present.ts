@@ -20,7 +20,7 @@ type Image = { tex: WebGLTexture; w: number; h: number };
 type Target = Image & { fb: WebGLFramebuffer };
 
 /** A surface: its colors (RGBA, the scalers' input), and for 8-bit ones the indices and palette. */
-type Surface = { w: number; h: number; rgba: Target; index?: Image; palette?: Image };
+type Surface = { w: number; h: number; rgba: Target; index?: Image; palette?: Image; last?: { pixels: Uint8Array; palette?: Uint8Array } };
 
 /** A pass's input: an image, how it's sampled, and the sampler's name in the shader (Source if
  * none). */
@@ -103,8 +103,9 @@ export class Presenter {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   }
 
-  /** After a lost context: all objects are gone. Make the surfaces' textures again (their pixels
-   * come with the program's next frame) and show the last surface (black until then). */
+  /** After a lost context: all objects are gone. Make the surfaces' textures again, with the
+   * pixels the program's surfaces hold now (views of its memory: a game showing a still screen
+   * draws no new frame), and show the last surface. */
   private restore() {
     this.programs.clear();
     this.targets.clear();
@@ -113,6 +114,8 @@ export class Presenter {
       s.rgba = this.target(`surface${id}`, s.w, s.h);
       delete s.index;
       delete s.palette;
+      if (s.last?.palette) this.setIndexed(id, s.last.pixels, s.last.palette);
+      else if (s.last) this.setRgba(id, s.last.pixels);
     }
     this.redraw();
   }
@@ -126,6 +129,8 @@ export class Presenter {
   /** RGBA pixels (a view of wasm memory, read now). */
   setRgba(id: number, pixels: Uint8Array) {
     const gl = this.gl, s = this.surfaces.get(id)!;
+    // (The view, not a copy: what the program's surface holds, to upload again after a lost context.)
+    s.last = { pixels };
     gl.bindTexture(gl.TEXTURE_2D, s.rgba.tex);
     this.upload(pixels, (data) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, s.w, s.h, gl.RGBA, gl.UNSIGNED_BYTE, data));
   }
@@ -134,6 +139,7 @@ export class Presenter {
    * memory, read now): the colors are looked up here, into the surface's RGBA texture. */
   setIndexed(id: number, pixels: Uint8Array, palette: Uint8Array) {
     const gl = this.gl, s = this.surfaces.get(id)!;
+    s.last = { pixels, palette };
     s.index ??= this.texture(s.w, s.h, gl.R8UI);
     s.palette ??= this.texture(256, 1, gl.RGBA8);
     gl.bindTexture(gl.TEXTURE_2D, s.index.tex);

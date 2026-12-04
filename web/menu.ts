@@ -11,6 +11,7 @@ import type { IoRequest } from "./io.js";
 import type { Pause } from "./lifecycle.js";
 import { archiveName, cleanPaths, unzip, zip } from "./saves.js";
 import { linkManifest, precache } from "./offline.js";
+import { canFullscreen, isFullscreen, onFullscreenChange, setFullscreen } from "./fullscreen.js";
 
 type Offline = { have: number; total: number };
 type Downloaded = Offline & { failed: string[] };
@@ -191,13 +192,19 @@ export function setupMenu(name: string, io: IoClient | undefined, index: string 
   const exportButton = el("button", { textContent: "Export saves", className: "secondary" }) as HTMLButtonElement;
   const importButton = el("button", { textContent: "Import saves…", className: "secondary" }) as HTMLButtonElement;
   const closeButton = el("button", { textContent: "Back to the game", className: "secondary" }) as HTMLButtonElement;
+  // Full screen (fullscreen.ts): on at the first tap unless turned off here (remembered).
+  const fullButton = el("button", { className: "secondary", hidden: !canFullscreen() }) as HTMLButtonElement;
+  const fullLabel = () => (fullButton.textContent = isFullscreen() ? "Leave full screen" : "Full screen");
+  fullLabel();
+  onFullscreenChange(fullLabel);
+  fullButton.addEventListener("click", () => setFullscreen(!isFullscreen()).then(fullLabel));
   for (const b of [offlineButton, exportButton, importButton]) b.disabled = !io;
   try {
     const last = JSON.parse(localStorage.getItem(`theseus-offline-${name}`) ?? "null");
     if (last?.complete) status.textContent = `Downloaded for offline play on ${new Date(last.at).toLocaleDateString()}.`;
   } catch {}
   const panel = el("div", { className: "tmenu", hidden: true },
-    el("h2", { textContent: document.title || name }), offlineButton, bar, exportButton, importButton, fileInput, closeButton, status);
+    el("h2", { textContent: document.title || name }), fullButton, offlineButton, bar, exportButton, importButton, fileInput, closeButton, status);
   const button = el("button", { className: "tmenu-button", textContent: "⋯", ariaLabel: "Menu" });
   const open = (on: boolean) => {
     panel.hidden = !on;
