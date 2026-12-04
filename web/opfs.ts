@@ -186,6 +186,7 @@ export class ProgramFiles {
     if (!entry || end > entry.size) return false;
     if (!entry.hash) {
       // Not in the index's cacheable form: from the server each time.
+      this.netWait = true;
       const data = await this.download(path, entry, offset, into.length);
       if (!data) return false;
       into.set(data);
@@ -194,6 +195,7 @@ export class ProgramFiles {
     if (entry.size < CHUNKED) {
       // Whole: one request, then every read of it is local.
       if (await this.readLocal(entry.hash, entry.size, into, offset)) return true;
+      this.netWait = true;
       const data = await this.fetchPiece(path, entry, entry.hash, undefined, entry.size);
       if (!data) return false;
       into.set(data.subarray(offset, end));
@@ -206,6 +208,7 @@ export class ProgramFiles {
       const piece = into.subarray(at - offset, Math.min(end, n * CHUNK + size) - offset);
       const from = at - n * CHUNK;
       if (!(await this.readLocal(`${entry.hash}.${n}`, size, piece, from))) {
+        this.netWait = true;
         const data = await this.fetchPiece(path, entry, `${entry.hash}.${n}`, n * CHUNK, size);
         if (!data) return false;
         piece.set(data.subarray(from, from + piece.length));
@@ -336,7 +339,6 @@ export class ProgramFiles {
 
   /** `len` bytes of a file from the server at `offset`, or all of it. */
   private async download(path: string, entry: { size: number; hash?: string }, offset?: number, len?: number) {
-    this.netWait = true;
     const range = offset === undefined ? undefined : `bytes=${offset}-${offset + len! - 1}`;
     const response = await fetchRetried(this.url(path, entry), range ? { headers: { Range: range } } : {});
     // The program sees a failed read as a missing file: say why here.
