@@ -978,6 +978,8 @@ const PROGRAMS = new Map<string, Program>([
   ["bench64", {}],
   ["paths64", {}],
   ["sse64", {}],
+  // 32-bit SSE3/CMOV test (sse64.c for i686), translated with tc --sse.
+  ["sse32", {}],
 ]);
 
 /** A program's wasm memory unless it says (Program.memory): the default 1 GB guest memory

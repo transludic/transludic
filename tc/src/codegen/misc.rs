@@ -219,6 +219,7 @@ impl<'a> CodeGen<'a> {
             Int3 | Xgetbv | Div => self.todo(instr_name(instr)),
 
             Cpuid if long_mode() => self.line("ctx.cpuid64();"),
+            Cpuid if super::sse() => self.line("ctx.cpuid_sse2();"),
             Cpuid => self.line("ctx.cpuid();"),
 
             // Test a bit (CF) and set, clear or flip it.

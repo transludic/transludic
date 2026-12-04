@@ -8,7 +8,7 @@ pub mod exe;
 mod gather;
 pub mod layout;
 mod memory;
-pub use codegen::RUSTFMT;
+pub use codegen::{RUSTFMT, SSE32};
 pub use gather::{EntryPoint, Gather, IP};
 use runtime::segofs;
 

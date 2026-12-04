@@ -110,6 +110,10 @@ struct Args {
     /// become generated stubs that panic when called
     #[argh(option)]
     builtins: Option<String>,
+    /// translate SSE/SSE2/SSE3 in 32-bit code (and report SSE2 and CMOV in cpuid); the program
+    /// then needs the runtime's x64 feature, for the xmm registers
+    #[argh(switch)]
+    sse: bool,
     /// with --layout and --builtins: write the program crate's builtin table to this file
     /// and exit (--exe is ignored)
     #[argh(option)]
@@ -296,6 +300,7 @@ fn run() -> anyhow::Result<()> {
     });
 
     tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
+    tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
     state.generate(args.trace, args.functions, args.abi_trust, &args.out)
 }
 

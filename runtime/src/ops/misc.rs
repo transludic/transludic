@@ -33,6 +33,33 @@ impl Context {
         self.cpu.regs.edx = edx;
     }
 
+    /// cpuid for 32-bit code translated with tc --sse: as `cpuid`, plus the instructions that
+    /// adds (CX8, CMOV, FXSR, SSE, SSE2), as a Pentium 4-class part.
+    #[inline]
+    pub fn cpuid_sse2(&mut self) {
+        let (eax, ebx, ecx, edx) = match self.cpu.regs.eax {
+            0 => (1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
+            1 => (
+                0x0f29, // family 15
+                0,
+                0,
+                (1 << 0)
+                    | (1 << 4)
+                    | (1 << 8)
+                    | (1 << 15)
+                    | (1 << 23)
+                    | (1 << 24)
+                    | (1 << 25)
+                    | (1 << 26),
+            ),
+            _ => (0, 0, 0, 0),
+        };
+        self.cpu.regs.eax = eax;
+        self.cpu.regs.ebx = ebx;
+        self.cpu.regs.ecx = ecx;
+        self.cpu.regs.edx = edx;
+    }
+
     /// cpuid for 64-bit code: the x86-64 baseline (FPU, TSC, CX8, CMOV, MMX, FXSR, SSE, SSE2)
     /// and long mode. Higher SSE levels and AVX stay off until translated (see x64/PLAN.md).
     #[cfg(feature = "x64")]

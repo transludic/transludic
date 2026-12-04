@@ -158,6 +158,24 @@ impl<'a> CodeGen<'a> {
                 }
             }
 
+            // SSE3's fisttp: store truncated (whatever the rounding mode) and pop; out of range
+            // (or NaN) stores the integer indefinite, as fist does. With tc --sse (or 64-bit
+            // code) only, like the rest of SSE3.
+            Fisttp if super::sse() => {
+                let size = op_size(instr, 0);
+                let lim = format!("{:?}", 2f64.powi(size as i32 - 1));
+                self.line(self.set_op(
+                    instr,
+                    0,
+                    format!(
+                        "{{ let t = ({}).trunc(); if t >= -{lim} && t < {lim} {{ t as i{size} }} else {{ i{size}::MIN }} }} as u{size}",
+                        self.fpu_get_reg(0)
+                    ),
+                ));
+                let pop = self.fpu_pop();
+                self.line(pop);
+            }
+
             // Binary ops
             Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdivp | Fdivrp
             | Fdivr | Fdiv => {

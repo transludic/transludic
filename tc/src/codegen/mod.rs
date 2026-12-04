@@ -55,6 +55,17 @@ pub fn long_mode() -> bool {
     LONG_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// tc --sse: translate SSE/SSE2/SSE3 in 32-bit code too (64-bit code always has it), and have
+/// cpuid report SSE2 and CMOV. Its xmm registers live in `Context::cpu64`, so the program needs
+/// the runtime's x64 feature (tools/translate_program.sh turns it on). Off, 32-bit SSE stays
+/// untranslated and the output is as without the option.
+pub static SSE32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this module's SSE instructions are translated.
+pub fn sse() -> bool {
+    long_mode() || SSE32.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 64-bit code: the full register holding `r` ("rax" for al/ah/ax/eax/rax, "r8" for r8b..r8).
 fn reg64_name(r: iced_x86::Register) -> String {
     format!("{:?}", r.full_register()).to_ascii_lowercase()
@@ -651,10 +662,10 @@ impl<'a> CodeGen<'a> {
             anyhow::bail!("16-bit addressing in 32-bit code");
         }
         if self.codegen_control_flow(instr) {
-        } else if long_mode() && self.codegen_sse(&instr.iced) {
-            // SSE in 32-bit code stays untranslated, as before 64-bit support: its xmm
-            // registers would live in Context::cpu64, which only the x64 runtime has (32-bit
-            // programs keep the data layout of a build without 64-bit support).
+        } else if sse() && self.codegen_sse(&instr.iced) {
+            // SSE in 32-bit code stays untranslated unless tc --sse: its xmm registers live in
+            // Context::cpu64, which only the x64 runtime has (other 32-bit programs keep the
+            // data layout of a build without 64-bit support).
         } else if self.codegen_math(&instr.iced) {
         } else if self.codegen_string(&instr.iced) {
         } else if self.codegen_misc(&instr.iced) {
