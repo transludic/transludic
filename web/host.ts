@@ -4,7 +4,8 @@ import type * as worker from "./worker.js";
 import { openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
-import { TouchControls, touchLayoutFor } from "./touchui.js";
+import { lookSetting, TouchControls, touchLayoutFor } from "./touchui.js";
+import { renderScale, watchScale } from "./renderscale.js";
 import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
 import { Telemetry } from "./telemetry.js";
@@ -98,6 +99,7 @@ class MessageQueue implements PadSink {
     dom.onpointerdown = (e) => {
       debug(e);
       if (e.pointerType === "mouse") {
+        this.mouseDownAt = performance.now();
         if (!NO_LOCK && document.pointerLockElement !== dom) {
           try {
             (dom.requestPointerLock() as any)?.catch?.(() => {});
@@ -116,8 +118,8 @@ class MessageQueue implements PadSink {
       }
       // A second finger on the game: Escape (the game's menu; skips cutscenes), for touch-only
       // devices, unless on-screen controls (touchui.ts) offer it; fingers on those don't count.
-      if (RELATIVE ? this.finger !== undefined : !e.isPrimary) {
-        if (RELATIVE && this.twoFingerScroll) {
+      if (TOUCH_RELATIVE ? this.finger !== undefined : !e.isPrimary) {
+        if (TOUCH_RELATIVE && this.twoFingerScroll) {
           if (this.scroll || this.finger === undefined) return; // a third finger
           // Not a tap or a drag by the first finger: let go of what it pressed, and scroll.
           if (this.tap) {
@@ -145,7 +147,7 @@ class MessageQueue implements PadSink {
         for (const type of ["keydown", "keyup"]) this.touch(() => this.enqueue(new KeyboardEvent(type, { code: "Escape" })));
         return;
       }
-      if (RELATIVE) {
+      if (TOUCH_RELATIVE) {
         // Touch is direct: the game's cursor jumps under the finger (homed: in a 3D view it
         // doesn't turn) and follows it. Lifting a finger that stayed put clicks there; holding
         // it still for a moment presses the button, so the drag that follows drags (a slider,
@@ -154,8 +156,10 @@ class MessageQueue implements PadSink {
         this.fingerAt = [e.clientX, e.clientY];
         const pos = canvasPos(dom, e.clientX, e.clientY);
         this.touch(() => this.pointerTo(...pos, true), 0);
+        this.lookAt = [e.clientX, e.clientY];
         const press = setTimeout(() => {
-          if (this.tap?.press !== press || this.tap.moved) return;
+          // (Looking (touchLook): a finger held still doesn't press; Fire is a button.)
+          if (this.tap?.press !== press || this.tap.moved || this.touchLook !== undefined) return;
           this.tap.held = true;
           this.touch(() => this.touchButton(true), 0);
         }, TOUCH_HOLD_MS);
@@ -168,7 +172,7 @@ class MessageQueue implements PadSink {
     const other = (e: PointerEvent) => {
       debug(e);
       const touch = e.pointerType !== "mouse";
-      if (RELATIVE && e.type === "pointermove") {
+      if ((touch ? TOUCH_RELATIVE : RELATIVE) && e.type === "pointermove") {
         if (touch && this.scroll) {
           if (this.scroll.at.has(e.pointerId)) {
             this.scroll.at.set(e.pointerId, [e.clientX, e.clientY]);
@@ -195,6 +199,13 @@ class MessageQueue implements PadSink {
             return;
           }
           tap.moved = true;
+          if (this.touchLook !== undefined) {
+            // Looking: the finger's motion turns the view, scaled (touchui.ts sets the scale).
+            const [lx, ly] = this.lookAt;
+            this.lookAt = [e.clientX, e.clientY];
+            this.touch(() => this.look(e.clientX - lx, e.clientY - ly), 0);
+            return;
+          }
           this.touch(() => this.pointerTo(x, y, false), 0);
         } else {
           // A mouse or trackpad: the game's cursor follows the pointer exactly (a 3D view
@@ -206,7 +217,7 @@ class MessageQueue implements PadSink {
         }
         return;
       }
-      if (RELATIVE && touch && e.type === "pointerup") {
+      if (TOUCH_RELATIVE && touch && e.type === "pointerup") {
         if (this.scroll) {
           // The first finger up ends the scroll; the other's moves wait for it to lift too.
           if (!this.scroll.at.delete(e.pointerId)) return;
@@ -230,6 +241,13 @@ class MessageQueue implements PadSink {
         }
         return;
       }
+      if (!touch && e.type === "pointerup") {
+        // A click whose press and release land in the same frame can be lost under ?fps (the
+        // game samples its buttons once a frame): the release waits until the press is
+        // TOUCH_STEP_MS old, as a tap's does.
+        const wait = this.mouseDownAt + TOUCH_STEP_MS - performance.now();
+        if (wait > 0) return void setTimeout(() => this.enqueue(e), wait);
+      }
       if (!touch) return this.enqueue(e);
       if (e.isPrimary) this.touch(() => this.enqueue(e));
     };
@@ -249,6 +267,8 @@ class MessageQueue implements PadSink {
     };
   }
   private wheelPx = 0;
+  /** When a mouse button last went down (performance.now()). */
+  private mouseDownAt = 0;
 
   /** Put the game's cursor at canvas pixel (x, y): user32 drives a cursor the game draws itself
    * there (host::Message::MouseTo); `home` re-finds it first. */
@@ -276,6 +296,21 @@ class MessageQueue implements PadSink {
   }
   motion(dx: number, dy: number) {
     this.relative(dx, dy);
+  }
+  /** Touch looking: the game's mouse counts per page pixel a finger moves, or undefined when touch
+   * acts as a mouse (the cursor under the finger). Set by the on-screen controls (touchui.ts). */
+  touchLook: number | undefined;
+  /** Where the looking finger was last (page px), and the fraction of a count not sent yet. */
+  private lookAt: [number, number] = [0, 0];
+  private lookRest: [number, number] = [0, 0];
+  /** A finger moved (dx, dy) page pixels while looking: turn the view by touchLook times that.
+   * Fractions carry over, so a slow drag still turns. */
+  look(dx: number, dy: number) {
+    const k = this.touchLook ?? 1;
+    const [fx, fy] = [this.lookRest[0] + dx * k, this.lookRest[1] + dy * k];
+    const [ix, iy] = [Math.trunc(fx), Math.trunc(fy)];
+    this.lookRest = [fx - ix, fy - iy];
+    if (ix || iy) this.relative(ix, iy);
   }
 
   /** The finger down (RELATIVE): where it landed, whether it has moved off there, whether it
@@ -393,7 +428,12 @@ function canvasPos(canvas: HTMLCanvasElement, clientX: number, clientY: number):
 /** ?nolock: never take pointer lock (as on iPad Safari, which has none). */
 const NO_LOCK = new URLSearchParams(window.location.search).has("nolock") || !("requestPointerLock" in Element.prototype);
 /** Without pointer lock: pointer and touch positions as MouseTo (?absolute: plain positions). */
-const RELATIVE = NO_LOCK && !new URLSearchParams(window.location.search).has("absolute");
+const ABSOLUTE = new URLSearchParams(window.location.search).has("absolute");
+const RELATIVE = NO_LOCK && !ABSOLUTE;
+/** Touch is handled the same way whether or not the browser has pointer lock (which is for a
+ * mouse): the cursor under the finger, taps, holds, two-finger scrolling, looking (?absolute:
+ * plain positions). */
+const TOUCH_RELATIVE = !ABSOLUTE;
 
 /** Time between a tap's button down and up (?touchstep=ms): long enough for the game to see
  * each in its own frame. */
@@ -789,7 +829,8 @@ class Host implements exe.WasmHost {
           return atCursor;
         }
         // Motion arrives as pointerto/pointerrel (listen); buttons where the guest's cursor is.
-        if (RELATIVE) return e.type === "pointermove" ? [7, 0, 0, 0] : atCursor;
+        // (Touch: whether or not the browser has pointer lock, see TOUCH_RELATIVE.)
+        if (RELATIVE || (TOUCH_RELATIVE && e.pointerType !== "mouse")) return e.type === "pointermove" ? [7, 0, 0, 0] : atCursor;
         const [x, y] = canvasPos(canvas, e.clientX, e.clientY);
         const down = e.type === "pointermove" ? 0 : 1 << button;
         return [code, x, y, down | (hostButtons(e.buttons) << 16)];
@@ -863,6 +904,8 @@ class Host implements exe.WasmHost {
     return 1;
   }
 
+  /** Each GL frame (renderscale.ts watchScale), with the worker's time for it if known. */
+  onFrame: ((workerMs: number | undefined) => void) | undefined;
   /** The program's WebGL (webgl.ts), on the game's canvas, made when its first commands come. */
   webgl: WebGL | undefined;
   glCanvas: HTMLCanvasElement | undefined;
@@ -928,6 +971,7 @@ class Host implements exe.WasmHost {
         done();
       }
       if (frame) this.telemetry?.frame(now - start, workerMs);
+      if (frame) this.onFrame?.(workerMs);
       // For test harnesses: GL frames run (renderStats counts 2D ones).
       if (frame) (globalThis as any).glFrames = ((globalThis as any).glFrames ?? 0) + 1;
       if (GL_STATS) {
@@ -1138,14 +1182,18 @@ async function main() {
   if (touchLayout) new TouchControls(touchLayout, host.messageQueue);
 
   const env = [...(program.env ?? [])];
-  // ?res=k: draw OpenGL at k times the program's resolution, sharper on a high-DPI screen
-  // (k=1 by default); ?res=native: as many times as the screen's pixels allow (opengl32's
-  // render.rs). The game's canvas fills the page (index.html).
-  const res = params.get("res");
-  if (res) {
-    const [w, h] = [innerWidth, innerHeight].map((v) => Math.round(v * devicePixelRatio));
-    env.push(["THESEUS_GL_SCALE", res === "native" ? `${w}x${h}` : res]);
-  }
+  // ?res=k|native|auto: draw OpenGL at k times the program's resolution, sharper on a high-DPI
+  // screen (renderscale.ts: the default is automatic on iPads, 1× elsewhere). The game's canvas
+  // fills the page (index.html).
+  const scale = renderScale(name, params);
+  if (scale.env) env.push(["THESEUS_GL_SCALE", scale.env]);
+  console.log(`render scale: ${scale.env ?? "1"} (${scale.from}, dpr ${devicePixelRatio})`);
+  telemetry?.sample({ kind: "renderScale", ...scale, dpr: devicePixelRatio });
+  if (scale.auto) host.onFrame = watchScale(name, FPS, () => host.glCanvas, (text) => {
+    console.log(text);
+    host.console_write(text + "\n");
+    telemetry?.sample({ kind: "renderScale", stepDown: text });
+  });
   // ?args=...: arguments for the program's command line (GetCommandLine: THESEUS_CMDLINE), put
   // right after the program's path and before its own arguments, where Unreal games take a map
   // (UE1 starts the first token that isn't an option), e.g. ?exe=utp_prog&args=DM-Deck16][
@@ -1195,7 +1243,7 @@ async function main() {
     io = channel.port2;
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
-  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause);
+  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, lookSetting(name));
   host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined };
   const park = Number(params.get("parkthreads") ?? 0);
   const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };

@@ -11,6 +11,7 @@ import type { IoRequest } from "./io.js";
 import type { Pause } from "./lifecycle.js";
 import { archiveName, cleanPaths, unzip, zip } from "./saves.js";
 import { linkManifest, precache } from "./offline.js";
+import { SCALE_CHOICES, scaleChoice, setScaleChoice } from "./renderscale.js";
 import { canFullscreen, isFullscreen, onFullscreenChange, setFullscreen } from "./fullscreen.js";
 
 type Offline = { have: number; total: number };
@@ -66,6 +67,11 @@ const STYLE = `
   background: #2d5bd7; color: #fff; font: 600 14px system-ui, -apple-system, sans-serif; touch-action: manipulation; }
 .tmenu button.secondary { background: #3a3a40; }
 .tmenu button:disabled { opacity: 0.5; }
+.tmenu .setting { display: block; margin: 10px 0 4px; font-size: 13px; color: #ccc; }
+.tmenu .setting[hidden] { display: none; }
+.tmenu .setting span { display: block; margin-bottom: 4px; }
+.tmenu .setting input[type=range] { width: 100%; }
+.tmenu .setting select { width: 100%; padding: 8px; border-radius: 8px; background: #3a3a40; color: #fff; border: none; font: 14px system-ui, -apple-system, sans-serif; }
 .tmenu progress { width: 100%; height: 8px; margin-top: 4px; }
 .tmenu .status { min-height: 1.35em; margin-top: 8px; font-size: 13px; color: #bbb; white-space: pre-wrap; -webkit-user-select: text; user-select: text; }
 .tmenu-note { position: fixed; z-index: 5; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 16px); transform: translateX(-50%);
@@ -77,7 +83,7 @@ const STYLE = `
 
 /** The menu for program `name` (its file worker's client `io`, none for a program without
  * files: then only the home screen note). */
-export function setupMenu(name: string, io: IoClient | undefined, index: string | undefined, log: (text: string) => void, pause: Pause | undefined) {
+export function setupMenu(name: string, io: IoClient | undefined, index: string | undefined, log: (text: string) => void, pause: Pause | undefined, lookSetting?: HTMLElement) {
   linkManifest(name);
   const params = new URLSearchParams(location.search);
   const style = document.createElement("style");
@@ -203,12 +209,24 @@ export function setupMenu(name: string, io: IoClient | undefined, index: string 
     const last = JSON.parse(localStorage.getItem(`theseus-offline-${name}`) ?? "null");
     if (last?.complete) status.textContent = `Downloaded for offline play on ${new Date(last.at).toLocaleDateString()}.`;
   } catch {}
+  // Settings: the drawing resolution of OpenGL games (renderscale.ts; shown once the game draws
+  // with GL), the touch controls' look speed (touchui.ts).
+  const scaleSelect = el("select") as HTMLSelectElement;
+  for (const [value, label] of SCALE_CHOICES) scaleSelect.append(el("option", { value, textContent: label }));
+  scaleSelect.value = scaleChoice(name);
+  scaleSelect.addEventListener("change", () => {
+    setScaleChoice(name, scaleSelect.value);
+    say("Render scale: applies when the game next starts (reload the page).");
+  });
+  const scaleSetting = el("label", { className: "setting", hidden: true }, el("span", { textContent: "Render scale (sharpness)" }), scaleSelect);
+  if (lookSetting) for (const type of ["pointerdown", "pointerup", "keydown", "keyup"]) lookSetting.addEventListener(type, (ev) => ev.stopPropagation());
   const panel = el("div", { className: "tmenu", hidden: true },
-    el("h2", { textContent: document.title || name }), fullButton, offlineButton, bar, exportButton, importButton, fileInput, closeButton, status);
+    el("h2", { textContent: document.title || name }), fullButton, scaleSetting, ...(lookSetting ? [lookSetting] : []), offlineButton, bar, exportButton, importButton, fileInput, closeButton, status);
   const button = el("button", { className: "tmenu-button", textContent: "⋯", ariaLabel: "Menu" });
   const open = (on: boolean) => {
     panel.hidden = !on;
     pause?.set("menu", on);
+    if (on) scaleSetting.hidden = !document.querySelector("canvas.game");
   };
   button.addEventListener("click", () => open(panel.hidden));
   closeButton.addEventListener("click", () => open(false));
