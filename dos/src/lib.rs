@@ -1,5 +1,6 @@
 mod dma;
 mod dosapi;
+pub mod flat;
 mod sound_blaster;
 mod timer;
 mod vga;

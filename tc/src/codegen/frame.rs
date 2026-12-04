@@ -259,6 +259,9 @@ pub fn analyze(cfg: &Cfg) -> Result<Frame, &'static str> {
         if matches!(m, Mnemonic::Enter | Mnemonic::Pushad | Mnemonic::Popad) {
             return Err("enter/pushad/popad");
         }
+        if m == Mnemonic::Int {
+            return Err("int (reads guest memory through any register)");
+        }
         if x.near_branch_target() == f.entry as u64 && x.near_branch_target() != 0 {
             return Err("jumps back to its entry");
         }

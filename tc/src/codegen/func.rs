@@ -276,6 +276,18 @@ pub fn partition(
 /// sync the full flags through ctx themselves.
 const SPILL_DF: &str = "";
 
+impl CodeGen<'_> {
+    /// What crosses calls and returns of the flags: nothing, by the ABI (SPILL_DF); in a flat
+    /// DOS program, all of them (asm helpers pass CF, see gen_prologue).
+    fn spill_flags(&self) -> &'static str {
+        if self.module.is_flat_dos() {
+            "ctx.cpu.flags = flags.to_flags();"
+        } else {
+            SPILL_DF
+        }
+    }
+}
+
 fn flag(f: &str) -> String {
     format!("flags.contains(Flags::{f})")
 }
@@ -404,7 +416,18 @@ fn is_fpu_control(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
-        Fnstsw | Fstsw | Fnstcw | Fstcw | Fldcw | Fnclex | Fclex | Wait | Fnstenv | Fldenv
+        Fnstsw
+            | Fstsw
+            | Fnstcw
+            | Fstcw
+            | Fldcw
+            | Fnclex
+            | Fclex
+            | Wait
+            | Ffree
+            | Fnop
+            | Fnstenv
+            | Fldenv
     )
 }
 
@@ -713,6 +736,33 @@ fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
 }
 
 /// Per-function codegen settings.
+/// Flat DOS: the functions that read flags at their entry (see flaglive::CallFlags): those that
+/// do themselves, then those that call one of them first, until nothing changes.
+pub fn find_flag_readers(part: &Partition, blocks: &HashMap<u32, Block>) {
+    use super::flaglive::{CALL_FLAGS, CallFlags};
+    let mut readers = std::collections::HashSet::new();
+    loop {
+        *CALL_FLAGS.lock().unwrap() = CallFlags::Readers(readers.clone());
+        let next: std::collections::HashSet<u32> = part
+            .funcs
+            .iter()
+            .filter(|f| {
+                flags_live_in(f, part, blocks)
+                    .get(&f.entry)
+                    .copied()
+                    .unwrap_or(1)
+                    != 0
+            })
+            .map(|f| f.entry)
+            .collect();
+        if next == readers {
+            break;
+        }
+        readers = next;
+    }
+    log::info!("flags: {} functions read flags at entry", readers.len());
+}
+
 fn flags_live_in(f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, u32> {
     if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
         return HashMap::new();
@@ -1137,8 +1187,10 @@ impl<'a> CodeGen<'a> {
         let next = last.next_ip().to_addr();
         let m = last.iced.mnemonic();
         let flow = last.iced.flow_control();
-        let is_terminator =
-            !(flow == FlowControl::Next || (m == Mnemonic::Call && last.hint.is_some()));
+        // `int` in a flat DOS program is a call into the runtime that continues after it.
+        let is_terminator = !(flow == FlowControl::Next
+            || (m == Mnemonic::Call && last.hint.is_some())
+            || (m == Mnemonic::Int && self.module.is_flat_dos()));
         let body = if is_terminator {
             &instrs[..instrs.len() - 1]
         } else {
@@ -1193,6 +1245,7 @@ impl<'a> CodeGen<'a> {
             _ => self.cmp_cond(body, last).or_else(|| jcc_cond(m)),
         };
         let spill = self.spill_at(mode, last.iced.ip32());
+        let spill_df = self.spill_flags();
         match flow {
             FlowControl::ConditionalBranch => {
                 let cond = cond.unwrap_or_else(|| format!("todo!(\"{m:?}\")"));
@@ -1365,7 +1418,7 @@ impl<'a> CodeGen<'a> {
                     (reload, check) = (String::new(), String::new());
                 }
                 self.line(format!(
-                    "push32(&mut regs, &mut mem, {next:#x}); {spill} {SPILL_DF}"
+                    "push32(&mut regs, &mut mem, {next:#x}); {spill} {spill_df}"
                 ));
                 // A return to somewhere else: hand it upward. Under --abi-trust the callee-saved
                 // registers only live in our locals, so the first frame to see the transfer
@@ -1378,9 +1431,18 @@ impl<'a> CodeGen<'a> {
                 // The depth check (see Context::depth) is the callee's: gen_wrapper.
                 let slots = self.frame_reload(last.iced.ip32());
                 let abi = self.abi_after(last.iced.ip32());
+                // Flat DOS: asm routines return status in the flags (Watcom's DOS error check
+                // reads the CF an int left), so they cross calls through ctx.
+                let flags_back = if self.module.is_flat_dos()
+                    && mode.flags_in.get(&next).copied().unwrap_or(1) != 0
+                {
+                    "flags = LFlags::from_flags(ctx.cpu.flags);"
+                } else {
+                    ""
+                };
                 self.line(format!(
                     "let ret = {call}; \
-                     {reload} if ret != {next:#x} {{ {unwind}return ret; }} {check} {abi} {slots}"
+                     {reload} if ret != {next:#x} {{ {unwind}return ret; }} {check} {abi} {slots} {flags_back}"
                 ));
                 if let Some(plan) = &mode.fpu {
                     let after = plan.after_call[&last.ip.to_addr()];
@@ -1389,6 +1451,35 @@ impl<'a> CodeGen<'a> {
                 }
                 let g = self.goto(f, part, mode, next);
                 self.line(g);
+            }
+            // An interrupt handler's iretd (flat DOS): the runtime called it with eip, cs and
+            // eflags pushed, and restores the flags itself (runtime::dos).
+            // A far return in a flat DOS program (Watcom's _chain_intr jumps to the previous
+            // interrupt handler with one): the code selector is popped and ignored, as every
+            // selector is flat.
+            FlowControl::Return if m == Mnemonic::Retf && self.module.is_flat_dos() => {
+                let n = if last.iced.op_count() == 1 {
+                    last.iced.immediate16() as u32
+                } else {
+                    0
+                };
+                if let Some(d) = self.fpu_depth.get() {
+                    self.line(Self::fpu_to_ctx(d));
+                }
+                self.line(format!(
+                    "let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add({}); \
+                     {spill} {spill_df} return ret;",
+                    4 + n
+                ));
+            }
+            FlowControl::Return if m == Mnemonic::Iretd => {
+                if let Some(d) = self.fpu_depth.get() {
+                    self.line(Self::fpu_to_ctx(d));
+                }
+                self.line(format!(
+                    "let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add(8); \
+                     {spill} {spill_df} return ret;"
+                ));
             }
             FlowControl::Return if m == Mnemonic::Ret => {
                 let n = if last.iced.op_count() == 1 {
@@ -1401,7 +1492,7 @@ impl<'a> CodeGen<'a> {
                 }
                 self.line(format!(
                     "let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add({n}); \
-                     {spill} {SPILL_DF} return ret;"
+                     {spill} {spill_df} return ret;"
                 ));
             }
             _ => {
@@ -1587,7 +1678,11 @@ impl<'a> CodeGen<'a> {
         // by a computed jump that left through dispatch, and the structured form itself,
         // entered from the dispatcher form (see gen_structured).
         let ctx_flags = "{ let mut f = LFlags::from_flags(ctx.cpu.flags); f.df = false; f }";
-        let flags = if part.split.contains_key(&f.entry) {
+        // Flat DOS: flags read before they are set at the entry come from the caller (see
+        // spill_flags).
+        let entry_reads =
+            self.module.is_flat_dos() && mode.flags_in.get(&f.entry).copied().unwrap_or(1) != 0;
+        let flags = if part.split.contains_key(&f.entry) || entry_reads {
             ctx_flags.to_string()
         } else if mid {
             format!(

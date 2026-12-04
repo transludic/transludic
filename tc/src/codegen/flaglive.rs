@@ -25,6 +25,28 @@ const ALL: u32 = RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::
 
 struct FlagLive;
 
+/// What a call does to flag liveness.
+pub enum CallFlags {
+    /// Compiled code's ABI: the flags are dead at every call.
+    Abi,
+    /// Every call may read the flags (flat DOS programs, before the callees are known).
+    #[allow(dead_code)]
+    All,
+    /// Direct calls to these functions may read the flags (flat DOS: Watcom's asm helpers read
+    /// the CF an int left); others don't (compiled code never passes flags through a pointer).
+    Readers(std::collections::HashSet<u32>),
+}
+
+pub static CALL_FLAGS: std::sync::Mutex<CallFlags> = std::sync::Mutex::new(CallFlags::Abi);
+
+fn call_reads(x: &iced_x86::Instruction) -> bool {
+    match &*CALL_FLAGS.lock().unwrap() {
+        CallFlags::Abi => false,
+        CallFlags::All => true,
+        CallFlags::Readers(set) => super::func::near_target(x).is_some_and(|t| set.contains(&t)),
+    }
+}
+
 impl Analysis for FlagLive {
     type State = u32;
     type Err = ();
@@ -35,7 +57,12 @@ impl Analysis for FlagLive {
         for i in cfg.code(b).iter().rev() {
             let x = &i.iced;
             if x.mnemonic() == Mnemonic::Call {
-                *s = 0;
+                *s = if call_reads(x) { ALL } else { 0 };
+                continue;
+            }
+            // A DOS software interrupt (flat DOS programs) may read or keep any flag.
+            if x.mnemonic() == Mnemonic::Int {
+                *s = ALL;
                 continue;
             }
             let kills = if may_keep_flags(x) {

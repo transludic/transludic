@@ -366,6 +366,8 @@ impl<'a> CodeGen<'a> {
 
             // We don't model FPU exceptions, so clearing them is a no-op.
             Fnclex => {}
+            // Tags aren't modelled: freeing a register changes nothing we track.
+            Ffree | Fnop => {}
 
             Fninit => {
                 // Also empties the stack, which is how a program recovers from

@@ -3,6 +3,7 @@ mod exports;
 mod file;
 mod imports;
 mod iter;
+pub mod le;
 pub mod pe;
 mod relocations;
 mod resources;
@@ -11,6 +12,7 @@ use anyhow::anyhow;
 pub use dos::DOS;
 pub use exports::*;
 pub use imports::*;
+pub use le::LE;
 pub use pe::PE;
 pub use relocations::*;
 pub use resources::*;
@@ -24,6 +26,8 @@ pub(crate) fn c_str(buf: &[u8]) -> &[u8] {
 
 pub enum Parse {
     PE(PE),
+    /// A 32-bit LE image behind an MZ stub (DOS/4GW and other DOS extenders).
+    LE(LE),
     DOS(DOS),
 }
 
@@ -34,6 +38,8 @@ pub fn parse(buf: &[u8]) -> anyhow::Result<Parse> {
     if pe_offset < buf.len() && pe::has_pe_signature(&buf[pe_offset..]) {
         let pe = PE::parse(&buf[pe_offset..])?;
         Ok(Parse::PE(pe))
+    } else if le::find(buf).is_some() {
+        Ok(Parse::LE(LE::parse(buf)?))
     } else {
         Ok(Parse::DOS(dos))
     }

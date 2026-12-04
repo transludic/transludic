@@ -198,6 +198,10 @@ impl<'a> Stack<'_, 'a> {
             }
         }
         let (mut w_esp, mut w_ebp) = (false, false);
+        if m == Mnemonic::Int {
+            // A DOS software interrupt (flat DOS programs) may change any register but esp.
+            s.orig &= 1 << 4;
+        }
         for u in self.info.info(x).used_registers() {
             if writes(u.access()) {
                 s.orig &= !bit(u.register());
@@ -393,6 +397,9 @@ impl Live<'_, '_> {
     fn step(&mut self, i: &Instr, live: u8, save: bool) -> u8 {
         let x = &i.iced;
         let (mut uses, mut defs) = (0, 0);
+        if x.mnemonic() == Mnemonic::Int {
+            uses = ALL;
+        }
         for u in self.info.info(x).used_registers() {
             match u.access() {
                 OpAccess::Write if u.register().size() == 4 => defs |= bit(u.register()),
@@ -460,6 +467,9 @@ impl Analysis for Live<'_, '_> {
                     && i.iced.op_kind(0) == OpKind::Register
                     && r.size() == 4
                     && bit(r) & self.preserved & SAVED & !written != 0;
+                if i.iced.mnemonic() == Mnemonic::Int {
+                    written |= ALL;
+                }
                 for u in self.info.info(&i.iced).used_registers() {
                     if writes(u.access()) {
                         written |= bit(u.register());

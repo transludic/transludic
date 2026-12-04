@@ -1,0 +1,449 @@
+//! The PC's hardware as ports: the 8259 PIC, the 8253 PIT, the keyboard controller, CMOS, the
+//! VGA registers, the Sound Blaster and DMA; and the host side (input, the ticker that
+//! interrupts the program when the next timer tick is due).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use runtime::{Context, Memory};
+
+use super::{bios, sb, script, state, todo_once};
+
+const PIT_HZ: u64 = 1_193_182;
+
+#[derive(Default)]
+pub struct Pic {
+    /// Interrupt mask registers (master, slave).
+    pub mask: [u8; 2],
+    /// IRQs being serviced (until the handler returns).
+    in_service: u16,
+}
+
+impl Pic {
+    fn masked(&self, irq: u8) -> bool {
+        if irq < 8 {
+            self.mask[0] & (1 << irq) != 0
+        } else {
+            self.mask[1] & (1 << (irq - 8)) != 0 || self.mask[0] & 4 != 0
+        }
+    }
+
+    pub fn end_of_interrupt(&mut self, irq: u8) {
+        self.in_service &= !(1 << irq);
+    }
+}
+
+pub struct Pit {
+    /// Channel 0's divisor (0 = 65536) and the PIT tick (at 1.193182 MHz) of its last
+    /// interrupt.
+    divisor: u32,
+    last: u64,
+    lobyte: Option<u8>,
+    latch: Option<u16>,
+    latch_hi: bool,
+}
+
+impl Default for Pit {
+    fn default() -> Self {
+        Pit {
+            divisor: 65536,
+            last: 0,
+            lobyte: None,
+            latch: None,
+            latch_hi: false,
+        }
+    }
+}
+
+fn pit_now() -> u64 {
+    host::host().time_ns() as u64 * PIT_HZ / 1_000_000_000
+}
+
+impl Pit {
+    fn out(&mut self, port: u16, v: u8) {
+        match port {
+            0x40 => match self.lobyte.take() {
+                Some(lo) => {
+                    let d = (v as u32) << 8 | lo as u32;
+                    self.divisor = if d == 0 { 65536 } else { d };
+                    self.last = pit_now();
+                    log::info!(
+                        "pit: channel 0 at {:.1} Hz",
+                        PIT_HZ as f64 / self.divisor as f64
+                    );
+                }
+                None => self.lobyte = Some(v),
+            },
+            0x43 => {
+                if v >> 6 == 0 {
+                    if (v >> 4) & 3 == 0 {
+                        // Latch the counter.
+                        let elapsed = (pit_now() - self.last) % self.divisor as u64;
+                        self.latch = Some((self.divisor as u64 - elapsed) as u16);
+                        self.latch_hi = false;
+                    } else {
+                        self.lobyte = None;
+                    }
+                }
+            }
+            _ => {} // channels 1 and 2 (the PC speaker)
+        }
+    }
+
+    fn in_(&mut self, port: u16) -> u8 {
+        if port != 0x40 {
+            return 0;
+        }
+        let v = self.latch.unwrap_or_else(|| {
+            let elapsed = (pit_now() - self.last) % self.divisor as u64;
+            (self.divisor as u64 - elapsed) as u16
+        });
+        if self.latch_hi {
+            self.latch = None;
+            self.latch_hi = false;
+            (v >> 8) as u8
+        } else {
+            self.latch_hi = true;
+            v as u8
+        }
+    }
+
+    /// Whether a tick is due; consumes it. A backlog of more than a few ticks (the program was
+    /// stopped, or interrupts were off) is dropped rather than delivered in a burst.
+    fn tick_due(&mut self) -> bool {
+        let now = pit_now();
+        let d = self.divisor as u64;
+        if now < self.last + d {
+            return false;
+        }
+        if now > self.last + 8 * d {
+            self.last = now - d;
+        }
+        self.last += d;
+        true
+    }
+
+    /// When the next tick is due, in host milliseconds.
+    fn next_due_ms(&self) -> u32 {
+        ((self.last + self.divisor as u64) * 1000 / PIT_HZ) as u32
+    }
+}
+
+#[derive(Default)]
+pub struct Hardware {
+    pub pic: Pic,
+    pub pit: Pit,
+    /// Scancodes waiting to be delivered through IRQ1 and port 60h.
+    pub kbd_queue: VecDeque<u8>,
+    pub port60: u8,
+    pub cmos_index: u8,
+    /// Host time (ms) of the last host poll.
+    last_poll: u32,
+    /// The pointer's last absolute position (for programs that only see relative motion).
+    last_abs: Option<(i32, i32)>,
+}
+
+impl Hardware {
+    /// The next hardware interrupt to deliver, if any: marks it in service.
+    pub fn next_irq(&mut self, sb: &mut sb::SoundBlaster, memory: &Memory) -> Option<u8> {
+        if self.pic.in_service != 0 {
+            return None;
+        }
+        let mut pick = None;
+        if !self.pic.masked(0) && self.pit.tick_due() {
+            pick = Some(0);
+        } else if !self.pic.masked(1) && !self.kbd_queue.is_empty() {
+            self.port60 = self.kbd_queue.pop_front().unwrap();
+            pick = Some(1);
+        } else {
+            sb.pump(memory);
+            if sb.irq_pending() && !self.pic.masked(sb::IRQ) {
+                // The handler acknowledges it (port 22Eh/22Fh); until then nothing new plays.
+                pick = Some(sb::IRQ);
+            }
+        }
+        if let Some(irq) = pick {
+            self.pic.in_service |= 1 << irq;
+        }
+        pick
+    }
+}
+
+fn cmos(index: u8) -> u8 {
+    let bcd = |v: u8| ((v / 10) << 4) | (v % 10);
+    let (h, m, s, _) = bios::time();
+    let (y, mo, d, wd) = bios::date();
+    match index & 0x7f {
+        0x00 => bcd(s),
+        0x02 => bcd(m),
+        0x04 => bcd(h),
+        0x06 => wd + 1,
+        0x07 => bcd(d),
+        0x08 => bcd(mo),
+        0x09 => bcd((y % 100) as u8),
+        0x32 => bcd((y / 100) as u8),
+        0x0a => 0x26,
+        0x0b => 0x02,
+        0x0c => 0x00,
+        0x0d => 0x80,
+        0x10 => 0x40, // a 1.44 MB floppy
+        0x14 => 0x2f,
+        0x15 => 0x80, // 640 KB base memory
+        0x16 => 0x02,
+        0x17 | 0x30 => 0x00, // extended memory (KB), low
+        0x18 | 0x31 => 0xfc, // 63 MB
+        _ => 0,
+    }
+}
+
+/// The VGA's input status register (3DAh): vertical retrace (bit 3) and display disabled
+/// (bit 0) at 70 Hz from the host clock, the retrace about a twentieth of the frame.
+fn vga_status() -> u8 {
+    let t = host::host().time_ns() as u64 % 14_285_714;
+    if t < 700_000 {
+        0x09
+    } else if t % 31_746 < 4_000 {
+        0x01
+    } else {
+        0x00
+    }
+}
+
+pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
+    if size == 16 {
+        let lo = port_in(ctx, port, 8);
+        let hi = port_in(ctx, port + 1, 8);
+        return lo | hi << 8;
+    }
+    let mut st = state();
+    let v: u8 = match port {
+        0x00..=0x0f | 0x80..=0x8f | 0xc0..=0xdf => st.sb.dma.in_(port),
+        0x20 | 0xa0 => 0,
+        0x21 => st.hw.pic.mask[0],
+        0xa1 => st.hw.pic.mask[1],
+        0x40..=0x43 => st.hw.pit.in_(port),
+        0x60 => st.hw.port60,
+        // Port B (speaker, refresh toggle).
+        0x61 => {
+            let t = host::host().time_ns() as u64 / 15_000;
+            ((t & 1) << 4) as u8
+        }
+        // Keyboard controller status: output buffer full while a byte waits.
+        0x64 => {
+            if st.hw.kbd_queue.is_empty() {
+                0x14
+            } else {
+                0x15
+            }
+        }
+        0x71 => cmos(st.hw.cmos_index),
+        0x220..=0x22f => st.sb.in_(port),
+        // AdLib / OPL status: no timers fire (no FM chip yet).
+        0x388 => 0x06,
+        0x3c4 => st.vga.seq_index,
+        0x3c5 => st.vga.seq[(st.vga.seq_index & 7) as usize],
+        0x3c7..=0x3c9 => st.vga.dac_in(port),
+        0x3cc => 0x63, // misc output: color
+        0x3ce => st.vga.gc_index,
+        0x3cf => st.vga.gc[(st.vga.gc_index as usize).min(8)],
+        0x3d4 => st.vga.crtc_index,
+        0x3d5 => st.vga.crtc[(st.vga.crtc_index & 0x1f) as usize],
+        0x3da | 0x3ba => {
+            st.vga.attr_flip = false;
+            drop(st);
+            // Programs spin on the retrace: let time pass for them.
+            super::deliver_pending(ctx);
+            return vga_status() as u32;
+        }
+        0x3c0 => st.vga.attr_index,
+        0x3c1 => 0,
+        0x3c2 => 0,
+        // The game port: no joystick.
+        0x201 => 0xff,
+        // MPU-401, GUS and others: nothing there.
+        0x330 | 0x331 => 0xff,
+        _ => {
+            drop(st);
+            todo_once(format!("in {port:04x}h"));
+            return 0xff;
+        }
+    };
+    v as u32
+}
+
+pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
+    if size == 16 {
+        port_out(ctx, port, 8, value & 0xff);
+        port_out(ctx, port + 1, 8, (value >> 8) & 0xff);
+        return;
+    }
+    let v = value as u8;
+    let mut st = state();
+    match port {
+        0x00..=0x0f | 0x80..=0x8f | 0xc0..=0xdf => st.sb.dma.out(port, v),
+        // EOI (and other PIC commands).
+        0x20 | 0xa0 => {
+            if v & 0x20 != 0 {
+                let base = if port == 0xa0 { 8 } else { 0 };
+                let isr = st.hw.pic.in_service >> base & 0xff;
+                if isr != 0 {
+                    let irq = base + isr.trailing_zeros() as u8;
+                    st.hw.pic.end_of_interrupt(irq);
+                }
+            }
+        }
+        0x21 => st.hw.pic.mask[0] = v,
+        0xa1 => st.hw.pic.mask[1] = v,
+        0x40..=0x43 => {
+            st.hw.pit.out(port, v);
+            let hw = &st.hw;
+            update_ticker(hw);
+        }
+        0x60 | 0x64 => {} // keyboard LEDs and commands
+        0x61 => {}
+        0x70 => st.hw.cmos_index = v,
+        0x71 => {}
+        0x220..=0x22f => st.sb.out(port, v),
+        0x388..=0x38b => {} // OPL (FM music): not emulated yet
+        0x3c0 => {
+            if !st.vga.attr_flip {
+                st.vga.attr_index = v;
+            }
+            st.vga.attr_flip = !st.vga.attr_flip;
+        }
+        0x3c2 => {}
+        0x3c4 => st.vga.seq_index = v,
+        0x3c5 => {
+            let i = (st.vga.seq_index & 7) as usize;
+            st.vga.seq[i] = v;
+        }
+        0x3c6 => {} // DAC mask
+        0x3c7..=0x3c9 => st.vga.dac_out(port, v),
+        0x3ce => st.vga.gc_index = v,
+        0x3cf => {
+            let i = (st.vga.gc_index as usize).min(8);
+            st.vga.gc[i] = v;
+        }
+        0x3d4 => st.vga.crtc_index = v,
+        0x3d5 => {
+            let i = (st.vga.crtc_index & 0x1f) as usize;
+            st.vga.crtc[i] = v;
+        }
+        0x201 | 0x330 | 0x331 | 0x378 => {}
+        _ => {
+            drop(st);
+            todo_once(format!("out {port:04x}h"));
+        }
+    }
+}
+
+/// When the program's next timer tick is due (host ms + 1, 0 for none): the host's ticker
+/// requests a runtime interrupt then (see runtime::interrupt).
+static DUE: AtomicU32 = AtomicU32::new(0);
+
+pub fn start_ticker() {
+    host::host().start_ticker(&runtime::interrupt::MAX_DEPTH, &DUE, 0);
+}
+
+pub fn update_ticker(hw: &Hardware) {
+    // Ticks of the 18.2 Hz BIOS default come due too, but only matter once the program
+    // reprogrammed the timer; either way the ticker drives the frame presentation and input.
+    let due = hw
+        .pit
+        .next_due_ms()
+        .min(host::host().time().wrapping_add(15));
+    DUE.store(due.wrapping_add(1), Ordering::Relaxed);
+}
+
+/// A key's ASCII code for the BIOS buffer (unshifted US layout).
+fn ascii(scan: u8, shift: bool) -> u8 {
+    const ROW: &[u8; 0x3a] =
+        b"\0\x1b1234567890-=\x08\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+    const SHIFTED: &[u8; 0x3a] =
+        b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\r\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+    let t = if shift { SHIFTED } else { ROW };
+    t.get(scan as usize).copied().unwrap_or(0)
+}
+
+/// Take the host's input (and scripted input): keys become scancodes for IRQ1 and the BIOS
+/// buffer; the mouse moves the driver's state. Also presents the frame and feeds audio. At
+/// most every few milliseconds.
+pub fn poll_host(ctx: &mut Context) {
+    let now = host::host().time();
+    {
+        let mut st = state();
+        if now.wrapping_sub(st.hw.last_poll) < 4 {
+            return;
+        }
+        st.hw.last_poll = now;
+    }
+    let mut msgs = script::due_events();
+    while let Some(m) = host::host().poll() {
+        msgs.push(m);
+    }
+    let mut st = state();
+    for msg in msgs {
+        let up = matches!(msg, host::Message::KeyUp(_) | host::Message::MouseUp(_));
+        match msg {
+            host::Message::KeyDown(k) | host::Message::KeyUp(k) => {
+                if k.extended {
+                    st.hw.kbd_queue.push_back(0xe0);
+                }
+                st.hw
+                    .kbd_queue
+                    .push_back(k.scancode | if up { 0x80 } else { 0 });
+                // Shift state for the BIOS (0040:0017).
+                let bit = match k.scancode {
+                    0x2a => 2,
+                    0x36 => 1,
+                    0x1d => 4,
+                    0x38 => 8,
+                    _ => 0,
+                };
+                let flags = ctx.memory.read::<u8>(0x417);
+                ctx.memory
+                    .write::<u8>(0x417, if up { flags & !bit } else { flags | bit });
+                if !up && st.bios_keys.len() < 16 {
+                    let a = ascii(k.scancode, flags & 3 != 0);
+                    st.bios_keys.push_back((k.scancode, a));
+                }
+            }
+            host::Message::MouseMotion(dx, dy) => st.mouse.motion(dx, dy),
+            host::Message::MouseMove(m) => {
+                if m.x != host::AT_CURSOR {
+                    let (x, y) = (m.x as i32, m.y as i32);
+                    if let Some((lx, ly)) = st.hw.last_abs {
+                        st.mouse.motion(x - lx, y - ly);
+                    }
+                    st.hw.last_abs = Some((x, y));
+                }
+            }
+            host::Message::MouseTo { x, y, .. } => {
+                if let Some((lx, ly)) = st.hw.last_abs {
+                    st.mouse.motion(x - lx, y - ly);
+                }
+                st.hw.last_abs = Some((x, y));
+            }
+            host::Message::MouseDown(m) | host::Message::MouseUp(m) => {
+                let down = !up;
+                let index = if m.button.contains(host::MouseButton::Right) {
+                    1
+                } else if m.button.contains(host::MouseButton::Middle) {
+                    2
+                } else {
+                    0
+                };
+                st.mouse.button(index, down);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            host::Message::Quit => {
+                drop(st);
+                super::exit(0);
+            }
+            _ => {}
+        }
+    }
+    let st = &mut *st;
+    st.vga.present(&ctx.memory, now, false);
+    st.sb.pump(&ctx.memory);
+}

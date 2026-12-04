@@ -4,6 +4,20 @@ impl<'a> CodeGen<'a> {
     pub fn codegen_misc(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
         match instr.mnemonic() {
+            // In 32-bit code, push/pop of a segment register moves 4 bytes.
+            Push if self.module.bitness() == 32
+                && instr.op_kind(0) == iced_x86::OpKind::Register
+                && instr.op_register(0).is_segment_register() =>
+            {
+                self.line(format!("ctx.push32({} as u32);", self.get_op(instr, 0)));
+            }
+            Pop if self.module.bitness() == 32
+                && instr.op_kind(0) == iced_x86::OpKind::Register
+                && instr.op_register(0).is_segment_register() =>
+            {
+                self.line("let x = ctx.pop32();");
+                self.line(self.set_op(instr, 0, "x as u16".into()))
+            }
             Push => {
                 let func = match op_size(instr, 0) {
                     16 => "push16",
@@ -115,6 +129,10 @@ impl<'a> CodeGen<'a> {
                 self.line(self.set_op(instr, 1, "t".into()));
             }
             Nop => {}
+            Bswap => {
+                let v = self.get_op(instr, 0);
+                self.line(self.set_op(instr, 0, format!("({v}).swap_bytes()")));
+            }
             // x87 exception sync; our FPU never raises.
             Wait => {}
 
@@ -129,6 +147,14 @@ impl<'a> CodeGen<'a> {
                         "dos::int(ctx, {:#x}, {:#x})",
                         instr.next_ip32(),
                         instr.immediate8()
+                    ));
+                } else if self.module.is_flat_dos() {
+                    // A software interrupt into the emulated DOS extender; execution continues
+                    // with the next instruction.
+                    self.line(format!(
+                        "runtime::dos::int(ctx, {:#x}, {:#x});",
+                        instr.immediate8(),
+                        instr.next_ip32()
                     ));
                 } else {
                     self.todo(format!("int {:#x}", instr.immediate8()));
@@ -237,6 +263,19 @@ impl<'a> CodeGen<'a> {
                 ));
             }
 
+            // A flat DOS program's interrupt flag lives in runtime::dos (IF), since function-mode
+            // code doesn't carry the flags across calls: cli/sti set it, pushfd/popfd save and
+            // restore it (Watcom's DisableInterrupts/RestoreInterrupts).
+            Cli if self.module.is_flat_dos() => self.line("runtime::dos::set_if(false);"),
+            Sti if self.module.is_flat_dos() => self.line("runtime::dos::set_if(true);"),
+            Pushfd if self.module.is_flat_dos() => {
+                self.line("ctx.push32((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit());")
+            }
+            Popfd if self.module.is_flat_dos() => {
+                self.line("let popped_flags = ctx.pop32();");
+                self.line("runtime::dos::set_if(popped_flags & 0x200 != 0);");
+                self.line("ctx.cpu.flags = Flags::from_bits_retain(popped_flags);");
+            }
             Pushf => self.line("ctx.push16(ctx.cpu.flags.bits() as u16);"),
             Pushfd => self.line("ctx.push32(ctx.cpu.flags.bits());"),
             Popf => {
@@ -280,6 +319,31 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("ctx.{}();", instr_name(instr)));
             }
 
+            // Port I/O in a flat DOS program: the emulated hardware (runtime::dos).
+            In if self.module.is_flat_dos() => {
+                let port = if instr.op1_kind() == iced_x86::OpKind::Immediate8 {
+                    format!("{:#x}u16", instr.immediate8())
+                } else {
+                    self.get_op(instr, 1)
+                };
+                let size = op_size(instr, 0);
+                self.line(format!(
+                    "let input = runtime::dos::port_in(ctx, {port} as u16, {size});"
+                ));
+                self.line(self.set_op(instr, 0, format!("input as u{size}")));
+            }
+            Out if self.module.is_flat_dos() => {
+                let port = if instr.op0_kind() == iced_x86::OpKind::Immediate8 {
+                    format!("{:#x}u16", instr.immediate8())
+                } else {
+                    self.get_op(instr, 0)
+                };
+                let size = op_size(instr, 1);
+                self.line(format!(
+                    "runtime::dos::port_out(ctx, {port} as u16, {size}, {} as u32);",
+                    self.get_op(instr, 1)
+                ));
+            }
             // Port I/O in Windows code: Windows 95 virtualized some ports for applications
             // (runtime::port_in); writes are ignored.
             In if !self.module.is_dos() => {

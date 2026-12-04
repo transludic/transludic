@@ -1,0 +1,410 @@
+//! Flat 32-bit DOS programs: an LE image (translated by tc as a flat DOS module) running under an
+//! emulated DOS extender, in the style of winapi for Windows programs. The extender, DOS, the
+//! BIOS and the PC's hardware are emulated here, at the level the program sees them:
+//!
+//! - DOS/4GW's int 21h (file, memory, vector and console services with 32-bit pointers) and
+//!   DPMI (int 31h: memory, descriptors, interrupt vectors, real-mode interrupt simulation);
+//! - the BIOS (int 10h video including the VGA DAC, int 16h keyboard, int 1Ah clock, int 33h
+//!   mouse driver);
+//! - hardware: the 8259 PIC, the 8253 PIT, the keyboard controller, VGA registers, CMOS, and a
+//!   Sound Blaster 16 with its 8237 DMA.
+//!
+//! Hardware interrupts (the PIT's IRQ0, the keyboard's IRQ1, the Sound Blaster's) call the
+//! handlers the program installed, with an iretd frame, at points where the guest's state is
+//! all in `ctx`: runtime interrupts (see runtime::interrupt, requested by the host's ticker when
+//! the next timer tick is due), and the program's own port I/O and software interrupts.
+//!
+//! Memory: the guest's first megabyte is real-mode memory (IVT, BIOS data, the PSP and
+//! environment, conventional memory for DPMI 0100h, the VGA window at 0xa0000). The program's
+//! objects follow at 4 MB (tc's LE_LOAD_BASE), then the extended-memory heap (DPMI 0501h).
+
+mod bios;
+mod dpmi;
+mod files;
+mod hw;
+mod int21;
+mod sb;
+mod script;
+mod vga;
+
+use std::cell::{RefCell, RefMut};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use host::SingleThreader;
+use runtime::{CPU, Cont, Context, EXEData, Flags, Mappings, Memory, Regs};
+
+/// DOS/4GW's selectors: flat code and data (base 0), the PSP and the environment.
+pub const SEL_CODE: u16 = 0x170;
+pub const SEL_DATA: u16 = 0x178;
+pub const SEL_PSP: u16 = 0x24;
+pub const SEL_ENV: u16 = 0x2c;
+
+/// Real-mode memory.
+const PSP: u32 = 0x1000;
+const ENV: u32 = 0x1200;
+/// Conventional memory handed out by DPMI 0100h / int 21h 48h, in paragraphs.
+const DOS_ARENA: (u32, u32) = (0x2000, 0x9f000);
+/// The extended-memory heap (DPMI 0501h): from here to HEAP_END (capped by the guest size).
+const HEAP_START: u32 = 0x80_0000;
+const HEAP_MAX: u32 = 0x380_0000;
+
+/// Where translated code jumps to call a default ("BIOS") interrupt handler: a vector the
+/// program never set, but chained to (Watcom's _chain_intr) or saved and restored.
+pub const DEFAULT_HANDLER: u32 = 0xffff_fe00;
+/// The default handler of IRQ0, which counts the BIOS ticks.
+pub const DEFAULT_TIMER: u32 = 0xffff_fe10;
+
+static STATE: LazyLock<SingleThreader<RefCell<State>>> =
+    LazyLock::new(|| SingleThreader::new(RefCell::new(State::new())));
+
+pub fn state() -> RefMut<'static, State> {
+    STATE.get().borrow_mut()
+}
+
+pub struct State {
+    /// Protected-mode interrupt vectors (selector, offset).
+    pub pm_vectors: Vec<(u16, u32)>,
+    pub dos_mem: dpmi::Arena,
+    pub heap: dpmi::Arena,
+    pub next_selector: u16,
+    pub files: files::Files,
+    pub hw: hw::Hardware,
+    pub vga: vga::Vga,
+    pub sb: sb::SoundBlaster,
+    pub mouse: bios::Mouse,
+    /// int 16h's buffer of (scancode, ascii) from key presses.
+    pub bios_keys: std::collections::VecDeque<(u8, u8)>,
+    /// The disk transfer area (find first/next), linear.
+    pub dta: u32,
+    /// Running a hardware interrupt handler: no other is delivered meanwhile.
+    pub in_irq: bool,
+    pub exit_code: Option<u8>,
+}
+
+impl State {
+    fn new() -> Self {
+        let heap_end = HEAP_MAX.min(runtime::GUEST_SIZE as u32 - 0x10_0000);
+        State {
+            pm_vectors: (0..256)
+                .map(|n| {
+                    (
+                        SEL_CODE,
+                        if n == 8 {
+                            DEFAULT_TIMER
+                        } else {
+                            DEFAULT_HANDLER
+                        },
+                    )
+                })
+                .collect(),
+            dos_mem: dpmi::Arena::new(DOS_ARENA.0, DOS_ARENA.1, 16),
+            heap: dpmi::Arena::new(HEAP_START, heap_end, 0x1000),
+            next_selector: 0x200,
+            files: files::Files::new(),
+            hw: hw::Hardware::default(),
+            vga: vga::Vga::new(),
+            sb: sb::SoundBlaster::new(),
+            mouse: bios::Mouse::default(),
+            bios_keys: Default::default(),
+            dta: PSP + 0x80,
+            in_irq: false,
+            exit_code: None,
+        }
+    }
+}
+
+/// Log a function the emulation doesn't have, once per name.
+pub(crate) fn todo_once(what: String) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if !seen.contains(&what) {
+        log::warn!("dos: TODO {what}");
+        seen.push(what);
+    }
+}
+
+fn set_cf(ctx: &mut Context, on: bool) {
+    ctx.cpu.flags.set(Flags::CF, on);
+}
+
+/// THESEUS_CMDLINE: the program's command line arguments (after its name) for the PSP.
+fn setup_real_mode(memory: &mut Memory, args: &str, exe_path: &str) {
+    // The IVT points every real-mode vector at an iret in the BIOS area.
+    for n in 0..256u32 {
+        memory.write::<u16>(n * 4, 0xff53 + 0); // offset of the iret
+        memory.write::<u16>(n * 4 + 2, 0xf000);
+    }
+    memory.write::<u8>(0xfff53, 0xcf); // iret
+    // BIOS data area.
+    memory.write::<u16>(0x410, 0x0021); // equipment: 80x25 color, FPU
+    memory.write::<u16>(0x413, 640); // KB of conventional memory
+    memory.write::<u8>(0x449, 3); // video mode
+    memory.write::<u16>(0x44a, 80); // columns
+    memory.write::<u16>(0x463, 0x3d4); // CRTC port
+    memory.write::<u8>(0x484, 24); // rows - 1
+    // The PSP: int 20h, top of memory, environment selector, command tail.
+    memory.write::<u16>(PSP, 0x20cd);
+    memory.write::<u16>(PSP + 2, 0x9fff);
+    memory.write::<u16>(PSP + 0x2c, SEL_ENV);
+    let tail = format!(" {}", args.trim());
+    let tail = if args.trim().is_empty() { "" } else { &tail };
+    let tail = &tail.as_bytes()[..tail.len().min(126)];
+    memory.write::<u8>(PSP + 0x80, tail.len() as u8);
+    memory.bytes[(PSP + 0x81) as usize..][..tail.len()].copy_from_slice(tail);
+    memory.write::<u8>(PSP + 0x81 + tail.len() as u32, b'\r');
+    // The environment, then the program's path (DOS 3+).
+    let mut env: Vec<u8> = Vec::new();
+    for var in [
+        "COMSPEC=C:\\COMMAND.COM",
+        "PATH=C:\\",
+        "BLASTER=A220 I5 D1 H5 P330 T6",
+        "DOS4G=QUIET",
+    ] {
+        env.extend_from_slice(var.as_bytes());
+        env.push(0);
+    }
+    env.push(0);
+    env.extend_from_slice(&1u16.to_le_bytes());
+    env.extend_from_slice(exe_path.as_bytes());
+    env.push(0);
+    memory.bytes[ENV as usize..][..env.len()].copy_from_slice(&env);
+}
+
+/// The default handlers' code (see DEFAULT_HANDLER): an iretd. Reached with eip, cs and eflags
+/// of an interrupt frame on the stack, either from the trampoline (a far return or jump that
+/// left translated code) or from dispatch, whose run_builtin has already taken eip and put its
+/// own marker in its place (and continues at eip itself).
+fn default_handler(ctx: &mut Context) -> Cont {
+    let eip = ctx.memory.read::<u32>(ctx.cpu.regs.esp);
+    ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(12); // eip, cs, eflags
+    ctx.indirect32(eip)
+}
+
+fn default_timer(ctx: &mut Context) -> Cont {
+    // The BIOS tick count at 0040:006c.
+    let t = ctx.memory.read::<u32>(0x46c);
+    ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+    default_handler(ctx)
+}
+
+/// Run a translated flat DOS program. `exe_path` is its DOS path (for the environment block);
+/// the command line comes from THESEUS_CMDLINE.
+pub fn run(exe: &'static EXEData, exe_path: &str) {
+    host::init();
+    runtime::set_tsc_source(|| host::host().time_ns());
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(secs) = std::env::var("THESEUS_EXIT_AFTER")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            log::info!("THESEUS_EXIT_AFTER: exiting");
+            std::process::exit(0);
+        });
+    }
+
+    let mut memory = Memory::leak_new(runtime::GUEST_SIZE);
+    // Real-mode memory starts at address 0 (the IVT).
+    memory.null_page = false;
+    let args = host::env_var("THESEUS_CMDLINE").unwrap_or_default();
+    // THESEUS_CWD: DOS's current directory on C: (the host's current directory) at start.
+    if let Some(cwd) = host::env_var("THESEUS_CWD") {
+        state().files.cwd = cwd.trim_matches('\\').to_string();
+    }
+    setup_real_mode(&mut memory, &args, exe_path);
+
+    let mut regs = Regs::default();
+    let mut mappings = Mappings::default();
+    mappings.set_limit(runtime::GUEST_SIZE);
+    (exe.init)(&mut regs, &mut memory, &mut mappings);
+    // Where the program's objects end: the PSP's 0x5c (DOS/4GW) tells Watcom's startup code.
+    let top = mappings
+        .vec()
+        .iter()
+        .map(|m| m.addr + m.size)
+        .max()
+        .unwrap_or(0);
+    memory.write::<u32>(PSP + 0x5c, top);
+
+    runtime::dos::set_seg_base(SEL_PSP, PSP);
+    runtime::dos::set_seg_base(SEL_ENV, ENV);
+    runtime::dos::set_hooks(runtime::dos::Hooks {
+        int: interrupt,
+        port_in: hw::port_in,
+        port_out: hw::port_out,
+    });
+
+    let mut blocks: Vec<(u32, runtime::ContFn)> = exe.blocks.to_vec();
+    blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
+    blocks.push((DEFAULT_HANDLER, default_handler));
+    blocks.push((DEFAULT_TIMER, default_timer));
+    blocks.sort_by_key(|(a, _)| *a);
+    let blocks: &'static [(u32, runtime::ContFn)] = Box::leak(blocks.into_boxed_slice());
+
+    let mut ctx = Context {
+        cpu: CPU::default(),
+        thread_handle: 0,
+        thread_id: 1,
+        memory,
+        blocks,
+        funcs: exe.funcs,
+        cache: Default::default(),
+        func_cache: Context::new_func_cache(),
+        recent: [Context::return_from_x86; 4],
+        cont_pc: 0,
+        redirect: 0,
+        unwinding: false,
+        depth: 0,
+    };
+    ctx.cpu.regs = regs;
+    // Watcom's startup: es = the PSP, and DOS/4GW's register values on entry.
+    ctx.cpu.regs.es = SEL_PSP;
+    ctx.cpu.regs.fs = 0;
+    ctx.cpu.regs.gs = 0;
+    ctx.cpu.flags = Flags::from_bits_retain(0x202);
+
+    runtime::interrupt::set_max_depth(max_call_depth());
+    runtime::interrupt::set_handler(serve_interrupts);
+    hw::start_ticker();
+
+    let entry = match exe.entry_point {
+        Cont(f, addr) if addr != 0 => Cont(f, addr),
+        c => c,
+    };
+    ctx.call32_x86(entry, vec![]);
+    let code = state().exit_code.unwrap_or(0);
+    log::info!("dos: program returned from its entry point (exit code {code})");
+}
+
+/// As winapi::program::max_call_depth.
+fn max_call_depth() -> u32 {
+    if let Some(n) = host::env_var("THESEUS_MAX_DEPTH").and_then(|v| v.parse().ok()) {
+        return n;
+    }
+    if cfg!(target_family = "wasm") {
+        200
+    } else {
+        u32::MAX
+    }
+}
+
+/// End the program (int 21h 4Ch and the like).
+pub fn exit(code: u8) -> ! {
+    log::info!("dos: exit({code})");
+    vga::flush_log();
+    #[cfg(not(target_family = "wasm"))]
+    std::process::exit(code as i32);
+    #[cfg(target_family = "wasm")]
+    panic!("program exited with code {code}");
+}
+
+/// `int n` from translated code.
+fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
+    match n {
+        0x21 => int21::int21(ctx),
+        0x31 => dpmi::int31(ctx),
+        0x10 => bios::int10(ctx),
+        0x16 => bios::int16(ctx),
+        0x1a => bios::int1a(ctx),
+        0x33 => bios::int33(ctx),
+        0x2f => {
+            // Multiplex: no TSRs, no Windows, no DPMI host to switch to (we are it).
+            todo_once(format!("int 2fh ax={:04x}", ctx.cpu.regs.get_ax()));
+        }
+        0x15 => {
+            // System services: nothing; CF set means unsupported.
+            todo_once(format!("int 15h ax={:04x}", ctx.cpu.regs.get_ax()));
+            set_cf(ctx, true);
+        }
+        0x11 => ctx.cpu.regs.set_ax(0x0021),
+        0x12 => ctx.cpu.regs.set_ax(640),
+        0x03 => {}
+        _ => {
+            // A vector the program installed itself (e.g. its own software interrupt).
+            let (_, handler) = state().pm_vectors[n as usize];
+            if handler != DEFAULT_HANDLER && handler != DEFAULT_TIMER {
+                call_handler(ctx, handler, false);
+            } else {
+                todo_once(format!("int {n:02x}h (at {next_ip:x})"));
+            }
+        }
+    }
+    // Software interrupts are also where hardware interrupts that came due get delivered.
+    deliver_pending(ctx);
+}
+
+/// Call a protected-mode interrupt handler with an iretd frame, preserving the interrupted
+/// state (registers, flags, interrupt flag).
+pub fn call_handler(ctx: &mut Context, handler: u32, hw: bool) {
+    let saved_regs = ctx.cpu.regs;
+    let saved_flags = ctx.cpu.flags;
+    let saved_if = runtime::dos::interrupts_enabled();
+    let esp = ctx.cpu.regs.esp;
+    ctx.push32(saved_flags.bits() & !0x200 | runtime::dos::if_bit());
+    ctx.push32(SEL_CODE as u32);
+    ctx.push32(runtime::RETURN_FROM_X86_ADDR32);
+    if hw {
+        runtime::dos::set_if(false);
+    }
+    ctx.cpu.regs.ds = SEL_DATA;
+    ctx.cpu.regs.es = SEL_DATA;
+    ctx.cpu_loop(Cont(Context::enter_func, handler), esp);
+    // Software interrupts return their results in registers; hardware ones change nothing.
+    if hw {
+        ctx.cpu.regs = saved_regs;
+        ctx.cpu.flags = saved_flags;
+    }
+    runtime::dos::set_if(saved_if);
+}
+
+/// Runtime interrupts (runtime::interrupt): the ticker found the next timer tick due.
+fn serve_interrupts(ctx: &mut Context) {
+    deliver_pending(ctx);
+}
+
+static DELIVERING: AtomicU32 = AtomicU32::new(0);
+
+/// Deliver the hardware interrupts that are due, if the program has them enabled, and do the
+/// periodic host work (input, presenting frames, audio).
+pub fn deliver_pending(ctx: &mut Context) {
+    if DELIVERING.swap(1, Ordering::Relaxed) != 0 {
+        return;
+    }
+    hw::poll_host(ctx);
+    loop {
+        if !runtime::dos::interrupts_enabled() {
+            break;
+        }
+        let next = {
+            let mut st = state();
+            if st.in_irq {
+                break;
+            }
+            let st = &mut *st;
+            let irq = st.hw.next_irq(&mut st.sb, &ctx.memory);
+            irq.map(|irq| {
+                let vector = if irq < 8 { 8 + irq } else { 0x70 + irq - 8 };
+                (irq, st.pm_vectors[vector as usize].1)
+            })
+        };
+        let Some((irq, handler)) = next else {
+            break;
+        };
+        state().in_irq = true;
+        match handler {
+            DEFAULT_TIMER => {
+                let t = ctx.memory.read::<u32>(0x46c);
+                ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+            }
+            DEFAULT_HANDLER => {}
+            h => call_handler(ctx, h, true),
+        }
+        let mut st = state();
+        st.in_irq = false;
+        st.hw.pic.end_of_interrupt(irq);
+    }
+    DELIVERING.store(0, Ordering::Relaxed);
+    hw::update_ticker(&state().hw);
+}

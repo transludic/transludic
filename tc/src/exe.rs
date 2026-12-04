@@ -20,6 +20,7 @@ pub fn load_exe_at(
 ) -> Module {
     match exe::parse(&buf).unwrap() {
         exe::Parse::PE(pe) => Module::Windows(load_pe(mem, &buf, pe, base)),
+        exe::Parse::LE(le) => Module::Windows(load_le(mem, le)),
         exe::Parse::DOS(dos) => Module::DOS(load_dos(mem, &buf, dos, load_segment)),
     }
 }
@@ -239,6 +240,8 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
         image_size: f.opt_header.SizeOfImage,
         writable,
         is_dll: f.header.Characteristics.contains(exe::pe::IMAGE_FILE::DLL),
+        flat_dos: false,
+        initial_esp: 0,
     }
 }
 
@@ -282,4 +285,109 @@ fn read_imports(pe_file: &exe::PE, mem: &Memory, image_base: u32) -> Vec<Import>
         }
     }
     imports
+}
+
+/// Where an LE program's lowest object goes when its preferred bases fall in the first
+/// megabyte, which the emulated DOS extender keeps for real-mode memory (conventional memory,
+/// the VGA window at 0xa0000, the BIOS): DOS/4GW itself loads objects wherever it allocated
+/// them and applies the fixups.
+pub const LE_LOAD_BASE: u32 = 0x40_0000;
+
+/// The object bases an LE program is loaded at (see LE_LOAD_BASE).
+pub fn le_bases(le: &exe::LE) -> Vec<u32> {
+    let lowest = le.objects.iter().map(|o| o.base).min().unwrap_or(0);
+    let delta = if lowest < 0x11_0000 {
+        LE_LOAD_BASE - (lowest & !0xfff)
+    } else {
+        0
+    };
+    le.objects.iter().map(|o| o.base + delta).collect()
+}
+
+/// A 32-bit LE program (DOS/4GW): every object at its base (see le_bases) with the fixups
+/// applied, as one flat module. Executable objects are code; code found in data objects
+/// (Watcom links some asm there) is reached through the pointers the fixups give.
+fn load_le(mem: &mut Memory, le: exe::LE) -> WindowsModule {
+    let bases = le_bases(&le);
+    for (i, o) in le.objects.iter().enumerate() {
+        let size = runtime::round_to_page(o.size.max(o.data.len() as u32));
+        mem.reserve(format!("le object {}", i + 1), bases[i], size);
+        let n = o.data.len().min(size as usize);
+        mem.write_bytes(bases[i], &o.data[..n]);
+    }
+    le.relocate(&bases, |_| 0, |addr, bytes| mem.write_bytes(addr, bytes));
+
+    // Code: the executable objects, and any object a self-relative fixup (a call or jmp)
+    // targets.
+    let mut code_objs: Vec<usize> = (0..le.objects.len())
+        .filter(|&i| le.objects[i].is_code())
+        .collect();
+    for f in &le.fixups {
+        if f.kind == 8 && !code_objs.contains(&f.target_obj) {
+            code_objs.push(f.target_obj);
+        }
+    }
+    code_objs.sort();
+    let obj_range = |i: usize| bases[i]..bases[i] + le.objects[i].size;
+    let first = obj_range(code_objs[0]);
+    let code = code_objs.iter().fold(first, |r, &i| {
+        r.start.min(obj_range(i).start)..r.end.max(obj_range(i).end)
+    });
+    let in_code = |a: u32| code_objs.iter().any(|&i| obj_range(i).contains(&a));
+
+    // Pointers into code: stored in data, entry points; stored in code, candidates (with the
+    // same exclusions as for PE relocations, see load_pe).
+    let mut reloc_pointers = Vec::new();
+    let mut reloc_entries = Vec::new();
+    for (at, v, _) in le.pointer_fixups(&bases) {
+        if !in_code(v) {
+            continue;
+        }
+        if !in_code(at) {
+            reloc_entries.push(v);
+            continue;
+        }
+        let byte = |back: u32| mem.read::<u8>(at.wrapping_sub(back));
+        let (modrm, sib) = (byte(2), byte(1));
+        if modrm & 0xc7 == 0x04 && sib & 7 == 5 {
+            continue;
+        }
+        let branch =
+            |op: u8, modrm: u8| op == 0xff && modrm >> 6 == 2 && matches!((modrm >> 3) & 7, 2 | 4);
+        let table = (branch(byte(2), byte(1)) && byte(1) & 7 != 4)
+            || (branch(byte(3), byte(2)) && byte(2) & 7 == 4);
+        if table {
+            continue;
+        }
+        reloc_pointers.push(v);
+    }
+    reloc_pointers.sort();
+    reloc_pointers.dedup();
+    reloc_entries.sort();
+    reloc_entries.dedup();
+
+    let image_base = bases.iter().copied().min().unwrap();
+    let image_end = (0..le.objects.len())
+        .map(|i| bases[i] + runtime::round_to_page(le.objects[i].size))
+        .max()
+        .unwrap();
+    log::info!(
+        "LE: {} objects at {:x?}, code {:x}..{:x}, {} fixups",
+        le.objects.len(),
+        bases,
+        code.start,
+        code.end,
+        le.fixups.len()
+    );
+    WindowsModule {
+        image_base,
+        entry_point: bases[le.entry.0] + le.entry.1,
+        code_memory: code,
+        reloc_pointers,
+        reloc_entries,
+        image_size: image_end - image_base,
+        flat_dos: true,
+        initial_esp: bases[le.stack.0] + le.stack.1,
+        ..Default::default()
+    }
 }

@@ -149,7 +149,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
     fn check_instr(&self, instr: &iced_x86::Instruction) -> anyhow::Result<()> {
         match instr.mnemonic() {
             iced_x86::Mnemonic::Out => {
-                if !self.traverse.module.is_dos() {
+                if !self.traverse.module.is_dos() && !self.traverse.module.is_flat_dos() {
                     anyhow::bail!("'out' instruction in non-DOS code");
                 }
             }

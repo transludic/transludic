@@ -56,6 +56,11 @@ fn regs_of(blocks: &HashMap<u32, Block>, i: &Instr) -> (u8, u8) {
             written |= b;
         }
     }
+    if i.iced.mnemonic() == Mnemonic::Int {
+        // A DOS software interrupt (flat DOS programs) reads and may change any register.
+        used = ALL;
+        written |= ALL & !ESP;
+    }
     if i.iced.mnemonic() == Mnemonic::Call && builtin_name(blocks, i).is_some() {
         // Builtins (called through the import table or a jmp thunk) return in eax, edx:eax for
         // _ftol, which is emitted inline.

@@ -18,6 +18,7 @@ pub use coverage::{
     CoverageModule, coverage_modules, coverage_register, note_failure, take_failure,
 };
 pub use hookbench::{entry_hook, set_entry_hook};
+pub mod dos;
 pub mod interrupt;
 pub use interrupt::max_depth;
 

@@ -1,0 +1,439 @@
+//! A Sound Blaster 16 (DSP 4.05) at 220h with its two 8237 DMA controllers: digital audio from
+//! the program's DMA buffer to the host's audio stream, with an interrupt at the end of each
+//! DSP block.
+//!
+//! Playback is paced by the host: a block is taken from the DMA buffer when the host stream
+//! has less than LEAD_MS queued, and only after the program acknowledged the previous block's
+//! interrupt (it refills that part of the buffer in the handler).
+
+use runtime::Memory;
+
+use super::todo_once;
+
+/// IRQ and DMA channels, as in the BLASTER variable and the program's setup.
+pub const IRQ: u8 = 5;
+const LEAD_MS: u32 = 60;
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct DmaChannel {
+    base_addr: u16,
+    base_count: u16,
+    page: u8,
+    /// Current position in units (bytes or words) from the base, and whether the channel
+    /// auto-initializes at the end.
+    pos: u32,
+    auto_init: bool,
+    masked: bool,
+}
+
+impl DmaChannel {
+    fn new() -> Self {
+        DmaChannel {
+            masked: true,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Dma {
+    pub ch: [DmaChannel; 8],
+    flip_flop: [bool; 2],
+}
+
+impl Dma {
+    pub fn new() -> Self {
+        Dma {
+            ch: [DmaChannel::new(); 8],
+            flip_flop: [false; 2],
+        }
+    }
+
+    /// The physical address and length in bytes of a channel's buffer.
+    fn buffer(&self, c: usize) -> (u32, u32) {
+        let ch = &self.ch[c];
+        if c >= 4 {
+            let addr = ((ch.page as u32 & 0xfe) << 16) | ((ch.base_addr as u32) << 1);
+            (addr, (ch.base_count as u32 + 1) * 2)
+        } else {
+            (
+                ((ch.page as u32) << 16) | ch.base_addr as u32,
+                ch.base_count as u32 + 1,
+            )
+        }
+    }
+
+    fn write16(ff: &mut bool, v: &mut u16, data: u8) {
+        *v = if *ff {
+            (*v & 0x00ff) | ((data as u16) << 8)
+        } else {
+            (*v & 0xff00) | data as u16
+        };
+        *ff = !*ff;
+    }
+
+    pub fn out(&mut self, port: u16, data: u8) {
+        match port {
+            0x00..=0x07 => {
+                let c = (port / 2) as usize;
+                let ch = &mut self.ch[c];
+                if port & 1 == 0 {
+                    Self::write16(&mut self.flip_flop[0], &mut ch.base_addr, data);
+                } else {
+                    Self::write16(&mut self.flip_flop[0], &mut ch.base_count, data);
+                }
+                ch.pos = 0;
+            }
+            0xc0..=0xce if port & 1 == 0 => {
+                let c = 4 + ((port - 0xc0) / 4) as usize;
+                let ch = &mut self.ch[c];
+                if (port - 0xc0) & 2 == 0 {
+                    Self::write16(&mut self.flip_flop[1], &mut ch.base_addr, data);
+                } else {
+                    Self::write16(&mut self.flip_flop[1], &mut ch.base_count, data);
+                }
+                ch.pos = 0;
+            }
+            // Single channel mask.
+            0x0a => self.ch[(data & 3) as usize].masked = data & 4 != 0,
+            0xd4 => self.ch[4 + (data & 3) as usize].masked = data & 4 != 0,
+            // Mode: auto-init is bit 4.
+            0x0b => self.ch[(data & 3) as usize].auto_init = data & 0x10 != 0,
+            0xd6 => self.ch[4 + (data & 3) as usize].auto_init = data & 0x10 != 0,
+            0x0c => self.flip_flop[0] = false,
+            0xd8 => self.flip_flop[1] = false,
+            // Master clear: everything masked.
+            0x0d | 0xda => {
+                let r = if port == 0x0d { 0..4 } else { 4..8 };
+                for c in r {
+                    self.ch[c].masked = true;
+                }
+                self.flip_flop[(port == 0xda) as usize] = false;
+            }
+            0x0e | 0xdc => {
+                let r = if port == 0x0e { 0..4 } else { 4..8 };
+                for c in r {
+                    self.ch[c].masked = false;
+                }
+            }
+            0x0f | 0xde => {
+                let base = if port == 0x0f { 0 } else { 4 };
+                for i in 0..4 {
+                    self.ch[base + i].masked = data & (1 << i) != 0;
+                }
+            }
+            0x87 => self.ch[0].page = data,
+            0x83 => self.ch[1].page = data,
+            0x81 => self.ch[2].page = data,
+            0x82 => self.ch[3].page = data,
+            0x8b => self.ch[5].page = data,
+            0x89 => self.ch[6].page = data,
+            0x8a => self.ch[7].page = data,
+            0x8f => self.ch[4].page = data,
+            _ => todo_once(format!("dma out {port:02x}h")),
+        }
+    }
+
+    /// Reads of the current address and count (programs read them for the play position).
+    pub fn in_(&mut self, port: u16) -> u8 {
+        let (c, ff, is_addr) = match port {
+            0x00..=0x07 => ((port / 2) as usize, 0, port & 1 == 0),
+            0xc0..=0xce => (4 + ((port - 0xc0) / 4) as usize, 1, (port - 0xc0) & 2 == 0),
+            0x08 | 0xd0 => return 0, // status
+            0x87 => return self.ch[0].page,
+            0x83 => return self.ch[1].page,
+            0x81 => return self.ch[2].page,
+            0x82 => return self.ch[3].page,
+            0x8f => return self.ch[4].page,
+            0x8b => return self.ch[5].page,
+            0x89 => return self.ch[6].page,
+            0x8a => return self.ch[7].page,
+            _ => return 0xff,
+        };
+        let ch = &self.ch[c];
+        let v = if is_addr {
+            ch.base_addr.wrapping_add(ch.pos as u16)
+        } else {
+            ch.base_count.wrapping_sub(ch.pos as u16)
+        };
+        let hi = self.flip_flop[ff];
+        self.flip_flop[ff] = !hi;
+        if hi { (v >> 8) as u8 } else { v as u8 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Format {
+    bits16: bool,
+    stereo: bool,
+    signed: bool,
+}
+
+pub struct SoundBlaster {
+    pub dma: Dma,
+    /// DSP input (command and its argument bytes) and output.
+    cmd: Vec<u8>,
+    out: std::collections::VecDeque<u8>,
+    reset_latch: bool,
+    rate: u32,
+    block_len: u32,
+    /// The running transfer: format, block length in units of its DMA channel, auto-init;
+    /// and how far into the block playback is.
+    transfer: Option<(Format, u32, bool)>,
+    paused: bool,
+    block_pos: u32,
+    pub mixer_index: u8,
+    mixer: [u8; 256],
+    /// Interrupt status (mixer 82h): bit 0 an 8-bit, bit 1 a 16-bit block ended.
+    pub irq_status: u8,
+    stream: Option<(host::AudioStream, u32)>,
+    scratch: Vec<u8>,
+}
+
+impl SoundBlaster {
+    pub fn new() -> Self {
+        let mut mixer = [0u8; 256];
+        mixer[0x80] = 0x02; // IRQ 5
+        mixer[0x81] = 0x22; // DMA 1 and 5
+        SoundBlaster {
+            dma: Dma::new(),
+            cmd: Vec::new(),
+            out: Default::default(),
+            reset_latch: false,
+            rate: 11025,
+            block_len: 0x800,
+            transfer: None,
+            paused: false,
+            block_pos: 0,
+            mixer_index: 0,
+            mixer,
+            irq_status: 0,
+            stream: None,
+            scratch: Vec::new(),
+        }
+    }
+
+    pub fn irq_pending(&self) -> bool {
+        self.irq_status & 3 != 0
+    }
+
+    pub fn in_(&mut self, port: u16) -> u8 {
+        match port & 0xf {
+            0x5 => {
+                self.mixer[self.mixer_index as usize]
+                    | if self.mixer_index == 0x82 {
+                        self.irq_status
+                    } else {
+                        0
+                    }
+            }
+            0x4 => self.mixer_index,
+            0xa => self.out.pop_front().unwrap_or(0xff),
+            0xc => 0x00, // ready for a command
+            0xe => {
+                // Data available, and the 8-bit interrupt's acknowledge.
+                self.irq_status &= !1;
+                if self.out.is_empty() { 0x00 } else { 0x80 }
+            }
+            0xf => {
+                self.irq_status &= !2;
+                0xff
+            }
+            _ => 0xff,
+        }
+    }
+
+    pub fn out(&mut self, port: u16, v: u8) {
+        match port & 0xf {
+            0x4 => self.mixer_index = v,
+            0x5 => {
+                if self.mixer_index == 0x00 {
+                    // Mixer reset.
+                } else if self.mixer_index != 0x82 {
+                    self.mixer[self.mixer_index as usize] = v;
+                }
+            }
+            0x6 => {
+                if v & 1 != 0 {
+                    self.reset_latch = true;
+                } else if self.reset_latch {
+                    self.reset_latch = false;
+                    self.cmd.clear();
+                    self.out.clear();
+                    self.out.push_back(0xaa);
+                    self.transfer = None;
+                    self.irq_status = 0;
+                }
+            }
+            0xc => {
+                self.cmd.push(v);
+                self.command();
+            }
+            _ => {}
+        }
+    }
+
+    /// Run the DSP command in `cmd` once all its argument bytes are there.
+    fn command(&mut self) {
+        let c = self.cmd[0];
+        let args = match c {
+            0x10 | 0x40 | 0xe0 | 0xe4 | 0x38 => 1,
+            0x14 | 0x16 | 0x17 | 0x24 | 0x41 | 0x42 | 0x48 | 0x74..=0x77 => 2,
+            0xb0..=0xcf => 3,
+            _ => 0,
+        };
+        if self.cmd.len() < 1 + args {
+            return;
+        }
+        let a = std::mem::take(&mut self.cmd);
+        let len16 = |lo: u8, hi: u8| (lo as u32 | (hi as u32) << 8) + 1;
+        match c {
+            0x10 => {} // direct DAC
+            0x40 => self.rate = 1_000_000 / (256 - a[1] as u32),
+            0x41 | 0x42 => self.rate = ((a[1] as u32) << 8) | a[2] as u32,
+            0x48 => self.block_len = len16(a[1], a[2]),
+            // 8-bit single cycle / auto-init (DSP 1-3 style, mono unless the SB Pro mixer says).
+            0x14 | 0x1c | 0x90 | 0x91 => {
+                if c == 0x14 {
+                    self.block_len = len16(a[1], a[2]);
+                }
+                let stereo = self.mixer[0x0e] & 2 != 0;
+                self.start(
+                    Format {
+                        bits16: false,
+                        stereo,
+                        signed: false,
+                    },
+                    self.block_len,
+                    matches!(c, 0x1c | 0x90),
+                );
+            }
+            // SB16 transfers: command (bit 3 = 8-bit/16-bit family, bit 2 auto-init), mode
+            // (bit 4 signed, bit 5 stereo), length - 1 in samples.
+            0xb0..=0xcf => {
+                let fmt = Format {
+                    bits16: c & 0xf0 == 0xb0,
+                    stereo: a[1] & 0x20 != 0,
+                    signed: a[1] & 0x10 != 0,
+                };
+                if c & 8 != 0 {
+                    todo_once(format!("SB16 recording ({c:02x}h)"));
+                } else {
+                    self.start(fmt, len16(a[2], a[3]), c & 4 != 0);
+                }
+            }
+            0xd0 | 0xd5 => self.paused = true,
+            0xd4 | 0xd6 => self.paused = false,
+            0xd9 | 0xda => {
+                if let Some(t) = &mut self.transfer {
+                    t.2 = false;
+                }
+            }
+            0xd1 | 0xd3 => {}
+            0xd8 => self.out.push_back(0xff),
+            0xe0 => self.out.push_back(!a[1]),
+            0xe1 => {
+                self.out.push_back(4);
+                self.out.push_back(5);
+            }
+            0xe3 => {
+                for &b in b"COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.\0" {
+                    self.out.push_back(b);
+                }
+            }
+            0xe4 => self.mixer[0xff] = a[1],
+            0xe8 => self.out.push_back(self.mixer[0xff]),
+            0xf2 => self.irq_status |= 1,
+            0xf3 => self.irq_status |= 2,
+            _ => todo_once(format!("SB DSP command {c:02x}h")),
+        }
+    }
+
+    fn start(&mut self, fmt: Format, block_len: u32, auto: bool) {
+        log::info!(
+            "sb: play {fmt:?} at {} Hz, blocks of {block_len}, auto-init {auto}",
+            self.rate
+        );
+        self.transfer = Some((fmt, block_len, auto));
+        self.block_pos = 0;
+        self.paused = false;
+    }
+
+    /// Feed the host stream from the DMA buffer: whole DSP blocks while the host has less than
+    /// LEAD_MS queued and no block's interrupt is waiting to be acknowledged.
+    pub fn pump(&mut self, memory: &Memory) {
+        let Some((fmt, block_len, auto)) = self.transfer else {
+            return;
+        };
+        if self.paused || self.irq_pending() {
+            return;
+        }
+        let c = if fmt.bits16 { 5 } else { 1 };
+        if self.dma.ch[c].masked {
+            return;
+        }
+        let rate = self.rate.clamp(4000, 48000);
+        if self.stream.as_ref().is_none_or(|(_, r)| *r != rate) {
+            let s = host::host().create_audio_stream(host::AudioSpec {
+                sample_rate: rate,
+                channels: 2,
+            });
+            s.resume();
+            self.stream = Some((s, rate));
+        }
+        let lead = rate * 4 * LEAD_MS / 1000;
+        if self.stream.as_ref().unwrap().0.queued_bytes() >= lead {
+            return;
+        }
+        // One block: from the DMA channel's position, wrapping at its end.
+        let (addr, len) = self.dma.buffer(c);
+        let unit = if c >= 4 { 2 } else { 1 };
+        let bytes = block_len * unit;
+        self.scratch.clear();
+        let frame = (if fmt.bits16 { 2 } else { 1 }) * (if fmt.stereo { 2 } else { 1 });
+        let mut raw = Vec::with_capacity(bytes as usize);
+        let ch = &mut self.dma.ch[c];
+        let mut pos = ch.pos * unit;
+        for _ in 0..bytes {
+            raw.push(memory.bytes[(addr + pos % len.max(1)) as usize]);
+            pos += 1;
+        }
+        let end = pos >= len;
+        ch.pos = (pos % len.max(1)) / unit;
+        for f in raw.chunks_exact(frame) {
+            let sample = |i: usize| -> i16 {
+                if fmt.bits16 {
+                    let v = i16::from_le_bytes([f[i * 2], f[i * 2 + 1]]);
+                    if fmt.signed {
+                        v
+                    } else {
+                        (v as u16 ^ 0x8000) as i16
+                    }
+                } else {
+                    let v = f[i];
+                    let v = if fmt.signed {
+                        v as i8 as i16
+                    } else {
+                        v as i16 - 128
+                    };
+                    v << 8
+                }
+            };
+            let (l, r) = if fmt.stereo {
+                (sample(0), sample(1))
+            } else {
+                (sample(0), sample(0))
+            };
+            self.scratch.extend_from_slice(&l.to_le_bytes());
+            self.scratch.extend_from_slice(&r.to_le_bytes());
+        }
+        self.stream.as_ref().unwrap().0.put_data(&self.scratch);
+        self.irq_status |= if fmt.bits16 { 2 } else { 1 };
+        if !auto {
+            self.transfer = None;
+        }
+        if end && !self.dma.ch[c].auto_init {
+            self.dma.ch[c].masked = true;
+        }
+    }
+}

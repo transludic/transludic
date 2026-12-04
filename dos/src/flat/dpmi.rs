@@ -1,0 +1,537 @@
+//! DPMI (int 31h), as DOS/4GW provides it: memory blocks, conventional memory, descriptors,
+//! interrupt vectors and real-mode interrupt simulation.
+
+use runtime::Context;
+
+use super::{SEL_CODE, SEL_DATA, bios, int21, set_cf, state, todo_once};
+
+/// A first-fit allocator over an address range, in units of `align` bytes.
+pub struct Arena {
+    start: u32,
+    end: u32,
+    align: u32,
+    /// Allocated blocks (address, size), sorted by address.
+    used: Vec<(u32, u32)>,
+}
+
+impl Arena {
+    pub fn new(start: u32, end: u32, align: u32) -> Self {
+        Arena {
+            start,
+            end,
+            align,
+            used: Vec::new(),
+        }
+    }
+
+    fn round(&self, size: u32) -> u32 {
+        size.max(1).div_ceil(self.align) * self.align
+    }
+
+    /// The gaps between blocks: (address, size).
+    fn gaps(&self) -> Vec<(u32, u32)> {
+        let mut gaps = Vec::new();
+        let mut at = self.start;
+        for &(a, s) in &self.used {
+            if a > at {
+                gaps.push((at, a - at));
+            }
+            at = a + s;
+        }
+        if self.end > at {
+            gaps.push((at, self.end - at));
+        }
+        gaps
+    }
+
+    pub fn alloc(&mut self, size: u32) -> Option<u32> {
+        let size = self.round(size);
+        let (addr, _) = self.gaps().into_iter().find(|&(_, s)| s >= size)?;
+        let i = self.used.partition_point(|&(a, _)| a < addr);
+        self.used.insert(i, (addr, size));
+        Some(addr)
+    }
+
+    pub fn free(&mut self, addr: u32) -> bool {
+        match self.used.iter().position(|&(a, _)| a == addr) {
+            Some(i) => {
+                self.used.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn size_of(&self, addr: u32) -> Option<u32> {
+        self.used.iter().find(|&&(a, _)| a == addr).map(|&(_, s)| s)
+    }
+
+    /// Resize in place if the space after the block allows, else move it: the new address.
+    pub fn resize(&mut self, addr: u32, size: u32) -> Option<u32> {
+        let size = self.round(size);
+        let i = self.used.iter().position(|&(a, _)| a == addr)?;
+        let limit = self.used.get(i + 1).map_or(self.end, |&(a, _)| a);
+        if addr + size <= limit {
+            self.used[i].1 = size;
+            return Some(addr);
+        }
+        let old = self.used.remove(i);
+        match self.alloc(size) {
+            Some(a) => Some(a),
+            None => {
+                self.used.insert(i, old);
+                None
+            }
+        }
+    }
+
+    pub fn largest_free(&self) -> u32 {
+        self.gaps().iter().map(|&(_, s)| s).max().unwrap_or(0)
+    }
+
+    pub fn total_free(&self) -> u32 {
+        self.gaps().iter().map(|&(_, s)| s).sum()
+    }
+
+    pub fn total(&self) -> u32 {
+        self.end - self.start
+    }
+}
+
+fn bx_cx(ctx: &Context) -> u32 {
+    ((ctx.cpu.regs.get_bx() as u32) << 16) | ctx.cpu.regs.get_cx() as u32
+}
+
+fn set_bx_cx(ctx: &mut Context, v: u32) {
+    ctx.cpu.regs.set_bx((v >> 16) as u16);
+    ctx.cpu.regs.set_cx(v as u16);
+}
+
+fn set_si_di(ctx: &mut Context, v: u32) {
+    ctx.cpu.regs.set_si((v >> 16) as u16);
+    ctx.cpu.regs.set_di(v as u16);
+}
+
+fn si_di(ctx: &Context) -> u32 {
+    ((ctx.cpu.regs.get_si() as u32) << 16) | ctx.cpu.regs.get_di() as u32
+}
+
+/// DPMI error: CF set, the error code in ax.
+fn fail(ctx: &mut Context, code: u16) {
+    ctx.cpu.regs.set_ax(code);
+    set_cf(ctx, true);
+}
+
+/// The 50-byte real-mode call structure (DPMI 0300h-0302h).
+pub struct RmRegs {
+    pub edi: u32,
+    pub esi: u32,
+    pub ebp: u32,
+    pub ebx: u32,
+    pub edx: u32,
+    pub ecx: u32,
+    pub eax: u32,
+    pub flags: u16,
+    pub es: u16,
+    pub ds: u16,
+    pub fs: u16,
+    pub gs: u16,
+    pub ip: u16,
+    pub cs: u16,
+    pub sp: u16,
+    pub ss: u16,
+}
+
+impl RmRegs {
+    fn read(ctx: &Context, at: u32) -> Self {
+        let m = &ctx.memory;
+        RmRegs {
+            edi: m.read(at),
+            esi: m.read(at + 4),
+            ebp: m.read(at + 8),
+            ebx: m.read(at + 16),
+            edx: m.read(at + 20),
+            ecx: m.read(at + 24),
+            eax: m.read(at + 28),
+            flags: m.read(at + 32),
+            es: m.read(at + 34),
+            ds: m.read(at + 36),
+            fs: m.read(at + 38),
+            gs: m.read(at + 40),
+            ip: m.read(at + 42),
+            cs: m.read(at + 44),
+            sp: m.read(at + 46),
+            ss: m.read(at + 48),
+        }
+    }
+
+    fn write(&self, ctx: &mut Context, at: u32) {
+        let m = &mut ctx.memory;
+        m.write(at, self.edi);
+        m.write(at + 4, self.esi);
+        m.write(at + 8, self.ebp);
+        m.write(at + 16, self.ebx);
+        m.write(at + 20, self.edx);
+        m.write(at + 24, self.ecx);
+        m.write(at + 28, self.eax);
+        m.write(at + 32, self.flags);
+        m.write(at + 34, self.es);
+        m.write(at + 36, self.ds);
+    }
+}
+
+/// Simulate a real-mode interrupt (0300h): run the same services the protected-mode
+/// interrupt runs, with the structure's registers. Real-mode pointers (seg:ofs) become linear
+/// addresses through the segment registers, which the services read as `real` addresses.
+fn simulate_rm_int(ctx: &mut Context, n: u8, at: u32) {
+    let rm = RmRegs::read(ctx, at);
+    let saved = (ctx.cpu.regs, ctx.cpu.flags);
+    let r = &mut ctx.cpu.regs;
+    r.eax = rm.eax;
+    r.ebx = rm.ebx;
+    r.ecx = rm.ecx;
+    r.edx = rm.edx;
+    r.esi = rm.esi;
+    r.edi = rm.edi;
+    r.ebp = rm.ebp;
+    ctx.cpu.flags = runtime::Flags::from_bits_retain(rm.flags as u32);
+    let real = bios::Real {
+        es: rm.es as u32 * 16,
+        ds: rm.ds as u32 * 16,
+    };
+    match n {
+        0x10 => bios::int10_real(ctx, Some(&real)),
+        0x33 => bios::int33(ctx),
+        0x21 => int21::int21_real(ctx, &real),
+        0x16 => bios::int16(ctx),
+        0x1a => bios::int1a(ctx),
+        _ => {
+            todo_once(format!(
+                "DPMI 0300h: real-mode int {n:02x}h ax={:04x}",
+                rm.eax as u16
+            ));
+            ctx.cpu.flags.insert(runtime::Flags::CF);
+        }
+    }
+    let out = RmRegs {
+        eax: ctx.cpu.regs.eax,
+        ebx: ctx.cpu.regs.ebx,
+        ecx: ctx.cpu.regs.ecx,
+        edx: ctx.cpu.regs.edx,
+        esi: ctx.cpu.regs.esi,
+        edi: ctx.cpu.regs.edi,
+        ebp: ctx.cpu.regs.ebp,
+        flags: ctx.cpu.flags.bits() as u16,
+        ..rm
+    };
+    (ctx.cpu.regs, ctx.cpu.flags) = saved;
+    out.write(ctx, at);
+}
+
+pub fn int31(ctx: &mut Context) {
+    let ax = ctx.cpu.regs.get_ax();
+    set_cf(ctx, false);
+    match ax {
+        // Allocate LDT descriptors: cx of them, consecutive.
+        0x0000 => {
+            let n = ctx.cpu.regs.get_cx().max(1);
+            let mut st = state();
+            let sel = st.next_selector | 7; // LDT, ring 3
+            st.next_selector += 8 * n;
+            for i in 0..n {
+                runtime::dos::set_seg_base(sel + i * 8, 0);
+            }
+            ctx.cpu.regs.set_ax(sel);
+        }
+        // Free a descriptor.
+        0x0001 => {}
+        // Segment to descriptor: a selector for real-mode segment bx.
+        0x0002 => {
+            let seg = ctx.cpu.regs.get_bx();
+            let mut st = state();
+            let sel = st.next_selector | 7;
+            st.next_selector += 8;
+            runtime::dos::set_seg_base(sel, seg as u32 * 16);
+            ctx.cpu.regs.set_ax(sel);
+        }
+        // Selector increment.
+        0x0003 => ctx.cpu.regs.set_ax(8),
+        // Get segment base.
+        0x0006 => {
+            let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_bx());
+            ctx.cpu.regs.set_cx((base >> 16) as u16);
+            ctx.cpu.regs.set_dx(base as u16);
+        }
+        // Set segment base.
+        0x0007 => {
+            let base = ((ctx.cpu.regs.get_cx() as u32) << 16) | ctx.cpu.regs.get_dx() as u32;
+            runtime::dos::set_seg_base(ctx.cpu.regs.get_bx(), base);
+        }
+        // Set limit, access rights: nothing checks them.
+        0x0008 | 0x0009 => {}
+        // Create an alias descriptor (same base).
+        0x000a => {
+            let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_bx());
+            let mut st = state();
+            let sel = st.next_selector | 7;
+            st.next_selector += 8;
+            runtime::dos::set_seg_base(sel, base);
+            ctx.cpu.regs.set_ax(sel);
+        }
+        // Get descriptor: an 8-byte descriptor at es:edi.
+        0x000b => {
+            let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_bx());
+            let at = ctx.cpu.regs.edi;
+            let m = &mut ctx.memory;
+            m.write::<u16>(at, 0xffff);
+            m.write::<u16>(at + 2, base as u16);
+            m.write::<u8>(at + 4, (base >> 16) as u8);
+            m.write::<u8>(at + 5, 0xf2);
+            m.write::<u8>(at + 6, 0xcf);
+            m.write::<u8>(at + 7, (base >> 24) as u8);
+        }
+        // Set descriptor from es:edi.
+        0x000c => {
+            let at = ctx.cpu.regs.edi;
+            let m = &ctx.memory;
+            let base = m.read::<u16>(at + 2) as u32
+                | (m.read::<u8>(at + 4) as u32) << 16
+                | (m.read::<u8>(at + 7) as u32) << 24;
+            runtime::dos::set_seg_base(ctx.cpu.regs.get_bx(), base);
+        }
+        // Allocate conventional memory: bx paragraphs -> ax segment, dx selector.
+        0x0100 => {
+            let paras = ctx.cpu.regs.get_bx() as u32;
+            let mut st = state();
+            match st.dos_mem.alloc(paras * 16) {
+                Some(addr) => {
+                    let sel = st.next_selector | 7;
+                    st.next_selector += 8;
+                    runtime::dos::set_seg_base(sel, addr);
+                    ctx.cpu.regs.set_ax((addr >> 4) as u16);
+                    ctx.cpu.regs.set_dx(sel);
+                    log::info!("dpmi: dos memory {paras:#x} paragraphs at {addr:#x}");
+                }
+                None => {
+                    let largest = st.dos_mem.largest_free() / 16;
+                    ctx.cpu.regs.set_bx(largest.min(0xffff) as u16);
+                    drop(st);
+                    fail(ctx, 8);
+                }
+            }
+        }
+        // Free conventional memory (selector dx).
+        0x0101 => {
+            let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_dx());
+            if !state().dos_mem.free(base) {
+                fail(ctx, 9);
+            }
+        }
+        // Resize conventional memory (selector dx to bx paragraphs).
+        0x0102 => {
+            let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_dx());
+            let size = ctx.cpu.regs.get_bx() as u32 * 16;
+            let mut st = state();
+            let ok = st.dos_mem.size_of(base).is_some_and(|s| s >= size)
+                || st.dos_mem.resize(base, size) == Some(base);
+            if !ok {
+                drop(st);
+                fail(ctx, 8);
+            }
+        }
+        // Get real-mode interrupt vector bl -> cx:dx.
+        0x0200 => {
+            let n = ctx.cpu.regs.get_bl() as u32;
+            let ofs = ctx.memory.read::<u16>(n * 4);
+            let seg = ctx.memory.read::<u16>(n * 4 + 2);
+            ctx.cpu.regs.set_cx(seg);
+            ctx.cpu.regs.set_dx(ofs);
+        }
+        // Set real-mode interrupt vector bl to cx:dx (recorded; real-mode code never runs).
+        0x0201 => {
+            let n = ctx.cpu.regs.get_bl() as u32;
+            let (seg, ofs) = (ctx.cpu.regs.get_cx(), ctx.cpu.regs.get_dx());
+            ctx.memory.write::<u16>(n * 4, ofs);
+            ctx.memory.write::<u16>(n * 4 + 2, seg);
+        }
+        // Get processor exception handler: a default one.
+        0x0202 => {
+            ctx.cpu.regs.set_cx(SEL_CODE);
+            ctx.cpu.regs.edx = super::DEFAULT_HANDLER;
+        }
+        0x0203 => {}
+        // Get protected-mode interrupt vector bl -> cx:edx.
+        0x0204 => {
+            let n = ctx.cpu.regs.get_bl() as usize;
+            let (sel, ofs) = state().pm_vectors[n];
+            ctx.cpu.regs.set_cx(sel);
+            ctx.cpu.regs.edx = ofs;
+        }
+        // Set protected-mode interrupt vector bl to cx:edx.
+        0x0205 => {
+            let n = ctx.cpu.regs.get_bl() as usize;
+            let (sel, ofs) = (ctx.cpu.regs.get_cx(), ctx.cpu.regs.edx);
+            log::info!("dpmi: vector {n:02x}h -> {sel:04x}:{ofs:08x}");
+            state().pm_vectors[n] = (sel, ofs);
+        }
+        // Simulate real-mode interrupt bl, registers at es:edi.
+        0x0300 => {
+            let n = ctx.cpu.regs.get_bl();
+            let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
+            simulate_rm_int(ctx, n, at);
+        }
+        // Call real-mode procedures: none exist to call.
+        0x0301 | 0x0302 => {
+            todo_once(format!("DPMI {ax:04x}h (call real-mode procedure)"));
+            fail(ctx, 0x8001);
+        }
+        // Allocate a real-mode callback: none can be called, but hand out an address.
+        0x0303 => {
+            todo_once("DPMI 0303h (real-mode callback)".into());
+            ctx.cpu.regs.set_cx(0xf000);
+            ctx.cpu.regs.set_dx(0xff53);
+        }
+        0x0304 => {}
+        // Version 0.9, 32-bit, processor 486, PIC bases 08h and 70h.
+        0x0400 => {
+            ctx.cpu.regs.set_ax(0x005a);
+            ctx.cpu.regs.set_bx(0x0003);
+            ctx.cpu.regs.set_cl(4);
+            ctx.cpu.regs.set_dx(0x0870);
+        }
+        // Free memory information: 48 bytes at es:edi.
+        0x0500 => {
+            let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
+            let st = state();
+            let largest = st.heap.largest_free();
+            let free_pages = st.heap.total_free() / 4096;
+            let total_pages = st.heap.total() / 4096;
+            drop(st);
+            let m = &mut ctx.memory;
+            for i in 0..12 {
+                m.write::<u32>(at + i * 4, 0xffff_ffff);
+            }
+            m.write::<u32>(at, largest);
+            m.write::<u32>(at + 4, largest / 4096);
+            m.write::<u32>(at + 8, largest / 4096);
+            m.write::<u32>(at + 0xc, total_pages);
+            m.write::<u32>(at + 0x10, free_pages);
+            m.write::<u32>(at + 0x14, free_pages);
+            m.write::<u32>(at + 0x18, total_pages);
+            m.write::<u32>(at + 0x1c, free_pages);
+            m.write::<u32>(at + 0x20, 0);
+        }
+        // Allocate a memory block: bx:cx bytes -> bx:cx address, si:di handle.
+        0x0501 => {
+            let size = bx_cx(ctx);
+            let addr = state().heap.alloc(size);
+            match addr {
+                Some(addr) => {
+                    log::info!("dpmi: alloc {size:#x} at {addr:#x}");
+                    clear(ctx, addr, size);
+                    runtime::note_guest_top(addr + size);
+                    set_bx_cx(ctx, addr);
+                    set_si_di(ctx, addr);
+                }
+                None => {
+                    log::warn!("dpmi: alloc {size:#x} failed");
+                    fail(ctx, 0x8013)
+                }
+            }
+        }
+        // Free a memory block (handle si:di).
+        0x0502 => {
+            let handle = si_di(ctx);
+            if !state().heap.free(handle) {
+                fail(ctx, 0x8023);
+            }
+        }
+        // Resize a memory block (handle si:di) to bx:cx bytes.
+        0x0503 => {
+            let (handle, size) = (si_di(ctx), bx_cx(ctx));
+            let old = state().heap.size_of(handle);
+            let new = state().heap.resize(handle, size);
+            match (old, new) {
+                (Some(old), Some(addr)) => {
+                    if addr != handle {
+                        ctx.memory.bytes.copy_within(
+                            handle as usize..(handle + old.min(size)) as usize,
+                            addr as usize,
+                        );
+                    }
+                    if size > old {
+                        clear(ctx, addr + old, size - old);
+                    }
+                    runtime::note_guest_top(addr + size);
+                    set_bx_cx(ctx, addr);
+                    set_si_di(ctx, addr);
+                }
+                _ => fail(ctx, 0x8013),
+            }
+        }
+        // Lock/unlock memory: nothing pages.
+        0x0600 | 0x0601 | 0x0602 | 0x0603 => {}
+        // Page size.
+        0x0604 => {
+            ctx.cpu.regs.set_bx(0);
+            ctx.cpu.regs.set_cx(4096);
+        }
+        // Map a physical address (bx:cx, size si:di): the VGA and BIOS areas are themselves.
+        0x0800 => {
+            let phys = bx_cx(ctx);
+            if phys < 0x10_0000 {
+                set_bx_cx(ctx, phys);
+            } else {
+                todo_once(format!("DPMI 0800h: map physical {phys:#x}"));
+                fail(ctx, 0x8021);
+            }
+        }
+        0x0801 => {}
+        // Virtual interrupt state: disable, enable, get (al = the old/current state).
+        0x0900 | 0x0901 | 0x0902 => {
+            let was = runtime::dos::interrupts_enabled();
+            match ax {
+                0x0900 => runtime::dos::set_if(false),
+                0x0901 => runtime::dos::set_if(true),
+                _ => {}
+            }
+            ctx.cpu.regs.set_al(was as u8);
+        }
+        // Vendor API ("RATIONAL DOS/4G"): none.
+        0x0a00 => fail(ctx, 0x8001),
+        // Coprocessor status: a 387 is present and enabled.
+        0x0e00 => ctx.cpu.regs.set_ax(0x0045),
+        0x0e01 => {}
+        _ => {
+            todo_once(format!("DPMI {ax:04x}h"));
+            fail(ctx, 0x8001);
+        }
+    }
+}
+
+fn clear(ctx: &mut Context, addr: u32, size: u32) {
+    ctx.memory.bytes[addr as usize..(addr + size) as usize].fill(0);
+}
+
+/// int 21h 48h-4Ah under DOS/4GW: allocate memory in paragraphs; the "segment" is a selector
+/// whose base is the block.
+pub fn dos_alloc(ctx: &mut Context, paras: u32) -> Option<u16> {
+    let size = paras * 16;
+    let addr = state().heap.alloc(size)?;
+    clear(ctx, addr, size);
+    runtime::note_guest_top(addr + size);
+    let mut st = state();
+    let sel = st.next_selector | 7;
+    st.next_selector += 8;
+    runtime::dos::set_seg_base(sel, addr);
+    Some(sel)
+}
+
+pub fn dos_free(sel: u16) -> bool {
+    let base = runtime::dos::seg_base_of(sel);
+    state().heap.free(base)
+}
+
+pub fn flat_selectors() -> (u16, u16) {
+    (SEL_CODE, SEL_DATA)
+}

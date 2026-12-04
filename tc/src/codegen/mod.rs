@@ -54,8 +54,41 @@ fn instr_name(instr: &iced_x86::Instruction) -> String {
     format!("{:?}", instr.mnemonic()).to_ascii_lowercase()
 }
 
+/// Translating a flat DOS module (Module::is_flat_dos): segment registers are selectors whose
+/// bases matter (DOS/4GW's PSP and environment selectors), kept only in ctx (never in function
+/// locals), and accessed through Context methods so function mode syncs around them.
+thread_local! {
+    /// The instruction generated last was `mov ss, ...` (flat DOS stack switches).
+    static PREV_MOV_SS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static FLAT_DOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn flat_dos() -> bool {
+    FLAT_DOS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Index of a segment register for Context::get_sreg/set_sreg/seg_base (x86 encoding order).
+fn sreg_index(r: iced_x86::Register) -> Option<u8> {
+    use iced_x86::Register::*;
+    Some(match r {
+        ES => 0,
+        CS => 1,
+        SS => 2,
+        DS => 3,
+        FS => 4,
+        GS => 5,
+        _ => return Option::None,
+    })
+}
+
 pub fn get_reg(r: iced_x86::Register) -> String {
     use iced_x86::Register::*;
+    if flat_dos() {
+        if let Some(n) = sreg_index(r) {
+            return format!("ctx.get_sreg({n})");
+        }
+    }
     match r {
         EAX | ECX | EDX | EBX | ESI | EDI | ESP | EBP => {
             format!("ctx.cpu.regs.{reg}", reg = reg_name(r))
@@ -71,6 +104,11 @@ pub fn get_reg(r: iced_x86::Register) -> String {
 
 pub fn set_reg(r: iced_x86::Register, expr: String) -> String {
     use iced_x86::Register::*;
+    if flat_dos() {
+        if let Some(n) = sreg_index(r) {
+            return format!("{{ let v = {expr}; ctx.set_sreg({n}, v as u16); }}");
+        }
+    }
     match r {
         EAX | ECX | EDX | EBX | ESI | EDI | ESP | EBP => {
             format!("ctx.cpu.regs.{reg} = {expr};", reg = reg_name(r))
@@ -92,6 +130,12 @@ impl<'a> CodeGen<'a> {
         if !self.module.segment_addressed() {
             // 16-bit segments handled in gen_addr(), not here
             match instr.memory_segment() {
+                // A flat DOS program's ds/ss/cs have base 0; es, fs and gs may hold other
+                // selectors.
+                ES | FS | GS if self.module.is_flat_dos() => expr.push(format!(
+                    "ctx.seg_base({})",
+                    sreg_index(instr.memory_segment()).unwrap()
+                )),
                 CS | DS | ES | GS | SS => {}
                 FS => expr.push(format!("ctx.cpu.regs.fs_base")),
                 None => {}
@@ -397,6 +441,10 @@ pub struct CodeGen<'a> {
 
 impl<'a> CodeGen<'a> {
     pub fn new(state: &'a State, trace: bool, functions: bool, abi_trust: bool) -> Self {
+        FLAT_DOS.store(
+            state.module.is_flat_dos(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Self {
             module: &state.module,
             mem: &state.mem,
@@ -498,6 +546,8 @@ impl<'a> CodeGen<'a> {
                 let last = instrs.last().unwrap();
                 if last.iced.flow_control() == iced_x86::FlowControl::Next
                     || (last.iced.mnemonic() == iced_x86::Mnemonic::Call && last.hint.is_some())
+                    || (last.iced.mnemonic() == iced_x86::Mnemonic::Int
+                        && self.module.is_flat_dos())
                 {
                     let cont = self.resolve_cont(last.next_ip().to_addr());
                     self.line(cont);
@@ -520,6 +570,28 @@ impl<'a> CodeGen<'a> {
             && (instr.iced.memory_base().size() == 2 || instr.iced.memory_index().size() == 2)
         {
             anyhow::bail!("16-bit addressing in 32-bit code");
+        }
+        // Flat DOS stack switch (AudioLib's SetStack: `mov ss, dx; mov esp, eax` onto a stack
+        // in conventional memory whose selector has a base): esp becomes linear, the offset
+        // plus the new ss's base, since translated code addresses the stack flat.
+        let x = &instr.iced;
+        let is_reg = |n: u32, r: iced_x86::Register| {
+            x.op_count() == 2 && x.op_kind(n) == iced_x86::OpKind::Register && x.op_register(n) == r
+        };
+        let after_mov_ss = PREV_MOV_SS.with(|p| p.replace(false));
+        if self.module.is_flat_dos() && x.mnemonic() == iced_x86::Mnemonic::Mov {
+            if is_reg(0, iced_x86::Register::SS) {
+                PREV_MOV_SS.with(|p| p.set(true));
+            } else if after_mov_ss
+                && is_reg(0, iced_x86::Register::ESP)
+                && x.op_kind(1) == iced_x86::OpKind::Register
+            {
+                self.line(format!(
+                    "ctx.cpu.regs.esp = {}.wrapping_add(ctx.seg_base(2));",
+                    get_reg(x.op_register(1))
+                ));
+                return Ok(());
+            }
         }
         if self.codegen_control_flow(instr) {
         } else if self.codegen_math(&instr.iced) {
@@ -576,6 +648,13 @@ out.copy_from_slice(bytes);",
         }
 
         match self.module {
+            Module::Windows(module) if module.flat_dos => {
+                // DOS/4GW's flat selectors (runtime::dos): code 0x170, data 0x178.
+                self.line(format!(
+                    "regs.esp = {:#x}; regs.cs = 0x170; regs.ds = 0x178; regs.es = 0x178; regs.ss = 0x178;",
+                    module.initial_esp
+                ));
+            }
             Module::Windows(module) => {
                 if !module.vtables.is_empty() {
                     self.line("unsafe {");
@@ -697,6 +776,9 @@ regs.esp = {stack_pointer:#x};
             part.emitted_blocks
         );
         let ret_depths = func::ret_depths(&part, blocks);
+        if self.module.is_flat_dos() {
+            func::find_flag_readers(&part, blocks);
+        }
         // Register masks (regmask.rs); TC_REGMASK=0 for full spills. Not combined with frame
         // lifting or --abi-trust, which have their own spill rules.
         if self.lift == frame::Lift::Off
@@ -981,7 +1063,7 @@ use runtime::Context;",
 
     pub fn gen_file(&mut self, outdir: &str) -> Result<()> {
         self.line(HEADER);
-        if self.module.is_windows() {
+        if self.module.is_windows() && !self.module.is_flat_dos() {
             if self.layout.is_none() {
                 self.line("use winapi::*;");
             }

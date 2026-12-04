@@ -49,6 +49,12 @@ pub struct WindowsModule {
     /// Writable sections: code found there may be patched at run time (see codegen's
     /// self-modifying-code handling).
     pub writable: Vec<std::ops::Range<u32>>,
+    /// A 32-bit DOS program (an LE image run under an emulated DOS extender, DOS/4GW): `int`,
+    /// `in`, `out`, `iretd` and segment registers go to the runtime's DOS hooks (see
+    /// runtime::dos).
+    pub flat_dos: bool,
+    /// flat_dos: the initial stack pointer.
+    pub initial_esp: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +90,10 @@ impl Module {
     }
     fn is_windows(&self) -> bool {
         matches!(self, Module::Windows(_))
+    }
+    /// A flat 32-bit DOS program (WindowsModule::flat_dos).
+    pub fn is_flat_dos(&self) -> bool {
+        matches!(self, Module::Windows(m) if m.flat_dos)
     }
     pub fn segment_addressed(&self) -> bool {
         self.is_dos()
@@ -441,6 +451,72 @@ impl State {
         let _ = std::fs::write(path, out);
     }
 
+    /// Self-modifying code in a flat DOS program: instructions that store to a fixed address
+    /// inside code (Build's A.ASM writes shift counts and table addresses into the operands of
+    /// its inner loops) patch the instruction there. Those patched instructions become the
+    /// module's `writable` ranges, whose displacements and immediates codegen reads from memory
+    /// at run time.
+    fn detect_smc(&mut self) {
+        let Module::Windows(m) = &mut self.module else {
+            return;
+        };
+        if !m.flat_dos {
+            return;
+        }
+        let code = m.code_memory.clone();
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        let mut targets = Vec::new();
+        let mut instrs: Vec<(u32, u32)> = Vec::new();
+        for b in self.blocks.values() {
+            let BlockType::Instrs(is) = &b.ty else {
+                continue;
+            };
+            for i in is {
+                let x = &i.iced;
+                instrs.push((x.ip32(), x.next_ip32()));
+                if x.memory_base() != iced_x86::Register::None
+                    || x.memory_index() != iced_x86::Register::None
+                {
+                    continue;
+                }
+                for mem in info.info(x).used_memory() {
+                    let writes = matches!(
+                        mem.access(),
+                        iced_x86::OpAccess::Write
+                            | iced_x86::OpAccess::ReadWrite
+                            | iced_x86::OpAccess::CondWrite
+                            | iced_x86::OpAccess::ReadCondWrite
+                    );
+                    let at = mem.displacement() as u32;
+                    if writes && code.contains(&at) {
+                        targets.push((at, mem.memory_size().size() as u32, x.ip32()));
+                    }
+                }
+            }
+        }
+        instrs.sort();
+        instrs.dedup();
+        let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
+        for (at, size, from) in targets {
+            // Every instruction the store overlaps.
+            let first = instrs.partition_point(|&(_, end)| end <= at);
+            let hit: Vec<_> = instrs[first..]
+                .iter()
+                .take_while(|&&(start, _)| start < at + size)
+                .collect();
+            if hit.is_empty() {
+                log::warn!("smc: store at {from:x} to {at:x}, which holds no translated code");
+            }
+            for &&(start, end) in &hit {
+                ranges.push(start..end);
+            }
+        }
+        ranges.sort_by_key(|r| r.start);
+        ranges.dedup();
+        log::info!("smc: {} patched instructions", ranges.len());
+        m.writable = ranges;
+    }
+
     pub fn generate(
         mut self,
         trace: bool,
@@ -449,6 +525,7 @@ impl State {
         out_dir: &str,
     ) -> anyhow::Result<()> {
         self.dump_blocks();
+        self.detect_smc();
         let mut codegen = codegen::CodeGen::new(&mut self, trace, functions, abi_trust);
         codegen.gen_file(out_dir)?;
 
