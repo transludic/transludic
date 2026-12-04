@@ -13,3 +13,6 @@ web/public/ra-index.json
 out/ut99/
 web/public/ut99
 web/public/ut99-index.json
+
+# Out-of-tree builtin modules: this checkout's setting (doc/extern-builtins.md), never commit
+/win32/winapi/extern_builtins.local

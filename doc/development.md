@@ -20,6 +20,11 @@ The two halves of Theseus are:
 2. Building an exe relies on `runtime` for support for x86 operations and
    `win32` for Windows API or `dos` for DOS support.
 
+## Out-of-tree builtin modules
+
+DLLs implemented in Rust outside this repository, compiled into winapi when a checkout is
+configured to: see extern-builtins.md.
+
 ## Profiling
 
 ```

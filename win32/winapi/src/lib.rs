@@ -83,6 +83,24 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("ddraw", ddraw::IDirectDrawSurface7::EXPORTS),
 ];
 
+// Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
+// the glue build.rs generates for this checkout's setting (empty without one).
+include!(concat!(env!("OUT_DIR"), "/extern_builtins.rs"));
+
+/// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may
+/// repeat names of DYNAMIC_EXPORTS: an extern module standing in for a winapi DLL).
+pub fn dynamic_exports() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    DYNAMIC_EXPORTS.iter().chain(EXTERN_EXPORTS).copied()
+}
+
+/// Whether an extern module provides `dll`'s `func`; then it is the builtin, ahead of winapi's
+/// own (`winapi::ext::<dll>::<func>`).
+pub fn is_extern_export(dll: &str, func: &str) -> bool {
+    EXTERN_EXPORTS
+        .iter()
+        .any(|(d, funcs)| *d == dll && funcs.contains(&func))
+}
+
 pub use data_imports::{DATA_EXPORTS, is_data_export};
 #[cfg(feature = "x64")]
 pub use dllexport::win64_home;

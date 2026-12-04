@@ -210,12 +210,24 @@ impl Layout {
                 }
             }
         }
-        for (dll, funcs) in winapi::DYNAMIC_EXPORTS {
+        // Extern modules' dynamic exports too (winapi::dynamic_exports): none unless configured.
+        for (dll, funcs) in winapi::dynamic_exports() {
             if names.iter().any(|(d, _)| d == dll) || dynamic.iter().any(|d| d == dll) {
                 for f in funcs.iter() {
                     names.insert((dll.to_string(), f.to_string()));
                 }
             }
+        }
+        for d in &dynamic {
+            if !winapi::dynamic_exports().any(|(dll, _)| dll == d) {
+                log::warn!(
+                    "{path}: dynamic {d}: winapi has no dynamic exports for it (an extern module \
+                     not configured when tc was built? doc/extern-builtins.md)"
+                );
+            }
+        }
+        for (dll, dir) in winapi::EXTERN_DIRS {
+            log::info!("extern builtins: {dll} ({dir})");
         }
         layout.builtins = names
             .into_iter()
@@ -261,12 +273,18 @@ impl Layout {
         let mut missing = 0;
         for ((dll, func), addr) in &v {
             let key = format!("{dll}::{func}");
-            if available.contains(&key) {
-                let suffix = if self.bits == 64 {
-                    "_win64"
-                } else {
-                    "_stdcall"
-                };
+            let suffix = if self.bits == 64 {
+                "_win64"
+            } else {
+                "_stdcall"
+            };
+            // An extern module's function comes first, then winapi's own, then a stub
+            // (doc/extern-builtins.md).
+            if winapi::is_extern_export(dll, func) {
+                table.push_str(&format!(
+                    "({addr:#x}, winapi::ext::{dll}::{func}{suffix} as ContFn),\n"
+                ));
+            } else if available.contains(&key) {
                 table.push_str(&format!(
                     "({addr:#x}, winapi::{dll}::{func}{suffix} as ContFn),\n"
                 ));
@@ -286,6 +304,22 @@ impl Layout {
         for (dll, funcs) in winapi::DYNAMIC_EXPORTS {
             for f in funcs.iter() {
                 if let Some(addr) = self.builtins.get(&(dll.to_string(), f.to_string())) {
+                    register.push_str(&format!(
+                        "winapi::kernel32::register_export({dll:?}, {f:?}, {addr:#x});\n"
+                    ));
+                }
+            }
+        }
+        // Then the extern modules', except names DYNAMIC_EXPORTS registered already (same
+        // address: one builtin per name).
+        for (dll, funcs) in winapi::EXTERN_EXPORTS {
+            for f in funcs.iter() {
+                let registered = winapi::DYNAMIC_EXPORTS
+                    .iter()
+                    .any(|(d, fs)| d == dll && fs.contains(f));
+                if let Some(addr) = self.builtins.get(&(dll.to_string(), f.to_string()))
+                    && !registered
+                {
                     register.push_str(&format!(
                         "winapi::kernel32::register_export({dll:?}, {f:?}, {addr:#x});\n"
                     ));

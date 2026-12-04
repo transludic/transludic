@@ -21,6 +21,9 @@ for arg in target-feature=+atomics,+simd128 llvm-args=-enable-dfa-jump-thread $l
 done
 
 export RUSTFLAGS
+
+# Out-of-tree builtin modules (doc/extern-builtins.md): warn if any show up in tracked files.
+bash win32/winapi/extern-check.sh || true
 # Binaryen's wasm-opt (WASM_OPT=<path> if it isn't on PATH): -Oz is as fast as -O3 on Deus Ex (3-4% fewer
 # cycles per frame than none) and 13% smaller. -g keeps the function names, for profiles and stacks.
 wasm_opt=${WASM_OPT:-wasm-opt}
@@ -52,7 +55,13 @@ target_dir=${CARGO_TARGET_DIR:-target}
 # WASM_OUT=<dir>: where the page's modules go (default web/exe, which the dev server serves), e.g.
 # to stage a build while pages still run the one there.
 out_dir=${WASM_OUT:-web/exe}
-for package in winapi-exe mine basicdd bench benchfn benchfnt pathsf threadsf dxp_prog rap_prog utp_prog oa_prog gl4_prog; do
+packages="winapi-exe mine basicdd bench benchfn benchfnt pathsf threadsf dxp_prog rap_prog utp_prog oa_prog gl4_prog"
+# A package named that isn't in the list (a local program crate, e.g. win32/tests/exthello's, which
+# needs an extern builtin module configured) is built alone.
+if [[ "$desired" != "" && " $(sed -e 's/-exe//g' -e 's/-/_/g' <<< "$packages") " != *" $desired "* ]]; then
+    packages=$desired
+fi
+for package in $packages; do
     file=$(sed -e 's/-exe//' -e 's/-/_/' <<< "$package")
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
         continue
