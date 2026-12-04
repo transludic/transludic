@@ -486,16 +486,19 @@ pub fn poll_host(ctx: &mut Context) {
     let st = &mut *st;
     st.vga.present(&ctx.memory, now, false);
     #[cfg(not(target_family = "wasm"))]
-    trace_mem(&ctx.memory, st.vga.frames);
+    if let Some(first) = trace_mem(&ctx.memory, st.vga.frames) {
+        trace_shot(&st.vga, &ctx.memory, first, st.vga.frames);
+    }
     let ticks = st.hw.pit.delivered;
     st.sb.pump(&ctx.memory, ticks);
 }
 
 /// THESEUS_TRACE_MEM=<file>:<hex addr>,... (native runs, debugging): after each frame presented,
 /// a line with the frame number and the u32s at those addresses, when they changed: e.g. a
-/// demo's remaining input count and the player's position, to compare runs.
+/// demo's remaining input count and the player's position, to compare runs. Returns the first
+/// value when the line is written.
 #[cfg(not(target_family = "wasm"))]
-fn trace_mem(memory: &Memory, frame: u64) {
+fn trace_mem(memory: &Memory, frame: u64) -> Option<u32> {
     use std::io::Write;
     struct Trace {
         file: std::fs::File,
@@ -517,13 +520,32 @@ fn trace_mem(memory: &Memory, frame: u64) {
             last: Vec::new(),
         })
     });
-    let Some(t) = t else {
+    let t = t.as_mut()?;
+    let vals: Vec<u32> = t.addrs.iter().map(|&a| memory.read::<u32>(a)).collect();
+    if vals == t.last {
+        return None;
+    }
+    let line: Vec<String> = vals.iter().map(|v| (*v as i32).to_string()).collect();
+    let _ = writeln!(t.file, "{frame} {}", line.join(" "));
+    t.last = vals;
+    t.last.first().copied()
+}
+
+/// THESEUS_TRACE_SHOT=<n>:<dir> (with THESEUS_TRACE_MEM): the frame, as
+/// <dir>/f<frame>-v<value>.ppm,
+/// whenever the first traced value changes to one in 1..=n (e.g. a demo's last inputs).
+#[cfg(not(target_family = "wasm"))]
+fn trace_shot(vga: &super::vga::Vga, memory: &Memory, first: u32, frame: u64) {
+    let Some(spec) = host::env_var("THESEUS_TRACE_SHOT") else {
         return;
     };
-    let vals: Vec<u32> = t.addrs.iter().map(|&a| memory.read::<u32>(a)).collect();
-    if vals != t.last {
-        let line: Vec<String> = vals.iter().map(|v| (*v as i32).to_string()).collect();
-        let _ = writeln!(t.file, "{frame} {}", line.join(" "));
-        t.last = vals;
+    let Some((n, dir)) = spec.split_once(':') else {
+        return;
+    };
+    if (1..=n.parse::<u32>().unwrap_or(0)).contains(&first) {
+        let _ = std::fs::write(
+            format!("{dir}/f{frame:06}-v{first:05}.ppm"),
+            vga.ppm(memory),
+        );
     }
 }
