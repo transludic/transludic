@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use runtime::{Context, Memory};
 
+use super::stats::{self, Stat};
 use super::{bios, sb, script, state, todo_once};
 
 const PIT_HZ: u64 = 1_193_182;
@@ -146,6 +147,11 @@ impl Pit {
     fn next_due_ms(&self) -> u32 {
         ((self.last + self.divisor as u64) * 1000 / PIT_HZ) as u32
     }
+
+    /// When the next tick is due, in host nanoseconds.
+    fn next_due_ns(&self) -> u64 {
+        ((self.last + self.divisor as u64) as u128 * 1_000_000_000 / PIT_HZ as u128) as u64
+    }
 }
 
 #[derive(Default)]
@@ -176,6 +182,11 @@ impl Hardware {
             self.pit.divisor,
             self.kbd_queue.len()
         )
+    }
+
+    /// When the timer's next interrupt is due (host ns), if the program takes it.
+    pub fn next_tick_ns(&self) -> Option<u64> {
+        (!self.pic.masked(0)).then(|| self.pit.next_due_ns())
     }
 
     /// The next hardware interrupt to deliver, if any: marks it in service.
@@ -323,6 +334,15 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
         let lo = port_in(ctx, port, 8);
         let hi = port_in(ctx, port + 1, 8);
         return lo | hi << 8;
+    }
+    if stats::on() {
+        match port {
+            0x3da | 0x3ba => stats::count(Stat::Retrace),
+            0x40..=0x42 => stats::count(Stat::Pit),
+            0x60 | 0x64 => stats::count(Stat::Kbd),
+            0x61 => stats::count(Stat::Port61),
+            _ => {}
+        }
     }
     let mut st = state();
     let v: u8 = match port {
@@ -560,6 +580,18 @@ pub fn poll_host(ctx: &mut Context) {
     }
     let ticks = st.hw.pit.delivered;
     st.sb.pump(&ctx.memory, ticks);
+    stats::log(now);
+}
+
+/// The program finished a frame (pace.rs): present it now (and trace it).
+pub fn present_frame(ctx: &mut Context, now: u32) {
+    let mut st = state();
+    let st = &mut *st;
+    st.vga.frame_done(&ctx.memory, now);
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(first) = trace_mem(&ctx.memory, st.vga.frames) {
+        trace_shot(&st.vga, &ctx.memory, first, st.vga.frames);
+    }
 }
 
 /// THESEUS_TRACE_MEM=<file>:<hex addr>,... (native runs, debugging): after each frame presented,

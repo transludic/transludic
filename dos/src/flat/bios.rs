@@ -245,6 +245,8 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
                     } else {
                         let (x, y) = (ctx.cpu.regs.get_cx() as u32, ctx.cpu.regs.get_dx() as u32);
                         v.start = (y * v.width + x).min(VRAM - v.width * v.height);
+                        // A page flip: the program finished a frame.
+                        runtime::dos::note_frame();
                     }
                     true
                 }

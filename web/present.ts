@@ -38,8 +38,8 @@ void main() {
   gl_Position = vec4(p, 0.0, 1.0);
 }`;
 
-/** Keep a copy of a surface's last pixels (and palette), to upload again after a lost context
- * (the program's buffer may be reused by then). Into the same arrays each frame. */
+/** Keep a copy of a surface's last pixels (and palette): uploaded at the next draw, and again after
+ * a lost context (the program's buffer may be reused by then). Into the same arrays each frame. */
 function keep(s: Surface, pixels: Uint8Array, palette?: Uint8Array) {
   const last = s.last?.pixels.length === pixels.length && !!s.last.palette === !!palette ? s.last : (s.last = { pixels: new Uint8Array(pixels.length), ...(palette ? { palette: new Uint8Array(palette.length) } : {}) });
   last.pixels.set(pixels);
@@ -62,8 +62,11 @@ export class Presenter {
   private linear!: WebGLSampler;
   /** Whether float textures can be drawn into (ScaleFX keeps distances in its first passes). */
   private floatTargets: boolean;
-  /** Whether WebGL rejected a view of shared memory (then uploads go through a copy). */
-  private copyShared = false;
+  /** Surfaces whose last pixels (kept) aren't uploaded yet, and whether a draw is queued: frames
+   * are uploaded and drawn at the display's next refresh, once, however many came meanwhile (a
+   * program presenting faster than the display, or a phone in Low Power Mode at 30 Hz). */
+  private stale = new Set<Surface>();
+  private queued = false;
 
   /** A presenter on `canvas`, or undefined without WebGL2. */
   static create(canvas: HTMLCanvasElement, log: (text: string) => void): Presenter | undefined {
@@ -121,8 +124,7 @@ export class Presenter {
       s.rgba = this.target(`surface${id}`, s.w, s.h);
       delete s.index;
       delete s.palette;
-      if (s.last?.palette) this.setIndexed(id, s.last.pixels, s.last.palette);
-      else if (s.last) this.setRgba(id, s.last.pixels);
+      if (s.last) this.stale.add(s);
     }
     this.redraw();
   }
@@ -133,38 +135,64 @@ export class Presenter {
     return id;
   }
 
-  /** RGBA pixels (a view of wasm memory, read now). */
+  /** RGBA pixels (a view of wasm memory, read now; uploaded at the next draw). */
   setRgba(id: number, pixels: Uint8Array) {
-    const gl = this.gl, s = this.surfaces.get(id)!;
+    const s = this.surfaces.get(id)!;
     keep(s, pixels);
-    gl.bindTexture(gl.TEXTURE_2D, s.rgba.tex);
-    this.upload(pixels, (data) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, s.w, s.h, gl.RGBA, gl.UNSIGNED_BYTE, data));
+    this.stale.add(s);
   }
 
   /** 8-bit pixels and their palette (256 entries of R, G, B and a flags byte; views of wasm
-   * memory, read now): the colors are looked up here, into the surface's RGBA texture. */
+   * memory, read now): the colors are looked up at the next draw, into the surface's RGBA
+   * texture. */
   setIndexed(id: number, pixels: Uint8Array, palette: Uint8Array) {
-    const gl = this.gl, s = this.surfaces.get(id)!;
+    const s = this.surfaces.get(id)!;
     keep(s, pixels, palette);
-    s.index ??= this.texture(s.w, s.h, gl.R8UI);
-    s.palette ??= this.texture(256, 1, gl.RGBA8);
-    gl.bindTexture(gl.TEXTURE_2D, s.index.tex);
-    this.upload(pixels, (data) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, s.w, s.h, gl.RED_INTEGER, gl.UNSIGNED_BYTE, data));
-    gl.bindTexture(gl.TEXTURE_2D, s.palette.tex);
-    this.upload(palette, (data) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, data));
-    this.pass(shaders.RESOLVE, [[s.palette, this.nearest], [s.index, this.nearest, "Index"]], s.rgba);
+    this.stale.add(s);
   }
 
-  /** Show surface `id` (and keep showing it when the canvas changes size, see redraw). */
+  /** Upload the surfaces' kept pixels that changed since their last upload. */
+  private flush() {
+    const gl = this.gl;
+    for (const s of this.stale) {
+      const last = s.last!;
+      if (last.palette) {
+        s.index ??= this.texture(s.w, s.h, gl.R8UI);
+        s.palette ??= this.texture(256, 1, gl.RGBA8);
+        gl.bindTexture(gl.TEXTURE_2D, s.index.tex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, s.w, s.h, gl.RED_INTEGER, gl.UNSIGNED_BYTE, last.pixels);
+        gl.bindTexture(gl.TEXTURE_2D, s.palette.tex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, last.palette);
+        this.pass(shaders.RESOLVE, [[s.palette, this.nearest], [s.index, this.nearest, "Index"]], s.rgba);
+      } else {
+        gl.bindTexture(gl.TEXTURE_2D, s.rgba.tex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, s.w, s.h, gl.RGBA, gl.UNSIGNED_BYTE, last.pixels);
+      }
+    }
+    this.stale.clear();
+  }
+
+  /** Draws (frames shown on the canvas), for test harnesses. */
+  draws = 0;
+
+  /** Show surface `id` (and keep showing it when the canvas changes size, see redraw), at the
+   * display's next refresh. */
   show(id: number) {
     this.shown = this.surfaces.get(id);
-    this.redraw();
+    if (this.queued) return;
+    this.queued = true;
+    requestAnimationFrame(() => {
+      this.queued = false;
+      this.redraw();
+    });
   }
 
   /** Draw the shown surface to the canvas again, through the scaler. */
   redraw() {
+    this.flush();
     const s = this.shown;
     if (!s) return;
+    this.draws++;
     const { gl, canvas } = this;
     // Input maps to this frame's pixels (a DirectDraw display mode may differ from the window).
     setGameSize(canvas, s.w, s.h);
@@ -221,26 +249,13 @@ export class Presenter {
 
   /** The shown surface's RGBA pixels, top row first (for comparing scalers). */
   readShown(): { w: number; h: number; rgba: Uint8Array } | undefined {
+    this.flush();
     const s = this.shown;
     if (!s) return undefined;
     const gl = this.gl, rgba = new Uint8Array(s.w * s.h * 4);
     gl.bindFramebuffer(gl.FRAMEBUFFER, s.rgba.fb);
     gl.readPixels(0, 0, s.w, s.h, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
     return { w: s.w, h: s.h, rgba };
-  }
-
-  /** Upload from a view of (shared) wasm memory, or from a copy where WebGL won't take one. */
-  private upload(view: Uint8Array, put: (data: Uint8Array) => void) {
-    if (!this.copyShared) {
-      try {
-        return put(view);
-      } catch (e) {
-        if (!(e instanceof TypeError)) throw e;
-        this.copyShared = true;
-        this.log(`WebGL: no uploads from shared memory (${e.message}): copying`);
-      }
-    }
-    put(view.slice());
   }
 
   private texture(w: number, h: number, format: number): Image {

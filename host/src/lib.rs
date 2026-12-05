@@ -53,6 +53,39 @@ pub fn sleep_or_input(duration: std::time::Duration) {
     std::thread::sleep(duration);
 }
 
+/// The display's refreshes so far, where the host can count them (on the web, the page's
+/// animation frames, at most about 90 a second: at 120 Hz every other one), else None (natively,
+/// or before the page has started counting). For a program that shows frames as fast as it can
+/// draw them, waiting for the next one (wait_refresh) shows each frame once.
+pub fn refresh_count() -> Option<u32> {
+    if vclock::on() {
+        return None;
+    }
+    #[cfg(target_family = "wasm")]
+    return wasm::refresh_count();
+    #[cfg(not(target_family = "wasm"))]
+    None
+}
+
+/// Wait until the refresh count (refresh_count) is past `seen`, or for `max`, whichever comes
+/// first; without a count, for `max`. Counted as waiting, as `sleep` is.
+pub fn wait_refresh(seen: u32, max: std::time::Duration) {
+    if vclock::on() {
+        return vclock::advance(max);
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let start = wasm::now_ms();
+        wasm::wait_refresh(seen, max.as_secs_f64() * 1e3);
+        wasm::note_wait(wasm::now_ms() - start);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let _ = seen;
+        std::thread::sleep(max);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct AudioSpec {
     pub sample_rate: u32,

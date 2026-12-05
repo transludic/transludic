@@ -27,8 +27,10 @@ mod fm;
 mod hw;
 mod int21;
 mod opl3;
+mod pace;
 mod sb;
 mod script;
+mod stats;
 mod vga;
 
 use std::cell::{RefCell, RefMut};
@@ -380,6 +382,15 @@ pub fn exit(code: u8) -> ! {
 
 /// `int n` from translated code.
 fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
+    if stats::on() {
+        match n {
+            0x1a => stats::count(stats::Stat::Int1a),
+            0x16 => stats::count(stats::Stat::Int16),
+            0x33 => stats::count(stats::Stat::Int33),
+            0x10 => stats::count(stats::Stat::Int10),
+            _ => {}
+        }
+    }
     match n {
         0x21 => int21::int21(ctx),
         0x31 => dpmi::int31(ctx),
@@ -460,7 +471,11 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool) {
 
 /// Runtime interrupts (runtime::interrupt): the ticker found the next timer tick due.
 fn serve_interrupts(ctx: &mut Context) {
+    let frames = runtime::dos::take_frames();
     deliver_pending(ctx);
+    if frames > 0 {
+        pace::frames_done(ctx, frames);
+    }
 }
 
 /// THESEUS_DOS_STATUS=1: every 2 s, a line on the interrupt state (finding hangs).
@@ -538,6 +553,11 @@ pub fn deliver_pending(ctx: &mut Context) {
         };
         state().in_irq = true;
         IRQS.fetch_add(1, Ordering::Relaxed);
+        stats::count(match irq {
+            0 => stats::Stat::Irq0,
+            1 => stats::Stat::Irq1,
+            _ => stats::Stat::IrqSb,
+        });
         if irq == 1 {
             log::debug!(
                 "dos: irq 1, scancode {:02x}, handler {handler:x}",

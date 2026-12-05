@@ -59,6 +59,12 @@ pub struct Vga {
     /// Host time (ms) of the last frame presented, and how many have been.
     last_present: u32,
     pub frames: u64,
+    /// Host time (ms) of the last frame the program finished (pace.rs), if it was presented then:
+    /// while they come, the periodic present only shows palette changes between them.
+    frame_done_at: Option<u32>,
+    /// The last frame presented (pixels and palette), to skip presenting it again unchanged.
+    shown: Vec<u8>,
+    shown_palette: Vec<u8>,
     palette_dirty: bool,
     warned_unchained: bool,
 }
@@ -88,6 +94,9 @@ impl Vga {
             attr_index: 0,
             last_present: 0,
             frames: 0,
+            frame_done_at: None,
+            shown: Vec::new(),
+            shown_palette: Vec::new(),
             palette_dirty: true,
             warned_unchained: false,
         }
@@ -123,8 +132,11 @@ impl Vga {
                     memory.bytes[0xa0000..0xb0000].fill(0);
                 }
                 self.ensure_window(320, 200, 2);
+                // A frame drawn elsewhere and copied in whole (a quarter of the page at least:
+                // a copy in pieces counts once, at its start).
+                runtime::dos::watch_frame_copies(0xa0000, 16000);
             }
-            0x03 => {}
+            0x03 => runtime::dos::watch_frame_copies(0, u32::MAX),
             m => super::todo_once(format!("video mode {m:02x}h")),
         }
         self.palette_dirty = true;
@@ -146,6 +158,7 @@ impl Vga {
         runtime::note_guest_top(LFB_BASE + VRAM);
         self.ensure_window(vesa.width, vesa.height, 1);
         self.palette_dirty = true;
+        runtime::dos::watch_frame_copies(LFB_BASE, vesa.width * vesa.height / 4);
     }
 
     pub fn set_dac(&mut self, index: u8, rgb: [u8; 3]) {
@@ -226,46 +239,73 @@ impl Vga {
         )
     }
 
-    /// Show the frame in the VGA window, at most `fps` times a second (`force`: now).
+    /// Show the frame in the VGA window, at most 70 times a second (`force`: now). Periodic
+    /// (poll_host) unless `force`; see frame_done.
     pub fn present(&mut self, memory: &Memory, now: u32, force: bool) {
         if self.mode != 0x13 && self.vesa.is_none() {
             return;
         }
-        if !force && now.wrapping_sub(self.last_present) < 1000 / 70 {
-            return;
-        }
-        if let Some(v) = self.vesa {
-            self.last_present = now;
-            let size = v.width * v.height;
-            let start = v.start.min(VRAM - size);
-            let pixels = &memory.bytes[(LFB_BASE + start) as usize..][..size as usize];
-            let palette = self.palette();
-            self.palette_dirty = false;
-            if let Some((window, surface, _)) = &mut self.window {
-                surface.set_indexed(pixels, v.width, &palette);
-                window.render(surface);
+        if !force {
+            if now.wrapping_sub(self.last_present) < 1000 / 70 {
+                return;
             }
-            self.frames += 1;
-            dump_frame(self.frames, v.width, v.height, pixels, &palette);
-            return;
+            // Frames come as the program finishes them (frame_done): in between, only a palette
+            // change (a fade) is shown, at most every 25 ms.
+            if self
+                .frame_done_at
+                .is_some_and(|t| now.wrapping_sub(t) < 250)
+                && (!self.palette_dirty || now.wrapping_sub(self.last_present) < 25)
+            {
+                return;
+            }
         }
-        if self.seq[4] & 8 == 0 && !self.warned_unchained {
-            self.warned_unchained = true;
-            log::warn!("vga: unchained (mode X) memory is not emulated; frames show chained");
-        }
+        let (width, height, base) = match self.vesa {
+            Some(v) => {
+                let size = v.width * v.height;
+                let start = v.start.min(VRAM - size);
+                (v.width, v.height, (LFB_BASE + start) as usize)
+            }
+            None => {
+                if self.seq[4] & 8 == 0 && !self.warned_unchained {
+                    self.warned_unchained = true;
+                    log::warn!(
+                        "vga: unchained (mode X) memory is not emulated; frames show chained"
+                    );
+                }
+                // The CRTC start address (pages in chained mode are 4-byte units).
+                let start =
+                    (((self.crtc[0x0c] as u32) << 8) | self.crtc[0x0d] as u32) * 4 % 0x10000;
+                (320, 200, 0xa0000 + start as usize)
+            }
+        };
         self.last_present = now;
-        // The CRTC start address (pages in chained mode are 4-byte units).
-        let start = (((self.crtc[0x0c] as u32) << 8) | self.crtc[0x0d] as u32) * 4 % 0x10000;
-        let base = 0xa0000 + start as usize;
-        let pixels = &memory.bytes[base..base + 64000];
+        let pixels = &memory.bytes[base..][..(width * height) as usize];
         let palette = self.palette();
         self.palette_dirty = false;
+        if super::pace::on() {
+            // The same frame again (a still screen the program keeps drawing): nothing to show.
+            if self.shown == pixels && self.shown_palette == palette {
+                super::stats::count(super::stats::Stat::Unchanged);
+                return;
+            }
+            self.shown.clear();
+            self.shown.extend_from_slice(pixels);
+            self.shown_palette.clear();
+            self.shown_palette.extend_from_slice(&palette);
+        }
         if let Some((window, surface, _)) = &mut self.window {
-            surface.set_indexed(pixels, 320, &palette);
+            surface.set_indexed(pixels, width, &palette);
             window.render(surface);
         }
         self.frames += 1;
-        dump_frame(self.frames, 320, 200, pixels, &palette);
+        super::stats::count(super::stats::Stat::Presented);
+        dump_frame(self.frames, width, height, pixels, &palette);
+    }
+
+    /// The program finished a frame (pace.rs): show it now.
+    pub fn frame_done(&mut self, memory: &Memory, now: u32) {
+        self.frame_done_at = Some(now);
+        self.present(memory, now, true);
     }
 }
 
