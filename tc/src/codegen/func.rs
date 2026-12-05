@@ -136,10 +136,11 @@ pub(super) fn edges(
     (succ, calls)
 }
 
-/// Addresses from --entry-points-file: function entries even when a block falls or jumps into
-/// them, so an indirect jump the translator didn't resolve can still reach them at run time
-/// (a jump-table target inside a function, e.g. msvcr71's memcpy indexing its tail table with a
-/// negative count).
+/// Addresses from --entry-points-file, with --force-entries: function entries even when a block
+/// falls or jumps into them, so an indirect jump the translator didn't resolve can still reach
+/// them at run time (a jump-table target inside a function, e.g. msvcr71's memcpy indexing its
+/// tail table with a negative count). Opt-in: other programs' entries files (Duke Nukem 3D's)
+/// list addresses discovery missed, which needn't become separate functions.
 pub static FORCED_ENTRIES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 
 pub fn partition(

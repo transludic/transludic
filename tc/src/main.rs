@@ -56,6 +56,11 @@ struct Args {
     #[argh(option)]
     entry_points_file: Option<String>,
 
+    /// make the --entry-points-file addresses function entries even where a block falls or
+    /// jumps into them (targets of jump tables the translator doesn't resolve)
+    #[argh(switch)]
+    force_entries: bool,
+
     /// additional addresses containing pointers to code
     #[argh(option, from_str_fn(parse_ip_range))]
     jump_table: Vec<std::ops::Range<IP>>,
@@ -225,7 +230,9 @@ fn run() -> anyhow::Result<()> {
             entry_points.push(tc::EntryPoint::Single(ip));
             forced.push(ip.to_addr());
         }
-        tc::set_forced_entries(forced);
+        if args.force_entries {
+            tc::set_forced_entries(forced);
+        }
     }
     for range in args.jump_table {
         let mut src = range.start; // TODO
