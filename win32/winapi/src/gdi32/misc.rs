@@ -101,3 +101,10 @@ pub fn GetPixel(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32) -> u32 {
 pub fn SetStretchBltMode(_ctx: &mut Context, _hdc: HDC, _mode: i32) -> i32 {
     1
 }
+
+/// SYSPAL_STATIC: the system palette keeps its 20 static colors (Smacker asks before it sets
+/// a palette).
+#[win32_derive::dllexport]
+pub fn GetSystemPaletteUse(_ctx: &mut Context, _hdc: HDC) -> u32 {
+    1
+}
