@@ -1410,10 +1410,19 @@ impl<'a> CodeGen<'a> {
                         .into_iter()
                         .map(|t| format!("{t:#x} => {{ {} }}\n", self.goto(f, part, mode, t)))
                         .collect();
-                    let other = if mode.structured {
-                        structure::dispatch()
-                    } else {
-                        String::new()
+                    // A target outside the table with values on the x87 stack: FpuDepth only
+                    // allows them at a jump with a table, so this is a target gather didn't
+                    // see. It leaves the function with the values and the last compare
+                    // result in ctx, where the target's prologue (this function's too, for one
+                    // of its own blocks) takes them from.
+                    let other = match self.fpu_depth.get().filter(|&d| d > 0) {
+                        Some(d) => format!(
+                            "{} ctx.cpu.fpu.cc = fcc; {} return ctx.dispatch(target);",
+                            Self::fpu_to_ctx(d),
+                            self.spill_full(mode)
+                        ),
+                        None if mode.structured => structure::dispatch(),
+                        None => String::new(),
                     };
                     self.line(format!(
                         "let target = {t}; ctx.cpu.flags = flags.to_flags(); match target {{\n{arms}_ => {{ pc = target; {other} }} }}"
