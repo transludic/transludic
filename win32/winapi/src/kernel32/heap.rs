@@ -17,16 +17,52 @@ win32flags! {
     }
 }
 
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+
+/// An allocation from `heap` failed (it is full and the guest memory has no room for another
+/// segment): HeapAlloc/HeapReAlloc return NULL, as on Windows, and the program may cope. Before
+/// they did, the heap panicked, which the tours count as a failure; so that a NULL doesn't hide
+/// one, each is logged and the first is reported as a failure of kind "oom" (THESEUS_FAIL, see
+/// crash.rs). HEAP_GENERATE_EXCEPTIONS would raise STATUS_NO_MEMORY instead, but raising from
+/// here isn't supported (kernel32::seh raises only from raw builtins), so it returns NULL too.
+fn alloc_failed(api: &str, heap: &Heap, flags: HEAP_FLAGS, bytes: u32) {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let msg = format!(
+        "{api}({bytes:#x}): heap {:#x} ({}) out of memory, returning NULL{}",
+        heap.addr,
+        heap.desc(),
+        if flags.contains(HEAP_FLAGS::GENERATE_EXCEPTIONS) {
+            " (HEAP_GENERATE_EXCEPTIONS: no exception raised)"
+        } else {
+            ""
+        }
+    );
+    log::error!("{msg}");
+    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::crash::report_failure(
+            "oom",
+            &format!(",\"msg\":{}", crate::crash::json_str(&msg, 300)),
+        );
+    }
+    kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+}
+
+/// HeapAlloc on `heap`: the block, or 0 (NULL) when the heap is full.
+fn heap_alloc(heap: &Heap, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: u32) -> u32 {
+    let Some(addr) = heap.try_alloc(mem, bytes) else {
+        alloc_failed("HeapAlloc", heap, flags, bytes);
+        return 0;
+    };
+    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) {
+        mem[addr..][..bytes as usize].fill(0);
+    }
+    addr
+}
+
 #[win32_derive::dllexport]
 pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
     let state = kernel32::lock();
-    let heap = state.heap(hHeap);
-    let addr = heap.alloc(&mut ctx.memory, dwBytes);
-    drop(state);
-    if addr != 0 && dwFlags.contains(HEAP_FLAGS::ZERO_MEMORY) {
-        ctx.memory[addr..][..dwBytes as usize].fill(0);
-    }
-    addr
+    heap_alloc(state.heap(hHeap), &mut ctx.memory, dwFlags, dwBytes)
 }
 
 #[win32_derive::dllexport]
@@ -82,6 +118,39 @@ pub fn HeapFree(
     true
 }
 
+/// HeapReAlloc on `heap`: the (maybe moved) block, or 0 (NULL) with the block left as it was.
+fn heap_realloc(
+    heap: &Heap,
+    mem: &mut runtime::Memory,
+    flags: HEAP_FLAGS,
+    addr: u32,
+    bytes: u32,
+) -> u32 {
+    let old_size = heap.size(mem, addr);
+    if flags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY) {
+        // The block must not move (msvcrt's _expand): a shrink keeps it where it is, with its
+        // new size (HeapSize, _msize); a growth fails.
+        if bytes > old_size {
+            kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        heap.shrink(mem, addr, bytes);
+        return addr;
+    }
+    let Some(new_addr) = heap.try_alloc(mem, bytes) else {
+        alloc_failed("HeapReAlloc", heap, flags, bytes);
+        return 0;
+    };
+    let n = old_size.min(bytes) as usize;
+    mem.bytes
+        .copy_within(addr as usize..addr as usize + n, new_addr as usize);
+    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) && bytes > old_size {
+        mem[new_addr + old_size..][..(bytes - old_size) as usize].fill(0);
+    }
+    heap.free(mem, addr);
+    new_addr
+}
+
 #[win32_derive::dllexport]
 pub fn HeapReAlloc(
     ctx: &mut Context,
@@ -91,26 +160,13 @@ pub fn HeapReAlloc(
     dwBytes: u32,
 ) -> u32 {
     let state = kernel32::lock();
-    let heap = state.heap(hHeap);
-    let old_size = heap.size(&mut ctx.memory, lpMem.addr);
-    if dwFlags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY) {
-        // The block must not move (msvcrt's _expand): a shrink keeps it as it is, a growth fails.
-        return if dwBytes <= old_size { lpMem.addr } else { 0 };
-    }
-    let new_addr = heap.alloc(&mut ctx.memory, dwBytes);
-    if new_addr == 0 {
-        return 0;
-    }
-    let n = old_size.min(dwBytes) as usize;
-    ctx.memory.bytes.copy_within(
-        lpMem.addr as usize..lpMem.addr as usize + n,
-        new_addr as usize,
-    );
-    if dwFlags.contains(HEAP_FLAGS::ZERO_MEMORY) && dwBytes > old_size {
-        ctx.memory[new_addr + old_size..][..(dwBytes - old_size) as usize].fill(0);
-    }
-    heap.free(&mut ctx.memory, lpMem.addr);
-    new_addr
+    heap_realloc(
+        state.heap(hHeap),
+        &mut ctx.memory,
+        dwFlags,
+        lpMem.addr,
+        dwBytes,
+    )
 }
 
 impl kernel32::State {
@@ -174,4 +230,65 @@ pub fn GlobalUnlock(_ctx: &mut Context, _hMem: u32) -> bool {
 #[win32_derive::dllexport]
 pub fn GlobalHandle(_ctx: &mut Context, pMem: u32) -> u32 {
     pMem
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory() -> runtime::Memory<'static> {
+        let mut m = runtime::Memory::leak_new(0x2000);
+        m.null_page = false;
+        m
+    }
+
+    /// A full heap (one that can't grow) makes HeapAlloc and HeapReAlloc return NULL with
+    /// ERROR_NOT_ENOUGH_MEMORY instead of panicking; HeapReAlloc leaves the block as it was.
+    #[test]
+    fn full_heap_returns_null() {
+        let mut mem = memory();
+        let heap = Heap::new(0x1000, 0x100);
+        let flags = HEAP_FLAGS::empty();
+        let a = heap_alloc(&heap, &mut mem, flags, 0x40);
+        assert_ne!(a, 0);
+        mem[a..][..0x40].fill(0x5a);
+        kernel32::set_last_error(0);
+        assert_eq!(heap_alloc(&heap, &mut mem, flags, 0x200), 0);
+        assert_eq!(kernel32::last_error(), ERROR_NOT_ENOUGH_MEMORY);
+        kernel32::set_last_error(0);
+        assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 0x200), 0);
+        assert_eq!(kernel32::last_error(), ERROR_NOT_ENOUGH_MEMORY);
+        assert_eq!(heap.size(&mut mem, a), 0x40);
+        assert!(mem[a..][..0x40].iter().all(|&b| b == 0x5a));
+    }
+
+    /// HEAP_REALLOC_IN_PLACE_ONLY (_expand): a shrink keeps the block and HeapSize reports the
+    /// new size, whether it stays within the block's 8-byte units or frees some of them; a
+    /// growth fails. The freed tail is usable again.
+    #[test]
+    fn realloc_in_place_shrink_updates_size() {
+        let mut mem = memory();
+        let heap = Heap::new(0x1000, 0x400);
+        let flags = HEAP_FLAGS::REALLOC_IN_PLACE_ONLY;
+        let a = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 100);
+        let fence = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 8);
+        mem[a..][..100].fill(0x11);
+
+        assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 98), a);
+        assert_eq!(heap.size(&mut mem, a), 98);
+        assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 10), a);
+        assert_eq!(heap.size(&mut mem, a), 10);
+        assert!(mem[a..][..10].iter().all(|&b| b == 0x11));
+        assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 11), 0);
+        assert_eq!(heap.size(&mut mem, a), 10);
+
+        // The 104 - 16 = 88 bytes freed between `a` and `fence` hold an 84-byte block.
+        let b = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 84);
+        assert_eq!(b, a + 16);
+        assert!(b + 84 <= fence);
+        assert_eq!(heap.size(&mut mem, fence), 8);
+        heap.free(&mut mem, a);
+        heap.free(&mut mem, b);
+        heap.free(&mut mem, fence);
+    }
 }
