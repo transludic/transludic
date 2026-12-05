@@ -725,3 +725,9 @@ mod tests {
         assert!(!mapped(&ms, 0xffff_f000, 0x2000)); // past 4 GB
     }
 }
+
+/// There is no win.ini: every value is the default (Smacker reads its settings with this).
+#[win32_derive::dllexport]
+pub fn GetProfileIntA(_ctx: &mut Context, _lpAppName: u32, _lpKeyName: u32, nDefault: i32) -> i32 {
+    nDefault
+}
