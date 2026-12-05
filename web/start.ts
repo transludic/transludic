@@ -117,6 +117,7 @@ export class StartScreen {
   }
 
   private show() {
+    if (this.stopped) return;
     const got = this.wasm + this.files;
     const mb = (n: number) => (n / 2 ** 20).toFixed(1);
     if (this.total) {
@@ -136,7 +137,10 @@ export class StartScreen {
   }
 
   /** A failure before the game could start. */
+  private stopped = false;
   failed(text: string) {
+    if (this.stopped || !this.dom.isConnected) return;
+    this.stopped = true;
     this.bar.remove();
     this.text.textContent = text;
     if (!this.text.isConnected) this.dom.appendChild(this.text);

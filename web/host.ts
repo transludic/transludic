@@ -19,6 +19,7 @@ import { registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
 import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_RA, SHIP_UT } from "./config.js";
 import { StartScreen } from "./start.js";
+import { diag, installDiag } from "./diag.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -595,6 +596,8 @@ class Host implements exe.WasmHost {
 
   /** A report from the program or the worker (host's `report`, worker.ts): see testrun.ts. */
   report(kind: string, json: string): void {
+    diag("report", { kind, json: json.slice(0, 4000) });
+    if (kind === "fail") this.onWorkerError?.(json);
     this.testRun?.report(kind, json);
     // The program ended (an exit, or a failure in any of its workers other than its fatal error
     // box): its threads go with it. A thread that stopped holding the turn would leave the
@@ -658,10 +661,14 @@ class Host implements exe.WasmHost {
 
   /** An error in the worker (worker.ts): a panic's message, the trap that ended the program. */
   worker_error(text: string): void {
+    diag("worker error", text.slice(0, 4000));
     // The first few: a program that logs errors in a loop would flood the telemetry.
     if (this.workerErrors++ < 20) this.telemetry?.error(`worker: ${text.slice(0, 4000)}`);
   }
   private workerErrors = 0;
+  /** A hosted build's start screen shows the failure (a THESEUS_FAIL report) of a program that
+   * hasn't drawn its first frame yet. */
+  onWorkerError: ((text: string) => void) | undefined;
 
   /** A start-up milestone, from the page or the worker (worker.ts). */
   mark(name: string, ms?: number): void {
@@ -1181,6 +1188,7 @@ async function startScreen(program: Program): Promise<StartScreen> {
   }
   const mb = total ? `about ${Math.round(total / 2 ** 20)} MB` : "the game's files";
   await screen.tap(`The first start downloads ${mb}; the browser keeps them for the next time.`);
+  diag("tap", { total });
   screen.downloading(total);
   return screen;
 }
@@ -1190,6 +1198,7 @@ async function startScreen(program: Program): Promise<StartScreen> {
 const DEFAULT_MEMORY: [number, number] = [1088, 4096];
 
 async function main() {
+  installDiag("page");
   // Offline play and cross-origin isolation (offline.ts); false: the page reloads to get them.
   if (!(await registerServiceWorker())) return;
   // Full screen from the first tap (fullscreen.ts): set up before anything waits for one.
@@ -1236,6 +1245,7 @@ async function main() {
     // Seen on an iPad with two games open, reloading one: each held over a gigabyte (1 GB of guest
     // memory each until December 2026), and the page being replaced still held its own.
     telemetry?.error(`memory: ${e}`, memorySize);
+    diag("memory failed", { error: String(e), ...memorySize });
     document.body.innerText = `Not enough memory for the game (${e}). Close other tabs running games, then reload.`;
     return;
   }
@@ -1246,7 +1256,11 @@ async function main() {
   const host = new Host(memory);
   if (start) {
     host.onProgress = (bytes) => start.wasmBytes(bytes);
-    host.firstFrame = () => start.frame();
+    host.firstFrame = () => {
+      diag("first frame");
+      start.frame();
+    };
+    host.onWorkerError = (json) => start.failed(`The game stopped: ${json.slice(0, 300)}`);
   }
   host.pause = new Pause((text) => host.console_write(text + "\n"));
   host.pause.onChange = (paused) => host.messageQueue.nudge(paused);
@@ -1255,8 +1269,10 @@ async function main() {
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   worker.onmessage = (e) => host.onMessage(e);
   // The game stopped by an error (a trap, a panic): the worker's own console isn't the page's.
+  diag("memory", { mb: memory.buffer.byteLength >> 20 });
   worker.onerror = (e) => {
     host.endThreads();
+    diag("worker.onerror", { msg: e.message, at: `${e.filename}:${e.lineno}` });
     console.error(`worker: ${e.message}`);
     telemetry?.error(`worker: ${e.message}`, { at: `${e.filename}:${e.lineno}` });
   };
@@ -1363,9 +1379,11 @@ async function main() {
   host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined };
   const park = Number(params.get("parkthreads") ?? 0);
   const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
+  diag("worker start", { files: files?.length });
   worker.postMessage(message, io ? [io] : []);
 }
 main().catch((e) => {
+  diag("main failed", { error: String(e), stack: e?.stack });
   // On an iPad there's no console to read: say so on the page.
   console.error(e);
   document.body.innerText = `Couldn't start: ${e}`;

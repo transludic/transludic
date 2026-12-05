@@ -9,6 +9,8 @@
 // This runs in its own worker (io.ts), which reads the program's files straight into its wasm
 // memory, where host/src/fs.rs caches what it reads in parts: the bytes are held once, there.
 
+import { diag } from "./diag.js";
+
 type Dir = FileSystemDirectoryHandle;
 type SyncHandle = { read(into: Uint8Array, options: { at: number }): number; getSize(): number; close(): void };
 
@@ -340,8 +342,10 @@ export class ProgramFiles {
   /** `len` bytes of a file from the server at `offset`, or all of it. */
   private async download(path: string, entry: { size: number; hash?: string }, offset?: number, len?: number) {
     const range = offset === undefined ? undefined : `bytes=${offset}-${offset + len! - 1}`;
+    if (this.stats.requests === 0) diag("first file fetch", { path, range });
     this.stats.inflight++;
     const response = await fetchRetried(this.url(path, entry), range ? { headers: { Range: range } } : {}).finally(() => this.stats.inflight--);
+    if (this.stats.requests === 0) diag("first file response", { path, status: response.status, bytes: response.data?.byteLength });
     // The program sees a failed read as a missing file: say why here.
     if (!response.data) {
       console.warn(`read ${path}${range ? ` (${range})` : ""}: HTTP ${response.status}`);

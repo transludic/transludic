@@ -14,6 +14,8 @@ export const INDEX_BASE = import.meta.env.VITE_THESEUS_INDEX ?? "/";
 export const EXE_BASE = import.meta.env.VITE_THESEUS_EXE;
 /** Where the programs' wasm modules are: <WASM_BASE><prog>_bg.wasm. Unset: beside the glue. */
 export const WASM_BASE = import.meta.env.VITE_THESEUS_WASM;
+/** A LAN preview build: diagnostics posted to the preview server (diag.ts). */
+export const DIAG = import.meta.env.VITE_THESEUS_DIAG === "1";
 /** The programs a hosted build ships (comma-separated names, e.g. "rap_prog,utp_prog"). */
 export const GAMES = (import.meta.env.VITE_THESEUS_GAMES ?? "").split(",").filter(Boolean);
 /** Whether the build has each game (always, outside a hosted build): constants, so a hosted build
