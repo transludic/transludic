@@ -1984,14 +1984,18 @@ impl<'a> CodeGen<'a> {
         Some(())
     }
 
-    /// TC_HOOK=<hex address>[,...]: benchmark hook (runtime hookbench.rs, native only).
+    /// TC_HOOK=<hex address>[,...]: entry hook (runtime hooks.rs): runs a lifted replacement
+    /// of the function if one is registered, or a benchmark / differential test. ctx holds
+    /// every register here (callers store their dirty ones before a call).
     fn gen_hook(&mut self, f: &Func) {
         if std::env::var("TC_HOOK").is_ok_and(|v| {
             v.split(',')
                 .any(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16) == Ok(f.entry))
         }) {
             let e = f.entry;
-            self.line(format!("if entry == {e:#x} {{ entry_hook(ctx, {e:#x}); }}"));
+            self.line(format!(
+                "if entry == {e:#x} {{ if let Some(r) = entry_hook(ctx, {e:#x}) {{ return r; }} }}"
+            ));
         }
     }
 
