@@ -363,9 +363,15 @@ fn convert(data: Vec<u8>, format: u32, ty: u32, ifmt: u32, n: usize) -> Option<V
     }
     let (ch, size) = src_layout(format, ty)?;
     if ch == 0 {
-        // BGRA with UNSIGNED_INT_8_8_8_8_REV is B,G,R,A bytes: as BGRA bytes.
-        if ty == 0x8367 && is_bgra(format) && es_ty == UNSIGNED_BYTE && es_bpp == 4 {
-            return convert(data, 0x80e1, UNSIGNED_BYTE, ifmt, n);
+        // UNSIGNED_INT_8_8_8_8(_REV) on a four-component format: one byte per component, the
+        // first in the lowest byte of the word with _REV (as UNSIGNED_BYTE data), in the highest
+        // without (each pixel's bytes reversed).
+        if matches!(ty, 0x8035 | 0x8367) && src_layout(format, UNSIGNED_BYTE) == Some((4, 1)) {
+            let mut data = data;
+            if ty == 0x8035 {
+                data.chunks_exact_mut(4).for_each(|px| px.reverse());
+            }
+            return convert(data, format, UNSIGNED_BYTE, ifmt, n);
         }
         return (size == es_bpp).then_some(data);
     }
@@ -1664,5 +1670,33 @@ unsafe fn uniform(gl: &Gl, kind: u32, l: Option<&UniformLocation>, transpose: bo
             13 => gl.uniform_matrix_3_f32_slice(l, transpose, &f),
             _ => gl.uniform_matrix_4_f32_slice(l, transpose, &f),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RGBA: u32 = 0x1908;
+    const BGRA: u32 = 0x80e1;
+    const RGBA8: u32 = 0x8058;
+
+    #[test]
+    fn uint_8_8_8_8_is_byte_reversed() {
+        // 0xRRGGBBAA words, stored little-endian: A, B, G, R.
+        let words: Vec<u8> = [0x11223344u32, 0xaabbccdd]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let rgba = convert(words.clone(), RGBA, 0x8035, RGBA8, 2).unwrap();
+        assert_eq!(rgba, [0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd]);
+        // BGRA: the word is 0xBBGGRRAA.
+        let bgra = convert(words.clone(), BGRA, 0x8035, RGBA8, 2).unwrap();
+        assert_eq!(bgra, [0x33, 0x22, 0x11, 0x44, 0xcc, 0xbb, 0xaa, 0xdd]);
+        // _REV: the first component in the lowest byte, as bytes.
+        let rev = convert(words.clone(), RGBA, 0x8367, RGBA8, 2).unwrap();
+        assert_eq!(rev, words);
+        let rev_bgra = convert(words, BGRA, 0x8367, RGBA8, 2).unwrap();
+        assert_eq!(rev_bgra, [0x22, 0x33, 0x44, 0x11, 0xbb, 0xcc, 0xdd, 0xaa]);
     }
 }
