@@ -6,7 +6,7 @@
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <title>Theseus game demos</title>
-<meta name="description" content="1990s Windows games, statically translated from x86 to WebAssembly by Theseus, running in the browser." />
+<meta name="description" content="1990s PC games, statically translated from x86 to WebAssembly by Theseus, running in the browser." />
 <link rel="icon" href="data:," />
 <style>
   :root {
@@ -60,12 +60,12 @@
   footer { color: var(--muted); font-size: 14px; border-top: 1px solid var(--line); padding-top: 16px; margin-top: 32px; }
 </style>
 <main>
-  <h1>Windows games, translated to WebAssembly</h1>
-  <p class="lede">Games from the 1990s, running in your browser as WebAssembly, translated ahead of time from their original x86 Windows code by <a href="https://github.com/evmar/theseus">Theseus</a>.</p>
+  <h1>PC games, translated to WebAssembly</h1>
+  <p class="lede">Games from the 1990s, running in your browser as WebAssembly, translated ahead of time from their original x86 code by <a href="https://github.com/evmar/theseus">Theseus</a>.</p>
 
   <p class="warn" id="warn"></p>
 
-  <p>Theseus is a compiler. It reads a Windows program's x86 machine code and writes it out as Rust, which is then compiled to WebAssembly. Nothing is emulated or recompiled while the game runs: the game's own code, translated once, runs as wasm. Theseus also implements the parts of Windows the game calls. DirectDraw and OpenGL draw with WebGL2, DirectSound plays through Web Audio, and files are fetched on demand and kept in the browser's storage.</p>
+  <p>Theseus is a compiler. It reads a program's x86 machine code and writes it out as Rust, which is then compiled to WebAssembly. Nothing is emulated or recompiled while the game runs: the game's own code, translated once, runs as wasm. Theseus also implements what the game calls: the parts of Windows a Windows game uses (DirectDraw and OpenGL draw with WebGL2, DirectSound plays through Web Audio), or, for a DOS game, its DOS extender and the PC hardware it programs (VGA, Sound Blaster, timer, keyboard). Files are fetched on demand and kept in the browser's storage.</p>
   <p>These builds come from a development branch of Theseus. Expect rough edges: this is a technology demo, not a remaster.</p>
 
   <div class="games">
@@ -88,12 +88,20 @@
         <a class="play secondary" href="play.html?exe=utp_prog&amp;args=DM-Deck16%5D%5B">Quick match: Deck16</a>
       </div>
     </section>
+    <section class="game" data-prog="duk_prog">
+      <h2>Duke Nukem 3D (shareware)</h2>
+      <div class="meta">3D Realms, 1996 · shareware version 1.3D, episode one · DOS</div>
+      <p>The first-person shooter's free first episode, L.A. Meltdown. The arrow keys move and turn, Ctrl fires, Space opens doors, A jumps, Z crouches, Esc is the menu; the on-screen controls on a touch screen. 320×200, sound effects but no music yet.</p>
+      <div class="size">Uses about 0.1 GB of memory.</div>
+      <div class="size" data-first="duke"></div>
+      <div class="buttons"><a class="play" href="play.html?exe=duk_prog">Play</a></div>
+    </section>
   </div>
 
   <h2>What you need</h2>
   <ul>
     <li>A recent desktop browser (Chrome, Edge, Firefox or Safari), or Safari on an iPad.</li>
-    <li>Memory: about half a gigabyte or more for a game. Run one game at a time.</li>
+    <li>Memory: up to half a gigabyte or more for a game. Run one game at a time.</li>
     <li>On an iPad or iPhone, open a game, then use Share → Add to Home Screen to keep it there, full screen.</li>
     <li>The first start downloads the game's code and the files it needs to start. Later files are fetched as the game opens them. The browser keeps all of them, so a second visit starts quickly.</li>
   </ul>

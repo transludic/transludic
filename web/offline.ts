@@ -8,6 +8,8 @@
 // (precache), in case the service worker didn't see them load (the first visit on a server that
 // isolates the page itself, before the worker took control).
 
+import { EXE_BASE, HOSTED, SHIP_RA, SHIP_UT, WASM_BASE } from "./config.js";
+
 /** The Cache API cache sw.js keeps, shared with precache (keep the name in step). */
 export const CACHE = "theseus-offline-v1";
 
@@ -65,8 +67,10 @@ export async function precache(name: string, index: string | undefined): Promise
     const u = new URL(e.name);
     if (u.origin === location.origin && !isGameFile(e.name) && !u.pathname.startsWith("/__")) urls.add(e.name);
   }
-  // The program's module and wasm, beside the worker on the dev server (worker.ts).
-  for (const file of [`${name}.js`, `${name}_bg.wasm`]) urls.add(new URL(`./exe/${name}/${file}`, document.baseURI).href);
+  // The program's module and wasm: beside the worker on the dev server, where a hosted build's
+  // config says otherwise (worker.ts).
+  urls.add(new URL(EXE_BASE ? `${EXE_BASE}${name}/${name}.js` : `./exe/${name}/${name}.js`, document.baseURI).href);
+  urls.add(new URL(WASM_BASE ? `${WASM_BASE}${name}_bg.wasm` : `./exe/${name}/${name}_bg.wasm`, document.baseURI).href);
   if (index) urls.add(new URL(index, location.href).href);
   for (const link of document.querySelectorAll<HTMLLinkElement>('link[rel="manifest"], link[rel="apple-touch-icon"]')) urls.add(link.href);
   for (const more of offlineUrls) for (const u of more(name)) urls.add(new URL(u, location.href).href);
@@ -88,7 +92,11 @@ export async function precache(name: string, index: string | undefined): Promise
 
 /** Programs with a web app manifest (public/<name>.webmanifest): installed on the home screen,
  * each opens straight into its game. */
-const APPS: Record<string, string> = { dxp_prog: "Deus Ex", rap_prog: "Red Alert", utp_prog: "Unreal Tournament" };
+const APPS: Record<string, string> = {
+  ...(HOSTED ? {} : { dxp_prog: "Deus Ex" }),
+  ...(SHIP_RA ? { rap_prog: "Red Alert" } : {}),
+  ...(SHIP_UT ? { utp_prog: "Unreal Tournament" } : {}),
+};
 
 /** Link the program's manifest and home screen icon (before the user adds the page to the home
  * screen, which reads them). */

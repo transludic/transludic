@@ -46,7 +46,7 @@ async function answer(request) {
   try {
     const response = await fetch(request);
     // Kept: whole, readable answers (same origin, or CORS from the data server), not the dev
-    // server's internals (/__telemetry, /__remote, Vite's websocket client keeps trying).
+    // server's internals (its endpoints under /__, which Vite's websocket client keeps trying).
     const url = new URL(request.url);
     if (response.status === 200 && (response.type === "basic" || response.type === "cors") && !url.pathname.startsWith("/__")) {
       const copy = response.clone();
