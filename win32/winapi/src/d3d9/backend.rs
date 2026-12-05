@@ -268,6 +268,9 @@ pub struct Backend {
     skipped: u64,
     textures: HashMap<u32, Tex>,
     fbos: HashMap<([Option<(u32, u32)>; 4], Option<(u32, u32)>), Framebuffer>,
+    /// WebGL: depth textures standing in for a depth surface larger than the render target it
+    /// draws with, per (depth surface's owner, size) (see framebuffer).
+    depth_fit: HashMap<(u32, u32, u32), Texture>,
     programs: HashMap<(VsHalf, PsHalf), Prog>,
     vao: VertexArray,
     vbufs: Vec<Buffer>,
@@ -384,6 +387,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             skipped: 0,
             textures: HashMap::new(),
             fbos: HashMap::new(),
+            depth_fit: HashMap::new(),
             programs: HashMap::new(),
             vao,
             vbufs,
@@ -534,6 +538,17 @@ pub fn forget(this: u32) {
             b.tex_live.2 -= t.bytes;
         }
         b.trash.push(Trash::Texture(t.tex));
+        let fitted: Vec<_> = b
+            .depth_fit
+            .keys()
+            .filter(|k| k.0 == this)
+            .copied()
+            .collect();
+        for k in fitted {
+            if let Some(t) = b.depth_fit.remove(&k) {
+                b.trash.push(Trash::Texture(t));
+            }
+        }
         let stale: Vec<_> = b
             .fbos
             .keys()
@@ -1167,9 +1182,20 @@ impl Backend {
             } else {
                 DEPTH_ATTACHMENT
             };
-            let tex = t.tex;
+            let (tex, internal) = (t.tex, t.gl.internal);
             key.1 = Some((owner, target << 8 | level));
+            // D3D9 draws into a render target with a larger depth surface's top-left corner (Halo's
+            // smaller render-to-texture passes with the screen's depth buffer); WebGL's framebuffers
+            // need attachments of one size. There the pass gets a depth texture of its own size
+            // (its depth doesn't carry over to the screen's, which such passes clear anyway).
+            // Native GL takes the attachments as they are (drawing where they overlap).
+            let rt = size.unwrap_or((o.width, o.height));
+            if cfg!(target_family = "wasm") && rt != (o.width, o.height) {
+                let tex = self.fitted_depth(owner, internal, rt)?;
+                atts.push((att, TEXTURE_2D, tex, 0));
+            } else {
             atts.push((att, target, tex, level));
+        }
         }
         let size = size?;
         if let Some(&f) = self.fbos.get(&key) {
@@ -1210,6 +1236,24 @@ impl Backend {
         };
         self.fbos.insert(key, f);
         Some((f, size))
+    }
+
+    /// A depth texture of `size` and format `internal` standing in for depth surface `owner`.
+    fn fitted_depth(&mut self, owner: u32, internal: u32, (w, h): (u32, u32)) -> Option<Texture> {
+        if let Some(&t) = self.depth_fit.get(&(owner, w, h)) {
+            return Some(t);
+        }
+        let gl = &self.r.gl;
+        let t = unsafe {
+            let t = gl.create_texture().ok()?;
+            gl.active_texture(TEXTURE0 + UPLOAD_UNIT);
+            gl.bind_texture(TEXTURE_2D, Some(t));
+            gl.tex_storage_2d(TEXTURE_2D, 1, internal, w.max(1) as i32, h.max(1) as i32);
+            t
+        };
+        self.cache.active = Some(UPLOAD_UNIT);
+        self.depth_fit.insert((owner, w, h), t);
+        Some(t)
     }
 
     /// Bind the device's render targets; returns their size.
