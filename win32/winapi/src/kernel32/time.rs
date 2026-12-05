@@ -2,6 +2,9 @@ use runtime::Context;
 
 #[win32_derive::dllexport]
 pub fn GetTickCount(_ctx: &mut Context) -> u32 {
+    if crate::kernel32::sync::LOCK_YIELD.2 {
+        crate::gil::yield_now(); // a thread spinning on the clock should let a waiter run
+    }
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     (crate::idle::clock_ns() / 1_000_000) as u32 // host().time(), unless the program spins on it
 }
@@ -73,6 +76,9 @@ pub fn FileTimeToSystemTime(
 /// Millisecond-resolution performance counter backed by the host clock.
 #[win32_derive::dllexport]
 pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr<u64>) -> bool {
+    if crate::kernel32::sync::LOCK_YIELD.2 {
+        crate::gil::yield_now(); // a thread spinning on the clock should let a waiter run
+    }
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let now = crate::idle::clock_ns() / 1_000_000; // host().time(), unless the program spins on it
     lpPerformanceCount.write(&mut ctx.memory, now).unwrap();

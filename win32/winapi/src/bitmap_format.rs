@@ -157,6 +157,14 @@ impl Bitmap {
                 let (header, rest) = BITMAPINFOHEADER::read_from_prefix(buf).unwrap();
                 Self::parseBMPv3(&header, rest)
             }
+            // BITMAPV4HEADER (108) / BITMAPV5HEADER (124): a BITMAPINFOHEADER followed by
+            // color masks and colorspace/gamma fields. We read the core and skip the extras;
+            // the palette (if any) and pixels follow the full header.
+            108 | 124 => {
+                let (header, _) = BITMAPINFOHEADER::read_from_prefix(buf).unwrap();
+                let rest = &buf[header_size as usize..];
+                Self::parseBMPv3(&header, rest)
+            }
             _ => unimplemented!("unimplemented bitmap header size {}", header_size),
         }
     }

@@ -123,6 +123,54 @@ pub fn Shell_NotifyIconA(_ctx: &mut Context, _dwMessage: u32, _lpData: u32) -> b
     false
 }
 
+/// The user's known folders, as directories of C:\Users\Player (created with KF_FLAG_CREATE).
+/// The path is returned in memory the caller frees with CoTaskMemFree (the process heap here).
+#[win32_derive::dllexport]
+pub fn SHGetKnownFolderPath(
+    ctx: &mut Context,
+    rfid: u32,
+    dwFlags: u32,
+    _hToken: u32,
+    ppszPath: u32,
+) -> u32 /* HRESULT */ {
+    let guid: [u8; 16] = ctx.memory[rfid..][..16].try_into().unwrap();
+    let data1 = u32::from_le_bytes(guid[..4].try_into().unwrap());
+    let dir = match data1 {
+        0x4c5c32ff => "Saved Games",      // FOLDERID_SavedGames
+        0xfdd39ad0 => "Documents",        // FOLDERID_Documents
+        0xf1b32785 => "AppData\\Local",   // FOLDERID_LocalAppData
+        0x3eb685db => "AppData\\Roaming", // FOLDERID_RoamingAppData
+        _ => {
+            log::warn!("SHGetKnownFolderPath({guid:02x?}): unknown folder");
+            ctx.memory.write::<u32>(ppszPath, 0);
+            return 0x80070002; // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+        }
+    };
+    let path = format!("C:\\Users\\Player\\{dir}");
+    if dwFlags & 0x8000 != 0 {
+        // KF_FLAG_CREATE
+        let mut prefix = String::from("C:");
+        for part in path[3..].split('\\') {
+            prefix = format!("{prefix}\\{part}");
+            let host_path = crate::kernel32::resolve_path(&prefix);
+            if !host::fs::exists(&host_path) {
+                if let Err(err) = host::fs::create_dir(&host_path) {
+                    log::warn!("SHGetKnownFolderPath: creating {prefix}: {err}");
+                }
+            }
+        }
+    }
+    let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let buf = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, 2 * units.len() as u32);
+    for (i, u) in units.iter().enumerate() {
+        ctx.memory.write::<u16>(buf + 2 * i as u32, *u);
+    }
+    ctx.memory.write::<u32>(ppszPath, buf);
+    0 // S_OK
+}
+
 // --- unimplemented (generated: Warcraft II Remastered's imports) ---
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
@@ -150,16 +198,4 @@ pub fn ExtractIconExW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4
 #[win32_derive::dllexport]
 pub fn FindExecutableA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("shell32!FindExecutableA", 0x2u32, a0, a1, a2)
-}
-
-#[win32_derive::dllexport]
-pub fn SHGetKnownFolderPath(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!(
-        "shell32!SHGetKnownFolderPath",
-        0x80004005u32,
-        a0,
-        a1,
-        a2,
-        a3
-    )
 }

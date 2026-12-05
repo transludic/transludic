@@ -17,6 +17,8 @@ enum Step {
     Wait(u32),
     Move(u32, u32),
     Click(MouseButton),
+    /// Hold or release a mouse button on its own (so a click can span frames): button, down.
+    MousePress(MouseButton, bool),
     /// vkey, scancode, extended; then whether to press, release, or both.
     Key(u8, u8, bool, Press),
     Look(i32, i32),
@@ -101,6 +103,8 @@ fn parse(spec: &str) -> VecDeque<Step> {
                 .and_then(|(x, y)| Some(Step::Move(x.parse().ok()?, y.parse().ok()?))),
             "click" => Some(Step::Click(MouseButton::Left)),
             "rclick" => Some(Step::Click(MouseButton::Right)),
+            "press" => Some(Step::MousePress(MouseButton::Left, true)),
+            "release" => Some(Step::MousePress(MouseButton::Left, false)),
             "key" | "down" | "up" => {
                 let press = match cmd {
                     "down" => Press::Down,
@@ -178,6 +182,15 @@ pub fn due_events() -> Vec<Message> {
                     MouseButton::empty(),
                     script.mouse,
                 )));
+            }
+            Step::MousePress(button, down) => {
+                let held = if down { button } else { MouseButton::empty() };
+                let m = mouse(button, held, script.mouse);
+                out.push(if down {
+                    Message::MouseDown(m)
+                } else {
+                    Message::MouseUp(m)
+                });
             }
             Step::Key(vkey, scancode, extended, press) => {
                 let k = || KeyMessage {
