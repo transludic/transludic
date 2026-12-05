@@ -131,7 +131,33 @@ pub fn resolve_path(path: &str) -> std::path::PathBuf {
         }
         result = direct; // may not exist, e.g. a file about to be created
     }
+    // THESEUS_OVERLAY: serve a shadowing file from the overlay directory when one exists at the
+    // same path (relative to the C: root), leaving the real files untouched. See `overlay`.
+    if let Some(ov) = overlay() {
+        if let Ok(rel) = result.strip_prefix(initial_cwd()) {
+            let shadow = ov.join(rel);
+            if host::fs::exists(&shadow) {
+                return shadow;
+            }
+        }
+    }
     result
+}
+
+/// THESEUS_OVERLAY=<host dir>: a directory that shadows the guest filesystem. A path that
+/// resolves under the C: root is served from `<overlay>/<path relative to C:>` when a file
+/// exists there, so substitute files (e.g. smaller or patched assets) can be supplied without
+/// touching the program's own data. None (unset, or the directory missing) disables it. Only
+/// paths an existing overlay file shadows are affected; everything else resolves as normal.
+fn overlay() -> Option<&'static std::path::Path> {
+    static OVERLAY: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    OVERLAY
+        .get_or_init(|| {
+            host::env_var("THESEUS_OVERLAY")
+                .map(std::path::PathBuf::from)
+                .filter(|p| host::fs::exists(p))
+        })
+        .as_deref()
 }
 
 #[win32_derive::dllexport]
