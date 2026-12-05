@@ -15,7 +15,7 @@ pub mod fx;
 pub mod preshader;
 mod store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod values;
 
 pub use effect::ID3DXEffect;

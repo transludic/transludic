@@ -165,6 +165,30 @@ fn generated_shaders_compile() {
     }
 }
 
+/// Translate a shader and link it with a fixed-function partner stage.
+fn compile_shader(gl: &glow::Context, bytes: &[u8]) -> Result<String, String> {
+    let sh = shader::parse(&shader::tokens(bytes))?;
+    unsafe {
+        if sh.version.stage == shader::Stage::Vertex {
+            let t = glsl::vertex(&sh, glsl::VsKey::default())?;
+            let attribs: Vec<(String, u32)> = t
+                .inputs
+                .iter()
+                .map(|&(r, _, _)| (format!("vs_in{r}"), r as u32))
+                .collect();
+            let attribs: Vec<(&str, u32)> = attribs.iter().map(|(n, l)| (n.as_str(), *l)).collect();
+            let fs = ffp::fragment(&ps_variants()[0]);
+            link(gl, &t.glsl, &fs, &attribs)?;
+            Ok(t.glsl)
+        } else {
+            let t = glsl::pixel(&sh, glsl::PsKey::default())?;
+            let vs = ffp::vertex(&vs_variants()[0]);
+            link(gl, &vs, &t.glsl, &ffp_attribs())?;
+            Ok(t.glsl)
+        }
+    }
+}
+
 #[test]
 fn dumped_shaders_compile() {
     let Some(dir) = std::env::var_os("THESEUS_D3D9_SHADERS") else {
@@ -174,33 +198,52 @@ fn dumped_shaders_compile() {
     let mut n = 0;
     for e in std::fs::read_dir(dir).unwrap().flatten() {
         let bytes = std::fs::read(e.path()).unwrap();
-        let sh = shader::parse(&shader::tokens(&bytes))
-            .unwrap_or_else(|err| panic!("{:?}: {err}", e.path()));
-        unsafe {
-            if sh.version.stage == shader::Stage::Vertex {
-                let t = glsl::vertex(&sh, glsl::VsKey::default()).unwrap();
-                let attribs: Vec<(String, u32)> = t
-                    .inputs
-                    .iter()
-                    .map(|&(r, _, _)| (format!("vs_in{r}"), r as u32))
-                    .collect();
-                let attribs: Vec<(&str, u32)> =
-                    attribs.iter().map(|(n, l)| (n.as_str(), *l)).collect();
-                let fs = ffp::fragment(&ps_variants()[0]);
-                link(&gl, &t.glsl, &fs, &attribs)
-                    .unwrap_or_else(|err| panic!("{:?}: {err}", e.path()));
-                eprintln!("{:?}:\n{}", e.path(), t.glsl);
-            } else {
-                let t = glsl::pixel(&sh, glsl::PsKey::default()).unwrap();
-                let vs = ffp::vertex(&vs_variants()[0]);
-                link(&gl, &vs, &t.glsl, &ffp_attribs())
-                    .unwrap_or_else(|err| panic!("{:?}: {err}", e.path()));
-                eprintln!("{:?}:\n{}", e.path(), t.glsl);
-            }
-        }
+        let g = compile_shader(&gl, &bytes).unwrap_or_else(|err| panic!("{:?}: {err}", e.path()));
+        eprintln!("{:?}:\n{g}", e.path());
         n += 1;
     }
     eprintln!("{n} shaders compiled");
+}
+
+/// The shaders of compiled effects (fx_2_0, from vkd3d-shader at ingest): the test effect's,
+/// and with THESEUS_FX_TEST_DIR=<dir>, every *.fxo's there (an effect store: game data).
+#[test]
+fn effect_shaders_compile() {
+    use crate::d3dx9_27::fx::{Effect, PT_PIXELSHADER, PT_VERTEXSHADER};
+    let Some(gl) = context() else { return };
+    let mut effects = vec![("tiny".to_string(), crate::d3dx9_27::tests::TINY.to_vec())];
+    if let Some(dir) = std::env::var_os("THESEUS_FX_TEST_DIR") {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.path().extension().is_some_and(|x| x == "fxo") {
+                effects.push((
+                    e.path().display().to_string(),
+                    std::fs::read(e.path()).unwrap(),
+                ));
+            }
+        }
+    }
+    let (mut n, mut failed) = (0, Vec::new());
+    for (name, data) in &effects {
+        let fx = Effect::parse(data).unwrap_or_else(|e| panic!("{name}: {}", e.0));
+        for (id, o) in fx.objects.iter().enumerate() {
+            let shader = o
+                .param
+                .is_some_and(|p| matches!(fx.params[p].ty, PT_VERTEXSHADER | PT_PIXELSHADER));
+            if !shader || o.data.len() < 4 {
+                continue;
+            }
+            n += 1;
+            if let Err(e) = compile_shader(&gl, &o.data) {
+                failed.push(format!("{name} object {id}: {e}"));
+            }
+        }
+    }
+    eprintln!(
+        "{n} effect shaders from {} effects compiled, {} failed",
+        effects.len(),
+        failed.len()
+    );
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
 /// Draw `verts` (with `stride` bytes per vertex and the given attributes) as a triangle strip
