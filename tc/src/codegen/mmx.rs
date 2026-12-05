@@ -113,7 +113,10 @@ impl<'a> CodeGen<'a> {
 
             // The SSE1 conversions between two singles and an MMX register's two dwords
             // (runtime sse.rs). The XMM side is the low 64 bits; memory is always 64 bits.
-            Cvttps2pi | Cvtps2pi => {
+            // Only with tc --sse, like the rest of SSE: the XMM registers live in
+            // Context::cpu64, which only the x64 runtime has (Galaxy in Deus Ex and UT has these
+            // on paths its cpuid check never takes, and must keep the 32-bit runtime).
+            Cvttps2pi | Cvtps2pi if codegen::sse() => {
                 let round = instr.mnemonic() == Cvtps2pi;
                 let src = if instr.op_kind(1) == iced_x86::OpKind::Register {
                     format!("{} as u64", mmx_reg(instr.op_register(1)))
@@ -123,7 +126,7 @@ impl<'a> CodeGen<'a> {
                 let dst = mmx_reg(instr.op_register(0));
                 self.line(format!("{dst} = m64(cvtps2pi({src}, {round}));"));
             }
-            Cvtpi2ps => {
+            Cvtpi2ps if codegen::sse() => {
                 let src = if instr.op_kind(1) == iced_x86::OpKind::Register {
                     format!("m64_to_u64({})", mmx_reg(instr.op_register(1)))
                 } else {
