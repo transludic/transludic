@@ -190,6 +190,45 @@ pub struct Fb {
     be: Option<Framebuffer>,
     /// Texture names at the color attachments (for integer formats, which glClear can't clear).
     pub color: [u32; 8],
+    /// What is attached, by attachment point (DEPTH_STENCIL_ATTACHMENT as both DEPTH_ and
+    /// STENCIL_ATTACHMENT), for glCheckFramebufferStatus.
+    attachments: HashMap<u32, Attached>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Attached {
+    /// A texture and its mip level.
+    Tex(u32, i32),
+    Rb(u32),
+}
+
+const DEPTH_ATTACHMENT: u32 = 0x8d00;
+const STENCIL_ATTACHMENT: u32 = 0x8d20;
+const DEPTH_STENCIL_ATTACHMENT: u32 = 0x821a;
+pub const FRAMEBUFFER_COMPLETE: u32 = 0x8cd5;
+const FRAMEBUFFER_INCOMPLETE_ATTACHMENT: u32 = 0x8cd6;
+const FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT: u32 = 0x8cd7;
+
+/// Whether WebGL2 can draw into a sized format at this attachment point. Formats not known to be
+/// unrenderable count as renderable (natively, a disagreement with the driver is logged). Float
+/// formats are color-renderable: the page enables EXT_color_buffer_float (GLES 3.2 has them).
+fn renderable(attachment: u32, ifmt: u32) -> bool {
+    const DEPTH: [u32; 3] = [0x81a5, 0x81a6, 0x8cac]; // DEPTH_COMPONENT16, 24, 32F
+    const DEPTH_STENCIL: [u32; 2] = [0x88f0, 0x8cad]; // DEPTH24_STENCIL8, DEPTH32F_STENCIL8
+    const STENCIL_INDEX8: u32 = 0x8d48;
+    match attachment {
+        DEPTH_ATTACHMENT => DEPTH.contains(&ifmt) || DEPTH_STENCIL.contains(&ifmt),
+        STENCIL_ATTACHMENT => DEPTH_STENCIL.contains(&ifmt) || ifmt == STENCIL_INDEX8,
+        _ => {
+            !(DEPTH.contains(&ifmt) || DEPTH_STENCIL.contains(&ifmt) || ifmt == STENCIL_INDEX8)
+                && !matches!(
+                    ifmt,
+                    // RGB32F RGB16F SRGB8 RGB9_E5, the SNORM formats, RGB integer formats
+                    0x8815 | 0x881b | 0x8c41 | 0x8c3d | 0x8f94
+                        ..=0x8f97 | 0x8d71 | 0x8d77 | 0x8d7d | 0x8d83 | 0x8d89 | 0x8d8f
+                )
+        }
+    }
 }
 
 pub struct Sh {
@@ -236,6 +275,8 @@ pub struct Core {
     samplers: HashMap<u32, Sampler>,
     pub fbs: HashMap<u32, Fb>,
     rbs: HashMap<u32, Renderbuffer>,
+    /// Renderbuffer storage: sized format, width, height.
+    rb_storage: HashMap<u32, (u32, i32, i32)>,
     pub vaos: HashMap<u32, Vao>,
     pub shaders: HashMap<u32, Sh>,
     pub programs: HashMap<u32, Prog>,
@@ -447,6 +488,7 @@ impl Core {
             samplers: HashMap::new(),
             fbs,
             rbs: HashMap::new(),
+            rb_storage: HashMap::new(),
             vaos,
             shaders: HashMap::new(),
             programs: HashMap::new(),
@@ -1027,6 +1069,7 @@ impl Core {
             return;
         };
         let ifmt = sized(ifmt);
+        self.rb_storage.insert(name, (ifmt, w, h));
         unsafe {
             gl.bind_renderbuffer(RENDERBUFFER, Some(be));
             if samples > 0 {
@@ -1047,12 +1090,27 @@ impl Core {
         if let Some(be) = self.rbs.remove(&name) {
             unsafe { gl.delete_renderbuffer(be) };
         }
+        self.rb_storage.remove(&name);
     }
 
-    pub fn fb_texture(&mut self, r: &Renderer, fb: u32, attachment: u32, tex: u32, level: i32) {
+    /// Attach a texture's level: glFramebufferTexture2D (`textarget`: TEXTURE_2D or a cube map
+    /// face), glNamedFramebufferTexture (None: the whole texture, which WebGL2 can't attach
+    /// layered: a cube map's first face, a 3D or array texture's first layer).
+    pub fn fb_texture(
+        &mut self,
+        r: &Renderer,
+        fb: u32,
+        attachment: u32,
+        tex: u32,
+        level: i32,
+        textarget: Option<u32>,
+    ) {
         if !self.edit_fb(r, fb) {
             return;
         }
+        // GLES makes a texture object at its first binding (a name only, before: attaching it
+        // fails), as glCreateTextures' program may not have bound it yet.
+        self.edit_texture(&r.gl, tex);
         let (be, target) = match self.textures.get(&tex) {
             Some(t) => (
                 Some(t.be),
@@ -1060,16 +1118,94 @@ impl Core {
             ),
             None => (None, TEXTURE_2D),
         };
-        if target != TEXTURE_2D {
-            warn_once(format!("framebuffer attachment of a {target:#x} texture"));
-        }
         unsafe {
-            r.gl.framebuffer_texture_2d(DRAW_FRAMEBUFFER, attachment, TEXTURE_2D, be, level)
+            match target {
+                _ if be.is_none() => {
+                    r.gl.framebuffer_texture_2d(DRAW_FRAMEBUFFER, attachment, TEXTURE_2D, None, 0)
+                }
+                TEXTURE_3D | TEXTURE_2D_ARRAY => {
+                    warn_once(format!(
+                        "framebuffer attachment of a {target:#x} texture: its first layer"
+                    ));
+                    r.gl.framebuffer_texture_layer(DRAW_FRAMEBUFFER, attachment, be, level, 0)
+                }
+                TEXTURE_CUBE_MAP => {
+                    let face = match textarget {
+                        Some(f @ 0x8515..=0x851a) => f,
+                        _ => {
+                            warn_once("framebuffer attachment of a whole cube map: +X".into());
+                            0x8515
+                        }
+                    };
+                    r.gl.framebuffer_texture_2d(DRAW_FRAMEBUFFER, attachment, face, be, level)
+                }
+                _ => {
+                    if textarget.is_some_and(|t| t != target) {
+                        warn_once(format!(
+                            "framebuffer attachment of a {target:#x} texture as {:#x}",
+                            textarget.unwrap()
+                        ));
+                    }
+                    r.gl.framebuffer_texture_2d(DRAW_FRAMEBUFFER, attachment, target, be, level)
+                }
+            }
         };
+        let att = be.map(|_| Attached::Tex(tex, level));
+        self.set_attachment(fb, attachment, att);
         let i = attachment.wrapping_sub(COLOR_ATTACHMENT0) as usize;
         if let (Some(f), true) = (self.fbs.get_mut(&fb), i < 8) {
             f.color[i] = tex;
         }
+    }
+
+    fn set_attachment(&mut self, fb: u32, attachment: u32, att: Option<Attached>) {
+        let Some(f) = self.fbs.get_mut(&fb) else {
+            return;
+        };
+        let points: &[u32] = if attachment == DEPTH_STENCIL_ATTACHMENT {
+            &[DEPTH_ATTACHMENT, STENCIL_ATTACHMENT]
+        } else {
+            &[attachment]
+        };
+        for &p in points {
+            match att {
+                Some(a) => f.attachments.insert(p, a),
+                None => f.attachments.remove(&p),
+            };
+        }
+    }
+
+    /// glCheckFramebufferStatus, from what is attached (the page answers no queries without a
+    /// wait): missing or empty attachments, and formats WebGL2 can't draw into there (which
+    /// GLES counts as an incomplete attachment).
+    pub fn fb_status(&self, fb: u32) -> u32 {
+        if fb == 0 {
+            return FRAMEBUFFER_COMPLETE;
+        }
+        let Some(f) = self.fbs.get(&fb) else {
+            return 0;
+        };
+        if f.attachments.is_empty() {
+            return FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+        }
+        for (&point, &a) in &f.attachments {
+            let image = match a {
+                Attached::Tex(t, level) => self.textures.get(&t).and_then(|t| {
+                    let (w, h, _) = t.size;
+                    let level = level.clamp(0, 31);
+                    (t.ifmt != 0 && (w >> level > 0 || h >> level > 0)).then_some(t.ifmt)
+                }),
+                Attached::Rb(rb) => self
+                    .rb_storage
+                    .get(&rb)
+                    .filter(|(_, w, h)| *w > 0 && *h > 0)
+                    .map(|s| s.0),
+            };
+            if !image.is_some_and(|ifmt| renderable(point, ifmt)) {
+                return FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+            }
+        }
+        FRAMEBUFFER_COMPLETE
     }
 
     pub fn fb_renderbuffer(&mut self, r: &Renderer, fb: u32, attachment: u32, rb: u32) {
@@ -1080,6 +1216,7 @@ impl Core {
         unsafe {
             r.gl.framebuffer_renderbuffer(DRAW_FRAMEBUFFER, attachment, RENDERBUFFER, be)
         };
+        self.set_attachment(fb, attachment, be.map(|_| Attached::Rb(rb)));
         let i = attachment.wrapping_sub(COLOR_ATTACHMENT0) as usize;
         if let (Some(f), true) = (self.fbs.get_mut(&fb), i < 8) {
             f.color[i] = 0;
@@ -1927,6 +2064,98 @@ mod tests {
             let r = Renderer::new(gl, 64, 64).ok()?;
             let c = Core::new(&r);
             Some((c, r))
+        }
+
+        /// The model's status. The driver must agree on complete or not; for incomplete ones
+        /// Mesa's reasons differ (no image: MISSING_ATTACHMENT, a format it can't draw into:
+        /// UNSUPPORTED), where GLES 3.0 4.4.4 and WebGL say INCOMPLETE_ATTACHMENT.
+        fn status(c: &mut Core, r: &Renderer, fb: u32) -> u32 {
+            let model = c.fb_status(fb);
+            assert!(c.edit_fb(r, fb));
+            let driver = unsafe { r.gl.check_framebuffer_status(DRAW_FRAMEBUFFER) };
+            assert_eq!(
+                model == FRAMEBUFFER_COMPLETE,
+                driver == FRAMEBUFFER_COMPLETE,
+                "framebuffer {fb}: model {model:#x}, driver {driver:#x}"
+            );
+            if model == FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT {
+                assert_eq!(driver, model);
+            }
+            model
+        }
+
+        #[test]
+        fn framebuffer_status() {
+            let Some((mut c, r)) = setup() else { return };
+            let gl = &r.gl;
+            let fb = c.new_fb(gl);
+            assert_eq!(status(&mut c, &r, fb), 0x8cd7); // MISSING_ATTACHMENT
+            // A texture without an image.
+            let t = c.new_texture(gl, TEXTURE_2D);
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0, t, 0, Some(TEXTURE_2D));
+            assert_eq!(status(&mut c, &r, fb), 0x8cd6); // INCOMPLETE_ATTACHMENT
+            c.tex_storage(gl, t, 1, 0x8058, 16, 16, 1);
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            // Depth: a depth renderbuffer completes it, a color one doesn't.
+            let rb = c.new_rb(gl);
+            c.rb_storage(gl, rb, 0, 0x8058, 16, 16);
+            c.fb_renderbuffer(&r, fb, DEPTH_ATTACHMENT, rb);
+            assert_eq!(status(&mut c, &r, fb), 0x8cd6);
+            c.rb_storage(gl, rb, 0, 0x81a6, 16, 16);
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            // RGB32F isn't color-renderable.
+            let f = c.new_texture(gl, TEXTURE_2D);
+            c.tex_storage(gl, f, 1, 0x8815, 16, 16, 1);
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0 + 1, f, 0, Some(TEXTURE_2D));
+            assert_eq!(status(&mut c, &r, fb), 0x8cd6);
+            // Formats the model doesn't list are renderable unless known not to be: RGBA16UI.
+            let u = c.new_texture(gl, TEXTURE_2D);
+            c.tex_storage(gl, u, 1, 0x8d76, 16, 16, 1);
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0 + 1, u, 0, Some(TEXTURE_2D));
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            // Detached again.
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0 + 1, 0, 0, Some(TEXTURE_2D));
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            assert_eq!(c.fb_status(0), FRAMEBUFFER_COMPLETE);
+        }
+
+        #[test]
+        fn cube_faces_and_layers_attach() {
+            let Some((mut c, r)) = setup() else { return };
+            let gl = &r.gl;
+            let fb = c.new_fb(gl);
+            let cube = c.new_texture(gl, TEXTURE_CUBE_MAP);
+            c.tex_storage(gl, cube, 1, 0x8058, 8, 8, 1);
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0, cube, 0, Some(0x8517)); // +Y
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            let face = unsafe {
+                gl.get_framebuffer_attachment_parameter_i32(
+                    DRAW_FRAMEBUFFER,
+                    COLOR_ATTACHMENT0,
+                    0x8cd3,
+                )
+            };
+            assert_eq!(face, 0x8517);
+            let array = c.new_texture(gl, TEXTURE_2D_ARRAY);
+            c.tex_storage(gl, array, 1, 0x8058, 8, 8, 4);
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0, array, 0, None);
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            let (name, layer) = unsafe {
+                (
+                    gl.get_framebuffer_attachment_parameter_i32(
+                        DRAW_FRAMEBUFFER,
+                        COLOR_ATTACHMENT0,
+                        0x8cd1,
+                    ),
+                    gl.get_framebuffer_attachment_parameter_i32(
+                        DRAW_FRAMEBUFFER,
+                        COLOR_ATTACHMENT0,
+                        0x8cd4,
+                    ),
+                )
+            };
+            assert_ne!(name, 0);
+            assert_eq!(layer, 0);
         }
 
         const VS: &str = "#version 330 core

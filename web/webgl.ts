@@ -349,6 +349,8 @@ export class WebGL {
           break;
         // ---- The OpenGL 4.6 core-profile front (opengl32_core, remote.rs ops from 100).
         case 100: // CoreProfile: the journal models the GL 1.x renderer's objects only.
+          // Float color attachments, which opengl32_core reports as renderable.
+          gl.getExtension("EXT_color_buffer_float");
           if (this.journal) {
             this.log("WebGL: a core-profile (OpenGL 4.6) program: a lost context can't be restored");
             this.journal = undefined;
@@ -575,6 +577,10 @@ export class WebGL {
           p += 10 + words(p + 10);
           break;
         }
+        case 148: // FramebufferTextureLayer(target, attachment, texture, level, layer)
+          gl.framebufferTextureLayer(u[p]!, u[p + 1]!, o[u[p + 2]!], i[p + 3]!, i[p + 4]!);
+          p += 5;
+          break;
         default:
           throw new Error(`WebGL: unknown command ${op} at word ${p - 1 - start} of ${len}`);
       }

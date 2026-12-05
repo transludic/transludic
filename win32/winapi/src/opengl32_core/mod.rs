@@ -1856,7 +1856,7 @@ pub fn glNamedFramebufferTexture(
     tex: u32,
     level: i32,
 ) {
-    with(|c, r| c.fb_texture(r, fb, attachment, tex, level));
+    with(|c, r| c.fb_texture(r, fb, attachment, tex, level, None));
 }
 
 #[win32_derive::dllexport]
@@ -1874,7 +1874,7 @@ pub fn glFramebufferTexture2D(
         } else {
             c.draw_fb
         };
-        c.fb_texture(r, fb, attachment, tex, level)
+        c.fb_texture(r, fb, attachment, tex, level, Some(textarget))
     });
 }
 
@@ -1909,12 +1909,36 @@ pub fn glFramebufferRenderbuffer(
 
 #[win32_derive::dllexport]
 pub fn glCheckFramebufferStatus(_ctx: &mut Context, target: u32) -> u32 {
-    0x8cd5 // COMPLETE: the page checks (no waiting for it)
+    with(|c, r| {
+        let fb = if target == READ_FRAMEBUFFER {
+            c.read_fb
+        } else {
+            c.draw_fb
+        };
+        fb_status(c, r, fb)
+    })
 }
 
 #[win32_derive::dllexport]
 pub fn glCheckNamedFramebufferStatus(_ctx: &mut Context, fb: u32, target: u32) -> u32 {
-    0x8cd5
+    with(|c, r| fb_status(c, r, fb))
+}
+
+/// A framebuffer's status as the attachments make it (Core::fb_status). Natively the driver's
+/// answer is compared, so a disagreement on completeness shows in the log (Mesa gives other
+/// reasons for some incomplete ones).
+fn fb_status(c: &mut Core, r: &Renderer, fb: u32) -> u32 {
+    let status = c.fb_status(fb);
+    #[cfg(not(target_family = "wasm"))]
+    if fb != 0 && c.edit_fb(r, fb) {
+        let driver = unsafe { r.gl.check_framebuffer_status(DRAW_FRAMEBUFFER) };
+        if (driver == FRAMEBUFFER_COMPLETE) != (status == FRAMEBUFFER_COMPLETE) {
+            warn_once(format!(
+                "framebuffer {fb}: status {status:#x}, the driver's {driver:#x}"
+            ));
+        }
+    }
+    status
 }
 
 fn draw_buffers(ctx: &Context, fb: Option<u32>, n: i32, ptr: u32) {
