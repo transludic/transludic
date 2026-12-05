@@ -17,6 +17,7 @@ import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
+import { HOSTED } from "./config.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -1120,16 +1121,19 @@ const PROGRAMS = new Map<string, Program>([
   // Hitman: Blood Money (deusex-web/hitmanbm): the C:\ tree (game in C:\HitmanBloodMoney, with
   // the effect store theseus-fx\ and registry.txt beside it) served from public/hbm, listed in
   // hbm-index.json. Private: the user's own copy, never in a hosted build.
-  ["hbm_prog", {
+  ...(HOSTED ? [] : [["hbm_prog", {
     files: { index: "/hbm-index.json", base: "/hbm" },
-    // A 768 MB guest (build-wasm.sh): the highest guest top seen is 643 MB (M00 on the web).
-    memory: [832, 2048],
+    // A 768 MB guest (build-wasm.sh): the highest guest top seen is 643 MB (M00 on the web). The
+    // whole memory peaked at 933 MB (M00, M01: the guest, ~20 MB of static data and the host's
+    // heap, of which the 32 MB file block cache). The maximum is what JavaScriptCore reserves
+    // (no fast memory): 1 GB, not 2, leaves room for other tabs in iOS's 16 GB cage.
+    memory: [832, 1024],
     env: [
       ["THESEUS_CMDLINE", "C:\\HitmanBloodMoney\\HitmanBloodMoney.exe"],
       ["THESEUS_CWD", "C:\\HitmanBloodMoney"],
       ["THESEUS_REGISTRY", "C:\\HitmanBloodMoney\\registry.txt"],
     ],
-  }],
+  }] as [string, Program]]),
   ["mine", {}],
   ["basicdd", {}],
   ["winapi", {}],
@@ -1184,7 +1188,7 @@ async function main() {
   if (!params.has("exe")) {
     // No program named (a bookmark or home-screen icon of the bare page): a list of the games
     // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
-    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"]];
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ...(HOSTED ? [] : [["hbm_prog", "Hitman: Blood Money"] as [string, string]])];
     const keep = params.toString();
     document.body.innerHTML =
       `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +
