@@ -358,7 +358,7 @@ fn is_bgra(format: u32) -> bool {
 
 /// Pixels of one format and type made into what a GLES texture of `ifmt` takes, or None.
 fn convert(data: Vec<u8>, format: u32, ty: u32, ifmt: u32, n: usize) -> Option<Vec<u8>> {
-    let (es_fmt, es_ty, es_bpp, _) = es_format(ifmt)?;
+    let (es_fmt, es_ty, es_bpp, integer) = es_format(ifmt)?;
     if format == es_fmt && ty == es_ty {
         return Some(data);
     }
@@ -389,7 +389,14 @@ fn convert(data: Vec<u8>, format: u32, ty: u32, ifmt: u32, n: usize) -> Option<V
     }
     let (ch, es_ch, size) = (ch as usize, es_ch as usize, size as usize);
     let mut out = vec![0u8; n * es_ch * size];
-    let one = if size == 1 { 0xff } else { 0 };
+    // A missing alpha is 1 in the component type.
+    let one: Vec<u8> = match es_ty {
+        _ if integer => 1u32.to_le_bytes()[..size].to_vec(),
+        FLOAT => 1f32.to_le_bytes().to_vec(),
+        0x140b => 0x3c00u16.to_le_bytes().to_vec(), // HALF_FLOAT
+        0x1400 => vec![0x7f],                       // BYTE (signed normalized)
+        _ => vec![0xff; size],                      // unsigned normalized
+    };
     for p in 0..n {
         let src = &data[p * ch * size..][..ch * size];
         let dst = &mut out[p * es_ch * size..][..es_ch * size];
@@ -402,7 +409,7 @@ fn convert(data: Vec<u8>, format: u32, ty: u32, ifmt: u32, n: usize) -> Option<V
             if sc < ch {
                 dst[c * size..][..size].copy_from_slice(&src[sc * size..][..size]);
             } else if c == 3 {
-                dst[c * size..][..size].fill(one);
+                dst[c * size..][..size].copy_from_slice(&one);
             }
         }
     }
@@ -1679,6 +1686,7 @@ mod tests {
     use super::*;
 
     const RGBA: u32 = 0x1908;
+    const RGB: u32 = 0x1907;
     const BGRA: u32 = 0x80e1;
     const RGBA8: u32 = 0x8058;
 
@@ -1699,6 +1707,40 @@ mod tests {
         assert_eq!(rev, words);
         let rev_bgra = convert(words, BGRA, 0x8367, RGBA8, 2).unwrap();
         assert_eq!(rev_bgra, [0x22, 0x33, 0x44, 0x11, 0xbb, 0xcc, 0xdd, 0xaa]);
+    }
+
+    #[test]
+    fn missing_alpha_is_one_in_the_component_type() {
+        // Normalized bytes.
+        let out = convert(vec![1, 2, 3], RGB, UNSIGNED_BYTE, RGBA8, 1).unwrap();
+        assert_eq!(out, [1, 2, 3, 0xff]);
+        // Floats.
+        let px: Vec<u8> = [0.25f32, 0.5, 0.75]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let out = convert(px, RGB, FLOAT, 0x8814, 1).unwrap();
+        let f: Vec<f32> = out
+            .chunks(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(f, [0.25, 0.5, 0.75, 1.0]);
+        // Half floats.
+        let px: Vec<u8> = [0x3400u16, 0x3800, 0x3a00]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let out = convert(px, RGB, 0x140b, 0x881a, 1).unwrap();
+        assert_eq!(&out[6..], &0x3c00u16.to_le_bytes());
+        // Integers: 1, not 0xff.
+        let out = convert(vec![7, 8, 9], 0x8d98, UNSIGNED_BYTE, 0x8d7c, 1).unwrap();
+        assert_eq!(out, [7, 8, 9, 1]);
+        let px: Vec<u8> = [5u32, 6, 7].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out = convert(px, 0x8d98, 0x1405, 0x8d70, 1).unwrap();
+        assert_eq!(&out[12..], &1u32.to_le_bytes());
+        // Signed normalized bytes: 127.
+        let out = convert(vec![1, 2, 3], RGB, 0x1400, 0x8f97, 1).unwrap();
+        assert_eq!(out, [1, 2, 3, 0x7f]);
     }
 
     #[test]
