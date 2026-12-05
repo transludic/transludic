@@ -354,17 +354,27 @@ impl Layout {
             }
         }
         // Then every other builtin: a system DLL the program imports from is loaded, as on
-        // Windows, so GetModuleHandle finds it and GetProcAddress finds what it imports (MSVC
-        // 7.1's CRT looks up kernel32's fiber-local storage functions and falls back to TLS when
-        // GetProcAddress fails, but gives up when GetModuleHandle("kernel32.dll") does).
+        // Windows, so GetModuleHandle finds it (MSVC 7.1's CRT gives up when
+        // GetModuleHandle("kernel32.dll") fails), and GetProcAddress finds what it imports and
+        // winapi implements. An unimplemented import isn't exported: GetProcAddress returns NULL
+        // for it, as a program probing for an optional function expects (the CRT looks up
+        // kernel32's fiber-local storage functions and falls back to TLS without them), rather
+        // than its panicking stub.
+        let mut modules = std::collections::BTreeSet::new();
         for ((dll, func), addr) in &v {
+            modules.insert(dll.as_str());
             let registered =
                 winapi::dynamic_exports().any(|(d, fs)| d == dll && fs.contains(&func.as_str()));
-            if !registered {
+            let implemented = winapi::is_extern_export(dll, func)
+                || available.contains(&format!("{dll}::{func}"));
+            if !registered && implemented {
                 register.push_str(&format!(
                     "winapi::kernel32::register_export({dll:?}, {func:?}, {addr:#x});\n"
                 ));
             }
+        }
+        for dll in modules {
+            register.push_str(&format!("winapi::kernel32::register_module({dll:?});\n"));
         }
         log::info!("builtins: {} total, {missing} stubbed", v.len());
         format!(
@@ -418,5 +428,37 @@ mod tests {
             dll_base(DLL_BASE, 0x5000, &exe(0x1000_0000, 0x1_0000)),
             DLL_BASE
         );
+    }
+
+    /// Only implemented builtins are GetProcAddress exports; every DLL with a builtin is
+    /// registered as loaded, including one whose imports are all unimplemented.
+    #[test]
+    fn exports_only_implemented_builtins() {
+        let builtins = [
+            ("kernel32", "GetModuleHandleA"),
+            ("kernel32", "TheseusNoSuchFunction"),
+            ("theseusnodll", "Missing"),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, (d, f))| ((d.to_string(), f.to_string()), BUILTIN_BASE + i as u32))
+        .collect();
+        let layout = Layout {
+            modules: vec![],
+            bits: 32,
+            builtins,
+        };
+        let available = ["kernel32::GetModuleHandleA".to_string()].into();
+        let out = layout.emit_builtins(&available);
+        let register = &out[out.find("pub fn register()").unwrap()..];
+        assert!(register.contains(&format!(
+            "register_export(\"kernel32\", \"GetModuleHandleA\", {BUILTIN_BASE:#x})"
+        )));
+        assert!(!register.contains("TheseusNoSuchFunction"));
+        assert!(!register.contains("\"Missing\""));
+        assert!(register.contains("register_module(\"kernel32\")"));
+        assert!(register.contains("register_module(\"theseusnodll\")"));
+        // The unimplemented ones still have their (panicking) stubs in the table.
+        assert!(out.contains("stubs::kernel32__TheseusNoSuchFunction"));
     }
 }

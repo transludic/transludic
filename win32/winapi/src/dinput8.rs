@@ -33,6 +33,47 @@ fn guid_bytes(g: &GUID) -> [u8; 16] {
     out
 }
 
+/// Reference counts of the objects made here (IDirectInput8 and IDirectInputDevice8), by
+/// interface pointer: 1 when made, one more per AddRef or QueryInterface, one less per Release.
+static REFS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> =
+    std::sync::Mutex::new(None);
+
+fn refs<T>(f: impl FnOnce(&mut std::collections::HashMap<u32, u32>) -> T) -> T {
+    f(REFS.lock().unwrap().get_or_insert_default())
+}
+
+/// A new object starts with one reference.
+fn made(this: u32) -> u32 {
+    refs(|r| r.insert(this, 1));
+    this
+}
+
+fn add_ref(this: u32) -> u32 {
+    refs(|r| {
+        let n = r.entry(this).or_insert(0);
+        *n += 1;
+        *n
+    })
+}
+
+/// The references left; at 0 the object is forgotten (and the caller releases what it holds).
+fn release(this: u32) -> u32 {
+    refs(|r| match r.get_mut(&this) {
+        Some(n) if *n > 1 => {
+            *n -= 1;
+            *n
+        }
+        Some(_) => {
+            r.remove(&this);
+            0
+        }
+        None => {
+            log::warn!("dinput8: Release of {this:#x}, which has no references");
+            0
+        }
+    })
+}
+
 fn device_kind(this: u32) -> DeviceKind {
     dinput::IDirectInputDevice::device(this).0
 }
@@ -105,34 +146,35 @@ pub mod IDirectInput8 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+        made(com::new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
             EXPORTS,
-        )
+        ))
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
         note("IDirectInput8::QueryInterface");
+        add_ref(this);
         ctx.memory.write::<u32>(ppvObject, this);
         S_OK
     }
 
     /// ULONG ()
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectInput8::AddRef");
-        1
+        add_ref(this)
     }
 
     /// ULONG ()
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectInput8::Release");
-        0
+        release(this)
     }
 
     /// HRESULT (REFGUID rguid; LPDIRECTINPUTDEVICE8A *lplpDirectInputDevice; LPUNKNOWN pUnkOuter)
@@ -302,34 +344,39 @@ pub mod IDirectInputDevice8 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+        made(com::new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
             EXPORTS,
-        )
+        ))
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
         note("IDirectInputDevice8::QueryInterface");
+        add_ref(this);
         ctx.memory.write::<u32>(ppvObject, this);
         S_OK
     }
 
     /// ULONG ()
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectInputDevice8::AddRef");
-        1
+        add_ref(this)
     }
 
-    /// ULONG ()
+    /// ULONG (): the device is unregistered with its last reference.
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectInputDevice8::Release");
-        dinput::IDirectInputDevice::Release(ctx, this)
+        let left = release(this);
+        if left == 0 {
+            dinput::IDirectInputDevice::Release(ctx, this);
+        }
+        left
     }
 
     /// HRESULT (LPDIDEVCAPS lpDIDevCaps)
@@ -625,5 +672,28 @@ pub mod IDirectInputDevice8 {
     pub fn GetImageInfo(_ctx: &mut Context, _this: u32, _lpdiDevImageInfoHeader: u32) -> u32 {
         note("IDirectInputDevice8::GetImageInfo");
         E_NOTIMPL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An object lives until its last reference goes: AddRef and QueryInterface each add one,
+    /// and only the Release that reaches 0 frees it.
+    #[test]
+    fn refcount() {
+        let this = 0x7e57_0000;
+        made(this);
+        assert_eq!(add_ref(this), 2); // AddRef
+        assert_eq!(add_ref(this), 3); // QueryInterface
+        assert_eq!(release(this), 2);
+        assert_eq!(release(this), 1);
+        assert!(refs(|r| r.contains_key(&this)));
+        assert_eq!(release(this), 0);
+        assert!(!refs(|r| r.contains_key(&this)));
+        // An object made again at the same address starts over.
+        made(this);
+        assert_eq!(release(this), 0);
     }
 }

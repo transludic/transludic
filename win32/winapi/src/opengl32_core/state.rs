@@ -884,11 +884,38 @@ impl Core {
         pixels: u32,
     ) -> Option<Vec<u8>> {
         let pbo = self.bound.get(&PIXEL_UNPACK_BUFFER).copied().unwrap_or(0);
-        // A token for an image kept on the host (host_texture.rs)?
-        let host = if pbo == 0 {
-            crate::host_texture::pixels(pixels)
-        } else {
-            None
+        // A token for an image kept on the host (host_texture.rs): its rows are read whole, laid
+        // out as the unpack state reads them (plain rows at its aligned stride), and only for
+        // an upload of exactly the image. Never guest memory at the token.
+        let host = match crate::host_texture::get(pixels).filter(|_| pbo == 0) {
+            None => None,
+            Some(img) => {
+                let Some((bpp, stride)) = self.plain_rows(w, format, ty).filter(|&(bpp, _)| {
+                    d <= 1 && (img.width as i32, img.height as i32, img.bpp) == (w, h, bpp)
+                }) else {
+                    log::warn!(
+                        "host texture {:?} ({}x{}, {} bytes/pixel): not uploadable as {w}x{h}x{d} \
+                         {format:#x}/{ty:#x} with this unpack state",
+                        img.name,
+                        img.width,
+                        img.height,
+                        img.bpp
+                    );
+                    return None;
+                };
+                let size = if h > 0 {
+                    (h as usize - 1) * stride + w as usize * bpp
+                } else {
+                    0
+                };
+                let resident = crate::host_texture::resident(size);
+                let mut buf = vec![0u8; size];
+                if !(img.open)().is_some_and(|mut rows| rows.next_rows(&mut buf, stride)) {
+                    log::warn!("host texture {:?}: its source failed", img.name);
+                    return None;
+                }
+                Some((buf, resident))
+            }
         };
         let src: &[u8] = if pbo != 0 {
             let b = self.buffers.get(&pbo)?;

@@ -9,10 +9,10 @@ const ERROR_MORE_DATA: u32 = 234;
 
 /// A registry to read from, empty unless a program brings one: THESEUS_REGISTRY names a text
 /// file of values, one per line, tab-separated: `<key path>\t<value name>\t<type>\t<data>`,
-/// where the key path starts with HKLM, HKCU, HKCR or HKU, the type is sz, expand_sz or dword,
-/// and `#` starts a comment line. Keys are found case-insensitively; only the A functions
-/// (RegOpenKeyExA, RegQueryValueExA) read it. Without the file every key is missing, which some
-/// games depend on (Red Alert's Westwood Chat lookup).
+/// where the key path starts with HKLM, HKCU, HKCR or HKU, the type is sz, expand_sz or dword
+/// (decimal, or hex after 0x), and `#` starts a comment line. Keys are found case-insensitively;
+/// only the A functions (RegOpenKeyExA, RegQueryValueExA) read it. Without the file every key is
+/// missing, which some games depend on (Red Alert's Westwood Chat lookup).
 mod registry {
     use std::{collections::HashMap, sync::Mutex};
 
@@ -38,6 +38,25 @@ mod registry {
         if let Ok(path) = std::env::var("THESEUS_REGISTRY") {
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("THESEUS_REGISTRY {path}: {e}"));
+            r.parse(&text);
+            log::info!("registry: {} keys from {path}", r.keys.len());
+        }
+        r
+    }
+
+    /// A dword's data: decimal, or hexadecimal after 0x.
+    fn parse_dword(data: &str) -> Option<u32> {
+        let data = data.trim();
+        match data.strip_prefix("0x").or_else(|| data.strip_prefix("0X")) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => data.parse().ok(),
+        }
+    }
+
+    impl Registry {
+        /// Add the values of a registry file's text (format above); bad lines are logged and
+        /// skipped.
+        fn parse(&mut self, text: &str) {
             for line in text.lines() {
                 if line.trim().is_empty() || line.starts_with('#') {
                     continue;
@@ -50,20 +69,43 @@ mod registry {
                 let (ty, bytes) = match ty {
                     "sz" => (1, [data.as_bytes(), b"\0"].concat()),
                     "expand_sz" => (2, [data.as_bytes(), b"\0"].concat()),
-                    "dword" => (4, data.parse::<u32>().unwrap_or(0).to_le_bytes().to_vec()),
+                    "dword" => match parse_dword(data) {
+                        Some(v) => (4, v.to_le_bytes().to_vec()),
+                        None => {
+                            log::warn!("THESEUS_REGISTRY: bad dword in {line:?}");
+                            continue;
+                        }
+                    },
                     _ => {
                         log::warn!("THESEUS_REGISTRY: bad type in {line:?}");
                         continue;
                     }
                 };
-                r.keys
+                self.keys
                     .entry(key.to_ascii_lowercase())
                     .or_default()
                     .insert(name.to_ascii_lowercase(), (ty, bytes));
             }
-            log::info!("registry: {} keys from {path}", r.keys.len());
         }
-        r
+
+        /// The key path a handle stands for: a root key's, or an opened one's.
+        fn path(&self, h: HKEY) -> Option<String> {
+            match root(h) {
+                Some(s) => Some(s.to_string()),
+                None => self.open.get(&h).cloned(),
+            }
+        }
+
+        fn value(&self, key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
+            let path = self.path(key)?;
+            let v = self
+                .keys
+                .get(&path)?
+                .get(&name.to_ascii_lowercase())
+                .cloned();
+            log::debug!("registry: {path}\\{name}: {}", v.is_some());
+            v
+        }
     }
 
     fn with<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
@@ -84,10 +126,7 @@ mod registry {
     /// Open `sub` under `parent`: a handle if the key, or a key below it, has values.
     pub fn open(parent: HKEY, sub: &str) -> Option<HKEY> {
         with(|r| {
-            let base = match root(parent) {
-                Some(s) => s.to_string(),
-                None => r.open.get(&parent)?.clone(),
-            };
+            let base = r.path(parent)?;
             let sub = sub.trim_matches('\\').to_ascii_lowercase();
             let path = if sub.is_empty() {
                 base
@@ -107,17 +146,45 @@ mod registry {
         })
     }
 
+    /// A value of an opened key, or of a root key (HKEY_LOCAL_MACHINE...) itself.
     pub fn value(key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
-        with(|r| {
-            let path = r.open.get(&key)?;
-            let v = r.keys.get(path)?.get(&name.to_ascii_lowercase()).cloned();
-            log::debug!("registry: {path}\\{name}: {}", v.is_some());
-            v
-        })
+        with(|r| r.value(key, name))
     }
 
     pub fn close(key: HKEY) {
         with(|r| r.open.remove(&key));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// dwords are decimal or 0x hex; garbage is skipped, not 0; a root key's own values
+        /// are found, and an opened key's.
+        #[test]
+        fn file_values() {
+            let mut r = Registry::default();
+            r.parse(concat!(
+                "HKLM\tRootValue\tsz\tat the root\n",
+                "HKLM\\Software\\Game\tDec\tdword\t42\n",
+                "HKLM\\Software\\Game\tHex\tdword\t0x1F\n",
+                "HKLM\\Software\\Game\tJunk\tdword\tlots\n",
+                "HKLM\\Software\\Game\tNeg\tdword\t-1\n",
+            ));
+            let game = &r.keys["hklm\\software\\game"];
+            assert_eq!(game["dec"], (4, 42u32.to_le_bytes().to_vec()));
+            assert_eq!(game["hex"], (4, 0x1fu32.to_le_bytes().to_vec()));
+            assert!(!game.contains_key("junk"));
+            assert!(!game.contains_key("neg"));
+            // HKEY_LOCAL_MACHINE itself.
+            assert_eq!(
+                r.value(0x8000_0002, "rootvalue"),
+                Some((1, b"at the root\0".to_vec()))
+            );
+            assert_eq!(r.value(0x8000_0001, "rootvalue"), None); // HKCU
+            r.open.insert(7, "hklm\\software\\game".into());
+            assert_eq!(r.value(7, "HEX"), Some((4, 0x1fu32.to_le_bytes().to_vec())));
+        }
     }
 }
 

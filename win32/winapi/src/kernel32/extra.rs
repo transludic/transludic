@@ -616,7 +616,34 @@ pub fn GetProcessAffinityMask(
     true
 }
 
-/// Reading this process's own memory (the only process there is).
+/// Whether all of `addr..addr + len` is guest memory the program was given: inside the guest
+/// memory and covered by `mappings` (sorted by address, as Mappings keeps them).
+fn mapped(mappings: &[runtime::Mapping], addr: u32, len: u32) -> bool {
+    let end = addr as u64 + len as u64;
+    if end > runtime::GUEST_SIZE as u64 {
+        return false;
+    }
+    let mut at = addr as u64;
+    for m in mappings {
+        if at >= end {
+            break;
+        }
+        let (start, stop) = (m.addr as u64, m.addr as u64 + m.size as u64);
+        if stop <= at {
+            continue;
+        }
+        if start > at {
+            return false; // a gap
+        }
+        at = stop;
+    }
+    at >= end
+}
+
+const ERROR_PARTIAL_COPY: u32 = 299;
+
+/// Reading this process's own memory (the only process there is). Either range not wholly in
+/// mapped guest memory fails as on Windows, with ERROR_PARTIAL_COPY and nothing copied.
 #[win32_derive::dllexport]
 pub fn ReadProcessMemory(
     ctx: &mut Context,
@@ -626,6 +653,20 @@ pub fn ReadProcessMemory(
     nSize: u32,
     lpNumberOfBytesRead: u32,
 ) -> bool {
+    let ok = {
+        let m = super::mappings();
+        mapped(m.vec(), lpBaseAddress, nSize) && mapped(m.vec(), lpBuffer, nSize)
+    };
+    if !ok {
+        log::warn!(
+            "ReadProcessMemory({lpBaseAddress:#x}, {lpBuffer:#x}, {nSize:#x}): outside guest memory"
+        );
+        if lpNumberOfBytesRead != 0 && mapped(super::mappings().vec(), lpNumberOfBytesRead, 4) {
+            ctx.memory.write::<u32>(lpNumberOfBytesRead, 0);
+        }
+        set_last_error(ERROR_PARTIAL_COPY);
+        return false;
+    }
     let data = ctx.memory[lpBaseAddress..][..nSize as usize].to_vec();
     ctx.memory[lpBuffer..][..nSize as usize].copy_from_slice(&data);
     if lpNumberOfBytesRead != 0 {
@@ -656,4 +697,31 @@ pub fn OpenEventA(
 #[win32_derive::dllexport]
 pub fn DisableThreadLibraryCalls(_ctx: &mut Context, _hLibModule: u32) -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mapped;
+
+    fn m(addr: u32, size: u32) -> runtime::Mapping {
+        runtime::Mapping {
+            addr,
+            size,
+            ..Default::default()
+        }
+    }
+
+    /// A range is readable only if mappings cover all of it, across adjacent ones too.
+    #[test]
+    fn mapped_ranges() {
+        let ms = [m(0x10000, 0x1000), m(0x11000, 0x2000), m(0x20000, 0x1000)];
+        assert!(mapped(&ms, 0x10000, 0x1000));
+        assert!(mapped(&ms, 0x10800, 0x2000)); // across two adjacent mappings
+        assert!(mapped(&ms, 0x20000, 0)); // nothing to read
+        assert!(!mapped(&ms, 0x12800, 0x1000)); // runs into the gap
+        assert!(!mapped(&ms, 0x0, 0x10)); // the null page
+        assert!(!mapped(&ms, 0x1f000, 0x2000)); // starts in the gap
+        assert!(!mapped(&ms, 0x20800, 0x1000)); // past the last one
+        assert!(!mapped(&ms, 0xffff_f000, 0x2000)); // past 4 GB
+    }
 }

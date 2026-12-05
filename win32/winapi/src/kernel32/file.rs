@@ -51,7 +51,7 @@ pub fn set_startup_dir() {
         return;
     };
     initial_cwd();
-    if let Err(err) = host::fs::set_current_dir(&resolve_path(&dir)) {
+    if let Err(err) = host::fs::set_current_dir(&resolve_real(&dir)) {
         log::warn!("THESEUS_CWD={dir}: {err}");
     }
 }
@@ -90,7 +90,18 @@ pub fn drive_letter(path: &str) -> Option<u8> {
 
 /// Resolve a Windows-style path against the host filesystem, ignoring case
 /// (game data files and the paths that reference them often disagree on it).
+/// A file THESEUS_OVERLAY shadows resolves to the overlay's copy (see `overlay`).
 pub fn resolve_path(path: &str) -> std::path::PathBuf {
+    let real = resolve_real(path);
+    match overlay() {
+        Some(ov) => shadow(ov, initial_cwd(), &real).unwrap_or(real),
+        None => real,
+    }
+}
+
+/// resolve_path in the real tree only, without THESEUS_OVERLAY: for directories, which the
+/// overlay never replaces (the current directory, a directory to list).
+pub fn resolve_real(path: &str) -> std::path::PathBuf {
     let mut path = path.replace('\\', "/");
     // The CD-ROM's root is a directory of C:.
     if let Some(cd) = cdrom().filter(|cd| drive_letter(&path) == Some(cd.letter)) {
@@ -131,24 +142,55 @@ pub fn resolve_path(path: &str) -> std::path::PathBuf {
         }
         result = direct; // may not exist, e.g. a file about to be created
     }
-    // THESEUS_OVERLAY: serve a shadowing file from the overlay directory when one exists at the
-    // same path (relative to the C: root), leaving the real files untouched. See `overlay`.
-    if let Some(ov) = overlay() {
-        if let Ok(rel) = result.strip_prefix(initial_cwd()) {
-            let shadow = ov.join(rel);
-            if host::fs::exists(&shadow) {
-                return shadow;
-            }
-        }
-    }
     result
 }
 
+/// The overlay's file standing in for `real` (a path under the C: root `root`), if the overlay
+/// `ov` has a regular file at the same relative path. Directories are never shadowed: one
+/// overlaid file mustn't hide the rest of its real directory.
+fn shadow(
+    ov: &std::path::Path,
+    root: &std::path::Path,
+    real: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let path = ov.join(real.strip_prefix(root).ok()?);
+    (host::fs::exists(&path) && !host::fs::is_dir(&path)).then_some(path)
+}
+
+/// The entries of the real directory `dir`, merged with those of the overlay's directory at the
+/// same path (`overlay`: the overlay and the C: root) when it has one: an overlay file replaces
+/// the real entry of the same name (ignoring case), and names only the overlay has are added.
+fn list_dir(
+    dir: &std::path::Path,
+    overlay: Option<(&std::path::Path, &std::path::Path)>,
+) -> Vec<host::fs::DirEntry> {
+    let mut entries = host::fs::read_dir(dir).unwrap_or_default();
+    let ov_dir = overlay.and_then(|(ov, root)| {
+        let path = ov.join(dir.strip_prefix(root).ok()?);
+        host::fs::is_dir(&path).then_some(path)
+    });
+    for o in ov_dir
+        .and_then(|d| host::fs::read_dir(&d).ok())
+        .unwrap_or_default()
+    {
+        match entries
+            .iter_mut()
+            .find(|e| e.name.eq_ignore_ascii_case(&o.name))
+        {
+            Some(e) if !o.is_dir => *e = o,
+            Some(_) => {} // a directory in both: the real one
+            None => entries.push(o),
+        }
+    }
+    entries
+}
+
 /// THESEUS_OVERLAY=<host dir>: a directory that shadows the guest filesystem. A path that
-/// resolves under the C: root is served from `<overlay>/<path relative to C:>` when a file
-/// exists there, so substitute files (e.g. smaller or patched assets) can be supplied without
-/// touching the program's own data. None (unset, or the directory missing) disables it. Only
-/// paths an existing overlay file shadows are affected; everything else resolves as normal.
+/// resolves under the C: root is served from `<overlay>/<path relative to C:>` when a regular
+/// file exists there, so substitute files (e.g. smaller or patched assets) can be supplied
+/// without touching the program's own data. None (unset, or the directory missing) disables it.
+/// Only files are shadowed: directories, and so the current directory, stay in the real tree,
+/// and a directory listing shows the real entries merged with the overlay's (`list_dir`).
 fn overlay() -> Option<&'static std::path::Path> {
     static OVERLAY: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     OVERLAY
@@ -477,7 +519,7 @@ pub(crate) fn current_dir_win() -> String {
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    let path = resolve_path(&name);
+    let path = resolve_real(&name);
     match host::fs::set_current_dir(&path) {
         Ok(()) => true,
         Err(err) => {
@@ -601,19 +643,17 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
         None => (".", &pattern[..]),
     };
-    let dir = resolve_path(dir);
+    let dir = resolve_real(dir);
     let mut entries = Vec::new();
-    if let Ok(dir_entries) = host::fs::read_dir(&dir) {
-        for entry in dir_entries {
-            if !wildcard_match(file_pattern.as_bytes(), entry.name.as_bytes()) {
-                continue;
-            }
-            entries.push(FindEntry {
-                name: entry.name,
-                size: entry.len,
-                is_dir: entry.is_dir,
-            });
+    for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
+        if !wildcard_match(file_pattern.as_bytes(), entry.name.as_bytes()) {
+            continue;
         }
+        entries.push(FindEntry {
+            name: entry.name,
+            size: entry.len,
+            is_dir: entry.is_dir,
+        });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     if entries.is_empty() {
@@ -652,7 +692,51 @@ pub fn FindClose(_ctx: &mut Context, hFindFile: crate::HANDLE) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::wildcard_match;
+    use super::{list_dir, shadow, wildcard_match};
+
+    /// THESEUS_OVERLAY shadows files only: a directory holding one overlaid file still resolves
+    /// to the real one, and listing it shows the real files, the overlay's copy in place of the
+    /// real one it shadows, and the files only the overlay has.
+    #[test]
+    fn overlay_shadows_files_not_directories() {
+        let base = std::env::temp_dir().join(format!("theseus-overlay-{}", std::process::id()));
+        let (root, ov) = (base.join("c"), base.join("ov"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(root.join("Data/Maps")).unwrap();
+        std::fs::create_dir_all(ov.join("Data/Maps")).unwrap();
+        std::fs::write(root.join("Data/a.txt"), b"real a").unwrap();
+        std::fs::write(root.join("Data/b.txt"), b"real b").unwrap();
+        std::fs::write(ov.join("Data/B.TXT"), b"overlay b, longer").unwrap();
+        std::fs::write(ov.join("Data/c.txt"), b"c").unwrap();
+
+        assert_eq!(shadow(&ov, &root, &root.join("Data")), None);
+        assert_eq!(shadow(&ov, &root, &root.join("Data/Maps")), None);
+        assert_eq!(shadow(&ov, &root, &root.join("Data/a.txt")), None);
+        assert_eq!(
+            shadow(&ov, &root, &root.join("Data/B.TXT")),
+            Some(ov.join("Data/B.TXT"))
+        );
+        // Outside the C: root: nothing to shadow.
+        assert_eq!(shadow(&ov, &root, &base.join("elsewhere")), None);
+
+        let mut got: Vec<_> = list_dir(&root.join("Data"), Some((&ov, &root)))
+            .into_iter()
+            .map(|e| (e.name.to_ascii_lowercase(), e.is_dir, e.len))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("a.txt".into(), false, 6),
+                ("b.txt".into(), false, 17),
+                ("c.txt".into(), false, 1),
+                ("maps".into(), true, got[3].2),
+            ]
+        );
+        // Without an overlay, only the real entries.
+        assert_eq!(list_dir(&root.join("Data"), None).len(), 3);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn wildcards() {
