@@ -94,13 +94,16 @@ async function run(start: StartMessage) {
   // ~90 MB more of the renderer for the whole run once a module is under ~80 MB (Blood Money's
   // 66 MB; 89 MB didn't), and nothing of it compiling from bytes (it loses Chrome's code cache for
   // return visits; JavaScriptCore compiles from bytes as fast).
-  const source = start.split ? (await wasmResponse(name)).arrayBuffer() : wasmResponse(name);
+  const source = await (start.split ? (await wasmResponse(name)).arrayBuffer() : wasmResponse(name));
   let exports: any;
   try {
-    exports = await exe.default({ module_or_path: await source, memory });
+    exports = await exe.default({ module_or_path: source, memory });
   } finally {
     Object.assign(WebAssembly, { instantiateStreaming, instantiate });
   }
+  // The bytes, compiled: free them now (transfer detaches them), not whenever this worker's
+  // JavaScript next collects garbage, which a worker running the program rarely does.
+  if (source instanceof ArrayBuffer) (source as any).transfer?.(0);
   // Code split out of the module (SplitCode). A split module without its list (the page found no
   // <name>.split.json) would trap at its first DLL's code: say why now.
   if (!start.split && wasmModule && WebAssembly.Module.customSections(wasmModule, "theseus.split").length) {
@@ -239,6 +242,7 @@ class SplitCode {
     // A copy: a module compiles from unshared memory.
     const bytes = new Uint8Array(this.memory.buffer, Atomics.load(words, 2 * i), len).slice();
     const module = new WebAssembly.Module(bytes);
+    (bytes.buffer as any).transfer?.(0); // freed now (see run)
     this.instances[i] = new WebAssembly.Instance(module, { [this.info.imports]: this.exports });
     console.log(`${m.file}: compiled and instantiated in ${Math.round(performance.now() - begin)} ms (${this.where})`);
   }
