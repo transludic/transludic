@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::LazyLock};
 
-use runtime::Context;
+use runtime::{Cont, Context};
 
 use crate::{
     POINT, Ptr,
@@ -29,6 +29,7 @@ pub enum WM {
     CHAR = 0x102,
     SYSKEYDOWN = 0x104,
     SYSKEYUP = 0x105,
+    TIMER = 0x113,
     MOUSEMOVE = 0x200,
     LBUTTONDOWN = 0x201,
     LBUTTONUP = 0x202,
@@ -483,6 +484,17 @@ pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     let msg = lpMsg.read(&ctx.memory).unwrap();
     let hwnd = msg.hwnd.to_raw();
+    // A SetTimer callback: TIMERPROC(hwnd, WM_TIMER, id, time) instead of the window procedure.
+    if msg.message == WM::TIMER as u32
+        && msg.lParam != 0
+        && super::misc::timer_proc(hwnd, msg.wParam) == Some(msg.lParam)
+    {
+        ctx.call_guest(
+            Cont(Context::enter_func, msg.lParam),
+            &[hwnd, msg.message, msg.wParam, msg.time],
+        );
+        return 0;
+    }
     let ret = if state().windows.borrow().windows.contains_key(&hwnd) {
         super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
     } else {
@@ -606,6 +618,23 @@ fn peek_message(
 
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
+    // SetTimer's WM_TIMERs, when nothing else is waiting.
+    let timers = super::misc::due_timers(queue.messages.is_empty(), |hwnd, id| {
+        queue
+            .messages
+            .iter()
+            .any(|m| m.message == WM::TIMER as u32 && m.hwnd.to_raw() == hwnd && m.wParam == id)
+    });
+    for (hwnd, id, proc_, time) in timers {
+        queue.messages.push_back(MSG {
+            hwnd: HWND::from_raw(hwnd),
+            message: WM::TIMER as u32,
+            wParam: id,
+            lParam: proc_,
+            time,
+            pt: POINT::default(),
+        });
+    }
     // Filters: a message range (0, 0 = all) and a window (null = any, -1 = thread messages).
     // Games use them, e.g. UE1 collects WM_MOUSEMOVE separately before reading keys.
     let unfiltered = wMsgFilterMin == 0 && wMsgFilterMax == 0;
