@@ -561,15 +561,25 @@ pub(crate) fn exit_thread() -> ! {
 /// modules in THESEUS_SPLIT ("m00,m01,..."; the order numbers them) and mounts each as the file
 /// /theseus-split/<name>.wasm. A module's bytes, once read, are kept here for every worker: the
 /// address and length of module i at SPLIT_BYTES[2i] and [2i+1] (the length stored last), which
-/// web/worker.ts reads from shared memory (split_registry) without calling into the program, as a
-/// worker that meets a split function first does in the middle of guest code.
+/// web/worker.ts reads from shared memory (split_registry) when it instantiates the module.
 const SPLIT_MAX: usize = 64;
 static SPLIT_BYTES: [AtomicU32; 2 * SPLIT_MAX] = [const { AtomicU32::new(0) }; 2 * SPLIT_MAX];
 static SPLIT_READ: Mutex<()> = Mutex::new(());
 
-fn split_index(name: &str) -> Option<usize> {
-    let list = host::env_var("THESEUS_SPLIT")?;
-    list.split(',')
+std::thread_local! {
+    /// The split modules instantiated in this worker (bit i: module i).
+    static SPLIT_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn split_names() -> Vec<String> {
+    host::env_var("THESEUS_SPLIT")
+        .map(|l| l.split(',').map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn code_module_index(name: &str) -> Option<usize> {
+    split_names()
+        .iter()
         .position(|n| n.eq_ignore_ascii_case(name))
         .filter(|&i| i < SPLIT_MAX)
 }
@@ -580,9 +590,7 @@ fn split_read(i: usize) -> bool {
     if SPLIT_BYTES[2 * i + 1].load(Ordering::Acquire) != 0 {
         return true;
     }
-    let Some(name) =
-        host::env_var("THESEUS_SPLIT").and_then(|l| l.split(',').nth(i).map(str::to_string))
-    else {
+    let Some(name) = split_names().into_iter().nth(i) else {
         return false;
     };
     let path = format!("/theseus-split/{name}.wasm");
@@ -604,18 +612,20 @@ fn split_read(i: usize) -> bool {
     }
 }
 
-pub(crate) fn load_code_module(name: &str) {
-    let Some(i) = split_index(name) else {
+pub(crate) fn load_code_module(i: usize) {
+    if i >= SPLIT_MAX || SPLIT_HERE.get() & (1 << i) != 0 {
         return;
-    };
+    }
     let begin = now_ms();
     if !split_read(i) {
+        // Its code can't run here: calling it will trap (a null table slot).
         return;
     }
     let read = now_ms();
     theseus_code_module(i as u32);
+    SPLIT_HERE.set(SPLIT_HERE.get() | 1 << i);
     log::info!(
-        "{name}: code module loaded in {:.0} ms (read {:.0} ms, compiled and instantiated {:.0} ms)",
+        "code module {i}: loaded in {:.0} ms (read {:.0} ms, compiled and instantiated {:.0} ms)",
         now_ms() - begin,
         read - begin,
         now_ms() - read
@@ -628,16 +638,10 @@ pub fn split_registry() -> u32 {
     SPLIT_BYTES.as_ptr() as u32
 }
 
-/// Read split module `i` for a worker that needs it before its LoadLibrary read it (not
-/// expected: a module's code runs only after it's loaded). False if it can't be read.
-#[wasm_bindgen]
-pub fn split_read_module(i: u32) -> bool {
-    (i as usize) < SPLIT_MAX && split_read(i as usize)
-}
-
 #[wasm_bindgen]
 extern "C" {
-    /// web/worker.ts: compile and instantiate split module `i` in this worker.
+    /// web/worker.ts: compile and instantiate split module `i` in this worker, from its bytes
+    /// in SPLIT_BYTES.
     fn theseus_code_module(i: u32);
 }
 

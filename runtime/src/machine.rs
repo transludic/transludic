@@ -192,6 +192,18 @@ pub fn set_follow_thunks(on: bool) {
 }
 
 /// Code indexes of `Context::funcs` and `Context::blocks` (codemap.rs).
+/// Translated code a thread must get ready before it first enters it: `hook(addr)` runs before
+/// a thread's first call into [lo, hi) through each of its function-cache slots (set_code_hook).
+static CODE_HOOK: OnceLock<(u32, u32, fn(u32))> = OnceLock::new();
+
+/// Code in [lo, hi) may not be callable yet in a thread (on the web, a DLL's translated code
+/// in a wasm module of its own, which each worker instantiates: winapi program.rs): `hook(addr)`
+/// makes it so before a thread enters code there. Set once, before the program runs; on a
+/// function-cache miss, so it costs a range check there and nothing on the cached path.
+pub fn set_code_hook(lo: u32, hi: u32, hook: fn(u32)) {
+    let _ = CODE_HOOK.set((lo, hi, hook));
+}
+
 static FUNCS_INDEX: OnceLock<(usize, Index)> = OnceLock::new();
 static BLOCKS_INDEX: OnceLock<(usize, Index)> = OnceLock::new();
 
@@ -296,6 +308,11 @@ impl Context {
             }
         }
         let (f, entry) = self.follow_thunks(addr, self.find_func(addr)?);
+        if let Some(&(lo, hi, hook)) = CODE_HOOK.get() {
+            if (lo..hi).contains(&entry) {
+                hook(entry);
+            }
+        }
         self.func_cache[slot] = (addr, Some(Target::Func(f, entry)));
         Some((f, entry))
     }

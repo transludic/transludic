@@ -3,13 +3,16 @@
 A layout program's DLLs that the game loads one at a time (Blood Money's mission scripts) don't
 need to be in the module the page compiles at start. Binaryen's wasm-split (--multi-split) moves
 each such DLL's functions into a module of its own, `<name>.<dll>.wasm` beside the program's; the
-program's module keeps everything else, all the static data (the code map included: its function
-pointers are slots of the program's table, which stay where they are) and a placeholder for each
-function moved out. The page (web/worker.ts) gives the placeholders as imports: the first call
-of one, in a worker, instantiates that DLL's module there on the same memory and tables (its
-element segment replaces the placeholders), then calls on. The program instantiates a DLL's
-module itself at LoadLibrary (winapi program.rs, host load_code_module), reading it as the file
-/theseus-split/<dll>.wasm, which the page lists among the game's files (OPFS, offline).
+program's module keeps everything else and all the static data. The code map's function
+pointers are slots of the program's table, which stay where they are: a slot of a function moved
+out holds a trampoline that calls through a second table, whose slots are empty (null) until the
+DLL's module is instantiated on the same memory and tables (its element segment fills them).
+No placeholders (wasm-split's imports that would load a module on their first call): 20,000
+imported functions cost ~20 MB per instance, in every worker. Instead the program loads a DLL's
+module before any thread enters its code: at LoadLibrary (winapi program.rs), and in every other
+thread before it first calls into the DLL's address range (runtime set_code_hook), reading it as
+the file /theseus-split/<dll>.wasm, which the page lists among the game's files (OPFS, offline),
+and web/worker.ts compiles and instantiates it.
 
 Which functions go where is decided by their names (the names section: wasm-opt -g keeps it):
 a function whose Rust path starts with a crate the pattern matches goes to the module named by
@@ -17,11 +20,11 @@ the pattern's first group, e.g. 'hbm_(m\\d\\d|hideout)\\[[0-9a-f]+\\]::generated
 (hbm_m00[<hash>]::generated::part_03::f_10d1000: the translated code, not the crate's init, which
 runs at startup).
 
-Writes <name>.split.json beside the module: the build's id (in the import namespaces, so a
-program module and DLL modules of different builds refuse to link instead of calling the wrong
-functions), the namespaces, the placeholders' table (its export name) and each module's file,
-size and hash (the first 16 hex digits of its SHA-256, as tools/web_index.py: the page's files
-are kept by it).
+Writes <name>.split.json beside the module: the build's id (also in a custom section of the
+program's module, "theseus.split", which the page checks, and in the namespace the DLL modules
+import from: pieces of different builds refuse to run instead of calling the wrong functions),
+and each module's file, size and hash (the first 16 hex digits of its SHA-256, as
+tools/web_index.py: the page's files are kept by it).
 
 Usage: python3 web/wasm_split.py <module.wasm> <pattern> [wasm-split binary]
 """
@@ -80,56 +83,6 @@ def function_names(d):
             p += size
 
 
-def limits(d, p):
-    flags, p = leb(d, p)
-    _, p = leb(d, p)
-    if flags & 1:
-        _, p = leb(d, p)
-    return p
-
-
-def imports_exports(d):
-    """[(module, field, kind, type index or None)], [(name, kind, index)], [func types]."""
-    imports, exports, types = [], [], []
-    for sid, a, _ in sections(d):
-        if sid == 1:
-            count, p = leb(d, a)
-            for _ in range(count):
-                assert d[p] == 0x60, "only plain function types are handled"
-                n, p = leb(d, p + 1)
-                params = bytes(d[p : p + n])
-                p += n
-                n, p = leb(d, p)
-                results = bytes(d[p : p + n])
-                p += n
-                types.append((params, results))
-        elif sid == 2:
-            count, p = leb(d, a)
-            for _ in range(count):
-                m, p = name(d, p)
-                f, p = name(d, p)
-                kind = d[p]
-                p += 1
-                t = None
-                if kind == 0:
-                    t, p = leb(d, p)
-                elif kind == 1:
-                    p = limits(d, p + 1)
-                elif kind == 2:
-                    p = limits(d, p)
-                elif kind == 3:
-                    p += 2
-                imports.append((m, f, kind, t))
-        elif sid == 7:
-            count, p = leb(d, a)
-            for _ in range(count):
-                f, p = name(d, p)
-                kind = d[p]
-                idx, p = leb(d, p + 1)
-                exports.append((f, kind, idx))
-    return imports, exports, types
-
-
 def short_hash(data):
     return hashlib.sha256(data).hexdigest()[:16]
 
@@ -149,9 +102,7 @@ def main():
         print(f"{path}: no function matches {pattern.pattern}; not split", file=sys.stderr)
         return
     build = short_hash(data + pattern.pattern.encode())[:8]
-    # (wasm-split names a module's placeholder namespace <prefix>.<module>.)
-    imports_ns, placeholder_prefix = f"primary.{build}", f"split.{build}"
-    placeholder_ns = placeholder_prefix + "."
+    imports_ns = f"primary.{build}"
     with tempfile.TemporaryDirectory() as tmp:
         manifest = os.path.join(tmp, "manifest")
         with open(manifest, "w") as f:
@@ -160,21 +111,15 @@ def main():
         primary = os.path.join(tmp, "primary.wasm")
         subprocess.run(
             [tool, "--multi-split", "-g", "--manifest", manifest, "--out-prefix", os.path.join(tmp, "s_"),
-             "-o", primary, "--placeholdermap", "--import-namespace", imports_ns,
-             "--placeholder-namespace-prefix", placeholder_prefix, "--enable-threads", "--enable-bulk-memory",
+             "-o", primary, "--no-placeholders", "--import-namespace", imports_ns, "--enable-threads", "--enable-bulk-memory",
              "--enable-mutable-globals", "--enable-nontrapping-float-to-int", "--enable-sign-ext",
              "--enable-simd", "--enable-reference-types", "--enable-multivalue", path],
             check=True,
         )
-        # The placeholders' table: the map's first line, "table <index>".
-        table_index = int(open(primary + ".placeholders").readline().split()[1])
+        # The build's id, for the page to check (a custom section: id 0, size, name, payload).
         pdata = open(primary, "rb").read()
-        imports, exports, types = imports_exports(pdata)
-        table = next(n for n, kind, idx in exports if kind == 1 and idx == table_index)
-        # A placeholder is called from JavaScript (worker.ts): no v128 in its signature.
-        for m, f, kind, t in imports:
-            if m.startswith(placeholder_ns) and 0x7B in types[t][0] + types[t][1]:
-                sys.exit(f"{path}: placeholder {m}.{f} has a v128 parameter or result; can't split")
+        section = b"\x0dtheseus.split" + build.encode()
+        pdata += b"\x00" + bytes([len(section)]) + section
         modules = []
         for mod in sorted(groups):
             sdata = open(os.path.join(tmp, f"s_{mod}.wasm"), "rb").read()
@@ -185,7 +130,7 @@ def main():
                             "functions": len(groups[mod])})
         with open(path, "wb") as f:
             f.write(pdata)
-    info = {"build": build, "imports": imports_ns, "placeholders": placeholder_ns, "table": table, "modules": modules}
+    info = {"build": build, "imports": imports_ns, "modules": modules}
     with open(os.path.join(out_dir, f"{stem}.split.json"), "w") as f:
         json.dump(info, f, indent=1)
     moved = sum(m["size"] for m in modules)

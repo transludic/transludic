@@ -296,16 +296,27 @@ pub fn spawn_thread(name: String, f: Box<dyn FnOnce() + Send>) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
-/// A module of the program (a DLL, by its file stem: "m00") is about to run its code for the
-/// first time (LoadLibrary, before its DllMain). On the web its translated code may live in a wasm
-/// module of its own (build-wasm.sh splits it out of the program's: web/wasm_split.py), which is
-/// read, compiled and instantiated here, in this worker; other workers instantiate it when they
-/// first call into it. Natively, and for code that isn't split, nothing to do.
-pub fn load_code_module(name: &str) {
+/// On the web, a DLL's translated code may be a wasm module of its own (build-wasm.sh splits it
+/// out of the program's: web/wasm_split.py), which every worker that runs the code instantiates
+/// (code_module_index, load_code_module). Natively, and for code that isn't split, there's none:
+/// the index of the module named so (a DLL's file stem: "m00"), if it's split.
+pub fn code_module_index(name: &str) -> Option<usize> {
     #[cfg(target_family = "wasm")]
-    wasm::load_code_module(name);
+    return wasm::code_module_index(name);
     #[cfg(not(target_family = "wasm"))]
-    let _ = name;
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Make split code module `index` (code_module_index) callable in this thread: read it (once
+/// for all threads), compile and instantiate it in this worker (once per worker).
+pub fn load_code_module(index: usize) {
+    #[cfg(target_family = "wasm")]
+    wasm::load_code_module(index);
+    #[cfg(not(target_family = "wasm"))]
+    let _ = index;
 }
 
 /// End the calling thread (not the first) from anywhere in its stack, without returning. Its

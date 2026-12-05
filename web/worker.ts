@@ -87,19 +87,26 @@ async function run(start: StartMessage) {
   // dependency of this worker.)
   const { instantiateStreaming, instantiate } = WebAssembly;
   const keep = (r: WebAssembly.WebAssemblyInstantiatedSource) => ((wasmModule = r.module), r);
-  // Code split out of the module (SplitCode): its placeholders are imports too.
-  split = start.split ? new SplitCode(start.split, name, memory, "program worker") : undefined;
-  const more = (imports: any) => (split ? { ...imports, ...split.imports() } : imports);
-  WebAssembly.instantiateStreaming = (source, imports) => instantiateStreaming(source, more(imports)).then(keep);
+  WebAssembly.instantiateStreaming = (source, imports) => instantiateStreaming(source, imports).then(keep);
   (WebAssembly as any).instantiate = (bytes: any, imports: any) =>
-    instantiate(bytes, more(imports)).then((r: any) => (r instanceof WebAssembly.Instance ? r : keep(r)));
+    instantiate(bytes, imports).then((r: any) => (r instanceof WebAssembly.Instance ? r : keep(r)));
+  // A program with split code compiles from its bytes, not while they stream in: Chrome then holds
+  // ~90 MB more of the renderer for the whole run once a module is under ~80 MB (Blood Money's
+  // 66 MB; 89 MB didn't), and nothing of it compiling from bytes (it loses Chrome's code cache for
+  // return visits; JavaScriptCore compiles from bytes as fast).
+  const source = start.split ? (await wasmResponse(name)).arrayBuffer() : wasmResponse(name);
   let exports: any;
   try {
-    exports = await exe.default({ module_or_path: wasmResponse(name), memory });
+    exports = await exe.default({ module_or_path: await source, memory });
   } finally {
     Object.assign(WebAssembly, { instantiateStreaming, instantiate });
   }
-  split?.attach(exports, exe);
+  // Code split out of the module (SplitCode). A split module without its list (the page found no
+  // <name>.split.json) would trap at its first DLL's code: say why now.
+  if (!start.split && wasmModule && WebAssembly.Module.customSections(wasmModule, "theseus.split").length) {
+    throw new Error(`${name}: its code is split into modules, but ${name}.split.json wasn't found beside it`);
+  }
+  split = start.split ? new SplitCode(start.split, name, memory, "program worker", exports, wasmModule) : undefined;
   diag("wasm instantiated", { ms: Math.round(performance.now() - begin) });
   // ?parkthreads=N: N idle thread workers on this module, to measure what each costs.
   for (let i = 0; i < (start.park ?? 0); i++) (self as any).send_to_host("spawn_thread", [0, `parked ${i}`], 0);
@@ -181,22 +188,8 @@ async function runThread(start: ThreadStart) {
   Object.defineProperty(performance, "timeOrigin", { value: origin });
   const exe = await importGlue(name);
   // Its own shadow stack (1 MB, as the program worker's) and TLS block, in the shared memory.
-  // With split code, the placeholders' imports go to the glue's instantiation too.
-  split = start.split ? new SplitCode(start.split, name, memory, "thread worker") : undefined;
-  const { Instance } = WebAssembly;
-  if (split) {
-    const imports = split.imports();
-    (WebAssembly as any).Instance = function (m: WebAssembly.Module, i: any) {
-      return new Instance(m, { ...i, ...imports });
-    };
-  }
-  let wasm: any;
-  try {
-    wasm = exe.initSync({ module, memory, thread_stack_size: THREAD_STACK });
-  } finally {
-    (WebAssembly as any).Instance = Instance;
-  }
-  split?.attach(wasm, exe);
+  const wasm = exe.initSync({ module, memory, thread_stack_size: THREAD_STACK });
+  split = start.split ? new SplitCode(start.split, name, memory, "thread worker", wasm) : undefined;
   [program, programMemory] = [exe, memory];
   self.postMessage({ func: "thread_started", args: [], retAddr: 0 });
   // ?parkthreads (a measurement): an instance that runs nothing and stays.
@@ -215,48 +208,24 @@ async function runThread(start: ThreadStart) {
 let split: SplitCode | undefined;
 
 /** A program module's code split into modules of their own (build-wasm.sh, web/wasm_split.py;
- * its `<name>.split.json`): a DLL's translated functions, which the program's module has as
- * placeholders, imports from a namespace per DLL whose fields are the functions' slots in a
- * table. A DLL's module is instantiated in a worker on the same memory and tables, which puts its
- * functions in those slots: in the worker that loads the DLL (the program asks, through
- * theseus_code_module, at LoadLibrary), and in any other worker when it first calls one of them
- * (a placeholder). The bytes are in the program's memory, where the program put them when it read
- * the DLL's module (host load_code_module): found through split_registry without calling into the
- * program, since a placeholder runs in the middle of guest code. Tables are per instance, so
- * each worker instantiates the modules it uses; nothing is unloaded. */
+ * its `<name>.split.json`): a DLL's translated functions, whose slots in the program's tables
+ * are empty until the DLL's module is instantiated on the same memory and tables in that worker
+ * (tables are per instance). The program asks for it (theseus_code_module, host's
+ * load_code_module) before a thread first runs the DLL's code: at LoadLibrary, and in any other
+ * thread before it enters the DLL's code. It has read the module's bytes by then (as one of the
+ * program's files), into its memory, where split_registry says. Nothing is unloaded. */
 class SplitCode {
   private instances: (WebAssembly.Instance | undefined)[] = [];
-  private exports: any;
-  private glue: any;
-  private registry = 0;
+  private registry: number;
 
-  constructor(private info: SplitInfo, private program: string, private memory: WebAssembly.Memory, private where: string) {}
-
-  /** The placeholders' imports, for the program module's instantiation. */
-  imports(): Record<string, object> {
-    const namespaces: Record<string, object> = {};
-    this.info.modules.forEach((m, i) => {
-      namespaces[this.info.placeholders + m.name] = new Proxy({}, {
-        get: (_, field) => (typeof field === "string" ? (...args: unknown[]) => this.call(i, Number(field), args) : undefined),
-      });
-    });
-    return namespaces;
-  }
-
-  /** The program's instance in this worker (its exports, and its glue module) is ready. */
-  attach(exports: any, glue: any) {
-    this.exports = exports;
-    this.glue = glue;
-    this.registry = glue.split_registry();
+  constructor(private info: SplitInfo, program: string, private memory: WebAssembly.Memory, private where: string, private exports: any, module?: WebAssembly.Module) {
+    // The program module's build (a custom section wasm_split.py adds) must be the modules'.
+    const id = module && WebAssembly.Module.customSections(module, "theseus.split")[0];
+    if (module && (!id || new TextDecoder().decode(id) !== info.build)) {
+      throw new Error(`${program}: its code modules (${info.build}) aren't from its module's build: reload, or rebuild it`);
+    }
+    this.registry = exports.split_registry() >>> 0;
     (self as any).theseus_code_module = (i: number) => this.load(i);
-  }
-
-  /** Placeholder `slot` of module `i` was called with `args`: load the module, call the function. */
-  private call(i: number, slot: number, args: unknown[]): unknown {
-    // Loaded, its functions replaced the placeholders: one called now means they didn't.
-    if (this.instances[i]) throw new Error(`${this.info.modules[i]!.file}: placeholder ${slot} called after loading`);
-    this.load(i);
-    return (this.exports[this.info.table] as WebAssembly.Table).get(slot)(...args);
   }
 
   /** Instantiate module `i` in this worker (once). */
@@ -264,36 +233,22 @@ class SplitCode {
     if (this.instances[i]) return;
     const m = this.info.modules[i]!;
     const begin = performance.now();
-    let [ptr, len] = this.bytes(i);
-    if (!len) {
-      // Code of a DLL the program hasn't loaded: read it now (it calls into the program).
-      console.warn(`${m.file}: called before its DLL was loaded`);
-      this.glue.split_read_module(i);
-      [ptr, len] = this.bytes(i);
-      if (!len) throw new Error(`${this.program}: couldn't read the code module ${m.file}`);
-    }
-    // A copy: a module compiles from unshared memory.
-    const module = new WebAssembly.Module(new Uint8Array(this.memory.buffer, ptr, len).slice());
-    this.instances[i] = new WebAssembly.Instance(module, { [this.info.imports]: this.exports });
-    console.log(`${m.file}: compiled and instantiated in ${Math.round(performance.now() - begin)} ms (${this.where})`);
-  }
-
-  /** Where the program keeps module i's bytes, [0, 0] if it hasn't read them. */
-  private bytes(i: number): [number, number] {
     const words = new Uint32Array(this.memory.buffer, this.registry, 2 * (i + 1));
     const len = Atomics.load(words, 2 * i + 1);
-    return [Atomics.load(words, 2 * i), len];
+    if (!len) throw new Error(`${m.file}: not read`);
+    // A copy: a module compiles from unshared memory.
+    const bytes = new Uint8Array(this.memory.buffer, Atomics.load(words, 2 * i), len).slice();
+    const module = new WebAssembly.Module(bytes);
+    this.instances[i] = new WebAssembly.Instance(module, { [this.info.imports]: this.exports });
+    console.log(`${m.file}: compiled and instantiated in ${Math.round(performance.now() - begin)} ms (${this.where})`);
   }
 }
 
 /** A program's `<name>.split.json` (web/wasm_split.py). */
 export interface SplitInfo {
-  /** The namespace the modules import the program's exports from, and the prefix of the
-   * placeholders' namespaces (both carry the build's id). */
+  /** The build's id, and the namespace the modules import the program's exports from. */
+  build: string;
   imports: string;
-  placeholders: string;
-  /** The export name of the placeholders' table. */
-  table: string;
   modules: { name: string; file: string; size: number; hash: string }[];
 }
 
