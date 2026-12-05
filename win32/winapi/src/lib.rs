@@ -51,6 +51,7 @@ mod resample;
 pub mod sdl2;
 pub mod setupapi;
 pub mod shell32;
+pub(crate) mod stuck;
 pub mod tapi32;
 pub mod trace;
 pub mod user32;
@@ -342,6 +343,10 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
     crash::set_context(ctx);
+    stuck::start();
+    runtime::interrupt::set_spin_hook(|| {
+        gil::yield_now();
+    });
     kernel32::init_static_tls(ctx, &[exe.image_base]);
     kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
     ctx.call_guest(exe.entry_point, &[]);

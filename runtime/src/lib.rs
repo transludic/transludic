@@ -1,4 +1,5 @@
 mod callprof;
+pub use interrupt::spin_wait;
 mod code_copy;
 mod codemap;
 mod coverage;
