@@ -24,12 +24,30 @@ impl State {
         let image_base = self.image_base;
         Some(&ctx.memory[image_base + span.start..image_base + span.end])
     }
+
+    /// find_resource in module `hmodule`: the exe's (0 or its base), or another module of the
+    /// program's (a DLL holding resources, e.g. Halo's Strings.dll).
+    pub fn find_resource_in<'ctx>(
+        &self,
+        ctx: &'ctx Context,
+        hmodule: u32,
+        typ: exe::ResourceName,
+        name: exe::ResourceName,
+    ) -> Option<&'ctx [u8]> {
+        if hmodule == 0 || hmodule == self.image_base {
+            return self.find_resource(ctx, typ, name);
+        }
+        let data = crate::program::find_by_base(hmodule)?;
+        let section = &ctx.memory[data.resources.clone()];
+        let span = exe::find_resource(section, typ, name)?;
+        Some(&ctx.memory[data.base + span.start..data.base + span.end])
+    }
 }
 
 #[win32_derive::dllexport]
 pub fn FindResourceW(
     ctx: &mut Context,
-    _hModule: HMODULE,
+    hModule: HMODULE,
     lpName: Ptr<u16>,
     lpType: Ptr<u16>,
 ) -> HRSRC {
@@ -43,7 +61,7 @@ pub fn FindResourceW(
     } else {
         exe::ResourceName::Name(&ctx.memory.read_wstr(lpType.addr))
     };
-    kernel32::find_resource_addr(ctx, name, typ)
+    kernel32::find_resource_addr(ctx, hModule, name, typ)
 }
 
 #[win32_derive::dllexport]

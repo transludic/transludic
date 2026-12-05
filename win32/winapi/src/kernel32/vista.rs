@@ -260,8 +260,13 @@ pub fn GetModuleHandleExW(
 /// Sizes of the resources found (HRSRC is the data's address).
 static RESOURCE_SIZES: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
 
-pub fn find_resource_addr(ctx: &Context, name: exe::ResourceName, typ: exe::ResourceName) -> u32 {
-    let Some(buf) = kernel32::lock().find_resource(ctx, typ, name) else {
+pub fn find_resource_addr(
+    ctx: &Context,
+    hmodule: u32,
+    name: exe::ResourceName,
+    typ: exe::ResourceName,
+) -> u32 {
+    let Some(buf) = kernel32::lock().find_resource_in(ctx, hmodule, typ, name) else {
         set_last_error(1813); // ERROR_RESOURCE_TYPE_NOT_FOUND
         return 0;
     };
@@ -272,6 +277,18 @@ pub fn find_resource_addr(ctx: &Context, name: exe::ResourceName, typ: exe::Reso
         .get_or_insert_with(HashMap::new)
         .insert(addr, buf.len() as u32);
     addr
+}
+
+/// FindResourceExA: FindResourceA's lookup (the language isn't matched: the first one found).
+#[win32_derive::dllexport]
+pub fn FindResourceExA(
+    ctx: &mut Context,
+    hModule: u32,
+    lpType: u32,
+    lpName: u32,
+    _wLanguage: u16,
+) -> u32 {
+    FindResourceA(ctx, hModule, lpName, lpType)
 }
 
 #[win32_derive::dllexport]
@@ -298,7 +315,7 @@ pub fn FindResourceA(ctx: &mut Context, hModule: u32, lpName: u32, lpType: u32) 
             .collect::<Vec<u16>>();
         exe::ResourceName::Name(memory_wstr(&typ_s))
     };
-    find_resource_addr(ctx, name, typ)
+    find_resource_addr(ctx, hModule, name, typ)
 }
 
 fn memory_wstr(units: &[u16]) -> &widestring::U16Str {
