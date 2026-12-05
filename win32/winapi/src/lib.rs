@@ -10,7 +10,7 @@ extern crate self as winapi;
 pub mod advapi32;
 pub mod bitmap_format;
 pub mod clientsdk;
-mod com;
+pub mod com;
 pub mod comctl32;
 pub mod comdlg32;
 pub mod crash;
@@ -149,6 +149,8 @@ pub use data_imports::{DATA_EXPORTS, is_data_export};
 pub use dllexport::win64_home;
 pub use dllexport::{ABIReturn, FromABIParam};
 pub use handle::{HANDLE, Handles};
+// The type of the public `kernel32::State::process_heap` (com::new_object allocates from it).
+pub use heap::Heap;
 pub use point::POINT;
 pub use ptr::Ptr;
 pub use rect::RECT;

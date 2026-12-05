@@ -1,4 +1,5 @@
-//! COM objects implemented in winapi (DirectDraw, DirectSound): their vtables.
+//! COM objects implemented in winapi (DirectDraw, DirectSound) or by a crate built on it: their
+//! vtables.
 
 use runtime::Context;
 
@@ -7,13 +8,19 @@ use crate::kernel32;
 /// A COM interface's method names in vtable order (`VTABLE_ENTRIES`), and the same qualified
 /// with the interface (`EXPORTS`, "IDirectSound::QueryInterface"): the names the methods'
 /// addresses are registered under in a program translated whole (see `new_object`).
-macro_rules! com_methods {
+///
+/// Public (`winapi::com::com_methods!`), as `new_object` is: a crate outside winapi that
+/// provides a DLL's COM-like interfaces (a game layer) declares them the same way.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __com_methods {
     ($iface:literal, [$($m:literal),* $(,)?]) => {
         pub const VTABLE_ENTRIES: &[&str] = &[$($m),*];
         pub const EXPORTS: &[&str] = &[$(concat!($iface, "::", $m)),*];
     };
 }
-pub(crate) use com_methods;
+#[doc(inline)]
+pub use __com_methods as com_methods;
 
 /// A new COM object of `dll`: a pointer to the interface's vtable.
 ///
