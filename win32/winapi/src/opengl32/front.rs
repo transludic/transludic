@@ -573,10 +573,14 @@ fn array_vertex(ctx: &Context, g: &Gl, i: u32) -> Vertex {
     if g.uv_array.enabled {
         read_array(ctx, &g.uv_array, i, &mut uv);
     }
-    let mut c = g.color;
-    if g.color_array.enabled {
+    let c = if g.color_array.enabled {
+        // A color array of 3 components has alpha 1, whatever the current color.
+        let mut c = [0., 0., 0., 1.];
         read_array(ctx, &g.color_array, i, &mut c);
-    }
+        c
+    } else {
+        g.color
+    };
     [
         pos[0], pos[1], pos[2], pos[3], uv[0], uv[1], c[0], c[1], c[2], c[3],
     ]
