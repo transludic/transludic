@@ -2211,35 +2211,88 @@ mod tests {
     }
 }
 
-/// THESEUS_D3D9_RTDUMP=<dir> with THESEUS_D3D9_TRACE: after each operation of the traced
-/// frames, write the surface drawn to as <dir>/<n>-<label>-<surface>.ppm (RGB; row 0 is the
-/// top row, as in Direct3D).
+/// THESEUS_D3D9_RTDUMP=<dir> with THESEUS_D3D9_TRACE: during the traced frames, write each
+/// surface drawn to as <dir>/<n>-<label>x<ops>-<surface>.ppm (RGB; row 0 is the top row, as in
+/// Direct3D) when the operations move on to another surface, so each run of operations on one
+/// target gives one file (`ops` of them, the last being `label`). THESEUS_D3D9_RTDUMP_ALL=1
+/// writes one file per operation instead. Float targets are read as floats and scaled by their
+/// largest value (shadow maps hold depths above 1).
 pub fn dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str) {
     static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static PENDING: Mutex<Option<(u32, String, u32)>> = Mutex::new(None);
     let Some(dir) = DIR.get_or_init(|| host::env_var("THESEUS_D3D9_RTDUMP")) else {
         return;
     };
-    if !super::tracing()
-        || surface == 0
-        || st.objects.get(&surface).is_some_and(|o| o.usage & 2 != 0)
-    {
+    let all = *ALL.get_or_init(|| host::env_var("THESEUS_D3D9_RTDUMP_ALL").is_some());
+    let tracing = super::tracing();
+    let mut pending = PENDING.lock().unwrap();
+    if all {
+        if tracing {
+            write_surface(ctx, st, dir, surface, label, 1);
+        }
+        return;
+    }
+    let same = tracing && pending.as_ref().is_some_and(|p| p.0 == surface);
+    if !same && let Some((s, l, ops)) = pending.take() {
+        write_surface(ctx, st, dir, s, &l, ops);
+    }
+    if !tracing || surface == 0 {
+        return;
+    }
+    match pending.as_mut() {
+        Some(p) => {
+            p.1 = label.to_string();
+            p.2 += 1;
+        }
+        None => *pending = Some((surface, label.to_string(), 1)),
+    }
+}
+
+fn write_surface(ctx: &Context, st: &mut State, dir: &str, surface: u32, label: &str, ops: u32) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if surface == 0 || st.objects.get(&surface).is_some_and(|o| o.usage & 2 != 0) {
         return;
     }
     let px = with(ctx, |b| {
+        let (owner, _, _) = surface_place(st, surface)?;
+        let float = matches!(
+            b.texture(ctx, st, owner)?.gl.ty,
+            format::GL_HALF_FLOAT | 0x1406 // GL_FLOAT
+        );
         let (_, (w, h)) = b.framebuffer(ctx, st, [surface, 0, 0, 0], 0)?;
-        let mut px = vec![0u8; (w * h * 4) as usize];
+        let n = (w * h) as usize;
+        let mut px = vec![0u8; n * 4];
         unsafe {
             b.gl().pixel_store_i32(PACK_ALIGNMENT, 1);
-            b.gl().read_pixels(
-                0,
-                0,
-                w as i32,
-                h as i32,
-                RGBA,
-                UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut px)),
-            );
+            if float {
+                let mut f = vec![0f32; n * 4];
+                b.gl().read_pixels(
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    RGBA,
+                    0x1406,
+                    glow::PixelPackData::Slice(Some(bytemuck_f32(&mut f))),
+                );
+                let max = f
+                    .iter()
+                    .fold(1f32, |m, &v| if v.is_finite() { m.max(v) } else { m });
+                for (o, v) in px.iter_mut().zip(&f) {
+                    *o = (v / max * 255.0).clamp(0.0, 255.0) as u8;
+                }
+            } else {
+                b.gl().read_pixels(
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    RGBA,
+                    UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut px)),
+                );
+            }
         }
         Some((px, w, h))
     })
@@ -2250,5 +2303,10 @@ pub fn dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str) {
     for p in px.chunks_exact(4) {
         ppm.extend_from_slice(&p[..3]);
     }
-    let _ = std::fs::write(format!("{dir}/{n:04}-{label}-{surface:x}.ppm"), ppm);
+    let _ = std::fs::write(format!("{dir}/{n:04}-{label}x{ops}-{surface:x}.ppm"), ppm);
+}
+
+fn bytemuck_f32(f: &mut [f32]) -> &mut [u8] {
+    // SAFETY: f32 has no invalid bit patterns and u8 has alignment 1.
+    unsafe { std::slice::from_raw_parts_mut(f.as_mut_ptr().cast::<u8>(), f.len() * 4) }
 }
