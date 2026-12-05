@@ -272,6 +272,22 @@ pub fn sampler_index(s: u32) -> usize {
 
 /// Direct3D 9's initial device state (wined3d's stateblock defaults), for CreateDevice and
 /// Reset.
+/// Every object bound to the device (each binding holds a reference; see `rebind`).
+fn bindings(st: &State) -> Vec<u32> {
+    let mut v: Vec<u32> = st.textures.values().copied().collect();
+    v.extend(st.streams.values().map(|s| s.0));
+    v.extend(st.render_targets);
+    v.extend([
+        st.depth_stencil,
+        st.indices,
+        st.vertex_declaration,
+        st.vertex_shader,
+        st.pixel_shader,
+    ]);
+    v.retain(|&o| o != 0);
+    v
+}
+
 fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
     let f = |v: f32| v.to_bits();
     let mut r = vec![0u32; 256];
@@ -439,6 +455,21 @@ pub fn addref(this: u32) -> u32 {
     }
     o.refs += 1;
     o.refs
+}
+
+/// A binding changed from `old` to `new`: the device holds a reference to what's bound, as
+/// Direct3D 9's does (so an object the game releases right after binding it stays alive).
+/// Call with the state unlocked.
+fn rebind(ctx: &mut Context, old: u32, new: u32) {
+    if old == new {
+        return;
+    }
+    if new != 0 {
+        addref(new);
+    }
+    if old != 0 {
+        release(ctx, old);
+    }
 }
 
 pub fn release(ctx: &mut Context, this: u32) -> u32 {
@@ -768,15 +799,49 @@ pub fn create_shader(ctx: &mut Context, vertex: bool, blob: Vec<u8>) -> u32 {
 }
 
 fn read_shader(ctx: &Context, addr: u32) -> Vec<u8> {
-    let mut v = Vec::new();
-    for i in 0..(1 << 16) {
-        let t: u32 = ctx.memory.read(addr + 4 * i);
-        v.extend_from_slice(&t.to_le_bytes());
+    // Comments (CTAB and others) and, from shader model 2, instructions carry their lengths:
+    // skip over them, so that a 0x0000ffff inside one doesn't end the shader. (Shader model 1
+    // operand tokens have bit 31 set, so they can't be the end token.)
+    let n = shader_words(|i| ctx.memory.read::<u32>(addr + 4 * i));
+    ctx.memory[addr..][..4 * n as usize].to_vec()
+}
+
+/// A shader's length in dwords, end token included; `read(i)` is dword i.
+fn shader_words(read: impl Fn(u32) -> u32) -> u32 {
+    let major = (read(0) >> 8) & 0xff;
+    let mut i = 1u32;
+    while i < 1 << 16 {
+        let t = read(i);
+        i += 1;
         if t == 0x0000_ffff {
             break;
         }
+        if t & 0xffff == 0xfffe {
+            i += (t >> 16) & 0x7fff;
+        } else if major >= 2 && t & 0x8000_0000 == 0 {
+            i += (t >> 24) & 0xf;
+        }
     }
-    v
+    i.min(1 << 16)
+}
+
+#[cfg(test)]
+mod read_shader_tests {
+    #[test]
+    fn end_token_inside_a_comment() {
+        let words = [
+            0xffff_0200u32,
+            0x0002_fffe,
+            0x0000_ffff,
+            0x1234,
+            0x0200_0001,
+            0x800f_0800,
+            0x80e4_0000,
+            0x0000_ffff,
+            0xdead,
+        ];
+        assert_eq!(super::shader_words(|i| words[i as usize]), 8);
+    }
 }
 
 /// Copy `blob` to guest memory at `data` with its size in `*size` (GetFunction,
@@ -791,9 +856,9 @@ fn out_blob(ctx: &mut Context, blob: &[u8], data: u32, size: u32, unit: u32) -> 
     S_OK
 }
 
-/// D3DCAPS9 (296 bytes) of a shader model 3 card, written at `caps`.
+/// D3DCAPS9 (304 bytes) of a shader model 3 card, written at `caps`.
 fn device_caps(ctx: &mut Context, caps: u32) {
-    let mut c = [0u32; 74];
+    let mut c = [0u32; 76];
     let f = |v: f32| v.to_bits();
     c[0] = 1; // DeviceType: D3DDEVTYPE_HAL
     c[2] = 0x0002_0000; // Caps: D3DCAPS_READ_SCANLINE
@@ -815,48 +880,50 @@ fn device_caps(ctx: &mut Context, caps: u32) {
     c[19] = 0x3f; // TextureAddressCaps: all
     c[20] = 0x3f;
     c[21] = 0x1f; // LineCaps
-    c[22] = 2048; // MaxVolumeExtent
-    c[23] = 8192; // MaxTextureRepeat
-    c[24] = 8192; // MaxTextureAspectRatio
-    c[25] = 16; // MaxAnisotropy
-    c[26] = f(1e10); // MaxVertexW
-    c[27] = f(-1e8); // GuardBand
-    c[28] = f(-1e8);
-    c[29] = f(1e8);
-    c[30] = f(1e8);
-    c[32] = 0x1ff; // StencilCaps: all, TWOSIDED
-    c[33] = 0x0010_0008; // FVFCaps: PSIZE, 8 texcoords
-    c[34] = 0x03ff_ffff; // TextureOpCaps: all
-    c[35] = 8; // MaxTextureBlendStages
-    c[36] = 8; // MaxSimultaneousTextures
-    c[37] = 0x17b; // VertexProcessingCaps: TEXGEN, MATERIALSOURCE7, DIRECTIONAL/POSITIONALLIGHTS, LOCALVIEWER, TWEENING, TEXGEN_SPHEREMAP
-    c[38] = 8; // MaxActiveLights
-    c[39] = 6; // MaxUserClipPlanes
-    c[40] = 4; // MaxVertexBlendMatrices
-    c[41] = 0; // MaxVertexBlendMatrixIndex
-    c[42] = f(64.0); // MaxPointSize
-    c[43] = 0x00ff_ffff; // MaxPrimitiveCount
-    c[44] = 0x00ff_ffff; // MaxVertexIndex
-    c[45] = 16; // MaxStreams
-    c[46] = 255; // MaxStreamStride
-    c[47] = 0xfffe_0300; // VertexShaderVersion: vs_3_0
-    c[48] = 256; // MaxVertexShaderConst
-    c[49] = 0xffff_0300; // PixelShaderVersion: ps_3_0
-    c[50] = f(65504.0); // PixelShader1xMaxValue
-    c[51] = 0x51; // DevCaps2: STREAMOFFSET, CAN_STRETCHRECT_FROM_TEXTURES, VERTEXELEMENTSCANSHARESTREAMOFFSET
-    c[56] = 1; // NumberOfAdaptersInGroup
-    c[57] = 0x3ff; // DeclTypes: all
-    c[58] = 4; // NumSimultaneousRTs
-    c[59] = 0x0303_0000; // StretchRectFilterCaps: MIN/MAG point, linear
+    c[22] = 8192; // MaxTextureWidth
+    c[23] = 8192; // MaxTextureHeight
+    c[24] = 2048; // MaxVolumeExtent
+    c[25] = 8192; // MaxTextureRepeat
+    c[26] = 8192; // MaxTextureAspectRatio
+    c[27] = 16; // MaxAnisotropy
+    c[28] = f(1e10); // MaxVertexW
+    c[29] = f(-1e8); // GuardBand
+    c[30] = f(-1e8);
+    c[31] = f(1e8);
+    c[32] = f(1e8);
+    c[34] = 0x1ff; // StencilCaps: all, TWOSIDED
+    c[35] = 0x0010_0008; // FVFCaps: PSIZE, 8 texcoords
+    c[36] = 0x03ff_ffff; // TextureOpCaps: all
+    c[37] = 8; // MaxTextureBlendStages
+    c[38] = 8; // MaxSimultaneousTextures
+    c[39] = 0x17b; // VertexProcessingCaps: TEXGEN, MATERIALSOURCE7, DIRECTIONAL/POSITIONALLIGHTS, LOCALVIEWER, TWEENING, TEXGEN_SPHEREMAP
+    c[40] = 8; // MaxActiveLights
+    c[41] = 6; // MaxUserClipPlanes
+    c[42] = 4; // MaxVertexBlendMatrices
+    c[43] = 0; // MaxVertexBlendMatrixIndex
+    c[44] = f(64.0); // MaxPointSize
+    c[45] = 0x00ff_ffff; // MaxPrimitiveCount
+    c[46] = 0x00ff_ffff; // MaxVertexIndex
+    c[47] = 16; // MaxStreams
+    c[48] = 255; // MaxStreamStride
+    c[49] = 0xfffe_0300; // VertexShaderVersion: vs_3_0
+    c[50] = 256; // MaxVertexShaderConst
+    c[51] = 0xffff_0300; // PixelShaderVersion: ps_3_0
+    c[52] = f(65504.0); // PixelShader1xMaxValue
+    c[53] = 0x51; // DevCaps2: STREAMOFFSET, CAN_STRETCHRECT_FROM_TEXTURES, VERTEXELEMENTSCANSHARESTREAMOFFSET
+    c[58] = 1; // NumberOfAdaptersInGroup
+    c[59] = 0x3ff; // DeclTypes: all
+    c[60] = 4; // NumSimultaneousRTs
+    c[61] = 0x0303_0000; // StretchRectFilterCaps: MIN/MAG point, linear
     // VS20Caps { Caps, DynamicFlowControlDepth, NumTemps, StaticFlowControlDepth }
-    c[60..64].copy_from_slice(&[1, 24, 32, 4]);
+    c[62..66].copy_from_slice(&[1, 24, 32, 4]);
     // PS20Caps { Caps, DynamicFlowControlDepth, NumTemps, StaticFlowControlDepth, NumInstructionSlots }
-    c[64..69].copy_from_slice(&[0x1f, 24, 32, 4, 512]);
-    c[69] = 0x0303_0000; // VertexTextureFilterCaps
-    c[70] = 65535; // MaxVShaderInstructionsExecuted
-    c[71] = 65535; // MaxPShaderInstructionsExecuted
-    c[72] = 32768; // MaxVertexShader30InstructionSlots
-    c[73] = 32768; // MaxPixelShader30InstructionSlots
+    c[66..71].copy_from_slice(&[0x1f, 24, 32, 4, 512]);
+    c[71] = 0x0303_0000; // VertexTextureFilterCaps
+    c[72] = 65535; // MaxVShaderInstructionsExecuted
+    c[73] = 65535; // MaxPShaderInstructionsExecuted
+    c[74] = 32768; // MaxVertexShader30InstructionSlots
+    c[75] = 32768; // MaxPixelShader30InstructionSlots
     ctx.memory.write(caps, c);
 }
 
@@ -1651,10 +1718,13 @@ pub mod IDirect3DDevice9 {
         ctx.memory.write(pPresentationParameters, pp);
         let mut state = lock();
         state.present_params = pp;
+        // Reset unbinds everything, then binds the back buffer and the automatic depth buffer.
+        let unbound = bindings(&state);
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
         let rt = [state.backbuffer, 0, 0, 0];
         state.render_targets = rt;
-        state.depth_stencil = state.auto_depth;
+        state.depth_stencil = if pp[9] != 0 { state.auto_depth } else { 0 };
+        let bound = bindings(&state);
         // The back buffer and the automatic depth buffer take the new size: their GL storage
         // is made again at next use, their guest memory at next lock.
         let mut old = Vec::new();
@@ -1674,6 +1744,12 @@ pub mod IDirect3DDevice9 {
         drop(state);
         for data in old.into_iter().filter(|&d| d != 0) {
             heap_free(ctx, data);
+        }
+        for o in bound {
+            addref(o);
+        }
+        for o in unbound {
+            release(ctx, o);
         }
         S_OK
     }
@@ -2308,7 +2384,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (DWORD RenderTargetIndex; IDirect3DSurface9* pRenderTarget)
     #[win32_derive::dllexport]
     pub fn SetRenderTarget(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
         RenderTargetIndex: u32,
         pRenderTarget: u32,
@@ -2324,7 +2400,11 @@ pub mod IDirect3DDevice9 {
         if RenderTargetIndex >= 4 || (RenderTargetIndex == 0 && pRenderTarget == 0) {
             return D3DERR_INVALIDCALL;
         }
-        lock().render_targets[RenderTargetIndex as usize] = pRenderTarget;
+        let old = std::mem::replace(
+            &mut lock().render_targets[RenderTargetIndex as usize],
+            pRenderTarget,
+        );
+        rebind(ctx, old, pRenderTarget);
         S_OK
     }
 
@@ -2353,7 +2433,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (IDirect3DSurface9* pNewZStencil)
     #[win32_derive::dllexport]
-    pub fn SetDepthStencilSurface(_ctx: &mut Context, _this: u32, pNewZStencil: u32) -> u32 {
+    pub fn SetDepthStencilSurface(ctx: &mut Context, _this: u32, pNewZStencil: u32) -> u32 {
         note("IDirect3DDevice9::SetDepthStencilSurface");
         if super::tracing() {
             log::info!(
@@ -2361,7 +2441,8 @@ pub mod IDirect3DDevice9 {
                 pNewZStencil
             );
         }
-        lock().depth_stencil = pNewZStencil;
+        let old = std::mem::replace(&mut lock().depth_stencil, pNewZStencil);
+        rebind(ctx, old, pNewZStencil);
         S_OK
     }
 
@@ -2717,14 +2798,16 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (DWORD Stage; IDirect3DBaseTexture9* pTexture)
     #[win32_derive::dllexport]
-    pub fn SetTexture(_ctx: &mut Context, _this: u32, Stage: u32, pTexture: u32) -> u32 {
+    pub fn SetTexture(ctx: &mut Context, _this: u32, Stage: u32, pTexture: u32) -> u32 {
         note("IDirect3DDevice9::SetTexture");
         if tracing() {
             log::info!("trace SetTexture {Stage} {pTexture:#x}");
         }
-        lock()
+        let old = lock()
             .textures
-            .insert(sampler_index(Stage) as u32, pTexture);
+            .insert(sampler_index(Stage) as u32, pTexture)
+            .unwrap_or(0);
+        rebind(ctx, old, pTexture);
         S_OK
     }
 
@@ -3063,7 +3146,9 @@ pub mod IDirect3DDevice9 {
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
         // As in Direct3D, the UP call leaves stream 0 and the indices unset.
-        st.streams.remove(&0);
+        let old = st.streams.remove(&0).map_or(0, |s| s.0);
+        drop(st);
+        rebind(ctx, old, 0);
         S_OK
     }
 
@@ -3095,8 +3180,14 @@ pub mod IDirect3DDevice9 {
         backend::draw(ctx, &mut st, &d);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
-        st.streams.remove(&0);
-        st.indices = 0;
+        let old = [
+            st.streams.remove(&0).map_or(0, |s| s.0),
+            std::mem::take(&mut st.indices),
+        ];
+        drop(st);
+        for o in old {
+            rebind(ctx, o, 0);
+        }
         S_OK
     }
 
@@ -3158,11 +3249,13 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (IDirect3DVertexDeclaration9* pDecl)
     #[win32_derive::dllexport]
-    pub fn SetVertexDeclaration(_ctx: &mut Context, _this: u32, pDecl: u32) -> u32 {
+    pub fn SetVertexDeclaration(ctx: &mut Context, _this: u32, pDecl: u32) -> u32 {
         note("IDirect3DDevice9::SetVertexDeclaration");
         let mut st = lock();
-        st.vertex_declaration = pDecl;
+        let old = std::mem::replace(&mut st.vertex_declaration, pDecl);
         st.use_decl = true;
+        drop(st);
+        rebind(ctx, old, pDecl);
         S_OK
     }
 
@@ -3239,7 +3332,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (IDirect3DVertexShader9* pShader)
     #[win32_derive::dllexport]
-    pub fn SetVertexShader(_ctx: &mut Context, _this: u32, pShader: u32) -> u32 {
+    pub fn SetVertexShader(ctx: &mut Context, _this: u32, pShader: u32) -> u32 {
         note("IDirect3DDevice9::SetVertexShader");
         if super::tracing() {
             log::info!(
@@ -3247,7 +3340,8 @@ pub mod IDirect3DDevice9 {
                 pShader
             );
         }
-        lock().vertex_shader = pShader;
+        let old = std::mem::replace(&mut lock().vertex_shader, pShader);
+        rebind(ctx, old, pShader);
         S_OK
     }
 
@@ -3404,7 +3498,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (UINT StreamNumber; IDirect3DVertexBuffer9* pStreamData; UINT OffsetInBytes; UINT Stride)
     #[win32_derive::dllexport]
     pub fn SetStreamSource(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
         StreamNumber: u32,
         pStreamData: u32,
@@ -3421,9 +3515,11 @@ pub mod IDirect3DDevice9 {
                 Stride
             );
         }
-        lock()
+        let old = lock()
             .streams
-            .insert(StreamNumber, (pStreamData, OffsetInBytes, Stride));
+            .insert(StreamNumber, (pStreamData, OffsetInBytes, Stride))
+            .map_or(0, |s| s.0);
+        rebind(ctx, old, pStreamData);
         S_OK
     }
 
@@ -3498,7 +3594,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (IDirect3DIndexBuffer9* pIndexData)
     #[win32_derive::dllexport]
-    pub fn SetIndices(_ctx: &mut Context, _this: u32, pIndexData: u32) -> u32 {
+    pub fn SetIndices(ctx: &mut Context, _this: u32, pIndexData: u32) -> u32 {
         note("IDirect3DDevice9::SetIndices");
         if super::tracing() {
             log::info!(
@@ -3506,7 +3602,8 @@ pub mod IDirect3DDevice9 {
                 pIndexData
             );
         }
-        lock().indices = pIndexData;
+        let old = std::mem::replace(&mut lock().indices, pIndexData);
+        rebind(ctx, old, pIndexData);
         S_OK
     }
 
@@ -3558,7 +3655,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (IDirect3DPixelShader9* pShader)
     #[win32_derive::dllexport]
-    pub fn SetPixelShader(_ctx: &mut Context, _this: u32, pShader: u32) -> u32 {
+    pub fn SetPixelShader(ctx: &mut Context, _this: u32, pShader: u32) -> u32 {
         note("IDirect3DDevice9::SetPixelShader");
         if super::tracing() {
             log::info!(
@@ -3566,7 +3663,8 @@ pub mod IDirect3DDevice9 {
                 pShader
             );
         }
-        lock().pixel_shader = pShader;
+        let old = std::mem::replace(&mut lock().pixel_shader, pShader);
+        rebind(ctx, old, pShader);
         S_OK
     }
 
