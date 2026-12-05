@@ -204,6 +204,7 @@ fn run() -> anyhow::Result<()> {
         state.module = Module::DOS(tc::com::load_com(&mut state.mem, buf));
     } else if args.exe.to_ascii_lowercase().ends_with(".exe")
         || args.exe.to_ascii_lowercase().ends_with(".dll")
+        || is_pe(&buf)
     {
         let mut base = None;
         if let Some(path) = &args.layout {
@@ -360,6 +361,17 @@ fn run() -> anyhow::Result<()> {
     tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
     tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
     state.generate(args.trace, args.functions, args.abi_trust, &args.out)
+}
+
+/// Whether `buf` is a PE image (MZ header pointing at a "PE\0\0" signature), whatever its
+/// file's extension: a DLL a program loads under another name (StarCraft's Storm loads its
+/// network providers, *.snp).
+fn is_pe(buf: &[u8]) -> bool {
+    if buf.len() < 0x40 || &buf[..2] != b"MZ" {
+        return false;
+    }
+    let pe = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+    buf.get(pe..pe + 4) == Some(b"PE\0\0")
 }
 
 fn main() {
