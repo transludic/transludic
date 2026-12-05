@@ -224,6 +224,9 @@ pub struct Prog {
     frag_locs: Vec<(String, u32)>,
     /// A fragment shader translated again for this program (glBindFragDataLocation).
     own_frag: Option<Shader>,
+    /// Its vertex shader's glsl::FLIP_DEPTH_UNIFORM, and the value last set.
+    flip_loc: Option<UniformLocation>,
+    flip_sent: Option<bool>,
 }
 
 pub struct Core {
@@ -260,6 +263,11 @@ pub struct Core {
     pub color_mask: [bool; 4],
     pub cull_face: u32,
     pub front_face: u32,
+    /// glDepthRange as the program set it. Near > far, which WebGL refuses, is given to the
+    /// backend the right way round, with clip-space z negated by the vertex shaders
+    /// (glsl::FLIP_DEPTH_UNIFORM): that maps depth the same way.
+    pub depth_range: [f32; 2],
+    pub flip_depth: bool,
     /// The guest strings handed out (glGetString, glGetStringi), by key.
     pub strings: HashMap<(u32, u32), u32>,
     // What the backend has bound (None: unknown).
@@ -465,6 +473,8 @@ impl Core {
             color_mask: [true; 4],
             cull_face: 0x0405,
             front_face: 0x0901,
+            depth_range: [0., 1.],
+            flip_depth: false,
             strings: HashMap::new(),
             be_program: None,
             be_vao: None,
@@ -1210,6 +1220,8 @@ impl Core {
                     bound_attribs: Vec::new(),
                     frag_locs: Vec::new(),
                     own_frag: None,
+                    flip_loc: None,
+                    flip_sent: None,
                 },
             );
         }
@@ -1317,6 +1329,8 @@ impl Core {
                 log::warn!("OpenGL core: program {prog} doesn't link: {}", p.log);
                 return;
             }
+            p.flip_loc = gl.get_uniform_location(p.be, glsl::FLIP_DEPTH_UNIFORM);
+            p.flip_sent = None;
             // Uniforms of both stages: locations as the program will see them.
             let mut all: Vec<&glsl::Uniform> = Vec::new();
             for u in vt.uniforms.iter().chain(ft.uniforms.iter()) {
@@ -1537,6 +1551,7 @@ impl Core {
             unsafe { gl.use_program(be) };
             self.be_program = Some(self.program);
         }
+        self.send_flip_depth(gl);
         // Make the buffers first (making an index buffer unbinds the vertex array).
         let Some(v) = self.vaos.get(&self.vao) else {
             return false;
@@ -1616,6 +1631,25 @@ impl Core {
             }
         }
         true
+    }
+
+    /// glDepthRange. Near > far is given to the backend the right way round, and the vertex
+    /// shaders negate z (`flip_depth`).
+    pub fn set_depth_range(&mut self, gl: &Gl, n: f64, f: f64) {
+        let (n, f) = (n.clamp(0., 1.) as f32, f.clamp(0., 1.) as f32);
+        self.depth_range = [n, f];
+        self.flip_depth = n > f;
+        unsafe { gl.depth_range_f32(n.min(f), n.max(f)) }
+    }
+
+    /// The current program's flip of clip-space z, if it changed (the program is in use).
+    fn send_flip_depth(&mut self, gl: &Gl) {
+        if let Some(p) = self.programs.get_mut(&self.program) {
+            if p.flip_sent != Some(self.flip_depth) {
+                unsafe { gl.uniform_1_i32(p.flip_loc.as_ref(), self.flip_depth as i32) };
+                p.flip_sent = Some(self.flip_depth);
+            }
+        }
     }
 
     /// Before SwapBuffers: the frame is in framebuffer 0, which the renderer shows (and reads
@@ -1944,6 +1978,53 @@ mod tests {
             let s = shader(&mut c, gl, VERTEX_SHADER, VS);
             c.delete_shader(gl, s);
             assert!(!c.shaders.contains_key(&s));
+        }
+
+        /// gl_FragCoord.z (as a byte) of a full-screen triangle at NDC z 0.5.
+        fn draw_depth(c: &mut Core, r: &mut Renderer, prog: u32) -> u8 {
+            let gl = &r.gl;
+            unsafe {
+                c.sync_fb(r);
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::SCISSOR_TEST);
+                gl.use_program(Some(c.programs[&prog].be));
+                c.be_program = Some(prog);
+                c.program = prog;
+                c.send_flip_depth(gl);
+                let vao = gl.create_vertex_array().unwrap();
+                gl.bind_vertex_array(Some(vao));
+                c.be_vao = None;
+                let b = gl.create_buffer().unwrap();
+                gl.bind_buffer(ARRAY_BUFFER, Some(b));
+                let v: [f32; 6] = [-1., -1., 3., -1., -1., 3.];
+                let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+                gl.buffer_data_u8_slice(ARRAY_BUFFER, &bytes, STATIC_DRAW);
+                gl.enable_vertex_attrib_array(0);
+                gl.vertex_attrib_pointer_f32(0, 2, FLOAT, false, 8, 0);
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
+            let mut px = [0u8; 4];
+            r.read_rect(32, 32, 1, 1, &mut px);
+            px[0]
+        }
+
+        #[test]
+        fn reversed_depth_range_is_flipped() {
+            let Some((mut c, mut r)) = setup() else {
+                return;
+            };
+            let (p, _, _) = program(&mut c, &r.gl);
+            // GLES itself takes near > far: the reference (window z 1 - 0.75 = 0.25).
+            unsafe { r.gl.depth_range_f32(1., 0.) };
+            let reference = draw_depth(&mut c, &mut r, p);
+            assert!((reference as i32 - 64).abs() <= 1, "{reference}");
+            // As WebGL needs it: the range set the right way round, z negated.
+            c.set_depth_range(&r.gl, 1., 0.);
+            assert!(c.flip_depth);
+            assert_eq!(draw_depth(&mut c, &mut r, p), reference);
+            // The usual range: 0.75.
+            c.set_depth_range(&r.gl, 0., 1.);
+            assert!((draw_depth(&mut c, &mut r, p) as i32 - 191).abs() <= 1);
         }
 
         #[test]

@@ -107,7 +107,7 @@ pub fn translate(
     if !diag.errors.is_empty() {
         return Err(diag.errors.join("\n"));
     }
-    let source = print_unit(&tops, &moved, frag_color);
+    let source = print_unit(&tops, &moved, frag_color, stage);
     Ok(Translated {
         source,
         warnings: diag.warnings.join("\n"),
@@ -3411,7 +3411,12 @@ precision highp usamplerCube;
 precision highp usampler2DArray;
 ";
 
-fn print_unit(tops: &[Top], moved: &[(String, Expr)], frag_color: bool) -> String {
+/// A vertex shader's main runs as `tv_main`, called by a main of ours that negates clip-space z
+/// when FLIP_DEPTH_UNIFORM is set: glDepthRange with near > far, which WebGL refuses, is set the
+/// right way round instead (as the GL 1.x path does, see opengl32's `Gl::flip_depth`).
+pub const FLIP_DEPTH_UNIFORM: &str = "tv_flip_depth";
+
+fn print_unit(tops: &[Top], moved: &[(String, Expr)], frag_color: bool, stage: Stage) -> String {
     let mut o = String::from(HEADER);
     if frag_color {
         o.push_str("out vec4 tfrag_color;\n");
@@ -3465,11 +3470,16 @@ fn print_unit(tops: &[Top], moved: &[(String, Expr)], frag_color: bool) -> Strin
                         s
                     })
                     .collect();
+                let name = if f.name == "main" && stage == Stage::Vertex {
+                    "tv_main"
+                } else {
+                    &f.name
+                };
                 o.push_str(&format!(
                     "{}{} {}({})",
                     f.ret.name,
                     dims(&f.ret.dims),
-                    f.name,
+                    name,
                     params.join(", ")
                 ));
                 match &f.body {
@@ -3493,6 +3503,11 @@ fn print_unit(tops: &[Top], moved: &[(String, Expr)], frag_color: bool) -> Strin
             }
             Top::Skip => {}
         }
+    }
+    if stage == Stage::Vertex {
+        o.push_str(&format!(
+            "uniform bool {FLIP_DEPTH_UNIFORM};\nvoid main() {{\n  tv_main();\n  if ({FLIP_DEPTH_UNIFORM}) gl_Position.z = -gl_Position.z;\n}}\n"
+        ));
     }
     o
 }

@@ -609,7 +609,7 @@ pub mod shared {
     }
 
     pub fn depth_range(n: f64, f: f64) {
-        with(|_, r| unsafe { r.gl.depth_range_f32(n as f32, f as f32) });
+        with(|c, r| c.set_depth_range(&r.gl, n, f));
     }
 
     pub fn stencil_func(f: u32, re: i32, m: u32) {
@@ -1080,8 +1080,9 @@ pub mod shared {
                 0x0b46 => vec![c.front_face as f64],
                 0x0c22 => c.clear_color.map(|v| v as f64).to_vec(),
                 0x0b73 => vec![c.clear_depth as f64],
-                0x0b21 => vec![1.],     // LINE_WIDTH
-                0x846e => vec![1., 1.], // ALIASED_LINE_WIDTH_RANGE
+                0x0b70 => c.depth_range.map(|v| v as f64).to_vec(), // DEPTH_RANGE
+                0x0b21 => vec![1.],                                 // LINE_WIDTH
+                0x846e => vec![1., 1.],                             // ALIASED_LINE_WIDTH_RANGE
                 0x0bd0 | 0x0be2 | 0x0b44 | 0x0b71 | 0x8037 | 0x0c11 | 0x0b90 | 0x92e0 | 0x8242
                 | 0x884f | 0x8db9 | 0x8f9d | 0x809d => {
                     vec![c.caps.contains(&pname) as u32 as f64]
