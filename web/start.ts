@@ -22,6 +22,11 @@ const CSS = `
 #start a { color: #8bd; }
 `;
 
+/** Other features' additions to the start screen (buttons such as saves or offline play): each
+ * is called with the screen's element when it shows its start button, and may append to it
+ * (the program is the page's ?exe). */
+export const startScreenHooks: ((screen: HTMLElement) => void)[] = [];
+
 /** Downloads paused this long after the first frame: the game is under way. */
 const QUIET_MS = 1500;
 /** At most this long after the first frame. */
@@ -61,6 +66,7 @@ export class StartScreen {
     const back = document.createElement("p");
     back.innerHTML = `<a href="./">All games</a> · <a href="credits.html">Credits and licences</a>`;
     this.dom.append(button, line, back);
+    for (const hook of startScreenHooks) hook(this.dom);
     button.focus();
     return new Promise((ok) => {
       button.onclick = () => {
