@@ -425,8 +425,8 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             let ip = block_ip.with_local(instr.ip32());
             use iced_x86::Mnemonic::*;
             match instr.mnemonic() {
-                Call | Jmp | Jcxz | Je | Jne | Jb | Js | Jns | Ja | Jae | Jl | Jge | Jecxz | Jg
-                | Jle | Jo | Jno | Jp | Jnp | Jbe | Loop | Loope | Loopne => {
+                Call | Jmp | Jcxz | Je | Jne | Jb | Js | Jns | Ja | Jae | Jl | Jge | Jecxz
+                | Jrcxz | Jg | Jle | Jo | Jno | Jp | Jnp | Jbe | Loop | Loope | Loopne => {
                     self.control_flow(ip, new_instr)?;
                     if instr.mnemonic() == iced_x86::Mnemonic::Call
                         && new_instr

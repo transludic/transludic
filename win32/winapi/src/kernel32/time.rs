@@ -64,6 +64,13 @@ pub fn GetTimeZoneInformation(ctx: &mut Context, lpTimeZoneInformation: crate::P
     0 // TIME_ZONE_ID_UNKNOWN
 }
 
+/// A FILETIME moved by `minutes` (FILETIME counts 100 ns units).
+pub fn shift_filetime(ft: u64, minutes: i32) -> u64 {
+    ft.wrapping_add_signed(minutes as i64 * 600_000_000)
+}
+
+/// UTC to local time, with the host's offset (host::wall_clock), as GetLocalTime and
+/// GetTimeZoneInformation have it.
 #[win32_derive::dllexport]
 pub fn FileTimeToLocalFileTime(
     ctx: &mut Context,
@@ -71,7 +78,8 @@ pub fn FileTimeToLocalFileTime(
     lpLocalFileTime: crate::Ptr<u64>,
 ) -> bool {
     let time = lpFileTime.read(&ctx.memory).unwrap_or(0);
-    lpLocalFileTime.write(&mut ctx.memory, time).is_some()
+    let local = shift_filetime(time, host::wall_clock().1);
+    lpLocalFileTime.write(&mut ctx.memory, local).is_some()
 }
 
 #[win32_derive::dllexport]
@@ -289,5 +297,14 @@ mod tests {
         assert_eq!(dos_date_time(0), (0x21, 0));
         assert_eq!(civil_from_days(days_from_civil(1980, 1, 1)), (1980, 1, 1));
         assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+
+    /// Local file times are UTC plus the offset (east positive), and back.
+    #[test]
+    fn local_file_time_offset() {
+        let ft = 133_000_000_000_000_000u64;
+        assert_eq!(shift_filetime(ft, 60), ft + 36_000_000_000); // UTC+1: an hour later
+        assert_eq!(shift_filetime(ft, -300), ft - 5 * 36_000_000_000); // UTC-5
+        assert_eq!(shift_filetime(shift_filetime(ft, -330), 330), ft);
     }
 }

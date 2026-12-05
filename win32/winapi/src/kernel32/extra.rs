@@ -566,11 +566,11 @@ pub fn SystemTimeToFileTime(ctx: &mut Context, lpSystemTime: u32, lpFileTime: u3
 
 #[win32_derive::dllexport]
 pub fn LocalFileTimeToFileTime(ctx: &mut Context, lpLocalFileTime: u32, lpFileTime: u32) -> bool {
-    // Local time is UTC.
-    let lo = ctx.memory.read::<u32>(lpLocalFileTime);
-    let hi = ctx.memory.read::<u32>(lpLocalFileTime + 4);
-    ctx.memory.write::<u32>(lpFileTime, lo);
-    ctx.memory.write::<u32>(lpFileTime + 4, hi);
+    // Local time is UTC plus the host's offset (host::wall_clock), as in GetLocalTime and
+    // FileTimeToLocalFileTime.
+    let local = ctx.memory.read::<u64>(lpLocalFileTime);
+    let ft = super::time::shift_filetime(local, -host::wall_clock().1);
+    ctx.memory.write::<u64>(lpFileTime, ft);
     true
 }
 

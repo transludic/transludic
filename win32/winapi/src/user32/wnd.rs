@@ -559,6 +559,11 @@ pub fn set_rect(hwnd: HWND, rect: RECT) {
     with_window(hwnd, |w| w.rect = rect);
 }
 
+/// A known window's rect (None for an unknown hWnd).
+pub fn get_rect(hwnd: HWND) -> Option<RECT> {
+    with_window(hwnd, |w| w.rect)
+}
+
 #[win32_derive::dllexport]
 pub fn AdjustWindowRect(_ctx: &mut Context, _lpRect: u32, _dwStyle: u32, _bMenu: bool) -> bool {
     true // windows have no frame: the client area is the whole window

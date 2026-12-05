@@ -191,15 +191,19 @@ pub fn _cexit(ctx: &mut Context) {
 #[win32_derive::dllexport(cdecl)]
 pub fn _c_exit(_ctx: &mut Context) {}
 
+/// Runs the atexit/_onexit functions and flushes the streams, then ends the process through
+/// ExitProcess, which reports the exit (crash::report_exit: on the web a clean exit, not a
+/// trap).
 #[win32_derive::dllexport(cdecl)]
 pub fn exit(ctx: &mut Context, status: i32) {
     _cexit(ctx);
-    std::process::exit(status);
+    crate::kernel32::ExitProcess(ctx, status as u32);
 }
 
+/// Ends the process without running the atexit functions, through ExitProcess as `exit`.
 #[win32_derive::dllexport(cdecl)]
-pub fn _exit(_ctx: &mut Context, status: i32) {
-    std::process::exit(status);
+pub fn _exit(ctx: &mut Context, status: i32) {
+    crate::kernel32::ExitProcess(ctx, status as u32);
 }
 
 /// msvcrt prints the message and exits with code 3.
@@ -297,7 +301,7 @@ pub fn getenv(ctx: &mut Context, name: u32) -> u32 {
     loop {
         let var = read_ptr(ctx, env + ps * i);
         if var == 0 {
-            return 0;
+            return kernel32_getenv(ctx, &name);
         }
         let s = ctx.memory.read_cstr(var);
         if s.len() > name.len()
@@ -310,7 +314,28 @@ pub fn getenv(ctx: &mut Context, name: u32) -> u32 {
     }
 }
 
-/// "NAME=value" sets a variable, "NAME=" removes it.
+/// A variable of kernel32's environment that _putenv didn't set (THESEUS_ENV_<name>, or one
+/// the program set with SetEnvironmentVariable): the C runtime starts from the process
+/// environment, which kernel32 can't list, so getenv looks there by name. Its guest copy is
+/// kept while the value stays the same.
+fn kernel32_getenv(ctx: &mut Context, name: &[u8]) -> u32 {
+    let Some(value) = crate::kernel32::env_get(&String::from_utf8_lossy(name)) else {
+        return 0;
+    };
+    let key = name.to_ascii_uppercase();
+    let value = value.into_bytes();
+    if let Some((v, addr)) = state().kernel32_env.get(&key) {
+        if *v == value {
+            return *addr;
+        }
+    }
+    let addr = gstr(ctx, &value);
+    state().kernel32_env.insert(key, (value, addr));
+    addr
+}
+
+/// "NAME=value" sets a variable, "NAME=" removes it, in the C runtime's environment and in
+/// the process's (kernel32's, as msvcrt's _putenv calls SetEnvironmentVariable).
 #[win32_derive::dllexport(cdecl)]
 pub fn _putenv(ctx: &mut Context, string: u32) -> i32 {
     let s = ctx.memory.read_cstr(string).to_vec();
@@ -323,11 +348,14 @@ pub fn _putenv(ctx: &mut Context, string: u32) -> i32 {
     let mut st = state();
     st.env
         .retain(|v| !(v.len() > eq && v[eq] == b'=' && v[..eq].eq_ignore_ascii_case(&s[..eq])));
-    if eq + 1 < s.len() {
+    let name = String::from_utf8_lossy(&s[..eq]).into_owned();
+    let value = (eq + 1 < s.len()).then(|| String::from_utf8_lossy(&s[eq + 1..]).into_owned());
+    if value.is_some() {
         st.env.push(s);
     }
     st.blocks.remove("environ");
     drop(st);
+    crate::kernel32::env_set(&name, value);
     environ_array(ctx);
     0
 }
@@ -371,4 +399,55 @@ pub fn rand(ctx: &mut Context) -> i32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn srand(ctx: &mut Context, seed: u32) {
     state().rand.insert(ctx.thread_id, seed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{_putenv, getenv};
+    use crate::test_util::context;
+
+    fn cstr(ctx: &runtime::Context, addr: u32) -> Option<String> {
+        (addr != 0).then(|| String::from_utf8_lossy(ctx.memory.read_cstr(addr)).into_owned())
+    }
+
+    /// getenv sees kernel32's environment (THESEUS_ENV_<name>, SetEnvironmentVariable) as well
+    /// as _putenv's, and _putenv sets and removes variables in kernel32's too.
+    #[test]
+    fn getenv_and_putenv_share_kernel32_env() {
+        let mut ctx = context();
+        crate::kernel32::init_state(0x40_0000, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        let s = |ctx: &mut runtime::Context, at: u32, text: &str| {
+            ctx.memory[at..][..text.len()].copy_from_slice(text.as_bytes());
+            ctx.memory.write::<u8>(at + text.len() as u32, 0);
+            at
+        };
+
+        // Set in kernel32 only (as SetEnvironmentVariableA does); the name is case-insensitive.
+        crate::kernel32::env_set("REVIEW3_K32", Some("from kernel32".into()));
+        let name = s(&mut ctx, 0x5000, "review3_k32");
+        let v = getenv(&mut ctx, name);
+        assert_eq!(cstr(&ctx, v).as_deref(), Some("from kernel32"));
+        assert_eq!(getenv(&mut ctx, name), v); // the same copy while unchanged
+
+        // _putenv reaches kernel32, and getenv finds it through the C runtime's environment.
+        let put = s(&mut ctx, 0x5100, "REVIEW3_PUT=xyz");
+        assert_eq!(_putenv(&mut ctx, put), 0);
+        assert_eq!(
+            crate::kernel32::env_get("REVIEW3_PUT").as_deref(),
+            Some("xyz")
+        );
+        let name = s(&mut ctx, 0x5200, "REVIEW3_PUT");
+        let v = getenv(&mut ctx, name);
+        assert_eq!(cstr(&ctx, v).as_deref(), Some("xyz"));
+
+        // Removing it removes it from both.
+        let del = s(&mut ctx, 0x5300, "REVIEW3_PUT=");
+        assert_eq!(_putenv(&mut ctx, del), 0);
+        assert_eq!(crate::kernel32::env_get("REVIEW3_PUT"), None);
+        assert_eq!(getenv(&mut ctx, name), 0);
+
+        let name = s(&mut ctx, 0x5400, "REVIEW3_UNSET");
+        assert_eq!(getenv(&mut ctx, name), 0);
+    }
 }

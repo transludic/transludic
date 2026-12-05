@@ -123,6 +123,9 @@ struct Traverse<'a> {
     queue: IPQueue,
     /// Jump table addresses already scanned.
     seen_tables: HashSet<u32>,
+    /// Ends of unrolled loops already scanned (unrolled.rs): their own set, since a loop's end
+    /// may also be where a jump table starts.
+    seen_unrolled: HashSet<u32>,
     /// Ranges within code sections that are known to be data (e.g. jump tables).
     data_ranges: Vec<std::ops::Range<u32>>,
     blocks: BTreeMap<u32, Block>,
@@ -146,6 +149,7 @@ impl<'a> Traverse<'a> {
             iat_refs: Default::default(),
             queue: IPQueue::default(),
             seen_tables: HashSet::new(),
+            seen_unrolled: HashSet::new(),
             data_ranges: Vec::new(),
             blocks: Default::default(),
             jump_table_of: Default::default(),

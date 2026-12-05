@@ -631,6 +631,28 @@ pub fn SetWindowPos(
     if uFlags & (SWP_NOSIZE | SWP_NOMOVE) == SWP_NOSIZE | SWP_NOMOVE {
         return true;
     }
+    // Every known window keeps its rect (GetWindowRect), the host window's or not.
+    if let Some(old) = super::get_rect(hWnd) {
+        let (x, y) = if uFlags & SWP_NOMOVE != 0 {
+            (old.left, old.top)
+        } else {
+            (X, Y)
+        };
+        let (w, h) = if uFlags & SWP_NOSIZE != 0 {
+            (old.right - old.left, old.bottom - old.top)
+        } else {
+            (cx, cy)
+        };
+        super::set_rect(
+            hWnd,
+            RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+        );
+    }
     let state = state();
     let window = state.window.borrow();
     let Some(window) = window.as_ref().filter(|w| w.borrow().hwnd == hWnd) else {

@@ -96,6 +96,11 @@ impl<'a> CodeGen<'a> {
 
     pub fn codegen_mmx(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
+        // The SSE2 forms keep their registers in ctx.cpu64, which only the runtime's x64
+        // feature has: without tc --sse they stay untranslated, as the rest of SSE does.
+        if is_wide(instr) && !super::sse() {
+            return false;
+        }
         match instr.mnemonic() {
             // movd moves 32 bits: zero-extended into an MMX register, or its low half out.
             // (The XMM forms of movd/movq are sse.rs's.)
@@ -211,5 +216,28 @@ impl<'a> CodeGen<'a> {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_wide;
+
+    fn decode(bytes: &[u8]) -> iced_x86::Instruction {
+        iced_x86::Decoder::with_ip(32, bytes, 0x1000, iced_x86::DecoderOptions::NONE).decode()
+    }
+
+    /// The SSE2 integer forms (an XMM operand) are the ones codegen_mmx leaves untranslated
+    /// without tc --sse; the MMX forms aren't.
+    #[test]
+    fn sse2_integer_forms_are_wide() {
+        assert!(is_wide(&decode(&[0x66, 0x0f, 0xef, 0xc1]))); // pxor xmm0, xmm1
+        assert!(is_wide(&decode(&[0x66, 0x0f, 0x70, 0xc1, 0x1b]))); // pshufd xmm0, xmm1, 1bh
+        assert!(is_wide(&decode(&[0xf3, 0x0f, 0x7e, 0x00]))); // movq xmm0, [eax]
+        assert!(is_wide(&decode(&[0x66, 0x0f, 0xd6, 0x00]))); // movq [eax], xmm0
+        assert!(is_wide(&decode(&[0x66, 0x0f, 0x62, 0x00]))); // punpckldq xmm0, [eax]
+        assert!(!is_wide(&decode(&[0x0f, 0xef, 0xc1]))); // pxor mm0, mm1
+        assert!(!is_wide(&decode(&[0x0f, 0x6f, 0x00]))); // movq mm0, [eax]
+        assert!(!is_wide(&decode(&[0x0f, 0x62, 0x00]))); // punpckldq mm0, [eax]
     }
 }

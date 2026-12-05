@@ -268,3 +268,79 @@ pub fn run(exe: &EXEData) {
     let mut ctx = load(exe);
     start(&mut ctx, exe);
 }
+
+/// Unit tests that call builtins' wrappers: a thread context over a small guest memory, whose
+/// only code is a return address (`RET`) for the wrappers to jump to.
+#[cfg(test)]
+pub(crate) mod test_util {
+    use runtime::{CPU, Cont, ContFn, Context, Memory};
+
+    pub const RET: u32 = 0x1000;
+    /// The initial stack pointer: the stack grows down from here.
+    pub const STACK: u32 = 0x8000;
+
+    fn ret(_ctx: &mut Context) -> Cont {
+        Cont(ret, 0)
+    }
+
+    /// Guest callbacks for tests (`CALLBACK_A`, `CALLBACK_B`): stdcall functions of five
+    /// arguments (as LPTIMECALLBACK) that run the thread's ON_CALLBACK with their address and
+    /// arguments, then return.
+    pub const CALLBACK_A: u32 = 0x1100;
+    pub const CALLBACK_B: u32 = 0x1200;
+    pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
+    thread_local! {
+        pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    fn callback(ctx: &mut Context, addr: u32) -> Cont {
+        let esp = ctx.cpu.regs.esp;
+        let args = std::array::from_fn(|i| ctx.memory.read::<u32>(esp + 4 + 4 * i as u32));
+        let mut f = ON_CALLBACK.with(|c| c.borrow_mut().take());
+        if let Some(f) = f.as_mut() {
+            f(ctx, addr, args);
+        }
+        ON_CALLBACK.with(|c| *c.borrow_mut() = f);
+        ctx.cpu.regs.esp += 4 + 20; // the return address (to the host) and the arguments
+        Cont(ret, 0)
+    }
+    fn callback_a(ctx: &mut Context) -> Cont {
+        callback(ctx, CALLBACK_A)
+    }
+    fn callback_b(ctx: &mut Context) -> Cont {
+        callback(ctx, CALLBACK_B)
+    }
+    static BLOCKS: [(u32, ContFn); 3] = [
+        (RET, ret),
+        (CALLBACK_A, callback_a),
+        (CALLBACK_B, callback_b),
+    ];
+
+    pub fn context() -> Context {
+        // Builtins may reach the host (winmm's timers read its clock): headless, with SDL's
+        // dummy drivers, so a test never opens a window or audio device on the desktop.
+        static HEADLESS: std::sync::Once = std::sync::Once::new();
+        HEADLESS.call_once(|| unsafe {
+            std::env::set_var("THESEUS_HEADLESS", "1");
+            std::env::set_var("SDL_VIDEODRIVER", "dummy");
+            std::env::set_var("SDL_AUDIODRIVER", "dummy");
+        });
+        crate::trace::init("");
+        let mut mem = Memory::leak_new(0x10000);
+        mem.null_page = false;
+        let mut ctx = Context::new(CPU::default(), 0, 1, mem, &BLOCKS, &[]);
+        ctx.cpu.regs.esp = STACK;
+        ctx
+    }
+
+    /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller
+    /// would before jumping to the builtin.
+    pub fn push_call(ctx: &mut Context, args: &[u32]) {
+        for &a in args.iter().rev() {
+            ctx.cpu.regs.esp -= 4;
+            ctx.memory.write::<u32>(ctx.cpu.regs.esp, a);
+        }
+        ctx.cpu.regs.esp -= 4;
+        ctx.memory.write::<u32>(ctx.cpu.regs.esp, RET);
+    }
+}

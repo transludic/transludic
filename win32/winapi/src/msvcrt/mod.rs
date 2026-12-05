@@ -76,6 +76,9 @@ struct State {
     signals: HashMap<i32, u32>,
     /// The environment ("NAME=value"), as _putenv leaves it.
     env: Vec<Vec<u8>>,
+    /// getenv's guest copies of kernel32's variables (not set through _putenv), by uppercase
+    /// name: (value, address of the value).
+    kernel32_env: HashMap<Vec<u8>, (Vec<u8>, u32)>,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.

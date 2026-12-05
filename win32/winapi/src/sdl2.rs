@@ -274,7 +274,7 @@ fn translate(st: &mut State, message: u32, wparam: u32, lparam: u32) {
             let (lx, ly) = st.mouse.unwrap_or((x, y));
             st.mouse = Some((x, y));
             let mut e = event(SDL_MOUSEMOTION);
-            put32(&mut e, 16, wparam & 0x13); // MK_LBUTTON/RBUTTON/MBUTTON ~ SDL button mask
+            put32(&mut e, 16, sdl_button_mask(wparam));
             put32(&mut e, 20, x as u32);
             put32(&mut e, 24, y as u32);
             put32(&mut e, 28, (x - lx) as u32);
@@ -305,14 +305,28 @@ fn translate(st: &mut State, message: u32, wparam: u32, lparam: u32) {
         0x20a => {
             let delta = (wparam >> 16) as u16 as i16 as i32 / 120;
             let mut e = event(SDL_MOUSEWHEEL);
+            // SDL_MouseWheelEvent: x at 16, y at 20, direction at 24, preciseX (float) at 28,
+            // preciseY at 32. A vertical wheel moves y and preciseY only.
             put32(&mut e, 20, delta as u32);
-            e[28..32].copy_from_slice(&(delta as f32).to_le_bytes()); // preciseY
+            e[32..36].copy_from_slice(&(delta as f32).to_le_bytes()); // preciseY
             st.events.push_back(e);
         }
         // WM_QUIT, WM_CLOSE
         0x12 | 0x10 => st.events.push_back(event(SDL_QUIT)),
         _ => {}
     }
+}
+
+/// The buttons held, from a mouse message's MK_* bits (wparam) to SDL's button mask:
+/// MK_LBUTTON (1) is SDL_BUTTON_LMASK (1), MK_MBUTTON (0x10) SDL_BUTTON_MMASK (2), MK_RBUTTON (2)
+/// SDL_BUTTON_RMASK (4), MK_XBUTTON1/2 (0x20/0x40) SDL_BUTTON_X1MASK/X2MASK (8/16).
+/// MK_SHIFT and MK_CONTROL aren't buttons.
+fn sdl_button_mask(wparam: u32) -> u32 {
+    [(0x01, 1), (0x10, 2), (0x02, 4), (0x20, 8), (0x40, 16)]
+        .iter()
+        .filter(|&&(mk, _)| wparam & mk != 0)
+        .map(|&(_, sdl)| sdl)
+        .sum()
 }
 
 fn event_type(e: &Event) -> u32 {
@@ -953,4 +967,17 @@ pub fn SDL_iconv_string(
     let out = alloc(ctx, bytes.len() as u32 + 4);
     ctx.memory[out..][..bytes.len()].copy_from_slice(&bytes);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    /// MK_* bits map to SDL's button mask bits, not copied through.
+    #[test]
+    fn mouse_button_mask() {
+        assert_eq!(super::sdl_button_mask(0x01), 1); // left
+        assert_eq!(super::sdl_button_mask(0x10), 2); // middle
+        assert_eq!(super::sdl_button_mask(0x02), 4); // right
+        assert_eq!(super::sdl_button_mask(0x20 | 0x40), 8 | 16); // X1, X2
+        assert_eq!(super::sdl_button_mask(0x01 | 0x02 | 0x04 | 0x08), 1 | 4); // shift/ctrl dropped
+    }
 }

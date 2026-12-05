@@ -113,6 +113,16 @@ impl Args {
         f64::from_bits(ctx.memory.read::<u64>(at))
     }
 
+    /// A signed pointer-sized integer (%Id, %zd, %td): sign-extended from 32 bits outside
+    /// long mode.
+    fn native_signed(&mut self, ctx: &Context) -> i64 {
+        if self.long_mode {
+            self.i64(ctx)
+        } else {
+            self.int(ctx) as i64
+        }
+    }
+
     /// A pointer-sized integer (size_t, ptrdiff_t, %p).
     fn native(&mut self, ctx: &Context) -> u64 {
         if self.long_mode {
@@ -305,7 +315,7 @@ pub fn format(
                 let v: i64 = if f.llong {
                     args.i64(ctx)
                 } else if f.native {
-                    args.native(ctx) as i64
+                    args.native_signed(ctx)
                 } else if f.short {
                     args.int(ctx) as i16 as i64
                 } else {
@@ -865,4 +875,35 @@ pub fn _snwprintf(ctx: &mut Context) -> i32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn _vsnwprintf(ctx: &mut Context, buf: u32, count: u32, fmt: u32, va: u32) -> i32 {
     print_buffer(ctx, buf, Some(count), fmt, Args::va_list(ctx, va), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Args, format};
+    use crate::test_util::context;
+
+    fn sprintf32(fmt: &str, args: &[u32]) -> String {
+        let mut ctx = context();
+        let va = 0x4000;
+        for (i, &a) in args.iter().enumerate() {
+            ctx.memory.write::<u32>(va + 4 * i as u32, a);
+        }
+        let fmt: Vec<u16> = fmt.bytes().map(|b| b as u16).collect();
+        let mut args = Args::va_list(&ctx, va);
+        let out = format(&mut ctx, &fmt, &mut args, false).ok().unwrap();
+        String::from_utf8(out.iter().map(|&u| u as u8).collect()).unwrap()
+    }
+
+    /// In 32-bit code the size prefixes I, z and t make %d/%i pointer-sized and signed; %u/%x
+    /// stay unsigned.
+    #[test]
+    fn native_size_signed_32() {
+        let m1 = -1i32 as u32;
+        assert_eq!(
+            sprintf32("%Id %zd %ti", &[m1, m1, -5i32 as u32]),
+            "-1 -1 -5"
+        );
+        assert_eq!(sprintf32("%Iu %zx", &[m1, m1]), "4294967295 ffffffff");
+        assert_eq!(sprintf32("%Id|%d", &[7, m1]), "7|-1");
+    }
 }

@@ -113,23 +113,34 @@ pub fn OpenFileMappingW(
     0
 }
 
+/// Adds `Condition` (3 bits) for each VER_* bit of `TypeMask` to the 64-bit condition mask:
+/// VER_MINORVERSION (1) at bit 0, VER_MAJORVERSION (2) at bit 3, ... VER_PRODUCT_TYPE (0x80)
+/// at bit 21. ConditionMask is a ULONGLONG (8 bytes of stack) and the result comes back in
+/// edx:eax.
 #[win32_derive::dllexport]
 pub fn VerSetConditionMask(
     _ctx: &mut Context,
-    ConditionMask: u32,
+    ConditionMask: u64,
     TypeMask: u32,
     Condition: u32,
-) -> u32 {
-    0
+) -> u64 {
+    let mut mask = ConditionMask;
+    for bit in 0..8 {
+        if TypeMask & (1 << bit) != 0 {
+            mask |= ((Condition & 7) as u64) << (3 * bit);
+        }
+    }
+    mask
 }
 
-/// Every version check passes: the programs ask "at least Windows N".
+/// Every version check passes: the programs ask "at least Windows N". dwlConditionMask is a
+/// DWORDLONG: 8 bytes of stack.
 #[win32_derive::dllexport]
 pub fn VerifyVersionInfoA(
     _ctx: &mut Context,
     lpVersionInformation: u32,
     dwTypeMask: u32,
-    dwlConditionMask: u32,
+    dwlConditionMask: u64,
 ) -> bool {
     true
 }
@@ -172,4 +183,33 @@ pub fn RtlVirtualUnwind(
     ContextPointers: u32,
 ) -> u32 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_util::{STACK, context, push_call};
+
+    /// VerSetConditionMask takes a ULONGLONG and two DWORDs (16 bytes of arguments, which it
+    /// pops) and returns the 64-bit mask in edx:eax.
+    #[test]
+    fn ver_set_condition_mask_stack_and_result() {
+        let mut ctx = context();
+        // VER_MAJORVERSION (2) | VER_SERVICEPACKMAJOR (0x20) with VER_GREATER_EQUAL (3), onto a
+        // mask that already has bits in its high half.
+        push_call(&mut ctx, &[0x8, 0x1, 0x22, 3]);
+        super::VerSetConditionMask_stdcall(&mut ctx);
+        assert_eq!(ctx.cpu.regs.esp, STACK);
+        let mask = (ctx.cpu.regs.edx as u64) << 32 | ctx.cpu.regs.eax as u64;
+        assert_eq!(mask, 0x1_0000_0008 | 3 << 3 | 3 << 15);
+    }
+
+    /// VerifyVersionInfoA's DWORDLONG condition mask: 16 bytes of arguments.
+    #[test]
+    fn verify_version_info_a_pops_16_bytes() {
+        let mut ctx = context();
+        push_call(&mut ctx, &[0x2000, 0x3, 0x18, 0]);
+        super::VerifyVersionInfoA_stdcall(&mut ctx);
+        assert_eq!(ctx.cpu.regs.esp, STACK);
+        assert_eq!(ctx.cpu.regs.eax, 1);
+    }
 }

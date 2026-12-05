@@ -33,7 +33,8 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     //   let foo = read(esp + 0);
     //   let bar = read(esp + 4);
     //   ...
-    // Each argument takes 4 bytes of stack, except f64 (e.g. glOrtho's), which takes 8.
+    // Each argument takes 4 bytes of stack, except f64 (e.g. glOrtho's) and u64 (DWORDLONG),
+    // which take 8.
     // The Win64 wrapper reads the same arguments from 8-byte slots (see fetch_args64).
     let mut stack_bytes = 0u32;
     let mut fetch_args64 = vec![];
@@ -55,6 +56,13 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 } else {
                     quote! { let #arg = f64::from_bits(ctx.memory.read::<u64>(sp + #offset64)); }
                 });
+                stack_bytes += 8;
+            } else if i > 0 && matches!(ty, Type::Path(p) if p.path.is_ident("u64")) {
+                // A 64-bit integer (DWORDLONG, ULONGLONG): 8 bytes of stack, or one slot.
+                v.push(quote! {
+                    let #arg = ctx.memory.read::<u64>(ctx.cpu.regs.esp + #offset);
+                });
+                fetch_args64.push(quote! { let #arg = ctx.memory.read::<u64>(sp + #offset64); });
                 stack_bytes += 8;
             } else if i > 0 && xmm < 4 && matches!(ty, Type::Path(p) if p.path.is_ident("f32")) {
                 v.push(quote! {

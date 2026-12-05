@@ -1,6 +1,9 @@
-//! Statistics only (TC_DATAFLOW_STATS=1), not used by codegen yet: esp tracking and register
-//! liveness at calls, toward lifting [esp+x] locals in frame-pointer-less functions and
-//! reloading only live registers after calls.
+//! esp tracking and register liveness at calls. `Stack`'s summaries are used by codegen:
+//! `clobbers`, the registers each function may change, decides which registers function mode
+//! reloads after a call (regmask::writes, on by default; TC_REGMASK=0 turns it off). The
+//! rest, `Live` and the statistics (TC_DATAFLOW_STATS=1), isn't used by codegen yet: it is
+//! toward lifting [esp+x] locals in frame-pointer-less functions and reloading only live
+//! registers after calls.
 //!
 //! - `Stack` (forward): esp and ebp as offsets from esp at entry, and which registers still
 //!   hold their entry value, also through push/pop: a register popped from the slot it was

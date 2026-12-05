@@ -36,8 +36,9 @@ impl<'a> CodeGen<'a> {
 
     pub fn codegen_string(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
-        // SSE2's movsd/cmpsd share mnemonics with the string instructions.
-        if instr.op0_kind() == iced_x86::OpKind::Register && instr.op0_register().is_xmm() {
+        // SSE2's movsd/cmpsd share mnemonics with the string instructions: an XMM operand in
+        // any position (`movsd qword [mem], xmm0` has it second) is SSE's.
+        if has_xmm_operand(instr) {
             return false;
         }
         if long_mode() {
@@ -143,5 +144,31 @@ impl<'a> CodeGen<'a> {
             _ => return false,
         }
         true
+    }
+}
+
+/// Whether any operand is an XMM register.
+fn has_xmm_operand(instr: &iced_x86::Instruction) -> bool {
+    (0..instr.op_count())
+        .any(|n| instr.op_kind(n) == iced_x86::OpKind::Register && instr.op_register(n).is_xmm())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_xmm_operand;
+
+    fn decode(bytes: &[u8]) -> iced_x86::Instruction {
+        iced_x86::Decoder::with_ip(32, bytes, 0x1000, iced_x86::DecoderOptions::NONE).decode()
+    }
+
+    /// SSE2's movsd/cmpsd, whichever operand is the XMM register, aren't string instructions.
+    #[test]
+    fn sse2_movsd_is_not_a_string_op() {
+        assert!(has_xmm_operand(&decode(&[0xf2, 0x0f, 0x11, 0x00]))); // movsd [eax], xmm0
+        assert!(has_xmm_operand(&decode(&[0xf2, 0x0f, 0x10, 0x00]))); // movsd xmm0, [eax]
+        assert!(has_xmm_operand(&decode(&[0xf2, 0x0f, 0xc2, 0xc1, 0x01]))); // cmpltsd xmm0, xmm1
+        assert!(!has_xmm_operand(&decode(&[0xa5]))); // movsd (string)
+        assert!(!has_xmm_operand(&decode(&[0xf3, 0xa5]))); // rep movsd
+        assert!(!has_xmm_operand(&decode(&[0xa7]))); // cmpsd (string)
     }
 }

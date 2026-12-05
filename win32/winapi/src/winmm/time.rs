@@ -197,14 +197,17 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
     if in_timer() {
         return; // no nesting: a callback that pumps messages doesn't run timers again
     }
-    let calls: Vec<(u32, u32, u32)> = {
+    // The due timers' ids. One-shot timers stay in the list until just before their call, so
+    // a callback earlier in this pass can still kill them (timeKillEvent), as it can kill a
+    // periodic one.
+    let due: Vec<u32> = {
         let mut state = state();
-        let mut calls = Vec::new();
-        state.timers.retain_mut(|t| {
-            if !pick(t) {
-                return true;
+        let mut due = Vec::new();
+        for t in state.timers.iter_mut().filter(|t| pick(t)) {
+            due.push(t.id);
+            if !t.periodic {
+                continue;
             }
-            calls.push((t.id, t.callback, t.user_data));
             // Ticks missed while the program was busy are dropped, not run in a burst.
             t.next = t.next.wrapping_add(t.period);
             if now.wrapping_sub(t.next) as i32 >= 0 {
@@ -212,13 +215,26 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
                 DROPPED.fetch_add(missed, Ordering::Relaxed);
                 t.next = now.wrapping_add(t.period);
             }
-            t.periodic
-        });
-        RUNS.fetch_add(calls.len() as u32, Ordering::Relaxed);
+        }
         publish(&state.timers);
-        calls
+        due
     };
-    for (id, callback, user_data) in calls {
+    for id in due {
+        // Skip a timer killed by an earlier callback of this pass; a one-shot timer ends here.
+        let (callback, user_data) = {
+            let mut state = state();
+            let Some(i) = state.timers.iter().position(|t| t.id == id) else {
+                continue;
+            };
+            let t = &state.timers[i];
+            let call = (t.callback, t.user_data);
+            if !t.periodic {
+                state.timers.remove(i);
+                publish(&state.timers);
+            }
+            call
+        };
+        RUNS.fetch_add(1, Ordering::Relaxed);
         // The callback is called from inside some API call: keep that caller's registers.
         let (regs, flags) = (ctx.cpu.regs.clone(), ctx.cpu.flags);
         CURRENT.set(Some(id));
@@ -239,4 +255,58 @@ pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
     ctx.memory.write::<u32>(ptc, 1);
     ctx.memory.write::<u32>(ptc + 4, 1_000_000);
     TIMERR_NOERROR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Timer, run, timeKillEvent};
+    use crate::test_util::{CALLBACK_A, CALLBACK_B, ON_CALLBACK, context};
+    use crate::winmm::state;
+
+    fn timer(id: u32, periodic: bool, callback: u32) -> Timer {
+        Timer {
+            id,
+            period: 10,
+            next: 0,
+            periodic,
+            callback,
+            user_data: id,
+            audio: false,
+        }
+    }
+
+    /// In one pass of due timers: a one-shot timer fires once and is gone; a periodic timer
+    /// or a one-shot timer killed by an earlier callback of the pass doesn't fire.
+    #[test]
+    fn timers_killed_in_the_same_pass_dont_fire() {
+        let mut ctx = context();
+        // Ids far from timeSetEvent's, picked by user data so other tests' timers stay out.
+        let (a, b, c, d) = (0x7000_0001, 0x7000_0002, 0x7000_0003, 0x7000_0004);
+        let mine = move |t: &Timer| (a..=d).contains(&t.id);
+        state().timers.extend([
+            timer(a, false, CALLBACK_A), // kills b and c
+            timer(b, true, CALLBACK_B),
+            timer(c, false, CALLBACK_B),
+            timer(d, false, CALLBACK_B),
+        ]);
+        let fired = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let f = fired.clone();
+        ON_CALLBACK.with(|cb| {
+            *cb.borrow_mut() = Some(Box::new(move |ctx, addr, args| {
+                f.borrow_mut().push(args[0]);
+                if addr == CALLBACK_A {
+                    timeKillEvent(ctx, b);
+                    timeKillEvent(ctx, c);
+                }
+            }))
+        });
+        run(&mut ctx, mine, 0);
+        assert_eq!(*fired.borrow(), vec![a, d]);
+        // The one-shots ran or were killed; nothing of these is left.
+        assert!(!state().timers.iter().any(|t| mine(t)));
+        fired.borrow_mut().clear();
+        run(&mut ctx, mine, 100);
+        assert!(fired.borrow().is_empty());
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+    }
 }
