@@ -3,7 +3,80 @@
 
 use runtime::Context;
 
-use super::{SEL_CODE, SEL_DATA, bios, int21, set_cf, state, todo_once};
+use super::{SEL_CODE, SEL_DATA, SEL_ENV, SEL_PSP, bios, int21, set_cf, state, todo_once};
+
+/// LDT selectors handed out by DPMI (0000h, 0002h, 000Ah, 0100h) and int 21h 48h, from 0x200 up
+/// to the runtime's 8192 descriptors; freed ones are reused. DOS/4GW's fixed selectors (PSP,
+/// environment, flat code and data) are never handed out or freed.
+pub struct Selectors {
+    /// Descriptors in use, by index (selector >> 3).
+    used: Vec<bool>,
+    /// 0002h's selectors by real-mode segment: the same segment always gets the same one, and
+    /// they are never freed (as the DPMI spec says).
+    by_segment: std::collections::HashMap<u16, u16>,
+}
+
+impl Selectors {
+    const COUNT: usize = 8192;
+    const FIRST: usize = 0x200 >> 3;
+    const FIXED: [u16; 4] = [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA];
+
+    pub fn new() -> Self {
+        let mut used = vec![false; Self::COUNT];
+        for sel in Self::FIXED {
+            used[(sel >> 3) as usize] = true;
+        }
+        Selectors {
+            used,
+            by_segment: Default::default(),
+        }
+    }
+
+    fn sel(index: usize) -> u16 {
+        (index as u16) << 3 | 7 // LDT, ring 3
+    }
+
+    /// `n` consecutive selectors (the lowest free run): the first, or None if none are left.
+    pub fn alloc(&mut self, n: u16) -> Option<u16> {
+        let n = n.max(1) as usize;
+        let mut run = 0;
+        for i in Self::FIRST..Self::COUNT {
+            if self.used[i] {
+                run = 0;
+                continue;
+            }
+            run += 1;
+            if run == n {
+                let first = i + 1 - n;
+                self.used[first..=i].fill(true);
+                return Some(Self::sel(first));
+            }
+        }
+        None
+    }
+
+    /// Free a selector: false if it isn't one we handed out. 0002h's stay (true).
+    pub fn free(&mut self, sel: u16) -> bool {
+        let i = (sel >> 3) as usize;
+        if i < Self::FIRST || i >= Self::COUNT || !self.used[i] {
+            return false;
+        }
+        if !self.by_segment.values().any(|&s| s >> 3 == sel >> 3) {
+            self.used[i] = false;
+        }
+        true
+    }
+
+    /// 0002h: the selector for real-mode segment `seg` (and whether it is new).
+    pub fn for_segment(&mut self, seg: u16) -> Option<(u16, bool)> {
+        if let Some(&sel) = self.by_segment.get(&seg) {
+            return Some((sel, false));
+        }
+        let sel = self.alloc(1)?;
+        self.by_segment.insert(seg, sel);
+        Some((sel, true))
+    }
+}
 
 /// A first-fit allocator over an address range, in units of `align` bytes.
 pub struct Arena {
@@ -281,24 +354,35 @@ pub fn int31(ctx: &mut Context) {
         // Allocate LDT descriptors: cx of them, consecutive.
         0x0000 => {
             let n = ctx.cpu.regs.get_cx().max(1);
-            let mut st = state();
-            let sel = st.next_selector | 7; // LDT, ring 3
-            st.next_selector += 8 * n;
-            for i in 0..n {
-                runtime::dos::set_seg_base(sel + i * 8, 0);
+            let sel = state().selectors.alloc(n);
+            match sel {
+                Some(sel) => {
+                    for i in 0..n as u32 {
+                        runtime::dos::set_seg_base((sel as u32 + i * 8) as u16, 0);
+                    }
+                    ctx.cpu.regs.set_ax(sel);
+                }
+                None => fail(ctx, 0x8011),
             }
-            ctx.cpu.regs.set_ax(sel);
         }
         // Free a descriptor.
-        0x0001 => {}
+        0x0001 => {
+            let sel = ctx.cpu.regs.get_bx();
+            if !state().selectors.free(sel) {
+                fail(ctx, 0x8022);
+            }
+        }
         // Segment to descriptor: a selector for real-mode segment bx.
         0x0002 => {
             let seg = ctx.cpu.regs.get_bx();
-            let mut st = state();
-            let sel = st.next_selector | 7;
-            st.next_selector += 8;
-            runtime::dos::set_seg_base(sel, seg as u32 * 16);
-            ctx.cpu.regs.set_ax(sel);
+            let sel = state().selectors.for_segment(seg);
+            match sel {
+                Some((sel, _)) => {
+                    runtime::dos::set_seg_base(sel, seg as u32 * 16);
+                    ctx.cpu.regs.set_ax(sel);
+                }
+                None => fail(ctx, 0x8011),
+            }
         }
         // Selector increment.
         0x0003 => ctx.cpu.regs.set_ax(8),
@@ -318,11 +402,14 @@ pub fn int31(ctx: &mut Context) {
         // Create an alias descriptor (same base).
         0x000a => {
             let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_bx());
-            let mut st = state();
-            let sel = st.next_selector | 7;
-            st.next_selector += 8;
-            runtime::dos::set_seg_base(sel, base);
-            ctx.cpu.regs.set_ax(sel);
+            let sel = state().selectors.alloc(1);
+            match sel {
+                Some(sel) => {
+                    runtime::dos::set_seg_base(sel, base);
+                    ctx.cpu.regs.set_ax(sel);
+                }
+                None => fail(ctx, 0x8011),
+            }
         }
         // Get descriptor: an 8-byte descriptor at es:edi.
         0x000b => {
@@ -351,8 +438,12 @@ pub fn int31(ctx: &mut Context) {
             let mut st = state();
             match st.dos_mem.alloc(paras * 16) {
                 Some(addr) => {
-                    let sel = st.next_selector | 7;
-                    st.next_selector += 8;
+                    let Some(sel) = st.selectors.alloc(1) else {
+                        st.dos_mem.free(addr);
+                        drop(st);
+                        fail(ctx, 0x8011);
+                        return;
+                    };
                     runtime::dos::set_seg_base(sel, addr);
                     ctx.cpu.regs.set_ax((addr >> 4) as u16);
                     ctx.cpu.regs.set_dx(sel);
@@ -368,8 +459,13 @@ pub fn int31(ctx: &mut Context) {
         }
         // Free conventional memory (selector dx).
         0x0101 => {
-            let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_dx());
-            if !state().dos_mem.free(base) {
+            let sel = ctx.cpu.regs.get_dx();
+            let base = runtime::dos::seg_base_of(sel);
+            let mut st = state();
+            if st.dos_mem.free(base) {
+                st.selectors.free(sel);
+            } else {
+                drop(st);
                 fail(ctx, 9);
             }
         }
@@ -579,8 +675,10 @@ pub fn dos_alloc(ctx: &mut Context, paras: u32) -> Option<u16> {
     clear(ctx, addr, size);
     runtime::note_guest_top(addr + size);
     let mut st = state();
-    let sel = st.next_selector | 7;
-    st.next_selector += 8;
+    let Some(sel) = st.selectors.alloc(1) else {
+        st.heap.free(addr);
+        return None;
+    };
     runtime::dos::set_seg_base(sel, addr);
     Some(sel)
 }
@@ -602,7 +700,12 @@ pub fn dos_resize(sel: u16, paras: u32) -> Result<(), Option<u32>> {
 
 pub fn dos_free(sel: u16) -> bool {
     let base = runtime::dos::seg_base_of(sel);
-    state().heap.free(base)
+    let mut st = state();
+    let ok = st.heap.free(base);
+    if ok {
+        st.selectors.free(sel);
+    }
+    ok
 }
 
 pub fn flat_selectors() -> (u16, u16) {
@@ -675,5 +778,60 @@ mod tests {
         assert!(!g.resize_in_place(a, u32::MAX));
         // The last block grows to the end.
         assert_eq!(g.max_in_place(b), Some(0x20000 - b));
+    }
+
+    #[test]
+    fn selectors_reused() {
+        let mut s = Selectors::new();
+        // The first ones are as the old bump counter gave them.
+        assert_eq!(s.alloc(1), Some(0x207));
+        assert_eq!(s.alloc(1), Some(0x20f));
+        assert_eq!(s.alloc(3), Some(0x217));
+        assert_eq!(s.alloc(1), Some(0x22f));
+        // Freed ones come back, lowest first; double frees and unknown selectors fail.
+        assert!(s.free(0x20f));
+        assert!(!s.free(0x20f));
+        assert!(!s.free(0x3f7));
+        assert_eq!(s.alloc(1), Some(0x20f));
+        // A run needs n free in a row: the gap of 1 at 0x207 is skipped.
+        assert!(s.free(0x207));
+        assert_eq!(s.alloc(2), Some(0x237));
+        assert_eq!(s.alloc(1), Some(0x207));
+    }
+
+    #[test]
+    fn selectors_fixed_never_handed_out() {
+        let mut s = Selectors::new();
+        for sel in [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA] {
+            assert!(!s.free(sel));
+        }
+        let mut seen = Vec::new();
+        while let Some(sel) = s.alloc(1) {
+            seen.push(sel >> 3);
+        }
+        assert_eq!(seen.len(), 8192 - 64);
+        for sel in [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA] {
+            assert!(!seen.contains(&(sel >> 3)));
+        }
+        // Exhausted: none left, even for 0002h, and a large run fails without overflowing.
+        assert_eq!(s.alloc(1), None);
+        assert_eq!(s.for_segment(0xa000), None);
+        assert!(s.free(0x1ff7));
+        assert_eq!(s.alloc(0xffff), None);
+        assert_eq!(s.alloc(1), Some(0x1ff7));
+    }
+
+    #[test]
+    fn selectors_per_segment() {
+        let mut s = Selectors::new();
+        let (a, new) = s.for_segment(0xa000).unwrap();
+        assert!(new);
+        assert_eq!(s.for_segment(0xa000), Some((a, false)));
+        let (b, _) = s.for_segment(0xb800).unwrap();
+        assert_ne!(a, b);
+        // Freeing a 0002h selector leaves it (and the cache) as it was.
+        assert!(s.free(a));
+        assert_ne!(s.alloc(1), Some(a));
+        assert_eq!(s.for_segment(0xa000), Some((a, false)));
     }
 }
