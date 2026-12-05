@@ -14,6 +14,7 @@ pub mod com;
 pub mod comctl32;
 pub mod comdlg32;
 pub mod crash;
+pub mod crtdll;
 pub mod crypt32;
 pub mod d3d9;
 pub mod d3dx9_27;
