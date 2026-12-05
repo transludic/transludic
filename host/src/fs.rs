@@ -270,6 +270,56 @@ mod mem {
         }
     }
 
+    /// `path` is about to be rewritten, renamed or deleted. Its remote readers fetch what they
+    /// haven't cached from the page by path, and the page keeps one copy per path: if readers
+    /// have the current version open, keep its contents here for them until they close, so they
+    /// go on reading what they opened (not the new contents mixed with their cached blocks, or
+    /// nothing). Rare: a program that replaces a large file it still has open for reading.
+    fn retire(path: &str) {
+        let (len, id) = {
+            let fs = fs();
+            let fs = fs.as_ref().unwrap();
+            match fs.files.get(path) {
+                Some(&Content::Remote(len, id))
+                    if fs.readers.contains_key(&id) && !fs.retired.contains_key(&id) =>
+                {
+                    (len, id)
+                }
+                _ => return,
+            }
+        };
+        let mut data = vec![0; len as usize];
+        if !page::read_file(path, None, &mut data) {
+            log::warn!("{path}: couldn't keep the version its readers have open");
+            return;
+        }
+        let mut fs = fs();
+        let fs = fs.as_mut().unwrap();
+        if fs.readers.contains_key(&id) {
+            fs.retired.insert(id, data);
+        }
+    }
+
+    /// How many retired versions are kept (for tests).
+    #[cfg(test)]
+    pub fn retired_versions() -> usize {
+        fs().as_ref().unwrap().retired.len()
+    }
+
+    /// `buf.len()` bytes from `offset` of version `id` of the file at `path`: kept here if it
+    /// was retired, else from the page.
+    fn read_version(path: &str, id: u32, offset: u64, buf: &mut [u8]) -> bool {
+        if let Some(data) = fs().as_ref().unwrap().retired.get(&id) {
+            let at = offset as usize;
+            let Some(part) = data.get(at..at + buf.len()) else {
+                return false;
+            };
+            buf.copy_from_slice(part);
+            return true;
+        }
+        page::read_file(path, Some(offset), buf)
+    }
+
     /// An in-memory filesystem, keyed by absolute '/'-separated path.
     /// Directories are implied by the paths of the files inside them, or created empty.
     #[derive(Default)]
@@ -278,6 +328,11 @@ mod mem {
         /// Directories made with create_dir (they may have no files yet).
         dirs: std::collections::BTreeSet<String>,
         cwd: String,
+        /// Remote readers open (File::remote), by the id of the version they read.
+        readers: HashMap<u32, usize>,
+        /// Versions rewritten, renamed or deleted while readers had them open: their contents,
+        /// until the last of those readers closes (see retire).
+        retired: HashMap<u32, Vec<u8>>,
     }
 
     static FS: Mutex<Option<MemFs>> = Mutex::new(None);
@@ -286,9 +341,8 @@ mod mem {
         let mut fs = FS.lock().unwrap();
         if fs.is_none() {
             *fs = Some(MemFs {
-                files: Default::default(),
-                dirs: Default::default(),
                 cwd: "/".into(),
+                ..Default::default()
             });
         }
         fs
@@ -412,7 +466,7 @@ mod mem {
                     let block = &mut self.blocks[i];
                     block.key = (id, n);
                     block.data.resize(BLOCK.min(len - n * BLOCK) as usize, 0);
-                    if !page::read_file(path, Some(n * BLOCK), &mut block.data) {
+                    if !read_version(path, id, n * BLOCK, &mut block.data) {
                         block.used = 0;
                         block.key = (0, 0);
                         return Err(not_found());
@@ -436,7 +490,8 @@ mod mem {
         /// A remote file larger than a block, opened for reading: its length and id. Reads go
         /// through the block cache (or, if long, straight into the caller's buffer) instead of
         /// the file being held whole. Smaller files are read whole when opened: one trip to the
-        /// page either way, and a reader keeps what it opened if the program rewrites the file.
+        /// page either way, and a reader keeps what it opened if the program rewrites the file
+        /// (as a remote reader does too, see retire).
         remote: Option<(u64, u32)>,
     }
 
@@ -458,6 +513,7 @@ mod mem {
                 return;
             }
             self.dirty = false;
+            retire(&self.path);
             let content = persist(&self.path, &self.data);
             fs().as_mut()
                 .unwrap()
@@ -469,6 +525,17 @@ mod mem {
     impl Drop for File {
         fn drop(&mut self) {
             self.store();
+            if let Some((_, id)) = self.remote {
+                let mut fs = fs();
+                let fs = fs.as_mut().unwrap();
+                if let Some(n) = fs.readers.get_mut(&id) {
+                    *n -= 1;
+                    if *n == 0 {
+                        fs.readers.remove(&id);
+                        fs.retired.remove(&id);
+                    }
+                }
+            }
         }
     }
 
@@ -482,7 +549,7 @@ mod mem {
                 let buf = &mut buf[..n as usize];
                 if n >= DIRECT {
                     // Straight into the caller's buffer (for ReadFile, the guest's).
-                    if !page::read_file(&self.path, Some(self.pos), buf) {
+                    if !read_version(&self.path, id, self.pos, buf) {
                         return Err(not_found());
                     }
                 } else {
@@ -554,11 +621,19 @@ mod mem {
         }
         // Read in parts: a large remote file the program only reads (OPEN_ALWAYS without write
         // access opens it with create, but leaves it as it is).
-        let remote = match fs().as_ref().unwrap().files.get(&path) {
-            Some(Content::Remote(n, id)) if *n > BLOCK && !options.write && !options.truncate => {
-                Some((*n, *id))
+        // Counted as a reader of its version (see retire).
+        let remote = {
+            let mut fs = fs();
+            let fs = fs.as_mut().unwrap();
+            match fs.files.get(&path) {
+                Some(&Content::Remote(n, id))
+                    if n > BLOCK && !options.write && !options.truncate =>
+                {
+                    *fs.readers.entry(id).or_default() += 1;
+                    Some((n, id))
+                }
+                _ => None,
             }
-            _ => None,
         };
         let data = match exists {
             _ if remote.is_some() => Vec::new(),
@@ -658,6 +733,7 @@ mod mem {
 
     pub fn remove_file(path: &Path) -> Result<()> {
         let path = normalize(path);
+        retire(&path);
         let removed = {
             let mut fs = fs();
             let fs = fs.as_mut().unwrap();
@@ -734,6 +810,8 @@ mod mem {
     pub fn rename(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
         let data = contents(&from).ok_or_else(not_found)??;
+        retire(&from);
+        retire(&to);
         let content = persist(&to, &data);
         if from != to {
             page::forget_file(&from);
@@ -750,6 +828,7 @@ mod mem {
     pub fn copy(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
         let data = contents(&from).ok_or_else(not_found)??;
+        retire(&to);
         let content = persist(&to, &data);
         fs().as_mut().unwrap().files.insert(to, content);
         Ok(())
@@ -911,5 +990,51 @@ mod tests {
         assert!(!mem::exists(Path::new(d)));
         assert!(mem::remove_dir(Path::new(d)).is_err());
         assert!(mem::is_dir(Path::new("/t_remove_dir")));
+    }
+
+    fn read_at(f: &mut mem::File, at: usize, len: usize) -> Vec<u8> {
+        let mut buf = vec![0; len];
+        f.seek(SeekFrom::Start(at as u64)).unwrap();
+        f.read_exact(&mut buf).unwrap();
+        buf
+    }
+
+    /// A large file read in parts goes on reading the version it opened when the program
+    /// rewrites, renames or deletes it: no blocks of the new contents among those it cached,
+    /// and no NotFound.
+    #[test]
+    fn remote_reader_keeps_its_version() {
+        let path = "/t_versions/pkg.u";
+        let old = mount_page_file(path, 1536 << 10, 3);
+        let mut r = open(path, |o| o.read(true)).unwrap();
+        assert_eq!(read_at(&mut r, 0, 100), old[..100]); // block 0 cached
+        {
+            let mut w = open(path, |o| o.write(true).create(true).truncate(true)).unwrap();
+            w.write_all(&vec![0xee; 1600 << 10]).unwrap();
+        }
+        assert_eq!(page_len(path), Some(1600 << 10));
+        // A block it hadn't read, and a read long enough to bypass the cache.
+        assert_eq!(
+            read_at(&mut r, 400 << 10, 1000),
+            old[400 << 10..(400 << 10) + 1000]
+        );
+        assert_eq!(read_at(&mut r, 100, 1 << 20), old[100..100 + (1 << 20)]);
+        // A new reader reads the new version.
+        let mut r2 = open(path, |o| o.read(true)).unwrap();
+        assert_eq!(read_at(&mut r2, 300 << 10, 10), [0xee; 10]);
+        // Renamed, then deleted.
+        let moved = "/t_versions/moved.u";
+        mem::rename(Path::new(path), Path::new(moved)).unwrap();
+        assert_eq!(read_at(&mut r2, 700 << 10, 10), [0xee; 10]);
+        assert_eq!(
+            read_at(&mut r, 1500 << 10, 10),
+            old[1500 << 10..(1500 << 10) + 10]
+        );
+        mem::remove_file(Path::new(moved)).unwrap();
+        assert_eq!(page_len(moved), None);
+        assert_eq!(read_at(&mut r2, 1200 << 10, 10), [0xee; 10]);
+        drop(r);
+        drop(r2);
+        assert_eq!(mem::retired_versions(), 0);
     }
 }
