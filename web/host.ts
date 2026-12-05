@@ -462,6 +462,9 @@ const APPLE_MOBILE =
  * uncapped. 60 by default on iPads and iPhones, where Deus Ex otherwise runs 300+ frames a second
  * on battery. */
 const FPS = Number(new URLSearchParams(window.location.search).get("fps") ?? (APPLE_MOBILE ? 60 : 0));
+/** The shortest interval between refreshes counted for a program that waits for them (see
+ * refresh_counter), ms: a 90 Hz display's every one, a 120 Hz one's every other. */
+const REFRESH_MIN_MS = 10;
 /** ?env.THESEUS_GL_STATS: log the time the page spends running GL commands, as the worker logs
  * its side (opengl32's remote.rs). */
 const GL_STATS = new URLSearchParams(window.location.search).has("env.THESEUS_GL_STATS");
@@ -502,6 +505,12 @@ class Host implements exe.WasmHost {
     this.consoleDom.id = "console";
     document.body.appendChild(this.consoleDom);
     this.messageQueue.listenKeys();
+    const refresh = () => {
+      this.renderStats.refreshes++;
+      this.renderStats.drawn = this.presenter?.draws ?? 0;
+      requestAnimationFrame(refresh);
+    };
+    requestAnimationFrame(refresh);
   }
 
   /** The worker's last call, and whether it still waits for the answer (telemetry, when frames
@@ -724,8 +733,11 @@ class Host implements exe.WasmHost {
     setGameSize(this.window_!, width, height);
   }
 
-  /** Frames drawn to the window (globalThis.renderStats, for test harnesses). */
-  renderStats = (globalThis as any).renderStats = { frames: 0 };
+  /** For test harnesses (globalThis.renderStats): frames the program presented (2D: render; GL
+   * frames are counted in globalThis.glFrames), the program's own work on them in ms (the worker's
+   * time less its waits, host/src/wasm.rs frame_busy_ms; 2D and GL), the display's refreshes
+   * (animation frames) meanwhile, and 2D frames drawn (present.ts: at most one per refresh). */
+  renderStats = (globalThis as any).renderStats = { frames: 0, workerMs: 0, refreshes: 0, drawn: 0 };
 
   /** The frame the window shows, at the game's size (globalThis.shownFrame, for test harnesses
    * that wait for a screen or compare scalers). */
@@ -754,6 +766,7 @@ class Host implements exe.WasmHost {
       draw2d(this.window_!, surface, this.big);
     }
     this.renderStats.frames++;
+    this.renderStats.workerMs += workerMs ?? 0;
     this.telemetry?.frame(performance.now() - start, workerMs);
   }
 
@@ -904,6 +917,25 @@ class Host implements exe.WasmHost {
     }, 4);
   }
 
+  /** The display's refreshes, for a program that waits for them (host/src/wasm.rs refresh_count):
+   * the word at `addr` counts animation frames, at most one per REFRESH_MIN_MS (at 120 Hz every
+   * other one: a DOS game's frames needn't come faster than its VGA's 70 Hz), and is notified
+   * at each. */
+  refresh_counter(addr: number): void {
+    const word = new Int32Array(this.wasmMemory.buffer, addr, 1);
+    Atomics.store(word, 0, 1);
+    let last = -Infinity;
+    const refresh = (t: number) => {
+      if (t - last >= REFRESH_MIN_MS) {
+        last = t;
+        if (Atomics.add(word, 0, 1) === -1) Atomics.store(word, 0, 1); // (never 0: "not counting")
+        Atomics.notify(word, 0);
+      }
+      requestAnimationFrame(refresh);
+    };
+    requestAnimationFrame(refresh);
+  }
+
   /** A program with a file tree has a file worker (io.ts) for its file calls. Without one, there
    * are no files to read (2), and what the program writes isn't kept (2: it keeps it itself). */
   read_file(path: string, _ptr: number, len: number, offset?: number): number {
@@ -986,6 +1018,7 @@ class Host implements exe.WasmHost {
         done();
       }
       if (frame) this.telemetry?.frame(now - start, workerMs);
+      if (frame) this.renderStats.workerMs += workerMs ?? 0;
       if (frame) this.onFrame?.(workerMs);
       // For test harnesses: GL frames run (renderStats counts 2D ones).
       if (frame) (globalThis as any).glFrames = ((globalThis as any).glFrames ?? 0) + 1;

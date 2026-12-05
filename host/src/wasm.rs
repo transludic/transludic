@@ -424,6 +424,39 @@ pub(crate) fn wait_input(ms: f64) {
     unimplemented!("synchronous blocking requires worker mode");
 }
 
+/// The display's refreshes, counted by the page in shared memory (0 until it has its address,
+/// which goes along with the first refresh_count).
+static REFRESHES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static REFRESHES_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn refresh_count() -> Option<u32> {
+    if !REFRESHES_SENT.swap(true, Ordering::Relaxed) {
+        let args = js_sys::Array::of1(&JsValue::from(REFRESHES.as_ptr() as u32));
+        host::host()
+            .chan
+            .lock()
+            .unwrap()
+            .send_async("refresh_counter", args);
+    }
+    match REFRESHES.load(Ordering::Acquire) {
+        0 => None,
+        n => Some(n as u32),
+    }
+}
+
+/// Block until the page counts a refresh past `seen` (it notifies REFRESHES), or for `ms`.
+pub(crate) fn wait_refresh(seen: u32, ms: f64) {
+    if REFRESHES.load(Ordering::Acquire) == 0 {
+        return wait_input(ms);
+    }
+    #[cfg(feature = "wasm_worker")]
+    unsafe {
+        std::arch::wasm32::memory_atomic_wait32(REFRESHES.as_ptr(), seen as i32, (ms * 1e6) as i64);
+    }
+    #[cfg(not(feature = "wasm_worker"))]
+    unimplemented!("synchronous blocking requires worker mode");
+}
+
 thread_local! {
     /// When the last frame ended, and how long this worker has been blocked since (waiting for
     /// the page, or sleeping): what's left of the interval is the program's own work.
@@ -576,6 +609,7 @@ export interface WasmHost {
     audio_close(counters: number): void;
 
     ticker(request: number, due: number, grace: number, origin: number): void;
+    refresh_counter(addr: number): void;
 
     read_file(path: string, ptr: number, len: number, offset?: number): number | Promise<number>;
     write_file(path: string, ptr: number, len: number): number | Promise<number>;

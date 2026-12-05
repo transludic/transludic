@@ -123,3 +123,38 @@ pub fn interrupts_enabled() -> bool {
 pub fn if_bit() -> u32 {
     if interrupts_enabled() { 0x200 } else { 0 }
 }
+
+/// A flat DOS program's frames: the copy of a whole frame into video memory (e.g. Build's
+/// back buffer to 0xa0000) marks one finished. Watched copies start at `dst` and are at least
+/// `min_len` bytes (0: none watched); the dos crate sets it for the video mode.
+static FRAME_DST: AtomicU32 = AtomicU32::new(0);
+static FRAME_MIN: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Frames finished since the dos crate last took them (take_frames).
+static FRAMES: AtomicU32 = AtomicU32::new(0);
+
+pub fn watch_frame_copies(dst: u32, min_len: u32) {
+    FRAME_MIN.store(min_len, Ordering::Relaxed);
+    FRAME_DST.store(dst, Ordering::Relaxed);
+}
+
+/// A bulk copy of `len` bytes to `dst` (rep movs): if it is a frame's, count it and request an
+/// interrupt, so the dos crate sees the frame finished at the program's next call (where the
+/// guest's state is all in its Context), not inside the string instruction.
+#[inline]
+pub fn copied(dst: u32, len: u32) {
+    if dst == FRAME_DST.load(Ordering::Relaxed) && len >= FRAME_MIN.load(Ordering::Relaxed) {
+        FRAMES.fetch_add(1, Ordering::Relaxed);
+        crate::interrupt::request();
+    }
+}
+
+/// A frame finished another way (a page flip): as `copied` for a watched copy.
+pub fn note_frame() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+    crate::interrupt::request();
+}
+
+/// Frames finished since the last call.
+pub fn take_frames() -> u32 {
+    FRAMES.swap(0, Ordering::Relaxed)
+}

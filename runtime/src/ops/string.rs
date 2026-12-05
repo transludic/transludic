@@ -98,6 +98,9 @@ impl Context {
             let n = n as usize;
             self.note_copy(d as u32, n as u32, s as u32);
             self.memory.bytes.copy_within(s..s + n, d);
+            if cfg!(feature = "seg-bases") {
+                crate::dos::copied(d as u32, n as u32);
+            }
             self.cpu.regs.esi = ((s + n) as u32).wrapping_sub(sb);
             self.cpu.regs.edi = ((d + n) as u32).wrapping_sub(db);
             self.cpu.regs.ecx = 0;
