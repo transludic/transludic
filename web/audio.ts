@@ -207,6 +207,12 @@ function context(): AudioContext {
   return ctx;
 }
 
+/** Start audio, in a user gesture's handler (iOS lets it start only there): the start screen's
+ * tap (start.ts), before the program has opened its stream. */
+export function unlockAudio() {
+  resume();
+}
+
 function resume() {
   // Not while the page is paused (lifecycle.ts): it resumes the audio itself.
   if (paused) return;

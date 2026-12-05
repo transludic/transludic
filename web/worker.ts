@@ -1,5 +1,6 @@
 // Note that the specific exe here doesn't matter, we just need the same types found in all of them.
 import type * as exe from "./exe/basicdd/basicdd.js";
+import { EXE_BASE, WASM_BASE } from "./config.js";
 
 /** The program's file worker (io.ts), which answers its file calls; the page answers the rest. */
 let io: MessagePort | undefined;
@@ -75,7 +76,10 @@ async function run(start: StartMessage) {
     performance.now = () => (last = Math.max(last, now() - paused[0]!));
   }
   const begin = performance.now();
-  const exe = await import(`./exe/${name}/${name}.js`);
+  // A hosted build (config.ts) has the modules where it says; the dev server, in exe/.
+  const exe = EXE_BASE
+    ? await import(/* @vite-ignore */ new URL(`${EXE_BASE}${name}/${name}.js`, self.location.href).href)
+    : await import(`./exe/${name}/${name}.js`);
   // The compiled module, kept from the module's own init to hand to the program's thread
   // workers. (Its URL is the glue's: built here, the bundler would make every program's a
   // dependency of this worker.)
@@ -85,7 +89,7 @@ async function run(start: StartMessage) {
   (WebAssembly as any).instantiate = (bytes: any, imports: any) =>
     instantiate(bytes, imports).then((r: any) => (r instanceof WebAssembly.Instance ? r : keep(r)));
   try {
-    await exe.default(/* module */ undefined, memory);
+    await exe.default({ module_or_path: wasmResponse(name), memory });
   } finally {
     Object.assign(WebAssembly, { instantiateStreaming, instantiate });
   }
@@ -107,6 +111,32 @@ async function run(start: StartMessage) {
   // read when the program opens them (the page's read_file, opfs.ts).
   for (const [path, size] of start.files ?? []) exe.mount_remote_file(`/${path}`, size);
   exe.main();
+}
+
+/** The program's wasm module, fetched here so the page can show its download (host's
+ * `progress`, every 64 KB or so, in bytes received: decoded, if the server compressed it). */
+async function wasmResponse(name: string): Promise<Response> {
+  const url = WASM_BASE ? new URL(`${WASM_BASE}${name}_bg.wasm`, self.location.href) : new URL(`./exe/${name}/${name}_bg.wasm`, import.meta.url);
+  const response = await fetch(url);
+  if (!response.ok || !response.body) throw new Error(`${url}: HTTP ${response.status}`);
+  let received = 0;
+  let told = 0;
+  const counted = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, out) {
+        received += chunk.byteLength;
+        if (received - told >= 1 << 16) {
+          told = received;
+          self.postMessage({ func: "progress", args: [received], retAddr: 0 });
+        }
+        out.enqueue(chunk);
+      },
+      flush() {
+        self.postMessage({ func: "progress", args: [received], retAddr: 0 });
+      },
+    }),
+  );
+  return new Response(counted, { headers: { "Content-Type": "application/wasm" } });
 }
 
 /** A guest thread's worker (threads/PLAN.md): the same module on the same memory, running the

@@ -35,6 +35,7 @@
 // A Keyboard chip brings up the soft keyboard (a hidden text field) and types what it sends as
 // the program's keys: names (Deus Ex's save names), codes on keypads, the console.
 
+import { HOSTED } from "./config.js";
 import type { PadAction, PadSink } from "./gamepad.js";
 
 /** Where the controls' input goes: the program's keys and mouse buttons, as for a gamepad. While
@@ -111,7 +112,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   // partial lean (DodgeClickTime is 0, so pulses don't dodge; the pulses replace the Shift walk
   // gait). The right thumb looks by dragging on the game and fires with Fire (or a tap on the
   // game); menus are tapped directly, in either mode.
-  dxp_prog: {
+  ...(HOSTED ? {} : { dxp_prog: {
     stick: { keys: ["KeyW", "KeyS", "KeyA", "KeyD"], pulse: { period: 100, min: 50 } },
     back: "Escape",
     look: 1.6,
@@ -132,7 +133,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     ],
     // ActivateBelt 1-9, 0.
     strip: [..."1234567890"].map((d) => ({ label: d, key: `Digit${d}` })),
-  },
+  } }),
   // Unreal Tournament, its default bindings (User.ini, [Engine.Input]): the arrows move and
   // strafe (Left=StrafeLeft, Right=StrafeRight; no key turns), Shift walks. The stick isn't
   // pulsed: UT dodges on a direction key pressed twice within DodgeClickTime (0.25 s), so a
@@ -435,7 +436,7 @@ const STYLE = `
 .touchui.hidden > :not(.keep) { display: none; }
 .touchui:not(.hidden) > .back { display: none; }
 /* Mouse mode (a menu up): Back, Mode and Keyboard sit bottom left, clear of the game's menus
-   (Deus Ex: its screens' tab bars and Exit are along the top). */
+   (a game's tab bars and Exit along the top of the screen). */
 .touchui.hidden > .mode { top: auto !important; right: auto !important; left: calc(env(safe-area-inset-left) + ${THUMB * 0.25}px) !important; bottom: calc(env(safe-area-inset-bottom) + ${THUMB}px) !important; }
 .touchui.hidden > .kbd { top: auto !important; right: auto !important; left: calc(env(safe-area-inset-left) + ${THUMB * 0.25}px) !important; bottom: calc(env(safe-area-inset-bottom) + ${THUMB * 1.7}px) !important; }
 /* The soft keyboard's text field: focusable, not seen. 16px, or iOS zooms the page to it. */

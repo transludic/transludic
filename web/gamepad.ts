@@ -8,6 +8,8 @@
 //   12-15 d-pad up, down, left, right   16 home/guide
 // Axes: 0/1 left stick x/y, 2/3 right stick x/y (y is positive downward).
 
+import { HOSTED } from "./config.js";
+
 /** What a button does while held (key, mouse button) or each time it is pressed (wheel). */
 export type PadAction =
   | { key: string } // KeyboardEvent.code (see keys.ts), held while the button is
@@ -28,7 +30,7 @@ export const LAYOUTS: Record<string, PadLayout> = {
   // Deus Ex: its default bindings (System/User.ini, [Extension.InputExt]). The game can't be
   // told apart in menus and in play at this level, so A clicks in menus and, like RT, fires in
   // play.
-  dxp_prog: {
+  ...(HOSTED ? {} : { dxp_prog: {
     move: ["KeyW", "KeyS", "KeyA", "KeyD"], // MoveForward, MoveBackward, StrafeLeft, StrafeRight
     look: 900,
     buttons: {
@@ -49,7 +51,7 @@ export const LAYOUTS: Record<string, PadLayout> = {
       14: { nudge: [-2, 0] },
       15: { nudge: [2, 0] },
     },
-  },
+  } }),
   // Unreal Tournament: its default bindings (System/User.ini, [Engine.Input]: the arrows move
   // and strafe, the mouse wheel switches weapons). As for Deus Ex, A clicks in menus and fires
   // in play.

@@ -5,3 +5,5 @@
 /.vite
 /node_modules
 /dist
+/dist-host
+/.vite-host
