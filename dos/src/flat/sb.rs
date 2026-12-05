@@ -187,6 +187,10 @@ pub struct SoundBlaster {
     mixer: [u8; 256],
     /// Interrupt status (mixer 82h): bit 0 an 8-bit, bit 1 a 16-bit block ended.
     pub irq_status: u8,
+    /// A block ended and its interrupt hasn't been delivered: the edge on the IRQ line. The
+    /// interrupt is raised once per block (not again while the handler hasn't acknowledged
+    /// it); acknowledging or resetting before delivery withdraws it.
+    irq_raised: bool,
     stream: Option<(host::AudioStream, u32)>,
     scratch: Vec<u8>,
     frames: Vec<(i16, i16)>,
@@ -216,6 +220,7 @@ impl SoundBlaster {
             mixer_index: 0,
             mixer,
             irq_status: 0,
+            irq_raised: false,
             stream: None,
             scratch: Vec::new(),
             frames: Vec::new(),
@@ -227,6 +232,18 @@ impl SoundBlaster {
 
     pub fn irq_pending(&self) -> bool {
         self.irq_status & 3 != 0
+    }
+
+    /// Whether a block's interrupt is waiting to be delivered; taking it delivers it.
+    pub fn take_irq(&mut self) -> bool {
+        std::mem::take(&mut self.irq_raised)
+    }
+
+    fn ack(&mut self, bits: u8) {
+        self.irq_status &= !bits;
+        if !self.irq_pending() {
+            self.irq_raised = false;
+        }
     }
 
     pub fn in_(&mut self, port: u16) -> u8 {
@@ -244,11 +261,11 @@ impl SoundBlaster {
             0xc => 0x00, // ready for a command
             0xe => {
                 // Data available, and the 8-bit interrupt's acknowledge.
-                self.irq_status &= !1;
+                self.ack(1);
                 if self.out.is_empty() { 0x00 } else { 0x80 }
             }
             0xf => {
-                self.irq_status &= !2;
+                self.ack(2);
                 0xff
             }
             _ => 0xff,
@@ -275,6 +292,7 @@ impl SoundBlaster {
                     self.out.push_back(0xaa);
                     self.transfer = None;
                     self.irq_status = 0;
+                    self.irq_raised = false;
                 }
             }
             0xc => {
@@ -355,8 +373,10 @@ impl SoundBlaster {
             }
             0xe4 => self.mixer[0xff] = a[1],
             0xe8 => self.out.push_back(self.mixer[0xff]),
-            0xf2 => self.irq_status |= 1,
-            0xf3 => self.irq_status |= 2,
+            0xf2 | 0xf3 => {
+                self.irq_status |= if c == 0xf2 { 1 } else { 2 };
+                self.irq_raised = true;
+            }
             _ => todo_once(format!("SB DSP command {c:02x}h")),
         }
     }
@@ -484,6 +504,7 @@ impl SoundBlaster {
         }
         self.send(rate, ticks);
         self.irq_status |= if fmt.bits16 { 2 } else { 1 };
+        self.irq_raised = true;
         if !auto {
             self.transfer = None;
         }
@@ -568,5 +589,33 @@ impl WavDump {
         self.buf.clear();
         let _ = self.file.seek(SeekFrom::Start(0));
         let _ = self.file.write_all(&h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn irq_once_per_block() {
+        let mut sb = SoundBlaster::new();
+        // DSP F2h (force an 8-bit interrupt): raised once, however long it goes unacknowledged.
+        sb.out(0x22c, 0xf2);
+        assert!(sb.irq_pending());
+        assert!(sb.take_irq());
+        assert!(!sb.take_irq());
+        assert!(sb.irq_pending());
+        sb.in_(0x22e);
+        assert!(!sb.irq_pending());
+        assert!(!sb.take_irq());
+        // Acknowledged before delivery: withdrawn.
+        sb.out(0x22c, 0xf3);
+        sb.in_(0x22f);
+        assert!(!sb.take_irq());
+        // A DSP reset withdraws it too.
+        sb.out(0x22c, 0xf2);
+        sb.out(0x226, 1);
+        sb.out(0x226, 0);
+        assert!(!sb.take_irq());
     }
 }

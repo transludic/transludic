@@ -191,8 +191,9 @@ impl Hardware {
             pick = Some(1);
         } else {
             sb.pump(memory, self.pit.delivered);
-            if sb.irq_pending() && !self.pic.masked(sb::IRQ) {
-                // The handler acknowledges it (port 22Eh/22Fh); until then nothing new plays.
+            // Edge-triggered, as on the ISA bus: once per block. The handler acknowledges it
+            // (port 22Eh/22Fh); until then nothing new plays. A masked one stays raised.
+            if !self.pic.masked(sb::IRQ) && sb.take_irq() {
                 pick = Some(sb::IRQ);
             }
         }
