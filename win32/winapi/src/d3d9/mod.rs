@@ -24,6 +24,8 @@ mod ffp;
 #[allow(dead_code)]
 mod format;
 mod glsl;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod gltest;
 #[allow(dead_code)]
 mod shader;
 
@@ -4851,8 +4853,13 @@ pub mod IDirect3DTexture9 {
 
     /// HRESULT (UINT Level)
     #[win32_derive::dllexport]
-    pub fn UnlockRect(_ctx: &mut Context, _this: u32, _Level: u32) -> u32 {
+    pub fn UnlockRect(ctx: &mut Context, this: u32, Level: u32) -> u32 {
         note("IDirect3DTexture9::UnlockRect");
+        if Level == 0
+            && let Some(s) = super::level(this, 0, 0)
+        {
+            backend::dump_unlocked(ctx, &lock(), s);
+        }
         S_OK
     }
 

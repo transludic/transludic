@@ -1061,11 +1061,11 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::shader::{asm::*, parse, usage};
     use super::*;
 
-    fn vs11() -> Vec<u32> {
+    pub(crate) fn vs11() -> Vec<u32> {
         vec![
             vs(1, 1),
             ins(op::DCL),
@@ -1123,7 +1123,7 @@ mod tests {
         assert_eq!(t.consts, 256); // relative addressing
     }
 
-    fn ps11() -> Vec<u32> {
+    pub(crate) fn ps11() -> Vec<u32> {
         vec![
             ps(1, 1),
             ins(op::DEF),

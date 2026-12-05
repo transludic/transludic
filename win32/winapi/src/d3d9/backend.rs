@@ -1899,6 +1899,34 @@ fn dump_texture(part: u32, o: &Object, rgba: &[u8], f: &GlFormat) {
     );
 }
 
+/// THESEUS_D3D9_TEXDUMP: a texture's top level as the game unlocks it, converted on the CPU
+/// as an upload would (whether or not it is ever drawn).
+pub fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| host::env_var("THESEUS_D3D9_TEXDUMP").is_some()) {
+        return;
+    }
+    let Some(o) = st.objects.get(&surface) else {
+        return;
+    };
+    let Some(f) = format::gl_format(o.format) else {
+        return;
+    };
+    if o.data == 0 || f.depth {
+        return;
+    }
+    let (pitch, size) = super::image_size(o.format, o.width, o.height);
+    let rgba = format::convert(
+        &f,
+        &ctx.memory[o.data..][..size as usize],
+        pitch as usize,
+        o.width,
+        o.height,
+        &[[255; 4]; 256],
+    );
+    dump_texture(surface, o, &rgba, &f);
+}
+
 // ---- Entry points for the device (d3d9 mod.rs), with the device state locked.
 
 pub fn draw(ctx: &Context, st: &mut State, d: &Draw) {
