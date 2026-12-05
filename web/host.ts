@@ -1,7 +1,7 @@
 // Note that the specific exe here doesn't matter, we just need the same types found in all of them.
 import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
-import { openAudio } from "./audio.js";
+import { closeAudio, openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { lookSetting, TouchControls, touchLayoutFor } from "./touchui.js";
@@ -870,6 +870,11 @@ class Host implements exe.WasmHost {
   audio_open(counters: number, data: number, size: number, rate: number, channels: number): void {
     const log = (text: string) => this.console_write(text + "\n");
     openAudio(this.wasmMemory, counters, data, size, rate, channels, log).catch((e) => log(`audio: ${e}`));
+  }
+
+  /** The program closed the stream audio_open started (host/src/wasm.rs AudioStream's drop). */
+  audio_close(counters: number): void {
+    closeAudio(counters);
   }
 
   /** The word in wasm memory holding the end of the guest memory the program uses (runtime

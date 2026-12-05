@@ -61,6 +61,9 @@ class RingPlayer extends AudioWorkletProcessor {
     this.starving = false;
     this.starveStart = 0;
     this.lastReport = 0;
+    // The program closed the stream (closeAudio): play no more, and let the node go.
+    this.stopped = false;
+    this.port.onmessage = () => { this.stopped = true; };
   }
   starve(out, n) {
     // Silence for want of data: a decay from the last sample out (not a step), and the episode
@@ -91,6 +94,7 @@ class RingPlayer extends AudioWorkletProcessor {
     this.stats.longestMs = Math.max(this.stats.longestMs, Math.round(ms));
   }
   process(_inputs, outputs) {
+    if (this.stopped) return false;
     const out = outputs[0];
     const n = out[0].length;
     const rs = this.resampler;
@@ -167,7 +171,13 @@ registerProcessor("ring-player", RingPlayer);
 `;
 
 let ctx: AudioContext | undefined;
-let counters: Int32Array | undefined;
+/** The worklet's module, added to the context once (its processor can be registered only once). */
+let loaded: Promise<void> | undefined;
+/** The rings playing, one per stream the program has open (it may have several: DirectSound and
+ * waveOut, or a Sound Blaster's stream remade at a new rate), by the address of their counters. */
+const rings = new Map<number, { counters: Int32Array; node: AudioWorkletNode }>();
+/** Streams the program closed before their player was ready (openAudio waits for the module). */
+const closedEarly = new Set<number>();
 /** Where to say what audio is doing: the page's console, visible on a tablet. */
 let report: (text: string) => void = console.log;
 
@@ -185,12 +195,13 @@ function context(): AudioContext {
     ctx = new AudioContext({ sampleRate: 44100, latencyHint: "interactive" });
     ctx.onstatechange = () => {
       report(`audio: ${ctx!.state}`);
-      if (!counters) return;
       const running = ctx!.state === "running";
-      // Starting over: skip what was left in the ring when it stopped. The program doesn't
-      // write the ring while it isn't running, so this can't race with it.
-      if (running) Atomics.store(counters, READ, Atomics.load(counters, WRITE));
-      Atomics.store(counters, RUNNING, running ? 1 : 0);
+      for (const { counters } of rings.values()) {
+        // Starting over: skip what was left in the ring when it stopped. The program doesn't
+        // write the ring while it isn't running, so this can't race with it.
+        if (running) Atomics.store(counters, READ, Atomics.load(counters, WRITE));
+        Atomics.store(counters, RUNNING, running ? 1 : 0);
+      }
     };
   }
   return ctx;
@@ -232,9 +243,19 @@ export async function openAudio(
 ) {
   report = log;
   const c = context();
-  const url = URL.createObjectURL(new Blob([processor], { type: "text/javascript" }));
-  await c.audioWorklet.addModule(url);
-  URL.revokeObjectURL(url);
+  loaded ??= (async () => {
+    const url = URL.createObjectURL(new Blob([processor], { type: "text/javascript" }));
+    try {
+      await c.audioWorklet.addModule(url);
+    } catch (e) {
+      loaded = undefined; // the next stream tries again
+      throw e;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  })();
+  await loaded;
+  if (closedEarly.delete(countersAddr)) return;
   // The memory as it is now: it only grows, so this view keeps covering the ring.
   const buffer = memory.buffer;
   const node = new AudioWorkletNode(c, "ring-player", {
@@ -245,11 +266,26 @@ export async function openAudio(
   node.port.onmessage = (e) => Object.assign(audioStats, e.data);
   node.onprocessorerror = () => report("audio: the player stopped with an error");
   node.connect(c.destination);
+  const counters = new Int32Array(buffer, countersAddr, 3);
+  rings.set(countersAddr, { counters, node });
   if (paused) await c.suspend();
-  counters = new Int32Array(buffer, countersAddr, 3);
   Atomics.store(counters, RUNNING, c.state === "running" ? 1 : 0);
   report(`audio: ${rate} Hz, ${channels} ch, context ${c.sampleRate} Hz, ${c.state}` +
     (c.state === "running" ? "" : " (tap to start)"));
   (globalThis as any).audioStats = audioStats;
   (globalThis as any).audioContext = c; // for tests (tools/dx_web.mjs)
+}
+
+/** The program closed the stream whose ring has its counters at `countersAddr` (host's
+ * AudioStream dropped): its player stops and leaves the context. */
+export function closeAudio(countersAddr: number) {
+  const ring = rings.get(countersAddr);
+  if (!ring) {
+    closedEarly.add(countersAddr);
+    return;
+  }
+  rings.delete(countersAddr);
+  ring.node.port.postMessage("stop");
+  ring.node.disconnect();
+  Atomics.store(ring.counters, RUNNING, 0);
 }

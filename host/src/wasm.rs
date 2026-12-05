@@ -158,6 +158,20 @@ impl AudioStream {
     pub fn resume(&self) {}
 }
 
+impl Drop for AudioStream {
+    /// The page stops playing the ring. The ring itself stays: the page's player may still touch
+    /// its counters until it has stopped.
+    fn drop(&mut self) {
+        let addr = self.ring as *const Ring as u32;
+        let args = js_sys::Array::of1(&JsValue::from(addr));
+        host::host()
+            .chan
+            .lock()
+            .unwrap()
+            .send_async("audio_close", args);
+    }
+}
+
 pub struct Host {
     chan: Mutex<WebHostSendChannel>,
 }
@@ -531,6 +545,7 @@ export interface WasmHost {
     set_indexed(surface_id: number, ptr: number, len: number, palette: number): void;
 
     audio_open(counters: number, data: number, size: number, rate: number, channels: number): void;
+    audio_close(counters: number): void;
 
     ticker(request: number, due: number, grace: number, origin: number): void;
 
@@ -574,6 +589,7 @@ impl WebHostSendChannel {
 
     /// Have the page play `ring` (see AudioStream): the addresses of its counters (write,
     /// read, running) and samples, its size, and the samples' rate and channels.
+    /// (AudioStream's drop sends "audio_close" with the same counters' address.)
     fn audio_open(&mut self, ring: &Ring, spec: host::AudioSpec) {
         let args = js_sys::Array::new();
         for v in [
