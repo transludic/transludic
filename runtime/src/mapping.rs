@@ -33,6 +33,9 @@ pub struct Mappings {
     /// aren't bounds checked (memory.rs), so on wasm one past the end would land in the host's
     /// own memory.
     limit: u32,
+    /// The end of the highest mapping ever made: guest memory above it has never been handed
+    /// out, so it still holds the zeros it started with.
+    high: u32,
 }
 
 pub fn round_to_page(size: u32) -> u32 {
@@ -44,6 +47,7 @@ impl Mappings {
         Mappings {
             mappings: Vec::new(),
             limit: 0,
+            high: 0,
         }
     }
 
@@ -56,6 +60,7 @@ impl Mappings {
         let index = self.insert_index(&mut mapping);
         let addr = mapping.addr;
         crate::note_guest_top(addr + mapping.size);
+        self.high = self.high.max(addr + mapping.size);
         self.mappings.insert(index, mapping);
         return addr;
     }
@@ -79,9 +84,16 @@ impl Mappings {
 
         let index = self.insert_index(&mut new_mapping);
         let addr = new_mapping.addr;
+        self.high = self.high.max(addr + size);
         log::debug!("mapping {new_mapping:x?}");
         self.mappings.insert(index, new_mapping);
         return addr;
+    }
+
+    /// Guest memory from here up has never been mapped, so it is still zero (a mapping made
+    /// there needn't clear it).
+    pub fn never_mapped_from(&self) -> u32 {
+        self.high
     }
 
     /// Unmap the mapping at `addr` described as `desc`; false if there's none.
@@ -166,6 +178,11 @@ impl Mappings {
     }
 
     pub fn from(mappings: Vec<Mapping>) -> Self {
-        Self { mappings, limit: 0 }
+        let high = mappings.iter().map(|m| m.addr + m.size).max().unwrap_or(0);
+        Self {
+            mappings,
+            limit: 0,
+            high,
+        }
     }
 }

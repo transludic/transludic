@@ -26,3 +26,5 @@ libc = "0.2"
 # 64-bit (x86-64) programs: the Win64 wrappers, 64-bit threads and static TLS, data imports.
 # Off (32-bit programs), winapi's and runtime's data are laid out as without 64-bit support.
 x64 = ["runtime/x64"]
+# THESEUS_MEMSTAT (memstat.rs) also counts the host's heap: a counting global allocator.
+host-heap-stats = []

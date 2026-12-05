@@ -689,8 +689,69 @@ fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
     }
 }
 
+/// Surfaces locked again (THESEUS_MEMSTAT): before their last lock was uploaded, and after.
+static RELOCKS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// THESEUS_MEMSTAT (memstat.rs): the guest memory resources hold, by kind, pool and format.
+pub fn memstat() -> Vec<String> {
+    let st = lock();
+    let mut by: std::collections::BTreeMap<(String, u32, u32), (u32, u64, u32)> =
+        Default::default();
+    let mut total = (0u32, 0u64);
+    for o in st.objects.values() {
+        if o.data == 0 {
+            continue;
+        }
+        let parent = st.objects.get(&o.parent).and_then(|p| p.kind);
+        let kind = match (o.kind, parent) {
+            (Some(k), Some(p)) => format!("{k:?}<{p:?}"),
+            (Some(k), None) => format!("{k:?}"),
+            _ => "?".into(),
+        };
+        let pool = st.objects.get(&o.parent).map_or(o.pool, |p| p.pool);
+        let e = by.entry((kind, pool, o.format)).or_default();
+        e.0 += 1;
+        e.1 += o.size as u64;
+        if !o.dirty {
+            e.2 += 1;
+        }
+        total.0 += 1;
+        total.1 += o.size as u64;
+    }
+    let mut lines = vec![format!(
+        "guest data: {} objects, {:.1} MB; surfaces locked again: {} before upload, {} after",
+        total.0,
+        total.1 as f64 / (1 << 20) as f64,
+        RELOCKS[0].load(std::sync::atomic::Ordering::Relaxed),
+        RELOCKS[1].load(std::sync::atomic::Ordering::Relaxed),
+    )];
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by_key(|(_, (_, b, _))| std::cmp::Reverse(*b));
+    for ((kind, pool, format), (n, bytes, clean)) in v.into_iter().take(16) {
+        let f = if format > 0xffff {
+            String::from_utf8_lossy(&format.to_le_bytes()).into_owned()
+        } else {
+            format.to_string()
+        };
+        lines.push(format!(
+            "  {kind:<26} pool {pool} format {f:<6} x{n:<5} {:7.1} MB ({clean} uploaded)",
+            bytes as f64 / (1 << 20) as f64
+        ));
+    }
+    lines
+}
+
 /// LockRect of a surface: fills D3DLOCKED_RECT { Pitch, pBits } (pBits at `rect`'s corner).
 fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32) -> u32 {
+    if let Some(o) = lock().objects.get(&surface)
+        && o.data != 0
+    {
+        let i = if o.dirty { 0 } else { 1 };
+        RELOCKS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let Some((data, o)) = object_data(ctx, surface) else {
         return D3DERR_INVALIDCALL;
     };
@@ -1822,6 +1883,7 @@ pub mod IDirect3DDevice9 {
         _dirty_region: u32,
     ) -> u32 {
         note("IDirect3DDevice9::Present");
+        crate::memstat::tick(ctx);
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::Present src_rect={:#x} dst_rect={:#x} dst_window_override={:#x} dirty_region={:#x}",
@@ -4044,6 +4106,7 @@ pub mod IDirect3DSwapChain9 {
         _flags: u32,
     ) -> u32 {
         note("IDirect3DSwapChain9::Present");
+        crate::memstat::tick(ctx);
         if super::tracing() {
             log::info!(
                 "trace IDirect3DSwapChain9::Present src_rect={:#x} dst_rect={:#x} dst_window_override={:#x} dirty_region={:#x} flags={:#x}",

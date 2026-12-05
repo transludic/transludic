@@ -147,7 +147,7 @@ fn generated_shaders_compile() {
         let attribs: Vec<(&str, u32)> = attribs.iter().map(|(n, l)| (n.as_str(), *l)).collect();
         let mut key = glsl::PsKey::default();
         key.tex_types[1] = 1;
-        key.r_fixup = 1;
+        key.fixups[0] = 1;
         key.common = glsl::FragCommon {
             alpha_func: 4,
             fog: 1,

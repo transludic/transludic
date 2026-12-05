@@ -128,8 +128,9 @@ pub struct PsKey {
     pub tex_types: [u8; 16],
     /// Shader model 1: samplers whose stage has D3DTTFF_PROJECTED.
     pub projected: u16,
-    /// Samplers whose texture has one channel (R16F, R32F): Direct3D returns (r, 1, 1, 1).
-    pub r_fixup: u16,
+    /// Per sampler: how the shader completes its texture's channels (format::Fixup::code; 0
+    /// none): one- and two-channel float formats, and L8/A8/A8L8 stored as R8/RG8.
+    pub fixups: [u8; 16],
     pub common: FragCommon,
 }
 
@@ -395,11 +396,7 @@ impl Gen<'_> {
             (_, false, Some(b)) => format!("texture({s}, ({coord}).xyz, {b})"),
             (_, false, None) => format!("texture({s}, ({coord}).xyz)"),
         };
-        if self.ps_key.r_fixup & (1 << n) != 0 {
-            format!("vec4(({e}).r, 1.0, 1.0, 1.0)")
-        } else {
-            e
-        }
+        super::format::fixup_glsl(self.ps_key.fixups[n as usize & 15], &e)
     }
 
     /// The vec4 expression of an arithmetic instruction (None: not arithmetic).
@@ -557,6 +554,9 @@ impl Gen<'_> {
                 let ty = self.ps_key.tex_types[sn as usize & 15];
                 let c = if ty == 0 { "xy" } else { "xyz" };
                 let e = format!("textureLod(s{sn}, ({coord}).{c}, ({coord}).w)");
+                // The texture's channel fixup, as for texld (pixel shaders: a vertex shader's
+                // key has none, and Direct3D 9 hardware fetches only float formats there).
+                let e = super::format::fixup_glsl(self.ps_key.fixups[sn as usize & 15], &e);
                 out.push(self.assign(&d, &e)?);
             }
             op::TEXCOORD if self.ver < 0x0104 => {
@@ -1268,7 +1268,7 @@ pub(super) mod tests {
         let sh = parse(&ps11()).unwrap();
         let mut key = PsKey::default();
         key.tex_types[1] = 1;
-        key.r_fixup = 1;
+        key.fixups[0] = 1;
         key.common.alpha_func = 5;
         let t = pixel(&sh, key).unwrap();
         let g = &t.glsl;

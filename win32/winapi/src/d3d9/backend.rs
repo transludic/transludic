@@ -15,7 +15,7 @@
 //!   work asked for on another thread (Hitman presents from a loading thread) is skipped and
 //!   counted.
 
-use super::format::{self, Fixup, GlFormat};
+use super::format::{self, GlFormat};
 use super::pipeline::{self, PipelineKey, ViewKey};
 use super::shader::{self, usage};
 use super::{Kind, Object, State, ffp, glsl};
@@ -881,6 +881,25 @@ fn surface_place(st: &State, surface: u32) -> Option<(u32, u32, u32)> {
     Some((o.parent, target, idx % levels))
 }
 
+/// The GL storage of a texture (or standalone surface) `o`: its format's (format::gl_format),
+/// except that sampled textures in L8, A8 and A8L8 are stored as R8 or RG8
+/// (format::gl_format_compact) unless THESEUS_D3D9_LUM=rgba.
+fn texture_format(o: &Object) -> Option<GlFormat> {
+    static RGBA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let rgba = *RGBA.get_or_init(|| host::env_var("THESEUS_D3D9_LUM").as_deref() == Some("rgba"));
+    if !rgba
+        && matches!(
+            o.kind,
+            Some(Kind::Texture | Kind::CubeTexture | Kind::VolumeTexture)
+        )
+        && o.usage & (super::D3DUSAGE_RENDERTARGET | super::D3DUSAGE_DEPTHSTENCIL) == 0
+        && let Some(f) = format::gl_format_compact(o.format)
+    {
+        return Some(f);
+    }
+    format::gl_format(o.format)
+}
+
 impl Backend {
     fn gl(&self) -> &Gl {
         &self.r.gl
@@ -891,7 +910,7 @@ impl Backend {
     fn texture(&mut self, ctx: &Context, st: &mut State, owner: u32) -> Option<&Tex> {
         let o = st.objects.get(&owner)?.clone();
         if !self.textures.contains_key(&owner) {
-            let mut gl_fmt = format::gl_format(o.format).unwrap_or_else(|| {
+            let mut gl_fmt = texture_format(&o).unwrap_or_else(|| {
                 log::warn!(
                     "d3d9: format {:#x} not supported, stored as RGBA8",
                     o.format
@@ -1569,11 +1588,7 @@ impl Backend {
             Some(Kind::VolumeTexture) => 2,
             _ => 0,
         };
-        let fix = match format::gl_format(o.format).map(|f| f.fixup) {
-            Some(Fixup::R) => 1,
-            Some(Fixup::Rg) => 2,
-            _ => 0,
-        };
+        let fix = texture_format(o).map_or(0, |f| f.fixup.code());
         Some((ty, fix))
     }
 
@@ -2108,9 +2123,7 @@ impl Backend {
                         if ver < 0x0200 {
                             key.tex_types[i] = ty;
                         }
-                        if fix != 0 {
-                            key.r_fixup |= 1 << i;
-                        }
+                        key.fixups[i] = fix;
                     }
                     if ver < 0x0200
                         && i < 8

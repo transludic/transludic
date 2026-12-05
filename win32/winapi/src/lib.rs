@@ -35,6 +35,7 @@ pub mod idle;
 pub mod imm32;
 pub mod kernel32;
 mod locked_state;
+pub mod memstat;
 pub mod msacm32;
 pub mod msvcrt;
 pub mod ole32;

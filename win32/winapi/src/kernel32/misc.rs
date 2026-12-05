@@ -167,28 +167,43 @@ pub fn VirtualAlloc(
     _flAllocationType: u32, /* VIRTUAL_ALLOCATION_TYPE */
     _flProtect: u32,        /* PAGE_PROTECTION_FLAGS */
 ) -> u32 {
+    log::debug!(
+        "VirtualAlloc({:#x}, {dwSize:#x}, type {_flAllocationType:#x}, protect {_flProtect:#x})",
+        lpAddress.addr
+    );
     if lpAddress.addr != 0 {
         // Committing (or re-protecting) part of an earlier reservation; all our
         // memory is always committed, so just say yes.
         return lpAddress.addr;
     }
+    virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize)
+}
+
+/// VirtualAlloc of a new range of `size` bytes: its address, or 0 when the guest memory is full.
+/// The range reads as zeros, as on Windows. Only the part that was mapped before (a range
+/// released and handed out again) is cleared: the rest has never been touched, and clearing
+/// it would make every page of a large reservation resident (Hitman: Blood Money reserves
+/// 256 MB and commits a few MB of it; the clear made the whole 256 MB resident, on wasm for
+/// good).
+fn virtual_alloc(mem: &mut runtime::Memory, k: &mut runtime::Mappings, dwSize: u32) -> u32 {
     let size = (dwSize.max(1) + GRANULARITY - 1) & !(GRANULARITY - 1);
-    let mut k = kernel32::mappings();
-    let addr = find_aligned(&k, size);
+    let addr = find_aligned(k, size);
     let end = addr as usize + dwSize as usize;
-    if end > ctx.memory.bytes.len() {
+    if end > mem.bytes.len() {
         log::warn!("VirtualAlloc({dwSize:#x}): out of guest memory");
         return 0;
     }
+    let clean_from = k.never_mapped_from() as usize;
     k.reserve(runtime::Mapping {
         desc: "VirtualAlloc".into(),
         addr,
         size,
         section: false,
     });
-    drop(k);
-    // Fresh pages are zero; released ranges get reused.
-    ctx.memory.bytes[addr as usize..end].fill(0);
+    let used_end = end.min(clean_from);
+    if used_end > addr as usize {
+        mem.bytes[addr as usize..used_end].fill(0);
+    }
     addr
 }
 
@@ -205,6 +220,30 @@ pub fn VirtualFree(
     }
     // MEM_RELEASE frees a whole allocation, given its base address.
     kernel32::mappings().remove(lpAddress.addr, "VirtualAlloc")
+}
+
+#[cfg(test)]
+mod tests {
+    /// A released range handed out again reads as zeros; a fresh one needs no clearing (and
+    /// gets none: the guest memory starts zeroed).
+    #[test]
+    fn virtual_alloc_reuse_is_zeroed() {
+        let mut mem = runtime::Memory::leak_new(64 << 20);
+        mem.null_page = false;
+        let mut k = runtime::Mappings::new();
+        let a = super::virtual_alloc(&mut mem, &mut k, 0x30000);
+        assert_ne!(a, 0);
+        mem[a..][..0x30000].fill(0xab);
+        assert!(k.remove(a, "VirtualAlloc"));
+        let b = super::virtual_alloc(&mut mem, &mut k, 0x20000);
+        assert_eq!(b, a);
+        assert!(mem[b..][..0x20000].iter().all(|&x| x == 0));
+        // Partly over the old range (cleared there), partly never mapped (zero already).
+        let c = super::virtual_alloc(&mut mem, &mut k, 0x40000);
+        assert_eq!(c, a + 0x20000);
+        assert!(mem[c..][..0x40000].iter().all(|&x| x == 0));
+        assert_eq!(k.never_mapped_from(), c + 0x40000);
+    }
 }
 
 #[win32_derive::dllexport]
