@@ -464,6 +464,19 @@ pub fn D3DXCreateEffect(
         // HLSL: an effect compiled at ingest, if there is one.
         let defines = read_defines(ctx, pDefines);
         let key = store::key(&src, &defines, Flags & !NOT_COMPILE_FLAGS);
+        // Source CompileEffect passed through (a compile the store lacks) was captured, with
+        // its defines, by D3DXCreateEffectCompiler: not a compile of its own.
+        let passed = PASSED_THROUGH
+            .lock()
+            .unwrap()
+            .as_mut()
+            .is_some_and(|m| m.remove(&store::fnv64(&src, store::FNV_SEED)));
+        if passed {
+            log::warn!(
+                "d3dx: D3DXCreateEffect: source passed through by CompileEffect (not compiled at ingest)"
+            );
+            return E_FAIL;
+        }
         store::capture(
             ctx,
             &key,
@@ -503,6 +516,9 @@ struct Compiler {
     source: Vec<u8>,
     key: String,
 }
+
+/// Hashes of sources CompileEffect handed back uncompiled.
+static PASSED_THROUGH: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
 
 /// Each ID3DXEffectCompiler's source and key.
 static COMPILERS: Mutex<Option<HashMap<u32, Compiler>>> = Mutex::new(None);
@@ -1217,6 +1233,11 @@ pub mod ID3DXEffectCompiler {
                 );
                 // The game dereferences the buffer without checking: hand it the source, as
                 // before, which D3DXCreateEffect then fails to find compiled.
+                PASSED_THROUGH
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(Default::default)
+                    .insert(store::fnv64(&source, store::FNV_SEED));
                 let buf = new_buffer(ctx, &source);
                 if effect != 0 {
                     ctx.memory.write::<u32>(effect, buf);
