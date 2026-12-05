@@ -24,6 +24,40 @@ impl State {
         let image_base = self.image_base;
         Some(&ctx.memory[image_base + span.start..image_base + span.end])
     }
+
+    /// `find_resource` in the module at `hmodule` (0: the exe): a translated DLL of the program
+    /// (StarCraft's strings are in Local.dll), through the resource directory its mapped PE
+    /// headers name. Any other handle (a winapi DLL's) looks in the exe, as before.
+    pub fn find_resource_in<'ctx>(
+        &self,
+        ctx: &'ctx Context,
+        hmodule: HMODULE,
+        typ: exe::ResourceName,
+        name: exe::ResourceName,
+    ) -> Option<&'ctx [u8]> {
+        if hmodule == 0
+            || hmodule == self.image_base
+            || crate::program::find_by_base(hmodule).is_none()
+        {
+            return self.find_resource(ctx, typ, name);
+        }
+        let pe = hmodule + ctx.memory.read::<u32>(hmodule + 0x3c);
+        // The optional header's data directories start 0x78 after the PE signature in PE32,
+        // 0x88 in PE32+ (by the optional header's magic); the resource table is the third.
+        let dirs = match ctx.memory.read::<u16>(pe + 0x18) {
+            0x10b => pe + 0x78,
+            0x20b => pe + 0x88,
+            _ => return None,
+        };
+        let rva = ctx.memory.read::<u32>(dirs + 2 * 8);
+        let size = ctx.memory.read::<u32>(dirs + 2 * 8 + 4);
+        if rva == 0 || size == 0 {
+            return None;
+        }
+        let section = &ctx.memory[hmodule + rva..hmodule + rva + size];
+        let span = exe::find_resource(section, typ, name)?;
+        Some(&ctx.memory[hmodule + span.start..hmodule + span.end])
+    }
 }
 
 #[win32_derive::dllexport]

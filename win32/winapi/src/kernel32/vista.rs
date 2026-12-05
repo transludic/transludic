@@ -261,7 +261,17 @@ pub fn GetModuleHandleExW(
 static RESOURCE_SIZES: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
 
 pub fn find_resource_addr(ctx: &Context, name: exe::ResourceName, typ: exe::ResourceName) -> u32 {
-    let Some(buf) = kernel32::lock().find_resource(ctx, typ, name) else {
+    find_resource_addr_in(ctx, 0, name, typ)
+}
+
+/// find_resource_addr in the module at `hmodule` (0: the exe).
+pub fn find_resource_addr_in(
+    ctx: &Context,
+    hmodule: u32,
+    name: exe::ResourceName,
+    typ: exe::ResourceName,
+) -> u32 {
+    let Some(buf) = kernel32::lock().find_resource_in(ctx, hmodule, typ, name) else {
         set_last_error(1813); // ERROR_RESOURCE_TYPE_NOT_FOUND
         return 0;
     };
@@ -298,7 +308,7 @@ pub fn FindResourceA(ctx: &mut Context, hModule: u32, lpName: u32, lpType: u32) 
             .collect::<Vec<u16>>();
         exe::ResourceName::Name(memory_wstr(&typ_s))
     };
-    find_resource_addr(ctx, name, typ)
+    find_resource_addr_in(ctx, hModule, name, typ)
 }
 
 fn memory_wstr(units: &[u16]) -> &widestring::U16Str {

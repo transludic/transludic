@@ -76,6 +76,39 @@ pub type HCURSOR = u32;
 pub type HICON = u32;
 pub type HMENU = u32;
 
+/// The string in the ANSI code page (characters above 0xff become '?'), cut to fit
+/// `cchBufferMax` with its terminator; its length, or 0 if there is no such string.
+#[win32_derive::dllexport]
+pub fn LoadStringA(
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
+    uID: u32,
+    lpBuffer: Ptr<u8>, /* STR */
+    cchBufferMax: i32,
+) -> i32 {
+    let Some(bytes) = find_string_in(ctx, hInstance, uID) else {
+        if cchBufferMax > 0 {
+            ctx.memory.write::<u8>(lpBuffer.addr, 0);
+        }
+        return 0;
+    };
+    let text: Vec<u8> = bytes
+        .chunks_exact(2)
+        .map(|c| match u16::from_le_bytes([c[0], c[1]]) {
+            u @ 0..=0xff => u as u8,
+            _ => b'?',
+        })
+        .collect();
+    if cchBufferMax <= 0 {
+        return 0;
+    }
+    let n = text.len().min(cchBufferMax as usize - 1);
+    let out = &mut ctx.memory[lpBuffer.addr..][..n + 1];
+    out[..n].copy_from_slice(&text[..n]);
+    out[n] = 0;
+    n as i32
+}
+
 #[win32_derive::dllexport(stub)]
 pub fn LoadAcceleratorsW(
     _ctx: &mut Context,
@@ -107,11 +140,17 @@ pub fn LoadMenuW(
 }
 
 fn find_string(ctx: &Context, uID: u32) -> Option<&[u8]> {
+    find_string_in(ctx, 0, uID)
+}
+
+/// String `uID` (UTF-16, not terminated) of the module at `hmodule` (0: the exe).
+fn find_string_in(ctx: &Context, hmodule: u32, uID: u32) -> Option<&[u8]> {
     // Strings are stored as blocks of 16 consecutive strings.
     let (resource_id, index) = ((uID >> 4) + 1, uID & 0xF);
 
-    let mut block = kernel32::lock().find_resource(
+    let mut block = kernel32::lock().find_resource_in(
         ctx,
+        hmodule,
         exe::ResourceName::Id(exe::RT::STRING as u32),
         exe::ResourceName::Id(resource_id),
     )?;
