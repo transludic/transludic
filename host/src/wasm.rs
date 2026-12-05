@@ -104,6 +104,9 @@ pub struct AudioStream {
     /// The drain while nothing plays, and whether the page was playing at the last look.
     idle: Mutex<(host::Drain, bool)>,
     spec: host::AudioSpec,
+    /// Bytes put_data couldn't fit in the ring: since the last report, in all, and when that
+    /// report was (real ms).
+    dropped: Mutex<(u64, u64, f64)>,
 }
 
 impl AudioStream {
@@ -142,6 +145,9 @@ impl AudioStream {
         let write = ring.write.load(Ordering::Relaxed);
         let free = RING_BYTES - write.wrapping_sub(ring.read.load(Ordering::Acquire)) as usize;
         let len = data.len().min(free);
+        if len < data.len() {
+            self.note_dropped(data.len() - len);
+        }
         let at = write as usize % RING_BYTES;
         let first = len.min(RING_BYTES - at);
         // Only the bytes past `write` change, which the worklet doesn't read until the store
@@ -156,6 +162,27 @@ impl AudioStream {
     }
 
     pub fn resume(&self) {}
+
+    /// `n` bytes didn't fit in the ring: dropped, not waited for. The worklet frees space as it
+    /// plays, but it can stop at any moment without the program knowing (the context suspended
+    /// for a call or a hidden page, a processor error), and this worker never yields, so a wait
+    /// for space could last for good; programs that pace themselves by queued_bytes don't get
+    /// here. Reported at most once a second.
+    fn note_dropped(&self, n: usize) {
+        let mut d = self.dropped.lock().unwrap();
+        d.0 += n as u64;
+        d.1 += n as u64;
+        let now = now_ms();
+        if now - d.2 >= 1000.0 {
+            log::warn!(
+                "audio: {} bytes didn't fit in the ring and were dropped ({} in all)",
+                d.0,
+                d.1
+            );
+            d.0 = 0;
+            d.2 = now;
+        }
+    }
 }
 
 impl Drop for AudioStream {
@@ -219,6 +246,7 @@ impl Host {
             ring,
             idle: Mutex::new((host::Drain::new(spec), false)),
             spec,
+            dropped: Mutex::new((0, 0, f64::NEG_INFINITY)),
         }
     }
 
