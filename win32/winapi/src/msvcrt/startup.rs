@@ -191,15 +191,19 @@ pub fn _cexit(ctx: &mut Context) {
 #[win32_derive::dllexport(cdecl)]
 pub fn _c_exit(_ctx: &mut Context) {}
 
+/// Runs the atexit/_onexit functions and flushes the streams, then ends the process through
+/// ExitProcess, which reports the exit (crash::report_exit: on the web a clean exit, not a
+/// trap).
 #[win32_derive::dllexport(cdecl)]
 pub fn exit(ctx: &mut Context, status: i32) {
     _cexit(ctx);
-    std::process::exit(status);
+    crate::kernel32::ExitProcess(ctx, status as u32);
 }
 
+/// Ends the process without running the atexit functions, through ExitProcess as `exit`.
 #[win32_derive::dllexport(cdecl)]
-pub fn _exit(_ctx: &mut Context, status: i32) {
-    std::process::exit(status);
+pub fn _exit(ctx: &mut Context, status: i32) {
+    crate::kernel32::ExitProcess(ctx, status as u32);
 }
 
 /// msvcrt prints the message and exits with code 3.
