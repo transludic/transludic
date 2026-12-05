@@ -653,8 +653,10 @@ fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
 /// D3DLOCK_DISCARD starts over, which declares the old contents dead.
 fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
     const D3DLOCK_DISCARD: u32 = 0x2000;
+    const D3DUSAGE_DYNAMIC: u32 = 0x200;
     if let Some(o) = lock().objects.get_mut(&this) {
-        if flags & D3DLOCK_DISCARD != 0 {
+        // Only a dynamic buffer can be discarded (wined3d ignores the flag otherwise).
+        if flags & D3DLOCK_DISCARD != 0 && o.usage & D3DUSAGE_DYNAMIC != 0 {
             o.discarded = true;
             o.locked.clear();
         }
