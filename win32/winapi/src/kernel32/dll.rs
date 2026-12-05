@@ -14,7 +14,8 @@ pub trait DLLs: Send {
 
     /// Count a DLL as loaded (GetModuleHandle and LoadLibrary find it) without registering
     /// any of its functions: a system DLL the program imports only unimplemented functions of.
-    fn register_module(&mut self, dll: &str);
+    /// Nothing by default: an implementation that hooks loading (the unpackers) decides itself.
+    fn register_module(&mut self, _dll: &str) {}
 
     fn load_library(&mut self, filename: &str) -> HMODULE;
     fn module_handle(&self, dll: &str) -> Option<HMODULE>;
