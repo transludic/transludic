@@ -184,7 +184,7 @@ pub fn GetPriorityClass(_ctx: &mut Context, _hProcess: HANDLE) -> u32 {
     0x20 // NORMAL_PRIORITY_CLASS
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn SetPriorityClass(
     _ctx: &mut Context,
     _hProcess: HANDLE,

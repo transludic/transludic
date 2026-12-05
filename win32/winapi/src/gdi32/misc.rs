@@ -4,7 +4,7 @@ use crate::{gdi32::HDC, stub};
 
 pub type HGDIOBJ = u32;
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn DeleteObject(_ctx: &mut Context, _ho: HGDIOBJ) -> bool {
     stub!(true)
 }
@@ -91,7 +91,7 @@ pub fn GetDeviceCaps(_ctx: &mut Context, _hdc: HDC, index: GetDeviceCapsArg) -> 
 }
 
 /// GetPixel: CLR_INVALID (there is no readable surface behind a DC here).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn GetPixel(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32) -> u32 {
     stub!(0xffff_ffffu32)
 }

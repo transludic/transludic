@@ -82,7 +82,7 @@ pub fn HeapCreate(
     addr
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn HeapDestroy(_ctx: &mut Context, _hHeap: HANDLE) -> bool {
     stub!(true) // success
 }

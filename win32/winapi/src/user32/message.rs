@@ -797,7 +797,7 @@ pub fn PostThreadMessageW(
     PostThreadMessageA(ctx, idThread, Msg, wParam, lParam)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn TranslateAcceleratorW(
     _ctx: &mut Context,
     _hWnd: HWND,

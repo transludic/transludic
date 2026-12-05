@@ -145,6 +145,64 @@ pub fn is_extern_export(dll: &str, func: &str) -> bool {
         .any(|(d, funcs)| *d == dll && funcs.contains(&func))
 }
 
+// Every builtin with what its body is (`EXPORT_KINDS`), from build.rs.
+include!(concat!(env!("OUT_DIR"), "/export_kinds.rs"));
+
+/// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
+/// beside each function, see win32-derive's `stub_kind`).
+pub mod stub_kind {
+    /// Implemented.
+    pub const NONE: u8 = 0;
+    /// The whole body is `todo!`, `unimplemented!` or `panic!`.
+    pub const TODO: u8 = 1;
+    /// The whole body is `unimplemented_call!` (fails with ERROR_CALL_NOT_IMPLEMENTED).
+    pub const FAILS: u8 = 2;
+    /// Marked `#[dllexport(stub)]`: logs and returns success without doing the work.
+    pub const EXPLICIT: u8 = 3;
+    /// `todo!` or `unimplemented!` on some path of an otherwise implemented body.
+    pub const PARTIAL_TODO: u8 = 4;
+    /// `stub!` (log and return a value) on some path of an otherwise implemented body.
+    pub const PARTIAL_STUB: u8 = 5;
+    /// `panic!` on some path of an otherwise implemented body.
+    pub const PARTIAL_PANIC: u8 = 6;
+
+    /// A short name for reports.
+    pub fn name(kind: u8) -> &'static str {
+        match kind {
+            NONE => "implemented",
+            TODO => "todo",
+            FAILS => "fails",
+            EXPLICIT => "stub",
+            PARTIAL_TODO => "partial-todo",
+            PARTIAL_STUB => "partial-stub",
+            PARTIAL_PANIC => "partial-panic",
+            _ => "?",
+        }
+    }
+
+    /// A function that isn't implemented at all (the whole body is a stub): what tc
+    /// --strict-stubs treats as missing. A function with a stub on one path only isn't.
+    pub fn is_whole_stub(kind: u8) -> bool {
+        matches!(kind, TODO | FAILS | EXPLICIT)
+    }
+}
+
+/// The stub kind of a builtin ("dll::func", or "dll::Interface::Method"), if winapi has it.
+pub fn export_kind(key: &str) -> Option<u8> {
+    EXPORT_KINDS
+        .binary_search_by(|(k, _)| (*k).cmp(key))
+        .ok()
+        .map(|i| EXPORT_KINDS[i].1)
+}
+
+/// The builtins whose whole body is a stub (`stub_kind::is_whole_stub`), with their kind.
+pub fn stub_exports() -> impl Iterator<Item = (&'static str, u8)> {
+    EXPORT_KINDS
+        .iter()
+        .copied()
+        .filter(|(_, k)| stub_kind::is_whole_stub(*k))
+}
+
 pub use data_imports::{DATA_EXPORTS, is_data_export};
 #[cfg(feature = "x64")]
 pub use dllexport::win64_home;

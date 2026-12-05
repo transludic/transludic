@@ -28,7 +28,7 @@ pub fn ShowCursor(_ctx: &mut Context, bShow: bool) -> i32 {
     mouse.show_count
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn CreateCursor(
     _ctx: &mut Context,
     _hInst: HINSTANCE,
@@ -42,12 +42,12 @@ pub fn CreateCursor(
     stub!(0)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn ReleaseCapture(_ctx: &mut Context) -> bool {
     stub!(true)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn SetCapture(_ctx: &mut Context, _hWnd: HWND) -> HWND {
     stub!(HWND::null())
 }
@@ -63,7 +63,7 @@ pub fn WinHelpW(
     todo!()
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn CheckMenuItem(_ctx: &mut Context, _hMenu: HMENU, _uIDCheckItem: u32, _uCheck: u32) -> u32 {
     stub!(0) // previously unchecked
 }
@@ -156,12 +156,12 @@ pub fn MessageBoxW(
     stub!(0)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn SetMenu(_ctx: &mut Context, _hWnd: HWND, _hMenu: HMENU) -> bool {
     stub!(true) // success
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn SetTimer(
     _ctx: &mut Context,
     _hWnd: HWND,
@@ -407,7 +407,7 @@ pub fn DrawFocusRect(_ctx: &mut Context, _hDC: u32, _lprc: u32) -> bool {
 }
 
 /// No menus are shown: as if the user dismissed it.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn TrackPopupMenu(
     _ctx: &mut Context,
     _hMenu: u32,

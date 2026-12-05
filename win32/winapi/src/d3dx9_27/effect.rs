@@ -1964,7 +1964,7 @@ pub mod ID3DXEffect {
     }
 
     /// HRESULT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(stub)]
     pub fn BeginParameterBlock(_ctx: &mut Context, _this: u32) -> u32 {
         note("ID3DXEffect::BeginParameterBlock");
         log::warn!("d3dx: parameter blocks aren't implemented");

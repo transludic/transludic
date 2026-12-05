@@ -244,7 +244,7 @@ pub mod IDirectDraw7 {
         DD::OK
     }
 
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(stub)]
     pub fn SetDisplayMode(
         _ctx: &mut Context,
         _this: u32,

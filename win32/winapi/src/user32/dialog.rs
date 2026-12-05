@@ -69,7 +69,7 @@ pub fn EndDialog(_ctx: &mut Context, _hDlg: HWND, _nResult: i32) -> bool {
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn SendDlgItemMessageA(
     _ctx: &mut Context,
     _hDlg: HWND,
@@ -86,7 +86,7 @@ pub fn IsDlgButtonChecked(_ctx: &mut Context, _hDlg: HWND, _nIDButton: i32) -> u
     0 // BST_UNCHECKED: no such control
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn GetDlgItem(_ctx: &mut Context, _hDlg: HWND, _nIDDlgItem: i32) -> HWND {
     // Dialog boxes are stubbed out (see DialogBoxParamA), so there are no
     // controls to find.
