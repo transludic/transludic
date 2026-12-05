@@ -155,6 +155,45 @@ mod registry {
         })
     }
 
+    /// Create `sub` under `parent` (or open it): its handle, and whether it existed. Created
+    /// keys and values set (set_value) live in memory for the run; nothing is written back.
+    pub fn create(parent: HKEY, sub: &str) -> Option<(HKEY, bool)> {
+        with(|r| {
+            let base = r.path(parent)?;
+            let sub = sub.trim_matches('\\').to_ascii_lowercase();
+            let path = if sub.is_empty() {
+                base
+            } else {
+                format!("{base}\\{sub}")
+            };
+            let prefix = format!("{path}\\");
+            let existed = r.keys.keys().any(|k| *k == path || k.starts_with(&prefix));
+            r.keys.entry(path.clone()).or_default();
+            let h = r.next;
+            r.next += 1;
+            r.open.insert(h, path);
+            Some((h, existed))
+        })
+    }
+
+    /// Set a value of an opened key (in memory, see create); false for an unknown handle.
+    pub fn set_value(key: HKEY, name: &str, ty: u32, data: Vec<u8>) -> bool {
+        with(|r| {
+            let Some(path) = r.path(key) else {
+                return false;
+            };
+            log::debug!(
+                "registry: set {path}\\{name} (type {ty}, {} bytes)",
+                data.len()
+            );
+            r.keys
+                .entry(path)
+                .or_default()
+                .insert(name.to_ascii_lowercase(), (ty, data));
+            true
+        })
+    }
+
     /// A value of an opened key, or of a root key (HKEY_LOCAL_MACHINE...) itself.
     pub fn value(key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
         with(|r| r.value(key, name))
@@ -496,32 +535,35 @@ pub fn RegOpenKeyExW(
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
+/// RegCreateKeyExA: the key, created in memory if it doesn't exist (see registry::create).
 #[win32_derive::dllexport]
 pub fn RegCreateKeyExA(
-    _ctx: &mut Context,
-    a0: u32,
-    a1: u32,
-    a2: u32,
-    a3: u32,
-    a4: u32,
-    a5: u32,
-    a6: u32,
-    a7: u32,
-    a8: u32,
-) -> u32 {
-    crate::unimplemented_call!(
-        "advapi32!RegCreateKeyExA",
-        0x5u32,
-        a0,
-        a1,
-        a2,
-        a3,
-        a4,
-        a5,
-        a6,
-        a7,
-        a8
-    )
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32,
+    _Reserved: u32,
+    _lpClass: u32,
+    _dwOptions: u32,
+    _samDesired: u32,
+    _lpSecurityAttributes: u32,
+    phkResult: u32,
+    lpdwDisposition: u32,
+) -> u32 /* WIN32_ERROR */ {
+    let sub = if lpSubKey == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpSubKey)
+    };
+    let Some((h, existed)) = registry::create(hKey, &sub) else {
+        return 6; // ERROR_INVALID_HANDLE
+    };
+    ctx.memory.write::<u32>(phkResult, h);
+    if lpdwDisposition != 0 {
+        // REG_OPENED_EXISTING_KEY or REG_CREATED_NEW_KEY
+        ctx.memory
+            .write::<u32>(lpdwDisposition, if existed { 2 } else { 1 });
+    }
+    0
 }
 
 #[win32_derive::dllexport]
@@ -548,17 +590,28 @@ pub fn RegGetValueW(
     crate::unimplemented_call!("advapi32!RegGetValueW", 0x2u32, a0, a1, a2, a3, a4, a5, a6)
 }
 
+/// RegSetValueExA: kept in memory for the run (see registry::create).
 #[win32_derive::dllexport]
 pub fn RegSetValueExA(
-    _ctx: &mut Context,
-    a0: u32,
-    a1: u32,
-    a2: u32,
-    a3: u32,
-    a4: u32,
-    a5: u32,
-) -> u32 {
-    crate::unimplemented_call!("advapi32!RegSetValueExA", 0x5u32, a0, a1, a2, a3, a4, a5)
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpValueName: u32,
+    _Reserved: u32,
+    dwType: u32,
+    lpData: u32,
+    cbData: u32,
+) -> u32 /* WIN32_ERROR */ {
+    let name = if lpValueName == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpValueName)
+    };
+    let data = ctx.memory[lpData..][..cbData as usize].to_vec();
+    if registry::set_value(hKey, &name, dwType, data) {
+        0
+    } else {
+        6 // ERROR_INVALID_HANDLE
+    }
 }
 
 #[win32_derive::dllexport]

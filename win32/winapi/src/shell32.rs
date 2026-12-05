@@ -123,6 +123,49 @@ pub fn Shell_NotifyIconA(_ctx: &mut Context, _dwMessage: u32, _lpData: u32) -> b
     false
 }
 
+/// Create `path` (C:\...) and its parents in the guest's tree.
+fn create_dirs(path: &str) {
+    let mut prefix = String::from("C:");
+    for part in path[3..].split('\\') {
+        prefix = format!("{prefix}\\{part}");
+        let host_path = crate::kernel32::resolve_path(&prefix);
+        if !host::fs::exists(&host_path) {
+            if let Err(err) = host::fs::create_dir(&host_path) {
+                log::warn!("creating {prefix}: {err}");
+            }
+        }
+    }
+}
+
+/// SHGetFolderPathA (shell32, and shfolder.dll's for older programs: Halo): the CSIDL folders
+/// SHGetKnownFolderPath has, under C:\Users\Player, created with CSIDL_FLAG_CREATE.
+#[win32_derive::dllexport]
+pub fn SHGetFolderPathA(
+    ctx: &mut Context,
+    _hwnd: u32,
+    csidl: u32,
+    _hToken: u32,
+    _dwFlags: u32,
+    pszPath: u32,
+) -> u32 /* HRESULT */ {
+    let dir = match csidl & 0xff {
+        0x05 => "Documents",        // CSIDL_PERSONAL
+        0x1a => "AppData\\Roaming", // CSIDL_APPDATA
+        0x1c => "AppData\\Local",   // CSIDL_LOCAL_APPDATA
+        _ => {
+            log::warn!("SHGetFolderPathA({csidl:#x}): unknown folder");
+            return 0x80070002; // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+        }
+    };
+    let path = format!("C:\\Users\\Player\\{dir}");
+    if csidl & 0x8000 != 0 {
+        create_dirs(&path); // CSIDL_FLAG_CREATE
+    }
+    ctx.memory[pszPath..][..path.len()].copy_from_slice(path.as_bytes());
+    ctx.memory.write::<u8>(pszPath + path.len() as u32, 0);
+    0 // S_OK
+}
+
 /// The user's known folders, as directories of C:\Users\Player (created with KF_FLAG_CREATE).
 /// The path is returned in memory the caller frees with CoTaskMemFree (the process heap here).
 #[win32_derive::dllexport]
@@ -148,17 +191,7 @@ pub fn SHGetKnownFolderPath(
     };
     let path = format!("C:\\Users\\Player\\{dir}");
     if dwFlags & 0x8000 != 0 {
-        // KF_FLAG_CREATE
-        let mut prefix = String::from("C:");
-        for part in path[3..].split('\\') {
-            prefix = format!("{prefix}\\{part}");
-            let host_path = crate::kernel32::resolve_path(&prefix);
-            if !host::fs::exists(&host_path) {
-                if let Err(err) = host::fs::create_dir(&host_path) {
-                    log::warn!("SHGetKnownFolderPath: creating {prefix}: {err}");
-                }
-            }
-        }
+        create_dirs(&path); // KF_FLAG_CREATE
     }
     let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let buf = crate::kernel32::lock()
