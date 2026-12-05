@@ -4,7 +4,7 @@ import type * as worker from "./worker.js";
 import { openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
-import { lookSetting, TouchControls, touchLayoutFor } from "./touchui.js";
+import { TouchControls, touchLayoutFor, touchSettings } from "./touchui.js";
 import { renderScale, watchScale } from "./renderscale.js";
 import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
@@ -203,7 +203,8 @@ class MessageQueue implements PadSink {
             // Looking: the finger's motion turns the view, scaled (touchui.ts sets the scale).
             const [lx, ly] = this.lookAt;
             this.lookAt = [e.clientX, e.clientY];
-            this.touch(() => this.look(e.clientX - lx, e.clientY - ly), 0);
+            const [dx, dy] = this.lookShape?.(e.clientX - lx, e.clientY - ly, e.timeStamp) ?? [e.clientX - lx, e.clientY - ly];
+            this.touch(() => this.look(dx, dy), 0);
             return;
           }
           this.touch(() => this.pointerTo(x, y, false), 0);
@@ -300,6 +301,9 @@ class MessageQueue implements PadSink {
   /** Touch looking: the game's mouse counts per page pixel a finger moves, or undefined when touch
    * acts as a mouse (the cursor under the finger). Set by the on-screen controls (touchui.ts). */
   touchLook: number | undefined;
+  /** Shapes a looking finger's motion at its event time (the acceleration curve), set with
+   * touchLook (touchui.ts). */
+  lookShape: ((dx: number, dy: number, t: number) => [number, number]) | undefined;
   /** Where the looking finger was last (page px), and the fraction of a count not sent yet. */
   private lookAt: [number, number] = [0, 0];
   private lookRest: [number, number] = [0, 0];
@@ -1188,7 +1192,12 @@ async function main() {
   host.messageQueue.dragPresses = program.dragPresses ?? false;
   host.messageQueue.twoFingerScroll = program.twoFingerScroll ?? false;
   const touchLayout = touchLayoutFor(name);
-  if (touchLayout) new TouchControls(touchLayout, host.messageQueue);
+  const touchControls = touchLayout && new TouchControls(touchLayout, host.messageQueue);
+  // Pausing (the ⋯ menu, a hidden page) lets go of what the controls hold, so nothing stays down.
+  host.pause.onChange = (paused) => {
+    host.messageQueue.nudge(paused);
+    if (paused) touchControls?.release();
+  };
 
   const env = [...(program.env ?? [])];
   // ?res=k|native|auto: draw OpenGL at k times the program's resolution, sharper on a high-DPI
@@ -1252,7 +1261,7 @@ async function main() {
     io = channel.port2;
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
-  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, lookSetting(name));
+  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(name));
   host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined };
   const park = Number(params.get("parkthreads") ?? 0);
   const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };

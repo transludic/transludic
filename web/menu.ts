@@ -210,7 +210,7 @@ export function setupMenu(name: string, io: IoClient | undefined, index: string 
     if (last?.complete) status.textContent = `Downloaded for offline play on ${new Date(last.at).toLocaleDateString()}.`;
   } catch {}
   // Settings: the drawing resolution of OpenGL games (renderscale.ts; shown once the game draws
-  // with GL), the touch controls' look speed (touchui.ts).
+  // with GL), the touch controls' settings (touchui.ts: look speed, the stick).
   const scaleSelect = el("select") as HTMLSelectElement;
   for (const [value, label] of SCALE_CHOICES) scaleSelect.append(el("option", { value, textContent: label }));
   scaleSelect.value = scaleChoice(name);

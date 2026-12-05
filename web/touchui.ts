@@ -1,16 +1,24 @@
-// On-screen controls for touch-only devices (an iPad without keyboard, trackpad or gamepad):
-// a thumb stick and buttons over the game, mapped onto its keyboard and mouse input as one layout
-// per program (LAYOUTS). Touches outside the controls reach the game's canvas (host.ts), so a
+// On-screen controls for touch-only devices (an iPad or iPhone without keyboard, trackpad or
+// gamepad): a thumb stick and buttons over the game, mapped onto its keyboard and mouse input as one
+// layout per program (LAYOUTS). Touches outside the controls reach the game's canvas (host.ts), so a
 // program without a layout (an RTS, say, where taps are clicks) shows nothing.
 //
 // Two modes, switched by the Mode chip (top right):
 // - Play: the controls show; a drag on the game turns the view (mouse-look, `look` counts per
-//   page pixel times the player's Look speed, ⋯ menu), a tap clicks (Deus Ex: fires in play,
-//   picks in menus).
+//   page pixel times the player's Look speed, ⋯ menu, through an acceleration curve: LookCurve),
+//   a tap clicks (Deus Ex: fires in play, picks in menus).
 // - Mouse: the controls hide and touch is a mouse: the game's cursor goes under the finger, a tap
 //   clicks there, a finger held still then moved drags (menus, conversations, the inventory).
 // The page can't tell when the game shows a menu, so a button that opens one (`opens`: the
 // inventory, the main menu) switches to Mouse; Back (closes it) and the Mode chip switch back.
+//
+// The stick is for the left thumb and moves (twin-stick: it strafes, a drag on the game turns;
+// "Stick: turn" in the ⋯ menu puts turning on it instead where the program has turn keys). It
+// floats ("Floating stick", ⋯ menu, on by default): a touch anywhere in the lower left of the
+// screen, outside the buttons, puts its centre there, and the centre trails the thumb past the
+// rim. A touch there that lifts without moving is a tap on the game. Each axis is a pair of keys:
+// a partial lean pulses the key (PWM: held for a share of each period proportional to the lean,
+// every press and gap long enough for the game to see), a full lean holds it.
 //
 // A Keyboard chip brings up the soft keyboard (a hidden text field) and types what it sends as
 // the program's keys: names (Deus Ex's save names), codes on keypads, the console.
@@ -26,6 +34,9 @@ export interface TouchSink extends PadSink {
   secondFingerEscape: boolean;
   touchLook: number | undefined;
   look(dx: number, dy: number): void;
+  /** Shapes a looking finger's motion (dx, dy page px at event time t, ms) before `look`: the
+   * acceleration curve and the layout's `lookY`. */
+  lookShape: ((dx: number, dy: number, t: number) => [number, number]) | undefined;
 }
 
 /** A button: its label, what it does, where it sits. */
@@ -46,9 +57,20 @@ export interface TouchButton {
 }
 
 export interface TouchLayout {
-  /** The left thumb's stick, as four keys (forward, back, left, right), pressed past a dead
-   * zone. Within `walk` of the center the `walkKey` is held as well (a slower gait). */
-  stick?: { keys: [string, string, string, string]; walkKey?: string; walk?: number };
+  /** The left thumb's stick: forward, back, strafe left, strafe right, and the keys for each
+   * axis. `turn`: turn left and right, for its x axis instead ("Stick: turn", ⋯ menu). `pulse`:
+   * a partial lean pulses the key (PWM), `period` ms per pulse at half lean, every press and gap
+   * at least `min` ms (a game tick or frame and then some); without it a lean past a threshold
+   * holds the key, and within `walk` of the center the `walkKey` too (a slower gait). `runKey`:
+   * held as well while the stick is pushed to its rim. */
+  stick?: {
+    keys: [string, string, string, string];
+    turn?: [string, string];
+    pulse?: { period: number; min: number };
+    walkKey?: string;
+    walk?: number;
+    runKey?: string;
+  };
   buttons: TouchButton[];
   /** A row of small keys along the top, below the page's ⋯ button (Deus Ex's belt slots: the game
    * draws its belt along the bottom). */
@@ -58,6 +80,9 @@ export interface TouchLayout {
   /** Play mode's mouse-look: the program's mouse counts per page pixel a finger moves, at Look
    * speed 1. Without it, a drag on the game moves the cursor in both modes. */
   look?: number;
+  /** A factor on the vertical part of a look drag (1 if not set): 0 where the program's mouse moves
+   * the player on that axis (Duke), so a drag only turns. */
+  lookY?: number;
   /** A Keyboard chip (the soft keyboard), for programs that take typed text. */
   keyboard?: boolean;
   /** The mode at start: Mouse for a program that starts in its menus (Deus Ex), else Play. */
@@ -65,10 +90,12 @@ export interface TouchLayout {
 }
 
 export const LAYOUTS: Record<string, TouchLayout> = {
-  // Deus Ex, its default bindings (User.ini). The right thumb looks by dragging on the game and
-  // fires with Fire (or a tap on the game); menus are tapped directly, in either mode.
+  // Deus Ex, its default bindings (User.ini). The stick walks and strafes (W/S/A/D), pulsed for a
+  // partial lean (DodgeClickTime is 0, so pulses don't dodge; the pulses replace the Shift walk
+  // gait). The right thumb looks by dragging on the game and fires with Fire (or a tap on the
+  // game); menus are tapped directly, in either mode.
   dxp_prog: {
-    stick: { keys: ["KeyW", "KeyS", "KeyA", "KeyD"], walkKey: "ShiftLeft", walk: 0.6 },
+    stick: { keys: ["KeyW", "KeyS", "KeyA", "KeyD"], pulse: { period: 100, min: 50 } },
     back: "Escape",
     look: 1.6,
     keyboard: true,
@@ -78,7 +105,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Use", action: { mouse: 2 }, at: ["br", 2.55, 0.8], big: true }, // ParseRightClick
       { label: "Jump", action: { key: "Space" }, at: ["br", 0.75, 2.75] },
       { label: "Crouch", action: { key: "KeyX" }, at: ["br", 2.15, 2.25], toggle: true }, // Duck
-      { label: "Reload", action: { key: "Semicolon" }, at: ["br", 0.75, 4.05] },
+      { label: "Reload", action: { key: "Semicolon" }, at: ["br", 1.95, 3.45] },
       { label: "‹ Item", action: { wheel: 1 }, at: ["bl", 0.75, 3.35] }, // PrevBeltItem
       { label: "Item ›", action: { wheel: -1 }, at: ["bl", 1.95, 3.35] }, // NextBeltItem
       { label: "Inventory", action: { key: "F1" }, at: ["tr", 0.75, 1.75], opens: true },
@@ -88,13 +115,17 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     // ActivateBelt 1-9, 0.
     strip: [..."1234567890"].map((d) => ({ label: d, key: `Digit${d}` })),
   },
-  // Unreal Tournament, its default bindings (User.ini, [Engine.Input]). Dragging on the game
-  // looks; Fire is a button, held to keep firing (UT's weapons fire while it is down).
+  // Unreal Tournament, its default bindings (User.ini, [Engine.Input]): the arrows move and
+  // strafe (Left=StrafeLeft, Right=StrafeRight; no key turns), Shift walks. The stick isn't
+  // pulsed: UT dodges on a direction key pressed twice within DodgeClickTime (0.25 s), so a
+  // partial lean walks (Shift) instead. Dragging on the game looks; Fire is a button, held to keep
+  // firing (UT's weapons fire while it is down).
   utp_prog: {
     stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], walkKey: "ShiftLeft", walk: 0.6 },
     back: "Escape",
+    look: 1.6,
     buttons: [
-      { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], big: true },
+      { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], big: true, aim: true },
       { label: "Alt", action: { mouse: 2 }, at: ["br", 2.5, 0.75] }, // AltFire
       { label: "Jump", action: { key: "Space" }, at: ["br", 0.75, 2.75] },
       { label: "Crouch", action: { key: "KeyC" }, at: ["br", 2.35, 2.2], toggle: true }, // Duck
@@ -104,11 +135,23 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true },
     ],
   },
-  // Duke Nukem 3D (DOS), its default keys (DUKE3D.CFG). The arrows walk and turn; dragging on
-  // the game turns (the mouse). Its menus are keyboard only, so the controls stay up in them:
-  // the stick moves through a menu, Enter picks, Menu (Escape) backs out.
+  // Duke Nukem 3D (DOS), its default keys (DUKE3D.CFG): the stick walks (Up/Down) and strafes
+  // (Strafe_Left ",", Strafe_Right "."), pulsed for a partial lean (input is sampled every
+  // 30 Hz tic: 133 ms is four tics), and runs (LShift) pushed to the rim; "Stick: turn" puts the
+  // turn keys (Left/Right) on its x axis. Dragging on the game turns (the mouse; its vertical
+  // motion is dropped, since Duke's mouse Y walks: MouseAnalogAxes1 = analog_moving). Its menus
+  // are keyboard only, so the controls stay up in them: the stick's y axis moves through a menu,
+  // Enter picks, Menu (Escape) backs out. Menu sliders and toggles take Left/Right, which the stick
+  // only sends with "Stick: turn" (the page can't see whether a menu is up).
   duk_prog: {
-    stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], walkKey: "ShiftLeft", walk: 0.6 },
+    stick: {
+      keys: ["ArrowUp", "ArrowDown", "Comma", "Period"],
+      turn: ["ArrowLeft", "ArrowRight"],
+      pulse: { period: 133, min: 50 },
+      runKey: "ShiftLeft",
+    },
+    look: 0.5,
+    lookY: 0,
     buttons: [
       { label: "Fire", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], big: true },
       { label: "Open", action: { key: "Space" }, at: ["br", 2.5, 0.75] },
@@ -133,6 +176,163 @@ export function lookSpeed(): number {
   } catch {}
   return 1;
 }
+/** The stick's x axis turns ("turn") or strafes ("strafe", the default), for a layout with
+ * `turn` keys: the ⋯ menu's choice. */
+const STICK_TURN_KEY = "theseus-stick-turn";
+export function stickTurns(): boolean {
+  try {
+    return localStorage.getItem(STICK_TURN_KEY) === "turn";
+  } catch {
+    return false;
+  }
+}
+/** Floating stick: the ⋯ menu's choice, on unless turned off. */
+const STICK_FLOAT_KEY = "theseus-stick-float";
+export function stickFloats(): boolean {
+  try {
+    return localStorage.getItem(STICK_FLOAT_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+/** Sent on window when a touch setting changes in the ⋯ menu. */
+const SETTINGS_EVENT = "theseus-touch-settings";
+
+/** The acceleration curve on look drags: a slow finger turns less per pixel (fine aim), a fast
+ * swipe more (quick turns). The gain is sqrt(v / LOOK_CURVE_V) of the finger's speed v (page px
+ * per ms, smoothed over events), held within [LOOK_CURVE_MIN, LOOK_CURVE_MAX]: 1 at 500 px/s,
+ * 0.6 at 180 px/s and below, 1.8 at 1600 px/s and above. Look speed applies on top (touchLook).
+ * ?lookcurve=0 turns it off. */
+const LOOK_CURVE = new URLSearchParams(location.search).get("lookcurve") !== "0";
+const LOOK_CURVE_V = 0.5;
+const LOOK_CURVE_MIN = 0.6;
+const LOOK_CURVE_MAX = 1.8;
+export class LookCurve {
+  /** The finger's smoothed speed (page px/ms) and the last event's time (ms). */
+  private v = 0;
+  private t = -Infinity;
+  constructor(private yFactor = 1) {}
+  shape(dx: number, dy: number, t: number): [number, number] {
+    let g = 1;
+    if (LOOK_CURVE) {
+      const d = Math.hypot(dx, dy);
+      const dt = t - this.t;
+      // A new drag (or one that stopped a while): no history, its first step at a frame's pace.
+      const inst = d / (dt > 100 || dt <= 0 ? 16 : Math.max(dt, 4));
+      this.v = dt > 100 || dt <= 0 ? inst : this.v + 0.5 * (inst - this.v);
+      g = Math.min(LOOK_CURVE_MAX, Math.max(LOOK_CURVE_MIN, Math.sqrt(this.v / LOOK_CURVE_V)));
+    }
+    this.t = t;
+    return [dx * g, dy * g * this.yFactor];
+  }
+}
+
+/** A stick axis' key, pulsed (PWM): down for `duty` of the time, in presses and gaps each at least
+ * `min` ms, about `period` ms per pulse at half duty (the short side stays at `min`, the long one
+ * stretches); held at duty 1. Keys go through `hold` (counted). */
+class Pulse {
+  private key: string | undefined;
+  private duty = 0;
+  private down = false;
+  private since = 0;
+  /** The press under way is a stroke's first (from rest): it lasts at least a period, so a quick
+   * flick through a partial lean to full is one press (one step in a menu), not two. */
+  private first = false;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  constructor(
+    private hold: (code: string, down: boolean) => void,
+    private cfg: { period: number; min: number },
+  ) {}
+
+  /** The key (undefined: none) and its duty, 0-1. */
+  set(key: string | undefined, duty: number) {
+    if (key !== this.key) {
+      // Another key (the stick crossed over, or the mode changed): let go of the old one now.
+      this.cancel();
+      if (this.down) this.hold(this.key!, false);
+      this.down = false;
+      this.since = 0;
+      this.key = key;
+    }
+    this.duty = key ? Math.min(Math.max(duty, 0), 1) : 0;
+    if (!this.key) return;
+    // The press or gap under way ends when the new duty says, but never sooner than `min` after
+    // it began (`since`), so the game sees each press and each gap.
+    const elapsed = performance.now() - this.since;
+    if (this.down) {
+      if (this.duty >= 1) return this.cancel(); // Held, steadily.
+      this.later(Math.max(this.duty > 0 ? this.onMs() : 0, this.min()) - elapsed);
+    } else if (this.duty > 0) {
+      if (this.timer === undefined) this.first = true; // From rest.
+      this.later(Math.max(this.timer !== undefined ? this.offMs() : 0, this.min()) - elapsed);
+    } else {
+      this.cancel();
+    }
+  }
+
+  /** Forget everything without sending a key (releaseAll sent the key-ups). */
+  reset() {
+    this.cancel();
+    [this.key, this.duty, this.down] = [undefined, 0, false];
+  }
+
+  /** The end of a press (let go, unless at full duty) or of a gap (press). */
+  private step() {
+    this.timer = undefined;
+    if (!this.key) return;
+    if (this.down) {
+      if (this.duty >= 1) return;
+      this.first = false;
+      this.down = false;
+      this.since = performance.now();
+      this.hold(this.key, false);
+      if (this.duty > 0) this.later(this.offMs());
+    } else if (this.duty > 0) {
+      this.down = true;
+      this.since = performance.now();
+      this.hold(this.key, true);
+      if (this.duty < 1) this.later(this.onMs());
+    }
+  }
+  private later(ms: number) {
+    this.cancel();
+    this.timer = setTimeout(() => this.step(), Math.max(0, ms));
+  }
+  private cancel() {
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+  private min() {
+    return Math.max(this.cfg.min, MIN_PRESS_MS);
+  }
+  /** A press and the gap after it, for the current duty. */
+  private times(): [number, number] {
+    const [d, p, min] = [this.duty, this.cfg.period, this.min()];
+    let [on, off] = [d * p, (1 - d) * p];
+    if (on < min) [on, off] = [min, (min * (1 - d)) / d];
+    if (off < min) [on, off] = [(min * d) / (1 - d), min];
+    return [on, off];
+  }
+  private onMs() {
+    return Math.max(this.times()[0], this.first ? this.cfg.period : 0);
+  }
+  private offMs() {
+    return this.times()[1];
+  }
+}
+
+/** The stick's dead zone and full lean, per axis (after the circle is stretched to a square, so a
+ * diagonal pushed to the rim is full on both axes). */
+const STICK_DEAD = 0.25;
+const STICK_FULL = 0.85;
+/** Without `pulse`: the lean past which a key is held. */
+const STICK_LEAN = 0.35;
+/** `runKey`: held from this lean (of the stick's radius). */
+const STICK_RUN = 0.97;
+/** A touch in the floating stick's zone that lifts within this many ms without leaving the dead
+ * zone is a tap on the game. */
+const STICK_TAP_MS = 300;
+
 /** Look speed steps on the menu's slider. */
 const LOOK_STEPS = [0.25, 0.35, 0.5, 0.7, 0.85, 1, 1.2, 1.4, 1.7, 2, 2.5, 3, 4];
 
@@ -140,8 +340,10 @@ const LOOK_STEPS = [0.25, 0.35, 0.5, 0.7, 0.85, 1, 1.2, 1.4, 1.7, 2, 2.5, 3, 4];
  * lost under ?fps (host.ts TOUCH_STEP_MS spaces taps the same way). */
 const MIN_PRESS_MS = 50;
 
-/** Button size, CSS pixels (a thumb). */
-const THUMB = 64;
+/** Button size, CSS pixels (a thumb): 64 on an iPad, smaller on a phone so the right thumb's
+ * column fits a landscape iPhone's height (about 340 px under Safari's bars) without buttons
+ * overlapping. Every position is in thumbs, so the layout scales with it. */
+const THUMB = Math.round(Math.min(64, Math.max(44, Math.min(screen.width, screen.height) / 8)));
 
 const STYLE = `
 .touchui { position: fixed; inset: 0; z-index: 3; pointer-events: none; font: 600 11px/1.1 system-ui, -apple-system, sans-serif; letter-spacing: 0.06em; text-transform: uppercase; color: rgba(255,255,255,0.85); -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
@@ -152,11 +354,17 @@ const STYLE = `
 .touchui .btn.down, .touchui .btn.on { background: rgba(255,255,255,0.32); transform: scale(0.94); }
 .touchui .btn.on { border-color: rgba(140,200,255,0.9); }
 .touchui .stick { width: ${THUMB * 2.2}px; height: ${THUMB * 2.2}px; margin: -${THUMB * 1.1}px; border-radius: 50%; background: rgba(10,14,20,0.22); border: 1.5px solid rgba(255,255,255,0.28); }
+.touchui .zone { left: 0; bottom: 0; width: 40%; height: 60%; }
+.touchui .zone.off { display: none; }
+.touchui .stick { transition: transform 250ms ease-out, opacity 250ms; opacity: 0.8; }
+.touchui .stick.active { opacity: 1; }
 .touchui .stick::before { content: ""; position: absolute; inset: -${THUMB * 0.5}px; border-radius: 50%; }
 .touchui .knob { position: absolute; left: 50%; top: 50%; width: ${THUMB * 0.9}px; height: ${THUMB * 0.9}px; margin: -${THUMB * 0.45}px; border-radius: 50%; background: rgba(255,255,255,0.28); border: 1.5px solid rgba(255,255,255,0.5); pointer-events: none; }
 .touchui .chip { height: 32px; padding: 0 12px; border-radius: 16px; display: flex; align-items: center; background: rgba(10,14,20,0.45); border: 1px solid rgba(255,255,255,0.35); font-size: 10px; }
 .touchui .chip.on { background: rgba(255,255,255,0.32); border-color: rgba(140,200,255,0.9); }
 .touchui .strip { left: 50%; transform: translateX(-50%); top: calc(env(safe-area-inset-top) + 36px); display: flex; gap: 6px; }
+/* A phone (landscape): the strip goes below the chips, which it would overlap at that width. */
+@media (max-height: 500px) { .touchui .strip { top: calc(env(safe-area-inset-top) + 52px); } }
 .touchui .strip .key { position: static; width: 40px; height: 34px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 14px; background: rgba(10,14,20,0.32); border: 1px solid rgba(255,255,255,0.3); }
 .touchui .strip .key.down { background: rgba(255,255,255,0.32); }
 .touchui.hidden > :not(.keep) { display: none; }
@@ -207,6 +415,8 @@ export class TouchControls {
     if (!on) this.releaseAll();
     this.root.classList.toggle("hidden", !on);
     this.sink.touchLook = on && this.layout.look ? this.layout.look * lookSpeed() : undefined;
+    const curve = new LookCurve(this.layout.lookY ?? 1);
+    this.sink.lookShape = on && this.layout.look ? (dx, dy, t) => curve.shape(dx, dy, t) : undefined;
     if (this.modeChip) this.modeChip.textContent = on ? "Mode: Play" : "Mode: Mouse";
   }
 
@@ -234,9 +444,12 @@ export class TouchControls {
     document.body.appendChild(this.root);
     this.sink.secondFingerEscape = false;
     this.setPlaying(this.layout.start !== "mouse");
-    // Whatever the controls hold is let go when the page can't see the fingers any more.
+    // Whatever the controls hold is let go when the page can't see the fingers any more (and when
+    // the program pauses: host.ts calls release).
     window.addEventListener("blur", () => this.releaseAll());
     document.addEventListener("visibilitychange", () => document.hidden && this.releaseAll());
+    window.addEventListener("pagehide", () => this.releaseAll());
+    document.addEventListener("freeze", () => this.releaseAll());
     // Look speed changed in the ⋯ menu.
     window.addEventListener("theseus-look-speed", () => this.playing && this.setPlaying(true));
     (globalThis as any).touchControls = this; // for tests
@@ -287,9 +500,10 @@ export class TouchControls {
       }
     });
     if (b.aim) {
+      const curve = new LookCurve(this.layout.lookY ?? 1);
       el.addEventListener("pointermove", (e) => {
         if (e.pointerId !== finger || this.sink.touchLook === undefined) return;
-        this.sink.look(e.clientX - at[0], e.clientY - at[1]);
+        this.sink.look(...curve.shape(e.clientX - at[0], e.clientY - at[1], e.timeStamp));
         at = [e.clientX, e.clientY];
       });
     }
@@ -323,7 +537,14 @@ export class TouchControls {
     this.root.appendChild(row);
   }
 
+  /** The stick. Its base sits at a fixed spot; with Floating stick on, a touch in `zone` (the
+   * lower left, under the buttons) moves it to where the thumb landed, the knob follows the thumb
+   * from there, and past the rim the centre trails the thumb; on release it glides back. */
   private addStick(stick: NonNullable<TouchLayout["stick"]>) {
+    // The zone first: the base and the buttons, added after it, sit above it.
+    const zone = document.createElement("div");
+    zone.className = "zone";
+    this.root.appendChild(zone);
     const base = document.createElement("div");
     base.className = "stick";
     const knob = document.createElement("div");
@@ -332,53 +553,113 @@ export class TouchControls {
     place(base, ["bl", 1.6, 1.6]);
     this.root.appendChild(base);
     const radius = THUMB * 1.1;
+    const hold = (code: string, down: boolean) => this.hold(code, down);
+    // One per axis (x: strafe or turn, y: forward or back), and the gait keys.
+    const cfg = stick.pulse ?? { period: 0, min: 0 };
+    const axes = [new Pulse(hold, cfg), new Pulse(hold, cfg)];
+    let extra = new Set<string>();
+    const setExtra = (keys: Set<string>) => {
+      for (const k of extra) if (!keys.has(k)) this.hold(k, false);
+      for (const k of keys) if (!extra.has(k)) this.hold(k, true);
+      extra = keys;
+    };
     let finger: number | undefined;
-    let pressed = new Set<string>();
-    const set = (keys: Set<string>) => {
-      for (const k of pressed) if (!keys.has(k)) this.hold(k, false);
-      for (const k of keys) if (!pressed.has(k)) this.hold(k, true);
-      pressed = keys;
+    /** The stick's centre (page px), where the finger landed, when, and whether it has leaned. */
+    let origin: [number, number] = [0, 0];
+    let home: [number, number] = [0, 0];
+    let tap: { at: [number, number]; t: number; id: number } | undefined;
+    const floats = () => stickFloats();
+    const showBase = () => {
+      base.style.transform = `translate(${origin[0] - home[0]}px, ${origin[1] - home[1]}px)`;
     };
-    const move = (e: PointerEvent) => {
-      const r = base.getBoundingClientRect();
-      let [x, y] = [(e.clientX - r.left - r.width / 2) / radius, (e.clientY - r.top - r.height / 2) / radius];
-      const m = Math.hypot(x, y);
-      if (m > 1) [x, y] = [x / m, y / m];
+    const move = (cx: number, cy: number) => {
+      let [x, y] = [(cx - origin[0]) / radius, (cy - origin[1]) / radius];
+      let m = Math.hypot(x, y);
+      if (m > 1) {
+        // Past the rim: a floating stick's centre trails the thumb, so it never needs re-grabbing.
+        if (floats()) {
+          origin = [cx - (x / m) * radius, cy - (y / m) * radius];
+          showBase();
+        }
+        [x, y, m] = [x / m, y / m, 1];
+      }
       knob.style.transform = `translate(${x * radius}px, ${y * radius}px)`;
-      // Past the dead zone, the keys for each direction the stick leans in (diagonals too).
-      const keys = new Set<string>();
-      const lean = 0.35;
-      const [fwd, back, left, right] = stick.keys;
-      if (y < -lean) keys.add(fwd);
-      if (y > lean) keys.add(back);
-      if (x < -lean) keys.add(left);
-      if (x > lean) keys.add(right);
-      if (keys.size && stick.walkKey && Math.min(m, 1) < (stick.walk ?? 0)) keys.add(stick.walkKey);
-      set(keys);
+      const [fwd, back, strafeLeft, strafeRight] = stick.keys;
+      const [left, right] = stick.turn && stickTurns() ? stick.turn : [strafeLeft, strafeRight];
+      const gait = new Set<string>();
+      let duty: [number, number];
+      if (stick.pulse) {
+        // The circle stretched to a square (a diagonal at the rim is full on both axes), then each
+        // axis' lean from the dead zone to full as the duty.
+        const sq = Math.max(Math.abs(x), Math.abs(y));
+        const k = sq > 0 ? m / sq : 0;
+        const d = (v: number) => Math.min(1, Math.max(0, (Math.abs(v) * k - STICK_DEAD) / (STICK_FULL - STICK_DEAD)));
+        duty = [d(x), d(y)];
+      } else {
+        duty = [Math.abs(x) > STICK_LEAN ? 1 : 0, Math.abs(y) > STICK_LEAN ? 1 : 0];
+        if ((duty[0] || duty[1]) && stick.walkKey && m < (stick.walk ?? 0)) gait.add(stick.walkKey);
+      }
+      if (stick.runKey && m >= STICK_RUN) gait.add(stick.runKey);
+      if (tap && (duty[0] || duty[1])) tap = undefined; // It moves: not a tap.
+      axes[0]!.set(duty[0] ? (x < 0 ? left : right) : undefined, duty[0]);
+      axes[1]!.set(duty[1] ? (y < 0 ? fwd : back) : undefined, duty[1]);
+      setExtra(gait);
     };
-    base.addEventListener("pointerdown", (e) => {
+    const down = (e: PointerEvent) => {
       e.preventDefault();
       if (finger !== undefined) return;
+      const el = e.currentTarget as HTMLElement;
+      if (el === zone && !floats()) return;
       finger = e.pointerId;
-      base.setPointerCapture(e.pointerId);
-      move(e);
-    });
-    base.addEventListener("pointermove", (e) => {
-      if (e.pointerId === finger) move(e);
-    });
+      el.setPointerCapture(e.pointerId);
+      base.style.transition = "none";
+      base.style.transform = "";
+      const r = base.getBoundingClientRect();
+      home = [r.left + r.width / 2, r.top + r.height / 2];
+      origin = floats() ? [e.clientX, e.clientY] : home;
+      base.classList.add("active");
+      showBase();
+      tap = floats() ? { at: [e.clientX, e.clientY], t: performance.now(), id: e.pointerId } : undefined;
+      move(e.clientX, e.clientY);
+    };
+    const moved = (e: PointerEvent) => {
+      if (e.pointerId === finger) move(e.clientX, e.clientY);
+    };
     const up = (e: PointerEvent) => {
       if (e.pointerId !== finger) return;
       finger = undefined;
-      knob.style.transform = "";
-      set(new Set());
+      settle();
+      for (const a of axes) a.set(undefined, 0);
+      setExtra(new Set());
+      // A floating stick's touch that lifted at once without leaning: a tap on the game (a
+      // conversation choice, say), as if the zone weren't there.
+      const t = tap;
+      tap = undefined;
+      if (t && e.type === "pointerup" && performance.now() - t.t < STICK_TAP_MS) tapGame(t.at, t.id);
     };
-    base.addEventListener("pointerup", up);
-    base.addEventListener("pointercancel", up);
-    base.addEventListener("lostpointercapture", up);
+    /** The knob back to the centre, the base back to its spot. */
+    const settle = () => {
+      knob.style.transform = "";
+      base.style.transition = "";
+      base.style.transform = "";
+      base.classList.remove("active");
+    };
+    for (const el of [zone, base]) {
+      el.addEventListener("pointerdown", down);
+      el.addEventListener("pointermove", moved);
+      el.addEventListener("pointerup", up);
+      el.addEventListener("pointercancel", up);
+      el.addEventListener("lostpointercapture", up);
+    }
+    const applySettings = () => zone.classList.toggle("off", !floats());
+    applySettings();
+    window.addEventListener(SETTINGS_EVENT, applySettings);
     this.releaseStick = () => {
       finger = undefined;
-      knob.style.transform = "";
-      pressed = new Set();
+      tap = undefined;
+      settle();
+      for (const a of axes) a.reset();
+      extra = new Set();
     };
   }
   private releaseStick = () => {};
@@ -497,6 +778,11 @@ export class TouchControls {
     setTimeout(() => this.sink.key(code, false), 40);
   }
 
+  /** Let go of everything the controls hold (the program paused). */
+  release() {
+    if (this.root.isConnected) this.releaseAll();
+  }
+
   private releaseAll() {
     for (const code of this.held.keys()) this.sink.key(code, false);
     this.held.clear();
@@ -533,9 +819,54 @@ export function charKey(ch: string): [string, boolean] | undefined {
   return undefined;
 }
 
-/** The Look speed slider for the page's menu (menu.ts), for a program whose layout looks. */
-export function lookSetting(program: string): HTMLElement | undefined {
-  if (!LAYOUTS[program]?.look) return undefined;
+/** A tap on the game's canvas at page point `at`, as the finger's own would have been (host.ts:
+ * the cursor goes there and clicks). */
+function tapGame(at: [number, number], pointerId: number) {
+  const canvas = document.querySelector("canvas.game");
+  if (!canvas) return;
+  const init = { pointerId, pointerType: "touch", isPrimary: true, clientX: at[0], clientY: at[1], button: 0, bubbles: true };
+  canvas.dispatchEvent(new PointerEvent("pointerdown", { ...init, buttons: 1 }));
+  canvas.dispatchEvent(new PointerEvent("pointerup", { ...init, buttons: 0 }));
+}
+
+/** The touch controls' settings for the page's menu (menu.ts), for a program with a layout: Look
+ * speed (a layout that looks), Stick: strafe / turn (a stick with turn keys), Floating stick. */
+export function touchSettings(program: string): HTMLElement | undefined {
+  const layout = LAYOUTS[program];
+  if (!layout) return undefined;
+  const wrap = document.createElement("div");
+  if (layout.look) wrap.append(lookSlider());
+  const changed = () => window.dispatchEvent(new Event(SETTINGS_EVENT));
+  if (layout.stick?.turn) {
+    wrap.append(choice("Stick: strafe / turn", STICK_TURN_KEY, [["strafe", "Strafe (a drag on the game turns)"], ["turn", "Turn"]], stickTurns() ? "turn" : "strafe", changed));
+  }
+  if (layout.stick) {
+    wrap.append(choice("Floating stick", STICK_FLOAT_KEY, [["1", "On (where the left thumb lands)"], ["0", "Off (fixed)"]], stickFloats() ? "1" : "0", changed));
+  }
+  return wrap.childElementCount ? wrap : undefined;
+}
+
+/** A setting chosen from a list, kept in localStorage under `key`. */
+function choice(label: string, key: string, options: [string, string][], value: string, changed: () => void): HTMLElement {
+  const wrap = document.createElement("label");
+  wrap.className = "setting";
+  const name = document.createElement("span");
+  name.textContent = label;
+  const select = document.createElement("select");
+  for (const [v, text] of options) select.append(Object.assign(document.createElement("option"), { value: v, textContent: text }));
+  select.value = value;
+  select.addEventListener("change", () => {
+    try {
+      localStorage.setItem(key, select.value);
+    } catch {}
+    changed();
+  });
+  wrap.append(name, select);
+  return wrap;
+}
+
+/** The Look speed slider. */
+function lookSlider(): HTMLElement {
   const wrap = document.createElement("label");
   wrap.className = "setting";
   const name = document.createElement("span");
