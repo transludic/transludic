@@ -1341,6 +1341,7 @@ pub mod IDirect3DDevice9 {
         drop(state);
         if frames.is_power_of_two() || frames % 600 == 0 {
             log::info!("d3d9: Present: frame {frames}, {draws} draws so far");
+            com::report();
         }
         crate::user32::pump_host_input();
         S_OK

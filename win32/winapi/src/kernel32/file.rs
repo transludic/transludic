@@ -222,6 +222,7 @@ pub(super) fn create_file(
                 super::set_last_error(if existed { 183 } else { 0 }); // ERROR_ALREADY_EXISTS
             }
             let handle = lock().objects.add(Object::File(file));
+            log::debug!("CreateFile({name:?}) = {handle:?}");
             if write && echoed(name) {
                 ECHO.lock().unwrap().push(handle.to_raw());
             }

@@ -127,6 +127,32 @@ fn get_value(ctx: &mut Context, this: u32, parameter: u32, out: u32, bytes: u32)
     S_OK
 }
 
+/// A NUL-terminated copy of `s` in guest memory, one per distinct string (kept for the run, as
+/// D3DX's own strings live as long as the effect).
+fn guest_string(ctx: &mut Context, s: &str) -> u32 {
+    static STRINGS: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+    if let Some(&a) = STRINGS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .get(s)
+    {
+        return a;
+    }
+    let a = kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, s.len() as u32 + 1);
+    ctx.memory[a..][..s.len()].copy_from_slice(s.as_bytes());
+    ctx.memory.write::<u8>(a + s.len() as u32, 0);
+    STRINGS
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .insert(s.to_string(), a);
+    a
+}
+
 fn guest_bytes(ctx: &Context, addr: u32, len: u32) -> Vec<u8> {
     ctx.memory[addr..][..len as usize].to_vec()
 }
@@ -730,9 +756,12 @@ pub mod ID3DXEffect {
 
     /// HRESULT (D3DXHANDLE technique; D3DXTECHNIQUE_DESC* desc)
     #[win32_derive::dllexport]
-    pub fn GetTechniqueDesc(_ctx: &mut Context, _this: u32, _technique: u32, _desc: u32) -> u32 {
+    pub fn GetTechniqueDesc(ctx: &mut Context, _this: u32, technique: u32, desc: u32) -> u32 {
         note("ID3DXEffect::GetTechniqueDesc");
-        E_NOTIMPL
+        // D3DXTECHNIQUE_DESC { Name, Parameters, Passes, Annotations }: one pass.
+        let name = guest_string(ctx, &parent_name(ctx, technique));
+        ctx.memory.write::<[u32; 4]>(desc, [name, 0, 1, 0]);
+        S_OK
     }
 
     /// HRESULT (D3DXHANDLE pass; D3DXPASS_DESC* desc)
@@ -1139,7 +1168,13 @@ pub mod ID3DXEffect {
     #[win32_derive::dllexport]
     pub fn GetString(ctx: &mut Context, this: u32, parameter: u32, string: u32) -> u32 {
         note("ID3DXEffect::GetString");
-        get_value(ctx, this, parameter, string, 4)
+        // A string set with SetString, else an empty one (never a null pointer).
+        get_value(ctx, this, parameter, string, 4);
+        if ctx.memory.read::<u32>(string) == 0 {
+            let empty = guest_string(ctx, "");
+            ctx.memory.write::<u32>(string, empty);
+        }
+        S_OK
     }
 
     /// HRESULT (D3DXHANDLE parameter; struct IDirect3DBaseTexture9 *texture)

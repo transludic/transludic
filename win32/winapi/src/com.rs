@@ -43,10 +43,17 @@ pub fn new_object(ctx: &mut Context, dll: &str, vtable: &mut u32, methods: &[&st
 /// Count a call to a COM method or export of a stand-in DLL (d3d9, d3dx9_27, dinput8, dsound8),
 /// so a run shows which of their methods a game uses: the first calls of each method are logged,
 /// and a table of all counts at every power-of-two total from 4096 on (log target `com`).
+type Counts = std::sync::Mutex<Option<(std::collections::HashMap<&'static str, u64>, u64)>>;
+static COUNTS: Counts = std::sync::Mutex::new(None);
+
+/// Log the table of counts now (d3d9's Present does at power-of-two frames).
+pub fn report() {
+    if let Some((counts, total)) = COUNTS.lock().unwrap().as_ref() {
+        log_counts(counts, *total);
+    }
+}
+
 pub fn note(name: &'static str) {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    static COUNTS: Mutex<Option<(HashMap<&'static str, u64>, u64)>> = Mutex::new(None);
     let mut guard = COUNTS.lock().unwrap();
     let (counts, total) = guard.get_or_insert_with(Default::default);
     let n = counts.entry(name).or_insert(0);
@@ -58,9 +65,13 @@ pub fn note(name: &'static str) {
         log::trace!(target: "com", "{name}");
     }
     if *total >= 4096 && total.is_power_of_two() {
-        let mut v: Vec<_> = counts.iter().collect();
-        v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-        let table: Vec<String> = v.iter().map(|(k, n)| format!("{k} {n}")).collect();
-        log::info!(target: "com", "counts after {total} calls: {}", table.join(", "));
+        log_counts(counts, *total);
     }
+}
+
+fn log_counts(counts: &std::collections::HashMap<&'static str, u64>, total: u64) {
+    let mut v: Vec<_> = counts.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    let table: Vec<String> = v.iter().map(|(k, n)| format!("{k} {n}")).collect();
+    log::info!(target: "com", "counts after {total} calls: {}", table.join(", "));
 }
