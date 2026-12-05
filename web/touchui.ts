@@ -25,10 +25,12 @@
 // its lean sets how fast the view turns (rate, not position: LOOK_STICK_RATE through a power curve,
 // so a small lean aims finely and the rim turns fast), sent as mouse motion every animation frame.
 // Its vertical lean aims up and down only where the program's mouse does (Deus Ex, UT); in Duke the
-// mouse's Y walks, so the stick only turns (`lookY` 0). Fire sits just left of the zone, where the
-// thumb slides from the stick; a tap in the zone without leaning is a tap on the game (Duke and
-// Deus Ex: fire). The right-hand buttons move up out of the zone (`atLook`). Dragging on the rest
-// of the game still turns.
+// mouse's Y walks, so the stick only turns (`lookY` 0). Fire sits just left of the zone, a short
+// reach for the right thumb (or a second finger while the thumb steers); a tap in the zone without
+// leaning is a tap on the game (Duke and Deus Ex: fire). The right-hand buttons move up out of the
+// zone (`atLook`), in a row clear of the top-right keys (Enter, Scores) and Deus Ex's belt even at
+// a landscape iPhone's height under Safari's bars (~340 px). Dragging on the rest of the game still
+// turns.
 //
 // A Keyboard chip brings up the soft keyboard (a hidden text field) and types what it sends as
 // the program's keys: names (Deus Ex's save names), codes on keypads, the console.
@@ -119,9 +121,9 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     buttons: [
       { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true }, // ParseLeftClick|Fire
       { label: "Use", action: { mouse: 2 }, at: ["br", 2.55, 0.8], atLook: ["br", 4.95, 1.05], big: true }, // ParseRightClick
-      { label: "Jump", action: { key: "Space" }, at: ["br", 0.75, 2.75], atLook: ["br", 0.75, 4.3] },
-      { label: "Crouch", action: { key: "KeyX" }, at: ["br", 2.15, 2.25], atLook: ["br", 1.95, 4.3], toggle: true }, // Duck
-      { label: "Reload", action: { key: "Semicolon" }, at: ["br", 1.95, 3.45], atLook: ["br", 3.15, 4.3] },
+      { label: "Jump", action: { key: "Space" }, at: ["br", 0.75, 2.75], atLook: ["br", 0.75, 4.15] },
+      { label: "Crouch", action: { key: "KeyX" }, at: ["br", 2.15, 2.25], atLook: ["br", 1.95, 4.15], toggle: true }, // Duck
+      { label: "Reload", action: { key: "Semicolon" }, at: ["br", 1.95, 3.45], atLook: ["br", 3.15, 4.15] },
       { label: "‹ Item", action: { wheel: 1 }, at: ["bl", 0.75, 3.35] }, // PrevBeltItem
       { label: "Item ›", action: { wheel: -1 }, at: ["bl", 1.95, 3.35] }, // NextBeltItem
       { label: "Inventory", action: { key: "F1" }, at: ["tr", 0.75, 1.75], atLook: ["tl", 1.95, 0.75], opens: true },
@@ -147,8 +149,8 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     buttons: [
       { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true },
       { label: "Alt", action: { mouse: 2 }, at: ["br", 2.5, 0.75], atLook: ["br", 4.95, 1.05] }, // AltFire
-      { label: "Jump", action: { key: "Space" }, at: ["br", 0.75, 2.75], atLook: ["br", 0.75, 4.3] },
-      { label: "Crouch", action: { key: "KeyC" }, at: ["br", 2.35, 2.2], atLook: ["br", 1.95, 4.3], toggle: true }, // Duck
+      { label: "Jump", action: { key: "Space" }, at: ["br", 0.75, 2.75], atLook: ["br", 1.95, 4.15] },
+      { label: "Crouch", action: { key: "KeyC" }, at: ["br", 2.35, 2.2], atLook: ["br", 3.15, 4.15], toggle: true }, // Duck
       { label: "‹ Weapon", action: { wheel: 1 }, at: ["bl", 0.75, 3.35] }, // PrevWeapon
       { label: "Weapon ›", action: { wheel: -1 }, at: ["bl", 1.95, 3.35] }, // NextWeapon
       { label: "Scores", action: { key: "F1" }, at: ["tr", 0.75, 1.75] },
@@ -174,12 +176,12 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     lookY: 0,
     lookStick: true,
     buttons: [
-      // Fire also aims (a drag on it turns): a thumb that slides onto it from the look stick keeps turning.
+      // Fire also aims, as in Deus Ex and UT: a drag that starts on it turns.
       { label: "Fire", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true },
       { label: "Open", action: { key: "Space" }, at: ["br", 2.5, 0.75], atLook: ["br", 4.95, 1.05] },
-      { label: "Jump", action: { key: "KeyA" }, at: ["br", 0.75, 2.75], atLook: ["br", 0.75, 4.3] },
-      { label: "Crouch", action: { key: "KeyZ" }, at: ["br", 2.35, 2.2], atLook: ["br", 1.95, 4.3] },
-      { label: "Kick", action: { key: "Backquote" }, at: ["br", 3.6, 1.6], atLook: ["br", 3.15, 4.3] },
+      { label: "Jump", action: { key: "KeyA" }, at: ["br", 0.75, 2.75], atLook: ["br", 1.95, 4.15] },
+      { label: "Crouch", action: { key: "KeyZ" }, at: ["br", 2.35, 2.2], atLook: ["br", 3.15, 4.15] },
+      { label: "Kick", action: { key: "Backquote" }, at: ["br", 3.6, 1.6], atLook: ["br", 4.35, 4.15] },
       { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
     ],
