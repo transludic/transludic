@@ -11,6 +11,7 @@ pub enum DD {
     E_NOINTERFACE = 0x80004002,
     ERR_GENERIC = 0x80004005,
     ERR_NOCOLORKEY = 0x887600d4,
+    ERR_NOTFOUND = 0x887600ff,
 }
 
 /// DDCKEY_* flags, selecting which of a surface's color keys an operation

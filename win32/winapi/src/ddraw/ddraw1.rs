@@ -493,9 +493,14 @@ pub mod IDirectDrawSurface {
     ) -> DD {
         // The caller gets a reference of its own, which it releases (real DirectDraw AddRefs
         // here); the chain keeps the one the back buffer was created with.
-        let attached = crate::ddraw::get_attached_surface(this).unwrap();
-        ctx.memory.write(lplpDDAttachedSurface, attached);
-        DD::OK
+        // Nothing attached: DDERR_NOTFOUND with a NULL surface, as Wine's ddraw does.
+        let attached = crate::ddraw::get_attached_surface(this);
+        ctx.memory
+            .write::<u32>(lplpDDAttachedSurface, attached.unwrap_or(0));
+        match attached {
+            Some(_) => DD::OK,
+            None => DD::ERR_NOTFOUND,
+        }
     }
 
     #[win32_derive::dllexport]
