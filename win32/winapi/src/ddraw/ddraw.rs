@@ -436,8 +436,21 @@ pub struct Palette {
 }
 
 /// The pixel format of a surface or display mode with this many bits per pixel: 8 is
-/// palettized, anything else the 32-bit format.
+/// palettized, 16 is RGB565 (what Surface::to_rgba converts 2-byte pixels from), anything else
+/// the 32-bit format.
 pub fn pixel_format(bpp: u32) -> DDPIXELFORMAT {
+    if bpp == 16 {
+        return DDPIXELFORMAT {
+            dwSize: std::mem::size_of::<DDPIXELFORMAT>() as u32,
+            dwFlags: 0x40, // DDPF_RGB
+            dwFourCC: 0,
+            dwRGBBitCount: 16,
+            dwRBitMask: 0xf800,
+            dwGBitMask: 0x07e0,
+            dwBBitMask: 0x001f,
+            dwRGBAlphaBitMask: 0,
+        };
+    }
     if bpp != 8 {
         return get_pixel_format();
     }
@@ -770,4 +783,30 @@ pub fn get_color_key(ctx: &mut Context, this: u32, dwFlags: u32, lpDDColorKey: u
     ctx.memory.write::<u32>(lpDDColorKey, key.low);
     ctx.memory.write::<u32>(lpDDColorKey + 4, key.high);
     DD::OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 16-bit surfaces and modes are RGB565, as Surface::to_rgba reads them; 8 is palettized
+    /// and 32 the 32-bit format.
+    #[test]
+    fn pixel_formats() {
+        let f = pixel_format(16);
+        assert_eq!((f.dwFlags, f.dwRGBBitCount), (0x40, 16));
+        assert_eq!(
+            (
+                f.dwRBitMask,
+                f.dwGBitMask,
+                f.dwBBitMask,
+                f.dwRGBAlphaBitMask
+            ),
+            (0xf800, 0x07e0, 0x001f, 0)
+        );
+        assert_eq!(f.dwSize, std::mem::size_of::<DDPIXELFORMAT>() as u32);
+        assert_eq!(pixel_format(8).dwRGBBitCount, 8);
+        assert_eq!(pixel_format(8).dwFlags, 0x60);
+        assert_eq!(pixel_format(32).dwRGBBitCount, 32);
+    }
 }
