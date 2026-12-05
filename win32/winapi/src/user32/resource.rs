@@ -72,6 +72,29 @@ pub fn LoadImageA(
     gdi32::lock().new_bitmap_handle(bitmap).0
 }
 
+/// LoadBitmapA: a bitmap resource of `hInstance` (the exe's or a DLL's of the program: Halo's
+/// splash screen is in Strings.dll) as a GDI bitmap, read in place in the module's image.
+#[win32_derive::dllexport]
+pub fn LoadBitmapA(ctx: &mut Context, hInstance: HINSTANCE, lpBitmapName: u32) -> u32 {
+    if !is_intresource(lpBitmapName) {
+        log::warn!("LoadBitmapA: named bitmaps aren't supported");
+        return 0;
+    }
+    let found = kernel32::lock().find_resource_in(
+        ctx,
+        hInstance,
+        exe::ResourceName::Id(exe::RT::BITMAP as u32),
+        exe::ResourceName::Id(lpBitmapName),
+    );
+    let Some(buf) = found else {
+        log::warn!("LoadBitmapA({hInstance:#x}, {lpBitmapName}): not found");
+        return 0;
+    };
+    let (mut bitmap, pixels) = gdi32::Bitmap::parse(buf);
+    bitmap.pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) } as u32;
+    gdi32::lock().new_bitmap_handle(bitmap).0.to_raw()
+}
+
 pub type HCURSOR = u32;
 pub type HICON = u32;
 pub type HMENU = u32;
@@ -172,7 +195,10 @@ pub fn LoadStringA(
     if cchBufferMax <= 0 {
         return 0; // (a read-only pointer to the resource would be returned for W only)
     }
-    log::debug!("LoadStringA({hInstance:#x}, {uID:#x}): {:?}", String::from_utf8_lossy(&text));
+    log::debug!(
+        "LoadStringA({hInstance:#x}, {uID:#x}): {:?}",
+        String::from_utf8_lossy(&text)
+    );
     let n = text.len().min(cchBufferMax as usize - 1);
     ctx.memory[lpBuffer..][..n].copy_from_slice(&text[..n]);
     ctx.memory.write::<u8>(lpBuffer + n as u32, 0);

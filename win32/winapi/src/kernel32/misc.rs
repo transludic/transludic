@@ -60,6 +60,18 @@ pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<
     true
 }
 
+/// TerminateThread: the calling thread exits; another thread can't be stopped from outside
+/// here (threads take turns, gil.rs), so it is left running and the call reports success.
+/// Halo stops its helper threads this way on the way out.
+#[win32_derive::dllexport]
+pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u32) -> bool {
+    if hThread.to_raw() == ctx.thread_handle {
+        crate::kernel32::exit_thread(ctx, dwExitCode);
+    }
+    log::warn!("TerminateThread({hThread:?}, {dwExitCode}): another thread isn't stopped");
+    true
+}
+
 #[win32_derive::dllexport]
 pub fn ExitThread(ctx: &mut Context, dwExitCode: u32) {
     crate::kernel32::exit_thread(ctx, dwExitCode);
