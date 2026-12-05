@@ -334,7 +334,12 @@ pub(super) fn create_file(
         }
         CreationDisposition::OPEN_EXISTING => {}
         CreationDisposition::OPEN_ALWAYS => {
-            opts.create(true);
+            // Windows creates a missing file even for read-only access (Halo opens its maps
+            // with GENERIC_READ and OPEN_ALWAYS); the host only creates with write access, so
+            // an existing file opens as asked and a missing one is created writable.
+            if write || !host::fs::exists(&path) {
+                opts.write(true).create(true);
+            }
         }
         CreationDisposition::TRUNCATE_EXISTING => {
             opts.truncate(true);

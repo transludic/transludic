@@ -502,10 +502,13 @@ pub fn GetTempFileNameA(
 // --- file mappings --------------------------------------------------------------------------
 
 /// A file mapping: views are copies of the file, read when mapped (writes to a view aren't
-/// written back).
+/// written back). A mapping backed by the paging file (CreateFileMapping of
+/// INVALID_HANDLE_VALUE: shared memory) is guest memory allocated once, `memory`, which every
+/// view shows: there is one process, so all its views are the same bytes.
 pub struct FileMapping {
     file: HANDLE,
     size: u64,
+    memory: Option<u32>,
 }
 
 /// The views mapped, by address: their mapping names (for Mappings::remove).
@@ -521,6 +524,28 @@ pub fn CreateFileMappingA(
     dwMaximumSizeLow: u32,
     lpName: u32,
 ) -> HANDLE {
+    if hFile.to_raw() == u32::MAX {
+        // Backed by the paging file: zeroed memory of the maximum size.
+        let size = dwMaximumSizeLow;
+        if dwMaximumSizeHigh != 0 || size == 0 {
+            set_last_error(87); // ERROR_INVALID_PARAMETER
+            return HANDLE::null();
+        }
+        let addr = super::state::mappings().alloc("shared memory".into(), size);
+        ctx.memory[addr..][..size as usize].fill(0);
+        if lpName != 0 {
+            log::debug!(
+                "CreateFileMappingA: shared memory {:?} ({size:#x} bytes) at {addr:#x}",
+                ctx.memory.read_str(lpName)
+            );
+        }
+        set_last_error(0); // not ERROR_ALREADY_EXISTS: no other process made it
+        return lock().objects.add(Object::FileMapping(FileMapping {
+            file: HANDLE::null(),
+            size: size as u64,
+            memory: Some(addr),
+        }));
+    }
     let mut k = lock();
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
         log::warn!("CreateFileMappingA({hFile:?}): only file-backed mappings are supported");
@@ -542,8 +567,11 @@ pub fn CreateFileMappingA(
             "CreateFileMappingA: protect {flProtect:#x}: writes to views aren't written back"
         );
     }
-    k.objects
-        .add(Object::FileMapping(FileMapping { file: hFile, size }))
+    k.objects.add(Object::FileMapping(FileMapping {
+        file: hFile,
+        size,
+        memory: None,
+    }))
 }
 
 #[win32_derive::dllexport]
@@ -563,6 +591,15 @@ pub fn MapViewOfFile(
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
+    if let Some(addr) = m.memory {
+        // Shared memory: the view is the mapping's own memory.
+        if offset >= m.size {
+            drop(k);
+            set_last_error(5); // ERROR_ACCESS_DENIED
+            return 0;
+        }
+        return addr + offset as u32;
+    }
     let (file_h, size) = (m.file, m.size);
     let len = if dwNumberOfBytesToMap != 0 {
         dwNumberOfBytesToMap as u64
@@ -598,7 +635,8 @@ pub fn MapViewOfFile(
 pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     let mut views = VIEWS.lock().unwrap();
     let Some(i) = views.iter().position(|(a, _)| *a == lpBaseAddress) else {
-        return false;
+        // A view of shared memory (not in VIEWS): the memory stays with its mapping.
+        return true;
     };
     let (addr, desc) = views.remove(i);
     drop(views);
