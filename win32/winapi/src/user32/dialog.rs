@@ -64,7 +64,9 @@ pub fn DialogBoxIndirectParamA(
     _lpDialogFunc: Ptr<()>, /* DLGPROC */
     dwInitParam: u32,
 ) -> i32 {
-    dialog_box(format!("template at {hDialogTemplate:#x}, init param {dwInitParam:#x}"))
+    dialog_box(format!(
+        "template at {hDialogTemplate:#x}, init param {dwInitParam:#x}"
+    ))
 }
 
 /// A modeless dialog from a template in memory: none is created.

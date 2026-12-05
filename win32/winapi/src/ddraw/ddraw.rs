@@ -522,7 +522,12 @@ pub fn get_pixel_format() -> DDPIXELFORMAT {
 /// memory. The callback is LPDDENUMCALLBACKEXA (GUID*, description, driver name, context,
 /// HMONITOR); its strings live in guest memory allocated once.
 #[win32_derive::dllexport]
-pub fn DirectDrawEnumerateExA(ctx: &mut Context, lpCallback: u32, lpContext: u32, _dwFlags: u32) -> DD {
+pub fn DirectDrawEnumerateExA(
+    ctx: &mut Context,
+    lpCallback: u32,
+    lpContext: u32,
+    _dwFlags: u32,
+) -> DD {
     static STRINGS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     let &(desc, name) = STRINGS.get_or_init(|| {
         let mut put = |s: &[u8]| {
@@ -535,7 +540,10 @@ pub fn DirectDrawEnumerateExA(ctx: &mut Context, lpCallback: u32, lpContext: u32
         };
         (put(b"Primary Display Driver"), put(b"display"))
     });
-    ctx.call_guest(Cont(Context::enter_func, lpCallback), &[0, desc, name, lpContext, 0]);
+    ctx.call_guest(
+        Cont(Context::enter_func, lpCallback),
+        &[0, desc, name, lpContext, 0],
+    );
     DD::OK
 }
 

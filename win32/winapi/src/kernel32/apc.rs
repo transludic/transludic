@@ -67,7 +67,11 @@ pub fn ReadFileEx(
     let offset = overlapped_offset(ctx, lpOverlapped);
     let mut kernel32 = super::lock();
     let Some(super::Object::File(file)) = kernel32.objects.get_mut(hFile) else {
-        log::warn!("ReadFileEx({hFile:?}): unknown handle");
+        static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 4 || n.is_power_of_two() {
+            log::warn!("ReadFileEx({hFile:?}): unknown handle (call {})", n + 1);
+        }
         set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
