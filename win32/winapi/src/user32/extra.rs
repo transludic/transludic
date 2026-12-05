@@ -58,21 +58,24 @@ pub fn SetClassLongA(_ctx: &mut Context, _hWnd: HWND, _nIndex: i32, _dwNewLong: 
 }
 
 #[win32_derive::dllexport]
-pub fn GetUpdateRect(ctx: &mut Context, _hWnd: HWND, lpRect: Ptr<RECT>, _bErase: bool) -> bool {
+pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, _bErase: bool) -> bool {
     // Report the pending repaint region so the app's WM_PAINT handler enters its paint block and
     // validates. WC2's handler reads GetUpdateRect and, on false, skips BeginPaint/ValidateRect
     // entirely (`je` past them) — so a blanket false leaves the window dirty and WM_PAINT is
     // re-issued forever. Return the window rect while dirty, false once painted/validated.
-    let Some((dirty, rect)) = state().window.borrow().as_ref().map(|w| {
-        let w = w.borrow();
-        (w.dirty, w.rect())
-    }) else {
-        return false;
-    };
-    if dirty && lpRect.addr != 0 {
-        lpRect.write(&mut ctx.memory, rect);
+    // Only the host window (wnd.rs: the one shown, whose `dirty` this is) has an update region;
+    // other windows (and the host window once validated) report false and an empty rect.
+    let dirty = state()
+        .window
+        .borrow()
+        .as_ref()
+        .map(|w| w.borrow())
+        .filter(|w| hWnd.is_null() || w.hwnd == hWnd)
+        .and_then(|w| w.dirty.then(|| w.rect()));
+    if lpRect.addr != 0 {
+        lpRect.write(&mut ctx.memory, dirty.unwrap_or_default());
     }
-    dirty
+    dirty.is_some()
 }
 
 #[win32_derive::dllexport]
