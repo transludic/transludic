@@ -31,13 +31,15 @@ function cacheKey(url, navigation) {
   return u.href;
 }
 
-/** `response` with the isolation headers (an opaque response can't be changed: as it is). */
+/** `response` with the isolation headers (an opaque response can't be changed: as it is). The
+ * page's own files (the navigation, the workers' scripts) are marked same-origin; another origin's
+ * (a CORS answer from the data server) cross-origin, as before. */
 function isolated(response) {
   if (response.status === 0) return response;
   const headers = new Headers(response.headers);
   headers.set("Cross-Origin-Embedder-Policy", "require-corp");
   headers.set("Cross-Origin-Opener-Policy", "same-origin");
-  headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+  headers.set("Cross-Origin-Resource-Policy", response.type === "cors" ? "cross-origin" : "same-origin");
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 

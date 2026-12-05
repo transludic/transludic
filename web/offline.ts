@@ -31,27 +31,65 @@ export function isGameFile(url: string): boolean {
   return v !== null && /^([0-9a-f]{16}|\d+)$/.test(v) && !/\.(js|mjs|ts|wasm|json|css|html|webmanifest)$/.test(u.pathname);
 }
 
+/** Why the service worker couldn't isolate the page (isolationProblem), if it couldn't. */
+let swProblem: string | undefined;
+
+function session(op: (s: Storage) => string | null | void): string | null | void {
+  try {
+    return op(sessionStorage);
+  } catch {
+    return null; // storage blocked
+  }
+}
+
 /** Register the service worker. False: the page reloads so it's in control (and the page cross-
- * origin isolated); the caller stops. Without service workers (an insecure origin), true. */
+ * origin isolated); the caller stops. Otherwise true: the page is isolated, or it can't be
+ * (isolationProblem says why; without service workers, an insecure origin, there's no worker). */
 export async function registerServiceWorker(): Promise<boolean> {
-  if (!("serviceWorker" in navigator)) return true;
+  if (!("serviceWorker" in navigator)) {
+    swProblem = "no service workers on this page; they need https";
+    return true;
+  }
   const sw = navigator.serviceWorker;
   try {
     await sw.register(new URL("./sw.js", document.baseURI), { scope: "./" });
   } catch (e) {
     console.warn(`service worker: ${e}`);
+    swProblem = `registering it failed: ${e}`;
     return true;
   }
-  if (window.crossOriginIsolated || sw.controller) {
-    sessionStorage.removeItem("theseus-sw-reload");
+  // Decided by isolation, not by a controller: a worker can claim the page after it loaded, which
+  // gives it a controller without making this load isolated.
+  if (window.crossOriginIsolated) {
+    session((s) => s.removeItem("theseus-sw-reload"));
     return true;
   }
   // Once: a page that still isn't isolated after it must not reload forever.
-  if (sessionStorage.getItem("theseus-sw-reload")) return true;
-  sessionStorage.setItem("theseus-sw-reload", "1");
-  await sw.ready;
+  if (session((s) => s.getItem("theseus-sw-reload"))) {
+    session((s) => s.removeItem("theseus-sw-reload"));
+    swProblem = sw.controller ? "the service worker runs, but the browser didn't isolate the page" : "the service worker didn't take control of the page";
+    return true;
+  }
+  session((s) => s.setItem("theseus-sw-reload", "1"));
+  if (session((s) => s.getItem("theseus-sw-reload")) !== "1") {
+    // No storage to remember the attempt in: reloading could loop.
+    swProblem = "the service worker didn't take control of the page, and the browser blocks this site's storage";
+    return true;
+  }
+  // (ready can wait forever on a worker that fails to install: reload after a while anyway.)
+  await Promise.race([sw.ready, new Promise((r) => setTimeout(r, 10000))]);
   location.reload();
   return false;
+}
+
+/** What to tell the player when the page isn't cross-origin isolated (SharedArrayBuffer needs it),
+ * undefined when it is. */
+export function isolationProblem(): string | undefined {
+  if (window.crossOriginIsolated && typeof SharedArrayBuffer === "function") return undefined;
+  if (window.crossOriginIsolated) return "This browser can't run these games: it has no SharedArrayBuffer (shared WebAssembly memory). Try a recent Chrome, Edge, Firefox or Safari.";
+  return "This page couldn't start: it needs a service worker, and your browser blocked the service worker. " +
+    "That happens in private windows and when a site may not store data: allow this site to store data (or leave " +
+    "private browsing), then reload." + (swProblem ? ` (Details: ${swProblem}.)` : "");
 }
 
 /** Other URLs a program needs offline, by program (the hosted build's wasm and glue live

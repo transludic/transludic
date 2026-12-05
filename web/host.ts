@@ -18,7 +18,7 @@ import { StartScreen } from "./start.js";
 import { diag, installDiag } from "./diag.js";
 import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
-import { registerServiceWorker } from "./offline.js";
+import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
 
 class MessageQueue implements PadSink {
@@ -1204,8 +1204,11 @@ async function main() {
   if (!(await registerServiceWorker())) return;
   // Full screen from the first tap (fullscreen.ts): set up before anything waits for one.
   setupFullscreen();
-  if (!window.SharedArrayBuffer) {
-    document.body.innerText = "SharedArrayBuffer is not supported; possibly try reloading";
+  // Not isolated after the service worker's one reload (offline.ts): say why, not loop.
+  const problem = isolationProblem();
+  if (!window.SharedArrayBuffer || (HOSTED && problem)) {
+    document.body.innerText = problem ?? "SharedArrayBuffer is not supported; possibly try reloading";
+    diag("not isolated", { problem });
     return;
   }
 

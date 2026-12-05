@@ -7,7 +7,9 @@ import { defineConfig } from "vite";
 const site = resolve(import.meta.dirname, "site");
 export default defineConfig({
   root: site,
-  base: "/",
+  // "/" for a site at its domain's root (Cloudflare Pages); "./" (THESEUS_SITE_BASE) for one
+  // served from any path (GitHub Pages' /<repo>/): every URL in the pages and modules relative.
+  base: process.env.THESEUS_SITE_BASE ?? "/",
   publicDir: resolve(site, "public"),
   cacheDir: resolve(import.meta.dirname, ".vite-host"),
   envDir: false,
