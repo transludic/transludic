@@ -163,6 +163,13 @@ class MessageQueue implements PadSink {
         const press = setTimeout(() => {
           // (Looking (touchLook): a finger held still doesn't press; Fire is a button.)
           if (this.tap?.press !== press || this.tap.moved || this.touchLook !== undefined) return;
+          if (this.holdRightClicks) {
+            // A right click where the finger is; what the finger does next only moves the cursor.
+            this.tap.moved = true;
+            this.touch(() => this.touchButton(true, 2), 0);
+            this.touch(() => this.touchButton(false, 2));
+            return;
+          }
           this.tap.held = true;
           this.touch(() => this.touchButton(true), 0);
         }, TOUCH_HOLD_MS);
@@ -333,6 +340,9 @@ class MessageQueue implements PadSink {
   /** A finger that moves holds the left button from where it landed (Program.dragPresses), so a
    * drag drags at once (a strategy game's selection box) instead of only moving the cursor. */
   dragPresses = false;
+  /** A finger held still (TOUCH_HOLD_MS) right-clicks where it is instead of pressing the left
+   * button (Program.holdRightClicks): a strategy game's command, where a drag already selects. */
+  holdRightClicks = false;
   /** Two fingers scroll (Program.twoFingerScroll), the map following them as on a touch map
    * (fingers moving left show what lies to the right): the game's cursor waits on the screen's
    * edge on that side, where games of the time scroll (Red Alert: only on the edge pixel, and not
@@ -376,9 +386,10 @@ class MessageQueue implements PadSink {
   }
   /** The finger on the game's canvas (RELATIVE), by pointerId. */
   private finger: number | undefined;
-  /** The left button, pressed or released by touch, where the game's cursor is. */
-  private touchButton(down: boolean) {
-    const at = { button: 0, buttons: down ? 1 : 0, pointerType: "touch" };
+  /** A mouse button (the left one unless said), pressed or released by touch, where the game's
+   * cursor is. */
+  private touchButton(down: boolean, button: 0 | 2 = 0) {
+    const at = { button, buttons: down ? (button === 2 ? 2 : 1) : 0, pointerType: "touch" };
     this.enqueue(new PointerEvent(down ? "pointerdown" : "pointerup", at));
   }
   /** The game's cursor is where the last pointer move put it: only pointer moves came since
@@ -1116,6 +1127,8 @@ type Program = {
    * bar): JSON {wasm, files} in bytes, at URL `first`. */
   files?: { index: string; base: string; discard?: string[]; first?: string };
   dragPresses?: boolean;
+  /** On touch, a finger held still right-clicks (see MessageQueue.holdRightClicks). */
+  holdRightClicks?: boolean;
   twoFingerScroll?: boolean;
 };
 /** A program's file tree: its files under DATA_BASE<tree>/, listed in INDEX_BASE<tree>-index.json
@@ -1192,6 +1205,31 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_CMDLINE", "C:\\HitmanBloodMoney\\HitmanBloodMoney.exe"],
       ["THESEUS_CWD", "C:\\HitmanBloodMoney"],
       ["THESEUS_REGISTRY", "C:\\HitmanBloodMoney\\registry.txt"],
+    ],
+  }] as [string, Program]]),
+  // The StarCraft shareware demo (deusex-web/starcraft): the C:\ tree (the demo installed in
+  // C:\StarCraft by starcraft/install.sh: the installer's files unchanged, plus patch_rt.mpq with
+  // what its installer adds to StardatED.mpq, and registry.txt) served from public/sc, listed in
+  // sc-index.json. Private for now; a hosted build would take it behind a SHIP_SC flag.
+  ...(HOSTED ? [] : [["sc_prog", {
+    title: "StarCraft (demo)",
+    files: tree("sc"),
+    // A 128 MB guest (build-wasm.sh): its guest top is 82 MB in the first mission (native).
+    memory: [160, 512],
+    // As Red Alert: a drag draws the selection box, and two fingers scroll the map. A tap
+    // left-clicks (selects), a finger held still right-clicks (the unit's command there).
+    dragPresses: true,
+    holdRightClicks: true,
+    twoFingerScroll: true,
+    env: [
+      ["THESEUS_CMDLINE", "C:\\StarCraft\\Starcraft.exe"],
+      ["THESEUS_CWD", "C:\\StarCraft"],
+      ["THESEUS_REGISTRY", "C:\\StarCraft\\registry.txt"],
+      // Storm compiles its blitters into heap memory at run time: the interpreter runs them.
+      ["THESEUS_INTERP_HEAP", "1"],
+      // StarCraft hides the system cursor and centers it once, but draws its own at each
+      // WM_MOUSEMOVE's position (user32 would take it for relative motion).
+      ["THESEUS_CURSOR_ABSOLUTE", "1"],
     ],
   }] as [string, Program]]),
   // Test programs, for the dev server.
@@ -1289,7 +1327,7 @@ async function main() {
     // No program named (a bookmark or home-screen icon of the bare page): a list of the games
     // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
     // (A hosted build goes back to its landing page instead, below.)
-    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"]];
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"], ["sc_prog", "StarCraft (demo)"]];
     const keep = params.toString();
     document.body.innerHTML =
       `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +
@@ -1374,6 +1412,7 @@ async function main() {
   }
   new Gamepads(layoutFor(name), host.messageQueue);
   host.messageQueue.dragPresses = program.dragPresses ?? false;
+  host.messageQueue.holdRightClicks = program.holdRightClicks ?? false;
   host.messageQueue.twoFingerScroll = program.twoFingerScroll ?? false;
   const touchLayout = touchLayoutFor(name);
   const touchControls = touchLayout && new TouchControls(touchLayout, host.messageQueue);

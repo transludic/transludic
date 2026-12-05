@@ -201,6 +201,26 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true }, // IngameMenu
     ],
   } }),
+  // The StarCraft demo: touch is its mouse (host.ts Program: a tap left-clicks, a drag draws the
+  // selection box, a finger held still right-clicks, two fingers scroll the map). The buttons are
+  // its command hotkeys, which then take a tap on the target (Move, Attack, Patrol), and Shift
+  // (toggled: queue orders, add to the selection). They sit in two columns on the left edge, above
+  // the minimap; the Mode chip hides them. F10 is the game menu, Escape cancels
+  // a command, Enter opens the chat line (the soft keyboard types into it).
+  ...(HOSTED ? {} : { sc_prog: {
+    keyboard: true, // the player's name (the ID), chat
+    press: 80,
+    buttons: [
+      { label: "Menu", action: { key: "F10" }, at: ["tl", 0.75, 0.75] },
+      { label: "Cancel", action: { key: "Escape" }, at: ["tl", 1.95, 0.75] },
+      { label: "Move", action: { key: "KeyM" }, at: ["tl", 0.75, 1.95] },
+      { label: "Hold", action: { key: "KeyH" }, at: ["tl", 1.95, 1.95] },
+      { label: "Attack", action: { key: "KeyA" }, at: ["tl", 0.75, 3.15] },
+      { label: "Patrol", action: { key: "KeyP" }, at: ["tl", 1.95, 3.15] },
+      { label: "Stop", action: { key: "KeyS" }, at: ["tl", 0.75, 4.35] },
+      { label: "Shift", action: { key: "ShiftLeft" }, at: ["tl", 1.95, 4.35], toggle: true },
+    ],
+  } }),
   // Duke Nukem 3D (DOS), its default keys (DUKE3D.CFG): the stick walks (Up/Down) and strafes
   // (Strafe_Left ",", Strafe_Right "."), pulsed for a partial lean (input is sampled every
   // 30 Hz tic: 133 ms is four tics), and runs (LShift) pushed to the rim; "Stick: turn" puts the
