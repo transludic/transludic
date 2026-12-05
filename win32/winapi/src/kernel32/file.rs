@@ -90,13 +90,57 @@ pub fn drive_letter(path: &str) -> Option<u8> {
 
 /// Resolve a Windows-style path against the host filesystem, ignoring case
 /// (game data files and the paths that reference them often disagree on it).
-/// A file THESEUS_OVERLAY shadows resolves to the overlay's copy (see `overlay`).
+/// A file THESEUS_OVERLAY shadows resolves to the overlay's copy (see `overlay`); failing
+/// that, to where a registered redirect sends it (see `add_path_redirect`).
 pub fn resolve_path(path: &str) -> std::path::PathBuf {
     let real = resolve_real(path);
-    match overlay() {
-        Some(ov) => shadow(ov, initial_cwd(), &real).unwrap_or(real),
-        None => real,
+    if let Some(ov) = overlay()
+        && let Some(shadowed) = shadow(ov, initial_cwd(), &real)
+    {
+        return shadowed;
     }
+    redirect(&real).unwrap_or(real)
+}
+
+/// A path redirect (see `add_path_redirect`): the host path to use in place of the resolved
+/// one, or None to leave it.
+pub type PathRedirect = fn(&std::path::Path) -> Option<std::path::PathBuf>;
+
+/// The registered redirects, in registration order.
+static PATH_REDIRECTS: std::sync::Mutex<Vec<PathRedirect>> = std::sync::Mutex::new(Vec::new());
+/// Their number: resolve_path's check when there are none is one load.
+static PATH_REDIRECT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register a redirect for file paths: a function `resolve_path` calls with each path it has
+/// resolved in the real tree (a host path, case already matched), which answers with another
+/// host path to open instead, or None. For code outside winapi that serves some of a
+/// program's files from elsewhere by a rule of its own, e.g. a game layer substituting
+/// smaller copies of a program's largest assets kept in a directory of their own.
+///
+/// A registry, like `host_texture` and `user32::add_pump_hook`: winapi knows nothing of the
+/// rule. Where THESEUS_OVERLAY mirrors the C: tree and shadows a file by its path, a redirect
+/// decides by any rule and may send a file anywhere; a file the overlay shadows isn't offered
+/// to the redirects. They are asked in registration order and the first to answer wins; one
+/// registered twice is asked once. Like the overlay, they apply to files (`resolve_path`), not
+/// to the current directory or to directory listings (`resolve_real`). A redirect is called
+/// often (every file a program opens or probes) and from any thread, possibly with
+/// kernel32's lock held: it must not call back into kernel32's state.
+pub fn add_path_redirect(redirect: PathRedirect) {
+    let mut redirects = PATH_REDIRECTS.lock().unwrap();
+    if !redirects.iter().any(|r| *r as usize == redirect as usize) {
+        redirects.push(redirect);
+        PATH_REDIRECT_COUNT.store(redirects.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Where the registered redirects send `real`, if one of them answers.
+fn redirect(real: &std::path::Path) -> Option<std::path::PathBuf> {
+    let count = PATH_REDIRECT_COUNT.load(std::sync::atomic::Ordering::Acquire);
+    (0..count).find_map(|i| {
+        // The registry's lock isn't held during the call.
+        let redirect = PATH_REDIRECTS.lock().unwrap()[i];
+        redirect(real)
+    })
 }
 
 /// resolve_path in the real tree only, without THESEUS_OVERLAY: for directories, which the
@@ -710,7 +754,33 @@ pub fn FindClose(_ctx: &mut Context, hFindFile: crate::HANDLE) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{list_dir, shadow, wildcard_match};
+    use super::{add_path_redirect, list_dir, redirect, shadow, wildcard_match};
+    use std::path::{Path, PathBuf};
+
+    /// Redirects are asked in registration order, the first answer wins, and a path none of
+    /// them wants is left alone.
+    #[test]
+    fn path_redirects() {
+        fn pngs(p: &Path) -> Option<PathBuf> {
+            (p.extension()? == "png").then(|| Path::new("/small").join(p.file_name().unwrap()))
+        }
+        fn everything_under_big(p: &Path) -> Option<PathBuf> {
+            p.starts_with("/c/big").then(|| PathBuf::from("/other"))
+        }
+        assert_eq!(redirect(Path::new("/c/big/a.png")), None);
+        add_path_redirect(pngs);
+        add_path_redirect(everything_under_big);
+        add_path_redirect(pngs); // again: asked once
+        assert_eq!(
+            redirect(Path::new("/c/big/a.png")),
+            Some(PathBuf::from("/small/a.png"))
+        );
+        assert_eq!(
+            redirect(Path::new("/c/big/a.txt")),
+            Some(PathBuf::from("/other"))
+        );
+        assert_eq!(redirect(Path::new("/c/a.txt")), None);
+    }
 
     /// THESEUS_OVERLAY shadows files only: a directory holding one overlaid file still resolves
     /// to the real one, and listing it shows the real files, the overlay's copy in place of the
