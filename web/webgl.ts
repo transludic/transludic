@@ -20,6 +20,9 @@ export class WebGL {
   private i32 = new Int32Array(0);
   private f32 = new Float32Array(0);
   private decoder = new TextDecoder();
+  /** Commands and draw calls run so far (the page's GL_STATS reports them per frame). */
+  commands = 0;
+  draws = 0;
 
   constructor(private memory: WebAssembly.Memory, readonly canvas: HTMLCanvasElement, private log: (text: string) => void) {
     // Frames are drawn into a framebuffer of the worker's and copied here when done (Present), so
@@ -111,9 +114,13 @@ export class WebGL {
     const words = (at: number) => (u[at] === 0xffffffff ? 1 : 1 + ((u[at]! + 3) >>> 2));
     let p = start;
     const end = p + len;
+    let commands = 0, draws = 0;
     while (p < end) {
       const at = p;
       const op = u[p++]!;
+      commands++;
+      // DrawArrays, DrawElements and their instanced forms.
+      if (op === 33 || (op >= 132 && op <= 134)) draws++;
       switch (op) {
         case 1: // CreateProgram(h)
           o[u[p]!] = gl.createProgram();
@@ -586,6 +593,8 @@ export class WebGL {
       }
       if (journal && GlJournal.KEPT[op]) journal.note(u, at, p);
     }
+    this.commands += commands;
+    this.draws += draws;
     if (p !== end) throw new Error(`WebGL: commands overran their end by ${p - end} words`);
   }
 }

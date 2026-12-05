@@ -959,7 +959,7 @@ class Host implements exe.WasmHost {
   /** ?fps: when the last frame's buffer went (or goes) back to the worker. */
   private glDue = 0;
   /** GL_STATS: frames, and ms spent running their commands. */
-  private glStats = { frames: 0, ms: 0 };
+  private glStats = { frames: 0, ms: 0, since: performance.now() };
 
   /** GL commands from the worker (host/src/wasm.rs run_gl): `len` words at `ptr`, run on the
    * game's canvas. Then the word at `busy` is cleared (and notified): the worker records the next
@@ -1025,8 +1025,12 @@ class Host implements exe.WasmHost {
       if (GL_STATS) {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {
-          this.console_write(`WebGL: page: ${(this.glStats.ms / 100).toFixed(2)} ms per frame running commands\n`);
-          this.glStats = { frames: 0, ms: 0 };
+          const w = this.webgl;
+          const per = w ? `, ${Math.round(w.commands / 100)} commands and ${Math.round(w.draws / 100)} draws per frame` : "";
+          if (w) w.commands = w.draws = 0;
+          const interval = (now - this.glStats.since) / 100;
+          this.console_write(`WebGL: page: ${(this.glStats.ms / 100).toFixed(2)} ms per frame running commands${per}; ${interval.toFixed(1)} ms between frames\n`);
+          this.glStats = { frames: 0, ms: 0, since: now };
         }
       }
     }
@@ -1113,6 +1117,19 @@ const PROGRAMS = new Map<string, Program>([
     memory: [96, 256],
     env: [["THESEUS_CWD", "DUKE3D"]],
   }],
+  // Hitman: Blood Money (deusex-web/hitmanbm): the C:\ tree (game in C:\HitmanBloodMoney, with
+  // the effect store theseus-fx\ and registry.txt beside it) served from public/hbm, listed in
+  // hbm-index.json. Private: the user's own copy, never in a hosted build.
+  ["hbm_prog", {
+    files: { index: "/hbm-index.json", base: "/hbm" },
+    // A 768 MB guest (build-wasm.sh): M01's guest top is about 610 MB.
+    memory: [832, 2048],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\HitmanBloodMoney\\HitmanBloodMoney.exe"],
+      ["THESEUS_CWD", "C:\\HitmanBloodMoney"],
+      ["THESEUS_REGISTRY", "C:\\HitmanBloodMoney\\registry.txt"],
+    ],
+  }],
   ["mine", {}],
   ["basicdd", {}],
   ["winapi", {}],
@@ -1167,7 +1184,7 @@ async function main() {
   if (!params.has("exe")) {
     // No program named (a bookmark or home-screen icon of the bare page): a list of the games
     // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
-    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"]];
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"]];
     const keep = params.toString();
     document.body.innerHTML =
       `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +
