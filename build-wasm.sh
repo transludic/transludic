@@ -19,6 +19,8 @@ RUSTFLAGS=""
 for arg in target-feature=+atomics,+simd128 llvm-args=-enable-dfa-jump-thread $link_args; do
     RUSTFLAGS="$RUSTFLAGS -C$arg"
 done
+# WASM_RUSTFLAGS: more flags for the worker builds (e.g. -Cprofile-use=<profdata>).
+RUSTFLAGS="$RUSTFLAGS ${WASM_RUSTFLAGS:-}"
 
 export RUSTFLAGS
 
@@ -57,7 +59,7 @@ desired="$1"
 target_dir=${CARGO_TARGET_DIR:-target}
 # WASM_OUT=<dir>: where the page's modules go (default web/exe, which the dev server serves), e.g.
 # to stage a build while pages still run the one there.
-out_dir=${WASM_OUT:-web/exe}
+out_dir=${WASM_OUT:-${WASM_OUT_DIR:-web/exe}}  # WASM_OUT_DIR: the pgo lane's name for it
 packages="winapi-exe mine basicdd bench benchfn benchfnt pathsf threadsf dxp_prog rap_prog utp_prog oa_prog gl4_prog duk_prog"
 # A package named that isn't in the list (a local program crate, e.g. win32/tests/exthello's, which
 # needs an extern builtin module configured) is built alone.
@@ -89,7 +91,7 @@ for package in sbaitso-sbtalker; do
     fi
     cargo build --lib $build_mode --target wasm32-unknown-unknown -p $package
     wasm-bindgen --out-dir web/exe/${file} --typescript --target web --reference-types \
-        target/wasm32-unknown-unknown/$build_path/${file}.wasm
+        $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
     if [[ $build_mode == "--release" ]]; then
         path=web/exe/${file}/${file}_bg.wasm
