@@ -186,6 +186,8 @@ pub struct State {
     pub current_palette: u32,
     /// The last of SetFVF / SetVertexDeclaration was the declaration.
     pub use_decl: bool,
+    /// The automatic depth stencil surface (0 for none).
+    pub auto_depth: u32,
     /// Additional swap chains presented since the device last did.
     pub chain_presents: u32,
     pub textures: HashMap<u32, u32>,
@@ -1196,6 +1198,7 @@ pub mod IDirect3D9 {
         state.creation = [Adapter, DeviceType, hFocusWindow, BehaviorFlags];
         state.backbuffer = backbuffer;
         state.depth_stencil = depth;
+        state.auto_depth = depth;
         state.render_targets = [backbuffer, 0, 0, 0];
         state.swapchain = swapchain;
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
@@ -1630,12 +1633,26 @@ pub mod IDirect3DDevice9 {
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
         let rt = [state.backbuffer, 0, 0, 0];
         state.render_targets = rt;
-        let bb = state.backbuffer;
-        if let Some(o) = state.objects.get_mut(&bb) {
-            o.width = pp[0];
-            o.height = pp[1];
-            o.format = pp[2];
-            o.size = image_size(pp[2], pp[0], pp[1]).1;
+        state.depth_stencil = state.auto_depth;
+        // The back buffer and the automatic depth buffer take the new size: their GL storage
+        // is made again at next use, their guest memory at next lock.
+        let mut old = Vec::new();
+        for (surface, format) in [(state.backbuffer, pp[2]), (state.auto_depth, pp[10])] {
+            if let Some(o) = state.objects.get_mut(&surface) {
+                o.width = pp[0];
+                o.height = pp[1];
+                o.format = format;
+                o.size = image_size(format, pp[0], pp[1]).1;
+                if o.data != 0 {
+                    old.push(o.data);
+                    o.data = 0;
+                }
+            }
+            backend::forget(surface);
+        }
+        drop(state);
+        for data in old.into_iter().filter(|&d| d != 0) {
+            heap_free(ctx, data);
         }
         S_OK
     }
