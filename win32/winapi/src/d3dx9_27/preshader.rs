@@ -1,0 +1,1227 @@
+//! D3DX effect parameter evaluation: shader constant tables (CTAB), the preshader (FXLC)
+//! evaluator, and the uploads of parameters to shader constants. Ported from Wine's
+//! dlls/d3dx9_36/preshader.c and the constant table parser in shader.c (LGPL; read and ported).
+
+use super::fx::{
+    Effect, Error, Op, PC_MATRIX_COLUMNS, PC_MATRIX_ROWS, PC_OBJECT, PC_SCALAR, PC_STRUCT,
+    PC_VECTOR, PT_BOOL, PT_FLOAT, PT_INT, PT_PIXELSHADER, PT_VERTEXSHADER, PT_VOID, convert,
+    is_sampler,
+};
+
+// D3DXREGISTER_SET.
+const RS_BOOL: u32 = 0;
+const RS_INT4: u32 = 1;
+const RS_FLOAT4: u32 = 2;
+const RS_SAMPLER: u32 = 3;
+/// D3DXPC_FORCE_DWORD: marks preshader outputs in a shader's constant sets.
+const PC_FORCE_DWORD: u32 = 0x7fff_ffff;
+
+// Register tables.
+const T_IMMED: usize = 0;
+const T_CONST: usize = 1;
+const T_INPUT: usize = 2;
+const T_OCONST: usize = 3;
+const T_OBCONST: usize = 4;
+const T_OICONST: usize = 5;
+const T_TEMP: usize = 6;
+const T_COUNT: usize = 7;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Vt {
+    Float,
+    Double,
+    Int,
+    Bool,
+}
+
+fn table_type(t: usize) -> Vt {
+    match t {
+        T_IMMED => Vt::Double,
+        T_OBCONST => Vt::Bool,
+        T_OICONST => Vt::Int,
+        _ => Vt::Float,
+    }
+}
+
+fn param_vt(ty: u32) -> Option<Vt> {
+    match ty {
+        PT_FLOAT => Some(Vt::Float),
+        PT_INT => Some(Vt::Int),
+        PT_BOOL => Some(Vt::Bool),
+        _ => None,
+    }
+}
+
+/// Register index of a component offset (bool tables have one component per register).
+fn reg_of(t: usize, offset: u32) -> u32 {
+    if t == T_OBCONST { offset } else { offset >> 2 }
+}
+
+/// Component offset of a register.
+fn off_of(t: usize, reg: u32) -> u32 {
+    if t == T_OBCONST { reg } else { reg << 2 }
+}
+
+fn comps(t: usize) -> u32 {
+    off_of(t, 1)
+}
+
+/// A constant of a shader's constant table (D3DXCONSTANT_DESC), with its elements or members.
+#[derive(Clone, Debug, Default)]
+pub struct ConstDesc {
+    pub name: String,
+    pub register_set: u32,
+    pub register_index: u32,
+    pub register_count: u32,
+    pub class: u32,
+    pub ty: u32,
+    pub rows: u32,
+    pub columns: u32,
+    pub elements: u32,
+    pub struct_members: u32,
+    pub reserved: u16,
+    pub members: Vec<ConstDesc>,
+}
+
+fn rd(b: &[u8], off: usize) -> u32 {
+    b.get(off..off + 4)
+        .map(|x| u32::from_le_bytes(x.try_into().unwrap()))
+        .unwrap_or(0)
+}
+
+fn rd16(b: &[u8], off: usize) -> u16 {
+    b.get(off..off + 2)
+        .map(|x| u16::from_le_bytes(x.try_into().unwrap()))
+        .unwrap_or(0)
+}
+
+fn str_at(b: &[u8], off: usize) -> String {
+    super::fx::cstr(b.get(off..).unwrap_or(&[]))
+}
+
+/// Wine's find_bytecode_comment: a comment section of `fourcc` in `words` (after the version).
+fn find_comment(words: &[u32], fourcc: u32) -> Option<&[u32]> {
+    let mut i = 0;
+    while words.len() - i > 2 && words[i] & 0xffff == 0xfffe {
+        let size = (words[i] >> 16) as usize;
+        if size == 0 || size + 1 > words.len() - i {
+            break;
+        }
+        if words[i + 1] == fourcc {
+            return Some(&words[i + 2..i + 1 + size]);
+        }
+        i += size + 1;
+    }
+    None
+}
+
+fn words_of(b: &[u8]) -> Vec<u32> {
+    b.chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn bytes_of(w: &[u32]) -> Vec<u8> {
+    w.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Wine's parse_ctab_constant_type.
+#[allow(clippy::too_many_arguments)]
+fn parse_ctab_type(
+    ctab: &[u8],
+    typeoff: usize,
+    is_element: bool,
+    index: u32,
+    max_index: u32,
+    name: &str,
+    regset: u32,
+) -> ConstDesc {
+    let class = rd16(ctab, typeoff) as u32;
+    let ty = rd16(ctab, typeoff + 2) as u32;
+    let rows = rd16(ctab, typeoff + 4) as u32;
+    let columns = rd16(ctab, typeoff + 6) as u32;
+    let elements = rd16(ctab, typeoff + 8) as u32;
+    let struct_members = rd16(ctab, typeoff + 10) as u32;
+    let member_info = rd(ctab, typeoff + 12) as usize;
+    let mut c = ConstDesc {
+        name: name.to_string(),
+        register_set: regset,
+        register_index: index,
+        class,
+        ty,
+        rows,
+        columns,
+        elements: if is_element { 1 } else { elements },
+        struct_members,
+        ..Default::default()
+    };
+    let mut size: u32 = 0;
+    let count = if elements > 1 && !is_element {
+        elements
+    } else if class == PC_STRUCT && struct_members != 0 {
+        struct_members
+    } else {
+        0
+    };
+    if count != 0 {
+        for i in 0..count.min(4096) {
+            let m = if class == PC_STRUCT && !(elements > 1 && !is_element) {
+                let mi = member_info + 8 * i as usize;
+                let mname = str_at(ctab, rd(ctab, mi) as usize);
+                parse_ctab_type(
+                    ctab,
+                    rd(ctab, mi + 4) as usize,
+                    false,
+                    index + size,
+                    max_index,
+                    &mname,
+                    regset,
+                )
+            } else {
+                parse_ctab_type(ctab, typeoff, true, index + size, max_index, name, regset)
+            };
+            size += m.register_count;
+            c.members.push(m);
+        }
+    } else {
+        size = columns * rows;
+        match regset {
+            RS_FLOAT4 | RS_INT4 => match class {
+                PC_VECTOR => size = 1,
+                PC_MATRIX_ROWS => size = rows,
+                PC_MATRIX_COLUMNS => size = columns,
+                _ => {}
+            },
+            RS_SAMPLER => size = 1,
+            _ => {}
+        }
+    }
+    c.register_count = max_index.saturating_sub(index).min(size);
+    c
+}
+
+/// A shader's constant table (D3DXGetShaderConstantTable), or None without one.
+pub fn parse_ctab(words: &[u32]) -> Option<Vec<ConstDesc>> {
+    let data = find_comment(words.get(1..)?, u32::from_le_bytes(*b"CTAB"))?;
+    let ctab = bytes_of(data);
+    if rd(&ctab, 0) != 28 {
+        return None;
+    }
+    let constants = rd(&ctab, 12);
+    let info = rd(&ctab, 16) as usize;
+    let mut out = Vec::new();
+    for i in 0..constants.min(4096) {
+        let ci = info + 20 * i as usize;
+        let name = str_at(&ctab, rd(&ctab, ci) as usize);
+        let regset = rd16(&ctab, ci + 4) as u32;
+        let regindex = rd16(&ctab, ci + 6) as u32;
+        let regcount = rd16(&ctab, ci + 8) as u32;
+        let reserved = rd16(&ctab, ci + 10);
+        let typeinfo = rd(&ctab, ci + 12) as usize;
+        let mut c = parse_ctab_type(
+            &ctab,
+            typeinfo,
+            false,
+            regindex,
+            regindex + regcount,
+            &name,
+            regset,
+        );
+        if regset == RS_INT4 {
+            c.register_count = regcount;
+        }
+        c.reserved = reserved;
+        out.push(c);
+    }
+    Some(out)
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstSet {
+    pub register_index: u32,
+    pub register_count: u32,
+    pub table: usize,
+    pub constant_class: u32,
+    pub param: Option<usize>,
+    pub element_count: u32,
+    pub direct_copy: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConstTab {
+    /// The table's constants and the parameters they come from.
+    pub inputs: Vec<(ConstDesc, Option<usize>)>,
+    pub const_set: Vec<ConstSet>,
+    pub update_version: u64,
+    /// Preshader inputs (false) or shader constants (true): which tables register sets map to.
+    pub shader: bool,
+}
+
+impl ConstTab {
+    fn regset_table(&self, regset: u32) -> usize {
+        match regset {
+            RS_BOOL => T_OBCONST,
+            RS_INT4 => T_OICONST,
+            RS_FLOAT4 => {
+                if self.shader {
+                    T_OCONST
+                } else {
+                    T_CONST
+                }
+            }
+            _ => T_COUNT,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Reg {
+    table: usize,
+    offset: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Operand {
+    reg: Reg,
+    index: Option<Reg>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PresOp {
+    Mov,
+    Neg,
+    Rcp,
+    Frc,
+    Exp,
+    Log,
+    Rsq,
+    Sin,
+    Cos,
+    Asin,
+    Acos,
+    Atan,
+    Min,
+    Max,
+    Lt,
+    Ge,
+    Add,
+    Mul,
+    Atan2,
+    Div,
+    Cmp,
+    Dot,
+    DotSwiz6,
+    DotSwiz8,
+}
+
+/// (opcode, inputs, operates on all components at once, op).
+const OPS: &[(u32, usize, bool, PresOp)] = &[
+    (0x100, 1, false, PresOp::Mov),
+    (0x101, 1, false, PresOp::Neg),
+    (0x103, 1, false, PresOp::Rcp),
+    (0x104, 1, false, PresOp::Frc),
+    (0x105, 1, false, PresOp::Exp),
+    (0x106, 1, false, PresOp::Log),
+    (0x107, 1, false, PresOp::Rsq),
+    (0x108, 1, false, PresOp::Sin),
+    (0x109, 1, false, PresOp::Cos),
+    (0x10a, 1, false, PresOp::Asin),
+    (0x10b, 1, false, PresOp::Acos),
+    (0x10c, 1, false, PresOp::Atan),
+    (0x200, 2, false, PresOp::Min),
+    (0x201, 2, false, PresOp::Max),
+    (0x202, 2, false, PresOp::Lt),
+    (0x203, 2, false, PresOp::Ge),
+    (0x204, 2, false, PresOp::Add),
+    (0x205, 2, false, PresOp::Mul),
+    (0x206, 2, false, PresOp::Atan2),
+    (0x208, 2, false, PresOp::Div),
+    (0x300, 3, false, PresOp::Cmp),
+    (0x500, 2, true, PresOp::Dot),
+    (0x70e, 6, false, PresOp::DotSwiz6),
+    (0x70e, 8, false, PresOp::DotSwiz8),
+];
+
+fn signed_nan(v: f64) -> f64 {
+    if v.is_nan() {
+        f64::from_bits(0xfff8_0000_0000_0000)
+    } else {
+        v
+    }
+}
+
+fn exec_op(op: PresOp, a: &[f64], n: usize) -> f64 {
+    let dot = |n: usize| (0..n).map(|i| a[i] * a[i + n]).sum::<f64>();
+    match op {
+        PresOp::Mov => a[0],
+        PresOp::Neg => -a[0],
+        PresOp::Rcp => 1.0 / a[0],
+        PresOp::Frc => a[0] - a[0].floor(),
+        PresOp::Exp => 2f64.powf(a[0]),
+        PresOp::Log => {
+            let v = a[0].abs();
+            if v == 0.0 { 0.0 } else { v.log2() }
+        }
+        PresOp::Rsq => {
+            let v = a[0].abs();
+            if v == 0.0 {
+                f64::INFINITY
+            } else {
+                1.0 / v.sqrt()
+            }
+        }
+        PresOp::Sin => a[0].sin(),
+        PresOp::Cos => a[0].cos(),
+        PresOp::Asin => signed_nan(a[0].asin()),
+        PresOp::Acos => signed_nan(a[0].acos()),
+        PresOp::Atan => a[0].atan(),
+        PresOp::Min => a[0].min(a[1]),
+        PresOp::Max => a[0].max(a[1]),
+        PresOp::Lt => (a[0] < a[1]) as u32 as f64,
+        PresOp::Ge => (a[0] >= a[1]) as u32 as f64,
+        PresOp::Add => a[0] + a[1],
+        PresOp::Mul => a[0] * a[1],
+        PresOp::Atan2 => a[0].atan2(a[1]),
+        // Native d3dx: always 0 (the compiler emits rcp + mul instead).
+        PresOp::Div => 0.0,
+        PresOp::Cmp => {
+            if a[0] >= 0.0 {
+                a[1]
+            } else {
+                a[2]
+            }
+        }
+        PresOp::Dot => dot(n),
+        PresOp::DotSwiz6 => dot(3),
+        PresOp::DotSwiz8 => dot(4),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Ins {
+    op: usize,
+    scalar: bool,
+    components: u32,
+    inputs: Vec<Operand>,
+    output: Operand,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RegStore {
+    sizes: [u32; T_COUNT],
+    immed: Vec<f64>,
+    /// The 32-bit tables (index T_IMMED unused), as raw dwords.
+    tables: [Vec<u32>; T_COUNT],
+}
+
+impl RegStore {
+    fn alloc(&mut self, t: usize) {
+        let n = off_of(t, self.sizes[t]) as usize;
+        if t == T_IMMED {
+            self.immed = vec![0.0; n];
+        } else {
+            self.tables[t] = vec![0; n];
+        }
+    }
+
+    fn get(&self, t: usize, off: u32) -> f64 {
+        match table_type(t) {
+            Vt::Double => self.immed.get(off as usize).copied().unwrap_or(0.0),
+            Vt::Float => self.tables[t]
+                .get(off as usize)
+                .map(|&b| f32::from_bits(b) as f64)
+                .unwrap_or(0.0),
+            _ => f64::NAN,
+        }
+    }
+
+    fn set(&mut self, t: usize, off: u32, v: f64) {
+        let ty = table_type(t);
+        if ty == Vt::Double {
+            if let Some(x) = self.immed.get_mut(off as usize) {
+                *x = v;
+            }
+            return;
+        }
+        let Some(x) = self.tables[t].get_mut(off as usize) else {
+            return;
+        };
+        *x = match ty {
+            Vt::Float => (v as f32).to_bits(),
+            Vt::Int => (v.round_ties_even() as i32) as u32,
+            Vt::Bool => (v != 0.0) as u32,
+            Vt::Double => unreachable!(),
+        };
+    }
+
+    /// Wine's regstore_set_data: dwords of type `from` into table `t` at component `off`.
+    fn set_data(&mut self, t: usize, off: u32, data: &[u32], from: Vt) {
+        let to = table_type(t);
+        let dst = &mut self.tables[t];
+        for (i, &v) in data.iter().enumerate() {
+            let Some(d) = dst.get_mut(off as usize + i) else {
+                break;
+            };
+            *d = if from == to {
+                v
+            } else {
+                match (from, to) {
+                    (Vt::Float, Vt::Int) => (f32::from_bits(v) as i32) as u32,
+                    (Vt::Float, Vt::Bool) | (Vt::Int, Vt::Bool) => (v != 0) as u32,
+                    (Vt::Int, Vt::Float) => (v as i32 as f32).to_bits(),
+                    (Vt::Bool, Vt::Float) => ((v != 0) as u32 as f32).to_bits(),
+                    (Vt::Bool, Vt::Int) => (v != 0) as u32,
+                    _ => v,
+                }
+            };
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Preshader {
+    regs: RegStore,
+    ins: Vec<Ins>,
+    pub inputs: ConstTab,
+}
+
+/// A parameter's evaluator: the expression computing it (state expressions, array selectors,
+/// shader preshaders) and, for shaders, the constants it uploads from parameters.
+#[derive(Clone, Debug, Default)]
+pub struct ParamEval {
+    pub param_type: u32,
+    pub pres: Preshader,
+    pub shader_inputs: ConstTab,
+}
+
+struct UploadInfo {
+    transpose: bool,
+    major: u32,
+    minor: u32,
+    major_stride: u32,
+    major_count: u32,
+    count: u32,
+    minor_remainder: u32,
+}
+
+fn parse_reg(w: &[u32], i: &mut usize) -> Result<Reg, Error> {
+    const TABLES: [usize; 8] = [
+        T_COUNT, T_IMMED, T_CONST, T_INPUT, T_OCONST, T_OBCONST, T_OICONST, T_TEMP,
+    ];
+    let t = *w
+        .get(*i)
+        .ok_or_else(|| Error("preshader ends early".into()))? as usize;
+    let table = *TABLES.get(t).unwrap_or(&T_COUNT);
+    if table == T_COUNT {
+        return Err(Error(format!("unsupported preshader register table {t}")));
+    }
+    let offset = *w
+        .get(*i + 1)
+        .ok_or_else(|| Error("preshader ends early".into()))?;
+    *i += 2;
+    Ok(Reg { table, offset })
+}
+
+fn parse_arg(w: &[u32], i: &mut usize) -> Result<Operand, Error> {
+    let flag = *w
+        .get(*i)
+        .ok_or_else(|| Error("preshader ends early".into()))?;
+    *i += 1;
+    let index = match flag {
+        0 => None,
+        1 => Some(parse_reg(w, i)?),
+        f => return Err(Error(format!("unknown relative addressing flag {f:#x}"))),
+    };
+    let mut reg = parse_reg(w, i)?;
+    if reg.table == T_OBCONST {
+        reg.offset /= 4;
+    }
+    Ok(Operand { reg, index })
+}
+
+impl Effect {
+    /// Wine's get_constants_desc: the constant table of `code` (shader or preshader) matched to
+    /// the effect's parameters, and the uploads it implies.
+    fn constants_desc(
+        &self,
+        words: &[u32],
+        shader: bool,
+        pres: Option<&Preshader>,
+    ) -> Result<ConstTab, Error> {
+        let mut out = ConstTab {
+            shader,
+            ..Default::default()
+        };
+        let Some(descs) = parse_ctab(words) else {
+            return Ok(out);
+        };
+        for desc in descs {
+            let param = self.get_parameter_by_name(None, &desc.name);
+            let Some(p) = param else {
+                log::debug!(
+                    "d3dx: constant {} isn't a parameter of the effect",
+                    desc.name
+                );
+                out.inputs.push((desc, None));
+                continue;
+            };
+            if desc.class == PC_OBJECT {
+                if desc.register_set != RS_SAMPLER
+                    || self.params[p].class != PC_OBJECT
+                    || !is_sampler(self.params[p].ty)
+                {
+                    return Err(Error(format!("unexpected object constant {}", desc.name)));
+                }
+            }
+            if self.params[p].top != Some(p) {
+                return Err(Error(format!(
+                    "constant {} isn't a top-level parameter",
+                    desc.name
+                )));
+            }
+            let is_object = self.params[p].class == PC_OBJECT;
+            out.inputs.push((desc.clone(), Some(p)));
+            if is_object {
+                continue;
+            }
+            self.init_set_constants_param(&mut out, &desc, p)?;
+        }
+        if let Some(pres) = pres {
+            for ins in &pres.ins {
+                let r = ins.output.reg;
+                if r.table == T_TEMP {
+                    continue;
+                }
+                out.const_set.push(ConstSet {
+                    register_index: reg_of(r.table, r.offset),
+                    register_count: 1,
+                    table: r.table,
+                    constant_class: PC_FORCE_DWORD,
+                    param: None,
+                    element_count: 1,
+                    direct_copy: false,
+                });
+            }
+        }
+        out.const_set.sort_by_key(|c| (c.table, c.register_index));
+        let mut i = 0;
+        while i + 1 < out.const_set.len() {
+            let (a, b) = (&out.const_set[i], &out.const_set[i + 1]);
+            if a.constant_class == PC_FORCE_DWORD
+                && b.constant_class == PC_FORCE_DWORD
+                && a.table == b.table
+                && a.register_index + a.register_count >= b.register_index
+            {
+                let end = b.register_index + 1;
+                out.const_set[i].register_count = end - out.const_set[i].register_index;
+                out.const_set.remove(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    fn upload_info(&self, set: &ConstSet) -> UploadInfo {
+        let p = &self.params[set.param.unwrap()];
+        let transpose = (set.constant_class == PC_MATRIX_COLUMNS && p.class == PC_MATRIX_ROWS)
+            || (p.class == PC_MATRIX_COLUMNS && set.constant_class == PC_MATRIX_ROWS);
+        let (major, minor) = if set.constant_class == PC_MATRIX_COLUMNS {
+            (p.columns, p.rows)
+        } else {
+            (p.rows, p.columns)
+        };
+        let (major_stride, major_count, minor_remainder) = if comps(set.table) == 1 {
+            let len = off_of(set.table, set.register_count);
+            let stride = minor.max(1);
+            (stride, len / stride, len % stride)
+        } else {
+            (comps(set.table), set.register_count, 0)
+        };
+        UploadInfo {
+            transpose,
+            major,
+            minor,
+            major_stride,
+            major_count,
+            count: major_count * minor + minor_remainder,
+            minor_remainder,
+        }
+    }
+
+    /// Wine's init_set_constants_param.
+    fn init_set_constants_param(
+        &self,
+        tab: &mut ConstTab,
+        desc: &ConstDesc,
+        p: usize,
+    ) -> Result<(), Error> {
+        let param = &self.params[p];
+        let (param_count, const_count) = if param.element_count != 0 {
+            (param.element_count, desc.elements)
+        } else {
+            if desc.elements > 1 {
+                return Err(Error(format!(
+                    "unexpected constant elements {}",
+                    desc.elements
+                )));
+            }
+            (param.member_count, desc.struct_members)
+        };
+        if const_count != param_count {
+            return Err(Error(format!(
+                "parameter {} has {param_count} elements or members, its constant {const_count}",
+                param.name
+            )));
+        }
+        if const_count != 0 {
+            let start = tab.const_set.len();
+            for i in 0..const_count as usize {
+                let (Some(m), Some(&pm)) = (desc.members.get(i), param.members.get(i)) else {
+                    return Err(Error("missing constant member".into()));
+                };
+                self.init_set_constants_param(tab, m, pm)?;
+            }
+            return self.merge_const_sets(tab, p, start);
+        }
+        let table = tab.regset_table(desc.register_set);
+        if table >= T_COUNT {
+            return Err(Error(format!(
+                "unexpected register set {}",
+                desc.register_set
+            )));
+        }
+        let mut set = ConstSet {
+            register_index: desc.register_index,
+            register_count: desc.register_count,
+            table,
+            constant_class: desc.class,
+            param: Some(p),
+            element_count: 1,
+            direct_copy: false,
+        };
+        let info = self.upload_info(&set);
+        if info.count == 0 {
+            return Ok(());
+        }
+        let Some(pvt) = param_vt(param.ty) else {
+            return Err(Error(format!(
+                "parameter {} of type {}",
+                param.name, param.ty
+            )));
+        };
+        set.direct_copy = pvt == table_type(table)
+            && !info.transpose
+            && info.minor == info.major_stride
+            && info.count == off_of(table, set.register_count)
+            && info.count * 4 <= param.bytes;
+        if info.major_count > info.major
+            || (info.major_count == info.major && info.minor_remainder != 0)
+        {
+            return Err(Error(format!(
+                "constant {} exceeds its parameter",
+                desc.name
+            )));
+        }
+        tab.const_set.push(set);
+        Ok(())
+    }
+
+    /// Wine's merge_const_set_entries: merge consecutive uploads of one parameter's members.
+    fn merge_const_sets(&self, tab: &mut ConstTab, p: usize, start: usize) -> Result<(), Error> {
+        let mut index = start;
+        while tab.const_set.len() > 1 && index < tab.const_set.len() - 1 {
+            let first = tab.const_set[index].clone();
+            let fp = &self.params[first.param.unwrap()];
+            let mut data = fp.data;
+            let mut cur_off = off_of(first.table, first.register_index);
+            let mut element_count = 0;
+            let mut i = index;
+            while i < tab.const_set.len() {
+                let cs = &tab.const_set[i];
+                let cp = &self.params[cs.param.unwrap()];
+                let count = off_of(cs.table, cs.register_count * cs.element_count);
+                let start_off = off_of(cs.table, cs.register_index);
+                let same = cs.table == first.table
+                    && cur_off == start_off
+                    && cs.direct_copy == first.direct_copy
+                    && data == cp.data
+                    && (cs.direct_copy
+                        || (fp.ty == cp.ty
+                            && fp.class == cp.class
+                            && fp.columns == cp.columns
+                            && fp.rows == cp.rows
+                            && first.register_count == cs.register_count
+                            && (i == tab.const_set.len() - 1
+                                || fp.element_count == cp.element_count)));
+                if !same {
+                    break;
+                }
+                cur_off += count;
+                data += 4 * if cs.direct_copy {
+                    count as usize
+                } else {
+                    (cp.rows * cp.columns * cs.element_count) as usize
+                };
+                element_count += cs.element_count;
+                i += 1;
+            }
+            if i > index + 1 {
+                let param = &self.params[p];
+                let f = &mut tab.const_set[index];
+                f.element_count = element_count;
+                if f.direct_copy {
+                    f.element_count = 1;
+                    if index == start && !(param.ty == PT_VOID && param.class == PC_STRUCT) {
+                        if param_vt(param.ty).is_none() {
+                            return Err(Error("merged parameter of an unsupported type".into()));
+                        }
+                        f.param = Some(p);
+                    }
+                    f.register_count = reg_of(f.table, cur_off) - f.register_index;
+                }
+                tab.const_set.drain(index + 1..i);
+            }
+            index = i;
+        }
+        Ok(())
+    }
+
+    fn parse_preshader(&self, w: &[u32]) -> Result<Preshader, Error> {
+        let magic = *w.first().ok_or_else(|| Error("empty preshader".into()))?;
+        let mut pres = Preshader::default();
+        let (const_count, dconst): (usize, Vec<f64>) =
+            match find_comment(&w[1..], u32::from_le_bytes(*b"CLIT")) {
+                Some(p) if !p.is_empty() => {
+                    let n = p[0] as usize;
+                    if n > (p.len() - 1) / 2 {
+                        return Err(Error("CLIT ends early".into()));
+                    }
+                    let d = (0..n)
+                        .map(|i| f64::from_bits(p[1 + 2 * i] as u64 | (p[2 + 2 * i] as u64) << 32))
+                        .collect();
+                    (n, d)
+                }
+                _ => (0, Vec::new()),
+            };
+        let Some(code) = find_comment(&w[1..], u32::from_le_bytes(*b"FXLC")) else {
+            return Ok(pres);
+        };
+        let count = *code.first().unwrap_or(&0) as usize;
+        let mut i = 1;
+        for _ in 0..count {
+            let raw = *code.get(i).ok_or_else(|| Error("FXLC ends early".into()))?;
+            let n_in = *code
+                .get(i + 1)
+                .ok_or_else(|| Error("FXLC ends early".into()))? as usize;
+            i += 2;
+            let opcode = (raw & 0x7ff0_0000) >> 20;
+            let components = raw & 0xffff;
+            if !(1..=4).contains(&components) {
+                return Err(Error(format!(
+                    "{components} components in a preshader instruction"
+                )));
+            }
+            let op = OPS
+                .iter()
+                .position(|o| o.0 == opcode && o.1 == n_in)
+                .ok_or_else(|| Error(format!("unknown preshader opcode {opcode:#x}/{n_in}")))?;
+            let mut inputs = Vec::new();
+            for _ in 0..n_in {
+                inputs.push(parse_arg(code, &mut i)?);
+            }
+            let output = parse_arg(code, &mut i)?;
+            if output.index.is_some() {
+                return Err(Error("relative addressing in a preshader output".into()));
+            }
+            pres.ins.push(Ins {
+                op,
+                scalar: raw & 0x8000_0000 != 0,
+                components,
+                inputs,
+                output,
+            });
+        }
+        // The preshader's own constant table: its version word stands in for a shader's.
+        let mut cw = w.to_vec();
+        cw[0] = 0xfffe_0000;
+        pres.inputs = self.constants_desc(&cw, false, None)?;
+        if const_count % 4 != 0 {
+            return Err(Error(format!("{const_count} preshader literals")));
+        }
+        pres.regs.sizes[T_IMMED] = (const_count / 4) as u32;
+        if magic == 0x5458_0000 | 0x0100 {
+            // FOURCC_TX_1 ('TX' 1.0): position and size inputs.
+            pres.regs.sizes[T_INPUT] = 2;
+        }
+        update_sizes(&mut pres.regs.sizes, &pres.inputs);
+        for ins in &pres.ins {
+            let n = OPS[ins.op].1;
+            for (j, input) in ins.inputs.iter().enumerate().take(n) {
+                let (t, r) = match input.index {
+                    None => {
+                        let last = if ins.scalar && j == 0 {
+                            0
+                        } else {
+                            ins.components - 1
+                        };
+                        (
+                            input.reg.table,
+                            reg_of(input.reg.table, input.reg.offset + last),
+                        )
+                    }
+                    Some(ix) => (ix.table, reg_of(ix.table, ix.offset)),
+                };
+                if r >= pres.regs.sizes[t] {
+                    return Err(Error("preshader register out of range".into()));
+                }
+            }
+            let o = ins.output.reg;
+            let s = &mut pres.regs.sizes[o.table];
+            *s = (*s).max(reg_of(o.table, o.offset) + 1);
+        }
+        pres.regs.alloc(T_IMMED);
+        pres.regs.immed[..const_count].copy_from_slice(&dconst);
+        Ok(pres)
+    }
+
+    /// Wine's d3dx_create_param_eval for `code` (a shader, or preshader code) of type `ty`.
+    pub fn create_param_eval(&self, code: &[u8], ty: u32) -> Result<Option<Box<ParamEval>>, Error> {
+        let w = words_of(code);
+        if w.is_empty() {
+            return Ok(None);
+        }
+        let shader = ty == PT_VERTEXSHADER || ty == PT_PIXELSHADER;
+        let mut eval = ParamEval {
+            param_type: ty,
+            ..Default::default()
+        };
+        let pres_words: Option<Vec<u32>> = if shader {
+            if w[0] & 0xfffe_0000 != 0xfffe_0000 {
+                return Err(Error(format!("invalid shader version {:#x}", w[0])));
+            }
+            find_comment(&w[1..], u32::from_le_bytes(*b"PRES")).map(|p| p.to_vec())
+        } else {
+            Some(w.clone())
+        };
+        if let Some(p) = pres_words {
+            eval.pres = self.parse_preshader(&p)?;
+        }
+        if shader {
+            eval.shader_inputs = self.constants_desc(&w, true, Some(&eval.pres))?;
+            let mut sizes = eval.pres.regs.sizes;
+            update_sizes(&mut sizes, &eval.shader_inputs);
+            eval.pres.regs.sizes = sizes;
+        }
+        for t in T_INPUT..T_COUNT {
+            eval.pres.regs.alloc(t);
+        }
+        eval.pres.regs.alloc_missing();
+        Ok(Some(Box::new(eval)))
+    }
+
+    fn tab_dirty(&self, tab: &ConstTab, version: Option<u64>) -> bool {
+        let v = version.unwrap_or(tab.update_version);
+        tab.inputs
+            .iter()
+            .filter_map(|(_, p)| *p)
+            .any(|p| self.is_dirty(p, v))
+    }
+
+    /// Whether the inputs of `p`'s evaluator changed after `version`.
+    pub fn eval_input_dirty(&self, p: usize, version: u64) -> bool {
+        let Some(e) = &self.params[p].eval else {
+            return false;
+        };
+        self.tab_dirty(&e.pres.inputs, Some(version))
+            || self.tab_dirty(&e.shader_inputs, Some(version))
+    }
+
+    /// Wine's set_constants: refresh a table's registers from dirty parameters; with `ops`,
+    /// also emit the device uploads.
+    fn set_constants(
+        &self,
+        regs: &mut RegStore,
+        tab: &mut ConstTab,
+        new_version: u64,
+        device: Option<(&mut Vec<Op>, u32, bool, bool)>,
+    ) {
+        let version = tab.update_version;
+        for set in &tab.const_set {
+            let Some(p) = set.param else { continue };
+            if !self.is_dirty(p, version) {
+                continue;
+            }
+            let param = &self.params[p];
+            let t = set.table;
+            let data = self.words(p);
+            let start = off_of(t, set.register_index);
+            if set.direct_copy {
+                let n = off_of(t, set.register_count) as usize;
+                regs.set_data(t, start, &data[..n.min(data.len())], table_type(t));
+                continue;
+            }
+            let pvt = param_vt(param.ty).unwrap_or(Vt::Float);
+            if set.constant_class == PC_SCALAR || set.constant_class == PC_VECTOR {
+                let count = param.rows.max(param.columns);
+                if count >= comps(t) {
+                    let n = (count * set.element_count) as usize;
+                    regs.set_data(t, start, &data[..n.min(data.len())], pvt);
+                } else {
+                    for e in 0..set.element_count {
+                        let s = (e * count) as usize;
+                        let chunk = data.get(s..s + count as usize).unwrap_or(&[]);
+                        regs.set_data(t, start + off_of(t, e), chunk, pvt);
+                    }
+                }
+                continue;
+            }
+            let info = self.upload_info(set);
+            let mut start_off = start;
+            let mut base = 0usize;
+            for _ in 0..set.element_count {
+                let mut out = vec![
+                    0u32;
+                    (info.major_count * info.major_stride + info.minor_remainder)
+                        as usize
+                ];
+                let get = |i: usize| data.get(base + i).copied().unwrap_or(0);
+                if info.transpose {
+                    let mut i = 0;
+                    while i < info.major_count {
+                        for j in 0..info.minor {
+                            out[(i * info.major_stride + j) as usize] =
+                                get((i + j * info.major) as usize);
+                        }
+                        i += 1;
+                    }
+                    for j in 0..info.minor_remainder {
+                        out[(i * info.major_stride + j) as usize] =
+                            get((i + j * info.major) as usize);
+                    }
+                } else {
+                    for i in 0..info.major_count {
+                        for j in 0..info.minor {
+                            out[(i * info.major_stride + j) as usize] =
+                                get((i * info.minor + j) as usize);
+                        }
+                    }
+                }
+                // The reshaped data keeps the parameter's type; convert on the way in.
+                let n = off_of(t, set.register_count) as usize;
+                out.resize(n, 0);
+                // Not-written components keep their old register values, as in Wine (which
+                // reshapes in place).
+                let old = &regs.tables[t];
+                for (k, v) in out.iter_mut().enumerate() {
+                    let written = if info.transpose {
+                        true
+                    } else {
+                        (k as u32 % info.major_stride) < info.minor
+                    };
+                    if !written {
+                        *v = old.get(start_off as usize + k).copied().unwrap_or(0);
+                    }
+                }
+                regs.set_data(t, start_off, &out, pvt);
+                start_off += off_of(t, set.register_count);
+                base += (param.rows * param.columns) as usize;
+            }
+        }
+        tab.update_version = new_version;
+        let Some((ops, ty, update_all, pres_dirty)) = device else {
+            return;
+        };
+        let ps = ty == PT_PIXELSHADER;
+        let mut cur: Option<(usize, u32, u32)> = None;
+        let flush = |cur: &Option<(usize, u32, u32)>, ops: &mut Vec<Op>| {
+            if let Some((t, start, count)) = *cur {
+                if count == 0 {
+                    return;
+                }
+                let kind = match t {
+                    T_OCONST => 0,
+                    T_OICONST => 1,
+                    _ => 2,
+                };
+                let s = off_of(t, start) as usize;
+                let n = off_of(t, count) as usize;
+                let data = regs.tables[t]
+                    .get(s..s + n)
+                    .map(|d| d.to_vec())
+                    .unwrap_or_default();
+                ops.push(Op::Const(ps, kind, start, data));
+            }
+        };
+        for set in &tab.const_set {
+            let dirty = match set.param {
+                Some(p) => self.is_dirty(p, version),
+                None => pres_dirty,
+            };
+            if !(update_all || dirty) {
+                continue;
+            }
+            let n = set.register_count * set.element_count;
+            match &mut cur {
+                Some((t, start, count))
+                    if *t == set.table && *start + *count == set.register_index =>
+                {
+                    *count += n
+                }
+                _ => {
+                    flush(&cur, ops);
+                    cur = Some((set.table, set.register_index, n));
+                }
+            }
+        }
+        flush(&cur, ops);
+    }
+
+    fn execute(pres: &mut Preshader) {
+        for ins in pres.ins.clone() {
+            let (_, n_in, all, op) = OPS[ins.op];
+            let get = |regs: &RegStore, o: &Operand, comp: u32| -> f64 {
+                let t = o.reg.table;
+                let base = match o.index {
+                    None => 0,
+                    Some(ix) => regs.get(ix.table, ix.offset).round_ties_even() as i64 as u32,
+                };
+                let mut off = off_of(t, base) + o.reg.offset + comp;
+                let mut r = reg_of(t, off);
+                if r >= regs.sizes[t] {
+                    let wrap = if t == T_CONST {
+                        regs.sizes[t].max(1).next_power_of_two()
+                    } else {
+                        regs.sizes[t].max(1)
+                    };
+                    r %= wrap;
+                    if r >= regs.sizes[t] {
+                        return 0.0;
+                    }
+                    off = off_of(t, r) + off % comps(t);
+                }
+                regs.get(t, off)
+            };
+            let c = ins.components;
+            if all {
+                let mut args = [0f64; 8];
+                for k in 0..n_in {
+                    for j in 0..c {
+                        let comp = if ins.scalar && k == 0 { 0 } else { j };
+                        args[k * c as usize + j as usize] = get(&pres.regs, &ins.inputs[k], comp);
+                    }
+                }
+                let v = exec_op(op, &args, c as usize);
+                pres.regs
+                    .set(ins.output.reg.table, ins.output.reg.offset, v);
+            } else {
+                for j in 0..c {
+                    let mut args = [0f64; 8];
+                    for k in 0..n_in {
+                        let comp = if ins.scalar && k == 0 { 0 } else { j };
+                        args[k] = get(&pres.regs, &ins.inputs[k], comp);
+                    }
+                    let v = exec_op(op, &args, c as usize);
+                    pres.regs
+                        .set(ins.output.reg.table, ins.output.reg.offset + j, v);
+                }
+            }
+        }
+    }
+
+    /// Wine's d3dx_evaluate_parameter: run `p`'s expression into its value.
+    pub fn evaluate_parameter(&mut self, p: usize) {
+        let Some(mut e) = self.params[p].eval.take() else {
+            return;
+        };
+        self.run_preshader(&mut e);
+        let n = (off_of(T_OCONST, e.pres.regs.sizes[T_OCONST]) as usize)
+            .min(self.params[p].bytes as usize / 4);
+        let ty = self.params[p].ty;
+        let data = self.params[p].data;
+        for i in 0..n {
+            let v = e.pres.regs.tables[T_OCONST][i];
+            self.set_word(data + 4 * i, convert(ty, v, PT_FLOAT));
+        }
+        self.params[p].eval = Some(e);
+    }
+
+    fn run_preshader(&mut self, e: &mut ParamEval) {
+        let dirty = self.tab_dirty(&e.pres.inputs, None);
+        if dirty {
+            let v = self.next_version();
+            let mut tab = std::mem::take(&mut e.pres.inputs);
+            self.set_constants(&mut e.pres.regs, &mut tab, v, None);
+            e.pres.inputs = tab;
+        }
+        if dirty || e.pres.regs.sizes[T_INPUT] != 0 {
+            Self::execute(&mut e.pres);
+        }
+    }
+
+    /// An array selector's index (its expression evaluated as an int).
+    pub fn evaluate_index(&mut self, p: usize) -> u32 {
+        let Some(mut e) = self.params[p].eval.take() else {
+            return 0;
+        };
+        self.run_preshader(&mut e);
+        let v = e.pres.regs.tables[T_OCONST].first().copied().unwrap_or(0);
+        self.params[p].eval = Some(e);
+        convert(PT_INT, v, PT_FLOAT)
+    }
+
+    /// Wine's d3dx_param_eval_set_shader_constants: a shader's constant uploads.
+    pub fn eval_set_shader_constants(
+        &mut self,
+        p: usize,
+        ty: u32,
+        update_all: bool,
+        ops: &mut Vec<Op>,
+    ) {
+        let Some(mut e) = self.params[p].eval.take() else {
+            return;
+        };
+        let new_version = self.next_version();
+        let mut pres_dirty = false;
+        if self.tab_dirty(&e.pres.inputs, None) {
+            let mut tab = std::mem::take(&mut e.pres.inputs);
+            self.set_constants(&mut e.pres.regs, &mut tab, new_version, None);
+            e.pres.inputs = tab;
+            Self::execute(&mut e.pres);
+            pres_dirty = true;
+        }
+        let mut tab = std::mem::take(&mut e.shader_inputs);
+        self.set_constants(
+            &mut e.pres.regs,
+            &mut tab,
+            new_version,
+            Some((ops, ty, update_all, pres_dirty)),
+        );
+        e.shader_inputs = tab;
+        self.params[p].eval = Some(e);
+    }
+}
+
+impl RegStore {
+    /// Tables a size was found for after the first allocation pass.
+    fn alloc_missing(&mut self) {
+        for t in T_CONST..T_COUNT {
+            if self.tables[t].len() < off_of(t, self.sizes[t]) as usize {
+                self.tables[t].resize(off_of(t, self.sizes[t]) as usize, 0);
+            }
+        }
+    }
+}
+
+fn update_sizes(sizes: &mut [u32; T_COUNT], tab: &ConstTab) {
+    for (d, _) in &tab.inputs {
+        if d.register_count == 0 {
+            continue;
+        }
+        let t = tab.regset_table(d.register_set);
+        if t < T_COUNT {
+            let max = d.register_index + d.register_count - 1;
+            sizes[t] = sizes[t].max(max + 1);
+        }
+    }
+}

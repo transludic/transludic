@@ -746,6 +746,27 @@ fn read_decl(ctx: &Context, addr: u32) -> Vec<u8> {
     v
 }
 
+/// A vertex or pixel shader from bytecode (for D3DX effects, which create their shaders from
+/// data of their own): the shader object, as Create{Vertex,Pixel}Shader would make.
+pub fn create_shader(ctx: &mut Context, vertex: bool, blob: Vec<u8>) -> u32 {
+    let dumped = blob.clone();
+    let kind = if vertex {
+        Kind::VertexShader
+    } else {
+        Kind::PixelShader
+    };
+    let s = create(
+        ctx,
+        kind,
+        Object {
+            blob,
+            ..Default::default()
+        },
+    );
+    dump_shader(if vertex { "vs" } else { "ps" }, s, &dumped);
+    s
+}
+
 fn read_shader(ctx: &Context, addr: u32) -> Vec<u8> {
     let mut v = Vec::new();
     for i in 0..(1 << 16) {
