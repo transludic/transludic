@@ -41,6 +41,109 @@ fn log_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("THESEUS_INTERP_LOG").is_some())
 }
 
+/// THESEUS_INTERP_STATS=1 (native): every 5 s, how much the interpreter ran in that time
+/// (instructions, entries, wall time in outermost interpreted calls, which includes translated
+/// code they call) and the distinct entry addresses so far, on stderr.
+#[cfg(not(target_arch = "wasm32"))]
+mod stats {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("THESEUS_INTERP_STATS").is_some())
+    }
+
+    thread_local! {
+        static INSTRS: Cell<u64> = const { Cell::new(0) };
+        static CALLS: Cell<u64> = const { Cell::new(0) };
+        static BUSY: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static OUTER: Cell<Option<Instant>> = const { Cell::new(None) };
+        static WINDOW: Cell<Option<Instant>> = const { Cell::new(None) };
+        /// Per outermost entry address: calls, instructions, time (this window).
+        static BY_ENTRY: std::cell::RefCell<std::collections::HashMap<(u32, u32, u32), (u64, u64, Duration)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+        static ENTRY: Cell<((u32, u32, u32), u64)> = const { Cell::new(((0, 0, 0), 0)) };
+    }
+
+    pub fn instr() {
+        INSTRS.set(INSTRS.get() + 1);
+    }
+
+    /// Entering the interpreter: the start of an outermost call, if it is one.
+    /// `at`: the entry, [esp] (a call's return address) and [ebp+4] (the frame's caller's).
+    pub fn enter(at: (u32, u32, u32)) -> bool {
+        if OUTER.get().is_some() {
+            return false;
+        }
+        ENTRY.set((at, INSTRS.get()));
+        CALLS.set(CALLS.get() + 1);
+        OUTER.set(Some(Instant::now()));
+        true
+    }
+
+    pub fn leave(outer: bool, entries: usize) {
+        if !outer {
+            return;
+        }
+        let now = Instant::now();
+        let took = now - OUTER.take().unwrap();
+        BUSY.set(BUSY.get() + took);
+        let (pc, before) = ENTRY.get();
+        BY_ENTRY.with(|m| {
+            let e = m.borrow_mut().entry(pc).or_default().clone();
+            m.borrow_mut()
+                .insert(pc, (e.0 + 1, e.1 + INSTRS.get() - before, e.2 + took));
+        });
+        let start = *WINDOW.get().get_or_insert(now);
+        WINDOW.set(Some(start));
+        let window = now - start;
+        if window >= Duration::from_secs(5) {
+            eprintln!(
+                "interp stats: {:.1} s: {} calls, {} instructions, {:.1} ms busy ({:.2}%), {} distinct entries",
+                window.as_secs_f64(),
+                CALLS.get(),
+                INSTRS.get(),
+                BUSY.get().as_secs_f64() * 1e3,
+                BUSY.get().as_secs_f64() * 100.0 / window.as_secs_f64(),
+                entries
+            );
+            BY_ENTRY.with(|m| {
+                let mut v: Vec<_> = m.borrow_mut().drain().collect();
+                v.sort_by(|a, b| b.1.2.cmp(&a.1.2));
+                let top: Vec<String> = v
+                    .iter()
+                    .take(8)
+                    .map(|((pc, ret, up), (c, i, t))| {
+                        format!(
+                            "{pc:#x} [esp] {ret:#x} [ebp+4] {up:#x}: {c} calls {i} instrs {:.1} ms",
+                            t.as_secs_f64() * 1e3
+                        )
+                    })
+                    .collect();
+                eprintln!("interp stats: top entries: {}", top.join(", "));
+            });
+            INSTRS.set(0);
+            CALLS.set(0);
+            BUSY.set(Duration::ZERO);
+            WINDOW.set(Some(now));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod stats {
+    pub fn on() -> bool {
+        false
+    }
+    pub fn instr() {}
+    pub fn enter(_at: (u32, u32, u32)) -> bool {
+        false
+    }
+    pub fn leave(_outer: bool, _entries: usize) {}
+}
+
 /// A decoded instruction, its bytes (to revalidate the entry: nothing tells us when guest code
 /// is overwritten), and whether a translated block starts at its address.
 #[derive(Clone, Copy)]
@@ -144,9 +247,23 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     if log_on() {
         eprintln!("interp: enter {pc:#x} depth {}", ctx.depth);
     }
+    let outer = stats::on() && {
+        let regs = &ctx.cpu.regs;
+        let read = |a: u32| {
+            if (a as usize) + 4 <= ctx.memory.bytes.len() {
+                ctx.memory.read::<u32>(a)
+            } else {
+                0
+            }
+        };
+        stats::enter((pc, read(regs.esp), read(regs.ebp.wrapping_add(4))))
+    };
     ctx.depth += 1;
     let r = body(ctx, pc);
     ctx.depth -= 1;
+    if outer {
+        stats::leave(true, ENTRIES.with(|e| e.borrow().len()));
+    }
     if log_on() {
         eprintln!("interp: leave to {r:#x}");
     }
@@ -165,6 +282,9 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
             return ctx.dispatch(pc);
         }
         first = false;
+        if stats::on() {
+            stats::instr();
+        }
         let next = instr.next_ip32();
         match step(ctx, &instr) {
             Flow::Next => pc = next,
