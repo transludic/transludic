@@ -1530,6 +1530,11 @@ impl Backend {
                     .blob
                     .get(..4)
                     .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) & 0xffff);
+                // Pixel shader 3.0 does its own fog: the fixed-function fog stage only follows
+                // shaders before 3.0 (Direct3D 9; wined3d likewise).
+                if ver >= 0x0300 {
+                    key.common.fog = 0;
+                }
                 for i in 0..16 {
                     if let Some((ty, fix)) = Self::stage_texture(st, i) {
                         if ver < 0x0200 {
