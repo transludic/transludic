@@ -288,11 +288,21 @@ impl State {
             }
         }
 
-        // Extern modules' too (winapi::dynamic_exports), after winapi's own.
-        for (i, (dll, funcs)) in winapi::dynamic_exports().enumerate() {
+        // Extern modules' too (winapi::dynamic_exports), after winapi's own; then a layer's
+        // (the layout's `layer` lines, see layout::Layer), one function at a time.
+        let layer: Vec<(&str, [&str; 1])> = match &self.layout {
+            Some((l, _)) => l.layer.dynamic_exports().map(|(d, f)| (d, [f])).collect(),
+            None => Vec::new(),
+        };
+        let all = winapi::dynamic_exports()
+            .map(|(dll, funcs)| (dll, funcs))
+            .chain(layer.iter().map(|(dll, f)| (*dll, f.as_slice())));
+        for (i, (dll, funcs)) in all.enumerate() {
+            let dll = &dll;
             if !module.imports.iter().any(|imp| imp.dll == *dll) {
                 continue;
             }
+            // Extern modules' and layers' lists come after winapi's own.
             let is_extern = i >= winapi::DYNAMIC_EXPORTS.len();
             // Extern modules are for programs (--layout) only (doc/extern-builtins.md).
             if is_extern && self.layout.is_none() {

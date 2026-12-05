@@ -12,6 +12,9 @@
 //! a comment. `exe_base <addr>` (before the exe's line) places the exe there instead of its
 //! preferred base, applying its relocations: UnrealTournament.exe prefers 0x10900000, which
 //! would leave the guest memory below it (runtime GUEST_SIZE) mostly unused.
+//!
+//! `layer <file>` names a layer's export list (see `Layer`): builtins provided by a crate other
+//! than winapi, which the program crate depends on.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -55,6 +58,117 @@ pub struct Layout {
     pub bits: u32,
     /// Program-wide builtin addresses, by (dll stem, function).
     pub builtins: HashMap<(String, String), u32>,
+    /// Builtins provided by crates other than winapi (the layout's `layer <file>` lines).
+    pub layer: Layer,
+}
+
+/// Builtins a *layer* provides: a crate outside this repository that implements DLL functions
+/// for one program (a game's private SDK, say), as winapi's modules do for the system's, with
+/// `#[win32_derive::dllexport]`. tc can't read such a crate's export lists as it reads winapi's
+/// (it is built with winapi, not with the layer), so the layer hands them over as a text file,
+/// which the layout names: `layer <file>` (relative to the layout; several lines add up).
+///
+/// The file, one entry per line ('#' starts a comment):
+///
+/// ```text
+/// module <dll> <rust path>     the Rust module with <dll>'s functions, e.g. my_layer::foosdk
+/// static <dll> <function>      a builtin: <rust path>::<function>_stdcall (or _win64)
+/// dynamic <dll> <function>     the same, and a dynamic export of <dll> (see below)
+/// ```
+///
+/// `<dll>` is an import-table name without `.dll`, lowercase; `<function>` is an export name,
+/// `ordinal<N>`, or `<Interface>::<Method>` for a COM method (then the Rust function is
+/// `<rust path>::<Interface>::<Method>_stdcall`, as in winapi).
+///
+/// A listed function is the program's builtin for that import, ahead of an extern module's and
+/// of winapi's own, whatever `--builtins` lists: a layer may provide a DLL winapi doesn't have,
+/// or replace single functions of one it has (the others stay winapi's). `dynamic` entries are
+/// to the DLL what `winapi::DYNAMIC_EXPORTS` is to winapi's: when a module imports the DLL, or
+/// the layout says `dynamic <dll>`, each gets a builtin address although nothing imports it,
+/// registered with `winapi::kernel32::register_export` by the generated `register()` (so
+/// GetProcAddress, or `winapi::com::new_object`, finds it).
+///
+/// Every tc run of a program must read the same list, as it must read the same layout: the
+/// builtins' numbering depends on it. The program crate depends on the layer's crate; a listed
+/// function the crate doesn't have fails that crate's build.
+#[derive(Default)]
+pub struct Layer {
+    /// dll -> the Rust module providing it.
+    pub modules: HashMap<String, String>,
+    /// (dll, function, whether it is a dynamic export), in file order.
+    pub exports: Vec<(String, String, bool)>,
+}
+
+impl Layer {
+    /// Add the entries of a layer file's `text` (`path` is for messages).
+    pub fn parse(&mut self, path: &str, text: &str) -> anyhow::Result<()> {
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap().trim();
+            if line.is_empty() {
+                continue;
+            }
+            let at = format!("{path}:{}", n + 1);
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let &[kind, dll, name] = words.as_slice() else {
+                anyhow::bail!("{at}: expected '<module|static|dynamic> <dll> <name>': {line}");
+            };
+            anyhow::ensure!(
+                dll == stem(dll) && winapi_dll(dll) == dll,
+                "{at}: {dll}: a DLL is named without .dll, lowercase, as winapi names it"
+            );
+            match kind {
+                "module" => {
+                    let ok = name.split("::").all(|seg| {
+                        seg.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                            && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    });
+                    anyhow::ensure!(ok, "{at}: {name}: not a Rust path");
+                    if let Some(old) = self.modules.insert(dll.to_string(), name.to_string()) {
+                        anyhow::ensure!(
+                            old == name,
+                            "{at}: {dll} is provided by {old} already (one layer module per DLL)"
+                        );
+                    }
+                }
+                "static" | "dynamic" => {
+                    anyhow::ensure!(
+                        !self.provides(dll, name),
+                        "{at}: {dll}!{name} is listed twice"
+                    );
+                    self.exports
+                        .push((dll.to_string(), name.to_string(), kind == "dynamic"));
+                }
+                _ => anyhow::bail!("{at}: expected module, static or dynamic: {line}"),
+            }
+        }
+        for (dll, func, _) in &self.exports {
+            anyhow::ensure!(
+                self.modules.contains_key(dll),
+                "{path}: {dll}!{func}: no 'module {dll} <rust path>' line says where it is"
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the layer provides `dll`'s `func`.
+    pub fn provides(&self, dll: &str, func: &str) -> bool {
+        self.exports.iter().any(|(d, f, _)| d == dll && f == func)
+    }
+
+    /// The Rust path of the layer's function for `dll`'s `func` (without the wrapper's
+    /// suffix), if the layer provides it.
+    pub fn rust_path(&self, dll: &str, func: &str) -> Option<String> {
+        self.provides(dll, func)
+            .then(|| format!("{}::{func}", self.modules[dll]))
+    }
+
+    /// The layer's dynamic exports, as (dll, function), in file order.
+    pub fn dynamic_exports(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.exports
+            .iter()
+            .filter(|e| e.2)
+            .map(|(d, f, _)| (d.as_str(), f.as_str()))
+    }
 }
 
 /// The winapi module that provides an import-table DLL name (a stem, e.g. "kernel32"): its
@@ -123,6 +237,7 @@ impl Layout {
         let mut exe_range = 0..0;
         let mut bits = 32;
         let mut exe_base: Option<u32> = None;
+        let mut layer = Layer::default();
         for line in text.lines() {
             let line = line.split('#').next().unwrap().trim();
             if line.is_empty() {
@@ -132,6 +247,14 @@ impl Layout {
             // winapi's dynamic exports for it even though nothing imports it.
             if let Some(dll) = line.strip_prefix("dynamic ") {
                 dynamic.push(stem(dll.trim()));
+                continue;
+            }
+            // "layer <file>": builtins a crate other than winapi provides (see Layer).
+            if let Some(file) = line.strip_prefix("layer ") {
+                let file = dir.join(file.trim()).to_string_lossy().to_string();
+                let text =
+                    std::fs::read_to_string(&file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+                layer.parse(&file, &text)?;
                 continue;
             }
             if let Some(addr) = line.strip_prefix("exe_base ") {
@@ -226,6 +349,7 @@ impl Layout {
             modules,
             bits,
             builtins: HashMap::new(),
+            layer,
         };
         let mut names = BTreeSet::new();
         for m in &layout.modules {
@@ -245,13 +369,25 @@ impl Layout {
                 }
             }
         }
+        // And a layer's (the layout's `layer` lines), under the same condition.
+        for (dll, func) in layout.layer.dynamic_exports() {
+            if names.iter().any(|(d, _)| d == dll) || dynamic.iter().any(|d| d == dll) {
+                names.insert((dll.to_string(), func.to_string()));
+            }
+        }
         for d in &dynamic {
-            if !winapi::dynamic_exports().any(|(dll, _)| dll == d) {
+            if !winapi::dynamic_exports().any(|(dll, _)| dll == d)
+                && !layout.layer.dynamic_exports().any(|(dll, _)| dll == d)
+            {
                 log::warn!(
                     "{path}: dynamic {d}: winapi has no dynamic exports for it (an extern module \
-                     not configured when tc was built? doc/extern-builtins.md)"
+                     not configured when tc was built? doc/extern-builtins.md; a layer's export \
+                     list not named with 'layer <file>'?)"
                 );
             }
+        }
+        for (dll, module) in &layout.layer.modules {
+            log::info!("layer builtins: {dll} ({module})");
         }
         for (dll, dir) in winapi::EXTERN_DIRS {
             log::info!("extern builtins: {dll} ({dir})");
@@ -284,9 +420,10 @@ impl Layout {
 }
 
 impl Layout {
-    /// The program crate's builtin table: every builtin address, mapped to its winapi function
-    /// when `available` lists it ("dll::func") and to a panicking stub otherwise; plus the
-    /// registration of winapi's dynamic exports (functions found through GetProcAddress).
+    /// The program crate's builtin table: every builtin address, mapped to a layer's function
+    /// if one provides it (see `Layer`), else to its winapi function when `available` lists it
+    /// ("dll::func"), and to a panicking stub otherwise; plus the registration of winapi's and
+    /// the layers' dynamic exports (functions found through GetProcAddress).
     pub fn emit_builtins(&self, available: &std::collections::HashSet<String>) -> String {
         let mut v: Vec<(&(String, String), &u32)> = self.builtins.iter().collect();
         v.sort_by_key(|(_, a)| **a);
@@ -305,9 +442,11 @@ impl Layout {
             } else {
                 "_stdcall"
             };
-            // An extern module's function comes first, then winapi's own, then a stub
-            // (doc/extern-builtins.md).
-            if winapi::is_extern_export(dll, func) {
+            // A layer's function comes first (see Layer), then an extern module's
+            // (doc/extern-builtins.md), then winapi's own, then a stub.
+            if let Some(path) = self.layer.rust_path(dll, func) {
+                table.push_str(&format!("({addr:#x}, {path}{suffix} as ContFn),\n"));
+            } else if winapi::is_extern_export(dll, func) {
                 table.push_str(&format!(
                     "({addr:#x}, winapi::ext::{dll}::{func}{suffix} as ContFn),\n"
                 ));
@@ -353,6 +492,17 @@ impl Layout {
                 }
             }
         }
+        // Then a layer's, with the same exception.
+        for (dll, f) in self.layer.dynamic_exports() {
+            let registered = winapi::dynamic_exports().any(|(d, fs)| d == dll && fs.contains(&f));
+            if let Some(addr) = self.builtins.get(&(dll.to_string(), f.to_string()))
+                && !registered
+            {
+                register.push_str(&format!(
+                    "winapi::kernel32::register_export({dll:?}, {f:?}, {addr:#x});\n"
+                ));
+            }
+        }
         // Then every other builtin: a system DLL the program imports from is loaded, as on
         // Windows, so GetModuleHandle finds it (MSVC 7.1's CRT gives up when
         // GetModuleHandle("kernel32.dll") fails), and GetProcAddress finds what it imports and
@@ -363,9 +513,14 @@ impl Layout {
         let mut modules = std::collections::BTreeSet::new();
         for ((dll, func), addr) in &v {
             modules.insert(dll.as_str());
-            let registered =
-                winapi::dynamic_exports().any(|(d, fs)| d == dll && fs.contains(&func.as_str()));
-            let implemented = winapi::is_extern_export(dll, func)
+            let registered = winapi::dynamic_exports()
+                .any(|(d, fs)| d == dll && fs.contains(&func.as_str()))
+                || self
+                    .layer
+                    .dynamic_exports()
+                    .any(|(d, f)| d == dll && f == func);
+            let implemented = self.layer.provides(dll, func)
+                || winapi::is_extern_export(dll, func)
                 || available.contains(&format!("{dll}::{func}"));
             if !registered && implemented {
                 register.push_str(&format!(
@@ -447,6 +602,7 @@ mod tests {
             modules: vec![],
             bits: 32,
             builtins,
+            layer: Layer::default(),
         };
         let available = ["kernel32::GetModuleHandleA".to_string()].into();
         let out = layout.emit_builtins(&available);
@@ -460,5 +616,117 @@ mod tests {
         assert!(register.contains("register_module(\"theseusnodll\")"));
         // The unimplemented ones still have their (panicking) stubs in the table.
         assert!(out.contains("stubs::kernel32__TheseusNoSuchFunction"));
+    }
+
+    const LAYER: &str = "\
+# a layer providing foosdk.dll, and one function of user32
+module foosdk my_layer::foosdk
+static foosdk ordinal1
+dynamic foosdk IFoo::Bar   # a COM method
+dynamic foosdk IFoo::Baz
+module user32 my_layer::pump
+static user32 PeekMessageA
+";
+
+    fn layout(layer: Layer, builtins: &[(&str, &str)]) -> Layout {
+        let names: BTreeSet<(String, String)> = builtins
+            .iter()
+            .map(|(d, f)| (d.to_string(), f.to_string()))
+            .collect();
+        Layout {
+            modules: Vec::new(),
+            bits: 32,
+            builtins: names
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| (k, BUILTIN_BASE + i as u32))
+                .collect(),
+            layer,
+        }
+    }
+
+    #[test]
+    fn layer_file() {
+        let mut layer = Layer::default();
+        layer.parse("test.exports", LAYER).unwrap();
+        assert_eq!(layer.modules["foosdk"], "my_layer::foosdk");
+        assert!(layer.provides("foosdk", "ordinal1"));
+        assert!(!layer.provides("user32", "PeekMessageW"));
+        assert_eq!(
+            layer.rust_path("foosdk", "IFoo::Bar").as_deref(),
+            Some("my_layer::foosdk::IFoo::Bar")
+        );
+        assert_eq!(
+            layer.dynamic_exports().collect::<Vec<_>>(),
+            [("foosdk", "IFoo::Bar"), ("foosdk", "IFoo::Baz")]
+        );
+        for bad in [
+            "static foosdk ordinal1",                             // no module line
+            "module FooSdk.dll my_layer::foosdk",                 // not a stem
+            "module foosdk my-layer::foosdk",                     // not a Rust path
+            "module foosdk a::b\nmodule foosdk a::c",             // two providers
+            "module foosdk a\nstatic foosdk f\ndynamic foosdk f", // twice
+            "module foosdk",                                      // too few words
+            "export foosdk f",                                    // unknown kind
+        ] {
+            assert!(Layer::default().parse("bad", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn layer_builtins() {
+        let mut layer = Layer::default();
+        layer.parse("test.exports", LAYER).unwrap();
+        let l = layout(
+            layer,
+            &[
+                ("foosdk", "IFoo::Bar"),
+                ("foosdk", "IFoo::Baz"),
+                ("foosdk", "ordinal1"),
+                ("foosdk", "ordinal2"),
+                ("user32", "PeekMessageA"),
+                ("user32", "PeekMessageW"),
+            ],
+        );
+        // winapi "has" all of user32 here, and even the layer's ordinal1: the layer still wins.
+        let have = [
+            "user32::PeekMessageA",
+            "user32::PeekMessageW",
+            "foosdk::ordinal1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let out = l.emit_builtins(&have);
+        for line in [
+            "(0xfafb0000, my_layer::foosdk::IFoo::Bar_stdcall as ContFn),",
+            "(0xfafb0001, my_layer::foosdk::IFoo::Baz_stdcall as ContFn),",
+            "(0xfafb0002, my_layer::foosdk::ordinal1_stdcall as ContFn),",
+            // Not listed by the layer, not in winapi: a stub.
+            "(0xfafb0003, stubs::foosdk__ordinal2 as ContFn),",
+            "(0xfafb0004, my_layer::pump::PeekMessageA_stdcall as ContFn),",
+            // The DLL's other functions stay winapi's.
+            "(0xfafb0005, winapi::user32::PeekMessageW_stdcall as ContFn),",
+            "winapi::kernel32::register_export(\"foosdk\", \"IFoo::Bar\", 0xfafb0000);",
+            "winapi::kernel32::register_export(\"foosdk\", \"IFoo::Baz\", 0xfafb0001);",
+        ] {
+            assert!(out.contains(line), "missing {line} in:\n{out}");
+        }
+        // Every implemented builtin is a GetProcAddress export once (the layer's static ones
+        // too), the unimplemented one is not.
+        assert!(out.contains("register_export(\"foosdk\", \"ordinal1\", 0xfafb0002);"));
+        assert!(out.contains("register_export(\"user32\", \"PeekMessageA\", 0xfafb0004);"));
+        assert!(!out.contains("register_export(\"foosdk\", \"ordinal2\""));
+        assert_eq!(out.matches("register_export").count(), 5, "{out}");
+    }
+
+    #[test]
+    fn no_layer_is_as_before() {
+        let l = layout(Layer::default(), &[("user32", "PeekMessageA")]);
+        let have = ["user32::PeekMessageA".to_string()].into_iter().collect();
+        let out = l.emit_builtins(&have);
+        assert!(out.contains("(0xfafb0000, winapi::user32::PeekMessageA_stdcall as ContFn),"));
+        assert!(!out.contains("my_layer"));
+        assert_eq!(out.matches("register_export").count(), 1, "{out}");
     }
 }
