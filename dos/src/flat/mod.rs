@@ -17,7 +17,8 @@
 //!
 //! Memory: the guest's first megabyte is real-mode memory (IVT, BIOS data, the PSP and
 //! environment, conventional memory for DPMI 0100h, the VGA window at 0xa0000). The program's
-//! objects follow at 4 MB (tc's LE_LOAD_BASE), then the extended-memory heap (DPMI 0501h).
+//! objects follow at 4 MB (tc's LE_LOAD_BASE), then the extended-memory heap (DPMI 0501h), from
+//! 8 MB or the end of the objects if that is higher.
 
 mod bios;
 mod dpmi;
@@ -79,7 +80,7 @@ pub struct State {
     pub pm_vectors: Vec<(u16, u32)>,
     pub dos_mem: dpmi::Arena,
     pub heap: dpmi::Arena,
-    pub next_selector: u16,
+    pub selectors: dpmi::Selectors,
     pub files: files::Files,
     pub hw: hw::Hardware,
     pub vga: vga::Vga,
@@ -96,7 +97,7 @@ pub struct State {
 
 impl State {
     fn new() -> Self {
-        let heap_end = HEAP_MAX.min(runtime::GUEST_SIZE as u32 - 0x10_0000);
+        let heap_end = heap_end();
         State {
             pm_vectors: (0..256)
                 .map(|n| {
@@ -112,7 +113,7 @@ impl State {
                 .collect(),
             dos_mem: dpmi::Arena::new(DOS_ARENA.0, DOS_ARENA.1, 16, DOS_GUARD),
             heap: dpmi::Arena::new(HEAP_START, heap_end, 0x1000, 0),
-            next_selector: 0x200,
+            selectors: dpmi::Selectors::new(),
             files: files::Files::new(),
             hw: hw::Hardware::default(),
             vga: vga::Vga::new(),
@@ -124,6 +125,21 @@ impl State {
             exit_code: None,
         }
     }
+}
+
+fn heap_end() -> u32 {
+    HEAP_MAX.min(runtime::GUEST_SIZE as u32 - 0x10_0000)
+}
+
+/// The extended-memory heap's range for a program whose objects end at `image_top`: from
+/// HEAP_START, or the first page after the image if that is higher (empty if it reaches `end`).
+fn heap_range(image_top: u32, end: u32) -> (u32, u32) {
+    let start = HEAP_START.max(
+        image_top
+            .checked_next_multiple_of(0x1000)
+            .unwrap_or(u32::MAX),
+    );
+    (start.min(end), end)
 }
 
 /// Log a function the emulation doesn't have, once per name.
@@ -201,9 +217,17 @@ fn default_timer(ctx: &mut Context) -> Cont {
 }
 
 /// Run a translated flat DOS program. `exe_path` is its DOS path (for the environment block);
-/// the command line comes from THESEUS_CMDLINE.
+/// the command line comes from THESEUS_CMDLINE. The window is titled by THESEUS_TITLE, else
+/// the program's name (DUKE3D for C:\DUKE3D\DUKE3D.EXE); see run_titled.
 pub fn run(exe: &'static EXEData, exe_path: &str) {
+    run_titled(exe, exe_path, "");
+}
+
+/// As `run`, with the window titled `title` (unless THESEUS_TITLE overrides it; "" for the
+/// program's name).
+pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     host::init();
+    state().vga.title = window_title(host::env_var("THESEUS_TITLE"), title, exe_path);
     runtime::set_tsc_source(|| host::host().time_ns());
     #[cfg(not(target_family = "wasm"))]
     if let Some(secs) = std::env::var("THESEUS_EXIT_AFTER")
@@ -259,6 +283,10 @@ pub fn run(exe: &'static EXEData, exe_path: &str) {
         .max()
         .unwrap_or(0);
     memory.write::<u32>(PSP + 0x5c, top);
+    // The heap starts above the image (objects and BSS), which may reach past HEAP_START.
+    let (heap_start, heap_end) = heap_range(top, heap_end());
+    state().heap = dpmi::Arena::new(heap_start, heap_end, 0x1000, 0);
+    log::info!("dos: image ends at {top:#x}; heap {heap_start:#x}-{heap_end:#x}");
 
     runtime::dos::set_seg_base(SEL_PSP, PSP);
     runtime::dos::set_seg_base(SEL_ENV, ENV);
@@ -319,6 +347,24 @@ fn max_call_depth() -> u32 {
         200
     } else {
         u32::MAX
+    }
+}
+
+/// The window's title: THESEUS_TITLE, else the title the program crate gave, else the
+/// program's file name without its extension.
+fn window_title(env: Option<String>, given: &str, exe_path: &str) -> String {
+    if let Some(t) = env.filter(|t| !t.is_empty()) {
+        return t;
+    }
+    if !given.is_empty() {
+        return given.to_string();
+    }
+    let name = exe_path.rsplit(['\\', '/', ':']).next().unwrap_or(exe_path);
+    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    if stem.is_empty() {
+        "Theseus".into()
+    } else {
+        stem.to_string()
     }
 }
 
@@ -398,11 +444,16 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool) {
     ctx.cpu.regs.ds = SEL_DATA;
     ctx.cpu.regs.es = SEL_DATA;
     ctx.cpu_loop(Cont(Context::enter_func, handler), esp);
-    // Software interrupts return their results in registers; hardware ones change nothing.
+    // Software interrupts return their results in the general registers and flags, but the
+    // caller's segment registers are its own: `int` doesn't change them (the flat ds/es above
+    // are only the handler's), so they come back as they were. Hardware ones change nothing.
     if hw {
         ctx.cpu.regs = saved_regs;
         ctx.cpu.flags = saved_flags;
         ctx.cpu.fpu = saved_fpu;
+    } else {
+        ctx.cpu.regs.ds = saved_regs.ds;
+        ctx.cpu.regs.es = saved_regs.es;
     }
     runtime::dos::set_if(saved_if);
 }
@@ -503,7 +554,7 @@ pub fn deliver_pending(ctx: &mut Context) {
         }
         let mut st = state();
         st.in_irq = false;
-        st.hw.pic.end_of_interrupt(irq);
+        st.hw.irq_returned(irq);
     }
     DELIVERING.store(0, Ordering::Relaxed);
     hw::update_ticker(&state().hw);
@@ -541,4 +592,36 @@ pub fn stack_trail(ctx: &Context) -> Vec<u32> {
         at += 4;
     }
     trail
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles() {
+        let exe = "C:\\DUKE3D\\DUKE3D.EXE";
+        assert_eq!(window_title(None, "Duke Nukem 3D", exe), "Duke Nukem 3D");
+        assert_eq!(window_title(None, "", exe), "DUKE3D");
+        assert_eq!(window_title(Some("X".into()), "Duke Nukem 3D", exe), "X");
+        assert_eq!(window_title(Some(String::new()), "", "GAME.EXE"), "GAME");
+        assert_eq!(window_title(None, "", ""), "Theseus");
+    }
+
+    #[test]
+    fn heap_above_image() {
+        let end = 0x380_0000;
+        // A small image (Duke's ends at ~0x6c6000): the heap starts at HEAP_START as before.
+        assert_eq!(heap_range(0x6c6000, end), (HEAP_START, end));
+        // A large one: the first page after it.
+        assert_eq!(heap_range(0x90_0001, end), (0x90_1000, end));
+        assert_eq!(heap_range(0x90_0000, end), (0x90_0000, end));
+        // Past the end: an empty heap, not start > end.
+        assert_eq!(heap_range(0x400_0000, end), (end, end));
+        assert_eq!(heap_range(u32::MAX, end), (end, end));
+        let (s, e) = heap_range(u32::MAX, end);
+        let mut a = dpmi::Arena::new(s, e, 0x1000, 0);
+        assert_eq!(a.total(), 0);
+        assert_eq!(a.alloc(1), None);
+    }
 }

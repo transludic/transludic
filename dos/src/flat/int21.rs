@@ -383,7 +383,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                     ok(ctx);
                 }
                 None => {
-                    ctx.cpu.regs.ebx = state().heap.largest_free() / 16;
+                    ctx.cpu.regs.ebx = state().heap.largest_alloc() / 16;
                     err(ctx, 8);
                 }
             }
@@ -396,14 +396,26 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 err(ctx, 9);
             }
         }
-        // Resize: the program's own block (es = the PSP) always fits.
+        // Resize memory (selector es) to ebx paragraphs. The program's own block (es = the
+        // PSP or the flat selectors: Watcom's startup and heap pass its data selector) always
+        // fits; a block from 48h grows or shrinks in place, else fails with error 8 and ebx =
+        // the most it can have.
         0x4a => {
-            log::debug!(
-                "dos: resize es={:x} to {:#x} paragraphs/pages",
-                ctx.get_sreg(0),
-                ctx.cpu.regs.ebx
-            );
-            ok(ctx)
+            let sel = ctx.get_sreg(0);
+            let paras = ctx.cpu.regs.ebx;
+            log::debug!("dos: resize es={sel:x} to {paras:#x} paragraphs/pages");
+            if matches!(sel, SEL_PSP | super::SEL_DATA | super::SEL_CODE) {
+                ok(ctx);
+            } else {
+                match dpmi::dos_resize(sel, paras) {
+                    Ok(()) => ok(ctx),
+                    Err(Some(max)) => {
+                        ctx.cpu.regs.ebx = max;
+                        err(ctx, 8);
+                    }
+                    Err(None) => err(ctx, 9),
+                }
+            }
         }
         // Exec: no other programs.
         0x4b => {
@@ -424,15 +436,12 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 let pattern = ctx.memory.read_str(ds.wrapping_add(edx));
                 let attrs = ctx.cpu.regs.get_cx();
                 let mut st = state();
-                let (dir, pat) = match pattern.rsplit_once(['\\', '/', ':']) {
-                    Some((d, p)) => (d.to_string(), p.to_string()),
-                    None => (String::new(), pattern.clone()),
-                };
-                let host_dir = st.files.host_path(&dir);
+                let (dir, pat) = files::split_search(&pattern);
+                let host_dir = st.files.host_path(dir);
                 let mut entries: Vec<host::fs::DirEntry> = host::fs::read_dir(&host_dir)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|e| files::wildcard(&pat, &e.name))
+                    .filter(|e| files::wildcard(pat, &e.name))
                     .filter(|e| !e.is_dir || attrs & 0x10 != 0)
                     .filter(|e| e.name.len() <= 12)
                     .collect();

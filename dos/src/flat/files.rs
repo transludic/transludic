@@ -197,6 +197,15 @@ impl Handle {
 }
 
 /// DOS wildcard match ("*.MAP", "DUKE*.*", "GAME?.SAV"), case-insensitive.
+/// Split a find-first pattern into its directory, keeping the trailing separator (`\*.*` is
+/// the root, `C:\*.SAV` too, `C:*.SAV` the current directory), and the name pattern.
+pub fn split_search(pattern: &str) -> (&str, &str) {
+    match pattern.rfind(['\\', '/', ':']) {
+        Some(i) => pattern.split_at(i + 1),
+        None => ("", pattern),
+    }
+}
+
 pub fn wildcard(pattern: &str, name: &str) -> bool {
     let split = |s: &str| -> (String, String) {
         let s = s.to_ascii_uppercase();
@@ -233,4 +242,28 @@ pub fn wildcard(pattern: &str, name: &str) -> bool {
         return true;
     }
     part(&pn, &nn) && part(&pe, &ne)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_first_split() {
+        let mut f = Files::new();
+        f.cwd = "DUKE3D".into();
+        let dir = |p: &str| f.components(split_search(p).0);
+        assert_eq!(split_search("*.CFG"), ("", "*.CFG"));
+        assert_eq!(dir("*.CFG"), ["DUKE3D"]);
+        assert_eq!(split_search("\\*.*"), ("\\", "*.*"));
+        assert!(dir("\\*.*").is_empty());
+        assert_eq!(split_search("C:\\*.SAV"), ("C:\\", "*.SAV"));
+        assert!(dir("C:\\*.SAV").is_empty());
+        assert_eq!(split_search("C:*.SAV"), ("C:", "*.SAV"));
+        assert_eq!(dir("C:*.SAV"), ["DUKE3D"]);
+        assert_eq!(split_search("C:\\GAMES\\*.SAV"), ("C:\\GAMES\\", "*.SAV"));
+        assert_eq!(dir("C:\\GAMES\\*.SAV"), ["GAMES"]);
+        assert_eq!(dir("SUB/*.DMO"), ["DUKE3D", "SUB"]);
+        assert_eq!(dir("..\\*.*"), Vec::<String>::new());
+    }
 }

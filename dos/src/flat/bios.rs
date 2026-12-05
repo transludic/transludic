@@ -451,6 +451,19 @@ impl Mouse {
         self.y = (self.y + dy).clamp(self.range_y.0, self.range_y.1);
     }
 
+    /// int 33h 07h/08h: the range of x (or y), the bounds in either order; the pointer moves
+    /// into it.
+    pub fn set_range(&mut self, vertical: bool, a: i32, b: i32) {
+        let range = (a.min(b), a.max(b));
+        if vertical {
+            self.range_y = range;
+            self.y = self.y.clamp(range.0, range.1);
+        } else {
+            self.range_x = range;
+            self.x = self.x.clamp(range.0, range.1);
+        }
+    }
+
     pub fn button(&mut self, index: usize, down: bool) {
         let bit = 1 << index;
         if down {
@@ -500,17 +513,13 @@ pub fn int33(ctx: &mut Context) {
             ctx.cpu.regs.set_cx(x as u16);
             ctx.cpu.regs.set_dx(y as u16);
         }
-        0x0007 => {
-            m.range_x = (
+        // Horizontal/vertical range: cx and dx in either order, as the real drivers take them.
+        0x0007 | 0x0008 => {
+            let (a, b) = (
                 ctx.cpu.regs.get_cx() as i16 as i32,
                 ctx.cpu.regs.get_dx() as i16 as i32,
-            )
-        }
-        0x0008 => {
-            m.range_y = (
-                ctx.cpu.regs.get_cx() as i16 as i32,
-                ctx.cpu.regs.get_dx() as i16 as i32,
-            )
+            );
+            m.set_range(ax == 8, a, b);
         }
         // Motion counters since the last call.
         0x000b => {
@@ -533,5 +542,29 @@ pub fn int33(ctx: &mut Context) {
             drop(st);
             todo_once(format!("int 33h {ax:04x}h"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_range_either_order() {
+        let mut m = Mouse::default();
+        // Reversed bounds (min > max): stored ordered, and motion doesn't panic.
+        m.set_range(false, 600, 100);
+        assert_eq!(m.range_x, (100, 600));
+        m.set_range(true, 150, -50);
+        assert_eq!(m.range_y, (-50, 150));
+        m.motion(10_000, -10_000);
+        assert_eq!((m.x, m.y), (600, -50));
+        m.motion(-10_000, 10_000);
+        assert_eq!((m.x, m.y), (100, 150));
+        // Mickeys count the full motion regardless of the range.
+        assert_eq!(m.mickeys, (0, 0));
+        // A new range pulls the pointer into it.
+        m.set_range(false, 200, 300);
+        assert_eq!(m.x, 200);
     }
 }
