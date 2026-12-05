@@ -80,10 +80,7 @@ async function run(start: StartMessage) {
   }
   const begin = performance.now();
   diag("worker run", { name, files: start.files?.length });
-  // A hosted build (config.ts) has the modules where it says; the dev server, in exe/.
-  const exe = EXE_BASE
-    ? await import(/* @vite-ignore */ new URL(`${EXE_BASE}${name}/${name}.js`, self.location.href).href)
-    : await import(`./exe/${name}/${name}.js`);
+  const exe = await importGlue(name);
   diag("glue imported");
   // The compiled module, kept from the module's own init to hand to the program's thread
   // workers. (Its URL is the glue's: built here, the bundler would make every program's a
@@ -156,6 +153,13 @@ async function wasmResponse(name: string): Promise<Response> {
   return new Response(counted, { headers: { "Content-Type": "application/wasm" } });
 }
 
+/** The program's JavaScript glue: where a hosted build (config.ts) has it, else in exe/. */
+function importGlue(name: string): Promise<any> {
+  return EXE_BASE
+    ? import(/* @vite-ignore */ new URL(`${EXE_BASE}${name}/${name}.js`, self.location.href).href)
+    : import(`./exe/${name}/${name}.js`);
+}
+
 /** A guest thread's worker (threads/PLAN.md): the same module on the same memory, running the
  * closure the program's spawn_thread sent. Its calls to the page go straight to the page (and
  * its file calls to its own port to the file worker); its clock is the program worker's. */
@@ -170,7 +174,7 @@ async function runThread(start: ThreadStart) {
   let last = 0;
   performance.now = () => (last = Math.max(last, now() + shift - (paused ? paused[0]! : 0)));
   Object.defineProperty(performance, "timeOrigin", { value: origin });
-  const exe = await import(`./exe/${name}/${name}.js`);
+  const exe = await importGlue(name);
   // Its own shadow stack (1 MB, as the program worker's) and TLS block, in the shared memory.
   const wasm = exe.initSync({ module, memory, thread_stack_size: THREAD_STACK });
   [program, programMemory] = [exe, memory];

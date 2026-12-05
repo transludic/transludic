@@ -13,13 +13,13 @@ import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
+import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_DUKE, SHIP_RA, SHIP_UT } from "./config.js";
+import { StartScreen } from "./start.js";
+import { diag, installDiag } from "./diag.js";
 import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
-import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_RA, SHIP_UT } from "./config.js";
-import { StartScreen } from "./start.js";
-import { diag, installDiag } from "./diag.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -1145,11 +1145,12 @@ const PROGRAMS = new Map<string, Program>([
   // Duke Nukem 3D shareware 1.3D (deusex-web/duke3d): DOS/4GW, translated whole; C:\ is
   // public/duke (the 17 files of 3dduke13.zip's DN3DSW13.SHR and a DUKE3D.CFG), listed in
   // duke-index.json. The guest is 64 MB (build-wasm.sh).
-  ["duk_prog", {
+  ...(SHIP_DUKE ? [["duk_prog", {
+    title: "Duke Nukem 3D (shareware)",
     files: tree("duke"),
     memory: [96, 256],
     env: [["THESEUS_CWD", "DUKE3D"]],
-  }],
+  }] as [string, Program]] : []),
   // Test programs, for the dev server.
   ...(HOSTED ? [] : [
     ...["mine", "basicdd", "winapi", "bench", "benchfn", "benchfnt", "pathsf", "threadsf"].map((n): [string, Program] => [n, {}]),
@@ -1271,8 +1272,8 @@ async function main() {
   // The game stopped by an error (a trap, a panic): the worker's own console isn't the page's.
   diag("memory", { mb: memory.buffer.byteLength >> 20 });
   worker.onerror = (e) => {
-    host.endThreads();
     diag("worker.onerror", { msg: e.message, at: `${e.filename}:${e.lineno}` });
+    host.endThreads();
     console.error(`worker: ${e.message}`);
     telemetry?.error(`worker: ${e.message}`, { at: `${e.filename}:${e.lineno}` });
   };

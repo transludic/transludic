@@ -9,6 +9,7 @@ interface ImportMetaEnv {
   readonly VITE_THESEUS_DIAG?: string;
   readonly VITE_THESEUS_SHIP_RA?: string;
   readonly VITE_THESEUS_SHIP_UT?: string;
+  readonly VITE_THESEUS_SHIP_DUKE?: string;
 }
 interface ImportMeta {
   readonly env: ImportMetaEnv;

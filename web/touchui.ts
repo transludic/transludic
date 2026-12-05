@@ -35,7 +35,7 @@
 // A Keyboard chip brings up the soft keyboard (a hidden text field) and types what it sends as
 // the program's keys: names (Deus Ex's save names), codes on keypads, the console.
 
-import { HOSTED, SHIP_UT } from "./config.js";
+import { HOSTED, SHIP_DUKE, SHIP_UT } from "./config.js";
 import type { PadAction, PadSink } from "./gamepad.js";
 
 /** Where the controls' input goes: the program's keys and mouse buttons, as for a gamepad. While
@@ -166,7 +166,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   // are keyboard only, so the controls stay up in them: the stick's y axis moves through a menu,
   // Enter picks, Menu (Escape) backs out. Menu sliders and toggles take Left/Right, which the stick
   // only sends with "Stick: turn" (the page can't see whether a menu is up).
-  duk_prog: {
+  ...(SHIP_DUKE ? { duk_prog: {
     stick: {
       keys: ["ArrowUp", "ArrowDown", "Comma", "Period"],
       turn: ["ArrowLeft", "ArrowRight"],
@@ -186,7 +186,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
     ],
-  },
+  } } : {}),
 };
 
 /** Look speed (a factor on the layout's `look`): ?looksens=, else the player's choice (⋯ menu),
