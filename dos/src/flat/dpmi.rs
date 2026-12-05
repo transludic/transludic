@@ -27,8 +27,12 @@ impl Arena {
         }
     }
 
-    fn round(&self, size: u32) -> u32 {
-        size.max(1).div_ceil(self.align) * self.align
+    /// A block's size in the arena for `size` bytes: rounded up to the alignment, plus the
+    /// guard. None if that doesn't fit in 32 bits.
+    fn block_size(&self, size: u32) -> Option<u32> {
+        size.max(1)
+            .checked_next_multiple_of(self.align)?
+            .checked_add(self.guard)
     }
 
     /// The gaps between blocks: (address, size).
@@ -48,7 +52,7 @@ impl Arena {
     }
 
     pub fn alloc(&mut self, size: u32) -> Option<u32> {
-        let size = self.round(size) + self.guard;
+        let size = self.block_size(size)?;
         let (addr, _) = self.gaps().into_iter().find(|&(_, s)| s >= size)?;
         let i = self.used.partition_point(|&(a, _)| a < addr);
         self.used.insert(i, (addr, size));
@@ -78,10 +82,10 @@ impl Arena {
     pub fn resize(&mut self, addr: u32, size: u32) -> Option<u32> {
         let user = addr;
         let addr = addr.wrapping_sub(self.guard);
-        let size = self.round(size) + self.guard;
+        let size = self.block_size(size)?;
         let i = self.used.iter().position(|&(a, _)| a == addr)?;
         let limit = self.used.get(i + 1).map_or(self.end, |&(a, _)| a);
-        if addr + size <= limit {
+        if size <= limit - addr {
             self.used[i].1 = size;
             return Some(user);
         }
@@ -531,7 +535,7 @@ fn clear(ctx: &mut Context, addr: u32, size: u32) {
 /// int 21h 48h-4Ah under DOS/4GW: allocate memory in paragraphs; the "segment" is a selector
 /// whose base is the block.
 pub fn dos_alloc(ctx: &mut Context, paras: u32) -> Option<u16> {
-    let size = paras * 16;
+    let size = paras.checked_mul(16)?;
     let addr = state().heap.alloc(size)?;
     clear(ctx, addr, size);
     runtime::note_guest_top(addr + size);
@@ -549,4 +553,26 @@ pub fn dos_free(sel: u16) -> bool {
 
 pub fn flat_selectors() -> (u16, u16) {
     (SEL_CODE, SEL_DATA)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arena_huge_requests_fail() {
+        let mut a = Arena::new(0x80_0000, 0x380_0000, 0x1000, 0);
+        assert_eq!(a.alloc(u32::MAX), None);
+        assert_eq!(a.alloc(u32::MAX - 0xffe), None);
+        let mut g = Arena::new(0x10000, 0x9f000, 16, 0x1000);
+        assert_eq!(g.alloc(u32::MAX - 0x10), None);
+        assert_eq!(g.alloc(u32::MAX - 0x1000), None);
+        let b = g.alloc(0x100).unwrap();
+        assert_eq!(g.resize(b, u32::MAX), None);
+        assert_eq!(g.size_of(b), Some(0x100));
+        // Ordinary requests still work.
+        assert_eq!(a.alloc(1), Some(0x80_0000));
+        assert_eq!(a.alloc(0x1001), Some(0x80_1000));
+        assert_eq!(a.alloc(0), Some(0x80_3000));
+    }
 }
