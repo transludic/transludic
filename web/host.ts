@@ -156,7 +156,7 @@ class MessageQueue implements PadSink {
         this.finger = e.pointerId;
         this.fingerAt = [e.clientX, e.clientY];
         const pos = canvasPos(dom, e.clientX, e.clientY);
-        this.touch(() => this.pointerTo(...pos, true), 0);
+        if (this.touchLook === undefined || this.lookTapsMove) this.touch(() => this.pointerTo(...pos, true), 0);
         this.lookAt = [e.clientX, e.clientY];
         const press = setTimeout(() => {
           // (Looking (touchLook): a finger held still doesn't press; Fire is a button.)
@@ -323,6 +323,11 @@ class MessageQueue implements PadSink {
   private tap: { from: [number, number]; moved: boolean; held: boolean; press: number } | undefined;
   /** Whether a second finger on the game's canvas sends Escape. */
   secondFingerEscape = true;
+  /** While looking (touchLook), a finger that lands moves the game's cursor under it first (a cursor the
+   * game draws from motion it doesn't turn by: Deus Ex). False where that motion would turn the view
+   * (Blood Money: its cursor and camera both take DirectInput's motion): a tap then clicks where the
+   * cursor is. Set by the on-screen controls (touchui.ts). */
+  lookTapsMove = true;
   /** A finger that moves holds the left button from where it landed (Program.dragPresses), so a
    * drag drags at once (a strategy game's selection box) instead of only moving the cursor. */
   dragPresses = false;

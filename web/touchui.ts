@@ -45,6 +45,8 @@ import type { PadAction, PadSink } from "./gamepad.js";
 export interface TouchSink extends PadSink {
   secondFingerEscape: boolean;
   touchLook: number | undefined;
+  /** Play mode's taps move the game's cursor first (host.ts MessageQueue.lookTapsMove). */
+  lookTapsMove: boolean;
   look(dx: number, dy: number): void;
   /** Shapes a looking finger's motion (dx, dy page px at event time t, ms) before `look`: the
    * acceleration curve and the layout's `lookY`. */
@@ -107,6 +109,9 @@ export interface TouchLayout {
   /** The least time a button or the Back chip holds its key or mouse button down, ms (at least
    * MIN_PRESS_MS): Blood Money's menus miss shorter presses. */
   press?: number;
+  /** In Play mode a tap clicks where the game's cursor is, without moving it there first: the
+   * program's camera turns by the motion that would move it (Blood Money). */
+  playTapsStay?: boolean;
 }
 
 export const LAYOUTS: Record<string, TouchLayout> = {
@@ -167,7 +172,9 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   // wheel moves through menus, Escape is the in-game menu and Return confirms. The stick walks (a
   // lean past a third holds the key; no pulses, which would stop and start 47's walk) and runs at
   // the rim. Run and Sneak toggle. It starts in Mouse mode: the front end is menus, tapped like a
-  // mouse (the game's cursor follows the mouse); taps also page the mission dialogs in Play mode.
+  // mouse (user32 puts the cursor, which the game draws from DirectInput's motion, under the
+  // finger). The camera takes the same motion, so in Play mode a tap clicks where the cursor is
+  // without moving it (`playTapsStay`); mission dialogs page by taps in Mouse mode.
   hbm_prog: {
     stick: { keys: ["KeyW", "KeyS", "KeyA", "KeyD"], runKey: "ShiftLeft" },
     back: "Escape",
@@ -175,6 +182,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     keyboard: true, // the profile name
     start: "mouse",
     press: 150,
+    playTapsStay: true,
     lookStick: true,
     buttons: [
       { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true }, // FireWeapon
@@ -551,6 +559,7 @@ export class TouchControls {
     if (this.layout.keyboard) this.addKeyboard();
     document.body.appendChild(this.root);
     this.sink.secondFingerEscape = false;
+    this.sink.lookTapsMove = !this.layout.playTapsStay;
     this.setPlaying(this.layout.start !== "mouse");
     // Whatever the controls hold is let go when the page can't see the fingers any more (and when
     // the program pauses: host.ts calls release).
