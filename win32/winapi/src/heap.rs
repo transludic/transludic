@@ -97,6 +97,33 @@ impl Heap {
         (header & !SLACK) - 4 - (header & SLACK)
     }
 
+    /// Bytes reserved (all segments), free (the free list and the bins), and the end of the
+    /// highest block handed out (THESEUS_MEMSTAT, memstat.rs).
+    pub fn stats(&self) -> (u32, u32, u32) {
+        let f = self.freelist.borrow();
+        let free = f.nodes.iter().map(|n| n.size).sum::<u32>()
+            + f.bins.iter().map(|(s, v)| s * v.len() as u32).sum::<u32>();
+        (f.size, free, f.top)
+    }
+
+    /// The heap's segments with the bytes free in each (THESEUS_MEMSTAT; bins not counted).
+    pub fn segments(&self) -> Vec<(std::ops::Range<u32>, u32)> {
+        let f = self.freelist.borrow();
+        self.segments
+            .borrow()
+            .iter()
+            .map(|r| {
+                let free = f
+                    .nodes
+                    .iter()
+                    .filter(|n| r.contains(&n.addr))
+                    .map(|n| n.size)
+                    .sum();
+                (r.clone(), free)
+            })
+            .collect()
+    }
+
     /// What the heap was created as (for diagnostics).
     pub fn desc(&self) -> &str {
         &self.desc
