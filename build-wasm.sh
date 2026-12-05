@@ -83,6 +83,9 @@ for package in $packages; do
         path=$out_dir/${file}/${file}_bg.wasm
         if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
     fi
+    # No zero-fill of .bss (the guest memory) at startup: the page's memory is always new, so
+    # already zero, and the fill made every guest page resident (web/wasm_bss.py).
+    python3 -I web/wasm_bss.py $out_dir/${file}/${file}_bg.wasm
     echo "$file: wasm memory minimum and maximum (MB): $(python3 -I web/wasm_memory.py $out_dir/$file/${file}_bg.wasm)"
 done
 
