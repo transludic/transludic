@@ -26,6 +26,9 @@ wasm = ["dep:wee_alloc"]
 # native-only (memory.rs: a compile error on wasm32, whose largest guest is 1 GB).
 guest-3g = []
 guest-2g = []
+# Halo (deusex-web halo/NOTES.md): its game state is at a fixed 0x4BAD0000-0x4D610000. 1280 MB
+# is still a wasm32 static array (below 2 GB).
+guest-1280m = []
 guest-1g = []
 guest-768m = []
 guest-512m = []
@@ -33,6 +36,11 @@ guest-384m = []
 guest-256m = []
 guest-128m = []
 guest-64m = []
+# Guest addresses fold into the low 512 MB (offset = address & 0x1FFFFFFF, memory.rs fold), so a
+# program with a fixed range above the guest (Halo's 0x4BAD0000-) needs only a 512 MB guest; the
+# allocator keeps two live ranges from folding onto one another (mapping.rs). Costs an AND per
+# access. Use with guest-512m or below.
+guest-fold = []
 null_page_check = []
 # Segment bases for string instructions in protected mode (dos.rs SEG_BASES): only flat DOS
 # programs' extenders hand out selectors with nonzero bases. The dos crate turns it on; off, the

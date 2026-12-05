@@ -38,6 +38,8 @@ pub const GUEST_SIZE: usize = if cfg!(feature = "guest-3g") {
     3 << 30
 } else if cfg!(feature = "guest-2g") {
     2 << 30
+} else if cfg!(feature = "guest-1280m") {
+    1280 << 20
 } else if cfg!(feature = "guest-1g") {
     1 << 30
 } else if cfg!(feature = "guest-768m") {
@@ -61,7 +63,7 @@ pub const GUEST_SIZE: usize = if cfg!(feature = "guest-3g") {
 /// in a local). Zero-initialized, it takes no space in the module, but the program's memory
 /// must start at least this large (web/host.ts).
 #[cfg(target_arch = "wasm32")]
-pub const WASM_GUEST_SIZE: usize = if GUEST_SIZE > 1 << 30 {
+pub const WASM_GUEST_SIZE: usize = if GUEST_SIZE > 1280 << 20 {
     1 << 30 // guest-2g/3g: only the compile_error below, not an oversized array as well
 } else {
     GUEST_SIZE
@@ -75,6 +77,35 @@ compile_error!(
     "runtime features guest-2g and guest-3g are native-only: a wasm32 guest is at most 1 GB \
      (guest-1g, the default; guest-768m below it)"
 );
+
+/// `guest-fold`: the mask that turns a guest address into its offset in the guest memory. Without
+/// the feature every address is its own offset (the mask is all ones and compiles away).
+pub const FOLD_MASK: u32 = if cfg!(feature = "guest-fold") {
+    0x1fff_ffff
+} else {
+    u32::MAX
+};
+const _: () = assert!(
+    FOLD_MASK == u32::MAX || GUEST_SIZE <= FOLD_MASK as usize + 1,
+    "guest-fold folds into 512 MB: the guest can't be larger"
+);
+
+/// Where guest address `addr` is in the guest memory (`bytes`): itself, or with `guest-fold`
+/// its low 29 bits. Every access goes through here (read, write, the Index impls, the string
+/// readers, rep movs/stos); code that indexes `bytes` directly must fold its address too.
+#[inline(always)]
+pub const fn fold(addr: u32) -> u32 {
+    addr & FOLD_MASK
+}
+
+/// Whether the `len` bytes at `addr` fold to one contiguous range (they don't cross a fold
+/// boundary). Always true without `guest-fold`.
+#[inline(always)]
+pub const fn folds_contiguous(addr: u32, len: u32) -> bool {
+    FOLD_MASK == u32::MAX
+        || len == 0
+        || (addr & !FOLD_MASK) == (addr.wrapping_add(len - 1) & !FOLD_MASK)
+}
 
 /// The end of the highest guest memory the program has been given so far (mappings, and blocks
 /// of its heaps), which hosts report (the page's telemetry; a log line natively at every 16 MB):
@@ -162,6 +193,7 @@ impl<'a> Memory<'a> {
     #[inline(always)]
     pub fn read<T: MemRead>(&self, addr: u32) -> T {
         self.check_access(addr);
+        let addr = fold(addr);
         if std::mem::size_of::<T>() > SLACK {
             let addr = addr as usize;
             return T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
@@ -173,6 +205,7 @@ impl<'a> Memory<'a> {
     #[inline(always)]
     pub fn write<T: MemWrite>(&mut self, addr: u32, val: T) {
         self.check_access(addr);
+        let addr = fold(addr);
         if std::mem::size_of::<T>() > SLACK {
             let addr = addr as usize;
             val.write_to(&mut self.bytes[addr..addr + std::mem::size_of::<T>()])
@@ -186,7 +219,7 @@ impl<'a> Memory<'a> {
     /// Read the bytes of a NUL-terminated string, without the terminator.
     pub fn read_cstr(&self, addr: u32) -> &[u8] {
         self.check_access(addr);
-        let buf = &self.bytes[addr as usize..];
+        let buf = &self.bytes[fold(addr) as usize..];
         let nul = buf.iter().position(|&c| c == 0).unwrap();
         &buf[..nul]
     }
@@ -207,7 +240,7 @@ impl<'a> Memory<'a> {
     /// This returns an allocated string rather than a reference due to alignment.
     pub fn read_wstr(&self, addr: u32) -> U16String {
         self.check_access(addr);
-        let buf = &self.bytes[addr as usize..];
+        let buf = &self.bytes[fold(addr) as usize..];
         let mut str: Vec<u16> = vec![];
         for chunk in buf.chunks_exact(2) {
             if chunk == &[0, 0] {
@@ -256,14 +289,14 @@ impl<'a> std::ops::Index<u32> for Memory<'a> {
 
     fn index(&self, addr: u32) -> &Self::Output {
         self.check_access(addr);
-        &self.bytes[addr as usize]
+        &self.bytes[fold(addr) as usize]
     }
 }
 
 impl<'a> std::ops::IndexMut<u32> for Memory<'a> {
     fn index_mut(&mut self, addr: u32) -> &mut Self::Output {
         self.check_access(addr);
-        &mut self.bytes[addr as usize]
+        &mut self.bytes[fold(addr) as usize]
     }
 }
 
@@ -272,14 +305,14 @@ impl<'a> std::ops::Index<std::ops::RangeFrom<u32>> for Memory<'a> {
 
     fn index(&self, index: std::ops::RangeFrom<u32>) -> &Self::Output {
         self.check_access(index.start);
-        &self.bytes[index.start as usize..]
+        &self.bytes[fold(index.start) as usize..]
     }
 }
 
 impl<'a> std::ops::IndexMut<std::ops::RangeFrom<u32>> for Memory<'a> {
     fn index_mut(&mut self, index: std::ops::RangeFrom<u32>) -> &mut Self::Output {
         self.check_access(index.start);
-        &mut self.bytes[index.start as usize..]
+        &mut self.bytes[fold(index.start) as usize..]
     }
 }
 
@@ -288,13 +321,15 @@ impl<'a> std::ops::Index<std::ops::Range<u32>> for Memory<'a> {
 
     fn index(&self, index: std::ops::Range<u32>) -> &Self::Output {
         self.check_access(index.start);
-        &self.bytes[index.start as usize..index.end as usize]
+        let start = fold(index.start) as usize;
+        &self.bytes[start..start + index.end.wrapping_sub(index.start) as usize]
     }
 }
 
 impl<'a> std::ops::IndexMut<std::ops::Range<u32>> for Memory<'a> {
     fn index_mut(&mut self, index: std::ops::Range<u32>) -> &mut Self::Output {
         self.check_access(index.start);
-        &mut self.bytes[index.start as usize..index.end as usize]
+        let start = fold(index.start) as usize;
+        &mut self.bytes[start..start + index.end.wrapping_sub(index.start) as usize]
     }
 }
