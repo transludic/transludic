@@ -13,7 +13,7 @@ impl<'a> Traverse<'a> {
     /// bytes, with which the bytes before `end` repeat at least 4 times; a run of one repeated
     /// byte (padding) isn't a loop.
     pub fn scan_unrolled_loop(&mut self, end: u32) -> usize {
-        if !self.seen_tables.insert(end) {
+        if !self.seen_unrolled.insert(end) {
             return 0;
         }
         let code = self.module.code_memory();
@@ -45,5 +45,35 @@ impl<'a> Traverse<'a> {
             }
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gather::{Gather, Traverse};
+    use crate::{Module, State, WindowsModule};
+
+    /// An unrolled loop's end recorded by scan_unrolled_loop doesn't stop a later scan of a
+    /// jump table at the same address.
+    #[test]
+    fn unrolled_end_does_not_hide_a_table() {
+        let mut state = State::default();
+        state.module = Module::Windows(WindowsModule {
+            bits: 32,
+            code_memory: 0x1000..0x3000,
+            ..Default::default()
+        });
+        state.mem.reserve("code".into(), 0x1000, 0x2000);
+        // Two case bodies (mov eax, 1; ret), and the table at 0x1800 pointing at them.
+        let body = [0xb8, 1, 0, 0, 0, 0xc3];
+        state.mem.write_bytes(0x1100, &body);
+        state.mem.write_bytes(0x1200, &body);
+        state.mem.write::<u32>(0x1800, 0x1100);
+        state.mem.write::<u32>(0x1804, 0x1200);
+        let gather = Gather::default();
+        let mut t = Traverse::new(&mut state, &gather);
+        assert_eq!(t.scan_unrolled_loop(0x1800), 0);
+        assert_eq!(t.scan_unrolled_loop(0x1800), 0);
+        assert_eq!(t.scan_jump_table(0x1800, Some(2)), 2);
     }
 }
