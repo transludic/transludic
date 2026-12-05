@@ -681,7 +681,11 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
             }
         }
     }
-    taken.retain(|a| starts.contains(a));
+    // Targets of recognized jump tables are reached through their `jmp` (an edge): as seeds
+    // they would enter unreached functions in the middle (a switch case of statically linked
+    // MFC in Blood Money's ENCVAG.DLL made its CDC drawing code reachable).
+    let cases: HashSet<u32> = state.jump_targets.values().flatten().copied().collect();
+    taken.retain(|a| starts.contains(a) && !cases.contains(a));
     taken.sort_unstable();
     taken.dedup();
 
