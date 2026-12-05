@@ -97,6 +97,31 @@ impl Heap {
         (header & !SLACK) - 4 - (header & SLACK)
     }
 
+    /// What the heap was created as (for diagnostics).
+    pub fn desc(&self) -> &str {
+        &self.desc
+    }
+
+    /// Shrink the block at `addr` to `size` bytes where it is (HeapReAlloc's
+    /// HEAP_REALLOC_IN_PLACE_ONLY, msvcrt's _expand): `size` must not exceed the block's
+    /// current size. The header is rewritten so `size()` reports the new size, and the
+    /// whole 8-byte units no longer needed go back to the free list.
+    pub fn shrink(&self, mem: &mut Memory, addr: u32, size: u32) {
+        let at = addr - 4;
+        let old_block = mem.read::<u32>(at) & !BINNED & !SLACK;
+        let new_block = (size + 4 + SLACK) & !SLACK;
+        assert!(
+            new_block <= old_block,
+            "shrink to {size:#x} grows the block"
+        );
+        mem.write::<u32>(at, new_block | (new_block - 4 - size));
+        if new_block < old_block {
+            let tail = at + new_block;
+            mem.write::<u32>(tail, old_block - new_block);
+            self.freelist.borrow_mut().free(mem, tail + 4);
+        }
+    }
+
     pub fn free(&self, mem: &mut Memory, addr: u32) {
         let at = addr.wrapping_sub(4);
         if !self.segments.borrow().iter().any(|r| r.contains(&at)) {

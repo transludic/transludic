@@ -155,11 +155,19 @@ impl Bitmap {
             }
             40 => {
                 let (header, rest) = BITMAPINFOHEADER::read_from_prefix(buf).unwrap();
+                // BI_BITFIELDS (3): three color masks follow a BITMAPINFOHEADER. Only the
+                // standard layouts (565 / 888) are expected, so the masks are skipped.
+                let rest = if header.biCompression == 3 {
+                    &rest[12..]
+                } else {
+                    rest
+                };
                 Self::parseBMPv3(&header, rest)
             }
             // BITMAPV4HEADER (108) / BITMAPV5HEADER (124): a BITMAPINFOHEADER followed by
-            // color masks and colorspace/gamma fields. We read the core and skip the extras;
-            // the palette (if any) and pixels follow the full header.
+            // color masks and colorspace/gamma fields. We read the core and skip the extras,
+            // the masks included (they are part of these headers); the palette (if any) and
+            // pixels follow the full header.
             108 | 124 => {
                 let (header, _) = BITMAPINFOHEADER::read_from_prefix(buf).unwrap();
                 let rest = &buf[header_size as usize..];
@@ -195,15 +203,13 @@ impl Bitmap {
         (bitmap, pixels)
     }
 
-    /// buf is the bytes following the header.
+    /// buf is the bytes following the header and, for BI_BITFIELDS, its color masks.
     fn parseBMPv3<'a>(header: &BITMAPINFOHEADER, buf: &'a [u8]) -> (Self, &'a [u8]) {
-        // BI_BITFIELDS (3): three color masks follow the header. Only the standard layouts
-        // (565 / 888) are expected, so the masks are skipped.
-        let buf = match header.biCompression {
-            c if c == BI::RGB as u32 => buf,
-            3 => &buf[12..],
+        match header.biCompression {
+            c if c == BI::RGB as u32 => {}
+            3 => {} // BI_BITFIELDS: the caller skipped the masks
             c => todo!("compression {c:?}"),
-        };
+        }
         let palette_len = if header.biClrUsed > 0 {
             header.biClrUsed as usize
         } else if header.biBitCount <= 8 {
@@ -265,5 +271,59 @@ impl Bitmap {
             }
             _ => todo!("{}", self.bit_count),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 32-bpp BITMAPV5HEADER with BI_BITFIELDS: its masks are part of the 124-byte header, so
+    /// the pixels start right after it (not 12 bytes, i.e. 3 pixels, later).
+    #[test]
+    fn v5_bitfields_32bpp_pixels_follow_header() {
+        let (w, h) = (2u32, 2u32);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&124u32.to_le_bytes()); // bV5Size
+        buf.extend_from_slice(&w.to_le_bytes());
+        buf.extend_from_slice(&h.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // planes
+        buf.extend_from_slice(&32u16.to_le_bytes()); // bit count
+        buf.extend_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        buf.extend_from_slice(&[0; 20]); // size image, ppm x/y, clr used, clr important
+        for mask in [0x00ff_0000u32, 0x0000_ff00, 0x0000_00ff, 0xff00_0000] {
+            buf.extend_from_slice(&mask.to_le_bytes());
+        }
+        buf.resize(124, 0); // cstype, endpoints, gamma, intent, profile
+        let pixels: Vec<u8> = (0..w * h * 4).map(|i| i as u8 + 1).collect();
+        buf.extend_from_slice(&pixels);
+
+        let (bitmap, px) = Bitmap::parse(&buf);
+        assert_eq!((bitmap.width, bitmap.height, bitmap.bit_count), (2, 2, 32));
+        assert!(bitmap.palette.is_empty());
+        assert_eq!(px, &pixels[..]);
+    }
+
+    /// A BITMAPINFOHEADER with BI_BITFIELDS: the three masks follow the 40-byte header.
+    #[test]
+    fn v3_bitfields_16bpp_skips_masks() {
+        let (w, h) = (2u32, 1u32);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&40u32.to_le_bytes());
+        buf.extend_from_slice(&w.to_le_bytes());
+        buf.extend_from_slice(&h.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&[0; 20]);
+        for mask in [0xf800u32, 0x07e0, 0x001f] {
+            buf.extend_from_slice(&mask.to_le_bytes());
+        }
+        let pixels = [1u8, 2, 3, 4];
+        buf.extend_from_slice(&pixels);
+
+        let (bitmap, px) = Bitmap::parse(&buf);
+        assert_eq!(bitmap.bit_count, 16);
+        assert_eq!(px, &pixels[..]);
     }
 }

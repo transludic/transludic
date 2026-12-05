@@ -186,14 +186,16 @@ pub mod IDirectDraw7 {
     #[win32_derive::dllexport]
     pub fn GetDisplayMode(ctx: &mut Context, _this: u32, _lpDDSurfaceDesc2: u32) -> DD {
         let ddraw = state().get_ddraw(_this);
-        let window = ddraw.window.as_ref().unwrap().borrow();
+        // Before SetCooperativeLevel / SetDisplayMode: the host window's (or the desktop's)
+        // size at 32 bpp (DirectDraw::display_mode).
+        let (width, height, bytes_per_pixel) = ddraw.display_mode();
         let desc = DDSURFACEDESC2 {
             dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
             dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PITCH | DDSD::PIXELFORMAT,
-            dwWidth: window.width,
-            dwHeight: window.height,
-            lPitch_dwLinearSize: window.width * ddraw.bytes_per_pixel,
-            ddpfPixelFormat: crate::ddraw::pixel_format(ddraw.bytes_per_pixel * 8),
+            dwWidth: width,
+            dwHeight: height,
+            lPitch_dwLinearSize: width * bytes_per_pixel,
+            ddpfPixelFormat: crate::ddraw::pixel_format(bytes_per_pixel * 8),
             ..DDSURFACEDESC2::default()
         };
         ctx.memory.write(_lpDDSurfaceDesc2, desc);
@@ -408,30 +410,7 @@ pub mod IDirectDrawSurface7 {
 
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, _this: u32) -> u32 {
-        let surfaces = state().surf.borrow_mut();
-        let Some(surface) = surfaces.get(&_this) else {
-            return 0;
-        };
-        let remaining = {
-            let mut surface = surface.borrow_mut();
-            surface.refs = surface.refs.saturating_sub(1);
-            surface.refs
-        };
-        drop(surfaces);
-        if remaining > 0 {
-            return remaining;
-        }
-        let Some(surface) = state().surf.borrow_mut().remove(&_this) else {
-            return 0;
-        };
-        // Games recreate surfaces when changing screens, so returning the
-        // pixels keeps the heap from growing without bound.
-        if let Some(pixels) = surface.borrow_mut().pixels.take() {
-            crate::kernel32::lock()
-                .process_heap
-                .free(&mut ctx.memory, pixels);
-        }
-        0
+        crate::ddraw::release_surface(&mut ctx.memory, _this)
     }
 
     #[win32_derive::dllexport]
@@ -560,12 +539,10 @@ pub mod IDirectDrawSurface7 {
         _lpDDSCaps: u32,
         lplpDDAttachedSurface: u32,
     ) -> DD {
-        let surfaces = state().surf.borrow_mut();
-        let surface = surfaces.get(&this).unwrap().borrow();
-        ctx.memory.write(
-            lplpDDAttachedSurface,
-            surface.attached.as_ref().unwrap().borrow().addr,
-        );
+        // The caller gets a reference of its own, which it releases (real DirectDraw AddRefs
+        // here); the chain keeps the one the back buffer was created with.
+        let attached = crate::ddraw::get_attached_surface(this).unwrap();
+        ctx.memory.write(lplpDDAttachedSurface, attached);
         DD::OK
     }
 
@@ -577,8 +554,7 @@ pub mod IDirectDrawSurface7 {
     #[win32_derive::dllexport]
     pub fn GetCaps(ctx: &mut Context, _this: u32, _lpDDSCaps: u32) -> DD {
         let mut caps = DDSCAPS2::default();
-        caps.dwCaps =
-            DDSCAPS::BACKBUFFER | DDSCAPS::COMPLEX | DDSCAPS::FLIP | DDSCAPS::VIDEOMEMORY;
+        caps.dwCaps = DDSCAPS::BACKBUFFER | DDSCAPS::COMPLEX | DDSCAPS::FLIP | DDSCAPS::VIDEOMEMORY;
         ctx.memory.write(_lpDDSCaps, caps);
         DD::OK
     }
@@ -681,8 +657,12 @@ pub mod IDirectDrawSurface7 {
         let pixels = surface.lock(&mut ctx.memory) + offset;
         let desc = DDSURFACEDESC2 {
             dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
+            dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PITCH | DDSD::PIXELFORMAT | DDSD::LPSURFACE,
+            dwWidth: surface.width,
+            dwHeight: surface.height,
             lPitch_dwLinearSize: pitch,
             lpSurface: pixels,
+            ddpfPixelFormat: crate::ddraw::pixel_format(surface.bytes_per_pixel * 8),
             ..DDSURFACEDESC2::default()
         };
         ctx.memory.write(_lpDDSurfaceDesc2, desc);

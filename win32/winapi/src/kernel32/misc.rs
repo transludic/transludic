@@ -17,6 +17,11 @@ pub fn set_last_error(code: u32) {
     LAST_ERROR.with(|e| e.set(code));
 }
 
+/// This thread's last error (GetLastError).
+pub fn last_error() -> u32 {
+    LAST_ERROR.with(|e| e.get())
+}
+
 /// The Windows error code for a host I/O error.
 pub fn io_error_code(err: &std::io::Error) -> u32 {
     use std::io::ErrorKind::*;

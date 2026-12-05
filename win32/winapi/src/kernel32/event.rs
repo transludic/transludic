@@ -144,15 +144,18 @@ fn deadline(ms: u32) -> Option<u32> {
 }
 
 /// Wait for any (or `all`) of `handles`: WAIT_OBJECT_0 + index, WAIT_TIMEOUT, or WAIT_FAILED.
-/// While waiting, due timer callbacks run (as in Sleep: their own thread would run them).
+/// While waiting, due timer callbacks run (as in Sleep: their own thread would run them),
+/// unless this thread holds a lock: the callback's own thread would wait for it, but here it
+/// would enter it recursively (see winmm's on_interrupt).
 pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -> u32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let tid = ctx.thread_id;
     let mut first = true;
+    let timers = !crate::kernel32::in_critical_section();
     let r = crate::gil::wait_until(
         deadline(ms),
         || {
-            if ms != 0 && !std::mem::take(&mut first) {
+            if timers && ms != 0 && !std::mem::take(&mut first) {
                 crate::winmm::run_timers(ctx);
             }
             let mut k = lock();
@@ -178,7 +181,12 @@ pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -
             }
             None
         },
-        || crate::winmm::next_timer_in(host::host().time()).map(|ms| ms as u32),
+        || {
+            timers
+                .then(|| crate::winmm::next_timer_in(host::host().time()))
+                .flatten()
+                .map(|ms| ms as u32)
+        },
     );
     match r {
         None => WAIT_TIMEOUT,
