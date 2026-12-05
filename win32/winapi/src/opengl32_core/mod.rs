@@ -799,39 +799,68 @@ pub mod shared {
             let Some((f, t, _, _)) = state::es_format(ifmt) else {
                 return;
             };
-            // A token for an image kept on the host (host_texture.rs): its rows are pulled here
-            // a strip at a time, each uploaded and dropped, so the whole image is never resident.
+            // A big image goes up a strip of rows at a time, so no second copy of all of it is
+            // made on the way (on the web each upload is also copied into the command buffer,
+            // and wasm memory never shrinks). A token for an image kept on the host
+            // (host_texture.rs) has its rows pulled from its source the same way, so that one
+            // is never resident whole anywhere.
             if c.client_pixels()
-                && let Some(img) = crate::host_texture::get(pixels)
-                && let Some((bpp, stride)) = c.plain_rows(w, format, ty)
                 && d <= 1
-                && (img.width as i32, img.height as i32, img.bpp) == (w, h, bpp)
+                && let Some((bpp, stride)) = c.plain_rows(w, format, ty)
             {
-                let Some(tex_target) = c.edit_texture(&r.gl, name) else {
-                    return;
-                };
-                if tex_target == TEXTURE_2D {
-                    const STRIP: i32 = 256;
-                    let Some(mut rows_src) = (img.open)() else {
-                        return warn_once(format!("host texture {:?}: can't open it", img.name));
+                /// Strips are about this many bytes; images from this size up go in strips.
+                const STRIP_BYTES: usize = 2 << 20;
+                let token = crate::host_texture::get(pixels);
+                let img = token
+                    .clone()
+                    .filter(|img| (img.width as i32, img.height as i32, img.bpp) == (w, h, bpp));
+                let big = token.is_none() && pixels != 0 && h as usize * stride >= 2 * STRIP_BYTES;
+                if (img.is_some() || big)
+                    && let Some(tex_target) = c.edit_texture(&r.gl, name)
+                    && tex_target == TEXTURE_2D
+                {
+                    let per = ((STRIP_BYTES / stride.max(1)) as i32).clamp(1, 256).min(h);
+                    let mut source = match &img {
+                        Some(img) => match (img.open)() {
+                            Some(rows) => Some(rows),
+                            None => {
+                                return warn_once(format!(
+                                    "host texture {:?}: can't open it",
+                                    img.name
+                                ));
+                            }
+                        },
+                        None => None,
                     };
                     let start = host::host().time_ns();
-                    let mut buf = vec![0u8; STRIP.min(h) as usize * stride];
+                    let mut buf = vec![
+                        0u8;
+                        if img.is_some() {
+                            per as usize * stride
+                        } else {
+                            0
+                        }
+                    ];
                     // The strip, and unpack_from's copy of it.
-                    let _resident = crate::host_texture::resident(2 * buf.len());
+                    let _resident = crate::host_texture::resident(2 * per as usize * stride);
                     let mut y0 = 0;
                     while y0 < h {
-                        let rows = STRIP.min(h - y0);
+                        let rows = per.min(h - y0);
                         let len = (rows as usize - 1) * stride + w as usize * bpp;
-                        let strip = &mut buf[..len];
-                        let Some(data) = rows_src
-                            .next_rows(strip, stride)
-                            .then(|| c.unpack_from(strip, w, rows, 1, format, ty, ifmt))
-                            .flatten()
-                        else {
+                        let data = match &mut source {
+                            Some(source) => source
+                                .next_rows(&mut buf[..len], stride)
+                                .then(|| c.unpack_from(&buf[..len], w, rows, 1, format, ty, ifmt))
+                                .flatten(),
+                            None => {
+                                let at = pixels + (y0 as usize * stride) as u32;
+                                let strip = &ctx.memory[at..at + len as u32];
+                                c.unpack_from(strip, w, rows, 1, format, ty, ifmt)
+                            }
+                        };
+                        let Some(data) = data else {
                             return warn_once(format!(
-                                "host texture {:?}: {w}x{h} failed at row {y0}",
-                                img.name
+                                "texture upload at {pixels:#x}: {w}x{h} failed at row {y0}"
                             ));
                         };
                         let px = glow::PixelUnpackData::Slice(Some(&data));
@@ -840,12 +869,14 @@ pub mod shared {
                         };
                         y0 += rows;
                     }
-                    log::info!(
-                        "host texture {:?}: {w}x{h} uploaded in strips of {} KB, {} ms",
-                        img.name,
-                        buf.len() >> 10,
-                        (host::host().time_ns() - start) / 1_000_000
-                    );
+                    if let Some(img) = &img {
+                        log::info!(
+                            "host texture {:?}: {w}x{h} uploaded in strips of {} KB, {} ms",
+                            img.name,
+                            (per as usize * stride) >> 10,
+                            (host::host().time_ns() - start) / 1_000_000
+                        );
+                    }
                     return;
                 }
             }
