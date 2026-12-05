@@ -49,6 +49,22 @@ pub fn remove_stubs(have: &mut HashSet<String>) -> usize {
     n
 }
 
+/// Strict stubs for a layout's layer: drop its entries that are winapi's own stub functions
+/// under another name (halo.layer's `module version winapi::version`), so that they are
+/// missing too. The builtins' numbering is already fixed (Layout::load).
+pub fn remove_layer_stubs(layer: &mut crate::layout::Layer) -> usize {
+    let modules = layer.modules.clone();
+    let before = layer.exports.len();
+    layer.exports.retain(|(dll, func, _)| {
+        let path = format!("{}::{func}", modules[dll]);
+        !path
+            .strip_prefix("winapi::")
+            .and_then(winapi::export_kind)
+            .is_some_and(winapi::stub_kind::is_whole_stub)
+    });
+    before - layer.exports.len()
+}
+
 pub struct Options {
     pub scan_immediates: bool,
     pub scan_memory: bool,
@@ -99,14 +115,26 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn class(&self, dll: &str, func: &str) -> Class {
-        if self.layout.layer.provides(dll, func) || winapi::is_extern_export(dll, func) {
+        // A layer's function: its own, or winapi's under another path (halo.layer's
+        // `module version winapi::version`), which may be a stub.
+        if let Some(path) = self.layout.layer.rust_path(dll, func) {
+            return match path.strip_prefix("winapi::").and_then(winapi::export_kind) {
+                Some(k) => Self::of_kind(k),
+                None => Class::Implemented,
+            };
+        }
+        if winapi::is_extern_export(dll, func) {
             return Class::Implemented;
         }
         let key = format!("{dll}::{func}");
         if !self.have.contains(&key) {
             return Class::Missing;
         }
-        match winapi::export_kind(&key).unwrap_or(0) {
+        Self::of_kind(winapi::export_kind(&key).unwrap_or(0))
+    }
+
+    fn of_kind(kind: u8) -> Class {
+        match kind {
             0 => Class::Implemented,
             k if winapi::stub_kind::is_whole_stub(k) => Class::Stub(k),
             k => Class::Partial(k),
@@ -852,7 +880,11 @@ impl Program {
         let mut f = func;
         let mut seen = HashSet::new();
         while let Some(&(caller, _)) = self.callers.get(&f) {
-            if !seen.insert(caller) || v.len() >= 12 || caller == f {
+            if !seen.insert(caller) || caller == f {
+                break;
+            }
+            if v.len() >= 16 {
+                v.push("...".into());
                 break;
             }
             v.push(self.name(caller));
@@ -1119,7 +1151,8 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
         }
         if let Some(ds) = ctx.known.get(name) {
             return (
-                "winapi-has-no-address (GetProcAddress returns NULL; needs a 'dynamic' line)"
+                "winapi-has-no-address (GetProcAddress returns NULL; needs a DYNAMIC_EXPORTS entry \
+                 or a layer 'dynamic <dll> <func>' line)"
                     .into(),
                 ds.join(","),
             );
@@ -1280,6 +1313,23 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             None => String::new(),
         }
     );
+    let mut hist = [0usize; 7];
+    for (_, k) in winapi::EXPORT_KINDS {
+        hist[(*k as usize).min(6)] += 1;
+    }
+    let _ = writeln!(
+        t,
+        "winapi: {} builtins: {} implemented, {} todo, {} fails (unimplemented_call), {} stub \
+         (dllexport(stub)), {} partial-todo, {} partial-stub, {} partial-panic",
+        winapi::EXPORT_KINDS.len(),
+        hist[0],
+        hist[1],
+        hist[2],
+        hist[3],
+        hist[4],
+        hist[5],
+        hist[6]
+    );
     if from_list && !unlisted.is_empty() {
         let _ = writeln!(
             t,
@@ -1302,6 +1352,15 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     );
     let _ = writeln!(t, "\n## Modules");
     for m in &p.mods {
+        let mut classes = [0usize; 4];
+        for imp in m.imports.iter().filter(|i| i.stat && !i.module && !i.data) {
+            classes[match ctx.class(&imp.dll, &imp.func) {
+                Class::Implemented => 0,
+                Class::Partial(_) => 1,
+                Class::Stub(_) => 2,
+                Class::Missing => 3,
+            }] += 1;
+        }
         let mut by_tier = [0usize; 5];
         for a in m.blocks.keys() {
             by_tier[p.visits.get(a).map_or(0, |v| v.tier as usize)] += 1;
@@ -1309,7 +1368,8 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
         let _ = writeln!(
             t,
             "- {} at {:#x}: {} blocks (by tier: {} direct, {} callback, {} export, {} indirect, {} \
-             unreached), {} imports, {} exports, {} TLS callbacks{}",
+             unreached), {} imports ({} system: {} implemented, {} partial, {} stub, {} missing), \
+             {} exports, {} TLS callbacks{}",
             m.stem,
             m.base,
             m.blocks.len(),
@@ -1319,6 +1379,11 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             by_tier[4],
             by_tier[0],
             m.imports.iter().filter(|i| i.stat).count(),
+            classes.iter().sum::<usize>(),
+            classes[0],
+            classes[1],
+            classes[2],
+            classes[3],
             m.exports.len(),
             m.tls.len(),
             m.entries_file
@@ -1448,7 +1513,7 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     for (i, m) in p.mods.iter().enumerate() {
         let _ = write!(
             j,
-            "{}{{\"stem\":{},\"base\":\"{:#x}\",\"blocks\":{},\"reached\":{},\"tls\":{}}}",
+            "{}{{\"stem\":{},\"base\":\"{:#x}\",\"blocks\":{},\"reached\":{},\"tls\":{},\"imports\":[",
             if i > 0 { "," } else { "" },
             json_str(&m.stem),
             m.base,
@@ -1456,6 +1521,30 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             m.blocks.keys().filter(|a| p.visits.contains_key(a)).count(),
             m.tls.len()
         );
+        // Every import of the module's import table: from another module of the program, a
+        // data import, or a system import with its class and reach.
+        let mut first = true;
+        for (k, imp) in m.imports.iter().enumerate().filter(|(_, i)| i.stat) {
+            let (class, kind) = if imp.module {
+                ("module", "module")
+            } else if imp.data {
+                ("data", "data")
+            } else {
+                let c = ctx.class(&imp.dll, &imp.func);
+                (c.name(), c.kind())
+            };
+            let reach = p.reached.get(&(i, k));
+            let _ = write!(
+                j,
+                "{}{{\"dll\":{},\"func\":{},\"class\":\"{class}\",\"kind\":\"{kind}\",\"tier\":\"{}\"}}",
+                if first { "" } else { "," },
+                json_str(&imp.dll),
+                json_str(&imp.func),
+                tier_name(reach.map(|r| r.tier))
+            );
+            first = false;
+        }
+        j.push_str("]}");
     }
     j.push_str("],\"imports\":[");
     for (i, r) in rows.iter().enumerate() {

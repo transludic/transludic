@@ -162,13 +162,14 @@ fn run() -> anyhow::Result<()> {
         let (Some(layout), Some(have)) = (&args.layout, &args.builtins) else {
             anyhow::bail!("--emit-builtins needs --layout and --builtins");
         };
-        let layout = tc::layout::Layout::load(layout)?;
+        let mut layout = tc::layout::Layout::load(layout)?;
         let mut have: std::collections::HashSet<String> = std::fs::read_to_string(have)?
             .lines()
             .map(|l| l.trim().to_string())
             .collect();
         if tc::stubreport::strict_stubs(args.strict_stubs) {
             tc::stubreport::remove_stubs(&mut have);
+            tc::stubreport::remove_layer_stubs(&mut layout.layer);
         }
         std::fs::write(out, layout.emit_builtins(&have))?;
         return Ok(());
