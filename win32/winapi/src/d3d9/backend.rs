@@ -201,6 +201,8 @@ struct Tex {
     target: u32,
     gl: GlFormat,
     levels: u32,
+    /// Bytes of GL storage (all levels and faces), for THESEUS_D3D9_STATS.
+    bytes: u64,
 }
 
 enum Trash {
@@ -286,6 +288,11 @@ pub struct Backend {
     vs_dcls: HashMap<u32, Vec<(u8, u8, u8)>>,
     /// Vertex declarations' elements, by object.
     decls: HashMap<u32, Vec<Element>>,
+    /// DXT textures are stored as S3TC blocks (the context has S3TC, and THESEUS_D3D9_DXT isn't
+    /// `decode`); otherwise decoded to RGBA8.
+    s3tc: bool,
+    /// Textures alive and their GL storage: (count, bytes, bytes as S3TC blocks).
+    tex_live: (u64, u64, u64),
 }
 
 /// THESEUS_D3D9_STATS counters, since the last report.
@@ -297,6 +304,13 @@ struct Stats {
     buffer_draws: u64,
     /// Vertex and index bytes handed to GL.
     upload: u64,
+    /// Texture levels uploaded, their bytes handed to GL, and the time converting and handing
+    /// them over (recording them, on the web).
+    tex_uploads: u64,
+    tex_bytes: u64,
+    tex_ns: u64,
+    /// The same for DXT levels (as blocks or decoded): (levels, bytes, ns).
+    dxt: (u64, u64, u64),
     /// Time spent in the backend (GL calls natively; recording them on the web).
     backend_ns: u64,
     /// When the report period started.
@@ -333,6 +347,21 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
     #[cfg(target_family = "wasm")]
     r.gl.core_profile();
     let gl = &r.gl;
+    // S3TC: WebGL's name (the page's probe), or GL's natively.
+    let ext = gl
+        .supported_extensions()
+        .iter()
+        .find(|e| *e == "WEBGL_compressed_texture_s3tc" || *e == "GL_EXT_texture_compression_s3tc")
+        .cloned();
+    let decode = host::env_var("THESEUS_D3D9_DXT").is_some_and(|v| v == "decode");
+    let s3tc = ext.is_some() && !decode;
+    match &ext {
+        Some(e) if s3tc => log::info!("d3d9: DXT textures: uploaded as S3TC blocks ({e})"),
+        Some(e) => log::info!(
+            "d3d9: DXT textures: decoded to RGBA8 (THESEUS_D3D9_DXT=decode; {e} is there)"
+        ),
+        None => log::info!("d3d9: DXT textures: decoded to RGBA8 (no S3TC extension)"),
+    }
     unsafe {
         let vao = gl.create_vertex_array()?;
         let mut vbufs = Vec::new();
@@ -369,6 +398,8 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             buffers: HashMap::new(),
             vs_dcls: HashMap::new(),
             decls: HashMap::new(),
+            s3tc,
+            tex_live: (0, 0, 0),
             r,
         })
     }
@@ -449,6 +480,19 @@ impl Backend {
             s.backend_ns as f64 / n / 1e6,
             (now - s.since) as f64 / n / 1e6,
         );
+        let (live, bytes, blocks) = self.tex_live;
+        log::info!(
+            "d3d9 stats: textures: {live} alive, {:.1} MB of GL storage ({:.1} MB as S3TC blocks); {} levels uploaded since, {:.1} MB, {:.1} ms converting; DXT {}: {} levels, {:.1} MB, {:.1} ms converting",
+            bytes as f64 / 1048576.0,
+            blocks as f64 / 1048576.0,
+            s.tex_uploads,
+            s.tex_bytes as f64 / 1048576.0,
+            s.tex_ns as f64 / 1e6,
+            if self.s3tc { "as blocks" } else { "decoded" },
+            s.dxt.0,
+            s.dxt.1 as f64 / 1048576.0,
+            s.dxt.2 as f64 / 1e6,
+        );
         *s = Stats {
             since: now,
             ..Default::default()
@@ -479,6 +523,11 @@ pub fn forget(this: u32) {
     b.vs_dcls.remove(&this);
     b.decls.remove(&this);
     if let Some(t) = b.textures.remove(&this) {
+        b.tex_live.0 -= 1;
+        b.tex_live.1 -= t.bytes;
+        if t.gl.convert == format::Convert::Blocks {
+            b.tex_live.2 -= t.bytes;
+        }
         b.trash.push(Trash::Texture(t.tex));
         let stale: Vec<_> = b
             .fbos
@@ -837,7 +886,7 @@ impl Backend {
     fn texture(&mut self, ctx: &Context, st: &mut State, owner: u32) -> Option<&Tex> {
         let o = st.objects.get(&owner)?.clone();
         if !self.textures.contains_key(&owner) {
-            let gl_fmt = format::gl_format(o.format).unwrap_or_else(|| {
+            let mut gl_fmt = format::gl_format(o.format).unwrap_or_else(|| {
                 log::warn!(
                     "d3d9: format {:#x} not supported, stored as RGBA8",
                     o.format
@@ -851,6 +900,26 @@ impl Backend {
                 _ => (TEXTURE_2D, 1),
             };
             let levels = levels.max(1);
+            // DXT as S3TC blocks: textures and cube textures whose top level is whole blocks
+            // (WebGL, like Direct3D 9, wants level 0 in multiples of 4; levels below may be
+            // smaller and are one block each). Volume textures and standalone surfaces (which
+            // StretchRect may read through a framebuffer: blocks can't be attached) are decoded.
+            if self.s3tc
+                && matches!(o.kind, Some(Kind::Texture | Kind::CubeTexture))
+                && o.width % 4 == 0
+                && o.height % 4 == 0
+                && let Some(f) = format::gl_format_s3tc(o.format)
+            {
+                gl_fmt = f;
+            }
+            let faces = if target == TEXTURE_CUBE_MAP { 6 } else { 1 };
+            let bytes: u64 = (0..levels)
+                .map(|l| {
+                    format::level_bytes(&gl_fmt, o.width >> l, o.height >> l)
+                        * (o.depth.max(1) >> l).max(1) as u64
+                })
+                .sum::<u64>()
+                * faces;
             let gl = self.gl();
             let tex = unsafe {
                 let t = gl.create_texture().ok()?;
@@ -886,8 +955,14 @@ impl Backend {
                     target,
                     gl: gl_fmt,
                     levels,
+                    bytes,
                 },
             );
+            self.tex_live.0 += 1;
+            self.tex_live.1 += bytes;
+            if gl_fmt.convert == format::Convert::Blocks {
+                self.tex_live.2 += bytes;
+            }
             // Contents written before the GL texture existed.
             if o.children.is_empty() {
                 if o.data != 0
@@ -944,6 +1019,31 @@ impl Backend {
             } else {
                 1
             };
+            let start = self.stats.as_ref().map(|_| host::host().time_ns());
+            if t.gl.convert == format::Convert::Blocks {
+                // Direct3D's level is GL's: rows of blocks, tightly packed (image_size).
+                let src = &ctx.memory[po.data..][..slice as usize];
+                unsafe {
+                    gl.compressed_tex_sub_image_2d(
+                        target,
+                        level as i32,
+                        0,
+                        0,
+                        po.width as i32,
+                        po.height as i32,
+                        t.gl.internal,
+                        glow::CompressedPixelUnpackData::Slice(src),
+                    );
+                }
+                if let Some(s) = self.stats.as_mut() {
+                    // Nothing to convert (recording can wait for the page: not counted).
+                    s.tex_uploads += 1;
+                    s.tex_bytes += slice as u64;
+                    s.dxt = (s.dxt.0 + 1, s.dxt.1 + slice as u64, s.dxt.2);
+                }
+                self.cache.active = Some(UPLOAD_UNIT);
+                continue;
+            }
             let mut all = Vec::new();
             for z in 0..depth {
                 let src = &ctx.memory[po.data + z * slice..][..slice as usize];
@@ -956,6 +1056,7 @@ impl Backend {
                     palette,
                 ));
             }
+            let converted = start.map(|start| host::host().time_ns() - start);
             unsafe {
                 let data = glow::PixelUnpackData::Slice(Some(&all));
                 if t.target == TEXTURE_3D {
@@ -987,6 +1088,17 @@ impl Backend {
                 }
             }
             dump_texture(*part, &po, &all, &t.gl);
+            if let (Some(s), Some(ns)) = (self.stats.as_mut(), converted) {
+                s.tex_uploads += 1;
+                s.tex_bytes += all.len() as u64;
+                s.tex_ns += ns;
+                if matches!(
+                    t.gl.convert,
+                    format::Convert::Dxt1 | format::Convert::Dxt3 | format::Convert::Dxt5
+                ) {
+                    s.dxt = (s.dxt.0 + 1, s.dxt.1 + all.len() as u64, s.dxt.2 + ns);
+                }
+            }
             self.cache.active = Some(UPLOAD_UNIT);
         }
         self.textures.get(&owner)

@@ -1027,7 +1027,10 @@ class Host implements exe.WasmHost {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {
           const w = this.webgl;
-          const per = w ? `, ${Math.round(w.commands / 100)} commands and ${Math.round(w.draws / 100)} draws per frame` : "";
+          const tex = w?.texStats;
+          const per = (w ? `, ${Math.round(w.commands / 100)} commands and ${Math.round(w.draws / 100)} draws per frame` : "") +
+            (tex ? `; texture uploads so far: ${tex.calls}, ${(tex.bytes / 2 ** 20).toFixed(1)} MB in ${tex.ms.toFixed(0)} ms` +
+              ` (compressed: ${tex.compressed.calls}, ${(tex.compressed.bytes / 2 ** 20).toFixed(1)} MB in ${tex.compressed.ms.toFixed(1)} ms)` : "");
           if (w) w.commands = w.draws = 0;
           const interval = (now - this.glStats.since) / 100;
           this.console_write(`WebGL: page: ${(this.glStats.ms / 100).toFixed(2)} ms per frame running commands${per}; ${interval.toFixed(1)} ms between frames\n`);
@@ -1167,6 +1170,31 @@ const PROGRAMS = new Map<string, Program>([
   ["sse32", {}],
 ]);
 
+/** The WebGL 2 extensions that matter to the programs (compressed texture formats, float
+ * targets), from a throwaway context, and the GPU's name; undefined without WebGL 2. */
+function probeWebGL(): { renderer: string; extensions: string[]; compressed: Record<string, boolean> } | undefined {
+  try {
+    const gl = document.createElement("canvas").getContext("webgl2");
+    if (!gl) return undefined;
+    const all = gl.getSupportedExtensions() ?? [];
+    const extensions = all.filter((e) => /compressed_texture|color_buffer_float|float_blend|texture_float_linear/.test(e));
+    const has = (e: string) => all.includes(e);
+    const debug = gl.getExtension("WEBGL_debug_renderer_info");
+    const renderer = String(debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+    const compressed = {
+      s3tc: has("WEBGL_compressed_texture_s3tc"), s3tc_srgb: has("WEBGL_compressed_texture_s3tc_srgb"),
+      astc: has("WEBGL_compressed_texture_astc"), etc: has("WEBGL_compressed_texture_etc"),
+      etc1: has("WEBGL_compressed_texture_etc1"), bptc: has("EXT_texture_compression_bptc"),
+      rgtc: has("EXT_texture_compression_rgtc"), pvrtc: has("WEBGL_compressed_texture_pvrtc"),
+    };
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return { renderer, extensions, compressed };
+  } catch (e) {
+    console.log(`WebGL probe: ${e}`);
+    return undefined;
+  }
+}
+
 /** A program's wasm memory unless it says (Program.memory): the default 1 GB guest memory
  * (runtime/src/memory.rs) and the module's static data, and all of wasm32 as the maximum. */
 const DEFAULT_MEMORY: [number, number] = [1088, 4096];
@@ -1265,6 +1293,15 @@ async function main() {
   };
 
   const env = [...(program.env ?? [])];
+  // What this browser's WebGL offers (the worker records GL without asking the page, so it's told
+  // up front: THESEUS_WEBGL_EXT; d3d9 uploads DXT textures as they are with S3TC). Logged and
+  // sent to telemetry, so a run on a device says which compressed formats it has.
+  const webglInfo = probeWebGL();
+  if (webglInfo) {
+    env.push(["THESEUS_WEBGL_EXT", webglInfo.extensions.join(",")]);
+    console.log(`WebGL: ${webglInfo.renderer}; compressed textures: ${Object.entries(webglInfo.compressed).map(([k, v]) => `${k} ${v ? "yes" : "no"}`).join(", ")}`);
+    telemetry?.sample({ kind: "webgl", renderer: webglInfo.renderer, ...webglInfo.compressed });
+  }
   // ?res=k|native|auto: draw OpenGL at k times the program's resolution, sharper on a high-DPI
   // screen (renderscale.ts: the default is automatic on iPads, 1× elsewhere). The game's canvas
   // fills the page (index.html).

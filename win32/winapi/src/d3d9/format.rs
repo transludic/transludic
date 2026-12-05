@@ -5,7 +5,9 @@
 //! - 8-bit-per-channel BGRA formats are swapped to RGBA on upload;
 //! - formats without alpha (X8R8G8B8, R5G6B5, X1R5G5B5) are stored as RGB8, so that alpha reads
 //!   as 1 when they are sampled and as destination alpha when they are rendered to;
-//! - DXT1-5 are decoded to RGBA8 on the CPU (4 bytes per texel instead of 0.5-1);
+//! - DXT1-5 are uploaded as they are where the context has S3TC (WEBGL_compressed_texture_s3tc,
+//!   GL_EXT_texture_compression_s3tc: `gl_format_s3tc`), else decoded to RGBA8 on the CPU (4 bytes
+//!   per texel instead of 0.5-1);
 //! - P8 goes through the device's current palette; luminance and alpha formats expand to RGBA8;
 //! - one- and two-channel float formats are stored as such, and the shaders fill in the missing
 //!   channels as Direct3D does ((r, 1, 1, 1), see `Fixup`).
@@ -98,6 +100,10 @@ pub const GL_RGBA32F: u32 = 0x8814;
 pub const GL_DEPTH_COMPONENT16: u32 = 0x81a5;
 pub const GL_DEPTH24_STENCIL8: u32 = 0x88f0;
 pub const GL_DEPTH_COMPONENT32F: u32 = 0x8cac;
+// EXT_texture_compression_s3tc / WEBGL_compressed_texture_s3tc.
+pub const GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: u32 = 0x83f1;
+pub const GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: u32 = 0x83f2;
+pub const GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: u32 = 0x83f3;
 
 /// How the shader completes a texture's missing channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +170,8 @@ pub enum Convert {
     Dxt1,
     Dxt3,
     Dxt5,
+    /// Compressed blocks uploaded as they are (`gl_format_s3tc`; `bytes` is the block size).
+    Blocks,
     /// Depth formats: not uploaded from the CPU (their contents come from rendering).
     None,
 }
@@ -280,6 +288,32 @@ pub fn gl_format(format: u32) -> Option<GlFormat> {
         ),
         _ => return None,
     })
+}
+
+/// The GL storage of a DXT format as S3TC blocks, uploaded as they are (the context must have
+/// S3TC). DXT1 keeps its punch-through alpha (RGBA_DXT1: index 3 of a three-color block is
+/// transparent black, as in Direct3D); DXT2 and DXT4 (premultiplied) are stored as DXT3 and
+/// DXT5, as the decoder does. GL takes the levels as Direct3D lays them out: rows of 4x4 blocks,
+/// tightly packed, a level under 4x4 one block.
+pub fn gl_format_s3tc(format: u32) -> Option<GlFormat> {
+    use fmt::*;
+    let (internal, bytes) = match format {
+        DXT1 => (GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, 8),
+        DXT2 | DXT3 => (GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 16),
+        DXT4 | DXT5 => (GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 16),
+        _ => return None,
+    };
+    Some(gl(internal, internal, 0, bytes, Convert::Blocks))
+}
+
+/// Bytes of a `width` x `height` level stored as `f` (blocks of 4x4 for compressed storage).
+pub fn level_bytes(f: &GlFormat, width: u32, height: u32) -> u64 {
+    let (w, h) = (width.max(1) as u64, height.max(1) as u64);
+    if f.convert == Convert::Blocks {
+        w.div_ceil(4) * h.div_ceil(4) * f.bytes as u64
+    } else {
+        w * h * f.bytes as u64
+    }
 }
 
 fn expand5(v: u32) -> u8 {
@@ -419,6 +453,15 @@ pub fn convert(
     match f.convert {
         Convert::Dxt1 | Convert::Dxt3 | Convert::Dxt5 => {
             return decode_dxt(src, pitch, width, height, f.convert);
+        }
+        Convert::Blocks => {
+            let rows = height.max(1).div_ceil(4) as usize;
+            let row = width.max(1).div_ceil(4) as usize * f.bytes as usize;
+            let mut out = Vec::with_capacity(rows * row);
+            for y in 0..rows {
+                out.extend_from_slice(&src[y * pitch..][..row]);
+            }
+            return out;
         }
         Convert::None => return Vec::new(),
         _ => {}
@@ -651,5 +694,32 @@ mod tests {
         let src = [0x00u8, 0x3c, 0x00, 0x38];
         assert_eq!(convert(&f, &src, 4, 2, 1, &GRAY), src);
         assert!(gl_format(fmt::D24S8).unwrap().depth);
+    }
+
+    #[test]
+    fn s3tc_blocks_as_they_are() {
+        let f = gl_format_s3tc(fmt::DXT1).unwrap();
+        assert_eq!((f.internal, f.bytes), (GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, 8));
+        assert_eq!(
+            gl_format_s3tc(fmt::DXT4).unwrap().internal,
+            GL_COMPRESSED_RGBA_S3TC_DXT5_EXT
+        );
+        assert!(gl_format_s3tc(fmt::A8R8G8B8).is_none());
+        // 8x8 DXT1: two rows of two blocks, copied row by row from a wider pitch.
+        let src: Vec<u8> = (0..48).collect();
+        let out = convert(&f, &src, 24, 8, 8, &GRAY);
+        assert_eq!(out.len(), 32);
+        assert_eq!(&out[..16], &src[..16]);
+        assert_eq!(&out[16..], &src[24..40]);
+        // Levels under 4x4 are one block; sizes that aren't multiples of 4 round up.
+        let f5 = gl_format_s3tc(fmt::DXT5).unwrap();
+        assert_eq!(level_bytes(&f5, 2, 1), 16);
+        assert_eq!(level_bytes(&f5, 0, 0), 16);
+        assert_eq!(level_bytes(&f, 6, 10), 2 * 3 * 8);
+        assert_eq!(
+            level_bytes(&gl_format(fmt::DXT1).unwrap(), 6, 10),
+            6 * 10 * 4
+        );
+        assert_eq!(convert(&f5, &src[..16], 16, 1, 1, &GRAY), &src[..16]);
     }
 }
