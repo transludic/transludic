@@ -19,6 +19,7 @@ const GL_COLOR_ARRAY: u32 = 0x8076;
 const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078;
 const GL_MODELVIEW: u32 = 0x1700;
 const GL_PROJECTION: u32 = 0x1701;
+const GL_TEXTURE: u32 = 0x1702;
 const GL_FLOAT: u32 = 0x1406;
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
 /// Capabilities GLES has; others (fog, lighting, texture gen...) are fixed-function only.
@@ -42,14 +43,7 @@ pub struct Gl {
     alpha_test: bool,
     alpha_func: u32,
     alpha_ref: f32,
-    matrix_mode: u32,
-    modelview: [f32; 16],
-    projection: [f32; 16],
-    /// glPushMatrix's saved matrices: modelview, projection. (This and the pixel-store
-    /// alignments come with the x64 feature, for OpenArena: off, Gl, a thread-local, keeps
-    /// the layout of a build without them.)
-    #[cfg(feature = "x64")]
-    stacks: [Vec<[f32; 16]>; 2],
+    matrices: Matrices,
     /// glDepthRange with near > far, which WebGL refuses (INVALID_OPERATION): the range is set
     /// the right way round and clip-space z negated, which maps depth the same way.
     flip_depth: bool,
@@ -102,6 +96,94 @@ fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     })
 }
 
+/// The matrices of glMatrixMode's modes (modelview, projection, texture), the one the matrix
+/// calls edit, and glPushMatrix's stacks.
+struct Matrices {
+    /// The index of the mode matrix calls edit.
+    mode: usize,
+    m: [[f32; 16]; 3],
+    /// glPushMatrix's saved matrices, per mode. (This and the pixel-store alignments come with
+    /// the x64 feature, for OpenArena: off, Gl, a thread-local, keeps the layout of a build
+    /// without them.)
+    #[cfg(feature = "x64")]
+    stacks: [Vec<[f32; 16]>; 3],
+}
+
+const MODELVIEW: usize = 0;
+const PROJECTION: usize = 1;
+const TEXTURE: usize = 2;
+
+impl Default for Matrices {
+    fn default() -> Self {
+        Matrices {
+            mode: MODELVIEW,
+            m: [IDENTITY; 3],
+            #[cfg(feature = "x64")]
+            stacks: Default::default(),
+        }
+    }
+}
+
+impl Matrices {
+    /// glMatrixMode. Other modes (GL_COLOR, without the imaging subset) are an error that
+    /// leaves the mode as it was.
+    fn set_mode(&mut self, mode: u32) {
+        self.mode = match mode {
+            GL_MODELVIEW => MODELVIEW,
+            GL_PROJECTION => PROJECTION,
+            GL_TEXTURE => TEXTURE,
+            _ => {
+                log::warn!("glMatrixMode({mode:#x}): ignored");
+                return;
+            }
+        };
+    }
+
+    fn current(&mut self) -> &mut [f32; 16] {
+        &mut self.m[self.mode]
+    }
+
+    fn mult(&mut self, m: &[f32; 16]) {
+        let cur = self.current();
+        *cur = mul(cur, m);
+    }
+
+    #[cfg(feature = "x64")]
+    fn push(&mut self) {
+        let m = self.m[self.mode];
+        self.stacks[self.mode].push(m);
+    }
+
+    #[cfg(feature = "x64")]
+    fn pop(&mut self) {
+        if let Some(m) = self.stacks[self.mode].pop() {
+            self.m[self.mode] = m;
+        }
+    }
+
+    /// Projection times modelview.
+    fn mvp(&self) -> [f32; 16] {
+        mul(&self.m[PROJECTION], &self.m[MODELVIEW])
+    }
+
+    /// The texture matrix, if it isn't the identity.
+    fn texture(&self) -> Option<&[f32; 16]> {
+        (self.m[TEXTURE] != IDENTITY).then_some(&self.m[TEXTURE])
+    }
+}
+
+/// Texture coordinates (s, t, 0, 1) through the texture matrix. Vertices carry two coordinates,
+/// so a projective q is divided out per vertex (GL divides per fragment).
+fn transform_uv(m: &[f32; 16], [s, t]: [f32; 2]) -> [f32; 2] {
+    let row = |r: usize| m[r] * s + m[4 + r] * t + m[12 + r];
+    let (x, y, q) = (row(0), row(1), row(3));
+    if q != 0. && q != 1. {
+        [x / q, y / q]
+    } else {
+        [x, y]
+    }
+}
+
 impl Gl {
     pub fn new(r: Renderer) -> Self {
         Gl {
@@ -112,11 +194,7 @@ impl Gl {
             alpha_test: false,
             alpha_func: 0x207, // GL_ALWAYS
             alpha_ref: 0.,
-            matrix_mode: GL_MODELVIEW,
-            modelview: IDENTITY,
-            projection: IDENTITY,
-            #[cfg(feature = "x64")]
-            stacks: Default::default(),
+            matrices: Matrices::default(),
             flip_depth: false,
             color: [1.; 4],
             uv: [0.; 2],
@@ -138,7 +216,7 @@ impl Gl {
         if self.pending.is_empty() {
             return;
         }
-        let mut mvp = mul(&self.projection, &self.modelview);
+        let mut mvp = self.matrices.mvp();
         if self.flip_depth {
             for i in [2, 6, 10, 14] {
                 mvp[i] = -mvp[i]; // row 2 (z) of the column-major matrix
@@ -150,21 +228,14 @@ impl Gl {
             alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
             alpha_ref: self.alpha_ref,
         };
+        // Any matrix change flushes first, so the texture matrix applies to the whole batch.
+        if let Some(t) = self.matrices.texture() {
+            for v in &mut self.pending {
+                [v[4], v[5]] = transform_uv(t, [v[4], v[5]]);
+            }
+        }
         self.r.draw(&d, &self.pending);
         self.pending.clear();
-    }
-
-    fn matrix(&mut self) -> &mut [f32; 16] {
-        if self.matrix_mode == GL_PROJECTION {
-            &mut self.projection
-        } else {
-            &mut self.modelview
-        }
-    }
-
-    fn mult_matrix(&mut self, m: &[f32; 16]) {
-        let cur = *self.matrix();
-        *self.matrix() = mul(&cur, m);
     }
 
     /// Append a primitive as triangles.
@@ -804,37 +875,30 @@ pub fn glTexParameteri(_ctx: &mut Context, target: u32, pname: u32, value: i32) 
 
 #[win32_derive::dllexport]
 pub fn glMatrixMode(_ctx: &mut Context, mode: u32) {
-    with(|g| g.matrix_mode = mode);
+    with(|g| g.matrices.set_mode(mode));
 }
 
 #[win32_derive::dllexport]
 pub fn glLoadIdentity(_ctx: &mut Context) {
-    change(|g| *g.matrix() = IDENTITY);
+    change(|g| *g.matrices.current() = IDENTITY);
 }
 
 #[win32_derive::dllexport]
 pub fn glLoadMatrixf(ctx: &mut Context, m: u32) {
     let m = read_f32s(ctx, m);
-    change(|g| *g.matrix() = m);
+    change(|g| *g.matrices.current() = m);
 }
 
 #[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glPushMatrix(_ctx: &mut Context) {
-    with(|g| {
-        let m = *g.matrix();
-        g.stacks[(g.matrix_mode == GL_PROJECTION) as usize].push(m);
-    });
+    with(|g| g.matrices.push());
 }
 
 #[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glPopMatrix(_ctx: &mut Context) {
-    change(|g| {
-        if let Some(m) = g.stacks[(g.matrix_mode == GL_PROJECTION) as usize].pop() {
-            *g.matrix() = m;
-        }
-    });
+    change(|g| g.matrices.pop());
 }
 
 #[cfg(feature = "x64")]
@@ -842,7 +906,7 @@ pub fn glPopMatrix(_ctx: &mut Context) {
 pub fn glTranslatef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
     let mut m = IDENTITY;
     m[12..15].copy_from_slice(&[x, y, z]);
-    change(|g| g.mult_matrix(&m));
+    change(|g| g.matrices.mult(&m));
 }
 
 #[cfg(feature = "x64")]
@@ -863,7 +927,7 @@ pub fn glTexParameterf(ctx: &mut Context, target: u32, pname: u32, value: f32) {
 #[win32_derive::dllexport]
 pub fn glMultMatrixf(ctx: &mut Context, m: u32) {
     let m = read_f32s(ctx, m);
-    change(|g| g.mult_matrix(&m));
+    change(|g| g.matrices.mult(&m));
 }
 
 #[win32_derive::dllexport]
@@ -887,7 +951,7 @@ pub fn glFrustum(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: 
         0.,
     ]
     .map(|x| x as f32);
-    change(|g| g.mult_matrix(&m));
+    change(|g| g.matrices.mult(&m));
 }
 
 #[win32_derive::dllexport]
@@ -911,7 +975,7 @@ pub fn glOrtho(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f6
         1.,
     ]
     .map(|x| x as f32);
-    change(|g| g.mult_matrix(&m));
+    change(|g| g.matrices.mult(&m));
 }
 
 // ---- State GLES shares: flush, then pass it on.
@@ -1019,4 +1083,66 @@ pub fn glClear(_ctx: &mut Context, mask: u32) {
     }
 
     change(|g| unsafe { g.r.gl.clear(mask) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn translate(x: f32, y: f32, z: f32) -> [f32; 16] {
+        let mut m = IDENTITY;
+        m[12..15].copy_from_slice(&[x, y, z]);
+        m
+    }
+
+    #[test]
+    fn texture_matrix_is_its_own() {
+        let mut m = Matrices::default();
+        m.mult(&translate(1., 2., 3.));
+        let modelview = m.m[MODELVIEW];
+        m.set_mode(GL_TEXTURE);
+        *m.current() = IDENTITY;
+        m.mult(&translate(0.5, 0.25, 0.));
+        assert_eq!(m.m[MODELVIEW], modelview);
+        assert_eq!(m.m[PROJECTION], IDENTITY);
+        assert_eq!(transform_uv(m.texture().unwrap(), [1., 1.]), [1.5, 1.25]);
+        // An unknown mode (GL_COLOR) leaves the texture matrix selected.
+        m.set_mode(0x1800);
+        *m.current() = IDENTITY;
+        assert!(m.texture().is_none());
+        assert_eq!(m.m[MODELVIEW], modelview);
+        m.set_mode(GL_PROJECTION);
+        *m.current() = translate(0., 0., 1.);
+        assert_eq!(m.mvp(), mul(&translate(0., 0., 1.), &modelview));
+    }
+
+    #[cfg(feature = "x64")]
+    #[test]
+    fn matrix_stacks_per_mode() {
+        let mut m = Matrices::default();
+        m.mult(&translate(1., 0., 0.));
+        m.push();
+        m.set_mode(GL_TEXTURE);
+        m.push();
+        m.mult(&translate(0., 1., 0.));
+        m.set_mode(GL_MODELVIEW);
+        *m.current() = IDENTITY;
+        m.set_mode(GL_TEXTURE);
+        m.pop();
+        assert_eq!(m.m[TEXTURE], IDENTITY);
+        assert_eq!(m.m[MODELVIEW], IDENTITY);
+        m.set_mode(GL_MODELVIEW);
+        m.pop();
+        assert_eq!(m.m[MODELVIEW], translate(1., 0., 0.));
+        // Popping an empty stack keeps the matrix.
+        m.pop();
+        assert_eq!(m.m[MODELVIEW], translate(1., 0., 0.));
+    }
+
+    #[test]
+    fn projective_texture_coordinates() {
+        let mut m = IDENTITY;
+        m[15] = 2.; // q = 2
+        assert_eq!(transform_uv(&m, [1., 3.]), [0.5, 1.5]);
+    }
 }
