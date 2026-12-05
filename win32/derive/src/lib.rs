@@ -149,15 +149,20 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
         )
     };
 
+    // Paths are absolute (`::winapi`, `::runtime`), so the attribute works in any crate that
+    // depends on winapi and runtime under those names, not only in winapi itself (which names
+    // itself with `extern crate self as winapi`). The Win64 wrapper goes through
+    // `::winapi::__win64!`, which keeps it only when *winapi* has the x64 feature: a using
+    // crate needs no feature of its own.
     let out: TokenStream = quote! {
-        static mut #trace_cache: Option<crate::trace::Trace> = None;
+        static mut #trace_cache: Option<::winapi::trace::Trace> = None;
         #[allow(static_mut_refs)]
-        pub fn #wrapper_name(ctx: &mut crate::Context) -> runtime::Cont {
-            use crate::{ABIReturn, FromABIParam};
-            use runtime::*;
+        pub fn #wrapper_name(ctx: &mut ::runtime::Context) -> ::runtime::Cont {
+            use ::winapi::{ABIReturn, FromABIParam};
+            use ::runtime::*;
             #fetch_args
-            let trace = crate::trace::get(unsafe { &mut #trace_cache }, file!());
-            if matches!(trace, crate::trace::Trace::Before) {
+            let trace = ::winapi::trace::get(unsafe { &mut #trace_cache }, file!());
+            if matches!(trace, ::winapi::trace::Trace::Before) {
                 #trace
             }
             #set_ret
@@ -165,23 +170,24 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             ctx.indirect32(return_addr)
         }
 
-        /// The same function called from 64-bit code (Win64 convention): arguments in rcx,
-        /// rdx, r8, r9 and then the stack, result in rax, the caller pops the arguments.
-        /// Only in winapi built with the x64 feature (64-bit programs).
-        #[cfg(feature = "x64")]
-        #[allow(static_mut_refs)]
-        pub fn #wrapper64_name(ctx: &mut crate::Context) -> runtime::Cont {
-            use crate::{ABIReturn, FromABIParam};
-            use runtime::*;
-            let sp = crate::win64_home(ctx);
-            #fetch_args64
-            let trace = crate::trace::get(unsafe { &mut #trace_cache }, file!());
-            if matches!(trace, crate::trace::Trace::Before) {
-                #trace
+        ::winapi::__win64! {
+            /// The same function called from 64-bit code (Win64 convention): arguments in rcx,
+            /// rdx, r8, r9 and then the stack, result in rax, the caller pops the arguments.
+            /// Only when winapi is built with the x64 feature (64-bit programs).
+            #[allow(static_mut_refs)]
+            pub fn #wrapper64_name(ctx: &mut ::runtime::Context) -> ::runtime::Cont {
+                use ::winapi::{ABIReturn, FromABIParam};
+                use ::runtime::*;
+                let sp = ::winapi::win64_home(ctx);
+                #fetch_args64
+                let trace = ::winapi::trace::get(unsafe { &mut #trace_cache }, file!());
+                if matches!(trace, ::winapi::trace::Trace::Before) {
+                    #trace
+                }
+                #set_ret64
+                ctx.cpu64.regs.rsp += 8;
+                ctx.indirect32(return_addr)
             }
-            #set_ret64
-            ctx.cpu64.regs.rsp += 8;
-            ctx.indirect32(return_addr)
         }
     }
     .into();
@@ -234,7 +240,7 @@ pub fn abi_enum(item: proc_macro::TokenStream) -> proc_macro::TokenStream {
             }
         }
 
-        impl crate::FromABIParam for #name {
+        impl ::winapi::FromABIParam for #name {
             #[allow(unused)]
             fn from_abi(value: u32) -> Self {
                 #name::try_from(value).unwrap()

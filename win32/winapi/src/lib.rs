@@ -2,6 +2,11 @@
 #![allow(non_camel_case_types)]
 #![allow(non_upper_case_globals)]
 
+// `#[win32_derive::dllexport]` and `#[derive(ABIEnum)]` expand to absolute paths
+// (`::winapi::trace::Trace`, `::winapi::FromABIParam`...), so that crates outside winapi can
+// use them (a game layer providing a DLL's functions); this makes the paths resolve here too.
+extern crate self as winapi;
+
 pub mod advapi32;
 pub mod bitmap_format;
 pub mod clientsdk;
@@ -147,6 +152,24 @@ pub use handle::{HANDLE, Handles};
 pub use point::POINT;
 pub use ptr::Ptr;
 pub use rect::RECT;
+
+/// Keeps its contents when winapi is built with the x64 feature, and drops them otherwise.
+/// `#[dllexport]` wraps each function's Win64 wrapper in it, so whether the wrapper exists is
+/// decided by winapi's feature in every crate the attribute is used in (a `#[cfg(feature)]` in
+/// the expansion would be evaluated in the using crate, which would need an `x64` feature of
+/// its own, kept in step with winapi's).
+#[cfg(feature = "x64")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __win64 {
+    ($($item:tt)*) => { $($item)* };
+}
+#[cfg(not(feature = "x64"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __win64 {
+    ($($item:tt)*) => {};
+}
 
 macro_rules! stub {
     ($arg:expr) => {{
