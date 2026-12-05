@@ -85,6 +85,43 @@ pub fn release_surface(mem: &mut Memory, addr: u32) -> u32 {
     result.unwrap_or(0)
 }
 
+/// IDirectDrawSurface::AddAttachedSurface: attach `attach` to `this` as its back buffer. The
+/// chain holds a reference on it (as real DirectDraw does), which releasing `this` drops
+/// (release_surface). Errors as in Wine's ddraw: a surface can't be attached to itself
+/// (DDERR_CANNOTATTACHSURFACE), nor attached twice, here or to another surface
+/// (DDERR_SURFACEALREADYATTACHED). Wine extends a flipping chain when `this` already has a
+/// back buffer; a surface here has one attachment, so the old one is detached and the chain's
+/// reference on it released first, rather than leaked.
+pub fn add_attached_surface(mem: &mut Memory, this: u32, attach: u32) -> DD {
+    if this == attach {
+        return DD::ERR_CANNOTATTACHSURFACE;
+    }
+    let old = {
+        let surfaces = state().surf.borrow();
+        let (Some(surface), Some(attached)) = (surfaces.get(&this), surfaces.get(&attach)) else {
+            return DD::ERR_GENERIC;
+        };
+        if attached.borrow().primary.is_some() {
+            return DD::ERR_SURFACEALREADYATTACHED;
+        }
+        let mut a = attached.borrow_mut();
+        a.refs += 1;
+        a.primary = Some(surface.clone());
+        drop(a);
+        surface.borrow_mut().attached.replace(attached.clone())
+    };
+    if let Some(old) = old {
+        let addr = {
+            let mut old = old.borrow_mut();
+            old.primary = None;
+            old.addr
+        };
+        drop(old);
+        release_surface(mem, addr);
+    }
+    DD::OK
+}
+
 /// IDirectDrawSurface(7)::GetAttachedSurface: the attached surface's address, with a reference
 /// added for the caller (it releases it).
 pub fn get_attached_surface(addr: u32) -> Option<u32> {
@@ -436,8 +473,21 @@ pub struct Palette {
 }
 
 /// The pixel format of a surface or display mode with this many bits per pixel: 8 is
-/// palettized, anything else the 32-bit format.
+/// palettized, 16 is RGB565 (what Surface::to_rgba converts 2-byte pixels from), anything else
+/// the 32-bit format.
 pub fn pixel_format(bpp: u32) -> DDPIXELFORMAT {
+    if bpp == 16 {
+        return DDPIXELFORMAT {
+            dwSize: std::mem::size_of::<DDPIXELFORMAT>() as u32,
+            dwFlags: 0x40, // DDPF_RGB
+            dwFourCC: 0,
+            dwRGBBitCount: 16,
+            dwRBitMask: 0xf800,
+            dwGBitMask: 0x07e0,
+            dwBBitMask: 0x001f,
+            dwRGBAlphaBitMask: 0,
+        };
+    }
     if bpp != 8 {
         return get_pixel_format();
     }
@@ -770,4 +820,30 @@ pub fn get_color_key(ctx: &mut Context, this: u32, dwFlags: u32, lpDDColorKey: u
     ctx.memory.write::<u32>(lpDDColorKey, key.low);
     ctx.memory.write::<u32>(lpDDColorKey + 4, key.high);
     DD::OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 16-bit surfaces and modes are RGB565, as Surface::to_rgba reads them; 8 is palettized
+    /// and 32 the 32-bit format.
+    #[test]
+    fn pixel_formats() {
+        let f = pixel_format(16);
+        assert_eq!((f.dwFlags, f.dwRGBBitCount), (0x40, 16));
+        assert_eq!(
+            (
+                f.dwRBitMask,
+                f.dwGBitMask,
+                f.dwBBitMask,
+                f.dwRGBAlphaBitMask
+            ),
+            (0xf800, 0x07e0, 0x001f, 0)
+        );
+        assert_eq!(f.dwSize, std::mem::size_of::<DDPIXELFORMAT>() as u32);
+        assert_eq!(pixel_format(8).dwRGBBitCount, 8);
+        assert_eq!(pixel_format(8).dwFlags, 0x60);
+        assert_eq!(pixel_format(32).dwRGBBitCount, 32);
+    }
 }
