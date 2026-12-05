@@ -311,7 +311,7 @@ pub fn FindResourceA(ctx: &mut Context, hModule: u32, lpName: u32, lpType: u32) 
     find_resource_addr_in(ctx, hModule, name, typ)
 }
 
-fn memory_wstr(units: &[u16]) -> &widestring::U16Str {
+pub(crate) fn memory_wstr(units: &[u16]) -> &widestring::U16Str {
     widestring::U16Str::from_slice(units)
 }
 

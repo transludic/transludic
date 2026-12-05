@@ -65,11 +65,6 @@ pub fn CreateFontIndirectW(_ctx: &mut Context, a0: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn CreatePalette(_ctx: &mut Context, a0: u32) -> u32 {
-    crate::unimplemented_call!("gdi32!CreatePalette", 0x0u32, a0)
-}
-
-#[win32_derive::dllexport]
 pub fn CreateRectRgn(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
     crate::unimplemented_call!("gdi32!CreateRectRgn", 0x0u32, a0, a1, a2, a3)
 }
@@ -124,11 +119,6 @@ pub fn GetICMProfileW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn GetPaletteEntries(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("gdi32!GetPaletteEntries", 0x0u32, a0, a1, a2, a3)
-}
-
-#[win32_derive::dllexport]
 pub fn GetRegionData(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("gdi32!GetRegionData", 0x0u32, a0, a1, a2)
 }
@@ -168,11 +158,6 @@ pub fn GetTextMetricsW(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn RealizePalette(_ctx: &mut Context, a0: u32) -> u32 {
-    crate::unimplemented_call!("gdi32!RealizePalette", 0x0u32, a0)
-}
-
-#[win32_derive::dllexport]
 pub fn RectInRegion(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("gdi32!RectInRegion", 0x0u32, a0, a1)
 }
@@ -180,16 +165,6 @@ pub fn RectInRegion(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn Rectangle(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
     crate::unimplemented_call!("gdi32!Rectangle", 0x0u32, a0, a1, a2, a3, a4)
-}
-
-#[win32_derive::dllexport]
-pub fn SelectPalette(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("gdi32!SelectPalette", 0x0u32, a0, a1, a2)
-}
-
-#[win32_derive::dllexport]
-pub fn SetPaletteEntries(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("gdi32!SetPaletteEntries", 0x0u32, a0, a1, a2, a3)
 }
 
 #[win32_derive::dllexport]

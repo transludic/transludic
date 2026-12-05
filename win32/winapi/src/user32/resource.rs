@@ -109,6 +109,28 @@ pub fn LoadStringA(
     n as i32
 }
 
+/// The module's RT_ACCELERATOR resource (its address is the handle; TranslateAccelerator doesn't
+/// translate yet), or null with ERROR_RESOURCE_NAME_NOT_FOUND.
+#[win32_derive::dllexport]
+pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u32) -> HACCEL {
+    let name_s;
+    let name = if lpTableName >> 16 == 0 {
+        exe::ResourceName::Id(lpTableName)
+    } else {
+        name_s = ctx
+            .memory
+            .read_str(lpTableName)
+            .encode_utf16()
+            .collect::<Vec<u16>>();
+        exe::ResourceName::Name(crate::kernel32::memory_wstr(&name_s))
+    };
+    let at = kernel32::find_resource_addr_in(ctx, hInstance, name, exe::ResourceName::Id(9));
+    if at == 0 {
+        kernel32::set_last_error(1814);
+    }
+    at
+}
+
 #[win32_derive::dllexport(stub)]
 pub fn LoadAcceleratorsW(
     _ctx: &mut Context,
