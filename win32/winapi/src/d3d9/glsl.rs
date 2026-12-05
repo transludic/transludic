@@ -554,6 +554,9 @@ impl Gen<'_> {
                 let ty = self.ps_key.tex_types[sn as usize & 15];
                 let c = if ty == 0 { "xy" } else { "xyz" };
                 let e = format!("textureLod(s{sn}, ({coord}).{c}, ({coord}).w)");
+                // The texture's channel fixup, as for texld (pixel shaders: a vertex shader's
+                // key has none, and Direct3D 9 hardware fetches only float formats there).
+                let e = super::format::fixup_glsl(self.ps_key.fixups[sn as usize & 15], &e);
                 out.push(self.assign(&d, &e)?);
             }
             op::TEXCOORD if self.ver < 0x0104 => {
