@@ -483,6 +483,29 @@ pub fn ordinal1(ctx: &mut Context, lpGuid: u32, ppDS: u32, pUnkOuter: u32) -> u3
     DirectSoundCreate(ctx, lpGuid, ppDS, pUnkOuter)
 }
 
+/// DirectSoundCreate8 (dsound.dll exports it by ordinal 11 as well as by name).
+#[win32_derive::dllexport]
+pub fn ordinal11(ctx: &mut Context, lpGuid: u32, ppDS8: u32, pUnkOuter: u32) -> u32 {
+    DirectSoundCreate8(ctx, lpGuid, ppDS8, pUnkOuter)
+}
+
+#[win32_derive::dllexport]
+pub fn DirectSoundCreate8(ctx: &mut Context, lpGuid: u32, ppDS8: u32, pUnkOuter: u32) -> u32 {
+    if lpGuid != 0 {
+        log::warn!("DirectSoundCreate8: device GUID ignored, using the default device");
+    }
+    assert_eq!(pUnkOuter, 0);
+    let addr = crate::dsound8::create(ctx);
+    ctx.memory.write(ppDS8, addr);
+    DS_OK
+}
+
+/// DirectSoundEnumerateA by ordinal (2).
+#[win32_derive::dllexport]
+pub fn ordinal2(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> u32 {
+    DirectSoundEnumerateA(ctx, lpCallback, lpContext)
+}
+
 #[win32_derive::dllexport]
 pub fn DirectSoundEnumerateA(_ctx: &mut Context, _lpCallback: u32, _lpContext: u32) -> u32 {
     // Report no devices to enumerate; apps that care use the default device,

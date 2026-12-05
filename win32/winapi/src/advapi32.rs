@@ -5,10 +5,126 @@ use crate::stub;
 pub type HKEY = u32;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_MORE_DATA: u32 = 234;
+
+/// A registry to read from, empty unless a program brings one: THESEUS_REGISTRY names a text
+/// file of values, one per line, tab-separated: `<key path>\t<value name>\t<type>\t<data>`,
+/// where the key path starts with HKLM, HKCU, HKCR or HKU, the type is sz, expand_sz or dword,
+/// and `#` starts a comment line. Keys are found case-insensitively; only the A functions
+/// (RegOpenKeyExA, RegQueryValueExA) read it. Without the file every key is missing, which some
+/// games depend on (Red Alert's Westwood Chat lookup).
+mod registry {
+    use std::{collections::HashMap, sync::Mutex};
+
+    use super::HKEY;
+
+    #[derive(Default)]
+    struct Registry {
+        /// Lowercase key path -> lowercase value name -> (REG_* type, data).
+        keys: HashMap<String, HashMap<String, (u32, Vec<u8>)>>,
+        /// Open handles: the key path each stands for.
+        open: HashMap<HKEY, String>,
+        next: HKEY,
+    }
+
+    static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+
+    fn load() -> Registry {
+        let mut r = Registry {
+            next: 0x5e00_0001,
+            ..Default::default()
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if let Ok(path) = std::env::var("THESEUS_REGISTRY") {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("THESEUS_REGISTRY {path}: {e}"));
+            for line in text.lines() {
+                if line.trim().is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let f: Vec<&str> = line.split('\t').collect();
+                let [key, name, ty, data] = f[..] else {
+                    log::warn!("THESEUS_REGISTRY: bad line {line:?}");
+                    continue;
+                };
+                let (ty, bytes) = match ty {
+                    "sz" => (1, [data.as_bytes(), b"\0"].concat()),
+                    "expand_sz" => (2, [data.as_bytes(), b"\0"].concat()),
+                    "dword" => (4, data.parse::<u32>().unwrap_or(0).to_le_bytes().to_vec()),
+                    _ => {
+                        log::warn!("THESEUS_REGISTRY: bad type in {line:?}");
+                        continue;
+                    }
+                };
+                r.keys
+                    .entry(key.to_ascii_lowercase())
+                    .or_default()
+                    .insert(name.to_ascii_lowercase(), (ty, bytes));
+            }
+            log::info!("registry: {} keys from {path}", r.keys.len());
+        }
+        r
+    }
+
+    fn with<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
+        let mut guard = REGISTRY.lock().unwrap();
+        f(guard.get_or_insert_with(load))
+    }
+
+    fn root(h: HKEY) -> Option<&'static str> {
+        Some(match h {
+            0x8000_0000 => "hkcr",
+            0x8000_0001 => "hkcu",
+            0x8000_0002 => "hklm",
+            0x8000_0003 => "hku",
+            _ => return None,
+        })
+    }
+
+    /// Open `sub` under `parent`: a handle if the key, or a key below it, has values.
+    pub fn open(parent: HKEY, sub: &str) -> Option<HKEY> {
+        with(|r| {
+            let base = match root(parent) {
+                Some(s) => s.to_string(),
+                None => r.open.get(&parent)?.clone(),
+            };
+            let sub = sub.trim_matches('\\').to_ascii_lowercase();
+            let path = if sub.is_empty() {
+                base
+            } else {
+                format!("{base}\\{sub}")
+            };
+            let prefix = format!("{path}\\");
+            let found = r.keys.keys().any(|k| *k == path || k.starts_with(&prefix));
+            log::debug!("registry: open {path}: {found}");
+            if !found {
+                return None;
+            }
+            let h = r.next;
+            r.next += 1;
+            r.open.insert(h, path);
+            Some(h)
+        })
+    }
+
+    pub fn value(key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
+        with(|r| {
+            let path = r.open.get(&key)?;
+            let v = r.keys.get(path)?.get(&name.to_ascii_lowercase()).cloned();
+            log::debug!("registry: {path}\\{name}: {}", v.is_some());
+            v
+        })
+    }
+
+    pub fn close(key: HKEY) {
+        with(|r| r.open.remove(&key));
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn RegCloseKey(_ctx: &mut Context, _hKey: HKEY) -> u32 /* WIN32_ERROR */ {
-    stub!(0)
+pub fn RegCloseKey(_ctx: &mut Context, hKey: HKEY) -> u32 /* WIN32_ERROR */ {
+    registry::close(hKey);
+    0
 }
 
 #[win32_derive::dllexport]
@@ -126,27 +242,61 @@ pub fn RegQueryValueA(
 /// Red Alert go on to read values through unimplemented calls (RegQueryValueA, RegEnumKeyExA).
 #[win32_derive::dllexport]
 pub fn RegOpenKeyExA(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _lpSubKey: u32, /* STR */
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32, /* STR */
     _ulOptions: u32,
     _samDesired: u32, /* REG_SAM_FLAGS */
-    _phkResult: HKEY,
+    phkResult: HKEY,
 ) -> u32 /* WIN32_ERROR */ {
-    ERROR_FILE_NOT_FOUND
+    let sub = if lpSubKey == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpSubKey)
+    };
+    match registry::open(hKey, &sub) {
+        Some(h) => {
+            ctx.memory.write::<u32>(phkResult, h);
+            0
+        }
+        None => ERROR_FILE_NOT_FOUND,
+    }
 }
 
 #[win32_derive::dllexport]
 pub fn RegQueryValueExA(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _lpValueName: u32, /* STR */
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpValueName: u32, /* STR */
     _lpReserved: u32,
-    _lpType: u32, /* REG_VALUE_TYPE */
-    _lpData: u32,
-    _lpcbData: u32,
+    lpType: u32, /* REG_VALUE_TYPE */
+    lpData: u32,
+    lpcbData: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    stub!(ERROR_FILE_NOT_FOUND)
+    let name = if lpValueName == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpValueName)
+    };
+    let Some((ty, data)) = registry::value(hKey, &name) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    if lpType != 0 {
+        ctx.memory.write::<u32>(lpType, ty);
+    }
+    if lpcbData == 0 {
+        return 0;
+    }
+    let room = ctx.memory.read::<u32>(lpcbData) as usize;
+    ctx.memory.write::<u32>(lpcbData, data.len() as u32);
+    if lpData == 0 {
+        return 0;
+    }
+    if room < data.len() {
+        return ERROR_MORE_DATA;
+    }
+    ctx.memory[lpData..][..data.len()].copy_from_slice(&data);
+    0
 }
 
 #[win32_derive::dllexport]

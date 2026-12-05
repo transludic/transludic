@@ -273,6 +273,22 @@ pub fn cvttps2dq(x: u128) -> u128 {
 pub fn cvtps2dq(x: u128) -> u128 {
     from_d(ps(x).map(|a| cvt_i32(a as f64, true)))
 }
+/// cvt(t)ps2pi: the two low singles of `x` (an XMM register's low half, or 64 bits of
+/// memory) to two dwords for an MMX register, truncated or rounded as `cvt_i32`.
+#[inline]
+pub fn cvtps2pi(x: u64, round: bool) -> u64 {
+    let lo = cvt_i32(f32::from_bits(x as u32) as f64, round);
+    let hi = cvt_i32(f32::from_bits((x >> 32) as u32) as f64, round);
+    lo as u64 | (hi as u64) << 32
+}
+/// cvtpi2ps: two dwords (an MMX register or 64 bits of memory) to singles in the low half of
+/// `x`; the high half is kept.
+#[inline]
+pub fn cvtpi2ps(x: u128, src: u64) -> u128 {
+    let lo = (src as u32 as i32 as f32).to_bits();
+    let hi = ((src >> 32) as u32 as i32 as f32).to_bits();
+    set_lo64(x, lo as u64 | (hi as u64) << 32)
+}
 #[inline]
 pub fn cvttpd2dq(x: u128) -> u128 {
     let a = pd(x);

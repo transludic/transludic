@@ -214,6 +214,7 @@ fn run() -> anyhow::Result<()> {
         entry_points.push(tc::EntryPoint::Single(ip));
     }
     if let Some(path) = &args.entry_points_file {
+        let mut forced = Vec::new();
         for line in std::fs::read_to_string(path)?.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -222,7 +223,9 @@ fn run() -> anyhow::Result<()> {
             let ip = parse_ip(line)
                 .map_err(|err| anyhow::anyhow!("{path}: bad address {line:?}: {err}"))?;
             entry_points.push(tc::EntryPoint::Single(ip));
+            forced.push(ip.to_addr());
         }
+        tc::set_forced_entries(forced);
     }
     for range in args.jump_table {
         let mut src = range.start; // TODO

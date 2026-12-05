@@ -673,9 +673,17 @@ pub fn EnableWindow(_ctx: &mut Context, _hWnd: HWND, _bEnable: bool) -> bool {
     stub!(false)
 }
 
+/// The cursor SetCursor last set (nothing is drawn: the host shows its own).
+static CURSOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 #[win32_derive::dllexport]
-pub fn SetCursor(_ctx: &mut Context, _hCursor: u32) -> u32 {
-    stub!(0)
+pub fn SetCursor(_ctx: &mut Context, hCursor: u32) -> u32 {
+    CURSOR.swap(hCursor, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[win32_derive::dllexport]
+pub fn GetCursor(_ctx: &mut Context) -> u32 {
+    CURSOR.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[win32_derive::dllexport]

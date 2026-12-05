@@ -368,6 +368,22 @@ pub fn wsprintfA(ctx: &mut Context) -> i32 {
     out.len() as i32
 }
 
+/// wvsprintfA: wsprintfA with its arguments in a va_list.
+#[win32_derive::dllexport]
+pub fn wvsprintfA(ctx: &mut Context, lpOutput: u32, lpFmt: u32, arglist: u32) -> i32 {
+    let fmt: Vec<u16> = ctx
+        .memory
+        .read_cstr(lpFmt)
+        .iter()
+        .map(|&b| b as u16)
+        .collect();
+    let out = wsprintf_core(ctx, &fmt, arglist, false);
+    for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
+        ctx.memory.write::<u8>(lpOutput + i as u32, *u as u8);
+    }
+    out.len() as i32
+}
+
 #[win32_derive::dllexport]
 pub fn GetForegroundWindow(ctx: &mut Context) -> HWND {
     GetActiveWindow(ctx)

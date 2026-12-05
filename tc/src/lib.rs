@@ -641,3 +641,8 @@ impl State {
         Ok(())
     }
 }
+
+/// Addresses that must be function entries (tc --entry-points-file; see func::FORCED_ENTRIES).
+pub fn set_forced_entries(addrs: Vec<u32>) {
+    let _ = codegen::func::FORCED_ENTRIES.set(addrs);
+}

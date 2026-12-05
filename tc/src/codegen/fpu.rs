@@ -316,6 +316,13 @@ impl<'a> CodeGen<'a> {
             Fcos => {
                 self.line(self.fpu_set_reg(0, format!("{}.cos()", self.fpu_get_reg(0))));
             }
+            // ST(0) becomes its sine, and its cosine is pushed on top.
+            Fsincos => {
+                self.line(format!("let sincos_x: f64 = {};", self.fpu_get_reg(0)));
+                self.line(self.fpu_set_reg(0, "sincos_x.sin()".into()));
+                let push = self.fpu_push("sincos_x.cos()".into());
+                self.line(push);
+            }
             Fsqrt => {
                 self.line(self.fpu_set_reg(0, format!("{}.sqrt()", self.fpu_get_reg(0))));
             }

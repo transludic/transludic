@@ -10,11 +10,15 @@ pub mod comctl32;
 pub mod comdlg32;
 pub mod crash;
 pub mod crypt32;
+pub mod d3d9;
+pub mod d3dx9_27;
 mod data_imports;
 pub mod ddraw;
 pub mod dinput;
+pub mod dinput8;
 mod dllexport;
 pub mod dsound;
+pub mod dsound8;
 pub mod gdi32;
 mod gil;
 mod handle;
@@ -87,6 +91,34 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("ddraw", ddraw::IDirectDrawPalette::EXPORTS),
     ("ddraw", ddraw::IDirectDraw7::EXPORTS),
     ("ddraw", ddraw::IDirectDrawSurface7::EXPORTS),
+    // Direct3D 9, D3DX 9's effects, DirectInput 8 and DirectSound 8 (see com::new_object):
+    // programs that import d3d9, d3dx9_27 or dinput8 get them; DirectSound 8's interfaces are
+    // under "dsound8" (a layout opts in with "dynamic dsound8"), so dsound's numbering stays.
+    ("d3d9", d3d9::IDirect3D9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DDevice9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DSwapChain9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DSurface9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DVolume9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DVertexBuffer9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DIndexBuffer9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DTexture9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DCubeTexture9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DVolumeTexture9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DVertexDeclaration9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DVertexShader9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DPixelShader9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DStateBlock9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DQuery9::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXEffect::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXEffectCompiler::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXBuffer::EXPORTS),
+    ("dinput8", dinput8::IDirectInput8::EXPORTS),
+    ("dinput8", dinput8::IDirectInputDevice8::EXPORTS),
+    ("dsound8", dsound8::IDirectSound8::EXPORTS),
+    ("dsound8", dsound8::IDirectSoundBuffer8::EXPORTS),
+    ("dsound8", dsound8::IDirectSound3DBuffer::EXPORTS),
+    ("dsound8", dsound8::IDirectSound3DListener::EXPORTS),
+    ("dsound8", dsound8::IDirectSoundNotify::EXPORTS),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from

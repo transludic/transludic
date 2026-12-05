@@ -136,6 +136,12 @@ pub(super) fn edges(
     (succ, calls)
 }
 
+/// Addresses from --entry-points-file: function entries even when a block falls or jumps into
+/// them, so an indirect jump the translator didn't resolve can still reach them at run time
+/// (a jump-table target inside a function, e.g. msvcr71's memcpy indexing its tail table with a
+/// negative count).
+pub static FORCED_ENTRIES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+
 pub fn partition(
     blocks: &HashMap<u32, Block>,
     jump_targets: &HashMap<u32, Vec<u32>>,
@@ -163,6 +169,11 @@ pub fn partition(
     }
     if succs.contains_key(&module_entry) {
         entries.insert(module_entry);
+    }
+    for &addr in FORCED_ENTRIES.get().into_iter().flatten() {
+        if succs.contains_key(&addr) {
+            entries.insert(addr);
+        }
     }
     for &addr in succs.keys() {
         if !has_pred.contains(&addr) {

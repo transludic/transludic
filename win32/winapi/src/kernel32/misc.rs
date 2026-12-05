@@ -90,13 +90,10 @@ pub struct STARTUPINFOA {
 
 #[win32_derive::dllexport]
 pub fn GetStartupInfoA(ctx: &mut Context, lpStartupInfo: Ptr<STARTUPINFOA>) {
-    let size = ctx.memory.read::<u32>(lpStartupInfo.addr);
-    if size > 0 && size < std::mem::size_of::<STARTUPINFOA>() as u32 {
-        log::error!("GetStartupInfoA: undersized buffer");
-        return;
-    }
-
+    // The caller's cb is an output here, not a size to check: MSVC 7.1's CRT passes its
+    // STARTUPINFOA with cb uninitialized, and Windows fills the whole structure regardless.
     let info = STARTUPINFOA {
+        cb: std::mem::size_of::<STARTUPINFOA>() as u32,
         ..Default::default()
     };
     lpStartupInfo.write(&mut ctx.memory, info).unwrap();
