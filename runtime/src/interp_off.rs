@@ -15,3 +15,5 @@ pub fn accepts(_: &Context, _: u32) -> bool {
 pub fn try_run(_: &mut Context, _: u32) -> Option<u32> {
     None
 }
+
+pub fn set_heap_code(_: bool) {}

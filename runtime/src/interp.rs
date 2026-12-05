@@ -24,7 +24,9 @@ use std::sync::OnceLock;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
-use crate::ops::{add, and, dec, inc, neg, or, sub, xor};
+use crate::ops::{
+    add, addc, and, dec, imul2_32, inc, neg, or, rol, ror, sar, sbb, shl, shr, sub, xor,
+};
 use crate::{Context, Flags};
 
 /// THESEUS_INTERP=0 turns the fallback off (dispatch panics on unknown code as before).
@@ -62,10 +64,23 @@ thread_local! {
     static ENTRIES: RefCell<std::collections::BTreeSet<u32>> = const { RefCell::new(std::collections::BTreeSet::new()) };
 }
 
+static HEAP_CODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let the interpreter run code anywhere in the guest, not only next to translated code: for
+/// programs that generate code at run time into ordinary heap memory (StarCraft's storm.dll
+/// compiles its blitters, SCode). winapi sets it from THESEUS_INTERP_HEAP=1.
+pub fn set_heap_code(on: bool) {
+    HEAP_CODE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Only addresses near translated code are interpreted (pages with translated code, or next
 /// to one): a garbage pointer still fails cleanly instead of executing junk. The real design
-/// uses the modules' executable sections and executable allocations.
+/// uses the modules' executable sections and executable allocations. With `set_heap_code`,
+/// any address in the guest memory.
 fn plausible(ctx: &Context, pc: u32) -> bool {
+    if HEAP_CODE.load(std::sync::atomic::Ordering::Relaxed) {
+        return (pc as usize) + 15 <= ctx.memory.bytes.len();
+    }
     let page = pc >> 12;
     [page.wrapping_sub(1), page, page.wrapping_add(1)]
         .iter()
@@ -417,6 +432,81 @@ fn step(ctx: &mut Context, i: &Instruction) -> Flow {
             ctx.cpu.regs.ebp = ctx.pop32();
         }
         Nop => {}
+        Movzx => {
+            let v = get(ctx, i, 1);
+            set(ctx, i, 0, v);
+        }
+        Movsx => {
+            let v = match size_of(i, 1) {
+                1 => get(ctx, i, 1) as u8 as i8 as i32 as u32,
+                _ => get(ctx, i, 1) as u16 as i16 as i32 as u32,
+            };
+            set(ctx, i, 0, v);
+        }
+        Not => {
+            let v = !get(ctx, i, 0);
+            set(ctx, i, 0, v);
+        }
+        Adc => {
+            let c = ctx.cpu.flags.contains(Flags::CF) as u32;
+            let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
+            let flags = &mut ctx.cpu.flags;
+            let v = match size_of(i, 0) {
+                1 => addc(x as u8, y as u8, c as u8, flags) as u32,
+                2 => addc(x as u16, y as u16, c as u16, flags) as u32,
+                _ => addc(x, y, c, flags),
+            };
+            set(ctx, i, 0, v);
+        }
+        Sbb => {
+            let v = alu(ctx, i, sbb, sbb, sbb);
+            set(ctx, i, 0, v);
+        }
+        Shl | Shr | Sar | Rol | Ror => {
+            let x = get(ctx, i, 0);
+            let n = if i.op_count() < 2 {
+                1
+            } else {
+                get(ctx, i, 1) as u8
+            };
+            let flags = &mut ctx.cpu.flags;
+            macro_rules! sh {
+                ($f:ident) => {
+                    match size_of(i, 0) {
+                        1 => $f(x as u8, n, flags) as u32,
+                        2 => $f(x as u16, n, flags) as u32,
+                        _ => $f(x, n, flags),
+                    }
+                };
+            }
+            let v = match i.mnemonic() {
+                Shl => sh!(shl),
+                Shr => sh!(shr),
+                Sar => sh!(sar),
+                Rol => sh!(rol),
+                _ => sh!(ror),
+            };
+            set(ctx, i, 0, v);
+        }
+        Xchg => {
+            let (a, b) = (get(ctx, i, 0), get(ctx, i, 1));
+            set(ctx, i, 0, b);
+            set(ctx, i, 1, a);
+        }
+        Cdq => {
+            ctx.cpu.regs.edx = ((ctx.cpu.regs.eax as i32) >> 31) as u32;
+        }
+        Imul if i.op_count() >= 2 => {
+            let (x, y) = if i.op_count() == 3 {
+                (get(ctx, i, 1), get(ctx, i, 2))
+            } else {
+                (get(ctx, i, 0), get(ctx, i, 1))
+            };
+            assert_eq!(size_of(i, 0), 4, "interp: 16-bit imul at {:#x}", i.ip32());
+            let v = imul2_32(x, y, &mut ctx.cpu.flags);
+            set(ctx, i, 0, v);
+        }
+        Movsb | Movsw | Movsd | Stosb | Stosw | Stosd => string_op(ctx, i),
         Jmp => return Flow::Jump(target(ctx, i)),
         Call => return Flow::Call(target(ctx, i)),
         Ret => {
@@ -439,6 +529,55 @@ fn step(ctx: &mut Context, i: &Instruction) -> Flow {
         }
     }
     Flow::Next
+}
+
+/// movs/stos (byte, word, dword), with or without rep; the direction flag is honoured.
+fn string_op(ctx: &mut Context, i: &Instruction) {
+    use Mnemonic::*;
+    let size: u32 = match i.mnemonic() {
+        Movsb | Stosb => 1,
+        Movsw | Stosw => 2,
+        _ => 4,
+    };
+    let step = if ctx.cpu.flags.contains(Flags::DF) {
+        size.wrapping_neg()
+    } else {
+        size
+    };
+    let movs = matches!(i.mnemonic(), Movsb | Movsw | Movsd);
+    let rep = i.has_rep_prefix() || i.has_repe_prefix() || i.has_repne_prefix();
+    let mut count = if rep { ctx.cpu.regs.ecx } else { 1 };
+    let r = &mut ctx.cpu.regs;
+    let (mut si, mut di, eax) = (r.esi, r.edi, r.eax);
+    while count != 0 {
+        let v = if movs {
+            match size {
+                1 => ctx.memory.read::<u8>(si) as u32,
+                2 => ctx.memory.read::<u16>(si) as u32,
+                _ => ctx.memory.read::<u32>(si),
+            }
+        } else {
+            eax
+        };
+        match size {
+            1 => ctx.memory.write::<u8>(di, v as u8),
+            2 => ctx.memory.write::<u16>(di, v as u16),
+            _ => ctx.memory.write::<u32>(di, v),
+        }
+        if movs {
+            si = si.wrapping_add(step);
+        }
+        di = di.wrapping_add(step);
+        count -= 1;
+    }
+    let r = &mut ctx.cpu.regs;
+    if movs {
+        r.esi = si;
+    }
+    r.edi = di;
+    if rep {
+        r.ecx = 0;
+    }
 }
 
 /// The target of a jmp/call: direct, or through a register or memory operand.

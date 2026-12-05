@@ -238,6 +238,11 @@ pub fn run(
     if host::env_var("THESEUS_THUNKS").as_deref() == Some("0") {
         runtime::set_follow_thunks(false);
     }
+    // Code generated at run time into heap memory runs in the interpreter (runtime feature
+    // interp; StarCraft's Storm compiles its blitters).
+    if host::env_var("THESEUS_INTERP_HEAP").as_deref() == Some("1") {
+        runtime::set_interp_heap_code(true);
+    }
     ctx.cpu.regs = regs;
     #[cfg(feature = "x64")]
     {
