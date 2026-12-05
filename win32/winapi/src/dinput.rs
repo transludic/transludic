@@ -60,6 +60,138 @@ const DIGDD_PEEK: u32 = 0x00000001;
 const DIPROP_BUFFERSIZE: u32 = 1;
 /// Offset of DIPROPDWORD::dwData, past the DIPROPHEADER.
 const DIPROPDWORD_DWDATA: u32 = 16;
+/// DIPROP_KEYNAME: a key's name (DIPROPSTRING: the header, then WCHAR wsz[MAX_PATH]).
+const DIPROP_KEYNAME: u32 = 20;
+/// DIPROP_SCANCODE: a key's scan code (DIPROPDWORD).
+const DIPROP_SCANCODE: u32 = 21;
+/// DIPROPHEADER::dwObj and dwHow, and the dwHow values that select one key.
+const DIPROPHEADER_DWOBJ: u32 = 8;
+const DIPROPHEADER_DWHOW: u32 = 12;
+const DIPH_BYOFFSET: u32 = 1;
+const DIPH_BYID: u32 = 2;
+const DIERR_OBJECTNOTFOUND: u32 = make_dierror(0x02); // ERROR_FILE_NOT_FOUND
+const DIERR_UNSUPPORTED: u32 = 0x80004001; // E_NOTIMPL
+
+/// The name Windows gives a key (GetKeyNameText for the US layout, which DirectInput's
+/// DIPROP_KEYNAME reports), by DIK code: the key's scan code, 0x80 set for extended keys.
+/// Games show it in key bindings and prompts (Hitman: Blood Money's on-screen key hints).
+fn key_name(dik: u8) -> Option<&'static str> {
+    const PLAIN: [&str; 0x59] = [
+        "",
+        "Esc",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "0",
+        "-",
+        "=",
+        "Backspace",
+        "Tab",
+        "Q",
+        "W",
+        "E",
+        "R",
+        "T",
+        "Y",
+        "U",
+        "I",
+        "O",
+        "P",
+        "[",
+        "]",
+        "Enter",
+        "Ctrl",
+        "A",
+        "S",
+        "D",
+        "F",
+        "G",
+        "H",
+        "J",
+        "K",
+        "L",
+        ";",
+        "'",
+        "`",
+        "Shift",
+        "\\",
+        "Z",
+        "X",
+        "C",
+        "V",
+        "B",
+        "N",
+        "M",
+        ",",
+        ".",
+        "/",
+        "Right Shift",
+        "Num *",
+        "Alt",
+        "Space",
+        "Caps Lock",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5",
+        "F6",
+        "F7",
+        "F8",
+        "F9",
+        "F10",
+        "Num Lock",
+        "Scroll Lock",
+        "Num 7",
+        "Num 8",
+        "Num 9",
+        "Num -",
+        "Num 4",
+        "Num 5",
+        "Num 6",
+        "Num +",
+        "Num 1",
+        "Num 2",
+        "Num 3",
+        "Num 0",
+        "Num Del",
+        "",
+        "",
+        "\\",
+        "F11",
+        "F12",
+    ];
+    let name = match dik {
+        0..=0x58 => PLAIN[dik as usize],
+        0x9c => "Num Enter",
+        0x9d => "Right Ctrl",
+        0xb5 => "Num /",
+        0xb7 => "Prnt Scrn",
+        0xb8 => "Right Alt",
+        0xc5 => "Pause",
+        0xc7 => "Home",
+        0xc8 => "Up",
+        0xc9 => "Page Up",
+        0xcb => "Left",
+        0xcd => "Right",
+        0xcf => "End",
+        0xd0 => "Down",
+        0xd1 => "Page Down",
+        0xd2 => "Insert",
+        0xd3 => "Delete",
+        0xdb => "Left Windows",
+        0xdc => "Right Windows",
+        0xdd => "Application",
+        _ => "",
+    };
+    (!name.is_empty()).then_some(name)
+}
 
 /// Which physical device a created IDirectInputDevice stands for.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -309,6 +441,9 @@ pub mod IDirectInputDevice {
 
     #[win32_derive::dllexport]
     pub fn GetProperty(ctx: &mut Context, this: u32, rguidProp: u32, pdiph: u32) -> u32 {
+        if rguidProp == DIPROP_KEYNAME || rguidProp == DIPROP_SCANCODE {
+            return key_property(ctx, this, rguidProp, pdiph);
+        }
         if rguidProp != DIPROP_BUFFERSIZE {
             log::warn!("dinput GetProperty: unhandled property {rguidProp:#x}");
             return DIERR_INVALIDPARAM;
@@ -320,6 +455,36 @@ pub mod IDirectInputDevice {
             .buffer_size(kind == DeviceKind::Keyboard);
         ctx.memory
             .write::<u32>(pdiph + DIPROPDWORD_DWDATA, size as u32);
+        DI_OK
+    }
+
+    /// DIPROP_KEYNAME and DIPROP_SCANCODE: a keyboard key's name or scan code, the key chosen
+    /// by its offset in the keyboard's data format (its DIK code) or by its object ID
+    /// (DIDFT_MAKEINSTANCE(DIK code)).
+    fn key_property(ctx: &mut Context, this: u32, prop: u32, pdiph: u32) -> u32 {
+        let (kind, _) = device(this);
+        if kind != DeviceKind::Keyboard {
+            return DIERR_UNSUPPORTED;
+        }
+        let obj = ctx.memory.read::<u32>(pdiph + DIPROPHEADER_DWOBJ);
+        let dik = match ctx.memory.read::<u32>(pdiph + DIPROPHEADER_DWHOW) {
+            DIPH_BYOFFSET => obj,
+            DIPH_BYID => (obj >> 8) & 0xffff,
+            _ => return DIERR_INVALIDPARAM,
+        };
+        let Some(name) = u8::try_from(dik).ok().and_then(key_name) else {
+            return DIERR_OBJECTNOTFOUND;
+        };
+        if prop == DIPROP_SCANCODE {
+            ctx.memory.write::<u32>(pdiph + DIPROPDWORD_DWDATA, dik);
+            return DI_OK;
+        }
+        // WCHAR wsz[MAX_PATH], NUL-terminated.
+        let mut at = pdiph + 16;
+        for unit in name.encode_utf16().chain(std::iter::once(0)) {
+            ctx.memory.write::<u16>(at, unit);
+            at += 2;
+        }
         DI_OK
     }
 
