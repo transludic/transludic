@@ -29,12 +29,19 @@ const SLACK: usize = 64;
 /// The guest's memory: 1 GB unless the program is built with a `guest-<n>m` feature (build-wasm.sh
 /// picks one per program). On wasm it is a static array of this size (below), part of the memory
 /// the page must create (web/host.ts); natively the bound of the addresses handed out.
+///
+/// `guest-2g` and `guest-3g` are native-only: a Rust array can't be larger than isize::MAX
+/// (2 GB - 1 on wasm32), and a wasm32 module's whole memory is at most 4 GB, the program's own
+/// data included. 1 GB (the default) is the largest guest on the web; `guest-768m` sits between
+/// it and 512 MB.
 pub const GUEST_SIZE: usize = if cfg!(feature = "guest-3g") {
     3 << 30
 } else if cfg!(feature = "guest-2g") {
     2 << 30
 } else if cfg!(feature = "guest-1g") {
     1 << 30
+} else if cfg!(feature = "guest-768m") {
+    768 << 20
 } else if cfg!(feature = "guest-512m") {
     512 << 20
 } else if cfg!(feature = "guest-384m") {
@@ -54,7 +61,20 @@ pub const GUEST_SIZE: usize = if cfg!(feature = "guest-3g") {
 /// in a local). Zero-initialized, it takes no space in the module, but the program's memory
 /// must start at least this large (web/host.ts).
 #[cfg(target_arch = "wasm32")]
-pub const WASM_GUEST_SIZE: usize = GUEST_SIZE;
+pub const WASM_GUEST_SIZE: usize = if GUEST_SIZE > 1 << 30 {
+    1 << 30 // guest-2g/3g: only the compile_error below, not an oversized array as well
+} else {
+    GUEST_SIZE
+};
+
+#[cfg(all(
+    target_arch = "wasm32",
+    any(feature = "guest-2g", feature = "guest-3g")
+))]
+compile_error!(
+    "runtime features guest-2g and guest-3g are native-only: a wasm32 guest is at most 1 GB \
+     (guest-1g, the default; guest-768m below it)"
+);
 
 /// The end of the highest guest memory the program has been given so far (mappings, and blocks
 /// of its heaps), which hosts report (the page's telemetry; a log line natively at every 16 MB):

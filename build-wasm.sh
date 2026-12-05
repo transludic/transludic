@@ -42,6 +42,8 @@ fi
 # The guest memory per program (runtime GUEST_SIZE, a static array in the module's memory): what
 # the game needs with room to spare (NOTES.md "Memory footprint"); others keep the default 1 GB.
 # web/host.ts PROGRAMS creates each program's memory at least as large as the module says.
+# The largest guest on the web is 1 GB (guest-1g or none; guest-768m below it): guest-2g and
+# guest-3g are native-only.
 guest_feature() {
     case $1 in
         # Red Alert: its guest top is 61 MB at the menu and 73 MB in a mission (NOTES.md, lane gofs).
