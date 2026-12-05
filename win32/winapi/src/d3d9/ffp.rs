@@ -113,7 +113,7 @@ pub struct Stage {
     pub tex_type: u8,
     /// D3DTTFF_PROJECTED: the coordinate component to divide by (2, 3 or 4), 0 for none.
     pub projected: u8,
-    /// One- or two-channel float texture (see format::Fixup): 1 R, 2 RG.
+    /// How the shader completes the texture's channels (format::Fixup::code).
     pub fixup: u8,
 }
 
@@ -498,11 +498,7 @@ pub fn fragment(k: &PsKey) -> String {
             (_, p) if p != 0 => format!("texture(s{i}, ({coord}).xyz / ({coord}).w)"),
             _ => format!("texture(s{i}, ({coord}).xyz)"),
         };
-        let lookup = match st.fixup {
-            1 => format!("vec4(({lookup}).r, 1.0, 1.0, 1.0)"),
-            2 => format!("vec4(({lookup}).rg, 1.0, 1.0)"),
-            _ => lookup,
-        };
+        let lookup = super::format::fixup_glsl(st.fixup, &lookup);
         let _ = writeln!(s, "    vec4 tex{i} = {lookup};");
         if i > 0 && k.stages[i - 1].cop == top::BUMPENVMAPLUMINANCE {
             let b = i - 1;

@@ -88,6 +88,8 @@ pub const GL_RGBA: u32 = 0x1908;
 pub const GL_DEPTH_COMPONENT: u32 = 0x1902;
 pub const GL_DEPTH_STENCIL: u32 = 0x84f9;
 pub const GL_RGBA8: u32 = 0x8058;
+pub const GL_R8: u32 = 0x8229;
+pub const GL_RG8: u32 = 0x822b;
 pub const GL_RGB8: u32 = 0x8051;
 pub const GL_RGB10_A2: u32 = 0x8059;
 pub const GL_RGBA8_SNORM: u32 = 0x8f97;
@@ -113,6 +115,38 @@ pub enum Fixup {
     R,
     /// Two channels: (r, g, 1, 1).
     Rg,
+    /// Luminance in r (L8 as R8): (r, r, r, 1).
+    L,
+    /// Luminance in r, alpha in g (A8L8 as RG8): (r, r, r, g).
+    La,
+    /// Alpha in r (A8 as R8): (0, 0, 0, r).
+    A,
+}
+
+impl Fixup {
+    /// The fixup as the shader keys carry it (glsl::PsKey, ffp stages): 0 none.
+    pub fn code(self) -> u8 {
+        match self {
+            Fixup::None => 0,
+            Fixup::R => 1,
+            Fixup::Rg => 2,
+            Fixup::L => 3,
+            Fixup::La => 4,
+            Fixup::A => 5,
+        }
+    }
+}
+
+/// The GLSL completing a sampled vec4 `e` per a fixup code (Fixup::code).
+pub fn fixup_glsl(code: u8, e: &str) -> String {
+    match code {
+        1 => format!("vec4(({e}).r, 1.0, 1.0, 1.0)"),
+        2 => format!("vec4(({e}).rg, 1.0, 1.0)"),
+        3 => format!("vec4(({e}).rrr, 1.0)"),
+        4 => format!("({e}).rrrg"),
+        5 => format!("vec4(0.0, 0.0, 0.0, ({e}).r)"),
+        _ => e.to_string(),
+    }
 }
 
 /// A format's GL storage: internal format, upload format and type, bytes per uploaded texel,
@@ -287,6 +321,24 @@ pub fn gl_format(format: u32) -> Option<GlFormat> {
             false,
         ),
         _ => return None,
+    })
+}
+
+/// The one- and two-channel formats stored as they are, R8 and RG8, with the shader completing
+/// the channels (Fixup), rather than expanded to RGBA8: L8 and A8 take a quarter of the GL
+/// memory, A8L8 half. For sampled textures only: as render targets they'd be written as red and
+/// green. None for other formats.
+pub fn gl_format_compact(format: u32) -> Option<GlFormat> {
+    use fmt::*;
+    let (internal, format_, bytes, fixup) = match format {
+        L8 => (GL_R8, GL_RED, 1, Fixup::L),
+        A8 => (GL_R8, GL_RED, 1, Fixup::A),
+        A8L8 => (GL_RG8, GL_RG, 2, Fixup::La),
+        _ => return None,
+    };
+    Some(GlFormat {
+        fixup,
+        ..gl(internal, format_, GL_UNSIGNED_BYTE, bytes, Convert::Copy)
     })
 }
 
@@ -617,6 +669,25 @@ mod tests {
         assert_eq!(convert(&f, &[77], 1, 1, 1, &pal), [0, 0, 0, 77]);
         let f = gl_format(fmt::L8).unwrap();
         assert_eq!(convert(&f, &[77], 1, 1, 1, &pal), [77, 77, 77, 255]);
+    }
+
+    /// L8, A8 and A8L8 stored compact: the bytes as they are, one or two per texel.
+    #[test]
+    fn compact_luminance_copies() {
+        let f = gl_format_compact(fmt::A8L8).unwrap();
+        assert_eq!(
+            (f.internal, f.format, f.bytes, f.fixup),
+            (GL_RG8, GL_RG, 2, Fixup::La)
+        );
+        // Two texels of a 3-byte pitch row each (pitch padding dropped).
+        let src = [100, 50, 7, 101, 51, 8];
+        assert_eq!(convert(&f, &src, 3, 1, 2, &GRAY), [100, 50, 101, 51]);
+        let f = gl_format_compact(fmt::L8).unwrap();
+        assert_eq!(convert(&f, &[77, 78], 2, 2, 1, &GRAY), [77, 78]);
+        assert_eq!(f.fixup, Fixup::L);
+        assert_eq!(gl_format_compact(fmt::A8).unwrap().fixup, Fixup::A);
+        assert!(gl_format_compact(fmt::A8R8G8B8).is_none());
+        assert_eq!(fixup_glsl(4, "t"), "(t).rrrg");
     }
 
     #[test]
