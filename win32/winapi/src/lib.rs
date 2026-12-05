@@ -268,3 +268,39 @@ pub fn run(exe: &EXEData) {
     let mut ctx = load(exe);
     start(&mut ctx, exe);
 }
+
+/// Unit tests that call builtins' wrappers: a thread context over a small guest memory, whose
+/// only code is a return address (`RET`) for the wrappers to jump to.
+#[cfg(test)]
+pub(crate) mod test_util {
+    use runtime::{CPU, Cont, ContFn, Context, Memory};
+
+    pub const RET: u32 = 0x1000;
+    /// The initial stack pointer: the stack grows down from here.
+    pub const STACK: u32 = 0x8000;
+
+    fn ret(_ctx: &mut Context) -> Cont {
+        Cont(ret, 0)
+    }
+    static BLOCKS: [(u32, ContFn); 1] = [(RET, ret)];
+
+    pub fn context() -> Context {
+        crate::trace::init("");
+        let mut mem = Memory::leak_new(0x10000);
+        mem.null_page = false;
+        let mut ctx = Context::new(CPU::default(), 0, 1, mem, &BLOCKS, &[]);
+        ctx.cpu.regs.esp = STACK;
+        ctx
+    }
+
+    /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller
+    /// would before jumping to the builtin.
+    pub fn push_call(ctx: &mut Context, args: &[u32]) {
+        for &a in args.iter().rev() {
+            ctx.cpu.regs.esp -= 4;
+            ctx.memory.write::<u32>(ctx.cpu.regs.esp, a);
+        }
+        ctx.cpu.regs.esp -= 4;
+        ctx.memory.write::<u32>(ctx.cpu.regs.esp, RET);
+    }
+}
