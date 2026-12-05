@@ -45,6 +45,7 @@
   .game .meta { color: var(--muted); font-size: 14px; margin-bottom: 10px; }
   .game p { font-size: 15px; }
   .game .size { color: var(--muted); font-size: 14px; margin-top: auto; padding-top: 6px; }
+  .game .size + .size { margin-top: 0; padding-top: 0; }
   .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
   .play {
     display: inline-block; padding: 9px 16px; border-radius: 8px; text-decoration: none;
@@ -57,7 +58,7 @@
 </style>
 <main>
   <h1>Windows games, translated to WebAssembly</h1>
-  <p class="lede">Two games from the 1990s, running in your browser as WebAssembly, translated ahead of time from their original x86 Windows code by <a href="https://github.com/evmar/theseus">Theseus</a>.</p>
+  <p class="lede">Games from the 1990s, running in your browser as WebAssembly, translated ahead of time from their original x86 Windows code by <a href="https://github.com/evmar/theseus">Theseus</a>.</p>
 
   <p class="warn" id="warn"></p>
 
@@ -69,6 +70,7 @@
       <h2>Command &amp; Conquer: Red Alert</h2>
       <div class="meta">Westwood Studios, 1996 · Windows 95 version 1.04 · freeware from EA since 2008</div>
       <p>The real-time strategy game, from the Allied disc. Click or tap to select, drag to draw a selection box. On a touch screen, two fingers scroll the map.</p>
+      <div class="size">Uses about 0.45 GB of memory.</div>
       <div class="size" data-first="ra"></div>
       <div class="buttons"><a class="play" href="play.html?exe=rap_prog">Play</a></div>
     </section>
@@ -76,6 +78,7 @@
       <h2>Unreal Tournament</h2>
       <div class="meta">Epic Games, 1999 · Game of the Year edition, version 432 · OpenGL renderer</div>
       <p>The arena shooter. Mouse and keyboard (click the game to capture the mouse; the arrow keys move), a gamepad, or the on-screen controls on a touch screen.</p>
+      <div class="size">Uses about 0.65 GB of memory.</div>
       <div class="size" data-first="ut99"></div>
       <div class="buttons">
         <a class="play" href="play.html?exe=utp_prog">Play</a>
@@ -87,12 +90,12 @@
   <h2>What you need</h2>
   <ul>
     <li>A recent desktop browser (Chrome, Edge, Firefox or Safari), or Safari on an iPad.</li>
-    <li>Memory: Red Alert uses about 0.45 GB and Unreal Tournament about 0.65 GB. Run one game at a time.</li>
+    <li>Memory: about half a gigabyte or more for a game. Run one game at a time.</li>
     <li>The first start downloads the game's code and the files it needs to start. Later files are fetched as the game opens them. The browser keeps all of them, so a second visit starts quickly.</li>
   </ul>
 
   <footer>
-    <p><a href="credits.html">Credits and licences</a>: Theseus is open source under the Apache License 2.0. The games belong to their publishers. This site is not affiliated with or endorsed by Electronic Arts or Epic Games.</p>
+    <p><a href="credits.html">Credits and licences</a>: Theseus is open source under the Apache License 2.0. The games belong to their publishers, who have not endorsed this site.</p>
   </footer>
 </main>
 <script type="module" src="./landing.ts"></script>

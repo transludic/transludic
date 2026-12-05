@@ -35,7 +35,7 @@
 // A Keyboard chip brings up the soft keyboard (a hidden text field) and types what it sends as
 // the program's keys: names (Deus Ex's save names), codes on keypads, the console.
 
-import { HOSTED } from "./config.js";
+import { HOSTED, SHIP_UT } from "./config.js";
 import type { PadAction, PadSink } from "./gamepad.js";
 
 /** Where the controls' input goes: the program's keys and mouse buttons, as for a gamepad. While
@@ -141,7 +141,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   // sensitivity as Deus Ex, so the same `look`); Fire is a button, held to keep firing (UT's
   // weapons fire while it is down), and a drag on it aims. It starts in Mouse mode, as Deus Ex
   // does: it starts in its menus, which take drags (sliders); the Mode chip switches to Play.
-  utp_prog: {
+  ...(SHIP_UT ? { utp_prog: {
     stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], walkKey: "ShiftLeft", walk: 0.6 },
     back: "Escape",
     look: 1.6,
@@ -157,7 +157,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Scores", action: { key: "F1" }, at: ["tr", 0.75, 1.75] },
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true },
     ],
-  },
+  } } : {}),
   // Duke Nukem 3D (DOS), its default keys (DUKE3D.CFG): the stick walks (Up/Down) and strafes
   // (Strafe_Left ",", Strafe_Right "."), pulsed for a partial lean (input is sampled every
   // 30 Hz tic: 133 ms is four tics), and runs (LShift) pushed to the rim; "Stick: turn" puts the

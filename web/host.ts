@@ -17,7 +17,7 @@ import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
-import { DATA_BASE, GAMES, HOSTED, INDEX_BASE } from "./config.js";
+import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_RA, SHIP_UT } from "./config.js";
 import { StartScreen } from "./start.js";
 
 class MessageQueue implements PadSink {
@@ -1108,7 +1108,7 @@ const PROGRAMS = new Map<string, Program>([
   // Red Alert for Windows 95 (deusex-web/ra): the C:\ tree (game in C:\WESTWOOD\REDALERT, the
   // Allied disc's files in C:\CD1, which is drive D:) served from public/ra, listed in
   // ra-index.json.
-  ["rap_prog", {
+  ...(SHIP_RA ? [["rap_prog", {
     title: "Command & Conquer: Red Alert",
     files: tree("ra"),
     // A 128 MB guest (build-wasm.sh): the module's minimum is about 132 MB.
@@ -1121,10 +1121,10 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_CMDLINE", "C:\\WESTWOOD\\REDALERT\\RA95.EXE"],
       ["THESEUS_CDROM", "D,CD1,CD1"],
     ],
-  }],
+  }] as [string, Program]] : []),
   // Unreal Tournament (deusex-web/ut99, GOTY CD version 432): the C:\ tree served from
   // public/ut99, listed in ut99-index.json. The game's log is mirrored to the page's log.
-  ["utp_prog", {
+  ...(SHIP_UT ? [["utp_prog", {
     title: "Unreal Tournament",
     // The game creates Running.ini at start and deletes it when it exits. Closing the tab
     // leaves it, and the next start would open the safe-mode wizard (a modal dialog).
@@ -1134,7 +1134,7 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_CMDLINE", "C:\\System\\UnrealTournament.exe"],
       ["THESEUS_ECHO_FILE", "UnrealTournament.log"],
     ],
-  }],
+  }] as [string, Program]] : []),
   // Duke Nukem 3D shareware 1.3D (deusex-web/duke3d): DOS/4GW, translated whole; C:\ is
   // public/duke (the 17 files of 3dduke13.zip's DN3DSW13.SHR and a DUKE3D.CFG), listed in
   // duke-index.json. The guest is 64 MB (build-wasm.sh).
