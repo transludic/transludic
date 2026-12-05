@@ -10,7 +10,7 @@ use crate::Context;
 use std::sync::Mutex;
 
 #[cfg(not(target_family = "wasm"))]
-mod egl;
+pub(crate) mod egl;
 mod front;
 #[cfg(target_family = "wasm")]
 pub(crate) mod remote;
@@ -436,9 +436,9 @@ pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
     if crate::opengl32_core::active() {
-        let v = crate::opengl32_core::shared::get(pname).unwrap_or(vec![0.]);
+        let v = crate::opengl32_core::shared::get_integers(pname).unwrap_or(vec![0]);
         for (i, x) in v.iter().enumerate() {
-            ctx.memory.write::<i32>(params + 4 * i as u32, *x as i32);
+            ctx.memory.write::<i32>(params + 4 * i as u32, *x);
         }
         return;
     }
@@ -543,7 +543,11 @@ pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn glIsTexture(_ctx: &mut Context, texture: u32) -> u32 {
-    (texture != 0) as u32
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::is_texture(texture) as u32;
+    }
+
+    front::is_texture(texture) as u32
 }
 
 // ---- wgl: one context, always current.

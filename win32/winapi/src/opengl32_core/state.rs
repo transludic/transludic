@@ -190,6 +190,45 @@ pub struct Fb {
     be: Option<Framebuffer>,
     /// Texture names at the color attachments (for integer formats, which glClear can't clear).
     pub color: [u32; 8],
+    /// What is attached, by attachment point (DEPTH_STENCIL_ATTACHMENT as both DEPTH_ and
+    /// STENCIL_ATTACHMENT), for glCheckFramebufferStatus.
+    attachments: HashMap<u32, Attached>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Attached {
+    /// A texture and its mip level.
+    Tex(u32, i32),
+    Rb(u32),
+}
+
+const DEPTH_ATTACHMENT: u32 = 0x8d00;
+const STENCIL_ATTACHMENT: u32 = 0x8d20;
+const DEPTH_STENCIL_ATTACHMENT: u32 = 0x821a;
+pub const FRAMEBUFFER_COMPLETE: u32 = 0x8cd5;
+const FRAMEBUFFER_INCOMPLETE_ATTACHMENT: u32 = 0x8cd6;
+const FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT: u32 = 0x8cd7;
+
+/// Whether WebGL2 can draw into a sized format at this attachment point. Formats not known to be
+/// unrenderable count as renderable (natively, a disagreement with the driver is logged). Float
+/// formats are color-renderable: the page enables EXT_color_buffer_float (GLES 3.2 has them).
+fn renderable(attachment: u32, ifmt: u32) -> bool {
+    const DEPTH: [u32; 3] = [0x81a5, 0x81a6, 0x8cac]; // DEPTH_COMPONENT16, 24, 32F
+    const DEPTH_STENCIL: [u32; 2] = [0x88f0, 0x8cad]; // DEPTH24_STENCIL8, DEPTH32F_STENCIL8
+    const STENCIL_INDEX8: u32 = 0x8d48;
+    match attachment {
+        DEPTH_ATTACHMENT => DEPTH.contains(&ifmt) || DEPTH_STENCIL.contains(&ifmt),
+        STENCIL_ATTACHMENT => DEPTH_STENCIL.contains(&ifmt) || ifmt == STENCIL_INDEX8,
+        _ => {
+            !(DEPTH.contains(&ifmt) || DEPTH_STENCIL.contains(&ifmt) || ifmt == STENCIL_INDEX8)
+                && !matches!(
+                    ifmt,
+                    // RGB32F RGB16F SRGB8 RGB9_E5, the SNORM formats, RGB integer formats
+                    0x8815 | 0x881b | 0x8c41 | 0x8c3d | 0x8f94
+                        ..=0x8f97 | 0x8d71 | 0x8d77 | 0x8d7d | 0x8d83 | 0x8d89 | 0x8d8f
+                )
+        }
+    }
 }
 
 pub struct Sh {
@@ -200,6 +239,8 @@ pub struct Sh {
     pub compiled: bool,
     pub log: String,
     be: Option<Shader>,
+    /// glDeleteShader while attached to a program: deleted when no program has it attached.
+    pub delete_pending: bool,
 }
 
 pub struct Loc {
@@ -222,6 +263,9 @@ pub struct Prog {
     frag_locs: Vec<(String, u32)>,
     /// A fragment shader translated again for this program (glBindFragDataLocation).
     own_frag: Option<Shader>,
+    /// Its vertex shader's glsl::FLIP_DEPTH_UNIFORM, and the value last set.
+    flip_loc: Option<UniformLocation>,
+    flip_sent: Option<bool>,
 }
 
 pub struct Core {
@@ -231,6 +275,8 @@ pub struct Core {
     samplers: HashMap<u32, Sampler>,
     pub fbs: HashMap<u32, Fb>,
     rbs: HashMap<u32, Renderbuffer>,
+    /// Renderbuffer storage: sized format, width, height.
+    rb_storage: HashMap<u32, (u32, i32, i32)>,
     pub vaos: HashMap<u32, Vao>,
     pub shaders: HashMap<u32, Sh>,
     pub programs: HashMap<u32, Prog>,
@@ -258,6 +304,11 @@ pub struct Core {
     pub color_mask: [bool; 4],
     pub cull_face: u32,
     pub front_face: u32,
+    /// glDepthRange as the program set it. Near > far, which WebGL refuses, is given to the
+    /// backend the right way round, with clip-space z negated by the vertex shaders
+    /// (glsl::FLIP_DEPTH_UNIFORM): that maps depth the same way.
+    pub depth_range: [f32; 2],
+    pub flip_depth: bool,
     /// The guest strings handed out (glGetString, glGetStringi), by key.
     pub strings: HashMap<(u32, u32), u32>,
     // What the backend has bound (None: unknown).
@@ -290,6 +341,7 @@ pub fn es_format(ifmt: u32) -> Option<(u32, u32, u32, bool)> {
         0x8d62 => (RGB, 0x8363, 2, false),       // RGB565
         0x8056 => (RGBA, 0x8033, 2, false),      // RGBA4
         0x8057 => (RGBA, 0x8034, 2, false),      // RGB5_A1
+        0x8f97 => (RGBA, 0x1400, 4, false),      // RGBA8_SNORM
         0x8232 => (RED_INT, UB, 1, true),        // R8UI
         0x8231 => (RED_INT, 0x1400, 1, true),    // R8I
         0x8234 => (RED_INT, 0x1403, 2, true),    // R16UI
@@ -323,7 +375,7 @@ pub fn sized(ifmt: u32) -> u32 {
         0x84f9 => 0x88f0,          // DEPTH_STENCIL
         0x8c40 => 0x8c41,          // SRGB -> SRGB8
         0x8c42 => 0x8c43,          // SRGB_ALPHA
-        0x8f97 | 0x805b => 0x881a, // RGBA16 (unorm, not in ES) -> RGBA16F
+        0x805b => 0x881a,          // RGBA16 (unorm, not in ES) -> RGBA16F
         0x8229 | 0x822a => 0x8229, // R16 -> R8 (precision loss)
         f => f,
     }
@@ -357,15 +409,21 @@ fn is_bgra(format: u32) -> bool {
 
 /// Pixels of one format and type made into what a GLES texture of `ifmt` takes, or None.
 fn convert(data: Vec<u8>, format: u32, ty: u32, ifmt: u32, n: usize) -> Option<Vec<u8>> {
-    let (es_fmt, es_ty, es_bpp, _) = es_format(ifmt)?;
+    let (es_fmt, es_ty, es_bpp, integer) = es_format(ifmt)?;
     if format == es_fmt && ty == es_ty {
         return Some(data);
     }
     let (ch, size) = src_layout(format, ty)?;
     if ch == 0 {
-        // BGRA with UNSIGNED_INT_8_8_8_8_REV is B,G,R,A bytes: as BGRA bytes.
-        if ty == 0x8367 && is_bgra(format) && es_ty == UNSIGNED_BYTE && es_bpp == 4 {
-            return convert(data, 0x80e1, UNSIGNED_BYTE, ifmt, n);
+        // UNSIGNED_INT_8_8_8_8(_REV) on a four-component format: one byte per component, the
+        // first in the lowest byte of the word with _REV (as UNSIGNED_BYTE data), in the highest
+        // without (each pixel's bytes reversed).
+        if matches!(ty, 0x8035 | 0x8367) && src_layout(format, UNSIGNED_BYTE) == Some((4, 1)) {
+            let mut data = data;
+            if ty == 0x8035 {
+                data.chunks_exact_mut(4).for_each(|px| px.reverse());
+            }
+            return convert(data, format, UNSIGNED_BYTE, ifmt, n);
         }
         return (size == es_bpp).then_some(data);
     }
@@ -382,7 +440,14 @@ fn convert(data: Vec<u8>, format: u32, ty: u32, ifmt: u32, n: usize) -> Option<V
     }
     let (ch, es_ch, size) = (ch as usize, es_ch as usize, size as usize);
     let mut out = vec![0u8; n * es_ch * size];
-    let one = if size == 1 { 0xff } else { 0 };
+    // A missing alpha is 1 in the component type.
+    let one: Vec<u8> = match es_ty {
+        _ if integer => 1u32.to_le_bytes()[..size].to_vec(),
+        FLOAT => 1f32.to_le_bytes().to_vec(),
+        0x140b => 0x3c00u16.to_le_bytes().to_vec(), // HALF_FLOAT
+        0x1400 => vec![0x7f],                       // BYTE (signed normalized)
+        _ => vec![0xff; size],                      // unsigned normalized
+    };
     for p in 0..n {
         let src = &data[p * ch * size..][..ch * size];
         let dst = &mut out[p * es_ch * size..][..es_ch * size];
@@ -395,7 +460,7 @@ fn convert(data: Vec<u8>, format: u32, ty: u32, ifmt: u32, n: usize) -> Option<V
             if sc < ch {
                 dst[c * size..][..size].copy_from_slice(&src[sc * size..][..size]);
             } else if c == 3 {
-                dst[c * size..][..size].fill(one);
+                dst[c * size..][..size].copy_from_slice(&one);
             }
         }
     }
@@ -423,6 +488,7 @@ impl Core {
             samplers: HashMap::new(),
             fbs,
             rbs: HashMap::new(),
+            rb_storage: HashMap::new(),
             vaos,
             shaders: HashMap::new(),
             programs: HashMap::new(),
@@ -449,6 +515,8 @@ impl Core {
             color_mask: [true; 4],
             cull_face: 0x0405,
             front_face: 0x0901,
+            depth_range: [0., 1.],
+            flip_depth: false,
             strings: HashMap::new(),
             be_program: None,
             be_vao: None,
@@ -476,7 +544,6 @@ impl Core {
 
     /// The backend buffer of `name` for a use of this kind, made (from the copy) if needed.
     fn be_buffer(&mut self, gl: &Gl, name: u32, kind: Kind) -> Option<Buffer> {
-        let vao_be = self.vaos.get(&self.vao).and_then(|v| v.be);
         let b = self.buffers.get_mut(&name)?;
         let slot = match kind {
             Kind::Data => &mut b.data_be,
@@ -498,11 +565,12 @@ impl Core {
                     gl.bind_vertex_array(None);
                     gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(h));
                     gl.buffer_data_u8_slice(ELEMENT_ARRAY_BUFFER, &b.data, usage);
-                    self.be_vao = None;
-                    let _ = vao_be;
                 }
             }
             *slot = Some(h);
+            if kind == Kind::Index {
+                self.element_bound_on_vao0();
+            }
             Some(h)
         }
     }
@@ -543,8 +611,17 @@ impl Core {
                         &b.data[offset..end],
                     );
                 }
-                self.be_vao = None;
+                self.element_bound_on_vao0();
             }
+        }
+    }
+
+    /// An index buffer was bound with no vertex array bound: that changed the element binding of
+    /// the backend's default vertex array, which is vertex array 0's, and unbound the program's.
+    fn element_bound_on_vao0(&mut self) {
+        self.be_vao = None;
+        if let Some(v) = self.vaos.get_mut(&0) {
+            v.emitted_element = None;
         }
     }
 
@@ -895,6 +972,36 @@ impl Core {
         convert(out, format, ty, ifmt, w * h * d)
     }
 
+    /// glReadPixels of RGBA bytes from the read framebuffer: into the bound PIXEL_PACK_BUFFER
+    /// at offset `out` (its copy, then its backend), or else the pixels, for guest memory at
+    /// `out`.
+    pub fn read_pixels(
+        &mut self,
+        r: &mut Renderer,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        out: u32,
+    ) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; (w.max(0) * h.max(0) * 4) as usize];
+        self.sync_fb(r);
+        if self.read_fb == 0 {
+            // Framebuffer 0 at the program's size (downsampled when drawn at a scale).
+            r.read_rect(x, y, w, h, &mut buf);
+            self.after_present();
+        } else {
+            let px = glow::PixelPackData::Slice(Some(&mut buf));
+            unsafe { r.gl.read_pixels(x, y, w, h, 0x1908, UNSIGNED_BYTE, px) };
+        }
+        let pbo = self.bound.get(&PIXEL_PACK_BUFFER).copied().unwrap_or(0);
+        if pbo == 0 {
+            return Some(buf);
+        }
+        self.buffer_sub_data(&r.gl, pbo, out as usize, &buf);
+        None
+    }
+
     // ---- Framebuffers.
 
     pub fn new_fb(&mut self, gl: &Gl) -> u32 {
@@ -962,6 +1069,7 @@ impl Core {
             return;
         };
         let ifmt = sized(ifmt);
+        self.rb_storage.insert(name, (ifmt, w, h));
         unsafe {
             gl.bind_renderbuffer(RENDERBUFFER, Some(be));
             if samples > 0 {
@@ -982,12 +1090,27 @@ impl Core {
         if let Some(be) = self.rbs.remove(&name) {
             unsafe { gl.delete_renderbuffer(be) };
         }
+        self.rb_storage.remove(&name);
     }
 
-    pub fn fb_texture(&mut self, r: &Renderer, fb: u32, attachment: u32, tex: u32, level: i32) {
+    /// Attach a texture's level: glFramebufferTexture2D (`textarget`: TEXTURE_2D or a cube map
+    /// face), glNamedFramebufferTexture (None: the whole texture, which WebGL2 can't attach
+    /// layered: a cube map's first face, a 3D or array texture's first layer).
+    pub fn fb_texture(
+        &mut self,
+        r: &Renderer,
+        fb: u32,
+        attachment: u32,
+        tex: u32,
+        level: i32,
+        textarget: Option<u32>,
+    ) {
         if !self.edit_fb(r, fb) {
             return;
         }
+        // GLES makes a texture object at its first binding (a name only, before: attaching it
+        // fails), as glCreateTextures' program may not have bound it yet.
+        self.edit_texture(&r.gl, tex);
         let (be, target) = match self.textures.get(&tex) {
             Some(t) => (
                 Some(t.be),
@@ -995,16 +1118,94 @@ impl Core {
             ),
             None => (None, TEXTURE_2D),
         };
-        if target != TEXTURE_2D {
-            warn_once(format!("framebuffer attachment of a {target:#x} texture"));
-        }
         unsafe {
-            r.gl.framebuffer_texture_2d(DRAW_FRAMEBUFFER, attachment, TEXTURE_2D, be, level)
+            match target {
+                _ if be.is_none() => {
+                    r.gl.framebuffer_texture_2d(DRAW_FRAMEBUFFER, attachment, TEXTURE_2D, None, 0)
+                }
+                TEXTURE_3D | TEXTURE_2D_ARRAY => {
+                    warn_once(format!(
+                        "framebuffer attachment of a {target:#x} texture: its first layer"
+                    ));
+                    r.gl.framebuffer_texture_layer(DRAW_FRAMEBUFFER, attachment, be, level, 0)
+                }
+                TEXTURE_CUBE_MAP => {
+                    let face = match textarget {
+                        Some(f @ 0x8515..=0x851a) => f,
+                        _ => {
+                            warn_once("framebuffer attachment of a whole cube map: +X".into());
+                            0x8515
+                        }
+                    };
+                    r.gl.framebuffer_texture_2d(DRAW_FRAMEBUFFER, attachment, face, be, level)
+                }
+                _ => {
+                    if textarget.is_some_and(|t| t != target) {
+                        warn_once(format!(
+                            "framebuffer attachment of a {target:#x} texture as {:#x}",
+                            textarget.unwrap()
+                        ));
+                    }
+                    r.gl.framebuffer_texture_2d(DRAW_FRAMEBUFFER, attachment, target, be, level)
+                }
+            }
         };
+        let att = be.map(|_| Attached::Tex(tex, level));
+        self.set_attachment(fb, attachment, att);
         let i = attachment.wrapping_sub(COLOR_ATTACHMENT0) as usize;
         if let (Some(f), true) = (self.fbs.get_mut(&fb), i < 8) {
             f.color[i] = tex;
         }
+    }
+
+    fn set_attachment(&mut self, fb: u32, attachment: u32, att: Option<Attached>) {
+        let Some(f) = self.fbs.get_mut(&fb) else {
+            return;
+        };
+        let points: &[u32] = if attachment == DEPTH_STENCIL_ATTACHMENT {
+            &[DEPTH_ATTACHMENT, STENCIL_ATTACHMENT]
+        } else {
+            &[attachment]
+        };
+        for &p in points {
+            match att {
+                Some(a) => f.attachments.insert(p, a),
+                None => f.attachments.remove(&p),
+            };
+        }
+    }
+
+    /// glCheckFramebufferStatus, from what is attached (the page answers no queries without a
+    /// wait): missing or empty attachments, and formats WebGL2 can't draw into there (which
+    /// GLES counts as an incomplete attachment).
+    pub fn fb_status(&self, fb: u32) -> u32 {
+        if fb == 0 {
+            return FRAMEBUFFER_COMPLETE;
+        }
+        let Some(f) = self.fbs.get(&fb) else {
+            return 0;
+        };
+        if f.attachments.is_empty() {
+            return FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+        }
+        for (&point, &a) in &f.attachments {
+            let image = match a {
+                Attached::Tex(t, level) => self.textures.get(&t).and_then(|t| {
+                    let (w, h, _) = t.size;
+                    let level = level.clamp(0, 31);
+                    (t.ifmt != 0 && (w >> level > 0 || h >> level > 0)).then_some(t.ifmt)
+                }),
+                Attached::Rb(rb) => self
+                    .rb_storage
+                    .get(&rb)
+                    .filter(|(_, w, h)| *w > 0 && *h > 0)
+                    .map(|s| s.0),
+            };
+            if !image.is_some_and(|ifmt| renderable(point, ifmt)) {
+                return FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+            }
+        }
+        FRAMEBUFFER_COMPLETE
     }
 
     pub fn fb_renderbuffer(&mut self, r: &Renderer, fb: u32, attachment: u32, rb: u32) {
@@ -1015,6 +1216,7 @@ impl Core {
         unsafe {
             r.gl.framebuffer_renderbuffer(DRAW_FRAMEBUFFER, attachment, RENDERBUFFER, be)
         };
+        self.set_attachment(fb, attachment, be.map(|_| Attached::Rb(rb)));
         let i = attachment.wrapping_sub(COLOR_ATTACHMENT0) as usize;
         if let (Some(f), true) = (self.fbs.get_mut(&fb), i < 8) {
             f.color[i] = 0;
@@ -1064,6 +1266,7 @@ impl Core {
                 compiled: false,
                 log: String::new(),
                 be: None,
+                delete_pending: false,
             },
         );
         n
@@ -1154,6 +1357,8 @@ impl Core {
                     bound_attribs: Vec::new(),
                     frag_locs: Vec::new(),
                     own_frag: None,
+                    flip_loc: None,
+                    flip_sent: None,
                 },
             );
         }
@@ -1173,6 +1378,7 @@ impl Core {
             if let Some(be) = self.shaders.get(&shader).and_then(|s| s.be) {
                 unsafe { gl.detach_shader(p.be, be) };
             }
+            self.finish_delete(gl, shader);
         }
     }
 
@@ -1247,31 +1453,10 @@ impl Core {
             }
             let ft = ft_own.as_ref().unwrap_or(ft);
             gl.attach_shader(p.be, frag);
-            // Attributes: explicit locations, then the program's bindings, then the lowest free
-            // index, so locations are known here without asking the page.
-            p.attribs.clear();
-            let mut used: HashSet<u32> = vt.inputs.iter().filter_map(|(_, l)| *l).collect();
-            for (n, l) in &vt.inputs {
-                if let Some(l) = l {
-                    p.attribs.insert(n.clone(), *l);
-                }
-            }
-            for (n, i) in &p.bound_attribs {
-                if vt.inputs.iter().any(|(m, l)| m == n && l.is_none()) {
-                    used.insert(*i);
-                    p.attribs.insert(n.clone(), *i);
-                }
-            }
-            for (n, _) in &vt.inputs {
-                if p.attribs.contains_key(n) {
-                    continue;
-                }
-                let i = (0..).find(|i| !used.contains(i)).unwrap();
-                used.insert(i);
-                p.attribs.insert(n.clone(), i);
-            }
+            // Attributes, so locations are known here without asking the page.
+            p.attribs = attrib_locations(&vt.inputs, &p.bound_attribs);
             for (n, &i) in &p.attribs {
-                if vt.inputs.iter().any(|(m, l)| m == n && l.is_none()) {
+                if vt.inputs.iter().any(|(m, l, _)| m == n && l.is_none()) {
                     gl.bind_attrib_location(p.be, i, n);
                 }
             }
@@ -1281,6 +1466,8 @@ impl Core {
                 log::warn!("OpenGL core: program {prog} doesn't link: {}", p.log);
                 return;
             }
+            p.flip_loc = gl.get_uniform_location(p.be, glsl::FLIP_DEPTH_UNIFORM);
+            p.flip_sent = None;
             // Uniforms of both stages: locations as the program will see them.
             let mut all: Vec<&glsl::Uniform> = Vec::new();
             for u in vt.uniforms.iter().chain(ft.uniforms.iter()) {
@@ -1381,17 +1568,31 @@ impl Core {
             if self.be_program == Some(name) {
                 self.be_program = None;
             }
+            for s in p.shaders {
+                self.finish_delete(gl, s);
+            }
         }
     }
 
+    /// glDeleteShader. Attached to a program, the shader is only flagged (as GL does): it stays
+    /// usable, so the program can be linked again, and goes when it is detached everywhere.
     pub fn delete_shader(&mut self, gl: &Gl, name: u32) {
-        // Programs keep its source (for linking again); the backend object goes now (GLES
-        // defers it while attached, as GL does).
-        if let Some(sh) = self.shaders.get_mut(&name) {
-            if let Some(be) = sh.be.take() {
-                unsafe { gl.delete_shader(be) };
-            }
-            sh.ok = false;
+        let Some(sh) = self.shaders.get_mut(&name) else {
+            return;
+        };
+        sh.delete_pending = true;
+        self.finish_delete(gl, name);
+    }
+
+    /// Delete a shader flagged for deletion once no program has it attached.
+    fn finish_delete(&mut self, gl: &Gl, name: u32) {
+        if !self.shaders.get(&name).is_some_and(|s| s.delete_pending)
+            || self.programs.values().any(|p| p.shaders.contains(&name))
+        {
+            return;
+        }
+        if let Some(be) = self.shaders.remove(&name).and_then(|s| s.be) {
+            unsafe { gl.delete_shader(be) };
         }
     }
 
@@ -1487,6 +1688,7 @@ impl Core {
             unsafe { gl.use_program(be) };
             self.be_program = Some(self.program);
         }
+        self.send_flip_depth(gl);
         // Make the buffers first (making an index buffer unbinds the vertex array).
         let Some(v) = self.vaos.get(&self.vao) else {
             return false;
@@ -1568,6 +1770,25 @@ impl Core {
         true
     }
 
+    /// glDepthRange. Near > far is given to the backend the right way round, and the vertex
+    /// shaders negate z (`flip_depth`).
+    pub fn set_depth_range(&mut self, gl: &Gl, n: f64, f: f64) {
+        let (n, f) = (n.clamp(0., 1.) as f32, f.clamp(0., 1.) as f32);
+        self.depth_range = [n, f];
+        self.flip_depth = n > f;
+        unsafe { gl.depth_range_f32(n.min(f), n.max(f)) }
+    }
+
+    /// The current program's flip of clip-space z, if it changed (the program is in use).
+    fn send_flip_depth(&mut self, gl: &Gl) {
+        if let Some(p) = self.programs.get_mut(&self.program) {
+            if p.flip_sent != Some(self.flip_depth) {
+                unsafe { gl.uniform_1_i32(p.flip_loc.as_ref(), self.flip_depth as i32) };
+                p.flip_sent = Some(self.flip_depth);
+            }
+        }
+    }
+
     /// Before SwapBuffers: the frame is in framebuffer 0, which the renderer shows (and reads
     /// back) bound as the read framebuffer.
     pub fn before_present(&mut self, ctx: &Context, r: &Renderer) {
@@ -1626,6 +1847,41 @@ impl Core {
     }
 }
 
+/// Vertex attribute locations: explicit ones, then the program's glBindAttribLocation bindings
+/// (for inputs without one), then the lowest free run of indices. An input takes as many
+/// consecutive locations as it has slots (matrix columns times array elements).
+fn attrib_locations(
+    inputs: &[(String, Option<u32>, u32)],
+    bound: &[(String, u32)],
+) -> HashMap<String, u32> {
+    let mut out = HashMap::new();
+    let mut used = HashSet::new();
+    let take = |used: &mut HashSet<u32>, at: u32, slots: u32| used.extend(at..at + slots);
+    for (n, l, slots) in inputs {
+        if let Some(l) = *l {
+            take(&mut used, l, *slots);
+            out.insert(n.clone(), l);
+        }
+    }
+    for (n, i) in bound {
+        if let Some((_, _, slots)) = inputs.iter().find(|(m, l, _)| m == n && l.is_none()) {
+            take(&mut used, *i, *slots);
+            out.insert(n.clone(), *i);
+        }
+    }
+    for (n, _, slots) in inputs {
+        if out.contains_key(n) {
+            continue;
+        }
+        let i = (0..)
+            .find(|&i| (i..i + slots).all(|k| !used.contains(&k)))
+            .unwrap();
+        take(&mut used, i, *slots);
+        out.insert(n.clone(), i);
+    }
+    out
+}
+
 unsafe fn block_binding(gl: &Gl, program: Program, name: &str, binding: u32) {
     #[cfg(target_family = "wasm")]
     gl.uniform_block_binding_by_name(program, name, binding);
@@ -1663,6 +1919,384 @@ unsafe fn uniform(gl: &Gl, kind: u32, l: Option<&UniformLocation>, transpose: bo
             12 => gl.uniform_matrix_2_f32_slice(l, transpose, &f),
             13 => gl.uniform_matrix_3_f32_slice(l, transpose, &f),
             _ => gl.uniform_matrix_4_f32_slice(l, transpose, &f),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RGBA: u32 = 0x1908;
+    const RGB: u32 = 0x1907;
+    const BGRA: u32 = 0x80e1;
+    const RGBA8: u32 = 0x8058;
+
+    #[test]
+    fn uint_8_8_8_8_is_byte_reversed() {
+        // 0xRRGGBBAA words, stored little-endian: A, B, G, R.
+        let words: Vec<u8> = [0x11223344u32, 0xaabbccdd]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let rgba = convert(words.clone(), RGBA, 0x8035, RGBA8, 2).unwrap();
+        assert_eq!(rgba, [0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd]);
+        // BGRA: the word is 0xBBGGRRAA.
+        let bgra = convert(words.clone(), BGRA, 0x8035, RGBA8, 2).unwrap();
+        assert_eq!(bgra, [0x33, 0x22, 0x11, 0x44, 0xcc, 0xbb, 0xaa, 0xdd]);
+        // _REV: the first component in the lowest byte, as bytes.
+        let rev = convert(words.clone(), RGBA, 0x8367, RGBA8, 2).unwrap();
+        assert_eq!(rev, words);
+        let rev_bgra = convert(words, BGRA, 0x8367, RGBA8, 2).unwrap();
+        assert_eq!(rev_bgra, [0x22, 0x33, 0x44, 0x11, 0xbb, 0xcc, 0xdd, 0xaa]);
+    }
+
+    #[test]
+    fn missing_alpha_is_one_in_the_component_type() {
+        // Normalized bytes.
+        let out = convert(vec![1, 2, 3], RGB, UNSIGNED_BYTE, RGBA8, 1).unwrap();
+        assert_eq!(out, [1, 2, 3, 0xff]);
+        // Floats.
+        let px: Vec<u8> = [0.25f32, 0.5, 0.75]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let out = convert(px, RGB, FLOAT, 0x8814, 1).unwrap();
+        let f: Vec<f32> = out
+            .chunks(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(f, [0.25, 0.5, 0.75, 1.0]);
+        // Half floats.
+        let px: Vec<u8> = [0x3400u16, 0x3800, 0x3a00]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let out = convert(px, RGB, 0x140b, 0x881a, 1).unwrap();
+        assert_eq!(&out[6..], &0x3c00u16.to_le_bytes());
+        // Integers: 1, not 0xff.
+        let out = convert(vec![7, 8, 9], 0x8d98, UNSIGNED_BYTE, 0x8d7c, 1).unwrap();
+        assert_eq!(out, [7, 8, 9, 1]);
+        let px: Vec<u8> = [5u32, 6, 7].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out = convert(px, 0x8d98, 0x1405, 0x8d70, 1).unwrap();
+        assert_eq!(&out[12..], &1u32.to_le_bytes());
+        // Signed normalized bytes: 127.
+        let out = convert(vec![1, 2, 3], RGB, 0x1400, 0x8f97, 1).unwrap();
+        assert_eq!(out, [1, 2, 3, 0x7f]);
+    }
+
+    #[test]
+    fn rgba8_snorm_is_not_rgba16() {
+        assert_eq!(sized(0x8f97), 0x8f97);
+        assert_eq!(es_format(0x8f97), Some((RGBA, 0x1400, 4, false)));
+        assert_eq!(sized(0x805b), 0x881a);
+        // Signed bytes go in as they are.
+        let px = vec![0x81, 0x7f, 0, 0x40];
+        assert_eq!(convert(px.clone(), RGBA, 0x1400, 0x8f97, 1), Some(px));
+    }
+
+    fn input(name: &str, loc: Option<u32>, slots: u32) -> (String, Option<u32>, u32) {
+        (name.into(), loc, slots)
+    }
+
+    #[test]
+    fn matrix_and_array_inputs_take_consecutive_locations() {
+        // mat4 at 0 takes 0-3; the next free index for `uv` is 4, a vec4[2] after it 5-6.
+        let inputs = [
+            input("model", None, 4),
+            input("uv", None, 1),
+            input("w", None, 2),
+        ];
+        let l = attrib_locations(&inputs, &[]);
+        assert_eq!((l["model"], l["uv"], l["w"]), (0, 4, 5));
+        // Explicit mat3 at 1 takes 1-3: a vec2 goes at 0, a mat2 needs two free in a row (4-5).
+        let inputs = [
+            input("pos", None, 1),
+            input("m3", Some(1), 3),
+            input("m2", None, 2),
+        ];
+        let l = attrib_locations(&inputs, &[]);
+        assert_eq!((l["pos"], l["m3"], l["m2"]), (0, 1, 4));
+        // A bound mat4 at 2 reserves 2-5.
+        let inputs = [
+            input("a", None, 1),
+            input("m", None, 4),
+            input("b", None, 2),
+        ];
+        let l = attrib_locations(&inputs, &[("m".into(), 2)]);
+        assert_eq!((l["a"], l["m"], l["b"]), (0, 2, 6));
+        // A binding doesn't move an input with a location of its own.
+        let inputs = [input("e", Some(3), 1)];
+        let l = attrib_locations(&inputs, &[("e".into(), 0)]);
+        assert_eq!(l["e"], 3);
+    }
+
+    #[test]
+    fn integer_queries_scale_normalized_state() {
+        use crate::opengl32_core::shared::to_integer;
+        // COLOR_CLEAR_VALUE: 1.0 is the largest integer, -1.0 the most negative but one.
+        assert_eq!(to_integer(0x0c22, 1.0), i32::MAX);
+        assert_eq!(to_integer(0x0c22, 0.5), 1073741824);
+        assert_eq!(to_integer(0x0c22, -1.0), -i32::MAX);
+        assert_eq!(to_integer(0x0c22, 0.0), 0);
+        assert_eq!(to_integer(0x0b73, 1.0), i32::MAX); // DEPTH_CLEAR_VALUE
+        assert_eq!(to_integer(0x0b70, 0.25), 536870912); // DEPTH_RANGE
+        // Other state rounds.
+        assert_eq!(to_integer(0x0b21, 1.6), 2); // LINE_WIDTH
+        assert_eq!(to_integer(0x0ba2, 640.0), 640); // VIEWPORT
+    }
+
+    /// Tests on a real GLES 3 context (EGL surfaceless, as native runs use; as d3d9's gltest).
+    /// Skipped when no EGL device is available.
+    #[cfg(not(target_family = "wasm"))]
+    mod gl {
+        use super::*;
+        use crate::opengl32::render::Renderer;
+
+        fn setup() -> Option<(Core, Renderer)> {
+            let gl = match crate::opengl32::egl::create() {
+                Ok(gl) => gl,
+                Err(e) => {
+                    eprintln!("no EGL context, skipped: {e}");
+                    return None;
+                }
+            };
+            let r = Renderer::new(gl, 64, 64).ok()?;
+            let c = Core::new(&r);
+            Some((c, r))
+        }
+
+        /// The model's status. The driver must agree on complete or not; for incomplete ones
+        /// Mesa's reasons differ (no image: MISSING_ATTACHMENT, a format it can't draw into:
+        /// UNSUPPORTED), where GLES 3.0 4.4.4 and WebGL say INCOMPLETE_ATTACHMENT.
+        fn status(c: &mut Core, r: &Renderer, fb: u32) -> u32 {
+            let model = c.fb_status(fb);
+            assert!(c.edit_fb(r, fb));
+            let driver = unsafe { r.gl.check_framebuffer_status(DRAW_FRAMEBUFFER) };
+            assert_eq!(
+                model == FRAMEBUFFER_COMPLETE,
+                driver == FRAMEBUFFER_COMPLETE,
+                "framebuffer {fb}: model {model:#x}, driver {driver:#x}"
+            );
+            if model == FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT {
+                assert_eq!(driver, model);
+            }
+            model
+        }
+
+        #[test]
+        fn framebuffer_status() {
+            let Some((mut c, r)) = setup() else { return };
+            let gl = &r.gl;
+            let fb = c.new_fb(gl);
+            assert_eq!(status(&mut c, &r, fb), 0x8cd7); // MISSING_ATTACHMENT
+            // A texture without an image.
+            let t = c.new_texture(gl, TEXTURE_2D);
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0, t, 0, Some(TEXTURE_2D));
+            assert_eq!(status(&mut c, &r, fb), 0x8cd6); // INCOMPLETE_ATTACHMENT
+            c.tex_storage(gl, t, 1, 0x8058, 16, 16, 1);
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            // Depth: a depth renderbuffer completes it, a color one doesn't.
+            let rb = c.new_rb(gl);
+            c.rb_storage(gl, rb, 0, 0x8058, 16, 16);
+            c.fb_renderbuffer(&r, fb, DEPTH_ATTACHMENT, rb);
+            assert_eq!(status(&mut c, &r, fb), 0x8cd6);
+            c.rb_storage(gl, rb, 0, 0x81a6, 16, 16);
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            // RGB32F isn't color-renderable.
+            let f = c.new_texture(gl, TEXTURE_2D);
+            c.tex_storage(gl, f, 1, 0x8815, 16, 16, 1);
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0 + 1, f, 0, Some(TEXTURE_2D));
+            assert_eq!(status(&mut c, &r, fb), 0x8cd6);
+            // Formats the model doesn't list are renderable unless known not to be: RGBA16UI.
+            let u = c.new_texture(gl, TEXTURE_2D);
+            c.tex_storage(gl, u, 1, 0x8d76, 16, 16, 1);
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0 + 1, u, 0, Some(TEXTURE_2D));
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            // Detached again.
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0 + 1, 0, 0, Some(TEXTURE_2D));
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            assert_eq!(c.fb_status(0), FRAMEBUFFER_COMPLETE);
+        }
+
+        #[test]
+        fn cube_faces_and_layers_attach() {
+            let Some((mut c, r)) = setup() else { return };
+            let gl = &r.gl;
+            let fb = c.new_fb(gl);
+            let cube = c.new_texture(gl, TEXTURE_CUBE_MAP);
+            c.tex_storage(gl, cube, 1, 0x8058, 8, 8, 1);
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0, cube, 0, Some(0x8517)); // +Y
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            let face = unsafe {
+                gl.get_framebuffer_attachment_parameter_i32(
+                    DRAW_FRAMEBUFFER,
+                    COLOR_ATTACHMENT0,
+                    0x8cd3,
+                )
+            };
+            assert_eq!(face, 0x8517);
+            let array = c.new_texture(gl, TEXTURE_2D_ARRAY);
+            c.tex_storage(gl, array, 1, 0x8058, 8, 8, 4);
+            c.fb_texture(&r, fb, COLOR_ATTACHMENT0, array, 0, None);
+            assert_eq!(status(&mut c, &r, fb), FRAMEBUFFER_COMPLETE);
+            let (name, layer) = unsafe {
+                (
+                    gl.get_framebuffer_attachment_parameter_i32(
+                        DRAW_FRAMEBUFFER,
+                        COLOR_ATTACHMENT0,
+                        0x8cd1,
+                    ),
+                    gl.get_framebuffer_attachment_parameter_i32(
+                        DRAW_FRAMEBUFFER,
+                        COLOR_ATTACHMENT0,
+                        0x8cd4,
+                    ),
+                )
+            };
+            assert_ne!(name, 0);
+            assert_eq!(layer, 0);
+        }
+
+        const VS: &str = "#version 330 core
+            layout(location = 0) in vec2 p;
+            void main() { gl_Position = vec4(p, 0.5, 1.0); }";
+        const FS: &str = "#version 330 core
+            out vec4 o;
+            void main() { o = vec4(gl_FragCoord.z, 0.0, 0.0, 1.0); }";
+
+        fn shader(c: &mut Core, gl: &Gl, kind: u32, src: &str) -> u32 {
+            let s = c.new_shader(kind);
+            c.shaders.get_mut(&s).unwrap().source = src.into();
+            c.compile(gl, s);
+            assert!(c.shaders[&s].ok, "{}", c.shaders[&s].log);
+            s
+        }
+
+        fn program(c: &mut Core, gl: &Gl) -> (u32, u32, u32) {
+            let (vs, fs) = (
+                shader(c, gl, VERTEX_SHADER, VS),
+                shader(c, gl, FRAGMENT_SHADER, FS),
+            );
+            let p = c.new_program(gl);
+            c.attach(gl, p, vs, true);
+            c.attach(gl, p, fs, true);
+            c.link(gl, p);
+            assert!(c.programs[&p].linked, "{}", c.programs[&p].log);
+            (p, vs, fs)
+        }
+
+        #[test]
+        fn shader_deleted_while_attached_stays_until_detached() {
+            let Some((mut c, r)) = setup() else { return };
+            let gl = &r.gl;
+            let (p, vs, fs) = program(&mut c, gl);
+            c.delete_shader(gl, vs);
+            assert!(c.shaders[&vs].delete_pending && c.shaders[&vs].ok);
+            // The program still links with it.
+            c.link(gl, p);
+            assert!(c.programs[&p].linked, "{}", c.programs[&p].log);
+            c.attach(gl, p, vs, false);
+            assert!(!c.shaders.contains_key(&vs));
+            // Deleting the program deletes its flagged shaders.
+            c.delete_shader(gl, fs);
+            assert!(c.shaders.contains_key(&fs));
+            c.delete_program(gl, p);
+            assert!(!c.shaders.contains_key(&fs));
+            // A shader attached nowhere goes at once.
+            let s = shader(&mut c, gl, VERTEX_SHADER, VS);
+            c.delete_shader(gl, s);
+            assert!(!c.shaders.contains_key(&s));
+        }
+
+        /// gl_FragCoord.z (as a byte) of a full-screen triangle at NDC z 0.5.
+        fn draw_depth(c: &mut Core, r: &mut Renderer, prog: u32) -> u8 {
+            let gl = &r.gl;
+            unsafe {
+                c.sync_fb(r);
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::SCISSOR_TEST);
+                gl.use_program(Some(c.programs[&prog].be));
+                c.be_program = Some(prog);
+                c.program = prog;
+                c.send_flip_depth(gl);
+                let vao = gl.create_vertex_array().unwrap();
+                gl.bind_vertex_array(Some(vao));
+                c.be_vao = None;
+                let b = gl.create_buffer().unwrap();
+                gl.bind_buffer(ARRAY_BUFFER, Some(b));
+                let v: [f32; 6] = [-1., -1., 3., -1., -1., 3.];
+                let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+                gl.buffer_data_u8_slice(ARRAY_BUFFER, &bytes, STATIC_DRAW);
+                gl.enable_vertex_attrib_array(0);
+                gl.vertex_attrib_pointer_f32(0, 2, FLOAT, false, 8, 0);
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
+            let mut px = [0u8; 4];
+            r.read_rect(32, 32, 1, 1, &mut px);
+            px[0]
+        }
+
+        #[test]
+        fn reversed_depth_range_is_flipped() {
+            let Some((mut c, mut r)) = setup() else {
+                return;
+            };
+            let (p, _, _) = program(&mut c, &r.gl);
+            // GLES itself takes near > far: the reference (window z 1 - 0.75 = 0.25).
+            unsafe { r.gl.depth_range_f32(1., 0.) };
+            let reference = draw_depth(&mut c, &mut r, p);
+            assert!((reference as i32 - 64).abs() <= 1, "{reference}");
+            // As WebGL needs it: the range set the right way round, z negated.
+            c.set_depth_range(&r.gl, 1., 0.);
+            assert!(c.flip_depth);
+            assert_eq!(draw_depth(&mut c, &mut r, p), reference);
+            // The usual range: 0.75.
+            c.set_depth_range(&r.gl, 0., 1.);
+            assert!((draw_depth(&mut c, &mut r, p) as i32 - 191).abs() <= 1);
+        }
+
+        #[test]
+        fn read_pixels_into_a_pack_buffer() {
+            let Some((mut c, mut r)) = setup() else {
+                return;
+            };
+            unsafe {
+                c.sync_fb(&r);
+                r.gl.disable(glow::SCISSOR_TEST);
+                r.gl.clear_color(1.0, 0.0, 1.0, 1.0);
+                r.gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            let pbo = c.new_buffer();
+            c.buffer_data(&r.gl, pbo, vec![7; 16], STATIC_DRAW);
+            c.bound.insert(PIXEL_PACK_BUFFER, pbo);
+            assert_eq!(c.read_pixels(&mut r, 0, 0, 2, 1, 4), None);
+            assert_eq!(
+                c.buffers[&pbo].data,
+                [7, 7, 7, 7, 255, 0, 255, 255, 255, 0, 255, 255, 7, 7, 7, 7]
+            );
+            c.bound.insert(PIXEL_PACK_BUFFER, 0);
+            assert_eq!(
+                c.read_pixels(&mut r, 0, 0, 1, 1, 0),
+                Some(vec![255, 0, 255, 255])
+            );
+        }
+
+        #[test]
+        fn index_buffers_rebind_vertex_array_0s_elements() {
+            let Some((mut c, r)) = setup() else { return };
+            let gl = &r.gl;
+            let b = c.new_buffer();
+            c.buffer_data(gl, b, vec![0; 6], STATIC_DRAW);
+            // Vertex array 0 had no element buffer, as last sent.
+            c.vaos.get_mut(&0).unwrap().emitted_element = Some(None);
+            let h = c.be_buffer(gl, b, Kind::Index);
+            assert!(h.is_some());
+            // The backend's default vertex array now has it bound: what was sent is unknown.
+            assert_eq!(c.vaos[&0].emitted_element, None);
+            assert_eq!(c.be_vao, None);
+            let bound = unsafe { gl.get_parameter_i32(glow::ELEMENT_ARRAY_BUFFER_BINDING) };
+            assert_ne!(bound, 0);
         }
     }
 }

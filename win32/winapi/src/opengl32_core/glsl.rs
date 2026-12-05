@@ -61,8 +61,9 @@ pub struct Translated {
     pub blocks: Vec<Block>,
     /// The stage's inputs (vertex attributes; a fragment shader's varyings) and outputs (varyings;
     /// fragment outputs), by their names in the original source, with their locations (a fragment
-    /// output's as assigned here).
-    pub inputs: Vec<(String, Option<u32>)>,
+    /// output's as assigned here). An input also has the number of consecutive locations it
+    /// takes (a matrix one per column, an array one per element).
+    pub inputs: Vec<(String, Option<u32>, u32)>,
     #[allow(dead_code)]
     pub outputs: Vec<(String, Option<u32>)>,
     pub warnings: String,
@@ -106,7 +107,7 @@ pub fn translate(
     if !diag.errors.is_empty() {
         return Err(diag.errors.join("\n"));
     }
-    let source = print_unit(&tops, &moved, frag_color);
+    let source = print_unit(&tops, &moved, frag_color, stage);
     Ok(Translated {
         source,
         warnings: diag.warnings.join("\n"),
@@ -2102,7 +2103,7 @@ struct Checker<'a> {
     ret: Ty,
     uniforms: Vec<Uniform>,
     blocks: Vec<Block>,
-    inputs: Vec<(String, Option<u32>)>,
+    inputs: Vec<(String, Option<u32>, u32)>,
     outputs: Vec<(String, Option<u32>)>,
     /// Global initializers moved into main: (variable, value).
     moved: Vec<(String, Expr)>,
@@ -2494,13 +2495,13 @@ impl<'a> Checker<'a> {
                     d.qual.interp = Some("flat");
                 }
             }
+            // Locations taken: one per matrix column and array element.
+            let slots = (ty.m.max(1) as u32) * ty.arr.unwrap_or(1).max(1);
             match (self.stage, storage) {
-                (Stage::Vertex, Some("in")) => self
-                    .inputs
-                    .push((v.name.clone(), location.map(|l| l as u32))),
-                (Stage::Fragment, Some("in")) => self
-                    .inputs
-                    .push((v.name.clone(), location.map(|l| l as u32))),
+                (_, Some("in")) => {
+                    self.inputs
+                        .push((v.name.clone(), location.map(|l| l as u32), slots))
+                }
                 (_, Some("out")) => {
                     let l = if self.stage == Stage::Fragment {
                         d.qual.get("location").flatten()
@@ -3410,7 +3411,12 @@ precision highp usamplerCube;
 precision highp usampler2DArray;
 ";
 
-fn print_unit(tops: &[Top], moved: &[(String, Expr)], frag_color: bool) -> String {
+/// A vertex shader's main runs as `tv_main`, called by a main of ours that negates clip-space z
+/// when FLIP_DEPTH_UNIFORM is set: glDepthRange with near > far, which WebGL refuses, is set the
+/// right way round instead (as the GL 1.x path does, see opengl32's `Gl::flip_depth`).
+pub const FLIP_DEPTH_UNIFORM: &str = "tv_flip_depth";
+
+fn print_unit(tops: &[Top], moved: &[(String, Expr)], frag_color: bool, stage: Stage) -> String {
     let mut o = String::from(HEADER);
     if frag_color {
         o.push_str("out vec4 tfrag_color;\n");
@@ -3464,11 +3470,16 @@ fn print_unit(tops: &[Top], moved: &[(String, Expr)], frag_color: bool) -> Strin
                         s
                     })
                     .collect();
+                let name = if f.name == "main" && stage == Stage::Vertex {
+                    "tv_main"
+                } else {
+                    &f.name
+                };
                 o.push_str(&format!(
                     "{}{} {}({})",
                     f.ret.name,
                     dims(&f.ret.dims),
-                    f.name,
+                    name,
                     params.join(", ")
                 ));
                 match &f.body {
@@ -3492,6 +3503,11 @@ fn print_unit(tops: &[Top], moved: &[(String, Expr)], frag_color: bool) -> Strin
             }
             Top::Skip => {}
         }
+    }
+    if stage == Stage::Vertex {
+        o.push_str(&format!(
+            "uniform bool {FLIP_DEPTH_UNIFORM};\nvoid main() {{\n  tv_main();\n  if ({FLIP_DEPTH_UNIFORM}) gl_Position.z = -gl_Position.z;\n}}\n"
+        ));
     }
     o
 }
@@ -3776,7 +3792,7 @@ mod tests {
         assert_eq!(t.uniforms[1].location, Some(3));
         assert_eq!(
             t.inputs,
-            vec![("pos".into(), Some(0)), ("flags".into(), Some(1))]
+            vec![("pos".into(), Some(0), 1), ("flags".into(), Some(1), 1)]
         );
     }
 

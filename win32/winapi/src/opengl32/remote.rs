@@ -145,6 +145,7 @@ enum Op {
     LineWidth = 144,
     TexStorage3D = 146,
     TexSubImage3D = 147,
+    FramebufferTextureLayer = 148,
 }
 
 /// A command argument as a word.
@@ -709,6 +710,8 @@ calls! {
     delete_framebuffer = DeleteFramebuffer(fbo: Framebuffer);
     framebuffer_texture_2d = FramebufferTexture2D(
         target: u32, attachment: u32, tex_target: u32, texture: Option<Texture>, level: i32);
+    framebuffer_texture_layer = FramebufferTextureLayer(
+        target: u32, attachment: u32, texture: Option<Texture>, level: i32, layer: i32);
     delete_renderbuffer = DeleteRenderbuffer(rb: Renderbuffer);
     read_buffer = ReadBuffer(src: u32);
     clear_buffer_depth_stencil = ClearBufferfi(buffer: u32, draw_buffer: u32, depth: f32, stencil: i32);

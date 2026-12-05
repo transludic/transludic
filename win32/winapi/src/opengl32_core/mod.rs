@@ -609,7 +609,7 @@ pub mod shared {
     }
 
     pub fn depth_range(n: f64, f: f64) {
-        with(|_, r| unsafe { r.gl.depth_range_f32(n as f32, f as f32) });
+        with(|c, r| c.set_depth_range(&r.gl, n, f));
     }
 
     pub fn stencil_func(f: u32, re: i32, m: u32) {
@@ -703,6 +703,11 @@ pub mod shared {
         delete(ctx, n, ptr, |c, r, t| c.delete_texture(&r.gl, t));
     }
 
+    /// glIsTexture: a name of the texture table.
+    pub fn is_texture(name: u32) -> bool {
+        with(|c, _| c.textures.contains_key(&name))
+    }
+
     pub fn bind_texture(target: u32, name: u32) {
         with(|c, r| {
             let unit = c.active_unit;
@@ -735,6 +740,13 @@ pub mod shared {
             let name = bound_texture(c, target);
             let ifmt = state::sized(ifmt);
             let data = c.read_pixels_in(ctx, w, h, 1, format, ty, ifmt, pixels);
+            let pbo = c.bound.get(&PIXEL_UNPACK_BUFFER).copied().unwrap_or(0);
+            if data.is_none() && (pixels != 0 || pbo != 0) && w > 0 && h > 0 {
+                warn_once(format!(
+                    "texture upload {format:#x}/{ty:#x} into {ifmt:#x} can't be converted: \
+                     the texture is left empty"
+                ));
+            }
             let Some(tex_target) = c.edit_texture(&r.gl, name) else {
                 return;
             };
@@ -838,7 +850,9 @@ pub mod shared {
                 }
             }
             let Some(data) = c.read_pixels_in(ctx, w, h, d, format, ty, ifmt, pixels) else {
-                return;
+                return warn_once(format!(
+                    "texture update {format:#x}/{ty:#x} into {ifmt:#x} can't be converted: skipped"
+                ));
             };
             let Some(tex_target) = c.edit_texture(&r.gl, name) else {
                 return;
@@ -930,28 +944,9 @@ pub mod shared {
         if format != 0x1908 || ty != UNSIGNED_BYTE || w <= 0 || h <= 0 {
             return warn_once(format!("glReadPixels {format:#x}/{ty:#x}"));
         }
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        with(|c, r| {
-            c.sync_fb(r);
-            if c.read_fb == 0 {
-                // Framebuffer 0 at the program's size (downsampled when drawn at a scale).
-                r.read_rect(x, y, w, h, &mut buf);
-                c.after_present();
-                return;
-            }
-            unsafe {
-                r.gl.read_pixels(
-                    x,
-                    y,
-                    w,
-                    h,
-                    format,
-                    ty,
-                    glow::PixelPackData::Slice(Some(&mut buf)),
-                )
-            };
-        });
-        ctx.memory[out..][..buf.len()].copy_from_slice(&buf);
+        if let Some(buf) = with(|c, r| c.read_pixels(r, x, y, w, h, out)) {
+            ctx.memory[out..][..buf.len()].copy_from_slice(&buf);
+        }
     }
 
     // ---- Queries.
@@ -989,6 +984,28 @@ pub mod shared {
         match (name, EXTENSIONS.get(i as usize)) {
             (0x1f03, Some(e)) => guest_string(ctx, (name, i), e),
             _ => 0,
+        }
+    }
+
+    /// glGetIntegerv: `get`'s values as integers. Colors, the depth range and the depth clear
+    /// value map [-1, 1] onto the whole integer range (GL 4.6, 2.2.2 and the state tables);
+    /// other floats are rounded to the nearest integer.
+    pub fn get_integers(pname: u32) -> Option<Vec<i32>> {
+        Some(
+            get(pname)?
+                .into_iter()
+                .map(|v| to_integer(pname, v))
+                .collect(),
+        )
+    }
+
+    pub fn to_integer(pname: u32, v: f64) -> i32 {
+        match pname {
+            // COLOR_CLEAR_VALUE, BLEND_COLOR, DEPTH_RANGE, DEPTH_CLEAR_VALUE
+            0x0c22 | 0x8005 | 0x0b70 | 0x0b73 => {
+                (v.clamp(-1., 1.) * i32::MAX as f64).round() as i32
+            }
+            _ => v.round() as i32,
         }
     }
 
@@ -1063,8 +1080,9 @@ pub mod shared {
                 0x0b46 => vec![c.front_face as f64],
                 0x0c22 => c.clear_color.map(|v| v as f64).to_vec(),
                 0x0b73 => vec![c.clear_depth as f64],
-                0x0b21 => vec![1.],     // LINE_WIDTH
-                0x846e => vec![1., 1.], // ALIASED_LINE_WIDTH_RANGE
+                0x0b70 => c.depth_range.map(|v| v as f64).to_vec(), // DEPTH_RANGE
+                0x0b21 => vec![1.],                                 // LINE_WIDTH
+                0x846e => vec![1., 1.],                             // ALIASED_LINE_WIDTH_RANGE
                 0x0bd0 | 0x0be2 | 0x0b44 | 0x0b71 | 0x8037 | 0x0c11 | 0x0b90 | 0x92e0 | 0x8242
                 | 0x884f | 0x8db9 | 0x8f9d | 0x809d => {
                     vec![c.caps.contains(&pname) as u32 as f64]
@@ -1838,7 +1856,7 @@ pub fn glNamedFramebufferTexture(
     tex: u32,
     level: i32,
 ) {
-    with(|c, r| c.fb_texture(r, fb, attachment, tex, level));
+    with(|c, r| c.fb_texture(r, fb, attachment, tex, level, None));
 }
 
 #[win32_derive::dllexport]
@@ -1856,7 +1874,7 @@ pub fn glFramebufferTexture2D(
         } else {
             c.draw_fb
         };
-        c.fb_texture(r, fb, attachment, tex, level)
+        c.fb_texture(r, fb, attachment, tex, level, Some(textarget))
     });
 }
 
@@ -1891,12 +1909,36 @@ pub fn glFramebufferRenderbuffer(
 
 #[win32_derive::dllexport]
 pub fn glCheckFramebufferStatus(_ctx: &mut Context, target: u32) -> u32 {
-    0x8cd5 // COMPLETE: the page checks (no waiting for it)
+    with(|c, r| {
+        let fb = if target == READ_FRAMEBUFFER {
+            c.read_fb
+        } else {
+            c.draw_fb
+        };
+        fb_status(c, r, fb)
+    })
 }
 
 #[win32_derive::dllexport]
 pub fn glCheckNamedFramebufferStatus(_ctx: &mut Context, fb: u32, target: u32) -> u32 {
-    0x8cd5
+    with(|c, r| fb_status(c, r, fb))
+}
+
+/// A framebuffer's status as the attachments make it (Core::fb_status). Natively the driver's
+/// answer is compared, so a disagreement on completeness shows in the log (Mesa gives other
+/// reasons for some incomplete ones).
+fn fb_status(c: &mut Core, r: &Renderer, fb: u32) -> u32 {
+    let status = c.fb_status(fb);
+    #[cfg(not(target_family = "wasm"))]
+    if fb != 0 && c.edit_fb(r, fb) {
+        let driver = unsafe { r.gl.check_framebuffer_status(DRAW_FRAMEBUFFER) };
+        if (driver == FRAMEBUFFER_COMPLETE) != (status == FRAMEBUFFER_COMPLETE) {
+            warn_once(format!(
+                "framebuffer {fb}: status {status:#x}, the driver's {driver:#x}"
+            ));
+        }
+    }
+    status
 }
 
 fn draw_buffers(ctx: &Context, fb: Option<u32>, n: i32, ptr: u32) {
@@ -2217,9 +2259,9 @@ pub fn glGetShaderiv(ctx: &mut Context, shader: u32, pname: u32, out: u32) {
     let v = with(|c, _| {
         let s = c.shaders.get(&shader)?;
         Some(match pname {
-            0x8b4f => s.kind as i32, // SHADER_TYPE
-            0x8b80 => 0,             // DELETE_STATUS
-            0x8b81 => s.ok as i32,   // COMPILE_STATUS
+            0x8b4f => s.kind as i32,           // SHADER_TYPE
+            0x8b80 => s.delete_pending as i32, // DELETE_STATUS
+            0x8b81 => s.ok as i32,             // COMPILE_STATUS
             0x8b84 => {
                 if s.log.is_empty() {
                     0
