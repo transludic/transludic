@@ -22,6 +22,25 @@ impl DirectDraw {
         self.window = Some(window);
     }
 
+    /// The display mode as (width, height, bytes per pixel): the window's size (the window is
+    /// the display), which before SetCooperativeLevel is the host window's, or the desktop's
+    /// (640x480, as user32's GetSystemMetrics) before there is one. `bytes_per_pixel` starts as
+    /// 4 (32 bpp) until SetDisplayMode changes it.
+    pub fn display_mode(&self) -> (u32, u32, u32) {
+        let size = |w: &Rc<RefCell<user32::Window>>| {
+            let w = w.borrow();
+            (w.width, w.height)
+        };
+        let (width, height) = match &self.window {
+            Some(window) => size(window),
+            None => user32::state()
+                .window
+                .borrow()
+                .as_ref()
+                .map_or((640, 480), size),
+        };
+        (width, height, self.bytes_per_pixel)
+    }
 }
 
 /// IDirectDrawSurface(7)::Release: drop a reference on the surface at `addr`, returning the
