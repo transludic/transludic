@@ -585,6 +585,21 @@ pub fn dos_alloc(ctx: &mut Context, paras: u32) -> Option<u16> {
     Some(sel)
 }
 
+/// int 21h 4Ah on a block from 48h: resize it in place to `paras` paragraphs. Err(Some(max
+/// paragraphs)) if it doesn't fit, Err(None) if the selector isn't a block.
+pub fn dos_resize(sel: u16, paras: u32) -> Result<(), Option<u32>> {
+    let base = runtime::dos::seg_base_of(sel);
+    let mut st = state();
+    let max = st.heap.max_in_place(base).ok_or(None)?;
+    match paras.checked_mul(16) {
+        Some(size) if st.heap.resize_in_place(base, size) => {
+            runtime::note_guest_top(base + size);
+            Ok(())
+        }
+        _ => Err(Some(max / 16)),
+    }
+}
+
 pub fn dos_free(sel: u16) -> bool {
     let base = runtime::dos::seg_base_of(sel);
     state().heap.free(base)
