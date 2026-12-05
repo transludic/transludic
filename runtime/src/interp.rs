@@ -1,0 +1,465 @@
+//! Interpreter fallback (feature `interp`; spike, see deusex-web plans/interpreter-fallback.md).
+//!
+//! Code that the translation doesn't cover (an indirect target tc never discovered, a callback
+//! reached only through a pointer in data) runs here instead of panicking in dispatch.
+//!
+//! `run` has a translated function's contract (`FuncFn`): it runs the guest from `pc` until a
+//! `ret` and returns the address that `ret` popped. All of its state is in `ctx` (registers,
+//! flags) and guest memory (the stack), none in host locals, so it can stop at any instruction
+//! and be resumed by dispatching that address again; that is what makes the boundary simple:
+//! - a `call` pushes the return address and dispatches the target (translated, builtin, or
+//!   interpreted again); a result other than the pushed address (an unwind, a call refused at
+//!   the depth bound) is handed upward unchanged, as translated code does;
+//! - a jump or fall-through onto a block the translation knows is a tail call: `dispatch`
+//!   enters the translated function containing that block, mid-function if need be (every
+//!   block is in `Context::funcs`), and its eventual `ret` is ours;
+//! - the depth bound and interrupt requests are honoured like a translated function's.
+//!
+//! The spike handles the integer core only (mov, lea, add/sub/and/or/xor/cmp/test, inc/dec/neg,
+//! push/pop, jmp/jcc/call/ret, leave); anything else panics naming the instruction. The
+//! arithmetic is the runtime's own ops, so results and flags match translated code exactly.
+
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+
+use crate::ops::{add, and, dec, inc, neg, or, sub, xor};
+use crate::{Context, Flags};
+
+/// THESEUS_INTERP=0 turns the fallback off (dispatch panics on unknown code as before).
+pub fn interp_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("THESEUS_INTERP").map_or(true, |v| v != "0"))
+}
+
+/// THESEUS_INTERP_LOG=1: print each entry into and exit from the interpreter.
+fn log_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("THESEUS_INTERP_LOG").is_some())
+}
+
+/// A decoded instruction, its bytes (to revalidate the entry: nothing tells us when guest code
+/// is overwritten), and whether a translated block starts at its address.
+#[derive(Clone, Copy)]
+struct Decoded {
+    pc: u32,
+    instr: Instruction,
+    bytes: [u8; 15],
+    known: bool,
+}
+
+/// Entries in the direct-mapped decode cache (per thread).
+const CACHE_SIZE: usize = 4096;
+
+fn slot(pc: u32) -> usize {
+    (pc.wrapping_mul(0x9E37_79B1) >> (32 - CACHE_SIZE.trailing_zeros())) as usize
+}
+
+thread_local! {
+    static CACHE: RefCell<Vec<Option<Decoded>>> = RefCell::new(vec![None; CACHE_SIZE]);
+    /// Distinct addresses interpreted (telemetry for feeding tc: THESEUS_MISSING_ADDRS).
+    static ENTRIES: RefCell<std::collections::BTreeSet<u32>> = const { RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// Only addresses near translated code are interpreted (pages with translated code, or next
+/// to one): a garbage pointer still fails cleanly instead of executing junk. The real design
+/// uses the modules' executable sections and executable allocations.
+fn plausible(ctx: &Context, pc: u32) -> bool {
+    let page = pc >> 12;
+    [page.wrapping_sub(1), page, page.wrapping_add(1)]
+        .iter()
+        .any(|&p| crate::code_copy::page_has_code(ctx, p << 12))
+}
+
+fn decode(ctx: &mut Context, pc: u32) -> (Instruction, bool) {
+    let hit = CACHE.with(|c| {
+        let c = c.borrow();
+        let d = c[slot(pc)].as_ref().filter(|d| d.pc == pc)?;
+        let len = d.instr.len();
+        (ctx.memory.bytes[pc as usize..pc as usize + len] == d.bytes[..len])
+            .then_some((d.instr, d.known))
+    });
+    if let Some(h) = hit {
+        return h;
+    }
+    let mut bytes = [0u8; 15];
+    bytes.copy_from_slice(&ctx.memory.bytes[pc as usize..pc as usize + 15]);
+    let mut d = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE);
+    let instr = d.decode();
+    if instr.is_invalid() {
+        ctx.dump();
+        crate::note_failure("interp-invalid", pc);
+        panic!("interp: invalid instruction at {pc:#x}");
+    }
+    let known = ctx.lookup_func(pc).is_some() || ctx.find_block(pc).is_some();
+    CACHE.with(|c| {
+        c.borrow_mut()[slot(pc)] = Some(Decoded {
+            pc,
+            instr,
+            bytes,
+            known,
+        });
+    });
+    (instr, known)
+}
+
+/// Whether the interpreter takes `pc` (on, and plausibly code).
+pub fn accepts(ctx: &Context, pc: u32) -> bool {
+    interp_enabled() && plausible(ctx, pc)
+}
+
+/// The interpreter as a dispatch target: `None` if it won't take `pc`.
+pub fn try_run(ctx: &mut Context, pc: u32) -> Option<u32> {
+    if !accepts(ctx, pc) {
+        return None;
+    }
+    Some(run(ctx, pc))
+}
+
+/// Run the guest from `pc` (see the module comment). Checked against the depth bound like a
+/// translated function (tc's gen_wrapper): refused, it returns `pc` to the trampoline.
+pub fn run(ctx: &mut Context, pc: u32) -> u32 {
+    if ctx.depth >= crate::interrupt::max_depth() {
+        return pc;
+    }
+    if ENTRIES.with(|e| e.borrow_mut().insert(pc)) {
+        crate::log_missing_addr(pc);
+    }
+    if log_on() {
+        eprintln!("interp: enter {pc:#x} depth {}", ctx.depth);
+    }
+    ctx.depth += 1;
+    let r = body(ctx, pc);
+    ctx.depth -= 1;
+    if log_on() {
+        eprintln!("interp: leave to {r:#x}");
+    }
+    r
+}
+
+fn body(ctx: &mut Context, mut pc: u32) -> u32 {
+    let mut first = true;
+    loop {
+        let (instr, known) = decode(ctx, pc);
+        if known && !first {
+            // Back on translated code: a tail call into it.
+            if log_on() {
+                eprintln!("interp: exit to translated {pc:#x}");
+            }
+            return ctx.dispatch(pc);
+        }
+        first = false;
+        let next = instr.next_ip32();
+        match step(ctx, &instr) {
+            Flow::Next => pc = next,
+            Flow::Jump(t) => {
+                // A backward jump is a loop: let a pending interrupt in (the trampoline serves
+                // it and dispatches `t` again).
+                if t <= pc && crate::interrupt::max_depth() == 0 {
+                    return t;
+                }
+                pc = t;
+            }
+            Flow::Call(t) => {
+                ctx.push32(next);
+                let r = ctx.dispatch(t);
+                if r != next {
+                    return r;
+                }
+                pc = next;
+            }
+            Flow::Ret(t) => return t,
+        }
+    }
+}
+
+enum Flow {
+    Next,
+    Jump(u32),
+    Call(u32),
+    Ret(u32),
+}
+
+fn reg_get(ctx: &Context, r: Register) -> u32 {
+    use Register::*;
+    let g = &ctx.cpu.regs;
+    match r {
+        EAX => g.eax,
+        ECX => g.ecx,
+        EDX => g.edx,
+        EBX => g.ebx,
+        ESP => g.esp,
+        EBP => g.ebp,
+        ESI => g.esi,
+        EDI => g.edi,
+        AX | CX | DX | BX | SP | BP | SI | DI => reg_get(ctx, r.full_register32()) & 0xffff,
+        AL | CL | DL | BL => reg_get(ctx, r.full_register32()) & 0xff,
+        AH | CH | DH | BH => (reg_get(ctx, r.full_register32()) >> 8) & 0xff,
+        _ => unsupported_reg(r),
+    }
+}
+
+fn reg_set(ctx: &mut Context, r: Register, v: u32) {
+    use Register::*;
+    let full = r.full_register32();
+    let old = reg_get(ctx, full);
+    let v = match r {
+        EAX | ECX | EDX | EBX | ESP | EBP | ESI | EDI => v,
+        AX | CX | DX | BX | SP | BP | SI | DI => old & !0xffff | v & 0xffff,
+        AL | CL | DL | BL => old & !0xff | v & 0xff,
+        AH | CH | DH | BH => old & !0xff00 | (v & 0xff) << 8,
+        _ => unsupported_reg(r),
+    };
+    let g = &mut ctx.cpu.regs;
+    match full {
+        EAX => g.eax = v,
+        ECX => g.ecx = v,
+        EDX => g.edx = v,
+        EBX => g.ebx = v,
+        ESP => g.esp = v,
+        EBP => g.ebp = v,
+        ESI => g.esi = v,
+        EDI => g.edi = v,
+        _ => unsupported_reg(r),
+    }
+}
+
+#[cold]
+fn unsupported_reg(r: Register) -> ! {
+    panic!("interp: register {r:?} not supported");
+}
+
+/// The linear address of a memory operand (flat 32-bit code: only fs has a base).
+fn ea(ctx: &Context, i: &Instruction) -> u32 {
+    let mut a = i.memory_displacement32();
+    if i.memory_base() != Register::None {
+        a = a.wrapping_add(reg_get(ctx, i.memory_base()));
+    }
+    if i.memory_index() != Register::None {
+        a = a.wrapping_add(reg_get(ctx, i.memory_index()).wrapping_mul(i.memory_index_scale()));
+    }
+    if i.memory_segment() == Register::FS {
+        a = a.wrapping_add(ctx.cpu.regs.fs_base);
+    }
+    a
+}
+
+/// Operand size in bytes of operand `n`.
+fn size_of(i: &Instruction, n: u32) -> u32 {
+    match i.op_kind(n) {
+        OpKind::Register => i.op_register(n).size() as u32,
+        OpKind::Memory => i.memory_size().size() as u32,
+        _ => size_of(i, 0),
+    }
+}
+
+fn get(ctx: &Context, i: &Instruction, n: u32) -> u32 {
+    match i.op_kind(n) {
+        OpKind::Register => reg_get(ctx, i.op_register(n)),
+        OpKind::Memory => {
+            let a = ea(ctx, i);
+            match size_of(i, n) {
+                1 => ctx.memory.read::<u8>(a) as u32,
+                2 => ctx.memory.read::<u16>(a) as u32,
+                4 => ctx.memory.read::<u32>(a),
+                s => panic!("interp: {s}-byte operand at {:#x}", i.ip32()),
+            }
+        }
+        OpKind::Immediate8 => i.immediate8() as u32,
+        OpKind::Immediate16 => i.immediate16() as u32,
+        OpKind::Immediate32 => i.immediate32(),
+        OpKind::Immediate8to16 => i.immediate8to16() as u16 as u32,
+        OpKind::Immediate8to32 => i.immediate8to32() as u32,
+        k => panic!("interp: operand {k:?} at {:#x}", i.ip32()),
+    }
+}
+
+fn set(ctx: &mut Context, i: &Instruction, n: u32, v: u32) {
+    match i.op_kind(n) {
+        OpKind::Register => reg_set(ctx, i.op_register(n), v),
+        OpKind::Memory => {
+            let a = ea(ctx, i);
+            match size_of(i, n) {
+                1 => ctx.memory.write::<u8>(a, v as u8),
+                2 => ctx.memory.write::<u16>(a, v as u16),
+                4 => ctx.memory.write::<u32>(a, v),
+                s => panic!("interp: {s}-byte operand at {:#x}", i.ip32()),
+            }
+        }
+        k => panic!("interp: write to {k:?} at {:#x}", i.ip32()),
+    }
+}
+
+/// A two-operand ALU op at the operation's width, through the runtime's ops (as translated code).
+fn alu(
+    ctx: &mut Context,
+    i: &Instruction,
+    f8: fn(u8, u8, &mut Flags) -> u8,
+    f16: fn(u16, u16, &mut Flags) -> u16,
+    f32: fn(u32, u32, &mut Flags) -> u32,
+) -> u32 {
+    let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
+    let flags = &mut ctx.cpu.flags;
+    match size_of(i, 0) {
+        1 => f8(x as u8, y as u8, flags) as u32,
+        2 => f16(x as u16, y as u16, flags) as u32,
+        _ => f32(x, y, flags),
+    }
+}
+
+fn unary(
+    ctx: &mut Context,
+    i: &Instruction,
+    f8: fn(u8, &mut Flags) -> u8,
+    f16: fn(u16, &mut Flags) -> u16,
+    f32: fn(u32, &mut Flags) -> u32,
+) -> u32 {
+    let x = get(ctx, i, 0);
+    let flags = &mut ctx.cpu.flags;
+    match size_of(i, 0) {
+        1 => f8(x as u8, flags) as u32,
+        2 => f16(x as u16, flags) as u32,
+        _ => f32(x, flags),
+    }
+}
+
+fn cond(ctx: &Context, m: Mnemonic) -> bool {
+    let f = &ctx.cpu.flags;
+    let (cf, zf, sf, of, pf) = (
+        f.contains(Flags::CF),
+        f.contains(Flags::ZF),
+        f.contains(Flags::SF),
+        f.contains(Flags::OF),
+        f.contains(Flags::PF),
+    );
+    use Mnemonic::*;
+    match m {
+        Jo => of,
+        Jno => !of,
+        Jb => cf,
+        Jae => !cf,
+        Je => zf,
+        Jne => !zf,
+        Jbe => cf || zf,
+        Ja => !cf && !zf,
+        Js => sf,
+        Jns => !sf,
+        Jp => pf,
+        Jnp => !pf,
+        Jl => sf != of,
+        Jge => sf == of,
+        Jle => zf || sf != of,
+        Jg => !zf && sf == of,
+        _ => unreachable!(),
+    }
+}
+
+fn step(ctx: &mut Context, i: &Instruction) -> Flow {
+    use Mnemonic::*;
+    match i.mnemonic() {
+        Mov => {
+            let v = get(ctx, i, 1);
+            set(ctx, i, 0, v);
+        }
+        Lea => {
+            let a = ea(ctx, i);
+            set(ctx, i, 0, a);
+        }
+        Add => {
+            let v = alu(ctx, i, add, add, add);
+            set(ctx, i, 0, v);
+        }
+        Sub => {
+            let v = alu(ctx, i, sub, sub, sub);
+            set(ctx, i, 0, v);
+        }
+        And => {
+            let v = alu(ctx, i, and, and, and);
+            set(ctx, i, 0, v);
+        }
+        Or => {
+            let v = alu(ctx, i, or, or, or);
+            set(ctx, i, 0, v);
+        }
+        Xor => {
+            let v = alu(ctx, i, xor, xor, xor);
+            set(ctx, i, 0, v);
+        }
+        Cmp => {
+            alu(ctx, i, sub, sub, sub);
+        }
+        Test => {
+            alu(ctx, i, and, and, and);
+        }
+        Inc => {
+            let v = unary(ctx, i, inc, inc, inc);
+            set(ctx, i, 0, v);
+        }
+        Dec => {
+            let v = unary(ctx, i, dec, dec, dec);
+            set(ctx, i, 0, v);
+        }
+        Neg => {
+            let v = unary(ctx, i, neg, neg, neg);
+            set(ctx, i, 0, v);
+        }
+        Push => {
+            let v = get(ctx, i, 0);
+            ctx.push32(v);
+        }
+        Pop => {
+            let v = ctx.pop32();
+            set(ctx, i, 0, v);
+        }
+        Leave => {
+            ctx.cpu.regs.esp = ctx.cpu.regs.ebp;
+            ctx.cpu.regs.ebp = ctx.pop32();
+        }
+        Nop => {}
+        Jmp => return Flow::Jump(target(ctx, i)),
+        Call => return Flow::Call(target(ctx, i)),
+        Ret => {
+            let t = ctx.pop32();
+            if i.op_count() == 1 {
+                ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(i.immediate16() as u32);
+            }
+            return Flow::Ret(t);
+        }
+        m @ (Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle
+        | Jg) => {
+            if cond(ctx, m) {
+                return Flow::Jump(i.near_branch32());
+            }
+        }
+        m => {
+            ctx.dump();
+            crate::note_failure("interp-unimplemented", i.ip32());
+            panic!("interp: {m:?} at {:#x} not implemented", i.ip32());
+        }
+    }
+    Flow::Next
+}
+
+/// The target of a jmp/call: direct, or through a register or memory operand.
+fn target(ctx: &Context, i: &Instruction) -> u32 {
+    match i.op0_kind() {
+        OpKind::NearBranch32 => i.near_branch32(),
+        _ => get(ctx, i, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FlagSet;
+
+    #[test]
+    fn flags_through_ops() {
+        let mut f = Flags::empty();
+        assert_eq!(sub(3u32, 5u32, &mut f), 3u32.wrapping_sub(5));
+        assert!(f.contains(Flags::CF) && f.contains(Flags::SF) && !f.contains(Flags::ZF));
+        f.set(Flags::CF, false);
+        assert!(!FlagSet::contains(&f, Flags::CF));
+    }
+}

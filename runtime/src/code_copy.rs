@@ -52,6 +52,14 @@ impl CodePages {
     }
 }
 
+/// Whether the 4 KiB page holding `addr` has translated code (the interpreter only runs code
+/// near translated code).
+#[allow(dead_code)]
+pub(crate) fn page_has_code(ctx: &Context, addr: u32) -> bool {
+    let pages = CODE_PAGES.get_or_init(|| CodePages::new(ctx.funcs));
+    pages.has_code(addr)
+}
+
 /// Note that `len` bytes at `dst` are a copy of the code at `src`. Replaces any earlier copy
 /// the range overlaps.
 pub(crate) fn record(dst: u32, len: u32, src: u32) {

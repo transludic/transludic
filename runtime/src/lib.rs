@@ -6,6 +6,11 @@ mod exe;
 mod flags;
 mod fpu;
 mod hooks;
+#[cfg(feature = "interp")]
+mod interp;
+#[cfg(not(feature = "interp"))]
+#[path = "interp_off.rs"]
+mod interp;
 mod machine;
 mod mapping;
 mod memory;
@@ -22,6 +27,7 @@ pub use hooks::{
     EntryHook, Lifted, entry_hook, lifted, register_lifted, run_lifted, run_translated,
     set_entry_hook, set_lift_enabled,
 };
+pub use interp::interp_enabled;
 pub mod dos;
 pub mod interrupt;
 pub use interrupt::max_depth;
