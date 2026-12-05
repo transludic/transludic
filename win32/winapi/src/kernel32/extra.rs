@@ -318,6 +318,25 @@ pub fn GetLogicalDrives(_ctx: &mut Context) -> u32 {
     1 << 2 | cd // C:
 }
 
+/// "C:\\\0D:\\\0\0" for GetLogicalDrives' drives; the length without the last terminator, or the
+/// size needed if the buffer is too small.
+#[win32_derive::dllexport]
+pub fn GetLogicalDriveStringsA(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32 {
+    let mask = GetLogicalDrives(ctx);
+    let mut out = Vec::new();
+    for i in 0..26u8 {
+        if mask & (1 << i) != 0 {
+            out.extend_from_slice(&[b'A' + i, b':', b'\\', 0]);
+        }
+    }
+    if out.len() as u32 + 1 > nBufferLength {
+        return out.len() as u32 + 1;
+    }
+    out.push(0);
+    ctx.memory.bytes[lpBuffer as usize..lpBuffer as usize + out.len()].copy_from_slice(&out);
+    out.len() as u32 - 1
+}
+
 /// Volume label, serial number, longest file name component, flags and file system: the
 /// CD-ROM's label (file::cdrom) on a CDFS volume, otherwise an unlabelled NTFS volume.
 #[win32_derive::dllexport]

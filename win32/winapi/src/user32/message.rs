@@ -827,6 +827,16 @@ pub fn PostThreadMessageW(
 }
 
 #[win32_derive::dllexport(stub)]
+pub fn TranslateAcceleratorA(
+    ctx: &mut Context,
+    hWnd: HWND,
+    hAccTable: HACCEL,
+    lpMsg: Ptr<MSG>,
+) -> i32 {
+    TranslateAcceleratorW(ctx, hWnd, hAccTable, lpMsg)
+}
+
+#[win32_derive::dllexport(stub)]
 pub fn TranslateAcceleratorW(
     _ctx: &mut Context,
     _hWnd: HWND,
