@@ -587,10 +587,14 @@ impl Gen<'_> {
                     mask_str(d.mask).trim_start_matches('.').to_string()
                 };
                 let c = if c.is_empty() { "xyzw".into() } else { c };
-                out.push(format!(
-                    "if (any(lessThan(({v}).{c}, vec{}(0.0)))) discard;",
-                    c.len()
-                ));
+                out.push(if c.len() == 1 {
+                    format!("if (({v}).{c} < 0.0) discard;")
+                } else {
+                    format!(
+                        "if (any(lessThan(({v}).{c}, vec{}(0.0)))) discard;",
+                        c.len()
+                    )
+                });
             }
             op::TEXBEM | op::TEXBEML => {
                 let s = self.src(&i.src[0]);
@@ -923,6 +927,30 @@ fn def_inits(g: &Gen, arr: &str) -> String {
     s
 }
 
+/// Shader model 3 I/O: the varying a (usage, index) semantic travels in, between the stages
+/// (the fixed set the fixed-function stages share; see VARYINGS_OUT).
+fn sm3_varying(usage: u8, index: u8) -> Option<String> {
+    match (usage, index) {
+        (shader::usage::COLOR, 0 | 1) => Some(format!("d3d_c{index}")),
+        (shader::usage::TEXCOORD, 0..=7) => Some(format!("d3d_t{index}")),
+        (shader::usage::FOG, 0) => Some("vec4(d3d_fog)".to_string()),
+        _ => None,
+    }
+}
+
+/// The dcl'd registers of a type: (register, usage, usage index).
+fn dcls(sh: &Shader, ty: u8) -> Vec<(u8, u8, u8)> {
+    let mut v = Vec::new();
+    for i in &sh.ins {
+        if let (op::DCL, Some(d), Some(dc)) = (i.op, i.dst, i.decl)
+            && d.reg.ty == ty
+        {
+            v.push((d.reg.num as u8, dc.usage, dc.index));
+        }
+    }
+    v
+}
+
 /// Translate a vertex shader.
 pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
     let mut g = new_gen(sh, key, PsKey::default());
@@ -976,17 +1004,41 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
         let _ = writeln!(s, "    v{n} = vs_in{n}{sw};");
     }
     s.push_str(&body);
-    s.push_str("    gl_Position = d3d_fixup(oPos);\n");
     if sh.version.major >= 3 {
-        // TODO(SM3): outputs by dcl semantic.
-        s.push_str("    d3d_c0 = oT0; d3d_c1 = oT1;\n");
+        // Outputs by their dcl semantics (o# registers are oT# here).
+        s.push_str("    d3d_c0 = vec4(1.0);\n    d3d_c1 = vec4(0.0);\n");
+        for n in 0..8 {
+            let _ = writeln!(s, "    d3d_t{n} = vec4(0.0, 0.0, 0.0, 1.0);");
+        }
+        s.push_str("    d3d_fog = 0.0;\n");
+        for (r, u, i) in dcls(sh, reg::TEXCRDOUT) {
+            match (u, i) {
+                (shader::usage::POSITION, 0) => {
+                    let _ = writeln!(s, "    oPos = oT{r};");
+                }
+                (shader::usage::FOG, 0) => {
+                    let _ = writeln!(s, "    d3d_fog = oT{r}.x;");
+                }
+                (shader::usage::PSIZE, _) => {}
+                _ => match sm3_varying(u, i) {
+                    Some(v) => {
+                        let _ = writeln!(s, "    {v} = oT{r};");
+                    }
+                    None => g.warnings.push(format!(
+                        "vs_3_0 output o{r}: usage {u} index {i} has no varying"
+                    )),
+                },
+            }
+        }
+        s.push_str("    gl_Position = d3d_fixup(oPos);\n    gl_PointSize = 1.0;\n}\n");
     } else {
+        s.push_str("    gl_Position = d3d_fixup(oPos);\n");
         s.push_str("    d3d_c0 = clamp(oD0, 0.0, 1.0);\n    d3d_c1 = clamp(oD1, 0.0, 1.0);\n");
+        for n in 0..8 {
+            let _ = writeln!(s, "    d3d_t{n} = oT{n};");
+        }
+        s.push_str("    d3d_fog = oFog.x;\n    gl_PointSize = 1.0;\n}\n");
     }
-    for n in 0..8 {
-        let _ = writeln!(s, "    d3d_t{n} = oT{n};");
-    }
-    s.push_str("    d3d_fog = oFog.x;\n    gl_PointSize = 1.0;\n}\n");
     for w in &g.warnings {
         log::warn!("d3d9 vs translation: {w}");
     }
@@ -1025,12 +1077,31 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
     }
     s.push_str("out vec4 o_color;\n");
     s.push_str(&globals(&g, "pc", consts));
-    s.push_str("vec4 v0;\nvec4 v1;\n");
+    let sm3 = sh.version.major >= 3;
+    let inputs = if sm3 { 10 } else { 2 };
+    for n in 0..inputs {
+        let _ = writeln!(s, "vec4 v{n} = vec4(0.0);");
+    }
     for n in 0..8 {
         let _ = writeln!(s, "vec4 t{n} = vec4(0.0);");
     }
     s.push_str("vec4 oC0 = vec4(0.0);\nfloat oDepth = 0.0;\n");
-    s.push_str("void main() {\n    v0 = d3d_c0;\n    v1 = d3d_c1;\n");
+    if sm3 {
+        // Inputs by their dcl semantics.
+        s.push_str("void main() {\n");
+        for (r, u, i) in dcls(sh, reg::INPUT) {
+            match sm3_varying(u, i) {
+                Some(v) => {
+                    let _ = writeln!(s, "    v{r} = {v};");
+                }
+                None => g.warnings.push(format!(
+                    "ps_3_0 input v{r}: usage {u} index {i} has no varying"
+                )),
+            }
+        }
+    } else {
+        s.push_str("void main() {\n    v0 = d3d_c0;\n    v1 = d3d_c1;\n");
+    }
     s.push_str(&def_inits(&g, "pc"));
     if sh.version.num() >= 0x0200 {
         // ps_2_0+: t# are read straight from the varyings (reg_name), v# too.
@@ -1121,6 +1192,41 @@ pub(super) mod tests {
         assert!(g.contains("oT0.xy = (v2 * r0.xxxx + (-vc[6])).xy;"), "{g}");
         assert_eq!(t.inputs, vec![(0, 0, 0), (1, 10, 0), (2, 5, 0)]);
         assert_eq!(t.consts, 256); // relative addressing
+    }
+
+    /// Shader model 3 I/O links by semantic, on real compiled bytecode (an fx_2_0 effect from
+    /// vkd3d-shader): COLOR1 in o1/v0, TEXCOORD3 in o2/v1, FOG in o3; texkill on one channel.
+    #[test]
+    fn sm3_io_by_semantic() {
+        use crate::d3dx9_27::fx::{Effect, PT_VERTEXSHADER};
+        let fx = Effect::parse(crate::d3dx9_27::tests::TINY3).unwrap();
+        let mut seen = 0;
+        for o in &fx.objects {
+            let Some(p) = o.param else { continue };
+            if o.data.len() < 4
+                || !matches!(
+                    fx.params[p].ty,
+                    PT_VERTEXSHADER | crate::d3dx9_27::fx::PT_PIXELSHADER
+                )
+            {
+                continue;
+            }
+            let sh = parse(&super::super::shader::tokens(&o.data)).unwrap();
+            if fx.params[p].ty == PT_VERTEXSHADER {
+                let g = vertex(&sh, VsKey::default()).unwrap().glsl;
+                assert!(g.contains("oPos = oT0;"), "{g}");
+                assert!(g.contains("d3d_c1 = oT1;"), "{g}");
+                assert!(g.contains("d3d_t3 = oT2;"), "{g}");
+                assert!(g.contains("d3d_fog = oT3.x;"), "{g}");
+            } else {
+                let g = pixel(&sh, PsKey::default()).unwrap().glsl;
+                assert!(g.contains("v0 = d3d_c1;"), "{g}");
+                assert!(g.contains("v1 = d3d_t3;"), "{g}");
+                assert!(g.contains(".x < 0.0) discard;"), "{g}");
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 2);
     }
 
     pub(crate) fn ps11() -> Vec<u32> {
