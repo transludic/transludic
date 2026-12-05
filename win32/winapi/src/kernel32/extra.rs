@@ -112,7 +112,7 @@ pub fn IsValidLocale(_ctx: &mut Context, Locale: u32, _dwFlags: u32) -> bool {
     Locale & 0xffff == LCID_EN_US
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn EnumSystemLocalesA(_ctx: &mut Context, _lpLocaleEnumProc: u32, _dwFlags: u32) -> bool {
     // Only reached for setlocale() with a named locale; report none.
     log::warn!("EnumSystemLocalesA: no locales enumerated");

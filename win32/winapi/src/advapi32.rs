@@ -220,7 +220,7 @@ pub fn GetUserNameA(
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn RegCreateKeyExW(
     _ctx: &mut Context,
     _hKey: HKEY,
@@ -375,7 +375,7 @@ pub fn RegQueryValueExA(
     0
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn RegQueryValueExW(
     _ctx: &mut Context,
     _hKey: HKEY,
@@ -388,7 +388,7 @@ pub fn RegQueryValueExW(
     stub!(ERROR_FILE_NOT_FOUND)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn RegSetValueExW(
     _ctx: &mut Context,
     _hKey: HKEY,

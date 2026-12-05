@@ -2,18 +2,118 @@ use proc_macro::TokenStream;
 use quote::*;
 use syn::*;
 
+/// What a builtin's body is, for winapi's list of exports that aren't really implemented
+/// (`winapi::EXPORT_KINDS`, which winapi's build.rs builds from the `<name>_STUB` constants
+/// `#[dllexport]` emits; tc --strict-stubs and --report-imports read it).
+mod stub_kind {
+    /// Implemented.
+    pub const NONE: u8 = 0;
+    /// The whole body is `todo!`, `unimplemented!` or `panic!`.
+    pub const TODO: u8 = 1;
+    /// The whole body is `unimplemented_call!` (fails with ERROR_CALL_NOT_IMPLEMENTED).
+    pub const FAILS: u8 = 2;
+    /// Marked `#[dllexport(stub)]`: logs and returns success without doing the work.
+    pub const EXPLICIT: u8 = 3;
+    /// `todo!` or `unimplemented!` on some path of an otherwise implemented body.
+    pub const PARTIAL_TODO: u8 = 4;
+    /// `stub!` (log and return a value) on some path of an otherwise implemented body.
+    pub const PARTIAL_STUB: u8 = 5;
+    /// `panic!` on some path of an otherwise implemented body.
+    pub const PARTIAL_PANIC: u8 = 6;
+}
+
+/// The name of a macro invocation statement or expression (`todo` for `todo!()`), if `stmt`
+/// is one.
+fn stmt_macro(stmt: &Stmt) -> Option<String> {
+    let mac = match stmt {
+        Stmt::Macro(m) => &m.mac,
+        Stmt::Expr(Expr::Macro(m), _) => &m.mac,
+        Stmt::Expr(Expr::Return(ExprReturn { expr: Some(e), .. }), _) => match &**e {
+            Expr::Macro(m) => &m.mac,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(mac.path.segments.last()?.ident.to_string())
+}
+
+/// Every macro invoked in `tokens` (an identifier followed by `!`), nested groups included.
+fn macros_in(tokens: proc_macro2::TokenStream, out: &mut Vec<String>) {
+    let mut prev: Option<String> = None;
+    for t in tokens {
+        match t {
+            proc_macro2::TokenTree::Group(g) => {
+                macros_in(g.stream(), out);
+                prev = None;
+            }
+            proc_macro2::TokenTree::Ident(i) => prev = Some(i.to_string()),
+            proc_macro2::TokenTree::Punct(p) => {
+                if p.as_char() == '!'
+                    && let Some(name) = prev.take()
+                {
+                    out.push(name);
+                }
+                prev = None;
+            }
+            proc_macro2::TokenTree::Literal(_) => prev = None,
+        }
+    }
+}
+
+/// The stub kind (`stub_kind`) of a builtin with this body.
+fn classify(block: &Block, explicit: bool) -> u8 {
+    if explicit {
+        return stub_kind::EXPLICIT;
+    }
+    // The whole body: one of the macros, after nothing but logging.
+    let logging = |m: &str| matches!(m, "info" | "warn" | "debug" | "trace" | "error");
+    let stmts: Vec<&Stmt> = block
+        .stmts
+        .iter()
+        .filter(|s| !stmt_macro(s).is_some_and(|m| logging(&m)))
+        .collect();
+    if let [only] = stmts.as_slice() {
+        match stmt_macro(only).as_deref() {
+            Some("todo" | "unimplemented" | "panic") => return stub_kind::TODO,
+            Some("unimplemented_call") => return stub_kind::FAILS,
+            _ => {}
+        }
+    }
+    let mut macros = Vec::new();
+    macros_in(block.to_token_stream(), &mut macros);
+    let has = |m: &str| macros.iter().any(|x| x == m);
+    if has("todo") || has("unimplemented") {
+        stub_kind::PARTIAL_TODO
+    } else if has("stub") {
+        stub_kind::PARTIAL_STUB
+    } else if has("panic") {
+        stub_kind::PARTIAL_PANIC
+    } else {
+        stub_kind::NONE
+    }
+}
+
 /// `#[dllexport]`: a stdcall function (it pops its arguments). `#[dllexport(cdecl)]`: the
 /// caller pops them (the C runtime's functions); only the 32-bit wrapper differs.
+/// `#[dllexport(stub)]` (also `cdecl, stub`): a function that only pretends to work (logs and
+/// returns success); it behaves the same, and is listed as a stub (see `stub_kind`).
 #[proc_macro_attribute]
 pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
-    let cdecl = match attr.to_string().trim() {
-        "" => false,
-        "cdecl" => true,
-        other => panic!("dllexport: unknown option {other:?}"),
-    };
+    let mut cdecl = false;
+    let mut explicit_stub = false;
+    for opt in attr.to_string().split(',').map(str::trim) {
+        match opt {
+            "" => {}
+            "cdecl" => cdecl = true,
+            "stub" => explicit_stub = true,
+            other => panic!("dllexport: unknown option {other:?}"),
+        }
+    }
     let input = tokens.clone();
 
     let func: ItemFn = syn::parse_macro_input!(input);
+    let stub_kind = classify(&func.block, explicit_stub);
+    let stub_const = format_ident!("{}_STUB", func.sig.ident);
     let name = func.sig.ident;
     let mut args = Vec::new();
     let return_addr = format_ident!("return_addr");
@@ -155,6 +255,10 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     // `::winapi::__win64!`, which keeps it only when *winapi* has the x64 feature: a using
     // crate needs no feature of its own.
     let out: TokenStream = quote! {
+        /// What the builtin's body is (win32-derive's `stub_kind`; 0: implemented).
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub const #stub_const: u8 = #stub_kind;
         static mut #trace_cache: Option<::winapi::trace::Trace> = None;
         #[allow(static_mut_refs)]
         pub fn #wrapper_name(ctx: &mut ::runtime::Context) -> ::runtime::Cont {

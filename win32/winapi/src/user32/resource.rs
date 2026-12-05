@@ -76,7 +76,7 @@ pub type HCURSOR = u32;
 pub type HICON = u32;
 pub type HMENU = u32;
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn LoadAcceleratorsW(
     _ctx: &mut Context,
     _hInstance: HINSTANCE,
@@ -97,7 +97,7 @@ pub fn LoadIconW(_ctx: &mut Context, _hInstance: HINSTANCE, lpIconName: Ptr<u16>
     0xc_0000 | (lpIconName.addr & 0xffff)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn LoadMenuW(
     _ctx: &mut Context,
     _hInstance: HINSTANCE,

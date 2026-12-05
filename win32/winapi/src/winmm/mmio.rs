@@ -130,7 +130,7 @@ fn ensure_buffer(ctx: &mut Context, hmmio: u32) -> Option<(u32, u32, u32)> {
     Some((addr, pos, len))
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn mciSendCommandA(
     _ctx: &mut Context,
     _mciId: u32,

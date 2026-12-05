@@ -352,7 +352,7 @@ pub fn MoveWindow(
     true // sucess
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn UpdateWindow(_ctx: &mut Context, _hWnd: HWND) -> bool {
     stub!(true)
 }
@@ -401,7 +401,7 @@ pub fn DefWindowProcW(
     0
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn SetFocus(_ctx: &mut Context, _hWnd: HWND) -> HWND {
     stub!(HWND::null())
 }
@@ -598,7 +598,7 @@ pub fn InvalidateRect(_ctx: &mut Context, hWnd: HWND, _lpRect: Ptr<RECT>, _bEras
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
     stub!(HWND::null())
 }
@@ -685,12 +685,12 @@ pub fn SetWindowPos(
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn SetWindowTextA(_ctx: &mut Context, _hWnd: HWND, _lpString: Ptr<u8>) -> bool {
     stub!(true)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn EnableWindow(_ctx: &mut Context, _hWnd: HWND, _bEnable: bool) -> bool {
     stub!(false)
 }

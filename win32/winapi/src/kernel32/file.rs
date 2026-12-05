@@ -277,7 +277,7 @@ pub fn GetStdHandle(_ctx: &mut Context, nStdHandle: u32) -> u32 {
     }
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn SetStdHandle(_ctx: &mut Context, _nStdHandle: u32, _hHandle: u32) -> u32 {
     crate::stub!(1)
 }

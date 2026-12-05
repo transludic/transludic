@@ -67,7 +67,7 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
     }
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn DeleteDC(_ctx: &mut Context, _hdc: HDC) -> bool {
     stub!(true)
 }

@@ -224,7 +224,7 @@ pub fn _amsg_exit(_ctx: &mut Context, errnum: i32) {
 
 /// x64 SEH language handler of `__try` scopes (named by .xdata unwind info). It is only reached
 /// through exception dispatch, which winapi doesn't do for 64-bit code yet: continue the search.
-#[win32_derive::dllexport(cdecl)]
+#[win32_derive::dllexport(cdecl, stub)]
 pub fn __C_specific_handler(
     _ctx: &mut Context,
     _record: u32,

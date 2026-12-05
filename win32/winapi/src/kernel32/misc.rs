@@ -278,7 +278,7 @@ pub fn lstrlenW(ctx: &mut Context, lpString: Ptr<u16>) -> i32 {
     buf.chunks_exact(2).position(|c| c == &[0, 0]).unwrap() as i32
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn GetPrivateProfileIntW(
     _ctx: &mut Context,
     _lpAppName: Ptr<u16>,
@@ -289,7 +289,7 @@ pub fn GetPrivateProfileIntW(
     stub!(nDefault)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn GetPrivateProfileStringW(
     _ctx: &mut Context,
     _lpAppName: Ptr<u16>,

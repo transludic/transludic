@@ -155,7 +155,7 @@ pub fn RtlAddFunctionTable(
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn RtlCaptureContext(_ctx: &mut Context, ContextRecord: u32) {
     log::warn!("RtlCaptureContext: not captured");
 }

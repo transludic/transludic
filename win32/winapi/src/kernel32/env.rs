@@ -77,13 +77,13 @@ pub fn GetEnvironmentVariableA(
     b.len() as u32
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn FreeEnvironmentStringsA(_ctx: &mut Context, _penv: Ptr<u8>) -> bool {
     //sys.memory().process_heap.free(sys.mem(), penv);
     stub!(true) // success
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn FreeEnvironmentStringsW(_ctx: &mut Context, _penv: Ptr<u16>) -> bool {
     //sys.memory().process_heap.free(sys.mem(), penv);
     stub!(true) // success

@@ -444,7 +444,7 @@ pub fn TlsSetValue(ctx: &mut Context, dwTlsIndex: u32, lpTlsValue: u32) -> bool 
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn SetThreadPriority(
     _ctx: &mut Context,
     _hThread: HANDLE,

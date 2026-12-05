@@ -123,6 +123,19 @@ struct Args {
     /// and exit (--exe is ignored)
     #[argh(option)]
     emit_builtins: Option<String>,
+    /// treat winapi's stub builtins (todo!/unimplemented!/panic! bodies, dllexport(stub),
+    /// unimplemented_call!) as missing: panicking stubs that name the import, not found by
+    /// GetProcAddress (also TC_STRICT_STUBS=1)
+    #[argh(switch)]
+    strict_stubs: bool,
+    /// with --layout: write a report of the program's unimplemented and stub imports and
+    /// whether its code reaches them (<layout stem>.txt and .json) to this directory and exit
+    /// (--exe is ignored; see tc/src/stubreport.rs)
+    #[argh(option)]
+    report_imports: Option<String>,
+    /// with --report-imports: a run's call profile (THESEUS_CALL_PROFILE) to mark what ran
+    #[argh(option)]
+    import_profile: Option<String>,
 }
 
 fn run() -> anyhow::Result<()> {
@@ -149,13 +162,42 @@ fn run() -> anyhow::Result<()> {
         let (Some(layout), Some(have)) = (&args.layout, &args.builtins) else {
             anyhow::bail!("--emit-builtins needs --layout and --builtins");
         };
-        let layout = tc::layout::Layout::load(layout)?;
-        let have: std::collections::HashSet<String> = std::fs::read_to_string(have)?
+        let mut layout = tc::layout::Layout::load(layout)?;
+        let mut have: std::collections::HashSet<String> = std::fs::read_to_string(have)?
             .lines()
             .map(|l| l.trim().to_string())
             .collect();
+        if tc::stubreport::strict_stubs(args.strict_stubs) {
+            tc::stubreport::remove_stubs(&mut have);
+            tc::stubreport::remove_layer_stubs(&mut layout.layer);
+        }
         std::fs::write(out, layout.emit_builtins(&have))?;
         return Ok(());
+    }
+    if let Some(out) = &args.report_imports {
+        let Some(layout) = &args.layout else {
+            anyhow::bail!("--report-imports needs --layout");
+        };
+        let have = match &args.builtins {
+            Some(path) => Some(
+                std::fs::read_to_string(path)?
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .collect(),
+            ),
+            None => None,
+        };
+        return tc::stubreport::run(
+            layout,
+            tc::stubreport::Options {
+                scan_immediates: args.scan_immediates,
+                scan_memory: args.scan_memory,
+                scan_prologues: args.scan_prologues,
+                have,
+                profile: args.import_profile.clone(),
+                out: out.clone(),
+            },
+        );
     }
     let buf = std::fs::read(&args.exe).unwrap();
     if args.exe.to_ascii_lowercase().ends_with(".com") {
@@ -182,15 +224,21 @@ fn run() -> anyhow::Result<()> {
         }
         state.module = tc::exe::load_exe_at(&mut state.mem, buf, None, base);
         state.apply_layout()?;
-        let have: Option<std::collections::HashSet<String>> = match (&args.builtins, &args.layout) {
-            (Some(path), None) if !args.stub_imports => Some(
-                std::fs::read_to_string(path)?
-                    .lines()
-                    .map(|l| l.trim().to_string())
-                    .collect(),
-            ),
-            _ => None,
-        };
+        let mut have: Option<std::collections::HashSet<String>> =
+            match (&args.builtins, &args.layout) {
+                (Some(path), None) if !args.stub_imports => Some(
+                    std::fs::read_to_string(path)?
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .collect(),
+                ),
+                _ => None,
+            };
+        if let Some(have) = &mut have
+            && tc::stubreport::strict_stubs(args.strict_stubs)
+        {
+            tc::stubreport::remove_stubs(have);
+        }
         let stub = if args.stub_imports {
             Some(None)
         } else {

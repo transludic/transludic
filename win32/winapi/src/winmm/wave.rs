@@ -190,27 +190,27 @@ pub fn waveOutOpen(
     MMSYSERR_NOERROR
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn waveOutReset(_ctx: &mut Context, _hwo: u32) -> u32 {
     stub!(MMSYSERR_NOERROR)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn waveOutPause(_ctx: &mut Context, _hwo: u32) -> u32 {
     stub!(MMSYSERR_NOERROR)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn waveOutRestart(_ctx: &mut Context, _hwo: u32) -> u32 {
     stub!(MMSYSERR_NOERROR)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn waveOutSetVolume(_ctx: &mut Context, _hwo: u32, _dwVolume: u32) -> u32 {
     stub!(MMSYSERR_NOERROR)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(stub)]
 pub fn waveOutClose(_ctx: &mut Context, _hwo: u32) -> u32 {
     stub!(MMSYSERR_NOERROR)
 }
