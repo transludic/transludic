@@ -25,8 +25,10 @@ export interface RemoteHost {
   window_?: HTMLCanvasElement;
 }
 
-/** A finger going down, moving or lifting (the game's pixels), `ms` after the previous step. */
-type Touch = { type: "down" | "move" | "up"; id: number; x: number; y: number; ms?: number };
+/** A finger going down, moving or lifting (the game's pixels), `ms` after the previous step.
+ * `page`: at page point (x, y) instead (CSS px), on whatever is there: the on-screen controls
+ * (touchui.ts), which sit over the game. */
+type Touch = { type: "down" | "move" | "up"; id: number; x: number; y: number; ms?: number; page?: boolean };
 
 export interface Shot {
   url: string;
@@ -142,19 +144,24 @@ export class Remote {
         const canvas = this.host.window_;
         if (!canvas) throw new Error("no window yet");
         const down = new Set<number>();
+        const onPage = new Map<number, Element>();
         for (const t of c.steps) {
           await sleep(t.ms ?? 0);
           // The game's pixel (t.x, t.y) on the page: the frame is letterboxed in its canvas.
           const box = frameBox(canvas);
           const type = { down: "pointerdown", move: "pointermove", up: "pointerup" }[t.type];
           if (t.type === "down") down.add(t.id);
-          canvas.dispatchEvent(
+          const [clientX, clientY] = t.page ? [t.x, t.y] : [box.left + (t.x + 0.5) * box.scale, box.top + (t.y + 0.5) * box.scale];
+          // (A finger on a control stays on it, as with pointer capture.)
+          if (t.page && t.type === "down") onPage.set(t.id, document.elementFromPoint(clientX, clientY) ?? canvas);
+          const target = (t.page && onPage.get(t.id)) || canvas;
+          target.dispatchEvent(
             new PointerEvent(type, {
               pointerId: 100 + t.id,
               pointerType: "touch",
               isPrimary: t.id === Math.min(...down),
-              clientX: box.left + (t.x + 0.5) * box.scale,
-              clientY: box.top + (t.y + 0.5) * box.scale,
+              clientX,
+              clientY,
               buttons: t.type === "up" ? 0 : 1,
               bubbles: true,
             }),
