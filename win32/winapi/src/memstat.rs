@@ -278,6 +278,15 @@ pub fn report(ctx: &Context) {
     for line in crate::d3d9::memstat() {
         log::info!("memstat:   d3d9 {line}");
     }
+    #[cfg(target_family = "wasm")]
+    {
+        let (held, size, hits, misses) = host::fs::cache_stats();
+        log::info!(
+            "memstat:   file block cache {:.1} of {:.1} MB, {hits} blocks found, {misses} fetched",
+            mb(held),
+            mb(size)
+        );
+    }
     let (live, peak, allocs) = host_heap();
     #[cfg(target_family = "wasm")]
     let wasm = format!(
