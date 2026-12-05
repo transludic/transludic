@@ -90,9 +90,12 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
         }
     }
     // On the web its code may be a wasm module of its own: loaded now, in this thread (others
-    // load it when they first call into it: split_code).
+    // load it when they first call into it: split_code). THESEUS_SPLIT_EAGER=0 leaves that to
+    // split_code here too (to test it).
     if let Some(i) = host::code_module_index(&normalize(data.name)) {
-        host::load_code_module(i);
+        if host::env_var("THESEUS_SPLIT_EAGER").as_deref() != Some("0") {
+            host::load_code_module(i);
+        }
     }
     if data.is_dll && data.entry != 0 {
         log::info!("{}: DllMain(PROCESS_ATTACH)", data.name);

@@ -596,7 +596,8 @@ fn split_read(i: usize) -> bool {
     let path = format!("/theseus-split/{name}.wasm");
     match crate::fs::read(&path) {
         Ok(bytes) if !bytes.is_empty() => {
-            let bytes: &'static [u8] = Vec::leak(bytes);
+            // Exactly its length (read_to_end leaves spare capacity), for good.
+            let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
             SPLIT_BYTES[2 * i].store(bytes.as_ptr() as u32, Ordering::Relaxed);
             SPLIT_BYTES[2 * i + 1].store(bytes.len() as u32, Ordering::Release);
             true
