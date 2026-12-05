@@ -11,25 +11,37 @@ pub fn GetTickCount(_ctx: &mut Context) -> u32 {
 
 /// Timer callbacks (timeSetEvent) would run beside the sleep on their own thread: here the
 /// ones that come due run during it (programs check that their timer ticks across a Sleep).
+/// Not while this thread holds a lock, which the callback's own thread would wait for: here it
+/// would enter it recursively (see winmm's on_interrupt).
 #[win32_derive::dllexport]
 pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    let timers = !crate::kernel32::in_critical_section();
     if dwMilliseconds == 0 {
         // Give the rest of the time slice to a thread that waits for its turn.
-        crate::winmm::run_timers(ctx);
+        if timers {
+            crate::winmm::run_timers(ctx);
+        }
         crate::gil::yield_now();
         vbench_after_sleep(ctx, 0);
         return;
     }
     let end = host::host().time().wrapping_add(dwMilliseconds);
     loop {
-        crate::winmm::run_timers(ctx);
+        if timers {
+            crate::winmm::run_timers(ctx);
+        }
         let now = host::host().time();
         let left = end.wrapping_sub(now) as i32;
         if left <= 0 {
             break;
         }
-        let wait = crate::winmm::next_timer_in(now).map_or(left, |due| due.clamp(1, left));
+        let next = if timers {
+            crate::winmm::next_timer_in(now)
+        } else {
+            None
+        };
+        let wait = next.map_or(left, |due| due.clamp(1, left));
         crate::gil::blocking(|| host::sleep(std::time::Duration::from_millis(wait as u64)));
     }
     vbench_after_sleep(ctx, dwMilliseconds);
