@@ -290,6 +290,7 @@ pub fn es_format(ifmt: u32) -> Option<(u32, u32, u32, bool)> {
         0x8d62 => (RGB, 0x8363, 2, false),       // RGB565
         0x8056 => (RGBA, 0x8033, 2, false),      // RGBA4
         0x8057 => (RGBA, 0x8034, 2, false),      // RGB5_A1
+        0x8f97 => (RGBA, 0x1400, 4, false),      // RGBA8_SNORM
         0x8232 => (RED_INT, UB, 1, true),        // R8UI
         0x8231 => (RED_INT, 0x1400, 1, true),    // R8I
         0x8234 => (RED_INT, 0x1403, 2, true),    // R16UI
@@ -323,7 +324,7 @@ pub fn sized(ifmt: u32) -> u32 {
         0x84f9 => 0x88f0,          // DEPTH_STENCIL
         0x8c40 => 0x8c41,          // SRGB -> SRGB8
         0x8c42 => 0x8c43,          // SRGB_ALPHA
-        0x8f97 | 0x805b => 0x881a, // RGBA16 (unorm, not in ES) -> RGBA16F
+        0x805b => 0x881a,          // RGBA16 (unorm, not in ES) -> RGBA16F
         0x8229 | 0x822a => 0x8229, // R16 -> R8 (precision loss)
         f => f,
     }
@@ -1698,5 +1699,15 @@ mod tests {
         assert_eq!(rev, words);
         let rev_bgra = convert(words, BGRA, 0x8367, RGBA8, 2).unwrap();
         assert_eq!(rev_bgra, [0x22, 0x33, 0x44, 0x11, 0xbb, 0xcc, 0xdd, 0xaa]);
+    }
+
+    #[test]
+    fn rgba8_snorm_is_not_rgba16() {
+        assert_eq!(sized(0x8f97), 0x8f97);
+        assert_eq!(es_format(0x8f97), Some((RGBA, 0x1400, 4, false)));
+        assert_eq!(sized(0x805b), 0x881a);
+        // Signed bytes go in as they are.
+        let px = vec![0x81, 0x7f, 0, 0x40];
+        assert_eq!(convert(px.clone(), RGBA, 0x1400, 0x8f97, 1), Some(px));
     }
 }
