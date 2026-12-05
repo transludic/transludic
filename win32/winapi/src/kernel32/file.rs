@@ -153,8 +153,26 @@ fn shadow(
     root: &std::path::Path,
     real: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    let path = ov.join(real.strip_prefix(root).ok()?);
-    (host::fs::exists(&path) && !host::fs::is_dir(&path)).then_some(path)
+    let path = in_overlay(ov, real.strip_prefix(root).ok()?)?;
+    (!host::fs::is_dir(&path)).then_some(path)
+}
+
+/// The existing path in the overlay `ov` at `rel`, ignoring case as resolve_path does (the real
+/// tree's spelling of a name needn't be the overlay's).
+fn in_overlay(ov: &std::path::Path, rel: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut path = ov.to_path_buf();
+    for comp in rel.components() {
+        let comp = comp.as_os_str().to_str()?;
+        let direct = path.join(comp);
+        path = if host::fs::exists(&direct) {
+            direct
+        } else {
+            let entries = host::fs::read_dir(&path).ok()?;
+            let entry = entries.iter().find(|e| e.name.eq_ignore_ascii_case(comp))?;
+            path.join(&entry.name)
+        };
+    }
+    Some(path)
 }
 
 /// The entries of the real directory `dir`, merged with those of the overlay's directory at the
@@ -166,7 +184,7 @@ fn list_dir(
 ) -> Vec<host::fs::DirEntry> {
     let mut entries = host::fs::read_dir(dir).unwrap_or_default();
     let ov_dir = overlay.and_then(|(ov, root)| {
-        let path = ov.join(dir.strip_prefix(root).ok()?);
+        let path = in_overlay(ov, dir.strip_prefix(root).ok()?)?;
         host::fs::is_dir(&path).then_some(path)
     });
     for o in ov_dir
@@ -714,6 +732,16 @@ mod tests {
         assert_eq!(shadow(&ov, &root, &root.join("Data/a.txt")), None);
         assert_eq!(
             shadow(&ov, &root, &root.join("Data/B.TXT")),
+            Some(ov.join("Data/B.TXT"))
+        );
+        // The real tree's spelling (what resolve_real gives) finds the overlay's, as the listing
+        // does.
+        assert_eq!(
+            shadow(&ov, &root, &root.join("Data/b.txt")),
+            Some(ov.join("Data/B.TXT"))
+        );
+        assert_eq!(
+            shadow(&ov, &root, &root.join("DATA/b.txt")),
             Some(ov.join("Data/B.TXT"))
         );
         // Outside the C: root: nothing to shadow.
