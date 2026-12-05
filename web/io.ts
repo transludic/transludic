@@ -4,7 +4,11 @@
 // OPFS through sync access handles, which only a worker can have, or the network the first time.
 // The page starts it (host.ts) and gets the program's file list from it, then its log lines, the
 // fetch statistics, and a note at the first write (the page asks for persistent storage).
+import { HOSTED } from "./config.js";
 import { ProgramFiles } from "./opfs.js";
+import { diag, installDiag } from "./diag.js";
+
+installDiag("file worker");
 
 export interface IoInit {
   name: string;
@@ -101,11 +105,14 @@ self.onmessage = async (e: MessageEvent<{ init?: IoInit; port?: MessagePort } & 
       files = await ProgramFiles.open(init.name, init.index, init.base, init.reset, log);
       for (const path of init.discard) await files.remove(path);
     } catch (e) {
+      diag("files failed", { error: String(e) });
       postMessage({ error: String(e) });
       return;
     }
+    diag("files listed", { files: files.list().length });
     postMessage({ ready: files.list() });
-    setInterval(() => postMessage({ stats: files.stats }), 1000);
+    // (Often in a hosted build: its start screen shows the download.)
+    setInterval(() => postMessage({ stats: files.stats }), HOSTED ? 250 : 1000);
   }
   // The program's worker: one call at a time (it waits for each answer).
   if (port) port.onmessage = (m: MessageEvent<Call>) => answer(m.data);

@@ -35,6 +35,7 @@
 // A Keyboard chip brings up the soft keyboard (a hidden text field) and types what it sends as
 // the program's keys: names (Deus Ex's save names), codes on keypads, the console.
 
+import { HOSTED, SHIP_DUKE, SHIP_UT } from "./config.js";
 import type { PadAction, PadSink } from "./gamepad.js";
 
 /** Where the controls' input goes: the program's keys and mouse buttons, as for a gamepad. While
@@ -119,7 +120,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   // partial lean (DodgeClickTime is 0, so pulses don't dodge; the pulses replace the Shift walk
   // gait). The right thumb looks by dragging on the game and fires with Fire (or a tap on the
   // game); menus are tapped directly, in either mode.
-  dxp_prog: {
+  ...(HOSTED ? {} : { dxp_prog: {
     stick: { keys: ["KeyW", "KeyS", "KeyA", "KeyD"], pulse: { period: 100, min: 50 } },
     back: "Escape",
     look: 1.6,
@@ -140,7 +141,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     ],
     // ActivateBelt 1-9, 0.
     strip: [..."1234567890"].map((d) => ({ label: d, key: `Digit${d}` })),
-  },
+  } }),
   // Unreal Tournament, its default bindings (User.ini, [Engine.Input]): the arrows move and
   // strafe (Left=StrafeLeft, Right=StrafeRight; no key turns), Shift walks. The stick isn't
   // pulsed: UT dodges on a direction key pressed twice within DodgeClickTime (0.25 s), so a
@@ -148,7 +149,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   // sensitivity as Deus Ex, so the same `look`); Fire is a button, held to keep firing (UT's
   // weapons fire while it is down), and a drag on it aims. It starts in Mouse mode, as Deus Ex
   // does: it starts in its menus, which take drags (sliders); the Mode chip switches to Play.
-  utp_prog: {
+  ...(SHIP_UT ? { utp_prog: {
     stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], walkKey: "ShiftLeft", walk: 0.6 },
     back: "Escape",
     look: 1.6,
@@ -164,7 +165,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Scores", action: { key: "F1" }, at: ["tr", 0.75, 1.75] },
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true },
     ],
-  },
+  } } : {}),
   // Hitman: Blood Money, its default bindings (the exe's HMControl table; nothing overrides them in
   // the run tree's ini or registry): W/A/S/D walk, Shift held runs, Ctrl held sneaks, the left button
   // fires, E acts (held: the action menu), Space picks up (held: the pickup menu), a tap of the right
@@ -175,7 +176,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   // mouse (user32 puts the cursor, which the game draws from DirectInput's motion, under the
   // finger). The camera takes the same motion, so in Play mode a tap clicks where the cursor is
   // without moving it (`playTapsStay`); mission dialogs page by taps in Mouse mode.
-  hbm_prog: {
+  ...(HOSTED ? {} : { hbm_prog: {
     stick: { keys: ["KeyW", "KeyS", "KeyA", "KeyD"], runKey: "ShiftLeft" },
     back: "Escape",
     look: 0.5,
@@ -199,7 +200,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true }, // IngameMenu
     ],
-  },
+  } }),
   // Duke Nukem 3D (DOS), its default keys (DUKE3D.CFG): the stick walks (Up/Down) and strafes
   // (Strafe_Left ",", Strafe_Right "."), pulsed for a partial lean (input is sampled every
   // 30 Hz tic: 133 ms is four tics), and runs (LShift) pushed to the rim; "Stick: turn" puts the
@@ -208,7 +209,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   // are keyboard only, so the controls stay up in them: the stick's y axis moves through a menu,
   // Enter picks, Menu (Escape) backs out. Menu sliders and toggles take Left/Right, which the stick
   // only sends with "Stick: turn" (the page can't see whether a menu is up).
-  duk_prog: {
+  ...(SHIP_DUKE ? { duk_prog: {
     stick: {
       keys: ["ArrowUp", "ArrowDown", "Comma", "Period"],
       turn: ["ArrowLeft", "ArrowRight"],
@@ -228,7 +229,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
     ],
-  },
+  } } : {}),
 };
 
 /** Look speed (a factor on the layout's `look`): ?looksens=, else the player's choice (⋯ menu),
@@ -478,7 +479,7 @@ const STYLE = `
 .touchui.hidden > :not(.keep) { display: none; }
 .touchui:not(.hidden) > .back { display: none; }
 /* Mouse mode (a menu up): Back, Mode and Keyboard sit bottom left, clear of the game's menus
-   (Deus Ex: its screens' tab bars and Exit are along the top). */
+   (a game's tab bars and Exit along the top of the screen). */
 .touchui.hidden > .mode { top: auto !important; right: auto !important; left: calc(env(safe-area-inset-left) + ${THUMB * 0.25}px) !important; bottom: calc(env(safe-area-inset-bottom) + ${THUMB}px) !important; }
 .touchui.hidden > .kbd { top: auto !important; right: auto !important; left: calc(env(safe-area-inset-left) + ${THUMB * 0.25}px) !important; bottom: calc(env(safe-area-inset-bottom) + ${THUMB * 1.7}px) !important; }
 /* The soft keyboard's text field: focusable, not seen. 16px, or iOS zooms the page to it. */

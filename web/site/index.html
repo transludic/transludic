@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<title>Theseus game demos</title>
+<meta name="description" content="1990s PC games, statically translated from x86 to WebAssembly by Theseus, running in the browser." />
+<link rel="icon" href="data:," />
+<style>
+  :root {
+    --bg: #f7f6f2;
+    --fg: #1d1d1b;
+    --muted: #5d5b55;
+    --card: #ffffff;
+    --line: #dddad2;
+    --accent: #1f6f4a;
+    --accent-fg: #ffffff;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121312;
+      --fg: #e9e8e3;
+      --muted: #a3a19a;
+      --card: #1b1d1b;
+      --line: #2e312e;
+      --accent: #5fbf8d;
+      --accent-fg: #0b1a12;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 860px; margin: 0 auto; padding: 40px 16px 56px; }
+  h1 { font-size: 30px; line-height: 1.2; margin: 0 0 6px; }
+  .lede { font-size: 18px; color: var(--muted); margin: 0 0 28px; }
+  h2 { font-size: 20px; margin: 0 0 4px; }
+  p { margin: 0 0 14px; }
+  a { color: var(--accent); }
+  .games { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin: 28px 0; }
+  .game { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; display: flex; flex-direction: column; }
+  .game .meta { color: var(--muted); font-size: 14px; margin-bottom: 10px; }
+  .game p { font-size: 15px; }
+  .game .size { color: var(--muted); font-size: 14px; margin-top: auto; padding-top: 6px; }
+  .game .size + .size { margin-top: 0; padding-top: 0; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .play {
+    display: inline-block; padding: 9px 16px; border-radius: 8px; text-decoration: none;
+    background: var(--accent); color: var(--accent-fg); font-weight: 600;
+  }
+  .play.secondary { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+  .warn { border: 1px solid #c58b2b; border-radius: 8px; padding: 10px 14px; margin: 0 0 20px; display: none; }
+  ul { padding-left: 20px; margin: 0 0 14px; }
+  footer { color: var(--muted); font-size: 14px; border-top: 1px solid var(--line); padding-top: 16px; margin-top: 32px; }
+</style>
+<main>
+  <h1>PC games, translated to WebAssembly</h1>
+  <p class="lede">Games from the 1990s, running in your browser as WebAssembly, translated ahead of time from their original x86 code by <a href="https://github.com/evmar/theseus">Theseus</a>.</p>
+
+  <p class="warn" id="warn"></p>
+
+  <p>Theseus is a compiler. It reads a program's x86 machine code and writes it out as Rust, which is then compiled to WebAssembly. Nothing is emulated or recompiled while the game runs: the game's own code, translated once, runs as wasm. Theseus also implements what the game calls: the parts of Windows a Windows game uses (DirectDraw and OpenGL draw with WebGL2, DirectSound plays through Web Audio), or, for a DOS game, its DOS extender and the PC hardware it programs (VGA, Sound Blaster, timer, keyboard). Files are fetched on demand and kept in the browser's storage.</p>
+  <p>These builds come from a development branch of Theseus. Expect rough edges: this is a technology demo, not a remaster.</p>
+
+  <div class="games">
+    <section class="game" data-prog="rap_prog">
+      <h2>Command &amp; Conquer: Red Alert</h2>
+      <div class="meta">Westwood Studios, 1996 · Windows 95 version 1.04 · freeware from EA since 2008</div>
+      <p>The real-time strategy game, from the Allied disc. Click or tap to select, drag to draw a selection box. On a touch screen, two fingers scroll the map.</p>
+      <div class="size">Uses about 0.45 GB of memory.</div>
+      <div class="size" data-first="ra"></div>
+      <div class="buttons"><a class="play" href="play.html?exe=rap_prog">Play</a></div>
+    </section>
+    <section class="game" data-prog="utp_prog">
+      <h2>Unreal Tournament</h2>
+      <div class="meta">Epic Games, 1999 · Game of the Year edition, version 432 · OpenGL renderer</div>
+      <p>The arena shooter. Mouse and keyboard (click the game to capture the mouse; the arrow keys move), a gamepad, or the on-screen controls on a touch screen.</p>
+      <div class="size">Uses about 0.65 GB of memory.</div>
+      <div class="size" data-first="ut99"></div>
+      <div class="buttons">
+        <a class="play" href="play.html?exe=utp_prog">Play</a>
+        <a class="play secondary" href="play.html?exe=utp_prog&amp;args=DM-Deck16%5D%5B">Quick match: Deck16</a>
+      </div>
+    </section>
+    <section class="game" data-prog="duk_prog">
+      <h2>Duke Nukem 3D (shareware)</h2>
+      <div class="meta">3D Realms, 1996 · shareware version 1.3D, episode one · DOS</div>
+      <p>The first-person shooter's free first episode, L.A. Meltdown. The arrow keys move and turn, Ctrl fires, Space opens doors, A jumps, Z crouches, Esc is the menu (in full screen, the first Esc leaves full screen); the on-screen controls on a touch screen. 320×200, sound effects but no music yet.</p>
+      <div class="size">Uses about 0.1 GB of memory.</div>
+      <div class="size" data-first="duke"></div>
+      <div class="buttons"><a class="play" href="play.html?exe=duk_prog">Play</a></div>
+    </section>
+  </div>
+
+  <h2>What you need</h2>
+  <ul>
+    <li>A recent desktop browser (Chrome, Edge, Firefox or Safari), or Safari on an iPad.</li>
+    <li>Memory: up to half a gigabyte or more for a game. Run one game at a time.</li>
+    <li>On an iPad or iPhone, open a game, then use Share → Add to Home Screen to keep it there, full screen.</li>
+    <li>The first start downloads the game's code and the files it needs to start. Later files are fetched as the game opens them. The browser keeps all of them, so a second visit starts quickly.</li>
+  </ul>
+
+  <footer>
+    <p><a href="credits.html">Credits and licences</a>: Theseus is open source under the Apache License 2.0. The games belong to their publishers, who have not endorsed this site.</p>
+  </footer>
+</main>
+<script type="module" src="./landing.ts"></script>

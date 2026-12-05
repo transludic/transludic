@@ -13,11 +13,13 @@ import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
+import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_DUKE, SHIP_RA, SHIP_UT } from "./config.js";
+import { StartScreen } from "./start.js";
+import { diag, installDiag } from "./diag.js";
 import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
-import { registerServiceWorker } from "./offline.js";
+import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
-import { HOSTED } from "./config.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -599,6 +601,8 @@ class Host implements exe.WasmHost {
 
   /** A report from the program or the worker (host's `report`, worker.ts): see testrun.ts. */
   report(kind: string, json: string): void {
+    diag("report", { kind, json: json.slice(0, 4000) });
+    if (kind === "fail") this.onWorkerError?.(json);
     this.testRun?.report(kind, json);
     // The program ended (an exit, or a failure in any of its workers other than its fatal error
     // box): its threads go with it. A thread that stopped holding the turn would leave the
@@ -662,10 +666,14 @@ class Host implements exe.WasmHost {
 
   /** An error in the worker (worker.ts): a panic's message, the trap that ended the program. */
   worker_error(text: string): void {
+    diag("worker error", text.slice(0, 4000));
     // The first few: a program that logs errors in a loop would flood the telemetry.
     if (this.workerErrors++ < 20) this.telemetry?.error(`worker: ${text.slice(0, 4000)}`);
   }
   private workerErrors = 0;
+  /** A hosted build's start screen shows the failure (a THESEUS_FAIL report) of a program that
+   * hasn't drawn its first frame yet. */
+  onWorkerError: ((text: string) => void) | undefined;
 
   /** A start-up milestone, from the page or the worker (worker.ts). */
   mark(name: string, ms?: number): void {
@@ -773,8 +781,21 @@ class Host implements exe.WasmHost {
     }
     this.renderStats.frames++;
     this.renderStats.workerMs += workerMs ?? 0;
+    if (this.renderStats.frames === 1) {
+      console.log(`first frame (2D) at ${Math.round(performance.now())} ms`);
+      this.firstFrame?.();
+    }
     this.telemetry?.frame(performance.now() - start, workerMs);
   }
+
+  /** Called at the program's first frame (2D or GL). */
+  firstFrame: (() => void) | undefined;
+
+  /** The worker's download of the program's wasm module, in bytes so far (worker.ts). */
+  progress(bytes: number): void {
+    this.onProgress?.(bytes);
+  }
+  onProgress: ((bytes: number) => void) | undefined;
 
   /** RGBA pixels (len bytes at ptr), read before the worker goes on. */
   set_pixels(id: number, ptr: number, len: number): number {
@@ -995,6 +1016,7 @@ class Host implements exe.WasmHost {
           console.error(text);
           this.console_write(text + "\n");
         });
+        this.firstFrame?.();
       }
       this.webgl?.run(ptr, len);
       // Count the GPU's time too, what drawing at a higher resolution (?res) costs: reading a
@@ -1086,17 +1108,29 @@ function shotOf(canvas: HTMLCanvasElement): Shot {
 /// static data, mostly the guest memory: build-wasm.sh prints it), with room for the program's
 /// first allocations; the maximum, for all the program can ever allocate (DEFAULT_MEMORY if not set).
 type Program = {
+  /** Its name, for a hosted build's start screen. */
+  title?: string;
   env?: [string, string][];
   memory?: [number, number];
-  files?: { index: string; base: string; discard?: string[] };
+  /** `first`: what the first start downloads before the first frame (a hosted build's progress
+   * bar): JSON {wasm, files} in bytes, at URL `first`. */
+  files?: { index: string; base: string; discard?: string[]; first?: string };
   dragPresses?: boolean;
   twoFingerScroll?: boolean;
 };
+/** A program's file tree: its files under DATA_BASE<tree>/, listed in INDEX_BASE<tree>-index.json
+ * (config.ts; the dev server serves both from public/). */
+const tree = (name: string, discard?: string[]) => ({
+  index: `${INDEX_BASE}${name}-index.json`,
+  base: `${DATA_BASE}${name}`,
+  first: `${INDEX_BASE}${name}-first.json`,
+  ...(discard ? { discard } : {}),
+});
 const PROGRAMS = new Map<string, Program>([
   // Deus Ex (deusex-web): the game files are served from public/dx, listed in dx-index.json,
-  // and read when the game opens them (see Host.read_file).
-  ["dxp_prog", {
-    files: { index: "/dx-index.json", base: "/dx" },
+  // and read when the game opens them (see Host.read_file). Never in a hosted build.
+  ...(HOSTED ? [] : [["dxp_prog", {
+    files: tree("dx"),
     memory: [320, 1024],
     env: [
       ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" INI=DeusExGL.ini'],
@@ -1104,12 +1138,13 @@ const PROGRAMS = new Map<string, Program>([
       // Deus Ex doubles cursor steps over 2 pixels: user32 drives its cursor in steps of 2.
       ["THESEUS_CURSOR_STEP", "2"],
     ],
-  }],
+  }] as [string, Program]]),
   // Red Alert for Windows 95 (deusex-web/ra): the C:\ tree (game in C:\WESTWOOD\REDALERT, the
   // Allied disc's files in C:\CD1, which is drive D:) served from public/ra, listed in
   // ra-index.json.
-  ["rap_prog", {
-    files: { index: "/ra-index.json", base: "/ra" },
+  ...(SHIP_RA ? [["rap_prog", {
+    title: "Command & Conquer: Red Alert",
+    files: tree("ra"),
     // A 128 MB guest (build-wasm.sh): the module's minimum is about 132 MB.
     memory: [160, 512],
     // Dragging draws the selection box; moving the cursor alone does nothing in Red Alert.
@@ -1120,32 +1155,34 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_CMDLINE", "C:\\WESTWOOD\\REDALERT\\RA95.EXE"],
       ["THESEUS_CDROM", "D,CD1,CD1"],
     ],
-  }],
+  }] as [string, Program]] : []),
   // Unreal Tournament (deusex-web/ut99, GOTY CD version 432): the C:\ tree served from
   // public/ut99, listed in ut99-index.json. The game's log is mirrored to the page's log.
-  ["utp_prog", {
+  ...(SHIP_UT ? [["utp_prog", {
+    title: "Unreal Tournament",
     // The game creates Running.ini at start and deletes it when it exits. Closing the tab
     // leaves it, and the next start would open the safe-mode wizard (a modal dialog).
-    files: { index: "/ut99-index.json", base: "/ut99", discard: ["System/Running.ini"] },
+    files: tree("ut99", ["System/Running.ini"]),
     memory: [320, 1024],
     env: [
       ["THESEUS_CMDLINE", "C:\\System\\UnrealTournament.exe"],
       ["THESEUS_ECHO_FILE", "UnrealTournament.log"],
     ],
-  }],
+  }] as [string, Program]] : []),
   // Duke Nukem 3D shareware 1.3D (deusex-web/duke3d): DOS/4GW, translated whole; C:\ is
   // public/duke (the 17 files of 3dduke13.zip's DN3DSW13.SHR and a DUKE3D.CFG), listed in
   // duke-index.json. The guest is 64 MB (build-wasm.sh).
-  ["duk_prog", {
-    files: { index: "/duke-index.json", base: "/duke" },
+  ...(SHIP_DUKE ? [["duk_prog", {
+    title: "Duke Nukem 3D (shareware)",
+    files: tree("duke"),
     memory: [96, 256],
     env: [["THESEUS_CWD", "DUKE3D"]],
-  }],
+  }] as [string, Program]] : []),
   // Hitman: Blood Money (deusex-web/hitmanbm): the C:\ tree (game in C:\HitmanBloodMoney, with
   // the effect store theseus-fx\ and registry.txt beside it) served from public/hbm, listed in
   // hbm-index.json. Private: the user's own copy, never in a hosted build.
   ...(HOSTED ? [] : [["hbm_prog", {
-    files: { index: "/hbm-index.json", base: "/hbm" },
+    files: tree("hbm"),
     // A 768 MB guest (build-wasm.sh): the highest guest top seen is 643 MB (M00 on the web). The
     // whole memory peaked at 933 MB (M00, M01: the guest, ~20 MB of static data and the host's
     // heap, of which the 32 MB file block cache). The maximum is what JavaScriptCore reserves
@@ -1157,37 +1194,27 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_REGISTRY", "C:\\HitmanBloodMoney\\registry.txt"],
     ],
   }] as [string, Program]]),
-  ["mine", {}],
-  ["basicdd", {}],
-  ["winapi", {}],
-  ["bench", {}],
-  ["benchfn", {}],
-  ["benchfnt", {}],
-  ["pathsf", {}],
-  ["threadsf", {}],
-  // OpenArena 0.8.8 on ioquake3's official Windows x86-64 build (deusex-web x64/oa, rung 4):
-  // C:\ is public/oa (game-oa/web: the exe, the renderer DLL, baseoa's pk3s), listed in
-  // oa-index.json. Silent, no network, QVMs interpreted, the opengl1 renderer.
-  ["oa_prog", {
-    files: { index: "/oa-index.json", base: "/oa" },
-    env: [
-      ["THESEUS_CMDLINE", '"C:\\ioquake3.x86_64.exe" +set fs_basepath C:\\ +set fs_homepath C:\\home ' +
-        "+set com_basegame baseoa +set s_initsound 0 +set cl_renderer opengl1 +set r_fullscreen 0 " +
-        "+set r_mode -1 +set r_customwidth 800 +set r_customheight 600 +set vm_game 1 +set vm_cgame 1 " +
-        "+set vm_ui 1 +set net_enabled 0"],
-    ],
-  }],
-  // OpenGL 4.6 core-profile test (win32/tests/gl4test).
-  ["gl4_prog", {}],
-  // Out-of-tree builtin modules' test (win32/tests/exthello; built only where they're configured).
-  ["exthello_prog", {}],
-  // 64-bit (x86-64) test programs, deusex-web x64/tests.
-  ["hello64", {}],
-  ["bench64", {}],
-  ["paths64", {}],
-  ["sse64", {}],
-  // 32-bit SSE3/CMOV test (sse64.c for i686), translated with tc --sse.
-  ["sse32", {}],
+  // Test programs, for the dev server.
+  ...(HOSTED ? [] : [
+    ...["mine", "basicdd", "winapi", "bench", "benchfn", "benchfnt", "pathsf", "threadsf"].map((n): [string, Program] => [n, {}]),
+    // OpenArena 0.8.8 on ioquake3's official Windows x86-64 build (deusex-web x64/oa, rung 4):
+    // C:\ is public/oa (game-oa/web: the exe, the renderer DLL, baseoa's pk3s), listed in
+    // oa-index.json. Silent, no network, QVMs interpreted, the opengl1 renderer.
+    ["oa_prog", {
+      files: { index: "/oa-index.json", base: "/oa" },
+      env: [
+        ["THESEUS_CMDLINE", '"C:\\ioquake3.x86_64.exe" +set fs_basepath C:\\ +set fs_homepath C:\\home ' +
+          "+set com_basegame baseoa +set s_initsound 0 +set cl_renderer opengl1 +set r_fullscreen 0 " +
+          "+set r_mode -1 +set r_customwidth 800 +set r_customheight 600 +set vm_game 1 +set vm_cgame 1 " +
+          "+set vm_ui 1 +set net_enabled 0"],
+      ],
+    }] as [string, Program],
+    // OpenGL 4.6 core-profile test (win32/tests/gl4test).
+    // Out-of-tree builtin modules' test (win32/tests/exthello; built only where they're configured).
+    // 64-bit (x86-64) test programs, deusex-web x64/tests.
+    // 32-bit SSE3/CMOV test (sse64.c for i686), translated with tc --sse.
+    ...["gl4_prog", "exthello_prog", "hello64", "bench64", "paths64", "sse64", "sse32"].map((n): [string, Program] => [n, {}]),
+  ]),
 ]);
 
 /** The WebGL 2 extensions that matter to the programs (compressed texture formats, float
@@ -1215,28 +1242,54 @@ function probeWebGL(): { renderer: string; extensions: string[]; compressed: Rec
   }
 }
 
+/** A hosted build's start screen for `program`: waits for the tap that starts it, then shows the
+ * download (the total from its `first` file, if there is one). */
+async function startScreen(program: Program): Promise<StartScreen> {
+  const title = program.title ?? "";
+  document.title = title;
+  const screen = new StartScreen(title);
+  let total: number | undefined;
+  try {
+    const first = await (await fetch(program.files!.first!, { cache: "no-cache" })).json();
+    total = first.wasm + first.files;
+  } catch {
+    // Unknown: the bar shows the bytes alone.
+  }
+  const mb = total ? `about ${Math.round(total / 2 ** 20)} MB` : "the game's files";
+  await screen.tap(`The first start downloads ${mb}; the browser keeps them for the next time.`);
+  diag("tap", { total });
+  screen.downloading(total);
+  return screen;
+}
+
 /** A program's wasm memory unless it says (Program.memory): the default 1 GB guest memory
  * (runtime/src/memory.rs) and the module's static data, and all of wasm32 as the maximum. */
 const DEFAULT_MEMORY: [number, number] = [1088, 4096];
 
 async function main() {
+  installDiag("page");
   // Offline play and cross-origin isolation (offline.ts); false: the page reloads to get them.
   if (!(await registerServiceWorker())) return;
   // Full screen from the first tap (fullscreen.ts): set up before anything waits for one.
   setupFullscreen();
-  if (!window.SharedArrayBuffer) {
-    document.body.innerText = "SharedArrayBuffer is not supported; possibly try reloading";
+  // Not isolated after the service worker's one reload (offline.ts): say why, not loop.
+  const problem = isolationProblem();
+  if (!window.SharedArrayBuffer || (HOSTED && problem)) {
+    document.body.innerText = problem ?? "SharedArrayBuffer is not supported; possibly try reloading";
+    diag("not isolated", { problem });
     return;
   }
 
   const params = new URLSearchParams(window.location.search);
   // Before anything can fail, so the failure is reported.
-  const telemetry = params.has("telemetry") ? new Telemetry("./__telemetry") : undefined;
+  // Not in a hosted build: there's no server to take them.
+  const telemetry = !HOSTED && params.has("telemetry") ? new Telemetry("./__telemetry") : undefined;
 
-  if (!params.has("exe")) {
+  if (!HOSTED && !params.has("exe")) {
     // No program named (a bookmark or home-screen icon of the bare page): a list of the games
     // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
-    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ...(HOSTED ? [] : [["hbm_prog", "Hitman: Blood Money"] as [string, string]])];
+    // (A hosted build goes back to its landing page instead, below.)
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"]];
     const keep = params.toString();
     document.body.innerHTML =
       `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +
@@ -1244,8 +1297,15 @@ async function main() {
       `</div>`;
     return;
   }
-  const name = params.get("exe")!;
-  const program = PROGRAMS.get(name) ?? await externalProgram(name);
+  const name = params.get("exe") ?? "";
+  // Not in a hosted build: only its own programs.
+  const program = PROGRAMS.get(name) ?? (HOSTED ? undefined : await externalProgram(name));
+  // A hosted build starts with a tap (start.ts), then shows the download until the first frame.
+  if (HOSTED && (!program || !GAMES.includes(name))) {
+    window.location.replace("./");
+    return;
+  }
+  const start = HOSTED && program ? await startScreen(program) : undefined;
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
   // against a limit per process, and reserves address space for the maximum when it can't use a
   // 4 GB "fast memory" (at most 3 per process on iOS): NOTES.md "Memory footprint".
@@ -1258,6 +1318,7 @@ async function main() {
     // Seen on an iPad with two games open, reloading one: each held over a gigabyte (1 GB of guest
     // memory each until December 2026), and the page being replaced still held its own.
     telemetry?.error(`memory: ${e}`, memorySize);
+    diag("memory failed", { error: String(e), ...memorySize });
     document.body.innerText = `Not enough memory for the game (${e}). Close other tabs running games, then reload.`;
     return;
   }
@@ -1266,6 +1327,14 @@ async function main() {
   (globalThis as any).wasmMemory = memory;
 
   const host = new Host(memory);
+  if (start) {
+    host.onProgress = (bytes) => start.wasmBytes(bytes);
+    host.firstFrame = () => {
+      diag("first frame");
+      start.frame();
+    };
+    host.onWorkerError = (json) => start.failed(`The game stopped: ${json.slice(0, 300)}`);
+  }
   host.pause = new Pause((text) => host.console_write(text + "\n"));
   host.pause.onChange = (paused) => host.messageQueue.nudge(paused);
   // For test harnesses: the worker's last call to the page.
@@ -1273,7 +1342,9 @@ async function main() {
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   worker.onmessage = (e) => host.onMessage(e);
   // The game stopped by an error (a trap, a panic): the worker's own console isn't the page's.
+  diag("memory", { mb: memory.buffer.byteLength >> 20 });
   worker.onerror = (e) => {
+    diag("worker.onerror", { msg: e.message, at: `${e.filename}:${e.lineno}` });
     host.endThreads();
     console.error(`worker: ${e.message}`);
     telemetry?.error(`worker: ${e.message}`, { at: `${e.filename}:${e.lineno}` });
@@ -1290,7 +1361,7 @@ async function main() {
     };
   }
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
-  if (params.has("remote")) new Remote(host, "./__remote");
+  if (!HOSTED && params.has("remote")) new Remote(host, "./__remote");
   // Safari ignores user-scalable=no: a pinch or double tap can still zoom the page and leave
   // part of the game off screen. Its own gesture events can be cancelled.
   for (const type of ["gesturestart", "gesturechange", "dblclick"]) {
@@ -1368,7 +1439,10 @@ async function main() {
         if (m.ready) ready(m.ready);
         else if (m.error) fail(new Error(m.error));
         else if (m.log) host.console_write(m.log);
-        else if (m.stats) (globalThis as any).fileStats = m.stats;
+        else if (m.stats) {
+          (globalThis as any).fileStats = m.stats;
+          start?.fileBytes(m.stats.fetched, m.stats.inflight);
+        }
         else if (m.reply !== undefined || m.offline) ioClient!.answer(m);
         // Ask the browser not to clear the saves when it needs space (Safari may decline).
         else if (m.wrote) navigator.storage.persist?.().then((granted) => console.log(`persistent storage: ${granted}`));
@@ -1387,9 +1461,11 @@ async function main() {
   host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined };
   const park = Number(params.get("parkthreads") ?? 0);
   const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
+  diag("worker start", { files: files?.length });
   worker.postMessage(message, io ? [io] : []);
 }
 main().catch((e) => {
+  diag("main failed", { error: String(e), stack: e?.stack });
   // On an iPad there's no console to read: say so on the page.
   console.error(e);
   document.body.innerText = `Couldn't start: ${e}`;

@@ -9,6 +9,8 @@
 // This runs in its own worker (io.ts), which reads the program's files straight into its wasm
 // memory, where host/src/fs.rs caches what it reads in parts: the bytes are held once, there.
 
+import { diag } from "./diag.js";
+
 type Dir = FileSystemDirectoryHandle;
 type SyncHandle = { read(into: Uint8Array, options: { at: number }): number; getSize(): number; close(): void };
 
@@ -88,10 +90,10 @@ export class ProgramFiles {
   private ahead: Prefetch[] = [];
   private aheadBusy = 0;
 
-  /** Bytes and requests fetched from the server, in all and by file, and reads by kind (for test
-   * harnesses and telemetry). */
+  /** Bytes and requests fetched from the server, in all and by file, requests under way, and reads
+   * by kind (for test harnesses, telemetry and a hosted build's start screen). */
   stats = {
-    fetched: 0, requests: 0, byPath: {} as Record<string, number>, reads: 0, handleReads: 0, fileReads: 0,
+    fetched: 0, requests: 0, inflight: 0, byPath: {} as Record<string, number>, reads: 0, handleReads: 0, fileReads: 0,
     /** The program's time waiting on reads (ms; it is blocked for each): in all, the longest, and
      * the part and number of reads that waited on the network (a request made for them, or one
      * already under way), and the reads that took over a frame (16 ms). */
@@ -340,7 +342,10 @@ export class ProgramFiles {
   /** `len` bytes of a file from the server at `offset`, or all of it. */
   private async download(path: string, entry: { size: number; hash?: string }, offset?: number, len?: number) {
     const range = offset === undefined ? undefined : `bytes=${offset}-${offset + len! - 1}`;
-    const response = await fetchRetried(this.url(path, entry), range ? { headers: { Range: range } } : {});
+    if (this.stats.requests === 0) diag("first file fetch", { path, range });
+    this.stats.inflight++;
+    const response = await fetchRetried(this.url(path, entry), range ? { headers: { Range: range } } : {}).finally(() => this.stats.inflight--);
+    if (this.stats.requests === 0) diag("first file response", { path, status: response.status, bytes: response.data?.byteLength });
     // The program sees a failed read as a missing file: say why here.
     if (!response.data) {
       console.warn(`read ${path}${range ? ` (${range})` : ""}: HTTP ${response.status}`);

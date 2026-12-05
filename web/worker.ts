@@ -1,5 +1,9 @@
 // Note that the specific exe here doesn't matter, we just need the same types found in all of them.
 import type * as exe from "./exe/basicdd/basicdd.js";
+import { EXE_BASE, WASM_BASE } from "./config.js";
+import { diag, installDiag } from "./diag.js";
+
+installDiag("program worker");
 
 /** The program's file worker (io.ts), which answers its file calls; the page answers the rest. */
 let io: MessagePort | undefined;
@@ -75,7 +79,9 @@ async function run(start: StartMessage) {
     performance.now = () => (last = Math.max(last, now() - paused[0]!));
   }
   const begin = performance.now();
-  const exe = await import(`./exe/${name}/${name}.js`);
+  diag("worker run", { name, files: start.files?.length });
+  const exe = await importGlue(name);
+  diag("glue imported");
   // The compiled module, kept from the module's own init to hand to the program's thread
   // workers. (Its URL is the glue's: built here, the bundler would make every program's a
   // dependency of this worker.)
@@ -85,10 +91,11 @@ async function run(start: StartMessage) {
   (WebAssembly as any).instantiate = (bytes: any, imports: any) =>
     instantiate(bytes, imports).then((r: any) => (r instanceof WebAssembly.Instance ? r : keep(r)));
   try {
-    await exe.default(/* module */ undefined, memory);
+    await exe.default({ module_or_path: wasmResponse(name), memory });
   } finally {
     Object.assign(WebAssembly, { instantiateStreaming, instantiate });
   }
+  diag("wasm instantiated", { ms: Math.round(performance.now() - begin) });
   // ?parkthreads=N: N idle thread workers on this module, to measure what each costs.
   for (let i = 0; i < (start.park ?? 0); i++) (self as any).send_to_host("spawn_thread", [0, `parked ${i}`], 0);
   [program, programMemory] = [exe, memory];
@@ -106,7 +113,51 @@ async function run(start: StartMessage) {
   // The program's files, at the same paths under / (which it sees as C:\), with their sizes:
   // read when the program opens them (the page's read_file, opfs.ts).
   for (const [path, size] of start.files ?? []) exe.mount_remote_file(`/${path}`, size);
+  diag("main");
   exe.main();
+}
+
+/** The program's wasm module, fetched here so the page can show its download (host's
+ * `progress`, every 64 KB or so, in bytes received: decoded, if the server compressed it). */
+async function wasmResponse(name: string): Promise<Response> {
+  const url = WASM_BASE ? new URL(`${WASM_BASE}${name}_bg.wasm`, self.location.href) : new URL(`./exe/${name}/${name}_bg.wasm`, import.meta.url);
+  diag("wasm fetch", { url: String(url) });
+  let response: Response;
+  try {
+    response = await fetch(url);
+  } catch (e) {
+    diag("wasm fetch failed", { url: String(url), error: String(e) });
+    throw e;
+  }
+  diag("wasm response", { status: response.status, type: response.type, body: !!response.body,
+    contentType: response.headers.get("content-type"), length: response.headers.get("content-length") });
+  if (!response.ok || !response.body) throw new Error(`${url}: HTTP ${response.status}`);
+  let received = 0;
+  let told = 0;
+  const counted = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, out) {
+        received += chunk.byteLength;
+        if (received - told >= 1 << 16) {
+          told = received;
+          self.postMessage({ func: "progress", args: [received], retAddr: 0 });
+        }
+        out.enqueue(chunk);
+      },
+      flush() {
+        diag("wasm received", { bytes: received });
+        self.postMessage({ func: "progress", args: [received], retAddr: 0 });
+      },
+    }),
+  );
+  return new Response(counted, { headers: { "Content-Type": "application/wasm" } });
+}
+
+/** The program's JavaScript glue: where a hosted build (config.ts) has it, else in exe/. */
+function importGlue(name: string): Promise<any> {
+  return EXE_BASE
+    ? import(/* @vite-ignore */ new URL(`${EXE_BASE}${name}/${name}.js`, self.location.href).href)
+    : import(`./exe/${name}/${name}.js`);
 }
 
 /** A guest thread's worker (threads/PLAN.md): the same module on the same memory, running the
@@ -123,7 +174,7 @@ async function runThread(start: ThreadStart) {
   let last = 0;
   performance.now = () => (last = Math.max(last, now() + shift - (paused ? paused[0]! : 0)));
   Object.defineProperty(performance, "timeOrigin", { value: origin });
-  const exe = await import(`./exe/${name}/${name}.js`);
+  const exe = await importGlue(name);
   // Its own shadow stack (1 MB, as the program worker's) and TLS block, in the shared memory.
   const wasm = exe.initSync({ module, memory, thread_stack_size: THREAD_STACK });
   [program, programMemory] = [exe, memory];
