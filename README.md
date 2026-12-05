@@ -1,27 +1,58 @@
 # Theseus
 
-Theseus is:
+Theseus is [Evan Martin](https://github.com/evmar)'s project: a compiler that translates DOS and
+32-bit Windows x86 code to Rust, plus an implementation of the DOS/win32 API that the translated
+code needs. Given a `.exe`, it produces Rust source that builds into a native binary, or into
+WebAssembly, with no dependency on x86, DOS or Windows. Evan wrote
+[a longer blog post motivating the project](https://neugierig.org/software/blog/2026/04/theseus.html);
+the original is at [evmar/theseus](https://github.com/evmar/theseus).
 
-1. A compiler that translates DOS and 32-bit Windows x86 code to Rust.
-2. An implementation of (some of) the DOS/win32 API needed by the above.
+## This fork
 
-Together, Theseus takes in a `.exe` file and turns it into Rust source code. It
-can then be compiled with the Rust toolchain to build a native binary that
-doesn't depend on x86 or DOS/Windows. I personally develop Theseus on an ARM
-processor Mac and it also can target the web with WebAssembly.
+This fork takes Theseus in a much more ambitious direction: running full commercial 3D games from
+their original executables, at full speed, natively and in a browser, including Safari on an iPad.
 
-[I wrote a longer blog post motivating the project](https://neugierig.org/software/blog/2026/04/theseus.html).
+Running today, from the original binaries (the game files are not included; you translate your own
+copy):
+
+- **Deus Ex** (2000): Liberty Island and every map in the crash tour, with OpenGL rendering, sound and input.
+- **Unreal Tournament** (1999): bot matches on every stock map, plus its dedicated server as a
+  repeatable benchmark (the same 16-bot match every run, natively and in Chrome).
+- **Command & Conquer: Red Alert** (Windows 95 version): campaign missions, in a 128 MB guest.
+- **Duke Nukem 3D** (1996, DOS/4GW): the shareware episode, with music; its recorded demos play
+  out identically to DOSBox.
+- In progress: **Hitman: Blood Money** (2006, Direct3D 9) boots to its front end and runs its first
+  mission's game loop; the Direct3D 9 renderer is being written.
+
+What it took, on top of the original translator:
+
+- **Translation:** function-level output (whole functions become Rust functions, with structured
+  control flow and registers in locals) instead of one block at a time; profile-guided guards on
+  indirect calls; x87, MMX (lowered to wasm SIMD) and SSE/SSE2; jump tables, and
+  self-modifying code in DOS programs; programs laid out as an exe plus its DLLs.
+- **Windows:** much wider kernel32/user32/gdi32 coverage; threads, events and critical sections on
+  a cooperative scheduler; growable heaps; OpenGL 1.x rendered through GLES 3 / WebGL 2;
+  DirectDraw, DirectSound, DirectInput and winmm; Winsock; a C runtime (msvcrt) in Rust.
+- **DOS:** a DOS/4GW-style extender (DPMI), VGA and VBE 2.0 linear framebuffers, a Sound
+  Blaster 16, and an OPL3 FM synthesizer (a Rust port of ymfm), with no CPU emulator.
+- **The browser:** the game runs in a worker on shared wasm memory, with audio in an
+  AudioWorklet; game files stream from the Origin Private File System instead of downloading up
+  front; offline play through a service worker; and, for the iPad, touch controls, pausing when
+  hidden, save export/import, opt-in full screen and WebGL context-loss recovery.
+- **Testing by playing:** crash tours that drive every map, scripted input, failure telemetry, call
+  profiles, coverage reports, and lifted replacements of translated functions with an in-game
+  differential test.
+
+Some of this is being offered back upstream as separate pull requests.
 
 ## Status
 
-Theseus is very experimental and likely won't work on a program you try. But
-also it might be a small amount of work to fix it!
+Still experimental: a new program will probably need work to run. But it might be a small amount
+of work to fix it!
 
-There are a few programs in the `out/` directory that I've used while developing
-Theseus, including simple hello-world executables, basic DirectX demos,
-Minesweeper, and some demoscene programs. A few intrepid people have succesfully
-brought up some commercial games using Theseus, but those are not checked in
-here.
+The `out/` directory holds the small programs used during development (hello-world executables,
+basic DirectX demos, Minesweeper, demoscene programs and test programs). Translated commercial games
+are not checked in.
 
 ## Using Theseus
 
@@ -29,9 +60,10 @@ Look at how an existing program works under `out/`, e.g.
 [`out/winapi/`](out/winapi). There's a file `translate.sh` that invokes `tc`
 (the translator) to generate some code, and then there are a few supporting
 files you add by hand. You then build/run the resulting project with the normal
-Rust build commands.
+Rust build commands. `build-wasm.sh` builds a program for the browser page in `web/`.
 
-See [doc/development.md](doc/development.md) for more details on the code.
+See [doc/development.md](doc/development.md) for more details on the code, and
+[doc/dos.md](doc/dos.md) for DOS programs.
 
 ## License
 
