@@ -502,6 +502,10 @@ pub fn set_current_dir(path: &str) {
 
 struct WebHostSendChannel {}
 
+/// The page's answer to a call the worker waits for that failed on the page (it threw): see
+/// web/host.ts SYNC_FAILED. Each call takes it for its own failure.
+const FAILED: i32 = -1;
+
 #[wasm_bindgen(typescript_custom_section)]
 const MSG_TYPES: &'static str = r#"
 export interface Msg {
@@ -556,7 +560,12 @@ impl WebHostSendChannel {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(width));
         args.push(&JsValue::from(height));
-        self.send_sync("create_surface", args)
+        let id = self.send_sync("create_surface", args);
+        if id == FAILED {
+            // (Kept: the page fails the calls that name it, which the program doesn't wait on.)
+            log::error!("create_surface({width}x{height}): the page couldn't create it");
+        }
+        id
     }
 
     /// Have the page play `ring` (see AudioStream): the addresses of its counters (write,
@@ -591,7 +600,11 @@ impl WebHostSendChannel {
         args.push(&JsValue::from(title));
         args.push(&JsValue::from(width));
         args.push(&JsValue::from(height));
-        self.send_sync("create_window", args)
+        let id = self.send_sync("create_window", args);
+        if id == FAILED {
+            log::error!("create_window({title:?}, {width}x{height}): the page couldn't create it");
+        }
+        id
     }
 
     pub fn resize_window(&mut self, id: i32, width: u32, height: u32) {
@@ -619,11 +632,11 @@ impl WebHostSendChannel {
         if let Some(offset) = offset {
             args.push(&JsValue::from(offset as f64));
         }
-        // 1: filled in; 2: the page couldn't get it.
+        // 1: filled in; 2 (or FAILED): the page couldn't get it.
         self.send_sync("read_file", args) == 1
     }
 
-    /// 1: stored; 2: not (no file tree, or the browser couldn't write it).
+    /// 1: stored; 2 (or FAILED): not (no file tree, or the browser couldn't write it).
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(path));
@@ -659,7 +672,8 @@ impl WebHostSendChannel {
     fn parse_message(buf: &[i32; 4]) -> Option<host::Message> {
         // TOOD: some sort of structured encoding
         Some(match buf[0] {
-            -1 => return None,
+            // No message, or the page failed to give one (FAILED).
+            FAILED => return None,
             2 | 3 | 4 => {
                 // The button that changed is in the low half, the buttons held
                 // after the event in the high half.
@@ -721,9 +735,15 @@ impl WebHostSendChannel {
     }
 
     pub fn wait_message(&mut self) -> host::Message {
-        let mut buf = [0i32; 4];
-        self.send_sync_buf("wait_message", js_sys::Array::new(), &mut buf);
-        Self::parse_message(&buf).unwrap()
+        loop {
+            let mut buf = [0i32; 4];
+            self.send_sync_buf("wait_message", js_sys::Array::new(), &mut buf);
+            // FAILED: the page couldn't pass on the event it had (it dropped it): wait for the
+            // next one.
+            if let Some(msg) = Self::parse_message(&buf) {
+                return msg;
+            }
+        }
     }
 
     fn send_sync(&mut self, msg: &str, args: js_sys::Array) -> i32 {

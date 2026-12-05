@@ -475,6 +475,11 @@ function debug(e: PointerEvent) {
   debugDom.innerText = `${e.type} ${e.pointerType} button=${e.button} buttons=${e.buttons} client=${Math.round(e.clientX)},${Math.round(e.clientY)} movement=${e.movementX},${e.movementY} lock=${document.pointerLockElement ? "yes" : "no"}`;
 }
 
+/** The answer to a call the worker waits for that failed (threw, or its promise did): host/src/wasm.rs
+ * FAILED, which no call answers otherwise (no message for poll_message and wait_message, no surface
+ * or window, a file call that failed). */
+const SYNC_FAILED = -1;
+
 /** MouseEvent.buttons (1 left, 2 right, 4 middle) as host::MouseButton (1 left, 2 middle, 4 right). */
 function hostButtons(b: number): number {
   return (b & 1) | ((b & 4) >> 1) | ((b & 2) << 1);
@@ -514,17 +519,17 @@ class Host implements exe.WasmHost {
       // Answer anyway (failure, as for a promise that fails): the worker would wait forever.
       console.error(`${msg.func}: ${err}`);
       this.telemetry?.error(`${msg.func}: ${err}`);
-      if (msg.retAddr) this.finishSync(msg.retAddr, 2);
+      if (msg.retAddr) this.finishSync(msg.retAddr, SYNC_FAILED);
       return;
     }
     if (msg.retAddr) {
       if (ret instanceof Promise) {
-        // The worker waits for an answer: a call that fails gets 2 (failure, for the file calls).
+        // The worker waits for an answer, also from a call that fails.
         ret.then(
           (ret) => this.finishSync(msg.retAddr, ret),
           (e) => {
             console.error(`${msg.func}: ${e}`);
-            this.finishSync(msg.retAddr, 2);
+            this.finishSync(msg.retAddr, SYNC_FAILED);
           },
         );
         return;
