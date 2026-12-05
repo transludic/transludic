@@ -418,11 +418,16 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool) {
     ctx.cpu.regs.ds = SEL_DATA;
     ctx.cpu.regs.es = SEL_DATA;
     ctx.cpu_loop(Cont(Context::enter_func, handler), esp);
-    // Software interrupts return their results in registers; hardware ones change nothing.
+    // Software interrupts return their results in the general registers and flags, but the
+    // caller's segment registers are its own: `int` doesn't change them (the flat ds/es above
+    // are only the handler's), so they come back as they were. Hardware ones change nothing.
     if hw {
         ctx.cpu.regs = saved_regs;
         ctx.cpu.flags = saved_flags;
         ctx.cpu.fpu = saved_fpu;
+    } else {
+        ctx.cpu.regs.ds = saved_regs.ds;
+        ctx.cpu.regs.es = saved_regs.es;
     }
     runtime::dos::set_if(saved_if);
 }
