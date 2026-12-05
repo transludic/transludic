@@ -2253,9 +2253,9 @@ pub fn glGetShaderiv(ctx: &mut Context, shader: u32, pname: u32, out: u32) {
     let v = with(|c, _| {
         let s = c.shaders.get(&shader)?;
         Some(match pname {
-            0x8b4f => s.kind as i32, // SHADER_TYPE
-            0x8b80 => 0,             // DELETE_STATUS
-            0x8b81 => s.ok as i32,   // COMPILE_STATUS
+            0x8b4f => s.kind as i32,           // SHADER_TYPE
+            0x8b80 => s.delete_pending as i32, // DELETE_STATUS
+            0x8b81 => s.ok as i32,             // COMPILE_STATUS
             0x8b84 => {
                 if s.log.is_empty() {
                     0

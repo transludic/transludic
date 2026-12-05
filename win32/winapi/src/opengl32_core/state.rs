@@ -200,6 +200,8 @@ pub struct Sh {
     pub compiled: bool,
     pub log: String,
     be: Option<Shader>,
+    /// glDeleteShader while attached to a program: deleted when no program has it attached.
+    pub delete_pending: bool,
 }
 
 pub struct Loc {
@@ -1078,6 +1080,7 @@ impl Core {
                 compiled: false,
                 log: String::new(),
                 be: None,
+                delete_pending: false,
             },
         );
         n
@@ -1187,6 +1190,7 @@ impl Core {
             if let Some(be) = self.shaders.get(&shader).and_then(|s| s.be) {
                 unsafe { gl.detach_shader(p.be, be) };
             }
+            self.finish_delete(gl, shader);
         }
     }
 
@@ -1374,17 +1378,31 @@ impl Core {
             if self.be_program == Some(name) {
                 self.be_program = None;
             }
+            for s in p.shaders {
+                self.finish_delete(gl, s);
+            }
         }
     }
 
+    /// glDeleteShader. Attached to a program, the shader is only flagged (as GL does): it stays
+    /// usable, so the program can be linked again, and goes when it is detached everywhere.
     pub fn delete_shader(&mut self, gl: &Gl, name: u32) {
-        // Programs keep its source (for linking again); the backend object goes now (GLES
-        // defers it while attached, as GL does).
-        if let Some(sh) = self.shaders.get_mut(&name) {
-            if let Some(be) = sh.be.take() {
-                unsafe { gl.delete_shader(be) };
-            }
-            sh.ok = false;
+        let Some(sh) = self.shaders.get_mut(&name) else {
+            return;
+        };
+        sh.delete_pending = true;
+        self.finish_delete(gl, name);
+    }
+
+    /// Delete a shader flagged for deletion once no program has it attached.
+    fn finish_delete(&mut self, gl: &Gl, name: u32) {
+        if !self.shaders.get(&name).is_some_and(|s| s.delete_pending)
+            || self.programs.values().any(|p| p.shaders.contains(&name))
+        {
+            return;
+        }
+        if let Some(be) = self.shaders.remove(&name).and_then(|s| s.be) {
+            unsafe { gl.delete_shader(be) };
         }
     }
 
@@ -1816,5 +1834,77 @@ mod tests {
         // Other state rounds.
         assert_eq!(to_integer(0x0b21, 1.6), 2); // LINE_WIDTH
         assert_eq!(to_integer(0x0ba2, 640.0), 640); // VIEWPORT
+    }
+
+    /// Tests on a real GLES 3 context (EGL surfaceless, as native runs use; as d3d9's gltest).
+    /// Skipped when no EGL device is available.
+    #[cfg(not(target_family = "wasm"))]
+    mod gl {
+        use super::*;
+        use crate::opengl32::render::Renderer;
+
+        fn setup() -> Option<(Core, Renderer)> {
+            let gl = match crate::opengl32::egl::create() {
+                Ok(gl) => gl,
+                Err(e) => {
+                    eprintln!("no EGL context, skipped: {e}");
+                    return None;
+                }
+            };
+            let r = Renderer::new(gl, 64, 64).ok()?;
+            let c = Core::new(&r);
+            Some((c, r))
+        }
+
+        const VS: &str = "#version 330 core
+            layout(location = 0) in vec2 p;
+            void main() { gl_Position = vec4(p, 0.5, 1.0); }";
+        const FS: &str = "#version 330 core
+            out vec4 o;
+            void main() { o = vec4(gl_FragCoord.z, 0.0, 0.0, 1.0); }";
+
+        fn shader(c: &mut Core, gl: &Gl, kind: u32, src: &str) -> u32 {
+            let s = c.new_shader(kind);
+            c.shaders.get_mut(&s).unwrap().source = src.into();
+            c.compile(gl, s);
+            assert!(c.shaders[&s].ok, "{}", c.shaders[&s].log);
+            s
+        }
+
+        fn program(c: &mut Core, gl: &Gl) -> (u32, u32, u32) {
+            let (vs, fs) = (
+                shader(c, gl, VERTEX_SHADER, VS),
+                shader(c, gl, FRAGMENT_SHADER, FS),
+            );
+            let p = c.new_program(gl);
+            c.attach(gl, p, vs, true);
+            c.attach(gl, p, fs, true);
+            c.link(gl, p);
+            assert!(c.programs[&p].linked, "{}", c.programs[&p].log);
+            (p, vs, fs)
+        }
+
+        #[test]
+        fn shader_deleted_while_attached_stays_until_detached() {
+            let Some((mut c, r)) = setup() else { return };
+            let gl = &r.gl;
+            let (p, vs, fs) = program(&mut c, gl);
+            c.delete_shader(gl, vs);
+            assert!(c.shaders[&vs].delete_pending && c.shaders[&vs].ok);
+            // The program still links with it.
+            c.link(gl, p);
+            assert!(c.programs[&p].linked, "{}", c.programs[&p].log);
+            c.attach(gl, p, vs, false);
+            assert!(!c.shaders.contains_key(&vs));
+            // Deleting the program deletes its flagged shaders.
+            c.delete_shader(gl, fs);
+            assert!(c.shaders.contains_key(&fs));
+            c.delete_program(gl, p);
+            assert!(!c.shaders.contains_key(&fs));
+            // A shader attached nowhere goes at once.
+            let s = shader(&mut c, gl, VERTEX_SHADER, VS);
+            c.delete_shader(gl, s);
+            assert!(!c.shaders.contains_key(&s));
+        }
     }
 }

@@ -10,7 +10,7 @@ use crate::Context;
 use std::sync::Mutex;
 
 #[cfg(not(target_family = "wasm"))]
-mod egl;
+pub(crate) mod egl;
 mod front;
 #[cfg(target_family = "wasm")]
 pub(crate) mod remote;
