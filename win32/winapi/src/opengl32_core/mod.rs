@@ -787,6 +787,56 @@ pub mod shared {
             let Some((f, t, _, _)) = state::es_format(ifmt) else {
                 return;
             };
+            // A token for an image kept on the host (host_texture.rs): its rows are pulled here
+            // a strip at a time, each uploaded and dropped, so the whole image is never resident.
+            if c.client_pixels()
+                && let Some(img) = crate::host_texture::get(pixels)
+                && let Some((bpp, stride)) = c.plain_rows(w, format, ty)
+                && d <= 1
+                && (img.width as i32, img.height as i32, img.bpp) == (w, h, bpp)
+            {
+                let Some(tex_target) = c.edit_texture(&r.gl, name) else {
+                    return;
+                };
+                if tex_target == TEXTURE_2D {
+                    const STRIP: i32 = 256;
+                    let Some(mut rows_src) = (img.open)() else {
+                        return warn_once(format!("host texture {:?}: can't open it", img.name));
+                    };
+                    let start = host::host().time_ns();
+                    let mut buf = vec![0u8; STRIP.min(h) as usize * stride];
+                    // The strip, and unpack_from's copy of it.
+                    let _resident = crate::host_texture::resident(2 * buf.len());
+                    let mut y0 = 0;
+                    while y0 < h {
+                        let rows = STRIP.min(h - y0);
+                        let len = (rows as usize - 1) * stride + w as usize * bpp;
+                        let strip = &mut buf[..len];
+                        let Some(data) = rows_src
+                            .next_rows(strip, stride)
+                            .then(|| c.unpack_from(strip, w, rows, 1, format, ty, ifmt))
+                            .flatten()
+                        else {
+                            return warn_once(format!(
+                                "host texture {:?}: {w}x{h} failed at row {y0}",
+                                img.name
+                            ));
+                        };
+                        let px = glow::PixelUnpackData::Slice(Some(&data));
+                        unsafe {
+                            r.gl.tex_sub_image_2d(tex_target, level, x, y + y0, w, rows, f, t, px)
+                        };
+                        y0 += rows;
+                    }
+                    log::info!(
+                        "host texture {:?}: {w}x{h} uploaded in strips of {} KB, {} ms",
+                        img.name,
+                        buf.len() >> 10,
+                        (host::host().time_ns() - start) / 1_000_000
+                    );
+                    return;
+                }
+            }
             let Some(data) = c.read_pixels_in(ctx, w, h, d, format, ty, ifmt, pixels) else {
                 return;
             };

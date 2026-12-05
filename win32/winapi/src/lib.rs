@@ -21,6 +21,7 @@ mod handle;
 mod heap;
 #[cfg(target_os = "linux")]
 pub mod hookbench;
+pub mod host_texture;
 pub mod idle;
 pub mod imm32;
 pub mod kernel32;

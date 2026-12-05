@@ -806,6 +806,75 @@ impl Core {
         ifmt: u32,
         pixels: u32,
     ) -> Option<Vec<u8>> {
+        let pbo = self.bound.get(&PIXEL_UNPACK_BUFFER).copied().unwrap_or(0);
+        // A token for an image kept on the host (host_texture.rs)?
+        let host = if pbo == 0 {
+            crate::host_texture::pixels(pixels)
+        } else {
+            None
+        };
+        let src: &[u8] = if pbo != 0 {
+            let b = self.buffers.get(&pbo)?;
+            b.data.get(pixels as usize..)?
+        } else if let Some((host, _)) = &host {
+            host
+        } else {
+            if pixels == 0 {
+                return None;
+            }
+            let need = self.unpack_need(w, h, d, format, ty)?;
+            &ctx.memory[pixels..pixels + need as u32]
+        };
+        self.unpack_from(src, w, h, d, format, ty, ifmt)
+    }
+
+    /// No pixel unpack buffer is bound: `pixels` of an upload is an address.
+    pub fn client_pixels(&self) -> bool {
+        self.bound.get(&PIXEL_UNPACK_BUFFER).copied().unwrap_or(0) == 0
+    }
+
+    /// Bytes per pixel and per row of a client image `w` wide, when the unpack state reads it
+    /// as plain consecutive rows (no skips, no row length): it can then be read in strips.
+    pub fn plain_rows(&self, w: i32, format: u32, ty: u32) -> Option<(usize, usize)> {
+        let (ch, size) = src_layout(format, ty)?;
+        let bpp = if ch == 0 { size } else { ch * size } as usize;
+        let [align, row_len, skip_rows, skip_px, _, skip_img] = self.unpack.map(|v| v as usize);
+        if row_len != 0 || skip_rows != 0 || skip_px != 0 || skip_img != 0 {
+            return None;
+        }
+        let stride = (w.max(0) as usize * bpp).div_ceil(align.max(1)) * align.max(1);
+        Some((bpp, stride))
+    }
+
+    /// The bytes a client image takes with the unpack state.
+    fn unpack_need(&self, w: i32, h: i32, d: i32, format: u32, ty: u32) -> Option<usize> {
+        let (ch, size) = src_layout(format, ty).or_else(|| {
+            warn_once(format!("texture upload format {format:#x} type {ty:#x}"));
+            None
+        })?;
+        let bpp = if ch == 0 { size } else { ch * size } as usize;
+        let [align, row_len, skip_rows, skip_px, img_h, skip_img] = self.unpack.map(|v| v as usize);
+        let (w, h, d) = (w.max(0) as usize, h.max(0) as usize, d.max(1) as usize);
+        let row_px = if row_len > 0 { row_len } else { w };
+        let stride = (row_px * bpp).div_ceil(align.max(1)) * align.max(1);
+        let img_rows = if img_h > 0 { img_h } else { h };
+        Some(
+            ((skip_img + d - 1) * img_rows + skip_rows + h.max(1) - 1) * stride
+                + (skip_px + w) * bpp,
+        )
+    }
+
+    /// read_pixels_in from the image's bytes.
+    pub fn unpack_from(
+        &self,
+        src: &[u8],
+        w: i32,
+        h: i32,
+        d: i32,
+        format: u32,
+        ty: u32,
+        ifmt: u32,
+    ) -> Option<Vec<u8>> {
         let (ch, size) = src_layout(format, ty).or_else(|| {
             warn_once(format!("texture upload format {format:#x} type {ty:#x}"));
             None
@@ -817,18 +886,6 @@ impl Core {
         let stride = (row_px * bpp).div_ceil(align.max(1)) * align.max(1);
         let img_rows = if img_h > 0 { img_h } else { h };
         let mut out = Vec::with_capacity(w * h * d * bpp);
-        let pbo = self.bound.get(&PIXEL_UNPACK_BUFFER).copied().unwrap_or(0);
-        let src: &[u8] = if pbo != 0 {
-            let b = self.buffers.get(&pbo)?;
-            b.data.get(pixels as usize..)?
-        } else {
-            if pixels == 0 {
-                return None;
-            }
-            let need = ((skip_img + d - 1) * img_rows + skip_rows + h.max(1) - 1) * stride
-                + (skip_px + w) * bpp;
-            &ctx.memory[pixels..pixels + need as u32]
-        };
         for z in 0..d {
             for y in 0..h {
                 let at = ((skip_img + z) * img_rows + skip_rows + y) * stride + skip_px * bpp;
