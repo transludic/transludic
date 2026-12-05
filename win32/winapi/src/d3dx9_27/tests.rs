@@ -392,3 +392,31 @@ fn load_dir() {
     eprintln!("{n} effects loaded, {} failures", failed.len());
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// SetFloatArray on a matrix stores what SetMatrix would (Wine: element by element), and the
+/// upload is the same.
+#[test]
+fn float_array_matrix() {
+    let m: [u32; 16] = std::array::from_fn(|i| (i as f32 + 1.0).to_bits());
+    let vs_consts = |e: &mut Effect| {
+        e.apply_pass(0, 0, true)
+            .into_iter()
+            .find_map(|o| match o {
+                Op::Const(false, 0, _, d) => Some(d),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut a = Effect::parse(TINY).unwrap();
+    fake_objects(&mut a);
+    let p = a.get_parameter_by_name(None, "m").unwrap();
+    a.set_matrix(p, m, false).unwrap();
+    let mut b = Effect::parse(TINY).unwrap();
+    fake_objects(&mut b);
+    b.set_array(p, &m, PT_FLOAT).unwrap();
+    assert_eq!(a.words(p), b.words(p));
+    let (ca, cb) = (vs_consts(&mut a), vs_consts(&mut b));
+    assert_eq!(ca, cb);
+    // Column-major registers (the HLSL default): register i holds column i.
+    assert_eq!(&ca[..4], &[1.0f32, 5.0, 9.0, 13.0].map(f32::to_bits));
+}
