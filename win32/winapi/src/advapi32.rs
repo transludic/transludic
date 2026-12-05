@@ -339,6 +339,12 @@ pub fn RegOpenKeyExA(
     }
 }
 
+/// The Windows 3.1 form of RegOpenKeyExA (StarCraft opens its settings key with it).
+#[win32_derive::dllexport]
+pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY) -> u32 {
+    RegOpenKeyExA(ctx, hKey, lpSubKey, 0, 0, phkResult)
+}
+
 #[win32_derive::dllexport]
 pub fn RegQueryValueExA(
     ctx: &mut Context,
