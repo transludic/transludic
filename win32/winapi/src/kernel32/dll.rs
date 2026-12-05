@@ -12,6 +12,10 @@ pub trait DLLs: Send {
     /// address for.
     fn register_export(&mut self, dll: &str, func: &str, addr: u32);
 
+    /// Count a DLL as loaded (GetModuleHandle and LoadLibrary find it) without registering
+    /// any of its functions: a system DLL the program imports only unimplemented functions of.
+    fn register_module(&mut self, dll: &str);
+
     fn load_library(&mut self, filename: &str) -> HMODULE;
     fn module_handle(&self, dll: &str) -> Option<HMODULE>;
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32;
@@ -56,6 +60,13 @@ impl DLLs for Exports {
         self.functions.push((dll, func.to_string(), addr));
     }
 
+    fn register_module(&mut self, dll: &str) {
+        let dll = normalize_module_name(dll);
+        if !self.modules.contains(&dll) {
+            self.modules.push(dll);
+        }
+    }
+
     fn load_library(&mut self, filename: &str) -> HMODULE {
         let Some(hmodule) = self.module_handle(filename) else {
             return 0;
@@ -92,6 +103,12 @@ impl DLLs for Exports {
 /// the generated init code calls.
 pub fn register_export(dll: &str, func: &str, addr: u32) {
     lock().dlls.register_export(dll, func, addr);
+}
+
+/// Count a DLL as loaded without exporting anything from it; the entry point the generated
+/// init code calls.
+pub fn register_module(dll: &str) {
+    lock().dlls.register_module(dll);
 }
 
 /// The address registered for a function with `register_export`, if any.
