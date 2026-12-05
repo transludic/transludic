@@ -13,7 +13,14 @@ pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX 
         16, 16, 12, 15, 18, 18, 8, 160, 24, 652, 492, 648, 460, 3, 0, 0, 0, 0, 4, 4, 0, 13, 13, 0,
         0, 1, 0, 0, 640, 480, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    METRICS[nIndex as usize]
+    // The screen size follows THESEUS_SCREEN (user32::screen): SM_CXSCREEN/CYSCREEN and the
+    // work-area-less SM_CXFULLSCREEN/CYFULLSCREEN, so a program sizes itself to it.
+    let (w, h) = crate::user32::screen();
+    match nIndex {
+        0 | 16 => w as i32, // SM_CXSCREEN, SM_CXFULLSCREEN
+        1 | 17 => h as i32, // SM_CYSCREEN, SM_CYFULLSCREEN
+        _ => METRICS[nIndex as usize],
+    }
 }
 
 #[win32_derive::dllexport]

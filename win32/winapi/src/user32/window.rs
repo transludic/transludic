@@ -99,6 +99,24 @@ pub fn host_window_size() -> Option<(u32, u32)> {
     })
 }
 
+/// The screen size the program sees: `THESEUS_SCREEN=<w>x<h>` (default 640x480). It is the
+/// current display mode SDL reads (EnumDisplaySettings) and sizes a full-display window to, the
+/// screen GetSystemMetrics reports, and the size of a Win32 window created with none given. It
+/// lets a program that fills the display (a game) run wider than 4:3; a page can pass the
+/// device's size with `?env.THESEUS_SCREEN=`.
+pub fn screen() -> (u32, u32) {
+    static SCREEN: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *SCREEN.get_or_init(|| {
+        host::env_var("THESEUS_SCREEN")
+            .and_then(|v| {
+                let (w, h) = v.split_once(['x', 'X'])?;
+                Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+            })
+            .filter(|&(w, h)| (320..=8192).contains(&w) && (240..=8192).contains(&h))
+            .unwrap_or((640, 480))
+    })
+}
+
 /// Show a frame rendered elsewhere (OpenGL): RGBA rows, bottom row first as GL reads them.
 pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height: u32) {
     let w = state().window.borrow();
@@ -220,7 +238,8 @@ impl std::fmt::Debug for CW {
 impl State {
     fn create_window(&self, args: CreateWindowArgs) -> HWND {
         let hwnd = HWND::from_raw(1);
-        let (w, h) = (args.width.unwrap_or(640), args.height.unwrap_or(480));
+        let (sw, sh) = screen();
+        let (w, h) = (args.width.unwrap_or(sw), args.height.unwrap_or(sh));
         self.create_host_window(hwnd, &args.name, args.x, args.y, w, h);
         stub!(hwnd)
     }

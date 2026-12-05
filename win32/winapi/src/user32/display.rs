@@ -10,7 +10,9 @@ const ENUM_CURRENT_SETTINGS: u32 = 0xffff_ffff;
 /// Fill a DEVMODE: `name_units` is the byte size of a 32-character name (32 for A, 64 for W).
 fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units: u32) -> bool {
     let (w, h) = match mode {
-        ENUM_CURRENT_SETTINGS => MODES[0],
+        // The current mode follows THESEUS_SCREEN (user32::screen); SDL reads it as the desktop.
+        ENUM_CURRENT_SETTINGS => crate::user32::screen(),
+        0 => crate::user32::screen(),
         m if (m as usize) < MODES.len() => MODES[m as usize],
         _ => return false,
     };
@@ -50,7 +52,7 @@ pub fn ChangeDisplaySettingsW(_ctx: &mut Context, devmode: u32, flags: u32) -> i
 const HMONITOR: u32 = 1;
 
 fn monitor_rect() -> (u32, u32) {
-    MODES[0]
+    crate::user32::screen()
 }
 
 #[win32_derive::dllexport]
