@@ -17,7 +17,8 @@
 //!
 //! Memory: the guest's first megabyte is real-mode memory (IVT, BIOS data, the PSP and
 //! environment, conventional memory for DPMI 0100h, the VGA window at 0xa0000). The program's
-//! objects follow at 4 MB (tc's LE_LOAD_BASE), then the extended-memory heap (DPMI 0501h).
+//! objects follow at 4 MB (tc's LE_LOAD_BASE), then the extended-memory heap (DPMI 0501h), from
+//! 8 MB or the end of the objects if that is higher.
 
 mod bios;
 mod dpmi;
@@ -96,7 +97,7 @@ pub struct State {
 
 impl State {
     fn new() -> Self {
-        let heap_end = HEAP_MAX.min(runtime::GUEST_SIZE as u32 - 0x10_0000);
+        let heap_end = heap_end();
         State {
             pm_vectors: (0..256)
                 .map(|n| {
@@ -124,6 +125,21 @@ impl State {
             exit_code: None,
         }
     }
+}
+
+fn heap_end() -> u32 {
+    HEAP_MAX.min(runtime::GUEST_SIZE as u32 - 0x10_0000)
+}
+
+/// The extended-memory heap's range for a program whose objects end at `image_top`: from
+/// HEAP_START, or the first page after the image if that is higher (empty if it reaches `end`).
+fn heap_range(image_top: u32, end: u32) -> (u32, u32) {
+    let start = HEAP_START.max(
+        image_top
+            .checked_next_multiple_of(0x1000)
+            .unwrap_or(u32::MAX),
+    );
+    (start.min(end), end)
 }
 
 /// Log a function the emulation doesn't have, once per name.
@@ -259,6 +275,10 @@ pub fn run(exe: &'static EXEData, exe_path: &str) {
         .max()
         .unwrap_or(0);
     memory.write::<u32>(PSP + 0x5c, top);
+    // The heap starts above the image (objects and BSS), which may reach past HEAP_START.
+    let (heap_start, heap_end) = heap_range(top, heap_end());
+    state().heap = dpmi::Arena::new(heap_start, heap_end, 0x1000, 0);
+    log::info!("dos: image ends at {top:#x}; heap {heap_start:#x}-{heap_end:#x}");
 
     runtime::dos::set_seg_base(SEL_PSP, PSP);
     runtime::dos::set_seg_base(SEL_ENV, ENV);
@@ -541,4 +561,26 @@ pub fn stack_trail(ctx: &Context) -> Vec<u32> {
         at += 4;
     }
     trail
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_above_image() {
+        let end = 0x380_0000;
+        // A small image (Duke's ends at ~0x6c6000): the heap starts at HEAP_START as before.
+        assert_eq!(heap_range(0x6c6000, end), (HEAP_START, end));
+        // A large one: the first page after it.
+        assert_eq!(heap_range(0x90_0001, end), (0x90_1000, end));
+        assert_eq!(heap_range(0x90_0000, end), (0x90_0000, end));
+        // Past the end: an empty heap, not start > end.
+        assert_eq!(heap_range(0x400_0000, end), (end, end));
+        assert_eq!(heap_range(u32::MAX, end), (end, end));
+        let (s, e) = heap_range(u32::MAX, end);
+        let mut a = dpmi::Arena::new(s, e, 0x1000, 0);
+        assert_eq!(a.total(), 0);
+        assert_eq!(a.alloc(1), None);
+    }
 }
