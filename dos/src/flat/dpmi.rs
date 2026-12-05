@@ -414,7 +414,7 @@ pub fn int31(ctx: &mut Context) {
         // Get descriptor: an 8-byte descriptor at es:edi.
         0x000b => {
             let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_bx());
-            let at = ctx.cpu.regs.edi;
+            let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
             let m = &mut ctx.memory;
             m.write::<u16>(at, 0xffff);
             m.write::<u16>(at + 2, base as u16);
@@ -425,7 +425,7 @@ pub fn int31(ctx: &mut Context) {
         }
         // Set descriptor from es:edi.
         0x000c => {
-            let at = ctx.cpu.regs.edi;
+            let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
             let m = &ctx.memory;
             let base = m.read::<u16>(at + 2) as u32
                 | (m.read::<u8>(at + 4) as u32) << 16
