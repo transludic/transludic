@@ -18,6 +18,9 @@ export function wasmGzip(root) {
       server.middlewares.use((req, res, next) => {
         const url = new URL(req.url ?? "/", "http://x");
         if (!url.pathname.endsWith(".wasm") || !/\bgzip\b/.test(String(req.headers["accept-encoding"] ?? "")) || req.headers.range) return next();
+        // A module import of the file (worker.ts's import.meta.glob "?import&url": a JavaScript
+        // module exporting its URL) is vite's to answer, not the file itself.
+        if (url.searchParams.has("import") || url.searchParams.has("url")) return next();
         const path = join(root, "public", decodeURIComponent(url.pathname));
         const alt = join(root, decodeURIComponent(url.pathname));
         let file, st;
