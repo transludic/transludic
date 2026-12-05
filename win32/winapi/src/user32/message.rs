@@ -559,6 +559,37 @@ pub fn PeekMessageA(
     true
 }
 
+/// Functions the message pump calls (see `add_pump_hook`), in registration order.
+static PUMP_HOOKS: std::sync::Mutex<Vec<fn(&mut Context)>> = std::sync::Mutex::new(Vec::new());
+/// Their number: the pump's check when there are none is one load.
+static PUMP_HOOK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register a function for the message pump to call: each time the program polls for a
+/// message (PeekMessage), on the polling thread, where winapi's own periodic work runs (due
+/// timer callbacks, the audio mixer). For code outside winapi that has to run on the program's
+/// message loop, e.g. a game layer delivering callbacks the program expects there.
+///
+/// A registry, like `host_texture`: winapi knows nothing of what is registered. Hooks are
+/// called in registration order, and one registered twice is called once. A hook may call
+/// guest code, which may poll for messages again: the hooks then run nested, so one that
+/// must not re-enter keeps its own guard. Registered for the life of the process.
+pub fn add_pump_hook(hook: fn(&mut Context)) {
+    let mut hooks = PUMP_HOOKS.lock().unwrap();
+    if !hooks.iter().any(|h| *h as usize == hook as usize) {
+        hooks.push(hook);
+        PUMP_HOOK_COUNT.store(hooks.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn run_pump_hooks(ctx: &mut Context) {
+    let count = PUMP_HOOK_COUNT.load(std::sync::atomic::Ordering::Acquire);
+    for i in 0..count {
+        // The lock isn't held during the call: a hook may run guest code that polls again.
+        let hook = PUMP_HOOKS.lock().unwrap()[i];
+        hook(ctx);
+    }
+}
+
 fn peek_message(
     ctx: &mut Context,
     hWnd: HWND,
@@ -571,6 +602,7 @@ fn peek_message(
     crate::winmm::run_timers(ctx);
     crate::dsound::pump(ctx);
     crate::crash::poll(ctx);
+    run_pump_hooks(ctx);
 
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
