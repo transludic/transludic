@@ -15,7 +15,7 @@
 //! nothing else changed in ctx that the translated function (per tc's regflow summary) keeps.
 
 use crate::Context;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 /// A lifted replacement of the guest function at some address.
@@ -24,16 +24,69 @@ pub type Lifted = fn(&mut Context) -> u32;
 pub type EntryHook = fn(&mut Context, u32) -> Option<u32>;
 
 static HOOK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
-static LIFTED: OnceLock<&'static [(u32, Lifted)]> = OnceLock::new();
+/// Every registered lifted function (see `register_lifted`): a leaked table, replaced whole
+/// by each registration, so that `run_lifted` (every entry of a hooked function) reads it with
+/// one load and no lock. Null until the first registration.
+static LIFTED: AtomicPtr<Vec<(u32, Lifted)>> = AtomicPtr::new(std::ptr::null_mut());
+/// Serializes registrations (readers don't take it).
+static LIFTED_REGISTER: Mutex<()> = Mutex::new(());
 static LIFT_OFF: AtomicBool = AtomicBool::new(false);
 
 pub fn set_entry_hook(f: EntryHook) {
     HOOK.store(f as *mut (), Ordering::Relaxed);
 }
 
-/// Register the program's lifted functions (once, before it runs).
-pub fn register_lifted(table: &'static [(u32, Lifted)]) {
-    let _ = LIFTED.set(table);
+/// Register lifted functions. Additive: every caller's table is kept (a program's own lifted
+/// crate, a game layer, the platform layer may each register theirs), and each call adds to
+/// what is registered already.
+///
+/// An address has one replacement, the first registered: registering the same function for it
+/// again changes nothing, and a different function for it is refused and reported
+/// (`log::error!`), since two replacements of one guest function are a conflict that would
+/// otherwise be decided silently by registration order. Returns how many entries were added.
+///
+/// Usually called before the program runs; a registration while it runs is safe (functions
+/// entered afterwards see it).
+pub fn register_lifted(table: &[(u32, Lifted)]) -> usize {
+    let _guard = LIFTED_REGISTER.lock().unwrap_or_else(|e| e.into_inner());
+    let old = LIFTED.load(Ordering::Acquire);
+    let mut all: Vec<(u32, Lifted)> = if old.is_null() {
+        Vec::new()
+    } else {
+        // Safety: a table once published is never freed or changed.
+        unsafe { (*old).clone() }
+    };
+    let mut added = 0;
+    for &(addr, f) in table {
+        match all.iter().find(|e| e.0 == addr) {
+            None => {
+                all.push((addr, f));
+                added += 1;
+            }
+            Some(e) if e.1 as usize == f as usize => {}
+            Some(_) => log::error!(
+                "register_lifted: {addr:#x} already has a different lifted function; \
+                 keeping the first registered"
+            ),
+        }
+    }
+    if added != 0 {
+        // The previous table is leaked: a reader may be scanning it (a few entries, replaced a
+        // few times in a process).
+        LIFTED.store(Box::into_raw(Box::new(all)), Ordering::Release);
+    }
+    added
+}
+
+/// The registered lifted functions, in registration order.
+pub fn lifted() -> &'static [(u32, Lifted)] {
+    let p = LIFTED.load(Ordering::Acquire);
+    if p.is_null() {
+        &[]
+    } else {
+        // Safety: a table once published is never freed or changed.
+        unsafe { &*p }
+    }
 }
 
 /// Turn the lifted replacements off (or back on): the translations run instead.
@@ -64,8 +117,50 @@ pub fn run_lifted(ctx: &mut Context, addr: u32) -> Option<u32> {
     if LIFT_OFF.load(Ordering::Relaxed) {
         return None;
     }
-    let f = LIFTED.get()?.iter().find(|e| e.0 == addr)?.1;
+    let f = lifted().iter().find(|e| e.0 == addr)?.1;
     Some(f(ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(_: &mut Context) -> u32 {
+        1
+    }
+    fn two(_: &mut Context) -> u32 {
+        2
+    }
+    fn three(_: &mut Context) -> u32 {
+        3
+    }
+
+    fn at(addr: u32) -> Option<usize> {
+        lifted().iter().find(|e| e.0 == addr).map(|e| e.1 as usize)
+    }
+
+    /// One test: the table is process-wide.
+    #[test]
+    fn register_lifted_is_additive() {
+        static A: [(u32, Lifted); 2] = [(0x1000, one), (0x2000, two)];
+        static B: [(u32, Lifted); 1] = [(0x3000, three)];
+        assert_eq!(at(0x1000), None);
+        assert_eq!(register_lifted(&A), 2);
+        // A second registrant adds to the first's (it used to be dropped).
+        assert_eq!(register_lifted(&B), 1);
+        assert_eq!(at(0x1000), Some(one as usize));
+        assert_eq!(at(0x2000), Some(two as usize));
+        assert_eq!(at(0x3000), Some(three as usize));
+        // The same table again: nothing changes.
+        assert_eq!(register_lifted(&A), 0);
+        assert_eq!(lifted().len(), 3);
+        // A different function for a registered address is refused; the rest of that table
+        // is still added.
+        assert_eq!(register_lifted(&[(0x1000, three), (0x4000, one)]), 1);
+        assert_eq!(at(0x1000), Some(one as usize));
+        assert_eq!(at(0x4000), Some(one as usize));
+        assert_eq!(lifted().len(), 4);
+    }
 }
 
 /// From a lifted function entered as a translated one would be: run the translation of the

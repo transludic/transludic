@@ -19,8 +19,8 @@ pub use coverage::{
     CoverageModule, coverage_modules, coverage_register, note_failure, take_failure,
 };
 pub use hooks::{
-    EntryHook, Lifted, entry_hook, register_lifted, run_lifted, run_translated, set_entry_hook,
-    set_lift_enabled,
+    EntryHook, Lifted, entry_hook, lifted, register_lifted, run_lifted, run_translated,
+    set_entry_hook, set_lift_enabled,
 };
 pub mod dos;
 pub mod interrupt;
