@@ -1122,7 +1122,7 @@ const PROGRAMS = new Map<string, Program>([
   // hbm-index.json. Private: the user's own copy, never in a hosted build.
   ["hbm_prog", {
     files: { index: "/hbm-index.json", base: "/hbm" },
-    // A 768 MB guest (build-wasm.sh): M01's guest top is about 610 MB.
+    // A 768 MB guest (build-wasm.sh): the highest guest top seen is 643 MB (M00 on the web).
     memory: [832, 2048],
     env: [
       ["THESEUS_CMDLINE", "C:\\HitmanBloodMoney\\HitmanBloodMoney.exe"],
