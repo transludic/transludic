@@ -159,8 +159,6 @@ pub enum Message {
     KeyUp(KeyMessage),
 }
 
-/// A configuration variable (THESEUS_CMDLINE, THESEUS_INPUT...): the environment natively;
-/// on the web, which has none, values the page sets with `set_env` before starting.
 /// A report for test runs (winapi crash.rs): `kind` "fail" (a failure: a JSON object) or
 /// "coverage" (a coverage build's arrays). Natively a `THESEUS_FAIL {json}` line on stderr; on
 /// the web a message to the page (web/testrun.ts), which prints that line on its console.
@@ -169,6 +167,8 @@ pub fn report(kind: &str, json: &str) {
     eprintln!("THESEUS_{} {json}", kind.to_ascii_uppercase());
 }
 
+/// A configuration variable (THESEUS_CMDLINE, THESEUS_INPUT...): the environment natively;
+/// on the web, which has none, values the page sets with `set_env` before starting.
 #[cfg(not(target_family = "wasm"))]
 pub fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok()
@@ -177,6 +177,7 @@ pub fn env_var(key: &str) -> Option<String> {
 #[cfg(target_family = "wasm")]
 static ENV: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
+/// A configuration variable: the values the page set with `set_env` (see the native one).
 #[cfg(target_family = "wasm")]
 pub fn env_var(key: &str) -> Option<String> {
     ENV.lock()
