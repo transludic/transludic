@@ -16,6 +16,7 @@
 //!   counted.
 
 use super::format::{self, Fixup, GlFormat};
+use super::pipeline::{self, PipelineKey, ViewKey};
 use super::shader::{self, usage};
 use super::{Kind, Object, State, ffp, glsl};
 #[cfg(target_family = "wasm")]
@@ -67,6 +68,8 @@ const STENCIL_BUFFER_BIT: u32 = 0x0400;
 const ARRAY_BUFFER: u32 = 0x8892;
 const ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
 const STREAM_DRAW: u32 = 0x88e0;
+const STATIC_DRAW: u32 = 0x88e4;
+const DYNAMIC_DRAW: u32 = 0x88e8;
 const VERTEX_SHADER: u32 = 0x8b31;
 const FRAGMENT_SHADER: u32 = 0x8b30;
 const DEPTH_TEST: u32 = 0x0b71;
@@ -84,6 +87,8 @@ const UNSIGNED_INT: u32 = 0x1405;
 const UNPACK_ALIGNMENT: u32 = 0x0cf5;
 const PACK_ALIGNMENT: u32 = 0x0d05;
 const RGBA: u32 = 0x1908;
+/// The texture unit uploads bind on, apart from the 16 units draws use.
+const UPLOAD_UNIT: u32 = 31;
 const UNSIGNED_BYTE: u32 = 0x1401;
 
 // Direct3D render states used here (D3DRENDERSTATETYPE).
@@ -202,6 +207,26 @@ enum Trash {
     Texture(Texture),
     Framebuffer(Framebuffer),
     Program(Program),
+    Buffer(Buffer),
+}
+
+/// What the GL context is known to hold, so a draw sets only what differs from the last one
+/// (THESEUS_D3D9_CACHE=0: everything, every draw). Operations other than draws (Clear,
+/// StretchRect, Present, read-backs) set GL state their own way: `with` forgets all of it
+/// around them.
+#[derive(Default)]
+struct GlState {
+    pipeline: Option<PipelineKey>,
+    view: Option<ViewKey>,
+    fbo: Option<Framebuffer>,
+    program: Option<Program>,
+    active: Option<u32>,
+    /// Per texture unit: the texture bound (target and texture; None: unbound), if known.
+    bound: [Option<Option<(u32, Texture)>>; 16],
+    /// Per unit: whether its sampler object is bound, and the parameters it was given (min
+    /// filter, mag filter, wrap s/t/r, min LOD).
+    sampler_bound: u16,
+    sampler_params: [Option<[i32; 6]>; 16],
 }
 
 /// One vertex or pixel half of a program.
@@ -219,7 +244,8 @@ enum PsHalf {
 
 struct Prog {
     program: Program,
-    uniforms: HashMap<&'static str, Option<UniformLocation>>,
+    /// Uniforms by name: located once, and the words last uploaded (skipped when unchanged).
+    uniforms: HashMap<&'static str, (Option<UniformLocation>, Vec<u32>)>,
     /// Translated vertex shader: (input register, usage, usage index), and constants to upload.
     vs_inputs: Vec<(u8, u8, u8)>,
     vs_consts: usize,
@@ -248,7 +274,36 @@ pub struct Backend {
     /// GL objects of freed Direct3D objects, deleted on the context's thread.
     trash: Vec<Trash>,
     palette: [[u8; 4]; 256],
+    /// THESEUS_D3D9_STATS: per-frame counters, logged every STATS_FRAMES frames.
+    stats: Option<Stats>,
+    /// THESEUS_D3D9_CACHE (default on): the caches below and in GlState.
+    caching: bool,
+    cache: GlState,
+    /// Vertex and index buffers kept in GL buffers, by object (uploaded whole on first use,
+    /// then the ranges locked since).
+    buffers: HashMap<u32, Buffer>,
+    /// Vertex shaders' input registers: (register, usage, usage index), by object.
+    vs_dcls: HashMap<u32, Vec<(u8, u8, u8)>>,
+    /// Vertex declarations' elements, by object.
+    decls: HashMap<u32, Vec<Element>>,
 }
+
+/// THESEUS_D3D9_STATS counters, since the last report.
+#[derive(Default)]
+struct Stats {
+    frames: u32,
+    draws: u64,
+    /// Draws from GL buffers (draw_buffers), the rest uploading per draw.
+    buffer_draws: u64,
+    /// Vertex and index bytes handed to GL.
+    upload: u64,
+    /// Time spent in the backend (GL calls natively; recording them on the web).
+    backend_ns: u64,
+    /// When the report period started.
+    since: u64,
+}
+
+const STATS_FRAMES: u32 = 300;
 
 // The backend is used from one guest thread at a time (gil.rs), and natively only from the
 // thread its context is current on (checked in `with`).
@@ -305,13 +360,33 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             frame: Vec::new(),
             trash: Vec::new(),
             palette: [[255; 4]; 256],
+            stats: host::env_var("THESEUS_D3D9_STATS").map(|_| Stats {
+                since: host::host().time_ns(),
+                ..Default::default()
+            }),
+            caching: host::env_var("THESEUS_D3D9_CACHE").is_none_or(|v| v != "0"),
+            cache: GlState::default(),
+            buffers: HashMap::new(),
+            vs_dcls: HashMap::new(),
+            decls: HashMap::new(),
             r,
         })
     }
 }
 
-/// Run `f` on the backend, if there is one and this thread may use its context.
+/// Run `f` on the backend, if there is one and this thread may use its context: an operation
+/// that sets GL state its own way, so what the state cache knows is forgotten around it.
 fn with<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
+    with_cache(ctx, |b| {
+        b.cache = GlState::default();
+        let out = f(b);
+        b.cache = GlState::default();
+        out
+    })
+}
+
+/// `with` for draws, which keep the state cache up to date.
+fn with_cache<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
     let mut g = BACKEND.lock().unwrap();
     let b = g.as_mut()?;
     #[cfg(not(target_family = "wasm"))]
@@ -329,16 +404,68 @@ fn with<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
     }
     #[cfg(target_family = "wasm")]
     let _ = ctx;
+    if !b.trash.is_empty() {
+        // Deleted objects come unbound, and natively their names may be given out again.
+        b.cache = GlState::default();
+    }
     for t in std::mem::take(&mut b.trash) {
         unsafe {
             match t {
                 Trash::Texture(x) => b.r.gl.delete_texture(x),
                 Trash::Framebuffer(x) => b.r.gl.delete_framebuffer(x),
                 Trash::Program(x) => b.r.gl.delete_program(x),
+                Trash::Buffer(x) => b.r.gl.delete_buffer(x),
             }
         }
     }
-    Some(f(b))
+    if b.stats.is_none() {
+        return Some(f(b));
+    }
+    let start = host::host().time_ns();
+    let out = f(b);
+    if let Some(s) = b.stats.as_mut() {
+        s.backend_ns += host::host().time_ns() - start;
+    }
+    Some(out)
+}
+
+impl Backend {
+    /// A frame was presented: count it, and report every STATS_FRAMES frames.
+    fn count_frame(&mut self) {
+        let Some(s) = self.stats.as_mut() else {
+            return;
+        };
+        s.frames += 1;
+        if s.frames < STATS_FRAMES {
+            return;
+        }
+        let now = host::host().time_ns();
+        let n = s.frames as f64;
+        log::info!(
+            "d3d9 stats: {:.1} draws/frame ({:.1} from GL buffers), {:.1} KB vertices+indices/frame, backend {:.2} ms/frame, frame {:.2} ms",
+            s.draws as f64 / n,
+            s.buffer_draws as f64 / n,
+            s.upload as f64 / n / 1024.0,
+            s.backend_ns as f64 / n / 1e6,
+            (now - s.since) as f64 / n / 1e6,
+        );
+        *s = Stats {
+            since: now,
+            ..Default::default()
+        };
+    }
+
+    fn count_draw(&mut self) {
+        if let Some(s) = self.stats.as_mut() {
+            s.draws += 1;
+        }
+    }
+
+    fn count_upload(&mut self, upload: usize) {
+        if let Some(s) = self.stats.as_mut() {
+            s.upload += upload as u64;
+        }
+    }
 }
 
 /// An object was freed: drop what stands for it (its GL objects go when the context's thread
@@ -346,6 +473,11 @@ fn with<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
 pub fn forget(this: u32) {
     let mut g = BACKEND.lock().unwrap();
     let Some(b) = g.as_mut() else { return };
+    if let Some(buf) = b.buffers.remove(&this) {
+        b.trash.push(Trash::Buffer(buf));
+    }
+    b.vs_dcls.remove(&this);
+    b.decls.remove(&this);
     if let Some(t) = b.textures.remove(&this) {
         b.trash.push(Trash::Texture(t.tex));
         let stale: Vec<_> = b
@@ -376,6 +508,22 @@ pub fn forget(this: u32) {
             b.trash.push(Trash::Program(p.program));
         }
     }
+}
+
+/// A vertex shader's input registers: (register, usage, usage index) of its dcls.
+fn vs_input_dcls(blob: &[u8]) -> Vec<(u8, u8, u8)> {
+    let Ok(sh) = shader::parse(&shader::tokens(blob)) else {
+        return Vec::new();
+    };
+    sh.ins
+        .iter()
+        .filter_map(|i| match (i.op, i.dst, i.decl) {
+            (shader::op::DCL, Some(dst), Some(dc)) if dst.reg.ty == shader::reg::INPUT => {
+                Some((dst.reg.num as u8, dc.usage, dc.index))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Uniform kinds as remote.rs numbers them: 0-3 float vectors of 1-4, 4-7 int, 13 mat3,
@@ -706,7 +854,7 @@ impl Backend {
             let gl = self.gl();
             let tex = unsafe {
                 let t = gl.create_texture().ok()?;
-                gl.active_texture(TEXTURE0 + 31);
+                gl.active_texture(TEXTURE0 + UPLOAD_UNIT);
                 gl.bind_texture(target, Some(t));
                 if target == TEXTURE_3D {
                     gl.tex_storage_3d(
@@ -730,6 +878,7 @@ impl Backend {
                 gl.tex_parameter_i32(target, TEXTURE_MAX_LEVEL, levels as i32 - 1);
                 t
             };
+            self.cache.active = Some(UPLOAD_UNIT);
             self.textures.insert(
                 owner,
                 Tex {
@@ -786,7 +935,7 @@ impl Backend {
                 tg => (tg, i as u32),
             };
             unsafe {
-                gl.active_texture(TEXTURE0 + 31);
+                gl.active_texture(TEXTURE0 + UPLOAD_UNIT);
                 gl.bind_texture(t.target, Some(t.tex));
                 gl.pixel_store_i32(UNPACK_ALIGNMENT, 1);
             }
@@ -838,6 +987,7 @@ impl Backend {
                 }
             }
             dump_texture(*part, &po, &all, &t.gl);
+            self.cache.active = Some(UPLOAD_UNIT);
         }
         self.textures.get(&owner)
     }
@@ -883,9 +1033,14 @@ impl Backend {
         }
         let size = size?;
         if let Some(&f) = self.fbos.get(&key) {
-            unsafe { self.gl().bind_framebuffer(FRAMEBUFFER, Some(f)) };
+            if self.cache.fbo != Some(f) {
+                unsafe { self.gl().bind_framebuffer(FRAMEBUFFER, Some(f)) };
+                self.cache.fbo = Some(f);
+            }
             return Some((f, size));
         }
+        // A new framebuffer is bound below.
+        self.cache.fbo = None;
         let gl = &self.r.gl;
         let f = unsafe {
             let f = gl.create_framebuffer().ok()?;
@@ -924,123 +1079,137 @@ impl Backend {
         Some(size)
     }
 
-    /// Viewport, depth range and scissor box from the device state.
-    fn apply_viewport(&self, st: &State) {
-        let [x, y, w, h, minz, maxz] = st.viewport;
+    /// Viewport, depth range and scissor box, where they differ from what GL has.
+    fn apply_view(&mut self, k: ViewKey) {
+        let old = self.cache.view;
+        if old == Some(k) {
+            return;
+        }
         let gl = self.gl();
+        let [x, y, w, h, minz, maxz] = k.viewport;
         unsafe {
-            gl.viewport(x as i32, y as i32, w as i32, h as i32);
-            gl.depth_range_f32(f32::from_bits(minz), f32::from_bits(maxz));
-            if st.render_states[rs::SCISSORTESTENABLE] != 0 {
-                let [l, t, r, b] = st.scissor;
-                gl.enable(SCISSOR_TEST);
-                gl.scissor(l, t, (r - l).max(0), (b - t).max(0));
-            } else {
-                gl.disable(SCISSOR_TEST);
+            if old.map(|o| o.viewport) != Some(k.viewport) {
+                gl.viewport(x as i32, y as i32, w as i32, h as i32);
+                gl.depth_range_f32(f32::from_bits(minz), f32::from_bits(maxz));
+            }
+            if old.map(|o| o.scissor) != Some(k.scissor) {
+                match k.scissor {
+                    Some([l, t, r, b]) => {
+                        gl.enable(SCISSOR_TEST);
+                        gl.scissor(l, t, (r - l).max(0), (b - t).max(0));
+                    }
+                    None => gl.disable(SCISSOR_TEST),
+                }
             }
         }
+        self.cache.view = Some(k);
     }
 
-    fn apply_states(&self, st: &State) {
-        let r = &st.render_states;
+    /// The pipeline state of `k`, where it differs from what GL has (all of it after the cache
+    /// was forgotten).
+    fn apply_pipeline(&mut self, k: PipelineKey) {
+        let old = self.cache.pipeline;
+        if old == Some(k) {
+            return;
+        }
         let gl = self.gl();
         unsafe {
-            let depth = st.depth_stencil != 0;
-            if depth && r[rs::ZENABLE] != 0 {
-                gl.enable(DEPTH_TEST);
-                gl.depth_func(cmp_func(r[rs::ZFUNC]));
-            } else {
-                gl.disable(DEPTH_TEST);
+            if old.is_none() {
+                // Culling: frames are drawn flipped (see glsl::POSITION_FIXUP), so Direct3D's
+                // clockwise front faces are GL's counterclockwise ones.
+                gl.front_face(CCW);
             }
-            gl.depth_mask(depth && r[rs::ZWRITEENABLE] != 0);
-            if r[rs::ALPHABLENDENABLE] != 0 {
-                gl.enable(BLEND);
-                let (src, dst) = (r[rs::SRCBLEND], r[rs::DESTBLEND]);
-                let (src, dst) = match src {
-                    12 => (5, 6),
-                    13 => (6, 5),
-                    _ => (src, dst),
-                };
-                let (sa, da, opa) = if r[rs::SEPARATEALPHABLENDENABLE] != 0 {
-                    (
-                        r[rs::SRCBLENDALPHA],
-                        r[rs::DESTBLENDALPHA],
-                        r[rs::BLENDOPALPHA],
-                    )
-                } else {
-                    (src, dst, r[rs::BLENDOP])
-                };
-                gl.blend_func_separate(
-                    blend_factor(src, false),
-                    blend_factor(dst, false),
-                    blend_factor(sa, true),
-                    blend_factor(da, true),
-                );
-                gl.blend_equation_separate(blend_eq(r[rs::BLENDOP]), blend_eq(opa));
-                let c = color(r[rs::BLENDFACTOR]);
-                gl.blend_color(c[0], c[1], c[2], c[3]);
-            } else {
-                gl.disable(BLEND);
-            }
-            // Culling: frames are drawn flipped (see glsl::POSITION_FIXUP), so Direct3D's
-            // clockwise front faces are GL's counterclockwise ones.
-            gl.front_face(CCW);
-            match r[rs::CULLMODE] {
-                2 => {
-                    gl.enable(CULL_FACE);
-                    gl.cull_face(FRONT);
+            if old.is_none_or(|o| o.depth != k.depth) {
+                match k.depth.func {
+                    Some(f) => {
+                        gl.enable(DEPTH_TEST);
+                        gl.depth_func(cmp_func(f));
+                    }
+                    None => gl.disable(DEPTH_TEST),
                 }
-                3 => {
-                    gl.enable(CULL_FACE);
-                    gl.cull_face(BACK);
-                }
-                _ => gl.disable(CULL_FACE),
+                gl.depth_mask(k.depth.write);
             }
-            let cw = r[rs::COLORWRITEENABLE];
-            gl.color_mask(cw & 1 != 0, cw & 2 != 0, cw & 4 != 0, cw & 8 != 0);
-            if depth && r[rs::STENCILENABLE] != 0 {
-                gl.enable(STENCIL_TEST);
-                let (sref, mask, wmask) = (
-                    r[rs::STENCILREF] as i32,
-                    r[rs::STENCILMASK],
-                    r[rs::STENCILWRITEMASK],
-                );
-                // Front faces (GL's back faces are Direct3D's counterclockwise ones).
-                let two = r[rs::TWOSIDEDSTENCILMODE] != 0;
-                let front = if two { FRONT } else { FRONT_AND_BACK };
-                gl.stencil_func_separate(front, cmp_func(r[rs::STENCILFUNC]), sref, mask);
-                gl.stencil_op_separate(
-                    front,
-                    stencil_op(r[rs::STENCILFAIL]),
-                    stencil_op(r[rs::STENCILZFAIL]),
-                    stencil_op(r[rs::STENCILPASS]),
-                );
-                if two {
-                    gl.stencil_func_separate(BACK, cmp_func(r[rs::CCW_STENCILFUNC]), sref, mask);
-                    gl.stencil_op_separate(
-                        BACK,
-                        stencil_op(r[rs::CCW_STENCILFAIL]),
-                        stencil_op(r[rs::CCW_STENCILZFAIL]),
-                        stencil_op(r[rs::CCW_STENCILPASS]),
-                    );
+            if old.is_none_or(|o| o.blend != k.blend) {
+                match k.blend {
+                    Some(b) => {
+                        if old.is_none_or(|o| o.blend.is_none()) {
+                            gl.enable(BLEND);
+                        }
+                        gl.blend_func_separate(
+                            blend_factor(b.src, false),
+                            blend_factor(b.dst, false),
+                            blend_factor(b.src_alpha, true),
+                            blend_factor(b.dst_alpha, true),
+                        );
+                        gl.blend_equation_separate(blend_eq(b.op), blend_eq(b.op_alpha));
+                        let c = color(b.factor);
+                        gl.blend_color(c[0], c[1], c[2], c[3]);
+                    }
+                    None => gl.disable(BLEND),
                 }
-                gl.stencil_mask_separate(FRONT_AND_BACK, wmask);
-            } else {
-                gl.disable(STENCIL_TEST);
             }
-            let (bias, slope) = (
-                f32::from_bits(r[rs::DEPTHBIAS]),
-                f32::from_bits(r[rs::SLOPESCALEDEPTHBIAS]),
-            );
-            if bias != 0.0 || slope != 0.0 {
-                gl.enable(POLYGON_OFFSET_FILL);
-                // Direct3D's bias is in depth units of [0, 1]; for 24-bit depth one unit is
-                // 2^-24.
-                gl.polygon_offset(slope, bias * 16_777_215.0);
-            } else {
-                gl.disable(POLYGON_OFFSET_FILL);
+            if old.is_none_or(|o| o.cull != k.cull) {
+                match k.cull {
+                    2 => {
+                        gl.enable(CULL_FACE);
+                        gl.cull_face(FRONT);
+                    }
+                    3 => {
+                        gl.enable(CULL_FACE);
+                        gl.cull_face(BACK);
+                    }
+                    _ => gl.disable(CULL_FACE),
+                }
+            }
+            if old.is_none_or(|o| o.color_mask != k.color_mask) {
+                let cw = k.color_mask;
+                gl.color_mask(cw & 1 != 0, cw & 2 != 0, cw & 4 != 0, cw & 8 != 0);
+            }
+            if old.is_none_or(|o| o.stencil != k.stencil) {
+                match k.stencil {
+                    Some(st) => {
+                        gl.enable(STENCIL_TEST);
+                        let (sref, mask) = (st.reference as i32, st.mask);
+                        // Front faces (GL's back faces are Direct3D's counterclockwise ones).
+                        let front = if st.ccw.is_some() {
+                            FRONT
+                        } else {
+                            FRONT_AND_BACK
+                        };
+                        let face = |face, f: pipeline::StencilFace| {
+                            gl.stencil_func_separate(face, cmp_func(f.func), sref, mask);
+                            gl.stencil_op_separate(
+                                face,
+                                stencil_op(f.fail),
+                                stencil_op(f.zfail),
+                                stencil_op(f.pass),
+                            );
+                        };
+                        face(front, st.cw);
+                        if let Some(ccw) = st.ccw {
+                            face(BACK, ccw);
+                        }
+                        gl.stencil_mask_separate(FRONT_AND_BACK, st.write_mask);
+                    }
+                    None => gl.disable(STENCIL_TEST),
+                }
+            }
+            if old.is_none_or(|o| o.bias != k.bias) {
+                match k.bias {
+                    Some((bias, slope)) => {
+                        gl.enable(POLYGON_OFFSET_FILL);
+                        // Direct3D's bias is in depth units of [0, 1]; for 24-bit depth one
+                        // unit is 2^-24.
+                        gl.polygon_offset(
+                            f32::from_bits(slope),
+                            f32::from_bits(bias) * 16_777_215.0,
+                        );
+                    }
+                    None => gl.disable(POLYGON_OFFSET_FILL),
+                }
             }
         }
+        self.cache.pipeline = Some(k);
     }
 
     fn compile(&mut self, vs: &str, fs: &str, attribs: &[(String, u32)]) -> Option<Program> {
@@ -1127,6 +1296,7 @@ impl Backend {
         };
         log::debug!("d3d9: new program {vs:?} / {ps:?}");
         let program = self.compile(&vs_src, &fs_src, &attribs)?;
+        self.cache.program = Some(program);
         let gl = &self.r.gl;
         unsafe {
             gl.use_program(Some(program));
@@ -1156,11 +1326,20 @@ impl Backend {
         let p = self.programs.get_mut(&key).unwrap();
         let program = p.program;
         let gl = &self.r.gl;
-        let l = p
-            .uniforms
-            .entry(name)
-            .or_insert_with(|| unsafe { gl.get_uniform_location(program, name) });
+        let (l, last) = p.uniforms.entry(name).or_insert_with(|| {
+            (
+                unsafe { gl.get_uniform_location(program, name) },
+                Vec::new(),
+            )
+        });
+        if l.is_none() || (self.caching && last.as_slice() == w) {
+            return;
+        }
         unsafe { uniform(gl, kind, l.as_ref(), w) };
+        if self.caching {
+            last.clear();
+            last.extend_from_slice(w);
+        }
     }
 
     /// Bind the textures of the stages in `samplers` and set their samplers' states.
@@ -1178,15 +1357,29 @@ impl Backend {
             };
             let gl = &self.r.gl;
             let s = st.sampler_states[i];
+            let cache = &mut self.cache;
             unsafe {
-                gl.active_texture(TEXTURE0 + i as u32);
-                let Some((tex, target, f, levels)) = tex else {
-                    gl.bind_texture(TEXTURE_2D, None);
+                let want = tex.map(|(tex, target, _, _)| (target, tex));
+                if cache.bound[i] != Some(want) {
+                    if cache.active != Some(i as u32) {
+                        gl.active_texture(TEXTURE0 + i as u32);
+                        cache.active = Some(i as u32);
+                    }
+                    match want {
+                        Some((target, tex)) => gl.bind_texture(target, Some(tex)),
+                        None => gl.bind_texture(TEXTURE_2D, None),
+                    }
+                    cache.bound[i] = Some(want);
+                }
+                let Some((_, _, f, levels)) = tex else {
                     continue;
                 };
-                gl.bind_texture(target, Some(tex));
                 let sm = self.samplers[i];
-                gl.bind_sampler(i as u32, Some(sm));
+                if cache.sampler_bound & (1 << i) == 0 {
+                    gl.bind_sampler(i as u32, Some(sm));
+                    gl.sampler_parameter_f32(sm, TEXTURE_MAX_LOD, 1000.0);
+                    cache.sampler_bound |= 1 << i;
+                }
                 // 32-bit float textures aren't filterable in GLES 3.
                 let filterable = !matches!(
                     f.internal,
@@ -1218,13 +1411,34 @@ impl Backend {
                     3 | 4 => CLAMP_TO_EDGE,
                     _ => REPEAT,
                 };
-                gl.sampler_parameter_i32(sm, TEXTURE_MAG_FILTER, mag);
-                gl.sampler_parameter_i32(sm, TEXTURE_MIN_FILTER, min);
-                gl.sampler_parameter_i32(sm, TEXTURE_WRAP_S, wrap(s[ss::ADDRESSU]));
-                gl.sampler_parameter_i32(sm, TEXTURE_WRAP_T, wrap(s[ss::ADDRESSV]));
-                gl.sampler_parameter_i32(sm, TEXTURE_WRAP_R, wrap(s[ss::ADDRESSW]));
-                gl.sampler_parameter_f32(sm, TEXTURE_MIN_LOD, s[ss::MAXMIPLEVEL] as f32);
-                gl.sampler_parameter_f32(sm, TEXTURE_MAX_LOD, 1000.0);
+                let params = [
+                    mag,
+                    min,
+                    wrap(s[ss::ADDRESSU]),
+                    wrap(s[ss::ADDRESSV]),
+                    wrap(s[ss::ADDRESSW]),
+                    s[ss::MAXMIPLEVEL] as i32,
+                ];
+                let old = cache.sampler_params[i];
+                let changed = |k: usize| old.is_none_or(|o| o[k] != params[k]);
+                for (k, pname) in [
+                    TEXTURE_MAG_FILTER,
+                    TEXTURE_MIN_FILTER,
+                    TEXTURE_WRAP_S,
+                    TEXTURE_WRAP_T,
+                    TEXTURE_WRAP_R,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if changed(k) {
+                        gl.sampler_parameter_i32(sm, pname, params[k]);
+                    }
+                }
+                if changed(5) {
+                    gl.sampler_parameter_f32(sm, TEXTURE_MIN_LOD, params[5] as f32);
+                }
+                cache.sampler_params[i] = Some(params);
             }
         }
     }
@@ -1427,6 +1641,7 @@ impl Backend {
         let mut want = 0u32;
         // Per stream: (base address in guest memory, stride).
         let mut uploaded: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut uploaded_bytes = 0;
         let _ = elems;
         for &(loc, e) in locations {
             let (addr, stride) = if let Some((data, stride)) = d.up {
@@ -1455,6 +1670,7 @@ impl Backend {
                     gl.bind_buffer(ARRAY_BUFFER, Some(self.vbufs[e.stream as usize & 15]));
                     gl.buffer_data_u8_slice(ARRAY_BUFFER, bytes, STREAM_DRAW);
                 }
+                uploaded_bytes += len;
                 (start, stride)
             });
             let (size, ty, norm, _) = decl_type(e.ty);
@@ -1471,19 +1687,184 @@ impl Backend {
             }
         }
         self.enabled = want;
+        self.count_upload(uploaded_bytes);
         want & 1 != 0 || !locations.is_empty()
+    }
+
+    /// The GL buffer standing for vertex or index buffer `obj`, bound to `target`: made and
+    /// filled on first use, then given the ranges locked since (Object::locked).
+    fn sync_buffer(
+        &mut self,
+        ctx: &Context,
+        st: &mut State,
+        obj: u32,
+        target: u32,
+    ) -> Option<Buffer> {
+        let o = st.objects.get_mut(&obj)?;
+        let gl = &self.r.gl;
+        let mut uploaded = 0;
+        let buf = match self.buffers.get(&obj) {
+            Some(&buf) => {
+                unsafe { gl.bind_buffer(target, Some(buf)) };
+                if std::mem::take(&mut o.discarded) {
+                    unsafe { gl.buffer_data_size(target, o.size as i32, DYNAMIC_DRAW) };
+                }
+                for (offset, len) in o.locked.drain(..) {
+                    let bytes = &ctx.memory[o.data + offset..][..len as usize];
+                    unsafe { gl.buffer_sub_data_u8_slice(target, offset as i32, bytes) };
+                    uploaded += len as usize;
+                }
+                buf
+            }
+            None => {
+                let buf = unsafe { gl.create_buffer().ok()? };
+                // D3DUSAGE_DYNAMIC: rewritten often.
+                let usage = if o.usage & 0x200 != 0 {
+                    DYNAMIC_DRAW
+                } else {
+                    STATIC_DRAW
+                };
+                let bytes = &ctx.memory[o.data..][..o.size as usize];
+                unsafe {
+                    gl.bind_buffer(target, Some(buf));
+                    gl.buffer_data_u8_slice(target, bytes, usage);
+                }
+                o.locked.clear();
+                o.discarded = false;
+                uploaded = bytes.len();
+                self.buffers.insert(obj, buf);
+                buf
+            }
+        };
+        self.count_upload(uploaded);
+        Some(buf)
+    }
+
+    /// Draw from the vertex and index buffers kept in GL buffers (sync_buffer), the base
+    /// vertex folded into the attribute offsets (WebGL2 has no base-vertex draws). False if
+    /// the draw doesn't qualify: user pointers, buffers in system memory (which the program
+    /// may write without locking), a negative base vertex or offsets WebGL would refuse;
+    /// then it goes the per-draw upload way.
+    fn draw_buffers(
+        &mut self,
+        ctx: &Context,
+        st: &mut State,
+        d: &Draw,
+        locations: &[(u32, Element)],
+        mode: u32,
+        verts: u32,
+    ) -> bool {
+        const SYSTEMMEM: u32 = 2;
+        if d.up.is_some() || d.up_indices.is_some() || d.start < 0 || locations.is_empty() {
+            return false;
+        }
+        let usable = |obj: u32| {
+            st.objects
+                .get(&obj)
+                .is_some_and(|o| o.data != 0 && o.pool != SYSTEMMEM && o.size != 0)
+        };
+        // Per attribute: (location, element, buffer object, byte offset).
+        let base = if d.indexed.is_some() {
+            d.start as u32
+        } else {
+            0
+        };
+        let mut attribs = Vec::with_capacity(locations.len());
+        for &(loc, e) in locations {
+            let Some(&(vb, offset, stride)) = st.streams.get(&e.stream) else {
+                continue;
+            };
+            if !usable(vb) {
+                return false;
+            }
+            let (_, ty, _, _) = decl_type(e.ty);
+            let unit = match ty {
+                0x1400 | 0x1401 => 1,          // BYTE, UNSIGNED_BYTE
+                0x1402 | 0x1403 | 0x140b => 2, // SHORT, UNSIGNED_SHORT, HALF_FLOAT
+                _ => 4,
+            };
+            let at = offset as u64 + base as u64 * stride as u64 + e.offset as u64;
+            if at % unit != 0 || stride as u64 % unit != 0 || at > i32::MAX as u64 {
+                return false;
+            }
+            attribs.push((loc, e, vb, at as u32, stride));
+        }
+        if attribs.is_empty() {
+            return false;
+        }
+        let index = match d.indexed {
+            None => None,
+            Some((start_index, _, _)) => {
+                let ib = st.indices;
+                if !usable(ib) {
+                    return false;
+                }
+                let wide = st.objects[&ib].format == format::fmt::INDEX32;
+                let isz = if wide { 4 } else { 2 };
+                Some((ib, wide, start_index * isz))
+            }
+        };
+        unsafe { self.r.gl.bind_vertex_array(Some(self.vao)) };
+        let mut want = 0u32;
+        for &(loc, e, vb, at, stride) in &attribs {
+            if self.sync_buffer(ctx, st, vb, ARRAY_BUFFER).is_none() {
+                return false;
+            }
+            let (size, ty, norm, _) = decl_type(e.ty);
+            let gl = &self.r.gl;
+            unsafe {
+                gl.enable_vertex_attrib_array(loc);
+                gl.vertex_attrib_pointer_f32(loc, size, ty, norm, stride as i32, at as i32);
+            }
+            want |= 1 << loc;
+        }
+        let gl = &self.r.gl;
+        for loc in 0..16 {
+            if self.enabled & (1 << loc) != 0 && want & (1 << loc) == 0 {
+                unsafe { gl.disable_vertex_attrib_array(loc) };
+            }
+        }
+        self.enabled = want;
+        match index {
+            None => unsafe { self.r.gl.draw_arrays(mode, d.start, verts as i32) },
+            Some((ib, wide, offset)) => {
+                if self
+                    .sync_buffer(ctx, st, ib, ELEMENT_ARRAY_BUFFER)
+                    .is_none()
+                {
+                    return false;
+                }
+                let ty = if wide { UNSIGNED_INT } else { UNSIGNED_SHORT };
+                unsafe {
+                    self.r
+                        .gl
+                        .draw_elements(mode, verts as i32, ty, offset as i32)
+                };
+            }
+        }
+        true
     }
 
     fn draw(&mut self, ctx: &Context, st: &mut State, d: &Draw) {
         let Some(size) = self.bind_targets(ctx, st) else {
             return;
         };
-        self.apply_viewport(st);
-        self.apply_states(st);
+        self.count_draw();
+        self.apply_view(pipeline::view_key(st));
+        self.apply_pipeline(pipeline::pipeline_key(st));
         // Vertex layout.
         let decl_obj = st.vertex_declaration;
         let elems = match st.objects.get(&decl_obj) {
-            Some(o) if decl_obj != 0 && st.use_decl => decl_elements(&o.blob),
+            Some(o) if decl_obj != 0 && st.use_decl => {
+                if !self.caching {
+                    decl_elements(&o.blob)
+                } else {
+                    self.decls
+                        .entry(decl_obj)
+                        .or_insert_with(|| decl_elements(&o.blob))
+                        .clone()
+                }
+            }
             _ => fvf_elements(st.fvf).0,
         };
         let vs_obj = st
@@ -1499,19 +1880,22 @@ impl Backend {
         let vs = match vs_obj {
             Some(obj) => {
                 // Inputs fed from D3DCOLOR elements are swizzled; which register reads which
-                // usage is known after translation, so look it up from the dcls.
-                let sh = shader::parse(&shader::tokens(&st.objects[&obj].blob)).ok();
+                // usage is known after translation, so look it up from the dcls (parsed once
+                // per shader).
+                if !self.caching {
+                    self.vs_dcls.remove(&obj);
+                }
+                let dcls = self
+                    .vs_dcls
+                    .entry(obj)
+                    .or_insert_with(|| vs_input_dcls(&st.objects[&obj].blob));
                 let mut key = glsl::VsKey::default();
-                if let Some(sh) = sh {
-                    for i in &sh.ins {
-                        if let (shader::op::DCL, Some(dst), Some(dc)) = (i.op, i.dst, i.decl)
-                            && dst.reg.ty == shader::reg::INPUT
-                            && elems
-                                .iter()
-                                .any(|e| e.usage == dc.usage && e.index == dc.index && e.ty == 4)
-                        {
-                            key.color_inputs |= 1 << dst.reg.num;
-                        }
+                for &(reg, usage_, index) in dcls.iter() {
+                    if elems
+                        .iter()
+                        .any(|e| e.usage == usage_ && e.index == index && e.ty == 4)
+                    {
+                        key.color_inputs |= 1 << reg;
                     }
                 }
                 VsHalf::Shader(obj, key)
@@ -1572,7 +1956,10 @@ impl Backend {
                 p.ps_consts,
             )
         };
-        unsafe { self.gl().use_program(Some(program)) };
+        if self.cache.program != Some(program) {
+            unsafe { self.gl().use_program(Some(program)) };
+            self.cache.program = Some(program);
+        }
         self.set_uniforms(st, key, size, vs_consts, ps_consts);
         self.bind_textures(ctx, st, samplers);
         // Attribute locations.
@@ -1606,6 +1993,15 @@ impl Backend {
             6 => (0x0006, d.count + 2),
             _ => return,
         };
+        if self.caching && self.draw_buffers(ctx, st, d, &locations, mode, verts) {
+            if let Some(s) = self.stats.as_mut() {
+                s.buffer_draws += 1;
+            }
+            if super::tracing() {
+                log::info!("trace draw: program {key:?} (GL buffers)");
+            }
+            return;
+        }
         let gl = &self.r.gl;
         match (d.indexed, d.up_indices) {
             (None, None) => {
@@ -1678,6 +2074,7 @@ impl Backend {
                 if !self.setup_vertices(ctx, st, &elems, &locations, d, first, num) {
                     return;
                 }
+                self.count_upload(idx.len());
                 let gl = &self.r.gl;
                 unsafe {
                     gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(self.ibuf));
@@ -1954,7 +2351,12 @@ pub fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
 // ---- Entry points for the device (d3d9 mod.rs), with the device state locked.
 
 pub fn draw(ctx: &Context, st: &mut State, d: &Draw) {
-    with(ctx, |b| b.draw(ctx, st, d));
+    with_cache(ctx, |b| {
+        if !b.caching {
+            b.cache = GlState::default();
+        }
+        b.draw(ctx, st, d)
+    });
 }
 
 /// IDirect3DDevice9::Clear: rects in render target pixels (empty: the whole viewport).
@@ -2123,6 +2525,7 @@ pub type Frame = Option<(Vec<u8>, u32, u32)>;
 
 pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
     let frame = with(ctx, |b| {
+        b.count_frame();
         let (fb, (w, h)) = b.framebuffer(ctx, st, [backbuffer, 0, 0, 0], 0)?;
         let frame_fbo = b.r.frame_fbo();
         let (fw_, fh) = (b.r.width * b.r.scale(), b.r.height * b.r.scale());

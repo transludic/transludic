@@ -26,6 +26,7 @@ mod format;
 mod glsl;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod gltest;
+mod pipeline;
 #[allow(dead_code)]
 mod shader;
 
@@ -151,6 +152,13 @@ pub struct Object {
     pub implicit: bool,
     /// Surfaces and volumes: written in guest memory since the GL backend last uploaded them.
     pub dirty: bool,
+    /// Vertex and index buffers: the byte ranges (offset, length) handed out by Lock since the
+    /// GL backend last uploaded the buffer (it keeps a copy in a GL buffer).
+    pub locked: Vec<(u32, u32)>,
+    /// Locked with D3DLOCK_DISCARD since the last upload: the GL backend gives the buffer fresh
+    /// storage (orphaning) rather than write into storage queued draws may still read, which
+    /// would wait for the GPU.
+    pub discarded: bool,
 }
 
 #[derive(Default)]
@@ -637,6 +645,46 @@ fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
     ctx.memory[data..][..o.size as usize].fill(0);
     lock().objects.get_mut(&this).unwrap().data = data;
     Some((data, o))
+}
+
+/// A buffer's range was handed out by Lock (`size` 0: to the end): the GL backend uploads it
+/// before the next draw. Games stream geometry through dynamic buffers used as rings (Hitman:
+/// Blood Money draws everything so, ~340 locks a frame): D3DLOCK_NOOVERWRITE appends, and
+/// D3DLOCK_DISCARD starts over, which declares the old contents dead.
+fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
+    const D3DLOCK_DISCARD: u32 = 0x2000;
+    if let Some(o) = lock().objects.get_mut(&this) {
+        if flags & D3DLOCK_DISCARD != 0 {
+            o.discarded = true;
+            o.locked.clear();
+        }
+        let size = if size == 0 {
+            o.size.saturating_sub(offset)
+        } else {
+            size.min(o.size.saturating_sub(offset))
+        };
+        if size == 0 {
+            return;
+        }
+        // Kept sorted and disjoint: what overlaps or touches merges, and past a few ranges
+        // the whole buffer counts (a dynamic buffer filled in many parts).
+        o.locked.push((offset, size));
+        o.locked.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(o.locked.len());
+        for &(off, len) in &o.locked {
+            match merged.last_mut() {
+                Some(last) if off <= last.0 + last.1 => {
+                    last.1 = (last.0 + last.1).max(off + len) - last.0;
+                }
+                _ => merged.push((off, len)),
+            }
+        }
+        o.locked = if merged.len() > 16 {
+            vec![(0, o.size)]
+        } else {
+            merged
+        };
+    }
 }
 
 /// LockRect of a surface: fills D3DLOCKED_RECT { Pitch, pBits } (pBits at `rect`'s corner).
@@ -4575,14 +4623,15 @@ pub mod IDirect3DVertexBuffer9 {
         ctx: &mut Context,
         this: u32,
         OffsetToLock: u32,
-        _SizeToLock: u32,
+        SizeToLock: u32,
         ppbData: u32,
-        _Flags: u32,
+        Flags: u32,
     ) -> u32 {
         note("IDirect3DVertexBuffer9::Lock");
         match object_data(ctx, this) {
             Some((data, _)) => {
                 ctx.memory.write::<u32>(ppbData, data + OffsetToLock);
+                note_locked(this, OffsetToLock, SizeToLock, Flags);
                 S_OK
             }
             None => D3DERR_INVALIDCALL,
@@ -4755,14 +4804,15 @@ pub mod IDirect3DIndexBuffer9 {
         ctx: &mut Context,
         this: u32,
         OffsetToLock: u32,
-        _SizeToLock: u32,
+        SizeToLock: u32,
         ppbData: u32,
-        _Flags: u32,
+        Flags: u32,
     ) -> u32 {
         note("IDirect3DIndexBuffer9::Lock");
         match object_data(ctx, this) {
             Some((data, _)) => {
                 ctx.memory.write::<u32>(ppbData, data + OffsetToLock);
+                note_locked(this, OffsetToLock, SizeToLock, Flags);
                 S_OK
             }
             None => D3DERR_INVALIDCALL,
