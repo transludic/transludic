@@ -590,6 +590,26 @@ pub fn MapVirtualKeyA(_ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
     }
 }
 
+/// MapVirtualKeyExA: MapVirtualKeyA, for the one (US) layout there is.
+#[win32_derive::dllexport]
+pub fn MapVirtualKeyExA(ctx: &mut Context, uCode: u32, uMapType: u32, _dwhkl: u32) -> u32 {
+    MapVirtualKeyA(ctx, uCode, uMapType)
+}
+
+/// ToAsciiEx: ToAscii, for the one (US) layout there is.
+#[win32_derive::dllexport]
+pub fn ToAsciiEx(
+    ctx: &mut Context,
+    uVirtKey: u32,
+    uScanCode: u32,
+    lpKeyState: u32,
+    lpChar: u32,
+    uFlags: u32,
+    _dwhkl: u32,
+) -> i32 {
+    ToAscii(ctx, uVirtKey, uScanCode, lpKeyState, lpChar, uFlags)
+}
+
 /// The character a key makes given a keyboard state (256 bytes, high bit = down, low bit of
 /// caps lock = toggled): 1 and the character, or 0 for keys that make none.
 #[win32_derive::dllexport]

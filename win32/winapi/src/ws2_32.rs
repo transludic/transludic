@@ -262,3 +262,105 @@ pub fn ordinal115(ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> 
 pub fn ordinal116(ctx: &mut Context) -> i32 {
     WSACleanup(ctx)
 }
+
+// Hitman: Blood Money's imports (its online features; WSAStartup failing keeps them off).
+#[win32_derive::dllexport]
+pub fn WSASocketA(
+    _ctx: &mut Context,
+    af: i32,
+    ty: i32,
+    protocol: i32,
+    lpProtocolInfo: u32,
+    g: u32,
+    dwFlags: u32,
+) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn WSACreateEvent(_ctx: &mut Context) -> u32 {
+    0 // WSA_INVALID_EVENT
+}
+#[win32_derive::dllexport]
+pub fn WSACloseEvent(_ctx: &mut Context, hEvent: u32) -> bool {
+    true
+}
+#[win32_derive::dllexport]
+pub fn WSAResetEvent(_ctx: &mut Context, hEvent: u32) -> bool {
+    true
+}
+#[win32_derive::dllexport]
+pub fn WSAWaitForMultipleEvents(
+    _ctx: &mut Context,
+    cEvents: u32,
+    lphEvents: u32,
+    fWaitAll: bool,
+    dwTimeout: u32,
+    fAlertable: bool,
+) -> u32 {
+    0x102 // WSA_WAIT_TIMEOUT
+}
+#[win32_derive::dllexport]
+pub fn WSAGetOverlappedResult(
+    _ctx: &mut Context,
+    s: u32,
+    lpOverlapped: u32,
+    lpcbTransfer: u32,
+    fWait: bool,
+    lpdwFlags: u32,
+) -> bool {
+    false
+}
+#[win32_derive::dllexport]
+pub fn WSARecvFrom(
+    _ctx: &mut Context,
+    s: u32,
+    lpBuffers: u32,
+    dwBufferCount: u32,
+    lpNumberOfBytesRecvd: u32,
+    lpFlags: u32,
+    lpFrom: u32,
+    lpFromlen: u32,
+    lpOverlapped: u32,
+    lpCompletionRoutine: u32,
+) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn WSASendTo(
+    _ctx: &mut Context,
+    s: u32,
+    lpBuffers: u32,
+    dwBufferCount: u32,
+    lpNumberOfBytesSent: u32,
+    dwFlags: u32,
+    lpTo: u32,
+    iTolen: i32,
+    lpOverlapped: u32,
+    lpCompletionRoutine: u32,
+) -> i32 {
+    FAIL
+}
+#[win32_derive::dllexport]
+pub fn inet_addr(ctx: &mut Context, cp: u32) -> u32 {
+    crate::wsock32::inet_addr(ctx, cp)
+}
+#[win32_derive::dllexport]
+pub fn ntohl(_ctx: &mut Context, netlong: u32) -> u32 {
+    netlong.swap_bytes()
+}
+/// inet_ntoa: the dotted address in one buffer per thread on Windows; one shared buffer here.
+#[win32_derive::dllexport]
+pub fn inet_ntoa(ctx: &mut Context, addr: u32) -> u32 {
+    static BUF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut buf = BUF.load(std::sync::atomic::Ordering::Relaxed);
+    if buf == 0 {
+        buf = crate::kernel32::lock()
+            .process_heap
+            .alloc(&mut ctx.memory, 16);
+        BUF.store(buf, std::sync::atomic::Ordering::Relaxed);
+    }
+    let b = addr.to_le_bytes();
+    let s = format!("{}.{}.{}.{}\0", b[0], b[1], b[2], b[3]);
+    ctx.memory[buf..][..s.len()].copy_from_slice(s.as_bytes());
+    buf
+}

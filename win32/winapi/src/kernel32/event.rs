@@ -189,7 +189,17 @@ pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -
         },
     );
     match r {
-        None => WAIT_TIMEOUT,
+        None => {
+            // A poll (a zero timeout) that finds nothing hands the turn to a thread ready to run,
+            // as Sleep(0) does: on Windows the thread that will signal runs meanwhile on another
+            // CPU. Without this, a loop polling an event (Hitman: Blood Money's main thread
+            // waits for its loader thread with WaitForSingleObject(event, 0)) never lets the
+            // signalling thread run.
+            if ms == 0 {
+                crate::gil::yield_now();
+            }
+            WAIT_TIMEOUT
+        }
         Some(Ok(r)) => r,
         Some(Err(h)) => {
             log::warn!("wait: {h:?} is not a waitable object");

@@ -9,14 +9,14 @@ use runtime::Context;
 
 use crate::{ddraw::GUID, heap::Heap, kernel32, locked_state::LockedState, user32};
 
-const GUID_SysMouse: GUID = GUID((
+pub(crate) const GUID_SysMouse: GUID = GUID((
     0x6F1D2B60,
     0xD5A0,
     0x11CF,
     [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
 ));
 
-const GUID_SysKeyboard: GUID = GUID((
+pub(crate) const GUID_SysKeyboard: GUID = GUID((
     0x6F1D2B61,
     0xD5A0,
     0x11CF,
@@ -33,7 +33,7 @@ const fn make_dierror(win32_code: u32) -> u32 {
 }
 
 /// REGDB_E_CLASSNOTREG, which is in a different facility to the rest.
-const DIERR_DEVICENOTREG: u32 = 0x80040154;
+pub(crate) const DIERR_DEVICENOTREG: u32 = 0x80040154;
 const DIERR_NOTACQUIRED: u32 = make_dierror(0x0c); // ERROR_INVALID_ACCESS
 const DIERR_INVALIDPARAM: u32 = make_dierror(0x57); // ERROR_INVALID_PARAMETER
 
@@ -49,6 +49,8 @@ pub struct DIDEVICEOBJECTDATA {
 
 /// sizeof(DIMOUSESTATE): three i32 axes then four button bytes.
 const DIMOUSESTATE_SIZE: usize = 16;
+/// sizeof(DIMOUSESTATE2): the same with eight buttons (DirectInput 7 and 8).
+const DIMOUSESTATE2_SIZE: usize = 20;
 
 /// DIGDD_PEEK: leave the returned events in the buffer.
 const DIGDD_PEEK: u32 = 0x00000001;
@@ -82,6 +84,18 @@ type Lock = LockedState<State>;
 
 fn lock() -> Lock {
     LockedState::from_or_init(&STATE, Default::default)
+}
+
+/// Make the interface pointer `this` (another DirectInput version's device, dinput8.rs) a
+/// device of `kind`, served by IDirectInputDevice's methods.
+pub fn register_device(this: u32, kind: DeviceKind) {
+    lock().devices.insert(
+        this,
+        Device {
+            kind,
+            acquired: false,
+        },
+    );
 }
 
 pub const VTABLES: [(&'static str, &[&str]); 2] = [
@@ -355,7 +369,8 @@ pub mod IDirectInputDevice {
         // ask for a multi-gigabyte allocation.
         let len = match kind {
             DeviceKind::Keyboard => 256,
-            // DIMOUSESTATE: lX, lY, lZ, then four buttons.
+            // DIMOUSESTATE: lX, lY, lZ, then four buttons (DIMOUSESTATE2: eight).
+            DeviceKind::Mouse if cbData as usize == DIMOUSESTATE2_SIZE => DIMOUSESTATE2_SIZE,
             DeviceKind::Mouse => DIMOUSESTATE_SIZE,
         };
         if cbData as usize != len {

@@ -89,3 +89,15 @@ pub fn GetDeviceCaps(_ctx: &mut Context, _hdc: HDC, index: GetDeviceCapsArg) -> 
         }
     }
 }
+
+/// GetPixel: CLR_INVALID (there is no readable surface behind a DC here).
+#[win32_derive::dllexport]
+pub fn GetPixel(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32) -> u32 {
+    stub!(0xffff_ffffu32)
+}
+
+/// SetStretchBltMode: the previous mode, BLACKONWHITE (1); blits don't use it.
+#[win32_derive::dllexport]
+pub fn SetStretchBltMode(_ctx: &mut Context, _hdc: HDC, _mode: i32) -> i32 {
+    1
+}

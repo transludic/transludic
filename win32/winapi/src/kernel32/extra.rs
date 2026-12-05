@@ -573,3 +573,87 @@ pub fn LocalFileTimeToFileTime(ctx: &mut Context, lpLocalFileTime: u32, lpFileTi
     ctx.memory.write::<u32>(lpFileTime + 4, hi);
     true
 }
+
+/// 16 GB free of 32 GB, for every drive.
+#[win32_derive::dllexport]
+pub fn GetDiskFreeSpaceExA(
+    ctx: &mut Context,
+    _lpDirectoryName: u32,
+    lpFreeBytesAvailableToCaller: u32,
+    lpTotalNumberOfBytes: u32,
+    lpTotalNumberOfFreeBytes: u32,
+) -> bool {
+    for (p, v) in [
+        (lpFreeBytesAvailableToCaller, 16u64 << 30),
+        (lpTotalNumberOfBytes, 32 << 30),
+        (lpTotalNumberOfFreeBytes, 16 << 30),
+    ] {
+        if p != 0 {
+            ctx.memory.write::<u64>(p, v);
+        }
+    }
+    true
+}
+
+/// One processor: every thread runs on it.
+#[win32_derive::dllexport]
+pub fn SetThreadAffinityMask(_ctx: &mut Context, _hThread: u32, _dwThreadAffinityMask: u32) -> u32 {
+    1
+}
+
+#[win32_derive::dllexport]
+pub fn GetProcessAffinityMask(
+    ctx: &mut Context,
+    _hProcess: u32,
+    lpProcessAffinityMask: u32,
+    lpSystemAffinityMask: u32,
+) -> bool {
+    for p in [lpProcessAffinityMask, lpSystemAffinityMask] {
+        if p != 0 {
+            ctx.memory.write::<u32>(p, 1);
+        }
+    }
+    true
+}
+
+/// Reading this process's own memory (the only process there is).
+#[win32_derive::dllexport]
+pub fn ReadProcessMemory(
+    ctx: &mut Context,
+    _hProcess: u32,
+    lpBaseAddress: u32,
+    lpBuffer: u32,
+    nSize: u32,
+    lpNumberOfBytesRead: u32,
+) -> bool {
+    let data = ctx.memory[lpBaseAddress..][..nSize as usize].to_vec();
+    ctx.memory[lpBuffer..][..nSize as usize].copy_from_slice(&data);
+    if lpNumberOfBytesRead != 0 {
+        ctx.memory.write::<u32>(lpNumberOfBytesRead, nSize);
+    }
+    true
+}
+
+/// No named events exist outside the process; one created by this process isn't found by
+/// name either (ERROR_FILE_NOT_FOUND), which reads as "no other instance running".
+#[win32_derive::dllexport]
+pub fn OpenEventA(
+    ctx: &mut Context,
+    _dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    lpName: u32,
+) -> u32 {
+    let name = if lpName == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpName)
+    };
+    log::debug!("OpenEventA({name:?}): not found");
+    set_last_error(2);
+    0
+}
+
+#[win32_derive::dllexport]
+pub fn DisableThreadLibraryCalls(_ctx: &mut Context, _hLibModule: u32) -> bool {
+    true
+}
