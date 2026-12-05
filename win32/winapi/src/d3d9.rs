@@ -1327,7 +1327,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (const RECT *src_rect; const RECT *dst_rect; HWND dst_window_override; const RGNDATA *dirty_region)
     #[win32_derive::dllexport]
     pub fn Present(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
         _src_rect: u32,
         _dst_rect: u32,
@@ -1343,7 +1343,11 @@ pub mod IDirect3DDevice9 {
             log::info!("d3d9: Present: frame {frames}, {draws} draws so far");
             com::report();
         }
-        crate::user32::pump_host_input();
+        // Host input is the main thread's (the host's window state is single-threaded); the
+        // game also presents from a loading thread (Hitman: Blood Money, loading a mission).
+        if ctx.thread_id == 1 {
+            crate::user32::pump_host_input();
+        }
         S_OK
     }
 

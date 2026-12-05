@@ -38,8 +38,104 @@ const HANDLE_BASE: u32 = 0xf000_0000;
 pub struct Effect {
     pub refs: u32,
     pub technique: u32,
-    /// Values set through Set*, by parameter handle.
+    /// Values set through Set*, by parameter handle (and the string annotations, preset).
     pub values: HashMap<u32, Vec<u8>>,
+    /// Techniques found in the HLSL source (`scan_techniques`).
+    pub techniques: Vec<Technique>,
+}
+
+/// A technique of an effect's HLSL source: its name, string annotations and pass count.
+#[derive(Clone, Debug, Default)]
+pub struct Technique {
+    pub name: String,
+    pub annotations: Vec<(String, String)>,
+    pub passes: u32,
+}
+
+/// The techniques of HLSL effect source, found textually: `technique NAME < string K = "V"; ... >
+/// { pass ... }`. Not a compiler: enough for a game that picks techniques by annotation
+/// (Hitman: Blood Money matches `string Identifier`), so it goes on to Begin/BeginPass.
+fn scan_techniques(src: &str) -> Vec<Technique> {
+    let mut out = Vec::new();
+    let mut rest = src;
+    while let Some(i) = rest.find("technique") {
+        let after = &rest[i + "technique".len()..];
+        let before_ok = i == 0 || !rest.as_bytes()[i - 1].is_ascii_alphanumeric();
+        let after_ok = after.starts_with(|c: char| c.is_whitespace());
+        rest = after;
+        if !before_ok || !after_ok {
+            continue;
+        }
+        let t = after.trim_start();
+        let name: String = t
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let mut t = t[name.len()..].trim_start();
+        let mut annotations = Vec::new();
+        if let Some(a) = t.strip_prefix('<') {
+            let Some(end) = a.find('>') else { break };
+            for decl in a[..end].split(';') {
+                let decl = decl.trim();
+                if let Some(d) = decl.strip_prefix("string") {
+                    if let Some((k, v)) = d.split_once('=') {
+                        let v = v.trim().trim_matches('"');
+                        annotations.push((k.trim().to_string(), v.to_string()));
+                    }
+                }
+            }
+            t = a[end + 1..].trim_start();
+        }
+        let Some(body) = t.strip_prefix('{') else {
+            continue;
+        };
+        // The technique's block, to its matching brace.
+        let mut depth = 1;
+        let mut end = body.len();
+        for (j, c) in body.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = j;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let block = &body[..end];
+        let passes = block
+            .match_indices("pass")
+            .filter(|&(j, _)| {
+                let b = block.as_bytes();
+                (j == 0 || !b[j - 1].is_ascii_alphanumeric())
+                    && b.get(j + 4)
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+            })
+            .count() as u32;
+        out.push(Technique {
+            name,
+            annotations,
+            passes: passes.max(1),
+        });
+    }
+    out
+}
+
+/// A technique's handle (the same as GetTechniqueByName gives for its name).
+fn technique_handle(name: &str) -> u32 {
+    intern(format!("technique:/{name}"))
+}
+
+/// The effect's techniques (cloned out of the lock).
+fn techniques(this: u32) -> Vec<Technique> {
+    lock()
+        .effects
+        .get(&this)
+        .map(|e| e.techniques.clone())
+        .unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -155,6 +251,25 @@ fn guest_string(ctx: &mut Context, s: &str) -> u32 {
 
 fn guest_bytes(ctx: &Context, addr: u32, len: u32) -> Vec<u8> {
     ctx.memory[addr..][..len as usize].to_vec()
+}
+
+/// A D3DXMACRO list ({ Name, Definition } pairs up to a null Name).
+fn read_defines(ctx: &Context, mut p: u32) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    while p != 0 && v.len() < 256 {
+        let [name, def]: [u32; 2] = ctx.memory.read(p);
+        if name == 0 {
+            break;
+        }
+        let def = if def == 0 {
+            String::new()
+        } else {
+            ctx.memory.read_str(def)
+        };
+        v.push((ctx.memory.read_str(name), def));
+        p += 8;
+    }
+    v
 }
 
 /// A new ID3DXBuffer holding `data`.
@@ -552,6 +667,39 @@ pub fn D3DXCreateEffect(
         ctx.memory.write::<u32>(ppCompilationErrors, 0);
     }
     let e = new_effect(ctx);
+    // THESEUS_FX_SCAN=1: give the effect the techniques its source declares. The game then picks
+    // them by annotation and goes on to set up their parameters, which needs reflection this
+    // stand-in doesn't have (Hitman: Blood Money then asserts on an index at 0x473710). Off, every
+    // effect has one anonymous technique, the game never uses them, and the front end runs.
+    if pSrcData != 0 && host::env_var("THESEUS_FX_SCAN").as_deref() == Some("1") {
+        let len = if SrcDataLen == 0 {
+            ctx.memory.read_cstr(pSrcData).len() as u32
+        } else {
+            SrcDataLen
+        };
+        let src = String::from_utf8_lossy(&guest_bytes(ctx, pSrcData, len)).into_owned();
+        let techniques = scan_techniques(&src);
+        log::debug!(
+            "d3dx: effect {e:#x}: techniques {:?}",
+            techniques
+                .iter()
+                .map(|t| (&t.name, &t.annotations, t.passes))
+                .collect::<Vec<_>>()
+        );
+        // Annotation strings, readable with GetAnnotationByName + GetString.
+        let mut values = HashMap::new();
+        for t in &techniques {
+            for (k, v) in &t.annotations {
+                let h = intern(format!("annotation:technique:/{}/{k}", t.name));
+                let p = guest_string(ctx, v);
+                values.insert(h, p.to_le_bytes().to_vec());
+            }
+        }
+        if let Some(effect) = lock().effects.get_mut(&e) {
+            effect.techniques = techniques;
+            effect.values = values;
+        }
+    }
     ctx.memory.write::<u32>(ppEffect, e);
     S_OK
 }
@@ -561,13 +709,18 @@ pub fn D3DXCreateEffectCompiler(
     ctx: &mut Context,
     pSrcData: u32,
     SrcDataLen: u32,
-    _pDefines: u32,
-    _pInclude: u32,
+    pDefines: u32,
+    pInclude: u32,
     Flags: u32,
     ppCompiler: u32,
     ppParseErrors: u32,
 ) -> u32 {
     note("D3DXCreateEffectCompiler");
+    log::debug!(
+        "d3dx: D3DXCreateEffectCompiler: defines {:?}, include handler {}",
+        read_defines(ctx, pDefines),
+        if pInclude != 0 { "yes" } else { "no" }
+    );
     describe_effect_source(
         ctx,
         &format!("D3DXCreateEffectCompiler(flags {Flags:#x})"),
@@ -739,11 +892,12 @@ pub mod ID3DXEffect {
 
     /// HRESULT (D3DXEFFECT_DESC* desc)
     #[win32_derive::dllexport]
-    pub fn GetDesc(ctx: &mut Context, _this: u32, desc: u32) -> u32 {
+    pub fn GetDesc(ctx: &mut Context, this: u32, desc: u32) -> u32 {
         note("ID3DXEffect::GetDesc");
-        // D3DXEFFECT_DESC { Creator, Parameters, Techniques, Functions }: an empty effect, so a game
-        // that walks the parameters finds none (it looks them up by name instead).
-        ctx.memory.write::<[u32; 4]>(desc, [0, 0, 1, 0]);
+        // D3DXEFFECT_DESC { Creator, Parameters, Techniques, Functions }: no parameters (a game
+        // that walks them finds none), the techniques the source has.
+        let n = techniques(this).len().max(1) as u32;
+        ctx.memory.write::<[u32; 4]>(desc, [0, 0, n, 0]);
         S_OK
     }
 
@@ -756,11 +910,21 @@ pub mod ID3DXEffect {
 
     /// HRESULT (D3DXHANDLE technique; D3DXTECHNIQUE_DESC* desc)
     #[win32_derive::dllexport]
-    pub fn GetTechniqueDesc(ctx: &mut Context, _this: u32, technique: u32, desc: u32) -> u32 {
+    pub fn GetTechniqueDesc(ctx: &mut Context, this: u32, technique: u32, desc: u32) -> u32 {
         note("ID3DXEffect::GetTechniqueDesc");
-        // D3DXTECHNIQUE_DESC { Name, Parameters, Passes, Annotations }: one pass.
-        let name = guest_string(ctx, &parent_name(ctx, technique));
-        ctx.memory.write::<[u32; 4]>(desc, [name, 0, 1, 0]);
+        // D3DXTECHNIQUE_DESC { Name, Parameters, Passes, Annotations }.
+        let key = parent_name(ctx, technique);
+        let t = techniques(this)
+            .into_iter()
+            .find(|t| key == format!("technique:/{}", t.name))
+            .unwrap_or(Technique {
+                name: key,
+                passes: 1,
+                ..Default::default()
+            });
+        let name = guest_string(ctx, &t.name);
+        ctx.memory
+            .write::<[u32; 4]>(desc, [name, 0, t.passes, t.annotations.len() as u32]);
         S_OK
     }
 
@@ -814,12 +978,12 @@ pub mod ID3DXEffect {
 
     /// D3DXHANDLE (UINT index)
     #[win32_derive::dllexport]
-    pub fn GetTechnique(_ctx: &mut Context, _this: u32, index: u32) -> u32 {
+    pub fn GetTechnique(_ctx: &mut Context, this: u32, index: u32) -> u32 {
         note("ID3DXEffect::GetTechnique");
-        if index == 0 {
-            intern("technique:#0".into())
-        } else {
-            0
+        match techniques(this).get(index as usize) {
+            Some(t) => technique_handle(&t.name),
+            None if index == 0 => technique_handle("#0"),
+            None => 0,
         }
     }
 
@@ -1255,16 +1419,23 @@ pub mod ID3DXEffect {
     #[win32_derive::dllexport]
     pub fn FindNextValidTechnique(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         technique: u32,
         next_technique: u32,
     ) -> u32 {
         note("ID3DXEffect::FindNextValidTechnique");
-        // One technique: the first is valid, there is none after it.
-        let next = if technique == 0 {
-            intern("technique:#0".into())
-        } else {
-            0
+        // Every technique is valid: the next one in source order.
+        let ts = techniques(this);
+        let key = parent_name(ctx, technique);
+        let pos = ts
+            .iter()
+            .position(|t| key == format!("technique:/{}", t.name));
+        let next = match (technique, pos) {
+            (0, _) => ts
+                .first()
+                .map_or_else(|| technique_handle("#0"), |t| technique_handle(&t.name)),
+            (_, Some(i)) => ts.get(i + 1).map_or(0, |t| technique_handle(&t.name)),
+            _ => 0,
         };
         ctx.memory.write::<u32>(next_technique, next);
         if next == 0 { S_FALSE } else { S_OK }
@@ -1284,10 +1455,16 @@ pub mod ID3DXEffect {
 
     /// HRESULT (UINT *passes; DWORD flags)
     #[win32_derive::dllexport]
-    pub fn Begin(ctx: &mut Context, _this: u32, passes: u32, _flags: u32) -> u32 {
+    pub fn Begin(ctx: &mut Context, this: u32, passes: u32, _flags: u32) -> u32 {
         note("ID3DXEffect::Begin");
         if passes != 0 {
-            ctx.memory.write::<u32>(passes, 1);
+            let cur = lock().effects.get(&this).map_or(0, |e| e.technique);
+            let key = parent_name(ctx, cur);
+            let n = techniques(this)
+                .iter()
+                .find(|t| key == format!("technique:/{}", t.name))
+                .map_or(1, |t| t.passes);
+            ctx.memory.write::<u32>(passes, n);
         }
         S_OK
     }
