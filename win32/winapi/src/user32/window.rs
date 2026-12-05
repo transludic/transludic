@@ -107,13 +107,21 @@ pub fn host_window_size() -> Option<(u32, u32)> {
 pub fn screen() -> (u32, u32) {
     static SCREEN: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SCREEN.get_or_init(|| {
-        host::env_var("THESEUS_SCREEN")
-            .and_then(|v| {
-                let (w, h) = v.split_once(['x', 'X'])?;
-                Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-            })
-            .filter(|&(w, h)| (320..=8192).contains(&w) && (240..=8192).contains(&h))
-            .unwrap_or((640, 480))
+        let Some(v) = host::env_var("THESEUS_SCREEN") else {
+            return (640, 480);
+        };
+        let parsed = v.split_once(['x', 'X']).and_then(|(w, h)| {
+            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+        });
+        match parsed {
+            Some((w, h)) if (320..=8192).contains(&w) && (240..=8192).contains(&h) => (w, h),
+            _ => {
+                log::warn!(
+                    "THESEUS_SCREEN={v:?} is not <w>x<h> in 320..=8192 by 240..=8192; using 640x480"
+                );
+                (640, 480)
+            }
+        }
     })
 }
 
