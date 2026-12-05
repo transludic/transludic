@@ -259,9 +259,9 @@ impl<'a> CodeGen<'a> {
                         return true;
                     }
                     // Bit-string addressing, as for Bt.
-                    let off = get_reg(instr.op1_register());
+                    let off = bit_offset(instr.op1_register());
                     let addr = self.gen_addr(instr);
-                    self.line(format!("let off = {off} as i32;"));
+                    self.line(format!("let off = {off};"));
                     self.line(format!(
                         "let at = ({addr}).wrapping_add(((off >> 5) * 4) as u32);"
                     ));
@@ -307,9 +307,9 @@ impl<'a> CodeGen<'a> {
                 {
                     // Bit-string addressing: the signed bit offset selects a dword relative to
                     // the operand's address.
-                    let off = get_reg(instr.op1_register());
+                    let off = bit_offset(instr.op1_register());
                     let addr = self.gen_addr(instr);
-                    self.line(format!("let off = {off} as i32;"));
+                    self.line(format!("let off = {off};"));
                     self.line(format!(
                         "let dw = ctx.memory.read::<u32>(({addr}).wrapping_add(((off >> 5) * 4) as u32));"
                     ));
@@ -531,5 +531,30 @@ impl<'a> CodeGen<'a> {
             _ => return false,
         }
         true
+    }
+}
+
+/// The signed bit offset of bt/bts/btr/btc with a memory operand and a register index: the
+/// register sign-extended (a 16-bit index ranges over -32768..32767 bits).
+fn bit_offset(reg: iced_x86::Register) -> String {
+    let r = get_reg(reg);
+    if reg.size() == 2 {
+        format!("{r} as i16 as i32")
+    } else {
+        format!("{r} as i32")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bit_offset;
+    use iced_x86::Register;
+
+    /// A 16-bit bit index is sign-extended, not zero-extended.
+    #[test]
+    fn bit_offset_sign_extends_16_bit_index() {
+        assert!(bit_offset(Register::CX).ends_with(" as i16 as i32"));
+        assert!(bit_offset(Register::ECX).ends_with(" as i32"));
+        assert!(!bit_offset(Register::ECX).contains("i16"));
     }
 }
