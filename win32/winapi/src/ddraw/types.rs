@@ -10,8 +10,10 @@ pub enum DD {
     OK = 0,
     E_NOINTERFACE = 0x80004002,
     ERR_GENERIC = 0x80004005,
+    ERR_CANNOTATTACHSURFACE = 0x8876000a,
     ERR_NOCOLORKEY = 0x887600d4,
     ERR_NOTFOUND = 0x887600ff,
+    ERR_SURFACEALREADYATTACHED = 0x8876019a,
 }
 
 /// DDCKEY_* flags, selecting which of a surface's color keys an operation

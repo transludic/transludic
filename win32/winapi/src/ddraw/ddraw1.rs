@@ -390,21 +390,8 @@ pub mod IDirectDrawSurface {
     }
 
     #[win32_derive::dllexport]
-    pub fn AddAttachedSurface(_ctx: &mut Context, this: u32, lpDDSAttachedSurface: u32) -> DD {
-        let surfaces = state().surf.borrow();
-        let (Some(surface), Some(attached)) =
-            (surfaces.get(&this), surfaces.get(&lpDDSAttachedSurface))
-        else {
-            return DD::ERR_GENERIC;
-        };
-        // The chain holds a reference on the attached surface (as real DirectDraw's
-        // AddAttachedSurface does), which releasing this surface drops (release_surface).
-        let mut a = attached.borrow_mut();
-        a.refs += 1;
-        a.primary = Some(surface.clone());
-        drop(a);
-        surface.borrow_mut().attached = Some(attached.clone());
-        DD::OK
+    pub fn AddAttachedSurface(ctx: &mut Context, this: u32, lpDDSAttachedSurface: u32) -> DD {
+        crate::ddraw::add_attached_surface(&mut ctx.memory, this, lpDDSAttachedSurface)
     }
 
     #[win32_derive::dllexport]

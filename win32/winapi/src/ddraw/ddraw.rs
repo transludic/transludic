@@ -85,6 +85,43 @@ pub fn release_surface(mem: &mut Memory, addr: u32) -> u32 {
     result.unwrap_or(0)
 }
 
+/// IDirectDrawSurface::AddAttachedSurface: attach `attach` to `this` as its back buffer. The
+/// chain holds a reference on it (as real DirectDraw does), which releasing `this` drops
+/// (release_surface). Errors as in Wine's ddraw: a surface can't be attached to itself
+/// (DDERR_CANNOTATTACHSURFACE), nor attached twice, here or to another surface
+/// (DDERR_SURFACEALREADYATTACHED). Wine extends a flipping chain when `this` already has a
+/// back buffer; a surface here has one attachment, so the old one is detached and the chain's
+/// reference on it released first, rather than leaked.
+pub fn add_attached_surface(mem: &mut Memory, this: u32, attach: u32) -> DD {
+    if this == attach {
+        return DD::ERR_CANNOTATTACHSURFACE;
+    }
+    let old = {
+        let surfaces = state().surf.borrow();
+        let (Some(surface), Some(attached)) = (surfaces.get(&this), surfaces.get(&attach)) else {
+            return DD::ERR_GENERIC;
+        };
+        if attached.borrow().primary.is_some() {
+            return DD::ERR_SURFACEALREADYATTACHED;
+        }
+        let mut a = attached.borrow_mut();
+        a.refs += 1;
+        a.primary = Some(surface.clone());
+        drop(a);
+        surface.borrow_mut().attached.replace(attached.clone())
+    };
+    if let Some(old) = old {
+        let addr = {
+            let mut old = old.borrow_mut();
+            old.primary = None;
+            old.addr
+        };
+        drop(old);
+        release_surface(mem, addr);
+    }
+    DD::OK
+}
+
 /// IDirectDrawSurface(7)::GetAttachedSurface: the attached surface's address, with a reference
 /// added for the caller (it releases it).
 pub fn get_attached_surface(addr: u32) -> Option<u32> {
