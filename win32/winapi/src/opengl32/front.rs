@@ -184,6 +184,17 @@ fn transform_uv(m: &[f32; 16], [s, t]: [f32; 2]) -> [f32; 2] {
     }
 }
 
+/// The bytes of a `w` x `h` upload with `bpp` bytes per pixel and rows padded to `align`: the
+/// last row isn't padded.
+fn upload_len(w: i32, h: i32, bpp: u32, align: u32) -> usize {
+    if w <= 0 || h <= 0 {
+        return 0;
+    }
+    let (w, h) = (w as usize, h as usize);
+    let row = (w * bpp as usize).next_multiple_of(align.max(1) as usize);
+    row * (h - 1) + w * bpp as usize
+}
+
 impl Gl {
     pub fn new(r: Renderer) -> Self {
         Gl {
@@ -791,9 +802,8 @@ fn upload(
     };
     stats(Some((w * h) as u64));
     let align = alignment(false);
-    let row = (w as u32 * bpp).next_multiple_of(align);
-    let data =
-        (pixels != 0).then(|| &ctx.memory.bytes[pixels as usize..][..(row * h as u32) as usize]);
+    let len = upload_len(w, h, bpp, align);
+    let data = (pixels != 0).then(|| &ctx.memory.bytes[pixels as usize..][..len]);
     change(|g| {
         let name = g.bound;
         g.r.upload(name, level, offset, w, h, format, align, data)
@@ -1148,5 +1158,17 @@ mod tests {
         let mut m = IDENTITY;
         m[15] = 2.; // q = 2
         assert_eq!(transform_uv(&m, [1., 3.]), [0.5, 1.5]);
+    }
+
+    #[test]
+    fn upload_bytes_leave_the_last_row_unpadded() {
+        // RGB, 3 pixels wide: rows of 9 bytes padded to 12.
+        assert_eq!(upload_len(3, 4, 3, 4), 12 * 3 + 9);
+        assert_eq!(upload_len(3, 1, 3, 4), 9);
+        assert_eq!(upload_len(4, 4, 4, 4), 64);
+        assert_eq!(upload_len(5, 2, 1, 8), 8 + 5);
+        assert_eq!(upload_len(0, 4, 4, 4), 0);
+        assert_eq!(upload_len(4, 0, 4, 4), 0);
+        assert_eq!(upload_len(-1, 4, 4, 4), 0);
     }
 }
