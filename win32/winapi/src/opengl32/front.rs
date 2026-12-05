@@ -711,7 +711,19 @@ pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
     let names: Vec<u32> = (0..n.max(0) as u32)
         .map(|i| ctx.memory.read::<u32>(textures + 4 * i))
         .collect();
-    change(|g| names.iter().for_each(|&t| g.r.delete_texture(t)));
+    change(|g| {
+        for &t in &names {
+            if t == 0 {
+                continue;
+            }
+            g.r.delete_texture(t);
+            // A deleted texture that is bound reverts the binding to 0 (so a later upload
+            // doesn't make it again).
+            if g.bound == t {
+                g.bound = 0;
+            }
+        }
+    });
 }
 
 /// Bytes per pixel of the client formats OpenGlDrv uploads (all GL_UNSIGNED_BYTE).
