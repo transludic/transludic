@@ -217,9 +217,17 @@ fn default_timer(ctx: &mut Context) -> Cont {
 }
 
 /// Run a translated flat DOS program. `exe_path` is its DOS path (for the environment block);
-/// the command line comes from THESEUS_CMDLINE.
+/// the command line comes from THESEUS_CMDLINE. The window is titled by THESEUS_TITLE, else
+/// the program's name (DUKE3D for C:\DUKE3D\DUKE3D.EXE); see run_titled.
 pub fn run(exe: &'static EXEData, exe_path: &str) {
+    run_titled(exe, exe_path, "");
+}
+
+/// As `run`, with the window titled `title` (unless THESEUS_TITLE overrides it; "" for the
+/// program's name).
+pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     host::init();
+    state().vga.title = window_title(host::env_var("THESEUS_TITLE"), title, exe_path);
     runtime::set_tsc_source(|| host::host().time_ns());
     #[cfg(not(target_family = "wasm"))]
     if let Some(secs) = std::env::var("THESEUS_EXIT_AFTER")
@@ -339,6 +347,24 @@ fn max_call_depth() -> u32 {
         200
     } else {
         u32::MAX
+    }
+}
+
+/// The window's title: THESEUS_TITLE, else the title the program crate gave, else the
+/// program's file name without its extension.
+fn window_title(env: Option<String>, given: &str, exe_path: &str) -> String {
+    if let Some(t) = env.filter(|t| !t.is_empty()) {
+        return t;
+    }
+    if !given.is_empty() {
+        return given.to_string();
+    }
+    let name = exe_path.rsplit(['\\', '/', ':']).next().unwrap_or(exe_path);
+    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    if stem.is_empty() {
+        "Theseus".into()
+    } else {
+        stem.to_string()
     }
 }
 
@@ -571,6 +597,16 @@ pub fn stack_trail(ctx: &Context) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles() {
+        let exe = "C:\\DUKE3D\\DUKE3D.EXE";
+        assert_eq!(window_title(None, "Duke Nukem 3D", exe), "Duke Nukem 3D");
+        assert_eq!(window_title(None, "", exe), "DUKE3D");
+        assert_eq!(window_title(Some("X".into()), "Duke Nukem 3D", exe), "X");
+        assert_eq!(window_title(Some(String::new()), "", "GAME.EXE"), "GAME");
+        assert_eq!(window_title(None, "", ""), "Theseus");
+    }
 
     #[test]
     fn heap_above_image() {

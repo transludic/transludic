@@ -41,6 +41,8 @@ pub struct Vga {
     pub vesa: Option<Vesa>,
     /// The window, its surface and the surface's size.
     window: Option<(host::Window, host::Surface, (u32, u32))>,
+    /// The window's title (see super::window_title).
+    pub title: String,
     /// The DAC: 6-bit R, G, B.
     dac: [[u8; 3]; 256],
     /// Port 0x3c8/0x3c7 index and the component (0-2) the next 0x3c9 access is.
@@ -72,6 +74,7 @@ impl Vga {
             mode: 3,
             vesa: None,
             window: None,
+            title: String::new(),
             dac,
             write_index: (0, 0),
             read_index: (0, 0),
@@ -102,7 +105,7 @@ impl Vga {
             }
             None => {
                 let mut window =
-                    host::host().create_window("Duke Nukem 3D", width * scale, height * scale);
+                    host::host().create_window(&self.title, width * scale, height * scale);
                 let surface = window.create_surface(width, height);
                 self.window = Some((window, surface, (width, height)));
             }
