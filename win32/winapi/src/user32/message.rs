@@ -366,6 +366,17 @@ impl MessageQueue {
         let (x, y) = (x.clamp(0, w as i32 - 1), y.clamp(0, h as i32 - 1));
         let mut input = state().input.borrow_mut();
         if !input.mouse.drives_own() {
+            if home && input.mouse.dinput {
+                // A cursor drawn from DirectInput's relative motion (GetDeviceState), clamped to
+                // the screen: one read of a move far up and left pins it in the top-left corner,
+                // where user32's cursor then is too, and the next read moves both to (x, y).
+                let far = (4 * w.max(h) as i32).min(8000);
+                let (x0, y0) = (input.mouse.x, input.mouse.y);
+                input.move_to(x0 - far, y0 - far);
+                input.mouse.segment();
+                input.mouse.x = 0;
+                input.mouse.y = 0;
+            }
             let mouse = input.mouse.at(x, y);
             input.mouse.own_cursor = None;
             drop(input);

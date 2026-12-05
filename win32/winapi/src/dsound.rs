@@ -262,8 +262,12 @@ impl Buffer {
         // span past the last output's. Frames from before this Play read as silence: neither
         // what a looping buffer holds at its end nor memory before a one-shot is part of the
         // sound. Past a one-shot's end is silence too, so it decays rather than stops dead.
+        // One frame more than the outputs' positions need: the cursor adds `step` once per
+        // output, and the sum can land a hair past (n - 1) * step, a frame further than the
+        // product said (a 22050 Hz one-shot in Blood Money's M00 panicked one frame short).
         let first = self.cursor.floor() - filter.before() as f64;
-        let count = ((out.len() - 1) as f64 * step + self.cursor.fract()) as usize + filter.taps;
+        let count =
+            ((out.len() - 1) as f64 * step + self.cursor.fract()) as usize + filter.taps + 1;
         let played_from = (self.cursor - self.mixed).floor();
         let stereo = self.format.channels >= 2;
         for s in scratch.iter_mut() {

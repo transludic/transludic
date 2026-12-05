@@ -9,6 +9,9 @@
 import { setGameSize } from "./screen.js";
 import { GlJournal } from "./gljournal.js";
 
+/** Time texture uploads (?env.THESEUS_GL_STATS): performance.now() around each. */
+const TEX_STATS = new URLSearchParams(location.search).has("env.THESEUS_GL_STATS");
+
 export class WebGL {
   readonly gl: WebGL2RenderingContext;
   /** GL objects by the worker's handles. */
@@ -20,6 +23,13 @@ export class WebGL {
   private i32 = new Int32Array(0);
   private f32 = new Float32Array(0);
   private decoder = new TextDecoder();
+  /** Commands and draw calls run so far (the page's GL_STATS reports them per frame). */
+  commands = 0;
+  draws = 0;
+  /** ?env.THESEUS_GL_STATS: texture uploads (texSubImage, compressedTexSubImage) since the page
+   * started: calls, bytes and the page's ms running them, and the compressed ones among them
+   * (globalThis.glTexStats). */
+  texStats = TEX_STATS ? { calls: 0, bytes: 0, ms: 0, compressed: { calls: 0, bytes: 0, ms: 0 } } : undefined;
 
   constructor(private memory: WebAssembly.Memory, readonly canvas: HTMLCanvasElement, private log: (text: string) => void) {
     // Frames are drawn into a framebuffer of the worker's and copied here when done (Present), so
@@ -48,6 +58,7 @@ export class WebGL {
       log(`WebGL: context restored (${this.journal.objects()} objects, ${Math.round(words.byteLength / 2 ** 20)} MB, ${Math.round(performance.now() - start)} ms)`);
     });
     (globalThis as any).glJournal = () => this.journal?.stats();
+    (globalThis as any).glTexStats = () => this.texStats;
   }
 
   /** What's needed to make the program's objects and state again after a lost context; undefined
@@ -60,6 +71,19 @@ export class WebGL {
       });
   /** Running the journal: not recorded again. */
   private replaying = false;
+
+  private countTex(bytes: number, t0: number, compressed = false) {
+    const st = this.texStats!;
+    const ms = performance.now() - t0;
+    st.calls++;
+    st.bytes += bytes;
+    st.ms += ms;
+    if (compressed) {
+      st.compressed.calls++;
+      st.compressed.bytes += bytes;
+      st.compressed.ms += ms;
+    }
+  }
 
   /** The bytes at word `at` (their length, then them) as text. */
   private text(at: number): string {
@@ -111,9 +135,13 @@ export class WebGL {
     const words = (at: number) => (u[at] === 0xffffffff ? 1 : 1 + ((u[at]! + 3) >>> 2));
     let p = start;
     const end = p + len;
+    let commands = 0, draws = 0;
     while (p < end) {
       const at = p;
       const op = u[p++]!;
+      commands++;
+      // DrawArrays, DrawElements and their instanced forms.
+      if (op === 33 || (op >= 132 && op <= 134)) draws++;
       switch (op) {
         case 1: // CreateProgram(h)
           o[u[p]!] = gl.createProgram();
@@ -242,7 +270,9 @@ export class WebGL {
           if (u[p + 8] !== 0xffffffff) {
             const ty = u[p + 7]!;
             const [view, at] = ty === gl.UNSIGNED_BYTE ? [u8, (p + 9) * 4] as const : this.pixels(ty, (p + 9) * 4);
+            const t0 = this.texStats ? performance.now() : 0;
             gl.texSubImage2D(u[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!, u[p + 6]!, ty, view, at);
+            if (this.texStats) this.countTex(u[p + 8]!, t0);
           }
           p += 8 + words(p + 8);
           break;
@@ -351,6 +381,9 @@ export class WebGL {
         case 100: // CoreProfile: the journal models the GL 1.x renderer's objects only.
           // Float color attachments, which opengl32_core reports as renderable.
           gl.getExtension("EXT_color_buffer_float");
+          // DXT textures as they are, if the page's probe found S3TC (host.ts: the program then
+          // uploads them as blocks; enabling it here makes the formats valid on this context).
+          if (gl.getExtension("WEBGL_compressed_texture_s3tc")) this.log("WebGL: S3TC enabled on the game's context");
           if (this.journal) {
             this.log("WebGL: a core-profile (OpenGL 4.6) program: a lost context can't be restored");
             this.journal = undefined;
@@ -581,11 +614,20 @@ export class WebGL {
           gl.framebufferTextureLayer(u[p]!, u[p + 1]!, o[u[p + 2]!], i[p + 3]!, i[p + 4]!);
           p += 5;
           break;
+        case 149: { // CompressedTexSubImage2D(target, level, x, y, width, height, format, bytes)
+          const t0 = this.texStats ? performance.now() : 0;
+          gl.compressedTexSubImage2D(u[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!, u[p + 6]!, u8, (p + 8) * 4, u[p + 7]!);
+          if (this.texStats) this.countTex(u[p + 7]!, t0, true);
+          p += 7 + words(p + 7);
+          break;
+        }
         default:
           throw new Error(`WebGL: unknown command ${op} at word ${p - 1 - start} of ${len}`);
       }
       if (journal && GlJournal.KEPT[op]) journal.note(u, at, p);
     }
+    this.commands += commands;
+    this.draws += draws;
     if (p !== end) throw new Error(`WebGL: commands overran their end by ${p - end} words`);
   }
 }

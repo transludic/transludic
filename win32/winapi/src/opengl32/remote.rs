@@ -146,6 +146,8 @@ enum Op {
     TexStorage3D = 146,
     TexSubImage3D = 147,
     FramebufferTextureLayer = 148,
+    /// compressedTexSubImage2D(target, level, x, y, width, height, format, bytes).
+    CompressedTexSubImage2D = 149,
 }
 
 /// A command argument as a word.
@@ -205,6 +207,9 @@ pub struct Gl {
     handles: Cell<u32>,
     /// THESEUS_GL_STATS: frames, command bytes and nanoseconds spent waiting for the page.
     stats: Option<Cell<(u32, u64, u64)>>,
+    /// The WebGL extensions the page found (THESEUS_WEBGL_EXT, comma-separated: web/host.ts
+    /// probes a context before the program starts, since queries here never ask the page).
+    extensions: std::collections::HashSet<String>,
 }
 
 /// Commands with only word arguments: the method, its opcode and its arguments.
@@ -227,6 +232,12 @@ impl Gl {
             slot: Cell::new(0),
             handles: Cell::new(0),
             stats: host::env_var("THESEUS_GL_STATS").map(|_| Cell::new((0, 0, 0))),
+            extensions: host::env_var("THESEUS_WEBGL_EXT")
+                .unwrap_or_default()
+                .split(',')
+                .filter(|e| !e.is_empty())
+                .map(String::from)
+                .collect(),
         }
     }
 
@@ -453,6 +464,37 @@ impl Gl {
             ty,
         ];
         self.call_bytes(Op::TexSubImage2D, &args, data);
+    }
+
+    /// As glow's (the page enables the S3TC extension at CoreProfile).
+    pub fn supported_extensions(&self) -> &std::collections::HashSet<String> {
+        &self.extensions
+    }
+
+    pub unsafe fn compressed_tex_sub_image_2d(
+        &self,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        pixels: glow::CompressedPixelUnpackData,
+    ) {
+        let glow::CompressedPixelUnpackData::Slice(data) = pixels else {
+            unimplemented!("compressed_tex_sub_image_2d from a buffer")
+        };
+        let args = [
+            target,
+            level.word(),
+            x.word(),
+            y.word(),
+            width.word(),
+            height.word(),
+            format,
+        ];
+        self.call_bytes(Op::CompressedTexSubImage2D, &args, Some(data));
     }
 
     pub unsafe fn uniform_matrix_4_f32_slice(

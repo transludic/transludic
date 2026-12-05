@@ -45,6 +45,8 @@ import type { PadAction, PadSink } from "./gamepad.js";
 export interface TouchSink extends PadSink {
   secondFingerEscape: boolean;
   touchLook: number | undefined;
+  /** Play mode's taps move the game's cursor first (host.ts MessageQueue.lookTapsMove). */
+  lookTapsMove: boolean;
   look(dx: number, dy: number): void;
   /** Shapes a looking finger's motion (dx, dy page px at event time t, ms) before `look`: the
    * acceleration curve and the layout's `lookY`. */
@@ -104,6 +106,12 @@ export interface TouchLayout {
   lookStick?: boolean;
   /** The mode at start: Mouse for a program that starts in its menus (Deus Ex), else Play. */
   start?: "play" | "mouse";
+  /** The least time a button or the Back chip holds its key or mouse button down, ms (at least
+   * MIN_PRESS_MS): Blood Money's menus miss shorter presses. */
+  press?: number;
+  /** In Play mode a tap clicks where the game's cursor is, without moving it there first: the
+   * program's camera turns by the motion that would move it (Blood Money). */
+  playTapsStay?: boolean;
 }
 
 export const LAYOUTS: Record<string, TouchLayout> = {
@@ -155,6 +163,41 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Weapon ›", action: { wheel: -1 }, at: ["bl", 1.95, 3.35] }, // NextWeapon
       { label: "Scores", action: { key: "F1" }, at: ["tr", 0.75, 1.75] },
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true },
+    ],
+  },
+  // Hitman: Blood Money, its default bindings (the exe's HMControl table; nothing overrides them in
+  // the run tree's ini or registry): W/A/S/D walk, Shift held runs, Ctrl held sneaks, the left button
+  // fires, E acts (held: the action menu), Space picks up (held: the pickup menu), a tap of the right
+  // button holsters (held: the inventory menu), R reloads, I cycles the inventory, M the map, the
+  // wheel moves through menus, Escape is the in-game menu and Return confirms. The stick walks (a
+  // lean past a third holds the key; no pulses, which would stop and start 47's walk) and runs at
+  // the rim. Run and Sneak toggle. It starts in Mouse mode: the front end is menus, tapped like a
+  // mouse (user32 puts the cursor, which the game draws from DirectInput's motion, under the
+  // finger). The camera takes the same motion, so in Play mode a tap clicks where the cursor is
+  // without moving it (`playTapsStay`); mission dialogs page by taps in Mouse mode.
+  hbm_prog: {
+    stick: { keys: ["KeyW", "KeyS", "KeyA", "KeyD"], runKey: "ShiftLeft" },
+    back: "Escape",
+    look: 0.5,
+    keyboard: true, // the profile name
+    start: "mouse",
+    press: 150,
+    playTapsStay: true,
+    lookStick: true,
+    buttons: [
+      { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true }, // FireWeapon
+      { label: "Use", action: { key: "KeyE" }, at: ["br", 2.55, 0.8], atLook: ["br", 4.95, 1.05], big: true }, // UseAction / ActionMenu
+      { label: "Pick up", action: { key: "Space" }, at: ["br", 0.75, 2.75], atLook: ["br", 0.75, 4.15] }, // PickupItem / PickupMenu
+      { label: "Sneak", action: { key: "ControlLeft" }, at: ["br", 2.15, 2.25], atLook: ["br", 1.95, 4.15], toggle: true }, // CrouchSneak
+      { label: "Run", action: { key: "ShiftLeft" }, at: ["br", 3.6, 1.6], atLook: ["br", 3.15, 4.15], toggle: true }, // Run
+      { label: "Holster", action: { mouse: 2 }, at: ["br", 1.95, 3.45], atLook: ["br", 4.35, 4.15] }, // Holster / InventoryMenu
+      { label: "Reload", action: { key: "KeyR" }, at: ["br", 3.3, 2.95], atLook: ["br", 5.55, 4.15] }, // ReloadWeapon
+      { label: "‹", action: { wheel: 1 }, at: ["bl", 0.75, 3.35] }, // MenuUp
+      { label: "›", action: { wheel: -1 }, at: ["bl", 1.95, 3.35] }, // MenuDown
+      { label: "Item", action: { key: "KeyI" }, at: ["tl", 1.95, 0.75] }, // CycleInventory
+      { label: "Map", action: { key: "KeyM" }, at: ["tr", 0.75, 2.95], atLook: ["tl", 3.15, 0.75] },
+      { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+      { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true }, // IngameMenu
     ],
   },
   // Duke Nukem 3D (DOS), its default keys (DUKE3D.CFG): the stick walks (Up/Down) and strafes
@@ -516,6 +559,7 @@ export class TouchControls {
     if (this.layout.keyboard) this.addKeyboard();
     document.body.appendChild(this.root);
     this.sink.secondFingerEscape = false;
+    this.sink.lookTapsMove = !this.layout.playTapsStay;
     this.setPlaying(this.layout.start !== "mouse");
     // Whatever the controls hold is let go when the page can't see the fingers any more (and when
     // the program pauses: host.ts calls release).
@@ -930,8 +974,9 @@ export class TouchControls {
     if (!down && id) {
       // At least MIN_PRESS_MS down, so the program sees the press.
       const held = performance.now() - (this.pressedAt.get(id) ?? 0);
-      if (held < MIN_PRESS_MS) {
-        setTimeout(() => this.act(action, false), MIN_PRESS_MS - held);
+      const least = Math.max(MIN_PRESS_MS, this.layout.press ?? 0);
+      if (held < least) {
+        setTimeout(() => this.act(action, false), least - held);
         return;
       }
     }
@@ -957,7 +1002,7 @@ export class TouchControls {
   /** A key pressed and released. */
   private tap(code: string) {
     this.sink.key(code, true);
-    setTimeout(() => this.sink.key(code, false), 40);
+    setTimeout(() => this.sink.key(code, false), Math.max(40, this.layout.press ?? 0));
   }
 
   /** Let go of everything the controls hold (the program paused). */

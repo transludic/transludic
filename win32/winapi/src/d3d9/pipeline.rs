@@ -1,0 +1,151 @@
+//! The fixed-function pipeline state a draw needs, as plain values derived from the device's
+//! render states: depth, blending, culling, colour writes, stencil and depth bias (what a
+//! WebGPU render pipeline would be keyed by), and the viewport and scissor box (dynamic state
+//! there). Pure functions of `State`, in Direct3D's terms, so a backend can compare a draw's
+//! key with the last one and apply only what changed (the GL backend does, backend.rs), or
+//! look a pipeline up by it.
+
+use super::State;
+use super::backend::rs;
+
+/// Depth test and writes. `func` is a D3DCMPFUNC, None when the test is off.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Depth {
+    pub func: Option<u32>,
+    pub write: bool,
+}
+
+/// Blending (D3DBLEND factors and D3DBLENDOP operations), for colour and alpha.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Blend {
+    pub src: u32,
+    pub dst: u32,
+    pub src_alpha: u32,
+    pub dst_alpha: u32,
+    pub op: u32,
+    pub op_alpha: u32,
+    /// D3DRS_BLENDFACTOR (a D3DCOLOR).
+    pub factor: u32,
+}
+
+/// One face's stencil test: D3DCMPFUNC and D3DSTENCILOPs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct StencilFace {
+    pub func: u32,
+    pub fail: u32,
+    pub zfail: u32,
+    pub pass: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Stencil {
+    /// Direct3D's clockwise faces (its front faces), and the counterclockwise ones when
+    /// two-sided stencil is on (None: the same test for both).
+    pub cw: StencilFace,
+    pub ccw: Option<StencilFace>,
+    pub reference: u32,
+    pub mask: u32,
+    pub write_mask: u32,
+}
+
+/// The pipeline state of a draw.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PipelineKey {
+    pub depth: Depth,
+    /// None: blending off.
+    pub blend: Option<Blend>,
+    /// D3DCULL: 1 none, 2 clockwise, 3 counterclockwise.
+    pub cull: u32,
+    /// D3DRS_COLORWRITEENABLE's four bits.
+    pub color_mask: u8,
+    /// None: the stencil test is off (or there is no depth-stencil surface).
+    pub stencil: Option<Stencil>,
+    /// D3DRS_DEPTHBIAS and D3DRS_SLOPESCALEDEPTHBIAS (float bits); None when both are 0.
+    pub bias: Option<(u32, u32)>,
+}
+
+/// Where a draw lands: the viewport (x, y, width, height, and min/max z as float bits) and the
+/// scissor rectangle when the scissor test is on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ViewKey {
+    pub viewport: [u32; 6],
+    pub scissor: Option<[i32; 4]>,
+}
+
+pub fn pipeline_key(st: &State) -> PipelineKey {
+    let r = &st.render_states;
+    let has_depth = st.depth_stencil != 0;
+    let depth = Depth {
+        func: (has_depth && r[rs::ZENABLE] != 0).then_some(r[rs::ZFUNC]),
+        write: has_depth && r[rs::ZWRITEENABLE] != 0,
+    };
+    let blend = (r[rs::ALPHABLENDENABLE] != 0).then(|| {
+        // D3DBLEND_BOTHSRCALPHA / BOTHINVSRCALPHA set both factors.
+        let (src, dst) = match r[rs::SRCBLEND] {
+            12 => (5, 6),
+            13 => (6, 5),
+            s => (s, r[rs::DESTBLEND]),
+        };
+        let (src_alpha, dst_alpha, op_alpha) = if r[rs::SEPARATEALPHABLENDENABLE] != 0 {
+            (
+                r[rs::SRCBLENDALPHA],
+                r[rs::DESTBLENDALPHA],
+                r[rs::BLENDOPALPHA],
+            )
+        } else {
+            (src, dst, r[rs::BLENDOP])
+        };
+        Blend {
+            src,
+            dst,
+            src_alpha,
+            dst_alpha,
+            op: r[rs::BLENDOP],
+            op_alpha,
+            factor: r[rs::BLENDFACTOR],
+        }
+    });
+    let face = |func, fail, zfail, pass| StencilFace {
+        func: r[func],
+        fail: r[fail],
+        zfail: r[zfail],
+        pass: r[pass],
+    };
+    let stencil = (has_depth && r[rs::STENCILENABLE] != 0).then(|| Stencil {
+        cw: face(
+            rs::STENCILFUNC,
+            rs::STENCILFAIL,
+            rs::STENCILZFAIL,
+            rs::STENCILPASS,
+        ),
+        ccw: (r[rs::TWOSIDEDSTENCILMODE] != 0).then(|| {
+            face(
+                rs::CCW_STENCILFUNC,
+                rs::CCW_STENCILFAIL,
+                rs::CCW_STENCILZFAIL,
+                rs::CCW_STENCILPASS,
+            )
+        }),
+        reference: r[rs::STENCILREF],
+        mask: r[rs::STENCILMASK],
+        write_mask: r[rs::STENCILWRITEMASK],
+    });
+    let (bias, slope) = (r[rs::DEPTHBIAS], r[rs::SLOPESCALEDEPTHBIAS]);
+    // Either may be -0.0: only a nonzero value biases.
+    let nonzero = |b: u32| b & 0x7fff_ffff != 0;
+    PipelineKey {
+        depth,
+        blend,
+        cull: r[rs::CULLMODE],
+        color_mask: (r[rs::COLORWRITEENABLE] & 15) as u8,
+        stencil,
+        bias: (nonzero(bias) || nonzero(slope)).then_some((bias, slope)),
+    }
+}
+
+pub fn view_key(st: &State) -> ViewKey {
+    ViewKey {
+        viewport: st.viewport,
+        scissor: (st.render_states[rs::SCISSORTESTENABLE] != 0).then_some(st.scissor),
+    }
+}

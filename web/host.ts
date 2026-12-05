@@ -17,6 +17,7 @@ import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
+import { HOSTED } from "./config.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -155,7 +156,7 @@ class MessageQueue implements PadSink {
         this.finger = e.pointerId;
         this.fingerAt = [e.clientX, e.clientY];
         const pos = canvasPos(dom, e.clientX, e.clientY);
-        this.touch(() => this.pointerTo(...pos, true), 0);
+        if (this.touchLook === undefined || this.lookTapsMove) this.touch(() => this.pointerTo(...pos, true), 0);
         this.lookAt = [e.clientX, e.clientY];
         const press = setTimeout(() => {
           // (Looking (touchLook): a finger held still doesn't press; Fire is a button.)
@@ -322,6 +323,11 @@ class MessageQueue implements PadSink {
   private tap: { from: [number, number]; moved: boolean; held: boolean; press: number } | undefined;
   /** Whether a second finger on the game's canvas sends Escape. */
   secondFingerEscape = true;
+  /** While looking (touchLook), a finger that lands moves the game's cursor under it first (a cursor the
+   * game draws from motion it doesn't turn by: Deus Ex). False where that motion would turn the view
+   * (Blood Money: its cursor and camera both take DirectInput's motion): a tap then clicks where the
+   * cursor is. Set by the on-screen controls (touchui.ts). */
+  lookTapsMove = true;
   /** A finger that moves holds the left button from where it landed (Program.dragPresses), so a
    * drag drags at once (a strategy game's selection box) instead of only moving the cursor. */
   dragPresses = false;
@@ -959,7 +965,7 @@ class Host implements exe.WasmHost {
   /** ?fps: when the last frame's buffer went (or goes) back to the worker. */
   private glDue = 0;
   /** GL_STATS: frames, and ms spent running their commands. */
-  private glStats = { frames: 0, ms: 0 };
+  private glStats = { frames: 0, ms: 0, since: performance.now() };
 
   /** GL commands from the worker (host/src/wasm.rs run_gl): `len` words at `ptr`, run on the
    * game's canvas. Then the word at `busy` is cleared (and notified): the worker records the next
@@ -1025,8 +1031,15 @@ class Host implements exe.WasmHost {
       if (GL_STATS) {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {
-          this.console_write(`WebGL: page: ${(this.glStats.ms / 100).toFixed(2)} ms per frame running commands\n`);
-          this.glStats = { frames: 0, ms: 0 };
+          const w = this.webgl;
+          const tex = w?.texStats;
+          const per = (w ? `, ${Math.round(w.commands / 100)} commands and ${Math.round(w.draws / 100)} draws per frame` : "") +
+            (tex ? `; texture uploads so far: ${tex.calls}, ${(tex.bytes / 2 ** 20).toFixed(1)} MB in ${tex.ms.toFixed(0)} ms` +
+              ` (compressed: ${tex.compressed.calls}, ${(tex.compressed.bytes / 2 ** 20).toFixed(1)} MB in ${tex.compressed.ms.toFixed(1)} ms)` : "");
+          if (w) w.commands = w.draws = 0;
+          const interval = (now - this.glStats.since) / 100;
+          this.console_write(`WebGL: page: ${(this.glStats.ms / 100).toFixed(2)} ms per frame running commands${per}; ${interval.toFixed(1)} ms between frames\n`);
+          this.glStats = { frames: 0, ms: 0, since: now };
         }
       }
     }
@@ -1113,6 +1126,22 @@ const PROGRAMS = new Map<string, Program>([
     memory: [96, 256],
     env: [["THESEUS_CWD", "DUKE3D"]],
   }],
+  // Hitman: Blood Money (deusex-web/hitmanbm): the C:\ tree (game in C:\HitmanBloodMoney, with
+  // the effect store theseus-fx\ and registry.txt beside it) served from public/hbm, listed in
+  // hbm-index.json. Private: the user's own copy, never in a hosted build.
+  ...(HOSTED ? [] : [["hbm_prog", {
+    files: { index: "/hbm-index.json", base: "/hbm" },
+    // A 768 MB guest (build-wasm.sh): the highest guest top seen is 643 MB (M00 on the web). The
+    // whole memory peaked at 933 MB (M00, M01: the guest, ~20 MB of static data and the host's
+    // heap, of which the 32 MB file block cache). The maximum is what JavaScriptCore reserves
+    // (no fast memory): 1 GB, not 2, leaves room for other tabs in iOS's 16 GB cage.
+    memory: [832, 1024],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\HitmanBloodMoney\\HitmanBloodMoney.exe"],
+      ["THESEUS_CWD", "C:\\HitmanBloodMoney"],
+      ["THESEUS_REGISTRY", "C:\\HitmanBloodMoney\\registry.txt"],
+    ],
+  }] as [string, Program]]),
   ["mine", {}],
   ["basicdd", {}],
   ["winapi", {}],
@@ -1146,6 +1175,31 @@ const PROGRAMS = new Map<string, Program>([
   ["sse32", {}],
 ]);
 
+/** The WebGL 2 extensions that matter to the programs (compressed texture formats, float
+ * targets), from a throwaway context, and the GPU's name; undefined without WebGL 2. */
+function probeWebGL(): { renderer: string; extensions: string[]; compressed: Record<string, boolean> } | undefined {
+  try {
+    const gl = document.createElement("canvas").getContext("webgl2");
+    if (!gl) return undefined;
+    const all = gl.getSupportedExtensions() ?? [];
+    const extensions = all.filter((e) => /compressed_texture|color_buffer_float|float_blend|texture_float_linear/.test(e));
+    const has = (e: string) => all.includes(e);
+    const debug = gl.getExtension("WEBGL_debug_renderer_info");
+    const renderer = String(debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+    const compressed = {
+      s3tc: has("WEBGL_compressed_texture_s3tc"), s3tc_srgb: has("WEBGL_compressed_texture_s3tc_srgb"),
+      astc: has("WEBGL_compressed_texture_astc"), etc: has("WEBGL_compressed_texture_etc"),
+      etc1: has("WEBGL_compressed_texture_etc1"), bptc: has("EXT_texture_compression_bptc"),
+      rgtc: has("EXT_texture_compression_rgtc"), pvrtc: has("WEBGL_compressed_texture_pvrtc"),
+    };
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return { renderer, extensions, compressed };
+  } catch (e) {
+    console.log(`WebGL probe: ${e}`);
+    return undefined;
+  }
+}
+
 /** A program's wasm memory unless it says (Program.memory): the default 1 GB guest memory
  * (runtime/src/memory.rs) and the module's static data, and all of wasm32 as the maximum. */
 const DEFAULT_MEMORY: [number, number] = [1088, 4096];
@@ -1167,7 +1221,7 @@ async function main() {
   if (!params.has("exe")) {
     // No program named (a bookmark or home-screen icon of the bare page): a list of the games
     // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
-    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"]];
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ...(HOSTED ? [] : [["hbm_prog", "Hitman: Blood Money"] as [string, string]])];
     const keep = params.toString();
     document.body.innerHTML =
       `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +
@@ -1244,6 +1298,15 @@ async function main() {
   };
 
   const env = [...(program.env ?? [])];
+  // What this browser's WebGL offers (the worker records GL without asking the page, so it's told
+  // up front: THESEUS_WEBGL_EXT; d3d9 uploads DXT textures as they are with S3TC). Logged and
+  // sent to telemetry, so a run on a device says which compressed formats it has.
+  const webglInfo = probeWebGL();
+  if (webglInfo) {
+    env.push(["THESEUS_WEBGL_EXT", webglInfo.extensions.join(",")]);
+    console.log(`WebGL: ${webglInfo.renderer}; compressed textures: ${Object.entries(webglInfo.compressed).map(([k, v]) => `${k} ${v ? "yes" : "no"}`).join(", ")}`);
+    telemetry?.sample({ kind: "webgl", renderer: webglInfo.renderer, ...webglInfo.compressed });
+  }
   // ?res=k|native|auto: draw OpenGL at k times the program's resolution, sharper on a high-DPI
   // screen (renderscale.ts: the default is automatic on iPads, 1× elsewhere). The game's canvas
   // fills the page (index.html).

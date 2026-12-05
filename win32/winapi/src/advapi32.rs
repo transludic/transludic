@@ -34,10 +34,19 @@ mod registry {
             next: 0x5e00_0001,
             ..Default::default()
         };
-        #[cfg(not(target_family = "wasm"))]
-        if let Ok(path) = std::env::var("THESEUS_REGISTRY") {
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("THESEUS_REGISTRY {path}: {e}"));
+        if let Some(path) = host::env_var("THESEUS_REGISTRY") {
+            // A guest path (a drive letter or backslashes, e.g. on the web, where the file comes
+            // with the game's files) goes through the guest's file tree; any other is a host path.
+            let guest = path.as_bytes().get(1) == Some(&b':') || path.contains('\\');
+            let data = if guest {
+                host::fs::read(crate::kernel32::resolve_path(&path))
+            } else {
+                host::fs::read(&path)
+            };
+            let text = String::from_utf8_lossy(
+                &data.unwrap_or_else(|e| panic!("THESEUS_REGISTRY {path}: {e}")),
+            )
+            .into_owned();
             r.parse(&text);
             log::info!("registry: {} keys from {path}", r.keys.len());
         }

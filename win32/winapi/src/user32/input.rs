@@ -76,6 +76,21 @@ pub struct Mouse {
     /// Where the program's own cursor is, as far as MouseTo knows: set by MouseTo, forgotten
     /// on other motion (see MessageQueue::cursor_to).
     pub own_cursor: Option<(i32, i32)>,
+    /// The program has a DirectInput mouse acquired (dinput Acquire/Unacquire): it may draw its
+    /// cursor from the relative motion GetDeviceState reports (Hitman: Blood Money).
+    pub dinput: bool,
+    /// Motion closed off for separate GetDeviceState reads (`segment`), oldest first; the
+    /// open motion is dx/dy.
+    segments: std::collections::VecDeque<(i32, i32)>,
+    /// The buttons GetDeviceState last reported, reported again while motion that was queued
+    /// before them is still to come (`take_state`).
+    reported: [u8; MOUSE_BUTTONS],
+    /// Buttons pressed since GetDeviceState last reported the buttons as they are, so a press
+    /// held back (above) and released meanwhile is still seen once.
+    pressed: [u8; MOUSE_BUTTONS],
+    /// The read after the last segment reports the buttons held back too: the cursor rests
+    /// over its target for a read before a click (menus act on what the cursor hovered).
+    settle: bool,
 }
 
 impl Default for Mouse {
@@ -90,6 +105,11 @@ impl Default for Mouse {
             show_count: 0,
             warped: false,
             own_cursor: None,
+            dinput: false,
+            segments: Default::default(),
+            reported: [0; MOUSE_BUTTONS],
+            pressed: [0; MOUSE_BUTTONS],
+            settle: false,
         }
     }
 }
@@ -98,10 +118,41 @@ impl Mouse {
     /// Consume the accumulated relative motion, as a read of a relative-axis
     /// device does.
     pub fn take_motion(&mut self) -> (i32, i32) {
+        if let Some(motion) = self.segments.pop_front() {
+            return motion;
+        }
         let motion = (self.dx, self.dy);
         self.dx = 0;
         self.dy = 0;
         motion
+    }
+
+    /// A GetDeviceState read: the motion (one segment at a time) and the buttons. While motion
+    /// queued before a button change is still to come, the buttons stay as last reported, so a
+    /// tap clicks where its motion ends, not where a segment leaves the cursor.
+    pub fn take_state(&mut self) -> ((i32, i32), [u8; MOUSE_BUTTONS]) {
+        if let Some(motion) = self.segments.pop_front() {
+            self.settle = true;
+            return (motion, self.reported);
+        }
+        if std::mem::take(&mut self.settle) {
+            return (self.take_motion(), self.reported);
+        }
+        for i in 0..MOUSE_BUTTONS {
+            self.reported[i] = self.buttons[i] | self.pressed[i];
+        }
+        self.pressed = [0; MOUSE_BUTTONS];
+        (self.take_motion(), self.reported)
+    }
+
+    /// Close off the motion so far: GetDeviceState reports it alone, and the motion after it
+    /// at the next read.
+    pub fn segment(&mut self) {
+        if (self.dx, self.dy) != (0, 0) {
+            self.segments.push_back((self.dx, self.dy));
+            self.dx = 0;
+            self.dy = 0;
+        }
     }
 
     /// The buttons held, as host::MouseButton.
@@ -413,6 +464,7 @@ impl Input {
                 continue;
             }
             self.mouse.buttons[index] = down;
+            self.mouse.pressed[index] |= down;
             // GetAsyncKeyState(VK_LBUTTON): Red Alert holds a selection box while it says so.
             self.set_key(MOUSE_BUTTON_KEYS[index], down != 0, false);
             let sequence = self.next_sequence();

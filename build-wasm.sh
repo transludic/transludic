@@ -52,6 +52,8 @@ guest_feature() {
         dxp_prog) echo "-F runtime/guest-256m" ;;
         # Duke Nukem 3D: its heap ends near 14 MB (duke3d/NOTES.md).
         duk_prog) echo "-F runtime/guest-64m" ;;
+        # Hitman: Blood Money: its guest top reaches 643 MB (deusex-web hitmanbm/NOTES.md).
+        hbm_prog) echo "-F runtime/guest-768m" ;;
     esac
 }
 
