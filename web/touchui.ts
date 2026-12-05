@@ -1,7 +1,13 @@
 // On-screen controls for touch-only devices (an iPad or iPhone without keyboard, trackpad or
 // gamepad): a thumb stick and buttons over the game, mapped onto its keyboard and mouse input as one
 // layout per program (LAYOUTS). Touches outside the controls reach the game's canvas (host.ts), so a
-// program without a layout (an RTS, say, where taps are clicks) shows nothing.
+// program without a layout (an RTS, say, where taps are clicks) shows nothing. A program built
+// outside this repository ships its layout in its program.json (`touch`, host.ts).
+//
+// A layout without `look` (a strategy game) has no stick and touch is a mouse throughout; its
+// buttons add what a finger lacks: a `mode` button held makes taps on the game right clicks
+// (orders), `oneShot` buttons are modifiers for the next tap or strip key (Ctrl, then a group's
+// digit), and a long-press that will order when lifted (host.ts holdOrders) shows a ring.
 //
 // Two modes, switched by the Mode chip (top right):
 // - Play: the controls show; a drag on the game turns the view (mouse-look, `look` counts per
@@ -53,17 +59,32 @@ export interface TouchSink extends PadSink {
   /** Shapes a looking finger's motion (dx, dy page px at event time t, ms) before `look`: the
    * acceleration curve and the layout's `lookY`. */
   lookShape: ((dx: number, dy: number, t: number) => [number, number]) | undefined;
+  /** What a finger on the game does (host.ts MessageQueue.touchMode): set while a `mode` button is
+   * held. */
+  touchMode: "select" | "order" | "hover";
+  /** A long-press on the game armed an order at this page point, or (undefined) no longer. */
+  onTouchArmed: ((at: [number, number] | undefined) => void) | undefined;
+  /** A touch on the game sent its click or drag. */
+  onTouchClick: (() => void) | undefined;
 }
 
 /** A button: its label, what it does, where it sits. */
 export interface TouchButton {
   label: string;
-  /** While held (key, mouse button), or once per press (wheel). */
-  action: PadAction;
+  /** While held (key, mouse button), or once per press (wheel). (None: a `mode` button.) */
+  action?: PadAction;
+  /** While held, touches on the game act in this mode instead (host.ts MessageQueue.touchMode):
+   * "order", a tap is a right click (a strategy game's orders); "hover", a finger moves the cursor
+   * without pressing and clicks where it lifts. */
+  mode?: "order" | "hover";
   /** Its center, in thumbs (THUMB px) from the given corner of the safe area. */
   at: ["bl" | "br" | "tl" | "tr", number, number];
   /** A press toggles the key (crouch). */
   toggle?: boolean;
+  /** A modifier for one use: a short tap (under ONE_SHOT_MS) keeps the key down until the next tap
+   * or drag on the game or strip key has gone out (Ctrl, then a group's digit), or until it is
+   * tapped again; a longer press holds it only while down. */
+  oneShot?: boolean;
   /** Pressing it opens a menu: Mouse mode until Back or the Mode chip. */
   opens?: boolean;
   /** Bigger: the main actions under the right thumb. */
@@ -102,6 +123,13 @@ export interface TouchLayout {
   /** A row of small keys along the top, below the page's ⋯ button (Deus Ex's belt slots: the game
    * draws its belt along the bottom). */
   strip?: { label: string; key: string }[];
+  /** The strip somewhere else: this corner of it, in thumbs from that corner of the safe area
+   * (["br", 2.3, 0.15]: along the bottom, ending left of a button column on the right edge). */
+  stripAt?: TouchButton["at"];
+  /** The game's own HUD (a strategy game's sidebar), where a long-press doesn't order
+   * (Program.holdOrders, host.ts): [x0, y0, x1, y1] as fractions of the frame's width and height,
+   * or all of its height (`per`: a HUD that scales with the frame's height, whatever its width). */
+  hud?: { rect: [number, number, number, number]; per?: "frame" | "height" };
   /** Back, shown in Mouse mode after a button opened a menu: the key that closes it. */
   back?: string;
   /** Play mode's mouse-look: the program's mouse counts per page pixel a finger moves, at Look
@@ -311,6 +339,15 @@ export function lookStickOn(layout?: TouchLayout): boolean {
   } catch {}
   return window.matchMedia("(pointer: coarse)").matches && (!!layout?.lookStickTablet || Math.min(screen.width, screen.height) < 500);
 }
+/** Long-press orders (Program.holdOrders): the ⋯ menu's choice, on unless turned off. */
+const HOLD_ORDERS_KEY = "theseus-hold-orders";
+export function holdOrdersOn(): boolean {
+  try {
+    return localStorage.getItem(HOLD_ORDERS_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
 /** Sent on window when a touch setting changes in the ⋯ menu. */
 const SETTINGS_EVENT = "theseus-touch-settings";
 
@@ -479,6 +516,8 @@ export function lookStickRate(x: number, y: number, yFactor: number): [number, n
 /** Shortest press the program is sure to see (ms): a press and release in the same frame can be
  * lost under ?fps (host.ts TOUCH_STEP_MS spaces taps the same way). */
 const MIN_PRESS_MS = 50;
+/** A `oneShot` button let go within this long latches its key (ms). */
+const ONE_SHOT_MS = 250;
 
 /** A phone: a touch screen under 500 CSS px on its short side (as lookStickOn decides). */
 const PHONE = window.matchMedia("(pointer: coarse)").matches && Math.min(screen.width, screen.height) < 500;
@@ -517,15 +556,21 @@ const STYLE = `
 @media (max-height: 500px) { .touchui .strip { top: calc(env(safe-area-inset-top) + 52px); } }
 .touchui .strip .key { position: static; width: 40px; height: 34px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 14px; background: rgba(10,14,20,0.32); border: 1px solid rgba(255,255,255,0.3); }
 .touchui .strip .key.down { background: rgba(255,255,255,0.32); }
+/* The strip where the layout puts it (stripAt), not centred under the top. */
+.touchui .strip.placed { left: auto; top: auto; transform: none; }
+/* A long-press that will order when it lifts: a ring at the finger. */
+.touchui .ring { display: none; pointer-events: none; width: ${THUMB * 1.4}px; height: ${THUMB * 1.4}px; margin: -${THUMB * 0.7}px; border-radius: 50%; border: 3px solid rgba(140,200,255,0.9); background: rgba(140,200,255,0.12); box-shadow: 0 0 8px rgba(0,0,0,0.5); }
+.touchui .ring.on { display: block; }
 .touchui.hidden > :not(.keep) { display: none; }
 /* A phone: the buttons behind More show while it's on; Enter only in Mouse mode. */
 .touchui:not(.more-open) > .btn.more { display: none; }
 .touchui:not(.hidden) > .mouseonly { display: none; }
 .touchui:not(.hidden) > .back { display: none; }
 /* Mouse mode (a menu up): Back, Mode and Keyboard sit bottom left, clear of the game's menus
-   (a game's tab bars and Exit along the top of the screen). */
-.touchui.hidden > .mode { top: auto !important; right: auto !important; left: calc(env(safe-area-inset-left) + ${THUMB * 0.25}px) !important; bottom: calc(env(safe-area-inset-bottom) + ${THUMB}px) !important; }
-.touchui.hidden > .kbd { top: auto !important; right: auto !important; left: calc(env(safe-area-inset-left) + ${THUMB * 0.25}px) !important; bottom: calc(env(safe-area-inset-bottom) + ${THUMB * 1.7}px) !important; }
+   (a game's tab bars and Exit along the top of the screen). Not for a layout without look
+   (.fixed: the chip only shows and hides the controls, so it stays put). */
+.touchui.hidden:not(.fixed) > .mode { top: auto !important; right: auto !important; left: calc(env(safe-area-inset-left) + ${THUMB * 0.25}px) !important; bottom: calc(env(safe-area-inset-bottom) + ${THUMB}px) !important; }
+.touchui.hidden:not(.fixed) > .kbd { top: auto !important; right: auto !important; left: calc(env(safe-area-inset-left) + ${THUMB * 0.25}px) !important; bottom: calc(env(safe-area-inset-bottom) + ${THUMB * 1.7}px) !important; }
 /* The soft keyboard's text field: focusable, not seen. 16px, or iOS zooms the page to it. */
 .touchui-input { position: fixed; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; font-size: 16px; border: 0; padding: 0; z-index: -1; }
 `;
@@ -573,7 +618,9 @@ export class TouchControls {
     this.sink.touchLook = on && this.layout.look ? this.layout.look * lookSpeed() : undefined;
     const curve = new LookCurve(this.layout.lookY ?? 1);
     this.sink.lookShape = on && this.layout.look ? (dx, dy, t) => curve.shape(dx, dy, t) : undefined;
-    if (this.modeChip) this.modeChip.textContent = on ? "Mode: Play" : "Mode: Mouse";
+    // (Without `look`, touch is a mouse in both modes: the chip only shows and hides the controls.)
+    const labels = this.layout.look ? ["Mode: Play", "Mode: Mouse"] : ["Controls: on", "Controls: off"];
+    if (this.modeChip) this.modeChip.textContent = labels[on ? 0 : 1]!;
   }
 
   private show() {
@@ -581,7 +628,7 @@ export class TouchControls {
     const style = document.createElement("style");
     style.textContent = STYLE;
     document.head.appendChild(style);
-    this.root.className = "touchui";
+    this.root.className = this.layout.look ? "touchui" : "touchui fixed";
     if (this.layout.stick) this.addStick(this.layout.stick);
     if (this.layout.lookStick && this.layout.look) this.addLookStick();
     for (const b of this.layout.buttons) this.addButton(b);
@@ -600,7 +647,8 @@ export class TouchControls {
     };
     placeButtons();
     window.addEventListener(SETTINGS_EVENT, placeButtons);
-    if (this.layout.strip) this.addStrip(this.layout.strip);
+    if (this.layout.strip) this.addStrip(this.layout.strip, this.layout.stripAt);
+    this.addRing();
     if (this.layout.back) {
       const back = this.chip("‹ Back", ["bl", 0.25, 0.3]);
       back.classList.add("keep", "back");
@@ -658,10 +706,16 @@ export class TouchControls {
     this.root.appendChild(el);
     let finger: number | undefined;
     let at: [number, number] = [0, 0];
+    let downAt = 0;
     el.addEventListener("pointerdown", (e) => {
       e.preventDefault();
-      el.setPointerCapture(e.pointerId);
-      if (b.toggle) {
+      capture(el, e.pointerId);
+      if (b.mode) {
+        el.classList.add("down");
+        this.sink.touchMode = b.mode;
+      } else if (!b.action) {
+        return;
+      } else if (b.toggle) {
         const on = !el.classList.contains("on");
         el.classList.toggle("on", on);
         this.act(b.action, on);
@@ -670,13 +724,16 @@ export class TouchControls {
         this.setPlaying(false);
         this.act(b.action, true);
         this.act(b.action, false);
+      } else if (b.oneShot && this.latched.has(el)) {
+        // Latched, and tapped again: let go.
+        this.unlatch(el);
       } else {
         el.classList.add("down");
         this.act(b.action, true);
-        [finger, at] = [e.pointerId, [e.clientX, e.clientY]];
+        [finger, at, downAt] = [e.pointerId, [e.clientX, e.clientY], performance.now()];
       }
     });
-    if (b.aim) {
+    if (b.aim && b.action) {
       const curve = new LookCurve(this.layout.lookY ?? 1);
       el.addEventListener("pointermove", (e) => {
         if (e.pointerId !== finger || this.sink.touchLook === undefined) return;
@@ -688,16 +745,52 @@ export class TouchControls {
       finger = undefined;
       if (!el.classList.contains("down")) return;
       el.classList.remove("down");
-      this.act(b.action, false);
+      if (b.mode) this.sink.touchMode = "select";
+      else if (b.oneShot && b.action && performance.now() - downAt < ONE_SHOT_MS) {
+        // A short tap: the key stays down for the next tap on the game or strip key.
+        el.classList.add("on");
+        this.latched.set(el, b.action);
+      } else if (b.action) this.act(b.action, false);
     };
     el.addEventListener("pointerup", up);
     el.addEventListener("pointercancel", up);
     el.addEventListener("lostpointercapture", up);
   }
 
-  private addStrip(keys: NonNullable<TouchLayout["strip"]>) {
+  /** `oneShot` buttons latched (their keys down), by element. */
+  private latched = new Map<HTMLElement, PadAction>();
+  private unlatch(el: HTMLElement) {
+    const action = this.latched.get(el);
+    if (!action) return;
+    this.latched.delete(el);
+    el.classList.remove("on");
+    this.act(action, false);
+  }
+  /** The latched modifiers' use has gone to the game: let them go. */
+  private unlatchAll() {
+    for (const el of [...this.latched.keys()]) this.unlatch(el);
+  }
+
+  /** The ring at a long-press that has armed an order (host.ts MessageQueue.holdOrders). It shows
+   * in either mode (`keep`): long-presses order whether or not the controls show. */
+  private addRing() {
+    const ring = document.createElement("div");
+    ring.className = "ring keep";
+    this.root.appendChild(ring);
+    this.sink.onTouchArmed = (at) => {
+      ring.classList.toggle("on", at !== undefined);
+      if (at) [ring.style.left, ring.style.top] = [`${at[0]}px`, `${at[1]}px`];
+    };
+    if (this.layout.buttons.some((b) => b.oneShot)) this.sink.onTouchClick = () => this.unlatchAll();
+  }
+
+  private addStrip(keys: NonNullable<TouchLayout["strip"]>, at?: TouchButton["at"]) {
     const row = document.createElement("div");
     row.className = "strip";
+    if (at) {
+      row.classList.add("placed");
+      place(row, at);
+    }
     for (const k of keys) {
       const el = document.createElement("div");
       el.className = "key";
@@ -707,6 +800,8 @@ export class TouchControls {
         el.classList.add("down");
         this.act({ key: k.key }, true);
         this.act({ key: k.key }, false);
+        // (After the key's own release, which waits out its least press: see act.)
+        if (this.latched.size) setTimeout(() => this.unlatchAll(), Math.max(MIN_PRESS_MS, this.layout.press ?? 0) + 40);
         setTimeout(() => el.classList.remove("down"), 120);
       });
       row.appendChild(el);
@@ -1080,6 +1175,9 @@ export class TouchControls {
     this.releaseStick();
     for (const button of this.mouseHeld) this.sink.mouse(button, false);
     this.mouseHeld.clear();
+    // (Latched keys were among the held ones.)
+    this.latched.clear();
+    this.sink.touchMode = "select";
     for (const el of this.root.querySelectorAll(".btn.down, .btn.on")) el.classList.remove("down", "on");
   }
 }
@@ -1110,6 +1208,14 @@ export function charKey(ch: string): [string, boolean] | undefined {
   return undefined;
 }
 
+/** Pointer capture, where the pointer is a real one (a test's made-up events have none to
+ * capture, and setPointerCapture throws for them). */
+function capture(el: Element, pointerId: number) {
+  try {
+    el.setPointerCapture(pointerId);
+  } catch {}
+}
+
 /** A tap on the game's canvas at page point `at`, as the finger's own would have been (host.ts:
  * the cursor goes there and clicks). */
 function tapGame(at: [number, number], pointerId: number) {
@@ -1120,14 +1226,17 @@ function tapGame(at: [number, number], pointerId: number) {
   canvas.dispatchEvent(new PointerEvent("pointerup", { ...init, buttons: 0 }));
 }
 
-/** The touch controls' settings for the page's menu (menu.ts), for a program with a layout: Look
- * speed (a layout that looks), Stick: strafe / turn (a stick with turn keys), Floating stick. */
-export function touchSettings(program: string): HTMLElement | undefined {
-  const layout = LAYOUTS[program];
-  if (!layout) return undefined;
+/** The touch controls' settings for the page's menu (menu.ts), for a program's layout (if it has
+ * one): Look speed (a layout that looks), Stick: strafe / turn (a stick with turn keys), Floating
+ * stick; and Long-press orders, for a program with `holdOrders` (host.ts). */
+export function touchSettings(layout: TouchLayout | undefined, holdOrders = false): HTMLElement | undefined {
+  layout ??= { buttons: [] };
   const wrap = document.createElement("div");
   if (layout.look) wrap.append(lookSlider());
   const changed = () => window.dispatchEvent(new Event(SETTINGS_EVENT));
+  if (holdOrders) {
+    wrap.append(choice("Long-press orders", HOLD_ORDERS_KEY, [["1", "On (hold a finger still, lift: right click)"], ["0", "Off"]], holdOrdersOn() ? "1" : "0", changed));
+  }
   if (layout.stick?.turn) {
     wrap.append(choice("Stick: strafe / turn", STICK_TURN_KEY, [["strafe", "Strafe (a drag on the game turns)"], ["turn", "Turn"]], stickTurns() ? "turn" : "strafe", changed));
   }
