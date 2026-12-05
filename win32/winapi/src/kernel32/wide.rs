@@ -8,7 +8,7 @@ use runtime::Context;
 
 use super::file::{
     CreationDisposition, FindEntry, FindHandle, create_file, current_dir_win, find_entries,
-    resolve_path,
+    resolve_path, resolve_real,
 };
 use super::{Object, io_error_code, lock, set_last_error};
 use crate::Ptr;
@@ -60,7 +60,7 @@ pub fn GetCurrentDirectoryW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 pub fn SetCurrentDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
     ok_or_error(
-        host::fs::set_current_dir(&resolve_path(&name)),
+        host::fs::set_current_dir(&resolve_real(&name)),
         "SetCurrentDirectoryW",
         &name,
     )
