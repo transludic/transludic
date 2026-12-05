@@ -191,8 +191,13 @@ impl Mouse {
     /// Whether the program draws its own cursor from relative motion: it hid the system
     /// cursor and re-centers it (SetCursorPos), reading how far each WM_MOUSEMOVE is from
     /// there, as UE1's WinDrv does while it has the mouse captured.
+    /// THESEUS_CURSOR_ABSOLUTE=1 says the program doesn't, although it looks so: StarCraft hides
+    /// the system cursor and centers it once, then draws its own at each WM_MOUSEMOVE's position.
     pub fn drives_own(&self) -> bool {
-        self.show_count < 0 && self.warped
+        static ABSOLUTE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            host::env_var("THESEUS_CURSOR_ABSOLUTE").as_deref() == Some("1")
+        });
+        self.show_count < 0 && self.warped && !*ABSOLUTE
     }
 
     /// Move the tracked cursor without generating relative motion, so a
