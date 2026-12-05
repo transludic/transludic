@@ -583,17 +583,54 @@ mod mem {
         })
     }
 
+    impl MemFs {
+        /// The files' and created directories' paths inside the directory with `prefix`
+        /// (dir_prefix), each file with its contents.
+        fn under<'a>(
+            &'a self,
+            prefix: &'a str,
+        ) -> impl Iterator<Item = (&'a str, Option<&'a Content>)> + 'a {
+            use std::ops::Bound::{Included, Unbounded};
+            let from = (Included(prefix), Unbounded);
+            let files = (self.files.range::<str, _>(from))
+                .take_while(move |(k, _)| k.starts_with(prefix))
+                .map(|(k, c)| (k.as_str(), Some(c)));
+            let dirs = (self.dirs.range::<str, _>(from))
+                .take_while(move |k| k.starts_with(prefix))
+                .map(|k| (k.as_str(), None));
+            files.chain(dirs)
+        }
+
+        /// Whether `dir` (normalized) is a directory: the root, created, or holding something.
+        fn is_dir(&self, dir: &str) -> bool {
+            dir == "/" || self.dirs.contains(dir) || self.under(&dir_prefix(dir)).next().is_some()
+        }
+
+        /// `path` (normalized) went away: its directory stays, as it would on a disk, though no
+        /// file is left in it to imply it.
+        fn keep_parent(&mut self, path: &str) {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                if !parent.is_empty() {
+                    self.dirs.insert(parent.to_string());
+                }
+            }
+        }
+    }
+
     pub fn read_dir(path: &Path) -> Result<Vec<DirEntry>> {
         let dir = normalize(path);
         let prefix = dir_prefix(&dir);
+        let fs = fs();
+        let fs = fs.as_ref().unwrap();
+        if !fs.is_dir(&dir) || fs.files.contains_key(&dir) {
+            return Err(not_found());
+        }
         let mut entries: BTreeMap<String, DirEntry> = BTreeMap::new();
-        for (path, data) in &fs().as_ref().unwrap().files {
-            let Some(rest) = path.strip_prefix(&prefix) else {
-                continue;
-            };
-            match rest.split_once('/') {
+        for (path, content) in fs.under(&prefix) {
+            let rest = &path[prefix.len()..];
+            match (rest.split_once('/'), content) {
                 // A file directly in this directory.
-                None => {
+                (None, Some(data)) => {
                     entries.insert(
                         rest.to_string(),
                         DirEntry {
@@ -603,8 +640,10 @@ mod mem {
                         },
                     );
                 }
-                // Something deeper: the first component is a subdirectory.
-                Some((name, _)) => {
+                // A created directory directly in this one, or something deeper: the first
+                // component is a subdirectory.
+                _ => {
+                    let name = rest.split('/').next().unwrap();
                     entries.entry(name.to_string()).or_insert_with(|| DirEntry {
                         name: name.to_string(),
                         is_dir: true,
@@ -613,15 +652,21 @@ mod mem {
                 }
             }
         }
-        if entries.is_empty() {
-            return Err(not_found());
-        }
+        // (An empty directory lists nothing.)
         Ok(entries.into_values().collect())
     }
 
     pub fn remove_file(path: &Path) -> Result<()> {
         let path = normalize(path);
-        let removed = fs().as_mut().unwrap().files.remove(&path);
+        let removed = {
+            let mut fs = fs();
+            let fs = fs.as_mut().unwrap();
+            let removed = fs.files.remove(&path);
+            if removed.is_some() {
+                fs.keep_parent(&path);
+            }
+            removed
+        };
         match removed {
             Some(_) => {
                 page::forget_file(&path);
@@ -643,22 +688,17 @@ mod mem {
 
     pub fn exists(path: &Path) -> bool {
         let path = normalize(path);
-        // The root is always there, even before anything is mounted.
-        if path == "/" {
-            return true;
-        }
         let fs = fs();
-        let files = &fs.as_ref().unwrap().files;
-        // Either a file, or a directory that has something in it or was created.
-        let prefix = dir_prefix(&path);
-        files.contains_key(&path)
-            || fs.as_ref().unwrap().dirs.contains(&path)
-            || files.keys().any(|key| key.starts_with(&prefix))
+        let fs = fs.as_ref().unwrap();
+        // A file, or a directory (the root is always there, even before anything is mounted).
+        fs.files.contains_key(&path) || fs.is_dir(&path)
     }
 
     pub fn is_dir(path: &Path) -> bool {
         let p = normalize(path);
-        exists(path) && !fs().as_ref().unwrap().files.contains_key(&p)
+        let fs = fs();
+        let fs = fs.as_ref().unwrap();
+        fs.is_dir(&p) && !fs.files.contains_key(&p)
     }
 
     pub fn create_dir(path: &Path) -> Result<()> {
@@ -675,20 +715,20 @@ mod mem {
 
     pub fn remove_dir(path: &Path) -> Result<()> {
         let p = normalize(path);
-        let prefix = dir_prefix(&p);
         let mut fs = fs();
         let fs = fs.as_mut().unwrap();
-        if fs.files.keys().any(|k| k.starts_with(&prefix)) {
+        // (A directory known only by its files is in `dirs` once they are gone, see keep_parent.)
+        if p == "/" || fs.files.contains_key(&p) || !fs.is_dir(&p) {
+            return Err(not_found());
+        }
+        if fs.under(&dir_prefix(&p)).next().is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "directory not empty",
             ));
         }
-        if fs.dirs.remove(&p) {
-            Ok(())
-        } else {
-            Err(not_found())
-        }
+        fs.dirs.remove(&p);
+        Ok(())
     }
 
     pub fn rename(from: &Path, to: &Path) -> Result<()> {
@@ -700,7 +740,9 @@ mod mem {
         }
         let mut fs = fs();
         let fs = fs.as_mut().unwrap();
-        fs.files.remove(&from);
+        if fs.files.remove(&from).is_some() {
+            fs.keep_parent(&from);
+        }
         fs.files.insert(to, content);
         Ok(())
     }
@@ -812,5 +854,62 @@ mod tests {
         let new = "/t_open_always/new.ini";
         drop(open(new, |o| o.read(true).create(true)).unwrap());
         assert_eq!(page_len(new), Some(0));
+    }
+
+    fn names(dir: &str) -> Vec<(String, bool)> {
+        let mut v: Vec<_> = mem::read_dir(Path::new(dir))
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Listings include created directories, and an empty directory lists nothing.
+    #[test]
+    fn read_dir_lists_created_dirs() {
+        let d = "/t_read_dir";
+        mem::mount(&format!("{d}/a.txt"), vec![1, 2, 3]);
+        mem::create_dir(Path::new(&format!("{d}/Save"))).unwrap();
+        mem::create_dir(Path::new(&format!("{d}/Save/Current"))).unwrap();
+        assert_eq!(
+            names(d),
+            [("Save".to_string(), true), ("a.txt".to_string(), false)]
+        );
+        assert_eq!(names(&format!("{d}/Save")), [("Current".to_string(), true)]);
+        assert!(names(&format!("{d}/Save/Current")).is_empty());
+        assert!(mem::read_dir(Path::new(&format!("{d}/missing"))).is_err());
+        assert!(mem::read_dir(Path::new(&format!("{d}/a.txt"))).is_err());
+        // A directory with created directories in it, but no files, exists.
+        let deep = "/t_read_dir_deep";
+        mem::create_dir(Path::new(&format!("{deep}/x"))).unwrap();
+        assert!(mem::is_dir(Path::new(deep)));
+        assert_eq!(names(deep), [("x".to_string(), true)]);
+    }
+
+    /// A directory known only by its files (as every one is after a reload) stays when they are
+    /// deleted, and can then be removed; created directories in it count against removing it.
+    #[test]
+    fn remove_dir_after_its_files() {
+        let d = "/t_remove_dir/Save";
+        mem::mount(&format!("{d}/one.sav"), vec![1]);
+        mount_page_file(&format!("{d}/two.sav"), 10, 0);
+        assert!(mem::remove_dir(Path::new(d)).is_err()); // not empty
+        mem::remove_file(Path::new(&format!("{d}/one.sav"))).unwrap();
+        mem::rename(
+            Path::new(&format!("{d}/two.sav")),
+            Path::new("/t_remove_dir/two.sav"),
+        )
+        .unwrap();
+        assert!(mem::is_dir(Path::new(d)));
+        assert!(names(d).is_empty());
+        mem::create_dir(Path::new(&format!("{d}/sub"))).unwrap();
+        assert!(mem::remove_dir(Path::new(d)).is_err()); // not empty
+        mem::remove_dir(Path::new(&format!("{d}/sub"))).unwrap();
+        mem::remove_dir(Path::new(d)).unwrap();
+        assert!(!mem::exists(Path::new(d)));
+        assert!(mem::remove_dir(Path::new(d)).is_err());
+        assert!(mem::is_dir(Path::new("/t_remove_dir")));
     }
 }
