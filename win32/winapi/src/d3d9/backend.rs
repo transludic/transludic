@@ -198,6 +198,12 @@ struct Tex {
     levels: u32,
 }
 
+enum Trash {
+    Texture(Texture),
+    Framebuffer(Framebuffer),
+    Program(Program),
+}
+
 /// One vertex or pixel half of a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum VsHalf {
@@ -239,6 +245,8 @@ pub struct Backend {
     /// The size of the render target drawn to now.
     rt_size: (u32, u32),
     frame: Vec<u8>,
+    /// GL objects of freed Direct3D objects, deleted on the context's thread.
+    trash: Vec<Trash>,
     palette: [[u8; 4]; 256],
 }
 
@@ -295,6 +303,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             enabled: 0,
             rt_size: (w, h),
             frame: Vec::new(),
+            trash: Vec::new(),
             palette: [[255; 4]; 256],
             r,
         })
@@ -320,15 +329,25 @@ fn with<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
     }
     #[cfg(target_family = "wasm")]
     let _ = ctx;
+    for t in std::mem::take(&mut b.trash) {
+        unsafe {
+            match t {
+                Trash::Texture(x) => b.r.gl.delete_texture(x),
+                Trash::Framebuffer(x) => b.r.gl.delete_framebuffer(x),
+                Trash::Program(x) => b.r.gl.delete_program(x),
+            }
+        }
+    }
     Some(f(b))
 }
 
-/// An object was freed: drop what stands for it.
+/// An object was freed: drop what stands for it (its GL objects go when the context's thread
+/// next draws: this may run on any thread).
 pub fn forget(this: u32) {
     let mut g = BACKEND.lock().unwrap();
     let Some(b) = g.as_mut() else { return };
     if let Some(t) = b.textures.remove(&this) {
-        unsafe { b.r.gl.delete_texture(t.tex) };
+        b.trash.push(Trash::Texture(t.tex));
         let stale: Vec<_> = b
             .fbos
             .keys()
@@ -339,7 +358,7 @@ pub fn forget(this: u32) {
             .collect();
         for k in stale {
             if let Some(f) = b.fbos.remove(&k) {
-                unsafe { b.r.gl.delete_framebuffer(f) };
+                b.trash.push(Trash::Framebuffer(f));
             }
         }
     }
@@ -354,7 +373,7 @@ pub fn forget(this: u32) {
         .collect();
     for k in stale {
         if let Some(p) = b.programs.remove(&k) {
-            unsafe { b.r.gl.delete_program(p.program) };
+            b.trash.push(Trash::Program(p.program));
         }
     }
 }
@@ -2093,7 +2112,11 @@ pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
 
 /// Present a back buffer: copy it, flipped to GL's orientation, into the frame the window
 /// shows, and show it (natively the frame before, read back without waiting).
-pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) {
+/// A frame read back for the window (native), shown with `show` once the device state is
+/// unlocked: showing it may hand the turn to another guest thread (gil.rs).
+pub type Frame = Option<(Vec<u8>, u32, u32)>;
+
+pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
     let frame = with(ctx, |b| {
         let (fb, (w, h)) = b.framebuffer(ctx, st, [backbuffer, 0, 0, 0], 0)?;
         let frame_fbo = b.r.frame_fbo();
@@ -2136,6 +2159,11 @@ pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) {
         }
     })
     .flatten();
+    frame
+}
+
+/// Show a frame `present` returned (no lock may be held).
+pub fn show(ctx: &mut Context, frame: Frame) {
     if let Some((frame, w, h)) = frame {
         crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
         let mut g = BACKEND.lock().unwrap();

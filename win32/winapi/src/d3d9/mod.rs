@@ -1684,8 +1684,9 @@ pub mod IDirect3DDevice9 {
         st.chain_presents = 0;
         if !chained {
             let bb = st.backbuffer;
-            backend::present(ctx, &mut st, bb);
+            let frame = backend::present(ctx, &mut st, bb);
             drop(st);
+            backend::show(ctx, frame);
             frame_done(ctx);
         }
         S_OK
@@ -3873,8 +3874,9 @@ pub mod IDirect3DSwapChain9 {
             return D3DERR_INVALIDCALL;
         };
         st.chain_presents = 1;
-        backend::present(ctx, &mut st, bb);
+        let frame = backend::present(ctx, &mut st, bb);
         drop(st);
+        backend::show(ctx, frame);
         frame_done(ctx);
         S_OK
     }
