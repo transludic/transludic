@@ -513,6 +513,7 @@ pub fn D3DXCreateEffect(
 
 /// An effect compiler: what CompileEffect needs.
 struct Compiler {
+    refs: u32,
     source: Vec<u8>,
     key: String,
 }
@@ -553,7 +554,14 @@ pub fn D3DXCreateEffectCompiler(
         .lock()
         .unwrap()
         .get_or_insert_with(HashMap::new)
-        .insert(c, Compiler { source, key });
+        .insert(
+            c,
+            Compiler {
+                refs: 1,
+                source,
+                key,
+            },
+        );
     ctx.memory.write::<u32>(ppCompiler, c);
     S_OK
 }
@@ -647,25 +655,38 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, out: u32) -> u32 {
         note("ID3DXEffectCompiler::QueryInterface");
+        ID3DXEffectCompiler::AddRef(ctx, this);
         ctx.memory.write::<u32>(out, this);
         S_OK
     }
 
     /// ULONG ()
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXEffectCompiler::AddRef");
-        1
+        let mut g = COMPILERS.lock().unwrap();
+        match g.as_mut().and_then(|m| m.get_mut(&this)) {
+            Some(c) => {
+                c.refs += 1;
+                c.refs
+            }
+            None => 0,
+        }
     }
 
     /// ULONG ()
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXEffectCompiler::Release");
-        if let Some(m) = COMPILERS.lock().unwrap().as_mut() {
+        let mut g = COMPILERS.lock().unwrap();
+        let Some(m) = g.as_mut() else { return 0 };
+        let Some(c) = m.get_mut(&this) else { return 0 };
+        c.refs = c.refs.saturating_sub(1);
+        let refs = c.refs;
+        if refs == 0 {
             m.remove(&this);
         }
-        0
+        refs
     }
 
     /// HRESULT (D3DXEFFECT_DESC* desc)
@@ -1294,6 +1315,7 @@ pub mod ID3DXBuffer {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, out: u32) -> u32 {
         note("ID3DXBuffer::QueryInterface");
+        ID3DXBuffer::AddRef(ctx, this);
         ctx.memory.write::<u32>(out, this);
         S_OK
     }
