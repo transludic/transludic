@@ -496,8 +496,28 @@ pub enum CallTarget<'b> {
     Code(u32),
 }
 
+/// TC_HOOK=<hex address>[,...]: the functions that get an entry hook (gen_hook).
+pub fn is_hooked(addr: u32) -> bool {
+    static HOOKED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    HOOKED
+        .get_or_init(|| {
+            std::env::var("TC_HOOK")
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .contains(&addr)
+}
+
 pub fn resolve_call(blocks: &HashMap<u32, Block>, mut t: u32) -> CallTarget<'_> {
     for _ in 0..4 {
+        // A hooked thunk is called as it is, for its hook to run.
+        if is_hooked(t) {
+            break;
+        }
         let Some(BlockType::Instrs(instrs)) = blocks.get(&t).map(|b| &b.ty) else {
             break;
         };
@@ -2009,10 +2029,7 @@ impl<'a> CodeGen<'a> {
     /// of the function if one is registered, or a benchmark / differential test. ctx holds
     /// every register here (callers store their dirty ones before a call).
     fn gen_hook(&mut self, f: &Func) {
-        if std::env::var("TC_HOOK").is_ok_and(|v| {
-            v.split(',')
-                .any(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16) == Ok(f.entry))
-        }) {
+        if is_hooked(f.entry) {
             let e = f.entry;
             self.line(format!(
                 "if entry == {e:#x} {{ if let Some(r) = entry_hook(ctx, {e:#x}) {{ return r; }} }}"
