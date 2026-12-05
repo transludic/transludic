@@ -3,8 +3,8 @@
 // - Every response it passes on gets COOP/COEP (and CORP), so the page is cross-origin isolated
 //   (SharedArrayBuffer) even on a server that doesn't send them, and offline.
 // - The page, scripts, styles, the programs' wasm and file indexes are kept in the Cache API as
-//   they load, by URL without the query (offline.ts cacheKey): the network first (so a new build
-//   is used as soon as it's there), the cache when the network fails.
+//   they load, by URL (the page's without the query, offline.ts cacheKey): the network first (so a
+//   new build is used as soon as it's there), the cache when the network fails.
 // - Game files (?v=<hash or size>, opfs.ts; any other origin's file that isn't a module, wasm or
 //   index) and Range requests are passed through untouched: the file worker keeps those in OPFS
 //   ("Download for offline").
@@ -22,9 +22,11 @@ function isGameFile(url) {
   return v !== null && /^([0-9a-f]{16}|\d+)$/.test(v) && !/\.(js|mjs|ts|wasm|json|css|html|webmanifest)$/.test(url.pathname);
 }
 
-function cacheKey(url) {
+/** offline.ts cacheKey: a page navigation's URL without the query (the page is the same page for
+ * every ?exe=...), anything else's whole. */
+function cacheKey(url, navigation) {
   const u = new URL(url);
-  u.search = "";
+  if (navigation) u.search = "";
   u.hash = "";
   return u.href;
 }
@@ -40,7 +42,7 @@ function isolated(response) {
 }
 
 async function answer(request) {
-  const key = cacheKey(request.url);
+  const key = cacheKey(request.url, request.mode === "navigate");
   try {
     const response = await fetch(request);
     // Kept: whole, readable answers (same origin, or CORS from the data server), not the dev
