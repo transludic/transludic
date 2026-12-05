@@ -60,7 +60,13 @@ impl Default for Pit {
 }
 
 fn pit_now() -> u64 {
-    host::host().time_ns() as u64 * PIT_HZ / 1_000_000_000
+    ns_to_pit(host::host().time_ns())
+}
+
+/// Nanoseconds to PIT ticks, without overflow: `ns * PIT_HZ` itself overflows a u64 after
+/// about 4.3 hours (which stopped IRQ0 for good).
+fn ns_to_pit(ns: u64) -> u64 {
+    (ns as u128 * PIT_HZ as u128 / 1_000_000_000) as u64
 }
 
 impl Pit {
@@ -82,7 +88,7 @@ impl Pit {
                 if v >> 6 == 0 {
                     if (v >> 4) & 3 == 0 {
                         // Latch the counter.
-                        let elapsed = (pit_now() - self.last) % self.divisor as u64;
+                        let elapsed = pit_now().saturating_sub(self.last) % self.divisor as u64;
                         self.latch = Some((self.divisor as u64 - elapsed) as u16);
                         self.latch_hi = false;
                     } else {
@@ -99,7 +105,7 @@ impl Pit {
             return 0;
         }
         let v = self.latch.unwrap_or_else(|| {
-            let elapsed = (pit_now() - self.last) % self.divisor as u64;
+            let elapsed = pit_now().saturating_sub(self.last) % self.divisor as u64;
             (self.divisor as u64 - elapsed) as u16
         });
         if self.latch_hi {
@@ -115,13 +121,16 @@ impl Pit {
     /// Whether a tick is due; consumes it. A backlog of more than a few ticks (the program was
     /// stopped, or interrupts were off) is dropped rather than delivered in a burst.
     fn tick_due(&mut self) -> bool {
-        let now = pit_now();
+        self.tick_due_at(pit_now())
+    }
+
+    fn tick_due_at(&mut self, now: u64) -> bool {
         let d = self.divisor as u64;
         if now < self.last + d {
             return false;
         }
         if now > self.last + 8 * d {
-            self.last = now - d;
+            self.last = now.saturating_sub(d);
         }
         self.last += d;
         self.delivered += d;
@@ -567,5 +576,47 @@ fn trace_shot(vga: &super::vga::Vga, memory: &Memory, first: u32, frame: u64) {
             format!("{dir}/f{frame:06}-v{first:05}.ppm"),
             vga.ppm(memory),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ns_to_pit_no_overflow() {
+        // The old product overflowed at ~4.3 h; check far beyond it, and that it agrees with it
+        // below.
+        assert_eq!(ns_to_pit(0), 0);
+        assert_eq!(ns_to_pit(1_000_000_000), PIT_HZ);
+        let small = 3_600_000_000_000u64; // 1 h
+        assert_eq!(ns_to_pit(small), small * PIT_HZ / 1_000_000_000);
+        let five_h = 5 * 3_600_000_000_000u64;
+        assert!(five_h.checked_mul(PIT_HZ).is_none());
+        assert_eq!(ns_to_pit(five_h), 5 * 3600 * PIT_HZ);
+        let year = 365 * 24 * 3_600_000_000_000u64;
+        assert_eq!(ns_to_pit(year), 365 * 24 * 3600 * PIT_HZ);
+        // Monotonic across the old overflow point.
+        let edge = u64::MAX / PIT_HZ;
+        assert!(ns_to_pit(edge + 1) >= ns_to_pit(edge));
+    }
+
+    #[test]
+    fn ticks_continue_past_old_overflow() {
+        // A 120 Hz timer keeps ticking at a faked host time of 5 h (and on past the point where
+        // the old product wrapped to small values).
+        let mut pit = Pit {
+            divisor: 9943,
+            ..Default::default()
+        };
+        let start = 5 * 3_600_000_000_000u64;
+        let mut ticks = 0;
+        for ms in 0..1000u64 {
+            if pit.tick_due_at(ns_to_pit(start + ms * 1_000_000)) {
+                ticks += 1;
+            }
+        }
+        // The first call drops the backlog; then ~120 in the second.
+        assert!((118..=122).contains(&ticks), "{ticks}");
     }
 }
