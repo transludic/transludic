@@ -472,16 +472,23 @@ pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     let msg = lpMsg.read(&ctx.memory).unwrap();
     let hwnd = msg.hwnd.to_raw();
-    if state().windows.borrow().windows.contains_key(&hwnd) {
-        return super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam);
-    }
-    let wndproc = state().wndclass.borrow().as_ref().unwrap().wndproc.clone();
-    // WNDPROC
-    ctx.call_guest(
-        wndproc,
-        &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
-    );
-    0
+    let ret = if state().windows.borrow().windows.contains_key(&hwnd) {
+        super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
+    } else {
+        let wndproc = state().wndclass.borrow().as_ref().unwrap().wndproc.clone();
+        // WNDPROC
+        ctx.call_guest(
+            wndproc,
+            &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
+        );
+        0
+    };
+    // A message loop that always has a message to dispatch never reaches PeekMessage's own
+    // yield, so it would starve a worker thread the main thread is waiting on. Hand over here
+    // too. Self-gating: yields only when another thread is waiting (WAITING>0), a cheap atomic
+    // load otherwise.
+    crate::gil::yield_now();
+    ret
 }
 
 #[win32_derive::dllexport]

@@ -29,7 +29,11 @@ const SLACK: usize = 64;
 /// The guest's memory: 1 GB unless the program is built with a `guest-<n>m` feature (build-wasm.sh
 /// picks one per program). On wasm it is a static array of this size (below), part of the memory
 /// the page must create (web/host.ts); natively the bound of the addresses handed out.
-pub const GUEST_SIZE: usize = if cfg!(feature = "guest-1g") {
+pub const GUEST_SIZE: usize = if cfg!(feature = "guest-3g") {
+    3 << 30
+} else if cfg!(feature = "guest-2g") {
+    2 << 30
+} else if cfg!(feature = "guest-1g") {
     1 << 30
 } else if cfg!(feature = "guest-512m") {
     512 << 20
