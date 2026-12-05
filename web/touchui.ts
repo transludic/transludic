@@ -118,12 +118,15 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   // Unreal Tournament, its default bindings (User.ini, [Engine.Input]): the arrows move and
   // strafe (Left=StrafeLeft, Right=StrafeRight; no key turns), Shift walks. The stick isn't
   // pulsed: UT dodges on a direction key pressed twice within DodgeClickTime (0.25 s), so a
-  // partial lean walks (Shift) instead. Dragging on the game looks; Fire is a button, held to keep
-  // firing (UT's weapons fire while it is down).
+  // partial lean walks (Shift) instead. Dragging on the game looks (same engine and mouse
+  // sensitivity as Deus Ex, so the same `look`); Fire is a button, held to keep firing (UT's
+  // weapons fire while it is down), and a drag on it aims. It starts in Mouse mode, as Deus Ex
+  // does: it starts in its menus, which take drags (sliders); the Mode chip switches to Play.
   utp_prog: {
     stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], walkKey: "ShiftLeft", walk: 0.6 },
     back: "Escape",
     look: 1.6,
+    start: "mouse",
     buttons: [
       { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], big: true, aim: true },
       { label: "Alt", action: { mouse: 2 }, at: ["br", 2.5, 0.75] }, // AltFire
@@ -209,7 +212,7 @@ const LOOK_CURVE_MIN = 0.6;
 const LOOK_CURVE_MAX = 1.8;
 export class LookCurve {
   /** The finger's smoothed speed (page px/ms) and the last event's time (ms). */
-  private v = 0;
+  private v = NaN;
   private t = -Infinity;
   constructor(private yFactor = 1) {}
   shape(dx: number, dy: number, t: number): [number, number] {
@@ -217,10 +220,11 @@ export class LookCurve {
     if (LOOK_CURVE) {
       const d = Math.hypot(dx, dy);
       const dt = t - this.t;
-      // A new drag (or one that stopped a while): no history, its first step at a frame's pace.
-      const inst = d / (dt > 100 || dt <= 0 ? 16 : Math.max(dt, 4));
-      this.v = dt > 100 || dt <= 0 ? inst : this.v + 0.5 * (inst - this.v);
-      g = Math.min(LOOK_CURVE_MAX, Math.max(LOOK_CURVE_MIN, Math.sqrt(this.v / LOOK_CURVE_V)));
+      // A new drag (or one that stopped a while) has no speed yet: its first step (which carries
+      // the tap slop, host.ts) at the lowest gain; the next sets the speed, later ones smooth it.
+      const inst = d / Math.max(dt, 4);
+      this.v = dt > 100 || dt <= 0 ? NaN : Number.isNaN(this.v) ? inst : this.v + 0.5 * (inst - this.v);
+      g = Number.isNaN(this.v) ? LOOK_CURVE_MIN : Math.min(LOOK_CURVE_MAX, Math.max(LOOK_CURVE_MIN, Math.sqrt(this.v / LOOK_CURVE_V)));
     }
     this.t = t;
     return [dx * g, dy * g * this.yFactor];
@@ -246,6 +250,8 @@ class Pulse {
 
   /** The key (undefined: none) and its duty, 0-1. */
   set(key: string | undefined, duty: number) {
+    // No key: the current one at duty 0 (let go once its press has lasted `min`).
+    if (key === undefined) [key, duty] = [this.key, 0];
     if (key !== this.key) {
       // Another key (the stick crossed over, or the mode changed): let go of the old one now.
       this.cancel();
@@ -344,6 +350,9 @@ const MIN_PRESS_MS = 50;
  * column fits a landscape iPhone's height (about 340 px under Safari's bars) without buttons
  * overlapping. Every position is in thumbs, so the layout scales with it. */
 const THUMB = Math.round(Math.min(64, Math.max(44, Math.min(screen.width, screen.height) / 8)));
+/** The stick's radius, CSS px: an iPad's on a phone too (it floats, so it needn't fit the corner),
+ * for travel enough to lean partly. */
+const STICK_R = 70;
 
 const STYLE = `
 .touchui { position: fixed; inset: 0; z-index: 3; pointer-events: none; font: 600 11px/1.1 system-ui, -apple-system, sans-serif; letter-spacing: 0.06em; text-transform: uppercase; color: rgba(255,255,255,0.85); -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
@@ -353,7 +362,7 @@ const STYLE = `
 .touchui .btn.big { width: ${THUMB * 1.3}px; height: ${THUMB * 1.3}px; margin: -${THUMB * 0.65}px; font-size: 13px; }
 .touchui .btn.down, .touchui .btn.on { background: rgba(255,255,255,0.32); transform: scale(0.94); }
 .touchui .btn.on { border-color: rgba(140,200,255,0.9); }
-.touchui .stick { width: ${THUMB * 2.2}px; height: ${THUMB * 2.2}px; margin: -${THUMB * 1.1}px; border-radius: 50%; background: rgba(10,14,20,0.22); border: 1.5px solid rgba(255,255,255,0.28); }
+.touchui .stick { width: ${STICK_R * 2}px; height: ${STICK_R * 2}px; margin: -${STICK_R}px; border-radius: 50%; background: rgba(10,14,20,0.22); border: 1.5px solid rgba(255,255,255,0.28); }
 .touchui .zone { left: 0; bottom: 0; width: 40%; height: 60%; }
 .touchui .zone.off { display: none; }
 .touchui .stick { transition: transform 250ms ease-out, opacity 250ms; opacity: 0.8; }
@@ -552,7 +561,7 @@ export class TouchControls {
     base.appendChild(knob);
     place(base, ["bl", 1.6, 1.6]);
     this.root.appendChild(base);
-    const radius = THUMB * 1.1;
+    const radius = STICK_R;
     const hold = (code: string, down: boolean) => this.hold(code, down);
     // One per axis (x: strafe or turn, y: forward or back), and the gait keys.
     const cfg = stick.pulse ?? { period: 0, min: 0 };
