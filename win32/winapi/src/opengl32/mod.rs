@@ -436,9 +436,9 @@ pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
     if crate::opengl32_core::active() {
-        let v = crate::opengl32_core::shared::get(pname).unwrap_or(vec![0.]);
+        let v = crate::opengl32_core::shared::get_integers(pname).unwrap_or(vec![0]);
         for (i, x) in v.iter().enumerate() {
-            ctx.memory.write::<i32>(params + 4 * i as u32, *x as i32);
+            ctx.memory.write::<i32>(params + 4 * i as u32, *x);
         }
         return;
     }

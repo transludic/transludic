@@ -1006,6 +1006,28 @@ pub mod shared {
         }
     }
 
+    /// glGetIntegerv: `get`'s values as integers. Colors, the depth range and the depth clear
+    /// value map [-1, 1] onto the whole integer range (GL 4.6, 2.2.2 and the state tables);
+    /// other floats are rounded to the nearest integer.
+    pub fn get_integers(pname: u32) -> Option<Vec<i32>> {
+        Some(
+            get(pname)?
+                .into_iter()
+                .map(|v| to_integer(pname, v))
+                .collect(),
+        )
+    }
+
+    pub fn to_integer(pname: u32, v: f64) -> i32 {
+        match pname {
+            // COLOR_CLEAR_VALUE, BLEND_COLOR, DEPTH_RANGE, DEPTH_CLEAR_VALUE
+            0x0c22 | 0x8005 | 0x0b70 | 0x0b73 => {
+                (v.clamp(-1., 1.) * i32::MAX as f64).round() as i32
+            }
+            _ => v.round() as i32,
+        }
+    }
+
     /// glGetIntegerv and friends: the values (as f64), or None for an unknown name.
     pub fn get(pname: u32) -> Option<Vec<f64>> {
         with(|c, _| {

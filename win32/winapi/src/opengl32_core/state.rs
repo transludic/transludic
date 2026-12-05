@@ -1752,4 +1752,19 @@ mod tests {
         let px = vec![0x81, 0x7f, 0, 0x40];
         assert_eq!(convert(px.clone(), RGBA, 0x1400, 0x8f97, 1), Some(px));
     }
+
+    #[test]
+    fn integer_queries_scale_normalized_state() {
+        use crate::opengl32_core::shared::to_integer;
+        // COLOR_CLEAR_VALUE: 1.0 is the largest integer, -1.0 the most negative but one.
+        assert_eq!(to_integer(0x0c22, 1.0), i32::MAX);
+        assert_eq!(to_integer(0x0c22, 0.5), 1073741824);
+        assert_eq!(to_integer(0x0c22, -1.0), -i32::MAX);
+        assert_eq!(to_integer(0x0c22, 0.0), 0);
+        assert_eq!(to_integer(0x0b73, 1.0), i32::MAX); // DEPTH_CLEAR_VALUE
+        assert_eq!(to_integer(0x0b70, 0.25), 536870912); // DEPTH_RANGE
+        // Other state rounds.
+        assert_eq!(to_integer(0x0b21, 1.6), 2); // LINE_WIDTH
+        assert_eq!(to_integer(0x0ba2, 640.0), 640); // VIEWPORT
+    }
 }
