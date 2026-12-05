@@ -20,6 +20,16 @@
 // a partial lean pulses the key (PWM: held for a share of each period proportional to the lean,
 // every press and gap long enough for the game to see), a full lean holds it.
 //
+// The look stick ("Look stick", ⋯ menu; on by default on phones) is a second floating stick for the
+// right thumb: it appears where the thumb lands in the lower right (the look zone, LOOK_ZONE), and
+// its lean sets how fast the view turns (rate, not position: LOOK_STICK_RATE through a power curve,
+// so a small lean aims finely and the rim turns fast), sent as mouse motion every animation frame.
+// Its vertical lean aims up and down only where the program's mouse does (Deus Ex, UT); in Duke the
+// mouse's Y walks, so the stick only turns (`lookY` 0). Fire sits just left of the zone, where the
+// thumb slides from the stick; a tap in the zone without leaning is a tap on the game (Duke and
+// Deus Ex: fire). The right-hand buttons move up out of the zone (`atLook`). Dragging on the rest
+// of the game still turns.
+//
 // A Keyboard chip brings up the soft keyboard (a hidden text field) and types what it sends as
 // the program's keys: names (Deus Ex's save names), codes on keypads, the console.
 
@@ -54,6 +64,8 @@ export interface TouchButton {
   big?: boolean;
   /** A finger on it that moves also turns the view (Fire: aim while firing). */
   aim?: boolean;
+  /** Where it sits instead while the look stick is on (clear of the look zone). */
+  atLook?: TouchButton["at"];
 }
 
 export interface TouchLayout {
@@ -85,6 +97,9 @@ export interface TouchLayout {
   lookY?: number;
   /** A Keyboard chip (the soft keyboard), for programs that take typed text. */
   keyboard?: boolean;
+  /** The look stick (right thumb, rate-based turning; "Look stick", ⋯ menu): for a program that
+   * looks (`look`). */
+  lookStick?: boolean;
   /** The mode at start: Mouse for a program that starts in its menus (Deus Ex), else Play. */
   start?: "play" | "mouse";
 }
@@ -100,16 +115,17 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     look: 1.6,
     keyboard: true,
     start: "mouse",
+    lookStick: true,
     buttons: [
-      { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], big: true, aim: true }, // ParseLeftClick|Fire
-      { label: "Use", action: { mouse: 2 }, at: ["br", 2.55, 0.8], big: true }, // ParseRightClick
-      { label: "Jump", action: { key: "Space" }, at: ["br", 0.75, 2.75] },
-      { label: "Crouch", action: { key: "KeyX" }, at: ["br", 2.15, 2.25], toggle: true }, // Duck
-      { label: "Reload", action: { key: "Semicolon" }, at: ["br", 1.95, 3.45] },
+      { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true }, // ParseLeftClick|Fire
+      { label: "Use", action: { mouse: 2 }, at: ["br", 2.55, 0.8], atLook: ["br", 4.95, 1.05], big: true }, // ParseRightClick
+      { label: "Jump", action: { key: "Space" }, at: ["br", 0.75, 2.75], atLook: ["br", 0.75, 4.3] },
+      { label: "Crouch", action: { key: "KeyX" }, at: ["br", 2.15, 2.25], atLook: ["br", 1.95, 4.3], toggle: true }, // Duck
+      { label: "Reload", action: { key: "Semicolon" }, at: ["br", 1.95, 3.45], atLook: ["br", 3.15, 4.3] },
       { label: "‹ Item", action: { wheel: 1 }, at: ["bl", 0.75, 3.35] }, // PrevBeltItem
       { label: "Item ›", action: { wheel: -1 }, at: ["bl", 1.95, 3.35] }, // NextBeltItem
-      { label: "Inventory", action: { key: "F1" }, at: ["tr", 0.75, 1.75], opens: true },
-      { label: "Goals", action: { key: "F2" }, at: ["tr", 0.75, 2.95], opens: true },
+      { label: "Inventory", action: { key: "F1" }, at: ["tr", 0.75, 1.75], atLook: ["tl", 1.95, 0.75], opens: true },
+      { label: "Goals", action: { key: "F2" }, at: ["tr", 0.75, 2.95], atLook: ["tl", 0.75, 1.95], opens: true },
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true },
     ],
     // ActivateBelt 1-9, 0.
@@ -127,11 +143,12 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     back: "Escape",
     look: 1.6,
     start: "mouse",
+    lookStick: true,
     buttons: [
-      { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], big: true, aim: true },
-      { label: "Alt", action: { mouse: 2 }, at: ["br", 2.5, 0.75] }, // AltFire
-      { label: "Jump", action: { key: "Space" }, at: ["br", 0.75, 2.75] },
-      { label: "Crouch", action: { key: "KeyC" }, at: ["br", 2.35, 2.2], toggle: true }, // Duck
+      { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true },
+      { label: "Alt", action: { mouse: 2 }, at: ["br", 2.5, 0.75], atLook: ["br", 4.95, 1.05] }, // AltFire
+      { label: "Jump", action: { key: "Space" }, at: ["br", 0.75, 2.75], atLook: ["br", 0.75, 4.3] },
+      { label: "Crouch", action: { key: "KeyC" }, at: ["br", 2.35, 2.2], atLook: ["br", 1.95, 4.3], toggle: true }, // Duck
       { label: "‹ Weapon", action: { wheel: 1 }, at: ["bl", 0.75, 3.35] }, // PrevWeapon
       { label: "Weapon ›", action: { wheel: -1 }, at: ["bl", 1.95, 3.35] }, // NextWeapon
       { label: "Scores", action: { key: "F1" }, at: ["tr", 0.75, 1.75] },
@@ -155,12 +172,14 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     },
     look: 0.5,
     lookY: 0,
+    lookStick: true,
     buttons: [
-      { label: "Fire", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], big: true },
-      { label: "Open", action: { key: "Space" }, at: ["br", 2.5, 0.75] },
-      { label: "Jump", action: { key: "KeyA" }, at: ["br", 0.75, 2.75] },
-      { label: "Crouch", action: { key: "KeyZ" }, at: ["br", 2.35, 2.2] },
-      { label: "Kick", action: { key: "Backquote" }, at: ["br", 3.6, 1.6] },
+      // Fire also aims (a drag on it turns): a thumb that slides onto it from the look stick keeps turning.
+      { label: "Fire", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true },
+      { label: "Open", action: { key: "Space" }, at: ["br", 2.5, 0.75], atLook: ["br", 4.95, 1.05] },
+      { label: "Jump", action: { key: "KeyA" }, at: ["br", 0.75, 2.75], atLook: ["br", 0.75, 4.3] },
+      { label: "Crouch", action: { key: "KeyZ" }, at: ["br", 2.35, 2.2], atLook: ["br", 1.95, 4.3] },
+      { label: "Kick", action: { key: "Backquote" }, at: ["br", 3.6, 1.6], atLook: ["br", 3.15, 4.3] },
       { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
     ],
@@ -197,6 +216,16 @@ export function stickFloats(): boolean {
   } catch {
     return true;
   }
+}
+/** The look stick: the ⋯ menu's choice, else on for a phone (a touch screen under 500 CSS px on its
+ * short side) and off for a tablet (an iPad has room to drag-turn and keeps its layout). */
+const LOOK_STICK_KEY = "theseus-look-stick";
+export function lookStickOn(): boolean {
+  try {
+    const v = localStorage.getItem(LOOK_STICK_KEY);
+    if (v === "1" || v === "0") return v === "1";
+  } catch {}
+  return window.matchMedia("(pointer: coarse)").matches && Math.min(screen.width, screen.height) < 500;
 }
 /** Sent on window when a touch setting changes in the ⋯ menu. */
 const SETTINGS_EVENT = "theseus-touch-settings";
@@ -342,6 +371,27 @@ const STICK_TAP_MS = 300;
 /** Look speed steps on the menu's slider. */
 const LOOK_STEPS = [0.25, 0.35, 0.5, 0.7, 0.85, 1, 1.2, 1.4, 1.7, 2, 2.5, 3, 4];
 
+/** The look zone: where the right thumb's touch puts the look stick, in thumbs from the safe area's
+ * bottom right corner (width, height). The buttons' `atLook` places are outside it. */
+const LOOK_ZONE: [number, number] = [4.2, 3.6];
+/** The look stick's turn rate at full lean, in page px a second of the equivalent drag (times the
+ * layout's `look` and Look speed, as a drag): Duke turns ~225° a second at the rim. The lean past
+ * the dead zone, l (0-1), turns at l^LOOK_STICK_POW of it: a quarter lean ~6%, half ~25% (aiming),
+ * the rim all of it. The vertical lean aims at LOOK_STICK_Y of that (where the layout looks up). */
+const LOOK_STICK_RATE = 2000;
+const LOOK_STICK_POW = 2;
+const LOOK_STICK_DEAD = 0.12;
+const LOOK_STICK_Y = 0.6;
+
+/** The look stick's turn rate (page px/s, x and y) for a knob at (x, y), in stick radii. */
+export function lookStickRate(x: number, y: number, yFactor: number): [number, number] {
+  const m = Math.min(1, Math.hypot(x, y));
+  if (m <= LOOK_STICK_DEAD) return [0, 0];
+  const l = (m - LOOK_STICK_DEAD) / (1 - LOOK_STICK_DEAD);
+  const r = LOOK_STICK_RATE * l ** LOOK_STICK_POW;
+  return [(x / m) * r, (y / m) * r * LOOK_STICK_Y * yFactor];
+}
+
 /** Shortest press the program is sure to see (ms): a press and release in the same frame can be
  * lost under ?fps (host.ts TOUCH_STEP_MS spaces taps the same way). */
 const MIN_PRESS_MS = 50;
@@ -364,7 +414,11 @@ const STYLE = `
 .touchui .btn.on { border-color: rgba(140,200,255,0.9); }
 .touchui .stick { width: ${STICK_R * 2}px; height: ${STICK_R * 2}px; margin: -${STICK_R}px; border-radius: 50%; background: rgba(10,14,20,0.22); border: 1.5px solid rgba(255,255,255,0.28); }
 .touchui .zone { left: 0; bottom: 0; width: 40%; height: 60%; }
+.touchui .zone.look { left: auto; right: 0; width: calc(env(safe-area-inset-right) + ${LOOK_ZONE[0] * THUMB}px); height: calc(env(safe-area-inset-bottom) + ${LOOK_ZONE[1] * THUMB}px); }
 .touchui .zone.off { display: none; }
+/* The look stick shows only while a thumb holds it. */
+.touchui .stick.look { display: none; pointer-events: none; transition: none; }
+.touchui .stick.look.active { display: block; }
 .touchui .stick { transition: transform 250ms ease-out, opacity 250ms; opacity: 0.8; }
 .touchui .stick.active { opacity: 1; }
 .touchui .stick::before { content: ""; position: absolute; inset: -${THUMB * 0.5}px; border-radius: 50%; }
@@ -388,6 +442,7 @@ const STYLE = `
 
 /** Where a control sits: `at` from its corner of the safe area. */
 function place(el: HTMLElement, [corner, x, y]: TouchButton["at"]) {
+  for (const side of ["left", "right", "top", "bottom"] as const) el.style[side] = "";
   const h = corner[1] === "l" ? "left" : "right";
   const v = corner[0] === "t" ? "top" : "bottom";
   el.style[h] = `calc(env(safe-area-inset-${h}) + ${x * THUMB}px)`;
@@ -436,7 +491,14 @@ export class TouchControls {
     document.head.appendChild(style);
     this.root.className = "touchui";
     if (this.layout.stick) this.addStick(this.layout.stick);
+    if (this.layout.lookStick && this.layout.look) this.addLookStick();
     for (const b of this.layout.buttons) this.addButton(b);
+    // The look stick's setting moves the buttons that have a place for it.
+    const placeButtons = () => {
+      for (const [el, b] of this.buttonEls) place(el, this.layout.lookStick && lookStickOn() && b.atLook ? b.atLook : b.at);
+    };
+    placeButtons();
+    window.addEventListener(SETTINGS_EVENT, placeButtons);
     if (this.layout.strip) this.addStrip(this.layout.strip);
     if (this.layout.back) {
       const back = this.chip("‹ Back", ["bl", 0.25, 0.3]);
@@ -482,11 +544,15 @@ export class TouchControls {
     });
   }
 
+  /** The buttons, to place again when the look stick's setting changes. */
+  private buttonEls: [HTMLElement, TouchButton][] = [];
+
   private addButton(b: TouchButton) {
     const el = document.createElement("div");
     el.className = `btn${b.big ? " big" : ""}${b.label.length > 7 ? " long" : ""}`;
     el.textContent = b.label;
     place(el, b.at);
+    this.buttonEls.push([el, b]);
     this.root.appendChild(el);
     let finger: number | undefined;
     let at: [number, number] = [0, 0];
@@ -673,6 +739,111 @@ export class TouchControls {
   }
   private releaseStick = () => {};
 
+  /** The look stick (see the header): floats where the right thumb lands in the look zone; the
+   * knob's lean sets a turn rate, sent through `look` every animation frame while held. */
+  private addLookStick() {
+    const zone = document.createElement("div");
+    zone.className = "zone look";
+    this.root.appendChild(zone);
+    const base = document.createElement("div");
+    base.className = "stick look";
+    const knob = document.createElement("div");
+    knob.className = "knob";
+    base.appendChild(knob);
+    // Placed by its centre at the thumb: from the zone's corner, moved by transform.
+    place(base, ["br", 0, 0]);
+    this.root.appendChild(base);
+    const radius = STICK_R;
+    const yFactor = this.layout.lookY ?? 1;
+    let finger: number | undefined;
+    let origin: [number, number] = [0, 0];
+    let home: [number, number] = [0, 0];
+    let knobAt: [number, number] = [0, 0];
+    let tap: { at: [number, number]; t: number; id: number } | undefined;
+    let raf: number | undefined;
+    let last = 0;
+    /** Look events sent (dx, dy page px per frame), for tests. */
+    const stats = ((globalThis as any).lookStickStats = { frames: 0, sent: [] as [number, number, number][] });
+    const frame = (t: number) => {
+      raf = requestAnimationFrame(frame);
+      // A frame's share of the rate; a long gap (the page was busy) counts as one frame's worth.
+      const dt = Math.min(Math.max(t - last, 0), 50) / 1000;
+      last = t;
+      if (finger === undefined || this.sink.touchLook === undefined) return;
+      const [rx, ry] = lookStickRate(knobAt[0], knobAt[1], yFactor);
+      if (!rx && !ry) return;
+      this.sink.look(rx * dt, ry * dt);
+      stats.frames++;
+      if (stats.sent.length < 2000) stats.sent.push([Math.round(t), rx * dt, ry * dt]);
+    };
+    const showBase = () => {
+      base.style.transform = `translate(${origin[0] - home[0]}px, ${origin[1] - home[1]}px)`;
+    };
+    const move = (cx: number, cy: number) => {
+      let [x, y] = [(cx - origin[0]) / radius, (cy - origin[1]) / radius];
+      const m = Math.hypot(x, y);
+      if (m > 1) {
+        // Past the rim the centre trails the thumb, as the left stick's does.
+        origin = [cx - (x / m) * radius, cy - (y / m) * radius];
+        showBase();
+        [x, y] = [x / m, y / m];
+      }
+      knobAt = [x, y];
+      knob.style.transform = `translate(${x * radius}px, ${y * radius}px)`;
+      if (tap && m > LOOK_STICK_DEAD) tap = undefined; // It leans: not a tap.
+    };
+    const stop = () => {
+      finger = undefined;
+      tap = undefined;
+      knobAt = [0, 0];
+      knob.style.transform = "";
+      base.classList.remove("active");
+      if (raf !== undefined) cancelAnimationFrame(raf);
+      raf = undefined;
+    };
+    zone.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      if (finger !== undefined) return;
+      finger = e.pointerId;
+      zone.setPointerCapture(e.pointerId);
+      base.style.transform = "";
+      base.classList.add("active");
+      const r = base.getBoundingClientRect();
+      home = [r.left + r.width / 2, r.top + r.height / 2];
+      origin = [e.clientX, e.clientY];
+      showBase();
+      tap = { at: [e.clientX, e.clientY], t: performance.now(), id: e.pointerId };
+      move(e.clientX, e.clientY);
+      last = performance.now();
+      if (raf === undefined) raf = requestAnimationFrame(frame);
+    });
+    zone.addEventListener("pointermove", (e) => {
+      if (e.pointerId === finger) move(e.clientX, e.clientY);
+    });
+    const up = (e: PointerEvent) => {
+      if (e.pointerId !== finger) return;
+      const t = tap;
+      stop();
+      // Lifted at once without leaning: a tap on the game (Duke, Deus Ex: fire).
+      if (t && e.type === "pointerup" && performance.now() - t.t < STICK_TAP_MS) tapGame(t.at, t.id);
+    };
+    zone.addEventListener("pointerup", up);
+    zone.addEventListener("pointercancel", up);
+    zone.addEventListener("lostpointercapture", up);
+    const applySettings = () => {
+      const on = lookStickOn();
+      zone.classList.toggle("off", !on);
+      if (!on) stop();
+    };
+    applySettings();
+    window.addEventListener(SETTINGS_EVENT, applySettings);
+    const releaseLeft = this.releaseStick;
+    this.releaseStick = () => {
+      releaseLeft();
+      stop();
+    };
+  }
+
   /** The soft keyboard: a chip that focuses a hidden text field (iOS shows its keyboard only for
    * a field focused from a tap: `click`, not pointerdown), whose input becomes the program's
    * keys. Soft keyboards' keydown events may carry no `code`, so text is taken from beforeinput
@@ -848,6 +1019,9 @@ export function touchSettings(program: string): HTMLElement | undefined {
   const changed = () => window.dispatchEvent(new Event(SETTINGS_EVENT));
   if (layout.stick?.turn) {
     wrap.append(choice("Stick: strafe / turn", STICK_TURN_KEY, [["strafe", "Strafe (a drag on the game turns)"], ["turn", "Turn"]], stickTurns() ? "turn" : "strafe", changed));
+  }
+  if (layout.lookStick && layout.look) {
+    wrap.append(choice("Look stick", LOOK_STICK_KEY, [["1", "On (right thumb: lean to turn)"], ["0", "Off (drag on the game to turn)"]], lookStickOn() ? "1" : "0", changed));
   }
   if (layout.stick) {
     wrap.append(choice("Floating stick", STICK_FLOAT_KEY, [["1", "On (where the left thumb lands)"], ["0", "Off (fixed)"]], stickFloats() ? "1" : "0", changed));
