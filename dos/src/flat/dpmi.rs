@@ -78,6 +78,32 @@ impl Arena {
             .map(|&(_, s)| s - self.guard)
     }
 
+    /// The largest size the block at `addr` can have without moving (bytes), if it is a block.
+    pub fn max_in_place(&self, addr: u32) -> Option<u32> {
+        let addr = addr.wrapping_sub(self.guard);
+        let i = self.used.iter().position(|&(a, _)| a == addr)?;
+        let limit = self.used.get(i + 1).map_or(self.end, |&(a, _)| a);
+        Some((limit - addr - self.guard) / self.align * self.align)
+    }
+
+    /// Resize the block at `addr` without moving it; false (and nothing changed) if it isn't a
+    /// block or the space after it is too small.
+    pub fn resize_in_place(&mut self, addr: u32, size: u32) -> bool {
+        let addr = addr.wrapping_sub(self.guard);
+        let Some(size) = self.block_size(size) else {
+            return false;
+        };
+        let Some(i) = self.used.iter().position(|&(a, _)| a == addr) else {
+            return false;
+        };
+        let limit = self.used.get(i + 1).map_or(self.end, |&(a, _)| a);
+        if size > limit - addr {
+            return false;
+        }
+        self.used[i].1 = size;
+        true
+    }
+
     /// Resize in place if the space after the block allows, else move it: the new address.
     pub fn resize(&mut self, addr: u32, size: u32) -> Option<u32> {
         let user = addr;
@@ -352,11 +378,18 @@ pub fn int31(ctx: &mut Context) {
             let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_dx());
             let size = ctx.cpu.regs.get_bx() as u32 * 16;
             let mut st = state();
-            let ok = st.dos_mem.size_of(base).is_some_and(|s| s >= size)
-                || st.dos_mem.resize(base, size) == Some(base);
-            if !ok {
+            // Conventional memory blocks never move (the segment is the program's); a resize
+            // that doesn't fit fails with nothing changed, bx = the most it can have.
+            if !st.dos_mem.resize_in_place(base, size) {
+                let max = st.dos_mem.max_in_place(base);
                 drop(st);
-                fail(ctx, 8);
+                match max {
+                    Some(max) => {
+                        ctx.cpu.regs.set_bx((max / 16).min(0xffff) as u16);
+                        fail(ctx, 8);
+                    }
+                    None => fail(ctx, 9),
+                }
             }
         }
         // Get real-mode interrupt vector bl -> cx:dx.
@@ -603,5 +636,29 @@ mod tests {
         g.free(x);
         let n = g.largest_alloc();
         assert!(g.alloc(n).is_some());
+    }
+
+    #[test]
+    fn resize_in_place_has_no_side_effects() {
+        let mut g = Arena::new(0x10000, 0x20000, 16, 0x1000);
+        let a = g.alloc(0x100).unwrap();
+        let b = g.alloc(0x100).unwrap();
+        let before = g.used.clone();
+        // Too big to grow in place (b follows): fails, a stays where it was.
+        assert!(!g.resize_in_place(a, 0x2000));
+        assert_eq!(g.used, before);
+        assert_eq!(g.size_of(a), Some(0x100));
+        // The old resize would have moved it.
+        assert!(!g.resize_in_place(0x12345, 0x10));
+        // Up to the next block's guard fits; shrinking too.
+        let max = g.max_in_place(a).unwrap();
+        assert_eq!(max, b - 0x1000 - a);
+        assert!(g.resize_in_place(a, max));
+        assert!(!g.resize_in_place(a, max + 1));
+        assert!(g.resize_in_place(a, 0x10));
+        assert_eq!(g.size_of(a), Some(0x10));
+        assert!(!g.resize_in_place(a, u32::MAX));
+        // The last block grows to the end.
+        assert_eq!(g.max_in_place(b), Some(0x20000 - b));
     }
 }
