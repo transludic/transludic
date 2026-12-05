@@ -17,6 +17,9 @@ export interface IoInit {
   reset: boolean;
   /** Written files to delete before the program starts. */
   discard: string[];
+  /** Files from elsewhere than `base`, as [path, size, hash, URL]: the program's split code
+   * modules (host.ts). */
+  extra?: [string, number, string, string][];
   memory: WebAssembly.Memory;
 }
 
@@ -102,7 +105,7 @@ self.onmessage = async (e: MessageEvent<{ init?: IoInit; port?: MessagePort } & 
   if (init) {
     memory = init.memory;
     try {
-      files = await ProgramFiles.open(init.name, init.index, init.base, init.reset, log);
+      files = await ProgramFiles.open(init.name, init.index, init.base, init.reset, log, init.extra);
       for (const path of init.discard) await files.remove(path);
     } catch (e) {
       diag("files failed", { error: String(e) });

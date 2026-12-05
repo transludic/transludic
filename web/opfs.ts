@@ -103,16 +103,17 @@ export class ProgramFiles {
   };
 
   private constructor(
-    private index: Map<string, { size: number; hash?: string }>,
+    private index: Map<string, { size: number; hash?: string; url?: string }>,
     private base: string,
     private files: Dir,
     private cache: Dir,
     private log: (text: string) => void,
   ) {}
 
-  /** The files of program `name`: index at URL `index`, files under URL `base`. `reset`
-   * deletes what it wrote and the downloads. Problems are reported through `log`. */
-  static async open(name: string, index: string, base: string, reset: boolean, log: (text: string) => void) {
+  /** The files of program `name`: index at URL `index`, files under URL `base`, and `extra`
+   * files ([path, size, hash, URL]) from elsewhere. `reset` deletes what it wrote and the
+   * downloads. Problems are reported through `log`. */
+  static async open(name: string, index: string, base: string, reset: boolean, log: (text: string) => void, extra: [string, number, string, string][] = []) {
     const root = await navigator.storage.getDirectory();
     if (reset) {
       // Fails while another tab of the program has its files open.
@@ -124,7 +125,10 @@ export class ProgramFiles {
     // The index is what says a file changed: never an old copy of it.
     const list: [string, number, string?][] = await (await fetch(index, { cache: "no-cache" })).json();
     const files = new ProgramFiles(
-      new Map(list.map(([path, size, hash]) => [path, hash === undefined ? { size } : { size, hash }])),
+      new Map<string, { size: number; hash?: string; url?: string }>([
+        ...list.map(([path, size, hash]): [string, { size: number; hash?: string }] => [path, hash === undefined ? { size } : { size, hash }]),
+        ...extra.map(([path, size, hash, url]): [string, { size: number; hash: string; url: string }] => [path, { size, hash, url }]),
+      ]),
       base,
       await dir.getDirectoryHandle("files", { create: true }),
       await dir.getDirectoryHandle("cache", { create: true }),
@@ -365,7 +369,8 @@ export class ProgramFiles {
 
   /** The server's URL of a file. The hash in it: an HTTP cache can't answer with an older
    * version. */
-  private url(path: string, entry: { size: number; hash?: string }): string {
+  private url(path: string, entry: { size: number; hash?: string; url?: string }): string {
+    if (entry.url) return `${entry.url}?v=${entry.hash ?? entry.size}`;
     return `${this.base}/${path.split("/").map(encodeURIComponent).join("/")}?v=${entry.hash ?? entry.size}`;
   }
 

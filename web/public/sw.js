@@ -19,6 +19,7 @@ self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
 /** offline.ts isGameFile. */
 function isGameFile(url) {
   const v = url.searchParams.get("v");
+  if (v !== null && /^[0-9a-f]{16}$/.test(v) && url.pathname.endsWith(".wasm")) return true;
   return v !== null && /^([0-9a-f]{16}|\d+)$/.test(v) && !/\.(js|mjs|ts|wasm|json|css|html|webmanifest)$/.test(url.pathname);
 }
 
