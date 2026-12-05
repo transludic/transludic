@@ -212,7 +212,7 @@ pub fn SetMenu(_ctx: &mut Context, _hWnd: HWND, _hMenu: HMENU) -> bool {
     stub!(true) // success
 }
 
-#[win32_derive::dllexport(stub)]
+#[win32_derive::dllexport]
 pub fn SetTimer(
     _ctx: &mut Context,
     hWnd: HWND,
