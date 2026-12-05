@@ -597,16 +597,11 @@ impl State {
         instrs.dedup();
         let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
         for (k, (at, size, from)) in targets.into_iter().enumerate() {
-            // Every instruction the store overlaps.
-            let first = instrs.partition_point(|&(_, end)| end <= at);
-            let hit: Vec<_> = instrs[first..]
-                .iter()
-                .take_while(|&&(start, _)| start < at + size)
-                .collect();
+            let hit = overlapped(&instrs, at, size);
             if hit.is_empty() && k < found {
                 log::warn!("smc: store at {from:x} to {at:x}, which holds no translated code");
             }
-            for &&(start, end) in &hit {
+            for (start, end) in hit {
                 ranges.push(start..end);
             }
         }
@@ -664,4 +659,60 @@ impl State {
 /// Addresses that must be function entries (tc --entry-points-file; see func::FORCED_ENTRIES).
 pub fn set_forced_entries(addrs: Vec<u32>) {
     let _ = codegen::func::FORCED_ENTRIES.set(addrs);
+}
+
+/// The decoded instructions (start, end), sorted by start, that a store of `size` bytes at
+/// `at` overlaps. Decodes may overlap one another (code reached at different offsets), so
+/// `end` isn't sorted: every instruction starting within the longest instruction (15 bytes)
+/// before `at` is a candidate.
+fn overlapped(instrs: &[(u32, u32)], at: u32, size: u32) -> Vec<(u32, u32)> {
+    let first = instrs.partition_point(|&(start, _)| start.saturating_add(15) <= at);
+    instrs[first..]
+        .iter()
+        .take_while(|&&(start, _)| start < at + size)
+        .filter(|&&(_, end)| end > at)
+        .copied()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlapped;
+
+    /// With overlapping decodes (sorted by start, ends out of order), every instruction a
+    /// store overlaps is found, not only those after the first that ends after it.
+    #[test]
+    fn smc_store_hits_overlapping_decodes() {
+        // 0x100..0x106 (a long instruction), 0x101..0x103 (a decode at another offset, ending
+        // before the store), 0x103..0x105, 0x106..0x10a.
+        let instrs = [
+            (0x100, 0x106),
+            (0x101, 0x103),
+            (0x103, 0x105),
+            (0x106, 0x10a),
+        ];
+        assert_eq!(
+            overlapped(&instrs, 0x104, 1),
+            vec![(0x100, 0x106), (0x103, 0x105)]
+        );
+        assert_eq!(
+            overlapped(&instrs, 0x105, 4),
+            vec![(0x100, 0x106), (0x106, 0x10a)]
+        );
+        assert_eq!(overlapped(&instrs, 0x10a, 4), vec![]);
+        assert_eq!(overlapped(&instrs, 0x0fc, 4), vec![]);
+        assert_eq!(overlapped(&instrs, 0x0fd, 4), vec![(0x100, 0x106)]);
+        // A long decode earlier than short ones that end before the store: a binary search on
+        // `end <= at` skipped past it (and past 0x105..0x10a).
+        let instrs = [
+            (0x100, 0x103),
+            (0x101, 0x108),
+            (0x103, 0x105),
+            (0x105, 0x10a),
+        ];
+        assert_eq!(
+            overlapped(&instrs, 0x106, 1),
+            vec![(0x101, 0x108), (0x105, 0x10a)]
+        );
+    }
 }
