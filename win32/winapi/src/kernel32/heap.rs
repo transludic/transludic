@@ -214,6 +214,18 @@ pub fn GlobalFree(ctx: &mut Context, hMem: Ptr<()>) -> u32 {
     0 // success
 }
 
+/// GlobalReAlloc: memory is fixed (GlobalAlloc), so the block moves as HeapReAlloc's would.
+#[win32_derive::dllexport]
+pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -> u32 {
+    let flags = if uFlags.contains(GMEM::ZEROINIT) {
+        HEAP_FLAGS::ZERO_MEMORY
+    } else {
+        HEAP_FLAGS::empty()
+    };
+    let state = lock();
+    heap_realloc(&state.process_heap, &mut ctx.memory, flags, hMem, dwBytes)
+}
+
 // GlobalAlloc only hands out fixed (non-moveable) memory, so handles and
 // pointers are the same value.
 

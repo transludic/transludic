@@ -207,6 +207,27 @@ pub fn ordinal3(ctx: &mut Context, s: u32) -> i32 {
 pub fn ordinal6(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     getsockname(ctx, s, name, namelen)
 }
+// Halo imports these by ordinal too.
+#[win32_derive::dllexport]
+pub fn ordinal11(ctx: &mut Context, cp: u32) -> u32 {
+    inet_addr(ctx, cp)
+}
+#[win32_derive::dllexport]
+pub fn ordinal12(ctx: &mut Context, addr: u32) -> u32 {
+    inet_ntoa(ctx, addr)
+}
+#[win32_derive::dllexport]
+pub fn ordinal52(ctx: &mut Context, name: u32) -> u32 {
+    gethostbyname(ctx, name)
+}
+#[win32_derive::dllexport]
+pub fn ordinal57(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
+    gethostname(ctx, name, namelen)
+}
+#[win32_derive::dllexport]
+pub fn ordinal111(ctx: &mut Context) -> i32 {
+    WSAGetLastError(ctx)
+}
 #[win32_derive::dllexport]
 pub fn ordinal9(ctx: &mut Context, hostshort: u32) -> u32 {
     htons(ctx, hostshort)
