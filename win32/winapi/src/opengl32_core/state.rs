@@ -1261,31 +1261,10 @@ impl Core {
             }
             let ft = ft_own.as_ref().unwrap_or(ft);
             gl.attach_shader(p.be, frag);
-            // Attributes: explicit locations, then the program's bindings, then the lowest free
-            // index, so locations are known here without asking the page.
-            p.attribs.clear();
-            let mut used: HashSet<u32> = vt.inputs.iter().filter_map(|(_, l)| *l).collect();
-            for (n, l) in &vt.inputs {
-                if let Some(l) = l {
-                    p.attribs.insert(n.clone(), *l);
-                }
-            }
-            for (n, i) in &p.bound_attribs {
-                if vt.inputs.iter().any(|(m, l)| m == n && l.is_none()) {
-                    used.insert(*i);
-                    p.attribs.insert(n.clone(), *i);
-                }
-            }
-            for (n, _) in &vt.inputs {
-                if p.attribs.contains_key(n) {
-                    continue;
-                }
-                let i = (0..).find(|i| !used.contains(i)).unwrap();
-                used.insert(i);
-                p.attribs.insert(n.clone(), i);
-            }
+            // Attributes, so locations are known here without asking the page.
+            p.attribs = attrib_locations(&vt.inputs, &p.bound_attribs);
             for (n, &i) in &p.attribs {
-                if vt.inputs.iter().any(|(m, l)| m == n && l.is_none()) {
+                if vt.inputs.iter().any(|(m, l, _)| m == n && l.is_none()) {
                     gl.bind_attrib_location(p.be, i, n);
                 }
             }
@@ -1640,6 +1619,41 @@ impl Core {
     }
 }
 
+/// Vertex attribute locations: explicit ones, then the program's glBindAttribLocation bindings
+/// (for inputs without one), then the lowest free run of indices. An input takes as many
+/// consecutive locations as it has slots (matrix columns times array elements).
+fn attrib_locations(
+    inputs: &[(String, Option<u32>, u32)],
+    bound: &[(String, u32)],
+) -> HashMap<String, u32> {
+    let mut out = HashMap::new();
+    let mut used = HashSet::new();
+    let take = |used: &mut HashSet<u32>, at: u32, slots: u32| used.extend(at..at + slots);
+    for (n, l, slots) in inputs {
+        if let Some(l) = *l {
+            take(&mut used, l, *slots);
+            out.insert(n.clone(), l);
+        }
+    }
+    for (n, i) in bound {
+        if let Some((_, _, slots)) = inputs.iter().find(|(m, l, _)| m == n && l.is_none()) {
+            take(&mut used, *i, *slots);
+            out.insert(n.clone(), *i);
+        }
+    }
+    for (n, _, slots) in inputs {
+        if out.contains_key(n) {
+            continue;
+        }
+        let i = (0..)
+            .find(|&i| (i..i + slots).all(|k| !used.contains(&k)))
+            .unwrap();
+        take(&mut used, i, *slots);
+        out.insert(n.clone(), i);
+    }
+    out
+}
+
 unsafe fn block_binding(gl: &Gl, program: Program, name: &str, binding: u32) {
     #[cfg(target_family = "wasm")]
     gl.uniform_block_binding_by_name(program, name, binding);
@@ -1751,6 +1765,42 @@ mod tests {
         // Signed bytes go in as they are.
         let px = vec![0x81, 0x7f, 0, 0x40];
         assert_eq!(convert(px.clone(), RGBA, 0x1400, 0x8f97, 1), Some(px));
+    }
+
+    fn input(name: &str, loc: Option<u32>, slots: u32) -> (String, Option<u32>, u32) {
+        (name.into(), loc, slots)
+    }
+
+    #[test]
+    fn matrix_and_array_inputs_take_consecutive_locations() {
+        // mat4 at 0 takes 0-3; the next free index for `uv` is 4, a vec4[2] after it 5-6.
+        let inputs = [
+            input("model", None, 4),
+            input("uv", None, 1),
+            input("w", None, 2),
+        ];
+        let l = attrib_locations(&inputs, &[]);
+        assert_eq!((l["model"], l["uv"], l["w"]), (0, 4, 5));
+        // Explicit mat3 at 1 takes 1-3: a vec2 goes at 0, a mat2 needs two free in a row (4-5).
+        let inputs = [
+            input("pos", None, 1),
+            input("m3", Some(1), 3),
+            input("m2", None, 2),
+        ];
+        let l = attrib_locations(&inputs, &[]);
+        assert_eq!((l["pos"], l["m3"], l["m2"]), (0, 1, 4));
+        // A bound mat4 at 2 reserves 2-5.
+        let inputs = [
+            input("a", None, 1),
+            input("m", None, 4),
+            input("b", None, 2),
+        ];
+        let l = attrib_locations(&inputs, &[("m".into(), 2)]);
+        assert_eq!((l["a"], l["m"], l["b"]), (0, 2, 6));
+        // A binding doesn't move an input with a location of its own.
+        let inputs = [input("e", Some(3), 1)];
+        let l = attrib_locations(&inputs, &[("e".into(), 0)]);
+        assert_eq!(l["e"], 3);
     }
 
     #[test]

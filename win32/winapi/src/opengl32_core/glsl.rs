@@ -61,8 +61,9 @@ pub struct Translated {
     pub blocks: Vec<Block>,
     /// The stage's inputs (vertex attributes; a fragment shader's varyings) and outputs (varyings;
     /// fragment outputs), by their names in the original source, with their locations (a fragment
-    /// output's as assigned here).
-    pub inputs: Vec<(String, Option<u32>)>,
+    /// output's as assigned here). An input also has the number of consecutive locations it
+    /// takes (a matrix one per column, an array one per element).
+    pub inputs: Vec<(String, Option<u32>, u32)>,
     #[allow(dead_code)]
     pub outputs: Vec<(String, Option<u32>)>,
     pub warnings: String,
@@ -2102,7 +2103,7 @@ struct Checker<'a> {
     ret: Ty,
     uniforms: Vec<Uniform>,
     blocks: Vec<Block>,
-    inputs: Vec<(String, Option<u32>)>,
+    inputs: Vec<(String, Option<u32>, u32)>,
     outputs: Vec<(String, Option<u32>)>,
     /// Global initializers moved into main: (variable, value).
     moved: Vec<(String, Expr)>,
@@ -2494,13 +2495,13 @@ impl<'a> Checker<'a> {
                     d.qual.interp = Some("flat");
                 }
             }
+            // Locations taken: one per matrix column and array element.
+            let slots = (ty.m.max(1) as u32) * ty.arr.unwrap_or(1).max(1);
             match (self.stage, storage) {
-                (Stage::Vertex, Some("in")) => self
-                    .inputs
-                    .push((v.name.clone(), location.map(|l| l as u32))),
-                (Stage::Fragment, Some("in")) => self
-                    .inputs
-                    .push((v.name.clone(), location.map(|l| l as u32))),
+                (_, Some("in")) => {
+                    self.inputs
+                        .push((v.name.clone(), location.map(|l| l as u32), slots))
+                }
                 (_, Some("out")) => {
                     let l = if self.stage == Stage::Fragment {
                         d.qual.get("location").flatten()
@@ -3776,7 +3777,7 @@ mod tests {
         assert_eq!(t.uniforms[1].location, Some(3));
         assert_eq!(
             t.inputs,
-            vec![("pos".into(), Some(0)), ("flags".into(), Some(1))]
+            vec![("pos".into(), Some(0), 1), ("flags".into(), Some(1), 1)]
         );
     }
 
