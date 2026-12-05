@@ -1046,6 +1046,21 @@ class Host implements exe.WasmHost {
   }
 }
 
+/** The start parameters of a program this page has no entry for in PROGRAMS: `program.json`
+ * beside its build (exe/<name>/program.json, a `Program` as JSON), which a build made outside
+ * this repository ships with its module. None: the program isn't known. */
+async function externalProgram(name: string): Promise<Program | undefined> {
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) return undefined;
+  try {
+    const response = await fetch(`./exe/${name}/program.json`, { cache: "no-store" });
+    // (A dev server answers a missing file with the page itself.)
+    if (!response.ok || !(response.headers.get("Content-Type") ?? "").includes("json")) return undefined;
+    return (await response.json()) as Program;
+  } catch {
+    return undefined;
+  }
+}
+
 /** A canvas as a JPEG, for the remote control: at the game's size, whose pixels its commands
  * use (a GL game's canvas holds frames drawn at a higher resolution with ?res). */
 function shotOf(canvas: HTMLCanvasElement): Shot {
@@ -1230,7 +1245,7 @@ async function main() {
     return;
   }
   const name = params.get("exe")!;
-  const program = PROGRAMS.get(name);
+  const program = PROGRAMS.get(name) ?? await externalProgram(name);
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
   // against a limit per process, and reserves address space for the maximum when it can't use a
   // 4 GB "fast memory" (at most 3 per process on iOS): NOTES.md "Memory footprint".
