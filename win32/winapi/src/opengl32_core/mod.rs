@@ -740,6 +740,13 @@ pub mod shared {
             let name = bound_texture(c, target);
             let ifmt = state::sized(ifmt);
             let data = c.read_pixels_in(ctx, w, h, 1, format, ty, ifmt, pixels);
+            let pbo = c.bound.get(&PIXEL_UNPACK_BUFFER).copied().unwrap_or(0);
+            if data.is_none() && (pixels != 0 || pbo != 0) && w > 0 && h > 0 {
+                warn_once(format!(
+                    "texture upload {format:#x}/{ty:#x} into {ifmt:#x} can't be converted: \
+                     the texture is left empty"
+                ));
+            }
             let Some(tex_target) = c.edit_texture(&r.gl, name) else {
                 return;
             };
@@ -843,7 +850,9 @@ pub mod shared {
                 }
             }
             let Some(data) = c.read_pixels_in(ctx, w, h, d, format, ty, ifmt, pixels) else {
-                return;
+                return warn_once(format!(
+                    "texture update {format:#x}/{ty:#x} into {ifmt:#x} can't be converted: skipped"
+                ));
             };
             let Some(tex_target) = c.edit_texture(&r.gl, name) else {
                 return;
