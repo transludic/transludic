@@ -136,7 +136,7 @@ pub fn find_resource(
     };
 
     let eid = dir.find(|entry| entry.name(section) == query_id)?;
-    let mut dir = match eid.value(section) {
+    let dir = match eid.value(section) {
         ResourceValue::Dir(dir) => IMAGE_RESOURCE_DIRECTORY::entries(dir),
         _ => todo!(),
     };
