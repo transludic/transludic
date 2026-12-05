@@ -85,3 +85,29 @@ pub fn add_ticker(request: &'static AtomicU32, due: &'static AtomicU32, grace_ms
         log::warn!("vclock: a second ticker isn't supported");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The ticker requests an interrupt when the clock passes the due time by the grace, at the
+    /// advance that passes it, and not before.
+    #[test]
+    fn ticker_fires_as_the_clock_moves() {
+        static REQUEST: AtomicU32 = AtomicU32::new(1);
+        static DUE: AtomicU32 = AtomicU32::new(0);
+        add_ticker(&REQUEST, &DUE, 8);
+        let now_ms = (now_ns() / 1_000_000) as u32;
+        DUE.store(now_ms + 10 + 1, Ordering::Relaxed); // due in 10 ms
+        advance(Duration::from_millis(17));
+        assert_eq!(REQUEST.load(Ordering::Relaxed), 1); // 7 ms past: within the grace
+        advance(Duration::from_millis(1));
+        assert_eq!(REQUEST.load(Ordering::Relaxed), 0);
+        // Nothing due: no request.
+        REQUEST.store(1, Ordering::Relaxed);
+        DUE.store(0, Ordering::Relaxed);
+        advance(Duration::from_secs(1));
+        assert_eq!(REQUEST.load(Ordering::Relaxed), 1);
+    }
+}
