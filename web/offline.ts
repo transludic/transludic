@@ -11,11 +11,12 @@
 /** The Cache API cache sw.js keeps, shared with precache (keep the name in step). */
 export const CACHE = "theseus-offline-v1";
 
-/** The key sw.js stores a URL under: without its query (the page is the same page for every
- * ?exe=..., and the dev server's module URLs add queries), and absolute. */
-export function cacheKey(url: string): string {
+/** The key sw.js stores a URL under: absolute, and for the page (a navigation to it) without its
+ * query, since the page is the same page for every ?exe=...; any other URL keeps its query (a
+ * module's ?v= or ?import from the dev server names a different file). */
+export function cacheKey(url: string, page = false): string {
   const u = new URL(url, location.href);
-  u.search = "";
+  if (page) u.search = "";
   u.hash = "";
   return u.href;
 }
@@ -76,7 +77,7 @@ export async function precache(name: string, index: string | undefined): Promise
     try {
       const response = await fetch(url, { cache: "no-cache" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      await cache.put(cacheKey(url), response);
+      await cache.put(cacheKey(url, url === location.href), response);
       cached++;
     } catch (e) {
       failed.push(`${url} (${e})`);

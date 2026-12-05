@@ -1,7 +1,7 @@
 // Note that the specific exe here doesn't matter, we just need the same types found in all of them.
 import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
-import { openAudio } from "./audio.js";
+import { closeAudio, openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, touchLayoutFor, touchSettings } from "./touchui.js";
@@ -479,6 +479,11 @@ function debug(e: PointerEvent) {
   debugDom.innerText = `${e.type} ${e.pointerType} button=${e.button} buttons=${e.buttons} client=${Math.round(e.clientX)},${Math.round(e.clientY)} movement=${e.movementX},${e.movementY} lock=${document.pointerLockElement ? "yes" : "no"}`;
 }
 
+/** The answer to a call the worker waits for that failed (threw, or its promise did): host/src/wasm.rs
+ * FAILED, which no call answers otherwise (no message for poll_message and wait_message, no surface
+ * or window, a file call that failed). */
+const SYNC_FAILED = -1;
+
 /** MouseEvent.buttons (1 left, 2 right, 4 middle) as host::MouseButton (1 left, 2 middle, 4 right). */
 function hostButtons(b: number): number {
   return (b & 1) | ((b & 4) >> 1) | ((b & 2) << 1);
@@ -518,17 +523,17 @@ class Host implements exe.WasmHost {
       // Answer anyway (failure, as for a promise that fails): the worker would wait forever.
       console.error(`${msg.func}: ${err}`);
       this.telemetry?.error(`${msg.func}: ${err}`);
-      if (msg.retAddr) this.finishSync(msg.retAddr, 2);
+      if (msg.retAddr) this.finishSync(msg.retAddr, SYNC_FAILED);
       return;
     }
     if (msg.retAddr) {
       if (ret instanceof Promise) {
-        // The worker waits for an answer: a call that fails gets 2 (failure, for the file calls).
+        // The worker waits for an answer, also from a call that fails.
         ret.then(
           (ret) => this.finishSync(msg.retAddr, ret),
           (e) => {
             console.error(`${msg.func}: ${e}`);
-            this.finishSync(msg.retAddr, 2);
+            this.finishSync(msg.retAddr, SYNC_FAILED);
           },
         );
         return;
@@ -871,6 +876,11 @@ class Host implements exe.WasmHost {
     openAudio(this.wasmMemory, counters, data, size, rate, channels, log).catch((e) => log(`audio: ${e}`));
   }
 
+  /** The program closed the stream audio_open started (host/src/wasm.rs AudioStream's drop). */
+  audio_close(counters: number): void {
+    closeAudio(counters);
+  }
+
   /** The word in wasm memory holding the end of the guest memory the program uses (runtime
    * GUEST_TOP): telemetry reports it, test harnesses read it (globalThis.guestTopMB). */
   guest_top(addr: number): void {
@@ -881,7 +891,8 @@ class Host implements exe.WasmHost {
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
    * `request` whenever the time in the word at `due` (the worker's performance.now() in ms, + 1;
    * 0 for none) is `grace` ms past. The worker running the program never yields, so the page
-   * does it in their shared memory; `origin` is the worker's time origin. */
+   * does it in their shared memory; `origin` is the worker's time origin. (Not under the virtual
+   * clock, THESEUS_VCLOCK: host/src/vclock.rs checks it as that clock moves.) */
   ticker(request: number, due: number, grace: number, origin: number): void {
     setInterval(() => {
       const words = new Int32Array(this.wasmMemory.buffer);

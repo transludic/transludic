@@ -104,6 +104,9 @@ pub struct AudioStream {
     /// The drain while nothing plays, and whether the page was playing at the last look.
     idle: Mutex<(host::Drain, bool)>,
     spec: host::AudioSpec,
+    /// Bytes put_data couldn't fit in the ring: since the last report, in all, and when that
+    /// report was (real ms).
+    dropped: Mutex<(u64, u64, f64)>,
 }
 
 impl AudioStream {
@@ -142,6 +145,9 @@ impl AudioStream {
         let write = ring.write.load(Ordering::Relaxed);
         let free = RING_BYTES - write.wrapping_sub(ring.read.load(Ordering::Acquire)) as usize;
         let len = data.len().min(free);
+        if len < data.len() {
+            self.note_dropped(data.len() - len);
+        }
         let at = write as usize % RING_BYTES;
         let first = len.min(RING_BYTES - at);
         // Only the bytes past `write` change, which the worklet doesn't read until the store
@@ -156,6 +162,41 @@ impl AudioStream {
     }
 
     pub fn resume(&self) {}
+
+    /// `n` bytes didn't fit in the ring: dropped, not waited for. The worklet frees space as it
+    /// plays, but it can stop at any moment without the program knowing (the context suspended
+    /// for a call or a hidden page, a processor error), and this worker never yields, so a wait
+    /// for space could last for good; programs that pace themselves by queued_bytes don't get
+    /// here. Reported at most once a second.
+    fn note_dropped(&self, n: usize) {
+        let mut d = self.dropped.lock().unwrap();
+        d.0 += n as u64;
+        d.1 += n as u64;
+        let now = now_ms();
+        if now - d.2 >= 1000.0 {
+            log::warn!(
+                "audio: {} bytes didn't fit in the ring and were dropped ({} in all)",
+                d.0,
+                d.1
+            );
+            d.0 = 0;
+            d.2 = now;
+        }
+    }
+}
+
+impl Drop for AudioStream {
+    /// The page stops playing the ring. The ring itself stays: the page's player may still touch
+    /// its counters until it has stopped.
+    fn drop(&mut self) {
+        let addr = self.ring as *const Ring as u32;
+        let args = js_sys::Array::of1(&JsValue::from(addr));
+        host::host()
+            .chan
+            .lock()
+            .unwrap()
+            .send_async("audio_close", args);
+    }
 }
 
 pub struct Host {
@@ -205,6 +246,7 @@ impl Host {
             ring,
             idle: Mutex::new((host::Drain::new(spec), false)),
             spec,
+            dropped: Mutex::new((0, 0, f64::NEG_INFINITY)),
         }
     }
 
@@ -235,13 +277,17 @@ impl Host {
 
     /// Runtime interrupts: store 0 to `*request` whenever the time in `*due` (this host's
     /// `time()` + 1, or 0 for none) is `grace_ms` past. Done by the page, in shared memory, since
-    /// this worker never yields; it gets this worker's time origin to read the same clock.
+    /// this worker never yields; it gets this worker's time origin to read the same clock. Under
+    /// the virtual clock, which the page can't read, crate::vclock does it instead.
     pub fn start_ticker(
         &self,
         request: &'static std::sync::atomic::AtomicU32,
         due: &'static std::sync::atomic::AtomicU32,
         grace_ms: u32,
     ) {
+        if crate::vclock::on() {
+            return crate::vclock::add_ticker(request, due, grace_ms);
+        }
         let origin = PERF.with(|p| p.time_origin());
         self.chan.lock().unwrap().ticker(
             request.as_ptr() as u32,
@@ -502,6 +548,10 @@ pub fn set_current_dir(path: &str) {
 
 struct WebHostSendChannel {}
 
+/// The page's answer to a call the worker waits for that failed on the page (it threw): see
+/// web/host.ts SYNC_FAILED. Each call takes it for its own failure.
+const FAILED: i32 = -1;
+
 #[wasm_bindgen(typescript_custom_section)]
 const MSG_TYPES: &'static str = r#"
 export interface Msg {
@@ -523,6 +573,7 @@ export interface WasmHost {
     set_indexed(surface_id: number, ptr: number, len: number, palette: number): void;
 
     audio_open(counters: number, data: number, size: number, rate: number, channels: number): void;
+    audio_close(counters: number): void;
 
     ticker(request: number, due: number, grace: number, origin: number): void;
 
@@ -556,11 +607,17 @@ impl WebHostSendChannel {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(width));
         args.push(&JsValue::from(height));
-        self.send_sync("create_surface", args)
+        let id = self.send_sync("create_surface", args);
+        if id == FAILED {
+            // (Kept: the page fails the calls that name it, which the program doesn't wait on.)
+            log::error!("create_surface({width}x{height}): the page couldn't create it");
+        }
+        id
     }
 
     /// Have the page play `ring` (see AudioStream): the addresses of its counters (write,
     /// read, running) and samples, its size, and the samples' rate and channels.
+    /// (AudioStream's drop sends "audio_close" with the same counters' address.)
     fn audio_open(&mut self, ring: &Ring, spec: host::AudioSpec) {
         let args = js_sys::Array::new();
         for v in [
@@ -591,7 +648,11 @@ impl WebHostSendChannel {
         args.push(&JsValue::from(title));
         args.push(&JsValue::from(width));
         args.push(&JsValue::from(height));
-        self.send_sync("create_window", args)
+        let id = self.send_sync("create_window", args);
+        if id == FAILED {
+            log::error!("create_window({title:?}, {width}x{height}): the page couldn't create it");
+        }
+        id
     }
 
     pub fn resize_window(&mut self, id: i32, width: u32, height: u32) {
@@ -619,11 +680,11 @@ impl WebHostSendChannel {
         if let Some(offset) = offset {
             args.push(&JsValue::from(offset as f64));
         }
-        // 1: filled in; 2: the page couldn't get it.
+        // 1: filled in; 2 (or FAILED): the page couldn't get it.
         self.send_sync("read_file", args) == 1
     }
 
-    /// 1: stored; 2: not (no file tree, or the browser couldn't write it).
+    /// 1: stored; 2 (or FAILED): not (no file tree, or the browser couldn't write it).
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(path));
@@ -659,7 +720,8 @@ impl WebHostSendChannel {
     fn parse_message(buf: &[i32; 4]) -> Option<host::Message> {
         // TOOD: some sort of structured encoding
         Some(match buf[0] {
-            -1 => return None,
+            // No message, or the page failed to give one (FAILED).
+            FAILED => return None,
             2 | 3 | 4 => {
                 // The button that changed is in the low half, the buttons held
                 // after the event in the high half.
@@ -721,9 +783,15 @@ impl WebHostSendChannel {
     }
 
     pub fn wait_message(&mut self) -> host::Message {
-        let mut buf = [0i32; 4];
-        self.send_sync_buf("wait_message", js_sys::Array::new(), &mut buf);
-        Self::parse_message(&buf).unwrap()
+        loop {
+            let mut buf = [0i32; 4];
+            self.send_sync_buf("wait_message", js_sys::Array::new(), &mut buf);
+            // FAILED: the page couldn't pass on the event it had (it dropped it): wait for the
+            // next one.
+            if let Some(msg) = Self::parse_message(&buf) {
+                return msg;
+            }
+        }
     }
 
     fn send_sync(&mut self, msg: &str, args: js_sys::Array) -> i32 {

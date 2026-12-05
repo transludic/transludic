@@ -162,8 +162,11 @@ mod imp {
     }
 }
 
-#[cfg(target_family = "wasm")]
-mod imp {
+/// The browser's filesystem: in memory, with the program's files held by the page. Also built
+/// natively for its unit tests, with a stand-in for the page (`page`).
+#[cfg(any(target_family = "wasm", test))]
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+mod mem {
     use std::{
         collections::{BTreeMap, HashMap},
         sync::{
@@ -173,6 +176,51 @@ mod imp {
     };
 
     use super::*;
+
+    /// The page's side of the files: the host's file calls.
+    #[cfg(target_family = "wasm")]
+    mod page {
+        pub fn read_file(path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
+            crate::host().read_file(path, offset, buf)
+        }
+        pub fn persist_file(path: &str, data: &[u8]) -> bool {
+            crate::host().persist_file(path, data)
+        }
+        pub fn forget_file(path: &str) {
+            crate::host().forget_file(path)
+        }
+    }
+
+    /// A stand-in for the page in unit tests: the files it keeps, by path.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) mod page {
+        use std::{collections::BTreeMap, sync::Mutex};
+
+        pub static FILES: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+        pub fn read_file(path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
+            let files = FILES.lock().unwrap();
+            let Some(data) = files.get(path) else {
+                return false;
+            };
+            let at = offset.unwrap_or(0) as usize;
+            if at + buf.len() > data.len() {
+                return false;
+            }
+            buf.copy_from_slice(&data[at..at + buf.len()]);
+            true
+        }
+        pub fn persist_file(path: &str, data: &[u8]) -> bool {
+            FILES
+                .lock()
+                .unwrap()
+                .insert(path.to_string(), data.to_vec());
+            true
+        }
+        pub fn forget_file(path: &str) {
+            FILES.lock().unwrap().remove(path);
+        }
+    }
 
     /// A file's contents: in memory (mounted, or written where the page couldn't keep it), or
     /// held by the page (the program's files, and what it wrote), which reads them into wasm
@@ -205,7 +253,7 @@ mod imp {
             Content::Remote(n, _) => *n,
         };
         let mut data = vec![0; len as usize];
-        Some(if crate::host().read_file(path, None, &mut data) {
+        Some(if page::read_file(path, None, &mut data) {
             Ok(data)
         } else {
             Err(not_found())
@@ -215,11 +263,61 @@ mod imp {
     /// `path` now holds `data`: given to the page to keep, and then read back from it like the
     /// program's other files, or kept here if the page couldn't.
     fn persist(path: &str, data: &[u8]) -> Content {
-        if crate::host().persist_file(path, data) {
+        if page::persist_file(path, data) {
             Content::remote(data.len() as u64)
         } else {
             Content::Data(data.to_vec())
         }
+    }
+
+    /// `path` is about to be rewritten, renamed or deleted. Its remote readers fetch what they
+    /// haven't cached from the page by path, and the page keeps one copy per path: if readers
+    /// have the current version open, keep its contents here for them until they close, so they
+    /// go on reading what they opened (not the new contents mixed with their cached blocks, or
+    /// nothing). Rare: a program that replaces a large file it still has open for reading.
+    fn retire(path: &str) {
+        let (len, id) = {
+            let fs = fs();
+            let fs = fs.as_ref().unwrap();
+            match fs.files.get(path) {
+                Some(&Content::Remote(len, id))
+                    if fs.readers.contains_key(&id) && !fs.retired.contains_key(&id) =>
+                {
+                    (len, id)
+                }
+                _ => return,
+            }
+        };
+        let mut data = vec![0; len as usize];
+        if !page::read_file(path, None, &mut data) {
+            log::warn!("{path}: couldn't keep the version its readers have open");
+            return;
+        }
+        let mut fs = fs();
+        let fs = fs.as_mut().unwrap();
+        if fs.readers.contains_key(&id) {
+            fs.retired.insert(id, data);
+        }
+    }
+
+    /// How many retired versions are kept (for tests).
+    #[cfg(test)]
+    pub fn retired_versions() -> usize {
+        fs().as_ref().unwrap().retired.len()
+    }
+
+    /// `buf.len()` bytes from `offset` of version `id` of the file at `path`: kept here if it
+    /// was retired, else from the page.
+    fn read_version(path: &str, id: u32, offset: u64, buf: &mut [u8]) -> bool {
+        if let Some(data) = fs().as_ref().unwrap().retired.get(&id) {
+            let at = offset as usize;
+            let Some(part) = data.get(at..at + buf.len()) else {
+                return false;
+            };
+            buf.copy_from_slice(part);
+            return true;
+        }
+        page::read_file(path, Some(offset), buf)
     }
 
     /// An in-memory filesystem, keyed by absolute '/'-separated path.
@@ -230,6 +328,11 @@ mod imp {
         /// Directories made with create_dir (they may have no files yet).
         dirs: std::collections::BTreeSet<String>,
         cwd: String,
+        /// Remote readers open (File::remote), by the id of the version they read.
+        readers: HashMap<u32, usize>,
+        /// Versions rewritten, renamed or deleted while readers had them open: their contents,
+        /// until the last of those readers closes (see retire).
+        retired: HashMap<u32, Vec<u8>>,
     }
 
     static FS: Mutex<Option<MemFs>> = Mutex::new(None);
@@ -238,9 +341,8 @@ mod imp {
         let mut fs = FS.lock().unwrap();
         if fs.is_none() {
             *fs = Some(MemFs {
-                files: Default::default(),
-                dirs: Default::default(),
                 cwd: "/".into(),
+                ..Default::default()
             });
         }
         fs
@@ -267,6 +369,13 @@ mod imp {
 
     fn not_found() -> std::io::Error {
         std::io::Error::new(std::io::ErrorKind::NotFound, "no such file")
+    }
+
+    fn not_writable() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "file not open for writing",
+        )
     }
 
     /// Add a file to the in-memory filesystem. The page calls this for each
@@ -357,7 +466,7 @@ mod imp {
                     let block = &mut self.blocks[i];
                     block.key = (id, n);
                     block.data.resize(BLOCK.min(len - n * BLOCK) as usize, 0);
-                    if !crate::host().read_file(path, Some(n * BLOCK), &mut block.data) {
+                    if !read_version(path, id, n * BLOCK, &mut block.data) {
                         block.used = 0;
                         block.key = (0, 0);
                         return Err(not_found());
@@ -381,22 +490,30 @@ mod imp {
         /// A remote file larger than a block, opened for reading: its length and id. Reads go
         /// through the block cache (or, if long, straight into the caller's buffer) instead of
         /// the file being held whole. Smaller files are read whole when opened: one trip to the
-        /// page either way, and a reader keeps what it opened if the program rewrites the file.
+        /// page either way, and a reader keeps what it opened if the program rewrites the file
+        /// (as a remote reader does too, see retire).
         remote: Option<(u64, u32)>,
     }
 
     impl File {
         pub fn set_len(&mut self, len: u64) -> Result<()> {
+            // (A remote reader, never writable, holds none of the file: it would store a hole.)
+            if !self.writable {
+                return Err(not_writable());
+            }
             self.data.resize(len as usize, 0);
             self.dirty = true;
             Ok(())
         }
 
         fn store(&mut self) {
-            if !self.dirty {
+            // A remote reader holds none of the file: storing it would replace the file with
+            // nothing (open never marks one dirty).
+            if !self.dirty || self.remote.is_some() {
                 return;
             }
             self.dirty = false;
+            retire(&self.path);
             let content = persist(&self.path, &self.data);
             fs().as_mut()
                 .unwrap()
@@ -408,6 +525,17 @@ mod imp {
     impl Drop for File {
         fn drop(&mut self) {
             self.store();
+            if let Some((_, id)) = self.remote {
+                let mut fs = fs();
+                let fs = fs.as_mut().unwrap();
+                if let Some(n) = fs.readers.get_mut(&id) {
+                    *n -= 1;
+                    if *n == 0 {
+                        fs.readers.remove(&id);
+                        fs.retired.remove(&id);
+                    }
+                }
+            }
         }
     }
 
@@ -421,7 +549,7 @@ mod imp {
                 let buf = &mut buf[..n as usize];
                 if n >= DIRECT {
                     // Straight into the caller's buffer (for ReadFile, the guest's).
-                    if !crate::host().read_file(&self.path, Some(self.pos), buf) {
+                    if !read_version(&self.path, id, self.pos, buf) {
                         return Err(not_found());
                     }
                 } else {
@@ -445,10 +573,7 @@ mod imp {
     impl Write for File {
         fn write(&mut self, buf: &[u8]) -> Result<usize> {
             if !self.writable {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "file not open for writing",
-                ));
+                return Err(not_writable());
             }
             let start = self.pos as usize;
             if self.data.len() < start + buf.len() {
@@ -494,9 +619,21 @@ mod imp {
                 "file exists",
             ));
         }
-        let remote = match fs().as_ref().unwrap().files.get(&path) {
-            Some(Content::Remote(n, id)) if *n > BLOCK && !options.write => Some((*n, *id)),
-            _ => None,
+        // Read in parts: a large remote file the program only reads (OPEN_ALWAYS without write
+        // access opens it with create, but leaves it as it is).
+        // Counted as a reader of its version (see retire).
+        let remote = {
+            let mut fs = fs();
+            let fs = fs.as_mut().unwrap();
+            match fs.files.get(&path) {
+                Some(&Content::Remote(n, id))
+                    if n > BLOCK && !options.write && !options.truncate =>
+                {
+                    *fs.readers.entry(id).or_default() += 1;
+                    Some((n, id))
+                }
+                _ => None,
+            }
         };
         let data = match exists {
             _ if remote.is_some() => Vec::new(),
@@ -510,23 +647,65 @@ mod imp {
             data,
             pos: 0,
             writable: options.write,
-            // A newly created file exists even if nothing is written to it.
-            dirty: options.create || options.create_new || options.truncate,
+            // A newly created file exists even if nothing is written to it, and a truncated one
+            // is empty; an existing file opened as it is changes only when written.
+            dirty: if exists {
+                options.truncate
+            } else {
+                options.create || options.create_new
+            },
             remote,
         })
+    }
+
+    impl MemFs {
+        /// The files' and created directories' paths inside the directory with `prefix`
+        /// (dir_prefix), each file with its contents.
+        fn under<'a>(
+            &'a self,
+            prefix: &'a str,
+        ) -> impl Iterator<Item = (&'a str, Option<&'a Content>)> + 'a {
+            use std::ops::Bound::{Included, Unbounded};
+            let from = (Included(prefix), Unbounded);
+            let files = (self.files.range::<str, _>(from))
+                .take_while(move |(k, _)| k.starts_with(prefix))
+                .map(|(k, c)| (k.as_str(), Some(c)));
+            let dirs = (self.dirs.range::<str, _>(from))
+                .take_while(move |k| k.starts_with(prefix))
+                .map(|k| (k.as_str(), None));
+            files.chain(dirs)
+        }
+
+        /// Whether `dir` (normalized) is a directory: the root, created, or holding something.
+        fn is_dir(&self, dir: &str) -> bool {
+            dir == "/" || self.dirs.contains(dir) || self.under(&dir_prefix(dir)).next().is_some()
+        }
+
+        /// `path` (normalized) went away: its directory stays, as it would on a disk, though no
+        /// file is left in it to imply it.
+        fn keep_parent(&mut self, path: &str) {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                if !parent.is_empty() {
+                    self.dirs.insert(parent.to_string());
+                }
+            }
+        }
     }
 
     pub fn read_dir(path: &Path) -> Result<Vec<DirEntry>> {
         let dir = normalize(path);
         let prefix = dir_prefix(&dir);
+        let fs = fs();
+        let fs = fs.as_ref().unwrap();
+        if !fs.is_dir(&dir) || fs.files.contains_key(&dir) {
+            return Err(not_found());
+        }
         let mut entries: BTreeMap<String, DirEntry> = BTreeMap::new();
-        for (path, data) in &fs().as_ref().unwrap().files {
-            let Some(rest) = path.strip_prefix(&prefix) else {
-                continue;
-            };
-            match rest.split_once('/') {
+        for (path, content) in fs.under(&prefix) {
+            let rest = &path[prefix.len()..];
+            match (rest.split_once('/'), content) {
                 // A file directly in this directory.
-                None => {
+                (None, Some(data)) => {
                     entries.insert(
                         rest.to_string(),
                         DirEntry {
@@ -536,8 +715,10 @@ mod imp {
                         },
                     );
                 }
-                // Something deeper: the first component is a subdirectory.
-                Some((name, _)) => {
+                // A created directory directly in this one, or something deeper: the first
+                // component is a subdirectory.
+                _ => {
+                    let name = rest.split('/').next().unwrap();
                     entries.entry(name.to_string()).or_insert_with(|| DirEntry {
                         name: name.to_string(),
                         is_dir: true,
@@ -546,18 +727,25 @@ mod imp {
                 }
             }
         }
-        if entries.is_empty() {
-            return Err(not_found());
-        }
+        // (An empty directory lists nothing.)
         Ok(entries.into_values().collect())
     }
 
     pub fn remove_file(path: &Path) -> Result<()> {
         let path = normalize(path);
-        let removed = fs().as_mut().unwrap().files.remove(&path);
+        retire(&path);
+        let removed = {
+            let mut fs = fs();
+            let fs = fs.as_mut().unwrap();
+            let removed = fs.files.remove(&path);
+            if removed.is_some() {
+                fs.keep_parent(&path);
+            }
+            removed
+        };
         match removed {
             Some(_) => {
-                crate::host().forget_file(&path);
+                page::forget_file(&path);
                 Ok(())
             }
             None => Err(not_found()),
@@ -576,22 +764,17 @@ mod imp {
 
     pub fn exists(path: &Path) -> bool {
         let path = normalize(path);
-        // The root is always there, even before anything is mounted.
-        if path == "/" {
-            return true;
-        }
         let fs = fs();
-        let files = &fs.as_ref().unwrap().files;
-        // Either a file, or a directory that has something in it or was created.
-        let prefix = dir_prefix(&path);
-        files.contains_key(&path)
-            || fs.as_ref().unwrap().dirs.contains(&path)
-            || files.keys().any(|key| key.starts_with(&prefix))
+        let fs = fs.as_ref().unwrap();
+        // A file, or a directory (the root is always there, even before anything is mounted).
+        fs.files.contains_key(&path) || fs.is_dir(&path)
     }
 
     pub fn is_dir(path: &Path) -> bool {
         let p = normalize(path);
-        exists(path) && !fs().as_ref().unwrap().files.contains_key(&p)
+        let fs = fs();
+        let fs = fs.as_ref().unwrap();
+        fs.is_dir(&p) && !fs.files.contains_key(&p)
     }
 
     pub fn create_dir(path: &Path) -> Result<()> {
@@ -608,32 +791,36 @@ mod imp {
 
     pub fn remove_dir(path: &Path) -> Result<()> {
         let p = normalize(path);
-        let prefix = dir_prefix(&p);
         let mut fs = fs();
         let fs = fs.as_mut().unwrap();
-        if fs.files.keys().any(|k| k.starts_with(&prefix)) {
+        // (A directory known only by its files is in `dirs` once they are gone, see keep_parent.)
+        if p == "/" || fs.files.contains_key(&p) || !fs.is_dir(&p) {
+            return Err(not_found());
+        }
+        if fs.under(&dir_prefix(&p)).next().is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "directory not empty",
             ));
         }
-        if fs.dirs.remove(&p) {
-            Ok(())
-        } else {
-            Err(not_found())
-        }
+        fs.dirs.remove(&p);
+        Ok(())
     }
 
     pub fn rename(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
         let data = contents(&from).ok_or_else(not_found)??;
+        retire(&from);
+        retire(&to);
         let content = persist(&to, &data);
         if from != to {
-            crate::host().forget_file(&from);
+            page::forget_file(&from);
         }
         let mut fs = fs();
         let fs = fs.as_mut().unwrap();
-        fs.files.remove(&from);
+        if fs.files.remove(&from).is_some() {
+            fs.keep_parent(&from);
+        }
         fs.files.insert(to, content);
         Ok(())
     }
@@ -641,6 +828,7 @@ mod imp {
     pub fn copy(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
         let data = contents(&from).ok_or_else(not_found)??;
+        retire(&to);
         let content = persist(&to, &data);
         fs().as_mut().unwrap().files.insert(to, content);
         Ok(())
@@ -660,9 +848,193 @@ mod imp {
     }
 }
 
+#[cfg(target_family = "wasm")]
+use mem as imp;
+
 pub use imp::{
     File, copy, create_dir, current_dir, exists, is_dir, open, read_dir, remove_dir, remove_file,
     rename, set_current_dir,
 };
 #[cfg(target_family = "wasm")]
 pub use imp::{mount, mount_remote};
+
+/// The browser's filesystem (`mem`), with a stand-in for the page. The filesystem is global, so
+/// each test works in a directory of its own.
+#[cfg(test)]
+mod tests {
+    use super::mem::{self, page};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::path::Path;
+
+    /// A file the page holds, `len` bytes of a pattern starting at `seed`, mounted as remote.
+    fn mount_page_file(path: &str, len: usize, seed: u8) -> Vec<u8> {
+        let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_add(seed)).collect();
+        page::FILES
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), data.clone());
+        mem::mount_remote(path, len as u64);
+        data
+    }
+
+    fn page_len(path: &str) -> Option<usize> {
+        page::FILES.lock().unwrap().get(path).map(|d| d.len())
+    }
+
+    fn open(
+        path: &str,
+        f: impl FnOnce(&mut super::OpenOptions) -> &mut super::OpenOptions,
+    ) -> std::io::Result<mem::File> {
+        f(&mut super::OpenOptions::new()).open_mem(path)
+    }
+
+    impl super::OpenOptions {
+        fn open_mem(&self, path: &str) -> std::io::Result<mem::File> {
+            mem::open(Path::new(path), *self)
+        }
+    }
+
+    /// A large remote file opened to read with create (CreateFile OPEN_ALWAYS without write
+    /// access) is read in parts, and closing it leaves the page's copy alone.
+    #[test]
+    fn remote_reader_with_create_keeps_file() {
+        let path = "/t_reader_create/big.u";
+        let data = mount_page_file(path, 600 << 10, 7);
+        {
+            let mut f = open(path, |o| o.read(true).create(true)).unwrap();
+            let mut buf = vec![0; 1000];
+            f.seek(SeekFrom::Start(300 << 10)).unwrap();
+            f.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, data[300 << 10..(300 << 10) + 1000]);
+            assert!(f.flush().is_ok());
+        }
+        assert_eq!(page_len(path), Some(600 << 10));
+        // It can't be cut short either: it isn't open for writing.
+        {
+            let mut f = open(path, |o| o.read(true).create(true)).unwrap();
+            assert!(f.set_len(0).is_err());
+        }
+        assert_eq!(page_len(path), Some(600 << 10));
+        assert!(mem::exists(Path::new(path)));
+        let mut f = open(path, |o| o.read(true)).unwrap();
+        let mut all = Vec::new();
+        f.read_to_end(&mut all).unwrap();
+        assert_eq!(all, data);
+    }
+
+    /// Opening an existing file with create and without writing to it doesn't rewrite it.
+    #[test]
+    fn open_always_unwritten_isnt_stored() {
+        let path = "/t_open_always/small.ini";
+        mem::mount(path, vec![1; 100]); // in memory: a store would give it to the page
+        drop(open(path, |o| o.read(true).write(true).create(true)).unwrap());
+        assert_eq!(page_len(path), None);
+        // A new file is created even if nothing is written.
+        let new = "/t_open_always/new.ini";
+        drop(open(new, |o| o.read(true).create(true)).unwrap());
+        assert_eq!(page_len(new), Some(0));
+    }
+
+    fn names(dir: &str) -> Vec<(String, bool)> {
+        let mut v: Vec<_> = mem::read_dir(Path::new(dir))
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Listings include created directories, and an empty directory lists nothing.
+    #[test]
+    fn read_dir_lists_created_dirs() {
+        let d = "/t_read_dir";
+        mem::mount(&format!("{d}/a.txt"), vec![1, 2, 3]);
+        mem::create_dir(Path::new(&format!("{d}/Save"))).unwrap();
+        mem::create_dir(Path::new(&format!("{d}/Save/Current"))).unwrap();
+        assert_eq!(
+            names(d),
+            [("Save".to_string(), true), ("a.txt".to_string(), false)]
+        );
+        assert_eq!(names(&format!("{d}/Save")), [("Current".to_string(), true)]);
+        assert!(names(&format!("{d}/Save/Current")).is_empty());
+        assert!(mem::read_dir(Path::new(&format!("{d}/missing"))).is_err());
+        assert!(mem::read_dir(Path::new(&format!("{d}/a.txt"))).is_err());
+        // A directory with created directories in it, but no files, exists.
+        let deep = "/t_read_dir_deep";
+        mem::create_dir(Path::new(&format!("{deep}/x"))).unwrap();
+        assert!(mem::is_dir(Path::new(deep)));
+        assert_eq!(names(deep), [("x".to_string(), true)]);
+    }
+
+    /// A directory known only by its files (as every one is after a reload) stays when they are
+    /// deleted, and can then be removed; created directories in it count against removing it.
+    #[test]
+    fn remove_dir_after_its_files() {
+        let d = "/t_remove_dir/Save";
+        mem::mount(&format!("{d}/one.sav"), vec![1]);
+        mount_page_file(&format!("{d}/two.sav"), 10, 0);
+        assert!(mem::remove_dir(Path::new(d)).is_err()); // not empty
+        mem::remove_file(Path::new(&format!("{d}/one.sav"))).unwrap();
+        mem::rename(
+            Path::new(&format!("{d}/two.sav")),
+            Path::new("/t_remove_dir/two.sav"),
+        )
+        .unwrap();
+        assert!(mem::is_dir(Path::new(d)));
+        assert!(names(d).is_empty());
+        mem::create_dir(Path::new(&format!("{d}/sub"))).unwrap();
+        assert!(mem::remove_dir(Path::new(d)).is_err()); // not empty
+        mem::remove_dir(Path::new(&format!("{d}/sub"))).unwrap();
+        mem::remove_dir(Path::new(d)).unwrap();
+        assert!(!mem::exists(Path::new(d)));
+        assert!(mem::remove_dir(Path::new(d)).is_err());
+        assert!(mem::is_dir(Path::new("/t_remove_dir")));
+    }
+
+    fn read_at(f: &mut mem::File, at: usize, len: usize) -> Vec<u8> {
+        let mut buf = vec![0; len];
+        f.seek(SeekFrom::Start(at as u64)).unwrap();
+        f.read_exact(&mut buf).unwrap();
+        buf
+    }
+
+    /// A large file read in parts goes on reading the version it opened when the program
+    /// rewrites, renames or deletes it: no blocks of the new contents among those it cached,
+    /// and no NotFound.
+    #[test]
+    fn remote_reader_keeps_its_version() {
+        let path = "/t_versions/pkg.u";
+        let old = mount_page_file(path, 1536 << 10, 3);
+        let mut r = open(path, |o| o.read(true)).unwrap();
+        assert_eq!(read_at(&mut r, 0, 100), old[..100]); // block 0 cached
+        {
+            let mut w = open(path, |o| o.write(true).create(true).truncate(true)).unwrap();
+            w.write_all(&vec![0xee; 1600 << 10]).unwrap();
+        }
+        assert_eq!(page_len(path), Some(1600 << 10));
+        // A block it hadn't read, and a read long enough to bypass the cache.
+        assert_eq!(
+            read_at(&mut r, 400 << 10, 1000),
+            old[400 << 10..(400 << 10) + 1000]
+        );
+        assert_eq!(read_at(&mut r, 100, 1 << 20), old[100..100 + (1 << 20)]);
+        // A new reader reads the new version.
+        let mut r2 = open(path, |o| o.read(true)).unwrap();
+        assert_eq!(read_at(&mut r2, 300 << 10, 10), [0xee; 10]);
+        // Renamed, then deleted.
+        let moved = "/t_versions/moved.u";
+        mem::rename(Path::new(path), Path::new(moved)).unwrap();
+        assert_eq!(read_at(&mut r2, 700 << 10, 10), [0xee; 10]);
+        assert_eq!(
+            read_at(&mut r, 1500 << 10, 10),
+            old[1500 << 10..(1500 << 10) + 10]
+        );
+        mem::remove_file(Path::new(moved)).unwrap();
+        assert_eq!(page_len(moved), None);
+        assert_eq!(read_at(&mut r2, 1200 << 10, 10), [0xee; 10]);
+        drop(r);
+        drop(r2);
+        assert_eq!(mem::retired_versions(), 0);
+    }
+}
