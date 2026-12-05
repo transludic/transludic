@@ -703,6 +703,11 @@ pub mod shared {
         delete(ctx, n, ptr, |c, r, t| c.delete_texture(&r.gl, t));
     }
 
+    /// glIsTexture: a name of the texture table.
+    pub fn is_texture(name: u32) -> bool {
+        with(|c, _| c.textures.contains_key(&name))
+    }
+
     pub fn bind_texture(target: u32, name: u32) {
         with(|c, r| {
             let unit = c.active_unit;

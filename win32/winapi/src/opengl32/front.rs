@@ -44,6 +44,8 @@ pub struct Gl {
     alpha_func: u32,
     alpha_ref: f32,
     matrices: Matrices,
+    /// Texture names made by glBindTexture and not deleted since (glIsTexture).
+    names: std::collections::HashSet<u32>,
     /// glDepthRange with near > far, which WebGL refuses (INVALID_OPERATION): the range is set
     /// the right way round and clip-space z negated, which maps depth the same way.
     flip_depth: bool,
@@ -206,6 +208,7 @@ impl Gl {
             alpha_func: 0x207, // GL_ALWAYS
             alpha_ref: 0.,
             matrices: Matrices::default(),
+            names: Default::default(),
             flip_depth: false,
             color: [1.; 4],
             uv: [0.; 2],
@@ -698,8 +701,16 @@ pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
         if g.bound != texture {
             g.flush();
             g.bound = texture;
+            if texture != 0 {
+                g.names.insert(texture);
+            }
         }
     });
+}
+
+/// glIsTexture: whether a name was made a texture by glBindTexture and not deleted since.
+pub fn is_texture(texture: u32) -> bool {
+    with(|g| g.names.contains(&texture))
 }
 
 #[win32_derive::dllexport]
@@ -717,6 +728,7 @@ pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
                 continue;
             }
             g.r.delete_texture(t);
+            g.names.remove(&t);
             // A deleted texture that is bound reverts the binding to 0 (so a later upload
             // doesn't make it again).
             if g.bound == t {

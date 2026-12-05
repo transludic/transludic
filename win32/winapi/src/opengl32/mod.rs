@@ -543,7 +543,11 @@ pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn glIsTexture(_ctx: &mut Context, texture: u32) -> u32 {
-    (texture != 0) as u32
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::is_texture(texture) as u32;
+    }
+
+    front::is_texture(texture) as u32
 }
 
 // ---- wgl: one context, always current.
