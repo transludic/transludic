@@ -43,11 +43,11 @@ pub fn set_entry_hook(f: EntryHook) {
 /// An address has one replacement, the first registered: registering the same function for it
 /// again changes nothing, and a different function for it is refused and reported
 /// (`log::error!`), since two replacements of one guest function are a conflict that would
-/// otherwise be decided silently by registration order. Returns how many entries were added.
+/// otherwise be decided silently by registration order. `lifted` reads the result.
 ///
 /// Usually called before the program runs; a registration while it runs is safe (functions
 /// entered afterwards see it).
-pub fn register_lifted(table: &[(u32, Lifted)]) -> usize {
+pub fn register_lifted(table: &[(u32, Lifted)]) {
     let _guard = LIFTED_REGISTER.lock().unwrap_or_else(|e| e.into_inner());
     let old = LIFTED.load(Ordering::Acquire);
     let mut all: Vec<(u32, Lifted)> = if old.is_null() {
@@ -56,12 +56,12 @@ pub fn register_lifted(table: &[(u32, Lifted)]) -> usize {
         // Safety: a table once published is never freed or changed.
         unsafe { (*old).clone() }
     };
-    let mut added = 0;
+    let mut added = false;
     for &(addr, f) in table {
         match all.iter().find(|e| e.0 == addr) {
             None => {
                 all.push((addr, f));
-                added += 1;
+                added = true;
             }
             Some(e) if e.1 as usize == f as usize => {}
             Some(_) => log::error!(
@@ -70,12 +70,11 @@ pub fn register_lifted(table: &[(u32, Lifted)]) -> usize {
             ),
         }
     }
-    if added != 0 {
+    if added {
         // The previous table is leaked: a reader may be scanning it (a few entries, replaced a
         // few times in a process).
         LIFTED.store(Box::into_raw(Box::new(all)), Ordering::Release);
     }
-    added
 }
 
 /// The registered lifted functions, in registration order.
@@ -145,18 +144,19 @@ mod tests {
         static A: [(u32, Lifted); 2] = [(0x1000, one), (0x2000, two)];
         static B: [(u32, Lifted); 1] = [(0x3000, three)];
         assert_eq!(at(0x1000), None);
-        assert_eq!(register_lifted(&A), 2);
+        register_lifted(&A);
+        assert_eq!(lifted().len(), 2);
         // A second registrant adds to the first's (it used to be dropped).
-        assert_eq!(register_lifted(&B), 1);
+        register_lifted(&B);
         assert_eq!(at(0x1000), Some(one as usize));
         assert_eq!(at(0x2000), Some(two as usize));
         assert_eq!(at(0x3000), Some(three as usize));
         // The same table again: nothing changes.
-        assert_eq!(register_lifted(&A), 0);
+        register_lifted(&A);
         assert_eq!(lifted().len(), 3);
         // A different function for a registered address is refused; the rest of that table
         // is still added.
-        assert_eq!(register_lifted(&[(0x1000, three), (0x4000, one)]), 1);
+        register_lifted(&[(0x1000, three), (0x4000, one)]);
         assert_eq!(at(0x1000), Some(one as usize));
         assert_eq!(at(0x4000), Some(one as usize));
         assert_eq!(lifted().len(), 4);
