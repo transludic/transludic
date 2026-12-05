@@ -508,12 +508,18 @@ pub mod IDirectInputDevice {
     #[win32_derive::dllexport]
     pub fn Acquire(_ctx: &mut Context, this: u32) -> u32 {
         set_acquired(this, true);
+        if device(this).0 == DeviceKind::Mouse {
+            user32::state().input.borrow_mut().mouse.dinput = true;
+        }
         DI_OK
     }
 
     #[win32_derive::dllexport]
     pub fn Unacquire(_ctx: &mut Context, this: u32) -> u32 {
         set_acquired(this, false);
+        if device(this).0 == DeviceKind::Mouse {
+            user32::state().input.borrow_mut().mouse.dinput = false;
+        }
         DI_OK
     }
 
@@ -542,6 +548,11 @@ pub mod IDirectInputDevice {
             log::warn!("GetDeviceState: cbData {cbData} does not match {kind:?}");
             return DIERR_INVALIDPARAM;
         }
+        static SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let bit = 1 << (kind == DeviceKind::Mouse) as u8;
+        if SEEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+            log::info!("dinput: the program reads the {kind:?} with GetDeviceState");
+        }
         let mut buf = vec![0u8; len];
         let mut input = user32::state().input.borrow_mut();
         match kind {
@@ -550,14 +561,14 @@ pub mod IDirectInputDevice {
                 buf[..keys].copy_from_slice(&input.dik_state()[..keys]);
             }
             DeviceKind::Mouse => {
-                let (dx, dy) = input.mouse.take_motion();
+                let ((dx, dy), buttons) = input.mouse.take_state();
                 // DIMOUSESTATE: lX, lY, lZ, then rgbButtons.
                 for (ofs, value) in [(0, dx), (4, dy), (8, 0)] {
                     if ofs + 4 <= len {
                         buf[ofs..ofs + 4].copy_from_slice(&value.to_le_bytes());
                     }
                 }
-                for (index, &button) in input.mouse.buttons.iter().enumerate() {
+                for (index, &button) in buttons.iter().enumerate() {
                     if 12 + index < len {
                         buf[12 + index] = button;
                     }
@@ -596,6 +607,11 @@ pub mod IDirectInputDevice {
             ctx.memory.read::<u32>(pdwInOut) as usize
         };
         let peek = dwFlags & DIGDD_PEEK != 0;
+        static SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let bit = 1 << (kind == DeviceKind::Mouse) as u8;
+        if SEEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+            log::info!("dinput: the program reads the {kind:?} with GetDeviceData");
+        }
         let (events, overflowed) = user32::state().input.borrow_mut().take_events(
             kind == DeviceKind::Keyboard,
             capacity,
