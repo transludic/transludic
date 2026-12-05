@@ -944,28 +944,9 @@ pub mod shared {
         if format != 0x1908 || ty != UNSIGNED_BYTE || w <= 0 || h <= 0 {
             return warn_once(format!("glReadPixels {format:#x}/{ty:#x}"));
         }
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        with(|c, r| {
-            c.sync_fb(r);
-            if c.read_fb == 0 {
-                // Framebuffer 0 at the program's size (downsampled when drawn at a scale).
-                r.read_rect(x, y, w, h, &mut buf);
-                c.after_present();
-                return;
-            }
-            unsafe {
-                r.gl.read_pixels(
-                    x,
-                    y,
-                    w,
-                    h,
-                    format,
-                    ty,
-                    glow::PixelPackData::Slice(Some(&mut buf)),
-                )
-            };
-        });
-        ctx.memory[out..][..buf.len()].copy_from_slice(&buf);
+        if let Some(buf) = with(|c, r| c.read_pixels(r, x, y, w, h, out)) {
+            ctx.memory[out..][..buf.len()].copy_from_slice(&buf);
+        }
     }
 
     // ---- Queries.

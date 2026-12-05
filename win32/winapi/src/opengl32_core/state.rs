@@ -920,6 +920,36 @@ impl Core {
         convert(out, format, ty, ifmt, w * h * d)
     }
 
+    /// glReadPixels of RGBA bytes from the read framebuffer: into the bound PIXEL_PACK_BUFFER
+    /// at offset `out` (its copy, then its backend), or else the pixels, for guest memory at
+    /// `out`.
+    pub fn read_pixels(
+        &mut self,
+        r: &mut Renderer,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        out: u32,
+    ) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; (w.max(0) * h.max(0) * 4) as usize];
+        self.sync_fb(r);
+        if self.read_fb == 0 {
+            // Framebuffer 0 at the program's size (downsampled when drawn at a scale).
+            r.read_rect(x, y, w, h, &mut buf);
+            self.after_present();
+        } else {
+            let px = glow::PixelPackData::Slice(Some(&mut buf));
+            unsafe { r.gl.read_pixels(x, y, w, h, 0x1908, UNSIGNED_BYTE, px) };
+        }
+        let pbo = self.bound.get(&PIXEL_PACK_BUFFER).copied().unwrap_or(0);
+        if pbo == 0 {
+            return Some(buf);
+        }
+        self.buffer_sub_data(&r.gl, pbo, out as usize, &buf);
+        None
+    }
+
     // ---- Framebuffers.
 
     pub fn new_fb(&mut self, gl: &Gl) -> u32 {
@@ -1914,6 +1944,32 @@ mod tests {
             let s = shader(&mut c, gl, VERTEX_SHADER, VS);
             c.delete_shader(gl, s);
             assert!(!c.shaders.contains_key(&s));
+        }
+
+        #[test]
+        fn read_pixels_into_a_pack_buffer() {
+            let Some((mut c, mut r)) = setup() else {
+                return;
+            };
+            unsafe {
+                c.sync_fb(&r);
+                r.gl.disable(glow::SCISSOR_TEST);
+                r.gl.clear_color(1.0, 0.0, 1.0, 1.0);
+                r.gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            let pbo = c.new_buffer();
+            c.buffer_data(&r.gl, pbo, vec![7; 16], STATIC_DRAW);
+            c.bound.insert(PIXEL_PACK_BUFFER, pbo);
+            assert_eq!(c.read_pixels(&mut r, 0, 0, 2, 1, 4), None);
+            assert_eq!(
+                c.buffers[&pbo].data,
+                [7, 7, 7, 7, 255, 0, 255, 255, 255, 0, 255, 255, 7, 7, 7, 7]
+            );
+            c.bound.insert(PIXEL_PACK_BUFFER, 0);
+            assert_eq!(
+                c.read_pixels(&mut r, 0, 0, 1, 1, 0),
+                Some(vec![255, 0, 255, 255])
+            );
         }
 
         #[test]
