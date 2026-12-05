@@ -436,15 +436,12 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 let pattern = ctx.memory.read_str(ds.wrapping_add(edx));
                 let attrs = ctx.cpu.regs.get_cx();
                 let mut st = state();
-                let (dir, pat) = match pattern.rsplit_once(['\\', '/', ':']) {
-                    Some((d, p)) => (d.to_string(), p.to_string()),
-                    None => (String::new(), pattern.clone()),
-                };
-                let host_dir = st.files.host_path(&dir);
+                let (dir, pat) = files::split_search(&pattern);
+                let host_dir = st.files.host_path(dir);
                 let mut entries: Vec<host::fs::DirEntry> = host::fs::read_dir(&host_dir)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|e| files::wildcard(&pat, &e.name))
+                    .filter(|e| files::wildcard(pat, &e.name))
                     .filter(|e| !e.is_dir || attrs & 0x10 != 0)
                     .filter(|e| e.name.len() <= 12)
                     .collect();
