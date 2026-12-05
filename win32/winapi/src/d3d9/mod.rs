@@ -906,9 +906,16 @@ fn device_caps(ctx: &mut Context, caps: u32) {
     c[46] = 0x00ff_ffff; // MaxVertexIndex
     c[47] = 16; // MaxStreams
     c[48] = 255; // MaxStreamStride
-    c[49] = 0xfffe_0300; // VertexShaderVersion: vs_3_0
+    // THESEUS_D3D9_SM=1 or 2: report a shader model 1.1 or 2 card (games then take those
+    // paths).
+    let sm = match host::env_var("THESEUS_D3D9_SM").as_deref() {
+        Some("1") => 0x0101,
+        Some("2") => 0x0200,
+        _ => 0x0300,
+    };
+    c[49] = 0xfffe_0000 | sm; // VertexShaderVersion: vs_3_0
     c[50] = 256; // MaxVertexShaderConst
-    c[51] = 0xffff_0300; // PixelShaderVersion: ps_3_0
+    c[51] = 0xffff_0000 | sm; // PixelShaderVersion: ps_3_0
     c[52] = f(65504.0); // PixelShader1xMaxValue
     c[53] = 0x51; // DevCaps2: STREAMOFFSET, CAN_STRETCHRECT_FROM_TEXTURES, VERTEXELEMENTSCANSHARESTREAMOFFSET
     c[58] = 1; // NumberOfAdaptersInGroup
