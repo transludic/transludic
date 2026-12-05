@@ -229,6 +229,11 @@ struct GlState {
     /// filter, mag filter, wrap s/t/r, min LOD).
     sampler_bound: u16,
     sampler_params: [Option<[i32; 6]>; 16],
+    /// The buffer bound to ARRAY_BUFFER, if known.
+    array_buffer: Option<Buffer>,
+    /// Per attribute location of the VAO: the buffer and the vertexAttribPointer arguments
+    /// (size, type, normalized, stride, offset) it was given, if known.
+    attribs: [Option<(Buffer, i32, u32, bool, i32, i32)>; 16],
 }
 
 /// One vertex or pixel half of a program.
@@ -1748,6 +1753,9 @@ impl Backend {
         first: u32,
         count: u32,
     ) -> bool {
+        // This path binds the per-draw buffers itself.
+        self.cache.array_buffer = None;
+        self.cache.attribs = [None; 16];
         let gl = &self.r.gl;
         unsafe { gl.bind_vertex_array(Some(self.vao)) };
         let mut want = 0u32;
@@ -1818,7 +1826,14 @@ impl Backend {
         let mut uploaded = 0;
         let buf = match self.buffers.get(&obj) {
             Some(&buf) => {
-                unsafe { gl.bind_buffer(target, Some(buf)) };
+                // ARRAY_BUFFER's binding is remembered (an attribute pointer reads it): bound
+                // again only when it changes. ELEMENT_ARRAY_BUFFER is the VAO's (one draw's).
+                if target != ARRAY_BUFFER || !self.caching || self.cache.array_buffer != Some(buf) {
+                    unsafe { gl.bind_buffer(target, Some(buf)) };
+                    if target == ARRAY_BUFFER {
+                        self.cache.array_buffer = Some(buf);
+                    }
+                }
                 if std::mem::take(&mut o.discarded) {
                     unsafe { gl.buffer_data_size(target, o.size as i32, DYNAMIC_DRAW) };
                 }
@@ -1861,6 +1876,9 @@ impl Backend {
                 unsafe {
                     gl.bind_buffer(target, Some(buf));
                     gl.buffer_data_u8_slice(target, bytes, usage);
+                }
+                if target == ARRAY_BUFFER {
+                    self.cache.array_buffer = Some(buf);
                 }
                 o.locked.clear();
                 o.discarded = false;
@@ -1957,17 +1975,24 @@ impl Backend {
             };
             let start = (vertex0 + skip * stride as u64).min(u32::MAX as u64);
             let len = (count * stride as u64).min(u32::MAX as u64);
-            if self
-                .sync_buffer(ctx, st, vb, ARRAY_BUFFER, (start as u32, len as u32))
-                .is_none()
-            {
+            let Some(buf) = self.sync_buffer(ctx, st, vb, ARRAY_BUFFER, (start as u32, len as u32))
+            else {
                 return false;
-            }
+            };
             let (size, ty, norm, _) = decl_type(e.ty);
             let gl = &self.r.gl;
+            // Enabled and pointed as the last draw left it: nothing to send. (A pointer takes
+            // the buffer bound now, which sync_buffer just made `buf`.)
+            let pointer = (buf, size, ty, norm, stride as i32, at as i32);
+            let cached = self.caching;
             unsafe {
-                gl.enable_vertex_attrib_array(loc);
-                gl.vertex_attrib_pointer_f32(loc, size, ty, norm, stride as i32, at as i32);
+                if !cached || self.enabled & (1 << loc) == 0 {
+                    gl.enable_vertex_attrib_array(loc);
+                }
+                if !cached || self.cache.attribs[loc as usize] != Some(pointer) {
+                    gl.vertex_attrib_pointer_f32(loc, size, ty, norm, stride as i32, at as i32);
+                    self.cache.attribs[loc as usize] = Some(pointer);
+                }
             }
             want |= 1 << loc;
         }
