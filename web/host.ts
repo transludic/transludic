@@ -882,7 +882,8 @@ class Host implements exe.WasmHost {
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
    * `request` whenever the time in the word at `due` (the worker's performance.now() in ms, + 1;
    * 0 for none) is `grace` ms past. The worker running the program never yields, so the page
-   * does it in their shared memory; `origin` is the worker's time origin. */
+   * does it in their shared memory; `origin` is the worker's time origin. (Not under the virtual
+   * clock, THESEUS_VCLOCK: host/src/vclock.rs checks it as that clock moves.) */
   ticker(request: number, due: number, grace: number, origin: number): void {
     setInterval(() => {
       const words = new Int32Array(this.wasmMemory.buffer);

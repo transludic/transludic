@@ -558,13 +558,16 @@ impl Host {
 
     /// Runtime interrupts (see runtime::interrupt): store 0 to `*request` whenever the time in
     /// `*due` (this host's `time()` + 1, or 0 for none) is `grace_ms` past, checked every
-    /// millisecond from a thread of its own.
+    /// millisecond from a thread of its own (under the virtual clock, by crate::vclock instead).
     pub fn start_ticker(
         &self,
         request: &'static std::sync::atomic::AtomicU32,
         due: &'static std::sync::atomic::AtomicU32,
         grace_ms: u32,
     ) {
+        if crate::vclock::on() {
+            return crate::vclock::add_ticker(request, due, grace_ms);
+        }
         use std::sync::atomic::Ordering::Relaxed;
         let ticker = move || loop {
             std::thread::sleep(std::time::Duration::from_millis(1));

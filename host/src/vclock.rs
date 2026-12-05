@@ -5,10 +5,11 @@
 //! be compared on identical work. The wall clock starts at a fixed date, so a random seed taken
 //! from the time repeats too. Clock queries move it on by QUERY_NS, so a program that waits for
 //! the clock to change by reading it still gets there. (rdtsc advances 1 ns per read between
-//! clock reads, see runtime::rdtsc: deterministic as well.)
+//! clock reads, see runtime::rdtsc: deterministic as well.) Runtime interrupts' ticker
+//! (Host::start_ticker) reads this clock too, checked as it moves (see `add_ticker`).
 
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{LazyLock, OnceLock};
 
 static ON: LazyLock<bool> =
     LazyLock::new(|| crate::env_var("THESEUS_VCLOCK").is_some_and(|v| !v.is_empty() && v != "0"));
@@ -43,5 +44,44 @@ pub fn wall_ms() -> f64 {
 }
 
 pub fn advance(duration: std::time::Duration) {
-    NOW.fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
+    let ns = duration.as_nanos() as u64;
+    let now = NOW.fetch_add(ns, Ordering::Relaxed) + ns;
+    if let Some(t) = TICKER.get() {
+        t.check(now);
+    }
+}
+
+/// The runtime interrupts' ticker on this clock (see Host::start_ticker): `request` is stored 0
+/// once the time in `due` (ms of this clock + 1, 0 for none) is `grace_ms` past.
+struct Ticker {
+    request: &'static AtomicU32,
+    due: &'static AtomicU32,
+    grace_ms: u32,
+}
+
+static TICKER: OnceLock<Ticker> = OnceLock::new();
+
+impl Ticker {
+    fn check(&self, now_ns: u64) {
+        let now = (now_ns / 1_000_000) as u32;
+        let d = self.due.load(Ordering::Relaxed);
+        if d != 0 && now.wrapping_sub(d.wrapping_sub(1)) as i32 >= self.grace_ms as i32 {
+            self.request.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Host::start_ticker on this clock. The hosts' tickers (a thread natively, the page on the web)
+/// compare `due` with the real clock as it runs; this clock moves only when the program waits or
+/// reads it, so the check is made there instead, on the thread that moves it: an interrupt then
+/// comes at the same point of the program in every run.
+pub fn add_ticker(request: &'static AtomicU32, due: &'static AtomicU32, grace_ms: u32) {
+    let ticker = Ticker {
+        request,
+        due,
+        grace_ms,
+    };
+    if TICKER.set(ticker).is_err() {
+        log::warn!("vclock: a second ticker isn't supported");
+    }
 }

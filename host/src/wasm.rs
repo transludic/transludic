@@ -235,13 +235,17 @@ impl Host {
 
     /// Runtime interrupts: store 0 to `*request` whenever the time in `*due` (this host's
     /// `time()` + 1, or 0 for none) is `grace_ms` past. Done by the page, in shared memory, since
-    /// this worker never yields; it gets this worker's time origin to read the same clock.
+    /// this worker never yields; it gets this worker's time origin to read the same clock. Under
+    /// the virtual clock, which the page can't read, crate::vclock does it instead.
     pub fn start_ticker(
         &self,
         request: &'static std::sync::atomic::AtomicU32,
         due: &'static std::sync::atomic::AtomicU32,
         grace_ms: u32,
     ) {
+        if crate::vclock::on() {
+            return crate::vclock::add_ticker(request, due, grace_ms);
+        }
         let origin = PERF.with(|p| p.time_origin());
         self.chan.lock().unwrap().ticker(
             request.as_ptr() as u32,
