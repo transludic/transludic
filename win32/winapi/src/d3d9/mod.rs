@@ -2407,10 +2407,23 @@ pub mod IDirect3DDevice9 {
         if RenderTargetIndex >= 4 || (RenderTargetIndex == 0 && pRenderTarget == 0) {
             return D3DERR_INVALIDCALL;
         }
-        let old = std::mem::replace(
-            &mut lock().render_targets[RenderTargetIndex as usize],
-            pRenderTarget,
-        );
+        let old = {
+            let mut st = lock();
+            // Render target 0 resets the viewport and the scissor rect to the whole surface
+            // (Direct3D 9, as Wine's d3d9): games set a smaller target and then read the
+            // viewport back to size their full-screen quads.
+            if RenderTargetIndex == 0
+                && let Some(o) = st.objects.get(&pRenderTarget)
+            {
+                let (w, h) = (o.width, o.height);
+                st.viewport = [0, 0, w, h, 0f32.to_bits(), 1f32.to_bits()];
+                st.scissor = [0, 0, w as i32, h as i32];
+            }
+            std::mem::replace(
+                &mut st.render_targets[RenderTargetIndex as usize],
+                pRenderTarget,
+            )
+        };
         rebind(ctx, old, pRenderTarget);
         S_OK
     }
