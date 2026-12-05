@@ -162,8 +162,11 @@ mod imp {
     }
 }
 
-#[cfg(target_family = "wasm")]
-mod imp {
+/// The browser's filesystem: in memory, with the program's files held by the page. Also built
+/// natively for its unit tests, with a stand-in for the page (`page`).
+#[cfg(any(target_family = "wasm", test))]
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+mod mem {
     use std::{
         collections::{BTreeMap, HashMap},
         sync::{
@@ -173,6 +176,51 @@ mod imp {
     };
 
     use super::*;
+
+    /// The page's side of the files: the host's file calls.
+    #[cfg(target_family = "wasm")]
+    mod page {
+        pub fn read_file(path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
+            crate::host().read_file(path, offset, buf)
+        }
+        pub fn persist_file(path: &str, data: &[u8]) -> bool {
+            crate::host().persist_file(path, data)
+        }
+        pub fn forget_file(path: &str) {
+            crate::host().forget_file(path)
+        }
+    }
+
+    /// A stand-in for the page in unit tests: the files it keeps, by path.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) mod page {
+        use std::{collections::BTreeMap, sync::Mutex};
+
+        pub static FILES: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+        pub fn read_file(path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
+            let files = FILES.lock().unwrap();
+            let Some(data) = files.get(path) else {
+                return false;
+            };
+            let at = offset.unwrap_or(0) as usize;
+            if at + buf.len() > data.len() {
+                return false;
+            }
+            buf.copy_from_slice(&data[at..at + buf.len()]);
+            true
+        }
+        pub fn persist_file(path: &str, data: &[u8]) -> bool {
+            FILES
+                .lock()
+                .unwrap()
+                .insert(path.to_string(), data.to_vec());
+            true
+        }
+        pub fn forget_file(path: &str) {
+            FILES.lock().unwrap().remove(path);
+        }
+    }
 
     /// A file's contents: in memory (mounted, or written where the page couldn't keep it), or
     /// held by the page (the program's files, and what it wrote), which reads them into wasm
@@ -205,7 +253,7 @@ mod imp {
             Content::Remote(n, _) => *n,
         };
         let mut data = vec![0; len as usize];
-        Some(if crate::host().read_file(path, None, &mut data) {
+        Some(if page::read_file(path, None, &mut data) {
             Ok(data)
         } else {
             Err(not_found())
@@ -215,7 +263,7 @@ mod imp {
     /// `path` now holds `data`: given to the page to keep, and then read back from it like the
     /// program's other files, or kept here if the page couldn't.
     fn persist(path: &str, data: &[u8]) -> Content {
-        if crate::host().persist_file(path, data) {
+        if page::persist_file(path, data) {
             Content::remote(data.len() as u64)
         } else {
             Content::Data(data.to_vec())
@@ -267,6 +315,13 @@ mod imp {
 
     fn not_found() -> std::io::Error {
         std::io::Error::new(std::io::ErrorKind::NotFound, "no such file")
+    }
+
+    fn not_writable() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "file not open for writing",
+        )
     }
 
     /// Add a file to the in-memory filesystem. The page calls this for each
@@ -357,7 +412,7 @@ mod imp {
                     let block = &mut self.blocks[i];
                     block.key = (id, n);
                     block.data.resize(BLOCK.min(len - n * BLOCK) as usize, 0);
-                    if !crate::host().read_file(path, Some(n * BLOCK), &mut block.data) {
+                    if !page::read_file(path, Some(n * BLOCK), &mut block.data) {
                         block.used = 0;
                         block.key = (0, 0);
                         return Err(not_found());
@@ -387,13 +442,19 @@ mod imp {
 
     impl File {
         pub fn set_len(&mut self, len: u64) -> Result<()> {
+            // (A remote reader, never writable, holds none of the file: it would store a hole.)
+            if !self.writable {
+                return Err(not_writable());
+            }
             self.data.resize(len as usize, 0);
             self.dirty = true;
             Ok(())
         }
 
         fn store(&mut self) {
-            if !self.dirty {
+            // A remote reader holds none of the file: storing it would replace the file with
+            // nothing (open never marks one dirty).
+            if !self.dirty || self.remote.is_some() {
                 return;
             }
             self.dirty = false;
@@ -421,7 +482,7 @@ mod imp {
                 let buf = &mut buf[..n as usize];
                 if n >= DIRECT {
                     // Straight into the caller's buffer (for ReadFile, the guest's).
-                    if !crate::host().read_file(&self.path, Some(self.pos), buf) {
+                    if !page::read_file(&self.path, Some(self.pos), buf) {
                         return Err(not_found());
                     }
                 } else {
@@ -445,10 +506,7 @@ mod imp {
     impl Write for File {
         fn write(&mut self, buf: &[u8]) -> Result<usize> {
             if !self.writable {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "file not open for writing",
-                ));
+                return Err(not_writable());
             }
             let start = self.pos as usize;
             if self.data.len() < start + buf.len() {
@@ -494,8 +552,12 @@ mod imp {
                 "file exists",
             ));
         }
+        // Read in parts: a large remote file the program only reads (OPEN_ALWAYS without write
+        // access opens it with create, but leaves it as it is).
         let remote = match fs().as_ref().unwrap().files.get(&path) {
-            Some(Content::Remote(n, id)) if *n > BLOCK && !options.write => Some((*n, *id)),
+            Some(Content::Remote(n, id)) if *n > BLOCK && !options.write && !options.truncate => {
+                Some((*n, *id))
+            }
             _ => None,
         };
         let data = match exists {
@@ -510,8 +572,13 @@ mod imp {
             data,
             pos: 0,
             writable: options.write,
-            // A newly created file exists even if nothing is written to it.
-            dirty: options.create || options.create_new || options.truncate,
+            // A newly created file exists even if nothing is written to it, and a truncated one
+            // is empty; an existing file opened as it is changes only when written.
+            dirty: if exists {
+                options.truncate
+            } else {
+                options.create || options.create_new
+            },
             remote,
         })
     }
@@ -557,7 +624,7 @@ mod imp {
         let removed = fs().as_mut().unwrap().files.remove(&path);
         match removed {
             Some(_) => {
-                crate::host().forget_file(&path);
+                page::forget_file(&path);
                 Ok(())
             }
             None => Err(not_found()),
@@ -629,7 +696,7 @@ mod imp {
         let data = contents(&from).ok_or_else(not_found)??;
         let content = persist(&to, &data);
         if from != to {
-            crate::host().forget_file(&from);
+            page::forget_file(&from);
         }
         let mut fs = fs();
         let fs = fs.as_mut().unwrap();
@@ -660,9 +727,90 @@ mod imp {
     }
 }
 
+#[cfg(target_family = "wasm")]
+use mem as imp;
+
 pub use imp::{
     File, copy, create_dir, current_dir, exists, is_dir, open, read_dir, remove_dir, remove_file,
     rename, set_current_dir,
 };
 #[cfg(target_family = "wasm")]
 pub use imp::{mount, mount_remote};
+
+/// The browser's filesystem (`mem`), with a stand-in for the page. The filesystem is global, so
+/// each test works in a directory of its own.
+#[cfg(test)]
+mod tests {
+    use super::mem::{self, page};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::path::Path;
+
+    /// A file the page holds, `len` bytes of a pattern starting at `seed`, mounted as remote.
+    fn mount_page_file(path: &str, len: usize, seed: u8) -> Vec<u8> {
+        let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_add(seed)).collect();
+        page::FILES
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), data.clone());
+        mem::mount_remote(path, len as u64);
+        data
+    }
+
+    fn page_len(path: &str) -> Option<usize> {
+        page::FILES.lock().unwrap().get(path).map(|d| d.len())
+    }
+
+    fn open(
+        path: &str,
+        f: impl FnOnce(&mut super::OpenOptions) -> &mut super::OpenOptions,
+    ) -> std::io::Result<mem::File> {
+        f(&mut super::OpenOptions::new()).open_mem(path)
+    }
+
+    impl super::OpenOptions {
+        fn open_mem(&self, path: &str) -> std::io::Result<mem::File> {
+            mem::open(Path::new(path), *self)
+        }
+    }
+
+    /// A large remote file opened to read with create (CreateFile OPEN_ALWAYS without write
+    /// access) is read in parts, and closing it leaves the page's copy alone.
+    #[test]
+    fn remote_reader_with_create_keeps_file() {
+        let path = "/t_reader_create/big.u";
+        let data = mount_page_file(path, 600 << 10, 7);
+        {
+            let mut f = open(path, |o| o.read(true).create(true)).unwrap();
+            let mut buf = vec![0; 1000];
+            f.seek(SeekFrom::Start(300 << 10)).unwrap();
+            f.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, data[300 << 10..(300 << 10) + 1000]);
+            assert!(f.flush().is_ok());
+        }
+        assert_eq!(page_len(path), Some(600 << 10));
+        // It can't be cut short either: it isn't open for writing.
+        {
+            let mut f = open(path, |o| o.read(true).create(true)).unwrap();
+            assert!(f.set_len(0).is_err());
+        }
+        assert_eq!(page_len(path), Some(600 << 10));
+        assert!(mem::exists(Path::new(path)));
+        let mut f = open(path, |o| o.read(true)).unwrap();
+        let mut all = Vec::new();
+        f.read_to_end(&mut all).unwrap();
+        assert_eq!(all, data);
+    }
+
+    /// Opening an existing file with create and without writing to it doesn't rewrite it.
+    #[test]
+    fn open_always_unwritten_isnt_stored() {
+        let path = "/t_open_always/small.ini";
+        mem::mount(path, vec![1; 100]); // in memory: a store would give it to the page
+        drop(open(path, |o| o.read(true).write(true).create(true)).unwrap());
+        assert_eq!(page_len(path), None);
+        // A new file is created even if nothing is written.
+        let new = "/t_open_always/new.ini";
+        drop(open(new, |o| o.read(true).create(true)).unwrap());
+        assert_eq!(page_len(new), Some(0));
+    }
+}
