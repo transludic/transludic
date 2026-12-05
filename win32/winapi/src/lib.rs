@@ -125,6 +125,13 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("dsound8", dsound8::IDirectSound3DBuffer::EXPORTS),
     ("dsound8", dsound8::IDirectSound3DListener::EXPORTS),
     ("dsound8", dsound8::IDirectSoundNotify::EXPORTS),
+    // The factories, for programs that load d3d9.dll or dinput8.dll by name and look them up
+    // (Halo; layouts opt in with "dynamic d3d9", "dynamic dinput8"). A program that imports
+    // these DLLs imports the factory too, so its builtins keep their numbering. DirectSoundCreate8
+    // is not here: dsound's importers (most of the other games) would gain a name and renumber;
+    // a program that needs it lists it in a layer file (halo/halo.layer).
+    ("d3d9", &["Direct3DCreate9"]),
+    ("dinput8", &["DirectInput8Create"]),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
