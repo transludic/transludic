@@ -492,7 +492,6 @@ impl Core {
 
     /// The backend buffer of `name` for a use of this kind, made (from the copy) if needed.
     fn be_buffer(&mut self, gl: &Gl, name: u32, kind: Kind) -> Option<Buffer> {
-        let vao_be = self.vaos.get(&self.vao).and_then(|v| v.be);
         let b = self.buffers.get_mut(&name)?;
         let slot = match kind {
             Kind::Data => &mut b.data_be,
@@ -514,11 +513,12 @@ impl Core {
                     gl.bind_vertex_array(None);
                     gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(h));
                     gl.buffer_data_u8_slice(ELEMENT_ARRAY_BUFFER, &b.data, usage);
-                    self.be_vao = None;
-                    let _ = vao_be;
                 }
             }
             *slot = Some(h);
+            if kind == Kind::Index {
+                self.element_bound_on_vao0();
+            }
             Some(h)
         }
     }
@@ -559,8 +559,17 @@ impl Core {
                         &b.data[offset..end],
                     );
                 }
-                self.be_vao = None;
+                self.element_bound_on_vao0();
             }
+        }
+    }
+
+    /// An index buffer was bound with no vertex array bound: that changed the element binding of
+    /// the backend's default vertex array, which is vertex array 0's, and unbound the program's.
+    fn element_bound_on_vao0(&mut self) {
+        self.be_vao = None;
+        if let Some(v) = self.vaos.get_mut(&0) {
+            v.emitted_element = None;
         }
     }
 
@@ -1905,6 +1914,23 @@ mod tests {
             let s = shader(&mut c, gl, VERTEX_SHADER, VS);
             c.delete_shader(gl, s);
             assert!(!c.shaders.contains_key(&s));
+        }
+
+        #[test]
+        fn index_buffers_rebind_vertex_array_0s_elements() {
+            let Some((mut c, r)) = setup() else { return };
+            let gl = &r.gl;
+            let b = c.new_buffer();
+            c.buffer_data(gl, b, vec![0; 6], STATIC_DRAW);
+            // Vertex array 0 had no element buffer, as last sent.
+            c.vaos.get_mut(&0).unwrap().emitted_element = Some(None);
+            let h = c.be_buffer(gl, b, Kind::Index);
+            assert!(h.is_some());
+            // The backend's default vertex array now has it bound: what was sent is unknown.
+            assert_eq!(c.vaos[&0].emitted_element, None);
+            assert_eq!(c.be_vao, None);
+            let bound = unsafe { gl.get_parameter_i32(glow::ELEMENT_ARRAY_BUFFER_BINDING) };
+            assert_ne!(bound, 0);
         }
     }
 }
