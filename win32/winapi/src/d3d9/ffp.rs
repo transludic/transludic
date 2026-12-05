@@ -1,0 +1,600 @@
+//! Direct3D 9's fixed-function pipeline as generated GLSL ES 3.00, one program per state
+//! combination (`VsKey`, `PsKey`). The reference is wined3d's ffp GLSL generator
+//! (glsl_shader.c, shader_glsl_generate_ffp_vertex_shader / fragment shader; read, not linked).
+//!
+//! Vertex attributes sit at fixed locations by declaration usage (`attr`), whether they come
+//! from an FVF or a vertex declaration; the outputs are the shared varyings of glsl.rs.
+
+use super::glsl::{self, FragCommon};
+use std::fmt::Write;
+
+/// Attribute locations of the fixed-function inputs.
+pub mod attr {
+    pub const POSITION: u32 = 0;
+    pub const BLENDWEIGHT: u32 = 1;
+    pub const BLENDINDICES: u32 = 2;
+    pub const NORMAL: u32 = 3;
+    pub const PSIZE: u32 = 4;
+    pub const DIFFUSE: u32 = 5;
+    pub const SPECULAR: u32 = 6;
+    pub const TEXCOORD0: u32 = 7;
+    pub const COUNT: u32 = 15;
+}
+
+/// D3DTEXTUREOP values.
+pub mod top {
+    pub const DISABLE: u8 = 1;
+    pub const SELECTARG1: u8 = 2;
+    pub const SELECTARG2: u8 = 3;
+    pub const MODULATE: u8 = 4;
+    pub const MODULATE2X: u8 = 5;
+    pub const MODULATE4X: u8 = 6;
+    pub const ADD: u8 = 7;
+    pub const ADDSIGNED: u8 = 8;
+    pub const ADDSIGNED2X: u8 = 9;
+    pub const SUBTRACT: u8 = 10;
+    pub const ADDSMOOTH: u8 = 11;
+    pub const BLENDDIFFUSEALPHA: u8 = 12;
+    pub const BLENDTEXTUREALPHA: u8 = 13;
+    pub const BLENDFACTORALPHA: u8 = 14;
+    pub const BLENDTEXTUREALPHAPM: u8 = 15;
+    pub const BLENDCURRENTALPHA: u8 = 16;
+    pub const PREMODULATE: u8 = 17;
+    pub const MODULATEALPHA_ADDCOLOR: u8 = 18;
+    pub const MODULATECOLOR_ADDALPHA: u8 = 19;
+    pub const MODULATEINVALPHA_ADDCOLOR: u8 = 20;
+    pub const MODULATEINVCOLOR_ADDALPHA: u8 = 21;
+    pub const BUMPENVMAP: u8 = 22;
+    pub const BUMPENVMAPLUMINANCE: u8 = 23;
+    pub const DOTPRODUCT3: u8 = 24;
+    pub const MULTIPLYADD: u8 = 25;
+    pub const LERP: u8 = 26;
+}
+
+/// D3DTA_* argument selectors and modifiers.
+pub mod ta {
+    pub const DIFFUSE: u8 = 0;
+    pub const CURRENT: u8 = 1;
+    pub const TEXTURE: u8 = 2;
+    pub const TFACTOR: u8 = 3;
+    pub const SPECULAR: u8 = 4;
+    pub const TEMP: u8 = 5;
+    pub const CONSTANT: u8 = 6;
+    pub const SELECTMASK: u8 = 0x0f;
+    pub const COMPLEMENT: u8 = 0x10;
+    pub const ALPHAREPLICATE: u8 = 0x20;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct VsKey {
+    /// XYZRHW positions: already in screen space (`u_screen` maps them).
+    pub rhw: bool,
+    pub normal: bool,
+    pub diffuse: bool,
+    pub specular: bool,
+    /// Bits: the diffuse (1) and specular (2) inputs are D3DCOLOR (B, G, R, A bytes).
+    pub color_bgra: u8,
+    /// Texture coordinate sets in the vertex, and each one's component count (1-4).
+    pub tex_sets: u8,
+    pub tex_dims: [u8; 8],
+    pub lighting: bool,
+    /// Light types of the enabled lights, in order (D3DLIGHTTYPE: 1 point, 2 spot, 3
+    /// directional), 0 after the last.
+    pub lights: [u8; 8],
+    pub local_viewer: bool,
+    pub normalize: bool,
+    pub specular_enable: bool,
+    /// D3DMATERIALCOLORSOURCE of diffuse, specular, ambient, emissive (0 material, 1 color1,
+    /// 2 color2), already resolved against COLORVERTEX and the vertex's colors.
+    pub mcs: [u8; 4],
+    /// Per stage: D3DTSS_TEXCOORDINDEX (generation mode << 16 folded to bits 4-7, set index in
+    /// bits 0-3).
+    pub texgen: [u8; 8],
+    /// Per stage: D3DTSS_TEXTURETRANSFORMFLAGS count (0: no transform) | 0x100 projected... as
+    /// the count only (projection is the pixel side's).
+    pub tex_transform: [u8; 8],
+    /// Vertex fog: 0 none, 1 linear, 2 exp, 3 exp2 (on eye depth), 4 the specular alpha (fog
+    /// factor of pretransformed vertices, or FOGVERTEXMODE none), 5 the eye depth itself (for
+    /// table fog, which the pixel side computes).
+    pub fog: u8,
+    pub range_fog: bool,
+    pub point_size: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Stage {
+    pub cop: u8,
+    pub carg: [u8; 3],
+    pub aop: u8,
+    pub aarg: [u8; 3],
+    /// The result goes to the temp register instead of current.
+    pub temp: bool,
+    /// Texture type: 0 2D, 1 cube, 2 volume.
+    pub tex_type: u8,
+    /// D3DTTFF_PROJECTED: the coordinate component to divide by (2, 3 or 4), 0 for none.
+    pub projected: u8,
+    /// One- or two-channel float texture (see format::Fixup): 1 R, 2 RG.
+    pub fixup: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct PsKey {
+    /// Stages up to the first disabled one.
+    pub stages: [Stage; 8],
+    pub count: u8,
+    pub specular_add: bool,
+    pub common: FragCommon,
+}
+
+fn mcs(src: u8, material: &str) -> String {
+    match src {
+        1 => "diffuse_in".to_string(),
+        2 => "specular_in".to_string(),
+        _ => material.to_string(),
+    }
+}
+
+/// The fixed-function vertex shader for a key.
+pub fn vertex(k: &VsKey) -> String {
+    let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
+    s.push_str(glsl::POSITION_FIXUP);
+    s.push_str(glsl::VARYINGS_OUT);
+    s.push_str(
+        "in vec4 a_pos;\nin vec3 a_normal;\nin vec4 a_diffuse;\nin vec4 a_specular;\nin float a_psize;\n",
+    );
+    for i in 0..k.tex_sets.min(8) {
+        let _ = writeln!(s, "in vec4 a_tex{i};");
+    }
+    s.push_str(
+        "uniform mat4 u_wv;\nuniform mat4 u_proj;\nuniform mat3 u_normalmat;\nuniform mat4 u_texmat[8];
+uniform vec4 u_screen;
+uniform vec4 u_mat_diffuse;\nuniform vec4 u_mat_ambient;\nuniform vec4 u_mat_specular;\nuniform vec4 u_mat_emissive;
+uniform float u_mat_power;\nuniform vec4 u_ambient;
+uniform vec4 u_light_diffuse[8];\nuniform vec4 u_light_specular[8];\nuniform vec4 u_light_ambient[8];
+uniform vec4 u_light_pos[8];\nuniform vec4 u_light_dir[8];
+uniform vec4 u_light_att[8];\nuniform vec4 u_light_spot[8];
+uniform vec4 u_fogparam;\nuniform vec4 u_pointsize;
+vec3 ffp_normalize(vec3 n) { float l = dot(n, n); return l == 0.0 ? n : n * inversesqrt(l); }
+void main() {
+",
+    );
+    let bgra = |bit: u8| if k.color_bgra & bit != 0 { ".zyxw" } else { "" };
+    if k.diffuse {
+        let _ = writeln!(s, "    vec4 diffuse_in = a_diffuse{};", bgra(1));
+    } else {
+        s.push_str("    vec4 diffuse_in = vec4(1.0);\n");
+    }
+    if k.specular {
+        let _ = writeln!(s, "    vec4 specular_in = a_specular{};", bgra(2));
+    } else {
+        s.push_str("    vec4 specular_in = vec4(0.0);\n");
+    }
+    if k.rhw {
+        // Screen space (x, y in pixels, z in [0, 1], 1/w) to Direct3D clip space: u_screen is
+        // (viewport x, y, 2 / width, -2 / height); w = 1 / rhw restores perspective-correct
+        // interpolation.
+        s.push_str(
+            "    vec4 ec_pos = vec4(a_pos.xyz, 1.0);
+    float w = (a_pos.w == 0.0) ? 1.0 : 1.0 / a_pos.w;
+    vec4 clip = vec4((a_pos.x - u_screen.x) * u_screen.z - 1.0, (a_pos.y - u_screen.y) * u_screen.w + 1.0, a_pos.z, 1.0) * w;
+    gl_Position = d3d_fixup(clip);
+",
+        );
+    } else {
+        s.push_str(
+            "    vec4 ec_pos = u_wv * vec4(a_pos.xyz, 1.0);
+    gl_Position = d3d_fixup(u_proj * ec_pos);
+    ec_pos /= ec_pos.w;
+",
+        );
+    }
+    s.push_str("    vec3 normal = vec3(0.0);\n");
+    if k.normal && !k.rhw {
+        s.push_str("    normal = u_normalmat * a_normal;\n");
+        if k.normalize {
+            s.push_str("    normal = ffp_normalize(normal);\n");
+        }
+    }
+    if k.lighting && !k.rhw {
+        let (dm, sm, am, em) = (
+            mcs(k.mcs[0], "u_mat_diffuse"),
+            mcs(k.mcs[1], "u_mat_specular"),
+            mcs(k.mcs[2], "u_mat_ambient"),
+            mcs(k.mcs[3], "u_mat_emissive"),
+        );
+        s.push_str(
+            "    vec3 ambient = u_ambient.xyz;\n    vec3 diffuse = vec3(0.0);\n    vec4 specular = vec4(0.0);\n    vec3 dir, dst;\n    float att, t;\n",
+        );
+        for (i, &ty) in k.lights.iter().enumerate() {
+            if ty == 0 {
+                break;
+            }
+            let footer = |s: &mut String| {
+                let _ = writeln!(
+                    s,
+                    "        diffuse += clamp(dot(dir, normal), 0.0, 1.0) * u_light_diffuse[{i}].xyz * att;"
+                );
+                if k.local_viewer {
+                    s.push_str(
+                        "        t = dot(normal, ffp_normalize(dir - ffp_normalize(ec_pos.xyz)));\n",
+                    );
+                } else {
+                    s.push_str(
+                        "        t = dot(normal, ffp_normalize(dir + vec3(0.0, 0.0, -1.0)));\n",
+                    );
+                }
+                if k.specular_enable {
+                    let _ = writeln!(
+                        s,
+                        "        if (dot(dir, normal) > 0.0 && t > 0.0) specular += pow(t, u_mat_power) * u_light_specular[{i}] * att;"
+                    );
+                }
+            };
+            match ty {
+                3 => {
+                    let _ = writeln!(
+                        s,
+                        "    {{ ambient += u_light_ambient[{i}].xyz; att = 1.0; dir = ffp_normalize(-u_light_dir[{i}].xyz);"
+                    );
+                    if k.normal {
+                        footer(&mut s);
+                    }
+                    s.push_str("    }\n");
+                }
+                _ => {
+                    let _ = writeln!(
+                        s,
+                        "    dir = u_light_pos[{i}].xyz - ec_pos.xyz;
+    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;
+    if (dst.y <= u_light_att[{i}].x) {{
+        dir = ffp_normalize(dir);
+        att = 1.0 / dot(dst, u_light_att[{i}].yzw);"
+                    );
+                    if ty == 2 {
+                        // u_light_spot: cos(theta / 2), cos(phi / 2), falloff.
+                        let _ = writeln!(
+                            s,
+                            "        t = dot(-dir, ffp_normalize(u_light_dir[{i}].xyz));
+        if (t <= u_light_spot[{i}].y) att = 0.0;
+        else if (t <= u_light_spot[{i}].x) att *= pow((t - u_light_spot[{i}].y) / (u_light_spot[{i}].x - u_light_spot[{i}].y), u_light_spot[{i}].z);"
+                        );
+                    }
+                    let _ = writeln!(s, "        ambient += u_light_ambient[{i}].xyz * att;");
+                    if k.normal {
+                        footer(&mut s);
+                    }
+                    s.push_str("    }\n");
+                }
+            }
+        }
+        let _ = writeln!(
+            s,
+            "    vec4 color0 = vec4({am}.xyz * ambient + {dm}.xyz * diffuse + {em}.xyz, {dm}.w);"
+        );
+        if k.specular_enable {
+            let _ = writeln!(s, "    vec4 color1 = {sm} * specular;");
+        } else {
+            s.push_str("    vec4 color1 = specular_in;\n");
+        }
+    } else {
+        s.push_str("    vec4 color0 = diffuse_in;\n    vec4 color1 = specular_in;\n");
+    }
+    s.push_str("    d3d_c0 = clamp(color0, 0.0, 1.0);\n    d3d_c1 = clamp(color1, 0.0, 1.0);\n");
+    for i in 0..8 {
+        let tg = k.texgen[i];
+        let set = (tg & 15) as usize;
+        let coord = match tg >> 4 {
+            1 => "vec4(normal, 1.0)".to_string(),
+            2 => "ec_pos".to_string(),
+            3 => "vec4(reflect(ffp_normalize(ec_pos.xyz), normal), 1.0)".to_string(),
+            4 => {
+                let _ = writeln!(
+                    s,
+                    "    {{ vec3 r = reflect(ffp_normalize(ec_pos.xyz), normal); float m = 2.0 * length(vec3(r.xy, r.z + 1.0)); d3d_t{i} = vec4(r.xy / m + 0.5, 0.0, 1.0); }}"
+                );
+                continue;
+            }
+            _ if set < k.tex_sets as usize => {
+                // Direct3D pads a coordinate with 1 after its last component, then zeros,
+                // which is what texture matrices act on (2D coordinates translate by row 3).
+                if k.tex_transform[i] != 0 {
+                    match k.tex_dims[set] {
+                        1 => format!("vec4(a_tex{set}.x, 1.0, 0.0, 0.0)"),
+                        2 => format!("vec4(a_tex{set}.xy, 1.0, 0.0)"),
+                        3 => format!("vec4(a_tex{set}.xyz, 1.0)"),
+                        _ => format!("a_tex{set}"),
+                    }
+                } else {
+                    format!("a_tex{set}")
+                }
+            }
+            _ => "vec4(0.0, 0.0, 0.0, 1.0)".to_string(),
+        };
+        if k.tex_transform[i] != 0 && !k.rhw {
+            let _ = writeln!(s, "    d3d_t{i} = u_texmat[{i}] * {coord};");
+        } else {
+            let _ = writeln!(s, "    d3d_t{i} = {coord};");
+        }
+    }
+    // Fog. u_fogparam: start, end, density, 1 / (end - start).
+    let depth = if k.range_fog {
+        "length(ec_pos.xyz)"
+    } else {
+        "abs(ec_pos.z)"
+    };
+    match k.fog {
+        1 => {
+            let _ = writeln!(s, "    d3d_fog = (u_fogparam.y - {depth}) * u_fogparam.w;");
+        }
+        2 => {
+            let _ = writeln!(s, "    d3d_fog = exp(-u_fogparam.z * {depth});");
+        }
+        3 => {
+            let _ = writeln!(
+                s,
+                "    {{ float f = u_fogparam.z * {depth}; d3d_fog = exp(-f * f); }}"
+            );
+        }
+        4 => s.push_str("    d3d_fog = specular_in.w;\n"),
+        5 => {
+            let _ = writeln!(s, "    d3d_fog = {depth};");
+        }
+        _ => s.push_str("    d3d_fog = 1.0;\n"),
+    }
+    if k.point_size {
+        s.push_str("    gl_PointSize = clamp(a_psize, u_pointsize.y, u_pointsize.z);\n");
+    } else {
+        s.push_str("    gl_PointSize = u_pointsize.x;\n");
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// The fixed-function vertex shader's attribute names, by location.
+pub const ATTRIB_NAMES: [(&str, u32); 13] = [
+    ("a_pos", attr::POSITION),
+    ("a_normal", attr::NORMAL),
+    ("a_psize", attr::PSIZE),
+    ("a_diffuse", attr::DIFFUSE),
+    ("a_specular", attr::SPECULAR),
+    ("a_tex0", attr::TEXCOORD0),
+    ("a_tex1", attr::TEXCOORD0 + 1),
+    ("a_tex2", attr::TEXCOORD0 + 2),
+    ("a_tex3", attr::TEXCOORD0 + 3),
+    ("a_tex4", attr::TEXCOORD0 + 4),
+    ("a_tex5", attr::TEXCOORD0 + 5),
+    ("a_tex6", attr::TEXCOORD0 + 6),
+    ("a_tex7", attr::TEXCOORD0 + 7),
+];
+
+fn arg(a: u8, stage: usize, out: &mut String, n: usize) -> String {
+    let mut v = match a & ta::SELECTMASK {
+        ta::DIFFUSE => "d3d_c0".to_string(),
+        ta::CURRENT => "ret".to_string(),
+        ta::TEXTURE => format!("tex{stage}"),
+        ta::TFACTOR => "u_tfactor".to_string(),
+        ta::SPECULAR => "d3d_c1".to_string(),
+        ta::TEMP => "temp_reg".to_string(),
+        ta::CONSTANT => format!("u_tssconst[{stage}]"),
+        _ => "vec4(0.0)".to_string(),
+    };
+    if a & ta::COMPLEMENT != 0 {
+        let _ = writeln!(out, "    arg{n} = vec4(1.0) - {v};");
+        v = format!("arg{n}");
+    }
+    if a & ta::ALPHAREPLICATE != 0 {
+        let _ = writeln!(out, "    arg{n} = vec4({v}.w);");
+        v = format!("arg{n}");
+    }
+    v
+}
+
+fn op(out: &mut String, stage: usize, mask: &str, temp: bool, o: u8, args: [u8; 3]) {
+    let d = if temp { "temp_reg" } else { "ret" };
+    // args: [arg0, arg1, arg2] as D3D numbers them (ARG0 for MULTIPLYADD / LERP).
+    let a1 = arg(args[1], stage, out, 1);
+    let a2 = arg(args[2], stage, out, 2);
+    let a0 = arg(args[0], stage, out, 0);
+    let m = mask;
+    let e = match o {
+        top::DISABLE | top::BUMPENVMAP | top::BUMPENVMAPLUMINANCE => return,
+        top::SELECTARG1 => format!("{a1}{m}"),
+        top::SELECTARG2 => format!("{a2}{m}"),
+        top::MODULATE => format!("{a1}{m} * {a2}{m}"),
+        top::MODULATE2X => format!("clamp({a1}{m} * {a2}{m} * 2.0, 0.0, 1.0)"),
+        top::MODULATE4X => format!("clamp({a1}{m} * {a2}{m} * 4.0, 0.0, 1.0)"),
+        top::ADD => format!("clamp({a1}{m} + {a2}{m}, 0.0, 1.0)"),
+        top::ADDSIGNED => format!("clamp({a1}{m} + ({a2} - vec4(0.5)){m}, 0.0, 1.0)"),
+        top::ADDSIGNED2X => {
+            format!("clamp(({a1}{m} + ({a2} - vec4(0.5)){m}) * 2.0, 0.0, 1.0)")
+        }
+        top::SUBTRACT => format!("clamp({a1}{m} - {a2}{m}, 0.0, 1.0)"),
+        top::ADDSMOOTH => format!("clamp((vec4(1.0) - {a1}){m} * {a2}{m} + {a1}{m}, 0.0, 1.0)"),
+        top::BLENDDIFFUSEALPHA => format!("mix({a2}{m}, {a1}{m}, d3d_c0.w)"),
+        top::BLENDTEXTUREALPHA => format!("mix({a2}{m}, {a1}{m}, tex{stage}.w)"),
+        top::BLENDFACTORALPHA => format!("mix({a2}{m}, {a1}{m}, u_tfactor.w)"),
+        top::BLENDTEXTUREALPHAPM => {
+            format!("clamp({a2}{m} * (1.0 - tex{stage}.w) + {a1}{m}, 0.0, 1.0)")
+        }
+        top::BLENDCURRENTALPHA => format!("mix({a2}{m}, {a1}{m}, ret.w)"),
+        top::PREMODULATE => format!("{a1}{m}"),
+        top::MODULATEALPHA_ADDCOLOR => format!("clamp({a2}{m} * {a1}.w + {a1}{m}, 0.0, 1.0)"),
+        top::MODULATECOLOR_ADDALPHA => format!("clamp({a1}{m} * {a2}{m} + {a1}.w, 0.0, 1.0)"),
+        top::MODULATEINVALPHA_ADDCOLOR => {
+            format!("clamp({a2}{m} * (1.0 - {a1}.w) + {a1}{m}, 0.0, 1.0)")
+        }
+        top::MODULATEINVCOLOR_ADDALPHA => {
+            format!("clamp((vec4(1.0) - {a1}){m} * {a2}{m} + {a1}.w, 0.0, 1.0)")
+        }
+        top::DOTPRODUCT3 => {
+            format!("vec4(clamp(dot({a1}.xyz - 0.5, {a2}.xyz - 0.5) * 4.0, 0.0, 1.0)){m}")
+        }
+        top::MULTIPLYADD => format!("clamp({a1}{m} * {a2}{m} + {a0}{m}, 0.0, 1.0)"),
+        top::LERP => format!("mix({a2}{m}, {a1}{m}, {a0}{m})"),
+        _ => format!("{a1}{m}"),
+    };
+    let _ = writeln!(out, "    {d}{m} = {e};");
+}
+
+fn uses_texture(st: &Stage) -> bool {
+    let any = |args: [u8; 3]| args.iter().any(|&a| a & ta::SELECTMASK == ta::TEXTURE);
+    any(st.carg)
+        || any(st.aarg)
+        || matches!(
+            st.cop,
+            top::BLENDTEXTUREALPHA
+                | top::BLENDTEXTUREALPHAPM
+                | top::BUMPENVMAP
+                | top::BUMPENVMAPLUMINANCE
+        )
+        || matches!(st.aop, top::BLENDTEXTUREALPHA | top::BLENDTEXTUREALPHAPM)
+}
+
+/// The fixed-function fragment shader for a key. Samplers are `s<stage>`.
+pub fn fragment(k: &PsKey) -> String {
+    let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
+    s.push_str(glsl::VARYINGS_IN);
+    s.push_str(glsl::FRAG_COMMON_UNIFORMS);
+    s.push_str("uniform vec4 u_tfactor;\nuniform vec4 u_tssconst[8];\nuniform vec4 u_bumpenv[8];\nuniform vec2 u_bumplum[8];\n");
+    let n = (k.count as usize).min(8);
+    for (i, st) in k.stages[..n].iter().enumerate() {
+        if uses_texture(st) {
+            let t = match st.tex_type {
+                1 => "samplerCube",
+                2 => "sampler3D",
+                _ => "sampler2D",
+            };
+            let _ = writeln!(s, "uniform highp {t} s{i};");
+        }
+    }
+    s.push_str("out vec4 o_color;\nvoid main() {\n");
+    s.push_str(
+        "    vec4 ret = d3d_c0;\n    vec4 temp_reg = vec4(0.0);\n    vec4 arg0, arg1, arg2;\n",
+    );
+    for (i, st) in k.stages[..n].iter().enumerate() {
+        if !uses_texture(st) {
+            let _ = writeln!(s, "    vec4 tex{i} = vec4(1.0);");
+            continue;
+        }
+        let tc = format!("d3d_t{i}");
+        // The stage before a bump-mapping stage perturbs this one's coordinates.
+        let coord = if i > 0
+            && matches!(
+                k.stages[i - 1].cop,
+                top::BUMPENVMAP | top::BUMPENVMAPLUMINANCE
+            ) {
+            let b = i - 1;
+            format!(
+                "vec4({tc}.xy + mat2(u_bumpenv[{b}].xy, u_bumpenv[{b}].zw) * tex{b}.xy, {tc}.zw)"
+            )
+        } else {
+            tc
+        };
+        let lookup = match (st.tex_type, st.projected) {
+            (0, 2) => format!("texture(s{i}, ({coord}).xy / ({coord}).y)"),
+            (0, 3) => format!("textureProj(s{i}, ({coord}).xyz)"),
+            (0, 4) => format!("textureProj(s{i}, ({coord}).xyw)"),
+            (0, _) => format!("texture(s{i}, ({coord}).xy)"),
+            (_, p) if p != 0 => format!("texture(s{i}, ({coord}).xyz / ({coord}).w)"),
+            _ => format!("texture(s{i}, ({coord}).xyz)"),
+        };
+        let lookup = match st.fixup {
+            1 => format!("vec4(({lookup}).r, 1.0, 1.0, 1.0)"),
+            2 => format!("vec4(({lookup}).rg, 1.0, 1.0)"),
+            _ => lookup,
+        };
+        let _ = writeln!(s, "    vec4 tex{i} = {lookup};");
+        if i > 0 && k.stages[i - 1].cop == top::BUMPENVMAPLUMINANCE {
+            let b = i - 1;
+            let _ = writeln!(
+                s,
+                "    tex{i}.rgb *= clamp(tex{b}.z * u_bumplum[{b}].x + u_bumplum[{b}].y, 0.0, 1.0);"
+            );
+        }
+    }
+    for (i, st) in k.stages[..n].iter().enumerate() {
+        if st.cop == top::DISABLE {
+            break;
+        }
+        if st.cop == st.aop && st.carg == st.aarg && st.cop != top::DOTPRODUCT3 {
+            op(&mut s, i, "", st.temp, st.cop, st.carg);
+            continue;
+        }
+        op(&mut s, i, ".xyz", st.temp, st.cop, st.carg);
+        if st.cop == top::DOTPRODUCT3 {
+            // Replicated to alpha too.
+            let d = if st.temp { "temp_reg" } else { "ret" };
+            let _ = writeln!(s, "    {d}.w = {d}.x;");
+        } else {
+            op(&mut s, i, ".w", st.temp, st.aop, st.aarg);
+        }
+    }
+    if k.specular_add {
+        s.push_str("    ret.xyz = clamp(ret.xyz + d3d_c1.xyz, 0.0, 1.0);\n");
+    }
+    glsl::frag_epilogue(&mut s, k.common, "ret");
+    s.push_str("    o_color = ret;\n}\n");
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_stage_zero() {
+        let mut k = PsKey::default();
+        k.count = 1;
+        k.stages[0] = Stage {
+            cop: top::MODULATE,
+            carg: [ta::CURRENT, ta::TEXTURE, ta::DIFFUSE],
+            aop: top::SELECTARG1,
+            aarg: [ta::CURRENT, ta::TEXTURE, ta::DIFFUSE],
+            ..Default::default()
+        };
+        let g = fragment(&k);
+        assert!(g.contains("vec4 tex0 = texture(s0, (d3d_t0).xy);"), "{g}");
+        assert!(g.contains("ret.xyz = tex0.xyz * d3d_c0.xyz;"), "{g}");
+        assert!(g.contains("ret.w = tex0.w;"), "{g}");
+    }
+
+    #[test]
+    fn rhw_vertex_with_colors() {
+        let k = VsKey {
+            rhw: true,
+            diffuse: true,
+            color_bgra: 1,
+            tex_sets: 1,
+            tex_dims: [2; 8],
+            texgen: [0, 1, 2, 3, 4, 5, 6, 7],
+            ..Default::default()
+        };
+        let g = vertex(&k);
+        assert!(g.contains("vec4 diffuse_in = a_diffuse.zyxw;"), "{g}");
+        assert!(g.contains("gl_Position = d3d_fixup(clip);"), "{g}");
+        assert!(g.contains("d3d_t0 = a_tex0;"), "{g}");
+        assert!(g.contains("d3d_t1 = vec4(0.0, 0.0, 0.0, 1.0);"), "{g}");
+    }
+
+    #[test]
+    fn lit_vertex() {
+        let mut k = VsKey {
+            normal: true,
+            lighting: true,
+            specular_enable: true,
+            ..Default::default()
+        };
+        k.lights[0] = 3;
+        k.lights[1] = 2;
+        let g = vertex(&k);
+        assert!(
+            g.contains("dir = ffp_normalize(-u_light_dir[0].xyz);"),
+            "{g}"
+        );
+        assert!(g.contains("u_light_spot[1]"), "{g}");
+        assert!(
+            g.contains("vec4 color1 = u_mat_specular * specular;"),
+            "{g}"
+        );
+    }
+}

@@ -1,16 +1,31 @@
-//! Direct3D 9, as a stand-in: enough for a game to create a device, create and fill its
-//! resources, and issue its state and draw calls. Nothing is rendered yet (there is no D3D9
-//! rasterizer or shader translation; deusex-web hitmanbm/NOTES.md has the plan).
+//! Direct3D 9: the device front end. It keeps Direct3D's state and resources and hands
+//! drawing to the GL backend (backend.rs: GLES 3 natively, WebGL2 in the browser, on
+//! opengl32's renderer). Semantics follow Wine's d3d9/wined3d (LGPL; read, not linked).
 //!
 //! - Interface layouts and argument counts are generated from Wine's include/d3d9.h
 //!   (deusex-web hitmanbm/gen_com.py); methods written by hand are the ones a game was seen to
 //!   need. The rest log their calls and return S_OK (state setters) or E_NOTIMPL.
 //! - Resources are real objects: textures have their levels as surfaces, and Lock/LockRect hand
-//!   out guest memory of the right size and pitch (allocated on first lock), so uploads run.
-//! - Render, sampler and texture stage states and transforms are stored, for the Get* calls.
-//! - Every method call is counted (`com::note`).
+//!   out guest memory of the right size and pitch (allocated on first lock); a lock marks the
+//!   surface for upload at its next use. Render targets and depth buffers live in GL (a lock
+//!   reads them back).
+//! - State (render, sampler and texture stage states, transforms, constants, lights) starts at
+//!   Direct3D's defaults and is read by the backend at each draw.
+//! - Fixed-function drawing becomes generated GLSL (ffp.rs); vs/ps bytecode is translated
+//!   (shader.rs parses, glsl.rs writes GLSL ES 3.00).
+//! - Every method call is counted (`com::note`). THESEUS_D3D9_TRACE=<frame> logs two frames'
+//!   calls; with THESEUS_D3D9_RTDUMP=<dir> each of their operations' target is saved;
+//!   THESEUS_D3D9_DUMP=<dir> saves shader bytecode, THESEUS_D3D9_TEXDUMP=<dir> uploaded textures.
 //!
 //! Programs reach the methods through the "d3d9" dynamic exports (lib.rs DYNAMIC_EXPORTS).
+
+mod backend;
+mod ffp;
+#[allow(dead_code)]
+mod format;
+mod glsl;
+#[allow(dead_code)]
+mod shader;
 
 use std::{collections::HashMap, sync::Mutex};
 
@@ -132,6 +147,8 @@ pub struct Object {
     pub blob: Vec<u8>,
     /// Owned by the device (see `addref`).
     pub implicit: bool,
+    /// Surfaces and volumes: written in guest memory since the GL backend last uploaded them.
+    pub dirty: bool,
 }
 
 #[derive(Default)]
@@ -146,10 +163,29 @@ pub struct State {
     pub backbuffer: u32,
     pub depth_stencil: u32,
     pub render_targets: [u32; 4],
-    pub render_states: HashMap<u32, u32>,
-    pub sampler_states: HashMap<(u32, u32), u32>,
-    pub stage_states: HashMap<(u32, u32), u32>,
+    /// Render states by D3DRENDERSTATETYPE, texture stage states by stage and type, sampler
+    /// states by sampler (`sampler_index`) and type: Wine's defaults from CreateDevice/Reset.
+    pub render_states: Vec<u32>,
+    pub stage_states: Vec<[u32; 33]>,
+    pub sampler_states: Vec<[u32; 14]>,
     pub transforms: HashMap<u32, [f32; 16]>,
+    /// Shader constants (float, int, bool) of the vertex and pixel stages.
+    pub vs_const_f: Vec<[f32; 4]>,
+    pub ps_const_f: Vec<[f32; 4]>,
+    pub vs_const_i: Vec<[i32; 4]>,
+    pub ps_const_i: Vec<[i32; 4]>,
+    pub vs_const_b: Vec<u32>,
+    pub ps_const_b: Vec<u32>,
+    /// D3DMATERIAL9, and D3DLIGHT9s with their enable flags.
+    pub material: [f32; 17],
+    pub lights: HashMap<u32, ([u32; 26], bool)>,
+    pub scissor: [i32; 4],
+    pub palettes: HashMap<u32, [[u8; 4]; 256]>,
+    pub current_palette: u32,
+    /// The last of SetFVF / SetVertexDeclaration was the declaration.
+    pub use_decl: bool,
+    /// Additional swap chains presented since the device last did.
+    pub chain_presents: u32,
     pub textures: HashMap<u32, u32>,
     pub streams: HashMap<u32, (u32, u32, u32)>,
     pub indices: u32,
@@ -163,7 +199,185 @@ pub struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// THESEUS_D3D9_TRACE=<frame>: log every device call (with its arguments) of that frame and
+/// the next.
+static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn tracing() -> bool {
+    TRACE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn trace_frame(frame: u64) {
+    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(at) =
+        *AT.get_or_init(|| host::env_var("THESEUS_D3D9_TRACE").and_then(|v| v.parse().ok()))
+    {
+        TRACE.store(
+            frame >= at && frame < at + 2,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// THESEUS_D3D9_DUMP=<dir>: write each shader's bytecode there (vs-<object>.bin, ps-...).
+fn dump_shader(kind: &str, this: u32, blob: &[u8]) {
+    let Some(dir) = host::env_var("THESEUS_D3D9_DUMP") else {
+        return;
+    };
+    let _ = std::fs::write(format!("{dir}/{kind}-{this:x}.bin"), blob);
+}
 type Lock = LockedState<State>;
+
+/// A frame was presented: count it, trace, and pump host input.
+fn frame_done(ctx: &mut Context) {
+    let mut state = lock();
+    state.frames += 1;
+    let (frames, draws) = (state.frames, state.draws);
+    drop(state);
+    trace_frame(frames);
+    if tracing() {
+        log::info!("trace Present frame {frames} thread {}", ctx.thread_id);
+    }
+    if frames.is_power_of_two() || frames % 600 == 0 {
+        log::info!("d3d9: Present: frame {frames}, {draws} draws so far");
+        com::report();
+    }
+    // Host input is the main thread's (the host's window state is single-threaded); the game
+    // also presents from a loading thread (Hitman: Blood Money, loading a mission).
+    if ctx.thread_id == 1 {
+        crate::user32::pump_host_input();
+    }
+}
+
+/// The identity matrix: every transform's default.
+pub const IDENTITY: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+/// Samplers 0-15 of the pixel stage, then D3DVERTEXTEXTURESAMPLER0-3 (257-260) at 16-19;
+/// D3DDMAPSAMPLER (256) shares 16.
+pub fn sampler_index(s: u32) -> usize {
+    match s {
+        0..=15 => s as usize,
+        256 => 16,
+        257..=260 => (s - 241) as usize,
+        _ => 19,
+    }
+}
+
+/// Direct3D 9's initial device state (wined3d's stateblock defaults), for CreateDevice and
+/// Reset.
+fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
+    let f = |v: f32| v.to_bits();
+    let mut r = vec![0u32; 256];
+    let set = |r: &mut Vec<u32>, k: usize, v: u32| r[k] = v;
+    set(&mut r, 7, auto_depth as u32); // ZENABLE
+    set(&mut r, 8, 3); // FILLMODE solid
+    set(&mut r, 9, 2); // SHADEMODE gouraud
+    set(&mut r, 14, 1); // ZWRITEENABLE
+    set(&mut r, 16, 1); // LASTPIXEL
+    set(&mut r, 19, 2); // SRCBLEND one
+    set(&mut r, 20, 1); // DESTBLEND zero
+    set(&mut r, 22, 3); // CULLMODE ccw
+    set(&mut r, 23, 4); // ZFUNC lessequal
+    set(&mut r, 25, 8); // ALPHAFUNC always
+    set(&mut r, 37, f(1.0)); // FOGEND
+    set(&mut r, 38, f(1.0)); // FOGDENSITY
+    for k in 53..=55 {
+        set(&mut r, k, 1); // STENCIL ops keep
+    }
+    set(&mut r, 56, 8); // STENCILFUNC always
+    set(&mut r, 58, 0xffff_ffff);
+    set(&mut r, 59, 0xffff_ffff);
+    set(&mut r, 60, 0xffff_ffff); // TEXTUREFACTOR
+    set(&mut r, 136, 1); // CLIPPING
+    set(&mut r, 137, 1); // LIGHTING
+    set(&mut r, 141, 1); // COLORVERTEX
+    set(&mut r, 142, 1); // LOCALVIEWER
+    set(&mut r, 145, 1); // DIFFUSEMATERIALSOURCE color1
+    set(&mut r, 146, 2); // SPECULARMATERIALSOURCE color2
+    set(&mut r, 154, f(1.0)); // POINTSIZE
+    set(&mut r, 155, f(1.0)); // POINTSIZE_MIN
+    set(&mut r, 158, f(1.0)); // POINTSCALE_A
+    set(&mut r, 161, 1); // MULTISAMPLEANTIALIAS
+    set(&mut r, 162, 0xffff_ffff); // MULTISAMPLEMASK
+    set(&mut r, 166, f(64.0)); // POINTSIZE_MAX
+    set(&mut r, 168, 0xf); // COLORWRITEENABLE
+    set(&mut r, 171, 1); // BLENDOP add
+    set(&mut r, 172, 3); // POSITIONDEGREE cubic
+    set(&mut r, 173, 1); // NORMALDEGREE linear
+    set(&mut r, 178, f(1.0)); // MINTESSELLATIONLEVEL
+    set(&mut r, 179, f(1.0)); // MAXTESSELLATIONLEVEL
+    set(&mut r, 183, f(1.0)); // ADAPTIVETESS_W
+    for k in 186..=188 {
+        set(&mut r, k, 1); // CCW_STENCIL ops keep
+    }
+    set(&mut r, 189, 8); // CCW_STENCILFUNC always
+    for k in 190..=192 {
+        set(&mut r, k, 0xf); // COLORWRITEENABLE1-3
+    }
+    set(&mut r, 193, 0xffff_ffff); // BLENDFACTOR
+    set(&mut r, 207, 2); // SRCBLENDALPHA one
+    set(&mut r, 208, 1); // DESTBLENDALPHA zero
+    set(&mut r, 209, 1); // BLENDOPALPHA add
+    st.render_states = r;
+    st.stage_states = (0..8)
+        .map(|i| {
+            let mut t = [0u32; 33];
+            t[1] = if i == 0 { 4 } else { 1 }; // COLOROP modulate / disable
+            t[2] = 2; // COLORARG1 texture
+            t[3] = 1; // COLORARG2 current
+            t[4] = if i == 0 { 2 } else { 1 }; // ALPHAOP selectarg1 / disable
+            t[5] = 2;
+            t[6] = 1;
+            t[11] = i; // TEXCOORDINDEX
+            t[26] = 1; // COLORARG0 current
+            t[27] = 1;
+            t[28] = 1; // RESULTARG current
+            t
+        })
+        .collect();
+    st.sampler_states = (0..20)
+        .map(|_| {
+            let mut t = [0u32; 14];
+            t[1] = 1; // ADDRESSU wrap
+            t[2] = 1;
+            t[3] = 1;
+            t[5] = 1; // MAGFILTER point
+            t[6] = 1; // MINFILTER point
+            t[10] = 1; // MAXANISOTROPY
+            t
+        })
+        .collect();
+    st.transforms.clear();
+    st.vs_const_f = vec![[0.0; 4]; 256];
+    st.ps_const_f = vec![[0.0; 4]; 224];
+    st.vs_const_i = vec![[0; 4]; 16];
+    st.ps_const_i = vec![[0; 4]; 16];
+    st.vs_const_b = vec![0; 16];
+    st.ps_const_b = vec![0; 16];
+    st.material = [0.0; 17];
+    st.lights.clear();
+    st.scissor = [0, 0, width as i32, height as i32];
+    st.viewport = [0, 0, width, height, 0, 1.0f32.to_bits()];
+    st.textures.clear();
+    st.streams.clear();
+    st.indices = 0;
+    st.vertex_declaration = 0;
+    st.fvf = 0;
+    st.use_decl = false;
+    st.vertex_shader = 0;
+    st.pixel_shader = 0;
+}
+
+/// Whether a surface lives in GL (render targets, depth buffers, back buffers) rather than in
+/// guest memory.
+fn gl_backed(st: &State, surface: u32) -> bool {
+    st.objects
+        .get(&surface)
+        .is_some_and(|o| o.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0)
+}
 
 pub fn lock() -> Lock {
     LockedState::from_or_init(&STATE, Default::default)
@@ -247,6 +461,7 @@ fn free(ctx: &mut Context, this: u32) {
     let Some(o) = lock().objects.remove(&this) else {
         return;
     };
+    backend::forget(this);
     if o.data != 0 {
         heap_free(ctx, o.data);
     }
@@ -394,6 +609,15 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32) -> u32 {
     let Some((data, o)) = object_data(ctx, surface) else {
         return D3DERR_INVALIDCALL;
     };
+    {
+        let mut st = lock();
+        if gl_backed(&st, surface) {
+            // GL holds a render target's contents.
+            backend::read_back(ctx, &mut st, surface, surface);
+        } else if let Some(o) = st.objects.get_mut(&surface) {
+            o.dirty = true;
+        }
+    }
     let (pitch, _) = image_size(o.format, o.width, o.height);
     let mut bits = data;
     if rect != 0 {
@@ -410,6 +634,9 @@ fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
     let Some((data, o)) = object_data(ctx, volume) else {
         return D3DERR_INVALIDCALL;
     };
+    if let Some(o) = lock().objects.get_mut(&volume) {
+        o.dirty = true;
+    }
     let (pitch, slice) = image_size(o.format, o.width, o.height);
     let mut bits = data;
     if bx != 0 {
@@ -969,8 +1196,9 @@ pub mod IDirect3D9 {
         state.depth_stencil = depth;
         state.render_targets = [backbuffer, 0, 0, 0];
         state.swapchain = swapchain;
-        state.viewport = [0, 0, pp[0], pp[1], 0, 1.0f32.to_bits()];
+        reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
         drop(state);
+        backend::init(ctx.thread_id, pp[0], pp[1]);
         ctx.memory.write::<u32>(ppReturnedDeviceInterface, device);
         S_OK
     }
@@ -1120,6 +1348,13 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DDevice9::QueryInterface");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::QueryInterface riid={:#x} ppvObject={:#x}",
+                riid,
+                ppvObject
+            );
+        }
         query_interface(ctx, this, riid, ppvObject)
     }
 
@@ -1127,6 +1362,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice9::AddRef");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::AddRef ");
+        }
         addref(this)
     }
 
@@ -1134,6 +1372,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice9::Release");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::Release ");
+        }
         release(ctx, this)
     }
 
@@ -1141,6 +1382,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn TestCooperativeLevel(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::TestCooperativeLevel");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::TestCooperativeLevel ");
+        }
         S_OK
     }
 
@@ -1148,6 +1392,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetAvailableTextureMem(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::GetAvailableTextureMem");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::GetAvailableTextureMem ");
+        }
         256 << 20
     }
 
@@ -1155,6 +1402,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn EvictManagedResources(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::EvictManagedResources");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::EvictManagedResources ");
+        }
         S_OK
     }
 
@@ -1162,6 +1412,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetDirect3D(ctx: &mut Context, _this: u32, ppD3D9: u32) -> u32 {
         note("IDirect3DDevice9::GetDirect3D");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::GetDirect3D ppD3D9={:#x}", ppD3D9);
+        }
         let d3d = lock().d3d;
         out_ref(ctx, ppD3D9, d3d)
     }
@@ -1170,6 +1423,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetDeviceCaps(ctx: &mut Context, _this: u32, pCaps: u32) -> u32 {
         note("IDirect3DDevice9::GetDeviceCaps");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::GetDeviceCaps pCaps={:#x}", pCaps);
+        }
         device_caps(ctx, pCaps);
         S_OK
     }
@@ -1178,6 +1434,13 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetDisplayMode(ctx: &mut Context, _this: u32, _iSwapChain: u32, pMode: u32) -> u32 {
         note("IDirect3DDevice9::GetDisplayMode");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetDisplayMode iSwapChain={:#x} pMode={:#x}",
+                _iSwapChain,
+                pMode
+            );
+        }
         let pp = lock().present_params;
         let (w, h) = if pp[8] != 0 { DESKTOP } else { (pp[0], pp[1]) };
         ctx.memory
@@ -1189,6 +1452,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetCreationParameters(ctx: &mut Context, _this: u32, pParameters: u32) -> u32 {
         note("IDirect3DDevice9::GetCreationParameters");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetCreationParameters pParameters={:#x}",
+                pParameters
+            );
+        }
         let c = lock().creation;
         ctx.memory.write(pParameters, c);
         S_OK
@@ -1204,6 +1473,14 @@ pub mod IDirect3DDevice9 {
         _pCursorBitmap: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetCursorProperties");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetCursorProperties XHotSpot={:#x} YHotSpot={:#x} pCursorBitmap={:#x}",
+                _XHotSpot,
+                _YHotSpot,
+                _pCursorBitmap
+            );
+        }
         S_OK
     }
 
@@ -1211,6 +1488,14 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetCursorPosition(_ctx: &mut Context, _this: u32, _X: u32, _Y: u32, _Flags: u32) -> u32 {
         note("IDirect3DDevice9::SetCursorPosition");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetCursorPosition X={:#x} Y={:#x} Flags={:#x}",
+                _X,
+                _Y,
+                _Flags
+            );
+        }
         0
     }
 
@@ -1218,6 +1503,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn ShowCursor(_ctx: &mut Context, _this: u32, _bShow: u32) -> u32 {
         note("IDirect3DDevice9::ShowCursor");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::ShowCursor bShow={:#x}", _bShow);
+        }
         0
     }
 
@@ -1230,6 +1518,13 @@ pub mod IDirect3DDevice9 {
         pSwapChain: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateAdditionalSwapChain");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateAdditionalSwapChain pPresentationParameters={:#x} pSwapChain={:#x}",
+                pPresentationParameters,
+                pSwapChain
+            );
+        }
         // A windowed game presents through one of these (Hitman: Blood Money does): its own
         // back buffer, sized by the parameters or the device's.
         let mut pp: [u32; 14] = ctx.memory.read(pPresentationParameters);
@@ -1278,6 +1573,13 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetSwapChain(ctx: &mut Context, _this: u32, iSwapChain: u32, pSwapChain: u32) -> u32 {
         note("IDirect3DDevice9::GetSwapChain");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetSwapChain iSwapChain={:#x} pSwapChain={:#x}",
+                iSwapChain,
+                pSwapChain
+            );
+        }
         if iSwapChain != 0 {
             return D3DERR_INVALIDCALL;
         }
@@ -1289,6 +1591,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetNumberOfSwapChains(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::GetNumberOfSwapChains");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::GetNumberOfSwapChains ");
+        }
         1
     }
 
@@ -1296,6 +1601,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn Reset(ctx: &mut Context, _this: u32, pPresentationParameters: u32) -> u32 {
         note("IDirect3DDevice9::Reset");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::Reset pPresentationParameters={:#x}",
+                pPresentationParameters
+            );
+        }
         let mut pp: [u32; 14] = ctx.memory.read(pPresentationParameters);
         if pp[0] == 0 || pp[1] == 0 {
             pp[0] = 1280;
@@ -1314,6 +1625,9 @@ pub mod IDirect3DDevice9 {
         ctx.memory.write(pPresentationParameters, pp);
         let mut state = lock();
         state.present_params = pp;
+        reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
+        let rt = [state.backbuffer, 0, 0, 0];
+        state.render_targets = rt;
         let bb = state.backbuffer;
         if let Some(o) = state.objects.get_mut(&bb) {
             o.width = pp[0];
@@ -1335,18 +1649,25 @@ pub mod IDirect3DDevice9 {
         _dirty_region: u32,
     ) -> u32 {
         note("IDirect3DDevice9::Present");
-        let mut state = lock();
-        state.frames += 1;
-        let (frames, draws) = (state.frames, state.draws);
-        drop(state);
-        if frames.is_power_of_two() || frames % 600 == 0 {
-            log::info!("d3d9: Present: frame {frames}, {draws} draws so far");
-            com::report();
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::Present src_rect={:#x} dst_rect={:#x} dst_window_override={:#x} dirty_region={:#x}",
+                _src_rect,
+                _dst_rect,
+                _dst_window_override,
+                _dirty_region
+            );
         }
-        // Host input is the main thread's (the host's window state is single-threaded); the
-        // game also presents from a loading thread (Hitman: Blood Money, loading a mission).
-        if ctx.thread_id == 1 {
-            crate::user32::pump_host_input();
+        let mut st = lock();
+        // A game that presents through an additional swap chain shows that chain's back
+        // buffer; the device's own is shown when no chain presented since the last frame.
+        let chained = st.chain_presents != 0;
+        st.chain_presents = 0;
+        if !chained {
+            let bb = st.backbuffer;
+            backend::present(ctx, &mut st, bb);
+            drop(st);
+            frame_done(ctx);
         }
         S_OK
     }
@@ -1362,6 +1683,15 @@ pub mod IDirect3DDevice9 {
         ppBackBuffer: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetBackBuffer");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetBackBuffer iSwapChain={:#x} iBackBuffer={:#x} Type={:#x} ppBackBuffer={:#x}",
+                _iSwapChain,
+                _iBackBuffer,
+                _Type,
+                ppBackBuffer
+            );
+        }
         let bb = lock().backbuffer;
         out_ref(ctx, ppBackBuffer, bb)
     }
@@ -1375,6 +1705,13 @@ pub mod IDirect3DDevice9 {
         pRasterStatus: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetRasterStatus");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetRasterStatus iSwapChain={:#x} pRasterStatus={:#x}",
+                _iSwapChain,
+                pRasterStatus
+            );
+        }
         ctx.memory.write::<[u32; 2]>(pRasterStatus, [1, 0]);
         S_OK
     }
@@ -1383,6 +1720,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetDialogBoxMode(_ctx: &mut Context, _this: u32, _bEnableDialogs: u32) -> u32 {
         note("IDirect3DDevice9::SetDialogBoxMode");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetDialogBoxMode bEnableDialogs={:#x}",
+                _bEnableDialogs
+            );
+        }
         S_OK
     }
 
@@ -1396,6 +1739,14 @@ pub mod IDirect3DDevice9 {
         _ramp: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetGammaRamp");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetGammaRamp swapchain_idx={:#x} flags={:#x} ramp={:#x}",
+                _swapchain_idx,
+                _flags,
+                _ramp
+            );
+        }
         0
     }
 
@@ -1403,6 +1754,13 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetGammaRamp(ctx: &mut Context, _this: u32, _iSwapChain: u32, pRamp: u32) -> u32 {
         note("IDirect3DDevice9::GetGammaRamp");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetGammaRamp iSwapChain={:#x} pRamp={:#x}",
+                _iSwapChain,
+                pRamp
+            );
+        }
         // D3DGAMMARAMP: three ramps of 256 WORDs, the identity.
         for c in 0..3u32 {
             for i in 0..256u32 {
@@ -1428,6 +1786,19 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateTexture");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateTexture Width={:#x} Height={:#x} Levels={:#x} Usage={:#x} Format={:#x} Pool={:#x} ppTexture={:#x} pSharedHandle={:#x}",
+                Width,
+                Height,
+                Levels,
+                Usage,
+                Format,
+                Pool,
+                ppTexture,
+                _pSharedHandle
+            );
+        }
         let t = create_texture(
             ctx,
             Kind::Texture,
@@ -1463,6 +1834,20 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateVolumeTexture");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateVolumeTexture Width={:#x} Height={:#x} Depth={:#x} Levels={:#x} Usage={:#x} Format={:#x} Pool={:#x} ppVolumeTexture={:#x} pSharedHandle={:#x}",
+                Width,
+                Height,
+                Depth,
+                Levels,
+                Usage,
+                Format,
+                Pool,
+                ppVolumeTexture,
+                _pSharedHandle
+            );
+        }
         let t = create_texture(
             ctx,
             Kind::VolumeTexture,
@@ -1493,6 +1878,18 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateCubeTexture");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateCubeTexture EdgeLength={:#x} Levels={:#x} Usage={:#x} Format={:#x} Pool={:#x} ppCubeTexture={:#x} pSharedHandle={:#x}",
+                EdgeLength,
+                Levels,
+                Usage,
+                Format,
+                Pool,
+                ppCubeTexture,
+                _pSharedHandle
+            );
+        }
         let t = create_texture(
             ctx,
             Kind::CubeTexture,
@@ -1522,6 +1919,17 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateVertexBuffer");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateVertexBuffer Length={:#x} Usage={:#x} FVF={:#x} Pool={:#x} ppVertexBuffer={:#x} pSharedHandle={:#x}",
+                Length,
+                Usage,
+                FVF,
+                Pool,
+                ppVertexBuffer,
+                _pSharedHandle
+            );
+        }
         let b = create(
             ctx,
             Kind::VertexBuffer,
@@ -1550,6 +1958,17 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateIndexBuffer");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateIndexBuffer Length={:#x} Usage={:#x} Format={:#x} Pool={:#x} ppIndexBuffer={:#x} pSharedHandle={:#x}",
+                Length,
+                Usage,
+                Format,
+                Pool,
+                ppIndexBuffer,
+                _pSharedHandle
+            );
+        }
         let b = create(
             ctx,
             Kind::IndexBuffer,
@@ -1580,6 +1999,19 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateRenderTarget");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateRenderTarget Width={:#x} Height={:#x} Format={:#x} MultiSample={:#x} MultisampleQuality={:#x} Lockable={:#x} ppSurface={:#x} pSharedHandle={:#x}",
+                Width,
+                Height,
+                Format,
+                _MultiSample,
+                _MultisampleQuality,
+                _Lockable,
+                ppSurface,
+                _pSharedHandle
+            );
+        }
         let s = create(
             ctx,
             Kind::Surface,
@@ -1611,6 +2043,19 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateDepthStencilSurface");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateDepthStencilSurface Width={:#x} Height={:#x} Format={:#x} MultiSample={:#x} MultisampleQuality={:#x} Discard={:#x} ppSurface={:#x} pSharedHandle={:#x}",
+                Width,
+                Height,
+                Format,
+                _MultiSample,
+                _MultisampleQuality,
+                _Discard,
+                ppSurface,
+                _pSharedHandle
+            );
+        }
         let s = create(
             ctx,
             Kind::Surface,
@@ -1630,38 +2075,81 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (IDirect3DSurface9 *src_surface; const RECT *src_rect; IDirect3DSurface9 *dst_surface; const POINT *dst_point)
     #[win32_derive::dllexport]
     pub fn UpdateSurface(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _src_surface: u32,
-        _src_rect: u32,
-        _dst_surface: u32,
-        _dst_point: u32,
+        src_surface: u32,
+        src_rect: u32,
+        dst_surface: u32,
+        dst_point: u32,
     ) -> u32 {
         note("IDirect3DDevice9::UpdateSurface");
+        // Both live in guest memory: copy the bytes (whole surfaces of one format; rects are
+        // taken whole when they cover the surface).
+        let _ = (src_rect, dst_point);
+        let (Some((s, so)), Some((d, dobj))) =
+            (object_data(ctx, src_surface), object_data(ctx, dst_surface))
+        else {
+            return D3DERR_INVALIDCALL;
+        };
+        let n = so.size.min(dobj.size) as usize;
+        let v = ctx.memory[s..][..n].to_vec();
+        ctx.memory[d..][..n].copy_from_slice(&v);
+        if let Some(o) = lock().objects.get_mut(&dst_surface) {
+            o.dirty = true;
+        }
         S_OK
     }
 
     /// HRESULT (IDirect3DBaseTexture9* pSourceTexture; IDirect3DBaseTexture9* pDestinationTexture)
     #[win32_derive::dllexport]
     pub fn UpdateTexture(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _pSourceTexture: u32,
-        _pDestinationTexture: u32,
+        pSourceTexture: u32,
+        pDestinationTexture: u32,
     ) -> u32 {
         note("IDirect3DDevice9::UpdateTexture");
+        let (src, dst) = {
+            let st = lock();
+            let c = |t: u32| {
+                st.objects
+                    .get(&t)
+                    .map(|o| o.children.clone())
+                    .unwrap_or_default()
+            };
+            (c(pSourceTexture), c(pDestinationTexture))
+        };
+        // Levels match from the smallest up when the source has more.
+        let skip = src.len().saturating_sub(dst.len());
+        for (s, d) in src.iter().skip(skip).zip(dst.iter()) {
+            let (Some((sa, so)), Some((da, dobj))) = (object_data(ctx, *s), object_data(ctx, *d))
+            else {
+                continue;
+            };
+            let n = so.size.min(dobj.size) as usize;
+            let v = ctx.memory[sa..][..n].to_vec();
+            ctx.memory[da..][..n].copy_from_slice(&v);
+            if let Some(o) = lock().objects.get_mut(d) {
+                o.dirty = true;
+            }
+        }
         S_OK
     }
 
     /// HRESULT (IDirect3DSurface9* pRenderTarget; IDirect3DSurface9* pDestSurface)
     #[win32_derive::dllexport]
     pub fn GetRenderTargetData(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _pRenderTarget: u32,
-        _pDestSurface: u32,
+        pRenderTarget: u32,
+        pDestSurface: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetRenderTargetData");
+        if object_data(ctx, pDestSurface).is_none() {
+            return D3DERR_INVALIDCALL;
+        }
+        let mut st = lock();
+        backend::read_back(ctx, &mut st, pRenderTarget, pDestSurface);
         S_OK
     }
 
@@ -1674,34 +2162,72 @@ pub mod IDirect3DDevice9 {
         _pDestSurface: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetFrontBufferData");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetFrontBufferData iSwapChain={:#x} pDestSurface={:#x}",
+                _iSwapChain,
+                _pDestSurface
+            );
+        }
         S_OK
     }
 
     /// HRESULT (IDirect3DSurface9 *src_surface; const RECT *src_rect; IDirect3DSurface9 *dst_surface; const RECT *dst_rect; D3DTEXTUREFILTERTYPE filter)
     #[win32_derive::dllexport]
     pub fn StretchRect(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _src_surface: u32,
-        _src_rect: u32,
-        _dst_surface: u32,
-        _dst_rect: u32,
-        _filter: u32,
+        src_surface: u32,
+        src_rect: u32,
+        dst_surface: u32,
+        dst_rect: u32,
+        filter: u32,
     ) -> u32 {
         note("IDirect3DDevice9::StretchRect");
+        let sr = (src_rect != 0).then(|| ctx.memory.read::<[i32; 4]>(src_rect));
+        let dr = (dst_rect != 0).then(|| ctx.memory.read::<[i32; 4]>(dst_rect));
+        if tracing() {
+            log::info!(
+                "trace StretchRect {src_surface:#x} {sr:?} -> {dst_surface:#x} {dr:?} filter {filter}"
+            );
+        }
+        let mut st = lock();
+        backend::stretch_rect(ctx, &mut st, src_surface, sr, dst_surface, dr, filter);
+        backend::dump_surface(ctx, &mut st, dst_surface, "stretch");
         S_OK
     }
 
     /// HRESULT (IDirect3DSurface9 *surface; const RECT *rect; D3DCOLOR color)
     #[win32_derive::dllexport]
-    pub fn ColorFill(
-        _ctx: &mut Context,
-        _this: u32,
-        _surface: u32,
-        _rect: u32,
-        _color: u32,
-    ) -> u32 {
+    pub fn ColorFill(ctx: &mut Context, _this: u32, surface: u32, rect: u32, color: u32) -> u32 {
         note("IDirect3DDevice9::ColorFill");
+        let r = (rect != 0).then(|| ctx.memory.read::<[i32; 4]>(rect));
+        let mut st = lock();
+        if !gl_backed(&st, surface) {
+            // A surface in guest memory: fill it there (32-bit formats).
+            if let Some((data, o)) = {
+                drop(st);
+                let d = object_data(ctx, surface);
+                st = lock();
+                d
+            } {
+                let (pitch, _) = image_size(o.format, o.width, o.height);
+                if format_block(o.format) == (1, 4) {
+                    let [l, t, rr, b] = r.unwrap_or([0, 0, o.width as i32, o.height as i32]);
+                    for y in t.max(0) as u32..(b.max(0) as u32).min(o.height) {
+                        for x in l.max(0) as u32..(rr.max(0) as u32).min(o.width) {
+                            ctx.memory.write::<u32>(data + y * pitch + 4 * x, color);
+                        }
+                    }
+                }
+                if let Some(o) = st.objects.get_mut(&surface) {
+                    o.dirty = true;
+                }
+            }
+            return S_OK;
+        }
+        backend::color_fill(ctx, &mut st, surface, r, color);
+        backend::dump_surface(ctx, &mut st, surface, "fill");
         S_OK
     }
 
@@ -1718,6 +2244,17 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateOffscreenPlainSurface");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateOffscreenPlainSurface Width={:#x} Height={:#x} Format={:#x} Pool={:#x} ppSurface={:#x} pSharedHandle={:#x}",
+                Width,
+                Height,
+                Format,
+                Pool,
+                ppSurface,
+                _pSharedHandle
+            );
+        }
         let s = create(
             ctx,
             Kind::Surface,
@@ -1736,6 +2273,13 @@ pub mod IDirect3DDevice9 {
         pRenderTarget: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetRenderTarget");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetRenderTarget RenderTargetIndex={:#x} pRenderTarget={:#x}",
+                RenderTargetIndex,
+                pRenderTarget
+            );
+        }
         if RenderTargetIndex >= 4 || (RenderTargetIndex == 0 && pRenderTarget == 0) {
             return D3DERR_INVALIDCALL;
         }
@@ -1752,6 +2296,13 @@ pub mod IDirect3DDevice9 {
         ppRenderTarget: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetRenderTarget");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetRenderTarget RenderTargetIndex={:#x} ppRenderTarget={:#x}",
+                RenderTargetIndex,
+                ppRenderTarget
+            );
+        }
         if RenderTargetIndex >= 4 {
             return D3DERR_INVALIDCALL;
         }
@@ -1763,6 +2314,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetDepthStencilSurface(_ctx: &mut Context, _this: u32, pNewZStencil: u32) -> u32 {
         note("IDirect3DDevice9::SetDepthStencilSurface");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetDepthStencilSurface pNewZStencil={:#x}",
+                pNewZStencil
+            );
+        }
         lock().depth_stencil = pNewZStencil;
         S_OK
     }
@@ -1771,6 +2328,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetDepthStencilSurface(ctx: &mut Context, _this: u32, ppZStencilSurface: u32) -> u32 {
         note("IDirect3DDevice9::GetDepthStencilSurface");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetDepthStencilSurface ppZStencilSurface={:#x}",
+                ppZStencilSurface
+            );
+        }
         let ds = lock().depth_stencil;
         out_ref(ctx, ppZStencilSurface, ds)
     }
@@ -1779,6 +2342,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn BeginScene(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::BeginScene");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::BeginScene ");
+        }
         S_OK
     }
 
@@ -1786,22 +2352,35 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn EndScene(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::EndScene");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::EndScene ");
+        }
         S_OK
     }
 
     /// HRESULT (DWORD rect_count; const D3DRECT *rects; DWORD flags; D3DCOLOR color; float z; DWORD stencil)
     #[win32_derive::dllexport]
     pub fn Clear(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _rect_count: u32,
-        _rects: u32,
-        _flags: u32,
-        _color: u32,
-        _z: f32,
-        _stencil: u32,
+        rect_count: u32,
+        rects: u32,
+        flags: u32,
+        color: u32,
+        z: f32,
+        stencil: u32,
     ) -> u32 {
         note("IDirect3DDevice9::Clear");
+        if tracing() {
+            log::info!("trace Clear {rect_count} {flags:#x} {color:#x} {z} {stencil}");
+        }
+        let r: Vec<[i32; 4]> = (0..if rects == 0 { 0 } else { rect_count })
+            .map(|i| ctx.memory.read::<[i32; 4]>(rects + 16 * i))
+            .collect();
+        let mut st = lock();
+        backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
+        let rt = st.render_targets[0];
+        backend::dump_surface(ctx, &mut st, rt, "clear");
         S_OK
     }
 
@@ -1809,6 +2388,13 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetTransform(ctx: &mut Context, _this: u32, state: u32, matrix: u32) -> u32 {
         note("IDirect3DDevice9::SetTransform");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetTransform state={:#x} matrix={:#x}",
+                state,
+                matrix
+            );
+        }
         let m: [f32; 16] = ctx.memory.read(matrix);
         lock().transforms.insert(state, m);
         S_OK
@@ -1818,9 +2404,13 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetTransform(ctx: &mut Context, _this: u32, State: u32, pMatrix: u32) -> u32 {
         note("IDirect3DDevice9::GetTransform");
-        const IDENTITY: [f32; 16] = [
-            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
-        ];
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetTransform State={:#x} pMatrix={:#x}",
+                State,
+                pMatrix
+            );
+        }
         let m = lock().transforms.get(&State).copied().unwrap_or(IDENTITY);
         ctx.memory.write(pMatrix, m);
         S_OK
@@ -1830,6 +2420,13 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn MultiplyTransform(_ctx: &mut Context, _this: u32, _state: u32, _matrix: u32) -> u32 {
         note("IDirect3DDevice9::MultiplyTransform");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::MultiplyTransform state={:#x} matrix={:#x}",
+                _state,
+                _matrix
+            );
+        }
         E_NOTIMPL
     }
 
@@ -1838,6 +2435,14 @@ pub mod IDirect3DDevice9 {
     pub fn SetViewport(ctx: &mut Context, _this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice9::SetViewport");
         let v: [u32; 6] = ctx.memory.read(viewport);
+        if tracing() {
+            log::info!(
+                "trace SetViewport {:?} z {} {}",
+                &v[..4],
+                f32::from_bits(v[4]),
+                f32::from_bits(v[5])
+            );
+        }
         lock().viewport = v;
         S_OK
     }
@@ -1846,6 +2451,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetViewport(ctx: &mut Context, _this: u32, pViewport: u32) -> u32 {
         note("IDirect3DDevice9::GetViewport");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetViewport pViewport={:#x}",
+                pViewport
+            );
+        }
         let v = lock().viewport;
         ctx.memory.write(pViewport, v);
         S_OK
@@ -1853,8 +2464,10 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (const D3DMATERIAL9 *material)
     #[win32_derive::dllexport]
-    pub fn SetMaterial(_ctx: &mut Context, _this: u32, _material: u32) -> u32 {
+    pub fn SetMaterial(ctx: &mut Context, _this: u32, material: u32) -> u32 {
         note("IDirect3DDevice9::SetMaterial");
+        let m: [f32; 17] = ctx.memory.read(material);
+        lock().material = m;
         S_OK
     }
 
@@ -1862,36 +2475,61 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetMaterial(ctx: &mut Context, _this: u32, pMaterial: u32) -> u32 {
         note("IDirect3DDevice9::GetMaterial");
-        ctx.memory[pMaterial..][..68].fill(0);
+        let m = lock().material;
+        ctx.memory.write(pMaterial, m);
         S_OK
     }
 
     /// HRESULT (DWORD index; const D3DLIGHT9 *light)
     #[win32_derive::dllexport]
-    pub fn SetLight(_ctx: &mut Context, _this: u32, _index: u32, _light: u32) -> u32 {
+    pub fn SetLight(ctx: &mut Context, _this: u32, index: u32, light: u32) -> u32 {
         note("IDirect3DDevice9::SetLight");
+        let l: [u32; 26] = ctx.memory.read(light);
+        let mut st = lock();
+        let e = st.lights.entry(index).or_insert(([0; 26], false));
+        e.0 = l;
         S_OK
     }
 
     /// HRESULT (DWORD Index; D3DLIGHT9*)
     #[win32_derive::dllexport]
-    pub fn GetLight(_ctx: &mut Context, _this: u32, _Index: u32, _a1: u32) -> u32 {
+    pub fn GetLight(ctx: &mut Context, _this: u32, Index: u32, a1: u32) -> u32 {
         note("IDirect3DDevice9::GetLight");
-        E_NOTIMPL
+        let Some(l) = lock().lights.get(&Index).map(|l| l.0) else {
+            return D3DERR_INVALIDCALL;
+        };
+        ctx.memory.write(a1, l);
+        S_OK
     }
 
     /// HRESULT (DWORD Index; BOOL Enable)
     #[win32_derive::dllexport]
-    pub fn LightEnable(_ctx: &mut Context, _this: u32, _Index: u32, _Enable: u32) -> u32 {
+    pub fn LightEnable(_ctx: &mut Context, _this: u32, Index: u32, Enable: u32) -> u32 {
         note("IDirect3DDevice9::LightEnable");
+        let mut st = lock();
+        // A light enabled before it is set is the default light: white, directional, (0, 0, 1).
+        let e = st.lights.entry(Index).or_insert_with(|| {
+            let mut l = [0u32; 26];
+            l[0] = 3;
+            for k in 1..4 {
+                l[k] = 1.0f32.to_bits();
+            }
+            l[18] = 1.0f32.to_bits();
+            (l, false)
+        });
+        e.1 = Enable != 0;
         S_OK
     }
 
     /// HRESULT (DWORD Index; BOOL* pEnable)
     #[win32_derive::dllexport]
-    pub fn GetLightEnable(ctx: &mut Context, _this: u32, _Index: u32, pEnable: u32) -> u32 {
+    pub fn GetLightEnable(ctx: &mut Context, _this: u32, Index: u32, pEnable: u32) -> u32 {
         note("IDirect3DDevice9::GetLightEnable");
-        ctx.memory.write::<u32>(pEnable, 0);
+        let Some(on) = lock().lights.get(&Index).map(|l| l.1) else {
+            return D3DERR_INVALIDCALL;
+        };
+        // Direct3D 9 returns 128 (TRUE in its own terms) for an enabled light.
+        ctx.memory.write::<u32>(pEnable, if on { 128 } else { 0 });
         S_OK
     }
 
@@ -1899,6 +2537,13 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetClipPlane(_ctx: &mut Context, _this: u32, _index: u32, _plane: u32) -> u32 {
         note("IDirect3DDevice9::SetClipPlane");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetClipPlane index={:#x} plane={:#x}",
+                _index,
+                _plane
+            );
+        }
         S_OK
     }
 
@@ -1906,6 +2551,13 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetClipPlane(ctx: &mut Context, _this: u32, _Index: u32, pPlane: u32) -> u32 {
         note("IDirect3DDevice9::GetClipPlane");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetClipPlane Index={:#x} pPlane={:#x}",
+                _Index,
+                pPlane
+            );
+        }
         ctx.memory[pPlane..][..16].fill(0);
         S_OK
     }
@@ -1914,7 +2566,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetRenderState(_ctx: &mut Context, _this: u32, State: u32, Value: u32) -> u32 {
         note("IDirect3DDevice9::SetRenderState");
-        lock().render_states.insert(State, Value);
+        if tracing() {
+            log::info!("trace SetRenderState {State} {Value:#x}");
+        }
+        if let Some(v) = lock().render_states.get_mut(State as usize) {
+            *v = Value;
+        }
         S_OK
     }
 
@@ -1922,7 +2579,11 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetRenderState(ctx: &mut Context, _this: u32, State: u32, pValue: u32) -> u32 {
         note("IDirect3DDevice9::GetRenderState");
-        let v = lock().render_states.get(&State).copied().unwrap_or(0);
+        let v = lock()
+            .render_states
+            .get(State as usize)
+            .copied()
+            .unwrap_or(0);
         ctx.memory.write::<u32>(pValue, v);
         S_OK
     }
@@ -1931,6 +2592,13 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn CreateStateBlock(ctx: &mut Context, _this: u32, Type: u32, ppSB: u32) -> u32 {
         note("IDirect3DDevice9::CreateStateBlock");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateStateBlock Type={:#x} ppSB={:#x}",
+                Type,
+                ppSB
+            );
+        }
         let sb = create(
             ctx,
             Kind::StateBlock,
@@ -1947,6 +2615,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn BeginStateBlock(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::BeginStateBlock");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::BeginStateBlock ");
+        }
         S_OK
     }
 
@@ -1954,6 +2625,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn EndStateBlock(ctx: &mut Context, _this: u32, ppSB: u32) -> u32 {
         note("IDirect3DDevice9::EndStateBlock");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::EndStateBlock ppSB={:#x}", ppSB);
+        }
         let sb = create(ctx, Kind::StateBlock, Object::default());
         ctx.memory.write::<u32>(ppSB, sb);
         S_OK
@@ -1963,6 +2637,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetClipStatus(_ctx: &mut Context, _this: u32, _clip_status: u32) -> u32 {
         note("IDirect3DDevice9::SetClipStatus");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetClipStatus clip_status={:#x}",
+                _clip_status
+            );
+        }
         S_OK
     }
 
@@ -1970,6 +2650,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetClipStatus(ctx: &mut Context, _this: u32, pClipStatus: u32) -> u32 {
         note("IDirect3DDevice9::GetClipStatus");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetClipStatus pClipStatus={:#x}",
+                pClipStatus
+            );
+        }
         ctx.memory[pClipStatus..][..8].fill(0);
         S_OK
     }
@@ -1978,7 +2664,11 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetTexture(ctx: &mut Context, _this: u32, Stage: u32, ppTexture: u32) -> u32 {
         note("IDirect3DDevice9::GetTexture");
-        let t = lock().textures.get(&Stage).copied().unwrap_or(0);
+        let t = lock()
+            .textures
+            .get(&(sampler_index(Stage) as u32))
+            .copied()
+            .unwrap_or(0);
         // No texture is a null pointer and success.
         out_ref(ctx, ppTexture, t);
         S_OK
@@ -1988,7 +2678,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetTexture(_ctx: &mut Context, _this: u32, Stage: u32, pTexture: u32) -> u32 {
         note("IDirect3DDevice9::SetTexture");
-        lock().textures.insert(Stage, pTexture);
+        if tracing() {
+            log::info!("trace SetTexture {Stage} {pTexture:#x}");
+        }
+        lock()
+            .textures
+            .insert(sampler_index(Stage) as u32, pTexture);
         S_OK
     }
 
@@ -2002,9 +2697,18 @@ pub mod IDirect3DDevice9 {
         pValue: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetTextureStageState");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetTextureStageState Stage={:#x} Type={:#x} pValue={:#x}",
+                Stage,
+                Type,
+                pValue
+            );
+        }
         let v = lock()
             .stage_states
-            .get(&(Stage, Type))
+            .get(Stage as usize)
+            .and_then(|t| t.get(Type as usize))
             .copied()
             .unwrap_or(0);
         ctx.memory.write::<u32>(pValue, v);
@@ -2021,7 +2725,24 @@ pub mod IDirect3DDevice9 {
         Value: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetTextureStageState");
-        lock().stage_states.insert((Stage, Type), Value);
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetTextureStageState Stage={:#x} Type={:#x} Value={:#x}",
+                Stage,
+                Type,
+                Value
+            );
+        }
+        if tracing() {
+            log::info!("trace SetTextureStageState {Stage} {Type} {Value:#x}");
+        }
+        if let Some(v) = lock()
+            .stage_states
+            .get_mut(Stage as usize)
+            .and_then(|t| t.get_mut(Type as usize))
+        {
+            *v = Value;
+        }
         S_OK
     }
 
@@ -2035,9 +2756,18 @@ pub mod IDirect3DDevice9 {
         pValue: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetSamplerState");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetSamplerState Sampler={:#x} Type={:#x} pValue={:#x}",
+                Sampler,
+                Type,
+                pValue
+            );
+        }
         let v = lock()
             .sampler_states
-            .get(&(Sampler, Type))
+            .get(sampler_index(Sampler))
+            .and_then(|t| t.get(Type as usize))
             .copied()
             .unwrap_or(0);
         ctx.memory.write::<u32>(pValue, v);
@@ -2054,7 +2784,21 @@ pub mod IDirect3DDevice9 {
         Value: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetSamplerState");
-        lock().sampler_states.insert((Sampler, Type), Value);
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetSamplerState Sampler={:#x} Type={:#x} Value={:#x}",
+                Sampler,
+                Type,
+                Value
+            );
+        }
+        if let Some(v) = lock()
+            .sampler_states
+            .get_mut(sampler_index(Sampler))
+            .and_then(|t| t.get_mut(Type as usize))
+        {
+            *v = Value;
+        }
         S_OK
     }
 
@@ -2062,6 +2806,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn ValidateDevice(ctx: &mut Context, _this: u32, pNumPasses: u32) -> u32 {
         note("IDirect3DDevice9::ValidateDevice");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::ValidateDevice pNumPasses={:#x}",
+                pNumPasses
+            );
+        }
         if pNumPasses != 0 {
             ctx.memory.write::<u32>(pNumPasses, 1);
         }
@@ -2070,13 +2820,14 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (UINT palette_idx; const PALETTEENTRY *entries)
     #[win32_derive::dllexport]
-    pub fn SetPaletteEntries(
-        _ctx: &mut Context,
-        _this: u32,
-        _palette_idx: u32,
-        _entries: u32,
-    ) -> u32 {
+    pub fn SetPaletteEntries(ctx: &mut Context, _this: u32, palette_idx: u32, entries: u32) -> u32 {
         note("IDirect3DDevice9::SetPaletteEntries");
+        let e: [[u8; 4]; 256] = ctx.memory.read(entries);
+        let mut st = lock();
+        st.palettes.insert(palette_idx, e);
+        if st.current_palette == palette_idx {
+            backend::set_palette(&e);
+        }
         S_OK
     }
 
@@ -2089,13 +2840,25 @@ pub mod IDirect3DDevice9 {
         _pEntries: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetPaletteEntries");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetPaletteEntries PaletteNumber={:#x} pEntries={:#x}",
+                _PaletteNumber,
+                _pEntries
+            );
+        }
         E_NOTIMPL
     }
 
     /// HRESULT (UINT PaletteNumber)
     #[win32_derive::dllexport]
-    pub fn SetCurrentTexturePalette(_ctx: &mut Context, _this: u32, _PaletteNumber: u32) -> u32 {
+    pub fn SetCurrentTexturePalette(_ctx: &mut Context, _this: u32, PaletteNumber: u32) -> u32 {
         note("IDirect3DDevice9::SetCurrentTexturePalette");
+        let mut st = lock();
+        st.current_palette = PaletteNumber;
+        if let Some(e) = st.palettes.get(&PaletteNumber) {
+            backend::set_palette(e);
+        }
         S_OK
     }
 
@@ -2103,13 +2866,21 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetCurrentTexturePalette(_ctx: &mut Context, _this: u32, _PaletteNumber: u32) -> u32 {
         note("IDirect3DDevice9::GetCurrentTexturePalette");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetCurrentTexturePalette PaletteNumber={:#x}",
+                _PaletteNumber
+            );
+        }
         E_NOTIMPL
     }
 
     /// HRESULT (const RECT *rect)
     #[win32_derive::dllexport]
-    pub fn SetScissorRect(_ctx: &mut Context, _this: u32, _rect: u32) -> u32 {
+    pub fn SetScissorRect(ctx: &mut Context, _this: u32, rect: u32) -> u32 {
         note("IDirect3DDevice9::SetScissorRect");
+        let r: [i32; 4] = ctx.memory.read(rect);
+        lock().scissor = r;
         S_OK
     }
 
@@ -2117,8 +2888,8 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetScissorRect(ctx: &mut Context, _this: u32, pRect: u32) -> u32 {
         note("IDirect3DDevice9::GetScissorRect");
-        let pp = lock().present_params;
-        ctx.memory.write::<[u32; 4]>(pRect, [0, 0, pp[0], pp[1]]);
+        let r = lock().scissor;
+        ctx.memory.write::<[i32; 4]>(pRect, r);
         S_OK
     }
 
@@ -2126,6 +2897,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetSoftwareVertexProcessing(_ctx: &mut Context, _this: u32, _bSoftware: u32) -> u32 {
         note("IDirect3DDevice9::SetSoftwareVertexProcessing");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetSoftwareVertexProcessing bSoftware={:#x}",
+                _bSoftware
+            );
+        }
         S_OK
     }
 
@@ -2133,6 +2910,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetSoftwareVertexProcessing(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::GetSoftwareVertexProcessing");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::GetSoftwareVertexProcessing ");
+        }
         0
     }
 
@@ -2140,6 +2920,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetNPatchMode(_ctx: &mut Context, _this: u32, _nSegments: f32) -> u32 {
         note("IDirect3DDevice9::SetNPatchMode");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetNPatchMode nSegments={:?}",
+                _nSegments
+            );
+        }
         S_OK
     }
 
@@ -2147,71 +2933,129 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetNPatchMode(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::GetNPatchMode");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::GetNPatchMode ");
+        }
         0
     }
 
     /// HRESULT (D3DPRIMITIVETYPE PrimitiveType; UINT StartVertex; UINT PrimitiveCount)
     #[win32_derive::dllexport]
     pub fn DrawPrimitive(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _PrimitiveType: u32,
-        _StartVertex: u32,
-        _PrimitiveCount: u32,
+        PrimitiveType: u32,
+        StartVertex: u32,
+        PrimitiveCount: u32,
     ) -> u32 {
         note("IDirect3DDevice9::DrawPrimitive");
-        lock().draws += 1;
+        if tracing() {
+            log::info!("trace DrawPrimitive {PrimitiveType} {StartVertex} {PrimitiveCount}");
+        }
+        let mut st = lock();
+        st.draws += 1;
+        let d = backend::Draw {
+            prim: PrimitiveType,
+            count: PrimitiveCount,
+            start: StartVertex as i32,
+            indexed: None,
+            up: None,
+            up_indices: None,
+        };
+        backend::draw(ctx, &mut st, &d);
+        let rt = st.render_targets[0];
+        backend::dump_surface(ctx, &mut st, rt, "draw");
         S_OK
     }
 
     /// HRESULT (D3DPRIMITIVETYPE; INT BaseVertexIndex; UINT MinVertexIndex; UINT NumVertices; UINT startIndex; UINT primCount)
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitive(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _a0: u32,
-        _BaseVertexIndex: u32,
-        _MinVertexIndex: u32,
-        _NumVertices: u32,
-        _startIndex: u32,
-        _primCount: u32,
+        PrimitiveType: u32,
+        BaseVertexIndex: u32,
+        MinVertexIndex: u32,
+        NumVertices: u32,
+        startIndex: u32,
+        primCount: u32,
     ) -> u32 {
         note("IDirect3DDevice9::DrawIndexedPrimitive");
-        lock().draws += 1;
+        let mut st = lock();
+        st.draws += 1;
+        let d = backend::Draw {
+            prim: PrimitiveType,
+            count: primCount,
+            start: BaseVertexIndex as i32,
+            indexed: Some((startIndex, MinVertexIndex, NumVertices)),
+            up: None,
+            up_indices: None,
+        };
+        backend::draw(ctx, &mut st, &d);
+        let rt = st.render_targets[0];
+        backend::dump_surface(ctx, &mut st, rt, "draw");
         S_OK
     }
 
     /// HRESULT (D3DPRIMITIVETYPE primitive_type; UINT primitive_count; const void *data; UINT stride)
     #[win32_derive::dllexport]
     pub fn DrawPrimitiveUP(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _primitive_type: u32,
-        _primitive_count: u32,
-        _data: u32,
-        _stride: u32,
+        primitive_type: u32,
+        primitive_count: u32,
+        data: u32,
+        stride: u32,
     ) -> u32 {
         note("IDirect3DDevice9::DrawPrimitiveUP");
-        lock().draws += 1;
+        let mut st = lock();
+        st.draws += 1;
+        let d = backend::Draw {
+            prim: primitive_type,
+            count: primitive_count,
+            start: 0,
+            indexed: None,
+            up: Some((data, stride)),
+            up_indices: None,
+        };
+        backend::draw(ctx, &mut st, &d);
+        let rt = st.render_targets[0];
+        backend::dump_surface(ctx, &mut st, rt, "draw");
+        // As in Direct3D, the UP call leaves stream 0 and the indices unset.
+        st.streams.remove(&0);
         S_OK
     }
 
     /// HRESULT (D3DPRIMITIVETYPE primitive_type; UINT min_vertex_idx; UINT vertex_count; UINT primitive_count; const void *index_data; D3DFORMAT index_format; const void *data; UINT stride)
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitiveUP(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _primitive_type: u32,
-        _min_vertex_idx: u32,
-        _vertex_count: u32,
-        _primitive_count: u32,
-        _index_data: u32,
-        _index_format: u32,
-        _data: u32,
-        _stride: u32,
+        primitive_type: u32,
+        min_vertex_idx: u32,
+        vertex_count: u32,
+        primitive_count: u32,
+        index_data: u32,
+        index_format: u32,
+        data: u32,
+        stride: u32,
     ) -> u32 {
         note("IDirect3DDevice9::DrawIndexedPrimitiveUP");
-        lock().draws += 1;
+        let mut st = lock();
+        st.draws += 1;
+        let d = backend::Draw {
+            prim: primitive_type,
+            count: primitive_count,
+            start: 0,
+            indexed: Some((0, min_vertex_idx, vertex_count)),
+            up: Some((data, stride)),
+            up_indices: Some((index_data, index_format)),
+        };
+        backend::draw(ctx, &mut st, &d);
+        let rt = st.render_targets[0];
+        backend::dump_surface(ctx, &mut st, rt, "draw");
+        st.streams.remove(&0);
+        st.indices = 0;
         S_OK
     }
 
@@ -2228,6 +3072,17 @@ pub mod IDirect3DDevice9 {
         _Flags: u32,
     ) -> u32 {
         note("IDirect3DDevice9::ProcessVertices");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::ProcessVertices SrcStartIndex={:#x} DestIndex={:#x} VertexCount={:#x} pDestBuffer={:#x} pVertexDecl={:#x} Flags={:#x}",
+                _SrcStartIndex,
+                _DestIndex,
+                _VertexCount,
+                _pDestBuffer,
+                _pVertexDecl,
+                _Flags
+            );
+        }
         E_NOTIMPL
     }
 
@@ -2240,6 +3095,13 @@ pub mod IDirect3DDevice9 {
         declaration: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateVertexDeclaration");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateVertexDeclaration elements={:#x} declaration={:#x}",
+                elements,
+                declaration
+            );
+        }
         let blob = read_decl(ctx, elements);
         let d = create(
             ctx,
@@ -2257,7 +3119,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetVertexDeclaration(_ctx: &mut Context, _this: u32, pDecl: u32) -> u32 {
         note("IDirect3DDevice9::SetVertexDeclaration");
-        lock().vertex_declaration = pDecl;
+        let mut st = lock();
+        st.vertex_declaration = pDecl;
+        st.use_decl = true;
         S_OK
     }
 
@@ -2265,6 +3129,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetVertexDeclaration(ctx: &mut Context, _this: u32, ppDecl: u32) -> u32 {
         note("IDirect3DDevice9::GetVertexDeclaration");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetVertexDeclaration ppDecl={:#x}",
+                ppDecl
+            );
+        }
         let d = lock().vertex_declaration;
         out_ref(ctx, ppDecl, d);
         S_OK
@@ -2274,7 +3144,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetFVF(_ctx: &mut Context, _this: u32, FVF: u32) -> u32 {
         note("IDirect3DDevice9::SetFVF");
-        lock().fvf = FVF;
+        if tracing() {
+            log::info!("trace SetFVF {FVF:#x}");
+        }
+        let mut st = lock();
+        st.fvf = FVF;
+        st.use_decl = false;
         S_OK
     }
 
@@ -2282,6 +3157,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetFVF(ctx: &mut Context, _this: u32, pFVF: u32) -> u32 {
         note("IDirect3DDevice9::GetFVF");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::GetFVF pFVF={:#x}", pFVF);
+        }
         let f = lock().fvf;
         ctx.memory.write::<u32>(pFVF, f);
         S_OK
@@ -2291,12 +3169,20 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn CreateVertexShader(ctx: &mut Context, _this: u32, byte_code: u32, shader: u32) -> u32 {
         note("IDirect3DDevice9::CreateVertexShader");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateVertexShader byte_code={:#x} shader={:#x}",
+                byte_code,
+                shader
+            );
+        }
         let blob = read_shader(ctx, byte_code);
         log::debug!(
             "d3d9: CreateVertexShader: {} bytes, version {:#x}",
             blob.len(),
             u32::from_le_bytes(blob[..4].try_into().unwrap())
         );
+        let dumped = blob.clone();
         let s = create(
             ctx,
             Kind::VertexShader,
@@ -2305,6 +3191,7 @@ pub mod IDirect3DDevice9 {
                 ..Default::default()
             },
         );
+        dump_shader("vs", s, &dumped);
         ctx.memory.write::<u32>(shader, s);
         S_OK
     }
@@ -2313,6 +3200,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetVertexShader(_ctx: &mut Context, _this: u32, pShader: u32) -> u32 {
         note("IDirect3DDevice9::SetVertexShader");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetVertexShader pShader={:#x}",
+                pShader
+            );
+        }
         lock().vertex_shader = pShader;
         S_OK
     }
@@ -2321,6 +3214,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetVertexShader(ctx: &mut Context, _this: u32, ppShader: u32) -> u32 {
         note("IDirect3DDevice9::GetVertexShader");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetVertexShader ppShader={:#x}",
+                ppShader
+            );
+        }
         let s = lock().vertex_shader;
         out_ref(ctx, ppShader, s);
         S_OK
@@ -2329,79 +3228,136 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (UINT reg_idx; const float *data; UINT count)
     #[win32_derive::dllexport]
     pub fn SetVertexShaderConstantF(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _reg_idx: u32,
-        _data: u32,
-        _count: u32,
+        reg_idx: u32,
+        data: u32,
+        count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetVertexShaderConstantF");
+        let mut st = lock();
+        let len = st.vs_const_f.len() as u32;
+        if reg_idx.saturating_add(count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..count {
+            st.vs_const_f[(reg_idx + i) as usize] = ctx.memory.read::<[f32; 4]>(data + 16 * i);
+        }
         S_OK
     }
 
     /// HRESULT (UINT StartRegister; float* pConstantData; UINT Vector4fCount)
     #[win32_derive::dllexport]
     pub fn GetVertexShaderConstantF(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _StartRegister: u32,
-        _pConstantData: u32,
-        _Vector4fCount: u32,
+        StartRegister: u32,
+        pConstantData: u32,
+        Count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetVertexShaderConstantF");
-        E_NOTIMPL
+        let st = lock();
+        let len = st.vs_const_f.len() as u32;
+        if StartRegister.saturating_add(Count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..Count {
+            ctx.memory.write::<[f32; 4]>(
+                pConstantData + 16 * i,
+                st.vs_const_f[(StartRegister + i) as usize],
+            );
+        }
+        S_OK
     }
 
     /// HRESULT (UINT reg_idx; const int *data; UINT count)
     #[win32_derive::dllexport]
     pub fn SetVertexShaderConstantI(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _reg_idx: u32,
-        _data: u32,
-        _count: u32,
+        reg_idx: u32,
+        data: u32,
+        count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetVertexShaderConstantI");
+        let mut st = lock();
+        let len = st.vs_const_i.len() as u32;
+        if reg_idx.saturating_add(count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..count {
+            st.vs_const_i[(reg_idx + i) as usize] = ctx.memory.read::<[i32; 4]>(data + 16 * i);
+        }
         S_OK
     }
 
     /// HRESULT (UINT StartRegister; int* pConstantData; UINT Vector4iCount)
     #[win32_derive::dllexport]
     pub fn GetVertexShaderConstantI(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _StartRegister: u32,
-        _pConstantData: u32,
-        _Vector4iCount: u32,
+        StartRegister: u32,
+        pConstantData: u32,
+        Count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetVertexShaderConstantI");
-        E_NOTIMPL
+        let st = lock();
+        let len = st.vs_const_i.len() as u32;
+        if StartRegister.saturating_add(Count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..Count {
+            ctx.memory.write::<[i32; 4]>(
+                pConstantData + 16 * i,
+                st.vs_const_i[(StartRegister + i) as usize],
+            );
+        }
+        S_OK
     }
 
     /// HRESULT (UINT reg_idx; const BOOL *data; UINT count)
     #[win32_derive::dllexport]
     pub fn SetVertexShaderConstantB(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _reg_idx: u32,
-        _data: u32,
-        _count: u32,
+        reg_idx: u32,
+        data: u32,
+        count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetVertexShaderConstantB");
+        let mut st = lock();
+        let len = st.vs_const_b.len() as u32;
+        if reg_idx.saturating_add(count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..count {
+            st.vs_const_b[(reg_idx + i) as usize] = ctx.memory.read::<u32>(data + 4 * i);
+        }
         S_OK
     }
 
     /// HRESULT (UINT StartRegister; BOOL* pConstantData; UINT BoolCount)
     #[win32_derive::dllexport]
     pub fn GetVertexShaderConstantB(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _StartRegister: u32,
-        _pConstantData: u32,
-        _BoolCount: u32,
+        StartRegister: u32,
+        pConstantData: u32,
+        Count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetVertexShaderConstantB");
-        E_NOTIMPL
+        let st = lock();
+        let len = st.vs_const_b.len() as u32;
+        if StartRegister.saturating_add(Count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..Count {
+            ctx.memory.write::<u32>(
+                pConstantData + 4 * i,
+                st.vs_const_b[(StartRegister + i) as usize],
+            );
+        }
+        S_OK
     }
 
     /// HRESULT (UINT StreamNumber; IDirect3DVertexBuffer9* pStreamData; UINT OffsetInBytes; UINT Stride)
@@ -2415,6 +3371,15 @@ pub mod IDirect3DDevice9 {
         Stride: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetStreamSource");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetStreamSource StreamNumber={:#x} pStreamData={:#x} OffsetInBytes={:#x} Stride={:#x}",
+                StreamNumber,
+                pStreamData,
+                OffsetInBytes,
+                Stride
+            );
+        }
         lock()
             .streams
             .insert(StreamNumber, (pStreamData, OffsetInBytes, Stride));
@@ -2432,6 +3397,15 @@ pub mod IDirect3DDevice9 {
         pStride: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetStreamSource");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetStreamSource StreamNumber={:#x} ppStreamData={:#x} OffsetInBytes={:#x} pStride={:#x}",
+                StreamNumber,
+                ppStreamData,
+                OffsetInBytes,
+                pStride
+            );
+        }
         let (vb, offset, stride) = lock()
             .streams
             .get(&StreamNumber)
@@ -2452,6 +3426,13 @@ pub mod IDirect3DDevice9 {
         _Divider: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetStreamSourceFreq");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetStreamSourceFreq StreamNumber={:#x} Divider={:#x}",
+                _StreamNumber,
+                _Divider
+            );
+        }
         S_OK
     }
 
@@ -2464,6 +3445,13 @@ pub mod IDirect3DDevice9 {
         _Divider: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetStreamSourceFreq");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetStreamSourceFreq StreamNumber={:#x} Divider={:#x}",
+                _StreamNumber,
+                _Divider
+            );
+        }
         E_NOTIMPL
     }
 
@@ -2471,6 +3459,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetIndices(_ctx: &mut Context, _this: u32, pIndexData: u32) -> u32 {
         note("IDirect3DDevice9::SetIndices");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetIndices pIndexData={:#x}",
+                pIndexData
+            );
+        }
         lock().indices = pIndexData;
         S_OK
     }
@@ -2479,6 +3473,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetIndices(ctx: &mut Context, _this: u32, ppIndexData: u32) -> u32 {
         note("IDirect3DDevice9::GetIndices");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetIndices ppIndexData={:#x}",
+                ppIndexData
+            );
+        }
         let ib = lock().indices;
         out_ref(ctx, ppIndexData, ib);
         S_OK
@@ -2488,12 +3488,20 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn CreatePixelShader(ctx: &mut Context, _this: u32, byte_code: u32, shader: u32) -> u32 {
         note("IDirect3DDevice9::CreatePixelShader");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreatePixelShader byte_code={:#x} shader={:#x}",
+                byte_code,
+                shader
+            );
+        }
         let blob = read_shader(ctx, byte_code);
         log::debug!(
             "d3d9: CreatePixelShader: {} bytes, version {:#x}",
             blob.len(),
             u32::from_le_bytes(blob[..4].try_into().unwrap())
         );
+        let dumped = blob.clone();
         let s = create(
             ctx,
             Kind::PixelShader,
@@ -2502,6 +3510,7 @@ pub mod IDirect3DDevice9 {
                 ..Default::default()
             },
         );
+        dump_shader("ps", s, &dumped);
         ctx.memory.write::<u32>(shader, s);
         S_OK
     }
@@ -2510,6 +3519,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetPixelShader(_ctx: &mut Context, _this: u32, pShader: u32) -> u32 {
         note("IDirect3DDevice9::SetPixelShader");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::SetPixelShader pShader={:#x}",
+                pShader
+            );
+        }
         lock().pixel_shader = pShader;
         S_OK
     }
@@ -2518,6 +3533,12 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetPixelShader(ctx: &mut Context, _this: u32, ppShader: u32) -> u32 {
         note("IDirect3DDevice9::GetPixelShader");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::GetPixelShader ppShader={:#x}",
+                ppShader
+            );
+        }
         let s = lock().pixel_shader;
         out_ref(ctx, ppShader, s);
         S_OK
@@ -2526,79 +3547,136 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (UINT reg_idx; const float *data; UINT count)
     #[win32_derive::dllexport]
     pub fn SetPixelShaderConstantF(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _reg_idx: u32,
-        _data: u32,
-        _count: u32,
+        reg_idx: u32,
+        data: u32,
+        count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetPixelShaderConstantF");
+        let mut st = lock();
+        let len = st.ps_const_f.len() as u32;
+        if reg_idx.saturating_add(count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..count {
+            st.ps_const_f[(reg_idx + i) as usize] = ctx.memory.read::<[f32; 4]>(data + 16 * i);
+        }
         S_OK
     }
 
     /// HRESULT (UINT StartRegister; float* pConstantData; UINT Vector4fCount)
     #[win32_derive::dllexport]
     pub fn GetPixelShaderConstantF(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _StartRegister: u32,
-        _pConstantData: u32,
-        _Vector4fCount: u32,
+        StartRegister: u32,
+        pConstantData: u32,
+        Count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetPixelShaderConstantF");
-        E_NOTIMPL
+        let st = lock();
+        let len = st.ps_const_f.len() as u32;
+        if StartRegister.saturating_add(Count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..Count {
+            ctx.memory.write::<[f32; 4]>(
+                pConstantData + 16 * i,
+                st.ps_const_f[(StartRegister + i) as usize],
+            );
+        }
+        S_OK
     }
 
     /// HRESULT (UINT reg_idx; const int *data; UINT count)
     #[win32_derive::dllexport]
     pub fn SetPixelShaderConstantI(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _reg_idx: u32,
-        _data: u32,
-        _count: u32,
+        reg_idx: u32,
+        data: u32,
+        count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetPixelShaderConstantI");
+        let mut st = lock();
+        let len = st.ps_const_i.len() as u32;
+        if reg_idx.saturating_add(count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..count {
+            st.ps_const_i[(reg_idx + i) as usize] = ctx.memory.read::<[i32; 4]>(data + 16 * i);
+        }
         S_OK
     }
 
     /// HRESULT (UINT StartRegister; int* pConstantData; UINT Vector4iCount)
     #[win32_derive::dllexport]
     pub fn GetPixelShaderConstantI(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _StartRegister: u32,
-        _pConstantData: u32,
-        _Vector4iCount: u32,
+        StartRegister: u32,
+        pConstantData: u32,
+        Count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetPixelShaderConstantI");
-        E_NOTIMPL
+        let st = lock();
+        let len = st.ps_const_i.len() as u32;
+        if StartRegister.saturating_add(Count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..Count {
+            ctx.memory.write::<[i32; 4]>(
+                pConstantData + 16 * i,
+                st.ps_const_i[(StartRegister + i) as usize],
+            );
+        }
+        S_OK
     }
 
     /// HRESULT (UINT reg_idx; const BOOL *data; UINT count)
     #[win32_derive::dllexport]
     pub fn SetPixelShaderConstantB(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _reg_idx: u32,
-        _data: u32,
-        _count: u32,
+        reg_idx: u32,
+        data: u32,
+        count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetPixelShaderConstantB");
+        let mut st = lock();
+        let len = st.ps_const_b.len() as u32;
+        if reg_idx.saturating_add(count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..count {
+            st.ps_const_b[(reg_idx + i) as usize] = ctx.memory.read::<u32>(data + 4 * i);
+        }
         S_OK
     }
 
     /// HRESULT (UINT StartRegister; BOOL* pConstantData; UINT BoolCount)
     #[win32_derive::dllexport]
     pub fn GetPixelShaderConstantB(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _StartRegister: u32,
-        _pConstantData: u32,
-        _BoolCount: u32,
+        StartRegister: u32,
+        pConstantData: u32,
+        Count: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetPixelShaderConstantB");
-        E_NOTIMPL
+        let st = lock();
+        let len = st.ps_const_b.len() as u32;
+        if StartRegister.saturating_add(Count) > len {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..Count {
+            ctx.memory.write::<u32>(
+                pConstantData + 4 * i,
+                st.ps_const_b[(StartRegister + i) as usize],
+            );
+        }
+        S_OK
     }
 
     /// HRESULT (UINT handle; const float *segment_count; const D3DRECTPATCH_INFO *patch_info)
@@ -2611,6 +3689,14 @@ pub mod IDirect3DDevice9 {
         _patch_info: u32,
     ) -> u32 {
         note("IDirect3DDevice9::DrawRectPatch");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::DrawRectPatch handle={:#x} segment_count={:#x} patch_info={:#x}",
+                _handle,
+                _segment_count,
+                _patch_info
+            );
+        }
         S_OK
     }
 
@@ -2624,6 +3710,14 @@ pub mod IDirect3DDevice9 {
         _patch_info: u32,
     ) -> u32 {
         note("IDirect3DDevice9::DrawTriPatch");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::DrawTriPatch handle={:#x} segment_count={:#x} patch_info={:#x}",
+                _handle,
+                _segment_count,
+                _patch_info
+            );
+        }
         S_OK
     }
 
@@ -2631,6 +3725,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn DeletePatch(_ctx: &mut Context, _this: u32, _Handle: u32) -> u32 {
         note("IDirect3DDevice9::DeletePatch");
+        if super::tracing() {
+            log::info!("trace IDirect3DDevice9::DeletePatch Handle={:#x}", _Handle);
+        }
         S_OK
     }
 
@@ -2638,6 +3735,13 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn CreateQuery(ctx: &mut Context, _this: u32, Type: u32, ppQuery: u32) -> u32 {
         note("IDirect3DDevice9::CreateQuery");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DDevice9::CreateQuery Type={:#x} ppQuery={:#x}",
+                Type,
+                ppQuery
+            );
+        }
         // Every query type exists; a null ppQuery only asks that.
         if ppQuery != 0 {
             let q = create(
@@ -2689,6 +3793,13 @@ pub mod IDirect3DSwapChain9 {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DSwapChain9::QueryInterface");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DSwapChain9::QueryInterface riid={:#x} ppvObject={:#x}",
+                riid,
+                ppvObject
+            );
+        }
         query_interface(ctx, this, riid, ppvObject)
     }
 
@@ -2696,6 +3807,9 @@ pub mod IDirect3DSwapChain9 {
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DSwapChain9::AddRef");
+        if super::tracing() {
+            log::info!("trace IDirect3DSwapChain9::AddRef ");
+        }
         addref(this)
     }
 
@@ -2703,6 +3817,9 @@ pub mod IDirect3DSwapChain9 {
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DSwapChain9::Release");
+        if super::tracing() {
+            log::info!("trace IDirect3DSwapChain9::Release ");
+        }
         release(ctx, this)
     }
 
@@ -2710,7 +3827,7 @@ pub mod IDirect3DSwapChain9 {
     #[win32_derive::dllexport]
     pub fn Present(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         _src_rect: u32,
         _dst_rect: u32,
         _dst_window_override: u32,
@@ -2718,14 +3835,41 @@ pub mod IDirect3DSwapChain9 {
         _flags: u32,
     ) -> u32 {
         note("IDirect3DSwapChain9::Present");
-        let device = lock().device;
-        IDirect3DDevice9::Present(ctx, device, 0, 0, 0, 0)
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DSwapChain9::Present src_rect={:#x} dst_rect={:#x} dst_window_override={:#x} dirty_region={:#x} flags={:#x}",
+                _src_rect,
+                _dst_rect,
+                _dst_window_override,
+                _dirty_region,
+                _flags
+            );
+        }
+        let mut st = lock();
+        let Some(bb) = st
+            .objects
+            .get(&this)
+            .and_then(|o| o.children.first().copied())
+        else {
+            return D3DERR_INVALIDCALL;
+        };
+        st.chain_presents = 1;
+        backend::present(ctx, &mut st, bb);
+        drop(st);
+        frame_done(ctx);
+        S_OK
     }
 
     /// HRESULT (struct IDirect3DSurface9 *pDestSurface)
     #[win32_derive::dllexport]
     pub fn GetFrontBufferData(_ctx: &mut Context, _this: u32, _pDestSurface: u32) -> u32 {
         note("IDirect3DSwapChain9::GetFrontBufferData");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DSwapChain9::GetFrontBufferData pDestSurface={:#x}",
+                _pDestSurface
+            );
+        }
         E_NOTIMPL
     }
 
@@ -2739,6 +3883,14 @@ pub mod IDirect3DSwapChain9 {
         ppBackBuffer: u32,
     ) -> u32 {
         note("IDirect3DSwapChain9::GetBackBuffer");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DSwapChain9::GetBackBuffer iBackBuffer={:#x} Type={:#x} ppBackBuffer={:#x}",
+                _iBackBuffer,
+                _Type,
+                ppBackBuffer
+            );
+        }
         // An additional swap chain's own back buffer, else the device's.
         let state = lock();
         let own = state
@@ -2754,6 +3906,12 @@ pub mod IDirect3DSwapChain9 {
     #[win32_derive::dllexport]
     pub fn GetRasterStatus(ctx: &mut Context, _this: u32, pRasterStatus: u32) -> u32 {
         note("IDirect3DSwapChain9::GetRasterStatus");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DSwapChain9::GetRasterStatus pRasterStatus={:#x}",
+                pRasterStatus
+            );
+        }
         ctx.memory.write::<[u32; 2]>(pRasterStatus, [1, 0]);
         S_OK
     }
@@ -2762,6 +3920,12 @@ pub mod IDirect3DSwapChain9 {
     #[win32_derive::dllexport]
     pub fn GetDisplayMode(ctx: &mut Context, _this: u32, pMode: u32) -> u32 {
         note("IDirect3DSwapChain9::GetDisplayMode");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DSwapChain9::GetDisplayMode pMode={:#x}",
+                pMode
+            );
+        }
         let device = lock().device;
         IDirect3DDevice9::GetDisplayMode(ctx, device, 0, pMode)
     }
@@ -2770,6 +3934,12 @@ pub mod IDirect3DSwapChain9 {
     #[win32_derive::dllexport]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DSwapChain9::GetDevice");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DSwapChain9::GetDevice ppDevice={:#x}",
+                ppDevice
+            );
+        }
         let device = lock().device;
         out_ref(ctx, ppDevice, device)
     }
@@ -2778,6 +3948,12 @@ pub mod IDirect3DSwapChain9 {
     #[win32_derive::dllexport]
     pub fn GetPresentParameters(ctx: &mut Context, this: u32, pPresentationParameters: u32) -> u32 {
         note("IDirect3DSwapChain9::GetPresentParameters");
+        if super::tracing() {
+            log::info!(
+                "trace IDirect3DSwapChain9::GetPresentParameters pPresentationParameters={:#x}",
+                pPresentationParameters
+            );
+        }
         let state = lock();
         let mut pp = state.present_params;
         if let Some(o) = state.objects.get(&this).filter(|o| o.blob.len() == 56) {
