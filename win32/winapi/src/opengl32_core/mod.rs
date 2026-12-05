@@ -747,12 +747,16 @@ pub mod shared {
                      the texture is left empty"
                 ));
             }
+            c.materialize(&r.gl, name, None);
             let Some(tex_target) = c.edit_texture(&r.gl, name) else {
                 return;
             };
             let Some((f, t, _, _)) = state::es_format(ifmt) else {
                 return warn_once(format!("texture format {ifmt:#x} not in WebGL2"));
             };
+            if level == 0 {
+                state::note_texture_size(w, h);
+            }
             let face = if tex_target == TEXTURE_CUBE_MAP {
                 target
             } else {
@@ -775,6 +779,7 @@ pub mod shared {
                 tx.ifmt = ifmt;
                 if level == 0 {
                     tx.size = (w, h, 1);
+                    tx.store = (w, h);
                 }
             }
         });
@@ -796,9 +801,145 @@ pub mod shared {
             let Some(ifmt) = c.textures.get(&name).map(|t| t.ifmt) else {
                 return warn_once(format!("texture upload to unknown texture {name}"));
             };
-            let Some((f, t, _, _)) = state::es_format(ifmt) else {
+            let Some((f, t, es_bpp, _)) = state::es_format(ifmt) else {
                 return;
             };
+            // An image the host keeps smaller than the program was told (host_texture.rs),
+            // uploaded whole to a texture whose storage still waits (or that was stored at
+            // the image's size before): the texture is stored at the image's size, and the
+            // image's rows go up as they are.
+            let token = crate::host_texture::get(pixels).filter(|_| c.client_pixels());
+            let reduced = token.as_ref().and_then(|img| {
+                let (sw, sh) = img.stored?;
+                let tx = c.textures.get(&name)?;
+                let whole = level == 0
+                    && d <= 1
+                    && (x, y) == (0, 0)
+                    && (w, h) == (tx.size.0, tx.size.1)
+                    && (w, h) == (img.width as i32, img.height as i32);
+                let fits = tx.deferred.is_some()
+                    || tx.store == (sw as i32, sh as i32) && tx.store != (w, h);
+                let (bpp, stride) = c.plain_rows(sw as i32, format, ty)?;
+                (whole && fits && bpp == img.bpp).then_some((sw as i32, sh as i32, stride))
+            });
+            // Anything else makes the storage the program asked for.
+            c.materialize(&r.gl, name, reduced.map(|(sw, sh, _)| (sw, sh)));
+            if let (Some(img), Some((sw, sh, stride))) = (&token, reduced) {
+                let Some(tex_target) = c.edit_texture(&r.gl, name) else {
+                    return;
+                };
+                let Some(mut source) = (img.open)() else {
+                    return warn_once(format!("host texture {:?}: can't open it", img.name));
+                };
+                let start = host::host().time_ns();
+                let per = (((2 << 20) / stride.max(1)) as i32).clamp(1, 256).min(sh);
+                let mut buf = vec![0u8; per as usize * stride];
+                let _resident = crate::host_texture::resident(2 * buf.len());
+                let mut y0 = 0;
+                while y0 < sh {
+                    let rows = per.min(sh - y0);
+                    let len = (rows as usize - 1) * stride + sw as usize * img.bpp;
+                    let data = source
+                        .next_rows(&mut buf[..len], stride)
+                        .then(|| c.unpack_from(&buf[..len], sw, rows, 1, format, ty, ifmt))
+                        .flatten();
+                    let Some(data) = data else {
+                        return warn_once(format!(
+                            "host texture {:?}: {sw}x{sh} failed at row {y0}",
+                            img.name
+                        ));
+                    };
+                    let px = glow::PixelUnpackData::Slice(Some(&data));
+                    unsafe {
+                        r.gl.tex_sub_image_2d(tex_target, 0, 0, y0, sw, rows, f, t, px)
+                    };
+                    y0 += rows;
+                }
+                log::info!(
+                    "host texture {:?}: {w}x{h} for the program, {sw}x{sh} uploaded in strips of {} KB, {} ms",
+                    img.name,
+                    buf.len() >> 10,
+                    (host::host().time_ns() - start) / 1_000_000
+                );
+                return;
+            }
+            // An upload to a texture stored reduced: resampled to the texels it covers.
+            if let Some((sx, sy, sw, sh)) = c.store_rect(name, level, (x, y, w, h)) {
+                let resample = |data: &[u8], rows: i32, to: i32| {
+                    crate::host_texture::resample(
+                        data,
+                        (w as usize, rows as usize),
+                        (sw as usize, to as usize),
+                        es_bpp as usize,
+                    )
+                };
+                // A strip at a time, like a big image below, when the rows are plain client
+                // memory and `su` of them make `du` whole stored rows, for a small `su`.
+                let gcd = {
+                    let (mut a, mut b) = (h, sh);
+                    while b != 0 {
+                        (a, b) = (b, a % b);
+                    }
+                    a.max(1)
+                };
+                let (su, du) = (h / gcd, sh / gcd);
+                let strips = (c.client_pixels()
+                    && pixels != 0
+                    && crate::host_texture::get(pixels).is_none())
+                .then(|| c.plain_rows(w, format, ty))
+                .flatten()
+                .filter(|&(_, stride)| su as usize * stride <= 4 << 20);
+                let Some((bpp, stride)) = strips else {
+                    let Some(data) = c.read_pixels_in(ctx, w, h, 1, format, ty, ifmt, pixels)
+                    else {
+                        return;
+                    };
+                    let Some(tex_target) = c.edit_texture(&r.gl, name) else {
+                        return;
+                    };
+                    let data = resample(&data, h, sh);
+                    let px = glow::PixelUnpackData::Slice(Some(&data));
+                    unsafe {
+                        r.gl.tex_sub_image_2d(tex_target, level, sx, sy, sw, sh, f, t, px)
+                    };
+                    return;
+                };
+                let Some(tex_target) = c.edit_texture(&r.gl, name) else {
+                    return;
+                };
+                let per = (((2 << 20) / (su as usize * stride).max(1)) as i32).max(1);
+                let mut unit = 0;
+                while unit < gcd {
+                    let units = per.min(gcd - unit);
+                    let (rows, to) = (units * su, units * du);
+                    let at = pixels + ((unit * su) as usize * stride) as u32;
+                    let len = (rows as usize - 1) * stride + w as usize * bpp;
+                    let strip = &ctx.memory[at..at + len as u32];
+                    let Some(data) = c.unpack_from(strip, w, rows, 1, format, ty, ifmt) else {
+                        return warn_once(format!(
+                            "texture upload at {pixels:#x}: {w}x{h} failed at row {}",
+                            unit * su
+                        ));
+                    };
+                    let data = resample(&data, rows, to);
+                    let px = glow::PixelUnpackData::Slice(Some(&data));
+                    unsafe {
+                        r.gl.tex_sub_image_2d(
+                            tex_target,
+                            level,
+                            sx,
+                            sy + unit * du,
+                            sw,
+                            to,
+                            f,
+                            t,
+                            px,
+                        )
+                    };
+                    unit += units;
+                }
+                return;
+            }
             // A big image goes up a strip of rows at a time, so no second copy of all of it is
             // made on the way (on the web each upload is also copied into the command buffer,
             // and wasm memory never shrinks). A token for an image kept on the host
@@ -811,9 +952,11 @@ pub mod shared {
                 /// Strips are about this many bytes; images from this size up go in strips.
                 const STRIP_BYTES: usize = 2 << 20;
                 let token = crate::host_texture::get(pixels);
-                let img = token
-                    .clone()
-                    .filter(|img| (img.width as i32, img.height as i32, img.bpp) == (w, h, bpp));
+                // (One stored smaller that got here is read whole and enlarged, below.)
+                let img = token.clone().filter(|img| {
+                    img.stored.is_none()
+                        && (img.width as i32, img.height as i32, img.bpp) == (w, h, bpp)
+                });
                 let big = token.is_none() && pixels != 0 && h as usize * stride >= 2 * STRIP_BYTES;
                 if (img.is_some() || big)
                     && let Some(tex_target) = c.edit_texture(&r.gl, name)
@@ -1786,6 +1929,7 @@ pub fn glGenerateMipmap(_ctx: &mut Context, target: u32) {
             .get(&(c.active_unit, target))
             .copied()
             .unwrap_or(0);
+        c.materialize(&r.gl, name, None);
         if let Some(t) = c.edit_texture(&r.gl, name) {
             unsafe { r.gl.generate_mipmap(t) };
         }
@@ -1795,6 +1939,7 @@ pub fn glGenerateMipmap(_ctx: &mut Context, target: u32) {
 #[win32_derive::dllexport]
 pub fn glGenerateTextureMipmap(_ctx: &mut Context, name: u32) {
     with(|c, r| {
+        c.materialize(&r.gl, name, None);
         if let Some(t) = c.edit_texture(&r.gl, name) {
             unsafe { r.gl.generate_mipmap(t) };
         }

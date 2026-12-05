@@ -182,7 +182,39 @@ pub struct Tex {
     be: Texture,
     pub target: u32,
     pub ifmt: u32,
+    /// Level 0's size as the program gave it.
     pub size: (i32, i32, i32),
+    /// Level 0's width and height in the backend. Smaller than `size` for a texture stored
+    /// reduced (host_texture.rs: an image kept smaller than the program was told): the
+    /// program's coordinates are normalized, so sampling is unaffected, and its uploads are
+    /// resampled to this size.
+    pub store: (i32, i32),
+    /// glTexStorage2D's level count, while the backend's storage is not made yet: it waits for
+    /// the first use, which tells whether the texture is stored reduced (`materialize`).
+    pub deferred: Option<i32>,
+}
+
+/// THESEUS_GL_TEXTURE_LIMIT=<n>: the largest texture side the device takes (a page passes its
+/// context's MAX_TEXTURE_SIZE), when that is less than the MAX_TEXTURE_SIZE the program was
+/// given: larger 2D textures are stored reduced to it. None set: no limit.
+pub fn texture_limit() -> i32 {
+    static LIMIT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        host::env_var("THESEUS_GL_TEXTURE_LIMIT")
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n >= 64)
+            .unwrap_or(i32::MAX)
+    })
+}
+
+/// Log the largest texture dimension the backend was asked for, as it grows.
+pub fn note_texture_size(w: i32, h: i32) {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static MAX: AtomicI32 = AtomicI32::new(0);
+    let m = w.max(h);
+    if MAX.fetch_max(m, Ordering::Relaxed) < m {
+        log::info!("largest backend texture so far: {w}x{h}");
+    }
 }
 
 #[derive(Default)]
@@ -277,6 +309,8 @@ pub struct Core {
     rbs: HashMap<u32, Renderbuffer>,
     /// Renderbuffer storage: sized format, width, height.
     rb_storage: HashMap<u32, (u32, i32, i32)>,
+    /// Textures whose backend storage is not made yet (Tex::deferred).
+    deferred: u32,
     pub vaos: HashMap<u32, Vao>,
     pub shaders: HashMap<u32, Sh>,
     pub programs: HashMap<u32, Prog>,
@@ -495,6 +529,7 @@ impl Core {
             program: 0,
             vao: 0,
             active_unit: 0,
+            deferred: 0,
             unit_tex: HashMap::new(),
             unit_sampler: HashMap::new(),
             bound: HashMap::new(),
@@ -783,6 +818,8 @@ impl Core {
                     target,
                     ifmt: 0,
                     size: (0, 0, 0),
+                    store: (0, 0),
+                    deferred: None,
                 },
             );
         }
@@ -836,6 +873,9 @@ impl Core {
 
     pub fn delete_texture(&mut self, gl: &Gl, name: u32) {
         if let Some(t) = self.textures.remove(&name) {
+            if t.deferred.is_some() {
+                self.deferred -= 1;
+            }
             unsafe { gl.delete_texture(t.be) };
             self.unit_tex.retain(|_, n| *n != name);
         }
@@ -858,6 +898,46 @@ impl Core {
         if es_format(ifmt).is_none() {
             warn_once(format!("texture format {ifmt:#x} not in WebGL2"));
         }
+        // An image stored smaller than the program was told (host_texture.rs) may be about to
+        // be uploaded to this texture: its storage is made at the first use, at the image's
+        // size if that is the upload (tex_sub_image), at this size otherwise.
+        let defer = target == TEXTURE_2D
+            && d == 1
+            && w > 0
+            && h > 0
+            && es_format(ifmt).is_some_and(|f| f.1 == UNSIGNED_BYTE && !f.3)
+            && crate::host_texture::reduced_like(w as u32, h as u32);
+        let t = self.textures.get_mut(&name).unwrap();
+        if t.deferred.is_some() {
+            return; // immutable storage, as in GL
+        }
+        (t.ifmt, t.size, t.store) = (ifmt, (w, h, d), (w, h));
+        if defer {
+            t.deferred = Some(levels);
+            self.deferred += 1;
+            return;
+        }
+        // A texture over the device's limit (THESEUS_GL_TEXTURE_LIMIT) is stored reduced to
+        // it; the program's uploads are resampled (tex_sub_image).
+        let limit = texture_limit();
+        let (mut w, mut h, mut levels) = (w, h, levels);
+        if (w > limit || h > limit) && target == TEXTURE_2D && d == 1 {
+            if es_format(ifmt).is_some_and(|f| f.1 == UNSIGNED_BYTE && !f.3) {
+                t.store = (w.min(limit), h.min(limit));
+                log::info!(
+                    "texture {name}: {w}x{h} for the program, stored {}x{} (the limit is {limit})",
+                    t.store.0,
+                    t.store.1
+                );
+                (w, h) = t.store;
+                levels = levels.min(32 - (w.max(h) as u32).leading_zeros() as i32);
+            } else {
+                warn_once(format!(
+                    "a {w}x{h} texture of format {ifmt:#x} is over the limit of {limit}"
+                ));
+            }
+        }
+        note_texture_size(w, h);
         unsafe {
             if target == TEXTURE_3D || target == TEXTURE_2D_ARRAY {
                 gl.tex_storage_3d(target, levels, ifmt, w, h, d);
@@ -865,8 +945,73 @@ impl Core {
                 gl.tex_storage_2d(target, levels, ifmt, w, h);
             }
         }
-        let t = self.textures.get_mut(&name).unwrap();
-        (t.ifmt, t.size) = (ifmt, (w, h, d));
+    }
+
+    /// Make the backend storage of a texture whose glTexStorage2D was deferred: at the size
+    /// `reduced` (the texture is then stored reduced), or at the size the program gave (up to
+    /// the device's limit).
+    /// Leaves the texture bound for editing, like edit_texture.
+    pub fn materialize(&mut self, gl: &Gl, name: u32, reduced: Option<(i32, i32)>) {
+        let Some(t) = self.textures.get_mut(&name) else {
+            return;
+        };
+        let Some(levels) = t.deferred.take() else {
+            return;
+        };
+        self.deferred -= 1;
+        let limit = texture_limit();
+        let (w, h) = reduced.unwrap_or((t.size.0.min(limit), t.size.1.min(limit)));
+        t.store = (w, h);
+        let (ifmt, size) = (t.ifmt, t.size);
+        // No more levels than the size has.
+        let levels = levels.min(32 - (w.max(h) as u32).leading_zeros() as i32);
+        if reduced.is_some() {
+            log::info!(
+                "texture {name}: {}x{} for the program, stored {w}x{h} ({levels} levels)",
+                size.0,
+                size.1
+            );
+        }
+        note_texture_size(w, h);
+        if let Some(target) = self.edit_texture(gl, name) {
+            unsafe { gl.tex_storage_2d(target, levels, ifmt, w, h) };
+        }
+    }
+
+    /// Before a draw: textures bound to a unit whose storage still waits get it now, at the
+    /// program's size (it draws with a texture it never uploaded to).
+    fn materialize_bound(&mut self, gl: &Gl) {
+        let names: Vec<u32> = (self.unit_tex.values().copied())
+            .filter(|n| self.textures.get(n).is_some_and(|t| t.deferred.is_some()))
+            .collect();
+        for name in names {
+            self.materialize(gl, name, None);
+        }
+    }
+
+    /// A program's upload rectangle (at `level`) in the backend's texture, for a texture
+    /// stored reduced: the texels the rectangle covers. None: the texture is stored as given.
+    pub fn store_rect(
+        &self,
+        name: u32,
+        level: i32,
+        (x, y, w, h): (i32, i32, i32, i32),
+    ) -> Option<(i32, i32, i32, i32)> {
+        let t = self.textures.get(&name)?;
+        if t.store == (t.size.0, t.size.1) {
+            return None;
+        }
+        let at = |v: i32| (v >> level.clamp(0, 30)).max(1) as i64;
+        let map = |lo: i32, n: i32, given: i32, store: i32| {
+            let (given, store) = (at(given), at(store));
+            let a = (lo.max(0) as i64 * store / given).min(store - 1);
+            let b = ((lo.max(0) as i64 + n.max(0) as i64) * store + given - 1) / given;
+            let b = b.clamp(a + 1, store);
+            (a as i32, (b - a) as i32)
+        };
+        let (x, w) = map(x, w, t.size.0, t.store.0);
+        let (y, h) = map(y, h, t.size.1, t.store.1);
+        Some((x, y, w, h))
     }
 
     /// Pixels the program passes (from its memory, or from the bound PIXEL_UNPACK_BUFFER at an
@@ -1132,6 +1277,11 @@ impl Core {
         level: i32,
         textarget: Option<u32>,
     ) {
+        self.materialize(&r.gl, tex, None);
+        if (self.textures.get(&tex)).is_some_and(|t| t.store != (t.size.0, t.size.1)) {
+            // The program's viewport and scissor are for the size it gave.
+            warn_once(format!("texture {tex}, stored reduced, is a render target"));
+        }
         if !self.edit_fb(r, fb) {
             return;
         }
@@ -1704,6 +1854,9 @@ impl Core {
     /// as the backend needs them.
     pub fn prepare(&mut self, ctx: &Context, r: &Renderer) -> bool {
         let gl = &r.gl;
+        if self.deferred != 0 {
+            self.materialize_bound(gl);
+        }
         self.sync_fb(r);
         for name in self.persistent.clone() {
             if let Some((o, n)) = self.buffers[&name].map.as_ref().map(|m| (m.offset, m.len)) {
