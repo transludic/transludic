@@ -155,6 +155,11 @@ pub struct Hardware {
     /// Scancodes waiting to be delivered through IRQ1 and port 60h.
     pub kbd_queue: VecDeque<u8>,
     pub port60: u8,
+    /// The keyboard controller's output buffer is full: port60 holds a byte not yet read.
+    kbd_full: bool,
+    /// IRQ1's handler is running (from delivery until it returns, whether or not it sent the
+    /// EOI first): port 60h reads in it see the delivered byte, not the next one.
+    kbd_handler: bool,
     pub cmos_index: u8,
     /// Host time (ms) of the last host poll.
     last_poll: u32,
@@ -182,7 +187,7 @@ impl Hardware {
         if !self.pic.masked(0) && self.pit.tick_due() {
             pick = Some(0);
         } else if !self.pic.masked(1) && !self.kbd_queue.is_empty() {
-            self.port60 = self.kbd_queue.pop_front().unwrap();
+            self.take_kbd();
             pick = Some(1);
         } else {
             sb.pump(memory, self.pit.delivered);
@@ -195,6 +200,50 @@ impl Hardware {
             self.pic.in_service |= 1 << irq;
         }
         pick
+    }
+
+    /// IRQ1 delivers the next scancode: it moves into the output buffer.
+    fn take_kbd(&mut self) {
+        if let Some(b) = self.kbd_queue.pop_front() {
+            self.port60 = b;
+            self.kbd_full = true;
+            self.kbd_handler = true;
+        }
+    }
+
+    /// A hardware interrupt's handler returned (deliver_pending): the implicit end of interrupt.
+    pub fn irq_returned(&mut self, irq: u8) {
+        self.pic.end_of_interrupt(irq);
+        if irq == 1 {
+            self.kbd_handler = false;
+        }
+    }
+
+    /// Whether IRQ1 is being serviced (in service at the PIC, or its handler still running).
+    fn kbd_busy(&self) -> bool {
+        self.kbd_handler || self.pic.in_service & 2 != 0
+    }
+
+    /// Port 60h: the byte in the output buffer, which the read empties. With the buffer
+    /// already read and no IRQ1 being serviced, the next queued scancode moves in first:
+    /// programs that poll (`while (inp(0x64) & 1) inp(0x60);`, with IRQ1 masked or interrupts
+    /// off) drain the queue. In IRQ1's handler, reads see the byte delivered with it, so the
+    /// handler sees every key once.
+    pub fn read_60(&mut self) -> u8 {
+        if !self.kbd_full && !self.kbd_busy() {
+            if let Some(b) = self.kbd_queue.pop_front() {
+                self.port60 = b;
+            }
+        }
+        self.kbd_full = false;
+        self.port60
+    }
+
+    /// Port 64h: bit 0 (output buffer full) while port 60h has a byte to read, as read_60
+    /// would take it.
+    pub fn status_64(&self) -> u8 {
+        let more = !self.kbd_busy() && !self.kbd_queue.is_empty();
+        if self.kbd_full || more { 0x15 } else { 0x14 }
     }
 }
 
@@ -281,20 +330,14 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
         0x21 => st.hw.pic.mask[0],
         0xa1 => st.hw.pic.mask[1],
         0x40..=0x43 => st.hw.pit.in_(port),
-        0x60 => st.hw.port60,
+        0x60 => st.hw.read_60(),
         // Port B (speaker, refresh toggle).
         0x61 => {
             let t = host::host().time_ns() as u64 / 15_000;
             ((t & 1) << 4) as u8
         }
         // Keyboard controller status: output buffer full while a byte waits.
-        0x64 => {
-            if st.hw.kbd_queue.is_empty() {
-                0x14
-            } else {
-                0x15
-            }
-        }
+        0x64 => st.hw.status_64(),
         0x71 => cmos(st.hw.cmos_index),
         // The FM chip: AdLib ports, and the card's own (220h-223h, 228h-229h).
         0x388..=0x38b | 0x220..=0x223 | 0x228 | 0x229 => st.sb.fm.read(port),
@@ -599,6 +642,64 @@ mod tests {
         // Monotonic across the old overflow point.
         let edge = u64::MAX / PIT_HZ;
         assert!(ns_to_pit(edge + 1) >= ns_to_pit(edge));
+    }
+
+    /// IRQ1's delivery as next_irq does it (without the PIT and the Sound Blaster).
+    fn deliver_kbd(hw: &mut Hardware) -> Option<u8> {
+        if hw.pic.in_service != 0 || hw.kbd_queue.is_empty() {
+            return None;
+        }
+        hw.take_kbd();
+        hw.pic.in_service |= 2;
+        Some(hw.port60)
+    }
+
+    #[test]
+    fn kbd_polling_drains_queue() {
+        let mut hw = Hardware::default();
+        assert_eq!(hw.status_64() & 1, 0);
+        hw.kbd_queue.extend([0x1e, 0x9e, 0x1c]);
+        let mut seen = Vec::new();
+        let mut n = 0;
+        while hw.status_64() & 1 != 0 {
+            seen.push(hw.read_60());
+            n += 1;
+            assert!(n < 10, "spins");
+        }
+        assert_eq!(seen, [0x1e, 0x9e, 0x1c]);
+        assert!(hw.kbd_queue.is_empty());
+        // Reading again repeats the last byte, as the hardware does.
+        assert_eq!(hw.read_60(), 0x1c);
+    }
+
+    #[test]
+    fn kbd_irq_sees_every_key_once() {
+        let mut hw = Hardware::default();
+        hw.kbd_queue.extend([0x1e, 0x9e, 0x1c]);
+        let mut seen = Vec::new();
+        // Handler: read 60h, then EOI (port 20h), reading 60h again and polling 64h after it.
+        while let Some(_) = deliver_kbd(&mut hw) {
+            assert_eq!(hw.status_64() & 1, 1);
+            seen.push(hw.read_60());
+            assert_eq!(hw.status_64() & 1, 0); // in the handler: the next waits for IRQ1
+            hw.pic.end_of_interrupt(1);
+            assert_eq!(hw.read_60(), *seen.last().unwrap());
+            while hw.status_64() & 1 != 0 {
+                hw.read_60();
+            }
+            hw.irq_returned(1);
+        }
+        assert_eq!(seen, [0x1e, 0x9e, 0x1c]);
+        // The other order: EOI first, then the read.
+        hw.kbd_queue.extend([0x2a, 0xaa]);
+        let mut seen = Vec::new();
+        while let Some(_) = deliver_kbd(&mut hw) {
+            hw.pic.end_of_interrupt(1);
+            seen.push(hw.read_60());
+            seen.push(hw.read_60());
+            hw.irq_returned(1);
+        }
+        assert_eq!(seen, [0x2a, 0x2a, 0xaa, 0xaa]);
     }
 
     #[test]

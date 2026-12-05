@@ -523,7 +523,7 @@ pub fn deliver_pending(ctx: &mut Context) {
         }
         let mut st = state();
         st.in_irq = false;
-        st.hw.pic.end_of_interrupt(irq);
+        st.hw.irq_returned(irq);
     }
     DELIVERING.store(0, Ordering::Relaxed);
     hw::update_ticker(&state().hw);
