@@ -80,6 +80,22 @@ pub fn stem(name: &str) -> String {
     }
 }
 
+/// The end of an image placed at `base`: the image, its extra page, then 64K alignment like
+/// Windows.
+fn image_end(base: u32, size: u32) -> u32 {
+    (base + runtime::round_to_page(size) + 0x1000 + 0xffff) & !0xffff
+}
+
+/// Where a DLL of `size` bytes goes: at `next`, unless it would overlap the exe's range, then
+/// right after it.
+fn dll_base(next: u32, size: u32, exe: &std::ops::Range<u32>) -> u32 {
+    if next < exe.end && image_end(next, size) > exe.start {
+        exe.end
+    } else {
+        next
+    }
+}
+
 /// The PE image as the loader would map it at its preferred base (headers and sections).
 fn map_image(buf: &[u8], pe: &exe::PE) -> Vec<u8> {
     let mut img = vec![0u8; pe.opt_header.SizeOfImage as usize];
@@ -103,6 +119,8 @@ impl Layout {
         let mut modules = Vec::new();
         let mut dynamic = Vec::new();
         let mut next_dll = DLL_BASE;
+        // Where the exe lies (its image, extra page and 64K alignment), which no DLL may overlap.
+        let mut exe_range = 0..0;
         let mut bits = 32;
         let mut exe_base: Option<u32> = None;
         for line in text.lines() {
@@ -144,17 +162,14 @@ impl Layout {
                 // image above 4 GB, which is rebased like the DLLs (see x64/PLAN.md).
                 let b = exe_base
                     .unwrap_or(u32::try_from(pe.image_base).unwrap_or(crate::exe::X64_EXE_BASE));
-                // DLLs go after it if it starts below DLL_BASE and reaches it (ioquake3's 29 MB
-                // of bss does). An exe based above DLL_BASE (UnrealTournament.exe) leaves them.
-                let end = (b + runtime::round_to_page(size) + 0x1000 + 0xffff) & !0xffff;
-                if b < next_dll {
-                    next_dll = next_dll.max(end);
-                }
+                exe_range = b..image_end(b, size);
                 b
             } else {
-                let b = next_dll;
-                // The image, its extra page, then 64K alignment like Windows.
-                next_dll = (b + runtime::round_to_page(size) + 0x1000 + 0xffff) & !0xffff;
+                // DLLs go one after another from DLL_BASE, skipping the exe's range wherever it
+                // lies: after an exe that starts below DLL_BASE and reaches it (ioquake3's 29 MB
+                // of bss does), around one based at or above DLL_BASE.
+                let b = dll_base(next_dll, size, &exe_range);
+                next_dll = image_end(b, size);
                 b
             };
 
@@ -368,5 +383,40 @@ pub fn register() {{
 {register}}}
 "
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DLLs never overlap the exe: one below DLL_BASE that reaches it pushes them past its end,
+    /// as does one based exactly at DLL_BASE or inside the DLL range; one entirely below or
+    /// above the DLLs leaves them where they are.
+    #[test]
+    fn dlls_skip_the_exe() {
+        let exe = |b: u32, size: u32| b..image_end(b, size);
+        // Entirely below DLL_BASE (most exes, at 0x400000).
+        assert_eq!(
+            dll_base(DLL_BASE, 0x5000, &exe(0x40_0000, 0x10_0000)),
+            DLL_BASE
+        );
+        // Below DLL_BASE and reaching it.
+        let e = exe(0x40_0000, 0x200_0000);
+        assert_eq!(dll_base(DLL_BASE, 0x5000, &e), e.end);
+        // Exactly at DLL_BASE.
+        let e = exe(DLL_BASE, 0x3_0000);
+        assert_eq!(e.end, 0x0104_0000);
+        assert_eq!(dll_base(DLL_BASE, 0x5000, &e), e.end);
+        // Inside the DLL range: DLLs before it stay; the one that would reach it goes past it.
+        let e = exe(0x0110_0000, 0x3_0000);
+        assert_eq!(dll_base(DLL_BASE, 0x5000, &e), DLL_BASE);
+        assert_eq!(dll_base(0x010f_0000, 0x5000, &e), 0x010f_0000);
+        assert_eq!(dll_base(0x010f_0000, 0x10_0000, &e), e.end);
+        // Far above (UnrealTournament.exe's 0x10000000 style base).
+        assert_eq!(
+            dll_base(DLL_BASE, 0x5000, &exe(0x1000_0000, 0x1_0000)),
+            DLL_BASE
+        );
     }
 }
