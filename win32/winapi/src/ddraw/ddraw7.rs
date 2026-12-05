@@ -657,8 +657,12 @@ pub mod IDirectDrawSurface7 {
         let pixels = surface.lock(&mut ctx.memory) + offset;
         let desc = DDSURFACEDESC2 {
             dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
+            dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PITCH | DDSD::PIXELFORMAT | DDSD::LPSURFACE,
+            dwWidth: surface.width,
+            dwHeight: surface.height,
             lPitch_dwLinearSize: pitch,
             lpSurface: pixels,
+            ddpfPixelFormat: crate::ddraw::pixel_format(surface.bytes_per_pixel * 8),
             ..DDSURFACEDESC2::default()
         };
         ctx.memory.write(_lpDDSurfaceDesc2, desc);
