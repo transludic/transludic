@@ -299,6 +299,17 @@ impl State {
                 continue;
             }
             for func in funcs.iter() {
+                // In a program, only what Layout::load numbered has a builtin address: not the
+                // dynamic exports of a DLL that is one of the program's modules, or that the
+                // program imports only data from.
+                if let Some((l, _)) = &self.layout {
+                    if !l
+                        .builtins
+                        .contains_key(&(dll.to_string(), func.to_string()))
+                    {
+                        continue;
+                    }
+                }
                 // An extern module standing in for a winapi DLL may repeat its names.
                 if is_extern
                     && module
@@ -364,7 +375,15 @@ impl State {
             if let Some((l, _)) = &self.layout {
                 if !import.module && !import.data && import.addr == 0 {
                     // Dynamic exports added after apply_layout.
-                    import.addr = l.builtins[&(import.dll.clone(), import.func.clone())];
+                    import.addr = *l
+                        .builtins
+                        .get(&(import.dll.clone(), import.func.clone()))
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{}!{}: no builtin address in the layout",
+                                import.dll, import.func
+                            )
+                        });
                 }
             } else if !import.data {
                 import.addr = func_addr;
