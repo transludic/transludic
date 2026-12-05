@@ -18,8 +18,9 @@ pub struct DirectDraw {
 
 impl DirectDraw {
     pub fn set_cooperative_level(&mut self, _hwnd: HWND, _flags: u32) {
-        let window = user32::state().window.borrow().as_ref().unwrap().clone();
-        self.window = Some(window);
+        // Before the program has a host window (Halo asks for DDSCL_NORMAL with no window, to
+        // read the video memory), there is none to keep: the display stays the desktop's.
+        self.window = user32::state().window.borrow().clone();
     }
 
     /// The display mode as (width, height, bytes per pixel): the window's size (the window is
@@ -514,6 +515,28 @@ pub fn get_pixel_format() -> DDPIXELFORMAT {
         dwBBitMask: 0x00FF_0000,
         dwRGBAlphaBitMask: 0xFF00_0000,
     }
+}
+
+/// DirectDrawEnumerateExA: one device, the primary display driver (a NULL GUID, which
+/// DirectDrawCreate(Ex) takes). Halo enumerates before creating DirectDraw to read the video
+/// memory. The callback is LPDDENUMCALLBACKEXA (GUID*, description, driver name, context,
+/// HMONITOR); its strings live in guest memory allocated once.
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateExA(ctx: &mut Context, lpCallback: u32, lpContext: u32, _dwFlags: u32) -> DD {
+    static STRINGS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let &(desc, name) = STRINGS.get_or_init(|| {
+        let mut put = |s: &[u8]| {
+            let a = crate::kernel32::lock()
+                .process_heap
+                .alloc(&mut ctx.memory, s.len() as u32 + 1);
+            ctx.memory[a..][..s.len()].copy_from_slice(s);
+            ctx.memory.write::<u8>(a + s.len() as u32, 0);
+            a
+        };
+        (put(b"Primary Display Driver"), put(b"display"))
+    });
+    ctx.call_guest(Cont(Context::enter_func, lpCallback), &[0, desc, name, lpContext, 0]);
+    DD::OK
 }
 
 #[win32_derive::dllexport]

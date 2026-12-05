@@ -264,13 +264,20 @@ pub mod IDirectDraw7 {
 
     #[win32_derive::dllexport]
     pub fn GetAvailableVidMem(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
         _lpDDSCaps2: u32,
-        _lpdwTotal: u32,
-        _lpdwFree: u32,
+        lpdwTotal: u32,
+        lpdwFree: u32,
     ) -> DD {
-        todo!()
+        // 256 MB of video memory, all free: what d3d9's GetAvailableTextureMem reports too
+        // (Halo reads it here to choose its texture cache and detail).
+        for p in [lpdwTotal, lpdwFree] {
+            if p != 0 {
+                ctx.memory.write::<u32>(p, 256 << 20);
+            }
+        }
+        DD::OK
     }
 
     #[win32_derive::dllexport]
@@ -290,12 +297,29 @@ pub mod IDirectDraw7 {
 
     #[win32_derive::dllexport]
     pub fn GetDeviceIdentifier(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _lpDDDeviceIdentifier: u32,
+        lpDDDeviceIdentifier: u32,
         _flags: u32,
     ) -> DD {
-        todo!()
+        // DDDEVICEIDENTIFIER2 (1068 bytes): the adapter d3d9 reports (d3d9 adapter_identifier),
+        // so a program matching its card tables sees one card.
+        let id = lpDDDeviceIdentifier;
+        ctx.memory[id..][..1068].fill(0);
+        let put = |ctx: &mut Context, at: u32, s: &[u8]| {
+            ctx.memory[at..][..s.len()].copy_from_slice(s)
+        };
+        put(ctx, id, b"theseus_d3d9.dll");
+        put(ctx, id + 512, b"Theseus Direct3D 9");
+        // liDriverVersion 6.14.10.6000; VendorId, DeviceId (GeForce 7800 GTX), SubSysId,
+        // Revision; the device GUID; WHQL level 1.
+        ctx.memory
+            .write::<[u32; 2]>(id + 1024, [(10 << 16) | 6000, (6 << 16) | 14]);
+        ctx.memory.write::<[u32; 4]>(id + 1032, [0x10de, 0x0091, 0, 0]);
+        ctx.memory
+            .write::<[u32; 4]>(id + 1048, [0x5448_4553, 0x5553, 0xd3d9, 0x1]);
+        ctx.memory.write::<u32>(id + 1064, 1);
+        DD::OK
     }
 
     #[win32_derive::dllexport]
