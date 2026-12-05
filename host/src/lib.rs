@@ -296,6 +296,18 @@ pub fn spawn_thread(name: String, f: Box<dyn FnOnce() + Send>) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
+/// A module of the program (a DLL, by its file stem: "m00") is about to run its code for the
+/// first time (LoadLibrary, before its DllMain). On the web its translated code may live in a wasm
+/// module of its own (build-wasm.sh splits it out of the program's: web/wasm_split.py), which is
+/// read, compiled and instantiated here, in this worker; other workers instantiate it when they
+/// first call into it. Natively, and for code that isn't split, nothing to do.
+pub fn load_code_module(name: &str) {
+    #[cfg(target_family = "wasm")]
+    wasm::load_code_module(name);
+    #[cfg(not(target_family = "wasm"))]
+    let _ = name;
+}
+
 /// End the calling thread (not the first) from anywhere in its stack, without returning. Its
 /// Rust frames are abandoned, not unwound: the caller holds no locks. Natively the host thread
 /// parks for good; on the web the worker's stack is thrown away and the page ends the worker.

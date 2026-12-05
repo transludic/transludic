@@ -89,6 +89,8 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
             ),
         }
     }
+    // On the web its code may be a wasm module of its own, loaded now (host::load_code_module).
+    host::load_code_module(&normalize(data.name));
     if data.is_dll && data.entry != 0 {
         log::info!("{}: DllMain(PROCESS_ATTACH)", data.name);
         // No lock is held here: DllMain runs guest code that calls back into the API.
