@@ -383,7 +383,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                     ok(ctx);
                 }
                 None => {
-                    ctx.cpu.regs.ebx = state().heap.largest_free() / 16;
+                    ctx.cpu.regs.ebx = state().heap.largest_alloc() / 16;
                     err(ctx, 8);
                 }
             }

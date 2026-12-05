@@ -103,6 +103,12 @@ impl Arena {
         self.gaps().iter().map(|&(_, s)| s).max().unwrap_or(0)
     }
 
+    /// The largest block `alloc` can hand out now (bytes, a multiple of the alignment): the
+    /// largest gap less the guard kept before each block.
+    pub fn largest_alloc(&self) -> u32 {
+        self.largest_free().saturating_sub(self.guard) / self.align * self.align
+    }
+
     pub fn total_free(&self) -> u32 {
         self.gaps().iter().map(|&(_, s)| s).sum()
     }
@@ -327,7 +333,7 @@ pub fn int31(ctx: &mut Context) {
                     log::info!("dpmi: dos memory {paras:#x} paragraphs at {addr:#x}");
                 }
                 None => {
-                    let largest = st.dos_mem.largest_free() / 16;
+                    let largest = st.dos_mem.largest_alloc() / 16;
                     ctx.cpu.regs.set_bx(largest.min(0xffff) as u16);
                     drop(st);
                     fail(ctx, 8);
@@ -417,7 +423,7 @@ pub fn int31(ctx: &mut Context) {
         0x0500 => {
             let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
             let st = state();
-            let largest = st.heap.largest_free();
+            let largest = st.heap.largest_alloc();
             let free_pages = st.heap.total_free() / 4096;
             let total_pages = st.heap.total() / 4096;
             drop(st);
@@ -574,5 +580,28 @@ mod tests {
         assert_eq!(a.alloc(1), Some(0x80_0000));
         assert_eq!(a.alloc(0x1001), Some(0x80_1000));
         assert_eq!(a.alloc(0), Some(0x80_3000));
+    }
+
+    #[test]
+    fn largest_alloc_fits() {
+        let mut g = Arena::new(0x10000, 0x9f000, 16, 0x1000);
+        // An empty arena: the whole range less one guard.
+        assert_eq!(g.largest_free(), 0x8f000);
+        assert_eq!(g.largest_alloc(), 0x8e000);
+        let n = g.largest_alloc();
+        assert!(g.alloc(n + 1).is_none());
+        let b = g.alloc(n).unwrap();
+        assert_eq!(g.largest_alloc(), 0);
+        g.free(b);
+        // A gap smaller than the guard: nothing, not an underflow.
+        let mut t = Arena::new(0, 0x800, 16, 0x1000);
+        assert_eq!(t.largest_alloc(), 0);
+        assert!(t.alloc(1).is_none());
+        // Every reported size can be allocated, for gaps between blocks too.
+        let x = g.alloc(0x3000).unwrap();
+        let _y = g.alloc(0x100).unwrap();
+        g.free(x);
+        let n = g.largest_alloc();
+        assert!(g.alloc(n).is_some());
     }
 }
