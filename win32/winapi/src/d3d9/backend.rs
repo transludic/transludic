@@ -1699,6 +1699,7 @@ impl Backend {
         st: &mut State,
         obj: u32,
         target: u32,
+        need: (u32, u32),
     ) -> Option<Buffer> {
         let o = st.objects.get_mut(&obj)?;
         let gl = &self.r.gl;
@@ -1709,11 +1710,31 @@ impl Backend {
                 if std::mem::take(&mut o.discarded) {
                     unsafe { gl.buffer_data_size(target, o.size as i32, DYNAMIC_DRAW) };
                 }
+                // Only what this draw reads (`need`, offset and length) of the ranges locked
+                // since: a ring buffer is locked "to the end" (size 0) and filled a draw's
+                // worth at a time. The rest waits for the draws that read it.
+                let (lo, hi) = (
+                    need.0.min(o.size),
+                    need.0.saturating_add(need.1).min(o.size),
+                );
+                let mut rest = Vec::new();
                 for (offset, len) in o.locked.drain(..) {
-                    let bytes = &ctx.memory[o.data + offset..][..len as usize];
-                    unsafe { gl.buffer_sub_data_u8_slice(target, offset as i32, bytes) };
-                    uploaded += len as usize;
+                    let (a, b) = (offset.max(lo), (offset + len).min(hi));
+                    if a >= b {
+                        rest.push((offset, len));
+                        continue;
+                    }
+                    let bytes = &ctx.memory[o.data + a..][..(b - a) as usize];
+                    unsafe { gl.buffer_sub_data_u8_slice(target, a as i32, bytes) };
+                    uploaded += (b - a) as usize;
+                    if offset < a {
+                        rest.push((offset, a - offset));
+                    }
+                    if offset + len > b {
+                        rest.push((b, offset + len - b));
+                    }
                 }
+                o.locked = rest;
                 buf
             }
             None => {
@@ -1806,8 +1827,28 @@ impl Backend {
         };
         unsafe { self.r.gl.bind_vertex_array(Some(self.vao)) };
         let mut want = 0u32;
+        // The vertices the draw reads: indexed, the range it declares (MinVertexIndex and
+        // NumVertices, from its base vertex; all of the buffer if it declares none).
+        let (first, count) = match d.indexed {
+            Some((_, min, num)) if num != 0 => (min as u64, num as u64),
+            Some(_) => (0, u32::MAX as u64),
+            None => (0, verts as u64),
+        };
         for &(loc, e, vb, at, stride) in &attribs {
-            if self.sync_buffer(ctx, st, vb, ARRAY_BUFFER).is_none() {
+            // `at` is the attribute's address in the buffer for vertex `base` (indexed) or 0;
+            // the draw reads whole vertices from there (`d.start` on for draw_arrays).
+            let vertex0 = (at - e.offset) as u64;
+            let skip = if d.indexed.is_some() {
+                first
+            } else {
+                d.start as u64
+            };
+            let start = (vertex0 + skip * stride as u64).min(u32::MAX as u64);
+            let len = (count * stride as u64).min(u32::MAX as u64);
+            if self
+                .sync_buffer(ctx, st, vb, ARRAY_BUFFER, (start as u32, len as u32))
+                .is_none()
+            {
                 return false;
             }
             let (size, ty, norm, _) = decl_type(e.ty);
@@ -1829,7 +1870,13 @@ impl Backend {
             None => unsafe { self.r.gl.draw_arrays(mode, d.start, verts as i32) },
             Some((ib, wide, offset)) => {
                 if self
-                    .sync_buffer(ctx, st, ib, ELEMENT_ARRAY_BUFFER)
+                    .sync_buffer(
+                        ctx,
+                        st,
+                        ib,
+                        ELEMENT_ARRAY_BUFFER,
+                        (offset, verts * if wide { 4 } else { 2 }),
+                    )
                     .is_none()
                 {
                     return false;
