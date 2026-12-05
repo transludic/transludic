@@ -181,12 +181,6 @@ fn srw_try(ctx: &mut Context, srw: u32, exclusive: bool) -> bool {
     ok
 }
 
-/// THESEUS_LOCK_YIELD=1: give waiting threads a turn at each lock acquire (SRW and critical
-/// section). A program that polls a lock-guarded work queue from one thread while a worker fills
-/// it busy-waits with an UNCONTENDED lock (acquire/release never block), so under the cooperative
-/// GIL (which hands over only at a blocking wait) it never hands over and the worker is starved.
-/// yield_now() is a no-op (one atomic load) when no thread waits, so this only acts when a thread
-/// is actually ready and waiting for the turn. Env-gated while evaluating cross-lane impact.
 /// THESEUS_LOCK_YIELD = comma list of "srw","cs","clock" (or "all"/"1" for every kind; "0"/unset =
 /// off): which builtins hand over the turn when a thread waits. A program that polls a lock-guarded
 /// work queue, or spins reading the clock, from one thread while a worker fills it busy-waits
