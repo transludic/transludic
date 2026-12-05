@@ -384,28 +384,7 @@ pub mod IDirectDrawSurface {
 
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
-        let surfaces = state().surf.borrow_mut();
-        let Some(surface) = surfaces.get(&this) else {
-            return 0;
-        };
-        let remaining = {
-            let mut surface = surface.borrow_mut();
-            surface.refs = surface.refs.saturating_sub(1);
-            surface.refs
-        };
-        drop(surfaces);
-        if remaining > 0 {
-            return remaining;
-        }
-        let Some(surface) = state().surf.borrow_mut().remove(&this) else {
-            return 0;
-        };
-        // Games recreate surfaces when changing screens, so returning the
-        // pixels keeps the heap from growing without bound.
-        if let Some(pixels) = surface.borrow_mut().pixels.take() {
-            kernel32::lock().process_heap.free(&mut ctx.memory, pixels);
-        }
-        0
+        crate::ddraw::release_surface(&mut ctx.memory, this)
     }
 
     #[win32_derive::dllexport]
@@ -416,7 +395,12 @@ pub mod IDirectDrawSurface {
         else {
             return DD::ERR_GENERIC;
         };
-        attached.borrow_mut().primary = Some(surface.clone());
+        // The chain holds a reference on the attached surface (as real DirectDraw's
+        // AddAttachedSurface does), which releasing this surface drops (release_surface).
+        let mut a = attached.borrow_mut();
+        a.refs += 1;
+        a.primary = Some(surface.clone());
+        drop(a);
         surface.borrow_mut().attached = Some(attached.clone());
         DD::OK
     }
@@ -505,12 +489,10 @@ pub mod IDirectDrawSurface {
         _lpDDSCaps: u32,
         lplpDDAttachedSurface: u32,
     ) -> DD {
-        let surfaces = state().surf.borrow_mut();
-        let surface = surfaces.get(&this).unwrap().borrow();
-        ctx.memory.write(
-            lplpDDAttachedSurface,
-            surface.attached.as_ref().unwrap().borrow().addr,
-        );
+        // The caller gets a reference of its own, which it releases (real DirectDraw AddRefs
+        // here); the chain keeps the one the back buffer was created with.
+        let attached = crate::ddraw::get_attached_surface(this).unwrap();
+        ctx.memory.write(lplpDDAttachedSurface, attached);
         DD::OK
     }
 

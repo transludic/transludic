@@ -21,6 +21,59 @@ impl DirectDraw {
         let window = user32::state().window.borrow().as_ref().unwrap().clone();
         self.window = Some(window);
     }
+
+}
+
+/// IDirectDrawSurface(7)::Release: drop a reference on the surface at `addr`, returning the
+/// references left. At 0 the surface is freed, and a flipping chain dies with its root: the
+/// chain's reference on the attached (back buffer) surface is dropped too, freeing it unless
+/// the program still holds one (from GetAttachedSurface, which adds one, as real DirectDraw
+/// does).
+pub fn release_surface(mem: &mut Memory, addr: u32) -> u32 {
+    let mut result = None;
+    let mut next = Some(addr);
+    while let Some(addr) = next.take() {
+        let remaining = {
+            let surfaces = state().surf.borrow();
+            let Some(surface) = surfaces.get(&addr) else {
+                break;
+            };
+            let mut surface = surface.borrow_mut();
+            surface.refs = surface.refs.saturating_sub(1);
+            surface.refs
+        };
+        result.get_or_insert(remaining);
+        if remaining > 0 {
+            break;
+        }
+        let Some(surface) = state().surf.borrow_mut().remove(&addr) else {
+            break;
+        };
+        let mut surface = surface.borrow_mut();
+        // Games recreate surfaces when changing screens, so returning the
+        // pixels keeps the heap from growing without bound.
+        if let Some(pixels) = surface.pixels.take() {
+            kernel32::lock().process_heap.free(mem, pixels);
+        }
+        // Break the primary <-> attached cycle, so the surfaces themselves are dropped.
+        surface.primary = None;
+        if let Some(attached) = surface.attached.take() {
+            let mut attached = attached.borrow_mut();
+            attached.primary = None;
+            next = Some(attached.addr);
+        }
+    }
+    result.unwrap_or(0)
+}
+
+/// IDirectDrawSurface(7)::GetAttachedSurface: the attached surface's address, with a reference
+/// added for the caller (it releases it).
+pub fn get_attached_surface(addr: u32) -> Option<u32> {
+    let surfaces = state().surf.borrow();
+    let attached = surfaces.get(&addr)?.borrow().attached.clone()?;
+    let mut attached = attached.borrow_mut();
+    attached.refs += 1;
+    Some(attached.addr)
 }
 
 struct SurfaceParams {
