@@ -316,6 +316,16 @@ impl Host {
         self.chan.lock().unwrap().send_async("guest_top", args);
     }
 
+    /// The count of presented frames not sent because unchanged (frame_unchanged): the page's
+    /// telemetry reads it.
+    pub fn frames_unchanged(&self, count: &'static AtomicU32) {
+        let args = js_sys::Array::of1(&JsValue::from(count.as_ptr() as u32));
+        self.chan
+            .lock()
+            .unwrap()
+            .send_async("frames_unchanged", args);
+    }
+
     /// Hand a written file to the page, which keeps it across reloads. True if it did (then it
     /// can give it back with read_file).
     pub fn persist_file(&self, path: &str, data: &[u8]) -> bool {

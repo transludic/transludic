@@ -21,6 +21,10 @@ export class Telemetry {
   private wasmMemory: WebAssembly.Memory | undefined;
   /** What the page knows about the game when its frames stop (host.ts). */
   stall: (() => Record<string, unknown>) | undefined;
+  /** Frames the program presented but didn't send, the one already shown (host.ts
+   * frames_unchanged): a static screen, not a stall. */
+  unchangedFrames: (() => number) | undefined;
+  private lastUnchanged = 0;
 
   constructor(private readonly url: string) {
     this.push({
@@ -104,7 +108,11 @@ export class Telemetry {
 
   private summarize(post = true): void {
     const n = this.intervals.length;
-    if (!n && this.lastFrame && document.visibilityState === "visible") {
+    // Frames presented unchanged since the last window: the program is alive on a static screen.
+    const unchanged = this.unchangedFrames?.() ?? 0;
+    const alive = unchanged !== this.lastUnchanged;
+    this.lastUnchanged = unchanged;
+    if (!n && !alive && this.lastFrame && document.visibilityState === "visible") {
       // No frame for a whole window while the page shows: the game is stuck, waiting or loading.
       this.push({ kind: "stall", sinceFrameMs: Math.round(performance.now() - this.lastFrame), ...this.stall?.() });
     }

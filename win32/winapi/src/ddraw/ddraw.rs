@@ -429,6 +429,7 @@ impl Surface {
         };
         if let Frame::Indexed(pixels, colors) = &frame {
             if crate::pace::unchanged(&mut self.shown, pixels, colors) {
+                host::frame_unchanged();
                 crate::idle::progress(crate::idle::Progress::Frame);
                 crate::pace::presented();
                 return;

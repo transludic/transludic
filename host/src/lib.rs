@@ -67,6 +67,18 @@ pub fn refresh_count() -> Option<u32> {
     None
 }
 
+/// Frames the program presented that were the frame already shown, so weren't sent (winapi
+/// pace.rs, THESEUS_PACE_2D): a count in memory the page reads (its telemetry's stall check
+/// takes it as a sign of life: a static screen, a menu or a pause, sends no frames).
+static FRAMES_UNCHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Count a presented frame that wasn't sent because it was the one already shown.
+pub fn frame_unchanged() {
+    if FRAMES_UNCHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        host().frames_unchanged(&FRAMES_UNCHANGED);
+    }
+}
+
 /// Wait until the refresh count (refresh_count) is past `seen`, or for `max`, whichever comes
 /// first; without a count, for `max`. Counted as waiting, as `sleep` is.
 pub fn wait_refresh(seen: u32, max: std::time::Duration) {

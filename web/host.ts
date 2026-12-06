@@ -1082,6 +1082,14 @@ class Host implements exe.WasmHost {
     Object.defineProperty(globalThis, "guestTopMB", { get: () => Math.round(Atomics.load(word, 0) / 2 ** 20), configurable: true });
   }
 
+  /** The word in wasm memory counting frames the program presented unchanged, so didn't send
+   * (host::frame_unchanged, THESEUS_PACE_2D): the telemetry's stall check takes them as frames. */
+  frames_unchanged(addr: number): void {
+    const word = new Uint32Array(this.wasmMemory.buffer, addr, 1);
+    this.unchangedFrames = () => Atomics.load(word, 0);
+  }
+  unchangedFrames: (() => number) | undefined;
+
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
    * `request` whenever the time in the word at `due` (the worker's performance.now() in ms, + 1;
    * 0 for none) is `grace` ms past. The worker running the program never yields, so the page
@@ -1578,6 +1586,7 @@ async function main() {
   if (params.has("log")) document.body.classList.add("log");
   host.telemetry = telemetry;
   if (telemetry) {
+    telemetry.unchangedFrames = () => host.unchangedFrames?.() ?? 0;
     telemetry.stall = () => {
       const { func, at, waiting } = host.lastCall;
       // (Paused by the page's menu: not a stall of the game's own.)
