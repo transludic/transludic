@@ -1375,6 +1375,17 @@ fn mmx(ctx: &mut Context, i: &Instruction) -> bool {
             xmm_set_reg(ctx, i.op0_register(), cvtpi2ps(d, src));
         }
         _ => {
+            macro_rules! known {
+                ($f:ident) => {
+                    Some(())
+                };
+            }
+            let known = (|| vector_binops!(m, known))()
+                .or_else(|| (|| vector_shifts!(m, known))())
+                .or_else(|| (|| vector_unpackl!(m, known))());
+            if known.is_none() {
+                return false;
+            }
             let r = (|| {
                 let x = mget(ctx, i, 0);
                 macro_rules! bin {
