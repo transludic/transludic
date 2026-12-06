@@ -7,7 +7,7 @@ use std::{collections::HashMap, sync::Mutex};
 
 use runtime::Context;
 
-use crate::{ddraw::GUID, heap::Heap, kernel32, locked_state::LockedState, user32};
+use crate::{ddraw::GUID, kernel32, locked_state::LockedState, user32};
 
 pub(crate) const GUID_SysMouse: GUID = GUID((
     0x6F1D2B60,
@@ -230,6 +230,17 @@ pub fn register_device(this: u32, kind: DeviceKind) {
     );
 }
 
+/// A new interface pointer on the translator's vtable (a single translated exe). A program
+/// translated whole (tc --layout) has none: DirectInputCreateA hands out DirectInput 8's
+/// objects (dinput8.rs, "dynamic dinput8" in the layout), whose interfaces extend the older
+/// ones' (IDirectInput8A's first eight methods are IDirectInputA's, IDirectInputDevice8A's
+/// first 27 IDirectInputDevice2A's), so dinput's importers keep their builtin numbering.
+fn new_interface(ctx: &mut Context, vtable: u32) -> u32 {
+    let addr = kernel32::lock().process_heap.alloc(&mut ctx.memory, 4);
+    ctx.memory.write(addr, vtable);
+    addr
+}
+
 pub const VTABLES: [(&'static str, &[&str]); 2] = [
     ("IDirectInput", IDirectInput::VTABLE_ENTRIES.as_slice()),
     (
@@ -246,9 +257,7 @@ pub fn DirectInputCreateA(
     ppDI: u32,
     _punkOuter: u32,
 ) -> u32 {
-    let mut kernel32 = kernel32::lock();
-    let ptr = IDirectInput::new(ctx, &mut kernel32.process_heap);
-    drop(kernel32);
+    let ptr = IDirectInput::new(ctx);
     ctx.memory.write::<u32>(ppDI, ptr);
     DI_OK
 }
@@ -269,15 +278,24 @@ pub mod IDirectInput {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context, heap: &mut Heap) -> u32 {
-        let addr = heap.alloc(&mut ctx.memory, 4);
-        ctx.memory.write(addr, unsafe { VTABLE });
-        addr
+    pub fn new(ctx: &mut Context) -> u32 {
+        match unsafe { VTABLE } {
+            0 => crate::dinput8::IDirectInput8::new(ctx),
+            vtable => new_interface(ctx, vtable),
+        }
     }
 
+    /// Any DirectInput interface (IDirectInputA, 2A, 7A): this object.
     #[win32_derive::dllexport]
-    pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> u32 {
-        todo!()
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        let iid = if riid != 0 {
+            ctx.memory.read::<u32>(riid)
+        } else {
+            0
+        };
+        log::info!("dinput: IDirectInput::QueryInterface({iid:#010x})");
+        ctx.memory.write::<u32>(ppv, this);
+        DI_OK
     }
 
     #[win32_derive::dllexport]
@@ -307,9 +325,7 @@ pub mod IDirectInput {
             log::warn!("CreateDevice: unknown GUID {guid:?}");
             return DIERR_DEVICENOTREG;
         };
-        let mut kernel32 = kernel32::lock();
-        let device = IDirectInputDevice::new(ctx, &mut kernel32.process_heap);
-        drop(kernel32);
+        let device = IDirectInputDevice::new(ctx);
         lock().devices.insert(
             device,
             Device {
@@ -335,7 +351,7 @@ pub mod IDirectInput {
 
     #[win32_derive::dllexport]
     pub fn GetDeviceStatus(_ctx: &mut Context, _this: u32, _rguid: u32) -> u32 {
-        todo!()
+        DI_OK
     }
 
     #[win32_derive::dllexport]
@@ -384,11 +400,11 @@ pub mod IDirectInputDevice {
     ];
 
     pub static mut VTABLE: u32 = 0;
-
-    pub fn new(ctx: &mut Context, heap: &mut Heap) -> u32 {
-        let addr = heap.alloc(&mut ctx.memory, 4);
-        ctx.memory.write(addr, unsafe { VTABLE });
-        addr
+    pub fn new(ctx: &mut Context) -> u32 {
+        match unsafe { VTABLE } {
+            0 => crate::dinput8::IDirectInputDevice8::new(ctx),
+            vtable => new_interface(ctx, vtable),
+        }
     }
 
     /// The device behind an interface pointer, and whether it's acquired.
@@ -407,9 +423,17 @@ pub mod IDirectInputDevice {
         }
     }
 
+    /// IDirectInputDevice(2/7)A: this object (its vtable has IDirectInputDevice2's methods).
     #[win32_derive::dllexport]
-    pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> u32 {
-        todo!()
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        let iid = if riid != 0 {
+            ctx.memory.read::<u32>(riid)
+        } else {
+            0
+        };
+        log::info!("dinput: IDirectInputDevice::QueryInterface({iid:#010x})");
+        ctx.memory.write::<u32>(ppv, this);
+        DI_OK
     }
 
     #[win32_derive::dllexport]
@@ -423,9 +447,23 @@ pub mod IDirectInputDevice {
         0
     }
 
+    /// DIDEVCAPS { dwSize, dwFlags, dwDevType, dwAxes, dwButtons, dwPOVs, ... }: an attached
+    /// keyboard (DIDEVTYPE_KEYBOARD 3, 128 keys) or mouse (DIDEVTYPE_MOUSE 2, 3 axes, 4 buttons).
     #[win32_derive::dllexport]
-    pub fn GetCapabilities(_ctx: &mut Context, _this: u32, _lpCaps: u32) -> u32 {
-        todo!()
+    pub fn GetCapabilities(ctx: &mut Context, this: u32, lpCaps: u32) -> u32 {
+        let size = ctx.memory.read::<u32>(lpCaps).clamp(8, 44);
+        ctx.memory[lpCaps + 4..][..size as usize - 4].fill(0);
+        let (ty, axes, buttons) = match device(this).0 {
+            DeviceKind::Keyboard => (3 | (1 << 8), 0, 128),
+            DeviceKind::Mouse => (2 | (1 << 8), 3, 4),
+        };
+        // DIDC_ATTACHED
+        for (off, v) in [(4, 1), (8, ty), (12, axes), (16, buttons)] {
+            if off + 4 <= size {
+                ctx.memory.write::<u32>(lpCaps + off, v);
+            }
+        }
+        DI_OK
     }
 
     #[win32_derive::dllexport]
@@ -665,9 +703,32 @@ pub mod IDirectInputDevice {
         todo!()
     }
 
+    /// DIDEVICEINSTANCEA { dwSize, guidInstance, guidProduct, dwDevType, tszInstanceName[260],
+    /// tszProductName[260], ... }: the system keyboard or mouse.
     #[win32_derive::dllexport]
-    pub fn GetDeviceInfo(_ctx: &mut Context, _this: u32, _pdidi: u32) -> u32 {
-        todo!()
+    pub fn GetDeviceInfo(ctx: &mut Context, this: u32, pdidi: u32) -> u32 {
+        let size = ctx.memory.read::<u32>(pdidi).clamp(4, 580);
+        ctx.memory[pdidi + 4..][..size as usize - 4].fill(0);
+        let (guid, ty, name) = match device(this).0 {
+            DeviceKind::Keyboard => (GUID_SysKeyboard, 3 | (1 << 8), &b"Keyboard"[..]),
+            DeviceKind::Mouse => (GUID_SysMouse, 2 | (1 << 8), &b"Mouse"[..]),
+        };
+        if size >= 44 {
+            // guidInstance and guidProduct: the device's GUID.
+            let (d1, d2, d3, d4) = guid.0;
+            for at in [pdidi + 4, pdidi + 20] {
+                ctx.memory.write::<u32>(at, d1);
+                ctx.memory.write::<u16>(at + 4, d2);
+                ctx.memory.write::<u16>(at + 6, d3);
+                ctx.memory[at + 8..][..8].copy_from_slice(&d4);
+            }
+            ctx.memory.write::<u32>(pdidi + 36, ty);
+        }
+        if size >= 40 + 260 + 260 {
+            ctx.memory[pdidi + 40..][..name.len()].copy_from_slice(name);
+            ctx.memory[pdidi + 300..][..name.len()].copy_from_slice(name);
+        }
+        DI_OK
     }
 
     #[win32_derive::dllexport]
