@@ -299,6 +299,8 @@ pub struct Backend {
     /// DXT textures are stored as S3TC blocks (the context has S3TC, and THESEUS_D3D9_DXT isn't
     /// `decode`); otherwise decoded to RGBA8.
     s3tc: bool,
+    /// DXT formats (FourCCs) decoded even with S3TC: THESEUS_D3D9_DXT=decode:DXT3,DXT5.
+    dxt_decode: Vec<u32>,
     /// Textures alive and their GL storage: (count, bytes, bytes as S3TC blocks).
     tex_live: (u64, u64, u64),
 }
@@ -364,7 +366,18 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
         .iter()
         .find(|e| *e == "WEBGL_compressed_texture_s3tc" || *e == "GL_EXT_texture_compression_s3tc")
         .cloned();
-    let decode = host::env_var("THESEUS_D3D9_DXT").is_some_and(|v| v == "decode");
+    let dxt_env = host::env_var("THESEUS_D3D9_DXT");
+    let decode = dxt_env.as_deref() == Some("decode");
+    let dxt_decode: Vec<u32> = dxt_env
+        .as_deref()
+        .and_then(|v| v.strip_prefix("decode:"))
+        .map(|l| {
+            l.split(',')
+                .filter(|f| f.len() == 4)
+                .map(|f| u32::from_le_bytes(f.as_bytes().try_into().unwrap()))
+                .collect()
+        })
+        .unwrap_or_default();
     let s3tc = ext.is_some() && !decode;
     match &ext {
         Some(e) if s3tc => log::info!("d3d9: DXT textures: uploaded as S3TC blocks ({e})"),
@@ -411,6 +424,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             vs_dcls: HashMap::new(),
             decls: HashMap::new(),
             s3tc,
+            dxt_decode,
             tex_live: (0, 0, 0),
             r,
         })
@@ -958,6 +972,7 @@ impl Backend {
                 && matches!(o.kind, Some(Kind::Texture | Kind::CubeTexture))
                 && o.width % 4 == 0
                 && o.height % 4 == 0
+                && !self.dxt_decode.contains(&o.format)
                 && let Some(f) = format::gl_format_s3tc(o.format)
             {
                 gl_fmt = f;

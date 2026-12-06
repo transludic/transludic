@@ -12,6 +12,8 @@ import { GlJournal } from "./gljournal.js";
 /** Time texture uploads (?env.THESEUS_GL_STATS): performance.now() around each. */
 const TEX_STATS = new URLSearchParams(location.search).has("env.THESEUS_GL_STATS");
 
+const GL_CHECK = new URLSearchParams(location.search).has("glcheck");
+
 export class WebGL {
   readonly gl: WebGL2RenderingContext;
   /** GL objects by the worker's handles. */
@@ -30,6 +32,7 @@ export class WebGL {
    * started: calls, bytes and the page's ms running them, and the compressed ones among them
    * (globalThis.glTexStats). */
   texStats = TEX_STATS ? { calls: 0, bytes: 0, ms: 0, compressed: { calls: 0, bytes: 0, ms: 0 } } : undefined;
+  glCheckReports = 0;
 
   constructor(private memory: WebAssembly.Memory, readonly canvas: HTMLCanvasElement, private log: (text: string) => void) {
     // Frames are drawn into a framebuffer of the worker's and copied here when done (Present), so
@@ -618,6 +621,11 @@ export class WebGL {
           const t0 = this.texStats ? performance.now() : 0;
           gl.compressedTexSubImage2D(u[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!, u[p + 6]!, u8, (p + 8) * 4, u[p + 7]!);
           if (this.texStats) this.countTex(u[p + 7]!, t0, true);
+          // ?glcheck: report compressed uploads the browser refuses (format, level, size, bytes).
+          if (GL_CHECK) {
+            const err = gl.getError();
+            if (err && this.glCheckReports++ < 40) this.log(`WebGL: compressedTexSubImage2D error ${err.toString(16)}: format ${u[p + 6]!.toString(16)} level ${i[p + 1]} at ${i[p + 2]},${i[p + 3]} size ${i[p + 4]}x${i[p + 5]}, ${u[p + 7]} bytes`);
+          }
           p += 7 + words(p + 7);
           break;
         }
