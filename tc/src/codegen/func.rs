@@ -618,6 +618,11 @@ fn builtin_fpu_effect(hint: &str) -> Option<i32> {
 /// one that pushes its own result (`floor`...), or unknown code, ends the guess.
 fn returns_float(blocks: &HashMap<u32, Block>, following: &[Instr]) -> usize {
     for instr in following {
+        // A state image after the call (MSVCRT's `fnsave; call handler; frstor`) replaces the
+        // stack: the call's result doesn't matter.
+        if is_fpu_state_image(instr.iced.mnemonic()) {
+            return 0;
+        }
         if is_fpu(&instr.iced) {
             return if instr.iced.fpu_stack_increment_info().increment() < 0 {
                 0
