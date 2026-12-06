@@ -28,7 +28,7 @@ fn fill_ddcaps(ctx: &mut Context, caps: u32) {
     put(ctx, 12, 0x200); // dwCKeyCaps: SRCBLT
     put(ctx, 56, 0x400 | 0x200 | 0x100); // dwZBufferBitDepths: 16, 24, 32
     put(ctx, 60, 32 << 20); // dwVidMemTotal
-    put(ctx, 64, 32 << 20); // dwVidMemFree
+    put(ctx, 64, (32u32 << 20).saturating_sub(vid_mem_used())); // dwVidMemFree
     let scaps = DDSCAPS_3DDEVICE
         | DDSCAPS_TEXTURE
         | DDSCAPS_ZBUFFER
@@ -143,9 +143,31 @@ fn set_display_mode(ctx: &mut Context, w: u32, h: u32, bpp: u32) -> u32 {
     DD_OK
 }
 
+/// The video memory the surfaces take: free memory goes down as textures are made (the Dark
+/// Engine makes one and checks, refusing a driver whose free memory doesn't change).
+fn vid_mem_used() -> u32 {
+    let st = lock();
+    st.surfaces
+        .values()
+        .filter(|s| s.caps & DDSCAPS_SYSTEMMEMORY == 0)
+        .map(|s| {
+            let bpp = match s.format {
+                d3d9::fmt::R5G6B5
+                | d3d9::fmt::X1R5G5B5
+                | d3d9::fmt::A1R5G5B5
+                | d3d9::fmt::A4R4G4B4
+                | d3d9::fmt::D16 => 2,
+                _ => 4,
+            };
+            s.width * s.height * bpp
+        })
+        .sum()
+}
+
 fn available_vid_mem(ctx: &mut Context, total: u32, free: u32) -> u32 {
-    out_ptr(ctx, total, 32 << 20);
-    out_ptr(ctx, free, 28 << 20);
+    const TOTAL: u32 = 32 << 20;
+    out_ptr(ctx, total, TOTAL);
+    out_ptr(ctx, free, TOTAL.saturating_sub(vid_mem_used()));
     DD_OK
 }
 
