@@ -190,6 +190,8 @@ struct Stats {
     /// Draw calls made (merged runs count once) and draws merged into runs.
     calls: u64,
     merged: u64,
+    /// Submits mid-frame for writes over what earlier draws read.
+    hazard_submits: u64,
     since: u64,
 }
 
@@ -231,6 +233,10 @@ pub struct Gpu {
     /// THESEUS_D3D9_MERGE=1: merge runs of draws; the run being gathered.
     merge: bool,
     run: Option<Run>,
+    /// The vertex stages' position fixup for the current viewport (apply_view, wgsl::FIXUP).
+    posfix: [f32; 4],
+    /// Per buffer, the byte ranges draws read since the last submit (sync_buffer).
+    drawn: HashMap<H, Vec<(u32, u32)>>,
 }
 
 unsafe impl Send for Gpu {}
@@ -446,6 +452,8 @@ impl Gpu {
             }),
             window: (w, h),
             merge: host::env_var("THESEUS_D3D9_MERGE").is_some_and(|v| v == "1"),
+            posfix: [1.0, 1.0, 0.0, 0.0],
+            drawn: HashMap::new(),
             run: None,
         }
     }
@@ -553,6 +561,7 @@ impl Gpu {
 
     /// Submit what is recorded (mid-frame: the frame's buffers are full, or before a read-back).
     fn submit(&mut self) {
+        self.drawn.clear();
         self.flush_data();
         self.emit(Op::Submit, &[]);
     }
@@ -901,6 +910,18 @@ impl Gpu {
             f32::from_bits(minz).clamp(0.0, 1.0).to_bits(),
             f32::from_bits(maxz).clamp(0.0, 1.0).to_bits(),
         ];
+        // WebGPU's viewport must lie inside the target; Direct3D's may run past it (Blood Money
+        // draws 640x360 targets with a 1280x720 viewport). The vertex stages map positions from
+        // Direct3D's viewport to the one set (wgsl::FIXUP), with the half-pixel offset.
+        let [fx, fy, fw, fh] =
+            [k.viewport[0], k.viewport[1], k.viewport[2], k.viewport[3]].map(|v| v as f32);
+        let (cw, ch) = (w.max(1) as f32, h.max(1) as f32);
+        self.posfix = [
+            fw.max(1.0) / cw,
+            fh.max(1.0) / ch,
+            (2.0 * (fx - x as f32) + fw.max(1.0) - cw + 1.0) / cw,
+            (ch - fh.max(1.0) - 2.0 * (fy - y as f32) - 1.0) / ch,
+        ];
         if self.cur.viewport != Some(vp) {
             self.emit(Op::Viewport, &vp);
             self.cur.viewport = Some(vp);
@@ -1173,22 +1194,30 @@ impl Gpu {
                 continue;
             };
             let blend = match s.blend.filter(|_| blendable(f) && i == 0) {
-                Some(b) => format!(
-                    r#"["{}","{}","{}","{}","{}","{}"]"#,
-                    blend_op(b.op),
-                    blend_factor(b.src),
-                    blend_factor(b.dst),
-                    blend_op(b.op_alpha),
-                    blend_factor(b.src_alpha),
-                    blend_factor(b.dst_alpha)
-                ),
+                Some(b) => {
+                    // Min and max ignore the factors in Direct3D; WebGPU wants them one.
+                    let f = |op: u32, x: u32| {
+                        if matches!(op, 4 | 5) {
+                            "one"
+                        } else {
+                            blend_factor(x)
+                        }
+                    };
+                    format!(
+                        r#"["{}","{}","{}","{}","{}","{}"]"#,
+                        blend_op(b.op),
+                        f(b.op, b.src),
+                        f(b.op, b.dst),
+                        blend_op(b.op_alpha),
+                        f(b.op_alpha, b.src_alpha),
+                        f(b.op_alpha, b.dst_alpha)
+                    )
+                }
                 None => "null".into(),
             };
             // Only target 0 is written (the shaders have one output).
-            let mut mask = if i == 0 { s.color_mask as u32 } else { 0 };
-            if i == 0 && *f == "bgra8unorm" && false {
-                mask &= 7;
-            }
+            let mask = if i == 0 { s.color_mask as u32 } else { 0 };
+
             let _ = write!(
                 targets,
                 r#"{{"format":"{f}","blend":{blend},"mask":{mask}}}"#
@@ -1266,6 +1295,17 @@ impl Gpu {
             Some(&(h, _)) => {
                 if std::mem::take(&mut o.discarded) {
                     self.emit(Op::Discard, &[h]);
+                    // A fresh buffer on the page: what earlier draws read is elsewhere, and it
+                    // has to be bound again (the page binds buffers, not handles).
+                    self.drawn.remove(&h);
+                    for v in self.cur.vbs.iter_mut() {
+                        if v.is_some_and(|v| v.0 == h) {
+                            *v = None;
+                        }
+                    }
+                    if self.cur.ib.is_some_and(|i| i.0 == h) {
+                        self.cur.ib = None;
+                    }
                 }
                 let (lo, hi) = (
                     need.0.min(o.size),
@@ -1303,6 +1343,38 @@ impl Gpu {
             }
         };
         let data = o.data;
+        // A write over what a draw since the last submit reads (a buffer locked again without
+        // DISCARD or NOOVERWRITE, e.g. one quad's vertices rewritten for the next pass) would
+        // reach that draw too: writes land before the frame's commands run. Submit first.
+        if !writes.is_empty()
+            && let Some(r) = self.drawn.get(&h)
+            && writes
+                .iter()
+                .any(|&(a, b)| r.iter().any(|&(x, y)| a < y && x < b))
+        {
+            self.submit();
+            if let Some(s) = self.stats.as_mut() {
+                s.hazard_submits += 1;
+            }
+        }
+        // What this draw reads.
+        let (lo, hi) = (need.0.min(size4), need.0.saturating_add(need.1).min(size4));
+        if lo < hi {
+            let r = self.drawn.entry(h).or_default();
+            if let Some(l) = r.last_mut()
+                && l.1 == lo
+            {
+                l.1 = hi;
+            } else if r.len() < 64 {
+                r.push((lo, hi));
+            } else {
+                let (a, b) = r
+                    .iter()
+                    .fold((lo, hi), |(a, b), &(x, y)| (a.min(x), b.max(y)));
+                r.clear();
+                r.push((a, b));
+            }
+        }
         for (a, b) in writes {
             // Word-aligned (the buffer is sized in words; guest memory runs on).
             let a4 = a & !3;
@@ -1858,8 +1930,14 @@ impl Gpu {
         if dump {
             let t = self.cur.targets.unwrap_or_default();
             log::info!(
-                "keydump f={} rt={}x{}:{:?}:{} pl={p} bg={bg1} vb={:?} ib={:?} tex={tex_info} smp={:?} blend={} z={}",
+                "keydump f={} own={:x} vp={:?} pf={:?} fvf={:x} vs={:x} ps={:x} rt={}x{}:{:?}:{} pl={p} bg={bg1} vb={:?} ib={:?} tex={tex_info} smp={:?} blend={} z={}",
                 st.frames,
+                owners[0],
+                &st.viewport[..4],
+                self.posfix,
+                st.fvf,
+                st.vertex_shader,
+                st.pixel_shader,
                 t.size.0,
                 t.size.1,
                 colors,
@@ -1969,7 +2047,7 @@ impl Gpu {
         let mut b = vec![[0u32; 4]; size as usize];
         let [vx, vy, vw, vh, _, _] = st.viewport;
         let f4 = |v: [f32; 4]| v.map(f32::to_bits);
-        b[0] = f4([1.0 / vw.max(1) as f32, 1.0 / vh.max(1) as f32, 0.0, 0.0]);
+        b[0] = f4(self.posfix);
         let r = &st.render_states;
         match key {
             ModKey::Vs(..) => {
@@ -2139,10 +2217,11 @@ impl Gpu {
         let now = host::host().time_ns();
         let n = s.frames as f64;
         log::info!(
-            "d3d9 WebGPU stats: {:.1} draws/frame in {:.1} draw calls ({:.1} merged); per frame: {:.1} setPipeline, {:.1} setBindGroup, {:.1} setVertexBuffer, {:.1} setIndexBuffer, {:.1} writes ({:.1} KB), {:.1} KB of constant blocks ({:.1} blocks reused), {:.1} KB of commands; frame {:.2} ms",
+            "d3d9 WebGPU stats: {:.1} draws/frame in {:.1} draw calls ({:.1} merged, {:.1} hazard submits); per frame: {:.1} setPipeline, {:.1} setBindGroup, {:.1} setVertexBuffer, {:.1} setIndexBuffer, {:.1} writes ({:.1} KB), {:.1} KB of constant blocks ({:.1} blocks reused), {:.1} KB of commands; frame {:.2} ms",
             s.draws as f64 / n,
             s.calls as f64 / n,
             s.merged as f64 / n,
+            s.hazard_submits as f64 / n,
             s.pipelines as f64 / n,
             s.bind_groups as f64 / n,
             s.vbs as f64 / n,
@@ -2406,6 +2485,13 @@ impl Backend for WebGpu {
             let s = src_rect.unwrap_or([0, 0, so.width as i32, so.height as i32]);
             let d = dst_rect.unwrap_or([0, 0, dobj.width as i32, dobj.height as i32]);
             let (st_, dt) = (&g.textures[&sowner], &g.textures[&downer]);
+            if keydump(st.frames) {
+                log::warn!(
+                    "keydump stretch {src:x}({sowner:x} {}) {s:?} -> {dst:x}({downer:x} {}) {d:?} filter {filter}",
+                    st_.format,
+                    dt.format
+                );
+            }
             let same = st_.format == dt.format
                 && s[2] - s[0] == d[2] - d[0]
                 && s[3] - s[1] == d[3] - d[1]
@@ -2523,6 +2609,7 @@ impl Backend for WebGpu {
             let (w, h) = (t.width, t.height);
             g.flush_data();
             g.emit(Op::Present, &[v, w, h]);
+            g.drawn.clear();
             g.count_frame();
             g.flush_run();
             g.rec.send(true);

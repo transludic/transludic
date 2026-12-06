@@ -64,8 +64,11 @@ pub const VOUT: &str = "struct VOut {
 /// Direct3D clip space to WebGPU's: the same, but for Direct3D 9's pixel centers at whole
 /// coordinates (half ones in WebGPU): half a pixel right and down. `pf` = (1 / viewport width,
 /// 1 / viewport height).
+/// `pf` = (x scale, y scale, x offset, y offset): from Direct3D's viewport to the one set (which
+/// WebGPU keeps inside the target), with half a pixel right and down (pixel centers are at whole
+/// coordinates in Direct3D, at half ones in WebGPU).
 pub const FIXUP: &str = "fn d3d_fixup(p: vec4f, pf: vec4f) -> vec4f {
-    return vec4f(p.x + p.w * pf.x, p.y - p.w * pf.y, p.z, p.w);
+    return vec4f(p.x * pf.x + p.w * pf.z, p.y * pf.y + p.w * pf.w, p.z, p.w);
 }
 ";
 

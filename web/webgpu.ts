@@ -26,6 +26,10 @@ export const MAGIC = 0x55475057;
  * ("Requested allocation size ... is smaller than the image requires") and lost the device. */
 const PAD = new URLSearchParams(location.search).has("gpupad");
 
+/** ?gpudump=<frame> (debugging): every pass's first color target at the end of the pass, during
+ * that frame, as PNG data URLs in `window.__gpudump` (`window.__gpudumpDone` once all are in). */
+const DUMP = Number(new URLSearchParams(location.search).get("gpudump") ?? 0);
+
 /** The device, its features, and the canvas format: made before the program starts (host.ts),
  * since the worker records without asking. */
 export async function requestGpu(log: (s: string) => void): Promise<{ device: any; features: string[]; adapter: string } | undefined> {
@@ -139,6 +143,8 @@ export class WebGPUPlayer {
   private allocated = 0;
   /** The bind groups set in the current pass (syncGroups). */
   private passGroups: any[] = [];
+  /** The program's pipeline turned out invalid: its draws are skipped. */
+  private badPipeline = false;
   /** The formats of the targets, for the pipeline carried over. */
   private targetSig = "";
   private made = [0, 0];
@@ -239,6 +245,8 @@ export class WebGPUPlayer {
           break;
         }
         case Op.Targets: {
+          // A clear of the old targets that nothing was drawn after still happens (ColorFill).
+          this.applyClearOnly();
           this.endPass();
           this.targets = { w: u[p]!, h: u[p + 1]!, colors: [u[p + 2]!, u[p + 3]!, u[p + 4]!, u[p + 5]!], depth: u[p + 6]! };
           // The last pipeline carries over only to targets of the same formats (the program
@@ -259,6 +267,8 @@ export class WebGPUPlayer {
         }
         case Op.SetPipeline: {
           const pl = this.objs[u[p++]!];
+          this.badPipeline = !!pl.__bad;
+          if (this.badPipeline) break;
           this.shadow.pipeline = pl;
           if (this.ensurePass()) {
             this.pass.setPipeline(pl);
@@ -288,11 +298,11 @@ export class WebGPUPlayer {
           break;
         }
         case Op.Draw:
-          if (this.ensurePass()) { this.syncGroups(); this.pass.draw(u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!); this.commands++; this.draws++; }
+          if (!this.badPipeline && this.ensurePass()) { this.syncGroups(); this.pass.draw(u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!); this.commands++; this.draws++; }
           p += 4;
           break;
         case Op.DrawIndexed:
-          if (this.ensurePass()) { this.syncGroups(); this.pass.drawIndexed(u[p]!, u[p + 1]!, u[p + 2]!, i[p + 3]!, u[p + 4]!); this.commands++; this.draws++; }
+          if (!this.badPipeline && this.ensurePass()) { this.syncGroups(); this.pass.drawIndexed(u[p]!, u[p + 1]!, u[p + 2]!, i[p + 3]!, u[p + 4]!); this.commands++; this.draws++; }
           p += 5;
           break;
         case Op.Viewport: {
@@ -421,6 +431,7 @@ export class WebGPUPlayer {
         const ds = d.depth;
         const face = (x: string[]) => ({ compare: x[0], failOp: x[1], depthFailOp: x[2], passOp: x[3] });
         const hasStencil = ds && ds.format.includes("stencil");
+        dev.pushErrorScope("validation");
         o = dev.createRenderPipeline({
           layout: this.objs[d.layout],
           vertex: {
@@ -442,6 +453,16 @@ export class WebGPUPlayer {
           } : undefined,
         });
         o.__n = this.objs[d.layout].__n;
+        // An invalid pipeline would fail the whole frame's commands: its draws are skipped once
+        // that's known (a frame or so later).
+        {
+          const pl = o;
+          dev.popErrorScope().then((e: any) => {
+            if (!e) return;
+            pl.__bad = true;
+            this.log(`WebGPU: pipeline ${d.vs}/${d.fs} invalid, its draws skipped: ${e.message.split("\n")[0]}`);
+          });
+        }
         break;
       }
       case 5: // texture
@@ -454,6 +475,8 @@ export class WebGPUPlayer {
         const t = this.objs[d.tex];
         o = t.createView({ dimension: d.dim, baseMipLevel: d.mip, mipLevelCount: d.mips, baseArrayLayer: d.layer, arrayLayerCount: d.layers, ...(d.aspect ? { aspect: d.aspect } : {}) });
         o.__tex = t;
+        o.__mip = d.mip;
+        o.__layer = d.layer;
         o.__w = Math.max(1, t.width >> d.mip);
         o.__h = Math.max(1, t.height >> d.mip);
         break;
@@ -597,7 +620,67 @@ export class WebGPUPlayer {
   }
 
   private endPass() {
-    if (this.pass) { this.pass.end(); this.pass = null; this.commands++; }
+    if (this.pass) {
+      this.pass.end();
+      this.pass = null;
+      this.commands++;
+      if (DUMP && this.presented + 1 === DUMP) this.dumpTarget();
+    }
+  }
+
+  private dumps: (() => Promise<void>)[] = [];
+  private passDraws = 0;
+
+  /** ?gpudump: copy the pass's first color target out, to read once the frame is submitted. */
+  private dumpTarget() {
+    const c = this.targets.colors.find((x) => x);
+    const draws = this.draws - this.passDraws;
+    this.passDraws = this.draws;
+    if (!c) return;
+    const v = this.objs[c], t = v.__tex;
+    const fmt = String(t.format);
+    const bpt = fmt.includes("16float") ? (fmt.startsWith("rgba") ? 8 : fmt.startsWith("rg") ? 4 : 2) : fmt.includes("32float") ? 4 * (fmt.startsWith("rgba") ? 4 : 1) : fmt.startsWith("r8") ? 1 : fmt.startsWith("rg8") ? 2 : 4;
+    const w = v.__w, h = v.__h, row = Math.ceil((w * bpt) / 256) * 256;
+    const G = (globalThis as any).GPUBufferUsage;
+    const buf = this.device.createBuffer({ size: row * h, usage: G.COPY_DST | G.MAP_READ });
+    this.encoder().copyTextureToBuffer({ texture: t, mipLevel: v.__mip, origin: [0, 0, v.__layer] }, { buffer: buf, bytesPerRow: row }, [w, h, 1]);
+    const n = this.dumps.length, label = `${String(n).padStart(3, "0")} ${t.label} ${w}x${h} ${fmt} mip${v.__mip} draws${draws}`;
+    const f16 = (x: number) => {
+      const e = (x >> 10) & 31, m = x & 1023, sg = x >> 15 ? -1 : 1;
+      return e === 0 ? sg * m * 2 ** -24 : e === 31 ? (m ? NaN : sg * Infinity) : sg * (1 + m / 1024) * 2 ** (e - 15);
+    };
+    this.dumps.push(() => new Promise<void>((done) => {
+      buf.mapAsync(1).then(() => {
+        const src = new Uint8Array(buf.getMappedRange());
+        const cv = document.createElement("canvas");
+        cv.width = w; cv.height = h;
+        const g = cv.getContext("2d")!;
+        const img = g.createImageData(w, h);
+        const o = img.data;
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const at = y * row + x * bpt, to = (y * w + x) * 4;
+            let rgba = [0, 0, 0, 255];
+            if (bpt === 4 && !fmt.includes("float") && !fmt.startsWith("rg16")) {
+              rgba = fmt.startsWith("bgra") ? [src[at + 2]!, src[at + 1]!, src[at]!, 255] : [src[at]!, src[at + 1]!, src[at + 2]!, 255];
+            } else if (fmt.includes("16float")) {
+              const ch = bpt / 2, val = (k: number) => Math.min(255, Math.max(0, f16(src[at + 2 * k]! | (src[at + 2 * k + 1]! << 8)) * 255));
+              rgba = [val(0), ch > 1 ? val(1) : val(0), ch > 2 ? val(2) : val(0), 255];
+            } else if (bpt === 1) {
+              rgba = [src[at]!, src[at]!, src[at]!, 255];
+            } else if (fmt.includes("32float")) {
+              const fv = new Float32Array(src.buffer, src.byteOffset + at, 1)[0]!;
+              rgba = [fv * 255, fv * 255, fv * 255, 255];
+            }
+            o.set(rgba, to);
+          }
+        }
+        g.putImageData(img, 0, 0);
+        buf.unmap();
+        ((globalThis as any).__gpudump ??= []).push([label, cv.toDataURL("image/png")]);
+        done();
+      }, () => done());
+    }));
   }
 
   /** A clear still waiting for its pass (nothing drawn since): open and close a pass to do it. */
@@ -745,6 +828,10 @@ export class WebGPUPlayer {
     this.blit(view, ov, [0, 0, view.__w, view.__h], [0, 0, out.width, PAD ? this.frameH : out.height], 1);
     this.submit();
     this.presented++;
+    if (DUMP && this.presented === DUMP) {
+      const all = this.dumps.map((f) => f());
+      Promise.all(all).then(() => { (globalThis as any).__gpudumpDone = all.length; this.log(`WebGPU: gpudump: ${all.length} targets`); });
+    }
   }
 
   private readTexture(tex: any, mip: number, layer: number, w: number, h: number, bpt: number, ptr: number): Promise<void> {
