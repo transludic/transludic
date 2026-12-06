@@ -568,6 +568,18 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     r
 }
 
+/// `pc` is handed to the trampoline to resume the interpreted code there later (after a call
+/// that came back elsewhere, an interrupt yield): not an entry point to report.
+fn note_resume(pc: u32) {
+    RESUMES.with(|v| {
+        let mut v = v.borrow_mut();
+        if v.len() >= 64 {
+            v.remove(0);
+        }
+        v.push(pc);
+    });
+}
+
 fn body(ctx: &mut Context, mut pc: u32) -> u32 {
     let mut first = true;
     loop {
@@ -590,6 +602,7 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                 // A backward jump is a loop: let a pending interrupt in (the trampoline serves
                 // it and dispatches `t` again).
                 if t <= pc && crate::interrupt::max_depth() == 0 {
+                    note_resume(t);
                     return t;
                 }
                 pc = t;
@@ -598,13 +611,7 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                 ctx.push32(next);
                 let r = ctx.dispatch(t);
                 if r != next {
-                    RESUMES.with(|v| {
-                        let mut v = v.borrow_mut();
-                        if v.len() >= 64 {
-                            v.remove(0);
-                        }
-                        v.push(next);
-                    });
+                    note_resume(next);
                     return r;
                 }
                 pc = next;
