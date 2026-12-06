@@ -17,7 +17,11 @@
 //!   a per-frame scratch buffer.
 //!
 //! Direct3D's orientation is WebGPU's: nothing is flipped (wgsl.rs).
+//!
+//! This file is the d3d9 front end; what doesn't know Direct3D (rings, the pass's state,
+//! merging, texture arrays' storage, layouts, stats) is the neutral layer in neutral.rs.
 
+mod neutral;
 mod rec;
 
 use super::backend::{Backend, Draw, Element, Frame, decl_elements, fvf_elements, rs, ss, tss};
@@ -27,29 +31,14 @@ use super::glbackend as gl;
 use super::pipeline::{self, PipelineKey};
 use super::shader::{self, usage};
 use super::{Kind, Object, State, ffp, glsl, wgsl};
-use rec::{H, Kind as K, Op, Rec, json_str};
+use neutral::*;
+use rec::{H, Kind as K, Op, json_str};
 use runtime::Context;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Mutex;
 
 pub struct WebGpu;
-
-/// Bytes of the frame's constant blocks, headers and scratch data: past these a draw submits
-/// what is recorded first (mid-frame).
-const DATA_BYTES: u32 = 4 << 20;
-const HD_BYTES: u32 = 1 << 20;
-const SCRATCH_BYTES: u32 = 4 << 20;
-
-const TEX_USAGE_COPY_SRC: u32 = 1;
-const TEX_USAGE_COPY_DST: u32 = 2;
-const TEX_USAGE_BINDING: u32 = 4;
-const TEX_USAGE_RENDER: u32 = 16;
-
-const BUF_COPY_DST: u32 = 8;
-const BUF_INDEX: u32 = 16;
-const BUF_VERTEX: u32 = 32;
-const BUF_STORAGE: u32 = 128;
 
 /// How a texture's texels go to WebGPU.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -87,13 +76,6 @@ struct Tex {
     /// (THESEUS_D3D9_TEXARRAY=1): `h` and `view` are the array's, `base` the layer.
     arrayed: bool,
     base: u32,
-}
-
-/// The 2D arrays of one (width, height, format, levels) class (THESEUS_D3D9_TEXARRAY): chunks
-/// of growing size (4, 8, ... 64 layers), each a texture and its array view, with its free layers.
-#[derive(Default)]
-struct ArrayClass {
-    chunks: Vec<(H, H, u32, Vec<u32>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -134,97 +116,10 @@ struct PipeKey {
     layout: H,
 }
 
-/// The pixel stage's textures as a bind group layout sees them: per sampler (slot, view
-/// dimension 0 2D 1 cube 2 3D, filterable).
-type Sig = Vec<(u8, u8, bool)>;
-
-#[derive(Default, Clone, Copy, PartialEq)]
-struct TargetsKey {
-    colors: [H; 4],
-    depth: H,
-    size: (u32, u32),
-}
-
-/// What the page's pass has (so unchanged commands aren't sent). The page restores its own
-/// copy after passes it breaks itself (copies, uploads of textures in use).
-#[derive(Default)]
-struct Cur {
-    targets: Option<TargetsKey>,
-    pipeline: H,
-    bg1: H,
-    vbs: [Option<(H, u32)>; 8],
-    ib: Option<(H, u32, u32)>,
-    viewport: Option<[u32; 6]>,
-    scissor: Option<[u32; 4]>,
-    stencil_ref: Option<u32>,
-    blend: Option<u32>,
-}
-
-/// What draws must share to merge: the pass state they're drawn with.
-#[derive(Clone, PartialEq)]
-struct RunKey {
-    targets: Option<TargetsKey>,
-    pipeline: H,
-    bg1: H,
-    vbs: [Option<(H, u32)>; 8],
-    ib: Option<(H, u32, u32)>,
-    viewport: Option<[u32; 6]>,
-    scissor: Option<[u32; 4]>,
-    stencil_ref: Option<u32>,
-    blend: Option<u32>,
-}
-
-/// Consecutive indexed triangle-list draws with the same state (THESEUS_D3D9_MERGE): drawn as
-/// one, their indices made absolute (index + base vertex) in the frame's scratch buffer, and a
-/// run header whose entries map each draw's first vertex to its header (wgsl::DID).
-struct Run {
-    key: RunKey,
-    /// Per draw: (index count, first index, base vertex, first vertex, header).
-    draws: Vec<(u32, u32, i32, u32, u32)>,
-    indices: Vec<u32>,
-    /// The draws' vertex ranges (first, last), sorted: draws merge while their ranges are
-    /// disjoint, the header's entries sorted by first vertex for the vertex stage's search.
-    ranges: Vec<(u32, u32)>,
-}
-
-#[derive(Default)]
-struct Stats {
-    frames: u32,
-    draws: u64,
-    pipelines: u64,
-    bind_groups: u64,
-    vbs: u64,
-    ibs: u64,
-    writes: u64,
-    write_bytes: u64,
-    data_bytes: u64,
-    blocks_reused: u64,
-    /// Draw calls made (merged runs count once) and draws merged into runs.
-    calls: u64,
-    merged: u64,
-    /// Submits mid-frame for writes over what earlier draws read.
-    hazard_submits: u64,
-    /// Why a draw didn't join the run before it (THESEUS_D3D9_MERGE): not mergeable (topology,
-    /// user pointers, ...), vertices not after the run's, and each RunKey field that differed.
-    breaks: [u64; 11],
-    since: u64,
-}
-
 pub struct Gpu {
-    rec: Rec,
+    /// The neutral layer (neutral.rs).
+    core: Core,
     bc: bool,
-    data_buf: H,
-    hd_buf: H,
-    scratch_buf: H,
-    bg0: H,
-    bgl0: H,
-    /// The frame's constant blocks, headers and scratch bytes since the last submit.
-    data: Vec<[u32; 4]>,
-    hd: Vec<[u32; 4]>,
-    scratch: Vec<u8>,
-    /// The last vertex and pixel blocks: (contents, base).
-    last_vs: (Vec<[u32; 4]>, u32),
-    last_ps: (Vec<[u32; 4]>, u32),
     textures: HashMap<u32, Tex>,
     /// Attachment views: (texture owner, level, layer) -> view.
     att_views: HashMap<(u32, u32, u32), H>,
@@ -234,34 +129,14 @@ pub struct Gpu {
     buffers: HashMap<u32, (H, u32)>,
     modules: HashMap<ModKey, Module>,
     pipelines: HashMap<PipeKey, H>,
-    layouts: HashMap<Sig, (H, H)>,
-    bind_groups: HashMap<(H, Vec<(H, H)>), H>,
     /// Dummy textures for samplers with nothing bound (2D, cube, 3D).
     dummies: [H; 4],
     decls: HashMap<u32, Vec<Element>>,
     vs_dcls: HashMap<u32, Vec<(u8, u8, u8)>>,
     palette: [[u8; 4]; 256],
-    cur: Cur,
-    warned: std::collections::HashSet<String>,
-    stats: Option<Stats>,
     window: (u32, u32),
-    /// THESEUS_D3D9_MERGE=1: merge runs of draws; the run being gathered.
-    merge: bool,
-    run: Option<Run>,
     /// The vertex stages' position fixup for the current viewport (apply_view, wgsl::FIXUP).
     posfix: [f32; 4],
-    /// Per buffer, the byte ranges draws read since the last submit (sync_buffer).
-    drawn: HashMap<H, Vec<(u32, u32)>>,
-    /// Textures sampled or drawn into since the last submit: writing one submits first, here
-    /// (the page would otherwise submit the draws before this frame's blocks are written).
-    used_tex: HashSet<H>,
-    /// The key of the run drawn last, while no other draw followed (the merge stats).
-    last_run: Option<RunKey>,
-    /// THESEUS_D3D9_TEXARRAY=1: 2D textures as layers of shared arrays, by class; and the bytes
-    /// the arrays take against the bytes their used layers would (the stats' memory overhead).
-    texarray: bool,
-    arrays: HashMap<(u32, u32, &'static str, u32), ArrayClass>,
-    array_bytes: (u64, u64),
     /// Owner -> (class, chunk index) of an arrayed texture, to free its layer.
     array_of: HashMap<u32, ((u32, u32, &'static str, u32), usize)>,
 }
@@ -383,7 +258,6 @@ fn blendable(f: &str) -> bool {
 
 impl Gpu {
     fn new(w: u32, h: u32) -> Gpu {
-        let rec = Rec::new();
         let features = host::env_var("THESEUS_WEBGPU_FEATURES").unwrap_or_default();
         let bc = features.split(',').any(|f| f == "texture-compression-bc")
             && host::env_var("THESEUS_D3D9_DXT").as_deref() != Some("decode");
@@ -395,30 +269,8 @@ impl Gpu {
                 "decoded to RGBA8"
             }
         );
-        rec.call(Op::Canvas, &[w, h, 1]);
-        let bgl0 = rec.create(
-            K::BindGroupLayout,
-            r#"{"label":"d3d9 constants","entries":[[0,"storage",3],[1,"storage",3]]}"#,
-        );
-        let buf = |size: u32, usage: u32, label: &str| {
-            rec.create(
-                K::Buffer,
-                &format!(r#"{{"size":{size},"usage":{usage},"label":"{label}"}}"#),
-            )
-        };
-        let data_buf = buf(DATA_BYTES, BUF_STORAGE | BUF_COPY_DST, "d3d9 blocks");
-        let hd_buf = buf(HD_BYTES, BUF_STORAGE | BUF_COPY_DST, "d3d9 headers");
-        let scratch_buf = buf(
-            SCRATCH_BYTES,
-            BUF_VERTEX | BUF_INDEX | BUF_COPY_DST,
-            "d3d9 scratch",
-        );
-        let bg0 = rec.create(
-            K::BindGroup,
-            &format!(r#"{{"layout":{bgl0},"entries":[[0,{data_buf}],[1,{hd_buf}]]}}"#),
-        );
-        // Group 0 (blocks and headers) never changes: set once, the page keeps it across passes.
-        rec.call(Op::SetBindGroup, &[0, bg0]);
+        let core = Core::new(w, h);
+        let rec = &core.rec;
         let mut dummies = [0; 4];
         for (i, (dim, layers, vdim)) in [
             ("2d", 1, "2d"),
@@ -451,18 +303,8 @@ impl Gpu {
             );
         }
         Gpu {
-            rec,
+            core,
             bc,
-            data_buf,
-            hd_buf,
-            scratch_buf,
-            bg0,
-            bgl0,
-            data: Vec::new(),
-            hd: Vec::new(),
-            scratch: Vec::new(),
-            last_vs: (Vec::new(), u32::MAX),
-            last_ps: (Vec::new(), u32::MAX),
             textures: HashMap::new(),
             att_views: HashMap::new(),
             depth_subst: HashMap::new(),
@@ -470,152 +312,13 @@ impl Gpu {
             buffers: HashMap::new(),
             modules: HashMap::new(),
             pipelines: HashMap::new(),
-            layouts: HashMap::new(),
-            bind_groups: HashMap::new(),
             dummies,
             decls: HashMap::new(),
             vs_dcls: HashMap::new(),
             palette: [[255; 4]; 256],
-            cur: Cur::default(),
-            warned: Default::default(),
-            stats: host::env_var("THESEUS_D3D9_STATS").map(|_| Stats {
-                since: host::host().time_ns(),
-                ..Default::default()
-            }),
             window: (w, h),
-            merge: host::env_var("THESEUS_D3D9_MERGE").is_some_and(|v| v == "1"),
             posfix: [1.0, 1.0, 0.0, 0.0],
-            drawn: HashMap::new(),
-            used_tex: HashSet::new(),
-            last_run: None,
-            texarray: host::env_var("THESEUS_D3D9_TEXARRAY").is_some_and(|v| v == "1"),
-            arrays: HashMap::new(),
-            array_bytes: (0, 0),
             array_of: HashMap::new(),
-            run: None,
-        }
-    }
-
-    /// Record a command; any but buffer writes draws the pending run first (they change what
-    /// it would be drawn with, or how the page tracks what the frame uses).
-    fn emit(&mut self, op: Op, args: &[u32]) {
-        if !matches!(op, Op::WriteBuffer) {
-            self.flush_run();
-        }
-        self.rec.call(op, args);
-    }
-
-    fn emit_bytes(&mut self, op: Op, args: &[u32], bytes: &[u8]) {
-        if !matches!(op, Op::WriteBuffer) {
-            self.flush_run();
-        }
-        self.rec.call_bytes(op, args, bytes);
-    }
-
-    /// Draw the pending run: one draw as it was, several as one.
-    fn flush_run(&mut self) {
-        let Some(r) = self.run.take() else {
-            return;
-        };
-        self.last_run = Some(r.key.clone());
-        if r.draws.len() == 1 {
-            let (count, first, base, _, did) = r.draws[0];
-            self.rec
-                .call(Op::DrawIndexed, &[count, 1, first, base as u32, did]);
-            if let Some(s) = self.stats.as_mut() {
-                s.calls += 1;
-            }
-            return;
-        }
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(r.indices.as_ptr() as *const u8, r.indices.len() * 4)
-        };
-        let Some(at) = self.scratch(bytes, 4) else {
-            // No room: one by one.
-            for &(count, first, base, _, did) in &r.draws {
-                self.rec
-                    .call(Op::DrawIndexed, &[count, 1, first, base as u32, did]);
-            }
-            return;
-        };
-        let sh = self.scratch_buf;
-        self.rec.call(Op::SetIndexBuffer, &[sh, 1, at]);
-        self.cur.ib = Some((sh, 1, at));
-        let header = self.hd.len() as u32;
-        self.hd.push([0, 0, r.draws.len() as u32, header + 1]);
-        let mut entries: Vec<[u32; 4]> = r.draws.iter().map(|d| [d.3, d.4, 0, 0]).collect();
-        entries.sort_unstable_by_key(|e| e[0]);
-        self.hd.extend_from_slice(&entries);
-        self.rec
-            .call(Op::DrawIndexed, &[r.indices.len() as u32, 1, 0, 0, header]);
-        // The draws that follow were set up with the run's index buffer (their set_ib saw it
-        // bound): bind it again.
-        if let Some(ib) = r.key.ib {
-            self.rec.call(Op::SetIndexBuffer, &[ib.0, ib.1, ib.2]);
-            self.cur.ib = Some(ib);
-        }
-        if let Some(s) = self.stats.as_mut() {
-            s.calls += 1;
-            s.merged += r.draws.len() as u64;
-        }
-    }
-
-    fn warn_once(&mut self, msg: String) {
-        if self.warned.len() < 200 && self.warned.insert(msg.clone()) {
-            log::warn!("d3d9 (WebGPU): {msg}");
-        }
-    }
-
-    /// Write the frame's blocks, headers and scratch bytes, before a submit.
-    fn flush_data(&mut self) {
-        self.flush_run();
-        if !self.data.is_empty() {
-            let n = {
-                let bytes = words_bytes(&self.data);
-                self.rec
-                    .call_bytes(Op::WriteBuffer, &[self.data_buf, 0], bytes);
-                bytes.len()
-            };
-            self.count_write(n);
-            if let Some(s) = self.stats.as_mut() {
-                s.data_bytes += n as u64;
-            }
-            self.data.clear();
-        }
-        if !self.hd.is_empty() {
-            let n = {
-                let bytes = words_bytes(&self.hd);
-                self.rec
-                    .call_bytes(Op::WriteBuffer, &[self.hd_buf, 0], bytes);
-                bytes.len()
-            };
-            self.count_write(n);
-            self.hd.clear();
-        }
-        if !self.scratch.is_empty() {
-            let s = std::mem::take(&mut self.scratch);
-            self.rec
-                .call_bytes(Op::WriteBuffer, &[self.scratch_buf, 0], &s);
-            self.count_write(s.len());
-            self.scratch = s;
-            self.scratch.clear();
-        }
-        self.last_vs.1 = u32::MAX;
-        self.last_ps.1 = u32::MAX;
-    }
-
-    /// Submit what is recorded (mid-frame: the frame's buffers are full, or before a read-back).
-    fn submit(&mut self) {
-        self.drawn.clear();
-        self.used_tex.clear();
-        self.flush_data();
-        self.emit(Op::Submit, &[]);
-    }
-
-    fn count_write(&mut self, n: usize) {
-        if let Some(s) = self.stats.as_mut() {
-            s.writes += 1;
-            s.write_bytes += n as u64;
         }
     }
 
@@ -691,7 +394,8 @@ impl Gpu {
                 let glf = gl::texture_format(o)
                     .unwrap_or_else(|| format::gl_format(fmt::A8R8G8B8).unwrap());
                 let Some((name, filterable)) = gl_to_wgpu(glf.internal) else {
-                    self.warn_once(format!("format {:#x} has no WebGPU format", o.format));
+                    self.core
+                        .warn_once(format!("format {:#x} has no WebGPU format", o.format));
                     return None;
                 };
                 let bpt = if glf.internal == format::GL_RGB8 {
@@ -723,7 +427,7 @@ impl Gpu {
         if !block && format != "rgba8snorm" {
             usage |= TEX_USAGE_RENDER;
         }
-        if self.texarray
+        if self.core.texarray
             && ty == 0
             && o.kind == Some(Kind::Texture)
             && !render
@@ -732,7 +436,7 @@ impl Gpu {
         {
             // (Not D3DUSAGE_DYNAMIC: rewritten often, a layer would cost an array's sync.)
             let class = (o.width.max(1), o.height.max(1), format, levels);
-            let (h, view, base, chunk) = self.array_layer(class, usage, bpt, block);
+            let (h, view, base, chunk) = self.core.array_layer(class, usage, bpt, block);
             self.array_of.insert(owner, (class, chunk));
             return Some(Tex {
                 h,
@@ -759,7 +463,7 @@ impl Gpu {
             2 => ("3d", o.depth.max(1)),
             _ => ("2d", 1),
         };
-        let h = self.rec.create(
+        let h = self.core.rec.create(
             K::Texture,
             &format!(
                 r#"{{"w":{},"h":{},"d":{layers},"levels":{levels},"format":"{format}","dim":"{dim}","usage":{usage},"label":"d3d9 {owner:#x} fmt {:#x}"}}"#,
@@ -775,7 +479,7 @@ impl Gpu {
             ""
         };
         let vl = if ty == 1 { 6 } else { 1 };
-        let view = self.rec.create(
+        let view = self.core.rec.create(
             K::View,
             &format!(
                 r#"{{"tex":{h},"dim":"{vdim}","mip":0,"mips":{levels},"layer":0,"layers":{vl}{aspect}}}"#
@@ -802,56 +506,15 @@ impl Gpu {
         })
     }
 
-    /// A free layer of a 2D array of `class` (width, height, format, levels): (texture, view,
-    /// layer, chunk index), a new chunk (twice the last's layers, up to 64) when all are taken.
-    fn array_layer(
-        &mut self,
-        class: (u32, u32, &'static str, u32),
-        usage: u32,
-        bpt: u32,
-        block: bool,
-    ) -> (H, H, u32, usize) {
-        let (w, h, format, levels) = class;
-        let c = self.arrays.entry(class).or_default();
-        if let Some(i) = c.chunks.iter().position(|ch| !ch.3.is_empty()) {
-            let layer = c.chunks[i].3.pop().unwrap();
-            let (t, v) = (c.chunks[i].0, c.chunks[i].1);
-            self.array_bytes.1 += level_bytes(w, h, levels, bpt, block);
-            return (t, v, layer, i);
-        }
-        // The first chunk: up to 4 layers, fewer for large textures (at most 1 MB of them, at
-        // least 1); then twice the last, up to 64.
-        let per = level_bytes(w, h, levels, bpt, block);
-        let first = ((1u64 << 20) / per.max(1)).clamp(1, 4) as u32;
-        let cap = c.chunks.last().map_or(first, |ch| (ch.2 * 2).min(64));
-        let t = self.rec.create(
-            K::Texture,
-            &format!(
-                r#"{{"w":{w},"h":{h},"d":{cap},"levels":{levels},"format":"{format}","dim":"2d","usage":{usage},"label":"d3d9 array {w}x{h} {format}"}}"#
-            ),
-        );
-        let v = self.rec.create(
-            K::View,
-            &format!(
-                r#"{{"tex":{t},"dim":"2d-array","mip":0,"mips":{levels},"layer":0,"layers":{cap}}}"#
-            ),
-        );
-        let c = self.arrays.get_mut(&class).unwrap();
-        c.chunks.push((t, v, cap, (1..cap).rev().collect()));
-        self.array_bytes.0 += per * cap as u64;
-        self.array_bytes.1 += per;
-        (t, v, 0, c.chunks.len() - 1)
-    }
-
     /// Upload part `i` of `owner` (a level, or a cube face's level) from guest memory.
     fn upload_level(&mut self, ctx: &Context, owner: u32, i: u32, po: &Object) {
         let t = &self.textures[&owner];
         let (h, upload, bpt, block, ty, levels) = (t.h, t.upload, t.bpt, t.block, t.ty, t.levels);
-        if upload != Upload::None && self.used_tex.contains(&h) {
-            if let Some(s) = self.stats.as_mut() {
+        if upload != Upload::None && self.core.used_tex.contains(&h) {
+            if let Some(s) = self.core.stats.as_mut() {
                 s.hazard_submits += 1;
             }
-            self.submit();
+            self.core.submit();
         }
         let t = &self.textures[&owner];
         let (level, layer) = if ty == 1 {
@@ -868,21 +531,21 @@ impl Gpu {
             Upload::Raw if block => {
                 let src = &mem[po.data..][..slice as usize];
                 let (bw, bh) = (w.div_ceil(4), hgt.div_ceil(4));
-                self.emit_bytes(
+                self.core.emit_bytes(
                     Op::WriteTexture,
                     &[h, level, layer, 0, 0, bw * 4, bh * 4, 1, pitch, bh],
                     src,
                 );
-                self.count_write(src.len());
+                self.core.count_write(src.len());
             }
             Upload::Raw => {
                 let src = &mem[po.data..][..(slice * depth) as usize];
-                self.emit_bytes(
+                self.core.emit_bytes(
                     Op::WriteTexture,
                     &[h, level, layer, 0, 0, w, hgt, depth, pitch, hgt],
                     src,
                 );
-                self.count_write(src.len());
+                self.core.count_write(src.len());
             }
             Upload::Convert(f) => {
                 let mut all = Vec::new();
@@ -897,12 +560,12 @@ impl Gpu {
                         all.extend_from_slice(&px);
                     }
                 }
-                self.emit_bytes(
+                self.core.emit_bytes(
                     Op::WriteTexture,
                     &[h, level, layer, 0, 0, w, hgt, depth, w * bpt, hgt],
                     &all,
                 );
-                self.count_write(all.len());
+                self.core.count_write(all.len());
             }
         }
     }
@@ -915,12 +578,12 @@ impl Gpu {
         let t = self.texture(ctx, st, owner)?;
         let th = t.h;
         let layer = layer + t.base;
-        self.used_tex.insert(th);
+        self.core.used_tex.insert(th);
         if let Some(&v) = self.att_views.get(&(owner, level, layer)) {
             return Some((v, owner));
         }
         let aspect = "";
-        let v = self.rec.create(
+        let v = self.core.rec.create(
             K::View,
             &format!(r#"{{"tex":{th},"dim":"2d","mip":{level},"mips":1,"layer":{layer},"layers":1{aspect}}}"#),
         );
@@ -977,7 +640,7 @@ impl Gpu {
                     let v = match self.depth_subst.get(&k) {
                         Some(&(_, v)) => v,
                         None => {
-                            let t = self.rec.create(
+                            let t = self.core.rec.create(
                                 K::Texture,
                                 &format!(
                                     r#"{{"w":{},"h":{},"d":1,"levels":1,"format":"{f}","dim":"2d","usage":{},"label":"depth stand-in"}}"#,
@@ -986,7 +649,7 @@ impl Gpu {
                                     TEX_USAGE_RENDER
                                 ),
                             );
-                            let v = self.rec.create(
+                            let v = self.core.rec.create(
                                 K::View,
                                 &format!(r#"{{"tex":{t},"dim":"2d","mip":0,"mips":1,"layer":0,"layers":1}}"#),
                             );
@@ -1002,8 +665,8 @@ impl Gpu {
         }
         let size = size?;
         key.size = size;
-        if self.cur.targets != Some(key) {
-            self.emit(
+        if self.core.cur.targets != Some(key) {
+            self.core.emit(
                 Op::Targets,
                 &[
                     size.0,
@@ -1017,7 +680,7 @@ impl Gpu {
             );
             // The page sets its last pass state again in the new pass (webgpu.ts restore), so
             // what is known here still holds.
-            self.cur.targets = Some(key);
+            self.core.cur.targets = Some(key);
         }
         Some((size, formats, dformat, owners))
     }
@@ -1051,9 +714,9 @@ impl Gpu {
             (2.0 * (fx - x as f32) + fw.max(1.0) - cw + 1.0) / cw,
             (ch - fh.max(1.0) - 2.0 * (fy - y as f32) - 1.0) / ch,
         ];
-        if self.cur.viewport != Some(vp) {
-            self.emit(Op::Viewport, &vp);
-            self.cur.viewport = Some(vp);
+        if self.core.cur.viewport != Some(vp) {
+            self.core.emit(Op::Viewport, &vp);
+            self.core.cur.viewport = Some(vp);
         }
         let sc = match k.scissor {
             Some([l, t, r, b]) => {
@@ -1065,9 +728,9 @@ impl Gpu {
             }
             None => [0, 0, sw, sh],
         };
-        if self.cur.scissor != Some(sc) {
-            self.emit(Op::Scissor, &sc);
-            self.cur.scissor = Some(sc);
+        if self.core.cur.scissor != Some(sc) {
+            self.core.emit(Op::Scissor, &sc);
+            self.core.cur.scissor = Some(sc);
         }
     }
 
@@ -1170,52 +833,12 @@ impl Gpu {
             ModKey::FfpVs(..) => "ffp vs".into(),
             ModKey::FfpPs(..) => "ffp ps".into(),
         };
-        let h = self.rec.create(
+        let h = self.core.rec.create(
             K::Shader,
             &format!(r#"{{"label":"{label}","code":{}}}"#, json_str(&code)),
         );
         self.modules.insert(key, Module { h, ..m });
         self.modules.get(&key)
-    }
-
-    /// The pipeline layout for a pixel stage's sampler signature (group 1's layout).
-    fn layout(&mut self, sig: &Sig) -> (H, H) {
-        if let Some(&l) = self.layouts.get(sig) {
-            return l;
-        }
-        let bgl = if sig.is_empty() {
-            0
-        } else {
-            let mut e = String::new();
-            for &(slot, dim, filt) in sig {
-                let vd = ["2d", "cube", "3d", "2d-array"][dim as usize];
-                let st = if filt { "float" } else { "unfilterable-float" };
-                let sm = if filt { "filtering" } else { "non-filtering" };
-                if !e.is_empty() {
-                    e.push(',');
-                }
-                let _ = write!(
-                    e,
-                    r#"[{},"texture",2,"{vd}","{st}"],[{},"sampler",2,"{sm}"]"#,
-                    2 * slot,
-                    2 * slot + 1
-                );
-            }
-            self.rec.create(
-                K::BindGroupLayout,
-                &format!(r#"{{"label":"d3d9 textures","entries":[{e}]}}"#),
-            )
-        };
-        let groups = if bgl == 0 {
-            format!("[{}]", self.bgl0)
-        } else {
-            format!("[{},{bgl}]", self.bgl0)
-        };
-        let pl = self
-            .rec
-            .create(K::PipelineLayout, &format!(r#"{{"groups":{groups}}}"#));
-        self.layouts.insert(sig.clone(), (bgl, pl));
-        (bgl, pl)
     }
 
     fn pipeline(&mut self, k: PipeKey) -> H {
@@ -1356,7 +979,7 @@ impl Gpu {
             r#"{{"layout":{},"vs":{},"fs":{},"buffers":[{bufs}],"topology":"{topo}"{strip},"cull":"{cull}","depth":{depth},"targets":[{targets}]}}"#,
             k.layout, k.vs, k.ps
         );
-        let p = self.rec.create(K::Pipeline, &json);
+        let p = self.core.rec.create(K::Pipeline, &json);
         self.pipelines.insert(k, p);
         p
     }
@@ -1389,7 +1012,7 @@ impl Gpu {
         } else {
             (s[ss::MAXMIPLEVEL] as f32, 32.0)
         };
-        let h = self.rec.create(
+        let h = self.core.rec.create(
             K::Sampler,
             &format!(
                 r#"{{"mag":"{}","min":"{}","mip":"{}","u":"{}","v":"{}","w":"{}","lodMin":{lmin},"lodMax":{lmax}}}"#,
@@ -1423,17 +1046,17 @@ impl Gpu {
         let h = match self.buffers.get(&obj) {
             Some(&(h, _)) => {
                 if std::mem::take(&mut o.discarded) {
-                    self.emit(Op::Discard, &[h]);
+                    self.core.emit(Op::Discard, &[h]);
                     // A fresh buffer on the page: what earlier draws read is elsewhere, and it
                     // has to be bound again (the page binds buffers, not handles).
-                    self.drawn.remove(&h);
-                    for v in self.cur.vbs.iter_mut() {
+                    self.core.drawn.remove(&h);
+                    for v in self.core.cur.vbs.iter_mut() {
                         if v.is_some_and(|v| v.0 == h) {
                             *v = None;
                         }
                     }
-                    if self.cur.ib.is_some_and(|i| i.0 == h) {
-                        self.cur.ib = None;
+                    if self.core.cur.ib.is_some_and(|i| i.0 == h) {
+                        self.core.cur.ib = None;
                     }
                 }
                 let (lo, hi) = (
@@ -1460,7 +1083,7 @@ impl Gpu {
             }
             None => {
                 let usage = BUF_COPY_DST | if index { BUF_INDEX } else { BUF_VERTEX };
-                let h = self.rec.create(
+                let h = self.core.rec.create(
                     K::Buffer,
                     &format!(r#"{{"size":{size4},"usage":{usage},"label":"d3d9 {obj:#x}"}}"#),
                 );
@@ -1476,20 +1099,20 @@ impl Gpu {
         // DISCARD or NOOVERWRITE, e.g. one quad's vertices rewritten for the next pass) would
         // reach that draw too: writes land before the frame's commands run. Submit first.
         if !writes.is_empty()
-            && let Some(r) = self.drawn.get(&h)
+            && let Some(r) = self.core.drawn.get(&h)
             && writes
                 .iter()
                 .any(|&(a, b)| r.iter().any(|&(x, y)| a < y && x < b))
         {
-            self.submit();
-            if let Some(s) = self.stats.as_mut() {
+            self.core.submit();
+            if let Some(s) = self.core.stats.as_mut() {
                 s.hazard_submits += 1;
             }
         }
         // What this draw reads.
         let (lo, hi) = (need.0.min(size4), need.0.saturating_add(need.1).min(size4));
         if lo < hi {
-            let r = self.drawn.entry(h).or_default();
+            let r = self.core.drawn.entry(h).or_default();
             if let Some(l) = r.last_mut()
                 && l.1 == lo
             {
@@ -1512,8 +1135,8 @@ impl Gpu {
                 continue;
             }
             let bytes = &ctx.memory[data + a4..][..(b4 - a4) as usize];
-            self.emit_bytes(Op::WriteBuffer, &[h, a4], bytes);
-            if let Some(s) = self.stats.as_mut() {
+            self.core.emit_bytes(Op::WriteBuffer, &[h, a4], bytes);
+            if let Some(s) = self.core.stats.as_mut() {
                 s.writes += 1;
                 s.write_bytes += bytes.len() as u64;
             }
@@ -1521,70 +1144,15 @@ impl Gpu {
         Some(h)
     }
 
-    /// Copy bytes into the frame's scratch buffer (word-aligned): their offset there.
-    fn scratch(&mut self, bytes: &[u8], align: usize) -> Option<u32> {
-        let at = self.scratch.len().div_ceil(align.max(4)) * align.max(4);
-        if at + bytes.len() > SCRATCH_BYTES as usize {
-            return None;
-        }
-        self.scratch.resize(at, 0);
-        self.scratch.extend_from_slice(bytes);
-        while self.scratch.len() % 4 != 0 {
-            self.scratch.push(0);
-        }
-        Some(at as u32)
-    }
-
-    fn set_vb(&mut self, slot: usize, h: H, offset: u32) {
-        if self.cur.vbs[slot] != Some((h, offset)) {
-            // (Through emit: a pending merged run draws with the buffers it was gathered with.)
-            self.emit(Op::SetVertexBuffer, &[slot as u32, h, offset]);
-            self.cur.vbs[slot] = Some((h, offset));
-            if let Some(s) = self.stats.as_mut() {
-                s.vbs += 1;
-            }
-        }
-    }
-
-    fn set_ib(&mut self, h: H, wide: bool, offset: u32) {
-        let k = (h, wide as u32, offset);
-        if self.cur.ib != Some(k) {
-            self.emit(Op::SetIndexBuffer, &[h, wide as u32, offset]);
-            self.cur.ib = Some(k);
-            if let Some(s) = self.stats.as_mut() {
-                s.ibs += 1;
-            }
-        }
-    }
-
-    /// Append a block to the frame's blocks (or reuse the last of its stage): its base.
-    fn block(&mut self, b: Vec<[u32; 4]>, vertex: bool) -> u32 {
-        let last = if vertex { &self.last_vs } else { &self.last_ps };
-        if last.1 != u32::MAX && last.0 == b {
-            if let Some(s) = self.stats.as_mut() {
-                s.blocks_reused += 1;
-            }
-            return last.1;
-        }
-        let base = self.data.len() as u32;
-        self.data.extend_from_slice(&b);
-        if vertex {
-            self.last_vs = (b, base);
-        } else {
-            self.last_ps = (b, base);
-        }
-        base
-    }
-
     // ---- Draws.
 
     fn draw(&mut self, ctx: &Context, st: &mut State, d: &Draw) {
         // Room for this draw's blocks, header and scratch, or submit first.
-        if self.data.len() * 16 + 16384 > DATA_BYTES as usize
-            || self.hd.len() * 16 + 16 > HD_BYTES as usize
-            || self.scratch.len() + (1 << 20) > SCRATCH_BYTES as usize
+        if self.core.data.len() * 16 + 16384 > DATA_BYTES as usize
+            || self.core.hd.len() * 16 + 16 > HD_BYTES as usize
+            || self.core.scratch.len() + (1 << 20) > SCRATCH_BYTES as usize
         {
-            self.submit();
+            self.core.submit();
         }
         let Some((size, colors, dformat, owners)) =
             self.targets(ctx, st, st.render_targets, st.depth_stencil)
@@ -1749,7 +1317,7 @@ impl Gpu {
                             tx.width, tx.height, tx.format, levels, tx.ty
                         );
                     }
-                    self.used_tex.insert(th);
+                    self.core.used_tex.insert(th);
                     let smp = self.sampler(&sstate, levels, filt);
                     chosen = Some((view, smp, filt));
                 }
@@ -1761,12 +1329,12 @@ impl Gpu {
             sig.push((n as u8, dim, filt));
             entries.push((view, smp));
         }
-        let (bgl, layout) = self.layout(&sig);
+        let (bgl, layout) = self.core.layout(&sig);
         let bg1 = if bgl == 0 {
             0
         } else {
             let k = (bgl, entries);
-            match self.bind_groups.get(&k) {
+            match self.core.bind_groups.get(&k) {
                 Some(&b) => b,
                 None => {
                     let mut e = String::new();
@@ -1783,11 +1351,11 @@ impl Gpu {
                             k.1[i].1
                         );
                     }
-                    let b = self.rec.create(
+                    let b = self.core.rec.create(
                         K::BindGroup,
                         &format!(r#"{{"layout":{bgl},"entries":[{e}]}}"#),
                     );
-                    self.bind_groups.insert(k, b);
+                    self.core.bind_groups.insert(k, b);
                     b
                 }
             }
@@ -1807,7 +1375,7 @@ impl Gpu {
         streams.sort_unstable();
         streams.dedup();
         if streams.len() > 8 {
-            self.warn_once("more than 8 vertex streams".into());
+            self.core.warn_once("more than 8 vertex streams".into());
             return;
         }
         let mut strides = Vec::new();
@@ -1820,7 +1388,8 @@ impl Gpu {
             strides.push(stride);
         }
         if strides.iter().any(|s| s % 4 != 0) {
-            self.warn_once(format!("vertex stride not a multiple of 4: {strides:?}"));
+            self.core
+                .warn_once(format!("vertex stride not a multiple of 4: {strides:?}"));
             return;
         }
         let mut attrs: Vec<Attr> = Vec::new();
@@ -1828,7 +1397,8 @@ impl Gpu {
             let slot = streams.iter().position(|&s| s == e.stream).unwrap() as u8;
             let (f, _) = vertex_format(e.ty).unwrap();
             if e.offset % 4 != 0 && !f.contains("8x4") {
-                self.warn_once(format!("vertex element offset {} unaligned", e.offset));
+                self.core
+                    .warn_once(format!("vertex element offset {} unaligned", e.offset));
             }
             attrs.push((loc as u8, slot, f, e.offset));
         }
@@ -1880,7 +1450,7 @@ impl Gpu {
                 ) else {
                     return;
                 };
-                self.set_vb(slot, h, off);
+                self.core.set_vb(slot, h, off);
             }
             if let Some((start_index, _, _)) = d.indexed {
                 let ib = st.indices;
@@ -1890,7 +1460,7 @@ impl Gpu {
                 else {
                     return;
                 };
-                self.set_ib(h, wide, 0);
+                self.core.set_ib(h, wide, 0);
                 first_index = start_index;
                 if topology == 2 || topology == 4 {
                     strip_index = if wide { 2 } else { 1 };
@@ -1961,11 +1531,11 @@ impl Gpu {
                     return;
                 }
                 let bytes = ctx.memory.bytes[start..][..len].to_vec();
-                let Some(at) = self.scratch(&bytes, 4) else {
+                let Some(at) = self.core.scratch(&bytes, 4) else {
                     return;
                 };
-                let sh = self.scratch_buf;
-                self.set_vb(slot, sh, at);
+                let sh = self.core.scratch_buf;
+                self.core.set_vb(slot, sh, at);
             }
             // Indices rebased to the copied range, fans unrolled to lists.
             let rebase = |v: u32| v.wrapping_sub(min);
@@ -1982,12 +1552,12 @@ impl Gpu {
             base_vertex = 0;
             if let Some(list) = list {
                 let bytes: Vec<u8> = list.iter().flat_map(|v| v.to_le_bytes()).collect();
-                let Some(at) = self.scratch(&bytes, 4) else {
+                let Some(at) = self.core.scratch(&bytes, 4) else {
                     return;
                 };
-                let sh = self.scratch_buf;
+                let sh = self.core.scratch_buf;
                 wide = true;
-                self.set_ib(sh, true, at);
+                self.core.set_ib(sh, true, at);
                 count = list.len() as u32;
                 first_index = 0;
                 if topology == 2 || topology == 4 {
@@ -2018,38 +1588,38 @@ impl Gpu {
             layout,
         };
         let p = self.pipeline(pk);
-        if self.cur.pipeline != p {
-            self.emit(Op::SetPipeline, &[p]);
-            self.cur.pipeline = p;
-            if let Some(s) = self.stats.as_mut() {
+        if self.core.cur.pipeline != p {
+            self.core.emit(Op::SetPipeline, &[p]);
+            self.core.cur.pipeline = p;
+            if let Some(s) = self.core.stats.as_mut() {
                 s.pipelines += 1;
             }
         }
-        if bg1 != 0 && self.cur.bg1 != bg1 {
-            self.emit(Op::SetBindGroup, &[1, bg1]);
-            self.cur.bg1 = bg1;
-            if let Some(s) = self.stats.as_mut() {
+        if bg1 != 0 && self.core.cur.bg1 != bg1 {
+            self.core.emit(Op::SetBindGroup, &[1, bg1]);
+            self.core.cur.bg1 = bg1;
+            if let Some(s) = self.core.stats.as_mut() {
                 s.bind_groups += 1;
             }
         }
-        if self.cur.bg1 == 0 && bg1 == 0 && self.cur.pipeline == p {
+        if self.core.cur.bg1 == 0 && bg1 == 0 && self.core.cur.pipeline == p {
             // (group 1 unused by this layout.)
         }
         // Pass state.
         let full = pipeline::pipeline_key(st);
         if let Some(stc) = full.stencil
             && dformat.is_some_and(|f| f.contains("stencil"))
-            && self.cur.stencil_ref != Some(stc.reference & 0xff)
+            && self.core.cur.stencil_ref != Some(stc.reference & 0xff)
         {
-            self.emit(Op::StencilRef, &[stc.reference & 0xff]);
-            self.cur.stencil_ref = Some(stc.reference & 0xff);
+            self.core.emit(Op::StencilRef, &[stc.reference & 0xff]);
+            self.core.cur.stencil_ref = Some(stc.reference & 0xff);
         }
         if let Some(b) = full.blend
             && matches!(b.src, 14 | 15) | matches!(b.dst, 14 | 15)
-            && self.cur.blend != Some(b.factor)
+            && self.core.cur.blend != Some(b.factor)
         {
             let c = gl::color(b.factor);
-            self.emit(
+            self.core.emit(
                 Op::BlendConstant,
                 &[
                     c[0].to_bits(),
@@ -2058,19 +1628,19 @@ impl Gpu {
                     c[3].to_bits(),
                 ],
             );
-            self.cur.blend = Some(b.factor);
+            self.core.cur.blend = Some(b.factor);
         }
 
         // Constants.
         let vb = self.vs_block(st, vs_key, vs_size, &vs_layout);
         let pb = self.ps_block(st, ps_key, ps_size, &ps_layout);
-        let vbase = self.block(vb, true);
-        let pbase = self.block(pb, false);
-        let did = self.hd.len() as u32;
-        self.hd.push([vbase, pbase, 0, 0]);
+        let vbase = self.core.block(vb, true);
+        let pbase = self.core.block(pb, false);
+        let did = self.core.hd.len() as u32;
+        self.core.hd.push([vbase, pbase, 0, 0]);
 
         if dump {
-            let t = self.cur.targets.unwrap_or_default();
+            let t = self.core.cur.targets.unwrap_or_default();
             log::info!(
                 "keydump f={} own={:x} vp={:?} pf={:?} fvf={:x} vs={:x} ps={:x} rt={}x{}:{:?}:{} pl={p} bg={bg1} vb={:?} ib={:?} tex={tex_info} smp={:?} blend={} z={}",
                 st.frames,
@@ -2084,14 +1654,16 @@ impl Gpu {
                 t.size.1,
                 colors,
                 t.depth,
-                self.cur
+                self.core
+                    .cur
                     .vbs
                     .iter()
                     .flatten()
                     .map(|v| v.0)
                     .collect::<Vec<_>>(),
-                self.cur.ib.map(|i| i.0),
-                self.bind_groups
+                self.core.cur.ib.map(|i| i.0),
+                self.core
+                    .bind_groups
                     .iter()
                     .find(|(_, b)| **b == bg1)
                     .map(|(k, _)| k.1.iter().map(|e| e.1).collect::<Vec<_>>())
@@ -2100,32 +1672,19 @@ impl Gpu {
                 full.depth.func.is_some(),
             );
         }
-        if let Some(s) = self.stats.as_mut() {
+        if let Some(s) = self.core.stats.as_mut() {
             s.draws += 1;
         }
-        let mergeable = self.merge
+        let mergeable = self.core.merge
             && direct
             && topology == 3
             && d.indexed.is_some_and(|(_, _, num)| num != 0)
             && base_vertex >= 0;
         if mergeable {
-            let key = RunKey {
-                targets: self.cur.targets,
-                pipeline: self.cur.pipeline,
-                bg1: self.cur.bg1,
-                vbs: self.cur.vbs,
-                ib: self.cur.ib,
-                viewport: self.cur.viewport,
-                scissor: self.cur.scissor,
-                stencil_ref: self.cur.stencil_ref,
-                blend: self.cur.blend,
-            };
             // This draw's indices, absolute (the guest may rewrite them before the run is drawn).
             let ib = &st.objects[&st.indices];
             let isz = if wide { 4 } else { 2 };
             let src = &ctx.memory[ib.data + first_index * isz..][..(count * isz) as usize];
-            // The vertices it reads, from its indices (the declared range may be loose): a run's
-            // draws read increasing, disjoint ranges, which the vertex stage tells apart.
             let abs: Vec<u32> = src
                 .chunks_exact(isz as usize)
                 .map(|c| {
@@ -2137,82 +1696,23 @@ impl Gpu {
                     v.wrapping_add(base_vertex as u32)
                 })
                 .collect();
-            let first_vertex = abs.iter().copied().min().unwrap_or(0);
-            let last = abs.iter().copied().max().unwrap_or(0);
-            // Where this draw's range would go among the run's, if disjoint from them.
-            let slot = self.run.as_ref().and_then(|r| {
-                if r.key != key || r.indices.len() + count as usize > 1 << 18 {
-                    return None;
-                }
-                let i = r.ranges.partition_point(|&(a, _)| a < first_vertex);
-                let after_prev = i == 0 || r.ranges[i - 1].1 < first_vertex;
-                let before_next = i == r.ranges.len() || last < r.ranges[i].0;
-                (after_prev && before_next).then_some(i)
-            });
-            if slot.is_none() {
-                let prev = self
-                    .run
-                    .as_ref()
-                    .map(|r| r.key.clone())
-                    .or(self.last_run.take());
-                if let (Some(k), Some(s)) = (prev, self.stats.as_mut()) {
-                    let k = &k;
-                    let diff = [
-                        k.targets != key.targets,
-                        k.pipeline != key.pipeline,
-                        k.bg1 != key.bg1,
-                        k.vbs != key.vbs,
-                        k.ib != key.ib,
-                        k.viewport != key.viewport,
-                        k.scissor != key.scissor,
-                        k.stencil_ref != key.stencil_ref,
-                        k.blend != key.blend,
-                    ];
-                    if diff.iter().any(|&d| d) {
-                        for (i, d) in diff.iter().enumerate() {
-                            s.breaks[2 + i] += *d as u64;
-                        }
-                    } else {
-                        s.breaks[1] += 1;
-                    }
-                }
-                self.flush_run();
-                self.run = Some(Run {
-                    key,
-                    draws: Vec::new(),
-                    indices: Vec::new(),
-                    ranges: Vec::new(),
-                });
-            }
-            let r = self.run.as_mut().unwrap();
-            r.indices.extend_from_slice(&abs);
-            r.draws
-                .push((count, first_index, base_vertex, first_vertex, did));
-            r.ranges.insert(slot.unwrap_or(0), (first_vertex, last));
+            self.core
+                .queue_indexed(&abs, count, first_index, base_vertex, did);
             return;
         }
-        self.last_run = None;
-        if let Some(s) = self.stats.as_mut() {
-            s.calls += 1;
-            if self.merge {
-                s.breaks[0] += 1;
-            }
-        }
         if is_indexed {
-            self.emit(
-                Op::DrawIndexed,
-                &[count, 1, first_index, base_vertex as u32, did],
-            );
+            self.core
+                .draw_now(true, count, first_index, base_vertex, did);
         } else {
             let first = if direct { d.start.max(0) as u32 } else { 0 };
-            self.emit(Op::Draw, &[count, 1, first, did]);
+            self.core.draw_now(false, count, first, 0, did);
         }
         let _ = wide;
     }
 
     /// Whether stage `i`'s texture is a layer of an array (THESEUS_D3D9_TEXARRAY).
     fn arrayed_stage(&mut self, ctx: &Context, st: &mut State, i: usize) -> bool {
-        if !self.texarray {
+        if !self.core.texarray {
             return false;
         }
         let t = st.textures.get(&(i as u32)).copied().unwrap_or(0);
@@ -2358,7 +1858,7 @@ impl Gpu {
             _ => None,
         };
         if let Some(row) = row
-            && self.texarray
+            && self.core.texarray
         {
             for n in 0..16usize {
                 let t = st.textures.get(&(n as u32)).copied().unwrap_or(0);
@@ -2417,68 +1917,6 @@ impl Gpu {
         }
         b
     }
-
-    fn count_frame(&mut self) {
-        let Some(s) = self.stats.as_mut() else {
-            return;
-        };
-        s.frames += 1;
-        if s.frames < 300 {
-            return;
-        }
-        let words = self.rec.words.take();
-        let now = host::host().time_ns();
-        let n = s.frames as f64;
-        log::info!(
-            "d3d9 WebGPU stats: {:.1} draws/frame in {:.1} draw calls ({:.1} merged, {:.1} hazard submits); per frame: {:.1} setPipeline, {:.1} setBindGroup, {:.1} setVertexBuffer, {:.1} setIndexBuffer, {:.1} writes ({:.1} KB), {:.1} KB of constant blocks ({:.1} blocks reused), {:.1} KB of commands; frame {:.2} ms",
-            s.draws as f64 / n,
-            s.calls as f64 / n,
-            s.merged as f64 / n,
-            s.hazard_submits as f64 / n,
-            s.pipelines as f64 / n,
-            s.bind_groups as f64 / n,
-            s.vbs as f64 / n,
-            s.ibs as f64 / n,
-            s.writes as f64 / n,
-            s.write_bytes as f64 / n / 1024.0,
-            s.data_bytes as f64 / n / 1024.0,
-            s.blocks_reused as f64 / n,
-            (words * 4) as f64 / n / 1024.0,
-            (now - s.since) as f64 / n / 1e6,
-        );
-        if self.merge {
-            let b = s.breaks.map(|v| v as f64 / n);
-            log::info!(
-                "d3d9 WebGPU merge breaks per frame: {:.1} not mergeable, {:.1} vertices before the run's; key: targets {:.1}, pipeline {:.1}, textures {:.1}, vertex buffers {:.1}, index buffer {:.1}, viewport {:.1}, scissor {:.1}, stencil ref {:.1}, blend factor {:.1}",
-                b[0],
-                b[1],
-                b[2],
-                b[3],
-                b[4],
-                b[5],
-                b[6],
-                b[7],
-                b[8],
-                b[9],
-                b[10]
-            );
-        }
-        if self.texarray {
-            let (all, used) = self.array_bytes;
-            log::info!(
-                "d3d9 WebGPU texture arrays: {} classes, {} chunks, {:.1} MB allocated for {:.1} MB of layers in use ({:.1} MB overhead)",
-                self.arrays.len(),
-                self.arrays.values().map(|c| c.chunks.len()).sum::<usize>(),
-                all as f64 / 1048576.0,
-                used as f64 / 1048576.0,
-                (all - used) as f64 / 1048576.0,
-            );
-        }
-        *s = Stats {
-            since: now,
-            ..Default::default()
-        };
-    }
 }
 
 /// THESEUS_D3D9_KEYDUMP=<frame>: log every draw's run key (targets, pipeline, bind group, buffers,
@@ -2500,25 +1938,6 @@ fn fog_param(st: &State) -> [f32; 4] {
     [fs, fe, fd, inv]
 }
 
-/// The bytes of a 2D texture's levels.
-fn level_bytes(w: u32, h: u32, levels: u32, bpt: u32, block: bool) -> u64 {
-    (0..levels)
-        .map(|l| {
-            let (lw, lh) = ((w >> l).max(1), (h >> l).max(1));
-            if block {
-                (lw.div_ceil(4) * lh.div_ceil(4) * bpt) as u64
-            } else {
-                (lw * lh * bpt) as u64
-            }
-        })
-        .sum()
-}
-
-fn words_bytes(w: &[[u32; 4]]) -> &[u8] {
-    // Safety: plain words.
-    unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 16) }
-}
-
 impl Backend for WebGpu {
     fn init(_thread: u32, width: u32, height: u32) {
         let mut g = GPU.lock().unwrap();
@@ -2531,7 +1950,7 @@ impl Backend for WebGpu {
     fn forget(this: u32) {
         with(|g| {
             if let Some((h, _)) = g.buffers.remove(&this) {
-                g.emit(Op::Destroy, &[h]);
+                g.core.emit(Op::Destroy, &[h]);
             }
             g.decls.remove(&this);
             g.vs_dcls.remove(&this);
@@ -2539,10 +1958,11 @@ impl Backend for WebGpu {
                 if t.arrayed {
                     // A layer of a shared array: free it (the array and its view stay).
                     if let Some((class, i)) = g.array_of.remove(&this)
-                        && let Some(c) = g.arrays.get_mut(&class)
+                        && let Some(c) = g.core.arrays.get_mut(&class)
                     {
                         c.chunks[i].3.push(t.base);
-                        g.array_bytes.1 -= level_bytes(t.width, t.height, t.levels, t.bpt, t.block);
+                        g.core.array_bytes.1 -=
+                            level_bytes(t.width, t.height, t.levels, t.bpt, t.block);
                     }
                     // Views of its layer drawn into (StretchRect): dropped with their bind groups.
                     let mut dead = Vec::new();
@@ -2555,9 +1975,9 @@ impl Backend for WebGpu {
                         }
                     });
                     for v in dead {
-                        g.emit(Op::Destroy, &[v]);
+                        g.core.emit(Op::Destroy, &[v]);
                     }
-                    g.cur.targets = None;
+                    g.core.cur.targets = None;
                     return;
                 }
                 let mut dead = vec![t.view];
@@ -2570,14 +1990,15 @@ impl Backend for WebGpu {
                     }
                 });
                 let gone: Vec<_> = g
+                    .core
                     .bind_groups
                     .keys()
                     .filter(|k| k.1.iter().any(|e| dead.contains(&e.0)))
                     .cloned()
                     .collect();
                 for k in gone {
-                    if let Some(b) = g.bind_groups.remove(&k) {
-                        g.emit(Op::Destroy, &[b]);
+                    if let Some(b) = g.core.bind_groups.remove(&k) {
+                        g.core.emit(Op::Destroy, &[b]);
                     }
                 }
                 let subst: Vec<_> = g
@@ -2588,16 +2009,16 @@ impl Backend for WebGpu {
                     .collect();
                 for k in subst {
                     if let Some((t, v)) = g.depth_subst.remove(&k) {
-                        g.emit(Op::Destroy, &[v]);
-                        g.emit(Op::Destroy, &[t]);
+                        g.core.emit(Op::Destroy, &[v]);
+                        g.core.emit(Op::Destroy, &[t]);
                     }
                 }
                 for v in dead {
-                    g.emit(Op::Destroy, &[v]);
+                    g.core.emit(Op::Destroy, &[v]);
                 }
-                g.emit(Op::Destroy, &[t.h]);
+                g.core.emit(Op::Destroy, &[t.h]);
                 // Its views may have been the targets: they're named anew when used.
-                g.cur.targets = None;
+                g.core.cur.targets = None;
             }
             let gone: Vec<_> = g
                 .modules
@@ -2675,7 +2096,7 @@ impl Backend for WebGpu {
                 } else {
                     (l as u32, t as u32, (rr - l) as u32, (b - t) as u32)
                 };
-                g.emit(
+                g.core.emit(
                     Op::Clear,
                     &[
                         flags,
@@ -2717,7 +2138,7 @@ impl Backend for WebGpu {
                 } else {
                     (l as u32, t as u32, (rr - l) as u32, (b - t) as u32)
                 };
-                g.emit(
+                g.core.emit(
                     Op::Clear,
                     &[
                         1,
@@ -2751,7 +2172,8 @@ impl Backend for WebGpu {
         with(|g| {
             let depth = |o: Option<&Object>| o.is_some_and(|o| o.usage & 2 != 0);
             if depth(st.objects.get(&src)) || depth(st.objects.get(&dst)) {
-                g.warn_once("StretchRect of depth surfaces skipped".into());
+                g.core
+                    .warn_once("StretchRect of depth surfaces skipped".into());
                 return;
             }
             let Some((sv, sowner)) = g.attachment(ctx, st, src) else {
@@ -2781,7 +2203,7 @@ impl Backend for WebGpu {
                     gl::surface_place(st, dst).unwrap(),
                 );
                 let layer = |t: u32| if t >= 0x8515 { t - 0x8515 } else { 0 };
-                g.emit(
+                g.core.emit(
                     Op::CopyTexture,
                     &[
                         st_.h,
@@ -2800,7 +2222,7 @@ impl Backend for WebGpu {
                 );
             } else {
                 let w = |v: i32| v as u32;
-                g.emit(
+                g.core.emit(
                     Op::Blit,
                     &[
                         sv,
@@ -2831,8 +2253,8 @@ impl Backend for WebGpu {
             }
             let (h, f) = (t.h, t.format);
             let layer = if target >= 0x8515 { target - 0x8515 } else { 0 } + t.base;
-            g.submit();
-            g.emit(
+            g.core.submit();
+            g.core.emit(
                 Op::ReadTexture,
                 &[
                     h,
@@ -2844,8 +2266,8 @@ impl Backend for WebGpu {
                     px.as_mut_ptr() as u32,
                 ],
             );
-            g.flush_run();
-            g.rec.sync();
+            g.core.flush_run();
+            g.core.rec.sync();
             Some(f)
         })??;
         if fmt_ == "bgra8unorm" {
@@ -2886,12 +2308,12 @@ impl Backend for WebGpu {
             };
             let t = &g.textures[&owner];
             let (w, h) = (t.width, t.height);
-            g.flush_data();
-            g.emit(Op::Present, &[v, w, h]);
-            g.drawn.clear();
-            g.count_frame();
-            g.flush_run();
-            g.rec.send(true);
+            g.core.flush_data();
+            g.core.emit(Op::Present, &[v, w, h]);
+            g.core.drawn.clear();
+            g.core.count_frame();
+            g.core.flush_run();
+            g.core.rec.send(true);
         });
         None
     }
