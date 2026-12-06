@@ -2844,6 +2844,36 @@ pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
     }
     let (pitch, _) = super::image_size(dst.format, dst.width, dst.height);
     let bpp = super::format_block(dst.format).1;
+    // 16-bit render targets (DirectDraw's 16-bit display modes, d3d6) are packed back.
+    use format::fmt;
+    let pack16: Option<fn(&[u8]) -> u16> = match dst.format {
+        fmt::R5G6B5 => {
+            Some(|s| (s[0] as u16 >> 3) << 11 | (s[1] as u16 >> 2) << 5 | s[2] as u16 >> 3)
+        }
+        fmt::X1R5G5B5 | fmt::A1R5G5B5 => Some(|s| {
+            (s[3] as u16 >> 7) << 15
+                | (s[0] as u16 >> 3) << 10
+                | (s[1] as u16 >> 3) << 5
+                | s[2] as u16 >> 3
+        }),
+        fmt::A4R4G4B4 | fmt::X4R4G4B4 => Some(|s| {
+            (s[3] as u16 >> 4) << 12
+                | (s[0] as u16 >> 4) << 8
+                | (s[1] as u16 >> 4) << 4
+                | s[2] as u16 >> 4
+        }),
+        _ => None,
+    };
+    if let Some(pack) = pack16 {
+        for y in 0..o.height.min(dst.height) {
+            for x in 0..o.width.min(dst.width) {
+                let s = &px[((y * o.width + x) * 4) as usize..][..4];
+                ctx.memory
+                    .write::<u16>(dst.data + y * pitch + x * 2, pack(s));
+            }
+        }
+        return;
+    }
     if bpp != 4 {
         return;
     }

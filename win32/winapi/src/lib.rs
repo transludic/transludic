@@ -39,6 +39,7 @@ pub mod comdlg32;
 pub mod crash;
 pub mod crtdll;
 pub mod crypt32;
+pub mod d3d6;
 pub mod d3d9;
 pub mod d3dx9_27;
 mod data_imports;
@@ -163,6 +164,23 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // a program that needs it lists it in a layer file (halo/halo.layer).
     ("d3d9", &["Direct3DCreate9"]),
     ("dinput8", &["DirectInput8Create"]),
+    // DirectDraw 4 and Direct3D 3 (DirectX 6) on the Direct3D 9 device (d3d6.rs): their COM
+    // methods under the pseudo-DLL "d3d6", which a layout opts into with "dynamic d3d6", so
+    // ddraw's importers keep their builtin numbering. The factories (d3d6::DirectDrawCreate,
+    // DirectDrawEnumerateA) are named in a program's layer file as ddraw's.
+    ("d3d6", d3d6::IDirectDraw::EXPORTS),
+    ("d3d6", d3d6::IDirectDraw4::EXPORTS),
+    ("d3d6", d3d6::IDirectDrawSurface4::EXPORTS),
+    ("d3d6", d3d6::IDirectDrawPalette::EXPORTS),
+    ("d3d6", d3d6::IDirectDrawClipper::EXPORTS),
+    ("d3d6", d3d6::IDirectDrawGammaControl::EXPORTS),
+    ("d3d6", d3d6::IDirect3D3::EXPORTS),
+    ("d3d6", d3d6::IDirect3DDevice3::EXPORTS),
+    ("d3d6", d3d6::IDirect3DViewport3::EXPORTS),
+    ("d3d6", d3d6::IDirect3DTexture2::EXPORTS),
+    ("d3d6", d3d6::IDirect3DVertexBuffer::EXPORTS),
+    ("d3d6", d3d6::IDirect3DMaterial3::EXPORTS),
+    ("d3d6", d3d6::IDirect3DLight::EXPORTS),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from

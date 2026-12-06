@@ -1,0 +1,1114 @@
+//! DirectDraw 4 and Direct3D 3 (the DirectX 6 interfaces: IDirectDraw4, IDirectDrawSurface4,
+//! IDirect3D3, IDirect3DDevice3, IDirect3DViewport3, IDirect3DTexture2, IDirect3DVertexBuffer),
+//! as a front end on the Direct3D 9 device (d3d9): one object model and one renderer (GL
+//! natively, WebGL 2 in the browser) for both.
+//!
+//! - A DirectDraw surface is a d3d9 object keyed by its interface pointer: the primary surface,
+//!   its back buffer and 3D-device surfaces are render targets (GL), a Z-buffer is a depth
+//!   stencil surface, a texture is a d3d9 texture (its mip levels its children), and other
+//!   surfaces live in guest memory. Direct3D 3's device state is d3d9's (`d3d9::State`):
+//!   render states, texture stage and sampler states (DirectX 6's texture stage states
+//!   13-21 are d3d9's sampler states), the viewport, the bound textures and render target.
+//! - Drawing: pre-transformed vertices (D3DFVF_XYZRHW, the TLVERTEX of the games of 1998-2000)
+//!   and untransformed ones through d3d9's fixed-function pipeline, from the program's memory
+//!   (DrawPrimitive) or a vertex buffer's.
+//! - Lock of a render target reads it back from GL when GL drew into it since the last read
+//!   (16-bit formats included); Unlock marks it written, and GL takes the guest copy at its
+//!   next use. Games of this era draw their 2D (menus, HUD, text) so, into the back buffer.
+//! - Blt: color and depth fills, copies between surfaces on the GPU when the destination is in
+//!   GL and no color key is involved, in guest memory otherwise.
+//! - Flip (or a Blt to the primary surface) presents.
+//!
+//! The interfaces' methods are dynamic exports of the pseudo-DLL "d3d6" (lib.rs
+//! DYNAMIC_EXPORTS; a program layout opts in with "dynamic d3d6"), so that ddraw's importers
+//! keep their builtin numbering. The factories (DirectDrawCreate, DirectDrawEnumerateA) are
+//! winapi::d3d6's; a program that loads ddraw.dll by name names them in its layer file as
+//! ddraw's dynamic exports (e.g. deusex-web thief/thief.layer). The Direct3D 7 half
+//! (IDirectDraw7/IDirectDrawSurface7, IDirect3D7/IDirect3DDevice7) can share the surface code
+//! here: its surface description is the same DDSURFACEDESC2.
+//!
+//! Semantics follow Wine's ddraw (LGPL; read, not linked). Interface layouts and argument
+//! counts are generated from Wine's include/ddraw.h and d3d.h (deusex-web hitmanbm/gen_com.py).
+
+#![allow(non_snake_case)]
+
+mod d3d;
+mod ddraw;
+
+pub use d3d::*;
+pub use ddraw::*;
+
+use std::collections::HashMap;
+
+use runtime::{Cont, Context};
+
+use crate::{
+    d3d9::{self, Kind, Object, backend, fmt},
+    kernel32,
+    locked_state::LockedState,
+};
+
+pub const DLL: &str = "d3d6";
+
+pub const DD_OK: u32 = 0;
+pub const DDERR_GENERIC: u32 = 0x8000_4005;
+pub const DDERR_INVALIDPARAMS: u32 = 0x8007_0057;
+pub const DDERR_UNSUPPORTED: u32 = 0x8000_4001;
+pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
+pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
+pub const DDERR_NOTLOCKED: u32 = 0x8876_0248;
+pub const DDERR_CANTCREATEDC: u32 = 0x8876_0219;
+pub const E_NOINTERFACE: u32 = 0x8000_4002;
+pub const E_NOTIMPL: u32 = 0x8000_4001;
+
+// DDSURFACEDESC(2) flags.
+pub const DDSD_CAPS: u32 = 1;
+pub const DDSD_HEIGHT: u32 = 2;
+pub const DDSD_WIDTH: u32 = 4;
+pub const DDSD_PITCH: u32 = 8;
+pub const DDSD_BACKBUFFERCOUNT: u32 = 0x20;
+pub const DDSD_LPSURFACE: u32 = 0x800;
+pub const DDSD_PIXELFORMAT: u32 = 0x1000;
+pub const DDSD_CKSRCBLT: u32 = 0x1_0000;
+pub const DDSD_MIPMAPCOUNT: u32 = 0x2_0000;
+pub const DDSD_REFRESHRATE: u32 = 0x4_0000;
+
+// DDSCAPS.
+pub const DDSCAPS_BACKBUFFER: u32 = 4;
+pub const DDSCAPS_COMPLEX: u32 = 8;
+pub const DDSCAPS_FLIP: u32 = 0x10;
+pub const DDSCAPS_FRONTBUFFER: u32 = 0x20;
+pub const DDSCAPS_OFFSCREENPLAIN: u32 = 0x40;
+pub const DDSCAPS_PRIMARYSURFACE: u32 = 0x200;
+pub const DDSCAPS_SYSTEMMEMORY: u32 = 0x800;
+pub const DDSCAPS_TEXTURE: u32 = 0x1000;
+pub const DDSCAPS_3DDEVICE: u32 = 0x2000;
+pub const DDSCAPS_VIDEOMEMORY: u32 = 0x4000;
+pub const DDSCAPS_VISIBLE: u32 = 0x8000;
+pub const DDSCAPS_ZBUFFER: u32 = 0x2_0000;
+pub const DDSCAPS_MIPMAP: u32 = 0x40_0000;
+pub const DDSCAPS_LOCALVIDMEM: u32 = 0x1000_0000;
+
+// DDPIXELFORMAT flags.
+pub const DDPF_ALPHAPIXELS: u32 = 1;
+pub const DDPF_FOURCC: u32 = 4;
+pub const DDPF_PALETTEINDEXED8: u32 = 0x20;
+pub const DDPF_RGB: u32 = 0x40;
+pub const DDPF_ZBUFFER: u32 = 0x400;
+pub const DDPF_STENCILBUFFER: u32 = 0x4000;
+
+// Lock flags.
+pub const DDLOCK_READONLY: u32 = 0x10;
+pub const DDLOCK_WRITEONLY: u32 = 0x20;
+
+/// D3DUSAGE_RENDERTARGET / DEPTHSTENCIL, D3DPOOL_DEFAULT (d3d9's).
+const USAGE_RT: u32 = 1;
+const USAGE_DS: u32 = 2;
+
+/// The display modes reported (EnumDisplayModes), each at 16 and 32 bits per pixel.
+const MODES: [(u32, u32); 5] = [
+    (640, 480),
+    (800, 600),
+    (1024, 768),
+    (1280, 960),
+    (1280, 1024),
+];
+
+/// A DirectDraw surface (keyed by its IDirectDrawSurface4 pointer).
+#[derive(Debug, Default, Clone)]
+pub struct Surf {
+    pub refs: u32,
+    /// DDSCAPS2 (caps, caps2).
+    pub caps: u32,
+    pub caps2: u32,
+    pub width: u32,
+    pub height: u32,
+    /// The d3d9 format of its pixels.
+    pub format: u32,
+    /// The d3d9 object holding its pixels (what Lock hands out and GL draws into): the
+    /// surface itself, or a texture's hidden level 0.
+    pub obj: u32,
+    /// Textures: the d3d9 texture to bind (the top level's surface).
+    pub tex: u32,
+    /// Attached surfaces (back buffer, Z-buffer, the next mip level), each holding a reference
+    /// while attached.
+    pub attached: Vec<u32>,
+    /// Created as part of another surface (a flipping chain's back buffer, a mip level): its
+    /// references count on that root, as in DirectDraw.
+    pub root: u32,
+    /// The source color key (low, high), if set.
+    pub ckey: Option<[u32; 2]>,
+    /// GL drew into it since its guest copy was last read back.
+    pub gl_newer: bool,
+    /// The flags of the current Lock (None: not locked).
+    pub lock: Option<u32>,
+    /// Its IDirect3DTexture2 and IDirectDrawGammaControl interfaces (0 until asked for).
+    pub tex2: u32,
+    pub gamma: u32,
+    /// The IDirectDrawPalette attached (8-bit surfaces).
+    pub palette: u32,
+}
+
+/// A viewport (IDirect3DViewport3): D3DVIEWPORT2's fields, and the background color.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Viewport {
+    pub refs: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub min_z: f32,
+    pub max_z: f32,
+    /// D3DVIEWPORT2's clip volume (dvClipX, dvClipY, dvClipWidth, dvClipHeight).
+    pub clip: [f32; 4],
+    pub set: bool,
+    /// The background material's handle (SetBackground): Clear's color.
+    pub background: u32,
+}
+
+/// A vertex buffer (IDirect3DVertexBuffer): its vertices in guest memory.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Vb {
+    pub refs: u32,
+    pub fvf: u32,
+    pub count: u32,
+    pub stride: u32,
+    pub data: u32,
+}
+
+#[derive(Default)]
+pub struct State {
+    /// IDirectDraw, IDirectDraw4, IDirect3D3 and IDirect3DDevice3 interface pointers (one
+    /// DirectDraw object; 0 until made), and the references held on each.
+    pub ddraw1: u32,
+    pub ddraw4: u32,
+    pub d3d3: u32,
+    pub device: u32,
+    pub refs: HashMap<u32, u32>,
+    pub surfaces: HashMap<u32, Surf>,
+    /// IDirect3DTexture2 and IDirectDrawGammaControl interface pointers, to their surface.
+    pub tex2: HashMap<u32, u32>,
+    pub gamma: HashMap<u32, u32>,
+    pub viewports: HashMap<u32, Viewport>,
+    pub vbs: HashMap<u32, Vb>,
+    /// IDirectDrawPalette pointers, to their 256 entries (PALETTEENTRY).
+    pub palettes: HashMap<u32, [[u8; 4]; 256]>,
+    pub clippers: HashMap<u32, u32>,
+    /// IDirect3DMaterial3 pointers (their handles too), to their D3DMATERIAL (20 dwords).
+    pub materials: HashMap<u32, [u32; 20]>,
+    /// IDirect3DLight pointers, to their D3DLIGHT2 (20 dwords; kept only).
+    pub lights: HashMap<u32, [u32; 20]>,
+    /// The display mode (width, height, bits per pixel), once set.
+    pub mode: Option<(u32, u32, u32)>,
+    /// The primary surface and the back buffer of its flipping chain.
+    pub primary: u32,
+    /// The device's viewports (AddViewport) and the current one.
+    pub device_viewports: Vec<u32>,
+    pub viewport: u32,
+    /// D3DRENDERSTATE_TEXTUREMAPBLEND, once the program sets it (Wine's legacy blending).
+    pub map_blend: Option<u32>,
+    /// D3DRENDERSTATE_TEXTUREHANDLE.
+    pub texture_handle: u32,
+    /// The gamma ramp (3 x 256 WORDs), if the program set one.
+    pub ramp: Option<Vec<u16>>,
+    /// The d3d9 device state is initialized (`ensure_device`).
+    pub device_ready: bool,
+}
+
+static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
+
+pub fn lock() -> LockedState<State> {
+    LockedState::from_or_init(&STATE, Default::default)
+}
+
+fn note(name: &'static str) {
+    crate::com::note(name);
+}
+
+fn heap_alloc(ctx: &mut Context, size: u32) -> u32 {
+    let a = kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, size.max(4));
+    ctx.memory[a..][..size as usize].fill(0);
+    a
+}
+
+fn heap_free(ctx: &mut Context, addr: u32) {
+    kernel32::lock().process_heap.free(&mut ctx.memory, addr);
+}
+
+/// The first dword of a GUID (enough to tell the interfaces apart here).
+fn iid(ctx: &Context, riid: u32) -> u32 {
+    if riid == 0 {
+        return 0;
+    }
+    ctx.memory.read::<u32>(riid)
+}
+
+pub const IID_IUNKNOWN: u32 = 0x0000_0000;
+pub const IID_IDIRECTDRAW: u32 = 0x6c14_db80;
+pub const IID_IDIRECTDRAW2: u32 = 0xb3a6_f3e0;
+pub const IID_IDIRECTDRAW4: u32 = 0x9c59_509a;
+pub const IID_IDIRECTDRAWSURFACE: u32 = 0x6c14_db81;
+pub const IID_IDIRECTDRAWSURFACE4: u32 = 0x0b2b_8630;
+pub const IID_IDIRECTDRAWGAMMACONTROL: u32 = 0x69c1_1c3e;
+pub const IID_IDIRECT3D3: u32 = 0xbb22_3240;
+pub const IID_IDIRECT3DTEXTURE2: u32 = 0x9328_1502;
+/// IID_IDirect3DHALDevice {84E63DE0-46AA-11CF-816F-0000C020156E}.
+pub const IID_HAL_DEVICE: [u8; 16] = [
+    0xe0, 0x3d, 0xe6, 0x84, 0xaa, 0x46, 0xcf, 0x11, 0x81, 0x6f, 0x00, 0x00, 0xc0, 0x20, 0x15, 0x6e,
+];
+
+/// Count a reference on a DirectDraw/Direct3D object (not a surface).
+fn obj_addref(this: u32) -> u32 {
+    let mut st = lock();
+    let r = st.refs.entry(this).or_insert(1);
+    *r += 1;
+    *r
+}
+
+fn obj_release(this: u32) -> u32 {
+    let mut st = lock();
+    let r = st.refs.entry(this).or_insert(1);
+    *r = r.saturating_sub(1);
+    *r
+}
+
+fn out_ptr(ctx: &mut Context, pp: u32, v: u32) {
+    if pp != 0 {
+        ctx.memory.write::<u32>(pp, v);
+    }
+}
+
+// ---- Pixel formats ----
+
+/// The d3d9 format of a DDPIXELFORMAT (at `pf` in guest memory), or None if unsupported.
+pub fn format_of_pf(ctx: &Context, pf: u32) -> Option<u32> {
+    let [_size, flags, fourcc, bits, r, _g, _b, a]: [u32; 8] = ctx.memory.read(pf);
+    if flags & DDPF_ZBUFFER != 0 {
+        // dwZBufferBitDepth, dwStencilBitDepth (where dwRBitMask is), dwZBitMask...
+        let stencil = r;
+        return Some(match bits {
+            16 => fmt::D16,
+            _ if stencil != 0 => fmt::D24S8,
+            _ => fmt::D24X8,
+        });
+    }
+    if flags & DDPF_FOURCC != 0 {
+        return Some(fourcc);
+    }
+    if flags & DDPF_PALETTEINDEXED8 != 0 {
+        return Some(fmt::P8);
+    }
+    let alpha = flags & DDPF_ALPHAPIXELS != 0 && a != 0;
+    Some(match (bits, r, alpha) {
+        (16, 0xf800, _) => fmt::R5G6B5,
+        (16, 0x7c00, true) => fmt::A1R5G5B5,
+        (16, 0x7c00, false) => fmt::X1R5G5B5,
+        (16, 0x0f00, true) => fmt::A4R4G4B4,
+        (16, 0x0f00, false) => fmt::X4R4G4B4,
+        (32, _, true) => fmt::A8R8G8B8,
+        (32, _, false) => fmt::X8R8G8B8,
+        (24, _, _) => fmt::R8G8B8,
+        (8, 0xe0, _) => fmt::R3G3B2,
+        _ => {
+            log::warn!("d3d6: pixel format bits {bits} r {r:#x} a {a:#x} flags {flags:#x}");
+            return None;
+        }
+    })
+}
+
+/// The DDPIXELFORMAT (8 dwords) of a d3d9 format.
+pub fn pf_of_format(format: u32) -> [u32; 8] {
+    let rgb = |bits, r, g, b, a: u32| {
+        let flags = DDPF_RGB | if a != 0 { DDPF_ALPHAPIXELS } else { 0 };
+        [32, flags, 0, bits, r, g, b, a]
+    };
+    match format {
+        fmt::R5G6B5 => rgb(16, 0xf800, 0x07e0, 0x001f, 0),
+        fmt::X1R5G5B5 => rgb(16, 0x7c00, 0x03e0, 0x001f, 0),
+        fmt::A1R5G5B5 => rgb(16, 0x7c00, 0x03e0, 0x001f, 0x8000),
+        fmt::A4R4G4B4 => rgb(16, 0x0f00, 0x00f0, 0x000f, 0xf000),
+        fmt::X4R4G4B4 => rgb(16, 0x0f00, 0x00f0, 0x000f, 0),
+        fmt::A8R8G8B8 => rgb(32, 0xff_0000, 0xff00, 0xff, 0xff00_0000),
+        fmt::X8R8G8B8 => rgb(32, 0xff_0000, 0xff00, 0xff, 0),
+        fmt::R8G8B8 => rgb(24, 0xff_0000, 0xff00, 0xff, 0),
+        fmt::R3G3B2 => rgb(8, 0xe0, 0x1c, 0x03, 0),
+        fmt::P8 => [32, DDPF_RGB | DDPF_PALETTEINDEXED8, 0, 8, 0, 0, 0, 0],
+        fmt::D16 => [32, DDPF_ZBUFFER, 0, 16, 0, 0xffff, 0, 0],
+        fmt::D24X8 => [32, DDPF_ZBUFFER, 0, 32, 0, 0xff_ffff, 0, 0],
+        fmt::D24S8 => [
+            32,
+            DDPF_ZBUFFER | DDPF_STENCILBUFFER,
+            0,
+            32,
+            8,
+            0xff_ffff,
+            0xff00_0000,
+            0,
+        ],
+        f => [32, DDPF_FOURCC, f, 0, 0, 0, 0, 0],
+    }
+}
+
+/// The format of the display at `bpp` bits per pixel.
+fn display_format(bpp: u32) -> u32 {
+    match bpp {
+        16 => fmt::R5G6B5,
+        8 => fmt::P8,
+        _ => fmt::X8R8G8B8,
+    }
+}
+
+/// A pixel of `format` (as stored in guest memory) as D3DCOLOR (A8R8G8B8).
+pub fn to_argb(format: u32, v: u32) -> u32 {
+    let x5 = |c: u32| (c << 3) | (c >> 2);
+    let x6 = |c: u32| (c << 2) | (c >> 4);
+    let x4 = |c: u32| c * 17;
+    match format {
+        fmt::R5G6B5 => 0xff00_0000 | x5((v >> 11) & 31) << 16 | x6((v >> 5) & 63) << 8 | x5(v & 31),
+        fmt::X1R5G5B5 | fmt::A1R5G5B5 => {
+            let a = if format == fmt::X1R5G5B5 || v & 0x8000 != 0 {
+                0xff
+            } else {
+                0
+            };
+            a << 24 | x5((v >> 10) & 31) << 16 | x5((v >> 5) & 31) << 8 | x5(v & 31)
+        }
+        fmt::A4R4G4B4 | fmt::X4R4G4B4 => {
+            let a = if format == fmt::X4R4G4B4 {
+                0xff
+            } else {
+                x4((v >> 12) & 15)
+            };
+            a << 24 | x4((v >> 8) & 15) << 16 | x4((v >> 4) & 15) << 8 | x4(v & 15)
+        }
+        fmt::X8R8G8B8 => v | 0xff00_0000,
+        _ => v,
+    }
+}
+
+// ---- Surfaces ----
+
+/// The d3d9 device state, initialized once a surface the GPU draws into exists (DirectDraw
+/// creates its render targets before any Direct3D device): Direct3D's defaults, sized to the
+/// display mode, and the GL backend.
+fn ensure_device(ctx: &Context, width: u32, height: u32) {
+    let mut st6 = lock();
+    if st6.device_ready {
+        return;
+    }
+    st6.device_ready = true;
+    drop(st6);
+    let mut st = d3d9::lock();
+    d3d9::reset_states(&mut st, false, width, height);
+    drop(st);
+    backend::init(ctx.thread_id, width, height);
+}
+
+/// A new d3d9 object at `this` (the surface's interface pointer).
+fn put_object(this: u32, kind: Kind, mut obj: Object) {
+    obj.refs = 1;
+    obj.kind = Some(kind);
+    obj.implicit = true;
+    d3d9::lock().objects.insert(this, obj);
+}
+
+/// Make a surface of `w` x `h` in `format`, its pixels where `usage` (render target, depth)
+/// puts them. Returns its interface pointer.
+fn new_surface(ctx: &mut Context, caps: u32, caps2: u32, w: u32, h: u32, format: u32) -> u32 {
+    let this = IDirectDrawSurface4::new(ctx);
+    let usage = if caps & DDSCAPS_ZBUFFER != 0 {
+        USAGE_DS
+    } else if caps & (DDSCAPS_3DDEVICE | DDSCAPS_PRIMARYSURFACE | DDSCAPS_BACKBUFFER) != 0 {
+        USAGE_RT
+    } else {
+        0
+    };
+    let kind = if caps & DDSCAPS_TEXTURE != 0 {
+        Kind::Texture
+    } else {
+        Kind::Surface
+    };
+    put_object(this, kind, d3d9::surface(w, h, format, usage, 0, 0));
+    lock().surfaces.insert(
+        this,
+        Surf {
+            refs: 1,
+            caps,
+            caps2,
+            width: w,
+            height: h,
+            format,
+            obj: this,
+            tex: if kind == Kind::Texture { this } else { 0 },
+            ..Default::default()
+        },
+    );
+    this
+}
+
+/// CreateSurface from a DDSURFACEDESC2 (or DDSURFACEDESC: the fields used are at the same
+/// offsets, the caps too). Returns the surface or an error.
+pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
+    let flags = ctx.memory.read::<u32>(desc + 4);
+    let size = ctx.memory.read::<u32>(desc);
+    let mut h = ctx.memory.read::<u32>(desc + 8);
+    let mut w = ctx.memory.read::<u32>(desc + 12);
+    let back_count = ctx.memory.read::<u32>(desc + 20);
+    let mip_count = ctx.memory.read::<u32>(desc + 24);
+    let mut caps = ctx.memory.read::<u32>(desc + 104);
+    let caps2 = if size >= 124 {
+        ctx.memory.read::<u32>(desc + 108)
+    } else {
+        0
+    };
+    let mode = lock().mode.unwrap_or((640, 480, 16));
+    let mut format = if flags & DDSD_PIXELFORMAT != 0 {
+        format_of_pf(ctx, desc + 72).ok_or(DDERR_INVALIDPARAMS)?
+    } else {
+        display_format(mode.2)
+    };
+    if caps & DDSCAPS_ZBUFFER != 0 && flags & DDSD_PIXELFORMAT == 0 {
+        // DDSURFACEDESC's dwZBufferBitDepth (DirectX 5 style).
+        format = if ctx.memory.read::<u32>(desc + 24) == 16 {
+            fmt::D16
+        } else {
+            fmt::D24X8
+        };
+    }
+    if caps & DDSCAPS_PRIMARYSURFACE != 0 {
+        (w, h) = (mode.0, mode.1);
+        format = display_format(mode.2);
+    }
+    if w == 0 || h == 0 {
+        log::warn!("d3d6: CreateSurface without a size (flags {flags:#x} caps {caps:#x})");
+        return Err(DDERR_INVALIDPARAMS);
+    }
+    log::info!(
+        "d3d6: CreateSurface {w}x{h} format {format:#x} caps {caps:#x} caps2 {caps2:#x} flags {flags:#x} back {back_count} mips {mip_count}"
+    );
+    if caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY) == 0 {
+        caps |= DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM;
+    }
+    if caps & DDSCAPS_PRIMARYSURFACE != 0 {
+        ensure_device(ctx, w, h);
+        caps |= DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER;
+        let primary = new_surface(ctx, caps, caps2, w, h, format);
+        lock().primary = primary;
+        if flags & DDSD_BACKBUFFERCOUNT != 0 && back_count > 0 {
+            let back_caps = (caps
+                & !(DDSCAPS_PRIMARYSURFACE | DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER))
+                | DDSCAPS_BACKBUFFER
+                | DDSCAPS_3DDEVICE;
+            let back = new_surface(ctx, back_caps, caps2, w, h, format);
+            let mut st = lock();
+            st.surfaces.get_mut(&back).unwrap().root = primary;
+            st.surfaces.get_mut(&primary).unwrap().attached.push(back);
+            if back_count > 1 {
+                log::warn!("d3d6: {back_count} back buffers; one is made");
+            }
+        }
+        return Ok(primary);
+    }
+    if caps & DDSCAPS_3DDEVICE != 0 {
+        ensure_device(ctx, w, h);
+    }
+    let levels = if caps & DDSCAPS_TEXTURE != 0 && caps & DDSCAPS_MIPMAP != 0 {
+        let full = 32 - w.max(h).leading_zeros();
+        if flags & DDSD_MIPMAPCOUNT != 0 {
+            mip_count.clamp(1, full)
+        } else {
+            full
+        }
+    } else {
+        1
+    };
+    let top = new_surface(ctx, caps, caps2, w, h, format);
+    if levels > 1 {
+        // A mip chain: the texture (`top`) gets children for its levels, level 0 a hidden
+        // object of its own (Lock of the top surface locks it), the others surfaces of their
+        // own, attached one to the next.
+        let l0 = heap_alloc(ctx, 4);
+        let mut o0 = d3d9::surface(w, h, format, 0, 0, top);
+        o0.kind = Some(Kind::Surface);
+        o0.refs = 1;
+        o0.implicit = true;
+        d3d9::lock().objects.insert(l0, o0);
+        let mut children = vec![l0];
+        let mut prev = top;
+        for level in 1..levels {
+            let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));
+            let sub = IDirectDrawSurface4::new(ctx);
+            let mut o = d3d9::surface(lw, lh, format, 0, 0, top);
+            o.kind = Some(Kind::Surface);
+            o.refs = 1;
+            o.implicit = true;
+            d3d9::lock().objects.insert(sub, o);
+            lock().surfaces.insert(
+                sub,
+                Surf {
+                    refs: 1,
+                    caps: caps & !DDSCAPS_PRIMARYSURFACE,
+                    caps2: caps2 | 0x1000, // DDSCAPS2_MIPMAPSUBLEVEL
+                    width: lw,
+                    height: lh,
+                    format,
+                    obj: sub,
+                    tex: top,
+                    root: top,
+                    ..Default::default()
+                },
+            );
+            lock().surfaces.get_mut(&prev).unwrap().attached.push(sub);
+            children.push(sub);
+            prev = sub;
+        }
+        d3d9::lock().objects.get_mut(&top).unwrap().children = children;
+        lock().surfaces.get_mut(&top).unwrap().obj = l0;
+    }
+    if flags & DDSD_CKSRCBLT != 0 {
+        let key: [u32; 2] = ctx.memory.read(desc + 64);
+        lock().surfaces.get_mut(&top).unwrap().ckey = Some(key);
+    }
+    Ok(top)
+}
+
+/// The surface's root (a chain's references count there).
+fn root_of(st: &State, this: u32) -> u32 {
+    match st.surfaces.get(&this) {
+        Some(s) if s.root != 0 => s.root,
+        _ => this,
+    }
+}
+
+pub fn surface_addref(this: u32) -> u32 {
+    let mut st = lock();
+    let root = root_of(&st, this);
+    match st.surfaces.get_mut(&root) {
+        Some(s) => {
+            s.refs += 1;
+            s.refs
+        }
+        None => 0,
+    }
+}
+
+pub fn surface_release(ctx: &mut Context, this: u32) -> u32 {
+    let mut st = lock();
+    let root = root_of(&st, this);
+    let Some(s) = st.surfaces.get_mut(&root) else {
+        return 0;
+    };
+    s.refs = s.refs.saturating_sub(1);
+    if s.refs > 0 {
+        return s.refs;
+    }
+    drop(st);
+    free_surface(ctx, root);
+    0
+}
+
+/// Free a surface with what it made (a chain's back buffer, a texture's levels); attached
+/// surfaces it doesn't own lose the reference the attachment held.
+fn free_surface(ctx: &mut Context, this: u32) {
+    let Some(s) = lock().surfaces.remove(&this) else {
+        return;
+    };
+    let owned: Vec<(u32, Surf)> = {
+        let mut st = lock();
+        let keys: Vec<u32> = st
+            .surfaces
+            .iter()
+            .filter(|(_, x)| x.root == this)
+            .map(|(k, _)| *k)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| st.surfaces.remove(&k).map(|x| (k, x)))
+            .collect()
+    };
+    let children = d3d9::lock()
+        .objects
+        .get(&this)
+        .map(|o| o.children.clone())
+        .unwrap_or_default();
+    let owned_keys: Vec<u32> = owned.iter().map(|(k, _)| *k).collect();
+    let mut release = Vec::new();
+    for x in std::iter::once(&s).chain(owned.iter().map(|(_, x)| x)) {
+        for a in &x.attached {
+            if *a != this && !owned_keys.contains(a) {
+                release.push(*a);
+            }
+        }
+        let mut st6 = lock();
+        if x.tex2 != 0 {
+            st6.tex2.remove(&x.tex2);
+        }
+        if x.gamma != 0 {
+            st6.gamma.remove(&x.gamma);
+        }
+    }
+    if lock().primary == this {
+        lock().primary = 0;
+    }
+    let mut gone = vec![this];
+    gone.extend(&owned_keys);
+    gone.extend(&children);
+    {
+        // Unbind them wherever the device has them.
+        let mut st = d3d9::lock();
+        st.textures.retain(|_, t| !gone.contains(t));
+        for rt in st.render_targets.iter_mut() {
+            if gone.contains(rt) {
+                *rt = 0;
+            }
+        }
+        if gone.contains(&st.depth_stencil) {
+            st.depth_stencil = 0;
+        }
+    }
+    for k in &owned_keys {
+        if !children.contains(k) {
+            d3d9::free(ctx, *k);
+        }
+    }
+    // The texture's levels (children) go with it.
+    d3d9::free(ctx, this);
+    for a in release {
+        surface_release(ctx, a);
+    }
+}
+
+pub fn surf(this: u32) -> Option<Surf> {
+    lock().surfaces.get(&this).cloned()
+}
+
+/// The surface behind an interface pointer of it (IDirectDrawSurface4, IDirect3DTexture2,
+/// IDirectDrawGammaControl).
+pub fn surface_of(this: u32) -> u32 {
+    let st = lock();
+    if st.surfaces.contains_key(&this) {
+        return this;
+    }
+    st.tex2
+        .get(&this)
+        .or_else(|| st.gamma.get(&this))
+        .copied()
+        .unwrap_or(0)
+}
+
+fn is_gl(obj: u32) -> bool {
+    d3d9::lock()
+        .objects
+        .get(&obj)
+        .is_some_and(|o| o.usage & (USAGE_RT | USAGE_DS) != 0)
+}
+
+/// The guest copy of a surface's pixels, current: read back from GL if GL drew since (also
+/// for a write-only lock: Unlock uploads the whole surface, which must keep what GL drew).
+/// Returns (data, pitch).
+fn guest_pixels(ctx: &mut Context, this: u32) -> Option<(u32, u32)> {
+    let s = surf(this)?;
+    let (data, o) = d3d9::object_data(ctx, s.obj)?;
+    if s.gl_newer && is_gl(s.obj) {
+        let mut st = d3d9::lock();
+        backend::read_back(ctx, &mut st, s.obj, s.obj);
+    }
+    if s.gl_newer {
+        if let Some(x) = lock().surfaces.get_mut(&this) {
+            x.gl_newer = false;
+        }
+    }
+    let (pitch, _) = d3d9::image_size(o.format, o.width, o.height);
+    Some((data, pitch))
+}
+
+/// The guest copy was written: GL takes it at the surface's next use.
+fn mark_written(this: u32) {
+    let obj = surf(this).map_or(this, |s| s.obj);
+    if let Some(o) = d3d9::lock().objects.get_mut(&obj) {
+        o.dirty = true;
+    }
+}
+
+/// GL drew into the surface whose object is `obj`.
+fn mark_gl(obj: u32) {
+    let mut st = lock();
+    for s in st.surfaces.values_mut() {
+        if s.obj == obj {
+            s.gl_newer = true;
+        }
+    }
+}
+
+/// Fill a DDSURFACEDESC2 (or DDSURFACEDESC, by its dwSize) for the surface.
+pub fn fill_desc(ctx: &mut Context, this: u32, desc: u32, surface: u32, pitch: u32) {
+    let Some(s) = surf(this) else {
+        return;
+    };
+    let size = ctx.memory.read::<u32>(desc);
+    let size = if size == 108 || size == 124 {
+        size
+    } else {
+        124
+    };
+    ctx.memory[desc..][..size as usize].fill(0);
+    let pitch = if pitch != 0 {
+        pitch
+    } else {
+        d3d9::image_size(s.format, s.width, s.height).0
+    };
+    let mut flags = DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PITCH | DDSD_PIXELFORMAT;
+    ctx.memory.write::<u32>(desc, size);
+    ctx.memory.write::<u32>(desc + 8, s.height);
+    ctx.memory.write::<u32>(desc + 12, s.width);
+    ctx.memory.write::<u32>(desc + 16, pitch);
+    if surface != 0 {
+        flags |= DDSD_LPSURFACE;
+        ctx.memory.write::<u32>(desc + 36, surface);
+    }
+    if !s.attached.is_empty() && s.caps & DDSCAPS_PRIMARYSURFACE != 0 {
+        flags |= DDSD_BACKBUFFERCOUNT;
+        ctx.memory.write::<u32>(desc + 20, 1);
+    }
+    if s.caps & DDSCAPS_MIPMAP != 0 {
+        flags |= DDSD_MIPMAPCOUNT;
+        let n = d3d9::lock()
+            .objects
+            .get(&s.tex)
+            .map_or(1, |o| o.children.len().max(1) as u32);
+        ctx.memory.write::<u32>(desc + 24, n);
+    }
+    if let Some(k) = s.ckey {
+        flags |= DDSD_CKSRCBLT;
+        ctx.memory.write::<[u32; 2]>(desc + 64, k);
+    }
+    ctx.memory
+        .write::<[u32; 8]>(desc + 72, pf_of_format(s.format));
+    ctx.memory.write::<u32>(desc + 104, s.caps);
+    if size >= 124 {
+        ctx.memory.write::<u32>(desc + 108, s.caps2);
+    }
+    ctx.memory.write::<u32>(desc + 4, flags);
+}
+
+/// IDirectDrawSurface4::Lock.
+pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u32) -> u32 {
+    let Some(s) = surf(this) else {
+        return DDERR_INVALIDOBJECT;
+    };
+    let Some((data, pitch)) = guest_pixels(ctx, this) else {
+        return DDERR_GENERIC;
+    };
+    let mut bits = data;
+    if rect != 0 {
+        let [l, t, _, _]: [i32; 4] = ctx.memory.read(rect);
+        let bpp = d3d9::format_block(s.format).1;
+        bits += t.max(0) as u32 * pitch + l.max(0) as u32 * bpp;
+    }
+    if let Some(x) = lock().surfaces.get_mut(&this) {
+        x.lock = Some(flags);
+    }
+    if let Some(o) = d3d9::lock().objects.get_mut(&s.obj) {
+        o.locks += 1;
+    }
+    fill_desc(ctx, this, desc, bits, pitch);
+    DD_OK
+}
+
+/// IDirectDrawSurface4::Unlock.
+pub fn unlock_surface(this: u32) -> u32 {
+    let Some(s) = surf(this) else {
+        return DDERR_INVALIDOBJECT;
+    };
+    let Some(flags) = s.lock else {
+        return DDERR_NOTLOCKED;
+    };
+    if let Some(x) = lock().surfaces.get_mut(&this) {
+        x.lock = None;
+    }
+    if let Some(o) = d3d9::lock().objects.get_mut(&s.obj) {
+        o.locks = o.locks.saturating_sub(1);
+        if flags & DDLOCK_READONLY == 0 {
+            o.dirty = true;
+        }
+    }
+    DD_OK
+}
+
+/// Present a render target (Flip, or a Blt to the primary surface).
+pub fn present(ctx: &mut Context, rt: u32) {
+    crate::memstat::tick(ctx);
+    crate::idle::progress(crate::idle::Progress::Frame);
+    let obj = surf(rt).map_or(rt, |s| s.obj);
+    let mut st = d3d9::lock();
+    let frame = backend::present(ctx, &mut st, obj);
+    drop(st);
+    backend::show(ctx, frame);
+    d3d9::frame_done(ctx);
+}
+
+fn read_rect(ctx: &Context, rect: u32, w: u32, h: u32) -> [i32; 4] {
+    if rect == 0 {
+        [0, 0, w as i32, h as i32]
+    } else {
+        ctx.memory.read(rect)
+    }
+}
+
+/// IDirectDrawSurface4::Blt (BltFast too): fills and copies.
+#[allow(clippy::too_many_arguments)]
+pub fn blt(
+    ctx: &mut Context,
+    dst: u32,
+    dst_rect: u32,
+    src: u32,
+    src_rect: u32,
+    flags: u32,
+    fx: u32,
+    src_key: bool,
+) -> u32 {
+    const DDBLT_COLORFILL: u32 = 0x400;
+    const DDBLT_DEPTHFILL: u32 = 0x200_0000;
+    let Some(d) = surf(dst) else {
+        return DDERR_INVALIDOBJECT;
+    };
+    let dr = read_rect(ctx, dst_rect, d.width, d.height);
+    if flags & DDBLT_COLORFILL != 0 {
+        let color = ctx.memory.read::<u32>(fx + 80);
+        return fill(ctx, dst, dr, color);
+    }
+    if flags & DDBLT_DEPTHFILL != 0 {
+        let depth = ctx.memory.read::<u32>(fx + 80);
+        let max = match d.format {
+            fmt::D16 => 0xffff,
+            _ => 0xff_ffff,
+        } as f32;
+        let z = (depth as f32 / max).min(1.0);
+        let mut st = d3d9::lock();
+        let saved = (st.render_targets, st.depth_stencil, st.viewport);
+        st.depth_stencil = d.obj;
+        if st.render_targets[0] == 0 {
+            let back = lock().primary;
+            let back = surf(back)
+                .and_then(|p| p.attached.first().copied())
+                .unwrap_or(back);
+            st.render_targets[0] = surf(back).map_or(0, |s| s.obj);
+        }
+        st.viewport = [0, 0, d.width, d.height, 0, 1.0f32.to_bits()];
+        backend::clear(ctx, &mut st, &[dr], 2, 0, z, 0);
+        (st.render_targets, st.depth_stencil, st.viewport) = saved;
+        return DD_OK;
+    }
+    let Some(s) = surf(src) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    let sr = read_rect(ctx, src_rect, s.width, s.height);
+    // To the primary surface: show the source (a windowed program's present).
+    if d.caps & DDSCAPS_PRIMARYSURFACE != 0 && is_gl(s.obj) && !src_key {
+        present(ctx, src);
+        return DD_OK;
+    }
+    let key = if src_key { s.ckey } else { None };
+    if key.is_none() && is_gl(d.obj) && s.format != fmt::P8 {
+        // On the GPU: the source goes to GL (uploaded if its guest copy is newer).
+        let mut st = d3d9::lock();
+        backend::stretch_rect(ctx, &mut st, s.obj, Some(sr), d.obj, Some(dr), 1);
+        drop(st);
+        mark_gl(d.obj);
+        return DD_OK;
+    }
+    // In guest memory: both copies current first.
+    let Some((sdata, spitch)) = guest_pixels(ctx, src) else {
+        return DDERR_GENERIC;
+    };
+    let Some((ddata, dpitch)) = guest_pixels(ctx, dst) else {
+        return DDERR_GENERIC;
+    };
+    let sbpp = d3d9::format_block(s.format).1;
+    let dbpp = d3d9::format_block(d.format).1;
+    let (sw, sh) = ((sr[2] - sr[0]).max(0), (sr[3] - sr[1]).max(0));
+    let (dw, dh) = ((dr[2] - dr[0]).max(0), (dr[3] - dr[1]).max(0));
+    if sw == 0 || sh == 0 {
+        return DD_OK;
+    }
+    let read = |ctx: &Context, at: u32, bpp: u32| -> u32 {
+        match bpp {
+            1 => ctx.memory.read::<u8>(at) as u32,
+            2 => ctx.memory.read::<u16>(at) as u32,
+            3 => {
+                let b: [u8; 3] = ctx.memory.read(at);
+                u32::from_le_bytes([b[0], b[1], b[2], 0])
+            }
+            _ => ctx.memory.read::<u32>(at),
+        }
+    };
+    for y in 0..dh {
+        let dy = dr[1] + y;
+        if dy < 0 || dy as u32 >= d.height {
+            continue;
+        }
+        let sy = sr[1] + y * sh / dh;
+        if sy < 0 || sy as u32 >= s.height {
+            continue;
+        }
+        for x in 0..dw {
+            let dx = dr[0] + x;
+            if dx < 0 || dx as u32 >= d.width {
+                continue;
+            }
+            let sx = sr[0] + x * sw / dw;
+            if sx < 0 || sx as u32 >= s.width {
+                continue;
+            }
+            let v = read(ctx, sdata + sy as u32 * spitch + sx as u32 * sbpp, sbpp);
+            if let Some([lo, hi]) = key
+                && v >= lo
+                && v <= hi
+            {
+                continue;
+            }
+            let v = if s.format == d.format {
+                v
+            } else {
+                from_argb(d.format, to_argb(s.format, v))
+            };
+            let at = ddata + dy as u32 * dpitch + dx as u32 * dbpp;
+            match dbpp {
+                1 => ctx.memory.write::<u8>(at, v as u8),
+                2 => ctx.memory.write::<u16>(at, v as u16),
+                3 => ctx.memory[at..][..3].copy_from_slice(&v.to_le_bytes()[..3]),
+                _ => ctx.memory.write::<u32>(at, v),
+            }
+        }
+    }
+    mark_written(dst);
+    DD_OK
+}
+
+/// D3DCOLOR (A8R8G8B8) as a pixel of `format`.
+pub fn from_argb(format: u32, c: u32) -> u32 {
+    let (a, r, g, b) = (c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff);
+    match format {
+        fmt::R5G6B5 => (r >> 3) << 11 | (g >> 2) << 5 | b >> 3,
+        fmt::X1R5G5B5 | fmt::A1R5G5B5 => (a >> 7) << 15 | (r >> 3) << 10 | (g >> 3) << 5 | b >> 3,
+        fmt::A4R4G4B4 | fmt::X4R4G4B4 => (a >> 4) << 12 | (r >> 4) << 8 | (g >> 4) << 4 | b >> 4,
+        _ => c,
+    }
+}
+
+/// A color fill (DDBLT_COLORFILL): `color` is a pixel of the surface's format.
+fn fill(ctx: &mut Context, this: u32, r: [i32; 4], color: u32) -> u32 {
+    let Some(s) = surf(this) else {
+        return DDERR_INVALIDOBJECT;
+    };
+    if is_gl(s.obj) {
+        let mut st = d3d9::lock();
+        backend::color_fill(ctx, &mut st, s.obj, Some(r), to_argb(s.format, color));
+        drop(st);
+        mark_gl(s.obj);
+        return DD_OK;
+    }
+    let Some((data, pitch)) = guest_pixels(ctx, this) else {
+        return DDERR_GENERIC;
+    };
+    let bpp = d3d9::format_block(s.format).1;
+    for y in r[1].max(0) as u32..(r[3].max(0) as u32).min(s.height) {
+        for x in r[0].max(0) as u32..(r[2].max(0) as u32).min(s.width) {
+            let at = data + y * pitch + x * bpp;
+            match bpp {
+                1 => ctx.memory.write::<u8>(at, color as u8),
+                2 => ctx.memory.write::<u16>(at, color as u16),
+                _ => ctx.memory.write::<u32>(at, color),
+            }
+        }
+    }
+    mark_written(this);
+    DD_OK
+}
+
+/// Call a guest enumeration callback for each item; stops when it returns 0 (DDENUMRET_CANCEL).
+fn enumerate(ctx: &mut Context, cb: u32, items: &[Vec<u32>]) {
+    for args in items {
+        if ctx.call_guest(Cont(Context::enter_func, cb), args) == 0 {
+            break;
+        }
+    }
+}
+
+/// A block of guest memory holding `words` (freed by the caller).
+fn guest_words(ctx: &mut Context, words: &[u32]) -> u32 {
+    let a = heap_alloc(ctx, 4 * words.len() as u32);
+    for (i, w) in words.iter().enumerate() {
+        ctx.memory.write::<u32>(a + 4 * i as u32, *w);
+    }
+    a
+}
+
+/// A NUL-terminated string in guest memory, made once per call site's `slot`.
+fn guest_str(ctx: &mut Context, s: &str) -> u32 {
+    let a = heap_alloc(ctx, s.len() as u32 + 1);
+    ctx.memory[a..][..s.len()].copy_from_slice(s.as_bytes());
+    a
+}
+
+#[win32_derive::dllexport]
+pub fn DirectDrawCreate(ctx: &mut Context, lpGUID: u32, lplpDD: u32, pUnkOuter: u32) -> u32 {
+    note("DirectDrawCreate");
+    log::info!("d3d6: DirectDrawCreate({lpGUID:#x}, {lplpDD:#x}, {pUnkOuter:#x})");
+    let dd = ddraw_object(ctx);
+    out_ptr(ctx, lplpDD, dd);
+    DD_OK
+}
+
+/// The DirectDraw object's IDirectDraw interface (made on first use, with its IDirectDraw4).
+pub fn ddraw_object(ctx: &mut Context) -> u32 {
+    let have = lock().ddraw1;
+    if have != 0 {
+        obj_addref(have);
+        return have;
+    }
+    let dd1 = IDirectDraw::new(ctx);
+    let dd4 = IDirectDraw4::new(ctx);
+    let mut st = lock();
+    st.ddraw1 = dd1;
+    st.ddraw4 = dd4;
+    st.refs.insert(dd1, 1);
+    st.refs.insert(dd4, 0);
+    dd1
+}
+
+/// DirectDrawEnumerateA: the primary display driver (a NULL GUID). LPDDENUMCALLBACKA
+/// (GUID*, description, driver name, context).
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> u32 {
+    note("DirectDrawEnumerateA");
+    let desc = guest_str(ctx, "Primary Display Driver");
+    let name = guest_str(ctx, "display");
+    ctx.call_guest(
+        Cont(Context::enter_func, lpCallback),
+        &[0, desc, name, lpContext],
+    );
+    heap_free(ctx, desc);
+    heap_free(ctx, name);
+    DD_OK
+}
+
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateExA(
+    ctx: &mut Context,
+    lpCallback: u32,
+    lpContext: u32,
+    _dwFlags: u32,
+) -> u32 {
+    note("DirectDrawEnumerateExA");
+    let desc = guest_str(ctx, "Primary Display Driver");
+    let name = guest_str(ctx, "display");
+    ctx.call_guest(
+        Cont(Context::enter_func, lpCallback),
+        &[0, desc, name, lpContext, 0],
+    );
+    heap_free(ctx, desc);
+    heap_free(ctx, name);
+    DD_OK
+}

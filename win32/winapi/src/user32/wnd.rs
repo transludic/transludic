@@ -172,6 +172,32 @@ pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u
     }
 }
 
+/// THESEUS_CLASS_WINDOWS=1: RegisterClassA/W register their class here too (as RegisterClassEx
+/// does), so CreateWindowEx makes a full window: the window procedure gets WM_NCCREATE and
+/// WM_CREATE with the CREATESTRUCT. The Dark Engine ignores CreateWindowEx's result and takes
+/// its window handle from WM_CREATE. Off by default: the programs that register with
+/// RegisterClass (Red Alert, StarCraft...) were brought up on window.rs's single host window.
+pub fn class_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| host::env_var("THESEUS_CLASS_WINDOWS").as_deref() == Some("1"))
+}
+
+/// RegisterClassA/W's WNDCLASS (10 dwords at `p`) as a WNDCLASSEX (register_class_ex).
+pub fn register_class(ctx: &mut Context, p: u32, wide: bool) -> u16 {
+    let fields: [u32; 10] = ctx.memory.read(p);
+    let ex = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, 48);
+    ctx.memory.write::<u32>(ex, 48);
+    ctx.memory.write::<[u32; 10]>(ex + 4, fields);
+    ctx.memory.write::<u32>(ex + 44, 0);
+    let atom = register_class_ex(ctx, ex, wide);
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, ex);
+    atom
+}
+
 fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     // WNDCLASSEX: cbSize style lpfnWndProc cbClsExtra cbWndExtra hInstance hIcon hCursor
     // hbrBackground lpszMenuName lpszClassName hIconSm
