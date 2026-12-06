@@ -893,8 +893,15 @@ pub fn unlock_surface(ctx: &mut Context, this: u32) -> u32 {
     DD_OK
 }
 
+/// Draws since the last present (THESEUS_D3D6_LOCKS logs presents that had none).
+pub static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Present a render target (Flip, or a Blt to the primary surface).
 pub fn present(ctx: &mut Context, rt: u32) {
+    let draws = DRAWS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if lock_trace() {
+        log::info!("d3d6: present {rt:#x} after {draws} draws");
+    }
     crate::memstat::tick(ctx);
     crate::idle::progress(crate::idle::Progress::Frame);
     let obj = surf(rt).map_or(rt, |s| s.obj);
