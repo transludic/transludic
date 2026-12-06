@@ -17,6 +17,8 @@ mod regmask;
 mod sse;
 mod string;
 mod structure;
+#[cfg(test)]
+mod tests;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
 

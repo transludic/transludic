@@ -144,14 +144,54 @@ pub fn sqrtps(x: u128) -> u128 {
 pub fn sqrtpd(x: u128) -> u128 {
     from_pd(pd(x).map(f64::sqrt))
 }
-/// rcpps/rsqrtps: exact instead of the hardware's 12-bit approximations.
+/// rcpss: the approximate reciprocal of the single `x` (as bits), bit for bit as Intel CPUs
+/// compute it (rcp_tables.rs), on every target, so native and wasm runs agree. The result is
+/// within 1.5 * 2^-12 of 1/x; its low 11 mantissa bits are zero. A denormal input counts as
+/// zero (±inf); a result below the normal range is ±0; a NaN comes back quieted.
+#[inline]
+pub fn rcpss(x: u32) -> u32 {
+    let (sign, exp, mant) = (x & 0x8000_0000, (x >> 23) & 0xff, x & 0x7f_ffff);
+    match exp {
+        0xff if mant != 0 => x | 0x40_0000,
+        0xff => sign,
+        0 => sign | 0x7f80_0000,
+        // 1/x for x in [1, 2) has the exponent 126 (even for 1.0, whose result is just below 1).
+        _ if exp >= 253 => sign,
+        _ => {
+            let m = crate::rcp_tables::RCP[(mant >> 12) as usize] as u32;
+            sign | (253 - exp) << 23 | m << 11
+        }
+    }
+}
+
+/// rsqrtss: the approximate reciprocal square root of the single `x` (as bits), bit for bit as
+/// Intel CPUs compute it (see rcpss). A denormal input counts as zero (±inf), a negative one
+/// (-inf too) gives the default NaN, +inf gives 0, and a NaN comes back quieted.
+#[inline]
+pub fn rsqrtss(x: u32) -> u32 {
+    let (sign, exp, mant) = (x & 0x8000_0000, (x >> 23) & 0xff, x & 0x7f_ffff);
+    match exp {
+        0xff if mant != 0 => x | 0x40_0000,
+        0 => sign | 0x7f80_0000,
+        _ if sign != 0 => 0xffc0_0000,
+        0xff => 0,
+        _ => {
+            // The table covers [1, 4): an odd exponent is [1, 2), an even one [2, 4).
+            let odd = exp & 1;
+            let m = crate::rcp_tables::RSQRT[((odd ^ 1) << 10 | mant >> 13) as usize] as u32;
+            (380 - exp) >> 1 << 23 | m << 11
+        }
+    }
+}
+
+/// rcpps/rsqrtps: rcpss/rsqrtss on each lane.
 #[inline]
 pub fn rcpps(x: u128) -> u128 {
-    from_ps(ps(x).map(|a| 1.0 / a))
+    from_d(d(x).map(rcpss))
 }
 #[inline]
 pub fn rsqrtps(x: u128) -> u128 {
-    from_ps(ps(x).map(|a| 1.0 / a.sqrt()))
+    from_d(d(x).map(rsqrtss))
 }
 
 /// SSE3 horizontal ops: adjacent pairs of x, then of y.
@@ -303,6 +343,144 @@ pub fn cvtpd2dq(x: u128) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reciprocal_approximations() {
+        let r = |x: f32| f32::from_bits(rcpss(x.to_bits()));
+        let s = |x: f32| f32::from_bits(rsqrtss(x.to_bits()));
+        // Values read off an Intel Core i9-13900H.
+        assert_eq!(rcpss(0x3f80_0000), 0x3f7f_f000); // 1.0
+        assert_eq!(rcpss(0x4000_0000), 0x3eff_f000); // 2.0
+        assert_eq!(rcpss(0xbf80_0000), 0xbf7f_f000); // -1.0
+        assert_eq!(rsqrtss(0x3f80_0000), 0x3f7f_f000); // 1.0
+        assert_eq!(rsqrtss(0x4000_0000), 0x3f34_f800); // 2.0
+        // The ends of the exponent range: a result too small for a normal is ±0.
+        assert_eq!(rcpss(0x0080_0000), 0x7e7f_f000);
+        assert_eq!(rcpss(0x00ff_ffff), 0x7e00_0800);
+        assert_eq!(rcpss(0x7e7f_ffff), 0x0080_0800);
+        assert_eq!(rcpss(0x7e80_0000), 0);
+        assert_eq!(rcpss(0xfe80_0000), 0x8000_0000);
+        assert_eq!(rcpss(0x7f7f_ffff), 0);
+        assert_eq!(rsqrtss(0x0080_0000), 0x5eff_f000);
+        assert_eq!(rsqrtss(0x00ff_ffff), 0x5eb5_0800);
+        assert_eq!(rsqrtss(0x7f7f_ffff), 0x1f80_0800);
+        assert_eq!(rsqrtss(0x7e80_0000), 0x1fff_f000);
+        // Zeros and denormals give infinities, infinities zeros.
+        for (x, rc, rs) in [
+            (0x0000_0000, 0x7f80_0000, 0x7f80_0000),
+            (0x8000_0000, 0xff80_0000, 0xff80_0000),
+            (0x0000_0001, 0x7f80_0000, 0x7f80_0000),
+            (0x8000_0001, 0xff80_0000, 0xff80_0000),
+            (0x007f_ffff, 0x7f80_0000, 0x7f80_0000),
+            (0x7f80_0000, 0x0000_0000, 0x0000_0000),
+            (0xff80_0000, 0x8000_0000, 0xffc0_0000),
+            // Negative square roots: the default NaN.
+            (0x8080_0000, 0xfe7f_f000, 0xffc0_0000),
+            // NaNs are quieted, keeping sign and payload.
+            (0x7fc0_0000, 0x7fc0_0000, 0x7fc0_0000),
+            (0xffc0_0000, 0xffc0_0000, 0xffc0_0000),
+            (0x7f80_0001, 0x7fc0_0001, 0x7fc0_0001),
+            (0xff80_0001, 0xffc0_0001, 0xffc0_0001),
+            (0x7fa0_0000, 0x7fe0_0000, 0x7fe0_0000),
+        ] {
+            assert_eq!((rcpss(x), rsqrtss(x)), (rc, rs), "{x:#x}");
+        }
+        // Within the documented error (|relative error| <= 1.5 * 2^-12) everywhere.
+        let mut x = 0x2545_f491u32;
+        for _ in 0..100_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let v = f32::from_bits(x & 0x7fff_ffff);
+            // (Past 2^125 the reciprocal is below the normal range: 0.)
+            if !v.is_normal() || v >= 2f32.powi(125) {
+                continue;
+            }
+            let e = (r(v) as f64 * v as f64 - 1.0).abs();
+            assert!(e <= 1.5 / 4096.0, "rcp {v}: {e}");
+            let e = (s(v) as f64 * (v as f64).sqrt() - 1.0).abs();
+            assert!(e <= 1.5 / 4096.0, "rsqrt {v}: {e}");
+        }
+        // The packed forms are the scalar ones per lane.
+        let x = from_d([0x3f80_0000, 0x4000_0000, 0, 0xbf80_0000]);
+        assert_eq!(
+            d(rcpps(x)),
+            [0x3f7f_f000, 0x3eff_f000, 0x7f80_0000, 0xbf7f_f000]
+        );
+        assert_eq!(
+            d(rsqrtps(x)),
+            [0x3f7f_f000, 0x3f34_f800, 0x7f80_0000, 0xffc0_0000]
+        );
+    }
+
+    /// On an Intel CPU, compare with the hardware (rcpss, rsqrtss, and the packed forms) on a
+    /// spread of inputs. AMD's approximations differ, so other CPUs skip it.
+    #[cfg(target_arch = "x86_64")]
+    fn intel() -> bool {
+        // SAFETY: cpuid leaf 0 exists on every x86-64 CPU.
+        let r = unsafe { std::arch::x86_64::__cpuid(0) };
+        (r.ebx, r.edx, r.ecx) == (0x756e_6547, 0x4965_6e69, 0x6c65_746e)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn hardware(x: u32) -> (u32, u32, [u32; 4], [u32; 4]) {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE is part of x86-64.
+        unsafe {
+            let v = _mm_set_ss(f32::from_bits(x));
+            let p = _mm_set1_ps(f32::from_bits(x));
+            let lanes = |v: __m128| -> [u32; 4] { std::mem::transmute(v) };
+            (
+                _mm_cvtss_f32(_mm_rcp_ss(v)).to_bits(),
+                _mm_cvtss_f32(_mm_rsqrt_ss(v)).to_bits(),
+                lanes(_mm_rcp_ps(p)),
+                lanes(_mm_rsqrt_ps(p)),
+            )
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn check_hardware(x: u32) {
+        let (rc, rs, rcp, rsp) = hardware(x);
+        assert_eq!(rcpss(x), rc, "rcpss {x:#010x}");
+        assert_eq!(rsqrtss(x), rs, "rsqrtss {x:#010x}");
+        assert_eq!(d(rcpps(from_d([x; 4]))), rcp, "rcpps {x:#010x}");
+        assert_eq!(d(rsqrtps(from_d([x; 4]))), rsp, "rsqrtps {x:#010x}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn reciprocal_approximations_match_intel() {
+        if !intel() {
+            return;
+        }
+        // Every mantissa the tables distinguish, at a few exponents, and a stride over all
+        // 2^32 inputs.
+        for m in 0..1u32 << 12 {
+            for e in [1u32, 2, 126, 127, 128, 129, 252, 253, 254] {
+                check_hardware(e << 23 | m << 11 | (m & 0x7ff));
+                check_hardware(0x8000_0000 | e << 23 | m << 11);
+            }
+        }
+        for x in (0..=u32::MAX).step_by(4093) {
+            check_hardware(x);
+        }
+    }
+
+    /// All 2^32 inputs against the hardware (a minute or so in release):
+    /// `cargo test --release -p runtime -- --ignored all_reciprocal_approximations`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn all_reciprocal_approximations_match_intel() {
+        if !intel() {
+            return;
+        }
+        for x in 0..=u32::MAX {
+            let (rc, rs, ..) = hardware(x);
+            assert_eq!((rcpss(x), rsqrtss(x)), (rc, rs), "{x:#010x}");
+        }
+    }
 
     #[test]
     fn packed_float() {

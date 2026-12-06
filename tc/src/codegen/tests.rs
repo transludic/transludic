@@ -1,0 +1,49 @@
+//! The code generated for single instructions: decoded bytes in, Rust text out.
+
+use super::CodeGen;
+use crate::{Instr, Module, State, WindowsModule};
+
+/// The text tc generates for the instruction in `bytes`, decoded as 32-bit code at 0x1000 in a
+/// Windows module, block mode, translated with --sse.
+fn gen32(bytes: &[u8]) -> String {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    let state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut cg = CodeGen::new(&state, false, false, false);
+    let iced =
+        iced_x86::Decoder::with_ip(32, bytes, 0x1000, iced_x86::DecoderOptions::NONE).decode();
+    assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
+    let instr = Instr {
+        ip: state.module.local_addr(0x1000),
+        iced,
+        hint: None,
+    };
+    cg.gen_instr(&instr).unwrap();
+    // Drop the leading `// address instruction` comment.
+    cg.buf.split_once('\n').unwrap().1.trim().to_string()
+}
+
+#[test]
+fn reciprocal_approximations() {
+    // rsqrtss xmm0, xmm1 / rcpss xmm2, [eax]: Intel's tables, on the low lane only.
+    assert_eq!(
+        gen32(&[0xf3, 0x0f, 0x52, 0xc1]),
+        "ctx.cpu64.xmm[0] = set_lo32(ctx.cpu64.xmm[0], rsqrtss(ctx.cpu64.xmm[1] as u32));"
+    );
+    let rcp = gen32(&[0xf3, 0x0f, 0x53, 0x10]);
+    assert!(
+        rcp.starts_with("ctx.cpu64.xmm[2] = set_lo32(ctx.cpu64.xmm[2], rcpss(")
+            && rcp.contains("read::<u32>("),
+        "{rcp}"
+    );
+    // The packed forms: every lane.
+    assert_eq!(
+        gen32(&[0x0f, 0x52, 0xc1]),
+        "ctx.cpu64.xmm[0] = rsqrtps(ctx.cpu64.xmm[1]);"
+    );
+}

@@ -11,6 +11,7 @@ mod mapping;
 mod memory;
 mod mmx;
 mod ops;
+mod rcp_tables;
 mod registers;
 mod segofs;
 mod sse;
