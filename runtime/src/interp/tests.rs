@@ -68,6 +68,13 @@ const BND3: &[u8] = &[
     0xbb, 0x01, 0x00, 0x00, 0x00, 0xff, 0x25, 0x04, 0x00, 0x03, 0x00,
 ];
 
+/// fld1; fldz; stc; fcmovb st, st(1); clc; fldz; fcmovb st, st(1); fstp qword [DATA];
+/// fstp qword [DATA+8]; fstp st; ret
+const FCMOV1: &[u8] = &[
+    0xd9, 0xe8, 0xd9, 0xee, 0xf9, 0xda, 0xc1, 0xf8, 0xd9, 0xee, 0xda, 0xc1, 0xdd, 0x1d, 0x00, 0x00,
+    0x03, 0x00, 0xdd, 0x1d, 0x08, 0x00, 0x03, 0x00, 0xdd, 0xd8, 0xc3,
+];
+
 const CODE: u32 = 0x10000;
 const DATA: u32 = 0x30000;
 const STACK: u32 = 0x80000;
@@ -164,6 +171,16 @@ fn x87() {
     assert_eq!(m.read::<f64>(DATA + 0x30), pi.sin());
     assert_eq!(m.read::<f64>(DATA + 0x38), 1f64.atan2(1.0));
     assert_eq!(m.read::<u16>(DATA + 0x40), 3);
+    assert_eq!(ctx.cpu.fpu.st_top, 8);
+}
+
+#[test]
+fn fcmov() {
+    // With CF set the first fcmovb copies 1.0 over 0.0; with CF clear the second leaves 0.0.
+    let mut ctx = context(FCMOV1);
+    run_code(&mut ctx);
+    assert_eq!(ctx.memory.read::<f64>(DATA), 0.0);
+    assert_eq!(ctx.memory.read::<f64>(DATA + 8), 1.0);
     assert_eq!(ctx.cpu.fpu.st_top, 8);
 }
 

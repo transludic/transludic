@@ -1088,6 +1088,24 @@ fn fpu(ctx: &mut Context, i: &Instruction) -> bool {
                 ctx.cpu.fpu.pop();
             }
         }
+        // P6 FCMOVcc: ST(0) = ST(i) if the condition on the integer flags holds; no stack effect.
+        Fcmovb | Fcmovnb | Fcmove | Fcmovne | Fcmovbe | Fcmovnbe | Fcmovu | Fcmovnu => {
+            use ConditionCode::*;
+            let cc = match m {
+                Fcmovb => b,
+                Fcmovnb => ae,
+                Fcmove => e,
+                Fcmovne => ne,
+                Fcmovbe => be,
+                Fcmovnbe => a,
+                Fcmovu => p,
+                _ => np,
+            };
+            if cond(ctx, cc) {
+                let v = fpu_get(ctx, i, 1);
+                fpu_set(ctx, i, 0, v);
+            }
+        }
         Fcomi | Fcomip | Fucomi | Fucomip => {
             let (a, b) = (fpu_get(ctx, i, 0), fpu_get(ctx, i, 1));
             crate::ucomi(a, b, &mut ctx.cpu.flags);

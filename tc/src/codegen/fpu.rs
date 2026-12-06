@@ -334,6 +334,24 @@ impl<'a> CodeGen<'a> {
                 self.line(self.fpu_set_op(instr, 1, "t".into()));
             }
 
+            // P6 FCMOVcc: ST(0) = ST(i) if the condition (on the integer flags, as set by
+            // fcomi or cmp) holds; no stack effect.
+            Fcmovb | Fcmovnb | Fcmove | Fcmovne | Fcmovbe | Fcmovnbe | Fcmovu | Fcmovnu => {
+                let f = |n: &str| format!("ctx.cpu.flags.contains(Flags::{n})");
+                let cond = match instr.mnemonic() {
+                    Fcmovb => f("CF"),
+                    Fcmovnb => format!("!{}", f("CF")),
+                    Fcmove => f("ZF"),
+                    Fcmovne => format!("!{}", f("ZF")),
+                    Fcmovbe => format!("({} || {})", f("CF"), f("ZF")),
+                    Fcmovnbe => format!("!({} || {})", f("CF"), f("ZF")),
+                    Fcmovu => f("PF"),
+                    _ => format!("!{}", f("PF")),
+                };
+                let set = self.fpu_set_op(instr, 0, self.fpu_get_op(instr, 1));
+                self.line(format!("if {cond} {{ {set} }}"));
+            }
+
             // FUCOM* only differ from FCOM* in raising invalid-operation on QNaN operands,
             // and FPU exceptions are not modelled.
             Fcom | Fcomp | Fucom | Fucomp => {
