@@ -1505,10 +1505,18 @@ export function touchSettings(layout: TouchLayout | undefined, holdRight?: "now"
   if (layout.look) wrap.append(lookSlider());
   const changed = () => window.dispatchEvent(new Event(SETTINGS_EVENT));
   if (holdRight) {
-    const on = holdRight === "lift" ? "On (hold a finger still, lift: right click)" : "On (hold a finger still: right click)";
-    wrap.append(choice("Long-press orders", HOLD_ORDERS_KEY, [["1", on], ["0", "Off (it presses the left button)"]], holdOrdersOn() ? "1" : "0", changed));
+    // Long-press orders' "On" says what a held finger does: it follows Hold to right-click (the
+    // player's choice for this program, else the program's own), also as that one changes.
+    const on = (w: string) => (w === "lift" ? "On (hold a finger still, lift: right click)" : "On (hold a finger still: right click)");
+    const orders = choice("Long-press orders", HOLD_ORDERS_KEY, [["1", on(holdRightChoice(program, holdRight))], ["0", "Off (it presses the left button)"]], holdOrdersOn() ? "1" : "0", changed);
     const when: [string, string][] = [["now", "At once (moving on only moves the cursor)"], ["lift", "On lift (a ring shows; moving on drags)"]];
-    wrap.append(choice("Hold to right-click", holdRightKey(program), when, holdRightChoice(program, holdRight), changed));
+    const hold = choice("Hold to right-click", holdRightKey(program), when, holdRightChoice(program, holdRight), changed);
+    const holdSelect = hold.querySelector("select")!;
+    holdSelect.addEventListener("change", () => {
+      const onOption = orders.querySelector<HTMLOptionElement>('option[value="1"]');
+      if (onOption) onOption.textContent = on(holdSelect.value);
+    });
+    wrap.append(orders, hold);
   }
   if (layout.stick?.turn) {
     wrap.append(choice("Stick: strafe / turn", STICK_TURN_KEY, [["strafe", "Strafe (a drag on the game turns)"], ["turn", "Turn"]], stickTurns() ? "turn" : "strafe", changed));
