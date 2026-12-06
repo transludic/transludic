@@ -13,7 +13,7 @@ import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
-import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_DUKE, SHIP_RA, SHIP_UT } from "./config.js";
+import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_DUKE, SHIP_RA, SHIP_UT, WASM_BASE } from "./config.js";
 import { StartScreen } from "./start.js";
 import { diag, installDiag } from "./diag.js";
 import { Pause } from "./lifecycle.js";
@@ -612,7 +612,7 @@ class Host implements exe.WasmHost {
 
   /** What a guest thread's worker needs from the page (threads/PLAN.md): the program's name, and
    * its file worker and paused clock, if it has them. Set by main. */
-  threadInit: { name: string; ioWorker?: Worker; clock?: Int32Array } | undefined;
+  threadInit: { name: string; ioWorker?: Worker; clock?: Int32Array; split?: worker.SplitInfo } | undefined;
   /** The program's thread workers, running. */
   threads = new Set<Worker>();
 
@@ -654,7 +654,7 @@ class Host implements exe.WasmHost {
       init.ioWorker.postMessage({ port: channel.port1 }, [channel.port1]);
       io = channel.port2;
     }
-    const thread: worker.ThreadStart = { name: init.name, memory: this.wasmMemory, ptr, module, origin, io, clock: init.clock };
+    const thread: worker.ThreadStart = { name: init.name, memory: this.wasmMemory, ptr, module, origin, io, clock: init.clock, split: init.split };
     w.postMessage({ thread }, io ? [io] : []);
   }
 
@@ -1117,6 +1117,9 @@ type Program = {
   files?: { index: string; base: string; discard?: string[]; first?: string };
   dragPresses?: boolean;
   twoFingerScroll?: boolean;
+  /** Its build may split DLLs' code into modules of their own (build-wasm.sh): look for
+   * `<name>.split.json` beside its module (none: one module). */
+  split?: boolean;
 };
 /** A program's file tree: its files under DATA_BASE<tree>/, listed in INDEX_BASE<tree>-index.json
  * (config.ts; the dev server serves both from public/). */
@@ -1183,6 +1186,9 @@ const PROGRAMS = new Map<string, Program>([
   // hbm-index.json. Private: the user's own copy, never in a hosted build.
   ...(HOSTED ? [] : [["hbm_prog", {
     files: tree("hbm"),
+    // The mission scripts' DLLs (51 MB of the 93 MB of code) are modules of their own, each
+    // loaded with its mission (web/wasm_split.py).
+    split: true,
     // A 768 MB guest (build-wasm.sh): the highest guest top seen is 643 MB (M00 on the web). The
     // whole memory peaked at 933 MB (M00, M01: the guest, ~20 MB of static data and the host's
     // heap, of which the 32 MB file block cache). The maximum is what JavaScriptCore reserves
@@ -1423,6 +1429,16 @@ async function main() {
   for (const [param, value] of params) {
     if (param.startsWith("env.")) env.push([param.slice(4), value]);
   }
+  // Code split out of the program's module (worker.ts SplitCode): each DLL's module is one of the
+  // program's files (/theseus-split/<dll>.wasm, read when the program loads the DLL), so it's
+  // kept in OPFS and downloaded for offline play with the game's files.
+  const split = program.split && program.files ? await splitInfo(name) : undefined;
+  const splitFiles: [string, number, string, string][] = [];
+  if (split) {
+    env.push(["THESEUS_SPLIT", split.modules.map((m) => m.name).join(",")]);
+    for (const m of split.modules) splitFiles.push([`theseus-split/${m.name}.wasm`, m.size, m.hash, exeUrl(name, m.file)]);
+    console.log(`${name}: ${split.modules.length} code modules loaded with their DLLs (${split.modules.map((m) => m.name).join(", ")})`);
+  }
   // The program's files: its file worker (io.ts) lists them, then reads and writes them for it.
   // ?reset deletes the program's saved files and downloads.
   let files: [string, number][] | undefined;
@@ -1448,7 +1464,7 @@ async function main() {
         else if (m.wrote) navigator.storage.persist?.().then((granted) => console.log(`persistent storage: ${granted}`));
       };
       ioWorker.onerror = (e) => fail(new Error(`file worker: ${e.message}`));
-      const init: IoInit = { name, index, base, reset: params.has("reset"), discard, memory };
+      const init: IoInit = { name, index, base, reset: params.has("reset"), discard, memory, extra: splitFiles };
       ioWorker.postMessage({ init });
     });
     host.mark("files-listed");
@@ -1458,12 +1474,29 @@ async function main() {
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
   setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(name));
-  host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined };
+  host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined, ...(split ? { split } : {}) };
   const park = Number(params.get("parkthreads") ?? 0);
-  const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
+  const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(split ? { split } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
   diag("worker start", { files: files?.length });
   worker.postMessage(message, io ? [io] : []);
 }
+/** A file of the program's module directory (where worker.ts finds its wasm), as a URL. */
+function exeUrl(name: string, file: string): string {
+  return WASM_BASE ? new URL(`${WASM_BASE}${file}`, location.href).href : new URL(`./exe/${name}/${file}`, import.meta.url).href;
+}
+
+/** The program's `<name>.split.json` (web/wasm_split.py), if its build split its code. */
+async function splitInfo(name: string): Promise<worker.SplitInfo | undefined> {
+  try {
+    const response = await fetch(exeUrl(name, `${name}.split.json`), { cache: "no-cache" });
+    if (!response.ok) return undefined;
+    const info = await response.json();
+    return Array.isArray(info?.modules) ? info : undefined;
+  } catch {
+    return undefined; // not split (a server may answer a missing file with a page)
+  }
+}
+
 main().catch((e) => {
   diag("main failed", { error: String(e), stack: e?.stack });
   // On an iPad there's no console to read: say so on the page.

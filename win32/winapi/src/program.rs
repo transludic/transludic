@@ -89,6 +89,14 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
             ),
         }
     }
+    // On the web its code may be a wasm module of its own: loaded now, in this thread (others
+    // load it when they first call into it: split_code). THESEUS_SPLIT_EAGER=0 leaves that to
+    // split_code here too (to test it).
+    if let Some(i) = host::code_module_index(&normalize(data.name)) {
+        if host::env_var("THESEUS_SPLIT_EAGER").as_deref() != Some("0") {
+            host::load_code_module(i);
+        }
+    }
     if data.is_dll && data.entry != 0 {
         log::info!("{}: DllMain(PROCESS_ATTACH)", data.name);
         // No lock is held here: DllMain runs guest code that calls back into the API.
@@ -102,6 +110,40 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
         .find(|m| std::ptr::eq(m.data, data))
         .unwrap()
         .state = InitState::Ready;
+}
+
+/// The modules whose translated code is split out of the program's (host::code_module_index):
+/// their address ranges and split indexes.
+static SPLIT: std::sync::OnceLock<Vec<(u32, u32, usize)>> = std::sync::OnceLock::new();
+
+/// runtime's code hook (set_code_hook): a thread is about to enter code at `addr` in a split
+/// module's range, which it may not have loaded yet.
+fn split_code(addr: u32) {
+    let Some(&(_, _, i)) = SPLIT
+        .get()
+        .and_then(|s| s.iter().find(|&&(lo, hi, _)| (lo..hi).contains(&addr)))
+    else {
+        return;
+    };
+    host::load_code_module(i);
+}
+
+/// Register the split modules' ranges with the runtime (none natively).
+fn hook_split_code(all: &[&'static ModuleData]) {
+    let split: Vec<(u32, u32, usize)> = all
+        .iter()
+        .filter_map(|m| {
+            host::code_module_index(&normalize(m.name)).map(|i| (m.base, m.base + m.size, i))
+        })
+        .collect();
+    let (Some(lo), Some(hi)) = (
+        split.iter().map(|s| s.0).min(),
+        split.iter().map(|s| s.1).max(),
+    ) else {
+        return;
+    };
+    let _ = SPLIT.set(split);
+    runtime::set_code_hook(lo, hi, split_code);
 }
 
 /// GetProcAddress on a translated module; `name` is an export name or "ordinalN".
@@ -209,6 +251,7 @@ pub fn run(
         .collect();
 
     register();
+    hook_split_code(&all);
     let mut lock = kernel32::lock();
     *kernel32::mappings() = mappings;
     let mut ctx = Context::new(

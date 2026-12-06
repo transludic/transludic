@@ -57,6 +57,19 @@ guest_feature() {
     esac
 }
 
+# DLLs whose translated code goes into wasm modules of their own, loaded when the program loads
+# the DLL (web/wasm_split.py): a pattern on the names of the functions to move out, whose first
+# group names the module. Hitman: Blood Money's mission scripts (14 DLLs, 48 MB of wasm, one
+# loaded at a time). WASM_SPLIT=0 builds one module; WASM_SPLIT=<path> is Binaryen's wasm-split
+# (default: beside wasm-opt).
+split_pattern() {
+    case $1 in
+        # Only the translated functions (generated::part_N::f_<addr>): the crate's init, which
+        # copies the DLL's image into the guest at startup, stays.
+        hbm_prog) echo 'hbm_(m\d\d|hideout)\[[0-9a-f]+\]::generated::part_\d+::' ;;
+    esac
+}
+
 desired="$1"
 # CARGO_TARGET_DIR=<dir>: build elsewhere than target/, e.g. so a long wasm build doesn't hold
 # the lock native builds in target/ wait for.
@@ -86,6 +99,16 @@ for package in $packages; do
     # No zero-fill of .bss (the guest memory) at startup: the page's memory is always new, so
     # already zero, and the fill made every guest page resident (web/wasm_bss.py).
     python3 -I web/wasm_bss.py $out_dir/${file}/${file}_bg.wasm
+    rm -f $out_dir/${file}/${file}.*.wasm $out_dir/${file}/${file}.split.json
+    pattern=$(split_pattern $file)
+    wasm_split=${WASM_SPLIT:-$(dirname "$(command -v "$wasm_opt" || echo .)")/wasm-split}
+    if [[ -n "$pattern" && "$wasm_split" != 0 ]]; then
+        if [[ -x "$wasm_split" ]]; then
+            python3 -I web/wasm_split.py $out_dir/${file}/${file}_bg.wasm "$pattern" "$wasm_split"
+        else
+            echo "$file: no wasm-split (WASM_SPLIT=<path>): one module"
+        fi
+    fi
     echo "$file: wasm memory minimum and maximum (MB): $(python3 -I web/wasm_memory.py $out_dir/$file/${file}_bg.wasm)"
 done
 

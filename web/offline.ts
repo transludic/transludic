@@ -24,10 +24,12 @@ export function cacheKey(url: string, page = false): string {
 }
 
 /** Whether a URL is a game file (opfs.ts asks for them with ?v=<hash or size>), which goes to
- * OPFS and never into the cache. Keep in step with sw.js. */
+ * OPFS and never into the cache. A program's split code modules (host.ts) are among its files:
+ * .wasm with a hash. Keep in step with sw.js. */
 export function isGameFile(url: string): boolean {
   const u = new URL(url, location.href);
   const v = u.searchParams.get("v");
+  if (v !== null && /^[0-9a-f]{16}$/.test(v) && u.pathname.endsWith(".wasm")) return true;
   return v !== null && /^([0-9a-f]{16}|\d+)$/.test(v) && !/\.(js|mjs|ts|wasm|json|css|html|webmanifest)$/.test(u.pathname);
 }
 

@@ -296,6 +296,29 @@ pub fn spawn_thread(name: String, f: Box<dyn FnOnce() + Send>) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
+/// On the web, a DLL's translated code may be a wasm module of its own (build-wasm.sh splits it
+/// out of the program's: web/wasm_split.py), which every worker that runs the code instantiates
+/// (code_module_index, load_code_module). Natively, and for code that isn't split, there's none:
+/// the index of the module named so (a DLL's file stem: "m00"), if it's split.
+pub fn code_module_index(name: &str) -> Option<usize> {
+    #[cfg(target_family = "wasm")]
+    return wasm::code_module_index(name);
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Make split code module `index` (code_module_index) callable in this thread: read it (once
+/// for all threads), compile and instantiate it in this worker (once per worker).
+pub fn load_code_module(index: usize) {
+    #[cfg(target_family = "wasm")]
+    wasm::load_code_module(index);
+    #[cfg(not(target_family = "wasm"))]
+    let _ = index;
+}
+
 /// End the calling thread (not the first) from anywhere in its stack, without returning. Its
 /// Rust frames are abandoned, not unwound: the caller holds no locks. Natively the host thread
 /// parks for good; on the web the worker's stack is thrown away and the page ends the worker.

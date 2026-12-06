@@ -90,11 +90,26 @@ async function run(start: StartMessage) {
   WebAssembly.instantiateStreaming = (source, imports) => instantiateStreaming(source, imports).then(keep);
   (WebAssembly as any).instantiate = (bytes: any, imports: any) =>
     instantiate(bytes, imports).then((r: any) => (r instanceof WebAssembly.Instance ? r : keep(r)));
+  // A program with split code compiles from its bytes, not while they stream in: Chrome then holds
+  // ~90 MB more of the renderer for the whole run once a module is under ~80 MB (Blood Money's
+  // 66 MB; 89 MB didn't), and nothing of it compiling from bytes (it loses Chrome's code cache for
+  // return visits; JavaScriptCore compiles from bytes as fast).
+  const source = await (start.split ? (await wasmResponse(name)).arrayBuffer() : wasmResponse(name));
+  let exports: any;
   try {
-    await exe.default({ module_or_path: wasmResponse(name), memory });
+    exports = await exe.default({ module_or_path: source, memory });
   } finally {
     Object.assign(WebAssembly, { instantiateStreaming, instantiate });
   }
+  // The bytes, compiled: free them now (transfer detaches them), not whenever this worker's
+  // JavaScript next collects garbage, which a worker running the program rarely does.
+  if (source instanceof ArrayBuffer) (source as any).transfer?.(0);
+  // Code split out of the module (SplitCode). A split module without its list (the page found no
+  // <name>.split.json) would trap at its first DLL's code: say why now.
+  if (!start.split && wasmModule && WebAssembly.Module.customSections(wasmModule, "theseus.split").length) {
+    throw new Error(`${name}: its code is split into modules, but ${name}.split.json wasn't found beside it`);
+  }
+  split = start.split ? new SplitCode(start.split, name, memory, "program worker", exports, wasmModule) : undefined;
   diag("wasm instantiated", { ms: Math.round(performance.now() - begin) });
   // ?parkthreads=N: N idle thread workers on this module, to measure what each costs.
   for (let i = 0; i < (start.park ?? 0); i++) (self as any).send_to_host("spawn_thread", [0, `parked ${i}`], 0);
@@ -177,6 +192,7 @@ async function runThread(start: ThreadStart) {
   const exe = await importGlue(name);
   // Its own shadow stack (1 MB, as the program worker's) and TLS block, in the shared memory.
   const wasm = exe.initSync({ module, memory, thread_stack_size: THREAD_STACK });
+  split = start.split ? new SplitCode(start.split, name, memory, "thread worker", wasm) : undefined;
   [program, programMemory] = [exe, memory];
   self.postMessage({ func: "thread_started", args: [], retAddr: 0 });
   // ?parkthreads (a measurement): an instance that runs nothing and stays.
@@ -189,6 +205,55 @@ async function runThread(start: ThreadStart) {
   }
   wasm.__wbindgen_thread_destroy();
   self.postMessage({ func: "thread_exit", args: [], retAddr: 0 });
+}
+
+/** This worker's split code, if the program has some. */
+let split: SplitCode | undefined;
+
+/** A program module's code split into modules of their own (build-wasm.sh, web/wasm_split.py;
+ * its `<name>.split.json`): a DLL's translated functions, whose slots in the program's tables
+ * are empty until the DLL's module is instantiated on the same memory and tables in that worker
+ * (tables are per instance). The program asks for it (theseus_code_module, host's
+ * load_code_module) before a thread first runs the DLL's code: at LoadLibrary, and in any other
+ * thread before it enters the DLL's code. It has read the module's bytes by then (as one of the
+ * program's files), into its memory, where split_registry says. Nothing is unloaded. */
+class SplitCode {
+  private instances: (WebAssembly.Instance | undefined)[] = [];
+  private registry: number;
+
+  constructor(private info: SplitInfo, program: string, private memory: WebAssembly.Memory, private where: string, private exports: any, module?: WebAssembly.Module) {
+    // The program module's build (a custom section wasm_split.py adds) must be the modules'.
+    const id = module && WebAssembly.Module.customSections(module, "theseus.split")[0];
+    if (module && (!id || new TextDecoder().decode(id) !== info.build)) {
+      throw new Error(`${program}: its code modules (${info.build}) aren't from its module's build: reload, or rebuild it`);
+    }
+    this.registry = exports.split_registry() >>> 0;
+    (self as any).theseus_code_module = (i: number) => this.load(i);
+  }
+
+  /** Instantiate module `i` in this worker (once). */
+  load(i: number) {
+    if (this.instances[i]) return;
+    const m = this.info.modules[i]!;
+    const begin = performance.now();
+    const words = new Uint32Array(this.memory.buffer, this.registry, 2 * (i + 1));
+    const len = Atomics.load(words, 2 * i + 1);
+    if (!len) throw new Error(`${m.file}: not read`);
+    // A copy: a module compiles from unshared memory.
+    const bytes = new Uint8Array(this.memory.buffer, Atomics.load(words, 2 * i), len).slice();
+    const module = new WebAssembly.Module(bytes);
+    (bytes.buffer as any).transfer?.(0); // freed now (see run)
+    this.instances[i] = new WebAssembly.Instance(module, { [this.info.imports]: this.exports });
+    console.log(`${m.file}: compiled and instantiated in ${Math.round(performance.now() - begin)} ms (${this.where})`);
+  }
+}
+
+/** A program's `<name>.split.json` (web/wasm_split.py). */
+export interface SplitInfo {
+  /** The build's id, and the namespace the modules import the program's exports from. */
+  build: string;
+  imports: string;
+  modules: { name: string; file: string; size: number; hash: string }[];
 }
 
 /** Each thread worker's wasm shadow stack: the size the program's own instance gets (Rust's
@@ -206,6 +271,7 @@ export interface ThreadStart {
   origin: number;
   io?: MessagePort;
   clock?: Int32Array;
+  split?: SplitInfo;
 }
 
 export interface StartMessage {
@@ -220,6 +286,8 @@ export interface StartMessage {
   clock?: Int32Array;
   /** ?parkthreads=N: start N thread workers that run nothing (a measurement). */
   park?: number;
+  /** Its code split into modules (SplitCode). */
+  split?: SplitInfo;
 }
 
 self.onmessage = (e: MessageEvent<StartMessage | { thread: ThreadStart }>) => {
