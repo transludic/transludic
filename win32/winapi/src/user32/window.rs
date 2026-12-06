@@ -113,20 +113,46 @@ pub(crate) fn dump_frame<'a>(
     height: u32,
     rgba: impl FnOnce() -> Option<std::borrow::Cow<'a, [u8]>>,
 ) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static FRAME: AtomicU64 = AtomicU64::new(0);
-    let n = FRAME.fetch_add(1, Ordering::Relaxed);
-    let Ok(dir) = std::env::var("THESEUS_SHOT_DIR") else {
-        return;
-    };
+    use std::sync::atomic::Ordering;
+    let n = super::script::FRAMES.fetch_add(1, Ordering::Relaxed);
+    // A scripted step waiting for a pixel (THESEUS_INPUT until/tapuntil) looks at every other
+    // frame.
+    let probe = super::script::pixel_wanted().filter(|_| n % 2 == 0);
+    let dir = std::env::var("THESEUS_SHOT_DIR").ok();
     let every = std::env::var("THESEUS_SHOT_EVERY")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(250);
-    if n % every != 0 {
+    let shot = dir.is_some() && n % every == 0;
+    // THESEUS_FRAME_STATS=1: every frame's share of near-white and of black pixels, logged when
+    // most of it is white (looking for flashes).
+    static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let stats = *STATS.get_or_init(|| std::env::var_os("THESEUS_FRAME_STATS").is_some());
+    if !shot && probe.is_none() && !stats {
         return;
     }
     let Some(pixels) = rgba() else {
+        return;
+    };
+    if stats {
+        let total = (pixels.len() / 4).max(1);
+        let white = pixels
+            .chunks_exact(4)
+            .filter(|p| p[0] > 0xe0 && p[1] > 0xe0 && p[2] > 0xe0)
+            .count();
+        if white * 3 > total {
+            log::warn!("frame {n}: {}% near-white", white * 100 / total);
+        }
+    }
+    if let Some((x, y)) = probe.filter(|&(x, y)| x < width && y < height) {
+        let i = (y * width + x) as usize * 4;
+        if let Some(p) = pixels.get(i..i + 3) {
+            super::script::pixel_seen(
+                u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]),
+            );
+        }
+    }
+    let Some(dir) = dir.filter(|_| shot) else {
         return;
     };
     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();

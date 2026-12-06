@@ -7,6 +7,12 @@
 //! homing, then a click at the cursor; `point:X,Y` the same without the click; `to:X,Y` a
 //! MouseTo without homing; `wheel:N` turns the
 //! wheel N notches. The events enter the same queue as real host input.
+//!
+//! Steps that wait for the game rather than the clock (robust on a loaded machine): `frames:N`
+//! waits until N more frames have been presented; `until:X,Y,RRGGBB` until the presented
+//! frame's pixel at (X,Y) has that color; `tapuntil:TX,TY,X,Y,RRGGBB` taps (TX,TY) every two
+//! seconds until it does (a button that only takes clicks once the game is ready for them).
+//! The frame steps need presented frames to go through user32's frame hook (dump_frame).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -25,6 +31,40 @@ enum Step {
     /// MouseTo, with home; a tap also clicks.
     To(i32, i32, bool, bool),
     Wheel(i32),
+    /// Wait for this many presented frames from when the step is reached (then the frame count
+    /// to reach).
+    Frames(u64, Option<u64>),
+    /// Wait until the presented frame's pixel at (x, y) is this RGB; with a tap target, tap it
+    /// every TAP_EVERY_MS meanwhile.
+    Until {
+        x: u32,
+        y: u32,
+        rgb: u32,
+        tap: Option<(i32, i32)>,
+        last_tap: Option<u32>,
+    },
+}
+
+const TAP_EVERY_MS: u32 = 2000;
+
+/// Presented frames so far (dump_frame counts them).
+pub(crate) static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The pixel a waiting `until` step looks at, and the color last seen there (0xff000000 set
+/// when seen).
+static PIXEL_WANT: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+static PIXEL_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The pixel a waiting step wants from the next presented frame, if any.
+pub(crate) fn pixel_wanted() -> Option<(u32, u32)> {
+    *PIXEL_WANT.lock().unwrap()
+}
+
+/// The presented frame's color at the wanted pixel.
+pub(crate) fn pixel_seen(rgb: u32) {
+    PIXEL_SEEN.store(
+        0xff00_0000 | (rgb & 0xff_ffff),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -123,6 +163,40 @@ fn parse(spec: &str) -> VecDeque<Step> {
                 })
             }
             "wheel" => arg.parse().ok().map(Step::Wheel),
+            "frames" => arg.parse().ok().map(|n| Step::Frames(n, None)),
+            "until" | "tapuntil" => {
+                // The color is hex: parse it apart from the coordinates.
+                let rgb = arg
+                    .rsplit(',')
+                    .next()
+                    .and_then(|c| u32::from_str_radix(c, 16).ok());
+                let coords: Vec<i64> = arg
+                    .split(',')
+                    .rev()
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .filter_map(|v| v.parse().ok())
+                    .collect();
+                match (cmd, coords.as_slice(), rgb) {
+                    ("until", [x, y], Some(rgb)) => Some(Step::Until {
+                        x: *x as u32,
+                        y: *y as u32,
+                        rgb,
+                        tap: None,
+                        last_tap: None,
+                    }),
+                    ("tapuntil", [tx, ty, x, y], Some(rgb)) => Some(Step::Until {
+                        x: *x as u32,
+                        y: *y as u32,
+                        rgb,
+                        tap: Some((*tx as i32, *ty as i32)),
+                        last_tap: None,
+                    }),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         match step {
@@ -156,6 +230,67 @@ pub fn due_events() -> Vec<Message> {
     let now = script.clock;
     let mut out = Vec::new();
     while now >= script.next_at {
+        // Steps that wait for the game stay at the front until it is ready.
+        match script.steps.front_mut() {
+            Some(Step::Frames(n, until)) => {
+                let frames = FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                let target = *until.get_or_insert(frames + *n);
+                if frames < target {
+                    break;
+                }
+                script.steps.pop_front();
+                log::info!("THESEUS_INPUT: frame {frames} at {now} ms");
+                continue;
+            }
+            Some(Step::Until {
+                x,
+                y,
+                rgb,
+                tap,
+                last_tap,
+            }) => {
+                let seen = PIXEL_SEEN.load(std::sync::atomic::Ordering::Relaxed);
+                let want = Some((*x, *y));
+                let mut w = PIXEL_WANT.lock().unwrap();
+                if *w != want {
+                    // A new wait: what was seen before was another pixel's.
+                    *w = want;
+                    PIXEL_SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
+                } else if seen == 0xff00_0000 | *rgb {
+                    *w = None;
+                    drop(w);
+                    script.steps.pop_front();
+                    log::info!("THESEUS_INPUT: pixel matched at {now} ms");
+                    continue;
+                }
+                drop(w);
+                if let Some((tx, ty)) = *tap {
+                    if last_tap.is_none_or(|t| now.wrapping_sub(t) >= TAP_EVERY_MS) {
+                        *last_tap = Some(now);
+                        let at = (host::AT_CURSOR, host::AT_CURSOR);
+                        out.push(Message::MouseTo {
+                            x: tx,
+                            y: ty,
+                            home: true,
+                        });
+                        out.push(Message::MouseDown(MouseMessage {
+                            x: at.0,
+                            y: at.1,
+                            button: MouseButton::Left,
+                            buttons: MouseButton::Left,
+                        }));
+                        out.push(Message::MouseUp(MouseMessage {
+                            x: at.0,
+                            y: at.1,
+                            button: MouseButton::Left,
+                            buttons: MouseButton::empty(),
+                        }));
+                    }
+                }
+                break;
+            }
+            _ => {}
+        }
         let Some(step) = script.steps.pop_front() else {
             break;
         };
@@ -224,6 +359,7 @@ pub fn due_events() -> Vec<Message> {
                 }
             }
             Step::Wheel(n) => out.push(Message::MouseWheel(120 * n)),
+            Step::Frames(..) | Step::Until { .. } => unreachable!(),
         }
         log::info!("THESEUS_INPUT: step at {now} ms (host clock {host_now} ms)");
     }
