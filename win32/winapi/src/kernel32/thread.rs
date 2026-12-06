@@ -98,9 +98,9 @@ impl kernel32::State {
             ctx.funcs,
         ));
         self.init_thread(&mut new_ctx, teb(ctx).Peb);
-        crate::gil::thread_created();
+        let ticket = crate::gil::thread_created();
         let body = Box::new(move || {
-            crate::gil::thread_body(|| {
+            crate::gil::thread_body(ticket, || {
                 let ctx = &mut *new_ctx;
                 crate::crash::set_context(ctx);
                 if suspended {

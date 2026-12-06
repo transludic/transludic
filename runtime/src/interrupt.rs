@@ -52,8 +52,45 @@ pub fn serve(ctx: &mut Context) {
         return;
     }
     MAX_DEPTH.store(LIMIT.load(Ordering::Relaxed), Ordering::Relaxed);
+    if PREEMPT.swap(false, Ordering::Relaxed) {
+        if let Some(f) = PREEMPT_HOOK.get() {
+            f(ctx);
+        }
+    }
     if let Some(f) = HANDLER.get() {
         f(ctx);
+    }
+}
+
+static PREEMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PREEMPT_HOOK: OnceLock<fn(&mut Context)> = OnceLock::new();
+
+/// What a preemption runs (winapi bot.rs: advance the virtual clock, hand the turn over).
+pub fn set_preempt_hook(f: fn(&mut Context)) {
+    let _ = PREEMPT_HOOK.set(f);
+}
+
+/// Request a preemption: the preempt hook runs at the program's next call, as an interrupt.
+pub fn preempt() {
+    PREEMPT.store(true, Ordering::Relaxed);
+    request();
+}
+
+static PREEMPT_NOW: OnceLock<fn()> = OnceLock::new();
+
+/// What a quantum's end runs at once, between two guest blocks (coverage.rs cov_tick, on the
+/// program's own thread): winapi bot.rs hands the turn over there. Waiting for the program's
+/// next call (`preempt`) isn't enough: a loop that makes no calls, spinning on a flag another
+/// thread sets, would never let that thread run.
+pub fn set_preempt_now(f: fn()) {
+    let _ = PREEMPT_NOW.set(f);
+}
+
+/// A quantum ended (coverage.rs): the preempt-now hook if set, else a preemption at the next call.
+pub fn quantum_end() {
+    match PREEMPT_NOW.get() {
+        Some(f) => f(),
+        None => preempt(),
     }
 }
 

@@ -61,10 +61,10 @@ pub fn configure() {
 }
 
 fn report(addr: u32, region: &'static str) {
-    host::report(
-        "interp",
-        &format!(r#"{{"kind":"interp-entry","addr":"{addr:#x}","region":"{region}"}}"#),
-    );
+    let json = format!(r#"{{"kind":"interp-entry","addr":"{addr:#x}","region":"{region}"}}"#);
+    host::report("interp", &json);
+    // The test bots count these as events (bot.rs).
+    crate::bot::event(json);
 }
 
 /// The executable sections of each module (its PE section headers, which tc maps with the

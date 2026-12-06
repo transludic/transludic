@@ -252,6 +252,7 @@ impl MessageQueue {
 
     /// Read one pending host message, if any available.
     fn poll_host(&mut self) {
+        crate::bot::tick();
         for message in super::script::due_events() {
             self.enqueue_message(message);
         }
@@ -264,6 +265,7 @@ impl MessageQueue {
     /// Read every pending host message. DirectInput calls this to refresh
     /// input state without going through the window message queue.
     pub fn poll_host_all(&mut self) {
+        crate::bot::tick();
         for message in super::script::due_events() {
             self.enqueue_message(message);
         }
@@ -769,6 +771,15 @@ static THREAD_MESSAGES: std::sync::Mutex<Vec<(u32, MSG)>> = std::sync::Mutex::ne
 static THREAD_MESSAGE_POSTED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn read_thread_message(thread_id: u32) -> MSG {
+    let take = || {
+        let mut queue = THREAD_MESSAGES.lock().unwrap();
+        let i = queue.iter().position(|(id, _)| *id == thread_id)?;
+        Some(queue.remove(i).1)
+    };
+    // Deterministic turns (the test bots, gil.rs): the wait looks again at each turn.
+    if crate::gil::deterministic() {
+        return crate::gil::wait_until(None, take, || None).unwrap();
+    }
     // Other threads run while this one waits (crate::gil); the queue's lock is dropped before
     // this thread takes its turn back.
     crate::gil::blocking(|| {

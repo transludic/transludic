@@ -23,7 +23,8 @@ mod segofs;
 mod sse;
 pub use callprof::{CallKind, call_profile};
 pub use coverage::{
-    CoverageModule, coverage_modules, coverage_register, note_failure, take_failure,
+    CoverageModule, cov_tick, coverage_modules, coverage_register, note_failure, set_cov_quantum,
+    take_failure,
 };
 pub use hooks::{
     EntryHook, Lifted, entry_hook, lifted, register_lifted, run_lifted, run_translated,

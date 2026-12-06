@@ -514,6 +514,15 @@ impl Host {
     }
 
     pub fn create_audio_stream(&self, spec: host::AudioSpec) -> AudioStream {
+        // Under the virtual clock the stream drains by that clock, as a missing device's does:
+        // a real device would drain by the wall clock, feeding it back into the program's timing
+        // (and its thread would be lost in a fork, see winapi tfork.rs).
+        if crate::vclock::on() {
+            return AudioStream(
+                std::ptr::null_mut(),
+                std::sync::Mutex::new(host::Drain::new(spec)),
+            );
+        }
         unsafe {
             let stream = sdl::audio::SDL_OpenAudioDeviceStream(
                 sdl::audio::SDL_AudioDeviceID::DEFAULT_PLAYBACK,

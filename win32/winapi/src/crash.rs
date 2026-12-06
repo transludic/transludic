@@ -142,6 +142,8 @@ pub fn report_failure(kind: &str, fields: &str) {
     let _ = guest_state(&mut json);
     json.push('}');
     host::report("fail", &json);
+    // The test bots: sent to the controller, then the process ends.
+    crate::bot::failure(kind, &json);
 }
 
 /// Set once the run's end was reported (a panic, or the program's exit): later panics, e.g.

@@ -3,6 +3,12 @@
 //! reached. A separate test build, never deployed; with the variable unset tc's output is
 //! unchanged.
 //!
+//! TC_COVERAGE=counts: the byte counts the block's runs instead (saturating at 255), so a reader
+//! that resets the array between reads gets hit counts to bucket the way AFL does (1, 2, 3, 4-7,
+//! 8-15, 16-31, 32-127, 128+): the test bots' reward (tools/bots). Readers that only ask
+//! whether a byte is nonzero see the same as with 1. Each block also counts its instructions
+//! down from the runtime's budget (runtime::cov_tick), the bots' deterministic preemption.
+//!
 //! - The byte's index is the block's position among the module's blocks sorted by address (the
 //!   keys of `Partition::owner`), so a block emitted several times (shared by functions, retried
 //!   generation, a structured function's `_r` copy) always sets the same byte.
@@ -37,26 +43,53 @@ pub fn on() -> bool {
     std::env::var_os("TC_COVERAGE").is_some_and(|v| v != "0")
 }
 
+/// TC_COVERAGE=counts: hit counts rather than a flag.
+fn counts() -> bool {
+    std::env::var_os("TC_COVERAGE").is_some_and(|v| v == "counts")
+}
+
 /// A module's coverage plan: block address -> byte index, and the blocks whose code panics.
 pub struct Coverage {
     pub index: HashMap<u32, u32>,
     pub gaps: BTreeSet<u32>,
+    /// Counts builds: each block's instruction count, its charge to the runtime's budget.
+    sizes: HashMap<u32, u32>,
+    counts: bool,
 }
 
 impl Coverage {
-    pub fn new(blocks: impl Iterator<Item = u32>) -> Self {
+    pub fn new(blocks: impl Iterator<Item = u32>, code: &HashMap<u32, Block>) -> Self {
+        let index: HashMap<u32, u32> = blocks.enumerate().map(|(i, a)| (a, i as u32)).collect();
+        let sizes = index
+            .keys()
+            .map(|&a| {
+                let n = match code.get(&a).map(|b| &b.ty) {
+                    Some(BlockType::Instrs(instrs)) => instrs.len() as u32,
+                    _ => 1,
+                };
+                (a, n)
+            })
+            .collect();
         Coverage {
-            index: blocks.enumerate().map(|(i, a)| (a, i as u32)).collect(),
+            index,
             gaps: BTreeSet::new(),
+            sizes,
+            counts: counts(),
         }
     }
 
-    /// The statement that marks block `addr` as run.
+    /// The statement that marks block `addr` as run. Counts builds also charge the block's
+    /// instruction count to the runtime's budget (so splitting a block, as a new entry does,
+    /// leaves the budget's run the same).
     pub fn mark(&self, addr: u32) -> String {
         let Some(i) = self.index.get(&addr) else {
             panic!("coverage: block {addr:#x} has no index");
         };
-        format!("cv({i});")
+        if self.counts {
+            format!("cv({i}, {});", self.sizes[&addr])
+        } else {
+            format!("cv({i});")
+        }
     }
 }
 
@@ -76,11 +109,20 @@ pub fn hash(name: &str, blocks: &[u32]) -> u64 {
 
 /// The array, the per-block store and the registration `init` calls (cov_register).
 pub fn statics(name: &str, base: u32, hash: u64, n: usize) -> String {
+    let (args, store) = if counts() {
+        (
+            "i: usize, n: i64",
+            "let p = (&raw mut COV).cast::<u8>().add(i); *p = (*p).saturating_add(1); runtime::cov_tick(n);",
+        )
+    } else {
+        ("i: usize", "*(&raw mut COV).cast::<u8>().add(i) = 1;")
+    };
     format!(
-        "/// tc TC_COVERAGE: one byte per translated block, set when it runs (codegen/coverage.rs).
+        "/// tc TC_COVERAGE: one byte per translated block, set or counted when it runs
+/// (codegen/coverage.rs).
 pub(crate) static mut COV: [u8; {n}] = [0; {n}];
 #[inline(always)]
-pub(crate) fn cv(i: usize) {{ unsafe {{ *(&raw mut COV).cast::<u8>().add(i) = 1; }} }}
+pub(crate) fn cv({args}) {{ unsafe {{ {store} }} }}
 fn cov_register() {{ runtime::coverage_register({name:?}, {base:#x}, {hash:#x}, (&raw mut COV).cast::<u8>(), {n}); }}
 "
     )

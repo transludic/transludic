@@ -163,6 +163,11 @@ fn raise(ctx: &mut Context, code: u32, flags: u32, args: &[u32], ret: u32, esp_a
     ctx.memory
         .write::<u32>(base + RECORD_SIZE + CONTEXT_SIZE + 4, 0);
     log::info!("RaiseException: {}", describe(ctx, base));
+    if crate::bot::on() {
+        crate::bot::event(format!(
+            "{{\"kind\":\"exception\",\"code\":\"{code:#x}\",\"at\":\"{ret:#x}\"}}"
+        ));
+    }
     let head = chain_head(ctx);
     call_handler(ctx, base, head)
 }
