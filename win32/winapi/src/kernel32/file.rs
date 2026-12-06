@@ -309,6 +309,54 @@ fn echoed(name: &str) -> bool {
     base.eq_ignore_ascii_case(want)
 }
 
+/// Files a plain open (read, OPEN_EXISTING) found missing, by the name the program gave, with
+/// the error it got: `Some(code)` records one, `None` looks one up. Some programs retry the same
+/// missing file every frame (the Deus Ex demo's engine, its map's localization file); resolving
+/// the name again lists its directory each time (case-insensitive matching). The entries hold
+/// while no file is created, removed or renamed and the current directory stays
+/// (host::fs::generation).
+fn missing(name: &str, record: Option<u32>) -> Option<u32> {
+    use std::collections::HashMap;
+    static MISSING: std::sync::Mutex<Option<(u64, HashMap<String, u32>)>> =
+        std::sync::Mutex::new(None);
+    let generation = host::fs::generation();
+    let mut m = MISSING.lock().unwrap();
+    let (at, names) = m.get_or_insert_with(|| (generation, HashMap::new()));
+    if *at != generation || names.len() >= 1024 {
+        *at = generation;
+        names.clear();
+    }
+    match record {
+        Some(code) => {
+            names.insert(name.to_string(), code);
+            None
+        }
+        None => names.get(name).copied(),
+    }
+}
+
+/// Whether this is the first failed open of `path` (it is then logged as a warning, later ones at
+/// debug level). Some programs retry the same missing file every frame: the Deus Ex demo's engine
+/// looks for the current map's localization file (01_NYC_UNATCOIsland.int, which doesn't exist)
+/// once a frame, and in a browser every warning is a console message from the worker.
+fn first_failure(path: &std::path::Path) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<std::path::PathBuf>>> =
+        std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap();
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.contains(path) {
+        return false;
+    }
+    // Bounded: a program probing many different names keeps warning about each new one until
+    // the set is full, then about none.
+    if seen.len() < 4096 {
+        seen.insert(path.to_path_buf());
+        true
+    } else {
+        false
+    }
+}
+
 /// Handles of files whose writes are echoed (see echoed).
 static ECHO: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
@@ -317,7 +365,6 @@ pub(super) fn create_file(
     dwDesiredAccess: u32,
     dwCreationDisposition: CreationDisposition,
 ) -> crate::HANDLE {
-    let path = resolve_path(name);
     // An empty name isn't a file (it would resolve to the current directory, whose reads fail
     // forever): the Dark Engine opens "" for an unset path and reads until it gets data.
     if name.is_empty() {
@@ -325,6 +372,13 @@ pub(super) fn create_file(
         return crate::HANDLE::invalid();
     }
     let write = dwDesiredAccess & GENERIC_WRITE != 0;
+    // A read of a file known to be missing fails at once (see `missing`).
+    let plain_open = !write && matches!(dwCreationDisposition, CreationDisposition::OPEN_EXISTING);
+    if plain_open && let Some(code) = missing(name, None) {
+        super::set_last_error(code);
+        return crate::HANDLE::invalid();
+    }
+    let path = resolve_path(name);
     let read = dwDesiredAccess & GENERIC_READ != 0;
     let mut opts = host::fs::OpenOptions::new();
     opts.read(read || !write);
@@ -370,8 +424,16 @@ pub(super) fn create_file(
             handle
         }
         Err(err) => {
-            log::warn!("CreateFile({name:?} => {path:?}): {err}");
-            super::set_last_error(super::io_error_code(&err));
+            if first_failure(&path) {
+                log::warn!("CreateFile({name:?} => {path:?}): {err}");
+            } else {
+                log::debug!("CreateFile({name:?} => {path:?}): {err} (again)");
+            }
+            let code = super::io_error_code(&err);
+            super::set_last_error(code);
+            if plain_open && err.kind() == std::io::ErrorKind::NotFound {
+                missing(name, Some(code));
+            }
             crate::HANDLE::invalid()
         }
     }
