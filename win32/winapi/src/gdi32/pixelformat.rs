@@ -50,6 +50,10 @@ pub fn DescribePixelFormat(ctx: &mut Context, hdc: u32, format: i32, size: u32, 
 
 #[win32_derive::dllexport]
 pub fn SwapBuffers(ctx: &mut Context, hdc: u32) -> bool {
+    if crate::gl::active() {
+        crate::gl::exports::swap_buffers(ctx);
+        return true;
+    }
     crate::opengl32::swap_buffers(ctx);
     true
 }

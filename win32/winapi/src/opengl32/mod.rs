@@ -9,12 +9,14 @@
 use crate::Context;
 use std::sync::Mutex;
 
+mod compat;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod egl;
 mod front;
 #[cfg(target_family = "wasm")]
 pub(crate) mod remote;
 pub(crate) mod render;
+pub use compat::*;
 pub use front::*;
 use render::Renderer;
 
@@ -408,6 +410,10 @@ const GL_MAX_TEXTURE_UNITS_ARB: u32 = 0x84e2;
 /// no paletted textures, plain RGBA uploads.
 #[win32_derive::dllexport]
 pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
+    if crate::gl::active() {
+        // compat:
+        return crate::gl::exports::glGetString(ctx, name as _);
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::get_string(ctx, name);
     }
@@ -435,6 +441,11 @@ pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glGetIntegerv(ctx, pname as _, params as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         let v = crate::opengl32_core::shared::get_integers(pname).unwrap_or(vec![0]);
         for (i, x) in v.iter().enumerate() {
@@ -481,6 +492,11 @@ fn get_values(
 
 #[win32_derive::dllexport]
 pub fn glGetFloatv(ctx: &mut Context, pname: u32, params: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glGetFloatv(ctx, pname as _, params as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         let v = crate::opengl32_core::shared::get(pname).unwrap_or(vec![0.]);
         for (i, x) in v.iter().enumerate() {
@@ -495,6 +511,11 @@ pub fn glGetFloatv(ctx: &mut Context, pname: u32, params: u32) {
 
 #[win32_derive::dllexport]
 pub fn glGetDoublev(ctx: &mut Context, pname: u32, params: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glGetDoublev(ctx, pname as _, params as _);
+        return;
+    }
     get_values(ctx, pname, params, 8, |ctx, a, v| {
         ctx.memory.write::<f64>(a, v)
     });
@@ -502,6 +523,11 @@ pub fn glGetDoublev(ctx: &mut Context, pname: u32, params: u32) {
 
 #[win32_derive::dllexport]
 pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glGetBooleanv(ctx, pname as _, params as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         let v = crate::opengl32_core::shared::get(pname).unwrap_or(vec![0.]);
         for (i, x) in v.iter().enumerate() {
@@ -516,6 +542,11 @@ pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
 
 #[win32_derive::dllexport]
 pub fn glGenTextures(ctx: &mut Context, n: i32, textures: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glGenTextures(ctx, n as _, textures as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::gen_textures(ctx, n, textures);
     }
@@ -529,11 +560,19 @@ pub fn glGenTextures(ctx: &mut Context, n: i32, textures: u32) {
 
 #[win32_derive::dllexport]
 pub fn glGetError(_ctx: &mut Context) -> u32 {
+    if crate::gl::active() {
+        // compat:
+        return crate::gl::exports::glGetError(_ctx);
+    }
     0
 }
 
 #[win32_derive::dllexport]
 pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
+    if crate::gl::active() {
+        // compat:
+        return crate::gl::exports::glIsEnabled(_ctx, cap as _);
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::is_enabled(cap);
     }
@@ -543,6 +582,10 @@ pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn glIsTexture(_ctx: &mut Context, texture: u32) -> u32 {
+    if crate::gl::active() {
+        // compat:
+        return crate::gl::exports::glIsTexture(_ctx, texture as _);
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::is_texture(texture) as u32;
     }
@@ -555,6 +598,14 @@ const HGLRC: u32 = 0x6c_0001;
 
 #[win32_derive::dllexport]
 pub fn wglCreateContext(_ctx: &mut Context, hdc: u32) -> u32 {
+    // The compatibility front end on the WebGPU layer (crate::gl), for programs that opted in.
+    if crate::gl::wanted() {
+        let Some((w, h)) = crate::user32::host_window_size() else {
+            return 0;
+        };
+        crate::gl::create(w, h);
+        return HGLRC;
+    }
     let made = GL.with_borrow_mut(|g| {
         if g.is_none() {
             match create_renderer() {
@@ -621,6 +672,15 @@ pub fn wglGetProcAddress(ctx: &mut Context, name: u32) -> u32 {
         return 0;
     }
     let name = ctx.memory.read_str(name);
+    if crate::gl::active() {
+        let addr = crate::kernel32::lookup_export("opengl32_ext", &name)
+            .or_else(|| crate::kernel32::lookup_export("opengl32", &name))
+            .unwrap_or(0);
+        if addr == 0 {
+            log::debug!("wglGetProcAddress({name}): not provided");
+        }
+        return addr;
+    }
     let addr = crate::opengl32_core::get_proc_address(&name);
     if addr == 0 {
         log::trace!("wglGetProcAddress({name}): not provided");
@@ -629,31 +689,85 @@ pub fn wglGetProcAddress(ctx: &mut Context, name: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn glVertex4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
+pub fn glVertex4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glVertex4f(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glVertex2fv(_ctx: &mut Context, a0: u32) {}
+pub fn glVertex2fv(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glVertex2fv(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glVertex4fv(_ctx: &mut Context, a0: u32) {}
+pub fn glVertex4fv(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glVertex4fv(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glTexCoord3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
+pub fn glTexCoord3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexCoord3f(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glTexCoord4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
+pub fn glTexCoord4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexCoord4f(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glColor3ub(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glColor3ub(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glColor3ub(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glColor3ubv(_ctx: &mut Context, a0: u32) {}
+pub fn glColor3ubv(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glColor3ubv(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glNormal3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
+pub fn glNormal3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glNormal3f(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glNormal3fv(_ctx: &mut Context, a0: u32) {}
+pub fn glNormal3fv(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glNormal3fv(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glTexImage1D(
@@ -670,82 +784,210 @@ pub fn glTexImage1D(
 }
 
 #[win32_derive::dllexport]
-pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexParameteriv(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexParameterfv(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glTexEnvi(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {}
+pub fn glTexEnvi(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexEnvi(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glTexEnvf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
+pub fn glTexEnvf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexEnvf(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glTexEnviv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glTexEnviv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexEnviv(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glTexEnvfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glTexEnvfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexEnvfv(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glTexGeni(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {}
+pub fn glTexGeni(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexGeni(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glTexGenf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
+pub fn glTexGenf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexGenf(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glTexGenfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glTexGenfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexGenfv(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glClearStencil(_ctx: &mut Context, a0: i32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glClearStencil(_ctx, a0 as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::clear_stencil(a0);
     }
 }
 
 #[win32_derive::dllexport]
-pub fn glLoadMatrixd(_ctx: &mut Context, a0: u32) {}
+pub fn glLoadMatrixd(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glLoadMatrixd(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glMultMatrixd(_ctx: &mut Context, a0: u32) {}
+pub fn glMultMatrixd(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glMultMatrixd(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glTranslated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {}
+pub fn glTranslated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTranslated(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glScalef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
+pub fn glScalef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glScalef(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glScaled(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {}
+pub fn glScaled(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glScaled(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {}
+pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glRotatef(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {}
+pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glRotated(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glColorMask(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::color_mask([a0 != 0, a1 != 0, a2 != 0, a3 != 0]);
     }
 }
 
 #[win32_derive::dllexport]
-pub fn glShadeModel(_ctx: &mut Context, a0: u32) {}
+pub fn glShadeModel(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glShadeModel(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glFrontFace(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glFrontFace(_ctx, a0 as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::front_face(a0);
     }
 }
 
 #[win32_derive::dllexport]
-pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glHint(_ctx, a0 as _, a1 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glPixelStorei(_ctx: &mut Context, pname: u32, value: i32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glPixelStorei(_ctx, pname as _, value as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::pixel_store(pname, value);
     }
@@ -767,6 +1009,20 @@ pub fn glReadPixels(
     ty: u32,
     pixels: u32,
 ) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glReadPixels(
+            ctx,
+            x as _,
+            y as _,
+            width as _,
+            height as _,
+            format as _,
+            ty as _,
+            pixels as _,
+        );
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::read_pixels(
             ctx, x, y, width, height, format, ty, pixels,
@@ -777,10 +1033,22 @@ pub fn glReadPixels(
 }
 
 #[win32_derive::dllexport]
-pub fn glFlush(_ctx: &mut Context) {}
+pub fn glFlush(_ctx: &mut Context) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glFlush(_ctx);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glFinish(_ctx: &mut Context) {}
+pub fn glFinish(_ctx: &mut Context) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glFinish(_ctx);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glFogf(_ctx: &mut Context, a0: u32, a1: f32) {}
@@ -796,19 +1064,42 @@ pub fn glFogiv(_ctx: &mut Context, a0: u32, a1: u32) {}
 
 #[win32_derive::dllexport]
 pub fn glLineWidth(_ctx: &mut Context, a0: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glLineWidth(_ctx, a0 as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::line_width(a0);
     }
 }
 
 #[win32_derive::dllexport]
-pub fn glPointSize(_ctx: &mut Context, a0: f32) {}
+pub fn glPointSize(_ctx: &mut Context, a0: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glPointSize(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glPolygonMode(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glPolygonMode(_ctx: &mut Context, a0: u32, a1: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glPolygonMode(_ctx, a0 as _, a1 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glNormalPointer(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {}
+pub fn glNormalPointer(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glNormalPointer(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glPushAttrib(_ctx: &mut Context, a0: u32) {}
@@ -824,6 +1115,11 @@ pub fn glPopClientAttrib(_ctx: &mut Context) {}
 
 #[win32_derive::dllexport]
 pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glStencilFunc(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_func(a0, a1, a2);
     }
@@ -831,6 +1127,11 @@ pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
 
 #[win32_derive::dllexport]
 pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glStencilOp(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_op(a0, a1, a2);
     }
@@ -838,6 +1139,11 @@ pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
 
 #[win32_derive::dllexport]
 pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glStencilMask(_ctx, a0 as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_mask(a0);
     }
@@ -862,43 +1168,103 @@ pub fn glMaterialfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
 pub fn glColorMaterial(_ctx: &mut Context, a0: u32, a1: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glGetTexLevelParameteriv(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {}
+pub fn glGetTexLevelParameteriv(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glGetTexLevelParameteriv(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glGetTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {}
+pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glReadBuffer(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {}
+pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glDrawBuffer(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glClipPlane(_ctx: &mut Context, a0: u32, a1: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glLockArraysEXT(_ctx: &mut Context, a0: i32, a1: i32) {}
+pub fn glLockArraysEXT(_ctx: &mut Context, a0: i32, a1: i32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glLockArraysEXT(_ctx, a0 as _, a1 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glUnlockArraysEXT(_ctx: &mut Context) {}
+pub fn glUnlockArraysEXT(_ctx: &mut Context) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glUnlockArraysEXT(_ctx);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glActiveTextureARB(_ctx: &mut Context, a0: u32) {}
+pub fn glActiveTextureARB(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glActiveTextureARB(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glClientActiveTextureARB(_ctx: &mut Context, a0: u32) {}
+pub fn glClientActiveTextureARB(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glClientActiveTextureARB(_ctx, a0 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glMultiTexCoord2fARB(_ctx: &mut Context, a0: u32, a1: f32, a2: f32) {}
+pub fn glMultiTexCoord2fARB(_ctx: &mut Context, a0: u32, a1: f32, a2: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glMultiTexCoord2fARB(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
-pub fn glMultiTexCoord2fvARB(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glMultiTexCoord2fvARB(_ctx: &mut Context, a0: u32, a1: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glMultiTexCoord2fvARB(_ctx, a0 as _, a1 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glColorTableEXT(_ctx: &mut Context, a0: u32, a1: u32, a2: i32, a3: u32, a4: u32, a5: u32) {}
 
 #[win32_derive::dllexport]
-pub fn glPrioritizeTextures(_ctx: &mut Context, a0: i32, a1: u32, a2: u32) {}
+pub fn glPrioritizeTextures(_ctx: &mut Context, a0: i32, a1: u32, a2: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glPrioritizeTextures(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn glRasterPos2i(_ctx: &mut Context, a0: i32, a1: i32) {}
@@ -923,6 +1289,11 @@ pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {}
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]
 pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexParameterf(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::tex_parameter(
             None,
@@ -935,19 +1306,42 @@ pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
 
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]
-pub fn glTranslatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {}
+pub fn glTranslatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTranslatef(_ctx, a0 as _, a1 as _, a2 as _);
+        return;
+    }
+}
 
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]
-pub fn glPushMatrix(_ctx: &mut Context) {}
+pub fn glPushMatrix(_ctx: &mut Context) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glPushMatrix(_ctx);
+        return;
+    }
+}
 
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]
-pub fn glPopMatrix(_ctx: &mut Context) {}
+pub fn glPopMatrix(_ctx: &mut Context) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glPopMatrix(_ctx);
+        return;
+    }
+}
 
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]
 pub fn glDrawElements(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glDrawElements(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
+        return;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::draw_elements(_ctx, a0, a1, a2, a3, 1);
     }

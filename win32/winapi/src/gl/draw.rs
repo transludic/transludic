@@ -1,0 +1,1343 @@
+//! The draw path: primitives to WebGPU topologies, vertex inputs (buffer objects drawn from
+//! their GPU copies; guest memory, immediate mode and formats WebGPU lacks copied through the
+//! frame's scratch buffer), shaders (ARB programs or fixed function), pipelines, texture bind
+//! groups, constant blocks and the pass state.
+
+use super::*;
+use crate::webgpu::rec::H;
+
+/// One glBegin/glEnd vertex: position, color, normal, 8 texture coordinates (vec4s).
+pub type ImmVertex = [f32; 4 + 4 + 4 + 4 * UNITS];
+
+/// Where a location's values come from.
+#[derive(Clone, Copy)]
+enum Src {
+    Array(Array),
+    /// Immediate mode: the vec4 at this float offset of each vertex.
+    Imm(usize),
+}
+
+/// A WebGPU vertex format for a GL array as it is (no conversion), and its byte size.
+fn direct_format(a: &Array) -> Option<(&'static str, u32)> {
+    Some(match (a.ty, a.size, a.normalized) {
+        (e::FLOAT, 1, _) => ("float32", 4),
+        (e::FLOAT, 2, _) => ("float32x2", 8),
+        (e::FLOAT, 3, _) => ("float32x3", 12),
+        (e::FLOAT, 4, _) => ("float32x4", 16),
+        (e::UNSIGNED_BYTE, 4, true) => ("unorm8x4", 4),
+        (e::UNSIGNED_BYTE, 2, true) => ("unorm8x2", 2),
+        (e::BYTE, 4, true) => ("snorm8x4", 4),
+        (e::SHORT, 2, true) => ("snorm16x2", 4),
+        (e::SHORT, 4, true) => ("snorm16x4", 8),
+        (e::UNSIGNED_SHORT, 2, true) => ("unorm16x2", 4),
+        (e::UNSIGNED_SHORT, 4, true) => ("unorm16x4", 8),
+        (0x140B, 2, _) => ("float16x2", 4),
+        (0x140B, 4, _) => ("float16x4", 8),
+        _ => return None,
+    })
+}
+
+/// Component `k` of an element as a float (GL's conversion rules).
+fn component(bytes: &[u8], a: &Array, k: usize) -> f32 {
+    let n = a.normalized;
+    match a.ty {
+        e::BYTE => {
+            let v = bytes[k] as i8 as f32;
+            if n { (v / 127.0).max(-1.0) } else { v }
+        }
+        e::UNSIGNED_BYTE => {
+            let v = bytes[k] as f32;
+            if n { v / 255.0 } else { v }
+        }
+        e::SHORT => {
+            let v = i16::from_le_bytes([bytes[2 * k], bytes[2 * k + 1]]) as f32;
+            if n { (v / 32767.0).max(-1.0) } else { v }
+        }
+        e::UNSIGNED_SHORT => {
+            let v = u16::from_le_bytes([bytes[2 * k], bytes[2 * k + 1]]) as f32;
+            if n { v / 65535.0 } else { v }
+        }
+        e::INT => {
+            let v = i32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap()) as f32;
+            if n { v / 2147483647.0 } else { v }
+        }
+        e::UNSIGNED_INT => {
+            let v = u32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap()) as f32;
+            if n { v / 4294967295.0 } else { v }
+        }
+        0x140A => f64::from_le_bytes(bytes[8 * k..8 * k + 8].try_into().unwrap()) as f32,
+        _ => f32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap()),
+    }
+}
+
+fn gl_cmp(f: u32) -> &'static str {
+    match f {
+        0x0200 => "never",
+        0x0201 => "less",
+        0x0202 => "equal",
+        0x0203 => "less-equal",
+        0x0204 => "greater",
+        0x0205 => "not-equal",
+        0x0206 => "greater-equal",
+        _ => "always",
+    }
+}
+
+fn gl_stencil_op(op: u32) -> &'static str {
+    match op {
+        0 => "zero",
+        0x1E01 => "replace",
+        0x1E02 => "increment-clamp",
+        0x1E03 => "decrement-clamp",
+        0x150A => "invert",
+        0x8507 => "increment-wrap",
+        0x8508 => "decrement-wrap",
+        _ => "keep",
+    }
+}
+
+fn gl_blend_factor(f: u32) -> &'static str {
+    match f {
+        0 => "zero",
+        1 => "one",
+        0x0300 => "src",
+        0x0301 => "one-minus-src",
+        0x0302 => "src-alpha",
+        0x0303 => "one-minus-src-alpha",
+        0x0304 => "dst-alpha",
+        0x0305 => "one-minus-dst-alpha",
+        0x0306 => "dst",
+        0x0307 => "one-minus-dst",
+        0x0308 => "src-alpha-saturated",
+        0x8001 | 0x8003 => "constant",
+        0x8002 | 0x8004 => "one-minus-constant",
+        _ => "one",
+    }
+}
+
+fn gl_blend_op(e: u32) -> &'static str {
+    match e {
+        0x800A => "subtract",
+        0x800B => "reverse-subtract",
+        0x8007 => "min",
+        0x8008 => "max",
+        _ => "add",
+    }
+}
+
+/// GL's alpha test function as D3DCMPFUNC (0: no test).
+fn alpha_code(st: &GlState) -> u8 {
+    if !st.alpha_test || st.alpha_func == 0x0207 {
+        0
+    } else {
+        (st.alpha_func - 0x0200 + 1) as u8
+    }
+}
+
+/// The element sequence of a primitive mode as a WebGPU topology and the vertices (as indices
+/// into `e`) in list order when GL's mode has no WebGPU equivalent.
+fn topology(mode: u32, n: usize) -> (u8, Option<Vec<u32>>) {
+    let n32 = n as u32;
+    match mode {
+        e::POINTS => (0, None),
+        e::LINES => (1, None),
+        e::LINE_STRIP => (2, None),
+        e::TRIANGLES => (3, None),
+        e::TRIANGLE_STRIP => (4, None),
+        e::LINE_LOOP => {
+            let mut v = Vec::new();
+            for i in 0..n32 {
+                v.push(i);
+                v.push((i + 1) % n32);
+            }
+            (1, Some(v))
+        }
+        e::QUADS => {
+            let mut v = Vec::new();
+            for q in 0..n32 / 4 {
+                let b = q * 4;
+                v.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+            }
+            (3, Some(v))
+        }
+        e::QUAD_STRIP => {
+            let mut v = Vec::new();
+            let mut i = 0;
+            while i + 3 < n32 {
+                v.extend_from_slice(&[i, i + 1, i + 3, i, i + 3, i + 2]);
+                i += 2;
+            }
+            (3, Some(v))
+        }
+        // TRIANGLE_FAN, POLYGON
+        _ => {
+            let mut v = Vec::new();
+            for i in 1..n32.saturating_sub(1) {
+                v.extend_from_slice(&[0, i, i + 1]);
+            }
+            (3, Some(v))
+        }
+    }
+}
+
+impl Front {
+    pub fn draw_arrays(&mut self, mem: &runtime::Memory, mode: u32, first: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        self.draw(mem, mode, None, first, count, None);
+    }
+
+    pub fn draw_elements(
+        &mut self,
+        mem: &runtime::Memory,
+        mode: u32,
+        count: u32,
+        ty: u32,
+        ptr: u32,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let size = match ty {
+            e::UNSIGNED_BYTE => 1,
+            e::UNSIGNED_SHORT => 2,
+            _ => 4,
+        };
+        let n = (count * size) as usize;
+        let bytes: Vec<u8> = if self.st.element_buffer != 0 {
+            match self.buffers.get(&self.st.element_buffer) {
+                Some(b) => match b.data.get(ptr as usize..ptr as usize + n) {
+                    Some(s) => s.to_vec(),
+                    None => return,
+                },
+                None => return,
+            }
+        } else {
+            mem[ptr..][..n].to_vec()
+        };
+        let idx: Vec<u32> = match size {
+            1 => bytes.iter().map(|&b| b as u32).collect(),
+            2 => bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]) as u32)
+                .collect(),
+            _ => bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+        };
+        self.draw(mem, mode, Some(idx), 0, count, None);
+    }
+
+    /// glEnd: the vertices since glBegin.
+    pub fn end_immediate(&mut self, mem: &runtime::Memory) {
+        let Some((mode, verts)) = self.imm.take() else {
+            return;
+        };
+        if verts.is_empty() {
+            return;
+        }
+        let n = verts.len() as u32;
+        self.draw(mem, mode, None, 0, n, Some(&verts));
+    }
+
+    /// The texture of unit `u` for `target` slot (0 2D, 1 cube, 2 3D) if it can be sampled:
+    /// its view and sampler.
+    fn unit_texture(&mut self, u: usize, slot: usize) -> Option<(H, H, H)> {
+        let name = self.st.units[u].bound[slot];
+        let t = self.textures.get(&name)?;
+        let (tex, view) = t.gpu?;
+        let levels = t.complete_levels();
+        if levels == 0 {
+            return None;
+        }
+        let mipped = matches!(t.min, 0x2700..=0x2703);
+        let lin = |f: u32| matches!(f, 0x2601 | 0x2701 | 0x2703);
+        let wrap = |w: u32| match w {
+            0x2901 => 0,
+            0x8370 => 1,
+            _ => 2,
+        };
+        let key = [
+            lin(t.mag) as u32,
+            lin(t.min) as u32,
+            matches!(t.min, 0x2702 | 0x2703) as u32,
+            wrap(t.wrap[0]),
+            wrap(t.wrap[1]),
+            wrap(t.wrap[2]),
+            if mipped {
+                levels.min(t.max_level.saturating_add(1))
+            } else {
+                1
+            },
+            t.aniso.clamp(1.0, 16.0) as u32,
+        ];
+        let s = match self.samplers.get(&key) {
+            Some(&s) => s,
+            None => {
+                let f = |b: u32| if b != 0 { "linear" } else { "nearest" };
+                let w = |k: u32| ["repeat", "mirror-repeat", "clamp-to-edge"][k as usize];
+                let s = self.core.rec.create(
+                    K::Sampler,
+                    &format!(
+                        r#"{{"mag":"{}","min":"{}","mip":"{}","u":"{}","v":"{}","w":"{}","lodMin":0,"lodMax":{},"aniso":{}}}"#,
+                        f(key[0]),
+                        f(key[1]),
+                        f(key[2]),
+                        w(key[3]),
+                        w(key[4]),
+                        w(key[5]),
+                        key[6] - 1,
+                        key[7]
+                    ),
+                );
+                self.samplers.insert(key, s);
+                s
+            }
+        };
+        Some((tex, view, s))
+    }
+
+    /// The fixed-function fragment key and its textures (per unit: slot, dimension, view,
+    /// sampler, texture).
+    fn ffp_fragment(&mut self) -> (ffp::PsKey, Vec<(u8, u8, H, H, H)>) {
+        let mut k = ffp::PsKey {
+            alpha_func: alpha_code(&self.st),
+            ..Default::default()
+        };
+        let mut texs = Vec::new();
+        for u in 0..UNITS {
+            let en = self.st.units[u].enabled;
+            // Cube maps take precedence over 3D over 2D.
+            let slot = if en[1] {
+                1
+            } else if en[2] {
+                2
+            } else if en[0] {
+                0
+            } else {
+                continue;
+            };
+            let Some((tex, view, samp)) = self.unit_texture(u, slot) else {
+                continue;
+            };
+            let base = self.textures[&self.st.units[u].bound[slot]].base;
+            let env = self.st.units[u].env;
+            let mode = match env.mode {
+                0x1E01 => ffp::ENV_REPLACE,
+                0x2101 => ffp::ENV_DECAL,
+                0x0BE2 => ffp::ENV_BLEND,
+                0x0104 => ffp::ENV_ADD,
+                0x8570 => ffp::ENV_COMBINE,
+                _ => ffp::ENV_MODULATE,
+            };
+            let func = |f: u32| match f {
+                0x1E01 => ffp::C_REPLACE,
+                0x0104 => ffp::C_ADD,
+                0x8574 => ffp::C_ADD_SIGNED,
+                0x8575 => ffp::C_INTERPOLATE,
+                0x84E7 => ffp::C_SUBTRACT,
+                0x86AE | 0x8740 => ffp::C_DOT3_RGB,
+                0x86AF | 0x8741 => ffp::C_DOT3_RGBA,
+                _ => ffp::C_MODULATE,
+            };
+            let src = |s: u32| match s {
+                0x1702 => ffp::S_TEXTURE,
+                0x8576 => ffp::S_CONSTANT,
+                0x8577 => ffp::S_PRIMARY,
+                0x8578 => ffp::S_PREVIOUS,
+                t if (0x84C0..0x84C8).contains(&t) => 4 + (t - 0x84C0) as u8,
+                _ => ffp::S_PREVIOUS,
+            };
+            let opnd = |o: u32| (o.wrapping_sub(0x0300)).min(3) as u8;
+            let scale = |s: f32| {
+                if s >= 3.9 {
+                    2
+                } else if s >= 1.9 {
+                    1
+                } else {
+                    0
+                }
+            };
+            k.units[u] = ffp::Unit {
+                target: [1, 2, 3][slot],
+                mode,
+                has_rgb: base.has_rgb(),
+                has_alpha: base.has_alpha(),
+                rgb: (
+                    func(env.combine_rgb),
+                    std::array::from_fn(|i| (src(env.src_rgb[i]), opnd(env.op_rgb[i]))),
+                    scale(env.scale_rgb),
+                ),
+                alpha: (
+                    func(env.combine_alpha),
+                    std::array::from_fn(|i| (src(env.src_alpha[i]), opnd(env.op_alpha[i]))),
+                    scale(env.scale_alpha),
+                ),
+            };
+            texs.push((u as u8, slot as u8, view, samp, tex));
+        }
+        (k, texs)
+    }
+
+    fn module(&mut self, key: ModKey) -> Option<&Module> {
+        if !self.modules.contains_key(&key) {
+            let made = match &key {
+                ModKey::FfpVs(k) => {
+                    let code = ffp::vertex(k);
+                    let mut inputs = 1u16;
+                    if k.arrays & 2 != 0 {
+                        inputs |= 1 << 3;
+                    }
+                    if k.arrays & 4 != 0 {
+                        inputs |= 1 << 2;
+                    }
+                    for u in 0..UNITS {
+                        if k.units & (1 << u) != 0 && k.arrays & (1 << (8 + u)) != 0 {
+                            inputs |= 1 << (8 + u);
+                        }
+                    }
+                    Some((code, inputs, 0, ffp::VB_SIZE, "gl ffp vs".to_string()))
+                }
+                ModKey::FfpFs(k) => Some((
+                    ffp::fragment(k),
+                    0,
+                    ffp::PB_ENV,
+                    ffp::PB_SIZE,
+                    "gl ffp fs".to_string(),
+                )),
+                ModKey::ArbVs(name, _, present) => {
+                    let p = self.programs.get(name)?.parsed.as_ref()?;
+                    let key = wgsl::VsKey {
+                        present: *present,
+                        ..Default::default()
+                    };
+                    match wgsl::vertex_gl(&p.shader, key) {
+                        Ok(t) => Some((
+                            t.wgsl,
+                            p.inputs,
+                            t.layout.c,
+                            t.layout.size,
+                            format!("arb vp {name}"),
+                        )),
+                        Err(e) => {
+                            log::warn!("OpenGL: vertex program {name}: {e}");
+                            None
+                        }
+                    }
+                }
+                ModKey::ArbFs(name, _, alpha) => {
+                    let p = self.programs.get(name)?.parsed.as_ref()?;
+                    let mut key = crate::d3d9::glsl::PsKey::default();
+                    key.common.alpha_func = *alpha;
+                    for &(u, ty) in &p.textures {
+                        key.tex_types[u as usize & 15] = match ty {
+                            3 => 1,
+                            4 => 2,
+                            _ => 0,
+                        };
+                    }
+                    match wgsl::pixel_gl(&p.shader, key) {
+                        Ok(t) => Some((
+                            t.wgsl,
+                            0,
+                            t.layout.c,
+                            t.layout.size,
+                            format!("arb fp {name}"),
+                        )),
+                        Err(e) => {
+                            log::warn!("OpenGL: fragment program {name}: {e}");
+                            None
+                        }
+                    }
+                }
+            };
+            let (code, inputs, consts_at, size, label) = made?;
+            if host::env_var("THESEUS_GL_WGSL").is_some() {
+                log::info!("OpenGL: {label}:\n{code}");
+            }
+            let h = self.core.rec.create(
+                K::Shader,
+                &format!(r#"{{"label":"{label}","code":{}}}"#, json_str(&code)),
+            );
+            self.modules.insert(
+                key.clone(),
+                Module {
+                    h,
+                    inputs,
+                    consts_at,
+                    size,
+                },
+            );
+        }
+        self.modules.get(&key)
+    }
+
+    fn matrix(&self, m: arb::StateMatrix) -> M4 {
+        let base = match m.which {
+            arb::MODELVIEW => *self.st.mv(),
+            arb::PROJECTION => *self.st.proj(),
+            arb::MVP => mul(self.st.proj(), self.st.mv()),
+            w if (arb::TEXTURE0..arb::TEXTURE0 + UNITS as u8).contains(&w) => *self.st.units
+                [(w - arb::TEXTURE0) as usize]
+                .matrix
+                .last()
+                .unwrap(),
+            _ => IDENTITY,
+        };
+        match m.modifier {
+            1 => inverse(&base),
+            2 => transpose(&base),
+            3 => transpose(&inverse(&base)),
+            _ => base,
+        }
+    }
+
+    /// An ARB program's constants into `b` from row `at`.
+    fn arb_consts(
+        &self,
+        consts: &[arb::Const],
+        prog: u32,
+        fragment: bool,
+        b: &mut [[u32; 4]],
+        at: u32,
+    ) {
+        let env = if fragment {
+            &self.st.fp_env
+        } else {
+            &self.st.vp_env
+        };
+        let local = self.programs.get(&prog).map(|p| &p.local);
+        for (k, c) in consts.iter().enumerate() {
+            let v = match *c {
+                arb::Const::Env(n) => env.get(n as usize).copied().unwrap_or([0.0; 4]),
+                arb::Const::Local(n) => local
+                    .and_then(|l| l.get(n as usize))
+                    .copied()
+                    .unwrap_or([0.0; 4]),
+                arb::Const::Matrix(m, r) => row(&self.matrix(m), r as usize & 3),
+            };
+            if let Some(slot) = b.get_mut((at as usize) + k) {
+                *slot = bits4(v);
+            }
+        }
+    }
+
+    /// The current value of input location `n` (an input without an array).
+    fn current(&self, n: u32) -> [f32; 4] {
+        match n {
+            2 => {
+                let v = self.st.normal;
+                [v[0], v[1], v[2], 1.0]
+            }
+            3 => self.st.color,
+            8..=15 => self.st.units[n as usize - 8].texcoord,
+            n => self.st.attribs[n as usize & 15],
+        }
+    }
+
+    /// The array feeding input location `n` with a vertex program bound: its generic attribute
+    /// when enabled, else the conventional array it aliases (NVIDIA's mapping).
+    fn arb_array(&self, n: u32) -> Option<Array> {
+        let g = self.st.generic[n as usize & 15];
+        if g.enabled {
+            return Some(g);
+        }
+        let a = match n {
+            0 => self.st.vertex,
+            2 => self.st.normal_array,
+            3 => self.st.color_array,
+            8..=15 => self.st.texcoord[n as usize - 8],
+            _ => return None,
+        };
+        a.enabled.then_some(a)
+    }
+
+    /// Room for a draw's blocks, header and scratch, or submit first.
+    fn room(&mut self, scratch: usize) {
+        if self.core.data.len() * 16 + 32768 > DATA_BYTES as usize
+            || self.core.hd.len() * 16 + 16 > HD_BYTES as usize
+            || self.core.scratch.len() + scratch + 4096 > SCRATCH_BYTES as usize
+        {
+            self.core.submit();
+        }
+    }
+
+    fn draw(
+        &mut self,
+        mem: &runtime::Memory,
+        mode: u32,
+        indices: Option<Vec<u32>>,
+        first: u32,
+        count: u32,
+        imm: Option<&[ImmVertex]>,
+    ) {
+        if self.st.cull && self.st.cull_face == 0x0408 && mode >= e::TRIANGLES {
+            return; // FRONT_AND_BACK culls every polygon
+        }
+        // Elements in draw order, and the topology.
+        let (topo, order) = topology(mode, count as usize);
+        let elems: Option<Vec<u32>> = match (&indices, &order) {
+            (Some(ix), Some(o)) => Some(o.iter().map(|&i| ix[i as usize]).collect()),
+            (Some(ix), None) => Some(ix.clone()),
+            (None, Some(o)) => Some(o.iter().map(|&i| first + i).collect()),
+            (None, None) => None,
+        };
+        let (vmin, vmax) = match &elems {
+            Some(e) if !e.is_empty() => (*e.iter().min().unwrap(), *e.iter().max().unwrap()),
+            Some(_) => return,
+            None => (first, first + count - 1),
+        };
+        let nverts = vmax - vmin + 1;
+        if nverts > 1 << 22 {
+            self.warn(format!("draw over {nverts} vertices skipped"));
+            return;
+        }
+
+        // ---- Vertex stage and its inputs.
+        let vp = self
+            .st
+            .vertex_program
+            .then_some(self.st.vp)
+            .filter(|n| self.programs.get(n).is_some_and(|p| p.parsed.is_some()));
+        let fp = self
+            .st
+            .fragment_program
+            .then_some(self.st.fp)
+            .filter(|n| self.programs.get(n).is_some_and(|p| p.parsed.is_some()));
+        if (self.st.vertex_program && vp.is_none()) || (self.st.fragment_program && fp.is_none()) {
+            // An enabled program that didn't translate: GL would raise INVALID_OPERATION.
+            return;
+        }
+        let (fs_key, ftex) = match fp {
+            Some(p) => {
+                let prog = self.programs[&p].parsed.as_ref().unwrap();
+                let ver = self.programs[&p].version;
+                let textures = prog.textures.clone();
+                let mut ftex = Vec::new();
+                for (u, ty) in textures {
+                    let slot = match ty {
+                        3 => 1usize,
+                        4 => 2,
+                        _ => 0,
+                    };
+                    let (tex, view, samp) = match self.unit_texture(u as usize, slot) {
+                        Some(t) => t,
+                        None => {
+                            let (t, v) = self.dummies[slot];
+                            let s = self.dummy_sampler();
+                            (t, v, s)
+                        }
+                    };
+                    ftex.push((u, slot as u8, view, samp, tex));
+                }
+                (ModKey::ArbFs(p, ver, alpha_code(&self.st)), ftex)
+            }
+            None => {
+                let (k, t) = self.ffp_fragment();
+                (ModKey::FfpFs(k), t)
+            }
+        };
+        // Inputs: (location, source).
+        let mut inputs: Vec<(u32, Src)> = Vec::new();
+        let mut missing: Vec<u32> = Vec::new();
+        let vs_key = match vp {
+            Some(p) => {
+                let prog = self.programs[&p].parsed.as_ref().unwrap();
+                let ver = self.programs[&p].version;
+                let want = prog.inputs;
+                let mut present = 0u16;
+                for n in 0..16u32 {
+                    if want & (1 << n) == 0 {
+                        continue;
+                    }
+                    let src = match imm {
+                        Some(_) => match n {
+                            0 => Some(Src::Imm(0)),
+                            3 => Some(Src::Imm(4)),
+                            2 => Some(Src::Imm(8)),
+                            8..=15 => Some(Src::Imm(12 + 4 * (n as usize - 8))),
+                            _ => None,
+                        },
+                        None => self.arb_array(n).map(Src::Array),
+                    };
+                    match src {
+                        Some(s) => {
+                            present |= 1 << n;
+                            inputs.push((n, s));
+                        }
+                        None => missing.push(n),
+                    }
+                }
+                ModKey::ArbVs(p, ver, present)
+            }
+            None => {
+                let mut k = ffp::VsKey::default();
+                let fk = match &fs_key {
+                    ModKey::FfpFs(f) => Some(*f),
+                    _ => None,
+                };
+                // Units whose coordinates the fragment stage reads.
+                let mut units = 0u8;
+                match &fs_key {
+                    ModKey::FfpFs(f) => {
+                        for u in 0..UNITS {
+                            if f.units[u].target != 0 {
+                                units |= 1 << u;
+                            }
+                        }
+                    }
+                    _ => {
+                        // A fragment program reads fragment.texcoord[n]: all units' coordinates.
+                        units = 0xff;
+                    }
+                }
+                let _ = fk;
+                k.units = units;
+                let mut normal_needed = false;
+                for u in 0..UNITS {
+                    if units & (1 << u) == 0 {
+                        continue;
+                    }
+                    let unit = &self.st.units[u];
+                    for c in 0..4 {
+                        let g = unit.texgen[c];
+                        if !g.enabled {
+                            continue;
+                        }
+                        k.texgen[u][c] = match g.mode {
+                            0x2401 => ffp::TG_OBJECT,
+                            0x2400 => ffp::TG_EYE,
+                            0x2402 => ffp::TG_SPHERE,
+                            0x8512 => ffp::TG_REFLECTION,
+                            0x8511 => ffp::TG_NORMAL,
+                            _ => ffp::TG_OFF,
+                        };
+                        if matches!(
+                            k.texgen[u][c],
+                            ffp::TG_SPHERE | ffp::TG_REFLECTION | ffp::TG_NORMAL
+                        ) {
+                            normal_needed = true;
+                        }
+                    }
+                    if *unit.matrix.last().unwrap() != IDENTITY {
+                        k.tex_matrix |= 1 << u;
+                    }
+                }
+                k.arrays = 1;
+                match imm {
+                    Some(_) => {
+                        inputs.push((0, Src::Imm(0)));
+                        k.arrays |= 2;
+                        inputs.push((3, Src::Imm(4)));
+                        if normal_needed {
+                            k.arrays |= 4;
+                            inputs.push((2, Src::Imm(8)));
+                        }
+                        for u in 0..UNITS {
+                            if units & (1 << u) != 0 {
+                                k.arrays |= 1 << (8 + u);
+                                inputs.push((8 + u as u32, Src::Imm(12 + 4 * u)));
+                            }
+                        }
+                    }
+                    None => {
+                        if !self.st.vertex.enabled {
+                            return;
+                        }
+                        inputs.push((0, Src::Array(self.st.vertex)));
+                        if self.st.color_array.enabled {
+                            k.arrays |= 2;
+                            inputs.push((3, Src::Array(self.st.color_array)));
+                        }
+                        if normal_needed && self.st.normal_array.enabled {
+                            k.arrays |= 4;
+                            inputs.push((2, Src::Array(self.st.normal_array)));
+                        }
+                        for u in 0..UNITS {
+                            let a = self.st.texcoord[u];
+                            if units & (1 << u) != 0 && a.enabled {
+                                k.arrays |= 1 << (8 + u);
+                                inputs.push((8 + u as u32, Src::Array(a)));
+                            }
+                        }
+                    }
+                }
+                ModKey::FfpVs(k)
+            }
+        };
+
+        // ---- Vertex buffers: GPU copies of buffer objects as they are, else copies.
+        let direct = imm.is_none()
+            && inputs.iter().all(|(_, s)| match s {
+                Src::Array(a) => {
+                    a.buffer != 0
+                        && direct_format(a).is_some()
+                        && a.ptr % 4 == 0
+                        && a.stride() % 4 == 0
+                        && self.buffers.contains_key(&a.buffer)
+                }
+                Src::Imm(_) => false,
+            });
+        let mut feeds: Vec<(u32, Feed)> = Vec::new();
+        if direct {
+            for &(loc, s) in &inputs {
+                let Src::Array(a) = s else { unreachable!() };
+                let Some(h) = self.gpu_buffer(a.buffer) else {
+                    return;
+                };
+                let (f, _) = direct_format(&a).unwrap();
+                feeds.push((loc, Feed::Gpu(h, a.ptr, a.stride(), f)));
+            }
+        } else {
+            for &(loc, s) in &inputs {
+                let mut out = Vec::new();
+                let fmt = match s {
+                    Src::Imm(off) => {
+                        let verts = imm.unwrap();
+                        out.reserve(nverts as usize * 16);
+                        for v in vmin..=vmax {
+                            for x in &verts[v as usize][off..off + 4] {
+                                out.extend_from_slice(&x.to_le_bytes());
+                            }
+                        }
+                        "float32x4"
+                    }
+                    Src::Array(a) => {
+                        let es = a.elem_size() as usize;
+                        let stride = a.stride();
+                        let direct_f = direct_format(&a).filter(|(_, sz)| sz % 4 == 0);
+                        let host: Option<&[u8]> = if a.buffer != 0 {
+                            self.buffers.get(&a.buffer).map(|b| &b.data[..])
+                        } else {
+                            None
+                        };
+                        if a.buffer != 0 && host.is_none() {
+                            return;
+                        }
+                        out.reserve(nverts as usize * 16);
+                        for v in vmin..=vmax {
+                            let at = a.ptr as usize + (v * stride) as usize;
+                            let el: &[u8] = match host {
+                                Some(h) => match h.get(at..at + es) {
+                                    Some(x) => x,
+                                    None => {
+                                        out.extend_from_slice(
+                                            &[0; 16][..direct_f.map_or(16, |f| f.1 as usize)],
+                                        );
+                                        continue;
+                                    }
+                                },
+                                None => &mem[at as u32..][..es],
+                            };
+                            match direct_f {
+                                Some(_) => out.extend_from_slice(el),
+                                None => {
+                                    let mut c = [0.0f32, 0.0, 0.0, 1.0];
+                                    for (k, slot) in
+                                        c.iter_mut().enumerate().take(a.size.min(4) as usize)
+                                    {
+                                        *slot = component(el, &a, k);
+                                    }
+                                    for x in c {
+                                        out.extend_from_slice(&x.to_le_bytes());
+                                    }
+                                }
+                            }
+                        }
+                        direct_f.map_or("float32x4", |f| f.0)
+                    }
+                };
+                let stride = (out.len() / nverts as usize) as u32;
+                feeds.push((loc, Feed::Bytes(out, stride, fmt)));
+            }
+        }
+        let scratch_need: usize = feeds
+            .iter()
+            .map(|(_, f)| match f {
+                Feed::Bytes(b, _, _) => b.len() + 4,
+                _ => 0,
+            })
+            .sum::<usize>()
+            + elems.as_ref().map_or(0, |e| e.len() * 4 + 4);
+        if scratch_need + 8192 > SCRATCH_BYTES as usize {
+            self.warn(format!(
+                "draw of {scratch_need} bytes of copied vertices skipped"
+            ));
+            return;
+        }
+        self.room(scratch_need);
+
+        // Slots: buffer objects grouped by (buffer, stride) where the attributes fit one
+        // stride from the lowest; copies one slot each.
+        let mut slots: Vec<(H, u32, u32, Vec<(u32, &'static str, u32)>)> = Vec::new();
+        let mut gpu: Vec<(H, u32, u32, u32, &'static str)> = Vec::new();
+        for (loc, f) in &feeds {
+            match f {
+                Feed::Gpu(h, ptr, stride, fmt) => gpu.push((*h, *stride, *ptr, *loc, fmt)),
+                Feed::Bytes(b, stride, fmt) => {
+                    let Some(at) = self.core.scratch(b, 4) else {
+                        return;
+                    };
+                    slots.push((self.core.scratch_buf, at, *stride, vec![(*loc, fmt, 0)]));
+                }
+            }
+        }
+        gpu.sort_by_key(|g| (g.0, g.1, g.2));
+        let fsize = |f: &str| -> u32 {
+            match f {
+                "float32" | "unorm8x4" | "snorm8x4" | "snorm16x2" | "unorm16x2" | "float16x2" => 4,
+                "unorm8x2" => 2,
+                "float32x2" | "snorm16x4" | "unorm16x4" | "float16x4" => 8,
+                "float32x3" => 12,
+                _ => 16,
+            }
+        };
+        for (h, stride, ptr, loc, fmt) in gpu {
+            match slots.last_mut() {
+                Some(s) if s.0 == h && s.2 == stride && ptr - s.1 + fsize(fmt) <= stride => {
+                    s.3.push((loc, fmt, ptr - s.1));
+                }
+                _ => slots.push((h, ptr, stride, vec![(loc, fmt, 0)])),
+            }
+        }
+        if slots.len() > 8 {
+            self.warn(format!("draw with {} vertex buffers skipped", slots.len()));
+            return;
+        }
+        // Copied vertices start at vmin; buffer objects at vertex 0.
+        let base_vertex: i32 = if direct { 0 } else { -(vmin as i32) };
+
+        // ---- Shaders.
+        let Some(vsm) = self.module(vs_key.clone()) else {
+            return;
+        };
+        let (vs_h, vs_at, vs_size) = (vsm.h, vsm.consts_at, vsm.size);
+        let _ = vsm.inputs;
+        let Some(fsm) = self.module(fs_key.clone()) else {
+            return;
+        };
+        let (fs_h, fs_at, fs_size) = (fsm.h, fsm.consts_at, fsm.size);
+
+        // ---- Textures: bind group 1.
+        let mut ftex = ftex;
+        ftex.sort_by_key(|t| t.0);
+        let sig: Sig = ftex.iter().map(|t| (t.0, t.1, true)).collect();
+        let (bgl, layout) = self.core.layout(&sig);
+        let bg1 = if bgl == 0 {
+            0
+        } else {
+            let entries: Vec<(H, H)> = ftex.iter().map(|t| (t.2, t.3)).collect();
+            let key = (bgl, entries.clone());
+            match self.core.bind_groups.get(&key) {
+                Some(&b) => b,
+                None => {
+                    let mut e = String::new();
+                    for t in &ftex {
+                        if !e.is_empty() {
+                            e.push(',');
+                        }
+                        let _ = write!(e, "[{},{}],[{},{}]", 2 * t.0, t.2, 2 * t.0 + 1, t.3);
+                    }
+                    let b = self.core.rec.create(
+                        K::BindGroup,
+                        &format!(r#"{{"layout":{bgl},"entries":[{e}]}}"#),
+                    );
+                    self.core.bind_groups.insert(key, b);
+                    b
+                }
+            }
+        };
+        for t in &ftex {
+            self.core.used_tex.insert(t.4);
+        }
+
+        // ---- Pipeline.
+        let st = &self.st;
+        let swap_faces = st.front_face == 0x0900; // CW front faces
+        let cull = if st.cull && topo >= 3 {
+            match (st.cull_face, swap_faces) {
+                (0x0404, false) | (0x0405, true) => 1, // front
+                _ => 2,                                // back
+            }
+        } else {
+            0
+        };
+        let stencil = st.stencil_test.then(|| {
+            let f = st.stencil[0];
+            let b = if st.stencil_two_side {
+                st.stencil[1]
+            } else {
+                f
+            };
+            let (f, b) = if swap_faces { (b, f) } else { (f, b) };
+            [
+                f.func,
+                f.fail,
+                f.zfail,
+                f.zpass,
+                b.func,
+                b.fail,
+                b.zfail,
+                b.zpass,
+                f.mask & 0xff,
+                f.write_mask & 0xff,
+            ]
+        });
+        let blend = st.blend.then(|| {
+            [
+                st.blend_eq[0],
+                st.blend_src[0],
+                st.blend_dst[0],
+                st.blend_eq[1],
+                st.blend_src[1],
+                st.blend_dst[1],
+            ]
+        });
+        let mask = st
+            .color_mask
+            .iter()
+            .enumerate()
+            .fold(0u8, |m, (i, &b)| m | (b as u8) << i);
+        let bias = if st.offset_fill && topo >= 3 {
+            (st.offset[1] as i32, st.offset[0].to_bits())
+        } else {
+            (0, 0)
+        };
+        let indexed = elems.is_some();
+        // 16-bit indices unless a vertex index needs more (or is a strip's restart value).
+        let wide = vmax >= 0xffff;
+        let pk = PipeKey {
+            layout,
+            vs: vs_h,
+            fs: fs_h,
+            buffers: slots.iter().map(|s| (s.2, s.3.clone())).collect(),
+            topology: topo,
+            strip: if indexed && matches!(topo, 2 | 4) {
+                1 + wide as u8
+            } else {
+                0
+            },
+            cull,
+            depth: Some((
+                st.depth_test && st.depth_mask,
+                if st.depth_test { st.depth_func } else { 0x0207 },
+            )),
+            stencil,
+            bias,
+            blend,
+            mask,
+        };
+        let p = self.pipeline(&pk);
+
+        // ---- Pass state.
+        self.bind_targets();
+        let pf = self.apply_view();
+        if self.core.cur.pipeline != p {
+            self.core.emit(Op::SetPipeline, &[p]);
+            self.core.cur.pipeline = p;
+            if let Some(s) = self.core.stats.as_mut() {
+                s.pipelines += 1;
+            }
+        }
+        if bg1 != 0 && self.core.cur.bg1 != bg1 {
+            self.core.emit(Op::SetBindGroup, &[1, bg1]);
+            self.core.cur.bg1 = bg1;
+            if let Some(s) = self.core.stats.as_mut() {
+                s.bind_groups += 1;
+            }
+        }
+        if stencil.is_some() {
+            let r = (self.st.stencil[0].reference & 0xff) as u32;
+            if self.core.cur.stencil_ref != Some(r) {
+                self.core.emit(Op::StencilRef, &[r]);
+                self.core.cur.stencil_ref = Some(r);
+            }
+        }
+        if let Some(b) = blend
+            && [b[1], b[2], b[4], b[5]]
+                .iter()
+                .any(|f| (0x8001..=0x8004).contains(f))
+        {
+            let c = self.st.blend_color;
+            let key = c[0].to_bits()
+                ^ c[1].to_bits().rotate_left(8)
+                ^ c[2].to_bits().rotate_left(16)
+                ^ c[3].to_bits().rotate_left(24);
+            if self.core.cur.blend != Some(key) {
+                self.core.emit(Op::BlendConstant, &bits4(c));
+                self.core.cur.blend = Some(key);
+            }
+        }
+        for (k, s) in slots.iter().enumerate() {
+            self.core.set_vb(k, s.0, s.1);
+            if s.0 != self.core.scratch_buf {
+                let (lo, hi) = (s.1 + vmin * s.2, s.1 + (vmax + 1) * s.2);
+                self.core.drawn.entry(s.0).or_default().push((lo, hi));
+            }
+        }
+
+        // ---- Constant blocks.
+        let mut vb = vec![[0u32; 4]; vs_size as usize];
+        vb[0] = bits4(pf);
+        match &vs_key {
+            ModKey::FfpVs(_) => self.ffp_vs_block(&mut vb),
+            ModKey::ArbVs(p, _, _) => {
+                for (k, &n) in missing.iter().enumerate() {
+                    if let Some(r) = vb.get_mut(1 + k) {
+                        *r = bits4(self.current(n));
+                    }
+                }
+                let consts = self.programs[p].parsed.as_ref().unwrap().consts.clone();
+                self.arb_consts(&consts, *p, false, &mut vb, vs_at);
+            }
+            _ => {}
+        }
+        let mut pb = vec![[0u32; 4]; fs_size.max(wgsl::PS_HEADER) as usize];
+        pb[0] = bits4([(self.st.alpha_ref.clamp(0.0, 1.0) * 255.0), 0.0, 0.0, 0.0]);
+        match &fs_key {
+            ModKey::FfpFs(_) => {
+                for u in 0..UNITS {
+                    if let Some(r) = pb.get_mut((ffp::PB_ENV as usize) + u) {
+                        *r = bits4(self.st.units[u].env.color);
+                    }
+                }
+            }
+            ModKey::ArbFs(p, _, _) => {
+                let consts = self.programs[p].parsed.as_ref().unwrap().consts.clone();
+                self.arb_consts(&consts, *p, true, &mut pb, fs_at);
+            }
+            _ => {}
+        }
+        let vbase = self.core.block(vb, true);
+        let pbase = self.core.block(pb, false);
+        let did = self.core.hd.len() as u32;
+        self.core.hd.push([vbase, pbase, 0, 0]);
+        if let Some(s) = self.core.stats.as_mut() {
+            s.draws += 1;
+        }
+        self.draws += 1;
+
+        // ---- The draw.
+        match elems {
+            Some(ix) => {
+                let bytes: Vec<u8> = if wide {
+                    ix.iter().flat_map(|v| v.to_le_bytes()).collect()
+                } else {
+                    let mut b: Vec<u8> =
+                        ix.iter().flat_map(|&v| (v as u16).to_le_bytes()).collect();
+                    if b.len() % 4 != 0 {
+                        b.extend_from_slice(&[0, 0]);
+                    }
+                    b
+                };
+                let Some(at) = self.core.scratch(&bytes, 4) else {
+                    return;
+                };
+                let sb = self.core.scratch_buf;
+                self.core.set_ib(sb, wide, at);
+                self.core
+                    .draw_now(true, ix.len() as u32, 0, base_vertex, did);
+            }
+            None => {
+                let first = (first as i32 + base_vertex) as u32;
+                self.core.draw_now(false, count, first, 0, did);
+            }
+        }
+    }
+
+    fn dummy_sampler(&mut self) -> H {
+        let key = [1, 1, 0, 0, 0, 0, 1, 1];
+        if let Some(&s) = self.samplers.get(&key) {
+            return s;
+        }
+        let s = self.core.rec.create(
+            K::Sampler,
+            r#"{"mag":"linear","min":"linear","mip":"nearest","u":"repeat","v":"repeat","w":"repeat","lodMin":0,"lodMax":0}"#,
+        );
+        self.samplers.insert(key, s);
+        s
+    }
+
+    /// The fixed-function vertex block (ffp.rs's rows).
+    fn ffp_vs_block(&self, b: &mut [[u32; 4]]) {
+        let st = &self.st;
+        let mut put = |row: u32, v: [f32; 4]| {
+            if let Some(r) = b.get_mut(row as usize) {
+                *r = bits4(v);
+            }
+        };
+        put(ffp::VB_COLOR, st.color);
+        put(
+            ffp::VB_NORMAL,
+            [st.normal[0], st.normal[1], st.normal[2], 1.0],
+        );
+        for u in 0..UNITS {
+            put(ffp::VB_TEXCOORD + u as u32, st.units[u].texcoord);
+        }
+        let mv = *st.mv();
+        let mvp = mul(st.proj(), &mv);
+        for r in 0..4 {
+            put(ffp::VB_MVP + r as u32, row(&mvp, r));
+            put(ffp::VB_MODELVIEW + r as u32, row(&mv, r));
+        }
+        // The normal matrix: the inverse transpose's upper 3x3 rows = the inverse's columns.
+        let inv = inverse(&mv);
+        for r in 0..3 {
+            put(
+                ffp::VB_NORMAL_MATRIX + r as u32,
+                [inv[r * 4], inv[r * 4 + 1], inv[r * 4 + 2], 0.0],
+            );
+        }
+        for u in 0..UNITS {
+            let unit = &st.units[u];
+            let base = ffp::VB_UNITS + 8 * u as u32;
+            let m = unit.matrix.last().unwrap();
+            for r in 0..4 {
+                put(base + r as u32, row(m, r));
+            }
+            for c in 0..4 {
+                let g = unit.texgen[c];
+                let plane = if g.mode == 0x2401 { g.object } else { g.eye };
+                put(base + 4 + c as u32, plane);
+            }
+        }
+    }
+
+    /// The viewport and scissor for the draw: inside the target, with gl_pos's mapping from
+    /// GL's viewport to the one set (and the y flip).
+    fn apply_view(&mut self) -> [f32; 4] {
+        let (tw, th) = (self.w as i32, self.h as i32);
+        let [vx, vy, vw, vh] = self.st.viewport;
+        let (vw, vh) = (vw.max(1), vh.max(1));
+        let cx = vx.clamp(0, tw);
+        let cy = vy.clamp(0, th);
+        let cw = (vx + vw).clamp(cx, tw) - cx;
+        let ch = (vy + vh).clamp(cy, th) - cy;
+        let (cwf, chf) = (cw.max(1) as f32, ch.max(1) as f32);
+        let pf = [
+            vw as f32 / cwf,
+            -(vh as f32) / chf,
+            (2.0 * (vx - cx) as f32 + vw as f32 - cwf) / cwf,
+            (chf - vh as f32 - 2.0 * (vy - cy) as f32) / chf,
+        ];
+        let [n, f] = self.st.depth_range;
+        let (n, f) = (n.clamp(0.0, 1.0), f.clamp(0.0, 1.0));
+        let vp = [
+            (cx as f32).to_bits(),
+            (cy as f32).to_bits(),
+            (cw.max(1) as f32).min((tw - cx) as f32).to_bits(),
+            (ch.max(1) as f32).min((th - cy) as f32).to_bits(),
+            n.min(f).to_bits(),
+            f.max(n).to_bits(),
+        ];
+        if self.core.cur.viewport != Some(vp) {
+            self.core.emit(Op::Viewport, &vp);
+            self.core.cur.viewport = Some(vp);
+        }
+        let sc = if self.st.scissor_test {
+            let [x, y, w, h] = self.st.scissor;
+            let x0 = x.clamp(0, tw) as u32;
+            let y0 = y.clamp(0, th) as u32;
+            let x1 = (x + w).clamp(x0 as i32, tw) as u32;
+            let y1 = (y + h).clamp(y0 as i32, th) as u32;
+            [x0, y0, x1 - x0, y1 - y0]
+        } else {
+            [0, 0, self.w, self.h]
+        };
+        if self.core.cur.scissor != Some(sc) {
+            self.core.emit(Op::Scissor, &sc);
+            self.core.cur.scissor = Some(sc);
+        }
+        pf
+    }
+
+    fn pipeline(&mut self, k: &PipeKey) -> H {
+        if let Some(&p) = self.pipelines.get(k) {
+            return p;
+        }
+        let mut bufs = String::new();
+        for (stride, attrs) in &k.buffers {
+            let mut a = String::new();
+            for (loc, f, off) in attrs {
+                if !a.is_empty() {
+                    a.push(',');
+                }
+                let _ = write!(a, r#"[{loc},"{f}",{off}]"#);
+            }
+            if !bufs.is_empty() {
+                bufs.push(',');
+            }
+            let _ = write!(bufs, r#"{{"stride":{stride},"attrs":[{a}]}}"#);
+        }
+        let topo = [
+            "point-list",
+            "line-list",
+            "line-strip",
+            "triangle-list",
+            "triangle-strip",
+        ][k.topology as usize];
+        let strip = match k.strip {
+            1 => r#","strip":"uint16""#,
+            2 => r#","strip":"uint32""#,
+            _ => "",
+        };
+        let cull = ["none", "front", "back"][k.cull as usize];
+        let (write, compare) = k.depth.unwrap_or((false, 0x0207));
+        let (front, back, rmask, wmask) = match k.stencil {
+            Some(s) => {
+                let face = |f: &[u32]| {
+                    format!(
+                        r#"["{}","{}","{}","{}"]"#,
+                        gl_cmp(f[0]),
+                        gl_stencil_op(f[1]),
+                        gl_stencil_op(f[2]),
+                        gl_stencil_op(f[3])
+                    )
+                };
+                (face(&s[0..4]), face(&s[4..8]), s[8], s[9])
+            }
+            None => (
+                r#"["always","keep","keep","keep"]"#.to_string(),
+                r#"["always","keep","keep","keep"]"#.to_string(),
+                0xff,
+                0,
+            ),
+        };
+        let depth = format!(
+            r#"{{"format":"depth24plus-stencil8","write":{write},"compare":"{}","bias":{},"slope":{},"front":{front},"back":{back},"rmask":{rmask},"wmask":{wmask}}}"#,
+            gl_cmp(compare),
+            k.bias.0,
+            f32::from_bits(k.bias.1)
+        );
+        let blend = match k.blend {
+            Some(b) => {
+                let f = |op: u32, x: u32| {
+                    if matches!(op, 0x8007 | 0x8008) {
+                        "one"
+                    } else {
+                        gl_blend_factor(x)
+                    }
+                };
+                format!(
+                    r#"["{}","{}","{}","{}","{}","{}"]"#,
+                    gl_blend_op(b[0]),
+                    f(b[0], b[1]),
+                    f(b[0], b[2]),
+                    gl_blend_op(b[3]),
+                    f(b[3], b[4]),
+                    f(b[3], b[5])
+                )
+            }
+            None => "null".into(),
+        };
+        let json = format!(
+            r#"{{"layout":{},"vs":{},"fs":{},"buffers":[{bufs}],"topology":"{topo}"{strip},"cull":"{cull}","depth":{depth},"targets":[{{"format":"rgba8unorm","blend":{blend},"mask":{}}}]}}"#,
+            k.layout, k.vs, k.fs, k.mask
+        );
+        let p = self.core.rec.create(K::Pipeline, &json);
+        self.pipelines.insert(k.clone(), p);
+        p
+    }
+}

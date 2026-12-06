@@ -1,0 +1,1267 @@
+//! The compatibility front end's entry points, as GL declares them: GLfloat and GLclampf as
+//! f32, GLdouble and GLclampd as f64, everything else (enums, integers, booleans, pointers) as
+//! u32. opengl32's exports call these while the front end is the context (super::active), and
+//! opengl32_ext's (the extensions wglGetProcAddress hands out) always; both are generated from
+//! the GL headers' prototypes (opengl32/compat.rs, opengl32_ext/mod.rs).
+
+#![allow(non_snake_case)]
+
+use super::draw::ImmVertex;
+use super::state::*;
+use super::{Front, e, with};
+use runtime::Context;
+
+fn f4(ctx: &Context, p: u32) -> [f32; 4] {
+    std::array::from_fn(|i| ctx.memory.read::<f32>(p + 4 * i as u32))
+}
+
+fn m16f(ctx: &Context, p: u32) -> M4 {
+    std::array::from_fn(|i| ctx.memory.read::<f32>(p + 4 * i as u32))
+}
+
+fn m16d(ctx: &Context, p: u32) -> M4 {
+    std::array::from_fn(|i| ctx.memory.read::<f64>(p + 8 * i as u32) as f32)
+}
+
+fn put_i32s(ctx: &mut Context, p: u32, v: &[i32]) {
+    for (i, x) in v.iter().enumerate() {
+        ctx.memory.write::<i32>(p + 4 * i as u32, *x);
+    }
+}
+
+fn w(f: impl FnOnce(&mut Front)) {
+    with(f);
+}
+
+// ---- Strings.
+
+const EXTENSIONS: &str = "GL_ARB_multitexture GL_ARB_texture_env_combine GL_EXT_texture_env_combine \
+GL_ARB_texture_env_add GL_EXT_texture_env_add GL_ARB_texture_env_dot3 GL_EXT_texture_env_dot3 \
+GL_ARB_texture_cube_map GL_EXT_texture_cube_map GL_ARB_texture_compression \
+GL_EXT_texture_compression_s3tc GL_ARB_texture_non_power_of_two GL_ARB_vertex_buffer_object \
+GL_ARB_vertex_program GL_ARB_fragment_program GL_EXT_stencil_two_side GL_EXT_stencil_wrap \
+GL_EXT_texture_filter_anisotropic GL_EXT_texture_edge_clamp GL_SGIS_texture_edge_clamp \
+GL_EXT_bgra GL_EXT_blend_color GL_EXT_blend_minmax GL_EXT_blend_subtract \
+GL_EXT_blend_func_separate GL_EXT_draw_range_elements GL_EXT_compiled_vertex_array \
+GL_ARB_texture_border_clamp GL_ARB_texture_mirrored_repeat GL_EXT_texture_lod_bias";
+
+/// A string the guest keeps: allocated once per text.
+fn guest_str(ctx: &mut Context, s: &str) -> u32 {
+    static STRS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+    let mut v = STRS.lock().unwrap();
+    if let Some(e) = v.iter().find(|e| e.0 == s) {
+        return e.1;
+    }
+    let p = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, s.len() as u32 + 1);
+    ctx.memory[p..][..s.len()].copy_from_slice(s.as_bytes());
+    ctx.memory.write::<u8>(p + s.len() as u32, 0);
+    v.push((s.to_string(), p));
+    p
+}
+
+pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
+    let s = match name {
+        0x1F00 => "Theseus".to_string(),
+        0x1F01 => "WebGPU (OpenGL compatibility)".to_string(),
+        0x1F02 => "1.5.0 Theseus".to_string(),
+        0x1F03 => EXTENSIONS.to_string(),
+        0x8874 => with(|f| f.prog_error.1.clone()).unwrap_or_default(), // PROGRAM_ERROR_STRING
+        _ => return 0,
+    };
+    guest_str(ctx, &s)
+}
+
+pub fn wglGetExtensionsStringARB(ctx: &mut Context, _hdc: u32) -> u32 {
+    guest_str(
+        ctx,
+        "WGL_ARB_extensions_string WGL_EXT_extensions_string WGL_EXT_swap_control",
+    )
+}
+
+pub fn wglGetExtensionsStringEXT(ctx: &mut Context) -> u32 {
+    wglGetExtensionsStringARB(ctx, 0)
+}
+
+pub fn wglSwapIntervalEXT(_ctx: &mut Context, _interval: u32) -> u32 {
+    1
+}
+
+pub fn wglGetSwapIntervalEXT(_ctx: &mut Context) -> u32 {
+    0
+}
+
+// ---- Queries.
+
+pub fn glGetError(_ctx: &mut Context) -> u32 {
+    with(|f| std::mem::take(&mut f.error)).unwrap_or(0)
+}
+
+/// Values of a glGet* query, as floats (None: not known).
+fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
+    let st = &f.st;
+    let b = |x: bool| x as i32 as f32;
+    Some(match pname {
+        0x0D33 | 0x851C => vec![4096.0], // MAX_TEXTURE_SIZE, MAX_CUBE_MAP_TEXTURE_SIZE
+        0x8073 => vec![256.0],           // MAX_3D_TEXTURE_SIZE
+        0x84E2 | 0x8871 => vec![8.0],    // MAX_TEXTURE_UNITS, MAX_TEXTURE_COORDS
+        0x8872 => vec![16.0],            // MAX_TEXTURE_IMAGE_UNITS
+        0x8869 => vec![16.0],            // MAX_VERTEX_ATTRIBS
+        0x84FF => vec![16.0],            // MAX_TEXTURE_MAX_ANISOTROPY
+        0x84FD => vec![16.0],            // MAX_TEXTURE_LOD_BIAS
+        0x80E8 | 0x80E9 => vec![65536.0], // MAX_ELEMENTS_VERTICES/INDICES
+        0x0D32 => vec![32.0],            // MAX_MODELVIEW_STACK_DEPTH (and others near)
+        0x0D36 | 0x0D38 | 0x0D39 => vec![16.0],
+        0x0D52..=0x0D55 => vec![8.0], // RED..ALPHA_BITS
+        0x0D56 => vec![24.0],         // DEPTH_BITS
+        0x0D57 => vec![8.0],          // STENCIL_BITS
+        0x0D50 => vec![8.0],          // SUBPIXEL_BITS
+        0x86A2 => vec![4.0],          // NUM_COMPRESSED_TEXTURE_FORMATS
+        0x86A3 => vec![
+            e::DXT1_RGB as f32,
+            e::DXT1_RGBA as f32,
+            e::DXT3 as f32,
+            e::DXT5 as f32,
+        ],
+        0x0BA2 => st.viewport.iter().map(|&v| v as f32).collect(),
+        0x0C10 => st.scissor.iter().map(|&v| v as f32).collect(),
+        0x0BA6 => st.mv().to_vec(),
+        0x0BA7 => st.proj().to_vec(),
+        0x0BA8 => st.units[st.active].matrix.last().unwrap().to_vec(),
+        0x0BA0 => vec![st.matrix_mode as f32],
+        0x84E0 => vec![(0x84C0 + st.active as u32) as f32],
+        0x84E1 => vec![(0x84C0 + st.client_active as u32) as f32],
+        0x8069 => vec![st.units[st.active].bound[0] as f32],
+        0x8514 => vec![st.units[st.active].bound[1] as f32],
+        0x806A => vec![st.units[st.active].bound[2] as f32],
+        0x8894 => vec![st.array_buffer as f32],
+        0x8895 => vec![st.element_buffer as f32],
+        0x0CF5 => vec![st.unpack[0] as f32],
+        0x0D05 => vec![st.pack_alignment as f32],
+        0x864B => vec![f.prog_error.0 as f32], // PROGRAM_ERROR_POSITION
+        0x0B70 => st.depth_range.to_vec(),
+        0x0B72 => vec![b(st.depth_mask)],
+        0x0B74 => vec![st.depth_func as f32],
+        0x0C22 => st.clear_color.to_vec(),
+        0x0C23 => st.color_mask.iter().map(|&m| b(m)).collect(),
+        0x0B00 => st.color.to_vec(), // CURRENT_COLOR
+        0x0BE2 => vec![b(st.blend)],
+        0x0B71 => vec![b(st.depth_test)],
+        0x0B44 => vec![b(st.cull)],
+        0x0C11 => vec![b(st.scissor_test)],
+        0x0B90 => vec![b(st.stencil_test)],
+        0x0BC0 => vec![b(st.alpha_test)],
+        _ => return None,
+    })
+}
+
+fn get_values(ctx: &mut Context, pname: u32, out: u32, kind: u8) {
+    let v = with(|f| get(f, pname)).flatten();
+    let v = match v {
+        Some(v) => v,
+        None => {
+            with(|f| f.warn(format!("glGet({pname:#x}): 0")));
+            vec![0.0]
+        }
+    };
+    for (i, x) in v.iter().enumerate() {
+        let i = i as u32;
+        match kind {
+            0 => ctx.memory.write::<i32>(out + 4 * i, *x as i64 as i32),
+            1 => ctx.memory.write::<f32>(out + 4 * i, *x),
+            2 => ctx.memory.write::<f64>(out + 8 * i, *x as f64),
+            _ => ctx.memory.write::<u8>(out + i, (*x != 0.0) as u8),
+        }
+    }
+}
+
+pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
+    get_values(ctx, pname, params, 0)
+}
+pub fn glGetFloatv(ctx: &mut Context, pname: u32, params: u32) {
+    get_values(ctx, pname, params, 1)
+}
+pub fn glGetDoublev(ctx: &mut Context, pname: u32, params: u32) {
+    get_values(ctx, pname, params, 2)
+}
+pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
+    get_values(ctx, pname, params, 3)
+}
+
+pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
+    with(|f| get(f, cap).map_or(0, |v| (v[0] != 0.0) as u32)).unwrap_or(0)
+}
+
+// ---- Enables.
+
+fn set_cap(f: &mut Front, cap: u32, on: bool) {
+    let st = &mut f.st;
+    let u = st.active;
+    match cap {
+        0x0BE2 => st.blend = on,
+        0x0B71 => st.depth_test = on,
+        0x0B44 => st.cull = on,
+        0x0BC0 => st.alpha_test = on,
+        0x0C11 => st.scissor_test = on,
+        0x0B90 => st.stencil_test = on,
+        0x8910 => st.stencil_two_side = on,
+        0x8037 => st.offset_fill = on,
+        0x8620 => st.vertex_program = on,
+        0x8804 => st.fragment_program = on,
+        0x8890 => st.depth_bounds_test = on,
+        e::TEXTURE_2D => st.units[u].enabled[0] = on,
+        e::TEXTURE_CUBE_MAP => st.units[u].enabled[1] = on,
+        e::TEXTURE_3D => st.units[u].enabled[2] = on,
+        0x0C60..=0x0C63 => st.units[u].texgen[(cap - 0x0C60) as usize].enabled = on,
+        // Lighting, fog, dither, smoothing, clip planes, normalize...: not modelled.
+        _ => {}
+    }
+}
+
+pub fn glEnable(_ctx: &mut Context, cap: u32) {
+    w(|f| set_cap(f, cap, true))
+}
+pub fn glDisable(_ctx: &mut Context, cap: u32) {
+    w(|f| set_cap(f, cap, false))
+}
+
+fn client_array(st: &mut GlState, array: u32) -> Option<&mut Array> {
+    let u = st.client_active;
+    Some(match array {
+        0x8074 => &mut st.vertex,
+        0x8075 => &mut st.normal_array,
+        0x8076 => &mut st.color_array,
+        0x8078 => &mut st.texcoord[u],
+        _ => return None,
+    })
+}
+
+pub fn glEnableClientState(_ctx: &mut Context, array: u32) {
+    w(|f| {
+        if let Some(a) = client_array(&mut f.st, array) {
+            a.enabled = true
+        }
+    })
+}
+pub fn glDisableClientState(_ctx: &mut Context, array: u32) {
+    w(|f| {
+        if let Some(a) = client_array(&mut f.st, array) {
+            a.enabled = false
+        }
+    })
+}
+
+// ---- Fragment and raster state.
+
+pub fn glBlendFunc(_ctx: &mut Context, sfactor: u32, dfactor: u32) {
+    w(|f| {
+        f.st.blend_src = [sfactor; 2];
+        f.st.blend_dst = [dfactor; 2];
+    })
+}
+pub fn glBlendFuncSeparateEXT(_ctx: &mut Context, sr: u32, dr: u32, sa: u32, da: u32) {
+    w(|f| {
+        f.st.blend_src = [sr, sa];
+        f.st.blend_dst = [dr, da];
+    })
+}
+pub fn glBlendEquationEXT(_ctx: &mut Context, mode: u32) {
+    w(|f| f.st.blend_eq = [mode; 2])
+}
+pub fn glBlendColorEXT(_ctx: &mut Context, r: f32, g: f32, b: f32, a: f32) {
+    w(|f| f.st.blend_color = [r, g, b, a])
+}
+pub fn glDepthFunc(_ctx: &mut Context, func: u32) {
+    w(|f| f.st.depth_func = func)
+}
+pub fn glDepthMask(_ctx: &mut Context, flag: u32) {
+    w(|f| f.st.depth_mask = flag & 0xff != 0)
+}
+pub fn glDepthRange(_ctx: &mut Context, n: f64, far: f64) {
+    w(|f| f.st.depth_range = [n as f32, far as f32])
+}
+pub fn glColorMask(_ctx: &mut Context, r: u32, g: u32, b: u32, a: u32) {
+    w(|f| f.st.color_mask = [r, g, b, a].map(|x| x & 0xff != 0))
+}
+pub fn glCullFace(_ctx: &mut Context, mode: u32) {
+    w(|f| f.st.cull_face = mode)
+}
+pub fn glFrontFace(_ctx: &mut Context, mode: u32) {
+    w(|f| f.st.front_face = mode)
+}
+pub fn glAlphaFunc(_ctx: &mut Context, func: u32, r: f32) {
+    w(|f| {
+        f.st.alpha_func = func;
+        f.st.alpha_ref = r;
+    })
+}
+pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
+    w(|f| f.st.offset = [factor, units])
+}
+pub fn glPolygonMode(_ctx: &mut Context, _face: u32, mode: u32) {
+    w(|f| f.st.polygon_mode = mode)
+}
+pub fn glViewport(_ctx: &mut Context, x: u32, y: u32, width: u32, height: u32) {
+    w(|f| f.st.viewport = [x as i32, y as i32, width as i32, height as i32])
+}
+pub fn glScissor(_ctx: &mut Context, x: u32, y: u32, width: u32, height: u32) {
+    w(|f| f.st.scissor = [x as i32, y as i32, width as i32, height as i32])
+}
+pub fn glClearColor(_ctx: &mut Context, r: f32, g: f32, b: f32, a: f32) {
+    w(|f| f.st.clear_color = [r, g, b, a])
+}
+pub fn glClearDepth(_ctx: &mut Context, d: f64) {
+    w(|f| f.st.clear_depth = d as f32)
+}
+pub fn glClearStencil(_ctx: &mut Context, s: u32) {
+    w(|f| f.st.clear_stencil = s as i32)
+}
+pub fn glClear(_ctx: &mut Context, mask: u32) {
+    w(|f| f.clear(mask))
+}
+
+/// glStencil* change the active face's state (EXT_stencil_two_side's glActiveStencilFaceEXT;
+/// the front face unless it was set to the back).
+pub fn glStencilFunc(_ctx: &mut Context, func: u32, r: u32, mask: u32) {
+    w(|f| {
+        let s = &mut f.st.stencil[f.st.stencil_face];
+        s.func = func;
+        s.reference = r as i32;
+        s.mask = mask;
+    })
+}
+pub fn glStencilOp(_ctx: &mut Context, fail: u32, zfail: u32, zpass: u32) {
+    w(|f| {
+        let s = &mut f.st.stencil[f.st.stencil_face];
+        s.fail = fail;
+        s.zfail = zfail;
+        s.zpass = zpass;
+    })
+}
+pub fn glStencilMask(_ctx: &mut Context, mask: u32) {
+    w(|f| f.st.stencil[f.st.stencil_face].write_mask = mask)
+}
+pub fn glActiveStencilFaceEXT(_ctx: &mut Context, face: u32) {
+    w(|f| f.st.stencil_face = (face == 0x0405) as usize)
+}
+
+// ---- Matrices.
+
+pub fn glMatrixMode(_ctx: &mut Context, mode: u32) {
+    w(|f| f.st.matrix_mode = mode)
+}
+pub fn glLoadIdentity(_ctx: &mut Context) {
+    w(|f| *f.st.top() = IDENTITY)
+}
+pub fn glLoadMatrixf(ctx: &mut Context, m: u32) {
+    let m = m16f(ctx, m);
+    w(|f| *f.st.top() = m)
+}
+pub fn glLoadMatrixd(ctx: &mut Context, m: u32) {
+    let m = m16d(ctx, m);
+    w(|f| *f.st.top() = m)
+}
+fn mult(f: &mut Front, m: &M4) {
+    let t = f.st.top();
+    *t = mul(t, m);
+}
+pub fn glMultMatrixf(ctx: &mut Context, m: u32) {
+    let m = m16f(ctx, m);
+    w(|f| mult(f, &m))
+}
+pub fn glMultMatrixd(ctx: &mut Context, m: u32) {
+    let m = m16d(ctx, m);
+    w(|f| mult(f, &m))
+}
+pub fn glPushMatrix(_ctx: &mut Context) {
+    w(|f| {
+        let s = f.st.stack();
+        if s.len() < 64 {
+            let t = *s.last().unwrap();
+            s.push(t);
+        }
+    })
+}
+pub fn glPopMatrix(_ctx: &mut Context) {
+    w(|f| {
+        let s = f.st.stack();
+        if s.len() > 1 {
+            s.pop();
+        }
+    })
+}
+pub fn glOrtho(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, fa: f64) {
+    let (l, r, b, t, n, fa) = (l as f32, r as f32, b as f32, t as f32, n as f32, fa as f32);
+    let mut m = IDENTITY;
+    m[0] = 2.0 / (r - l);
+    m[5] = 2.0 / (t - b);
+    m[10] = -2.0 / (fa - n);
+    m[12] = -(r + l) / (r - l);
+    m[13] = -(t + b) / (t - b);
+    m[14] = -(fa + n) / (fa - n);
+    w(|f| mult(f, &m))
+}
+pub fn glFrustum(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, fa: f64) {
+    let (l, r, b, t, n, fa) = (l as f32, r as f32, b as f32, t as f32, n as f32, fa as f32);
+    let mut m = [0.0; 16];
+    m[0] = 2.0 * n / (r - l);
+    m[5] = 2.0 * n / (t - b);
+    m[8] = (r + l) / (r - l);
+    m[9] = (t + b) / (t - b);
+    m[10] = -(fa + n) / (fa - n);
+    m[11] = -1.0;
+    m[14] = -2.0 * fa * n / (fa - n);
+    w(|f| mult(f, &m))
+}
+pub fn glTranslatef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
+    let mut m = IDENTITY;
+    m[12] = x;
+    m[13] = y;
+    m[14] = z;
+    w(|f| mult(f, &m))
+}
+pub fn glTranslated(ctx: &mut Context, x: f64, y: f64, z: f64) {
+    glTranslatef(ctx, x as f32, y as f32, z as f32)
+}
+pub fn glScalef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
+    let mut m = IDENTITY;
+    m[0] = x;
+    m[5] = y;
+    m[10] = z;
+    w(|f| mult(f, &m))
+}
+pub fn glScaled(ctx: &mut Context, x: f64, y: f64, z: f64) {
+    glScalef(ctx, x as f32, y as f32, z as f32)
+}
+pub fn glRotatef(_ctx: &mut Context, angle: f32, x: f32, y: f32, z: f32) {
+    let len = (x * x + y * y + z * z).sqrt();
+    if len == 0.0 {
+        return;
+    }
+    let (x, y, z) = (x / len, y / len, z / len);
+    let (s, c) = angle.to_radians().sin_cos();
+    let t = 1.0 - c;
+    let m = [
+        x * x * t + c,
+        y * x * t + z * s,
+        x * z * t - y * s,
+        0.0,
+        x * y * t - z * s,
+        y * y * t + c,
+        y * z * t + x * s,
+        0.0,
+        x * z * t + y * s,
+        y * z * t - x * s,
+        z * z * t + c,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ];
+    w(|f| mult(f, &m))
+}
+pub fn glRotated(ctx: &mut Context, a: f64, x: f64, y: f64, z: f64) {
+    glRotatef(ctx, a as f32, x as f32, y as f32, z as f32)
+}
+
+// ---- Current values and immediate mode.
+
+fn imm_vertex(f: &mut Front, p: [f32; 4]) {
+    let st = &f.st;
+    if let Some((_, v)) = f.imm.as_mut() {
+        let mut x: ImmVertex = [0.0; 4 + 4 + 4 + 4 * UNITS];
+        x[0..4].copy_from_slice(&p);
+        x[4..8].copy_from_slice(&st.color);
+        x[8..11].copy_from_slice(&st.normal);
+        x[11] = 1.0;
+        for u in 0..UNITS {
+            x[12 + 4 * u..16 + 4 * u].copy_from_slice(&st.units[u].texcoord);
+        }
+        v.push(x);
+    }
+}
+
+pub fn glBegin(_ctx: &mut Context, mode: u32) {
+    w(|f| f.imm = Some((mode, Vec::new())))
+}
+pub fn glEnd(ctx: &mut Context) {
+    w(|f| f.end_immediate(&ctx.memory))
+}
+pub fn glVertex2f(_ctx: &mut Context, x: f32, y: f32) {
+    w(|f| imm_vertex(f, [x, y, 0.0, 1.0]))
+}
+pub fn glVertex3f(_ctx: &mut Context, x: f32, y: f32, z: f32) {
+    w(|f| imm_vertex(f, [x, y, z, 1.0]))
+}
+pub fn glVertex4f(_ctx: &mut Context, x: f32, y: f32, z: f32, ww: f32) {
+    w(|f| imm_vertex(f, [x, y, z, ww]))
+}
+pub fn glVertex2fv(ctx: &mut Context, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| imm_vertex(f, [v[0], v[1], 0.0, 1.0]))
+}
+pub fn glVertex3fv(ctx: &mut Context, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| imm_vertex(f, [v[0], v[1], v[2], 1.0]))
+}
+pub fn glVertex4fv(ctx: &mut Context, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| imm_vertex(f, v))
+}
+pub fn glVertex2i(_ctx: &mut Context, x: u32, y: u32) {
+    w(|f| imm_vertex(f, [x as i32 as f32, y as i32 as f32, 0.0, 1.0]))
+}
+pub fn glVertex3d(_ctx: &mut Context, x: f64, y: f64, z: f64) {
+    w(|f| imm_vertex(f, [x as f32, y as f32, z as f32, 1.0]))
+}
+pub fn glColor3f(_ctx: &mut Context, r: f32, g: f32, b: f32) {
+    w(|f| f.st.color = [r, g, b, 1.0])
+}
+pub fn glColor4f(_ctx: &mut Context, r: f32, g: f32, b: f32, a: f32) {
+    w(|f| f.st.color = [r, g, b, a])
+}
+pub fn glColor3fv(ctx: &mut Context, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| f.st.color = [v[0], v[1], v[2], 1.0])
+}
+pub fn glColor4fv(ctx: &mut Context, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| f.st.color = v)
+}
+pub fn glColor3ub(_ctx: &mut Context, r: u32, g: u32, b: u32) {
+    let c = |x: u32| (x & 0xff) as f32 / 255.0;
+    w(|f| f.st.color = [c(r), c(g), c(b), 1.0])
+}
+pub fn glColor4ub(_ctx: &mut Context, r: u32, g: u32, b: u32, a: u32) {
+    let c = |x: u32| (x & 0xff) as f32 / 255.0;
+    w(|f| f.st.color = [c(r), c(g), c(b), c(a)])
+}
+pub fn glColor3ubv(ctx: &mut Context, v: u32) {
+    let b: [u8; 3] = std::array::from_fn(|i| ctx.memory.read::<u8>(v + i as u32));
+    w(|f| {
+        f.st.color = [
+            b[0] as f32 / 255.0,
+            b[1] as f32 / 255.0,
+            b[2] as f32 / 255.0,
+            1.0,
+        ]
+    })
+}
+pub fn glColor4ubv(ctx: &mut Context, v: u32) {
+    let b: [u8; 4] = std::array::from_fn(|i| ctx.memory.read::<u8>(v + i as u32));
+    w(|f| f.st.color = b.map(|x| x as f32 / 255.0))
+}
+pub fn glNormal3f(_ctx: &mut Context, x: f32, y: f32, z: f32) {
+    w(|f| f.st.normal = [x, y, z])
+}
+pub fn glNormal3fv(ctx: &mut Context, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| f.st.normal = [v[0], v[1], v[2]])
+}
+pub fn glTexCoord2f(_ctx: &mut Context, s: f32, t: f32) {
+    w(|f| f.st.units[0].texcoord = [s, t, 0.0, 1.0])
+}
+pub fn glTexCoord2fv(ctx: &mut Context, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| f.st.units[0].texcoord = [v[0], v[1], 0.0, 1.0])
+}
+pub fn glTexCoord3f(_ctx: &mut Context, s: f32, t: f32, r: f32) {
+    w(|f| f.st.units[0].texcoord = [s, t, r, 1.0])
+}
+pub fn glTexCoord3fv(ctx: &mut Context, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| f.st.units[0].texcoord = [v[0], v[1], v[2], 1.0])
+}
+pub fn glTexCoord4f(_ctx: &mut Context, s: f32, t: f32, r: f32, q: f32) {
+    w(|f| f.st.units[0].texcoord = [s, t, r, q])
+}
+fn unit_of(target: u32) -> usize {
+    (target.wrapping_sub(0x84C0) as usize).min(UNITS - 1)
+}
+pub fn glMultiTexCoord2fARB(_ctx: &mut Context, target: u32, s: f32, t: f32) {
+    w(|f| f.st.units[unit_of(target)].texcoord = [s, t, 0.0, 1.0])
+}
+pub fn glMultiTexCoord2fvARB(ctx: &mut Context, target: u32, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| f.st.units[unit_of(target)].texcoord = [v[0], v[1], 0.0, 1.0])
+}
+pub fn glMultiTexCoord3fARB(_ctx: &mut Context, target: u32, s: f32, t: f32, r: f32) {
+    w(|f| f.st.units[unit_of(target)].texcoord = [s, t, r, 1.0])
+}
+pub fn glMultiTexCoord3fvARB(ctx: &mut Context, target: u32, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| f.st.units[unit_of(target)].texcoord = [v[0], v[1], v[2], 1.0])
+}
+pub fn glMultiTexCoord4fARB(_ctx: &mut Context, target: u32, s: f32, t: f32, r: f32, q: f32) {
+    w(|f| f.st.units[unit_of(target)].texcoord = [s, t, r, q])
+}
+pub fn glMultiTexCoord4fvARB(ctx: &mut Context, target: u32, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| f.st.units[unit_of(target)].texcoord = v)
+}
+pub fn glVertexAttrib4fARB(_ctx: &mut Context, index: u32, x: f32, y: f32, z: f32, ww: f32) {
+    w(|f| f.st.attribs[index as usize & 15] = [x, y, z, ww])
+}
+pub fn glVertexAttrib4fvARB(ctx: &mut Context, index: u32, v: u32) {
+    let v = f4(ctx, v);
+    w(|f| f.st.attribs[index as usize & 15] = v)
+}
+
+// ---- Arrays and drawing.
+
+fn pointer(f: &mut Front, a: Array) -> Array {
+    Array {
+        buffer: f.st.array_buffer,
+        ..a
+    }
+}
+
+pub fn glVertexPointer(_ctx: &mut Context, size: u32, ty: u32, stride: u32, ptr: u32) {
+    w(|f| {
+        let en = f.st.vertex.enabled;
+        f.st.vertex = pointer(
+            f,
+            Array {
+                enabled: en,
+                size,
+                ty,
+                normalized: false,
+                stride,
+                ptr,
+                buffer: 0,
+            },
+        );
+    })
+}
+pub fn glNormalPointer(_ctx: &mut Context, ty: u32, stride: u32, ptr: u32) {
+    w(|f| {
+        let en = f.st.normal_array.enabled;
+        f.st.normal_array = pointer(
+            f,
+            Array {
+                enabled: en,
+                size: 3,
+                ty,
+                normalized: true,
+                stride,
+                ptr,
+                buffer: 0,
+            },
+        );
+    })
+}
+pub fn glColorPointer(_ctx: &mut Context, size: u32, ty: u32, stride: u32, ptr: u32) {
+    w(|f| {
+        let en = f.st.color_array.enabled;
+        f.st.color_array = pointer(
+            f,
+            Array {
+                enabled: en,
+                size,
+                ty,
+                normalized: true,
+                stride,
+                ptr,
+                buffer: 0,
+            },
+        );
+    })
+}
+pub fn glTexCoordPointer(_ctx: &mut Context, size: u32, ty: u32, stride: u32, ptr: u32) {
+    w(|f| {
+        let u = f.st.client_active;
+        let en = f.st.texcoord[u].enabled;
+        f.st.texcoord[u] = pointer(
+            f,
+            Array {
+                enabled: en,
+                size,
+                ty,
+                normalized: false,
+                stride,
+                ptr,
+                buffer: 0,
+            },
+        );
+    })
+}
+pub fn glVertexAttribPointerARB(
+    _ctx: &mut Context,
+    index: u32,
+    size: u32,
+    ty: u32,
+    normalized: u32,
+    stride: u32,
+    ptr: u32,
+) {
+    w(|f| {
+        let i = index as usize & 15;
+        let en = f.st.generic[i].enabled;
+        f.st.generic[i] = pointer(
+            f,
+            Array {
+                enabled: en,
+                size,
+                ty,
+                normalized: normalized & 0xff != 0,
+                stride,
+                ptr,
+                buffer: 0,
+            },
+        );
+    })
+}
+pub fn glEnableVertexAttribArrayARB(_ctx: &mut Context, index: u32) {
+    w(|f| f.st.generic[index as usize & 15].enabled = true)
+}
+pub fn glDisableVertexAttribArrayARB(_ctx: &mut Context, index: u32) {
+    w(|f| f.st.generic[index as usize & 15].enabled = false)
+}
+pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: u32, count: u32) {
+    w(|f| f.draw_arrays(&ctx.memory, mode, first, count))
+}
+pub fn glDrawElements(ctx: &mut Context, mode: u32, count: u32, ty: u32, indices: u32) {
+    w(|f| f.draw_elements(&ctx.memory, mode, count, ty, indices))
+}
+pub fn glDrawRangeElementsEXT(
+    ctx: &mut Context,
+    mode: u32,
+    _start: u32,
+    _end: u32,
+    count: u32,
+    ty: u32,
+    indices: u32,
+) {
+    glDrawElements(ctx, mode, count, ty, indices)
+}
+pub fn glLockArraysEXT(_ctx: &mut Context, _first: u32, _count: u32) {}
+pub fn glUnlockArraysEXT(_ctx: &mut Context) {}
+
+// ---- Textures.
+
+pub fn glActiveTextureARB(_ctx: &mut Context, texture: u32) {
+    w(|f| f.st.active = unit_of(texture))
+}
+pub fn glClientActiveTextureARB(_ctx: &mut Context, texture: u32) {
+    w(|f| f.st.client_active = unit_of(texture))
+}
+pub fn glGenTextures(ctx: &mut Context, n: u32, textures: u32) {
+    let names = with(|f| f.gen_names(n as usize)).unwrap_or_default();
+    for (i, k) in names.iter().enumerate() {
+        ctx.memory.write::<u32>(textures + 4 * i as u32, *k);
+    }
+}
+pub fn glDeleteTextures(ctx: &mut Context, n: u32, textures: u32) {
+    let names: Vec<u32> = (0..n)
+        .map(|i| ctx.memory.read::<u32>(textures + 4 * i))
+        .collect();
+    w(|f| {
+        for k in names {
+            f.delete_texture(k);
+        }
+    })
+}
+pub fn glIsTexture(_ctx: &mut Context, texture: u32) -> u32 {
+    with(|f| f.textures.contains_key(&texture) as u32).unwrap_or(0)
+}
+pub fn glAreTexturesResident(ctx: &mut Context, n: u32, _textures: u32, residences: u32) -> u32 {
+    for i in 0..n {
+        ctx.memory.write::<u8>(residences + i, 1);
+    }
+    1
+}
+pub fn glPrioritizeTextures(_ctx: &mut Context, _n: u32, _textures: u32, _priorities: u32) {}
+pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
+    w(|f| f.bind_texture(target, texture))
+}
+pub fn glTexParameterf(_ctx: &mut Context, target: u32, pname: u32, param: f32) {
+    w(|f| f.tex_parameter(target, pname, param))
+}
+pub fn glTexParameteri(_ctx: &mut Context, target: u32, pname: u32, param: u32) {
+    w(|f| f.tex_parameter(target, pname, param as i32 as f32))
+}
+pub fn glTexParameterfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
+    let v = ctx.memory.read::<f32>(params);
+    w(|f| f.tex_parameter(target, pname, v))
+}
+pub fn glTexParameteriv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
+    let v = ctx.memory.read::<i32>(params);
+    w(|f| f.tex_parameter(target, pname, v as f32))
+}
+#[allow(clippy::too_many_arguments)]
+pub fn glTexImage2D(
+    ctx: &mut Context,
+    target: u32,
+    level: u32,
+    internal: u32,
+    width: u32,
+    height: u32,
+    _border: u32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
+    w(|f| {
+        f.tex_image(
+            &ctx.memory,
+            target,
+            level,
+            internal,
+            width,
+            height,
+            1,
+            format,
+            ty,
+            pixels,
+        )
+    })
+}
+#[allow(clippy::too_many_arguments)]
+pub fn glTexImage3DEXT(
+    ctx: &mut Context,
+    target: u32,
+    level: u32,
+    internal: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    _border: u32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
+    w(|f| {
+        f.tex_image(
+            &ctx.memory,
+            target,
+            level,
+            internal,
+            width,
+            height,
+            depth,
+            format,
+            ty,
+            pixels,
+        )
+    })
+}
+#[allow(clippy::too_many_arguments)]
+pub fn glTexSubImage2D(
+    ctx: &mut Context,
+    target: u32,
+    level: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
+    w(|f| {
+        f.tex_sub_image(
+            &ctx.memory,
+            target,
+            level,
+            x,
+            y,
+            width,
+            height,
+            format,
+            ty,
+            pixels,
+        )
+    })
+}
+#[allow(clippy::too_many_arguments)]
+pub fn glCompressedTexImage2DARB(
+    ctx: &mut Context,
+    target: u32,
+    level: u32,
+    internal: u32,
+    width: u32,
+    height: u32,
+    _border: u32,
+    size: u32,
+    data: u32,
+) {
+    w(|f| {
+        f.compressed_tex_image(
+            &ctx.memory,
+            target,
+            level,
+            internal,
+            width,
+            height,
+            size,
+            data,
+        )
+    })
+}
+#[allow(clippy::too_many_arguments)]
+pub fn glCopyTexImage2D(
+    _ctx: &mut Context,
+    target: u32,
+    level: u32,
+    internal: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    _border: u32,
+) {
+    w(|f| {
+        f.copy_tex(
+            target,
+            level,
+            Some(internal),
+            0,
+            0,
+            x as i32,
+            y as i32,
+            width,
+            height,
+        )
+    })
+}
+#[allow(clippy::too_many_arguments)]
+pub fn glCopyTexSubImage2D(
+    _ctx: &mut Context,
+    target: u32,
+    level: u32,
+    xoffset: u32,
+    yoffset: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) {
+    w(|f| {
+        f.copy_tex(
+            target, level, None, xoffset, yoffset, x as i32, y as i32, width, height,
+        )
+    })
+}
+pub fn glGetTexLevelParameteriv(
+    ctx: &mut Context,
+    target: u32,
+    level: u32,
+    pname: u32,
+    params: u32,
+) {
+    let v = with(|f| f.level_parameter(target, level, pname)).unwrap_or(0);
+    ctx.memory.write::<i32>(params, v);
+}
+pub fn glGetTexImage(
+    _ctx: &mut Context,
+    _target: u32,
+    _level: u32,
+    _format: u32,
+    _ty: u32,
+    _pixels: u32,
+) {
+    with(|f| f.warn("glGetTexImage: not supported".into()));
+}
+pub fn glGetCompressedTexImageARB(_ctx: &mut Context, _target: u32, _level: u32, _img: u32) {
+    with(|f| f.warn("glGetCompressedTexImageARB: not supported".into()));
+}
+pub fn glPixelStorei(_ctx: &mut Context, pname: u32, param: u32) {
+    let v = param as i32;
+    w(|f| match pname {
+        0x0CF5 => f.st.unpack[0] = v,
+        0x0CF2 => f.st.unpack[1] = v,
+        0x0CF4 => f.st.unpack[2] = v,
+        0x0CF3 => f.st.unpack[3] = v,
+        0x0D05 => f.st.pack_alignment = v,
+        _ => {}
+    })
+}
+
+// ---- Texture environment and coordinate generation.
+
+pub fn glTexEnvf(_ctx: &mut Context, target: u32, pname: u32, param: f32) {
+    w(|f| tex_env(f, target, pname, &[param]))
+}
+pub fn glTexEnvi(_ctx: &mut Context, target: u32, pname: u32, param: u32) {
+    w(|f| tex_env(f, target, pname, &[param as i32 as f32]))
+}
+pub fn glTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
+    let v = f4(ctx, params);
+    w(|f| tex_env(f, target, pname, &v))
+}
+pub fn glTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
+    let v: [f32; 4] = if pname == 0x2201 {
+        std::array::from_fn(|i| ctx.memory.read::<i32>(params + 4 * i as u32) as f32 / 2147483647.0)
+    } else {
+        std::array::from_fn(|i| ctx.memory.read::<i32>(params + 4 * i as u32) as f32)
+    };
+    w(|f| tex_env(f, target, pname, &v))
+}
+
+fn tex_env(f: &mut Front, target: u32, pname: u32, v: &[f32]) {
+    let u = f.st.active;
+    let env = &mut f.st.units[u].env;
+    let i = v[0] as u32;
+    if target == 0x8500 {
+        if pname == 0x8501 {
+            env.lod_bias = v[0];
+        }
+        return;
+    }
+    match pname {
+        0x2200 => env.mode = i,
+        0x2201 => env.color = [v[0], v[1], v[2], v[3]],
+        0x8571 => env.combine_rgb = i,
+        0x8572 => env.combine_alpha = i,
+        0x8580..=0x8582 => env.src_rgb[(pname - 0x8580) as usize] = i,
+        0x8588..=0x858A => env.src_alpha[(pname - 0x8588) as usize] = i,
+        0x8590..=0x8592 => env.op_rgb[(pname - 0x8590) as usize] = i,
+        0x8598..=0x859A => env.op_alpha[(pname - 0x8598) as usize] = i,
+        0x8573 => env.scale_rgb = v[0],
+        0x0D1C => env.scale_alpha = v[0],
+        _ => {}
+    }
+}
+
+fn tex_gen(f: &mut Front, coord: u32, pname: u32, v: [f32; 4]) {
+    let c = (coord.wrapping_sub(0x2000) as usize).min(3);
+    let u = f.st.active;
+    match pname {
+        0x2500 => f.st.units[u].texgen[c].mode = v[0] as u32,
+        0x2501 => f.st.units[u].texgen[c].object = v,
+        0x2502 => {
+            // Eye planes are kept multiplied by the inverse modelview at specification.
+            let inv = inverse(f.st.mv());
+            let e: [f32; 4] =
+                std::array::from_fn(|j| (0..4).map(|i| v[i] * inv[j * 4 + i]).sum::<f32>());
+            f.st.units[u].texgen[c].eye = e;
+        }
+        _ => {}
+    }
+}
+
+pub fn glTexGeni(_ctx: &mut Context, coord: u32, pname: u32, param: u32) {
+    w(|f| tex_gen(f, coord, pname, [param as f32, 0.0, 0.0, 0.0]))
+}
+pub fn glTexGenf(_ctx: &mut Context, coord: u32, pname: u32, param: f32) {
+    w(|f| tex_gen(f, coord, pname, [param, 0.0, 0.0, 0.0]))
+}
+pub fn glTexGenfv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
+    let v = f4(ctx, params);
+    w(|f| tex_gen(f, coord, pname, v))
+}
+pub fn glTexGeniv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
+    let v: [f32; 4] = std::array::from_fn(|i| ctx.memory.read::<i32>(params + 4 * i as u32) as f32);
+    w(|f| tex_gen(f, coord, pname, v))
+}
+
+// ---- Buffer objects.
+
+pub fn glGenBuffersARB(ctx: &mut Context, n: u32, buffers: u32) {
+    glGenTextures(ctx, n, buffers)
+}
+pub fn glBindBufferARB(_ctx: &mut Context, target: u32, buffer: u32) {
+    w(|f| {
+        if target == 0x8893 {
+            f.st.element_buffer = buffer;
+        } else {
+            f.st.array_buffer = buffer;
+        }
+    })
+}
+pub fn glDeleteBuffersARB(ctx: &mut Context, n: u32, buffers: u32) {
+    let names: Vec<u32> = (0..n)
+        .map(|i| ctx.memory.read::<u32>(buffers + 4 * i))
+        .collect();
+    w(|f| {
+        for k in names {
+            f.delete_buffer(k);
+        }
+    })
+}
+pub fn glIsBufferARB(_ctx: &mut Context, buffer: u32) -> u32 {
+    with(|f| f.buffers.contains_key(&buffer) as u32).unwrap_or(0)
+}
+pub fn glBufferDataARB(ctx: &mut Context, target: u32, size: u32, data: u32, _usage: u32) {
+    w(|f| f.buffer_data(&ctx.memory, target, size, data))
+}
+pub fn glBufferSubDataARB(ctx: &mut Context, target: u32, offset: u32, size: u32, data: u32) {
+    w(|f| f.buffer_sub_data(&ctx.memory, target, offset, size, data))
+}
+pub fn glGetBufferSubDataARB(ctx: &mut Context, target: u32, offset: u32, size: u32, data: u32) {
+    w(|f| f.get_buffer_sub_data(&mut ctx.memory, target, offset, size, data))
+}
+pub fn glMapBufferARB(ctx: &mut Context, target: u32, _access: u32) -> u32 {
+    with(|f| f.map_buffer(ctx, target)).unwrap_or(0)
+}
+pub fn glUnmapBufferARB(ctx: &mut Context, target: u32) -> u32 {
+    with(|f| f.unmap_buffer(ctx, target) as u32).unwrap_or(0)
+}
+pub fn glGetBufferParameterivARB(ctx: &mut Context, target: u32, pname: u32, params: u32) {
+    let v = with(|f| match pname {
+        0x8764 => f.buffer_size(target) as i32, // BUFFER_SIZE
+        0x8765 => 0x88E8,                       // BUFFER_USAGE: DYNAMIC_DRAW
+        0x88BB => 0x88BA,                       // BUFFER_ACCESS: READ_WRITE
+        _ => 0,
+    })
+    .unwrap_or(0);
+    ctx.memory.write::<i32>(params, v);
+}
+
+// ---- Programs.
+
+pub fn glGenProgramsARB(ctx: &mut Context, n: u32, programs: u32) {
+    glGenTextures(ctx, n, programs)
+}
+pub fn glDeleteProgramsARB(ctx: &mut Context, n: u32, programs: u32) {
+    let names: Vec<u32> = (0..n)
+        .map(|i| ctx.memory.read::<u32>(programs + 4 * i))
+        .collect();
+    w(|f| {
+        for k in names {
+            f.delete_program(k);
+        }
+    })
+}
+pub fn glIsProgramARB(_ctx: &mut Context, program: u32) -> u32 {
+    with(|f| f.is_program(program) as u32).unwrap_or(0)
+}
+pub fn glBindProgramARB(_ctx: &mut Context, target: u32, program: u32) {
+    w(|f| {
+        if target == e::VERTEX_PROGRAM {
+            f.st.vp = program;
+        } else {
+            f.st.fp = program;
+        }
+    })
+}
+pub fn glProgramStringARB(ctx: &mut Context, target: u32, _format: u32, len: u32, string: u32) {
+    let text = String::from_utf8_lossy(&ctx.memory[string..][..len as usize]).into_owned();
+    w(|f| f.program_string(target, &text))
+}
+fn env_param(f: &mut Front, target: u32, index: u32, v: [f32; 4]) {
+    let env = if target == e::VERTEX_PROGRAM {
+        &mut f.st.vp_env
+    } else {
+        &mut f.st.fp_env
+    };
+    if let Some(p) = env.get_mut(index as usize) {
+        *p = v;
+    }
+}
+pub fn glProgramEnvParameter4fARB(
+    _ctx: &mut Context,
+    target: u32,
+    index: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    ww: f32,
+) {
+    w(|f| env_param(f, target, index, [x, y, z, ww]))
+}
+pub fn glProgramEnvParameter4fvARB(ctx: &mut Context, target: u32, index: u32, params: u32) {
+    let v = f4(ctx, params);
+    w(|f| env_param(f, target, index, v))
+}
+pub fn glProgramLocalParameter4fARB(
+    _ctx: &mut Context,
+    target: u32,
+    index: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    ww: f32,
+) {
+    w(|f| f.program_local(target, index, [x, y, z, ww]))
+}
+pub fn glProgramLocalParameter4fvARB(ctx: &mut Context, target: u32, index: u32, params: u32) {
+    let v = f4(ctx, params);
+    w(|f| f.program_local(target, index, v))
+}
+pub fn glGetProgramivARB(ctx: &mut Context, _target: u32, pname: u32, params: u32) {
+    let v = match pname {
+        0x88B6 => 1,             // PROGRAM_UNDER_NATIVE_LIMITS
+        0x88B4 | 0x88B5 => 96,   // MAX_PROGRAM_LOCAL/ENV_PARAMETERS
+        0x88A1 | 0x88A3 => 1024, // MAX_PROGRAM_(NATIVE_)INSTRUCTIONS
+        0x88A5 | 0x88A7 => 32,   // MAX_PROGRAM_(NATIVE_)TEMPORARIES
+        0x88A9 | 0x88AB => 96,   // MAX_PROGRAM_(NATIVE_)PARAMETERS
+        0x88AD | 0x88AF => 16,   // MAX_PROGRAM_(NATIVE_)ATTRIBS
+        0x880B..=0x8810 => 1024, // MAX_PROGRAM_*_INSTRUCTIONS (fragment)
+        _ => 0,
+    };
+    put_i32s(ctx, params, &[v]);
+}
+
+// ---- Frame.
+
+pub fn glFinish(_ctx: &mut Context) {}
+pub fn glFlush(_ctx: &mut Context) {}
+pub fn glDrawBuffer(_ctx: &mut Context, _mode: u32) {}
+pub fn glReadBuffer(_ctx: &mut Context, _mode: u32) {}
+pub fn glHint(_ctx: &mut Context, _target: u32, _mode: u32) {}
+pub fn glShadeModel(_ctx: &mut Context, _mode: u32) {}
+pub fn glLineWidth(_ctx: &mut Context, _width: f32) {}
+pub fn glPointSize(_ctx: &mut Context, _size: f32) {}
+pub fn glDepthBoundsEXT(_ctx: &mut Context, _zmin: f64, _zmax: f64) {}
+
+#[allow(clippy::too_many_arguments)]
+pub fn glReadPixels(
+    ctx: &mut Context,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
+    let Some((px, (bw, bh), align)) =
+        with(|f| (f.read_back(), f.size(), f.st.pack_alignment.max(1) as u32))
+    else {
+        return;
+    };
+    if ty != e::UNSIGNED_BYTE {
+        with(|f| f.warn(format!("glReadPixels of type {ty:#x}")));
+        return;
+    }
+    let bpp = match format {
+        e::RGBA | e::BGRA => 4,
+        e::RGB | e::BGR => 3,
+        _ => {
+            with(|f| f.warn(format!("glReadPixels of format {format:#x}")));
+            return;
+        }
+    };
+    let row = (width * bpp).div_ceil(align) * align;
+    for j in 0..height {
+        for i in 0..width {
+            let (sx, sy) = (x + i, y + j);
+            let p = if sx < bw && sy < bh {
+                let k = ((sy * bw + sx) * 4) as usize;
+                [px[k], px[k + 1], px[k + 2], px[k + 3]]
+            } else {
+                [0; 4]
+            };
+            let o = pixels + j * row + i * bpp;
+            let c = match format {
+                e::BGRA | e::BGR => [p[2], p[1], p[0], p[3]],
+                _ => p,
+            };
+            for k in 0..bpp {
+                ctx.memory.write::<u8>(o + k, c[k as usize]);
+            }
+        }
+    }
+}
+
+/// SwapBuffers with the compatibility front end current.
+pub fn swap_buffers(ctx: &mut Context) {
+    crate::idle::progress(crate::idle::Progress::Frame);
+    w(|f| f.swap());
+    #[cfg(not(target_family = "wasm"))]
+    crate::webgpu::native::show(ctx);
+    let _ = ctx;
+}

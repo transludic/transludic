@@ -1568,6 +1568,9 @@ type Program = {
   /** The on-screen touch controls, for a program without an entry in touchui.ts LAYOUTS (a build
    * made outside this repository ships its own in program.json). */
   touch?: TouchLayout;
+  /** A program that renders only with WebGPU (the OpenGL compatibility front end, winapi gl/):
+   * the device is made before it starts, as for `d3d9`; without one it can't draw. */
+  webgpu?: boolean;
 };
 /** A program's file tree: its files under DATA_BASE<tree>/, listed in INDEX_BASE<tree>-index.json
  * (config.ts; the dev server serves both from public/). */
@@ -1670,6 +1673,23 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_CMDLINE", "C:\\HaloTrial\\halo.exe -window -novideo"],
       ["THESEUS_CWD", "C:\\HaloTrial"],
       ["THESEUS_REGISTRY", "C:\\HaloTrial\\registry.txt"],
+    ],
+  }] as [string, Program]]),
+  // The Prey PC demo (deusex-web/prey; id Tech 4): the C:\ tree (the demo in C:\Prey: prey.exe
+  // and base\demo00.pk4, as prey/extract.sh leaves them) served from public/prey, listed in
+  // prey-index.json. OpenGL through the compatibility front end on WebGPU. Private: the user's own
+  // copy (the demo's licence forbids redistribution), never in a hosted build.
+  ...(HOSTED ? [] : [["prey_prog", {
+    title: "Prey (demo)",
+    files: tree("prey"),
+    webgpu: true,
+    // Its GL front end runs on the WebGPU layer: without a device nothing is drawn.
+    needsWebGPU: true,
+    memory: [832, 1024],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\Prey\\prey.exe +set fs_basepath C:\\Prey"],
+      ["THESEUS_CWD", "C:\\Prey"],
+      ["THESEUS_WNDCLASS", "ex"],
     ],
   }] as [string, Program]]),
   // The StarCraft shareware demo (deusex-web/starcraft): the C:\ tree (the demo installed in
@@ -1974,6 +1994,16 @@ async function main() {
   // is made now: the worker records commands without asking the page. With it, the WebGL probe below
   // is skipped (no throwaway context; in headless Chrome a failed WebGL context restarted the GPU
   // process, which lost the device).
+  if (program.webgpu) {
+    if (!gpuAsked) gpu = await requestGpu((t) => console.warn(t));
+    gpuAsked = true;
+    if (gpu) {
+      host.gpuDevice = gpu.device;
+      env.push(["THESEUS_WEBGPU_FEATURES", gpu.features.join(",")]);
+    }
+    console.log(`OpenGL on WebGPU: ${gpu ? `${gpu.adapter}; features: ${gpu.features.join(", ") || "none"}` : "no WebGPU device: nothing will be drawn"}`);
+    telemetry?.sample({ kind: "gl", backend: gpu ? "webgpu" : "none", adapter: gpu?.adapter, features: gpu?.features });
+  }
   if (program.d3d9) {
     const want = params.get("d3d9") ?? "webgpu";
     if (want !== "webgpu") gpu = undefined;

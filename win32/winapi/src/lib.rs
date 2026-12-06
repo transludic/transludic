@@ -54,8 +54,9 @@ pub mod dsound;
 pub mod dsound8;
 pub mod fxhash;
 pub mod gdi32;
-pub mod glu32;
 mod gil;
+pub mod gl;
+pub mod glu32;
 mod handle;
 mod heap;
 #[cfg(target_os = "linux")]
@@ -75,6 +76,7 @@ pub mod oleacc;
 pub mod oleaut32;
 pub mod opengl32;
 pub mod opengl32_core;
+pub mod opengl32_ext;
 pub mod pace;
 mod point;
 pub mod program;
@@ -119,6 +121,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // OpenGL 4.6 core profile, found through wglGetProcAddress (layouts opt in with
     // "dynamic opengl32_core"; a separate list, so other programs' builtins keep their numbers).
     ("opengl32_core", opengl32_core::EXPORTS),
+    // OpenGL extensions for the compatibility front end on WebGPU (gl/), found through
+    // wglGetProcAddress (layouts opt in with "dynamic opengl32_ext").
+    ("opengl32_ext", opengl32_ext::EXPORTS),
     (
         "gdi32",
         &[
