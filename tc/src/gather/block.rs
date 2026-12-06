@@ -338,6 +338,28 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             return;
         }
 
+        // A data address a constructor stores (`mov dword [reg], offset vtable`) or an indexed
+        // read's base (`call [table+eax*4]`; not a jmp's, a switch): a table of code pointers, maybe
+        // (recover_tables).
+        if instr.mnemonic() == iced_x86::Mnemonic::Mov
+            && instr.op0_kind() == iced_x86::OpKind::Memory
+            && instr.op1_kind() == iced_x86::OpKind::Immediate32
+            && self.traverse.in_data(instr.immediate32())
+        {
+            self.traverse.table_refs.push((instr.immediate32(), true));
+        }
+        if (0..instr.op_count()).any(|n| instr.op_kind(n) == iced_x86::OpKind::Memory)
+            && instr.memory_index() != iced_x86::Register::None
+            && instr.memory_index_scale() == 4
+            && instr.memory_base() == iced_x86::Register::None
+            && instr.mnemonic() != iced_x86::Mnemonic::Jmp
+            && self.traverse.in_data(instr.memory_displacement32())
+        {
+            self.traverse
+                .table_refs
+                .push((instr.memory_displacement32(), false));
+        }
+
         for i in 0..instr.op_count() {
             if instr.op_kind(i) == iced_x86::OpKind::Immediate32 {
                 let imm = instr.immediate32();

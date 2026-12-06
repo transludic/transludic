@@ -151,6 +151,9 @@ struct Traverse<'a> {
     /// them promoted to function entries (promote_immediates).
     imm_pointers: Vec<u32>,
     imm_entries: Vec<u32>,
+    /// --scan-immediates: data addresses code refers to as tables (recover_tables), and
+    /// whether by a store (`mov dword [reg], offset X`).
+    table_refs: Vec<(u32, bool)>,
 }
 
 impl<'a> Traverse<'a> {
@@ -172,6 +175,7 @@ impl<'a> Traverse<'a> {
             edge_states: Default::default(),
             imm_pointers: Vec::new(),
             imm_entries: Vec::new(),
+            table_refs: Vec::new(),
         }
     }
 
@@ -284,35 +288,110 @@ impl<'a> Traverse<'a> {
         let mut hits = std::mem::take(&mut self.imm_pointers);
         hits.sort_unstable();
         hits.dedup();
-        let mut promoted = Vec::new();
-        for addr in hits {
-            if looks_constant(addr) || !self.follows_function_end(addr) {
-                continue;
-            }
-            if !self.blocks.contains_key(&addr) {
-                let boundary = self.find_containing_block(addr).is_some_and(|baddr| {
-                    let BlockType::Instrs(instrs) = &self.blocks[&baddr].ty else {
-                        return false;
-                    };
-                    instrs.iter().any(|i| i.ip.to_addr() == addr)
-                });
-                // Mid-instruction in a block, that block is a decode at the wrong offset (the
-                // bytes before end a function): decodes may overlap.
-                if !boundary && (self.queue.invalid.contains(&addr) || !self.looks_like_code(addr))
-                {
-                    continue;
-                }
-                self.queue.enqueue(self.module.local_addr(addr));
-            }
-            promoted.push(addr);
-        }
+        let mut promoted: Vec<u32> = hits
+            .into_iter()
+            .filter(|&a| self.promote(a, false))
+            .collect();
+        let tables = self.recover_tables();
+        promoted.extend(tables.into_iter().filter(|&a| self.promote(a, true)));
         self.drain();
+        promoted.sort_unstable();
+        promoted.dedup();
         promoted.retain(|a| self.blocks.contains_key(a));
         log::info!(
-            "scan-immediates: {} pushed/stored code addresses are function entries",
+            "scan-immediates: {} code addresses (pushed, stored, in tables) are function entries",
             promoted.len()
         );
         self.imm_entries = promoted;
+    }
+
+    /// Queue `addr` to become a function entry (see promote_immediates); whether it was taken.
+    /// `strong`: other evidence says it is called (a table of code pointers), so a block that
+    /// already starts there needn't follow a function's end.
+    fn promote(&mut self, addr: u32, strong: bool) -> bool {
+        if looks_constant(addr) {
+            return false;
+        }
+        if strong && self.blocks.contains_key(&addr) {
+            return true;
+        }
+        let function_end = self.follows_function_end(addr);
+        if !function_end {
+            return false;
+        }
+        if self.blocks.contains_key(&addr) {
+            return true;
+        }
+        let boundary = self.find_containing_block(addr).map(|baddr| {
+            let BlockType::Instrs(instrs) = &self.blocks[&baddr].ty else {
+                return false;
+            };
+            instrs.iter().any(|i| i.ip.to_addr() == addr)
+        });
+        // Mid-instruction in a block, that block is a decode at the wrong offset (the bytes
+        // before end a function): decodes may overlap.
+        if boundary != Some(true)
+            && (self.queue.invalid.contains(&addr) || !self.looks_like_code(addr))
+        {
+            return false;
+        }
+        self.queue.enqueue(self.module.local_addr(addr));
+        true
+    }
+
+    /// Tables of code pointers in data (C++ vtables, handler tables), found from the code that
+    /// refers to them (`table_refs`: a data address a constructor stores, `mov dword [reg],
+    /// offset X`, or the base of an indexed read, `call [X+reg*4]`): the words at X while each
+    /// is a code address that decodes as code, up to the first that isn't. A table stored by
+    /// mov counts from one entry, a table base from two (a single word may be a coincidence).
+    /// With relocations these words were scan candidates already, but nothing made them
+    /// function entries; exes without relocations had nothing pointing at them.
+    fn recover_tables(&mut self) -> Vec<u32> {
+        let mut refs = std::mem::take(&mut self.table_refs);
+        refs.sort_unstable();
+        refs.dedup();
+        let code = self.module.code_memory();
+        let mut out = Vec::new();
+        let mut tables = 0;
+        for (x, stored) in refs {
+            // A switch's jump table (its targets are labels within a function).
+            if self.seen_tables.contains(&x) || self.table_targets.contains_key(&x) {
+                continue;
+            }
+            let mut words = Vec::new();
+            let mut a = x;
+            while words.len() < 4096 && self.in_data(a) && self.in_data(a + 3) {
+                let w = self.mem.read::<u32>(a);
+                if !code.contains(&w) || looks_constant(w) || !self.looks_like_code(w) {
+                    break;
+                }
+                words.push(w);
+                a += 4;
+            }
+            if words.len() >= if stored { 1 } else { 2 } {
+                tables += 1;
+                out.extend(words);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        log::info!(
+            "tables: {tables} tables of code pointers in data, {} entries",
+            out.len()
+        );
+        out
+    }
+
+    /// Whether `addr` is in a mapping of the module other than its code (and the null page).
+    pub(super) fn in_data(&self, addr: u32) -> bool {
+        let code = self.module.code_memory();
+        !code.contains(&addr)
+            && self
+                .mem
+                .mappings
+                .vec()
+                .iter()
+                .any(|m| m.addr != 0 && (m.addr..m.addr + m.size).contains(&addr))
     }
 
     /// Whether the bytes before `addr` end a function: int3/nop padding, ret, ret n, or a jmp.
