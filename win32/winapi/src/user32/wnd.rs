@@ -113,7 +113,12 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     if !SYSTEM_CLASSES.contains(&name.as_str()) || find_class_registered(key).is_some() {
         return;
     }
-    let wndproc = ctx.proc_addr(super::DefWindowProcW_stdcall);
+    // DefWindowProc, as the program has it: W, else A (a program importing only one has only
+    // that one; Prey's engine imports DefWindowProcA).
+    let wndproc = ctx
+        .try_proc_addr(super::DefWindowProcW_stdcall)
+        .or_else(|| ctx.try_proc_addr(super::DefWindowProcA_stdcall))
+        .unwrap_or(0);
     let mut ws = state().windows.borrow_mut();
     let atom = 0xc000 + ws.classes.len() as u16;
     ws.classes.push(ClassInfo {
@@ -180,7 +185,11 @@ pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u
 /// RegisterClass (Red Alert, StarCraft...) were brought up on window.rs's single host window.
 pub fn class_windows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| host::env_var("THESEUS_CLASS_WINDOWS").as_deref() == Some("1"))
+    // (THESEUS_WNDCLASS=ex: the same, as id Tech 4's (Prey's) scripts first named it.)
+    *ON.get_or_init(|| {
+        host::env_var("THESEUS_CLASS_WINDOWS").as_deref() == Some("1")
+            || host::env_var("THESEUS_WNDCLASS").as_deref() == Some("ex")
+    })
 }
 
 /// RegisterClassA/W's WNDCLASS (10 dwords at `p`) as a WNDCLASSEX (register_class_ex).

@@ -1031,6 +1031,14 @@ pub fn SendMessageA(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> u32 {
+    // EM_REPLACESEL into an edit control: text a program shows in its own log window (id Tech 4's
+    // console), to the log.
+    if (Msg == 0xc2 || Msg == 0x0c) && lParam != 0 {
+        let text = ctx.memory.read_str(lParam as u32);
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            log::info!("edit: {}", line.trim_end());
+        }
+    }
     super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
 }
 
