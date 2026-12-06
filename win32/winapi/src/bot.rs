@@ -418,6 +418,11 @@ pub fn failure(kind: &str, json: &str) {
         event(json.to_string());
         return;
     }
+    // The process ends before the panic hook's own report: RUST_BACKTRACE=1 still gets the
+    // host stack (replaying a failing trace for a closer look).
+    if std::env::var_os("RUST_BACKTRACE").is_some_and(|v| v != "0") {
+        eprintln!("{}", std::backtrace::Backtrace::force_capture());
+    }
     let fd = FD.load(Ordering::Relaxed);
     if fd >= 0 {
         // With the step's coverage so far: what led there.
