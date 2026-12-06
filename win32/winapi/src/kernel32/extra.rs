@@ -725,3 +725,17 @@ mod tests {
         assert!(!mapped(&ms, 0xffff_f000, 0x2000)); // past 4 GB
     }
 }
+
+#[win32_derive::dllexport]
+pub fn GetThreadLocale(_ctx: &mut Context) -> u32 {
+    LCID_EN_US
+}
+
+/// Only US English is modelled: accepted and ignored.
+#[win32_derive::dllexport]
+pub fn SetThreadLocale(_ctx: &mut Context, Locale: u32) -> bool {
+    if Locale & 0xffff != LCID_EN_US {
+        log::warn!("SetThreadLocale({Locale:#x}): stays US English");
+    }
+    true
+}

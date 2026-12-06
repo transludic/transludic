@@ -4,7 +4,8 @@ impl Context {
     #[inline]
     pub fn push32(&mut self, x: u32) {
         self.cpu.regs.esp -= 4;
-        self.memory.write::<u32>(self.cpu.regs.esp, x);
+        // The stack is low guest memory (memory.rs read_low): no fold.
+        self.memory.write_low::<u32>(self.cpu.regs.esp, x);
     }
 
     #[inline]
@@ -107,7 +108,7 @@ impl Context {
 
     #[inline]
     pub fn pop32(&mut self) -> u32 {
-        let x = self.memory.read::<u32>(self.cpu.regs.esp);
+        let x = self.memory.read_low::<u32>(self.cpu.regs.esp);
         self.cpu.regs.esp += 4;
         x
     }
@@ -241,13 +242,13 @@ impl Context {
 #[inline(always)]
 pub fn push32(regs: &mut crate::Regs, memory: &mut crate::Memory, x: u32) {
     regs.esp = regs.esp.wrapping_sub(4);
-    memory.write::<u32>(regs.esp, x);
+    memory.write_low::<u32>(regs.esp, x);
 }
 
 /// pop32 on a function-local copy of the registers (tc --functions).
 #[inline(always)]
 pub fn pop32(regs: &mut crate::Regs, memory: &crate::Memory) -> u32 {
-    let x = memory.read::<u32>(regs.esp);
+    let x = memory.read_low::<u32>(regs.esp);
     regs.esp = regs.esp.wrapping_add(4);
     x
 }

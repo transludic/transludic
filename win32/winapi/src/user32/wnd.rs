@@ -554,6 +554,19 @@ pub fn GetWindowRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
     lpRect.write(&mut ctx.memory, rect).is_some()
 }
 
+/// GetWindowPlacement: shown normally, at its rect (WINDOWPLACEMENT, 44 bytes).
+#[win32_derive::dllexport]
+pub fn GetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
+    let Some(rect) = with_window(hWnd, |w| w.rect) else {
+        return false;
+    };
+    ctx.memory[lpwndpl + 4..][..40].fill(0);
+    ctx.memory.write::<u32>(lpwndpl, 44);
+    ctx.memory.write::<u32>(lpwndpl + 8, 1); // SW_SHOWNORMAL
+    ctx.memory.write(lpwndpl + 28, rect);
+    true
+}
+
 /// MoveWindow/SetWindowPos bookkeeping.
 pub fn set_rect(hwnd: HWND, rect: RECT) {
     with_window(hwnd, |w| w.rect = rect);

@@ -60,6 +60,18 @@ pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<
     true
 }
 
+/// TerminateThread: the calling thread exits; another thread can't be stopped from outside
+/// here (threads take turns, gil.rs), so it is left running and the call reports success.
+/// Halo stops its helper threads this way on the way out.
+#[win32_derive::dllexport]
+pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u32) -> bool {
+    if hThread.to_raw() == ctx.thread_handle {
+        crate::kernel32::exit_thread(ctx, dwExitCode);
+    }
+    log::warn!("TerminateThread({hThread:?}, {dwExitCode}): another thread isn't stopped");
+    true
+}
+
 #[win32_derive::dllexport]
 pub fn ExitThread(ctx: &mut Context, dwExitCode: u32) {
     crate::kernel32::exit_thread(ctx, dwExitCode);
@@ -172,11 +184,50 @@ pub fn VirtualAlloc(
         lpAddress.addr
     );
     if lpAddress.addr != 0 {
-        // Committing (or re-protecting) part of an earlier reservation; all our
-        // memory is always committed, so just say yes.
-        return lpAddress.addr;
+        return virtual_alloc_at(
+            &mut ctx.memory,
+            &mut kernel32::mappings(),
+            lpAddress.addr,
+            dwSize,
+        );
     }
     virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize)
+}
+
+/// VirtualAlloc at `addr`: inside an earlier reservation, committing (or re-protecting) part of
+/// it, which always succeeds (all our memory is committed); elsewhere a new reservation exactly
+/// there (Halo reserves its game state at 0x4BAD0000), or NULL (ERROR_INVALID_ADDRESS) if that
+/// range is taken or outside the guest memory. Before, any address was accepted without being
+/// reserved, so nothing kept a later allocation out of it (and on wasm an address past the
+/// guest memory would have reached the host's own memory).
+fn virtual_alloc_at(
+    mem: &mut runtime::Memory,
+    k: &mut runtime::Mappings,
+    addr: u32,
+    dwSize: u32,
+) -> u32 {
+    if k.find(addr).is_some() {
+        return addr;
+    }
+    // A reservation starts at a GRANULARITY boundary and covers whole pages.
+    let base = addr & !(GRANULARITY - 1);
+    let end = (addr as u64 + dwSize.max(1) as u64 + 0xfff) & !0xfff;
+    let size = (end - base as u64).min(u32::MAX as u64) as u32;
+    let clean_from = k.never_mapped_from();
+    if !k.reserve_at("VirtualAlloc".into(), base, size) {
+        log::warn!(
+            "VirtualAlloc({addr:#x}, {dwSize:#x}): that range isn't free in the guest memory"
+        );
+        kernel32::set_last_error(487); // ERROR_INVALID_ADDRESS
+        return 0;
+    }
+    // Zeros, as virtual_alloc: only the part that was mapped before needs clearing.
+    let folded = runtime::fold(base);
+    if folded < clean_from {
+        let n = (clean_from - folded).min(size) as usize;
+        mem[base..][..n].fill(0);
+    }
+    base
 }
 
 /// VirtualAlloc of a new range of `size` bytes: its address, or 0 when the guest memory is full.
@@ -224,6 +275,40 @@ pub fn VirtualFree(
 
 #[cfg(test)]
 mod tests {
+    /// VirtualAlloc at an address reserves exactly there (rounded to 64 KiB), commits inside a
+    /// reservation succeed, and an overlapping or out-of-guest request fails.
+    #[test]
+    fn virtual_alloc_at_reserves() {
+        let mut mem = runtime::Memory::leak_new(64 << 20);
+        mem.null_page = false;
+        let mut k = runtime::Mappings::new();
+        k.set_limit(64 << 20);
+        assert_eq!(
+            super::virtual_alloc_at(&mut mem, &mut k, 0x200_0000, 0x30000),
+            0x200_0000
+        );
+        // A commit inside it: the address itself.
+        assert_eq!(
+            super::virtual_alloc_at(&mut mem, &mut k, 0x201_0000, 0x1000),
+            0x201_0000
+        );
+        // Overlapping a reservation from below: refused.
+        assert_eq!(
+            super::virtual_alloc_at(&mut mem, &mut k, 0x1ff_0000, 0x20000),
+            0
+        );
+        // Past the guest: refused (unless it folds, with guest-fold).
+        if runtime::FOLD_MASK == u32::MAX {
+            assert_eq!(
+                super::virtual_alloc_at(&mut mem, &mut k, 0x4bad_0000, 0x1000),
+                0
+            );
+        }
+        // An automatic allocation never lands on it.
+        let a = super::virtual_alloc(&mut mem, &mut k, 0x40000);
+        assert!(a + 0x40000 <= 0x200_0000 || a >= 0x203_0000);
+    }
+
     /// A released range handed out again reads as zeros; a fresh one needs no clearing (and
     /// gets none: the guest memory starts zeroed).
     #[test]

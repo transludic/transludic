@@ -87,3 +87,24 @@ pub fn CoTaskMemFree(_ctx: &mut Context, _a0: u32) -> u32 {
 pub fn PropVariantClear(_ctx: &mut Context, _a0: u32) -> u32 {
     0x0
 }
+
+/// StringFromGUID2: "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" as UTF-16; its length with the NUL
+/// (39), or 0 if `cchMax` is too small.
+#[win32_derive::dllexport]
+pub fn StringFromGUID2(ctx: &mut Context, rguid: u32, lpsz: u32, cchMax: i32) -> i32 {
+    let g: [u8; 16] = ctx.memory.read(rguid);
+    let d1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
+    let d2 = u16::from_le_bytes([g[4], g[5]]);
+    let d3 = u16::from_le_bytes([g[6], g[7]]);
+    let s = format!(
+        "{{{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
+    );
+    if cchMax < s.len() as i32 + 1 {
+        return 0;
+    }
+    for (i, c) in s.encode_utf16().chain(std::iter::once(0)).enumerate() {
+        ctx.memory.write::<u16>(lpsz + 2 * i as u32, c);
+    }
+    s.len() as i32 + 1
+}

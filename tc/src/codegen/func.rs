@@ -1344,6 +1344,21 @@ impl<'a> CodeGen<'a> {
                  regs.reload(&ctx.cpu.regs); flags = LFlags::from_flags(ctx.cpu.flags); }",
             );
         }
+        // A spin-wait: a loop on one block that only reads (no store, no call), waiting for
+        // another thread to change what it reads (Halo's main thread waits so for its file
+        // thread's completion routine). Threads take turns here (winapi gil.rs), so such a
+        // loop must hand the turn over, as a PAUSE-ing CPU would let the other thread run.
+        // (Structured mode emits the same loop as a labeled `loop` around the block.) The call
+        // is opaque, so it also keeps the compiler from hoisting the loop's reads out of it.
+        let loops_on_itself = flow == FlowControl::ConditionalBranch
+            && near_target(&last.iced) == Some(addr)
+            && next != addr;
+        if loops_on_itself
+            && !self.module.is_flat_dos()
+            && super::frame::is_spin_wait(body.iter().map(|i| &i.iced))
+        {
+            self.line("runtime::spin_wait();");
+        }
         for instr in body {
             self.gen_func_instr(instr, mode);
         }
@@ -1655,6 +1670,11 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
+        self.ebp_frame.set(
+            self.fold_low
+                && !part.split.contains_key(&f.entry)
+                && super::frame::ebp_is_frame(&Cfg::new(f, blocks, &part.jump_targets)),
+        );
         // Try with the stack frame lifted; if some instruction's code computed a lifted
         // slot's address anyway (a path that doesn't know about slots), do it again without.
         if self.lift != super::frame::Lift::Off

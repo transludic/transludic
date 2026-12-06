@@ -179,11 +179,6 @@ pub fn LoadAcceleratorsA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn LoadStringA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("user32!LoadStringA", 0x0u32, a0, a1, a2, a3)
-}
-
-#[win32_derive::dllexport]
 pub fn MessageBeep(_ctx: &mut Context, _a0: u32) -> u32 {
     0x1
 }

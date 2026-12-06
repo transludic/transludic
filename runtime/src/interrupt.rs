@@ -56,3 +56,19 @@ pub fn serve(ctx: &mut Context) {
         f(ctx);
     }
 }
+
+static SPIN_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// What a spin-wait runs each time round (winapi: hand the turn to a thread waiting for it).
+pub fn set_spin_hook(f: fn()) {
+    let _ = SPIN_HOOK.set(f);
+}
+
+/// Called by translated spin-wait loops (tc: a loop that only reads, waiting for another thread
+/// to change what it reads), as a CPU's PAUSE.
+#[inline]
+pub fn spin_wait() {
+    if let Some(f) = SPIN_HOOK.get() {
+        f();
+    }
+}

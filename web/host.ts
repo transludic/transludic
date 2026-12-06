@@ -9,6 +9,8 @@ import { renderScale, watchScale } from "./renderscale.js";
 import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
 import { MAGIC as WEBGPU_MAGIC, WebGPUPlayer, requestGpu } from "./webgpu.js";
+import { frameShown, framesShown, pressHeld } from "./frames.js";
+import { WakeLock } from "./wakelock.js";
 import { Telemetry } from "./telemetry.js";
 import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
@@ -148,7 +150,7 @@ class MessageQueue implements PadSink {
           if (this.tap.held) this.touch(() => this.touchButton(false), 0);
           [this.tap.moved, this.tap.held] = [true, false];
         }
-        for (const type of ["keydown", "keyup"]) this.touch(() => this.enqueue(new KeyboardEvent(type, { code: "Escape" })));
+        for (const type of ["keydown", "keyup"]) this.touch(() => this.enqueue(new KeyboardEvent(type, { code: "Escape" })), TOUCH_STEP_MS, type === "keyup");
         return;
       }
       if (TOUCH_RELATIVE) {
@@ -242,7 +244,7 @@ class MessageQueue implements PadSink {
         } else if (!tap.moved) {
           // A tap: a click where the cursor already is, down and up a frame or more apart.
           this.touch(() => this.touchButton(true), 0);
-          this.touch(() => this.touchButton(false));
+          this.touch(() => this.touchButton(false), TOUCH_STEP_MS, true);
         }
         return;
       }
@@ -254,7 +256,7 @@ class MessageQueue implements PadSink {
         if (wait > 0) return void setTimeout(() => this.enqueue(e), wait);
       }
       if (!touch) return this.enqueue(e);
-      if (e.isPrimary) this.touch(() => this.enqueue(e));
+      if (e.isPrimary) this.touch(() => this.enqueue(e), TOUCH_STEP_MS, e.type === "pointerup");
     };
     dom.onpointerup = other;
     dom.onpointermove = other;
@@ -397,10 +399,19 @@ class MessageQueue implements PadSink {
     }
   }
 
-  /** Touch input, in order, each step a frame or two after the last (see listen). */
+  /** Touch input, in order, each step a frame or two after the last (see listen). A `release`
+   * (of a button or key pressed by an earlier step) also waits for two frames shown since the
+   * step before it (frames.ts), so a program drawing a few frames a second still sees the press;
+   * moves don't, so a drag doesn't back up. */
   private touchSteps: Promise<void> = Promise.resolve();
-  private touch(step: () => void, ms = TOUCH_STEP_MS) {
-    this.touchSteps = this.touchSteps.then(() => new Promise((ok) => setTimeout(() => (step(), ok()), ms)));
+  private touchFrame = 0;
+  private touch(step: () => void, ms = TOUCH_STEP_MS, release = false) {
+    this.touchSteps = this.touchSteps.then(async () => {
+      if (release) await pressHeld(this.touchFrame, performance.now(), ms);
+      else if (ms > 0) await new Promise((ok) => setTimeout(ok, ms));
+      step();
+      this.touchFrame = framesShown();
+    });
   }
 
   /** Keys held, by KeyboardEvent.code, released if the page loses focus. */
@@ -609,7 +620,11 @@ class Host implements exe.WasmHost {
     // box): its threads go with it. A thread that stopped holding the turn would leave the
     // others waiting for good.
     if (kind === "exit" || (kind === "fail" && !/"kind":"fatal"/.test(json))) this.endThreads();
+    if (kind === "exit") this.wakeLock?.release();
   }
+
+  /** The screen stays on while the program runs (wakelock.ts). */
+  wakeLock: WakeLock | undefined;
 
   /** What a guest thread's worker needs from the page (threads/PLAN.md): the program's name, and
    * its file worker and paused clock, if it has them. Set by main. */
@@ -781,6 +796,7 @@ class Host implements exe.WasmHost {
       draw2d(this.window_!, surface, this.big);
     }
     this.renderStats.frames++;
+    frameShown();
     this.renderStats.workerMs += workerMs ?? 0;
     if (this.renderStats.frames === 1) {
       console.log(`first frame (2D) at ${Math.round(performance.now())} ms`);
@@ -1063,6 +1079,7 @@ class Host implements exe.WasmHost {
       if (frame) this.onFrame?.(workerMs);
       // For test harnesses: GL frames run (renderStats counts 2D ones).
       if (frame) (globalThis as any).glFrames = ((globalThis as any).glFrames ?? 0) + 1;
+      if (frame) frameShown();
       if (GL_STATS) {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {
@@ -1216,6 +1233,24 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_REGISTRY", "C:\\HitmanBloodMoney\\registry.txt"],
     ],
   }] as [string, Program]]),
+  // Halo: Combat Evolved Trial (deusex-web/halo): C:\ is public/halo, the trial's files
+  // unmodified in C:\HaloTrial plus config (registry.txt: the installer's EXE Path and FIRSTRUN,
+  // which skips the trial's EULA dialog), listed in halo-index.json. Private for now: a hosted
+  // build would take tree("halo") as it is, behind a SHIP_HALO flag (config.ts) in place of
+  // HOSTED here, and would have to show the trial's EULA (Eula.rtf) itself.
+  ...(HOSTED ? [] : [["halo_prog", {
+    title: "Halo: Combat Evolved Trial",
+    files: tree("halo"),
+    // A 512 MB guest with the address fold (build-wasm.sh): the game state's fixed 0x4BAD0000-
+    // 0x4D610000 folds into it. The maximum is what JavaScriptCore reserves. (HALO_GUEST=1280m
+    // builds a 1280 MB guest instead: then [1344, 1536].)
+    memory: [576, 1024],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\HaloTrial\\halo.exe -window -novideo"],
+      ["THESEUS_CWD", "C:\\HaloTrial"],
+      ["THESEUS_REGISTRY", "C:\\HaloTrial\\registry.txt"],
+    ],
+  }] as [string, Program]]),
   // Test programs, for the dev server.
   ...(HOSTED ? [] : [
     ...["mine", "basicdd", "winapi", "bench", "benchfn", "benchfnt", "pathsf", "threadsf"].map((n): [string, Program] => [n, {}]),
@@ -1311,7 +1346,7 @@ async function main() {
     // No program named (a bookmark or home-screen icon of the bare page): a list of the games
     // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
     // (A hosted build goes back to its landing page instead, below.)
-    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"]];
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"], ["halo_prog", "Halo: Combat Evolved Trial"]];
     const keep = params.toString();
     document.body.innerHTML =
       `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +
@@ -1394,6 +1429,10 @@ async function main() {
     document.body.innerText = `no such program ${name}`;
     return;
   }
+  host.wakeLock = new WakeLock((text, sample) => {
+    console.info(text);
+    if (sample) telemetry?.sample(sample);
+  });
   new Gamepads(layoutFor(name), host.messageQueue);
   host.messageQueue.dragPresses = program.dragPresses ?? false;
   host.messageQueue.twoFingerScroll = program.twoFingerScroll ?? false;

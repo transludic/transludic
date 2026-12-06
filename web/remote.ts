@@ -6,6 +6,10 @@
 // server without the endpoints just answers the polls with errors, which are ignored.
 
 import { frameBox } from "./screen.js";
+import { framesShown, pressHeld } from "./frames.js";
+
+/** Hold a press for `ms` and two frames shown (frames.ts): the program sees it at any frame rate. */
+const held = (ms: number) => pressHeld(framesShown(), performance.now(), ms);
 
 /** What the remote control needs from the page (host.ts). */
 export interface RemoteHost {
@@ -99,9 +103,9 @@ export class Remote {
       case "click": {
         const button = c.button ?? 0;
         q.cursorTo(c.x, c.y);
-        await sleep(PRESS_MS);
+        await held(PRESS_MS);
         q.mouse(button, true);
-        await sleep(PRESS_MS);
+        await held(PRESS_MS);
         q.mouse(button, false);
         return;
       }
@@ -125,7 +129,7 @@ export class Remote {
         for (const m of mods) q.key(m, true);
         if (mods.length) await sleep(PRESS_MS);
         q.key(c.code, true);
-        await sleep(c.ms ?? PRESS_MS);
+        await held(c.ms ?? PRESS_MS);
         q.key(c.code, false);
         for (const m of [...mods].reverse()) q.key(m, false);
         return;

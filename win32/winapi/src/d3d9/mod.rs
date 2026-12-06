@@ -900,8 +900,13 @@ pub fn memstat() -> Vec<String> {
     lines
 }
 
+const D3DLOCK_READONLY: u32 = 0x10;
+
 /// LockRect of a surface: fills D3DLOCKED_RECT { Pitch, pBits } (pBits at `rect`'s corner).
-fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32) -> u32 {
+/// A D3DLOCK_READONLY lock leaves what GL has as it is: Halo reads two textures so 16 times a
+/// frame on the CPU (a 512x256 R5G6B5 and a 256x256 DXT3), and each lock re-uploaded them.
+fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32) -> u32 {
+    let read_only = flags & D3DLOCK_READONLY != 0;
     if let Some(o) = lock().objects.get(&surface)
         && o.data != 0
     {
@@ -921,9 +926,11 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32) -> u32 {
             // GL holds a render target's contents.
             backend::read_back(ctx, &mut st, surface, surface);
         } else if let Some(o) = st.objects.get_mut(&surface) {
-            o.dirty = true;
             o.locks += 1;
-            o.keep |= relock;
+            if !read_only {
+                o.dirty = true;
+                o.keep |= relock;
+            }
         }
     }
     let (pitch, _) = image_size(o.format, o.width, o.height);
@@ -4566,7 +4573,7 @@ pub mod IDirect3DSurface9 {
     #[win32_derive::dllexport]
     pub fn LockRect(ctx: &mut Context, this: u32, locked_rect: u32, rect: u32, _flags: u32) -> u32 {
         note("IDirect3DSurface9::LockRect");
-        lock_rect(ctx, this, locked_rect, rect)
+        lock_rect(ctx, this, locked_rect, rect, _flags)
     }
 
     /// HRESULT ()
@@ -5288,8 +5295,17 @@ pub mod IDirect3DTexture9 {
         _flags: u32,
     ) -> u32 {
         note("IDirect3DTexture9::LockRect");
+        if super::tracing() {
+            let o = lock()
+                .objects
+                .get(&this)
+                .map(|o| (o.width, o.height, o.format, o.pool, o.usage));
+            log::info!(
+                "trace IDirect3DTexture9::LockRect this={this:#x} level={level} rect={rect:#x} flags={_flags:#x} {o:x?}"
+            );
+        }
         match super::level(this, 0, level) {
-            Some(surface) => lock_rect(ctx, surface, locked_rect, rect),
+            Some(surface) => lock_rect(ctx, surface, locked_rect, rect, _flags),
             None => D3DERR_INVALIDCALL,
         }
     }
@@ -5536,7 +5552,7 @@ pub mod IDirect3DCubeTexture9 {
     ) -> u32 {
         note("IDirect3DCubeTexture9::LockRect");
         match super::level(this, face, level) {
-            Some(surface) => lock_rect(ctx, surface, locked_rect, rect),
+            Some(surface) => lock_rect(ctx, surface, locked_rect, rect, _flags),
             None => D3DERR_INVALIDCALL,
         }
     }
