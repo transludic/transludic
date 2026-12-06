@@ -1762,6 +1762,28 @@ async function main() {
     for (const m of split.modules) splitFiles.push([`theseus-split/${m.name}.wasm`, m.size, m.hash, exeUrl(name, m.file)]);
     console.log(`${name}: ${split.modules.length} code modules loaded with their DLLs (${split.modules.map((m) => m.name).join(", ")})`);
   }
+  // THESEUS_SCREEN=auto (from program.json or ?env.THESEUS_SCREEN=auto): resolve to the page's
+  // viewport so a program that fills the display (a game, via winapi user32::screen) runs at the
+  // device's size and aspect instead of a fixed resolution. CSS pixels — the GL render scale
+  // (THESEUS_GL_SCALE above) keeps it sharp on a high-DPI screen. Every "auto" entry is resolved,
+  // so neither the default nor a URL override is left as the literal string; read once at launch,
+  // so rotating the device does not change it until reload.
+  {
+    let dims = "";
+    for (const e of env) {
+      if (e[0] === "THESEUS_SCREEN" && e[1] === "auto") {
+        if (!dims) {
+          const w = Math.max(320, Math.round(window.innerWidth));
+          // Floor the aspect at 4:3: a portrait or narrow viewport still gets a usable landscape
+          // screen (letterboxed, as before) rather than an unplayably tall one; a wide one fills.
+          const h = Math.max(240, Math.min(Math.round(window.innerHeight), Math.round((w * 3) / 4)));
+          dims = `${w}x${h}`;
+          console.log(`screen: ${dims} (auto, viewport ${window.innerWidth}x${window.innerHeight})`);
+        }
+        e[1] = dims;
+      }
+    }
+  }
   // The program's files: its file worker (io.ts) lists them, then reads and writes them for it.
   // ?reset deletes the program's saved files and downloads.
   let files: [string, number][] | undefined;
