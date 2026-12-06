@@ -114,6 +114,12 @@ impl AudioStream {
         true
     }
 
+    /// Whether the page is playing the stream now (its AudioContext runs): not before the user's
+    /// first touch, nor while the page or the browser holds it suspended (a pause, a call).
+    pub fn is_playing(&self) -> bool {
+        self.ring.running.load(Ordering::Acquire) != 0
+    }
+
     pub fn queued_bytes(&self) -> u32 {
         let ring = self.ring;
         let mut idle = self.idle.lock().unwrap();

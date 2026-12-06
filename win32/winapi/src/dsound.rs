@@ -11,6 +11,12 @@
 //! a game that waits for a sound to finish by polling GetStatus never pumps
 //! messages meanwhile, and would wait forever on playback that only advanced
 //! when it moved on.
+//!
+//! Besides, a mixer thread of its own tops the queue up every few milliseconds (see
+//! `start_mixer`), as DirectSound's own mixer runs beside the program: a program drawing a frame
+//! in 70-500 ms (Blood Money on an iPad) otherwise passes `pump` too rarely and its music and
+//! speech starve. It leaves programs that mix from a timer callback to `pump`, which runs the
+//! callbacks before each chunk.
 
 use std::{collections::HashMap, sync::Mutex};
 
@@ -135,9 +141,25 @@ struct Buffer {
     mixed: f64,
     volume: i32,
     pan: i32,
+    /// Unlocks while playing since the last Play: a buffer refilled as it plays (streaming)
+    /// once it has more than one.
+    refills: u32,
+    /// Source frames the program has written (Unlocks) that the mixer hasn't read yet, at most
+    /// the buffer: past them a streaming buffer holds what it played already. An estimate: a
+    /// program rewriting a region it wrote before counts it twice.
+    ahead: f64,
 }
 
 impl Buffer {
+    /// Source frames written ahead of the cursor by a streaming buffer the program refills as
+    /// it plays (see `refills`), or None for any other buffer.
+    fn fresh_frames(&self) -> Option<f64> {
+        if !self.playing || !self.looping || self.refills < 2 || self.primary {
+            return None;
+        }
+        Some(self.ahead)
+    }
+
     fn frame_count(&self) -> f64 {
         (self.size / self.format.frame_bytes()) as f64
     }
@@ -224,6 +246,18 @@ impl Buffer {
     /// At a rate other than the host's, `filter` resamples it (resample.rs). Its frames for this
     /// chunk are decoded into `scratch` first: each output reads 32 or more of them.
     fn mix(
+        &mut self,
+        mem: &Memory,
+        out: &mut [(f32, f32)],
+        filter: &Filter,
+        scratch: &mut [Vec<f32>; 2],
+    ) {
+        let before = self.mixed;
+        self.mix_frames(mem, out, filter, scratch);
+        self.ahead = (self.ahead - (self.mixed - before)).max(0.0);
+    }
+
+    fn mix_frames(
         &mut self,
         mem: &Memory,
         out: &mut [(f32, f32)],
@@ -367,12 +401,29 @@ impl State {
     }
 
     /// Mix `frames` (at most CHUNK_FRAMES) of every playing buffer and hand them to the host.
-    fn mix_chunk(&mut self, mem: &Memory, frames: usize) {
+    /// `fresh_only` (the mixer thread): a streaming buffer contributes only what its program has
+    /// written ahead of its cursor (see `Buffer::fresh_frames`), and then waits, silent, for
+    /// more, while the other buffers play on: a program refilling it once a frame, at a few
+    /// frames a second, would otherwise hear its last refill again (as DirectSound's own mixer
+    /// would play it), or, with the whole mix held back, stall every sound.
+    fn mix_chunk(&mut self, mem: &Memory, frames: usize, fresh_only: bool) {
         let mut mixed = [(0f32, 0f32); CHUNK_FRAMES];
         let mixed = &mut mixed[..frames];
         for buffer in self.buffers.values_mut() {
             if !buffer.playing || buffer.primary || buffer.size == 0 {
                 continue;
+            }
+            let mut n = frames;
+            if fresh_only && let Some(fresh) = buffer.fresh_frames() {
+                let step = buffer.format.rate as f64 / HOST_RATE as f64;
+                n = n.min((fresh / step) as usize);
+                if n < frames {
+                    STALLED_FRAMES
+                        .fetch_add((frames - n) as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                if n == 0 {
+                    continue;
+                }
             }
             // Upsampling filters depend only on the source's Nyquist frequency relative to its
             // rate, so every rate up to the host's shares one; downsampling ones are per rate.
@@ -381,7 +432,7 @@ impl State {
                 .filters
                 .entry(rate)
                 .or_insert_with(|| Filter::new(rate, HOST_RATE));
-            buffer.mix(mem, mixed, filter, &mut self.scratch);
+            buffer.mix(mem, &mut mixed[..n], filter, &mut self.scratch);
         }
 
         let mut bytes = Vec::with_capacity(frames * HOST_FRAME_BYTES as usize);
@@ -414,6 +465,110 @@ fn pump_from_app(ctx: &mut Context) {
     pump_with(ctx, false);
 }
 
+/// THESEUS_DSOUND_STATS=1: which threads lock buffers and ask for positions (once every 10 s),
+/// and how often the mixer thread mixed.
+fn note_thread(ctx: &Context, what: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| host::env_var("THESEUS_DSOUND_STATS").as_deref() == Some("1")) {
+        return;
+    }
+    static COUNTS: Mutex<(u32, Vec<(u32, [u32; 3])>)> = Mutex::new((0, Vec::new()));
+    let mut c = COUNTS.lock().unwrap();
+    let id = ctx.thread_id;
+    match c.1.iter_mut().find(|e| e.0 == id) {
+        Some(e) => e.1[what] += 1,
+        None => {
+            let mut n = [0; 3];
+            n[what] = 1;
+            c.1.push((id, n));
+        }
+    }
+    let now = host::host().time();
+    if now.wrapping_sub(c.0) >= 10_000 {
+        c.0 = now;
+        let mixed = MIXER_CHUNKS.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let stalled = STALLED_FRAMES.swap(0, std::sync::atomic::Ordering::Relaxed);
+        log::info!(
+            "dsound: by thread [Lock, GetCurrentPosition, pump chunks]: {:?}; mixer thread chunks {mixed}, streams waiting for data {} ms (summed over streams)",
+            c.1,
+            stalled as u64 * 1000 / HOST_RATE as u64
+        );
+        c.1.clear();
+    }
+}
+
+/// The mixer thread holds streaming buffers to what was written (see `mix_chunk`), unless
+/// THESEUS_DSOUND_FRESH=0 (then they play on, through what they played already, as DirectSound's
+/// mixer would).
+fn fresh_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| host::env_var("THESEUS_DSOUND_FRESH").as_deref() != Some("0"))
+}
+
+/// Host frames a streaming buffer sat out for want of written data (THESEUS_DSOUND_STATS).
+static STALLED_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Chunks the mixer thread mixed (THESEUS_DSOUND_STATS).
+static MIXER_CHUNKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How often the mixer thread tops the host's queue up.
+const MIXER_PERIOD: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Start the mixer thread (once): it mixes as the host's queue drains, whatever the program is
+/// doing. On the web only (natively frames come fast enough, and the SDL stream stays on the
+/// program's thread); not under the virtual clock (deterministic runs: playback follows the
+/// program there), nor with THESEUS_DSOUND_THREAD=0 (then only `pump` mixes, as before).
+fn start_mixer(ctx: &mut Context) {
+    if !cfg!(target_family = "wasm") {
+        return;
+    }
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if host::vclock::on() || host::env_var("THESEUS_DSOUND_THREAD").as_deref() == Some("0") {
+        return;
+    }
+    // See Memory about sharing it between threads; the mixer only reads the buffers' samples.
+    let mem = ctx.memory.unsafe_clone();
+    let body = Box::new(move || {
+        loop {
+            std::thread::sleep(MIXER_PERIOD);
+            // Programs that mix for themselves from a timer: their callbacks run on the
+            // program's thread before each chunk (pump), so the chunks are left to it.
+            if crate::winmm::has_audio_timers() {
+                continue;
+            }
+            top_up(&mem);
+        }
+    });
+    if let Err(err) = host::spawn_thread("dsound mixer".into(), body) {
+        log::warn!("dsound: no mixer thread: {err}");
+    }
+}
+
+/// The mixer thread's turn: top the host's queue up to `target_queue_bytes`, if the program has
+/// a stream playing.
+fn top_up(mem: &Memory) {
+    let Ok(mut guard) = STATE.lock() else { return };
+    let Some(state) = guard.as_mut() else { return };
+    // Nothing plays (no touch yet, or the page paused or suspended): the program's own pumps
+    // keep their pace then, as before this thread.
+    if state.buffers.is_empty() || !state.stream.as_ref().is_some_and(|s| s.is_playing()) {
+        return;
+    }
+    let target = target_queue_bytes();
+    for _ in 0..MAX_CHUNKS_PER_PUMP {
+        let queued = state.stream().queued_bytes();
+        let frames = (target.saturating_sub(queued) / HOST_FRAME_BYTES) as usize;
+        if frames == 0 {
+            break;
+        }
+        state.mix_chunk(mem, frames.min(CHUNK_FRAMES), fresh_only());
+        MIXER_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn pump_with(ctx: &mut Context, run_timers: bool) {
     // A timer callback asking where playback is sees it as of the callback's start. Mixing
     // here would take what the callback is about to write.
@@ -442,14 +597,20 @@ fn pump_with(ctx: &mut Context, run_timers: bool) {
         if run_timers {
             crate::winmm::run_audio_timers(ctx);
         }
+        // Measured again under the lock that mixes: the mixer thread may have topped it up.
         // Less than a frame short (the queue's estimate while the host's output is stopped
         // needn't be whole frames): full enough.
-        let frames = ((target - queued) / HOST_FRAME_BYTES) as usize;
+        let mut state = lock();
+        let queued = state.stream().queued_bytes();
+        let frames = (target.saturating_sub(queued) / HOST_FRAME_BYTES) as usize;
         if frames == 0 {
             break;
         }
-        lock().mix_chunk(&ctx.memory, frames.min(CHUNK_FRAMES));
+        state.mix_chunk(&ctx.memory, frames.min(CHUNK_FRAMES), false);
+        drop(state);
+        note_thread(ctx, 2);
     }
+    start_mixer(ctx);
 }
 
 /// The host's queued output, in host frames.
@@ -614,6 +775,8 @@ pub mod IDirectSound {
                 mixed: 0.0,
                 volume: 0,
                 pan: 0,
+                refills: 0,
+                ahead: 0.0,
             },
         );
         drop(state);
@@ -670,6 +833,8 @@ pub mod IDirectSound {
             mixed: 0.0,
             volume: original.volume,
             pan: original.pan,
+            refills: 0,
+            ahead: 0.0,
         };
         state.buffers.insert(addr, duplicate);
         drop(state);
@@ -827,6 +992,7 @@ pub mod IDirectSoundBuffer {
         // polls in a tight loop would never see it advance.
         pump_from_app(ctx);
         crate::winmm::mark_audio_timer();
+        note_thread(ctx, 1);
         let mut state = lock();
         let queued = host_queued_frames(&mut state);
         let Some(buffer) = state.buffers.get(&this) else {
@@ -971,6 +1137,7 @@ pub mod IDirectSoundBuffer {
         dwFlags: DSBLOCK,
     ) -> u32 {
         crate::winmm::mark_audio_timer();
+        note_thread(ctx, 0);
         let mut state = lock();
         let queued = host_queued_frames(&mut state);
         let Some(buffer) = state.buffers.get(&this) else {
@@ -1006,14 +1173,27 @@ pub mod IDirectSoundBuffer {
     #[win32_derive::dllexport]
     pub fn Unlock(
         _ctx: &mut Context,
-        _this: u32,
+        this: u32,
         _pvAudioPtr1: u32,
-        _dwAudioBytes1: u32,
+        dwAudioBytes1: u32,
         _pvAudioPtr2: u32,
-        _dwAudioBytes2: u32,
+        dwAudioBytes2: u32,
     ) -> u32 {
         // Lock exposed the buffer's real memory, so the app's writes are
-        // already visible to the mixer.
+        // already visible to the mixer. What's noted is how much they wrote, for the mixer
+        // thread (see `Buffer::fresh_frames`).
+        let mut state = lock();
+        if let Some(buffer) = state.buffers.get_mut(&this) {
+            let bytes = dwAudioBytes1.saturating_add(dwAudioBytes2).min(buffer.size);
+            if bytes != 0 {
+                let frames = buffer.frame_count();
+                buffer.ahead =
+                    (buffer.ahead + (bytes / buffer.format.frame_bytes()) as f64).min(frames);
+                if buffer.playing {
+                    buffer.refills = buffer.refills.saturating_add(1);
+                }
+            }
+        }
         DS_OK
     }
 
@@ -1036,6 +1216,7 @@ pub mod IDirectSoundBuffer {
         // over instead of playing nothing.
         if !buffer.playing {
             buffer.mixed = 0.0;
+            buffer.refills = 0;
         }
         buffer.playing = true;
         buffer.looping = dwFlags & DSBPLAY_LOOPING != 0;
@@ -1323,6 +1504,8 @@ mod tests {
             mixed: 0.0,
             volume: 0,
             pan: 0,
+            refills: 0,
+            ahead: 0.0,
         }
     }
 

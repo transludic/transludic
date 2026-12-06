@@ -153,6 +153,11 @@ pub fn mark_audio_timer() {
     }
 }
 
+/// Whether a timer callback services DirectSound (see `Timer::audio`).
+pub fn has_audio_timers() -> bool {
+    state().timers.iter().any(|t| t.audio)
+}
+
 /// Run the callbacks of timers that are due. Called where the program waits for or polls its
 /// messages, so callbacks run between its tasks as they would beside them on another thread.
 pub fn run_timers(ctx: &mut Context) {
