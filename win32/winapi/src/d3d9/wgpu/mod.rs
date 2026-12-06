@@ -182,8 +182,9 @@ struct Run {
     /// Per draw: (index count, first index, base vertex, first vertex, header).
     draws: Vec<(u32, u32, i32, u32, u32)>,
     indices: Vec<u32>,
-    /// The end of the last draw's vertex range (draws merge in increasing, disjoint ranges).
-    end: u32,
+    /// The draws' vertex ranges (first, last), sorted: draws merge while their ranges are
+    /// disjoint, the header's entries sorted by first vertex for the vertex stage's search.
+    ranges: Vec<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -203,6 +204,9 @@ struct Stats {
     merged: u64,
     /// Submits mid-frame for writes over what earlier draws read.
     hazard_submits: u64,
+    /// Why a draw didn't join the run before it (THESEUS_D3D9_MERGE): not mergeable (topology,
+    /// user pointers, ...), vertices not after the run's, and each RunKey field that differed.
+    breaks: [u64; 11],
     since: u64,
 }
 
@@ -251,6 +255,8 @@ pub struct Gpu {
     /// Textures sampled or drawn into since the last submit: writing one submits first, here
     /// (the page would otherwise submit the draws before this frame's blocks are written).
     used_tex: HashSet<H>,
+    /// The key of the run drawn last, while no other draw followed (the merge stats).
+    last_run: Option<RunKey>,
     /// THESEUS_D3D9_TEXARRAY=1: 2D textures as layers of shared arrays, by class; and the bytes
     /// the arrays take against the bytes their used layers would (the stats' memory overhead).
     texarray: bool,
@@ -481,6 +487,7 @@ impl Gpu {
             posfix: [1.0, 1.0, 0.0, 0.0],
             drawn: HashMap::new(),
             used_tex: HashSet::new(),
+            last_run: None,
             texarray: host::env_var("THESEUS_D3D9_TEXARRAY").is_some_and(|v| v == "1"),
             arrays: HashMap::new(),
             array_bytes: (0, 0),
@@ -510,6 +517,7 @@ impl Gpu {
         let Some(r) = self.run.take() else {
             return;
         };
+        self.last_run = Some(r.key.clone());
         if r.draws.len() == 1 {
             let (count, first, base, _, did) = r.draws[0];
             self.rec
@@ -535,9 +543,9 @@ impl Gpu {
         self.cur.ib = Some((sh, 1, at));
         let header = self.hd.len() as u32;
         self.hd.push([0, 0, r.draws.len() as u32, header + 1]);
-        for &(_, _, _, first_vertex, did) in &r.draws {
-            self.hd.push([first_vertex, did, 0, 0]);
-        }
+        let mut entries: Vec<[u32; 4]> = r.draws.iter().map(|d| [d.3, d.4, 0, 0]).collect();
+        entries.sort_unstable_by_key(|e| e[0]);
+        self.hd.extend_from_slice(&entries);
         self.rec
             .call(Op::DrawIndexed, &[r.indices.len() as u32, 1, 0, 0, header]);
         // The draws that follow were set up with the run's index buffer (their set_ib saw it
@@ -2128,27 +2136,64 @@ impl Gpu {
                 .collect();
             let first_vertex = abs.iter().copied().min().unwrap_or(0);
             let last = abs.iter().copied().max().unwrap_or(0);
-            let fits = self.run.as_ref().is_some_and(|r| {
-                r.key == key && first_vertex >= r.end && r.indices.len() + count as usize <= 1 << 18
+            // Where this draw's range would go among the run's, if disjoint from them.
+            let slot = self.run.as_ref().and_then(|r| {
+                if r.key != key || r.indices.len() + count as usize > 1 << 18 {
+                    return None;
+                }
+                let i = r.ranges.partition_point(|&(a, _)| a < first_vertex);
+                let after_prev = i == 0 || r.ranges[i - 1].1 < first_vertex;
+                let before_next = i == r.ranges.len() || last < r.ranges[i].0;
+                (after_prev && before_next).then_some(i)
             });
-            if !fits {
+            if slot.is_none() {
+                let prev = self
+                    .run
+                    .as_ref()
+                    .map(|r| r.key.clone())
+                    .or(self.last_run.take());
+                if let (Some(k), Some(s)) = (prev, self.stats.as_mut()) {
+                    let k = &k;
+                    let diff = [
+                        k.targets != key.targets,
+                        k.pipeline != key.pipeline,
+                        k.bg1 != key.bg1,
+                        k.vbs != key.vbs,
+                        k.ib != key.ib,
+                        k.viewport != key.viewport,
+                        k.scissor != key.scissor,
+                        k.stencil_ref != key.stencil_ref,
+                        k.blend != key.blend,
+                    ];
+                    if diff.iter().any(|&d| d) {
+                        for (i, d) in diff.iter().enumerate() {
+                            s.breaks[2 + i] += *d as u64;
+                        }
+                    } else {
+                        s.breaks[1] += 1;
+                    }
+                }
                 self.flush_run();
                 self.run = Some(Run {
                     key,
                     draws: Vec::new(),
                     indices: Vec::new(),
-                    end: 0,
+                    ranges: Vec::new(),
                 });
             }
             let r = self.run.as_mut().unwrap();
             r.indices.extend_from_slice(&abs);
             r.draws
                 .push((count, first_index, base_vertex, first_vertex, did));
-            r.end = last + 1;
+            r.ranges.insert(slot.unwrap_or(0), (first_vertex, last));
             return;
         }
+        self.last_run = None;
         if let Some(s) = self.stats.as_mut() {
             s.calls += 1;
+            if self.merge {
+                s.breaks[0] += 1;
+            }
         }
         if is_indexed {
             self.emit(
@@ -2398,6 +2443,23 @@ impl Gpu {
             (words * 4) as f64 / n / 1024.0,
             (now - s.since) as f64 / n / 1e6,
         );
+        if self.merge {
+            let b = s.breaks.map(|v| v as f64 / n);
+            log::info!(
+                "d3d9 WebGPU merge breaks per frame: {:.1} not mergeable, {:.1} vertices before the run's; key: targets {:.1}, pipeline {:.1}, textures {:.1}, vertex buffers {:.1}, index buffer {:.1}, viewport {:.1}, scissor {:.1}, stencil ref {:.1}, blend factor {:.1}",
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                b[6],
+                b[7],
+                b[8],
+                b[9],
+                b[10]
+            );
+        }
         if self.texarray {
             let (all, used) = self.array_bytes;
             log::info!(
