@@ -50,7 +50,11 @@ pub fn new_object(ctx: &mut Context, dll: &str, vtable: &mut u32, methods: &[&st
 /// Count a call to a COM method or export of a stand-in DLL (d3d9, d3dx9_27, dinput8, dsound8),
 /// so a run shows which of their methods a game uses: the first calls of each method are logged,
 /// and a table of all counts at every power-of-two total from 4096 on (log target `com`).
-type Counts = std::sync::Mutex<Option<(crate::fxhash::FxHashMap<&'static str, u64>, u64)>>;
+/// Keyed by the name's address, one word to hash and compare: games make thousands of these calls a
+/// frame, and hashing and comparing the name's bytes (memcmp is a byte loop in wasm) was most of
+/// this function's 10% of Hitman's main thread on the web. A name at two addresses is merged in
+/// the table.
+type Counts = std::sync::Mutex<Option<(crate::fxhash::FxHashMap<usize, (&'static str, u64)>, u64)>>;
 static COUNTS: Counts = std::sync::Mutex::new(None);
 
 /// Log the table of counts now (d3d9's Present does at power-of-two frames).
@@ -63,7 +67,7 @@ pub fn report() {
 pub fn note(name: &'static str) {
     let mut guard = COUNTS.lock().unwrap();
     let (counts, total) = guard.get_or_insert_with(Default::default);
-    let n = counts.entry(name).or_insert(0);
+    let (_, n) = counts.entry(name.as_ptr() as usize).or_insert((name, 0));
     *n += 1;
     *total += 1;
     if *n <= 2 {
@@ -76,9 +80,13 @@ pub fn note(name: &'static str) {
     }
 }
 
-fn log_counts(counts: &crate::fxhash::FxHashMap<&'static str, u64>, total: u64) {
-    let mut v: Vec<_> = counts.iter().collect();
-    v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+fn log_counts(counts: &crate::fxhash::FxHashMap<usize, (&'static str, u64)>, total: u64) {
+    let mut merged: std::collections::BTreeMap<&str, u64> = Default::default();
+    for (name, n) in counts.values() {
+        *merged.entry(name).or_insert(0) += n;
+    }
+    let mut v: Vec<_> = merged.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     let table: Vec<String> = v.iter().map(|(k, n)| format!("{k} {n}")).collect();
     log::info!(target: "com", "counts after {total} calls: {}", table.join(", "));
 }
