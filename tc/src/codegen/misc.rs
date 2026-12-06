@@ -62,6 +62,8 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("let x = ctx.{func}();"));
                 self.line(self.set_op(instr, 0, "x".into()))
             }
+            // SSE2's non-temporal store from a general register: a plain one.
+            Movnti => self.line(self.set_op(instr, 0, self.get_op(instr, 1))),
             Pushad => self.line("ctx.pushad();"),
             Popad => self.line("ctx.popad();"),
             Mov => {

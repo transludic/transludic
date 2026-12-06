@@ -47,3 +47,14 @@ fn reciprocal_approximations() {
         "ctx.cpu64.xmm[0] = rsqrtps(ctx.cpu64.xmm[1]);"
     );
 }
+
+#[test]
+fn non_temporal_stores() {
+    // movntq [eax], mm1: an 8-byte store, as movq [eax], mm1.
+    assert_eq!(gen32(&[0x0f, 0xe7, 0x08]), gen32(&[0x0f, 0x7f, 0x08]));
+    assert!(gen32(&[0x0f, 0xe7, 0x08]).starts_with("ctx.memory.write::<u64>("));
+    // movnti [eax], ecx: a 4-byte store, as mov [eax], ecx.
+    assert_eq!(gen32(&[0x0f, 0xc3, 0x08]), gen32(&[0x89, 0x08]));
+    // movntps [eax], xmm1 (already there): a 16-byte store.
+    assert!(gen32(&[0x0f, 0x2b, 0x08]).starts_with("ctx.memory.write::<u128>("));
+}
