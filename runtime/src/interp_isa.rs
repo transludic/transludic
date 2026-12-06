@@ -634,6 +634,22 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
         }
         Pushad => ctx.pushad(),
         Popad => ctx.popad(),
+        // pushaw/popaw (an operand-size prefix): 16-bit registers, on esp.
+        Pusha => ctx.pushaw(),
+        Popa => ctx.popaw(),
+        // smsw: CR0 as Windows user mode sees it (tc misc.rs); a 16-bit destination gets 0x0033.
+        Smsw => {
+            let v = if size_of(i, 0) == 2 {
+                0x0033
+            } else {
+                0x8001_0033
+            };
+            set(ctx, i, 0, v);
+        }
+        Movnti => {
+            let v = get(ctx, i, 1);
+            set(ctx, i, 0, v);
+        }
         Mov => {
             let v = get(ctx, i, 1);
             set(ctx, i, 0, v);
@@ -1110,6 +1126,26 @@ fn fpu(ctx: &mut Context, i: &Instruction) -> bool {
             ctx.cpu.fpu.control = 0x037f;
             ctx.cpu.fpu.st_top = 8;
         }
+        // The environment and state images, through the runtime's (as tc). The 16-bit operand
+        // size forms store the 14/94-byte formats.
+        Fnstenv | Fstenv | Fldenv | Fnsave | Fsave | Frstor => {
+            let a = ea(ctx, i);
+            let wide = matches!(i.memory_size().size(), 28 | 108);
+            match m {
+                Fnstenv | Fstenv => ctx.fnstenv(a, wide),
+                Fldenv => ctx.fldenv(a, wide),
+                Fnsave | Fsave => ctx.fnsave(a, wide),
+                _ => ctx.frstor(a, wide),
+            }
+        }
+        Fxsave | Fxsave64 => {
+            let a = ea(ctx, i);
+            ctx.fxsave(a);
+        }
+        Fxrstor | Fxrstor64 => {
+            let a = ea(ctx, i);
+            ctx.fxrstor(a);
+        }
         Fnstcw => {
             let v = ctx.cpu.fpu.control as u32;
             set(ctx, i, 0, v);
@@ -1298,7 +1334,7 @@ fn mmx(ctx: &mut Context, i: &Instruction) -> bool {
                 set(ctx, i, 0, v);
             }
         }
-        Movq => {
+        Movq | Movntq => {
             let v = mget(ctx, i, 1);
             mset(ctx, i, 0, v);
         }
@@ -1586,6 +1622,17 @@ fn sse(ctx: &mut Context, i: &Instruction) -> bool {
                 }
             };
             xset_scalar(ctx, i, double, v);
+        }
+        // The approximations, bit for bit as Intel's (runtime sse.rs).
+        Rcpss | Rsqrtss => {
+            let src = if is_xmm(1) {
+                xmm_reg(ctx, i.op1_register()) as u32
+            } else {
+                ctx.memory.read::<u32>(ea(ctx, i))
+            };
+            let v = if m == Rcpss { rcpss(src) } else { rsqrtss(src) };
+            let x = xmm_reg(ctx, i.op0_register());
+            xmm_set_reg(ctx, i.op0_register(), crate::set_lo32(x, v));
         }
         Xorps | Xorpd | Pxor | Andps | Andpd | Pand | Orps | Orpd | Por | Andnps | Andnpd
         | Pandn => {
