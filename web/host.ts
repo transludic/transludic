@@ -1250,6 +1250,7 @@ const PROGRAMS = new Map<string, Program>([
   ...(HOSTED ? [] : [["halo_prog", {
     title: "Halo: Combat Evolved Trial",
     files: tree("halo"),
+    d3d9: true,
     // A 512 MB guest with the address fold (build-wasm.sh): the game state's fixed 0x4BAD0000-
     // 0x4D610000 folds into it. The maximum is what JavaScriptCore reserves. (HALO_GUEST=1280m
     // builds a 1280 MB guest instead: then [1344, 1536].)
