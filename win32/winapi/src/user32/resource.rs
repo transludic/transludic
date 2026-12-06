@@ -99,6 +99,28 @@ pub type HCURSOR = u32;
 pub type HICON = u32;
 pub type HMENU = u32;
 
+/// The module's RT_ACCELERATOR resource (its address is the handle; TranslateAccelerator doesn't
+/// translate yet), or null with ERROR_RESOURCE_NAME_NOT_FOUND.
+#[win32_derive::dllexport]
+pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u32) -> HACCEL {
+    let name_s;
+    let name = if lpTableName >> 16 == 0 {
+        exe::ResourceName::Id(lpTableName)
+    } else {
+        name_s = ctx
+            .memory
+            .read_str(lpTableName)
+            .encode_utf16()
+            .collect::<Vec<u16>>();
+        exe::ResourceName::Name(crate::kernel32::memory_wstr(&name_s))
+    };
+    let at = kernel32::find_resource_addr(ctx, hInstance, name, exe::ResourceName::Id(9));
+    if at == 0 {
+        kernel32::set_last_error(1814);
+    }
+    at
+}
+
 #[win32_derive::dllexport(stub)]
 pub fn LoadAcceleratorsW(
     _ctx: &mut Context,
@@ -129,6 +151,7 @@ pub fn LoadMenuW(
     stub!(0)
 }
 
+/// String `uID` (UTF-16, not terminated) of the module at `hInstance` (0: the exe).
 fn find_string(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<&[u8]> {
     // Strings are stored as blocks of 16 consecutive strings.
     let (resource_id, index) = ((uID >> 4) + 1, uID & 0xF);
@@ -185,6 +208,10 @@ pub fn LoadStringA(
     cchBufferMax: i32,
 ) -> i32 {
     let Some(bytes) = find_string(ctx, hInstance, uID) else {
+        // (An empty string in the buffer too: StarCraft prints it as it is.)
+        if cchBufferMax > 0 {
+            ctx.memory.write::<u8>(lpBuffer, 0);
+        }
         return 0;
     };
     let text: Vec<u8> = bytes

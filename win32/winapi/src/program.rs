@@ -72,11 +72,16 @@ pub fn is_loaded(data: &'static ModuleData) -> bool {
 /// Returns its HMODULE, or None if the program has no such module.
 pub fn load(ctx: &mut Context, name: &str) -> Option<u32> {
     let data = find_by_name(name)?;
-    ensure_init(ctx, data);
+    ensure_init(ctx, data, false);
     Some(data.base)
 }
 
-fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
+/// Run `data`'s DllMain(PROCESS_ATTACH) once, after its imports'. `at_start`: it loads with the
+/// process (an import of the exe, or of one of those), where Windows passes DllMain a non-null
+/// lpvReserved; null for LoadLibrary and what that brings in. Storm (StarCraft) tells the two
+/// apart: loaded dynamically, it sets up a different MPQ crypt table, and then finds no file in
+/// any archive.
+fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) {
     {
         let mut mods = MODULES.lock().unwrap();
         let m = mods
@@ -90,7 +95,7 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
     }
     for dep in data.imports {
         match find_by_name(dep) {
-            Some(d) => ensure_init(ctx, d),
+            Some(d) => ensure_init(ctx, d, at_start),
             None => log::warn!(
                 "{}: imported module {dep} is not part of the program",
                 data.name
@@ -108,7 +113,12 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData) {
     if data.is_dll && data.entry != 0 {
         log::info!("{}: DllMain(PROCESS_ATTACH)", data.name);
         // No lock is held here: DllMain runs guest code that calls back into the API.
-        let ok = ctx.call_guest(Cont(Context::enter_func, data.entry), &[data.base, 1, 0]);
+        // Any non-null value will do for lpvReserved (Windows passes a CONTEXT pointer).
+        let reserved = if at_start { 1 } else { 0 };
+        let ok = ctx.call_guest(
+            Cont(Context::enter_func, data.entry),
+            &[data.base, 1, reserved],
+        );
         if ok == 0 {
             log::warn!("{}: DllMain returned FALSE", data.name);
         }
@@ -283,6 +293,15 @@ pub fn run(
     if host::env_var("THESEUS_THUNKS").as_deref() == Some("0") {
         runtime::set_follow_thunks(false);
     }
+    // Code generated at run time into heap memory runs in the interpreter (runtime feature
+    // interp; StarCraft's Storm compiles its blitters).
+    if host::env_var("THESEUS_INTERP_HEAP").as_deref() == Some("1") {
+        runtime::set_interp_heap_code(true);
+    }
+    // Storm's SCode programs in Rust (storm.rs), if the program has the known storm.dll.
+    crate::storm::install(&ctx);
+    // The StarCraft demo's view, moved by touch drags (starcraft.rs), if the exe is that one.
+    crate::starcraft::install(&ctx);
     ctx.cpu.regs = regs;
     #[cfg(feature = "x64")]
     {
@@ -302,7 +321,7 @@ pub fn run(
     // The exe's own imports load before it runs, as the Windows loader would do.
     for dep in exe.imports {
         match find_by_name(dep) {
-            Some(d) => ensure_init(&mut ctx, d),
+            Some(d) => ensure_init(&mut ctx, d, true),
             None => log::warn!(
                 "{}: imported module {dep} is not part of the program",
                 exe.name

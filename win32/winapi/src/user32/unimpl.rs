@@ -174,11 +174,6 @@ pub fn IsDialogMessageA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn LoadAcceleratorsA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("user32!LoadAcceleratorsA", 0x0u32, a0, a1)
-}
-
-#[win32_derive::dllexport]
 pub fn MessageBeep(_ctx: &mut Context, _a0: u32) -> u32 {
     0x1
 }

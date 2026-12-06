@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::LazyLock};
 
-use runtime::Context;
+use runtime::{Cont, Context};
 
 use crate::{
     POINT, Ptr,
@@ -29,6 +29,7 @@ pub enum WM {
     CHAR = 0x102,
     SYSKEYDOWN = 0x104,
     SYSKEYUP = 0x105,
+    TIMER = 0x113,
     MOUSEMOVE = 0x200,
     LBUTTONDOWN = 0x201,
     LBUTTONUP = 0x202,
@@ -281,6 +282,11 @@ impl MessageQueue {
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
             host::Message::MouseWheel(delta) => return self.wheel(delta),
+            host::Message::ViewScroll(dx, dy) => {
+                let mut v = VIEW_SCROLL.lock().unwrap();
+                *v = (v.0 + dx, v.1 + dy);
+                return;
+            }
             host::Message::MouseMotion(..) | host::Message::MouseMove(..) => {
                 state().input.borrow_mut().mouse.own_cursor = None;
             }
@@ -452,7 +458,7 @@ impl MessageQueue {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
             MouseMove(mouse) => mouse_msg(WM::MOUSEMOVE, hwnd, &mouse),
-            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) => {
+            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) | ViewScroll(..) => {
                 unreachable!("converted in enqueue_message")
             }
             KeyDown(key) => key_msg(hwnd, &key, true),
@@ -483,6 +489,17 @@ pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     let msg = lpMsg.read(&ctx.memory).unwrap();
     let hwnd = msg.hwnd.to_raw();
+    // A SetTimer callback: TIMERPROC(hwnd, WM_TIMER, id, time) instead of the window procedure.
+    if msg.message == WM::TIMER as u32
+        && msg.lParam != 0
+        && super::misc::timer_proc(hwnd, msg.wParam) == Some(msg.lParam)
+    {
+        ctx.call_guest(
+            Cont(Context::enter_func, msg.lParam),
+            &[hwnd, msg.message, msg.wParam, msg.time],
+        );
+        return 0;
+    }
     let ret = if state().windows.borrow().windows.contains_key(&hwnd) {
         super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
     } else {
@@ -537,6 +554,8 @@ pub fn PeekMessageA(
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
     let peek = |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove);
+    // THESEUS_PACE_2D: a frame shown since the last look waits for the display's refresh.
+    crate::pace::before_peek(ctx);
     crate::idle::peek_enter();
     let msg = match peek(ctx) {
         Some(msg) => Some(msg),
@@ -559,8 +578,18 @@ pub fn PeekMessageA(
     true
 }
 
+/// View scrolling asked for (host::Message::ViewScroll) and not yet taken, in the program's pixels.
+static VIEW_SCROLL: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((0, 0));
+
+/// The view scrolling asked for since the last call (a game layer that moves its view takes it,
+/// e.g. from a pump hook).
+pub fn take_view_scroll() -> (i32, i32) {
+    std::mem::take(&mut *VIEW_SCROLL.lock().unwrap())
+}
+
 /// Functions the message pump calls (see `add_pump_hook`), in registration order.
 static PUMP_HOOKS: std::sync::Mutex<Vec<fn(&mut Context)>> = std::sync::Mutex::new(Vec::new());
+
 /// Their number: the pump's check when there are none is one load.
 static PUMP_HOOK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -606,6 +635,23 @@ fn peek_message(
 
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
+    // SetTimer's WM_TIMERs, when nothing else is waiting.
+    let timers = super::misc::due_timers(queue.messages.is_empty(), |hwnd, id| {
+        queue
+            .messages
+            .iter()
+            .any(|m| m.message == WM::TIMER as u32 && m.hwnd.to_raw() == hwnd && m.wParam == id)
+    });
+    for (hwnd, id, proc_, time) in timers {
+        queue.messages.push_back(MSG {
+            hwnd: HWND::from_raw(hwnd),
+            message: WM::TIMER as u32,
+            wParam: id,
+            lParam: proc_,
+            time,
+            pt: POINT::default(),
+        });
+    }
     // Filters: a message range (0, 0 = all) and a window (null = any, -1 = thread messages).
     // Games use them, e.g. UE1 collects WM_MOUSEMOVE separately before reading keys.
     let unfiltered = wMsgFilterMin == 0 && wMsgFilterMax == 0;
@@ -795,6 +841,16 @@ pub fn PostThreadMessageW(
     lParam: LPARAM,
 ) -> bool {
     PostThreadMessageA(ctx, idThread, Msg, wParam, lParam)
+}
+
+#[win32_derive::dllexport(stub)]
+pub fn TranslateAcceleratorA(
+    ctx: &mut Context,
+    hWnd: HWND,
+    hAccTable: HACCEL,
+    lpMsg: Ptr<MSG>,
+) -> i32 {
+    TranslateAcceleratorW(ctx, hWnd, hAccTable, lpMsg)
 }
 
 #[win32_derive::dllexport(stub)]

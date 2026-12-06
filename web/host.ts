@@ -139,7 +139,7 @@ class MessageQueue implements PadSink {
           // (Game pixels, as the cursor's positions are: the canvas may be at the screen's.)
           const [w, h] = gameSize(dom);
           const rest = this.tap?.from ?? [w / 2, h / 2];
-          this.scroll = { at, from: centroid(at), rest, ended: false };
+          this.scroll = { at, from: centroid(at), last: centroid(at), rest, ended: false };
           return;
         }
         if (!this.secondFingerEscape) return;
@@ -165,6 +165,13 @@ class MessageQueue implements PadSink {
         const press = setTimeout(() => {
           // (Looking (touchLook): a finger held still doesn't press; Fire is a button.)
           if (this.tap?.press !== press || this.tap.moved || this.touchLook !== undefined) return;
+          if (this.holdRightClicks) {
+            // A right click where the finger is; what the finger does next only moves the cursor.
+            this.tap.moved = true;
+            this.touch(() => this.touchButton(true, 2), 0);
+            this.touch(() => this.touchButton(false, 2));
+            return;
+          }
           this.tap.held = true;
           this.touch(() => this.touchButton(true), 0);
         }, TOUCH_HOLD_MS);
@@ -181,7 +188,9 @@ class MessageQueue implements PadSink {
         if (touch && this.scroll) {
           if (this.scroll.at.has(e.pointerId)) {
             this.scroll.at.set(e.pointerId, [e.clientX, e.clientY]);
-            this.scrollEdge();
+            if (this.scrollView) this.scrollViewBy(e.timeStamp);
+            else if (this.scrollKeys) this.scrollByKeys();
+            else this.scrollEdge();
           }
           return;
         }
@@ -227,8 +236,9 @@ class MessageQueue implements PadSink {
         if (this.scroll) {
           // The first finger up ends the scroll; the other's moves wait for it to lift too.
           if (!this.scroll.at.delete(e.pointerId)) return;
+          if (this.scrollView && !this.scroll.ended) this.glide();
           this.scroll.ended = true;
-          this.setScrollEdge(undefined);
+          if (!this.scrollKeys && !this.scrollView) this.setScrollEdge(undefined);
           if (this.scroll.at.size === 0) [this.scroll, this.finger, this.tap] = [undefined, undefined, undefined];
           return;
         }
@@ -335,11 +345,36 @@ class MessageQueue implements PadSink {
   /** A finger that moves holds the left button from where it landed (Program.dragPresses), so a
    * drag drags at once (a strategy game's selection box) instead of only moving the cursor. */
   dragPresses = false;
+  /** A finger held still (TOUCH_HOLD_MS) right-clicks where it is instead of pressing the left
+   * button (Program.holdRightClicks): a strategy game's command, where a drag already selects. */
+  holdRightClicks = false;
   /** Two fingers scroll (Program.twoFingerScroll), the map following them as on a touch map
    * (fingers moving left show what lies to the right): the game's cursor waits on the screen's
    * edge on that side, where games of the time scroll (Red Alert: only on the edge pixel, and not
    * with the arrow keys), while the fingers stay moved from where they landed. */
   twoFingerScroll = false;
+  /** Two fingers scroll with the arrow keys instead (Program.scrollKeys): each move of the
+   * fingers holds the arrow keys for as many of the game's frames as it takes to scroll the map
+   * that far, at `perFrame` game pixels a frame (horizontal, vertical), so the map follows the
+   * fingers one to one whatever the frame rate. */
+  scrollKeys: { perFrame: [number, number] } | undefined;
+  /** Two fingers move the program's view directly (Program.scrollView): their motion in game
+   * pixels goes to the program (host::Message::ViewScroll), which moves its view that far, the
+   * map following the fingers; on release it glides on, slowing down. */
+  scrollView = false;
+  /** What of the fingers' motion hasn't been sent (fractions of a game pixel), and the recent
+   * moves (time, dx, dy in game pixels) the glide's speed comes from. */
+  private viewRest: [number, number] = [0, 0];
+  private viewMoves: [number, number, number][] = [];
+  private glideFrame: number | undefined;
+  /** Frames the program has presented (Host.renderStats), which the arrow keys' time counts in. */
+  framesPresented: () => number = () => 0;
+  /** Frames of arrow key still owed on each axis (signed: + is right or down), and the keys
+   * held now. */
+  private keyOwed: [number, number] = [0, 0];
+  private keyHeld: [string | undefined, string | undefined] = [undefined, undefined];
+  private keyTick: number | undefined;
+  private keyTickAt = 0;
   /** While two fingers scroll: where each is (page px), the centre they started from, where the
    * cursor was (canvas px) and goes back to, the edge it waits on, and whether a finger has lifted
    * (scrolling stopped). */
@@ -347,6 +382,8 @@ class MessageQueue implements PadSink {
     | {
         at: Map<number, [number, number]>;
         from: [number, number];
+        /** Where the fingers' centre was at the last move (scrollKeys). */
+        last: [number, number];
         rest: [number, number];
         edge?: [number, number];
         ended: boolean;
@@ -355,6 +392,99 @@ class MessageQueue implements PadSink {
   /** Where the first finger is (page px), for a scroll a second finger starts. */
   private fingerAt: [number, number] = [0, 0];
   private canvas: HTMLCanvasElement | undefined;
+
+  /** scrollView: the fingers' motion since the last move, sent as view scrolling (whole game
+   * pixels; the rest kept for the next). */
+  private scrollViewBy(t: number) {
+    const s = this.scroll!;
+    if (s.ended || !this.canvas) return;
+    if (this.glideFrame !== undefined) {
+      cancelAnimationFrame(this.glideFrame);
+      this.glideFrame = undefined;
+    }
+    const [x, y] = centroid(s.at);
+    const box = frameBox(this.canvas);
+    const [dx, dy] = [-(x - s.last[0]) / box.scale, -(y - s.last[1]) / box.scale];
+    s.last = [x, y];
+    this.viewMoves.push([t, dx, dy]);
+    while (this.viewMoves.length && t - this.viewMoves[0]![0] > 80) this.viewMoves.shift();
+    this.sendView(dx, dy);
+  }
+
+  private sendView(dx: number, dy: number) {
+    const [rx, ry] = [this.viewRest[0] + dx, this.viewRest[1] + dy];
+    const [ix, iy] = [Math.trunc(rx), Math.trunc(ry)];
+    this.viewRest = [rx - ix, ry - iy];
+    if (ix || iy) this.enqueue(new CustomEvent("viewscroll", { detail: [ix, iy] }));
+  }
+
+  /** After the fingers lift: keep scrolling at their last speed (over the last 80 ms), slowing
+   * by GLIDE_DECAY a display frame, until it is under a pixel a frame. */
+  private glide() {
+    const m = this.viewMoves;
+    this.viewMoves = [];
+    if (m.length < 2) return;
+    const ms = Math.max(16, performance.now() - m[0]![0]);
+    let vx = m.reduce((a, e) => a + e[1], 0) / ms;
+    let vy = m.reduce((a, e) => a + e[2], 0) / ms;
+    let last = performance.now();
+    const step = (t: number) => {
+      const dt = Math.min(50, t - last);
+      last = t;
+      this.sendView(vx * dt, vy * dt);
+      vx *= GLIDE_DECAY;
+      vy *= GLIDE_DECAY;
+      this.glideFrame = Math.hypot(vx, vy) * 16 < 1 ? undefined : requestAnimationFrame(step);
+    };
+    this.glideFrame = requestAnimationFrame(step);
+  }
+
+  /** scrollKeys: the fingers' motion since the last move, owed as arrow-key time. The map
+   * follows the fingers: moving them left shows what lies to the right (Right held). */
+  private scrollByKeys() {
+    const s = this.scroll!;
+    if (s.ended || !this.canvas || !this.scrollKeys) return;
+    const [x, y] = centroid(s.at);
+    const [dx, dy] = [x - s.last[0], y - s.last[1]];
+    s.last = [x, y];
+    // Page pixels to game pixels: the frame is letterboxed in the canvas.
+    const box = frameBox(this.canvas);
+    const [rx, ry] = this.scrollKeys.perFrame;
+    this.keyOwed[0] -= dx / box.scale / rx;
+    this.keyOwed[1] -= dy / box.scale / ry;
+    if (this.keyTick === undefined) {
+      this.keyTickAt = this.framesPresented();
+      this.keyTick = window.setInterval(() => this.keyStep(), 8);
+      this.keyStep();
+    }
+  }
+
+  /** Hold each axis's arrow key while frames are owed on it, then let go. */
+  private keyStep() {
+    const now = this.framesPresented();
+    const elapsed = now - this.keyTickAt;
+    this.keyTickAt = now;
+    const KEYS: [[string, string], [string, string]] = [["ArrowLeft", "ArrowRight"], ["ArrowUp", "ArrowDown"]];
+    let busy = false;
+    for (const axis of [0, 1] as const) {
+      const held = this.keyHeld[axis];
+      // Frames already presented with a key down pay off what is owed in its direction.
+      if (held) this.keyOwed[axis] += held === KEYS[axis][1] ? -elapsed : elapsed;
+      const owed = this.keyOwed[axis];
+      // Less than a frame's worth isn't worth a press; it stays owed for the next move.
+      const want = Math.abs(owed) < 1 ? undefined : KEYS[axis][owed > 0 ? 1 : 0];
+      if (want !== held) {
+        if (held) this.key(held, false);
+        if (want) this.key(want, true);
+        this.keyHeld[axis] = want;
+      }
+      if (want) busy = true;
+    }
+    if (!busy && this.keyTick !== undefined) {
+      clearInterval(this.keyTick);
+      this.keyTick = undefined;
+    }
+  }
 
   private scrollEdge() {
     const s = this.scroll!;
@@ -378,9 +508,10 @@ class MessageQueue implements PadSink {
   }
   /** The finger on the game's canvas (RELATIVE), by pointerId. */
   private finger: number | undefined;
-  /** The left button, pressed or released by touch, where the game's cursor is. */
-  private touchButton(down: boolean) {
-    const at = { button: 0, buttons: down ? 1 : 0, pointerType: "touch" };
+  /** A mouse button (the left one unless said), pressed or released by touch, where the game's
+   * cursor is. */
+  private touchButton(down: boolean, button: 0 | 2 = 0) {
+    const at = { button, buttons: down ? (button === 2 ? 2 : 1) : 0, pointerType: "touch" };
     this.enqueue(new PointerEvent(down ? "pointerdown" : "pointerup", at));
   }
   /** The game's cursor is where the last pointer move put it: only pointer moves came since
@@ -463,6 +594,8 @@ const TOUCH_RELATIVE = !ABSOLUTE;
 const TOUCH_STEP_MS = Number(new URLSearchParams(window.location.search).get("touchstep") ?? 40);
 /** Page px two fingers move before they scroll. */
 const SCROLL_SLOP = 24;
+/** How much of its speed a glide (MessageQueue.glide) keeps from one display frame to the next. */
+const GLIDE_DECAY = 0.9;
 const centroid = (at: Map<number, [number, number]>): [number, number] => {
   const ps = [...at.values()];
   return [ps.reduce((a, p) => a + p[0], 0) / ps.length, ps.reduce((a, p) => a + p[1], 0) / ps.length];
@@ -857,6 +990,7 @@ class Host implements exe.WasmHost {
       pointerrel: 7,
       pointerto: 8,
       mousewheel: 9,
+      viewscroll: 10,
       mousebutton: 2,
       keydown: 5,
       keyup: 6,
@@ -874,6 +1008,10 @@ class Host implements exe.WasmHost {
       }
       case "mousewheel":
         return [9, (event as CustomEvent).detail, 0, 0];
+      case "viewscroll": {
+        const [dx, dy] = (event as CustomEvent).detail;
+        return [10, dx, dy, 0];
+      }
       case "mousebutton": {
         // A gamepad's button, where the guest's cursor is.
         const [down, button, buttons] = (event as CustomEvent).detail;
@@ -1133,10 +1271,18 @@ type Program = {
    * bar): JSON {wasm, files} in bytes, at URL `first`. */
   files?: { index: string; base: string; discard?: string[]; first?: string };
   dragPresses?: boolean;
+  /** On touch, a finger held still right-clicks (see MessageQueue.holdRightClicks). */
+  holdRightClicks?: boolean;
   twoFingerScroll?: boolean;
   /** Its build may split DLLs' code into modules of their own (build-wasm.sh): look for
    * `<name>.split.json` beside its module (none: one module). */
   split?: boolean;
+  /** Two fingers scroll with the arrow keys, at `perFrame` game pixels a frame held
+   * (MessageQueue.scrollKeys), instead of by holding the cursor on the screen's edge. */
+  scrollKeys?: { perFrame: [number, number] };
+  /** Two fingers move the program's view directly (MessageQueue.scrollView; the program needs a
+   * hook that takes host::Message::ViewScroll, e.g. winapi starcraft.rs). */
+  scrollView?: boolean;
 };
 /** A program's file tree: its files under DATA_BASE<tree>/, listed in INDEX_BASE<tree>-index.json
  * (config.ts; the dev server serves both from public/). */
@@ -1235,6 +1381,43 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_REGISTRY", "C:\\HaloTrial\\registry.txt"],
     ],
   }] as [string, Program]]),
+  // The StarCraft shareware demo (deusex-web/starcraft): the C:\ tree (the demo installed in
+  // C:\StarCraft by starcraft/install.sh: the installer's files unchanged, plus patch_rt.mpq with
+  // what its installer adds to StardatED.mpq, and registry.txt) served from public/sc, listed in
+  // sc-index.json. Private for now; a hosted build would take it behind a SHIP_SC flag.
+  ...(HOSTED ? [] : [["sc_prog", {
+    title: "StarCraft (demo)",
+    files: tree("sc"),
+    // A 128 MB guest (build-wasm.sh): its guest top is 82 MB in the first mission (native).
+    memory: [160, 512],
+    // As Red Alert: a drag draws the selection box, and two fingers scroll the map. A tap
+    // left-clicks (selects), a finger held still right-clicks (the unit's command there).
+    dragPresses: true,
+    holdRightClicks: true,
+    twoFingerScroll: true,
+    // Its arrow keys scroll the map by a step each frame it presents: about 4.4 game pixels
+    // across and 2.5 down on average (measured natively and in Chrome at 100-118 fps; in
+    // milliseconds it depends on the frame rate).
+    scrollKeys: { perFrame: [4.4, 2.5] },
+    // Better: two fingers move its view directly (winapi starcraft.rs), smoothly; the arrow keys
+    // above are the fallback for a build without that hook.
+    scrollView: true,
+    env: [
+      ["THESEUS_CMDLINE", "C:\\StarCraft\\Starcraft.exe"],
+      ["THESEUS_CWD", "C:\\StarCraft"],
+      ["THESEUS_REGISTRY", "C:\\StarCraft\\registry.txt"],
+      // Storm compiles its blitters into heap memory at run time: the interpreter runs them.
+      ["THESEUS_INTERP_HEAP", "1"],
+      // StarCraft hides the system cursor and centers it once, but draws its own at each
+      // WM_MOUSEMOVE's position (user32 would take it for relative motion).
+      ["THESEUS_CURSOR_ABSOLUTE", "1"],
+      // Safari's worker stack overflowed at 151 nested translated calls (Smacker's menu movie
+      // playback), below the web default of 200: unwind to the trampoline sooner.
+      ["THESEUS_MAX_DEPTH", "96"],
+      // It presents a frame every pass of its loop (~117 a second): one per display refresh.
+      ["THESEUS_PACE_2D", "1"],
+    ],
+  }] as [string, Program]]),
   // Test programs, for the dev server.
   ...(HOSTED ? [] : [
     ...["mine", "basicdd", "winapi", "bench", "benchfn", "benchfnt", "pathsf", "threadsf"].map((n): [string, Program] => [n, {}]),
@@ -1330,7 +1513,7 @@ async function main() {
     // No program named (a bookmark or home-screen icon of the bare page): a list of the games
     // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
     // (A hosted build goes back to its landing page instead, below.)
-    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"], ["halo_prog", "Halo: Combat Evolved Trial"]];
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"], ["halo_prog", "Halo: Combat Evolved Trial"], ["sc_prog", "StarCraft (demo)"]];
     const keep = params.toString();
     document.body.innerHTML =
       `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +
@@ -1419,7 +1602,11 @@ async function main() {
   });
   new Gamepads(layoutFor(name), host.messageQueue);
   host.messageQueue.dragPresses = program.dragPresses ?? false;
+  host.messageQueue.holdRightClicks = program.holdRightClicks ?? false;
   host.messageQueue.twoFingerScroll = program.twoFingerScroll ?? false;
+  host.messageQueue.scrollKeys = program.scrollKeys;
+  host.messageQueue.scrollView = program.scrollView ?? false;
+  host.messageQueue.framesPresented = () => host.renderStats.frames;
   const touchLayout = touchLayoutFor(name);
   const touchControls = touchLayout && new TouchControls(touchLayout, host.messageQueue);
   // Pausing (the ⋯ menu, a hidden page) lets go of what the controls hold, so nothing stays down.

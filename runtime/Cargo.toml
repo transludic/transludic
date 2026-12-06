@@ -9,6 +9,8 @@ log = { workspace = true }
 num-traits = { version = "0.2.19", default-features = false }
 widestring = { workspace = true }
 zerocopy = { workspace = true }
+# The interpreter fallback (feature `interp`): decoder only.
+iced-x86 = { version = "1.21.0", optional = true, default-features = false, features = ["std", "decoder", "instr_info", "no_evex", "no_vex", "no_xop", "no_d3now"] }
 
 # These optional dependencies are used by an external project that
 # reuses some of this code in a web context.
@@ -51,3 +53,6 @@ serde = ["dep:serde", "dep:ts-rs", "dep:schemars"]
 # runtime's data (Context, statics, TLS) is laid out as a 32-bit-only build's; tc-generated
 # 64-bit program crates turn it on (through winapi/x64).
 x64 = []
+# Interpret code the translation doesn't cover instead of panicking (interp.rs; deusex-web
+# plans/interpreter-fallback.md). THESEUS_INTERP=0 turns it off at run time.
+interp = ["dep:iced-x86"]

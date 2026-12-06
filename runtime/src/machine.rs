@@ -241,6 +241,11 @@ impl Context {
             Cont(b, 0)
         } else if self.find_func(addr).is_some() || self.copied_code(addr).is_some() {
             Cont(Context::enter_func, addr)
+        } else if crate::interp::accepts(self, addr) {
+            // Not translated: enter_func dispatches it, and dispatch interprets it. Callbacks
+            // into untranslated code, and returns into interpreted code resumed by the
+            // trampoline (after a call refused at the depth bound, an unwind), come this way.
+            Cont(Context::enter_func, addr)
         } else {
             self.dump();
             crate::log_missing_addr(addr);
@@ -356,6 +361,9 @@ impl Context {
             if let Some((f, entry)) = self.lookup_func(src) {
                 return f(self, entry);
             }
+        }
+        if let Some(r) = crate::interp::try_run(self, pc) {
+            return r;
         }
         self.dump();
         crate::log_missing_addr(pc);

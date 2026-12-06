@@ -32,6 +32,9 @@ pub enum Object {
     Pen(Pen),
     /// Text isn't drawn; fonts only need to exist.
     Font,
+    /// A logical palette: its PALETTEENTRYs (red, green, blue, flags; little-endian u32s). It
+    /// only holds colors: an 8-bit game's screen palette is DirectDraw's.
+    Palette(Vec<u32>),
 }
 
 impl Object {
@@ -137,5 +140,111 @@ pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         }
         // Brushes and fonts don't affect anything drawn here.
         Object::Brush(_) | Object::Font => HGDIOBJ::null(),
+        // SelectPalette selects palettes.
+        Object::Palette(_) => HGDIOBJ::null(),
     }
+}
+
+/// The palette each DC has selected (SelectPalette), by DC handle; the default palette when none.
+static SELECTED_PALETTES: std::sync::Mutex<Vec<(HDC, HGDIOBJ)>> = std::sync::Mutex::new(Vec::new());
+
+/// DEFAULT_PALETTE: the 20 static colors.
+fn default_palette() -> HGDIOBJ {
+    static DEFAULT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let raw = *DEFAULT.get_or_init(|| {
+        const STATIC: [u32; 20] = [
+            0x000000, 0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0xc0c0c0,
+            0xc0dcc0, 0xf0caa6, 0xf0fbff, 0xa4a0a0, 0x808080, 0x0000ff, 0x00ff00, 0x00ffff,
+            0xff0000, 0xff00ff, 0xffff00, 0xffffff,
+        ];
+        gdi32::lock()
+            .objects
+            .add(Object::Palette(STATIC.to_vec()))
+            .to_raw()
+    });
+    HGDIOBJ::from_raw(raw)
+}
+
+/// LOGPALETTE: palVersion (0x300), palNumEntries, then the entries.
+#[win32_derive::dllexport]
+pub fn CreatePalette(ctx: &mut Context, plpal: u32) -> HGDIOBJ {
+    let n = ctx.memory.read::<u16>(plpal + 2) as u32;
+    let entries = (0..n)
+        .map(|i| ctx.memory.read::<u32>(plpal + 4 + i * 4))
+        .collect();
+    gdi32::lock().objects.add(Object::Palette(entries))
+}
+
+/// Entries `iStart..iStart + cEntries` into `pPalEntries`; with a null buffer, how many the
+/// palette has. 0 on failure.
+#[win32_derive::dllexport]
+pub fn GetPaletteEntries(
+    ctx: &mut Context,
+    hpal: HGDIOBJ,
+    iStart: u32,
+    cEntries: u32,
+    pPalEntries: u32,
+) -> u32 {
+    let state = gdi32::lock();
+    let Some(Object::Palette(entries)) = state.objects.get(hpal) else {
+        return 0;
+    };
+    if pPalEntries == 0 {
+        return entries.len() as u32;
+    }
+    let got = entries.iter().skip(iStart as usize).take(cEntries as usize);
+    let mut n = 0;
+    for (i, e) in got.enumerate() {
+        ctx.memory.write::<u32>(pPalEntries + i as u32 * 4, *e);
+        n += 1;
+    }
+    n
+}
+
+#[win32_derive::dllexport]
+pub fn SetPaletteEntries(
+    ctx: &mut Context,
+    hpal: HGDIOBJ,
+    iStart: u32,
+    cEntries: u32,
+    pPalEntries: u32,
+) -> u32 {
+    let mut state = gdi32::lock();
+    let Some(Object::Palette(entries)) = state.objects.get_mut(hpal) else {
+        return 0;
+    };
+    let mut n = 0;
+    for i in 0..cEntries {
+        let Some(e) = entries.get_mut((iStart + i) as usize) else {
+            break;
+        };
+        *e = ctx.memory.read::<u32>(pPalEntries + i * 4);
+        n += 1;
+    }
+    n
+}
+
+/// The DC's previous palette (the default palette at first), or null if `hpal` isn't one.
+#[win32_derive::dllexport]
+pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: bool) -> HGDIOBJ {
+    if !matches!(gdi32::lock().objects.get(hpal), Some(Object::Palette(_))) {
+        return HGDIOBJ::null();
+    }
+    let default = default_palette();
+    let mut selected = SELECTED_PALETTES.lock().unwrap();
+    let prev = match selected.iter_mut().find(|(dc, _)| *dc == hdc) {
+        Some((_, p)) => std::mem::replace(p, hpal),
+        None => {
+            selected.push((hdc, hpal));
+            default
+        }
+    };
+    prev
+}
+
+/// How many entries of the selected palette changed the system palette: none (the screen's
+/// colors are DirectDraw's palette, or true color).
+#[win32_derive::dllexport]
+pub fn RealizePalette(_ctx: &mut Context, _hdc: HDC) -> u32 {
+    0
 }

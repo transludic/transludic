@@ -188,6 +188,9 @@ pub enum Message {
     /// The mouse wheel turned by this many WHEEL_DELTA units (120 a notch; positive is away
     /// from the user), with the cursor where user32 tracks it.
     MouseWheel(i32),
+    /// Scroll the program's view by (dx, dy) of its pixels (a touch drag, web): for a program
+    /// with a hook that moves its view itself (winapi user32::take_view_scroll), else ignored.
+    ViewScroll(i32, i32),
     KeyDown(KeyMessage),
     KeyUp(KeyMessage),
 }

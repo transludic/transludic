@@ -26,18 +26,24 @@ impl State {
     }
 
     /// find_resource in module `hmodule`: the exe's (0 or its base), or another module of the
-    /// program's (a DLL holding resources, e.g. Halo's Strings.dll).
+    /// program's (a DLL holding resources, e.g. Halo's Strings.dll, StarCraft's Local.dll). Any
+    /// other handle (a winapi DLL's) looks in the exe.
     pub fn find_resource_in<'ctx>(
         &self,
         ctx: &'ctx Context,
-        hmodule: u32,
+        hmodule: HMODULE,
         typ: exe::ResourceName,
         name: exe::ResourceName,
     ) -> Option<&'ctx [u8]> {
         if hmodule == 0 || hmodule == self.image_base {
             return self.find_resource(ctx, typ, name);
         }
-        let data = crate::program::find_by_base(hmodule)?;
+        let Some(data) = crate::program::find_by_base(hmodule) else {
+            return self.find_resource(ctx, typ, name);
+        };
+        if data.resources.is_empty() {
+            return None; // (no resource directory: exe::find_resource would read past it)
+        }
         let section = &ctx.memory[data.resources.clone()];
         let span = exe::find_resource(section, typ, name)?;
         Some(&ctx.memory[data.base + span.start..data.base + span.end])

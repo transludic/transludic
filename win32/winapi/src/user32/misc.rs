@@ -81,9 +81,60 @@ pub fn GetMenuItemRect(
     todo!()
 }
 
+/// A SetTimer timer: WM_TIMER for (hwnd, id) every `elapse` ms, or `proc` called at dispatch.
+struct UserTimer {
+    hwnd: u32,
+    id: u32,
+    elapse: u32,
+    proc_: u32,
+    due: u32,
+}
+
+static TIMERS: std::sync::Mutex<Vec<UserTimer>> = std::sync::Mutex::new(Vec::new());
+
+fn now_ms() -> u32 {
+    (crate::idle::clock_ns() / 1_000_000) as u32
+}
+
+/// The WM_TIMER messages due now, as Windows makes them: one per timer at most, only when no
+/// other message is pending (`idle`), and none for a timer whose WM_TIMER is still queued
+/// (`queued`).
+/// Each as (hwnd, id, callback, time).
+pub(super) fn due_timers(
+    idle: bool,
+    queued: impl Fn(u32, u32) -> bool,
+) -> Vec<(u32, u32, u32, u32)> {
+    let mut timers = TIMERS.lock().unwrap();
+    if !idle || timers.is_empty() {
+        return Vec::new();
+    }
+    let now = now_ms();
+    let mut out = Vec::new();
+    for t in timers.iter_mut() {
+        if now.wrapping_sub(t.due) as i32 >= 0 && !queued(t.hwnd, t.id) {
+            t.due = now.wrapping_add(t.elapse.max(10));
+            out.push((t.hwnd, t.id, t.proc_, now));
+        }
+    }
+    out
+}
+
+/// Whether the timer (hwnd, id) has a callback: DispatchMessage calls it for WM_TIMER.
+pub(super) fn timer_proc(hwnd: u32, id: u32) -> Option<u32> {
+    TIMERS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.hwnd == hwnd && t.id == id && t.proc_ != 0)
+        .map(|t| t.proc_)
+}
+
 #[win32_derive::dllexport]
-pub fn KillTimer(_ctx: &mut Context, _hWnd: HWND, _uIDEvent: u32) -> bool {
-    todo!()
+pub fn KillTimer(_ctx: &mut Context, hWnd: HWND, uIDEvent: u32) -> bool {
+    let mut timers = TIMERS.lock().unwrap();
+    let n = timers.len();
+    timers.retain(|t| !(t.hwnd == hWnd.to_raw() && t.id == uIDEvent));
+    timers.len() != n
 }
 
 #[win32_derive::dllexport]
@@ -161,15 +212,33 @@ pub fn SetMenu(_ctx: &mut Context, _hWnd: HWND, _hMenu: HMENU) -> bool {
     stub!(true) // success
 }
 
-#[win32_derive::dllexport(stub)]
+#[win32_derive::dllexport]
 pub fn SetTimer(
     _ctx: &mut Context,
-    _hWnd: HWND,
-    _nIDEvent: u32,
-    _uElapse: u32,
-    _lpTimerFunc: Ptr<()>, /* TIMERPROC */
+    hWnd: HWND,
+    nIDEvent: u32,
+    uElapse: u32,
+    lpTimerFunc: Ptr<()>, /* TIMERPROC */
 ) -> u32 {
-    stub!(0) // fail
+    let mut timers = TIMERS.lock().unwrap();
+    let hwnd = hWnd.to_raw();
+    // Without a window, the id is the system's choice.
+    let id = if hwnd == 0 {
+        (1..)
+            .find(|i| !timers.iter().any(|t| t.hwnd == 0 && t.id == *i))
+            .unwrap()
+    } else {
+        nIDEvent
+    };
+    timers.retain(|t| !(t.hwnd == hwnd && t.id == id));
+    timers.push(UserTimer {
+        hwnd,
+        id,
+        elapse: uElapse,
+        proc_: lpTimerFunc.addr,
+        due: now_ms().wrapping_add(uElapse.max(10)),
+    });
+    if hwnd == 0 { id } else { 1 }
 }
 
 /// Documented maximum output of wsprintf, including the nul.
