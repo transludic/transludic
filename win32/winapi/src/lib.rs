@@ -49,6 +49,7 @@ pub mod dinput8;
 mod dllexport;
 pub mod dsound;
 pub mod dsound8;
+pub mod fxhash;
 pub mod gdi32;
 mod gil;
 mod handle;

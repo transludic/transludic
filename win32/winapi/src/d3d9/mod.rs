@@ -38,7 +38,8 @@ mod shader;
 mod wgpu;
 mod wgsl;
 
-use std::{collections::HashMap, sync::Mutex};
+use crate::fxhash::FxHashMap as HashMap;
+use std::sync::Mutex;
 
 use runtime::Context;
 

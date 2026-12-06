@@ -19,6 +19,7 @@ use super::format::{self, GlFormat};
 use super::pipeline::{self, PipelineKey, ViewKey};
 use super::shader::{self, usage};
 use super::{Kind, Object, State, ffp, glsl};
+use crate::fxhash::FxHashMap as HashMap;
 #[cfg(target_family = "wasm")]
 use crate::opengl32::remote::{
     Buffer, Framebuffer, Handle as Sampler, Program, Texture, UniformLocation, VertexArray,
@@ -29,7 +30,6 @@ use glow::{
     Buffer, Framebuffer, HasContext, Program, Sampler, Texture, UniformLocation, VertexArray,
 };
 use runtime::Context;
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 // GL enums used here (GLES 3.0).
@@ -401,10 +401,10 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
         Ok(Backend {
             thread,
             skipped: 0,
-            textures: HashMap::new(),
-            fbos: HashMap::new(),
-            depth_fit: HashMap::new(),
-            programs: HashMap::new(),
+            textures: HashMap::default(),
+            fbos: HashMap::default(),
+            depth_fit: HashMap::default(),
+            programs: HashMap::default(),
             vao,
             vbufs,
             ibuf,
@@ -420,9 +420,9 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             }),
             caching: host::env_var("THESEUS_D3D9_CACHE").is_none_or(|v| v != "0"),
             cache: GlState::default(),
-            buffers: HashMap::new(),
-            vs_dcls: HashMap::new(),
-            decls: HashMap::new(),
+            buffers: HashMap::default(),
+            vs_dcls: HashMap::default(),
+            decls: HashMap::default(),
             s3tc,
             dxt_decode,
             tex_live: (0, 0, 0),
@@ -1563,7 +1563,7 @@ impl Backend {
             key,
             Prog {
                 program,
-                uniforms: HashMap::new(),
+                uniforms: HashMap::default(),
                 vs_inputs,
                 vs_consts,
                 ps_consts,
@@ -1891,7 +1891,7 @@ impl Backend {
         unsafe { gl.bind_vertex_array(Some(self.vao)) };
         let mut want = 0u32;
         // Per stream: (base address in guest memory, stride).
-        let mut uploaded: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut uploaded: HashMap<u32, (u32, u32)> = HashMap::default();
         let mut uploaded_bytes = 0;
         let _ = elems;
         for &(loc, e) in locations {

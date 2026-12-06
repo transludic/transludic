@@ -50,7 +50,7 @@ pub fn new_object(ctx: &mut Context, dll: &str, vtable: &mut u32, methods: &[&st
 /// Count a call to a COM method or export of a stand-in DLL (d3d9, d3dx9_27, dinput8, dsound8),
 /// so a run shows which of their methods a game uses: the first calls of each method are logged,
 /// and a table of all counts at every power-of-two total from 4096 on (log target `com`).
-type Counts = std::sync::Mutex<Option<(std::collections::HashMap<&'static str, u64>, u64)>>;
+type Counts = std::sync::Mutex<Option<(crate::fxhash::FxHashMap<&'static str, u64>, u64)>>;
 static COUNTS: Counts = std::sync::Mutex::new(None);
 
 /// Log the table of counts now (d3d9's Present does at power-of-two frames).
@@ -76,7 +76,7 @@ pub fn note(name: &'static str) {
     }
 }
 
-fn log_counts(counts: &std::collections::HashMap<&'static str, u64>, total: u64) {
+fn log_counts(counts: &crate::fxhash::FxHashMap<&'static str, u64>, total: u64) {
     let mut v: Vec<_> = counts.iter().collect();
     v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
     let table: Vec<String> = v.iter().map(|(k, n)| format!("{k} {n}")).collect();
