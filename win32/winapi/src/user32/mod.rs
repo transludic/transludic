@@ -3,6 +3,7 @@ mod dialog;
 mod display;
 mod extra;
 mod input;
+mod legacy;
 mod message;
 mod misc;
 mod rect;
@@ -21,6 +22,7 @@ pub use dialog::*;
 pub use display::*;
 pub use extra::*;
 pub use input::*;
+pub use legacy::*;
 pub use message::*;
 pub use misc::*;
 pub use rect::*;
@@ -62,5 +64,7 @@ pub fn state() -> &'static State {
     })
 }
 
+mod legacy_stubs;
+pub use legacy_stubs::*;
 mod unimpl;
 pub use unimpl::*;

@@ -154,10 +154,11 @@ pub fn MoveToEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: Ptr<POINT>) -
 
 #[win32_derive::dllexport]
 pub fn SetLayout(_ctx: &mut Context, _hdc: HDC, _l: u32 /* DC_LAYOUT */) -> u32 {
-    todo!()
+    0 // the previous layout: left to right
 }
 
 #[win32_derive::dllexport]
 pub fn SetPixel(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _color: COLORREF) -> COLORREF {
-    todo!()
+    log::warn!("SetPixel: not drawn");
+    _color
 }

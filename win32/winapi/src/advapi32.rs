@@ -855,3 +855,25 @@ pub fn AccessCheck(
     ctx.memory.write::<u32>(AccessStatus, 1);
     true
 }
+
+#[win32_derive::dllexport]
+pub fn RegCreateKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: u32) -> u32 {
+    RegCreateKeyExA(ctx, hKey, lpSubKey, 0, 0, 0, 0, 0, phkResult, 0)
+}
+
+/// Keys aren't deleted (the registry lives for the run only).
+#[win32_derive::dllexport]
+pub fn RegDeleteKeyA(_ctx: &mut Context, _hKey: HKEY, _lpSubKey: u32) -> u32 {
+    0
+}
+
+#[win32_derive::dllexport]
+pub fn RegEnumKeyA(
+    _ctx: &mut Context,
+    _hKey: HKEY,
+    _dwIndex: u32,
+    _lpName: u32,
+    _cchName: u32,
+) -> u32 {
+    ERROR_NO_MORE_ITEMS
+}

@@ -65,3 +65,9 @@ pub fn mixerSetControlDetails(
 ) -> u32 {
     MMSYSERR_BADDEVICEID
 }
+
+/// PlaySoundA: system sounds aren't played (id Tech 4 plays none it needs); reported as played.
+#[win32_derive::dllexport]
+pub fn PlaySoundA(_ctx: &mut Context, _pszSound: u32, _hmod: HMODULE, _fdwSound: u32) -> bool {
+    true
+}

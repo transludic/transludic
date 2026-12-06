@@ -108,3 +108,19 @@ pub fn StringFromGUID2(ctx: &mut Context, rguid: u32, lpsz: u32, cchMax: i32) ->
     }
     s.len() as i32 + 1
 }
+
+/// CoSetProxyBlanket: no proxies are handed out (CoCreateInstance makes local objects only).
+#[win32_derive::dllexport]
+pub fn CoSetProxyBlanket(
+    _ctx: &mut Context,
+    _pProxy: u32,
+    _dwAuthnSvc: u32,
+    _dwAuthzSvc: u32,
+    _pServerPrincName: u32,
+    _dwAuthnLevel: u32,
+    _dwImpLevel: u32,
+    _pAuthInfo: u32,
+    _dwCapabilities: u32,
+) -> u32 {
+    0
+}
