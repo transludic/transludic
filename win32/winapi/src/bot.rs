@@ -1,0 +1,499 @@
+//! `THESEUS_BOT=<unix socket path, or @abstract name>`: the in-process end of the coverage-driven test bots
+//! (deusex-web tools/bots). Native x86-64 Linux only; with the variable unset nothing here
+//! runs beyond one check per presented frame.
+//!
+//! The program connects to the controller's socket and runs in steps: each step queues input
+//! (THESEUS_INPUT syntax, user32 script.rs) and runs until a number of presented frames, or
+//! until a span of virtual time passes without them (a level load presents nothing); then it
+//! reports what the step reached and waits for the next command. Snapshots are forks (tfork.rs):
+//! `snapshot` makes a frozen copy of the process that only forks running copies of itself
+//! (`fork`), each of which continues from the snapshot as its own process, with its own
+//! connection.
+//!
+//! Commands (one line each, from the controller):
+//! - `step <frames> <max virtual ms> [input steps...]`
+//! - `shot <path>`: write the next step's last frame to <path> (PPM)
+//! - `snapshot` (a running process): fork a frozen copy; replies `{"pid":..}`
+//! - `fork` (a frozen copy): fork a running copy; replies `{"pid":..}`
+//! - `quit`; end of file ends the process too.
+//!
+//! Messages to the controller: one JSON line, followed by `bin` bytes when it says so.
+//! - `{"type":"hello","role":"root|frozen|run","pid":..,"ppid":..,"modules":[..]}`
+//! - `{"type":"step","frames":..,"vms":..,"stall":..,"ow":..,"oh":..,"ncov":..,"stubs":{..},
+//!   "events":[..],"bin":..}` then the observation (ow*oh grey bytes, 0 bytes without a frame)
+//!   and ncov coverage records (u32 index across all modules in hello order, little-endian, and
+//!   u8 hit count, since the last step: the arrays are reset at each report).
+//! - `{"type":"fail",...}`: a failure crash.rs reports (an unknown address, a panic, the
+//!   program's exit or fatal error box); the process then ends.
+//!
+//! Time: the bots run on the virtual clock (THESEUS_VCLOCK=1, host vclock.rs), advanced to
+//! 1/60 s past the previous frame at each presented frame (`frame`) when the program didn't
+//! wait that long itself, so the game sees 60 frames a second however fast they're made.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+
+const OBS_W: usize = 64;
+const OBS_H: usize = 48;
+/// Virtual time per presented frame.
+const FRAME_NS: u64 = 16_666_667;
+/// The virtual CPU: guest blocks between preemptions, and the time they take.
+const PREEMPT_BLOCKS: i64 = 1_000_000;
+const PREEMPT_NS: u64 = 1_000_000;
+
+static ON: AtomicBool = AtomicBool::new(false);
+/// The connection's fd, for failure reports (written without locking: a panic may come from
+/// anywhere, including while `BOT` is held).
+static FD: AtomicI32 = AtomicI32::new(-1);
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+struct Bot {
+    path: String,
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    /// Frames left in this step; 0 between steps.
+    frames_left: u32,
+    frames_run: u32,
+    step_start_ns: u64,
+    max_ns: u64,
+    last_frame_ns: u64,
+    /// The latest observation (grey), with whether it's from this step.
+    obs: Vec<u8>,
+    obs_fresh: bool,
+    shot: Option<String>,
+    events: Vec<String>,
+    modules: Vec<runtime::CoverageModule>,
+}
+
+// The coverage arrays are statics of the module crates (runtime::CoverageModule).
+unsafe impl Send for Bot {}
+
+static BOT: Mutex<Option<Bot>> = Mutex::new(None);
+/// The coverage arrays (runtime::coverage_modules), in the order hello lists them.
+static MODULES: std::sync::OnceLock<Vec<runtime::CoverageModule>> = std::sync::OnceLock::new();
+static STUBS: Mutex<Option<HashMap<&'static str, u64>>> = Mutex::new(None);
+
+#[inline]
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// `path`, or with a leading `@` the abstract socket of that name.
+fn connect(path: &str) -> UnixStream {
+    let r = match path.strip_prefix('@') {
+        Some(name) => {
+            use std::os::linux::net::SocketAddrExt;
+            std::os::unix::net::SocketAddr::from_abstract_name(name)
+                .and_then(|a| UnixStream::connect_addr(&a))
+        }
+        None => UnixStream::connect(path),
+    };
+    match r {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("THESEUS_BOT: can't connect to {path}: {e}");
+            unsafe { libc::_exit(71) };
+        }
+    }
+}
+
+impl Bot {
+    fn new(path: String, role: &str) -> Bot {
+        let s = connect(&path);
+        let writer = s.try_clone().unwrap();
+        FD.store(s.as_raw_fd(), Ordering::Relaxed);
+        let modules = MODULES.get_or_init(runtime::coverage_modules).clone();
+        let mut bot = Bot {
+            path,
+            reader: BufReader::new(s),
+            writer,
+            frames_left: 0,
+            frames_run: 0,
+            step_start_ns: host::vclock::now_ns(),
+            max_ns: 0,
+            last_frame_ns: host::vclock::now_ns(),
+            obs: Vec::new(),
+            obs_fresh: false,
+            shot: None,
+            events: Vec::new(),
+            modules,
+        };
+        bot.hello(role);
+        bot
+    }
+
+    /// A forked process: its own connection (the inherited one is the parent's).
+    fn reconnect(&mut self, role: &str) {
+        let s = connect(&self.path);
+        self.writer = s.try_clone().unwrap();
+        FD.store(s.as_raw_fd(), Ordering::Relaxed);
+        // Dropping the old reader closes this process's copy of the parent's socket.
+        self.reader = BufReader::new(s);
+        self.hello(role);
+    }
+
+    fn hello(&mut self, role: &str) {
+        // Ends with its parent (the controller, or the frozen copy it was forked from), so no
+        // copy outlives the run. (A fork clears it: set again in each.)
+        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+        let mut json = format!(
+            "{{\"type\":\"hello\",\"role\":\"{role}\",\"pid\":{},\"ppid\":{},\"vms\":{},\"modules\":[",
+            std::process::id(),
+            unsafe { libc::getppid() },
+            host::vclock::elapsed_ns() / 1_000_000
+        );
+        for (i, m) in self.modules.iter().enumerate() {
+            json.push_str(&format!(
+                "{}{{\"name\":{},\"base\":{},\"hash\":\"{:#x}\",\"len\":{}}}",
+                if i > 0 { "," } else { "" },
+                crate::crash::json_str(m.name, 200),
+                m.base,
+                m.hash,
+                m.len
+            ));
+        }
+        json.push_str("]}");
+        self.send(&json, &[]);
+    }
+
+    fn send(&mut self, json: &str, bin: &[u8]) {
+        let mut buf = Vec::with_capacity(json.len() + 1 + bin.len());
+        buf.extend_from_slice(json.as_bytes());
+        buf.push(b'\n');
+        buf.extend_from_slice(bin);
+        if self.writer.write_all(&buf).is_err() {
+            unsafe { libc::_exit(0) };
+        }
+    }
+
+    fn read_line(&mut self) -> String {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) | Err(_) => unsafe { libc::_exit(0) },
+            Ok(_) => line.trim_end().to_string(),
+        }
+    }
+
+    fn report(&mut self, stall: bool) {
+        let (ncov, cov) = take_coverage();
+        let stubs = STUBS.lock().unwrap().take().unwrap_or_default();
+        let mut stubs_json = String::new();
+        for (i, (k, v)) in stubs.iter().enumerate() {
+            stubs_json.push_str(&format!(
+                "{}{}:{v}",
+                if i > 0 { "," } else { "" },
+                crate::crash::json_str(k, 200)
+            ));
+        }
+        let events = std::mem::take(&mut self.events).join(",");
+        let obs = if self.obs_fresh {
+            std::mem::take(&mut self.obs)
+        } else {
+            Vec::new()
+        };
+        self.obs_fresh = false;
+        let json = format!(
+            "{{\"type\":\"step\",\"frames\":{},\"total_frames\":{},\"vms\":{},\"stall\":{stall},\"ow\":{OBS_W},\"oh\":{OBS_H},\"nobs\":{},\"ncov\":{ncov},\"stubs\":{{{stubs_json}}},\"events\":[{events}],\"bin\":{}}}",
+            self.frames_run,
+            FRAMES.load(Ordering::Relaxed),
+            host::vclock::elapsed_ns() / 1_000_000,
+            obs.len(),
+            obs.len() + cov.len()
+        );
+        let mut bin = obs;
+        bin.extend_from_slice(&cov);
+        self.send(&json, &bin);
+    }
+
+    /// Serve commands until one resumes the program (`step`).
+    fn serve(&mut self) {
+        loop {
+            let line = self.read_line();
+            let (cmd, rest) = line.split_once(' ').unwrap_or((&line, ""));
+            match cmd {
+                "step" => {
+                    let mut it = rest.splitn(3, ' ');
+                    let frames = it.next().and_then(|s| s.parse().ok()).unwrap_or(1u32);
+                    let max_ms = it.next().and_then(|s| s.parse().ok()).unwrap_or(5000u64);
+                    let input = it.next().unwrap_or("").trim();
+                    if !input.is_empty() {
+                        crate::user32::script::push(input);
+                    }
+                    self.frames_left = frames.max(1);
+                    self.frames_run = 0;
+                    self.max_ns = max_ms * 1_000_000;
+                    self.step_start_ns = host::vclock::now_ns();
+                    return;
+                }
+                "shot" => {
+                    self.shot = Some(rest.to_string());
+                    self.send("{\"ok\":true}", &[]);
+                }
+                "snapshot" => {
+                    match crate::tfork::fork_frozen_copy(std::time::Duration::from_secs(10)) {
+                        Ok(0) => self.frozen(),
+                        Ok(pid) => self.send(&format!("{{\"pid\":{pid}}}"), &[]),
+                        Err(e) => self.send(
+                            &format!("{{\"error\":{}}}", crate::crash::json_str(&e, 200)),
+                            &[],
+                        ),
+                    }
+                }
+                "quit" => unsafe { libc::_exit(0) },
+                _ => self.send("{\"error\":\"unknown command\"}", &[]),
+            }
+        }
+    }
+
+    /// A frozen copy: fork running copies on request. Returns in a running copy.
+    fn frozen(&mut self) {
+        self.reconnect("frozen");
+        loop {
+            let line = self.read_line();
+            match line.as_str() {
+                "fork" => match crate::tfork::fork_frozen() {
+                    Ok(0) => {
+                        self.reconnect("run");
+                        return;
+                    }
+                    Ok(pid) => self.send(&format!("{{\"pid\":{pid}}}"), &[]),
+                    Err(e) => self.send(
+                        &format!("{{\"error\":{}}}", crate::crash::json_str(&e, 200)),
+                        &[],
+                    ),
+                },
+                "quit" => unsafe { libc::_exit(0) },
+                _ => self.send("{\"error\":\"frozen: fork or quit\"}", &[]),
+            }
+        }
+    }
+
+    fn end_step(&mut self, stall: bool) {
+        self.frames_left = 0;
+        self.report(stall);
+        self.serve();
+    }
+}
+
+/// From program::run, after the modules registered their coverage and before the program's
+/// code runs: connect and wait for the first step.
+pub fn init() {
+    let Some(path) = std::env::var("THESEUS_BOT").ok().filter(|p| !p.is_empty()) else {
+        return;
+    };
+    if !host::vclock::on() {
+        log::warn!("THESEUS_BOT without THESEUS_VCLOCK=1: time runs at wall-clock speed");
+    }
+    crate::tfork::enable();
+    crate::gil::first_thread();
+    // A virtual CPU: every PREEMPT_BLOCKS blocks of guest code (coverage counts builds) the
+    // clock moves PREEMPT_NS and the turn goes round, so a thread spinning on what another
+    // thread or a timer changes lets it run, deterministically.
+    let blocks = std::env::var("THESEUS_BOT_QUANTUM")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(PREEMPT_BLOCKS);
+    runtime::set_cov_quantum(blocks);
+    runtime::interrupt::set_preempt_hook(|_ctx| {
+        host::vclock::advance(std::time::Duration::from_nanos(PREEMPT_NS));
+        crate::gil::preempt();
+    });
+    ON.store(true, Ordering::Relaxed);
+    let mut bot = Bot::new(path, "root");
+    bot.serve();
+    *BOT.lock().unwrap() = Some(bot);
+}
+
+/// Whether the frame being presented is wanted (`frame` will be given its pixels).
+pub fn wants_frame() -> bool {
+    if !on() {
+        return false;
+    }
+    let g = BOT.lock().unwrap();
+    g.as_ref()
+        .is_some_and(|b| b.frames_left <= 1 || b.shot.is_some())
+}
+
+/// Each presented frame (user32 dump_frame), with its RGBA pixels if `wants_frame` said so.
+pub fn frame(width: u32, height: u32, rgba: Option<&[u8]>) {
+    if !on() {
+        return;
+    }
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+    crate::gil::progress();
+    let mut g = BOT.lock().unwrap();
+    let Some(bot) = g.as_mut() else { return };
+    // Frame-locked virtual time.
+    let now = host::vclock::now_ns();
+    let since = now.saturating_sub(bot.last_frame_ns);
+    if since < FRAME_NS {
+        host::vclock::advance(std::time::Duration::from_nanos(FRAME_NS - since));
+    }
+    bot.last_frame_ns = host::vclock::now_ns();
+    if let Some(px) = rgba {
+        bot.obs = downscale(px, width as usize, height as usize);
+        bot.obs_fresh = true;
+        if let Some(path) = bot.shot.take() {
+            write_ppm(&path, px, width, height);
+        }
+    }
+    bot.frames_run += 1;
+    if bot.frames_left > 1 {
+        bot.frames_left -= 1;
+        return;
+    }
+    bot.end_step(false);
+}
+
+/// Where the program waits or polls (Sleep, the message pump): ends a step that ran out of
+/// virtual time without enough frames.
+pub fn tick() {
+    if !on() {
+        return;
+    }
+    let mut g = BOT.lock().unwrap();
+    let Some(bot) = g.as_mut() else { return };
+    if bot.frames_left == 0 {
+        return;
+    }
+    if host::vclock::now_ns().saturating_sub(bot.step_start_ns) >= bot.max_ns {
+        bot.end_step(true);
+    }
+}
+
+/// An event for the step's report: a JSON object.
+pub fn event(json: String) {
+    if !on() {
+        return;
+    }
+    if let Some(bot) = BOT.lock().unwrap().as_mut() {
+        if bot.events.len() < 64 {
+            bot.events.push(json);
+        }
+    }
+}
+
+/// A call to a stub or an unimplemented function (lib.rs's stub! and unimplemented_call!).
+#[cold]
+pub fn note_stub(what: &'static str) {
+    *STUBS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .entry(what)
+        .or_insert(0) += 1;
+}
+
+/// A failure crash.rs reports (its JSON): sent as is, then the process ends (another thread's
+/// panic would leave the program running without it). The program's own error box ("fatal")
+/// is only an event: it may not be.
+pub fn failure(kind: &str, json: &str) {
+    if !on() {
+        return;
+    }
+    if kind == "fatal" {
+        event(json.to_string());
+        return;
+    }
+    let fd = FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // With the step's coverage so far: what led there.
+        let (ncov, cov) = take_coverage();
+        let mut buf = format!(
+            "{{\"type\":\"fail\",\"ncov\":{ncov},\"nobs\":0,\"bin\":{},\"report\":{json}}}\n",
+            cov.len()
+        )
+        .into_bytes();
+        buf.extend_from_slice(&cov);
+        let mut off = 0;
+        while off < buf.len() {
+            let n = unsafe { libc::write(fd, buf[off..].as_ptr().cast(), buf.len() - off) };
+            if n <= 0 {
+                break;
+            }
+            off += n as usize;
+        }
+    }
+    unsafe { libc::_exit(if kind == "exit" { 0 } else { 70 }) };
+}
+
+/// The coverage since the last report as (index, count) records; the arrays are reset.
+fn take_coverage() -> (usize, Vec<u8>) {
+    let mut out = Vec::new();
+    let mut n = 0;
+    let mut offset = 0u32;
+    for m in MODULES.get().map_or(&[][..], |v| &v[..]) {
+        let words = m.len / 8;
+        for w in 0..words {
+            let p = unsafe { (m.ptr as *mut u64).add(w) };
+            let v = unsafe { p.read_unaligned() };
+            if v == 0 {
+                continue;
+            }
+            unsafe { p.write_unaligned(0) };
+            for b in 0..8 {
+                let c = (v >> (8 * b)) as u8;
+                if c != 0 {
+                    out.extend_from_slice(&(offset + (w * 8 + b) as u32).to_le_bytes());
+                    out.push(c);
+                    n += 1;
+                }
+            }
+        }
+        for i in words * 8..m.len {
+            let p = unsafe { m.ptr.add(i) };
+            let c = unsafe { p.read_volatile() };
+            if c != 0 {
+                unsafe { p.write_volatile(0) };
+                out.extend_from_slice(&(offset + i as u32).to_le_bytes());
+                out.push(c);
+                n += 1;
+            }
+        }
+        offset += m.len as u32;
+    }
+    (n, out)
+}
+
+fn downscale(px: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; OBS_W * OBS_H];
+    if w == 0 || h == 0 || px.len() < w * h * 4 {
+        return out;
+    }
+    for oy in 0..OBS_H {
+        let (y0, y1) = (
+            oy * h / OBS_H,
+            ((oy + 1) * h / OBS_H).max(oy * h / OBS_H + 1),
+        );
+        for ox in 0..OBS_W {
+            let (x0, x1) = (
+                ox * w / OBS_W,
+                ((ox + 1) * w / OBS_W).max(ox * w / OBS_W + 1),
+            );
+            let mut sum = 0u32;
+            let mut n = 0u32;
+            // Every other pixel each way is plenty for a coarse picture.
+            for y in (y0..y1.min(h)).step_by(2) {
+                for x in (x0..x1.min(w)).step_by(2) {
+                    let p = &px[(y * w + x) * 4..][..3];
+                    sum += (p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8;
+                    n += 1;
+                }
+            }
+            out[oy * OBS_W + ox] = (sum / n.max(1)) as u8;
+        }
+    }
+    out
+}
+
+fn write_ppm(path: &str, px: &[u8], w: u32, h: u32) {
+    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for p in px.chunks_exact(4).take((w * h) as usize) {
+        out.extend_from_slice(&p[..3]);
+    }
+    let _ = std::fs::write(path, out);
+}

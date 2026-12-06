@@ -8,6 +8,25 @@
 extern crate self as winapi;
 
 pub mod advapi32;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod bot;
+/// The test bots run natively on x86-64 Linux only (bot.rs).
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub mod bot {
+    #[inline]
+    pub fn on() -> bool {
+        false
+    }
+    pub fn init() {}
+    pub fn wants_frame() -> bool {
+        false
+    }
+    pub fn frame(_: u32, _: u32, _: Option<&[u8]>) {}
+    pub fn tick() {}
+    pub fn event(_: String) {}
+    pub fn note_stub(_: &'static str) {}
+    pub fn failure(_: &str, _: &str) {}
+}
 pub mod bitmap_format;
 pub mod clientsdk;
 pub mod com;
@@ -58,6 +77,8 @@ pub mod starcraft;
 pub mod storm;
 pub(crate) mod stuck;
 pub mod tapi32;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod tfork;
 pub mod trace;
 pub mod user32;
 pub mod version;
@@ -248,6 +269,9 @@ macro_rules! __win64 {
 macro_rules! stub {
     ($arg:expr) => {{
         log::warn!("stub: using {:?}", $arg);
+        if $crate::bot::on() {
+            $crate::bot::note_stub(concat!("stub ", file!(), ":", line!()));
+        }
         $arg
     }};
 }
@@ -266,6 +290,9 @@ macro_rules! unimplemented_call {
                 $ret,
                 n + 1
             );
+        }
+        if $crate::bot::on() {
+            $crate::bot::note_stub(concat!("unimplemented ", $name));
         }
         crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
         $ret

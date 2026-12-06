@@ -244,6 +244,8 @@ pub fn run(
     }
     // Failure reports and (coverage builds) coverage readout, now that every module registered.
     crate::crash::install();
+    // The test bots (THESEUS_BOT): connect, and wait for the first step.
+    crate::bot::init();
 
     // One table of builtins and one of translated code for the whole program.
     let mut blocks: Vec<(u32, ContFn)> =

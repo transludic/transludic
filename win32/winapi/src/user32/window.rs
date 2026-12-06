@@ -124,6 +124,16 @@ pub(crate) fn dump_frame<'a>(
 ) {
     use std::sync::atomic::Ordering;
     let n = super::script::FRAMES.fetch_add(1, Ordering::Relaxed);
+    // The test bots (bot.rs) count frames here and look at the ones that end a step.
+    if crate::bot::on() {
+        if crate::bot::wants_frame() {
+            let pixels = rgba();
+            crate::bot::frame(width, height, pixels.as_deref());
+        } else {
+            crate::bot::frame(width, height, None);
+        }
+        return;
+    }
     // A scripted step waiting for a pixel (THESEUS_INPUT until/tapuntil) looks at every other
     // frame.
     let probe = super::script::pixel_wanted().filter(|_| n % 2 == 0);

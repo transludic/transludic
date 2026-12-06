@@ -64,6 +64,104 @@ fn stats_tick() {
     );
 }
 
+/// The test bots' turn-taking (THESEUS_BOT, bot.rs; x86-64 Linux): deterministic, and
+/// forkable (tfork.rs).
+///
+/// - Threads wait for their turn by parking on a futex word rather than on a Condvar, so the
+///   process can fork with each of them stopped at a known point.
+/// - Only the thread holding the turn takes tickets: it takes its next one before passing the
+///   turn on (`pass_turn`), and a new thread's first ticket is taken by its creator
+///   (`thread_created`). The order of turns then depends on the program alone, never on which
+///   host thread wakes first.
+/// - Nothing blocks the host thread: a wait (`wait_until`) checks its condition each time its
+///   turn comes round and passes the turn on otherwise; a sleep is a wait for a time. Time is
+///   the virtual clock (THESEUS_VCLOCK): when every thread is waiting and a whole round of turns
+///   changed nothing, it moves to the earliest time any of them waits for.
+///
+/// Together with the virtual clock this makes a run a function of its input (bot.rs steps), so
+/// an input trace replays.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod parked {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Bumped by every hand-over of the turn.
+    pub static TURN_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    pub fn on() -> bool {
+        crate::tfork::on()
+    }
+
+    pub fn wait(seq: &AtomicU32, seen: u32) {
+        crate::tfork::park(seq, seen, None);
+    }
+
+    pub fn wake(seq: &AtomicU32) {
+        seq.fetch_add(1, Ordering::Release);
+        unsafe {
+            // FUTEX_WAKE | FUTEX_PRIVATE_FLAG, everyone
+            libc::syscall(libc::SYS_futex, seq.as_ptr(), 129, i32::MAX);
+        }
+    }
+
+    pub fn register() {
+        crate::tfork::register();
+    }
+
+    pub fn unregister() {
+        crate::tfork::unregister();
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+mod parked {
+    use std::sync::atomic::AtomicU32;
+    pub static TURN_SEQ: AtomicU32 = AtomicU32::new(0);
+    pub fn on() -> bool {
+        false
+    }
+    pub fn wait(_: &AtomicU32, _: u32) {}
+    pub fn wake(_: &AtomicU32) {}
+    pub fn register() {}
+    pub fn unregister() {}
+}
+
+/// Whether the test bots' turn-taking is on (see `parked`).
+pub fn deterministic() -> bool {
+    parked::on()
+}
+
+/// Wait (parked) until ticket `t` is served.
+fn wait_ticket(t: u64) {
+    let mut turn = TURN.lock().unwrap();
+    // TURN_SEQ is read under the lock, so a hand-over after it changes it.
+    while turn.serving != t {
+        let seen = parked::TURN_SEQ.load(Ordering::Acquire);
+        drop(turn);
+        parked::wait(&parked::TURN_SEQ, seen);
+        turn = TURN.lock().unwrap();
+    }
+}
+
+/// Deterministic turns: queue behind the others, then hand the turn to the next in line.
+fn pass_turn() {
+    let t = {
+        let mut turn = TURN.lock().unwrap();
+        let t = turn.next;
+        turn.next += 1;
+        turn.serving += 1;
+        t
+    };
+    HANDOVERS.fetch_add(1, Ordering::Relaxed);
+    parked::wake(&parked::TURN_SEQ);
+    wait_ticket(t);
+}
+
+/// Deterministic turns: whether another thread holds a ticket.
+fn others_queued() -> bool {
+    let turn = TURN.lock().unwrap();
+    turn.next - turn.serving > 1
+}
+
 fn acquire() {
     HANDOVERS.fetch_add(1, Ordering::Relaxed);
     let mut turn = TURN.lock().unwrap();
@@ -78,7 +176,11 @@ fn acquire() {
 
 fn release() {
     TURN.lock().unwrap().serving += 1;
-    PASSED.notify_all();
+    if parked::on() {
+        parked::wake(&parked::TURN_SEQ);
+    } else {
+        PASSED.notify_all();
+    }
 }
 
 /// Whether other threads exist, so that waits hand over the turn.
@@ -86,22 +188,50 @@ pub fn threaded() -> bool {
     OTHERS.load(Ordering::Relaxed) != 0
 }
 
-/// Run `f`, which may block, with the turn handed to the other threads meanwhile.
+/// Run `f`, which may block, with the turn handed to the other threads meanwhile. (With
+/// deterministic turns `f` doesn't block: the virtual clock's sleeps return at once. It runs,
+/// then the turn goes round.)
 pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
     if !threaded() {
         return f();
     }
     BLOCKING.fetch_add(1, Ordering::Relaxed);
     stats_tick();
+    if parked::on() {
+        let r = f();
+        pass_turn();
+        return r;
+    }
     release();
     let r = f();
     acquire();
     r
 }
 
+/// Sleep `ms` (host time) with the turn handed over: Sleep's and the idle wait's sleeps. With
+/// deterministic turns, a wait for that time (other threads run meanwhile; the clock moves when
+/// all of them wait).
+pub fn sleep(ms: u32) {
+    if parked::on() && threaded() {
+        let end = host::host().time().wrapping_add(ms);
+        wait_until(Some(end), || None::<()>, || None);
+        return;
+    }
+    blocking(|| host::sleep(std::time::Duration::from_millis(ms as u64)));
+}
+
 /// Let a thread that waits for its turn run first (Sleep(0), SwitchToThread). True if one
 /// did. One load when none waits.
 pub fn yield_now() -> bool {
+    if parked::on() {
+        if !threaded() || !others_queued() {
+            return false;
+        }
+        YIELDS.fetch_add(1, Ordering::Relaxed);
+        idle_turn(host::host().time(), None, true);
+        pass_turn();
+        return true;
+    }
     if WAITING.load(Ordering::Relaxed) == 0 {
         return false;
     }
@@ -109,6 +239,58 @@ pub fn yield_now() -> bool {
     release();
     acquire();
     true
+}
+
+/// Deterministic turns: hand-overs in a row by threads with nothing to do (a wait that isn't
+/// over, a yield), the earliest time a waiter among them waits for (ms, u32::MAX for none), and
+/// whether one of them only yielded (it may be spinning on the clock).
+static IDLE_TURNS: AtomicU32 = AtomicU32::new(0);
+static ROUND_MIN: AtomicU32 = AtomicU32::new(u32::MAX);
+static ROUND_SPUN: AtomicU32 = AtomicU32::new(0);
+
+/// Deterministic turns: the thread holding the turn has nothing to do: it waits until
+/// `wake_at` (None: for good), or only yields (`spin`). Once a whole round of turns had nothing
+/// to do, the virtual clock moves on: to the earliest end of a wait, or by 1 ms if a thread
+/// only yields (it may be watching the clock) or none waits for a time.
+fn idle_turn(now: u32, wake_at: Option<u32>, spin: bool) {
+    if let Some(w) = wake_at {
+        let min = ROUND_MIN.load(Ordering::Relaxed);
+        if min == u32::MAX || (w.wrapping_sub(min) as i32) < 0 {
+            ROUND_MIN.store(w, Ordering::Relaxed);
+        }
+    }
+    if spin {
+        ROUND_SPUN.store(1, Ordering::Relaxed);
+    }
+    let total = OTHERS.load(Ordering::Relaxed) + 1;
+    if IDLE_TURNS.fetch_add(1, Ordering::Relaxed) + 1 < total {
+        return;
+    }
+    let to = ROUND_MIN.swap(u32::MAX, Ordering::Relaxed);
+    let spun = ROUND_SPUN.swap(0, Ordering::Relaxed) != 0;
+    IDLE_TURNS.store(0, Ordering::Relaxed);
+    let ahead = if to == u32::MAX {
+        1
+    } else {
+        (to.wrapping_sub(now) as i32).max(1)
+    };
+    let ms = if spun { ahead.min(1) } else { ahead };
+    host::vclock::advance(std::time::Duration::from_millis(ms as u64));
+}
+
+/// Deterministic turns: the thread holding the turn ran a quantum of guest code (bot.rs's
+/// virtual CPU): the next thread in line runs.
+pub fn preempt() {
+    if parked::on() && threaded() && others_queued() {
+        pass_turn();
+    }
+}
+
+/// Deterministic turns: the program did something (a frame was presented, a wait ended), so
+/// the idle round starts over.
+pub fn progress() {
+    IDLE_TURNS.store(0, Ordering::Relaxed);
+    ROUND_SPUN.store(0, Ordering::Relaxed);
 }
 
 /// Counts state changes that can end a wait (see `wait_until`): an event set, a lock left, a
@@ -119,6 +301,10 @@ static SIGNALED: Condvar = Condvar::new();
 /// Something a waiter may be waiting for changed: wake them all to look again (under their turn).
 pub fn signal() {
     if !threaded() {
+        return;
+    }
+    if parked::on() {
+        // Waiters look again at each turn.
         return;
     }
     *SIGNALS.lock().unwrap() += 1;
@@ -136,6 +322,16 @@ pub fn wait_until<T>(
     mut ready: impl FnMut() -> Option<T>,
     next_wake: impl Fn() -> Option<u32>,
 ) -> Option<T> {
+    /// Deterministic turns: this thread counts as waiting until it returns.
+    struct Waiting(bool);
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            if self.0 {
+                progress();
+            }
+        }
+    }
+    let mut waiting = Waiting(false);
     loop {
         if let Some(v) = ready() {
             return Some(v);
@@ -166,6 +362,13 @@ pub fn wait_until<T>(
                     }
                 }
             }
+            continue;
+        }
+        if parked::on() {
+            // Deterministic turns (see `parked`): look again at the next turn.
+            waiting.0 = true;
+            idle_turn(now, cap.map(|ms| now.wrapping_add(ms)), false);
+            pass_turn();
             continue;
         }
         let seen = *SIGNALS.lock().unwrap();
@@ -202,15 +405,21 @@ fn timed_wait(
 
 /// The body of a new thread: it waits for its turn, and hands it over when it ends (natively
 /// also by a panic; on the web a panic aborts and ends the program).
-pub fn thread_body(body: impl FnOnce()) {
+pub fn thread_body(ticket: u64, body: impl FnOnce()) {
     struct Done;
     impl Drop for Done {
         fn drop(&mut self) {
+            parked::unregister();
             OTHERS.fetch_sub(1, Ordering::Relaxed);
             release();
         }
     }
-    acquire();
+    parked::register();
+    if parked::on() {
+        wait_ticket(ticket);
+    } else {
+        acquire();
+    }
     let _done = Done;
     body();
 }
@@ -218,14 +427,29 @@ pub fn thread_body(body: impl FnOnce()) {
 /// A thread ends without returning through `thread_body` (ExitThread deep in its stack): hand
 /// over for good. The caller then never runs guest code again.
 pub fn thread_gone() {
+    parked::unregister();
     OTHERS.fetch_sub(1, Ordering::Relaxed);
     release();
 }
 
 /// Called before a thread starts (so `blocking` hands over from then on), and
 /// `thread_failed` if it couldn't.
-pub fn thread_created() {
+/// The program's first thread, at its start: parkable when the bots are on.
+pub fn first_thread() {
+    parked::register();
+}
+
+/// Returns the new thread's first ticket with deterministic turns (taken now, by the creator,
+/// which holds the turn; see `parked`), for `thread_body`.
+pub fn thread_created() -> u64 {
     OTHERS.fetch_add(1, Ordering::Relaxed);
+    if !parked::on() {
+        return 0;
+    }
+    let mut turn = TURN.lock().unwrap();
+    let t = turn.next;
+    turn.next += 1;
+    t
 }
 
 pub fn thread_failed() {

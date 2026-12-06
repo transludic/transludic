@@ -239,6 +239,28 @@ fn parse(spec: &str) -> VecDeque<Step> {
     steps
 }
 
+/// Queue more steps (THESEUS_INPUT syntax) after those left: the test bots' actions (bot.rs).
+/// Steps queued when none are left start now.
+pub fn push(text: &str) {
+    let mut guard = SCRIPT.lock().unwrap();
+    let now = host::host().time();
+    let script = guard.get_or_insert_with(|| Script {
+        steps: host::env_var("THESEUS_INPUT")
+            .map(|s| parse(&s))
+            .unwrap_or_default(),
+        clock: now,
+        last_poll: now,
+        next_at: now,
+        mouse: (0, 0),
+    });
+    if script.steps.is_empty() {
+        script.clock = now;
+        script.last_poll = now;
+        script.next_at = now;
+    }
+    script.steps.extend(parse(text));
+}
+
 /// The scripted events due now.
 pub fn due_events() -> Vec<Message> {
     let mut guard = SCRIPT.lock().unwrap();

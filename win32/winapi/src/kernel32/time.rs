@@ -45,9 +45,10 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
             None
         };
         let wait = next.map_or(left, |due| due.clamp(1, left));
-        crate::gil::blocking(|| host::sleep(std::time::Duration::from_millis(wait as u64)));
+        crate::gil::sleep(wait as u32);
     }
     vbench_after_sleep(ctx, dwMilliseconds);
+    crate::bot::tick();
 }
 
 /// True if another thread ran.
