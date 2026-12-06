@@ -36,6 +36,9 @@ type Entry = { size: number; hash?: string; url?: string };
  * are fetched whole (one request). */
 const CHUNK = 256 << 10;
 const CHUNKED = 1 << 20;
+/** The largest file fetched whole when it could be fetched in chunks: a whole download is held in
+ * memory until stored (Red Alert's MAIN.MIX is 454 MB). */
+const WHOLE_MAX = 32 << 20;
 /** Downloads (cache/) held open for reading, at most: the most recently read. */
 const OPEN_HANDLES = 128;
 /** Read-ahead: a file read in parts whose reads follow one another (each starts where the last
@@ -386,7 +389,7 @@ export class ProgramFiles {
   /** Take a working set (`<tree>-workset.json`): its first set is fetched now, in parallel with
    * the program's start; the others by the fill. */
   useWorkset(ws: Workset) {
-    for (const path of ws.whole ?? []) this.wholeFirst.add(path);
+    for (const path of ws.whole ?? []) if ((this.index.get(path)?.size ?? 0) <= WHOLE_MAX) this.wholeFirst.add(path);
     for (const [path, size] of Object.entries(ws.wire ?? {})) this.wire.set(path, size);
     for (const set of ws.sets) this.addSet(set.name, set.pieces, ws.chunk, this.sets.length === 0);
     this.pump();
@@ -529,6 +532,14 @@ export class ProgramFiles {
   /** The fill's other pieces: every file of the index not here, whole or its missing chunks,
    * whichever is less on the wire (a whole file compresses; its chunks don't). */
   private async planRest(): Promise<Job[]> {
+    // Not a game that would take over half the storage left (Hitman's 4.5 GB on an iPad): then
+    // only what the program reads, and its working set. (Download for offline asks for it all.)
+    const need = this.totalBytes - this.presentBytes;
+    const est = await navigator.storage.estimate?.().catch(() => undefined);
+    if (!this.fill.forced && est?.quota !== undefined && est.usage !== undefined && need > (est.quota - est.usage) / 2) {
+      this.log(`background download: not the rest of the game (${(need / 2 ** 20).toFixed(0)} MB; ${((est.quota - est.usage) / 2 ** 20).toFixed(0)} MB of storage left)\n`);
+      return [];
+    }
     const here = new Map<string, number>();
     for await (const [name, handle] of entries(this.cache)) {
       if (handle.kind === "file") here.set(name, (await (handle as FileSystemFileHandle).getFile()).size);
@@ -551,7 +562,7 @@ export class ProgramFiles {
         }
       }
       if (!missing.length) continue;
-      if (!this.chunksOnly.has(path) && missing.length > 1 && (this.wire.get(path) ?? entry.size) <= bytes) jobs.push({ path, entry, n: -1, set: -1 });
+      if (!this.chunksOnly.has(path) && missing.length > 1 && entry.size <= WHOLE_MAX && (this.wire.get(path) ?? entry.size) <= bytes) jobs.push({ path, entry, n: -1, set: -1 });
       else for (const n of missing) jobs.push({ path, entry, n, set: -1 });
     }
     // Small files first: many games read a few of them when a level starts.
