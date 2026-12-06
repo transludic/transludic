@@ -120,6 +120,63 @@ impl WaveFormat {
     }
 }
 
+/// THESEUS_DSOUND_TRACE=1: per-buffer counters, logged every 2 s for the buffers that did
+/// anything (see `trace_report`), and a line at each Play and Release of a buffer. On the web the
+/// lines also go to the program's console, which ?telemetry posts, so a device's run shows which
+/// step loses a sound: never created, written with silence, or not mixed.
+#[derive(Default, Clone, Copy)]
+struct Trace {
+    plays: u32,
+    stops: u32,
+    locks: u32,
+    unlocked_bytes: u64,
+    unlocked_nonzero: u64,
+    mixed: u64,
+    mixed_nonzero: u64,
+    peak: f32,
+    set_pos: u32,
+}
+
+/// What a buffer's program wrote into it since its creation (THESEUS_DSOUND_TRACE): bytes, and
+/// an FNV-1a hash of the first `Written::HASHED` of them, to compare one sound's samples between
+/// a native and a web run. (How much is written past the sound's end depends on timing, so the
+/// hash leaves that out.)
+#[derive(Default, Clone, Copy)]
+struct Written {
+    bytes: u64,
+    hash: u32,
+}
+
+impl Written {
+    const HASHED: u64 = 256 << 10;
+
+    fn add(&mut self, data: &[u8]) {
+        let mut hash = if self.bytes == 0 {
+            0x811c9dc5
+        } else {
+            self.hash
+        };
+        let room = Self::HASHED.saturating_sub(self.bytes) as usize;
+        for &b in &data[..data.len().min(room)] {
+            hash = (hash ^ b as u32).wrapping_mul(0x01000193);
+        }
+        self.hash = hash;
+        self.bytes += data.len() as u64;
+    }
+}
+
+fn trace_line(text: String) {
+    // On the web, the program's console also reaches ?telemetry (web/telemetry.ts).
+    #[cfg(target_arch = "wasm32")]
+    host::host().console_write(format!("{text}\n").as_bytes());
+    log::info!("{text}");
+}
+
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| host::env_var("THESEUS_DSOUND_TRACE").as_deref() == Some("1"))
+}
+
 struct Buffer {
     /// COM reference count, so a balanced AddRef/Release doesn't free a buffer
     /// the app is still playing.
@@ -148,6 +205,8 @@ struct Buffer {
     /// the buffer: past them a streaming buffer holds what it played already. An estimate: a
     /// program rewriting a region it wrote before counts it twice.
     ahead: f64,
+    trace: Trace,
+    written: Written,
 }
 
 impl Buffer {
@@ -253,7 +312,23 @@ impl Buffer {
         scratch: &mut [Vec<f32>; 2],
     ) {
         let before = self.mixed;
-        self.mix_frames(mem, out, filter, scratch);
+        if tracing() {
+            // This buffer's own contribution: mixed into a scratch copy first.
+            let mut own = vec![(0f32, 0f32); out.len()];
+            self.mix_frames(mem, &mut own, filter, scratch);
+            for (o, v) in out.iter_mut().zip(&own) {
+                o.0 += v.0;
+                o.1 += v.1;
+                let a = v.0.abs().max(v.1.abs());
+                if a >= 1.0 {
+                    self.trace.mixed_nonzero += 1;
+                }
+                self.trace.peak = self.trace.peak.max(a);
+            }
+            self.trace.mixed += own.len() as u64;
+        } else {
+            self.mix_frames(mem, out, filter, scratch);
+        }
         self.ahead = (self.ahead - (self.mixed - before)).max(0.0);
     }
 
@@ -442,6 +517,9 @@ impl State {
                 bytes.extend_from_slice(&sample.to_le_bytes());
             }
         }
+        if tracing() {
+            trace_report(self);
+        }
         if let Some(write) = self.write.as_mut() {
             write.write(&bytes);
         }
@@ -510,6 +588,56 @@ static STALLED_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 
 /// Chunks the mixer thread mixed (THESEUS_DSOUND_STATS).
 static MIXER_CHUNKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// THESEUS_DSOUND_TRACE: every 2 s, each buffer that played, locked or mixed since the last.
+fn trace_report(state: &mut State) {
+    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let now = host::host().time();
+    if now.wrapping_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) < 2000 {
+        return;
+    }
+    LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+    let mut ids: Vec<u32> = state.buffers.keys().copied().collect();
+    ids.sort();
+    for id in ids {
+        let b = state.buffers.get_mut(&id).unwrap();
+        let t = std::mem::take(&mut b.trace);
+        // (A playing stream that neither mixed nor was written to is stuck: report it too.)
+        if t.plays == 0
+            && t.locks == 0
+            && t.mixed == 0
+            && t.stops == 0
+            && !(b.playing && b.refills >= 2)
+        {
+            continue;
+        }
+        trace_line(format!(
+            "dsound trace {id:#x}: {} B {} Hz {} ch {} bit flags {:#x} {}{} vol {} pan {} | play {} stop {} setpos {} lock {} unlocked {} B ({} nonzero samples) | mixed {} frames, {} audible, peak {:.0} | refills {} ahead {:.0} | written {} B, first 256 KiB hash {:08x}",
+            b.size,
+            b.format.rate,
+            b.format.channels,
+            b.format.bits,
+            b.caps_flags.bits(),
+            if b.playing { "playing" } else { "stopped" },
+            if b.looping { " looping" } else { "" },
+            b.volume,
+            b.pan,
+            t.plays,
+            t.stops,
+            t.set_pos,
+            t.locks,
+            t.unlocked_bytes,
+            t.unlocked_nonzero,
+            t.mixed,
+            t.mixed_nonzero,
+            t.peak,
+            b.refills,
+            b.ahead,
+            b.written.bytes,
+            b.written.hash
+        ));
+    }
+}
 
 /// How often the mixer thread tops the host's queue up.
 const MIXER_PERIOD: std::time::Duration = std::time::Duration::from_millis(10);
@@ -820,6 +948,8 @@ pub mod IDirectSound {
                 pan: 0,
                 refills: 0,
                 ahead: 0.0,
+                trace: Trace::default(),
+                written: Written::default(),
             },
         );
         drop(state);
@@ -878,6 +1008,8 @@ pub mod IDirectSound {
             pan: original.pan,
             refills: 0,
             ahead: 0.0,
+            trace: Trace::default(),
+            written: Written::default(),
         };
         state.buffers.insert(addr, duplicate);
         drop(state);
@@ -985,6 +1117,18 @@ pub mod IDirectSoundBuffer {
             }
         }
         if let Some(buffer) = state.buffers.remove(&this) {
+            if tracing() && buffer.size > 32 {
+                trace_line(format!(
+                    "dsound trace {this:#x}: released, {} B {} Hz, {}, mixed {:.0} frames since Play, ahead {:.0}, written {} B, first 256 KiB hash {:08x}",
+                    buffer.size,
+                    buffer.format.rate,
+                    if buffer.playing { "playing" } else { "stopped" },
+                    buffer.mixed,
+                    buffer.ahead,
+                    buffer.written.bytes,
+                    buffer.written.hash
+                ));
+            }
             // Duplicates share their original's samples, so only free memory
             // that no surviving buffer still points at.
             let shared = state
@@ -1183,6 +1327,9 @@ pub mod IDirectSoundBuffer {
         note_thread(ctx, 0);
         let mut state = lock();
         let queued = host_queued_frames(&mut state);
+        if let Some(b) = state.buffers.get_mut(&this) {
+            b.trace.locks += 1;
+        }
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
         };
@@ -1215,13 +1362,29 @@ pub mod IDirectSoundBuffer {
 
     #[win32_derive::dllexport]
     pub fn Unlock(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         this: u32,
-        _pvAudioPtr1: u32,
+        pvAudioPtr1: u32,
         dwAudioBytes1: u32,
-        _pvAudioPtr2: u32,
+        pvAudioPtr2: u32,
         dwAudioBytes2: u32,
     ) -> u32 {
+        if tracing() {
+            let mut state = lock();
+            if let Some(b) = state.buffers.get_mut(&this) {
+                for (p, n) in [(pvAudioPtr1, dwAudioBytes1), (pvAudioPtr2, dwAudioBytes2)] {
+                    if p != 0 {
+                        let data = &ctx.memory[p..][..n as usize];
+                        b.trace.unlocked_nonzero += data
+                            .chunks_exact(2)
+                            .filter(|c| c[0] != 0 || c[1] != 0)
+                            .count() as u64;
+                        b.written.add(data);
+                    }
+                }
+                b.trace.unlocked_bytes += (dwAudioBytes1 + dwAudioBytes2) as u64;
+            }
+        }
         // Lock exposed the buffer's real memory, so the app's writes are
         // already visible to the mixer. What's noted is how much they wrote, for the mixer
         // thread (see `Buffer::fresh_frames`).
@@ -1257,6 +1420,31 @@ pub mod IDirectSoundBuffer {
         // for a fresh buffer and where Stop left off otherwise. A buffer
         // stopped exactly at its end has nothing left to resume, so start it
         // over instead of playing nothing.
+        buffer.trace.plays += 1;
+        if tracing() && buffer.size > 32 {
+            let (size, rate, flags, was) = (
+                buffer.size,
+                buffer.format.rate,
+                buffer.caps_flags.bits(),
+                buffer.playing,
+            );
+            let host = state.stream.as_ref().map(|s| s.is_playing());
+            trace_line(format!(
+                "dsound trace {this:#x}: Play{}, {size} B {rate} Hz flags {flags:#x}{}, host audio {}",
+                if dwFlags & DSBPLAY_LOOPING != 0 {
+                    " looping"
+                } else {
+                    ""
+                },
+                if was { " (already playing)" } else { "" },
+                match host {
+                    None => "not started",
+                    Some(true) => "playing",
+                    Some(false) => "paused",
+                }
+            ));
+        }
+        let buffer = state.buffers.get_mut(&this).unwrap();
         if !buffer.playing {
             buffer.mixed = 0.0;
             buffer.refills = 0;
@@ -1277,6 +1465,7 @@ pub mod IDirectSoundBuffer {
         };
         // Stop leaves the cursor alone; a later Play resumes from here.
         buffer.playing = false;
+        buffer.trace.stops += 1;
         DS_OK
     }
 
@@ -1286,6 +1475,7 @@ pub mod IDirectSoundBuffer {
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };
+        buffer.trace.set_pos += 1;
         let frames = buffer.frame_count();
         let cursor = (dwNewPosition / buffer.format.frame_bytes()) as f64;
         // Clamped: a position past the end would sample outside the buffer.
@@ -1549,6 +1739,8 @@ mod tests {
             pan: 0,
             refills: 0,
             ahead: 0.0,
+            trace: Trace::default(),
+            written: Written::default(),
         }
     }
 
