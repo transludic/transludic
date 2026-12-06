@@ -1,5 +1,5 @@
 //! The neutral layer of the WebGPU backend: what doesn't know Direct3D, for the d3d9 front end
-//! (mod.rs) and later others (an OpenGL front end: deusex-web hitmanbm/NOTES.md, "The boundary
+//! (d3d9/wgpu/mod.rs) and later others (an OpenGL front end: deusex-web hitmanbm/NOTES.md, "The boundary
 //! for other front ends"). It holds the command stream (rec.rs) and the frame's rings (constant
 //! blocks, draw headers, scratch bytes), the state the page's pass has (so unchanged commands
 //! aren't sent), draw merging, texture arrays' storage, bind group layouts and the stats.
@@ -12,151 +12,151 @@ use std::fmt::Write;
 
 /// Bytes of the frame's constant blocks, headers and scratch data: past these a draw submits
 /// what is recorded first (mid-frame).
-pub(super) const DATA_BYTES: u32 = 4 << 20;
+pub(crate) const DATA_BYTES: u32 = 4 << 20;
 
-pub(super) const HD_BYTES: u32 = 1 << 20;
+pub(crate) const HD_BYTES: u32 = 1 << 20;
 
-pub(super) const SCRATCH_BYTES: u32 = 4 << 20;
+pub(crate) const SCRATCH_BYTES: u32 = 4 << 20;
 
-pub(super) const TEX_USAGE_COPY_SRC: u32 = 1;
+pub(crate) const TEX_USAGE_COPY_SRC: u32 = 1;
 
-pub(super) const TEX_USAGE_COPY_DST: u32 = 2;
+pub(crate) const TEX_USAGE_COPY_DST: u32 = 2;
 
-pub(super) const TEX_USAGE_BINDING: u32 = 4;
+pub(crate) const TEX_USAGE_BINDING: u32 = 4;
 
-pub(super) const TEX_USAGE_RENDER: u32 = 16;
+pub(crate) const TEX_USAGE_RENDER: u32 = 16;
 
-pub(super) const BUF_COPY_DST: u32 = 8;
+pub(crate) const BUF_COPY_DST: u32 = 8;
 
-pub(super) const BUF_INDEX: u32 = 16;
+pub(crate) const BUF_INDEX: u32 = 16;
 
-pub(super) const BUF_VERTEX: u32 = 32;
+pub(crate) const BUF_VERTEX: u32 = 32;
 
-pub(super) const BUF_STORAGE: u32 = 128;
+pub(crate) const BUF_STORAGE: u32 = 128;
 
 /// The 2D arrays of one (width, height, format, levels) class (THESEUS_D3D9_TEXARRAY): chunks
 /// of growing size (4, 8, ... 64 layers), each a texture and its array view, with its free layers.
 #[derive(Default)]
-pub(super) struct ArrayClass {
-    pub(super) chunks: Vec<(H, H, u32, Vec<u32>)>,
+pub(crate) struct ArrayClass {
+    pub(crate) chunks: Vec<(H, H, u32, Vec<u32>)>,
 }
 
 /// The pixel stage's textures as a bind group layout sees them: per sampler (slot, view
 /// dimension 0 2D 1 cube 2 3D, filterable).
-pub(super) type Sig = Vec<(u8, u8, bool)>;
+pub(crate) type Sig = Vec<(u8, u8, bool)>;
 
 #[derive(Default, Clone, Copy, PartialEq)]
-pub(super) struct TargetsKey {
-    pub(super) colors: [H; 4],
-    pub(super) depth: H,
-    pub(super) size: (u32, u32),
+pub(crate) struct TargetsKey {
+    pub(crate) colors: [H; 4],
+    pub(crate) depth: H,
+    pub(crate) size: (u32, u32),
 }
 
 /// What the page's pass has (so unchanged commands aren't sent). The page restores its own
 /// copy after passes it breaks itself (copies, uploads of textures in use).
 #[derive(Default)]
-pub(super) struct Cur {
-    pub(super) targets: Option<TargetsKey>,
-    pub(super) pipeline: H,
-    pub(super) bg1: H,
-    pub(super) vbs: [Option<(H, u32)>; 8],
-    pub(super) ib: Option<(H, u32, u32)>,
-    pub(super) viewport: Option<[u32; 6]>,
-    pub(super) scissor: Option<[u32; 4]>,
-    pub(super) stencil_ref: Option<u32>,
-    pub(super) blend: Option<u32>,
+pub(crate) struct Cur {
+    pub(crate) targets: Option<TargetsKey>,
+    pub(crate) pipeline: H,
+    pub(crate) bg1: H,
+    pub(crate) vbs: [Option<(H, u32)>; 8],
+    pub(crate) ib: Option<(H, u32, u32)>,
+    pub(crate) viewport: Option<[u32; 6]>,
+    pub(crate) scissor: Option<[u32; 4]>,
+    pub(crate) stencil_ref: Option<u32>,
+    pub(crate) blend: Option<u32>,
 }
 
 /// What draws must share to merge: the pass state they're drawn with.
 #[derive(Clone, PartialEq)]
-pub(super) struct RunKey {
-    pub(super) targets: Option<TargetsKey>,
-    pub(super) pipeline: H,
-    pub(super) bg1: H,
-    pub(super) vbs: [Option<(H, u32)>; 8],
-    pub(super) ib: Option<(H, u32, u32)>,
-    pub(super) viewport: Option<[u32; 6]>,
-    pub(super) scissor: Option<[u32; 4]>,
-    pub(super) stencil_ref: Option<u32>,
-    pub(super) blend: Option<u32>,
+pub(crate) struct RunKey {
+    pub(crate) targets: Option<TargetsKey>,
+    pub(crate) pipeline: H,
+    pub(crate) bg1: H,
+    pub(crate) vbs: [Option<(H, u32)>; 8],
+    pub(crate) ib: Option<(H, u32, u32)>,
+    pub(crate) viewport: Option<[u32; 6]>,
+    pub(crate) scissor: Option<[u32; 4]>,
+    pub(crate) stencil_ref: Option<u32>,
+    pub(crate) blend: Option<u32>,
 }
 
 /// Consecutive indexed triangle-list draws with the same state (THESEUS_D3D9_MERGE): drawn as
 /// one, their indices made absolute (index + base vertex) in the frame's scratch buffer, and a
 /// run header whose entries map each draw's first vertex to its header (wgsl::DID).
-pub(super) struct Run {
-    pub(super) key: RunKey,
+pub(crate) struct Run {
+    pub(crate) key: RunKey,
     /// Per draw: (index count, first index, base vertex, first vertex, header).
-    pub(super) draws: Vec<(u32, u32, i32, u32, u32)>,
-    pub(super) indices: Vec<u32>,
+    pub(crate) draws: Vec<(u32, u32, i32, u32, u32)>,
+    pub(crate) indices: Vec<u32>,
     /// The draws' vertex ranges (first, last), sorted: draws merge while their ranges are
     /// disjoint, the header's entries sorted by first vertex for the vertex stage's search.
-    pub(super) ranges: Vec<(u32, u32)>,
+    pub(crate) ranges: Vec<(u32, u32)>,
 }
 
 #[derive(Default)]
-pub(super) struct Stats {
-    pub(super) frames: u32,
-    pub(super) draws: u64,
-    pub(super) pipelines: u64,
-    pub(super) bind_groups: u64,
-    pub(super) vbs: u64,
-    pub(super) ibs: u64,
-    pub(super) writes: u64,
-    pub(super) write_bytes: u64,
-    pub(super) data_bytes: u64,
-    pub(super) blocks_reused: u64,
+pub(crate) struct Stats {
+    pub(crate) frames: u32,
+    pub(crate) draws: u64,
+    pub(crate) pipelines: u64,
+    pub(crate) bind_groups: u64,
+    pub(crate) vbs: u64,
+    pub(crate) ibs: u64,
+    pub(crate) writes: u64,
+    pub(crate) write_bytes: u64,
+    pub(crate) data_bytes: u64,
+    pub(crate) blocks_reused: u64,
     /// Draw calls made (merged runs count once) and draws merged into runs.
-    pub(super) calls: u64,
-    pub(super) merged: u64,
+    pub(crate) calls: u64,
+    pub(crate) merged: u64,
     /// Submits mid-frame for writes over what earlier draws read.
-    pub(super) hazard_submits: u64,
+    pub(crate) hazard_submits: u64,
     /// Why a draw didn't join the run before it (THESEUS_D3D9_MERGE): not mergeable (topology,
     /// user pointers, ...), vertices not after the run's, and each RunKey field that differed.
-    pub(super) breaks: [u64; 11],
-    pub(super) since: u64,
+    pub(crate) breaks: [u64; 11],
+    pub(crate) since: u64,
 }
 
 /// The neutral state: rings, the pass's state, merging, texture arrays, layouts, stats.
-pub(super) struct Core {
-    pub(super) rec: Rec,
-    pub(super) data_buf: H,
-    pub(super) hd_buf: H,
-    pub(super) scratch_buf: H,
-    pub(super) bg0: H,
-    pub(super) bgl0: H,
+pub(crate) struct Core {
+    pub(crate) rec: Rec,
+    pub(crate) data_buf: H,
+    pub(crate) hd_buf: H,
+    pub(crate) scratch_buf: H,
+    pub(crate) bg0: H,
+    pub(crate) bgl0: H,
     /// The frame's constant blocks, headers and scratch bytes since the last submit.
-    pub(super) data: Vec<[u32; 4]>,
-    pub(super) hd: Vec<[u32; 4]>,
-    pub(super) scratch: Vec<u8>,
+    pub(crate) data: Vec<[u32; 4]>,
+    pub(crate) hd: Vec<[u32; 4]>,
+    pub(crate) scratch: Vec<u8>,
     /// The last vertex and pixel blocks: (contents, base).
-    pub(super) last_vs: (Vec<[u32; 4]>, u32),
-    pub(super) last_ps: (Vec<[u32; 4]>, u32),
-    pub(super) layouts: HashMap<Sig, (H, H)>,
-    pub(super) bind_groups: HashMap<(H, Vec<(H, H)>), H>,
-    pub(super) cur: Cur,
-    pub(super) warned: HashSet<String>,
-    pub(super) stats: Option<Stats>,
+    pub(crate) last_vs: (Vec<[u32; 4]>, u32),
+    pub(crate) last_ps: (Vec<[u32; 4]>, u32),
+    pub(crate) layouts: HashMap<Sig, (H, H)>,
+    pub(crate) bind_groups: HashMap<(H, Vec<(H, H)>), H>,
+    pub(crate) cur: Cur,
+    pub(crate) warned: HashSet<String>,
+    pub(crate) stats: Option<Stats>,
     /// THESEUS_D3D9_MERGE=1: merge runs of draws; the run being gathered.
-    pub(super) merge: bool,
-    pub(super) run: Option<Run>,
+    pub(crate) merge: bool,
+    pub(crate) run: Option<Run>,
     /// The key of the run drawn last, while no other draw followed (the merge stats).
-    pub(super) last_run: Option<RunKey>,
+    pub(crate) last_run: Option<RunKey>,
     /// Per buffer, the byte ranges draws read since the last submit (sync_buffer).
-    pub(super) drawn: HashMap<H, Vec<(u32, u32)>>,
+    pub(crate) drawn: HashMap<H, Vec<(u32, u32)>>,
     /// Textures sampled or drawn into since the last submit: writing one submits first, here
     /// (the page would otherwise submit the draws before this frame's blocks are written).
-    pub(super) used_tex: HashSet<H>,
+    pub(crate) used_tex: HashSet<H>,
     /// THESEUS_D3D9_TEXARRAY=1: 2D textures as layers of shared arrays, by class; and the bytes
     /// the arrays take against the bytes their used layers would (the stats' memory overhead).
-    pub(super) texarray: bool,
-    pub(super) arrays: HashMap<(u32, u32, &'static str, u32), ArrayClass>,
-    pub(super) array_bytes: (u64, u64),
+    pub(crate) texarray: bool,
+    pub(crate) arrays: HashMap<(u32, u32, &'static str, u32), ArrayClass>,
+    pub(crate) array_bytes: (u64, u64),
 }
 
 impl Core {
     /// The canvas (w x h), the rings and bind group 0 (blocks and headers), set once.
-    pub(super) fn new(w: u32, h: u32) -> Core {
+    pub(crate) fn new(w: u32, h: u32) -> Core {
         let rec = Rec::new();
         rec.call(Op::Canvas, &[w, h, 1]);
         let bgl0 = rec.create(
@@ -218,7 +218,7 @@ impl Core {
     /// them), as drawn (count, first index, base vertex) if it ends up alone, and its header.
     /// It joins the pending run when the state is the run's and its vertices are disjoint from
     /// the run's draws' (the vertex stage tells draws apart by vertex index: wgsl::DID).
-    pub(super) fn queue_indexed(
+    pub(crate) fn queue_indexed(
         &mut self,
         abs: &[u32],
         count: u32,
@@ -293,7 +293,7 @@ impl Core {
 
     /// A draw drawn as it is (not merged): indexed (count, first index, base vertex) or not
     /// (count, first vertex), with its header.
-    pub(super) fn draw_now(
+    pub(crate) fn draw_now(
         &mut self,
         indexed: bool,
         count: u32,
@@ -317,14 +317,14 @@ impl Core {
 
     /// Record a command; any but buffer writes draws the pending run first (they change what
     /// it would be drawn with, or how the page tracks what the frame uses).
-    pub(super) fn emit(&mut self, op: Op, args: &[u32]) {
+    pub(crate) fn emit(&mut self, op: Op, args: &[u32]) {
         if !matches!(op, Op::WriteBuffer) {
             self.flush_run();
         }
         self.rec.call(op, args);
     }
 
-    pub(super) fn emit_bytes(&mut self, op: Op, args: &[u32], bytes: &[u8]) {
+    pub(crate) fn emit_bytes(&mut self, op: Op, args: &[u32], bytes: &[u8]) {
         if !matches!(op, Op::WriteBuffer) {
             self.flush_run();
         }
@@ -332,7 +332,7 @@ impl Core {
     }
 
     /// Draw the pending run: one draw as it was, several as one.
-    pub(super) fn flush_run(&mut self) {
+    pub(crate) fn flush_run(&mut self) {
         let Some(r) = self.run.take() else {
             return;
         };
@@ -379,14 +379,14 @@ impl Core {
         }
     }
 
-    pub(super) fn warn_once(&mut self, msg: String) {
+    pub(crate) fn warn_once(&mut self, msg: String) {
         if self.warned.len() < 200 && self.warned.insert(msg.clone()) {
             log::warn!("d3d9 (WebGPU): {msg}");
         }
     }
 
     /// Write the frame's blocks, headers and scratch bytes, before a submit.
-    pub(super) fn flush_data(&mut self) {
+    pub(crate) fn flush_data(&mut self) {
         self.flush_run();
         if !self.data.is_empty() {
             let n = {
@@ -424,14 +424,14 @@ impl Core {
     }
 
     /// Submit what is recorded (mid-frame: the frame's buffers are full, or before a read-back).
-    pub(super) fn submit(&mut self) {
+    pub(crate) fn submit(&mut self) {
         self.drawn.clear();
         self.used_tex.clear();
         self.flush_data();
         self.emit(Op::Submit, &[]);
     }
 
-    pub(super) fn count_write(&mut self, n: usize) {
+    pub(crate) fn count_write(&mut self, n: usize) {
         if let Some(s) = self.stats.as_mut() {
             s.writes += 1;
             s.write_bytes += n as u64;
@@ -440,7 +440,7 @@ impl Core {
 
     /// A free layer of a 2D array of `class` (width, height, format, levels): (texture, view,
     /// layer, chunk index), a new chunk (twice the last's layers, up to 64) when all are taken.
-    pub(super) fn array_layer(
+    pub(crate) fn array_layer(
         &mut self,
         class: (u32, u32, &'static str, u32),
         usage: u32,
@@ -480,7 +480,7 @@ impl Core {
     }
 
     /// The pipeline layout for a pixel stage's sampler signature (group 1's layout).
-    pub(super) fn layout(&mut self, sig: &Sig) -> (H, H) {
+    pub(crate) fn layout(&mut self, sig: &Sig) -> (H, H) {
         if let Some(&l) = self.layouts.get(sig) {
             return l;
         }
@@ -520,7 +520,7 @@ impl Core {
     }
 
     /// Copy bytes into the frame's scratch buffer (word-aligned): their offset there.
-    pub(super) fn scratch(&mut self, bytes: &[u8], align: usize) -> Option<u32> {
+    pub(crate) fn scratch(&mut self, bytes: &[u8], align: usize) -> Option<u32> {
         let at = self.scratch.len().div_ceil(align.max(4)) * align.max(4);
         if at + bytes.len() > SCRATCH_BYTES as usize {
             return None;
@@ -533,7 +533,7 @@ impl Core {
         Some(at as u32)
     }
 
-    pub(super) fn set_vb(&mut self, slot: usize, h: H, offset: u32) {
+    pub(crate) fn set_vb(&mut self, slot: usize, h: H, offset: u32) {
         if self.cur.vbs[slot] != Some((h, offset)) {
             // (Through emit: a pending merged run draws with the buffers it was gathered with.)
             self.emit(Op::SetVertexBuffer, &[slot as u32, h, offset]);
@@ -544,7 +544,7 @@ impl Core {
         }
     }
 
-    pub(super) fn set_ib(&mut self, h: H, wide: bool, offset: u32) {
+    pub(crate) fn set_ib(&mut self, h: H, wide: bool, offset: u32) {
         let k = (h, wide as u32, offset);
         if self.cur.ib != Some(k) {
             self.emit(Op::SetIndexBuffer, &[h, wide as u32, offset]);
@@ -556,7 +556,7 @@ impl Core {
     }
 
     /// Append a block to the frame's blocks (or reuse the last of its stage): its base.
-    pub(super) fn block(&mut self, b: Vec<[u32; 4]>, vertex: bool) -> u32 {
+    pub(crate) fn block(&mut self, b: Vec<[u32; 4]>, vertex: bool) -> u32 {
         let last = if vertex { &self.last_vs } else { &self.last_ps };
         if last.1 != u32::MAX && last.0 == b {
             if let Some(s) = self.stats.as_mut() {
@@ -574,7 +574,7 @@ impl Core {
         base
     }
 
-    pub(super) fn count_frame(&mut self) {
+    pub(crate) fn count_frame(&mut self) {
         let Some(s) = self.stats.as_mut() else {
             return;
         };
@@ -638,7 +638,7 @@ impl Core {
 }
 
 /// The bytes of a 2D texture's levels.
-pub(super) fn level_bytes(w: u32, h: u32, levels: u32, bpt: u32, block: bool) -> u64 {
+pub(crate) fn level_bytes(w: u32, h: u32, levels: u32, bpt: u32, block: bool) -> u64 {
     (0..levels)
         .map(|l| {
             let (lw, lh) = ((w >> l).max(1), (h >> l).max(1));
@@ -651,7 +651,7 @@ pub(super) fn level_bytes(w: u32, h: u32, levels: u32, bpt: u32, block: bool) ->
         .sum()
 }
 
-pub(super) fn words_bytes(w: &[[u32; 4]]) -> &[u8] {
+pub(crate) fn words_bytes(w: &[[u32; 4]]) -> &[u8] {
     // Safety: plain words.
     unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 16) }
 }
