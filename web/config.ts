@@ -38,3 +38,4 @@ export const GAMES = (import.meta.env.VITE_THESEUS_GAMES ?? "").split(",").filte
 export const SHIP_RA = !HOSTED || import.meta.env.VITE_THESEUS_SHIP_RA === "1";
 export const SHIP_UT = !HOSTED || import.meta.env.VITE_THESEUS_SHIP_UT === "1";
 export const SHIP_DUKE = !HOSTED || import.meta.env.VITE_THESEUS_SHIP_DUKE === "1";
+export const SHIP_SC = !HOSTED || import.meta.env.VITE_THESEUS_SHIP_SC === "1";

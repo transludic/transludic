@@ -15,7 +15,7 @@ import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
-import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_DUKE, SHIP_RA, SHIP_UT, WASM_BASE } from "./config.js";
+import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, WASM_BASE } from "./config.js";
 import { StartScreen } from "./start.js";
 import { diag, installDiag } from "./diag.js";
 import { Pause } from "./lifecycle.js";
@@ -1392,8 +1392,9 @@ const PROGRAMS = new Map<string, Program>([
   // The StarCraft shareware demo (deusex-web/starcraft): the C:\ tree (the demo installed in
   // C:\StarCraft by starcraft/install.sh: the installer's files unchanged, plus patch_rt.mpq with
   // what its installer adds to StardatED.mpq, and registry.txt) served from public/sc, listed in
-  // sc-index.json. Private for now; a hosted build would take it behind a SHIP_SC flag.
-  ...(HOSTED ? [] : [["sc_prog", {
+  // sc-index.json. A hosted build has it with SHIP_SC (config.ts): the shareware's licence allows
+  // non-commercial distribution of the demo.
+  ...(SHIP_SC ? [["sc_prog", {
     title: "StarCraft (demo)",
     files: tree("sc"),
     // A 128 MB guest (build-wasm.sh): its guest top is 82 MB in the first mission (native).
@@ -1425,7 +1426,7 @@ const PROGRAMS = new Map<string, Program>([
       // It presents a frame every pass of its loop (~117 a second): one per display refresh.
       ["THESEUS_PACE_2D", "1"],
     ],
-  }] as [string, Program]]),
+  }] as [string, Program]] : []),
   // Test programs, for the dev server.
   ...(HOSTED ? [] : [
     ...["mine", "basicdd", "winapi", "bench", "benchfn", "benchfnt", "pathsf", "threadsf"].map((n): [string, Program] => [n, {}]),
