@@ -417,6 +417,10 @@ impl State {
             if fresh_only && let Some(fresh) = buffer.fresh_frames() {
                 let step = buffer.format.rate as f64 / HOST_RATE as f64;
                 n = n.min((fresh / step) as usize);
+                if n < frames {
+                    STALLED_FRAMES
+                        .fetch_add((frames - n) as u32, std::sync::atomic::Ordering::Relaxed);
+                }
                 if n == 0 {
                     continue;
                 }
@@ -483,13 +487,26 @@ fn note_thread(ctx: &Context, what: usize) {
     if now.wrapping_sub(c.0) >= 10_000 {
         c.0 = now;
         let mixed = MIXER_CHUNKS.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let stalled = STALLED_FRAMES.swap(0, std::sync::atomic::Ordering::Relaxed);
         log::info!(
-            "dsound: by thread [Lock, GetCurrentPosition, pump chunks]: {:?}; mixer thread chunks {mixed}",
-            c.1
+            "dsound: by thread [Lock, GetCurrentPosition, pump chunks]: {:?}; mixer thread chunks {mixed}, streams waiting for data {} ms (summed over streams)",
+            c.1,
+            stalled as u64 * 1000 / HOST_RATE as u64
         );
         c.1.clear();
     }
 }
+
+/// The mixer thread holds streaming buffers to what was written (see `mix_chunk`), unless
+/// THESEUS_DSOUND_FRESH=0 (then they play on, through what they played already, as DirectSound's
+/// mixer would).
+fn fresh_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| host::env_var("THESEUS_DSOUND_FRESH").as_deref() != Some("0"))
+}
+
+/// Host frames a streaming buffer sat out for want of written data (THESEUS_DSOUND_STATS).
+static STALLED_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Chunks the mixer thread mixed (THESEUS_DSOUND_STATS).
 static MIXER_CHUNKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -535,7 +552,9 @@ fn start_mixer(ctx: &mut Context) {
 fn top_up(mem: &Memory) {
     let Ok(mut guard) = STATE.lock() else { return };
     let Some(state) = guard.as_mut() else { return };
-    if state.buffers.is_empty() || state.stream.is_none() {
+    // Nothing plays (no touch yet, or the page paused or suspended): the program's own pumps
+    // keep their pace then, as before this thread.
+    if state.buffers.is_empty() || !state.stream.as_ref().is_some_and(|s| s.is_playing()) {
         return;
     }
     let target = target_queue_bytes();
@@ -545,7 +564,7 @@ fn top_up(mem: &Memory) {
         if frames == 0 {
             break;
         }
-        state.mix_chunk(mem, frames.min(CHUNK_FRAMES), true);
+        state.mix_chunk(mem, frames.min(CHUNK_FRAMES), fresh_only());
         MIXER_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }

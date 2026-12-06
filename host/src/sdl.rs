@@ -466,6 +466,11 @@ impl AudioStream {
         !self.0.is_null()
     }
 
+    /// Whether the stream plays now (the web's may wait for a touch or be suspended).
+    pub fn is_playing(&self) -> bool {
+        self.is_open()
+    }
+
     pub fn queued_bytes(&self) -> u32 {
         if self.0.is_null() {
             return self.1.lock().unwrap().queued(host::host().time());
