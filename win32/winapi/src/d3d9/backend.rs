@@ -1034,6 +1034,7 @@ impl Backend {
                     && let Some(so) = st.objects.get_mut(&owner)
                 {
                     so.dirty = true;
+                    so.dirty_rows = None;
                 }
             } else {
                 for c in &o.children {
@@ -1041,6 +1042,7 @@ impl Backend {
                         && co.data != 0
                     {
                         co.dirty = true;
+                        co.dirty_rows = None;
                     }
                 }
             }
@@ -1059,6 +1061,7 @@ impl Backend {
                 continue;
             }
             po.dirty = false;
+            let rows = po.dirty_rows.take();
             let po = po.clone();
             let t = &self.textures[&owner];
             if t.gl.depth {
@@ -1110,6 +1113,35 @@ impl Backend {
                     s.tex_uploads += 1;
                     s.tex_bytes += slice as u64;
                     s.dxt = (s.dxt.0 + 1, s.dxt.1 + slice as u64, s.dxt.2);
+                }
+                self.cache.active = Some(UPLOAD_UNIT);
+                continue;
+            }
+            // Only the rows written (a 2D level whose rows Unlock compared).
+            if let Some((y0, y1)) = rows
+                && depth == 1
+                && y1 < po.height
+                && y0 <= y1
+            {
+                let n = y1 - y0 + 1;
+                let src = &ctx.memory[po.data + y0 * pitch..][..(n * pitch) as usize];
+                let part_rows = format::convert(&t.gl, src, pitch as usize, po.width, n, palette);
+                unsafe {
+                    gl.tex_sub_image_2d(
+                        target,
+                        level as i32,
+                        0,
+                        y0 as i32,
+                        po.width as i32,
+                        n as i32,
+                        t.gl.format,
+                        t.gl.ty,
+                        glow::PixelUnpackData::Slice(Some(&part_rows)),
+                    );
+                }
+                if let Some(s) = self.stats.as_mut() {
+                    s.tex_uploads += 1;
+                    s.tex_bytes += part_rows.len() as u64;
                 }
                 self.cache.active = Some(UPLOAD_UNIT);
                 continue;

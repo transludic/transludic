@@ -160,6 +160,9 @@ pub struct Object {
     pub implicit: bool,
     /// Surfaces and volumes: written in guest memory since the GL backend last uploaded them.
     pub dirty: bool,
+    /// With `dirty`: only these rows (first, last) were written (d3d6's Unlock compares a render
+    /// target's rows with what Lock handed out), so only they are uploaded. None: all of it.
+    pub dirty_rows: Option<(u32, u32)>,
     /// Vertex and index buffers: the byte ranges (offset, length) handed out by Lock since the
     /// GL backend last uploaded the buffer (it keeps a copy in a GL buffer).
     pub locked: Vec<(u32, u32)>,
