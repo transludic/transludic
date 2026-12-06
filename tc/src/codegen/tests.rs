@@ -115,6 +115,30 @@ fn fpu_state_images() {
 }
 
 #[test]
+fn fcmovcc() {
+    // fcmovb st, st(1) / fcmovnu st, st(2): ST(0) takes ST(i) when the integer-flag condition
+    // holds, with no stack effect.
+    let b = gen32(&[0xda, 0xc1]);
+    assert!(
+        b.starts_with("if ctx.cpu.flags.contains(Flags::CF) {") && !b.contains("pop"),
+        "{b}"
+    );
+    let nu = gen32(&[0xdb, 0xda]);
+    assert!(
+        nu.starts_with("if !ctx.cpu.flags.contains(Flags::PF) {"),
+        "{nu}"
+    );
+    // fcmovnbe st, st(1) in a statically mapped function at depth 2: f0 takes f1's value.
+    let nbe = gen32_fpu(&[0xdb, 0xd1], Some(2));
+    assert!(
+        nbe.starts_with(
+            "if !(ctx.cpu.flags.contains(Flags::CF) || ctx.cpu.flags.contains(Flags::ZF)) {"
+        ),
+        "{nbe}"
+    );
+}
+
+#[test]
 fn fxsave_fxrstor() {
     let save = gen32(&[0x0f, 0xae, 0x00]);
     assert!(save.starts_with("ctx.fxsave("), "{save}");
