@@ -233,6 +233,7 @@ pub fn run(
     let mut memory = Memory::leak_new(memory_size);
     #[cfg(target_os = "linux")]
     crate::crash::guard_guest(&memory);
+    crate::bot::set_memory(memory.as_ptr(), memory.bytes.len());
     kernel32::init_state(exe.base, exe.resources.clone());
 
     let mut regs = Regs::default();

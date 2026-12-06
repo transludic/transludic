@@ -28,6 +28,7 @@ pub mod bot {
     pub fn tick() {}
     pub fn event(_: String) {}
     pub fn note_stub(_: &'static str) {}
+    pub fn set_memory(_: *const u8, _: usize) {}
     pub fn failure(_: &str, _: &str) {}
 }
 pub mod bitmap_format;

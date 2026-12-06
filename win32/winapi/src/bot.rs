@@ -35,7 +35,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 const OBS_W: usize = 64;
 const OBS_H: usize = 48;
@@ -89,6 +89,130 @@ struct Bot {
 unsafe impl Send for Bot {}
 
 static BOT: Mutex<Option<Bot>> = Mutex::new(None);
+
+/// The guest memory (program.rs: `set_memory`), for the memory commands.
+static MEM_BASE: AtomicUsize = AtomicUsize::new(0);
+static MEM_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the guest memory is (program.rs, once it's allocated).
+pub fn set_memory(base: *const u8, len: usize) {
+    MEM_BASE.store(base as usize, Ordering::Relaxed);
+    MEM_LEN.store(len, Ordering::Relaxed);
+}
+
+fn guest_bytes() -> &'static [u8] {
+    let (base, len) = (
+        MEM_BASE.load(Ordering::Relaxed),
+        MEM_LEN.load(Ordering::Relaxed),
+    );
+    if base == 0 {
+        return &[];
+    }
+    // Safety: the guest memory lives for the whole process; the program is stopped (between
+    // steps) while the controller reads it.
+    unsafe { std::slice::from_raw_parts(base as *const u8, len) }
+}
+
+/// A memory scan (`scan` commands), as in a cheat finder: candidate addresses and the value
+/// each had at the last look. Finds what a game keeps its health or alert state in.
+#[derive(Default)]
+struct Scan {
+    float: bool,
+    cands: Vec<(u32, u32)>,
+}
+
+impl Scan {
+    fn value(&self, raw: u32) -> f64 {
+        if self.float {
+            f32::from_bits(raw) as f64
+        } else {
+            raw as i32 as f64
+        }
+    }
+
+    /// `scan new f32|i32 <lo> <hi>`: every aligned value in [lo, hi] in the mapped memory.
+    fn start(float: bool, lo: f64, hi: f64) -> Scan {
+        let mem = guest_bytes();
+        let mut scan = Scan {
+            float,
+            cands: Vec::new(),
+        };
+        let regions: Vec<(u32, u32)> = crate::kernel32::mappings()
+            .vec()
+            .iter()
+            .map(|m| (m.addr, m.size))
+            .collect();
+        for (addr, size) in regions {
+            let (a, e) = (
+                addr as usize & !3,
+                (addr as usize + size as usize).min(mem.len()),
+            );
+            let mut i = a;
+            while i + 4 <= e {
+                let raw = u32::from_le_bytes(mem[i..i + 4].try_into().unwrap());
+                let v = scan.value(raw);
+                if v.is_finite() && v >= lo && v <= hi && raw != 0 {
+                    scan.cands.push((i as u32, raw));
+                }
+                i += 4;
+            }
+        }
+        scan
+    }
+
+    /// `scan same|changed|dec|inc|le|ge`: keep the candidates whose value since the last look
+    /// stayed, changed, went down, went up, didn't go up, didn't go down.
+    fn filter(&mut self, op: &str) -> bool {
+        let mem = guest_bytes();
+        let float = self.float;
+        let val = |raw: u32| {
+            if float {
+                f32::from_bits(raw) as f64
+            } else {
+                raw as i32 as f64
+            }
+        };
+        let keep = |old: f64, new: f64| match op {
+            "same" => new == old,
+            "changed" => new != old,
+            "dec" => new < old,
+            "inc" => new > old,
+            "le" => new <= old,
+            "ge" => new >= old,
+            _ => true,
+        };
+        if !matches!(op, "same" | "changed" | "dec" | "inc" | "le" | "ge") {
+            return false;
+        }
+        self.cands.retain_mut(|(a, raw)| {
+            let i = *a as usize;
+            if i + 4 > mem.len() {
+                return false;
+            }
+            let new = u32::from_le_bytes(mem[i..i + 4].try_into().unwrap());
+            let ok = keep(val(*raw), val(new)) && val(new).is_finite();
+            *raw = new;
+            ok
+        });
+        true
+    }
+
+    fn list(&self, n: usize) -> String {
+        let items: Vec<String> = self
+            .cands
+            .iter()
+            .take(n)
+            .map(|&(a, raw)| format!("[{a},{}]", self.value(raw)))
+            .collect();
+        format!(
+            "{{\"count\":{},\"cands\":[{}]}}",
+            self.cands.len(),
+            items.join(",")
+        )
+    }
+}
+
+static SCAN: Mutex<Option<Scan>> = Mutex::new(None);
 /// The coverage arrays (runtime::coverage_modules), in the order hello lists them.
 static MODULES: std::sync::OnceLock<Vec<runtime::CoverageModule>> = std::sync::OnceLock::new();
 static STUBS: Mutex<Option<HashMap<&'static str, u64>>> = Mutex::new(None);
@@ -256,6 +380,55 @@ impl Bot {
                             &[],
                         ),
                     }
+                }
+                // `mem <addr> <len>`: guest memory, between steps (goals that watch a value).
+                "mem" => {
+                    let mut it = rest.split_whitespace().map(|s| s.parse::<usize>().ok());
+                    let (a, n) = (
+                        it.next().flatten().unwrap_or(0),
+                        it.next().flatten().unwrap_or(0),
+                    );
+                    let mem = guest_bytes();
+                    let n = n.min(64 << 20);
+                    if a.checked_add(n).is_some_and(|e| e <= mem.len()) {
+                        let bytes = mem[a..a + n].to_vec();
+                        self.send(&format!("{{\"len\":{n},\"bin\":{n}}}"), &bytes);
+                    } else {
+                        self.send("{\"error\":\"out of range\"}", &[]);
+                    }
+                }
+                // `scan new f32|i32 <lo> <hi>`, `scan <same|changed|dec|inc|le|ge>`,
+                // `scan list [n]`: a memory scan (Scan).
+                "scan" => {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    let mut scan = SCAN.lock().unwrap();
+                    let reply = match parts.as_slice() {
+                        ["new", ty, lo, hi] => {
+                            let (lo, hi) = (lo.parse().unwrap_or(0.0), hi.parse().unwrap_or(0.0));
+                            let s = Scan::start(*ty == "f32", lo, hi);
+                            let r = format!("{{\"count\":{}}}", s.cands.len());
+                            *scan = Some(s);
+                            r
+                        }
+                        ["list", rest @ ..] => {
+                            let n = rest.first().and_then(|s| s.parse().ok()).unwrap_or(50);
+                            scan.as_ref()
+                                .map_or("{\"count\":0,\"cands\":[]}".into(), |s| s.list(n))
+                        }
+                        [op] => match scan.as_mut() {
+                            Some(s) => {
+                                if s.filter(op) {
+                                    format!("{{\"count\":{}}}", s.cands.len())
+                                } else {
+                                    "{\"error\":\"unknown filter\"}".into()
+                                }
+                            }
+                            None => "{\"error\":\"no scan\"}".into(),
+                        },
+                        _ => "{\"error\":\"scan: new|list|<filter>\"}".into(),
+                    };
+                    drop(scan);
+                    self.send(&reply, &[]);
                 }
                 "quit" => unsafe { libc::_exit(0) },
                 _ => self.send("{\"error\":\"unknown command\"}", &[]),
