@@ -4,6 +4,8 @@
 //! past SEND_BYTES sent before its frame ends, `Host::run_gl`/`wait_gl`. Every buffer starts
 //! with MAGIC, so the page knows it from a GL one.
 //!
+//! Natively, `send` runs the buffer at once with native.rs (desktop GL), with no second buffer.
+//!
 //! Commands are 32-bit words: the op, then its arguments (floats as their bits, objects as handles
 //! named here). Bytes go as their length and then the bytes, padded to a word. Objects are made
 //! rarely and described in JSON (`create`); the per-draw commands are words.
@@ -84,6 +86,7 @@ pub enum Kind {
     Buffer = 9,
 }
 
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
 static BUSY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 const SEND_BYTES: usize = 4 << 20;
 
@@ -94,6 +97,8 @@ pub struct Rec {
     handles: Cell<u32>,
     /// Commands and draws recorded since the last report (THESEUS_D3D9_STATS).
     pub words: Cell<u64>,
+    /// Natively: the destinations of the ReadTextures recorded (read_ptr).
+    reads: RefCell<Vec<usize>>,
 }
 
 impl Rec {
@@ -104,6 +109,20 @@ impl Rec {
             slot: Cell::new(0),
             handles: Cell::new(0),
             words: Cell::new(0),
+            reads: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The word a ReadTexture names its destination with: the wasm address in the browser;
+    /// natively (64-bit pointers) an index into this buffer's list of destinations.
+    pub fn read_ptr(&self, p: *mut u8) -> u32 {
+        #[cfg(target_family = "wasm")]
+        return p as u32;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut r = self.reads.borrow_mut();
+            r.push(p as usize);
+            (r.len() - 1) as u32
         }
     }
 
@@ -162,7 +181,11 @@ impl Rec {
             self.words.set(self.words.get() + c.len() as u64);
             #[cfg(target_family = "wasm")]
             host::host().run_gl(&c, &BUSY[slot], frame);
+            // Natively the commands run here, now (webgpu/native.rs).
+            #[cfg(not(target_family = "wasm"))]
+            super::native::run(&c, &self.reads.borrow());
         }
+        self.reads.borrow_mut().clear();
         #[cfg(target_family = "wasm")]
         host::host().wait_gl(&BUSY[slot ^ 1]);
         self.slot.set(slot ^ 1);

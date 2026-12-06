@@ -3,5 +3,7 @@
 //! state over it (neutral.rs: the frame's rings, the pass's state, draw merging, texture arrays'
 //! storage, bind group layouts, stats). Nothing here knows a graphics API's state.
 
+#[cfg(not(target_family = "wasm"))]
+pub mod native;
 pub mod neutral;
 pub mod rec;

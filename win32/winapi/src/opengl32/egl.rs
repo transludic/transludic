@@ -93,3 +93,64 @@ fn mesa_render_node() -> Option<String> {
         Some(format!("pci-{}", slot.replace([':', '.'], "_")))
     })
 }
+
+/// A desktop OpenGL 4.5 core context (no display, as `create`), for the native WebGPU player
+/// (webgpu/native.rs), with a loader for entry points glow doesn't wrap.
+pub fn create_core() -> Result<(glow::Context, impl Fn(&str) -> *const std::ffi::c_void), String> {
+    unsafe {
+        if std::env::var_os("EGL_PLATFORM").is_none() {
+            std::env::set_var("EGL_PLATFORM", "surfaceless");
+        }
+        if std::env::var_os("DRI_PRIME").is_none() {
+            if let Some(slot) = mesa_render_node() {
+                std::env::set_var("DRI_PRIME", slot);
+            }
+        }
+        let mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+        if std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none()
+            && std::path::Path::new(mesa).exists()
+        {
+            std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", mesa);
+        }
+    }
+    let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }
+        .map_err(|e| format!("libEGL: {e}"))?;
+    let egl: &'static egl::DynamicInstance<egl::EGL1_4> = Box::leak(Box::new(egl));
+    let display = unsafe { egl.get_display(egl::DEFAULT_DISPLAY) }.ok_or("no EGL display")?;
+    egl.initialize(display)
+        .map_err(|e| format!("eglInitialize: {e}"))?;
+    egl.bind_api(egl::OPENGL_API)
+        .map_err(|e| format!("eglBindAPI(OpenGL): {e}"))?;
+    let config = egl
+        .choose_first_config(
+            display,
+            &[
+                egl::RENDERABLE_TYPE,
+                egl::OPENGL_BIT,
+                egl::SURFACE_TYPE,
+                egl::PBUFFER_BIT,
+                egl::NONE,
+            ],
+        )
+        .map_err(|e| format!("eglChooseConfig: {e}"))?
+        .ok_or("no OpenGL config")?;
+    // EGL_CONTEXT_MAJOR_VERSION, MINOR_VERSION, OPENGL_PROFILE_MASK (core).
+    let context = egl
+        .create_context(
+            display,
+            config,
+            None,
+            &[0x3098, 4, 0x30FB, 5, 0x30FD, 1, egl::NONE],
+        )
+        .map_err(|e| format!("eglCreateContext(GL 4.5 core): {e}"))?;
+    egl.make_current(display, None, None, Some(context))
+        .map_err(|e| format!("eglMakeCurrent: {e}"))?;
+    let load = move |name: &str| {
+        egl.get_proc_address(name)
+            .map_or(std::ptr::null(), |p| p as *const std::ffi::c_void)
+    };
+    let gl = unsafe {
+        glow::Context::from_loader_function_cstr(|name| load(name.to_str().unwrap_or("")))
+    };
+    Ok((gl, load))
+}

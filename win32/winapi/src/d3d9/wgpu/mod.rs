@@ -255,7 +255,10 @@ fn blendable(f: &str) -> bool {
 
 impl Gpu {
     fn new(w: u32, h: u32) -> Gpu {
+        #[cfg(target_family = "wasm")]
         let features = host::env_var("THESEUS_WEBGPU_FEATURES").unwrap_or_default();
+        #[cfg(not(target_family = "wasm"))]
+        let features = crate::webgpu::native::features().join(",");
         let bc = features.split(',').any(|f| f == "texture-compression-bc")
             && host::env_var("THESEUS_D3D9_DXT").as_deref() != Some("decode");
         log::info!(
@@ -2260,7 +2263,7 @@ impl Backend for WebGpu {
                     o.width,
                     o.height,
                     4,
-                    px.as_mut_ptr() as u32,
+                    g.core.rec.read_ptr(px.as_mut_ptr()),
                 ],
             );
             g.core.flush_run();
@@ -2315,7 +2318,11 @@ impl Backend for WebGpu {
         None
     }
 
-    fn show(_ctx: &mut Context, _frame: Frame) {}
+    fn show(_ctx: &mut Context, _frame: Frame) {
+        // Natively the player read the frame back at Present (webgpu/native.rs).
+        #[cfg(not(target_family = "wasm"))]
+        crate::webgpu::native::show(_ctx);
+    }
 
     fn set_palette(entries: &[[u8; 4]; 256]) {
         with(|g| g.palette = *entries);

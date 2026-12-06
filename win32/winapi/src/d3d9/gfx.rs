@@ -1,9 +1,9 @@
 //! The device's rendering backend, chosen once: GL (backend.rs: GLES 3 natively, WebGL 2 in the
-//! browser) or WebGPU (wgpu/, browser only). mod.rs calls the functions here as `backend::...`;
-//! each goes to the backend `selected` picks.
+//! browser) or WebGPU (wgpu/: the page's WebGPU, or natively webgpu/native.rs on desktop GL).
+//! mod.rs calls the functions here as `backend::...`; each goes to the backend `selected` picks.
 //!
 //! THESEUS_D3D9_BACKEND=webgpu|gl. The page sets it (web/host.ts: webgpu where navigator.gpu gives
-//! an adapter, unless ?d3d9=gl); natively there is only GL.
+//! an adapter, unless ?d3d9=gl); natively GL unless THESEUS_D3D9_BACKEND=webgpu.
 
 use super::State;
 use super::glbackend as gl;
@@ -115,8 +115,8 @@ impl Backend for Gl {
 pub fn webgpu() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = cfg!(target_family = "wasm")
-            && host::env_var("THESEUS_D3D9_BACKEND").as_deref() == Some("webgpu");
+        // Natively too when asked: the native player runs the commands (webgpu/native.rs).
+        let on = host::env_var("THESEUS_D3D9_BACKEND").as_deref() == Some("webgpu");
         log::info!("d3d9: {} backend", if on { "WebGPU" } else { "GL" });
         on
     })
