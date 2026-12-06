@@ -57,6 +57,40 @@ pub fn coverage_modules() -> Vec<CoverageModule> {
     MODULES.lock().unwrap().clone()
 }
 
+/// Coverage builds with counts (tc TC_COVERAGE=counts) also count blocks down from this
+/// budget, run by any thread (they take turns): when it runs out, `cov_budget_out` requests a
+/// preemption (interrupt::preempt), so a thread spinning on what another thread or the clock
+/// will change hands over at its next call, after a deterministic amount of guest work (the
+/// test bots' virtual CPU, winapi bot.rs). Off (i64::MAX, never reached) until set.
+pub static mut COV_BUDGET: i64 = i64::MAX;
+static COV_QUANTUM: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MAX);
+
+/// Blocks run between preemptions (`COV_BUDGET`); 0 turns them off.
+pub fn set_cov_quantum(blocks: i64) {
+    let q = if blocks <= 0 { i64::MAX } else { blocks };
+    COV_QUANTUM.store(q, std::sync::atomic::Ordering::Relaxed);
+    unsafe { *(&raw mut COV_BUDGET) = q };
+}
+
+/// One block ran (TC_COVERAGE=counts code calls this from each block).
+#[inline(always)]
+pub fn cov_tick() {
+    unsafe {
+        let b = &raw mut COV_BUDGET;
+        *b -= 1;
+        if *b < 0 {
+            cov_budget_out();
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cov_budget_out() {
+    unsafe { *(&raw mut COV_BUDGET) = COV_QUANTUM.load(std::sync::atomic::Ordering::Relaxed) };
+    crate::interrupt::preempt();
+}
+
 thread_local! {
     static PENDING: Cell<Option<(&'static str, u32)>> = const { Cell::new(None) };
 }

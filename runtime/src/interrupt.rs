@@ -52,9 +52,29 @@ pub fn serve(ctx: &mut Context) {
         return;
     }
     MAX_DEPTH.store(LIMIT.load(Ordering::Relaxed), Ordering::Relaxed);
+    if PREEMPT.swap(false, Ordering::Relaxed) {
+        if let Some(f) = PREEMPT_HOOK.get() {
+            f(ctx);
+        }
+    }
     if let Some(f) = HANDLER.get() {
         f(ctx);
     }
+}
+
+static PREEMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PREEMPT_HOOK: OnceLock<fn(&mut Context)> = OnceLock::new();
+
+/// What a preemption runs (winapi bot.rs: advance the virtual clock, hand the turn over).
+pub fn set_preempt_hook(f: fn(&mut Context)) {
+    let _ = PREEMPT_HOOK.set(f);
+}
+
+/// Request a preemption: the preempt hook runs at the program's next call, as an interrupt
+/// (coverage.rs cov_tick, on the program's own thread).
+pub fn preempt() {
+    PREEMPT.store(true, Ordering::Relaxed);
+    request();
 }
 
 static SPIN_HOOK: OnceLock<fn()> = OnceLock::new();

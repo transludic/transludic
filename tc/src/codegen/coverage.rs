@@ -3,6 +3,12 @@
 //! reached. A separate test build, never deployed; with the variable unset tc's output is
 //! unchanged.
 //!
+//! TC_COVERAGE=counts: the byte counts the block's runs instead (saturating at 255), so a reader
+//! that resets the array between reads gets hit counts to bucket the way AFL does (1, 2, 3, 4-7,
+//! 8-15, 16-31, 32-127, 128+): the test bots' reward (tools/bots). Readers that only ask
+//! whether a byte is nonzero see the same as with 1. Each block also counts down the runtime's
+//! block budget (runtime::cov_tick), the bots' deterministic preemption.
+//!
 //! - The byte's index is the block's position among the module's blocks sorted by address (the
 //!   keys of `Partition::owner`), so a block emitted several times (shared by functions, retried
 //!   generation, a structured function's `_r` copy) always sets the same byte.
@@ -35,6 +41,11 @@ use crate::{Block, BlockType};
 /// TC_COVERAGE=1 (anything but 0).
 pub fn on() -> bool {
     std::env::var_os("TC_COVERAGE").is_some_and(|v| v != "0")
+}
+
+/// TC_COVERAGE=counts: hit counts rather than a flag.
+fn counts() -> bool {
+    std::env::var_os("TC_COVERAGE").is_some_and(|v| v == "counts")
 }
 
 /// A module's coverage plan: block address -> byte index, and the blocks whose code panics.
@@ -76,11 +87,17 @@ pub fn hash(name: &str, blocks: &[u32]) -> u64 {
 
 /// The array, the per-block store and the registration `init` calls (cov_register).
 pub fn statics(name: &str, base: u32, hash: u64, n: usize) -> String {
+    let store = if counts() {
+        "let p = (&raw mut COV).cast::<u8>().add(i); *p = (*p).saturating_add(1); runtime::cov_tick();"
+    } else {
+        "*(&raw mut COV).cast::<u8>().add(i) = 1;"
+    };
     format!(
-        "/// tc TC_COVERAGE: one byte per translated block, set when it runs (codegen/coverage.rs).
+        "/// tc TC_COVERAGE: one byte per translated block, set or counted when it runs
+/// (codegen/coverage.rs).
 pub(crate) static mut COV: [u8; {n}] = [0; {n}];
 #[inline(always)]
-pub(crate) fn cv(i: usize) {{ unsafe {{ *(&raw mut COV).cast::<u8>().add(i) = 1; }} }}
+pub(crate) fn cv(i: usize) {{ unsafe {{ {store} }} }}
 fn cov_register() {{ runtime::coverage_register({name:?}, {base:#x}, {hash:#x}, (&raw mut COV).cast::<u8>(), {n}); }}
 "
     )
