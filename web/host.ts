@@ -1208,9 +1208,10 @@ const PROGRAMS = new Map<string, Program>([
   ...(HOSTED ? [] : [["halo_prog", {
     title: "Halo: Combat Evolved Trial",
     files: tree("halo"),
-    // A 1280 MB guest (build-wasm.sh guest-1280m): the game state sits at a fixed 0x4BAD0000-
-    // 0x4D610000. Pages never touched cost nothing; the maximum is what JavaScriptCore reserves.
-    memory: [1344, 1536],
+    // A 512 MB guest with the address fold (build-wasm.sh): the game state's fixed 0x4BAD0000-
+    // 0x4D610000 folds into it. The maximum is what JavaScriptCore reserves. (HALO_GUEST=1280m
+    // builds a 1280 MB guest instead: then [1344, 1536].)
+    memory: [576, 1024],
     env: [
       ["THESEUS_CMDLINE", "C:\\HaloTrial\\halo.exe -window -novideo"],
       ["THESEUS_CWD", "C:\\HaloTrial"],
