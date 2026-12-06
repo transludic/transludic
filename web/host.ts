@@ -1317,6 +1317,9 @@ type Program = {
   scrollView?: boolean;
   /** A Direct3D 9 program: it renders with WebGPU where there is a device (`?d3d9=gl|webgpu`). */
   d3d9?: boolean;
+  /** It doesn't run properly without WebGPU: where the browser has no WebGPU device, the page says
+   * so before downloading anything, with a link to try anyway (`?gpucheck=0`; `?gpucheck=1` checks for any program). */
+  needsWebGPU?: boolean;
 };
 /** A program's file tree: its files under DATA_BASE<tree>/, listed in INDEX_BASE<tree>-index.json
  * (config.ts; the dev server serves both from public/). */
@@ -1505,6 +1508,31 @@ function probeWebGL(): { renderer: string; extensions: string[]; compressed: Rec
 
 /** A hosted build's start screen for `program`: waits for the tap that starts it, then shows the
  * download (the total from its `first` file, if there is one). */
+/** The page for a program that needs WebGPU, in a browser that has none (`Program.needsWebGPU`). */
+function showNeedsWebGPU(title: string, params: URLSearchParams) {
+  document.title = title;
+  const anyway = new URLSearchParams(params);
+  anyway.set("gpucheck", "0");
+  const has = "gpu" in navigator;
+  const box = document.createElement("div");
+  box.style.cssText = "font:18px/1.5 system-ui,sans-serif;color:#ddd;background:#111;min-height:100vh;padding:2em;box-sizing:border-box";
+  const h = document.createElement("h1");
+  h.style.cssText = "font-size:1.4em;margin:0 0 .8em";
+  h.textContent = `${title} needs WebGPU`;
+  const p = document.createElement("p");
+  p.textContent = has
+    ? "This browser has WebGPU, but it couldn't get a GPU device (it may be turned off, or the GPU isn't supported)."
+    : "This browser doesn't offer WebGPU. It works in current Chrome and Edge (desktop and Android), Safari on iPad, iPhone and Mac (version 26 and later), and Firefox on Windows.";
+  const p2 = document.createElement("p");
+  const a = document.createElement("a");
+  a.href = `?${anyway.toString()}`;
+  a.style.color = "#8cf";
+  a.textContent = "Try anyway";
+  p2.append(a, " (it may not render correctly, or may be too slow to play).");
+  box.append(h, p, p2);
+  document.body.replaceChildren(box);
+}
+
 async function startScreen(program: Program): Promise<StartScreen> {
   const title = program.title ?? "";
   document.title = title;
@@ -1565,6 +1593,20 @@ async function main() {
   if (HOSTED && (!program || !GAMES.includes(name))) {
     window.location.replace("./");
     return;
+  }
+  // Before the start screen and any download: a program that needs WebGPU, in a browser without it.
+  let gpu: Awaited<ReturnType<typeof requestGpu>> | undefined;
+  let gpuAsked = false;
+  // `?gpucheck=1` checks for any program (a test of this page); `?gpucheck=0` skips it.
+  if (program && params.get("gpucheck") !== "0" && (program.needsWebGPU || params.get("gpucheck") === "1")) {
+    gpu = await requestGpu((t) => console.warn(t));
+    gpuAsked = true;
+    if (!gpu) {
+      telemetry?.sample({ kind: "gpucheck", result: "no-webgpu" });
+      diag("no webgpu", {});
+      showNeedsWebGPU(program.title ?? name, params);
+      return;
+    }
   }
   const start = HOSTED && program ? await startScreen(program) : undefined;
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
@@ -1660,7 +1702,8 @@ async function main() {
   // process, which lost the device).
   if (program.d3d9) {
     const want = params.get("d3d9") ?? "webgpu";
-    const gpu = want === "webgpu" ? await requestGpu((t) => console.warn(t)) : undefined;
+    if (want !== "webgpu") gpu = undefined;
+    else if (!gpuAsked) gpu = await requestGpu((t) => console.warn(t));
     if (gpu) {
       host.gpuDevice = gpu.device;
       env.push(["THESEUS_D3D9_BACKEND", "webgpu"], ["THESEUS_WEBGPU_FEATURES", gpu.features.join(",")]);
