@@ -299,6 +299,7 @@ class MessageQueue implements PadSink {
         const wait = this.mouseDownAt + TOUCH_STEP_MS - performance.now();
         if (wait > 0) return void setTimeout(() => this.enqueue(e), wait);
       }
+      if (!touch && e.type === "pointermove" && document.pointerLockElement === dom) return this.lockedMotion(e.movementX, e.movementY);
       if (!touch) return this.enqueue(e);
       if (e.isPrimary) this.touch(() => this.enqueue(e), TOUCH_STEP_MS, e.type === "pointerup");
     };
@@ -318,6 +319,24 @@ class MessageQueue implements PadSink {
     };
   }
   private wheelPx = 0;
+  /** Motion under pointer lock, taken as it arrives (not as the lock is when the program polls).
+   * Moves the program hasn't taken yet add up into one message: each message is a round trip
+   * from the program's worker to the page, and a fast mouse sends more moves than the program has
+   * frames (DirectInput adds them up anyway). Firefox reports fractional movementX/Y:
+   * serializeEvent carries what isn't a whole pixel over to the next move. */
+  private lockedMotion(dx: number, dy: number) {
+    if (!dx && !dy) return;
+    const last = this.messages[this.messages.length - 1];
+    if (last?.type === "pointerrel" && LOCKED_MOTION.has(last)) {
+      const d = (last as CustomEvent).detail as number[];
+      d[0] = d[0]! + dx;
+      d[1] = d[1]! + dy;
+      return;
+    }
+    const e = new CustomEvent("pointerrel", { detail: [dx, dy] });
+    LOCKED_MOTION.add(e);
+    this.enqueue(e);
+  }
   /** When a mouse button last went down (performance.now()). */
   private mouseDownAt = 0;
 
@@ -663,6 +682,9 @@ function canvasPos(canvas: HTMLCanvasElement, clientX: number, clientY: number):
   const clamp = (v: number, max: number) => Math.min(Math.max(Math.floor(v), 0), max - 1);
   return [clamp((clientX - left) / scale, w), clamp((clientY - top) / scale, h)];
 }
+
+/** Motion under pointer lock (MessageQueue.lockedMotion), which may be fractional. */
+const LOCKED_MOTION = new WeakSet<Event>();
 
 /** ?nolock: never take pointer lock (as on iPad Safari, which has none). */
 const NO_LOCK = new URLSearchParams(window.location.search).has("nolock") || !("requestPointerLock" in Element.prototype);
@@ -1078,6 +1100,9 @@ class Host implements exe.WasmHost {
     return msg;
   }
 
+  /** The fractions of a pixel of pointer-lock motion not sent yet (MessageQueue.lockedMotion). */
+  private motionRest: [number, number] = [0, 0];
+
   private serializeEvent(event: Event): number[] {
     // see wasm.rs:parse_message
     const typeToCode: Record<string, number> = {
@@ -1098,7 +1123,13 @@ class Host implements exe.WasmHost {
     switch (event.type) {
       case "pointerrel": {
         const [dx, dy] = (event as CustomEvent).detail;
-        return [7, dx, dy, 0];
+        if (!LOCKED_MOTION.has(event)) return [7, dx, dy, 0];
+        // Whole pixels; the rest goes with the next move.
+        const rest = this.motionRest;
+        const [x, y] = [dx + rest[0], dy + rest[1]];
+        const [ix, iy] = [Math.trunc(x), Math.trunc(y)];
+        [rest[0], rest[1]] = [x - ix, y - iy];
+        return [7, ix, iy, 0];
       }
       case "pointerto": {
         const [x, y, home] = (event as CustomEvent).detail;

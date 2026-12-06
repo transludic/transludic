@@ -326,7 +326,20 @@ impl MessageQueue {
             };
             use host::Message::*;
             match msg {
-                MouseMotion(dx, dy) => MouseMove(state().input.borrow().mouse.moved(dx, dy)),
+                MouseMotion(dx, dy) => {
+                    // user32's cursor stays inside the window, but DirectInput's motion is the
+                    // mouse's own: what the window's edge stops still reaches it (a cursor the
+                    // program draws from that motion, as Halo's, clamps to its own screen, and
+                    // a view keeps turning).
+                    let mut input = state().input.borrow_mut();
+                    let to = input.mouse.moved(dx, dy);
+                    let beyond = (
+                        dx - (to.x as i32 - input.mouse.x),
+                        dy - (to.y as i32 - input.mouse.y),
+                    );
+                    input.motion_beyond(beyond.0, beyond.1);
+                    MouseMove(to)
+                }
                 MouseDown(m) if m.x == host::AT_CURSOR => MouseDown(cursor(m)),
                 MouseUp(m) if m.x == host::AT_CURSOR => MouseUp(cursor(m)),
                 msg => msg,

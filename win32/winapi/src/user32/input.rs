@@ -458,6 +458,29 @@ impl Input {
         self.mouse.y = y;
     }
 
+    /// Relative motion (under the browser's pointer lock) that user32's cursor didn't follow,
+    /// held at the window's edge: DirectInput still sees it. (Before the first position there
+    /// is no motion to report, as in move_to.)
+    pub fn motion_beyond(&mut self, dx: i32, dy: i32) {
+        if !self.mouse.have_position {
+            return;
+        }
+        for (ofs, delta) in [(MOUSE_AXIS_X, dx), (MOUSE_AXIS_Y, dy)] {
+            if delta == 0 {
+                continue;
+            }
+            let sequence = self.next_sequence();
+            self.mouse_buffer.push(DeviceEvent {
+                ofs,
+                data: delta as u32,
+                time: host::host().time(),
+                sequence,
+            });
+        }
+        self.mouse.dx += dx;
+        self.mouse.dy += dy;
+    }
+
     fn set_buttons(&mut self, held: host::MouseButton) {
         // DIMOUSESTATE orders buttons left, right, middle.
         let buttons = [
