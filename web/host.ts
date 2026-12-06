@@ -1718,10 +1718,7 @@ async function main() {
 }
 /** A file of the program's module directory (where worker.ts finds its wasm), as a URL. */
 function exeUrl(name: string, file: string): string {
-  // (`here` not inline: vite would take new URL(`./exe/...`, import.meta.url) for an asset pattern
-  // and copy every file in exe/ into a hosted build, which has its modules at WASM_BASE.)
-  const here = import.meta.url;
-  return WASM_BASE ? new URL(`${WASM_BASE}${file}`, location.href).href : new URL(`./exe/${name}/${file}`, here).href;
+  return WASM_BASE ? new URL(`${WASM_BASE}${file}`, location.href).href : new URL(`./exe/${name}/${file}`, import.meta.url).href;
 }
 
 /** The program's `<name>.split.json` (web/wasm_split.py), if its build split its code. */
