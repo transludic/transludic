@@ -483,9 +483,12 @@ fn is_fpu_control(m: Mnemonic) -> bool {
     )
 }
 
-/// x87 state images (fnsave, fnstenv, fxsave...): the runtime implements them on the dynamic
-/// x87 and MMX state in ctx, so a function using one keeps both there (no static stack plan, no MMX
-/// locals). fldenv/frstor set TOP from memory, which no static plan could follow.
+/// x87 state images (fnsave, fnstenv, fxsave...): the runtime implements them on the x87 and
+/// MMX state in ctx. A function using one keeps MMX there (no MMX locals). With a static stack
+/// plan, the mapped values go to ctx around each (fpu.rs); fnsave leaves the stack empty, and
+/// fldenv/frstor/fxrstor, which set TOP from memory, are assumed to restore the depth they are
+/// at, as they do in the usual pairs: MSVCRT's math error paths (fnsave at depth 0, call the
+/// handler, frstor) and _adj_fprem (fnstenv to read the tags, fldenv).
 fn is_fpu_state_image(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
@@ -714,7 +717,12 @@ impl Analysis for FpuDepth<'_> {
         for (k, instr) in block.iter().enumerate() {
             let m = instr.iced.mnemonic();
             if is_fpu_state_image(m) {
-                return Err(reject(cfg, instr, d, "x87 state image (fnsave, fldenv...)"));
+                // fnsave empties the stack; the restores are assumed to bring back the depth
+                // they are at (fpu.rs checks it).
+                if matches!(m, Mnemonic::Fnsave | Mnemonic::Fsave) {
+                    d = 0;
+                }
+                continue;
             }
             match instr.iced.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
@@ -1017,7 +1025,7 @@ impl<'a> CodeGen<'a> {
     }
 
     /// Move the statically mapped x87 stack (depth d) onto the dynamic stack in ctx.
-    fn fpu_to_ctx(d: usize) -> String {
+    pub(super) fn fpu_to_ctx(d: usize) -> String {
         (0..d)
             .map(|k| format!("ctx.cpu.fpu.push(f{k});"))
             .collect::<Vec<_>>()
@@ -1025,7 +1033,7 @@ impl<'a> CodeGen<'a> {
     }
 
     /// Take d values off the dynamic stack in ctx into the statically mapped locals.
-    fn fpu_from_ctx(d: usize) -> String {
+    pub(super) fn fpu_from_ctx(d: usize) -> String {
         (0..d)
             .rev()
             .map(|k| format!("f{k} = ctx.cpu.fpu.get(0); ctx.cpu.fpu.pop();"))

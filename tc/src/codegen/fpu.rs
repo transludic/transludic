@@ -442,27 +442,50 @@ impl<'a> CodeGen<'a> {
                 }
             }
 
-            // The environment and state images (runtime fpu.rs), on the dynamic x87 state:
-            // functions using them never get a static stack plan (func.rs). The 16-bit operand
-            // size forms (66 prefix) store the 14/94-byte formats.
-            Fnstenv | Fstenv | Fldenv | Fnsave | Fsave | Frstor => {
-                let name = match instr.mnemonic() {
-                    Fnstenv | Fstenv => "fnstenv",
-                    Fldenv => "fldenv",
-                    Fnsave | Fsave => "fnsave",
-                    _ => "frstor",
+            // The environment and state images (runtime fpu.rs), on the x87 state in ctx. In a
+            // function with a static stack plan, the mapped values and the condition codes (a
+            // local there) go to ctx for the call and come back after; fnsave leaves the stack
+            // empty, and a restore must bring back the depth the plan has there (func.rs), which
+            // is checked. The 16-bit operand size forms (66 prefix) store the 14/94-byte formats.
+            // fxsave/fxrstor's REX.W forms differ only in FIP/FDP's width, which are stored as 0.
+            Fnstenv | Fstenv | Fldenv | Fnsave | Fsave | Frstor | Fxsave | Fxsave64 | Fxrstor
+            | Fxrstor64 => {
+                let (name, wide) = match instr.mnemonic() {
+                    Fnstenv | Fstenv => ("fnstenv", true),
+                    Fldenv => ("fldenv", true),
+                    Fnsave | Fsave => ("fnsave", true),
+                    Frstor => ("frstor", true),
+                    Fxsave | Fxsave64 => ("fxsave", false),
+                    _ => ("fxrstor", false),
                 };
-                let wide = matches!(instr.memory_size().size(), 28 | 108);
-                self.line(format!("ctx.{name}({}, {wide});", self.gen_addr(instr)));
-            }
-
-            // fxsave/fxrstor: the 512-byte x87/MMX/SSE image (runtime fpu.rs), also on the dynamic
-            // state. The REX.W forms differ only in FIP/FDP's width, which are stored as 0.
-            Fxsave | Fxsave64 => {
-                self.line(format!("ctx.fxsave({});", self.gen_addr(instr)));
-            }
-            Fxrstor | Fxrstor64 => {
-                self.line(format!("ctx.fxrstor({});", self.gen_addr(instr)));
+                let args = if wide {
+                    let wide = matches!(instr.memory_size().size(), 28 | 108);
+                    format!("{}, {wide}", self.gen_addr(instr))
+                } else {
+                    self.gen_addr(instr)
+                };
+                let depth = self.fpu_depth.get();
+                // (Spelled so that function mode's renaming of ctx.cpu.fpu.cc to the local fcc
+                // leaves these alone.)
+                if let Some(d) = depth {
+                    self.line("{ let fpu = &mut ctx.cpu.fpu; fpu.cc = fcc; }");
+                    self.line(Self::fpu_to_ctx(d));
+                }
+                self.line(format!("ctx.{name}({args});"));
+                if let Some(d) = depth {
+                    self.line("fcc = { let fpu = &ctx.cpu.fpu; fpu.cc };");
+                    if name == "fnsave" {
+                        self.fpu_depth.set(Some(0));
+                    } else {
+                        if matches!(name, "fldenv" | "frstor" | "fxrstor") {
+                            self.line(format!(
+                                "if ctx.cpu.fpu.st_top != {} {{ fpu_image_depth(); }}",
+                                8 - d
+                            ));
+                        }
+                        self.line(Self::fpu_from_ctx(d));
+                    }
+                }
             }
 
             Fnstcw => {

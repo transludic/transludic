@@ -281,6 +281,14 @@ pub fn fpu_stack_underflow() -> f64 {
     f64::NAN
 }
 
+/// Function-mode code with a statically mapped x87 stack restored a state image (frstor,
+/// fldenv, fxrstor) whose stack depth isn't the one tc's plan has there.
+#[cold]
+#[inline(never)]
+pub fn fpu_image_depth() {
+    log::error!("x87 state image restored another stack depth in statically mapped code");
+}
+
 #[cold]
 #[inline(never)]
 pub fn fpu_stack_overflow() {

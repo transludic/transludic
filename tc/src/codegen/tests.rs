@@ -6,6 +6,11 @@ use crate::{Instr, Module, State, WindowsModule};
 /// The text tc generates for the instruction in `bytes`, decoded as 32-bit code at 0x1000 in a
 /// Windows module, block mode, translated with --sse.
 fn gen32(bytes: &[u8]) -> String {
+    gen32_fpu(bytes, None)
+}
+
+/// gen32 with function mode's statically known x87 stack depth `depth` (None: dynamic).
+fn gen32_fpu(bytes: &[u8], depth: Option<usize>) -> String {
     super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
     let state = State {
         module: Module::Windows(WindowsModule {
@@ -15,6 +20,7 @@ fn gen32(bytes: &[u8]) -> String {
         ..Default::default()
     };
     let mut cg = CodeGen::new(&state, false, false, false);
+    cg.fpu_depth.set(depth);
     let iced =
         iced_x86::Decoder::with_ip(32, bytes, 0x1000, iced_x86::DecoderOptions::NONE).decode();
     assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
@@ -114,4 +120,32 @@ fn fxsave_fxrstor() {
     assert!(save.starts_with("ctx.fxsave("), "{save}");
     let restore = gen32(&[0x0f, 0xae, 0x08]);
     assert!(restore.starts_with("ctx.fxrstor("), "{restore}");
+}
+
+#[test]
+fn fpu_state_images_with_a_static_stack() {
+    // In a statically mapped function: the condition codes (a local there) and the mapped
+    // values go to ctx and back.
+    let save = gen32_fpu(&[0xdd, 0x30], Some(0));
+    let lines: Vec<&str> = save.lines().map(str::trim).collect();
+    assert_eq!(lines[0], "{ let fpu = &mut ctx.cpu.fpu; fpu.cc = fcc; }");
+    assert!(lines[2].starts_with("ctx.fnsave("), "{save}");
+    assert_eq!(lines[3], "fcc = { let fpu = &ctx.cpu.fpu; fpu.cc };");
+    // fnstenv at depth 2 (_adj_fprem): both values to ctx, and back.
+    let env = gen32_fpu(&[0xd9, 0x34, 0x24], Some(2));
+    assert!(
+        env.contains("ctx.cpu.fpu.push(f0); ctx.cpu.fpu.push(f1);"),
+        "{env}"
+    );
+    assert!(
+        env.contains("f1 = ctx.cpu.fpu.get(0); ctx.cpu.fpu.pop(); f0 = ctx.cpu.fpu.get(0);"),
+        "{env}"
+    );
+    // A restore checks it brought back the plan's depth.
+    let restore = gen32_fpu(&[0xd9, 0x24, 0x24], Some(2));
+    assert!(
+        restore.contains("if ctx.cpu.fpu.st_top != 6 { fpu_image_depth(); }"),
+        "{restore}"
+    );
+    assert!(!gen32(&[0xdd, 0x20]).contains("fcc"));
 }
