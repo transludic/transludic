@@ -839,6 +839,7 @@ pub fn unlock_surface(this: u32) -> u32 {
 /// Present a render target (Flip, or a Blt to the primary surface).
 pub fn present(ctx: &mut Context, rt: u32) {
     crate::memstat::tick(ctx);
+    crate::idle::progress(crate::idle::Progress::Frame);
     let obj = surf(rt).map_or(rt, |s| s.obj);
     let mut st = d3d9::lock();
     let frame = backend::present(ctx, &mut st, obj);
