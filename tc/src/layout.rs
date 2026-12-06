@@ -33,7 +33,8 @@ pub fn is_intrinsic(dll: &str, func: &str) -> bool {
 pub struct LayoutModule {
     pub file: String,
     pub win_path: String,
-    /// Lowercased file name without extension, as import tables name it.
+    /// Lowercased file name without extension, as import tables name it (an exe whose name a
+    /// DLL of the program shares: <stem>_exe).
     pub stem: String,
     pub base: u32,
     pub size: u32,
@@ -343,6 +344,12 @@ impl Layout {
         }
         if modules.is_empty() {
             anyhow::bail!("{path}: no modules");
+        }
+        // An exe and a DLL may share a name (the Deus Ex demo's DeusEx.exe and DeusEx.dll). Import
+        // tables name DLLs, so the DLL keeps the stem and the exe becomes <stem>_exe (also its
+        // crate's name: deusex-web tools/translate_program.sh does the same).
+        if modules[1..].iter().any(|m| m.stem == modules[0].stem) {
+            modules[0].stem = format!("{}_exe", modules[0].stem);
         }
 
         let mut layout = Layout {

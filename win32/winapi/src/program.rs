@@ -26,25 +26,52 @@ struct Module {
 
 static MODULES: Mutex<Vec<Module>> = Mutex::new(Vec::new());
 
+/// A module's file name as Windows matches it: lowercased, without the path, ".dll" when it has
+/// no extension (a trailing dot means none). The extension counts: the Deus Ex demo has both
+/// DeusEx.exe and DeusEx.dll, and LoadLibrary("DeusEx") is the DLL.
 fn normalize(name: &str) -> String {
-    let name = name
-        .rsplit(['\\', '/'])
+    let name = base_name(name);
+    if let Some(stem) = name.strip_suffix('.') {
+        stem.to_string()
+    } else if name.contains('.') {
+        name
+    } else {
+        format!("{name}.dll")
+    }
+}
+
+/// Lowercased, without the path.
+fn base_name(name: &str) -> String {
+    name.rsplit(['\\', '/'])
         .next()
         .unwrap_or(name)
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+/// The name without a .dll or .exe extension: what tc's module stems (ModuleData::imports) and
+/// split code modules (web/wasm_split.py) go by.
+fn stem(name: &str) -> String {
+    let name = base_name(name);
     match name.rsplit_once('.') {
         Some((stem, "dll" | "exe")) => stem.to_string(),
         _ => name,
     }
 }
 
-/// The translated module with this file name, if the program has one.
+/// The translated module with this file name, if the program has one; else a DLL with this stem
+/// (a name with a dot of its own, as tc's stems may have).
 pub fn find_by_name(name: &str) -> Option<&'static ModuleData> {
     let want = normalize(name);
     let mods = MODULES.lock().unwrap();
     mods.iter()
         .map(|m| m.data)
         .find(|d| normalize(d.name) == want)
+        .or_else(|| {
+            let want = stem(name);
+            mods.iter()
+                .map(|m| m.data)
+                .find(|d| d.is_dll && stem(d.name) == want)
+        })
 }
 
 /// The translated module whose image starts at `base` (an HMODULE).
@@ -105,7 +132,7 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) {
     // On the web its code may be a wasm module of its own: loaded now, in this thread (others
     // load it when they first call into it: split_code). THESEUS_SPLIT_EAGER=0 leaves that to
     // split_code here too (to test it).
-    if let Some(i) = host::code_module_index(&normalize(data.name)) {
+    if let Some(i) = host::code_module_index(&stem(data.name)) {
         if host::env_var("THESEUS_SPLIT_EAGER").as_deref() != Some("0") {
             host::load_code_module(i);
         }
@@ -151,7 +178,7 @@ fn hook_split_code(all: &[&'static ModuleData]) {
     let split: Vec<(u32, u32, usize)> = all
         .iter()
         .filter_map(|m| {
-            host::code_module_index(&normalize(m.name)).map(|i| (m.base, m.base + m.size, i))
+            host::code_module_index(&stem(m.name)).map(|i| (m.base, m.base + m.size, i))
         })
         .collect();
     let (Some(lo), Some(hi)) = (
@@ -349,4 +376,21 @@ static X64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(f
 #[cfg(feature = "x64")]
 pub fn set_x64() {
     X64.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(normalize("C:\\System\\DeusEx.dll"), "deusex.dll");
+        assert_eq!(normalize("DeusEx"), "deusex.dll");
+        assert_eq!(normalize("DEUSEX."), "deusex");
+        assert_eq!(normalize("C:\\System\\DeusEx.exe"), "deusex.exe");
+        assert_eq!(normalize("standard.snp"), "standard.snp");
+        assert_eq!(stem("C:\\System\\Core.dll"), "core");
+        assert_eq!(stem("C:\\StarCraft\\battle.snp"), "battle.snp");
+        assert_eq!(stem("M00.DLL"), "m00");
+    }
 }
