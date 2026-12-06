@@ -509,6 +509,12 @@ impl Gpu {
         }
         self.rec
             .call(Op::DrawIndexed, &[r.indices.len() as u32, 1, 0, 0, header]);
+        // The draws that follow were set up with the run's index buffer (their set_ib saw it
+        // bound): bind it again.
+        if let Some(ib) = r.key.ib {
+            self.rec.call(Op::SetIndexBuffer, &[ib.0, ib.1, ib.2]);
+            self.cur.ib = Some(ib);
+        }
         if let Some(s) = self.stats.as_mut() {
             s.calls += 1;
             s.merged += r.draws.len() as u64;
@@ -1408,8 +1414,8 @@ impl Gpu {
 
     fn set_vb(&mut self, slot: usize, h: H, offset: u32) {
         if self.cur.vbs[slot] != Some((h, offset)) {
-            self.rec
-                .call(Op::SetVertexBuffer, &[slot as u32, h, offset]);
+            // (Through emit: a pending merged run draws with the buffers it was gathered with.)
+            self.emit(Op::SetVertexBuffer, &[slot as u32, h, offset]);
             self.cur.vbs[slot] = Some((h, offset));
             if let Some(s) = self.stats.as_mut() {
                 s.vbs += 1;
@@ -1967,8 +1973,6 @@ impl Gpu {
             && d.indexed.is_some_and(|(_, _, num)| num != 0)
             && base_vertex >= 0;
         if mergeable {
-            let (_, min, num) = d.indexed.unwrap();
-            let first_vertex = base_vertex as u32 + min;
             let key = RunKey {
                 targets: self.cur.targets,
                 pipeline: self.cur.pipeline,
@@ -1984,6 +1988,21 @@ impl Gpu {
             let ib = &st.objects[&st.indices];
             let isz = if wide { 4 } else { 2 };
             let src = &ctx.memory[ib.data + first_index * isz..][..(count * isz) as usize];
+            // The vertices it reads, from its indices (the declared range may be loose): a run's
+            // draws read increasing, disjoint ranges, which the vertex stage tells apart.
+            let abs: Vec<u32> = src
+                .chunks_exact(isz as usize)
+                .map(|c| {
+                    let v = if wide {
+                        u32::from_le_bytes(c.try_into().unwrap())
+                    } else {
+                        u16::from_le_bytes(c.try_into().unwrap()) as u32
+                    };
+                    v.wrapping_add(base_vertex as u32)
+                })
+                .collect();
+            let first_vertex = abs.iter().copied().min().unwrap_or(0);
+            let last = abs.iter().copied().max().unwrap_or(0);
             let fits = self.run.as_ref().is_some_and(|r| {
                 r.key == key && first_vertex >= r.end && r.indices.len() + count as usize <= 1 << 18
             });
@@ -1997,17 +2016,10 @@ impl Gpu {
                 });
             }
             let r = self.run.as_mut().unwrap();
-            for c in src.chunks_exact(isz as usize) {
-                let v = if wide {
-                    u32::from_le_bytes(c.try_into().unwrap())
-                } else {
-                    u16::from_le_bytes(c.try_into().unwrap()) as u32
-                };
-                r.indices.push(v.wrapping_add(base_vertex as u32));
-            }
+            r.indices.extend_from_slice(&abs);
             r.draws
                 .push((count, first_index, base_vertex, first_vertex, did));
-            r.end = first_vertex + num;
+            r.end = last + 1;
             return;
         }
         if let Some(s) = self.stats.as_mut() {
