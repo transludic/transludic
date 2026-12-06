@@ -108,3 +108,23 @@ pub fn SetStretchBltMode(_ctx: &mut Context, _hdc: HDC, _mode: i32) -> i32 {
 pub fn GetSystemPaletteUse(_ctx: &mut Context, _hdc: HDC) -> u32 {
     1
 }
+
+/// The display has no system palette (it is true color): the previous use, SYSPAL_STATIC.
+#[win32_derive::dllexport]
+pub fn SetSystemPaletteUse(_ctx: &mut Context, _hdc: HDC, _use: u32) -> u32 {
+    1
+}
+
+/// A DIB section's color table (8-bit palettized drawing): accepted; DIB sections here keep
+/// the colors they were made with. Returns the number of entries set.
+#[win32_derive::dllexport]
+pub fn SetDIBColorTable(
+    _ctx: &mut Context,
+    _hdc: HDC,
+    _iStart: u32,
+    cEntries: u32,
+    _prgbq: u32,
+) -> u32 {
+    log::debug!("SetDIBColorTable: {cEntries} entries (ignored)");
+    cEntries
+}

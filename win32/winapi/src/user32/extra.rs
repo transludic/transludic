@@ -289,3 +289,51 @@ pub fn RegisterHotKey(
 pub fn UnregisterHotKey(_ctx: &mut Context, _hWnd: HWND, _id: i32) -> bool {
     true
 }
+
+/// GetKeyboardType: an IBM enhanced (101/102-key) keyboard (type 4, 12 function keys).
+#[win32_derive::dllexport]
+pub fn GetKeyboardType(_ctx: &mut Context, nTypeFlag: i32) -> i32 {
+    match nTypeFlag {
+        0 => 4,
+        2 => 12,
+        _ => 0,
+    }
+}
+
+/// Menus aren't shown: destroying one succeeds.
+#[win32_derive::dllexport]
+pub fn DestroyMenu(_ctx: &mut Context, _hMenu: u32) -> bool {
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn SetRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
+    if lprc.addr == 0 {
+        return false;
+    }
+    ctx.memory.write::<[i32; 4]>(lprc.addr, [0; 4]);
+    true
+}
+
+/// There is no help viewer.
+#[win32_derive::dllexport]
+pub fn WinHelpA(
+    _ctx: &mut Context,
+    _hWndMain: HWND,
+    _lpszHelp: u32,
+    _uCommand: u32,
+    _dwData: u32,
+) -> bool {
+    false
+}
+
+/// The system colors don't show anywhere (no window chrome): accepted.
+#[win32_derive::dllexport]
+pub fn SetSysColors(
+    _ctx: &mut Context,
+    _cElements: i32,
+    _lpaElements: u32,
+    _lpaRgbValues: u32,
+) -> bool {
+    true
+}

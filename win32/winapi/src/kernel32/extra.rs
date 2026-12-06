@@ -786,3 +786,132 @@ pub fn SetThreadLocale(_ctx: &mut Context, Locale: u32) -> bool {
 pub fn GetProfileIntA(_ctx: &mut Context, _lpAppName: u32, _lpKeyName: u32, nDefault: i32) -> i32 {
     nDefault
 }
+
+/// An INI file's value: `[app]` sections and `key=value` lines, case-insensitive (a missing
+/// file or key: None). The file name is a guest path (a bare name means the Windows directory
+/// on Windows; here, the current directory).
+fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
+    let data = host::fs::read(super::resolve_path(file)).ok()?;
+    let text = String::from_utf8_lossy(&data);
+    let mut in_app = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(sec) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_app = sec.trim().eq_ignore_ascii_case(app);
+        } else if in_app
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+/// GetPrivateProfileStringA for one value (enumerating sections or keys with a null name gives
+/// an empty list).
+#[win32_derive::dllexport]
+pub fn GetPrivateProfileStringA(
+    ctx: &mut Context,
+    lpAppName: u32,
+    lpKeyName: u32,
+    lpDefault: u32,
+    lpReturnedString: u32,
+    nSize: u32,
+    lpFileName: u32,
+) -> u32 {
+    if nSize == 0 {
+        return 0;
+    }
+    let file = ctx.memory.read_str(lpFileName);
+    let value = if lpAppName != 0 && lpKeyName != 0 {
+        let (app, key) = (
+            ctx.memory.read_str(lpAppName),
+            ctx.memory.read_str(lpKeyName),
+        );
+        let v = profile_value(&file, &app, &key);
+        log::debug!("GetPrivateProfileString({file}, [{app}] {key}) = {v:?}");
+        v
+    } else {
+        // Section or key lists: none (a double-NUL-terminated empty list).
+        ctx.memory.write::<u16>(lpReturnedString, 0);
+        return 0;
+    };
+    let value = value.unwrap_or_else(|| {
+        if lpDefault != 0 {
+            ctx.memory.read_str(lpDefault)
+        } else {
+            String::new()
+        }
+    });
+    let n = value.len().min(nSize as usize - 1);
+    ctx.memory[lpReturnedString..][..n].copy_from_slice(&value.as_bytes()[..n]);
+    ctx.memory.write::<u8>(lpReturnedString + n as u32, 0);
+    n as u32
+}
+
+#[win32_derive::dllexport]
+pub fn GetPrivateProfileIntA(
+    ctx: &mut Context,
+    lpAppName: u32,
+    lpKeyName: u32,
+    nDefault: i32,
+    lpFileName: u32,
+) -> i32 {
+    let file = ctx.memory.read_str(lpFileName);
+    let (app, key) = (
+        ctx.memory.read_str(lpAppName),
+        ctx.memory.read_str(lpKeyName),
+    );
+    profile_value(&file, &app, &key)
+        .and_then(|v| {
+            let digits: String = v
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            digits.parse().ok()
+        })
+        .unwrap_or(nDefault)
+}
+
+/// Other programs aren't run: a failure (ERROR_FILE_NOT_FOUND, below 32).
+#[win32_derive::dllexport]
+pub fn WinExec(ctx: &mut Context, lpCmdLine: u32, _uCmdShow: u32) -> u32 {
+    log::warn!("WinExec({:?}): not run", ctx.memory.read_str(lpCmdLine));
+    2
+}
+
+/// A breakpoint with no debugger attached: logged, and execution goes on.
+#[win32_derive::dllexport]
+pub fn DebugBreak(_ctx: &mut Context) -> u32 {
+    log::warn!("DebugBreak");
+    0
+}
+
+/// There is no console input: no events.
+#[win32_derive::dllexport]
+pub fn ReadConsoleInputA(
+    ctx: &mut Context,
+    _hConsoleInput: u32,
+    _lpBuffer: u32,
+    _nLength: u32,
+    lpNumberOfEventsRead: u32,
+) -> bool {
+    if lpNumberOfEventsRead != 0 {
+        ctx.memory.write::<u32>(lpNumberOfEventsRead, 0);
+    }
+    false
+}
+
+/// The program ends with a message (logged, as a crash is reported).
+#[win32_derive::dllexport]
+pub fn FatalAppExitA(ctx: &mut Context, _uAction: u32, lpMessageText: u32) -> u32 {
+    let msg = if lpMessageText != 0 {
+        ctx.memory.read_str(lpMessageText)
+    } else {
+        String::new()
+    };
+    log::error!("FatalAppExit: {msg}");
+    crate::crash::report_exit(1);
+    std::process::exit(1);
+}

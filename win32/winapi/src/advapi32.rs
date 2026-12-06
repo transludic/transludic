@@ -176,6 +176,23 @@ mod registry {
         })
     }
 
+    /// Delete `sub` under `parent` with its values (in memory, see create); false if it
+    /// doesn't exist or has subkeys (RegDeleteKey deletes leaves only).
+    pub fn delete(parent: HKEY, sub: &str) -> bool {
+        with(|r| {
+            let Some(base) = r.path(parent) else {
+                return false;
+            };
+            let sub = sub.trim_matches('\\').to_ascii_lowercase();
+            let path = format!("{base}\\{sub}");
+            let prefix = format!("{path}\\");
+            if r.keys.keys().any(|k| k.starts_with(&prefix)) {
+                return false;
+            }
+            r.keys.remove(&path).is_some()
+        })
+    }
+
     /// Set a value of an opened key (in memory, see create); false for an unknown handle.
     pub fn set_value(key: HKEY, name: &str, ty: u32, data: Vec<u8>) -> bool {
         with(|r| {
@@ -564,6 +581,21 @@ pub fn RegCreateKeyExA(
             .write::<u32>(lpdwDisposition, if existed { 2 } else { 1 });
     }
     0
+}
+
+/// Delete a key (in memory for the run, as created keys are; see registry::create).
+#[win32_derive::dllexport]
+pub fn RegDeleteKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32) -> u32 /* WIN32_ERROR */ {
+    let sub = if lpSubKey == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpSubKey)
+    };
+    if registry::delete(hKey, &sub) {
+        0
+    } else {
+        ERROR_FILE_NOT_FOUND
+    }
 }
 
 #[win32_derive::dllexport]
