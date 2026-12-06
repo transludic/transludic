@@ -207,6 +207,10 @@ struct Buffer {
     ahead: f64,
     trace: Trace,
     written: Written,
+    /// For the test bots' `audio` report (bot_report): Plays since creation (never reset), and
+    /// the virtual time of its creation.
+    plays_total: u32,
+    created_ms: u64,
 }
 
 impl Buffer {
@@ -589,6 +593,48 @@ static STALLED_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 /// Chunks the mixer thread mixed (THESEUS_DSOUND_STATS).
 static MIXER_CHUNKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Buffers released since the test bots' last `audio` report (bot_report).
+static RELEASED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn buffer_json(id: u32, b: &Buffer, released: bool) -> String {
+    format!(
+        "{{\"id\":{id},\"size\":{},\"rate\":{},\"ch\":{},\"bits\":{},\"flags\":{},\"primary\":{},\"playing\":{},\"looping\":{},\"vol\":{},\"pan\":{},\"plays\":{},\"created_ms\":{},\"written\":{},\"hash\":\"{:08x}\",\"released\":{released}}}",
+        b.size,
+        b.format.rate,
+        b.format.channels,
+        b.format.bits,
+        b.caps_flags.bits(),
+        b.primary,
+        b.playing,
+        b.looping,
+        b.volume,
+        b.pan,
+        b.plays_total,
+        b.created_ms,
+        b.written.bytes,
+        b.written.hash
+    )
+}
+
+/// The test bots' `audio` command (bot.rs): every live buffer, and those released since the
+/// last report. Counters are totals since each buffer's creation (the controller diffs them);
+/// `hash` is the FNV-1a hash of the first 256 KiB written to it (see `Written`).
+pub fn bot_report() -> String {
+    let mut items: Vec<String> = std::mem::take(&mut *RELEASED.lock().unwrap());
+    if let Some(state) = STATE.lock().unwrap().as_ref() {
+        let mut ids: Vec<u32> = state.buffers.keys().copied().collect();
+        ids.sort();
+        for id in ids {
+            items.push(buffer_json(id, &state.buffers[&id], false));
+        }
+    }
+    format!(
+        "{{\"vms\":{},\"buffers\":[{}]}}",
+        host::vclock::elapsed_ns() / 1_000_000,
+        items.join(",")
+    )
+}
+
 /// THESEUS_DSOUND_TRACE: every 2 s, each buffer that played, locked or mixed since the last.
 fn trace_report(state: &mut State) {
     static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -950,6 +996,8 @@ pub mod IDirectSound {
                 ahead: 0.0,
                 trace: Trace::default(),
                 written: Written::default(),
+                plays_total: 0,
+                created_ms: host::vclock::elapsed_ns() / 1_000_000,
             },
         );
         drop(state);
@@ -1010,6 +1058,8 @@ pub mod IDirectSound {
             ahead: 0.0,
             trace: Trace::default(),
             written: Written::default(),
+            plays_total: 0,
+            created_ms: host::vclock::elapsed_ns() / 1_000_000,
         };
         state.buffers.insert(addr, duplicate);
         drop(state);
@@ -1117,6 +1167,12 @@ pub mod IDirectSoundBuffer {
             }
         }
         if let Some(buffer) = state.buffers.remove(&this) {
+            if crate::bot::on() {
+                let mut released = RELEASED.lock().unwrap();
+                if released.len() < 256 {
+                    released.push(buffer_json(this, &buffer, true));
+                }
+            }
             if tracing() && buffer.size > 32 {
                 trace_line(format!(
                     "dsound trace {this:#x}: released, {} B {} Hz, {}, mixed {:.0} frames since Play, ahead {:.0}, written {} B, first 256 KiB hash {:08x}",
@@ -1369,7 +1425,7 @@ pub mod IDirectSoundBuffer {
         pvAudioPtr2: u32,
         dwAudioBytes2: u32,
     ) -> u32 {
-        if tracing() {
+        if tracing() || crate::bot::on() {
             let mut state = lock();
             if let Some(b) = state.buffers.get_mut(&this) {
                 for (p, n) in [(pvAudioPtr1, dwAudioBytes1), (pvAudioPtr2, dwAudioBytes2)] {
@@ -1421,6 +1477,7 @@ pub mod IDirectSoundBuffer {
         // stopped exactly at its end has nothing left to resume, so start it
         // over instead of playing nothing.
         buffer.trace.plays += 1;
+        buffer.plays_total += 1;
         if tracing() && buffer.size > 32 {
             let (size, rate, flags, was) = (
                 buffer.size,

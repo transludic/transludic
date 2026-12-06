@@ -15,6 +15,10 @@
 //! - `shot <path>`: write the next step's last frame to <path> (PPM)
 //! - `snapshot` (a running process): fork a frozen copy; replies `{"pid":..}`
 //! - `fork` (a frozen copy): fork a running copy; replies `{"pid":..}`
+//! - `mem <addr> <len>`, `scan ...`: guest memory reads and a cheat finder's scan (see `Scan`)
+//! - `threads`: each guest thread's last winapi call, whether it is inside it, and its state
+//! - `audio`: the DirectSound buffers (dsound.rs `bot_report`) and those released since the
+//!   last `audio`
 //! - `quit`; end of file ends the process too.
 //!
 //! Messages to the controller: one JSON line, followed by `bin` bytes when it says so.
@@ -213,6 +217,91 @@ impl Scan {
 }
 
 static SCAN: Mutex<Option<Scan>> = Mutex::new(None);
+
+/// Per guest thread (by id, the first `CALL_SLOTS`): its last winapi call (the dllexport
+/// wrapper's name static), where it was called from, whether the thread is inside it, how many
+/// calls it made and the virtual time of the last one. Atomics, written by the thread itself:
+/// one relaxed store each per call, only with the bots on.
+const CALL_SLOTS: usize = 1024;
+struct CallSlot {
+    name: AtomicUsize,
+    ret: std::sync::atomic::AtomicU32,
+    inside: AtomicBool,
+    calls: AtomicU64,
+    vms: AtomicU64,
+}
+static CALLS: [CallSlot; CALL_SLOTS] = [const {
+    CallSlot {
+        name: AtomicUsize::new(0),
+        ret: std::sync::atomic::AtomicU32::new(0),
+        inside: AtomicBool::new(false),
+        calls: AtomicU64::new(0),
+        vms: AtomicU64::new(0),
+    }
+}; CALL_SLOTS];
+
+/// A winapi builtin is called (win32-derive's wrapper, with the bots on).
+#[inline]
+pub fn note_call(thread: u32, name: &'static &'static str, ret: u32) {
+    let Some(s) = CALLS.get(thread as usize) else {
+        return;
+    };
+    s.name
+        .store(name as *const &str as usize, Ordering::Relaxed);
+    s.ret.store(ret, Ordering::Relaxed);
+    s.inside.store(true, Ordering::Relaxed);
+    s.calls.fetch_add(1, Ordering::Relaxed);
+    s.vms
+        .store(host::vclock::elapsed_ns() / 1_000_000, Ordering::Relaxed);
+}
+
+/// The builtin `note_call` noted returned.
+#[inline]
+pub fn note_return(thread: u32) {
+    if let Some(s) = CALLS.get(thread as usize) {
+        s.inside.store(false, Ordering::Relaxed);
+    }
+}
+
+/// `threads`: `{"threads":[{"id","call","ret","inside","calls","vms","state"}..]}`.
+fn threads_json() -> String {
+    // kernel32's thread objects: ended (exit code) and suspend counts.
+    let mut known: HashMap<u32, (Option<u32>, u32)> = HashMap::new();
+    for (_, o) in crate::kernel32::lock().objects.iter() {
+        if let crate::kernel32::Object::Thread(t) = o {
+            known.insert(t.id, (t.exit_code, t.suspend));
+        }
+    }
+    let mut items = Vec::new();
+    for (id, s) in CALLS.iter().enumerate() {
+        let calls = s.calls.load(Ordering::Relaxed);
+        let obj = known.get(&(id as u32)).copied();
+        if calls == 0 && obj.is_none() {
+            continue;
+        }
+        let p = s.name.load(Ordering::Relaxed);
+        // Safety: `note_call` stores the address of a `&'static str` static.
+        let name = if p == 0 {
+            ""
+        } else {
+            unsafe { *(p as *const &'static str) }
+        };
+        let inside = s.inside.load(Ordering::Relaxed);
+        let state = match obj {
+            Some((Some(code), _)) => format!("ended {code}"),
+            Some((None, n)) if n > 0 => format!("suspended {n}"),
+            _ if inside => "in call".to_string(),
+            _ => "guest code".to_string(),
+        };
+        items.push(format!(
+            "{{\"id\":{id},\"call\":{},\"ret\":{},\"inside\":{inside},\"calls\":{calls},\"vms\":{},\"state\":\"{state}\"}}",
+            crate::crash::json_str(name, 200),
+            s.ret.load(Ordering::Relaxed),
+            s.vms.load(Ordering::Relaxed)
+        ));
+    }
+    format!("{{\"threads\":[{}]}}", items.join(","))
+}
 /// The coverage arrays (runtime::coverage_modules), in the order hello lists them.
 static MODULES: std::sync::OnceLock<Vec<runtime::CoverageModule>> = std::sync::OnceLock::new();
 static STUBS: Mutex<Option<HashMap<&'static str, u64>>> = Mutex::new(None);
@@ -429,6 +518,14 @@ impl Bot {
                     };
                     drop(scan);
                     self.send(&reply, &[]);
+                }
+                "threads" => {
+                    let json = threads_json();
+                    self.send(&json, &[]);
+                }
+                "audio" => {
+                    let json = crate::dsound::bot_report();
+                    self.send(&json, &[]);
                 }
                 "quit" => unsafe { libc::_exit(0) },
                 _ => self.send("{\"error\":\"unknown command\"}", &[]),
