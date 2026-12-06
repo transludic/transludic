@@ -82,3 +82,28 @@ fn pusha_16_bit() {
     assert_eq!(gen32(&[0x66, 0x61]), "ctx.popaw();");
     assert_eq!(gen32(&[0x60]), "ctx.pushad();");
 }
+
+#[test]
+fn fpu_state_images() {
+    // fnsave [eax] / frstor [eax] / fnstenv [eax] / fldenv [eax]: runtime calls on the dynamic
+    // x87 state, with the 16-bit formats under a 66 prefix.
+    for (bytes, call) in [
+        (&[0xdd, 0x30][..], "ctx.fnsave("),
+        (&[0xdd, 0x20][..], "ctx.frstor("),
+        (&[0xd9, 0x30][..], "ctx.fnstenv("),
+        (&[0xd9, 0x20][..], "ctx.fldenv("),
+    ] {
+        let wide = gen32(bytes);
+        assert!(
+            wide.starts_with(call) && wide.ends_with(", true);"),
+            "{wide}"
+        );
+        let mut short = vec![0x66];
+        short.extend(bytes);
+        let short = gen32(&short);
+        assert!(
+            short.starts_with(call) && short.ends_with(", false);"),
+            "{short}"
+        );
+    }
+}

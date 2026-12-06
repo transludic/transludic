@@ -483,6 +483,23 @@ fn is_fpu_control(m: Mnemonic) -> bool {
     )
 }
 
+/// x87 state images (fnsave, fnstenv...): the runtime implements them on the dynamic x87 and
+/// MMX state in ctx, so a function using one keeps both there (no static stack plan, no MMX
+/// locals). fldenv/frstor set TOP from memory, which no static plan could follow.
+fn is_fpu_state_image(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(m, Fnsave | Fsave | Frstor | Fnstenv | Fstenv | Fldenv)
+}
+
+fn uses_fpu_state_image(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
+    f.blocks.iter().any(|b| {
+        instrs(&blocks[b])
+            .unwrap()
+            .iter()
+            .any(|i| is_fpu_state_image(i.iced.mnemonic()))
+    })
+}
+
 fn is_fpu(instr: &iced_x86::Instruction) -> bool {
     let n = mnemonic_name(instr.mnemonic());
     n.starts_with('F') && !is_fpu_control(instr.mnemonic())
@@ -612,6 +629,9 @@ fn function_has_fpu(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
 }
 
 fn function_has_mmx(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
+    if uses_fpu_state_image(f, blocks) {
+        return false;
+    }
     f.blocks.iter().any(|b| {
         instrs(&blocks[b]).unwrap().iter().any(|i| {
             (0..i.iced.op_count())
@@ -681,6 +701,9 @@ impl Analysis for FpuDepth<'_> {
         let mut d = *depth as i32;
         for (k, instr) in block.iter().enumerate() {
             let m = instr.iced.mnemonic();
+            if is_fpu_state_image(m) {
+                return Err(reject(cfg, instr, d, "x87 state image (fnsave, fldenv...)"));
+            }
             match instr.iced.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
                     let thunk_hint = match near_target(&instr.iced).map(|t| resolve_call(blocks, t))

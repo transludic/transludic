@@ -327,13 +327,8 @@ pub fn pop64(regs: &mut crate::Regs64, memory: &crate::Memory) -> u64 {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use crate::{CPU, Context, Memory};
-
-    /// A context with 64 KB of guest memory, for tests of the Context methods.
-    pub(crate) fn context() -> Context {
-        Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[])
-    }
+mod tests {
+    use crate::test_context as context;
 
     #[test]
     fn pushaw_popaw() {

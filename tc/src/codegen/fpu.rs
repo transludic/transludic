@@ -442,6 +442,20 @@ impl<'a> CodeGen<'a> {
                 }
             }
 
+            // The environment and state images (runtime fpu.rs), on the dynamic x87 state:
+            // functions using them never get a static stack plan (func.rs). The 16-bit operand
+            // size forms (66 prefix) store the 14/94-byte formats.
+            Fnstenv | Fstenv | Fldenv | Fnsave | Fsave | Frstor => {
+                let name = match instr.mnemonic() {
+                    Fnstenv | Fstenv => "fnstenv",
+                    Fldenv => "fldenv",
+                    Fnsave | Fsave => "fnsave",
+                    _ => "frstor",
+                };
+                let wide = matches!(instr.memory_size().size(), 28 | 108);
+                self.line(format!("ctx.{name}({}, {wide});", self.gen_addr(instr)));
+            }
+
             Fnstcw => {
                 assert_eq!(instr.op_count(), 1);
                 self.line(self.set_op(instr, 0, "ctx.cpu.fpu.control".into()));

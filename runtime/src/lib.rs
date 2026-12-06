@@ -337,3 +337,9 @@ fn abi_violation(ip: u32, before: [u32; 4], after: [u32; 4]) {
         eprintln!("abi: call at {ip:#x} changed {changed:?}");
     }
 }
+
+/// A context with 64 KB of guest memory, for tests of the Context methods.
+#[cfg(test)]
+pub(crate) fn test_context() -> Context {
+    Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[])
+}
