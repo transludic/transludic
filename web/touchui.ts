@@ -35,7 +35,7 @@
 // A Keyboard chip brings up the soft keyboard (a hidden text field) and types what it sends as
 // the program's keys: names (Deus Ex's save names), codes on keypads, the console.
 
-import { FRAMES, framesShown, pressHeld } from "./frames.js";
+import { FRAMES, framesAwaited, framesShown, pressHeld } from "./frames.js";
 import { HOSTED, SHIP_DUKE, SHIP_UT } from "./config.js";
 import type { PadAction, PadSink } from "./gamepad.js";
 
@@ -1016,7 +1016,7 @@ export class TouchControls {
       const held = performance.now() - at;
       const least = Math.max(MIN_PRESS_MS, this.layout.press ?? 0);
       const frame = this.pressedFrame.get(id) ?? 0;
-      if (held < least || (framesShown() - frame < FRAMES && held < 2000)) {
+      if (held < least || (framesShown() - frame < FRAMES && framesAwaited() && held < 2000)) {
         void pressHeld(frame, at, least).then(() => this.act(action, false));
         return;
       }

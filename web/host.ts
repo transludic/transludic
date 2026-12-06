@@ -8,7 +8,7 @@ import { TouchControls, touchLayoutFor, touchSettings } from "./touchui.js";
 import { renderScale, watchScale } from "./renderscale.js";
 import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
-import { framesShown, pressHeld } from "./frames.js";
+import { frameShown, framesShown, pressHeld } from "./frames.js";
 import { WakeLock } from "./wakelock.js";
 import { Telemetry } from "./telemetry.js";
 import { TestRun } from "./testrun.js";
@@ -795,6 +795,7 @@ class Host implements exe.WasmHost {
       draw2d(this.window_!, surface, this.big);
     }
     this.renderStats.frames++;
+    frameShown();
     this.renderStats.workerMs += workerMs ?? 0;
     if (this.renderStats.frames === 1) {
       console.log(`first frame (2D) at ${Math.round(performance.now())} ms`);
@@ -1065,6 +1066,7 @@ class Host implements exe.WasmHost {
       if (frame) this.onFrame?.(workerMs);
       // For test harnesses: GL frames run (renderStats counts 2D ones).
       if (frame) (globalThis as any).glFrames = ((globalThis as any).glFrames ?? 0) + 1;
+      if (frame) frameShown();
       if (GL_STATS) {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {
