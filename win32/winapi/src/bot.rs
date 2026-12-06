@@ -41,8 +41,8 @@ const OBS_W: usize = 64;
 const OBS_H: usize = 48;
 /// Virtual time per presented frame.
 const FRAME_NS: u64 = 16_666_667;
-/// The virtual CPU: guest blocks between preemptions, and the time they take.
-const PREEMPT_BLOCKS: i64 = 1_000_000;
+/// The virtual CPU: guest instructions between preemptions, and the time they take.
+const PREEMPT_BLOCKS: i64 = 4_000_000;
 const PREEMPT_NS: u64 = 1_000_000;
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -304,7 +304,7 @@ pub fn init() {
     }
     crate::tfork::enable();
     crate::gil::first_thread();
-    // A virtual CPU: every PREEMPT_BLOCKS blocks of guest code (coverage counts builds) the
+    // A virtual CPU: every PREEMPT_BLOCKS instructions of guest code (coverage counts builds) the
     // clock moves PREEMPT_NS and the turn goes round, so a thread spinning on what another
     // thread or a timer changes lets it run, deterministically.
     let blocks = std::env::var("THESEUS_BOT_QUANTUM")

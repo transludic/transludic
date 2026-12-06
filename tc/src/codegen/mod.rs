@@ -997,7 +997,10 @@ regs.esp = {stack_pointer:#x};
             );
         }
         if coverage::on() {
-            self.coverage = Some(coverage::Coverage::new(part.owner.keys().copied()));
+            self.coverage = Some(coverage::Coverage::new(
+                part.owner.keys().copied(),
+                self.blocks,
+            ));
         }
         let module_buf = std::mem::take(&mut self.buf);
         let mut boundaries = vec![0usize];
