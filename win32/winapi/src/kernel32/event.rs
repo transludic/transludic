@@ -98,8 +98,8 @@ pub fn close(handle: HANDLE) -> bool {
 }
 
 const WAIT_OBJECT_0: u32 = 0;
-const WAIT_TIMEOUT: u32 = 0x102;
-const WAIT_FAILED: u32 = 0xffff_ffff;
+pub(crate) const WAIT_TIMEOUT: u32 = 0x102;
+pub(crate) const WAIT_FAILED: u32 = 0xffff_ffff;
 const INFINITE: u32 = u32::MAX;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_TOO_MANY_POSTS: u32 = 298;
@@ -228,7 +228,7 @@ pub fn WaitForSingleObjectEx(
     wait_handles(ctx, &[hHandle], false, dwMilliseconds)
 }
 
-fn read_handles(ctx: &Context, count: u32, handles: Ptr<u32>) -> Vec<HANDLE> {
+pub(crate) fn read_handles(ctx: &Context, count: u32, handles: Ptr<u32>) -> Vec<HANDLE> {
     (0..count.min(64))
         .map(|i| HANDLE::from_raw(ctx.memory.read::<u32>(handles.addr + 4 * i)))
         .collect()

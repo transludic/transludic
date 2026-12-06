@@ -833,21 +833,38 @@ pub fn GetWindowTextW(ctx: &mut Context, _hWnd: u32, lpString: u32, nMaxCount: i
     0
 }
 
-/// SDL_WaitEventTimeout's wait for input. Handles (none in SDL's use) aren't waited on: after a
-/// short sleep it reports input, so the caller pumps its queue (PeekMessage hands over the
-/// turn and runs the timers).
+/// SDL_WaitEventTimeout's wait for input, and StarCraft's for its network provider's thread.
+/// A handle already signalled (or signalled during a short sleep) is reported; otherwise it
+/// reports input, so the caller pumps its queue (PeekMessage hands over the turn and runs the
+/// timers).
 #[win32_derive::dllexport]
 pub fn MsgWaitForMultipleObjects(
     ctx: &mut Context,
     nCount: u32,
-    _pHandles: u32,
-    _fWaitAll: bool,
+    pHandles: Ptr<u32>,
+    fWaitAll: bool,
     dwMilliseconds: u32,
     _dwWakeMask: u32,
 ) -> u32 {
-    if nCount != 0 {
-        log::warn!("MsgWaitForMultipleObjects: {nCount} handles aren't waited on");
+    // The handles are looked at (without waiting) before and after the sleep: a program that
+    // waits for another thread this way (StarCraft's network providers signal an event when
+    // they've started) has to see it signalled.
+    let handles = crate::kernel32::read_handles(ctx, nCount, pHandles);
+    let signalled = |ctx: &mut Context| {
+        if handles.is_empty() {
+            return None;
+        }
+        match crate::kernel32::wait_handles(ctx, &handles, fWaitAll, 0) {
+            crate::kernel32::WAIT_TIMEOUT | crate::kernel32::WAIT_FAILED => None,
+            r => Some(r),
+        }
+    };
+    if let Some(r) = signalled(ctx) {
+        return r;
     }
     crate::kernel32::Sleep(ctx, dwMilliseconds.min(1));
+    if let Some(r) = signalled(ctx) {
+        return r;
+    }
     nCount // WAIT_OBJECT_0 + nCount: input is available
 }

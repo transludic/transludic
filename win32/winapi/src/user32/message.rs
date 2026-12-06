@@ -553,6 +553,20 @@ pub fn PeekMessageA(
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
+    if ctx.thread_id != MAIN_THREAD_ID {
+        // Another thread's own message loop (e.g. StarCraft's network provider, standard.snp,
+        // pumps one): it sees only what was posted to it. The windows, input and timers are
+        // the main thread's, and the host's event queue may only be read there (SDL).
+        let msg = peek_thread_message(ctx.thread_id, wMsgFilterMin, wMsgFilterMax, remove);
+        if msg.is_none() {
+            crate::gil::yield_now();
+        }
+        let Some(msg) = msg else {
+            return false;
+        };
+        lpMsg.write(&mut ctx.memory, msg).unwrap();
+        return true;
+    }
     let peek = |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove);
     // THESEUS_PACE_2D: a frame shown since the last look waits for the display's refresh.
     crate::pace::before_peek(ctx);
@@ -765,6 +779,20 @@ fn read_thread_message(thread_id: u32) -> MSG {
             }
             queue = THREAD_MESSAGE_POSTED.wait(queue).unwrap();
         }
+    })
+}
+
+/// A message posted to `thread_id` in the range (0, 0 = any), taken if `remove`; None if none.
+fn peek_thread_message(thread_id: u32, min: u32, max: u32, remove: bool) -> Option<MSG> {
+    let mut queue = THREAD_MESSAGES.lock().unwrap();
+    let in_range = |m: u32| (min == 0 && max == 0) || (min..=max).contains(&m);
+    let i = queue
+        .iter()
+        .position(|(id, m)| *id == thread_id && in_range(m.message))?;
+    Some(if remove {
+        queue.remove(i).1
+    } else {
+        queue[i].1
     })
 }
 
