@@ -42,27 +42,65 @@ const MEM_BYTES_NO_STORAGE = 256 << 20;
  * without an HTTP answer (a dropped connection, the COOP/COEP service worker stopped mid-response):
  * one lost read of a game file ends the game (Unreal Tournament's loader stops at a short read).
  * So is a server error (5xx); another HTTP error status is returned as is. */
-/** How long one attempt at a fetch may take, headers and body (ms; ?fetchtimeout=ms). A request
- * the server or the browser never answers (seen in Chrome: a Range request to the dev server
- * still pending two minutes later, under load) would otherwise hold the program's read, and
- * the program, for good. Pieces are at most a few MB. */
+/** How long a fetch may go without progress (ms; ?fetchtimeout=ms): no response headers, or no
+ * bytes of the body, for that long. A request the server or the browser never answers would
+ * otherwise hold the program's read, and the program, for good. Such a stall is aborted and the
+ * request made again, as often as it takes (a slow link that keeps delivering is never cut off,
+ * whatever the size). */
 const FETCH_TIMEOUT_MS = Number(new URLSearchParams(location.search).get("fetchtimeout") ?? 20000);
 
+class Stalled extends Error {}
+
+/** One attempt: the response and its whole body, aborted after FETCH_TIMEOUT_MS without progress. */
+async function fetchOnce(url: string, init: RequestInit): Promise<{ status: number; data?: ArrayBuffer }> {
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const watch = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => abort.abort(new Stalled(`no progress in ${FETCH_TIMEOUT_MS} ms`)), FETCH_TIMEOUT_MS);
+  };
+  watch();
+  try {
+    const response = await fetch(url, { ...init, signal: abort.signal });
+    if (!response.ok || !response.body) return { status: response.status };
+    watch();
+    const reader = response.body.getReader();
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      size += value.length;
+      watch();
+    }
+    const data = new Uint8Array(size);
+    let at = 0;
+    for (const p of parts) {
+      data.set(p, at);
+      at += p.length;
+    }
+    return { status: response.status, data: data.buffer };
+  } catch (e) {
+    // (An abort rejects with the reason given.)
+    throw abort.signal.aborted && abort.signal.reason instanceof Stalled ? abort.signal.reason : e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchRetried(url: string, init: RequestInit): Promise<{ status: number; data?: ArrayBuffer }> {
-  for (let attempt = 1; ; attempt++) {
-    const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(new Error(`no answer in ${FETCH_TIMEOUT_MS} ms`)), FETCH_TIMEOUT_MS);
+  for (let attempt = 1, failed = 0; ; attempt++) {
     try {
-      const response = await fetch(url, { ...init, signal: abort.signal });
-      if (response.status >= 500 && attempt < 5) throw new Error(`HTTP ${response.status}`);
-      if (!response.ok) return { status: response.status };
-      return { status: response.status, data: await response.arrayBuffer() };
+      const r = await fetchOnce(url, init);
+      if (r.status >= 500 && failed < 4) throw new Error(`HTTP ${r.status}`);
+      return r;
     } catch (e) {
-      if (attempt === 5) throw e;
-      console.log(`fetch ${url}: ${e}; trying again`);
-      await new Promise((ok) => setTimeout(ok, 250 * 2 ** attempt));
-    } finally {
-      clearTimeout(timer);
+      // A stall is tried again for good (the program waits on it either way); other failures
+      // (errors, a server error status) give up after 5.
+      if (!(e instanceof Stalled) && ++failed === 5) throw e;
+      console.log(`fetch ${url}: ${e}; trying again (attempt ${attempt + 1})`);
+      await new Promise((ok) => setTimeout(ok, 250 * 2 ** Math.min(attempt, 4)));
     }
   }
 }
