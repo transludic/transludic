@@ -554,6 +554,8 @@ pub fn PeekMessageA(
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
     let peek = |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove);
+    // THESEUS_PACE_2D: a frame shown since the last look waits for the display's refresh.
+    crate::pace::before_peek(ctx);
     crate::idle::peek_enter();
     let msg = match peek(ctx) {
         Some(msg) => Some(msg),

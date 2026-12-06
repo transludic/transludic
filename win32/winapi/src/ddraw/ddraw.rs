@@ -243,6 +243,7 @@ impl DirectDraw {
             src_color_key: None,
             dst_color_key: None,
             screen: None,
+            shown: None,
         }));
         // TODO: move surf to ddraw
         state().surf.borrow_mut().insert(addr, surf.clone());
@@ -300,6 +301,9 @@ pub struct Surface {
 
     /// The host texture a primary surface's own pixels are shown through (see `present`).
     pub screen: Option<host::Surface>,
+    /// The palettized pixels and palette last shown through `screen`, kept under
+    /// THESEUS_PACE_2D to skip showing the same frame again (pace::unchanged).
+    pub shown: Option<Vec<u8>>,
 }
 
 impl Surface {
@@ -422,6 +426,13 @@ impl Surface {
         let Some(frame) = self.frame(mem, &self.palette) else {
             return;
         };
+        if let Frame::Indexed(pixels, colors) = &frame {
+            if crate::pace::unchanged(&mut self.shown, pixels, colors) {
+                crate::idle::progress(crate::idle::Progress::Frame);
+                crate::pace::presented();
+                return;
+            }
+        }
         let (width, height) = (self.width, self.height);
         let mut window = window.borrow_mut();
         let screen = self
@@ -430,6 +441,7 @@ impl Surface {
         frame.send(screen, width);
         window.host.render(screen);
         crate::idle::progress(crate::idle::Progress::Frame);
+        crate::pace::presented();
         user32::dump_frame(width, height, || self.to_rgba(mem, &self.palette));
     }
 
@@ -450,6 +462,7 @@ impl Surface {
         let mut window = window.borrow_mut();
         window.host.render(texture);
         crate::idle::progress(crate::idle::Progress::Frame);
+        crate::pace::presented();
     }
 }
 

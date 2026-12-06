@@ -43,6 +43,7 @@ pub mod ole32;
 pub mod oleaut32;
 pub mod opengl32;
 pub mod opengl32_core;
+pub mod pace;
 mod point;
 pub mod program;
 pub mod psapi;

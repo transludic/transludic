@@ -1373,6 +1373,8 @@ const PROGRAMS = new Map<string, Program>([
       // Safari's worker stack overflowed at 151 nested translated calls (Smacker's menu movie
       // playback), below the web default of 200: unwind to the trampoline sooner.
       ["THESEUS_MAX_DEPTH", "96"],
+      // It presents a frame every pass of its loop (~117 a second): one per display refresh.
+      ["THESEUS_PACE_2D", "1"],
     ],
   }] as [string, Program]]),
   // Test programs, for the dev server.
