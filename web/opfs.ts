@@ -55,16 +55,21 @@ const READERS = 4;
  * HTTP/1.1 (6 connections a host) that leaves room for the program's own reads. */
 const EAGER_LANES = 4;
 const FILL_LANES = 2;
-/** The fill starts nothing new while the program waits on the network, until this long after, or
+/** The fill starts nothing new while the program waits on the network, until this long after (a
+ * level load alternates network waits and work: the fill would take the gaps' bandwidth, and the
+ * next wait would share it; the training map's load at 5 Mbps took 10% longer with 300 ms), or
  * while it reads heavily (a level load from what's here): BUSY_READS reads or BUSY_MS of waiting
  * on reads in the last BUSY_WINDOW_MS. */
-const QUIET_MS = 300;
+const QUIET_MS = 2000;
 const BUSY_WINDOW_MS = 500;
 const BUSY_READS = 40;
 const BUSY_MS = 100;
 /** A fill download with more than this still to come is dropped when the program has to wait
- * for another download (it would share the bandwidth for long); its file is then filled in chunks. */
-const ABORT_REMAINING = 512 << 10;
+ * for another download (it would share the bandwidth); a whole file is then filled in chunks. */
+const ABORT_REMAINING = 64 << 10;
+/** A whole file the fill is downloading, with more than this still to come, isn't waited for by a
+ * read of it: the read fetches its chunks (and the fill's download is dropped). */
+const WAIT_FILL_MAX = 512 << 10;
 /** Downloads that couldn't be stored (a full disk) are kept in memory instead, at most this many
  * bytes, least recently read dropped first; otherwise every read of them would download them
  * again (WebKitGTK fetched a 25 MB archive 47 times). Where the browser can't store any
@@ -775,7 +780,7 @@ export class ProgramFiles {
    * with much still to come, isn't waited for (the program reads its chunks instead). */
   private async readLocal(name: string, size: number, into: Uint8Array, at: number, wait: { net: boolean }): Promise<boolean> {
     const pending = this.inflight.get(name);
-    if (pending && !pending.aborted && !(pending.cls === "fill" && pending.total - pending.got > ABORT_REMAINING && size >= CHUNKED)) {
+    if (pending && !pending.aborted && !(pending.cls === "fill" && pending.total - pending.got > WAIT_FILL_MAX && size >= CHUNKED)) {
       pending.cls = "fg";
       this.netWait(wait);
       const data = await pending.data.catch(() => undefined);
