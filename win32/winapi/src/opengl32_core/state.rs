@@ -751,11 +751,11 @@ impl Core {
             return;
         }
         let src = &ctx.memory[b.map_mem + offset..][..n];
-        if b.data[o..o + n] == *src {
+        let Some((lo, hi)) = changed_range(&b.data[o..o + n], src) else {
             return;
-        }
-        b.data[o..o + n].copy_from_slice(src);
-        self.upload_buffer(gl, name, o, n, false);
+        };
+        b.data[o + lo..o + hi].copy_from_slice(&src[lo..hi]);
+        self.upload_buffer(gl, name, o + lo, hi - lo, false);
     }
 
     pub fn unmap(&mut self, ctx: &Context, gl: &Gl, name: u32) -> bool {
@@ -2103,6 +2103,35 @@ unsafe fn uniform(gl: &Gl, kind: u32, l: Option<&UniformLocation>, transpose: bo
     }
 }
 
+/// The part of `new` that differs from `old` (same length), as a range from the first to the last
+/// differing byte, or None if they're equal. Scans eight bytes at a time from both ends: a byte
+/// slice `==` is a call to memcmp, which in wasm is compiler-builtins' byte-at-a-time loop, and an
+/// unmap compared whole mapped buffers each time (WC2R: a third of its main thread). A buffer
+/// rewritten from the start stops both scans at once.
+pub fn changed_range(old: &[u8], new: &[u8]) -> Option<(usize, usize)> {
+    debug_assert_eq!(old.len(), new.len());
+    let n = old.len().min(new.len());
+    let word = |s: &[u8], i: usize| u64::from_ne_bytes(s[i..i + 8].try_into().unwrap());
+    let mut lo = 0;
+    while lo + 8 <= n && word(old, lo) == word(new, lo) {
+        lo += 8;
+    }
+    while lo < n && old[lo] == new[lo] {
+        lo += 1;
+    }
+    if lo == n {
+        return None;
+    }
+    let mut hi = n;
+    while hi >= lo + 8 && word(old, hi - 8) == word(new, hi - 8) {
+        hi -= 8;
+    }
+    while old[hi - 1] == new[hi - 1] {
+        hi -= 1;
+    }
+    Some((lo, hi))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2111,6 +2140,27 @@ mod tests {
     const RGB: u32 = 0x1907;
     const BGRA: u32 = 0x80e1;
     const RGBA8: u32 = 0x8058;
+
+    #[test]
+    fn changed_range_matches_bytewise() {
+        let brute = |a: &[u8], b: &[u8]| {
+            let lo = (0..a.len()).find(|&i| a[i] != b[i])?;
+            let hi = (0..a.len()).rev().find(|&i| a[i] != b[i]).unwrap() + 1;
+            Some((lo, hi))
+        };
+        for n in [0usize, 1, 7, 8, 9, 15, 16, 17, 33, 64] {
+            let a: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            assert_eq!(changed_range(&a, &a), None);
+            for i in 0..n {
+                for j in i..n {
+                    let mut b = a.clone();
+                    b[i] ^= 0x80;
+                    b[j] ^= 0x01;
+                    assert_eq!(changed_range(&a, &b), brute(&a, &b), "n={n} i={i} j={j}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn uint_8_8_8_8_is_byte_reversed() {

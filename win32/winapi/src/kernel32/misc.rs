@@ -179,7 +179,9 @@ pub fn VirtualAlloc(
     _flAllocationType: u32, /* VIRTUAL_ALLOCATION_TYPE */
     flProtect: u32,         /* PAGE_PROTECTION_FLAGS */
 ) -> u32 {
-    log::debug!(
+    // trace, not debug: allocators call this per allocation (StarCraft's Storm), and a debug line
+    // is a console call on the web (a third of the demo's busy main thread in a mission).
+    log::trace!(
         "VirtualAlloc({:#x}, {dwSize:#x}, type {_flAllocationType:#x}, protect {flProtect:#x})",
         lpAddress.addr
     );

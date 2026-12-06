@@ -526,15 +526,35 @@ pub fn pinsrw<V: Vector>(x: V, v: u32, i: u8) -> V {
 pub fn pextrw<V: Vector>(x: V, i: u8) -> u32 {
     u16::at(&x.to_bytes(), i as usize % (V::BYTES / 2)) as u32
 }
-/// pmovmskb: the top bit of each byte.
-#[inline]
+/// pmovmskb: the top bit of each byte. One instruction either way (SSE2 pmovmskb, simd128
+/// i8x16.bitmask); the byte loop was left out of line in wasm builds.
+#[inline(always)]
+#[allow(unreachable_code)]
 pub fn pmovmskb<V: Vector>(x: V) -> u32 {
-    let b = x.to_bytes();
-    (0..V::BYTES).fold(0, |m, i| m | ((b[i] >> 7) as u32) << i)
+    let mask = (1u32 << V::BYTES) - 1;
+    #[cfg(target_arch = "x86_64")]
+    return unsafe { _mm_movemask_epi8(x.v()) as u32 } & mask;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return i8x16_bitmask(x.v()) as u32 & mask;
+    pmovmskb::scalar(x)
 }
-/// psadbw: per 8-byte group, the sum of absolute byte differences in its low word.
-#[inline]
-pub fn psadbw<V: Vector>(x: V, y: V) -> V {
+pub mod pmovmskb {
+    use super::*;
+    pub fn scalar<V: Vector>(x: V) -> u32 {
+        let b = x.to_bytes();
+        (0..V::BYTES).fold(0, |m, i| m | ((b[i] >> 7) as u32) << i)
+    }
+}
+/// psadbw in simd128: |a - b| per byte from two saturating subtractions, pairwise widening adds
+/// to 32-bit sums, then the two halves of each 64-bit lane added.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn sad_u8x16(a: v128, b: v128) -> v128 {
+    let d = v128_or(u8x16_sub_sat(a, b), u8x16_sub_sat(b, a));
+    let s = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(d));
+    i64x2_add(v128_and(s, u64x2_splat(0xffff_ffff)), u64x2_shr(s, 32))
+}
+fn sad_scalar<V: Vector>(x: V, y: V) -> V {
     let (a, b) = (x.to_bytes(), y.to_bytes());
     let mut r = [0; 16];
     for g in 0..V::BYTES / 8 {
@@ -545,6 +565,8 @@ pub fn psadbw<V: Vector>(x: V, y: V) -> V {
     }
     V::from_bytes(r)
 }
+// psadbw: per 8-byte group, the sum of absolute byte differences in its low word.
+simd!(psadbw(x, y; a, b) sse: _mm_sad_epu8(a, b), wasm: sad_u8x16(a, b), scalar: sad_scalar);
 
 #[cfg(test)]
 mod simd_tests {
@@ -601,9 +623,9 @@ mod simd_tests {
             pmulhuw, pmaddwd, pmuludq, pminub, pmaxub, pminsw, pmaxsw, pavgb, pavgw, pcmpeqb,
             pcmpeqw, pcmpeqd, pcmpgtb, pcmpgtw, pcmpgtd);
         let other64 = ops!(u64; packsswb, packuswb, packssdw, punpcklbw, punpcklwd,
-            punpckldq, punpckhbw, punpckhwd, punpckhdq);
+            punpckldq, punpckhbw, punpckhwd, punpckhdq, psadbw);
         let other128 = ops!(u128; packsswb, packuswb, packssdw, punpcklbw, punpcklwd,
-            punpckldq, punpckhbw, punpckhwd, punpckhdq);
+            punpckldq, punpckhbw, punpckhwd, punpckhdq, psadbw);
         for (i, &x) in vals.iter().enumerate() {
             let y = vals[(i * 7 + 3) % vals.len()];
             let (z, w) = (
@@ -611,6 +633,8 @@ mod simd_tests {
                 vals[(i * 3 + 1) % vals.len()],
             );
             let (x2, y2) = (x as u128 | (z as u128) << 64, y as u128 | (w as u128) << 64);
+            assert_eq!(pmovmskb(x), pmovmskb::scalar(x), "pmovmskb({x:#x})");
+            assert_eq!(pmovmskb(x2), pmovmskb::scalar(x2), "pmovmskb({x2:#x})");
             for (k, (name, f, g, _)) in lanewise64.iter().chain(other64).enumerate() {
                 assert_eq!(f(x, y), g(x, y), "{name}({x:#x}, {y:#x})");
                 assert_eq!(f(x, x), g(x, x), "{name}({x:#x}, {x:#x})");

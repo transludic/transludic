@@ -197,7 +197,7 @@ fn module_handle(name: Option<String>) -> HMODULE {
     match kernel32.dlls.module_handle(&name) {
         Some(handle) => handle,
         None => {
-            log::warn!("GetModuleHandle({name}): not loaded");
+            warn_once(format!("GetModuleHandle({name}): not loaded"));
             0
         }
     }
@@ -227,9 +227,24 @@ pub fn GetModuleHandleA(ctx: &mut Context, lpModuleName: Ptr<u8>) -> HMODULE {
     match kernel32.dlls.module_handle(&name) {
         Some(handle) => handle,
         None => {
-            log::warn!("GetModuleHandleA({name}): not loaded");
+            warn_once(format!("GetModuleHandleA({name}): not loaded"));
             0
         }
+    }
+}
+
+/// Log a warning once per message: some programs retry a missing DLL every frame (WC2R: a
+/// LoadLibraryW each frame, whose warning, a console call on the web, was 8% of its main thread).
+fn warn_once(msg: String) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    if SEEN
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .insert(msg.clone())
+    {
+        log::warn!("{msg}");
     }
 }
 
@@ -240,7 +255,9 @@ fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
     }
     let addr = lock().dlls.load_library(filename);
     if addr == 0 {
-        log::warn!("LoadLibrary({filename}): not supported, returning null");
+        warn_once(format!(
+            "LoadLibrary({filename}): not supported, returning null"
+        ));
     }
     addr
 }
@@ -259,7 +276,9 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
     }
     let addr = lock().dlls.load_library(&filename);
     if addr == 0 {
-        log::warn!("LoadLibrary({filename}): not supported, returning null");
+        warn_once(format!(
+            "LoadLibrary({filename}): not supported, returning null"
+        ));
     }
     addr
 }
@@ -281,13 +300,17 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
     if crate::program::find_by_base(hModule).is_some() {
         let addr = crate::program::get_proc_address(hModule, &name).unwrap_or(0);
         if addr == 0 {
-            log::warn!("GetProcAddress({hModule:#x}, {name}): no such export");
+            warn_once(format!(
+                "GetProcAddress({hModule:#x}, {name}): no such export"
+            ));
         }
         return addr;
     }
     let addr = lock().dlls.get_proc_address(hModule, &name);
     if addr == 0 {
-        log::warn!("GetProcAddress({hModule:#x}, {name}): not supported, returning null");
+        warn_once(format!(
+            "GetProcAddress({hModule:#x}, {name}): not supported, returning null"
+        ));
     }
     addr
 }
