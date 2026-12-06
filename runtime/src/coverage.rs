@@ -88,7 +88,7 @@ pub fn cov_tick(n: i64) {
 #[inline(never)]
 fn cov_budget_out() {
     unsafe { *(&raw mut COV_BUDGET) = COV_QUANTUM.load(std::sync::atomic::Ordering::Relaxed) };
-    crate::interrupt::preempt();
+    crate::interrupt::quantum_end();
 }
 
 thread_local! {

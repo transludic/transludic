@@ -312,7 +312,9 @@ pub fn init() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(PREEMPT_BLOCKS);
     runtime::set_cov_quantum(blocks);
-    runtime::interrupt::set_preempt_hook(|_ctx| {
+    // At the quantum's end itself (between two blocks), not at the program's next call: a loop
+    // that makes no calls, spinning on a flag another thread sets, has to let that thread run.
+    runtime::interrupt::set_preempt_now(|| {
         host::vclock::advance(std::time::Duration::from_nanos(PREEMPT_NS));
         crate::gil::preempt();
     });
