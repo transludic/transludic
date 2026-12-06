@@ -398,14 +398,34 @@ mod mem {
     }
 
     /// Blocks of the remote files the program reads in parts (File::remote), all files sharing
-    /// CACHE_BLOCKS of them, least recently used replaced first. Unreal games keep every package
+    /// up to MAX_BLOCKS of them, least recently used replaced first. Unreal games keep every package
     /// they load open (158 MB in Unreal Tournament) and read them in pieces of 1-64 KB, seeking
     /// all over; Deus Ex reads 64 KB again after every seek, 2 GB of reads to reach Liberty
     /// Island. Whole files in memory took 120-180 MB of wasm memory (which never shrinks), and
     /// a read-ahead window per file missed on most reads; this misses on few, nearly all while
     /// a level loads (each miss is a trip to the page).
+    ///
+    /// It holds host memory that wasm never gives back, so it starts at MIN_BLOCKS (8 MB) and
+    /// grows only when a larger cache would have hit: a miss on a block it evicted lately (one
+    /// of the last MAX_BLOCKS - size evicted, which a cache of MAX_BLOCKS would still hold) adds
+    /// GROW blocks. Unreal's packages grow it to 32 MB within the first level load; Hitman: Blood
+    /// Money reads its scenes and sound banks in long reads (DIRECT) and streams the rest front
+    /// to back, every block found again within 2 MB of reads: it stays at 8 MB.
+    /// THESEUS_FS_CACHE_MB=<n> fixes the size instead.
     const BLOCK: u64 = 256 << 10;
-    const CACHE_BLOCKS: usize = 128;
+    const MIN_BLOCKS: usize = 32;
+    const MAX_BLOCKS: usize = 128;
+    const GROW: usize = 4;
+
+    /// THESEUS_FS_CACHE_MB in blocks (at least two), if set.
+    fn fixed_blocks() -> Option<usize> {
+        static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            crate::env_var("THESEUS_FS_CACHE_MB")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|mb| ((mb << 20) / BLOCK).max(2) as usize)
+        })
+    }
     /// Reads at least this long go straight into the caller's buffer.
     const DIRECT: u64 = 1 << 20;
 
@@ -415,6 +435,13 @@ mod mem {
         index: HashMap<(u32, u64), usize>,
         blocks: Vec<Block>,
         clock: u64,
+        /// The size, in blocks (0 until the first read).
+        size: usize,
+        /// Keys of the blocks evicted last, oldest first, while the cache may grow.
+        ghosts: std::collections::VecDeque<(u32, u64)>,
+        /// Blocks found here and fetched from the page (THESEUS_MEMSTAT).
+        hits: u64,
+        misses: u64,
     }
 
     struct Block {
@@ -424,6 +451,20 @@ mod mem {
     }
 
     static CACHE: Mutex<Option<BlockCache>> = Mutex::new(None);
+
+    /// The block cache: bytes held, its size, and blocks found and fetched (THESEUS_MEMSTAT).
+    pub fn cache_stats() -> (usize, usize, u64, u64) {
+        let cache = CACHE.lock().unwrap();
+        let (held, hits, misses) = cache.as_ref().map_or((0, 0, 0), |c| {
+            (
+                c.blocks.iter().map(|b| b.data.capacity()).sum(),
+                c.hits,
+                c.misses,
+            )
+        });
+        let size = cache.as_ref().map_or(0, |c| c.size);
+        (held, size * BLOCK as usize, hits, misses)
+    }
 
     impl BlockCache {
         /// `buf.len()` bytes of the file (`id`, `len` bytes, at `path`) from `pos`.
@@ -444,9 +485,28 @@ mod mem {
         fn block(&mut self, path: &str, id: u32, len: u64, n: u64) -> Result<&[u8]> {
             self.clock += 1;
             let i = match self.index.get(&(id, n)) {
-                Some(&i) => i,
+                Some(&i) => {
+                    self.hits += 1;
+                    i
+                }
                 None => {
-                    let i = if self.blocks.len() < CACHE_BLOCKS {
+                    self.misses += 1;
+                    if self.size == 0 {
+                        self.size = fixed_blocks().unwrap_or(MIN_BLOCKS);
+                    }
+                    if let Some(g) = self.ghosts.iter().position(|&k| k == (id, n)) {
+                        // A larger cache would have had it.
+                        self.ghosts.remove(g);
+                        self.size = (self.size + GROW).min(MAX_BLOCKS);
+                        if self.size == MAX_BLOCKS {
+                            // Full size: no more growth to look out for.
+                            self.ghosts.clear();
+                        }
+                        if self.size % MIN_BLOCKS == 0 {
+                            log::info!("file block cache: grew to {} MB", self.size / 4);
+                        }
+                    }
+                    let i = if self.blocks.len() < self.size {
                         self.blocks.push(Block {
                             key: (id, n),
                             data: Vec::new(),
@@ -461,6 +521,12 @@ mod mem {
                             .min_by_key(|(_, b)| b.used)
                             .unwrap();
                         self.index.remove(&old.key);
+                        if fixed_blocks().is_none() && self.size < MAX_BLOCKS {
+                            self.ghosts.push_back(old.key);
+                            while self.ghosts.len() > MAX_BLOCKS - self.size {
+                                self.ghosts.pop_front();
+                            }
+                        }
                         i
                     };
                     let block = &mut self.blocks[i];
@@ -856,7 +922,7 @@ pub use imp::{
     rename, set_current_dir,
 };
 #[cfg(target_family = "wasm")]
-pub use imp::{mount, mount_remote};
+pub use imp::{cache_stats, mount, mount_remote};
 
 /// The browser's filesystem (`mem`), with a stand-in for the page. The filesystem is global, so
 /// each test works in a directory of its own.
@@ -1036,5 +1102,21 @@ mod tests {
         drop(r);
         drop(r2);
         assert_eq!(mem::retired_versions(), 0);
+    }
+
+    /// The block cache starts small and grows when a program keeps going back to blocks it
+    /// evicted: reading 48 blocks over and over, it grows past them.
+    #[test]
+    fn block_cache_grows_on_rereads() {
+        let path = "/t_cache_grow/big.u";
+        let data = mount_page_file(path, 48 << 18, 3);
+        let mut f = open(path, |o| o.read(true)).unwrap();
+        for _ in 0..8 {
+            for b in 0..48 {
+                assert_eq!(read_at(&mut f, b << 18, 16), data[b << 18..(b << 18) + 16]);
+            }
+        }
+        let (_, size, ..) = mem::cache_stats();
+        assert!(size >= 48 << 18, "{size}");
     }
 }

@@ -240,10 +240,11 @@ pub fn report(ctx: &Context) {
             let segs = h.segments();
             let nz: usize = segs
                 .iter()
-                .map(|(r, _)| {
-                    nonzero_pages(&mem[r.start as usize..(r.end as usize).min(mem.len())])
-                })
+                .map(|(r, _)| r.clone())
+                .chain(h.big_ranges())
+                .map(|r| nonzero_pages(&mem[r.start as usize..(r.end as usize).min(mem.len())]))
                 .sum();
+            let (nbig, big) = h.big_blocks();
             let seglist: Vec<String> = segs
                 .iter()
                 .map(|(r, free)| {
@@ -258,9 +259,10 @@ pub fn report(ctx: &Context) {
             log::info!("memstat:     segments {}", seglist.join(" "));
 
             log::info!(
-                "memstat:   heap {addr:#010x} {:<14} {} segments, reserved {:7.1} MB, in use {:7.1} MB, free {:7.1} MB, nonzero {:7.1} MB, top {top:#x}",
+                "memstat:   heap {addr:#010x} {:<14} {} segments, {nbig} big blocks ({:.1} MB), reserved {:7.1} MB, in use {:7.1} MB, free {:7.1} MB, nonzero {:7.1} MB, top {top:#x}",
                 h.desc(),
                 segs.len(),
+                mb(big as usize),
                 mb(size as usize),
                 mb((size - free) as usize),
                 mb(free as usize),
@@ -268,8 +270,22 @@ pub fn report(ctx: &Context) {
             );
         }
     }
+    let (pool, ranges) = crate::heap::pool_stats();
+    log::info!(
+        "memstat:   heaps' pool of freed big blocks: {:.1} MB in {ranges} ranges",
+        mb(pool as usize)
+    );
     for line in crate::d3d9::memstat() {
         log::info!("memstat:   d3d9 {line}");
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let (held, size, hits, misses) = host::fs::cache_stats();
+        log::info!(
+            "memstat:   file block cache {:.1} of {:.1} MB, {hits} blocks found, {misses} fetched",
+            mb(held),
+            mb(size)
+        );
     }
     let (live, peak, allocs) = host_heap();
     #[cfg(target_family = "wasm")]

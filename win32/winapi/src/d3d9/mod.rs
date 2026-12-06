@@ -159,6 +159,13 @@ pub struct Object {
     /// storage (orphaning) rather than write into storage queued draws may still read, which
     /// would wait for the GPU.
     pub discarded: bool,
+    /// Surfaces: LockRect calls not yet matched by UnlockRect (the program may be writing).
+    pub locks: u32,
+    /// A managed texture's level whose guest copy was freed after its upload (`drop_copies`):
+    /// its contents are in GL only, read back if the program locks it again.
+    pub dropped: bool,
+    /// Locked again after an upload: it keeps its guest copy from then on.
+    pub keep: bool,
 }
 
 #[derive(Default)]
@@ -208,6 +215,12 @@ pub struct State {
     pub viewport: [u32; 6],
     pub frames: u64,
     pub draws: u64,
+    /// Managed texture levels uploaded as they are (exactly readable back), with the frame of
+    /// the upload: their guest copies are freed once they stay unlocked a while (`drop_copies`).
+    pub uploaded: Vec<(u32, u64)>,
+    /// Guest copies freed (levels, bytes) and read back for a lock since (levels).
+    pub copies_dropped: (u64, u64),
+    pub copies_restored: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -247,6 +260,7 @@ fn frame_done(ctx: &mut Context) {
     state.frames += 1;
     let (frames, draws) = (state.frames, state.draws);
     drop(state);
+    drop_copies(ctx);
     trace_frame(frames);
     if tracing() {
         log::info!("trace Present frame {frames} thread {}", ctx.thread_id);
@@ -501,8 +515,14 @@ pub fn release(ctx: &mut Context, this: u32) -> u32 {
 
 /// Free an object, its memory and its children (a texture's levels).
 fn free(ctx: &mut Context, this: u32) {
-    let Some(o) = lock().objects.remove(&this) else {
-        return;
+    let o = {
+        let mut st = lock();
+        let Some(o) = st.objects.remove(&this) else {
+            return;
+        };
+        // A later object may get the same address: it isn't this level's upload.
+        st.uploaded.retain(|&(s, _)| s != this);
+        o
     };
     backend::forget(this);
     if o.data != 0 {
@@ -643,8 +663,134 @@ fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
     }
     let data = heap_alloc(ctx, o.size);
     ctx.memory[data..][..o.size as usize].fill(0);
-    lock().objects.get_mut(&this).unwrap().data = data;
-    Some((data, o))
+    let mut st = lock();
+    if o.dropped {
+        restore_copy(ctx, &mut st, this, &o, data);
+    }
+    let so = st.objects.get_mut(&this).unwrap();
+    so.data = data;
+    Some((data, so.clone()))
+}
+
+/// Guest copies of managed textures (THESEUS_D3D9_COPIES: copies_mode). Direct3D 9 keeps a
+/// system-memory copy of every managed resource, for Lock and to restore it on a lost device:
+/// here that was 136 MB of Hitman: Blood Money's process heap in M00 (each texture held twice
+/// once drawn: the copy and GL's). A level uploaded as it is (A8R8G8B8, A8B8G8R8, and L8, A8
+/// and A8L8 kept as R8/RG8: formats GL holds exactly and a framebuffer can read back) frees
+/// its copy once it has stayed unlocked for COPY_FRAMES frames; locked again, it is read back
+/// from GL (restore_copy) and keeps its copy from then on. DXT levels (S3TC blocks can't be
+/// read back), dynamic textures, render targets, volumes and buffers keep theirs. A lost WebGL
+/// context can't be restored for this backend anyway (web/webgl.ts: the page asks for a
+/// reload), so the copies never served that.
+const COPY_FRAMES: u64 = 120;
+
+fn keep_copies() -> bool {
+    copies_mode() == Some("keep")
+}
+
+/// THESEUS_D3D9_COPIES: "keep" (free none) or "verify" (free none, but read each level back
+/// when it would be freed and log any that doesn't match its copy; THESEUS_MEMSTAT then counts
+/// the levels checked as freed and the mismatches as read back).
+fn copies_mode() -> Option<&'static str> {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| host::env_var("THESEUS_D3D9_COPIES"))
+        .as_deref()
+}
+
+/// Free the guest copies of uploaded managed texture levels unlocked for COPY_FRAMES frames
+/// (see COPY_FRAMES); called once a frame.
+fn drop_copies(ctx: &mut Context) {
+    let mut freed = Vec::new();
+    {
+        let mut st = lock();
+        let frame = st.frames;
+        if st.uploaded.is_empty() || st.uploaded[0].1 + COPY_FRAMES > frame {
+            return;
+        }
+        let ready = st
+            .uploaded
+            .partition_point(|&(_, f)| f + COPY_FRAMES <= frame);
+        let due: Vec<(u32, u64)> = st.uploaded.drain(..ready).collect();
+        for (surface, _) in due {
+            let Some(o) = st.objects.get_mut(&surface) else {
+                continue;
+            };
+            // Locked or written since the upload, or locked again after one: keep it.
+            if o.data == 0 || o.dirty || o.locks != 0 || o.keep {
+                continue;
+            }
+            if copies_mode() == Some("verify") {
+                let o = o.clone();
+                let ok = read_level(ctx, &mut st, surface, &o)
+                    .is_some_and(|b| b[..] == ctx.memory[o.data..][..o.size as usize]);
+                st.copies_dropped.0 += 1;
+                if !ok {
+                    st.copies_restored += 1;
+                    log::error!(
+                        "d3d9: texture level {surface:#x} ({}x{}, format {:#x}) reads back differently",
+                        o.width,
+                        o.height,
+                        o.format
+                    );
+                }
+                continue;
+            }
+            freed.push(o.data);
+            o.data = 0;
+            o.dropped = true;
+            let size = o.size as u64;
+            st.copies_dropped.0 += 1;
+            st.copies_dropped.1 += size;
+        }
+    }
+    for data in freed {
+        heap_free(ctx, data);
+    }
+}
+
+/// A dropped level's contents, read back from its GL texture into `data` in Direct3D's layout.
+fn restore_copy(ctx: &mut Context, st: &mut State, surface: u32, o: &Object, data: u32) {
+    st.copies_restored += 1;
+    if let Some(so) = st.objects.get_mut(&surface) {
+        so.dropped = false;
+        so.keep = true;
+    }
+    match read_level(ctx, st, surface, o) {
+        Some(bytes) => ctx.memory[data..][..bytes.len()].copy_from_slice(&bytes),
+        None => log::error!("d3d9: couldn't read back texture level {surface:#x}"),
+    }
+}
+
+/// A texture level of one of the formats `backend::copy_droppable` admits, read from its GL
+/// texture and laid out as Direct3D does (`o.size` bytes).
+fn read_level(ctx: &Context, st: &mut State, surface: u32, o: &Object) -> Option<Vec<u8>> {
+    let px = backend::read_rgba(ctx, st, surface)?;
+    let n = (o.width * o.height) as usize;
+    let mut out = vec![0u8; o.size as usize];
+    use format::fmt;
+    match o.format {
+        fmt::A8R8G8B8 => {
+            for (d, s) in out.chunks_exact_mut(4).zip(px.chunks_exact(4)).take(n) {
+                d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+            }
+        }
+        fmt::A8B8G8R8 => out[..n * 4].copy_from_slice(&px[..n * 4]),
+        fmt::L8 | fmt::A8 => {
+            for (d, s) in out.iter_mut().zip(px.chunks_exact(4)).take(n) {
+                *d = s[0];
+            }
+        }
+        fmt::A8L8 => {
+            for (d, s) in out.chunks_exact_mut(2).zip(px.chunks_exact(4)).take(n) {
+                d.copy_from_slice(&[s[0], s[1]]);
+            }
+        }
+        f => {
+            log::error!("d3d9: texture level {surface:#x} of format {f:#x} can't be read back");
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// A buffer's range was handed out by Lock (`size` 0: to the end): the GL backend uploads it
@@ -722,11 +868,14 @@ pub fn memstat() -> Vec<String> {
         total.1 += o.size as u64;
     }
     let mut lines = vec![format!(
-        "guest data: {} objects, {:.1} MB; surfaces locked again: {} before upload, {} after",
+        "guest data: {} objects, {:.1} MB; surfaces locked again: {} before upload, {} after; managed copies freed {} ({:.1} MB), read back {}",
         total.0,
         total.1 as f64 / (1 << 20) as f64,
         RELOCKS[0].load(std::sync::atomic::Ordering::Relaxed),
         RELOCKS[1].load(std::sync::atomic::Ordering::Relaxed),
+        st.copies_dropped.0,
+        st.copies_dropped.1 as f64 / (1 << 20) as f64,
+        st.copies_restored,
     )];
     let mut v: Vec<_> = by.into_iter().collect();
     v.sort_by_key(|(_, (_, b, _))| std::cmp::Reverse(*b));
@@ -752,6 +901,10 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32) -> u32 {
         let i = if o.dirty { 0 } else { 1 };
         RELOCKS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let relock = lock()
+        .objects
+        .get(&surface)
+        .is_some_and(|o| o.dropped || (o.data != 0 && !o.dirty));
     let Some((data, o)) = object_data(ctx, surface) else {
         return D3DERR_INVALIDCALL;
     };
@@ -762,6 +915,8 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32) -> u32 {
             backend::read_back(ctx, &mut st, surface, surface);
         } else if let Some(o) = st.objects.get_mut(&surface) {
             o.dirty = true;
+            o.locks += 1;
+            o.keep |= relock;
         }
     }
     let (pitch, _) = image_size(o.format, o.width, o.height);
@@ -773,6 +928,13 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32) -> u32 {
     }
     ctx.memory.write::<[u32; 2]>(locked, [pitch, bits]);
     S_OK
+}
+
+/// UnlockRect of a surface (or a texture's level).
+fn unlock_rect(surface: u32) {
+    if let Some(o) = lock().objects.get_mut(&surface) {
+        o.locks = o.locks.saturating_sub(1);
+    }
 }
 
 /// LockBox of a volume: D3DLOCKED_BOX { RowPitch, SlicePitch, pBits }.
@@ -4402,8 +4564,9 @@ pub mod IDirect3DSurface9 {
 
     /// HRESULT ()
     #[win32_derive::dllexport]
-    pub fn UnlockRect(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn UnlockRect(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DSurface9::UnlockRect");
+        super::unlock_rect(this);
         S_OK
     }
 
@@ -5128,6 +5291,9 @@ pub mod IDirect3DTexture9 {
     #[win32_derive::dllexport]
     pub fn UnlockRect(ctx: &mut Context, this: u32, Level: u32) -> u32 {
         note("IDirect3DTexture9::UnlockRect");
+        if let Some(s) = super::level(this, 0, Level) {
+            super::unlock_rect(s);
+        }
         if Level == 0
             && let Some(s) = super::level(this, 0, 0)
         {
@@ -5370,8 +5536,11 @@ pub mod IDirect3DCubeTexture9 {
 
     /// HRESULT (D3DCUBEMAP_FACES FaceType; UINT Level)
     #[win32_derive::dllexport]
-    pub fn UnlockRect(_ctx: &mut Context, _this: u32, _FaceType: u32, _Level: u32) -> u32 {
+    pub fn UnlockRect(_ctx: &mut Context, this: u32, FaceType: u32, Level: u32) -> u32 {
         note("IDirect3DCubeTexture9::UnlockRect");
+        if let Some(s) = super::level(this, FaceType, Level) {
+            super::unlock_rect(s);
+        }
         S_OK
     }
 

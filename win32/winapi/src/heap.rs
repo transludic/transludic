@@ -18,6 +18,78 @@ pub struct Heap {
     grow: u32,
     segments: RefCell<Vec<std::ops::Range<u32>>>,
     freelist: RefCell<FreeList>,
+    /// Blocks of at least BIG bytes (growable heaps only), each in a range of its own, by the
+    /// block's address: freed, the range goes to POOL rather than to this heap's free list.
+    big: RefCell<std::collections::BTreeMap<u32, std::ops::Range<u32>>>,
+}
+
+/// Blocks this large get a range of guest memory of their own, which goes back to POOL when
+/// they're freed, as Windows' heaps hand large blocks to VirtualAlloc and release them with
+/// VirtualFree. Programs take large buffers while they load and free them again: Hitman: Blood
+/// Money's CRT heap took blocks of 34.5, 66.5, 52 and 92 MB loading the front end and M00 (the
+/// scene archives and what they unpack to) and freed them, while the process heap grew 128 MB
+/// elsewhere for textures. Left on the CRT heap's free list, that memory served only the CRT
+/// heap's small blocks: other heaps mapped fresh memory, and on wasm every page touched once
+/// stays in the process for good.
+///
+/// Windows does this past ~512 KB, but here only past 32 MB: with 1 MB (and with 16 MB), Blood
+/// Money drew M00's world black once the training dialog was closed (the post-processing
+/// chain's output, already wrong behind the dialog). What breaks it is a 16.4 MB block of the
+/// CRT heap, allocated right after the 92 MB one is freed and never freed, being outside the
+/// heap's free list: not its address (fresh range, start or end of a pooled one, 8, 16 or
+/// 2056 bytes into a page), not its contents (cleared, or the old buffer's) and not stale
+/// reads of the freed blocks (poisoned on free: no change). Not explained.
+const BIG: u32 = 32 << 20;
+
+/// Freed ranges of big blocks, sorted by address and coalesced: they serve any heap's next big
+/// block or segment. They stay mapped, so nothing but a heap is placed there: heap memory needn't
+/// be zero, but VirtualAlloc's and the images' must be (runtime Mappings::never_mapped_from).
+static POOL: std::sync::Mutex<Vec<std::ops::Range<u32>>> = std::sync::Mutex::new(Vec::new());
+
+/// The start of a range of `size` bytes (a multiple of the page size) taken from POOL: the lowest
+/// address of the smallest free range that fits, if any does. It is cleared: the memory a
+/// Windows heap gets for a big block or a segment comes from VirtualAlloc, zeroed, and programs
+/// count on it (Blood Money drew its world black on a reused load buffer's leftovers). The pages
+/// were touched before, so clearing them costs no memory.
+fn pool_take(size: u32, mem: &mut Memory) -> Option<u32> {
+    let mut pool = POOL.lock().unwrap();
+    let (i, _) = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.end - r.start >= size)
+        .min_by_key(|(_, r)| r.end - r.start)?;
+    let addr = pool[i].start;
+    pool[i].start += size;
+    if pool[i].is_empty() {
+        pool.remove(i);
+    }
+    drop(pool);
+    mem[addr..][..size as usize].fill(0);
+    Some(addr)
+}
+
+/// Give `range` back to POOL, merging it with its neighbours.
+fn pool_give(range: std::ops::Range<u32>) {
+    if range.is_empty() {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap();
+    let i = pool.partition_point(|r| r.start < range.start);
+    pool.insert(i, range);
+    if i + 1 < pool.len() && pool[i].end == pool[i + 1].start {
+        pool[i].end = pool[i + 1].end;
+        pool.remove(i + 1);
+    }
+    if i > 0 && pool[i - 1].end == pool[i].start {
+        pool[i - 1].end = pool[i].end;
+        pool.remove(i);
+    }
+}
+
+/// POOL's free bytes and ranges (THESEUS_MEMSTAT).
+pub fn pool_stats() -> (u32, usize) {
+    let pool = POOL.lock().unwrap();
+    (pool.iter().map(|r| r.end - r.start).sum(), pool.len())
 }
 
 impl Heap {
@@ -29,6 +101,7 @@ impl Heap {
             grow: 0,
             segments: RefCell::new(vec![addr..addr + size]),
             freelist: RefCell::new(FreeList::new(addr, size)),
+            big: Default::default(),
         }
     }
 
@@ -55,6 +128,9 @@ impl Heap {
 
     /// `alloc`, or None when the heap is full and can't grow (malloc's NULL).
     pub fn try_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
+        if self.grow != 0 && size >= BIG {
+            return self.alloc_big(mem, size);
+        }
         if let Some(addr) = self.freelist.borrow_mut().alloc(mem, size) {
             return Some(addr);
         }
@@ -65,7 +141,9 @@ impl Heap {
         // leftovers: blocks don't span segments unless they happen to be adjacent.
         let need = size.checked_add(4 + 2 * ALIGN)?;
         let seg = runtime::round_to_page(need.max(self.grow));
-        let addr = {
+        let addr = if let Some(addr) = pool_take(seg, mem) {
+            addr
+        } else {
             let mut mappings = crate::kernel32::mappings();
             if !mappings.has_room(seg) {
                 log::warn!(
@@ -90,6 +168,45 @@ impl Heap {
         freelist.alloc(mem, size)
     }
 
+    /// A block of BIG bytes or more in a range of its own: from POOL if a freed range fits,
+    /// otherwise newly mapped. Laid out as the free list's blocks are (the header at 4 mod 8,
+    /// the data 8-aligned), so that size() and shrink() read it the same way.
+    fn alloc_big(&self, mem: &mut Memory, requested: u32) -> Option<u32> {
+        let block = requested.checked_add(4 + SLACK)? & !SLACK;
+        let range_size = runtime::round_to_page(block.checked_add(4)?);
+        let start = match pool_take(range_size, mem) {
+            Some(addr) => addr,
+            None => {
+                let mut mappings = crate::kernel32::mappings();
+                if !mappings.has_room(range_size) {
+                    log::warn!(
+                        "heap {:#x} ({}): no guest memory left for a {} KB block",
+                        self.addr,
+                        self.desc,
+                        range_size >> 10
+                    );
+                    return None;
+                }
+                let addr = mappings.alloc_heap(format!("{} big block", self.desc), range_size);
+                log::info!(
+                    "heap {:#x} ({}): a {} KB block mapped at {addr:#x} (pool: {} KB free)",
+                    self.addr,
+                    self.desc,
+                    range_size >> 10,
+                    pool_stats().0 >> 10
+                );
+                addr
+            }
+        };
+        runtime::note_guest_top(start + range_size);
+        let header = start + 4;
+        mem.write::<u32>(header, block | (block - 4 - requested));
+        self.big
+            .borrow_mut()
+            .insert(header + 4, start..start + range_size);
+        Some(header + 4)
+    }
+
     /// The size the block at `addr` was allocated with.
     #[allow(unused)]
     pub fn size(&self, mem: &mut Memory, addr: u32) -> u32 {
@@ -103,7 +220,18 @@ impl Heap {
         let f = self.freelist.borrow();
         let free = f.nodes.iter().map(|n| n.size).sum::<u32>()
             + f.bins.iter().map(|(s, v)| s * v.len() as u32).sum::<u32>();
-        (f.size, free, f.top)
+        (f.size + self.big_blocks().1, free, f.top)
+    }
+
+    /// Big blocks: how many, and the bytes of their ranges (THESEUS_MEMSTAT).
+    pub fn big_blocks(&self) -> (usize, u32) {
+        let big = self.big.borrow();
+        (big.len(), big.values().map(|r| r.end - r.start).sum())
+    }
+
+    /// The ranges of the heap's big blocks (THESEUS_MEMSTAT).
+    pub fn big_ranges(&self) -> Vec<std::ops::Range<u32>> {
+        self.big.borrow().values().cloned().collect()
     }
 
     /// The heap's segments with the bytes free in each (THESEUS_MEMSTAT; bins not counted).
@@ -142,6 +270,13 @@ impl Heap {
             "shrink to {size:#x} grows the block"
         );
         mem.write::<u32>(at, new_block | (new_block - 4 - size));
+        if let Some(range) = self.big.borrow_mut().get_mut(&addr) {
+            // A big block's whole pages past its new end go back to POOL.
+            let end = runtime::round_to_page(at + new_block);
+            pool_give(end..range.end);
+            range.end = end;
+            return;
+        }
         if new_block < old_block {
             let tail = at + new_block;
             mem.write::<u32>(tail, old_block - new_block);
@@ -150,6 +285,10 @@ impl Heap {
     }
 
     pub fn free(&self, mem: &mut Memory, addr: u32) {
+        if let Some(range) = self.big.borrow_mut().remove(&addr) {
+            pool_give(range);
+            return;
+        }
         let at = addr.wrapping_sub(4);
         if !self.segments.borrow().iter().any(|r| r.contains(&at)) {
             log::error!("free of addr not on heap");
@@ -529,11 +668,15 @@ mod tests {
         let _ = (b, c);
     }
 
+    /// The guest memory's mappings and POOL are global: the tests using them take turns.
+    static GLOBAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A heap that runs out maps another segment (where the guest memory has room) and keeps
-    /// handing out blocks; with no room left it fails like a full heap. The guest memory's
-    /// mappings are global, so this is the only test using them.
+    /// handing out blocks; with no room left it fails like a full heap.
     #[test]
     fn grows_by_segments() {
+        let _turn = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        POOL.lock().unwrap().clear();
         let mut mem = Memory::leak_new(0x40_0000);
         mem.null_page = false;
         let mut m = runtime::Mappings::default();
@@ -554,5 +697,62 @@ mod tests {
         assert_eq!(heap.size(&mut mem, c), 0x10000);
         // No room: None, not a panic.
         assert!(heap.try_alloc(&mut mem, 0x40_0000).is_none());
+    }
+
+    /// A big block gets a range of its own; freed, the range serves another heap's big block or
+    /// segment rather than staying with its heap. HeapSize works on it as on any block, and a
+    /// shrink in place gives its whole pages past the new end back.
+    #[test]
+    fn big_blocks_return_to_the_pool() {
+        let _turn = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        POOL.lock().unwrap().clear();
+        let mut mem = Memory::leak_new(0x400_0000);
+        mem.null_page = false;
+        let mut m = runtime::Mappings::default();
+        m.set_limit(0x400_0000);
+        *crate::kernel32::mappings() = m;
+        crate::kernel32::mappings().alloc("low".into(), 0x1000);
+        let a = Heap::create("a", 0x1000, 0x1000);
+        let b = Heap::create("b", 0x1000, 0x2000);
+        let big = a.alloc(&mut mem, BIG + 0x2100);
+        assert_eq!(big % 8, 0);
+        assert_eq!(a.size(&mut mem, big), BIG + 0x2100);
+        assert_eq!(a.big_blocks(), (1, BIG + 0x3000));
+        mem[big..][..(BIG + 0x2100) as usize].fill(0x77);
+        // Shrunk by two pages and a bit: two pages go back.
+        a.shrink(&mut mem, big, BIG + 0x10);
+        assert_eq!(a.size(&mut mem, big), BIG + 0x10);
+        assert_eq!(a.big_blocks(), (1, BIG + 0x1000));
+        assert_eq!(pool_stats(), (0x2000, 1));
+        assert!(
+            mem[big..][..(BIG + 0x10) as usize]
+                .iter()
+                .all(|&x| x == 0x77)
+        );
+        let small = a.alloc(&mut mem, 0x100);
+        assert!(!(big..big + BIG).contains(&small));
+        a.free(&mut mem, big);
+        // Coalesced with the two pages given back before.
+        assert_eq!(pool_stats(), (BIG + 0x3000, 1));
+        assert_eq!(a.big_blocks(), (0, 0));
+        // Another heap's big block takes the range, cleared.
+        let again = b.alloc(&mut mem, BIG);
+        assert_eq!(again, big);
+        assert!(mem[again..][..BIG as usize].iter().all(|&x| x == 0));
+        b.free(&mut mem, again);
+        // And so does a segment, when a heap must grow for small blocks.
+        let (before, _) = pool_stats();
+        let mut blocks = vec![];
+        while pool_stats().0 == before {
+            blocks.push(b.alloc(&mut mem, 0x800));
+        }
+        assert!(blocks.iter().any(|&x| (big - 8..big + BIG).contains(&x)));
+        assert_eq!(pool_stats().0, before - 0x2000);
+        // Heap stats count big blocks as reserved and in use.
+        let c = b.alloc(&mut mem, BIG);
+        let (size, free, _) = b.stats();
+        assert!(size - free >= BIG);
+        b.free(&mut mem, c);
+        a.free(&mut mem, small);
     }
 }
