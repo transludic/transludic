@@ -231,8 +231,9 @@ export function setAudioPaused(on: boolean) {
 }
 
 // Every gesture, not just the first: iOS also suspends audio ("interrupted") for calls and
-// for switching apps.
-for (const type of ["pointerdown", "pointerup", "touchend", "keydown", "click"]) {
+// for switching apps. touchstart too: the first moment of any touch, before the program's own
+// handling (where a browser lets audio start then).
+for (const type of ["touchstart", "pointerdown", "pointerup", "touchend", "keydown", "click"]) {
   window.addEventListener(type, resume, { capture: true });
 }
 
