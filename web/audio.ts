@@ -272,6 +272,7 @@ export async function openAudio(
   node.port.onmessage = (e) => Object.assign(audioStats, e.data);
   node.onprocessorerror = () => report("audio: the player stopped with an error");
   node.connect(c.destination);
+  recordAudio(c, node);
   const counters = new Int32Array(buffer, countersAddr, 3);
   rings.set(countersAddr, { counters, node });
   if (paused) await c.suspend();
@@ -280,6 +281,31 @@ export async function openAudio(
     (c.state === "running" ? "" : " (tap to start)"));
   (globalThis as any).audioStats = audioStats;
   (globalThis as any).audioContext = c; // for tests (tools/dx_web.mjs)
+}
+
+/** ?audiorec (tools): the program's sound as it plays, recorded from its first stream (a
+ * MediaRecorder on the context; muted output still records); `globalThis.__audioRec()` stops it
+ * and returns a data URL (audio/webm). */
+let recorder: { dest: MediaStreamAudioDestinationNode; rec: MediaRecorder; parts: Blob[] } | undefined;
+function recordAudio(c: AudioContext, node: AudioNode) {
+  if (!new URLSearchParams(location.search).has("audiorec")) return;
+  if (!recorder) {
+    const dest = c.createMediaStreamDestination();
+    const rec = new MediaRecorder(dest.stream);
+    const parts: Blob[] = [];
+    rec.ondataavailable = (e) => parts.push(e.data);
+    rec.start(1000);
+    recorder = { dest, rec, parts };
+    (globalThis as any).__audioRec = () => new Promise<string>((done) => {
+      rec.onstop = () => {
+        const r = new FileReader();
+        r.onload = () => done(r.result as string);
+        r.readAsDataURL(new Blob(parts, { type: rec.mimeType }));
+      };
+      rec.stop();
+    });
+  }
+  node.connect(recorder.dest);
 }
 
 /** The program closed the stream whose ring has its counters at `countersAddr` (host's

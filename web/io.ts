@@ -75,7 +75,8 @@ async function answer(call: Call) {
 export type IoRequest =
   | { req: number; op: "export" }
   | { req: number; op: "import"; files: [string, Uint8Array][] }
-  | { req: number; op: "download" };
+  | { req: number; op: "download" }
+  | { req: number; op: "workset" };
 
 async function request(r: IoRequest): Promise<unknown> {
   if (!files) throw new Error("the game's files aren't open yet");
@@ -89,6 +90,8 @@ async function request(r: IoRequest): Promise<unknown> {
     }
     case "download":
       return files.downloadAll((have, total) => postMessage({ offline: { have, total } }));
+    case "workset":
+      return files.workset();
   }
 }
 
@@ -113,9 +116,30 @@ self.onmessage = async (e: MessageEvent<{ init?: IoInit; port?: MessagePort } & 
       return;
     }
     diag("files listed", { files: files.list().length });
-    postMessage({ ready: files.list() });
     // (Often in a hosted build: its start screen shows the download.)
     setInterval(() => postMessage({ stats: files.stats }), HOSTED ? 250 : 1000);
+    // The working set a recorded run read (`<tree>-workset.json`, tools: the page's
+    // __ioRequest("workset")), downloaded before the program starts: reads that wait on the
+    // network stall the game's frames (a mission's first visit stuttered for seconds on an iPad).
+    const ws = init.index.replace(/-index\.json$/, "-workset.json");
+    if (ws !== init.index && !new URLSearchParams(location.search).has("noworkset")) {
+      try {
+        const r = await fetch(ws, { cache: "no-store" });
+        if (r.ok && (r.headers.get("Content-Type") ?? "").includes("json")) {
+          const list = (await r.json()) as [string, number][];
+          const t0 = performance.now();
+          let lastHave = 0;
+          await files.prefetch(list, (have, total) => {
+            lastHave = have;
+            postMessage({ prefetch: { have, total } });
+          });
+          log(`working set: ${list.length} pieces, ${(lastHave / 2 ** 20).toFixed(1)} MB checked or fetched in ${(performance.now() - t0).toFixed(0)} ms\n`);
+        }
+      } catch (e) {
+        log(`working set ${ws}: ${e}\n`);
+      }
+    }
+    postMessage({ ready: files.list() });
   }
   // The program's worker: one call at a time (it waits for each answer).
   if (port) port.onmessage = (m: MessageEvent<Call>) => answer(m.data);

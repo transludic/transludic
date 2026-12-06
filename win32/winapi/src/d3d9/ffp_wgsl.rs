@@ -1,0 +1,620 @@
+//! Direct3D 9's fixed-function pipeline as generated WGSL, for the WebGPU backend: a port of
+//! ffp.rs (same keys, same math), with the conventions of wgsl.rs (constants from the frame's
+//! storage buffer at the draw's bases, textures in group 1, no y flip).
+
+use super::ffp::{PsKey, Stage, VsKey, attr, ta, top};
+use super::wgsl;
+use std::fmt::Write;
+
+/// The vertex block (vec4s from the draw's base), in order: the position fixup, world-view and
+/// projection (4 each, Direct3D's rows as WGSL's columns, as GL uploads them), the normal matrix
+/// (3, columns), screen mapping, material diffuse, ambient, specular, emissive, (power), the
+/// ambient light, fog parameters, point size, the 8 texture matrices; then, with lighting, 8 each
+/// of the lights' diffuse, specular, ambient, position, direction, attenuation and spot values.
+pub mod vs {
+    pub const POSFIX: u32 = 0;
+    pub const WV: u32 = 1;
+    pub const PROJ: u32 = 5;
+    pub const NORMAL: u32 = 9;
+    pub const SCREEN: u32 = 12;
+    pub const MAT_DIFFUSE: u32 = 13;
+    pub const MAT_AMBIENT: u32 = 14;
+    pub const MAT_SPECULAR: u32 = 15;
+    pub const MAT_EMISSIVE: u32 = 16;
+    pub const MAT_POWER: u32 = 17;
+    pub const AMBIENT: u32 = 18;
+    pub const FOG: u32 = 19;
+    pub const POINTSIZE: u32 = 20;
+    pub const TEXMAT: u32 = 21;
+    pub const UNLIT_SIZE: u32 = 53;
+    pub const L_DIFFUSE: u32 = 53;
+    pub const L_SPECULAR: u32 = 61;
+    pub const L_AMBIENT: u32 = 69;
+    pub const L_POS: u32 = 77;
+    pub const L_DIR: u32 = 85;
+    pub const L_ATT: u32 = 93;
+    pub const L_SPOT: u32 = 101;
+    pub const LIT_SIZE: u32 = 109;
+}
+
+/// The pixel block: wgsl.rs's header (alpha reference, fog color, fog parameters), the texture
+/// factor, the stages' constants (8), bump matrices (8) and luminance (8).
+pub mod ps {
+    pub const TFACTOR: u32 = 3;
+    pub const TSSCONST: u32 = 4;
+    pub const BUMPENV: u32 = 12;
+    pub const BUMPLUM: u32 = 20;
+    /// The samplers' array layers (wgsl::layer).
+    pub const LAYERS: u32 = 28;
+    pub const SIZE: u32 = 32;
+}
+
+/// The vertex attributes a draw provides, by fixed-function location (ffp::attr): which are
+/// there and their WGSL kinds (wgsl::VsKey::kinds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Inputs {
+    pub present: u16,
+    pub kinds: [u8; 16],
+}
+
+fn mcs(src: u8, material: &str) -> String {
+    match src {
+        1 => "diffuse_in".to_string(),
+        2 => "specular_in".to_string(),
+        _ => material.to_string(),
+    }
+}
+
+/// `D[vb + n]`.
+fn c(n: u32) -> String {
+    format!("D[vb + {n}u]")
+}
+
+fn mat4(n: u32) -> String {
+    format!(
+        "mat4x4f({}, {}, {}, {})",
+        c(n),
+        c(n + 1),
+        c(n + 2),
+        c(n + 3)
+    )
+}
+
+/// The fixed-function vertex shader for a key, and its block size.
+pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
+    let mut s = String::new();
+    s.push_str(wgsl::BINDINGS);
+    s.push_str(wgsl::VOUT);
+    s.push_str(wgsl::FIXUP);
+    s.push_str("fn ffp_normalize(n: vec3f) -> vec3f { let l = dot(n, n); return select(n * inverseSqrt(l), n, l == 0.0); }\n");
+    s.push_str(wgsl::DID);
+    s.push_str(
+        "@vertex\nfn main(@builtin(instance_index) iid: u32, @builtin(vertex_index) vid: u32",
+    );
+    let names = [
+        (attr::POSITION, "a_pos"),
+        (attr::NORMAL, "a_normal"),
+        (attr::PSIZE, "a_psize"),
+        (attr::DIFFUSE, "a_diffuse"),
+        (attr::SPECULAR, "a_specular"),
+    ];
+    let decl = |s: &mut String, loc: u32, name: &str| {
+        if inp.present & (1 << loc) != 0 {
+            let _ = write!(
+                s,
+                ", @location({loc}) {name}_in: {}",
+                wgsl::input_type(inp.kinds[loc as usize & 15])
+            );
+        }
+    };
+    for (loc, name) in names {
+        decl(&mut s, loc, name);
+    }
+    for i in 0..8 {
+        decl(&mut s, attr::TEXCOORD0 + i, &format!("a_tex{i}"));
+    }
+    s.push_str(") -> VOut {\n    let did = d3d_did(iid, vid);\n    let vb = HD[did].x;\n");
+    let input = |s: &mut String, loc: u32, name: &str, default: &str| {
+        if inp.present & (1 << loc) != 0 {
+            let _ = writeln!(s, "    let {name} = vec4f({name}_in);");
+        } else {
+            let _ = writeln!(s, "    let {name} = {default};");
+        }
+    };
+    input(&mut s, attr::POSITION, "a_pos", "vec4f(0.0, 0.0, 0.0, 1.0)");
+    input(
+        &mut s,
+        attr::NORMAL,
+        "a_normal",
+        "vec4f(0.0, 0.0, 0.0, 1.0)",
+    );
+    input(&mut s, attr::PSIZE, "a_psize", "vec4f(1.0)");
+    input(&mut s, attr::DIFFUSE, "a_diffuse", "vec4f(1.0)");
+    input(&mut s, attr::SPECULAR, "a_specular", "vec4f(0.0)");
+    for i in 0..8u32 {
+        input(
+            &mut s,
+            attr::TEXCOORD0 + i,
+            &format!("a_tex{i}"),
+            "vec4f(0.0, 0.0, 0.0, 1.0)",
+        );
+    }
+    s.push_str("    var o: VOut;\n    o.did = did;\n");
+    let bgra = |bit: u8| if k.color_bgra & bit != 0 { ".zyxw" } else { "" };
+    if k.diffuse {
+        let _ = writeln!(s, "    let diffuse_in = a_diffuse{};", bgra(1));
+    } else {
+        s.push_str("    let diffuse_in = vec4f(1.0);\n");
+    }
+    if k.specular {
+        let _ = writeln!(s, "    let specular_in = a_specular{};", bgra(2));
+    } else {
+        s.push_str("    let specular_in = vec4f(0.0);\n");
+    }
+    let pf = c(vs::POSFIX);
+    if k.rhw {
+        let sc = c(vs::SCREEN);
+        let _ = writeln!(
+            s,
+            "    var ec_pos = vec4f(a_pos.xyz, 1.0);
+    let w = select(1.0 / a_pos.w, 1.0, a_pos.w == 0.0);
+    let scr = {sc};
+    let clip = vec4f((a_pos.x - scr.x) * scr.z - 1.0, (a_pos.y - scr.y) * scr.w + 1.0, a_pos.z, 1.0) * w;
+    o.pos = d3d_fixup(clip, {pf});"
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "    var ec_pos = {} * vec4f(a_pos.xyz, 1.0);
+    o.pos = d3d_fixup({} * ec_pos, {pf});
+    ec_pos = ec_pos / ec_pos.w;",
+            mat4(vs::WV),
+            mat4(vs::PROJ)
+        );
+    }
+    s.push_str("    var normal = vec3f(0.0);\n");
+    if k.normal && !k.rhw {
+        let _ = writeln!(
+            s,
+            "    normal = mat3x3f({}.xyz, {}.xyz, {}.xyz) * a_normal.xyz;",
+            c(vs::NORMAL),
+            c(vs::NORMAL + 1),
+            c(vs::NORMAL + 2)
+        );
+        if k.normalize {
+            s.push_str("    normal = ffp_normalize(normal);\n");
+        }
+    }
+    if k.lighting && !k.rhw {
+        let (dm, sm, am, em) = (
+            mcs(k.mcs[0], &c(vs::MAT_DIFFUSE)),
+            mcs(k.mcs[1], &c(vs::MAT_SPECULAR)),
+            mcs(k.mcs[2], &c(vs::MAT_AMBIENT)),
+            mcs(k.mcs[3], &c(vs::MAT_EMISSIVE)),
+        );
+        let _ = writeln!(
+            s,
+            "    var ambient = {}.xyz;\n    var diffuse = vec3f(0.0);\n    var specular = vec4f(0.0);\n    var dir = vec3f(0.0);\n    var dst = vec3f(0.0);\n    var att = 0.0;\n    var t = 0.0;",
+            c(vs::AMBIENT)
+        );
+        let power = format!("{}.x", c(vs::MAT_POWER));
+        for (i, &ty) in k.lights.iter().enumerate() {
+            if ty == 0 {
+                break;
+            }
+            let i = i as u32;
+            let (ld, ls, la, lp, lr, lt, lo) = (
+                c(vs::L_DIFFUSE + i),
+                c(vs::L_SPECULAR + i),
+                c(vs::L_AMBIENT + i),
+                c(vs::L_POS + i),
+                c(vs::L_DIR + i),
+                c(vs::L_ATT + i),
+                c(vs::L_SPOT + i),
+            );
+            let footer = |s: &mut String| {
+                let _ = writeln!(
+                    s,
+                    "        diffuse += saturate(dot(dir, normal)) * {ld}.xyz * att;"
+                );
+                if k.local_viewer {
+                    s.push_str(
+                        "        t = dot(normal, ffp_normalize(dir - ffp_normalize(ec_pos.xyz)));\n",
+                    );
+                } else {
+                    s.push_str(
+                        "        t = dot(normal, ffp_normalize(dir + vec3f(0.0, 0.0, -1.0)));\n",
+                    );
+                }
+                if k.specular_enable {
+                    let _ = writeln!(
+                        s,
+                        "        if (dot(dir, normal) > 0.0 && t > 0.0) {{ specular += pow(t, {power}) * {ls} * att; }}"
+                    );
+                }
+            };
+            match ty {
+                3 => {
+                    let _ = writeln!(
+                        s,
+                        "    {{ ambient += {la}.xyz; att = 1.0; dir = ffp_normalize(-{lr}.xyz);"
+                    );
+                    if k.normal {
+                        footer(&mut s);
+                    }
+                    s.push_str("    }\n");
+                }
+                _ => {
+                    let _ = writeln!(
+                        s,
+                        "    dir = {lp}.xyz - ec_pos.xyz;
+    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;
+    if (dst.y <= {lt}.x) {{
+        dir = ffp_normalize(dir);
+        att = 1.0 / dot(dst, {lt}.yzw);"
+                    );
+                    if ty == 2 {
+                        let _ = writeln!(
+                            s,
+                            "        t = dot(-dir, ffp_normalize({lr}.xyz));
+        if (t <= {lo}.y) {{ att = 0.0; }}
+        else if (t <= {lo}.x) {{ att *= pow((t - {lo}.y) / ({lo}.x - {lo}.y), {lo}.z); }}"
+                        );
+                    }
+                    let _ = writeln!(s, "        ambient += {la}.xyz * att;");
+                    if k.normal {
+                        footer(&mut s);
+                    }
+                    s.push_str("    }\n");
+                }
+            }
+        }
+        let _ = writeln!(
+            s,
+            "    let color0 = vec4f({am}.xyz * ambient + {dm}.xyz * diffuse + {em}.xyz, {dm}.w);"
+        );
+        if k.specular_enable {
+            let _ = writeln!(s, "    let color1 = {sm} * specular;");
+        } else {
+            s.push_str("    let color1 = specular_in;\n");
+        }
+    } else {
+        s.push_str("    let color0 = diffuse_in;\n    let color1 = specular_in;\n");
+    }
+    s.push_str("    o.c0 = saturate(color0);\n    o.c1 = saturate(color1);\n");
+    for i in 0..8 {
+        let tg = k.texgen[i];
+        let set = (tg & 15) as usize;
+        let coord = match tg >> 4 {
+            1 => "vec4f(normal, 1.0)".to_string(),
+            2 => "ec_pos".to_string(),
+            3 => "vec4f(reflect(ffp_normalize(ec_pos.xyz), normal), 1.0)".to_string(),
+            4 => {
+                let _ = writeln!(
+                    s,
+                    "    {{ let r = reflect(ffp_normalize(ec_pos.xyz), normal); let m = 2.0 * length(vec3f(r.xy, r.z + 1.0)); o.t{i} = vec4f(r.xy / m + 0.5, 0.0, 1.0); }}"
+                );
+                continue;
+            }
+            _ if set < k.tex_sets as usize => {
+                if k.tex_transform[i] != 0 {
+                    match k.tex_dims[set] {
+                        1 => format!("vec4f(a_tex{set}.x, 1.0, 0.0, 0.0)"),
+                        2 => format!("vec4f(a_tex{set}.xy, 1.0, 0.0)"),
+                        3 => format!("vec4f(a_tex{set}.xyz, 1.0)"),
+                        _ => format!("a_tex{set}"),
+                    }
+                } else {
+                    format!("a_tex{set}")
+                }
+            }
+            _ => "vec4f(0.0, 0.0, 0.0, 1.0)".to_string(),
+        };
+        if k.tex_transform[i] != 0 && !k.rhw {
+            let _ = writeln!(
+                s,
+                "    o.t{i} = {} * {coord};",
+                mat4(vs::TEXMAT + 4 * i as u32)
+            );
+        } else {
+            let _ = writeln!(s, "    o.t{i} = {coord};");
+        }
+    }
+    let fog = c(vs::FOG);
+    let depth = if k.range_fog {
+        "length(ec_pos.xyz)"
+    } else {
+        "abs(ec_pos.z)"
+    };
+    match k.fog {
+        1 => {
+            let _ = writeln!(s, "    o.fog = ({fog}.y - {depth}) * {fog}.w;");
+        }
+        2 => {
+            let _ = writeln!(s, "    o.fog = exp(-{fog}.z * {depth});");
+        }
+        3 => {
+            let _ = writeln!(
+                s,
+                "    {{ let f = {fog}.z * {depth}; o.fog = exp(-f * f); }}"
+            );
+        }
+        4 => s.push_str("    o.fog = specular_in.w;\n"),
+        5 => {
+            let _ = writeln!(s, "    o.fog = {depth};");
+        }
+        _ => s.push_str("    o.fog = 1.0;\n"),
+    }
+    s.push_str("    return o;\n}\n");
+    let size = if k.lighting && !k.rhw {
+        vs::LIT_SIZE
+    } else {
+        vs::UNLIT_SIZE
+    };
+    (s, size)
+}
+
+fn p(n: u32) -> String {
+    format!("D[pb + {n}u]")
+}
+
+fn arg(a: u8, stage: usize, out: &mut String, n: usize) -> String {
+    let mut v = match a & ta::SELECTMASK {
+        ta::DIFFUSE => "d3d_c0".to_string(),
+        ta::CURRENT => "ret".to_string(),
+        ta::TEXTURE => format!("tex{stage}"),
+        ta::TFACTOR => p(ps::TFACTOR),
+        ta::SPECULAR => "d3d_c1".to_string(),
+        ta::TEMP => "temp_reg".to_string(),
+        ta::CONSTANT => p(ps::TSSCONST + stage as u32),
+        _ => "vec4f(0.0)".to_string(),
+    };
+    if a & ta::COMPLEMENT != 0 {
+        let _ = writeln!(out, "    arg{n} = vec4f(1.0) - {v};");
+        v = format!("arg{n}");
+    }
+    if a & ta::ALPHAREPLICATE != 0 {
+        let _ = writeln!(out, "    arg{n} = vec4f({v}.w);");
+        v = format!("arg{n}");
+    }
+    v
+}
+
+/// One stage's color (`mask` ".xyz") or alpha (".w") or both (""): writes `ret` or `temp_reg`.
+fn op(out: &mut String, stage: usize, mask: &str, temp: bool, o: u8, args: [u8; 3]) {
+    let d = if temp { "temp_reg" } else { "ret" };
+    let a1 = arg(args[1], stage, out, 1);
+    let a2 = arg(args[2], stage, out, 2);
+    let a0 = arg(args[0], stage, out, 0);
+    let m = mask;
+    let tf = p(ps::TFACTOR);
+    // A constant of the mask's width (WGSL doesn't widen scalars in clamp/select).
+    let e = match o {
+        top::DISABLE | top::BUMPENVMAP | top::BUMPENVMAPLUMINANCE => return,
+        top::SELECTARG1 => format!("{a1}{m}"),
+        top::SELECTARG2 => format!("{a2}{m}"),
+        top::MODULATE => format!("{a1}{m} * {a2}{m}"),
+        top::MODULATE2X => format!("saturate({a1}{m} * {a2}{m} * 2.0)"),
+        top::MODULATE4X => format!("saturate({a1}{m} * {a2}{m} * 4.0)"),
+        top::ADD => format!("saturate({a1}{m} + {a2}{m})"),
+        top::ADDSIGNED => format!("saturate({a1}{m} + ({a2} - vec4f(0.5)){m})"),
+        top::ADDSIGNED2X => format!("saturate(({a1}{m} + ({a2} - vec4f(0.5)){m}) * 2.0)"),
+        top::SUBTRACT => format!("saturate({a1}{m} - {a2}{m})"),
+        top::ADDSMOOTH => format!("saturate((vec4f(1.0) - {a1}){m} * {a2}{m} + {a1}{m})"),
+        top::BLENDDIFFUSEALPHA => format!("mix({a2}{m}, {a1}{m}, d3d_c0.w)"),
+        top::BLENDTEXTUREALPHA => format!("mix({a2}{m}, {a1}{m}, tex{stage}.w)"),
+        top::BLENDFACTORALPHA => format!("mix({a2}{m}, {a1}{m}, {tf}.w)"),
+        top::BLENDTEXTUREALPHAPM => {
+            format!("saturate({a2}{m} * (1.0 - tex{stage}.w) + {a1}{m})")
+        }
+        top::BLENDCURRENTALPHA => format!("mix({a2}{m}, {a1}{m}, ret.w)"),
+        top::PREMODULATE => format!("{a1}{m}"),
+        top::MODULATEALPHA_ADDCOLOR => format!("saturate({a2}{m} * {a1}.w + {a1}{m})"),
+        top::MODULATECOLOR_ADDALPHA => format!("saturate({a1}{m} * {a2}{m} + {a1}.w)"),
+        top::MODULATEINVALPHA_ADDCOLOR => {
+            format!("saturate({a2}{m} * (1.0 - {a1}.w) + {a1}{m})")
+        }
+        top::MODULATEINVCOLOR_ADDALPHA => {
+            format!("saturate((vec4f(1.0) - {a1}){m} * {a2}{m} + {a1}.w)")
+        }
+        top::DOTPRODUCT3 => {
+            let v = format!("vec4f(saturate(dot({a1}.xyz - 0.5, {a2}.xyz - 0.5) * 4.0))");
+            format!("{v}{m}")
+        }
+        top::MULTIPLYADD => format!("saturate({a1}{m} * {a2}{m} + {a0}{m})"),
+        top::LERP => format!("mix({a2}{m}, {a1}{m}, {a0}{m})"),
+        _ => format!("{a1}{m}"),
+    };
+    match m {
+        "" => {
+            let _ = writeln!(out, "    {d} = {e};");
+        }
+        ".w" => {
+            let _ = writeln!(out, "    {d}.w = {e};");
+        }
+        _ => {
+            let _ = writeln!(out, "    {d} = vec4f({e}, {d}.w);");
+        }
+    }
+}
+
+fn uses_texture(st: &Stage) -> bool {
+    let any = |args: [u8; 3]| args.iter().any(|&a| a & ta::SELECTMASK == ta::TEXTURE);
+    any(st.carg)
+        || any(st.aarg)
+        || matches!(
+            st.cop,
+            top::BLENDTEXTUREALPHA
+                | top::BLENDTEXTUREALPHAPM
+                | top::BUMPENVMAP
+                | top::BUMPENVMAPLUMINANCE
+        )
+        || matches!(st.aop, top::BLENDTEXTUREALPHA | top::BLENDTEXTUREALPHAPM)
+}
+
+/// The stages whose texture the fragment shader samples (bit per stage).
+pub fn samplers(k: &PsKey) -> u16 {
+    let n = (k.count as usize).min(8);
+    let mut m = 0;
+    for (i, st) in k.stages[..n].iter().enumerate() {
+        if uses_texture(st) {
+            m |= 1 << i;
+        }
+    }
+    m
+}
+
+/// The fixed-function fragment shader for a key.
+pub fn fragment(k: &PsKey) -> String {
+    let mut s = String::from("diagnostic(off, derivative_uniformity);\n");
+    s.push_str(wgsl::BINDINGS);
+    s.push_str(wgsl::VOUT);
+    let n = (k.count as usize).min(8);
+    let mut types = [0u8; 16];
+    let mut fixups = [0u8; 16];
+    for (i, st) in k.stages[..n].iter().enumerate() {
+        types[i] = st.tex_type;
+        fixups[i] = st.fixup;
+    }
+    wgsl::texture_decls(&mut s, samplers(k), &types, &fixups);
+    s.push_str(
+        "@fragment\nfn main(vin: VOut) -> @location(0) vec4f {\n    let pb = HD[vin.did].y;\n",
+    );
+    s.push_str(wgsl::PS_INPUTS);
+    s.push_str("    var ret = d3d_c0;\n    var temp_reg = vec4f(0.0);\n    var arg0 = vec4f(0.0);\n    var arg1 = vec4f(0.0);\n    var arg2 = vec4f(0.0);\n");
+    for (i, st) in k.stages[..n].iter().enumerate() {
+        if !uses_texture(st) {
+            let _ = writeln!(s, "    var tex{i} = vec4f(1.0);");
+            continue;
+        }
+        let tc = format!("d3d_t{i}");
+        let coord = if i > 0
+            && matches!(
+                k.stages[i - 1].cop,
+                top::BUMPENVMAP | top::BUMPENVMAPLUMINANCE
+            ) {
+            let b = (i - 1) as u32;
+            let m = p(ps::BUMPENV + b);
+            format!("vec4f({tc}.xy + mat2x2f({m}.xy, {m}.zw) * tex{b}.xy, {tc}.zw)")
+        } else {
+            tc
+        };
+        let (t, sm) = (format!("T{i}"), format!("S{i}"));
+        let uv = match (st.tex_type, st.projected) {
+            (0, 2) => format!("({coord}).xy / ({coord}).y"),
+            (0, 3) => format!("({coord}).xy / ({coord}).z"),
+            (0, 4) => format!("({coord}).xy / ({coord}).w"),
+            (0, _) => format!("({coord}).xy"),
+            (_, p) if p != 0 => format!("({coord}).xyz / ({coord}).w"),
+            _ => format!("({coord}).xyz"),
+        };
+        let arr = if st.tex_type == 0 && st.fixup & wgsl::ARRAYED != 0 {
+            format!(", {}", wgsl::layer(i as u16, ps::LAYERS))
+        } else {
+            String::new()
+        };
+        let lookup = wgsl::fixup(st.fixup, &format!("textureSample({t}, {sm}, {uv}{arr})"));
+        let _ = writeln!(s, "    var tex{i} = {lookup};");
+        if i > 0 && k.stages[i - 1].cop == top::BUMPENVMAPLUMINANCE {
+            let b = (i - 1) as u32;
+            let l = p(ps::BUMPLUM + b);
+            let _ = writeln!(
+                s,
+                "    tex{i} = vec4f(tex{i}.rgb * saturate(tex{b}.z * {l}.x + {l}.y), tex{i}.a);"
+            );
+        }
+    }
+    for (i, st) in k.stages[..n].iter().enumerate() {
+        if st.cop == top::DISABLE {
+            break;
+        }
+        if st.cop == st.aop && st.carg == st.aarg && st.cop != top::DOTPRODUCT3 {
+            op(&mut s, i, "", st.temp, st.cop, st.carg);
+            continue;
+        }
+        op(&mut s, i, ".xyz", st.temp, st.cop, st.carg);
+        if st.cop == top::DOTPRODUCT3 {
+            let d = if st.temp { "temp_reg" } else { "ret" };
+            let _ = writeln!(s, "    {d}.w = {d}.x;");
+        } else {
+            op(&mut s, i, ".w", st.temp, st.aop, st.aarg);
+        }
+    }
+    if k.specular_add {
+        s.push_str("    ret = vec4f(saturate(ret.xyz + d3d_c1.xyz), ret.w);\n");
+    }
+    wgsl::frag_epilogue(&mut s, k.common, "ret");
+    s.push_str("    return ret;\n}\n");
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn save(name: &str, s: &str) {
+        if let Ok(dir) = std::env::var("THESEUS_WGSL_OUT") {
+            std::fs::write(format!("{dir}/{name}.wgsl"), s).unwrap();
+        }
+    }
+
+    #[test]
+    fn ffp_variants() {
+        let mut k = VsKey {
+            diffuse: true,
+            color_bgra: 1,
+            tex_sets: 1,
+            lighting: true,
+            normal: true,
+            specular_enable: true,
+            fog: 1,
+            ..Default::default()
+        };
+        k.lights[0] = 3;
+        k.lights[1] = 2;
+        k.tex_dims[0] = 2;
+        k.tex_transform[0] = 2;
+        let inp = Inputs {
+            present: 1 << attr::POSITION
+                | 1 << attr::NORMAL
+                | 1 << attr::DIFFUSE
+                | 1 << attr::TEXCOORD0,
+            kinds: [0; 16],
+        };
+        let (v, size) = vertex(&k, &inp);
+        save("ffp_vs_lit", &v);
+        assert_eq!(size, vs::LIT_SIZE);
+        let rhw = VsKey {
+            rhw: true,
+            diffuse: true,
+            ..Default::default()
+        };
+        save("ffp_vs_rhw", &vertex(&rhw, &inp).0);
+        let mut pk = PsKey {
+            count: 2,
+            specular_add: true,
+            ..Default::default()
+        };
+        pk.stages[0] = Stage {
+            cop: top::MODULATE,
+            carg: [0, ta::TEXTURE, ta::DIFFUSE],
+            aop: top::SELECTARG1,
+            aarg: [0, ta::TEXTURE, 0],
+            ..Default::default()
+        };
+        pk.stages[1] = Stage {
+            cop: top::DOTPRODUCT3,
+            carg: [0, ta::TEXTURE | ta::COMPLEMENT, ta::CURRENT],
+            aop: top::LERP,
+            aarg: [ta::TFACTOR, ta::CURRENT, ta::CONSTANT | ta::ALPHAREPLICATE],
+            tex_type: 1,
+            projected: 4,
+            ..Default::default()
+        };
+        pk.common.fog = 4;
+        pk.common.alpha_func = 7;
+        let f = fragment(&pk);
+        save("ffp_ps", &f);
+        assert!(f.contains("var T1: texture_cube<f32>"), "{f}");
+    }
+}

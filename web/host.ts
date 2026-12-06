@@ -8,6 +8,7 @@ import { TouchControls, touchLayoutFor, touchSettings } from "./touchui.js";
 import { renderScale, watchScale } from "./renderscale.js";
 import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
+import { MAGIC as WEBGPU_MAGIC, WebGPUPlayer, requestGpu } from "./webgpu.js";
 import { frameShown, framesShown, pressHeld } from "./frames.js";
 import { WakeLock } from "./wakelock.js";
 import { Telemetry } from "./telemetry.js";
@@ -1146,6 +1147,10 @@ class Host implements exe.WasmHost {
   onFrame: ((workerMs: number | undefined) => void) | undefined;
   /** The program's WebGL (webgl.ts), on the game's canvas, made when its first commands come. */
   webgl: WebGL | undefined;
+  /** The program's WebGPU (webgpu.ts: d3d9's WebGPU backend), and the device made for it at
+   * startup (`?d3d9=`). A command buffer starting with WEBGPU_MAGIC goes to it. */
+  webgpu: WebGPUPlayer | undefined;
+  gpuDevice: any;
   glCanvas: HTMLCanvasElement | undefined;
   /** ?fps: when the last frame's buffer went (or goes) back to the worker. */
   private glDue = 0;
@@ -1160,8 +1165,10 @@ class Host implements exe.WasmHost {
   gl_run(ptr: number, len: number, busy: number, frame: number, workerMs?: number): void {
     const flag = new Int32Array(this.wasmMemory.buffer, busy, 1);
     const start = performance.now();
+    let pending: Promise<void> | undefined;
     try {
       Atomics.load(flag, 0); // (The worker stored it after the commands.)
+      const gpu = this.gpuDevice && new Uint32Array(this.wasmMemory.buffer, ptr, 1)[0] === WEBGPU_MAGIC;
       if (!this.glCanvas) {
         // Startup timing: the first frame, from the page's navigation start, and the game files
         // fetched so far (opfs.ts, through io.ts; the rest came from the OPFS cache).
@@ -1176,13 +1183,16 @@ class Host implements exe.WasmHost {
         this.window_ = c;
         this.messageQueue.listen(c);
         this.glCanvas = c;
-        this.webgl = new WebGL(this.wasmMemory, c, (text) => {
+        const log = (text: string) => {
           console.error(text);
           this.console_write(text + "\n");
-        });
+        };
+        if (gpu) this.webgpu = new WebGPUPlayer(this.wasmMemory, c, this.gpuDevice, log);
+        else this.webgl = new WebGL(this.wasmMemory, c, log);
         this.firstFrame?.();
       }
-      this.webgl?.run(ptr, len);
+      if (gpu) pending = this.webgpu?.run(ptr, len);
+      else this.webgl?.run(ptr, len);
       // Count the GPU's time too, what drawing at a higher resolution (?res) costs: reading a
       // pixel waits for everything drawn before it (finish() didn't wait, in Chrome).
       if (GL_STATS && frame) this.webgl?.gl.readPixels(0, 0, 1, 1, WebGL2RenderingContext.RGBA, WebGL2RenderingContext.UNSIGNED_BYTE, ONE_PIXEL);
@@ -1206,10 +1216,20 @@ class Host implements exe.WasmHost {
         this.glDue = Math.max(this.glDue + 1000 / FPS, now);
         if (this.glDue > now) setTimeout(done, this.glDue - now);
         else done();
+      } else if (pending) {
+        // A read-back: the worker waits until its bytes are in memory.
+        pending.then(done, done);
       } else {
         done();
       }
       if (frame) this.telemetry?.frame(now - start, workerMs);
+      // Pipelines compiled during a frame (not found among the ones warmed from earlier runs):
+      // each can stall the frame (webgpu.ts).
+      if (frame && this.webgpu?.pipeStats.frameMade) {
+        const ps = this.webgpu.pipeStats;
+        this.telemetry?.sample({ kind: "pipelines", made: ps.frameMade, total: ps.made, warm: ps.warm, warmed: ps.warmed, ms: Math.round(ps.ms), frameMs: Math.round(now - start) });
+        ps.frameMade = 0;
+      }
       if (frame) this.renderStats.workerMs += workerMs ?? 0;
       if (frame) this.onFrame?.(workerMs);
       // For test harnesses: GL frames run (renderStats counts 2D ones).
@@ -1218,14 +1238,16 @@ class Host implements exe.WasmHost {
       if (GL_STATS) {
         this.glStats.ms += now - start;
         if (frame && ++this.glStats.frames === 100) {
-          const w = this.webgl;
-          const tex = w?.texStats;
+          const w = this.webgl ?? this.webgpu;
+          const tex = this.webgl?.texStats;
+          const ps = this.webgpu?.pipeStats;
           const per = (w ? `, ${Math.round(w.commands / 100)} commands and ${Math.round(w.draws / 100)} draws per frame` : "") +
+            (ps ? `; pipelines: ${ps.made} compiled (${ps.ms.toFixed(0)} ms), ${ps.warm} found warmed (${ps.warmed} warmed)` : "") +
             (tex ? `; texture uploads so far: ${tex.calls}, ${(tex.bytes / 2 ** 20).toFixed(1)} MB in ${tex.ms.toFixed(0)} ms` +
               ` (compressed: ${tex.compressed.calls}, ${(tex.compressed.bytes / 2 ** 20).toFixed(1)} MB in ${tex.compressed.ms.toFixed(1)} ms)` : "");
           if (w) w.commands = w.draws = 0;
           const interval = (now - this.glStats.since) / 100;
-          this.console_write(`WebGL: page: ${(this.glStats.ms / 100).toFixed(2)} ms per frame running commands${per}; ${interval.toFixed(1)} ms between frames\n`);
+          this.console_write(`${this.webgpu ? "WebGPU" : "WebGL"}: page: ${(this.glStats.ms / 100).toFixed(2)} ms per frame running commands${per}; ${interval.toFixed(1)} ms between frames\n`);
           this.glStats = { frames: 0, ms: 0, since: now };
         }
       }
@@ -1293,6 +1315,8 @@ type Program = {
   /** Two fingers move the program's view directly (MessageQueue.scrollView; the program needs a
    * hook that takes host::Message::ViewScroll, e.g. winapi starcraft.rs). */
   scrollView?: boolean;
+  /** A Direct3D 9 program: it renders with WebGPU where there is a device (`?d3d9=gl|webgpu`). */
+  d3d9?: boolean;
 };
 /** A program's file tree: its files under DATA_BASE<tree>/, listed in INDEX_BASE<tree>-index.json
  * (config.ts; the dev server serves both from public/). */
@@ -1362,6 +1386,7 @@ const PROGRAMS = new Map<string, Program>([
     // The mission scripts' DLLs (51 MB of the 93 MB of code) are modules of their own, each
     // loaded with its mission (web/wasm_split.py).
     split: true,
+    d3d9: true,
     // A 768 MB guest (build-wasm.sh): the highest guest top seen is 643 MB (M00 on the web). The
     // whole memory peaked at 933 MB (M00, M01: the guest, ~20 MB of static data and the host's
     // heap, of which the 32 MB file block cache). The maximum is what JavaScriptCore reserves
@@ -1381,6 +1406,7 @@ const PROGRAMS = new Map<string, Program>([
   ...(HOSTED ? [] : [["halo_prog", {
     title: "Halo: Combat Evolved Trial",
     files: tree("halo"),
+    d3d9: true,
     // A 512 MB guest with the address fold (build-wasm.sh): the game state's fixed 0x4BAD0000-
     // 0x4D610000 folds into it. The maximum is what JavaScriptCore reserves. (HALO_GUEST=1280m
     // builds a 1280 MB guest instead: then [1344, 1536].)
@@ -1628,10 +1654,26 @@ async function main() {
   };
 
   const env = [...(program.env ?? [])];
+  // Direct3D 9 programs render with WebGPU where the browser has it (?d3d9=gl: WebGL 2). The device
+  // is made now: the worker records commands without asking the page. With it, the WebGL probe below
+  // is skipped (no throwaway context; in headless Chrome a failed WebGL context restarted the GPU
+  // process, which lost the device).
+  if (program.d3d9) {
+    const want = params.get("d3d9") ?? "webgpu";
+    const gpu = want === "webgpu" ? await requestGpu((t) => console.warn(t)) : undefined;
+    if (gpu) {
+      host.gpuDevice = gpu.device;
+      env.push(["THESEUS_D3D9_BACKEND", "webgpu"], ["THESEUS_WEBGPU_FEATURES", gpu.features.join(",")]);
+    } else {
+      env.push(["THESEUS_D3D9_BACKEND", "gl"]);
+    }
+    console.log(`d3d9: ${gpu ? `WebGPU (${gpu.adapter}; features: ${gpu.features.join(", ") || "none"})` : "WebGL 2"}`);
+    telemetry?.sample({ kind: "d3d9", backend: gpu ? "webgpu" : "gl", adapter: gpu?.adapter, features: gpu?.features });
+  }
   // What this browser's WebGL offers (the worker records GL without asking the page, so it's told
   // up front: THESEUS_WEBGL_EXT; d3d9 uploads DXT textures as they are with S3TC). Logged and
   // sent to telemetry, so a run on a device says which compressed formats it has.
-  const webglInfo = probeWebGL();
+  const webglInfo = host.gpuDevice ? undefined : probeWebGL();
   if (webglInfo) {
     env.push(["THESEUS_WEBGL_EXT", webglInfo.extensions.join(",")]);
     console.log(`WebGL: ${webglInfo.renderer}; compressed textures: ${Object.entries(webglInfo.compressed).map(([k, v]) => `${k} ${v ? "yes" : "no"}`).join(", ")}`);
@@ -1683,10 +1725,13 @@ async function main() {
   let io: MessagePort | undefined;
   let ioClient: IoClient | undefined;
   let ioWorker: Worker | undefined;
+  let prefetchShown = 0;
   if (program.files) {
     const { index, base, discard = [] } = program.files;
     ioWorker = new Worker(new URL("./io.js", import.meta.url), { type: "module" });
     ioClient = new IoClient(ioWorker);
+    // For tools (recording a working set): the file worker's requests (io.ts IoRequest).
+    (globalThis as any).__ioRequest = (op: string) => ioClient!.request({ op } as any);
     files = await new Promise<[string, number][]>((ready, fail) => {
       ioWorker.onmessage = (e) => {
         const m = e.data;
@@ -1696,6 +1741,15 @@ async function main() {
         else if (m.stats) {
           (globalThis as any).fileStats = m.stats;
           start?.fileBytes(m.stats.fetched, m.stats.inflight);
+        }
+        else if (m.prefetch) {
+          // The working set downloading before the program starts (io.ts).
+          const { have, total } = m.prefetch;
+          const now = performance.now();
+          if (have === total || now - prefetchShown > 2000) {
+            prefetchShown = now;
+            host.console_write(`Downloading the game's working set: ${(have / 2 ** 20).toFixed(0)} of ${(total / 2 ** 20).toFixed(0)} MB\n`);
+          }
         }
         else if (m.reply !== undefined || m.offline) ioClient!.answer(m);
         // Ask the browser not to clear the saves when it needs space (Safari may decline).
