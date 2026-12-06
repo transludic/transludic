@@ -1781,7 +1781,10 @@ async function main() {
       const { func, at, waiting } = host.lastCall;
       // (Paused by the page's menu: not a stall of the game's own.)
       const threads = host.threadCalls?.();
-      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting, ...(threads ? { threads } : {}), ...(host.pause?.paused ? { paused: true } : {}) };
+      // The file worker's counts (a read waiting on a fetch shows as inflight).
+      const fs = (globalThis as any).fileStats;
+      const files = fs ? { inflight: fs.inflight, reads: fs.reads, fetched: fs.fetched } : undefined;
+      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting, ...(threads ? { threads } : {}), ...(files ? { files } : {}), ...(host.pause?.paused ? { paused: true } : {}) };
     };
   }
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
