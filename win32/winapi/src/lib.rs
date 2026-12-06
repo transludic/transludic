@@ -329,6 +329,16 @@ pub fn load_x64(exe: &EXEData) -> Context {
     load_bits(exe, true)
 }
 
+/// With runtime's guest-dynamic, size the guest from the page's THESEUS_WASM_INITIAL (the wasm
+/// memory's initial size, web/host.ts) before the guest memory is made. Otherwise nothing.
+pub(crate) fn init_guest_size() {
+    if runtime::GUEST_DYNAMIC {
+        runtime::init_guest_size(
+            host::env_var("THESEUS_WASM_INITIAL").and_then(|v| v.parse().ok()),
+        );
+    }
+}
+
 fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
@@ -336,7 +346,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
 
     // Room for the program's image, its heaps and the flat pool games of this
     // era carve out for themselves.
-    let memory_size = (256 << 20).min(runtime::GUEST_SIZE);
+    init_guest_size();
+    let memory_size = (256 << 20).min(runtime::guest_size());
     let mut memory = Memory::leak_new(memory_size);
 
     kernel32::init_state(exe.image_base, exe.resources.clone());

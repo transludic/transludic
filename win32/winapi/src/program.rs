@@ -255,8 +255,10 @@ pub fn run(
         }
     }
 
-    // The guest memory: 1 GB, or what the program was built with (runtime GUEST_SIZE).
-    let memory_size = runtime::GUEST_SIZE;
+    // The guest memory: 1 GB, or what the program was built with (runtime GUEST_SIZE), or with
+    // guest-dynamic what the page's initial memory leaves (runtime init_guest_size).
+    crate::init_guest_size();
+    let memory_size = runtime::guest_size();
     let mut memory = Memory::leak_new(memory_size);
     #[cfg(target_os = "linux")]
     crate::crash::guard_guest(&memory);

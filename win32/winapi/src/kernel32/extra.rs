@@ -661,7 +661,7 @@ pub fn GetProcessAffinityMask(
 /// memory and covered by `mappings` (sorted by address, as Mappings keeps them).
 fn mapped(mappings: &[runtime::Mapping], addr: u32, len: u32) -> bool {
     let end = addr as u64 + len as u64;
-    if end > runtime::GUEST_SIZE as u64 {
+    if end > runtime::guest_size() as u64 {
         return false;
     }
     let mut at = addr as u64;
