@@ -106,6 +106,9 @@ export interface TouchLayout {
   /** The look stick (right thumb, rate-based turning; "Look stick", ⋯ menu): for a program that
    * looks (`look`). */
   lookStick?: boolean;
+  /** The look stick is on by default on a tablet too, not only on a phone (Blood Money: its camera
+   * wants controls of its own; a drag in Play mode still turns it). */
+  lookStickTablet?: boolean;
   /** The mode at start: Mouse for a program that starts in its menus (Deus Ex), else Play. */
   start?: "play" | "mouse";
   /** The least time a button or the Back chip holds its key or mouse button down, ms (at least
@@ -186,6 +189,7 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     press: 150,
     playTapsStay: true,
     lookStick: true,
+    lookStickTablet: true,
     buttons: [
       { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true }, // FireWeapon
       { label: "Use", action: { key: "KeyE" }, at: ["br", 2.55, 0.8], atLook: ["br", 4.95, 1.05], big: true }, // UseAction / ActionMenu
@@ -265,14 +269,15 @@ export function stickFloats(): boolean {
   }
 }
 /** The look stick: the ⋯ menu's choice, else on for a phone (a touch screen under 500 CSS px on its
- * short side) and off for a tablet (an iPad has room to drag-turn and keeps its layout). */
+ * short side) and off for a tablet (an iPad has room to drag-turn and keeps its layout), unless the
+ * layout wants it there too (`lookStickTablet`). */
 const LOOK_STICK_KEY = "theseus-look-stick";
-export function lookStickOn(): boolean {
+export function lookStickOn(layout?: TouchLayout): boolean {
   try {
     const v = localStorage.getItem(LOOK_STICK_KEY);
     if (v === "1" || v === "0") return v === "1";
   } catch {}
-  return window.matchMedia("(pointer: coarse)").matches && Math.min(screen.width, screen.height) < 500;
+  return window.matchMedia("(pointer: coarse)").matches && (!!layout?.lookStickTablet || Math.min(screen.width, screen.height) < 500);
 }
 /** Sent on window when a touch setting changes in the ⋯ menu. */
 const SETTINGS_EVENT = "theseus-touch-settings";
@@ -544,7 +549,7 @@ export class TouchControls {
     for (const b of this.layout.buttons) this.addButton(b);
     // The look stick's setting moves the buttons that have a place for it.
     const placeButtons = () => {
-      for (const [el, b] of this.buttonEls) place(el, this.layout.lookStick && lookStickOn() && b.atLook ? b.atLook : b.at);
+      for (const [el, b] of this.buttonEls) place(el, this.layout.lookStick && lookStickOn(this.layout) && b.atLook ? b.atLook : b.at);
     };
     placeButtons();
     window.addEventListener(SETTINGS_EVENT, placeButtons);
@@ -816,8 +821,10 @@ export class TouchControls {
     const stats = ((globalThis as any).lookStickStats = { frames: 0, sent: [] as [number, number, number][] });
     const frame = (t: number) => {
       raf = requestAnimationFrame(frame);
-      // A frame's share of the rate; a long gap (the page was busy) counts as one frame's worth.
-      const dt = Math.min(Math.max(t - last, 0), 50) / 1000;
+      // A frame's share of the rate, by the time since the last: the turn rate holds however
+      // seldom the page gets an animation frame (an iPad busy with a slow game); a gap over
+      // 250 ms (the page was hidden or paused) counts as that much.
+      const dt = Math.min(Math.max(t - last, 0), 250) / 1000;
       last = t;
       if (finger === undefined || this.sink.touchLook === undefined) return;
       const [rx, ry] = lookStickRate(knobAt[0], knobAt[1], yFactor);
@@ -881,7 +888,7 @@ export class TouchControls {
     zone.addEventListener("pointercancel", up);
     zone.addEventListener("lostpointercapture", up);
     const applySettings = () => {
-      const on = lookStickOn();
+      const on = lookStickOn(this.layout);
       zone.classList.toggle("off", !on);
       if (!on) stop();
     };
@@ -1078,7 +1085,7 @@ export function touchSettings(program: string): HTMLElement | undefined {
     wrap.append(choice("Stick: strafe / turn", STICK_TURN_KEY, [["strafe", "Strafe (a drag on the game turns)"], ["turn", "Turn"]], stickTurns() ? "turn" : "strafe", changed));
   }
   if (layout.lookStick && layout.look) {
-    wrap.append(choice("Look stick", LOOK_STICK_KEY, [["1", "On (right thumb: lean to turn)"], ["0", "Off (drag on the game to turn)"]], lookStickOn() ? "1" : "0", changed));
+    wrap.append(choice("Look stick", LOOK_STICK_KEY, [["1", "On (right thumb: lean to turn)"], ["0", "Off (drag on the game to turn)"]], lookStickOn(layout) ? "1" : "0", changed));
   }
   if (layout.stick) {
     wrap.append(choice("Floating stick", STICK_FLOAT_KEY, [["1", "On (where the left thumb lands)"], ["0", "Off (fixed)"]], stickFloats() ? "1" : "0", changed));
