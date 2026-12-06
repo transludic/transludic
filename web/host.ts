@@ -9,6 +9,7 @@ import { renderScale, watchScale } from "./renderscale.js";
 import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
 import { framesShown, pressHeld } from "./frames.js";
+import { WakeLock } from "./wakelock.js";
 import { Telemetry } from "./telemetry.js";
 import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
@@ -616,7 +617,11 @@ class Host implements exe.WasmHost {
     // box): its threads go with it. A thread that stopped holding the turn would leave the
     // others waiting for good.
     if (kind === "exit" || (kind === "fail" && !/"kind":"fatal"/.test(json))) this.endThreads();
+    if (kind === "exit") this.wakeLock?.release();
   }
+
+  /** The screen stays on while the program runs (wakelock.ts). */
+  wakeLock: WakeLock | undefined;
 
   /** What a guest thread's worker needs from the page (threads/PLAN.md): the program's name, and
    * its file worker and paused clock, if it has them. Set by main. */
@@ -1380,6 +1385,10 @@ async function main() {
     document.body.innerText = `no such program ${name}`;
     return;
   }
+  host.wakeLock = new WakeLock((text, sample) => {
+    console.info(text);
+    if (sample) telemetry?.sample(sample);
+  });
   new Gamepads(layoutFor(name), host.messageQueue);
   host.messageQueue.dragPresses = program.dragPresses ?? false;
   host.messageQueue.twoFingerScroll = program.twoFingerScroll ?? false;
