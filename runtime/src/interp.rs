@@ -599,6 +599,12 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
         match isa::step(ctx, &instr) {
             Flow::Next => pc = next,
             Flow::Jump(t) => {
+                // A tail jump to a builtin (a COM method through its vtable, an import through a
+                // thunk), or out of the code the interpreter may run (copied code, or junk that
+                // should fail as unknown-addr): dispatch takes it from here.
+                if ctx.find_block(t).is_some() || !accepts(ctx, t) {
+                    return ctx.dispatch(t);
+                }
                 // A backward jump is a loop: let a pending interrupt in (the trampoline serves
                 // it and dispatches `t` again).
                 if t <= pc && crate::interrupt::max_depth() == 0 {

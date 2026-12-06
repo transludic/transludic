@@ -64,6 +64,9 @@ const INS2: &[u8] = &[
     0x03, 0x00, 0xf3, 0x0f, 0x52, 0x15, 0x10, 0x00, 0x03, 0x00, 0xf3, 0x0f, 0x11, 0x15, 0x18, 0x00,
     0x03, 0x00, 0x0f, 0x01, 0xe0, 0x66, 0x60, 0x66, 0x61, 0xc3,
 ];
+const BND3: &[u8] = &[
+    0xbb, 0x01, 0x00, 0x00, 0x00, 0xff, 0x25, 0x04, 0x00, 0x03, 0x00,
+];
 
 const CODE: u32 = 0x10000;
 const DATA: u32 = 0x30000;
@@ -108,6 +111,7 @@ fn context(code: &[u8]) -> Context {
     memory[0x20200..][..TAIL1.len()].copy_from_slice(TAIL1);
     let mut ctx = Context::new(CPU::default(), 0, 0, memory, BLOCKS, FUNCS);
     ctx.cpu.regs.esp = STACK;
+    add_code_range(CODE, DATA, true);
     ctx
 }
 
@@ -241,6 +245,15 @@ fn calls_and_live_flags() {
     run_code(&mut ctx);
     let r = &ctx.cpu.regs;
     assert_eq!((r.eax, r.ebx, r.edx), (15, 77, 1));
+}
+
+/// A tail jump to a builtin (a COM method through its vtable): dispatched, not decoded.
+#[test]
+fn jump_to_builtin() {
+    let mut ctx = context(BND3);
+    ctx.memory.write::<u32>(DATA + 4, 0xfafb_fc00);
+    run_code(&mut ctx);
+    assert_eq!(ctx.cpu.regs.ebx, 77);
 }
 
 /// A jump onto a translated block whose flags are dead: the translation takes over.
