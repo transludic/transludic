@@ -102,10 +102,16 @@ const DUMP = Number(new URLSearchParams(location.search).get("gpudump") ?? 0);
  * since the worker records without asking. */
 export async function requestGpu(log: (s: string) => void): Promise<{ device: any; features: string[]; adapter: string } | undefined> {
   const gpu = (navigator as any).gpu;
-  if (!gpu) return undefined;
+  if (!gpu) {
+    log("WebGPU: navigator.gpu is missing");
+    return undefined;
+  }
   try {
     const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
-    if (!adapter) return undefined;
+    if (!adapter) {
+      log("WebGPU: requestAdapter returned no adapter");
+      return undefined;
+    }
     const want = ["texture-compression-bc"].filter((f) => adapter.features.has(f));
     const device = await adapter.requestDevice({ requiredFeatures: want });
     // Kept: Chrome lost the device ("a valid external Instance reference no longer exists") once

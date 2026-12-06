@@ -1594,12 +1594,17 @@ async function main() {
     window.location.replace("./");
     return;
   }
+  // Why there is no WebGPU device, to the console and telemetry.
+  const gpuLog = (t: string) => {
+    console.warn(t);
+    telemetry?.sample({ kind: "webgpu", text: t });
+  };
   // Before the start screen and any download: a program that needs WebGPU, in a browser without it.
   let gpu: Awaited<ReturnType<typeof requestGpu>> | undefined;
   let gpuAsked = false;
   // `?gpucheck=1` checks for any program (a test of this page); `?gpucheck=0` skips it.
   if (program && params.get("gpucheck") !== "0" && (program.needsWebGPU || params.get("gpucheck") === "1")) {
-    gpu = await requestGpu((t) => console.warn(t));
+    gpu = await requestGpu(gpuLog);
     gpuAsked = true;
     if (!gpu) {
       telemetry?.sample({ kind: "gpucheck", result: "no-webgpu" });
@@ -1703,7 +1708,7 @@ async function main() {
   if (program.d3d9) {
     const want = params.get("d3d9") ?? "webgpu";
     if (want !== "webgpu") gpu = undefined;
-    else if (!gpuAsked) gpu = await requestGpu((t) => console.warn(t));
+    else if (!gpuAsked) gpu = await requestGpu(gpuLog);
     if (gpu) {
       host.gpuDevice = gpu.device;
       env.push(["THESEUS_D3D9_BACKEND", "webgpu"], ["THESEUS_WEBGPU_FEATURES", gpu.features.join(",")]);
