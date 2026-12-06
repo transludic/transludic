@@ -71,16 +71,31 @@ fn report(addr: u32, region: &'static str) {
 /// image), or the whole image if it has no headers in memory.
 pub fn register_modules(memory: &Memory, modules: &[&'static ModuleData]) {
     for m in modules {
-        let ranges = exec_sections(memory, m.base, m.size);
-        let ranges = if ranges.is_empty() {
-            vec![(m.base, m.base.wrapping_add(m.size))]
-        } else {
-            ranges
-        };
-        for &(lo, hi) in &ranges {
-            log::debug!("interp: {} code {lo:#x}-{hi:#x}", m.name);
-            runtime::interp_api::add_code_range(lo, hi, true);
-        }
+        register_image(memory, m.name, m.base, m.size);
+    }
+}
+
+/// A program translated as a single exe (winapi::run): its image's size from its header.
+pub fn register_exe(memory: &Memory, base: u32) {
+    if memory.read::<u16>(base) != 0x5a4d {
+        return;
+    }
+    let pe = base.wrapping_add(memory.read::<u32>(base + 0x3c));
+    if memory.read::<u32>(pe) == 0x4550 {
+        register_image(memory, "exe", base, memory.read::<u32>(pe + 0x50));
+    }
+}
+
+fn register_image(memory: &Memory, name: &str, base: u32, size: u32) {
+    let ranges = exec_sections(memory, base, size);
+    let ranges = if ranges.is_empty() {
+        vec![(base, base.wrapping_add(size))]
+    } else {
+        ranges
+    };
+    for &(lo, hi) in &ranges {
+        log::debug!("interp: {name} code {lo:#x}-{hi:#x}");
+        runtime::interp_api::add_code_range(lo, hi, true);
     }
 }
 

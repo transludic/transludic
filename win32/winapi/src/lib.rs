@@ -331,6 +331,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
         exe.funcs,
     );
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());
+    interp::configure();
+    interp::register_exe(&ctx.memory, exe.image_base);
     ctx.cpu.regs = regs;
     #[cfg(feature = "x64")]
     {
