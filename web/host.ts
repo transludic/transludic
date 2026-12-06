@@ -18,6 +18,7 @@ import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./sc
 import { Presenter } from "./present.js";
 import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, WASM_BASE } from "./config.js";
 import { StartScreen } from "./start.js";
+import * as load from "./loading.js";
 import { diag, installDiag } from "./diag.js";
 import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
@@ -1621,7 +1622,8 @@ async function startScreen(program: Program): Promise<StartScreen> {
     // Unknown: the bar shows the bytes alone.
   }
   const mb = total ? `about ${Math.round(total / 2 ** 20)} MB` : "the game's files";
-  await screen.tap(`The first start downloads ${mb}; the browser keeps them for the next time.`);
+  await screen.tap(`The first start downloads ${mb}; the browser keeps them for the next time.`,
+    "The rest of the game downloads in the background while you play.");
   diag("tap", { total });
   screen.downloading(total);
   return screen;
@@ -1690,6 +1692,7 @@ async function main() {
     }
   }
   const start = HOSTED && program ? await startScreen(program) : undefined;
+  load.started();
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
   // against a limit per process, and reserves address space for the maximum when it can't use a
   // 4 GB "fast memory" (at most 3 per process on iOS): NOTES.md "Memory footprint".
@@ -1887,7 +1890,14 @@ async function main() {
     ioWorker = new Worker(new URL("./io.js", import.meta.url), { type: "module" });
     ioClient = new IoClient(ioWorker);
     // For tools (recording a working set): the file worker's requests (io.ts IoRequest).
-    (globalThis as any).__ioRequest = (op: string) => ioClient!.request({ op } as any);
+    (globalThis as any).__ioRequest = (op: string, args: object = {}) => ioClient!.request({ op, ...args } as any);
+    // The first frame: the working set's first set ends, the background download starts (io.ts).
+    const shown = host.firstFrame;
+    host.firstFrame = () => {
+      shown?.();
+      load.firstFrame();
+      ioWorker!.postMessage({ firstFrame: true });
+    };
     files = await new Promise<[string, number][]>((ready, fail) => {
       ioWorker.onmessage = (e) => {
         const m = e.data;
@@ -1896,7 +1906,9 @@ async function main() {
         else if (m.log) host.console_write(m.log);
         else if (m.stats) {
           (globalThis as any).fileStats = m.stats;
-          start?.fileBytes(m.stats.fetched, m.stats.inflight);
+          load.fileStats(m.stats);
+          // The start screen counts what the game waits for, not the background download.
+          start?.fileBytes(m.stats.fetched - m.stats.fillFetched, m.stats.fgInflight);
         }
         else if (m.prefetch) {
           // The working set downloading before the program starts (io.ts).
@@ -1907,12 +1919,13 @@ async function main() {
             host.console_write(`Downloading the game's working set: ${(have / 2 ** 20).toFixed(0)} of ${(total / 2 ** 20).toFixed(0)} MB\n`);
           }
         }
+        else if (m.loading !== undefined) load.loading(m.loading);
         else if (m.reply !== undefined || m.offline) ioClient!.answer(m);
         // Ask the browser not to clear the saves when it needs space (Safari may decline).
         else if (m.wrote) navigator.storage.persist?.().then((granted) => console.log(`persistent storage: ${granted}`));
       };
       ioWorker.onerror = (e) => fail(new Error(`file worker: ${e.message}`));
-      const init: IoInit = { name, index, base, reset: params.has("reset"), discard, memory, extra: splitFiles };
+      const init: IoInit = { name, index, base, reset: params.has("reset"), discard, memory, extra: splitFiles, fill: !params.has("nofill") };
       ioWorker.postMessage({ init });
     });
     host.mark("files-listed");

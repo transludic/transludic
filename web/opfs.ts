@@ -1,35 +1,67 @@
-// A program's files: the server's, listed in its index and downloaded when the program opens
-// them, and the ones the program wrote (saves, settings), which take their place. Both are kept
-// in the origin private file system (OPFS), under <program>/:
+// A program's files: the server's, listed in its index and downloaded as the program reads them,
+// and the ones the program wrote (saves, settings), which take their place. Both are kept in the
+// origin private file system (OPFS), under <program>/:
 //   files/<path>  what the program wrote, laid out like its file tree; it persists.
-//   cache/<hash>  downloaded files by the content hash in the index, so a file that changes on
+//   cache/<hash>  a whole download, by the content hash in the index, so a file that changes on
 //                 the server is downloaded again. Entries the index no longer lists are deleted.
-//   cache/<hash>.<n>  the n-th 1 MB chunk of a file the program reads in parts (32 MB and more),
-//                 fetched with a Range request the first time it's needed.
+//   cache/<hash>.c<n>  the n-th 256 KB chunk of a file (1 MB and larger) the program read in
+//                 parts, fetched with a Range request when first read. A whole copy, once here,
+//                 replaces its chunks.
 // This runs in its own worker (io.ts), which reads the program's files straight into its wasm
 // memory, where host/src/fs.rs caches what it reads in parts: the bytes are held once, there.
+//
+// What's fetched when:
+// - The program's reads wait only for the bytes they read (a 26 MB package read for 1.6 MB costs
+//   about that), unless the whole file is cheaper on the wire: a server that gzips (GitHub Pages)
+//   sends a whole file compressed, but a Range request uncompressed (the browser asks for identity
+//   with a Range), so a file read mostly is fetched whole. The working set (`<tree>-workset.json`,
+//   recorded by a test run, written by the build) lists them (`whole`).
+// - The working set's first set (what the program read before its first frame) is fetched in
+//   parallel as soon as the files are open, in the order it was read, alongside the program's
+//   start: the program then finds most of its reads here or on their way.
+// - After the first frame, a fill downloads the rest at low priority: the working set's later sets
+//   first (the first level), then every other file. It pauses while the program waits on the
+//   network or reads heavily, and drops a large download under way when the program has to wait
+//   for another. When the program starts reading a set's pieces (a level load), the rest of that
+//   set comes at once, in parallel. Once it's all here, the program runs offline.
 
 import { diag } from "./diag.js";
 
 type Dir = FileSystemDirectoryHandle;
 type SyncHandle = { read(into: Uint8Array, options: { at: number }): number; getSize(): number; close(): void };
+type Entry = { size: number; hash?: string; url?: string };
 
-/** Files this big and larger are fetched and kept in chunks of this size, so a session downloads
- * the parts of a 450 MB archive it reads, not all of it. */
-const CHUNK = 1 << 20;
-const CHUNKED = 32 << 20;
+/** Files this big and larger are fetched and kept in chunks of CHUNK: host/src/fs.rs reads such
+ * files in blocks of the same size, so each block the program misses is one chunk. Smaller ones
+ * are fetched whole (one request). */
+const CHUNK = 256 << 10;
+const CHUNKED = 1 << 20;
 /** Downloads (cache/) held open for reading, at most: the most recently read. */
 const OPEN_HANDLES = 128;
 /** Read-ahead: a file read in parts whose reads follow one another (each starts where the last
  * ended, STREAK times in a row: two blocks read one after the other in an archive's index are no
- * stream) gets its next chunks fetched before the program asks, this many ahead of the read, at
+ * stream) gets its next chunks fetched before the program asks, AHEAD chunks ahead of the read, at
  * most PREFETCH_LANES requests at a time. A file can have READERS such streams at once (an archive
  * playing music and a movie); a new one replaces the least recently read, whose waiting
  * prefetches are dropped. */
-const AHEAD = 2;
+const AHEAD = 4;
 const STREAK = 2;
 const PREFETCH_LANES = 2;
 const READERS = 4;
+/** Requests at a time for a working set the program is reading (eager), and for the fill. On
+ * HTTP/1.1 (6 connections a host) that leaves room for the program's own reads. */
+const EAGER_LANES = 4;
+const FILL_LANES = 2;
+/** The fill starts nothing new while the program waits on the network, until this long after, or
+ * while it reads heavily (a level load from what's here): BUSY_READS reads or BUSY_MS of waiting
+ * on reads in the last BUSY_WINDOW_MS. */
+const QUIET_MS = 300;
+const BUSY_WINDOW_MS = 500;
+const BUSY_READS = 40;
+const BUSY_MS = 100;
+/** A fill download with more than this still to come is dropped when the program has to wait
+ * for another download (it would share the bandwidth for long); its file is then filled in chunks. */
+const ABORT_REMAINING = 512 << 10;
 /** Downloads that couldn't be stored (a full disk) are kept in memory instead, at most this many
  * bytes, least recently read dropped first; otherwise every read of them would download them
  * again (WebKitGTK fetched a 25 MB archive 47 times). Where the browser can't store any
@@ -38,10 +70,6 @@ const READERS = 4;
 const MEM_BYTES = 96 << 20;
 const MEM_BYTES_NO_STORAGE = 256 << 20;
 
-/** fetch with the response's body, tried again a few times when the request or its body fails
- * without an HTTP answer (a dropped connection, the COOP/COEP service worker stopped mid-response):
- * one lost read of a game file ends the game (Unreal Tournament's loader stops at a short read).
- * So is a server error (5xx); another HTTP error status is returned as is. */
 /** How long a fetch may go without progress (ms; ?fetchtimeout=ms): no response headers, or no
  * bytes of the body, for that long. A request the server or the browser never answers would
  * otherwise hold the program's read, and the program, for good. Such a stall is aborted and the
@@ -51,58 +79,61 @@ const FETCH_TIMEOUT_MS = Number(new URLSearchParams(location.search).get("fetcht
 
 class Stalled extends Error {}
 
-/** One attempt: the response and its whole body, aborted after FETCH_TIMEOUT_MS without progress. */
-async function fetchOnce(url: string, init: RequestInit): Promise<{ status: number; data?: ArrayBuffer }> {
+/** An attempt's abort: on `outer` (a dropped download), or after FETCH_TIMEOUT_MS without
+ * progress (`progress()` at each step); `done()` when the attempt ends. */
+function watchdog(outer: AbortSignal | undefined) {
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const watch = () => {
+  const progress = () => {
     clearTimeout(timer);
     timer = setTimeout(() => abort.abort(new Stalled(`no progress in ${FETCH_TIMEOUT_MS} ms`)), FETCH_TIMEOUT_MS);
   };
-  watch();
-  try {
-    const response = await fetch(url, { ...init, signal: abort.signal });
-    if (!response.ok || !response.body) return { status: response.status };
-    watch();
-    const reader = response.body.getReader();
-    const parts: Uint8Array[] = [];
-    let size = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      parts.push(value);
-      size += value.length;
-      watch();
-    }
-    const data = new Uint8Array(size);
-    let at = 0;
-    for (const p of parts) {
-      data.set(p, at);
-      at += p.length;
-    }
-    return { status: response.status, data: data.buffer };
-  } catch (e) {
-    // (An abort rejects with the reason given.)
-    throw abort.signal.aborted && abort.signal.reason instanceof Stalled ? abort.signal.reason : e;
-  } finally {
-    clearTimeout(timer);
-  }
+  const onOuter = () => abort.abort();
+  outer?.addEventListener("abort", onOuter);
+  progress();
+  return {
+    signal: abort.signal,
+    progress,
+    stalled: () => abort.signal.aborted && abort.signal.reason instanceof Stalled,
+    done: () => {
+      clearTimeout(timer);
+      outer?.removeEventListener("abort", onOuter);
+    },
+  };
 }
 
-async function fetchRetried(url: string, init: RequestInit): Promise<{ status: number; data?: ArrayBuffer }> {
-  for (let attempt = 1, failed = 0; ; attempt++) {
-    try {
-      const r = await fetchOnce(url, init);
-      if (r.status >= 500 && failed < 4) throw new Error(`HTTP ${r.status}`);
-      return r;
-    } catch (e) {
-      // A stall is tried again for good (the program waits on it either way); other failures
-      // (errors, a server error status) give up after 5.
-      if (!(e instanceof Stalled) && ++failed === 5) throw e;
-      console.log(`fetch ${url}: ${e}; trying again (attempt ${attempt + 1})`);
-      await new Promise((ok) => setTimeout(ok, 250 * 2 ** Math.min(attempt, 4)));
-    }
-  }
+/** A program's working set (`<tree>-workset.json`, tools: test_hosted.mjs --record, build.py):
+ * the pieces it read, in sets in the order read (the first: before its first frame), as
+ * [path, chunk] (-1: the whole file) in chunks of `chunk` bytes; the files to fetch whole at
+ * their first read (`whole`), and files' sizes on the wire when the server compresses whole
+ * answers (`wire`), by path. Until December 2026 a working set was a bare list of [path, chunk]
+ * in 1 MB chunks (files of 32 MB and more), downloaded before the program started. */
+export interface Workset {
+  v: 2;
+  chunk: number;
+  sets: { name: string; pieces: [string, number][] }[];
+  whole?: string[];
+  wire?: Record<string, number>;
+}
+
+/** A download under way: the program's (fg), one it'll read soon (eager: a working set it's
+ * reading, read-ahead), or the fill's. Its bytes so far, of `total`. */
+type Cls = "fg" | "eager" | "fill";
+const RANK: Record<Cls, number> = { fill: 0, eager: 1, fg: 2 };
+interface Flight {
+  data: Promise<Uint8Array | undefined>;
+  cls: Cls;
+  abort: AbortController;
+  got: number;
+  total: number;
+  aborted: boolean;
+}
+/** A piece to fetch: chunk `n` of `path` (-1: whole), for working set `set` (-1: the fill's rest). */
+interface Job {
+  path: string;
+  entry: Entry;
+  n: number;
+  set: number;
 }
 
 export class ProgramFiles {
@@ -117,11 +148,9 @@ export class ProgramFiles {
   private refused = new Map<string, number>();
   /** The browser's sync access handles don't read into a SharedArrayBuffer: read into this, then copy. */
   private bounce: Uint8Array | undefined;
-  /** The read under way waited on the network (stats). */
-  private netWait = false;
-  /** Downloads under way, by name in cache/, until stored: the program's reads and read-ahead
-   * share them, so a piece is fetched once and never read while it's being written. */
-  private inflight = new Map<string, Promise<Uint8Array | undefined>>();
+  /** Downloads under way, by name in cache/, until stored: the program's reads, read-ahead and the
+   * fill share them, so a piece is fetched once and never read while it's being written. */
+  private inflight = new Map<string, Flight>();
   /** The same downloads' writes to cache/: true once stored. */
   private storing = new Map<string, Promise<boolean>>();
   /** Downloads that couldn't be stored, by name in cache/, least recently read first. */
@@ -137,6 +166,38 @@ export class ProgramFiles {
   /** Chunks to fetch ahead, in order, and how many fetches of them are under way. */
   private ahead: Prefetch[] = [];
   private aheadBusy = 0;
+  /** The server answered a Range request with the whole file, or with something else than the
+   * bytes asked for (a compressed slice): whole files from now on. */
+  private noRange = false;
+
+  /** The working set: its sets' pieces still to fetch, whether each is fetched now (eager: the
+   * first set from the start, a later one once the program reads from it), and how many of its
+   * pieces are still to come (then `done` is called). */
+  private sets: { name: string; eager: boolean; jobs: Job[]; left: number; done?: (() => void) | undefined }[] = [];
+  /** A queued piece's set, by name in cache/. */
+  private setOf = new Map<string, number>();
+  /** Files to fetch whole at their first read, and files' sizes on the wire (Workset). */
+  private wholeFirst = new Set<string>();
+  private wire = new Map<string, number>();
+  /** Files whose whole download the fill dropped: filled in chunks instead. */
+  private chunksOnly = new Set<string>();
+  /** The fill: started (after the first frame), its other pieces (planned once the working set's
+   * are fetched), downloads under way (eager, fill), forced (Download for offline: all at once). */
+  private fill: { started: boolean; rest?: Job[] | undefined; planning?: boolean; forced: boolean; failed: Set<string>; done?: (() => void) | undefined } =
+    { started: false, forced: false, failed: new Set() };
+  private eagerBusy = 0;
+  private fillBusy = 0;
+  private pumpTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Bytes here of each file (fill progress), once counted (startFill), and in all. */
+  private present: Map<string, number> | undefined;
+  private presentBytes = 0;
+  private totalBytes = 0;
+  /** The program's reads waiting on the network now, since when, and when the last ended. */
+  private waitingNow = 0;
+  private waitingSince: number | undefined;
+  private waitEnded = 0;
+  /** The program's recent reads: [ended at, ms], for the fill's pause. */
+  private recent: [number, number][] = [];
 
   /** Bytes and requests fetched from the server, in all and by file, requests under way, and reads
    * by kind (for test harnesses, telemetry and a hosted build's start screen). */
@@ -148,10 +209,16 @@ export class ProgramFiles {
     waitMs: 0, waitMax: 0, netWaitMs: 0, netWaits: 0, slowWaits: 0,
     /** Read-ahead: chunks fetched ahead, and reads served from memory (unstorable downloads). */
     prefetched: 0, memReads: 0,
+    /** Of `fetched`: the fill's bytes and requests (in the background, after the first frame), and
+     * the requests under way other than the fill's; fill downloads dropped for the program's reads
+     * and the bytes they had; whether Range requests were given up (noRange). */
+    fillFetched: 0, fillRequests: 0, fgInflight: 0, aborted: 0, abortedBytes: 0, noRange: false,
+    /** The fill's progress: bytes of the game's files here and in all (once counted), done. */
+    fill: { have: 0, total: 0, done: false, started: false },
   };
 
   private constructor(
-    private index: Map<string, { size: number; hash?: string; url?: string }>,
+    private index: Map<string, Entry>,
     private base: string,
     private files: Dir,
     private cache: Dir,
@@ -173,9 +240,9 @@ export class ProgramFiles {
     // The index is what says a file changed: never an old copy of it.
     const list: [string, number, string?][] = await (await fetch(index, { cache: "no-cache" })).json();
     const files = new ProgramFiles(
-      new Map<string, { size: number; hash?: string; url?: string }>([
-        ...list.map(([path, size, hash]): [string, { size: number; hash?: string }] => [path, hash === undefined ? { size } : { size, hash }]),
-        ...extra.map(([path, size, hash, url]): [string, { size: number; hash: string; url: string }] => [path, { size, hash, url }]),
+      new Map<string, Entry>([
+        ...list.map(([path, size, hash]): [string, Entry] => [path, hash === undefined ? { size } : { size, hash }]),
+        ...extra.map(([path, size, hash, url]): [string, Entry] => [path, { size, hash, url }]),
       ]),
       base,
       await dir.getDirectoryHandle("files", { create: true }),
@@ -202,16 +269,28 @@ export class ProgramFiles {
    * if there's no such file or it's shorter. */
   async read(path: string, into: Uint8Array, offset = 0): Promise<boolean> {
     const begin = performance.now();
-    this.netWait = false;
-    const ok = await this.readInto(path, into, offset);
-    const ms = performance.now() - begin;
-    this.stats.waitMs += ms;
-    this.stats.waitMax = Math.max(this.stats.waitMax, ms);
-    if (this.netWait) {
-      this.stats.netWaitMs += ms;
-      this.stats.netWaits++;
+    const wait = { net: false };
+    let ok = false;
+    try {
+      ok = await this.readInto(path, into, offset, wait);
+    } finally {
+      const now = performance.now();
+      const ms = now - begin;
+      this.stats.waitMs += ms;
+      this.stats.waitMax = Math.max(this.stats.waitMax, ms);
+      if (wait.net) {
+        this.stats.netWaitMs += ms;
+        this.stats.netWaits++;
+        if (--this.waitingNow === 0) {
+          this.waitingSince = undefined;
+          this.waitEnded = now;
+          this.pump(); // the fill may go on
+        }
+      }
+      if (ms > 16) this.stats.slowWaits++;
+      this.recent.push([now, ms]);
+      if (this.recent.length > 256) this.recent.splice(0, 128);
     }
-    if (ms > 16) this.stats.slowWaits++;
     // The program takes a failed read for a missing file (a game may stop on it): say so.
     if (!ok) {
       const entry = this.index.get(path);
@@ -221,12 +300,62 @@ export class ProgramFiles {
     return ok;
   }
 
-  /** The pieces of the server's files read, in the order first read: [path, chunk] (-1: the whole
-   * file). A run's list is a program's working set (`<tree>-workset.json`, prefetched at start). */
-  private touched = new Map<string, [string, number]>();
+  /** How long the program has been waiting on the network (ms; 0: it isn't). */
+  waitingMs(): number {
+    return this.waitingSince === undefined ? 0 : performance.now() - this.waitingSince;
+  }
 
+  /** The read `wait` waits on the network (stats, the loading indicator, the fill's pause). Fill
+   * downloads with much still to come make way. */
+  private netWait(wait: { net: boolean }) {
+    if (wait.net) return;
+    wait.net = true;
+    if (this.waitingNow++ === 0) this.waitingSince = performance.now();
+    for (const [, f] of this.inflight) {
+      if (f.cls === "fill" && !f.aborted && f.total - f.got > ABORT_REMAINING) {
+        f.aborted = true;
+        this.stats.aborted++;
+        this.stats.abortedBytes += f.got;
+        f.abort.abort();
+      }
+    }
+  }
+
+  /** The pieces of the server's files read, in the order first read: [path, chunk] (-1: the whole
+   * file), and where the sets end (marks). A run's lists are a program's working set. */
+  private touched = new Map<string, [string, number]>();
+  private marks: [string, number][] = [];
+
+  /** The pieces read so far (the old working set's form, 1 MB chunks for files of 32 MB and more,
+   * for tools that read it). */
   workset(): [string, number][] {
-    return [...this.touched.values()];
+    const out = new Map<string, [string, number]>();
+    for (const [path, n] of this.touched.values()) {
+      const size = this.index.get(path)?.size ?? 0;
+      const p: [string, number] = n < 0 || size < 32 << 20 ? [path, -1] : [path, Math.floor((n * CHUNK) / (1 << 20))];
+      out.set(`${p[0]}\u0000${p[1]}`, p);
+    }
+    return [...out.values()];
+  }
+
+  /** End the working set's current set at this point (the first frame, a menu, a level). */
+  mark(name: string): number {
+    if (!this.marks.some(([m]) => m === name)) this.marks.push([name, this.touched.size]);
+    return this.touched.size;
+  }
+
+  /** The working set read so far, in sets ending at the marks (the pieces after the last mark
+   * aren't in a set), and the bytes in each. */
+  worksets(): { chunk: number; sets: { name: string; pieces: [string, number][]; bytes: number }[]; after: number } {
+    const all = [...this.touched.values()];
+    const sets = [];
+    let from = 0;
+    for (const [name, to] of this.marks) {
+      const pieces = all.slice(from, to);
+      sets.push({ name, pieces, bytes: pieces.reduce((b, [path, n]) => b + this.pieceSize(this.index.get(path)!, n), 0) });
+      from = to;
+    }
+    return { chunk: CHUNK, sets, after: all.length - from };
   }
 
   private touch(path: string, n: number) {
@@ -234,45 +363,342 @@ export class ProgramFiles {
     if (!this.touched.has(k)) this.touched.set(k, [path, n]);
   }
 
-  /** Download the pieces of a working set that aren't here yet, a few at a time, before the
-   * program needs them: [path, chunk] as workset() lists them. */
-  async prefetch(list: [string, number][], progress: (have: number, total: number) => void): Promise<void> {
-    type Piece = [string, { size: number; hash?: string }, string, number | undefined, number];
-    const todo: Piece[] = [];
-    let total = 0, have = 0;
-    for (const [path, n] of list) {
-      const entry = this.index.get(path);
-      if (!entry?.hash || this.written.has(path)) continue;
-      const piece: Piece = n < 0 || entry.size < CHUNKED
-        ? [path, entry, entry.hash, undefined, entry.size]
-        : [path, entry, `${entry.hash}.${n}`, n * CHUNK, Math.min(CHUNK, entry.size - n * CHUNK)];
-      if (todo.some((t) => t[2] === piece[2])) continue;
-      total += piece[4];
-      todo.push(piece);
-    }
-    let last = 0, next = 0;
-    const lanes = Array.from({ length: 6 }, async () => {
-      while (next < todo.length) {
-        const [path, entry, name, offset, size] = todo[next++]!;
-        try {
-          if (!this.open.has(name) && !this.mem.has(name) && (await this.cachedSize(name)) !== size) {
-            await this.fetchStored(path, entry, name, offset, size);
-          }
-        } catch (e) {
-          console.warn(`prefetch ${path}: ${e}`);
-        }
-        have += size;
-        if (performance.now() - last > 200) {
-          last = performance.now();
-          progress(have, total);
-        }
-      }
-    });
-    await Promise.all(lanes);
-    progress(have, total);
+  /** A piece's name in cache/, and its offset and size (chunk n, or the whole file: n < 0). */
+  private pieceName(entry: Entry, n: number): string {
+    return n < 0 ? entry.hash! : `${entry.hash}.c${n}`;
+  }
+  private pieceSize(entry: Entry, n: number): number {
+    return n < 0 ? entry.size : Math.min(CHUNK, entry.size - n * CHUNK);
+  }
+  private chunks(entry: Entry): number {
+    return Math.ceil(entry.size / CHUNK);
   }
 
-  private async readInto(path: string, into: Uint8Array, offset: number): Promise<boolean> {
+  /** Whether the piece is here (stored or in memory), or its whole file is. */
+  private here(entry: Entry, n: number): boolean {
+    const whole = entry.hash!;
+    if (this.have.has(whole) || this.mem.has(whole)) return true;
+    if (n < 0) return false;
+    const name = this.pieceName(entry, n);
+    return this.have.has(name) || this.mem.has(name);
+  }
+
+  /** Take a working set (`<tree>-workset.json`): its first set is fetched now, in parallel with
+   * the program's start; the others by the fill. */
+  useWorkset(ws: Workset) {
+    for (const path of ws.whole ?? []) this.wholeFirst.add(path);
+    for (const [path, size] of Object.entries(ws.wire ?? {})) this.wire.set(path, size);
+    for (const set of ws.sets) this.addSet(set.name, set.pieces, ws.chunk, this.sets.length === 0);
+    this.pump();
+  }
+
+  /** Queue a set of pieces ([path, chunk] in chunks of `chunk` bytes; -1: the whole file). */
+  private addSet(name: string, pieces: [string, number][], chunk: number, eager: boolean): number {
+    const i = this.sets.length;
+    const jobs: Job[] = [];
+    const seen = new Set<string>();
+    const add = (path: string, entry: Entry, n: number) => {
+      const name = this.pieceName(entry, n);
+      if (seen.has(name) || this.setOf.has(name)) return;
+      seen.add(name);
+      this.setOf.set(name, i);
+      jobs.push({ path, entry, n, set: i });
+    };
+    for (const [path, n] of pieces) {
+      const entry = this.index.get(path);
+      if (!entry?.hash || this.written.has(path)) continue;
+      if (n < 0 || entry.size < CHUNKED) {
+        add(path, entry, -1);
+        continue;
+      }
+      // In this build's chunks.
+      const first = Math.floor((n * chunk) / CHUNK);
+      const last = Math.min(Math.floor(((n + 1) * chunk - 1) / CHUNK), this.chunks(entry) - 1);
+      for (let k = first; k <= last; k++) add(path, entry, k);
+    }
+    this.sets.push({ name, eager, jobs, left: jobs.length });
+    return i;
+  }
+
+  /** Download the pieces of a working set in the old form (a list: Workset) before the program
+   * starts, as before December 2026. */
+  async prefetch(list: [string, number][], progress: (have: number, total: number) => void): Promise<void> {
+    const i = this.addSet("prefetch", list, 1 << 20, true);
+    const set = this.sets[i]!;
+    const total = set.jobs.reduce((b, j) => b + this.pieceSize(j.entry, j.n), 0);
+    const timer = setInterval(() => {
+      const left = set.jobs.reduce((b, j) => b + this.pieceSize(j.entry, j.n), 0);
+      progress(total - left, total);
+    }, 200);
+    await new Promise<void>((ok) => {
+      set.done = ok;
+      if (set.left === 0) ok();
+      this.pump();
+    });
+    clearInterval(timer);
+    progress(total, total);
+  }
+
+  /** The program drew its first frame: the fill starts (unless `?nofill`, or downloads can't be
+   * stored). */
+  startFill(enabled: boolean) {
+    if (this.fill.started) return;
+    this.fill.started = true;
+    this.stats.fill.started = true;
+    if (!enabled || !this.canStore) {
+      this.fill.rest = [];
+      return;
+    }
+    this.countPresent().then(() => this.pump());
+  }
+
+  /** Download everything that isn't here yet, all at once (Download for offline): resolves when
+   * done, with the bytes here and in all, and the files that failed. `progress` gets the bytes
+   * now and then. */
+  async downloadAll(progress: (have: number, total: number) => void): Promise<{ have: number; total: number; failed: string[] }> {
+    // (WebKitGTK: neither, so nothing downloaded could be kept.)
+    if (!this.canStore) throw new Error("this browser can't store files (no createWritable or createSyncAccessHandle)");
+    this.fill.started = true;
+    this.stats.fill.started = true;
+    this.fill.forced = true;
+    for (const set of this.sets) set.eager = true;
+    if (!this.fill.planning && !this.fill.rest?.length) this.fill.rest = undefined; // plan (again: what failed)
+    this.fill.failed.clear();
+    this.stats.fill.done = false;
+    await this.countPresent();
+    const timer = setInterval(() => progress(this.presentBytes, this.totalBytes), 200);
+    await new Promise<void>((ok) => {
+      this.fill.done = ok;
+      this.pump();
+    });
+    clearInterval(timer);
+    this.fill.forced = false;
+    const failed = [...this.fill.failed];
+    for (const [path, entry] of this.index) if (!entry.hash && !this.written.has(path)) failed.push(path);
+    progress(this.presentBytes, this.totalBytes);
+    return { have: this.presentBytes, total: this.totalBytes, failed };
+  }
+
+  /** Count what's here (cache/, by file) for the fill's progress. */
+  private async countPresent() {
+    if (this.present) return;
+    const byHash = new Map<string, [string, Entry]>();
+    let total = 0;
+    for (const [path, entry] of this.index) {
+      if (this.written.has(path)) continue;
+      total += entry.size;
+      if (entry.hash) byHash.set(entry.hash, [path, entry]);
+    }
+    const present = new Map<string, number>();
+    const whole = new Set<string>();
+    for await (const [name, handle] of entries(this.cache)) {
+      if (handle.kind !== "file") continue;
+      const m = /^([0-9a-f]+)(?:\.c(\d+))?$/.exec(name);
+      const file = m && byHash.get(m[1]!);
+      if (!file) continue;
+      const [path, entry] = file;
+      const size = (await (handle as FileSystemFileHandle).getFile()).size;
+      const n = m[2] === undefined ? -1 : Number(m[2]);
+      if (size !== this.pieceSize(entry, n)) continue;
+      if (n < 0) whole.add(path);
+      else if (!whole.has(path)) present.set(path, (present.get(path) ?? 0) + size);
+    }
+    for (const path of whole) present.set(path, this.index.get(path)!.size);
+    // Pieces kept in memory count too (they couldn't be stored).
+    this.present = present;
+    this.presentBytes = [...present.values()].reduce((a, b) => a + b, 0);
+    this.totalBytes = total;
+    this.updateFillStats();
+  }
+
+  private updateFillStats() {
+    this.stats.fill.have = Math.min(this.presentBytes, this.totalBytes);
+    this.stats.fill.total = this.totalBytes;
+  }
+
+  /** A piece of `path` was stored: count it (fill progress). */
+  private stored(path: string, entry: Entry, n: number) {
+    if (!this.present) return;
+    const had = this.present.get(path) ?? 0;
+    const now = n < 0 ? entry.size : Math.min(entry.size, had + this.pieceSize(entry, n));
+    this.present.set(path, now);
+    this.presentBytes += now - had;
+    this.updateFillStats();
+  }
+
+  /** The fill's other pieces: every file of the index not here, whole or its missing chunks,
+   * whichever is less on the wire (a whole file compresses; its chunks don't). */
+  private async planRest(): Promise<Job[]> {
+    const here = new Map<string, number>();
+    for await (const [name, handle] of entries(this.cache)) {
+      if (handle.kind === "file") here.set(name, (await (handle as FileSystemFileHandle).getFile()).size);
+    }
+    const jobs: Job[] = [];
+    for (const [path, entry] of this.index) {
+      if (!entry.hash || this.written.has(path)) continue;
+      if (here.get(entry.hash) === entry.size || this.mem.has(entry.hash)) continue;
+      if (entry.size < CHUNKED || this.noRange) {
+        jobs.push({ path, entry, n: -1, set: -1 });
+        continue;
+      }
+      const missing: number[] = [];
+      let bytes = 0;
+      for (let n = 0; n < this.chunks(entry); n++) {
+        const size = this.pieceSize(entry, n);
+        if (here.get(this.pieceName(entry, n)) !== size && !this.mem.has(this.pieceName(entry, n))) {
+          missing.push(n);
+          bytes += size;
+        }
+      }
+      if (!missing.length) continue;
+      if (!this.chunksOnly.has(path) && missing.length > 1 && (this.wire.get(path) ?? entry.size) <= bytes) jobs.push({ path, entry, n: -1, set: -1 });
+      else for (const n of missing) jobs.push({ path, entry, n, set: -1 });
+    }
+    // Small files first: many games read a few of them when a level starts.
+    jobs.sort((a, b) => (a.n < 0 ? a.entry.size : CHUNK) - (b.n < 0 ? b.entry.size : CHUNK));
+    return jobs;
+  }
+
+  /** Whether the fill should start nothing new now: the program waits on the network, or did a
+   * moment ago, or reads a lot (a level load from what's here). */
+  private fillPaused(now: number): boolean {
+    if (this.fill.forced) return false;
+    if (this.waitingNow > 0 || now - this.waitEnded < QUIET_MS) return true;
+    let reads = 0, ms = 0;
+    for (let i = this.recent.length - 1; i >= 0; i--) {
+      const [at, t] = this.recent[i]!;
+      if (now - at > BUSY_WINDOW_MS) break;
+      reads++;
+      ms += t;
+    }
+    return reads >= BUSY_READS || ms >= BUSY_MS;
+  }
+
+  /** Start what can start: the eager sets' pieces, then (after the first frame, when the program
+   * isn't busy) the fill's. */
+  private pump() {
+    for (const set of this.sets) {
+      if (!set.eager) continue;
+      while (set.jobs.length && this.eagerBusy < (this.fill.forced ? EAGER_LANES + FILL_LANES : EAGER_LANES)) this.run(set.jobs.shift()!, "eager");
+    }
+    if (!this.fill.started || this.stats.fill.done || !this.present) return;
+    const now = performance.now();
+    if (this.fillPaused(now)) {
+      clearTimeout(this.pumpTimer);
+      this.pumpTimer = setTimeout(() => this.pump(), 100);
+      return;
+    }
+    while (this.fillBusy < FILL_LANES) {
+      const set = this.sets.find((s) => !s.eager && s.jobs.length);
+      let job = set?.jobs.shift();
+      if (!job) {
+        if (!this.fill.rest) {
+          if (this.fill.planning || this.sets.some((s) => s.left > 0)) return;
+          this.fill.planning = true;
+          this.planRest().then((rest) => {
+            this.fill.rest = rest;
+            this.fill.planning = false;
+            this.log(`background download: ${rest.length} pieces to go\n`);
+            this.pump();
+          }, (e) => {
+            this.fill.planning = false;
+            console.error(`fill: ${e}`);
+          });
+          return;
+        }
+        job = this.fill.rest.shift();
+      }
+      if (!job) {
+        if (this.fillBusy === 0 && this.eagerBusy === 0) this.fillDone();
+        return;
+      }
+      this.run(job, "fill");
+    }
+  }
+
+  private fillDone() {
+    if (this.stats.fill.done) return;
+    this.stats.fill.done = true;
+    this.log(`background download done: ${(this.presentBytes / 2 ** 20).toFixed(1)} of ${(this.totalBytes / 2 ** 20).toFixed(1)} MB here` +
+      `${this.fill.failed.size ? `; failed: ${[...this.fill.failed].join(", ")}` : ""}\n`);
+    this.fill.done?.();
+    this.fill.done = undefined;
+  }
+
+  /** Fetch and store one job's piece (or its whole file, when that's the cheaper way). */
+  private run(job: Job, cls: Cls) {
+    const busy = cls === "fill" ? "fillBusy" : "eagerBusy";
+    this[busy]++;
+    const go = async () => {
+      const { path, entry } = job;
+      let n = job.n;
+      // Its whole file for a piece of a file fetched whole (the working set says it's cheaper).
+      if (n >= 0 && (this.noRange || (this.wholeFirst.has(path) && !this.chunksOnly.has(path)))) n = -1;
+      if (this.here(entry, n) || this.storing.has(this.pieceName(entry, n))) {
+        await this.storing.get(this.pieceName(entry, n));
+        return;
+      }
+      if (this.inflight.has(entry.hash!) && n >= 0) {
+        await this.inflight.get(entry.hash!)!.data;
+        if (this.here(entry, n)) return;
+      }
+      if (cls === "eager") this.stats.prefetched++;
+      const name = this.pieceName(entry, n);
+      const data = this.fetchPiece(path, entry, n, cls);
+      const flight = this.inflight.get(name);
+      const got = await data;
+      if (got) {
+        await this.storing.get(name);
+        return;
+      }
+      if (flight?.aborted) {
+        // Dropped for the program's own read: its file in chunks, later.
+        if (n < 0 && entry.size >= CHUNKED) {
+          this.chunksOnly.add(path);
+          const again: Job[] = [];
+          for (let k = 0; k < this.chunks(entry); k++) if (!this.here(entry, k)) again.push({ path, entry, n: k, set: job.set });
+          (job.set >= 0 ? this.sets[job.set]!.jobs : (this.fill.rest ??= [])).unshift(...again);
+          if (job.set >= 0) this.sets[job.set]!.left += again.length;
+        } else {
+          (job.set >= 0 ? this.sets[job.set]!.jobs : (this.fill.rest ??= [])).unshift(job);
+          if (job.set >= 0) this.sets[job.set]!.left++;
+        }
+        return;
+      }
+      this.fill.failed.add(path);
+    };
+    go()
+      .catch((e) => {
+        console.warn(`download ${job.path}: ${e}`);
+        this.fill.failed.add(job.path);
+      })
+      .finally(() => {
+        this[busy]--;
+        if (job.set >= 0) {
+          const set = this.sets[job.set]!;
+          this.setOf.delete(this.pieceName(job.entry, job.n));
+          if (--set.left === 0) {
+            set.done?.();
+            set.done = undefined;
+          }
+        }
+        this.pump();
+      });
+  }
+
+  /** The program read a piece of a working set's set not fetched yet: it's loading that set (a
+   * level), so the rest of it comes now, in parallel. */
+  private promote(name: string) {
+    const i = this.setOf.get(name);
+    if (i === undefined) return;
+    const set = this.sets[i]!;
+    if (set.eager) return;
+    set.eager = true;
+    this.log(`loading "${set.name}": its ${set.jobs.length} other pieces now\n`);
+    this.pump();
+  }
+
+  private async readInto(path: string, into: Uint8Array, offset: number, wait: { net: boolean }): Promise<boolean> {
     this.stats.reads++;
     const end = offset + into.length;
     if (this.written.has(path)) {
@@ -291,18 +717,24 @@ export class ProgramFiles {
     if (!entry || end > entry.size) return false;
     if (!entry.hash) {
       // Not in the index's cacheable form: from the server each time.
-      this.netWait = true;
-      const data = await this.download(path, entry, offset, into.length);
-      if (!data) return false;
-      into.set(data);
+      this.netWait(wait);
+      const got = await this.rawRange(path, entry, offset, into.length);
+      if (!got) return false;
+      into.set(got);
       return true;
     }
-    if (entry.size < CHUNKED) {
-      this.touch(path, -1);
-      // Whole: one request, then every read of it is local.
-      if (await this.readLocal(entry.hash, entry.size, into, offset)) return true;
-      this.netWait = true;
-      const data = await this.fetchPiece(path, entry, entry.hash, undefined, entry.size);
+    if (into.length === 0) return true;
+    const chunked = entry.size >= CHUNKED;
+    if (!chunked) this.touch(path, -1);
+    else for (let n = Math.floor(offset / CHUNK); n <= Math.floor((end - 1) / CHUNK); n++) this.touch(path, n);
+    // Whole: here, on its way, or to fetch (a small file, or one cheaper whole).
+    if (await this.readLocal(entry.hash, entry.size, into, offset, wait)) return true;
+    if (!chunked || this.noRange || (this.wholeFirst.has(path) && !this.chunksOnly.has(path))) {
+      this.promote(entry.hash);
+      const pending = this.inflight.get(entry.hash);
+      if (pending && !pending.aborted) pending.cls = "fg";
+      this.netWait(wait);
+      const data = await this.fetchPiece(path, entry, -1, "fg");
       if (!data) return false;
       into.set(data.subarray(offset, end));
       return true;
@@ -310,13 +742,15 @@ export class ProgramFiles {
     this.readAhead(path, entry, offset, end);
     for (let at = offset; at < end; ) {
       const n = Math.floor(at / CHUNK);
-      const size = Math.min(CHUNK, entry.size - n * CHUNK);
+      const size = this.pieceSize(entry, n);
       const piece = into.subarray(at - offset, Math.min(end, n * CHUNK + size) - offset);
       const from = at - n * CHUNK;
-      this.touch(path, n);
-      if (!(await this.readLocal(`${entry.hash}.${n}`, size, piece, from))) {
-        this.netWait = true;
-        const data = await this.fetchPiece(path, entry, `${entry.hash}.${n}`, n * CHUNK, size);
+      const name = this.pieceName(entry, n);
+      // (The whole file may have come meanwhile.)
+      if (!(await this.readLocal(entry.hash, entry.size, piece, at, wait)) && !(await this.readLocal(name, size, piece, from, wait))) {
+        this.promote(name);
+        this.netWait(wait);
+        const data = await this.fetchPiece(path, entry, n, "fg");
         if (!data) return false;
         piece.set(data.subarray(from, from + piece.length));
       }
@@ -326,12 +760,14 @@ export class ProgramFiles {
   }
 
   /** Fill `into` from the download `name` (`size` bytes) at `at`, from memory or cache/, waiting
-   * for it if it's being downloaded; false if it isn't here. */
-  private async readLocal(name: string, size: number, into: Uint8Array, at: number): Promise<boolean> {
+   * for it if it's being downloaded; false if it isn't here. A whole file the fill is downloading,
+   * with much still to come, isn't waited for (the program reads its chunks instead). */
+  private async readLocal(name: string, size: number, into: Uint8Array, at: number, wait: { net: boolean }): Promise<boolean> {
     const pending = this.inflight.get(name);
-    if (pending) {
-      this.netWait = true;
-      const data = await pending.catch(() => undefined);
+    if (pending && !pending.aborted && !(pending.cls === "fill" && pending.total - pending.got > ABORT_REMAINING && size >= CHUNKED)) {
+      pending.cls = "fg";
+      this.netWait(wait);
+      const data = await pending.data.catch(() => undefined);
       if (data) {
         into.set(data.subarray(at, at + into.length));
         return true;
@@ -345,46 +781,83 @@ export class ProgramFiles {
       into.set(kept.subarray(at, at + into.length));
       return true;
     }
+    if (!this.have.has(name)) return false;
     return this.readCached(name, size, into, at);
   }
 
-  /** The download `name` in cache/ (the piece of `path` at `offset`, `size` bytes, or the whole
-   * file): fetched once however many ask for it meanwhile, and stored after it's handed out, so
-   * the program doesn't wait on the write. Kept in memory if it can't be stored. */
-  private fetchPiece(path: string, entry: { size: number; hash?: string }, name: string, offset: number | undefined, size: number): Promise<Uint8Array | undefined> {
+  /** The download `name` in cache/ (chunk `n` of `path`, or the whole file: n < 0): fetched once
+   * however many ask for it meanwhile, and stored after it's handed out, so the program doesn't
+   * wait on the write. Kept in memory if it can't be stored. A server that answers a Range request
+   * with the whole file gets it stored whole. */
+  private fetchPiece(path: string, entry: Entry, n: number, cls: Cls): Promise<Uint8Array | undefined> {
+    const name = this.pieceName(entry, n);
     const pending = this.inflight.get(name);
-    if (pending) return pending;
-    const data = (offset === undefined ? this.download(path, entry) : this.download(path, entry, offset, size))
-      .then((d) => (d && d.length === size ? d : undefined));
-    this.inflight.set(name, data);
-    const stored = data
-      .then(async (d) => {
-        if (!d) return false;
-        // A piece already open for reading is complete: not written over (it may be held).
-        if (this.open.has(name)) return true;
-        if (this.canStore && (await this.store(this.cache, name, d))) {
-          this.have.add(name);
-          return true;
+    if (pending && !pending.aborted) {
+      if (RANK[cls] > RANK[pending.cls]) pending.cls = cls;
+      return pending.data;
+    }
+    if (n >= 0 && this.noRange) {
+      const from = n * CHUNK;
+      return this.fetchPiece(path, entry, -1, cls).then((d) => d?.subarray(from, from + this.pieceSize(entry, n)));
+    }
+    const size = this.pieceSize(entry, n);
+    const flight: Flight = { data: undefined!, cls, abort: new AbortController(), got: 0, total: size, aborted: false };
+    const counted = cls !== "fill";
+    if (counted) this.stats.fgInflight++;
+    flight.data = this.download(path, entry, n, flight, cls)
+      .then((d) => {
+        if (!d) return undefined;
+        if (d.length === entry.size && n >= 0) {
+          // The whole file (the server ignored the Range): store it whole, hand out the chunk.
+          if (!this.have.has(entry.hash!)) this.keepDownload(path, entry, -1, d);
+          return d.subarray(n * CHUNK, n * CHUNK + size);
         }
-        this.keep(name, d);
-        return false;
+        return d.length === size ? d : undefined;
       })
+      .finally(() => {
+        if (counted) this.stats.fgInflight--;
+      });
+    this.inflight.set(name, flight);
+    const stored: Promise<boolean> = flight.data
+      .then(async (d) => (d && !this.have.has(entry.hash!) ? this.keepDownload(path, entry, n, d, true) : false))
       .catch(() => false)
       .finally(() => {
-        this.inflight.delete(name);
-        this.storing.delete(name);
+        // (An aborted download's place may have been taken by a new one.)
+        if (this.inflight.get(name) === flight) this.inflight.delete(name);
+        if (this.storing.get(name) === stored) this.storing.delete(name);
       });
     this.storing.set(name, stored);
-    return data;
+    return flight.data;
   }
 
-  /** Fetch and store the download `name` like fetchPiece (sharing a download under way); true
-   * once it's in cache/. */
-  private async fetchStored(path: string, entry: { size: number; hash?: string }, name: string, offset: number | undefined, size: number): Promise<boolean> {
-    const data = this.fetchPiece(path, entry, name, offset, size);
-    const stored = this.storing.get(name);
-    await data;
-    return stored ? stored : false;
+  /** Store a download (piece `n` of `path`, -1: whole), or keep it in memory if it can't be.
+   * A whole file replaces its chunks. `inflight`: its own download's entry is still in inflight. */
+  private async keepDownload(path: string, entry: Entry, n: number, d: Uint8Array, inflight = false): Promise<boolean> {
+    const name = this.pieceName(entry, n);
+    // A piece already open for reading is complete: not written over (it may be held).
+    if (this.open.has(name)) return true;
+    if (!inflight && this.storing.has(name)) return this.storing.get(name)!;
+    if (this.canStore && (await this.store(this.cache, name, d))) {
+      this.have.add(name);
+      this.stored(path, entry, n);
+      if (n < 0) this.dropChunks(entry);
+      return true;
+    }
+    this.keep(name, d);
+    return false;
+  }
+
+  /** A whole file is here: its chunks go. */
+  private dropChunks(entry: Entry) {
+    const prefix = `${entry.hash}.c`;
+    for (const name of [...this.have]) {
+      if (!name.startsWith(prefix) || this.inflight.has(name)) continue;
+      const held = this.open.get(name);
+      if (held && !(held instanceof File)) held.close();
+      this.open.delete(name);
+      this.have.delete(name);
+      this.cache.removeEntry(name).catch(() => {});
+    }
   }
 
   /** Keep the download `name` in memory (it couldn't be stored), within the limit. */
@@ -405,7 +878,7 @@ export class ProgramFiles {
 
   /** Read-ahead for a read of `path` (chunked) from `offset` to `end`: if it starts where one of
    * the file's recent reads ended, fetch the chunks after it that aren't here. */
-  private readAhead(path: string, entry: { size: number; hash?: string }, offset: number, end: number) {
+  private readAhead(path: string, entry: Entry, offset: number, end: number) {
     let readers = this.readers.get(path);
     if (!readers) this.readers.set(path, (readers = []));
     const i = readers.findIndex((r) => r.end === offset);
@@ -418,10 +891,10 @@ export class ProgramFiles {
     reader.end = end;
     readers.push(reader);
     if (++reader.streak < STREAK) return;
-    const last = Math.min(Math.floor((end - 1) / CHUNK) + AHEAD, Math.ceil(entry.size / CHUNK) - 1);
+    const last = Math.min(Math.floor((end - 1) / CHUNK) + AHEAD, this.chunks(entry) - 1);
     for (let n = Math.floor((end - 1) / CHUNK) + 1; n <= last; n++) {
-      const name = `${entry.hash}.${n}`;
-      if (this.have.has(name) || this.inflight.has(name) || this.mem.has(name) || this.ahead.some((p) => p.name === name)) continue;
+      const name = this.pieceName(entry, n);
+      if (this.here(entry, n) || this.inflight.has(name) || this.ahead.some((p) => p.name === name)) continue;
       this.ahead.push({ path, entry, name, n, reader });
     }
     this.pumpAhead();
@@ -431,11 +904,10 @@ export class ProgramFiles {
     while (this.aheadBusy < PREFETCH_LANES && this.ahead.length) {
       const p = this.ahead.shift()!;
       // Its reader was replaced (the program stopped reading that way), or it came meanwhile.
-      if (p.reader.dropped || this.have.has(p.name) || this.inflight.has(p.name) || this.mem.has(p.name)) continue;
+      if (p.reader.dropped || this.here(p.entry, p.n) || this.inflight.has(p.name)) continue;
       this.aheadBusy++;
-      const size = Math.min(CHUNK, p.entry.size - p.n * CHUNK);
       this.stats.prefetched++;
-      this.fetchPiece(p.path, p.entry, p.name, p.n * CHUNK, size)
+      this.fetchPiece(p.path, p.entry, p.n, "eager")
         .catch((e) => console.log(`read-ahead ${p.name}: ${e}`))
         .finally(() => {
           this.aheadBusy--;
@@ -444,39 +916,175 @@ export class ProgramFiles {
     }
   }
 
-  /** `len` bytes of a file from the server at `offset`, or all of it. */
-  private async download(path: string, entry: { size: number; hash?: string }, offset?: number, len?: number) {
-    const range = offset === undefined ? undefined : `bytes=${offset}-${offset + len! - 1}`;
+  /** Chunk `n` of a file from the server (n < 0: all of it), or undefined. A Range request the
+   * server answers with the whole file returns the whole file (and Range requests stop: noRange);
+   * one answered with other bytes than asked for (a slice of a compressed answer) is fetched
+   * again whole. Retried when the request or its body fails without an HTTP answer (a dropped
+   * connection, the COOP/COEP service worker stopped mid-response): one lost read of a game file
+   * ends the game (Unreal Tournament's loader stops at a short read). So is a server error (5xx);
+   * other failures give up after 5. A stall (no progress for FETCH_TIMEOUT_MS) is tried again for
+   * good: the program waits on it either way. */
+  private async download(path: string, entry: Entry, n: number, flight: Flight | undefined, cls: Cls): Promise<Uint8Array | undefined> {
+    const ranged = n >= 0 && !this.noRange;
+    const offset = n * CHUNK;
+    const len = ranged ? this.pieceSize(entry, n) : entry.size;
+    const range = ranged ? `bytes=${offset}-${offset + len - 1}` : undefined;
+    const url = this.url(path, entry);
     if (this.stats.requests === 0) diag("first file fetch", { path, range });
     this.stats.inflight++;
-    const response = await fetchRetried(this.url(path, entry), range ? { headers: { Range: range } } : {}).finally(() => this.stats.inflight--);
-    if (this.stats.requests === 0) diag("first file response", { path, status: response.status, bytes: response.data?.byteLength });
-    // The program sees a failed read as a missing file: say why here.
-    if (!response.data) {
-      console.warn(`read ${path}${range ? ` (${range})` : ""}: HTTP ${response.status}`);
-      return undefined;
+    try {
+      for (let attempt = 1, failed = 0; ; attempt++) {
+        if (flight?.aborted) return undefined;
+        let status = 0;
+        const dog = watchdog(flight?.abort.signal);
+        try {
+          const init: RequestInit & { priority?: string } = {
+            ...(range ? { headers: { Range: range }, cache: "no-store" as RequestCache } : {}),
+            priority: cls === "fill" ? "low" : "high",
+            signal: dog.signal,
+          };
+          const response = await fetch(url, init);
+          dog.progress();
+          status = response.status;
+          if (status >= 500 && failed < 4) throw new Error(`HTTP ${status}`);
+          if (!response.ok) {
+            console.warn(`read ${path}${range ? ` (${range})` : ""}: HTTP ${status}`);
+            return undefined;
+          }
+          if (range && status === 206) {
+            // A slice of something else (GitHub Pages answers a Range with gzip accepted from the
+            // compressed file): fetched whole from now on.
+            const cr = /bytes (\d+)-(\d+)\/(\d+|\*)/.exec(response.headers.get("Content-Range") ?? "");
+            const enc = response.headers.get("Content-Encoding");
+            if ((cr && (Number(cr[1]) !== offset || (cr[3] !== "*" && Number(cr[3]) !== entry.size))) || (enc && enc !== "identity")) {
+              this.giveUpRange(`${path}: ${response.headers.get("Content-Range")} ${enc ?? ""}`);
+              response.body?.cancel().catch(() => {});
+              return this.download(path, entry, -1, flight, cls);
+            }
+          }
+          const data = await this.body(response, flight, range && status === 200 ? entry.size : len, dog.progress);
+          if (!data) return undefined;
+          this.stats.fetched += data.length;
+          this.stats.requests++;
+          if (cls === "fill") {
+            this.stats.fillFetched += data.length;
+            this.stats.fillRequests++;
+          }
+          this.stats.byPath[path] = (this.stats.byPath[path] ?? 0) + data.length;
+          if (this.stats.requests === 1) diag("first file response", { path, status, bytes: data.length });
+          if (range && status === 200) {
+            // The server ignores Range: the whole file came.
+            if (data.length !== entry.size) return undefined;
+            this.giveUpRange(`${path}: HTTP 200 to a Range request`);
+            return data;
+          }
+          if (data.length !== len) {
+            console.warn(`read ${path}${range ? ` (${range})` : ""}: ${data.length} bytes (HTTP ${status}), not ${len}`);
+            if (!range) return undefined;
+            this.giveUpRange(`${path}: ${data.length} bytes for ${range}`);
+            return this.download(path, entry, -1, flight, cls);
+          }
+          return data;
+        } catch (e) {
+          if (flight?.aborted) return undefined;
+          if (!dog.stalled()) {
+            failed++;
+            // A body that can't be decoded (a compressed slice) fails the same way every time.
+            if (range && failed >= 2) {
+              this.giveUpRange(`${path} (${range}): ${e}`);
+              return this.download(path, entry, -1, flight, cls);
+            }
+            if (failed === 5) throw e;
+          }
+          console.log(`fetch ${url}: ${dog.stalled() ? dog.signal.reason : e}; trying again (attempt ${attempt + 1})`);
+          await new Promise((ok) => setTimeout(ok, 250 * 2 ** Math.min(attempt, 4)));
+        } finally {
+          dog.done();
+        }
+      }
+    } finally {
+      this.stats.inflight--;
     }
-    this.stats.fetched += response.data.byteLength;
-    this.stats.requests++;
-    this.stats.byPath[path] = (this.stats.byPath[path] ?? 0) + response.data.byteLength;
-    // A server that ignores Range sends the whole file.
-    const data = offset !== undefined && response.status === 200 ? response.data.slice(offset, offset + len!) : response.data;
-    if (offset !== undefined && data.byteLength !== len) {
-      console.warn(`read ${path} (${range}): ${data.byteLength} bytes (HTTP ${response.status}), not ${len}`);
-      return undefined;
+  }
+
+  private giveUpRange(why: string) {
+    if (this.noRange) return;
+    this.noRange = true;
+    this.stats.noRange = true;
+    this.log(`Range requests don't work here (${why}): whole files from now on.\n`);
+  }
+
+  /** A response's body, counted as it comes (`flight.got`, for the fill's decisions). */
+  private async body(response: Response, flight: Flight | undefined, expected: number, progress: () => void): Promise<Uint8Array | undefined> {
+    if (!response.body) return new Uint8Array(await response.arrayBuffer());
+    const reader = response.body.getReader();
+    let out = new Uint8Array(expected);
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (got + value.length > out.length) {
+        const bigger = new Uint8Array(Math.max(out.length * 2, got + value.length));
+        bigger.set(out.subarray(0, got));
+        out = bigger;
+      }
+      out.set(value, got);
+      got += value.length;
+      progress();
+      if (flight) {
+        flight.got = got;
+        if (flight.aborted) {
+          reader.cancel().catch(() => {});
+          return undefined;
+        }
+      }
     }
-    return new Uint8Array(data);
+    return got === out.length ? out : out.slice(0, got);
+  }
+
+  /** `len` bytes of a file the index has no hash for, at `offset`, from the server every time. */
+  private async rawRange(path: string, entry: Entry, offset: number, len: number): Promise<Uint8Array | undefined> {
+    const range = `bytes=${offset}-${offset + len - 1}`;
+    this.stats.inflight++;
+    try {
+      for (let failed = 0; ; ) {
+        const dog = watchdog(undefined);
+        try {
+          const response = await fetch(this.url(path, entry), { headers: { Range: range }, cache: "no-store", signal: dog.signal });
+          if (response.status >= 500 && failed < 4) throw new Error(`HTTP ${response.status}`);
+          if (!response.ok) {
+            console.warn(`read ${path} (${range}): HTTP ${response.status}`);
+            return undefined;
+          }
+          const all = new Uint8Array(await response.arrayBuffer());
+          this.stats.fetched += all.length;
+          this.stats.requests++;
+          // A server that ignores Range sends the whole file.
+          const data = response.status === 200 ? all.subarray(offset, offset + len) : all;
+          return data.length === len ? data : undefined;
+        } catch (e) {
+          // A stall is tried again for good, other failures 5 times.
+          if (!dog.stalled() && ++failed === 5) throw e;
+          console.log(`fetch ${path} (${range}): ${e}; trying again`);
+          await new Promise((ok) => setTimeout(ok, 500));
+        } finally {
+          dog.done();
+        }
+      }
+    } finally {
+      this.stats.inflight--;
+    }
   }
 
   /** The server's URL of a file. The hash in it: an HTTP cache can't answer with an older
    * version. */
-  private url(path: string, entry: { size: number; hash?: string; url?: string }): string {
+  private url(path: string, entry: Entry): string {
     if (entry.url) return `${entry.url}?v=${entry.hash ?? entry.size}`;
     return `${this.base}/${path.split("/").map(encodeURIComponent).join("/")}?v=${entry.hash ?? entry.size}`;
   }
 
   /** Fill `into` from the download `name` in cache/ (`size` bytes when complete) at `at`; false
-   * if it isn't there (yet). */
+   * if it isn't there (yet), or went (a whole file replaced its chunks). */
   private async readCached(name: string, size: number, into: Uint8Array, at: number): Promise<boolean> {
     let source = this.open.get(name);
     // A file read without a handle because another tab held it: ask again now and then.
@@ -493,7 +1101,13 @@ export class ProgramFiles {
     }
     if (source instanceof File) {
       this.stats.fileReads++;
-      into.set(new Uint8Array(await source.slice(at, at + into.length).arrayBuffer()));
+      try {
+        into.set(new Uint8Array(await source.slice(at, at + into.length).arrayBuffer()));
+      } catch (e) {
+        this.open.delete(name);
+        console.log(`reading ${name}: ${e}`);
+        return false;
+      }
       return true;
     }
     this.stats.handleReads++;
@@ -523,6 +1137,7 @@ export class ProgramFiles {
     try {
       handle = await this.cache.getFileHandle(name);
     } catch {
+      this.have.delete(name);
       return undefined;
     }
     const refused = this.refused.get(name);
@@ -540,8 +1155,12 @@ export class ProgramFiles {
         console.log(`no sync access handle for ${name} (${e}): reading the file`);
       }
     }
-    const file = await handle.getFile();
-    return file.size === size ? file : undefined;
+    try {
+      const file = await handle.getFile();
+      return file.size === size ? file : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** A file the program wrote: kept, so it's there next time (true), and read back from here. */
@@ -608,94 +1227,17 @@ export class ProgramFiles {
     return out;
   }
 
-  /** Download every file of the index that isn't here yet (whole, or in its chunks), so the
-   * program runs with no network (offline.ts). `progress` gets the bytes there and in all, now and
-   * then. Returns them, and the files that failed. */
-  async downloadAll(progress: (have: number, total: number) => void): Promise<{ have: number; total: number; failed: string[] }> {
-    const proto = FileSystemFileHandle.prototype;
-    // (WebKitGTK: neither, so nothing downloaded could be kept.)
-    if (!("createWritable" in proto) && !("createSyncAccessHandle" in proto)) throw new Error("this browser can't store files (no createWritable or createSyncAccessHandle)");
-    // What's here, by name in cache/ with its size: a complete download has its whole size.
-    const here = new Map<string, number>();
-    for await (const [name, handle] of entries(this.cache)) {
-      if (handle.kind === "file") here.set(name, (await (handle as FileSystemFileHandle).getFile()).size);
-    }
-    // The pieces to get: [path, entry, name in cache/, offset, size] (no offset: the whole file).
-    type Piece = [string, { size: number; hash?: string }, string, number | undefined, number];
-    const todo: Piece[] = [];
-    let total = 0, have = 0;
-    const failed: string[] = [];
-    for (const [path, entry] of this.index) {
-      if (this.written.has(path)) continue; // the program's own copy is the one it reads
-      total += entry.size;
-      if (!entry.hash) {
-        // Read from the server every time: it can't be played offline.
-        failed.push(path);
-        continue;
-      }
-      if (entry.size < CHUNKED) {
-        if (here.get(entry.hash) === entry.size) have += entry.size;
-        else todo.push([path, entry, entry.hash, undefined, entry.size]);
-        continue;
-      }
-      for (let n = 0; n * CHUNK < entry.size; n++) {
-        const size = Math.min(CHUNK, entry.size - n * CHUNK);
-        const name = `${entry.hash}.${n}`;
-        if (here.get(name) === size) have += size;
-        else todo.push([path, entry, name, n * CHUNK, size]);
-      }
-    }
-    progress(have, total);
-    let last = 0;
-    const one = async ([path, entry, name, offset, size]: Piece) => {
-      // The program may have downloaded it meanwhile (its own reads go on during this).
-      if (this.open.has(name) || (await this.cachedSize(name)) === size) {
-        have += size;
-        return;
-      }
-      // Shared with the program's reads and read-ahead: never two writes of one piece at once.
-      if (!(await this.fetchStored(path, entry, name, offset, size))) {
-        if (!failed.includes(path)) failed.push(path);
-        return;
-      }
-      have += size;
-      if (performance.now() - last > 200) {
-        last = performance.now();
-        progress(have, total);
-      }
-    };
-    // A few at a time: many small files, and the big ones in 1 MB chunks.
-    let next = 0;
-    const lanes = Array.from({ length: 6 }, async () => {
-      while (next < todo.length) {
-        const piece = todo[next++]!;
-        await one(piece).catch((e) => {
-          console.error(`download ${piece[0]}: ${e}`);
-          if (!failed.includes(piece[0])) failed.push(piece[0]);
-        });
-      }
-    });
-    await Promise.all(lanes);
-    progress(have, total);
-    return { have, total, failed };
-  }
-
-  /** The size of download `name` in cache/, or undefined if there's none. */
-  private async cachedSize(name: string): Promise<number | undefined> {
-    try {
-      return (await (await this.cache.getFileHandle(name)).getFile()).size;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** Delete downloads the index no longer lists: old versions of files. */
+  /** Delete downloads the index no longer lists (old versions of files), chunks in the 1 MB form
+   * used until December 2026 (`<hash>.<n>`), and chunks of files here whole. */
   private async prune() {
     const current = new Set([...this.index.values()].map((e) => e.hash));
+    const names: string[] = [];
+    for await (const [name] of entries(this.cache)) names.push(name);
+    const whole = new Set(names.filter((n) => !n.includes(".")));
     const old: string[] = [];
-    // A whole file is <hash>, a chunk <hash>.<n>.
-    for await (const [name] of entries(this.cache)) {
-      if (!current.has(name.split(".")[0])) old.push(name);
+    for (const name of names) {
+      const [hash, rest] = name.split(".");
+      if (!current.has(hash) || (rest !== undefined && (!/^c\d+$/.test(rest) || whole.has(hash!)))) old.push(name);
       else this.have.add(name);
     }
     for (const name of old) await this.cache.removeEntry(name).catch(() => {});
@@ -733,7 +1275,7 @@ interface Reader {
 /** A chunk to fetch ahead (`name` in cache/, chunk `n` of `path`) for `reader`. */
 interface Prefetch {
   path: string;
-  entry: { size: number; hash?: string };
+  entry: Entry;
   name: string;
   n: number;
   reader: Reader;
