@@ -146,6 +146,65 @@ impl Context {
         self.cpu.regs.eax = self.pop32();
     }
 
+    /// pusha with a 16-bit operand size (`pushaw`) in 32-bit code: ax, cx, dx, bx, the
+    /// original sp, bp, si and di, as eight words below esp (all of esp addresses the stack).
+    pub fn pushaw(&mut self) {
+        let r = &self.cpu.regs;
+        let words = [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi].map(|v| v as u16);
+        let esp = r.esp.wrapping_sub(16);
+        for (k, w) in words.into_iter().enumerate() {
+            self.memory
+                .write::<u16>(esp.wrapping_add(14 - 2 * k as u32), w);
+        }
+        self.cpu.regs.esp = esp;
+    }
+
+    /// popa with a 16-bit operand size (`popaw`) in 32-bit code: the low words of di, si, bp,
+    /// (sp's word is skipped), bx, dx, cx and ax; their upper halves stay.
+    pub fn popaw(&mut self) {
+        let esp = self.cpu.regs.esp;
+        let w = |k: u32| self.memory.read::<u16>(esp.wrapping_add(2 * k));
+        let words = [w(0), w(1), w(2), w(4), w(5), w(6), w(7)];
+        let r = &mut self.cpu.regs;
+        r.set_di(words[0]);
+        r.set_si(words[1]);
+        r.set_bp(words[2]);
+        r.set_bx(words[3]);
+        r.set_dx(words[4]);
+        r.set_cx(words[5]);
+        r.set_ax(words[6]);
+        r.esp = esp.wrapping_add(16);
+    }
+
+    /// pusha in 16-bit (real-mode) code, on the stack at ss:sp.
+    pub fn pusha16(&mut self) {
+        let r = &self.cpu.regs;
+        let words = [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi].map(|v| v as u16);
+        for w in words {
+            self.push16(w);
+        }
+    }
+
+    /// popa in 16-bit (real-mode) code.
+    pub fn popa16(&mut self) {
+        let di = self.pop16();
+        let si = self.pop16();
+        let bp = self.pop16();
+        self.pop16();
+        let bx = self.pop16();
+        let dx = self.pop16();
+        let cx = self.pop16();
+        let ax = self.pop16();
+        let r = &mut self.cpu.regs;
+        r.set_di(di);
+        r.set_si(si);
+        r.set_bp(bp);
+        r.set_bx(bx);
+        r.set_dx(dx);
+        r.set_cx(cx);
+        r.set_ax(ax);
+    }
+
     #[inline]
     pub fn enter(&mut self, bytes: u16, nesting: u8) {
         assert_eq!(nesting, 0);
@@ -265,4 +324,65 @@ pub fn pop64(regs: &mut crate::Regs64, memory: &crate::Memory) -> u64 {
     let x = memory.read::<u64>(regs.rsp as u32);
     regs.rsp = regs.rsp.wrapping_add(8);
     x
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use crate::{CPU, Context, Memory};
+
+    /// A context with 64 KB of guest memory, for tests of the Context methods.
+    pub(crate) fn context() -> Context {
+        Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[])
+    }
+
+    #[test]
+    fn pushaw_popaw() {
+        let mut ctx = context();
+        let r = &mut ctx.cpu.regs;
+        (r.eax, r.ecx, r.edx, r.ebx) = (0xaaaa_0001, 0xcccc_0002, 0xdddd_0003, 0xbbbb_0004);
+        (r.esp, r.ebp, r.esi, r.edi) = (0x8000, 0xeeee_0006, 0x5555_0007, 0x7777_0008);
+        ctx.pushaw();
+        assert_eq!(ctx.cpu.regs.esp, 0x8000 - 16);
+        let words: Vec<u16> = (0..8)
+            .map(|k| ctx.memory.read::<u16>(0x7ff0 + 2 * k))
+            .collect();
+        // di at the lowest address, ax at the highest; sp as it was before the push.
+        assert_eq!(words, [8, 7, 6, 0x8000, 4, 3, 2, 1]);
+        // popaw restores the low words only, and skips sp's.
+        let r = &mut ctx.cpu.regs;
+        (r.eax, r.ecx, r.edx, r.ebx, r.ebp, r.esi, r.edi) = (!0, !0, !0, !0, !0, !0, !0);
+        ctx.memory.write::<u16>(0x7ff0 + 6, 0x1234);
+        ctx.popaw();
+        let r = &ctx.cpu.regs;
+        assert_eq!(
+            [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi],
+            [
+                0xffff_0001,
+                0xffff_0002,
+                0xffff_0003,
+                0xffff_0004,
+                0x8000,
+                0xffff_0006,
+                0xffff_0007,
+                0xffff_0008
+            ]
+        );
+    }
+
+    #[test]
+    fn pusha16_popa16() {
+        // Real mode: ss:sp.
+        let mut ctx = context();
+        let r = &mut ctx.cpu.regs;
+        (r.ss, r.esp) = (0x100, 0x100);
+        (r.eax, r.ecx, r.edx, r.ebx, r.ebp, r.esi, r.edi) = (1, 2, 3, 4, 6, 7, 8);
+        ctx.pusha16();
+        assert_eq!(ctx.cpu.regs.esp, 0xf0);
+        assert_eq!(ctx.memory.read::<u16>(0x1000 + 0xf0), 8);
+        assert_eq!(ctx.memory.read::<u16>(0x1000 + 0xf6), 0x100);
+        assert_eq!(ctx.memory.read::<u16>(0x1000 + 0xfe), 1);
+        ctx.cpu.regs.eax = 0;
+        ctx.popa16();
+        assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.esp), (1, 0x100));
+    }
 }

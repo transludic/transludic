@@ -77,6 +77,12 @@ impl<'a> CodeGen<'a> {
             Movnti => self.line(self.set_op(instr, 0, self.get_op(instr, 1))),
             Pushad => self.line("ctx.pushad();"),
             Popad => self.line("ctx.popad();"),
+            // pusha/popa of 16-bit registers: in 32-bit code (pushaw/popaw, an operand-size
+            // prefix) the stack is still esp; in 16-bit code it is ss:sp.
+            Pusha if self.module.bitness() == 16 => self.line("ctx.pusha16();"),
+            Popa if self.module.bitness() == 16 => self.line("ctx.popa16();"),
+            Pusha => self.line("ctx.pushaw();"),
+            Popa => self.line("ctx.popaw();"),
             Mov => {
                 // mov r32, sreg zero-extends; mov sreg, r32 takes the low 16 bits.
                 let is_sreg = |n: u32| {

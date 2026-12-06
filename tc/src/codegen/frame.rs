@@ -21,9 +21,10 @@
 //! pointer aren't covered.
 //!
 //! Not lifted: ebp written outside the prologue/epilogue, jumps back to the entry,
-//! enter/pushad/popad. Env: TC_LIFT=1 enables it; TC_LIFT=check also checks every lifted read
-//! against memory; TC_LIFT_RANGE=lo-hi (hex) limits it to functions whose entry is in
-//! [lo, hi), for bisecting; TC_LIFT_WHY prints why functions aren't lifted.
+//! enter/pushad/popad (and the 16-bit pusha/popa). Env: TC_LIFT=1 enables it; TC_LIFT=check
+//! also checks every lifted read against memory; TC_LIFT_RANGE=lo-hi (hex) limits it to
+//! functions whose entry is in [lo, hi), for bisecting; TC_LIFT_WHY prints why functions
+//! aren't lifted.
 
 use super::dataflow::Cfg;
 use iced_x86::{InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
@@ -256,7 +257,10 @@ pub fn analyze(cfg: &Cfg) -> Result<Frame, &'static str> {
         }
         let x = &instr.iced;
         let m = x.mnemonic();
-        if matches!(m, Mnemonic::Enter | Mnemonic::Pushad | Mnemonic::Popad) {
+        if matches!(
+            m,
+            Mnemonic::Enter | Mnemonic::Pushad | Mnemonic::Popad | Mnemonic::Pusha | Mnemonic::Popa
+        ) {
             return Err("enter/pushad/popad");
         }
         if m == Mnemonic::Int {

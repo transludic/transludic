@@ -74,3 +74,11 @@ fn machine_status_word() {
         "{m}"
     );
 }
+
+#[test]
+fn pusha_16_bit() {
+    // pushaw/popaw (66 60, 66 61) in 32-bit code: on esp.
+    assert_eq!(gen32(&[0x66, 0x60]), "ctx.pushaw();");
+    assert_eq!(gen32(&[0x66, 0x61]), "ctx.popaw();");
+    assert_eq!(gen32(&[0x60]), "ctx.pushad();");
+}
