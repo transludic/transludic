@@ -318,6 +318,12 @@ pub(super) fn create_file(
     dwCreationDisposition: CreationDisposition,
 ) -> crate::HANDLE {
     let path = resolve_path(name);
+    // An empty name isn't a file (it would resolve to the current directory, whose reads fail
+    // forever): the Dark Engine opens "" for an unset path and reads until it gets data.
+    if name.is_empty() {
+        super::set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return crate::HANDLE::invalid();
+    }
     let write = dwDesiredAccess & GENERIC_WRITE != 0;
     let read = dwDesiredAccess & GENERIC_READ != 0;
     let mut opts = host::fs::OpenOptions::new();
@@ -692,6 +698,7 @@ pub fn FindFirstFileA(
 ) -> crate::HANDLE {
     let pattern = ctx.memory.read_str(lpFileName.addr);
     let entries = find_entries(&pattern);
+    log::debug!("FindFirstFile({pattern:?}): {} entries", entries.len());
     if entries.is_empty() {
         return crate::HANDLE::invalid();
     }
@@ -707,6 +714,8 @@ pub fn FindFirstFileA(
 pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let pattern = pattern.replace('\\', "/");
     let (dir, file_pattern) = match pattern.rfind('/') {
+        // "C:\name": the root's entries ("C:" alone is the drive's current directory).
+        Some(2) if pattern.as_bytes()[1] == b':' => (&pattern[..3], &pattern[3..]),
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
         None => (".", &pattern[..]),
     };

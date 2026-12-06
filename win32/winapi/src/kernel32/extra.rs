@@ -215,7 +215,14 @@ pub fn HeapWalk(_ctx: &mut Context, _hHeap: u32, _lpEntry: u32) -> bool {
 fn full_path(name: &str) -> String {
     let name = name.replace('/', "\\");
     let joined = if name.len() >= 2 && name.as_bytes()[1] == b':' {
-        name
+        // "C:dir" (no backslash after the colon) is relative to the drive's current directory:
+        // C:'s is the current directory (the Dark Engine asks for "C:." for its install path).
+        let cur = current_dir_win();
+        if !name[2..].starts_with('\\') && name[..2].eq_ignore_ascii_case(&cur[..2]) {
+            format!("{}\\{}", cur.trim_end_matches('\\'), &name[2..])
+        } else {
+            name
+        }
     } else if name.starts_with('\\') {
         format!("C:{name}")
     } else {
@@ -248,6 +255,7 @@ fn get_full_path_name(
     wide: bool,
 ) -> u32 {
     let full = full_path(name);
+    log::debug!("GetFullPathName({name:?}) = {full:?}");
     let len = full.encode_utf16().count() as u32;
     if size < len + 1 {
         return len + 1;

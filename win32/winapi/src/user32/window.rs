@@ -91,6 +91,17 @@ pub fn create_host_window(title: &str, width: u32, height: u32) -> HWND {
     hwnd
 }
 
+/// Size the host window (a DirectDraw display mode: the screen is the window).
+pub fn resize_host_window(ctx: &mut Context, width: u32, height: u32) {
+    let w = state().window.borrow();
+    if let Some(w) = w.as_ref() {
+        let mut w = w.borrow_mut();
+        if (w.width, w.height) != (width, height) {
+            w.resize(ctx, width, height);
+        }
+    }
+}
+
 pub fn host_window_size() -> Option<(u32, u32)> {
     let w = state().window.borrow();
     w.as_ref().map(|w| {
@@ -518,11 +529,17 @@ impl COLOR {
 
 #[win32_derive::dllexport]
 pub fn RegisterClassA(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
+    if super::wnd::class_windows() {
+        return super::wnd::register_class(ctx, lpWndClass.addr, false);
+    }
     RegisterClassW(ctx, lpWndClass)
 }
 
 #[win32_derive::dllexport]
 pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
+    if super::wnd::class_windows() {
+        return super::wnd::register_class(ctx, lpWndClass.addr, true);
+    }
     let wndclass = lpWndClass.read(&ctx.memory).unwrap();
     let background = if wndclass.hbrBackground.is_null() {
         None
@@ -653,8 +670,17 @@ pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
 pub fn GetClientRect(ctx: &mut Context, _hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
     let rect = {
         let window = state().window.borrow();
-        let window = window.as_ref().unwrap().borrow();
-        window.rect()
+        match window.as_ref() {
+            Some(w) => w.borrow().rect(),
+            // No window yet (the desktop's, GetDesktopWindow's null): the screen, 640x480 as
+            // GetSystemMetrics reports it. The Dark Engine asks before it makes its window.
+            None => RECT {
+                left: 0,
+                top: 0,
+                right: 640,
+                bottom: 480,
+            },
+        }
     };
     lpRect.write(&mut ctx.memory, rect).is_some()
 }

@@ -59,11 +59,16 @@ pub struct BITMAP {
 #[win32_derive::dllexport]
 pub fn GetObjectA(ctx: &mut Context, handle: HGDIOBJ, size: u32, lpOut: Ptr<BITMAP>) -> u32 {
     let state = gdi32::lock();
-    let object = state.objects.get(handle).unwrap();
-    let Object::Bitmap(bitmap) = object else {
-        panic!();
+    // A bitmap's BITMAP (a DIBSECTION's leading BITMAP for a larger buffer); other objects
+    // aren't described (0, as for an invalid handle).
+    let Some(Object::Bitmap(bitmap)) = state.objects.get(handle) else {
+        log::warn!("GetObjectA({handle:?}): not a bitmap");
+        return 0;
     };
-    assert!(size == std::mem::size_of::<BITMAP>() as u32);
+    let size = std::mem::size_of::<BITMAP>() as u32;
+    if lpOut.addr == 0 {
+        return size;
+    }
     let fields = BITMAP {
         bmType: 0,
         bmWidth: bitmap.width,
