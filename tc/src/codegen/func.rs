@@ -483,12 +483,24 @@ fn is_fpu_control(m: Mnemonic) -> bool {
     )
 }
 
-/// x87 state images (fnsave, fnstenv...): the runtime implements them on the dynamic x87 and
-/// MMX state in ctx, so a function using one keeps both there (no static stack plan, no MMX
+/// x87 state images (fnsave, fnstenv, fxsave...): the runtime implements them on the dynamic
+/// x87 and MMX state in ctx, so a function using one keeps both there (no static stack plan, no MMX
 /// locals). fldenv/frstor set TOP from memory, which no static plan could follow.
 fn is_fpu_state_image(m: Mnemonic) -> bool {
     use Mnemonic::*;
-    matches!(m, Fnsave | Fsave | Frstor | Fnstenv | Fstenv | Fldenv)
+    matches!(
+        m,
+        Fnsave
+            | Fsave
+            | Frstor
+            | Fnstenv
+            | Fstenv
+            | Fldenv
+            | Fxsave
+            | Fxsave64
+            | Fxrstor
+            | Fxrstor64
+    )
 }
 
 fn uses_fpu_state_image(f: &Func, blocks: &HashMap<u32, Block>) -> bool {

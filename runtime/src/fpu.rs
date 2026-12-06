@@ -429,7 +429,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------------------
-// The x87 environment and state images (fnstenv/fldenv, fnsave/frstor; fxsave/fxrstor).
+// The x87 environment and state images (fnstenv/fldenv, fnsave/frstor, fxsave/fxrstor).
 //
 // The model's stack is linear (st[st_top..8], st_top 8 when empty), which is the hardware's
 // ring with physical register j = st[j] and TOP = st_top & 7 (8 wraps to 0, the empty stack
@@ -639,6 +639,57 @@ impl crate::Context {
             self.write_bytes(addr.wrapping_add((env + 10 * k) as u32), &r);
         }
         self.cpu.fpu.init();
+    }
+
+    /// fxsave: the 512-byte image of the x87, MMX and SSE state. Bytes 0..288 (0..416 in 64-bit
+    /// code, with XMM8-15); the processor leaves the rest alone, and so do we. MXCSR isn't
+    /// modelled: it reads 0x1f80 (round to nearest, all exceptions masked), as stmxcsr does,
+    /// and MXCSR_MASK is 0xffbf, a CPU without denormals-are-zero (which isn't modelled either),
+    /// so a program testing for DAZ doesn't rely on it.
+    pub fn fxsave(&mut self, addr: u32) {
+        let fpu = &self.cpu.fpu;
+        let mut b = [0u8; 416];
+        b[0..2].copy_from_slice(&fpu.control.to_le_bytes());
+        b[2..4].copy_from_slice(&fpu.status().to_le_bytes());
+        b[4] = fpu.abridged_tags();
+        // FOP, FIP, FCS, FDP, FDS: 0.
+        b[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        b[28..32].copy_from_slice(&0xffbfu32.to_le_bytes());
+        for k in 0..8 {
+            b[32 + 16 * k..][..10].copy_from_slice(&fpu.image_reg(&self.cpu.mmx, k));
+        }
+        let n = self.fx_xmm_count();
+        #[cfg(feature = "x64")]
+        for i in 0..n {
+            b[160 + 16 * i..][..16].copy_from_slice(&self.cpu64.xmm[i].to_le_bytes());
+        }
+        self.write_bytes(addr, &b[..160 + 16 * n]);
+    }
+
+    /// fxrstor: load what fxsave stored (MXCSR aside: see fxsave).
+    pub fn fxrstor(&mut self, addr: u32) {
+        let b: [u8; 416] = self.read_bytes(addr);
+        let regs: [[u8; 10]; 8] =
+            std::array::from_fn(|k| b[32 + 16 * k..][..10].try_into().unwrap());
+        let cpu = &mut self.cpu;
+        let (control, status, tags) = (get16(&b, 0), get16(&b, 2), b[4]);
+        cpu.fpu.control = control;
+        cpu.fpu.cc = status & Status::all().bits();
+        let top = (status >> 11 & 7) as usize;
+        cpu.fpu
+            .load_stack(top, |j| tags >> j & 1 != 0, Some((&regs, &mut cpu.mmx)));
+        let n = self.fx_xmm_count();
+        #[cfg(feature = "x64")]
+        for i in 0..n {
+            self.cpu64.xmm[i] = u128::from_le_bytes(b[160 + 16 * i..][..16].try_into().unwrap());
+        }
+        let _ = n;
+    }
+
+    /// The XMM registers in an fxsave image: 8, or 16 in 64-bit code. (Without the runtime's
+    /// x64 feature there are no XMM registers; their area reads 0.)
+    fn fx_xmm_count(&self) -> usize {
+        if self.cpu.long_mode() { 16 } else { 8 }
     }
 
     /// frstor: load the environment and the registers that fnsave stored.
@@ -869,5 +920,63 @@ mod image_tests {
         // R4 zero; R3 valid; R2..R0 empty.
         assert_eq!(fpu.tag_word(), 0b10_10_00_01_00_11_11_11);
         assert_eq!(fpu.abridged_tags(), 0xf8);
+    }
+
+    #[test]
+    fn fxsave_fxrstor() {
+        let mut ctx = context();
+        three_values(&mut ctx);
+        for a in 0x100..0x300 {
+            ctx.memory.write::<u8>(a, 0xaa);
+        }
+        ctx.fxsave(0x100);
+        // As the i9-13900H stores it (FIP aside, and MXCSR_MASK: see fxsave): the control and
+        // status words, the abridged tags, MXCSR, then ST(0)..ST(7) in 16-byte slots.
+        let mut head = vec![0x7f, 0x03, 0x00, 0x28, 0xe0];
+        head.extend([0u8; 19]);
+        head.extend([0x80, 0x1f, 0, 0, 0xbf, 0xff, 0, 0]);
+        assert_eq!(bytes(&ctx, 0x100, 32), head);
+        assert_eq!(bytes(&ctx, 0x100 + 32, 16), [0u8; 16]);
+        assert_eq!(
+            bytes(&ctx, 0x100 + 48, 16),
+            [0, 0, 0, 0, 0, 0, 0, 0x90, 0x00, 0xc0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            bytes(&ctx, 0x100 + 64, 16),
+            [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x3f, 0, 0, 0, 0, 0, 0]
+        );
+        // XMM0-7 follow; past byte 288 nothing is written.
+        assert_eq!(ctx.memory.read::<u8>(0x100 + 287), 0);
+        assert_eq!(ctx.memory.read::<u8>(0x100 + 288), 0xaa);
+        // fxsave leaves the state alone; fxrstor restores it.
+        assert_eq!(ctx.cpu.fpu.st_top, 5);
+        ctx.cpu.fpu.init();
+        ctx.cpu.fpu.control = 0x0f7f;
+        ctx.fxrstor(0x100);
+        assert_eq!((ctx.cpu.fpu.control, ctx.cpu.fpu.st_top), (0x037f, 5));
+        assert_eq!([0, 1, 2].map(|k| ctx.cpu.fpu.get(k)), [0.0, -2.25, 1.5]);
+    }
+
+    #[cfg(feature = "x64")]
+    #[test]
+    fn fxsave_xmm() {
+        let mut ctx = context();
+        ctx.cpu.fpu.init();
+        ctx.cpu64.xmm[0] = 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff;
+        ctx.cpu64.xmm[7] = 7;
+        ctx.cpu.mmx.mm2 = crate::m64(0x1234);
+        ctx.fxsave(0x100);
+        assert_eq!(
+            ctx.memory.read::<u128>(0x100 + 160),
+            0x0011_2233_4455_6677_8899_aabb_ccdd_eeff
+        );
+        assert_eq!(ctx.memory.read::<u128>(0x100 + 160 + 7 * 16), 7);
+        assert_eq!(ctx.memory.read::<u64>(0x100 + 32 + 2 * 16), 0x1234);
+        ctx.cpu64.xmm = [0; 16];
+        ctx.cpu.mmx = MMX::default();
+        ctx.fxrstor(0x100);
+        assert_eq!(ctx.cpu64.xmm[0], 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+        assert_eq!(ctx.cpu64.xmm[7], 7);
+        assert_eq!(mm_get(&ctx.cpu.mmx, 2), 0x1234);
     }
 }

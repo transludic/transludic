@@ -107,3 +107,11 @@ fn fpu_state_images() {
         );
     }
 }
+
+#[test]
+fn fxsave_fxrstor() {
+    let save = gen32(&[0x0f, 0xae, 0x00]);
+    assert!(save.starts_with("ctx.fxsave("), "{save}");
+    let restore = gen32(&[0x0f, 0xae, 0x08]);
+    assert!(restore.starts_with("ctx.fxrstor("), "{restore}");
+}

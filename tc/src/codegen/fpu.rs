@@ -456,6 +456,15 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("ctx.{name}({}, {wide});", self.gen_addr(instr)));
             }
 
+            // fxsave/fxrstor: the 512-byte x87/MMX/SSE image (runtime fpu.rs), also on the dynamic
+            // state. The REX.W forms differ only in FIP/FDP's width, which are stored as 0.
+            Fxsave | Fxsave64 => {
+                self.line(format!("ctx.fxsave({});", self.gen_addr(instr)));
+            }
+            Fxrstor | Fxrstor64 => {
+                self.line(format!("ctx.fxrstor({});", self.gen_addr(instr)));
+            }
+
             Fnstcw => {
                 assert_eq!(instr.op_count(), 1);
                 self.line(self.set_op(instr, 0, "ctx.cpu.fpu.control".into()));
