@@ -96,7 +96,23 @@ for package in $packages; do
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
         continue
     fi
-    cargo +nightly build -F wasm_worker $(guest_feature $package) --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
+    # A program whose crates are a workspace of their own (out/<dir>/Cargo.toml beside its prog/,
+    # deusex-web tools/translate_program.sh OWN_WORKSPACE=1; the StarCraft demo's): built through
+    # that manifest, into the same target directory, so the root Cargo.toml needs no edits for it.
+    # Theseus's crates are path dependencies outside that workspace, whose source paths rustc
+    # would keep absolute in panic messages (this checkout's location): made relative to the
+    # checkout, as a root workspace member's are.
+    manifest=()
+    remap=
+    for ws in out/*/Cargo.toml out/*/*/Cargo.toml; do
+        if [[ -f "${ws%/Cargo.toml}/prog/Cargo.toml" ]] && grep -q '^\[workspace\]' "$ws" &&
+            grep -q "^name = \"$package\"" "${ws%/Cargo.toml}/prog/Cargo.toml"; then
+            manifest=(--manifest-path "$ws")
+            remap="--remap-path-prefix=$PWD/="
+        fi
+    done
+    RUSTFLAGS="$RUSTFLAGS $remap" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
+    cargo +nightly build "${manifest[@]}" -F wasm_worker $(guest_feature $package) --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
     wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
         $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
