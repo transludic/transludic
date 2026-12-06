@@ -11,6 +11,78 @@ import { GlJournal } from "./gljournal.js";
 
 /** Time texture uploads (?env.THESEUS_GL_STATS): performance.now() around each. */
 const TEX_STATS = new URLSearchParams(location.search).has("env.THESEUS_GL_STATS");
+/** ?glprof=<modes> (comma-separated), to find where a device's GPU time goes:
+ * - `split`: wait for the GPU (a 1-pixel read) each time the program changes framebuffer, and
+ *   add the wait to the pass that drew before it (by framebuffer and viewport size);
+ * - `nodraw`: skip the draw calls (everything else still runs);
+ * - `tiny`: every viewport 1x1 (the draws run, with next to no pixels);
+ * - `fence`: time the page's runs of a frame's commands without waiting, and at every 8th frame
+ *   also the wait for the GPU to finish it (a 1-pixel read). */
+const GL_PROF = new Set((new URLSearchParams(location.search).get("glprof") ?? "").split(",").filter((m) => m));
+
+/** ?glprof=split: GPU time by pass. */
+class PassProf {
+  /** Totals since the last report, by pass: ms waiting, draws, commands, times seen. */
+  passes = new Map<string, { ms: number; draws: number; cmds: number; n: number }>();
+  /** The pass being drawn: its framebuffer (the worker's handle), viewport, and what it ran. */
+  fb = 0;
+  vp = "";
+  draws = 0;
+  cmds = 0;
+  start = 0;
+  frames = 0;
+  /** Commands run so far. */
+  total = 0;
+  /** Read format and type by framebuffer handle. */
+  private formats = new Map<number, [number, number]>();
+  private px = new Uint8Array(16);
+
+  constructor(private gl: WebGL2RenderingContext, private objs: any[]) {
+    this.start = performance.now();
+  }
+
+  /** Wait for everything drawn so far, and count it to the pass that's ending. */
+  end() {
+    const cmds = this.total;
+    const gl = this.gl;
+    const fbo = this.objs[this.fb] ?? null;
+    if (this.draws > 0) {
+      const prev = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo);
+      let f = this.formats.get(this.fb);
+      if (!f) {
+        f = [gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_FORMAT), gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE)];
+        this.formats.set(this.fb, f);
+      }
+      const view = f[1] === gl.FLOAT ? new Float32Array(this.px.buffer) : f[1] === gl.HALF_FLOAT || f[1] === gl.UNSIGNED_SHORT ? new Uint16Array(this.px.buffer) : f[1] === gl.UNSIGNED_INT ? new Uint32Array(this.px.buffer) : f[1] === gl.INT ? new Int32Array(this.px.buffer) : this.px;
+      try {
+        gl.readPixels(0, 0, 1, 1, f[0], f[1], view);
+      } catch {}
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, prev);
+    }
+    const now = performance.now();
+    const key = `fb${this.fb} ${this.vp}`;
+    const e = this.passes.get(key) ?? { ms: 0, draws: 0, cmds: 0, n: 0 };
+    e.ms += now - this.start;
+    e.draws += this.draws;
+    e.cmds += cmds - this.cmds;
+    e.n++;
+    this.passes.set(key, e);
+    this.start = now;
+    this.draws = 0;
+    this.cmds = cmds;
+  }
+
+  /** Per frame, the passes that cost most, as text (and starts over). */
+  report(frames: number): string {
+    const rows = [...this.passes].sort((a, b) => b[1].ms - a[1].ms);
+    const total = rows.reduce((t, [, e]) => t + e.ms, 0);
+    const text = `glprof ${frames} frames, ${(total / frames).toFixed(1)} ms/frame: ` +
+      rows.slice(0, 14).map(([k, e]) => `${k} ${(e.ms / frames).toFixed(2)}ms x${(e.n / frames).toFixed(1)} d${(e.draws / frames).toFixed(0)} c${(e.cmds / frames).toFixed(0)}`).join("; ");
+    this.passes.clear();
+    return text;
+  }
+}
 
 export class WebGL {
   readonly gl: WebGL2RenderingContext;
@@ -29,6 +101,8 @@ export class WebGL {
   /** ?env.THESEUS_GL_STATS: texture uploads (texSubImage, compressedTexSubImage) since the page
    * started: calls, bytes and the page's ms running them, and the compressed ones among them
    * (globalThis.glTexStats). */
+  /** ?glprof=split (see GL_PROF). */
+  prof: PassProf | undefined;
   texStats = TEX_STATS ? { calls: 0, bytes: 0, ms: 0, compressed: { calls: 0, bytes: 0, ms: 0 } } : undefined;
 
   constructor(private memory: WebAssembly.Memory, readonly canvas: HTMLCanvasElement, private log: (text: string) => void) {
@@ -37,6 +111,8 @@ export class WebGL {
     const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false });
     if (!gl) throw new Error("no WebGL2");
     this.gl = gl;
+    if (GL_PROF.has("split")) this.prof = new PassProf(gl, this.objs);
+    if (GL_PROF.size) log(`WebGL: glprof ${[...GL_PROF].join(",")}`);
     // A lost context (a GPU reset, the browser reclaiming memory) comes back if the page asks
     // (preventDefault), with no objects: the journal (gljournal.ts) makes them again as the
     // program left them. Meanwhile commands run on the lost context do nothing.
@@ -92,6 +168,12 @@ export class WebGL {
     return this.decoder.decode(this.u8.slice(start, start + this.u32[at]!));
   }
 
+  /** ?glprof=fence: frames, ms running their commands, and for every 8th frame the ms waiting
+   * for the GPU after them (sampled frames, their wait). */
+  private fence = GL_PROF.has("fence") ? { frames: 0, execMs: 0, sampled: 0, waitMs: 0, waitMax: 0, frameExec: 0 } : undefined;
+  /** A Present ran in the last exec. */
+  private presented = false;
+
   /** Run the `len` words of commands at `ptr`. */
   run(ptr: number, len: number) {
     const buffer = this.memory.buffer;
@@ -99,7 +181,29 @@ export class WebGL {
       // Memory grew (or this is the first run, or the journal ran): views of all of it.
       this.views(buffer);
     }
+    const fence = this.fence;
+    const t0 = fence ? performance.now() : 0;
+    this.presented = false;
     this.exec(this.u32, ptr >>> 2, len);
+    if (fence) {
+      const t1 = performance.now();
+      fence.frameExec += t1 - t0;
+      if (!this.presented) return;
+      fence.execMs += fence.frameExec;
+      fence.frameExec = 0;
+      if (++fence.frames % 8 === 0) {
+        const gl = this.gl;
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+        const wait = performance.now() - t1;
+        fence.sampled++;
+        fence.waitMs += wait;
+        fence.waitMax = Math.max(fence.waitMax, wait);
+      }
+      if (fence.frames === 96) {
+        this.log(`glprof fence: ${fence.frames} frames, page ${(fence.execMs / fence.frames).toFixed(2)} ms/frame issuing commands; GPU wait after the frame (${fence.sampled} sampled) ${(fence.waitMs / fence.sampled).toFixed(1)} ms avg, ${fence.waitMax.toFixed(1)} max`);
+        Object.assign(fence, { frames: 0, execMs: 0, sampled: 0, waitMs: 0, waitMax: 0 });
+      }
+    }
   }
 
   /** A view of the memory of the kind WebGL takes for pixels of this type, and the offset in it
@@ -136,12 +240,42 @@ export class WebGL {
     let p = start;
     const end = p + len;
     let commands = 0, draws = 0;
+    const prof = this.prof, nodraw = GL_PROF.has("nodraw"), tiny = GL_PROF.has("tiny");
+    // (The time between runs, the worker's, belongs to no pass.)
+    if (prof) prof.start = performance.now();
     while (p < end) {
       const at = p;
       const op = u[p++]!;
       commands++;
       // DrawArrays, DrawElements and their instanced forms.
-      if (op === 33 || (op >= 132 && op <= 134)) draws++;
+      if (op === 33 || (op >= 132 && op <= 134)) {
+        draws++;
+        if (prof) prof.draws++;
+        if (nodraw) {
+          p += op === 33 ? 3 : op === 132 ? 4 : op === 133 ? 4 : 5;
+          continue;
+        }
+      }
+      if (prof) {
+        prof.total++;
+        if (op === 18 && u[p] !== 0x8ca8 && u[p + 1] !== prof.fb) {
+          prof.end();
+          prof.fb = u[p + 1]!;
+        } else if (op === 41) {
+          prof.vp = `${i[p + 2]}x${i[p + 3]}`;
+        } else if (op === 48) {
+          prof.end();
+          if (++prof.frames === 100) {
+            this.log(prof.report(100));
+            prof.frames = 0;
+          }
+        }
+      }
+      if (tiny && op === 41) {
+        gl.viewport(i[p]!, i[p + 1]!, 1, 1);
+        p += 4;
+        continue;
+      }
       switch (op) {
         case 1: // CreateProgram(h)
           o[u[p]!] = gl.createProgram();
@@ -354,6 +488,7 @@ export class WebGL {
           break;
         }
         case 48: { // Present(framebuffer, width, height): show the finished frame drawn into it.
+          this.presented = true;
           const [fb, w, h] = [o[u[p]!], i[p + 1]!, i[p + 2]!];
           if (this.scissor) gl.disable(gl.SCISSOR_TEST);
           gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
