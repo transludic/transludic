@@ -160,6 +160,9 @@ pub struct State {
     pub jump_targets: HashMap<u32, Vec<u32>>,
     /// tc --layout: the program this module is part of, and which module it is.
     pub layout: Option<(layout::Layout, usize)>,
+    /// Blocks that must start functions, though code also falls or jumps into them (discovery's
+    /// promoted scan hits; see gather).
+    pub entries: Vec<u32>,
 }
 
 impl Default for State {
@@ -172,6 +175,7 @@ impl Default for State {
             report: Default::default(),
             jump_targets: Default::default(),
             layout: None,
+            entries: Default::default(),
         }
     }
 }
@@ -484,7 +488,8 @@ impl State {
     }
 
     pub fn gather(&mut self, gather: Gather) {
-        let (blocks, report, jump_targets) = gather.run(self);
+        let (blocks, report, jump_targets, entries) = gather.run(self);
+        self.entries = entries;
         self.blocks = blocks;
         self.report = report;
         self.jump_targets = jump_targets;

@@ -345,6 +345,14 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     log::info!("{ip} {instr}  ; {imm:x} looks like a code pointer");
                     assert!(!self.traverse.module.segment_addressed());
                     self.traverse.queue.add_candidate(imm);
+                    // A code address pushed (a callback argument) or stored by mov may be a
+                    // function entry even where other code already runs into it.
+                    if matches!(
+                        instr.mnemonic(),
+                        iced_x86::Mnemonic::Push | iced_x86::Mnemonic::Mov
+                    ) {
+                        self.traverse.imm_pointers.push(imm);
+                    }
                 }
             }
         }

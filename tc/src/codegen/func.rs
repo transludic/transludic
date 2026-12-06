@@ -147,6 +147,7 @@ pub fn partition(
     blocks: &HashMap<u32, Block>,
     jump_targets: &HashMap<u32, Vec<u32>>,
     module_entry: u32,
+    extra_entries: &[u32],
 ) -> Partition {
     let mut succs: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut has_pred: BTreeSet<u32> = BTreeSet::new();
@@ -171,7 +172,12 @@ pub fn partition(
     if succs.contains_key(&module_entry) {
         entries.insert(module_entry);
     }
-    for &addr in FORCED_ENTRIES.get().into_iter().flatten() {
+    for &addr in FORCED_ENTRIES
+        .get()
+        .into_iter()
+        .flatten()
+        .chain(extra_entries)
+    {
         if succs.contains_key(&addr) {
             entries.insert(addr);
         }
