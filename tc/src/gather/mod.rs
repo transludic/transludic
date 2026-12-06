@@ -33,8 +33,9 @@ pub struct Gather {
 }
 
 impl Gather {
-    /// Returns the blocks, the report, the jump tables' targets, and the addresses that must be
-    /// function entries (see Traverse::promote_immediates).
+    /// Returns the blocks, the report, the jump tables' targets, the addresses that must be
+    /// function entries (see Traverse::promote_immediates), and the indirect calls/jumps
+    /// constflow resolved.
     pub fn run(
         self,
         state: &mut State,
@@ -43,10 +44,12 @@ impl Gather {
         Report,
         HashMap<u32, Vec<u32>>,
         Vec<u32>,
+        HashMap<u32, u32>,
     ) {
         let mut traverse = Traverse::new(state, &self);
         traverse.run();
         let entries = std::mem::take(&mut traverse.imm_entries);
+        let resolved = std::mem::take(&mut traverse.resolved_indirect);
         let report = traverse.generate_report();
         let mut jump_targets = HashMap::new();
         for (&jmp, table) in &traverse.jump_table_of {
@@ -62,7 +65,7 @@ impl Gather {
             }
         }
         let blocks = traverse.blocks.into_iter().collect();
-        (blocks, report, jump_targets, entries)
+        (blocks, report, jump_targets, entries, resolved)
     }
 }
 
@@ -301,15 +304,11 @@ impl<'a> Traverse<'a> {
         self.drain();
         // Code addresses that flow through registers and memory to a call, an argument or a
         // store (constflow.rs).
-        let mut flow = constflow::Flow::default();
-        let mut info = iced_x86::InstructionInfoFactory::new();
         let code = self.module.code_memory();
         let is_code = |a: u32| code.contains(&a);
-        for block in self.blocks.values() {
-            if let BlockType::Instrs(instrs) = &block.ty {
-                constflow::block(instrs, &is_code, &mut info, &mut flow);
-            }
-        }
+        let is_iat = |a: u32| self.iat_refs.contains_key(&a);
+        let entries: HashSet<u32> = self.table_targets.values().flatten().copied().collect();
+        let mut flow = constflow::flows(&self.blocks, &entries, &is_code, &is_iat);
         flow.evidence.sort_unstable();
         flow.evidence.dedup();
         let n = flow.evidence.len();
@@ -317,11 +316,15 @@ impl<'a> Traverse<'a> {
         promoted.extend(flow.evidence.into_iter().filter(|&a| self.promote(a, true)));
         log::info!(
             "constflow: {n} code addresses passed, stored or called, {} taken; {} indirect \
-             calls/jumps resolved",
+             calls/jumps resolved, {} more to imports",
             promoted.len() - before,
-            flow.resolved.len()
+            flow.resolved.len(),
+            flow.imports.len()
         );
+        // An import reached through a register reports as resolved: 0 marks it.
         self.resolved_indirect = flow.resolved;
+        self.resolved_indirect
+            .extend(flow.imports.iter().map(|&site| (site, 0)));
         self.drain();
         promoted.sort_unstable();
         promoted.dedup();

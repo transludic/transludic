@@ -10,6 +10,10 @@ pub mod layout;
 mod memory;
 pub mod stubreport;
 pub use codegen::{RUSTFMT, SSE32};
+
+/// tc --report-indirect (State::report_indirect).
+pub static REPORT_INDIRECT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 pub use gather::{EntryPoint, Gather, IP};
 use runtime::segofs;
 
@@ -163,6 +167,9 @@ pub struct State {
     /// Blocks that must start functions, though code also falls or jumps into them (discovery's
     /// promoted scan hits; see gather).
     pub entries: Vec<u32>,
+    /// Indirect call/jump address -> the code address discovery found it reaches (constflow; 0:
+    /// an import, through a register loaded from its IAT slot).
+    pub resolved_indirect: HashMap<u32, u32>,
 }
 
 impl Default for State {
@@ -176,6 +183,7 @@ impl Default for State {
             jump_targets: Default::default(),
             layout: None,
             entries: Default::default(),
+            resolved_indirect: Default::default(),
         }
     }
 }
@@ -488,11 +496,63 @@ impl State {
     }
 
     pub fn gather(&mut self, gather: Gather) {
-        let (blocks, report, jump_targets, entries) = gather.run(self);
+        let (blocks, report, jump_targets, entries, resolved) = gather.run(self);
         self.entries = entries;
+        self.resolved_indirect = resolved;
         self.blocks = blocks;
         self.report = report;
         self.jump_targets = jump_targets;
+    }
+
+    /// tc --report-indirect: write `<out>/indirect.txt`, the indirect calls and jumps whose
+    /// targets discovery didn't resolve (not an import's IAT slot, not a recognized jump table,
+    /// not a constant constflow followed): the residual that run-time dispatch, the
+    /// interpreter fallback and coverage runs must cover. One line each: address and
+    /// instruction; counts at the top.
+    fn report_indirect(&self, out_dir: &str) -> anyhow::Result<()> {
+        use iced_x86::FlowControl;
+        let mut sites: Vec<(u32, String)> = Vec::new();
+        let (mut calls, mut jumps, mut resolved) = (0, 0, 0);
+        for block in self.blocks.values() {
+            let BlockType::Instrs(instrs) = &block.ty else {
+                continue;
+            };
+            for i in instrs {
+                let kind = match i.iced.flow_control() {
+                    FlowControl::IndirectCall => "call",
+                    FlowControl::IndirectBranch => "jump",
+                    _ => continue,
+                };
+                let addr = i.ip.to_addr();
+                if i.hint.is_some()
+                    || self.jump_targets.contains_key(&addr)
+                    || self.resolved_indirect.contains_key(&addr)
+                {
+                    resolved += 1;
+                    continue;
+                }
+                if kind == "call" {
+                    calls += 1
+                } else {
+                    jumps += 1
+                }
+                sites.push((addr, i.iced.to_string()));
+            }
+        }
+        sites.sort();
+        sites.dedup();
+        let mut out = format!(
+            "# unresolved indirect: {calls} calls, {jumps} jumps ({resolved} resolved statically)\n"
+        );
+        for (addr, text) in &sites {
+            out.push_str(&format!("{addr:08x} {text}\n"));
+        }
+        std::fs::create_dir_all(out_dir)?;
+        write_if_changed(&format!("{out_dir}/indirect.txt"), out.as_bytes())?;
+        log::info!(
+            "indirect: {calls} calls and {jumps} jumps unresolved, {resolved} resolved (see {out_dir}/indirect.txt)"
+        );
+        Ok(())
     }
 
     /// TC_BLOCKS_OUT=<path>: write every discovered block as "start end" (hex, end
@@ -636,6 +696,9 @@ impl State {
     ) -> anyhow::Result<()> {
         self.dump_blocks();
         self.detect_smc();
+        if REPORT_INDIRECT.load(std::sync::atomic::Ordering::Relaxed) {
+            self.report_indirect(out_dir)?;
+        }
         let mut codegen = codegen::CodeGen::new(&mut self, trace, functions, abi_trust);
         codegen.gen_file(out_dir)?;
 
