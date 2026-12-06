@@ -1112,6 +1112,10 @@ impl Backend {
                 }
             }
             dump_texture(*part, &po, &all, &t.gl);
+            if copy_droppable(&o, &po, &t.gl) {
+                let frame = st.frames;
+                st.uploaded.push((*part, frame));
+            }
             if let (Some(s), Some(ns)) = (self.stats.as_mut(), converted) {
                 s.tex_uploads += 1;
                 s.tex_bytes += all.len() as u64;
@@ -2663,6 +2667,57 @@ pub fn stretch_rect(
             gl.blit_framebuffer(s[0], s[1], s[2], s[3], d[0], d[1], d[2], d[3], mask, filter);
         }
     });
+}
+
+/// Whether the guest copy of `part`, a level of the texture `o` just uploaded as `f`, may be
+/// freed (mod.rs drop_copies): a managed, static 2D or cube texture whose level GL holds exactly
+/// as Direct3D lays it out, or swizzled (read_rgba reads it back).
+fn copy_droppable(o: &Object, part: &Object, f: &GlFormat) -> bool {
+    use format::{Convert, fmt};
+    const D3DPOOL_MANAGED: u32 = 1;
+    const D3DUSAGE_DYNAMIC: u32 = 0x200;
+    if super::keep_copies()
+        || !matches!(o.kind, Some(Kind::Texture | Kind::CubeTexture))
+        || o.pool != D3DPOOL_MANAGED
+        || o.usage
+            & (D3DUSAGE_DYNAMIC | super::D3DUSAGE_RENDERTARGET | super::D3DUSAGE_DEPTHSTENCIL)
+            != 0
+        || part.keep
+    {
+        return false;
+    }
+    match (part.format, f.convert, f.bytes) {
+        (fmt::A8R8G8B8, Convert::Bgra, 4) | (fmt::A8B8G8R8, Convert::Copy, 4) => true,
+        // As R8 and RG8 (format::gl_format_compact), not expanded to RGBA.
+        (fmt::L8 | fmt::A8, Convert::Copy, 1) | (fmt::A8L8, Convert::Copy, 2) => true,
+        _ => false,
+    }
+}
+
+/// A texture level's texels read through a framebuffer, as RGBA bytes (a level that GL holds
+/// as R8 or RG8 reads with its other channels 0 and alpha 255), or None if there's no backend.
+pub fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>> {
+    let o = st.objects.get(&surface)?.clone();
+    let mut px = vec![0u8; (o.width * o.height * 4) as usize];
+    let ok = with(ctx, |b| {
+        if b.framebuffer(ctx, st, [surface, 0, 0, 0], 0).is_none() {
+            return false;
+        }
+        unsafe {
+            b.gl().pixel_store_i32(PACK_ALIGNMENT, 1);
+            b.gl().read_pixels(
+                0,
+                0,
+                o.width as i32,
+                o.height as i32,
+                RGBA,
+                UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut px)),
+            );
+        }
+        true
+    })?;
+    ok.then_some(px)
 }
 
 /// Read a GL-backed surface back into its guest memory (LockRect of a render target,
