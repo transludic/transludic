@@ -774,11 +774,14 @@ export class TouchControls {
       const y0 = bigs.length ? 0.65 + PACK_BIG / 2 : PACK_EDGE;
       const fits = (from: number) => Math.max(1, Math.floor((safe.width / T - 0.25 - 0.5 - from) / PACK_PITCH) + 1);
       const [cap0, cap] = [fits(first), fits(PACK_EDGE)];
+      // The rows above the first: above the big buttons, or (none: StarCraft's layout) a pitch
+      // above the first row.
+      const y1 = bigs.length ? bigTop + 0.5 : y0 + PACK_PITCH;
       let topRow = bigs.length ? bigTop - 0.15 : 0;
       smalls.forEach(([el], i) => {
         const row = i < cap0 ? 0 : 1 + Math.floor((i - cap0) / cap);
         const col = i < cap0 ? i : (i - cap0) % cap;
-        const y = row === 0 ? y0 : bigTop + 0.5 + (row - 1) * PACK_PITCH;
+        const y = row === 0 ? y0 : y1 + (row - 1) * PACK_PITCH;
         place(el, ["br", (row === 0 ? first : PACK_EDGE) + col * PACK_PITCH, y]);
         topRow = Math.max(topRow, y + 0.5);
       });
