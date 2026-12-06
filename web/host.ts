@@ -4,7 +4,7 @@ import type * as worker from "./worker.js";
 import { closeAudio, openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
-import { TouchControls, touchLayoutFor, touchSettings } from "./touchui.js";
+import { TouchControls, holdOrdersOn, touchLayoutFor, touchSettings, type TouchLayout } from "./touchui.js";
 import { renderScale, watchScale } from "./renderscale.js";
 import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
@@ -130,6 +130,7 @@ class MessageQueue implements PadSink {
           // Not a tap or a drag by the first finger: let go of what it pressed, and scroll.
           if (this.tap) {
             clearTimeout(this.tap.press);
+            this.disarm(this.tap);
             if (this.tap.held) this.touch(() => this.touchButton(false), 0);
             [this.tap.moved, this.tap.held] = [true, false];
           }
@@ -147,6 +148,7 @@ class MessageQueue implements PadSink {
         // Not a tap or a drag by the first finger, then.
         if (this.tap) {
           clearTimeout(this.tap.press);
+          this.disarm(this.tap);
           if (this.tap.held) this.touch(() => this.touchButton(false), 0);
           [this.tap.moved, this.tap.held] = [true, false];
         }
@@ -166,17 +168,27 @@ class MessageQueue implements PadSink {
         const press = setTimeout(() => {
           // (Looking (touchLook): a finger held still doesn't press; Fire is a button.)
           if (this.tap?.press !== press || this.tap.moved || this.touchLook !== undefined) return;
-          if (this.holdRightClicks) {
-            // A right click where the finger is; what the finger does next only moves the cursor.
+          // (Order: the tap is a right click when it lifts. Hover: nothing presses.)
+          if (this.touchMode !== "select") return;
+          if (this.holdRight && holdOrdersOn() && !this.inHud(dom, pos)) {
+            if (this.holdRight === "lift") {
+              // Armed (the page shows a ring): an order when it lifts, a drag if it moves.
+              this.tap.armed = true;
+              this.onTouchArmed?.(this.fingerAt);
+              return;
+            }
+            // "now": a right click where the finger is; what the finger does next only moves the
+            // cursor. (One-shot modifiers let go after it.)
             this.tap.moved = true;
             this.touch(() => this.touchButton(true, 2), 0);
             this.touch(() => this.touchButton(false, 2));
+            if (this.onTouchClick) this.touch(() => this.onTouchClick?.());
             return;
           }
           this.tap.held = true;
           this.touch(() => this.touchButton(true), 0);
         }, TOUCH_HOLD_MS);
-        this.tap = { from: pos, moved: false, held: false, press };
+        this.tap = { from: pos, moved: false, held: false, armed: false, hover: false, press };
         return;
       }
       this.touch(() => this.enqueue(new PointerEvent("pointermove", e)));
@@ -204,7 +216,18 @@ class MessageQueue implements PadSink {
           if (!tap) return;
           // Jitter within a few pixels of where the finger landed is still a tap.
           if (!tap.moved && Math.hypot(x - tap.from[0], y - tap.from[1]) < TOUCH_SLOP) return;
-          if (!tap.moved && this.dragPresses && !tap.held) {
+          if (!tap.moved) {
+            // A drag starts: no longer an armed long-press, and the touch mode is read now (a
+            // mode button pressed later in the drag doesn't change it).
+            this.disarm(tap);
+            tap.hover = this.touchMode === "hover";
+          }
+          if (!tap.moved && this.dragPresses && !tap.held && this.touchMode !== "select") {
+            // Order: a drag does nothing (no button; the cursor follows). Hover: the same, and a
+            // click when the finger lifts.
+            clearTimeout(tap.press);
+            tap.moved = true;
+          } else if (!tap.moved && this.dragPresses && !tap.held) {
             // Press where the finger landed (the cursor is there), and move a step later, so the
             // game sees the press before the drag.
             clearTimeout(tap.press);
@@ -249,13 +272,22 @@ class MessageQueue implements PadSink {
         this.tap = undefined;
         if (!tap) return;
         clearTimeout(tap.press);
+        // The button is chosen once for the tap, as it lifts: the right one for an armed
+        // long-press or in Order mode (a mode button released before the click's own release,
+        // a step later, doesn't split it).
+        const button = tap.armed || this.touchMode === "order" ? 2 : 0;
+        this.disarm(tap);
         if (tap.held) {
           this.touch(() => this.touchButton(false), 0);
-        } else if (!tap.moved) {
+        } else if (!tap.moved || tap.hover) {
           // A tap: a click where the cursor already is, down and up a frame or more apart.
-          this.touch(() => this.touchButton(true), 0);
-          this.touch(() => this.touchButton(false), TOUCH_STEP_MS, true);
+          this.touch(() => this.touchButton(true, button), 0);
+          this.touch(() => this.touchButton(false, button), TOUCH_STEP_MS, true);
+        } else {
+          return;
         }
+        // After the click or drag has gone to the game (one-shot modifiers let go then).
+        if (this.onTouchClick) this.touch(() => this.onTouchClick?.());
         return;
       }
       if (!touch && e.type === "pointerup") {
@@ -335,7 +367,41 @@ class MessageQueue implements PadSink {
 
   /** The finger down (RELATIVE): where it landed, whether it has moved off there, whether it
    * holds the button down (pressed and held still), and the timer that presses it. */
-  private tap: { from: [number, number]; moved: boolean; held: boolean; press: number } | undefined;
+  private tap: { from: [number, number]; moved: boolean; held: boolean; armed: boolean; hover: boolean; press: number } | undefined;
+  /** What a finger on the game does, set by the on-screen controls (touchui.ts) while a mode button
+   * is held. "select": the default, taps and drags with the left button. "order": a tap is a right
+   * click (a strategy game's move/attack order) and a drag does nothing. "hover": a moving finger
+   * only moves the cursor, and the left button clicks where it lifts (placing a building). Read
+   * when a tap lifts and when a drag starts. */
+  touchMode: "select" | "order" | "hover" = "select";
+  /** A finger held still on the map (TOUCH_HOLD_MS; not in `touchHud`) right-clicks instead of
+   * pressing the left button (Program.holdRight), a strategy game's order where a drag already
+   * selects: "now", at once, and what the finger does next only moves the cursor (StarCraft);
+   * "lift", it arms an order (the page shows a ring) that is a right click there when it lifts,
+   * and moved, it is a drag as any other (WC2R). The player can turn either off (holdOrdersOn:
+   * the ⋯ menu's Long-press orders); then a held finger presses the left button, as without. */
+  holdRight: "now" | "lift" | undefined;
+  /** The game's own HUD, where a long-press doesn't order (TouchLayout.hud). */
+  touchHud: TouchLayout["hud"];
+  /** A long-press armed at this page point (the page shows a ring there), or undefined: no
+   * longer (lifted, moved, a second finger). */
+  onTouchArmed: ((at: [number, number] | undefined) => void) | undefined;
+  /** A touch's click or drag has been sent to the game. */
+  onTouchClick: (() => void) | undefined;
+  private disarm(tap: { armed: boolean }) {
+    if (!tap.armed) return;
+    tap.armed = false;
+    this.onTouchArmed?.(undefined);
+  }
+  /** Whether the game pixel `pos` is in `touchHud`. */
+  private inHud(canvas: HTMLCanvasElement, [x, y]: [number, number]): boolean {
+    const hud = this.touchHud;
+    if (!hud) return false;
+    const [w, h] = gameSize(canvas);
+    const [ux, uy] = hud.per === "height" ? [h, h] : [w, h];
+    const [x0, y0, x1, y1] = hud.rect;
+    return x >= x0 * ux && x < x1 * ux && y >= y0 * uy && y < y1 * uy;
+  }
   /** Whether a second finger on the game's canvas sends Escape. */
   secondFingerEscape = true;
   /** While looking (touchLook), a finger that lands moves the game's cursor under it first (a cursor the
@@ -346,9 +412,6 @@ class MessageQueue implements PadSink {
   /** A finger that moves holds the left button from where it landed (Program.dragPresses), so a
    * drag drags at once (a strategy game's selection box) instead of only moving the cursor. */
   dragPresses = false;
-  /** A finger held still (TOUCH_HOLD_MS) right-clicks where it is instead of pressing the left
-   * button (Program.holdRightClicks): a strategy game's command, where a drag already selects. */
-  holdRightClicks = false;
   /** Two fingers scroll (Program.twoFingerScroll), the map following them as on a touch map
    * (fingers moving left show what lies to the right): the game's cursor waits on the screen's
    * edge on that side, where games of the time scroll (Red Alert: only on the edge pixel, and not
@@ -1290,7 +1353,11 @@ function shotOf(canvas: HTMLCanvasElement): Shot {
 /// ([path, size, hash] for each file, see opfs.ts); `discard`: files the program wrote that are
 /// deleted before it starts.
 /// `dragPresses`: on touch, a drag holds the left button from the start; `twoFingerScroll`: two
-/// fingers scroll by holding the cursor on the screen's edge (see MessageQueue).
+/// fingers scroll by holding the cursor on the screen's edge (see MessageQueue); `holdRight`: a
+/// finger held still on the map right-clicks, at once ("now") or where it lifts ("lift"; see
+/// MessageQueue.holdRight).
+/// `touch`: the on-screen touch controls (touchui.ts), for a program without an entry in its
+/// LAYOUTS (a build made outside this repository ships its own in program.json).
 /// `memory`: the wasm memory's initial size and maximum, in MB. At least the module's minimum (its
 /// static data, mostly the guest memory: build-wasm.sh prints it), with room for the program's
 /// first allocations; the maximum, for all the program can ever allocate (DEFAULT_MEMORY if not set).
@@ -1306,8 +1373,11 @@ type Program = {
    * bar): JSON {wasm, files} in bytes, at URL `first`. */
   files?: { index: string; base: string; discard?: string[]; first?: string };
   dragPresses?: boolean;
-  /** On touch, a finger held still right-clicks (see MessageQueue.holdRightClicks). */
-  holdRightClicks?: boolean;
+  /** On touch, a finger held still right-clicks (see MessageQueue.holdRight): "now" (StarCraft)
+   * or when it lifts, unless it moved ("lift": WC2R). Not set: it presses the left button. */
+  holdRight?: "now" | "lift";
+  /** The same as holdRight: "lift", as an older program.json says it (WC2R's). */
+  holdOrders?: boolean;
   twoFingerScroll?: boolean;
   /** Its build may split DLLs' code into modules of their own (build-wasm.sh): look for
    * `<name>.split.json` beside its module (none: one module). */
@@ -1323,6 +1393,9 @@ type Program = {
   /** It doesn't run properly without WebGPU: where the browser has no WebGPU device, the page says
    * so before downloading anything, with a link to try anyway (`?gpucheck=0`; `?gpucheck=1` checks for any program). */
   needsWebGPU?: boolean;
+  /** The on-screen touch controls, for a program without an entry in touchui.ts LAYOUTS (a build
+   * made outside this repository ships its own in program.json). */
+  touch?: TouchLayout;
 };
 /** A program's file tree: its files under DATA_BASE<tree>/, listed in INDEX_BASE<tree>-index.json
  * (config.ts; the dev server serves both from public/). */
@@ -1436,7 +1509,7 @@ const PROGRAMS = new Map<string, Program>([
     // As Red Alert: a drag draws the selection box, and two fingers scroll the map. A tap
     // left-clicks (selects), a finger held still right-clicks (the unit's command there).
     dragPresses: true,
-    holdRightClicks: true,
+    holdRight: "now",
     twoFingerScroll: true,
     // Its arrow keys scroll the map by a step each frame it presents: about 4.4 game pixels
     // across and 2.5 down on average (measured natively and in Chrome at 100-118 fps; in
@@ -1690,12 +1763,14 @@ async function main() {
   });
   new Gamepads(layoutFor(name), host.messageQueue);
   host.messageQueue.dragPresses = program.dragPresses ?? false;
-  host.messageQueue.holdRightClicks = program.holdRightClicks ?? false;
   host.messageQueue.twoFingerScroll = program.twoFingerScroll ?? false;
   host.messageQueue.scrollKeys = program.scrollKeys;
   host.messageQueue.scrollView = program.scrollView ?? false;
   host.messageQueue.framesPresented = () => host.renderStats.frames;
-  const touchLayout = touchLayoutFor(name);
+  const holdRight = program.holdRight === "now" || program.holdRight === "lift" ? program.holdRight : program.holdOrders ? "lift" : undefined;
+  host.messageQueue.holdRight = holdRight;
+  const touchLayout = touchLayoutFor(name) ?? (Array.isArray(program.touch?.buttons) ? program.touch : undefined);
+  host.messageQueue.touchHud = touchLayout?.hud;
   const touchControls = touchLayout && new TouchControls(touchLayout, host.messageQueue);
   // Pausing (the ⋯ menu, a hidden page) lets go of what the controls hold, so nothing stays down.
   host.pause.onChange = (paused) => {
@@ -1841,7 +1916,7 @@ async function main() {
     io = channel.port2;
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
-  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(name));
+  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(touchLayout, holdRight));
   host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined, ...(split ? { split } : {}) };
   const park = Number(params.get("parkthreads") ?? 0);
   const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(split ? { split } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
