@@ -20,6 +20,9 @@ pub struct Window {
     pub pixels: Option<u32>,
     pub host: host::Window,
     pub surface: Option<host::Surface>,
+    /// A DirectDraw primary surface shows on this window: it is the screen, and the window's
+    /// own GDI pixels aren't presented over it (see flush).
+    pub ddraw_primary: bool,
 }
 
 impl Window {
@@ -59,6 +62,12 @@ impl Window {
         // Nothing drawn with GDI yet: nothing to show (in the browser, OpenGL frames don't go
         // through these pixels, and a paint of the game's window came before any).
         let Some(pixels) = self.pixels else { return };
+        // A DirectDraw primary is the screen (exclusive full screen): the window's GDI pixels
+        // (a background erased white, an empty GetDC/ReleaseDC) would flash over its frames.
+        // StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's.
+        if self.ddraw_primary {
+            return;
+        }
         let stride = self.width * 4;
         let pixels = &mut ctx.memory[pixels..][..(self.height * stride) as usize];
         dump_frame(self.width, self.height, || Some((&*pixels).into()));
@@ -226,6 +235,7 @@ impl State {
             host: host::host().create_window(name, width, height),
             pixels: None,
             surface: None,
+            ddraw_primary: false,
         }));
         *self.window.borrow_mut() = Some(window.clone());
         self.message_queue.borrow_mut().window = Some(window);

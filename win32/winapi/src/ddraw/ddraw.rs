@@ -219,6 +219,7 @@ impl DirectDraw {
     fn create_one_surface(&mut self, addr: u32, params: &SurfaceParams) -> Rc<RefCell<Surface>> {
         let window = self.window.as_ref().unwrap();
         let target = if params.is_primary {
+            window.borrow_mut().ddraw_primary = true;
             Target::Window(window.clone())
         } else {
             let texture = window
