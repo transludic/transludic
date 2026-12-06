@@ -413,9 +413,10 @@ mod tests {
         );
     }
 
-    /// On an Intel CPU, compare with the hardware (rcpss, rsqrtss, and the packed forms) on a
-    /// spread of inputs. AMD's approximations differ, so other CPUs skip it.
+    /// An Intel CPU: the tests below compare with the hardware (rcpss, rsqrtss, and the
+    /// packed forms). AMD's approximations differ, so other CPUs skip them.
     #[cfg(target_arch = "x86_64")]
+    #[allow(unused_unsafe)] // __cpuid is safe in newer Rust
     fn intel() -> bool {
         // SAFETY: cpuid leaf 0 exists on every x86-64 CPU.
         let r = unsafe { std::arch::x86_64::__cpuid(0) };
