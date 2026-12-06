@@ -1,6 +1,7 @@
 //! Instruction stream traversal, scanning for basic blocks.
 
 mod block;
+mod constflow;
 mod coverage;
 mod ip;
 mod jump_table;
@@ -154,6 +155,8 @@ struct Traverse<'a> {
     /// --scan-immediates: data addresses code refers to as tables (recover_tables), and
     /// whether by a store (`mov dword [reg], offset X`).
     table_refs: Vec<(u32, bool)>,
+    /// Indirect call/jump address -> the code address constflow found it reaches.
+    resolved_indirect: HashMap<u32, u32>,
 }
 
 impl<'a> Traverse<'a> {
@@ -176,6 +179,7 @@ impl<'a> Traverse<'a> {
             imm_pointers: Vec::new(),
             imm_entries: Vec::new(),
             table_refs: Vec::new(),
+            resolved_indirect: HashMap::new(),
         }
     }
 
@@ -294,6 +298,30 @@ impl<'a> Traverse<'a> {
             .collect();
         let tables = self.recover_tables();
         promoted.extend(tables.into_iter().filter(|&a| self.promote(a, true)));
+        self.drain();
+        // Code addresses that flow through registers and memory to a call, an argument or a
+        // store (constflow.rs).
+        let mut flow = constflow::Flow::default();
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        let code = self.module.code_memory();
+        let is_code = |a: u32| code.contains(&a);
+        for block in self.blocks.values() {
+            if let BlockType::Instrs(instrs) = &block.ty {
+                constflow::block(instrs, &is_code, &mut info, &mut flow);
+            }
+        }
+        flow.evidence.sort_unstable();
+        flow.evidence.dedup();
+        let n = flow.evidence.len();
+        let before = promoted.len();
+        promoted.extend(flow.evidence.into_iter().filter(|&a| self.promote(a, true)));
+        log::info!(
+            "constflow: {n} code addresses passed, stored or called, {} taken; {} indirect \
+             calls/jumps resolved",
+            promoted.len() - before,
+            flow.resolved.len()
+        );
+        self.resolved_indirect = flow.resolved;
         self.drain();
         promoted.sort_unstable();
         promoted.dedup();
