@@ -1345,7 +1345,7 @@ pub mod IDirectDrawSurface4 {
         let written = surf(this)
             .and_then(|s| s.lock)
             .is_some_and(|f| f & DDLOCK_READONLY == 0);
-        let r = unlock_surface(this);
+        let r = unlock_surface(ctx, this);
         // Writes to the primary surface are on screen at once: the Dark Engine draws its 2D
         // menus straight into the front buffer and never flips. Show it, at most every 15 ms
         // (it locks the front buffer thousands of times a second to draw the cursor).

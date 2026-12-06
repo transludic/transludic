@@ -41,6 +41,13 @@ pub fn set_context(ctx: &Context) {
     CTX.with(|c| c.set(ctx));
 }
 
+/// This host thread's guest thread id, if it runs guest code.
+pub fn thread_id() -> Option<u32> {
+    let p = CTX.with(|c| c.get());
+    // SAFETY: set_context's context lives as long as its thread.
+    (!p.is_null()).then(|| unsafe { (*p).thread_id })
+}
+
 /// How far up the guest stack to look for return addresses.
 const STACK_SCAN: u32 = 64 << 10;
 

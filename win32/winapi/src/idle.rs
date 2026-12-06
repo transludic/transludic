@@ -29,6 +29,10 @@
 //! loop that only reads the clock takes well under a microsecond.
 //!
 //! THESEUS_IDLE=0 turns waiting off; THESEUS_IDLE=<spin>,<gap>,<wait>,<clock_gap> (µs) tunes it.
+//! THESEUS_IDLE=clock waits only at clock reads, never at PeekMessage: for a program whose
+//! loaders do a few µs of work and then an empty PeekMessage, over and over (the Dark Engine's
+//! progress callback pumps messages), which looks like a spin to PeekMessage but reads no clock;
+//! its menus, which do spin, watch the clock between frames.
 //! THESEUS_IDLE_STATS=1 logs, every second, what the program polled and how long it waited.
 
 use std::cell::{Cell, RefCell};
@@ -39,6 +43,8 @@ const SPIN_US: u64 = 500;
 
 struct Config {
     on: bool,
+    /// Empty PeekMessages wait too (not with THESEUS_IDLE=clock).
+    peek_waits: bool,
     stats: bool,
     limits: Limits,
     wait_us: u64,
@@ -80,6 +86,7 @@ static CONFIG: LazyLock<Config> = LazyLock::new(|| {
         // On the virtual clock (host::vclock) time stands still between waits: every poll
         // would look like a spin.
         on: spec != "0" && !host::vclock::on(),
+        peek_waits: spec.trim() != "clock",
         stats: host::env_var("THESEUS_IDLE_STATS").is_some_and(|s| s != "0"),
         limits: Limits {
             spin_us: next(SPIN_US),
@@ -287,7 +294,7 @@ fn poll(what: Poll, entered: u64, now: u64) -> bool {
         record(what, now, gap, ended.unwrap_or(0));
     }
     let mut waited = false;
-    if config.on && spinning {
+    if config.on && spinning && (config.peek_waits || matches!(what, Poll::Clock)) {
         // Until the next timer callback is due (its ms begins), at most `wait`.
         let now_ms = now / 1000;
         let wait = match crate::winmm::next_timer_in(now_ms as u32) {

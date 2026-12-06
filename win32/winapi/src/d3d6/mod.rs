@@ -213,6 +213,10 @@ pub struct State {
     pub ramp: Option<Vec<u16>>,
     /// The d3d9 device state is initialized (`ensure_device`).
     pub device_ready: bool,
+    /// Render targets' pixels as Lock handed them out (surface -> (guest address, bytes)):
+    /// Unlock uploads only the rows the program changed (the Dark Engine locks its back buffer
+    /// three times a frame for 2D work over the 3D view).
+    pub snapshots: HashMap<u32, (u32, Vec<u8>)>,
 }
 
 static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
@@ -728,6 +732,7 @@ fn mark_written(this: u32) {
     let obj = surf(this).map_or(this, |s| s.obj);
     if let Some(o) = d3d9::lock().objects.get_mut(&obj) {
         o.dirty = true;
+        o.dirty_rows = None;
     }
 }
 
@@ -797,9 +802,28 @@ pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u
     let Some(s) = surf(this) else {
         return DDERR_INVALIDOBJECT;
     };
+    if lock_trace() {
+        log::info!(
+            "d3d6: Lock {this:#x} {}x{} caps {:#x} format {} flags {flags:#x}{}",
+            s.width,
+            s.height,
+            s.caps,
+            s.format,
+            if s.gl_newer {
+                " (GL newer: read back)"
+            } else {
+                ""
+            }
+        );
+    }
     let Some((data, pitch)) = guest_pixels(ctx, this) else {
         return DDERR_GENERIC;
     };
+    if flags & DDLOCK_READONLY == 0 && is_gl(s.obj) {
+        let (_, slice) = d3d9::image_size(s.format, s.width, s.height);
+        let bytes = ctx.memory[data..][..slice as usize].to_vec();
+        lock().snapshots.insert(this, (data, bytes));
+    }
     let mut bits = data;
     if rect != 0 {
         let [l, t, _, _]: [i32; 4] = ctx.memory.read(rect);
@@ -816,8 +840,14 @@ pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u
     DD_OK
 }
 
+/// THESEUS_D3D6_LOCKS=1: log every Lock (which surfaces a program writes each frame).
+fn lock_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| host::env_var("THESEUS_D3D6_LOCKS").is_some_and(|v| v != "0"))
+}
+
 /// IDirectDrawSurface4::Unlock.
-pub fn unlock_surface(this: u32) -> u32 {
+pub fn unlock_surface(ctx: &mut Context, this: u32) -> u32 {
     let Some(s) = surf(this) else {
         return DDERR_INVALIDOBJECT;
     };
@@ -827,10 +857,37 @@ pub fn unlock_surface(this: u32) -> u32 {
     if let Some(x) = lock().surfaces.get_mut(&this) {
         x.lock = None;
     }
+    // The rows changed since Lock, for a render target (None: not compared, all of them).
+    let snapshot = lock().snapshots.remove(&this);
+    let changed = snapshot.map(|(data, before)| {
+        let pitch = before.len() as u32 / s.height.max(1);
+        let now = &ctx.memory[data..][..before.len()];
+        let differs = |y: &u32| {
+            let r = (*y * pitch) as usize..((*y + 1) * pitch) as usize;
+            now[r.clone()] != before[r]
+        };
+        let first = (0..s.height).find(differs);
+        first.map(|f| (f, (f..s.height).rev().find(differs).unwrap()))
+    });
     if let Some(o) = d3d9::lock().objects.get_mut(&s.obj) {
         o.locks = o.locks.saturating_sub(1);
         if flags & DDLOCK_READONLY == 0 {
-            o.dirty = true;
+            match changed {
+                // Nothing written.
+                Some(None) => {}
+                Some(Some((y0, y1))) => {
+                    o.dirty_rows = match (o.dirty, o.dirty_rows) {
+                        (false, _) => Some((y0, y1)),
+                        (true, Some((a, b))) => Some((a.min(y0), b.max(y1))),
+                        (true, None) => None,
+                    };
+                    o.dirty = true;
+                }
+                None => {
+                    o.dirty = true;
+                    o.dirty_rows = None;
+                }
+            }
         }
     }
     DD_OK

@@ -143,19 +143,31 @@ pub fn mciSendCommandA(
 }
 
 #[win32_derive::dllexport]
-pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, _lpmmioinfo: u32, _dwOpenFlags: u32) -> u32 {
-    if szFilename == 0 {
-        // Opening a memory buffer rather than a file; no caller needs it.
-        log::warn!("mmioOpenA: no filename");
-        return 0;
-    }
-    let name = ctx.memory.read_str(szFilename);
-    let path = kernel32::resolve_path(&name);
-    let data = match host::fs::read(&path) {
-        Ok(data) => data,
-        Err(err) => {
-            log::warn!("mmioOpenA({name:?}): {err}");
-            return 0; // a null HMMIO means the open failed
+pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, _dwOpenFlags: u32) -> u32 {
+    let data = if szFilename == 0 {
+        // A memory file: MMIOINFO's fccIOProc is FOURCC_MEM and pchBuffer/cchBuffer the data
+        // (the Dark Engine parses its sounds' WAVE headers this way, from resource memory).
+        // Read only: the data is copied.
+        const FOURCC_MEM: u32 = u32::from_le_bytes(*b"MEM ");
+        let info = (lpmmioinfo != 0).then(|| ctx.memory.read::<MMIOINFO>(lpmmioinfo));
+        match info {
+            Some(info) if info.fccIOProc == FOURCC_MEM && info.pchBuffer != 0 => {
+                ctx.memory[info.pchBuffer..][..info.cchBuffer as usize].to_vec()
+            }
+            _ => {
+                log::warn!("mmioOpenA: no filename, and not a memory file");
+                return 0;
+            }
+        }
+    } else {
+        let name = ctx.memory.read_str(szFilename);
+        let path = kernel32::resolve_path(&name);
+        match host::fs::read(&path) {
+            Ok(data) => data,
+            Err(err) => {
+                log::warn!("mmioOpenA({name:?}): {err}");
+                return 0; // a null HMMIO means the open failed
+            }
         }
     };
 
