@@ -135,7 +135,10 @@ async function run(start: StartMessage) {
 /** The program's wasm module, fetched here so the page can show its download (host's
  * `progress`, every 64 KB or so, in bytes received: decoded, if the server compressed it). */
 async function wasmResponse(name: string): Promise<Response> {
-  const url = WASM_BASE ? new URL(`${WASM_BASE}${name}_bg.wasm`, self.location.href) : new URL(`./exe/${name}/${name}_bg.wasm`, import.meta.url);
+  // (`here` not inline: vite would take new URL(`./exe/...`, import.meta.url) for an asset pattern
+  // and copy every module in exe/ into a hosted build, which fetches them from WASM_BASE.)
+  const here = import.meta.url;
+  const url = WASM_BASE ? new URL(`${WASM_BASE}${name}_bg.wasm`, self.location.href) : new URL(`./exe/${name}/${name}_bg.wasm`, here);
   diag("wasm fetch", { url: String(url) });
   let response: Response;
   try {
@@ -172,7 +175,9 @@ async function wasmResponse(name: string): Promise<Response> {
 function importGlue(name: string): Promise<any> {
   return EXE_BASE
     ? import(/* @vite-ignore */ new URL(`${EXE_BASE}${name}/${name}.js`, self.location.href).href)
-    : import(`./exe/${name}/${name}.js`);
+    : // (Not a pattern for vite to expand: it would bundle every program's glue in exe/, and
+      // their modules, into a hosted build.)
+      import(/* @vite-ignore */ `./exe/${name}/${name}.js`);
 }
 
 /** A guest thread's worker (threads/PLAN.md): the same module on the same memory, running the
