@@ -134,9 +134,12 @@ fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     DD_OK
 }
 
-fn set_display_mode(w: u32, h: u32, bpp: u32) -> u32 {
+fn set_display_mode(ctx: &mut Context, w: u32, h: u32, bpp: u32) -> u32 {
     log::info!("d3d6: SetDisplayMode({w}x{h}x{bpp})");
     lock().mode = Some((w, h, bpp));
+    // The mode is the screen: the host window takes its size (before the GL backend starts,
+    // which renders at the window's size).
+    crate::user32::resize_host_window(ctx, w, h);
     DD_OK
 }
 
@@ -405,14 +408,14 @@ pub mod IDirectDraw {
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP)
     #[win32_derive::dllexport]
     pub fn SetDisplayMode(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
         dwWidth: u32,
         dwHeight: u32,
         dwBPP: u32,
     ) -> u32 {
         note("IDirectDraw::SetDisplayMode");
-        set_display_mode(dwWidth, dwHeight, dwBPP)
+        set_display_mode(ctx, dwWidth, dwHeight, dwBPP)
     }
 
     /// HRESULT (DWORD dwFlags; HANDLE hEvent)
@@ -705,7 +708,7 @@ pub mod IDirectDraw4 {
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP; DWORD dwRefreshRate; DWORD dwFlags)
     #[win32_derive::dllexport]
     pub fn SetDisplayMode(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
         dwWidth: u32,
         dwHeight: u32,
@@ -714,7 +717,7 @@ pub mod IDirectDraw4 {
         _dwFlags: u32,
     ) -> u32 {
         note("IDirectDraw4::SetDisplayMode");
-        set_display_mode(dwWidth, dwHeight, dwBPP)
+        set_display_mode(ctx, dwWidth, dwHeight, dwBPP)
     }
 
     /// HRESULT (DWORD dwFlags; HANDLE hEvent)
@@ -1315,9 +1318,24 @@ pub mod IDirectDrawSurface4 {
 
     /// HRESULT (LPRECT lpSurfaceData)
     #[win32_derive::dllexport]
-    pub fn Unlock(_ctx: &mut Context, this: u32, _lpSurfaceData: u32) -> u32 {
+    pub fn Unlock(ctx: &mut Context, this: u32, _lpSurfaceData: u32) -> u32 {
         note("IDirectDrawSurface4::Unlock");
-        unlock_surface(this)
+        let written = surf(this)
+            .and_then(|s| s.lock)
+            .is_some_and(|f| f & DDLOCK_READONLY == 0);
+        let r = unlock_surface(this);
+        // Writes to the primary surface are on screen at once: the Dark Engine draws its 2D
+        // menus straight into the front buffer and never flips. Show it, at most every 15 ms
+        // (it locks the front buffer thousands of times a second to draw the cursor).
+        if r == DD_OK && written && this == lock().primary {
+            static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let now = host::host().time();
+            if now.wrapping_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 15 {
+                LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+                present(ctx, this);
+            }
+        }
+        r
     }
 
     /// HRESULT (RECT *src_rect; IDirectDrawSurface4 *dst_surface; RECT *dst_rect; DWORD flags; DDOVERLAYFX *fx)

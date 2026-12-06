@@ -2847,9 +2847,9 @@ pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
     // 16-bit render targets (DirectDraw's 16-bit display modes, d3d6) are packed back.
     use format::fmt;
     let pack16: Option<fn(&[u8]) -> u16> = match dst.format {
-        fmt::R5G6B5 => Some(|s| {
-            (s[0] as u16 >> 3) << 11 | (s[1] as u16 >> 2) << 5 | s[2] as u16 >> 3
-        }),
+        fmt::R5G6B5 => {
+            Some(|s| (s[0] as u16 >> 3) << 11 | (s[1] as u16 >> 2) << 5 | s[2] as u16 >> 3)
+        }
         fmt::X1R5G5B5 | fmt::A1R5G5B5 => Some(|s| {
             (s[3] as u16 >> 7) << 15
                 | (s[0] as u16 >> 3) << 10
