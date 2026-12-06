@@ -17,8 +17,66 @@ const TEX_STATS = new URLSearchParams(location.search).has("env.THESEUS_GL_STATS
  * - `nodraw`: skip the draw calls (everything else still runs);
  * - `tiny`: every viewport 1x1 (the draws run, with next to no pixels);
  * - `fence`: time the page's runs of a frame's commands without waiting, and at every 8th frame
- *   also the wait for the GPU to finish it (a 1-pixel read). */
+ *   also the wait for the GPU to finish it (a 1-pixel read);
+ * - `classes`: the page's time per frame in each kind of command (uploads with their bytes,
+ *   draws, uniforms, binds, state, shaders, read-backs);
+ * - `skip:<class>+<class>...`: skip the commands of those classes (as `classes` names them: e.g.
+ *   skip:bufferSubData, skip:texSubImage+compressedTexSubImage), to see what the GPU's time
+ *   follows (the picture goes wrong; a measurement only);
+ * - `copy`: run each buffer of commands from a copy in an ordinary (not shared) ArrayBuffer, so
+ *   no WebGL call gets a view of the shared wasm memory (read-backs land in the copy: a
+ *   measurement only). */
 const GL_PROF = new Set((new URLSearchParams(location.search).get("glprof") ?? "").split(",").filter((m) => m));
+/** ?glprof=skip:a+b: the classes skipped. */
+const GL_SKIP = new Set([...GL_PROF].filter((m) => m.startsWith("skip:")).flatMap((m) => m.slice(5).split("+")));
+
+/** ?glprof=classes: the kind of each command. */
+function opClass(op: number): string {
+  switch (op) {
+    case 14: case 102: return "bufferData";
+    case 103: return "bufferSubData";
+    case 28: case 112: case 146: return "texImage/Storage";
+    case 29: case 147: return "texSubImage";
+    case 149: return "compressedTexSubImage";
+    case 33: case 132: case 133: case 134: return "draw";
+    case 30: case 31: case 32: case 130: return "uniform";
+    case 13: case 11: case 25: case 117: case 111: case 104: case 105: return "bind";
+    case 15: case 16: case 108: case 109: case 110: return "attrib";
+    case 18: case 121: case 22: case 123: case 124: return "framebuffer";
+    case 2: case 3: case 4: case 5: case 6: case 7: case 9: case 1: case 131: return "shader/program";
+    case 47: return "readPixels";
+    case 48: case 60: return "present/blit";
+    case 46: case 125: case 126: return "clear";
+    case 118: case 119: case 26: case 113: return "samplerParam";
+    default: return "state/other";
+  }
+}
+
+/** ?glprof=skip: the words of a command's arguments (for the commands a class can skip). */
+function argWords(op: number, u: Uint32Array, p: number, words: (at: number) => number): number {
+  switch (op) {
+    case 14: return 2 + words(p + 2);
+    case 102: return 3;
+    case 103: return 2 + words(p + 2);
+    case 28: return 8 + words(p + 8);
+    case 29: return 8 + words(p + 8);
+    case 112: return 5;
+    case 146: return 6;
+    case 147: return 10 + words(p + 10);
+    case 149: return 7 + words(p + 7);
+    case 33: return 3;
+    case 132: return 4;
+    case 133: return 4;
+    case 134: return 5;
+    case 30: return 18;
+    case 31: case 32: return 2;
+    case 130: return 4 + u[p + 3]!;
+    case 46: return 1;
+    case 125: return 7;
+    case 126: return 4;
+    default: throw new Error(`glprof: can't skip command ${op}`);
+  }
+}
 
 /** ?glprof=split: GPU time by pass. */
 class PassProf {
@@ -173,6 +231,10 @@ export class WebGL {
   private fence = GL_PROF.has("fence") ? { frames: 0, execMs: 0, sampled: 0, waitMs: 0, waitMax: 0, frameExec: 0 } : undefined;
   /** A Present ran in the last exec. */
   private presented = false;
+  /** ?glprof=classes: ms, calls and bytes by kind of command since the last report, and frames. */
+  private classes = GL_PROF.has("classes") ? { frames: 0, by: new Map<string, { ms: number; n: number; bytes: number }>(), bound: new Map<number, number>(), buffers: new Map<number, { n: number; bytes: number }>() } : undefined;
+  /** ?glprof=copy: the copy commands run from. */
+  private scratch = new Uint32Array(0);
 
   /** Run the `len` words of commands at `ptr`. */
   run(ptr: number, len: number) {
@@ -184,7 +246,31 @@ export class WebGL {
     const fence = this.fence;
     const t0 = fence ? performance.now() : 0;
     this.presented = false;
-    this.exec(this.u32, ptr >>> 2, len);
+    if (GL_PROF.has("copy")) {
+      if (this.scratch.length < len) this.scratch = new Uint32Array(Math.max(len, this.scratch.length * 2));
+      const at = ptr >>> 2;
+      this.scratch.set(this.u32.subarray(at, at + len));
+      try {
+        this.exec(this.scratch, 0, len);
+      } finally {
+        this.views(this.memory.buffer);
+      }
+    } else {
+      this.exec(this.u32, ptr >>> 2, len);
+    }
+    const cl = this.classes;
+    if (cl && this.presented && ++cl.frames === 100) {
+      const rows = [...cl.by].sort((a, b) => b[1].ms - a[1].ms);
+      const total = rows.reduce((t, [, e]) => t + e.ms, 0);
+      this.log(`glprof classes, ms/frame (calls, KB): total ${(total / 100).toFixed(2)}; ` +
+        rows.map(([k, e]) => `${k} ${(e.ms / 100).toFixed(2)} (${(e.n / 100).toFixed(0)}${e.bytes ? `, ${(e.bytes / 100 / 1024).toFixed(0)}` : ""})`).join("; "));
+      const bufs = [...cl.buffers].sort((a, b) => b[1].bytes - a[1].bytes);
+      this.log(`glprof bufferSubData per frame by buffer (${bufs.length} buffers): ` +
+        bufs.slice(0, 12).map(([h, e]) => `#${h} ${(e.n / 100).toFixed(1)}x ${(e.bytes / 100 / 1024).toFixed(0)}KB`).join("; "));
+      cl.frames = 0;
+      cl.by.clear();
+      cl.buffers.clear();
+    }
     if (fence) {
       const t1 = performance.now();
       fence.frameExec += t1 - t0;
@@ -241,6 +327,8 @@ export class WebGL {
     const end = p + len;
     let commands = 0, draws = 0;
     const prof = this.prof, nodraw = GL_PROF.has("nodraw"), tiny = GL_PROF.has("tiny");
+    const classes = this.replaying ? undefined : this.classes;
+    let tc: { ms: number } | undefined, t0 = 0;
     // (The time between runs, the worker's, belongs to no pass.)
     if (prof) prof.start = performance.now();
     while (p < end) {
@@ -270,6 +358,30 @@ export class WebGL {
             prof.frames = 0;
           }
         }
+      }
+      if (classes) {
+        const c = opClass(op);
+        let e = classes.by.get(c);
+        if (!e) classes.by.set(c, (e = { ms: 0, n: 0, bytes: 0 }));
+        e.n++;
+        if (op === 14 || op === 103 || op === 28 || op === 29 || op === 147 || op === 149) {
+          const lenAt = op === 14 || op === 103 ? p + 2 : op === 147 ? p + 10 : op === 149 ? p + 7 : p + 8;
+          if (u[lenAt] !== 0xffffffff) e.bytes += u[lenAt]!;
+        }
+        if (op === 13) classes.bound.set(u[p]!, u[p + 1]!);
+        else if (op === 103 && u[p + 2] !== 0xffffffff) {
+          const h = classes.bound.get(u[p]!) ?? 0;
+          const b = classes.buffers.get(h) ?? { n: 0, bytes: 0 };
+          b.n++;
+          b.bytes += u[p + 2]!;
+          classes.buffers.set(h, b);
+        }
+        tc = e;
+        t0 = performance.now();
+      }
+      if (GL_SKIP.size && GL_SKIP.has(opClass(op))) {
+        p = at + 1 + argWords(op, u, at + 1, words);
+        continue;
       }
       if (tiny && op === 41) {
         gl.viewport(i[p]!, i[p + 1]!, 1, 1);
@@ -758,6 +870,10 @@ export class WebGL {
         }
         default:
           throw new Error(`WebGL: unknown command ${op} at word ${p - 1 - start} of ${len}`);
+      }
+      if (tc) {
+        tc.ms += performance.now() - t0;
+        tc = undefined;
       }
       if (journal && GlJournal.KEPT[op]) journal.note(u, at, p);
     }
