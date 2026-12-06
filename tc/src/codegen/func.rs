@@ -1670,6 +1670,11 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
+        self.ebp_frame.set(
+            self.fold_low
+                && !part.split.contains_key(&f.entry)
+                && super::frame::ebp_is_frame(&Cfg::new(f, blocks, &part.jump_targets)),
+        );
         // Try with the stack frame lifted; if some instruction's code computed a lifted
         // slot's address anyway (a path that doesn't know about slots), do it again without.
         if self.lift != super::frame::Lift::Off

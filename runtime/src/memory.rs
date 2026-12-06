@@ -216,6 +216,36 @@ impl<'a> Memory<'a> {
         unsafe { std::ptr::write_unaligned(self.base().add(addr as usize) as *mut T, val) }
     }
 
+    /// `read` of an address known to be in the low guest memory, where folding (guest-fold)
+    /// changes nothing: the stack (esp-relative accesses, frame-pointer accesses), which the
+    /// allocator always places below the guest's size. It skips the fold's AND, so the
+    /// address arithmetic folds into the access as without guest-fold. Without guest-fold it
+    /// is `read`.
+    #[inline(always)]
+    pub fn read_low<T: MemRead>(&self, addr: u32) -> T {
+        self.check_access(addr);
+        if std::mem::size_of::<T>() > SLACK {
+            let addr = addr as usize;
+            return T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
+        }
+        // Safety: as in read.
+        unsafe { std::ptr::read_unaligned(self.base().add(addr as usize) as *const T) }
+    }
+
+    /// `write` of an address known to be in the low guest memory (see read_low).
+    #[inline(always)]
+    pub fn write_low<T: MemWrite>(&mut self, addr: u32, val: T) {
+        self.check_access(addr);
+        if std::mem::size_of::<T>() > SLACK {
+            let addr = addr as usize;
+            val.write_to(&mut self.bytes[addr..addr + std::mem::size_of::<T>()])
+                .unwrap();
+            return;
+        }
+        // Safety: as in read.
+        unsafe { std::ptr::write_unaligned(self.base().add(addr as usize) as *mut T, val) }
+    }
+
     /// Read the bytes of a NUL-terminated string, without the terminator.
     pub fn read_cstr(&self, addr: u32) -> &[u8] {
         self.check_access(addr);

@@ -241,6 +241,50 @@ pub fn is_spin_wait<'a>(body: impl Iterator<Item = &'a iced_x86::Instruction> + 
     })
 }
 
+/// Whether the function keeps ebp as its frame pointer throughout: it starts with
+/// `push ebp; mov ebp, esp`, and nothing else writes ebp but `pop ebp` and `leave` (the
+/// epilogue). Then every [ebp+d] access is to its frame or arguments (TC_FOLD_LOW).
+pub fn ebp_is_frame(cfg: &Cfg) -> bool {
+    let entry = cfg.code(cfg.f.entry);
+    let at = |i: usize, m: Mnemonic| entry.get(i).is_some_and(|x| x.iced.mnemonic() == m);
+    if !(at(0, Mnemonic::Push)
+        && entry[0].iced.op0_kind() == OpKind::Register
+        && entry[0].iced.op0_register() == Register::EBP
+        && at(1, Mnemonic::Mov)
+        && entry[1].iced.op0_kind() == OpKind::Register
+        && entry[1].iced.op0_register() == Register::EBP
+        && entry[1].iced.op1_kind() == OpKind::Register
+        && entry[1].iced.op1_register() == Register::ESP)
+    {
+        return false;
+    }
+    let mut info = InstructionInfoFactory::new();
+    for (b, k, instr) in cfg.instrs() {
+        if b == cfg.f.entry && k < 2 {
+            continue;
+        }
+        let x = &instr.iced;
+        match x.mnemonic() {
+            Mnemonic::Leave => continue,
+            Mnemonic::Pop
+                if x.op0_kind() == OpKind::Register && x.op0_register() == Register::EBP =>
+            {
+                continue;
+            }
+            Mnemonic::Enter | Mnemonic::Popad => return false,
+            _ => {}
+        }
+        let writes_ebp = info.info(x).used_registers().iter().any(|u| {
+            matches!(u.register(), Register::EBP | Register::BP | Register::BPL)
+                && !matches!(u.access(), OpAccess::Read | OpAccess::CondRead)
+        });
+        if writes_ebp {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn analyze(cfg: &Cfg) -> Result<Frame, &'static str> {
     let f = cfg.f;
     let entry = cfg.code(f.entry);
