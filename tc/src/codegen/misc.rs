@@ -317,6 +317,18 @@ impl<'a> CodeGen<'a> {
                 ));
             }
 
+            // tzcnt (BMI1): the count of trailing zeros, the operand's width when it is 0; CF
+            // set for a 0 source, ZF for a 0 result. Compilers emit it without checking for
+            // BMI1, since CPUs without it run the encoding as bsf (the same for a nonzero source).
+            Tzcnt => {
+                let size = op_size(instr, 0);
+                self.line(format!("let v = {} as u{size};", self.get_op(instr, 1)));
+                self.line("let n = v.trailing_zeros();");
+                self.line("ctx.cpu.flags.set(Flags::CF, v == 0);");
+                self.line("ctx.cpu.flags.set(Flags::ZF, n == 0);");
+                self.line(self.set_op(instr, 0, format!("(n as u{size})")));
+            }
+
             Bt => {
                 // With a memory operand and a register index the hardware can
                 // address bits outside the operand; only handle the in-range forms.

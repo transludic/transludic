@@ -116,6 +116,12 @@ impl<'a> CodeGen<'a> {
             }
             // movntq, the non-temporal store, is a plain one: there's no cache to bypass.
             Movq | Movntq => self.line(self.mmx_set(instr, 0, self.mmx_get(instr, 1))),
+            // movdq2q mm, xmm (SSE2): the XMM register's low 64 bits.
+            Movdq2q => self.line(format!(
+                "{} = m64(ctx.cpu64.xmm[{}] as u64);",
+                mmx_reg(instr.op0_register()),
+                instr.op1_register() as usize - iced_x86::Register::XMM0 as usize
+            )),
 
             // The SSE1 conversions between two singles and an MMX register's two dwords
             // (runtime sse.rs). The XMM side is the low 64 bits; memory is always 64 bits.
