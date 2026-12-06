@@ -149,7 +149,7 @@ class MessageQueue implements PadSink {
           if (this.tap.held) this.touch(() => this.touchButton(false), 0);
           [this.tap.moved, this.tap.held] = [true, false];
         }
-        for (const type of ["keydown", "keyup"]) this.touch(() => this.enqueue(new KeyboardEvent(type, { code: "Escape" })));
+        for (const type of ["keydown", "keyup"]) this.touch(() => this.enqueue(new KeyboardEvent(type, { code: "Escape" })), TOUCH_STEP_MS, type === "keyup");
         return;
       }
       if (TOUCH_RELATIVE) {
@@ -243,7 +243,7 @@ class MessageQueue implements PadSink {
         } else if (!tap.moved) {
           // A tap: a click where the cursor already is, down and up a frame or more apart.
           this.touch(() => this.touchButton(true), 0);
-          this.touch(() => this.touchButton(false));
+          this.touch(() => this.touchButton(false), TOUCH_STEP_MS, true);
         }
         return;
       }
@@ -255,7 +255,7 @@ class MessageQueue implements PadSink {
         if (wait > 0) return void setTimeout(() => this.enqueue(e), wait);
       }
       if (!touch) return this.enqueue(e);
-      if (e.isPrimary) this.touch(() => this.enqueue(e));
+      if (e.isPrimary) this.touch(() => this.enqueue(e), TOUCH_STEP_MS, e.type === "pointerup");
     };
     dom.onpointerup = other;
     dom.onpointermove = other;
@@ -398,14 +398,16 @@ class MessageQueue implements PadSink {
     }
   }
 
-  /** Touch input, in order, each step a frame or two after the last (see listen): a step after a
-   * delay waits for that and for two frames shown since the last step too (frames.ts), so a
-   * program drawing a few frames a second still sees a tap's press before its release. */
+  /** Touch input, in order, each step a frame or two after the last (see listen). A `release`
+   * (of a button or key pressed by an earlier step) also waits for two frames shown since the
+   * step before it (frames.ts), so a program drawing a few frames a second still sees the press;
+   * moves don't, so a drag doesn't back up. */
   private touchSteps: Promise<void> = Promise.resolve();
   private touchFrame = 0;
-  private touch(step: () => void, ms = TOUCH_STEP_MS) {
+  private touch(step: () => void, ms = TOUCH_STEP_MS, release = false) {
     this.touchSteps = this.touchSteps.then(async () => {
-      if (ms > 0) await pressHeld(this.touchFrame, performance.now(), ms);
+      if (release) await pressHeld(this.touchFrame, performance.now(), ms);
+      else if (ms > 0) await new Promise((ok) => setTimeout(ok, ms));
       step();
       this.touchFrame = framesShown();
     });
