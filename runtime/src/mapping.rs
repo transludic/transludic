@@ -96,8 +96,45 @@ impl Mappings {
         self.high
     }
 
-    /// Unmap the mapping at `addr` described as `desc`; false if there's none.
+    /// Reserve the `size` bytes at `addr` exactly (VirtualAlloc given an address), if they are
+    /// free and inside the guest memory; false otherwise. With `guest-fold` the mapping is
+    /// recorded where the range folds to (memory.rs fold), so no other mapping can fold onto it;
+    /// addresses past the guest's size are fine as long as their fold is free.
+    pub fn reserve_at(&mut self, desc: String, addr: u32, size: u32) -> bool {
+        let size = round_to_page(size);
+        let at = crate::fold(addr);
+        if size == 0 || !crate::folds_contiguous(addr, size) {
+            return false;
+        }
+        if self.limit != 0 && at as u64 + size as u64 > self.limit as u64 {
+            return false;
+        }
+        if self
+            .mappings
+            .iter()
+            .any(|m| m.addr < at + size && at < m.addr + m.size)
+        {
+            return false;
+        }
+        self.reserve(Mapping {
+            desc,
+            addr: at,
+            size,
+            section: false,
+        });
+        true
+    }
+
+    /// The mapping holding guest address `addr` (folded, with `guest-fold`).
+    pub fn find(&self, addr: u32) -> Option<&Mapping> {
+        let addr = crate::fold(addr);
+        self.mappings.iter().find(|m| m.contains(addr))
+    }
+
+    /// Unmap the mapping at `addr` (folded, with `guest-fold`) described as `desc`; false if
+    /// there's none.
     pub fn remove(&mut self, addr: u32, desc: &str) -> bool {
+        let addr = crate::fold(addr);
         match self
             .mappings
             .iter()

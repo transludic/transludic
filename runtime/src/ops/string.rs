@@ -82,27 +82,34 @@ impl Context {
             crate::dos::seg_base_of(segment),
             crate::dos::seg_base_of(self.cpu.regs.es),
         );
-        let s = self.cpu.regs.esi.wrapping_add(sb) as usize;
-        let d = self.cpu.regs.edi.wrapping_add(db) as usize;
+        let (gs, gd) = (
+            self.cpu.regs.esi.wrapping_add(sb),
+            self.cpu.regs.edi.wrapping_add(db),
+        );
         // In u64: on wasm32, usize can't hold ecx * size or an end past 4 GiB.
         let n = self.cpu.regs.ecx as u64 * size as u64;
+        // Offsets in `bytes` (guest-fold: folded, when each range folds whole).
+        let (s, d) = (crate::fold(gs) as usize, crate::fold(gd) as usize);
         let len = self.memory.bytes.len() as u64;
         if !self.cpu.real_mode
             && !self.cpu.flags.contains(Flags::DF)
-            && s >= 0x1000
-            && d >= 0x1000
+            && gs >= 0x1000
+            && gd >= 0x1000
+            && n <= u32::MAX as u64
+            && crate::folds_contiguous(gs, n as u32)
+            && crate::folds_contiguous(gd, n as u32)
             && s as u64 + n <= len
             && d as u64 + n <= len
             && (d <= s || d as u64 >= s as u64 + n)
         {
             let n = n as usize;
-            self.note_copy(d as u32, n as u32, s as u32);
+            self.note_copy(gd, n as u32, gs);
             self.memory.bytes.copy_within(s..s + n, d);
             if cfg!(feature = "seg-bases") {
-                crate::dos::copied(d as u32, n as u32);
+                crate::dos::copied(gd, n as u32);
             }
-            self.cpu.regs.esi = ((s + n) as u32).wrapping_sub(sb);
-            self.cpu.regs.edi = ((d + n) as u32).wrapping_sub(db);
+            self.cpu.regs.esi = gs.wrapping_add(n as u32).wrapping_sub(sb);
+            self.cpu.regs.edi = gd.wrapping_add(n as u32).wrapping_sub(db);
             self.cpu.regs.ecx = 0;
             return;
         }
@@ -116,11 +123,14 @@ impl Context {
     /// `rep stos` counterpart of `rep_movs32`.
     pub fn rep_stos32(&mut self, size: u32) {
         let db = crate::dos::seg_base_of(self.cpu.regs.es);
-        let d = self.cpu.regs.edi.wrapping_add(db) as usize;
+        let gd = self.cpu.regs.edi.wrapping_add(db);
         let n = self.cpu.regs.ecx as u64 * size as u64; // u64: see rep_movs32
+        let d = crate::fold(gd) as usize;
         if !self.cpu.real_mode
             && !self.cpu.flags.contains(Flags::DF)
-            && d >= 0x1000
+            && gd >= 0x1000
+            && n <= u32::MAX as u64
+            && crate::folds_contiguous(gd, n as u32)
             && d as u64 + n <= self.memory.bytes.len() as u64
         {
             let n = n as usize;
@@ -133,7 +143,7 @@ impl Context {
                     .for_each(|c| c.copy_from_slice(&v[..2])),
                 _ => dst.chunks_exact_mut(4).for_each(|c| c.copy_from_slice(&v)),
             }
-            self.cpu.regs.edi = ((d + n) as u32).wrapping_sub(db);
+            self.cpu.regs.edi = gd.wrapping_add(n as u32).wrapping_sub(db);
             self.cpu.regs.ecx = 0;
             return;
         }

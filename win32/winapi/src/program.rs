@@ -53,6 +53,14 @@ pub fn find_by_base(base: u32) -> Option<&'static ModuleData> {
     mods.iter().map(|m| m.data).find(|d| d.base == base)
 }
 
+/// The translated module whose image holds `addr`.
+pub fn module_of(addr: u32) -> Option<&'static ModuleData> {
+    let mods = MODULES.lock().unwrap();
+    mods.iter()
+        .map(|m| m.data)
+        .find(|d| addr.wrapping_sub(d.base) < d.size)
+}
+
 /// Whether this module's DllMain has run (GetModuleHandle only finds loaded modules).
 pub fn is_loaded(data: &'static ModuleData) -> bool {
     let mods = MODULES.lock().unwrap();
@@ -265,6 +273,10 @@ pub fn run(
         funcs,
     );
     crate::crash::set_context(&ctx);
+    crate::stuck::start();
+    runtime::interrupt::set_spin_hook(|| {
+        crate::gil::yield_now();
+    });
     runtime::interrupt::set_max_depth(max_call_depth());
     // The page reports how much of the guest memory the program uses (telemetry).
     host::host().guest_top(&runtime::GUEST_TOP);

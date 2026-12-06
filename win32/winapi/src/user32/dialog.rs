@@ -53,6 +53,36 @@ pub fn DialogBoxParamW(
     dialog_box(template_name(ctx, lpTemplateName.addr, true))
 }
 
+/// A dialog from a template in memory (Halo's error and EULA dialogs): not shown, as
+/// DialogBoxParamA's.
+#[win32_derive::dllexport]
+pub fn DialogBoxIndirectParamA(
+    _ctx: &mut Context,
+    _hInstance: HINSTANCE,
+    hDialogTemplate: u32,
+    _hWndParent: HWND,
+    _lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: u32,
+) -> i32 {
+    dialog_box(format!(
+        "template at {hDialogTemplate:#x}, init param {dwInitParam:#x}"
+    ))
+}
+
+/// A modeless dialog from a template in memory: none is created.
+#[win32_derive::dllexport]
+pub fn CreateDialogIndirectParamA(
+    _ctx: &mut Context,
+    _hInstance: HINSTANCE,
+    lpTemplate: u32,
+    _hWndParent: HWND,
+    _lpDialogFunc: Ptr<()>, /* DLGPROC */
+    _dwInitParam: u32,
+) -> HWND {
+    log::warn!("CreateDialogIndirectParamA(template at {lpTemplate:#x}): not created");
+    HWND::null()
+}
+
 #[win32_derive::dllexport]
 pub fn CheckDlgButton(
     _ctx: &mut Context,

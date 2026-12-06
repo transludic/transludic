@@ -78,6 +78,11 @@ pub fn GetSystemTimeAsFileTime(ctx: &mut Context, lpSystemTimeAsFileTime: u32) {
 
 #[win32_derive::dllexport]
 pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, bAlertable: bool) -> u32 {
+    // Completion routines are queued when the I/O is issued (apc.rs), so an alertable sleep
+    // finds them before sleeping, as it would once they completed on Windows.
+    if bAlertable && super::run_apcs(ctx) {
+        return super::WAIT_IO_COMPLETION;
+    }
     super::Sleep(ctx, dwMilliseconds);
     0
 }

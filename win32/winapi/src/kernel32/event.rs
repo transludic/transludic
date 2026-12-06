@@ -220,8 +220,11 @@ pub fn WaitForSingleObjectEx(
     ctx: &mut Context,
     hHandle: HANDLE,
     dwMilliseconds: u32,
-    _bAlertable: bool,
+    bAlertable: bool,
 ) -> u32 /* WAIT_EVENT */ {
+    if bAlertable && super::run_apcs(ctx) {
+        return super::WAIT_IO_COMPLETION;
+    }
     wait_handles(ctx, &[hHandle], false, dwMilliseconds)
 }
 
@@ -250,8 +253,11 @@ pub fn WaitForMultipleObjectsEx(
     lpHandles: Ptr<u32>,
     bWaitAll: bool,
     dwMilliseconds: u32,
-    _bAlertable: bool,
+    bAlertable: bool,
 ) -> u32 /* WAIT_EVENT */ {
+    if bAlertable && super::run_apcs(ctx) {
+        return super::WAIT_IO_COMPLETION;
+    }
     let handles = read_handles(ctx, nCount, lpHandles);
     wait_handles(ctx, &handles, bWaitAll, dwMilliseconds)
 }

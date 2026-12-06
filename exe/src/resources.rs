@@ -136,15 +136,21 @@ pub fn find_resource(
     };
 
     let eid = dir.find(|entry| entry.name(section) == query_id)?;
-    let mut dir = match eid.value(section) {
+    let dir = match eid.value(section) {
         ResourceValue::Dir(dir) => IMAGE_RESOURCE_DIRECTORY::entries(dir),
         _ => todo!(),
     };
 
-    let first = dir.next()?;
-    if dir.next().is_some() {
-        log::warn!("multiple res entries, picking first");
-    }
+    // One entry per language: US English (the locale winapi reports), else language-neutral,
+    // else the first. Halo's Strings.dll has eight languages, and only its English strings are
+    // complete.
+    let langs: Vec<_> = dir.collect();
+    let lang = |id: u32| {
+        langs
+            .iter()
+            .find(|e| e.name(section) == ResourceName::Id(id))
+    };
+    let first = lang(0x409).or_else(|| lang(0)).or(langs.first())?;
     let data = match first.value(section) {
         ResourceValue::Data(data) => data,
         _ => todo!(),

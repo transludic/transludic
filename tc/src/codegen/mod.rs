@@ -347,9 +347,25 @@ impl<'a> CodeGen<'a> {
         (bits == instr.memory_size().size() * 8).then(|| (frame::slot_name(d), bits))
     }
 
+    /// Whether the memory operand is on the stack (TC_FOLD_LOW: esp-based, or ebp-based in a
+    /// function that keeps ebp as its frame pointer), so its access needn't fold.
+    fn low_operand(&self, instr: &iced_x86::Instruction) -> bool {
+        self.fold_low
+            && !self.module.segment_addressed()
+            && instr.memory_segment() != iced_x86::Register::FS
+            && match instr.memory_base() {
+                iced_x86::Register::ESP => true,
+                iced_x86::Register::EBP => self.ebp_frame.get(),
+                _ => false,
+            }
+    }
+
     /// The memory operand's value as `typ` (u8..u64, f32, f64): a lifted slot or guest memory.
     pub fn read_mem(&self, instr: &iced_x86::Instruction, typ: &str) -> String {
         let Some((name, bits)) = self.slot(instr) else {
+            if self.low_operand(instr) {
+                return format!("ctx.memory.read_low::<{typ}>({})", self.gen_addr(instr));
+            }
             return get_mem(typ.into(), self.gen_addr(instr));
         };
         let value = match typ {
@@ -370,6 +386,12 @@ impl<'a> CodeGen<'a> {
     /// Store `expr` (of type `typ`) to the memory operand: a lifted slot or guest memory.
     pub fn write_mem(&self, instr: &iced_x86::Instruction, typ: &str, expr: String) -> String {
         let Some((name, bits)) = self.slot(instr) else {
+            if self.low_operand(instr) {
+                return format!(
+                    "ctx.memory.write_low::<{typ}>({}, {expr});",
+                    self.gen_addr(instr)
+                );
+            }
             return set_mem(typ.into(), self.gen_addr(instr), expr);
         };
         let bits_of = match typ {
@@ -545,6 +567,11 @@ pub struct CodeGen<'a> {
     frame: std::cell::RefCell<Option<frame::Frame>>,
     frame_bypass: std::cell::Cell<bool>,
     frame_stats: BTreeMap<&'static str, usize>,
+    /// TC_FOLD_LOW=1 (for runtime's guest-fold): stack accesses use Memory::read_low/write_low,
+    /// which skip the fold. `ebp_frame`: the current function keeps ebp as its frame pointer
+    /// (frame::ebp_is_frame), so [ebp+d] is a stack access too.
+    fold_low: bool,
+    ebp_frame: std::cell::Cell<bool>,
     /// Function mode: per function, the registers it (or its callees) may change (regmask.rs);
     /// empty when register masks are off.
     reg_writes: HashMap<u32, u8>,
@@ -613,6 +640,8 @@ impl<'a> CodeGen<'a> {
             frame: Default::default(),
             frame_bypass: Default::default(),
             frame_stats: Default::default(),
+            fold_low: !long && std::env::var("TC_FOLD_LOW").as_deref() == Ok("1"),
+            ebp_frame: Default::default(),
             reg_writes: Default::default(),
             call_guards: if functions {
                 guards::load()

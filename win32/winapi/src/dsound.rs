@@ -665,6 +665,49 @@ pub fn DirectSoundCreate8(ctx: &mut Context, lpGuid: u32, ppDS8: u32, pUnkOuter:
     DS_OK
 }
 
+/// GetDeviceID (dsound.dll exports it by ordinal only, 9): the device GUID behind one of the
+/// DSDEVID_Default* aliases, or the given GUID itself. There is one playback and one capture
+/// device; their GUIDs are made up (Wine's DSDEVID_WinePlayback/Capture style), and
+/// DirectSoundCreate(8) ignores the GUID anyway.
+#[win32_derive::dllexport]
+pub fn ordinal9(ctx: &mut Context, pGuidSrc: u32, pGuidDest: u32) -> u32 {
+    const DSERR_INVALIDPARAM: u32 = 0x80070057;
+    if pGuidSrc == 0 || pGuidDest == 0 {
+        return DSERR_INVALIDPARAM;
+    }
+    let mut guid: [u8; 16] = ctx.memory.read(pGuidSrc);
+    // DSDEVID_Default{Playback,Capture,VoicePlayback,VoiceCapture}: DEF0000n-9C6D-47ED-AAF1-
+    // 4DDA8F2B5C03.
+    const DEFAULT_TAIL: [u8; 12] = [
+        0x6d, 0x9c, 0xed, 0x47, 0xaa, 0xf1, 0x4d, 0xda, 0x8f, 0x2b, 0x5c, 0x03,
+    ];
+    let data1 = u32::from_le_bytes(guid[..4].try_into().unwrap());
+    if guid[4..] == DEFAULT_TAIL && (0xdef00000..=0xdef00003).contains(&data1) {
+        // Even: playback; odd: capture.
+        let capture = data1 & 1 != 0;
+        guid = [
+            0x1d,
+            0x6a,
+            0x31,
+            0x40,
+            0x5b,
+            0x60,
+            0x11,
+            0xd6,
+            0x87,
+            0xc6,
+            0x00,
+            0x80,
+            0xad,
+            0x00,
+            0x02,
+            if capture { 0xff } else { 0xfe },
+        ];
+    }
+    ctx.memory.write(pGuidDest, guid);
+    DS_OK
+}
+
 /// DirectSoundEnumerateA by ordinal (2).
 #[win32_derive::dllexport]
 pub fn ordinal2(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> u32 {

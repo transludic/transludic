@@ -268,6 +268,9 @@ pub struct Backend {
     skipped: u64,
     textures: HashMap<u32, Tex>,
     fbos: HashMap<([Option<(u32, u32)>; 4], Option<(u32, u32)>), Framebuffer>,
+    /// WebGL: depth textures standing in for a depth surface larger than the render target it
+    /// draws with, per (depth surface's owner, size) (see framebuffer).
+    depth_fit: HashMap<(u32, u32, u32), Texture>,
     programs: HashMap<(VsHalf, PsHalf), Prog>,
     vao: VertexArray,
     vbufs: Vec<Buffer>,
@@ -296,6 +299,8 @@ pub struct Backend {
     /// DXT textures are stored as S3TC blocks (the context has S3TC, and THESEUS_D3D9_DXT isn't
     /// `decode`); otherwise decoded to RGBA8.
     s3tc: bool,
+    /// DXT formats (FourCCs) decoded even with S3TC: THESEUS_D3D9_DXT=decode:DXT3,DXT5.
+    dxt_decode: Vec<u32>,
     /// Textures alive and their GL storage: (count, bytes, bytes as S3TC blocks).
     tex_live: (u64, u64, u64),
 }
@@ -318,6 +323,9 @@ struct Stats {
     dxt: (u64, u64, u64),
     /// Time spent in the backend (GL calls natively; recording them on the web).
     backend_ns: u64,
+    /// Uploads per texture (owner): levels, bytes, and the first level's size and format, for
+    /// finding what is uploaded again and again.
+    by_tex: HashMap<u32, (u32, u64, u32, u32, u32)>,
     /// When the report period started.
     since: u64,
 }
@@ -358,7 +366,18 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
         .iter()
         .find(|e| *e == "WEBGL_compressed_texture_s3tc" || *e == "GL_EXT_texture_compression_s3tc")
         .cloned();
-    let decode = host::env_var("THESEUS_D3D9_DXT").is_some_and(|v| v == "decode");
+    let dxt_env = host::env_var("THESEUS_D3D9_DXT");
+    let decode = dxt_env.as_deref() == Some("decode");
+    let dxt_decode: Vec<u32> = dxt_env
+        .as_deref()
+        .and_then(|v| v.strip_prefix("decode:"))
+        .map(|l| {
+            l.split(',')
+                .filter(|f| f.len() == 4)
+                .map(|f| u32::from_le_bytes(f.as_bytes().try_into().unwrap()))
+                .collect()
+        })
+        .unwrap_or_default();
     let s3tc = ext.is_some() && !decode;
     match &ext {
         Some(e) if s3tc => log::info!("d3d9: DXT textures: uploaded as S3TC blocks ({e})"),
@@ -384,6 +403,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             skipped: 0,
             textures: HashMap::new(),
             fbos: HashMap::new(),
+            depth_fit: HashMap::new(),
             programs: HashMap::new(),
             vao,
             vbufs,
@@ -404,6 +424,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             vs_dcls: HashMap::new(),
             decls: HashMap::new(),
             s3tc,
+            dxt_decode,
             tex_live: (0, 0, 0),
             r,
         })
@@ -498,6 +519,14 @@ impl Backend {
             s.dxt.1 as f64 / 1048576.0,
             s.dxt.2 as f64 / 1e6,
         );
+        let mut top: Vec<_> = s.by_tex.iter().collect();
+        top.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
+        for (owner, (n, b, w, h, f)) in top.into_iter().take(8) {
+            log::info!(
+                "d3d9 stats:   texture {owner:#x} {w}x{h} format {f:#x}: {n} levels uploaded, {:.1} MB",
+                *b as f64 / 1048576.0
+            );
+        }
         *s = Stats {
             since: now,
             ..Default::default()
@@ -534,6 +563,17 @@ pub fn forget(this: u32) {
             b.tex_live.2 -= t.bytes;
         }
         b.trash.push(Trash::Texture(t.tex));
+        let fitted: Vec<_> = b
+            .depth_fit
+            .keys()
+            .filter(|k| k.0 == this)
+            .copied()
+            .collect();
+        for k in fitted {
+            if let Some(t) = b.depth_fit.remove(&k) {
+                b.trash.push(Trash::Texture(t));
+            }
+        }
         let stale: Vec<_> = b
             .fbos
             .keys()
@@ -932,6 +972,7 @@ impl Backend {
                 && matches!(o.kind, Some(Kind::Texture | Kind::CubeTexture))
                 && o.width % 4 == 0
                 && o.height % 4 == 0
+                && !self.dxt_decode.contains(&o.format)
                 && let Some(f) = format::gl_format_s3tc(o.format)
             {
                 gl_fmt = f;
@@ -1061,6 +1102,11 @@ impl Backend {
                 }
                 if let Some(s) = self.stats.as_mut() {
                     // Nothing to convert (recording can wait for the page: not counted).
+                    let e = s
+                        .by_tex
+                        .entry(owner)
+                        .or_insert((0, 0, po.width, po.height, po.format));
+                    (e.0, e.1) = (e.0 + 1, e.1 + slice as u64);
                     s.tex_uploads += 1;
                     s.tex_bytes += slice as u64;
                     s.dxt = (s.dxt.0 + 1, s.dxt.1 + slice as u64, s.dxt.2);
@@ -1117,6 +1163,11 @@ impl Backend {
                 st.uploaded.push((*part, frame));
             }
             if let (Some(s), Some(ns)) = (self.stats.as_mut(), converted) {
+                let e = s
+                    .by_tex
+                    .entry(owner)
+                    .or_insert((0, 0, po.width, po.height, po.format));
+                (e.0, e.1) = (e.0 + 1, e.1 + all.len() as u64);
                 s.tex_uploads += 1;
                 s.tex_bytes += all.len() as u64;
                 s.tex_ns += ns;
@@ -1167,9 +1218,20 @@ impl Backend {
             } else {
                 DEPTH_ATTACHMENT
             };
-            let tex = t.tex;
+            let (tex, internal) = (t.tex, t.gl.internal);
             key.1 = Some((owner, target << 8 | level));
-            atts.push((att, target, tex, level));
+            // D3D9 draws into a render target with a larger depth surface's top-left corner (Halo's
+            // smaller render-to-texture passes with the screen's depth buffer); WebGL's framebuffers
+            // need attachments of one size. There the pass gets a depth texture of its own size
+            // (its depth doesn't carry over to the screen's, which such passes clear anyway).
+            // Native GL takes the attachments as they are (drawing where they overlap).
+            let rt = size.unwrap_or((o.width, o.height));
+            if cfg!(target_family = "wasm") && rt != (o.width, o.height) {
+                let tex = self.fitted_depth(owner, internal, rt)?;
+                atts.push((att, TEXTURE_2D, tex, 0));
+            } else {
+                atts.push((att, target, tex, level));
+            }
         }
         let size = size?;
         if let Some(&f) = self.fbos.get(&key) {
@@ -1210,6 +1272,24 @@ impl Backend {
         };
         self.fbos.insert(key, f);
         Some((f, size))
+    }
+
+    /// A depth texture of `size` and format `internal` standing in for depth surface `owner`.
+    fn fitted_depth(&mut self, owner: u32, internal: u32, (w, h): (u32, u32)) -> Option<Texture> {
+        if let Some(&t) = self.depth_fit.get(&(owner, w, h)) {
+            return Some(t);
+        }
+        let gl = &self.r.gl;
+        let t = unsafe {
+            let t = gl.create_texture().ok()?;
+            gl.active_texture(TEXTURE0 + UPLOAD_UNIT);
+            gl.bind_texture(TEXTURE_2D, Some(t));
+            gl.tex_storage_2d(TEXTURE_2D, 1, internal, w.max(1) as i32, h.max(1) as i32);
+            t
+        };
+        self.cache.active = Some(UPLOAD_UNIT);
+        self.depth_fit.insert((owner, w, h), t);
+        Some(t)
     }
 
     /// Bind the device's render targets; returns their size.

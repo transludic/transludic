@@ -546,3 +546,46 @@ pub fn GetSystemDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) -> 
 pub fn GetSystemDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) -> u32 {
     put_wstr(ctx, lpBuffer, uSize, SYSTEM_DIR)
 }
+
+/// GetFileAttributesExA(GetFileExInfoStandard): WIN32_FILE_ATTRIBUTE_DATA, the attributes and
+/// the size (file times aren't kept: zero, as GetFileTime).
+#[win32_derive::dllexport]
+pub fn GetFileAttributesExA(
+    ctx: &mut Context,
+    lpFileName: Ptr<u8>,
+    fInfoLevelId: u32,
+    lpFileInformation: u32,
+) -> bool {
+    if fInfoLevelId != 0 {
+        log::warn!("GetFileAttributesExA: info level {fInfoLevelId}");
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let name = ctx.memory.read_str(lpFileName.addr);
+    let attrs = file_attributes(&name);
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return false;
+    }
+    let mut size = 0u64;
+    if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        let path = resolve_path(&name);
+        if let Ok(mut f) = host::fs::OpenOptions::new().read(true).open(&path) {
+            size = f.seek(SeekFrom::End(0)).unwrap_or(0);
+        }
+    }
+    ctx.memory.write::<u32>(lpFileInformation, attrs);
+    for i in 0..6 {
+        ctx.memory.write::<u32>(lpFileInformation + 4 + 4 * i, 0); // three FILETIMEs
+    }
+    ctx.memory
+        .write::<u32>(lpFileInformation + 28, (size >> 32) as u32);
+    ctx.memory.write::<u32>(lpFileInformation + 32, size as u32);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn CompareFileTime(ctx: &mut Context, lpFileTime1: u32, lpFileTime2: u32) -> i32 {
+    let a = ctx.memory.read::<u64>(lpFileTime1);
+    let b = ctx.memory.read::<u64>(lpFileTime2);
+    a.cmp(&b) as i32
+}

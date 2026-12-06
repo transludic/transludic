@@ -155,6 +155,45 @@ mod registry {
         })
     }
 
+    /// Create `sub` under `parent` (or open it): its handle, and whether it existed. Created
+    /// keys and values set (set_value) live in memory for the run; nothing is written back.
+    pub fn create(parent: HKEY, sub: &str) -> Option<(HKEY, bool)> {
+        with(|r| {
+            let base = r.path(parent)?;
+            let sub = sub.trim_matches('\\').to_ascii_lowercase();
+            let path = if sub.is_empty() {
+                base
+            } else {
+                format!("{base}\\{sub}")
+            };
+            let prefix = format!("{path}\\");
+            let existed = r.keys.keys().any(|k| *k == path || k.starts_with(&prefix));
+            r.keys.entry(path.clone()).or_default();
+            let h = r.next;
+            r.next += 1;
+            r.open.insert(h, path);
+            Some((h, existed))
+        })
+    }
+
+    /// Set a value of an opened key (in memory, see create); false for an unknown handle.
+    pub fn set_value(key: HKEY, name: &str, ty: u32, data: Vec<u8>) -> bool {
+        with(|r| {
+            let Some(path) = r.path(key) else {
+                return false;
+            };
+            log::debug!(
+                "registry: set {path}\\{name} (type {ty}, {} bytes)",
+                data.len()
+            );
+            r.keys
+                .entry(path)
+                .or_default()
+                .insert(name.to_ascii_lowercase(), (ty, data));
+            true
+        })
+    }
+
     /// A value of an opened key, or of a root key (HKEY_LOCAL_MACHINE...) itself.
     pub fn value(key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
         with(|r| r.value(key, name))
@@ -496,32 +535,35 @@ pub fn RegOpenKeyExW(
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
+/// RegCreateKeyExA: the key, created in memory if it doesn't exist (see registry::create).
 #[win32_derive::dllexport]
 pub fn RegCreateKeyExA(
-    _ctx: &mut Context,
-    a0: u32,
-    a1: u32,
-    a2: u32,
-    a3: u32,
-    a4: u32,
-    a5: u32,
-    a6: u32,
-    a7: u32,
-    a8: u32,
-) -> u32 {
-    crate::unimplemented_call!(
-        "advapi32!RegCreateKeyExA",
-        0x5u32,
-        a0,
-        a1,
-        a2,
-        a3,
-        a4,
-        a5,
-        a6,
-        a7,
-        a8
-    )
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32,
+    _Reserved: u32,
+    _lpClass: u32,
+    _dwOptions: u32,
+    _samDesired: u32,
+    _lpSecurityAttributes: u32,
+    phkResult: u32,
+    lpdwDisposition: u32,
+) -> u32 /* WIN32_ERROR */ {
+    let sub = if lpSubKey == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpSubKey)
+    };
+    let Some((h, existed)) = registry::create(hKey, &sub) else {
+        return 6; // ERROR_INVALID_HANDLE
+    };
+    ctx.memory.write::<u32>(phkResult, h);
+    if lpdwDisposition != 0 {
+        // REG_OPENED_EXISTING_KEY or REG_CREATED_NEW_KEY
+        ctx.memory
+            .write::<u32>(lpdwDisposition, if existed { 2 } else { 1 });
+    }
+    0
 }
 
 #[win32_derive::dllexport]
@@ -548,15 +590,236 @@ pub fn RegGetValueW(
     crate::unimplemented_call!("advapi32!RegGetValueW", 0x2u32, a0, a1, a2, a3, a4, a5, a6)
 }
 
+/// RegSetValueExA: kept in memory for the run (see registry::create).
 #[win32_derive::dllexport]
 pub fn RegSetValueExA(
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpValueName: u32,
+    _Reserved: u32,
+    dwType: u32,
+    lpData: u32,
+    cbData: u32,
+) -> u32 /* WIN32_ERROR */ {
+    let name = if lpValueName == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpValueName)
+    };
+    let data = ctx.memory[lpData..][..cbData as usize].to_vec();
+    if registry::set_value(hKey, &name, dwType, data) {
+        0
+    } else {
+        6 // ERROR_INVALID_HANDLE
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY) -> u32 {
+    RegOpenKeyExA(ctx, hKey, lpSubKey, 0, 0, phkResult)
+}
+
+// Security: tokens, SIDs, ACLs and security descriptors, as far as a program checking whether its
+// user is an administrator goes (Halo's OpenThreadToken/OpenProcessToken, DuplicateToken,
+// AllocateAndInitializeSid(Administrators), a DACL granting that SID access, AccessCheck). The
+// user is an administrator: AccessCheck grants what is asked. SIDs and ACLs are built in guest
+// memory with their real layouts, since programs size and copy them.
+
+/// The process token (OpenProcessToken) and its duplicates: one pseudo handle.
+const TOKEN_HANDLE: u32 = 0x7ec0_0001;
+
+#[win32_derive::dllexport]
+pub fn OpenThreadToken(
     _ctx: &mut Context,
-    a0: u32,
-    a1: u32,
-    a2: u32,
-    a3: u32,
-    a4: u32,
-    a5: u32,
-) -> u32 {
-    crate::unimplemented_call!("advapi32!RegSetValueExA", 0x5u32, a0, a1, a2, a3, a4, a5)
+    _ThreadHandle: u32,
+    _DesiredAccess: u32,
+    _OpenAsSelf: bool,
+    _TokenHandle: u32,
+) -> bool {
+    // No impersonation: the thread has no token of its own.
+    crate::kernel32::set_last_error(1008); // ERROR_NO_TOKEN
+    false
+}
+
+#[win32_derive::dllexport]
+pub fn OpenProcessToken(
+    ctx: &mut Context,
+    _ProcessHandle: u32,
+    _DesiredAccess: u32,
+    TokenHandle: u32,
+) -> bool {
+    ctx.memory.write::<u32>(TokenHandle, TOKEN_HANDLE);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn DuplicateToken(
+    ctx: &mut Context,
+    _ExistingTokenHandle: u32,
+    _ImpersonationLevel: u32,
+    DuplicateTokenHandle: u32,
+) -> bool {
+    ctx.memory.write::<u32>(DuplicateTokenHandle, TOKEN_HANDLE);
+    true
+}
+
+/// A SID's size: 8 bytes of header and authority, 4 per subauthority.
+fn sid_len(count: u32) -> u32 {
+    8 + 4 * count
+}
+
+#[win32_derive::dllexport]
+pub fn AllocateAndInitializeSid(
+    ctx: &mut Context,
+    pIdentifierAuthority: u32,
+    nSubAuthorityCount: u32,
+    nSubAuthority0: u32,
+    nSubAuthority1: u32,
+    nSubAuthority2: u32,
+    nSubAuthority3: u32,
+    nSubAuthority4: u32,
+    nSubAuthority5: u32,
+    nSubAuthority6: u32,
+    nSubAuthority7: u32,
+    pSid: u32,
+) -> bool {
+    let count = (nSubAuthorityCount & 0xff).min(8);
+    let sid = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, sid_len(count));
+    ctx.memory.write::<u8>(sid, 1); // Revision
+    ctx.memory.write::<u8>(sid + 1, count as u8);
+    let authority: [u8; 6] = ctx.memory.read(pIdentifierAuthority);
+    ctx.memory.write(sid + 2, authority);
+    let subs = [
+        nSubAuthority0,
+        nSubAuthority1,
+        nSubAuthority2,
+        nSubAuthority3,
+        nSubAuthority4,
+        nSubAuthority5,
+        nSubAuthority6,
+        nSubAuthority7,
+    ];
+    for i in 0..count {
+        ctx.memory.write::<u32>(sid + 8 + 4 * i, subs[i as usize]);
+    }
+    ctx.memory.write::<u32>(pSid, sid);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn FreeSid(ctx: &mut Context, pSid: u32) -> u32 {
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, pSid);
+    0
+}
+
+#[win32_derive::dllexport]
+pub fn GetLengthSid(ctx: &mut Context, pSid: u32) -> u32 {
+    sid_len(ctx.memory.read::<u8>(pSid + 1) as u32)
+}
+
+/// InitializeAcl: an empty ACL header (revision, size, no ACEs).
+#[win32_derive::dllexport]
+pub fn InitializeAcl(ctx: &mut Context, pAcl: u32, nAclLength: u32, dwAclRevision: u32) -> bool {
+    ctx.memory.write::<u8>(pAcl, dwAclRevision as u8);
+    ctx.memory.write::<u8>(pAcl + 1, 0);
+    ctx.memory.write::<u16>(pAcl + 2, nAclLength as u16);
+    ctx.memory.write::<u16>(pAcl + 4, 0); // AceCount
+    ctx.memory.write::<u16>(pAcl + 6, 0);
+    true
+}
+
+/// AddAccessAllowedAce: counted, not stored (AccessCheck grants everything anyway).
+#[win32_derive::dllexport]
+pub fn AddAccessAllowedAce(
+    ctx: &mut Context,
+    pAcl: u32,
+    _dwAceRevision: u32,
+    _AccessMask: u32,
+    _pSid: u32,
+) -> bool {
+    let n = ctx.memory.read::<u16>(pAcl + 4);
+    ctx.memory.write::<u16>(pAcl + 4, n + 1);
+    true
+}
+
+/// InitializeSecurityDescriptor: an absolute descriptor (SECURITY_DESCRIPTOR, 20 bytes), empty.
+#[win32_derive::dllexport]
+pub fn InitializeSecurityDescriptor(
+    ctx: &mut Context,
+    pSecurityDescriptor: u32,
+    dwRevision: u32,
+) -> bool {
+    ctx.memory[pSecurityDescriptor..][..20].fill(0);
+    ctx.memory
+        .write::<u8>(pSecurityDescriptor, dwRevision as u8);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn SetSecurityDescriptorDacl(
+    ctx: &mut Context,
+    pSecurityDescriptor: u32,
+    bDaclPresent: bool,
+    pDacl: u32,
+    _bDaclDefaulted: bool,
+) -> bool {
+    const SE_DACL_PRESENT: u16 = 4;
+    let control = ctx.memory.read::<u16>(pSecurityDescriptor + 2);
+    let control = if bDaclPresent {
+        control | SE_DACL_PRESENT
+    } else {
+        control & !SE_DACL_PRESENT
+    };
+    ctx.memory.write::<u16>(pSecurityDescriptor + 2, control);
+    ctx.memory.write::<u32>(pSecurityDescriptor + 16, pDacl);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn SetSecurityDescriptorOwner(
+    ctx: &mut Context,
+    pSecurityDescriptor: u32,
+    pOwner: u32,
+    _bOwnerDefaulted: bool,
+) -> bool {
+    ctx.memory.write::<u32>(pSecurityDescriptor + 4, pOwner);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn SetSecurityDescriptorGroup(
+    ctx: &mut Context,
+    pSecurityDescriptor: u32,
+    pGroup: u32,
+    _bGroupDefaulted: bool,
+) -> bool {
+    ctx.memory.write::<u32>(pSecurityDescriptor + 8, pGroup);
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn IsValidSecurityDescriptor(ctx: &mut Context, pSecurityDescriptor: u32) -> bool {
+    ctx.memory.read::<u8>(pSecurityDescriptor) == 1 // SECURITY_DESCRIPTOR_REVISION
+}
+
+/// AccessCheck: everything asked for is granted (the user is an administrator).
+#[win32_derive::dllexport]
+pub fn AccessCheck(
+    ctx: &mut Context,
+    _pSecurityDescriptor: u32,
+    _ClientToken: u32,
+    DesiredAccess: u32,
+    _GenericMapping: u32,
+    _PrivilegeSet: u32,
+    _PrivilegeSetLength: u32,
+    GrantedAccess: u32,
+    AccessStatus: u32,
+) -> bool {
+    ctx.memory.write::<u32>(GrantedAccess, DesiredAccess);
+    ctx.memory.write::<u32>(AccessStatus, 1);
+    true
 }

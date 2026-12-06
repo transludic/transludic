@@ -118,3 +118,11 @@ pub fn CompareStringW(
     }
     compare_ordering(a.cmp(&b))
 }
+
+/// lstrcmpiA: CompareStringA with NORM_IGNORECASE, as -1, 0 or 1.
+#[win32_derive::dllexport]
+pub fn lstrcmpiA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i32 {
+    let a = ctx.memory.read_cstr(lpString1.addr).to_ascii_lowercase();
+    let b = ctx.memory.read_cstr(lpString2.addr).to_ascii_lowercase();
+    a.cmp(&b) as i32
+}

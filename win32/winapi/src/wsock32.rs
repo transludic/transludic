@@ -560,3 +560,9 @@ fn localhost_hostent(ctx: &mut Context) -> u32 {
     HOSTENT.store(h, Ordering::Relaxed);
     h
 }
+
+/// __WSAFDIsSet by ordinal (151; Halo): ws2_32's.
+#[win32_derive::dllexport]
+pub fn ordinal151(ctx: &mut Context, fd: u32, set: u32) -> i32 {
+    crate::ws2_32::__WSAFDIsSet(ctx, fd, set)
+}

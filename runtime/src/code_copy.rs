@@ -71,9 +71,8 @@ impl Context {
         let mut copies = COPIES.lock().unwrap();
         let c = copies.iter_mut().find(|c| pc.wrapping_sub(c.dst) < c.len)?;
         if !c.checked {
-            let (dst, src, len) = (c.dst as usize, c.src as usize, c.len as usize);
-            let bytes = &self.memory.bytes;
-            if bytes[dst..dst + len] != bytes[src..src + len] {
+            let len = c.len as usize;
+            if self.memory[c.dst..][..len] != self.memory[c.src..][..len] {
                 panic!(
                     "code copied from {:#x} to {:#x} was modified after the copy; \
                      the translation of the original doesn't match it",
