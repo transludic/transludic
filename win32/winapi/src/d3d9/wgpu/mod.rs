@@ -819,7 +819,11 @@ impl Gpu {
             self.array_bytes.1 += level_bytes(w, h, levels, bpt, block);
             return (t, v, layer, i);
         }
-        let cap = c.chunks.last().map_or(4, |ch| (ch.2 * 2).min(64));
+        // The first chunk: up to 4 layers, fewer for large textures (at most 1 MB of them, at
+        // least 1); then twice the last, up to 64.
+        let per = level_bytes(w, h, levels, bpt, block);
+        let first = ((1u64 << 20) / per.max(1)).clamp(1, 4) as u32;
+        let cap = c.chunks.last().map_or(first, |ch| (ch.2 * 2).min(64));
         let t = self.rec.create(
             K::Texture,
             &format!(
@@ -834,7 +838,6 @@ impl Gpu {
         );
         let c = self.arrays.get_mut(&class).unwrap();
         c.chunks.push((t, v, cap, (1..cap).rev().collect()));
-        let per = level_bytes(w, h, levels, bpt, block);
         self.array_bytes.0 += per * cap as u64;
         self.array_bytes.1 += per;
         (t, v, 0, c.chunks.len() - 1)
