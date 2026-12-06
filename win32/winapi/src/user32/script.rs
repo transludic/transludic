@@ -13,6 +13,8 @@
 //! frame's pixel at (X,Y) has that color; `tapuntil:TX,TY,X,Y,RRGGBB` taps (TX,TY) every two
 //! seconds until it does (a button that only takes clicks once the game is ready for them).
 //! The frame steps need presented frames to go through user32's frame hook (dump_frame).
+//! `view:DX,DY` scrolls a program's view (host::Message::ViewScroll); `snap` asks for a snapshot
+//! of guest memory (THESEUS_SNAP_DIR, a debugging aid).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -43,6 +45,32 @@ enum Step {
         tap: Option<(i32, i32)>,
         last_tap: Option<u32>,
     },
+    /// Ask for a snapshot of guest memory (SNAP, taken where a hook has the context).
+    Snap,
+    /// Scroll the view (host::Message::ViewScroll).
+    View(i32, i32),
+}
+
+/// Snapshots asked for (`snap` steps) and not yet taken: THESEUS_SNAP_DIR/snap-<n>.bin, the
+/// guest memory from 0x400000 to 0x700000 (a debugging aid for finding a game's variables).
+pub(crate) static SNAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Take a snapshot if one was asked for.
+pub(crate) fn take_snap(mem: &[u8]) {
+    use std::sync::atomic::Ordering;
+    static TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let want = SNAP.load(Ordering::Relaxed);
+    if TAKEN.load(Ordering::Relaxed) >= want {
+        return;
+    }
+    TAKEN.store(want, Ordering::Relaxed);
+    if let Ok(dir) = std::env::var("THESEUS_SNAP_DIR") {
+        let _ = std::fs::write(format!("{dir}/snap-{want}.bin"), &mem[0x400000..0x700000]);
+        log::warn!(
+            "snapshot {want} at frame {}",
+            FRAMES.load(Ordering::Relaxed)
+        );
+    }
 }
 
 const TAP_EVERY_MS: u32 = 2000;
@@ -164,6 +192,10 @@ fn parse(spec: &str) -> VecDeque<Step> {
             }
             "wheel" => arg.parse().ok().map(Step::Wheel),
             "frames" => arg.parse().ok().map(|n| Step::Frames(n, None)),
+            "snap" => Some(Step::Snap),
+            "view" => arg
+                .split_once(',')
+                .and_then(|(x, y)| Some(Step::View(x.parse().ok()?, y.parse().ok()?))),
             "until" | "tapuntil" => {
                 // The color is hex: parse it apart from the coordinates.
                 let rgb = arg
@@ -359,6 +391,10 @@ pub fn due_events() -> Vec<Message> {
                 }
             }
             Step::Wheel(n) => out.push(Message::MouseWheel(120 * n)),
+            Step::View(dx, dy) => out.push(Message::ViewScroll(dx, dy)),
+            Step::Snap => {
+                SNAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             Step::Frames(..) | Step::Until { .. } => unreachable!(),
         }
         log::info!("THESEUS_INPUT: step at {now} ms (host clock {host_now} ms)");

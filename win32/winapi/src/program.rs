@@ -245,6 +245,8 @@ pub fn run(
     }
     // Storm's SCode programs in Rust (storm.rs), if the program has the known storm.dll.
     crate::storm::install(&ctx);
+    // The StarCraft demo's view, moved by touch drags (starcraft.rs), if the exe is that one.
+    crate::starcraft::install(&ctx);
     ctx.cpu.regs = regs;
     #[cfg(feature = "x64")]
     {

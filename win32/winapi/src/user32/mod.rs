@@ -7,7 +7,7 @@ mod message;
 mod misc;
 mod rect;
 mod resource;
-mod script;
+pub(crate) mod script;
 mod window;
 mod wnd;
 

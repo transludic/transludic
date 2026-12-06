@@ -798,6 +798,7 @@ impl WebHostSendChannel {
                 home: buf[3] & 1 != 0,
             },
             9 => host::Message::MouseWheel(buf[1]),
+            10 => host::Message::ViewScroll(buf[1], buf[2]),
             msg => todo!("host message {msg}"),
         })
     }

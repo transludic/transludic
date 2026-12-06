@@ -282,6 +282,11 @@ impl MessageQueue {
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
             host::Message::MouseWheel(delta) => return self.wheel(delta),
+            host::Message::ViewScroll(dx, dy) => {
+                let mut v = VIEW_SCROLL.lock().unwrap();
+                *v = (v.0 + dx, v.1 + dy);
+                return;
+            }
             host::Message::MouseMotion(..) | host::Message::MouseMove(..) => {
                 state().input.borrow_mut().mouse.own_cursor = None;
             }
@@ -453,7 +458,7 @@ impl MessageQueue {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
             MouseMove(mouse) => mouse_msg(WM::MOUSEMOVE, hwnd, &mouse),
-            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) => {
+            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) | ViewScroll(..) => {
                 unreachable!("converted in enqueue_message")
             }
             KeyDown(key) => key_msg(hwnd, &key, true),
@@ -571,8 +576,18 @@ pub fn PeekMessageA(
     true
 }
 
+/// View scrolling asked for (host::Message::ViewScroll) and not yet taken, in the program's pixels.
+static VIEW_SCROLL: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((0, 0));
+
+/// The view scrolling asked for since the last call (a game layer that moves its view takes it,
+/// e.g. from a pump hook).
+pub fn take_view_scroll() -> (i32, i32) {
+    std::mem::take(&mut *VIEW_SCROLL.lock().unwrap())
+}
+
 /// Functions the message pump calls (see `add_pump_hook`), in registration order.
 static PUMP_HOOKS: std::sync::Mutex<Vec<fn(&mut Context)>> = std::sync::Mutex::new(Vec::new());
+
 /// Their number: the pump's check when there are none is one load.
 static PUMP_HOOK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 

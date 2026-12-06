@@ -298,6 +298,7 @@ fn delete(ctx: &mut Context) -> u32 {
 }
 
 fn execute(ctx: &mut Context) -> u32 {
+    crate::user32::script::take_snap(&ctx.memory.bytes);
     let handle = arg(ctx, 0);
     let params = arg(ctx, 1);
     let kind = native_on()
@@ -414,6 +415,7 @@ fn check(ctx: &mut Context, kind: Kind, p: &Params, handle: u32, params: u32) ->
 /// dword stored, four bytes at a time, front to back. Every other case is left to the
 /// translation (which compiles a program for SCodeExecute).
 fn sblt(ctx: &mut Context) -> u32 {
+    crate::user32::script::take_snap(&ctx.memory.bytes);
     const SRCCOPY: u32 = 0xcc0020;
     const PATCOPY: u32 = 0xf00021;
     let a: Vec<u32> = (0..8).map(|i| arg(ctx, i)).collect();

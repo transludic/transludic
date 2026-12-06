@@ -52,6 +52,7 @@ mod resample;
 pub mod sdl2;
 pub mod setupapi;
 pub mod shell32;
+pub mod starcraft;
 pub mod storm;
 pub mod tapi32;
 pub mod trace;
