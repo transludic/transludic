@@ -653,11 +653,13 @@ pub fn ReleaseDC(ctx: &mut Context, hWnd: HWND, hDC: HDC) -> i32 {
 }
 
 #[win32_derive::dllexport]
-pub fn InvalidateRect(_ctx: &mut Context, hWnd: HWND, _lpRect: Ptr<RECT>, _bErase: bool) -> bool {
-    assert!(!hWnd.is_null()); // todo
+pub fn InvalidateRect(_ctx: &mut Context, _hWnd: HWND, _lpRect: Ptr<RECT>, _bErase: bool) -> bool {
+    // A null hWnd invalidates every window (the Dark Engine, leaving a DirectDraw mode): the one
+    // host window either way.
     let window = user32::state().window.borrow();
-    let mut window = window.as_ref().unwrap().borrow_mut();
-    window.dirty = true;
+    if let Some(window) = window.as_ref() {
+        window.borrow_mut().dirty = true;
+    }
     true
 }
 
