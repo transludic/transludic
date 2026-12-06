@@ -579,6 +579,9 @@ impl Host {
     /// The heartbeat count (host::heartbeat): only the page reads it.
     pub fn heartbeat_counter(&self, _count: &'static std::sync::atomic::AtomicU32) {}
 
+    /// A named word for test harnesses on the page (see wasm.rs): none natively.
+    pub fn word(&self, _name: &str, _word: &'static std::sync::atomic::AtomicU32) {}
+
     /// Runtime interrupts (see runtime::interrupt): store 0 to `*request` whenever the time in
     /// `*due` (this host's `time()` + 1, or 0 for none) is `grace_ms` past, checked every
     /// millisecond from a thread of its own (under the virtual clock, by crate::vclock instead).

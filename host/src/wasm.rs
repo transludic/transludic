@@ -7,6 +7,17 @@ use web_sys::wasm_bindgen::prelude::*;
 
 use crate as host;
 
+/// Frames the program sent the page (2D renders and GL frames), for test harnesses: frames sent
+/// that the page doesn't show are frames lost on the way; none sent while the page shows none is
+/// a static screen, or a program that stopped presenting (globalThis.guestWords.presents).
+static PRESENTS: AtomicU32 = AtomicU32::new(0);
+
+fn note_present() {
+    if PRESENTS.fetch_add(1, Ordering::Relaxed) == 0 {
+        host::host().word("presents", &PRESENTS);
+    }
+}
+
 pub struct Surface {
     id: i32,
 }
@@ -70,6 +81,7 @@ impl Window {
     }
 
     pub fn render(&mut self, surface: &mut Surface) {
+        note_present();
         host::host()
             .chan
             .lock()
@@ -337,6 +349,13 @@ impl Host {
         self.chan.lock().unwrap().send_async("last_messages", args);
     }
 
+    /// A named word in wasm memory for test harnesses on the page (globalThis.guestWords[name]()):
+    /// the guest's cursor (host::note_cursor), the frames it sent (PRESENTS).
+    pub fn word(&self, name: &str, word: &'static AtomicU32) {
+        let args = js_sys::Array::of2(&JsValue::from(name), &JsValue::from(word.as_ptr() as u32));
+        self.chan.lock().unwrap().send_async("word", args);
+    }
+
     /// Hand a written file to the page, which keeps it across reloads. True if it did (then it
     /// can give it back with read_file).
     pub fn persist_file(&self, path: &str, data: &[u8]) -> bool {
@@ -531,6 +550,7 @@ impl Host {
         }
         if frame {
             args.push(&JsValue::from(frame_busy_ms()));
+            note_present();
         }
         send_to_host("gl_run", args, 0);
     }
