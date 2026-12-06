@@ -1,0 +1,526 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPU benchmark</title>
+<style>
+  body { font: 13px/1.4 ui-monospace, monospace; margin: 16px; background: #111; color: #ddd; }
+  pre { white-space: pre-wrap; }
+  canvas { width: 160px; height: 90px; border: 1px solid #444; margin-right: 8px; }
+  button { font-size: 16px; padding: 8px 16px; }
+</style>
+</head>
+<body>
+<h3>GPU benchmark (WebGL 2 and WebGPU)</h3>
+<p>Runs by itself (~1 minute). Results go to the server's telemetry log. <button id="again">Run again</button></p>
+<canvas id="gl" width="1280" height="720"></canvas><canvas id="gpu" width="1280" height="720"></canvas>
+<pre id="out"></pre>
+<script type="module">
+// What a d3d9 frame replayed on the page costs on this browser, measured in parts:
+// 1. CPU-side µs per call of the WebGL 2 and WebGPU calls a replay makes (loops of each call,
+//    alternating arguments so redundant-state filtering can't skip them);
+// 2. GPU time of passes like Blood Money's (a 1280x720 RGBA16F blur, a depth-only shadow pass at
+//    1024 and 2048, RGBA8 overdraw at 1x/4x/8x, an R16F target), each timed against a fence
+//    (WebGL: a 1x1 readPixels; WebGPU: onSubmittedWorkDone), less the fence's own cost.
+// ?only=gl|gpu, ?reps=N. Results: the page, the console, and POST ./__telemetry (kind "gpubench").
+const out = document.getElementById("out");
+const log = (s) => { out.textContent += s + "\n"; console.log(s); };
+const params = new URLSearchParams(location.search);
+const only = params.get("only");
+const REPS = Number(params.get("reps") ?? 7);
+const W = 1280, H = 720;
+const K = Number(params.get("k") ?? 10);
+const median = (a) => { const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; };
+const idle = () => new Promise((ok) => setTimeout(ok, 30));
+const r2 = (x) => Math.round(x * 100) / 100;
+
+/** µs per call of `f(i)` over `n` calls, the median of REPS runs (after a warm-up). */
+function perCall(n, f, setup, teardown) {
+  const runs = [];
+  for (let r = 0; r <= REPS; r++) {
+    setup?.();
+    const t = performance.now();
+    for (let i = 0; i < n; i++) f(i);
+    const dt = performance.now() - t;
+    teardown?.();
+    if (r) runs.push((dt * 1000) / n);
+  }
+  return r2(median(runs));
+}
+
+/** µs per call of `f(i)` over `n` calls including a fence after them (`sync`: what makes the
+ * browser finish the work, so deferred copies count), the median of REPS runs. */
+async function perCallFenced(n, f, sync) {
+  const runs = [];
+  for (let r = 0; r <= REPS; r++) {
+    await sync();
+    const t = performance.now();
+    for (let i = 0; i < n; i++) f(i);
+    await sync();
+    if (r) runs.push(((performance.now() - t) * 1000) / n);
+  }
+  return r2(median(runs));
+}
+/** Upload sources of `size` bytes: a view into a SharedArrayBuffer (as wasm memory is) and a
+ * plain ArrayBuffer. */
+function sources(size) {
+  const shared = new Uint8Array(new SharedArrayBuffer(size + 4096), 1024, size);
+  const plain = new Uint8Array(size);
+  for (let i = 0; i < size; i += 64) { shared[i] = i; plain[i] = i; }
+  return { shared, plain };
+}
+const SIZES = [[4096, "4KB", 200], [65536, "64KB", 50], [1 << 20, "1MB", 8]];
+
+// ---------------------------------------------------------------- WebGL 2
+async function webgl(res) {
+  const canvas = document.getElementById("gl");
+  const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: false });
+  if (!gl) { res.webgl = "none"; log("no WebGL 2"); return; }
+  const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+  res.webglRenderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+  const cbf = !!gl.getExtension("EXT_color_buffer_float");
+  log(`WebGL: ${res.webglRenderer}; EXT_color_buffer_float ${cbf}`);
+  const compile = (vs, fs) => {
+    const p = gl.createProgram();
+    for (const [k, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+      const s = gl.createShader(k);
+      gl.shaderSource(s, "#version 300 es\nprecision highp float;\n" + src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      gl.attachShader(p, s);
+    }
+    gl.bindAttribLocation(p, 0, "a_pos");
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  };
+  // A program like a d3d9 one: a constant array, a matrix, a texture.
+  const prog = [0, 1].map((k) => compile(
+    `in vec4 a_pos; uniform vec4 vc[64]; uniform mat4 m; out vec2 uv; void main() { uv = a_pos.xy; gl_Position = m * a_pos * vc[${k}] * 0.0001; }`,
+    `in vec2 uv; uniform vec4 pc[8]; uniform sampler2D s0; out vec4 o; void main() { o = texture(s0, uv) * pc[0]; }`));
+  const loc = prog.map((p) => ({ vc: gl.getUniformLocation(p, "vc"), m: gl.getUniformLocation(p, "m"), pc: gl.getUniformLocation(p, "pc") }));
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const bufs = [0, 1].map(() => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(4096), gl.STATIC_DRAW); return b; });
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0, 1, 2, 2, 1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
+  const texs = [0, 1].map(() => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 4, 4); return t; });
+  gl.useProgram(prog[0]);
+  const v4 = [new Float32Array(4), new Float32Array([1, 2, 3, 4])];
+  const v64 = [new Float32Array(64 * 4), new Float32Array(64 * 4).fill(1)];
+  const m16 = [new Float32Array(16), new Float32Array(16).fill(1)];
+  const N = 2000;
+  const sync = () => { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)); };
+  const c = res.webglCalls = {};
+  c.uniform4fv_1 = perCall(N, (i) => gl.uniform4fv(loc[0].pc, v4[i & 1]), null, sync);
+  c.uniform4fv_64 = perCall(N, (i) => gl.uniform4fv(loc[0].vc, v64[i & 1]), null, sync);
+  c.uniformMatrix4fv = perCall(N, (i) => gl.uniformMatrix4fv(loc[0].m, false, m16[i & 1]), null, sync);
+  c.vertexAttribPointer = perCall(N, (i) => gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, (i & 7) * 16), null, sync);
+  c.bindBuffer = perCall(N, (i) => gl.bindBuffer(gl.ARRAY_BUFFER, bufs[i & 1]), null, sync);
+  c.bindTexture = perCall(N, (i) => gl.bindTexture(gl.TEXTURE_2D, texs[i & 1]), null, sync);
+  c.texParameteri = perCall(N, (i) => gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, i & 1 ? gl.LINEAR : gl.NEAREST), null, sync);
+  c.enableDisable = perCall(N, (i) => (i & 1 ? gl.enable : gl.disable).call(gl, gl.BLEND), null, sync);
+  c.blendFunc = perCall(N, (i) => gl.blendFunc(gl.SRC_ALPHA, i & 1 ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA), null, sync);
+  c.useProgram = perCall(N, (i) => gl.useProgram(prog[i & 1]), null, sync);
+  gl.useProgram(prog[0]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufs[0]);
+  gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
+  c.drawElements = perCall(N, () => gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0), null, sync);
+  // A d3d9-like draw as the GL backend sends it today (~12 calls).
+  c.d3d9Draw12 = perCall(500, (i) => {
+    gl.useProgram(prog[i & 1]);
+    gl.uniform4fv(loc[i & 1].vc, v64[i & 1]);
+    gl.uniform4fv(loc[i & 1].pc, v4[i & 1]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufs[i & 1]);
+    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, (i & 7) * 16);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texs[i & 1]);
+    gl.blendFunc(gl.SRC_ALPHA, i & 1 ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(!!(i & 1));
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+  }, null, sync);
+  c.readPixels1x1 = perCall(50, () => sync());
+  // Uploads from shared memory views vs plain buffers (CPU per call, and with a fence).
+  const up = res.webglUploads = {};
+  const ub = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, ub);
+  gl.bufferData(gl.ARRAY_BUFFER, (1 << 20) * 2, gl.DYNAMIC_DRAW);
+  const ut = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, ut);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 512, 512);
+  for (const [size, name, n] of SIZES) {
+    const src = sources(size);
+    for (const kind of ["shared", "plain"]) {
+      const a = src[kind];
+      up[`bufferSubData_${name}_${kind}`] = perCall(n, (i) => gl.bufferSubData(gl.ARRAY_BUFFER, (i & 1) * (1 << 20), a), null, sync);
+      up[`bufferSubData_${name}_${kind}_fenced`] = await perCallFenced(n, (i) => gl.bufferSubData(gl.ARRAY_BUFFER, (i & 1) * (1 << 20), a), sync);
+      const side = Math.sqrt(size / 4) | 0;
+      up[`texSubImage2D_${name}_${kind}`] = perCall(n, () => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, side, side, gl.RGBA, gl.UNSIGNED_BYTE, a), null, sync);
+      up[`texSubImage2D_${name}_${kind}_fenced`] = await perCallFenced(n, () => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, side, side, gl.RGBA, gl.UNSIGNED_BYTE, a), sync);
+    }
+  }
+  log(`WebGL uploads µs/call: ${JSON.stringify(up)}`);
+  log(`WebGL µs/call: ${JSON.stringify(c)}`);
+  await idle();
+
+  // GPU passes, timed against a 1x1 readPixels.
+  const quadVs = `in vec4 a_pos; out vec2 uv; void main() { vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0); uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.5, 1.0); }`;
+  const blurFs = `in vec2 uv; uniform sampler2D s0; uniform vec2 px; out vec4 o; void main() { vec4 a = vec4(0.0); for (int i = -6; i <= 6; i++) a += texture(s0, uv + px * float(i)); o = a / 13.0; }`;
+  const flatFs = `in vec2 uv; uniform vec4 col; out vec4 o; void main() { o = col; }`;
+  const blurP = compile(quadVs, blurFs), flatP = compile(quadVs, flatFs);
+  const target = (internal, w, h, depth) => {
+    const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, internal, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, depth ? gl.DEPTH_ATTACHMENT : gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    if (depth) { gl.drawBuffers([gl.NONE]); gl.readBuffer(gl.NONE); }
+    return { t, fb, w, h };
+  };
+  // Each pass K times between fences; ms per pass after the fence's own cost.
+  let base = 0;
+  const gpuMs = (work) => {
+    const runs = [];
+    for (let r = 0; r <= REPS; r++) {
+      sync();
+      const t = performance.now();
+      for (let k = 0; k < K; k++) work();
+      sync();
+      if (r) runs.push(performance.now() - t);
+    }
+    return (median(runs) - base) / K;
+  };
+  base = gpuMs(() => {}) * K;
+  const g = res.webglGpuMs = { fence: r2(base), passesPerFence: K };
+  gl.bindVertexArray(gl.createVertexArray());
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  if (cbf) {
+    const a = target(gl.RGBA16F, W, H), b = target(gl.RGBA16F, W, H);
+    gl.useProgram(blurP);
+    gl.uniform1i(gl.getUniformLocation(blurP, "s0"), 0);
+    const pxl = gl.getUniformLocation(blurP, "px");
+    g.blur13x2_rgba16f = r2(gpuMs(() => {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, b.fb); gl.viewport(0, 0, W, H); gl.bindTexture(gl.TEXTURE_2D, a.t); gl.uniform2f(pxl, 1 / W, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, a.fb); gl.bindTexture(gl.TEXTURE_2D, b.t); gl.uniform2f(pxl, 0, 1 / H); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }) );
+    const r = target(gl.R16F, W, H);
+    gl.useProgram(flatP);
+    const col = gl.getUniformLocation(flatP, "col");
+    gl.uniform4f(col, 0.5, 0, 0, 1);
+    g.fill_r16f = r2(gpuMs(() => { gl.bindFramebuffer(gl.FRAMEBUFFER, r.fb); gl.viewport(0, 0, W, H); gl.drawArrays(gl.TRIANGLES, 0, 3); }) );
+  }
+  // Overdraw: blended full-screen layers into RGBA8.
+  const c8 = target(gl.RGBA8, W, H);
+  gl.useProgram(flatP);
+  gl.uniform4f(gl.getUniformLocation(flatP, "col"), 0.2, 0.3, 0.4, 0.3);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  for (const k of [1, 4, 8]) g[`overdraw${k}x_rgba8`] = r2(gpuMs(() => { gl.bindFramebuffer(gl.FRAMEBUFFER, c8.fb); gl.viewport(0, 0, W, H); for (let i = 0; i < k; i++) gl.drawArrays(gl.TRIANGLES, 0, 3); }) );
+  gl.disable(gl.BLEND);
+  // Shadow: a 256x256 grid (131k triangles) into a depth texture, depth only.
+  const shP = compile(`in vec4 a_pos; void main() { gl_Position = vec4(a_pos.xy * 2.0 - 1.0, a_pos.z, 1.0); }`, `out vec4 o; void main() { o = vec4(1.0); }`);
+  const G = 256, verts = new Float32Array((G + 1) * (G + 1) * 4), idx = new Uint32Array(G * G * 6);
+  for (let y = 0; y <= G; y++) for (let x = 0; x <= G; x++) verts.set([x / G, y / G, 0.5 + 0.4 * Math.sin(x * 0.3) * Math.cos(y * 0.2), 1], (y * (G + 1) + x) * 4);
+  for (let y = 0, k = 0; y < G; y++) for (let x = 0; x < G; x++, k += 6) { const a = y * (G + 1) + x; idx.set([a, a + 1, a + G + 1, a + G + 1, a + 1, a + G + 2], k); }
+  const svao = gl.createVertexArray(); gl.bindVertexArray(svao);
+  const sb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, sb); gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
+  const si = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, si); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+  gl.useProgram(shP); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
+  for (const s of [1024, 2048]) {
+    const d = target(gl.DEPTH_COMPONENT24, s, s, true);
+    g[`shadow${s}_depth_131ktri`] = r2(gpuMs(() => { gl.bindFramebuffer(gl.FRAMEBUFFER, d.fb); gl.viewport(0, 0, s, s); gl.clear(gl.DEPTH_BUFFER_BIT); gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_INT, 0); }) );
+  }
+  gl.disable(gl.DEPTH_TEST);
+  log(`WebGL GPU ms: ${JSON.stringify(g)}`);
+
+  // Blood Money's pattern: a ring buffer appended to (8 KB at an advancing offset) between draws
+  // that read the previous append, 300 times a frame; ms per frame, CPU and with a fence. Variants:
+  // one 4 MB buffer, three rotated per frame, and orphaning (bufferData) at the frame's start.
+  const rr = res.webglRing = {};
+  {
+    const rp = compile(`in vec4 a_pos; void main() { gl_Position = vec4(a_pos.xy * 0.01, 0.5, 1.0); }`, `out vec4 o; void main() { o = vec4(1.0, 0.5, 0.2, 1.0); }`);
+    const rt = target(gl.RGBA8, 256, 256);
+    const rvao = gl.createVertexArray(); gl.bindVertexArray(rvao); gl.enableVertexAttribArray(0);
+    const bufs = [0, 1, 2].map(() => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, 4 << 20, gl.DYNAMIC_DRAW); return b; });
+    const chunk = new Float32Array(2048); // 8 KB
+    for (let i = 0; i < chunk.length; i += 4) chunk.set([Math.random(), Math.random(), 0, 1], i);
+    let frame = 0;
+    const one = (mode) => {
+      const b = bufs[mode === "rotate3" ? frame % 3 : 0];
+      frame++;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, rt.fb); gl.viewport(0, 0, 256, 256);
+      gl.useProgram(rp); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      if (mode === "orphan") gl.bufferData(gl.ARRAY_BUFFER, 4 << 20, gl.DYNAMIC_DRAW);
+      for (let k = 0; k < 300; k++) {
+        gl.bufferSubData(gl.ARRAY_BUFFER, k * 8192, chunk);
+        if (k) { gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, (k - 1) * 8192); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+      }
+    };
+    for (const mode of ["one", "rotate3", "orphan"]) {
+      const cpu = [], fenced = [];
+      for (let r = 0; r <= REPS; r++) {
+        sync();
+        const t = performance.now();
+        one(mode);
+        const t1 = performance.now();
+        sync();
+        if (r) { cpu.push(t1 - t); fenced.push(performance.now() - t - base); }
+      }
+      rr[`${mode}_cpu_ms`] = r2(median(cpu));
+      rr[`${mode}_fenced_ms`] = r2(median(fenced));
+    }
+    // 30 render target switches a frame (bind, [clear], draw, [invalidate]).
+    const rts = Array.from({ length: 30 }, () => target(gl.RGBA8, 256, 256));
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufs[0]); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
+    for (const mode of ["plain", "clear", "clear_invalidate"]) {
+      const runs = [];
+      for (let r = 0; r <= REPS; r++) {
+        sync();
+        const t = performance.now();
+        for (const x of rts) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, x.fb); gl.viewport(0, 0, 256, 256);
+          if (mode !== "plain") gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          if (mode === "clear_invalidate") gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0]);
+        }
+        sync();
+        if (r) runs.push(performance.now() - t - base);
+      }
+      rr[`rtSwitch30_${mode}_fenced_ms`] = r2(median(runs));
+    }
+  }
+  log(`WebGL ring/RT ms per frame: ${JSON.stringify(rr)}`);
+}
+
+// ---------------------------------------------------------------- WebGPU
+async function webgpu(res) {
+  if (!navigator.gpu) { res.webgpu = "none"; log("no navigator.gpu"); return; }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+  if (!adapter) { res.webgpu = "no adapter"; log("no WebGPU adapter"); return; }
+  const info = adapter.info ?? {};
+  res.webgpuAdapter = { vendor: info.vendor, architecture: info.architecture, description: info.description };
+  res.webgpuFeatures = [...adapter.features].sort();
+  const device = await adapter.requestDevice();
+  const errors = [];
+  device.addEventListener("uncapturederror", (e) => { if (errors.length < 5) { errors.push(e.error.message); log(`WebGPU error: ${e.error.message}`); } });
+  res.webgpuErrors = errors;
+  log(`WebGPU: ${JSON.stringify(res.webgpuAdapter)}; bc ${adapter.features.has("texture-compression-bc")}`);
+  const q = device.queue;
+  const ctx = document.getElementById("gpu").getContext("webgpu");
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device, format, alphaMode: "opaque" });
+  const code = `struct U { m: vec4f, c: array<vec4f, 15> };
+@group(0) @binding(0) var<uniform> vu: U;
+@group(0) @binding(1) var<uniform> pu: U;
+@group(1) @binding(0) var t: texture_2d<f32>; @group(1) @binding(1) var s: sampler;
+struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@location(0) p: vec4f) -> V { var v: V; v.p = p * vu.m * 0.0001; v.uv = p.xy; return v; }
+@fragment fn fs(v: V) -> @location(0) vec4f { return textureSample(t, s, v.uv) * pu.m; }`;
+  const mod = device.createShaderModule({ code });
+  const bgl0 = device.createBindGroupLayout({ entries: [0, 1].map((b) => ({ binding: b, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 256 } })) });
+  const bgl1 = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} }, { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} }] });
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl0, bgl1] });
+  const rt = device.createTexture({ size: [256, 256], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  const pipes = [0, 1].map((k) => device.createRenderPipeline({ layout, vertex: { module: mod, entryPoint: "vs", buffers: [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x4" }] }] }, fragment: { module: mod, entryPoint: "fs", targets: [{ format: "rgba8unorm", blend: k ? { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: {} } : undefined }] }, primitive: { topology: "triangle-list" } }));
+  const ring = device.createBuffer({ size: 1 << 20, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const bg0 = device.createBindGroup({ layout: bgl0, entries: [0, 1].map((b) => ({ binding: b, resource: { buffer: ring, size: 256 } })) });
+  const texs = [0, 1].map(() => device.createTexture({ size: [4, 4], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST }));
+  const smp = device.createSampler();
+  const bg1 = texs.map((t) => device.createBindGroup({ layout: bgl1, entries: [{ binding: 0, resource: t.createView() }, { binding: 1, resource: smp }] }));
+  const vbs = [0, 1].map(() => device.createBuffer({ size: 65536, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }));
+  const ibs = [0, 1].map(() => { const b = device.createBuffer({ size: 4096, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST }); return b; });
+  const N = 2000;
+  let enc, pass;
+  const open = () => {
+    enc = device.createCommandEncoder();
+    pass = enc.beginRenderPass({ colorAttachments: [{ view: rt.createView(), loadOp: "load", storeOp: "store" }] });
+    pass.setPipeline(pipes[0]); pass.setBindGroup(0, bg0, [0, 256]); pass.setBindGroup(1, bg1[0]); pass.setVertexBuffer(0, vbs[0]); pass.setIndexBuffer(ibs[0], "uint16");
+  };
+  const close = () => { pass.end(); q.submit([enc.finish()]); };
+  const c = res.webgpuCalls = {};
+  c.setPipeline = perCall(N, (i) => pass.setPipeline(pipes[i & 1]), open, close);
+  c.setBindGroupDynamic = perCall(N, (i) => pass.setBindGroup(0, bg0, [(i & 63) * 512, (i & 63) * 512 + 256]), open, close);
+  c.setBindGroup = perCall(N, (i) => pass.setBindGroup(1, bg1[i & 1]), open, close);
+  c.setVertexBuffer = perCall(N, (i) => pass.setVertexBuffer(0, vbs[i & 1], (i & 7) * 16), open, close);
+  c.setIndexBuffer = perCall(N, (i) => pass.setIndexBuffer(ibs[i & 1], "uint16"), open, close);
+  c.drawIndexed = perCall(N, (i) => pass.drawIndexed(6, 1, 0, i & 7), open, close);
+  c.setViewport = perCall(N, (i) => pass.setViewport(0, 0, 256 - (i & 1), 256, 0, 1), open, close);
+  const small = new Uint8Array(256), mid = new Uint8Array(4096), large = new Uint8Array(1 << 20);
+  c.writeBuffer_256B = perCall(N, (i) => q.writeBuffer(vbs[0], (i & 63) * 256, small));
+  c.writeBuffer_4KB = perCall(500, (i) => q.writeBuffer(vbs[0], (i & 7) * 4096, mid));
+  c.writeBuffer_1MB = perCall(20, () => q.writeBuffer(ring, 0, large));
+  c.submitEmpty = perCall(200, () => q.submit([device.createCommandEncoder().finish()]));
+  // A d3d9-like draw on WebGPU (the target: ~5 calls).
+  c.d3d9Draw5 = perCall(500, (i) => {
+    if (!(i & 7)) pass.setPipeline(pipes[(i >> 3) & 1]);
+    pass.setBindGroup(0, bg0, [(i & 63) * 512, (i & 63) * 512 + 256]);
+    if (!(i & 1)) pass.setBindGroup(1, bg1[(i >> 1) & 1]);
+    if (!(i & 3)) pass.setVertexBuffer(0, vbs[(i >> 2) & 1]);
+    pass.drawIndexed(6, 1, 0, i & 7);
+  }, open, close);
+  await q.onSubmittedWorkDone();
+  log(`WebGPU µs/call: ${JSON.stringify(c)}`);
+  const up = res.webgpuUploads = {};
+  const big = device.createBuffer({ size: (1 << 20) * 2, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  const upTex = device.createTexture({ size: [512, 512], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  const fence = () => q.onSubmittedWorkDone();
+  for (const [size, name, n] of SIZES) {
+    const src = sources(size);
+    const side = Math.sqrt(size / 4) | 0;
+    for (const kind of ["shared", "plain"]) {
+      const a = src[kind];
+      up[`writeBuffer_${name}_${kind}`] = perCall(n, (i) => q.writeBuffer(big, (i & 1) * (1 << 20), a));
+      up[`writeBuffer_${name}_${kind}_fenced`] = await perCallFenced(n, (i) => q.writeBuffer(big, (i & 1) * (1 << 20), a), fence);
+      up[`writeTexture_${name}_${kind}`] = perCall(n, () => q.writeTexture({ texture: upTex }, a, { bytesPerRow: side * 4 }, [side, side]));
+      up[`writeTexture_${name}_${kind}_fenced`] = await perCallFenced(n, () => q.writeTexture({ texture: upTex }, a, { bytesPerRow: side * 4 }, [side, side]), fence);
+    }
+    // A copy of the shared bytes into a plain buffer first (what staging would cost).
+    up[`copyThenWriteBuffer_${name}`] = perCall(n, (i) => q.writeBuffer(big, (i & 1) * (1 << 20), src.shared.slice()));
+  }
+  log(`WebGPU uploads µs/call: ${JSON.stringify(up)}`);
+  await idle();
+
+  // GPU passes, timed against onSubmittedWorkDone.
+  let base = 0;
+  const gpuMs = async (work) => {
+    const runs = [];
+    for (let r = 0; r <= REPS; r++) {
+      await q.onSubmittedWorkDone();
+      const t = performance.now();
+      const e = device.createCommandEncoder();
+      for (let k = 0; k < K; k++) work(e);
+      q.submit([e.finish()]);
+      await q.onSubmittedWorkDone();
+      if (r) runs.push(performance.now() - t);
+    }
+    return (median(runs) - base) / K;
+  };
+  base = (await gpuMs(() => {})) * K;
+  const g = res.webgpuGpuMs = { fence: r2(base), passesPerFence: K };
+  const quadVs = `struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V { let p = vec2f(select(-1.0, 3.0, i == 1u), select(-1.0, 3.0, i == 2u)); var v: V; v.p = vec4f(p, 0.5, 1.0); v.uv = vec2f(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); return v; }`;
+  const fsMod = device.createShaderModule({ code: quadVs + `
+@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler; @group(0) @binding(2) var<uniform> px: vec4f;
+@fragment fn blur(v: V) -> @location(0) vec4f { var a = vec4f(0.0); for (var i = -6; i <= 6; i++) { a += textureSample(t, s, v.uv + px.xy * f32(i)); } return a / 13.0; }
+@fragment fn flat(v: V) -> @location(0) vec4f { return vec4f(0.2, 0.3, 0.4, 0.3); }` });
+  const tex = (fmt, w, h) => device.createTexture({ size: [w, h], format: fmt, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+  const quadPipe = (entry, fmt, blend) => device.createRenderPipeline({ layout: "auto", vertex: { module: fsMod, entryPoint: "vs" }, fragment: { module: fsMod, entryPoint: entry, targets: [{ format: fmt, blend }] }, primitive: { topology: "triangle-list" } });
+  const lin = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+  const passOn = (e, t, load = "load") => e.beginRenderPass({ colorAttachments: [{ view: t.createView(), loadOp: load, clearValue: [0, 0, 0, 1], storeOp: "store" }] });
+  {
+    const a = tex("rgba16float", W, H), b = tex("rgba16float", W, H);
+    const bp = quadPipe("blur", "rgba16float");
+    const ub = [[1 / W, 0], [0, 1 / H]].map((v) => { const u = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }); q.writeBuffer(u, 0, new Float32Array([...v, 0, 0])); return u; });
+    const bgA = device.createBindGroup({ layout: bp.getBindGroupLayout(0), entries: [{ binding: 0, resource: a.createView() }, { binding: 1, resource: lin }, { binding: 2, resource: { buffer: ub[0] } }] });
+    const bgB = device.createBindGroup({ layout: bp.getBindGroupLayout(0), entries: [{ binding: 0, resource: b.createView() }, { binding: 1, resource: lin }, { binding: 2, resource: { buffer: ub[1] } }] });
+    g.blur13x2_rgba16f = r2(await gpuMs((e) => {
+      let p = passOn(e, b, "clear"); p.setPipeline(bp); p.setBindGroup(0, bgA); p.draw(3); p.end();
+      p = passOn(e, a, "clear"); p.setPipeline(bp); p.setBindGroup(0, bgB); p.draw(3); p.end();
+    }) );
+    const r = tex("r16float", W, H), rp = quadPipe("flat", "r16float");
+    g.fill_r16f = r2(await gpuMs((e) => { const p = passOn(e, r, "clear"); p.setPipeline(rp); p.draw(3); p.end(); }) );
+  }
+  {
+    const c8 = tex("rgba8unorm", W, H);
+    const op = quadPipe("flat", "rgba8unorm", { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: {} });
+    for (const k of [1, 4, 8]) g[`overdraw${k}x_rgba8`] = r2(await gpuMs((e) => { const p = passOn(e, c8, "clear"); p.setPipeline(op); for (let i = 0; i < k; i++) p.draw(3); p.end(); }) );
+  }
+  {
+    const G = 256, verts = new Float32Array((G + 1) * (G + 1) * 4), idx = new Uint32Array(G * G * 6);
+    for (let y = 0; y <= G; y++) for (let x = 0; x <= G; x++) verts.set([x / G * 2 - 1, y / G * 2 - 1, 0.5 + 0.4 * Math.sin(x * 0.3) * Math.cos(y * 0.2), 1], (y * (G + 1) + x) * 4);
+    for (let y = 0, k = 0; y < G; y++) for (let x = 0; x < G; x++, k += 6) { const a = y * (G + 1) + x; idx.set([a, a + 1, a + G + 1, a + G + 1, a + 1, a + G + 2], k); }
+    const vb = device.createBuffer({ size: verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }); q.writeBuffer(vb, 0, verts);
+    const ib = device.createBuffer({ size: idx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST }); q.writeBuffer(ib, 0, idx);
+    const sm = device.createShaderModule({ code: `@vertex fn vs(@location(0) p: vec4f) -> @builtin(position) vec4f { return p; }` });
+    for (const depthFmt of ["depth24plus", "depth32float"]) {
+      const sp = device.createRenderPipeline({ layout: "auto", vertex: { module: sm, entryPoint: "vs", buffers: [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x4" }] }] }, primitive: { topology: "triangle-list" }, depthStencil: { format: depthFmt, depthWriteEnabled: true, depthCompare: "less" } });
+      for (const s of [1024, 2048]) {
+        const d = device.createTexture({ size: [s, s], format: depthFmt, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+        g[`shadow${s}_${depthFmt}_131ktri`] = r2(await gpuMs((e) => {
+          const p = e.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: d.createView(), depthLoadOp: "clear", depthClearValue: 1, depthStoreOp: "store" } });
+          p.setPipeline(sp); p.setVertexBuffer(0, vb); p.setIndexBuffer(ib, "uint32"); p.drawIndexed(idx.length); p.end();
+        }) );
+      }
+    }
+  }
+  log(`WebGPU GPU ms: ${JSON.stringify(g)}`);
+
+  // The ring pattern on WebGPU: 300 x (writeBuffer 8 KB appended, draw reading the previous
+  // append) in one pass and one submit a frame (the writes all land before the pass runs);
+  // one buffer, or three rotated per frame.
+  const rr = res.webgpuRing = {};
+  {
+    const rm = device.createShaderModule({ code: `@vertex fn vs(@location(0) p: vec4f) -> @builtin(position) vec4f { return vec4f(p.xy * 0.01, 0.5, 1.0); }
+@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.5, 0.2, 1.0); }` });
+    const rp = device.createRenderPipeline({ layout: "auto", vertex: { module: rm, entryPoint: "vs", buffers: [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x4" }] }] }, fragment: { module: rm, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] }, primitive: { topology: "triangle-list" } });
+    const rt = tex("rgba8unorm", 256, 256);
+    const bufs = [0, 1, 2].map(() => device.createBuffer({ size: 4 << 20, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }));
+    const chunk = new Float32Array(2048);
+    for (let i = 0; i < chunk.length; i += 4) chunk.set([Math.random(), Math.random(), 0, 1], i);
+    let frame = 0;
+    for (const mode of ["one", "rotate3"]) {
+      const cpu = [], fenced = [];
+      for (let r = 0; r <= REPS; r++) {
+        await q.onSubmittedWorkDone();
+        const t = performance.now();
+        const b = bufs[mode === "rotate3" ? frame % 3 : 0];
+        frame++;
+        const e = device.createCommandEncoder();
+        const p = passOn(e, rt);
+        p.setPipeline(rp);
+        for (let k = 0; k < 300; k++) {
+          q.writeBuffer(b, k * 8192, chunk);
+          if (k) { p.setVertexBuffer(0, b, (k - 1) * 8192); p.draw(3); }
+        }
+        p.end();
+        q.submit([e.finish()]);
+        const t1 = performance.now();
+        await q.onSubmittedWorkDone();
+        if (r) { cpu.push(t1 - t); fenced.push(performance.now() - t - base); }
+      }
+      rr[`${mode}_cpu_ms`] = r2(median(cpu));
+      rr[`${mode}_fenced_ms`] = r2(median(fenced));
+    }
+    // 30 render target switches a frame: a pass each, load or clear, store or discard.
+    const rts = Array.from({ length: 30 }, () => tex("rgba8unorm", 256, 256));
+    for (const [load, store] of [["load", "store"], ["clear", "store"], ["clear", "discard"]]) {
+      const runs = [];
+      for (let r = 0; r <= REPS; r++) {
+        await q.onSubmittedWorkDone();
+        const t = performance.now();
+        const e = device.createCommandEncoder();
+        for (const x of rts) {
+          const p = e.beginRenderPass({ colorAttachments: [{ view: x.createView(), loadOp: load, clearValue: [0, 0, 0, 1], storeOp: store }] });
+          p.setPipeline(rp); p.setVertexBuffer(0, bufs[0]); p.draw(3); p.end();
+        }
+        q.submit([e.finish()]);
+        await q.onSubmittedWorkDone();
+        if (r) runs.push(performance.now() - t - base);
+      }
+      rr[`rtSwitch30_${load}_${store}_fenced_ms`] = r2(median(runs));
+    }
+  }
+  log(`WebGPU ring/RT ms per frame: ${JSON.stringify(rr)}`);
+}
+
+async function run() {
+  out.textContent = "";
+  const res = { kind: "gpubench", ua: navigator.userAgent, dpr: devicePixelRatio, reps: REPS };
+  log(navigator.userAgent);
+  try { if (only !== "gpu") await webgl(res); } catch (e) { res.webglError = String(e); log(`WebGL error: ${e}`); }
+  await idle();
+  try { if (only !== "gl") await webgpu(res); } catch (e) { res.webgpuError = String(e); log(`WebGPU error: ${e}`); }
+  log("done");
+  await fetch("./__telemetry", { method: "POST", body: JSON.stringify(res) }).catch(() => {});
+}
+document.getElementById("again").onclick = run;
+run();
+</script>
+</body>
+</html>
