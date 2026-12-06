@@ -71,66 +71,291 @@ pub fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
 #[cfg(not(target_family = "wasm"))]
 mod imp {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
-    pub struct File(std::fs::File);
+    /// `THESEUS_FS_OVERLAY=1` (the test bots): what the program writes stays in this process's
+    /// memory. A file opened to write is copied up from the disk, a deletion only hides it, and
+    /// reads see the overlay first. Forked copies of the process (winapi tfork.rs) inherit the
+    /// overlay, so each has its own files; a new process starts again from the disk, so a run's
+    /// input trace replays to the same files.
+    fn overlay_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("THESEUS_FS_OVERLAY").is_ok_and(|v| v == "1"))
+    }
+
+    #[derive(Clone)]
+    enum Entry {
+        File(Arc<Mutex<Vec<u8>>>),
+        Dir,
+        Deleted,
+    }
+
+    static OVERLAY: Mutex<Option<HashMap<PathBuf, Entry>>> = Mutex::new(None);
+
+    /// The overlay's key for `path`: absolute, `.` and `..` resolved.
+    fn key(path: &Path) -> PathBuf {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(path)
+        };
+        let mut out = PathBuf::new();
+        for c in abs.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn lookup(path: &Path) -> Option<Entry> {
+        if !overlay_on() {
+            return None;
+        }
+        OVERLAY.lock().unwrap().as_ref()?.get(&key(path)).cloned()
+    }
+
+    fn set(path: &Path, e: Entry) {
+        OVERLAY
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(key(path), e);
+    }
+
+    fn not_found() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "not found")
+    }
+
+    /// The file and its position, kept here rather than in the kernel (reads and writes are
+    /// positioned): a forked process (the test bots' snapshots, winapi tfork.rs) shares the
+    /// kernel's file offsets with its parent, so each process keeps its own. With the overlay,
+    /// a file opened to write is in memory.
+    pub enum File {
+        Disk(std::fs::File, u64),
+        Mem(Arc<Mutex<Vec<u8>>>, u64),
+    }
 
     impl File {
         pub fn set_len(&mut self, len: u64) -> Result<()> {
-            self.0.set_len(len)
+            match self {
+                File::Disk(f, _) => f.set_len(len),
+                File::Mem(m, _) => {
+                    m.lock().unwrap().resize(len as usize, 0);
+                    Ok(())
+                }
+            }
         }
     }
 
     impl Read for File {
         fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-            self.0.read(buf)
+            match self {
+                File::Disk(f, pos) => {
+                    let n = read_at(f, buf, *pos)?;
+                    *pos += n as u64;
+                    Ok(n)
+                }
+                File::Mem(m, pos) => {
+                    let m = m.lock().unwrap();
+                    let start = (*pos as usize).min(m.len());
+                    let n = buf.len().min(m.len() - start);
+                    buf[..n].copy_from_slice(&m[start..start + n]);
+                    *pos += n as u64;
+                    Ok(n)
+                }
+            }
         }
     }
 
     impl Write for File {
         fn write(&mut self, buf: &[u8]) -> Result<usize> {
-            self.0.write(buf)
+            match self {
+                File::Disk(f, pos) => {
+                    let n = write_at(f, buf, *pos)?;
+                    *pos += n as u64;
+                    Ok(n)
+                }
+                File::Mem(m, pos) => {
+                    let mut m = m.lock().unwrap();
+                    let start = *pos as usize;
+                    if m.len() < start + buf.len() {
+                        m.resize(start + buf.len(), 0);
+                    }
+                    m[start..start + buf.len()].copy_from_slice(buf);
+                    *pos += buf.len() as u64;
+                    Ok(buf.len())
+                }
+            }
         }
         fn flush(&mut self) -> Result<()> {
-            self.0.flush()
+            match self {
+                File::Disk(f, _) => f.flush(),
+                File::Mem(..) => Ok(()),
+            }
         }
     }
 
     impl Seek for File {
         fn seek(&mut self, pos: std::io::SeekFrom) -> Result<u64> {
-            self.0.seek(pos)
+            let (len, cur) = match self {
+                File::Disk(f, p) => (f.metadata()?.len(), p),
+                File::Mem(m, p) => (m.lock().unwrap().len() as u64, p),
+            };
+            let new = match pos {
+                std::io::SeekFrom::Start(n) => Some(n),
+                std::io::SeekFrom::Current(d) => cur.checked_add_signed(d),
+                std::io::SeekFrom::End(d) => len.checked_add_signed(d),
+            };
+            let Some(new) = new else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "seek before start",
+                ));
+            };
+            *cur = new;
+            Ok(new)
         }
     }
 
+    #[cfg(unix)]
+    fn read_at(f: &std::fs::File, buf: &mut [u8], pos: u64) -> Result<usize> {
+        std::os::unix::fs::FileExt::read_at(f, buf, pos)
+    }
+    #[cfg(unix)]
+    fn write_at(f: &std::fs::File, buf: &[u8], pos: u64) -> Result<usize> {
+        std::os::unix::fs::FileExt::write_at(f, buf, pos)
+    }
+    #[cfg(windows)]
+    fn read_at(f: &std::fs::File, buf: &mut [u8], pos: u64) -> Result<usize> {
+        std::os::windows::fs::FileExt::seek_read(f, buf, pos)
+    }
+    #[cfg(windows)]
+    fn write_at(f: &std::fs::File, buf: &[u8], pos: u64) -> Result<usize> {
+        std::os::windows::fs::FileExt::seek_write(f, buf, pos)
+    }
+
     pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
+        if overlay_on() {
+            let writes = options.write || options.create || options.create_new || options.truncate;
+            match lookup(path) {
+                Some(Entry::File(m)) => {
+                    if options.create_new {
+                        return Err(std::io::ErrorKind::AlreadyExists.into());
+                    }
+                    if options.truncate {
+                        m.lock().unwrap().clear();
+                    }
+                    return Ok(File::Mem(m, 0));
+                }
+                Some(Entry::Dir) => return Err(std::io::ErrorKind::IsADirectory.into()),
+                Some(Entry::Deleted) => {
+                    if !(options.create || options.create_new) {
+                        return Err(not_found());
+                    }
+                    let m = Arc::new(Mutex::new(Vec::new()));
+                    set(path, Entry::File(m.clone()));
+                    return Ok(File::Mem(m, 0));
+                }
+                None if writes => {
+                    let on_disk = path.is_file();
+                    if on_disk && options.create_new {
+                        return Err(std::io::ErrorKind::AlreadyExists.into());
+                    }
+                    if !on_disk && !(options.create || options.create_new) {
+                        return Err(not_found());
+                    }
+                    if !on_disk && !path.parent().is_some_and(is_dir) {
+                        return Err(not_found());
+                    }
+                    let data = if on_disk && !options.truncate {
+                        std::fs::read(path)?
+                    } else {
+                        Vec::new()
+                    };
+                    let m = Arc::new(Mutex::new(data));
+                    set(path, Entry::File(m.clone()));
+                    return Ok(File::Mem(m, 0));
+                }
+                None => {}
+            }
+        }
         let mut opts = std::fs::OpenOptions::new();
         opts.read(options.read)
             .write(options.write)
             .create(options.create)
             .create_new(options.create_new)
             .truncate(options.truncate);
-        opts.open(path).map(File)
+        opts.open(path).map(|f| File::Disk(f, 0))
     }
 
     pub fn read_dir(path: &Path) -> Result<Vec<DirEntry>> {
         let mut entries = Vec::new();
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            let meta = entry.metadata().ok();
-            entries.push(DirEntry {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                is_dir: meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
-                len: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-            });
+        let disk = std::fs::read_dir(path);
+        if disk.is_err() && !(overlay_on() && matches!(lookup(path), Some(Entry::Dir))) {
+            return Err(disk.err().unwrap());
+        }
+        if let Ok(rd) = disk {
+            for entry in rd {
+                let entry = entry?;
+                let meta = entry.metadata().ok();
+                entries.push(DirEntry {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    is_dir: meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                    len: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                });
+            }
+        }
+        if overlay_on() {
+            let dir = key(path);
+            if let Some(ov) = OVERLAY.lock().unwrap().as_ref() {
+                for (p, e) in ov {
+                    if p.parent() != Some(dir.as_path()) {
+                        continue;
+                    }
+                    let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                    entries.retain(|d| d.name != name);
+                    match e {
+                        Entry::File(m) => entries.push(DirEntry {
+                            name,
+                            is_dir: false,
+                            len: m.lock().unwrap().len() as u64,
+                        }),
+                        Entry::Dir => entries.push(DirEntry {
+                            name,
+                            is_dir: true,
+                            len: 0,
+                        }),
+                        Entry::Deleted => {}
+                    }
+                }
+            }
         }
         Ok(entries)
     }
 
     pub fn remove_file(path: &Path) -> Result<()> {
+        if overlay_on() {
+            if !exists(path) {
+                return Err(not_found());
+            }
+            set(path, Entry::Deleted);
+            return Ok(());
+        }
         std::fs::remove_file(path)
     }
 
     pub fn exists(path: &Path) -> bool {
-        path.exists()
+        match lookup(path) {
+            Some(Entry::Deleted) => false,
+            Some(_) => true,
+            None => path.exists(),
+        }
     }
 
     pub fn current_dir() -> Result<PathBuf> {
@@ -142,22 +367,63 @@ mod imp {
     }
 
     pub fn is_dir(path: &Path) -> bool {
-        path.is_dir()
+        match lookup(path) {
+            Some(Entry::Dir) => true,
+            Some(_) => false,
+            None => path.is_dir(),
+        }
     }
 
     pub fn create_dir(path: &Path) -> Result<()> {
+        if overlay_on() {
+            if exists(path) {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            set(path, Entry::Dir);
+            return Ok(());
+        }
         std::fs::create_dir(path)
     }
 
     pub fn remove_dir(path: &Path) -> Result<()> {
+        if overlay_on() {
+            if !is_dir(path) {
+                return Err(not_found());
+            }
+            set(path, Entry::Deleted);
+            return Ok(());
+        }
         std::fs::remove_dir(path)
     }
 
+    /// The contents of `path` for a copy or rename in the overlay.
+    fn contents(path: &Path) -> Result<Vec<u8>> {
+        match lookup(path) {
+            Some(Entry::File(m)) => Ok(m.lock().unwrap().clone()),
+            Some(_) => Err(not_found()),
+            None => std::fs::read(path),
+        }
+    }
+
     pub fn rename(from: &Path, to: &Path) -> Result<()> {
+        if overlay_on() {
+            if is_dir(from) {
+                return Err(std::io::Error::other("overlay: renaming a directory"));
+            }
+            let data = contents(from)?;
+            set(to, Entry::File(Arc::new(Mutex::new(data))));
+            set(from, Entry::Deleted);
+            return Ok(());
+        }
         std::fs::rename(from, to)
     }
 
     pub fn copy(from: &Path, to: &Path) -> Result<()> {
+        if overlay_on() {
+            let data = contents(from)?;
+            set(to, Entry::File(Arc::new(Mutex::new(data))));
+            return Ok(());
+        }
         std::fs::copy(from, to).map(|_| ())
     }
 }
