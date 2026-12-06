@@ -1,0 +1,1859 @@
+//! The interpreter's instruction semantics (interp.rs runs them): one decoded instruction
+//! against ctx and guest memory.
+//!
+//! Each arm mirrors the code tc's code generators emit for the mnemonic (tc/src/codegen:
+//! control_flow, sse, math, string, misc, fpu, mmx, tried in that order as there), through the
+//! same runtime functions (ops, fpu.rs, sse.rs, mmx ops, the string ops), so an interpreted
+//! instruction computes what its translation computes, bit for bit: the f64 x87, the flag model
+//! without AF, the same rdtsc and cpuid. Where tc has no translation, neither does the
+//! interpreter (the instruction fails, naming itself), with a few additions marked as such.
+//!
+//! Only 32-bit protected-mode code (flat: only fs, and a flat DOS program's selectors, have a
+//! base). SSE needs the runtime's x64 feature, which holds the XMM registers (`Context::cpu64`),
+//! as tc --sse does.
+
+use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
+
+use crate::fpu::FPU;
+use crate::ops::*;
+#[allow(unused_imports)]
+use crate::sse::*;
+use crate::{Context, Flags};
+
+/// What an instruction does to control flow.
+pub enum Flow {
+    Next,
+    Jump(u32),
+    Call(u32),
+    Ret(u32),
+}
+
+thread_local! {
+    /// The end of the last `ffree st(0)` interpreted: a `fincstp` right there is part of the
+    /// pop (tc fpu.rs FFREE_ST0_END).
+    static FFREE_ST0_END: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// An instruction the interpreter doesn't implement: report it (THESEUS_FAIL kind
+/// `interp-unimplemented`) and stop, naming it.
+#[cold]
+#[inline(never)]
+pub fn unimplemented(ctx: &Context, i: &Instruction, why: &str) -> ! {
+    ctx.dump();
+    let ip = i.ip32();
+    let bytes: Vec<String> = (0..i.len() as u32)
+        .map(|k| format!("{:02x}", ctx.memory.read::<u8>(ip.wrapping_add(k))))
+        .collect();
+    crate::note_failure("interp-unimplemented", ip);
+    panic!(
+        "interp: {:?} at {ip:#x} ({}) not implemented{}{why}",
+        i.mnemonic(),
+        bytes.join(" "),
+        if why.is_empty() { "" } else { ": " }
+    );
+}
+
+// ---- Registers.
+
+pub fn reg_get(ctx: &Context, r: Register) -> u32 {
+    use Register::*;
+    let g = &ctx.cpu.regs;
+    match r {
+        EAX => g.eax,
+        ECX => g.ecx,
+        EDX => g.edx,
+        EBX => g.ebx,
+        ESP => g.esp,
+        EBP => g.ebp,
+        ESI => g.esi,
+        EDI => g.edi,
+        AX | CX | DX | BX | SP | BP | SI | DI => reg_get(ctx, r.full_register32()) & 0xffff,
+        AL | CL | DL | BL => reg_get(ctx, r.full_register32()) & 0xff,
+        AH | CH | DH | BH => (reg_get(ctx, r.full_register32()) >> 8) & 0xff,
+        ES => g.es as u32,
+        CS => g.cs as u32,
+        SS => g.ss as u32,
+        DS => g.ds as u32,
+        FS => g.fs as u32,
+        GS => g.gs as u32,
+        _ => panic!("interp: register {r:?} not supported"),
+    }
+}
+
+pub fn reg_set(ctx: &mut Context, r: Register, v: u32) {
+    use Register::*;
+    let g = &mut ctx.cpu.regs;
+    match r {
+        ES => return g.es = v as u16,
+        CS => return g.cs = v as u16,
+        SS => return g.ss = v as u16,
+        DS => return g.ds = v as u16,
+        FS => return g.fs = v as u16,
+        GS => return g.gs = v as u16,
+        _ => {}
+    }
+    let full = r.full_register32();
+    let old = reg_get(ctx, full);
+    let v = match r {
+        EAX | ECX | EDX | EBX | ESP | EBP | ESI | EDI => v,
+        AX | CX | DX | BX | SP | BP | SI | DI => old & !0xffff | v & 0xffff,
+        AL | CL | DL | BL => old & !0xff | v & 0xff,
+        AH | CH | DH | BH => old & !0xff00 | (v & 0xff) << 8,
+        _ => panic!("interp: register {r:?} not supported"),
+    };
+    let g = &mut ctx.cpu.regs;
+    match full {
+        EAX => g.eax = v,
+        ECX => g.ecx = v,
+        EDX => g.edx = v,
+        EBX => g.ebx = v,
+        ESP => g.esp = v,
+        EBP => g.ebp = v,
+        ESI => g.esi = v,
+        EDI => g.edi = v,
+        _ => unreachable!(),
+    }
+}
+
+// ---- Operands.
+
+/// The linear address of the memory operand: fs has the thread block's base; a flat DOS
+/// program's es, fs and gs selectors may have bases (runtime::dos, 0 without the seg-bases
+/// feature); ds, ss and cs are flat (tc gen_addr_offset).
+pub fn ea(ctx: &Context, i: &Instruction) -> u32 {
+    let mut a = i.memory_displacement32();
+    if i.memory_base() != Register::None {
+        a = a.wrapping_add(reg_get(ctx, i.memory_base()));
+    }
+    if i.memory_index() != Register::None {
+        a = a.wrapping_add(reg_get(ctx, i.memory_index()).wrapping_mul(i.memory_index_scale()));
+    }
+    match i.memory_segment() {
+        Register::FS if ctx.cpu.regs.fs_base != 0 => a.wrapping_add(ctx.cpu.regs.fs_base),
+        Register::FS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.fs)),
+        Register::ES => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.es)),
+        Register::GS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.gs)),
+        _ => a,
+    }
+}
+
+/// Operand `n`'s size in bytes.
+pub fn size_of(i: &Instruction, n: u32) -> u32 {
+    match i.op_kind(n) {
+        OpKind::Register => i.op_register(n).size() as u32,
+        OpKind::Memory => i.memory_size().size() as u32,
+        OpKind::Immediate8 => 1,
+        OpKind::Immediate16 | OpKind::Immediate8to16 => 2,
+        _ => 4,
+    }
+}
+
+/// Operand `n` as an integer of up to 32 bits (zero-extended).
+pub fn get(ctx: &Context, i: &Instruction, n: u32) -> u32 {
+    match i.op_kind(n) {
+        OpKind::Register => reg_get(ctx, i.op_register(n)),
+        OpKind::Memory => {
+            let a = ea(ctx, i);
+            match size_of(i, n) {
+                1 => ctx.memory.read::<u8>(a) as u32,
+                2 => ctx.memory.read::<u16>(a) as u32,
+                4 => ctx.memory.read::<u32>(a),
+                _ => unimplemented(ctx, i, "operand size"),
+            }
+        }
+        OpKind::Immediate8 => i.immediate8() as u32,
+        OpKind::Immediate16 => i.immediate16() as u32,
+        OpKind::Immediate32 => i.immediate32(),
+        OpKind::Immediate8to16 => i.immediate8to16() as u16 as u32,
+        OpKind::Immediate8to32 => i.immediate8to32() as u32,
+        _ => unimplemented(ctx, i, "operand kind"),
+    }
+}
+
+pub fn set(ctx: &mut Context, i: &Instruction, n: u32, v: u32) {
+    match i.op_kind(n) {
+        OpKind::Register => reg_set(ctx, i.op_register(n), v),
+        OpKind::Memory => {
+            let a = ea(ctx, i);
+            match size_of(i, n) {
+                1 => ctx.memory.write::<u8>(a, v as u8),
+                2 => ctx.memory.write::<u16>(a, v as u16),
+                4 => ctx.memory.write::<u32>(a, v),
+                _ => unimplemented(ctx, i, "operand size"),
+            }
+        }
+        _ => unimplemented(ctx, i, "destination kind"),
+    }
+}
+
+/// A 64-bit memory operand.
+fn get_mem64(ctx: &Context, i: &Instruction) -> u64 {
+    ctx.memory.read::<u64>(ea(ctx, i))
+}
+
+/// A 64-bit integer operand: memory, or a 32-bit operand (fild/fist's word and dword forms go
+/// through `get`).
+fn get_int(ctx: &Context, i: &Instruction, n: u32) -> i64 {
+    match size_of(i, n) {
+        2 => get(ctx, i, n) as u16 as i16 as i64,
+        4 => get(ctx, i, n) as i32 as i64,
+        8 => get_mem64(ctx, i) as i64,
+        _ => unimplemented(ctx, i, "integer size"),
+    }
+}
+
+// ---- Conditions.
+
+fn cond(ctx: &Context, cc: ConditionCode) -> bool {
+    let f = &ctx.cpu.flags;
+    let c = |x: Flags| f.contains(x);
+    use ConditionCode::*;
+    match cc {
+        o => c(Flags::OF),
+        no => !c(Flags::OF),
+        b => c(Flags::CF),
+        ae => !c(Flags::CF),
+        e => c(Flags::ZF),
+        ne => !c(Flags::ZF),
+        be => c(Flags::CF) || c(Flags::ZF),
+        a => !c(Flags::CF) && !c(Flags::ZF),
+        s => c(Flags::SF),
+        ns => !c(Flags::SF),
+        p => c(Flags::PF),
+        np => !c(Flags::PF),
+        l => c(Flags::SF) != c(Flags::OF),
+        ge => c(Flags::SF) == c(Flags::OF),
+        le => c(Flags::ZF) || c(Flags::SF) != c(Flags::OF),
+        g => !c(Flags::ZF) && c(Flags::SF) == c(Flags::OF),
+        None => unreachable!(),
+    }
+}
+
+// ---- Width-generic ALU through the runtime's ops.
+
+macro_rules! by_size {
+    ($size:expr, $ctx:ident, $i:ident, |$t:ident| $e:expr) => {
+        match $size {
+            1 => {
+                type $t = u8;
+                ($e) as u32
+            }
+            2 => {
+                type $t = u16;
+                ($e) as u32
+            }
+            4 => {
+                type $t = u32;
+                ($e) as u32
+            }
+            _ => unimplemented($ctx, $i, "operand size"),
+        }
+    };
+}
+
+/// `dst = op(dst, src)` at the operand size (tc math.rs's binary operations).
+fn binop(ctx: &mut Context, i: &Instruction, m: Mnemonic) -> u32 {
+    let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
+    let f = &mut ctx.cpu.flags;
+    // Shift and rotate counts are a byte (cl or an immediate).
+    let n = y as u8;
+    use Mnemonic::*;
+    by_size!(size_of(i, 0), ctx, i, |T| match m {
+        And => and(x as T, y as T, f),
+        Or => or(x as T, y as T, f),
+        Add => add(x as T, y as T, f),
+        Sub => sub(x as T, y as T, f),
+        Sbb => sbb(x as T, y as T, f),
+        Xor => xor(x as T, y as T, f),
+        Shl | Sal => shl(x as T, n, f),
+        Shr => shr(x as T, n, f),
+        Sar => sar(x as T, n, f),
+        Rol => rol(x as T, n, f),
+        Ror => ror(x as T, n, f),
+        Rcl => rcl(x as T, n, f),
+        Rcr => rcr(x as T, n, f),
+        _ => unreachable!(),
+    })
+}
+
+pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
+    if let Some(flow) = control_flow(ctx, i) {
+        return flow;
+    }
+    let any_xmm =
+        (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm());
+    if any_xmm
+        || matches!(
+            i.mnemonic(),
+            Mnemonic::Ldmxcsr
+                | Mnemonic::Stmxcsr
+                | Mnemonic::Cvttss2si
+                | Mnemonic::Cvtss2si
+                | Mnemonic::Cvttsd2si
+                | Mnemonic::Cvtsd2si
+        )
+    {
+        if sse(ctx, i) {
+            return Flow::Next;
+        }
+    }
+    if math(ctx, i) || (!any_xmm && string(ctx, i)) || misc(ctx, i) || fpu(ctx, i) || mmx(ctx, i) {
+        return Flow::Next;
+    }
+    unimplemented(ctx, i, "")
+}
+
+/// jmp/call/ret, conditional jumps and loops (tc control_flow.rs and func.rs).
+fn control_flow(ctx: &mut Context, i: &Instruction) -> Option<Flow> {
+    use Mnemonic::*;
+    let target = |ctx: &Context| match i.op0_kind() {
+        OpKind::NearBranch32 => i.near_branch32(),
+        _ => get(ctx, i, 0),
+    };
+    Some(match i.mnemonic() {
+        Jmp => Flow::Jump(target(ctx)),
+        Call => Flow::Call(target(ctx)),
+        Ret => {
+            let t = ctx.pop32();
+            if i.op_count() == 1 {
+                ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(i.immediate16() as u32);
+            }
+            Flow::Ret(t)
+        }
+        Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg => {
+            if cond(ctx, i.condition_code()) {
+                Flow::Jump(i.near_branch32())
+            } else {
+                Flow::Next
+            }
+        }
+        Jecxz | Jcxz => {
+            let c = ctx.cpu.regs.ecx;
+            let zero = if i.mnemonic() == Jecxz {
+                c == 0
+            } else {
+                c & 0xffff == 0
+            };
+            if zero {
+                Flow::Jump(i.near_branch32())
+            } else {
+                Flow::Next
+            }
+        }
+        Loop | Loope | Loopne => {
+            let r = &mut ctx.cpu.regs;
+            r.ecx = r.ecx.wrapping_sub(1);
+            let zf = ctx.cpu.flags.contains(Flags::ZF);
+            let go = ctx.cpu.regs.ecx != 0
+                && match i.mnemonic() {
+                    Loope => zf,
+                    Loopne => !zf,
+                    _ => true,
+                };
+            if go {
+                Flow::Jump(i.near_branch32())
+            } else {
+                Flow::Next
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// tc math.rs.
+fn math(ctx: &mut Context, i: &Instruction) -> bool {
+    use Mnemonic::*;
+    let m = i.mnemonic();
+    match m {
+        And | Or | Add | Sub | Sbb | Xor | Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr => {
+            let v = binop(ctx, i, m);
+            set(ctx, i, 0, v);
+        }
+        Adc => {
+            let carry = ctx.cpu.flags.contains(Flags::CF) as u32;
+            let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
+            let f = &mut ctx.cpu.flags;
+            let v = by_size!(size_of(i, 0), ctx, i, |T| addc(
+                x as T, y as T, carry as T, f
+            ));
+            set(ctx, i, 0, v);
+        }
+        Shld | Shrd => {
+            if size_of(i, 0) != 4 {
+                unimplemented(ctx, i, "16-bit form (tc has none)");
+            }
+            let (x, y, n) = (get(ctx, i, 0), get(ctx, i, 1), get(ctx, i, 2) as u8);
+            let f = &mut ctx.cpu.flags;
+            let v = if m == Shld {
+                shld(x, y, n, f)
+            } else {
+                shrd(x, y, n, f)
+            };
+            set(ctx, i, 0, v);
+        }
+        Mul => {
+            let y = get(ctx, i, 0);
+            let r = &ctx.cpu.regs;
+            let (eax, f) = (r.eax, &mut ctx.cpu.flags);
+            match size_of(i, 0) {
+                1 => {
+                    let res = mul(eax as u8 as u16, y as u16, f);
+                    ctx.cpu.regs.set_ax(res);
+                }
+                2 => {
+                    let res = mul(eax as u16 as u32, y, f);
+                    ctx.cpu.regs.set_dx_ax(res);
+                }
+                _ => {
+                    let res = mul(eax as u64, y as u64, f);
+                    ctx.cpu.regs.set_edx_eax(res);
+                }
+            }
+        }
+        Div => {
+            let y = get(ctx, i, 0);
+            if y == 0 {
+                unimplemented(ctx, i, "division by zero (the translation panics too)");
+            }
+            let r = &mut ctx.cpu.regs;
+            match size_of(i, 0) {
+                1 => {
+                    let (q, rem) = div(r.get_ax(), y as u16);
+                    r.set_al(q as u8);
+                    r.set_ah(rem as u8);
+                }
+                2 => {
+                    let (q, rem) = div(r.get_dx_ax(), y);
+                    r.set_ax(q as u16);
+                    r.set_dx(rem as u16);
+                }
+                _ => {
+                    let (q, rem) = div(r.get_edx_eax(), y as u64);
+                    r.eax = q as u32;
+                    r.edx = rem as u32;
+                }
+            }
+        }
+        Imul if i.op_count() == 1 => {
+            let y = get(ctx, i, 0);
+            let eax = ctx.cpu.regs.eax;
+            let f = &mut ctx.cpu.flags;
+            match size_of(i, 0) {
+                1 => {
+                    let res = imul1_8(eax as u8, y as u8, f);
+                    ctx.cpu.regs.set_ax(res);
+                }
+                2 => {
+                    let res = imul1_16(eax as u16, y as u16, f);
+                    ctx.cpu.regs.set_dx_ax(res);
+                }
+                _ => {
+                    let res = imul1_32(eax, y, f);
+                    ctx.cpu.regs.set_edx_eax(res);
+                }
+            }
+        }
+        Imul => {
+            let (x, y) = if i.op_count() == 3 {
+                (get(ctx, i, 1), get(ctx, i, 2))
+            } else {
+                (get(ctx, i, 0), get(ctx, i, 1))
+            };
+            let f = &mut ctx.cpu.flags;
+            let v = match size_of(i, 0) {
+                2 => imul2_16(x as u16, y as u16, f) as u32,
+                _ => imul2_32(x, y, f),
+            };
+            set(ctx, i, 0, v);
+        }
+        Idiv => {
+            let y = get(ctx, i, 0);
+            let r = &mut ctx.cpu.regs;
+            match size_of(i, 0) {
+                1 => {
+                    let (x, y) = (r.get_ax() as i16, y as u8 as i8 as i16);
+                    if y == 0 || (x == i16::MIN && y == -1) {
+                        unimplemented(ctx, i, "division fault (the translation panics too)");
+                    }
+                    r.set_al((x / y) as i8 as u8);
+                    r.set_ah((x % y) as i8 as u8);
+                }
+                2 => {
+                    let (x, y) = (r.get_dx_ax() as i32, y as u16 as i16 as i32);
+                    if y == 0 || (x == i32::MIN && y == -1) {
+                        unimplemented(ctx, i, "division fault (the translation panics too)");
+                    }
+                    r.set_ax((x / y) as i16 as u16);
+                    r.set_dx((x % y) as i16 as u16);
+                }
+                _ => {
+                    let (x, y) = (r.get_edx_eax() as i64, y as i32 as i64);
+                    if y == 0 || (x == i64::MIN && y == -1) {
+                        unimplemented(ctx, i, "division fault (the translation panics too)");
+                    }
+                    r.eax = (x / y) as i32 as u32;
+                    r.edx = (x % y) as i32 as u32;
+                }
+            }
+        }
+        Neg | Dec | Inc => {
+            let x = get(ctx, i, 0);
+            let f = &mut ctx.cpu.flags;
+            let v = by_size!(size_of(i, 0), ctx, i, |T| match m {
+                Neg => neg(x as T, f),
+                Dec => dec(x as T, f),
+                _ => inc(x as T, f),
+            });
+            set(ctx, i, 0, v);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// String instructions through the runtime's own (tc string.rs, 32-bit code).
+fn string(ctx: &mut Context, i: &Instruction) -> bool {
+    use Mnemonic::*;
+    let seg = || reg_get(ctx, i.memory_segment()) as u16;
+    let rep = i.has_rep_prefix() || i.has_repne_prefix();
+    let cond_rep = i.has_repe_prefix() || i.has_repne_prefix();
+    let rep_kind = if i.has_repe_prefix() {
+        Rep::REPE
+    } else {
+        Rep::REPNE
+    };
+    match i.mnemonic() {
+        Movsb | Movsw | Movsd => {
+            let s = seg();
+            if rep {
+                ctx.rep_movs32(i.memory_size().size() as u32, s);
+            } else {
+                match i.mnemonic() {
+                    Movsb => ctx.movsb(s),
+                    Movsw => ctx.movsw(s),
+                    _ => ctx.movsd(s),
+                }
+            }
+        }
+        Stosb | Stosw | Stosd => {
+            if rep {
+                ctx.rep_stos32(i.memory_size().size() as u32);
+            } else {
+                match i.mnemonic() {
+                    Stosb => ctx.stosb(),
+                    Stosw => ctx.stosw(),
+                    _ => ctx.stosd(),
+                }
+            }
+        }
+        Lodsb | Lodsw | Lodsd => {
+            let s = seg();
+            let f = match i.mnemonic() {
+                Lodsb => Context::lodsb,
+                Lodsw => Context::lodsw,
+                _ => Context::lodsd,
+            };
+            if rep {
+                ctx.rep32(Rep::REP, |ctx: &mut Context| f(ctx, s));
+            } else {
+                f(ctx, s);
+            }
+        }
+        Cmpsb | Cmpsw | Cmpsd => {
+            let s = seg();
+            let f = match i.mnemonic() {
+                Cmpsb => Context::cmpsb,
+                Cmpsw => Context::cmpsw,
+                _ => Context::cmpsd,
+            };
+            if cond_rep {
+                ctx.rep32(rep_kind, |ctx: &mut Context| f(ctx, s));
+            } else {
+                f(ctx, s);
+            }
+        }
+        Scasb | Scasw | Scasd => {
+            let f = match i.mnemonic() {
+                Scasb => Context::scasb,
+                Scasw => Context::scasw,
+                _ => Context::scasd,
+            };
+            if cond_rep {
+                ctx.rep32(rep_kind, f);
+            } else {
+                f(ctx);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The bit offset of bt* with a memory operand and a register index: the register
+/// sign-extended (tc misc.rs bit_offset).
+fn bit_offset(ctx: &Context, i: &Instruction) -> i32 {
+    let r = i.op1_register();
+    let v = reg_get(ctx, r);
+    if r.size() == 2 {
+        v as u16 as i16 as i32
+    } else {
+        v as i32
+    }
+}
+
+/// tc misc.rs (32-bit Windows code; flat DOS's cli/sti/pushfd/popfd and port I/O forms aren't
+/// handled).
+fn misc(ctx: &mut Context, i: &Instruction) -> bool {
+    use Mnemonic::*;
+    let m = i.mnemonic();
+    let flag = |ctx: &Context, f: Flags| ctx.cpu.flags.contains(f);
+    match m {
+        Push if i.op_kind(0) == OpKind::Register && i.op_register(0).is_segment_register() => {
+            let v = get(ctx, i, 0);
+            ctx.push32(v);
+        }
+        Pop if i.op_kind(0) == OpKind::Register && i.op_register(0).is_segment_register() => {
+            let v = ctx.pop32();
+            set(ctx, i, 0, v as u16 as u32);
+        }
+        Push => {
+            let v = get(ctx, i, 0);
+            match size_of(i, 0) {
+                2 => ctx.push16(v as u16),
+                _ => ctx.push32(v),
+            }
+        }
+        Pop => {
+            // pop [esp+n] addresses with esp already incremented, as the translation does
+            // (it pops first, then computes the address).
+            let v = match size_of(i, 0) {
+                2 => ctx.pop16() as u32,
+                _ => ctx.pop32(),
+            };
+            set(ctx, i, 0, v);
+        }
+        Pushad => ctx.pushad(),
+        Popad => ctx.popad(),
+        // pushaw/popaw (an operand-size prefix): 16-bit registers, on esp.
+        Pusha => ctx.pushaw(),
+        Popa => ctx.popaw(),
+        // smsw: CR0 as Windows user mode sees it (tc misc.rs); a 16-bit destination gets 0x0033.
+        Smsw => {
+            let v = if size_of(i, 0) == 2 {
+                0x0033
+            } else {
+                0x8001_0033
+            };
+            set(ctx, i, 0, v);
+        }
+        Movnti => {
+            let v = get(ctx, i, 1);
+            set(ctx, i, 0, v);
+        }
+        Mov => {
+            let v = get(ctx, i, 1);
+            set(ctx, i, 0, v);
+        }
+        Sete | Setne | Setg | Setge | Setl | Setle | Seta | Setae | Setb | Setbe | Sets | Setns
+        | Seto | Setno | Setp | Setnp => {
+            let v = cond(ctx, i.condition_code()) as u32;
+            set(ctx, i, 0, v);
+        }
+        Rdtsc => {
+            let tsc = crate::rdtsc();
+            ctx.cpu.regs.eax = tsc as u32;
+            ctx.cpu.regs.edx = (tsc >> 32) as u32;
+        }
+        Cmove | Cmovne | Cmovb | Cmovae | Cmova | Cmovbe | Cmovs | Cmovns | Cmovl | Cmovge
+        | Cmovg | Cmovle | Cmovo | Cmovno | Cmovp | Cmovnp => {
+            // The destination is written whether or not the condition holds.
+            let v = if cond(ctx, i.condition_code()) {
+                get(ctx, i, 1)
+            } else {
+                get(ctx, i, 0)
+            };
+            set(ctx, i, 0, v);
+        }
+        Xadd => {
+            let (old, other) = (get(ctx, i, 0), get(ctx, i, 1));
+            let f = &mut ctx.cpu.flags;
+            let sum = by_size!(size_of(i, 0), ctx, i, |T| add(old as T, other as T, f));
+            set(ctx, i, 1, old);
+            set(ctx, i, 0, sum);
+        }
+        Cmpxchg => {
+            let acc = match size_of(i, 0) {
+                1 => Register::AL,
+                2 => Register::AX,
+                _ => Register::EAX,
+            };
+            let (d, s) = (get(ctx, i, 0), get(ctx, i, 1));
+            let a = reg_get(ctx, acc);
+            let f = &mut ctx.cpu.flags;
+            let _ = by_size!(size_of(i, 0), ctx, i, |T| sub(a as T, d as T, f));
+            if ctx.cpu.flags.contains(Flags::ZF) {
+                set(ctx, i, 0, s);
+            } else {
+                reg_set(ctx, acc, d);
+            }
+        }
+        // Not in tc (no translation has needed it): edx:eax against the qword; equal, it gets
+        // ecx:ebx and ZF, else edx:eax gets it. (Not atomic, as cmpxchg isn't.)
+        Cmpxchg8b => {
+            let a = ea(ctx, i);
+            let v = ctx.memory.read::<u64>(a);
+            let r = &ctx.cpu.regs;
+            let eq = v == r.get_edx_eax();
+            if eq {
+                let n = (r.ecx as u64) << 32 | r.ebx as u64;
+                ctx.memory.write::<u64>(a, n);
+            } else {
+                ctx.cpu.regs.set_edx_eax(v);
+            }
+            ctx.cpu.flags.set(Flags::ZF, eq);
+        }
+        Pause | Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
+        | Prefetchw | Endbr32 | Nop | Wait => {}
+        Cmp => {
+            binop_flags(ctx, i, true);
+        }
+        Test => {
+            binop_flags(ctx, i, false);
+        }
+        Lea => {
+            let a = ea_offset(ctx, i);
+            set(ctx, i, 0, a);
+        }
+        Movzx => {
+            let v = get(ctx, i, 1);
+            set(ctx, i, 0, v);
+        }
+        Movsx => {
+            let v = match size_of(i, 1) {
+                1 => get(ctx, i, 1) as u8 as i8 as i32 as u32,
+                _ => get(ctx, i, 1) as u16 as i16 as i32 as u32,
+            };
+            set(ctx, i, 0, v);
+        }
+        Leave => ctx.leave(),
+        Enter => {
+            if i.immediate8_2nd() != 0 {
+                unimplemented(ctx, i, "nesting level");
+            }
+            ctx.enter(i.immediate16(), 0);
+        }
+        Xchg => {
+            let (a, b) = (get(ctx, i, 0), get(ctx, i, 1));
+            set(ctx, i, 0, b);
+            set(ctx, i, 1, a);
+        }
+        Not => {
+            let v = !get(ctx, i, 0);
+            set(ctx, i, 0, v);
+        }
+        #[cfg(feature = "x64")]
+        Cpuid => ctx.cpuid_sse2(),
+        #[cfg(not(feature = "x64"))]
+        Cpuid => ctx.cpuid(),
+        Bts | Btr | Btc | Bt => {
+            let apply = |v: u32, bit: u32| match m {
+                Bts => v | 1 << bit,
+                Btr => v & !(1 << bit),
+                Btc => v ^ 1 << bit,
+                _ => v,
+            };
+            if i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Register {
+                // Bit-string addressing: the signed offset selects a dword from the operand.
+                let off = bit_offset(ctx, i);
+                let at = ea(ctx, i).wrapping_add(((off >> 5) * 4) as u32);
+                let (v, bit) = (ctx.memory.read::<u32>(at), (off & 31) as u32);
+                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
+                if m != Bt {
+                    ctx.memory.write::<u32>(at, apply(v, bit));
+                }
+            } else {
+                let size = size_of(i, 0) * 8;
+                let bit = get(ctx, i, 1) % size;
+                let v = get(ctx, i, 0);
+                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
+                if m != Bt {
+                    set(ctx, i, 0, apply(v, bit));
+                }
+            }
+        }
+        Bsf | Bsr => {
+            let size = size_of(i, 0) * 8;
+            let v = get(ctx, i, 1);
+            ctx.cpu.flags.set(Flags::ZF, v == 0);
+            if v != 0 {
+                let index = if m == Bsf {
+                    v.trailing_zeros()
+                } else {
+                    31 - v.leading_zeros()
+                };
+                let _ = size;
+                set(ctx, i, 0, index);
+            }
+        }
+        Lahf => {
+            let ah = (flag(ctx, Flags::SF) as u32) << 7
+                | (flag(ctx, Flags::ZF) as u32) << 6
+                | (flag(ctx, Flags::PF) as u32) << 2
+                | 2
+                | flag(ctx, Flags::CF) as u32;
+            ctx.cpu.regs.set_ah(ah as u8);
+        }
+        Sahf => {
+            let ah = ctx.cpu.regs.get_ah() as u32;
+            let f = &mut ctx.cpu.flags;
+            f.set(Flags::SF, ah & 0x80 != 0);
+            f.set(Flags::ZF, ah & 0x40 != 0);
+            f.set(Flags::PF, ah & 0x04 != 0);
+            f.set(Flags::CF, ah & 0x01 != 0);
+        }
+        Pushf => ctx.push16(ctx.cpu.flags.bits() as u16),
+        Pushfd => ctx.push32(ctx.cpu.flags.bits()),
+        Popf => {
+            let v = ctx.pop16();
+            ctx.cpu.flags =
+                Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xffff_0000) | v as u32);
+        }
+        Popfd => {
+            let v = ctx.pop32();
+            ctx.cpu.flags = Flags::from_bits_retain(v);
+        }
+        Cbw => {
+            let v = ctx.cpu.regs.get_al() as i8 as i16 as u16;
+            ctx.cpu.regs.set_ax(v);
+        }
+        Cwde => ctx.cpu.regs.eax = ctx.cpu.regs.get_ax() as i16 as i32 as u32,
+        Cwd => {
+            let v = ctx.cpu.regs.get_ax() as i16 as i32 as u32;
+            ctx.cpu.regs.set_dx_ax(v);
+        }
+        Cdq => {
+            let v = ctx.cpu.regs.eax as i32 as i64 as u64;
+            ctx.cpu.regs.set_edx_eax(v);
+        }
+        Bswap => {
+            let v = match size_of(i, 0) {
+                2 => (get(ctx, i, 0) as u16).swap_bytes() as u32,
+                _ => get(ctx, i, 0).swap_bytes(),
+            };
+            set(ctx, i, 0, v);
+        }
+        Stc => ctx.cpu.flags.set(Flags::CF, true),
+        Clc => ctx.cpu.flags.set(Flags::CF, false),
+        Cmc => {
+            let cf = flag(ctx, Flags::CF);
+            ctx.cpu.flags.set(Flags::CF, !cf);
+        }
+        Std => ctx.cpu.flags.set(Flags::DF, true),
+        Cld => ctx.cpu.flags.set(Flags::DF, false),
+        Cli => ctx.cli(),
+        Sti => ctx.sti(),
+        // Windows 95's virtualized ports (runtime::port_in); writes are ignored.
+        In => {
+            let port = get(ctx, i, 1) as u16;
+            let v = crate::port_in(port);
+            set(ctx, i, 0, v);
+        }
+        Out => {}
+        Xlatb => {
+            let s = reg_get(ctx, i.memory_segment()) as u16;
+            ctx.xlat(s);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// lea's address: the offset without a segment base (tc gen_addr_offset applies fs's base to
+/// lea too, but compilers never emit lea with an fs override).
+fn ea_offset(ctx: &Context, i: &Instruction) -> u32 {
+    let mut a = i.memory_displacement32();
+    if i.memory_base() != Register::None {
+        a = a.wrapping_add(reg_get(ctx, i.memory_base()));
+    }
+    if i.memory_index() != Register::None {
+        a = a.wrapping_add(reg_get(ctx, i.memory_index()).wrapping_mul(i.memory_index_scale()));
+    }
+    a
+}
+
+/// cmp (`sub`) or test (`and`) for their flags.
+fn binop_flags(ctx: &mut Context, i: &Instruction, is_sub: bool) {
+    let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
+    let f = &mut ctx.cpu.flags;
+    let _ = by_size!(size_of(i, 0), ctx, i, |T| if is_sub {
+        sub(x as T, y as T, f)
+    } else {
+        and(x as T, y as T, f)
+    });
+}
+
+// ---- x87 (tc fpu.rs without a static stack plan: ctx.cpu.fpu).
+
+fn st_index(r: Register) -> usize {
+    r as usize - Register::ST0 as usize
+}
+
+fn fpu_get(ctx: &Context, i: &Instruction, n: u32) -> f64 {
+    match i.op_kind(n) {
+        OpKind::Register => ctx.cpu.fpu.get(st_index(i.op_register(n))),
+        OpKind::Memory => {
+            let a = ea(ctx, i);
+            match i.memory_size() {
+                MemorySize::Float32 => ctx.memory.read::<f32>(a) as f64,
+                MemorySize::Float64 => ctx.memory.read::<f64>(a),
+                MemorySize::Float80 => crate::f80_to_f64(ctx.memory.read::<[u8; 10]>(a)),
+                _ => unimplemented(ctx, i, "x87 memory operand"),
+            }
+        }
+        _ => unimplemented(ctx, i, "x87 operand"),
+    }
+}
+
+fn fpu_set(ctx: &mut Context, i: &Instruction, n: u32, v: f64) {
+    match i.op_kind(n) {
+        OpKind::Register => ctx.cpu.fpu.set(st_index(i.op_register(n)), v),
+        OpKind::Memory => {
+            let a = ea(ctx, i);
+            match i.memory_size() {
+                MemorySize::Float32 => ctx.memory.write::<f32>(a, v as f32),
+                MemorySize::Float64 => ctx.memory.write::<f64>(a, v),
+                MemorySize::Float80 => ctx.memory.write::<[u8; 10]>(a, crate::f64_to_f80(v)),
+                _ => unimplemented(ctx, i, "x87 memory operand"),
+            }
+        }
+        _ => unimplemented(ctx, i, "x87 operand"),
+    }
+}
+
+/// fist/fistp/fisttp's store of an integer of the operand's size.
+fn fpu_store_int(ctx: &mut Context, i: &Instruction, v: i64) {
+    match size_of(i, 0) {
+        8 => {
+            let a = ea(ctx, i);
+            ctx.memory.write::<u64>(a, v as u64);
+        }
+        _ => set(ctx, i, 0, v as u32),
+    }
+}
+
+fn fpu(ctx: &mut Context, i: &Instruction) -> bool {
+    use Mnemonic::*;
+    let m = i.mnemonic();
+    let st0 = |ctx: &Context| ctx.cpu.fpu.get(0);
+    match m {
+        Fld => {
+            let v = fpu_get(ctx, i, 0);
+            ctx.cpu.fpu.push(v);
+        }
+        Fild => {
+            let v = get_int(ctx, i, 0) as f64;
+            ctx.cpu.fpu.push(v);
+        }
+        Fldz => ctx.cpu.fpu.push(0.0),
+        Fld1 => ctx.cpu.fpu.push(1.0),
+        Fldpi => ctx.cpu.fpu.push(std::f64::consts::PI),
+        Fldl2e => ctx.cpu.fpu.push(std::f64::consts::LOG2_E),
+        Fldln2 => ctx.cpu.fpu.push(std::f64::consts::LN_2),
+        Fldl2t => ctx.cpu.fpu.push(std::f64::consts::LOG2_10),
+        Fldlg2 => ctx.cpu.fpu.push(std::f64::consts::LOG10_2),
+        Fst | Fstp => {
+            let v = st0(ctx);
+            fpu_set(ctx, i, 0, v);
+            if m == Fstp {
+                ctx.cpu.fpu.pop();
+            }
+        }
+        Fist | Fistp => {
+            let v = st0(ctx);
+            let fpu = &ctx.cpu.fpu;
+            let n = match size_of(i, 0) {
+                2 => fpu.to_i16(v) as i64,
+                4 => fpu.to_i32(v) as i64,
+                _ => fpu.to_i64(v),
+            };
+            fpu_store_int(ctx, i, n);
+            if m == Fistp {
+                ctx.cpu.fpu.pop();
+            }
+        }
+        Fisttp => {
+            let bits = size_of(i, 0) * 8;
+            let lim = 2f64.powi(bits as i32 - 1);
+            let t = st0(ctx).trunc();
+            let n = if t >= -lim && t < lim {
+                t as i64
+            } else {
+                i64::MIN >> (64 - bits)
+            };
+            fpu_store_int(ctx, i, n);
+            ctx.cpu.fpu.pop();
+        }
+        Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdivp | Fdivrp | Fdivr
+        | Fdiv => {
+            let (a, b) = if i.op_count() == 1 {
+                (st0(ctx), fpu_get(ctx, i, 0))
+            } else {
+                (fpu_get(ctx, i, 0), fpu_get(ctx, i, 1))
+            };
+            let (a, b) = if matches!(m, Fsubr | Fsubrp | Fdivr | Fdivrp) {
+                (b, a)
+            } else {
+                (a, b)
+            };
+            let v = match m {
+                Fadd | Faddp => a + b,
+                Fsub | Fsubp | Fsubr | Fsubrp => a - b,
+                Fmul | Fmulp => a * b,
+                _ => a / b,
+            };
+            if i.op_count() == 1 {
+                ctx.cpu.fpu.set(0, v);
+            } else {
+                fpu_set(ctx, i, 0, v);
+            }
+            if matches!(m, Faddp | Fsubp | Fsubrp | Fmulp | Fdivp | Fdivrp) {
+                ctx.cpu.fpu.pop();
+            }
+        }
+        Fimul | Fiadd | Fisub | Fisubr | Fidiv | Fidivr => {
+            let n = get_int(ctx, i, 0) as f64;
+            let s = st0(ctx);
+            let v = match m {
+                Fimul => s * n,
+                Fiadd => s + n,
+                Fisub => s - n,
+                Fisubr => n - s,
+                Fidiv => s / n,
+                _ => n / s,
+            };
+            ctx.cpu.fpu.set(0, v);
+        }
+        Fprem | Fprem1 => {
+            let (r, cc) = FPU::remainder(st0(ctx), ctx.cpu.fpu.get(1), m == Fprem1);
+            ctx.cpu.fpu.cc = cc;
+            ctx.cpu.fpu.set(0, r);
+        }
+        Fabs => ctx.cpu.fpu.set(0, st0(ctx).abs()),
+        Frndint => {
+            let v = ctx.cpu.fpu.round(st0(ctx));
+            ctx.cpu.fpu.set(0, v);
+        }
+        Fscale => {
+            let v = st0(ctx) * 2f64.powf(ctx.cpu.fpu.get(1).trunc());
+            ctx.cpu.fpu.set(0, v);
+        }
+        F2xm1 => ctx.cpu.fpu.set(0, st0(ctx).exp2() - 1.0),
+        Fyl2x | Fyl2xp1 => {
+            let (x, y) = (st0(ctx), ctx.cpu.fpu.get(1));
+            let v = if m == Fyl2x {
+                y * x.log2()
+            } else {
+                y * (x.ln_1p() * std::f64::consts::LOG2_E)
+            };
+            ctx.cpu.fpu.set(1, v);
+            ctx.cpu.fpu.pop();
+        }
+        Fptan => {
+            ctx.cpu.fpu.set(0, st0(ctx).tan());
+            ctx.cpu.fpu.push(1.0);
+        }
+        Fchs => ctx.cpu.fpu.set(0, -st0(ctx)),
+        Fsin => ctx.cpu.fpu.set(0, st0(ctx).sin()),
+        Fcos => ctx.cpu.fpu.set(0, st0(ctx).cos()),
+        Fsincos => {
+            let x = st0(ctx);
+            ctx.cpu.fpu.set(0, x.sin());
+            ctx.cpu.fpu.push(x.cos());
+        }
+        Fsqrt => ctx.cpu.fpu.set(0, st0(ctx).sqrt()),
+        Fxch => {
+            let t = fpu_get(ctx, i, 0);
+            let o = fpu_get(ctx, i, 1);
+            fpu_set(ctx, i, 0, o);
+            fpu_set(ctx, i, 1, t);
+        }
+        Fcom | Fcomp | Fucom | Fucomp => {
+            let (a, b) = if i.op_count() == 1 {
+                (st0(ctx), fpu_get(ctx, i, 0))
+            } else {
+                (fpu_get(ctx, i, 0), fpu_get(ctx, i, 1))
+            };
+            ctx.cpu.fpu.cc = FPU::compared(a.partial_cmp(&b));
+            if matches!(m, Fcomp | Fucomp) {
+                ctx.cpu.fpu.pop();
+            }
+        }
+        Fcomi | Fcomip | Fucomi | Fucomip => {
+            let (a, b) = (fpu_get(ctx, i, 0), fpu_get(ctx, i, 1));
+            crate::ucomi(a, b, &mut ctx.cpu.flags);
+            if matches!(m, Fcomip | Fucomip) {
+                ctx.cpu.fpu.pop();
+            }
+        }
+        Ficom | Ficomp => {
+            let n = get_int(ctx, i, 0) as f64;
+            ctx.cpu.fpu.cc = FPU::compared(st0(ctx).partial_cmp(&n));
+            if m == Ficomp {
+                ctx.cpu.fpu.pop();
+            }
+        }
+        Ftst => ctx.cpu.fpu.cc = FPU::compared(st0(ctx).partial_cmp(&0.0)),
+        Fxam => ctx.cpu.fpu.cc = FPU::examine(st0(ctx)),
+        Fcompp | Fucompp => {
+            ctx.cpu.fpu.cc = FPU::compared(st0(ctx).partial_cmp(&ctx.cpu.fpu.get(1)));
+            ctx.cpu.fpu.pop();
+            ctx.cpu.fpu.pop();
+        }
+        Fnstsw => {
+            let v = ctx.cpu.fpu.status() as u32;
+            set(ctx, i, 0, v);
+        }
+        Fnclex | Fnop => {}
+        // `ffree st(0)` is a pop, and a `fincstp` right after it part of that pop (see tc
+        // fpu.rs); `ffree st(i)` for i > 0 does nothing.
+        Ffree if i.op0_register() == Register::ST0 => {
+            FFREE_ST0_END.with(|e| e.set(Some(i.next_ip32())));
+            ctx.cpu.fpu.pop();
+        }
+        Fincstp if FFREE_ST0_END.with(|e| e.get()) == Some(i.ip32()) => {}
+        Ffree => {}
+        Fninit => {
+            ctx.cpu.fpu.control = 0x037f;
+            ctx.cpu.fpu.st_top = 8;
+        }
+        // The environment and state images, through the runtime's (as tc). The 16-bit operand
+        // size forms store the 14/94-byte formats.
+        Fnstenv | Fstenv | Fldenv | Fnsave | Fsave | Frstor => {
+            let a = ea(ctx, i);
+            let wide = matches!(i.memory_size().size(), 28 | 108);
+            match m {
+                Fnstenv | Fstenv => ctx.fnstenv(a, wide),
+                Fldenv => ctx.fldenv(a, wide),
+                Fnsave | Fsave => ctx.fnsave(a, wide),
+                _ => ctx.frstor(a, wide),
+            }
+        }
+        Fxsave | Fxsave64 => {
+            let a = ea(ctx, i);
+            ctx.fxsave(a);
+        }
+        Fxrstor | Fxrstor64 => {
+            let a = ea(ctx, i);
+            ctx.fxrstor(a);
+        }
+        Fnstcw => {
+            let v = ctx.cpu.fpu.control as u32;
+            set(ctx, i, 0, v);
+        }
+        Fldcw => ctx.cpu.fpu.control = get(ctx, i, 0) as u16,
+        Fpatan => {
+            let t = st0(ctx);
+            ctx.cpu.fpu.pop();
+            let v = st0(ctx).atan2(t);
+            ctx.cpu.fpu.set(0, v);
+        }
+        _ => return false,
+    }
+    true
+}
+
+// ---- MMX, and the SSE2 integer forms on XMM registers (tc mmx.rs).
+
+fn mm_index(r: Register) -> Option<usize> {
+    let k = (r as usize).wrapping_sub(Register::MM0 as usize);
+    (k < 8).then_some(k)
+}
+
+fn mm_get(ctx: &Context, k: usize) -> M64 {
+    let m = &ctx.cpu.mmx;
+    [m.mm0, m.mm1, m.mm2, m.mm3, m.mm4, m.mm5, m.mm6, m.mm7][k]
+}
+
+fn mm_set(ctx: &mut Context, k: usize, v: M64) {
+    let m = &mut ctx.cpu.mmx;
+    *[
+        &mut m.mm0, &mut m.mm1, &mut m.mm2, &mut m.mm3, &mut m.mm4, &mut m.mm5, &mut m.mm6,
+        &mut m.mm7,
+    ][k] = v;
+}
+
+/// An SSE2 form (an XMM operand) rather than MMX.
+fn is_wide(i: &Instruction) -> bool {
+    (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm())
+}
+
+/// Operand n of an MMX form: an MMX register or 64 bits of memory.
+fn mget(ctx: &Context, i: &Instruction, n: u32) -> M64 {
+    match i.op_kind(n) {
+        OpKind::Register => match mm_index(i.op_register(n)) {
+            Some(k) => mm_get(ctx, k),
+            None => unimplemented(ctx, i, "MMX operand"),
+        },
+        OpKind::Memory => m64(get_mem64(ctx, i)),
+        _ => unimplemented(ctx, i, "MMX operand"),
+    }
+}
+
+fn mset(ctx: &mut Context, i: &Instruction, n: u32, v: M64) {
+    match i.op_kind(n) {
+        OpKind::Register => match mm_index(i.op_register(n)) {
+            Some(k) => mm_set(ctx, k, v),
+            None => unimplemented(ctx, i, "MMX operand"),
+        },
+        OpKind::Memory => {
+            let a = ea(ctx, i);
+            ctx.memory.write::<u64>(a, m64_to_u64(v));
+        }
+        _ => unimplemented(ctx, i, "MMX operand"),
+    }
+}
+
+/// punpckl*'s source, whose MMX memory form reads only 32 bits.
+fn mget_low(ctx: &Context, i: &Instruction, n: u32) -> M64 {
+    if i.op_kind(n) == OpKind::Memory {
+        return m64_from_u32(get(ctx, i, n));
+    }
+    mget(ctx, i, n)
+}
+
+/// A shift count: an immediate, or an MMX register or memory as a u64.
+fn mcount(ctx: &Context, i: &Instruction, n: u32) -> u64 {
+    match i.op_kind(n) {
+        OpKind::Immediate8 => i.immediate8() as u64,
+        _ => m64_to_u64(mget(ctx, i, n)),
+    }
+}
+
+/// The binary MMX/SSE2 integer ops named after their mnemonic, as `$m => $f` pairs, applied by
+/// `$apply!(f)` (an expression of the op).
+macro_rules! vector_binops {
+    ($m:expr, $apply:ident) => {{
+        use Mnemonic::*;
+        match $m {
+            Pxor => $apply!(pxor),
+            Pand => $apply!(pand),
+            Por => $apply!(por),
+            Pandn => $apply!(pandn),
+            Paddsb => $apply!(paddsb),
+            Paddsw => $apply!(paddsw),
+            Paddusb => $apply!(paddusb),
+            Pmullw => $apply!(pmullw),
+            Pmulhw => $apply!(pmulhw),
+            Packuswb => $apply!(packuswb),
+            Psubusb => $apply!(psubusb),
+            Psubw => $apply!(psubw),
+            Paddb => $apply!(paddb),
+            Paddw => $apply!(paddw),
+            Paddd => $apply!(paddd),
+            Paddusw => $apply!(paddusw),
+            Psubb => $apply!(psubb),
+            Psubd => $apply!(psubd),
+            Psubsb => $apply!(psubsb),
+            Psubsw => $apply!(psubsw),
+            Psubusw => $apply!(psubusw),
+            Pmaddwd => $apply!(pmaddwd),
+            Packsswb => $apply!(packsswb),
+            Packssdw => $apply!(packssdw),
+            Punpckhbw => $apply!(punpckhbw),
+            Punpckhwd => $apply!(punpckhwd),
+            Punpckhdq => $apply!(punpckhdq),
+            Pcmpeqb => $apply!(pcmpeqb),
+            Pcmpeqw => $apply!(pcmpeqw),
+            Pcmpeqd => $apply!(pcmpeqd),
+            Pcmpgtb => $apply!(pcmpgtb),
+            Pcmpgtw => $apply!(pcmpgtw),
+            Pcmpgtd => $apply!(pcmpgtd),
+            Paddq => $apply!(paddq),
+            Psubq => $apply!(psubq),
+            Pmuludq => $apply!(pmuludq),
+            Pmulhuw => $apply!(pmulhuw),
+            Pminub => $apply!(pminub),
+            Pmaxub => $apply!(pmaxub),
+            Pminsw => $apply!(pminsw),
+            Pmaxsw => $apply!(pmaxsw),
+            Pavgb => $apply!(pavgb),
+            Pavgw => $apply!(pavgw),
+            Psadbw => $apply!(psadbw),
+            _ => return None,
+        }
+    }};
+}
+
+macro_rules! vector_shifts {
+    ($m:expr, $apply:ident) => {{
+        use Mnemonic::*;
+        match $m {
+            Psllw => $apply!(psllw),
+            Pslld => $apply!(pslld),
+            Psllq => $apply!(psllq),
+            Psrlw => $apply!(psrlw),
+            Psrld => $apply!(psrld),
+            Psrlq => $apply!(psrlq),
+            Psraw => $apply!(psraw),
+            Psrad => $apply!(psrad),
+            _ => return None,
+        }
+    }};
+}
+
+macro_rules! vector_unpackl {
+    ($m:expr, $apply:ident) => {{
+        use Mnemonic::*;
+        match $m {
+            Punpcklbw => $apply!(punpcklbw),
+            Punpcklwd => $apply!(punpcklwd),
+            Punpckldq => $apply!(punpckldq),
+            _ => return None,
+        }
+    }};
+}
+
+/// The MMX forms; the XMM forms are `xmm_int`'s.
+fn mmx(ctx: &mut Context, i: &Instruction) -> bool {
+    use Mnemonic::*;
+    let m = i.mnemonic();
+    // The SSE1 conversions between singles and an MMX register have an XMM operand too.
+    if is_wide(i) && !matches!(m, Cvttps2pi | Cvtps2pi | Cvtpi2ps) {
+        return xmm_int(ctx, i);
+    }
+    match m {
+        Movd => {
+            if let Some(k) = (i.op0_kind() == OpKind::Register)
+                .then(|| mm_index(i.op0_register()))
+                .flatten()
+            {
+                let v = get(ctx, i, 1);
+                mm_set(ctx, k, m64_from_u32(v));
+            } else {
+                let v = m64_to_u32(mget(ctx, i, 1));
+                set(ctx, i, 0, v);
+            }
+        }
+        Movq | Movntq => {
+            let v = mget(ctx, i, 1);
+            mset(ctx, i, 0, v);
+        }
+        Emms => {}
+        Pshufw => {
+            let v = pshufw(mget(ctx, i, 1), i.immediate8());
+            mset(ctx, i, 0, v);
+        }
+        Pinsrw => {
+            let v = pinsrw(mget(ctx, i, 0), get(ctx, i, 1), i.immediate8());
+            mset(ctx, i, 0, v);
+        }
+        Pextrw => {
+            let v = pextrw(mget(ctx, i, 1), i.immediate8());
+            set(ctx, i, 0, v);
+        }
+        Pmovmskb => {
+            let v = pmovmskb(mget(ctx, i, 1));
+            set(ctx, i, 0, v);
+        }
+        #[cfg(feature = "x64")]
+        Cvttps2pi | Cvtps2pi => {
+            // The XMM side is the low 64 bits; memory is always 64 bits.
+            let src = match i.op1_kind() {
+                OpKind::Register => xmm_reg(ctx, i.op1_register()) as u64,
+                _ => get_mem64(ctx, i),
+            };
+            let v = m64(cvtps2pi(src, m == Cvtps2pi));
+            mset(ctx, i, 0, v);
+        }
+        #[cfg(feature = "x64")]
+        Cvtpi2ps => {
+            let src = match i.op1_kind() {
+                OpKind::Register => m64_to_u64(mget(ctx, i, 1)),
+                _ => get_mem64(ctx, i),
+            };
+            let d = xmm_reg(ctx, i.op0_register());
+            xmm_set_reg(ctx, i.op0_register(), cvtpi2ps(d, src));
+        }
+        _ => {
+            macro_rules! known {
+                ($f:ident) => {
+                    Some(())
+                };
+            }
+            let known = (|| vector_binops!(m, known))()
+                .or_else(|| (|| vector_shifts!(m, known))())
+                .or_else(|| (|| vector_unpackl!(m, known))());
+            if known.is_none() {
+                return false;
+            }
+            let r = (|| {
+                let x = mget(ctx, i, 0);
+                macro_rules! bin {
+                    ($f:ident) => {
+                        Some($f(x, mget(ctx, i, 1)))
+                    };
+                }
+                macro_rules! sh {
+                    ($f:ident) => {
+                        Some($f(x, mcount(ctx, i, 1)))
+                    };
+                }
+                macro_rules! lo {
+                    ($f:ident) => {
+                        Some($f(x, mget_low(ctx, i, 1)))
+                    };
+                }
+                if let Some(v) = (|| vector_binops!(m, bin))() {
+                    return Some(v);
+                }
+                if let Some(v) = (|| vector_shifts!(m, sh))() {
+                    return Some(v);
+                }
+                (|| vector_unpackl!(m, lo))()
+            })();
+            let Some(v) = r else {
+                return false;
+            };
+            mset(ctx, i, 0, v);
+        }
+    }
+    true
+}
+
+// ---- SSE (tc sse.rs), and the SSE2 integer forms: only with the x64 feature.
+
+#[cfg(feature = "x64")]
+fn xmm_reg(ctx: &Context, r: Register) -> u128 {
+    ctx.cpu64.xmm[r as usize - Register::XMM0 as usize]
+}
+
+#[cfg(feature = "x64")]
+fn xmm_set_reg(ctx: &mut Context, r: Register, v: u128) {
+    ctx.cpu64.xmm[r as usize - Register::XMM0 as usize] = v;
+}
+
+/// Operand n as a u128: an XMM register, or memory of the instruction's size, zero-extended.
+#[cfg(feature = "x64")]
+fn xget(ctx: &Context, i: &Instruction, n: u32) -> u128 {
+    match i.op_kind(n) {
+        OpKind::Register if i.op_register(n).is_xmm() => xmm_reg(ctx, i.op_register(n)),
+        OpKind::Memory => {
+            let a = ea(ctx, i);
+            match i.memory_size().size() {
+                16 => ctx.memory.read::<u128>(a),
+                8 => ctx.memory.read::<u64>(a) as u128,
+                4 => ctx.memory.read::<u32>(a) as u128,
+                2 => ctx.memory.read::<u16>(a) as u128,
+                _ => unimplemented(ctx, i, "SSE memory operand size"),
+            }
+        }
+        _ => unimplemented(ctx, i, "SSE operand"),
+    }
+}
+
+#[cfg(feature = "x64")]
+fn xset(ctx: &mut Context, i: &Instruction, n: u32, v: u128) {
+    match i.op_kind(n) {
+        OpKind::Register if i.op_register(n).is_xmm() => xmm_set_reg(ctx, i.op_register(n), v),
+        OpKind::Memory => {
+            let a = ea(ctx, i);
+            ctx.memory.write::<u128>(a, v);
+        }
+        _ => unimplemented(ctx, i, "SSE operand"),
+    }
+}
+
+/// Operand n as a scalar float: an XMM register's low lane, or memory.
+#[cfg(feature = "x64")]
+fn xscalar(ctx: &Context, i: &Instruction, n: u32, double: bool) -> f64 {
+    let is_reg = i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm();
+    if double {
+        f64::from_bits(if is_reg {
+            xmm_reg(ctx, i.op_register(n)) as u64
+        } else {
+            ctx.memory.read::<u64>(ea(ctx, i))
+        })
+    } else {
+        f32::from_bits(if is_reg {
+            xmm_reg(ctx, i.op_register(n)) as u32
+        } else {
+            ctx.memory.read::<u32>(ea(ctx, i))
+        }) as f64
+    }
+}
+
+/// Store a scalar into operand 0's low lane (f32 rounding for single precision).
+#[cfg(feature = "x64")]
+fn xset_scalar(ctx: &mut Context, i: &Instruction, double: bool, v: f64) {
+    let r = i.op0_register();
+    let x = xmm_reg(ctx, r);
+    let x = if double {
+        crate::set_lo64(x, v.to_bits())
+    } else {
+        crate::set_lo32(x, (v as f32).to_bits())
+    };
+    xmm_set_reg(ctx, r, x);
+}
+
+#[cfg(not(feature = "x64"))]
+fn sse(ctx: &mut Context, i: &Instruction) -> bool {
+    unimplemented(
+        ctx,
+        i,
+        "SSE needs the runtime's x64 feature (its XMM registers), as tc --sse does",
+    )
+}
+
+#[cfg(not(feature = "x64"))]
+fn xmm_int(ctx: &mut Context, i: &Instruction) -> bool {
+    sse(ctx, i)
+}
+
+#[cfg(feature = "x64")]
+fn sse(ctx: &mut Context, i: &Instruction) -> bool {
+    use Mnemonic::*;
+    let m = i.mnemonic();
+    let is_xmm = |n: u32| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm();
+    let double = matches!(
+        m,
+        Movsd
+            | Addsd
+            | Subsd
+            | Mulsd
+            | Divsd
+            | Sqrtsd
+            | Minsd
+            | Maxsd
+            | Cvtsi2sd
+            | Cvttsd2si
+            | Cvtsd2si
+            | Cvtsd2ss
+            | Ucomisd
+            | Comisd
+            | Cmpsd
+    );
+    // Single-precision scalar arithmetic is computed in f32, as the translation's f32 locals.
+    let f32op = |a: f64, b: f64, op: fn(f32, f32) -> f32| op(a as f32, b as f32) as f64;
+    match m {
+        Movss | Movsd => {
+            if !is_xmm(0) {
+                let v = xmm_reg(ctx, i.op1_register());
+                let a = ea(ctx, i);
+                if double {
+                    ctx.memory.write::<u64>(a, v as u64);
+                } else {
+                    ctx.memory.write::<u32>(a, v as u32);
+                }
+            } else if is_xmm(1) {
+                let (d, s) = (
+                    xmm_reg(ctx, i.op0_register()),
+                    xmm_reg(ctx, i.op1_register()),
+                );
+                let v = if double {
+                    crate::set_lo64(d, s as u64)
+                } else {
+                    crate::set_lo32(d, s as u32)
+                };
+                xmm_set_reg(ctx, i.op0_register(), v);
+            } else {
+                let a = ea(ctx, i);
+                let v = if double {
+                    ctx.memory.read::<u64>(a) as u128
+                } else {
+                    ctx.memory.read::<u32>(a) as u128
+                };
+                xmm_set_reg(ctx, i.op0_register(), v);
+            }
+        }
+        Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu | Lddqu | Movntps | Movntpd
+        | Movntdq => {
+            let v = xget(ctx, i, 1);
+            xset(ctx, i, 0, v);
+        }
+        Movd | Movq => {
+            let bits = if m == Movd { 32 } else { 64 };
+            let mask = if bits == 32 {
+                0xffff_ffffu128
+            } else {
+                u64::MAX as u128
+            };
+            if is_xmm(0) {
+                let v = if is_xmm(1) {
+                    xmm_reg(ctx, i.op1_register()) & mask
+                } else if i.op1_kind() == OpKind::Memory {
+                    xget(ctx, i, 1) & mask
+                } else {
+                    get(ctx, i, 1) as u128
+                };
+                xmm_set_reg(ctx, i.op0_register(), v);
+            } else {
+                let v = xmm_reg(ctx, i.op1_register());
+                if bits == 64 {
+                    let a = ea(ctx, i);
+                    ctx.memory.write::<u64>(a, v as u64);
+                } else {
+                    set(ctx, i, 0, v as u32);
+                }
+            }
+        }
+        Addss | Addsd | Subss | Subsd | Mulss | Mulsd | Divss | Divsd | Minss | Minsd | Maxss
+        | Maxsd | Sqrtss | Sqrtsd => {
+            let (a, b) = (xscalar(ctx, i, 0, double), xscalar(ctx, i, 1, double));
+            let v = if double {
+                match m {
+                    Addsd => a + b,
+                    Subsd => a - b,
+                    Mulsd => a * b,
+                    Divsd => a / b,
+                    Minsd => {
+                        if a < b {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                    Maxsd => {
+                        if a > b {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                    _ => b.sqrt(),
+                }
+            } else {
+                match m {
+                    Addss => f32op(a, b, |x, y| x + y),
+                    Subss => f32op(a, b, |x, y| x - y),
+                    Mulss => f32op(a, b, |x, y| x * y),
+                    Divss => f32op(a, b, |x, y| x / y),
+                    Minss => f32op(a, b, |x, y| if x < y { x } else { y }),
+                    Maxss => f32op(a, b, |x, y| if x > y { x } else { y }),
+                    _ => (b as f32).sqrt() as f64,
+                }
+            };
+            xset_scalar(ctx, i, double, v);
+        }
+        // The approximations, bit for bit as Intel's (runtime sse.rs).
+        Rcpss | Rsqrtss => {
+            let src = if is_xmm(1) {
+                xmm_reg(ctx, i.op1_register()) as u32
+            } else {
+                ctx.memory.read::<u32>(ea(ctx, i))
+            };
+            let v = if m == Rcpss { rcpss(src) } else { rsqrtss(src) };
+            let x = xmm_reg(ctx, i.op0_register());
+            xmm_set_reg(ctx, i.op0_register(), crate::set_lo32(x, v));
+        }
+        Xorps | Xorpd | Pxor | Andps | Andpd | Pand | Orps | Orpd | Por | Andnps | Andnpd
+        | Pandn => {
+            let (a, b) = (xget(ctx, i, 0), xget(ctx, i, 1));
+            let v = match m {
+                Xorps | Xorpd | Pxor => a ^ b,
+                Andps | Andpd | Pand => a & b,
+                Orps | Orpd | Por => a | b,
+                _ => !a & b,
+            };
+            xmm_set_reg(ctx, i.op0_register(), v);
+        }
+        Cvtsi2ss | Cvtsi2sd => {
+            let v = get(ctx, i, 1) as i32;
+            let v = if double { v as f64 } else { v as f32 as f64 };
+            xset_scalar(ctx, i, double, v);
+        }
+        Cvttss2si | Cvttsd2si | Cvtss2si | Cvtsd2si => {
+            let round = matches!(m, Cvtss2si | Cvtsd2si);
+            let v = xscalar(ctx, i, 1, double);
+            set(ctx, i, 0, cvt_i32(v, round));
+        }
+        Cvtss2sd => {
+            let v = xscalar(ctx, i, 1, false);
+            xset_scalar(ctx, i, true, v);
+        }
+        Cvtsd2ss => {
+            let v = xscalar(ctx, i, 1, true);
+            xset_scalar(ctx, i, false, v as f32 as f64);
+        }
+        Ucomiss | Ucomisd | Comiss | Comisd => {
+            let (a, b) = (xscalar(ctx, i, 0, double), xscalar(ctx, i, 1, double));
+            ucomi(a, b, &mut ctx.cpu.flags);
+        }
+        Cmpss | Cmpsd => {
+            let (a, b) = (xscalar(ctx, i, 0, double), xscalar(ctx, i, 1, double));
+            let t = cmp_pred(a, b, i.immediate8());
+            let x = xmm_reg(ctx, i.op0_register());
+            let v = if double {
+                crate::set_lo64(x, if t { u64::MAX } else { 0 })
+            } else {
+                crate::set_lo32(x, if t { u32::MAX } else { 0 })
+            };
+            xmm_set_reg(ctx, i.op0_register(), v);
+        }
+        Addps | Addpd | Subps | Subpd | Mulps | Mulpd | Divps | Divpd | Minps | Minpd | Maxps
+        | Maxpd | Haddps | Haddpd | Hsubps | Hsubpd | Addsubps | Addsubpd => {
+            let (a, b) = (xget(ctx, i, 0), xget(ctx, i, 1));
+            let f: fn(u128, u128) -> u128 = match m {
+                Addps => addps,
+                Addpd => addpd,
+                Subps => subps,
+                Subpd => subpd,
+                Mulps => mulps,
+                Mulpd => mulpd,
+                Divps => divps,
+                Divpd => divpd,
+                Minps => minps,
+                Minpd => minpd,
+                Maxps => maxps,
+                Maxpd => maxpd,
+                Haddps => haddps,
+                Haddpd => haddpd,
+                Hsubps => hsubps,
+                Hsubpd => hsubpd,
+                Addsubps => addsubps,
+                _ => addsubpd,
+            };
+            xmm_set_reg(ctx, i.op0_register(), f(a, b));
+        }
+        Sqrtps | Sqrtpd | Rcpps | Rsqrtps | Cvtps2pd | Cvtpd2ps | Cvtdq2ps | Cvttps2dq
+        | Cvtps2dq | Cvtdq2pd | Cvttpd2dq | Cvtpd2dq | Movsldup | Movshdup => {
+            let v = xget(ctx, i, 1);
+            let f: fn(u128) -> u128 = match m {
+                Sqrtps => sqrtps,
+                Sqrtpd => sqrtpd,
+                Rcpps => rcpps,
+                Rsqrtps => rsqrtps,
+                Cvtps2pd => cvtps2pd,
+                Cvtpd2ps => cvtpd2ps,
+                Cvtdq2ps => cvtdq2ps,
+                Cvttps2dq => cvttps2dq,
+                Cvtps2dq => cvtps2dq,
+                Cvtdq2pd => cvtdq2pd,
+                Cvttpd2dq => cvttpd2dq,
+                Cvtpd2dq => cvtpd2dq,
+                Movsldup => movsldup,
+                _ => movshdup,
+            };
+            xmm_set_reg(ctx, i.op0_register(), f(v));
+        }
+        Shufps | Shufpd | Cmpps | Cmppd => {
+            let (a, b) = (xget(ctx, i, 0), xget(ctx, i, 1));
+            let f: fn(u128, u128, u8) -> u128 = match m {
+                Shufps => shufps,
+                Shufpd => shufpd,
+                Cmpps => cmpps,
+                _ => cmppd,
+            };
+            xmm_set_reg(ctx, i.op0_register(), f(a, b, i.immediate8()));
+        }
+        Unpcklps | Unpckhps | Unpcklpd | Unpckhpd => {
+            let (a, b) = (xget(ctx, i, 0), xget(ctx, i, 1));
+            let v = match m {
+                Unpcklps => punpckldq(a, b),
+                Unpckhps => punpckhdq(a, b),
+                Unpcklpd => punpcklqdq(a, b),
+                _ => punpckhqdq(a, b),
+            };
+            xmm_set_reg(ctx, i.op0_register(), v);
+        }
+        Movmskps | Movmskpd => {
+            let v = xget(ctx, i, 1);
+            let r = if m == Movmskps {
+                movmskps(v)
+            } else {
+                movmskpd(v)
+            };
+            set(ctx, i, 0, r);
+        }
+        Movhps | Movhpd | Movlps | Movlpd | Movhlps | Movlhps | Movddup => {
+            const LO: u128 = 0xffff_ffff_ffff_ffff;
+            let high = matches!(m, Movhps | Movhpd);
+            if !is_xmm(0) {
+                let x = xmm_reg(ctx, i.op1_register());
+                let v = if high { (x >> 64) as u64 } else { x as u64 };
+                let a = ea(ctx, i);
+                ctx.memory.write::<u64>(a, v);
+                return true;
+            }
+            let d = xmm_reg(ctx, i.op0_register());
+            let s = xget(ctx, i, 1);
+            let v = match m {
+                Movhps | Movhpd => d & LO | (s as u64 as u128) << 64,
+                Movlps | Movlpd => d & !LO | s as u64 as u128,
+                Movhlps => d & !LO | s >> 64,
+                Movlhps => d & LO | s << 64,
+                _ => {
+                    let v = s as u64 as u128;
+                    v | v << 64
+                }
+            };
+            xmm_set_reg(ctx, i.op0_register(), v);
+        }
+        Stmxcsr => {
+            let a = ea(ctx, i);
+            ctx.memory.write::<u32>(a, 0x1f80);
+        }
+        Ldmxcsr => {}
+        _ => return false,
+    }
+    true
+}
+
+/// The SSE2 integer forms of the MMX instructions, on XMM registers (tc mmx.rs, wide).
+#[cfg(feature = "x64")]
+fn xmm_int(ctx: &mut Context, i: &Instruction) -> bool {
+    use Mnemonic::*;
+    let m = i.mnemonic();
+    // A shift count: an immediate, or an XMM register or memory's low 64 bits.
+    let count = |ctx: &Context| match i.op_kind(1) {
+        OpKind::Immediate8 => i.immediate8() as u64,
+        _ => xget(ctx, i, 1) as u64,
+    };
+    let v = match m {
+        Pshufd | Pshuflw | Pshufhw => {
+            let s = xget(ctx, i, 1);
+            let imm = i.immediate8();
+            match m {
+                Pshufd => pshufd(s, imm),
+                Pshuflw => pshuflw(s, imm),
+                _ => pshufhw(s, imm),
+            }
+        }
+        Psrldq => psrldq(xget(ctx, i, 0), i.immediate8()),
+        Pslldq => pslldq(xget(ctx, i, 0), i.immediate8()),
+        Pinsrw => pinsrw(xget(ctx, i, 0), get(ctx, i, 1), i.immediate8()),
+        Pextrw => {
+            let v = pextrw(xget(ctx, i, 1), i.immediate8());
+            set(ctx, i, 0, v);
+            return true;
+        }
+        Pmovmskb => {
+            let v = pmovmskb(xget(ctx, i, 1));
+            set(ctx, i, 0, v);
+            return true;
+        }
+        Punpcklqdq => punpcklqdq(xget(ctx, i, 0), xget(ctx, i, 1)),
+        Punpckhqdq => punpckhqdq(xget(ctx, i, 0), xget(ctx, i, 1)),
+        _ => {
+            let x = xget(ctx, i, 0);
+            macro_rules! bin {
+                ($f:ident) => {
+                    Some($f(x, xget(ctx, i, 1)))
+                };
+            }
+            macro_rules! sh {
+                ($f:ident) => {
+                    Some($f(x, count(ctx)))
+                };
+            }
+            let r = (|| vector_binops!(m, bin))()
+                .or_else(|| (|| vector_shifts!(m, sh))())
+                .or_else(|| (|| vector_unpackl!(m, bin))());
+            match r {
+                Some(v) => v,
+                None => return false,
+            }
+        }
+    };
+    xset(ctx, i, 0, v);
+    true
+}

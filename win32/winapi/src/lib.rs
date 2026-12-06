@@ -34,6 +34,7 @@ pub mod hookbench;
 pub mod host_texture;
 pub mod idle;
 pub mod imm32;
+mod interp;
 pub mod kernel32;
 mod locked_state;
 pub mod memstat;
@@ -330,6 +331,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
         exe.funcs,
     );
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());
+    interp::configure();
+    interp::register_exe(&ctx.memory, exe.image_base);
     ctx.cpu.regs = regs;
     #[cfg(feature = "x64")]
     {

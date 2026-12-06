@@ -10,6 +10,11 @@
 // - `THESEUS_MEM {"wasmMB":N,"guestTopMB":G,"t":ms}` whenever the wasm memory or the guest memory
 //   in use (runtime GUEST_TOP, what the guest size must cover) grew (checked every second), so the
 //   last one has the peaks; globalThis.theseusMemoryMB() reads the first now.
+// - `THESEUS_INTERP {"kind":"interp-entry","addr":"0x..","region":..}`, once per address the
+//   program's code reached that the translation doesn't have, which the runtime's interpreter
+//   ran instead (winapi interp.rs documents the regions; "image" addresses go to tc's
+//   --entry-points-file for the next translation). globalThis.theseusInterpEntries lists them;
+//   telemetry gets each as {kind: "interp-entry", addr, region, exe, t}.
 // - globalThis.theseusCoverage(): a coverage build's blocks that ran so far, read straight out of
 //   the shared memory (the worker may be busy or dead), as the JSON object a native run writes
 //   (THESEUS_COVERAGE) and tools/coverage_report.py reads; undefined in other builds. The remote
@@ -52,6 +57,7 @@ type Failure = Record<string, unknown> & { kind: string };
 
 export class TestRun {
   readonly failures: Failure[] = [];
+  readonly interpEntries: Record<string, unknown>[] = [];
   private regions: Region[] | undefined;
   private memoryMB = 0;
   private guestTopMB = 0;
@@ -63,6 +69,7 @@ export class TestRun {
   ) {
     const g = globalThis as any;
     g.theseusFailures = this.failures;
+    g.theseusInterpEntries = this.interpEntries;
     g.theseusMemoryMB = () => this.checkMemory();
     g.theseusCoverage = () => this.coverage();
     g.theseusFinish = () => this.finish();
@@ -80,6 +87,15 @@ export class TestRun {
     }
     if (kind === "coverage") this.regions = data.modules;
     else if (kind === "fail") this.fail(data);
+    else if (kind === "interp") this.interp(data);
+  }
+
+  /** Code the translation missed, run by the interpreter (winapi interp.rs): once per address. */
+  private interp(data: any): void {
+    const entry = { ...data, kind: "interp-entry", exe: this.exe, t: Math.round(performance.now()) };
+    this.interpEntries.push(entry);
+    console.warn(`THESEUS_INTERP ${JSON.stringify(entry)}`);
+    this.telemetry?.sample(entry, true);
   }
 
   private fail(data: any): void {

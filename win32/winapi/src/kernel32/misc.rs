@@ -177,21 +177,25 @@ pub fn VirtualAlloc(
     lpAddress: Ptr<()>,
     dwSize: u32,
     _flAllocationType: u32, /* VIRTUAL_ALLOCATION_TYPE */
-    _flProtect: u32,        /* PAGE_PROTECTION_FLAGS */
+    flProtect: u32,         /* PAGE_PROTECTION_FLAGS */
 ) -> u32 {
     log::debug!(
-        "VirtualAlloc({:#x}, {dwSize:#x}, type {_flAllocationType:#x}, protect {_flProtect:#x})",
+        "VirtualAlloc({:#x}, {dwSize:#x}, type {_flAllocationType:#x}, protect {flProtect:#x})",
         lpAddress.addr
     );
-    if lpAddress.addr != 0 {
-        return virtual_alloc_at(
+    let addr = if lpAddress.addr != 0 {
+        virtual_alloc_at(
             &mut ctx.memory,
             &mut kernel32::mappings(),
             lpAddress.addr,
             dwSize,
-        );
-    }
-    virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize)
+        )
+    } else {
+        virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize)
+    };
+    // Executable memory: code made at run time, which the interpreter may run.
+    crate::interp::note_protection(addr, dwSize, flProtect);
+    addr
 }
 
 /// VirtualAlloc at `addr`: inside an earlier reservation, committing (or re-protecting) part of

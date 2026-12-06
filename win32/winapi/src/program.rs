@@ -293,11 +293,11 @@ pub fn run(
     if host::env_var("THESEUS_THUNKS").as_deref() == Some("0") {
         runtime::set_follow_thunks(false);
     }
-    // Code generated at run time into heap memory runs in the interpreter (runtime feature
-    // interp; StarCraft's Storm compiles its blitters).
-    if host::env_var("THESEUS_INTERP_HEAP").as_deref() == Some("1") {
-        runtime::set_interp_heap_code(true);
-    }
+    // Code the translation doesn't have runs in the interpreter (runtime feature interp): the
+    // modules' code sections, executable allocations, and its configuration (interp.rs;
+    // THESEUS_INTERP_HEAP=1 for code generated into heap memory, as StarCraft's Storm does).
+    crate::interp::configure();
+    crate::interp::register_modules(&ctx.memory, &all);
     // Storm's SCode programs in Rust (storm.rs), if the program has the known storm.dll.
     crate::storm::install(&ctx);
     // The StarCraft demo's view, moved by touch drags (starcraft.rs), if the exe is that one.
