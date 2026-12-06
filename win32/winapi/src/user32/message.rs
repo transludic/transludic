@@ -335,6 +335,15 @@ impl MessageQueue {
             }
         }
 
+        // No window yet (input while the program starts, or a page reload's leftover keys): the
+        // input state above has it, but there is no window to address a message to.
+        #[cfg(not(target_family = "wasm"))]
+        let quit = matches!(msg, host::Message::Quit);
+        #[cfg(target_family = "wasm")]
+        let quit = false;
+        if self.window.is_none() && !quit {
+            return;
+        }
         let msg = self.msg_from_message(msg);
         if *LOG_MESSAGES {
             log::info!("{:#x?}", msg);
@@ -455,7 +464,10 @@ impl MessageQueue {
 
     fn msg_from_message(&self, message: host::Message) -> MSG {
         use host::Message::*;
-        let hwnd = self.window.as_ref().unwrap().borrow().hwnd;
+        let hwnd = self
+            .window
+            .as_ref()
+            .map_or(HWND::null(), |w| w.borrow().hwnd);
         match message {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
