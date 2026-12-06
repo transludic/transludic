@@ -124,14 +124,31 @@ pub fn frag_epilogue(out: &mut String, f: FragCommon, c: &str) {
 /// A sampled vec4 `e` completed per a fixup code: format.rs's codes, and 6 for formats without
 /// alpha stored with a byte that isn't 255 (X8R8G8B8 as bgra8unorm).
 pub fn fixup(code: u8, e: &str) -> String {
-    match code {
+    match code & !ARRAYED {
         6 => format!("vec4f(({e}).rgb, 1.0)"),
         c => super::format::fixup_glsl(c, e),
     }
 }
 
-/// vec4s the pixel block's fixed part takes (alpha reference, fog color, fog parameters).
-pub const PS_HEADER: u32 = 3;
+/// A sampler's fixup code with this bit: its texture is a layer of a 2D array
+/// (THESEUS_D3D9_TEXARRAY), `texture_2d_array`, the layer in the pixel block (PS_LAYERS).
+pub const ARRAYED: u8 = 0x80;
+
+/// The pixel block's row of sampler N's array layer (four per row, as u32 bits).
+pub const PS_LAYERS: u32 = 3;
+
+/// The WGSL of sampler N's layer, its block's layers at row `row`.
+pub fn layer(n: u16, row: u32) -> String {
+    format!(
+        "i32(bitcast<u32>(D[pb + {}u][{}]))",
+        row + n as u32 / 4,
+        n % 4
+    )
+}
+
+/// vec4s the pixel block's fixed part takes (alpha reference, fog color, fog parameters, the
+/// samplers' array layers).
+pub const PS_HEADER: u32 = 7;
 
 const HELPERS: &str = "const FLT_MAX: f32 = 3.402823466e38;
 fn d3d_rcp(x: f32) -> f32 { return select(1.0 / x, FLT_MAX, x == 0.0); }
@@ -455,9 +472,14 @@ impl Gen<'_> {
             (_, true) => format!("(({coord}).xyz / ({coord}).w)"),
             (_, false) => format!("({coord}).xyz"),
         };
+        let arr = if ty == 0 && self.ps_key.fixups[n as usize & 15] & ARRAYED != 0 {
+            format!(", {}", layer(n, PS_LAYERS))
+        } else {
+            String::new()
+        };
         let e = match bias {
-            Some(b) => format!("textureSampleBias({t}, {s}, {uv}, {b})"),
-            None => format!("textureSample({t}, {s}, {uv})"),
+            Some(b) => format!("textureSampleBias({t}, {s}, {uv}{arr}, {b})"),
+            None => format!("textureSample({t}, {s}, {uv}{arr})"),
         };
         fixup(self.ps_key.fixups[n as usize & 15], &e)
     }
@@ -606,7 +628,13 @@ impl Gen<'_> {
                 self.samplers |= 1 << sn;
                 let ty = self.ps_key.tex_types[sn as usize & 15];
                 let c = if ty == 0 { "xy" } else { "xyz" };
-                let e = format!("textureSampleLevel(T{sn}, S{sn}, ({coord}).{c}, ({coord}).w)");
+                let arr = if ty == 0 && self.ps_key.fixups[sn as usize & 15] & ARRAYED != 0 {
+                    format!(", {}", layer(sn, PS_LAYERS))
+                } else {
+                    String::new()
+                };
+                let e =
+                    format!("textureSampleLevel(T{sn}, S{sn}, ({coord}).{c}{arr}, ({coord}).w)");
                 let e = fixup(self.ps_key.fixups[sn as usize & 15], &e);
                 out.push(self.assign(&d, &e)?);
             }
@@ -1140,12 +1168,13 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
 
 /// The WGSL declarations of the textures in `samplers` with types `tex_types` (0 2D, 1 cube,
 /// 2 volume).
-pub fn texture_decls(s: &mut String, samplers: u16, tex_types: &[u8; 16]) {
+pub fn texture_decls(s: &mut String, samplers: u16, tex_types: &[u8; 16], fixups: &[u8; 16]) {
     for n in 0..16 {
         if samplers & (1 << n) != 0 {
             let t = match tex_types[n] {
                 1 => "texture_cube<f32>",
                 2 => "texture_3d<f32>",
+                _ if fixups[n] & ARRAYED != 0 => "texture_2d_array<f32>",
                 _ => "texture_2d<f32>",
             };
             let _ = writeln!(
@@ -1168,7 +1197,7 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
     s.push_str(BINDINGS);
     s.push_str(VOUT);
     s.push_str(HELPERS);
-    texture_decls(&mut s, g.samplers, &g.ps_key.tex_types);
+    texture_decls(&mut s, g.samplers, &g.ps_key.tex_types, &g.ps_key.fixups);
     let depth = g.writes_depth;
     if depth {
         s.push_str("struct FOut { @location(0) c: vec4f, @builtin(frag_depth) d: f32 };\n");

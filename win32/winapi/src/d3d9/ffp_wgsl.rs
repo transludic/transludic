@@ -44,7 +44,9 @@ pub mod ps {
     pub const TSSCONST: u32 = 4;
     pub const BUMPENV: u32 = 12;
     pub const BUMPLUM: u32 = 20;
-    pub const SIZE: u32 = 28;
+    /// The samplers' array layers (wgsl::layer).
+    pub const LAYERS: u32 = 28;
+    pub const SIZE: u32 = 32;
 }
 
 /// The vertex attributes a draw provides, by fixed-function location (ffp::attr): which are
@@ -469,10 +471,12 @@ pub fn fragment(k: &PsKey) -> String {
     s.push_str(wgsl::VOUT);
     let n = (k.count as usize).min(8);
     let mut types = [0u8; 16];
+    let mut fixups = [0u8; 16];
     for (i, st) in k.stages[..n].iter().enumerate() {
         types[i] = st.tex_type;
+        fixups[i] = st.fixup;
     }
-    wgsl::texture_decls(&mut s, samplers(k), &types);
+    wgsl::texture_decls(&mut s, samplers(k), &types, &fixups);
     s.push_str(
         "@fragment\nfn main(vin: VOut) -> @location(0) vec4f {\n    let pb = HD[vin.did].y;\n",
     );
@@ -504,7 +508,12 @@ pub fn fragment(k: &PsKey) -> String {
             (_, p) if p != 0 => format!("({coord}).xyz / ({coord}).w"),
             _ => format!("({coord}).xyz"),
         };
-        let lookup = wgsl::fixup(st.fixup, &format!("textureSample({t}, {sm}, {uv})"));
+        let arr = if st.tex_type == 0 && st.fixup & wgsl::ARRAYED != 0 {
+            format!(", {}", wgsl::layer(i as u16, ps::LAYERS))
+        } else {
+            String::new()
+        };
+        let lookup = wgsl::fixup(st.fixup, &format!("textureSample({t}, {sm}, {uv}{arr})"));
         let _ = writeln!(s, "    var tex{i} = {lookup};");
         if i > 0 && k.stages[i - 1].cop == top::BUMPENVMAPLUMINANCE {
             let b = (i - 1) as u32;

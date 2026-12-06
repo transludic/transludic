@@ -29,7 +29,7 @@ use super::shader::{self, usage};
 use super::{Kind, Object, State, ffp, glsl, wgsl};
 use rec::{H, Kind as K, Op, Rec, json_str};
 use runtime::Context;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Mutex;
 
@@ -83,6 +83,17 @@ struct Tex {
     stencil: bool,
     /// Shader fixup code (wgsl::fixup).
     fixup: u8,
+    /// A layer of a 2D array shared with textures of its size, format and levels
+    /// (THESEUS_D3D9_TEXARRAY=1): `h` and `view` are the array's, `base` the layer.
+    arrayed: bool,
+    base: u32,
+}
+
+/// The 2D arrays of one (width, height, format, levels) class (THESEUS_D3D9_TEXARRAY): chunks
+/// of growing size (4, 8, ... 64 layers), each a texture and its array view, with its free layers.
+#[derive(Default)]
+struct ArrayClass {
+    chunks: Vec<(H, H, u32, Vec<u32>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -222,7 +233,7 @@ pub struct Gpu {
     layouts: HashMap<Sig, (H, H)>,
     bind_groups: HashMap<(H, Vec<(H, H)>), H>,
     /// Dummy textures for samplers with nothing bound (2D, cube, 3D).
-    dummies: [H; 3],
+    dummies: [H; 4],
     decls: HashMap<u32, Vec<Element>>,
     vs_dcls: HashMap<u32, Vec<(u8, u8, u8)>>,
     palette: [[u8; 4]; 256],
@@ -237,6 +248,16 @@ pub struct Gpu {
     posfix: [f32; 4],
     /// Per buffer, the byte ranges draws read since the last submit (sync_buffer).
     drawn: HashMap<H, Vec<(u32, u32)>>,
+    /// Textures sampled or drawn into since the last submit: writing one submits first, here
+    /// (the page would otherwise submit the draws before this frame's blocks are written).
+    used_tex: HashSet<H>,
+    /// THESEUS_D3D9_TEXARRAY=1: 2D textures as layers of shared arrays, by class; and the bytes
+    /// the arrays take against the bytes their used layers would (the stats' memory overhead).
+    texarray: bool,
+    arrays: HashMap<(u32, u32, &'static str, u32), ArrayClass>,
+    array_bytes: (u64, u64),
+    /// Owner -> (class, chunk index) of an arrayed texture, to free its layer.
+    array_of: HashMap<u32, ((u32, u32, &'static str, u32), usize)>,
 }
 
 unsafe impl Send for Gpu {}
@@ -392,10 +413,15 @@ impl Gpu {
         );
         // Group 0 (blocks and headers) never changes: set once, the page keeps it across passes.
         rec.call(Op::SetBindGroup, &[0, bg0]);
-        let mut dummies = [0; 3];
-        for (i, (dim, layers, vdim)) in [("2d", 1, "2d"), ("2d", 6, "cube"), ("3d", 1, "3d")]
-            .into_iter()
-            .enumerate()
+        let mut dummies = [0; 4];
+        for (i, (dim, layers, vdim)) in [
+            ("2d", 1, "2d"),
+            ("2d", 6, "cube"),
+            ("3d", 1, "3d"),
+            ("2d", 1, "2d-array"),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let t = rec.create(
                 K::Texture,
@@ -454,6 +480,11 @@ impl Gpu {
             merge: host::env_var("THESEUS_D3D9_MERGE").is_some_and(|v| v == "1"),
             posfix: [1.0, 1.0, 0.0, 0.0],
             drawn: HashMap::new(),
+            used_tex: HashSet::new(),
+            texarray: host::env_var("THESEUS_D3D9_TEXARRAY").is_some_and(|v| v == "1"),
+            arrays: HashMap::new(),
+            array_bytes: (0, 0),
+            array_of: HashMap::new(),
             run: None,
         }
     }
@@ -568,6 +599,7 @@ impl Gpu {
     /// Submit what is recorded (mid-frame: the frame's buffers are full, or before a read-back).
     fn submit(&mut self) {
         self.drawn.clear();
+        self.used_tex.clear();
         self.flush_data();
         self.emit(Op::Submit, &[]);
     }
@@ -683,6 +715,37 @@ impl Gpu {
         if !block && format != "rgba8snorm" {
             usage |= TEX_USAGE_RENDER;
         }
+        if self.texarray
+            && ty == 0
+            && o.kind == Some(Kind::Texture)
+            && !render
+            && !is_depth
+            && o.usage & 0x200 == 0
+        {
+            // (Not D3DUSAGE_DYNAMIC: rewritten often, a layer would cost an array's sync.)
+            let class = (o.width.max(1), o.height.max(1), format, levels);
+            let (h, view, base, chunk) = self.array_layer(class, usage, bpt, block);
+            self.array_of.insert(owner, (class, chunk));
+            return Some(Tex {
+                h,
+                format,
+                upload,
+                bpt,
+                block,
+                ty,
+                levels,
+                width: o.width.max(1),
+                height: o.height.max(1),
+                depth: 1,
+                view,
+                filterable,
+                is_depth,
+                stencil,
+                fixup,
+                arrayed: true,
+                base,
+            });
+        }
         let (dim, layers) = match ty {
             1 => ("2d", 6),
             2 => ("3d", o.depth.max(1)),
@@ -726,17 +789,64 @@ impl Gpu {
             is_depth,
             stencil,
             fixup,
+            arrayed: false,
+            base: 0,
         })
+    }
+
+    /// A free layer of a 2D array of `class` (width, height, format, levels): (texture, view,
+    /// layer, chunk index), a new chunk (twice the last's layers, up to 64) when all are taken.
+    fn array_layer(
+        &mut self,
+        class: (u32, u32, &'static str, u32),
+        usage: u32,
+        bpt: u32,
+        block: bool,
+    ) -> (H, H, u32, usize) {
+        let (w, h, format, levels) = class;
+        let c = self.arrays.entry(class).or_default();
+        if let Some(i) = c.chunks.iter().position(|ch| !ch.3.is_empty()) {
+            let layer = c.chunks[i].3.pop().unwrap();
+            let (t, v) = (c.chunks[i].0, c.chunks[i].1);
+            self.array_bytes.1 += level_bytes(w, h, levels, bpt, block);
+            return (t, v, layer, i);
+        }
+        let cap = c.chunks.last().map_or(4, |ch| (ch.2 * 2).min(64));
+        let t = self.rec.create(
+            K::Texture,
+            &format!(
+                r#"{{"w":{w},"h":{h},"d":{cap},"levels":{levels},"format":"{format}","dim":"2d","usage":{usage},"label":"d3d9 array {w}x{h} {format}"}}"#
+            ),
+        );
+        let v = self.rec.create(
+            K::View,
+            &format!(
+                r#"{{"tex":{t},"dim":"2d-array","mip":0,"mips":{levels},"layer":0,"layers":{cap}}}"#
+            ),
+        );
+        let c = self.arrays.get_mut(&class).unwrap();
+        c.chunks.push((t, v, cap, (1..cap).rev().collect()));
+        let per = level_bytes(w, h, levels, bpt, block);
+        self.array_bytes.0 += per * cap as u64;
+        self.array_bytes.1 += per;
+        (t, v, 0, c.chunks.len() - 1)
     }
 
     /// Upload part `i` of `owner` (a level, or a cube face's level) from guest memory.
     fn upload_level(&mut self, ctx: &Context, owner: u32, i: u32, po: &Object) {
         let t = &self.textures[&owner];
         let (h, upload, bpt, block, ty, levels) = (t.h, t.upload, t.bpt, t.block, t.ty, t.levels);
+        if upload != Upload::None && self.used_tex.contains(&h) {
+            if let Some(s) = self.stats.as_mut() {
+                s.hazard_submits += 1;
+            }
+            self.submit();
+        }
+        let t = &self.textures[&owner];
         let (level, layer) = if ty == 1 {
             (i % levels, i / levels)
         } else {
-            (i, 0)
+            (i, t.base)
         };
         let (pitch, slice) = super::image_size(po.format, po.width, po.height);
         let (w, hgt) = (po.width.max(1), po.height.max(1));
@@ -793,6 +903,8 @@ impl Gpu {
         let layer = if target >= 0x8515 { layer } else { 0 };
         let t = self.texture(ctx, st, owner)?;
         let th = t.h;
+        let layer = layer + t.base;
+        self.used_tex.insert(th);
         if let Some(&v) = self.att_views.get(&(owner, level, layer)) {
             return Some((v, owner));
         }
@@ -1065,7 +1177,7 @@ impl Gpu {
         } else {
             let mut e = String::new();
             for &(slot, dim, filt) in sig {
-                let vd = ["2d", "cube", "3d"][dim as usize];
+                let vd = ["2d", "cube", "3d", "2d-array"][dim as usize];
                 let st = if filt { "float" } else { "unfilterable-float" };
                 let sm = if filt { "filtering" } else { "non-filtering" };
                 if !e.is_empty() {
@@ -1541,6 +1653,7 @@ impl Gpu {
         };
         let vertex_fog = matches!(vs_key, ModKey::Vs(..))
             || matches!(vs_key, ModKey::FfpVs(k, _) if k.fog != 0 && k.fog != 5);
+        let mut arr_mask = 0u16;
         let ps_key = match ps_obj {
             Some(obj) => {
                 let mut key = glsl::PsKey {
@@ -1560,6 +1673,10 @@ impl Gpu {
                             key.tex_types[i] = ty;
                         }
                         key.fixups[i] = self.stage_fixup(st, i);
+                        if self.arrayed_stage(ctx, st, i) {
+                            key.fixups[i] |= wgsl::ARRAYED;
+                            arr_mask |= 1 << i;
+                        }
                     }
                     if ver < 0x0200
                         && i < 8
@@ -1575,6 +1692,10 @@ impl Gpu {
                 k.common = gl::Backend::frag_common(st, vertex_fog);
                 for i in 0..k.count as usize {
                     k.stages[i].fixup = self.stage_fixup(st, i);
+                    if self.arrayed_stage(ctx, st, i) {
+                        k.stages[i].fixup |= wgsl::ARRAYED;
+                        arr_mask |= 1 << i;
+                    }
                 }
                 ModKey::FfpPs(k)
             }
@@ -1599,14 +1720,17 @@ impl Gpu {
                 continue;
             }
             let ty = tex_types[n];
+            let want_arr = arr_mask & (1 << n) != 0;
+            let dim = if want_arr { 3 } else { ty };
             let t = st.textures.get(&(n as u32)).copied().unwrap_or(0);
             let mut chosen = None;
             if t != 0 && !owners.contains(&t) {
                 let sstate = st.sampler_states[n];
                 if let Some(tx) = self.texture(ctx, st, t)
                     && tx.ty == ty
+                    && tx.arrayed == want_arr
                 {
-                    let (view, levels, filt) = (tx.view, tx.levels, tx.filterable);
+                    let (view, levels, filt, th) = (tx.view, tx.levels, tx.filterable, tx.h);
                     if dump {
                         let _ = write!(
                             tex_info,
@@ -1614,15 +1738,16 @@ impl Gpu {
                             tx.width, tx.height, tx.format, levels, tx.ty
                         );
                     }
+                    self.used_tex.insert(th);
                     let smp = self.sampler(&sstate, levels, filt);
                     chosen = Some((view, smp, filt));
                 }
             }
             let (view, smp, filt) = chosen.unwrap_or_else(|| {
                 let smp = self.sampler(&st.sampler_states[n], 1, true);
-                (self.dummies[ty as usize % 3], smp, true)
+                (self.dummies[dim as usize % 4], smp, true)
             });
-            sig.push((n as u8, ty, filt));
+            sig.push((n as u8, dim, filt));
             entries.push((view, smp));
         }
         let (bgl, layout) = self.layout(&sig);
@@ -2037,6 +2162,15 @@ impl Gpu {
         let _ = wide;
     }
 
+    /// Whether stage `i`'s texture is a layer of an array (THESEUS_D3D9_TEXARRAY).
+    fn arrayed_stage(&mut self, ctx: &Context, st: &mut State, i: usize) -> bool {
+        if !self.texarray {
+            return false;
+        }
+        let t = st.textures.get(&(i as u32)).copied().unwrap_or(0);
+        t != 0 && self.texture(ctx, st, t).is_some_and(|x| x.arrayed)
+    }
+
     /// The shader fixup for stage `i`'s texture (X8R8G8B8 reads alpha 1; others as GL).
     fn stage_fixup(&self, st: &State, i: usize) -> u8 {
         let t = st.textures.get(&(i as u32)).copied().unwrap_or(0);
@@ -2169,6 +2303,25 @@ impl Gpu {
         b[0] = f4([(r[rs::ALPHAREF] & 255) as f32, 0.0, 0.0, 0.0]);
         b[1] = f4(gl::color(r[rs::FOGCOLOR]));
         b[2] = f4(fog_param(st));
+        // Array layers of the samplers' textures (THESEUS_D3D9_TEXARRAY; wgsl::layer).
+        let row = match key {
+            ModKey::Ps(..) => Some(wgsl::PS_LAYERS as usize),
+            ModKey::FfpPs(..) => Some(ffp_wgsl::ps::LAYERS as usize),
+            _ => None,
+        };
+        if let Some(row) = row
+            && self.texarray
+        {
+            for n in 0..16usize {
+                let t = st.textures.get(&(n as u32)).copied().unwrap_or(0);
+                if let Some(tx) = self.textures.get(&t)
+                    && tx.arrayed
+                    && row + n / 4 < b.len()
+                {
+                    b[row + n / 4][n % 4] = tx.base;
+                }
+            }
+        }
         let bump = |b: &mut Vec<[u32; 4]>, at: usize| {
             for (i, s) in st.stage_states.iter().take(8).enumerate() {
                 b[at + i] = [
@@ -2245,6 +2398,17 @@ impl Gpu {
             (words * 4) as f64 / n / 1024.0,
             (now - s.since) as f64 / n / 1e6,
         );
+        if self.texarray {
+            let (all, used) = self.array_bytes;
+            log::info!(
+                "d3d9 WebGPU texture arrays: {} classes, {} chunks, {:.1} MB allocated for {:.1} MB of layers in use ({:.1} MB overhead)",
+                self.arrays.len(),
+                self.arrays.values().map(|c| c.chunks.len()).sum::<usize>(),
+                all as f64 / 1048576.0,
+                used as f64 / 1048576.0,
+                (all - used) as f64 / 1048576.0,
+            );
+        }
         *s = Stats {
             since: now,
             ..Default::default()
@@ -2271,6 +2435,20 @@ fn fog_param(st: &State) -> [f32; 4] {
     [fs, fe, fd, inv]
 }
 
+/// The bytes of a 2D texture's levels.
+fn level_bytes(w: u32, h: u32, levels: u32, bpt: u32, block: bool) -> u64 {
+    (0..levels)
+        .map(|l| {
+            let (lw, lh) = ((w >> l).max(1), (h >> l).max(1));
+            if block {
+                (lw.div_ceil(4) * lh.div_ceil(4) * bpt) as u64
+            } else {
+                (lw * lh * bpt) as u64
+            }
+        })
+        .sum()
+}
+
 fn words_bytes(w: &[[u32; 4]]) -> &[u8] {
     // Safety: plain words.
     unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 16) }
@@ -2293,6 +2471,30 @@ impl Backend for WebGpu {
             g.decls.remove(&this);
             g.vs_dcls.remove(&this);
             if let Some(t) = g.textures.remove(&this) {
+                if t.arrayed {
+                    // A layer of a shared array: free it (the array and its view stay).
+                    if let Some((class, i)) = g.array_of.remove(&this)
+                        && let Some(c) = g.arrays.get_mut(&class)
+                    {
+                        c.chunks[i].3.push(t.base);
+                        g.array_bytes.1 -= level_bytes(t.width, t.height, t.levels, t.bpt, t.block);
+                    }
+                    // Views of its layer drawn into (StretchRect): dropped with their bind groups.
+                    let mut dead = Vec::new();
+                    g.att_views.retain(|k, v| {
+                        if k.0 == this {
+                            dead.push(*v);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    for v in dead {
+                        g.emit(Op::Destroy, &[v]);
+                    }
+                    g.cur.targets = None;
+                    return;
+                }
                 let mut dead = vec![t.view];
                 g.att_views.retain(|k, v| {
                     if k.0 == this {
@@ -2519,12 +2721,12 @@ impl Backend for WebGpu {
                     &[
                         st_.h,
                         sp.2,
-                        layer(sp.1),
+                        layer(sp.1) + st_.base,
                         s[0].max(0) as u32,
                         s[1].max(0) as u32,
                         dt.h,
                         dp.2,
-                        layer(dp.1),
+                        layer(dp.1) + dt.base,
                         d[0].max(0) as u32,
                         d[1].max(0) as u32,
                         (s[2] - s[0]).max(0) as u32,
@@ -2563,7 +2765,7 @@ impl Backend for WebGpu {
                 return None;
             }
             let (h, f) = (t.h, t.format);
-            let layer = if target >= 0x8515 { target - 0x8515 } else { 0 };
+            let layer = if target >= 0x8515 { target - 0x8515 } else { 0 } + t.base;
             g.submit();
             g.emit(
                 Op::ReadTexture,
