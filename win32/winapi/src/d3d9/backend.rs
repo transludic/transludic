@@ -321,6 +321,9 @@ struct Stats {
     dxt: (u64, u64, u64),
     /// Time spent in the backend (GL calls natively; recording them on the web).
     backend_ns: u64,
+    /// Uploads per texture (owner): levels, bytes, and the first level's size and format, for
+    /// finding what is uploaded again and again.
+    by_tex: HashMap<u32, (u32, u64, u32, u32, u32)>,
     /// When the report period started.
     since: u64,
 }
@@ -502,6 +505,14 @@ impl Backend {
             s.dxt.1 as f64 / 1048576.0,
             s.dxt.2 as f64 / 1e6,
         );
+        let mut top: Vec<_> = s.by_tex.iter().collect();
+        top.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
+        for (owner, (n, b, w, h, f)) in top.into_iter().take(8) {
+            log::info!(
+                "d3d9 stats:   texture {owner:#x} {w}x{h} format {f:#x}: {n} levels uploaded, {:.1} MB",
+                *b as f64 / 1048576.0
+            );
+        }
         *s = Stats {
             since: now,
             ..Default::default()
@@ -1076,6 +1087,11 @@ impl Backend {
                 }
                 if let Some(s) = self.stats.as_mut() {
                     // Nothing to convert (recording can wait for the page: not counted).
+                    let e = s
+                        .by_tex
+                        .entry(owner)
+                        .or_insert((0, 0, po.width, po.height, po.format));
+                    (e.0, e.1) = (e.0 + 1, e.1 + slice as u64);
                     s.tex_uploads += 1;
                     s.tex_bytes += slice as u64;
                     s.dxt = (s.dxt.0 + 1, s.dxt.1 + slice as u64, s.dxt.2);
@@ -1132,6 +1148,11 @@ impl Backend {
                 st.uploaded.push((*part, frame));
             }
             if let (Some(s), Some(ns)) = (self.stats.as_mut(), converted) {
+                let e = s
+                    .by_tex
+                    .entry(owner)
+                    .or_insert((0, 0, po.width, po.height, po.format));
+                (e.0, e.1) = (e.0 + 1, e.1 + all.len() as u64);
                 s.tex_uploads += 1;
                 s.tex_bytes += all.len() as u64;
                 s.tex_ns += ns;
@@ -1194,8 +1215,8 @@ impl Backend {
                 let tex = self.fitted_depth(owner, internal, rt)?;
                 atts.push((att, TEXTURE_2D, tex, 0));
             } else {
-            atts.push((att, target, tex, level));
-        }
+                atts.push((att, target, tex, level));
+            }
         }
         let size = size?;
         if let Some(&f) = self.fbos.get(&key) {
