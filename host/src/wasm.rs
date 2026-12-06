@@ -532,7 +532,12 @@ impl Host {
         while busy.load(Ordering::Acquire) != 0 {
             #[cfg(feature = "wasm_worker")]
             unsafe {
-                std::arch::wasm32::memory_atomic_wait32(busy.as_ptr() as *mut i32, 1, -1);
+                // Bounded, and the flag looked at again: a missed notify costs a second at most.
+                std::arch::wasm32::memory_atomic_wait32(
+                    busy.as_ptr() as *mut i32,
+                    1,
+                    1_000_000_000,
+                );
             }
             #[cfg(not(feature = "wasm_worker"))]
             unimplemented!("synchronous blocking requires worker mode");
@@ -948,13 +953,28 @@ impl WebHostSendChannel {
             // it's there; taken for the answer, a file read failed ("no such file") and the
             // page's late answer landed in a stack frame that was gone. So: wait until it is.
             let first = unsafe { &*(buf.as_ptr() as *const std::sync::atomic::AtomicI32) };
+            // Each wait is bounded (1 s) and the word looked at again, so an answer whose notify
+            // went missing is still seen; a call the page hasn't answered in 10 s is logged once
+            // (a stall report then says what the program waits for).
             let mut early = 0;
+            let mut told = false;
             while first.load(Ordering::Acquire) == 0 {
-                unsafe {
-                    std::arch::wasm32::memory_atomic_wait32(buf.as_ptr() as *mut _, 0, -1);
-                }
+                let r = unsafe {
+                    std::arch::wasm32::memory_atomic_wait32(
+                        buf.as_ptr() as *mut _,
+                        0,
+                        1_000_000_000,
+                    )
+                };
                 if first.load(Ordering::Acquire) == 0 {
-                    early += 1;
+                    // 2: timed out (not a wake).
+                    if r != 2 {
+                        early += 1;
+                    } else if !told && now_ms() - start > 10_000.0 {
+                        told = true;
+                        let text = format!("host: {msg}: no answer from the page in 10 s\n");
+                        self.console_write(text.as_bytes());
+                    }
                 }
             }
             if early > 0 {

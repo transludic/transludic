@@ -42,10 +42,18 @@ const MEM_BYTES_NO_STORAGE = 256 << 20;
  * without an HTTP answer (a dropped connection, the COOP/COEP service worker stopped mid-response):
  * one lost read of a game file ends the game (Unreal Tournament's loader stops at a short read).
  * So is a server error (5xx); another HTTP error status is returned as is. */
+/** How long one attempt at a fetch may take, headers and body (ms; ?fetchtimeout=ms). A request
+ * the server or the browser never answers (seen in Chrome: a Range request to the dev server
+ * still pending two minutes later, under load) would otherwise hold the program's read, and
+ * the program, for good. Pieces are at most a few MB. */
+const FETCH_TIMEOUT_MS = Number(new URLSearchParams(location.search).get("fetchtimeout") ?? 20000);
+
 async function fetchRetried(url: string, init: RequestInit): Promise<{ status: number; data?: ArrayBuffer }> {
   for (let attempt = 1; ; attempt++) {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(new Error(`no answer in ${FETCH_TIMEOUT_MS} ms`)), FETCH_TIMEOUT_MS);
     try {
-      const response = await fetch(url, init);
+      const response = await fetch(url, { ...init, signal: abort.signal });
       if (response.status >= 500 && attempt < 5) throw new Error(`HTTP ${response.status}`);
       if (!response.ok) return { status: response.status };
       return { status: response.status, data: await response.arrayBuffer() };
@@ -53,6 +61,8 @@ async function fetchRetried(url: string, init: RequestInit): Promise<{ status: n
       if (attempt === 5) throw e;
       console.log(`fetch ${url}: ${e}; trying again`);
       await new Promise((ok) => setTimeout(ok, 250 * 2 ** attempt));
+    } finally {
+      clearTimeout(timer);
     }
   }
 }
