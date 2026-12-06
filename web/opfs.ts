@@ -173,6 +173,57 @@ export class ProgramFiles {
     return ok;
   }
 
+  /** The pieces of the server's files read, in the order first read: [path, chunk] (-1: the whole
+   * file). A run's list is a program's working set (`<tree>-workset.json`, prefetched at start). */
+  private touched = new Map<string, [string, number]>();
+
+  workset(): [string, number][] {
+    return [...this.touched.values()];
+  }
+
+  private touch(path: string, n: number) {
+    const k = `${path}\u0000${n}`;
+    if (!this.touched.has(k)) this.touched.set(k, [path, n]);
+  }
+
+  /** Download the pieces of a working set that aren't here yet, a few at a time, before the
+   * program needs them: [path, chunk] as workset() lists them. */
+  async prefetch(list: [string, number][], progress: (have: number, total: number) => void): Promise<void> {
+    type Piece = [string, { size: number; hash?: string }, string, number | undefined, number];
+    const todo: Piece[] = [];
+    let total = 0, have = 0;
+    for (const [path, n] of list) {
+      const entry = this.index.get(path);
+      if (!entry?.hash || this.written.has(path)) continue;
+      const piece: Piece = n < 0 || entry.size < CHUNKED
+        ? [path, entry, entry.hash, undefined, entry.size]
+        : [path, entry, `${entry.hash}.${n}`, n * CHUNK, Math.min(CHUNK, entry.size - n * CHUNK)];
+      if (todo.some((t) => t[2] === piece[2])) continue;
+      total += piece[4];
+      todo.push(piece);
+    }
+    let last = 0, next = 0;
+    const lanes = Array.from({ length: 6 }, async () => {
+      while (next < todo.length) {
+        const [path, entry, name, offset, size] = todo[next++]!;
+        try {
+          if (!this.open.has(name) && !this.mem.has(name) && (await this.cachedSize(name)) !== size) {
+            await this.fetchStored(path, entry, name, offset, size);
+          }
+        } catch (e) {
+          console.warn(`prefetch ${path}: ${e}`);
+        }
+        have += size;
+        if (performance.now() - last > 200) {
+          last = performance.now();
+          progress(have, total);
+        }
+      }
+    });
+    await Promise.all(lanes);
+    progress(have, total);
+  }
+
   private async readInto(path: string, into: Uint8Array, offset: number): Promise<boolean> {
     this.stats.reads++;
     const end = offset + into.length;
@@ -199,6 +250,7 @@ export class ProgramFiles {
       return true;
     }
     if (entry.size < CHUNKED) {
+      this.touch(path, -1);
       // Whole: one request, then every read of it is local.
       if (await this.readLocal(entry.hash, entry.size, into, offset)) return true;
       this.netWait = true;
@@ -213,6 +265,7 @@ export class ProgramFiles {
       const size = Math.min(CHUNK, entry.size - n * CHUNK);
       const piece = into.subarray(at - offset, Math.min(end, n * CHUNK + size) - offset);
       const from = at - n * CHUNK;
+      this.touch(path, n);
       if (!(await this.readLocal(`${entry.hash}.${n}`, size, piece, from))) {
         this.netWait = true;
         const data = await this.fetchPiece(path, entry, `${entry.hash}.${n}`, n * CHUNK, size);

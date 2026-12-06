@@ -26,6 +26,74 @@ export const MAGIC = 0x55475057;
  * ("Requested allocation size ... is smaller than the image requires") and lost the device. */
 const PAD = new URLSearchParams(location.search).has("gpupad");
 
+/** A 53-bit hash of a string (cyrb53). */
+function hash53(str: string, seed = 0): number {
+  let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+}
+
+/** The pipeline cache's file in OPFS: webgpu/<program>.json (none: ?nopipecache). */
+const CACHE_NAME = (() => {
+  const q = new URLSearchParams(location.search);
+  if (q.has("nopipecache")) return undefined;
+  return `${(q.get("exe") ?? "program").replace(/[^\w-]/g, "_")}.json`;
+})();
+
+async function cacheDir() {
+  const root = await (navigator.storage as any).getDirectory();
+  return root.getDirectoryHandle("webgpu", { create: true });
+}
+
+/** For tools: this browser's pipeline list (webgpu/<exe>.json). */
+(globalThis as any).__pipelineCache = () => readCache();
+
+async function readCache(): Promise<string | undefined> {
+  if (!CACHE_NAME) return undefined;
+  const f = await (await (await cacheDir()).getFileHandle(CACHE_NAME)).getFile();
+  return f.text();
+}
+
+async function writeCache(text: string): Promise<void> {
+  const h = await (await cacheDir()).getFileHandle(CACHE_NAME!, { create: true });
+  const w = await h.createWritable();
+  await w.write(text);
+  await w.close();
+}
+
+/** A render pipeline's descriptor from the backend's (wgpu/mod.rs Gpu::pipeline). */
+function pipelineDesc(d: any, layout: any, vs: any, fs: any): any {
+  const ds = d.depth;
+  const face = (x: string[]) => ({ compare: x[0], failOp: x[1], depthFailOp: x[2], passOp: x[3] });
+  const hasStencil = ds && ds.format.includes("stencil");
+  return {
+    layout,
+    vertex: {
+      module: vs, entryPoint: "main",
+      buffers: d.buffers.map((b: any) => ({ arrayStride: b.stride, attributes: b.attrs.map((a: any[]) => ({ shaderLocation: a[0], format: a[1], offset: a[2] })) })),
+    },
+    fragment: {
+      module: fs, entryPoint: "main",
+      targets: d.targets.map((t: any) => t && {
+        format: t.format, writeMask: t.mask,
+        blend: t.blend ? { color: { operation: t.blend[0], srcFactor: t.blend[1], dstFactor: t.blend[2] }, alpha: { operation: t.blend[3], srcFactor: t.blend[4], dstFactor: t.blend[5] } } : undefined,
+      }),
+    },
+    primitive: { topology: d.topology, stripIndexFormat: d.strip, frontFace: "cw", cullMode: d.cull },
+    depthStencil: ds ? {
+      format: ds.format, depthWriteEnabled: ds.write, depthCompare: ds.compare,
+      depthBias: ds.bias, depthBiasSlopeScale: ds.slope,
+      ...(hasStencil ? { stencilFront: face(ds.front), stencilBack: face(ds.back), stencilReadMask: ds.rmask, stencilWriteMask: ds.wmask } : {}),
+    } : undefined,
+  };
+}
+
 /** ?gpudump=<frame> (debugging): every pass's first color target at the end of the pass, during
  * that frame, as PNG data URLs in `window.__gpudump` (`window.__gpudumpDone` once all are in). */
 const DUMP = Number(new URLSearchParams(location.search).get("gpudump") ?? 0);
@@ -158,6 +226,7 @@ export class WebGPUPlayer {
     this.format = (navigator as any).gpu.getPreferredCanvasFormat();
     this.ctx.configure({ device, format: this.format, alphaMode: "opaque" });
     this.queue = device.queue;
+    this.warm();
     device.lost?.then(() => this.log(`WebGPU: at loss: ${this.made[0]} buffers, ${this.made[1]} textures made, ${this.allocated >> 20} MB; ${this.presented} frames`));
     device.addEventListener("uncapturederror", (e: any) => {
       if (++this.errors <= 30) this.log(`WebGPU error: ${e.error.message}`);
@@ -394,12 +463,116 @@ export class WebGPUPlayer {
     return b;
   }
 
+  // ---- Pipelines made in earlier runs (THE pipeline cache): compiling one on first use stalled
+  // frames for up to seconds on the iPad. Each pipeline made is recorded, by its descriptor with
+  // shaders and layouts by content, in OPFS (webgpu/<program>.json, written now and then); the
+  // next run creates them all asynchronously at start, and the program's own requests find them.
+  private codes = new Map<string, string>();
+  private warmModules = new Map<number, any>();
+  private warmPipelines = new Map<string, any>();
+  private seenPipelines = new Set<string>();
+  private layouts = new Map<string, any>();
+  private saveTimer: any;
+  pipeStats = { made: 0, warm: 0, ms: 0, frameMade: 0, warmed: 0 };
+
+  private bindGroupLayout(entries: any[], label?: string) {
+    const canon = `B${JSON.stringify(entries)}`;
+    let o = this.layouts.get(canon);
+    if (o) return o;
+    o = this.device.createBindGroupLayout({
+      label,
+      entries: entries.map((e: any[]) => {
+        const [binding, type, vis] = e;
+        if (type === "storage") return { binding, visibility: vis, buffer: { type: "read-only-storage" } };
+        if (type === "texture") return { binding, visibility: vis, texture: { viewDimension: e[3], sampleType: e[4] } };
+        return { binding, visibility: vis, sampler: { type: e[3] } };
+      }),
+    });
+    o.__canon = canon;
+    this.layouts.set(canon, o);
+    return o;
+  }
+
+  private pipelineLayout(groups: string[]) {
+    const canon = `L${JSON.stringify(groups)}`;
+    let o = this.layouts.get(canon);
+    if (o) return o;
+    o = this.device.createPipelineLayout({ bindGroupLayouts: groups.map((g) => this.bindGroupLayout(JSON.parse(g.slice(1)))) });
+    o.__canon = canon;
+    o.__n = groups.length;
+    this.layouts.set(canon, o);
+    return o;
+  }
+
+  private saveSoon() {
+    if (this.saveTimer || !CACHE_NAME) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = undefined;
+      const modules: Record<string, string> = {};
+      const pipelines = [...this.seenPipelines];
+      for (const k of pipelines) {
+        const d = JSON.parse(k);
+        modules[d.vs] = this.codes.get(d.vs)!;
+        modules[d.fs] = this.codes.get(d.fs)!;
+      }
+      writeCache(JSON.stringify({ v: 1, modules, pipelines })).catch(() => {});
+    }, 5000);
+  }
+
+  /** Create the pipelines an earlier run made (asynchronously; each is used once it's ready). */
+  async warm(): Promise<void> {
+    // This browser's own list, else one shipped beside the page (`<exe>-pipelines.json`, a
+    // recorded run's list: the first visit warms them too).
+    let text = await readCache().catch(() => undefined);
+    if (!text && CACHE_NAME) {
+      text = await fetch(`./${CACHE_NAME.replace(/\.json$/, "")}-pipelines.json`, { cache: "no-store" })
+        .then((r) => (r.ok && (r.headers.get("Content-Type") ?? "").includes("json") ? r.text() : undefined))
+        .catch(() => undefined);
+    }
+    if (!text) return;
+    let c: { v: number; modules: Record<string, string>; pipelines: string[] };
+    try {
+      c = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (c.v !== 1) return;
+    const mods = new Map<string, any>();
+    for (const [canon, code] of Object.entries(c.modules)) {
+      if (!code) continue;
+      const m = this.device.createShaderModule({ code });
+      m.__canon = canon;
+      mods.set(canon, m);
+      this.warmModules.set(Number(canon.slice(1)), m);
+      this.codes.set(canon, code);
+    }
+    const t0 = performance.now();
+    await Promise.all(c.pipelines.map(async (key) => {
+      const d = JSON.parse(key);
+      const vs = mods.get(d.vs), fs = mods.get(d.fs);
+      if (!vs || !fs || this.warmPipelines.has(key)) return;
+      const layout = this.pipelineLayout(JSON.parse(d.layout.slice(1)));
+      try {
+        const pl = await this.device.createRenderPipelineAsync(pipelineDesc(d, layout, vs, fs));
+        pl.__n = layout.__n;
+        if (!this.warmPipelines.has(key)) this.warmPipelines.set(key, pl);
+        this.seenPipelines.add(key);
+        this.pipeStats.warmed++;
+      } catch {
+        // (Not valid any more: made, and reported, on use.)
+      }
+    }));
+    this.log(`WebGPU: ${this.pipeStats.warmed} of ${c.pipelines.length} pipelines from earlier runs made in ${(performance.now() - t0).toFixed(0)} ms`);
+  }
+
   private create(h: number, kind: number, d: any) {
     const dev = this.device;
     let o: any;
     switch (kind) {
       case 1: { // shader
-        o = dev.createShaderModule({ code: d.code, label: d.label });
+        o = this.warmModules.get(hash53(d.code)) ?? dev.createShaderModule({ code: d.code, label: d.label });
+        o.__canon = `S${hash53(d.code)}`;
+        this.codes.set(o.__canon, d.code);
         o.getCompilationInfo?.().catch(() => ({ messages: [] })).then((info: any) => {
           const errs = info.messages.filter((m: any) => m.type === "error");
           if (errs.length) {
@@ -411,48 +584,32 @@ export class WebGPUPlayer {
         });
         break;
       }
-      case 2: { // bind group layout
-        o = dev.createBindGroupLayout({
-          label: d.label,
-          entries: d.entries.map((e: any[]) => {
-            const [binding, type, vis] = e;
-            if (type === "storage") return { binding, visibility: vis, buffer: { type: "read-only-storage" } };
-            if (type === "texture") return { binding, visibility: vis, texture: { viewDimension: e[3], sampleType: e[4] } };
-            return { binding, visibility: vis, sampler: { type: e[3] } };
-          }),
-        });
+      case 2: // bind group layout
+        o = this.bindGroupLayout(d.entries, d.label);
         break;
-      }
       case 3: // pipeline layout
-        o = dev.createPipelineLayout({ bindGroupLayouts: d.groups.map((g: number) => this.objs[g]) });
-        o.__n = d.groups.length;
+        o = this.pipelineLayout(d.groups.map((g: number) => this.objs[g].__canon));
         break;
       case 4: { // render pipeline
-        const ds = d.depth;
-        const face = (x: string[]) => ({ compare: x[0], failOp: x[1], depthFailOp: x[2], passOp: x[3] });
-        const hasStencil = ds && ds.format.includes("stencil");
+        const layout = this.objs[d.layout], vs = this.objs[d.vs], fs = this.objs[d.fs];
+        // Made before (a pipeline cache of an earlier run, warmed at start): no compile now.
+        const key = JSON.stringify({ ...d, layout: layout.__canon, vs: vs.__canon, fs: fs.__canon, label: undefined });
+        const warm = this.warmPipelines.get(key);
+        if (warm) {
+          o = warm;
+          this.pipeStats.warm++;
+          break;
+        }
+        const t0 = performance.now();
         dev.pushErrorScope("validation");
-        o = dev.createRenderPipeline({
-          layout: this.objs[d.layout],
-          vertex: {
-            module: this.objs[d.vs], entryPoint: "main",
-            buffers: d.buffers.map((b: any) => ({ arrayStride: b.stride, attributes: b.attrs.map((a: any[]) => ({ shaderLocation: a[0], format: a[1], offset: a[2] })) })),
-          },
-          fragment: {
-            module: this.objs[d.fs], entryPoint: "main",
-            targets: d.targets.map((t: any) => t && {
-              format: t.format, writeMask: t.mask,
-              blend: t.blend ? { color: { operation: t.blend[0], srcFactor: t.blend[1], dstFactor: t.blend[2] }, alpha: { operation: t.blend[3], srcFactor: t.blend[4], dstFactor: t.blend[5] } } : undefined,
-            }),
-          },
-          primitive: { topology: d.topology, stripIndexFormat: d.strip, frontFace: "cw", cullMode: d.cull },
-          depthStencil: ds ? {
-            format: ds.format, depthWriteEnabled: ds.write, depthCompare: ds.compare,
-            depthBias: ds.bias, depthBiasSlopeScale: ds.slope,
-            ...(hasStencil ? { stencilFront: face(ds.front), stencilBack: face(ds.back), stencilReadMask: ds.rmask, stencilWriteMask: ds.wmask } : {}),
-          } : undefined,
-        });
-        o.__n = this.objs[d.layout].__n;
+        o = dev.createRenderPipeline(pipelineDesc(d, layout, vs, fs));
+        o.__n = layout.__n;
+        this.pipeStats.made++;
+        this.pipeStats.frameMade++;
+        this.pipeStats.ms += performance.now() - t0;
+        this.seenPipelines.add(key);
+        this.warmPipelines.set(key, o);
+        this.saveSoon();
         // An invalid pipeline would fail the whole frame's commands: its draws are skipped once
         // that's known (a frame or so later).
         {
@@ -460,6 +617,8 @@ export class WebGPUPlayer {
           dev.popErrorScope().then((e: any) => {
             if (!e) return;
             pl.__bad = true;
+            this.seenPipelines.delete(key);
+            this.warmPipelines.delete(key);
             this.log(`WebGPU: pipeline ${d.vs}/${d.fs} invalid, its draws skipped: ${e.message.split("\n")[0]}`);
           });
         }

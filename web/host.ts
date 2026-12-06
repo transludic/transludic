@@ -1075,6 +1075,13 @@ class Host implements exe.WasmHost {
         done();
       }
       if (frame) this.telemetry?.frame(now - start, workerMs);
+      // Pipelines compiled during a frame (not found among the ones warmed from earlier runs):
+      // each can stall the frame (webgpu.ts).
+      if (frame && this.webgpu?.pipeStats.frameMade) {
+        const ps = this.webgpu.pipeStats;
+        this.telemetry?.sample({ kind: "pipelines", made: ps.frameMade, total: ps.made, warm: ps.warm, warmed: ps.warmed, ms: Math.round(ps.ms), frameMs: Math.round(now - start) });
+        ps.frameMade = 0;
+      }
       if (frame) this.renderStats.workerMs += workerMs ?? 0;
       if (frame) this.onFrame?.(workerMs);
       // For test harnesses: GL frames run (renderStats counts 2D ones).
@@ -1085,7 +1092,9 @@ class Host implements exe.WasmHost {
         if (frame && ++this.glStats.frames === 100) {
           const w = this.webgl ?? this.webgpu;
           const tex = this.webgl?.texStats;
+          const ps = this.webgpu?.pipeStats;
           const per = (w ? `, ${Math.round(w.commands / 100)} commands and ${Math.round(w.draws / 100)} draws per frame` : "") +
+            (ps ? `; pipelines: ${ps.made} compiled (${ps.ms.toFixed(0)} ms), ${ps.warm} found warmed (${ps.warmed} warmed)` : "") +
             (tex ? `; texture uploads so far: ${tex.calls}, ${(tex.bytes / 2 ** 20).toFixed(1)} MB in ${tex.ms.toFixed(0)} ms` +
               ` (compressed: ${tex.compressed.calls}, ${(tex.compressed.bytes / 2 ** 20).toFixed(1)} MB in ${tex.compressed.ms.toFixed(1)} ms)` : "");
           if (w) w.commands = w.draws = 0;
@@ -1516,10 +1525,13 @@ async function main() {
   let io: MessagePort | undefined;
   let ioClient: IoClient | undefined;
   let ioWorker: Worker | undefined;
+  let prefetchShown = 0;
   if (program.files) {
     const { index, base, discard = [] } = program.files;
     ioWorker = new Worker(new URL("./io.js", import.meta.url), { type: "module" });
     ioClient = new IoClient(ioWorker);
+    // For tools (recording a working set): the file worker's requests (io.ts IoRequest).
+    (globalThis as any).__ioRequest = (op: string) => ioClient!.request({ op } as any);
     files = await new Promise<[string, number][]>((ready, fail) => {
       ioWorker.onmessage = (e) => {
         const m = e.data;
@@ -1529,6 +1541,15 @@ async function main() {
         else if (m.stats) {
           (globalThis as any).fileStats = m.stats;
           start?.fileBytes(m.stats.fetched, m.stats.inflight);
+        }
+        else if (m.prefetch) {
+          // The working set downloading before the program starts (io.ts).
+          const { have, total } = m.prefetch;
+          const now = performance.now();
+          if (have === total || now - prefetchShown > 2000) {
+            prefetchShown = now;
+            host.console_write(`Downloading the game's working set: ${(have / 2 ** 20).toFixed(0)} of ${(total / 2 ** 20).toFixed(0)} MB\n`);
+          }
         }
         else if (m.reply !== undefined || m.offline) ioClient!.answer(m);
         // Ask the browser not to clear the saves when it needs space (Safari may decline).
