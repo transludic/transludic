@@ -163,6 +163,21 @@ fn others_queued() -> bool {
 }
 
 fn acquire() {
+    loop {
+        acquire_turn();
+        // A thread another one suspended (SuspendThread) runs no further until it's resumed:
+        // it stops where it takes the turn back, the next point after which it would run.
+        if !crate::kernel32::self_suspended() {
+            return;
+        }
+        let seen = *SIGNALS.lock().unwrap();
+        release();
+        let signals = SIGNALS.lock().unwrap();
+        drop(SIGNALED.wait_while(signals, |s| *s == seen).unwrap());
+    }
+}
+
+fn acquire_turn() {
     HANDOVERS.fetch_add(1, Ordering::Relaxed);
     let mut turn = TURN.lock().unwrap();
     let ticket = turn.next;
@@ -172,6 +187,16 @@ fn acquire() {
         turn = PASSED.wait(turn).unwrap();
     }
     WAITING.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// The calling thread suspended itself (SuspendThread of its own handle): hand the turn over
+/// until another thread resumes it.
+pub fn hold_suspended() {
+    if !threaded() || parked::on() {
+        return;
+    }
+    release();
+    acquire();
 }
 
 fn release() {

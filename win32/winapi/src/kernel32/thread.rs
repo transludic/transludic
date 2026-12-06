@@ -82,6 +82,9 @@ impl kernel32::State {
         let thread_id = self.next_thread_id;
         self.next_thread_id += 1;
         let handle = self.objects.add(Object::thread(thread_id, suspended));
+        if suspended {
+            SUSPENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         #[allow(unused_mut)]
         let mut cpu = runtime::CPU::default();
         #[cfg(feature = "x64")]
@@ -471,24 +474,48 @@ pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
         _ => return u32::MAX,
     };
     if prev == 1 {
+        SUSPENDED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         crate::gil::signal();
     }
     prev
 }
 
-/// Only a thread that hasn't started yet can be held back (its count goes up); one already
-/// running isn't stopped (threads switch only where they block). Returns the previous count.
+/// Threads with a suspend count above 0: none, the common case, costs one load per hand-over.
+static SUSPENDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the calling thread is suspended (gil.rs holds it when it takes the turn back).
+pub fn self_suspended() -> bool {
+    if SUSPENDED.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let Some(id) = crate::crash::thread_id() else {
+        return false;
+    };
+    kernel32::lock()
+        .objects
+        .iter()
+        .any(|(_, o)| matches!(o, Object::Thread(t) if t.id == id && t.suspend > 0))
+}
+
+/// The count goes up. Threads take turns (gil.rs), so another thread isn't running now: it
+/// stays where it is (in a wait, or waiting for its turn) until ResumeThread brings the count
+/// back to 0. A thread suspending itself hands the turn over now. Returns the previous count.
+/// (The Dark Engine's worker threads suspend themselves when told to stop.)
 #[win32_derive::dllexport]
 pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
-    match kernel32::lock().objects.get_mut(hThread) {
+    let (prev, own) = match kernel32::lock().objects.get_mut(hThread) {
         Some(Object::Thread(t)) => {
-            if t.id != ctx.thread_id && t.suspend == 0 {
-                log::warn!("SuspendThread({hThread:?}): a running thread isn't stopped");
-            }
             let prev = t.suspend;
             t.suspend += 1;
-            prev
+            (prev, t.id == ctx.thread_id)
         }
-        _ => u32::MAX,
+        _ => return u32::MAX,
+    };
+    if prev == 0 {
+        SUSPENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    if own {
+        crate::gil::hold_suspended();
+    }
+    prev
 }
