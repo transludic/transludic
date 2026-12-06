@@ -553,7 +553,11 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     }
     let outer = stats::on() && {
         let regs = &ctx.cpu.regs;
-        let read = |a: u32| ctx.memory.read::<u32>(a);
+        // ebp needn't be a frame pointer: read only inside guest memory (0 otherwise).
+        let read = |a: u32| {
+            let inside = (crate::memory::fold(a) as usize + 4) <= ctx.memory.bytes.len();
+            if inside { ctx.memory.read::<u32>(a) } else { 0 }
+        };
         stats::enter((pc, read(regs.esp), read(regs.ebp.wrapping_add(4))))
     };
     ctx.depth += 1;
