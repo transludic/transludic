@@ -368,8 +368,22 @@ export function holdOrdersOn(): boolean {
     return true;
   }
 }
+/** When a held finger right-clicks (host.ts Program.holdRight): the ⋯ menu's choice for this
+ * program ("Hold to right-click: at once / on lift"), else the program's own (`fallback`). */
+const holdRightKey = (program: string) => `theseus-hold-right-${program}`;
+export function holdRightChoice(program: string, fallback: "now" | "lift"): "now" | "lift" {
+  try {
+    const v = localStorage.getItem(holdRightKey(program));
+    if (v === "now" || v === "lift") return v;
+  } catch {}
+  return fallback;
+}
 /** Sent on window when a touch setting changes in the ⋯ menu. */
 const SETTINGS_EVENT = "theseus-touch-settings";
+/** Calls `f` whenever a touch setting changes in the ⋯ menu. */
+export function onTouchSettings(f: () => void) {
+  window.addEventListener(SETTINGS_EVENT, f);
+}
 
 /** The acceleration curve on look drags: a slow finger turns less per pixel (fine aim), a fast
  * swipe more (quick turns). The gain is sqrt(v / LOOK_CURVE_V) of the finger's speed v (page px
@@ -1482,9 +1496,10 @@ function tapGame(at: [number, number], pointerId: number) {
 
 /** The touch controls' settings for the page's menu (menu.ts), for a program's layout (if it has
  * one): Look speed (a layout that looks), Stick: strafe / turn (a stick with turn keys), Floating
- * stick; and Long-press orders, for a program whose held finger right-clicks (host.ts
- * Program.holdRight, "now" or "lift"). None of these: undefined. */
-export function touchSettings(layout: TouchLayout | undefined, holdRight?: "now" | "lift"): HTMLElement | undefined {
+ * stick; and for a program whose held finger right-clicks (host.ts Program.holdRight, its own
+ * "now" or "lift"), Long-press orders and Hold to right-click: at once / on lift (kept per
+ * program, `program`). None of these: undefined. */
+export function touchSettings(layout: TouchLayout | undefined, holdRight?: "now" | "lift", program = ""): HTMLElement | undefined {
   layout ??= { buttons: [] };
   const wrap = document.createElement("div");
   if (layout.look) wrap.append(lookSlider());
@@ -1492,6 +1507,8 @@ export function touchSettings(layout: TouchLayout | undefined, holdRight?: "now"
   if (holdRight) {
     const on = holdRight === "lift" ? "On (hold a finger still, lift: right click)" : "On (hold a finger still: right click)";
     wrap.append(choice("Long-press orders", HOLD_ORDERS_KEY, [["1", on], ["0", "Off (it presses the left button)"]], holdOrdersOn() ? "1" : "0", changed));
+    const when: [string, string][] = [["now", "At once (moving on only moves the cursor)"], ["lift", "On lift (a ring shows; moving on drags)"]];
+    wrap.append(choice("Hold to right-click", holdRightKey(program), when, holdRightChoice(program, holdRight), changed));
   }
   if (layout.stick?.turn) {
     wrap.append(choice("Stick: strafe / turn", STICK_TURN_KEY, [["strafe", "Strafe (a drag on the game turns)"], ["turn", "Turn"]], stickTurns() ? "turn" : "strafe", changed));

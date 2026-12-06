@@ -4,7 +4,7 @@ import type * as worker from "./worker.js";
 import { closeAudio, openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
-import { TouchControls, holdOrdersOn, touchLayoutFor, touchSettings, type TouchLayout } from "./touchui.js";
+import { TouchControls, holdOrdersOn, holdRightChoice, onTouchSettings, touchLayoutFor, touchSettings, type TouchLayout } from "./touchui.js";
 import { renderScale, watchScale } from "./renderscale.js";
 import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
@@ -1768,7 +1768,12 @@ async function main() {
   host.messageQueue.scrollView = program.scrollView ?? false;
   host.messageQueue.framesPresented = () => host.renderStats.frames;
   const holdRight = program.holdRight === "now" || program.holdRight === "lift" ? program.holdRight : program.holdOrders ? "lift" : undefined;
-  host.messageQueue.holdRight = holdRight;
+  // The player may choose the other (⋯ menu: Hold to right-click), at once, for this program.
+  if (holdRight) {
+    const choose = () => (host.messageQueue.holdRight = holdRightChoice(name, holdRight));
+    choose();
+    onTouchSettings(choose);
+  }
   const touchLayout = touchLayoutFor(name) ?? (Array.isArray(program.touch?.buttons) ? program.touch : undefined);
   host.messageQueue.touchHud = touchLayout?.hud;
   const touchControls = touchLayout && new TouchControls(touchLayout, host.messageQueue);
@@ -1916,7 +1921,7 @@ async function main() {
     io = channel.port2;
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
-  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(touchLayout, holdRight));
+  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(touchLayout, holdRight, name));
   host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined, ...(split ? { split } : {}) };
   const park = Number(params.get("parkthreads") ?? 0);
   const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(split ? { split } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
