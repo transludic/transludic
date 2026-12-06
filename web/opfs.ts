@@ -1222,6 +1222,14 @@ export class ProgramFiles {
   /** A file the program wrote: kept, so it's there next time (true), and read back from here. */
   async write(path: string, data: Uint8Array): Promise<boolean> {
     if (await this.store(this.files, path, data)) {
+      // A server's file the program now has its own copy of: no longer the fill's (progress).
+      const entry = this.index.get(path);
+      if (this.present && entry && !this.written.has(path)) {
+        this.totalBytes -= entry.size;
+        this.presentBytes -= this.present.get(path) ?? 0;
+        this.present.delete(path);
+        this.updateFillStats();
+      }
       this.written.set(path, data.byteLength);
       return true;
     }
