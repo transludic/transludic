@@ -673,6 +673,9 @@ pub mod IDirectInputDevice {
             }
         }
         ctx.memory.write::<u32>(pdwInOut, events.len() as u32);
+        if !events.is_empty() {
+            log::debug!("dinput: {kind:?}: {} events", events.len());
+        }
 
         if overflowed { DI_BUFFEROVERFLOW } else { DI_OK }
     }
