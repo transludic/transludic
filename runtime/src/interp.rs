@@ -41,14 +41,47 @@ fn log_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("THESEUS_INTERP_LOG").is_some())
 }
 
-/// THESEUS_INTERP_STATS=1 (native): every 5 s, how much the interpreter ran in that time
-/// (instructions, entries, wall time in outermost interpreted calls, which includes translated
-/// code they call) and the distinct entry addresses so far, on stderr.
+/// THESEUS_INTERP_STATS=1 (native): every 5 s of the thread's CPU time, how much the interpreter
+/// ran in it (instructions, entries, CPU time in outermost interpreted calls, which includes
+/// translated code they call; the share is of the thread's CPU time, so it doesn't depend on
+/// the machine's load) and the distinct entry addresses so far, on stderr.
 #[cfg(not(target_arch = "wasm32"))]
 mod stats {
     use std::cell::Cell;
     use std::sync::OnceLock;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    /// This thread's CPU time (Linux CLOCK_THREAD_CPUTIME_ID): shares that don't depend on how
+    /// loaded the machine is. Elsewhere, wall time.
+    #[derive(Clone, Copy)]
+    pub struct Instant(Duration);
+    impl Instant {
+        #[cfg(target_os = "linux")]
+        pub fn now() -> Self {
+            #[repr(C)]
+            struct Timespec {
+                sec: i64,
+                nsec: i64,
+            }
+            unsafe extern "C" {
+                fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
+            }
+            let mut ts = Timespec { sec: 0, nsec: 0 };
+            unsafe { clock_gettime(3, &mut ts) }; // CLOCK_THREAD_CPUTIME_ID
+            Instant(Duration::new(ts.sec as u64, ts.nsec as u32))
+        }
+        #[cfg(not(target_os = "linux"))]
+        pub fn now() -> Self {
+            static T0: OnceLock<std::time::Instant> = OnceLock::new();
+            Instant(T0.get_or_init(std::time::Instant::now).elapsed())
+        }
+    }
+    impl std::ops::Sub for Instant {
+        type Output = Duration;
+        fn sub(self, o: Self) -> Duration {
+            self.0.saturating_sub(o.0)
+        }
+    }
 
     pub fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -101,7 +134,7 @@ mod stats {
         let window = now - start;
         if window >= Duration::from_secs(5) {
             eprintln!(
-                "interp stats: {:.1} s: {} calls, {} instructions, {:.1} ms busy ({:.2}%), {} distinct entries",
+                "interp stats: {:.1} s CPU: {} calls, {} instructions, {:.1} ms busy ({:.2}%), {} distinct entries",
                 window.as_secs_f64(),
                 CALLS.get(),
                 INSTRS.get(),
