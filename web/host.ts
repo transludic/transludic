@@ -350,12 +350,14 @@ class MessageQueue implements PadSink {
    * with the arrow keys), while the fingers stay moved from where they landed. */
   twoFingerScroll = false;
   /** Two fingers scroll with the arrow keys instead (Program.scrollKeys): each move of the
-   * fingers holds the arrow keys for as long as the game takes to scroll the map that far, at
-   * `rate` game pixels per millisecond (horizontal, vertical), so the map follows the fingers
-   * one to one. */
-  scrollKeys: { rate: [number, number] } | undefined;
-  /** Milliseconds of arrow key still owed on each axis (signed: + is right or down), and the
-   * keys held now. */
+   * fingers holds the arrow keys for as many of the game's frames as it takes to scroll the map
+   * that far, at `perFrame` game pixels a frame (horizontal, vertical), so the map follows the
+   * fingers one to one whatever the frame rate. */
+  scrollKeys: { perFrame: [number, number] } | undefined;
+  /** Frames the program has presented (Host.renderStats), which the arrow keys' time counts in. */
+  framesPresented: () => number = () => 0;
+  /** Frames of arrow key still owed on each axis (signed: + is right or down), and the keys
+   * held now. */
   private keyOwed: [number, number] = [0, 0];
   private keyHeld: [string | undefined, string | undefined] = [undefined, undefined];
   private keyTick: number | undefined;
@@ -388,30 +390,30 @@ class MessageQueue implements PadSink {
     s.last = [x, y];
     // Page pixels to game pixels: the frame is letterboxed in the canvas.
     const box = frameBox(this.canvas);
-    const [rx, ry] = this.scrollKeys.rate;
+    const [rx, ry] = this.scrollKeys.perFrame;
     this.keyOwed[0] -= dx / box.scale / rx;
     this.keyOwed[1] -= dy / box.scale / ry;
     if (this.keyTick === undefined) {
-      this.keyTickAt = performance.now();
+      this.keyTickAt = this.framesPresented();
       this.keyTick = window.setInterval(() => this.keyStep(), 8);
       this.keyStep();
     }
   }
 
-  /** Hold each axis's arrow key while time is owed on it, then let go. */
+  /** Hold each axis's arrow key while frames are owed on it, then let go. */
   private keyStep() {
-    const now = performance.now();
+    const now = this.framesPresented();
     const elapsed = now - this.keyTickAt;
     this.keyTickAt = now;
     const KEYS: [[string, string], [string, string]] = [["ArrowLeft", "ArrowRight"], ["ArrowUp", "ArrowDown"]];
     let busy = false;
     for (const axis of [0, 1] as const) {
       const held = this.keyHeld[axis];
-      // Time already spent with a key down pays off what is owed in its direction.
+      // Frames already presented with a key down pay off what is owed in its direction.
       if (held) this.keyOwed[axis] += held === KEYS[axis][1] ? -elapsed : elapsed;
       const owed = this.keyOwed[axis];
       // Less than a frame's worth isn't worth a press; it stays owed for the next move.
-      const want = Math.abs(owed) < 4 ? undefined : KEYS[axis][owed > 0 ? 1 : 0];
+      const want = Math.abs(owed) < 1 ? undefined : KEYS[axis][owed > 0 ? 1 : 0];
       if (want !== held) {
         if (held) this.key(held, false);
         if (want) this.key(want, true);
@@ -1191,9 +1193,9 @@ type Program = {
   /** On touch, a finger held still right-clicks (see MessageQueue.holdRightClicks). */
   holdRightClicks?: boolean;
   twoFingerScroll?: boolean;
-  /** Two fingers scroll with the arrow keys, at `rate` game pixels per millisecond held
+  /** Two fingers scroll with the arrow keys, at `perFrame` game pixels a frame held
    * (MessageQueue.scrollKeys), instead of by holding the cursor on the screen's edge. */
-  scrollKeys?: { rate: [number, number] };
+  scrollKeys?: { perFrame: [number, number] };
 };
 /** A program's file tree: its files under DATA_BASE<tree>/, listed in INDEX_BASE<tree>-index.json
  * (config.ts; the dev server serves both from public/). */
@@ -1285,9 +1287,10 @@ const PROGRAMS = new Map<string, Program>([
     dragPresses: true,
     holdRightClicks: true,
     twoFingerScroll: true,
-    // Its arrow keys scroll the map 0.28 game pixels per millisecond across, 0.19 down
-    // (measured natively: 304 px in a 1084 ms hold of Right, 96 px in 500 ms of Down).
-    scrollKeys: { rate: [0.28, 0.19] },
+    // Its arrow keys scroll the map by a step each frame it presents: about 4.4 game pixels
+    // across and 2.5 down on average (measured natively and in Chrome at 100-118 fps; in
+    // milliseconds it depends on the frame rate).
+    scrollKeys: { perFrame: [4.4, 2.5] },
     env: [
       ["THESEUS_CMDLINE", "C:\\StarCraft\\Starcraft.exe"],
       ["THESEUS_CWD", "C:\\StarCraft"],
@@ -1485,6 +1488,7 @@ async function main() {
   host.messageQueue.holdRightClicks = program.holdRightClicks ?? false;
   host.messageQueue.twoFingerScroll = program.twoFingerScroll ?? false;
   host.messageQueue.scrollKeys = program.scrollKeys;
+  host.messageQueue.framesPresented = () => host.renderStats.frames;
   const touchLayout = touchLayoutFor(name);
   const touchControls = touchLayout && new TouchControls(touchLayout, host.messageQueue);
   // Pausing (the ⋯ menu, a hidden page) lets go of what the controls hold, so nothing stays down.
