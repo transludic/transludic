@@ -1,0 +1,151 @@
+//! The code generated for single instructions: decoded bytes in, Rust text out.
+
+use super::CodeGen;
+use crate::{Instr, Module, State, WindowsModule};
+
+/// The text tc generates for the instruction in `bytes`, decoded as 32-bit code at 0x1000 in a
+/// Windows module, block mode, translated with --sse.
+fn gen32(bytes: &[u8]) -> String {
+    gen32_fpu(bytes, None)
+}
+
+/// gen32 with function mode's statically known x87 stack depth `depth` (None: dynamic).
+fn gen32_fpu(bytes: &[u8], depth: Option<usize>) -> String {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    let state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut cg = CodeGen::new(&state, false, false, false);
+    cg.fpu_depth.set(depth);
+    let iced =
+        iced_x86::Decoder::with_ip(32, bytes, 0x1000, iced_x86::DecoderOptions::NONE).decode();
+    assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
+    let instr = Instr {
+        ip: state.module.local_addr(0x1000),
+        iced,
+        hint: None,
+    };
+    cg.gen_instr(&instr).unwrap();
+    // Drop the leading `// address instruction` comment.
+    cg.buf.split_once('\n').unwrap().1.trim().to_string()
+}
+
+#[test]
+fn reciprocal_approximations() {
+    // rsqrtss xmm0, xmm1 / rcpss xmm2, [eax]: Intel's tables, on the low lane only.
+    assert_eq!(
+        gen32(&[0xf3, 0x0f, 0x52, 0xc1]),
+        "ctx.cpu64.xmm[0] = set_lo32(ctx.cpu64.xmm[0], rsqrtss(ctx.cpu64.xmm[1] as u32));"
+    );
+    let rcp = gen32(&[0xf3, 0x0f, 0x53, 0x10]);
+    assert!(
+        rcp.starts_with("ctx.cpu64.xmm[2] = set_lo32(ctx.cpu64.xmm[2], rcpss(")
+            && rcp.contains("read::<u32>("),
+        "{rcp}"
+    );
+    // The packed forms: every lane.
+    assert_eq!(
+        gen32(&[0x0f, 0x52, 0xc1]),
+        "ctx.cpu64.xmm[0] = rsqrtps(ctx.cpu64.xmm[1]);"
+    );
+}
+
+#[test]
+fn non_temporal_stores() {
+    // movntq [eax], mm1: an 8-byte store, as movq [eax], mm1.
+    assert_eq!(gen32(&[0x0f, 0xe7, 0x08]), gen32(&[0x0f, 0x7f, 0x08]));
+    assert!(gen32(&[0x0f, 0xe7, 0x08]).starts_with("ctx.memory.write::<u64>("));
+    // movnti [eax], ecx: a 4-byte store, as mov [eax], ecx.
+    assert_eq!(gen32(&[0x0f, 0xc3, 0x08]), gen32(&[0x89, 0x08]));
+    // movntps [eax], xmm1 (already there): a 16-byte store.
+    assert!(gen32(&[0x0f, 0x2b, 0x08]).starts_with("ctx.memory.write::<u128>("));
+}
+
+#[test]
+fn machine_status_word() {
+    // smsw eax: all of CR0; smsw ax: its low word, leaving the upper half; smsw [eax]: 16 bits.
+    assert_eq!(
+        gen32(&[0x0f, 0x01, 0xe0]),
+        gen32(&[0xb8, 0x33, 0x00, 0x01, 0x80])
+    );
+    let ax = gen32(&[0x66, 0x0f, 0x01, 0xe0]);
+    assert_eq!(ax, "ctx.cpu.regs.set_ax(0x33u16);");
+    let m = gen32(&[0x0f, 0x01, 0x20]);
+    assert!(
+        m.starts_with("ctx.memory.write::<u16>(") && m.contains("0x33u16"),
+        "{m}"
+    );
+}
+
+#[test]
+fn pusha_16_bit() {
+    // pushaw/popaw (66 60, 66 61) in 32-bit code: on esp.
+    assert_eq!(gen32(&[0x66, 0x60]), "ctx.pushaw();");
+    assert_eq!(gen32(&[0x66, 0x61]), "ctx.popaw();");
+    assert_eq!(gen32(&[0x60]), "ctx.pushad();");
+}
+
+#[test]
+fn fpu_state_images() {
+    // fnsave [eax] / frstor [eax] / fnstenv [eax] / fldenv [eax]: runtime calls on the dynamic
+    // x87 state, with the 16-bit formats under a 66 prefix.
+    for (bytes, call) in [
+        (&[0xdd, 0x30][..], "ctx.fnsave("),
+        (&[0xdd, 0x20][..], "ctx.frstor("),
+        (&[0xd9, 0x30][..], "ctx.fnstenv("),
+        (&[0xd9, 0x20][..], "ctx.fldenv("),
+    ] {
+        let wide = gen32(bytes);
+        assert!(
+            wide.starts_with(call) && wide.ends_with(", true);"),
+            "{wide}"
+        );
+        let mut short = vec![0x66];
+        short.extend(bytes);
+        let short = gen32(&short);
+        assert!(
+            short.starts_with(call) && short.ends_with(", false);"),
+            "{short}"
+        );
+    }
+}
+
+#[test]
+fn fxsave_fxrstor() {
+    let save = gen32(&[0x0f, 0xae, 0x00]);
+    assert!(save.starts_with("ctx.fxsave("), "{save}");
+    let restore = gen32(&[0x0f, 0xae, 0x08]);
+    assert!(restore.starts_with("ctx.fxrstor("), "{restore}");
+}
+
+#[test]
+fn fpu_state_images_with_a_static_stack() {
+    // In a statically mapped function: the condition codes (a local there) and the mapped
+    // values go to ctx and back.
+    let save = gen32_fpu(&[0xdd, 0x30], Some(0));
+    let lines: Vec<&str> = save.lines().map(str::trim).collect();
+    assert_eq!(lines[0], "{ let fpu = &mut ctx.cpu.fpu; fpu.cc = fcc; }");
+    assert!(lines[2].starts_with("ctx.fnsave("), "{save}");
+    assert_eq!(lines[3], "fcc = { let fpu = &ctx.cpu.fpu; fpu.cc };");
+    // fnstenv at depth 2 (_adj_fprem): both values to ctx, and back.
+    let env = gen32_fpu(&[0xd9, 0x34, 0x24], Some(2));
+    assert!(
+        env.contains("ctx.cpu.fpu.push(f0); ctx.cpu.fpu.push(f1);"),
+        "{env}"
+    );
+    assert!(
+        env.contains("f1 = ctx.cpu.fpu.get(0); ctx.cpu.fpu.pop(); f0 = ctx.cpu.fpu.get(0);"),
+        "{env}"
+    );
+    // A restore checks it brought back the plan's depth.
+    let restore = gen32_fpu(&[0xd9, 0x24, 0x24], Some(2));
+    assert!(
+        restore.contains("if ctx.cpu.fpu.st_top != 6 { fpu_image_depth(); }"),
+        "{restore}"
+    );
+    assert!(!gen32(&[0xdd, 0x20]).contains("fcc"));
+}

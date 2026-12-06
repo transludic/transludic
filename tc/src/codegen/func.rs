@@ -147,6 +147,7 @@ pub fn partition(
     blocks: &HashMap<u32, Block>,
     jump_targets: &HashMap<u32, Vec<u32>>,
     module_entry: u32,
+    extra_entries: &[u32],
 ) -> Partition {
     let mut succs: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut has_pred: BTreeSet<u32> = BTreeSet::new();
@@ -171,7 +172,12 @@ pub fn partition(
     if succs.contains_key(&module_entry) {
         entries.insert(module_entry);
     }
-    for &addr in FORCED_ENTRIES.get().into_iter().flatten() {
+    for &addr in FORCED_ENTRIES
+        .get()
+        .into_iter()
+        .flatten()
+        .chain(extra_entries)
+    {
         if succs.contains_key(&addr) {
             entries.insert(addr);
         }
@@ -483,6 +489,38 @@ fn is_fpu_control(m: Mnemonic) -> bool {
     )
 }
 
+/// x87 state images (fnsave, fnstenv, fxsave...): the runtime implements them on the x87 and
+/// MMX state in ctx. A function using one keeps MMX there (no MMX locals). With a static stack
+/// plan, the mapped values go to ctx around each (fpu.rs); fnsave leaves the stack empty, and
+/// fldenv/frstor/fxrstor, which set TOP from memory, are assumed to restore the depth they are
+/// at, as they do in the usual pairs: MSVCRT's math error paths (fnsave at depth 0, call the
+/// handler, frstor) and _adj_fprem (fnstenv to read the tags, fldenv).
+fn is_fpu_state_image(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Fnsave
+            | Fsave
+            | Frstor
+            | Fnstenv
+            | Fstenv
+            | Fldenv
+            | Fxsave
+            | Fxsave64
+            | Fxrstor
+            | Fxrstor64
+    )
+}
+
+fn uses_fpu_state_image(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
+    f.blocks.iter().any(|b| {
+        instrs(&blocks[b])
+            .unwrap()
+            .iter()
+            .any(|i| is_fpu_state_image(i.iced.mnemonic()))
+    })
+}
+
 fn is_fpu(instr: &iced_x86::Instruction) -> bool {
     let n = mnemonic_name(instr.mnemonic());
     n.starts_with('F') && !is_fpu_control(instr.mnemonic())
@@ -580,6 +618,11 @@ fn builtin_fpu_effect(hint: &str) -> Option<i32> {
 /// one that pushes its own result (`floor`...), or unknown code, ends the guess.
 fn returns_float(blocks: &HashMap<u32, Block>, following: &[Instr]) -> usize {
     for instr in following {
+        // A state image after the call (MSVCRT's `fnsave; call handler; frstor`) replaces the
+        // stack: the call's result doesn't matter.
+        if is_fpu_state_image(instr.iced.mnemonic()) {
+            return 0;
+        }
         if is_fpu(&instr.iced) {
             return if instr.iced.fpu_stack_increment_info().increment() < 0 {
                 0
@@ -612,6 +655,9 @@ fn function_has_fpu(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
 }
 
 fn function_has_mmx(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
+    if uses_fpu_state_image(f, blocks) {
+        return false;
+    }
     f.blocks.iter().any(|b| {
         instrs(&blocks[b]).unwrap().iter().any(|i| {
             (0..i.iced.op_count())
@@ -681,6 +727,14 @@ impl Analysis for FpuDepth<'_> {
         let mut d = *depth as i32;
         for (k, instr) in block.iter().enumerate() {
             let m = instr.iced.mnemonic();
+            if is_fpu_state_image(m) {
+                // fnsave empties the stack; the restores are assumed to bring back the depth
+                // they are at (fpu.rs checks it).
+                if matches!(m, Mnemonic::Fnsave | Mnemonic::Fsave) {
+                    d = 0;
+                }
+                continue;
+            }
             match instr.iced.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
                     let thunk_hint = match near_target(&instr.iced).map(|t| resolve_call(blocks, t))
@@ -982,7 +1036,7 @@ impl<'a> CodeGen<'a> {
     }
 
     /// Move the statically mapped x87 stack (depth d) onto the dynamic stack in ctx.
-    fn fpu_to_ctx(d: usize) -> String {
+    pub(super) fn fpu_to_ctx(d: usize) -> String {
         (0..d)
             .map(|k| format!("ctx.cpu.fpu.push(f{k});"))
             .collect::<Vec<_>>()
@@ -990,7 +1044,7 @@ impl<'a> CodeGen<'a> {
     }
 
     /// Take d values off the dynamic stack in ctx into the statically mapped locals.
-    fn fpu_from_ctx(d: usize) -> String {
+    pub(super) fn fpu_from_ctx(d: usize) -> String {
         (0..d)
             .rev()
             .map(|k| format!("f{k} = ctx.cpu.fpu.get(0); ctx.cpu.fpu.pop();"))

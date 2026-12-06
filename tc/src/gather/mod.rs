@@ -1,6 +1,7 @@
 //! Instruction stream traversal, scanning for basic blocks.
 
 mod block;
+mod constflow;
 mod coverage;
 mod ip;
 mod jump_table;
@@ -32,9 +33,23 @@ pub struct Gather {
 }
 
 impl Gather {
-    pub fn run(self, state: &mut State) -> (HashMap<u32, Block>, Report, HashMap<u32, Vec<u32>>) {
+    /// Returns the blocks, the report, the jump tables' targets, the addresses that must be
+    /// function entries (see Traverse::promote_immediates), and the indirect calls/jumps
+    /// constflow resolved.
+    pub fn run(
+        self,
+        state: &mut State,
+    ) -> (
+        HashMap<u32, Block>,
+        Report,
+        HashMap<u32, Vec<u32>>,
+        Vec<u32>,
+        HashMap<u32, u32>,
+    ) {
         let mut traverse = Traverse::new(state, &self);
         traverse.run();
+        let entries = std::mem::take(&mut traverse.imm_entries);
+        let resolved = std::mem::take(&mut traverse.resolved_indirect);
         let report = traverse.generate_report();
         let mut jump_targets = HashMap::new();
         for (&jmp, table) in &traverse.jump_table_of {
@@ -50,7 +65,7 @@ impl Gather {
             }
         }
         let blocks = traverse.blocks.into_iter().collect();
-        (blocks, report, jump_targets)
+        (blocks, report, jump_targets, entries, resolved)
     }
 }
 
@@ -136,6 +151,15 @@ struct Traverse<'a> {
     /// 64-bit code: what is known at the start of a block from the blocks that branch to it
     /// (see block::EdgeState), for recognizing switch tables addressed through a register.
     edge_states: HashMap<u32, block::EdgeState>,
+    /// --scan-immediates: code addresses that `push imm32`/`mov ..., imm32` use, and those of
+    /// them promoted to function entries (promote_immediates).
+    imm_pointers: Vec<u32>,
+    imm_entries: Vec<u32>,
+    /// --scan-immediates: data addresses code refers to as tables (recover_tables), and
+    /// whether by a store (`mov dword [reg], offset X`).
+    table_refs: Vec<(u32, bool)>,
+    /// Indirect call/jump address -> the code address constflow found it reaches.
+    resolved_indirect: HashMap<u32, u32>,
 }
 
 impl<'a> Traverse<'a> {
@@ -155,6 +179,10 @@ impl<'a> Traverse<'a> {
             jump_table_of: Default::default(),
             table_targets: Default::default(),
             edge_states: Default::default(),
+            imm_pointers: Vec::new(),
+            imm_entries: Vec::new(),
+            table_refs: Vec::new(),
+            resolved_indirect: HashMap::new(),
         }
     }
 
@@ -240,9 +268,173 @@ impl<'a> Traverse<'a> {
             }
         }
 
+        if self.gather.scan_immediates && !self.module.segment_addressed() {
+            self.promote_immediates();
+        }
+
         self.report_coverage();
 
         self.generate_report();
+    }
+
+    /// --scan-immediates: a code address pushed or stored by mov (a callback: `push offset f`
+    /// to a thread or window-procedure API, a function pointer stored in a struct) is a function
+    /// entry if it looks like a function start, even when discovery already decoded code there
+    /// from another path: a block that a misdecode of padding or data runs into, or the middle of
+    /// a block decoded at the wrong offset. As a scan candidate it was dropped (drain never splits
+    /// a block for one), and a block with a predecessor isn't a function entry, so an indirect
+    /// call there found no function. Promoted (the block split at it, as for --force-entries),
+    /// when:
+    /// - it doesn't look like a constant: low 16 bits zero, or the three low bytes alike
+    ///   (0x404040);
+    /// - what precedes it ends a function: padding (int3, nop), ret, ret n or jmp;
+    /// - it is an instruction start: a block's start, an instruction boundary within a block,
+    ///   or bytes that decode as code (then a block running over it mid-instruction is a decode
+    ///   at the wrong offset: the bytes before it end a function; decodes may overlap).
+    fn promote_immediates(&mut self) {
+        let mut hits = std::mem::take(&mut self.imm_pointers);
+        hits.sort_unstable();
+        hits.dedup();
+        let mut promoted: Vec<u32> = hits
+            .into_iter()
+            .filter(|&a| self.promote(a, false))
+            .collect();
+        let tables = self.recover_tables();
+        promoted.extend(tables.into_iter().filter(|&a| self.promote(a, true)));
+        self.drain();
+        // Code addresses that flow through registers and memory to a call, an argument or a
+        // store (constflow.rs).
+        let code = self.module.code_memory();
+        let is_code = |a: u32| code.contains(&a);
+        let is_iat = |a: u32| self.iat_refs.contains_key(&a);
+        let entries: HashSet<u32> = self.table_targets.values().flatten().copied().collect();
+        let mut flow = constflow::flows(&self.blocks, &entries, &is_code, &is_iat);
+        flow.evidence.sort_unstable();
+        flow.evidence.dedup();
+        let n = flow.evidence.len();
+        let before = promoted.len();
+        promoted.extend(flow.evidence.into_iter().filter(|&a| self.promote(a, true)));
+        log::info!(
+            "constflow: {n} code addresses passed, stored or called, {} taken; {} indirect \
+             calls/jumps resolved, {} more to imports",
+            promoted.len() - before,
+            flow.resolved.len(),
+            flow.imports.len()
+        );
+        // An import reached through a register reports as resolved: 0 marks it.
+        self.resolved_indirect = flow.resolved;
+        self.resolved_indirect
+            .extend(flow.imports.iter().map(|&site| (site, 0)));
+        self.drain();
+        promoted.sort_unstable();
+        promoted.dedup();
+        promoted.retain(|a| self.blocks.contains_key(a));
+        log::info!(
+            "scan-immediates: {} code addresses (pushed, stored, in tables) are function entries",
+            promoted.len()
+        );
+        self.imm_entries = promoted;
+    }
+
+    /// Queue `addr` to become a function entry (see promote_immediates); whether it was taken.
+    /// `strong`: other evidence says it is called (a table of code pointers), so a block that
+    /// already starts there needn't follow a function's end.
+    fn promote(&mut self, addr: u32, strong: bool) -> bool {
+        if looks_constant(addr) {
+            return false;
+        }
+        if strong && self.blocks.contains_key(&addr) {
+            return true;
+        }
+        let function_end = self.follows_function_end(addr);
+        if !function_end {
+            return false;
+        }
+        if self.blocks.contains_key(&addr) {
+            return true;
+        }
+        let boundary = self.find_containing_block(addr).map(|baddr| {
+            let BlockType::Instrs(instrs) = &self.blocks[&baddr].ty else {
+                return false;
+            };
+            instrs.iter().any(|i| i.ip.to_addr() == addr)
+        });
+        // Mid-instruction in a block, that block is a decode at the wrong offset (the bytes
+        // before end a function): decodes may overlap.
+        if boundary != Some(true)
+            && (self.queue.invalid.contains(&addr) || !self.looks_like_code(addr))
+        {
+            return false;
+        }
+        self.queue.enqueue(self.module.local_addr(addr));
+        true
+    }
+
+    /// Tables of code pointers in data (C++ vtables, handler tables), found from the code that
+    /// refers to them (`table_refs`: a data address a constructor stores, `mov dword [reg],
+    /// offset X`, or the base of an indexed read, `call [X+reg*4]`): the words at X while each
+    /// is a code address that decodes as code, up to the first that isn't. A table stored by
+    /// mov counts from one entry, a table base from two (a single word may be a coincidence).
+    /// With relocations these words were scan candidates already, but nothing made them
+    /// function entries; exes without relocations had nothing pointing at them.
+    fn recover_tables(&mut self) -> Vec<u32> {
+        let mut refs = std::mem::take(&mut self.table_refs);
+        refs.sort_unstable();
+        refs.dedup();
+        let code = self.module.code_memory();
+        let mut out = Vec::new();
+        let mut tables = 0;
+        for (x, stored) in refs {
+            // A switch's jump table (its targets are labels within a function).
+            if self.seen_tables.contains(&x) || self.table_targets.contains_key(&x) {
+                continue;
+            }
+            let mut words = Vec::new();
+            let mut a = x;
+            while words.len() < 4096 && self.in_data(a) && self.in_data(a + 3) {
+                let w = self.mem.read::<u32>(a);
+                if !code.contains(&w) || looks_constant(w) || !self.looks_like_code(w) {
+                    break;
+                }
+                words.push(w);
+                a += 4;
+            }
+            if words.len() >= if stored { 1 } else { 2 } {
+                tables += 1;
+                out.extend(words);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        log::info!(
+            "tables: {tables} tables of code pointers in data, {} entries",
+            out.len()
+        );
+        out
+    }
+
+    /// Whether `addr` is in a mapping of the module other than its code (and the null page).
+    pub(super) fn in_data(&self, addr: u32) -> bool {
+        let code = self.module.code_memory();
+        !code.contains(&addr)
+            && self
+                .mem
+                .mappings
+                .vec()
+                .iter()
+                .any(|m| m.addr != 0 && (m.addr..m.addr + m.size).contains(&addr))
+    }
+
+    /// Whether the bytes before `addr` end a function: int3/nop padding, ret, ret n, or a jmp.
+    fn follows_function_end(&self, addr: u32) -> bool {
+        let Some(start) = addr.checked_sub(5) else {
+            return false;
+        };
+        if !self.module.code_memory().contains(&start) {
+            return false;
+        }
+        let p = &self.mem.slice_all(start)[..5];
+        matches!(p[4], 0xcc | 0x90 | 0xc3) || p[2] == 0xc2 || p[0] == 0xe9 || p[3] == 0xeb
     }
 
     /// Process the high-confidence queue to exhaustion, interleaved with promoting
@@ -457,5 +649,27 @@ impl<'a> Traverse<'a> {
             });
         }
         report
+    }
+}
+
+/// An immediate that looks like a constant rather than an address: low 16 bits zero, or the
+/// three low bytes alike (0x404040, a fill pattern).
+fn looks_constant(addr: u32) -> bool {
+    let [b0, b1, b2, _] = addr.to_le_bytes();
+    addr & 0xffff == 0 || (b0 == b1 && b1 == b2)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn constant_immediates() {
+        use super::looks_constant;
+        for c in [0x404040, 0x606060, 0x4f0000, 0x410000] {
+            assert!(looks_constant(c), "{c:x}");
+        }
+        // Blood Money's callbacks (push offset f).
+        for a in [0x406750, 0x4f4d60, 0x736778, 0x737378] {
+            assert!(!looks_constant(a), "{a:x}");
+        }
     }
 }

@@ -17,6 +17,8 @@ mod regmask;
 mod sse;
 mod string;
 mod structure;
+#[cfg(test)]
+mod tests;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
 
@@ -542,6 +544,8 @@ pub struct CodeGen<'a> {
     mem: &'a Memory,
     blocks: &'a HashMap<u32, Block>,
     jump_targets: &'a HashMap<u32, Vec<u32>>,
+    /// Blocks that must start functions (State::entries).
+    entries: &'a [u32],
     trace: bool,
     /// Translate whole functions instead of single blocks (see func.rs).
     functions: bool,
@@ -612,6 +616,7 @@ impl<'a> CodeGen<'a> {
             mem: &state.mem,
             blocks: &state.blocks,
             jump_targets: &state.jump_targets,
+            entries: &state.entries,
             trace,
             functions,
             fpu_depth: Default::default(),
@@ -960,6 +965,7 @@ regs.esp = {stack_pointer:#x};
             blocks,
             self.jump_targets,
             self.module.entry_point().to_addr(),
+            self.entries,
         );
         log::info!(
             "functions: {} functions, {} blocks ({} emitted incl. shared)",
