@@ -52,6 +52,65 @@ impl OpenOptions {
     }
 }
 
+/// A count of the changes to which files exist (creating, removing, renaming, copying, mounting
+/// a file or directory, or changing the current directory). A caller that remembers a lookup
+/// that failed can trust it while this is unchanged (kernel32's cache of missing files).
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// After a change to which files exist (see `generation`).
+fn changed() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// `imp::open`; one that may create a file counts as a change once it's done.
+pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
+    let r = imp::open(path, options);
+    if options.write || options.create || options.create_new || options.truncate {
+        changed();
+    }
+    r
+}
+
+pub fn remove_file(path: &Path) -> Result<()> {
+    let r = imp::remove_file(path);
+    changed();
+    r
+}
+
+pub fn create_dir(path: &Path) -> Result<()> {
+    let r = imp::create_dir(path);
+    changed();
+    r
+}
+
+pub fn remove_dir(path: &Path) -> Result<()> {
+    let r = imp::remove_dir(path);
+    changed();
+    r
+}
+
+pub fn rename(from: &Path, to: &Path) -> Result<()> {
+    let r = imp::rename(from, to);
+    changed();
+    r
+}
+
+pub fn copy(from: &Path, to: &Path) -> Result<()> {
+    let r = imp::copy(from, to);
+    changed();
+    r
+}
+
+pub fn set_current_dir(path: &Path) -> Result<()> {
+    let r = imp::set_current_dir(path);
+    changed();
+    r
+}
+
 /// One entry of a directory listing.
 pub struct DirEntry {
     pub name: String,
@@ -851,6 +910,8 @@ mod mem {
                 .unwrap()
                 .files
                 .insert(self.path.clone(), content);
+            // A file created by open exists from here on.
+            super::changed();
         }
     }
 
@@ -1183,12 +1244,23 @@ mod mem {
 #[cfg(target_family = "wasm")]
 use mem as imp;
 
-pub use imp::{
-    File, copy, create_dir, current_dir, exists, is_dir, open, read_dir, remove_dir, remove_file,
-    rename, set_current_dir,
-};
 #[cfg(target_family = "wasm")]
-pub use imp::{cache_stats, mount, mount_remote};
+pub use imp::cache_stats;
+pub use imp::{File, current_dir, exists, is_dir, read_dir};
+
+/// `imp::mount`: a file the page adds (a change, see `generation`).
+#[cfg(target_family = "wasm")]
+pub fn mount(path: &str, data: Vec<u8>) {
+    imp::mount(path, data);
+    changed();
+}
+
+/// `imp::mount_remote` (a change, see `generation`).
+#[cfg(target_family = "wasm")]
+pub fn mount_remote(path: &str, len: u64) {
+    imp::mount_remote(path, len);
+    changed();
+}
 
 /// The browser's filesystem (`mem`), with a stand-in for the page. The filesystem is global, so
 /// each test works in a directory of its own.
