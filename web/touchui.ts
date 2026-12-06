@@ -35,6 +35,7 @@
 // A Keyboard chip brings up the soft keyboard (a hidden text field) and types what it sends as
 // the program's keys: names (Deus Ex's save names), codes on keypads, the console.
 
+import { FRAMES, framesShown, pressHeld } from "./frames.js";
 import { HOSTED, SHIP_DUKE, SHIP_UT } from "./config.js";
 import type { PadAction, PadSink } from "./gamepad.js";
 
@@ -502,6 +503,8 @@ export class TouchControls {
   private held = new Map<string, number>();
   /** When each held action was pressed (performance.now()), for MIN_PRESS_MS. */
   private pressedAt = new Map<string, number>();
+  /** framesShown() at each held action's press. */
+  private pressedFrame = new Map<string, number>();
   private modeChip: HTMLElement | undefined;
   /** Mouse buttons the controls hold down. */
   private mouseHeld = new Set<0 | 1 | 2>();
@@ -973,15 +976,21 @@ export class TouchControls {
   private act(action: PadAction, down: boolean) {
     const id = "key" in action ? action.key : "mouse" in action ? `mouse${action.mouse}` : "";
     if (!down && id) {
-      // At least MIN_PRESS_MS down, so the program sees the press.
-      const held = performance.now() - (this.pressedAt.get(id) ?? 0);
+      // At least MIN_PRESS_MS down, and two frames shown since the press, so the program sees
+      // the press however slowly it draws (frames.ts).
+      const at = this.pressedAt.get(id) ?? 0;
+      const held = performance.now() - at;
       const least = Math.max(MIN_PRESS_MS, this.layout.press ?? 0);
-      if (held < least) {
-        setTimeout(() => this.act(action, false), least - held);
+      const frame = this.pressedFrame.get(id) ?? 0;
+      if (held < least || (framesShown() - frame < FRAMES && held < 2000)) {
+        void pressHeld(frame, at, least).then(() => this.act(action, false));
         return;
       }
     }
-    if (down && id) this.pressedAt.set(id, performance.now());
+    if (down && id) {
+      this.pressedAt.set(id, performance.now());
+      this.pressedFrame.set(id, framesShown());
+    }
     if ("key" in action) this.hold(action.key, down);
     else if ("mouse" in action) {
       if (down) this.mouseHeld.add(action.mouse);
@@ -1003,7 +1012,7 @@ export class TouchControls {
   /** A key pressed and released. */
   private tap(code: string) {
     this.sink.key(code, true);
-    setTimeout(() => this.sink.key(code, false), Math.max(40, this.layout.press ?? 0));
+    void pressHeld(framesShown(), performance.now(), Math.max(40, this.layout.press ?? 0)).then(() => this.sink.key(code, false));
   }
 
   /** Let go of everything the controls hold (the program paused). */

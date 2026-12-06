@@ -8,6 +8,7 @@ import { TouchControls, touchLayoutFor, touchSettings } from "./touchui.js";
 import { renderScale, watchScale } from "./renderscale.js";
 import type { IoInit } from "./io.js";
 import { WebGL } from "./webgl.js";
+import { framesShown, pressHeld } from "./frames.js";
 import { Telemetry } from "./telemetry.js";
 import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
@@ -396,10 +397,17 @@ class MessageQueue implements PadSink {
     }
   }
 
-  /** Touch input, in order, each step a frame or two after the last (see listen). */
+  /** Touch input, in order, each step a frame or two after the last (see listen): a step after a
+   * delay waits for that and for two frames shown since the last step too (frames.ts), so a
+   * program drawing a few frames a second still sees a tap's press before its release. */
   private touchSteps: Promise<void> = Promise.resolve();
+  private touchFrame = 0;
   private touch(step: () => void, ms = TOUCH_STEP_MS) {
-    this.touchSteps = this.touchSteps.then(() => new Promise((ok) => setTimeout(() => (step(), ok()), ms)));
+    this.touchSteps = this.touchSteps.then(async () => {
+      if (ms > 0) await pressHeld(this.touchFrame, performance.now(), ms);
+      step();
+      this.touchFrame = framesShown();
+    });
   }
 
   /** Keys held, by KeyboardEvent.code, released if the page loses focus. */
