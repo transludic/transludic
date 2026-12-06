@@ -42,8 +42,8 @@ fi
 # The guest memory per program (runtime GUEST_SIZE, a static array in the module's memory): what
 # the game needs with room to spare (NOTES.md "Memory footprint"); others keep the default 1 GB.
 # web/host.ts PROGRAMS creates each program's memory at least as large as the module says.
-# The largest guest on the web is 1 GB (guest-1g or none; guest-768m below it): guest-2g and
-# guest-3g are native-only.
+# The largest guest on the web is 1280 MB (guest-1280m, Halo's; guest-1g or none is the default):
+# guest-2g and guest-3g are native-only.
 guest_feature() {
     case $1 in
         # Red Alert: its guest top is 61 MB at the menu and 73 MB in a mission (NOTES.md, lane gofs).
@@ -54,6 +54,11 @@ guest_feature() {
         duk_prog) echo "-F runtime/guest-64m" ;;
         # Hitman: Blood Money: its guest top reaches 643 MB (deusex-web hitmanbm/NOTES.md).
         hbm_prog) echo "-F runtime/guest-768m" ;;
+        # The Halo Trial: its game state is at a fixed 0x4BAD0000-0x4D610000 (deusex-web
+        # halo/NOTES.md). HALO_GUEST=fold: a 512 MB guest with the address fold instead
+        # (runtime guest-fold; translate with TC_FOLD_LOW=1 for the selective one).
+        halo_prog) if [ "${HALO_GUEST:-}" = fold ]; then echo "-F runtime/guest-512m -F runtime/guest-fold"
+            else echo "-F runtime/guest-1280m"; fi ;;
     esac
 }
 

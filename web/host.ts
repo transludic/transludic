@@ -1200,6 +1200,23 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_REGISTRY", "C:\\HitmanBloodMoney\\registry.txt"],
     ],
   }] as [string, Program]]),
+  // Halo: Combat Evolved Trial (deusex-web/halo): C:\ is public/halo, the trial's files
+  // unmodified in C:\HaloTrial plus config (registry.txt: the installer's EXE Path and FIRSTRUN,
+  // which skips the trial's EULA dialog), listed in halo-index.json. Private for now: a hosted
+  // build would take tree("halo") as it is, behind a SHIP_HALO flag (config.ts) in place of
+  // HOSTED here, and would have to show the trial's EULA (Eula.rtf) itself.
+  ...(HOSTED ? [] : [["halo_prog", {
+    title: "Halo: Combat Evolved Trial",
+    files: tree("halo"),
+    // A 1280 MB guest (build-wasm.sh guest-1280m): the game state sits at a fixed 0x4BAD0000-
+    // 0x4D610000. Pages never touched cost nothing; the maximum is what JavaScriptCore reserves.
+    memory: [1344, 1536],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\HaloTrial\\halo.exe -window -novideo"],
+      ["THESEUS_CWD", "C:\\HaloTrial"],
+      ["THESEUS_REGISTRY", "C:\\HaloTrial\\registry.txt"],
+    ],
+  }] as [string, Program]]),
   // Test programs, for the dev server.
   ...(HOSTED ? [] : [
     ...["mine", "basicdd", "winapi", "bench", "benchfn", "benchfnt", "pathsf", "threadsf"].map((n): [string, Program] => [n, {}]),
@@ -1295,7 +1312,7 @@ async function main() {
     // No program named (a bookmark or home-screen icon of the bare page): a list of the games
     // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
     // (A hosted build goes back to its landing page instead, below.)
-    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"]];
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"], ["halo_prog", "Halo: Combat Evolved Trial"]];
     const keep = params.toString();
     document.body.innerHTML =
       `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +
