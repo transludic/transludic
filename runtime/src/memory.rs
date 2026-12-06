@@ -62,7 +62,18 @@ pub const GUEST_SIZE: usize = if cfg!(feature = "guest-3g") {
 /// one load or store with the base folded into its offset (rather than an add of a base held
 /// in a local). Zero-initialized, it takes no space in the module, but the program's memory
 /// must start at least this large (web/host.ts).
-#[cfg(target_arch = "wasm32")]
+///
+/// With the `guest-dynamic` feature the guest is sized when the program starts instead: it
+/// begins GUEST_GAP past the linker's `__heap_end` (the end of the module's own initial memory,
+/// also an address known when linking, so accesses fold the same way) and runs to TOP_GAP short
+/// of the end of the memory the page created (`init_guest_size`, from web/host.ts's `memory`
+/// initial size). Rust's wasm allocator takes `__heap_base..__heap_end` first and then only grows
+/// memory, so every host allocation lands below the guest or above the page's initial size.
+/// The gap below is for what post-link tools put at the old end of memory: wasm-bindgen's
+/// threads transform raises the module's minimum by a page and keeps its thread-id counter and
+/// start-up lock there (at `__heap_end`, which would be guest address 0). The gap above keeps a
+/// wide access at the guest's last bytes (SLACK) out of the allocator's first grown chunk.
+#[cfg(all(target_arch = "wasm32", not(feature = "guest-dynamic")))]
 pub const WASM_GUEST_SIZE: usize = if GUEST_SIZE > 1280 << 20 {
     1 << 30 // guest-2g/3g: only the compile_error below, not an oversized array as well
 } else {
@@ -120,23 +131,101 @@ pub fn note_guest_top(end: u32) {
         log::info!(
             "guest memory: in use up to {} MB of {} MB",
             end >> 20,
-            GUEST_SIZE >> 20
+            guest_size() >> 20
         );
     }
+}
+
+/// Whether the guest is sized at startup (`guest-dynamic` on wasm), so callers can skip
+/// `init_guest_size`'s inputs when it is not (the branch folds away).
+pub const GUEST_DYNAMIC: bool = cfg!(all(target_arch = "wasm32", feature = "guest-dynamic"));
+
+#[cfg(all(target_arch = "wasm32", feature = "guest-dynamic"))]
+unsafe extern "C" {
+    /// wasm-ld: the end of the module's initial memory (page-aligned).
+    static __heap_end: u8;
+}
+
+/// `guest-dynamic`: room left after `__heap_end` before the guest (16 of the one page
+/// wasm-bindgen adds), and after the guest before the page's initial size.
+#[cfg(all(target_arch = "wasm32", feature = "guest-dynamic"))]
+const GUEST_GAP: usize = 1 << 20;
+#[cfg(all(target_arch = "wasm32", feature = "guest-dynamic"))]
+const TOP_GAP: usize = 0x1_0000;
+
+/// `guest-dynamic`: the guest's base, `__heap_end + GUEST_GAP` (a link-time constant).
+#[cfg(all(target_arch = "wasm32", feature = "guest-dynamic"))]
+#[inline(always)]
+fn dynamic_base() -> *mut u8 {
+    (&raw const __heap_end).wrapping_add(GUEST_GAP).cast_mut()
+}
+
+/// The guest's size once `init_guest_size` set it (`guest-dynamic`).
+#[cfg(all(target_arch = "wasm32", feature = "guest-dynamic"))]
+static DYNAMIC_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The guest memory's size: GUEST_SIZE, or with `guest-dynamic` on wasm what `init_guest_size`
+/// found.
+pub fn guest_size() -> usize {
+    #[cfg(all(target_arch = "wasm32", feature = "guest-dynamic"))]
+    {
+        let size = DYNAMIC_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            size != 0,
+            "guest-dynamic: guest_size before init_guest_size"
+        );
+        size
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "guest-dynamic")))]
+    GUEST_SIZE
+}
+
+/// `guest-dynamic`: size the guest from the wasm memory's initial size in bytes (the page's
+/// THESEUS_WASM_INITIAL), before any `guest_size` or `Memory::leak_new`. The guest is
+/// `__heap_end + GUEST_GAP .. initial - TOP_GAP`, at most 2 GB less 64 KB (a Rust slice's limit
+/// on wasm32). Without
+/// the feature (GUEST_DYNAMIC false) it does nothing.
+pub fn init_guest_size(initial: Option<usize>) {
+    #[cfg(all(target_arch = "wasm32", feature = "guest-dynamic"))]
+    {
+        let base = dynamic_base() as usize;
+        let current = core::arch::wasm32::memory_size(0) << 16;
+        let Some(initial) = initial else {
+            panic!("guest-dynamic: the page didn't pass THESEUS_WASM_INITIAL (web/host.ts)");
+        };
+        assert!(
+            initial <= current && initial >= base + TOP_GAP + (16 << 20),
+            "guest-dynamic: initial memory {initial:#x} must cover the module ({base:#x}) and \
+             16 MB of guest, within the memory's {current:#x}"
+        );
+        // With guest-fold, offsets stop at 512 MB: more guest would never be reached.
+        let size = ((initial - TOP_GAP - base) & !0xffff)
+            .min((1 << 31) - 0x1_0000)
+            .min(FOLD_MASK as usize + 1);
+        DYNAMIC_SIZE.store(size, std::sync::atomic::Ordering::Relaxed);
+        log::info!(
+            "guest memory: {} MB at {base:#x} (guest-dynamic)",
+            size >> 20
+        );
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "guest-dynamic")))]
+    let _ = initial;
 }
 /// Page-aligned, so guest addresses keep their alignment on the host: a bare byte array has
 /// alignment 1, and the linker once put it at an odd address (every aligned guest access
 /// misaligned; zerocopy's u16 view of the command line panicked).
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "guest-dynamic")))]
 #[repr(C, align(4096))]
 struct WasmGuest([u8; WASM_GUEST_SIZE + SLACK]);
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "guest-dynamic")))]
 static mut WASM_GUEST: WasmGuest = WasmGuest([0; WASM_GUEST_SIZE + SLACK]);
 
 impl Memory<'_> {
     #[inline(always)]
     fn base(&self) -> *mut u8 {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", feature = "guest-dynamic"))]
+        return dynamic_base();
+        #[cfg(all(target_arch = "wasm32", not(feature = "guest-dynamic")))]
         return (&raw mut WASM_GUEST).cast::<u8>();
         #[cfg(not(target_arch = "wasm32"))]
         return self.base;
@@ -290,7 +379,15 @@ impl Memory<'static> {
     /// Guest memory of `size` bytes (`bytes`), in an allocation covering every address
     /// `read`/`write` can form (see the struct).
     pub fn leak_new(size: usize) -> Self {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", feature = "guest-dynamic"))]
+        let base = {
+            static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            assert!(
+                size <= guest_size() && !TAKEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+            );
+            dynamic_base()
+        };
+        #[cfg(all(target_arch = "wasm32", not(feature = "guest-dynamic")))]
         let base = {
             static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             assert!(

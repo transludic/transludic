@@ -53,7 +53,8 @@ pub use fpu::{
 pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};
 pub use memory::{
-    FOLD_MASK, GUEST_SIZE, GUEST_TOP, Memory, fold, folds_contiguous, note_guest_top,
+    FOLD_MASK, GUEST_DYNAMIC, GUEST_SIZE, GUEST_TOP, Memory, fold, folds_contiguous, guest_size,
+    init_guest_size, note_guest_top,
 };
 pub use mmx::MMX;
 pub use ops::*;

@@ -412,7 +412,7 @@ fn fail_test(ctx: &mut Context) {
         "guest-range" => {
             // A guest read 16 MB past the guest memory: natively the guard (guard_guest)
             // reports it; on the web it reads the host's own memory.
-            let addr = runtime::GUEST_SIZE as u32 + (16 << 20);
+            let addr = runtime::guest_size() as u32 + (16 << 20);
             let v = ctx.memory.read::<u32>(std::hint::black_box(addr));
             log::warn!("THESEUS_FAIL_TEST guest-range: read {v:#x} at {addr:#x}");
         }

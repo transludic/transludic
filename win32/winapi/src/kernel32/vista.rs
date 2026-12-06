@@ -128,7 +128,7 @@ pub fn GetProcessId(_ctx: &mut Context, Process: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn GlobalMemoryStatusEx(ctx: &mut Context, lpBuffer: u32) -> bool {
     // MEMORYSTATUSEX: dwLength, dwMemoryLoad, then 7 u64s.
-    let total = runtime::GUEST_SIZE as u64;
+    let total = runtime::guest_size() as u64;
     let vals: [u64; 7] = [
         2 * total, // ullTotalPhys
         total,     // ullAvailPhys

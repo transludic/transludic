@@ -43,6 +43,9 @@ guest-64m = []
 # allocator keeps two live ranges from folding onto one another (mapping.rs). Costs an AND per
 # access. Use with guest-512m or below.
 guest-fold = []
+# wasm: the guest is sized when the program starts, from the page's initial memory (memory.rs
+# init_guest_size), not by a guest-<n> feature; the module's own minimum is then its static data.
+guest-dynamic = []
 null_page_check = []
 # Segment bases for string instructions in protected mode (dos.rs SEG_BASES): only flat DOS
 # programs' extenders hand out selectors with nonzero bases. The dos crate turns it on; off, the

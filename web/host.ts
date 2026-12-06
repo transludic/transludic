@@ -1294,6 +1294,9 @@ function shotOf(canvas: HTMLCanvasElement): Shot {
 /// `memory`: the wasm memory's initial size and maximum, in MB. At least the module's minimum (its
 /// static data, mostly the guest memory: build-wasm.sh prints it), with room for the program's
 /// first allocations; the maximum, for all the program can ever allocate (DEFAULT_MEMORY if not set).
+/// A program built with runtime guest-dynamic has no guest in its minimum: its guest is the initial
+/// size less the module's static data, and the host's heap grows from the initial size toward the
+/// maximum (so maximum - initial is the host's room).
 type Program = {
   /** Its name, for a hosted build's start screen. */
   title?: string;
@@ -1718,6 +1721,9 @@ async function main() {
     console.log(`d3d9: ${gpu ? `WebGPU (${gpu.adapter}; features: ${gpu.features.join(", ") || "none"})` : "WebGL 2"}`);
     telemetry?.sample({ kind: "d3d9", backend: gpu ? "webgpu" : "gl", adapter: gpu?.adapter, features: gpu?.features });
   }
+  // The wasm memory's initial size in bytes: a program built with runtime guest-dynamic sizes its
+  // guest from it (runtime memory.rs init_guest_size); others ignore it.
+  env.push(["THESEUS_WASM_INITIAL", String(memorySize.initial * 65536)]);
   // What this browser's WebGL offers (the worker records GL without asking the page, so it's told
   // up front: THESEUS_WEBGL_EXT; d3d9 uploads DXT textures as they are with S3TC). Logged and
   // sent to telemetry, so a run on a device says which compressed formats it has.

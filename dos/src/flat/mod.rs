@@ -130,7 +130,7 @@ impl State {
 }
 
 fn heap_end() -> u32 {
-    HEAP_MAX.min(runtime::GUEST_SIZE as u32 - 0x10_0000)
+    HEAP_MAX.min(runtime::guest_size() as u32 - 0x10_0000)
 }
 
 /// The extended-memory heap's range for a program whose objects end at `image_top`: from
@@ -263,7 +263,12 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
         });
     }
 
-    let mut memory = Memory::leak_new(runtime::GUEST_SIZE);
+    if runtime::GUEST_DYNAMIC {
+        runtime::init_guest_size(
+            host::env_var("THESEUS_WASM_INITIAL").and_then(|v| v.parse().ok()),
+        );
+    }
+    let mut memory = Memory::leak_new(runtime::guest_size());
     // Real-mode memory starts at address 0 (the IVT).
     memory.null_page = false;
     let args = host::env_var("THESEUS_CMDLINE").unwrap_or_default();
@@ -275,7 +280,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
 
     let mut regs = Regs::default();
     let mut mappings = Mappings::default();
-    mappings.set_limit(runtime::GUEST_SIZE);
+    mappings.set_limit(runtime::guest_size());
     (exe.init)(&mut regs, &mut memory, &mut mappings);
     // Where the program's objects end: the PSP's 0x5c (DOS/4GW) tells Watcom's startup code.
     let top = mappings
