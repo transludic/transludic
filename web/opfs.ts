@@ -212,6 +212,11 @@ export class ProgramFiles {
   private waitingNow = 0;
   private waitingSince: number | undefined;
   private waitEnded = 0;
+  /** Of them, waits for a piece in no working set's queue (a load the sets didn't record, e.g. a
+   * level other than the recorded one): a later set the program read from (promoted) starts
+   * nothing new meanwhile, so it doesn't take that load's bandwidth for pieces the load may not
+   * read (the training map shares two thirds of its pieces with Liberty Island's set). */
+  private outsideNow = 0;
   /** The program's recent reads: [ended at, ms], for the fill's pause. */
   private recent: [number, number][] = [];
 
@@ -285,7 +290,7 @@ export class ProgramFiles {
    * if there's no such file or it's shorter. */
   async read(path: string, into: Uint8Array, offset = 0): Promise<boolean> {
     const begin = performance.now();
-    const wait = { net: false };
+    const wait = { net: false, outside: false };
     let ok = false;
     try {
       ok = await this.readInto(path, into, offset, wait);
@@ -302,6 +307,7 @@ export class ProgramFiles {
           this.waitEnded = now;
           this.pump(); // the fill may go on
         }
+        if (wait.outside && --this.outsideNow === 0) this.pump();
       }
       if (ms > 16) this.stats.slowWaits++;
       this.recent.push([now, ms]);
@@ -323,7 +329,11 @@ export class ProgramFiles {
 
   /** The read `wait` waits on the network (stats, the loading indicator, the fill's pause). Fill
    * downloads with much still to come make way. */
-  private netWait(wait: { net: boolean }) {
+  private netWait(wait: { net: boolean; outside: boolean }, outside = false) {
+    if (outside && !wait.outside) {
+      wait.outside = true;
+      this.outsideNow++;
+    }
     if (wait.net) return;
     wait.net = true;
     if (this.waitingNow++ === 0) this.waitingSince = performance.now();
@@ -601,8 +611,14 @@ export class ProgramFiles {
   /** Start what can start: the eager sets' pieces, then (after the first frame, when the program
    * isn't busy) the fill's. */
   private pump() {
-    for (const set of this.sets) {
+    const held = !this.fill.forced && this.outsideNow > 0;
+    for (const [i, set] of this.sets.entries()) {
       if (!set.eager) continue;
+      if (i > 0 && held && set.jobs.length) {
+        clearTimeout(this.pumpTimer);
+        this.pumpTimer = setTimeout(() => this.pump(), 100);
+        continue;
+      }
       while (set.jobs.length && this.eagerBusy < (this.fill.forced ? EAGER_LANES + FILL_LANES : EAGER_LANES)) this.run(set.jobs.shift()!, "eager");
     }
     if (!this.fill.started || this.stats.fill.done || !this.present) return;
@@ -714,6 +730,13 @@ export class ProgramFiles {
       });
   }
 
+  /** A piece of the file queued in a working set (its name in cache/), if any. */
+  private inSet(entry: Entry): string | undefined {
+    if (this.setOf.has(entry.hash!)) return entry.hash!;
+    for (let n = 0; n < this.chunks(entry); n++) if (this.setOf.has(this.pieceName(entry, n))) return this.pieceName(entry, n);
+    return undefined;
+  }
+
   /** The program read a piece of a working set's set not fetched yet: it's loading that set (a
    * level), so the rest of it comes now, in parallel. */
   private promote(name: string) {
@@ -726,7 +749,7 @@ export class ProgramFiles {
     this.pump();
   }
 
-  private async readInto(path: string, into: Uint8Array, offset: number, wait: { net: boolean }): Promise<boolean> {
+  private async readInto(path: string, into: Uint8Array, offset: number, wait: { net: boolean; outside: boolean }): Promise<boolean> {
     this.stats.reads++;
     const end = offset + into.length;
     if (this.written.has(path)) {
@@ -758,10 +781,11 @@ export class ProgramFiles {
     // Whole: here, on its way, or to fetch (a small file, or one cheaper whole).
     if (await this.readLocal(entry.hash, entry.size, into, offset, wait)) return true;
     if (!chunked || this.noRange || (this.wholeFirst.has(path) && !this.chunksOnly.has(path))) {
-      this.promote(entry.hash);
+      const queued = this.inSet(entry);
+      if (queued) this.promote(queued);
       const pending = this.inflight.get(entry.hash);
       if (pending && !pending.aborted) pending.cls = "fg";
-      this.netWait(wait);
+      this.netWait(wait, !queued);
       const data = await this.fetchPiece(path, entry, -1, "fg");
       if (!data) return false;
       into.set(data.subarray(offset, end));
@@ -776,8 +800,9 @@ export class ProgramFiles {
       const name = this.pieceName(entry, n);
       // (The whole file may have come meanwhile.)
       if (!(await this.readLocal(entry.hash, entry.size, piece, at, wait)) && !(await this.readLocal(name, size, piece, from, wait))) {
+        const outside = !this.setOf.has(name);
         this.promote(name);
-        this.netWait(wait);
+        this.netWait(wait, outside);
         const data = await this.fetchPiece(path, entry, n, "fg");
         if (!data) return false;
         piece.set(data.subarray(from, from + piece.length));
@@ -790,7 +815,7 @@ export class ProgramFiles {
   /** Fill `into` from the download `name` (`size` bytes) at `at`, from memory or cache/, waiting
    * for it if it's being downloaded; false if it isn't here. A whole file the fill is downloading,
    * with much still to come, isn't waited for (the program reads its chunks instead). */
-  private async readLocal(name: string, size: number, into: Uint8Array, at: number, wait: { net: boolean }): Promise<boolean> {
+  private async readLocal(name: string, size: number, into: Uint8Array, at: number, wait: { net: boolean; outside: boolean }): Promise<boolean> {
     const pending = this.inflight.get(name);
     if (pending && !pending.aborted && !(pending.cls === "fill" && pending.total - pending.got > WAIT_FILL_MAX && size >= CHUNKED)) {
       pending.cls = "fg";
@@ -1176,6 +1201,7 @@ export class ProgramFiles {
         this.refused.delete(name);
         if (sync.getSize() === size) return sync;
         sync.close();
+        this.have.delete(name); // incomplete: fetched again
         return undefined;
       } catch (e) {
         // Held by another tab (or a reloaded page's worker not gone yet): read the file for now.
@@ -1185,7 +1211,9 @@ export class ProgramFiles {
     }
     try {
       const file = await handle.getFile();
-      return file.size === size ? file : undefined;
+      if (file.size === size) return file;
+      this.have.delete(name);
+      return undefined;
     } catch {
       return undefined;
     }
