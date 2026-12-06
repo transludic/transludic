@@ -72,6 +72,13 @@ export interface TouchButton {
   aim?: boolean;
   /** Where it sits instead while the look stick is on (clear of the look zone). */
   atLook?: TouchButton["at"];
+  /** Where it sits on a phone (PHONE), whatever the look stick: a phone's landscape height has
+   * no room for the tablet's rows. */
+  atPhone?: TouchButton["at"];
+  /** On a phone, behind the layout's More button: shown while it's toggled on. */
+  more?: boolean;
+  /** On a phone, shown only in Mouse mode (menus, dialogs: Enter). */
+  phoneMouseOnly?: boolean;
 }
 
 export interface TouchLayout {
@@ -90,6 +97,8 @@ export interface TouchLayout {
     runKey?: string;
   };
   buttons: TouchButton[];
+  /** On a phone, where the More button sits that shows and hides the buttons marked `more`. */
+  morePhone?: TouchButton["at"];
   /** A row of small keys along the top, below the page's ⋯ button (Deus Ex's belt slots: the game
    * draws its belt along the bottom). */
   strip?: { label: string; key: string }[];
@@ -190,19 +199,22 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     playTapsStay: true,
     lookStick: true,
     lookStickTablet: true,
+    morePhone: ["tl", 1.95, 0.75],
     buttons: [
       { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true }, // FireWeapon
       { label: "Use", action: { key: "KeyE" }, at: ["br", 2.55, 0.8], atLook: ["br", 4.95, 1.05], big: true }, // UseAction / ActionMenu
-      { label: "Pick up", action: { key: "Space" }, at: ["br", 0.75, 2.75], atLook: ["br", 0.75, 4.15] }, // PickupItem / PickupMenu
-      { label: "Sneak", action: { key: "ControlLeft" }, at: ["br", 2.15, 2.25], atLook: ["br", 1.95, 4.15], toggle: true }, // CrouchSneak
-      { label: "Run", action: { key: "ShiftLeft" }, at: ["br", 3.6, 1.6], atLook: ["br", 3.15, 4.15], toggle: true }, // Run
-      { label: "Holster", action: { mouse: 2 }, at: ["br", 1.95, 3.45], atLook: ["br", 4.35, 4.15] }, // Holster / InventoryMenu
-      { label: "Reload", action: { key: "KeyR" }, at: ["br", 3.3, 2.95], atLook: ["br", 5.55, 4.15] }, // ReloadWeapon
+      // On a phone: Fire, Use, Run and Sneak around the look stick; the rest behind More, in a
+      // row under the top-left buttons; Enter only in Mouse mode.
+      { label: "Pick up", action: { key: "Space" }, at: ["br", 0.75, 2.75], atLook: ["br", 0.75, 4.15], atPhone: ["tl", 0.75, 1.95], more: true }, // PickupItem / PickupMenu
+      { label: "Sneak", action: { key: "ControlLeft" }, at: ["br", 2.15, 2.25], atLook: ["br", 1.95, 4.15], atPhone: ["br", 3.75, 4.15], toggle: true }, // CrouchSneak
+      { label: "Run", action: { key: "ShiftLeft" }, at: ["br", 3.6, 1.6], atLook: ["br", 3.15, 4.15], atPhone: ["br", 4.95, 4.15], toggle: true }, // Run
+      { label: "Holster", action: { mouse: 2 }, at: ["br", 1.95, 3.45], atLook: ["br", 4.35, 4.15], atPhone: ["tl", 3.15, 1.95], more: true }, // Holster / InventoryMenu
+      { label: "Reload", action: { key: "KeyR" }, at: ["br", 3.3, 2.95], atLook: ["br", 5.55, 4.15], atPhone: ["tl", 1.95, 1.95], more: true }, // ReloadWeapon
       { label: "‹", action: { wheel: 1 }, at: ["bl", 0.75, 3.35] }, // MenuUp
       { label: "›", action: { wheel: -1 }, at: ["bl", 1.95, 3.35] }, // MenuDown
-      { label: "Item", action: { key: "KeyI" }, at: ["tl", 1.95, 0.75] }, // CycleInventory
-      { label: "Map", action: { key: "KeyM" }, at: ["tr", 0.75, 2.95], atLook: ["tl", 3.15, 0.75] },
-      { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+      { label: "Item", action: { key: "KeyI" }, at: ["tl", 1.95, 0.75], atPhone: ["tl", 4.35, 1.95], more: true }, // CycleInventory
+      { label: "Map", action: { key: "KeyM" }, at: ["tr", 0.75, 2.95], atLook: ["tl", 3.15, 0.75], atPhone: ["tl", 5.55, 1.95], more: true },
+      { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75], phoneMouseOnly: true },
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true }, // IngameMenu
     ],
   } }),
@@ -448,6 +460,9 @@ export function lookStickRate(x: number, y: number, yFactor: number): [number, n
  * lost under ?fps (host.ts TOUCH_STEP_MS spaces taps the same way). */
 const MIN_PRESS_MS = 50;
 
+/** A phone: a touch screen under 500 CSS px on its short side (as lookStickOn decides). */
+const PHONE = window.matchMedia("(pointer: coarse)").matches && Math.min(screen.width, screen.height) < 500;
+
 /** Button size, CSS pixels (a thumb): 64 on an iPad, smaller on a phone so the right thumb's
  * column fits a landscape iPhone's height (about 340 px under Safari's bars) without buttons
  * overlapping. Every position is in thumbs, so the layout scales with it. */
@@ -483,6 +498,9 @@ const STYLE = `
 .touchui .strip .key { position: static; width: 40px; height: 34px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 14px; background: rgba(10,14,20,0.32); border: 1px solid rgba(255,255,255,0.3); }
 .touchui .strip .key.down { background: rgba(255,255,255,0.32); }
 .touchui.hidden > :not(.keep) { display: none; }
+/* A phone: the buttons behind More show while it's on; Enter only in Mouse mode. */
+.touchui:not(.more-open) > .btn.more { display: none; }
+.touchui:not(.hidden) > .mouseonly { display: none; }
 .touchui:not(.hidden) > .back { display: none; }
 /* Mouse mode (a menu up): Back, Mode and Keyboard sit bottom left, clear of the game's menus
    (a game's tab bars and Exit along the top of the screen). */
@@ -547,9 +565,18 @@ export class TouchControls {
     if (this.layout.stick) this.addStick(this.layout.stick);
     if (this.layout.lookStick && this.layout.look) this.addLookStick();
     for (const b of this.layout.buttons) this.addButton(b);
+    if (PHONE && this.layout.morePhone && this.layout.buttons.some((b) => b.more)) {
+      const more = document.createElement("div");
+      more.className = "btn";
+      more.textContent = "More";
+      place(more, this.layout.morePhone);
+      this.root.appendChild(more);
+      this.press(more, () => more.classList.toggle("on", this.root.classList.toggle("more-open")));
+    }
     // The look stick's setting moves the buttons that have a place for it.
     const placeButtons = () => {
-      for (const [el, b] of this.buttonEls) place(el, this.layout.lookStick && lookStickOn(this.layout) && b.atLook ? b.atLook : b.at);
+      const look = this.layout.lookStick && lookStickOn(this.layout);
+      for (const [el, b] of this.buttonEls) place(el, (PHONE && b.atPhone) || (look && b.atLook) || b.at);
     };
     placeButtons();
     window.addEventListener(SETTINGS_EVENT, placeButtons);
@@ -604,7 +631,7 @@ export class TouchControls {
 
   private addButton(b: TouchButton) {
     const el = document.createElement("div");
-    el.className = `btn${b.big ? " big" : ""}${b.label.length > 7 ? " long" : ""}`;
+    el.className = `btn${b.big ? " big" : ""}${b.label.length > 7 ? " long" : ""}${PHONE && b.more ? " more" : ""}${PHONE && b.phoneMouseOnly ? " keep mouseonly" : ""}`;
     el.textContent = b.label;
     place(el, b.at);
     this.buttonEls.push([el, b]);
