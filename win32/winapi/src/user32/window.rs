@@ -61,13 +61,33 @@ impl Window {
         }
         // Nothing drawn with GDI yet: nothing to show (in the browser, OpenGL frames don't go
         // through these pixels, and a paint of the game's window came before any).
-        let Some(pixels) = self.pixels else { return };
+        if self.pixels.is_none() {
+            return;
+        }
         // A DirectDraw primary is the screen (exclusive full screen): the window's GDI pixels
         // (a background erased white, an empty GetDC/ReleaseDC) would flash over its frames.
-        // StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's.
+        // StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's;
+        // in the browser the Dark Engine's (d3d6) black ones between its GL frames.
         if self.ddraw_primary {
             return;
         }
+        if crate::d3d6::lock_trace() {
+            log::info!(
+                "user32: the window's GDI pixels shown ({}x{})",
+                self.width,
+                self.height
+            );
+        }
+        self.show_pixels(ctx);
+    }
+
+    /// Show the window's pixels: GDI's, or a frame rendered elsewhere (present_rgba_bottom_up,
+    /// natively), which is the screen's content even over a DirectDraw primary.
+    fn show_pixels(&mut self, ctx: &mut Context) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        let Some(pixels) = self.pixels else { return };
         let stride = self.width * 4;
         let pixels = &mut ctx.memory[pixels..][..(self.height * stride) as usize];
         dump_frame(self.width, self.height, || Some((&*pixels).into()));
@@ -89,6 +109,13 @@ pub fn create_host_window(title: &str, width: u32, height: u32) -> HWND {
         state().create_host_window(hwnd, title, 0, 0, width, height);
     }
     hwnd
+}
+
+/// A DirectDraw primary surface shows on the host window (see Window::flush).
+pub fn set_ddraw_primary() {
+    if let Some(w) = state().window.borrow().as_ref() {
+        w.borrow_mut().ddraw_primary = true;
+    }
 }
 
 /// Size the host window (a DirectDraw display mode: the screen is the window).
@@ -148,7 +175,7 @@ pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height
         let dst = pixels + y * 4 * window.width;
         ctx.memory[dst..][..stride].copy_from_slice(src);
     }
-    window.flush(ctx);
+    window.show_pixels(ctx);
 }
 
 /// THESEUS_SHOT_DIR=<dir> (native runs): write every THESEUS_SHOT_EVERY-th presented frame
