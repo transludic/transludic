@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Latent panics in a translated program, found before it runs: each one ends the program the
+first time execution reaches it (a lost mission's CRT code hitting an untranslated fnstenv, a
+timer's KillTimer still a todo!()).
+
+Usage: audit-panics.py <generated dir> [--builtins <builtins.rs>] [--winapi <winapi src>]
+                       [--ignore <file>]
+  <generated dir>  tc's output, the directory of generated *.rs (e.g. out/foo/src/generated)
+  --builtins       the program's builtins table (tc --emit-builtins): adds sections 2 and 3
+  --winapi         winapi's sources (default: this checkout's win32/winapi/src)
+  --ignore         addresses (hex, one per line, # comments) already checked and found not to
+                   be reachable code: listed apart and not counted as ungated
+
+1. Instructions tc leaves as `panic!("<Mnemonic> not implemented")`, split by whether the
+   program can reach them on the CPU the runtime reports. The generated code says which cpuid it
+   calls: cpuid_sse2 (tc --sse) or cpuid64 report SSE2 and nothing newer; plain cpuid reports
+   FPU, TSC and MMX only. Instructions beyond that sit behind the program's own CPU-feature
+   checks (GATED). Everything else is UNGATED: it runs wherever its code does. A program that
+   never calls cpuid gates nothing. Untranslated instructions in data that tc's memory scan
+   decoded as code also land here (outsb, aas, arpl... at addresses that read as ASCII): check
+   the address before implementing one.
+2. Imports bound to panicking stubs (functions winapi doesn't have), by DLL.
+3. Imported winapi functions whose body has todo!/unimplemented!/panic! (comments ignored).
+   Most panic only for an unusual argument; read the line.
+
+Exits 1 if any ungated instruction is left, so a build script can stop on it. Mnemonics are
+iced-x86's names. The gated tables are by name, so an instruction missing from them is reported
+as ungated: on the safe side.
+"""
+import argparse
+import collections
+import pathlib
+import re
+import sys
+
+# Beyond SSE2: SSE3, SSSE3, SSE4.1/4.2, BMI/ABM/POPCNT and 3DNow!/AMD prefetch.
+BEYOND_SSE2 = {
+    "Addsubpd", "Addsubps", "Haddpd", "Haddps", "Hsubpd", "Hsubps", "Lddqu", "Movddup",
+    "Movshdup", "Movsldup", "Fisttp", "Monitor", "Mwait",
+    "Pabsb", "Pabsd", "Pabsw", "Palignr", "Phaddd", "Phaddsw", "Phaddw", "Phsubd", "Phsubsw",
+    "Phsubw", "Pmaddubsw", "Pmulhrsw", "Pshufb", "Psignb", "Psignd", "Psignw",
+    "Blendpd", "Blendps", "Blendvpd", "Blendvps", "Dppd", "Dpps", "Extractps", "Insertps",
+    "Movntdqa", "Mpsadbw", "Packusdw", "Pblendvb", "Pblendw", "Pcmpeqq", "Pcmpgtq",
+    "Pcmpestri", "Pcmpestrm", "Pcmpistri", "Pcmpistrm", "Pextrb", "Pextrd", "Pextrq",
+    "Phminposuw", "Pinsrb", "Pinsrd", "Pinsrq", "Pmuldq", "Pmulld", "Ptest", "Roundpd",
+    "Roundps", "Roundsd", "Roundss", "Crc32", "Popcnt", "Lzcnt",
+    "Andn", "Bextr", "Blsi", "Blsmsk", "Blsr", "Bzhi", "Mulx", "Pdep", "Pext", "Rorx", "Sarx",
+    "Shlx", "Shrx", "Prefetch", "Prefetchw", "Femms",
+}
+# SSE, SSE2 and the P6 additions plain cpuid doesn't report (CMOV, CX8, FXSR).
+SSE_SSE2_P6 = {
+    "Cmpxchg8b", "Fcomi", "Fcomip", "Fucomi", "Fucomip", "Fxsave", "Fxrstor", "Ldmxcsr",
+    "Stmxcsr", "Sfence", "Lfence", "Mfence", "Clflush", "Pause", "Maskmovq", "Maskmovdqu",
+    "Movntq", "Movnti", "Movntps", "Movntpd", "Movntdq", "Movdq2q", "Movq2dq", "Movdqa",
+    "Movdqu", "Pshufd", "Pshufhw", "Pshuflw", "Pshufw", "Pextrw", "Pinsrw", "Pmovmskb",
+    "Pavgb", "Pavgw", "Pmaxsw", "Pmaxub", "Pminsw", "Pminub", "Psadbw", "Pmulhuw", "Pmuludq",
+    "Paddq", "Psubq", "Pslldq", "Psrldq", "Punpckhqdq", "Punpcklqdq",
+    "Prefetchnta", "Prefetcht0", "Prefetcht1", "Prefetcht2",
+}
+
+
+def beyond_sse2(m):
+    return (m in BEYOND_SSE2 or m.startswith("V")  # VEX/EVEX: AVX and later
+            or re.fullmatch(r"P(min|max)(sb|sd|uw|ud)|Pmov[sz]x\w+", m) is not None)
+
+
+def sse_sse2_p6(m):
+    return (m in SSE_SSE2_P6 or m.startswith(("Cmov", "Fcmov"))
+            or re.fullmatch(r"(?!P)\w+(ps|pd|ss|sd)", m) is not None)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("generated", type=pathlib.Path)
+    ap.add_argument("--builtins", type=pathlib.Path)
+    ap.add_argument("--winapi", type=pathlib.Path,
+                    default=pathlib.Path(__file__).resolve().parent / "win32/winapi/src")
+    ap.add_argument("--ignore", type=pathlib.Path)
+    args = ap.parse_args()
+    ignore = set()
+    if args.ignore:
+        for line in args.ignore.read_text().splitlines():
+            line = line.split("#")[0].strip()
+            if line:
+                ignore.add(int(line, 16))
+
+    ops = collections.Counter()
+    where = collections.defaultdict(list)
+    cpuids = collections.Counter()
+    ignored = collections.Counter()
+    for f in sorted(args.generated.glob("*.rs")):
+        lines = f.read_text(errors="replace").splitlines()
+        for i, line in enumerate(lines):
+            for c in re.findall(r"ctx\.(cpuid(?:_sse2|64)?)\(\)", line):
+                cpuids[c] += 1
+            m = re.search(r'panic!\("([A-Za-z0-9_]+) not implemented"\)', line)
+            if m:
+                a = re.match(r"\s*// ([0-9a-f]{8,16}) ", lines[i - 1] if i else "")
+                if a and int(a[1], 16) in ignore:
+                    ignored[m[1]] += 1
+                    continue
+                ops[m[1]] += 1
+                where[m[1]].append(a[1] if a else f"{f.name}:{i + 1}")
+    if not ops and not any(args.generated.glob("*.rs")):
+        sys.exit(f"{args.generated}: no generated *.rs")
+
+    if cpuids["cpuid_sse2"] or cpuids["cpuid64"]:
+        cpu, gated = "SSE2 (cpuid_sse2/cpuid64)", beyond_sse2
+    elif cpuids["cpuid"]:
+        cpu, gated = "FPU, TSC, MMX (cpuid)", lambda m: beyond_sse2(m) or sse_sse2_p6(m)
+    else:
+        cpu, gated = "none: the program never calls cpuid", lambda m: False
+    ungated = {m: n for m, n in ops.items() if not gated(m)}
+    print(f"1. instructions tc leaves as panics: {sum(ops.values())} sites, {len(ops)} kinds; "
+          f"cpu reported: {cpu}")
+    print("   gated:", " ".join(f"{m}({n})" for m, n in ops.most_common() if m not in ungated)
+          or "none")
+    if ignored:
+        print(f"   ignored ({args.ignore}):", " ".join(f"{m}({n})" for m, n in ignored.most_common()))
+    print("   UNGATED (reachable on the reported CPU):" + ("" if ungated else " none"))
+    for m, n in sorted(ungated.items(), key=lambda kv: -kv[1]):
+        more = " ..." if n > 6 else ""
+        print(f"     {m:12} {n:4}  at {' '.join(where[m][:6])}{more}")
+
+    if args.builtins:
+        b = args.builtins.read_text()
+        stubs = sorted(set(re.findall(r"stubs::([a-z0-9_]+?)__([A-Za-z0-9_]+) as", b)))
+        by_dll = collections.Counter(d for d, _ in stubs)
+        print(f"2. imports bound to panicking stubs: {len(stubs)}",
+              " ".join(f"{d}({n})" for d, n in by_dll.most_common()))
+        for d, fn in stubs:
+            if d != "opengl32":  # legacy GL 1.x: imported by the table, rarely called
+                print(f"     {d}!{fn}")
+
+        pairs = set(re.findall(
+            r"winapi::([a-z0-9_]+)(?:::[a-z0-9_]+)*::([A-Za-z0-9_]+)_(?:stdcall|cdecl) as", b))
+        hits = []
+        for f in sorted(args.winapi.rglob("*.rs")):
+            mod = f.relative_to(args.winapi).parts[0].removesuffix(".rs")
+            src = f.read_text(errors="replace")
+            for m in re.finditer(r'#\[win32_derive::dllexport[^\]]*\]\s*\n\s*pub (?:unsafe )?'
+                                 r'(?:extern "C" )?fn ([A-Za-z0-9_]+)\b', src):
+                if (mod, m[1]) not in pairs:
+                    continue
+                nxt = src.find("#[win32_derive::dllexport", m.end())
+                body = "\n".join(l.split("//")[0]
+                                 for l in src[m.end():nxt if nxt > 0 else None].splitlines())
+                kind = [t for t in ("todo!(", "unimplemented!(", "panic!(") if t in body]
+                if kind:
+                    line = src[:m.start()].count("\n") + 2
+                    hits.append(f"     {f.relative_to(args.winapi)}:{line} {m[1]} ({kind[0][:-2]})")
+        print(f"3. imported winapi functions that can panic: {len(hits)} of {len(pairs)}")
+        print("\n".join(hits) or "     none")
+
+    sys.exit(1 if ungated else 0)
+
+
+if __name__ == "__main__":
+    main()
