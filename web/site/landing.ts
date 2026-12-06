@@ -15,7 +15,7 @@ async function main() {
     fetch(`${INDEX_BASE}${size.dataset["first"]}-first.json`, { cache: "no-cache" })
       .then((r) => r.json())
       .then((first: { wasm: number; files: number }) => {
-        size.textContent = `First start: about ${Math.round((first.wasm + first.files) / 2 ** 20)} MB to download.`;
+        size.textContent = `First start: about ${Math.round((first.wasm + first.files) / 2 ** 20)} MB to download; the rest comes in the background as you play.`;
       })
       .catch(() => {});
   }

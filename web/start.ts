@@ -1,8 +1,9 @@
 // The start screen of a hosted build (config.ts HOSTED): the game's name and a button. Starting
 // takes a tap or click, which is also what lets audio start on iOS (audio.ts resumes its context
 // on it). Then a progress bar shows the first start's download, the program's wasm module and the
-// game files it reads as it starts: until it has drawn a frame and its downloads pause (a game
-// may draw a blank frame before it loads anything), or the expected bytes are in.
+// game files it reads as it starts: until it has drawn a frame and the downloads it waits for
+// pause (a game may draw a blank frame before it loads anything), or the expected bytes are in.
+// The background download after the first frame (opfs.ts) isn't counted.
 
 import { unlockAudio } from "./audio.js";
 
@@ -20,6 +21,7 @@ const CSS = `
 #start .bar.unknown .fill { width: 30%; animation: slide 1.2s linear infinite; }
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 #start a { color: #8bd; }
+#start p.small { font-size: 13px; color: #888; }
 `;
 
 /** Other features' additions to the start screen (buttons such as saves or offline play): each
@@ -56,16 +58,20 @@ export class StartScreen {
     document.body.appendChild(this.dom);
   }
 
-  /** Waits for the tap or click that starts the game. `note`: a line under the button. */
-  tap(note: string): Promise<void> {
+  /** Waits for the tap or click that starts the game. `note`: a line under the button, and
+   * `small`, one in small print under it. */
+  tap(note: string, small?: string): Promise<void> {
     const button = document.createElement("button");
     button.textContent = "Tap to start";
     if (!matchMedia("(pointer: coarse)").matches) button.textContent = "Click to start";
     const line = document.createElement("p");
     line.textContent = note;
+    const fine = document.createElement("p");
+    fine.className = "small";
+    fine.textContent = small ?? "";
     const back = document.createElement("p");
     back.innerHTML = `<a href="./">All games</a> · <a href="credits.html">Credits and licences</a>`;
-    this.dom.append(button, line, back);
+    this.dom.append(button, line, ...(small ? [fine] : []), back);
     for (const hook of startScreenHooks) hook(this.dom);
     button.focus();
     return new Promise((ok) => {
@@ -74,6 +80,7 @@ export class StartScreen {
         unlockAudio();
         button.remove();
         line.remove();
+        fine.remove();
         back.remove();
         ok();
       };

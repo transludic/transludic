@@ -3,9 +3,11 @@
 // over a MessagePort (worker.ts) while it waits. Reads go straight into the program's memory: from
 // OPFS through sync access handles, which only a worker can have, or the network the first time.
 // The page starts it (host.ts) and gets the program's file list from it, then its log lines, the
-// fetch statistics, and a note at the first write (the page asks for persistent storage).
+// fetch statistics, and a note at the first write (the page asks for persistent storage). The page
+// says when the program drew its first frame: the background download (opfs.ts) starts then.
+// While a read has waited on the network a while, it posts `loading` (the page's indicator).
 import { HOSTED } from "./config.js";
-import { ProgramFiles } from "./opfs.js";
+import { ProgramFiles, type Workset } from "./opfs.js";
 import { diag, installDiag } from "./diag.js";
 
 installDiag("file worker");
@@ -21,6 +23,8 @@ export interface IoInit {
    * modules (host.ts). */
   extra?: [string, number, string, string][];
   memory: WebAssembly.Memory;
+  /** The background download after the first frame (the page's `?nofill` turns it off). */
+  fill?: boolean;
 }
 
 /** From the program's worker: a call, and where to store its answer (1 done, 2 failed). */
@@ -76,7 +80,9 @@ export type IoRequest =
   | { req: number; op: "export" }
   | { req: number; op: "import"; files: [string, Uint8Array][] }
   | { req: number; op: "download" }
-  | { req: number; op: "workset" };
+  | { req: number; op: "workset" }
+  | { req: number; op: "worksets" }
+  | { req: number; op: "mark"; name: string };
 
 async function request(r: IoRequest): Promise<unknown> {
   if (!files) throw new Error("the game's files aren't open yet");
@@ -92,10 +98,27 @@ async function request(r: IoRequest): Promise<unknown> {
       return files.downloadAll((have, total) => postMessage({ offline: { have, total } }));
     case "workset":
       return files.workset();
+    case "worksets":
+      return files.worksets();
+    case "mark":
+      return files.mark(r.name);
   }
 }
 
-self.onmessage = async (e: MessageEvent<{ init?: IoInit; port?: MessagePort } & Partial<IoRequest>>) => {
+/** A read waiting on the network this long shows the page's loading indicator. */
+const LOADING_MS = 300;
+let loadingShown = false;
+let fillEnabled = true;
+
+self.onmessage = async (e: MessageEvent<{ init?: IoInit; port?: MessagePort; firstFrame?: boolean } & Partial<IoRequest>>) => {
+  if (e.data.firstFrame) {
+    // The working set's first set ends here (a recording run), and the background download starts.
+    if (files) {
+      files.mark("first");
+      files.startFill(fillEnabled);
+    }
+    return;
+  }
   if (e.data.req !== undefined) {
     const r = e.data as IoRequest;
     request(r).then(
@@ -107,6 +130,7 @@ self.onmessage = async (e: MessageEvent<{ init?: IoInit; port?: MessagePort } & 
   const { init, port } = e.data;
   if (init) {
     memory = init.memory;
+    fillEnabled = init.fill ?? true;
     try {
       files = await ProgramFiles.open(init.name, init.index, init.base, init.reset, log, init.extra);
       for (const path of init.discard) await files.remove(path);
@@ -118,15 +142,29 @@ self.onmessage = async (e: MessageEvent<{ init?: IoInit; port?: MessagePort } & 
     diag("files listed", { files: files.list().length });
     // (Often in a hosted build: its start screen shows the download.)
     setInterval(() => postMessage({ stats: files.stats }), HOSTED ? 250 : 1000);
-    // The working set a recorded run read (`<tree>-workset.json`, tools: the page's
-    // __ioRequest("workset")), downloaded before the program starts: reads that wait on the
-    // network stall the game's frames (a mission's first visit stuttered for seconds on an iPad).
+    setInterval(() => {
+      const ms = files.waitingMs();
+      if ((ms > LOADING_MS) !== loadingShown) {
+        loadingShown = !loadingShown;
+        postMessage({ loading: loadingShown });
+      }
+    }, 100);
+    // The working set a recorded run read (`<tree>-workset.json`: test_hosted.mjs --record and
+    // build.py, or the page's __ioRequest("worksets")). Its first set is fetched now, in parallel
+    // with the program's start, the rest after the first frame (opfs.ts). A bare list (the form
+    // before December 2026) is downloaded before the program starts, as it was then: reads that
+    // wait on the network stall the game's frames (a mission's first visit stuttered for seconds
+    // on an iPad).
     const ws = init.index.replace(/-index\.json$/, "-workset.json");
     if (ws !== init.index && !new URLSearchParams(location.search).has("noworkset")) {
       try {
-        const r = await fetch(ws, { cache: "no-store" });
-        if (r.ok && (r.headers.get("Content-Type") ?? "").includes("json")) {
-          const list = (await r.json()) as [string, number][];
+        const r = await fetch(ws, { cache: "no-cache" });
+        const got = r.ok && (r.headers.get("Content-Type") ?? "").includes("json") ? ((await r.json()) as Workset | [string, number][]) : undefined;
+        if (got && !Array.isArray(got) && got.v === 2) {
+          files.useWorkset(got);
+          log(`working set: ${got.sets.map((s) => `${s.name} ${s.pieces.length}`).join(", ")} pieces\n`);
+        } else if (Array.isArray(got)) {
+          const list = got;
           const t0 = performance.now();
           let lastHave = 0;
           await files.prefetch(list, (have, total) => {
