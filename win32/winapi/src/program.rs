@@ -317,6 +317,7 @@ pub fn run(
     crate::crash::set_context(&ctx);
     crate::stuck::start();
     runtime::interrupt::set_spin_hook(|| {
+        crate::trace::note_spin();
         crate::gil::yield_now();
     });
     runtime::interrupt::set_max_depth(max_call_depth());

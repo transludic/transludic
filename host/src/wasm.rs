@@ -325,6 +325,12 @@ impl Host {
             .send_async("heartbeat_counter", args);
     }
 
+    /// The guest threads' latest calls (host::last_calls): the page's telemetry reads them.
+    pub fn last_calls(&self, addr: u32, slots: u32) {
+        let args = js_sys::Array::of2(&JsValue::from(addr), &JsValue::from(slots));
+        self.chan.lock().unwrap().send_async("last_calls", args);
+    }
+
     /// Hand a written file to the page, which keeps it across reloads. True if it did (then it
     /// can give it back with read_file).
     pub fn persist_file(&self, path: &str, data: &[u8]) -> bool {

@@ -413,6 +413,7 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
     crash::set_context(ctx);
     stuck::start();
     runtime::interrupt::set_spin_hook(|| {
+        crate::trace::note_spin();
         gil::yield_now();
     });
     kernel32::init_static_tls(ctx, &[exe.image_base]);

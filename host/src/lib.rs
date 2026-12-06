@@ -82,6 +82,12 @@ pub fn heartbeat() {
     }
 }
 
+/// The table of each guest thread's latest call and state (winapi trace::LAST_CALLS: `slots`
+/// records of 8 words): the page's telemetry reports it when frames stop.
+pub fn last_calls(addr: usize, slots: usize) {
+    host().last_calls(addr as u32, slots as u32);
+}
+
 /// Wait until the refresh count (refresh_count) is past `seen`, or for `max`, whichever comes
 /// first; without a count, for `max`. Counted as waiting, as `sleep` is.
 pub fn wait_refresh(seen: u32, max: std::time::Duration) {

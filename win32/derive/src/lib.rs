@@ -214,6 +214,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     let trace_cache = format_ident!("{}_trace", name);
 
     let wrapper_name = format_ident!("{}_stdcall", name);
+    let name_lit = name.to_string();
     let wrapper64_name = format_ident!("{}_win64", name);
     let mut call_args = args.iter().map(|(arg, _)| arg);
     call_args.next(); // skip return_addr
@@ -265,6 +266,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             use ::winapi::{ABIReturn, FromABIParam};
             use ::runtime::*;
             #fetch_args
+            ::winapi::trace::note_call(ctx.thread_id, #name_lit, return_addr);
             let trace = ::winapi::trace::get(unsafe { &mut #trace_cache }, file!());
             if matches!(trace, ::winapi::trace::Trace::Before) {
                 #trace

@@ -179,6 +179,7 @@ fn acquire() {
 
 fn acquire_turn() {
     HANDOVERS.fetch_add(1, Ordering::Relaxed);
+    crate::trace::note_state(1);
     let mut turn = TURN.lock().unwrap();
     let ticket = turn.next;
     turn.next += 1;
@@ -187,6 +188,8 @@ fn acquire_turn() {
         turn = PASSED.wait(turn).unwrap();
     }
     WAITING.fetch_sub(1, Ordering::Relaxed);
+    drop(turn);
+    crate::trace::note_state(0);
 }
 
 /// The calling thread suspended itself (SuspendThread of its own handle): hand the turn over
@@ -228,6 +231,7 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
         return r;
     }
     release();
+    crate::trace::note_state(2);
     let r = f();
     acquire();
     r

@@ -1168,6 +1168,30 @@ class Host implements exe.WasmHost {
   }
   heartbeat: (() => number) | undefined;
 
+  /** The guest threads' latest winapi calls (host::last_calls; winapi trace.rs LastCall: 8 words
+   * a slot): the telemetry's stall samples report them, so a stall says which thread made which
+   * call last, from where (the guest return address), and whether it runs, waits for its turn or
+   * waits on something. */
+  last_calls(addr: number, slots: number): void {
+    const words = new Uint32Array(this.wasmMemory.buffer, addr, slots * 8);
+    const STATES = ["running", "turn", "blocked"];
+    this.threadCalls = () => {
+      const out = [];
+      for (let i = 0; i < slots; i++) {
+        const w = (k: number) => Atomics.load(words, i * 8 + k);
+        const thread = w(0);
+        if (!thread) continue;
+        const [name, len] = [w(1), w(2)];
+        const fn = len && len < 128 ? new TextDecoder().decode(new Uint8Array(this.wasmMemory.buffer, name, len).slice()) : "";
+        const at = w(7);
+        out.push({ thread, fn, ret: w(3).toString(16), calls: w(4), state: STATES[w(5)] ?? w(5), spins: w(6), ...(at ? { stateAt: at } : {}) });
+      }
+      return out;
+    };
+    (globalThis as any).threadCalls = this.threadCalls; // (for test harnesses)
+  }
+  threadCalls: (() => object[]) | undefined;
+
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
    * `request` whenever the time in the word at `due` (the worker's performance.now() in ms, + 1;
    * 0 for none) is `grace` ms past. The worker running the program never yields, so the page
@@ -1756,7 +1780,8 @@ async function main() {
     telemetry.stall = () => {
       const { func, at, waiting } = host.lastCall;
       // (Paused by the page's menu: not a stall of the game's own.)
-      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting, ...(host.pause?.paused ? { paused: true } : {}) };
+      const threads = host.threadCalls?.();
+      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting, ...(threads ? { threads } : {}), ...(host.pause?.paused ? { paused: true } : {}) };
     };
   }
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
