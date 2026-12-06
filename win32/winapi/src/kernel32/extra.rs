@@ -594,6 +594,15 @@ pub fn LocalFileTimeToFileTime(ctx: &mut Context, lpLocalFileTime: u32, lpFileTi
 }
 
 /// 16 GB free of 32 GB, for every drive.
+fn disk_free_ex(ctx: &mut Context, caller: u32, total: u32, free: u32) -> bool {
+    for (p, v) in [(caller, 16u64 << 30), (total, 32 << 30), (free, 16 << 30)] {
+        if p != 0 {
+            ctx.memory.write::<u64>(p, v);
+        }
+    }
+    true
+}
+
 #[win32_derive::dllexport]
 pub fn GetDiskFreeSpaceExA(
     ctx: &mut Context,
@@ -602,16 +611,29 @@ pub fn GetDiskFreeSpaceExA(
     lpTotalNumberOfBytes: u32,
     lpTotalNumberOfFreeBytes: u32,
 ) -> bool {
-    for (p, v) in [
-        (lpFreeBytesAvailableToCaller, 16u64 << 30),
-        (lpTotalNumberOfBytes, 32 << 30),
-        (lpTotalNumberOfFreeBytes, 16 << 30),
-    ] {
-        if p != 0 {
-            ctx.memory.write::<u64>(p, v);
-        }
-    }
-    true
+    disk_free_ex(
+        ctx,
+        lpFreeBytesAvailableToCaller,
+        lpTotalNumberOfBytes,
+        lpTotalNumberOfFreeBytes,
+    )
+}
+
+/// The Deus Ex demo's save screen (DeusEx.dll) asks for the save directory's free space in KB.
+#[win32_derive::dllexport]
+pub fn GetDiskFreeSpaceExW(
+    ctx: &mut Context,
+    _lpDirectoryName: u32,
+    lpFreeBytesAvailableToCaller: u32,
+    lpTotalNumberOfBytes: u32,
+    lpTotalNumberOfFreeBytes: u32,
+) -> bool {
+    disk_free_ex(
+        ctx,
+        lpFreeBytesAvailableToCaller,
+        lpTotalNumberOfBytes,
+        lpTotalNumberOfFreeBytes,
+    )
 }
 
 /// One processor: every thread runs on it.
