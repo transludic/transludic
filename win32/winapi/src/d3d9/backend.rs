@@ -2103,6 +2103,7 @@ impl Backend {
         }
         self.enabled = want;
         match index {
+            None if crate::bot::draws_skipped() => {}
             None => unsafe { self.r.gl.draw_arrays(mode, d.start, verts as i32) },
             Some((ib, wide, offset)) => {
                 if self
@@ -2118,11 +2119,13 @@ impl Backend {
                     return false;
                 }
                 let ty = if wide { UNSIGNED_INT } else { UNSIGNED_SHORT };
-                unsafe {
-                    self.r
-                        .gl
-                        .draw_elements(mode, verts as i32, ty, offset as i32)
-                };
+                if !crate::bot::draws_skipped() {
+                    unsafe {
+                        self.r
+                            .gl
+                            .draw_elements(mode, verts as i32, ty, offset as i32)
+                    };
+                }
             }
         }
         true
@@ -2297,7 +2300,9 @@ impl Backend {
                 ) {
                     return;
                 }
-                unsafe { self.gl().draw_arrays(mode, 0, verts as i32) };
+                if !crate::bot::draws_skipped() {
+                    unsafe { self.gl().draw_arrays(mode, 0, verts as i32) };
+                }
             }
             _ => {
                 // Indices: from the index buffer (or the UP pointer), rebased to the vertex
@@ -2360,12 +2365,14 @@ impl Backend {
                 unsafe {
                     gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(self.ibuf));
                     gl.buffer_data_u8_slice(ELEMENT_ARRAY_BUFFER, &idx, STREAM_DRAW);
-                    gl.draw_elements(
-                        mode,
-                        verts as i32,
-                        if wide { UNSIGNED_INT } else { UNSIGNED_SHORT },
-                        0,
-                    );
+                    if !crate::bot::draws_skipped() {
+                        gl.draw_elements(
+                            mode,
+                            verts as i32,
+                            if wide { UNSIGNED_INT } else { UNSIGNED_SHORT },
+                            0,
+                        );
+                    }
                 }
             }
         }

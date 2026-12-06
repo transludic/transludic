@@ -21,6 +21,9 @@ pub mod bot {
     pub fn wants_frame() -> bool {
         false
     }
+    pub fn draws_skipped() -> bool {
+        false
+    }
     pub fn frame(_: u32, _: u32, _: Option<&[u8]>) {}
     pub fn tick() {}
     pub fn event(_: String) {}

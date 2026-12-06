@@ -50,6 +50,22 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// anywhere, including while `BOT` is held).
 static FD: AtomicI32 = AtomicI32::new(-1);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Frames nobody looks at aren't drawn (d3d9's draw calls are skipped; the rest of the frame,
+/// state and uploads, is as usual): only the last two frames of a step and shots are drawn.
+/// With a software renderer drawing is most of a frame's time. THESEUS_BOT_DRAWS=all draws all.
+static SKIP_DRAWS: AtomicBool = AtomicBool::new(false);
+
+/// Whether draw calls are skipped now (see SKIP_DRAWS).
+#[inline]
+pub fn draws_skipped() -> bool {
+    SKIP_DRAWS.load(Ordering::Relaxed)
+}
+
+fn update_skip(frames_left: u32, shot: bool) {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let all = *ALL.get_or_init(|| std::env::var("THESEUS_BOT_DRAWS").as_deref() == Ok("all"));
+    SKIP_DRAWS.store(!all && frames_left > 2 && !shot, Ordering::Relaxed);
+}
 
 struct Bot {
     path: String,
@@ -137,9 +153,6 @@ impl Bot {
     }
 
     fn hello(&mut self, role: &str) {
-        // Ends with its parent (the controller, or the frozen copy it was forked from), so no
-        // copy outlives the run. (A fork clears it: set again in each.)
-        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
         let mut json = format!(
             "{{\"type\":\"hello\",\"role\":\"{role}\",\"pid\":{},\"ppid\":{},\"vms\":{},\"modules\":[",
             std::process::id(),
@@ -225,6 +238,7 @@ impl Bot {
                     }
                     self.frames_left = frames.max(1);
                     self.frames_run = 0;
+                    update_skip(self.frames_left, self.shot.is_some());
                     self.max_ns = max_ms * 1_000_000;
                     self.step_start_ns = host::vclock::now_ns();
                     return;
@@ -303,6 +317,10 @@ pub fn init() {
         crate::gil::preempt();
     });
     ON.store(true, Ordering::Relaxed);
+    // The first process ends with the controller (its parent). Forked copies don't: their
+    // parent is the copy they were forked from, which ends whenever the explorer is done with
+    // it; they end at their connection's end of file, or by the controller.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     let mut bot = Bot::new(path, "root");
     bot.serve();
     *BOT.lock().unwrap() = Some(bot);
@@ -344,6 +362,7 @@ pub fn frame(width: u32, height: u32, rgba: Option<&[u8]>) {
     bot.frames_run += 1;
     if bot.frames_left > 1 {
         bot.frames_left -= 1;
+        update_skip(bot.frames_left, bot.shot.is_some());
         return;
     }
     bot.end_step(false);
