@@ -64,11 +64,15 @@ const QUIET_MS = 2000;
 const BUSY_WINDOW_MS = 500;
 const BUSY_READS = 40;
 const BUSY_MS = 100;
-/** A fill download with more than this still to come is dropped when the program has to wait
- * for another download (it would share the bandwidth); a whole file is then filled in chunks. */
+/** A fill download (a chunk) with more than this still to come is dropped when the program has to
+ * wait for another download (it would share the bandwidth), and fetched again later; a whole file,
+ * with more than WAIT_FILL_MAX to come. */
 const ABORT_REMAINING = 64 << 10;
 /** A whole file the fill is downloading, with more than this still to come, isn't waited for by a
- * read of it: the read fetches its chunks (and the fill's download is dropped). */
+ * read of it: the read fetches its chunks (and the fill's download is dropped). A dropped whole
+ * file that's much cheaper whole on the wire is fetched whole again (WHOLE_RETRIES times at most),
+ * else in chunks. */
+const WHOLE_RETRIES = 3;
 const WAIT_FILL_MAX = 512 << 10;
 /** Downloads that couldn't be stored (a full disk) are kept in memory instead, at most this many
  * bytes, least recently read dropped first; otherwise every read of them would download them
@@ -135,6 +139,8 @@ interface Flight {
   got: number;
   total: number;
   aborted: boolean;
+  /** A whole file (not a chunk). */
+  whole: boolean;
 }
 /** A piece to fetch: chunk `n` of `path` (-1: whole), for working set `set` (-1: the fill's rest). */
 interface Job {
@@ -187,8 +193,10 @@ export class ProgramFiles {
   /** Files to fetch whole at their first read, and files' sizes on the wire (Workset). */
   private wholeFirst = new Set<string>();
   private wire = new Map<string, number>();
-  /** Files whose whole download the fill dropped: filled in chunks instead. */
+  /** Files whose whole download the fill dropped: filled in chunks instead; and how often a
+   * file's whole download was dropped. */
   private chunksOnly = new Set<string>();
+  private wholeDrops = new Map<string, number>();
   /** The fill: started (after the first frame), its other pieces (planned once the working set's
    * are fetched), downloads under way (eager, fill), forced (Download for offline: all at once). */
   private fill: { started: boolean; rest?: Job[] | undefined; planning?: boolean; forced: boolean; failed: Set<string>; done?: (() => void) | undefined } =
@@ -320,7 +328,7 @@ export class ProgramFiles {
     wait.net = true;
     if (this.waitingNow++ === 0) this.waitingSince = performance.now();
     for (const [, f] of this.inflight) {
-      if (f.cls === "fill" && !f.aborted && f.total - f.got > ABORT_REMAINING) {
+      if (f.cls === "fill" && !f.aborted && f.total - f.got > (f.whole ? WAIT_FILL_MAX : ABORT_REMAINING)) {
         f.aborted = true;
         this.stats.aborted++;
         this.stats.abortedBytes += f.got;
@@ -668,17 +676,21 @@ export class ProgramFiles {
         return;
       }
       if (flight?.aborted) {
-        // Dropped for the program's own read: its file in chunks, later.
+        // Dropped for the program's own read: again later. A whole file that isn't much cheaper
+        // whole (or was dropped WHOLE_RETRIES times) in chunks: the fill's rest queues them all;
+        // a set's job is its own piece (the set's other pieces of the file are queued already).
+        const queue = job.set >= 0 ? this.sets[job.set]!.jobs : (this.fill.rest ??= []);
         if (n < 0 && entry.size >= CHUNKED) {
-          this.chunksOnly.add(path);
-          const again: Job[] = [];
-          for (let k = 0; k < this.chunks(entry); k++) if (!this.here(entry, k)) again.push({ path, entry, n: k, set: job.set });
-          (job.set >= 0 ? this.sets[job.set]!.jobs : (this.fill.rest ??= [])).unshift(...again);
-          if (job.set >= 0) this.sets[job.set]!.left += again.length;
-        } else {
-          (job.set >= 0 ? this.sets[job.set]!.jobs : (this.fill.rest ??= [])).unshift(job);
-          if (job.set >= 0) this.sets[job.set]!.left++;
+          const drops = (this.wholeDrops.get(path) ?? 0) + 1;
+          this.wholeDrops.set(path, drops);
+          if (drops >= WHOLE_RETRIES || (this.wire.get(path) ?? entry.size) > entry.size * 0.75) this.chunksOnly.add(path);
+          if (job.set < 0 && this.chunksOnly.has(path)) {
+            for (let k = this.chunks(entry) - 1; k >= 0; k--) if (!this.here(entry, k)) queue.unshift({ path, entry, n: k, set: -1 });
+            return;
+          }
         }
+        queue.unshift(job);
+        if (job.set >= 0) this.sets[job.set]!.left++;
         return;
       }
       this.fill.failed.add(path);
@@ -817,7 +829,7 @@ export class ProgramFiles {
       return this.fetchPiece(path, entry, -1, cls).then((d) => d?.subarray(from, from + this.pieceSize(entry, n)));
     }
     const size = this.pieceSize(entry, n);
-    const flight: Flight = { data: undefined!, cls, abort: new AbortController(), got: 0, total: size, aborted: false };
+    const flight: Flight = { data: undefined!, cls, abort: new AbortController(), got: 0, total: size, aborted: false, whole: n < 0 };
     const counted = cls !== "fill";
     if (counted) this.stats.fgInflight++;
     flight.data = this.download(path, entry, n, flight, cls)
