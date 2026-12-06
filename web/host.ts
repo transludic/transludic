@@ -1230,6 +1230,9 @@ const PROGRAMS = new Map<string, Program>([
       // StarCraft hides the system cursor and centers it once, but draws its own at each
       // WM_MOUSEMOVE's position (user32 would take it for relative motion).
       ["THESEUS_CURSOR_ABSOLUTE", "1"],
+      // Safari's worker stack overflowed at 151 nested translated calls (Smacker's menu movie
+      // playback), below the web default of 200: unwind to the trampoline sooner.
+      ["THESEUS_MAX_DEPTH", "96"],
     ],
   }] as [string, Program]]),
   // Test programs, for the dev server.
