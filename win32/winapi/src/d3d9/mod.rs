@@ -21,11 +21,12 @@
 
 // `backend` dispatches to the GL backend (backend.rs) or the WebGPU one (wgpu/): gfx.rs.
 #[path = "gfx.rs"]
-mod backend;
+pub(crate) mod backend;
 mod ffp;
 mod ffp_wgsl;
 #[allow(dead_code)]
 mod format;
+pub(crate) use format::fmt;
 #[path = "backend.rs"]
 mod glbackend;
 mod glsl;
@@ -262,7 +263,7 @@ fn dump_shader(kind: &str, this: u32, blob: &[u8]) {
 type Lock = LockedState<State>;
 
 /// A frame was presented: count it, trace, and pump host input.
-fn frame_done(ctx: &mut Context) {
+pub(crate) fn frame_done(ctx: &mut Context) {
     let mut state = lock();
     state.frames += 1;
     let (frames, draws) = (state.frames, state.draws);
@@ -317,7 +318,7 @@ fn bindings(st: &State) -> Vec<u32> {
     v
 }
 
-fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
+pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
     let f = |v: f32| v.to_bits();
     let mut r = vec![0u32; 256];
     let set = |r: &mut Vec<u32>, k: usize, v: u32| r[k] = v;
@@ -521,7 +522,7 @@ pub fn release(ctx: &mut Context, this: u32) -> u32 {
 }
 
 /// Free an object, its memory and its children (a texture's levels).
-fn free(ctx: &mut Context, this: u32) {
+pub(crate) fn free(ctx: &mut Context, this: u32) {
     let o = {
         let mut st = lock();
         let Some(o) = st.objects.remove(&this) else {
@@ -592,7 +593,14 @@ fn full_chain(width: u32, height: u32, depth: u32) -> u32 {
     32 - width.max(height).max(depth).max(1).leading_zeros()
 }
 
-fn surface(width: u32, height: u32, format: u32, usage: u32, pool: u32, parent: u32) -> Object {
+pub(crate) fn surface(
+    width: u32,
+    height: u32,
+    format: u32,
+    usage: u32,
+    pool: u32,
+    parent: u32,
+) -> Object {
     let (_, size) = image_size(format, width, height);
     Object {
         width,
@@ -663,7 +671,7 @@ fn create_texture(
 }
 
 /// The guest memory behind a surface, volume or buffer (allocated on first use).
-fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
+pub(crate) fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
     let o = lock().objects.get(&this)?.clone();
     if o.data != 0 {
         return Some((o.data, o));
