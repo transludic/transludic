@@ -4,10 +4,13 @@
 // program without a layout (an RTS, say, where taps are clicks) shows nothing. A program built
 // outside this repository ships its layout in its program.json (`touch`, host.ts).
 //
-// A layout without `look` (a strategy game) has no stick and touch is a mouse throughout; its
-// buttons add what a finger lacks: a `mode` button held makes taps on the game right clicks
-// (orders), `oneShot` buttons are modifiers for the next tap or strip key (Ctrl, then a group's
-// digit), and a long-press that will order when lifted (host.ts holdOrders) shows a ring.
+// A layout without `look` (a strategy game: StarCraft, WC2R) has no stick and touch is a mouse
+// throughout; its buttons add what a finger lacks: a `mode` button held makes taps on the game
+// right clicks (orders), `oneShot` buttons are modifiers for the next tap or strip key (Ctrl, then
+// a group's digit), `toggle` ones stay down until tapped again (Shift: queue orders). A finger held
+// still right-clicks where the program says so (host.ts Program.holdRight: at once, or where it
+// lifts, with a ring while it is armed); the ⋯ menu can turn that off. The game's own HUD
+// (`hud`) takes a held finger as a press, not an order.
 //
 // Two modes, switched by the Mode chip (top right):
 // - Play: the controls show; a drag on the game turns the view (mouse-look, `look` counts per
@@ -137,7 +140,7 @@ export interface TouchLayout {
    * keys close up, then wrap into two rows. */
   stripAt?: TouchButton["at"];
   /** The game's own HUD (a strategy game's sidebar), where a long-press doesn't order
-   * (Program.holdOrders, host.ts): [x0, y0, x1, y1] as fractions of the frame's width and height,
+   * (Program.holdRight, host.ts): [x0, y0, x1, y1] as fractions of the frame's width and height,
    * or all of its height (`per`: a HUD that scales with the frame's height, whatever its width). */
   hud?: { rect: [number, number, number, number]; per?: "frame" | "height" };
   /** Back, shown in Mouse mode after a button opened a menu: the key that closes it. */
@@ -263,11 +266,12 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     ],
   } }),
   // The StarCraft demo: touch is its mouse (host.ts Program: a tap left-clicks, a drag draws the
-  // selection box, a finger held still right-clicks, two fingers scroll the map). The buttons are
-  // its command hotkeys, which then take a tap on the target (Move, Attack, Patrol), and Shift
-  // (toggled: queue orders, add to the selection). They sit in two columns on the left edge, above
-  // the minimap; the Mode chip hides them. F10 is the game menu, Escape cancels
-  // a command, Enter opens the chat line (the soft keyboard types into it).
+  // selection box, a finger held still right-clicks at once (holdRight "now"), two fingers scroll
+  // the map). The buttons are its command hotkeys, which then take a tap on the target (Move,
+  // Attack, Patrol), and Shift (toggled: queue orders, add to the selection). They sit in two
+  // columns on the left edge, above the minimap, where they fit (else packed: below the game in
+  // portrait); the Controls chip hides them. F10 is the game menu, Escape cancels a command, Enter
+  // opens the chat line (the soft keyboard types into it).
   ...(SHIP_SC ? { sc_prog: {
     keyboard: true, // the player's name (the ID), chat
     press: 80,
@@ -355,7 +359,7 @@ export function lookStickOn(layout?: TouchLayout): boolean {
   } catch {}
   return window.matchMedia("(pointer: coarse)").matches && (!!layout?.lookStickTablet || Math.min(screen.width, screen.height) < 500);
 }
-/** Long-press orders (Program.holdOrders): the ⋯ menu's choice, on unless turned off. */
+/** Long-press orders (host.ts Program.holdRight): the ⋯ menu's choice, on unless turned off. */
 const HOLD_ORDERS_KEY = "theseus-hold-orders";
 export function holdOrdersOn(): boolean {
   try {
@@ -1016,7 +1020,7 @@ export class TouchControls {
     for (const el of [...this.latched.keys()]) this.unlatch(el);
   }
 
-  /** The ring at a long-press that has armed an order (host.ts MessageQueue.holdOrders). It shows
+  /** The ring at a long-press that has armed an order (host.ts MessageQueue.holdRight "lift"). It shows
    * in either mode (`keep`): long-presses order whether or not the controls show. */
   private addRing() {
     const ring = document.createElement("div");
@@ -1475,14 +1479,16 @@ function tapGame(at: [number, number], pointerId: number) {
 
 /** The touch controls' settings for the page's menu (menu.ts), for a program's layout (if it has
  * one): Look speed (a layout that looks), Stick: strafe / turn (a stick with turn keys), Floating
- * stick; and Long-press orders, for a program with `holdOrders` (host.ts). */
-export function touchSettings(layout: TouchLayout | undefined, holdOrders = false): HTMLElement | undefined {
+ * stick; and Long-press orders, for a program whose held finger right-clicks (host.ts
+ * Program.holdRight, "now" or "lift"). None of these: undefined. */
+export function touchSettings(layout: TouchLayout | undefined, holdRight?: "now" | "lift"): HTMLElement | undefined {
   layout ??= { buttons: [] };
   const wrap = document.createElement("div");
   if (layout.look) wrap.append(lookSlider());
   const changed = () => window.dispatchEvent(new Event(SETTINGS_EVENT));
-  if (holdOrders) {
-    wrap.append(choice("Long-press orders", HOLD_ORDERS_KEY, [["1", "On (hold a finger still, lift: right click)"], ["0", "Off"]], holdOrdersOn() ? "1" : "0", changed));
+  if (holdRight) {
+    const on = holdRight === "lift" ? "On (hold a finger still, lift: right click)" : "On (hold a finger still: right click)";
+    wrap.append(choice("Long-press orders", HOLD_ORDERS_KEY, [["1", on], ["0", "Off (it presses the left button)"]], holdOrdersOn() ? "1" : "0", changed));
   }
   if (layout.stick?.turn) {
     wrap.append(choice("Stick: strafe / turn", STICK_TURN_KEY, [["strafe", "Strafe (a drag on the game turns)"], ["turn", "Turn"]], stickTurns() ? "turn" : "strafe", changed));

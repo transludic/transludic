@@ -170,17 +170,19 @@ class MessageQueue implements PadSink {
           if (this.tap?.press !== press || this.tap.moved || this.touchLook !== undefined) return;
           // (Order: the tap is a right click when it lifts. Hover: nothing presses.)
           if (this.touchMode !== "select") return;
-          if (this.holdRightClicks) {
-            // A right click where the finger is; what the finger does next only moves the cursor.
+          if (this.holdRight && holdOrdersOn() && !this.inHud(dom, pos)) {
+            if (this.holdRight === "lift") {
+              // Armed (the page shows a ring): an order when it lifts, a drag if it moves.
+              this.tap.armed = true;
+              this.onTouchArmed?.(this.fingerAt);
+              return;
+            }
+            // "now": a right click where the finger is; what the finger does next only moves the
+            // cursor. (One-shot modifiers let go after it.)
             this.tap.moved = true;
             this.touch(() => this.touchButton(true, 2), 0);
             this.touch(() => this.touchButton(false, 2));
-            return;
-          }
-          if (this.holdOrders && holdOrdersOn() && !this.inHud(dom, pos)) {
-            // A long-press on the map: armed (the page shows a ring), an order when it lifts.
-            this.tap.armed = true;
-            this.onTouchArmed?.(this.fingerAt);
+            if (this.onTouchClick) this.touch(() => this.onTouchClick?.());
             return;
           }
           this.tap.held = true;
@@ -372,10 +374,13 @@ class MessageQueue implements PadSink {
    * only moves the cursor, and the left button clicks where it lifts (placing a building). Read
    * when a tap lifts and when a drag starts. */
   touchMode: "select" | "order" | "hover" = "select";
-  /** A finger held still on the map (TOUCH_HOLD_MS; not in `touchHud`) arms an order instead of
-   * pressing the left button (Program.holdOrders): lifted without moving it is a right click
-   * there; moved, it is a drag as any other. The player can turn it off (holdOrdersOn). */
-  holdOrders = false;
+  /** A finger held still on the map (TOUCH_HOLD_MS; not in `touchHud`) right-clicks instead of
+   * pressing the left button (Program.holdRight), a strategy game's order where a drag already
+   * selects: "now", at once, and what the finger does next only moves the cursor (StarCraft);
+   * "lift", it arms an order (the page shows a ring) that is a right click there when it lifts,
+   * and moved, it is a drag as any other (WC2R). The player can turn either off (holdOrdersOn:
+   * the ⋯ menu's Long-press orders); then a held finger presses the left button, as without. */
+  holdRight: "now" | "lift" | undefined;
   /** The game's own HUD, where a long-press doesn't order (TouchLayout.hud). */
   touchHud: TouchLayout["hud"];
   /** A long-press armed at this page point (the page shows a ring there), or undefined: no
@@ -407,9 +412,6 @@ class MessageQueue implements PadSink {
   /** A finger that moves holds the left button from where it landed (Program.dragPresses), so a
    * drag drags at once (a strategy game's selection box) instead of only moving the cursor. */
   dragPresses = false;
-  /** A finger held still (TOUCH_HOLD_MS) right-clicks where it is instead of pressing the left
-   * button (Program.holdRightClicks): a strategy game's command, where a drag already selects. */
-  holdRightClicks = false;
   /** Two fingers scroll (Program.twoFingerScroll), the map following them as on a touch map
    * (fingers moving left show what lies to the right): the game's cursor waits on the screen's
    * edge on that side, where games of the time scroll (Red Alert: only on the edge pixel, and not
@@ -1351,8 +1353,9 @@ function shotOf(canvas: HTMLCanvasElement): Shot {
 /// ([path, size, hash] for each file, see opfs.ts); `discard`: files the program wrote that are
 /// deleted before it starts.
 /// `dragPresses`: on touch, a drag holds the left button from the start; `twoFingerScroll`: two
-/// fingers scroll by holding the cursor on the screen's edge (see MessageQueue); `holdOrders`: a
-/// finger held still on the map then lifted is a right click (MessageQueue.holdOrders).
+/// fingers scroll by holding the cursor on the screen's edge (see MessageQueue); `holdRight`: a
+/// finger held still on the map right-clicks, at once ("now") or where it lifts ("lift"; see
+/// MessageQueue.holdRight).
 /// `touch`: the on-screen touch controls (touchui.ts), for a program without an entry in its
 /// LAYOUTS (a build made outside this repository ships its own in program.json).
 /// `memory`: the wasm memory's initial size and maximum, in MB. At least the module's minimum (its
@@ -1370,8 +1373,11 @@ type Program = {
    * bar): JSON {wasm, files} in bytes, at URL `first`. */
   files?: { index: string; base: string; discard?: string[]; first?: string };
   dragPresses?: boolean;
-  /** On touch, a finger held still right-clicks (see MessageQueue.holdRightClicks). */
-  holdRightClicks?: boolean;
+  /** On touch, a finger held still right-clicks (see MessageQueue.holdRight): "now" (StarCraft)
+   * or when it lifts, unless it moved ("lift": WC2R). Not set: it presses the left button. */
+  holdRight?: "now" | "lift";
+  /** The same as holdRight: "lift", as an older program.json says it (WC2R's). */
+  holdOrders?: boolean;
   twoFingerScroll?: boolean;
   /** Its build may split DLLs' code into modules of their own (build-wasm.sh): look for
    * `<name>.split.json` beside its module (none: one module). */
@@ -1387,7 +1393,8 @@ type Program = {
   /** It doesn't run properly without WebGPU: where the browser has no WebGPU device, the page says
    * so before downloading anything, with a link to try anyway (`?gpucheck=0`; `?gpucheck=1` checks for any program). */
   needsWebGPU?: boolean;
-  holdOrders?: boolean;
+  /** The on-screen touch controls, for a program without an entry in touchui.ts LAYOUTS (a build
+   * made outside this repository ships its own in program.json). */
   touch?: TouchLayout;
 };
 /** A program's file tree: its files under DATA_BASE<tree>/, listed in INDEX_BASE<tree>-index.json
@@ -1502,7 +1509,7 @@ const PROGRAMS = new Map<string, Program>([
     // As Red Alert: a drag draws the selection box, and two fingers scroll the map. A tap
     // left-clicks (selects), a finger held still right-clicks (the unit's command there).
     dragPresses: true,
-    holdRightClicks: true,
+    holdRight: "now",
     twoFingerScroll: true,
     // Its arrow keys scroll the map by a step each frame it presents: about 4.4 game pixels
     // across and 2.5 down on average (measured natively and in Chrome at 100-118 fps; in
@@ -1756,12 +1763,12 @@ async function main() {
   });
   new Gamepads(layoutFor(name), host.messageQueue);
   host.messageQueue.dragPresses = program.dragPresses ?? false;
-  host.messageQueue.holdRightClicks = program.holdRightClicks ?? false;
   host.messageQueue.twoFingerScroll = program.twoFingerScroll ?? false;
   host.messageQueue.scrollKeys = program.scrollKeys;
   host.messageQueue.scrollView = program.scrollView ?? false;
   host.messageQueue.framesPresented = () => host.renderStats.frames;
-  host.messageQueue.holdOrders = program.holdOrders ?? false;
+  const holdRight = program.holdRight === "now" || program.holdRight === "lift" ? program.holdRight : program.holdOrders ? "lift" : undefined;
+  host.messageQueue.holdRight = holdRight;
   const touchLayout = touchLayoutFor(name) ?? (Array.isArray(program.touch?.buttons) ? program.touch : undefined);
   host.messageQueue.touchHud = touchLayout?.hud;
   const touchControls = touchLayout && new TouchControls(touchLayout, host.messageQueue);
@@ -1909,7 +1916,7 @@ async function main() {
     io = channel.port2;
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
-  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(touchLayout, program.holdOrders));
+  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(touchLayout, holdRight));
   host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined, ...(split ? { split } : {}) };
   const park = Number(params.get("parkthreads") ?? 0);
   const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(split ? { split } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
