@@ -1,0 +1,767 @@
+/** WebGPU for the program in the worker: the commands its d3d9 WebGPU backend recorded in wasm
+ * memory (win32/winapi/src/d3d9/wgpu/rec.rs, which numbers the ops as here), run on the game's
+ * canvas, like webgl.ts runs the GL ones (the worker never returns to its event loop, so it can't
+ * own a device or present a canvas itself).
+ *
+ * Commands are 32-bit words: the op, then its arguments (floats as their bits, objects as the
+ * worker's handles, 0 for none). Bytes go as their length and then the bytes, padded to a word.
+ * Every buffer starts with MAGIC.
+ *
+ * What the player adds to the stream:
+ * - **Passes**: begun at the first draw or clear after the targets change (Targets), with a
+ *   whole-target Clear before it as its load operation; other clears are a quad. The pass state
+ *   last set (pipeline, bind groups, buffers, viewport...) is set again when the player itself
+ *   breaks a pass (a copy, an upload of a texture the pass reads, a submit).
+ * - **Writes before the submit**: queue writes take effect before the frame's command buffer
+ *   runs. Buffer writes are coalesced per buffer (a ring buffer's appends become one write); a
+ *   Discard of a buffer the command buffer already uses swaps in a fresh one; a write to a texture
+ *   the command buffer uses submits first.
+ * - `commands` counts the WebGPU calls made (the page's GL_STATS line reports them per frame). */
+import { setGameSize } from "./screen.js";
+
+export const MAGIC = 0x55475057;
+
+/** ?gpupad (test harnesses): the canvas's height padded to a multiple of 64, the frame in its top
+ * rows. Headless Chrome on Linux (Dawn on Vulkan) failed importing a 1280x720 canvas image
+ * ("Requested allocation size ... is smaller than the image requires") and lost the device. */
+const PAD = new URLSearchParams(location.search).has("gpupad");
+
+/** The device, its features, and the canvas format: made before the program starts (host.ts),
+ * since the worker records without asking. */
+export async function requestGpu(log: (s: string) => void): Promise<{ device: any; features: string[]; adapter: string } | undefined> {
+  const gpu = (navigator as any).gpu;
+  if (!gpu) return undefined;
+  try {
+    const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter) return undefined;
+    const want = ["texture-compression-bc"].filter((f) => adapter.features.has(f));
+    const device = await adapter.requestDevice({ requiredFeatures: want });
+    // Kept: Chrome lost the device ("a valid external Instance reference no longer exists") once
+    // nothing held the adapter.
+    (globalThis as any).__gpu = { gpu, adapter, device };
+    const info = adapter.info ?? {};
+    const name = [info.vendor, info.architecture, info.description].filter(Boolean).join(" ") || "unknown";
+    device.lost?.then((l: any) => log(`WebGPU: device lost: ${l.reason} ${l.message}`));
+    return { device, features: want, adapter: name };
+  } catch (e) {
+    log(`WebGPU: no device: ${e}`);
+    return undefined;
+  }
+}
+
+const enum Op {
+  Create = 1, Destroy = 2,
+  WriteBuffer = 20, WriteTexture = 21, Discard = 22,
+  Targets = 30, Clear = 31, SetPipeline = 32, SetBindGroup = 33, SetVertexBuffer = 34, SetIndexBuffer = 35,
+  Draw = 36, DrawIndexed = 37, Viewport = 38, Scissor = 39, StencilRef = 40, BlendConstant = 41,
+  Blit = 50, CopyTexture = 51, ReadTexture = 52,
+  Present = 60, Canvas = 61, Submit = 62,
+}
+
+const BLIT_WGSL = `
+struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f };
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+@group(0) @binding(2) var<storage, read> aux: array<vec4f>;
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> V {
+  let p = vec2f(select(-1.0, 3.0, i == 1u), select(-1.0, 3.0, i == 2u));
+  let r = aux[k];
+  var v: V;
+  v.p = vec4f(p, 0.0, 1.0);
+  // uv over the source rectangle r (x0, y0, x1, y1, in 0..1), top row first.
+  let f = vec2f(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+  v.uv = r.xy + (r.zw - r.xy) * f;
+  return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f { return textureSampleLevel(t, s, v.uv, 0.0); }`;
+
+const CLEAR_WGSL = `
+@group(0) @binding(0) var<storage, read> aux: array<vec4f>;
+struct V { @builtin(position) p: vec4f, @location(0) @interpolate(flat) k: u32 };
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> V {
+  let p = vec2f(select(-1.0, 3.0, i == 1u), select(-1.0, 3.0, i == 2u));
+  var v: V;
+  v.p = vec4f(p, aux[k + 1u].x, 1.0);
+  v.k = k;
+  return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f { return aux[v.k]; }`;
+
+/** Bytes of the per-submit values of clears and blits (aux), 2 vec4s each. */
+const AUX_BYTES = 1 << 16;
+
+type Shadow = {
+  pipeline: any; groups: any[]; vbs: ([any, number] | undefined)[]; ib?: [any, string, number];
+  viewport?: number[]; scissor?: number[]; stencilRef?: number; blend?: number[];
+};
+
+export class WebGPUPlayer {
+  /** WebGPU calls made, and draws (GL_STATS). */
+  commands = 0;
+  draws = 0;
+  private objs: any[] = [null];
+  private ctx: any;
+  private format: string;
+  private queue: any;
+  private u8 = new Uint8Array(0);
+  private u32 = new Uint32Array(0);
+  private i32 = new Int32Array(0);
+  private f32 = new Float32Array(0);
+  private decoder = new TextDecoder();
+  private enc: any = null;
+  private pass: any = null;
+  private targets = { w: 0, h: 0, colors: [0, 0, 0, 0], depth: 0 };
+  private pendingClear: { color?: number[]; depth?: number; stencil?: number } | null = null;
+  private shadow: Shadow = { pipeline: null, groups: [], vbs: [] };
+  /** Buffers and textures the open command encoder uses. */
+  private used = new Set<any>();
+  /** Coalesced buffer writes: per GPUBuffer, the range and its parts (views of wasm memory, valid
+   * until this run ends). */
+  private writes = new Map<any, { start: number; end: number; parts: Uint8Array[] }>();
+  /** Discarded buffers' storage, free again after the next submit; buffers' descriptors. */
+  private pool = new Map<string, any[]>();
+  private retired: [string, any][] = [];
+  private bufDesc = new Map<any, string>();
+  private destroyAfterSubmit: any[] = [];
+  /** Per bind group: the textures it reads. */
+  private groupTextures = new Map<any, any[]>();
+  private aux: any;
+  private auxData = new Float32Array(AUX_BYTES / 4);
+  private auxCount = 0;
+  private auxLayout: any;
+  private clearPipes = new Map<string, any>();
+  private blitPipes = new Map<string, any>();
+  private blitGroups = new Map<string, any>();
+  private samplers: any[] = [];
+  private errors = 0;
+  private presented = 0;
+  /** Bytes of buffers and (about) textures made, for the log. */
+  private allocated = 0;
+  /** The bind groups set in the current pass (syncGroups). */
+  private passGroups: any[] = [];
+  /** The formats of the targets, for the pipeline carried over. */
+  private targetSig = "";
+  private made = [0, 0];
+  /** The frame's size on the canvas (Canvas). */
+  private frameW = 0;
+  private frameH = 0;
+
+  constructor(private memory: WebAssembly.Memory, readonly canvas: HTMLCanvasElement, readonly device: any, private log: (text: string) => void) {
+    this.ctx = canvas.getContext("webgpu");
+    if (!this.ctx) throw new Error("no WebGPU canvas context");
+    this.format = (navigator as any).gpu.getPreferredCanvasFormat();
+    this.ctx.configure({ device, format: this.format, alphaMode: "opaque" });
+    this.queue = device.queue;
+    device.lost?.then(() => this.log(`WebGPU: at loss: ${this.made[0]} buffers, ${this.made[1]} textures made, ${this.allocated >> 20} MB; ${this.presented} frames`));
+    device.addEventListener("uncapturederror", (e: any) => {
+      if (++this.errors <= 30) this.log(`WebGPU error: ${e.error.message}`);
+      else if (this.errors === 31) this.log("WebGPU: more errors not shown");
+    });
+    const G = (globalThis as any).GPUBufferUsage;
+    this.aux = device.createBuffer({ size: AUX_BYTES, usage: G.STORAGE | G.COPY_DST, label: "player aux" });
+    this.auxLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: 3, texture: { sampleType: "float" } },
+        { binding: 1, visibility: 3, sampler: { type: "filtering" } },
+        { binding: 2, visibility: 3, buffer: { type: "read-only-storage" } },
+      ],
+    });
+    this.samplers = ["nearest", "linear"].map((f) => device.createSampler({ magFilter: f, minFilter: f }));
+    console.info(`WebGPU: canvas format ${this.format}`);
+  }
+
+  private views(buffer: ArrayBuffer) {
+    this.u8 = new Uint8Array(buffer);
+    this.u32 = new Uint32Array(buffer);
+    this.i32 = new Int32Array(buffer);
+    this.f32 = new Float32Array(buffer);
+  }
+
+  private text(at: number): string {
+    const start = (at + 1) * 4;
+    return this.decoder.decode(this.u8.slice(start, start + this.u32[at]!));
+  }
+
+  /** Run `len` words at `ptr`; a promise when the worker must wait for more than the run (a read-back). */
+  run(ptr: number, len: number): Promise<void> | undefined {
+    if (this.u8.buffer !== this.memory.buffer) this.views(this.memory.buffer as ArrayBuffer);
+    const { u32: u, i32: i, f32: f } = this;
+    const words = (at: number) => 1 + ((u[at]! + 3) >>> 2);
+    let p = (ptr >>> 2) + 1; // after MAGIC
+    const end = (ptr >>> 2) + len;
+    let wait: Promise<void> | undefined;
+    while (p < end) {
+      const op = u[p++]!;
+      switch (op) {
+        case Op.Create: {
+          const [h, kind] = [u[p]!, u[p + 1]!];
+          this.create(h, kind, JSON.parse(this.text(p + 2)));
+          p += 2 + words(p + 2);
+          break;
+        }
+        case Op.Destroy: {
+          const o = this.objs[u[p]!];
+          if (o && (o.destroy)) this.destroyAfterSubmit.push(o);
+          this.objs[u[p]!] = null;
+          p += 1;
+          break;
+        }
+        case Op.WriteBuffer: {
+          const [buf, off, n] = [this.objs[u[p]!], u[p + 1]!, u[p + 2]!];
+          this.writeBuffer(buf, off, this.u8.subarray((p + 3) * 4, (p + 3) * 4 + n));
+          p += 2 + words(p + 2);
+          break;
+        }
+        case Op.WriteTexture: {
+          const tex = this.objs[u[p]!];
+          const n = u[p + 10]!;
+          if (this.used.has(tex)) this.submit();
+          const data = this.u8.subarray((p + 11) * 4, (p + 11) * 4 + n);
+          const is3d = tex.dimension === "3d";
+          this.queue.writeTexture(
+            { texture: tex, mipLevel: u[p + 1], origin: { x: u[p + 3], y: u[p + 4], z: is3d ? 0 : u[p + 2] } },
+            data, { offset: 0, bytesPerRow: u[p + 8], rowsPerImage: u[p + 9] },
+            { width: u[p + 5], height: u[p + 6], depthOrArrayLayers: u[p + 7] });
+          this.commands++;
+          p += 10 + words(p + 10);
+          break;
+        }
+        case Op.Discard: {
+          const h = u[p++]!;
+          const old = this.objs[h];
+          if (old && this.used.has(old)) {
+            const desc = this.bufDesc.get(old)!;
+            this.retired.push([desc, old]);
+            const free = this.pool.get(desc);
+            const fresh = free?.pop() ?? this.newBuffer(desc);
+            this.objs[h] = fresh;
+          }
+          break;
+        }
+        case Op.Targets: {
+          this.endPass();
+          this.targets = { w: u[p]!, h: u[p + 1]!, colors: [u[p + 2]!, u[p + 3]!, u[p + 4]!, u[p + 5]!], depth: u[p + 6]! };
+          // The last pipeline carries over only to targets of the same formats (the program
+          // sets a fitting one otherwise).
+          const sig = [...this.targets.colors, this.targets.depth].map((v) => (v ? this.objs[v].__tex.format : "")).join();
+          if (sig !== this.targetSig) {
+            this.targetSig = sig;
+            this.shadow.pipeline = null;
+          }
+          this.pendingClear = null;
+          p += 7;
+          break;
+        }
+        case Op.Clear: {
+          this.clear(u[p]!, [f[p + 1]!, f[p + 2]!, f[p + 3]!, f[p + 4]!], f[p + 5]!, u[p + 6]!, [u[p + 7]!, u[p + 8]!, u[p + 9]!, u[p + 10]!]);
+          p += 11;
+          break;
+        }
+        case Op.SetPipeline: {
+          const pl = this.objs[u[p++]!];
+          this.shadow.pipeline = pl;
+          if (this.ensurePass()) {
+            this.pass.setPipeline(pl);
+            this.commands++;
+          }
+          break;
+        }
+        case Op.SetBindGroup: {
+          const [k, bg] = [u[p]!, this.objs[u[p + 1]!]];
+          // Set at the next draw (syncGroups).
+          this.shadow.groups[k] = bg;
+          p += 2;
+          break;
+        }
+        case Op.SetVertexBuffer: {
+          const [slot, buf, off] = [u[p]!, this.objs[u[p + 1]!], u[p + 2]!];
+          this.shadow.vbs[slot] = [buf, off];
+          if (this.ensurePass()) { this.pass.setVertexBuffer(slot, buf, off); this.commands++; this.used.add(buf); }
+          p += 3;
+          break;
+        }
+        case Op.SetIndexBuffer: {
+          const [buf, fmt, off] = [this.objs[u[p]!], u[p + 1] ? "uint32" : "uint16", u[p + 2]!];
+          this.shadow.ib = [buf, fmt, off];
+          if (this.ensurePass()) { this.pass.setIndexBuffer(buf, fmt, off); this.commands++; this.used.add(buf); }
+          p += 3;
+          break;
+        }
+        case Op.Draw:
+          if (this.ensurePass()) { this.syncGroups(); this.pass.draw(u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!); this.commands++; this.draws++; }
+          p += 4;
+          break;
+        case Op.DrawIndexed:
+          if (this.ensurePass()) { this.syncGroups(); this.pass.drawIndexed(u[p]!, u[p + 1]!, u[p + 2]!, i[p + 3]!, u[p + 4]!); this.commands++; this.draws++; }
+          p += 5;
+          break;
+        case Op.Viewport: {
+          const v = [f[p]!, f[p + 1]!, f[p + 2]!, f[p + 3]!, f[p + 4]!, f[p + 5]!];
+          this.shadow.viewport = v;
+          if (this.pass) { this.pass.setViewport(v[0], v[1], v[2], v[3], v[4], v[5]); this.commands++; }
+          p += 6;
+          break;
+        }
+        case Op.Scissor: {
+          const s = [u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!];
+          this.shadow.scissor = s;
+          if (this.pass) { this.pass.setScissorRect(s[0], s[1], s[2], s[3]); this.commands++; }
+          p += 4;
+          break;
+        }
+        case Op.StencilRef:
+          this.shadow.stencilRef = u[p]!;
+          if (this.pass) { this.pass.setStencilReference(u[p]!); this.commands++; }
+          p += 1;
+          break;
+        case Op.BlendConstant: {
+          const c = [f[p]!, f[p + 1]!, f[p + 2]!, f[p + 3]!];
+          this.shadow.blend = c;
+          if (this.pass) { this.pass.setBlendConstant(c); this.commands++; }
+          p += 4;
+          break;
+        }
+        case Op.Blit:
+          this.blit(this.objs[u[p]!], this.objs[u[p + 1]!], [i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!], [i[p + 6]!, i[p + 7]!, i[p + 8]!, i[p + 9]!], u[p + 10]!);
+          p += 11;
+          break;
+        case Op.CopyTexture: {
+          this.applyClearOnly();
+          this.endPass();
+          const [src, dst] = [this.objs[u[p]!], this.objs[u[p + 5]!]];
+          this.encoder().copyTextureToTexture(
+            { texture: src, mipLevel: u[p + 1], origin: { x: u[p + 3], y: u[p + 4], z: u[p + 2] } },
+            { texture: dst, mipLevel: u[p + 6], origin: { x: u[p + 8], y: u[p + 9], z: u[p + 7] } },
+            { width: u[p + 10], height: u[p + 11], depthOrArrayLayers: 1 });
+          this.commands++;
+          this.used.add(src);
+          this.used.add(dst);
+          p += 12;
+          break;
+        }
+        case Op.ReadTexture:
+          wait = this.readTexture(this.objs[u[p]!], u[p + 1]!, u[p + 2]!, u[p + 3]!, u[p + 4]!, u[p + 5]!, u[p + 6]!);
+          p += 7;
+          break;
+        case Op.Present:
+          this.present(this.objs[u[p]!]);
+          p += 3;
+          break;
+        case Op.Canvas: {
+          const c = this.canvas;
+          [this.frameW, this.frameH] = [u[p]!, u[p + 1]!];
+          const h = PAD ? Math.ceil(u[p + 1]! / 64) * 64 : u[p + 1]!;
+          if (c.width !== u[p] || c.height !== h) {
+            c.width = u[p]!;
+            c.height = h;
+            // Configured again at the new size (headless Chrome on Vulkan lost the device
+            // presenting to a canvas resized after configure).
+            this.ctx.configure({ device: this.device, format: this.format, alphaMode: "opaque" });
+          }
+          setGameSize(c, u[p]! / u[p + 2]!, u[p + 1]! / u[p + 2]!);
+          p += 3;
+          break;
+        }
+        case Op.Submit:
+          this.submit();
+          break;
+        default:
+          throw new Error(`WebGPU: unknown op ${op} at word ${p - 1 - (ptr >>> 2)}`);
+      }
+    }
+    // The run's memory may change once the worker gets it back: writes go now.
+    this.flushWrites();
+    return wait;
+  }
+
+  private newBuffer(desc: string) {
+    const d = JSON.parse(desc);
+    const b = this.device.createBuffer({ size: d.size, usage: d.usage, label: d.label });
+    this.bufDesc.set(b, desc);
+    this.allocated += d.size;
+    this.made[0]!++;
+    if (d.size >= 16 << 20) this.log(`WebGPU: buffer ${d.label} ${d.size >> 20} MB (${this.allocated >> 20} MB made)`);
+    return b;
+  }
+
+  private create(h: number, kind: number, d: any) {
+    const dev = this.device;
+    let o: any;
+    switch (kind) {
+      case 1: { // shader
+        o = dev.createShaderModule({ code: d.code, label: d.label });
+        o.getCompilationInfo?.().catch(() => ({ messages: [] })).then((info: any) => {
+          const errs = info.messages.filter((m: any) => m.type === "error");
+          if (errs.length) {
+            const lines = d.code.split("\n");
+            const m = errs[0];
+            this.log(`WebGPU: ${d.label} doesn't compile: ${errs.map((e: any) => `${e.lineNum}:${e.linePos} ${e.message}`).join("; ")}\n` +
+              lines.slice(Math.max(0, m.lineNum - 4), m.lineNum + 2).join("\n"));
+          }
+        });
+        break;
+      }
+      case 2: { // bind group layout
+        o = dev.createBindGroupLayout({
+          label: d.label,
+          entries: d.entries.map((e: any[]) => {
+            const [binding, type, vis] = e;
+            if (type === "storage") return { binding, visibility: vis, buffer: { type: "read-only-storage" } };
+            if (type === "texture") return { binding, visibility: vis, texture: { viewDimension: e[3], sampleType: e[4] } };
+            return { binding, visibility: vis, sampler: { type: e[3] } };
+          }),
+        });
+        break;
+      }
+      case 3: // pipeline layout
+        o = dev.createPipelineLayout({ bindGroupLayouts: d.groups.map((g: number) => this.objs[g]) });
+        o.__n = d.groups.length;
+        break;
+      case 4: { // render pipeline
+        const ds = d.depth;
+        const face = (x: string[]) => ({ compare: x[0], failOp: x[1], depthFailOp: x[2], passOp: x[3] });
+        const hasStencil = ds && ds.format.includes("stencil");
+        o = dev.createRenderPipeline({
+          layout: this.objs[d.layout],
+          vertex: {
+            module: this.objs[d.vs], entryPoint: "main",
+            buffers: d.buffers.map((b: any) => ({ arrayStride: b.stride, attributes: b.attrs.map((a: any[]) => ({ shaderLocation: a[0], format: a[1], offset: a[2] })) })),
+          },
+          fragment: {
+            module: this.objs[d.fs], entryPoint: "main",
+            targets: d.targets.map((t: any) => t && {
+              format: t.format, writeMask: t.mask,
+              blend: t.blend ? { color: { operation: t.blend[0], srcFactor: t.blend[1], dstFactor: t.blend[2] }, alpha: { operation: t.blend[3], srcFactor: t.blend[4], dstFactor: t.blend[5] } } : undefined,
+            }),
+          },
+          primitive: { topology: d.topology, stripIndexFormat: d.strip, frontFace: "cw", cullMode: d.cull },
+          depthStencil: ds ? {
+            format: ds.format, depthWriteEnabled: ds.write, depthCompare: ds.compare,
+            depthBias: ds.bias, depthBiasSlopeScale: ds.slope,
+            ...(hasStencil ? { stencilFront: face(ds.front), stencilBack: face(ds.back), stencilReadMask: ds.rmask, stencilWriteMask: ds.wmask } : {}),
+          } : undefined,
+        });
+        o.__n = this.objs[d.layout].__n;
+        break;
+      }
+      case 5: // texture
+        o = dev.createTexture({ size: [d.w, d.h, d.d], mipLevelCount: d.levels, format: d.format, dimension: d.dim, usage: d.usage, label: d.label });
+        this.allocated += d.w * d.h * d.d * 4;
+        this.made[1]!++;
+        if (d.w * d.h * d.d >= 4 << 20) this.log(`WebGPU: texture ${d.label} ${d.w}x${d.h}x${d.d} ${d.format} (${this.allocated >> 20} MB made)`);
+        break;
+      case 6: { // view
+        const t = this.objs[d.tex];
+        o = t.createView({ dimension: d.dim, baseMipLevel: d.mip, mipLevelCount: d.mips, baseArrayLayer: d.layer, arrayLayerCount: d.layers, ...(d.aspect ? { aspect: d.aspect } : {}) });
+        o.__tex = t;
+        o.__w = Math.max(1, t.width >> d.mip);
+        o.__h = Math.max(1, t.height >> d.mip);
+        break;
+      }
+      case 7: // sampler
+        o = dev.createSampler({ magFilter: d.mag, minFilter: d.min, mipmapFilter: d.mip, addressModeU: d.u, addressModeV: d.v, addressModeW: d.w, lodMinClamp: d.lodMin, lodMaxClamp: d.lodMax });
+        break;
+      case 8: { // bind group
+        const GPUBufferC = (globalThis as any).GPUBuffer;
+        const texs: any[] = [];
+        o = dev.createBindGroup({
+          layout: this.objs[d.layout],
+          entries: d.entries.map((e: number[]) => {
+            const r = this.objs[e[1]];
+            if (r instanceof GPUBufferC) return { binding: e[0], resource: { buffer: r } };
+            if (r?.__tex) texs.push(r.__tex);
+            return { binding: e[0], resource: r };
+          }),
+        });
+        this.groupTextures.set(o, texs);
+        break;
+      }
+      case 9: { // buffer
+        const desc = JSON.stringify(d);
+        o = this.newBuffer(desc);
+        break;
+      }
+    }
+    this.objs[h] = o;
+    this.commands++;
+  }
+
+  private writeBuffer(buf: any, off: number, data: Uint8Array) {
+    const w = this.writes.get(buf);
+    if (w && w.end === off) {
+      w.parts.push(data);
+      w.end += data.length;
+      return;
+    }
+    if (w) this.flushWrite(buf, w);
+    this.writes.set(buf, { start: off, end: off + data.length, parts: [data] });
+  }
+
+  private flushWrite(buf: any, w: { start: number; end: number; parts: Uint8Array[] }) {
+    if (w.parts.length === 1) {
+      const d = w.parts[0]!;
+      this.queue.writeBuffer(buf, w.start, d.buffer, d.byteOffset, d.length);
+    } else {
+      const all = new Uint8Array(w.end - w.start);
+      let at = 0;
+      for (const d of w.parts) { all.set(d, at); at += d.length; }
+      this.queue.writeBuffer(buf, w.start, all);
+    }
+    this.commands++;
+  }
+
+  private flushWrites() {
+    for (const [buf, w] of this.writes) this.flushWrite(buf, w);
+    this.writes.clear();
+  }
+
+  private encoder() {
+    if (!this.enc) { this.enc = this.device.createCommandEncoder(); this.commands++; }
+    return this.enc;
+  }
+
+  private useGroup(bg: any) {
+    for (const t of this.groupTextures.get(bg) ?? []) this.used.add(t);
+  }
+
+  /** Open a pass on the targets, if none is: false when there are none. */
+  private ensurePass(): boolean {
+    if (this.pass) return true;
+    const t = this.targets;
+    if (!t.w) return false;
+    const pc = this.pendingClear;
+    const colorAttachments = t.colors.map((c) => {
+      if (!c) return null;
+      const v = this.objs[c];
+      this.used.add(v.__tex);
+      return pc?.color ? { view: v, loadOp: "clear", clearValue: pc.color, storeOp: "store" } : { view: v, loadOp: "load", storeOp: "store" };
+    });
+    while (colorAttachments.length && !colorAttachments[colorAttachments.length - 1]) colorAttachments.pop();
+    let depthStencilAttachment: any;
+    if (t.depth) {
+      const v = this.objs[t.depth];
+      this.used.add(v.__tex);
+      const stencil = String(v.__tex.format).includes("stencil");
+      depthStencilAttachment = {
+        view: v,
+        depthLoadOp: pc?.depth !== undefined ? "clear" : "load", depthClearValue: pc?.depth ?? 1, depthStoreOp: "store",
+        ...(stencil ? { stencilLoadOp: pc?.stencil !== undefined ? "clear" : "load", stencilClearValue: pc?.stencil ?? 0, stencilStoreOp: "store" } : {}),
+      };
+    }
+    this.pendingClear = null;
+    this.pass = this.encoder().beginRenderPass({ colorAttachments, depthStencilAttachment });
+    this.commands++;
+    this.restore();
+    return true;
+  }
+
+  /** Set the bind groups a draw is drawn with that the pass doesn't have yet. Bind groups go to
+   * the pass only at draws: a group set earlier may sample a texture that is a target of this
+   * pass, which WebGPU refuses for the whole pass even when no draw reads it. */
+  private syncGroups() {
+    const s = this.shadow.groups, pg = this.passGroups;
+    // Only the groups the pipeline has (a texture group left from an earlier draw stays out).
+    const n = Math.min(s.length, this.shadow.pipeline?.__n ?? s.length);
+    for (let k = 0; k < n; k++) {
+      const g = s[k];
+      if (g && pg[k] !== g) {
+        this.pass.setBindGroup(k, g);
+        this.useGroup(g);
+        pg[k] = g;
+        this.commands++;
+      }
+    }
+  }
+
+  /** Set the pass state last set again (a new pass starts with none). */
+  private restore() {
+    const s = this.shadow, pass = this.pass, t = this.targets;
+    if (s.pipeline) { pass.setPipeline(s.pipeline); this.commands++; }
+    this.passGroups = [];
+    s.vbs.forEach((v, k) => { if (v) { pass.setVertexBuffer(k, v[0], v[1]); this.used.add(v[0]); this.commands++; } });
+    if (s.ib) { pass.setIndexBuffer(s.ib[0], s.ib[1], s.ib[2]); this.used.add(s.ib[0]); this.commands++; }
+    if (s.viewport) {
+      const v = s.viewport;
+      const x = Math.min(v[0]!, t.w), y = Math.min(v[1]!, t.h);
+      pass.setViewport(x, y, Math.min(v[2]!, t.w - x), Math.min(v[3]!, t.h - y), v[4], v[5]);
+      this.commands++;
+    }
+    if (s.scissor) {
+      const c = s.scissor;
+      const x = Math.min(c[0]!, t.w), y = Math.min(c[1]!, t.h);
+      pass.setScissorRect(x, y, Math.min(c[2]!, t.w - x), Math.min(c[3]!, t.h - y));
+      this.commands++;
+    }
+    if (s.stencilRef !== undefined) { pass.setStencilReference(s.stencilRef); this.commands++; }
+    if (s.blend) { pass.setBlendConstant(s.blend); this.commands++; }
+  }
+
+  private endPass() {
+    if (this.pass) { this.pass.end(); this.pass = null; this.commands++; }
+  }
+
+  /** A clear still waiting for its pass (nothing drawn since): open and close a pass to do it. */
+  private applyClearOnly() {
+    if (this.pendingClear && !this.pass) this.ensurePass();
+  }
+
+  submit() {
+    this.applyClearOnly();
+    this.endPass();
+    this.flushWrites();
+    if (this.auxCount) {
+      this.queue.writeBuffer(this.aux, 0, this.auxData, 0, this.auxCount * 4);
+      this.commands++;
+      this.auxCount = 0;
+    }
+    if (this.enc) {
+      this.queue.submit([this.enc.finish()]);
+      this.commands += 2;
+      this.enc = null;
+    }
+    this.used.clear();
+    for (const [desc, b] of this.retired) {
+      let free = this.pool.get(desc);
+      if (!free) this.pool.set(desc, (free = []));
+      free.push(b);
+    }
+    this.retired = [];
+    for (const o of this.destroyAfterSubmit) o.destroy();
+    this.destroyAfterSubmit = [];
+  }
+
+  /** Two vec4s of per-draw values for the player's own draws: their index. */
+  private auxPush(a: number[], b: number[]): number {
+    if ((this.auxCount + 8) * 4 > AUX_BYTES) this.submit();
+    const k = this.auxCount / 4;
+    this.auxData.set(a, this.auxCount);
+    this.auxData.set(b, this.auxCount + 4);
+    this.auxCount += 8;
+    return k;
+  }
+
+  private clear(flags: number, color: number[], z: number, s: number, rect: number[]) {
+    const t = this.targets;
+    if (!t.w) return;
+    if (rect[2] === 0 && !this.pass) {
+      // The whole target, before anything is drawn: the pass's load operation.
+      const pc = (this.pendingClear ??= {});
+      if (flags & 1) pc.color = color;
+      if (flags & 2) pc.depth = z;
+      if (flags & 4) pc.stencil = s;
+      return;
+    }
+    if (!this.ensurePass()) return;
+    const colors = t.colors.map((c) => (c ? this.objs[c].__tex.format : null));
+    while (colors.length && !colors[colors.length - 1]) colors.pop();
+    const dfmt = t.depth ? this.objs[t.depth].__tex.format : null;
+    const key = `${colors.join()}|${dfmt}|${flags}`;
+    let pl = this.clearPipes.get(key);
+    if (!pl) {
+      const module = this.device.createShaderModule({ code: CLEAR_WGSL });
+      const stencil = dfmt && String(dfmt).includes("stencil");
+      const op = flags & 4 ? "replace" : "keep";
+      pl = this.device.createRenderPipeline({
+        layout: "auto",
+        vertex: { module, entryPoint: "vs" },
+        fragment: { module, entryPoint: "fs", targets: colors.map((f) => f && { format: f, writeMask: flags & 1 ? 15 : 0 }) },
+        primitive: { topology: "triangle-list" },
+        depthStencil: dfmt ? {
+          format: dfmt, depthWriteEnabled: !!(flags & 2), depthCompare: "always",
+          ...(stencil ? { stencilFront: { compare: "always", passOp: op }, stencilBack: { compare: "always", passOp: op }, stencilWriteMask: 0xff } : {}),
+        } : undefined,
+      });
+      pl.__group = this.device.createBindGroup({ layout: pl.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: this.aux } }] });
+      this.clearPipes.set(key, pl);
+    }
+    const k = this.auxPush(color, [z, 0, 0, 0]);
+    const pass = this.pass;
+    const [x, y, w, h] = rect[2] === 0 ? [0, 0, t.w, t.h] : rect;
+    pass.setPipeline(pl);
+    pass.setBindGroup(0, pl.__group);
+    pass.setViewport(0, 0, t.w, t.h, 0, 1);
+    pass.setScissorRect(x, y, w, h);
+    if (flags & 4) pass.setStencilReference(s);
+    pass.draw(3, 1, 0, k);
+    this.commands += 6;
+    // Back to the program's state.
+    const sh = this.shadow;
+    if (sh.pipeline) { pass.setPipeline(sh.pipeline); this.commands++; }
+    // Its group 0 replaced the program's: they go back at the next draw.
+    this.passGroups = [];
+    const v = sh.viewport ?? [0, 0, t.w, t.h, 0, 1];
+    pass.setViewport(v[0], v[1], v[2], v[3], v[4], v[5]);
+    const c = sh.scissor ?? [0, 0, t.w, t.h];
+    pass.setScissorRect(c[0], c[1], c[2], c[3]);
+    this.commands += 2;
+    if (flags & 4 && sh.stencilRef !== undefined) { pass.setStencilReference(sh.stencilRef); this.commands++; }
+  }
+
+  /** Draw `src` scaled into `dst`'s rectangle (a pass of its own). */
+  private blit(src: any, dst: any, s: number[], d: number[], linear: number, encoder = this.encoder()) {
+    if (encoder === this.enc) { this.applyClearOnly(); this.endPass(); }
+    const fmt = dst.__tex ? dst.__tex.format : this.format;
+    let pl = this.blitPipes.get(fmt);
+    if (!pl) {
+      const module = this.device.createShaderModule({ code: BLIT_WGSL });
+      pl = this.device.createRenderPipeline({
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.auxLayout] }),
+        vertex: { module, entryPoint: "vs" },
+        fragment: { module, entryPoint: "fs", targets: [{ format: fmt }] },
+        primitive: { topology: "triangle-list" },
+      });
+      this.blitPipes.set(fmt, pl);
+    }
+    let bg = src.__blit?.[linear];
+    if (!bg) {
+      bg = this.device.createBindGroup({ layout: this.auxLayout, entries: [{ binding: 0, resource: src }, { binding: 1, resource: this.samplers[linear ? 1 : 0] }, { binding: 2, resource: { buffer: this.aux } }] });
+      (src.__blit ??= [])[linear] = bg;
+    }
+    const k = this.auxPush([s[0]! / src.__w, s[1]! / src.__h, s[2]! / src.__w, s[3]! / src.__h], [0, 0, 0, 0]);
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: dst, loadOp: "load", storeOp: "store" }] });
+    const dw = dst.__w ?? this.canvas.width, dh = dst.__h ?? this.canvas.height;
+    const x0 = Math.max(0, Math.min(d[0]!, d[2]!)), y0 = Math.max(0, Math.min(d[1]!, d[3]!));
+    const x1 = Math.min(dw, Math.max(d[0]!, d[2]!)), y1 = Math.min(dh, Math.max(d[1]!, d[3]!));
+    pass.setPipeline(pl);
+    pass.setBindGroup(0, bg);
+    if (x1 > x0 && y1 > y0) {
+      pass.setViewport(x0, y0, x1 - x0, y1 - y0, 0, 1);
+      pass.draw(3, 1, 0, k);
+    }
+    pass.end();
+    this.commands += 7;
+    if (src.__tex) this.used.add(src.__tex);
+    if (dst.__tex) this.used.add(dst.__tex);
+  }
+
+  private present(view: any) {
+    this.applyClearOnly();
+    this.endPass();
+    const out = this.ctx.getCurrentTexture();
+    const ov = out.createView();
+    ov.__w = out.width;
+    ov.__h = out.height;
+    this.commands += 2;
+    this.blit(view, ov, [0, 0, view.__w, view.__h], [0, 0, out.width, PAD ? this.frameH : out.height], 1);
+    this.submit();
+    this.presented++;
+  }
+
+  private readTexture(tex: any, mip: number, layer: number, w: number, h: number, bpt: number, ptr: number): Promise<void> {
+    this.submit();
+    const row = Math.ceil((w * bpt) / 256) * 256;
+    const G = (globalThis as any).GPUBufferUsage;
+    const buf = this.device.createBuffer({ size: row * h, usage: G.COPY_DST | G.MAP_READ });
+    const enc = this.device.createCommandEncoder();
+    enc.copyTextureToBuffer({ texture: tex, mipLevel: mip, origin: { x: 0, y: 0, z: layer } }, { buffer: buf, bytesPerRow: row }, { width: w, height: h, depthOrArrayLayers: 1 });
+    this.queue.submit([enc.finish()]);
+    this.commands += 4;
+    return buf.mapAsync((globalThis as any).GPUMapMode.READ).then(() => {
+      const src = new Uint8Array(buf.getMappedRange());
+      const dst = new Uint8Array(this.memory.buffer);
+      for (let y = 0; y < h; y++) dst.set(src.subarray(y * row, y * row + w * bpt), ptr + y * w * bpt);
+      buf.unmap();
+      buf.destroy();
+    }).catch((e: any) => this.log(`WebGPU: read-back failed: ${e}`));
+  }
+}

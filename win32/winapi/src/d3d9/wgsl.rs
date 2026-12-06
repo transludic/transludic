@@ -1,0 +1,1349 @@
+//! Direct3D 9 shader bytecode (shader.rs) to WGSL, for the WebGPU backend (wgpu/). A port of
+//! glsl.rs with the same structure and semantics (wined3d's glsl_shader.c is the reference for
+//! both); what differs is WebGPU's:
+//!
+//! - **Orientation:** WebGPU's clip space and framebuffer are Direct3D's (y up in clip space, row 0
+//!   at the top, z in [0, w]), so there is no y flip and no z remap; only Direct3D 9's half-pixel
+//!   offset remains (`d3d_fixup`), and dsy isn't negated.
+//! - **Constants** come from one storage buffer per frame, `D` (vec4s), at a base per draw: the draw's
+//!   id arrives as the instance index (the backend draws with firstInstance = the draw's id, or a
+//!   merged run's) and `HD[id]` holds the bases of its vertex and pixel blocks (in vec4s). The pixel
+//!   stage gets the id from the vertex stage (flat). Blocks hold vec4s only (`Layout`).
+//! - **Textures** are group 1: sampler N is `T<N>` (binding 2N) and `S<N>` (binding 2N + 1).
+//! - WGSL has no swizzle assignment, no ternary, no implicit conversions: masked writes go
+//!   component by component, `select` replaces `?:`.
+//! - Texture sampling in non-uniform control flow (texld inside if/loop, or after texkill) is legal
+//!   in Direct3D: `diagnostic(off, derivative_uniformity)`.
+//!
+//! The varyings are fixed (`VOUT`), so any vertex half links with any pixel half, translated or
+//! fixed-function (ffp_wgsl.rs).
+
+use super::glsl::{FragCommon, PsKey};
+use super::shader::{self, Dst, Ins, Shader, Src, Stage, op, reg, srcmod};
+use std::fmt::Write;
+
+/// The bindings every stage shares: the frame's constant blocks and the per-draw block bases.
+pub const BINDINGS: &str = "@group(0) @binding(0) var<storage, read> D: array<vec4f>;
+@group(0) @binding(1) var<storage, read> HD: array<vec4u>;
+";
+
+/// The draw a vertex belongs to: the instance index is a draw's header (`HD[i]` = vertex block
+/// base, pixel block base, 0) or a merged run's (0, 0, entries, first entry), whose entries are
+/// (first vertex, draw) by first vertex: the vertex's draw is found by its index.
+pub const DID: &str = "fn d3d_did(i: u32, v: u32) -> u32 {
+    let h = HD[i];
+    if (h.z == 0u) { return i; }
+    var lo = h.w;
+    var hi = h.w + h.z - 1u;
+    while (lo < hi) {
+        let mid = (lo + hi + 1u) / 2u;
+        if (HD[mid].x <= v) { lo = mid; } else { hi = mid - 1u; }
+    }
+    return HD[lo].y;
+}
+";
+
+/// The interface between the stages.
+pub const VOUT: &str = "struct VOut {
+    @builtin(position) pos: vec4f,
+    @location(0) c0: vec4f,
+    @location(1) c1: vec4f,
+    @location(2) t0: vec4f,
+    @location(3) t1: vec4f,
+    @location(4) t2: vec4f,
+    @location(5) t3: vec4f,
+    @location(6) t4: vec4f,
+    @location(7) t5: vec4f,
+    @location(8) t6: vec4f,
+    @location(9) t7: vec4f,
+    @location(10) fog: f32,
+    @location(11) @interpolate(flat) did: u32,
+};
+";
+
+/// Direct3D clip space to WebGPU's: the same, but for Direct3D 9's pixel centers at whole
+/// coordinates (half ones in WebGPU): half a pixel right and down. `pf` = (1 / viewport width,
+/// 1 / viewport height).
+pub const FIXUP: &str = "fn d3d_fixup(p: vec4f, pf: vec4f) -> vec4f {
+    return vec4f(p.x + p.w * pf.x, p.y - p.w * pf.y, p.z, p.w);
+}
+";
+
+/// The pixel stage's reading of its inputs: `d3d_c0`..., `fc` (the fragment position).
+pub const PS_INPUTS: &str = "    let fc = vin.pos;
+    let d3d_c0 = vin.c0;
+    let d3d_c1 = vin.c1;
+    let d3d_t0 = vin.t0;
+    let d3d_t1 = vin.t1;
+    let d3d_t2 = vin.t2;
+    let d3d_t3 = vin.t3;
+    let d3d_t4 = vin.t4;
+    let d3d_t5 = vin.t5;
+    let d3d_t6 = vin.t6;
+    let d3d_t7 = vin.t7;
+    let d3d_fog = vin.fog;
+";
+
+/// The tail of every pixel stage: fog and the alpha test on the color `c` (a var). The block at
+/// `pb` starts with (alpha reference, ...), the fog color and the fog parameters (start, end,
+/// density, 1 / (end - start)).
+pub fn frag_epilogue(out: &mut String, f: FragCommon, c: &str) {
+    if f.fog != 0 {
+        let factor = match f.fog {
+            1 => "(D[pb + 2u].y - fc.z) * D[pb + 2u].w".to_string(),
+            2 => "exp(-D[pb + 2u].z * fc.z)".to_string(),
+            3 => "exp(-(D[pb + 2u].z * fc.z) * (D[pb + 2u].z * fc.z))".to_string(),
+            _ => "d3d_fog".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "    {c} = vec4f(mix(D[pb + 1u].rgb, {c}.rgb, saturate({factor})), {c}.a);"
+        );
+    }
+    if f.alpha_func != 0 {
+        let cmp = match f.alpha_func {
+            1 => "false",
+            2 => "a < ar",
+            3 => "a == ar",
+            4 => "a <= ar",
+            5 => "a > ar",
+            6 => "a != ar",
+            7 => "a >= ar",
+            _ => "true",
+        };
+        let _ = writeln!(
+            out,
+            "    {{ let a = floor(saturate({c}.a) * 255.0 + 0.5); let ar = D[pb].x; if (!({cmp})) {{ discard; }} }}"
+        );
+    }
+}
+
+/// A sampled vec4 `e` completed per a fixup code: format.rs's codes, and 6 for formats without
+/// alpha stored with a byte that isn't 255 (X8R8G8B8 as bgra8unorm).
+pub fn fixup(code: u8, e: &str) -> String {
+    match code {
+        6 => format!("vec4f(({e}).rgb, 1.0)"),
+        c => super::format::fixup_glsl(c, e),
+    }
+}
+
+/// vec4s the pixel block's fixed part takes (alpha reference, fog color, fog parameters).
+pub const PS_HEADER: u32 = 3;
+
+const HELPERS: &str = "const FLT_MAX: f32 = 3.402823466e38;
+fn d3d_rcp(x: f32) -> f32 { return select(1.0 / x, FLT_MAX, x == 0.0); }
+fn d3d_rsq(x: f32) -> f32 { return select(inverseSqrt(abs(x)), FLT_MAX, x == 0.0); }
+fn d3d_log(x: f32) -> f32 { return select(log2(abs(x)), -FLT_MAX, x == 0.0); }
+fn d3d_lit(s: vec4f) -> vec4f {
+    let p = select(0.0, pow(max(s.y, 0.0), clamp(s.w, -127.9961, 127.9961)), s.x > 0.0);
+    return vec4f(1.0, max(s.x, 0.0), p, 1.0);
+}
+";
+
+/// What the draw's vertex layout adds to a vertex shader's translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct VsKey {
+    /// Input registers fed from D3DCOLOR elements (bytes B, G, R, A): swizzled to RGBA.
+    pub color_inputs: u16,
+    /// Input registers the vertex layout provides (the others read (0, 0, 0, 1)).
+    pub present: u16,
+    /// Per input register: 0 float, 1 unsigned integer (UBYTE4), 2 signed integer (SHORT2/4):
+    /// what WebGPU hands the shader for its format.
+    pub kinds: [u8; 16],
+}
+
+/// Where a stage's values sit in its constant block, in vec4s from the block's base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Layout {
+    /// Bump-mapping matrices (8) then luminance (8, in .xy): pixel shaders using texbem(l).
+    pub bump: Option<u32>,
+    /// The float constants: `consts` of them from `c`.
+    pub c: u32,
+    pub consts: u32,
+    /// Integer constants (16, as i32 bits) and the 16 boolean constants (bits of .x).
+    pub ints: Option<u32>,
+    pub bools: Option<u32>,
+    /// The block's size.
+    pub size: u32,
+}
+
+pub struct Translated {
+    pub wgsl: String,
+    /// Vertex shaders: the dcl'd inputs (register, D3DDECLUSAGE, usage index); input register N is
+    /// at location N.
+    pub inputs: Vec<(u8, u8, u8)>,
+    pub layout: Layout,
+    /// Samplers used (bit per sampler).
+    pub samplers: u16,
+}
+
+const XYZW: [char; 4] = ['x', 'y', 'z', 'w'];
+
+fn swz_str(sw: [u8; 4]) -> String {
+    if sw == [0, 1, 2, 3] {
+        return String::new();
+    }
+    let mut s = String::from(".");
+    for k in sw {
+        s.push(XYZW[k as usize]);
+    }
+    s
+}
+
+fn mask_comps(mask: u8) -> String {
+    let mut s = String::new();
+    for (i, c) in XYZW.iter().enumerate() {
+        if mask & (1 << i) != 0 {
+            s.push(*c);
+        }
+    }
+    s
+}
+
+struct Gen<'a> {
+    sh: &'a Shader,
+    stage: Stage,
+    ver: u16,
+    ps_key: PsKey,
+    out: String,
+    defs: Vec<(u16, [u32; 4])>,
+    defis: Vec<(u16, [u32; 4])>,
+    rel_consts: bool,
+    max_const: usize,
+    samplers: u16,
+    uses_int: bool,
+    uses_bool: bool,
+    uses_bump: bool,
+    writes_depth: bool,
+    texm_row: usize,
+    texm_regs: [u16; 3],
+    /// Open loops: the integer constant each `loop` steps aL with.
+    loops: Vec<String>,
+    counter: usize,
+    warnings: Vec<String>,
+    indent: usize,
+}
+
+impl Gen<'_> {
+    fn ps1(&self) -> bool {
+        self.stage == Stage::Pixel && self.ver < 0x0200
+    }
+
+    /// Constant registers the stage has.
+    fn const_count_max(&self) -> usize {
+        match (self.stage, self.ver) {
+            (Stage::Vertex, _) => 256,
+            (Stage::Pixel, v) if v < 0x0200 => 8,
+            (Stage::Pixel, v) if v < 0x0300 => 32,
+            _ => 224,
+        }
+    }
+
+    fn const_name(&mut self, r: &shader::Reg) -> String {
+        let arr = if self.stage == Stage::Vertex {
+            "vc"
+        } else {
+            "pc"
+        };
+        match r.rel {
+            Some(rel) => {
+                self.rel_consts = true;
+                let addr = if rel.ty == reg::LOOP {
+                    "aL".to_string()
+                } else {
+                    format!("a0.{}", XYZW[rel.comp as usize])
+                };
+                let n = self.const_count_max();
+                format!(
+                    "D[cb + u32(clamp({addr} + {}, 0, {}))]",
+                    r.num,
+                    n as i32 - 1
+                )
+            }
+            None => {
+                if self.defs.iter().any(|d| d.0 == r.num) {
+                    format!("{arr}_d{}", r.num)
+                } else {
+                    self.max_const = self.max_const.max(r.num as usize + 1);
+                    format!("D[cb + {}u]", r.num)
+                }
+            }
+        }
+    }
+
+    /// Integer constant `n` as a vec4i.
+    fn int_const(&mut self, n: u16) -> String {
+        if self.defis.iter().any(|d| d.0 == n) {
+            format!("vi_d{n}")
+        } else {
+            self.uses_int = true;
+            format!("bitcast<vec4i>(D[ib + {n}u])")
+        }
+    }
+
+    /// Boolean constant `n` as a bool.
+    fn bool_const(&mut self, n: u16) -> String {
+        self.uses_bool = true;
+        format!("((bitcast<u32>(D[bb].x) & {}u) != 0u)", 1u32 << (n & 31))
+    }
+
+    fn reg_name(&mut self, r: &shader::Reg) -> String {
+        let n = r.num;
+        match r.ty {
+            reg::TEMP => format!("r{n}"),
+            reg::INPUT => format!("v{n}"),
+            reg::CONST | reg::CONST2 | reg::CONST3 | reg::CONST4 => {
+                let base = match r.ty {
+                    reg::CONST2 => 2048,
+                    reg::CONST3 => 4096,
+                    reg::CONST4 => 6144,
+                    _ => 0,
+                };
+                let r = shader::Reg {
+                    num: r.num + base,
+                    ..*r
+                };
+                self.const_name(&r)
+            }
+            reg::ADDR if self.stage == Stage::Vertex => "vec4f(a0)".to_string(),
+            reg::TEXTURE => {
+                if self.ps1() {
+                    format!("t{n}")
+                } else {
+                    format!("d3d_t{n}")
+                }
+            }
+            reg::CONSTINT => {
+                let c = self.int_const(n);
+                format!("vec4f({c})")
+            }
+            reg::CONSTBOOL => {
+                let b = self.bool_const(n);
+                format!("vec4f(select(0.0, 1.0, {b}))")
+            }
+            reg::LOOP => "vec4f(f32(aL))".to_string(),
+            reg::MISCTYPE => {
+                if n == 0 {
+                    "vec4f(floor(fc.xy), 0.0, 0.0)".to_string()
+                } else {
+                    "vec4f(select(-1.0, 1.0, ff))".to_string()
+                }
+            }
+            reg::PREDICATE => "select(vec4f(0.0), vec4f(1.0), p0)".to_string(),
+            reg::COLOROUT => format!("oC{n}"),
+            reg::ATTROUT => format!("oD{n}"),
+            reg::TEXCRDOUT => format!("oT{n}"),
+            reg::RASTOUT => ["oPos", "oFog", "oPts"][n.min(2) as usize].to_string(),
+            _ => {
+                self.warnings.push(format!("register type {} read", r.ty));
+                "vec4f(0.0)".to_string()
+            }
+        }
+    }
+
+    fn src(&mut self, s: &Src) -> String {
+        let base = self.reg_name(&s.reg);
+        let v = format!("{base}{}", swz_str(s.swizzle));
+        match s.modifier {
+            srcmod::NONE | srcmod::DZ | srcmod::DW => v,
+            srcmod::NEG => format!("(-{v})"),
+            srcmod::BIAS => format!("({v} - 0.5)"),
+            srcmod::BIASNEG => format!("(-({v} - 0.5))"),
+            srcmod::SIGN => format!("({v} * 2.0 - 1.0)"),
+            srcmod::SIGNNEG => format!("(-({v} * 2.0 - 1.0))"),
+            srcmod::COMP => format!("(1.0 - {v})"),
+            srcmod::X2 => format!("({v} * 2.0)"),
+            srcmod::X2NEG => format!("(-({v} * 2.0))"),
+            srcmod::ABS => format!("abs({v})"),
+            srcmod::ABSNEG => format!("(-abs({v}))"),
+            srcmod::NOT => format!("(1.0 - {v})"),
+            m => {
+                self.warnings.push(format!("source modifier {m}"));
+                v
+            }
+        }
+    }
+
+    fn src_row(&mut self, i: &Ins, k: usize, add: u16) -> String {
+        let mut s = i.src[k];
+        s.reg.num += add;
+        self.src(&s)
+    }
+
+    fn line(&mut self, s: &str) {
+        for _ in 0..self.indent {
+            self.out.push_str("    ");
+        }
+        self.out.push_str(s);
+        self.out.push('\n');
+    }
+
+    fn dst_name(&mut self, d: &Dst) -> Option<String> {
+        let n = d.reg.num;
+        Some(match d.reg.ty {
+            reg::TEMP => format!("r{n}"),
+            reg::ADDR if self.stage == Stage::Vertex => "a0".to_string(),
+            reg::TEXTURE if self.stage == Stage::Pixel => format!("t{n}"),
+            reg::RASTOUT => ["oPos", "oFog", "oPts"][n.min(2) as usize].to_string(),
+            reg::ATTROUT => format!("oD{n}"),
+            reg::TEXCRDOUT => format!("oT{n}"),
+            reg::COLOROUT => format!("oC{n}"),
+            reg::DEPTHOUT => "oDepth".to_string(),
+            reg::PREDICATE => "p0".to_string(),
+            t => {
+                self.warnings.push(format!("register type {t} written"));
+                return None;
+            }
+        })
+    }
+
+    /// `name.mask = value.mask` with `value` of the variable's type.
+    fn masked(name: &str, mask: u8, value: &str) -> String {
+        if mask == 0xf || mask == 0 {
+            return format!("{name} = {value};");
+        }
+        let mut s = format!("{{ let w_ = {value};");
+        for c in mask_comps(mask).chars() {
+            let _ = write!(s, " {name}.{c} = w_.{c};");
+        }
+        s.push_str(" }");
+        s
+    }
+
+    /// The statement writing vec4f expression `e` to `d`, with its modifiers.
+    fn assign(&mut self, d: &Dst, e: &str) -> Option<String> {
+        let name = self.dst_name(d)?;
+        let mut e = e.to_string();
+        if d.shift != 0 {
+            let k = match d.shift {
+                1 => "2.0",
+                2 => "4.0",
+                3 => "8.0",
+                -1 => "0.5",
+                -2 => "0.25",
+                -3 => "0.125",
+                _ => "1.0",
+            };
+            e = format!("({e}) * {k}");
+        }
+        if d.sat {
+            e = format!("saturate({e})");
+        }
+        Some(match name.as_str() {
+            // vs_1_1's mov to a0 floors; mova (2.0) rounds (arith).
+            "a0" => Self::masked("a0", d.mask, &format!("vec4i(floor({e}))")),
+            "p0" => Self::masked("p0", d.mask, &format!("(({e}) != vec4f(0.0))")),
+            "oDepth" => {
+                self.writes_depth = true;
+                format!("oDepth = ({e}).x;")
+            }
+            _ => Self::masked(&name, d.mask, &format!("({e})")),
+        })
+    }
+
+    /// Sample sampler `n` at `coord` (a vec4f expression).
+    fn sample(&mut self, n: u16, coord: &str, project: bool, bias: Option<String>) -> String {
+        self.samplers |= 1 << n;
+        let ty = self.ps_key.tex_types[n as usize & 15];
+        let (t, s) = (format!("T{n}"), format!("S{n}"));
+        let uv = match (ty, project) {
+            (0, true) => format!("(({coord}).xy / ({coord}).w)"),
+            (0, false) => format!("({coord}).xy"),
+            (_, true) => format!("(({coord}).xyz / ({coord}).w)"),
+            (_, false) => format!("({coord}).xyz"),
+        };
+        let e = match bias {
+            Some(b) => format!("textureSampleBias({t}, {s}, {uv}, {b})"),
+            None => format!("textureSample({t}, {s}, {uv})"),
+        };
+        fixup(self.ps_key.fixups[n as usize & 15], &e)
+    }
+
+    fn arith(&mut self, i: &Ins) -> Option<String> {
+        let ns = i.src.len();
+        let mut a = Vec::with_capacity(ns);
+        for k in 0..ns {
+            a.push(self.src(&i.src[k]));
+        }
+        let s = |k: usize| a[k].clone();
+        Some(match i.op {
+            op::MOVA => {
+                let d = i.dst.unwrap();
+                return Some(format!(
+                    "@{}",
+                    Self::masked("a0", d.mask, &format!("vec4i(round({}))", s(0)))
+                ));
+            }
+            op::MOV => s(0),
+            op::ADD => format!("{} + {}", s(0), s(1)),
+            op::SUB => format!("{} - {}", s(0), s(1)),
+            op::MUL => format!("{} * {}", s(0), s(1)),
+            op::MAD => format!("{} * {} + {}", s(0), s(1), s(2)),
+            op::RCP => format!("vec4f(d3d_rcp(({}).w))", s(0)),
+            op::RSQ => format!("vec4f(d3d_rsq(({}).w))", s(0)),
+            op::DP3 => format!("vec4f(dot(({}).xyz, ({}).xyz))", s(0), s(1)),
+            op::DP4 => format!("vec4f(dot({}, {}))", s(0), s(1)),
+            op::MIN => format!("min({}, {})", s(0), s(1)),
+            op::MAX => format!("max({}, {})", s(0), s(1)),
+            op::SLT => format!("select(vec4f(0.0), vec4f(1.0), {} < {})", s(0), s(1)),
+            op::SGE => format!("select(vec4f(0.0), vec4f(1.0), {} >= {})", s(0), s(1)),
+            op::EXP => format!("vec4f(exp2(({}).w))", s(0)),
+            op::EXPP if self.ver < 0x0200 => {
+                let x = format!("({}).w", s(0));
+                format!("vec4f(exp2(floor({x})), fract({x}), exp2({x}), 1.0)")
+            }
+            op::EXPP => format!("vec4f(exp2(({}).w))", s(0)),
+            op::LOG | op::LOGP => format!("vec4f(d3d_log(({}).w))", s(0)),
+            op::LIT => format!("d3d_lit({})", s(0)),
+            op::DST => format!(
+                "vec4f(1.0, ({0}).y * ({1}).y, ({0}).z, ({1}).w)",
+                s(0),
+                s(1)
+            ),
+            op::LRP => format!("mix({}, {}, {})", s(2), s(1), s(0)),
+            op::FRC => format!("fract({})", s(0)),
+            op::M4X4 | op::M4X3 | op::M3X4 | op::M3X3 | op::M3X2 => {
+                let (rows, dp3) = match i.op {
+                    op::M4X4 => (4, false),
+                    op::M4X3 => (3, false),
+                    op::M3X4 => (4, true),
+                    op::M3X3 => (3, true),
+                    _ => (2, true),
+                };
+                let mut parts = Vec::new();
+                for r in 0..4 {
+                    if r < rows {
+                        let m = self.src_row(i, 1, r as u16);
+                        parts.push(if dp3 {
+                            format!("dot(({}).xyz, ({m}).xyz)", s(0))
+                        } else {
+                            format!("dot({}, {m})", s(0))
+                        });
+                    } else {
+                        parts.push("0.0".to_string());
+                    }
+                }
+                format!("vec4f({})", parts.join(", "))
+            }
+            op::POW => format!("vec4f(pow(abs(({}).w), ({}).w))", s(0), s(1)),
+            op::CRS => format!("vec4f(cross(({}).xyz, ({}).xyz), 0.0)", s(0), s(1)),
+            op::SGN => format!("sign({})", s(0)),
+            op::ABS => format!("abs({})", s(0)),
+            op::NRM => format!("({0}) * d3d_rsq(dot(({0}).xyz, ({0}).xyz))", s(0)),
+            op::SINCOS => {
+                let x = format!("({}).w", s(0));
+                format!("vec4f(cos({x}), sin({x}), 0.0, 0.0)")
+            }
+            op::DP2ADD => format!("vec4f(dot(({}).xy, ({}).xy) + ({}).x)", s(0), s(1), s(2)),
+            op::CMP => format!("select({}, {}, {} >= vec4f(0.0))", s(2), s(1), s(0)),
+            op::CND if self.ver < 0x0104 => {
+                format!("select({}, {}, ({}).w > 0.5)", s(2), s(1), s(0))
+            }
+            op::CND => format!("select({}, {}, {} > vec4f(0.5))", s(2), s(1), s(0)),
+            op::DSX => format!("dpdx({})", s(0)),
+            // WebGPU's y runs down the framebuffer, as Direct3D's does: no sign change.
+            op::DSY => format!("dpdy({})", s(0)),
+            op::SETP => {
+                let c = cmp_op(i.control);
+                let d = i.dst.unwrap();
+                return Some(format!(
+                    "@{}",
+                    Self::masked("p0", d.mask, &format!("({} {c} {})", s(0), s(1)))
+                ));
+            }
+            _ => return None,
+        })
+    }
+
+    fn tex(&mut self, i: &Ins) -> Option<Vec<String>> {
+        let d = i.dst?;
+        let dn = d.reg.num;
+        let tc = |n: u16| format!("d3d_t{n}");
+        let mut out = Vec::new();
+        match i.op {
+            op::TEX if self.ver < 0x0104 => {
+                let proj = self.ps_key.projected & (1 << dn) != 0;
+                let e = self.sample(dn, &tc(dn), proj, None);
+                out.push(format!("t{dn} = {e};"));
+            }
+            op::TEX if self.ver < 0x0200 => {
+                let s = i.src[0];
+                let coord = if s.reg.ty == reg::TEXTURE {
+                    tc(s.reg.num)
+                } else {
+                    self.reg_name(&s.reg)
+                };
+                let proj = s.modifier == srcmod::DZ || s.modifier == srcmod::DW;
+                let coord = if s.modifier == srcmod::DZ {
+                    format!("({coord}).xyzz")
+                } else {
+                    coord
+                };
+                let proj = proj || self.ps_key.projected & (1 << dn) != 0;
+                let e = self.sample(dn, &coord, proj, None);
+                out.push(self.assign(&d, &e)?);
+            }
+            op::TEX => {
+                let coord = self.src(&i.src[0]);
+                let sn = i.src[1].reg.num;
+                let e = match i.control {
+                    1 => self.sample(sn, &coord, true, None),
+                    2 => {
+                        let b = format!("({coord}).w");
+                        self.sample(sn, &coord, false, Some(b))
+                    }
+                    _ => self.sample(sn, &coord, false, None),
+                };
+                let e = format!("({e}){}", swz_str(i.src[1].swizzle));
+                out.push(self.assign(&d, &e)?);
+            }
+            op::TEXLDL => {
+                let coord = self.src(&i.src[0]);
+                let sn = i.src[1].reg.num;
+                self.samplers |= 1 << sn;
+                let ty = self.ps_key.tex_types[sn as usize & 15];
+                let c = if ty == 0 { "xy" } else { "xyz" };
+                let e = format!("textureSampleLevel(T{sn}, S{sn}, ({coord}).{c}, ({coord}).w)");
+                let e = fixup(self.ps_key.fixups[sn as usize & 15], &e);
+                out.push(self.assign(&d, &e)?);
+            }
+            op::TEXCOORD if self.ver < 0x0104 => {
+                out.push(format!("t{dn} = vec4f(saturate({}.xyz), 1.0);", tc(dn)));
+            }
+            op::TEXCOORD => {
+                let s = i.src[0];
+                let mut e = tc(s.reg.num);
+                if s.modifier == srcmod::DZ {
+                    e = format!("vec4f(({e}).xy / ({e}).z, 1.0, 1.0)");
+                } else if s.modifier == srcmod::DW {
+                    e = format!("vec4f(({e}).xy / ({e}).w, 1.0, 1.0)");
+                }
+                out.push(self.assign(&d, &e)?);
+            }
+            op::TEXKILL => {
+                let v = if d.reg.ty == reg::TEXTURE && self.ver < 0x0200 {
+                    tc(dn)
+                } else {
+                    self.reg_name(&d.reg)
+                };
+                let c = if self.ver < 0x0200 {
+                    "xyz".to_string()
+                } else {
+                    mask_comps(d.mask)
+                };
+                let c = if c.is_empty() { "xyzw".into() } else { c };
+                out.push(if c.len() == 1 {
+                    format!("if (({v}).{c} < 0.0) {{ discard; }}")
+                } else {
+                    format!("if (any(({v}).{c} < vec{}f(0.0))) {{ discard; }}", c.len())
+                });
+            }
+            op::TEXBEM | op::TEXBEML => {
+                self.uses_bump = true;
+                let s = self.src(&i.src[0]);
+                let coord = format!(
+                    "vec4f({}.xy + mat2x2f(D[kb + {dn}u].xy, D[kb + {dn}u].zw) * ({s}).xy, 0.0, 1.0)",
+                    tc(dn)
+                );
+                let e = self.sample(dn, &coord, false, None);
+                out.push(format!("t{dn} = {e};"));
+                if i.op == op::TEXBEML {
+                    out.push(format!(
+                        "t{dn} = vec4f(t{dn}.rgb * saturate(({s}).z * D[kb + {}u].x + D[kb + {}u].y), t{dn}.a);",
+                        dn + 8,
+                        dn + 8
+                    ));
+                }
+            }
+            op::TEXREG2AR | op::TEXREG2GB | op::TEXREG2RGB => {
+                let s = self.src(&i.src[0]);
+                let c = match i.op {
+                    op::TEXREG2AR => format!("vec4f(({s}).wx, 0.0, 1.0)"),
+                    op::TEXREG2GB => format!("vec4f(({s}).yz, 0.0, 1.0)"),
+                    _ => format!("vec4f(({s}).xyz, 1.0)"),
+                };
+                let e = self.sample(dn, &c, false, None);
+                out.push(format!("t{dn} = {e};"));
+            }
+            op::TEXM3X2PAD | op::TEXM3X3PAD => {
+                let s = self.src(&i.src[0]);
+                let row = self.texm_row.min(2);
+                let c = XYZW[row];
+                out.push(format!("texm.{c} = dot({}.xyz, ({s}).xyz);", tc(dn)));
+                self.texm_regs[row] = dn;
+                self.texm_row += 1;
+            }
+            op::TEXM3X2TEX | op::TEXM3X2DEPTH => {
+                let s = self.src(&i.src[0]);
+                out.push(format!("texm.y = dot({}.xyz, ({s}).xyz);", tc(dn)));
+                self.texm_row = 0;
+                if i.op == op::TEXM3X2DEPTH {
+                    self.writes_depth = true;
+                    out.push(
+                        "oDepth = select(saturate(texm.x / texm.y), 1.0, texm.y == 0.0);".into(),
+                    );
+                } else {
+                    let e = self.sample(dn, "vec4f(texm.xy, 0.0, 1.0)", false, None);
+                    out.push(format!("t{dn} = {e};"));
+                }
+            }
+            op::TEXM3X3TEX | op::TEXM3X3 | op::TEXM3X3SPEC | op::TEXM3X3VSPEC => {
+                let s = self.src(&i.src[0]);
+                out.push(format!("texm.z = dot({}.xyz, ({s}).xyz);", tc(dn)));
+                let rows = self.texm_regs;
+                self.texm_row = 0;
+                match i.op {
+                    op::TEXM3X3 => out.push(format!("t{dn} = vec4f(texm, 1.0);")),
+                    op::TEXM3X3TEX => {
+                        let e = self.sample(dn, "vec4f(texm, 1.0)", false, None);
+                        out.push(format!("t{dn} = {e};"));
+                    }
+                    _ => {
+                        let eye = if i.op == op::TEXM3X3SPEC {
+                            format!("({}).xyz", self.src(&i.src[1]))
+                        } else {
+                            format!("vec3f({}.w, {}.w, {}.w)", tc(rows[0]), tc(rows[1]), tc(dn))
+                        };
+                        out.push(format!(
+                            "{{ let e = {eye}; texm = 2.0 * texm * dot(texm, e) / dot(texm, texm) - e; }}"
+                        ));
+                        let e = self.sample(dn, "vec4f(texm, 1.0)", false, None);
+                        out.push(format!("t{dn} = {e};"));
+                    }
+                }
+            }
+            op::TEXDP3TEX => {
+                let s = self.src(&i.src[0]);
+                let c = format!("vec4f(dot({}.xyz, ({s}).xyz), 0.0, 0.0, 1.0)", tc(dn));
+                let e = self.sample(dn, &c, false, None);
+                out.push(format!("t{dn} = {e};"));
+            }
+            op::TEXDP3 => {
+                let s = self.src(&i.src[0]);
+                out.push(format!("t{dn} = vec4f(dot({}.xyz, ({s}).xyz));", tc(dn)));
+            }
+            op::TEXDEPTH => {
+                self.writes_depth = true;
+                out.push(format!(
+                    "oDepth = select(saturate(r{dn}.x / r{dn}.y), 1.0, r{dn}.y == 0.0);"
+                ));
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+
+    fn flow(&mut self, i: &Ins) -> Option<(String, i32, i32)> {
+        Some(match i.op {
+            op::IF => {
+                let b = self.bool_const(i.src[0].reg.num);
+                (format!("if ({b}) {{"), 0, 1)
+            }
+            op::IFC => {
+                let (a, b) = (self.src(&i.src[0]), self.src(&i.src[1]));
+                (
+                    format!("if (({a}).x {} ({b}).x) {{", cmp_op(i.control)),
+                    0,
+                    1,
+                )
+            }
+            op::ELSE => ("} else {".into(), -1, 1),
+            op::ENDIF | op::ENDREP => ("}".into(), -1, 0),
+            op::ENDLOOP => {
+                let step = self.loops.pop().unwrap_or_else(|| "vec4i(0)".into());
+                // aL steps at the end of each pass (a break skips it, as a for's increment).
+                self.line(&format!("    aL += ({step}).z;"));
+                ("} }".into(), -1, 0)
+            }
+            op::REP => {
+                let c = self.int_const(i.src[0].reg.num);
+                self.counter += 1;
+                let k = self.counter;
+                (
+                    format!("for (var rep{k}: i32 = 0; rep{k} < ({c}).x; rep{k}++) {{"),
+                    0,
+                    1,
+                )
+            }
+            op::LOOP => {
+                let c = self.int_const(i.src[1].reg.num);
+                self.counter += 1;
+                let k = self.counter;
+                self.loops.push(c.clone());
+                (
+                    format!(
+                        "{{ aL = ({c}).y; for (var lp{k}: i32 = 0; lp{k} < ({c}).x; lp{k}++) {{"
+                    ),
+                    0,
+                    1,
+                )
+            }
+            op::BREAK => ("break;".into(), 0, 0),
+            op::BREAKC => {
+                let (a, b) = (self.src(&i.src[0]), self.src(&i.src[1]));
+                (
+                    format!("if (({a}).x {} ({b}).x) {{ break; }}", cmp_op(i.control)),
+                    0,
+                    0,
+                )
+            }
+            op::BREAKP => {
+                let p = &i.src[0];
+                let c = XYZW[p.swizzle[0] as usize];
+                let not = if p.modifier == srcmod::NOT { "!" } else { "" };
+                (format!("if ({not}p0.{c}) {{ break; }}"), 0, 0)
+            }
+            _ => return None,
+        })
+    }
+
+    fn run(&mut self) {
+        let ins = &self.sh.ins;
+        let mut k = 0;
+        while k < ins.len() {
+            let i = &ins[k];
+            match i.op {
+                op::NOP | op::DCL | op::DEF | op::DEFI | op::DEFB | op::PHASE => {
+                    k += 1;
+                    continue;
+                }
+                op::CALL | op::CALLNZ | op::LABEL | op::RET => {
+                    self.warnings.push(format!("subroutines (opcode {})", i.op));
+                    k += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some((s, pre, post)) = self.flow(i) {
+                self.indent = (self.indent as i32 + pre).max(1) as usize;
+                self.line(&s);
+                self.indent = (self.indent as i32 + post).max(1) as usize;
+                k += 1;
+                continue;
+            }
+            if self.stage == Stage::Pixel
+                && let Some(lines) = self.tex(i)
+            {
+                for l in lines {
+                    self.line(&l);
+                }
+                k += 1;
+                continue;
+            }
+            if i.predicate.is_some() {
+                self.warnings.push("predicated instruction".into());
+            }
+            let pair = ins.get(k + 1).filter(|n| n.coissue).cloned();
+            match (self.arith(i), i.dst) {
+                (Some(e), Some(d)) => {
+                    if let Some(e2) = pair.as_ref().and_then(|n| self.arith(n)) {
+                        let d2 = pair.as_ref().unwrap().dst.unwrap();
+                        self.line(&format!("{{ let ci0 = {e}; let ci1 = {e2};"));
+                        if let Some(s) = self.assign(&d, "ci0") {
+                            self.line(&s);
+                        }
+                        if let Some(s) = self.assign(&d2, "ci1") {
+                            self.line(&s);
+                        }
+                        self.line("}");
+                        k += 2;
+                        continue;
+                    }
+                    if let Some(raw) = e.strip_prefix('@') {
+                        self.line(raw);
+                    } else if let Some(s) = self.assign(&d, &e) {
+                        self.line(&s);
+                    }
+                }
+                _ => self
+                    .warnings
+                    .push(format!("opcode {} not translated", i.op)),
+            }
+            k += 1;
+        }
+    }
+}
+
+fn cmp_op(c: u8) -> &'static str {
+    match c {
+        1 => ">",
+        2 => "==",
+        3 => ">=",
+        4 => "<",
+        5 => "!=",
+        _ => "<=",
+    }
+}
+
+fn bits4(v: [u32; 4]) -> String {
+    format!(
+        "bitcast<vec4f>(vec4u({:#x}u, {:#x}u, {:#x}u, {:#x}u))",
+        v[0], v[1], v[2], v[3]
+    )
+}
+
+fn new_gen(sh: &Shader, ps_key: PsKey) -> Gen<'_> {
+    let mut g = Gen {
+        sh,
+        stage: sh.version.stage,
+        ver: sh.version.num(),
+        ps_key,
+        out: String::new(),
+        defs: Vec::new(),
+        defis: Vec::new(),
+        rel_consts: false,
+        max_const: 0,
+        samplers: 0,
+        uses_int: false,
+        uses_bool: false,
+        uses_bump: false,
+        writes_depth: false,
+        texm_row: 0,
+        texm_regs: [0; 3],
+        loops: Vec::new(),
+        counter: 0,
+        warnings: Vec::new(),
+        indent: 1,
+    };
+    for i in &sh.ins {
+        let Some(d) = i.dst else { continue };
+        match i.op {
+            op::DEF => g.defs.push((d.reg.num, i.values)),
+            op::DEFI => g.defis.push((d.reg.num, i.values)),
+            _ => {}
+        }
+    }
+    if ps_key.tex_types == [0; 16] {
+        for i in &sh.ins {
+            if let (op::DCL, Some(d), Some(dc)) = (i.op, i.dst, i.decl)
+                && d.reg.ty == reg::SAMPLER
+            {
+                g.ps_key.tex_types[d.reg.num as usize & 15] = match dc.texture_type {
+                    3 => 1,
+                    4 => 2,
+                    _ => 0,
+                };
+            }
+        }
+    }
+    g
+}
+
+/// The registers every stage declares (function scope), and the defs.
+fn locals(g: &Gen, arr: &str) -> String {
+    let mut s = String::new();
+    for (n, v) in &g.defs {
+        let _ = writeln!(s, "    let {arr}_d{n} = {};", bits4(*v));
+    }
+    for (n, v) in &g.defis {
+        let _ = writeln!(
+            s,
+            "    let vi_d{n} = vec4i({}, {}, {}, {});",
+            v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32
+        );
+    }
+    let used: std::collections::BTreeSet<u16> =
+        g.sh.ins
+            .iter()
+            .flat_map(|i| {
+                i.dst
+                    .iter()
+                    .map(|d| d.reg)
+                    .chain(i.src.iter().map(|s| s.reg))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|r| r.ty == reg::TEMP)
+            .map(|r| r.num.min(31))
+            .collect();
+    for n in used {
+        let _ = writeln!(s, "    var r{n} = vec4f(0.0);");
+    }
+    s.push_str(
+        "    var a0 = vec4i(0);\n    var aL: i32 = 0;\n    var p0 = vec4<bool>(false);\n    var texm = vec3f(0.0);\n",
+    );
+    s
+}
+
+/// The block layout once the body is known: `header` vec4s first, then bump (pixel shaders
+/// using it), the float constants, integers and booleans.
+fn layout(g: &Gen, header: u32) -> Layout {
+    let consts = if g.rel_consts {
+        g.const_count_max()
+    } else {
+        g.max_const.max(1)
+    } as u32;
+    let mut at = header;
+    let bump = g.uses_bump.then(|| {
+        at += 16;
+        at - 16
+    });
+    let c = at;
+    at += consts;
+    let ints = g.uses_int.then(|| {
+        at += 16;
+        at - 16
+    });
+    let bools = g.uses_bool.then(|| {
+        at += 1;
+        at - 1
+    });
+    Layout {
+        bump,
+        c,
+        consts,
+        ints,
+        bools,
+        size: at,
+    }
+}
+
+/// `let`s of the block offsets the body uses, from the stage's base `base`.
+fn bases(l: &Layout, base: &str) -> String {
+    let mut s = format!("    let cb = {base} + {}u;\n", l.c);
+    if let Some(k) = l.bump {
+        let _ = writeln!(s, "    let kb = {base} + {k}u;");
+    }
+    if let Some(i) = l.ints {
+        let _ = writeln!(s, "    let ib = {base} + {i}u;");
+    }
+    if let Some(b) = l.bools {
+        let _ = writeln!(s, "    let bb = {base} + {b}u;");
+    }
+    s
+}
+
+fn sm3_varying(usage: u8, index: u8) -> Option<String> {
+    match (usage, index) {
+        (shader::usage::COLOR, 0 | 1) => Some(format!("d3d_c{index}")),
+        (shader::usage::TEXCOORD, 0..=7) => Some(format!("d3d_t{index}")),
+        (shader::usage::FOG, 0) => Some("vec4f(d3d_fog)".to_string()),
+        _ => None,
+    }
+}
+
+fn dcls(sh: &Shader, ty: u8) -> Vec<(u8, u8, u8)> {
+    let mut v = Vec::new();
+    for i in &sh.ins {
+        if let (op::DCL, Some(d), Some(dc)) = (i.op, i.dst, i.decl)
+            && d.reg.ty == ty
+        {
+            v.push((d.reg.num as u8, dc.usage, dc.index));
+        }
+    }
+    v
+}
+
+/// The WGSL type of a vertex input of kind `k` (VsKey::kinds).
+pub fn input_type(k: u8) -> &'static str {
+    match k {
+        1 => "vec4u",
+        2 => "vec4i",
+        _ => "vec4f",
+    }
+}
+
+/// Translate a vertex shader.
+pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
+    let mut g = new_gen(sh, PsKey::default());
+    g.run();
+    let body = std::mem::take(&mut g.out);
+    let l = layout(&g, 1);
+    let inputs = dcls(sh, reg::INPUT);
+    let mut s = String::new();
+    s.push_str(BINDINGS);
+    s.push_str(VOUT);
+    s.push_str(HELPERS);
+    s.push_str(FIXUP);
+    s.push_str(DID);
+    s.push_str(
+        "@vertex\nfn main(@builtin(instance_index) iid: u32, @builtin(vertex_index) vid: u32",
+    );
+    for &(n, _, _) in &inputs {
+        if key.present & (1 << n) != 0 {
+            let _ = write!(
+                s,
+                ", @location({n}) vs_in{n}: {}",
+                input_type(key.kinds[n as usize & 15])
+            );
+        }
+    }
+    s.push_str(") -> VOut {\n    let did = d3d_did(iid, vid);\n    let vb = HD[did].x;\n");
+    s.push_str(&bases(&l, "vb"));
+    for &(n, _, _) in &inputs {
+        if key.present & (1 << n) == 0 {
+            let _ = writeln!(s, "    var v{n} = vec4f(0.0, 0.0, 0.0, 1.0);");
+            continue;
+        }
+        let sw = if key.color_inputs & (1 << n) != 0 {
+            ".zyxw"
+        } else {
+            ""
+        };
+        let _ = writeln!(s, "    var v{n} = vec4f(vs_in{n}){sw};");
+    }
+    s.push_str(&locals(&g, "vc"));
+    let sm3 = sh.version.major >= 3;
+    for n in 0..if sm3 { 12 } else { 8 } {
+        let w = if sm3 { "0.0" } else { "1.0" };
+        let _ = writeln!(s, "    var oT{n} = vec4f(0.0, 0.0, 0.0, {w});");
+    }
+    s.push_str("    var oPos = vec4f(0.0, 0.0, 0.0, 1.0);\n    var oFog = vec4f(0.0);\n    var oPts = vec4f(1.0);\n    var oD0 = vec4f(1.0);\n    var oD1 = vec4f(0.0);\n");
+    s.push_str(&body);
+    s.push_str("    var o: VOut;\n    o.did = did;\n");
+    if sm3 {
+        s.push_str("    o.c0 = vec4f(1.0);\n    o.c1 = vec4f(0.0);\n");
+        for n in 0..8 {
+            let _ = writeln!(s, "    o.t{n} = vec4f(0.0, 0.0, 0.0, 1.0);");
+        }
+        s.push_str("    o.fog = 0.0;\n");
+        for (r, u, i) in dcls(sh, reg::TEXCRDOUT) {
+            match (u, i) {
+                (shader::usage::POSITION, 0) => {
+                    let _ = writeln!(s, "    oPos = oT{r};");
+                }
+                (shader::usage::FOG, 0) => {
+                    let _ = writeln!(s, "    o.fog = oT{r}.x;");
+                }
+                (shader::usage::PSIZE, _) => {}
+                (shader::usage::COLOR, 0 | 1) => {
+                    let _ = writeln!(s, "    o.c{i} = oT{r};");
+                }
+                (shader::usage::TEXCOORD, 0..=7) => {
+                    let _ = writeln!(s, "    o.t{i} = oT{r};");
+                }
+                _ => g.warnings.push(format!(
+                    "vs_3_0 output o{r}: usage {u} index {i} has no varying"
+                )),
+            }
+        }
+    } else {
+        s.push_str("    o.c0 = saturate(oD0);\n    o.c1 = saturate(oD1);\n");
+        for n in 0..8 {
+            let _ = writeln!(s, "    o.t{n} = oT{n};");
+        }
+        s.push_str("    o.fog = oFog.x;\n");
+    }
+    s.push_str("    o.pos = d3d_fixup(oPos, D[vb]);\n    return o;\n}\n");
+    for w in &g.warnings {
+        log::warn!("d3d9 vs translation (WGSL): {w}");
+    }
+    Ok(Translated {
+        wgsl: s,
+        inputs,
+        layout: l,
+        samplers: 0,
+    })
+}
+
+/// The WGSL declarations of the textures in `samplers` with types `tex_types` (0 2D, 1 cube,
+/// 2 volume).
+pub fn texture_decls(s: &mut String, samplers: u16, tex_types: &[u8; 16]) {
+    for n in 0..16 {
+        if samplers & (1 << n) != 0 {
+            let t = match tex_types[n] {
+                1 => "texture_cube<f32>",
+                2 => "texture_3d<f32>",
+                _ => "texture_2d<f32>",
+            };
+            let _ = writeln!(
+                s,
+                "@group(1) @binding({}) var T{n}: {t};\n@group(1) @binding({}) var S{n}: sampler;",
+                2 * n,
+                2 * n + 1
+            );
+        }
+    }
+}
+
+/// Translate a pixel shader.
+pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
+    let mut g = new_gen(sh, key);
+    g.run();
+    let body = std::mem::take(&mut g.out);
+    let l = layout(&g, PS_HEADER);
+    let mut s = String::from("diagnostic(off, derivative_uniformity);\n");
+    s.push_str(BINDINGS);
+    s.push_str(VOUT);
+    s.push_str(HELPERS);
+    texture_decls(&mut s, g.samplers, &g.ps_key.tex_types);
+    let depth = g.writes_depth;
+    if depth {
+        s.push_str("struct FOut { @location(0) c: vec4f, @builtin(frag_depth) d: f32 };\n");
+    }
+    s.push_str("@fragment\nfn main(vin: VOut, @builtin(front_facing) ff: bool) -> ");
+    s.push_str(if depth {
+        "FOut {\n"
+    } else {
+        "@location(0) vec4f {\n"
+    });
+    s.push_str("    let pb = HD[vin.did].y;\n");
+    s.push_str(&bases(&l, "pb"));
+    s.push_str(PS_INPUTS);
+    s.push_str(&locals(&g, "pc"));
+    let sm3 = sh.version.major >= 3;
+    for n in 0..if sm3 { 10 } else { 2 } {
+        let _ = writeln!(s, "    var v{n} = vec4f(0.0);");
+    }
+    for n in 0..8 {
+        let _ = writeln!(s, "    var t{n} = vec4f(0.0);");
+    }
+    s.push_str("    var oC0 = vec4f(0.0);\n    var oDepth: f32 = 0.0;\n");
+    if sm3 {
+        for (r, u, i) in dcls(sh, reg::INPUT) {
+            match sm3_varying(u, i) {
+                Some(v) => {
+                    let _ = writeln!(s, "    v{r} = {v};");
+                }
+                None => g.warnings.push(format!(
+                    "ps_3_0 input v{r}: usage {u} index {i} has no varying"
+                )),
+            }
+        }
+    } else {
+        s.push_str("    v0 = d3d_c0;\n    v1 = d3d_c1;\n");
+    }
+    s.push_str(&body);
+    let result = if sh.version.major >= 2 { "oC0" } else { "r0" };
+    let _ = writeln!(s, "    var c = {result};");
+    frag_epilogue(&mut s, key.common, "c");
+    if depth {
+        s.push_str("    var o: FOut;\n    o.c = c;\n    o.d = oDepth;\n    return o;\n}\n");
+    } else {
+        s.push_str("    return c;\n}\n");
+    }
+    for w in &g.warnings {
+        log::warn!("d3d9 ps translation (WGSL): {w}");
+    }
+    Ok(Translated {
+        wgsl: s,
+        inputs: Vec::new(),
+        layout: l,
+        samplers: g.samplers,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::glsl::tests::{ps11, vs11};
+    use super::super::shader;
+    use super::super::shader::parse;
+    use super::*;
+
+    /// THESEUS_WGSL_OUT=<dir>: write the translations for checking with a WGSL validator.
+    fn save(name: &str, s: &str) {
+        if let Ok(dir) = std::env::var("THESEUS_WGSL_OUT") {
+            std::fs::write(format!("{dir}/{name}.wgsl"), s).unwrap();
+        }
+    }
+
+    /// THESEUS_FX_DIR=<dir of compiled effects (.fxo)> [THESEUS_D3D9_DUMP_DIR=<vs-/ps-*.bin>]
+    /// THESEUS_WGSL_OUT=<dir>: translate every shader in them (with a few state keys) for a
+    /// WGSL validator. Does nothing without THESEUS_FX_DIR.
+    #[test]
+    fn corpus() {
+        use crate::d3dx9_27::fx::{Effect, PT_PIXELSHADER, PT_VERTEXSHADER};
+        let Ok(dir) = std::env::var("THESEUS_FX_DIR") else {
+            return;
+        };
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = e.path();
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(fx) = Effect::parse(&bytes) else {
+                eprintln!("{}: not an effect", path.display());
+                continue;
+            };
+            let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+            for (k, o) in fx.objects.iter().enumerate() {
+                let Some(p) = o.param else { continue };
+                if o.data.len() >= 4 && matches!(fx.params[p].ty, PT_VERTEXSHADER | PT_PIXELSHADER)
+                {
+                    blobs.push((format!("{stem}-{k}"), o.data.clone()));
+                }
+            }
+        }
+        if let Ok(d) = std::env::var("THESEUS_D3D9_DUMP_DIR") {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let path = e.path();
+                blobs.push((
+                    path.file_stem().unwrap().to_string_lossy().to_string(),
+                    std::fs::read(&path).unwrap(),
+                ));
+            }
+        }
+        let (mut n, mut failed) = (0, 0);
+        for (name, blob) in &blobs {
+            let Ok(sh) = parse(&shader::tokens(blob)) else {
+                failed += 1;
+                continue;
+            };
+            n += 1;
+            match sh.version.stage {
+                Stage::Vertex => {
+                    let mut key = VsKey {
+                        present: 0xffff,
+                        color_inputs: 0,
+                        kinds: [0; 16],
+                    };
+                    save(&format!("{name}-vs"), &vertex(&sh, key).unwrap().wgsl);
+                    key.present = 1;
+                    key.kinds[1] = 1;
+                    key.color_inputs = 4;
+                    save(&format!("{name}-vs2"), &vertex(&sh, key).unwrap().wgsl);
+                }
+                Stage::Pixel => {
+                    let mut key = PsKey::default();
+                    save(&format!("{name}-ps"), &pixel(&sh, key).unwrap().wgsl);
+                    key.common.alpha_func = 5;
+                    key.common.fog = 4;
+                    key.fixups = [6; 16];
+                    save(&format!("{name}-ps2"), &pixel(&sh, key).unwrap().wgsl);
+                }
+            }
+        }
+        eprintln!("corpus: {n} shaders translated, {failed} didn't parse");
+    }
+
+    #[test]
+    fn vs_1_1_wgsl() {
+        let sh = parse(&vs11()).unwrap();
+        let key = VsKey {
+            color_inputs: 2,
+            present: 7,
+            ..Default::default()
+        };
+        let t = vertex(&sh, key).unwrap();
+        save("vs11", &t.wgsl);
+        let g = &t.wgsl;
+        assert!(g.contains("var v1 = vec4f(vs_in1).zyxw;"), "{g}");
+        assert!(g.contains("D[cb + u32(clamp(a0.x + 5, 0, 255))]"), "{g}");
+        assert!(
+            g.contains("{ let w_ = vec4i(floor(D[cb + 4u].xxxx)); a0.x = w_.x; }"),
+            "{g}"
+        );
+        assert_eq!(t.layout.consts, 256);
+        assert_eq!(t.layout.size, 257);
+    }
+
+    #[test]
+    fn ps_1_1_wgsl() {
+        let sh = parse(&ps11()).unwrap();
+        let mut key = PsKey::default();
+        key.tex_types[1] = 1;
+        key.fixups[0] = 1;
+        key.common.alpha_func = 5;
+        let t = pixel(&sh, key).unwrap();
+        save("ps11", &t.wgsl);
+        let g = &t.wgsl;
+        assert!(g.contains("var T1: texture_cube<f32>;"), "{g}");
+        assert!(
+            g.contains("t1 = textureSample(T1, S1, (d3d_t1).xyz);"),
+            "{g}"
+        );
+        assert!(g.contains("if (!(a > ar)) { discard; }"), "{g}");
+        assert_eq!(t.samplers, 3);
+        assert_eq!(t.layout.c, PS_HEADER);
+    }
+}

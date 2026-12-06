@@ -86,7 +86,9 @@ async function main() {
   // setBindGroup(1) (1 in 2), setVertexBuffer (1 in 4), drawIndexed; constants for all draws in one
   // writeBuffer; one submit.
   const N = Number(params.get("draws") ?? 530);
-  const ctx = document.getElementById("c").getContext("webgpu");
+  const cv = document.getElementById("c");
+  if (params.get("w")) { cv.width = Number(params.get("w")); cv.height = Number(params.get("h")); }
+  const ctx = cv.getContext("webgpu");
   const format = navigator.gpu.getPreferredCanvasFormat();
   ctx.configure({ device, format, alphaMode: "opaque" });
   const code = `struct U { m: vec4f, c: array<vec4f, 15> };

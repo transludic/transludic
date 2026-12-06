@@ -565,7 +565,7 @@ pub fn forget(this: u32) {
 }
 
 /// A vertex shader's input registers: (register, usage, usage index) of its dcls.
-fn vs_input_dcls(blob: &[u8]) -> Vec<(u8, u8, u8)> {
+pub(super) fn vs_input_dcls(blob: &[u8]) -> Vec<(u8, u8, u8)> {
     let Ok(sh) = shader::parse(&shader::tokens(blob)) else {
         return Vec::new();
     };
@@ -610,7 +610,7 @@ fn fw(v: &[f32]) -> Vec<u32> {
 }
 
 /// D3DCOLOR (A8R8G8B8) as RGBA floats.
-fn color(c: u32) -> [f32; 4] {
+pub(super) fn color(c: u32) -> [f32; 4] {
     [
         ((c >> 16) & 255) as f32 / 255.0,
         ((c >> 8) & 255) as f32 / 255.0,
@@ -619,7 +619,7 @@ fn color(c: u32) -> [f32; 4] {
     ]
 }
 
-fn mat_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+pub(super) fn mat_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     // Direct3D row-major, row vectors: (a * b)[r][c] = sum a[r][k] * b[k][c].
     let mut m = [0f32; 16];
     for r in 0..4 {
@@ -632,7 +632,7 @@ fn mat_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
 
 /// The inverse transpose of a matrix's upper 3x3, as GL's column-major mat3 of the row-vector
 /// convention (normals transform as n * (M^-1)^T, and the column-major upload transposes).
-fn normal_matrix(m: &[f32; 16]) -> [f32; 9] {
+pub(super) fn normal_matrix(m: &[f32; 16]) -> [f32; 9] {
     let a = |r: usize, c: usize| m[r * 4 + c];
     let det = a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1))
         - a(0, 1) * (a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0))
@@ -786,7 +786,7 @@ fn decl_type(ty: u8) -> (i32, u32, bool, u32) {
 }
 
 /// The fixed-function attribute location of a usage.
-fn ffp_location(usage_: u8, index: u8) -> Option<u32> {
+pub(super) fn ffp_location(usage_: u8, index: u8) -> Option<u32> {
     Some(match (usage_, index) {
         (usage::POSITION, 0) | (usage::POSITIONT, 0) => ffp::attr::POSITION,
         (usage::BLENDWEIGHT, 0) => ffp::attr::BLENDWEIGHT,
@@ -860,7 +860,7 @@ fn stencil_op(op: u32) -> u32 {
 
 /// Where a surface lives: the object owning the GL texture, the GL target (2D or a cube face)
 /// and the level.
-fn surface_place(st: &State, surface: u32) -> Option<(u32, u32, u32)> {
+pub(super) fn surface_place(st: &State, surface: u32) -> Option<(u32, u32, u32)> {
     let o = st.objects.get(&surface)?;
     if o.parent == 0 {
         return Some((surface, TEXTURE_2D, 0));
@@ -884,7 +884,7 @@ fn surface_place(st: &State, surface: u32) -> Option<(u32, u32, u32)> {
 /// The GL storage of a texture (or standalone surface) `o`: its format's (format::gl_format),
 /// except that sampled textures in L8, A8 and A8L8 are stored as R8 or RG8
 /// (format::gl_format_compact) unless THESEUS_D3D9_LUM=rgba.
-fn texture_format(o: &Object) -> Option<GlFormat> {
+pub(super) fn texture_format(o: &Object) -> Option<GlFormat> {
     static RGBA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let rgba = *RGBA.get_or_init(|| host::env_var("THESEUS_D3D9_LUM").as_deref() == Some("rgba"));
     if !rgba
@@ -1584,7 +1584,7 @@ impl Backend {
     }
 
     /// The texture bound to stage `i`: its type (0 2D, 1 cube, 2 volume) and channel fixup.
-    fn stage_texture(st: &State, i: usize) -> Option<(u8, u8)> {
+    pub(super) fn stage_texture(st: &State, i: usize) -> Option<(u8, u8)> {
         let t = st.textures.get(&(i as u32)).copied().unwrap_or(0);
         let o = st.objects.get(&t)?;
         let ty = match o.kind {
@@ -1596,7 +1596,7 @@ impl Backend {
         Some((ty, fix))
     }
 
-    fn frag_common(st: &State, vertex_fog_factor: bool) -> glsl::FragCommon {
+    pub(super) fn frag_common(st: &State, vertex_fog_factor: bool) -> glsl::FragCommon {
         let r = &st.render_states;
         let alpha_func = if r[rs::ALPHATESTENABLE] != 0 && r[rs::ALPHAFUNC] != 8 {
             r[rs::ALPHAFUNC].clamp(1, 8) as u8
@@ -1615,7 +1615,7 @@ impl Backend {
         glsl::FragCommon { alpha_func, fog }
     }
 
-    fn ffp_ps_key(st: &State) -> ffp::PsKey {
+    pub(super) fn ffp_ps_key(st: &State) -> ffp::PsKey {
         let mut k = ffp::PsKey::default();
         let mut n = 0;
         for i in 0..8 {
@@ -1677,7 +1677,7 @@ impl Backend {
         k
     }
 
-    fn ffp_vs_key(st: &State, elems: &[Element]) -> ffp::VsKey {
+    pub(super) fn ffp_vs_key(st: &State, elems: &[Element]) -> ffp::VsKey {
         let r = &st.render_states;
         let mut k = ffp::VsKey::default();
         for e in elems {

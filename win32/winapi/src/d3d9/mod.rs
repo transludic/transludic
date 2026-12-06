@@ -19,16 +19,23 @@
 //!
 //! Programs reach the methods through the "d3d9" dynamic exports (lib.rs DYNAMIC_EXPORTS).
 
+// `backend` dispatches to the GL backend (backend.rs) or the WebGPU one (wgpu/): gfx.rs.
+#[path = "gfx.rs"]
 mod backend;
 mod ffp;
+mod ffp_wgsl;
 #[allow(dead_code)]
 mod format;
+#[path = "backend.rs"]
+mod glbackend;
 mod glsl;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod gltest;
 mod pipeline;
 #[allow(dead_code)]
 mod shader;
+mod wgpu;
+mod wgsl;
 
 use std::{collections::HashMap, sync::Mutex};
 

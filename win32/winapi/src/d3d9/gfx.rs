@@ -1,0 +1,151 @@
+//! The device's rendering backend, chosen once: GL (backend.rs: GLES 3 natively, WebGL 2 in the
+//! browser) or WebGPU (wgpu/, browser only). mod.rs calls the functions here as `backend::...`;
+//! each goes to the backend `selected` picks.
+//!
+//! THESEUS_D3D9_BACKEND=webgpu|gl. The page sets it (web/host.ts: webgpu where navigator.gpu gives
+//! an adapter, unless ?d3d9=gl); natively there is only GL.
+
+use super::State;
+use super::glbackend as gl;
+use super::wgpu;
+use runtime::Context;
+
+pub use gl::{Draw, Element, Frame, decl_elements, fvf_elements, rs, ss, tss};
+
+/// What a rendering backend does for the device (the entry points mod.rs calls, with the device
+/// state locked unless said otherwise).
+pub trait Backend {
+    fn init(thread: u32, width: u32, height: u32);
+    fn forget(this: u32);
+    fn draw(ctx: &Context, st: &mut State, d: &Draw);
+    fn clear(ctx: &Context, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32, z: f32, s: u32);
+    fn color_fill(
+        ctx: &Context,
+        st: &mut State,
+        surface: u32,
+        rect: Option<[i32; 4]>,
+        c: u32,
+    ) -> bool;
+    #[allow(clippy::too_many_arguments)]
+    fn stretch_rect(
+        ctx: &Context,
+        st: &mut State,
+        src: u32,
+        src_rect: Option<[i32; 4]>,
+        dst: u32,
+        dst_rect: Option<[i32; 4]>,
+        filter: u32,
+    );
+    fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>>;
+    fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32);
+    fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame;
+    /// Show what `present` returned (no lock held).
+    fn show(ctx: &mut Context, frame: Frame);
+    fn set_palette(entries: &[[u8; 4]; 256]);
+    fn dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str);
+    fn dump_unlocked(ctx: &Context, st: &State, surface: u32);
+}
+
+pub struct Gl;
+impl Backend for Gl {
+    fn init(thread: u32, width: u32, height: u32) {
+        gl::init(thread, width, height)
+    }
+    fn forget(this: u32) {
+        gl::forget(this)
+    }
+    fn draw(ctx: &Context, st: &mut State, d: &Draw) {
+        gl::draw(ctx, st, d)
+    }
+    fn clear(
+        ctx: &Context,
+        st: &mut State,
+        rects: &[[i32; 4]],
+        flags: u32,
+        c: u32,
+        z: f32,
+        s: u32,
+    ) {
+        gl::clear(ctx, st, rects, flags, c, z, s)
+    }
+    fn color_fill(
+        ctx: &Context,
+        st: &mut State,
+        surface: u32,
+        rect: Option<[i32; 4]>,
+        c: u32,
+    ) -> bool {
+        gl::color_fill(ctx, st, surface, rect, c)
+    }
+    fn stretch_rect(
+        ctx: &Context,
+        st: &mut State,
+        src: u32,
+        src_rect: Option<[i32; 4]>,
+        dst: u32,
+        dst_rect: Option<[i32; 4]>,
+        filter: u32,
+    ) {
+        gl::stretch_rect(ctx, st, src, src_rect, dst, dst_rect, filter)
+    }
+    fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>> {
+        gl::read_rgba(ctx, st, surface)
+    }
+    fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
+        gl::read_back(ctx, st, surface, into)
+    }
+    fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
+        gl::present(ctx, st, backbuffer)
+    }
+    fn show(ctx: &mut Context, frame: Frame) {
+        gl::show(ctx, frame)
+    }
+    fn set_palette(entries: &[[u8; 4]; 256]) {
+        gl::set_palette(entries)
+    }
+    fn dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str) {
+        gl::dump_surface(ctx, st, surface, label)
+    }
+    fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
+        gl::dump_unlocked(ctx, st, surface)
+    }
+}
+
+/// Whether the device renders with WebGPU (decided at the first call).
+pub fn webgpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = cfg!(target_family = "wasm")
+            && host::env_var("THESEUS_D3D9_BACKEND").as_deref() == Some("webgpu");
+        log::info!("d3d9: {} backend", if on { "WebGPU" } else { "GL" });
+        on
+    })
+}
+
+macro_rules! dispatch {
+    ($($name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {
+        $(pub fn $name($($arg: $ty),*) $(-> $ret)? {
+            if webgpu() {
+                <wgpu::WebGpu as Backend>::$name($($arg),*)
+            } else {
+                <Gl as Backend>::$name($($arg),*)
+            }
+        })*
+    };
+}
+
+dispatch! {
+    init(thread: u32, width: u32, height: u32);
+    forget(this: u32);
+    draw(ctx: &Context, st: &mut State, d: &Draw);
+    clear(ctx: &Context, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32, z: f32, s: u32);
+    color_fill(ctx: &Context, st: &mut State, surface: u32, rect: Option<[i32; 4]>, c: u32) -> bool;
+    stretch_rect(ctx: &Context, st: &mut State, src: u32, src_rect: Option<[i32; 4]>, dst: u32, dst_rect: Option<[i32; 4]>, filter: u32);
+    read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>>;
+    read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32);
+    present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame;
+    show(ctx: &mut Context, frame: Frame);
+    set_palette(entries: &[[u8; 4]; 256]);
+    dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str);
+    dump_unlocked(ctx: &Context, st: &State, surface: u32);
+}
