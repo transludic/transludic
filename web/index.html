@@ -15,6 +15,14 @@
     }
     /* A program drawing with OpenGL fills the screen, letterboxed; its log is hidden unless
        ?log, then shown over the game. ?debug shows the last pointer event. */
+    /* No tap highlight: iOS Safari flashes a translucent box over an element with touch
+       handlers at each tap, here the full-screen game canvas (a white flash at every tap). */
+    html {
+        -webkit-tap-highlight-color: transparent;
+    }
+    html:has(canvas.game) {
+        background: #000;
+    }
     body:has(canvas.game) {
         margin: 0;
         background: #000;
