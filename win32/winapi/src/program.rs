@@ -243,6 +243,8 @@ pub fn run(
     if host::env_var("THESEUS_INTERP_HEAP").as_deref() == Some("1") {
         runtime::set_interp_heap_code(true);
     }
+    // Storm's SCode programs in Rust (storm.rs), if the program has the known storm.dll.
+    crate::storm::install(&ctx);
     ctx.cpu.regs = regs;
     #[cfg(feature = "x64")]
     {
