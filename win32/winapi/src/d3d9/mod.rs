@@ -25,18 +25,18 @@ pub(crate) mod backend;
 mod ffp;
 mod ffp_wgsl;
 #[allow(dead_code)]
-mod format;
+pub(crate) mod format;
 pub(crate) use format::fmt;
 #[path = "backend.rs"]
 mod glbackend;
-mod glsl;
+pub(crate) mod glsl;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod gltest;
 mod pipeline;
 #[allow(dead_code)]
-mod shader;
+pub(crate) mod shader;
 mod wgpu;
-mod wgsl;
+pub(crate) mod wgsl;
 
 use crate::fxhash::FxHashMap as HashMap;
 use std::sync::Mutex;
