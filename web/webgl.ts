@@ -169,7 +169,10 @@ export class WebGL {
   constructor(private memory: WebAssembly.Memory, readonly canvas: HTMLCanvasElement, private log: (text: string) => void) {
     // Frames are drawn into a framebuffer of the worker's and copied here when done (Present), so
     // the canvas needs neither depth nor stencil.
-    const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false });
+    // ?glpreserve: keep the drawing buffer after it's shown (a debugging aid: screenshots of the
+    // canvas between frames).
+    const preserveDrawingBuffer = new URLSearchParams(location.search).has("glpreserve");
+    const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer });
     if (!gl) throw new Error("no WebGL2");
     this.gl = gl;
     if (GL_PROF.has("split")) this.prof = new PassProf(gl, this.objs);

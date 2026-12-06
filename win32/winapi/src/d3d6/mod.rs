@@ -497,6 +497,12 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
     }
     if caps & DDSCAPS_PRIMARYSURFACE != 0 {
         ensure_device(ctx, w, h);
+        // The primary is the screen: the window's GDI pixels (black, from a paint before
+        // DirectDraw) must not be shown over its frames (user32 Window::flush), as ddraw's
+        // primary does. THESEUS_D3D6_GDI_OVER=1 leaves them (to compare).
+        if host::env_var("THESEUS_D3D6_GDI_OVER").is_none_or(|v| v == "0") {
+            crate::user32::set_ddraw_primary();
+        }
         caps |= DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER;
         let primary = new_surface(ctx, caps, caps2, w, h, format);
         lock().primary = primary;
@@ -717,6 +723,15 @@ fn guest_pixels(ctx: &mut Context, this: u32) -> Option<(u32, u32)> {
     if s.gl_newer && is_gl(s.obj) {
         let mut st = d3d9::lock();
         backend::read_back(ctx, &mut st, s.obj, s.obj);
+        drop(st);
+        if lock_trace() {
+            let (_, slice) = d3d9::image_size(s.format, s.width, s.height);
+            let black = ctx.memory[data..][..slice as usize].iter().all(|&b| b == 0);
+            log::info!(
+                "d3d6: read back {this:#x}{}",
+                if black { ": all black" } else { "" }
+            );
+        }
     }
     if s.gl_newer {
         if let Some(x) = lock().surfaces.get_mut(&this) {
@@ -841,7 +856,7 @@ pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u
 }
 
 /// THESEUS_D3D6_LOCKS=1: log every Lock (which surfaces a program writes each frame).
-fn lock_trace() -> bool {
+pub(crate) fn lock_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| host::env_var("THESEUS_D3D6_LOCKS").is_some_and(|v| v != "0"))
 }
@@ -893,8 +908,15 @@ pub fn unlock_surface(ctx: &mut Context, this: u32) -> u32 {
     DD_OK
 }
 
+/// Draws since the last present (THESEUS_D3D6_LOCKS logs presents that had none).
+pub static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Present a render target (Flip, or a Blt to the primary surface).
 pub fn present(ctx: &mut Context, rt: u32) {
+    let draws = DRAWS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if lock_trace() {
+        log::info!("d3d6: present {rt:#x} after {draws} draws");
+    }
     crate::memstat::tick(ctx);
     crate::idle::progress(crate::idle::Progress::Frame);
     let obj = surf(rt).map_or(rt, |s| s.obj);

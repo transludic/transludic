@@ -119,6 +119,7 @@ fn draw(
     if count == 0 || verts == 0 {
         return;
     }
+    super::DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut st = d3d9::lock();
     st.fvf = fvf;
     st.use_decl = false;
