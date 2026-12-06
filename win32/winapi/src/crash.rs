@@ -45,7 +45,7 @@ pub fn set_context(ctx: &Context) {
 const STACK_SCAN: u32 = 64 << 10;
 
 /// Whether the bytes before `ret` are a call instruction (rel32, or `call r/m32` in any form).
-fn after_call(mem: &Memory, ret: u32) -> bool {
+pub(crate) fn after_call(mem: &Memory, ret: u32) -> bool {
     let b = |k: u32| mem.read::<u8>(ret - k);
     let call_rm = |k: u32| b(k) == 0xff && (b(k - 1) >> 3) & 7 == 2;
     let md = |k: u32| (b(k) >> 6, b(k) & 7);

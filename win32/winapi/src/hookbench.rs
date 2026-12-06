@@ -26,6 +26,12 @@
 //! Exits after `samples` samples with a summary. THESEUS_DIFFTEST_SELF=1 runs the translation
 //! in both children (checks the harness itself: the comparison must find nothing).
 //!
+//! THESEUS_INTERP_DIFF=<samples>[,<every>[,t<s>]]: the same comparison for functions dropped
+//! from the code map (THESEUS_INTERP_FORCE, winapi interp.rs), at their entry into the runtime's
+//! interpreter instead of a hook: A runs the translation, B the interpreter (with the functions
+//! it calls translated). No TC_HOOK needed; only functions reached through dispatch (indirect
+//! calls, callbacks) are sampled.
+//!
 //! THESEUS_HOOKFN=<hex address>: only calls of that hooked function count, are benchmarked or
 //! sampled (the others just run their replacements); otherwise calls of all hooked functions.
 //! THESEUS_HOOKCOUNT=<s>: every s seconds, print how often each hooked function was called in
@@ -40,7 +46,9 @@ static INSIDE: AtomicBool = AtomicBool::new(false);
 /// Install the hook if THESEUS_HOOKBENCH, THESEUS_DIFFTEST or THESEUS_HOOKCOUNT is set.
 pub fn install() {
     let c = config();
-    if c.bench.is_some() || c.diff.is_some() || c.count.is_some() {
+    if c.diff.as_ref().is_some_and(|d| d.interp) {
+        runtime::interp_api::set_entry_hook(interp_hook);
+    } else if c.bench.is_some() || c.diff.is_some() || c.count.is_some() {
         runtime::set_entry_hook(hook);
     }
 }
@@ -91,10 +99,15 @@ struct DiffConfig {
     every: u32,
     after: std::time::Duration,
     both_translated: bool,
+    /// THESEUS_INTERP_DIFF: B is the interpreter.
+    interp: bool,
 }
 
 fn difftest_config() -> Option<DiffConfig> {
-    let v = std::env::var("THESEUS_DIFFTEST").ok()?;
+    let interp = std::env::var("THESEUS_INTERP_DIFF").ok();
+    let v = interp
+        .clone()
+        .or_else(|| std::env::var("THESEUS_DIFFTEST").ok())?;
     let mut it = v.split(',');
     let samples = it.next()?.parse().ok()?;
     let every = it.next().map_or(Some(1), |s| s.parse().ok())?;
@@ -107,7 +120,30 @@ fn difftest_config() -> Option<DiffConfig> {
         every: every.max(1),
         after: std::time::Duration::from_secs_f64(after),
         both_translated: std::env::var("THESEUS_DIFFTEST_SELF").is_ok_and(|v| v == "1"),
+        interp: interp.is_some(),
     })
+}
+
+/// THESEUS_INTERP_DIFF: the interpreter is about to run `addr`. Sample it if it is the entry of a
+/// translated function (dropped from the code map) entered by a call.
+fn interp_hook(ctx: &mut Context, addr: u32) -> Option<u32> {
+    static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let cfg = config();
+    if INSIDE.load(Ordering::Relaxed) || cfg.only.is_some_and(|a| a != addr) {
+        return None;
+    }
+    let ret = ctx.memory.read::<u32>(ctx.cpu.regs.esp);
+    if ctx.find_func_raw(addr).is_none() || !crate::crash::after_call(&ctx.memory, ret) {
+        return None;
+    }
+    let first = *FIRST.get_or_init(std::time::Instant::now);
+    CALLS.fetch_add(1, Ordering::Relaxed);
+    let diff = cfg.diff.as_ref().unwrap();
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    if first.elapsed() >= diff.after && SEEN.fetch_add(1, Ordering::Relaxed) % diff.every == 0 {
+        difftest(ctx, addr, diff);
+    }
+    None
 }
 
 fn hook(ctx: &mut Context, addr: u32) -> Option<u32> {
@@ -421,7 +457,14 @@ fn diff_child(
 ) -> Vec<u8> {
     in_child(|fd| {
         runtime::set_tsc_frozen(true);
-        runtime::set_lift_enabled(lifted);
+        if config().diff.as_ref().is_some_and(|d| d.interp) {
+            // A (`lifted` false): the dropped functions translated again; B: interpreted.
+            runtime::interp_api::set_force_suspended(!lifted);
+            ctx.func_cache = Context::new_func_cache();
+            *ctx.cache.borrow_mut() = Default::default();
+        } else {
+            runtime::set_lift_enabled(lifted);
+        }
         ctx.cpu = saved.clone();
         let esp0 = saved.regs.esp;
         let ret_addr = ctx.memory.read::<u32>(esp0);
