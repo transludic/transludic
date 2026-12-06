@@ -33,7 +33,7 @@ pub fn add<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
     addc(x, y, I::zero(), flags)
 }
 
-#[inline]
+#[inline(always)]
 pub fn addc<I: Int>(x: I, y: I, z: I, flags: &mut impl FlagSet) -> I {
     let result = x.wrapping_add(&y.wrapping_add(&z));
     flags.set(Flags::CF, result < x || (result == x && !z.is_zero()));
