@@ -1,7 +1,8 @@
 //! THESEUS_INPUT (see host::env_var): scripted input for headless runs, in the syntax tools/xinput.py
 //! uses for the Wine baseline, e.g. "wait:20 move:320,240 click wait:2 key:Escape".
 //! `wait:S` delays the steps after it by S seconds; the others run when reached. `click` and
-//! `rclick` press and release the left or right button where the cursor is. `key:K`
+//! `rclick` press and release the left or right button where the cursor is; `press`/`release`
+//! and `rpress`/`rrelease` hold and let go of it (a click that spans frames). `key:K`
 //! presses and releases K; `down:K` and `up:K` hold and release it; `look:DX,DY` is relative
 //! mouse motion (as under a browser's pointer lock). `tap:X,Y` is a touch: MouseTo (X,Y),
 //! homing, then a click at the cursor; `point:X,Y` the same without the click; `to:X,Y` a
@@ -173,6 +174,8 @@ fn parse(spec: &str) -> VecDeque<Step> {
             "rclick" => Some(Step::Click(MouseButton::Right)),
             "press" => Some(Step::MousePress(MouseButton::Left, true)),
             "release" => Some(Step::MousePress(MouseButton::Left, false)),
+            "rpress" => Some(Step::MousePress(MouseButton::Right, true)),
+            "rrelease" => Some(Step::MousePress(MouseButton::Right, false)),
             "key" | "down" | "up" => {
                 let press = match cmd {
                     "down" => Press::Down,
