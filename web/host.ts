@@ -1082,13 +1082,15 @@ class Host implements exe.WasmHost {
     Object.defineProperty(globalThis, "guestTopMB", { get: () => Math.round(Atomics.load(word, 0) / 2 ** 20), configurable: true });
   }
 
-  /** The word in wasm memory counting frames the program presented unchanged, so didn't send
-   * (host::frame_unchanged, THESEUS_PACE_2D): the telemetry's stall check takes them as frames. */
-  frames_unchanged(addr: number): void {
+  /** The word in wasm memory counting the program's signs of life besides frames sent
+   * (host::heartbeat: a frame presented unchanged under THESEUS_PACE_2D, the main thread's
+   * message loop and sleeps): the telemetry's stall check takes a window where it moved as alive. */
+  heartbeat_counter(addr: number): void {
     const word = new Uint32Array(this.wasmMemory.buffer, addr, 1);
-    this.unchangedFrames = () => Atomics.load(word, 0);
+    this.heartbeat = () => Atomics.load(word, 0);
+    (globalThis as any).heartbeat = this.heartbeat; // (for test harnesses)
   }
-  unchangedFrames: (() => number) | undefined;
+  heartbeat: (() => number) | undefined;
 
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
    * `request` whenever the time in the word at `due` (the worker's performance.now() in ms, + 1;
@@ -1587,7 +1589,7 @@ async function main() {
   if (params.has("log")) document.body.classList.add("log");
   host.telemetry = telemetry;
   if (telemetry) {
-    telemetry.unchangedFrames = () => host.unchangedFrames?.() ?? 0;
+    telemetry.heartbeat = () => host.heartbeat?.() ?? 0;
     telemetry.stall = () => {
       const { func, at, waiting } = host.lastCall;
       // (Paused by the page's menu: not a stall of the game's own.)

@@ -556,6 +556,9 @@ pub fn PeekMessageA(
     let peek = |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove);
     // THESEUS_PACE_2D: a frame shown since the last look waits for the display's refresh.
     crate::pace::before_peek(ctx);
+    if ctx.thread_id == MAIN_THREAD_ID {
+        host::heartbeat(); // (the page's stall check: the message loop goes round)
+    }
     crate::idle::peek_enter();
     let msg = match peek(ctx) {
         Some(msg) => Some(msg),
@@ -723,6 +726,7 @@ pub fn GetMessageW(
         return (msg.message != WM::QUIT as u32) as i32;
     }
     crate::winmm::run_timers(ctx);
+    host::heartbeat(); // (the page's stall check: the message loop goes round)
     let msg = state().message_queue.borrow_mut().read();
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {

@@ -67,15 +67,18 @@ pub fn refresh_count() -> Option<u32> {
     None
 }
 
-/// Frames the program presented that were the frame already shown, so weren't sent (winapi
-/// pace.rs, THESEUS_PACE_2D): a count in memory the page reads (its telemetry's stall check
-/// takes it as a sign of life: a static screen, a menu or a pause, sends no frames).
-static FRAMES_UNCHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The program's signs of life besides the frames it sends: a count in memory the page reads
+/// (its telemetry's stall check). A program on a static screen sends no frames: it presents the
+/// frame already shown, which isn't sent (winapi pace.rs, THESEUS_PACE_2D), or presents nothing
+/// while its main thread goes round its message loop (an intro text waiting out its time). A
+/// program stuck in its own code does neither, and still reads as stalled.
+static HEARTBEAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Count a presented frame that wasn't sent because it was the one already shown.
-pub fn frame_unchanged() {
-    if FRAMES_UNCHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-        host().frames_unchanged(&FRAMES_UNCHANGED);
+/// A sign of life (see HEARTBEAT): winapi calls it for a frame presented unchanged and from the
+/// main thread's message loop and sleeps.
+pub fn heartbeat() {
+    if HEARTBEAT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        host().heartbeat_counter(&HEARTBEAT);
     }
 }
 
