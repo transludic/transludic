@@ -206,6 +206,8 @@ export class ProgramFiles {
   private pumpTimer: ReturnType<typeof setTimeout> | undefined;
   /** Bytes here of each file (fill progress), once counted (startFill), and in all. */
   private present: Map<string, number> | undefined;
+  /** The index's files by content hash (countPresent). */
+  private sameHash: Map<string, [string, Entry][]> | undefined;
   private presentBytes = 0;
   private totalBytes = 0;
   /** The program's reads waiting on the network now, since when, and when the last ended. */
@@ -508,27 +510,30 @@ export class ProgramFiles {
   /** Count what's here (cache/, by file) for the fill's progress. */
   private async countPresent() {
     if (this.present) return;
-    const byHash = new Map<string, [string, Entry]>();
+    // (Files with the same contents share a download: the Deus Ex demo's Default.ini and DeusEx.ini.)
+    const byHash = new Map<string, [string, Entry][]>();
     let total = 0;
     for (const [path, entry] of this.index) {
       if (this.written.has(path)) continue;
       total += entry.size;
-      if (entry.hash) byHash.set(entry.hash, [path, entry]);
+      if (entry.hash) byHash.set(entry.hash, [...(byHash.get(entry.hash) ?? []), [path, entry]]);
     }
     const present = new Map<string, number>();
     const whole = new Set<string>();
     for await (const [name, handle] of entries(this.cache)) {
       if (handle.kind !== "file") continue;
       const m = /^([0-9a-f]+)(?:\.c(\d+))?$/.exec(name);
-      const file = m && byHash.get(m[1]!);
-      if (!file) continue;
-      const [path, entry] = file;
+      const files = m && byHash.get(m[1]!);
+      if (!files) continue;
       const size = (await (handle as FileSystemFileHandle).getFile()).size;
       const n = m[2] === undefined ? -1 : Number(m[2]);
-      if (size !== this.pieceSize(entry, n)) continue;
-      if (n < 0) whole.add(path);
-      else if (!whole.has(path)) present.set(path, (present.get(path) ?? 0) + size);
+      for (const [path, entry] of files) {
+        if (size !== this.pieceSize(entry, n)) continue;
+        if (n < 0) whole.add(path);
+        else if (!whole.has(path)) present.set(path, (present.get(path) ?? 0) + size);
+      }
     }
+    this.sameHash = byHash;
     for (const path of whole) present.set(path, this.index.get(path)!.size);
     // Pieces kept in memory count too (they couldn't be stored).
     this.present = present;
@@ -545,10 +550,13 @@ export class ProgramFiles {
   /** A piece of `path` was stored: count it (fill progress). */
   private stored(path: string, entry: Entry, n: number) {
     if (!this.present) return;
-    const had = this.present.get(path) ?? 0;
-    const now = n < 0 ? entry.size : Math.min(entry.size, had + this.pieceSize(entry, n));
-    this.present.set(path, now);
-    this.presentBytes += now - had;
+    for (const [p] of this.sameHash?.get(entry.hash!) ?? [[path, entry]]) {
+      if (this.written.has(p)) continue;
+      const had = this.present.get(p) ?? 0;
+      const now = n < 0 ? entry.size : Math.min(entry.size, had + this.pieceSize(entry, n));
+      this.present.set(p, now);
+      this.presentBytes += now - had;
+    }
     this.updateFillStats();
   }
 
