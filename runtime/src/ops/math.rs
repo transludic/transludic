@@ -1,7 +1,7 @@
 use super::int::Int;
 use crate::{FlagSet, Flags};
 
-#[inline]
+#[inline(always)]
 fn sbb_impl<I: Int>(x: I, y: I, b: bool, flags: &mut impl FlagSet) -> I {
     let z = if b { y.wrapping_add(&I::one()) } else { y };
     let (result, borrow) = x.overflowing_sub(&z);
@@ -18,17 +18,17 @@ fn sbb_impl<I: Int>(x: I, y: I, b: bool, flags: &mut impl FlagSet) -> I {
     result
 }
 
-#[inline]
+#[inline(always)]
 pub fn sbb<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
     sbb_impl(x, y, flags.contains(Flags::CF), flags)
 }
 
-#[inline]
+#[inline(always)]
 pub fn sub<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
     sbb_impl(x, y, false, flags)
 }
 
-#[inline]
+#[inline(always)]
 pub fn add<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
     addc(x, y, I::zero(), flags)
 }
@@ -49,7 +49,7 @@ pub fn addc<I: Int>(x: I, y: I, z: I, flags: &mut impl FlagSet) -> I {
     result
 }
 
-#[inline]
+#[inline(always)]
 pub fn and<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
     let result = x & y;
     flags.set(Flags::ZF, result.is_zero());
@@ -61,7 +61,7 @@ pub fn and<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
 }
 
 /// or: Logical Inclusive OR
-#[inline]
+#[inline(always)]
 pub fn or<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
     let result = x | y;
     flags.remove(Flags::OF | Flags::CF);
@@ -72,7 +72,7 @@ pub fn or<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
 }
 
 /// neg: Two's Complement Negation
-#[inline]
+#[inline(always)]
 pub fn neg<I: Int>(x: I, flags: &mut impl FlagSet) -> I {
     let (result, _) = I::zero().overflowing_sub(&x);
     flags.set(Flags::ZF, result.is_zero());
@@ -86,7 +86,7 @@ pub fn neg<I: Int>(x: I, flags: &mut impl FlagSet) -> I {
     result
 }
 
-#[inline]
+#[inline(always)]
 pub fn dec<I: Int>(x: I, flags: &mut impl FlagSet) -> I {
     let old_cf = flags.contains(Flags::CF);
     let result = sub(x, I::one(), flags);
@@ -94,7 +94,7 @@ pub fn dec<I: Int>(x: I, flags: &mut impl FlagSet) -> I {
     result
 }
 
-#[inline]
+#[inline(always)]
 pub fn inc<I: Int>(x: I, flags: &mut impl FlagSet) -> I {
     let old_cf = flags.contains(Flags::CF);
     let result = add(x, I::one(), flags);
@@ -103,7 +103,7 @@ pub fn inc<I: Int>(x: I, flags: &mut impl FlagSet) -> I {
 }
 
 /// xor: Logical Exclusive OR
-#[inline]
+#[inline(always)]
 pub fn xor<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
     let result = x ^ y;
     // The OF and CF flags are cleared; the SF, ZF, and PF flags are set according to the result. The state of the AF flag is undefined.
@@ -117,7 +117,7 @@ pub fn xor<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
 
 /// Shared impl of mul_rmXX.  The trick is to pass in a higher width int,
 /// e.g. x as u32 for the 16-bit mul, so there is enough space in the result.
-#[inline]
+#[inline(always)]
 pub fn mul<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
     let res = x.mul(y);
     let tophalf = res.shr(I::bits() / 2);
@@ -134,7 +134,7 @@ pub fn div<I: Int>(x: I, y: I) -> (I, I) {
 }
 
 /// One-argument imul, 64 bit inputs: the 128-bit product (rdx:rax).
-#[inline]
+#[inline(always)]
 pub fn imul1_64(x: u64, y: u64, flags: &mut impl FlagSet) -> u128 {
     let res = (x as i64 as i128 * y as i64 as i128) as u128;
     let flag = res != (res as u64 as i64 as i128 as u128);
@@ -144,7 +144,7 @@ pub fn imul1_64(x: u64, y: u64, flags: &mut impl FlagSet) -> u128 {
 }
 
 /// Two or three-argument imul, 64 bit inputs.
-#[inline]
+#[inline(always)]
 pub fn imul2_64(x: u64, y: u64, flags: &mut impl FlagSet) -> u64 {
     let (res, overflow) = (x as i64).overflowing_mul(y as i64);
     flags.set(Flags::CF, overflow);
@@ -153,7 +153,7 @@ pub fn imul2_64(x: u64, y: u64, flags: &mut impl FlagSet) -> u64 {
 }
 
 /// One-argument imul, 32 bit inputs.
-#[inline]
+#[inline(always)]
 pub fn imul1_32(x: u32, y: u32, flags: &mut impl FlagSet) -> u64 {
     let x = x as i32;
     let y = y as i32;
@@ -165,7 +165,7 @@ pub fn imul1_32(x: u32, y: u32, flags: &mut impl FlagSet) -> u64 {
 }
 
 /// One-argument imul, 16 bit inputs.
-#[inline]
+#[inline(always)]
 pub fn imul1_16(x: u16, y: u16, flags: &mut impl FlagSet) -> u32 {
     let x = x as i16;
     let y = y as i16;
@@ -177,7 +177,7 @@ pub fn imul1_16(x: u16, y: u16, flags: &mut impl FlagSet) -> u32 {
 }
 
 /// One-argument imul, 8 bit inputs.
-#[inline]
+#[inline(always)]
 pub fn imul1_8(x: u8, y: u8, flags: &mut impl FlagSet) -> u16 {
     let x = x as i8;
     let y = y as i8;
@@ -189,7 +189,7 @@ pub fn imul1_8(x: u8, y: u8, flags: &mut impl FlagSet) -> u16 {
 }
 
 /// Two or three-argument imul, 32 bit inputs.
-#[inline]
+#[inline(always)]
 pub fn imul2_32(x: u32, y: u32, flags: &mut impl FlagSet) -> u32 {
     let x = x as i32;
     let y = y as i32;
@@ -200,7 +200,7 @@ pub fn imul2_32(x: u32, y: u32, flags: &mut impl FlagSet) -> u32 {
 }
 
 /// Two or three-argument imul, 16 bit inputs.
-#[inline]
+#[inline(always)]
 pub fn imul2_16(x: u16, y: u16, flags: &mut impl FlagSet) -> u16 {
     let x = x as i16;
     let y = y as i16;
