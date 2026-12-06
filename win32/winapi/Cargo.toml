@@ -23,6 +23,10 @@ khronos-egl = { version = "6.0.0", features = ["dynamic"] }
 libc = "0.2"
 
 [features]
+# Interpret code the translation doesn't cover instead of panicking (runtime interp.rs, winapi
+# interp.rs): on by default for every program; THESEUS_INTERP=0 turns it off at run time.
+default = ["interp"]
+interp = ["runtime/interp"]
 # 64-bit (x86-64) programs: the Win64 wrappers, 64-bit threads and static TLS, data imports.
 # Off (32-bit programs), winapi's and runtime's data are laid out as without 64-bit support.
 x64 = ["runtime/x64"]

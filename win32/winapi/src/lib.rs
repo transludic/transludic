@@ -34,6 +34,7 @@ pub mod hookbench;
 pub mod host_texture;
 pub mod idle;
 pub mod imm32;
+mod interp;
 pub mod kernel32;
 mod locked_state;
 pub mod memstat;

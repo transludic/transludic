@@ -65,6 +65,7 @@ pub fn VirtualProtect(
         ctx.memory
             .write::<u32>(lpflOldProtect, PAGE_EXECUTE_READWRITE);
     }
+    crate::interp::note_protection(lpAddress, dwSize, flNewProtect);
     true
 }
 
