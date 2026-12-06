@@ -156,6 +156,18 @@ impl<'a> CodeGen<'a> {
                 self.line(self.sse_set_scalar(instr, double, &v));
             }
             // Bitwise logic on all 128 bits (andn: !dest & src).
+            // The approximations (rcpps/rsqrtps are below): runtime functions on the bits that
+            // give Intel's results exactly, natively and in wasm alike.
+            Rcpss | Rsqrtss => {
+                let src = if is_xmm(instr, 1) {
+                    format!("{} as u32", xmm(instr.op1_register()))
+                } else {
+                    get_mem("u32".into(), self.gen_addr(instr))
+                };
+                let name = super::instr_name(instr);
+                let x = xmm(instr.op0_register());
+                self.line(format!("{x} = set_lo32({x}, {name}({src}));"));
+            }
             Xorps | Xorpd | Pxor | Andps | Andpd | Pand | Orps | Orpd | Por | Andnps | Andnpd
             | Pandn => {
                 let (a, b) = (self.sse_full(instr, 0), self.sse_full(instr, 1));

@@ -111,6 +111,10 @@ struct Args {
     /// of tc's time on large programs)
     #[argh(switch)]
     no_rustfmt: bool,
+
+    /// write <out>/indirect.txt: the indirect calls and jumps whose targets stay unresolved
+    #[argh(switch)]
+    report_indirect: bool,
     /// file listing the builtins winapi provides ("dll::func" per line); other system imports
     /// become generated stubs that panic when called
     #[argh(option)]
@@ -358,6 +362,7 @@ fn run() -> anyhow::Result<()> {
     });
 
     tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
+    tc::REPORT_INDIRECT.store(args.report_indirect, std::sync::atomic::Ordering::Relaxed);
     tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
     state.generate(args.trace, args.functions, args.abi_trust, &args.out)
 }

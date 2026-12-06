@@ -12,6 +12,7 @@ mod mapping;
 mod memory;
 mod mmx;
 mod ops;
+mod rcp_tables;
 mod registers;
 mod segofs;
 mod sse;
@@ -31,7 +32,9 @@ pub use exe::{EXEData, ModuleData};
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};
 pub use flags::{FlagSet, Flags, LFlags};
-pub use fpu::{FPU, f64_to_f80, f80_to_f64, fpu_stack_overflow, fpu_stack_underflow};
+pub use fpu::{
+    FPU, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
+};
 pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};
 pub use memory::{
@@ -338,4 +341,10 @@ fn abi_violation(ip: u32, before: [u32; 4], after: [u32; 4]) {
             .collect();
         eprintln!("abi: call at {ip:#x} changed {changed:?}");
     }
+}
+
+/// A context with 64 KB of guest memory, for tests of the Context methods.
+#[cfg(test)]
+pub(crate) fn test_context() -> Context {
+    Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[])
 }

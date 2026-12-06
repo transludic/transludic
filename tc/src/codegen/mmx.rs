@@ -114,7 +114,8 @@ impl<'a> CodeGen<'a> {
                 };
                 self.line(line);
             }
-            Movq => self.line(self.mmx_set(instr, 0, self.mmx_get(instr, 1))),
+            // movntq, the non-temporal store, is a plain one: there's no cache to bypass.
+            Movq | Movntq => self.line(self.mmx_set(instr, 0, self.mmx_get(instr, 1))),
 
             // The SSE1 conversions between two singles and an MMX register's two dwords
             // (runtime sse.rs). The XMM side is the low 64 bits; memory is always 64 bits.
