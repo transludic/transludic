@@ -18,7 +18,8 @@ Usage: audit-panics.py <generated dir> [--builtins <builtins.rs>] [--winapi <win
    checks (GATED). Everything else is UNGATED: it runs wherever its code does. A program that
    never calls cpuid gates nothing. Untranslated instructions in data that tc's memory scan
    decoded as code also land here (outsb, aas, arpl... at addresses that read as ASCII): check
-   the address before implementing one.
+   the address before implementing one. An ungated mnemonic that this checkout's tc now
+   translates (named in tc/src/codegen) is marked STALE: retranslating fixes it.
 2. Imports bound to panicking stubs (functions winapi doesn't have), by DLL.
 3. Imported winapi functions whose body has todo!/unimplemented!/panic! (comments ignored).
    Most panic only for an unusual argument; read the line.
@@ -111,6 +112,9 @@ def main():
     else:
         cpu, gated = "none: the program never calls cpuid", lambda m: False
     ungated = {m: n for m, n in ops.items() if not gated(m)}
+    codegen = pathlib.Path(__file__).resolve().parent / "tc/src/codegen"
+    tc_src = " ".join(f.read_text(errors="replace") for f in codegen.glob("*.rs"))
+    stale = {m for m in ungated if re.search(rf"\b{m}\b", tc_src)}
     print(f"1. instructions tc leaves as panics: {sum(ops.values())} sites, {len(ops)} kinds; "
           f"cpu reported: {cpu}")
     print("   gated:", " ".join(f"{m}({n})" for m, n in ops.most_common() if m not in ungated)
@@ -120,7 +124,8 @@ def main():
     print("   UNGATED (reachable on the reported CPU):" + ("" if ungated else " none"))
     for m, n in sorted(ungated.items(), key=lambda kv: -kv[1]):
         more = " ..." if n > 6 else ""
-        print(f"     {m:12} {n:4}  at {' '.join(where[m][:6])}{more}")
+        note = "  STALE: tc translates it now, retranslate" if m in stale else ""
+        print(f"     {m:12} {n:4}  at {' '.join(where[m][:6])}{more}{note}")
 
     if args.builtins:
         b = args.builtins.read_text()
