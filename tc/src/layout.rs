@@ -15,6 +15,12 @@
 //!
 //! `layer <file>` names a layer's export list (see `Layer`): builtins provided by a crate other
 //! than winapi, which the program crate depends on.
+//!
+//! A module line may end in `smc` (`<file> <Windows path> smc`): the module's code is
+//! self-modifying, so tc looks for stores into its code and makes the instructions they patch
+//! read their operands from guest memory (see `detect_smc` in lib.rs). For PE modules that make
+//! their own .text writable (VirtualProtect) and patch operands in place: the Dark Engine's
+//! texture mappers, WinQuake.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -43,6 +49,8 @@ pub struct LayoutModule {
     pub ordinals: HashMap<u32, u32>,
     /// (dll stem, function) for every import.
     pub imports: Vec<(String, String)>,
+    /// The module line ends in `smc`: the module patches its own code (see the module docs).
+    pub smc: bool,
 }
 
 impl LayoutModule {
@@ -269,6 +277,11 @@ impl Layout {
             let (file, win_path) = line.split_once(char::is_whitespace).ok_or_else(|| {
                 anyhow::anyhow!("{path}: expected '<file> <windows path>': {line}")
             })?;
+            // A trailing "smc": the module patches its own code.
+            let (win_path, smc) = match win_path.trim_end().strip_suffix("smc") {
+                Some(p) if p.ends_with(char::is_whitespace) => (p.trim_end(), true),
+                _ => (win_path, false),
+            };
             let file = dir.join(file).to_string_lossy().to_string();
             let buf = std::fs::read(&file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
             let exe::Parse::PE(pe) = exe::parse(&buf)? else {
@@ -340,6 +353,7 @@ impl Layout {
                 exports,
                 ordinals,
                 imports,
+                smc,
             });
         }
         if modules.is_empty() {

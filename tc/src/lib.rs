@@ -579,16 +579,18 @@ impl State {
         let _ = std::fs::write(path, out);
     }
 
-    /// Self-modifying code in a flat DOS program: instructions that store to a fixed address
-    /// inside code (Build's A.ASM writes shift counts and table addresses into the operands of
-    /// its inner loops) patch the instruction there. Those patched instructions become the
-    /// module's `writable` ranges, whose displacements and immediates codegen reads from memory
-    /// at run time.
+    /// Self-modifying code in a flat DOS program, or in a PE module the layout marks `smc`:
+    /// instructions that store to a fixed address inside code (Build's A.ASM writes shift counts
+    /// and table addresses into the operands of its inner loops; the Dark Engine VirtualProtects
+    /// its .text and patches `0xdeadbeef` placeholders in its texture mappers) patch the
+    /// instruction there. Those patched instructions join the module's `writable` ranges, whose
+    /// displacements and immediates codegen reads from memory at run time.
     fn detect_smc(&mut self) {
+        let opted_in = self.layout.as_ref().is_some_and(|(l, i)| l.modules[*i].smc);
         let Module::Windows(m) = &mut self.module else {
             return;
         };
-        if !m.flat_dos {
+        if !m.flat_dos && !opted_in {
             return;
         }
         let code = m.code_memory.clone();
@@ -684,7 +686,12 @@ impl State {
         ranges.sort_by_key(|r| r.start);
         ranges.dedup();
         log::info!("smc: {} patched instructions", ranges.len());
-        m.writable = ranges;
+        if m.flat_dos {
+            m.writable = ranges;
+        } else {
+            // A PE module's writable sections stay writable (code found there may be patched).
+            m.writable.extend(ranges);
+        }
     }
 
     pub fn generate(
