@@ -1,0 +1,369 @@
+//! The interpreter on small programs (assembled with GNU as, Intel syntax, at 0x10000): results
+//! computed by hand or by the same Rust arithmetic the translation uses, and the boundary with
+//! translated code (calls into translated functions and builtins, tail jumps onto translated
+//! blocks with flags dead or live).
+
+use super::*;
+use crate::{CPU, Cont, ContFn, Memory};
+
+const INT1: &[u8] = &[
+    0xb9, 0x0a, 0x00, 0x00, 0x00, 0x31, 0xc0, 0x01, 0xc8, 0x49, 0x75, 0xfb, 0x89, 0xc6, 0xb8, 0x07,
+    0x00, 0x00, 0x00, 0xbb, 0x06, 0x00, 0x00, 0x00, 0xf7, 0xe3, 0x89, 0xc7, 0xb8, 0x9c, 0xff, 0xff,
+    0xff, 0x99, 0xbb, 0x07, 0x00, 0x00, 0x00, 0xf7, 0xfb, 0x89, 0xd5, 0xc1, 0xe0, 0x04, 0xc1, 0xf8,
+    0x02, 0xc1, 0xc0, 0x08, 0xc1, 0xc8, 0x08, 0x83, 0xfe, 0x37, 0x0f, 0x94, 0xc3, 0xb9, 0x03, 0x00,
+    0x00, 0x00, 0x83, 0xf9, 0x05, 0xba, 0x63, 0x00, 0x00, 0x00, 0x0f, 0x4c, 0xca, 0x0f, 0xba, 0xe1,
+    0x00, 0x0f, 0x92, 0xc7, 0x0f, 0xbc, 0xd5, 0x0f, 0xb6, 0xef, 0x0f, 0xbe, 0xc0, 0xc3,
+];
+const STR1: &[u8] = &[
+    0xfc, 0xbf, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x41, 0xb9, 0x10, 0x00, 0x00, 0x00, 0xf3, 0xaa, 0xbe,
+    0x00, 0x00, 0x03, 0x00, 0xbf, 0x00, 0x01, 0x03, 0x00, 0xb9, 0x04, 0x00, 0x00, 0x00, 0xf3, 0xa5,
+    0xc6, 0x05, 0x05, 0x01, 0x03, 0x00, 0x42, 0xbf, 0x00, 0x01, 0x03, 0x00, 0xb0, 0x42, 0xb9, 0x10,
+    0x00, 0x00, 0x00, 0xf2, 0xae, 0x89, 0xcb, 0xbe, 0x00, 0x00, 0x03, 0x00, 0xad, 0x31, 0xd2, 0x66,
+    0xba, 0x34, 0x12, 0x86, 0xf2, 0x8d, 0x6c, 0x56, 0x08, 0xc3,
+];
+const FPU1: &[u8] = &[
+    0xdd, 0x05, 0x10, 0x00, 0x03, 0x00, 0xd9, 0xfa, 0xd8, 0x0d, 0x18, 0x00, 0x03, 0x00, 0xdd, 0x1d,
+    0x00, 0x00, 0x03, 0x00, 0xdb, 0x05, 0x1c, 0x00, 0x03, 0x00, 0xd8, 0x0d, 0x20, 0x00, 0x03, 0x00,
+    0xdb, 0x1d, 0x24, 0x00, 0x03, 0x00, 0xd9, 0xe8, 0xdd, 0x05, 0x10, 0x00, 0x03, 0x00, 0xd9, 0xc9,
+    0xd8, 0xd1, 0xdf, 0xe0, 0x9e, 0x0f, 0x92, 0xc3, 0xde, 0xd9, 0xd9, 0xeb, 0xd9, 0xfb, 0xdd, 0x1d,
+    0x28, 0x00, 0x03, 0x00, 0xdd, 0x1d, 0x30, 0x00, 0x03, 0x00, 0xd9, 0xe8, 0xd9, 0xe8, 0xd9, 0xf3,
+    0xdd, 0x1d, 0x38, 0x00, 0x03, 0x00, 0xd9, 0x05, 0x18, 0x00, 0x03, 0x00, 0xd9, 0xe0, 0xd9, 0xe1,
+    0xdf, 0x1d, 0x40, 0x00, 0x03, 0x00, 0xc3,
+];
+const MMX1: &[u8] = &[
+    0x0f, 0x6f, 0x05, 0x00, 0x00, 0x03, 0x00, 0x0f, 0x6f, 0x0d, 0x08, 0x00, 0x03, 0x00, 0x0f, 0xfd,
+    0xc1, 0x0f, 0x6f, 0xd0, 0x0f, 0xd5, 0xd1, 0x0f, 0x71, 0xd2, 0x01, 0x0f, 0x7f, 0x15, 0x10, 0x00,
+    0x03, 0x00, 0x0f, 0xef, 0xdb, 0x0f, 0x6e, 0x25, 0x18, 0x00, 0x03, 0x00, 0x0f, 0x60, 0xe3, 0x0f,
+    0x67, 0xe4, 0x0f, 0x7e, 0xe0, 0x0f, 0x7f, 0x25, 0x20, 0x00, 0x03, 0x00, 0x0f, 0x77, 0xc3,
+];
+const SSE1: &[u8] = &[
+    0x0f, 0x28, 0x05, 0x00, 0x00, 0x03, 0x00, 0x0f, 0x28, 0x0d, 0x10, 0x00, 0x03, 0x00, 0x0f, 0x58,
+    0xc1, 0x0f, 0x59, 0xc0, 0x0f, 0xc6, 0xc0, 0x1b, 0x0f, 0x11, 0x05, 0x20, 0x00, 0x03, 0x00, 0xf3,
+    0x0f, 0x10, 0x15, 0x30, 0x00, 0x03, 0x00, 0xf3, 0x0f, 0x51, 0xd2, 0xf3, 0x0f, 0x11, 0x15, 0x34,
+    0x00, 0x03, 0x00, 0xf3, 0x0f, 0x2c, 0xc2, 0xf2, 0x0f, 0x10, 0x1d, 0x38, 0x00, 0x03, 0x00, 0xf2,
+    0x0f, 0x2d, 0xdb, 0x66, 0x0f, 0x2e, 0x1d, 0x38, 0x00, 0x03, 0x00, 0x0f, 0x94, 0xc1, 0x66, 0x0f,
+    0xef, 0xe4, 0x66, 0x0f, 0x76, 0xed, 0x66, 0x0f, 0x72, 0xd5, 0x1f, 0x66, 0x0f, 0xfe, 0xe5, 0x66,
+    0x0f, 0xfe, 0xe5, 0xf3, 0x0f, 0x7f, 0x25, 0x40, 0x00, 0x03, 0x00, 0x66, 0x0f, 0x7e, 0xe2, 0x0f,
+    0x57, 0xf6, 0xf3, 0x0f, 0x2a, 0xf2, 0xf3, 0x0f, 0x11, 0x35, 0x50, 0x00, 0x03, 0x00, 0xc3,
+];
+const BND1: &[u8] = &[
+    0x6a, 0x05, 0xff, 0x15, 0x00, 0x00, 0x03, 0x00, 0xff, 0x15, 0x04, 0x00, 0x03, 0x00, 0xb9, 0x01,
+    0x00, 0x00, 0x00, 0x83, 0xf9, 0x01, 0xe9, 0xe5, 0x01, 0x01, 0x00,
+];
+const BND2: &[u8] = &[
+    0xb9, 0x01, 0x00, 0x00, 0x00, 0x83, 0xf9, 0x02, 0xe9, 0xf3, 0x00, 0x01, 0x00,
+];
+const TAIL1: &[u8] = &[
+    0x75, 0x06, 0xba, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xba, 0x03, 0x00, 0x00, 0x00, 0xc3,
+];
+const TAIL2: &[u8] = &[0xba, 0x09, 0x00, 0x00, 0x00, 0xc3];
+
+const CODE: u32 = 0x10000;
+const DATA: u32 = 0x30000;
+const STACK: u32 = 0x80000;
+/// The return address the tests' code returns to.
+const DONE: u32 = 0xdead_0000;
+
+/// A translated function at 0x20000: `ret 4` after adding its argument to eax.
+fn add_arg(ctx: &mut Context, _: u32) -> u32 {
+    let ret = ctx.pop32();
+    let arg = ctx.pop32();
+    ctx.cpu.regs.eax = ctx.cpu.regs.eax.wrapping_add(arg);
+    ret
+}
+
+/// The translation of TAIL2 at 0x20100.
+fn tail2(ctx: &mut Context, _: u32) -> u32 {
+    ctx.cpu.regs.edx = 9;
+    ctx.pop32()
+}
+
+/// A translation of TAIL1 at 0x20200 entered with zeroed flags (what a mid-function entry into
+/// dispatcher-form code does): the interpreter must not hand over to it.
+fn tail1(ctx: &mut Context, _: u32) -> u32 {
+    ctx.cpu.regs.edx = 2;
+    ctx.pop32()
+}
+
+fn builtin(ctx: &mut Context) -> Cont {
+    ctx.pop32();
+    ctx.cpu.regs.ebx = 77;
+    Cont(Context::return_from_x86, 0)
+}
+
+static FUNCS: &[(u32, FuncFn)] = &[(0x20000, add_arg), (0x20100, tail2), (0x20200, tail1)];
+static BLOCKS: &[(u32, ContFn)] = &[(0xfafb_fc00, builtin)];
+
+fn context(code: &[u8]) -> Context {
+    let mut memory = Memory::leak_new(1 << 20);
+    memory[CODE..][..code.len()].copy_from_slice(code);
+    memory[0x20100..][..TAIL2.len()].copy_from_slice(TAIL2);
+    memory[0x20200..][..TAIL1.len()].copy_from_slice(TAIL1);
+    let mut ctx = Context::new(CPU::default(), 0, 0, memory, BLOCKS, FUNCS);
+    ctx.cpu.regs.esp = STACK;
+    ctx
+}
+
+/// Run from CODE until the code returns to DONE.
+fn run_code(ctx: &mut Context) {
+    ctx.push32(DONE);
+    assert_eq!(run(ctx, CODE), DONE);
+    assert_eq!(ctx.cpu.regs.esp, STACK);
+}
+
+#[test]
+fn integer() {
+    let mut ctx = context(INT1);
+    run_code(&mut ctx);
+    let r = &ctx.cpu.regs;
+    assert_eq!(
+        (r.eax as i32, r.ebx, r.ecx, r.edx, r.esi, r.edi, r.ebp),
+        (-56, 0x101, 99, 1, 55, 42, 1)
+    );
+}
+
+#[test]
+fn strings() {
+    let mut ctx = context(STR1);
+    run_code(&mut ctx);
+    let r = &ctx.cpu.regs;
+    assert_eq!(&ctx.memory[0x30100..0x30105], b"AAAAA");
+    assert_eq!(ctx.memory[0x30105], 0x42);
+    assert_eq!(
+        (r.edi, r.ebx, r.eax, r.edx),
+        (0x30106, 10, 0x4141_4141, 0x3412)
+    );
+    assert_eq!(r.ebp, 0x30004 + 0x3412 * 2 + 8);
+}
+
+#[test]
+fn x87() {
+    let mut ctx = context(FPU1);
+    ctx.memory.write::<f64>(DATA + 0x10, 2.0);
+    ctx.memory.write::<f32>(DATA + 0x18, 3.0);
+    ctx.memory.write::<u32>(DATA + 0x1c, 7);
+    ctx.memory.write::<f32>(DATA + 0x20, 1.5);
+    run_code(&mut ctx);
+    let m = &ctx.memory;
+    assert_eq!(m.read::<f64>(DATA), 2f64.sqrt() * 3.0);
+    assert_eq!(m.read::<u32>(DATA + 0x24), 10);
+    assert_eq!(ctx.cpu.regs.ebx & 0xff, 1);
+    let pi = std::f64::consts::PI;
+    assert_eq!(m.read::<f64>(DATA + 0x28), pi.cos());
+    assert_eq!(m.read::<f64>(DATA + 0x30), pi.sin());
+    assert_eq!(m.read::<f64>(DATA + 0x38), 1f64.atan2(1.0));
+    assert_eq!(m.read::<u16>(DATA + 0x40), 3);
+    assert_eq!(ctx.cpu.fpu.st_top, 8);
+}
+
+#[test]
+fn mmx() {
+    let mut ctx = context(MMX1);
+    let words = |w: [u16; 4]| {
+        w.iter()
+            .enumerate()
+            .fold(0u64, |a, (i, &x)| a | (x as u64) << (16 * i))
+    };
+    ctx.memory.write::<u64>(DATA, words([1, 2, 3, 4]));
+    ctx.memory.write::<u64>(DATA + 8, words([10, 20, 30, 40]));
+    ctx.memory.write::<u32>(DATA + 0x18, 0x0403_0201);
+    run_code(&mut ctx);
+    assert_eq!(
+        ctx.memory.read::<u64>(DATA + 0x10),
+        words([55, 220, 495, 880])
+    );
+    assert_eq!(ctx.cpu.regs.eax, 0x0403_0201);
+    assert_eq!(ctx.memory.read::<u64>(DATA + 0x20), 0x0403_0201_0403_0201);
+}
+
+#[cfg(feature = "x64")]
+#[test]
+fn sse() {
+    let mut ctx = context(SSE1);
+    let ps = |v: [f32; 4]| {
+        v.iter()
+            .enumerate()
+            .fold(0u128, |a, (i, &x)| a | (x.to_bits() as u128) << (32 * i))
+    };
+    ctx.memory.write::<u128>(DATA, ps([1.0, 2.0, 3.0, 4.0]));
+    ctx.memory
+        .write::<u128>(DATA + 0x10, ps([10.0, 20.0, 30.0, 40.0]));
+    ctx.memory.write::<f32>(DATA + 0x30, 2.0);
+    ctx.memory.write::<f64>(DATA + 0x38, 2.5);
+    run_code(&mut ctx);
+    let m = &ctx.memory;
+    assert_eq!(
+        m.read::<u128>(DATA + 0x20),
+        ps([1936.0, 1089.0, 484.0, 121.0])
+    );
+    assert_eq!(m.read::<f32>(DATA + 0x34), 2f32.sqrt());
+    let r = &ctx.cpu.regs;
+    assert_eq!((r.eax, r.ebx, r.ecx & 0xff, r.edx), (1, 2, 1, 2));
+    assert_eq!(
+        m.read::<u128>(DATA + 0x40),
+        0x2_0000_0002_0000_0002_0000_0002
+    );
+    assert_eq!(m.read::<f32>(DATA + 0x50), 2.0);
+}
+
+/// Calls into a translated function and a builtin, then a jump onto a translated block whose
+/// first instruction reads the flags: interpreted (with the flags set before), not handed over.
+#[test]
+fn calls_and_live_flags() {
+    let mut ctx = context(BND1);
+    ctx.memory.write::<u32>(DATA, 0x20000);
+    ctx.memory.write::<u32>(DATA + 4, 0xfafb_fc00);
+    ctx.cpu.regs.eax = 10;
+    run_code(&mut ctx);
+    let r = &ctx.cpu.regs;
+    assert_eq!((r.eax, r.ebx, r.edx), (15, 77, 1));
+}
+
+/// A jump onto a translated block whose flags are dead: the translation takes over.
+#[test]
+fn hand_over() {
+    let mut ctx = context(BND2);
+    run_code(&mut ctx);
+    assert_eq!(ctx.cpu.regs.edx, 9);
+}
+
+/// Depth bound: refused at the bound, the interpreter returns its entry to the trampoline.
+#[test]
+fn depth_bound() {
+    let mut ctx = context(BND2);
+    ctx.depth = u32::MAX;
+    assert_eq!(run(&mut ctx, CODE), CODE);
+}
+
+/// Which instructions of a translated program the interpreter lacks (not a check: a report).
+/// THESEUS_INTERP_SCAN=<module dir>[,<module dir>...] (tc output crates, out/<game>/<module>):
+/// decodes every translated block (the `(address, f_...)` entries of the generated code) from
+/// the module's image (data/*.raw), and runs one instruction of each form (mnemonic, operand
+/// kinds and sizes) on a scratch context, listing the forms that fail as not implemented.
+/// `cargo test -p runtime --features interp,x64 -- --ignored --nocapture scan_translated`.
+#[test]
+#[ignore]
+fn scan_translated() {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
+    use std::collections::{BTreeMap, HashMap};
+    let Ok(dirs) = std::env::var("THESEUS_INTERP_SCAN") else {
+        return;
+    };
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0xc000_0000),
+        BLOCKS,
+        FUNCS,
+    );
+    let mut blocks = Vec::new();
+    for dir in dirs.split(',') {
+        for e in std::fs::read_dir(format!("{dir}/data")).unwrap() {
+            let p = e.unwrap().path();
+            let Some(addr) = p
+                .file_stem()
+                .and_then(|s| u32::from_str_radix(s.to_str()?, 16).ok())
+            else {
+                continue;
+            };
+            let bytes = std::fs::read(&p).unwrap();
+            ctx.memory[addr..][..bytes.len()].copy_from_slice(&bytes);
+        }
+        let mut stack = vec![std::path::PathBuf::from(format!("{dir}/src"))];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let s = std::fs::read_to_string(&p).unwrap();
+                    for l in s.lines() {
+                        let l = l.trim();
+                        if let Some(rest) = l.strip_prefix("(0x") {
+                            if let Some((a, f)) = rest.split_once(", f_") {
+                                if f.ends_with("),") {
+                                    blocks.push(u32::from_str_radix(a, 16).unwrap());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    blocks.sort();
+    blocks.dedup();
+    // One instruction of each form.
+    let mut forms: HashMap<String, (Instruction, usize)> = HashMap::new();
+    let mut total = 0usize;
+    for &b in &blocks {
+        let mut pc = b;
+        for _ in 0..256 {
+            let bytes = ctx.memory.read::<[u8; 15]>(pc);
+            let i = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE).decode();
+            if i.is_invalid() {
+                break;
+            }
+            total += 1;
+            let ops: Vec<String> = (0..i.op_count())
+                .map(|n| match i.op_kind(n) {
+                    OpKind::Register => format!("{:?}", i.op_register(n)),
+                    OpKind::Memory => format!("m{:?}", i.memory_size()),
+                    k => format!("{k:?}"),
+                })
+                .collect();
+            let key = format!(
+                "{:?}{} {}",
+                i.mnemonic(),
+                if i.has_rep_prefix() || i.has_repe_prefix() || i.has_repne_prefix() {
+                    " (rep)"
+                } else {
+                    ""
+                },
+                ops.join(",")
+            );
+            forms.entry(key).or_insert((i, 0)).1 += 1;
+            if i.flow_control() != FlowControl::Next || blocks.binary_search(&i.next_ip32()).is_ok()
+            {
+                break;
+            }
+            pc = i.next_ip32();
+        }
+    }
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut missing: BTreeMap<String, usize> = BTreeMap::new();
+    for (key, (i, n)) in &forms {
+        let regs = ctx.cpu.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.cpu.regs.esp = STACK;
+            ctx.cpu.regs.ecx = 0;
+            isa::step(&mut ctx, i);
+        }));
+        ctx.cpu = regs;
+        if let Err(e) = r {
+            let msg = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            if msg.contains("not implemented") && !msg.contains("division") {
+                missing.insert(format!("{key}: {msg}"), *n);
+            }
+        }
+    }
+    std::panic::set_hook(hook);
+    let lacking: usize = missing.values().sum();
+    eprintln!(
+        "scan: {} blocks, {total} instructions, {} forms; {} forms ({lacking} instructions) not implemented:",
+        blocks.len(),
+        forms.len(),
+        missing.len()
+    );
+    let mut v: Vec<_> = missing.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, n) in v {
+        eprintln!("  {n:8} {k}");
+    }
+}

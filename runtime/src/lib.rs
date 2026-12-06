@@ -29,6 +29,14 @@ pub use hooks::{
     EntryHook, Lifted, entry_hook, lifted, register_lifted, run_lifted, run_translated,
     set_entry_hook, set_lift_enabled,
 };
+/// The interpreter fallback (feature `interp`; without it these do nothing): configuration and
+/// reports, set by the platform layer.
+pub mod interp_api {
+    pub use crate::interp::{
+        EntryHookFn, ReportFn, add_code_range, interp_enabled, set_enabled, set_entry_hook,
+        set_force, set_force_suspended, set_heap_code, set_log, set_report,
+    };
+}
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code};
 pub mod dos;
 pub mod interrupt;

@@ -1,6 +1,7 @@
-//! Without the `interp` feature: no interpreter; dispatch panics on untranslated code.
+//! Without the `interp` feature: no interpreter; dispatch panics on untranslated code. The
+//! configuration functions exist and do nothing, so the platform layer needn't know.
 
-use crate::Context;
+use crate::{Context, FuncFn};
 
 pub fn interp_enabled() -> bool {
     false
@@ -12,8 +13,27 @@ pub fn accepts(_: &Context, _: u32) -> bool {
 }
 
 #[inline(always)]
-pub fn try_run(_: &mut Context, _: u32) -> Option<u32> {
+pub fn entry(_: &Context, _: u32) -> Option<FuncFn> {
     None
 }
 
+#[inline(always)]
+pub(crate) fn force_active() -> bool {
+    false
+}
+
+#[inline(always)]
+pub(crate) fn forced(_: &[(u32, FuncFn)], _: u32, _: FuncFn) -> bool {
+    false
+}
+
+pub fn set_enabled(_: bool) {}
+pub fn set_log(_: bool) {}
 pub fn set_heap_code(_: bool) {}
+pub fn add_code_range(_: u32, _: u32, _: bool) {}
+pub fn set_force(_: Vec<u32>, _: Vec<(u32, u32)>, _: Option<(u64, u32)>) {}
+pub fn set_force_suspended(_: bool) {}
+pub type ReportFn = fn(u32, &'static str);
+pub fn set_report(_: ReportFn) {}
+pub type EntryHookFn = fn(&mut Context, u32) -> Option<u32>;
+pub fn set_entry_hook(_: EntryHookFn) {}

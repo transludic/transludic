@@ -269,8 +269,18 @@ impl Context {
         Some(self.blocks[i].1)
     }
 
-    /// Function mode: the translated function containing block `addr` (codemap.rs).
+    /// Function mode: the translated function containing block `addr` (codemap.rs), unless it
+    /// is dropped from the code map for the interpreter (THESEUS_INTERP_FORCE).
     pub fn find_func(&self, addr: u32) -> Option<FuncFn> {
+        let f = self.find_func_raw(addr)?;
+        if crate::interp::force_active() && crate::interp::forced(self.funcs, addr, f) {
+            return None;
+        }
+        Some(f)
+    }
+
+    /// `find_func`, dropped functions included.
+    pub fn find_func_raw(&self, addr: u32) -> Option<FuncFn> {
         let i = match codemap::index_of(&FUNCS_INDEX, self.funcs) {
             Some(index) => index.find(addr, |i| self.funcs[i].0)?,
             None => self.funcs.binary_search_by_key(&addr, |(a, _)| *a).ok()?,
@@ -362,8 +372,11 @@ impl Context {
                 return f(self, entry);
             }
         }
-        if let Some(r) = crate::interp::try_run(self, pc) {
-            return r;
+        // Code the translation doesn't have: the interpreter, cached like a translated
+        // function (it revalidates the guest bytes it decoded as it goes).
+        if let Some(f) = crate::interp::entry(self, pc) {
+            self.func_cache[func_slot(pc)] = (pc, Some(Target::Func(f, pc)));
+            return f(self, pc);
         }
         self.dump();
         crate::log_missing_addr(pc);
