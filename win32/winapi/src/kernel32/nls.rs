@@ -332,5 +332,5 @@ pub fn WideCharToMultiByte(
 }
 #[win32_derive::dllexport]
 pub fn GetOEMCP(_ctx: &mut Context) -> u32 {
-    todo!()
+    437 // the US OEM code page, alongside GetACP's 1252
 }

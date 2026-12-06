@@ -175,8 +175,14 @@ pub fn GetProcessHeap(_ctx: &mut Context) -> HANDLE {
 }
 
 #[win32_derive::dllexport]
-pub fn TerminateProcess(_ctx: &mut Context, _hProcess: HANDLE, _uExitCode: u32) -> bool {
-    todo!();
+pub fn TerminateProcess(ctx: &mut Context, hProcess: HANDLE, uExitCode: u32) -> bool {
+    // The program's own process (the CRT's abort path, or the end of a fatal error box) exits
+    // as ExitProcess does; there are no other processes to end.
+    if hProcess == CURRENT_PROCESS_HANDLE {
+        ExitProcess(ctx, uExitCode);
+    }
+    log::warn!("TerminateProcess({hProcess:?}): not this process");
+    false
 }
 
 #[win32_derive::dllexport]
