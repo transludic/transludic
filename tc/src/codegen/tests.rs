@@ -58,3 +58,19 @@ fn non_temporal_stores() {
     // movntps [eax], xmm1 (already there): a 16-byte store.
     assert!(gen32(&[0x0f, 0x2b, 0x08]).starts_with("ctx.memory.write::<u128>("));
 }
+
+#[test]
+fn machine_status_word() {
+    // smsw eax: all of CR0; smsw ax: its low word, leaving the upper half; smsw [eax]: 16 bits.
+    assert_eq!(
+        gen32(&[0x0f, 0x01, 0xe0]),
+        gen32(&[0xb8, 0x33, 0x00, 0x01, 0x80])
+    );
+    let ax = gen32(&[0x66, 0x0f, 0x01, 0xe0]);
+    assert_eq!(ax, "ctx.cpu.regs.set_ax(0x33u16);");
+    let m = gen32(&[0x0f, 0x01, 0x20]);
+    assert!(
+        m.starts_with("ctx.memory.write::<u16>(") && m.contains("0x33u16"),
+        "{m}"
+    );
+}

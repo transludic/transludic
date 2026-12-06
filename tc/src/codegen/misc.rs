@@ -62,6 +62,17 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("let x = ctx.{func}();"));
                 self.line(self.set_op(instr, 0, "x".into()))
             }
+            // smsw: the machine status word (CR0's low 16 bits), which CPU detection reads to see
+            // protected mode (PE). We report what Windows user mode sees: PE, MP (wait honours
+            // TS), ET (387 protocol), NE (native FPU errors), with EM and TS clear (an FPU
+            // present, its state loaded): 0x0033, the value Linux's UMIP emulation also returns.
+            // A 32-bit register gets all of CR0, with paging (PG) and write protection (WP)
+            // as Windows sets them: 0x80010033. A 16-bit register keeps its upper half.
+            Smsw => {
+                let size = op_size(instr, 0);
+                let v: u32 = if size == 16 { 0x0033 } else { 0x8001_0033 };
+                self.line(self.set_op(instr, 0, format!("{v:#x}u{size}")));
+            }
             // SSE2's non-temporal store from a general register: a plain one.
             Movnti => self.line(self.set_op(instr, 0, self.get_op(instr, 1))),
             Pushad => self.line("ctx.pushad();"),
