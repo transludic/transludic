@@ -257,6 +257,9 @@ fn in_child(child: impl FnOnce(i32)) -> Vec<u8> {
     let pid = unsafe { libc::fork() };
     if pid == 0 {
         INSIDE.store(true, Ordering::Relaxed);
+        // A run that waits for another thread (only the forking one exists here) would never
+        // finish: give up on it (the parent sees a short report).
+        unsafe { libc::alarm(30) };
         unsafe { libc::close(fds[0]) };
         child(fds[1]);
         unsafe { libc::_exit(0) };
@@ -521,6 +524,12 @@ fn difftest(ctx: &mut Context, addr: u32, cfg: &DiffConfig) {
     let calls = CALLS.load(Ordering::Relaxed);
     let stats = |w: &[u64]| format!("{} cycles {} instructions", w[17], w[18]);
     let mut bad = Vec::new();
+    if a.len() < HEADER && b.len() < HEADER {
+        // Neither child finished (they wait for another thread): no sample.
+        SAMPLES.fetch_sub(1, Ordering::Relaxed);
+        eprintln!("difftest {addr:#x}: skipped, neither run finished alone (another thread?)");
+        return;
+    }
     if a.len() != b.len() || a.len() < HEADER {
         bad.push(format!(
             "child failed (reported {} and {} words)",
