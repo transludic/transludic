@@ -107,7 +107,13 @@ export async function requestGpu(log: (s: string) => void): Promise<{ device: an
     return undefined;
   }
   try {
-    const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
+    // Chrome on Linux with two GPUs (Intel active under Wayland, NVIDIA discrete) returned no
+    // adapter for "high-performance" while both were listed as available: ask again without it.
+    let adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter) {
+      log("WebGPU: no high-performance adapter; asking for the default one");
+      adapter = (await gpu.requestAdapter()) ?? (await gpu.requestAdapter({ powerPreference: "low-power" }));
+    }
     if (!adapter) {
       log("WebGPU: requestAdapter returned no adapter");
       return undefined;
