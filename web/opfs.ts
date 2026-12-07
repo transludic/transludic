@@ -1169,12 +1169,15 @@ export class ProgramFiles {
         const dog = watchdog(undefined);
         try {
           const response = await fetch(this.url(path, entry), { headers: { Range: range }, cache: "no-store", signal: dog.signal });
+          dog.progress();
           if (response.status >= 500 && failed < 4) throw new Error(`HTTP ${response.status}`);
           if (!response.ok) {
             console.warn(`read ${path} (${range}): HTTP ${response.status}`);
             return undefined;
           }
-          const all = new Uint8Array(await response.arrayBuffer());
+          // As it comes, so a slow body that keeps coming isn't taken for a stall.
+          const all = await this.body(response, undefined, response.status === 200 ? entry.size : len, dog.progress);
+          if (!all) return undefined;
           this.stats.fetched += all.length;
           this.stats.requests++;
           // A server that ignores Range sends the whole file.

@@ -100,6 +100,8 @@ globalThis.fetch = async (url, init = {}) => {
     const stream = new ReadableStream({
       async pull(c) {
         await sleep(ms);
+        // (A fetch's abort fails its body too.)
+        if (init.signal?.aborted) return c.error(init.signal.reason ?? new DOMException("aborted", "AbortError"));
         if (at >= body.length) return c.close();
         c.enqueue(body.slice(at, at + step));
         at += step;
@@ -255,6 +257,16 @@ await test("a set's piece dropped for the program's read is still the set's", as
   assert(files.stats.aborted >= 1, "the fill's download dropped");
   await sleep(50);
   assert(files.setOf.get(name) === 1, "still the level's");
+});
+
+await test("a slow but steady body of a file with no hash isn't cut off as a stall", async () => {
+  reset();
+  game({ "log.txt": 4000 });
+  server.index[0].length = 2; // (no hash: read from the server each time)
+  server.slow.set("log.txt", [10, 100]); // 1 s in all, the fetch timeout 300 ms
+  const files = await open();
+  assert(await read(files, "log.txt", 0, 4000), "read");
+  assert(server.log.length === 1, `${server.log.length} requests`);
 });
 
 if (failed) {
