@@ -1260,6 +1260,10 @@ pub fn glReadPixels(
 /// SwapBuffers with the compatibility front end current.
 pub fn swap_buffers(ctx: &mut Context) {
     crate::idle::progress(crate::idle::Progress::Frame);
+    // A frame is a point where other threads get their turn: id Tech 4's map-load wipe
+    // presents frames until its async thread (a waitable timer's) has advanced the tic count,
+    // and that thread can't run while this one holds the turn.
+    crate::gil::yield_now();
     w(|f| f.swap());
     #[cfg(not(target_family = "wasm"))]
     crate::webgpu::native::show(ctx);
