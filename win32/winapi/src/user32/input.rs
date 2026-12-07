@@ -327,7 +327,8 @@ impl EventBuffer {
 /// reads once a frame sees the press for a frame. Axes aren't split.
 fn tap_split(events: &VecDeque<DeviceEvent>, max: usize, keyboard: bool) -> usize {
     let button = |ofs: u32| {
-        keyboard || (MOUSE_BUTTON_0..MOUSE_BUTTON_0 + MOUSE_BUTTONS as u32).contains(&ofs)
+        keyboard
+            || (MOUSE_BUTTON_0..MOUSE_BUTTON_0.saturating_add(MOUSE_BUTTONS as u32)).contains(&ofs)
     };
     let mut pressed: Vec<u32> = Vec::new();
     for (i, event) in events.iter().take(max).enumerate() {
