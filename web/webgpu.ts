@@ -171,6 +171,16 @@ struct V { @builtin(position) p: vec4f, @location(0) @interpolate(flat) k: u32 }
 }
 @fragment fn fs(v: V) -> @location(0) vec4f { return aux[v.k]; }`;
 
+/** CLEAR_WGSL with an output for each color target at `locs` (a pipeline with a target the
+ * fragment shader doesn't write, and a write mask, is invalid: a clear with two render targets
+ * bound failed the submit). */
+function clearWgsl(locs: number[]): string {
+  if (locs.length <= 1 && (locs[0] ?? 0) === 0) return CLEAR_WGSL;
+  const head = CLEAR_WGSL.slice(0, CLEAR_WGSL.indexOf("@fragment"));
+  return `${head}struct O { ${locs.map((i) => `@location(${i}) c${i}: vec4f,`).join(" ")} };
+@fragment fn fs(v: V) -> O { var o: O; ${locs.map((i) => `o.c${i} = aux[v.k];`).join(" ")} return o; }`;
+}
+
 /** Bytes of the per-submit values of clears and blits (aux), 2 vec4s each. */
 const AUX_BYTES = 1 << 16;
 
@@ -925,7 +935,8 @@ export class WebGPUPlayer {
     const key = `${colors.join()}|${dfmt}|${flags}`;
     let pl = this.clearPipes.get(key);
     if (!pl) {
-      const module = this.device.createShaderModule({ code: CLEAR_WGSL });
+      const locs = colors.flatMap((f, i) => (f ? [i] : []));
+      const module = this.device.createShaderModule({ code: clearWgsl(locs) });
       const stencil = dfmt && String(dfmt).includes("stencil");
       const op = flags & 4 ? "replace" : "keep";
       pl = this.device.createRenderPipeline({

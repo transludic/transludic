@@ -1,0 +1,183 @@
+// Offline checks of the WebGPU player (webgpu.ts) against a fake device that fails what WebGPU's
+// validation fails (a pipeline's target with no shader output, a draw with no pipeline or an
+// invalid one, a pass used after it ended, an encoder used after finish, a destroyed buffer).
+// Run: third_party/node22/bin/node web/webgpu_test.mjs (needs web/node_modules: vite's oxc
+// transform turns the TypeScript into JavaScript).
+import { transformWithOxc } from "vite";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// ---- the page's globals
+globalThis.location = { search: "?nopipecache" };
+globalThis.window = globalThis;
+Object.defineProperty(globalThis, "navigator", { value: { gpu: { getPreferredCanvasFormat: () => "bgra8unorm" } }, configurable: true });
+globalThis.GPUBufferUsage = { MAP_READ: 1, COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, UNIFORM: 64, STORAGE: 128 };
+globalThis.GPUMapMode = { READ: 1 };
+globalThis.fetch = () => Promise.reject(new Error("offline"));
+
+let errors = [];
+class GPUBuffer {
+  constructor(d) { Object.assign(this, { size: d.size, label: d.label, destroyed: false }); }
+  destroy() { this.destroyed = true; }
+  mapAsync() { return Promise.resolve(); }
+  getMappedRange() { return new ArrayBuffer(this.size); }
+  unmap() {}
+}
+globalThis.GPUBuffer = GPUBuffer;
+
+class Pass {
+  constructor(desc) { this.desc = desc; this.ended = false; this.pipeline = null; this.calls = []; }
+  check(what) { if (this.ended) errors.push(`${what} on an ended pass`); }
+  setPipeline(p) { this.check("setPipeline"); if (p?.__bad) errors.push("an invalid pipeline set"); this.pipeline = p; this.calls.push(["setPipeline", p]); }
+  draw(...a) {
+    this.check("draw");
+    if (!this.pipeline) errors.push("draw with no pipeline");
+    this.calls.push(["draw", ...a]);
+  }
+  drawIndexed(...a) { this.draw(...a); }
+  end() { this.check("end"); this.ended = true; }
+}
+for (const m of ["setBindGroup", "setViewport", "setScissorRect", "setStencilReference", "setBlendConstant", "setVertexBuffer", "setIndexBuffer"]) {
+  Pass.prototype[m] = function (...a) { this.check(m); this.calls.push([m, ...a]); };
+}
+class Encoder {
+  constructor(dev) { this.dev = dev; this.finished = false; this.passes = []; }
+  beginRenderPass(d) {
+    if (this.finished) errors.push("beginRenderPass on a finished encoder");
+    for (const a of d.colorAttachments) if (a && !a.view) errors.push("a color attachment with no view");
+    const p = new Pass(d);
+    this.passes.push(p);
+    this.dev.passes.push(p);
+    return p;
+  }
+  copyTextureToTexture() { if (this.finished) errors.push("copy on a finished encoder"); }
+  copyTextureToBuffer() {}
+  finish() { this.finished = true; return this; }
+}
+function texture(d) {
+  const t = {
+    format: d.format, width: d.size[0], height: d.size[1], dimension: d.dimension, label: d.label, destroyed: false,
+    createView: () => ({ __view: true }), destroy() { this.destroyed = true; },
+  };
+  return t;
+}
+function device() {
+  const dev = {
+    passes: [], pipelines: [], buffers: [], submits: 0,
+    queue: {
+      writeBuffer(b) { if (b.destroyed && b !== dev.aux) errors.push("write to a destroyed buffer"); },
+      writeTexture() {},
+      submit(cbs) { dev.submits++; for (const e of cbs) for (const p of e.passes) if (!p.ended) errors.push("submit with an open pass"); },
+    },
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer(d) { const b = new GPUBuffer(d); dev.buffers.push(b); return b; },
+    createBindGroupLayout: (d) => ({ d }),
+    createPipelineLayout: (d) => ({ d }),
+    createBindGroup: (d) => ({ d }),
+    createSampler: (d) => ({ d }),
+    createShaderModule: (d) => ({ code: d.code, getCompilationInfo: () => Promise.resolve({ messages: [] }) }),
+    createRenderPipeline(d) {
+      // A target written (write mask not 0) needs the fragment shader's output at its location.
+      const code = d.fragment.module.code;
+      const fs = code.slice(code.indexOf("@fragment"));
+      const outs = new Set([...code.matchAll(/@location\((\d+)\)\s*\w+\s*:\s*vec4f,/g)].map((m) => Number(m[1])));
+      if (/->\s*@location\(0\)/.test(fs)) outs.add(0);
+      d.fragment.targets.forEach((t, i) => {
+        if (t && (t.writeMask ?? 15) !== 0 && !outs.has(i)) errors.push(`pipeline: target ${i} has no shader output`);
+      });
+      const p = { d, getBindGroupLayout: () => ({}) };
+      dev.pipelines.push(p);
+      return p;
+    },
+    createRenderPipelineAsync(d) { return Promise.resolve(dev.createRenderPipeline(d)); },
+    createTexture: texture,
+    createCommandEncoder: () => new Encoder(dev),
+    pushErrorScope() {},
+    popErrorScope: () => Promise.resolve(null),
+  };
+  return dev;
+}
+function canvas() {
+  return {
+    width: 0, height: 0, style: {}, dataset: {},
+    getContext: () => ({ configure() {}, getCurrentTexture: () => ({ width: 64, height: 64, createView: () => ({}) }) }),
+  };
+}
+
+// ---- webgpu.ts as JavaScript, with screen.ts's one import stubbed
+const dir = mkdtempSync(join(tmpdir(), "webgpu-test-"));
+const src = readFileSync(new URL("./webgpu.ts", import.meta.url), "utf8");
+const { code } = await transformWithOxc(src, "webgpu.ts", { lang: "ts" });
+writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
+writeFileSync(join(dir, "webgpu.mjs"), code.replace(/"\.\/screen\.js"/, '"./screen.js"'));
+const { WebGPUPlayer, MAGIC } = await import(join(dir, "webgpu.mjs"));
+
+// ---- a command buffer (rec.rs's form)
+const Op = { Create: 1, Destroy: 2, WriteBuffer: 20, Discard: 22, Targets: 30, Clear: 31, SetPipeline: 32, SetBindGroup: 33, Draw: 36, Present: 60, Submit: 62 };
+class Rec {
+  constructor() { this.w = [MAGIC]; }
+  op(op, ...args) { this.w.push(op, ...args); return this; }
+  bytes(b) {
+    this.w.push(b.length);
+    const padded = new Uint8Array((b.length + 3) & ~3);
+    padded.set(b);
+    this.w.push(...new Uint32Array(padded.buffer));
+    return this;
+  }
+  create(h, kind, obj) { this.w.push(Op.Create, h, kind); return this.bytes(new TextEncoder().encode(JSON.stringify(obj))); }
+  f(x) { return new Uint32Array(new Float32Array([x]).buffer)[0]; }
+}
+function play(player, memory, rec) {
+  new Uint32Array(memory.buffer).set(rec.w);
+  return player.run(0, rec.w.length);
+}
+function setup() {
+  errors = [];
+  const memory = { buffer: new ArrayBuffer(1 << 20) };
+  const dev = device();
+  const logs = [];
+  const player = new WebGPUPlayer(memory, canvas(), dev, (t) => logs.push(t));
+  return { memory, dev, player, logs };
+}
+const FS1 = "@fragment fn main() -> @location(0) vec4f { return vec4f(1.0); }";
+/** Handles: 1 shader, 2 layout, 3 pipeline (one target, `fmt`), 10.. textures and their views. */
+function scene(r, colors, fmt = "bgra8unorm") {
+  r.create(1, 1, { code: FS1, label: "s" });
+  r.create(2, 3, { groups: [] });
+  r.create(3, 4, { layout: 2, vs: 1, fs: 1, buffers: [], topology: "triangle-list", cull: "none", depth: null, targets: [{ format: fmt, blend: null, mask: 15 }] });
+  for (let i = 0; i < colors; i++) {
+    r.create(10 + 2 * i, 5, { w: 64, h: 64, d: 1, levels: 1, format: fmt, dim: "2d", usage: 16, label: `rt${i}` });
+    r.create(11 + 2 * i, 6, { tex: 10 + 2 * i, dim: "2d", mip: 0, mips: 1, layer: 0, layers: 1 });
+  }
+  return r;
+}
+const targets = (r, views) => r.op(Op.Targets, 64, 64, views[0] ?? 0, views[1] ?? 0, views[2] ?? 0, views[3] ?? 0, 0);
+const clear = (r, rect) => r.op(Op.Clear, 1, r.f(0), r.f(0), r.f(0), r.f(1), r.f(1), 0, ...rect);
+
+let failed = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    if (errors.length) throw new Error(errors.join("; "));
+    console.log(`ok   ${name}`);
+  } catch (e) {
+    failed++;
+    console.log(`FAIL ${name}: ${e.message}`);
+  }
+}
+function assert(c, what) { if (!c) throw new Error(what); }
+
+await test("a partial clear with two render targets bound makes a valid pipeline", () => {
+  const { memory, player } = setup();
+  const r = targets(scene(new Rec(), 2), [11, 13]);
+  clear(r, [0, 0, 8, 8]).op(Op.Submit);
+  play(player, memory, r);
+});
+
+if (failed) {
+  console.log(`${failed} failed`);
+  process.exit(1);
+}
+console.log("all passed");
