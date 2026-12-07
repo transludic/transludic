@@ -102,8 +102,10 @@ pub fn sm3_links(sh: &Shader) -> [u16; LINKS] {
     links
 }
 
-/// VOUT (VOUT_GL in GL mode) with `n` extra interpolators `g0..` and `clip` clip distance
-/// ones `cd0..` after them (the extra locations, 12-14, are LINKS in all).
+/// VOUT (VOUT_GL in GL mode) with `n` extra interpolators `g0..` (locations 12 up) and `clip`
+/// clip distance ones `cd0..` (locations 14 down): each at a location of its own, whatever the
+/// other stage's count of the other kind (a vs_3_0's links with a ps_2_0 or fixed-function
+/// pixel stage). Together they fit LINKS (draw leaves the clip planes out past it).
 pub fn vout(n: usize, clip: usize, gl: bool) -> String {
     let mut s = (if gl { VOUT_GL } else { VOUT }).to_string();
     if n + clip > 0 {
@@ -112,7 +114,7 @@ pub fn vout(n: usize, clip: usize, gl: bool) -> String {
             let _ = writeln!(s, "    @location({}) g{k}: vec4f,", 12 + k);
         }
         for k in 0..clip {
-            let _ = writeln!(s, "    @location({}) cd{k}: vec4f,", 12 + n + k);
+            let _ = writeln!(s, "    @location({}) cd{k}: vec4f,", 14 - k);
         }
         s.push_str("};\n");
     }
@@ -2317,6 +2319,68 @@ pub(crate) mod tests {
         .unwrap();
         assert!(!plain.wgsl.contains("cd0"));
         assert_eq!(plain.layout.c, 1);
+    }
+
+    /// A vs_3_0 with two links and a clip plane, drawn with a ps_2_0 (which reads no links):
+    /// both put the clip distance at location 14, not after the links.
+    #[test]
+    fn clip_distance_location_fixed() {
+        use asm::*;
+        let vs = parse(&shader(
+            VS3,
+            &[
+                dcl(0, 0, dst(reg::INPUT, 0, 15)),
+                dcl(0, 0, dst(reg::TEXCRDOUT, 0, 15)),
+                dcl(3, 0, dst(reg::TEXCRDOUT, 1, 15)),
+                dcl(5, 9, dst(reg::TEXCRDOUT, 2, 15)),
+                ins(
+                    op::MOV,
+                    0,
+                    &[dst(reg::TEXCRDOUT, 0, 15), src(reg::INPUT, 0)],
+                ),
+            ],
+        ))
+        .unwrap();
+        let vt = vertex(
+            &vs,
+            VsKey {
+                present: 1,
+                clip: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        validate(&vt.wgsl);
+        assert!(
+            vt.wgsl
+                .contains("@location(13) g1: vec4f,\n    @location(14) cd0: vec4f,"),
+            "{}",
+            vt.wgsl
+        );
+        let ps = parse(&shader(
+            0xffff_0200,
+            &[ins(
+                op::MOV,
+                0,
+                &[dst(reg::COLOROUT, 0, 15), src(reg::CONST, 0)],
+            )],
+        ))
+        .unwrap();
+        let pt = pixel(
+            &ps,
+            PsKey {
+                clip: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        validate(&pt.wgsl);
+        assert!(pt.wgsl.contains("@location(14) cd0: vec4f,"), "{}", pt.wgsl);
+        let f = super::super::ffp_wgsl::fragment(&super::super::ffp::PsKey {
+            clip: 1,
+            ..Default::default()
+        });
+        assert!(f.contains("@location(14) cd0: vec4f,"), "{f}");
     }
 
     #[test]
