@@ -1,0 +1,201 @@
+// Offline checks of the lost-GPU recovery (gpuloss.ts) and its WebGL side (webgl.ts): the device
+// state word the program's d3d9 reads goes LOST, then NOT_RESET once the page has a new device,
+// and the page waits for the program's Reset (DEVICE_OK) or reloads; command buffers are dropped
+// meanwhile; a WebGL context restored without a journal forgets the lost context's objects.
+// Run: third_party/node22/bin/node web/gpuloss_test.mjs (needs web/node_modules: vite's oxc
+// transform turns the TypeScript into JavaScript).
+import { transformWithOxc } from "vite";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import assert from "node:assert/strict";
+
+globalThis.location = { search: "", href: "http://x/?exe=halo_prog" };
+const dir = mkdtempSync(join(tmpdir(), "gpuloss-test-"));
+const ts = async (name, fix = (c) => c) => {
+  const src = readFileSync(new URL(`./${name}.ts`, import.meta.url), "utf8");
+  const { code } = await transformWithOxc(src, `${name}.ts`, { lang: "ts" });
+  writeFileSync(join(dir, `${name}.js`), fix(code));
+};
+await ts("gpuloss");
+await ts("webgl");
+writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
+await ts("gljournal");
+const { GpuLoss, DEVICE_OK, DEVICE_LOST, DEVICE_NOT_RESET, watchWebGpu } = await import(join(dir, "gpuloss.js"));
+
+// ---- a fake environment: time moves by hand, intervals run when it does
+function env({ running = true, reloads = [] } = {}) {
+  const e = {
+    t: 0, logs: [], reloaded: [], timers: new Map(), next: 1, running, stored: reloads,
+    log: (s) => e.logs.push(s),
+    reload: (notice, params) => e.reloaded.push({ notice, params }),
+    now: () => e.t,
+    setInterval: (f, ms) => { const id = e.next++; e.timers.set(id, { f, ms, due: e.t + ms }); return id; },
+    clearInterval: (id) => e.timers.delete(id),
+    reloads: { get: () => e.stored, set: (t) => (e.stored = t) },
+  };
+  e.running = () => running;
+  e.setRunning = (r) => (running = r);
+  e.advance = async (ms) => {
+    const end = e.t + ms;
+    while (true) {
+      let first;
+      for (const [id, tm] of e.timers) if (tm.due <= end && (!first || tm.due < first[1].due)) first = [id, tm];
+      if (!first) break;
+      e.t = first[1].due;
+      first[1].due += first[1].ms;
+      first[1].f();
+      await new Promise((r) => setImmediate(r));
+    }
+    e.t = end;
+    await new Promise((r) => setImmediate(r));
+  };
+  return e;
+}
+const flush = () => new Promise((r) => setImmediate(r));
+const word = () => new Uint32Array(new SharedArrayBuffer(4));
+
+// 1. In place: LOST while recreating, NOT_RESET once there's a device, OK by the program.
+{
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  assert.equal(g.dropping(), false);
+  let made;
+  const done = g.lost("WebGPU device", () => new Promise((ok) => (made = ok)));
+  assert.equal(Atomics.load(w, 0), DEVICE_LOST);
+  assert.equal(g.dropping(), true, "buffers for the lost device are dropped");
+  made(true);
+  await flush();
+  assert.equal(Atomics.load(w, 0), DEVICE_NOT_RESET);
+  assert.equal(g.dropping(), true);
+  await e.advance(3000);
+  Atomics.store(w, 0, DEVICE_OK); // the program's Reset
+  await e.advance(200);
+  await done;
+  assert.equal(g.outcome, "in-place");
+  assert.equal(g.dropping(), false);
+  assert.deepEqual(e.reloaded, []);
+}
+
+// 2. No Reset within RESET_MS of running time: reload. Hidden time doesn't count.
+{
+  const e = env({ running: false }), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  const done = g.lost("WebGL context", async () => true);
+  await flush();
+  await e.advance(GpuLoss.RESET_MS * 2);
+  assert.deepEqual(e.reloaded, [], "a hidden page's time doesn't count");
+  e.setRunning(true);
+  await e.advance(GpuLoss.RESET_MS + 200);
+  await done;
+  assert.equal(e.reloaded.length, 1);
+  assert.equal(g.outcome, "reload");
+}
+
+// 3. Recreation fails: reload with the fallback; never answers: reload after RECREATE_MS.
+{
+  const e = env(), g = new GpuLoss(e);
+  g.attach(word());
+  await g.lost("WebGPU device", async () => false, { d3d9: "gl" });
+  assert.deepEqual(e.reloaded[0].params, { d3d9: "gl" });
+  const e2 = env(), g2 = new GpuLoss(e2);
+  g2.attach(word());
+  const done = g2.lost("WebGPU device", () => new Promise(() => {}), { d3d9: "gl" });
+  await e2.advance(GpuLoss.RECREATE_MS + 10);
+  await done;
+  assert.deepEqual(e2.reloaded[0]?.params, { d3d9: "gl" });
+}
+
+// 4. No word (no Direct3D 9 device): reload at once; past MAX_RELOADS lately: stop.
+{
+  const e = env(), g = new GpuLoss(e);
+  let asked = false;
+  assert.equal(g.dropping(), false);
+  await g.lost("WebGL context", async () => (asked = true));
+  assert.equal(asked, false);
+  assert.equal(e.reloaded.length, 1);
+  assert.equal(g.dropping(), true, "no frames on the dead device while the page reloads");
+  assert.equal(e.stored.length, 1);
+  const now = Date.now();
+  const e2 = env({ reloads: [now - 1000, now - 2000, now - 3000] }), g2 = new GpuLoss(e2);
+  await g2.lost("WebGL context", async () => true);
+  assert.equal(g2.outcome, "stopped");
+}
+
+// 4b. watchWebGpu: destroy() is no crash; a crash asks for a new device (again while there's
+// none), takes one with the program's features, and watches it in turn; one without: reload on GL.
+{
+  const lostDevice = (reason) => { let lose; const d = { lost: new Promise((r) => (lose = () => r({ reason, message: "" }))) }; d.lose = lose; return d; };
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  const used = [];
+  const fresh = lostDevice("unknown");
+  const answers = [undefined, { device: fresh, features: ["texture-compression-bc"], lost: false }];
+  let asked = 0;
+  const request = async () => (asked++, answers.shift());
+  const destroyed = lostDevice("destroyed");
+  watchWebGpu(destroyed, ["texture-compression-bc"], request, () => {}, (d) => used.push(d), g, 1);
+  destroyed.lose();
+  await flush();
+  assert.equal(asked, 0, "a destroy() is not recovered");
+  assert.equal(Atomics.load(w, 0), DEVICE_OK);
+  const crashed = lostDevice("unknown");
+  watchWebGpu(crashed, ["texture-compression-bc"], request, () => {}, (d) => used.push(d), g, 1);
+  crashed.lose();
+  for (let i = 0; i < 20 && !used.length; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(used, [fresh]);
+  assert.equal(asked, 2);
+  assert.equal(Atomics.load(w, 0), DEVICE_NOT_RESET);
+  Atomics.store(w, 0, DEVICE_OK);
+  await e.advance(200);
+  // The new device is watched too; this time the adapter lacks BC.
+  const e2 = env(), g2 = new GpuLoss(e2);
+  g2.attach(word());
+  const noBc = { device: lostDevice("unknown"), features: [], lost: false };
+  const crashed2 = lostDevice("unknown");
+  watchWebGpu(crashed2, ["texture-compression-bc"], async () => noBc, () => {}, () => assert.fail("used"), g2, 1);
+  crashed2.lose();
+  for (let i = 0; i < 50 && !e2.reloaded.length; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(e2.reloaded[0]?.params, { d3d9: "gl" });
+}
+
+// 5. webgl.ts: a context lost and restored without a journal (a d3d9 program: CoreProfile turns
+// it off) tells gpuloss.ts, and forgets the lost context's objects.
+{
+  const calls = [];
+  const handlers = {};
+  const gl = new Proxy({}, {
+    get: (_, k) => (k in gl0 ? gl0[k] : (...a) => { calls.push([k, ...a]); return null; }),
+  });
+  let n = 0;
+  const gl0 = { createBuffer: () => ({ buffer: ++n }), getExtension: () => null };
+  const canvas = { getContext: () => gl, addEventListener: (k, f) => (handlers[k] = f), width: 0, height: 0, style: {} };
+  globalThis.document = { visibilityState: "visible", createElement: () => ({ style: {}, setAttribute() {} }), body: { appendChild() {} } };
+  globalThis.sessionStorage = { getItem: () => null, setItem() {} };
+  globalThis.performance ??= { now: () => Date.now() };
+  const { gpuLoss } = await import(join(dir, "gpuloss.js"));
+  const w = word();
+  gpuLoss().attach(w);
+  const { WebGL } = await import(join(dir, "webgl.js"));
+  const mem = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+  const logs = [];
+  const webgl = new WebGL(mem, canvas, (s) => logs.push(s));
+  const u = new Uint32Array(mem.buffer);
+  const run = (cmds) => { u.set(cmds, 16); webgl.run(64, cmds.length); };
+  run([100, 12, 1, 13, 0x8892, 1]); // CoreProfile; CreateBuffer(1); BindBuffer(ARRAY_BUFFER, 1)
+  assert.deepEqual(calls.at(-1), ["bindBuffer", 0x8892, { buffer: 1 }]);
+  let prevented = false;
+  handlers.webglcontextlost({ preventDefault: () => (prevented = true) });
+  assert.ok(prevented, "the context is asked back");
+  assert.equal(Atomics.load(w, 0), DEVICE_LOST);
+  handlers.webglcontextrestored();
+  await flush();
+  assert.equal(Atomics.load(w, 0), DEVICE_NOT_RESET);
+  assert.ok(!logs.some((l) => /textures are gone/.test(l)), logs.join("\n"));
+  run([13, 0x8892, 1]); // a stale handle: none (WebGL takes undefined as null), not the lost context's buffer
+  assert.equal(calls.at(-1)[2] ?? null, null);
+  run([12, 1, 13, 0x8892, 1]); // the program's rebuilt objects, numbered from the start
+  assert.deepEqual(calls.at(-1), ["bindBuffer", 0x8892, { buffer: 2 }]);
+}
+console.log("gpuloss_test: ok");
+process.exit(0);
