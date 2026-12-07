@@ -266,3 +266,16 @@ fn coverage_mark_inside_a_self_loop() {
         "the coverage mark is outside the block's loop:\n{text}"
     );
 }
+
+#[test]
+fn fnstsw_top_with_static_stack() {
+    // fnstsw ax with the x87 stack in locals (depth 1): TOP is ctx's entry top less the depth,
+    // not 0 (a real x87 with one value pushed on an empty stack reads TOP = 7).
+    let s = gen32_fpu(&[0xdf, 0xe0], Some(1));
+    assert!(
+        s.contains("ctx.cpu.fpu.cc") && s.contains("wrapping_sub(1)") && s.contains("<< 11"),
+        "{s}"
+    );
+    // Dynamic stack: the runtime's status word, which includes TOP.
+    assert!(gen32_fpu(&[0xdf, 0xe0], None).contains("ctx.cpu.fpu.status()"));
+}

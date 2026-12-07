@@ -427,7 +427,16 @@ impl<'a> CodeGen<'a> {
 
             Fnstsw => {
                 assert_eq!(instr.op_count(), 1);
-                self.line(self.set_op(instr, 0, "ctx.cpu.fpu.status()".into()));
+                // With the stack mapped to locals, ctx's stack top is the function's entry one:
+                // TOP (bits 11-13) is that less the static depth here, as the status word reads
+                // it on the real x87 (the condition codes are the local fcc).
+                let status = match self.fpu_depth.get() {
+                    Some(d) => format!(
+                        "(ctx.cpu.fpu.cc | (((ctx.cpu.fpu.st_top as u16).wrapping_sub({d}) & 7) << 11))"
+                    ),
+                    None => "ctx.cpu.fpu.status()".into(),
+                };
+                self.line(self.set_op(instr, 0, status));
             }
 
             // We don't model FPU exceptions, so clearing them is a no-op.
