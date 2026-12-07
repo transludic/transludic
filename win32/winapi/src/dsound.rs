@@ -445,6 +445,11 @@ impl Buffer {
                 // mixer, every block landed in what the mixer had already read: Deus Ex's
                 // conversation speech (streamed MP3) was heard only in 17-40 ms bursts, when the
                 // host queue ran low.
+                // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCurrentPosition reports
+                // sec_playpos, which mixer.c cp_fields sets to where the mixer's last chunk began:
+                // one mixing period behind the write cursor, never the device's queue behind
+                // that. We differ only in still reporting what is heard for one-shots (unchanged
+                // here) and in capping at PLAY_LAG_MS rather than one period.
                 behind = behind
                     .min(frames / 8.0)
                     .min(self.format.rate as f64 * PLAY_LAG_MS / 1000.0);
