@@ -36,7 +36,7 @@ export const BUILD = import.meta.env.VITE_THESEUS_BUILD ?? "";
  * crash and error reports from every visitor who hasn't opted out, frame statistics from a
  * fraction of sessions (TELEMETRY_FRAMES). Empty: no telemetry. The dev server's ?telemetry
  * posts to its own /__telemetry instead, as before (host.ts). */
-export const TELEMETRY_URL = HOSTED ? (base(import.meta.env.VITE_THESEUS_TELEMETRY_URL) ?? "") : "";
+export const TELEMETRY_URL = HOSTED && import.meta.env.VITE_THESEUS_TELEMETRY_URL ? (base(import.meta.env.VITE_THESEUS_TELEMETRY_URL) ?? "") : "";
 /** The fraction of hosted sessions that also send frame statistics, marks and the program's log
  * (0 to 1; default 0.1). */
 export const TELEMETRY_FRAMES = Number(import.meta.env.VITE_THESEUS_TELEMETRY_FRAMES ?? "0.1");
@@ -49,8 +49,8 @@ export const COVERAGE_GAMES = HOSTED && TELEMETRY_URL ? (import.meta.env.VITE_TH
 export const COVERAGE_PERCENT = Number(import.meta.env.VITE_THESEUS_COV_PERCENT ?? "0");
 /** The variant's modules' build id (the hash of its wasm), naming its merged coverage. */
 export const COVERAGE_BUILD = import.meta.env.VITE_THESEUS_COV_BUILD ?? "";
-const COV_EXE_BASE = base(import.meta.env.VITE_THESEUS_COV_EXE);
-const COV_WASM_BASE = base(import.meta.env.VITE_THESEUS_COV_WASM);
+const COV_EXE_BASE = base(import.meta.env.VITE_THESEUS_COV_EXE || undefined);
+const COV_WASM_BASE = base(import.meta.env.VITE_THESEUS_COV_WASM || undefined);
 
 /** Which build of the program this page (or worker) runs: "" the usual one, "cov" the coverage
  * variant. Set once by the page when it picks (host.ts), and by each worker from its start
