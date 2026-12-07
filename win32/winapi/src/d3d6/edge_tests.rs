@@ -66,3 +66,29 @@ fn put_pixel_24bit_writes_three_bytes() {
     put_pixel(&mut ctx, 0x2000, 3, 0x0012_3456);
     assert_eq!(ctx.memory[0x2000..][..4], [0x56, 0x34, 0x12, 0xaa]);
 }
+
+/// A render target's shadow (what Unlock compares with) is copied whole only when the guest
+/// pixels changed outside a Lock, not at every Lock: Locks in a row (the Dark Engine's cursor
+/// draws into the front buffer) cost a comparison, and Unlock finds the rows that changed and
+/// takes just those.
+#[test]
+fn shadow_copies_once_and_finds_changed_rows() {
+    let (pitch, height) = (8usize, 4u32);
+    let mut px = vec![0u8; pitch * height as usize];
+    let mut sh = Shadow::default();
+    assert!(sh.begin(0x1000, &px), "first Lock copies");
+    assert_eq!(sh.end(&px, height), None, "nothing written");
+    assert!(!sh.begin(0x1000, &px), "unchanged since: no copy");
+    px[pitch + 3] = 7;
+    px[2 * pitch] = 9;
+    assert_eq!(sh.end(&px, height), Some((1, 2)));
+    assert!(!sh.begin(0x1000, &px));
+    assert_eq!(sh.end(&px, height), None, "the changed rows were taken");
+    // A Lock of rows 3..=3: taken without comparing.
+    px[3 * pitch + 1] = 5;
+    sh.take_rows(&px, height, (3, 3));
+    assert_eq!(sh.end(&px, height), None);
+    // Changed outside a Lock: copied again.
+    sh.valid = false;
+    assert!(sh.begin(0x1000, &px));
+}
