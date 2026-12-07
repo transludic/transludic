@@ -646,15 +646,25 @@ class MessageQueue implements PadSink {
     };
     window.addEventListener("keydown", key);
     window.addEventListener("keyup", key);
+    // The page shown or focused again after it was hidden or lost focus: the program hears it
+    // is the active application again (user32: WM_ACTIVATEAPP, WM_ACTIVATE, WM_SETFOCUS), once.
+    // A program that went inactive on some other message stops drawing until then (Halo, back
+    // at its menu on a MacBook, 2026-12-06). Coming back is both a focus and a
+    // visibilitychange: only the first posts it.
+    let deactivated = false;
     window.addEventListener("blur", () => {
       for (const code of this.held) this.enqueue(new KeyboardEvent("keyup", { code }));
       this.held.clear();
+      deactivated = true;
     });
-    // The page shown or focused again: the program hears it is the active application again
-    // (user32: WM_ACTIVATEAPP, WM_ACTIVATE, WM_SETFOCUS). A program that went inactive on some
-    // other message stops drawing until then (Halo, back at its menu on a MacBook, 2026-12-06).
     const activate = () => {
-      if (document.visibilityState === "visible") this.enqueue(new CustomEvent("activate"));
+      if (document.visibilityState !== "visible") {
+        deactivated = true;
+        return;
+      }
+      if (!deactivated) return;
+      deactivated = false;
+      this.enqueue(new CustomEvent("activate"));
     };
     window.addEventListener("focus", activate);
     document.addEventListener("visibilitychange", activate);
