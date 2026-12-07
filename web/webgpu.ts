@@ -730,7 +730,7 @@ export class WebGPUPlayer {
         break;
       }
       case 7: // sampler
-        o = dev.createSampler({ magFilter: d.mag, minFilter: d.min, mipmapFilter: d.mip, addressModeU: d.u, addressModeV: d.v, addressModeW: d.w, lodMinClamp: d.lodMin, lodMaxClamp: d.lodMax });
+        o = dev.createSampler({ magFilter: d.mag, minFilter: d.min, mipmapFilter: d.mip, addressModeU: d.u, addressModeV: d.v, addressModeW: d.w, lodMinClamp: d.lodMin, lodMaxClamp: d.lodMax, maxAnisotropy: d.aniso ?? 1 });
         break;
       case 8: { // bind group
         const GPUBufferC = (globalThis as any).GPUBuffer;

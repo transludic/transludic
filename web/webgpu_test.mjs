@@ -269,6 +269,18 @@ await test("the device's features name the player's instancing (theseus-instanci
   assert(!asked.includes("theseus-instancing"), "not a WebGPU feature");
 });
 
+await test("a sampler's \"aniso\" is its maxAnisotropy; 1 without", () => {
+  const { memory, dev, player } = setup();
+  const made = [];
+  dev.createSampler = (d) => (made.push(d), { d });
+  const base = { mag: "linear", min: "linear", mip: "linear", u: "repeat", v: "repeat", w: "repeat", lodMin: 0, lodMax: 32 };
+  const r = new Rec();
+  r.create(30, 7, { ...base, aniso: 8 });
+  r.create(31, 7, base);
+  play(player, memory, r);
+  assert(made.at(-2).maxAnisotropy === 8 && made.at(-1).maxAnisotropy === 1, JSON.stringify(made.map((d) => d.maxAnisotropy)));
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);
