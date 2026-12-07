@@ -262,6 +262,21 @@ fn first_vertex(start: i32, first: u64, indexed: bool) -> u64 {
     }
 }
 
+/// A vertex stream's bytes re-strided to `to` bytes a vertex (WebGPU wants strides that are a
+/// multiple of 4; Direct3D allows any, MaxStreamStride 255): each vertex's `from` bytes, then
+/// zeros.
+fn restride(bytes: &[u8], from: u32, to: u32) -> Vec<u8> {
+    if from == 0 || from == to {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len() / from as usize * to as usize + to as usize);
+    for v in bytes.chunks(from as usize) {
+        out.extend_from_slice(v);
+        out.resize(out.len() + (to as usize - v.len()), 0);
+    }
+    out
+}
+
 /// A shader's sampler types from its dcls: 0 2D, 1 cube, 2 volume.
 fn sampler_types(sh: &shader::Shader) -> [u8; 16] {
     let mut tex_types = [0; 16];
@@ -1565,11 +1580,10 @@ impl Gpu {
             };
             strides.push(stride);
         }
-        if strides.iter().any(|s| s % 4 != 0) {
-            self.core
-                .warn_once(format!("vertex stride not a multiple of 4: {strides:?}"));
-            return;
-        }
+        // Streams whose stride isn't a multiple of 4 go through the scratch buffer re-strided
+        // (`restride`); the pipeline reads them at the padded stride.
+        let restrided = strides.iter().any(|s| s % 4 != 0);
+        let pad = |s: u32| s.div_ceil(4) * 4;
         let mut attrs: Vec<Attr> = Vec::new();
         for &(loc, e) in &locations {
             let slot = streams.iter().position(|&s| s == e.stream).unwrap() as u8;
@@ -1592,6 +1606,7 @@ impl Gpu {
         let direct = d.up.is_none()
             && d.up_indices.is_none()
             && !fan
+            && !restrided
             && streams.iter().all(|s| {
                 st.streams
                     .get(s)
@@ -1704,7 +1719,7 @@ impl Gpu {
                 if start + len > mem_len {
                     return;
                 }
-                let bytes = ctx.memory.bytes[start..][..len].to_vec();
+                let bytes = restride(&ctx.memory.bytes[start..][..len], stride, pad(stride));
                 let Some(at) = self.core.scratch(&bytes, 4) else {
                     return;
                 };
@@ -1752,7 +1767,7 @@ impl Gpu {
         let pk = PipeKey {
             vs: vs_h,
             ps: ps_h,
-            strides,
+            strides: strides.iter().map(|&s| pad(s)).collect(),
             attrs,
             topology,
             strip_index: if is_indexed { strip_index } else { 0 },
@@ -2613,6 +2628,18 @@ mod tests {
         assert_eq!(first_vertex(-100, 50, true), 0);
         assert_eq!(first_vertex(20, 5, true), 25);
         assert_eq!(first_vertex(0, 7, false), 7);
+    }
+
+    /// A stream of stride 6 is re-strided to 8: each vertex's bytes, then zeros.
+    #[test]
+    fn restride_pads_vertices() {
+        let v: Vec<u8> = (1..=12).collect();
+        assert_eq!(
+            restride(&v, 6, 8),
+            [1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0]
+        );
+        assert_eq!(restride(&v, 4, 4), v);
+        assert_eq!(restride(&v, 0, 0), v);
     }
 
     /// Against an X8R8G8B8 target, the destination's alpha is 1: DESTALPHA blends as ONE,
