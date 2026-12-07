@@ -482,7 +482,8 @@ impl Buffer {
             // the write cursor is the play cursor. Wine: dlls/dsound/buffer.c
             // IDirectSoundBufferImpl_Stop (sec_mixpos = sec_playpos) and mixer.c cp_fields (at
             // a one-shot's end ipos = 0, then sec_playpos = sec_mixpos).
-            return (play * frame_bytes, play * frame_bytes);
+            let at = play.wrapping_mul(frame_bytes);
+            return (at, at);
         }
         (play * frame_bytes, read as u32 * frame_bytes)
     }
@@ -1439,8 +1440,8 @@ pub mod IDirectSound {
             dwMaxHwMixingAllBuffers: 1,
             dwMaxHwMixingStaticBuffers: 1,
             dwMaxHwMixingStreamingBuffers: 1,
-            dwReserved1: ctx.memory.read::<u32>(lpDSCaps + 88),
-            dwReserved2: ctx.memory.read::<u32>(lpDSCaps + 92),
+            dwReserved1: ctx.memory.read::<u32>(lpDSCaps.wrapping_add(88)),
+            dwReserved2: ctx.memory.read::<u32>(lpDSCaps.wrapping_add(92)),
             ..Default::default()
         };
         ctx.memory.write(lpDSCaps, caps);
