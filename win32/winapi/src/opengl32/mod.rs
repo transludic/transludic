@@ -642,6 +642,7 @@ pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
 #[win32_derive::dllexport]
 pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
     crate::opengl32_core::make_current(hglrc);
+    crate::gl::make_current(hglrc == HGLRC);
     STATE.lock().unwrap().dc = if hglrc == 0 { 0 } else { hdc };
     true
 }

@@ -1060,11 +1060,14 @@ impl Front {
                 .iter()
                 .any(|f| (0x8001..=0x8004).contains(f))
         {
+            // The pass's blend key: a number per run of the same color (a hash of the color
+            // could match another).
+            let c = bits4(self.st.blend_color);
+            if self.blend_sent.0 != c {
+                self.blend_sent = (c, self.blend_sent.1.wrapping_add(1));
+            }
+            let key = self.blend_sent.1;
             let c = self.st.blend_color;
-            let key = c[0].to_bits()
-                ^ c[1].to_bits().rotate_left(8)
-                ^ c[2].to_bits().rotate_left(16)
-                ^ c[3].to_bits().rotate_left(24);
             if self.core.cur.blend != Some(key) {
                 self.core.emit(Op::BlendConstant, &bits4(c));
                 self.core.cur.blend = Some(key);

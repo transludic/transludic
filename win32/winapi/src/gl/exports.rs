@@ -190,7 +190,32 @@ pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
 }
 
 pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
-    with(|f| get(f, cap).map_or(0, |v| (v[0] != 0.0) as u32)).unwrap_or(0)
+    with(|f| is_cap(f, cap)).unwrap_or(false) as u32
+}
+
+/// glIsEnabled: the enables set_cap keeps, and the client arrays.
+fn is_cap(f: &mut Front, cap: u32) -> bool {
+    let st = &mut f.st;
+    let u = st.active;
+    match cap {
+        0x0BE2 => st.blend,
+        0x0B71 => st.depth_test,
+        0x0B44 => st.cull,
+        0x0BC0 => st.alpha_test,
+        0x0C11 => st.scissor_test,
+        0x0B90 => st.stencil_test,
+        0x8910 => st.stencil_two_side,
+        0x8037 => st.offset_fill,
+        0x8620 => st.vertex_program,
+        0x8804 => st.fragment_program,
+        0x8890 => st.depth_bounds_test,
+        e::TEXTURE_2D => st.units[u].enabled[0],
+        e::TEXTURE_CUBE_MAP => st.units[u].enabled[1],
+        e::TEXTURE_3D => st.units[u].enabled[2],
+        0x0C60..=0x0C63 => st.units[u].texgen[(cap - 0x0C60) as usize].enabled,
+        0x8074..=0x8078 => client_array(st, cap).is_some_and(|a| a.enabled),
+        _ => st.other_caps.contains(&cap),
+    }
 }
 
 // ---- Enables.
@@ -214,8 +239,15 @@ fn set_cap(f: &mut Front, cap: u32, on: bool) {
         e::TEXTURE_CUBE_MAP => st.units[u].enabled[1] = on,
         e::TEXTURE_3D => st.units[u].enabled[2] = on,
         0x0C60..=0x0C63 => st.units[u].texgen[(cap - 0x0C60) as usize].enabled = on,
-        // Lighting, fog, dither, smoothing, clip planes, normalize...: not modelled.
-        _ => {}
+        // Lighting, fog, dither, smoothing, clip planes, normalize...: not modelled, but kept
+        // for glIsEnabled.
+        _ => {
+            if on {
+                st.other_caps.insert(cap);
+            } else {
+                st.other_caps.remove(&cap);
+            }
+        }
     }
 }
 

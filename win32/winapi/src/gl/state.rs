@@ -272,6 +272,8 @@ pub struct GlState {
     pub vertex_program: bool,
     pub fragment_program: bool,
     pub depth_bounds_test: bool,
+    /// The enables not modelled (lighting, fog, dither, ...), for glIsEnabled.
+    pub other_caps: std::collections::HashSet<u32>,
     // State.
     pub blend_src: [u32; 2],
     pub blend_dst: [u32; 2],
@@ -353,6 +355,7 @@ impl GlState {
             offset: [0.0, 0.0],
             stencil: [StencilFace::default(); 2],
             stencil_face: 0,
+            other_caps: [0x0BD0, 0x809D].into(), // DITHER and MULTISAMPLE start enabled
             viewport: [0, 0, w as i32, h as i32],
             scissor: [0, 0, w as i32, h as i32],
             clear_color: [0.0; 4],

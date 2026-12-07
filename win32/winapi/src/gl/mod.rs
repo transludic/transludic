@@ -280,11 +280,16 @@ pub struct Front {
     buffers: HashMap<u32, Buffer>,
     programs: HashMap<u32, Prog>,
     next_name: u32,
+    /// The versions glProgramStringARB hands out, unique for the front end's life: a program
+    /// deleted and specified again under its name never meets its old modules.
+    prog_versions: u32,
     modules: HashMap<ModKey, Module>,
     pipelines: HashMap<PipeKey, H>,
     samplers: HashMap<[u32; 8], H>,
     dummies: [(H, H); DUMMY_DIMS],
     bc: bool,
+    /// The last blend constant and its number (draw.rs's blend key).
+    blend_sent: ([u32; 4], u32),
     pub error: u32,
     pub prog_error: (i32, String),
     pub frames: u64,
@@ -316,12 +321,17 @@ pub fn wanted() -> bool {
 
 pub fn create(w: u32, h: u32) {
     let mut f = FRONT.lock().unwrap();
-    // A context for a window of another size (id Tech 4 makes one for a throwaway window first,
-    // then the real one): a new front end, as a new context shares nothing with the old.
-    if f.as_ref().is_none_or(|f| f.size() != (w, h)) {
-        *f = Some(Front::new(w, h));
+    match f.as_mut() {
+        None => *f = Some(Front::new(w, h)),
+        Some(f) if f.size() != (w, h) => f.reset(w, h),
+        Some(_) => {}
     }
-    ACTIVE.with(|a| a.set(true));
+}
+
+/// wglMakeCurrent: the compatibility front end is current on this thread with its context.
+pub fn make_current(current: bool) {
+    let current = current && FRONT.lock().unwrap().is_some();
+    ACTIVE.with(|a| a.set(current));
 }
 
 pub fn with<R>(f: impl FnOnce(&mut Front) -> R) -> Option<R> {
@@ -340,10 +350,10 @@ fn tex_json(w: u32, h: u32, d: u32, levels: u32, format: &str, usage: u32, label
 }
 
 impl Front {
-    fn new(w: u32, h: u32) -> Front {
-        let mut core = Core::new(w, h);
+    /// The back buffer, depth-stencil buffer and present target at w x h: (texture, view) each.
+    fn targets(core: &mut Core, w: u32, h: u32) -> [(H, H); 3] {
         let rt = TEX_USAGE_RENDER | TEX_USAGE_BINDING | TEX_USAGE_COPY_SRC | TEX_USAGE_COPY_DST;
-        let mut target = |format: &str, usage: u32, label: &str| {
+        let target = |format: &str, usage: u32, label: &str| {
             let t = core
                 .rec
                 .create(K::Texture, &tex_json(w, h, 1, 1, format, usage, label));
@@ -353,9 +363,16 @@ impl Front {
             );
             (t, v)
         };
-        let back = target("rgba8unorm", rt, "gl back buffer");
-        let depth = target("depth24plus-stencil8", TEX_USAGE_RENDER, "gl depth stencil");
-        let present = target("rgba8unorm", rt, "gl present");
+        [
+            target("rgba8unorm", rt, "gl back buffer"),
+            target("depth24plus-stencil8", TEX_USAGE_RENDER, "gl depth stencil"),
+            target("rgba8unorm", rt, "gl present"),
+        ]
+    }
+
+    fn new(w: u32, h: u32) -> Front {
+        let mut core = Core::new(w, h);
+        let [back, depth, present] = Front::targets(&mut core, w, h);
         // White 1x1 textures for units sampled with nothing usable bound.
         let mut dummies = [(0, 0); DUMMY_DIMS];
         for (i, (dim, layers, vdim)) in [("2d", 1, "2d"), ("2d", 6, "cube"), ("3d", 1, "3d")]
@@ -406,11 +423,13 @@ impl Front {
             buffers: HashMap::new(),
             programs: HashMap::new(),
             next_name: 1,
+            prog_versions: 0,
             modules: HashMap::new(),
             pipelines: HashMap::new(),
             samplers: HashMap::new(),
             dummies,
             bc,
+            blend_sent: ([0; 4], 0),
             error: 0,
             prog_error: (-1, String::new()),
             frames: 0,
@@ -781,6 +800,12 @@ impl Front {
         } else {
             0
         };
+        // The region must lie inside a level the texture has (offsets come as signed ints).
+        let (lw, lh) = ((t.w >> level.min(31)).max(1), (t.h >> level.min(31)).max(1));
+        if level >= t.levels || x as u64 + w as u64 > lw as u64 || y as u64 + h as u64 > lh as u64 {
+            self.set_error(0x0501); // INVALID_VALUE
+            return;
+        }
         if w == 0 || h == 0 || pixels == 0 {
             return;
         }
@@ -894,9 +919,12 @@ impl Front {
         } else {
             0
         };
-        // Inside both.
+        // Inside both: source pixels left of or below the framebuffer aren't copied, and the
+        // destination moves past them by as much.
         let (x0, y0) = (x.max(0) as u32, y.max(0) as u32);
-        let (dx, dy) = (xoff + x0 - x.max(0) as u32, yoff + y0 - y.max(0) as u32);
+        let (sx, sy) = (x.min(0).unsigned_abs(), y.min(0).unsigned_abs());
+        let (dx, dy) = (xoff.saturating_add(sx), yoff.saturating_add(sy));
+        let (w, h) = (w.saturating_sub(sx), h.saturating_sub(sy));
         let w = w
             .min(self.w.saturating_sub(x0))
             .min(((t.w >> level).max(1)).saturating_sub(dx));
@@ -1118,7 +1146,8 @@ impl Front {
             local: vec![[0.0; 4]; 256],
         });
         p.target = target;
-        p.version += 1;
+        self.prog_versions += 1;
+        p.version = self.prog_versions;
         match arb::parse(text) {
             Ok(prog) => {
                 let want = if target == e::VERTEX_PROGRAM {
@@ -1184,7 +1213,12 @@ impl Front {
         if mask & 0x100 != 0 && self.st.depth_mask {
             flags |= 2;
         }
-        if mask & 0x400 != 0 {
+        // The front face's write mask applies (a partial one can't be kept by a clear).
+        let smask = self.st.stencil[0].write_mask & 0xff;
+        if mask & 0x400 != 0 && smask != 0 {
+            if smask != 0xff {
+                self.warn("glClear with a partial stencil mask: all bits cleared".into());
+            }
             flags |= 4;
         }
         if flags == 0 {
@@ -1289,6 +1323,46 @@ impl Front {
 
     pub fn size(&self) -> (u32, u32) {
         (self.w, self.h)
+    }
+
+    /// A new context at w x h (id Tech 4 makes one for a throwaway window first, then the real
+    /// one; vid_restart and resolution changes make another): it shares nothing with the old,
+    /// so the old one's objects go. The recorder (its handles and its double buffer, which the
+    /// page may still be reading) and what isn't per context (samplers, layouts, the dummy
+    /// textures, group 0) carry on.
+    fn reset(&mut self, w: u32, h: u32) {
+        self.core.flush_run();
+        let mut gone: Vec<H> = Vec::new();
+        for t in self.textures.values() {
+            if let Some((tex, view)) = t.gpu {
+                gone.extend([view, tex]);
+            }
+        }
+        gone.extend(self.buffers.values().filter_map(|b| b.gpu));
+        gone.extend(self.core.bind_groups.drain().map(|(_, b)| b));
+        gone.extend(self.pipelines.drain().map(|(_, p)| p));
+        gone.extend(self.modules.drain().map(|(_, m)| m.h));
+        for (t, v) in [self.back, self.depth, self.present] {
+            gone.extend([v, t]);
+        }
+        for h in gone {
+            self.core.emit(Op::Destroy, &[h]);
+        }
+        self.textures.clear();
+        self.buffers.clear();
+        self.programs.clear();
+        self.core.cur = Default::default();
+        self.core.drawn.clear();
+        self.core.used_tex.clear();
+        self.core.rec.call(Op::Canvas, &[w, h, 1]);
+        [self.back, self.depth, self.present] = Front::targets(&mut self.core, w, h);
+        (self.w, self.h) = (w, h);
+        self.st = GlState::new(w, h);
+        self.next_name = 1;
+        self.error = 0;
+        self.prog_error = (-1, String::new());
+        self.imm = None;
+        log::info!("OpenGL (compat on WebGPU): a new context at {w}x{h}");
     }
 
     /// glGetTexLevelParameteriv.
