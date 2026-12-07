@@ -247,6 +247,7 @@ class MessageQueue implements PadSink {
             this.touch(() => this.look(dx, dy), 0);
             return;
           }
+          if (this.tapSelect) return;
           this.touch(() => this.pointerTo(x, y, false), 0);
         } else {
           // A mouse or trackpad: the game's cursor follows the pointer exactly (a 3D view
@@ -281,10 +282,12 @@ class MessageQueue implements PadSink {
         this.disarm(tap);
         if (tap.held) {
           this.touch(() => this.touchButton(false), 0);
+          if (this.tapSelect && this.touchLook === undefined) this.park();
         } else if (!tap.moved || tap.hover) {
           // A tap: a click where the cursor already is, down and up a frame or more apart.
           this.touch(() => this.touchButton(true, button), 0);
           this.touch(() => this.touchButton(false, button), TOUCH_STEP_MS, true);
+          if (this.tapSelect && this.touchLook === undefined) this.park();
         } else {
           return;
         }
@@ -342,6 +345,14 @@ class MessageQueue implements PadSink {
 
   /** Put the game's cursor at canvas pixel (x, y): user32 drives a cursor the game draws itself
    * there (host::Message::MouseTo); `home` re-finds it first. */
+  /** The game's cursor to the bottom-right corner (tapSelect), a few of its reads after the click
+   * so the click is taken where the tap was. */
+  private park() {
+    this.touch(() => {
+      const [w, h] = this.canvas ? gameSize(this.canvas) : [640, 480];
+      this.pointerTo(w - 1, h - 1, false);
+    }, 200);
+  }
   private pointerTo(x: number, y: number, home: boolean) {
     this.enqueue(new CustomEvent("pointerto", { detail: [x, y, home ? 1 : 0] }));
   }
@@ -433,6 +444,12 @@ class MessageQueue implements PadSink {
   /** A finger that moves holds the left button from where it landed (Program.dragPresses), so a
    * drag drags at once (a strategy game's selection box) instead of only moving the cursor. */
   dragPresses = false;
+  /** Touch selects (Program.tapSelect): a tap warps the game's cursor under the finger and clicks
+   * there; a finger that moves doesn't steer it (outside Play mode's looking); and after each tap
+   * the cursor is parked in the bottom-right corner, its arrow off the screen. For a game whose
+   * menus are made for a mouse cursor it draws itself (Halo): on a phone a cursor to steer is
+   * worse than none. */
+  tapSelect = false;
   /** Two fingers scroll (Program.twoFingerScroll), the map following them as on a touch map
    * (fingers moving left show what lies to the right): the game's cursor waits on the screen's
    * edge on that side, where games of the time scroll (Red Alert: only on the edge pixel, and not
@@ -1525,6 +1542,8 @@ type Program = {
   holdRight?: "now" | "lift";
   /** The same as holdRight: "lift", as an older program.json says it (WC2R's). */
   holdOrders?: boolean;
+  /** On touch, menus are tap-to-select (see MessageQueue.tapSelect). */
+  tapSelect?: boolean;
   twoFingerScroll?: boolean;
   /** Its build may split DLLs' code into modules of their own (build-wasm.sh): look for
    * `<name>.split.json` beside its module (none: one module). */
@@ -1637,7 +1656,11 @@ const PROGRAMS = new Map<string, Program>([
     // 0x4D610000 folds into it. The maximum is what JavaScriptCore reserves. (HALO_GUEST=1280m
     // builds a 1280 MB guest instead: then [1344, 1536].)
     memory: [576, 1024],
+    // Its menus are tapped (touchui.ts): the cursor it draws from DirectInput's motion is warped
+    // under the finger, through its acceleration (THESEUS_DINPUT_ACCEL, user32 cursor_to).
+    tapSelect: true,
     env: [
+      ["THESEUS_DINPUT_ACCEL", "0.05"],
       ["THESEUS_CMDLINE", "C:\\HaloTrial\\halo.exe -window -novideo"],
       ["THESEUS_CWD", "C:\\HaloTrial"],
       ["THESEUS_REGISTRY", "C:\\HaloTrial\\registry.txt"],
@@ -1918,6 +1941,7 @@ async function main() {
   });
   new Gamepads(layoutFor(name), host.messageQueue);
   host.messageQueue.dragPresses = program.dragPresses ?? false;
+  host.messageQueue.tapSelect = program.tapSelect ?? false;
   host.messageQueue.twoFingerScroll = program.twoFingerScroll ?? false;
   host.messageQueue.scrollKeys = program.scrollKeys;
   host.messageQueue.scrollView = program.scrollView ?? false;
