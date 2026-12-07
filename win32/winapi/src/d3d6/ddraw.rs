@@ -885,13 +885,10 @@ fn write_caps(ctx: &mut Context, s: &Surf, caps: u32) {
         return;
     }
     if s.ifaces & IFACE_V4 != 0 {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            log::warn!(
-                "d3d6: faked: GetCaps of a surface held as both IDirectDrawSurface and \
-                 IDirectDrawSurface4 writes only a DDSCAPS (no dwCaps2)"
-            )
-        });
+        crate::faked::faked!(
+            "d3d6",
+            "GetCaps of a surface held as both IDirectDrawSurface and IDirectDrawSurface4: a DDSCAPS only (no dwCaps2)"
+        );
     }
     ctx.memory.write::<u32>(caps, s.caps);
 }
