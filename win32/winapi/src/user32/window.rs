@@ -187,6 +187,17 @@ pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height
     window.show_pixels(ctx);
 }
 
+/// The scripted wait's pixel (`script::pixel_wanted`) in a presented frame.
+fn probe_pixel(pixels: &[u8], width: u32, height: u32, (x, y): (u32, u32)) {
+    if x >= width || y >= height {
+        return;
+    }
+    let i = (y * width + x) as usize * 4;
+    if let Some(p) = pixels.get(i..i + 3) {
+        super::script::pixel_seen(u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]));
+    }
+}
+
 /// THESEUS_SHOT_DIR=<dir> (native runs): write every THESEUS_SHOT_EVERY-th presented frame
 /// (default 250) to <dir>/frame-NNNNN.ppm, for looking at headless runs.
 /// `rgba` is only called for a frame that is dumped (8-bit surfaces reach the host as indices).
@@ -197,19 +208,23 @@ pub(crate) fn dump_frame<'a>(
 ) {
     use std::sync::atomic::Ordering;
     let n = super::script::FRAMES.fetch_add(1, Ordering::Relaxed);
+    // A scripted step waiting for a pixel (THESEUS_INPUT until/tapuntil, or a bot step's
+    // input) looks at every other frame.
+    let probe = super::script::pixel_wanted().filter(|_| n % 2 == 0);
     // The test bots (bot.rs) count frames here and look at the ones that end a step.
     if crate::bot::on() {
-        if crate::bot::wants_frame() {
+        let wanted = crate::bot::wants_frame();
+        if wanted || probe.is_some() {
             let pixels = rgba();
-            crate::bot::frame(width, height, pixels.as_deref());
+            if let (Some(px), Some(at)) = (pixels.as_deref(), probe) {
+                probe_pixel(px, width, height, at);
+            }
+            crate::bot::frame(width, height, pixels.as_deref().filter(|_| wanted));
         } else {
             crate::bot::frame(width, height, None);
         }
         return;
     }
-    // A scripted step waiting for a pixel (THESEUS_INPUT until/tapuntil) looks at every other
-    // frame.
-    let probe = super::script::pixel_wanted().filter(|_| n % 2 == 0);
     let dir = std::env::var("THESEUS_SHOT_DIR").ok();
     let every = std::env::var("THESEUS_SHOT_EVERY")
         .ok()
@@ -236,13 +251,8 @@ pub(crate) fn dump_frame<'a>(
             log::warn!("frame {n}: {}% near-white", white * 100 / total);
         }
     }
-    if let Some((x, y)) = probe.filter(|&(x, y)| x < width && y < height) {
-        let i = (y * width + x) as usize * 4;
-        if let Some(p) = pixels.get(i..i + 3) {
-            super::script::pixel_seen(
-                u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]),
-            );
-        }
+    if let Some(at) = probe {
+        probe_pixel(&pixels, width, height, at);
     }
     let Some(dir) = dir.filter(|_| shot) else {
         return;

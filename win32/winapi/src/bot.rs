@@ -70,7 +70,12 @@ pub fn draws_skipped() -> bool {
 fn update_skip(frames_left: u32, shot: bool) {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var("THESEUS_BOT_DRAWS").as_deref() == Ok("all"));
-    SKIP_DRAWS.store(!all && frames_left > 2 && !shot, Ordering::Relaxed);
+    // A scripted wait for a pixel (until/tapuntil) looks at frames the step doesn't end with.
+    let probing = crate::user32::script::pixel_wanted().is_some();
+    SKIP_DRAWS.store(
+        !all && frames_left > 2 && !shot && !probing,
+        Ordering::Relaxed,
+    );
 }
 
 struct Bot {
@@ -981,6 +986,32 @@ mod tests {
             let (report, ppm, _ctl) = controller.join().unwrap();
             assert!(report.contains("\"frames\":3"), "{report}");
             assert_eq!(ppm.last(), Some(&3), "the shot isn't the step's last frame");
+        });
+    }
+
+    /// A bot step's scripted wait for a pixel (until) completes: the frames are probed.
+    #[test]
+    fn until_sees_the_pixel() {
+        in_own_process("bot::tests::until_sees_the_pixel", || {
+            let controller = controller(|mut ctl| {
+                ctl.send("step 10 5000 until:1,0,030303");
+                ctl
+            });
+            super::init();
+            let _ctl = controller.join().unwrap();
+            let (w, h) = (4u32, 2u32);
+            for shade in 1..=6u8 {
+                crate::user32::script::due_events();
+                crate::user32::dump_frame(w, h, || {
+                    Some(std::borrow::Cow::Owned(vec![shade; (w * h * 4) as usize]))
+                });
+            }
+            crate::user32::script::due_events();
+            assert_eq!(
+                crate::user32::script::pixel_wanted(),
+                None,
+                "the until step never saw its pixel"
+            );
         });
     }
 
