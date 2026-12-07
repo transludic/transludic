@@ -268,6 +268,9 @@ pub fn wait_handles_ex(
             }
         },
     );
+    if !handles.is_empty() {
+        crate::idle::note_wait(tid, r.is_none());
+    }
     match r {
         None => {
             // A poll (a zero timeout) that finds nothing hands the turn to a thread ready to run,

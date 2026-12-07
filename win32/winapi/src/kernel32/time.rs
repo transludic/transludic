@@ -17,7 +17,7 @@ pub fn GetTickCount(_ctx: &mut Context) -> u32 {
 pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     if ctx.thread_id == 1 {
-        host::heartbeat(); // (the page's stall check: the main thread waits, not stuck)
+        crate::idle::main_heartbeat(); // (the page's stall check: the main thread waits, not stuck)
     }
     let timers = !crate::kernel32::in_critical_section();
     if dwMilliseconds == 0 {
