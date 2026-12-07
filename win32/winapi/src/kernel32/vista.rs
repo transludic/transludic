@@ -46,22 +46,59 @@ pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u3
     first
 }
 
-/// The features `ctx.cpuid_sse2()` reports (tc --sse): MMX, SSE, SSE2 and RDTSC; not SSE3 or
-/// later (the CRT's and libvpx's SSSE3+ paths stay cold), no cmpxchg8b (tc lacks it), no
-/// __fastfail (int 29h).
+/// IsProcessorFeaturePresent: what the program's own `cpuid` says, as Wine derives the
+/// features from CPUID: the runtime's cpuid (a Pentium II: FPU, TSC, MMX), or with the x64
+/// feature, which programs translated with tc --sse are built with, cpuid_sse2 (adds CX8, CMOV,
+/// FXSR, SSE, SSE2), as the interpreter's cpuid does. Two divergences from Wine, which reports
+/// both on every x86: PF_COMPARE_EXCHANGE_DOUBLE only when cpuid has CX8 (tc translates
+/// cmpxchg8b only with --sse), and no PF_FASTFAIL_AVAILABLE (int 29h isn't handled).
+// Wine: dlls/kernelbase/process.c IsProcessorFeaturePresent, dlls/ntdll/unix/system.c
+// get_cpuinfo (the features from CPUID leaf 1)
 #[win32_derive::dllexport]
-pub fn IsProcessorFeaturePresent(_ctx: &mut Context, ProcessorFeature: u32) -> bool {
-    const PF_MMX_INSTRUCTIONS_AVAILABLE: u32 = 3;
-    const PF_XMMI_INSTRUCTIONS_AVAILABLE: u32 = 6;
-    const PF_RDTSC_INSTRUCTION_AVAILABLE: u32 = 8;
-    const PF_XMMI64_INSTRUCTIONS_AVAILABLE: u32 = 10;
-    matches!(
-        ProcessorFeature,
-        PF_MMX_INSTRUCTIONS_AVAILABLE
-            | PF_XMMI_INSTRUCTIONS_AVAILABLE
-            | PF_RDTSC_INSTRUCTION_AVAILABLE
-            | PF_XMMI64_INSTRUCTIONS_AVAILABLE
-    )
+pub fn IsProcessorFeaturePresent(ctx: &mut Context, ProcessorFeature: u32) -> bool {
+    let (ecx, edx) = cpuid_leaf1(ctx);
+    let bit = |r: u32, n: u32| r & (1 << n) != 0;
+    match ProcessorFeature {
+        0 => false,                        // PF_FLOATING_POINT_PRECISION_ERRATA
+        1 => !bit(edx, 0),                 // PF_FLOATING_POINT_EMULATED
+        2 => bit(edx, 8),                  // PF_COMPARE_EXCHANGE_DOUBLE
+        3 => bit(edx, 23),                 // PF_MMX_INSTRUCTIONS_AVAILABLE
+        6 => bit(edx, 24) && bit(edx, 25), // PF_XMMI_INSTRUCTIONS_AVAILABLE (FXSR and SSE)
+        8 => bit(edx, 4),                  // PF_RDTSC_INSTRUCTION_AVAILABLE
+        9 => bit(edx, 6),                  // PF_PAE_ENABLED
+        10 => bit(edx, 26),                // PF_XMMI64_INSTRUCTIONS_AVAILABLE
+        13 => bit(ecx, 0),                 // PF_SSE3_INSTRUCTIONS_AVAILABLE
+        14 => bit(ecx, 13),                // PF_COMPARE_EXCHANGE128
+        17 => bit(ecx, 27),                // PF_XSAVE_ENABLED
+        36 => bit(ecx, 9),                 // PF_SSSE3_INSTRUCTIONS_AVAILABLE
+        37 => bit(ecx, 19),                // PF_SSE4_1_INSTRUCTIONS_AVAILABLE
+        38 => bit(ecx, 20),                // PF_SSE4_2_INSTRUCTIONS_AVAILABLE
+        39 => bit(ecx, 28),                // PF_AVX_INSTRUCTIONS_AVAILABLE
+        _ => false,
+    }
+}
+
+/// CPUID leaf 1's ecx and edx, from the cpuid the program executes (runtime ops/misc.rs).
+fn cpuid_leaf1(ctx: &mut Context) -> (u32, u32) {
+    let saved = (
+        ctx.cpu.regs.eax,
+        ctx.cpu.regs.ebx,
+        ctx.cpu.regs.ecx,
+        ctx.cpu.regs.edx,
+    );
+    ctx.cpu.regs.eax = 1;
+    #[cfg(feature = "x64")]
+    ctx.cpuid_sse2();
+    #[cfg(not(feature = "x64"))]
+    ctx.cpuid();
+    let r = (ctx.cpu.regs.ecx, ctx.cpu.regs.edx);
+    (
+        ctx.cpu.regs.eax,
+        ctx.cpu.regs.ebx,
+        ctx.cpu.regs.ecx,
+        ctx.cpu.regs.edx,
+    ) = saved;
+    r
 }
 
 #[win32_derive::dllexport]
@@ -799,5 +836,32 @@ mod tests {
                 assert_eq!(crate::kernel32::last_error(), ERROR_NOT_ENOUGH_MEMORY);
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    /// The features follow the program's cpuid (Wine derives them from CPUID too):
+    /// MMX and RDTSC always, SSE and SSE2 exactly when cpuid reports them, nothing past SSE2.
+    #[test]
+    fn processor_features_match_cpuid() {
+        let mut ctx = crate::test_util::context();
+        ctx.cpu.regs.eax = 0x1234;
+        let (_, edx) = cpuid_leaf1(&mut ctx);
+        assert_eq!(ctx.cpu.regs.eax, 0x1234, "registers restored");
+        assert!(IsProcessorFeaturePresent(&mut ctx, 3)); // MMX
+        assert!(IsProcessorFeaturePresent(&mut ctx, 8)); // RDTSC
+        assert!(!IsProcessorFeaturePresent(&mut ctx, 1)); // an FPU
+        let sse = edx & (1 << 25) != 0;
+        assert_eq!(IsProcessorFeaturePresent(&mut ctx, 6), sse);
+        assert_eq!(
+            IsProcessorFeaturePresent(&mut ctx, 10),
+            edx & (1 << 26) != 0
+        );
+        assert_eq!(sse, cfg!(feature = "x64"));
+        assert!(!IsProcessorFeaturePresent(&mut ctx, 13)); // SSE3
+        assert!(!IsProcessorFeaturePresent(&mut ctx, 23)); // PF_FASTFAIL_AVAILABLE
     }
 }
