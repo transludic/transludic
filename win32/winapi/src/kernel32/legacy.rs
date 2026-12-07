@@ -128,42 +128,6 @@ pub fn GlobalGetAtomNameA(ctx: &mut Context, nAtom: u16, lpBuffer: u32, nSize: i
 // ---- Private profiles: no .ini files exist; reads return the defaults, writes succeed.
 
 #[win32_derive::dllexport]
-pub fn GetPrivateProfileIntA(
-    _ctx: &mut Context,
-    _lpAppName: u32,
-    _lpKeyName: u32,
-    nDefault: i32,
-    _lpFileName: u32,
-) -> i32 {
-    nDefault
-}
-
-#[win32_derive::dllexport]
-pub fn GetPrivateProfileStringA(
-    ctx: &mut Context,
-    _lpAppName: u32,
-    _lpKeyName: u32,
-    lpDefault: u32,
-    lpReturnedString: u32,
-    nSize: u32,
-    _lpFileName: u32,
-) -> u32 {
-    if nSize == 0 || lpReturnedString == 0 {
-        return 0;
-    }
-    let d = if lpDefault == 0 {
-        String::new()
-    } else {
-        ctx.memory.read_str(lpDefault)
-    };
-    let d = d.trim_end();
-    let n = d.len().min(nSize as usize - 1);
-    ctx.memory[lpReturnedString..][..n].copy_from_slice(&d.as_bytes()[..n]);
-    ctx.memory.write::<u8>(lpReturnedString + n as u32, 0);
-    n as u32
-}
-
-#[win32_derive::dllexport]
 pub fn WritePrivateProfileStringA(
     _ctx: &mut Context,
     _lpAppName: u32,
@@ -287,9 +251,4 @@ pub fn EnumResourceLanguagesA(
 #[win32_derive::dllexport]
 pub fn OpenFile(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("kernel32!OpenFile", 0xffffffffu32, a0, a1, a2)
-}
-
-#[win32_derive::dllexport]
-pub fn WinExec(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!WinExec", 0x0u32, a0, a1)
 }

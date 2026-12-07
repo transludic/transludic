@@ -22,17 +22,6 @@ pub fn IsRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
 }
 
 #[win32_derive::dllexport]
-pub fn SetRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
-    let r = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    lprc.write(&mut ctx.memory, r).is_some()
-}
-
-#[win32_derive::dllexport]
 pub fn InflateRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool {
     let Some(mut r) = lprc.read(&ctx.memory) else {
         return false;
