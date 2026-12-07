@@ -791,11 +791,16 @@ fn dos_match(pattern: &str, name: &str) -> bool {
     let p = pattern.as_bytes();
     // The DOS_DOT: a "." whose rest is only wildcards can match the name's end instead.
     (0..p.len()).any(|i| {
-        p[i] == b'.'
-            && matches!(p.get(i + 1), Some(b'*' | b'?'))
-            && p[i + 1..].iter().all(|&c| c == b'*' || c == b'?')
+        let Some((head, rest)) = p.split_at_checked(i) else {
+            return false;
+        };
+        let Some((&b'.', wild)) = rest.split_first() else {
+            return false;
+        };
+        matches!(wild.first(), Some(b'*' | b'?'))
+            && wild.iter().all(|&c| c == b'*' || c == b'?')
             && !name.contains('.')
-            && wildcard_match(&p[..i], name.as_bytes())
+            && wildcard_match(head, name.as_bytes())
     })
 }
 

@@ -151,6 +151,12 @@ fn dos_match_extension_wildcards() {
         ("*.???", "README", true),
         ("a.*", "b", false),
         ("*.*", ".", true),
+        // A pattern ending in "." (no wildcard after it: no DOS_DOT), and empty ones.
+        ("New001.", "New001", false),
+        (".", "New001", false),
+        ("", "New001", false),
+        ("", "", true),
+        (".*", "", true),
     ] {
         assert_eq!(dos_match(pattern, name), want, "{pattern} vs {name}");
     }
