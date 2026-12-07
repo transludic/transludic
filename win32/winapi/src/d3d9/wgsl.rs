@@ -799,8 +799,15 @@ impl Gen<'_> {
     fn flow(&mut self, i: &Ins) -> Option<(String, i32, i32)> {
         Some(match i.op {
             op::IF => {
-                let b = self.bool_const(i.src[0].reg.num);
-                (format!("if ({b}) {{"), 0, 1)
+                // `if b#` or `if p0.c` (the predicate's first selected component, `!` negated).
+                // Wine: dlls/wined3d/glsl_shader.c shader_glsl_if (shader_glsl_generate_condition)
+                let s = i.src[0];
+                let c = if s.reg.ty == reg::PREDICATE {
+                    pred_cond(&s, 0)
+                } else {
+                    self.bool_const(s.reg.num)
+                };
+                (format!("if ({c}) {{"), 0, 1)
             }
             op::IFC => {
                 let (a, b) = (self.src(&i.src[0]), self.src(&i.src[1]));
@@ -926,6 +933,13 @@ impl Gen<'_> {
             k += 1;
         }
     }
+}
+
+/// The condition of predicate source `p`'s component for destination component `k`:
+/// `p0.<swizzle[k]>`, negated by the NOT modifier.
+fn pred_cond(p: &Src, k: usize) -> String {
+    let not = if p.modifier == srcmod::NOT { "!" } else { "" };
+    format!("{not}p0.{}", XYZW[p.swizzle[k] as usize])
 }
 
 fn cmp_op(c: u8) -> &'static str {
@@ -1680,6 +1694,38 @@ mod tests {
         assert_eq!(sampler_index(256), None);
         assert_eq!(sampler_index(20), None);
         assert_eq!(sampler_index(261), None);
+    }
+
+    /// `if p0.y` tests the predicate, not b0; `if b3` the boolean constant.
+    #[test]
+    fn if_predicate() {
+        use asm::*;
+        let sh = parse(&shader(
+            PS3,
+            &[
+                ins(
+                    op::SETP,
+                    2, // ==
+                    &[
+                        dst(reg::PREDICATE, 0, 15),
+                        src(reg::CONST, 0),
+                        src(reg::CONST, 1),
+                    ],
+                ),
+                ins(op::IF, 0, &[src_m(reg::PREDICATE, 0, 0x55, 13)]), // !p0.y
+                ins(op::MOV, 0, &[dst(reg::COLOROUT, 0, 15), src(reg::CONST, 2)]),
+                ins(op::ENDIF, 0, &[]),
+                ins(op::IF, 0, &[src(reg::CONSTBOOL, 3)]),
+                ins(op::MOV, 0, &[dst(reg::COLOROUT, 0, 15), src(reg::CONST, 3)]),
+                ins(op::ENDIF, 0, &[]),
+            ],
+        ))
+        .unwrap();
+        let t = pixel(&sh, PsKey::default()).unwrap();
+        validate(&t.wgsl);
+        let g = &t.wgsl;
+        assert!(g.contains("if (!p0.y) {"), "{g}");
+        assert!(g.contains("& 8u) != 0u)) {"), "{g}");
     }
 
     #[test]
