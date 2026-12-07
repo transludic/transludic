@@ -135,6 +135,9 @@ pub mod rs {
     pub const POINTSIZE_MIN: usize = 155;
     pub const POINTSIZE_MAX: usize = 166;
     pub const COLORWRITEENABLE: usize = 168;
+    pub const COLORWRITEENABLE1: usize = 190;
+    pub const COLORWRITEENABLE2: usize = 191;
+    pub const COLORWRITEENABLE3: usize = 192;
     pub const BLENDOP: usize = 171;
     pub const SCISSORTESTENABLE: usize = 174;
     pub const SLOPESCALEDEPTHBIAS: usize = 175;

@@ -93,6 +93,8 @@ struct Module {
     /// Pixel modules: the samplers used and their texture types.
     samplers: u16,
     tex_types: [u8; 16],
+    /// Pixel modules: the colour outputs written (wgsl::Translated::outputs).
+    outputs: u8,
     /// Translated vertex shaders: their input registers.
     inputs: Vec<(u8, u8, u8)>,
 }
@@ -111,6 +113,10 @@ struct PipeKey {
     strip_index: u8,
     state: PipelineKey,
     colors: [Option<&'static str>; 4],
+    /// Targets whose Direct3D format has no alpha (bit per target, no_alpha_target).
+    no_alpha: u8,
+    /// The pixel module's colour outputs (bit per location).
+    outputs: u8,
     depth: Option<&'static str>,
     layout: H,
 }
@@ -162,6 +168,56 @@ const CMP: [&str; 8] = [
 
 fn cmp(f: u32) -> &'static str {
     CMP[(f.clamp(1, 8) - 1) as usize]
+}
+
+/// Render target formats with no alpha in Direct3D, which WebGPU may store in a format that has
+/// one (X8R8G8B8 as bgra8unorm): blending reads their alpha as 1, whatever was written.
+fn no_alpha_target(format: u32) -> bool {
+    matches!(
+        format,
+        fmt::X8R8G8B8 | fmt::X8B8G8R8 | fmt::R8G8B8 | fmt::R5G6B5 | fmt::X1R5G5B5 | fmt::X4R4G4B4
+    )
+}
+
+/// A blend factor (D3DBLEND) as it is against a target whose alpha is 1: DESTALPHA is ONE,
+/// INVDESTALPHA ZERO, SRCALPHASAT (min(As, 1 - Ad)) ZERO.
+// Wine: dlls/wined3d/context_vk.c vk_blend_factor_from_wined3d (dst_format->alpha_size)
+fn opaque_dst_factor(b: u32) -> u32 {
+    match b {
+        7 => 2,
+        8 | 11 => 1,
+        b => b,
+    }
+}
+
+/// Target `i`'s blend (None: off) and write mask in a pipeline: Direct3D 9 has one blend state
+/// for every target, a write mask per target (COLORWRITEENABLE1-3); a target the pixel stage
+/// doesn't write gets mask 0 (WebGPU wants that), a 32-bit float target no blending (it needs a
+/// feature; CheckDeviceFormat refuses QUERY_POSTPIXELSHADER_BLENDING for them), a target without
+/// alpha DESTALPHA as ONE.
+// Wine: dlls/wined3d/stateblock.c wined3d_device_apply_stateblock (desc.rt[i]),
+// dlls/wined3d/context_vk.c wined3d_context_vk_update_blend_state
+fn target_state(
+    s: &PipelineKey,
+    i: usize,
+    format: &str,
+    no_alpha: bool,
+    outputs: u8,
+) -> (Option<pipeline::Blend>, u32) {
+    let mask = if outputs & (1 << i) != 0 {
+        (s.color_mask >> (4 * i)) as u32 & 15
+    } else {
+        0
+    };
+    let blend = s.blend.filter(|_| blendable(format)).map(|mut b| {
+        if no_alpha {
+            for f in [&mut b.src, &mut b.dst, &mut b.src_alpha, &mut b.dst_alpha] {
+                *f = opaque_dst_factor(*f);
+            }
+        }
+        b
+    });
+    (blend, mask)
 }
 
 fn blend_factor(b: u32) -> &'static str {
@@ -757,6 +813,7 @@ impl Gpu {
                         layout: t.layout,
                         samplers: 0,
                         tex_types: [0; 16],
+                        outputs: 0,
                         inputs: t.inputs,
                     },
                 )
@@ -790,6 +847,7 @@ impl Gpu {
                         layout: t.layout,
                         samplers: t.samplers,
                         tex_types,
+                        outputs: t.outputs,
                         inputs: Vec::new(),
                     },
                 )
@@ -804,6 +862,7 @@ impl Gpu {
                         layout: wgsl::Layout::default(),
                         samplers: 0,
                         tex_types: [0; 16],
+                        outputs: 0,
                         inputs: Vec::new(),
                     },
                 )
@@ -821,6 +880,7 @@ impl Gpu {
                         layout: wgsl::Layout::default(),
                         samplers: ffp_wgsl::samplers(&k),
                         tex_types,
+                        outputs: 1,
                         inputs: Vec::new(),
                     },
                 )
@@ -947,7 +1007,8 @@ impl Gpu {
                 targets.push_str("null");
                 continue;
             };
-            let blend = match s.blend.filter(|_| blendable(f) && i == 0) {
+            let (blend, mask) = target_state(s, i, f, k.no_alpha & (1 << i) != 0, k.outputs);
+            let blend = match blend {
                 Some(b) => {
                     // Min and max ignore the factors in Direct3D; WebGPU wants them one.
                     let f = |op: u32, x: u32| {
@@ -969,9 +1030,6 @@ impl Gpu {
                 }
                 None => "null".into(),
             };
-            // Only target 0 is written (the shaders have one output).
-            let mask = if i == 0 { s.color_mask as u32 } else { 0 };
-
             let _ = write!(
                 targets,
                 r#"{{"format":"{f}","blend":{blend},"mask":{mask}}}"#
@@ -1288,8 +1346,14 @@ impl Gpu {
         let Some(pm) = self.module(st, ps_key) else {
             return;
         };
-        let (ps_h, ps_size, ps_layout, samplers, tex_types) =
-            (pm.h, pm.size, pm.layout, pm.samplers, pm.tex_types);
+        let (ps_h, ps_size, ps_layout, samplers, tex_types, outputs) = (
+            pm.h,
+            pm.size,
+            pm.layout,
+            pm.samplers,
+            pm.tex_types,
+            pm.outputs,
+        );
 
         // Textures: the signature, views and samplers.
         let mut sig: Sig = Vec::new();
@@ -1586,6 +1650,15 @@ impl Gpu {
             strip_index: if is_indexed { strip_index } else { 0 },
             state,
             colors,
+            no_alpha: (0..4).fold(0u8, |m, i| {
+                let na = owners[i] != 0
+                    && st
+                        .objects
+                        .get(&owners[i])
+                        .is_some_and(|o| no_alpha_target(o.format));
+                m | (na as u8) << i
+            }),
+            outputs,
             depth: dformat,
             layout,
         };
@@ -2334,5 +2407,72 @@ impl Backend for WebGpu {
 
     fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
         gl::dump_unlocked(ctx, st, surface)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(color_mask: u16, blend: bool) -> PipelineKey {
+        PipelineKey {
+            depth: pipeline::Depth {
+                func: None,
+                write: false,
+            },
+            blend: blend.then_some(pipeline::Blend {
+                src: 7,
+                dst: 8,
+                src_alpha: 5,
+                dst_alpha: 6,
+                op: 1,
+                op_alpha: 1,
+                factor: 0,
+            }),
+            cull: 1,
+            color_mask,
+            stencil: None,
+            bias: None,
+        }
+    }
+
+    /// Each target takes its own COLORWRITEENABLE(n) mask; a target the pixel stage doesn't
+    /// write gets 0; every target shares the one blend state, but for float targets (none) and
+    /// targets without alpha (DESTALPHA as ONE).
+    #[test]
+    fn mrt_target_state() {
+        let k = key(0x8_3_1_f, true);
+        assert_eq!(target_state(&k, 0, "bgra8unorm", false, 0b1111).1, 0xf);
+        assert_eq!(target_state(&k, 1, "bgra8unorm", false, 0b1111).1, 0x1);
+        assert_eq!(target_state(&k, 2, "bgra8unorm", false, 0b1111).1, 0x3);
+        assert_eq!(target_state(&k, 3, "bgra8unorm", false, 0b1111).1, 0x8);
+        // Location 2 not written: masked.
+        assert_eq!(target_state(&k, 2, "bgra8unorm", false, 0b1011).1, 0);
+        let b = target_state(&k, 1, "rgba16float", false, 0b11).0.unwrap();
+        assert_eq!((b.src, b.dst), (7, 8));
+        let b = target_state(&k, 1, "bgra8unorm", true, 0b11).0.unwrap();
+        assert_eq!((b.src, b.dst, b.src_alpha, b.dst_alpha), (2, 1, 5, 6));
+        assert!(target_state(&k, 2, "r32float", false, 0b111).0.is_none());
+        assert!(
+            target_state(&key(0xffff, false), 0, "bgra8unorm", false, 1)
+                .0
+                .is_none()
+        );
+    }
+
+    /// Against an X8R8G8B8 target, the destination's alpha is 1: DESTALPHA blends as ONE,
+    /// INVDESTALPHA and SRCALPHASAT as ZERO; other factors don't change, nor do targets with
+    /// alpha.
+    #[test]
+    fn x8r8g8b8_target_alpha_reads_one() {
+        assert!(no_alpha_target(fmt::X8R8G8B8));
+        assert!(!no_alpha_target(fmt::A8R8G8B8));
+        assert!(!no_alpha_target(fmt::A16B16G16R16F));
+        assert_eq!(opaque_dst_factor(7), 2);
+        assert_eq!(opaque_dst_factor(8), 1);
+        assert_eq!(opaque_dst_factor(11), 1);
+        for b in [1, 2, 3, 4, 5, 6, 9, 10, 12, 13, 14, 15] {
+            assert_eq!(opaque_dst_factor(b), b);
+        }
     }
 }

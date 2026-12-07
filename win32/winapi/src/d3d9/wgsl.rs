@@ -195,6 +195,21 @@ pub struct Translated {
     pub layout: Layout,
     /// Samplers used (bit per sampler).
     pub samplers: u16,
+    /// Pixel shaders: the colour outputs written (bit n: oCn, at @location(n)); bit 0 always.
+    pub outputs: u8,
+}
+
+/// The colour outputs (oC0-oC3) a pixel shader writes, bit per output; oC0 always (shader
+/// model 1 writes r0, which goes to location 0).
+pub fn color_outputs(sh: &Shader) -> u8 {
+    if sh.version.stage != Stage::Pixel {
+        return 0;
+    }
+    sh.ins
+        .iter()
+        .filter_map(|i| i.dst)
+        .filter(|d| d.reg.ty == reg::COLOROUT)
+        .fold(1, |m, d| m | 1 << (d.reg.num & 3))
 }
 
 const XYZW: [char; 4] = ['x', 'y', 'z', 'w'];
@@ -1228,6 +1243,7 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
         inputs,
         layout: l,
         samplers: 0,
+        outputs: 0,
     })
 }
 
@@ -1274,11 +1290,29 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
     s.push_str(HELPERS);
     texture_decls(&mut s, g.samplers, &g.ps_key.tex_types, &g.ps_key.fixups);
     let depth = g.writes_depth;
-    if depth {
-        s.push_str("struct FOut { @location(0) c: vec4f, @builtin(frag_depth) d: f32 };\n");
+    // Multiple render targets: oCn at @location(n), for the outputs written (the pipeline
+    // masks the targets the shader leaves alone, as WebGPU requires).
+    // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ps_epilogue (color_out[i])
+    let outputs = if sh.version.major >= 2 {
+        color_outputs(sh)
+    } else {
+        1
+    };
+    let fstruct = depth || outputs != 1;
+    if fstruct {
+        s.push_str("struct FOut { @location(0) c: vec4f");
+        for n in 1..4 {
+            if outputs & (1 << n) != 0 {
+                let _ = write!(s, ", @location({n}) c{n}: vec4f");
+            }
+        }
+        if depth {
+            s.push_str(", @builtin(frag_depth) d: f32");
+        }
+        s.push_str(" };\n");
     }
     s.push_str("@fragment\nfn main(vin: VOut, @builtin(front_facing) ff: bool) -> ");
-    s.push_str(if depth {
+    s.push_str(if fstruct {
         "FOut {\n"
     } else {
         "@location(0) vec4f {\n"
@@ -1294,7 +1328,7 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
     for n in 0..8 {
         let _ = writeln!(s, "    var t{n} = vec4f(0.0);");
     }
-    s.push_str("    var oC0 = vec4f(0.0);\n    var oDepth: f32 = 0.0;\n");
+    s.push_str("    var oC0 = vec4f(0.0);\n    var oC1 = vec4f(0.0);\n    var oC2 = vec4f(0.0);\n    var oC3 = vec4f(0.0);\n    var oDepth: f32 = 0.0;\n");
     if sm3 {
         for (r, u, i) in dcls(sh, reg::INPUT) {
             match sm3_varying(u, i) {
@@ -1312,9 +1346,19 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
     s.push_str(&body);
     let result = if sh.version.major >= 2 { "oC0" } else { "r0" };
     let _ = writeln!(s, "    var c = {result};");
+    // Fog and the alpha test go by oC0 (the alpha test discards the pixel in every target).
     frag_epilogue(&mut s, key.common, "c");
-    if depth {
-        s.push_str("    var o: FOut;\n    o.c = c;\n    o.d = oDepth;\n    return o;\n}\n");
+    if fstruct {
+        s.push_str("    var o: FOut;\n    o.c = c;\n");
+        for n in 1..4 {
+            if outputs & (1 << n) != 0 {
+                let _ = writeln!(s, "    o.c{n} = oC{n};");
+            }
+        }
+        if depth {
+            s.push_str("    o.d = oDepth;\n");
+        }
+        s.push_str("    return o;\n}\n");
     } else {
         s.push_str("    return c;\n}\n");
     }
@@ -1326,6 +1370,7 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
         inputs: Vec::new(),
         layout: l,
         samplers: g.samplers,
+        outputs,
     })
 }
 
@@ -1411,6 +1456,113 @@ mod tests {
             }
         }
         eprintln!("corpus: {n} shaders translated, {failed} didn't parse");
+    }
+
+    /// Hand-assembled shader bytecode for the tests.
+    #[allow(dead_code)]
+    pub(crate) mod asm {
+        /// A destination register token: type, number, write mask.
+        pub fn dst(ty: u8, num: u32, mask: u32) -> u32 {
+            let ty = ty as u32;
+            0x8000_0000 | num | (ty & 7) << 28 | (ty >> 3) << 11 | mask << 16
+        }
+        /// A source register token: type, number, swizzle (0xe4 = xyzw), modifier.
+        pub fn src_m(ty: u8, num: u32, swz: u32, m: u32) -> u32 {
+            let ty = ty as u32;
+            0x8000_0000 | num | (ty & 7) << 28 | (ty >> 3) << 11 | swz << 16 | m << 24
+        }
+        pub fn src(ty: u8, num: u32) -> u32 {
+            src_m(ty, num, 0xe4, 0)
+        }
+        /// An instruction (shader model 2+: its length counted) with its operands.
+        pub fn ins(op: u16, control: u32, ops: &[u32]) -> Vec<u32> {
+            let mut v = vec![op as u32 | control << 16 | (ops.len() as u32) << 24];
+            v.extend_from_slice(ops);
+            v
+        }
+        /// The same, predicated by `pred` (a predicate source token), placed after the
+        /// destination.
+        pub fn pins(op: u16, pred: u32, ops: &[u32]) -> Vec<u32> {
+            let mut v = vec![
+                op as u32 | (ops.len() as u32 + 1) << 24 | 1 << 28,
+                ops[0],
+                pred,
+            ];
+            v.extend_from_slice(&ops[1..]);
+            v
+        }
+        /// dcl of register `d` with usage and index (samplers: the texture type as usage).
+        pub fn dcl(usage: u32, index: u32, d: u32) -> Vec<u32> {
+            ins(31, 0, &[0x8000_0000 | usage | index << 16, d])
+        }
+        pub fn dcl_sampler(ty: u32, n: u32) -> Vec<u32> {
+            ins(31, 0, &[0x8000_0000 | ty << 27, dst(10, n, 15)])
+        }
+        /// A whole shader: version token, instructions, end.
+        pub fn shader(version: u32, body: &[Vec<u32>]) -> Vec<u32> {
+            let mut v = vec![version];
+            for i in body {
+                v.extend_from_slice(i);
+            }
+            v.push(0xffff);
+            v
+        }
+    }
+
+    /// The WGSL as naga parses and validates it.
+    pub(crate) fn validate(w: &str) {
+        let m = naga::front::wgsl::parse_str(w)
+            .unwrap_or_else(|e| panic!("{}\n{w}", e.emit_to_string(w)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&m)
+        .unwrap_or_else(|e| panic!("{}\n{w}", e.emit_to_string(w)));
+    }
+
+    const PS3: u32 = 0xffff_0300;
+
+    /// A pixel shader writing oC0, oC1 and oC3 returns them at locations 0, 1 and 3 (and
+    /// leaves location 2 out, for the pipeline to mask).
+    #[test]
+    fn mrt_outputs() {
+        use asm::*;
+        let sh = shader(
+            PS3,
+            &[
+                dcl(5, 0, dst(reg::INPUT, 0, 15)),
+                ins(op::MOV, 0, &[dst(reg::COLOROUT, 0, 15), src(reg::INPUT, 0)]),
+                ins(op::MOV, 0, &[dst(reg::COLOROUT, 1, 15), src(reg::INPUT, 0)]),
+                ins(op::MOV, 0, &[dst(reg::COLOROUT, 3, 3), src(reg::INPUT, 0)]),
+            ],
+        );
+        let sh = parse(&sh).unwrap();
+        assert_eq!(color_outputs(&sh), 0b1011);
+        let t = pixel(&sh, PsKey::default()).unwrap();
+        validate(&t.wgsl);
+        assert_eq!(t.outputs, 0b1011);
+        let g = &t.wgsl;
+        assert!(
+            g.contains("@location(1) c1: vec4f, @location(3) c3: vec4f"),
+            "{g}"
+        );
+        assert!(!g.contains("@location(2) c2"), "{g}");
+        assert!(g.contains("o.c3 = oC3;"), "{g}");
+        // One output: the plain return, as before.
+        let one = parse(&shader(
+            PS3,
+            &[ins(
+                op::MOV,
+                0,
+                &[dst(reg::COLOROUT, 0, 15), src(reg::CONST, 0)],
+            )],
+        ))
+        .unwrap();
+        let t = pixel(&one, PsKey::default()).unwrap();
+        validate(&t.wgsl);
+        assert_eq!(t.outputs, 1);
+        assert!(t.wgsl.contains("-> @location(0) vec4f {"), "{}", t.wgsl);
     }
 
     #[test]
