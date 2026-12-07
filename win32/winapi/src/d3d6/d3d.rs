@@ -417,6 +417,7 @@ pub mod IDirect3D3 {
             }
             other => {
                 log::warn!("d3d6: IDirect3D3 QueryInterface {other:#010x}: not supported");
+                crate::faked::qi_refused(&ctx.memory, "d3d6", "IDirect3D3", riid);
                 out_ptr(ctx, ppvObject, 0);
                 E_NOINTERFACE
             }
@@ -890,6 +891,7 @@ pub mod IDirect3DDevice3 {
     ) -> u32 {
         note("IDirect3DDevice3::Begin");
         log::warn!("d3d6: Begin/Vertex/End: not supported");
+        crate::faked::faked!("d3d6", "Begin/Vertex/End: not supported");
         DDERR_UNSUPPORTED
     }
 
@@ -1117,6 +1119,7 @@ pub mod IDirect3DDevice3 {
     ) -> u32 {
         note("IDirect3DDevice3::DrawPrimitiveStrided");
         log::warn!("d3d6: DrawPrimitiveStrided: not supported");
+        crate::faked::faked!("d3d6", "DrawPrimitiveStrided: not supported");
         DDERR_UNSUPPORTED
     }
 
@@ -1135,6 +1138,7 @@ pub mod IDirect3DDevice3 {
     ) -> u32 {
         note("IDirect3DDevice3::DrawIndexedPrimitiveStrided");
         log::warn!("d3d6: DrawIndexedPrimitiveStrided: not supported");
+        crate::faked::faked!("d3d6", "DrawIndexedPrimitiveStrided: not supported");
         DDERR_UNSUPPORTED
     }
 
@@ -1339,7 +1343,8 @@ pub mod IDirect3DViewport3 {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        crate::faked::qi_any(&ctx.memory, "d3d6", "IDirect3DViewport3", riid, &[]);
         note("IDirect3DViewport3::QueryInterface");
         out_ptr(ctx, ppvObject, this);
         DD_OK
@@ -1752,7 +1757,8 @@ pub mod IDirect3DVertexBuffer {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        crate::faked::qi_any(&ctx.memory, "d3d6", "IDirect3DVertexBuffer", riid, &[]);
         note("IDirect3DVertexBuffer::QueryInterface");
         out_ptr(ctx, ppvObject, this);
         DD_OK
@@ -1821,6 +1827,7 @@ pub mod IDirect3DVertexBuffer {
     ) -> u32 {
         note("IDirect3DVertexBuffer::ProcessVertices");
         log::warn!("d3d6: ProcessVertices: not supported");
+        crate::faked::faked!("d3d6", "ProcessVertices: not supported");
         DDERR_UNSUPPORTED
     }
 
@@ -1873,7 +1880,8 @@ pub mod IDirect3DMaterial3 {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        crate::faked::qi_any(&ctx.memory, "d3d6", "IDirect3DMaterial3", riid, &[]);
         note("IDirect3DMaterial3::QueryInterface");
         obj_addref(this);
         out_ptr(ctx, ppvObject, this);
@@ -1951,7 +1959,8 @@ pub mod IDirect3DLight {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        crate::faked::qi_any(&ctx.memory, "d3d6", "IDirect3DLight", riid, &[]);
         note("IDirect3DLight::QueryInterface");
         obj_addref(this);
         out_ptr(ctx, ppvObject, this);

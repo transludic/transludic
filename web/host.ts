@@ -2076,6 +2076,11 @@ async function main() {
     const rest = cmdline.slice(path.length).trim();
     env[cmdIndex] = ["THESEUS_CMDLINE", [path, args, rest].filter(Boolean).join(" ")];
   }
+  // Strict mode (winapi faked.rs): ?strict makes a dev page fail at the first feature winapi
+  // only fakes, as native runs do (?env.THESEUS_STRICT_ALLOW=<list> lets known ones through:
+  // a game's strict.accepted, comma-separated). Off otherwise until the pages carry the games'
+  // baselines; every page reports what was faked (the "faked" reports, testrun.ts).
+  if (!HOSTED && params.has("strict")) env.push(["THESEUS_STRICT", "1"]);
   // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
   for (const [param, value] of params) {
     if (param.startsWith("env.")) env.push([param.slice(4), value]);

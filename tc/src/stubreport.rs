@@ -195,6 +195,8 @@ struct Mod {
     /// Identifier-like strings (for factory names).
     strings: HashSet<String>,
     clsids: Vec<&'static str>,
+    /// Known interface and class ids in the image (`known_guids`).
+    guids: Vec<GuidRef>,
     entries_file: Option<String>,
 }
 
@@ -223,72 +225,95 @@ fn ident_at(state: &State, lo: u32, hi: u32, addr: u32) -> Option<String> {
     (s.len() >= 3).then_some(s)
 }
 
-/// Known COM class ids: (name, bytes).
-fn clsids() -> Vec<(&'static str, [u8; 16])> {
-    fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
-        let mut b = [0u8; 16];
-        b[..4].copy_from_slice(&d1.to_le_bytes());
-        b[4..6].copy_from_slice(&d2.to_le_bytes());
-        b[6..8].copy_from_slice(&d3.to_le_bytes());
-        b[8..].copy_from_slice(&d4);
-        b
+/// The known COM interface and class ids (winapi's iids.rs, from Wine's headers), by their
+/// first dword: what the GUID scan looks up at each aligned offset.
+fn known_guids() -> &'static HashMap<u32, Vec<usize>> {
+    static MAP: std::sync::OnceLock<HashMap<u32, Vec<usize>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (i, (_, g, _)) in winapi::iids::KNOWN.iter().enumerate() {
+            m.entry(u32::from_le_bytes([g[0], g[1], g[2], g[3]]))
+                .or_default()
+                .push(i);
+        }
+        m
+    })
+}
+
+/// How winapi provides a known interface or class (`known_guids`): "implemented", "partial"
+/// (some methods are stubs: `stub_kind`, IGNORES included), "stub" (every method but
+/// IUnknown's is), "missing" (no such interface or class); with (methods, stub methods).
+fn guid_status(name: &str) -> (&'static str, usize, usize) {
+    if let Some(class) = name.strip_prefix("CLSID_") {
+        let made = winapi::ole32::CLASSES.contains(&name);
+        let _ = class;
+        return (if made { "implemented" } else { "missing" }, 0, 0);
     }
-    vec![
-        (
-            "CLSID_DirectSound",
-            guid(
-                0x47d4d946,
-                0x62e8,
-                0x11cf,
-                [0x93, 0xbc, 0x44, 0x45, 0x53, 0x54, 0, 0],
-            ),
-        ),
-        (
-            "CLSID_DirectSound8",
-            guid(
-                0x3901cc3f,
-                0x84b5,
-                0x4fa4,
-                [0xba, 0x35, 0xaa, 0x81, 0x72, 0xb8, 0xa0, 0x9b],
-            ),
-        ),
-        (
-            "CLSID_DirectDraw",
-            guid(
-                0xd7b70ee0,
-                0x4340,
-                0x11cf,
-                [0xb0, 0x63, 0x00, 0x20, 0xaf, 0xc2, 0xcd, 0x35],
-            ),
-        ),
-        (
-            "CLSID_DirectDraw7",
-            guid(
-                0x3c305196,
-                0x50db,
-                0x11d3,
-                [0x9c, 0xfe, 0x00, 0xc0, 0x4f, 0xd9, 0x30, 0xc5],
-            ),
-        ),
-        (
-            "CLSID_DirectInput",
-            guid(
-                0x25e609e0,
-                0xb259,
-                0x11cf,
-                [0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0, 0],
-            ),
-        ),
-        (
-            "CLSID_DirectInput8",
-            guid(
-                0x25e609e4,
-                0xb259,
-                0x11cf,
-                [0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0, 0],
-            ),
-        ),
-    ]
+    let iface = name.strip_prefix("IID_").unwrap_or(name);
+    if iface == "IUnknown" {
+        return ("implemented", 3, 0);
+    }
+    let r = iface_status(iface);
+    // IDirectInput8A: winapi names the interface without its A/W.
+    if r.0 == "missing"
+        && let Some(bare) = iface.strip_suffix('A').or_else(|| iface.strip_suffix('W'))
+    {
+        return iface_status(bare);
+    }
+    r
+}
+
+fn iface_status(iface: &str) -> (&'static str, usize, usize) {
+    let unknown = |m: &str| matches!(m, "QueryInterface" | "AddRef" | "Release");
+    let (mut methods, mut bad) = (0, 0);
+    for (key, kind) in winapi::EXPORT_KINDS {
+        let mut parts = key.split("::");
+        if let (Some(_), Some(i), Some(m), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && i == iface
+            && !unknown(m)
+        {
+            methods += 1;
+            if *kind != 0 {
+                bad += 1;
+            }
+        }
+    }
+    for (i, ms) in winapi::dinput::VTABLES.iter() {
+        if *i == iface {
+            methods += ms.iter().filter(|m| !unknown(m)).count();
+        }
+    }
+    let status = match (methods, bad) {
+        (0, _) => "missing",
+        (m, b) if b == m => "stub",
+        (_, 0) => "implemented",
+        _ => "partial",
+    };
+    (status, methods, bad)
+}
+
+/// A known GUID in a module's image: its index in KNOWN, address, and the code addresses that
+/// hold its address (an instruction's immediate or displacement: `push offset IID_x`).
+struct GuidRef {
+    known: usize,
+    addr: u32,
+    sites: Vec<u32>,
+    /// Sites in the program's own QueryInterface (`own_qi`): the program implements the
+    /// interface, it doesn't ask for it.
+    own: Vec<u32>,
+}
+
+/// Whether the code at `ofs` (an IID's address) compares the IID as a QueryInterface does:
+/// `repe cmpsd` right after it and E_NOINTERFACE soon after (Blood Money's own
+/// ID3DXEffectStateManager, which it hands to D3DX).
+fn own_qi(text: &[u8], ofs: usize) -> bool {
+    let near = |len: usize, pat: &[u8]| {
+        text[ofs..text.len().min(ofs + len)]
+            .windows(pat.len())
+            .any(|w| w == pat)
+    };
+    near(24, &[0xf3, 0xa7]) && near(64, &[0x02, 0x40, 0x00, 0x80])
 }
 
 /// COM factories: (DLL the program gets it from, factory function or class id, winapi DLL of
@@ -647,8 +672,35 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
     let mut known_strings = BTreeSet::new();
     let mut strings = HashSet::new();
     let mut clsids_found = Vec::new();
-    let ids = clsids();
+    let mut guids: Vec<GuidRef> = Vec::new();
+    let known = known_guids();
     for map in state.mem.mappings.vec().iter() {
+        // Known GUIDs, at 4-aligned addresses (data the compiler aligns), code sections too.
+        if map.addr >= base && map.addr < image_end {
+            let data = state.mem.slice(map.addr, map.size);
+            let mut ofs = 0;
+            while ofs + 16 <= data.len() {
+                let d1 =
+                    u32::from_le_bytes([data[ofs], data[ofs + 1], data[ofs + 2], data[ofs + 3]]);
+                if let Some(cands) = known.get(&d1) {
+                    for &k in cands {
+                        let (name, g, _) = &winapi::iids::KNOWN[k];
+                        if data[ofs..ofs + 16] == g[..] {
+                            if name.starts_with("CLSID_") && !clsids_found.contains(name) {
+                                clsids_found.push(*name);
+                            }
+                            guids.push(GuidRef {
+                                known: k,
+                                addr: map.addr + ofs as u32,
+                                sites: Vec::new(),
+                                own: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                ofs += 4;
+            }
+        }
         if map.addr < base || map.addr >= image_end || map.addr == code.start {
             continue;
         }
@@ -675,9 +727,22 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
             }
             s = e + 1;
         }
-        for (name, bytes) in &ids {
-            if data.windows(16).any(|w| w == bytes) && !clsids_found.contains(name) {
-                clsids_found.push(*name);
+    }
+    // Code holding a GUID's address (byte scan of the code section: over-approximates, the
+    // block's reach decides).
+    if !guids.is_empty() {
+        let at: HashMap<u32, usize> = guids.iter().enumerate().map(|(i, g)| (g.addr, i)).collect();
+        let text = state.mem.slice(code.start, code.end - code.start);
+        for ofs in 0..text.len().saturating_sub(3) {
+            let v = u32::from_le_bytes([text[ofs], text[ofs + 1], text[ofs + 2], text[ofs + 3]]);
+            if let Some(&i) = at.get(&v)
+                && guids[i].sites.len() < 64
+            {
+                if own_qi(text, ofs) {
+                    guids[i].own.push(code.start + ofs as u32);
+                } else {
+                    guids[i].sites.push(code.start + ofs as u32);
+                }
             }
         }
     }
@@ -755,6 +820,7 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
         known_strings,
         strings,
         clsids: clsids_found,
+        guids,
         entries_file,
     })
 }
@@ -1231,6 +1297,64 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
         !g.sites.is_empty() || (!imported.contains(n.as_str()) && g.status != "module-export")
     });
 
+    // Known interface and class ids in the images: which winapi lacks or only stubs, and whether
+    // code that refers to them is reached.
+    struct GuidRow {
+        name: &'static str,
+        family: &'static str,
+        status: &'static str,
+        methods: usize,
+        bad: usize,
+        tier: Option<u8>,
+        /// (module, GUID address, [(code site, its block's tier)])
+        refs: Vec<(String, u32, Vec<(u32, Option<u8>)>)>,
+        /// Sites in the program's own QueryInterface (it implements the interface).
+        own: Vec<u32>,
+    }
+    let mut guid_rows: BTreeMap<&'static str, GuidRow> = BTreeMap::new();
+    for m in &p.mods {
+        let mut starts: Vec<u32> = m.blocks.keys().copied().collect();
+        starts.sort_unstable();
+        let tier_at = |site: u32| -> Option<u8> {
+            let i = starts.partition_point(|&a| a <= site);
+            let b = *starts.get(i.checked_sub(1)?)?;
+            // Within the block: up to its last instruction (and that instruction's bytes).
+            (site <= m.blocks[&b].last + 15)
+                .then(|| p.visits.get(&b).map(|v| v.tier))
+                .flatten()
+        };
+        for g in &m.guids {
+            let (name, _, family) = winapi::iids::KNOWN[g.known];
+            let row = guid_rows.entry(name).or_insert_with(|| {
+                let (status, methods, bad) = guid_status(name);
+                GuidRow {
+                    name,
+                    family,
+                    status,
+                    methods,
+                    bad,
+                    tier: None,
+                    refs: Vec::new(),
+                    own: Vec::new(),
+                }
+            });
+            row.own.extend(&g.own);
+            let sites: Vec<(u32, Option<u8>)> = g.sites.iter().map(|&s| (s, tier_at(s))).collect();
+            for t in sites.iter().filter_map(|s| s.1) {
+                row.tier = Some(row.tier.map_or(t, |r| r.min(t)));
+            }
+            row.refs.push((m.stem.clone(), g.addr, sites));
+        }
+    }
+    let mut guid_rows: Vec<GuidRow> = guid_rows.into_values().collect();
+    let status_rank = |s: &str| match s {
+        "missing" => 0,
+        "stub" => 1,
+        "partial" => 2,
+        _ => 3,
+    };
+    guid_rows.sort_by_key(|r| (status_rank(r.status), r.tier.unwrap_or(9), r.name));
+
     // COM: factories the program uses, and the stub/missing methods of their interfaces.
     let layout_text = std::fs::read_to_string(layout_path)?;
     let dynamic: Vec<String> = layout_text
@@ -1317,14 +1441,15 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             None => String::new(),
         }
     );
-    let mut hist = [0usize; 7];
+    let mut hist = [0usize; 9];
     for (_, k) in winapi::EXPORT_KINDS {
-        hist[(*k as usize).min(6)] += 1;
+        hist[(*k as usize).min(8)] += 1;
     }
     let _ = writeln!(
         t,
         "winapi: {} builtins: {} implemented, {} todo, {} fails (unimplemented_call), {} stub \
-         (dllexport(stub)), {} partial-todo, {} partial-stub, {} partial-panic",
+         (dllexport(stub)), {} partial-todo, {} partial-stub, {} partial-panic, {} ignores (all arguments ignored, success returned), {} ignores-fails (all \
+         arguments ignored, a failure code returned)",
         winapi::EXPORT_KINDS.len(),
         hist[0],
         hist[1],
@@ -1332,7 +1457,9 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
         hist[3],
         hist[4],
         hist[5],
-        hist[6]
+        hist[6],
+        hist[7],
+        hist[8]
     );
     if from_list && !unlisted.is_empty() {
         let _ = writeln!(
@@ -1507,6 +1634,57 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
         }
     }
 
+    let _ = writeln!(
+        t,
+        "\n## COM interface and class ids in the images (winapi iids.rs): how winapi provides \
+         each (missing, stub: every method a stub, partial, implemented), and the best tier of \
+         the code referring to it"
+    );
+    for r in &guid_rows {
+        let refs: Vec<String> = r
+            .refs
+            .iter()
+            .map(|(m, a, sites)| {
+                let shown: Vec<String> = sites
+                    .iter()
+                    .take(4)
+                    .map(|(s, t)| format!("{s:#x} {}", tier_name(*t)))
+                    .collect();
+                format!(
+                    "{m}@{a:#x}{}",
+                    if sites.is_empty() {
+                        " (no code reference found)".to_string()
+                    } else {
+                        format!(" <- {}", shown.join(", "))
+                    }
+                )
+            })
+            .collect();
+        let own = if r.own.is_empty() {
+            String::new()
+        } else {
+            let a: Vec<String> = r.own.iter().take(4).map(|a| format!("{a:#x}")).collect();
+            format!(
+                "; the program's own QueryInterface compares it at {}",
+                a.join(", ")
+            )
+        };
+        let _ = writeln!(
+            t,
+            "- {} [{}] {}{}, {}: {}{own}",
+            r.name,
+            r.family,
+            r.status,
+            if r.methods > 0 {
+                format!(" ({}/{} methods stubs)", r.bad, r.methods)
+            } else {
+                String::new()
+            },
+            tier_name(r.tier),
+            refs.join("; ")
+        );
+    }
+
     // ---- JSON ----
     let mut j = String::new();
     let _ = write!(
@@ -1627,6 +1805,41 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             c.methods,
             why.join(","),
             bad.join(",")
+        );
+    }
+    j.push_str("],\"guids\":[");
+    for (i, r) in guid_rows.iter().enumerate() {
+        let refs: Vec<String> = r
+            .refs
+            .iter()
+            .map(|(m, a, sites)| {
+                let sites: Vec<String> = sites
+                    .iter()
+                    .map(|(s, t)| format!("{{\"site\":\"{s:#x}\",\"tier\":\"{}\"}}", tier_name(*t)))
+                    .collect();
+                format!(
+                    "{{\"module\":{},\"addr\":\"{a:#x}\",\"sites\":[{}]}}",
+                    json_str(m),
+                    sites.join(",")
+                )
+            })
+            .collect();
+        let _ = write!(
+            j,
+            "{}{{\"name\":{},\"family\":{},\"status\":\"{}\",\"methods\":{},\"stub_methods\":{},\"tier\":\"{}\",\"refs\":[{}],\"own_qi\":[{}]}}",
+            if i > 0 { "," } else { "" },
+            json_str(r.name),
+            json_str(r.family),
+            r.status,
+            r.methods,
+            r.bad,
+            tier_name(r.tier),
+            refs.join(","),
+            r.own
+                .iter()
+                .map(|a| format!("\"{a:#x}\""))
+                .collect::<Vec<_>>()
+                .join(",")
         );
     }
     j.push_str("]}\n");

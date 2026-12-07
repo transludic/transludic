@@ -63,6 +63,8 @@ export class Telemetry {
   private lastBeat = 0;
   /** The watchdog worker (watchdog.ts): it reports a blocked main thread, which can't. */
   private watchdog: Worker | undefined;
+  /** Called before the last post, when the tab goes away (testrun.ts: the faked features). */
+  beforeFinal: (() => void) | undefined;
 
   constructor(private readonly url: string, options: TelemetryOptions = {}) {
     this.hosted = !!options.hosted;
@@ -108,6 +110,7 @@ export class Telemetry {
     }
     // The last window, when the tab goes away (sendBeacon survives the page closing).
     addEventListener("pagehide", () => {
+      this.beforeFinal?.();
       this.summarize(false);
       this.post(true);
     });

@@ -344,6 +344,28 @@ fn bindings(st: &State) -> Vec<u32> {
     v
 }
 
+/// A render state the backends store but don't apply, with its default (reset_states): setting
+/// another value is a faked feature (faked.rs).
+fn ignored_render_state(state: u32) -> Option<(&'static str, u32)> {
+    Some(match state {
+        8 => ("D3DRS_FILLMODE", 3),
+        9 => ("D3DRS_SHADEMODE", 2),
+        128..=135 | 198..=205 => ("D3DRS_WRAPn", 0),
+        151 => ("D3DRS_VERTEXBLEND", 0),
+        152 => ("D3DRS_CLIPPLANEENABLE", 0),
+        156 => ("D3DRS_POINTSPRITEENABLE", 0),
+        157 => ("D3DRS_POINTSCALEENABLE", 0),
+        163 => ("D3DRS_PATCHEDGESTYLE", 0),
+        167 => ("D3DRS_INDEXEDVERTEXBLENDENABLE", 0),
+        184 => ("D3DRS_ENABLEADAPTIVETESSELLATION", 0),
+        190 => ("D3DRS_COLORWRITEENABLE1", 0xf),
+        191 => ("D3DRS_COLORWRITEENABLE2", 0xf),
+        192 => ("D3DRS_COLORWRITEENABLE3", 0xf),
+        194 => ("D3DRS_SRGBWRITEENABLE", 0),
+        _ => return None,
+    })
+}
+
 pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
     let f = |v: f32| v.to_bits();
     let mut r = vec![0u32; 256];
@@ -597,6 +619,37 @@ fn create_implicit(ctx: &mut Context, kind: Kind, obj: Object) -> u32 {
 fn query_interface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     let iid: [u32; 4] = ctx.memory.read(riid);
     log::debug!("d3d9: QueryInterface({this:#x}, {iid:08x?})");
+    // Itself for any IID: a fake when the IID is an interface this object doesn't have
+    // (IDirect3DDevice9Ex of a plain device, a texture asked for a surface...).
+    let kind = lock().objects.get(&this).and_then(|o| o.kind);
+    let (iface, has): (&str, &[&str]) = match kind {
+        Some(Kind::D3D) => ("IDirect3D9", &[]),
+        Some(Kind::Device) => ("IDirect3DDevice9", &[]),
+        Some(Kind::SwapChain) => ("IDirect3DSwapChain9", &[]),
+        Some(Kind::Surface) => ("IDirect3DSurface9", &["IDirect3DResource9"]),
+        Some(Kind::Volume) => ("IDirect3DVolume9", &[]),
+        Some(Kind::VertexBuffer) => ("IDirect3DVertexBuffer9", &["IDirect3DResource9"]),
+        Some(Kind::IndexBuffer) => ("IDirect3DIndexBuffer9", &["IDirect3DResource9"]),
+        Some(Kind::Texture) => (
+            "IDirect3DTexture9",
+            &["IDirect3DBaseTexture9", "IDirect3DResource9"],
+        ),
+        Some(Kind::CubeTexture) => (
+            "IDirect3DCubeTexture9",
+            &["IDirect3DBaseTexture9", "IDirect3DResource9"],
+        ),
+        Some(Kind::VolumeTexture) => (
+            "IDirect3DVolumeTexture9",
+            &["IDirect3DBaseTexture9", "IDirect3DResource9"],
+        ),
+        Some(Kind::VertexDeclaration) => ("IDirect3DVertexDeclaration9", &[]),
+        Some(Kind::VertexShader) => ("IDirect3DVertexShader9", &[]),
+        Some(Kind::PixelShader) => ("IDirect3DPixelShader9", &[]),
+        Some(Kind::StateBlock) => ("IDirect3DStateBlock9", &[]),
+        Some(Kind::Query) => ("IDirect3DQuery9", &[]),
+        None => ("IDirect3D9 object", &[]),
+    };
+    crate::faked::qi_any(&ctx.memory, "d3d9", iface, riid, has);
     addref(this);
     ctx.memory.write::<u32>(ppv, this);
     S_OK
@@ -3102,6 +3155,14 @@ pub mod IDirect3DDevice9 {
         }
         if let Some(v) = lock().render_states.get_mut(State as usize) {
             *v = Value;
+        }
+        if let Some((name, default)) = ignored_render_state(State)
+            && Value != default
+        {
+            static SITES: crate::faked::Sites<256> = crate::faked::Sites::new();
+            SITES.hit(State as usize, "flag", "d3d9", || {
+                format!("SetRenderState {name} (non-default values) ignored")
+            });
         }
         S_OK
     }

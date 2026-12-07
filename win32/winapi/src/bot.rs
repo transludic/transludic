@@ -19,6 +19,8 @@
 //! - `threads`: each guest thread's last winapi call, whether it is inside it, and its state
 //! - `audio`: the DirectSound buffers (dsound.rs `bot_report`) and those released since the
 //!   last `audio`
+//! - `faked`: the features winapi faked for the program so far (winapi faked.rs):
+//!   `{"strict":..,"faked":[{"kind","area","what","n"},..]}`
 //! - `quit`; end of file ends the process too.
 //!
 //! Messages to the controller: one JSON line, followed by `bin` bytes when it says so.
@@ -609,6 +611,11 @@ impl Bot {
                 }
                 "audio" => {
                     let json = crate::dsound::bot_report();
+                    self.send(&json, &[]);
+                }
+                // `faked`: what winapi faked for the program so far (faked.rs's table).
+                "faked" => {
+                    let json = crate::faked::snapshot_json();
                     self.send(&json, &[]);
                 }
                 "quit" => unsafe { libc::_exit(0) },
