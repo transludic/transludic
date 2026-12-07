@@ -611,6 +611,7 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     true
 }
 
+// Wine: dlls/user32/message.c PeekMessageA (win32u NtUserPeekMessage)
 #[win32_derive::dllexport]
 pub fn PeekMessageA(
     ctx: &mut Context,
@@ -820,6 +821,8 @@ pub fn GetMessageA(
     GetMessageW(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax)
 }
 
+// Wine: dlls/user32/message.c GetMessageW (win32u NtUserGetMessage: WM_TIMER is made when
+// nothing else is pending)
 #[win32_derive::dllexport]
 pub fn GetMessageW(
     ctx: &mut Context,

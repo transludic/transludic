@@ -171,6 +171,8 @@ fn find_aligned(mappings: &runtime::Mappings, size: u32) -> u32 {
     start
 }
 
+// Wine: dlls/kernelbase/memory.c VirtualAlloc (NtAllocateVirtualMemory: a reservation at an
+// address starts at the 64 KiB boundary below it)
 #[win32_derive::dllexport]
 pub fn VirtualAlloc(
     ctx: &mut Context,

@@ -69,24 +69,46 @@ fn index_of(atom: u16) -> Option<usize> {
     atom.checked_sub(0xc000).map(usize::from)
 }
 
-/// An integer atom ("#123" or a value below 0xC000 passed as the pointer).
+/// An integral atom: a pointer with a zero high word (MAKEINTATOM) is one, 0 with
+/// ERROR_INVALID_PARAMETER from 0xC000 on; a string "#<decimal>" is one too (below 0xC000).
+/// None: a string atom's name.
 fn int_atom(ctx: &Context, p: u32) -> Option<u16> {
-    if p < 0xc000 {
+    if p >> 16 == 0 {
+        if p >= 0xc000 {
+            super::set_last_error(87); // ERROR_INVALID_PARAMETER
+            return Some(0);
+        }
         return Some(p as u16);
     }
     let s = ctx.memory.read_str(p);
-    s.strip_prefix('#').and_then(|n| n.parse().ok())
+    s.strip_prefix('#')
+        .and_then(|n| n.parse::<u16>().ok())
+        .filter(|&n| n < 0xc000)
 }
 
-/// A full table (0x4000 string atoms) fails as Wine's: 0, ERROR_NOT_ENOUGH_MEMORY.
+/// The longest atom name (MAX_ATOM_LEN).
+const MAX_ATOM_LEN: usize = 255;
+
+/// Atom names match case-insensitively; an atom keeps the case it was first added with.
+// Wine: dlls/kernel32/atom.c GlobalAddAtomA (an empty name or one longer than MAX_ATOM_LEN is
+// ERROR_INVALID_PARAMETER; a full table, 0x4000 string atoms, fails as NtAddAtom's
+// STATUS_NO_MEMORY).
 #[win32_derive::dllexport]
 pub fn GlobalAddAtomA(ctx: &mut Context, lpString: u32) -> u16 {
     if let Some(a) = int_atom(ctx, lpString) {
         return a;
     }
-    let s = ctx.memory.read_str(lpString).to_ascii_lowercase();
+    let s = ctx.memory.read_str(lpString);
+    if s.is_empty() || s.len() > MAX_ATOM_LEN {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     let mut t = atoms();
-    if let Some(i) = t.names.iter().position(|n| n.0 == s) {
+    if let Some(i) = t
+        .names
+        .iter()
+        .position(|n| n.1 > 0 && n.0.eq_ignore_ascii_case(&s))
+    {
         if let Some(n) = t.names.get_mut(i) {
             n.1 = n.1.saturating_add(1);
         }
@@ -108,43 +130,61 @@ pub fn GlobalAddAtomA(ctx: &mut Context, lpString: u32) -> u16 {
     atom
 }
 
+// Wine: dlls/kernel32/atom.c GlobalFindAtomA (0, ERROR_FILE_NOT_FOUND, for a name not there).
 #[win32_derive::dllexport]
 pub fn GlobalFindAtomA(ctx: &mut Context, lpString: u32) -> u16 {
     if let Some(a) = int_atom(ctx, lpString) {
         return a;
     }
-    let s = ctx.memory.read_str(lpString).to_ascii_lowercase();
-    let t = atoms();
-    t.names
+    let s = ctx.memory.read_str(lpString);
+    let found = atoms()
+        .names
         .iter()
-        .position(|n| n.0 == s && n.1 > 0)
-        .and_then(atom_of)
-        .unwrap_or(0)
+        .position(|n| n.1 > 0 && n.0.eq_ignore_ascii_case(&s))
+        .and_then(atom_of);
+    found.unwrap_or_else(|| {
+        super::set_last_error(2); // ERROR_FILE_NOT_FOUND
+        0
+    })
 }
 
+// Wine: dlls/kernel32/atom.c GlobalDeleteAtom (0; the atom back for one that isn't there,
+// ERROR_INVALID_HANDLE).
 #[win32_derive::dllexport]
 pub fn GlobalDeleteAtom(_ctx: &mut Context, nAtom: u16) -> u16 {
     if let Some(i) = index_of(nAtom) {
-        if let Some(n) = atoms().names.get_mut(i) {
-            n.1 = n.1.saturating_sub(1);
+        match atoms().names.get_mut(i) {
+            Some(n) if n.1 > 0 => n.1 = n.1.saturating_sub(1),
+            _ => {
+                super::set_last_error(6); // ERROR_INVALID_HANDLE
+                return nAtom;
+            }
         }
     }
     0
 }
 
-/// The atom's name into lpBuffer (nSize bytes with its NUL); 0 for an unknown atom, a size of 0
-/// or a buffer outside guest memory (ERROR_INVALID_PARAMETER, as Wine for a bad buffer).
+/// The atom's name into lpBuffer (nSize bytes with its NUL): its length, or 0 for an unknown
+/// atom; a size of 0 or less, or a name that doesn't fit (it is copied cut short), is 0 with
+/// ERROR_MORE_DATA. A buffer outside guest memory is 0 with ERROR_INVALID_PARAMETER (Wine would
+/// fault in its memcpy).
+// Wine: dlls/kernel32/atom.c GlobalGetAtomNameA
 #[win32_derive::dllexport]
 pub fn GlobalGetAtomNameA(ctx: &mut Context, nAtom: u16, lpBuffer: u32, nSize: i32) -> u32 {
+    const ERROR_MORE_DATA: u32 = 234;
+    let Some(room) = usize::try_from(nSize).ok().and_then(|n| n.checked_sub(1)) else {
+        super::set_last_error(ERROR_MORE_DATA);
+        return 0;
+    };
     let name = match index_of(nAtom) {
         None => format!("#{nAtom}"),
         Some(i) => match atoms().names.get(i) {
             Some(n) if n.1 > 0 => n.0.clone(),
-            _ => return 0,
+            _ => {
+                super::set_last_error(6); // ERROR_INVALID_HANDLE
+                return 0;
+            }
         },
-    };
-    let Some(room) = usize::try_from(nSize).ok().and_then(|n| n.checked_sub(1)) else {
-        return 0;
     };
     let name = name.as_bytes();
     let n = name.len().min(room);
@@ -152,6 +192,10 @@ pub fn GlobalGetAtomNameA(ctx: &mut Context, nAtom: u16, lpBuffer: u32, nSize: i
     out.push(0);
     if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &out) {
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if n < name.len() {
+        super::set_last_error(ERROR_MORE_DATA);
         return 0;
     }
     n as u32
@@ -177,6 +221,7 @@ pub fn GetConsoleCP(_ctx: &mut Context) -> u32 {
     437
 }
 
+// Wine: dlls/kernelbase/console.c WriteConsoleA (here the text goes to the log)
 #[win32_derive::dllexport]
 pub fn WriteConsoleA(
     ctx: &mut Context,
@@ -232,8 +277,14 @@ pub fn lstrcmpA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i3
     a.cmp(&b) as i32
 }
 
+// Wine: dlls/kernelbase/string.c lstrcmpW (CompareStringW in the thread's locale; here an
+// ordinal compare: faked)
 #[win32_derive::dllexport]
 pub fn lstrcmpW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> i32 {
+    crate::faked::faked!(
+        "kernel32",
+        "lstrcmpW: an ordinal compare, not CompareStringW's word sort"
+    );
     let read = |p: u32| {
         (0..0x8000_0000u32)
             .map_while(|i| p.checked_add(i.wrapping_mul(2)))
@@ -295,21 +346,39 @@ mod edge_tests {
     use super::*;
     use crate::test_util::{context, in_own_process};
 
-    /// Atoms at their edges: atom numbers that aren't in the table, a buffer of size 0 or
-    /// outside guest memory, a full table: errors (0), never a panic.
+    /// Atoms at their edges, as Wine's: a MAKEINTATOM pointer of 0xC000 or more, an empty name
+    /// or a name too long are refused; atom numbers not in the table, a buffer of size 0 or
+    /// outside guest memory, a name that doesn't fit, a full table: errors (0), never a panic.
+    /// Names match case-insensitively and keep their first case.
     #[test]
     fn atoms_out_of_range() {
         in_own_process(concat!(module_path!(), "::atoms_out_of_range"), || {
             let mut ctx = context();
+            // Strings need a non-zero high word (a lower pointer is an integral atom).
+            ctx.memory = runtime::Memory::leak_new(0x2_0000);
+            ctx.memory.null_page = false;
             let end = ctx.memory.bytes.len() as u32;
-            let s = 0xd000; // (a pointer below 0xC000 is an integer atom)
-            crate::guest::write_bytes(&mut ctx.memory, s, b"abc\0");
+            let s = 0x1_0000;
+            let put = |ctx: &mut Context, name: &[u8]| {
+                assert!(crate::guest::write_bytes(&mut ctx.memory, s, name));
+            };
+            put(&mut ctx, b"Abc\0");
             let a = GlobalAddAtomA(&mut ctx, s);
             assert_eq!(a, 0xc000);
+            put(&mut ctx, b"aBC\0");
             assert_eq!(GlobalFindAtomA(&mut ctx, s), a);
-            for atom in [0xffff, 0xc001, 0xbfff] {
-                GlobalDeleteAtom(&mut ctx, atom);
+            assert_eq!(GlobalAddAtomA(&mut ctx, 0xc123), 0);
+            assert_eq!(GlobalAddAtomA(&mut ctx, 0x1234), 0x1234);
+            put(&mut ctx, b"\0");
+            assert_eq!(GlobalAddAtomA(&mut ctx, s), 0);
+            let long = [b'x'; 300];
+            put(&mut ctx, &long);
+            ctx.memory.write::<u8>(s + 300, 0);
+            assert_eq!(GlobalAddAtomA(&mut ctx, s), 0);
+            for atom in [0xffff, 0xc001] {
+                assert_eq!(GlobalDeleteAtom(&mut ctx, atom), atom);
             }
+            assert_eq!(GlobalDeleteAtom(&mut ctx, 0xbfff), 0);
             for (buf, size) in [(0x3000, 0), (0x3000, -5), (end - 2, 16), (u32::MAX, 16)] {
                 assert_eq!(
                     GlobalGetAtomNameA(&mut ctx, a, buf, size),
@@ -317,16 +386,17 @@ mod edge_tests {
                     "{buf:#x} {size}"
                 );
             }
-            assert_eq!(GlobalGetAtomNameA(&mut ctx, a, 0x3000, 3), 2);
-            assert_eq!(ctx.memory.read::<[u8; 3]>(0x3000), *b"ab\0");
+            assert_eq!(GlobalGetAtomNameA(&mut ctx, a, 0x3000, 3), 0, "cut short");
+            assert_eq!(ctx.memory.read::<[u8; 3]>(0x3000), *b"Ab\0");
+            assert_eq!(GlobalGetAtomNameA(&mut ctx, a, 0x3000, 4), 3);
+            assert_eq!(ctx.memory.read::<[u8; 4]>(0x3000), *b"Abc\0");
             assert_eq!(GlobalGetAtomNameA(&mut ctx, 0xffff, 0x3000, 16), 0);
             // A full table: 0x4000 string atoms, then none.
             for i in 1..0x4000 {
-                let name = format!("n{i}\0");
-                crate::guest::write_bytes(&mut ctx.memory, s, name.as_bytes());
+                put(&mut ctx, format!("n{i}\0").as_bytes());
                 assert_ne!(GlobalAddAtomA(&mut ctx, s), 0, "{i}");
             }
-            crate::guest::write_bytes(&mut ctx.memory, s, b"full\0");
+            put(&mut ctx, b"full\0");
             assert_eq!(GlobalAddAtomA(&mut ctx, s), 0);
         });
     }

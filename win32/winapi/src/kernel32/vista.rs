@@ -583,6 +583,9 @@ fn room_for(size: u64) -> bool {
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
+// Wine: dlls/kernel32/sync.c CreateFileMappingA (kernelbase CreateFileMappingW: a name that
+// exists is the same section, ERROR_ALREADY_EXISTS; a paging-file mapping of size 0 is
+// ERROR_INVALID_PARAMETER)
 #[win32_derive::dllexport]
 pub fn CreateFileMappingA(
     ctx: &mut Context,

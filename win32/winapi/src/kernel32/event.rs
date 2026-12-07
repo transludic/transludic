@@ -629,6 +629,8 @@ pub fn CreateWaitableTimerA(
 /// SetWaitableTimer: the due time is FILETIME units, negative for relative ones (absolute
 /// times count from now too: the guest's clock is the host's); `lPeriod` in ms. Completion
 /// routines aren't supported (none was seen).
+// Wine: dlls/kernelbase/sync.c SetWaitableTimer (NtSetTimer; its completion routine, an APC,
+// isn't queued here: faked)
 #[win32_derive::dllexport]
 pub fn SetWaitableTimer(
     ctx: &mut Context,
@@ -641,7 +643,10 @@ pub fn SetWaitableTimer(
 ) -> bool {
     let due = ctx.memory.read::<i64>(lpDueTime);
     if pfnCompletionRoutine != 0 {
-        log::warn!("SetWaitableTimer: completion routine {pfnCompletionRoutine:#x} not run");
+        crate::faked::faked!(
+            "kernel32",
+            "SetWaitableTimer: the completion routine (an APC) isn't queued"
+        );
     }
     // A relative due time (negative, 100 ns units), in ms: at most i32::MAX (the timer's due
     // is compared as a signed difference), so even i64::MIN doesn't overflow.

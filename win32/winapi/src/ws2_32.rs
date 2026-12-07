@@ -425,6 +425,8 @@ pub fn ordinal113(_ctx: &mut Context) -> i32 {
 }
 
 /// __WSAFDIsSet (ordinal 151): whether socket `s` is in the fd_set (count, then sockets).
+// Wine: dlls/ws2_32/socket.c __WSAFDIsSet (fd_count read as is there; here at most FD_SETSIZE,
+// 64, entries)
 #[win32_derive::dllexport]
 pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> u32 {
     let n = ctx.memory.read::<u32>(set).min(64);

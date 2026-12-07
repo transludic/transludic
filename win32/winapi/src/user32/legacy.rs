@@ -21,6 +21,7 @@ pub fn IsRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
         .is_none_or(|r| r.right <= r.left || r.bottom <= r.top)
 }
 
+// Wine: dlls/user32/uitools.c InflateRect (FALSE for a NULL rect; 32-bit arithmetic)
 #[win32_derive::dllexport]
 pub fn InflateRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool {
     let Some(mut r) = lprc.read(&ctx.memory) else {
@@ -45,6 +46,7 @@ pub fn EqualRect(ctx: &mut Context, lprc1: Ptr<RECT>, lprc2: Ptr<RECT>) -> bool 
 }
 
 /// CharUpperA: one character (high word zero) or a string in place.
+// Wine: dlls/kernelbase/string.c CharUpperA
 #[win32_derive::dllexport]
 pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
     if lpsz >> 16 == 0 {
@@ -65,6 +67,8 @@ pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
 }
 
 /// Hooks are accepted and never called (id Tech 4's win_notaskkeys low-level keyboard hook).
+// Wine: dlls/user32/hook.c SetWindowsHookExA (hooks are installed and called there; here never
+// called: faked)
 #[win32_derive::dllexport]
 pub fn SetWindowsHookExA(
     _ctx: &mut Context,
@@ -74,6 +78,10 @@ pub fn SetWindowsHookExA(
     _dwThreadId: u32,
 ) -> u32 {
     log::info!("SetWindowsHookExA({idHook}): accepted, not called");
+    crate::faked::faked!(
+        "user32",
+        "SetWindowsHookExA: the hook is accepted and never called"
+    );
     // A handle per hook type (WH_MIN is -1): never 0, which would be a failure.
     0x4802u32.wrapping_add(idHook as u32).max(1)
 }

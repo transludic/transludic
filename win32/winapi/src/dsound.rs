@@ -1354,6 +1354,7 @@ pub mod IDirectSound {
         DS_OK
     }
 
+    // Wine: dlls/dsound/dsound.c DirectSoundDevice_DuplicateSoundBuffer
     #[win32_derive::dllexport]
     pub fn DuplicateSoundBuffer(
         ctx: &mut Context,
@@ -1487,6 +1488,7 @@ pub mod IDirectSoundBuffer {
         }
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         let mut state = lock();
@@ -1750,6 +1752,7 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Unlock
     #[win32_derive::dllexport]
     pub fn Unlock(
         ctx: &mut Context,
@@ -1801,6 +1804,7 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play
     #[win32_derive::dllexport]
     pub fn Play(
         _ctx: &mut Context,
