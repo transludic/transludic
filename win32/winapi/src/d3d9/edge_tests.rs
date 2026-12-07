@@ -275,3 +275,14 @@ fn desktop_mode_is_desktop_window() {
     assert_eq!((w, h), crate::user32::DESKTOP_SIZE);
     assert!(MODES.iter().filter(|&&(mw, mh)| mw < w && mh < h).count() >= 4);
 }
+
+/// Direct3DCreate9Ex isn't available (Wine's dlls/d3d9/tests/d3d9ex.c accepts
+/// D3DERR_NOTAVAILABLE and skips): the result and a null object, no IDirect3D9Ex.
+#[test]
+fn direct3dcreate9ex_not_available() {
+    let mut ctx = context();
+    let out = 0x2000;
+    ctx.memory.write::<u32>(out, 0xdead_beef);
+    assert_eq!(Direct3DCreate9Ex(&mut ctx, 32, out), 0x8876_086a);
+    assert_eq!(ctx.memory.read::<u32>(out), 0);
+}
