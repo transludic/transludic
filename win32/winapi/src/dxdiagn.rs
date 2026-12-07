@@ -234,11 +234,14 @@ pub mod IDxDiagProvider {
         E_NOINTERFACE
     }
 
+    // Wine: dlls/dxdiagn/provider.c IDxDiagProviderImpl_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         add_ref(this)
     }
 
+    /// The count drops; the object isn't freed (Wine's frees it at 0).
+    // Wine: dlls/dxdiagn/provider.c IDxDiagProviderImpl_Release
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
         release(this)
@@ -328,11 +331,14 @@ pub mod IDxDiagContainer {
         E_NOINTERFACE
     }
 
+    // Wine: dlls/dxdiagn/container.c IDxDiagContainerImpl_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         add_ref(this)
     }
 
+    /// The count drops; the object isn't freed (Wine's frees it at 0).
+    // Wine: dlls/dxdiagn/container.c IDxDiagContainerImpl_Release
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
         release(this)

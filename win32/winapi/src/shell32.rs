@@ -151,6 +151,7 @@ fn create_dirs(path: &str) {
 
 /// SHGetFolderPathA (shell32, and shfolder.dll's for older programs: Halo): the CSIDL folders
 /// SHGetKnownFolderPath has, under C:\Users\Player, created with CSIDL_FLAG_CREATE.
+// Wine: dlls/shell32/shellpath.c SHGetFolderPathA (SHGetFolderPathAndSubDirW's folders)
 #[win32_derive::dllexport]
 pub fn SHGetFolderPathA(
     ctx: &mut Context,

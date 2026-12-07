@@ -45,6 +45,7 @@ impl DC {
     }
 }
 
+// Wine: dlls/win32u/dc.c NtGdiCreateCompatibleDC (a 1x1 monochrome default bitmap)
 #[win32_derive::dllexport]
 pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
     // 1x1 monochrome bitmap

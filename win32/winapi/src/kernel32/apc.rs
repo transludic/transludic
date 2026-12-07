@@ -138,6 +138,7 @@ pub(crate) fn thread_of(ctx: &Context, h: HANDLE) -> Option<u32> {
     }
 }
 
+// Wine: dlls/kernelbase/thread.c QueueUserAPC (NtQueueApcThread with the function as argument)
 #[win32_derive::dllexport]
 pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32) -> u32 {
     let Some(tid) = thread_of(ctx, hThread) else {

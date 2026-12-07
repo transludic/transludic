@@ -508,11 +508,13 @@ pub fn GetWindowLongA(_ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u32 {
     get_window_long(hWnd, nIndex)
 }
 
+// Wine: dlls/user32/win.c SetWindowLongW (dlls/win32u/window.c set_window_long)
 #[win32_derive::dllexport]
 pub fn SetWindowLongW(_ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32) -> u32 {
     set_window_long(hWnd, nIndex, dwNewLong, true)
 }
 
+// Wine: dlls/user32/win.c SetWindowLongA (dlls/win32u/window.c set_window_long, ansi)
 #[win32_derive::dllexport]
 pub fn SetWindowLongA(_ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32) -> u32 {
     set_window_long(hWnd, nIndex, dwNewLong, false)

@@ -101,6 +101,7 @@ fn call(ctx: &mut Context, callback: u32, value: u32) {
     ctx.call_guest(f, &[value]);
 }
 
+// Wine: dlls/kernelbase/thread.c FlsAlloc (dlls/ntdll/thread.c RtlFlsAlloc)
 #[win32_derive::dllexport]
 pub fn FlsAlloc(ctx: &mut Context, lpCallback: u32) -> u32 {
     match fls(|f| f.alloc(ctx.thread_id, lpCallback)) {
@@ -114,6 +115,7 @@ pub fn FlsAlloc(ctx: &mut Context, lpCallback: u32) -> u32 {
 
 /// FlsFree: the index's callback runs for every thread's non-null value (on this thread, as in
 /// Wine), then the index is free.
+// Wine: dlls/kernelbase/thread.c FlsFree (dlls/ntdll/thread.c RtlFlsFree)
 #[win32_derive::dllexport]
 pub fn FlsFree(ctx: &mut Context, dwFlsIndex: u32) -> bool {
     let Some((callback, values)) = fls(|f| f.free(dwFlsIndex)) else {
@@ -128,6 +130,7 @@ pub fn FlsFree(ctx: &mut Context, dwFlsIndex: u32) -> bool {
     true
 }
 
+// Wine: dlls/kernelbase/thread.c FlsGetValue (dlls/ntdll/thread.c RtlFlsGetValue)
 #[win32_derive::dllexport]
 pub fn FlsGetValue(ctx: &mut Context, dwFlsIndex: u32) -> u32 {
     match fls(|f| f.get(ctx.thread_id, dwFlsIndex)) {
@@ -142,6 +145,7 @@ pub fn FlsGetValue(ctx: &mut Context, dwFlsIndex: u32) -> u32 {
     }
 }
 
+// Wine: dlls/kernelbase/thread.c FlsSetValue (dlls/ntdll/thread.c RtlFlsSetValue)
 #[win32_derive::dllexport]
 pub fn FlsSetValue(ctx: &mut Context, dwFlsIndex: u32, lpFlsData: u32) -> bool {
     if fls(|f| f.set(ctx.thread_id, dwFlsIndex, lpFlsData)) {

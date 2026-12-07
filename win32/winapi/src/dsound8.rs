@@ -1389,12 +1389,14 @@ pub mod IClassFactory {
     }
 
     /// A static object: Wine's DSCF_AddRef answers 2.
+    // Wine: dlls/dsound/dsound_main.c DSCF_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
         2
     }
 
     /// A static object, never freed: Wine's DSCF_Release answers 1.
+    // Wine: dlls/dsound/dsound_main.c DSCF_Release
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
         1

@@ -98,6 +98,7 @@ pub fn CoInitialize(ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
     apartments(|a| a.enter(ctx.thread_id, COINIT_APARTMENTTHREADED))
 }
 
+// Wine: dlls/combase/combase.c CoUninitialize (leave_apartment)
 #[win32_derive::dllexport]
 pub fn CoUninitialize(ctx: &mut Context) {
     apartments(|a| a.leave(ctx.thread_id));
