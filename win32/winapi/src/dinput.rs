@@ -957,6 +957,7 @@ mod tests {
             vkey: b'A',
             extended: false,
             repeat: false,
+            time: None,
         };
         input.on_key(&key, true);
         input.on_key(&key, false);

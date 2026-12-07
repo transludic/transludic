@@ -235,6 +235,7 @@ impl Mouse {
             y: y.clamp(0, (h as i32 - 1).max(0)) as u32,
             button: host::MouseButton::empty(),
             buttons: self.held(),
+            time: None,
         }
     }
 
@@ -612,8 +613,13 @@ impl Input {
         (if down || latched { 0x8000 } else { 0 }) | pressed as u16
     }
 
+    /// A key went down or up. A buffered event's dwTimeStamp is when it happened, where the
+    /// host knows (the page's event.timeStamp), not when it was taken: a key the page took late
+    /// still carries its true press and release times.
+    // Wine: dlls/dinput/keyboard.c keyboard_handle_event (queue_event with GetCurrentTime() as
+    // the hook receives the key: on Windows, when it happened).
     pub fn on_key(&mut self, key: &host::KeyMessage, down: bool) {
-        let now = host::host().time();
+        let now = key.time.unwrap_or_else(|| host::host().time());
         self.set_key(key.vkey, down, !key.repeat, now);
         if let Some((generic, other)) = key_sides(key.vkey) {
             // The generic entry stays down while either side is held.
@@ -646,7 +652,7 @@ impl Input {
 
     pub fn on_mouse(&mut self, mouse: &host::MouseMessage) {
         self.move_to(mouse.x as i32, mouse.y as i32);
-        self.set_buttons(mouse.buttons);
+        self.set_buttons(mouse.buttons, mouse.time);
     }
 
     /// The cursor is at (x, y), which may be outside the window (MouseTo): DirectInput sees
@@ -703,7 +709,8 @@ impl Input {
         self.mouse.dy = self.mouse.dy.saturating_add(dy);
     }
 
-    fn set_buttons(&mut self, held: host::MouseButton) {
+    /// The buttons held now; `time`: when they changed, where the host knows (see on_key).
+    fn set_buttons(&mut self, held: host::MouseButton, time: Option<u32>) {
         // DIMOUSESTATE orders buttons left, right, middle.
         let buttons = [
             host::MouseButton::Left,
@@ -718,7 +725,7 @@ impl Input {
             self.mouse.buttons[index] = down;
             self.mouse.pressed[index] |= down;
             // GetAsyncKeyState(VK_LBUTTON): Red Alert holds a selection box while it says so.
-            let now = host::host().time();
+            let now = time.unwrap_or_else(|| host::host().time());
             self.set_key(MOUSE_BUTTON_KEYS[index], down != 0, false, now);
             let sequence = self.next_sequence();
             self.mouse_buffer.push(DeviceEvent {
@@ -1037,6 +1044,32 @@ mod tests {
         );
     }
 
+    /// A key's buffered event carries when it happened (the host's time, e.g. the page's
+    /// event.timeStamp), not when it was taken; without one, now.
+    #[test]
+    fn event_time_from_host() {
+        let mut input = Input::default();
+        input.set_buffer_size(true, 8);
+        let key = |time| host::KeyMessage {
+            scancode: 0x1e,
+            vkey: b'A',
+            extended: false,
+            repeat: false,
+            time,
+        };
+        input.on_key(&key(Some(1000)), true);
+        input.on_key(&key(Some(1120)), false);
+        let (events, _) = input.take_events(true, 8, false, false);
+        assert_eq!(
+            events.iter().map(|e| e.time).collect::<Vec<_>>(),
+            [1000, 1120]
+        );
+        let before = host::host().time();
+        input.on_key(&key(None), true);
+        let (events, _) = input.take_events(true, 8, false, false);
+        assert!(events.iter().all(|e| e.time >= before));
+    }
+
     /// A DirectInput key event for the scan code `scancode` (A is 0x1e).
     fn key(input: &mut Input, scancode: u8, down: bool) {
         let key = host::KeyMessage {
@@ -1044,6 +1077,7 @@ mod tests {
             vkey: b'A',
             extended: false,
             repeat: false,
+            time: None,
         };
         input.on_key(&key, down);
     }
@@ -1186,20 +1220,20 @@ mod tests {
         let mut input = Input::default();
         let mut held = host::MouseButton::empty();
         held |= host::MouseButton::Left;
-        input.set_buttons(held);
-        input.set_buttons(host::MouseButton::empty());
+        input.set_buttons(held, None);
+        input.set_buttons(host::MouseButton::empty(), None);
         let mut down = [0; MOUSE_BUTTONS];
         down[0] = KEY_DOWN;
         assert_eq!(input.mouse.take_state().1, down);
         assert_eq!(input.mouse.take_state().1, [0; MOUSE_BUTTONS]);
         // Held across reads: down at each.
-        input.set_buttons(held);
+        input.set_buttons(held, None);
         assert_eq!(input.mouse.take_state().1, down);
         assert_eq!(input.mouse.take_state().1, down);
         // GetAsyncKeyState(VK_LBUTTON) latches the same way.
-        input.set_buttons(host::MouseButton::empty());
-        input.set_buttons(held);
-        input.set_buttons(host::MouseButton::empty());
+        input.set_buttons(host::MouseButton::empty(), None);
+        input.set_buttons(held, None);
+        input.set_buttons(host::MouseButton::empty(), None);
         let now = host::host().time();
         assert_eq!(input.async_key_state(0x01, now), 0x8001);
         assert_eq!(input.async_key_state(0x01, now), 0);
