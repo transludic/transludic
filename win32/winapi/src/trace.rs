@@ -3,7 +3,7 @@
 //! dllexport functions generate code to look up their tracing status from here.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 #[derive(Clone, Copy)]
 pub enum Trace {
@@ -118,23 +118,34 @@ fn slot() -> Option<&'static LastCall> {
     LAST_CALLS.get(i)
 }
 
-/// Whether winapi calls are noted (THESEUS_LAST_CALLS, read at startup: the page sets it for
-/// ?telemetry, whose stall reports show each thread's last call). Off, a call costs one relaxed
-/// load and a branch; slot() is then None for every thread, so the other notes are off too.
-static CALLS_ON: AtomicBool = AtomicBool::new(false);
+/// Whether winapi calls are noted (THESEUS_LAST_CALLS: the web page sets it, unless hosted, for
+/// the stall reports that show each thread's last call): CALLS_UNKNOWN until the first call reads
+/// the env (by then the page's env is in place, whichever entry point started the program).
+/// Off, a call costs one relaxed load and a branch; slot() is then None for every thread, so the
+/// other notes are off too.
+static CALLS: AtomicU8 = AtomicU8::new(CALLS_UNKNOWN);
+const CALLS_UNKNOWN: u8 = 0;
+const CALLS_OFF: u8 = 1;
+const CALLS_ON: u8 = 2;
 
-/// Turn the call notes on if THESEUS_LAST_CALLS asks (crash::install, once the env is set).
+/// Read THESEUS_LAST_CALLS now (crash::install; the first call does it otherwise).
 pub fn init_from_env() {
-    if host::env_var("THESEUS_LAST_CALLS").is_some_and(|v| !v.is_empty() && v != "0") {
-        CALLS_ON.store(true, Ordering::Relaxed);
-    }
+    let on = host::env_var("THESEUS_LAST_CALLS").is_some_and(|v| !v.is_empty() && v != "0");
+    CALLS.store(if on { CALLS_ON } else { CALLS_OFF }, Ordering::Relaxed);
 }
 
 /// A winapi call (every dllexport wrapper): this thread's slot notes it.
 #[inline]
 pub fn note_call(thread_id: u32, name: &'static str, ret: u32) {
-    if !CALLS_ON.load(Ordering::Relaxed) {
-        return;
+    let calls = CALLS.load(Ordering::Relaxed);
+    if calls != CALLS_ON {
+        if calls == CALLS_OFF {
+            return;
+        }
+        init_from_env();
+        if CALLS.load(Ordering::Relaxed) != CALLS_ON {
+            return;
+        }
     }
     note_call_on(thread_id, name, ret);
 }
@@ -200,5 +211,50 @@ pub fn note_state(state: u32) {
 pub fn note_spin() {
     if let Some(s) = slot() {
         s.spins.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// THESEUS_LAST_CALLS set before the first call (as the page sets it) turns the notes on
+    /// without anything reading it first: the first call claims a slot and notes itself.
+    #[test]
+    fn calls_noted_when_env_set() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::calls_noted_when_env_set"),
+            || {
+                // SAFETY: in its own process, before any thread reads the environment.
+                unsafe { std::env::set_var("THESEUS_LAST_CALLS", "1") };
+                note_call(5, "Sleep", 0x401000);
+                note_call(5, "Sleep", 0x401000);
+                let s = LAST_CALLS
+                    .iter()
+                    .find(|s| s.thread.load(Ordering::Relaxed) == 5)
+                    .expect("a slot");
+                assert_eq!(s.calls.load(Ordering::Relaxed), 2);
+                assert_eq!(s.len.load(Ordering::Relaxed), 5);
+                assert_eq!(s.ret.load(Ordering::Relaxed), 0x401000);
+            },
+        );
+    }
+
+    /// Without it, nothing is noted.
+    #[test]
+    fn calls_not_noted_without_env() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::calls_not_noted_without_env"),
+            || {
+                // SAFETY: in its own process, before any thread reads the environment.
+                unsafe { std::env::remove_var("THESEUS_LAST_CALLS") };
+                note_call(6, "Sleep", 0);
+                assert!(
+                    LAST_CALLS
+                        .iter()
+                        .all(|s| s.thread.load(Ordering::Relaxed) == 0)
+                );
+            },
+        );
     }
 }

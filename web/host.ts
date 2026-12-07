@@ -2053,8 +2053,10 @@ async function main() {
   // fills the page (index.html).
   const scale = renderScale(name, params);
   if (scale.env) env.push(["THESEUS_GL_SCALE", scale.env]);
-  // Each thread's last winapi call, for the stall reports (winapi trace.rs; off, it costs nothing).
-  if (telemetry) env.push(["THESEUS_LAST_CALLS", "1"]);
+  // Each thread's last winapi call, for the stall reports (winapi trace.rs): the telemetry's and
+  // the test harnesses' (threadCalls, read with or without ?telemetry). Not on a hosted page,
+  // which has neither; off, a call costs a load and a branch.
+  if (!HOSTED) env.push(["THESEUS_LAST_CALLS", "1"]);
   console.log(`render scale: ${scale.env ?? "1"} (${scale.from}, dpr ${devicePixelRatio})`);
   telemetry?.sample({ kind: "renderScale", ...scale, dpr: devicePixelRatio });
   if (scale.auto) host.onFrame = watchScale(name, FPS, () => host.glCanvas, (text) => {
