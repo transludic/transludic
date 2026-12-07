@@ -45,8 +45,8 @@ Ranked by reachability (from each finding's enclosing function, by name; a heuri
 and by subsystem: user32, d3d9, dsound, ddraw, kernel32's files and the window and mode paths
 first. Score = category weight x tier weight (+ subsystem bonus).
 
-The gate: each finding's key is file::function::category::code (the code with its whitespace
-taken out) and its count in that function, so editing other lines doesn't make a finding new.
+The gate: each finding's key is file::function::category::code (the category as found, before
+the guard checks above move it; the code with its whitespace taken out) and its count in that function, so editing other lines doesn't make a finding new.
 Exits 1 if a key isn't in the accepted file or occurs more often than accepted, 0 if not, 2 on
 bad input. The accepted file is one "key count" per line, '# why' optional after it.
 """
@@ -503,6 +503,9 @@ def main():
     for rel, line, col, cat, text, msg in raw:
         if rel not in files:
             continue
+        # The gate's key takes the category as found, before the function's own checks move it
+        # (index to index-guarded...): a fix that adds a bounds check mustn't make a new key.
+        key_cat = cat
         lines = files[rel][0]
         src_line = lines[line - 1] if 0 < line <= len(lines) else ""
         stripped_line = files[rel][1].splitlines()[line - 1] if line - 1 < len(files[rel][1].splitlines()) else ""
@@ -539,13 +542,14 @@ def main():
         findings.append({
             "file": rel, "line": line, "fn": f.qual if f else "-", "cat": cat, "tier": t,
             "score": score, "code": text or src_line.strip(), "src": src_line.strip(), "why": why,
+            "key_cat": key_cat,
         })
     findings.sort(key=lambda x: (-x["score"], x["file"], x["line"]))
 
     # Keys for the gate: file::fn::category::code, with a count.
-    counts = collections.Counter(f'{x["file"]}::{x["fn"]}::{x["cat"]}::{norm_code(x["code"])}' for x in findings)
     for x in findings:
-        x["key"] = f'{x["file"]}::{x["fn"]}::{x["cat"]}::{norm_code(x["code"])}'
+        x["key"] = f'{x["file"]}::{x["fn"]}::{x["key_cat"]}::{norm_code(x["code"])}'
+    counts = collections.Counter(x["key"] for x in findings)
 
     by_cat = collections.Counter(x["cat"] for x in findings)
     by_tier = collections.Counter(x["tier"] for x in findings)
