@@ -400,3 +400,27 @@ pub fn exit_thread() -> ! {
         std::thread::park();
     }
 }
+
+/// Wait while `*word` is `val`, at most `timeout_ns`, or until `word_wake` (web workers:
+/// `memory.atomic.wait32`; without the worker build, return at once). For winapi's parallel-mode
+/// lock (gil.rs plock).
+#[cfg(target_family = "wasm")]
+pub fn word_wait(word: &std::sync::atomic::AtomicU32, val: u32, timeout_ns: i64) {
+    #[cfg(feature = "wasm_worker")]
+    unsafe {
+        std::arch::wasm32::memory_atomic_wait32(word.as_ptr() as *mut i32, val as i32, timeout_ns);
+    }
+    #[cfg(not(feature = "wasm_worker"))]
+    let _ = (word, val, timeout_ns);
+}
+
+/// Wake up to `n` waiters in `word_wait` on `word`.
+#[cfg(target_family = "wasm")]
+pub fn word_wake(word: &std::sync::atomic::AtomicU32, n: u32) {
+    #[cfg(feature = "wasm_worker")]
+    unsafe {
+        std::arch::wasm32::memory_atomic_notify(word.as_ptr() as *mut i32, n);
+    }
+    #[cfg(not(feature = "wasm_worker"))]
+    let _ = (word, n);
+}

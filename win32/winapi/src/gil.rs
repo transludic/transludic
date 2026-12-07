@@ -945,20 +945,12 @@ mod plock {
     #[cfg(target_family = "wasm")]
     fn wait(val: u32) {
         // Woken by unlock's notify, or after 10 ms to look again.
-        unsafe {
-            core::arch::wasm32::memory_atomic_wait32(
-                WORD.as_ptr() as *mut i32,
-                val as i32,
-                10_000_000,
-            );
-        }
+        host::word_wait(&WORD, val, 10_000_000);
     }
 
     #[cfg(target_family = "wasm")]
     fn wake_one() {
-        unsafe {
-            core::arch::wasm32::memory_atomic_notify(WORD.as_ptr() as *mut i32, 1);
-        }
+        host::word_wake(&WORD, 1);
     }
 
     #[cfg(not(any(target_os = "linux", target_family = "wasm")))]
