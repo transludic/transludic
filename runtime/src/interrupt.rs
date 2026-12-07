@@ -109,3 +109,28 @@ pub fn spin_wait() {
         f();
     }
 }
+
+/// Hooks around guest code run from the host (Context::cpu_loop, call_x64): winapi's parallel
+/// threads (gil.rs, THESEUS_THREADS=parallel) let go of the winapi lock while the guest runs a
+/// callback and take it back after. `enter` returns what `leave` needs to restore.
+static GUEST_HOOKS: OnceLock<(fn() -> u32, fn(u32))> = OnceLock::new();
+
+pub fn set_guest_hooks(enter: fn() -> u32, leave: fn(u32)) {
+    let _ = GUEST_HOOKS.set((enter, leave));
+}
+
+/// Running guest code from the host until the guard drops (also on an unwind).
+pub struct GuestRun(u32);
+
+#[inline]
+pub fn guest_run() -> Option<GuestRun> {
+    GUEST_HOOKS.get().map(|h| GuestRun((h.0)()))
+}
+
+impl Drop for GuestRun {
+    fn drop(&mut self) {
+        if let Some(h) = GUEST_HOOKS.get() {
+            (h.1)(self.0);
+        }
+    }
+}

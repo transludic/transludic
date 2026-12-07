@@ -117,6 +117,8 @@ fn on_interrupt(ctx: &mut Context) {
     if ctx.thread_id == TIMER_THREAD.load(Ordering::Relaxed)
         && !crate::kernel32::in_critical_section()
     {
+        // Served from guest code (runtime's trampoline): outside winapi in parallel mode.
+        let _lock = crate::gil::enter("winmm timer interrupt");
         run_timers(ctx);
     }
 }

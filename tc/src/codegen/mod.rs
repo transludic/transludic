@@ -118,7 +118,19 @@ fn instr_name(instr: &iced_x86::Instruction) -> String {
 /// Translating a flat DOS module (Module::is_flat_dos): segment registers are selectors whose
 /// bases matter (DOS/4GW's PSP and environment selectors), kept only in ctx (never in function
 /// locals), and accessed through Context methods so function mode syncs around them.
+/// TC_ATOMICS=1: lock-prefixed instructions and xchg with memory become atomic operations on
+/// guest memory (runtime Memory::atomic_*), for guest threads running in parallel (winapi
+/// gil.rs, THESEUS_THREADS=parallel). Off: they translate as the plain instruction, which only
+/// threads that take turns can rely on.
+fn atomics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TC_ATOMICS").as_deref() == Ok("1"))
+}
+
 thread_local! {
+    /// gen_locked is generating the body of an atomic loop: the memory operand reads as
+    /// `__old` and writes `__new`.
+    static ATOMIC_OP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The instruction generated last was `mov ss, ...` (flat DOS stack switches).
     static PREV_MOV_SS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -364,6 +376,10 @@ impl<'a> CodeGen<'a> {
 
     /// The memory operand's value as `typ` (u8..u64, f32, f64): a lifted slot or guest memory.
     pub fn read_mem(&self, instr: &iced_x86::Instruction, typ: &str) -> String {
+        if ATOMIC_OP.get() {
+            // gen_locked: the operand's value is the atomic loop's.
+            return "__old".into();
+        }
         let Some((name, bits)) = self.slot(instr) else {
             if self.low_operand(instr) {
                 return format!("ctx.memory.read_low::<{typ}>({})", self.gen_addr(instr));
@@ -387,6 +403,9 @@ impl<'a> CodeGen<'a> {
 
     /// Store `expr` (of type `typ`) to the memory operand: a lifted slot or guest memory.
     pub fn write_mem(&self, instr: &iced_x86::Instruction, typ: &str, expr: String) -> String {
+        if ATOMIC_OP.get() {
+            return format!("__new = {expr};");
+        }
         let Some((name, bits)) = self.slot(instr) else {
             if self.low_operand(instr) {
                 return format!(
@@ -774,7 +793,8 @@ impl<'a> CodeGen<'a> {
                 return Ok(());
             }
         }
-        if self.codegen_control_flow(instr) {
+        if atomics() && self.gen_locked(&instr.iced) {
+        } else if self.codegen_control_flow(instr) {
         } else if sse() && self.codegen_sse(&instr.iced) {
             // SSE in 32-bit code stays untranslated unless tc --sse: its xmm registers live in
             // Context::cpu64, which only the x64 runtime has (other 32-bit programs keep the
@@ -788,6 +808,92 @@ impl<'a> CodeGen<'a> {
             anyhow::bail!("{:?} not implemented", instr.iced.mnemonic());
         }
         Ok(())
+    }
+
+    /// TC_ATOMICS: a locked read-modify-write of guest memory (a lock prefix, or xchg with a
+    /// memory operand, which x86 locks implicitly) as an atomic operation. xchg, xadd and
+    /// cmpxchg map to swap, fetch_add and compare-exchange; the rest (add, inc, or, bts, ...)
+    /// to a compare-exchange loop around the instruction's own code, its memory operand read
+    /// as `__old` and written to `__new`, the flags restored before each try. False if the
+    /// instruction isn't one (or its operand is a lifted frame slot: a local).
+    fn gen_locked(&mut self, x: &iced_x86::Instruction) -> bool {
+        use iced_x86::Mnemonic::*;
+        use iced_x86::OpKind;
+        let Some(m) = (0..x.op_count()).find(|&n| x.op_kind(n) == OpKind::Memory) else {
+            return false;
+        };
+        if !(x.has_lock_prefix() || x.mnemonic() == Xchg) || self.slot(x).is_some() {
+            return false;
+        }
+        let t = format!("u{}", mem_size(x));
+        let addr = self.gen_addr(x);
+        let other = 1 - m.min(1);
+        match x.mnemonic() {
+            Xchg => {
+                let r = x.op_register(other);
+                self.line(format!(
+                    "{{ let __t = ctx.memory.atomic_swap::<{t}>({addr}, {}); {} }}",
+                    get_reg(r),
+                    set_reg(r, "__t".into())
+                ));
+            }
+            Xadd if m == 0 => {
+                let r = x.op_register(1);
+                self.line(format!(
+                    "{{ let __s: {t} = {}; let __old = ctx.memory.atomic_fetch_add::<{t}>({addr}, __s); \
+                     add(__old, __s, &mut ctx.cpu.flags); {} }}",
+                    get_reg(r),
+                    set_reg(r, "__old".into())
+                ));
+            }
+            Cmpxchg if m == 0 => {
+                use iced_x86::Register::*;
+                let acc = match mem_size(x) {
+                    8 => AL,
+                    16 => AX,
+                    32 => EAX,
+                    _ => RAX,
+                };
+                self.line(format!(
+                    "{{ let (__a, __s): ({t}, {t}) = ({}, {}); \
+                     let __old = ctx.memory.atomic_cmpxchg::<{t}>({addr}, __a, __s); \
+                     sub(__a, __old, &mut ctx.cpu.flags); \
+                     if !ctx.cpu.flags.contains(Flags::ZF) {{ {} }} }}",
+                    get_reg(acc),
+                    get_reg(x.op_register(1)),
+                    set_reg(acc, "__old".into())
+                ));
+            }
+            _ if m == 0 => {
+                let start = self.buf.len();
+                struct Reset;
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        ATOMIC_OP.set(false);
+                    }
+                }
+                ATOMIC_OP.set(true);
+                let reset = Reset;
+                let ok = self.codegen_math(x) || self.codegen_misc(x);
+                drop(reset);
+                let body = self.buf.split_off(start);
+                if !ok {
+                    return false;
+                }
+                self.line(format!(
+                    "{{ let __a: u32 = {addr}; let __f0 = ctx.cpu.flags; \
+                     let mut __old: {t} = ctx.memory.atomic_load::<{t}>(__a); loop {{ \
+                     ctx.cpu.flags = __f0; #[allow(unused_assignments)] let mut __new: {t} = __old;"
+                ));
+                self.buf.push_str(&body);
+                self.line(format!(
+                    "match ctx.memory.atomic_cas::<{t}>(__a, __old, __new) {{ Ok(_) => break, \
+                     Err(__c) => __old = __c }} }} }}"
+                ));
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn gen_init(&mut self) {
