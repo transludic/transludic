@@ -3,8 +3,19 @@
 // (downsampling), the share of a sine sweep's energy that lands above the source's Nyquist
 // frequency, exact passthrough at equal rates, the ring's wrap and the worklet's block-by-block
 // use, and the cost of a render quantum.
-// Run: node --experimental-strip-types web/resample_test.mjs
-import { Resampler } from "./resample.ts";
+// Run: node web/resample_test.mjs [cost] (node 22)
+
+// A plain `node web/<name>_test.mjs` (merge-fixes runs every web test so): the TypeScript module
+// it tests needs node's type stripping (node 22: --experimental-strip-types), so without it the
+// test starts itself again with it. (Hence the dynamic import below: a static import of a .ts
+// file fails before any code here runs.)
+if (!process.features.typescript) {
+  const { spawnSync } = await import("node:child_process");
+  const flags = ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", ...process.execArgv];
+  const r = spawnSync(process.execPath, [...flags, ...process.argv.slice(1)], { stdio: "inherit" });
+  process.exit(r.status ?? 1);
+}
+const { Resampler } = await import("./resample.ts");
 
 const OUT = 44100;
 const QUANTUM = 128;
