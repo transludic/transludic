@@ -284,6 +284,26 @@ impl MessageQueue {
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
             host::Message::MouseWheel(delta) => return self.wheel(delta),
+            host::Message::Activate => {
+                let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else {
+                    return;
+                };
+                // WM_ACTIVATEAPP(TRUE), WM_ACTIVATE(WA_ACTIVE), WM_SETFOCUS, as Windows sends
+                // them when the user switches back to the program.
+                for (message, wParam) in
+                    [(WM::ACTIVATEAPP, 1), (WM::ACTIVATE, 1), (WM::SETFOCUS, 0)]
+                {
+                    self.messages.push_back(MSG {
+                        hwnd,
+                        message: message as u32,
+                        wParam,
+                        lParam: 0,
+                        time: 0,
+                        pt: POINT::default(),
+                    });
+                }
+                return;
+            }
             host::Message::ViewScroll(dx, dy) => {
                 let mut v = VIEW_SCROLL.lock().unwrap();
                 *v = (v.0 + dx, v.1 + dy);
@@ -472,7 +492,7 @@ impl MessageQueue {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
             MouseMove(mouse) => mouse_msg(WM::MOUSEMOVE, hwnd, &mouse),
-            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) | ViewScroll(..) => {
+            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) | ViewScroll(..) | Activate => {
                 unreachable!("converted in enqueue_message")
             }
             KeyDown(key) => key_msg(hwnd, &key, true),

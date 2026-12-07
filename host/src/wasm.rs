@@ -331,6 +331,12 @@ impl Host {
         self.chan.lock().unwrap().send_async("last_calls", args);
     }
 
+    /// The last window messages delivered (host::last_messages): the page's telemetry reads them.
+    pub fn last_messages(&self, addr: u32, slots: u32) {
+        let args = js_sys::Array::of2(&JsValue::from(addr), &JsValue::from(slots));
+        self.chan.lock().unwrap().send_async("last_messages", args);
+    }
+
     /// Hand a written file to the page, which keeps it across reloads. True if it did (then it
     /// can give it back with read_file).
     pub fn persist_file(&self, path: &str, data: &[u8]) -> bool {
@@ -914,6 +920,7 @@ impl WebHostSendChannel {
             },
             9 => host::Message::MouseWheel(buf[1]),
             10 => host::Message::ViewScroll(buf[1], buf[2]),
+            11 => host::Message::Activate,
             msg => todo!("host message {msg}"),
         })
     }

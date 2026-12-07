@@ -630,6 +630,14 @@ class MessageQueue implements PadSink {
       for (const code of this.held) this.enqueue(new KeyboardEvent("keyup", { code }));
       this.held.clear();
     });
+    // The page shown or focused again: the program hears it is the active application again
+    // (user32: WM_ACTIVATEAPP, WM_ACTIVATE, WM_SETFOCUS). A program that went inactive on some
+    // other message stops drawing until then (Halo, back at its menu on a MacBook, 2026-12-06).
+    const activate = () => {
+      if (document.visibilityState === "visible") this.enqueue(new CustomEvent("activate"));
+    };
+    window.addEventListener("focus", activate);
+    document.addEventListener("visibilitychange", activate);
     // The browser takes Escape to release the pointer and doesn't pass it on; the game's
     // Escape (its menu) is what the player meant, so send one. But only for a loss Escape explains:
     // Firefox also drops the lock on its own (seen at a Return, typing StarCraft's ID name), and an
@@ -1067,6 +1075,7 @@ class Host implements exe.WasmHost {
       pointerto: 8,
       mousewheel: 9,
       viewscroll: 10,
+      activate: 11,
       mousebutton: 2,
       keydown: 5,
       keyup: 6,
@@ -1088,6 +1097,8 @@ class Host implements exe.WasmHost {
         const [dx, dy] = (event as CustomEvent).detail;
         return [10, dx, dy, 0];
       }
+      case "activate":
+        return [11, 0, 0, 0];
       case "mousebutton": {
         // A gamepad's button, where the guest's cursor is.
         const [down, button, buttons] = (event as CustomEvent).detail;
@@ -1191,6 +1202,23 @@ class Host implements exe.WasmHost {
     (globalThis as any).threadCalls = this.threadCalls; // (for test harnesses)
   }
   threadCalls: (() => object[]) | undefined;
+
+  /** The last window messages delivered to the program (host::last_messages; winapi trace.rs
+   * LAST_MESSAGES: a count, then `slots` records of message, wParam, time), oldest first. */
+  last_messages(addr: number, slots: number): void {
+    const words = new Uint32Array(this.wasmMemory.buffer, addr, 1 + 3 * slots);
+    this.messageLog = () => {
+      const n = Atomics.load(words, 0);
+      const out = [];
+      for (let k = Math.max(0, n - slots); k < n; k++) {
+        const i = k % slots;
+        out.push({ msg: Atomics.load(words, 1 + 3 * i).toString(16), w: Atomics.load(words, 2 + 3 * i), at: Atomics.load(words, 3 + 3 * i) });
+      }
+      return out;
+    };
+    (globalThis as any).messageLog = this.messageLog; // (for test harnesses)
+  }
+  messageLog: (() => object[]) | undefined;
 
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
    * `request` whenever the time in the word at `due` (the worker's performance.now() in ms, + 1;
@@ -1784,7 +1812,8 @@ async function main() {
       // The file worker's counts (a read waiting on a fetch shows as inflight).
       const fs = (globalThis as any).fileStats;
       const files = fs ? { inflight: fs.inflight, reads: fs.reads, fetched: fs.fetched } : undefined;
-      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting, ...(threads ? { threads } : {}), ...(files ? { files } : {}), ...(host.pause?.paused ? { paused: true } : {}) };
+      const messages = host.messageLog?.();
+      return { lastCall: func, lastCallAgoMs: Math.round(performance.now() - at), waiting, ...(threads ? { threads } : {}), ...(messages ? { messages } : {}), ...(files ? { files } : {}), ...(host.pause?.paused ? { paused: true } : {}) };
     };
   }
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.

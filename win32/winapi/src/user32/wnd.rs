@@ -157,6 +157,7 @@ pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32
 
 /// SendMessage: run the window's procedure on this message now.
 pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
+    crate::trace::note_message(msg, w);
     let wndproc = state()
         .windows
         .borrow()

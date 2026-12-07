@@ -573,6 +573,9 @@ impl Host {
     /// The guest threads' latest calls (host::last_calls): only the page reads them.
     pub fn last_calls(&self, _addr: u32, _slots: u32) {}
 
+    /// The last window messages delivered (host::last_messages): only the page reads them.
+    pub fn last_messages(&self, _addr: u32, _slots: u32) {}
+
     /// The heartbeat count (host::heartbeat): only the page reads it.
     pub fn heartbeat_counter(&self, _count: &'static std::sync::atomic::AtomicU32) {}
 

@@ -137,6 +137,29 @@ pub fn note_call(thread_id: u32, name: &'static str, ret: u32) {
     s.calls.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The last window messages delivered to the program's window procedures (user32 send_message),
+/// for the page's telemetry (host::last_messages): word 0 counts them, then MSG_SLOTS records of
+/// (message, wParam, time) in a ring at index count % MSG_SLOTS. Mouse motion, timers, paint,
+/// hit-testing and cursor messages are left out, so the ring keeps what changes a program's state
+/// (focus, activation, size, keys).
+pub const MSG_SLOTS: usize = 16;
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO: AtomicU32 = AtomicU32::new(0);
+pub static LAST_MESSAGES: [AtomicU32; 1 + 3 * MSG_SLOTS] = [ZERO; 1 + 3 * MSG_SLOTS];
+
+pub fn note_message(msg: u32, wparam: u32) {
+    // WM_MOUSEMOVE, WM_TIMER, WM_PAINT, WM_NCHITTEST, WM_SETCURSOR, WM_NCMOUSEMOVE.
+    if matches!(msg, 0x200 | 0x113 | 0xf | 0x84 | 0x20 | 0xa0) {
+        return;
+    }
+    static SHOWN: std::sync::Once = std::sync::Once::new();
+    SHOWN.call_once(|| host::last_messages(LAST_MESSAGES.as_ptr() as usize, MSG_SLOTS));
+    let n = LAST_MESSAGES[0].fetch_add(1, Ordering::Relaxed) as usize % MSG_SLOTS;
+    LAST_MESSAGES[1 + 3 * n].store(msg, Ordering::Relaxed);
+    LAST_MESSAGES[2 + 3 * n].store(wparam, Ordering::Relaxed);
+    LAST_MESSAGES[3 + 3 * n].store(host::host().time(), Ordering::Relaxed);
+}
+
 /// This thread's state (LastCall::state) changes: gil.rs.
 pub fn note_state(state: u32) {
     if let Some(s) = slot() {

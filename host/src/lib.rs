@@ -88,6 +88,12 @@ pub fn last_calls(addr: usize, slots: usize) {
     host().last_calls(addr as u32, slots as u32);
 }
 
+/// The ring of the last window messages delivered (winapi trace::LAST_MESSAGES: a count, then
+/// `slots` records of 3 words): the page's telemetry reports it when frames stop.
+pub fn last_messages(addr: usize, slots: usize) {
+    host().last_messages(addr as u32, slots as u32);
+}
+
 /// Wait until the refresh count (refresh_count) is past `seen`, or for `max`, whichever comes
 /// first; without a count, for `max`. Counted as waiting, as `sleep` is.
 pub fn wait_refresh(seen: u32, max: std::time::Duration) {
@@ -214,6 +220,11 @@ pub enum Message {
     ViewScroll(i32, i32),
     KeyDown(KeyMessage),
     KeyUp(KeyMessage),
+    /// The page is shown and focused again (web): user32 tells the program it is the active,
+    /// focused application again. A program that went inactive (Halo: on WM_KILLFOCUS,
+    /// WM_ACTIVATEAPP 0, a minimizing WM_SIZE) stops drawing until it hears so, and nothing
+    /// else would say it.
+    Activate,
 }
 
 /// A report for test runs (winapi crash.rs): `kind` "fail" (a failure: a JSON object) or
