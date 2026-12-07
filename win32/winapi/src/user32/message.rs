@@ -110,7 +110,10 @@ fn mouse_msg(wm: WM, hwnd: HWND, message: &host::MouseMessage) -> MSG {
         message: wm as u32,
         wParam: wParam.bits(),
         lParam: (message.y as u16 as u32) << 16 | message.x as u16 as u32,
-        time: 0, // todo
+        // When the event happened, where the host knows (the page's event.timeStamp), else now.
+        // Wine: server/queue.c queue_mouse_message (input->mouse.time, else the cursor's last
+        // change).
+        time: message.time.unwrap_or_else(|| host::host().time()),
         // TODO: screen coordinates
         pt: POINT {
             x: message.x as i32,
@@ -153,7 +156,9 @@ fn key_msg(hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
         message: message as u32,
         wParam: message_vkey(key.vkey) as u32,
         lParam,
-        time: host::host().time(),
+        // When the key went down or up, where the host knows (the page's event.timeStamp), else
+        // now. Wine: server/queue.c queue_keyboard_message (input->kbd.time, else get_tick_count).
+        time: key.time.unwrap_or_else(|| host::host().time()),
         pt: POINT::default(),
     }
 }

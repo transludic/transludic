@@ -286,10 +286,7 @@ impl Host {
     }
 
     pub fn time(&self) -> u32 {
-        if crate::vclock::on() {
-            return (crate::vclock::now_ns() / 1_000_000) as u32;
-        }
-        now_ms() as u32
+        time_now()
     }
 
     pub fn console_write(&self, text: &[u8]) {
@@ -770,6 +767,14 @@ extern "C" {
     fn send_to_host(msg: &str, args: js_sys::Array, ret: u32);
 }
 
+/// Host::time: the virtual clock's ms when it runs, else the worker's.
+fn time_now() -> u32 {
+    if crate::vclock::on() {
+        return (crate::vclock::now_ns() / 1_000_000) as u32;
+    }
+    now_ms() as u32
+}
+
 impl WebHostSendChannel {
     pub fn new() -> Self {
         Self {}
@@ -897,7 +902,12 @@ impl WebHostSendChannel {
         self.send_sync("set_indexed", args);
     }
 
-    fn parse_message(buf: &[i32; 4]) -> Option<host::Message> {
+    /// A message from the page: [kind, a, b, c, age], where age is how many ms ago the browser's
+    /// event happened (event.timeStamp, web/eventage.ts) for a key or button: the event's time
+    /// is `now` (this host's time()) less that.
+    fn parse_message(buf: &[i32; 5], now: u32) -> Option<host::Message> {
+        // (0: the page doesn't know, or the event is that fresh.)
+        let time = (buf[4] > 0).then(|| now.wrapping_sub(buf[4] as u32));
         // TOOD: some sort of structured encoding
         Some(match buf[0] {
             // No message, or the page failed to give one (FAILED).
@@ -913,6 +923,7 @@ impl WebHostSendChannel {
                     y: buf[2] as u32,
                     button,
                     buttons,
+                    time,
                 };
                 match buf[0] {
                     2 => host::Message::MouseDown(mouse),
@@ -930,6 +941,7 @@ impl WebHostSendChannel {
                     vkey: buf[2] as u8,
                     extended: buf[3] & 1 != 0,
                     repeat: buf[3] & 2 != 0,
+                    time,
                 };
                 if buf[0] == 5 {
                     host::Message::KeyDown(key)
@@ -957,20 +969,20 @@ impl WebHostSendChannel {
         if REGISTERED.load(Ordering::Relaxed) && PENDING.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let mut buf = [0i32; 4];
+        let mut buf = [0i32; 5];
         let addr = PENDING.as_ptr() as u32;
         self.send_sync_buf("poll_message", js_sys::Array::of1(&addr.into()), &mut buf);
         REGISTERED.store(true, Ordering::Relaxed);
-        Self::parse_message(&buf)
+        Self::parse_message(&buf, time_now())
     }
 
     pub fn wait_message(&mut self) -> host::Message {
         loop {
-            let mut buf = [0i32; 4];
+            let mut buf = [0i32; 5];
             self.send_sync_buf("wait_message", js_sys::Array::new(), &mut buf);
             // FAILED: the page couldn't pass on the event it had (it dropped it): wait for the
             // next one.
-            if let Some(msg) = Self::parse_message(&buf) {
+            if let Some(msg) = Self::parse_message(&buf, time_now()) {
                 return msg;
             }
         }

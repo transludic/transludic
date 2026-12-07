@@ -235,6 +235,7 @@ impl Mouse {
             y: y.clamp(0, (h as i32 - 1).max(0)) as u32,
             button: host::MouseButton::empty(),
             buttons: self.held(),
+            time: None,
         }
     }
 
@@ -459,6 +460,11 @@ impl Input {
         std::mem::take(&mut self.async_pressed[vkey as usize])
     }
 
+    /// A key went down or up. A buffered event's dwTimeStamp is when it happened, where the
+    /// host knows (the page's event.timeStamp), not when it was taken: a key the page took late
+    /// still carries its true press and release times.
+    // Wine: dlls/dinput/keyboard.c keyboard_handle_event (queue_event with GetCurrentTime() as
+    // the hook receives the key: on Windows, when it happened).
     pub fn on_key(&mut self, key: &host::KeyMessage, down: bool) {
         self.set_key(key.vkey, down, !key.repeat);
         if let Some((generic, other)) = key_sides(key.vkey) {
@@ -478,14 +484,14 @@ impl Input {
         self.keyboard_buffer.push(DeviceEvent {
             ofs: dik as u32,
             data: if down { KEY_DOWN as u32 } else { 0 },
-            time: host::host().time(),
+            time: key.time.unwrap_or_else(|| host::host().time()),
             sequence,
         });
     }
 
     pub fn on_mouse(&mut self, mouse: &host::MouseMessage) {
         self.move_to(mouse.x as i32, mouse.y as i32);
-        self.set_buttons(mouse.buttons);
+        self.set_buttons(mouse.buttons, mouse.time);
     }
 
     /// The cursor is at (x, y), which may be outside the window (MouseTo): DirectInput sees
@@ -542,7 +548,8 @@ impl Input {
         self.mouse.dy = self.mouse.dy.saturating_add(dy);
     }
 
-    fn set_buttons(&mut self, held: host::MouseButton) {
+    /// The buttons held now; `time`: when they changed, where the host knows (see on_key).
+    fn set_buttons(&mut self, held: host::MouseButton, time: Option<u32>) {
         // DIMOUSESTATE orders buttons left, right, middle.
         let buttons = [
             host::MouseButton::Left,
@@ -562,7 +569,7 @@ impl Input {
             self.mouse_buffer.push(DeviceEvent {
                 ofs: MOUSE_BUTTON_0 + index as u32,
                 data: down as u32,
-                time: host::host().time(),
+                time: time.unwrap_or_else(|| host::host().time()),
                 sequence,
             });
         }
@@ -849,6 +856,32 @@ mod tests {
                 ((500, 0), up), // then the park
             ]
         );
+    }
+
+    /// A key's buffered event carries when it happened (the host's time, e.g. the page's
+    /// event.timeStamp), not when it was taken; without one, now.
+    #[test]
+    fn event_time_from_host() {
+        let mut input = Input::default();
+        input.set_buffer_size(true, 8);
+        let key = |time| host::KeyMessage {
+            scancode: 0x1e,
+            vkey: b'A',
+            extended: false,
+            repeat: false,
+            time,
+        };
+        input.on_key(&key(Some(1000)), true);
+        input.on_key(&key(Some(1120)), false);
+        let (events, _) = input.take_events(true, 8, false);
+        assert_eq!(
+            events.iter().map(|e| e.time).collect::<Vec<_>>(),
+            [1000, 1120]
+        );
+        let before = host::host().time();
+        input.on_key(&key(None), true);
+        let (events, _) = input.take_events(true, 8, false);
+        assert!(events.iter().all(|e| e.time >= before));
     }
 
     /// With no MouseTo under way (pointer lock), motion and buttons are read together as before.

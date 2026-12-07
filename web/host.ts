@@ -3,6 +3,7 @@ import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
 import { closeAudio, openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
+import { eventAge } from "./eventage.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, holdOrdersOn, holdRightChoice, onTouchSettings, touchLayoutFor, touchSettings, type TouchLayout } from "./touchui.js";
 import { renderScale, watchScale } from "./renderscale.js";
@@ -1179,12 +1180,13 @@ class Host implements exe.WasmHost {
   }
 
   private serializeMessage(event: Event): number[] {
-    const msg = this.serializeEvent(event);
+    // [kind, a, b, c, age]: age, how long ago the event happened (eventage.ts).
+    const msg = [...this.serializeEvent(event), eventAge(event.timeStamp, performance.now())];
     if (debugDom) console.log(`input ${event.type} ${(event as PointerEvent).pointerType ?? ""} -> ${msg}`);
     // ?telemetry: every message the program takes, as [ms, frames presented, ...message], posted
     // in "input" samples (a player's session, for replaying it: tools/bots).
     if (this.telemetry) {
-      this.inputLog.push([Math.round(performance.now()), this.renderStats.frames, ...msg]);
+      this.inputLog.push([Math.round(performance.now()), this.renderStats.frames, ...msg.slice(0, 4)]);
       if (this.inputLog.length >= 200 || performance.now() - this.inputLogAt > 2000) {
         this.telemetry.sample({ kind: "input", events: this.inputLog });
         this.inputLog = [];

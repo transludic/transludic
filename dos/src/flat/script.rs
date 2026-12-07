@@ -158,6 +158,7 @@ pub fn due_events(now: u32) -> Vec<Message> {
                     vkey: 0,
                     extended,
                     repeat: false,
+                    time: None,
                 };
                 out.push(if down {
                     Message::KeyDown(k)
@@ -172,6 +173,7 @@ pub fn due_events(now: u32) -> Vec<Message> {
                     y: host::AT_CURSOR,
                     button: b,
                     buttons: if down { b } else { MouseButton::empty() },
+                    time: None,
                 };
                 out.push(if down {
                     Message::MouseDown(m)

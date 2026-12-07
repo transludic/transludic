@@ -273,6 +273,10 @@ pub struct MouseMessage {
     pub button: MouseButton,
     /// Bitfield, which buttons are pressed.
     pub buttons: MouseButton,
+    /// The host's time() when the event happened, where the host knows it (the web page: the
+    /// browser's event.timeStamp, so an event the page took late still carries when it happened);
+    /// None: when it is taken.
+    pub time: Option<u32>,
 }
 
 /// A key press/release, described the way DOS-era Windows apps expect: by
@@ -289,6 +293,9 @@ pub struct KeyMessage {
     pub extended: bool,
     /// Event produced by auto-repeat rather than a fresh press.
     pub repeat: bool,
+    /// The host's time() when the key went down or up, where the host knows it (as
+    /// MouseMessage::time); None: when it is taken.
+    pub time: Option<u32>,
 }
 
 pub enum Message {

@@ -178,6 +178,7 @@ fn key_from_sdl(event: &sdl::events::SDL_KeyboardEvent) -> Option<host::KeyMessa
         vkey,
         extended,
         repeat: event.repeat,
+        time: None,
     })
 }
 
@@ -197,6 +198,7 @@ impl MainThread {
                         y: event.y as u32,
                         button: host::MouseButton::empty(),
                         buttons: mouse_buttons_from_sdl(event.state),
+                        time: None,
                     }));
                 }
                 SDL_EventType::MOUSE_BUTTON_DOWN | SDL_EventType::MOUSE_BUTTON_UP => {
@@ -224,6 +226,7 @@ impl MainThread {
                         y: event.y as u32,
                         button,
                         buttons,
+                        time: None,
                     };
                     if typ == SDL_EventType::MOUSE_BUTTON_DOWN {
                         return Some(host::Message::MouseDown(message));
