@@ -233,8 +233,8 @@ export class WebGPUPlayer {
   private allocated = 0;
   /** The bind groups set in the current pass (syncGroups). */
   private passGroups: any[] = [];
-  /** The program's pipeline turned out invalid: its draws are skipped. */
-  private badPipeline = false;
+  /** Draws skipped for want of a valid pipeline (logged once). */
+  private noPipeline = 0;
   /** The formats of the targets, for the pipeline carried over. */
   private targetSig = "";
   private made = [0, 0];
@@ -359,9 +359,9 @@ export class WebGPUPlayer {
         }
         case Op.SetPipeline: {
           const pl = this.objs[u[p++]!];
-          this.badPipeline = !!pl.__bad;
-          if (this.badPipeline) break;
           this.shadow.pipeline = pl;
+          // An invalid one isn't set (it would fail the submit): its draws are skipped (drawable).
+          if (pl.__bad) break;
           if (this.ensurePass()) {
             this.pass.setPipeline(pl);
             this.commands++;
@@ -390,11 +390,11 @@ export class WebGPUPlayer {
           break;
         }
         case Op.Draw:
-          if (!this.badPipeline && this.ensurePass()) { this.syncGroups(); this.pass.draw(u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!); this.commands++; this.draws++; }
+          if (this.drawable() && this.ensurePass()) { this.syncGroups(); this.pass.draw(u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!); this.commands++; this.draws++; }
           p += 4;
           break;
         case Op.DrawIndexed:
-          if (!this.badPipeline && this.ensurePass()) { this.syncGroups(); this.pass.drawIndexed(u[p]!, u[p + 1]!, u[p + 2]!, i[p + 3]!, u[p + 4]!); this.commands++; this.draws++; }
+          if (this.drawable() && this.ensurePass()) { this.syncGroups(); this.pass.drawIndexed(u[p]!, u[p + 1]!, u[p + 2]!, i[p + 3]!, u[p + 4]!); this.commands++; this.draws++; }
           p += 5;
           break;
         case Op.Viewport: {
@@ -474,6 +474,15 @@ export class WebGPUPlayer {
     // The run's memory may change once the worker gets it back: writes go now.
     this.flushWrites();
     return wait;
+  }
+
+  /** Whether there is a valid pipeline to draw with. One found invalid only after it was set
+   * (asynchronously, popErrorScope) is still the program's: its draws are skipped from then on. */
+  private drawable(): boolean {
+    const pl = this.shadow.pipeline;
+    if (pl && !pl.__bad) return true;
+    if (this.noPipeline++ === 0) this.log(`WebGPU: a draw with ${pl ? "an invalid" : "no"} pipeline skipped (and others after it)`);
+    return false;
   }
 
   private newBuffer(desc: string) {
@@ -793,7 +802,7 @@ export class WebGPUPlayer {
   /** Set the pass state last set again (a new pass starts with none). */
   private restore() {
     const s = this.shadow, pass = this.pass, t = this.targets;
-    if (s.pipeline) { pass.setPipeline(s.pipeline); this.commands++; }
+    if (s.pipeline && !s.pipeline.__bad) { pass.setPipeline(s.pipeline); this.commands++; }
     this.passGroups = [];
     s.vbs.forEach((v, k) => { if (v) { pass.setVertexBuffer(k, v[0], v[1]); this.used.add(v[0]); this.commands++; } });
     if (s.ib) { pass.setIndexBuffer(s.ib[0], s.ib[1], s.ib[2]); this.used.add(s.ib[0]); this.commands++; }
@@ -966,7 +975,7 @@ export class WebGPUPlayer {
     this.commands += 6;
     // Back to the program's state.
     const sh = this.shadow;
-    if (sh.pipeline) { pass.setPipeline(sh.pipeline); this.commands++; }
+    if (sh.pipeline && !sh.pipeline.__bad) { pass.setPipeline(sh.pipeline); this.commands++; }
     // Its group 0 replaced the program's: they go back at the next draw.
     this.passGroups = [];
     const v = sh.viewport ?? [0, 0, t.w, t.h, 0, 1];

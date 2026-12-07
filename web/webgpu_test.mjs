@@ -188,6 +188,21 @@ await test("more clears and blits in a submit than its aux holds", () => {
   play(player, memory, r);
 });
 
+await test("a pipeline found invalid after it was set is neither set again nor drawn with", () => {
+  const { memory, dev, player, logs } = setup();
+  const r = targets(scene(new Rec(), 2), [11]);
+  r.op(Op.SetPipeline, 3).op(Op.Draw, 3, 1, 0, 0).op(Op.Submit);
+  play(player, memory, r);
+  player.objs[3].__bad = true; // (popErrorScope's answer, a frame later)
+  const draws = dev.passes.flatMap((p) => p.calls).filter((c) => c[0] === "draw").length;
+  // A new pass (restore), and a draw with the program's pipeline still set (rec.rs doesn't set it again).
+  const s = targets(new Rec(), [13]).op(Op.Draw, 3, 1, 0, 0);
+  clear(s, [0, 0, 8, 8]).op(Op.Draw, 3, 1, 0, 0).op(Op.Submit);
+  play(player, memory, s);
+  assert(dev.passes.flatMap((p) => p.calls).filter((c) => c[0] === "draw").length === draws + 1, "draws with it skipped (the clear's quad drawn)");
+  assert(logs.some((l) => l.includes("invalid")), "logged");
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);
