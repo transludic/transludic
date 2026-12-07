@@ -385,3 +385,48 @@ pub fn inet_ntoa(ctx: &mut Context, addr: u32) -> u32 {
     ctx.memory[buf..][..s.len()].copy_from_slice(s.as_bytes());
     buf
 }
+
+// Multiplayer-only entry points of id Tech 4 (Prey): listening and accepting aren't supported.
+
+/// accept (ordinal 1): INVALID_SOCKET.
+#[win32_derive::dllexport]
+pub fn ordinal1(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
+    crate::unimplemented_call!("ws2_32!accept", 0xffff_ffffu32, a0, a1, a2)
+}
+
+/// listen (ordinal 13): SOCKET_ERROR.
+#[win32_derive::dllexport]
+pub fn ordinal13(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
+    crate::unimplemented_call!("ws2_32!listen", 0xffff_ffffu32, a0, a1)
+}
+
+/// ntohs (ordinal 15).
+#[win32_derive::dllexport]
+pub fn ordinal15(_ctx: &mut Context, netshort: u32) -> u32 {
+    (netshort as u16).swap_bytes() as u32
+}
+
+/// gethostbyaddr (ordinal 51): no host.
+#[win32_derive::dllexport]
+pub fn ordinal51(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
+    crate::unimplemented_call!("ws2_32!gethostbyaddr", 0u32, a0, a1, a2)
+}
+
+/// WSASetLastError (ordinal 112).
+#[win32_derive::dllexport]
+pub fn ordinal112(ctx: &mut Context, iError: i32) {
+    WSASetLastError(ctx, iError)
+}
+
+/// WSACancelBlockingCall (ordinal 113): nothing blocks.
+#[win32_derive::dllexport]
+pub fn ordinal113(_ctx: &mut Context) -> i32 {
+    0
+}
+
+/// __WSAFDIsSet (ordinal 151): whether socket `s` is in the fd_set (count, then sockets).
+#[win32_derive::dllexport]
+pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> u32 {
+    let n = ctx.memory.read::<u32>(set).min(64);
+    (0..n).any(|i| ctx.memory.read::<u32>(set + 4 + 4 * i) == s) as u32
+}
