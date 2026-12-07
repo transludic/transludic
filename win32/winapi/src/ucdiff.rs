@@ -16,7 +16,7 @@
 //! every function it calls refuses entry and hands its address back here; builtins called
 //! directly (call_builtin_at) reach stubs that replace the program's builtins. A stub records
 //! the call (target, esp, eax ecx edx and six stack words), pops the return address and the
-//! target's stdcall bytes (`<dir>/stubs.txt`: `<addr> <pop bytes> <float result>`), returns
+//! target's stdcall bytes (`<dir>/stubs.txt`: `<addr> <pop bytes> <float result> <x87 pops>`), returns
 //! STUB_EAX + 16n in eax (n: the call's number in the case; a page of the stub heap, so code
 //! may use it as a pointer), STUB_EDX + 16n in edx, n + 0.5 on the x87 stack for a float result,
 //! and continues at the return address. Control reaching a block of another chunk of the same
@@ -40,10 +40,13 @@ const STACK_SIZE: u32 = 0x10_0000;
 
 /// What the harness needs in the child (set before the fork).
 struct Env {
-    /// stub table: target -> (bytes popped besides the return address, float result)
-    stubs: HashMap<u32, (u32, bool)>,
+    /// stub table: target -> (bytes popped besides the return address, float result, x87
+    /// values popped first: the C runtime's _CI* helpers take theirs on the x87 stack)
+    stubs: HashMap<u32, (u32, bool, u32)>,
     /// block start -> the function groups (tc's split chunks share one) it is a block of
     groups: HashMap<u32, Vec<u32>>,
+    /// funcs.map's `x` lines: return address -> the x87 depth change the plan assumes.
+    x87_sites: HashMap<u32, i32>,
     /// The builtins' addresses, in the program's table order (index = stub number).
     builtins: Vec<u32>,
     stub_heap: u32,
@@ -147,7 +150,7 @@ static STUBS: [[[ContFn; 16]; 16]; 16] = [
 
 /// The stub's effect (see the module comment). `popped_ret`: the return address is a guest
 /// one (a call out through dispatch), not call_builtin's marker. Returns the return address.
-fn stub(ctx: &mut Context, target: u32, _guest_ret: bool) -> u32 {
+fn stub(ctx: &mut Context, target: u32, guest_ret: bool) -> u32 {
     let e = env();
     let r = &mut ctx.cpu.regs;
     let esp = r.esp;
@@ -155,9 +158,9 @@ fn stub(ctx: &mut Context, target: u32, _guest_ret: bool) -> u32 {
     for (k, a) in args.iter_mut().enumerate() {
         *a = ctx.memory.read::<u32>(esp.wrapping_add(4 + 4 * k as u32));
     }
-    let (pop, fret, unknown) = match e.stubs.get(&target) {
-        Some(&(p, f)) => (p, f, false),
-        None => (0, false, true),
+    let (pop, fret, fpop, unknown) = match e.stubs.get(&target) {
+        Some(&(p, f, k)) => (p, f, k, false),
+        None => (0, false, 0, true),
     };
     let n = EVENTS.with(|ev| {
         let mut ev = ev.borrow_mut();
@@ -175,8 +178,23 @@ fn stub(ctx: &mut Context, target: u32, _guest_ret: bool) -> u32 {
     r.esp = esp.wrapping_add(4 + pop);
     r.eax = e.stub_heap + (n % 256) * 0x1000;
     r.edx = STUB_EDX + 16 * n;
-    if fret {
-        ctx.cpu.fpu.push(n as f64 + 0.5);
+    // The x87: what the translation's static plan assumes for this call, if it has one (the
+    // return address's `x` line in funcs.map), else the target's own effect.
+    let site = if guest_ret {
+        ret
+    } else {
+        ctx.cpu.regs.eip_context
+    };
+    let (fpop, fpush) = match e.x87_sites.get(&site) {
+        Some(&d) if d + fpop as i32 >= 0 => (fpop, (d + fpop as i32) as u32),
+        Some(&d) => ((-d) as u32, 0),
+        None => (fpop, fret as u32),
+    };
+    for _ in 0..fpop {
+        ctx.cpu.fpu.pop();
+    }
+    for k in 0..fpush {
+        ctx.cpu.fpu.push(n as f64 + 0.5 + k as f64);
     }
     ret
 }
@@ -260,9 +278,36 @@ fn write_all(fd: i32, mut b: &[u8]) {
 static mut CHILD_FD: i32 = -1;
 
 extern "C" fn on_fault(_sig: i32) {
+    fault_exit(0, false);
+}
+
+/// A guest fault in the child: report where (the guest address, when it is one) and exit.
+static mut GUEST_BASE: usize = 0;
+
+extern "C" fn on_fault_info(sig: i32, info: *mut libc::siginfo_t, _uctx: *mut libc::c_void) {
+    let at = unsafe { (*info).si_addr() } as usize;
+    let base = unsafe { GUEST_BASE };
+    let known = sig == libc::SIGSEGV || sig == libc::SIGBUS;
+    fault_exit(
+        at.wrapping_sub(base),
+        known && at >= base && at - base < 1 << 33,
+    );
+}
+
+fn fault_exit(addr: usize, known: bool) {
     unsafe {
-        let msg = b"\nstop fault\n";
-        libc::write(CHILD_FD, msg.as_ptr().cast(), msg.len());
+        let mut msg = *b"\nstop fault 0000000000\n";
+        let n = if known {
+            for k in 0..10 {
+                let d = ((addr >> (4 * (9 - k))) & 15) as u8;
+                msg[13 + k] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            }
+            msg.len()
+        } else {
+            msg[12] = b'\n';
+            13
+        };
+        libc::write(CHILD_FD, msg.as_ptr().cast(), n);
         libc::_exit(3);
     }
 }
@@ -271,11 +316,15 @@ extern "C" fn on_fault(_sig: i32) {
 fn run_case(ctx: &mut Context, c: &Case, fd: i32, guest_len: usize) {
     unsafe {
         CHILD_FD = fd;
+        GUEST_BASE = ctx.memory.as_ptr() as usize;
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_fault_info as *const () as usize;
+        sa.sa_flags = libc::SA_SIGINFO;
         for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE] {
-            libc::signal(sig, on_fault as *const () as libc::sighandler_t);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
         libc::signal(libc::SIGALRM, on_timeout as *const () as libc::sighandler_t);
-        libc::alarm(10);
+        libc::alarm(3);
     }
     std::panic::set_hook(Box::new(|_| {}));
     runtime::set_tsc_frozen(true);
@@ -518,9 +567,7 @@ fn diff_pages(ctx: &Context, c: &Case, report: &str, out: &mut String) {
                 continue;
             }
             let mut j = i;
-            while j < after.len()
-                && (after[j] != before[j] || (j + 1 < after.len() && after[j + 1] != before[j + 1]))
-            {
+            while j < after.len() && after[j] != before[j] {
                 j += 1;
             }
             let _ = write!(out, "w {:x} ", lo + i);
@@ -539,17 +586,22 @@ fn load_env(dir: &str, ctx: &Context, stub_heap: u32) -> Env {
         for l in t.lines() {
             let w: Vec<&str> = l.split_whitespace().collect();
             if w.len() >= 3 && !l.starts_with('#') {
-                stubs.insert(hex(w[0]) as u32, (hex(w[1]) as u32, w[2] == "1"));
+                let fpop = w.get(3).map_or(0, |v| hex(v) as u32);
+                stubs.insert(hex(w[0]) as u32, (hex(w[1]) as u32, w[2] == "1", fpop));
             }
         }
     }
     let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut x87_sites = HashMap::new();
     if let Ok(t) = std::fs::read_to_string(format!("{dir}/funcs.map")) {
         let mut group = 0;
         for l in t.lines() {
             let w: Vec<&str> = l.split_whitespace().collect();
             match w.first().copied() {
                 Some("F") => group = hex(w[2]) as u32,
+                Some("x") if w.len() >= 3 => {
+                    x87_sites.insert(hex(w[1]) as u32, w[2].parse().unwrap_or(0));
+                }
                 Some("b") => {
                     let g = groups.entry(hex(w[1]) as u32).or_default();
                     if !g.contains(&group) {
@@ -572,6 +624,7 @@ fn load_env(dir: &str, ctx: &Context, stub_heap: u32) -> Env {
     Env {
         stubs,
         groups,
+        x87_sites,
         builtins,
         stub_heap,
     }
