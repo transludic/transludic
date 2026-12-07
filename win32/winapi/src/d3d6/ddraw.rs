@@ -124,6 +124,7 @@ fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
         }
         _ => {
             log::warn!("d3d6: IDirectDraw QueryInterface {want:#010x}: not supported");
+            crate::faked::qi_refused(&ctx.memory, "ddraw", "IDirectDraw", riid);
             out_ptr(ctx, ppv, 0);
             return E_NOINTERFACE;
         }
@@ -853,6 +854,7 @@ fn surface_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
         }
         _ => {
             log::warn!("d3d6: surface QueryInterface {want:#010x}: not supported");
+            crate::faked::qi_refused(&ctx.memory, "ddraw", "IDirectDrawSurface", riid);
             out_ptr(ctx, ppv, 0);
             return E_NOINTERFACE;
         }
@@ -1202,6 +1204,7 @@ pub mod IDirectDrawSurface4 {
     pub fn GetDC(_ctx: &mut Context, this: u32, _lphDC: u32) -> u32 {
         note("IDirectDrawSurface4::GetDC");
         log::warn!("d3d6: GetDC({this:#x}): not supported");
+        crate::faked::faked!("ddraw", "GetDC: not supported");
         DDERR_CANTCREATEDC
     }
 
@@ -1505,7 +1508,8 @@ pub mod IDirectDrawPalette {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        crate::faked::qi_any(&ctx.memory, "ddraw", "IDirectDrawPalette", riid, &[]);
         note("IDirectDrawPalette::QueryInterface");
         obj_addref(this);
         out_ptr(ctx, ppvObject, this);
@@ -1627,7 +1631,8 @@ pub mod IDirectDrawClipper {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        crate::faked::qi_any(&ctx.memory, "ddraw", "IDirectDrawClipper", riid, &[]);
         note("IDirectDrawClipper::QueryInterface");
         out_ptr(ctx, ppvObject, this);
         DD_OK

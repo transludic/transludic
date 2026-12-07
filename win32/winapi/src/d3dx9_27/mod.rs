@@ -653,7 +653,8 @@ pub mod ID3DXEffectCompiler {
 
     /// HRESULT (REFIID riid; void **out)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, out: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
+        crate::faked::qi_any(&ctx.memory, "d3dx9", "ID3DXEffectCompiler", riid, &[]);
         note("ID3DXEffectCompiler::QueryInterface");
         ID3DXEffectCompiler::AddRef(ctx, this);
         ctx.memory.write::<u32>(out, this);
@@ -1313,7 +1314,8 @@ pub mod ID3DXBuffer {
 
     /// HRESULT (REFIID riid; void **out)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, out: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
+        crate::faked::qi_any(&ctx.memory, "d3dx9", "ID3DXBuffer", riid, &[]);
         note("ID3DXBuffer::QueryInterface");
         ID3DXBuffer::AddRef(ctx, this);
         ctx.memory.write::<u32>(out, this);

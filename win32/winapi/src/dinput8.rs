@@ -156,7 +156,14 @@ pub mod IDirectInput8 {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        crate::faked::qi_any(
+            &ctx.memory,
+            "dinput",
+            "IDirectInput8",
+            riid,
+            &["IDirectInput8A", "IDirectInput8W"],
+        );
         note("IDirectInput8::QueryInterface");
         add_ref(this);
         ctx.memory.write::<u32>(ppvObject, this);
@@ -354,7 +361,14 @@ pub mod IDirectInputDevice8 {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        crate::faked::qi_any(
+            &ctx.memory,
+            "dinput",
+            "IDirectInputDevice8",
+            riid,
+            &["IDirectInputDevice8A", "IDirectInputDevice8W"],
+        );
         note("IDirectInputDevice8::QueryInterface");
         add_ref(this);
         ctx.memory.write::<u32>(ppvObject, this);

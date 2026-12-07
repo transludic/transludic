@@ -52,6 +52,7 @@ pub mod dinput8;
 mod dllexport;
 pub mod dsound;
 pub mod dsound8;
+pub mod faked;
 pub mod fxhash;
 pub mod gdi32;
 mod gil;
@@ -63,6 +64,7 @@ mod heap;
 pub mod hookbench;
 pub mod host_texture;
 pub mod idle;
+pub mod iids;
 pub mod imm32;
 mod interp;
 pub mod iphlpapi;
@@ -236,6 +238,12 @@ pub mod stub_kind {
     pub const PARTIAL_STUB: u8 = 5;
     /// `panic!` on some path of an otherwise implemented body.
     pub const PARTIAL_PANIC: u8 = 6;
+    /// The body ignores all of its arguments (each named `_...`, `this` included) and returns a
+    /// constant, without a stub macro: accepts the call and does nothing (DirectSound 3D's
+    /// methods before they were implemented). A heuristic: counted (faked.rs), never fatal.
+    pub const IGNORES: u8 = 7;
+    /// IGNORES returning a failure code (E_NOTIMPL...): the program sees the refusal.
+    pub const IGNORES_FAILS: u8 = 8;
 
     /// A short name for reports.
     pub fn name(kind: u8) -> &'static str {
@@ -247,6 +255,8 @@ pub mod stub_kind {
             PARTIAL_TODO => "partial-todo",
             PARTIAL_STUB => "partial-stub",
             PARTIAL_PANIC => "partial-panic",
+            IGNORES => "ignores",
+            IGNORES_FAILS => "ignores-fails",
             _ => "?",
         }
     }
@@ -306,8 +316,13 @@ macro_rules! __win64 {
 macro_rules! stub {
     ($arg:expr) => {{
         log::warn!("stub: using {:?}", $arg);
-        if $crate::bot::on() {
-            $crate::bot::note_stub(concat!("stub ", file!(), ":", line!()));
+        {
+            static SITE: $crate::faked::Site = $crate::faked::Site::new(
+                "stub",
+                module_path!(),
+                concat!("stub ", file!(), ": ", stringify!($arg)),
+            );
+            $crate::faked::hit(&SITE);
         }
         $arg
     }};
@@ -328,8 +343,10 @@ macro_rules! unimplemented_call {
                 n + 1
             );
         }
-        if $crate::bot::on() {
-            $crate::bot::note_stub(concat!("unimplemented ", $name));
+        {
+            static SITE: $crate::faked::Site =
+                $crate::faked::Site::new("unimplemented", module_path!(), $name);
+            $crate::faked::hit(&SITE);
         }
         crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
         $ret
