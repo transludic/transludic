@@ -256,6 +256,29 @@ pub fn thread_count() -> u32 {
     OTHERS.load(Ordering::Relaxed) + 1
 }
 
+/// Whether the turn's lock is free (tfork's check of a fork's child: no thread was copied
+/// inside it).
+pub fn turn_free() -> bool {
+    !matches!(TURN.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// Test only: a thread waiting for its turn leaves its futex wait and stays out for `ms`,
+/// blocked on the turn's lock (as a spurious wake-up at the wrong moment would leave it).
+#[cfg(test)]
+pub(crate) fn stall_waiters(ms: std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let turn = TURN.lock().unwrap();
+        parked::wake(&parked::TURN_SEQ);
+        tx.send(()).unwrap();
+        std::thread::sleep(ms);
+        drop(turn);
+    });
+    rx.recv().unwrap();
+    // The woken waiter reaches the lock.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+}
+
 /// Whether other threads exist, so that waits hand over the turn.
 pub fn threaded() -> bool {
     OTHERS.load(Ordering::Relaxed) != 0

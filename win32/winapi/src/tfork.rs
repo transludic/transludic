@@ -210,50 +210,123 @@ pub fn park(futex: &AtomicU32, val: u32, timeout: Option<std::time::Duration>) {
     }
 }
 
+/// The child's exit code when its copy of the process was torn (`fork`): the parent retries.
+const TORN: i32 = 75;
+/// Forks retried because the child's copy was torn (THESEUS_THREAD_STATS-style counter).
+pub static TORN_FORKS: AtomicU32 = AtomicU32::new(0);
+
+/// Test only: in a fork's child, whether its copy was whole before the threads restarted.
+#[cfg(test)]
+static CHILD_WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static BEFORE_FORK: Mutex<Option<Box<dyn FnMut() + Send>>> = Mutex::new(None);
+
 /// Fork with every registered thread but the caller parked (waits for them, up to `wait`).
 /// Guest threads that were created but haven't registered yet (a new host thread on its way to
 /// its first turn) are waited for too: the child would lose them, and with them their turn.
 /// In the child the parked threads run again; returns the child's pid / 0 / Err.
+///
+/// A parked thread can still leave its futex wait (a spurious wake-up) between the check and
+/// the fork, and be copied mid-way through its turn's bookkeeping. The child checks its copy
+/// (`whole`) and, if it's torn, exits with TORN; the parent hears so on a pipe and forks again.
 pub fn fork(wait: std::time::Duration) -> Result<i32, String> {
     let me = MINE.with(|m| m.get());
     let start = std::time::Instant::now();
-    let slots = loop {
-        // Not held while waiting: a thread registers under it.
-        let slots = SLOTS.lock().unwrap();
-        let busy = slots
-            .iter()
-            .filter(|s| s.0 != me && unsafe { &*s.0 }.parked.load(Ordering::Acquire) == 0)
-            .count();
-        let missing = (crate::gil::thread_count() as usize).saturating_sub(slots.len());
-        if busy == 0 && missing == 0 {
-            break slots;
+    for _ in 0..8 {
+        let slots = loop {
+            // Not held while waiting: a thread registers under it.
+            let slots = SLOTS.lock().unwrap();
+            let busy = slots
+                .iter()
+                .filter(|s| s.0 != me && unsafe { &*s.0 }.parked.load(Ordering::Acquire) == 0)
+                .count();
+            let missing = (crate::gil::thread_count() as usize).saturating_sub(slots.len());
+            if busy == 0 && missing == 0 {
+                break slots;
+            }
+            drop(slots);
+            if start.elapsed() > wait {
+                return Err(format!(
+                    "{busy} thread(s) not parked, {missing} not registered"
+                ));
+            }
+            std::thread::yield_now();
+        };
+        #[cfg(test)]
+        if let Some(f) = BEFORE_FORK.lock().unwrap().as_mut() {
+            f();
         }
-        drop(slots);
-        if start.elapsed() > wait {
-            return Err(format!(
-                "{busy} thread(s) not parked, {missing} not registered"
-            ));
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
         }
-        std::thread::yield_now();
-    };
-    let pid = unsafe { libc::syscall(libc::SYS_fork) } as i32;
-    if pid < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        let pid = unsafe { libc::syscall(libc::SYS_fork) } as i32;
+        if pid < 0 {
+            let e = std::io::Error::last_os_error().to_string();
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(e);
+        }
+        if pid > 0 {
+            unsafe { libc::close(fds[1]) };
+            let mut ok = 0u8;
+            let n = loop {
+                let n = unsafe { libc::read(fds[0], (&mut ok as *mut u8).cast(), 1) };
+                if n < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                break n;
+            };
+            unsafe { libc::close(fds[0]) };
+            if n == 1 {
+                return Ok(pid);
+            }
+            // The child found its copy torn and exited: try again.
+            let mut status = 0;
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+            TORN_FORKS.fetch_add(1, Ordering::Relaxed);
+            drop(slots);
+            std::thread::yield_now();
+            continue;
+        }
+        // Child: only this thread runs. Fix its tid in glibc's thread descriptor, check the
+        // copy, then bring the parked threads back.
+        let off = TID_OFF.load(Ordering::Relaxed);
+        unsafe {
+            let tcb = libc::pthread_self() as *mut u8;
+            (tcb.add(off) as *mut i32).write(gettid());
+            libc::close(fds[0]);
+        }
+        let ok = whole(&slots, me);
+        #[cfg(test)]
+        CHILD_WHOLE.store(ok, Ordering::Relaxed);
+        if !ok {
+            unsafe { libc::_exit(TORN) };
+        }
+        unsafe {
+            libc::write(fds[1], b"k".as_ptr().cast(), 1);
+            libc::close(fds[1]);
+        }
+        for s in slots.iter().filter(|s| s.0 != me) {
+            unsafe { restart(s.0, off) };
+        }
+        return Ok(0);
     }
-    if pid > 0 {
-        return Ok(pid);
-    }
-    // Child: only this thread runs. Fix its tid in glibc's thread descriptor, then bring the
-    // parked threads back.
-    let off = TID_OFF.load(Ordering::Relaxed);
-    unsafe {
-        let tcb = libc::pthread_self() as *mut u8;
-        (tcb.add(off) as *mut i32).write(gettid());
-    }
-    for s in slots.iter().filter(|s| s.0 != me) {
-        unsafe { restart(s.0, off) };
-    }
-    Ok(0)
+    Err("every fork's copy was torn (a thread left its wait)".into())
+}
+
+/// In a fork's child: whether the copy is whole, every other thread stopped in its futex wait
+/// (its saved state complete) and the turn's lock free (no copied thread was inside it).
+fn whole(slots: &[SlotPtr], me: *mut Slot) -> bool {
+    slots
+        .iter()
+        .filter(|s| s.0 != me)
+        .all(|s| unsafe { &*s.0 }.parked.load(Ordering::Acquire) != 0)
+        && crate::gil::turn_free()
 }
 
 /// Like `fork`, but the child doesn't restart the other threads (a frozen copy that only forks
@@ -313,6 +386,50 @@ pub fn fork_frozen() -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use crate::test_util::in_own_process;
+
+    /// A parked thread leaves its wait between the check and the fork (here: woken while
+    /// another thread holds the turn's lock, so it stays out): the child's copy would be torn,
+    /// so the fork is retried, and the child that returns is whole.
+    #[test]
+    fn torn_fork_is_retried() {
+        in_own_process("tfork::tests::torn_fork_is_retried", || {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                eprintln!("the test timed out");
+                std::process::exit(3);
+            });
+            super::enable();
+            crate::gil::first_thread();
+            let ticket = crate::gil::thread_created();
+            let t = std::thread::spawn(move || crate::gil::thread_body(ticket, || {}));
+            let mut first = true;
+            *super::BEFORE_FORK.lock().unwrap() = Some(Box::new(move || {
+                if std::mem::take(&mut first) {
+                    crate::gil::stall_waiters(std::time::Duration::from_millis(100));
+                }
+            }));
+            let pid = super::fork(std::time::Duration::from_secs(5)).unwrap();
+            if pid == 0 {
+                let whole = super::CHILD_WHOLE.load(std::sync::atomic::Ordering::Relaxed);
+                unsafe { libc::_exit(if whole { 0 } else { 1 }) };
+            }
+            let mut status = 0;
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+            *super::BEFORE_FORK.lock().unwrap() = None;
+            while !t.is_finished() {
+                crate::gil::yield_now();
+            }
+            t.join().unwrap();
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "the child's copy was torn (status {status:#x})"
+            );
+            assert_eq!(
+                super::TORN_FORKS.load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+        });
+    }
 
     /// A guest thread that was created but hasn't registered yet is waited for: the child
     /// would lose it.
