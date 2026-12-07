@@ -3,9 +3,17 @@ use std::collections::VecDeque;
 use runtime::Context;
 use zerocopy::FromBytes;
 
-use crate::{FromABIParam, dllexport::win32flags, kernel32, stub, winmm::state};
+use crate::{dllexport::win32flags, kernel32, stub, winmm::state};
 
 const MMSYSERR_NOERROR: u32 = 0;
+const MMSYSERR_BADDEVICEID: u32 = 2;
+const MMSYSERR_INVALHANDLE: u32 = 5;
+const MMSYSERR_INVALPARAM: u32 = 11;
+const WAVERR_BADFORMAT: u32 = 32;
+const WAVE_MAPPER: u32 = 0xffff_ffff;
+const WAVE_FORMAT_QUERY: u32 = 0x1;
+const WAVE_FORMAT_PCM: u16 = 1;
+const CALLBACK_TYPEMASK: u32 = 0x0007_0000;
 
 pub struct State {
     sender: std::sync::mpsc::Sender<u32>,
@@ -66,20 +74,63 @@ pub struct WAVEFORMATEX {
     pub cbSize: u16,
 }
 
-/// The types of callbacks that can be used with waveOutOpen.
-#[derive(Debug, PartialEq, Eq, win32_derive::ABIEnum)]
-pub enum CALLBACK {
-    NULL = 0x00000000,
-    WINDOW = 0x00010000,
-    TASK = 0x00020000,
-    FUNCTION = 0x00030000,
-    EVENT = 0x00050000,
-}
-
 enum MM_WOM {
-    // OPEN = 0x3BB,
+    OPEN = 0x3BB,
     // CLOSE = 0x3BC,
     DONE = 0x3BD,
+}
+
+/// How the program hears of its buffers (waveOutOpen's CALLBACK_* type).
+// Wine: dlls/winmm/waveform.c WINMM_NotifyClient (DriverCallback's kinds)
+#[derive(Clone, Copy, Debug)]
+enum Notify {
+    None,
+    Function { f: u32, instance: u32 },
+    Window(u32),
+    Thread(u32),
+    Event(u32),
+}
+
+impl Notify {
+    fn from_open(fdwOpen: u32, dwCallback: u32, dwInstance: u32) -> Self {
+        match fdwOpen & CALLBACK_TYPEMASK {
+            0x0001_0000 if dwCallback != 0 => Notify::Window(dwCallback),
+            0x0002_0000 if dwCallback != 0 => Notify::Thread(dwCallback), // CALLBACK_THREAD
+            0x0003_0000 if dwCallback != 0 => Notify::Function {
+                f: dwCallback,
+                instance: dwInstance,
+            },
+            0x0005_0000 if dwCallback != 0 => Notify::Event(dwCallback),
+            _ => Notify::None,
+        }
+    }
+
+    /// Tell the program `msg` (MM_WOM_*) about `hdr`: a WOM_* call to the function, an MM_WOM_*
+    /// message to the window or thread, or the event set.
+    fn send(self, ctx: &mut Context, hwo: u32, msg: u32, hdr: u32) {
+        match self {
+            Notify::None => {}
+            Notify::Function { f, instance } => {
+                let f = ctx.indirect32(f);
+                ctx.call_guest(f, &[hwo, msg, instance, hdr, 0]);
+            }
+            Notify::Window(hwnd) => {
+                crate::user32::PostMessageA(
+                    ctx,
+                    crate::user32::HWND::from_raw(hwnd),
+                    msg,
+                    hwo,
+                    hdr,
+                );
+            }
+            Notify::Thread(tid) => {
+                crate::user32::PostThreadMessageA(ctx, tid, msg, hwo, hdr);
+            }
+            Notify::Event(h) => {
+                crate::kernel32::SetEvent(ctx, crate::handle::HANDLE::from_raw(h));
+            }
+        }
+    }
 }
 
 /// Thread procedure to pass data from wave APIs to SDL.
@@ -92,8 +143,8 @@ fn thread_proc(
     ctx: &mut Context,
     stream: host::AudioStream,
     receiver: std::sync::mpsc::Receiver<u32>,
-    callback: u32,
-    callback_data: u32,
+    notify: Notify,
+    bits: u16,
 ) {
     // We need to notify when a queued block is done, but SDL doesn't make that easy.
     // We keep track of how much data we have passed to SDL, then compare it against
@@ -108,13 +159,27 @@ fn thread_proc(
     }
     let mut queued_blocks: VecDeque<QueuedBlock> = VecDeque::new();
 
-    let f = ctx.indirect32(callback);
     loop {
         while stream.queued_bytes() < 8 << 10 {
-            let addr = receiver.recv().unwrap();
+            // The device was reopened (a new sender): this stream is done.
+            let Ok(addr) = receiver.recv() else { return };
             let header = <WAVEHDR>::ref_from_prefix(&ctx.memory[addr..]).unwrap().0;
             let buf = &ctx.memory[header.lpData..][..header.dwBufferLength as usize];
-            stream.put_data(buf);
+            if bits == 8 {
+                // Unsigned 8-bit samples as the signed 16-bit ones the stream takes (Wine's
+                // mapper converts too: msacm32's PCM converter, cvtU8S16 in pcmconverter.c).
+                let wide: Vec<u8> = buf
+                    .iter()
+                    .flat_map(|&b| {
+                        (i16::from(b ^ 0x80) as i8 as i16)
+                            .wrapping_shl(8)
+                            .to_le_bytes()
+                    })
+                    .collect();
+                stream.put_data(&wide);
+            } else {
+                stream.put_data(buf);
+            }
             total_pending += header.dwBufferLength;
             queued_blocks.push_back(QueuedBlock {
                 addr,
@@ -135,10 +200,8 @@ fn thread_proc(
                     .0;
                 header.dwFlags.insert(WHDR::DONE);
 
-                let hwo = 1u32; // XXX
-                let uMsg = MM_WOM::DONE as u32;
-                // waveOutProc, WOM_DONE message
-                ctx.call_guest(f, &[hwo, uMsg, callback_data, addr, 0]);
+                let hwo = 1u32; // (the only handle waveOutOpen gives)
+                notify.send(ctx, hwo, MM_WOM::DONE as u32, addr);
             }
         }
 
@@ -146,47 +209,82 @@ fn thread_proc(
     }
 }
 
+/// waveOutOpen on the one output device (0 or WAVE_MAPPER): 8- and 16-bit PCM (8-bit converted,
+/// as Wine's mapper does), with Wine's checks: a handle pointer unless only querying, a format,
+/// a window callback that is a window, a nonzero rate; other formats are WAVERR_BADFORMAT.
+/// Every callback kind gets WOM_OPEN, then WOM_DONE per buffer.
+// Wine: dlls/winmm/waveform.c waveOutOpen, WOD_Open, WINMM_OpenDevice;
+// dlls/winmm/winmm.c WINMM_CheckCallback
 #[win32_derive::dllexport]
 pub fn waveOutOpen(
     ctx: &mut Context,
     phwo: u32,
-    _uDeviceID: u32,
+    uDeviceID: u32,
     pwfx: u32,
     dwCallback: u32,
     dwInstance: u32,
     fdwOpen: u32,
 ) -> u32 {
-    if fdwOpen & !0x000F_0000 != 0 {
-        todo!("{fdwOpen:x?}");
+    let query = fdwOpen & WAVE_FORMAT_QUERY != 0;
+    if (phwo == 0 && !query) || pwfx == 0 {
+        return MMSYSERR_INVALPARAM;
     }
-
+    if fdwOpen & CALLBACK_TYPEMASK == 0x0001_0000
+        && dwCallback != 0
+        && !crate::user32::IsWindow(ctx, crate::user32::HWND::from_raw(dwCallback))
+    {
+        return MMSYSERR_INVALPARAM;
+    }
+    let fail = |ctx: &mut Context, r: u32| {
+        if phwo != 0 && !query {
+            ctx.memory.write::<u32>(phwo, 0);
+        }
+        r
+    };
+    if uDeviceID != 0 && uDeviceID != WAVE_MAPPER {
+        return fail(ctx, MMSYSERR_BADDEVICEID);
+    }
     let fmt = <WAVEFORMATEX>::read_from_prefix(&ctx.memory[pwfx..])
         .unwrap()
         .0;
+    if fmt.wFormatTag != WAVE_FORMAT_PCM {
+        // Wine's mapper finds an ACM codec for some (ADPCM...); there are none here.
+        crate::faked::faked!("winmm", "waveOutOpen: a non-PCM format: WAVERR_BADFORMAT");
+        return fail(ctx, WAVERR_BADFORMAT);
+    }
+    if fmt.nSamplesPerSec == 0 {
+        return fail(ctx, MMSYSERR_INVALPARAM);
+    }
+    // Wine rounds the sample size up to whole bytes ("Fixing bad wBitsPerSample").
+    let bits = fmt.wBitsPerSample.div_ceil(8).saturating_mul(8);
+    if !(bits == 8 || bits == 16) || !(1..=2).contains(&fmt.nChannels) {
+        crate::faked::faked!(
+            "winmm",
+            "waveOutOpen: PCM other than 8/16-bit mono/stereo: WAVERR_BADFORMAT"
+        );
+        return fail(ctx, WAVERR_BADFORMAT);
+    }
+    if query {
+        return MMSYSERR_NOERROR;
+    }
 
-    assert_eq!(fmt.wBitsPerSample, 16);
     let stream = host::host().create_audio_stream(host::AudioSpec {
         channels: fmt.nChannels as u32,
-        sample_rate: fmt.nSamplesPerSec as u32,
+        sample_rate: fmt.nSamplesPerSec,
     });
     stream.resume();
 
     let (sender, receiver) = std::sync::mpsc::channel::<u32>();
     state().wave = Some(State { sender });
 
-    let callback = CALLBACK::from_abi(fdwOpen);
-    match callback {
-        CALLBACK::NULL => {}
-        CALLBACK::FUNCTION => {
-            kernel32::lock().create_thread(ctx, format!("winmm thread"), false, move |ctx| {
-                thread_proc(ctx, stream, receiver, dwCallback, dwInstance)
-            });
-        }
-        _ => todo!("{callback:?}"),
-    }
+    let notify = Notify::from_open(fdwOpen, dwCallback, dwInstance);
+    kernel32::lock().create_thread(ctx, "winmm thread".to_string(), false, move |ctx| {
+        thread_proc(ctx, stream, receiver, notify, bits)
+    });
 
-    ctx.memory.write::<u32>(phwo, 1);
-
+    let hwo = 1;
+    ctx.memory.write::<u32>(phwo, hwo);
+    notify.send(ctx, hwo, MM_WOM::OPEN as u32, 0);
     MMSYSERR_NOERROR
 }
 
@@ -242,7 +340,10 @@ win32flags! {
 
 #[win32_derive::dllexport]
 pub fn waveOutPrepareHeader(ctx: &mut Context, _hwo: u32, pwh: u32, cbwh: u32) -> u32 {
-    assert_eq!(cbwh, std::mem::size_of::<WAVEHDR>() as u32);
+    // Wine: dlls/winmm/waveform.c waveOutPrepareHeader ("if(!header || uSize < sizeof(WAVEHDR))")
+    if pwh == 0 || cbwh < std::mem::size_of::<WAVEHDR>() as u32 {
+        return MMSYSERR_INVALPARAM;
+    }
     let header = <WAVEHDR>::mut_from_prefix(&mut ctx.memory[pwh..])
         .unwrap()
         .0;
@@ -257,9 +358,93 @@ pub fn waveOutUnprepareHeader(_ctx: &mut Context, _hwo: u32, _pwh: u32, _cbwh: u
 
 #[win32_derive::dllexport]
 pub fn waveOutWrite(_ctx: &mut Context, _hwo: u32, pwh: u32, cbwh: u32) -> u32 {
-    assert_eq!(cbwh, std::mem::size_of::<WAVEHDR>() as u32);
+    // Wine: dlls/winmm/waveform.c waveOutWrite/WOD_PushData (MMSYSERR_INVALHANDLE without an
+    // open device); the header size as waveOutPrepareHeader checks it.
+    if pwh == 0 || cbwh < std::mem::size_of::<WAVEHDR>() as u32 {
+        return MMSYSERR_INVALPARAM;
+    }
     let mut state = state();
-    let state = state.wave.as_mut().unwrap();
-    state.sender.send(pwh).unwrap();
+    let Some(wave) = state.wave.as_mut() else {
+        return MMSYSERR_INVALHANDLE;
+    };
+    if wave.sender.send(pwh).is_err() {
+        return MMSYSERR_INVALHANDLE;
+    }
     MMSYSERR_NOERROR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{context, in_own_process};
+
+    /// waveOutOpen's refusals as Wine's (dlls/winmm/tests/wave.c wave_out_test_device and
+    /// test_fragmentsize's error checks): no format or handle pointer, a device other than 0
+    /// or WAVE_MAPPER, a non-PCM or unplayable format, a zero rate; WAVE_FORMAT_QUERY of a
+    /// playable format succeeds without opening; writing without an open device is
+    /// MMSYSERR_INVALHANDLE. None of these panics.
+    #[test]
+    fn wave_out_open_errors() {
+        in_own_process(concat!(module_path!(), "::wave_out_open_errors"), || {
+            let mut ctx = context();
+            let (phwo, fmt) = (0x2000, 0x2100);
+            let put = |ctx: &mut Context, tag: u16, ch: u16, rate: u32, bits: u16| {
+                ctx.memory.write::<u16>(fmt, tag);
+                ctx.memory.write::<u16>(fmt + 2, ch);
+                ctx.memory.write::<u32>(fmt + 4, rate);
+                ctx.memory
+                    .write::<u32>(fmt + 8, rate * ch as u32 * bits as u32 / 8);
+                ctx.memory.write::<u16>(fmt + 12, ch * bits / 8);
+                ctx.memory.write::<u16>(fmt + 14, bits);
+                ctx.memory.write::<u16>(fmt + 16, 0);
+            };
+            put(&mut ctx, 1, 2, 22050, 16);
+            assert_eq!(
+                waveOutOpen(&mut ctx, 0, 0, fmt, 0, 0, 0),
+                MMSYSERR_INVALPARAM
+            );
+            assert_eq!(
+                waveOutOpen(&mut ctx, phwo, 0, 0, 0, 0, 0),
+                MMSYSERR_INVALPARAM
+            );
+            assert_eq!(
+                waveOutOpen(&mut ctx, phwo, 7, fmt, 0, 0, 0),
+                MMSYSERR_BADDEVICEID
+            );
+            // A window callback that is no window.
+            assert_eq!(
+                waveOutOpen(&mut ctx, phwo, 0, fmt, 0xdead, 0, 0x0001_0000),
+                MMSYSERR_INVALPARAM
+            );
+            assert_eq!(waveOutOpen(&mut ctx, 0, 0, fmt, 0, 0, WAVE_FORMAT_QUERY), 0);
+            assert_eq!(
+                waveOutOpen(&mut ctx, 0, WAVE_MAPPER, fmt, 0, 0, WAVE_FORMAT_QUERY),
+                0
+            );
+            put(&mut ctx, 1, 1, 11025, 8);
+            assert_eq!(waveOutOpen(&mut ctx, 0, 0, fmt, 0, 0, WAVE_FORMAT_QUERY), 0);
+            put(&mut ctx, 1, 2, 44100, 24);
+            assert_eq!(
+                waveOutOpen(&mut ctx, phwo, 0, fmt, 0, 0, 0),
+                WAVERR_BADFORMAT
+            );
+            assert_eq!(ctx.memory.read::<u32>(phwo), 0);
+            put(&mut ctx, 2, 2, 44100, 4); // WAVE_FORMAT_ADPCM
+            assert_eq!(
+                waveOutOpen(&mut ctx, phwo, 0, fmt, 0, 0, 0),
+                WAVERR_BADFORMAT
+            );
+            put(&mut ctx, 1, 2, 0, 16);
+            assert_eq!(
+                waveOutOpen(&mut ctx, phwo, 0, fmt, 0, 0, 0),
+                MMSYSERR_INVALPARAM
+            );
+            assert_eq!(waveOutWrite(&mut ctx, 1, 0x3000, 32), MMSYSERR_INVALHANDLE);
+            assert_eq!(waveOutWrite(&mut ctx, 1, 0x3000, 4), MMSYSERR_INVALPARAM);
+            assert_eq!(
+                waveOutPrepareHeader(&mut ctx, 1, 0, 32),
+                MMSYSERR_INVALPARAM
+            );
+        });
+    }
 }

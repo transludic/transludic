@@ -5,6 +5,7 @@
 use crate::Context;
 
 const ENUM_CURRENT_SETTINGS: u32 = 0xffff_ffff;
+const ENUM_REGISTRY_SETTINGS: u32 = 0xffff_fffe;
 
 /// The modes EnumDisplaySettings lists, by index: Direct3D 9's (d3d9::MODES, 640x480 to the
 /// 1920x1080 desktop, DESKTOP_SIZE), with the current mode (user32::screen, THESEUS_SCREEN)
@@ -34,6 +35,10 @@ fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units:
             }
             current
         }
+        // The mode stored in the registry: the one the display started in, and since
+        // ChangeDisplaySettings changes nothing (the window is the display), the current one.
+        // Wine: dlls/win32u/sysparams.c NtUserEnumDisplaySettings, source_get_registry_settings
+        ENUM_REGISTRY_SETTINGS => crate::user32::screen(),
         m => match modes().get(m as usize) {
             Some(&mode) => mode,
             None => return false,
@@ -214,5 +219,31 @@ mod tests {
         assert!(seen.contains(&crate::user32::screen()));
         assert!(seen.contains(&crate::user32::DESKTOP_SIZE));
         assert_eq!(seen.len(), modes().len());
+    }
+
+    /// Wine's d3d9 tests (dlls/d3d9/tests/device.c START_TEST(device)) read the current and the
+    /// registry mode and expect both, the same size.
+    #[test]
+    fn registry_mode_is_current() {
+        let mut ctx = crate::test_util::context();
+        let dm = 0x2000;
+        let tail = dm + 64 + 38 + 64;
+        assert!(EnumDisplaySettingsW(
+            &mut ctx,
+            0,
+            ENUM_REGISTRY_SETTINGS,
+            dm
+        ));
+        let registry = (
+            ctx.memory.read::<u32>(tail + 6),
+            ctx.memory.read::<u32>(tail + 10),
+        );
+        assert!(EnumDisplaySettingsW(&mut ctx, 0, ENUM_CURRENT_SETTINGS, dm));
+        let current = (
+            ctx.memory.read::<u32>(tail + 6),
+            ctx.memory.read::<u32>(tail + 10),
+        );
+        assert_eq!(registry, current);
+        assert_eq!(current, crate::user32::screen());
     }
 }

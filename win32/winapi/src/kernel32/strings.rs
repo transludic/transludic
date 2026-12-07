@@ -16,9 +16,21 @@ const NORM_IGNORECASE: u32 = 1;
 
 #[win32_derive::dllexport]
 pub fn lstrlenA(ctx: &mut Context, lpString: Ptr<u8>) -> i32 {
-    // A null string faults on Windows too, so let the null page guard catch it
-    // rather than inventing a length.
-    ctx.memory.read_cstr(lpString.addr).len() as i32
+    // Wine: dlls/kernelbase/string.c KERNELBASE_lstrlenA: a string that faults (null, or not in
+    // the guest's memory) is 0 with ERROR_INVALID_PARAMETER (kernel32's thread tests pass
+    // 0xdeadbeef).
+    let (p, mem) = (runtime::fold(lpString.addr) as usize, &ctx.memory.bytes);
+    match (p != 0)
+        .then(|| mem.get(p..))
+        .flatten()
+        .and_then(|b| b.iter().position(|&c| c == 0))
+    {
+        Some(n) => n as i32,
+        None => {
+            crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+            0
+        }
+    }
 }
 
 #[win32_derive::dllexport]
@@ -125,4 +137,28 @@ pub fn lstrcmpiA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i
     let a = ctx.memory.read_cstr(lpString1.addr).to_ascii_lowercase();
     let b = ctx.memory.read_cstr(lpString2.addr).to_ascii_lowercase();
     a.cmp(&b) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::context;
+
+    /// lstrlenA/W of a string that faults (kernel32/tests/thread.c's 0xdeadbeef, null) is 0
+    /// with ERROR_INVALID_PARAMETER, as Wine's KERNELBASE_lstrlenA/W; a real string its length.
+    #[test]
+    fn lstrlen_of_bad_pointers() {
+        let mut ctx = context();
+        ctx.memory.write::<[u8; 4]>(0x2000, *b"abc\0");
+        ctx.memory
+            .write::<[u16; 3]>(0x2100, [b'h' as u16, b'i' as u16, 0]);
+        assert_eq!(lstrlenA(&mut ctx, Ptr::new(0x2000)), 3);
+        assert_eq!(crate::kernel32::lstrlenW(&mut ctx, Ptr::new(0x2100)), 2);
+        for bad in [0, 0xdeadbeef, 0xffff_fff0] {
+            crate::kernel32::set_last_error(0);
+            assert_eq!(lstrlenA(&mut ctx, Ptr::new(bad)), 0);
+            assert_eq!(crate::kernel32::last_error(), 87);
+            assert_eq!(crate::kernel32::lstrlenW(&mut ctx, Ptr::new(bad)), 0);
+        }
+    }
 }

@@ -90,6 +90,26 @@ pub struct Bitmap {
     /// 32-bit pixels in Windows' B,G,R,X order (bitmaps the app describes), rather than the
     /// RGBA that our own surfaces use.
     pub bgrx: bool,
+    /// 16-bit pixels' red, green and blue masks: BI_BITFIELDS's, else 5-5-5 (BI_RGB).
+    pub masks: [u32; 3],
+}
+
+/// BI_RGB's 16-bit layout. Wine: dlls/win32u/dibdrv/dc.c bit_fields_555
+pub const MASKS_555: [u32; 3] = [0x7c00, 0x03e0, 0x001f];
+
+/// One colour field of a pixel scaled to 8 bits, its top bits repeated into the low ones
+/// (0x1f -> 0xff). Wine: dlls/win32u/dibdrv/primitives.c get_field, with
+/// dibdrv/dc.c calc_shift_and_len's shift and length.
+fn field(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let len = mask.wrapping_shr(shift).trailing_ones().min(8);
+    let v = (pixel & mask).wrapping_shr(shift); // len bits
+    // The field in the top bits, then its top bits repeated below.
+    let top = v.checked_shl(8u32.saturating_sub(len)).unwrap_or(0) & 0xff;
+    (top | top.checked_shr(len).unwrap_or(0)) as u8
 }
 
 impl std::fmt::Debug for Bitmap {
@@ -107,6 +127,15 @@ impl std::fmt::Debug for Bitmap {
     }
 }
 
+/// BI_BITFIELDS's red, green and blue masks at the start of `buf`.
+fn read_masks(buf: &[u8]) -> [u32; 3] {
+    let mut masks = [0u32; 3];
+    for (m, b) in masks.iter_mut().zip(buf.chunks_exact(4)) {
+        *m = <[u8; 4]>::try_from(b).map_or(0, u32::from_le_bytes);
+    }
+    masks
+}
+
 impl Bitmap {
     /// A "simple" bitmap is RGBA top-down.
     pub fn new_simple(width: u32, height: u32, pixels: u32) -> Self {
@@ -118,6 +147,7 @@ impl Bitmap {
             palette: Box::new([]),
             pixels,
             bgrx: false,
+            masks: MASKS_555,
         }
     }
 
@@ -155,14 +185,15 @@ impl Bitmap {
             }
             40 => {
                 let (header, rest) = BITMAPINFOHEADER::read_from_prefix(buf).unwrap();
-                // BI_BITFIELDS (3): three color masks follow a BITMAPINFOHEADER. Only the
-                // standard layouts (565 / 888) are expected, so the masks are skipped.
-                let rest = if header.biCompression == 3 {
-                    &rest[12..]
+                // BI_BITFIELDS (3): three color masks follow a BITMAPINFOHEADER.
+                let (masks, rest) = if header.biCompression == 3 {
+                    (read_masks(rest), &rest[12..])
                 } else {
-                    rest
+                    (MASKS_555, rest)
                 };
-                Self::parseBMPv3(&header, rest)
+                let (mut bitmap, pixels) = Self::parseBMPv3(&header, rest);
+                bitmap.masks = masks;
+                (bitmap, pixels)
             }
             // BITMAPV4HEADER (108) / BITMAPV5HEADER (124): a BITMAPINFOHEADER followed by
             // color masks and colorspace/gamma fields. We read the core and skip the extras,
@@ -171,7 +202,11 @@ impl Bitmap {
             108 | 124 => {
                 let (header, _) = BITMAPINFOHEADER::read_from_prefix(buf).unwrap();
                 let rest = &buf[header_size as usize..];
-                Self::parseBMPv3(&header, rest)
+                let (mut bitmap, pixels) = Self::parseBMPv3(&header, rest);
+                if header.biCompression == 3 {
+                    bitmap.masks = read_masks(buf.get(40..).unwrap_or_default());
+                }
+                (bitmap, pixels)
             }
             _ => unimplemented!("unimplemented bitmap header size {}", header_size),
         }
@@ -199,6 +234,7 @@ impl Bitmap {
             palette,
             pixels: 0,
             bgrx: true,
+            masks: MASKS_555,
         };
         (bitmap, pixels)
     }
@@ -234,42 +270,102 @@ impl Bitmap {
             palette,
             pixels: 0,
             bgrx: true,
+            masks: MASKS_555,
         };
         (bitmap, pixels)
     }
 
+    /// Row `y`'s pixels x1..x2 as RGBA into `dst` (4 bytes each). Pixels past the row's data
+    /// read as black; nothing here panics on a short buffer.
     pub fn read_pixels(&self, pixels: &[u8], y: u32, x1: u32, x2: u32, dst: &mut [u8]) {
+        let row_at = (y as usize).saturating_mul(self.stride() as usize);
+        let row = pixels.get(row_at..).unwrap_or_default();
+        let bytes = |at: usize, n: usize| row.get(at..at.saturating_add(n));
+        let put = |d: &mut [u8], v: [u8; 4]| {
+            for (o, v) in d.iter_mut().zip(v) {
+                *o = v;
+            }
+        };
+        let xs = (x1..x2).map(|x| x as usize);
         match self.bit_count {
             32 => {
-                let len = ((x2 - x1) * 4) as usize;
-                let src = &pixels[(y * self.stride() + x1 * 4) as usize..][..len];
-                if self.bgrx {
-                    for (d, s) in dst[..len].chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                        d.copy_from_slice(&[s[2], s[1], s[0], 0xff]);
-                    }
-                } else {
-                    dst[..len].copy_from_slice(src);
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let s = bytes(x.saturating_mul(4), 4)
+                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                        .unwrap_or_default();
+                    put(
+                        d,
+                        if self.bgrx {
+                            [s[2], s[1], s[0], 0xff]
+                        } else {
+                            s
+                        },
+                    );
                 }
             }
             8 => {
-                let src = &pixels[(y * self.stride()) as usize..];
-                for (srci, dsti) in (x1..x2).zip((0..).step_by(4)) {
-                    let color = self.palette[src[srci as usize] as usize];
-                    dst[dsti..][..4].copy_from_slice(&color.to_pixel());
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let i = row.get(x).copied().unwrap_or(0) as usize;
+                    put(
+                        d,
+                        self.palette.get(i).copied().unwrap_or_default().to_pixel(),
+                    );
                 }
             }
             4 => {
-                let src = &pixels[(y * self.stride()) as usize..];
-                for (srci, dsti) in (x1..x2).zip((0..).step_by(4)) {
-                    let color = self.palette[if srci % 2 == 0 {
-                        src[(srci / 2) as usize] >> 4
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let b = row.get(x.wrapping_shr(1)).copied().unwrap_or(0);
+                    let i = if x & 1 == 0 {
+                        b.wrapping_shr(4)
                     } else {
-                        src[(srci / 2) as usize] & 0xf
-                    } as usize];
-                    dst[dsti..][..4].copy_from_slice(&color.to_pixel());
+                        b & 0xf
+                    } as usize;
+                    put(
+                        d,
+                        self.palette.get(i).copied().unwrap_or_default().to_pixel(),
+                    );
                 }
             }
-            _ => todo!("{}", self.bit_count),
+            // Wine: dlls/win32u/dibdrv/primitives.c pixel_to_colorref_masks (16 bpp: its
+            // masks, 5-5-5 for BI_RGB; Deus Ex's 16-bit modes).
+            16 => {
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let p = bytes(x.saturating_mul(2), 2)
+                        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                        .map_or(0, u16::from_le_bytes) as u32;
+                    let [r, g, b] = self.masks.map(|m| field(p, m));
+                    put(d, [r, g, b, 0xff]);
+                }
+            }
+            // Wine: pixel_to_colorref_888 (B, G, R bytes).
+            24 => {
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let s = bytes(x.saturating_mul(3), 3)
+                        .and_then(|b| <[u8; 3]>::try_from(b).ok())
+                        .unwrap_or_default();
+                    put(d, [s[2], s[1], s[0], 0xff]);
+                }
+            }
+            // Wine: pixel_to_colorref_colortable at 1 bpp (the high bit is the leftmost pixel).
+            1 => {
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let b = row.get(x.wrapping_shr(3)).copied().unwrap_or(0);
+                    let bit = 0x80u8.checked_shr((x & 7) as u32).unwrap_or(0);
+                    let i = usize::from(b & bit != 0);
+                    put(
+                        d,
+                        self.palette.get(i).copied().unwrap_or_default().to_pixel(),
+                    );
+                }
+            }
+            n => {
+                // Not a DIB depth Windows has (1, 4, 8, 16, 24, 32): nothing to read.
+                log::warn!("read_pixels: {n} bits per pixel");
+                crate::faked::faked!("gdi32", "read_pixels: unsupported depth: black");
+                for (_, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    put(d, [0, 0, 0, 0]);
+                }
+            }
         }
     }
 }
@@ -325,5 +421,35 @@ mod tests {
         let (bitmap, px) = Bitmap::parse(&buf);
         assert_eq!(bitmap.bit_count, 16);
         assert_eq!(px, &pixels[..]);
+    }
+
+    /// 16-bit pixels as Wine reads them (dlls/win32u/dibdrv/primitives.c
+    /// pixel_to_colorref_555 / _masks): 5-5-5 for BI_RGB, the BI_BITFIELDS masks (5-6-5)
+    /// otherwise, each field's top bits repeated into the low ones; 24-bit as B, G, R.
+    #[test]
+    fn read_16_and_24_bpp() {
+        let px555 = |r: u32, g: u32, b: u32| ((r << 10) | (g << 5) | b) as u16;
+        let mut bmp = Bitmap::new_simple(3, 1, 0);
+        bmp.bit_count = 16;
+        let mut src = Vec::new();
+        for p in [px555(0x1f, 0, 0), px555(0, 0x10, 0), px555(1, 2, 3)] {
+            src.extend_from_slice(&p.to_le_bytes());
+        }
+        src.resize(8, 0);
+        let mut dst = [0u8; 12];
+        bmp.read_pixels(&src, 0, 0, 3, &mut dst);
+        assert_eq!(
+            dst,
+            [0xff, 0, 0, 0xff, 0, 0x84, 0, 0xff, 0x08, 0x10, 0x18, 0xff]
+        );
+        // 5-6-5 (BI_BITFIELDS): pure green is 0x07e0.
+        bmp.masks = [0xf800, 0x07e0, 0x001f];
+        let src = [0xe0, 0x07, 0x1f, 0xf8, 0, 0, 0, 0];
+        bmp.read_pixels(&src, 0, 0, 2, &mut dst[..8]);
+        assert_eq!(&dst[..8], &[0, 0xff, 0, 0xff, 0xff, 0, 0xff, 0xff]);
+        // 24 bits: B, G, R.
+        bmp.bit_count = 24;
+        bmp.read_pixels(&[1, 2, 3, 0], 0, 0, 1, &mut dst[..4]);
+        assert_eq!(&dst[..4], &[3, 2, 1, 0xff]);
     }
 }

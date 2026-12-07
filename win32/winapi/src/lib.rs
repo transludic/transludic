@@ -44,6 +44,7 @@ pub mod crtdll;
 pub mod crypt32;
 pub mod d3d6;
 pub mod d3d9;
+pub mod d3d9_validator;
 pub mod d3dx9_27;
 mod data_imports;
 pub mod ddraw;
@@ -52,6 +53,8 @@ pub mod dinput8;
 mod dllexport;
 pub mod dsound;
 pub mod dsound8;
+pub mod dsound_propset;
+pub mod dxdiagn;
 pub mod faked;
 pub mod fxhash;
 pub mod gdi32;
@@ -74,6 +77,7 @@ mod locked_state;
 pub mod memstat;
 pub mod msacm32;
 pub mod msvcrt;
+pub mod ntdll;
 pub mod ole32;
 pub mod oleacc;
 pub mod oleaut32;
@@ -99,6 +103,7 @@ pub mod tapi32;
 pub mod tfork;
 pub mod trace;
 pub mod user32;
+pub mod uxtheme;
 pub mod version;
 pub mod webgpu;
 pub mod wininet;
@@ -200,6 +205,20 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("d3d6", d3d6::IDirect3DVertexBuffer::EXPORTS),
     ("d3d6", d3d6::IDirect3DMaterial3::EXPORTS),
     ("d3d6", d3d6::IDirect3DLight::EXPORTS),
+    // dsound's class objects (DllGetClassObject; dsound8.rs), under the opt-in "dsound8" and
+    // last, so no program's builtins renumber.
+    ("dsound8", dsound8::IClassFactory::EXPORTS),
+    // The DxDiag provider's interfaces (CoCreateInstance(CLSID_DxDiagProvider); Halo), for a
+    // layout that opts in with "dynamic dxdiagn".
+    ("dxdiagn", dxdiagn::IDxDiagProvider::EXPORTS),
+    ("dxdiagn", dxdiagn::IDxDiagContainer::EXPORTS),
+    // The stub shader validator (d3d9's Direct3DShaderValidatorCreate9), opt-in.
+    (
+        "d3d9_validator",
+        d3d9_validator::IDirect3DShaderValidator9::EXPORTS,
+    ),
+    // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
+    ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
@@ -222,6 +241,10 @@ pub fn is_extern_export(dll: &str, func: &str) -> bool {
 
 // Every builtin with what its body is (`EXPORT_KINDS`), from build.rs.
 include!(concat!(env!("OUT_DIR"), "/export_kinds.rs"));
+// Every builtin with its entry (`BUILTIN_TABLE`), from build.rs: only for hosts that load
+// programs at run time (win32/pe-interp), so a translated program doesn't link all of them.
+#[cfg(feature = "builtin-table")]
+include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
 
 /// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
 /// beside each function, see win32-derive's `stub_kind`).
@@ -486,12 +509,18 @@ pub(crate) mod test_util {
     /// arguments, then return.
     pub const CALLBACK_A: u32 = 0x1100;
     pub const CALLBACK_B: u32 = 0x1200;
+    /// A stdcall callback of four arguments (LPDSENUMCALLBACK...): ON_CALLBACK gets them in the
+    /// first four slots, the fifth is whatever is above them on the stack.
+    pub const CALLBACK_4: u32 = 0x1300;
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
             const { std::cell::RefCell::new(None) };
     }
     fn callback(ctx: &mut Context, addr: u32) -> Cont {
+        callback_n(ctx, addr, 5)
+    }
+    fn callback_n(ctx: &mut Context, addr: u32, nargs: u32) -> Cont {
         let esp = ctx.cpu.regs.esp;
         let args = std::array::from_fn(|i| ctx.memory.read::<u32>(esp + 4 + 4 * i as u32));
         let mut f = ON_CALLBACK.with(|c| c.borrow_mut().take());
@@ -499,7 +528,7 @@ pub(crate) mod test_util {
             f(ctx, addr, args);
         }
         ON_CALLBACK.with(|c| *c.borrow_mut() = f);
-        ctx.cpu.regs.esp += 4 + 20; // the return address (to the host) and the arguments
+        ctx.cpu.regs.esp += 4 + 4 * nargs; // the return address (to the host) and the arguments
         Cont(ret, 0)
     }
     fn callback_a(ctx: &mut Context) -> Cont {
@@ -508,10 +537,14 @@ pub(crate) mod test_util {
     fn callback_b(ctx: &mut Context) -> Cont {
         callback(ctx, CALLBACK_B)
     }
-    static BLOCKS: [(u32, ContFn); 3] = [
+    fn callback_4(ctx: &mut Context) -> Cont {
+        callback_n(ctx, CALLBACK_4, 4)
+    }
+    static BLOCKS: [(u32, ContFn); 4] = [
         (RET, ret),
         (CALLBACK_A, callback_a),
         (CALLBACK_B, callback_b),
+        (CALLBACK_4, callback_4),
     ];
 
     pub fn context() -> Context {

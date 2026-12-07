@@ -212,3 +212,72 @@ fn screen_desktop_split_is_faked() {
         },
     );
 }
+
+/// CharNextA (Wine: dlls/kernelbase/string.c CharNextExA): one byte on in a single-byte code
+/// page, and never past the terminator.
+#[test]
+fn char_next_a() {
+    let mut ctx = context();
+    let p = 0x2000;
+    ctx.memory.write::<[u8; 3]>(p, *b"a\xe9\0");
+    assert_eq!(crate::user32::CharNextA(&mut ctx, p), p + 1);
+    assert_eq!(crate::user32::CharNextA(&mut ctx, p + 1), p + 2);
+    assert_eq!(crate::user32::CharNextA(&mut ctx, p + 2), p + 2);
+}
+
+/// IsWindowUnicode (Wine: dlls/user32/tests/win.c test_IsWindowUnicode): a window is Unicode as
+/// its class was registered (W or A), SetWindowLongW/A(GWL_WNDPROC) makes it W or A, and a handle
+/// that isn't a window is FALSE.
+#[test]
+fn is_window_unicode() {
+    in_own_process(concat!(module_path!(), "::is_window_unicode"), || {
+        use crate::user32::{IsWindowUnicode, SetWindowLongA, SetWindowLongW, WndInfo, state};
+        let mut ctx = context();
+        let info = |unicode| WndInfo {
+            class: 0xc000,
+            wndproc: 0x1234,
+            unicode,
+            style: 0,
+            ex_style: 0,
+            parent: 0,
+            id: 0,
+            hinstance: 0,
+            userdata: 0,
+            extra: vec![],
+            rect: crate::RECT::default(),
+            visible: false,
+        };
+        {
+            let mut ws = state().windows.borrow_mut();
+            ws.windows.insert(0x10010, info(true));
+            ws.windows.insert(0x10014, info(false));
+        }
+        let (w, a) = (HWND::from_raw(0x10010), HWND::from_raw(0x10014));
+        assert!(IsWindowUnicode(&mut ctx, w));
+        assert!(!IsWindowUnicode(&mut ctx, a));
+        assert!(!IsWindowUnicode(&mut ctx, HWND::from_raw(0xdead)));
+        assert_eq!(SetWindowLongW(&mut ctx, a, -4, 0x5678), 0x1234);
+        assert!(IsWindowUnicode(&mut ctx, a));
+        SetWindowLongA(&mut ctx, w, -4, 0x5678);
+        assert!(!IsWindowUnicode(&mut ctx, w));
+        // Other indexes leave it.
+        SetWindowLongA(&mut ctx, a, -21, 7);
+        assert!(IsWindowUnicode(&mut ctx, a));
+    });
+}
+
+/// LoadImageA with types and flags Wine's cursoricon tests pass (dlls/user32/tests/cursoricon.c
+/// test_LoadImage): an unknown type (IMAGE_ENHMETAFILE 3, 0x55) is 0 as in Wine's LoadImageW,
+/// LR_LOADFROMFILE is refused, an icon is a handle; none panics.
+#[test]
+fn load_image_types() {
+    use crate::Ptr;
+    let mut ctx = context();
+    let load =
+        |ctx: &mut _, typ, flags| crate::user32::LoadImageA(ctx, 0, Ptr::new(1), typ, 0, 0, flags);
+    assert!(load(&mut ctx, 3, 0).is_null());
+    assert!(load(&mut ctx, 0x55, 0).is_null());
+    assert!(load(&mut ctx, 0, 0x10).is_null());
+    assert!(!load(&mut ctx, 1, 0).is_null());
+    assert!(!load(&mut ctx, 2, 0x8000).is_null());
+}

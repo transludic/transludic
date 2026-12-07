@@ -22,7 +22,7 @@ struct Apc {
 
 static QUEUE: Mutex<Vec<Apc>> = Mutex::new(Vec::new());
 
-fn queue(thread_id: u32, func: u32, args: Vec<u32>) {
+pub(crate) fn queue(thread_id: u32, func: u32, args: Vec<u32>) {
     QUEUE.lock().unwrap().push(Apc {
         thread_id,
         func,
@@ -127,17 +127,21 @@ pub fn ReadFileEx(
     true
 }
 
+/// The id of the thread `h` names (the calling thread's own handle included).
+pub(crate) fn thread_of(ctx: &Context, h: HANDLE) -> Option<u32> {
+    if h.to_raw() == ctx.thread_handle {
+        return Some(ctx.thread_id);
+    }
+    match super::lock().objects.get(h) {
+        Some(super::Object::Thread(t)) => Some(t.id),
+        _ => None,
+    }
+}
+
+// Wine: dlls/kernelbase/thread.c QueueUserAPC (NtQueueApcThread with the function as argument)
 #[win32_derive::dllexport]
 pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32) -> u32 {
-    let tid = if hThread.to_raw() == ctx.thread_handle {
-        Some(ctx.thread_id)
-    } else {
-        match super::lock().objects.get(hThread) {
-            Some(super::Object::Thread(t)) => Some(t.id),
-            _ => None,
-        }
-    };
-    let Some(tid) = tid else {
+    let Some(tid) = thread_of(ctx, hThread) else {
         log::warn!("QueueUserAPC({hThread:?}): not a thread");
         return 0;
     };

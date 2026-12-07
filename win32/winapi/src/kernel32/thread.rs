@@ -10,8 +10,8 @@ use crate::{
 #[derive(zerocopy::FromBytes, zerocopy::Immutable, zerocopy::IntoBytes)]
 pub struct NT_TIB {
     ExceptionList: u32,
-    StackBase: u32,
-    StackLimit: u32,
+    pub(crate) StackBase: u32,
+    pub(crate) StackLimit: u32,
     SubSystemTib: u32,
     FiberData: u32,
     ArbitraryUserPointer: u32,
@@ -316,6 +316,8 @@ fn return_value(ctx: &Context) -> u32 {
 /// and it hands over its turn for good. Returns only to `create_thread`'s body, which then
 /// returns through gil::thread_body.
 fn end_thread(ctx: &mut Context, code: u32) {
+    // Its fiber-local values' callbacks (Wine: LdrShutdownThread's RtlProcessFlsData).
+    super::fls::fls_thread_ended(ctx);
     let teb_addr = ctx.cpu.regs.fs_base;
     {
         kernel32::lock().tebs.retain(|&t| t != teb_addr);

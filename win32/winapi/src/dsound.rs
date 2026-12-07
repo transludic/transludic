@@ -1184,12 +1184,56 @@ fn host_queued_frames(state: &mut State) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn DirectSoundCreate(ctx: &mut Context, lpGuid: u32, ppDS: u32, pUnkOuter: u32) -> u32 {
-    assert_eq!(lpGuid, 0);
-    assert_eq!(pUnkOuter, 0);
-
+    // Wine: dlls/dsound/dsound.c DirectSoundCreate
+    if ppDS == 0 {
+        return DSERR_INVALIDPARAM;
+    }
+    if pUnkOuter != 0 {
+        ctx.memory.write::<u32>(ppDS, 0);
+        return DSERR_INVALIDPARAM;
+    }
+    if let Err(hr) = check_device(ctx, lpGuid) {
+        ctx.memory.write::<u32>(ppDS, 0);
+        return hr;
+    }
     let addr = create(ctx);
     ctx.memory.write(ppDS, addr);
     DS_OK
+}
+
+/// The one playback device's GUID (what GetDeviceID gives for DSDEVID_DefaultPlayback, and
+/// DirectSoundEnumerate reports), and the capture device's (last byte 0xff).
+pub(crate) const PLAYBACK_DEVICE: [u8; 16] = [
+    0x1d, 0x6a, 0x31, 0x40, 0x5b, 0x60, 0x11, 0xd6, 0x87, 0xc6, 0x00, 0x80, 0xad, 0x00, 0x02, 0xfe,
+];
+
+/// The device a DirectSoundCreate(8) GUID names: none (null or GUID_NULL), the default playback
+/// aliases and the playback device's own GUID are the one device; the capture aliases are
+/// DSERR_NODRIVER and any other GUID DSERR_INVALIDPARAM.
+// Wine: dlls/dsound/dsound.c DirectSoundDevice_Initialize, dsound_main.c GetDeviceID,
+// get_mmdevice
+fn check_device(ctx: &Context, lpGuid: u32) -> Result<(), u32> {
+    if lpGuid == 0 {
+        return Ok(());
+    }
+    let g: [u8; 16] = ctx.memory.read(lpGuid);
+    // DSDEVID_Default{Playback,Capture,VoicePlayback,VoiceCapture}: DEF0000n-9C6D-47ED-AAF1-
+    // 4DDA8F2B5C03, n = 0..3 (even: playback).
+    const DEFAULT_TAIL: [u8; 12] = [
+        0x6d, 0x9c, 0xed, 0x47, 0xaa, 0xf1, 0x4d, 0xda, 0x8f, 0x2b, 0x5c, 0x03,
+    ];
+    let data1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
+    if g[4..] == DEFAULT_TAIL && (0xdef00000..=0xdef00003).contains(&data1) {
+        return if data1 & 1 == 0 {
+            Ok(())
+        } else {
+            Err(DSERR_NODRIVER)
+        };
+    }
+    if g == [0; 16] || g == PLAYBACK_DEVICE {
+        return Ok(());
+    }
+    Err(DSERR_INVALIDPARAM)
 }
 
 /// A new IDirectSound object (DirectSoundCreate, or CoCreateInstance of CLSID_DirectSound).
@@ -1200,6 +1244,17 @@ pub fn create(ctx: &mut Context) -> u32 {
 
 /// QueryInterface for an interface we don't implement (IKsPropertySet for EAX, 3D buffers...):
 /// refused, and counted as faked (faked.rs; in strict mode a failure, for a known interface).
+/// Whether a dsound8.rs interface can be handed out: its vtable is built already (a translated
+/// exe's, or one made before), or its methods are registered (the "dsound8" pseudo-DLL: always
+/// under pe-interp; a program translated whole when its layout opts in, "dynamic dsound8").
+/// Without them the query is refused (logged by `no_interface`).
+fn dsound8_has(vtable: u32, exports: &[&str]) -> bool {
+    vtable != 0
+        || exports
+            .iter()
+            .all(|m| crate::kernel32::lookup_export(crate::dsound8::DLL, m).is_some())
+}
+
 fn no_interface(ctx: &mut Context, iface: &str, riid: u32, ppv: u32) -> u32 {
     const E_NOINTERFACE: u32 = 0x8000_4002;
     crate::faked::qi_refused(&ctx.memory, "dsound", iface, riid);
@@ -1222,10 +1277,18 @@ pub fn ordinal11(ctx: &mut Context, lpGuid: u32, ppDS8: u32, pUnkOuter: u32) -> 
 
 #[win32_derive::dllexport]
 pub fn DirectSoundCreate8(ctx: &mut Context, lpGuid: u32, ppDS8: u32, pUnkOuter: u32) -> u32 {
-    if lpGuid != 0 {
-        log::warn!("DirectSoundCreate8: device GUID ignored, using the default device");
+    // Wine: dlls/dsound/dsound.c DirectSoundCreate8
+    if ppDS8 == 0 {
+        return DSERR_INVALIDPARAM;
     }
-    assert_eq!(pUnkOuter, 0);
+    if pUnkOuter != 0 {
+        ctx.memory.write::<u32>(ppDS8, 0);
+        return DSERR_INVALIDPARAM;
+    }
+    if let Err(hr) = check_device(ctx, lpGuid) {
+        ctx.memory.write::<u32>(ppDS8, 0);
+        return hr;
+    }
     let addr = crate::dsound8::create(ctx);
     ctx.memory.write(ppDS8, addr);
     DS_OK
@@ -1280,10 +1343,146 @@ pub fn ordinal2(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> u32 {
     DirectSoundEnumerateA(ctx, lpCallback, lpContext)
 }
 
+/// DirectSoundCaptureCreate: there is no capture device (games don't record), so every device
+/// answers as Wine's does on a system without one: the default and playback aliases
+/// DSERR_NODRIVER, any other GUID DSERR_INVALIDPARAM (no such device). Wine captures: faked.
+// Wine: dlls/dsound/capture.c DirectSoundCaptureCreate, DirectSoundCaptureDevice_Initialize;
+// dsound_main.c GetDeviceID, get_mmdevice
 #[win32_derive::dllexport]
-pub fn DirectSoundEnumerateA(_ctx: &mut Context, _lpCallback: u32, _lpContext: u32) -> u32 {
-    // Report no devices to enumerate; apps that care use the default device,
-    // which DirectSoundCreate always provides.
+pub fn DirectSoundCaptureCreate(ctx: &mut Context, lpGuid: u32, ppDSC: u32, pUnkOuter: u32) -> u32 {
+    capture_create(ctx, lpGuid, ppDSC, pUnkOuter)
+}
+
+/// DirectSoundCaptureCreate8: as DirectSoundCaptureCreate.
+// Wine: dlls/dsound/capture.c DirectSoundCaptureCreate8
+#[win32_derive::dllexport]
+pub fn DirectSoundCaptureCreate8(
+    ctx: &mut Context,
+    lpGuid: u32,
+    ppDSC8: u32,
+    pUnkOuter: u32,
+) -> u32 {
+    capture_create(ctx, lpGuid, ppDSC8, pUnkOuter)
+}
+
+fn capture_create(ctx: &mut Context, lpGuid: u32, pp: u32, pUnkOuter: u32) -> u32 {
+    const DSERR_NOAGGREGATION: u32 = 0x8004_0110;
+    if pp == 0 {
+        return DSERR_INVALIDPARAM;
+    }
+    ctx.memory.write::<u32>(pp, 0);
+    if pUnkOuter != 0 {
+        return DSERR_NOAGGREGATION;
+    }
+    crate::faked::faked!(
+        "dsound",
+        "no capture device: DirectSoundCaptureCreate fails"
+    );
+    let default = if lpGuid == 0 {
+        true
+    } else {
+        let g: [u8; 16] = ctx.memory.read(lpGuid);
+        const DEFAULT_TAIL: [u8; 12] = [
+            0x6d, 0x9c, 0xed, 0x47, 0xaa, 0xf1, 0x4d, 0xda, 0x8f, 0x2b, 0x5c, 0x03,
+        ];
+        let data1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
+        g == [0; 16] || (g[4..] == DEFAULT_TAIL && (0xdef00000..=0xdef00003).contains(&data1))
+    };
+    if default {
+        DSERR_NODRIVER
+    } else {
+        DSERR_INVALIDPARAM
+    }
+}
+
+/// DirectSoundCaptureEnumerateA: no capture devices, so no callback (Wine reports none, not
+/// even the primary driver, when there are none).
+// Wine: dlls/dsound/dsound_main.c DirectSoundCaptureEnumerateA, enumerate_mmdevices
+#[win32_derive::dllexport]
+pub fn DirectSoundCaptureEnumerateA(_ctx: &mut Context, lpCallback: u32, _lpContext: u32) -> u32 {
+    if lpCallback == 0 {
+        return DSERR_INVALIDPARAM;
+    }
+    crate::faked::faked!(
+        "dsound",
+        "no capture device: DirectSoundCaptureEnumerate lists none"
+    );
+    DS_OK
+}
+
+/// DirectSoundCaptureEnumerateW: as DirectSoundCaptureEnumerateA.
+// Wine: dlls/dsound/dsound_main.c DirectSoundCaptureEnumerateW
+#[win32_derive::dllexport]
+pub fn DirectSoundCaptureEnumerateW(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> u32 {
+    DirectSoundCaptureEnumerateA(ctx, lpCallback, lpContext)
+}
+
+/// DllGetClassObject: DirectSound's and DirectSound8's class factories (dsound8.rs).
+// Wine: dlls/dsound/dsound_main.c DllGetClassObject
+#[win32_derive::dllexport]
+pub fn DllGetClassObject(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> u32 {
+    crate::dsound8::get_class_object(ctx, rclsid, riid, ppv)
+}
+
+/// DirectSoundEnumerateA: the devices, as Wine reports them with a working driver: first the
+/// "Primary Sound Driver" (no GUID: the default device), then each device with its GUID; here the
+/// one playback device. Stops when the callback returns FALSE.
+// Wine: dlls/dsound/dsound_main.c DirectSoundEnumerateA, enumerate_mmdevices, send_device
+#[win32_derive::dllexport]
+pub fn DirectSoundEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> u32 {
+    enumerate(ctx, lpCallback, lpContext, false)
+}
+
+/// DirectSoundEnumerateW: DirectSoundEnumerateA with UTF-16 strings.
+// Wine: dlls/dsound/dsound_main.c DirectSoundEnumerateW
+#[win32_derive::dllexport]
+pub fn DirectSoundEnumerateW(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> u32 {
+    enumerate(ctx, lpCallback, lpContext, true)
+}
+
+/// The playback device's name, as Wine's mmdevapi names a default device, and its module (the
+/// device id Wine's send_device passes: "{0.0.0.00000000}.{guid}").
+pub(crate) const DEVICE_NAME: &str = "Speakers";
+pub(crate) const DEVICE_MODULE: &str = "{0.0.0.00000000}.{40316a1d-605b-d611-87c6-0080ad0002fe}";
+
+fn enumerate(ctx: &mut Context, lpCallback: u32, lpContext: u32, wide: bool) -> u32 {
+    if lpCallback == 0 {
+        return DSERR_INVALIDPARAM;
+    }
+    // The strings and the GUID live below the stack pointer for the callbacks' duration (Wine
+    // mallocs them for the call), out of the callbacks' way.
+    let saved_esp = ctx.cpu.regs.esp;
+    let mut top = saved_esp & !3;
+    let mut put = |ctx: &mut Context, bytes: &[u8]| -> u32 {
+        top = top.wrapping_sub(bytes.len() as u32) & !3;
+        for (i, b) in bytes.iter().enumerate() {
+            ctx.memory.write::<u8>(top.wrapping_add(i as u32), *b);
+        }
+        top
+    };
+    let mut string = |ctx: &mut Context, s: &str| -> u32 {
+        let bytes: Vec<u8> = if wide {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        } else {
+            s.bytes().chain(std::iter::once(0)).collect()
+        };
+        put(ctx, &bytes)
+    };
+    let primary = string(ctx, "Primary Sound Driver");
+    let empty = string(ctx, "");
+    let name = string(ctx, DEVICE_NAME);
+    let module = string(ctx, DEVICE_MODULE);
+    drop(string);
+    let guid = put(ctx, &PLAYBACK_DEVICE);
+    ctx.cpu.regs.esp = top.wrapping_sub(16);
+    let callback = ctx.indirect32(lpCallback);
+    if ctx.call_guest(callback, &[0, primary, empty, lpContext]) != 0 {
+        ctx.call_guest(callback, &[guid, name, module, lpContext]);
+    }
+    ctx.cpu.regs.esp = saved_esp;
     DS_OK
 }
 
@@ -1626,9 +1825,61 @@ pub mod IDirectSoundBuffer {
         ]
     );
 
+    /// The buffer itself as IUnknown or IDirectSoundBuffer, its IKsPropertySet (no property
+    /// set supported, as Wine's), a CTRL3D secondary buffer's IDirectSound3DBuffer and the
+    /// primary buffer's IDirectSound3DListener (dsound8.rs's objects), anything else refused
+    /// (logged).
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, ppv: u32) -> u32 {
-        no_interface(ctx, "IDirectSoundBuffer", riid, ppv)
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        if ppv == 0 {
+            return 0x8007_0057; // E_INVALIDARG
+        }
+        let g: [u8; 16] = ctx.memory.read(riid);
+        let found = match crate::faked::guid_name(&g) {
+            Some("IID_IUnknown" | "IID_IDirectSoundBuffer")
+                if lock().buffers.contains_key(&this) =>
+            {
+                AddRef(ctx, this);
+                Some(this)
+            }
+            Some("IID_IKsPropertySet") => crate::dsound_propset::for_buffer(ctx, this),
+            // Wine: buffer.c hands a secondary CTRL3D buffer its IDirectSound3DBuffer;
+            // primary.c hands the primary buffer the device's IDirectSound3DListener.
+            Some("IID_IDirectSound3DBuffer") => {
+                let is_3d = lock()
+                    .buffers
+                    .get(&this)
+                    .is_some_and(|b| !b.primary && b.caps_flags.contains(DSBCAPS_FLAGS::CTRL3D));
+                (is_3d
+                    && dsound8_has(
+                        unsafe {
+                            *std::ptr::addr_of!(crate::dsound8::IDirectSound3DBuffer::VTABLE)
+                        },
+                        crate::dsound8::IDirectSound3DBuffer::EXPORTS,
+                    ))
+                .then(|| crate::dsound8::IDirectSound3DBuffer::of_buffer(ctx, this))
+            }
+            Some("IID_IDirectSound3DListener") => {
+                let primary = lock().buffers.get(&this).is_some_and(|b| b.primary);
+                (primary
+                    && dsound8_has(
+                        unsafe {
+                            *std::ptr::addr_of!(crate::dsound8::IDirectSound3DListener::VTABLE)
+                        },
+                        crate::dsound8::IDirectSound3DListener::EXPORTS,
+                    ))
+                .then(|| crate::dsound8::IDirectSound3DListener::new(ctx))
+            }
+            _ => None,
+        };
+        match found {
+            Some(obj) => {
+                ctx.memory.write::<u32>(ppv, obj);
+                DS_OK
+            }
+            None => no_interface(ctx, "IDirectSoundBuffer", riid, ppv),
+        }
     }
 
     #[win32_derive::dllexport]
@@ -1893,6 +2144,19 @@ pub mod IDirectSoundBuffer {
     ) -> u32 {
         crate::winmm::mark_audio_timer();
         note_thread(ctx, 0);
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Lock. Both first-region pointers
+        // are required; the results start out null and 0.
+        if ppvAudioPtr1 == 0 || pdwAudioBytes1 == 0 {
+            return DSERR_INVALIDPARAM;
+        }
+        ctx.memory.write::<u32>(ppvAudioPtr1, 0);
+        ctx.memory.write::<u32>(pdwAudioBytes1, 0);
+        if ppvAudioPtr2 != 0 {
+            ctx.memory.write::<u32>(ppvAudioPtr2, 0);
+        }
+        if pdwAudioBytes2 != 0 {
+            ctx.memory.write::<u32>(pdwAudioBytes2, 0);
+        }
         let mut state = lock();
         let queued = host_queued_frames(&mut state);
         if let Some(b) = state.buffers.get_mut(&this) {
@@ -1903,18 +2167,28 @@ pub mod IDirectSoundBuffer {
         };
 
         let size = buffer.size;
-        let (offset, len) = if dwFlags.contains(DSBLOCK::ENTIREBUFFER) {
-            (0, size)
-        } else if dwFlags.contains(DSBLOCK::FROMWRITECURSOR) {
-            (buffer.positions(queued).1, dwBytes.min(size))
+        let offset = if dwFlags.contains(DSBLOCK::FROMWRITECURSOR) {
+            buffer.positions(queued).1
         } else {
-            (dwOffset.min(size), dwBytes.min(size))
+            dwOffset
         };
-        let len1 = len.min(size - offset);
-        let len2 = len - len1;
-        // Some callers rely on getting null back for an empty region.
-        let ptr = |len: u32, at: u32| if len == 0 { 0 } else { buffer.addr + at };
-        let (ptr1, ptr2) = (ptr(len1, offset), ptr(len2, 0));
+        let len = if dwFlags.contains(DSBLOCK::ENTIREBUFFER) {
+            size
+        } else {
+            dwBytes
+        };
+        // A cursor past the buffer or more bytes than it holds: refused, as Wine's.
+        if offset >= size || len > size {
+            return DSERR_INVALIDPARAM;
+        }
+        // The first region always points at the cursor, even when empty (Galaxy, Deus Ex's
+        // sound library, locks 0 bytes and mixes into the pointer it gets: a null one had it
+        // write over low memory, the stack included). The second is non-null only when the
+        // region wraps; otherwise it stays null, as some callers expect.
+        let len1 = len.min(size.saturating_sub(offset));
+        let len2 = len.saturating_sub(len1);
+        let ptr1 = buffer.addr.wrapping_add(offset);
+        let ptr2 = if len2 == 0 { 0 } else { buffer.addr };
         drop(state);
 
         ctx.memory.write(ppvAudioPtr1, ptr1);
@@ -2322,6 +2596,85 @@ impl WavWrite {
 
 #[cfg(test)]
 mod tests {
+    /// Wine's dsound tests (dlls/dsound/tests/dsound.c test_dsound, ds3d.c): DirectSoundCreate
+    /// takes no GUID, GUID_NULL, the default playback aliases and an enumerated device's GUID;
+    /// the capture aliases are DSERR_NODRIVER, an unknown GUID DSERR_INVALIDPARAM.
+    /// Wine's dlls/dsound/tests/ds3d.c and dsound.c enumerate the devices: first the primary
+    /// driver (no GUID, empty module), then the playback device with its GUID, which
+    /// DirectSoundCreate takes; a callback returning FALSE stops it.
+    #[test]
+    fn enumerate_reports_one_device() {
+        use crate::test_util::{CALLBACK_4, ON_CALLBACK, context};
+        let mut ctx = context();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        for (keep_going, expect) in [(1, 2), (0, 1)] {
+            seen.borrow_mut().clear();
+            let s = seen.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, _, args| {
+                    let text = |a: u32| -> String {
+                        (0..)
+                            .map(|i| ctx.memory.read::<u8>(a + i))
+                            .take_while(|&b| b != 0)
+                            .map(char::from)
+                            .collect()
+                    };
+                    let guid: Option<[u8; 16]> = (args[0] != 0).then(|| ctx.memory.read(args[0]));
+                    s.borrow_mut()
+                        .push((guid, text(args[1]), text(args[2]), args[3]));
+                    ctx.cpu.regs.eax = keep_going;
+                }))
+            });
+            let esp = ctx.cpu.regs.esp;
+            assert_eq!(
+                super::DirectSoundEnumerateA(&mut ctx, CALLBACK_4, 77),
+                super::DS_OK
+            );
+            assert_eq!(ctx.cpu.regs.esp, esp);
+            let seen = seen.borrow();
+            assert_eq!(seen.len(), expect);
+            assert_eq!(
+                seen[0],
+                (None, "Primary Sound Driver".into(), "".into(), 77)
+            );
+            if expect == 2 {
+                assert_eq!(seen[1].0, Some(super::PLAYBACK_DEVICE));
+                assert_eq!(seen[1].1, super::DEVICE_NAME);
+                assert_eq!(seen[1].2, super::DEVICE_MODULE);
+            }
+        }
+        ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+        assert_eq!(
+            super::DirectSoundEnumerateA(&mut ctx, 0, 0),
+            super::DSERR_INVALIDPARAM
+        );
+    }
+
+    #[test]
+    fn device_guids() {
+        let mut ctx = crate::test_util::context();
+        let at = 0x4000;
+        let check = |ctx: &mut runtime::Context, g: [u8; 16]| {
+            ctx.memory.write(at, g);
+            super::check_device(ctx, at)
+        };
+        assert_eq!(super::check_device(&ctx, 0), Ok(()));
+        assert_eq!(check(&mut ctx, [0; 16]), Ok(()));
+        assert_eq!(check(&mut ctx, super::PLAYBACK_DEVICE), Ok(()));
+        let mut default = [
+            0x00, 0x00, 0xf0, 0xde, 0x6d, 0x9c, 0xed, 0x47, 0xaa, 0xf1, 0x4d, 0xda, 0x8f, 0x2b,
+            0x5c, 0x03,
+        ];
+        assert_eq!(check(&mut ctx, default), Ok(())); // DSDEVID_DefaultPlayback
+        default[0] = 1;
+        assert_eq!(check(&mut ctx, default), Err(super::DSERR_NODRIVER)); // DefaultCapture
+        default[0] = 2;
+        assert_eq!(check(&mut ctx, default), Ok(())); // DefaultVoicePlayback
+        let mut other = super::PLAYBACK_DEVICE;
+        other[15] = 0x12;
+        assert_eq!(check(&mut ctx, other), Err(super::DSERR_INVALIDPARAM));
+    }
+
     use super::*;
 
     const ADDR: u32 = 0x10000;

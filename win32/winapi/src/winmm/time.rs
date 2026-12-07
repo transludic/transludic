@@ -112,13 +112,39 @@ fn start_interrupts(ctx: &Context) {
 }
 
 /// The interrupt handler: due timer callbacks, unless this thread is inside a critical section,
-/// which a timer thread would wait for.
+/// which a timer thread would wait for, or its esp isn't on its stack. An interrupt comes at
+/// any function entry, including inside hand-written loops that use esp as a data register
+/// (Deus Ex's renderer: esp 0x47 with ebp in its data); the callback's frame pushed there
+/// overwrote that data and returned to a corrupt stack. The timers then run at the next
+/// interrupt or message call, as a timer thread would have run them beside the loop.
 fn on_interrupt(ctx: &mut Context) {
-    if ctx.thread_id == TIMER_THREAD.load(Ordering::Relaxed)
-        && !crate::kernel32::in_critical_section()
+    if ctx.thread_id != TIMER_THREAD.load(Ordering::Relaxed)
+        || crate::kernel32::in_critical_section()
     {
-        run_timers(ctx);
+        return;
     }
+    if esp_on_stack(ctx) {
+        run_timers(ctx);
+    } else {
+        // Deferred, not dropped: the next run catches the ticks missed meanwhile up (`run`).
+        DEFERRED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A timer interrupt was skipped (esp off the stack) since the last run: that run runs the
+/// periodic ticks it missed (up to MAX_CATCH_UP each) instead of dropping them.
+static DEFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const MAX_CATCH_UP: u32 = 8;
+
+/// Whether esp is inside the thread's stack (TEB NtTib StackLimit..=StackBase).
+fn esp_on_stack(ctx: &mut Context) -> bool {
+    let esp = ctx.cpu.regs.esp;
+    if ctx.cpu.regs.fs_base == 0 {
+        return true; // no TEB (unit tests): nothing to check against
+    }
+    let tib = &crate::kernel32::teb(ctx).Tib;
+    let (base, limit) = (tib.StackBase, tib.StackLimit);
+    base == 0 || (limit <= esp && esp <= base)
 }
 
 #[win32_derive::dllexport]
@@ -240,6 +266,7 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
     // The due timers' ids. One-shot timers stay in the list until just before their call, so
     // a callback earlier in this pass can still kill them (timeKillEvent), as it can kill a
     // periodic one.
+    let catch_up = DEFERRED.swap(false, Ordering::Relaxed);
     let due: Vec<u32> = {
         let mut state = state();
         let mut due = Vec::new();
@@ -248,11 +275,22 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
             if !t.periodic {
                 continue;
             }
-            // Ticks missed while the program was busy are dropped, not run in a burst.
+            // Ticks missed while the program was busy are dropped, not run in a burst; those
+            // missed while an interrupt was deferred (on_interrupt) run now, up to MAX_CATCH_UP.
             t.next = t.next.wrapping_add(t.period);
             if now.wrapping_sub(t.next) as i32 >= 0 {
-                let missed = now.wrapping_sub(t.next) / t.period + 1;
-                DROPPED.fetch_add(missed, Ordering::Relaxed);
+                let missed = now
+                    .wrapping_sub(t.next)
+                    .checked_div(t.period)
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let caught = if catch_up {
+                    missed.min(MAX_CATCH_UP)
+                } else {
+                    0
+                };
+                due.extend(std::iter::repeat_n(t.id, caught as usize));
+                DROPPED.fetch_add(missed.saturating_sub(caught), Ordering::Relaxed);
                 t.next = now.wrapping_add(t.period);
             }
         }
@@ -299,9 +337,10 @@ pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{RUNNING, Timer, run, timeKillEvent};
+    use super::{DEFERRED, RUNNING, Timer, esp_on_stack, run, timeKillEvent};
     use crate::test_util::{CALLBACK_A, CALLBACK_B, ON_CALLBACK, context};
     use crate::winmm::state;
+    use std::sync::atomic::Ordering;
 
     fn timer(id: u32, periodic: bool, callback: u32) -> Timer {
         Timer {
@@ -347,6 +386,55 @@ mod tests {
         fired.borrow_mut().clear();
         run(&mut ctx, mine, 100);
         assert!(fired.borrow().is_empty());
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+    }
+
+    /// Timer interrupts only run with esp on the thread's stack (TEB StackLimit..=StackBase): not
+    /// inside code that uses esp as a data register (Deus Ex's renderer loops).
+    #[test]
+    fn interrupts_need_esp_on_the_stack() {
+        let mut ctx = context();
+        let teb = 0x2000;
+        ctx.memory.write::<[u32; 3]>(teb, [0, 0x8000, 0x4000]); // ExceptionList, base, limit
+        ctx.cpu.regs.fs_base = teb;
+        for (esp, ok) in [
+            (0x6000, true),
+            (0x8000, true),
+            (0x4000, true),
+            (0x47, false),
+        ] {
+            ctx.cpu.regs.esp = esp;
+            assert_eq!(esp_on_stack(&mut ctx), ok, "{esp:#x}");
+        }
+    }
+
+    /// A periodic timer's ticks missed while busy are dropped (one call), but those missed while
+    /// an interrupt was deferred (esp off the stack) run in the next pass, up to MAX_CATCH_UP.
+    #[test]
+    fn deferred_ticks_catch_up() {
+        // DEFERRED and RUNNING are process-wide: other tests' passes stay out.
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::deferred_ticks_catch_up"),
+            deferred_ticks_catch_up_body,
+        );
+    }
+
+    fn deferred_ticks_catch_up_body() {
+        let mut ctx = context();
+        let id = 0x7100_0001;
+        let mine = move |t: &Timer| t.id == id;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let c = calls.clone();
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = Some(Box::new(move |_, _, _| c.set(c.get() + 1))));
+        state().timers.push(timer(id, true, CALLBACK_A));
+        // Due at 0, period 10; at 35 three more ticks were missed (10, 20, 30).
+        run(&mut ctx, mine, 35);
+        assert_eq!(calls.get(), 1, "busy: missed ticks dropped");
+        // Next due 45; deferred, then run at 80: 55..75 missed.
+        DEFERRED.store(true, Ordering::Relaxed);
+        run(&mut ctx, mine, 80);
+        assert_eq!(calls.get(), 1 + 1 + 3, "deferred: missed ticks caught up");
+        state().timers.retain(|t| !mine(t));
         ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
     }
 

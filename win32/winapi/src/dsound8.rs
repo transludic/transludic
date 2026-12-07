@@ -18,7 +18,7 @@ use crate::{
     fxhash::FxHashMap as HashMap,
 };
 
-const DLL: &str = "dsound8";
+pub(crate) const DLL: &str = "dsound8";
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
@@ -1395,5 +1395,244 @@ pub mod IDirectSoundNotify {
     ) -> u32 {
         note("IDirectSoundNotify::SetNotificationPositions");
         S_OK
+    }
+}
+
+// ---- Class objects: dsound's DllGetClassObject (dsound.rs) hands these out.
+
+const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
+const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
+/// The classes Wine's dsound also serves, which winapi has no objects for.
+const UNSERVED_CLASSES: [(u128, &str); 4] = [
+    (
+        0xb0210780_89cd_11d0_af08_00a0c925cd16,
+        "CLSID_DirectSoundCapture",
+    ),
+    (
+        0xe4bcac13_7f99_4908_9a8e_74e3bf24b6e1,
+        "CLSID_DirectSoundCapture8",
+    ),
+    (
+        0xfea4300c_7959_4147_b26a_2377b9e7a91d,
+        "CLSID_DirectSoundFullDuplex",
+    ),
+    (
+        0x11ab3ec0_25ec_11d1_a4d8_00c04fc28aca,
+        "CLSID_DirectSoundPrivate",
+    ),
+];
+const IID_IUNKNOWN: u128 = 0x00000000_0000_0000_c000_000000000046;
+const IID_ICLASSFACTORY: u128 = 0x00000001_0000_0000_c000_000000000046;
+const IID_IDIRECTSOUND: u128 = 0x279afa83_4981_11ce_a521_0020af0be560;
+const IID_IDIRECTSOUND8: u128 = 0xc50a7e93_f395_4834_9ef6_7fa99de50966;
+const E_POINTER: u32 = 0x8000_4003;
+const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
+const CLASS_E_CLASSNOTAVAILABLE: u32 = 0x8004_0111;
+
+/// A GUID as the number its text form spells (Data1-Data2-Data3-Data4).
+fn guid(ctx: &Context, addr: u32) -> u128 {
+    let b: [u8; 16] = ctx.memory.read(addr);
+    let data1 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u128;
+    let data2 = u16::from_le_bytes([b[4], b[5]]) as u128;
+    let data3 = u16::from_le_bytes([b[6], b[7]]) as u128;
+    let data4 = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]) as u128;
+    data1 << 96 | data2 << 80 | data3 << 64 | data4
+}
+
+/// The class objects, made on first use: (DirectSound's, DirectSound8's). Static, as Wine's
+/// DSOUND_CF array: AddRef and Release don't count.
+static FACTORIES: Mutex<(u32, u32)> = Mutex::new((0, 0));
+
+/// DllGetClassObject: the class object of DirectSound or DirectSound8, as IClassFactory or
+/// IUnknown. Capture, full duplex and the private property set have none here (Wine has):
+/// CLASS_E_CLASSNOTAVAILABLE, faked.
+// Wine: dlls/dsound/dsound_main.c DllGetClassObject
+pub fn get_class_object(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> u32 {
+    if ppv == 0 {
+        return DSERR_INVALIDPARAM; // E_INVALIDARG
+    }
+    ctx.memory.write::<u32>(ppv, 0);
+    let iid = guid(ctx, riid);
+    if iid != IID_ICLASSFACTORY && iid != IID_IUNKNOWN {
+        return E_NOINTERFACE;
+    }
+    let clsid = guid(ctx, rclsid);
+    let ds8 = match clsid {
+        CLSID_DIRECTSOUND => false,
+        CLSID_DIRECTSOUND8 => true,
+        _ => {
+            if let Some((_, name)) = UNSERVED_CLASSES.iter().find(|(c, _)| *c == clsid) {
+                crate::faked::hit_dyn(
+                    "class",
+                    "dsound",
+                    &format!("DllGetClassObject({name}) refused (CLASS_E_CLASSNOTAVAILABLE)"),
+                );
+            }
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
+    };
+    let made = *FACTORIES.lock().unwrap_or_else(|e| e.into_inner());
+    let obj = match (ds8, made) {
+        (false, (f, _)) | (true, (_, f)) if f != 0 => f,
+        _ => {
+            let f = IClassFactory::new(ctx);
+            let mut made = FACTORIES.lock().unwrap_or_else(|e| e.into_inner());
+            if ds8 {
+                made.1 = f;
+            } else {
+                made.0 = f;
+            }
+            f
+        }
+    };
+    ctx.memory.write::<u32>(ppv, obj);
+    S_OK
+}
+
+/// dsound's class factory (DllGetClassObject).
+// Wine: dlls/dsound/dsound_main.c DSCF_*
+pub mod IClassFactory {
+    use super::*;
+
+    com_methods!(
+        "IClassFactory",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "CreateInstance",
+            "LockServer",
+        ]
+    );
+
+    pub static mut VTABLE: u32 = 0;
+
+    pub fn new(ctx: &mut Context) -> u32 {
+        com::new_object(
+            ctx,
+            DLL,
+            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            EXPORTS,
+        )
+    }
+
+    // Wine: dlls/dsound/dsound_main.c DSCF_QueryInterface
+    #[win32_derive::dllexport]
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        if ppvObject == 0 {
+            return E_POINTER;
+        }
+        let iid = guid(ctx, riid);
+        if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY {
+            ctx.memory.write::<u32>(ppvObject, this);
+            return S_OK;
+        }
+        ctx.memory.write::<u32>(ppvObject, 0);
+        E_NOINTERFACE
+    }
+
+    /// A static object: Wine's DSCF_AddRef answers 2.
+    // Wine: dlls/dsound/dsound_main.c DSCF_AddRef
+    #[win32_derive::dllexport]
+    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
+        2
+    }
+
+    /// A static object, never freed: Wine's DSCF_Release answers 1.
+    // Wine: dlls/dsound/dsound_main.c DSCF_Release
+    #[win32_derive::dllexport]
+    pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
+        1
+    }
+
+    /// A new DirectSound (8) object, asked for as IUnknown, IDirectSound or (DirectSound8's
+    /// class only) IDirectSound8. The object is ready to use; Wine's isn't before Initialize.
+    // Wine: dlls/dsound/dsound_main.c DSCF_CreateInstance, dsound.c IDirectSoundImpl_Create,
+    // IDirectSound8Impl_QueryInterface
+    #[win32_derive::dllexport]
+    pub fn CreateInstance(
+        ctx: &mut Context,
+        this: u32,
+        pUnkOuter: u32,
+        riid: u32,
+        ppvObject: u32,
+    ) -> u32 {
+        if pUnkOuter != 0 {
+            return CLASS_E_NOAGGREGATION;
+        }
+        if ppvObject == 0 {
+            return DSERR_INVALIDPARAM;
+        }
+        ctx.memory.write::<u32>(ppvObject, 0);
+        let ds8 = FACTORIES.lock().unwrap_or_else(|e| e.into_inner()).1 == this;
+        let iid = guid(ctx, riid);
+        let ok =
+            iid == IID_IUNKNOWN || iid == IID_IDIRECTSOUND || (ds8 && iid == IID_IDIRECTSOUND8);
+        if !ok {
+            return E_NOINTERFACE;
+        }
+        let obj = if ds8 {
+            create(ctx)
+        } else {
+            dsound::create(ctx)
+        };
+        ctx.memory.write::<u32>(ppvObject, obj);
+        S_OK
+    }
+
+    // Wine: dlls/dsound/dsound_main.c DSCF_LockServer (a stub that succeeds there too: nothing
+    // to keep loaded)
+    #[win32_derive::dllexport]
+    pub fn LockServer(_ctx: &mut Context, _this: u32, _fLock: u32) -> u32 {
+        S_OK
+    }
+}
+
+#[cfg(test)]
+mod class_object_tests {
+    use super::*;
+
+    fn write_guid(ctx: &mut Context, at: u32, g: u128) {
+        let b = g.to_be_bytes();
+        ctx.memory
+            .write::<u32>(at, u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        ctx.memory
+            .write::<u16>(at + 4, u16::from_be_bytes([b[4], b[5]]));
+        ctx.memory
+            .write::<u16>(at + 6, u16::from_be_bytes([b[6], b[7]]));
+        for (i, x) in b[8..].iter().enumerate() {
+            ctx.memory.write::<u8>(at + 8 + i as u32, *x);
+        }
+    }
+
+    /// Wine's dlls/dsound/tests/propset.c: no out pointer is DSERR_INVALIDPARAM, an interface
+    /// other than IClassFactory/IUnknown E_NOINTERFACE (before the class is looked at), and a
+    /// class without an object CLASS_E_CLASSNOTAVAILABLE.
+    #[test]
+    fn get_class_object_refusals() {
+        let mut ctx = crate::test_util::context();
+        let (clsid, iid, out) = (0x2000, 0x2010, 0x2020);
+        write_guid(&mut ctx, clsid, CLSID_DIRECTSOUND);
+        write_guid(&mut ctx, iid, IID_ICLASSFACTORY);
+        assert_eq!(
+            get_class_object(&mut ctx, clsid, iid, 0),
+            DSERR_INVALIDPARAM
+        );
+        write_guid(&mut ctx, iid, IID_IDIRECTSOUND);
+        ctx.memory.write::<u32>(out, 0xdead_beef);
+        assert_eq!(get_class_object(&mut ctx, clsid, iid, out), E_NOINTERFACE);
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
+        write_guid(&mut ctx, iid, IID_IUNKNOWN);
+        write_guid(&mut ctx, clsid, UNSERVED_CLASSES[2].0);
+        assert_eq!(
+            get_class_object(&mut ctx, clsid, iid, out),
+            CLASS_E_CLASSNOTAVAILABLE
+        );
+        // The GUID reader against a known layout: IID_IUnknown's bytes.
+        assert_eq!(
+            ctx.memory.read::<[u8; 16]>(iid),
+            [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]
+        );
+        assert_eq!(guid(&ctx, iid), IID_IUNKNOWN);
     }
 }

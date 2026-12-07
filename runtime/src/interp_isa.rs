@@ -795,6 +795,20 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
                 set(ctx, i, 0, index);
             }
         }
+        // tzcnt (BMI1): trailing zeros, the operand's width for 0; CF for a 0 source, ZF for a 0
+        // result (as tc's codegen/misc.rs).
+        Tzcnt => {
+            let size = size_of(i, 0) * 8;
+            let v = get(ctx, i, 1);
+            let n = if v == 0 {
+                size
+            } else {
+                v.trailing_zeros().min(size)
+            };
+            ctx.cpu.flags.set(Flags::CF, v == 0);
+            ctx.cpu.flags.set(Flags::ZF, n == 0);
+            set(ctx, i, 0, n);
+        }
         Lahf => {
             let ah = (flag(ctx, Flags::SF) as u32) << 7
                 | (flag(ctx, Flags::ZF) as u32) << 6

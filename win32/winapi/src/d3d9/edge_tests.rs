@@ -276,6 +276,230 @@ fn desktop_mode_is_desktop_window() {
     assert!(MODES.iter().filter(|&&(mw, mh)| mw < w && mh < h).count() >= 4);
 }
 
+/// Direct3DCreate9Ex isn't available (Wine's dlls/d3d9/tests/d3d9ex.c accepts
+/// D3DERR_NOTAVAILABLE and skips): the result and a null object, no IDirect3D9Ex.
+#[test]
+fn direct3dcreate9ex_not_available() {
+    let mut ctx = context();
+    let out = 0x2000;
+    ctx.memory.write::<u32>(out, 0xdead_beef);
+    assert_eq!(Direct3DCreate9Ex(&mut ctx, 32, out), 0x8876_086a);
+    assert_eq!(ctx.memory.read::<u32>(out), 0);
+}
+
+/// DebugSetMute exists and does nothing (Wine's d3d9.spec exports it; d3d9_main.c's body is
+/// empty): callable with no arguments and no effect on the stack it doesn't take.
+#[test]
+fn debug_set_mute_is_a_no_op() {
+    let mut ctx = context();
+    let esp = ctx.cpu.regs.esp;
+    DebugSetMute(&mut ctx);
+    assert_eq!(ctx.cpu.regs.esp, esp);
+}
+
+/// Direct3DShaderValidatorCreate9: Wine's stub validator (one object; Begin/Instruction/End
+/// S_OK, QueryInterface E_NOINTERFACE), NULL when its methods aren't registered.
+#[test]
+fn shader_validator() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::shader_validator"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        assert_eq!(Direct3DShaderValidatorCreate9(&mut ctx), 0);
+        use crate::d3d9_validator::{DLL, IDirect3DShaderValidator9 as V};
+        for (i, m) in V::EXPORTS.iter().enumerate() {
+            crate::kernel32::register_export(DLL, m, 0x100 + i as u32);
+        }
+        let v = Direct3DShaderValidatorCreate9(&mut ctx);
+        assert_ne!(v, 0);
+        assert_eq!(Direct3DShaderValidatorCreate9(&mut ctx), v);
+        assert_eq!(V::Begin(&mut ctx, v, 0, 0, 0), 0);
+        assert_eq!(V::Instruction(&mut ctx, v, 0, 0, 0, 0), 0);
+        assert_eq!(V::End(&mut ctx, v), 0);
+        assert_eq!(V::QueryInterface(&mut ctx, v, 0x2000, 0x2010), 0x8000_4002);
+        assert_eq!((V::AddRef(&mut ctx, v), V::Release(&mut ctx, v)), (2, 1));
+    });
+}
+
+/// One D3DVERTEXELEMENT9 as bytes: stream 0, offset, type, method 0, usage, usage index.
+fn element(offset: u16, ty: u8, usage: u8, index: u8) -> [u8; 8] {
+    let o = offset.to_le_bytes();
+    [0, 0, o[0], o[1], ty, 0, usage, index]
+}
+
+/// FVF -> declaration conversions from Wine's test_fvf_decl_conversion (fvf_to_decl_tests).
+#[test]
+fn fvf_to_declaration() {
+    const END: [u8; 8] = [0xff, 0, 0, 0, 17, 0, 0, 0];
+    let cases: &[(u32, &[[u8; 8]])] = &[
+        (0x2, &[element(0, 2, 0, 0)]),
+        (0x4002, &[element(0, 3, 0, 0)]),
+        (0x4, &[element(0, 3, 9, 0)]),
+        (
+            0xe,
+            &[
+                element(0, 2, 0, 0),
+                element(12, 3, 1, 0),
+                element(28, 0, 2, 0),
+            ],
+        ),
+        (
+            0xe | 0x1000,
+            &[
+                element(0, 2, 0, 0),
+                element(12, 3, 1, 0),
+                element(28, 5, 2, 0),
+            ],
+        ),
+        (
+            0xe | 0x8000,
+            &[
+                element(0, 2, 0, 0),
+                element(12, 3, 1, 0),
+                element(28, 4, 2, 0),
+            ],
+        ),
+        (0x6, &[element(0, 2, 0, 0), element(12, 0, 1, 0)]),
+        (0x6 | 0x1000, &[element(0, 2, 0, 0), element(12, 5, 2, 0)]),
+        (
+            0x8 | 0x8000,
+            &[
+                element(0, 2, 0, 0),
+                element(12, 4, 1, 0),
+                element(16, 5, 2, 0),
+            ],
+        ),
+        (0x10, &[element(0, 2, 3, 0)]),
+        (0x20, &[element(0, 0, 4, 0)]),
+        (0x40, &[element(0, 4, 10, 0)]),
+        (0x80, &[element(0, 4, 10, 1)]),
+        // XYZRHW | NORMAL | PSIZE | SPECULAR | TEX2 with TEXCOORDSIZE1(0) and TEXCOORDSIZE4(1).
+        (
+            0x4 | 0x10 | 0x20 | 0x80 | 0x200 | (3 << 16) | (2 << 18),
+            &[
+                element(0, 3, 9, 0),
+                element(16, 2, 3, 0),
+                element(28, 0, 4, 0),
+                element(32, 4, 10, 1),
+                element(36, 0, 5, 0),
+                element(40, 3, 5, 1),
+            ],
+        ),
+    ];
+    for &(fvf, elements) in cases {
+        let mut want: Vec<u8> = elements.iter().flatten().copied().collect();
+        want.extend_from_slice(&END);
+        assert_eq!(vdecl_convert_fvf(fvf), want, "fvf {fvf:#x}");
+    }
+}
+
+/// SetFVF binds a declaration shared per FVF that the device owns (Wine's
+/// test_fvf_decl_management refcounts), GetFVF reports it, FVF 0 changes nothing.
+#[test]
+fn set_fvf_declarations() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::set_fvf_declarations"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        for (i, m) in IDirect3DVertexDeclaration9::EXPORTS.iter().enumerate() {
+            crate::kernel32::register_export(DLL, m, 0x100 + i as u32);
+        }
+        let dev = 0;
+        let (out, fvf_out) = (0x2000, 0x2010);
+        let get = |ctx: &mut Context| {
+            assert_eq!(IDirect3DDevice9::GetVertexDeclaration(ctx, dev, out), S_OK);
+            ctx.memory.read::<u32>(out)
+        };
+        let refs = |d: u32| lock().objects.get(&d).map(|o| o.refs);
+        assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0x4), S_OK);
+        let d1 = get(&mut ctx);
+        let d2 = get(&mut ctx);
+        assert_ne!(d1, 0);
+        assert_eq!(d1, d2);
+        assert_eq!(IDirect3DDevice9::GetFVF(&mut ctx, dev, fvf_out), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(fvf_out), 0x4);
+        assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0x10), S_OK);
+        let d3 = get(&mut ctx);
+        assert_ne!(d3, d1);
+        assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0x4), S_OK);
+        assert_eq!(get(&mut ctx), d1);
+        assert_eq!((refs(d1), refs(d3)), (Some(3), Some(1)));
+        // FVF 0: the bound declaration stays.
+        assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0), S_OK);
+        assert_eq!(get(&mut ctx), d1);
+        // A program's declaration: GetFVF 0, and the binding holds a reference.
+        let elems = 0x3000;
+        ctx.memory.write::<[u8; 8]>(elems, element(0, 2, 0, 0));
+        ctx.memory
+            .write::<[u8; 8]>(elems + 8, [0xff, 0, 0, 0, 17, 0, 0, 0]);
+        assert_eq!(
+            IDirect3DDevice9::CreateVertexDeclaration(&mut ctx, dev, elems, out),
+            S_OK
+        );
+        let own = ctx.memory.read::<u32>(out);
+        assert_eq!(
+            IDirect3DDevice9::SetVertexDeclaration(&mut ctx, dev, own),
+            S_OK
+        );
+        assert_eq!(refs(own), Some(2));
+        assert_eq!(IDirect3DDevice9::GetFVF(&mut ctx, dev, fvf_out), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(fvf_out), 0);
+        // SetFVF unbinds it (its reference goes) and leaves d1's count alone.
+        assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0x4), S_OK);
+        assert_eq!((refs(own), refs(d1)), (Some(1), Some(4)));
+    });
+}
+
+/// A device made without an automatic depth buffer gets one from a Reset that asks for it
+/// (Wine's test_reset: GetDepthStencilSurface S_OK, not NULL), sized as the back buffer.
+#[test]
+fn reset_adds_auto_depth() {
+    in_own_process(concat!(module_path!(), "::reset_adds_auto_depth"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        for (i, m) in IDirect3DSurface9::EXPORTS.iter().enumerate() {
+            crate::kernel32::register_export(DLL, m, 0x100 + i as u32);
+        }
+        let bb = 0x9000_0001;
+        {
+            let mut st = lock();
+            st.objects.insert(
+                bb,
+                surface(
+                    640,
+                    480,
+                    D3DFMT_X8R8G8B8,
+                    D3DUSAGE_RENDERTARGET,
+                    D3DPOOL_DEFAULT,
+                    0,
+                ),
+            );
+            st.backbuffer = bb;
+        }
+        let (pp_at, out) = (0x3000, 0x3100);
+        assert_eq!(
+            IDirect3DDevice9::GetDepthStencilSurface(&mut ctx, 0, out),
+            D3DERR_NOTFOUND
+        );
+        let mut pp = [0u32; 14];
+        (pp[0], pp[1], pp[2]) = (400, 300, D3DFMT_X8R8G8B8);
+        (pp[9], pp[10]) = (1, D3DFMT_D24S8);
+        ctx.memory.write(pp_at, pp);
+        assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
+        assert_eq!(
+            IDirect3DDevice9::GetDepthStencilSurface(&mut ctx, 0, out),
+            S_OK
+        );
+        let ds = ctx.memory.read::<u32>(out);
+        assert_ne!(ds, 0);
+        let st = lock();
+        let o = &st.objects[&ds];
+        assert_eq!((o.width, o.height, o.format), (400, 300, D3DFMT_D24S8));
+        assert_eq!(st.auto_depth, ds);
+    });
+}
+
 /// A lost device (the page lost the GPU: DEVICE_STATE), as Wine's d3d9 tests/device.c
 /// test_lost_device sees it: lost, TestCooperativeLevel and Present answer D3DERR_DEVICELOST and
 /// Reset fails with it, leaving the device as it was; once the page has a new device,
@@ -386,5 +610,106 @@ fn lost_device_until_reset() {
         // Reset on a device that wasn't lost leaves it so.
         assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
         assert_eq!(DEVICE_STATE.load(Ordering::Acquire), DEVICE_OK);
+    });
+}
+
+/// Private data as Wine's test_private_data: an IUnknown entry must be pointer-sized, holds a
+/// reference (released when freed, replaced, or with its resource), GetPrivateData reports the
+/// size, D3DERR_MOREDATA for a short buffer, D3DERR_NOTFOUND for a GUID never set (nothing
+/// written); a texture's data isn't its level's.
+#[test]
+fn private_data() {
+    in_own_process(concat!(module_path!(), "::private_data"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        let (dev, surf, tex, level) = (0x9000_0001, 0x9000_0002, 0x9000_0003, 0x9000_0004);
+        {
+            let mut st = lock();
+            for o in [dev, surf, tex] {
+                st.objects.insert(
+                    o,
+                    Object {
+                        refs: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            st.objects.insert(
+                level,
+                Object {
+                    parent: tex,
+                    ..Default::default()
+                },
+            );
+        }
+        let refs = |o: u32| lock().objects.get(&o).map(|o| o.refs);
+        let (guid, guid2, ptr, size, data) = (0x2000, 0x2010, 0x2020, 0x2024, 0x2030);
+        ctx.memory.write::<[u8; 16]>(guid, [1; 16]);
+        ctx.memory.write::<[u8; 16]>(guid2, [2; 16]);
+        use IDirect3DSurface9 as S;
+        for bad in [0, 5, 8] {
+            assert_eq!(
+                S::SetPrivateData(&mut ctx, surf, guid, dev, bad, 1),
+                D3DERR_INVALIDCALL
+            );
+        }
+        assert_eq!(S::SetPrivateData(&mut ctx, surf, guid, dev, 4, 1), S_OK);
+        assert_eq!(refs(dev), Some(2));
+        // A failing call leaves the old data.
+        assert_eq!(
+            S::SetPrivateData(&mut ctx, surf, guid, dev, 8, 1),
+            D3DERR_INVALIDCALL
+        );
+        ctx.memory.write::<u32>(size, 8);
+        assert_eq!(S::GetPrivateData(&mut ctx, surf, guid, ptr, size), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(ptr), dev);
+        assert_eq!(ctx.memory.read::<u32>(size), 4);
+        assert_eq!(refs(dev), Some(3));
+        ctx.memory.write::<u32>(size, 1);
+        ctx.memory.write::<u32>(ptr, 0xdead_beef);
+        assert_eq!(
+            S::GetPrivateData(&mut ctx, surf, guid, ptr, size),
+            D3DERR_MOREDATA
+        );
+        assert_eq!(ctx.memory.read::<u32>(size), 4);
+        assert_eq!(ctx.memory.read::<u32>(ptr), 0xdead_beef);
+        ctx.memory.write::<u32>(size, 1);
+        assert_eq!(S::GetPrivateData(&mut ctx, surf, guid, 0, size), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(size), 4);
+        ctx.memory.write::<u32>(size, 0xdead_babe);
+        assert_eq!(
+            S::GetPrivateData(&mut ctx, surf, guid2, ptr, size),
+            D3DERR_NOTFOUND
+        );
+        assert_eq!(ctx.memory.read::<u32>(size), 0xdead_babe);
+        // Replacing it releases the old reference; freeing releases the new.
+        assert_eq!(S::SetPrivateData(&mut ctx, surf, guid, surf, 4, 1), S_OK);
+        assert_eq!((refs(dev), refs(surf)), (Some(2), Some(2)));
+        assert_eq!(S::FreePrivateData(&mut ctx, surf, guid), S_OK);
+        assert_eq!(refs(surf), Some(1));
+        assert_eq!(S::FreePrivateData(&mut ctx, surf, guid), D3DERR_NOTFOUND);
+        // Freeing the resource releases what it held.
+        assert_eq!(S::SetPrivateData(&mut ctx, surf, guid, dev, 4, 1), S_OK);
+        assert_eq!(refs(dev), Some(3));
+        free(&mut ctx, surf);
+        assert_eq!(refs(dev), Some(2));
+        // Plain bytes; a texture's entry isn't its level's.
+        ctx.memory.write::<[u32; 4]>(data, [1, 2, 3, 4]);
+        assert_eq!(
+            IDirect3DTexture9::SetPrivateData(&mut ctx, tex, guid, data, 16, 0),
+            S_OK
+        );
+        ctx.memory.write::<[u32; 4]>(data, [0; 4]);
+        ctx.memory.write::<u32>(size, 16);
+        assert_eq!(
+            S::GetPrivateData(&mut ctx, level, guid, data, size),
+            D3DERR_NOTFOUND
+        );
+        assert_eq!(
+            IDirect3DTexture9::GetPrivateData(&mut ctx, tex, guid, data, size),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<[u32; 4]>(data), [1, 2, 3, 4]);
     });
 }

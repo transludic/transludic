@@ -411,8 +411,20 @@ pub fn lstrcpyW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> 
 
 #[win32_derive::dllexport]
 pub fn lstrlenW(ctx: &mut Context, lpString: Ptr<u16>) -> i32 {
-    let buf = &ctx.memory[lpString.addr..];
-    buf.chunks_exact(2).position(|c| c == &[0, 0]).unwrap() as i32
+    // Wine: dlls/kernelbase/string.c KERNELBASE_lstrlenW: 0 with ERROR_INVALID_PARAMETER for a
+    // string that faults.
+    let (p, mem) = (runtime::fold(lpString.addr) as usize, &ctx.memory.bytes);
+    let len = (p != 0)
+        .then(|| mem.get(p..))
+        .flatten()
+        .and_then(|b| b.chunks_exact(2).position(|c| c == [0, 0]));
+    match len {
+        Some(n) => n as i32,
+        None => {
+            crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+            0
+        }
+    }
 }
 
 #[win32_derive::dllexport(stub)]

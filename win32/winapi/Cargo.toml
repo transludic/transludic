@@ -34,3 +34,5 @@ interp = ["runtime/interp"]
 x64 = ["runtime/x64"]
 # THESEUS_MEMSTAT (memstat.rs) also counts the host's heap: a counting global allocator.
 host-heap-stats = []
+# BUILTIN_TABLE: every builtin with its entry, for win32/pe-interp.
+builtin-table = []

@@ -45,6 +45,7 @@ impl DC {
     }
 }
 
+// Wine: dlls/win32u/dc.c NtGdiCreateCompatibleDC (a 1x1 monochrome default bitmap)
 #[win32_derive::dllexport]
 pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
     // 1x1 monochrome bitmap
@@ -56,6 +57,7 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
         palette: Box::new([COLORREF::default()]),
         pixels: 0,
         bgrx: false,
+        masks: crate::bitmap_format::MASKS_555,
     };
     let new_hdc = gdi32::lock().new_memory_dc(bitmap);
     if hdc.is_null() {
