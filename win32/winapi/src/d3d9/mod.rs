@@ -1261,6 +1261,202 @@ fn out_blob(ctx: &mut Context, blob: &[u8], data: u32, size: u32, unit: u32) -> 
     S_OK
 }
 
+/// D3DOK_NOAUTOGEN: the format is usable, but mipmaps aren't generated for it.
+pub const D3DOK_NOAUTOGEN: u32 = 0x0876_086F;
+
+/// D3DUSAGE_* bits CheckDeviceFormat looks at.
+mod usage_bits {
+    pub const RENDERTARGET: u32 = 0x1;
+    pub const DEPTHSTENCIL: u32 = 0x2;
+    pub const SOFTWAREPROCESSING: u32 = 0x10;
+    pub const DYNAMIC: u32 = 0x200;
+    pub const AUTOGENMIPMAP: u32 = 0x400;
+    pub const QUERY_LEGACYBUMPMAP: u32 = 0x8000;
+    pub const QUERY_SRGBREAD: u32 = 0x1_0000;
+    pub const QUERY_FILTER: u32 = 0x2_0000;
+    pub const QUERY_SRGBWRITE: u32 = 0x4_0000;
+    pub const QUERY_POSTPIXELSHADER_BLENDING: u32 = 0x8_0000;
+    pub const QUERY_VERTEXTEXTURE: u32 = 0x10_0000;
+    pub const QUERY_WRAPANDMIP: u32 = 0x20_0000;
+    /// wined3d's WINED3DUSAGE_MASK | WINED3DUSAGE_QUERY_MASK: the bits d3d9 passes on (the
+    /// render target and depth bits become bind flags).
+    pub const CHECKED: u32 = 0x1000_7bf0 | 0x003f_8400;
+}
+
+/// What the device does with a format, as CheckDeviceFormat reports it: what our backends
+/// implement, not what a period card did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FormatCaps {
+    /// Sampled as a texture.
+    texture: bool,
+    render_target: bool,
+    depth_stencil: bool,
+    /// Linear filtering (32-bit floats need a WebGPU feature D3D9-era cards lacked anyway).
+    filter: bool,
+    /// Blending as a render target (32-bit floats: as filtering).
+    blend: bool,
+    /// Sampled by a vertex shader (the WebGPU backend's texldl; the GL backend has none).
+    vertex_texture: bool,
+    /// D3DUSAGE_QUERY_LEGACYBUMPMAP: a signed format for texbem / BUMPENVMAP.
+    bump: bool,
+}
+
+/// FormatCaps of `format`; None for formats the device doesn't know (vendor FOURCCs among them:
+/// INTZ, DF16/DF24, NULL, ATI1/2, RESZ; refusing them selects the games' portable paths).
+fn format_caps(format: u32, webgpu: bool) -> Option<FormatCaps> {
+    use format::fmt::*;
+    if matches!(format, INTZ | NULL) {
+        return None;
+    }
+    let glf = format::gl_format(format)?;
+    let float32 = matches!(format, R32F | G32R32F | A32B32G32R32F);
+    // Render targets: the formats the backends store at their own precision and render to.
+    // Not R8G8B8 (no D3D9 card renders to it), the 8-bit, luminance, alpha, palette and bump
+    // formats (stored expanded or converted: what a draw writes isn't what Direct3D would
+    // keep), G16R16 and A16B16G16R16 (stored as 8 bits: their precision would be lost), DXT.
+    let render_target = matches!(
+        format,
+        A8R8G8B8
+            | X8R8G8B8
+            | A8B8G8R8
+            | X8B8G8R8
+            | R5G6B5
+            | X1R5G5B5
+            | A1R5G5B5
+            | A4R4G4B4
+            | X4R4G4B4
+            | A2B10G10R10
+            | A2R10G10B10
+            | R16F
+            | G16R16F
+            | A16B16G16R16F
+            | R32F
+            | G32R32F
+            | A32B32G32R32F
+    );
+    Some(FormatCaps {
+        // Depth formats aren't sampled as Direct3D samples them (NVIDIA's hardware shadow maps
+        // compare; we'd return the depth), so they aren't textures (as on ATI cards).
+        texture: !glf.depth,
+        render_target,
+        depth_stencil: glf.depth,
+        filter: !glf.depth && !float32,
+        blend: render_target && !float32,
+        vertex_texture: webgpu && !glf.depth,
+        bump: matches!(format, V8U8 | L6V5U5 | X8L8V8U8 | Q8W8V8U8 | V16U16),
+    })
+}
+
+/// IDirect3D9::CheckDeviceFormat: whether `format` serves as a resource of type `rtype` (a
+/// D3DRESOURCETYPE) with `usage`, on adapter `adapter` in display format `adapter_format`.
+// Wine: dlls/d3d9/directx.c d3d9_CheckDeviceFormat, dlls/wined3d/directx.c
+// wined3d_check_device_format (the order of the checks and the usage each type allows)
+fn check_format(
+    adapter: u32,
+    adapter_format: u32,
+    usage: u32,
+    rtype: u32,
+    format: u32,
+    webgpu: bool,
+) -> u32 {
+    use usage_bits::*;
+    if adapter != 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    if !matches!(adapter_format, D3DFMT_X8R8G8B8 | 23 | 24) {
+        // Display formats: X8R8G8B8, R5G6B5, X1R5G5B5.
+        return if adapter_format == 0 {
+            D3DERR_INVALIDCALL
+        } else {
+            D3DERR_NOTAVAILABLE
+        };
+    }
+    let (rt, ds) = (usage & RENDERTARGET != 0, usage & DEPTHSTENCIL != 0);
+    let usage = usage & CHECKED;
+    const SURFACE: u32 = 1;
+    const VOLUME: u32 = 2;
+    const TEXTURE: u32 = 3;
+    const VOLUMETEXTURE: u32 = 4;
+    const CUBETEXTURE: u32 = 5;
+    const VERTEXBUFFER: u32 = 6;
+    const INDEXBUFFER: u32 = 7;
+    let (sampled, cube) = match rtype {
+        SURFACE => (false, false),
+        TEXTURE => (true, false),
+        CUBETEXTURE => (true, true),
+        VOLUME | VOLUMETEXTURE => {
+            // Volumes: never render targets or depth buffers.
+            let allowed = DYNAMIC
+                | SOFTWAREPROCESSING
+                | QUERY_FILTER
+                | QUERY_POSTPIXELSHADER_BLENDING
+                | QUERY_SRGBREAD
+                | QUERY_SRGBWRITE
+                | QUERY_VERTEXTEXTURE
+                | QUERY_WRAPANDMIP;
+            if rt || ds || usage & !allowed != 0 {
+                return D3DERR_NOTAVAILABLE;
+            }
+            (true, false)
+        }
+        VERTEXBUFFER | INDEXBUFFER => {
+            return if rt || ds || usage & !DYNAMIC != 0 {
+                D3DERR_NOTAVAILABLE
+            } else {
+                S_OK
+            };
+        }
+        _ => return D3DERR_INVALIDCALL,
+    };
+    if rtype == SURFACE || rtype == TEXTURE || rtype == CUBETEXTURE {
+        let mut allowed = QUERY_POSTPIXELSHADER_BLENDING;
+        if rt {
+            allowed |= QUERY_SRGBWRITE;
+        }
+        if sampled {
+            allowed |= DYNAMIC
+                | SOFTWAREPROCESSING
+                | QUERY_FILTER
+                | AUTOGENMIPMAP
+                | QUERY_LEGACYBUMPMAP
+                | QUERY_SRGBREAD
+                | QUERY_SRGBWRITE
+                | QUERY_VERTEXTEXTURE
+                | QUERY_WRAPANDMIP;
+            if cube {
+                allowed &= !QUERY_LEGACYBUMPMAP;
+            }
+        }
+        if usage & !allowed != 0 || (cube && ds) {
+            return D3DERR_NOTAVAILABLE;
+        }
+    }
+    let Some(c) = format_caps(format, webgpu) else {
+        return D3DERR_NOTAVAILABLE;
+    };
+    // A plain surface (no usage) only needs to be blittable: any known format.
+    let need = [
+        (sampled, c.texture),
+        (rt, c.render_target),
+        (ds, c.depth_stencil),
+        (usage & QUERY_FILTER != 0, c.filter),
+        (usage & QUERY_POSTPIXELSHADER_BLENDING != 0, c.blend),
+        (usage & QUERY_VERTEXTEXTURE != 0, c.vertex_texture),
+        (usage & QUERY_LEGACYBUMPMAP != 0, c.bump),
+        // sRGB reads and writes aren't implemented.
+        (usage & (QUERY_SRGBREAD | QUERY_SRGBWRITE) != 0, false),
+    ];
+    if need.iter().any(|&(asked, has)| asked && !has) {
+        return D3DERR_NOTAVAILABLE;
+    }
+    // Mipmaps aren't generated (GenerateMipSubLevels does nothing): wined3d's answer when it
+    // can't.
+    if usage & AUTOGENMIPMAP != 0 {
+        return D3DOK_NOAUTOGEN;
+    }
+    S_OK
+}
+
 /// D3DCAPS9 (304 bytes) of a shader model 3 card, written at `caps`.
 fn device_caps(ctx: &mut Context, caps: u32) {
     let mut c = [0u32; 76];
@@ -1272,7 +1468,9 @@ fn device_caps(ctx: &mut Context, caps: u32) {
     c[5] = 0x8000_000f; // PresentationIntervals: IMMEDIATE | ONE..FOUR
     c[7] = 0x0019_aff0; // DevCaps: EXECUTE*, TLVERTEX*, TEXTURE*, DRAWPRIMITIVES2(EX), HWTNL, HWRASTERIZATION, PUREDEVICE
     c[8] = 0x000f_cef2; // PrimitiveMiscCaps: MASKZ, CULL*, COLORWRITEENABLE, CLIPTLVERTS, TSSARGTEMP, BLENDOP, INDEPENDENTWRITEMASKS, PERSTAGECONSTANT, FOGANDSPECULARALPHA, SEPARATEALPHABLEND, MRT*
-    c[9] = 0x0f73_2191; // RasterCaps: DITHER, ZTEST, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, FOGRANGE, ANISOTROPY, WFOG, ZFOG, COLORPERSPECTIVE, SCISSORTEST, (SLOPESCALE)DEPTHBIAS, MULTISAMPLE_TOGGLE
+    // Not WFOG (0x100000, which Wine reports): table fog goes by the fragment's z here, not its
+    // eye-space w (wgsl.rs frag_epilogue), so a game told WFOG would get almost no fog.
+    c[9] = 0x0f63_2191; // RasterCaps: DITHER, ZTEST, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, FOGRANGE, ANISOTROPY, ZFOG, COLORPERSPECTIVE, SCISSORTEST, (SLOPESCALE)DEPTHBIAS, MULTISAMPLE_TOGGLE
     c[10] = 0xff; // ZCmpCaps: all
     c[11] = 0x3fff; // SrcBlendCaps
     c[12] = 0x3fff; // DestBlendCaps
@@ -1324,8 +1522,13 @@ fn device_caps(ctx: &mut Context, caps: u32) {
     c[52] = f(65504.0); // PixelShader1xMaxValue
     c[53] = 0x51; // DevCaps2: STREAMOFFSET, CAN_STRETCHRECT_FROM_TEXTURES, VERTEXELEMENTSCANSHARESTREAMOFFSET
     c[58] = 1; // NumberOfAdaptersInGroup
-    c[59] = 0x3ff; // DeclTypes: all
-    c[60] = 4; // NumSimultaneousRTs
+    // Not UDEC3 or DEC3N (0x40, 0x80): no vertex format for them (wgpu vertex_format), as in
+    // Wine, which reports neither.
+    // Wine: dlls/wined3d/directx.c wined3d_get_device_caps (DeclTypes)
+    c[59] = 0x33f; // DeclTypes: UBYTE4(N), SHORT2N/4N, USHORT2N/4N, FLOAT16_2/4
+    // Multiple render targets: the WebGPU backend's pixel shaders write oC0-oC3; the GL
+    // backend's one colour output.
+    c[60] = if backend::webgpu() { 4 } else { 1 }; // NumSimultaneousRTs
     c[61] = 0x0303_0000; // StretchRectFilterCaps: MIN/MAG point, linear
     // VS20Caps { Caps, DynamicFlowControlDepth, NumTemps, StaticFlowControlDepth }
     c[62..66].copy_from_slice(&[1, 24, 32, 4]);
@@ -1534,25 +1737,26 @@ pub mod IDirect3D9 {
     pub fn CheckDeviceFormat(
         _ctx: &mut Context,
         _this: u32,
-        _Adapter: u32,
+        Adapter: u32,
         _DeviceType: u32,
-        _AdapterFormat: u32,
+        AdapterFormat: u32,
         Usage: u32,
         RType: u32,
         CheckFormat: u32,
     ) -> u32 {
         note("IDirect3D9::CheckDeviceFormat");
-        // Formats a D3D9-class card of 2006 supports; vendor FOURCC hacks (INTZ, DF24, NULL, ATI1/2,
-        // RESZ, ...) are refused, which selects the games' portable paths.
-        let ok = matches!(CheckFormat, 20..=36 | 40 | 41 | 50..=52 | 60..=64 | 67 | 70..=83 | 110..=116)
-            || matches!(
-                CheckFormat,
-                D3DFMT_DXT1 | D3DFMT_DXT2 | D3DFMT_DXT3 | D3DFMT_DXT4 | D3DFMT_DXT5
-            );
-        log::debug!(
-            "d3d9: CheckDeviceFormat(usage {Usage:#x}, rtype {RType}, {CheckFormat:#x}) -> {ok}"
+        let hr = check_format(
+            Adapter,
+            AdapterFormat,
+            Usage,
+            RType,
+            CheckFormat,
+            backend::webgpu(),
         );
-        if ok { S_OK } else { D3DERR_NOTAVAILABLE }
+        log::debug!(
+            "d3d9: CheckDeviceFormat(usage {Usage:#x}, rtype {RType}, {CheckFormat:#x}) -> {hr:#x}"
+        );
+        hr
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DFORMAT SurfaceFormat; BOOL Windowed; D3DMULTISAMPLE_TYPE MultiSampleType; DWORD* pQualityLevels)
@@ -3130,6 +3334,8 @@ pub mod IDirect3DDevice9 {
                 _plane
             );
         }
+        // MaxUserClipPlanes says 6, but the planes aren't applied yet.
+        crate::faked::faked!("d3d9", "SetClipPlane: user clip planes not applied");
         S_OK
     }
 
@@ -6361,3 +6567,139 @@ pub mod IDirect3DQuery9 {
 
 #[cfg(test)]
 mod edge_tests;
+
+#[cfg(test)]
+mod format_check_tests {
+    use super::format::fmt::*;
+    use super::usage_bits::*;
+    use super::*;
+
+    const SURFACE: u32 = 1;
+    const TEXTURE: u32 = 3;
+    const VOLUMETEXTURE: u32 = 4;
+    const CUBE: u32 = 5;
+    const VB: u32 = 6;
+
+    fn check(usage: u32, rtype: u32, format: u32) -> u32 {
+        check_format(0, X8R8G8B8, usage, rtype, format, true)
+    }
+
+    /// Wine's d3d9 tests (dlls/d3d9/tests/device.c test_format_unknown / test_check_device_format).
+    #[test]
+    fn wine_conformance() {
+        // An unknown adapter format is an invalid call; a non-display one isn't available.
+        assert_eq!(
+            check_format(0, 0, 0, SURFACE, A8R8G8B8, true),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            check_format(0, A8R8G8B8, 0, TEXTURE, X8R8G8B8, true),
+            D3DERR_NOTAVAILABLE
+        );
+        assert_eq!(check(0, TEXTURE, X8R8G8B8), S_OK);
+        assert_eq!(
+            check_format(1, X8R8G8B8, 0, TEXTURE, X8R8G8B8, true),
+            D3DERR_INVALIDCALL
+        );
+        // SRGBWRITE on a plain surface isn't allowed (without RENDERTARGET).
+        assert_eq!(
+            check(QUERY_SRGBWRITE, SURFACE, A8R8G8B8),
+            D3DERR_NOTAVAILABLE
+        );
+        // An unknown resource type.
+        assert_eq!(check(0, 99, A8R8G8B8), D3DERR_INVALIDCALL);
+        // Buffers: only DYNAMIC.
+        assert_eq!(check(0, VB, 100), S_OK);
+        assert_eq!(check(SOFTWAREPROCESSING, VB, 100), D3DERR_NOTAVAILABLE);
+    }
+
+    /// Usage is honoured: render targets, depth buffers, filtering, blending, vertex textures,
+    /// sRGB and bump maps as our backends do them.
+    #[test]
+    fn usage_and_type() {
+        // What the games' boot paths ask (Halo, Blood Money: A8R8G8B8/X8R8G8B8/R5G6B5 textures and
+        // targets, DXT textures, D24S8/D16 depth surfaces, 16-bit float targets).
+        for f in [A8R8G8B8, X8R8G8B8, R5G6B5, A16B16G16R16F] {
+            assert_eq!(check(RENDERTARGET, TEXTURE, f), S_OK, "{f}");
+            assert_eq!(check(RENDERTARGET, SURFACE, f), S_OK, "{f}");
+            assert_eq!(
+                check(QUERY_POSTPIXELSHADER_BLENDING, TEXTURE, f),
+                S_OK,
+                "{f}"
+            );
+            assert_eq!(check(QUERY_FILTER, TEXTURE, f), S_OK, "{f}");
+        }
+        for f in [
+            D3DFMT_DXT1,
+            D3DFMT_DXT3,
+            D3DFMT_DXT5,
+            A8,
+            L8,
+            A8L8,
+            V8U8,
+            P8,
+        ] {
+            assert_eq!(check(0, TEXTURE, f), S_OK, "{f}");
+            assert_eq!(check(0, CUBE, f), S_OK, "{f}");
+            assert_eq!(check(RENDERTARGET, TEXTURE, f), D3DERR_NOTAVAILABLE, "{f}");
+        }
+        for f in [D24S8, D24X8, D16, D32] {
+            assert_eq!(check(DEPTHSTENCIL, SURFACE, f), S_OK, "{f}");
+            // Not sampled as Direct3D samples them (hardware shadow maps).
+            assert_eq!(check(DEPTHSTENCIL, TEXTURE, f), D3DERR_NOTAVAILABLE, "{f}");
+            assert_eq!(check(0, TEXTURE, f), D3DERR_NOTAVAILABLE, "{f}");
+            assert_eq!(check(RENDERTARGET, SURFACE, f), D3DERR_NOTAVAILABLE, "{f}");
+        }
+        assert_eq!(check(DEPTHSTENCIL, SURFACE, A8R8G8B8), D3DERR_NOTAVAILABLE);
+        // 32-bit floats: render targets, no blending or filtering.
+        assert_eq!(check(RENDERTARGET, TEXTURE, R32F), S_OK);
+        assert_eq!(
+            check(RENDERTARGET | QUERY_POSTPIXELSHADER_BLENDING, TEXTURE, R32F),
+            D3DERR_NOTAVAILABLE
+        );
+        assert_eq!(
+            check(QUERY_FILTER, TEXTURE, A32B32G32R32F),
+            D3DERR_NOTAVAILABLE
+        );
+        // 16-bit unsigned formats are stored as 8 bits: textures, not targets.
+        assert_eq!(check(0, TEXTURE, G16R16), S_OK);
+        assert_eq!(check(RENDERTARGET, TEXTURE, G16R16), D3DERR_NOTAVAILABLE);
+        // sRGB isn't implemented.
+        assert_eq!(
+            check(QUERY_SRGBREAD, TEXTURE, A8R8G8B8),
+            D3DERR_NOTAVAILABLE
+        );
+        assert_eq!(
+            check(RENDERTARGET | QUERY_SRGBWRITE, SURFACE, A8R8G8B8),
+            D3DERR_NOTAVAILABLE
+        );
+        // Vertex textures: the WebGPU backend's only.
+        assert_eq!(check(QUERY_VERTEXTEXTURE, TEXTURE, R32F), S_OK);
+        assert_eq!(
+            check_format(0, X8R8G8B8, QUERY_VERTEXTEXTURE, TEXTURE, R32F, false),
+            D3DERR_NOTAVAILABLE
+        );
+        // Bump maps, not on cubes.
+        assert_eq!(check(QUERY_LEGACYBUMPMAP, TEXTURE, V8U8), S_OK);
+        assert_eq!(
+            check(QUERY_LEGACYBUMPMAP, TEXTURE, A8R8G8B8),
+            D3DERR_NOTAVAILABLE
+        );
+        assert_eq!(check(QUERY_LEGACYBUMPMAP, CUBE, V8U8), D3DERR_NOTAVAILABLE);
+        // Volumes: no targets.
+        assert_eq!(check(0, VOLUMETEXTURE, A8R8G8B8), S_OK);
+        assert_eq!(
+            check(RENDERTARGET, VOLUMETEXTURE, A8R8G8B8),
+            D3DERR_NOTAVAILABLE
+        );
+        // Mipmaps aren't generated.
+        assert_eq!(check(AUTOGENMIPMAP, TEXTURE, A8R8G8B8), D3DOK_NOAUTOGEN);
+        assert_eq!(
+            check(RENDERTARGET | AUTOGENMIPMAP, TEXTURE, L8),
+            D3DERR_NOTAVAILABLE
+        );
+        // Vendor formats stay refused.
+        assert_eq!(check(DEPTHSTENCIL, TEXTURE, INTZ), D3DERR_NOTAVAILABLE);
+        assert_eq!(check(RENDERTARGET, SURFACE, NULL), D3DERR_NOTAVAILABLE);
+    }
+}
