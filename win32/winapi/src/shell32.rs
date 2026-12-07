@@ -117,9 +117,21 @@ pub fn ShellExecuteW(
     2
 }
 
-/// There is no taskbar notification area.
+/// Shell_NotifyIconA: as Shell_NotifyIconW.
+// Wine: dlls/shell32/systray.c Shell_NotifyIconA (converts and calls Shell_NotifyIconW)
 #[win32_derive::dllexport]
-pub fn Shell_NotifyIconA(_ctx: &mut Context, _dwMessage: u32, _lpData: u32) -> bool {
+pub fn Shell_NotifyIconA(ctx: &mut Context, dwMessage: u32, lpData: u32) -> bool {
+    Shell_NotifyIconW(ctx, dwMessage, lpData)
+}
+
+/// Shell_NotifyIconW: there is no taskbar notification area (a tray icon means nothing in a
+/// browser tab), so it fails as Wine's does without a tray window: FALSE, last error E_FAIL.
+/// Windows has a tray: faked.
+// Wine: dlls/shell32/systray.c Shell_NotifyIconW (no "Shell_TrayWnd": SetLastError(E_FAIL))
+#[win32_derive::dllexport]
+pub fn Shell_NotifyIconW(_ctx: &mut Context, _dwMessage: u32, _lpData: u32) -> bool {
+    crate::faked::faked!("shell32", "Shell_NotifyIcon: no notification area (FALSE)");
+    crate::kernel32::set_last_error(0x8000_4005); // E_FAIL
     false
 }
 
@@ -148,22 +160,84 @@ pub fn SHGetFolderPathA(
     _dwFlags: u32,
     pszPath: u32,
 ) -> u32 /* HRESULT */ {
+    match folder_path(csidl) {
+        Ok(path) => {
+            ctx.memory[pszPath..][..path.len()].copy_from_slice(path.as_bytes());
+            ctx.memory.write::<u8>(pszPath + path.len() as u32, 0);
+            0 // S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+/// SHGetFolderPathW: SHGetFolderPathA's folders, as UTF-16.
+// Wine: dlls/shell32/shellpath.c SHGetFolderPathW
+#[win32_derive::dllexport]
+pub fn SHGetFolderPathW(
+    ctx: &mut Context,
+    _hwnd: u32,
+    csidl: u32,
+    _hToken: u32,
+    _dwFlags: u32,
+    pszPath: u32,
+) -> u32 /* HRESULT */ {
+    match folder_path(csidl) {
+        Ok(path) => {
+            for (i, u) in path.encode_utf16().chain([0]).enumerate() {
+                ctx.memory.write::<u16>(pszPath + 2 * i as u32, u);
+            }
+            0 // S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+/// The folder a CSIDL names (created with CSIDL_FLAG_CREATE), or the HRESULT for one this
+/// doesn't have.
+fn folder_path(csidl: u32) -> Result<String, u32> {
     let dir = match csidl & 0xff {
         0x05 => "Documents",        // CSIDL_PERSONAL
         0x1a => "AppData\\Roaming", // CSIDL_APPDATA
         0x1c => "AppData\\Local",   // CSIDL_LOCAL_APPDATA
         _ => {
-            log::warn!("SHGetFolderPathA({csidl:#x}): unknown folder");
-            return 0x80070002; // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            log::warn!("SHGetFolderPath({csidl:#x}): unknown folder");
+            return Err(0x80070002); // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
         }
     };
     let path = format!("C:\\Users\\Player\\{dir}");
     if csidl & 0x8000 != 0 {
         create_dirs(&path); // CSIDL_FLAG_CREATE
     }
-    ctx.memory[pszPath..][..path.len()].copy_from_slice(path.as_bytes());
-    ctx.memory.write::<u8>(pszPath + path.len() as u32, 0);
-    0 // S_OK
+    Ok(path)
+}
+
+/// SHGetSpecialFolderPathW: SHGetFolderPathW's folder, TRUE if there is one; `fCreate` is
+/// CSIDL_FLAG_CREATE.
+// Wine: dlls/shell32/shellpath.c SHGetSpecialFolderPathW
+#[win32_derive::dllexport]
+pub fn SHGetSpecialFolderPathW(
+    ctx: &mut Context,
+    hwndOwner: u32,
+    lpszPath: u32,
+    nFolder: u32,
+    fCreate: bool,
+) -> bool {
+    let csidl = nFolder.wrapping_add(if fCreate { 0x8000 } else { 0 });
+    SHGetFolderPathW(ctx, hwndOwner, csidl, 0, 0, lpszPath) == 0
+}
+
+/// SHGetSpecialFolderPathA: as SHGetSpecialFolderPathW.
+// Wine: dlls/shell32/shellpath.c SHGetSpecialFolderPathA
+#[win32_derive::dllexport]
+pub fn SHGetSpecialFolderPathA(
+    ctx: &mut Context,
+    hwndOwner: u32,
+    lpszPath: u32,
+    nFolder: u32,
+    fCreate: bool,
+) -> bool {
+    let csidl = nFolder.wrapping_add(if fCreate { 0x8000 } else { 0 });
+    SHGetFolderPathA(ctx, hwndOwner, csidl, 0, 0, lpszPath) == 0
 }
 
 /// The user's known folders, as directories of C:\Users\Player (created with KF_FLAG_CREATE).
@@ -246,4 +320,28 @@ pub fn SHBrowseForFolderA(_ctx: &mut Context, a0: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn SHGetPathFromIDListA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("shell32!SHGetPathFromIDListA", 0x0u32, a0, a1)
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    /// Wine's dlls/shell32/tests/shellpath.c: SHGetSpecialFolderPathW gives the folder
+    /// SHGetFolderPathW does, TRUE; an unknown folder is FALSE. Shell_NotifyIconW without a tray
+    /// is FALSE with E_FAIL (dlls/shell32/tests/systray.c accepts it).
+    #[test]
+    fn special_folder_and_tray() {
+        let mut ctx = crate::test_util::context();
+        let out = 0x2000;
+        assert!(SHGetSpecialFolderPathW(&mut ctx, 0, out, 0x1a, false)); // CSIDL_APPDATA
+        let path: String = (0..)
+            .map(|i| ctx.memory.read::<u16>(out + 2 * i))
+            .take_while(|&u| u != 0)
+            .map(|u| char::from_u32(u as u32).unwrap_or('?'))
+            .collect();
+        assert_eq!(path, "C:\\Users\\Player\\AppData\\Roaming");
+        assert!(!SHGetSpecialFolderPathW(&mut ctx, 0, out, 0x7f, false));
+        assert!(!Shell_NotifyIconW(&mut ctx, 0, 0x3000));
+        assert_eq!(crate::kernel32::last_error(), 0x8000_4005);
+    }
 }
