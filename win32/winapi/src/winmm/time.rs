@@ -198,10 +198,45 @@ pub fn take_timer_counts() -> (u32, u32) {
     )
 }
 
+/// The thread running timer callbacks (`run`), 0 if none. Windows runs them on one timer
+/// thread, one at a time; here any thread that waits or polls runs them, so two threads must
+/// not both be in a pass: a callback that blocks (Sleep, a contended critical section) hands
+/// the turn over, and the next thread's wait would run the same callbacks again, the first
+/// call still unfinished. `CURRENT` alone is per thread and doesn't see that.
+static RUNNING: AtomicU32 = AtomicU32::new(0);
+
+/// This thread's claim on RUNNING, for one pass of `run`.
+struct Pass;
+
+impl Pass {
+    fn take(thread_id: u32) -> Option<Pass> {
+        RUNNING
+            .compare_exchange(0, thread_id, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .map(|_| Pass)
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        RUNNING.store(0, Ordering::Release);
+    }
+}
+
+/// A thread ends without returning (ExitThread, possibly inside a timer callback): its pass,
+/// if it had one, ends with it, or no timer would run again.
+pub fn thread_exiting(thread_id: u32) {
+    let _ = RUNNING.compare_exchange(thread_id.max(1), 0, Ordering::AcqRel, Ordering::Relaxed);
+}
+
 fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
     if in_timer() {
         return; // no nesting: a callback that pumps messages doesn't run timers again
     }
+    // Nor beside another thread's pass (see RUNNING).
+    let Some(_pass) = Pass::take(ctx.thread_id.max(1)) else {
+        return;
+    };
     // The due timers' ids. One-shot timers stay in the list until just before their call, so
     // a callback earlier in this pass can still kill them (timeKillEvent), as it can kill a
     // periodic one.
@@ -264,7 +299,7 @@ pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Timer, run, timeKillEvent};
+    use super::{RUNNING, Timer, run, timeKillEvent};
     use crate::test_util::{CALLBACK_A, CALLBACK_B, ON_CALLBACK, context};
     use crate::winmm::state;
 
@@ -312,6 +347,38 @@ mod tests {
         fired.borrow_mut().clear();
         run(&mut ctx, mine, 100);
         assert!(fired.borrow().is_empty());
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+    }
+
+    /// While another thread is in a pass of timer callbacks (one blocked inside its callback,
+    /// the turn handed over), a wait or poll on this thread runs none: the periodic timer's
+    /// callback isn't entered a second time. Once that pass ends, it runs here.
+    #[test]
+    fn no_pass_beside_another_threads() {
+        // RUNNING is process-wide: the other tests' passes stay out.
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::no_pass_beside_another_threads"),
+            no_pass_beside_another_threads_body,
+        );
+    }
+
+    fn no_pass_beside_another_threads_body() {
+        use std::sync::atomic::Ordering;
+        let mut ctx = context();
+        let id = 0x7100_0001;
+        let mine = move |t: &Timer| t.id == id;
+        state().timers.push(timer(id, true, CALLBACK_A));
+        let fired = std::rc::Rc::new(std::cell::Cell::new(0));
+        let f = fired.clone();
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = Some(Box::new(move |_, _, _| f.set(f.get() + 1))));
+        RUNNING.store(99, Ordering::Relaxed); // thread 99 is inside a callback
+        run(&mut ctx, mine, 0);
+        assert_eq!(fired.get(), 0);
+        RUNNING.store(0, Ordering::Relaxed);
+        run(&mut ctx, mine, 0);
+        assert_eq!(fired.get(), 1);
+        assert_eq!(RUNNING.load(Ordering::Relaxed), 0, "the pass let go");
+        state().timers.retain(|t| t.id != id);
         ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
     }
 }
