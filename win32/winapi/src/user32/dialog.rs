@@ -134,56 +134,17 @@ fn parse_template(bytes: &[u8]) -> Option<Template> {
     Some(t)
 }
 
-/// Dialog handles handed to dialog procedures (no window behind them: GetDlgItem finds no
-/// control), and the result EndDialog gave each.
-static NEXT_DIALOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xd1a1_0000);
-static ENDED: std::sync::Mutex<Option<std::collections::HashMap<u32, i32>>> =
-    std::sync::Mutex::new(None);
-
-fn ended(hdlg: u32) -> Option<i32> {
-    let mut e = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    e.get_or_insert_with(Default::default).remove(&hdlg)
-}
-
-const WM_INITDIALOG: u32 = 0x110;
-const WM_COMMAND: u32 = 0x111;
-
-/// Run the dialog procedure as Windows' dialog loop would for a player pressing Enter at once:
-/// WM_INITDIALOG, then (unless it ended the dialog already) WM_COMMAND with the default button's
-/// id, BN_CLICKED. The result is what the procedure passed to EndDialog; None if it never did.
-// Wine: dlls/user32/dialog.c DIALOG_CreateIndirect (WM_INITDIALOG), DIALOG_DoDialogBox,
-// IsDialogMessageW (VK_RETURN -> WM_COMMAND)
-fn run_procedure(ctx: &mut Context, proc_: u32, init: u32, id: u32) -> Option<i32> {
-    if proc_ == 0 {
-        return None;
-    }
-    let hdlg = NEXT_DIALOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let f = ctx.indirect32(proc_);
-    ctx.call_guest(f, &[hdlg, WM_INITDIALOG, 0, init]);
-    if let Some(r) = ended(hdlg) {
-        return Some(r);
-    }
-    let f = ctx.indirect32(proc_);
-    ctx.call_guest(f, &[hdlg, WM_COMMAND, id & 0xffff, 0]);
-    ended(hdlg)
-}
-
-/// A modal dialog box isn't shown: dialogs here have no controls (see create_dialog). It is
-/// answered as Enter answers it in Windows' dialog loop: the default push button's command
-/// (DM_GETDEFID), or IDOK when there is none, sent to its procedure, which ends the dialog with
-/// its own result (Halo's hardware warning: "Continue Anyway" is 0x3ec, ended with 1; IDOK there
-/// is no button and Halo exits). A procedure that doesn't end it reads as ended with the button's
-/// id. Unreal Engine 1 games open one at start after an unclean exit ("safe mode?": its OK
-/// continues as usual). Every dialog answered this way is logged (faked registry, telemetry
-/// `dialog|<title>`).
+/// A modal dialog box isn't shown: dialogs here have no controls (see create_dialog), and a
+/// dialog procedure that sets up its controls would fail without them (run here, Deus Ex's
+/// first-run wizard, IDC_WizardDialog, exits the game: its pages are controls it looks up). It reads as answered
+/// with Enter, as Windows' dialog loop takes it, without its procedure running: the default
+/// push button's command (DM_GETDEFID), or IDOK when there is none. That is the id a typical
+/// procedure passes to EndDialog. Unreal Engine 1 games open one at start after an unclean exit
+/// ("safe mode?": its OK continues as usual); Halo warns about hardware it doesn't know, whose
+/// default button is "Continue Anyway" (IDOK there would be no button: Halo exits).
+/// Every dialog answered this way is logged (faked registry, telemetry `dialog|<title>`).
 // Wine: dlls/user32/dialog.c IsDialogMessageW (VK_RETURN), dlls/user32/defdlg.c DM_GETDEFID
-fn dialog_box(
-    ctx: &mut Context,
-    source: String,
-    template: Option<&[u8]>,
-    proc_: u32,
-    init: u32,
-) -> i32 {
+fn dialog_box(source: String, template: Option<&[u8]>) -> i32 {
     let t = template.and_then(parse_template);
     let (title, texts, answer) = match &t {
         Some(t) => (
@@ -194,21 +155,16 @@ fn dialog_box(
         None => ("?", String::new(), IDOK),
     };
     crate::faked::hit_dyn("dialog", "user32", title);
-    let result = run_procedure(ctx, proc_, init, answer);
     log_once(format!(
         "dialog|{title}: not shown ({source}); texts: {texts:?}; answered {answer:#x} \
-         (the default push button, as Enter{}); {}",
+         (the default push button, as Enter{})",
         if t.as_ref().and_then(|t| t.default_id).is_none() {
             "; none: IDOK"
         } else {
             ""
-        },
-        match result {
-            Some(r) => format!("its procedure ended it with {r:#x}"),
-            None => "not ended by a procedure: the button's id".to_string(),
         }
     ));
-    result.unwrap_or(answer as i32)
+    answer as i32
 }
 
 /// Log each distinct line once.
@@ -271,17 +227,13 @@ pub fn DialogBoxParamA(
     hInstance: HINSTANCE,
     lpTemplateName: Ptr<u8>,
     _hWndParent: HWND,
-    lpDialogFunc: Ptr<()>, /* DLGPROC */
-    dwInitParam: u32,
+    _lpDialogFunc: Ptr<()>, /* DLGPROC */
+    _dwInitParam: u32,
 ) -> i32 {
     let template = named_template(ctx, hInstance, lpTemplateName.addr, false);
-    let name = template_name(ctx, lpTemplateName.addr, false);
     dialog_box(
-        ctx,
-        name,
+        template_name(ctx, lpTemplateName.addr, false),
         template.as_deref(),
-        lpDialogFunc.addr,
-        dwInitParam,
     )
 }
 
@@ -293,17 +245,13 @@ pub fn DialogBoxParamW(
     hInstance: HINSTANCE,
     lpTemplateName: Ptr<u16>, /* WSTR */
     _hWndParent: HWND,
-    lpDialogFunc: Ptr<()>, /* DLGPROC */
-    dwInitParam: u32,
+    _lpDialogFunc: Ptr<()>, /* DLGPROC */
+    _dwInitParam: u32,
 ) -> i32 {
     let template = named_template(ctx, hInstance, lpTemplateName.addr, true);
-    let name = template_name(ctx, lpTemplateName.addr, true);
     dialog_box(
-        ctx,
-        name,
+        template_name(ctx, lpTemplateName.addr, true),
         template.as_deref(),
-        lpDialogFunc.addr,
-        dwInitParam,
     )
 }
 
@@ -316,16 +264,13 @@ pub fn DialogBoxIndirectParamA(
     _hInstance: HINSTANCE,
     hDialogTemplate: u32,
     _hWndParent: HWND,
-    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    _lpDialogFunc: Ptr<()>, /* DLGPROC */
     dwInitParam: u32,
 ) -> i32 {
     let template = memory_template(ctx, hDialogTemplate);
     dialog_box(
-        ctx,
         format!("template at {hDialogTemplate:#x}, init param {dwInitParam:#x}"),
         template.as_deref(),
-        lpDialogFunc.addr,
-        dwInitParam,
     )
 }
 
@@ -353,14 +298,9 @@ pub fn CheckDlgButton(
     false // no such control (see GetDlgItem)
 }
 
-/// Records the result for the DialogBox running the procedure.
-// Wine: dlls/user32/dialog.c EndDialog
 #[win32_derive::dllexport]
-pub fn EndDialog(_ctx: &mut Context, hDlg: HWND, nResult: i32) -> bool {
-    // The result DialogBox returns (see run_procedure); there is no dialog loop to end.
-    let mut e = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    e.get_or_insert_with(Default::default)
-        .insert(hDlg.to_raw(), nResult);
+pub fn EndDialog(_ctx: &mut Context, _hDlg: HWND, _nResult: i32) -> bool {
+    // Modal dialogs aren't run (DialogBoxParamA), so there is no dialog loop to end.
     true
 }
 
@@ -546,10 +486,7 @@ mod tests {
         assert_eq!(p.title, "Halo - Warning");
         assert_eq!(p.default_id, Some(0x3ec));
         assert_eq!(p.texts.len(), 4);
-        assert_eq!(
-            dialog_box(&mut context(), "test".into(), Some(&t), 0, 0),
-            0x3ec
-        );
+        assert_eq!(dialog_box("test".into(), Some(&t)), 0x3ec);
     }
 
     /// A plain DLGTEMPLATE: its DEFPUSHBUTTON; none: IDOK, as Enter in Windows' dialog loop.
@@ -562,10 +499,7 @@ mod tests {
         assert_eq!(parse_template(&t).and_then(|p| p.default_id), Some(1));
         let none = template_std("Plain", &[(7, 0x5001_0000, "Seven")]);
         assert_eq!(parse_template(&none).and_then(|p| p.default_id), None);
-        assert_eq!(
-            dialog_box(&mut context(), "test".into(), Some(&none), 0, 0),
-            IDOK as i32
-        );
+        assert_eq!(dialog_box("test".into(), Some(&none)), IDOK as i32);
     }
 
     /// A template cut short anywhere is None (answered IDOK), never a panic.
@@ -575,14 +509,8 @@ mod tests {
         for n in 0..t.len() {
             assert_eq!(parse_template(&t[..n]), None, "{n} bytes");
         }
-        assert_eq!(
-            dialog_box(&mut context(), "test".into(), Some(&t[..10]), 0, 0),
-            IDOK as i32
-        );
-        assert_eq!(
-            dialog_box(&mut context(), "test".into(), None, 0, 0),
-            IDOK as i32
-        );
+        assert_eq!(dialog_box("test".into(), Some(&t[..10])), IDOK as i32);
+        assert_eq!(dialog_box("test".into(), None), IDOK as i32);
     }
 
     /// DialogBoxIndirectParamA reads the template in guest memory.
@@ -598,19 +526,5 @@ mod tests {
             DialogBoxIndirectParamA(&mut ctx, 0, at, HWND::null(), Ptr::new(0), 0),
             0x42
         );
-    }
-}
-
-#[cfg(test)]
-mod end_dialog_tests {
-    use super::*;
-
-    /// EndDialog records the result for its dialog handle, once.
-    #[test]
-    fn end_dialog_result() {
-        let mut ctx = crate::test_util::context();
-        assert!(EndDialog(&mut ctx, HWND::from_raw(0xd1a1_7777), 1));
-        assert_eq!(ended(0xd1a1_7777), Some(1));
-        assert_eq!(ended(0xd1a1_7777), None);
     }
 }
