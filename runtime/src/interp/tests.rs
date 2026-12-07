@@ -115,10 +115,29 @@ fn request_interrupt(ctx: &mut Context, _: u32) -> u32 {
     ctx.pop32()
 }
 
+/// A translation of COPY1 (`rep movsb; ret`) at 0x20400, entered as a mid-function entry is:
+/// DF forced to the ABI's 0 (tc gen_prologue), so it copies forward whatever DF was.
+fn copy_forward(ctx: &mut Context, _: u32) -> u32 {
+    let r = &mut ctx.cpu.regs;
+    let (mut esi, mut edi, n) = (r.esi, r.edi, r.ecx);
+    for _ in 0..n {
+        let b = ctx.memory.read::<u8>(esi);
+        ctx.memory.write::<u8>(edi, b);
+        esi += 1;
+        edi += 1;
+    }
+    let r = &mut ctx.cpu.regs;
+    (r.esi, r.edi, r.ecx) = (esi, edi, 0);
+    ctx.pop32()
+}
+
+const COPY1: &[u8] = &[0xf3, 0xa4, 0xc3];
+
 static FUNCS: &[(u32, FuncFn)] = &[
     (0x20000, add_arg),
     (0x20100, tail2),
     (0x20200, tail1),
+    (0x20400, copy_forward),
     (0x20500, request_interrupt),
 ];
 
@@ -136,6 +155,7 @@ fn context(code: &[u8]) -> Context {
     memory[CODE..][..code.len()].copy_from_slice(code);
     memory[0x20100..][..TAIL2.len()].copy_from_slice(TAIL2);
     memory[0x20200..][..TAIL1.len()].copy_from_slice(TAIL1);
+    memory[0x20400..][..COPY1.len()].copy_from_slice(COPY1);
     let mut ctx = Context::new(CPU::default(), 0, 0, memory, BLOCKS, FUNCS);
     ctx.cpu.regs.esp = STACK;
     add_code_range(CODE, DATA, true);
@@ -476,4 +496,23 @@ fn interrupt_yield_keeps_live_flags() {
     }
     assert_eq!(r, DONE);
     assert_eq!(ctx.cpu.regs.edx, 1, "jnz after cmp 1, 1 is not taken");
+}
+
+/// Code run with DF set (std) doesn't hand over to translated code, which assumes the ABI's
+/// DF = 0: a `rep movsb` there would copy forward.
+#[test]
+fn no_hand_over_with_df_set() {
+    // At 0x20600: std; mov esi, DATA+3; mov edi, DATA+0x13; mov ecx, 4; jmp 0x20400 (COPY1).
+    const CODE3: &[u8] = &[
+        0xfd, 0xbe, 0x03, 0x00, 0x03, 0x00, 0xbf, 0x13, 0x00, 0x03, 0x00, 0xb9, 0x04, 0x00, 0x00,
+        0x00, 0xe9, 0xeb, 0xfd, 0xff, 0xff,
+    ];
+    let _serial = serial();
+    let mut ctx = context(&[]);
+    ctx.memory[0x20600..][..CODE3.len()].copy_from_slice(CODE3);
+    ctx.memory[DATA..][..4].copy_from_slice(&[1, 2, 3, 4]);
+    ctx.push32(DONE);
+    assert_eq!(run(&mut ctx, 0x20600), DONE);
+    assert_eq!(ctx.cpu.regs.esi, DATA - 1, "copied backward");
+    assert_eq!(&ctx.memory[DATA + 0x10..][..4], &[1, 2, 3, 4]);
 }

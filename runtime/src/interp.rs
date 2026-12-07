@@ -584,17 +584,23 @@ fn note_resume(pc: u32) {
     });
 }
 
+/// DF is set (std): translated code entered mid-function assumes the ABI's DF = 0 (tc
+/// gen_prologue clears it), so the interpreter keeps going until the program clears it.
+fn df_set(ctx: &Context) -> bool {
+    ctx.cpu.flags.contains(crate::Flags::DF)
+}
+
 /// Whether `t` may be handed to the trampoline, which dispatches it: to the interpreter (no
 /// translation there), or to a translation that doesn't read flags set before it.
 fn resumable(ctx: &mut Context, t: u32) -> bool {
-    decode(ctx, t).1 != EXIT_FLAGS
+    !df_set(ctx) && decode(ctx, t).1 != EXIT_FLAGS
 }
 
 fn body(ctx: &mut Context, mut pc: u32) -> u32 {
     let mut first = true;
     loop {
         let (instr, exit) = decode(ctx, pc);
-        if exit == EXIT_OK && !first {
+        if exit == EXIT_OK && !first && !df_set(ctx) {
             // Back on translated code: a tail call into it.
             if log_on() {
                 eprintln!("interp: exit to translated {pc:#x}");
@@ -618,7 +624,7 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                 // A backward jump is a loop: let a pending interrupt in (the trampoline serves
                 // it and dispatches `t` again). Only where that dispatch may enter translated
                 // code (or the interpreter again): not onto a translation that reads flags set
-                // before it. The interrupt waits for a later jump.
+                // before it, or with DF set (see df_set). The interrupt waits for a later jump.
                 if t <= pc && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
                     note_resume(t);
                     return t;
