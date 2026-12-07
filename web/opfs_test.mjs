@@ -224,6 +224,22 @@ await test("pieces stored while the fill counts what's here are counted", async 
   assert(files.stats.fill.have === want, `have ${files.stats.fill.have}, not ${want}`);
 });
 
+await test("Download for offline tries again what the fill failed", async () => {
+  reset();
+  const sizes = { "a.u": 100 };
+  for (let k = 0; k < 6; k++) sizes[`z${k}.u`] = 200 + k;
+  game(sizes);
+  server.faults.set("a.u", [404]);
+  for (let k = 0; k < 6; k++) server.slow.set(`z${k}.u`, [4, 60]);
+  const files = await open();
+  files.startFill(true);
+  for (let i = 0; i < 300 && !(files.fill.failed.has("a.u") && files.fill.rest?.length); i++) await sleep(10);
+  assert(files.fill.failed.has("a.u") && files.fill.rest?.length, "a.u failed with the fill under way");
+  const r = await files.downloadAll(() => {});
+  assert(r.failed.length === 0, `failed: ${r.failed}`);
+  assert(r.have === r.total, `${r.have} of ${r.total}`);
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

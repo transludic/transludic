@@ -499,7 +499,9 @@ export class ProgramFiles {
     this.stats.fill.started = true;
     this.fill.forced = true;
     for (const set of this.sets) set.eager = true;
-    if (!this.fill.planning && !this.fill.rest?.length) this.fill.rest = undefined; // plan (again: what failed)
+    // Planned again (unless a plan is on its way): what's missing now, so what failed before is
+    // tried again, also when the fill still had pieces to go (a piece queued twice is fetched once).
+    if (!this.fill.planning) this.fill.rest = undefined;
     this.fill.failed.clear();
     this.stats.fill.done = false;
     await this.countPresent();
