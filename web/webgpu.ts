@@ -290,6 +290,7 @@ export class WebGPUPlayer {
           const o = this.objs[u[p]!];
           if (o && (o.destroy)) this.destroyAfterSubmit.push(o);
           this.objs[u[p]!] = null;
+          if (o) this.unshadow(o);
           p += 1;
           break;
         }
@@ -765,6 +766,18 @@ export class WebGPUPlayer {
         this.commands++;
       }
     }
+  }
+
+  /** An object destroyed: out of the pass state that later passes set again (restore). A
+   * buffer the program released while it was still bound (a vertex stream it never set again,
+   * e.g. Blood Money's slot 1 before a Bink movie) was bound again by every new pass after its
+   * destroy(), which failed each submit ("used in submit while destroyed"): nothing drawn. */
+  private unshadow(o: any) {
+    const s = this.shadow;
+    s.vbs.forEach((v, k) => { if (v?.[0] === o) s.vbs[k] = undefined; });
+    if (s.ib?.[0] === o) s.ib = undefined;
+    s.groups.forEach((g, k) => { if (g === o) s.groups[k] = undefined; });
+    if (s.pipeline === o) s.pipeline = null;
   }
 
   /** Set the pass state last set again (a new pass starts with none). */
