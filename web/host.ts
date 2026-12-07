@@ -1057,11 +1057,32 @@ class Host implements exe.WasmHost {
   /** The frame the window shows, at the game's size (globalThis.shownFrame, for test harnesses
    * that wait for a screen or compare scalers). */
   shownFrame = (globalThis as any).shownFrame = (): { w: number; h: number; rgba: Uint8Array | Uint8ClampedArray } | undefined => {
+    if (this.glCanvas) {
+      // GL or WebGPU frames: the canvas reads blank outside the task that drew it, so its frames
+      // are copied as they come once this is asked for (snapShown), the latest returned. (The
+      // presenter, which a program may have made for 2D frames before, shows nothing now.)
+      this.wantShown = true;
+      const c = this.glShown;
+      return c && { w: c.width, h: c.height, rgba: c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data };
+    }
     if (this.presenter) return this.presenter.readShown();
     const s = this.shown;
     if (!s) return undefined;
     return { w: s.width, h: s.height, rgba: s.getContext("2d")!.getImageData(0, 0, s.width, s.height).data };
   };
+
+  /** shownFrame for GL and WebGPU: asked for, and the last frame at the game's size. */
+  private wantShown = false;
+  private glShown: HTMLCanvasElement | undefined;
+  private snapShown() {
+    const src = this.glCanvas!;
+    const [w, h] = gameSize(src);
+    const c = (this.glShown ??= document.createElement("canvas"));
+    if (c.width !== w || c.height !== h) [c.width, c.height] = [w, h];
+    // (?gpupad: the frame is the canvas's top rows.)
+    const rows = this.webgpu?.frameRows() || src.height;
+    c.getContext("2d", { willReadFrequently: true })!.drawImage(src, 0, 0, src.width, rows, 0, 0, w, h);
+  }
 
   /** The surface the window shows, and scratch for scaling it (screen.ts draw2d). */
   private shown: HTMLCanvasElement | undefined;
@@ -1430,6 +1451,7 @@ class Host implements exe.WasmHost {
       // Count the GPU's time too, what drawing at a higher resolution (?res) costs: reading a
       // pixel waits for everything drawn before it (finish() didn't wait, in Chrome).
       if (GL_STATS && frame) this.webgl?.gl.readPixels(0, 0, 1, 1, WebGL2RenderingContext.RGBA, WebGL2RenderingContext.UNSIGNED_BYTE, ONE_PIXEL);
+      if (frame && this.wantShown && this.glCanvas) this.snapShown();
       if (frame && this.captures.length && this.glCanvas) {
         const shot = shotOf(this.glCanvas);
         for (const ok of this.captures.splice(0)) ok(shot);

@@ -528,6 +528,11 @@ export class WebGPUPlayer {
     this.retired = keep;
   }
 
+  /** The frame's rows on the canvas (?gpupad pads it below), 0 before the first. */
+  frameRows(): number {
+    return this.frameH;
+  }
+
   private newBuffer(desc: string) {
     const d = JSON.parse(desc);
     const b = this.device.createBuffer({ size: d.size, usage: d.usage, label: d.label });
