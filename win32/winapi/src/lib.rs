@@ -489,12 +489,18 @@ pub(crate) mod test_util {
     /// arguments, then return.
     pub const CALLBACK_A: u32 = 0x1100;
     pub const CALLBACK_B: u32 = 0x1200;
+    /// A stdcall callback of four arguments (LPDSENUMCALLBACK...): ON_CALLBACK gets them in the
+    /// first four slots, the fifth is whatever is above them on the stack.
+    pub const CALLBACK_4: u32 = 0x1300;
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
             const { std::cell::RefCell::new(None) };
     }
     fn callback(ctx: &mut Context, addr: u32) -> Cont {
+        callback_n(ctx, addr, 5)
+    }
+    fn callback_n(ctx: &mut Context, addr: u32, nargs: u32) -> Cont {
         let esp = ctx.cpu.regs.esp;
         let args = std::array::from_fn(|i| ctx.memory.read::<u32>(esp + 4 + 4 * i as u32));
         let mut f = ON_CALLBACK.with(|c| c.borrow_mut().take());
@@ -502,7 +508,7 @@ pub(crate) mod test_util {
             f(ctx, addr, args);
         }
         ON_CALLBACK.with(|c| *c.borrow_mut() = f);
-        ctx.cpu.regs.esp += 4 + 20; // the return address (to the host) and the arguments
+        ctx.cpu.regs.esp += 4 + 4 * nargs; // the return address (to the host) and the arguments
         Cont(ret, 0)
     }
     fn callback_a(ctx: &mut Context) -> Cont {
@@ -511,10 +517,14 @@ pub(crate) mod test_util {
     fn callback_b(ctx: &mut Context) -> Cont {
         callback(ctx, CALLBACK_B)
     }
-    static BLOCKS: [(u32, ContFn); 3] = [
+    fn callback_4(ctx: &mut Context) -> Cont {
+        callback_n(ctx, CALLBACK_4, 4)
+    }
+    static BLOCKS: [(u32, ContFn); 4] = [
         (RET, ret),
         (CALLBACK_A, callback_a),
         (CALLBACK_B, callback_b),
+        (CALLBACK_4, callback_4),
     ];
 
     pub fn context() -> Context {
