@@ -48,7 +48,7 @@ pub use exe::{EXEData, ModuleData};
 pub use exe::{register_data_import, take_data_imports};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
-    FPU, X87Nan, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
+    FPU, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
 };
 pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};

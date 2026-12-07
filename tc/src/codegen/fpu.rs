@@ -206,8 +206,7 @@ impl<'a> CodeGen<'a> {
                     _ => unreachable!(),
                 };
 
-                // NaN results as the x87 gives them (runtime X87Nan).
-                let expr = format!("{{ let (a, b) = ({arg0}, {arg1}); (a {binop} b).x87(a, b) }}");
+                let expr = format!("{arg0} {binop} {arg1}");
 
                 if instr.op_count() == 1 {
                     self.line(self.fpu_set_reg(0, expr));
@@ -231,12 +230,12 @@ impl<'a> CodeGen<'a> {
                 let int = format!("({} as i{size} as f64)", self.get_op(instr, 0));
                 let st0 = self.fpu_get_reg(0);
                 let expr = match instr.mnemonic() {
-                    Fimul => format!("{{ let (a, b) = ({st0}, {int}); (a * b).x87(a, b) }}"),
-                    Fiadd => format!("{{ let (a, b) = ({st0}, {int}); (a + b).x87(a, b) }}"),
-                    Fisub => format!("{{ let (a, b) = ({st0}, {int}); (a - b).x87(a, b) }}"),
-                    Fisubr => format!("{{ let (a, b) = ({int}, {st0}); (a - b).x87(a, b) }}"),
-                    Fidiv => format!("{{ let (a, b) = ({st0}, {int}); (a / b).x87(a, b) }}"),
-                    _ => format!("{{ let (a, b) = ({int}, {st0}); (a / b).x87(a, b) }}"),
+                    Fimul => format!("{st0} * {int}"),
+                    Fiadd => format!("{st0} + {int}"),
+                    Fisub => format!("{st0} - {int}"),
+                    Fisubr => format!("{int} - {st0}"),
+                    Fidiv => format!("{st0} / {int}"),
+                    _ => format!("{int} / {st0}"),
                 };
                 self.line(self.fpu_set_reg(0, expr));
             }
