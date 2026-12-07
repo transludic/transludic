@@ -307,6 +307,39 @@ await test("a present with more than the cap of frames in flight waits for the o
   assert(frame() === undefined, "no cap");
 });
 
+await test("?asyncpipe: a depth-tested pipeline's big draws wait for it; small draws and untested pipelines don't", async () => {
+  const { memory, dev, player } = setup();
+  player.asyncPipelines = true;
+  let finish;
+  dev.createRenderPipelineAsync = (d) => new Promise((ok) => { finish = () => ok(dev.createRenderPipeline(d)); });
+  const depth = { format: "depth24plus", write: true, compare: "less", bias: 0, slope: 0 };
+  const r = scene(new Rec(), 1);
+  r.create(4, 4, { layout: 2, vs: 1, fs: 1, buffers: [], topology: "triangle-list", cull: "none", depth, targets: [{ format: "bgra8unorm", blend: null, mask: 15 }] });
+  r.create(5, 4, { layout: 2, vs: 1, fs: 1, buffers: [], topology: "triangle-list", cull: "back", depth: null, targets: [{ format: "bgra8unorm", blend: null, mask: 15 }] });
+  play(player, memory, r);
+  const made = dev.pipelines.length;
+  assert(player.objs[4].__pending && !player.objs[5].__pending, "only the depth-tested one later");
+  const draws = () => dev.passes.flatMap((p) => p.calls).filter((c) => c[0] === "draw").length;
+  play(player, memory, targets(new Rec(), [11]).op(Op.SetPipeline, 4).op(Op.Draw, 300, 1, 0, 0).op(Op.SetPipeline, 5).op(Op.Draw, 300, 1, 0, 0).op(Op.Submit));
+  assert(draws() === 1, `the big draw skipped (${draws()})`);
+  assert(player.pipeStats.asyncSkipped === 1, "counted");
+  finish();
+  await new Promise((ok) => setTimeout(ok, 0));
+  assert(player.objs[4].__pending === undefined, "the handle's pipeline is the made one");
+  play(player, memory, targets(new Rec(), [11]).op(Op.SetPipeline, 4).op(Op.Draw, 300, 1, 0, 0).op(Op.Submit));
+  assert(draws() === 2, "drawn once ready");
+  // Another, still being made: a quad's draw makes it now.
+  const q = new Rec();
+  q.create(6, 4, { layout: 2, vs: 1, fs: 1, buffers: [], topology: "triangle-strip", cull: "none", depth, targets: [{ format: "bgra8unorm", blend: null, mask: 15 }] });
+  targets(q, [11]).op(Op.SetPipeline, 6).op(Op.Draw, 4, 1, 0, 0).op(Op.Submit);
+  play(player, memory, q);
+  assert(draws() === 3, "the quad drawn");
+  const setp = dev.passes.at(-1).calls.filter((c) => c[0] === "setPipeline");
+  assert(setp.length === 1 && !setp[0][1].__pending, "set with the made pipeline");
+  assert(dev.pipelines.length >= made + 2, "made");
+  player.asyncPipelines = false;
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

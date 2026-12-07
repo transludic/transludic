@@ -104,6 +104,14 @@ const DUMP = Number(new URLSearchParams(location.search).get("gpudump") ?? 0);
 const INFLIGHT = Number(new URLSearchParams(location.search).get("inflight") ?? 2);
 const INFLIGHT_WAIT_MS = 250;
 
+/** ?asyncpipe: pipelines that test depth (a scene's, not a full-screen or UI pass's) are made with
+ * createRenderPipelineAsync, their draws skipped until ready (a small draw makes it at once). Off
+ * by default. */
+const ASYNC_PIPELINES = new URLSearchParams(location.search).has("asyncpipe");
+/** A draw of at most this many vertices with a pipeline still being made makes it at once (a
+ * quad: a full-screen pass or a UI element, never skipped). */
+const ASYNC_SMALL_DRAW = 6;
+
 /** The device, its features, and the canvas format: made before the program starts (host.ts),
  * since the worker records without asking. */
 export async function requestGpu(log: (s: string) => void): Promise<{ device: any; features: string[]; adapter: string; lost: boolean } | undefined> {
@@ -382,8 +390,9 @@ export class WebGPUPlayer {
             case Op.SetPipeline: {
               const pl = this.objs[u[p]!];
               this.shadow.pipeline = pl;
-              // An invalid one isn't set (it would fail the submit): its draws are skipped (drawable).
-              if (pl.__bad) break;
+              // An invalid one isn't set (it would fail the submit): its draws are skipped
+              // (drawable); nor one still being made (pipelineLater), set when ready.
+              if (pl.__bad || pl.__pending) break;
               if (this.ensurePass()) {
                 this.pass.setPipeline(pl);
                 this.commands++;
@@ -409,10 +418,10 @@ export class WebGPUPlayer {
               break;
             }
             case Op.Draw:
-              if (this.drawable() && this.ensurePass()) { this.syncGroups(); this.pass.draw(u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!); this.commands++; this.draws++; }
+              if (this.drawable(u[p]!) && this.ensurePass()) { this.syncGroups(); this.pass.draw(u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!); this.commands++; this.draws++; }
               break;
             case Op.DrawIndexed:
-              if (this.drawable() && this.ensurePass()) { this.syncGroups(); this.pass.drawIndexed(u[p]!, u[p + 1]!, u[p + 2]!, i[p + 3]!, u[p + 4]!); this.commands++; this.draws++; }
+              if (this.drawable(u[p]!) && this.ensurePass()) { this.syncGroups(); this.pass.drawIndexed(u[p]!, u[p + 1]!, u[p + 2]!, i[p + 3]!, u[p + 4]!); this.commands++; this.draws++; }
               break;
             case Op.Viewport: {
               const v = [f[p]!, f[p + 1]!, f[p + 2]!, f[p + 3]!, f[p + 4]!, f[p + 5]!];
@@ -523,11 +532,52 @@ export class WebGPUPlayer {
 
   /** Whether there is a valid pipeline to draw with. One found invalid only after it was set
    * (asynchronously, popErrorScope) is still the program's: its draws are skipped from then on. */
-  private drawable(): boolean {
-    const pl = this.shadow.pipeline;
+  private drawable(count: number): boolean {
+    let pl = this.shadow.pipeline;
+    if (pl?.__pending && !pl.__bad) {
+      // Being made (pipelineLater): ready, or a small draw (made now); else skipped.
+      if (!pl.__real && count <= ASYNC_SMALL_DRAW) pl.__real = pl.__now();
+      if (!pl.__real) {
+        this.pipeStats.asyncSkipped++;
+        return false;
+      }
+      pl = this.shadow.pipeline = pl.__real;
+      if (this.pass && !pl.__bad) { this.pass.setPipeline(pl); this.commands++; }
+    }
     if (pl && !pl.__bad) return true;
     if (this.noPipeline++ === 0) this.log(`WebGPU: a draw with ${pl ? "an invalid" : "no"} pipeline skipped (and others after it)`);
     return false;
+  }
+
+  /** A pipeline made with createRenderPipelineAsync (ASYNC_PIPELINES): a stand-in for handle `h`
+   * until it's ready (then `__real`, and the handle's object), or `__now()` makes it at once. */
+  private pipelineLater(h: number, d: any, key: string, desc: any, n: number): any {
+    const dev = this.device;
+    const ph: any = { __pending: true, __n: n };
+    const ready = (pl: any) => {
+      pl.__n = n;
+      if (!ph.__real) ph.__real = pl;
+      if (this.objs[h] === ph) this.objs[h] = ph.__real;
+      this.seenPipelines.add(key);
+      this.warmPipelines.set(key, ph.__real);
+      this.saveSoon();
+      return ph.__real;
+    };
+    ph.__now = () => {
+      const t0 = performance.now();
+      const pl = dev.createRenderPipeline(desc);
+      this.pipeStats.made++;
+      this.pipeStats.frameMade++;
+      this.pipeStats.ms += performance.now() - t0;
+      return ready(pl);
+    };
+    dev.createRenderPipelineAsync(desc).then(ready, (e: any) => {
+      ph.__bad = true;
+      if (ph.__real) ph.__real.__bad = true;
+      this.log(`WebGPU: pipeline ${d.vs}/${d.fs} invalid, its draws skipped: ${String(e?.message ?? e).split("\n")[0]}`);
+    });
+    this.pipeStats.made++;
+    return ph;
   }
 
   /** A buffer destroyed: its spare storage (Discard) goes too, after the submit (a retired one
@@ -569,7 +619,9 @@ export class WebGPUPlayer {
   private seenPipelines = new Set<string>();
   private layouts = new Map<string, any>();
   private saveTimer: any;
-  pipeStats = { made: 0, warm: 0, ms: 0, frameMade: 0, warmed: 0 };
+  pipeStats = { made: 0, warm: 0, ms: 0, frameMade: 0, warmed: 0, asyncSkipped: 0 };
+  /** ASYNC_PIPELINES (a field for the tests). */
+  asyncPipelines = ASYNC_PIPELINES;
 
   private bindGroupLayout(entries: any[], label?: string) {
     const canon = `B${JSON.stringify(entries)}`;
@@ -694,6 +746,11 @@ export class WebGPUPlayer {
         if (warm) {
           o = warm;
           this.pipeStats.warm++;
+          break;
+        }
+        const tests = d.depth && (d.depth.compare !== "always" || d.depth.write);
+        if (this.asyncPipelines && tests && dev.createRenderPipelineAsync) {
+          o = this.pipelineLater(h, d, key, pipelineDesc(d, layout, vs, fs), layout.__n);
           break;
         }
         const t0 = performance.now();
@@ -866,7 +923,7 @@ export class WebGPUPlayer {
   /** Set the pass state last set again (a new pass starts with none). */
   private restore() {
     const s = this.shadow, pass = this.pass, t = this.targets;
-    if (s.pipeline && !s.pipeline.__bad) { pass.setPipeline(s.pipeline); this.commands++; }
+    if (s.pipeline && !s.pipeline.__bad && !s.pipeline.__pending) { pass.setPipeline(s.pipeline); this.commands++; }
     this.passGroups = [];
     s.vbs.forEach((v, k) => { if (v) { pass.setVertexBuffer(k, v[0], v[1]); this.used.add(v[0]); this.commands++; } });
     if (s.ib) { pass.setIndexBuffer(s.ib[0], s.ib[1], s.ib[2]); this.used.add(s.ib[0]); this.commands++; }
@@ -1039,7 +1096,7 @@ export class WebGPUPlayer {
     this.commands += 6;
     // Back to the program's state.
     const sh = this.shadow;
-    if (sh.pipeline && !sh.pipeline.__bad) { pass.setPipeline(sh.pipeline); this.commands++; }
+    if (sh.pipeline && !sh.pipeline.__bad && !sh.pipeline.__pending) { pass.setPipeline(sh.pipeline); this.commands++; }
     // Its group 0 replaced the program's: they go back at the next draw.
     this.passGroups = [];
     const v = sh.viewport ?? [0, 0, t.w, t.h, 0, 1];
