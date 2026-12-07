@@ -102,15 +102,32 @@ for package in $packages; do
     # Theseus's crates are path dependencies outside that workspace, whose source paths rustc
     # would keep absolute in panic messages (this checkout's location): made relative to the
     # checkout, as a root workspace member's are.
+    # Two workspaces with a prog of the same name (a game's build and its coverage build, both
+    # translated with the same prefix) are ambiguous: the build stops and names them, and
+    # WASM_WORKSPACE=out/<dir> picks one. (It used to take the last in glob order, silently: a
+    # coverage build's wasm went out as the game's.)
     manifest=()
     remap=
+    found=()
     for ws in out/*/Cargo.toml out/*/*/Cargo.toml; do
         if [[ -f "${ws%/Cargo.toml}/prog/Cargo.toml" ]] && grep -q '^\[workspace\]' "$ws" &&
             grep -q "^name = \"$package\"" "${ws%/Cargo.toml}/prog/Cargo.toml"; then
-            manifest=(--manifest-path "$ws")
-            remap="--remap-path-prefix=$PWD/="
+            if [[ -z "${WASM_WORKSPACE:-}" || "${ws%/Cargo.toml}" == "${WASM_WORKSPACE%/}" ]]; then
+                found+=("$ws")
+            fi
         fi
     done
+    if (( ${#found[@]} > 1 )); then
+        echo "build-wasm.sh: $package is in more than one workspace: ${found[*]%/Cargo.toml}; pick one with WASM_WORKSPACE=<dir>" >&2
+        exit 1
+    fi
+    if (( ${#found[@]} == 1 )); then
+        manifest=(--manifest-path "${found[0]}")
+        remap="--remap-path-prefix=$PWD/="
+    elif [[ -n "${WASM_WORKSPACE:-}" ]]; then
+        echo "build-wasm.sh: no $package in WASM_WORKSPACE=$WASM_WORKSPACE" >&2
+        exit 1
+    fi
     RUSTFLAGS="$RUSTFLAGS $remap" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
     cargo +nightly build "${manifest[@]}" -F wasm_worker $(guest_feature $package) --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
     wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
