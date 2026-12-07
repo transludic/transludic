@@ -1,4 +1,5 @@
-use std::{cell::Cell, collections::HashMap, sync::Mutex};
+use crate::fxhash::FxHashMap as HashMap;
+use std::{cell::Cell, sync::Mutex};
 
 use runtime::Mappings;
 
@@ -45,14 +46,14 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
     *state = Some(State {
         image_base,
         resources,
-        heaps: HashMap::new(),
+        heaps: HashMap::default(),
         process_heap: Default::default(),
         command_line: Default::default(),
         environ: Default::default(),
         next_thread_id: 2,
         tls_used: 0,
         tebs: Vec::new(),
-        names: HashMap::new(),
+        names: HashMap::default(),
         static_tls: Vec::new(),
         dlls: Box::new(kernel32::Exports::default()),
         objects: Handles::new(0x1000),

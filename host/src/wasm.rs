@@ -992,7 +992,8 @@ impl WebHostSendChannel {
             let first = unsafe { &*(buf.as_ptr() as *const std::sync::atomic::AtomicI32) };
             // Each wait is bounded (1 s) and the word looked at again, so an answer whose notify
             // went missing is still seen; a call the page hasn't answered in 10 s is logged once
-            // (a stall report then says what the program waits for).
+            // (a stall report then says what the program waits for). Not wait_message: the page
+            // answers that when there is input, which may be never while the player is idle.
             let mut early = 0;
             let mut told = false;
             while first.load(Ordering::Acquire) == 0 {
@@ -1007,7 +1008,7 @@ impl WebHostSendChannel {
                     // 2: timed out (not a wake).
                     if r != 2 {
                         early += 1;
-                    } else if !told && now_ms() - start > 10_000.0 {
+                    } else if !told && msg != "wait_message" && now_ms() - start > 10_000.0 {
                         told = true;
                         let text = format!("host: {msg}: no answer from the page in 10 s\n");
                         self.console_write(text.as_bytes());

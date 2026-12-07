@@ -31,10 +31,10 @@ use super::glbackend as gl;
 use super::pipeline::{self, PipelineKey};
 use super::shader::{self, usage};
 use super::{Kind, Object, State, ffp, glsl, wgsl};
+use crate::fxhash::FxHashMap as HashMap;
 use neutral::*;
 use rec::{H, Kind as K, Op, json_str};
 use runtime::Context;
-use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Mutex;
 
@@ -305,20 +305,20 @@ impl Gpu {
         Gpu {
             core,
             bc,
-            textures: HashMap::new(),
-            att_views: HashMap::new(),
-            depth_subst: HashMap::new(),
-            samplers: HashMap::new(),
-            buffers: HashMap::new(),
-            modules: HashMap::new(),
-            pipelines: HashMap::new(),
+            textures: HashMap::default(),
+            att_views: HashMap::default(),
+            depth_subst: HashMap::default(),
+            samplers: HashMap::default(),
+            buffers: HashMap::default(),
+            modules: HashMap::default(),
+            pipelines: HashMap::default(),
             dummies,
-            decls: HashMap::new(),
-            vs_dcls: HashMap::new(),
+            decls: HashMap::default(),
+            vs_dcls: HashMap::default(),
             palette: [[255; 4]; 256],
             window: (w, h),
             posfix: [1.0, 1.0, 0.0, 0.0],
-            array_of: HashMap::new(),
+            array_of: HashMap::default(),
         }
     }
 

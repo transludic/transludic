@@ -265,6 +265,52 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true }, // IngameMenu
     ],
   } }),
+  // Halo: Combat Evolved Trial. FIRST/THIRD-PERSON ACTION (INTERFACES.md). Bindings: the trial's
+  // defaults, as its own Controls Setup screen (Settings, Keyboard/Mouse) lists them for a new
+  // profile (halo/NOTES.md): W/S/A/D move, the mouse looks; the left button fires, the right button
+  // throws a grenade, G switches grenades, Tab switches weapons, R reloads, F melees, X exchanges
+  // weapons; Space jumps, Left Control crouches (held), Q the flashlight, Z (or the middle button)
+  // zooms, E acts; Enter accepts and Escape backs out of menus; F1 shows the scores.
+  // Cursor: it draws its menu cursor itself from DirectInput's relative motion, accelerated
+  // (trunc(v + 0.05·v·|v|) per read, clamped to 640x480), so menus are tap-to-select
+  // (Program.tapSelect, THESEUS_DINPUT_ACCEL): a tap warps the cursor under the finger and clicks;
+  // drags don't steer it; between taps it is parked off the screen. It starts in its menus (Mouse
+  // mode). A new profile's name is typed (Keyboard). Input: it reads the mouse and keys 30 times a
+  // second (its 30 fps frame), so a press lasts at least `press` ms. The stick isn't pulsed (Halo
+  // has no walk key; a lean past the threshold holds the key). Look: its camera takes the same
+  // motion as its cursor, so Play mode's taps click where the cursor is (`playTapsStay`); the look
+  // stick is on on tablets too (its aiming wants a steady rate).
+  ...(HOSTED ? {} : { halo_prog: {
+    stick: { keys: ["KeyW", "KeyS", "KeyA", "KeyD"] },
+    back: "Escape",
+    look: 1.0,
+    keyboard: true, // a new profile's name
+    start: "mouse",
+    press: 80,
+    playTapsStay: true,
+    lookStick: true,
+    lookStickTablet: true,
+    morePhone: ["tl", 1.95, 0.75],
+    buttons: [
+      { label: "Fire", action: { mouse: 0 }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true }, // fire
+      { label: "Jump", action: { key: "Space" }, at: ["br", 2.55, 0.8], atLook: ["br", 4.95, 1.05], big: true }, // jump
+      // On a phone: Fire, Jump, Crouch, Grenade and Action around the look stick; the rest behind
+      // More, in a row under the top-left buttons; Enter only in Mouse mode.
+      { label: "Crouch", action: { key: "ControlLeft" }, at: ["br", 0.75, 2.75], atLook: ["br", 0.75, 4.15], atPhone: ["br", 3.75, 4.15], toggle: true }, // crouch
+      { label: "Grenade", action: { mouse: 2 }, at: ["br", 2.15, 2.25], atLook: ["br", 1.95, 4.15], atPhone: ["br", 4.95, 4.15] }, // throw_grenade
+      { label: "Action", action: { key: "KeyE" }, at: ["br", 3.6, 1.6], atLook: ["br", 3.15, 4.15], atPhone: ["br", 6.15, 4.15] }, // action
+      { label: "Melee", action: { key: "KeyF" }, at: ["br", 1.95, 3.45], atLook: ["br", 4.35, 4.15], atPhone: ["tl", 0.75, 1.95], more: true }, // melee
+      { label: "Reload", action: { key: "KeyR" }, at: ["br", 3.3, 2.95], atLook: ["br", 5.55, 4.15], atPhone: ["tl", 1.95, 1.95], more: true }, // reload
+      { label: "Weapon", action: { key: "Tab" }, at: ["bl", 0.75, 3.35], atPhone: ["tl", 3.15, 1.95], more: true }, // switch_weapon
+      { label: "Zoom", action: { key: "KeyZ" }, at: ["bl", 1.95, 3.35], atPhone: ["tl", 4.35, 1.95], more: true }, // zoom
+      // (On a tablet, under the HUD's top-left counters, not over them.)
+      { label: "Light", action: { key: "KeyQ" }, at: ["tl", 0.75, 1.95], atPhone: ["tl", 5.55, 1.95], more: true }, // flashlight
+      { label: "Nade ⇄", action: { key: "KeyG" }, at: ["tr", 0.75, 2.95], atLook: ["tl", 1.95, 1.95], atPhone: ["tl", 6.75, 1.95], more: true }, // switch_grenade
+      { label: "Swap", action: { key: "KeyX" }, at: ["tr", 0.75, 4.15], atLook: ["tl", 3.15, 1.95], atPhone: ["tl", 0.75, 3.15], more: true }, // exchange_weapon
+      { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75], phoneMouseOnly: true },
+      { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75], opens: true }, // back / the pause menu
+    ],
+  } }),
   // The StarCraft demo: touch is its mouse (host.ts Program: a tap left-clicks, a drag draws the
   // selection box, a finger held still right-clicks at once (holdRight "now"), two fingers scroll
   // the map). The buttons are its command hotkeys, which then take a tap on the target (Move,

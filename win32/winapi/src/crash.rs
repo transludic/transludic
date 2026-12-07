@@ -205,6 +205,7 @@ fn panic_fields(info: &std::panic::PanicHookInfo) -> (&'static str, String) {
 /// Install the panic hook and (coverage builds) the coverage readout. After the modules'
 /// `init`, which registers their coverage arrays.
 pub fn install() {
+    crate::trace::init_from_env();
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // Reported once, by the first panic: a panic while reporting must not recurse.

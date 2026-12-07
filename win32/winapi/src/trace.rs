@@ -3,7 +3,7 @@
 //! dllexport functions generate code to look up their tracing status from here.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[derive(Clone, Copy)]
 pub enum Trace {
@@ -118,12 +118,40 @@ fn slot() -> Option<&'static LastCall> {
     LAST_CALLS.get(i)
 }
 
+/// Whether winapi calls are noted (THESEUS_LAST_CALLS, read at startup: the page sets it for
+/// ?telemetry, whose stall reports show each thread's last call). Off, a call costs one relaxed
+/// load and a branch; slot() is then None for every thread, so the other notes are off too.
+static CALLS_ON: AtomicBool = AtomicBool::new(false);
+
+/// Turn the call notes on if THESEUS_LAST_CALLS asks (crash::install, once the env is set).
+pub fn init_from_env() {
+    if host::env_var("THESEUS_LAST_CALLS").is_some_and(|v| !v.is_empty() && v != "0") {
+        CALLS_ON.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A winapi call (every dllexport wrapper): this thread's slot notes it.
 #[inline]
 pub fn note_call(thread_id: u32, name: &'static str, ret: u32) {
+    if !CALLS_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    note_call_on(thread_id, name, ret);
+}
+
+fn note_call_on(thread_id: u32, name: &'static str, ret: u32) {
     let mut i = SLOT.with(|s| s.get());
     if i == usize::MAX {
-        i = (thread_id as usize).wrapping_sub(1) % LAST_CALL_SLOTS;
+        // The first free slot (threads claim them as they make their first call); with all
+        // taken, one by thread id, shared.
+        i = (0..LAST_CALL_SLOTS)
+            .find(|&j| {
+                LAST_CALLS[j]
+                    .thread
+                    .compare_exchange(0, thread_id, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            })
+            .unwrap_or((thread_id as usize).wrapping_sub(1) % LAST_CALL_SLOTS);
         SLOT.with(|s| s.set(i));
         LAST_CALLS[i].thread.store(thread_id, Ordering::Relaxed);
         static SHOWN: std::sync::Once = std::sync::Once::new();

@@ -687,7 +687,7 @@ pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bo
 
 #[win32_derive::dllexport]
 pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
-    if hWnd.is_null() {
+    if hWnd.is_null() || hWnd.to_raw() == DESKTOP_HWND {
         // The screen: only used as a reference DC (device caps, CreateDIBSection), so a
         // memory DC will do.
         return gdi32::CreateCompatibleDC(ctx, HDC::null());
@@ -729,25 +729,38 @@ pub fn InvalidateRect(_ctx: &mut Context, _hWnd: HWND, _lpRect: Ptr<RECT>, _bEra
     true
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
-    stub!(HWND::null())
+/// The desktop window: a handle of its own whose rect (GetWindowRect, GetClientRect) is the
+/// screen, DESKTOP_SIZE: 640x480, as GetSystemMetrics reports it. A program that centers its
+/// window on the desktop reads that rect (Halo, changing its resolution: with a null handle it
+/// got no rect and moved its window to 0x0).
+pub const DESKTOP_HWND: u32 = 0x1_0010;
+pub const DESKTOP_SIZE: (u32, u32) = (640, 480);
+
+pub fn desktop_rect() -> RECT {
+    RECT {
+        left: 0,
+        top: 0,
+        right: DESKTOP_SIZE.0 as i32,
+        bottom: DESKTOP_SIZE.1 as i32,
+    }
 }
 
 #[win32_derive::dllexport]
-pub fn GetClientRect(ctx: &mut Context, _hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
-    let rect = {
+pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
+    HWND::from_raw(DESKTOP_HWND)
+}
+
+#[win32_derive::dllexport]
+pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
+    let rect = if hWnd.to_raw() == DESKTOP_HWND {
+        desktop_rect()
+    } else {
         let window = state().window.borrow();
         match window.as_ref() {
             Some(w) => w.borrow().rect(),
-            // No window yet (the desktop's, GetDesktopWindow's null): the screen, 640x480 as
-            // GetSystemMetrics reports it. The Dark Engine asks before it makes its window.
-            None => RECT {
-                left: 0,
-                top: 0,
-                right: 640,
-                bottom: 480,
-            },
+            // No window yet (a null handle): the screen, as the desktop's. The Dark Engine asks
+            // before it makes its window.
+            None => desktop_rect(),
         }
     };
     lpRect.write(&mut ctx.memory, rect).is_some()

@@ -18,7 +18,8 @@
 //! speech starve. It leaves programs that mix from a timer callback to `pump`, which runs the
 //! callbacks before each chunk.
 
-use std::{collections::HashMap, sync::Mutex};
+use crate::fxhash::FxHashMap as HashMap;
+use std::sync::Mutex;
 
 use runtime::{Context, Memory};
 use zerocopy::FromBytes;

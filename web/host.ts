@@ -247,6 +247,7 @@ class MessageQueue implements PadSink {
             this.touch(() => this.look(dx, dy), 0);
             return;
           }
+          if (this.tapSelect) return;
           this.touch(() => this.pointerTo(x, y, false), 0);
         } else {
           // A mouse or trackpad: the game's cursor follows the pointer exactly (a 3D view
@@ -286,8 +287,12 @@ class MessageQueue implements PadSink {
           this.touch(() => this.touchButton(true, button), 0);
           this.touch(() => this.touchButton(false, button), TOUCH_STEP_MS, true);
         } else {
+          // (A finger that moved (tapSelect: no drag) clicks nothing, but its touch put the
+          // cursor under it: parked too.)
+          if (this.tapSelect && this.touchLook === undefined) this.park();
           return;
         }
+        if (this.tapSelect && this.touchLook === undefined) this.park();
         // After the click or drag has gone to the game (one-shot modifiers let go then).
         if (this.onTouchClick) this.touch(() => this.onTouchClick?.());
         return;
@@ -340,6 +345,15 @@ class MessageQueue implements PadSink {
   /** When a mouse button last went down (performance.now()). */
   private mouseDownAt = 0;
 
+  /** The game's cursor to the bottom-right corner (tapSelect), after the tap's click. Not on a
+   * timer: user32 (MessageQueue::cursor_to) holds the move back until the program has read the
+   * click where the tap was, however slowly it reads (an iPad at 10 fps). */
+  private park() {
+    this.touch(() => {
+      const [w, h] = this.canvas ? gameSize(this.canvas) : [640, 480];
+      this.pointerTo(w - 1, h - 1, false);
+    }, 0);
+  }
   /** Put the game's cursor at canvas pixel (x, y): user32 drives a cursor the game draws itself
    * there (host::Message::MouseTo); `home` re-finds it first. */
   private pointerTo(x: number, y: number, home: boolean) {
@@ -433,6 +447,12 @@ class MessageQueue implements PadSink {
   /** A finger that moves holds the left button from where it landed (Program.dragPresses), so a
    * drag drags at once (a strategy game's selection box) instead of only moving the cursor. */
   dragPresses = false;
+  /** Touch selects (Program.tapSelect): a tap warps the game's cursor under the finger and clicks
+   * there; a finger that moves doesn't steer it (outside Play mode's looking); and after each tap
+   * the cursor is parked in the bottom-right corner, its arrow off the screen. For a game whose
+   * menus are made for a mouse cursor it draws itself (Halo): on a phone a cursor to steer is
+   * worse than none. */
+  tapSelect = false;
   /** Two fingers scroll (Program.twoFingerScroll), the map following them as on a touch map
    * (fingers moving left show what lies to the right): the game's cursor waits on the screen's
    * edge on that side, where games of the time scroll (Red Alert: only on the edge pixel, and not
@@ -646,15 +666,25 @@ class MessageQueue implements PadSink {
     };
     window.addEventListener("keydown", key);
     window.addEventListener("keyup", key);
+    // The page shown or focused again after it was hidden or lost focus: the program hears it
+    // is the active application again (user32: WM_ACTIVATEAPP, WM_ACTIVATE, WM_SETFOCUS), once.
+    // A program that went inactive on some other message stops drawing until then (Halo, back
+    // at its menu on a MacBook, 2026-12-06). Coming back is both a focus and a
+    // visibilitychange: only the first posts it.
+    let deactivated = false;
     window.addEventListener("blur", () => {
       for (const code of this.held) this.enqueue(new KeyboardEvent("keyup", { code }));
       this.held.clear();
+      deactivated = true;
     });
-    // The page shown or focused again: the program hears it is the active application again
-    // (user32: WM_ACTIVATEAPP, WM_ACTIVATE, WM_SETFOCUS). A program that went inactive on some
-    // other message stops drawing until then (Halo, back at its menu on a MacBook, 2026-12-06).
     const activate = () => {
-      if (document.visibilityState === "visible") this.enqueue(new CustomEvent("activate"));
+      if (document.visibilityState !== "visible") {
+        deactivated = true;
+        return;
+      }
+      if (!deactivated) return;
+      deactivated = false;
+      this.enqueue(new CustomEvent("activate"));
     };
     window.addEventListener("focus", activate);
     document.addEventListener("visibilitychange", activate);
@@ -1263,7 +1293,10 @@ class Host implements exe.WasmHost {
       return out;
     };
     (globalThis as any).threadCalls = this.threadCalls; // (for test harnesses)
+    this.onThreadSlots?.(this.wasmMemory.buffer, addr, slots);
   }
+  /** Told where the threads' latest-call slots are (the telemetry's watchdog reads them). */
+  onThreadSlots: ((buffer: ArrayBufferLike, addr: number, slots: number) => void) | undefined;
   threadCalls: (() => object[]) | undefined;
 
   /** The last window messages delivered to the program (host::last_messages; winapi trace.rs
@@ -1515,6 +1548,8 @@ type Program = {
   holdRight?: "now" | "lift";
   /** The same as holdRight: "lift", as an older program.json says it (WC2R's). */
   holdOrders?: boolean;
+  /** On touch, menus are tap-to-select (see MessageQueue.tapSelect). */
+  tapSelect?: boolean;
   twoFingerScroll?: boolean;
   /** Its build may split DLLs' code into modules of their own (build-wasm.sh): look for
    * `<name>.split.json` beside its module (none: one module). */
@@ -1627,7 +1662,11 @@ const PROGRAMS = new Map<string, Program>([
     // 0x4D610000 folds into it. The maximum is what JavaScriptCore reserves. (HALO_GUEST=1280m
     // builds a 1280 MB guest instead: then [1344, 1536].)
     memory: [576, 1024],
+    // Its menus are tapped (touchui.ts): the cursor it draws from DirectInput's motion is warped
+    // under the finger, through its acceleration (THESEUS_DINPUT_ACCEL, user32 cursor_to).
+    tapSelect: true,
     env: [
+      ["THESEUS_DINPUT_ACCEL", "0.05"],
       ["THESEUS_CMDLINE", "C:\\HaloTrial\\halo.exe -window -novideo"],
       ["THESEUS_CWD", "C:\\HaloTrial"],
       ["THESEUS_REGISTRY", "C:\\HaloTrial\\registry.txt"],
@@ -1879,6 +1918,7 @@ async function main() {
   host.telemetry = telemetry;
   if (telemetry) {
     telemetry.heartbeat = () => host.heartbeat?.() ?? 0;
+    host.onThreadSlots = (buffer, addr, slots) => telemetry.threads(buffer, addr, slots);
     telemetry.stall = () => {
       const { func, at, waiting } = host.lastCall;
       // (Paused by the page's menu: not a stall of the game's own.)
@@ -1908,6 +1948,7 @@ async function main() {
   });
   new Gamepads(layoutFor(name), host.messageQueue);
   host.messageQueue.dragPresses = program.dragPresses ?? false;
+  host.messageQueue.tapSelect = program.tapSelect ?? false;
   host.messageQueue.twoFingerScroll = program.twoFingerScroll ?? false;
   host.messageQueue.scrollKeys = program.scrollKeys;
   host.messageQueue.scrollView = program.scrollView ?? false;
@@ -1963,6 +2004,8 @@ async function main() {
   // fills the page (index.html).
   const scale = renderScale(name, params);
   if (scale.env) env.push(["THESEUS_GL_SCALE", scale.env]);
+  // Each thread's last winapi call, for the stall reports (winapi trace.rs; off, it costs nothing).
+  if (telemetry) env.push(["THESEUS_LAST_CALLS", "1"]);
   console.log(`render scale: ${scale.env ?? "1"} (${scale.from}, dpr ${devicePixelRatio})`);
   telemetry?.sample({ kind: "renderScale", ...scale, dpr: devicePixelRatio });
   if (scale.auto) host.onFrame = watchScale(name, FPS, () => host.glCanvas, (text) => {

@@ -87,7 +87,7 @@ const MEM_BYTES_NO_STORAGE = 256 << 20;
  * otherwise hold the program's read, and the program, for good. Such a stall is aborted and the
  * request made again, as often as it takes (a slow link that keeps delivering is never cut off,
  * whatever the size). */
-const FETCH_TIMEOUT_MS = Number(new URLSearchParams(location.search).get("fetchtimeout") ?? 20000);
+const FETCH_TIMEOUT_MS = ((ms) => (Number.isFinite(ms) && ms > 0 ? ms : 20000))(Number(new URLSearchParams(location.search).get("fetchtimeout") || NaN));
 
 class Stalled extends Error {}
 
