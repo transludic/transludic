@@ -204,6 +204,11 @@ pub struct Object {
     pub dropped: bool,
     /// Locked again after an upload: it keeps its guest copy from then on.
     pub keep: bool,
+    /// D3DUSAGE_AUTOGENMIPMAP textures: the levels of the backends' texture, generated from
+    /// level 0 (the only one the program sees); 0 for others.
+    pub gen_levels: u32,
+    /// SetAutoGenFilterType's filter (D3DTEXF_LINEAR for AUTOGENMIPMAP textures).
+    pub autogen_filter: u32,
 }
 
 #[derive(Default)]
@@ -236,6 +241,9 @@ pub struct State {
     /// User clip planes (SetClipPlane): world space for fixed function, clip space for vertex
     /// shaders.
     pub clip_planes: [[f32; 4]; MAX_CLIP_PLANES],
+    /// AUTOGENMIPMAP textures whose level 0 was written since their mipmaps were generated:
+    /// generated when next bound for a draw (`flag_autogen`).
+    pub autogen_dirty: std::collections::HashSet<u32>,
     pub lights: HashMap<u32, ([u32; 26], bool)>,
     pub scissor: [i32; 4],
     pub palettes: HashMap<u32, [[u8; 4]; 256]>,
@@ -754,11 +762,8 @@ fn create_texture(
     pool: u32,
     faces: u32,
 ) -> u32 {
-    let levels = if levels == 0 {
-        full_chain(width, height, depth)
-    } else {
-        levels.min(full_chain(width, height, depth))
-    };
+    let autogen = usage & D3DUSAGE_AUTOGENMIPMAP != 0;
+    let (levels, gen_levels) = texture_levels(width, height, depth, levels, usage, format);
     let tex = create(
         ctx,
         kind,
@@ -769,6 +774,8 @@ fn create_texture(
             format,
             usage,
             pool,
+            gen_levels,
+            autogen_filter: if autogen { 2 } else { 0 },
             ..Default::default()
         },
     );
@@ -1160,6 +1167,111 @@ pub(crate) fn stream_freq(stream: u32, divider: u32) -> Option<u32> {
     Some(flags | (divider & 0x7f_ffff))
 }
 
+/// D3DUSAGE_AUTOGENMIPMAP.
+pub(crate) const D3DUSAGE_AUTOGENMIPMAP: u32 = 0x400;
+
+/// Whether mipmaps are generated for a format: the backends render a level from the one above
+/// with linear filtering, so the format must be a render target and filterable (CheckDeviceFormat
+/// answers D3DOK_NOAUTOGEN for the others, and their textures have one level, as in Wine).
+pub(crate) fn autogen_supported(format: u32) -> bool {
+    format_caps(format, backend::webgpu()).is_some_and(|c| c.render_target && c.filter)
+}
+
+/// A new texture's levels: those the program sees, and the generated chain's (0 if none).
+/// AUTOGENMIPMAP: one level the program sees; the backends' texture has the whole chain,
+/// generated, where the format allows (else one level, as Wine).
+// Wine: dlls/d3d9/texture.c d3d9_texture_init
+fn texture_levels(
+    width: u32,
+    height: u32,
+    depth: u32,
+    levels: u32,
+    usage: u32,
+    format: u32,
+) -> (u32, u32) {
+    let full = full_chain(width, height, depth);
+    if usage & D3DUSAGE_AUTOGENMIPMAP != 0 {
+        (1, if autogen_supported(format) { full } else { 0 })
+    } else if levels == 0 {
+        (full, 0)
+    } else {
+        (levels.min(full), 0)
+    }
+}
+
+/// CreateTexture's checks of D3DUSAGE_AUTOGENMIPMAP: not for volumes or system memory, and
+/// with 0 or 1 levels.
+// Wine: dlls/d3d9/texture.c d3d9_texture_init
+fn autogen_check(volume: bool, levels: u32, usage: u32, pool: u32) -> bool {
+    usage & D3DUSAGE_AUTOGENMIPMAP == 0 || (!volume && pool != 2 && levels <= 1)
+}
+
+/// Level 0 of an AUTOGENMIPMAP texture was written (by a lock, a copy, a fill, a clear or a
+/// draw into `surface`, or `surface` is the texture): its mipmaps are generated anew when it is
+/// next bound for a draw.
+// Wine: dlls/d3d9/texture.c d3d9_texture_flag_auto_gen_mipmap, dlls/d3d9/device.c
+// d3d9_rts_flag_auto_gen_mipmap and d3d9_generate_auto_mipmaps
+pub(crate) fn flag_autogen(st: &mut State, surface: u32) {
+    let Some(o) = st.objects.get(&surface) else {
+        return;
+    };
+    let tex = if o.parent != 0 { o.parent } else { surface };
+    if st.objects.get(&tex).is_some_and(|t| t.gen_levels > 1) {
+        st.autogen_dirty.insert(tex);
+    }
+}
+
+/// Generate the mipmaps of `tex` if level 0 changed since they were.
+// Wine: dlls/d3d9/texture.c d3d9_texture_gen_auto_mipmap
+pub(crate) fn gen_auto_mipmap(ctx: &Context, st: &mut State, tex: u32) {
+    if st.autogen_dirty.remove(&tex) {
+        backend::gen_mips(ctx, st, tex);
+    }
+}
+
+/// Before a draw: the mipmaps of the bound AUTOGENMIPMAP textures whose level 0 changed.
+// Wine: dlls/d3d9/device.c d3d9_generate_auto_mipmaps
+fn gen_auto_mipmaps(ctx: &Context, st: &mut State) {
+    if st.autogen_dirty.is_empty() {
+        return;
+    }
+    let bound: Vec<u32> = st.textures.values().copied().collect();
+    for t in bound {
+        gen_auto_mipmap(ctx, st, t);
+    }
+}
+
+/// SetAutoGenFilterType: D3DTEXF_NONE is an invalid call; others are kept (generation is
+/// linear whatever they say, as Wine's).
+// Wine: dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType
+fn set_autogen_filter(tex: u32, filter: u32) -> u32 {
+    if filter == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    let mut st = lock();
+    let Some(o) = st.objects.get_mut(&tex) else {
+        return D3DERR_INVALIDCALL;
+    };
+    if o.usage & D3DUSAGE_AUTOGENMIPMAP != 0 && filter != 2 {
+        crate::faked::faked!(
+            kind: "flag",
+            "d3d9",
+            "SetAutoGenFilterType other than D3DTEXF_LINEAR: mipmaps generated linear"
+        );
+    }
+    o.autogen_filter = filter;
+    S_OK
+}
+
+/// flag_autogen of the render targets (after a draw or a clear).
+fn flag_autogen_rts(st: &mut State) {
+    for rt in st.render_targets {
+        if rt != 0 {
+            flag_autogen(st, rt);
+        }
+    }
+}
+
 /// Mark a surface written in guest memory, all of it (LockRect marks only its rectangle).
 pub(crate) fn mark_dirty(o: &mut Object) {
     o.dirty = true;
@@ -1198,9 +1310,12 @@ fn union_rect(prev: Option<[u32; 4]>, next: Option<[u32; 4]>) -> Option<[u32; 4]
 
 /// UnlockRect of a surface (or a texture's level).
 fn unlock_rect(surface: u32) {
-    if let Some(o) = lock().objects.get_mut(&surface) {
+    let mut st = lock();
+    if let Some(o) = st.objects.get_mut(&surface) {
         o.locks = o.locks.saturating_sub(1);
     }
+    // Wine: dlls/d3d9/surface.c d3d9_surface_UnlockRect (d3d9_texture_flag_auto_gen_mipmap)
+    flag_autogen(&mut st, surface);
 }
 
 /// LockBox of a volume: D3DLOCKED_BOX { RowPitch, SlicePitch, pBits }.
@@ -1583,9 +1698,9 @@ fn check_format(
     if need.iter().any(|&(asked, has)| asked && !has) {
         return D3DERR_NOTAVAILABLE;
     }
-    // Mipmaps aren't generated (GenerateMipSubLevels does nothing): wined3d's answer when it
-    // can't.
-    if usage & AUTOGENMIPMAP != 0 {
+    // Mipmaps are generated for render target formats that filter (autogen_supported);
+    // others: wined3d's answer when it can't.
+    if usage & AUTOGENMIPMAP != 0 && !(c.render_target && c.filter) {
         return D3DOK_NOAUTOGEN;
     }
     S_OK
@@ -2673,6 +2788,9 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateTexture");
+        if !autogen_check(false, Levels, Usage, Pool) {
+            return D3DERR_INVALIDCALL;
+        }
         if !image_fits(Format, Width, Height, 1) {
             log::warn!("d3d9: CreateTexture: a size beyond memory");
             return D3DERR_INVALIDCALL;
@@ -2725,6 +2843,9 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateVolumeTexture");
+        if !autogen_check(true, Levels, Usage, Pool) {
+            return D3DERR_INVALIDCALL;
+        }
         if !image_fits(Format, Width, Height, Depth) {
             log::warn!("d3d9: CreateVolumeTexture: a size beyond memory");
             return D3DERR_INVALIDCALL;
@@ -2773,6 +2894,9 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateCubeTexture");
+        if !autogen_check(false, Levels, Usage, Pool) {
+            return D3DERR_INVALIDCALL;
+        }
         if !image_fits(Format, EdgeLength, EdgeLength, 1) {
             log::warn!("d3d9: CreateCubeTexture: a size beyond memory");
             return D3DERR_INVALIDCALL;
@@ -3018,9 +3142,11 @@ pub mod IDirect3DDevice9 {
             let v = ctx.memory[s + src_off..][..len as usize].to_vec();
             ctx.memory[d + dst_off..][..len as usize].copy_from_slice(&v);
         }
-        if let Some(o) = lock().objects.get_mut(&dst_surface) {
+        let mut st = lock();
+        if let Some(o) = st.objects.get_mut(&dst_surface) {
             mark_dirty(o);
         }
+        flag_autogen(&mut st, dst_surface);
         S_OK
     }
 
@@ -3057,6 +3183,8 @@ pub mod IDirect3DDevice9 {
                 mark_dirty(o);
             }
         }
+        // Wine: dlls/d3d9/device.c d3d9_device_UpdateTexture (d3d9_texture_flag_auto_gen_mipmap)
+        flag_autogen(&mut lock(), pDestinationTexture);
         S_OK
     }
 
@@ -3117,6 +3245,7 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         backend::stretch_rect(ctx, &mut st, src_surface, sr, dst_surface, dr, filter);
+        flag_autogen(&mut st, dst_surface);
         backend::dump_surface(ctx, &mut st, dst_surface, "stretch");
         S_OK
     }
@@ -3148,9 +3277,11 @@ pub mod IDirect3DDevice9 {
                     mark_dirty(o);
                 }
             }
+            flag_autogen(&mut st, surface);
             return S_OK;
         }
         backend::color_fill(ctx, &mut st, surface, r, color);
+        flag_autogen(&mut st, surface);
         backend::dump_surface(ctx, &mut st, surface, "fill");
         S_OK
     }
@@ -3325,6 +3456,7 @@ pub mod IDirect3DDevice9 {
             .collect();
         let mut st = lock();
         backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
+        flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "clear");
         S_OK
@@ -3936,7 +4068,9 @@ pub mod IDirect3DDevice9 {
             up: None,
             up_indices: None,
         };
+        gen_auto_mipmaps(ctx, &mut st);
         backend::draw(ctx, &mut st, &d);
+        flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
         S_OK
@@ -3965,7 +4099,9 @@ pub mod IDirect3DDevice9 {
             up: None,
             up_indices: None,
         };
+        gen_auto_mipmaps(ctx, &mut st);
         backend::draw(ctx, &mut st, &d);
+        flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
         S_OK
@@ -3992,7 +4128,9 @@ pub mod IDirect3DDevice9 {
             up: Some((data, stride)),
             up_indices: None,
         };
+        gen_auto_mipmaps(ctx, &mut st);
         backend::draw(ctx, &mut st, &d);
+        flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
         // As in Direct3D, the UP call leaves stream 0 and the indices unset.
@@ -4027,7 +4165,9 @@ pub mod IDirect3DDevice9 {
             up: Some((data, stride)),
             up_indices: Some((index_data, index_format)),
         };
+        gen_auto_mipmaps(ctx, &mut st);
         backend::draw(ctx, &mut st, &d);
+        flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
         let old = [
@@ -5800,22 +5940,25 @@ pub mod IDirect3DTexture9 {
 
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
     #[win32_derive::dllexport]
-    pub fn SetAutoGenFilterType(_ctx: &mut Context, _this: u32, _FilterType: u32) -> u32 {
+    pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
         note("IDirect3DTexture9::SetAutoGenFilterType");
-        S_OK
+        super::set_autogen_filter(this, FilterType)
     }
 
     /// D3DTEXTUREFILTERTYPE ()
     #[win32_derive::dllexport]
-    pub fn GetAutoGenFilterType(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetAutoGenFilterType(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::GetAutoGenFilterType");
-        2 // D3DTEXF_LINEAR
+        // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GetAutoGenFilterType
+        lock().objects.get(&this).map_or(0, |o| o.autogen_filter)
     }
 
     /// void ()
     #[win32_derive::dllexport]
-    pub fn GenerateMipSubLevels(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GenerateMipSubLevels(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::GenerateMipSubLevels");
+        // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GenerateMipSubLevels
+        super::gen_auto_mipmap(ctx, &mut lock(), this);
         0
     }
 
@@ -6049,22 +6192,25 @@ pub mod IDirect3DCubeTexture9 {
 
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
     #[win32_derive::dllexport]
-    pub fn SetAutoGenFilterType(_ctx: &mut Context, _this: u32, _FilterType: u32) -> u32 {
+    pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
         note("IDirect3DCubeTexture9::SetAutoGenFilterType");
-        S_OK
+        super::set_autogen_filter(this, FilterType)
     }
 
     /// D3DTEXTUREFILTERTYPE ()
     #[win32_derive::dllexport]
-    pub fn GetAutoGenFilterType(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetAutoGenFilterType(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::GetAutoGenFilterType");
-        2 // D3DTEXF_LINEAR
+        // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GetAutoGenFilterType
+        lock().objects.get(&this).map_or(0, |o| o.autogen_filter)
     }
 
     /// void ()
     #[win32_derive::dllexport]
-    pub fn GenerateMipSubLevels(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GenerateMipSubLevels(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::GenerateMipSubLevels");
+        // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GenerateMipSubLevels
+        super::gen_auto_mipmap(ctx, &mut lock(), this);
         0
     }
 
@@ -6293,14 +6439,16 @@ pub mod IDirect3DVolumeTexture9 {
     #[win32_derive::dllexport]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, _this: u32, _FilterType: u32) -> u32 {
         note("IDirect3DVolumeTexture9::SetAutoGenFilterType");
-        S_OK
+        // Wine: dlls/d3d9/texture.c d3d9_texture_3d_SetAutoGenFilterType (no autogen volumes)
+        D3DERR_INVALIDCALL
     }
 
     /// D3DTEXTUREFILTERTYPE ()
     #[win32_derive::dllexport]
     pub fn GetAutoGenFilterType(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GetAutoGenFilterType");
-        2 // D3DTEXF_LINEAR
+        // Wine: dlls/d3d9/texture.c d3d9_texture_3d_GetAutoGenFilterType
+        0 // D3DTEXF_NONE
     }
 
     /// void ()
@@ -6872,8 +7020,9 @@ mod format_check_tests {
             check(RENDERTARGET, VOLUMETEXTURE, A8R8G8B8),
             D3DERR_NOTAVAILABLE
         );
-        // Mipmaps aren't generated.
-        assert_eq!(check(AUTOGENMIPMAP, TEXTURE, A8R8G8B8), D3DOK_NOAUTOGEN);
+        // Mipmaps are generated for render target formats that filter, not for others.
+        assert_eq!(check(AUTOGENMIPMAP, TEXTURE, A8R8G8B8), S_OK);
+        assert_eq!(check(AUTOGENMIPMAP, TEXTURE, DXT1), D3DOK_NOAUTOGEN);
         assert_eq!(
             check(RENDERTARGET | AUTOGENMIPMAP, TEXTURE, L8),
             D3DERR_NOTAVAILABLE

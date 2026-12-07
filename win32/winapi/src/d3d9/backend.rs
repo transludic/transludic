@@ -969,7 +969,8 @@ impl Backend {
                 Some(Kind::VolumeTexture) => (TEXTURE_3D, o.children.len() as u32),
                 _ => (TEXTURE_2D, 1),
             };
-            let levels = levels.max(1);
+            // AUTOGENMIPMAP: the generated chain under the one level the program sees.
+            let levels = levels.max(o.gen_levels).max(1);
             // DXT as S3TC blocks: textures and cube textures whose top level is whole blocks
             // (WebGL, like Direct3D 9, wants level 0 in multiples of 4; levels below may be
             // smaller and are one block each). Volume textures and standalone surfaces (which
@@ -2737,6 +2738,27 @@ pub fn color_fill(
         true
     })
     .unwrap_or(false)
+}
+
+/// An AUTOGENMIPMAP texture's levels below 0, generated from it (glGenerateMipmap: a box
+/// filter, as wined3d's GL path).
+// Wine: dlls/wined3d/texture.c wined3d_texture_gl_generate_mipmaps (glGenerateMipmap)
+pub fn gen_mips(ctx: &Context, st: &mut State, tex: u32) {
+    with(ctx, |b| {
+        let Some(t) = b.texture(ctx, st, tex) else {
+            return;
+        };
+        if t.levels < 2 || t.gl.convert == format::Convert::Blocks {
+            return;
+        }
+        let (target, name) = (t.target, t.tex);
+        let gl = b.gl();
+        unsafe {
+            gl.active_texture(TEXTURE0 + UPLOAD_UNIT);
+            gl.bind_texture(target, Some(name));
+            gl.generate_mipmap(target);
+        }
+    });
 }
 
 /// IDirect3DDevice9::StretchRect between GL-backed surfaces.

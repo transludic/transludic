@@ -420,6 +420,17 @@ fn buffers_json(strides: &[u32], attrs: &[Attr], steps: u8) -> String {
     bufs
 }
 
+/// The blits that generate a `levels`-level chain of a `w`x`h` texture: per level from 1, the
+/// level above's size and its own.
+fn mip_chain(w: u32, h: u32, levels: u32) -> Vec<(u32, u32, u32, u32)> {
+    (1..levels)
+        .map(|l| {
+            let s = |v: u32, l: u32| (v >> l).max(1);
+            (s(w, l - 1), s(h, l - 1), s(w, l), s(h, l))
+        })
+        .collect()
+}
+
 /// Whether a draw is DrawIndexedPrimitive(UP): the draws SetStreamSourceFreq instances.
 fn indexed_draw(d: &Draw) -> bool {
     d.indexed.is_some() || d.up_indices.is_some()
@@ -679,7 +690,8 @@ impl Gpu {
             Some(Kind::VolumeTexture) => (2, o.children.len() as u32),
             _ => (0, 1),
         };
-        let levels = levels.max(1);
+        // AUTOGENMIPMAP: the generated chain under the one level the program sees.
+        let levels = levels.max(o.gen_levels).max(1);
         let render = o.usage & (super::D3DUSAGE_RENDERTARGET | super::D3DUSAGE_DEPTHSTENCIL) != 0
             || o.kind == Some(Kind::Surface);
         let whole_blocks = o.width % 4 == 0 && o.height % 4 == 0;
@@ -738,6 +750,7 @@ impl Gpu {
         if self.core.texarray
             && ty == 0
             && o.kind == Some(Kind::Texture)
+            && o.gen_levels == 0
             && !render
             && !is_depth
             && o.usage & 0x200 == 0
@@ -941,6 +954,54 @@ impl Gpu {
         );
         self.att_views.insert((owner, level, layer), v);
         Some((v, owner))
+    }
+
+    /// A view of one level and layer of `owner`'s texture (attachment views, cached).
+    fn level_view(&mut self, owner: u32, th: H, level: u32, layer: u32) -> H {
+        if let Some(&v) = self.att_views.get(&(owner, level, layer)) {
+            return v;
+        }
+        let v = self.core.rec.create(
+            K::View,
+            &format!(
+                r#"{{"tex":{th},"dim":"2d","mip":{level},"mips":1,"layer":{layer},"layers":1}}"#
+            ),
+        );
+        self.att_views.insert((owner, level, layer), v);
+        v
+    }
+
+    /// Generate an AUTOGENMIPMAP texture's levels 1.. from level 0: each level drawn from the
+    /// one above through the linear blit (a 2x2 box filter at half size, as wined3d's
+    /// D3DTEXF_LINEAR generation).
+    // Wine: dlls/wined3d/texture.c wined3d_texture_generate_mipmaps (blitter, linear filter)
+    fn gen_mips(&mut self, ctx: &Context, st: &mut State, tex: u32) {
+        let faces = if st
+            .objects
+            .get(&tex)
+            .is_some_and(|o| o.kind == Some(Kind::CubeTexture))
+        {
+            6
+        } else {
+            1
+        };
+        let Some(t) = self.texture(ctx, st, tex) else {
+            return;
+        };
+        if t.levels < 2 || t.block || t.ty == 2 {
+            return;
+        }
+        let (th, levels, base, w, h) = (t.h, t.levels, t.base, t.width, t.height);
+        self.core.used_tex.insert(th);
+        for face in 0..faces {
+            for (l, &(sw, sh, dw, dh)) in mip_chain(w, h, levels).iter().enumerate() {
+                let l = l as u32 + 1;
+                let sv = self.level_view(tex, th, l - 1, base + face);
+                let dv = self.level_view(tex, th, l, base + face);
+                self.core
+                    .emit(Op::Blit, &[sv, dv, 0, 0, sw, sh, 0, 0, dw, dh, 1]);
+            }
+        }
     }
 
     // ---- Passes.
@@ -2707,6 +2768,10 @@ impl Backend for WebGpu {
         .unwrap_or(false)
     }
 
+    fn gen_mips(ctx: &Context, st: &mut State, tex: u32) {
+        with(|g| g.gen_mips(ctx, st, tex));
+    }
+
     fn stretch_rect(
         ctx: &Context,
         st: &mut State,
@@ -3019,6 +3084,16 @@ mod tests {
         assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [0, 0, 64, 32], false).is_none());
         assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 8, 6], false).is_none());
         assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 65, 6], false).is_none());
+    }
+
+    /// The generated chain's blits: each level from the one above, halved down to 1x1.
+    #[test]
+    fn mip_chain_sizes() {
+        assert_eq!(
+            mip_chain(8, 2, 4),
+            vec![(8, 2, 4, 1), (4, 1, 2, 1), (2, 1, 1, 1)]
+        );
+        assert!(mip_chain(8, 8, 1).is_empty());
     }
 
     /// An INSTANCEDATA stream's buffer steps per instance in the pipeline's JSON; others don't.
