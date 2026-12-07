@@ -41,7 +41,10 @@ function isolated(response) {
   headers.set("Cross-Origin-Embedder-Policy", "require-corp");
   headers.set("Cross-Origin-Opener-Policy", "same-origin");
   headers.set("Cross-Origin-Resource-Policy", response.type === "cors" ? "cross-origin" : "same-origin");
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  // (A 304, 204 or 205 has no body, and a Response given one throws: WebKit revalidates a worker
+  // script it loaded before, the program's second worker from the same URL, and gets a 304.)
+  const body = [204, 205, 304].includes(response.status) ? null : response.body;
+  return new Response(body, { status: response.status, statusText: response.statusText, headers });
 }
 
 async function answer(request) {
