@@ -252,6 +252,101 @@ fn depth_range(minz: u32, maxz: u32) -> (f32, f32) {
     (minz, maxz)
 }
 
+/// The inverse of a 4x4 matrix (Direct3D's row-major layout, as `transforms` holds it), None
+/// when it is singular.
+fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
+    let m: [f64; 16] = m.map(|v| v as f64);
+    let mut inv = [0f64; 16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
+        + m[9] * m[7] * m[14]
+        + m[13] * m[6] * m[11]
+        - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
+        - m[8] * m[7] * m[14]
+        - m[12] * m[6] * m[11]
+        + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15]
+        + m[8] * m[7] * m[13]
+        + m[12] * m[5] * m[11]
+        - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14]
+        - m[8] * m[6] * m[13]
+        - m[12] * m[5] * m[10]
+        + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15]
+        - m[9] * m[3] * m[14]
+        - m[13] * m[2] * m[11]
+        + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15]
+        + m[8] * m[3] * m[14]
+        + m[12] * m[2] * m[11]
+        - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15]
+        - m[8] * m[3] * m[13]
+        - m[12] * m[1] * m[11]
+        + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14]
+        + m[8] * m[2] * m[13]
+        + m[12] * m[1] * m[10]
+        - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15]
+        + m[5] * m[3] * m[14]
+        + m[13] * m[2] * m[7]
+        - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15]
+        - m[4] * m[3] * m[14]
+        - m[12] * m[2] * m[7]
+        + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15]
+        + m[4] * m[3] * m[13]
+        + m[12] * m[1] * m[7]
+        - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14]
+        - m[4] * m[2] * m[13]
+        - m[12] * m[1] * m[6]
+        + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11]
+        - m[5] * m[3] * m[10]
+        - m[9] * m[2] * m[7]
+        + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11]
+        + m[4] * m[3] * m[10]
+        + m[8] * m[2] * m[7]
+        - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11]
+        - m[4] * m[3] * m[9]
+        - m[8] * m[1] * m[7]
+        + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10]
+        + m[4] * m[2] * m[9]
+        + m[8] * m[1] * m[6]
+        - m[8] * m[2] * m[5];
+    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if det.abs() < 1e-30 {
+        return None;
+    }
+    Some(inv.map(|v| (v / det) as f32))
+}
+
+fn transpose(m: &[f32; 16]) -> [f32; 16] {
+    let mut t = [0.0; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            t[c * 4 + r] = m[r * 4 + c];
+        }
+    }
+    t
+}
+
+/// Row vector `v` times matrix `m` (Direct3D's convention: v' = v M).
+fn transform4(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
+    let mut o = [0.0; 4];
+    for (c, oc) in o.iter_mut().enumerate() {
+        *oc = (0..4).map(|r| v[r] * m[r * 4 + c]).sum();
+    }
+    o
+}
+
 /// The first vertex a direct draw reads: an indexed draw's base vertex `start` (which may be
 /// negative) plus its lowest index `first`; a plain draw's `first`.
 fn first_vertex(start: i32, first: u64, indexed: bool) -> u64 {
@@ -1324,6 +1419,13 @@ impl Gpu {
                 .clone(),
             _ => fvf_elements(st.fvf).0,
         };
+        // User clip planes enabled (D3DRS_CLIPPING and D3DRS_CLIPPLANEENABLE).
+        // Wine: dlls/wined3d/stateblock.c wined3d_device_apply_stateblock (WINED3D_RS_CLIPPING)
+        let clip_mask = if st.render_states[rs::CLIPPING] != 0 {
+            (st.render_states[rs::CLIPPLANEENABLE] & 0x3f) as u8
+        } else {
+            0
+        };
         let vs_obj = st
             .objects
             .get(&st.vertex_shader)
@@ -1335,7 +1437,7 @@ impl Gpu {
             .filter(|o| o.kind == Some(Kind::PixelShader) && !o.blob.is_empty())
             .map(|_| st.pixel_shader);
         // Attribute locations: (location, element).
-        let (vs_key, locations): (ModKey, Vec<(u32, Element)>) = match vs_obj {
+        let (mut vs_key, locations): (ModKey, Vec<(u32, Element)>) = match vs_obj {
             Some(obj) => {
                 let dcls = self
                     .vs_dcls
@@ -1368,10 +1470,13 @@ impl Gpu {
                 for n in 0..4 {
                     key.fixups[n] = self.stage_fixup(st, wgsl::VERTEX_SAMPLER_SLOT as usize + n);
                 }
+                key.clip = clip_mask;
                 (ModKey::Vs(obj, key), locs)
             }
             None => {
-                let k = gl::Backend::ffp_vs_key(st, &elems);
+                let mut k = gl::Backend::ffp_vs_key(st, &elems);
+                // Pretransformed vertices aren't clipped by user planes.
+                k.clip = if k.rhw { 0 } else { clip_mask };
                 let mut inp = ffp_wgsl::Inputs::default();
                 let mut locs = Vec::new();
                 for e in &elems {
@@ -1440,6 +1545,39 @@ impl Gpu {
         };
         let Some(vm) = self.module(st, vs_key) else {
             return;
+        };
+        // The extra interpolators: a vs_3_0's links and the clip distances share LINKS
+        // locations; past them, the clip planes are left out.
+        if let ModKey::Vs(o, mut k) = vs_key
+            && k.clip != 0
+            && vm.links.iter().filter(|&&c| c != 0).count() + wgsl::clip_vec4s(k.clip) > wgsl::LINKS
+        {
+            crate::faked::faked!(
+                "d3d9",
+                "user clip planes with a vs_3_0 using every extra interpolator: not clipped"
+            );
+            k.clip = 0;
+            vs_key = ModKey::Vs(o, k);
+        }
+        let Some(vm) = self.module(st, vs_key) else {
+            return;
+        };
+        // The clip distance interpolators the pixel stage tests.
+        let clip = match vs_key {
+            ModKey::Vs(_, k) => wgsl::clip_vec4s(k.clip) as u8,
+            ModKey::FfpVs(k, _) => wgsl::clip_vec4s(k.clip) as u8,
+            _ => 0,
+        };
+        let ps_key = match ps_key {
+            ModKey::Ps(o, mut k) => {
+                k.clip = clip;
+                ModKey::Ps(o, k)
+            }
+            ModKey::FfpPs(mut k) => {
+                k.clip = clip;
+                ModKey::FfpPs(k)
+            }
+            k => k,
         };
         let (vs_h, vs_size, vs_layout, vs_samplers, vs_tex_types, vs_links) = (
             vm.h,
@@ -1942,7 +2080,13 @@ impl Gpu {
         b[0] = f4(self.posfix);
         let r = &st.render_states;
         match key {
-            ModKey::Vs(..) => {
+            ModKey::Vs(_, k) => {
+                // User clip planes, as they are (clip space), after the position fixup.
+                if k.clip != 0 {
+                    for (n, p) in st.clip_planes.iter().enumerate() {
+                        b[1 + n] = f4(*p);
+                    }
+                }
                 let n = (l.consts as usize).min(st.vs_const_f.len());
                 for (k, c) in st.vs_const_f[..n].iter().enumerate() {
                     b[l.c as usize + k] = c.map(f32::to_bits);
@@ -2000,6 +2144,15 @@ impl Gpu {
                 b[vs::MAT_POWER as usize] = f4([m[16], 0.0, 0.0, 0.0]);
                 b[vs::AMBIENT as usize] = f4(gl::color(r[rs::AMBIENT]));
                 b[vs::FOG as usize] = f4(fog_param(st));
+                // User clip planes in eye space: (V⁻¹)ᵀ c, so that dot(c', V M p) = dot(c, M p).
+                // Wine: dlls/wined3d/stateblock.c wined3d_device_apply_stateblock (clip planes
+                // of the fixed-function pipeline)
+                if k.clip != 0 && size >= vs::CLIP_SIZE {
+                    let it = transpose(&invert(&view).unwrap_or(ident));
+                    for (n, p) in st.clip_planes.iter().enumerate() {
+                        b[(vs::CLIP as usize) + n] = f4(transform4(&it, *p));
+                    }
+                }
                 b[vs::POINTSIZE as usize] = [
                     r[rs::POINTSIZE],
                     r[rs::POINTSIZE_MIN],
@@ -2619,6 +2772,29 @@ mod tests {
         assert_eq!(r(-1.0, 2.0), (0.0, 1.0));
         let (lo, hi) = r(f32::NAN, f32::NAN);
         assert!(lo <= hi && (0.0..=1.0).contains(&lo) && (0.0..=1.0).contains(&hi));
+    }
+
+    /// Fixed-function clip planes go to eye space by the inverse transpose of the view: the
+    /// distance of an eye-space point to the moved plane is the world-space one.
+    #[test]
+    fn clip_plane_to_eye_space() {
+        // A view that translates by (0, 0, 5) and scales x by 2.
+        let mut view = [0.0f32; 16];
+        (view[0], view[5], view[10], view[15]) = (2.0, 1.0, 1.0, 1.0);
+        view[14] = 5.0;
+        let inv = invert(&view).unwrap();
+        let id = super::super::IDENTITY;
+        let prod = super::gl::mat_mul(&view, &inv);
+        for i in 0..16 {
+            assert!((prod[i] - id[i]).abs() < 1e-6, "{prod:?}");
+        }
+        assert!(invert(&[0.0; 16]).is_none());
+        let plane = [1.0, 2.0, 3.0, -4.0];
+        let world = [0.5, -1.0, 2.0, 1.0];
+        let eye = transform4(&view, world);
+        let eplane = transform4(&transpose(&inv), plane);
+        let dot = |a: [f32; 4], b: [f32; 4]| (0..4).map(|i| a[i] * b[i]).sum::<f32>();
+        assert!((dot(eplane, eye) - dot(plane, world)).abs() < 1e-5);
     }
 
     /// A negative base vertex reads from base + lowest index, not from the lowest index alone.

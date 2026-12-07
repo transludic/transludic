@@ -102,15 +102,64 @@ pub fn sm3_links(sh: &Shader) -> [u16; LINKS] {
     links
 }
 
-/// VOUT (VOUT_GL in GL mode) with `n` extra interpolators.
-fn vout(n: usize, gl: bool) -> String {
+/// VOUT (VOUT_GL in GL mode) with `n` extra interpolators `g0..` and `clip` clip distance
+/// ones `cd0..` after them (the extra locations, 12-14, are LINKS in all).
+pub fn vout(n: usize, clip: usize, gl: bool) -> String {
     let mut s = (if gl { VOUT_GL } else { VOUT }).to_string();
-    if n > 0 {
+    if n + clip > 0 {
         s.truncate(s.len() - "};\n".len());
         for k in 0..n {
             let _ = writeln!(s, "    @location({}) g{k}: vec4f,", 12 + k);
         }
+        for k in 0..clip {
+            let _ = writeln!(s, "    @location({}) cd{k}: vec4f,", 12 + n + k);
+        }
         s.push_str("};\n");
+    }
+    s
+}
+
+/// User clip planes: the vec4 interpolators the distances of the enabled planes (bit per plane,
+/// D3DRS_CLIPPLANEENABLE) take, planes 0-3 in `cd0`, 4-5 in `cd1`.
+pub fn clip_vec4s(mask: u8) -> usize {
+    if mask & 0x30 != 0 {
+        2
+    } else if mask & 0x0f != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// The vertex stage's clip distance writes: `o.cd<k>` from `pos` (a vec4f) and the planes at
+/// `plane(n)` (a vec4f expression); a disabled plane's distance is 1 (never clipped).
+// Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue (gl_ClipDistance[i] =
+// dot(gl_Position, clip_planes[i]))
+pub fn clip_distances(mask: u8, pos: &str, plane: impl Fn(u32) -> String) -> String {
+    let mut s = String::new();
+    for k in 0..clip_vec4s(mask) {
+        let d: Vec<String> = (0..4)
+            .map(|c| {
+                let n = 4 * k as u32 + c;
+                if n < 6 && mask & (1 << n) != 0 {
+                    format!("dot({}, {pos})", plane(n))
+                } else {
+                    "1.0".to_string()
+                }
+            })
+            .collect();
+        let _ = writeln!(s, "    o.cd{k} = vec4f({});", d.join(", "));
+    }
+    s
+}
+
+/// The pixel stage's user clip test: a fragment whose interpolated distance to an enabled plane
+/// is negative is discarded (Direct3D clips the primitive there; WebGPU's clip_distances
+/// feature isn't assumed).
+pub fn clip_discard(clip: u8) -> String {
+    let mut s = String::new();
+    for k in 0..clip {
+        let _ = writeln!(s, "    if (any(vin.cd{k} < vec4f(0.0))) {{ discard; }}");
     }
     s
 }
@@ -227,6 +276,9 @@ pub struct VsKey {
     /// Vertex texture samplers s0-s3 (D3DVERTEXTEXTURESAMPLER0-3): their textures' fixup codes
     /// (`fixup`).
     pub fixups: [u8; 4],
+    /// User clip planes enabled (bit per plane, D3DRS_CLIPPLANEENABLE): their distances from
+    /// oPos (clip space), the planes in the block's header after the position fixup.
+    pub clip: u8,
 }
 
 /// The bind group slot of vertex texture sampler 0 (D3DVERTEXTEXTURESAMPLER0): vertex sampler N
@@ -1352,11 +1404,22 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
     } else {
         Vec::new()
     };
-    let l = layout(&g, 1 + missing.len() as u32);
+    // The header: the position fixup, GL's missing inputs, then the user clip planes.
+    let clip_row = 1 + missing.len() as u32;
+    let clip_rows = if key.clip != 0 {
+        super::MAX_CLIP_PLANES as u32
+    } else {
+        0
+    };
+    let l = layout(&g, clip_row + clip_rows);
     let links = sm3_links(sh);
     let mut s = String::new();
     s.push_str(BINDINGS);
-    s.push_str(&vout(links.iter().filter(|&&c| c != 0).count(), gl));
+    s.push_str(&vout(
+        links.iter().filter(|&&c| c != 0).count(),
+        clip_vec4s(key.clip),
+        gl,
+    ));
     s.push_str(HELPERS);
     s.push_str(if gl { GL_POS } else { FIXUP });
     s.push_str(DID);
@@ -1448,6 +1511,9 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
         }
         s.push_str("    o.fog = oFog.x;\n");
     }
+    s.push_str(&clip_distances(key.clip, "oPos", |n| {
+        format!("D[vb + {}u]", clip_row + n)
+    }));
     if gl {
         s.push_str("    o.pos = gl_pos(oPos, D[vb]);\n    return o;\n}\n");
     } else {
@@ -1523,7 +1589,11 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
     } else {
         [0; LINKS]
     };
-    s.push_str(&vout(links.iter().filter(|&&c| c != 0).count(), gl));
+    s.push_str(&vout(
+        links.iter().filter(|&&c| c != 0).count(),
+        key.clip as usize,
+        gl,
+    ));
     s.push_str(HELPERS);
     texture_decls(&mut s, g.samplers, &g.ps_key.tex_types, &g.ps_key.fixups);
     let depth = g.writes_depth;
@@ -1555,6 +1625,7 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
         "@location(0) vec4f {\n"
     });
     s.push_str("    let pb = HD[vin.did].y;\n");
+    s.push_str(&clip_discard(key.clip));
     s.push_str(&bases(&l, "pb"));
     s.push_str(PS_INPUTS);
     s.push_str(&locals(&g, "pc"));
@@ -1620,7 +1691,7 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::glsl::tests::{ps11, vs11};
     use super::super::shader;
     use super::super::shader::parse;
@@ -1684,6 +1755,7 @@ mod tests {
                         color_inputs: 0,
                         kinds: [0; 16],
                         fixups: [0; 4],
+                        clip: 0,
                     };
                     save(&format!("{name}-vs"), &vertex(&sh, key).unwrap().wgsl);
                     key.present = 1;
@@ -2161,6 +2233,90 @@ mod tests {
         // No extra interpolators: VOUT as it was.
         let plain = pixel(&ps, PsKey::default()).unwrap();
         assert!(!plain.wgsl.contains("g0"), "{}", plain.wgsl);
+    }
+
+    /// User clip planes: the vertex stage writes the enabled planes' distances from oPos (the
+    /// planes after the position fixup in its block, a disabled one 1.0), the pixel stage
+    /// discards where one is negative; both declare the same interface.
+    #[test]
+    fn user_clip_planes() {
+        use asm::*;
+        let vs = parse(&shader(
+            VS3,
+            &[
+                dcl(0, 0, dst(reg::INPUT, 0, 15)),
+                dcl(0, 0, dst(reg::TEXCRDOUT, 0, 15)),
+                ins(
+                    op::MOV,
+                    0,
+                    &[dst(reg::TEXCRDOUT, 0, 15), src(reg::INPUT, 0)],
+                ),
+                ins(op::MOV, 0, &[dst(reg::TEXCRDOUT, 0, 1), src(reg::CONST, 0)]),
+            ],
+        ))
+        .unwrap();
+        let key = VsKey {
+            present: 1,
+            clip: 0b10_0001,
+            ..Default::default()
+        };
+        let vt = vertex(&vs, key).unwrap();
+        validate(&vt.wgsl);
+        let g = &vt.wgsl;
+        assert!(
+            g.contains("o.cd0 = vec4f(dot(D[vb + 1u], oPos), 1.0, 1.0, 1.0);"),
+            "{g}"
+        );
+        assert!(
+            g.contains("o.cd1 = vec4f(1.0, dot(D[vb + 6u], oPos), 1.0, 1.0);"),
+            "{g}"
+        );
+        // The constants come after the 6 plane rows.
+        assert_eq!(vt.layout.c, 7);
+        assert!(g.contains("let cb = vb + 7u;"), "{g}");
+        let ps = parse(&shader(
+            PS3,
+            &[ins(
+                op::MOV,
+                0,
+                &[dst(reg::COLOROUT, 0, 15), src(reg::CONST, 0)],
+            )],
+        ))
+        .unwrap();
+        let pt = pixel(
+            &ps,
+            PsKey {
+                clip: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        validate(&pt.wgsl);
+        assert!(
+            pt.wgsl
+                .contains("if (any(vin.cd1 < vec4f(0.0))) { discard; }"),
+            "{}",
+            pt.wgsl
+        );
+        let st = |w: &str| {
+            w[w.find("struct VOut").unwrap()..]
+                .split("};")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(st(&vt.wgsl), st(&pt.wgsl));
+        // Without planes: as before.
+        let plain = vertex(
+            &vs,
+            VsKey {
+                present: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!plain.wgsl.contains("cd0"));
+        assert_eq!(plain.layout.c, 1);
     }
 
     #[test]

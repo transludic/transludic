@@ -229,6 +229,9 @@ pub struct State {
     pub ps_const_b: Vec<u32>,
     /// D3DMATERIAL9, and D3DLIGHT9s with their enable flags.
     pub material: [f32; 17],
+    /// User clip planes (SetClipPlane): world space for fixed function, clip space for vertex
+    /// shaders.
+    pub clip_planes: [[f32; 4]; MAX_CLIP_PLANES],
     pub lights: HashMap<u32, ([u32; 26], bool)>,
     pub scissor: [i32; 4],
     pub palettes: HashMap<u32, [[u8; 4]; 256]>,
@@ -258,6 +261,9 @@ pub struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// MaxUserClipPlanes on the WebGPU backend (wgpu: interpolated distances and a discard).
+pub const MAX_CLIP_PLANES: usize = 6;
 
 /// THESEUS_D3D9_TRACE=<frame>: log every device call (with its arguments) of that frame and
 /// the next.
@@ -458,6 +464,7 @@ pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height:
     st.vs_const_b = vec![0; 16];
     st.ps_const_b = vec![0; 16];
     st.material = [0.0; 17];
+    st.clip_planes = [[0.0; 4]; MAX_CLIP_PLANES];
     st.lights.clear();
     st.scissor = [0, 0, width as i32, height as i32];
     st.viewport = [0, 0, width, height, 0, 1.0f32.to_bits()];
@@ -1557,7 +1564,12 @@ fn device_caps(ctx: &mut Context, caps: u32) {
     c[38] = 8; // MaxSimultaneousTextures
     c[39] = 0x17b; // VertexProcessingCaps: TEXGEN, MATERIALSOURCE7, DIRECTIONAL/POSITIONALLIGHTS, LOCALVIEWER, TWEENING, TEXGEN_SPHEREMAP
     c[40] = 8; // MaxActiveLights
-    c[41] = 6; // MaxUserClipPlanes
+    // User clip planes: the WebGPU backend's (wgpu, wgsl.rs CLIP); the GL backend has none.
+    c[41] = if backend::webgpu() {
+        MAX_CLIP_PLANES as u32
+    } else {
+        0
+    }; // MaxUserClipPlanes
     c[42] = 4; // MaxVertexBlendMatrices
     c[43] = 0; // MaxVertexBlendMatrixIndex
     c[44] = f(64.0); // MaxPointSize
@@ -3398,32 +3410,44 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (DWORD index; const float *plane)
     #[win32_derive::dllexport]
-    pub fn SetClipPlane(_ctx: &mut Context, _this: u32, _index: u32, _plane: u32) -> u32 {
+    pub fn SetClipPlane(ctx: &mut Context, _this: u32, index: u32, plane: u32) -> u32 {
         note("IDirect3DDevice9::SetClipPlane");
         if super::tracing() {
-            log::info!(
-                "trace IDirect3DDevice9::SetClipPlane index={:#x} plane={:#x}",
-                _index,
-                _plane
+            log::info!("trace IDirect3DDevice9::SetClipPlane index={index:#x} plane={plane:#x}");
+        }
+        // (A null pointer, which Wine would read through: D3DERR_INVALIDCALL.)
+        if plane == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        // Wine: dlls/d3d9/device.c d3d9_device_SetClipPlane (index clamped to the last plane)
+        let p = ctx.memory.read::<[f32; 4]>(plane);
+        lock().clip_planes[(index as usize).min(MAX_CLIP_PLANES - 1)] = p;
+        if !backend::webgpu() {
+            crate::faked::faked!(
+                "d3d9",
+                "SetClipPlane: user clip planes not applied (GL backend)"
             );
         }
-        // MaxUserClipPlanes says 6, but the planes aren't applied yet.
-        crate::faked::faked!("d3d9", "SetClipPlane: user clip planes not applied");
         S_OK
     }
 
     /// HRESULT (DWORD Index; float* pPlane)
     #[win32_derive::dllexport]
-    pub fn GetClipPlane(ctx: &mut Context, _this: u32, _Index: u32, pPlane: u32) -> u32 {
+    pub fn GetClipPlane(ctx: &mut Context, _this: u32, Index: u32, pPlane: u32) -> u32 {
         note("IDirect3DDevice9::GetClipPlane");
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::GetClipPlane Index={:#x} pPlane={:#x}",
-                _Index,
+                Index,
                 pPlane
             );
         }
-        ctx.memory[pPlane..][..16].fill(0);
+        if pPlane == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        // Wine: dlls/d3d9/device.c d3d9_device_GetClipPlane
+        let p = lock().clip_planes[(Index as usize).min(MAX_CLIP_PLANES - 1)];
+        ctx.memory.write::<[f32; 4]>(pPlane, p);
         S_OK
     }
 

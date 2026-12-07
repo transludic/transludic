@@ -121,7 +121,9 @@ pub mod rs {
     pub const STENCILMASK: usize = 58;
     pub const STENCILWRITEMASK: usize = 59;
     pub const TEXTUREFACTOR: usize = 60;
+    pub const CLIPPING: usize = 136;
     pub const LIGHTING: usize = 137;
+    pub const CLIPPLANEENABLE: usize = 152;
     pub const AMBIENT: usize = 139;
     pub const FOGVERTEXMODE: usize = 140;
     pub const COLORVERTEX: usize = 141;
