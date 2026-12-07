@@ -325,6 +325,8 @@ pub fn LoadLibraryW(ctx: &mut Context, lpLibFileName: Ptr<u16>) -> HMODULE {
     load_library(ctx, &filename)
 }
 
+// Wine: dlls/kernelbase/loader.c LoadLibraryA (LoadLibraryExW: a missing DLL also sets
+// ERROR_MOD_NOT_FOUND; here only the null and the warning)
 #[win32_derive::dllexport]
 pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
     let filename = ctx.memory.read_str(lpLibFileName.addr);
@@ -347,6 +349,8 @@ pub fn FreeLibrary(_ctx: &mut Context, _hLibModule: HMODULE) -> bool {
     true
 }
 
+// Wine: dlls/kernelbase/loader.c GetProcAddress (an ordinal is a name pointer below 0x10000
+// there, IS_INTRESOURCE; a missing name sets ERROR_PROC_NOT_FOUND)
 #[win32_derive::dllexport]
 pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) -> u32 {
     // A name below 0x1000 is really an ordinal, per the API's convention.
