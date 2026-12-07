@@ -64,6 +64,19 @@ class RingPlayer extends AudioWorkletProcessor {
     // The program closed the stream (closeAudio): play no more, and let the node go.
     this.stopped = false;
     this.port.onmessage = () => { this.stopped = true; };
+    // ?audiotap: the frames this player outputs, posted to the page in blocks (lossless).
+    this.tap = options.processorOptions.tap ? { l: new Float32Array(8192), r: new Float32Array(8192), n: 0 } : undefined;
+  }
+  tapOut(out, n) {
+    const t = this.tap;
+    for (let i = 0; i < n; i++) {
+      t.l[t.n] = out[0][i];
+      t.r[t.n] = (out[1] ?? out[0])[i];
+      if (++t.n === t.l.length) {
+        this.port.postMessage({ tap: [t.l, t.r] }, [t.l.buffer, t.r.buffer]);
+        t.l = new Float32Array(8192); t.r = new Float32Array(8192); t.n = 0;
+      }
+    }
   }
   starve(out, n) {
     // Silence for want of data: a decay from the last sample out (not a step), and the episode
@@ -160,6 +173,7 @@ class RingPlayer extends AudioWorkletProcessor {
       this.stats.frames += n;
       if (peak > 1 / 256) this.stats.audible += n;
     }
+    if (this.tap) this.tapOut(out, n);
     if (currentTime - this.lastReport >= 1) {
       this.lastReport = currentTime;
       this.port.postMessage(this.stats);
@@ -268,9 +282,12 @@ export async function openAudio(
   const node = new AudioWorkletNode(c, "ring-player", {
     numberOfInputs: 0,
     outputChannelCount: [2],
-    processorOptions: { memory: buffer, counters: countersAddr, data, size, rate, channels, fade: FADE },
+    processorOptions: { memory: buffer, counters: countersAddr, data, size, rate, channels, fade: FADE, tap: TAP },
   });
-  node.port.onmessage = (e) => Object.assign(audioStats, e.data);
+  node.port.onmessage = (e) => {
+    if (e.data.tap) return tapped.push(e.data.tap);
+    Object.assign(audioStats, e.data);
+  };
   node.onprocessorerror = () => report("audio: the player stopped with an error");
   node.connect(c.destination);
   recordAudio(c, node);
@@ -284,6 +301,27 @@ export async function openAudio(
   (globalThis as any).audioContext = c; // for tests (tools/dx_web.mjs)
 }
 
+/** ?audiotap (tools): every frame the players output, as they output it (after resampling and
+ * fading; silence where they starved), lossless. `globalThis.__audioTap(from)` returns the
+ * blocks of 8192 frames from block `from` on, as base64 of 16-bit stereo PCM at the context's
+ * rate (all players' blocks in arrival order: a program normally has one stream). */
+const TAP = new URLSearchParams(location.search).has("audiotap");
+const tapped: [Float32Array, Float32Array][] = [];
+(globalThis as any).__audioTap = (from = 0) => {
+  const blocks = tapped.slice(from);
+  const pcm = new Int16Array(blocks.length * 8192 * 2);
+  let k = 0;
+  for (const [l, r] of blocks) {
+    for (let i = 0; i < l.length; i++) {
+      pcm[k++] = Math.max(-32768, Math.min(32767, Math.round(l[i]! * 32768)));
+      pcm[k++] = Math.max(-32768, Math.min(32767, Math.round(r[i]! * 32768)));
+    }
+  }
+  const bytes = new Uint8Array(pcm.buffer);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return { blocks: blocks.length, rate: ctx?.sampleRate ?? 44100, b64: btoa(bin) };
+};
 /** ?audiorec (tools): the program's sound as it plays, recorded from its first stream (a
  * MediaRecorder on the context; muted output still records); `globalThis.__audioRec()` stops it
  * and returns a data URL (audio/webm). */
