@@ -224,6 +224,9 @@ static SCAN: Mutex<Option<Scan>> = Mutex::new(None);
 /// one relaxed store each per call, only with the bots on.
 const CALL_SLOTS: usize = 1024;
 struct CallSlot {
+    /// The thread's exit code + 1 once it ended (0: running), from kernel32's thread_ended
+    /// (its handle object may be gone by the time `threads` asks).
+    ended: AtomicU64,
     name: AtomicUsize,
     ret: std::sync::atomic::AtomicU32,
     inside: AtomicBool,
@@ -232,6 +235,7 @@ struct CallSlot {
 }
 static CALLS: [CallSlot; CALL_SLOTS] = [const {
     CallSlot {
+        ended: AtomicU64::new(0),
         name: AtomicUsize::new(0),
         ret: std::sync::atomic::AtomicU32::new(0),
         inside: AtomicBool::new(false),
@@ -253,6 +257,13 @@ pub fn note_call(thread: u32, name: &'static &'static str, ret: u32) {
     s.calls.fetch_add(1, Ordering::Relaxed);
     s.vms
         .store(host::vclock::elapsed_ns() / 1_000_000, Ordering::Relaxed);
+}
+
+/// A guest thread ended (kernel32 thread_ended).
+pub fn note_exit(thread: u32, code: u32) {
+    if let Some(s) = CALLS.get(thread as usize) {
+        s.ended.store(code as u64 + 1, Ordering::Relaxed);
+    }
 }
 
 /// The builtin `note_call` noted returned.
@@ -287,7 +298,9 @@ fn threads_json() -> String {
             unsafe { *(p as *const &'static str) }
         };
         let inside = s.inside.load(Ordering::Relaxed);
+        let ended = s.ended.load(Ordering::Relaxed);
         let state = match obj {
+            _ if ended > 0 => format!("ended {}", ended - 1),
             Some((Some(code), _)) => format!("ended {code}"),
             Some((None, n)) if n > 0 => format!("suspended {n}"),
             _ if inside => "in call".to_string(),
