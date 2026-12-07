@@ -516,3 +516,26 @@ fn no_hand_over_with_df_set() {
     assert_eq!(ctx.cpu.regs.esi, DATA - 1, "copied backward");
     assert_eq!(&ctx.memory[DATA + 0x10..][..4], &[1, 2, 3, 4]);
 }
+
+/// tzcnt: trailing zeros; the operand's width (CF set) for a 0 source; a 16-bit destination
+/// keeps the register's upper half.
+#[test]
+fn tzcnt() {
+    let _serial = serial();
+    let code: &[u8] = &[
+        0xb9, 0x00, 0x01, 0x00, 0x00, // mov ecx, 0x100
+        0xf3, 0x0f, 0xbc, 0xc1, // tzcnt eax, ecx
+        0x31, 0xd2, // xor edx, edx
+        0xf3, 0x0f, 0xbc, 0xda, // tzcnt ebx, edx
+        0xbf, 0xff, 0xff, 0xff, 0xff, // mov edi, -1
+        0x66, 0xbe, 0x00, 0x00, // mov si, 0
+        0x66, 0xf3, 0x0f, 0xbc, 0xfe, // tzcnt di, si
+        0xc3, // ret
+    ];
+    let mut ctx = context(code);
+    run_code(&mut ctx);
+    let r = &ctx.cpu.regs;
+    assert_eq!((r.eax, r.ebx, r.edi), (8, 32, 0xffff_0010));
+    assert!(ctx.cpu.flags.contains(crate::flags::Flags::CF));
+    assert!(!ctx.cpu.flags.contains(crate::flags::Flags::ZF));
+}
