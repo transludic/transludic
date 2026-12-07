@@ -68,9 +68,16 @@ impl<'a> CodeGen<'a> {
             // present, its state loaded): 0x0033, the value Linux's UMIP emulation also returns.
             // A 32-bit register gets all of CR0, with paging (PG) and write protection (WP)
             // as Windows sets them: 0x80010033. A 16-bit register keeps its upper half.
+            // DOS programs run in real mode: PE clear (0x0032), and so no paging (PG, WP) in
+            // all of CR0 either.
             Smsw => {
                 let size = op_size(instr, 0);
-                let v: u32 = if size == 16 { 0x0033 } else { 0x8001_0033 };
+                let real_mode = matches!(self.module, crate::Module::DOS(_));
+                let v: u32 = match (real_mode, size == 16) {
+                    (true, _) => 0x0032,
+                    (false, true) => 0x0033,
+                    (false, false) => 0x8001_0033,
+                };
                 self.line(self.set_op(instr, 0, format!("{v:#x}u{size}")));
             }
             // SSE2's non-temporal store from a general register: a plain one.
