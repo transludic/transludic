@@ -575,6 +575,11 @@ pub fn IsZoomed(_ctx: &mut Context, _hWnd: HWND) -> bool {
 
 #[win32_derive::dllexport]
 pub fn GetWindowRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
+    if hWnd.to_raw() == super::DESKTOP_HWND {
+        return lpRect
+            .write(&mut ctx.memory, super::desktop_rect())
+            .is_some();
+    }
     let Some(rect) = with_window(hWnd, |w| w.rect) else {
         return false;
     };
