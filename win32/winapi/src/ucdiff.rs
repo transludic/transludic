@@ -213,6 +213,8 @@ struct Case {
     /// st(0) first, as f64 bits
     fpu: Vec<u64>,
     xmm: [u128; 8],
+    /// mm0-7 (kept apart from the x87 stack here; the reference aliases them).
+    mm: Option<[u64; 8]>,
     mem: Vec<(u32, Vec<u8>)>,
 }
 
@@ -256,6 +258,13 @@ fn parse_cases(text: &str) -> Vec<Case> {
                 for k in 0..8 {
                     c.xmm[k] = u128::from_str_radix(w[1 + k], 16).unwrap_or(0);
                 }
+            }
+            Some("mm") => {
+                let mut mm = [0u64; 8];
+                for (k, v) in mm.iter_mut().enumerate() {
+                    *v = w.get(1 + k).map_or(0, |v| hex(v));
+                }
+                c.mm = Some(mm);
             }
             Some("m") => c.mem.push((hex(w[1]) as u32, unhex(w[2]))),
             Some("end") => cases.push(std::mem::take(&mut c)),
@@ -344,6 +353,9 @@ fn run_case(ctx: &mut Context, c: &Case, fd: i32, guest_len: usize) {
     }
     #[cfg(feature = "x64")]
     ctx.cpu64.xmm[..8].copy_from_slice(&c.xmm);
+    let mm = c.mm.unwrap_or_default();
+    let x = &mut ctx.cpu.mmx;
+    [x.mm0, x.mm1, x.mm2, x.mm3, x.mm4, x.mm5, x.mm6, x.mm7] = mm.map(runtime::m64);
     prepare(ctx);
     // Writes from here on are the run's.
     let _ = std::fs::write("/proc/self/clear_refs", "4");
@@ -368,6 +380,12 @@ fn run_case(ctx: &mut Context, c: &Case, fd: i32, guest_len: usize) {
     let _ = write!(out, "f {:x}", f.control);
     for k in 0..(8 - f.st_top.min(8)) {
         let _ = write!(out, " {:x}", f.get(k).to_bits());
+    }
+    out.push('\n');
+    let x = &ctx.cpu.mmx;
+    out.push_str("mm");
+    for v in [x.mm0, x.mm1, x.mm2, x.mm3, x.mm4, x.mm5, x.mm6, x.mm7] {
+        let _ = write!(out, " {:x}", runtime::m64_to_u64(v));
     }
     out.push('\n');
     #[cfg(feature = "x64")]
