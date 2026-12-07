@@ -1363,9 +1363,9 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (IDirectDrawPalette *palette)
-    #[win32_derive::dllexport]
     // Wine: dlls/ddraw/surface.c ddraw_surface_set_palette (the primary's palette is the
     // screen's: wined3d_swapchain_set_palette, then the front buffer shown again).
+    #[win32_derive::dllexport]
     pub fn SetPalette(ctx: &mut Context, this: u32, palette: u32) -> u32 {
         note("IDirectDrawSurface4::SetPalette");
         let primary = {
