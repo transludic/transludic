@@ -6,8 +6,19 @@ rustflags = ["-C", "link-args=-rdynamic", "-C", "llvm-args=-enable-dfa-jump-thre
 # Translated functions are `loop { match pc }` state machines: LLVM's DFA jump threading turns
 # `pc = <constant>` followed by the dispatch into a direct branch (Deus Ex +11% natively;
 # bench pal_span 4.0 -> 2.3 ns). Off by default in LLVM.
+#
+# -fixup-byte-word-insts=false: LLVM 21's X86FixupBWInsts pass miscompiles a byte load into a
+# subregister whose register is known zero above the word (`mov ax, m16; mov al, m8` after
+# `xor eax, eax` became `movzx eax, byte ptr`, dropping ah: StarCraft's 0x41ba20, found by
+# tools/difftest; test: runtime registers::tests::byte_load_into_al_keeps_ah, --release).
+# The pass only avoids partial-register stalls. x86 hosts only; wasm doesn't have it.
+# The IR is right (it keeps ah); the backend isn't: .cargo/llvm-fixupbw.ll reproduces it with
+# llc (commands there). Present in LLVM 18.1.3, 21.1.8 (rustc 1.94.1) and 23.1.6 (nightly 1.102).
+# Upstream: llvm/llvm-project#238220 (the coalescer/rewriter mark the byte load `implicit-def $rax`
+# with no use, and this pass trusts it). The flag mitigates our pattern, not that wrong mark.
+# Remove the flag once #238220 is fixed and llc gets that file right without it.
 [build]
-rustflags = ["-C", "llvm-args=-enable-dfa-jump-thread"]
+rustflags = ["-C", "llvm-args=-enable-dfa-jump-thread", "-C", "llvm-args=-fixup-byte-word-insts=false"]
 
 [target.wasm32-unknown-unknown]
 # Fixed-width SIMD (all current browsers): MMX ops map onto it (runtime/src/ops/mmx.rs).
