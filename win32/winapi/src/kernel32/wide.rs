@@ -111,10 +111,14 @@ pub fn CreateFileW(
     dwDesiredAccess: u32,
     _dwShareMode: u32,
     _lpSecurityAttributes: Ptr<()>,
-    dwCreationDisposition: CreationDisposition,
+    dwCreationDisposition: Result<CreationDisposition, u32>,
     _dwFlagsAndAttributes: u32,
     _hTemplateFile: u32,
 ) -> crate::HANDLE {
+    let Ok(dwCreationDisposition) = dwCreationDisposition else {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return crate::HANDLE::invalid();
+    };
     let name = wstr(ctx, lpFileName);
     create_file(&name, dwDesiredAccess, dwCreationDisposition)
 }

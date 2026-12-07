@@ -289,10 +289,14 @@ pub fn CreateFileA(
     dwDesiredAccess: u32,
     _dwShareMode: u32,
     _lpSecurityAttributes: Ptr<()>,
-    dwCreationDisposition: CreationDisposition,
+    dwCreationDisposition: Result<CreationDisposition, u32>,
     _dwFlagsAndAttributes: u32,
     _hTemplateFile: u32,
 ) -> crate::HANDLE {
+    let Ok(dwCreationDisposition) = dwCreationDisposition else {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return crate::HANDLE::invalid();
+    };
     let name = ctx.memory.read_str(lpFileName.addr);
     create_file(&name, dwDesiredAccess, dwCreationDisposition)
 }
@@ -529,8 +533,12 @@ pub fn SetFilePointer(
     hFile: crate::HANDLE,
     lDistanceToMove: i32,
     lpDistanceToMoveHigh: Ptr<i32>,
-    dwMoveMethod: MoveMethod,
+    dwMoveMethod: Result<MoveMethod, u32>,
 ) -> u32 {
+    let Ok(dwMoveMethod) = dwMoveMethod else {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return INVALID_SET_FILE_POINTER;
+    };
     let distance = if lpDistanceToMoveHigh.addr != 0 {
         let high = lpDistanceToMoveHigh.read(&ctx.memory).unwrap();
         ((high as i64) << 32) | (lDistanceToMove as u32 as i64)
@@ -968,3 +976,7 @@ pub fn UnlockFile(
 ) -> bool {
     true
 }
+
+#[cfg(test)]
+#[path = "file_edge_tests.rs"]
+mod edge_tests;
