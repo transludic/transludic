@@ -411,6 +411,12 @@ export class ProgramFiles {
     return this.have.has(name) || this.mem.has(name);
   }
 
+  /** Whether the chunks of `entry` from `offset` to `end` are all here (stored or in memory). */
+  private chunksHere(entry: Entry, offset: number, end: number): boolean {
+    for (let n = Math.floor(offset / CHUNK); n <= Math.floor((end - 1) / CHUNK); n++) if (!this.here(entry, n)) return false;
+    return true;
+  }
+
   /** Take a working set (`<tree>-workset.json`): its first set is fetched now, in parallel with
    * the program's start; the others by the fill. */
   useWorkset(ws: Workset) {
@@ -579,7 +585,7 @@ export class ProgramFiles {
     for (const [path, entry] of this.index) {
       if (!entry.hash || this.written.has(path)) continue;
       if (here.get(entry.hash) === entry.size || this.mem.has(entry.hash)) continue;
-      if (entry.size < CHUNKED || this.noRange) {
+      if (entry.size < CHUNKED) {
         jobs.push({ path, entry, n: -1, set: -1 });
         continue;
       }
@@ -593,7 +599,9 @@ export class ProgramFiles {
         }
       }
       if (!missing.length) continue;
-      if (!this.chunksOnly.has(path) && missing.length > 1 && entry.size <= WHOLE_MAX && (this.wire.get(path) ?? entry.size) <= bytes) jobs.push({ path, entry, n: -1, set: -1 });
+      // (Without Range requests, its missing chunks come with the whole file.)
+      if (this.noRange) jobs.push({ path, entry, n: -1, set: -1 });
+      else if (!this.chunksOnly.has(path) && missing.length > 1 && entry.size <= WHOLE_MAX && (this.wire.get(path) ?? entry.size) <= bytes) jobs.push({ path, entry, n: -1, set: -1 });
       else for (const n of missing) jobs.push({ path, entry, n, set: -1 });
     }
     // Small files first: many games read a few of them when a level starts.
@@ -681,7 +689,8 @@ export class ProgramFiles {
       const { path, entry } = job;
       let n = job.n;
       // Its whole file for a piece of a file fetched whole (the working set says it's cheaper).
-      if (n >= 0 && (this.noRange || (this.wholeFirst.has(path) && !this.chunksOnly.has(path)))) n = -1;
+      // (Not for a chunk that's here: the whole file would be fetched for nothing, or fail offline.)
+      if (n >= 0 && !this.here(entry, n) && (this.noRange || (this.wholeFirst.has(path) && !this.chunksOnly.has(path)))) n = -1;
       if (this.here(entry, n) || this.storing.has(this.pieceName(entry, n))) {
         await this.storing.get(this.pieceName(entry, n));
         return;
@@ -788,7 +797,8 @@ export class ProgramFiles {
     else for (let n = Math.floor(offset / CHUNK); n <= Math.floor((end - 1) / CHUNK); n++) this.touch(path, n);
     // Whole: here, on its way, or to fetch (a small file, or one cheaper whole).
     if (await this.readLocal(entry.hash, entry.size, into, offset, wait)) return true;
-    if (!chunked || this.noRange || (this.wholeFirst.has(path) && !this.chunksOnly.has(path))) {
+    // (Not when the chunks read are all here: a file read in chunks before, offline now.)
+    if (!chunked || ((this.noRange || (this.wholeFirst.has(path) && !this.chunksOnly.has(path))) && !this.chunksHere(entry, offset, end))) {
       const queued = this.inSet(entry);
       if (queued) this.promote(queued);
       const pending = this.inflight.get(entry.hash);

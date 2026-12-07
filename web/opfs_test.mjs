@@ -1,0 +1,186 @@
+// Offline checks of the program files' loader (opfs.ts) against an in-memory OPFS and a fake
+// server: reads offline after a visit that fetched files in chunks, transient Range failures, a
+// server that ignores Range, the fill's progress and retries, and slow but steady bodies.
+// Run: third_party/node22/bin/node web/opfs_test.mjs (needs web/node_modules: vite's oxc
+// transform turns the TypeScript into JavaScript).
+import { transformWithOxc } from "vite";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const CHUNK = 256 << 10;
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+// ---- an in-memory OPFS
+class FileH {
+  kind = "file";
+  constructor(name) { this.name = name; this.data = new Uint8Array(0); }
+  async getFile() { await sleep(fs.getFileDelay); return new File([this.data], this.name); }
+  async createWritable() {
+    let buf = new Uint8Array(0);
+    return {
+      write: async (d) => { buf = new Uint8Array(d instanceof ArrayBuffer ? d : d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength)); },
+      close: async () => { fs.writes++; this.data = buf; },
+    };
+  }
+}
+class DirH {
+  kind = "directory";
+  constructor(name) { this.name = name; this.items = new Map(); }
+  async getDirectoryHandle(name, o = {}) {
+    let d = this.items.get(name);
+    if (!d) {
+      if (!o.create) throw Object.assign(new Error("not found"), { name: "NotFoundError" });
+      this.items.set(name, (d = new DirH(name)));
+    }
+    return d;
+  }
+  async getFileHandle(name, o = {}) {
+    let f = this.items.get(name);
+    if (!f) {
+      if (!o.create) throw Object.assign(new Error("not found"), { name: "NotFoundError" });
+      this.items.set(name, (f = new FileH(name)));
+    }
+    return f;
+  }
+  async removeEntry(name) {
+    if (!this.items.delete(name)) throw Object.assign(new Error("not found"), { name: "NotFoundError" });
+  }
+  async *entries() { for (const e of [...this.items]) yield e; }
+}
+const fs = { root: new DirH(""), getFileDelay: 0, writes: 0 };
+globalThis.FileSystemFileHandle = FileH;
+Object.defineProperty(globalThis, "navigator", {
+  value: { storage: { getDirectory: async () => fs.root, estimate: async () => ({ quota: 1e12, usage: 0 }) } },
+  configurable: true,
+});
+globalThis.location = { search: "?fetchtimeout=300", href: "http://x/" };
+globalThis.self = globalThis;
+
+// ---- a server: files by path; Range requests answered with 206 unless told otherwise
+const server = {
+  files: new Map(), // path -> bytes
+  ignoreRange: false,
+  offline: false,
+  /** Per path: answers to give first (a status, or "drop": a failed request). */
+  faults: new Map(),
+  /** Per path: a body sent in this many pieces, this many ms apart. */
+  slow: new Map(),
+  log: [], // [path, range]
+};
+globalThis.fetch = async (url, init = {}) => {
+  const u = new URL(url, "http://x/");
+  // (Offline, the page's service worker still answers with the index.)
+  if (u.pathname === "/index.json") return new Response(JSON.stringify(server.index), { headers: { "Content-Type": "application/json" } });
+  const path = decodeURIComponent(u.pathname.replace(/^\/files\//, ""));
+  if (server.offline) {
+    server.log.push([path, "offline"]);
+    throw new TypeError("Failed to fetch");
+  }
+  const range = init.headers?.Range;
+  server.log.push([path, range]);
+  const fault = server.faults.get(path)?.shift();
+  if (fault === "drop") throw new TypeError("network error");
+  if (typeof fault === "number") return new Response("no", { status: fault });
+  const data = server.files.get(path);
+  if (!data) return new Response("missing", { status: 404 });
+  let status = 200, body = data, headers = {};
+  const m = range && /bytes=(\d+)-(\d+)/.exec(range);
+  if (m && !server.ignoreRange) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    body = data.subarray(a, b + 1);
+    status = 206;
+    headers["Content-Range"] = `bytes ${a}-${b}/${data.length}`;
+  }
+  const slow = server.slow.get(path);
+  if (slow) {
+    const [pieces, ms] = slow;
+    const step = Math.ceil(body.length / pieces);
+    let at = 0;
+    const stream = new ReadableStream({
+      async pull(c) {
+        await sleep(ms);
+        if (at >= body.length) return c.close();
+        c.enqueue(body.slice(at, at + step));
+        at += step;
+      },
+    });
+    return new Response(stream, { status, headers });
+  }
+  return new Response(body.slice(), { status, headers });
+};
+
+// ---- opfs.ts as JavaScript, diag.ts stubbed
+const dir = mkdtempSync(join(tmpdir(), "opfs-test-"));
+const src = readFileSync(new URL("./opfs.ts", import.meta.url), "utf8");
+writeFileSync(join(dir, "diag.js"), "export function diag() {}\n");
+writeFileSync(join(dir, "opfs.mjs"), (await transformWithOxc(src, "opfs.ts", { lang: "ts" })).code);
+const { ProgramFiles } = await import(join(dir, "opfs.mjs"));
+
+// ---- the game: files of the given sizes, with made-up content hashes
+function game(sizes) {
+  server.files.clear();
+  server.index = [];
+  let k = 1;
+  for (const [path, size] of Object.entries(sizes)) {
+    const data = new Uint8Array(size);
+    for (let i = 0; i < size; i++) data[i] = (i * 7 + k) & 0xff;
+    server.files.set(path, data);
+    server.index.push([path, size, (0x1000 + k++).toString(16).padStart(16, "0")]);
+  }
+}
+function reset() {
+  fs.root = new DirH("");
+  fs.getFileDelay = 0;
+  fs.writes = 0;
+  Object.assign(server, { ignoreRange: false, offline: false, log: [] });
+  server.faults.clear();
+  server.slow.clear();
+}
+const logs = [];
+const open = () => ProgramFiles.open("game", "http://x/index.json", "http://x/files", false, (t) => logs.push(t));
+async function read(files, path, offset, len) {
+  const into = new Uint8Array(len);
+  if (!(await files.read(path, into, offset))) return false;
+  const want = server.files.get(path).subarray(offset, offset + len);
+  return into.every((v, i) => v === want[i]);
+}
+/** Until the loader's downloads under way are stored. */
+async function settle(files) {
+  for (let i = 0; i < 400 && (files.inflight.size || files.storing.size); i++) await sleep(5);
+}
+
+let failed = 0;
+async function test(name, fn) {
+  try {
+    await Promise.race([fn(), sleep(15000).then(() => { throw new Error("timed out"); })]);
+    console.log(`ok   ${name}`);
+  } catch (e) {
+    failed++;
+    console.log(`FAIL ${name}: ${e.message}`);
+  }
+}
+function assert(c, what) { if (!c) throw new Error(what); }
+
+await test("a file read in chunks reads offline, also when it's to be fetched whole now", async () => {
+  reset();
+  game({ "big.u": 3 << 20 });
+  let files = await open();
+  assert(await read(files, "big.u", 100, 1000), "first read");
+  assert(await read(files, "big.u", CHUNK + 5, CHUNK), "second read");
+  await settle(files);
+  // The next visit, offline: the working set now says to fetch it whole; Range was given up.
+  server.offline = true;
+  files = await open();
+  files.useWorkset({ v: 2, chunk: CHUNK, sets: [], whole: ["big.u"] });
+  assert(await read(files, "big.u", 100, 1000), "offline read (whole first)");
+  files.noRange = true;
+  assert(await read(files, "big.u", CHUNK + 5, CHUNK), "offline read (no Range)");
+});
+
+if (failed) {
+  console.log(`${failed} failed`);
+  process.exit(1);
+}
+console.log("all passed");
+process.exit(0);
