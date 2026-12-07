@@ -334,3 +334,28 @@ fn ds3d_bad_arguments() {
         lock().buffers.remove(&this);
     });
 }
+
+/// With tracing (or the bots) on, Unlock reads the regions it's handed: pointers and lengths
+/// past the guest memory, or adding up past 4 GB, are skipped instead of panicking; Play's and
+/// Release's counters saturate.
+#[test]
+fn unlock_traced_garbage_regions() {
+    in_own_process(
+        concat!(module_path!(), "::unlock_traced_garbage_regions"),
+        || {
+            unsafe { std::env::set_var("THESEUS_DSOUND_TRACE", "1") };
+            let mut ctx = context();
+            init();
+            let end = ctx.memory.bytes.len() as u32;
+            let this = 0x7000_0001;
+            lock().buffers.insert(this, buffer(4096, 2, 16));
+            for (p, n) in [(end - 2, 16), (u32::MAX, 2), (DATA, u32::MAX), (0, 5)] {
+                IDirectSoundBuffer::Unlock(&mut ctx, this, p, n, p, n);
+            }
+            lock().buffers.get_mut(&this).unwrap().plays_total = u32::MAX;
+            IDirectSoundBuffer::Play(&mut ctx, this, 0, 0, 0);
+            assert_eq!(lock().buffers[&this].plays_total, u32::MAX);
+            IDirectSoundBuffer::Release(&mut ctx, this);
+        },
+    );
+}

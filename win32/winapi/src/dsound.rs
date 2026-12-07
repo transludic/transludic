@@ -914,6 +914,13 @@ fn buffer_json(id: u32, b: &Buffer, released: bool) -> String {
     )
 }
 
+/// The virtual clock's time in ms (a buffer's creation, the bots' reports).
+fn vclock_ms() -> u64 {
+    host::vclock::elapsed_ns()
+        .checked_div(1_000_000)
+        .unwrap_or(0)
+}
+
 /// The test bots' `audio` command (bot.rs): every live buffer, and those released since the
 /// last report. Counters are totals since each buffer's creation (the controller diffs them);
 /// `hash` is the FNV-1a hash of the first 256 KiB written to it (see `Written`).
@@ -1330,7 +1337,7 @@ pub mod IDirectSound {
                 trace: Trace::default(),
                 written: Written::default(),
                 plays_total: 0,
-                created_ms: host::vclock::elapsed_ns() / 1_000_000,
+                created_ms: vclock_ms(),
                 ds3d: desc
                     .dwFlags
                     .contains(DSBCAPS_FLAGS::CTRL3D)
@@ -1368,6 +1375,7 @@ pub mod IDirectSound {
         DS_OK
     }
 
+    // Wine: dlls/dsound/dsound.c DirectSoundDevice_DuplicateSoundBuffer
     #[win32_derive::dllexport]
     pub fn DuplicateSoundBuffer(
         ctx: &mut Context,
@@ -1401,7 +1409,7 @@ pub mod IDirectSound {
             // The same samples: what was written to the original (and its hash).
             written: original.written,
             plays_total: 0,
-            created_ms: host::vclock::elapsed_ns() / 1_000_000,
+            created_ms: vclock_ms(),
             ds3d: original.ds3d.clone(),
             gains3d: original.gains3d,
         };
@@ -1501,6 +1509,7 @@ pub mod IDirectSoundBuffer {
         }
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         let mut state = lock();
@@ -1512,11 +1521,13 @@ pub mod IDirectSoundBuffer {
         }
         if let Some(buffer) = state.buffers.remove(&this) {
             if crate::bot::on() {
-                let mut released = RELEASED.lock().unwrap();
+                let mut released = RELEASED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if released.0.len() < 256 {
                     released.0.push(buffer_json(this, &buffer, true));
                 } else {
-                    released.1 += 1;
+                    released.1 = released.1.saturating_add(1);
                 }
             }
             if tracing() && buffer.size > 32 {
@@ -1762,6 +1773,7 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Unlock
     #[win32_derive::dllexport]
     pub fn Unlock(
         ctx: &mut Context,
@@ -1779,8 +1791,8 @@ pub mod IDirectSoundBuffer {
                     // the program's pointers are only read when in range.
                     let mem = &ctx.memory.bytes[..];
                     let (p, n) = (p as usize, n as usize);
-                    if p != 0 && n != 0 && p.checked_add(n).is_some_and(|e| e <= mem.len()) {
-                        let data = &mem[p..][..n];
+                    let data = p.checked_add(n).and_then(|e| mem.get(p..e));
+                    if let Some(data) = data.filter(|_| p != 0 && n != 0) {
                         b.trace.unlocked_nonzero += data
                             .chunks_exact(2)
                             .filter(|c| c[0] != 0 || c[1] != 0)
@@ -1788,7 +1800,11 @@ pub mod IDirectSoundBuffer {
                         b.written.add(data);
                     }
                 }
-                b.trace.unlocked_bytes += (dwAudioBytes1 + dwAudioBytes2) as u64;
+                b.trace.unlocked_bytes = b
+                    .trace
+                    .unlocked_bytes
+                    .saturating_add(dwAudioBytes1 as u64)
+                    .saturating_add(dwAudioBytes2 as u64);
             }
         }
         // Lock exposed the buffer's real memory, so the app's writes are
@@ -1809,6 +1825,7 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play
     #[win32_derive::dllexport]
     pub fn Play(
         _ctx: &mut Context,
@@ -1827,7 +1844,7 @@ pub mod IDirectSoundBuffer {
         // stopped exactly at its end has nothing left to resume, so start it
         // over instead of playing nothing.
         buffer.trace.plays += 1;
-        buffer.plays_total += 1;
+        buffer.plays_total = buffer.plays_total.saturating_add(1);
         if tracing() && buffer.size > 32 {
             let (size, rate, flags, was) = (
                 buffer.size,
