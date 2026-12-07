@@ -115,8 +115,9 @@ const RING_BYTES: usize = 1 << 18;
 
 pub struct AudioStream {
     ring: &'static Ring,
-    /// The drain while nothing plays, and whether the page was playing at the last look.
-    idle: Mutex<(host::Drain, bool)>,
+    /// The ring's queue while the page plays it, a wall-clock drain while it doesn't
+    /// (host::RingQueue, switched by the page's `running` flag).
+    queue: Mutex<host::RingQueue>,
     spec: host::AudioSpec,
     /// Bytes put_data couldn't fit in the ring: since the last report, in all, and when that
     /// report was (real ms).
@@ -136,30 +137,30 @@ impl AudioStream {
 
     pub fn queued_bytes(&self) -> u32 {
         let ring = self.ring;
-        let mut idle = self.idle.lock().unwrap();
-        if ring.running.load(Ordering::Acquire) != 0 {
-            idle.1 = true;
-            return ring
-                .write
-                .load(Ordering::Relaxed)
-                .wrapping_sub(ring.read.load(Ordering::Acquire));
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let (queued, switched) = queue.queued(
+            ring.running.load(Ordering::Acquire) != 0,
+            ring.read.load(Ordering::Acquire),
+            ring.write.load(Ordering::Relaxed),
+            host::host().time(),
+        );
+        match switched {
+            Some(true) => log::warn!("audio: the page's audio plays again: the ring's queue"),
+            Some(false) => {
+                log::warn!("audio: the page's audio stopped: the queue drains by the clock")
+            }
+            None => {}
         }
-        if idle.1 {
-            // Stopped: what was waiting in the ring won't play.
-            idle.1 = false;
-            idle.0 = host::Drain::new(self.spec);
-        }
-        idle.0.queued(host::host().time())
+        queued
     }
 
     pub fn put_data(&self, data: &[u8]) {
         let ring = self.ring;
         if ring.running.load(Ordering::Acquire) == 0 {
-            self.idle
+            self.queue
                 .lock()
-                .unwrap()
-                .0
-                .put(host::host().time(), data.len());
+                .unwrap_or_else(|e| e.into_inner())
+                .put_idle(host::host().time(), data.len());
             return;
         }
         let write = ring.write.load(Ordering::Relaxed);
@@ -264,7 +265,7 @@ impl Host {
         self.chan.lock().unwrap().audio_open(ring, spec);
         AudioStream {
             ring,
-            idle: Mutex::new((host::Drain::new(spec), false)),
+            queue: Mutex::new(host::RingQueue::new(spec)),
             spec,
             dropped: Mutex::new((0, 0, f64::NEG_INFINITY)),
         }
