@@ -212,13 +212,12 @@ export class WebGPUPlayer {
   /** Coalesced buffer writes: per GPUBuffer, the range and its parts (views of wasm memory, valid
    * until this run ends). */
   private writes = new Map<any, { start: number; end: number; parts: Uint8Array[] }>();
-  /** Discarded buffers' storage, free again after the next submit; buffers' descriptors. */
+  /** Discarded buffers' storage, free again after the next submit, by descriptor (a buffer's
+   * own: `__desc`, which names its Direct3D object), until the buffer is destroyed. (A bind group
+   * keeps the textures it reads as `__texs`.) */
   private pool = new Map<string, any[]>();
   private retired: [string, any][] = [];
-  private bufDesc = new Map<any, string>();
   private destroyAfterSubmit: any[] = [];
-  /** Per bind group: the textures it reads. */
-  private groupTextures = new Map<any, any[]>();
   private aux: any;
   private auxData = new Float32Array(AUX_BYTES / 4);
   private auxCount = 0;
@@ -312,6 +311,7 @@ export class WebGPUPlayer {
               }
               const o = this.objs[u[p]!];
               if (o && (o.destroy)) this.destroyAfterSubmit.push(o);
+              if (o?.__desc) this.dropSpares(o.__desc);
               this.objs[u[p]!] = null;
               if (o) this.unshadow(o);
               break;
@@ -338,7 +338,7 @@ export class WebGPUPlayer {
               const h = u[p]!;
               const old = this.objs[h];
               if (old && this.used.has(old)) {
-                const desc = this.bufDesc.get(old)!;
+                const desc = old.__desc;
                 this.retired.push([desc, old]);
                 const free = this.pool.get(desc);
                 const fresh = free?.pop() ?? this.newBuffer(desc);
@@ -514,10 +514,24 @@ export class WebGPUPlayer {
     return false;
   }
 
+  /** A buffer destroyed: its spare storage (Discard) goes too, after the submit (a retired one
+   * may still be used by it). Kept, a game's buffers' spares added up for good. */
+  private dropSpares(desc: string) {
+    const spare = this.pool.get(desc);
+    if (spare) this.destroyAfterSubmit.push(...spare);
+    this.pool.delete(desc);
+    const keep: [string, any][] = [];
+    for (const r of this.retired) {
+      if (r[0] === desc) this.destroyAfterSubmit.push(r[1]);
+      else keep.push(r);
+    }
+    this.retired = keep;
+  }
+
   private newBuffer(desc: string) {
     const d = JSON.parse(desc);
     const b = this.device.createBuffer({ size: d.size, usage: d.usage, label: d.label });
-    this.bufDesc.set(b, desc);
+    b.__desc = desc;
     this.allocated += d.size;
     this.made[0]!++;
     if (d.size >= 16 << 20) this.log(`WebGPU: buffer ${d.label} ${d.size >> 20} MB (${this.allocated >> 20} MB made)`);
@@ -716,7 +730,7 @@ export class WebGPUPlayer {
             return { binding: e[0], resource: r };
           }),
         });
-        this.groupTextures.set(o, texs);
+        o.__texs = texs;
         break;
       }
       case 9: { // buffer
@@ -764,7 +778,7 @@ export class WebGPUPlayer {
   }
 
   private useGroup(bg: any) {
-    for (const t of this.groupTextures.get(bg) ?? []) this.used.add(t);
+    for (const t of bg.__texs ?? []) this.used.add(t);
   }
 
   /** Open a pass on the targets, if none is: false when there are none. */

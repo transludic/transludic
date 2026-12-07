@@ -230,6 +230,23 @@ await test("an op that throws is skipped, and the rest of the buffer runs", () =
   assert(logs.some((l) => l.includes("boom")) && reported.length === 1, "reported");
 });
 
+await test("a destroyed buffer's spare storage (Discard) is destroyed with it", () => {
+  const { memory, dev, player } = setup();
+  const r = targets(scene(new Rec(), 1), [11]).op(Op.SetPipeline, 3);
+  r.create(21, 9, { size: 16, usage: 32, label: "d3d9 0x1234" });
+  // Discarded while the frame uses it, a few times a frame.
+  for (let frame = 0; frame < 3; frame++) {
+    for (let k = 0; k < 4; k++) r.op(34, 0, 21, 0).op(Op.Draw, 3, 1, 0, 0).op(Op.Discard, 21);
+    r.op(Op.Submit);
+  }
+  r.op(Op.Destroy, 21).op(Op.Submit);
+  play(player, memory, r);
+  const bufs = dev.buffers.filter((b) => b.label === "d3d9 0x1234");
+  assert(bufs.length >= 2, `spares made (${bufs.length})`);
+  assert(bufs.every((b) => b.destroyed), `${bufs.filter((b) => !b.destroyed).length} of ${bufs.length} left`);
+  assert(player.pool.size === 0, "pool empty");
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);
