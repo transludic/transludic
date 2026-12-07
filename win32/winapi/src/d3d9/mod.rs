@@ -1801,7 +1801,9 @@ pub mod IDirect3D9 {
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
         drop(state);
         backend::init(ctx.thread_id, pp[0], pp[1]);
-        // The page can now tell this program of a lost device (DEVICE_STATE).
+        // The page can now tell this program of a lost device (DEVICE_STATE). Wine:
+        // dlls/d3d9/directx.c d3d9_CreateDevice: the device is calloc'd, so it starts in
+        // D3D9_DEVICE_STATE_OK (0, d3d9_private.h), as DEVICE_STATE does.
         host::host().word("d3d9Device", &DEVICE_STATE);
         ctx.memory.write::<u32>(ppReturnedDeviceInterface, device);
         S_OK
@@ -2297,6 +2299,7 @@ pub mod IDirect3DDevice9 {
     ) -> u32 {
         note("IDirect3DDevice9::Present");
         crate::memstat::tick(ctx);
+        // Wine: dlls/d3d9/device.c d3d9_device_Present: D3DERR_DEVICELOST unless the device state is OK.
         if let Some(hr) = present_lost(ctx) {
             return hr;
         }
@@ -4556,6 +4559,7 @@ pub mod IDirect3DSwapChain9 {
     ) -> u32 {
         note("IDirect3DSwapChain9::Present");
         crate::memstat::tick(ctx);
+        // Wine: dlls/d3d9/swapchain.c d3d9_swapchain_Present: D3DERR_DEVICELOST unless the device state is OK.
         if let Some(hr) = present_lost(ctx) {
             return hr;
         }
