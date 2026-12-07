@@ -10,8 +10,8 @@ use crate::{
 #[derive(zerocopy::FromBytes, zerocopy::Immutable, zerocopy::IntoBytes)]
 pub struct NT_TIB {
     ExceptionList: u32,
-    StackBase: u32,
-    StackLimit: u32,
+    pub(crate) StackBase: u32,
+    pub(crate) StackLimit: u32,
     SubSystemTib: u32,
     FiberData: u32,
     ArbitraryUserPointer: u32,
