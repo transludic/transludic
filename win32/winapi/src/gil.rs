@@ -700,7 +700,11 @@ fn others_queued() -> bool {
 
 fn acquire() {
     loop {
-        acquire_turn();
+        if parallel() {
+            plock::lock();
+        } else {
+            acquire_turn();
+        }
         // A thread another one suspended (SuspendThread) runs no further until it's resumed:
         // it stops where it takes the turn back, the next point after which it would run.
         // (It holds the turn here, though DEPTH doesn't count it yet: not a check_held case.)
@@ -757,15 +761,7 @@ pub fn hold_suspended() {
 fn release() {
     OWN.set(false);
     if parallel() {
-        // Released at every outermost builtin's return: wake only when someone waits. A
-        // waiter counts itself under TURN before it waits, so this sees it.
-        let mut turn = TURN.lock().unwrap();
-        turn.advance();
-        let waiting = WAITING.load(Ordering::Relaxed);
-        drop(turn);
-        if waiting != 0 {
-            PASSED.notify_all();
-        }
+        plock::unlock();
         return;
     }
     TURN.lock().unwrap().advance();
@@ -864,8 +860,114 @@ pub fn yield_now() -> bool {
     }
     YIELDS.fetch_add(1, Ordering::Relaxed);
     release();
+    if parallel() {
+        // The lock isn't fair: let the waiter in before taking it back.
+        std::thread::yield_now();
+    }
     acquire();
     true
+}
+
+/// Parallel mode's winapi lock (PARALLEL.md stage 2): one word, 0 free, 1 held, 2 held with
+/// waiters (the classic futex mutex). Not fair: a thread that lets go and comes straight back
+/// keeps going, where the turn's FIFO tickets handed the lock to a sleeping waiter on every
+/// release (a convoy: ~4 µs a builtin when two threads call builtins in a loop). A waiter spins
+/// briefly, then sleeps on the word: natively a futex (Linux) or a short sleep, on the web
+/// `memory.atomic.wait32` (workers only: the page never takes it).
+mod plock {
+    use super::{CONTENDED, WAITING};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    /// Spins before sleeping: winapi calls are mostly short.
+    const SPINS: u32 = 100;
+
+    #[inline]
+    pub fn lock() {
+        if WORD
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+        lock_slow();
+    }
+
+    #[cold]
+    fn lock_slow() {
+        CONTENDED.fetch_add(1, Ordering::Relaxed);
+        for _ in 0..SPINS {
+            std::hint::spin_loop();
+            if WORD.load(Ordering::Relaxed) == 0
+                && WORD
+                    .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return;
+            }
+        }
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        while WORD.swap(2, Ordering::Acquire) != 0 {
+            wait(2);
+        }
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn unlock() {
+        if WORD.swap(0, Ordering::Release) == 2 {
+            wake_one();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait(val: u32) {
+        unsafe {
+            // FUTEX_WAIT | FUTEX_PRIVATE_FLAG
+            libc::syscall(
+                libc::SYS_futex,
+                WORD.as_ptr(),
+                128,
+                val,
+                std::ptr::null::<libc::timespec>(),
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wake_one() {
+        unsafe {
+            // FUTEX_WAKE | FUTEX_PRIVATE_FLAG
+            libc::syscall(libc::SYS_futex, WORD.as_ptr(), 129, 1);
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn wait(val: u32) {
+        // Woken by unlock's notify, or after 10 ms to look again.
+        unsafe {
+            core::arch::wasm32::memory_atomic_wait32(
+                WORD.as_ptr() as *mut i32,
+                val as i32,
+                10_000_000,
+            );
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn wake_one() {
+        unsafe {
+            core::arch::wasm32::memory_atomic_notify(WORD.as_ptr() as *mut i32, 1);
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_family = "wasm")))]
+    fn wait(_val: u32) {
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+
+    #[cfg(not(any(target_os = "linux", target_family = "wasm")))]
+    fn wake_one() {}
 }
 
 /// Deterministic turns: hand-overs in a row by threads with nothing to do (a wait that isn't
