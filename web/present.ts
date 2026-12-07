@@ -14,6 +14,7 @@
  * Without WebGL2 the page draws with a 2D canvas instead (screen.ts draw2d). */
 import { SCALE, fit, setGameSize } from "./screen.js";
 import * as shaders from "./scalers.js";
+import { verifyWebGL, watchRestore } from "./gpuloss.js";
 
 /** A texture and its size; a pass's output also has its framebuffer. */
 type Image = { tex: WebGLTexture; w: number; h: number };
@@ -68,8 +69,15 @@ export class Presenter {
   private stale = new Set<Surface>();
   private queued = false;
 
-  /** A presenter on `canvas`, or undefined without WebGL2. */
-  static create(canvas: HTMLCanvasElement, log: (text: string) => void): Presenter | undefined {
+  /** A presenter on `canvas`, or undefined without WebGL2 that draws (gpuloss.ts verifyWebGL, on a
+   * canvas of its own: the window's stays free for the 2D fallback). Chrome blocks 3D for a site
+   * after its GPU process crashed twice: then the 2D canvas draws instead of nothing. */
+  static create(canvas: HTMLCanvasElement, log: (text: string) => void, verify = verifyWebGL): Presenter | undefined {
+    const v = verify();
+    if (!v.ok) {
+      console.warn(`present: WebGL 2 doesn't draw (${v.why}): the 2D canvas instead`);
+      return undefined;
+    }
     const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false });
     return gl ? new Presenter(gl, canvas, log) : undefined;
   }
@@ -94,6 +102,8 @@ export class Presenter {
       this.restore();
       log("WebGL: context restored");
     });
+    // Not back (3D blocked for the site): the page reloads, and draws on the 2D canvas then.
+    watchRestore(canvas, "WebGL context");
   }
 
   /** The samplers and state every pass uses. */

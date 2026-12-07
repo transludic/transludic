@@ -174,6 +174,7 @@ export function watchWebGpu(
   use: (device: any) => void,
   loss: GpuLoss = gpuLoss(),
   retryMs = 1000,
+  verify: (device: any) => Promise<Verdict> = verifyWebGpu,
 ) {
   device.lost?.then((info: any) => {
     if (info?.reason === "destroyed") return;
@@ -183,8 +184,14 @@ export function watchWebGpu(
       for (let i = 0; i < 10; i++) {
         const gpu = await request(log);
         if (gpu && !gpu.lost && features.every((f) => gpu.features.includes(f))) {
+          // A device that can't draw (verifyWebGpu) is no recovery.
+          const v = await verify(gpu.device);
+          if (!v.ok) {
+            log(`WebGPU: the new device doesn't draw (${v.why})`);
+            return false;
+          }
           use(gpu.device);
-          watchWebGpu(gpu.device, features, request, log, use, loss, retryMs);
+          watchWebGpu(gpu.device, features, request, log, use, loss, retryMs, verify);
           return true;
         }
         await new Promise((wake) => setTimeout(wake, retryMs));
@@ -241,6 +248,120 @@ export function watchRejections(sample: (s: { kind: string; [k: string]: unknown
     console.warn(`unhandled rejection: ${signature}`);
     sample({ kind: "unhandledrejection", signature, name, message, at });
   });
+}
+
+/** A 3D backend's check before it's declared ready (at boot, and so after a recovery's reload):
+ * Chrome turns 3D off for a site whose pages lost the GPU twice in a short time (its domain
+ * blocking): then requestAdapter answers null, and getContext("webgl2") null with a
+ * webglcontextcreationerror "Web page caused context loss and was blocked"; a game started on
+ * that draws nothing (a white canvas). A context that can be made must also clear a small target
+ * to a known colour and read it back, and not be lost. */
+export interface Verdict {
+  ok: boolean;
+  why: string;
+}
+
+/** WebGL 2: a 4x4 canvas cleared to a known colour and read back. */
+export function verifyWebGL(make: () => HTMLCanvasElement = () => document.createElement("canvas")): Verdict {
+  try {
+    const c = make();
+    c.width = c.height = 4;
+    let creation = "";
+    c.addEventListener("webglcontextcreationerror", (e: any) => (creation = e.statusMessage || "creation error"));
+    const gl = c.getContext("webgl2", { preserveDrawingBuffer: true });
+    if (!gl) return { ok: false, why: `no WebGL 2 context${creation ? `: ${creation}` : ""}` };
+    if (gl.isContextLost()) return { ok: false, why: "the WebGL 2 context is lost when made" };
+    gl.clearColor(0.2, 0.4, 0.6, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const px = new Uint8Array(4);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    const ok = close(px, [51, 102, 153, 255]) && !gl.isContextLost();
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return ok ? { ok, why: "" } : { ok, why: `WebGL 2 read back ${[...px].join(",")}, not the colour cleared` };
+  } catch (e) {
+    return { ok: false, why: `WebGL 2: ${e}` };
+  }
+}
+
+/** WebGPU: a 4x4 texture cleared by a render pass, copied out and read back (within `ms`). */
+export async function verifyWebGpu(device: any, ms = 5000): Promise<Verdict> {
+  try {
+    const G = (globalThis as any).GPUTextureUsage ?? { COPY_SRC: 1, RENDER_ATTACHMENT: 16 };
+    const B = (globalThis as any).GPUBufferUsage ?? { MAP_READ: 1, COPY_DST: 8 };
+    const tex = device.createTexture({ size: [4, 4, 1], format: "rgba8unorm", usage: G.RENDER_ATTACHMENT | G.COPY_SRC, label: "verify" });
+    const buf = device.createBuffer({ size: 256 * 4, usage: B.MAP_READ | B.COPY_DST, label: "verify" });
+    const enc = device.createCommandEncoder();
+    enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0.2, g: 0.4, b: 0.6, a: 1 } }] }).end();
+    enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: 256 }, [4, 4, 1]);
+    device.queue.submit([enc.finish()]);
+    let timer: unknown;
+    const mapped = await Promise.race([
+      settle(buf.mapAsync((globalThis as any).GPUMapMode?.READ ?? 1), "mapAsync (verify)", device, () => {}),
+      new Promise((done) => (timer = setTimeout(() => done("timeout"), ms))),
+    ]);
+    clearTimeout(timer as any);
+    if (mapped === "timeout") return { ok: false, why: `WebGPU: no read-back in ${ms} ms` };
+    if (mapped === REJECTED) return { ok: false, why: "WebGPU: the read-back failed" };
+    const px = new Uint8Array(buf.getMappedRange()).slice(0, 4);
+    buf.unmap();
+    buf.destroy();
+    tex.destroy();
+    return close(px, [51, 102, 153, 255]) ? { ok: true, why: "" } : { ok: false, why: `WebGPU read back ${[...px].join(",")}, not the colour cleared` };
+  } catch (e) {
+    return { ok: false, why: `WebGPU: ${e}` };
+  }
+}
+
+function close(px: ArrayLike<number>, want: number[]): boolean {
+  return want.every((v, i) => Math.abs((px[i] ?? -99) - v) <= 2);
+}
+
+/** The page's telemetry, for `showGpuBlocked` called where there's none at hand (host.ts sets it). */
+let gpuSample: ((s: { kind: string; [k: string]: unknown }) => void) | undefined;
+export function setGpuTelemetry(sample: (s: { kind: string; [k: string]: unknown }) => void) {
+  gpuSample = sample;
+}
+
+/** How long a lost WebGL context may take to come back (webglcontextrestored) before the page
+ * reloads: Chrome restores one in about a second after its GPU process restarts, and never while
+ * it blocks 3D for the site. */
+export const RESTORE_MS = 10_000;
+
+/** A WebGL context that restores itself (present.ts, webgl.ts with its journal): lost and not
+ * back within `ms`, the last resort (GpuLoss.lost: such programs have no Direct3D 9 device to
+ * rebuild, so a reload, with a notice). After it a blocked browser gets no context: the page
+ * then draws 2D programs on a 2D canvas, and says so for 3D ones (showGpuBlocked). */
+export function watchRestore(
+  canvas: { addEventListener(type: string, f: (e: any) => void): void },
+  what: string,
+  ms = RESTORE_MS,
+  timeout: () => void = () => void gpuLoss().lost(what, async () => false),
+) {
+  let timer: unknown;
+  canvas.addEventListener("webglcontextlost", () => {
+    clearTimeout(timer as any);
+    timer = setTimeout(() => {
+      console.warn(`GPU recovery: the ${what} didn't come back in ${ms} ms`);
+      timeout();
+    }, ms);
+  });
+  canvas.addEventListener("webglcontextrestored", () => clearTimeout(timer as any));
+}
+
+/** No 3D backend works: say so over the page, once, with telemetry `gpu-blocked`; no reload (one
+ * wouldn't help, and the reload guard would only end here again). */
+export function showGpuBlocked(why: string, sample = gpuSample ?? (() => {}), doc: Document = document) {
+  if (doc.getElementById("gpu-blocked")) return;
+  console.warn(`GPU: no 3D graphics (${why}): the game can't draw`);
+  sample({ kind: "gpu-blocked", why });
+  const note = doc.createElement("div");
+  note.id = "gpu-blocked";
+  note.setAttribute("role", "alert");
+  note.textContent = "Your browser has turned off 3D graphics for this site after repeated graphics crashes. " +
+    "Restart the browser to continue (reloading the page yourself may be enough).";
+  note.style.cssText = "position:fixed;left:50%;top:40%;transform:translate(-50%,-50%);z-index:1001;" +
+    "padding:20px 28px;border-radius:8px;background:rgba(0,0,0,.9);color:#fff;font:18px system-ui,sans-serif;max-width:80vw;text-align:center";
+  doc.body.appendChild(note);
 }
 
 /** The page's: a notice over the game, then the reload. */
