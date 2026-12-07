@@ -293,7 +293,12 @@ fn log_lookup(line: String) {
     if !log::log_enabled!(level) {
         return;
     }
-    if first_lookup(SEEN.lock().unwrap().get_or_insert_default(), &line) {
+    if first_lookup(
+        SEEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default(),
+        &line,
+    ) {
         log::log!(level, "{line}");
     }
 }
