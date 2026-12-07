@@ -192,9 +192,12 @@ fn probe_pixel(pixels: &[u8], width: u32, height: u32, (x, y): (u32, u32)) {
     if x >= width || y >= height {
         return;
     }
-    let i = (y * width + x) as usize * 4;
-    if let Some(p) = pixels.get(i..i + 3) {
-        super::script::pixel_seen(u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]));
+    let at = (y as usize)
+        .checked_mul(width as usize)
+        .and_then(|i| i.checked_add(x as usize))
+        .and_then(|i| i.checked_mul(4));
+    if let Some([r, g, b, ..]) = at.and_then(|i| pixels.get(i..)) {
+        super::script::pixel_seen(u32::from(*r) << 16 | u32::from(*g) << 8 | u32::from(*b));
     }
 }
 

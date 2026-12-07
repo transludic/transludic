@@ -40,23 +40,25 @@ impl Turn {
 
     fn take(&mut self) -> u64 {
         let t = self.next;
-        self.next += 1;
+        // (A u64 of tickets doesn't wrap: one a nanosecond would take 584 years.)
+        self.next = self.next.wrapping_add(1);
         t
     }
 
     /// The turn goes to the next ticket that someone holds.
     fn advance(&mut self) {
-        self.serving += 1;
-        while let Some(i) = self.retired.iter().position(|&t| t == self.serving) {
-            self.retired.swap_remove(i);
-            self.serving += 1;
+        self.serving = self.serving.wrapping_add(1);
+        while self.retired.contains(&self.serving) {
+            let served = self.serving;
+            self.retired.retain(|&t| t != served);
+            self.serving = self.serving.wrapping_add(1);
         }
     }
 
     /// Ticket `t` will never be waited on: give it back if it's the last one taken, or else
     /// have the turn skip it.
     fn retire(&mut self, t: u64) {
-        if t + 1 == self.next {
+        if t.wrapping_add(1) == self.next {
             self.next = t;
         } else if t == self.serving {
             self.advance();
@@ -67,7 +69,10 @@ impl Turn {
 
     /// Whether a ticket besides the one being served is held.
     fn others_queued(&self) -> bool {
-        self.next - self.serving - self.retired.len() as u64 > 1
+        self.next
+            .saturating_sub(self.serving)
+            .saturating_sub(self.retired.len() as u64)
+            > 1
     }
 }
 
@@ -253,7 +258,7 @@ fn release() {
 /// The guest threads that take turns: the first and those started since (`thread_created`),
 /// less those that ended or failed to start.
 pub fn thread_count() -> u32 {
-    OTHERS.load(Ordering::Relaxed) + 1
+    OTHERS.load(Ordering::Relaxed).saturating_add(1)
 }
 
 /// Whether the turn's lock is free (tfork's check of a fork's child: no thread was copied
@@ -556,7 +561,9 @@ pub fn thread_created() -> u64 {
 pub fn thread_failed(ticket: u64) {
     OTHERS.fetch_sub(1, Ordering::Relaxed);
     if parked::on() {
-        TURN.lock().unwrap().retire(ticket);
+        TURN.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retire(ticket);
     }
 }
 
