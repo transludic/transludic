@@ -275,34 +275,63 @@ impl Shadow {
         true
     }
 
+    /// The row length for `height` rows, if `now` is the same size (else none: not comparable).
+    fn pitch(&self, now: &[u8], height: u32) -> Option<usize> {
+        let pitch = self.bytes.len().checked_div(height as usize)?;
+        (pitch != 0 && now.len() == self.bytes.len()).then_some(pitch)
+    }
+
     /// At Unlock: the first and last of `height` rows that differ from `now`, which it takes.
     fn end(&mut self, now: &[u8], height: u32) -> Option<(u32, u32)> {
-        let pitch = (self.bytes.len() as u32 / height.max(1)) as usize;
-        if pitch == 0 || now.len() != self.bytes.len() {
+        let Some(pitch) = self.pitch(now, height) else {
             self.valid = false;
             return Some((0, height.saturating_sub(1)));
-        }
-        let differs = |y: &u32| {
-            let r = *y as usize * pitch..(*y as usize + 1) * pitch;
-            now[r.clone()] != self.bytes[r]
         };
-        let first = (0..height).find(differs)?;
-        let last = (first..height).rev().find(differs).unwrap();
-        let r = first as usize * pitch..(last as usize + 1) * pitch;
-        self.bytes[r.clone()].copy_from_slice(&now[r]);
-        Some((first, last))
+        let mut changed: Option<(u32, u32)> = None;
+        for y in 0..height {
+            let Some((n, b)) = rows(now, &mut self.bytes, y, pitch) else {
+                break;
+            };
+            if n != b {
+                changed = Some(changed.map_or((y, y), |(f, _)| (f, y)));
+                for (d, s) in b.iter_mut().zip(n) {
+                    *d = *s;
+                }
+            }
+        }
+        changed
     }
 
     /// At Unlock of a Lock of rows `y0..=y1`: take those rows from `now`.
     fn take_rows(&mut self, now: &[u8], height: u32, (y0, y1): (u32, u32)) {
-        let pitch = (self.bytes.len() as u32 / height.max(1)) as usize;
-        if !self.valid || now.len() != self.bytes.len() || y1 >= height {
+        let Some(pitch) = self
+            .pitch(now, height)
+            .filter(|_| self.valid && y1 < height)
+        else {
             self.valid = false;
             return;
+        };
+        for y in y0..=y1 {
+            let Some((n, b)) = rows(now, &mut self.bytes, y, pitch) else {
+                break;
+            };
+            for (d, s) in b.iter_mut().zip(n) {
+                *d = *s;
+            }
         }
-        let r = y0 as usize * pitch..(y1 as usize + 1) * pitch;
-        self.bytes[r.clone()].copy_from_slice(&now[r]);
     }
+}
+
+/// Row `y` (of `pitch` bytes) of `now` and of `shadow`, if both have it.
+fn rows<'a, 'b>(
+    now: &'a [u8],
+    shadow: &'b mut [u8],
+    y: u32,
+    pitch: usize,
+) -> Option<(&'a [u8], &'b mut [u8])> {
+    let start = (y as usize).checked_mul(pitch)?;
+    let end = start.checked_add(pitch)?;
+    Some((now.get(start..end)?, shadow.get_mut(start..end)?))
 }
 
 /// The guest copy of `this` changed outside a Lock: its shadow is out of date.
@@ -962,7 +991,7 @@ pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u
             Some((y0, y1)) => {
                 let mut st = lock();
                 if y1 > y0 {
-                    st.lock_rows.insert(this, (y0, y1 - 1));
+                    st.lock_rows.insert(this, (y0, y1.saturating_sub(1)));
                 } else {
                     st.lock_rows.insert(this, (1, 0)); // none
                 }
@@ -1010,9 +1039,13 @@ pub fn unlock_surface(ctx: &mut Context, this: u32) -> u32 {
         let mut st = lock();
         let rows = st.lock_rows.remove(&this);
         match st.shadows.get_mut(&this) {
-            Some(sh) => {
-                let now = &ctx.memory[sh.data..][..sh.bytes.len()];
-                match rows {
+            Some(sh) => match crate::guest::bytes(&ctx.memory, sh.data, sh.bytes.len()) {
+                // (Not where it was: all rows.)
+                None => {
+                    sh.valid = false;
+                    None
+                }
+                Some(now) => match rows {
                     Some((y0, y1)) if y0 > y1 => Some(None),
                     Some(rows) => {
                         sh.take_rows(now, s.height, rows);
@@ -1020,8 +1053,8 @@ pub fn unlock_surface(ctx: &mut Context, this: u32) -> u32 {
                     }
                     None if sh.valid => Some(sh.end(now, s.height)),
                     None => None,
-                }
-            }
+                },
+            },
             None => match rows {
                 Some((y0, y1)) if y0 > y1 => Some(None),
                 Some(rows) => Some(Some(rows)),
