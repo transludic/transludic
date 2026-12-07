@@ -96,6 +96,8 @@ struct Module {
     tex_types: [u8; 16],
     /// Pixel modules: the colour outputs written (wgsl::Translated::outputs).
     outputs: u8,
+    /// vs_3_0 modules: the semantics in the extra interpolators (wgsl::sm3_links).
+    links: [u16; wgsl::LINKS],
     /// Translated vertex shaders: their input registers.
     inputs: Vec<(u8, u8, u8)>,
 }
@@ -848,6 +850,7 @@ impl Gpu {
                         samplers: t.samplers,
                         tex_types: sampler_types(&sh),
                         outputs: 0,
+                        links: t.links,
                         inputs: t.inputs,
                     },
                 )
@@ -872,6 +875,7 @@ impl Gpu {
                         samplers: t.samplers,
                         tex_types,
                         outputs: t.outputs,
+                        links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                     },
                 )
@@ -887,6 +891,7 @@ impl Gpu {
                         samplers: 0,
                         tex_types: [0; 16],
                         outputs: 0,
+                        links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                     },
                 )
@@ -905,6 +910,7 @@ impl Gpu {
                         samplers: ffp_wgsl::samplers(&k),
                         tex_types,
                         outputs: 1,
+                        links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                     },
                 )
@@ -1345,6 +1351,7 @@ impl Gpu {
         let vertex_fog = matches!(vs_key, ModKey::Vs(..))
             || matches!(vs_key, ModKey::FfpVs(k, _) if k.fog != 0 && k.fog != 5);
         let mut arr_mask = 0u16;
+        let mut ps_sm3 = false;
         let ps_key = match ps_obj {
             Some(obj) => {
                 let mut key = glsl::PsKey {
@@ -1357,6 +1364,7 @@ impl Gpu {
                     .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) & 0xffff);
                 if ver >= 0x0300 {
                     key.common.fog = 0;
+                    ps_sm3 = true;
                 }
                 for i in 0..16 {
                     if let Some((ty, _)) = gl::Backend::stage_texture(st, i) {
@@ -1394,8 +1402,22 @@ impl Gpu {
         let Some(vm) = self.module(st, vs_key) else {
             return;
         };
-        let (vs_h, vs_size, vs_layout, vs_samplers, vs_tex_types) =
-            (vm.h, vm.size, vm.layout, vm.samplers, vm.tex_types);
+        let (vs_h, vs_size, vs_layout, vs_samplers, vs_tex_types, vs_links) = (
+            vm.h,
+            vm.size,
+            vm.layout,
+            vm.samplers,
+            vm.tex_types,
+            vm.links,
+        );
+        // A ps_3_0 finds the vertex shader's extra interpolators by semantic (wgsl::LINKS).
+        let ps_key = match ps_key {
+            ModKey::Ps(o, mut k) if ps_sm3 => {
+                k.links = vs_links;
+                ModKey::Ps(o, k)
+            }
+            k => k,
+        };
         let Some(pm) = self.module(st, ps_key) else {
             return;
         };

@@ -61,6 +61,60 @@ pub const VOUT: &str = "struct VOut {
 };
 ";
 
+/// Shader model 3 links its stages by semantic (usage, index). The ones VOUT has a place for
+/// (COLOR0-1, TEXCOORD0-7, FOG) go there; up to LINKS others a vs_3_0 writes (NORMAL,
+/// TANGENT, TEXCOORD8-9, COLOR2...) go to extra interpolators `g0..` at locations 12 on, in
+/// the order of its dcls, and the ps_3_0 drawn with it is told that order (PsKey::links).
+/// Three keep the stages within WebGPU's 16 inter-stage locations, front_facing counted.
+// Wine: dlls/wined3d/glsl_shader.c shader_glsl_setup_sm3_rasterizer_input
+pub const LINKS: usize = 3;
+
+/// A semantic as PsKey::links holds it (0: none).
+fn link_code(usage: u8, index: u8) -> u16 {
+    0x100 | ((usage as u16 & 0xf) << 4) | (index as u16 & 0xf)
+}
+
+/// Whether VOUT has a place for semantic (usage, index) (`sm3_varying`), or it isn't an
+/// interpolator (the position, the point size).
+fn fixed_semantic(usage: u8, index: u8) -> bool {
+    matches!(
+        (usage, index),
+        (shader::usage::POSITION, 0)
+            | (shader::usage::PSIZE, _)
+            | (shader::usage::FOG, 0)
+            | (shader::usage::COLOR, 0 | 1)
+            | (shader::usage::TEXCOORD, 0..=7)
+    )
+}
+
+/// The semantics a vs_3_0 passes in the extra interpolators, in order (0: none).
+pub fn sm3_links(sh: &Shader) -> [u16; LINKS] {
+    let mut links = [0; LINKS];
+    if sh.version.stage != Stage::Vertex || sh.version.major < 3 {
+        return links;
+    }
+    let extra = dcls(sh, reg::TEXCRDOUT)
+        .into_iter()
+        .filter(|&(_, u, i)| !fixed_semantic(u, i));
+    for (k, (_, u, i)) in extra.take(LINKS).enumerate() {
+        links[k] = link_code(u, i);
+    }
+    links
+}
+
+/// VOUT (VOUT_GL in GL mode) with `n` extra interpolators.
+fn vout(n: usize, gl: bool) -> String {
+    let mut s = (if gl { VOUT_GL } else { VOUT }).to_string();
+    if n > 0 {
+        s.truncate(s.len() - "};\n".len());
+        for k in 0..n {
+            let _ = writeln!(s, "    @location({}) g{k}: vec4f,", 12 + k);
+        }
+        s.push_str("};\n");
+    }
+    s
+}
+
 /// Direct3D clip space to WebGPU's: the same, but for Direct3D 9's pixel centers at whole
 /// coordinates (half ones in WebGPU): half a pixel right and down. `pf` = (1 / viewport width,
 /// 1 / viewport height).
@@ -205,6 +259,8 @@ pub struct Translated {
     pub samplers: u16,
     /// Pixel shaders: the colour outputs written (bit n: oCn, at @location(n)); bit 0 always.
     pub outputs: u8,
+    /// vs_3_0: the semantics in the extra interpolators (`sm3_links`).
+    pub links: [u16; LINKS],
 }
 
 /// The colour outputs (oC0-oC3) a pixel shader writes, bit per output; oC0 always (shader
@@ -1297,9 +1353,10 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
         Vec::new()
     };
     let l = layout(&g, 1 + missing.len() as u32);
+    let links = sm3_links(sh);
     let mut s = String::new();
     s.push_str(BINDINGS);
-    s.push_str(if gl { VOUT_GL } else { VOUT });
+    s.push_str(&vout(links.iter().filter(|&&c| c != 0).count(), gl));
     s.push_str(HELPERS);
     s.push_str(if gl { GL_POS } else { FIXUP });
     s.push_str(DID);
@@ -1373,9 +1430,15 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
                 (shader::usage::TEXCOORD, 0..=7) => {
                     let _ = writeln!(s, "    o.t{i} = oT{r};");
                 }
-                _ => g.warnings.push(format!(
-                    "vs_3_0 output o{r}: usage {u} index {i} has no varying"
-                )),
+                _ => match links.iter().position(|&c| c == link_code(u, i)) {
+                    Some(k) => {
+                        let _ = writeln!(s, "    o.g{k} = oT{r};");
+                    }
+                    None => g.warnings.push(format!(
+                        "vs_3_0 output o{r}: usage {u} index {i}: more than {LINKS} extra \
+                         interpolators, dropped"
+                    )),
+                },
             }
         }
     } else {
@@ -1399,6 +1462,7 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
         layout: l,
         samplers: g.samplers,
         outputs: 0,
+        links,
     })
 }
 
@@ -1453,7 +1517,13 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
     let l = layout(&g, PS_HEADER);
     let mut s = String::from("diagnostic(off, derivative_uniformity);\n");
     s.push_str(BINDINGS);
-    s.push_str(if gl { VOUT_GL } else { VOUT });
+    // The vertex shader's extra interpolators (shader model 3).
+    let links = if sh.version.major >= 3 {
+        key.links
+    } else {
+        [0; LINKS]
+    };
+    s.push_str(&vout(links.iter().filter(|&&c| c != 0).count(), gl));
     s.push_str(HELPERS);
     texture_decls(&mut s, g.samplers, &g.ps_key.tex_types, &g.ps_key.fixups);
     let depth = g.writes_depth;
@@ -1498,12 +1568,19 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
     s.push_str("    var oC0 = vec4f(0.0);\n    var oC1 = vec4f(0.0);\n    var oC2 = vec4f(0.0);\n    var oC3 = vec4f(0.0);\n    var oDepth: f32 = 0.0;\n");
     if sm3 {
         for (r, u, i) in dcls(sh, reg::INPUT) {
-            match sm3_varying(u, i) {
+            let v = sm3_varying(u, i).or_else(|| {
+                links
+                    .iter()
+                    .position(|&c| c == link_code(u, i))
+                    .map(|k| format!("vin.g{k}"))
+            });
+            match v {
                 Some(v) => {
                     let _ = writeln!(s, "    v{r} = {v};");
                 }
+                // Not written by the vertex shader: undefined in Direct3D, 0 here.
                 None => g.warnings.push(format!(
-                    "ps_3_0 input v{r}: usage {u} index {i} has no varying"
+                    "ps_3_0 input v{r}: usage {u} index {i} not written by the vertex shader"
                 )),
             }
         }
@@ -1538,6 +1615,7 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
         layout: l,
         samplers: g.samplers,
         outputs,
+        links: [0; LINKS],
     })
 }
 
@@ -1983,6 +2061,106 @@ mod tests {
         let tail = &g[g.find("oC0 = (r0);").unwrap()..];
         assert!(!tail.contains("D[cb + 7u]"), "{g}");
         assert!(!g.contains("subroutines"), "{g}");
+    }
+
+    /// Shader model 3 links by semantic: a vs_3_0 writing NORMAL0 and TEXCOORD8 passes them
+    /// in g0 and g1, and a ps_3_0 reading them (in other registers) finds them there; the two
+    /// halves declare the same interface.
+    #[test]
+    fn sm3_semantic_links() {
+        use asm::*;
+        let vs = parse(&shader(
+            VS3,
+            &[
+                dcl(0, 0, dst(reg::INPUT, 0, 15)),
+                dcl(0, 0, dst(reg::TEXCRDOUT, 0, 15)),
+                dcl(3, 0, dst(reg::TEXCRDOUT, 1, 15)), // NORMAL0
+                dcl(5, 8, dst(reg::TEXCRDOUT, 2, 15)), // TEXCOORD8
+                dcl(5, 0, dst(reg::TEXCRDOUT, 3, 15)), // TEXCOORD0
+                ins(
+                    op::MOV,
+                    0,
+                    &[dst(reg::TEXCRDOUT, 0, 15), src(reg::INPUT, 0)],
+                ),
+                ins(
+                    op::MOV,
+                    0,
+                    &[dst(reg::TEXCRDOUT, 1, 15), src(reg::CONST, 1)],
+                ),
+                ins(
+                    op::MOV,
+                    0,
+                    &[dst(reg::TEXCRDOUT, 2, 15), src(reg::CONST, 2)],
+                ),
+                ins(
+                    op::MOV,
+                    0,
+                    &[dst(reg::TEXCRDOUT, 3, 15), src(reg::CONST, 3)],
+                ),
+            ],
+        ))
+        .unwrap();
+        let vt = vertex(
+            &vs,
+            VsKey {
+                present: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        validate(&vt.wgsl);
+        assert_eq!(vt.links, [link_code(3, 0), link_code(5, 8), 0]);
+        let g = &vt.wgsl;
+        assert!(
+            g.contains("@location(12) g0: vec4f,\n    @location(13) g1: vec4f,\n};"),
+            "{g}"
+        );
+        assert!(
+            g.contains("o.g0 = oT1;") && g.contains("o.g1 = oT2;") && g.contains("o.t0 = oT3;"),
+            "{g}"
+        );
+        assert!(!g.contains("has no varying"), "{g}");
+
+        let ps = parse(&shader(
+            PS3,
+            &[
+                dcl(5, 8, dst(reg::INPUT, 0, 15)), // TEXCOORD8
+                dcl(3, 0, dst(reg::INPUT, 4, 15)), // NORMAL0
+                ins(
+                    op::ADD,
+                    0,
+                    &[
+                        dst(reg::COLOROUT, 0, 15),
+                        src(reg::INPUT, 0),
+                        src(reg::INPUT, 4),
+                    ],
+                ),
+            ],
+        ))
+        .unwrap();
+        let key = PsKey {
+            links: vt.links,
+            ..Default::default()
+        };
+        let pt = pixel(&ps, key).unwrap();
+        validate(&pt.wgsl);
+        let g = &pt.wgsl;
+        assert!(
+            g.contains("v0 = vin.g1;") && g.contains("v4 = vin.g0;"),
+            "{g}"
+        );
+        // The same struct on both sides.
+        let st = |w: &str| {
+            w[w.find("struct VOut").unwrap()..]
+                .split("};")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(st(&vt.wgsl), st(&pt.wgsl));
+        // No extra interpolators: VOUT as it was.
+        let plain = pixel(&ps, PsKey::default()).unwrap();
+        assert!(!plain.wgsl.contains("g0"), "{}", plain.wgsl);
     }
 
     #[test]
