@@ -72,8 +72,17 @@ pub enum GetDeviceCapsArg {
 }
 
 #[win32_derive::dllexport]
-pub fn GetDeviceCaps(_ctx: &mut Context, _hdc: HDC, index: GetDeviceCapsArg) -> i32 {
+pub fn GetDeviceCaps(_ctx: &mut Context, _hdc: HDC, index: Result<GetDeviceCapsArg, u32>) -> i32 {
     use GetDeviceCapsArg::*;
+    // An index not in the enum (SHADEBLENDCAPS 120, COLORMGMTCAPS 121, a garbage one): 0, as
+    // for the known ones not answered.
+    let index = match index {
+        Ok(index) => index,
+        Err(index) => {
+            log::warn!("GetDeviceCaps({index}): 0");
+            return 0;
+        }
+    };
     match index {
         NUMCOLORS => -1i32, // true color
         BITSPIXEL => 32,

@@ -498,6 +498,37 @@ pub(crate) mod test_util {
         ctx
     }
 
+    /// Run `f` in a test process of its own, this test (`test`: its path, as
+    /// `concat!(module_path!(), "::name")` gives it) alone in it: for tests of global state
+    /// (user32's window and input, d3d9's device, dsound's buffers) or of code that reaches the
+    /// host, which belongs to the first thread that used it (SDL is single-threaded), where the
+    /// other tests' threads would interfere. Headless, as context().
+    pub fn in_own_process(test: &str, f: impl FnOnce()) {
+        const VAR: &str = "THESEUS_OWN_PROCESS_TEST";
+        let test = test.strip_prefix("winapi::").unwrap_or(test);
+        if std::env::var(VAR).as_deref() == Ok(test) {
+            f();
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--test-threads=1", "--nocapture"])
+            .env(VAR, test)
+            .env("THESEUS_HEADLESS", "1")
+            .env("SDL_VIDEODRIVER", "dummy")
+            .env("SDL_AUDIODRIVER", "dummy")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{test}, in its own process:\n{text}"
+        );
+    }
+
     /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller
     /// would before jumping to the builtin.
     pub fn push_call(ctx: &mut Context, args: &[u32]) {

@@ -592,6 +592,21 @@ pub fn image_size(format: u32, width: u32, height: u32) -> (u32, u32) {
     (pitch, pitch * height.div_ceil(block).max(1))
 }
 
+/// Whether an image of this size has a size in bytes at all (image_size doesn't overflow), with
+/// `depth` slices: a guest asking for a 100000x100000 surface gets D3DERR_INVALIDCALL, as from a
+/// driver, not a size that wrapped (a small buffer the program then writes far past) or, with
+/// overflow checks, a panic.
+pub(crate) fn image_fits(format: u32, width: u32, height: u32, depth: u32) -> bool {
+    let (block, bytes) = format_block(format);
+    width
+        .div_ceil(block)
+        .max(1)
+        .checked_mul(bytes)
+        .and_then(|pitch| pitch.checked_mul(height.div_ceil(block).max(1)))
+        .and_then(|slice| slice.checked_mul(depth.max(1)))
+        .is_some()
+}
+
 /// The number of levels of a full mip chain down to 1x1.
 fn full_chain(width: u32, height: u32, depth: u32) -> u32 {
     32 - width.max(height).max(depth).max(1).leading_zeros()
@@ -1538,6 +1553,10 @@ pub mod IDirect3D9 {
         if pp[2] == D3DFMT_UNKNOWN {
             pp[2] = D3DFMT_X8R8G8B8;
         }
+        if !image_fits(pp[2], pp[0], pp[1], 1) {
+            log::warn!("d3d9: a {}x{} back buffer: beyond memory", pp[0], pp[1]);
+            return D3DERR_INVALIDCALL;
+        }
         pp[3] = pp[3].max(1);
         ctx.memory.write(pPresentationParameters, pp);
         log::info!(
@@ -2014,6 +2033,10 @@ pub mod IDirect3DDevice9 {
         if pp[2] == D3DFMT_UNKNOWN {
             pp[2] = D3DFMT_X8R8G8B8;
         }
+        if !image_fits(pp[2], pp[0], pp[1], 1) {
+            log::warn!("d3d9: a {}x{} back buffer: beyond memory", pp[0], pp[1]);
+            return D3DERR_INVALIDCALL;
+        }
         log::info!(
             "d3d9: Reset: {}x{} format {}, windowed {}",
             pp[0],
@@ -2210,6 +2233,10 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateTexture");
+        if !image_fits(Format, Width, Height, 1) {
+            log::warn!("d3d9: CreateTexture: a size beyond memory");
+            return D3DERR_INVALIDCALL;
+        }
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::CreateTexture Width={:#x} Height={:#x} Levels={:#x} Usage={:#x} Format={:#x} Pool={:#x} ppTexture={:#x} pSharedHandle={:#x}",
@@ -2258,6 +2285,10 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateVolumeTexture");
+        if !image_fits(Format, Width, Height, Depth) {
+            log::warn!("d3d9: CreateVolumeTexture: a size beyond memory");
+            return D3DERR_INVALIDCALL;
+        }
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::CreateVolumeTexture Width={:#x} Height={:#x} Depth={:#x} Levels={:#x} Usage={:#x} Format={:#x} Pool={:#x} ppVolumeTexture={:#x} pSharedHandle={:#x}",
@@ -2302,6 +2333,10 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateCubeTexture");
+        if !image_fits(Format, EdgeLength, EdgeLength, 1) {
+            log::warn!("d3d9: CreateCubeTexture: a size beyond memory");
+            return D3DERR_INVALIDCALL;
+        }
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::CreateCubeTexture EdgeLength={:#x} Levels={:#x} Usage={:#x} Format={:#x} Pool={:#x} ppCubeTexture={:#x} pSharedHandle={:#x}",
@@ -2423,6 +2458,10 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateRenderTarget");
+        if !image_fits(Format, Width, Height, 1) {
+            log::warn!("d3d9: CreateRenderTarget: a size beyond memory");
+            return D3DERR_INVALIDCALL;
+        }
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::CreateRenderTarget Width={:#x} Height={:#x} Format={:#x} MultiSample={:#x} MultisampleQuality={:#x} Lockable={:#x} ppSurface={:#x} pSharedHandle={:#x}",
@@ -2467,6 +2506,10 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateDepthStencilSurface");
+        if !image_fits(Format, Width, Height, 1) {
+            log::warn!("d3d9: CreateDepthStencilSurface: a size beyond memory");
+            return D3DERR_INVALIDCALL;
+        }
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::CreateDepthStencilSurface Width={:#x} Height={:#x} Format={:#x} MultiSample={:#x} MultisampleQuality={:#x} Discard={:#x} ppSurface={:#x} pSharedHandle={:#x}",
@@ -2668,6 +2711,10 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateOffscreenPlainSurface");
+        if !image_fits(Format, Width, Height, 1) {
+            log::warn!("d3d9: CreateOffscreenPlainSurface: a size beyond memory");
+            return D3DERR_INVALIDCALL;
+        }
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::CreateOffscreenPlainSurface Width={:#x} Height={:#x} Format={:#x} Pool={:#x} ppSurface={:#x} pSharedHandle={:#x}",
@@ -6201,3 +6248,6 @@ pub mod IDirect3DQuery9 {
         S_OK
     }
 }
+
+#[cfg(test)]
+mod edge_tests;

@@ -175,8 +175,9 @@ impl Mouse {
     pub fn at(&self, x: i32, y: i32) -> host::MouseMessage {
         let (w, h) = crate::user32::host_window_size().unwrap_or((640, 480));
         host::MouseMessage {
-            x: x.clamp(0, w as i32 - 1) as u32,
-            y: y.clamp(0, h as i32 - 1) as u32,
+            // (max(0): a window 0 pixels wide must not make clamp panic, min > max.)
+            x: x.clamp(0, (w as i32 - 1).max(0)) as u32,
+            y: y.clamp(0, (h as i32 - 1).max(0)) as u32,
             button: host::MouseButton::empty(),
             buttons: self.held(),
         }
@@ -185,7 +186,8 @@ impl Mouse {
     /// The cursor moved by (dx, dy) from where it is, kept inside the window, with the
     /// buttons held as they are.
     pub fn moved(&self, dx: i32, dy: i32) -> host::MouseMessage {
-        self.at(self.x + dx, self.y + dy)
+        // (Saturating: a motion that would overflow is clamped to the window anyway.)
+        self.at(self.x.saturating_add(dx), self.y.saturating_add(dy))
     }
 
     /// Whether the program draws its own cursor from relative motion: it hid the system

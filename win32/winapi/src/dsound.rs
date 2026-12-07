@@ -896,6 +896,15 @@ pub mod IDirectSound {
         let desc = <DSBUFFERDESC>::read_from_prefix(&ctx.memory[lpcDSBufferDesc..])
             .unwrap()
             .0;
+        // A secondary buffer of DSBSIZE_MIN (4) to DSBSIZE_MAX (0x0FFFFFFF) bytes, as DirectSound
+        // checks: 0 is no buffer to play, and a garbage size would be gigabytes of heap.
+        let bytes = desc.dwBufferBytes;
+        if !desc.dwFlags.contains(DSBCAPS_FLAGS::PRIMARYBUFFER)
+            && !(4..=0x0FFF_FFFF).contains(&bytes)
+        {
+            log::warn!("dsound: CreateSoundBuffer of {bytes} bytes: DSERR_INVALIDPARAM");
+            return DSERR_INVALIDPARAM;
+        }
 
         let addr = IDirectSoundBuffer::new(ctx);
 
@@ -1893,3 +1902,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dsound_edge_tests.rs"]
+mod edge_tests;

@@ -1,0 +1,128 @@
+//! The window, cursor and mouse with degenerate host values: a window 0x0, 1x1, 0 on one side or
+//! huge, as a video mode change passes through (Halo moved its window to 0x0 while changing its
+//! resolution, and the next mouse event panicked: min > max in Mouse::at's clamp).
+
+use crate::test_util::{context, in_own_process};
+use crate::user32::HWND;
+
+const SIZES: [(u32, u32); 8] = [
+    (0, 0),
+    (1, 1),
+    (0, 480),
+    (640, 0),
+    (1, 480),
+    (641, 479),
+    (100_000, 100_000),
+    (u32::MAX, u32::MAX),
+];
+
+/// Positions in, around and far outside any window.
+const POSITIONS: [(i32, i32); 6] = [
+    (0, 0),
+    (-5, -5),
+    (3, 3),
+    (100_000, 100_000),
+    (i32::MAX, i32::MIN),
+    (i32::MIN, i32::MAX),
+];
+
+fn window(w: u32, h: u32) {
+    crate::user32::state().create_host_window(HWND::from_raw(1), "edge", 0, 0, w, h);
+}
+
+/// The cursor's position in any window size is inside the window as host_window_size reports
+/// it, which is never 0 on a side.
+#[test]
+fn mouse_at_in_degenerate_windows() {
+    in_own_process(
+        concat!(module_path!(), "::mouse_at_in_degenerate_windows"),
+        || {
+            for (w, h) in SIZES {
+                window(w, h);
+                let (sw, sh) = crate::user32::host_window_size().unwrap();
+                assert!(sw >= 1 && sh >= 1, "{w}x{h}: host_window_size {sw}x{sh}");
+                for (x, y) in POSITIONS {
+                    let m = crate::user32::state().input.borrow().mouse.at(x, y);
+                    let (mx, my) = ((sw as i32).max(1) as u32, (sh as i32).max(1) as u32);
+                    assert!(
+                        m.x < mx && m.y < my,
+                        "{w}x{h} at ({x}, {y}): {}, {}",
+                        m.x,
+                        m.y
+                    );
+                }
+            }
+        },
+    );
+}
+
+/// A touch or unlocked pointer (MouseTo) and plain moves reach the message queue in any window
+/// size without a panic, homing or not.
+#[test]
+fn mouse_messages_in_degenerate_windows() {
+    in_own_process(
+        concat!(module_path!(), "::mouse_messages_in_degenerate_windows"),
+        || {
+            let _ctx = context(); // (the trace configuration, which message handling reads)
+            for (w, h) in SIZES {
+                window(w, h);
+                let mut queue = crate::user32::state().message_queue.borrow_mut();
+                for (x, y) in POSITIONS {
+                    for home in [false, true] {
+                        queue.enqueue_message(host::Message::MouseTo { x, y, home });
+                    }
+                    let mouse = crate::user32::state().input.borrow().mouse.at(x, y);
+                    queue.enqueue_message(host::Message::MouseMove(mouse));
+                    queue.enqueue_message(host::Message::MouseMotion(x, y));
+                }
+                queue.messages.clear();
+            }
+        },
+    );
+}
+
+/// MoveWindow to a size of 0 or less keeps the window's size (as SetWindowPos does); any other
+/// size, 1x1 or huge, is taken.
+#[test]
+fn move_window_degenerate_sizes() {
+    in_own_process(
+        concat!(module_path!(), "::move_window_degenerate_sizes"),
+        || {
+            let mut ctx = context();
+            window(640, 480);
+            let hwnd = HWND::from_raw(1);
+            for (w, h, want) in [
+                (0, 0, (640, 480)),
+                (-1, 300, (640, 480)),
+                (300, 0, (640, 480)),
+                (1, 1, (1, 1)),
+                (1 << 20, 1 << 20, (1 << 20, 1 << 20)),
+            ] {
+                crate::user32::MoveWindow(&mut ctx, hwnd, 0, 0, w, h, false);
+                let win = crate::user32::state()
+                    .window
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .clone();
+                let got = (win.borrow().width, win.borrow().height);
+                assert_eq!(got, want, "MoveWindow to {w}x{h}");
+            }
+        },
+    );
+}
+
+/// GetSystemMetrics for indexes past the table (SM_REMOTESESSION, SM_SHUTTINGDOWN, a garbage
+/// one) is 0, as on Windows 2000, not a panic.
+#[test]
+fn system_metrics_out_of_range() {
+    let mut ctx = context();
+    for index in [100, 0x1000, 0x2000, 0x2001, u32::MAX] {
+        assert_eq!(
+            crate::user32::GetSystemMetrics(&mut ctx, index),
+            0,
+            "index {index:#x}"
+        );
+    }
+    assert_eq!(crate::user32::GetSystemMetrics(&mut ctx, 2), 16); // SM_CXVSCROLL
+}

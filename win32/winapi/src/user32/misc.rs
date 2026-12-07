@@ -19,7 +19,9 @@ pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX 
     match nIndex {
         0 | 16 => w as i32, // SM_CXSCREEN, SM_CXFULLSCREEN
         1 | 17 => h as i32, // SM_CYSCREEN, SM_CYFULLSCREEN
-        _ => METRICS[nIndex as usize],
+        // An index past the table (SM_CMONITORS 80 is in it; SM_REMOTESESSION 0x1000 and
+        // SM_SHUTTINGDOWN 0x2000 aren't) is one Windows 2000 doesn't know: 0, as there.
+        _ => METRICS.get(nIndex as usize).copied().unwrap_or(0),
     }
 }
 

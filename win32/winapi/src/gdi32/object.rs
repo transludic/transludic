@@ -106,8 +106,13 @@ pub enum GetStockObjectArg {
 }
 
 #[win32_derive::dllexport]
-pub fn GetStockObject(_ctx: &mut Context, i: GetStockObjectArg) -> HGDIOBJ {
+pub fn GetStockObject(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
     use GetStockObjectArg::*;
+    // No such stock object: NULL, as Windows answers.
+    let Ok(i) = i else {
+        log::warn!("GetStockObject({i:?}): no such object");
+        return HGDIOBJ::null();
+    };
     let object = match i {
         WHITE_BRUSH | NULL_BRUSH | DC_BRUSH => {
             Object::Brush(Brush(COLORREF::from_rgb(0xff, 0xff, 0xff)))
