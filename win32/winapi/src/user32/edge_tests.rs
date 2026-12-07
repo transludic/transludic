@@ -181,3 +181,20 @@ fn extreme_mouse_motion() {
         queue.messages.clear();
     });
 }
+
+/// While the screen and the desktop are two sizes, asking for the screen's size records the
+/// divergence in the faked-feature registry (and never silently).
+#[test]
+fn screen_desktop_split_is_faked() {
+    in_own_process(
+        concat!(module_path!(), "::screen_desktop_split_is_faked"),
+        || {
+            let mut ctx = context();
+            crate::user32::GetSystemMetrics(&mut ctx, 0);
+            let snap = crate::faked::snapshot_json();
+            if crate::user32::screen() != crate::user32::DESKTOP_SIZE {
+                assert!(snap.contains("SM_CXSCREEN"), "{snap}");
+            }
+        },
+    );
+}

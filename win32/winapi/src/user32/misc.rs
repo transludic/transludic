@@ -16,6 +16,15 @@ pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX 
     // The screen size follows THESEUS_SCREEN (user32::screen): SM_CXSCREEN/CYSCREEN and the
     // work-area-less SM_CXFULLSCREEN/CYFULLSCREEN, so a program sizes itself to it.
     let (w, h) = crate::user32::screen();
+    if matches!(nIndex, 0 | 1 | 16 | 17) && (w, h) != crate::user32::DESKTOP_SIZE {
+        // On Windows the screen, the desktop window's rect and the display mode agree; here the
+        // screen (THESEUS_SCREEN, 640x480) and the desktop (DESKTOP_SIZE, Direct3D 9's mode)
+        // are still two sizes (branch desktop-unify-fixes makes them one).
+        crate::faked::faked!(
+            "user32",
+            "GetSystemMetrics(SM_CXSCREEN/SM_CYSCREEN): the screen isn't the desktop window's size"
+        );
+    }
     match nIndex {
         0 | 16 => w as i32, // SM_CXSCREEN, SM_CXFULLSCREEN
         1 | 17 => h as i32, // SM_CYSCREEN, SM_CYFULLSCREEN
