@@ -9,7 +9,7 @@
 //! its maps with ReadFileEx and waits with SleepEx(…, TRUE)).
 
 use crate::{HANDLE, kernel32::set_last_error};
-use runtime::{Cont, Context};
+use runtime::Context;
 use std::sync::Mutex;
 
 pub const WAIT_IO_COMPLETION: u32 = 0xc0;
@@ -28,6 +28,18 @@ fn queue(thread_id: u32, func: u32, args: Vec<u32>) {
         func,
         args,
     });
+    // The thread may be in an alertable wait already (queued from another thread): it looks
+    // again (wait_handles_ex).
+    crate::gil::signal();
+}
+
+/// Whether thread `thread_id` has APCs queued (an alertable wait then ends).
+pub fn apc_pending(thread_id: u32) -> bool {
+    QUEUE
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|a| a.thread_id == thread_id)
 }
 
 /// Runs the calling thread's queued APCs, in order; whether there were any. For an alertable wait
@@ -41,7 +53,8 @@ pub fn run_apcs(ctx: &mut Context) -> bool {
             i.map(|i| q.remove(i))
         };
         let Some(apc) = next else { break };
-        ctx.call_guest(Cont(Context::enter_func, apc.func), &apc.args);
+        let f = ctx.indirect32(apc.func);
+        ctx.call_guest(f, &apc.args);
         ran = true;
     }
     ran
@@ -130,4 +143,53 @@ pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32
     };
     queue(tid, pfnAPC, vec![dwData]);
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{CALLBACK_A, ON_CALLBACK, context, in_own_process};
+
+    /// An APC queued by another thread while this one sleeps alertably (SleepEx(…, TRUE)) ends
+    /// the sleep at once: the APC runs and SleepEx returns WAIT_IO_COMPLETION, long before its
+    /// timeout. (Before, an alertable wait only looked at the queue before waiting.)
+    #[test]
+    fn apc_from_another_thread_wakes_alertable_sleep() {
+        in_own_process(
+            concat!(
+                module_path!(),
+                "::apc_from_another_thread_wakes_alertable_sleep"
+            ),
+            || {
+                let mut ctx = context();
+                crate::kernel32::init_state(0, 0..0);
+                let me = ctx.thread_id;
+                let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let seen = ran.clone();
+                ON_CALLBACK.with(|c| {
+                    *c.borrow_mut() = Some(Box::new(move |_, addr, args| {
+                        seen.lock().unwrap().push((addr, args[0]));
+                    }))
+                });
+                let ticket = crate::gil::thread_created();
+                let other = std::thread::spawn(move || {
+                    crate::gil::thread_body(ticket, || {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        queue(me, CALLBACK_A, vec![42, 0, 0, 0, 0]);
+                    })
+                });
+                let start = std::time::Instant::now();
+                let r = crate::kernel32::SleepEx(&mut ctx, 10_000, true);
+                let took = start.elapsed();
+                other.join().unwrap();
+                assert_eq!(r, WAIT_IO_COMPLETION);
+                assert!(
+                    took.as_millis() < 5_000,
+                    "the APC didn't end the sleep ({took:?})"
+                );
+                assert_eq!(*ran.lock().unwrap(), vec![(CALLBACK_A, 42)]);
+                assert!(!apc_pending(me));
+            },
+        );
+    }
 }

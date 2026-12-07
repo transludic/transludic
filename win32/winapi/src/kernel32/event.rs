@@ -196,6 +196,19 @@ fn deadline(ms: u32) -> Option<u32> {
 /// unless this thread holds a lock: the callback's own thread would wait for it, but here it
 /// would enter it recursively (see winmm's on_interrupt).
 pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -> u32 {
+    wait_handles_ex(ctx, handles, all, ms, false)
+}
+
+/// wait_handles, and if `alertable`, also until an APC is queued for this thread (by itself
+/// before, or by another thread during the wait): its APCs then run and the wait returns
+/// WAIT_IO_COMPLETION (SleepEx, WaitFor*ObjectsEx, MsgWaitForMultipleObjectsEx).
+pub fn wait_handles_ex(
+    ctx: &mut Context,
+    handles: &[HANDLE],
+    all: bool,
+    ms: u32,
+    alertable: bool,
+) -> u32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let tid = ctx.thread_id;
     let mut first = true;
@@ -203,6 +216,9 @@ pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -
     let r = crate::gil::wait_until(
         deadline(ms),
         || {
+            if alertable && crate::kernel32::apc_pending(tid) {
+                return Some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
+            }
             if timers && ms != 0 && !std::mem::take(&mut first) {
                 crate::winmm::run_timers(ctx);
             }
@@ -264,6 +280,10 @@ pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -
             }
             WAIT_TIMEOUT
         }
+        Some(Ok(crate::kernel32::WAIT_IO_COMPLETION)) if alertable => {
+            crate::kernel32::run_apcs(ctx);
+            crate::kernel32::WAIT_IO_COMPLETION
+        }
         Some(Ok(r)) => r,
         Some(Err(h)) => {
             log::warn!("wait: {h:?} is not a waitable object");
@@ -286,10 +306,7 @@ pub fn WaitForSingleObjectEx(
     dwMilliseconds: u32,
     bAlertable: bool,
 ) -> u32 /* WAIT_EVENT */ {
-    if bAlertable && super::run_apcs(ctx) {
-        return super::WAIT_IO_COMPLETION;
-    }
-    wait_handles(ctx, &[hHandle], false, dwMilliseconds)
+    wait_handles_ex(ctx, &[hHandle], false, dwMilliseconds, bAlertable)
 }
 
 pub(crate) fn read_handles(ctx: &Context, count: u32, handles: Ptr<u32>) -> Vec<HANDLE> {
@@ -319,11 +336,8 @@ pub fn WaitForMultipleObjectsEx(
     dwMilliseconds: u32,
     bAlertable: bool,
 ) -> u32 /* WAIT_EVENT */ {
-    if bAlertable && super::run_apcs(ctx) {
-        return super::WAIT_IO_COMPLETION;
-    }
     let handles = read_handles(ctx, nCount, lpHandles);
-    wait_handles(ctx, &handles, bWaitAll, dwMilliseconds)
+    wait_handles_ex(ctx, &handles, bWaitAll, dwMilliseconds, bAlertable)
 }
 
 /// A named object: the existing one (ERROR_ALREADY_EXISTS), or a new one, made by `make`.

@@ -969,6 +969,38 @@ pub fn GetWindowTextW(ctx: &mut Context, _hWnd: u32, lpString: u32, nMaxCount: i
     0
 }
 
+/// MsgWaitForMultipleObjects with MWMO_* flags: MWMO_WAITALL (1) waits for all the handles,
+/// MWMO_ALERTABLE (2) also ends the wait for queued APCs (they run, WAIT_IO_COMPLETION), as
+/// Wine's. MWMO_INPUTAVAILABLE changes nothing here: input is reported either way.
+#[win32_derive::dllexport]
+pub fn MsgWaitForMultipleObjectsEx(
+    ctx: &mut Context,
+    nCount: u32,
+    pHandles: Ptr<u32>,
+    dwMilliseconds: u32,
+    dwWakeMask: u32,
+    dwFlags: u32,
+) -> u32 {
+    const MWMO_WAITALL: u32 = 1;
+    const MWMO_ALERTABLE: u32 = 2;
+    let alertable = dwFlags & MWMO_ALERTABLE != 0;
+    if alertable && crate::kernel32::run_apcs(ctx) {
+        return crate::kernel32::WAIT_IO_COMPLETION;
+    }
+    let r = MsgWaitForMultipleObjects(
+        ctx,
+        nCount,
+        pHandles,
+        dwFlags & MWMO_WAITALL != 0,
+        dwMilliseconds,
+        dwWakeMask,
+    );
+    if r == nCount && alertable && crate::kernel32::run_apcs(ctx) {
+        return crate::kernel32::WAIT_IO_COMPLETION;
+    }
+    r
+}
+
 /// SDL_WaitEventTimeout's wait for input, and StarCraft's for its network provider's thread.
 /// A handle already signalled (or signalled during a short sleep) is reported; otherwise it
 /// reports input, so the caller pumps its queue (PeekMessage hands over the turn and runs the
