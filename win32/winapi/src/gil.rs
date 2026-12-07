@@ -21,16 +21,58 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// Tickets: the turn belongs to the holder of ticket `serving`; the next to ask gets `next`.
+/// `retired`: tickets taken for threads that never started (`thread_failed`), which nobody
+/// will wait on; the turn skips them.
 struct Turn {
     serving: u64,
     next: u64,
+    retired: Vec<u64>,
+}
+
+impl Turn {
+    const fn new() -> Self {
+        Turn {
+            serving: 0,
+            next: 1,
+            retired: Vec::new(),
+        }
+    }
+
+    fn take(&mut self) -> u64 {
+        let t = self.next;
+        self.next += 1;
+        t
+    }
+
+    /// The turn goes to the next ticket that someone holds.
+    fn advance(&mut self) {
+        self.serving += 1;
+        while let Some(i) = self.retired.iter().position(|&t| t == self.serving) {
+            self.retired.swap_remove(i);
+            self.serving += 1;
+        }
+    }
+
+    /// Ticket `t` will never be waited on: give it back if it's the last one taken, or else
+    /// have the turn skip it.
+    fn retire(&mut self, t: u64) {
+        if t + 1 == self.next {
+            self.next = t;
+        } else if t == self.serving {
+            self.advance();
+        } else if t > self.serving {
+            self.retired.push(t);
+        }
+    }
+
+    /// Whether a ticket besides the one being served is held.
+    fn others_queued(&self) -> bool {
+        self.next - self.serving - self.retired.len() as u64 > 1
+    }
 }
 
 /// The first thread holds ticket 0.
-static TURN: Mutex<Turn> = Mutex::new(Turn {
-    serving: 0,
-    next: 1,
-});
+static TURN: Mutex<Turn> = Mutex::new(Turn::new());
 static PASSED: Condvar = Condvar::new();
 /// Threads started besides the first: without any, nothing needs handing over.
 static OTHERS: AtomicU32 = AtomicU32::new(0);
@@ -146,9 +188,8 @@ fn wait_ticket(t: u64) {
 fn pass_turn() {
     let t = {
         let mut turn = TURN.lock().unwrap();
-        let t = turn.next;
-        turn.next += 1;
-        turn.serving += 1;
+        let t = turn.take();
+        turn.advance();
         t
     };
     HANDOVERS.fetch_add(1, Ordering::Relaxed);
@@ -158,8 +199,7 @@ fn pass_turn() {
 
 /// Deterministic turns: whether another thread holds a ticket.
 fn others_queued() -> bool {
-    let turn = TURN.lock().unwrap();
-    turn.next - turn.serving > 1
+    TURN.lock().unwrap().others_queued()
 }
 
 fn acquire() {
@@ -181,8 +221,7 @@ fn acquire_turn() {
     HANDOVERS.fetch_add(1, Ordering::Relaxed);
     crate::trace::note_state(1);
     let mut turn = TURN.lock().unwrap();
-    let ticket = turn.next;
-    turn.next += 1;
+    let ticket = turn.take();
     WAITING.fetch_add(1, Ordering::Relaxed);
     while turn.serving != ticket {
         turn = PASSED.wait(turn).unwrap();
@@ -203,7 +242,7 @@ pub fn hold_suspended() {
 }
 
 fn release() {
-    TURN.lock().unwrap().serving += 1;
+    TURN.lock().unwrap().advance();
     if parked::on() {
         parked::wake(&parked::TURN_SEQ);
     } else {
@@ -475,12 +514,94 @@ pub fn thread_created() -> u64 {
     if !parked::on() {
         return 0;
     }
-    let mut turn = TURN.lock().unwrap();
-    let t = turn.next;
-    turn.next += 1;
-    t
+    TURN.lock().unwrap().take()
 }
 
-pub fn thread_failed() {
+/// The thread `thread_created` gave `ticket` to didn't start: with deterministic turns its
+/// ticket is retired, or the turn would stop there for good.
+pub fn thread_failed(ticket: u64) {
     OTHERS.fetch_sub(1, Ordering::Relaxed);
+    if parked::on() {
+        TURN.lock().unwrap().retire(ticket);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Turn;
+    use crate::test_util::in_own_process;
+
+    /// Ends the test process if it deadlocks: the turn never comes back.
+    fn watchdog(secs: u64) {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            eprintln!("deadlocked");
+            std::process::exit(3);
+        });
+    }
+
+    /// With deterministic turns, a thread whose spawn failed (`thread_failed`) mustn't leave the
+    /// turn on its ticket: the creator, and a thread started after it, still get theirs.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn failed_spawn_does_not_deadlock() {
+        in_own_process("gil::tests::failed_spawn_does_not_deadlock", || {
+            watchdog(20);
+            crate::tfork::enable();
+            super::first_thread();
+            let failed = super::thread_created();
+            super::thread_failed(failed);
+            let ticket = super::thread_created();
+            let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let r = ran.clone();
+            let t = std::thread::spawn(move || {
+                super::thread_body(ticket, || {
+                    r.store(true, std::sync::atomic::Ordering::SeqCst)
+                })
+            });
+            // Hand the turn over: the started thread runs and ends, and it comes back.
+            super::blocking(|| ());
+            t.join().unwrap();
+            assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+        });
+    }
+
+    /// A thread that never started (`thread_failed`) mustn't leave the turn stuck on its ticket.
+    #[test]
+    fn failed_thread_ticket_is_retired() {
+        // The creator holds ticket 0 and takes ticket 1 for a thread that fails to start.
+        let mut turn = Turn::new();
+        let failed = turn.take();
+        turn.retire(failed);
+        assert!(!turn.others_queued());
+        // The creator passes the turn: it takes its next ticket and gets it straight back.
+        let t = turn.take();
+        turn.advance();
+        assert_eq!(turn.serving, t);
+    }
+
+    #[test]
+    fn retired_ticket_in_the_middle_is_skipped() {
+        // Ticket 0 runs; 1 is a thread that failed after 2 was taken by a thread that started.
+        let mut turn = Turn::new();
+        let failed = turn.take();
+        let started = turn.take();
+        turn.retire(failed);
+        assert!(turn.others_queued());
+        turn.advance();
+        assert_eq!(turn.serving, started);
+        assert!(turn.retired.is_empty());
+        assert!(!turn.others_queued());
+    }
+
+    #[test]
+    fn retiring_the_served_ticket_moves_on() {
+        let mut turn = Turn::new();
+        let a = turn.take();
+        let b = turn.take();
+        turn.advance();
+        assert_eq!(turn.serving, a);
+        turn.retire(a);
+        assert_eq!(turn.serving, b);
+    }
 }
