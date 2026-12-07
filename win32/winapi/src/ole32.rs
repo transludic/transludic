@@ -8,6 +8,9 @@ pub fn CoInitialize(_ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
 #[win32_derive::dllexport]
 pub fn CoUninitialize(_ctx: &mut Context) {}
 
+/// The classes CoCreateInstance makes (iids.rs names; tc --report-imports reads this).
+pub const CLASSES: &[&str] = &["CLSID_DirectSound", "CLSID_DirectSound8"];
+
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
 /// starts the same). Others, such as the A3D and EAX drivers that audio libraries probe for,
 /// are reported as not registered.
@@ -28,6 +31,18 @@ pub fn CoCreateInstance(
         CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 => crate::dsound::create(ctx),
         _ => {
             log::info!("CoCreateInstance: class {clsid:032x} not available");
+            // A class Windows has (iids.rs) is a faked feature; others (A3D, EAX drivers
+            // audio libraries probe for) aren't on a stock system either.
+            let g: [u8; 16] = ctx.memory.read(rclsid);
+            let known = crate::faked::guid_name(&g).is_some();
+            crate::faked::hit_dyn(
+                if known { "class" } else { "class-unknown" },
+                "ole32",
+                &format!(
+                    "CoCreateInstance({}) refused (REGDB_E_CLASSNOTREG)",
+                    crate::faked::guid_text(&g)
+                ),
+            );
             0
         }
     };

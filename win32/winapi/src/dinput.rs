@@ -288,6 +288,20 @@ pub mod IDirectInput {
     /// Any DirectInput interface (IDirectInputA, 2A, 7A): this object.
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        crate::faked::qi_any(
+            &ctx.memory,
+            "dinput",
+            "IDirectInput",
+            riid,
+            &[
+                "IDirectInputA",
+                "IDirectInputW",
+                "IDirectInput2A",
+                "IDirectInput2W",
+                "IDirectInput7A",
+                "IDirectInput7W",
+            ],
+        );
         let iid = if riid != 0 {
             ctx.memory.read::<u32>(riid)
         } else {
@@ -426,6 +440,20 @@ pub mod IDirectInputDevice {
     /// IDirectInputDevice(2/7)A: this object (its vtable has IDirectInputDevice2's methods).
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        crate::faked::qi_any(
+            &ctx.memory,
+            "dinput",
+            "IDirectInputDevice",
+            riid,
+            &[
+                "IDirectInputDeviceA",
+                "IDirectInputDeviceW",
+                "IDirectInputDevice2A",
+                "IDirectInputDevice2W",
+                "IDirectInputDevice7A",
+                "IDirectInputDevice7W",
+            ],
+        );
         let iid = if riid != 0 {
             ctx.memory.read::<u32>(riid)
         } else {
@@ -532,6 +560,27 @@ pub mod IDirectInputDevice {
             // Axis mode, dead zone and the force feedback properties don't
             // apply to the plain keyboard/mouse we emulate.
             log::warn!("dinput SetProperty: ignoring property {rguidProp:#x}");
+            const NAMES: [&str; 11] = [
+                "?",
+                "DIPROP_BUFFERSIZE",
+                "DIPROP_AXISMODE",
+                "DIPROP_GRANULARITY",
+                "DIPROP_RANGE",
+                "DIPROP_DEADZONE",
+                "DIPROP_SATURATION",
+                "DIPROP_FFGAIN",
+                "DIPROP_FFLOAD",
+                "DIPROP_AUTOCENTER",
+                "DIPROP_CALIBRATIONMODE",
+            ];
+            static SITES: crate::faked::Sites<64> = crate::faked::Sites::new();
+            SITES.hit(rguidProp.min(63) as usize, "flag", "dinput", || {
+                let name = NAMES
+                    .get(rguidProp as usize)
+                    .copied()
+                    .unwrap_or("a property");
+                format!("IDirectInputDevice::SetProperty {name} ({rguidProp:#x}) ignored")
+            });
             return DI_OK;
         }
         let (kind, _) = device(this);

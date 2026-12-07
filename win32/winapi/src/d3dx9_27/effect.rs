@@ -613,7 +613,14 @@ pub mod ID3DXEffect {
 
     /// HRESULT (REFIID riid; void **out)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, out: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
+        crate::faked::qi_any(
+            &ctx.memory,
+            "d3dx9",
+            "ID3DXEffect",
+            riid,
+            &["ID3DXBaseEffect"],
+        );
         note("ID3DXEffect::QueryInterface");
         ID3DXEffect::AddRef(ctx, this);
         ctx.memory.write::<u32>(out, this);

@@ -15,6 +15,8 @@
 //! - `shot <path>`: write the next step's last frame to <path> (PPM)
 //! - `snapshot` (a running process): fork a frozen copy; replies `{"pid":..}`
 //! - `fork` (a frozen copy): fork a running copy; replies `{"pid":..}`
+//! - `faked`: the features winapi faked for the program so far (winapi faked.rs):
+//!   `{"strict":..,"faked":[{"kind","area","what","n"},..]}`
 //! - `quit`; end of file ends the process too.
 //!
 //! Messages to the controller: one JSON line, followed by `bin` bytes when it says so.
@@ -429,6 +431,11 @@ impl Bot {
                     };
                     drop(scan);
                     self.send(&reply, &[]);
+                }
+                // `faked`: what winapi faked for the program so far (faked.rs's table).
+                "faked" => {
+                    let json = crate::faked::snapshot_json();
+                    self.send(&json, &[]);
                 }
                 "quit" => unsafe { libc::_exit(0) },
                 _ => self.send("{\"error\":\"unknown command\"}", &[]),

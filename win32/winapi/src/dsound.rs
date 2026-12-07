@@ -762,9 +762,11 @@ pub fn create(ctx: &mut Context) -> u32 {
     IDirectSound::new(ctx)
 }
 
-/// QueryInterface for an interface we don't implement (IKsPropertySet for EAX, 3D buffers...).
-fn no_interface(ctx: &mut Context, ppv: u32) -> u32 {
+/// QueryInterface for an interface we don't implement (IKsPropertySet for EAX, 3D buffers...):
+/// refused, and counted as faked (faked.rs; in strict mode a failure, for a known interface).
+fn no_interface(ctx: &mut Context, iface: &str, riid: u32, ppv: u32) -> u32 {
     const E_NOINTERFACE: u32 = 0x8000_4002;
+    crate::faked::qi_refused(&ctx.memory, "dsound", iface, riid);
     if ppv != 0 {
         ctx.memory.write::<u32>(ppv, 0);
     }
@@ -870,8 +872,8 @@ pub mod IDirectSound {
     );
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, _this: u32, _riid: u32, ppv: u32) -> u32 {
-        no_interface(ctx, ppv)
+    pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, ppv: u32) -> u32 {
+        no_interface(ctx, "IDirectSound", riid, ppv)
     }
 
     #[win32_derive::dllexport]
@@ -916,6 +918,11 @@ pub mod IDirectSound {
             if fmt.wFormatTag != WAVE_FORMAT_PCM {
                 let tag = fmt.wFormatTag; // packed: copy before formatting
                 log::warn!("dsound: non-PCM format {tag}");
+                crate::faked::value(
+                    "dsound",
+                    "CreateSoundBuffer",
+                    format_args!("non-PCM wFormatTag {tag} (played as PCM)"),
+                );
             }
             WaveFormat::from_wave(&fmt)
         } else {
@@ -930,6 +937,25 @@ pub mod IDirectSound {
             format.channels,
             format.bits,
             desc.dwFlags.bits()
+        );
+        // Capabilities asked for that the mixer doesn't have: 3D positioning and attenuation,
+        // effects, notifications at positions.
+        crate::faked::flags(
+            "dsound",
+            "CreateSoundBuffer",
+            desc.dwFlags.bits(),
+            &[
+                (DSBCAPS_FLAGS::CTRL3D.bits(), "DSBCAPS_CTRL3D"),
+                (DSBCAPS_FLAGS::CTRLFX.bits(), "DSBCAPS_CTRLFX"),
+                (
+                    DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY.bits(),
+                    "DSBCAPS_CTRLPOSITIONNOTIFY",
+                ),
+                (
+                    DSBCAPS_FLAGS::MUTE3DATMAXDISTANCE.bits(),
+                    "DSBCAPS_MUTE3DATMAXDISTANCE",
+                ),
+            ],
         );
         let mut state = lock();
         // The primary buffer describes the output mix rather than holding
@@ -1100,8 +1126,8 @@ pub mod IDirectSoundBuffer {
     );
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, _this: u32, _riid: u32, ppv: u32) -> u32 {
-        no_interface(ctx, ppv)
+    pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, ppv: u32) -> u32 {
+        no_interface(ctx, "IDirectSoundBuffer", riid, ppv)
     }
 
     #[win32_derive::dllexport]

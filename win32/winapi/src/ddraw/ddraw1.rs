@@ -46,6 +46,7 @@ pub mod IDirectDraw {
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, _ppvObject: u32) -> DD {
         let iid = crate::Ptr::<GUID>::new(riid).read(&ctx.memory);
         log::warn!("IDirectDraw::QueryInterface({iid:?}): not supported");
+        crate::faked::qi_refused(&ctx.memory, "ddraw", "IDirectDraw", riid);
         DD::E_NOINTERFACE
     }
 
@@ -369,6 +370,7 @@ pub mod IDirectDrawSurface {
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, _ppvObject: u32) -> DD {
         let iid = crate::Ptr::<GUID>::new(riid).read(&ctx.memory);
         log::warn!("IDirectDrawSurface::QueryInterface({iid:?}): not supported");
+        crate::faked::qi_refused(&ctx.memory, "ddraw", "IDirectDrawSurface", riid);
         DD::E_NOINTERFACE
     }
 
@@ -702,6 +704,7 @@ pub mod IDirectDrawPalette {
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, _ppvObject: u32) -> DD {
         let iid = crate::Ptr::<GUID>::new(riid).read(&ctx.memory);
         log::warn!("IDirectDrawPalette::QueryInterface({iid:?}): not supported");
+        crate::faked::qi_refused(&ctx.memory, "ddraw", "IDirectDrawPalette", riid);
         DD::E_NOINTERFACE
     }
 

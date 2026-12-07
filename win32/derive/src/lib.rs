@@ -20,6 +20,81 @@ mod stub_kind {
     pub const PARTIAL_STUB: u8 = 5;
     /// `panic!` on some path of an otherwise implemented body.
     pub const PARTIAL_PANIC: u8 = 6;
+    /// The body ignores all of its arguments (`_`-named, `this` included) and returns a constant
+    /// (`ignores_args`).
+    pub const IGNORES: u8 = 7;
+    /// The same returning a failure code (E_NOTIMPL...): the program sees the refusal.
+    pub const IGNORES_FAILS: u8 = 8;
+}
+
+/// Whether a builtin accepts its arguments and ignores them all: it has at least one besides
+/// the context (`this` counts: a method that ignores its object), each named `_...`, and its body is a constant (a literal or a
+/// constant's path) after nothing but logging and counting calls. DirectSound 3D's methods
+/// were such (`note(..); S_OK`): Blood Money's sound effects asked for 3D attenuation, got
+/// S_OK, and played at full volume.
+fn ignores_args(sig: &Signature, block: &Block) -> bool {
+    let names: Vec<String> = sig
+        .inputs
+        .iter()
+        .skip(1)
+        .filter_map(|a| match a {
+            FnArg::Typed(t) => match t.pat.as_ref() {
+                Pat::Ident(i) => Some(i.ident.to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    // AddRef and Release of an object that isn't counted are right to ignore it.
+    let name = sig.ident.to_string();
+    if names.is_empty()
+        || !names.iter().all(|n| n.starts_with('_'))
+        || matches!(name.as_str(), "AddRef" | "Release")
+    {
+        return false;
+    }
+    let Some((last, before)) = block.stmts.split_last() else {
+        return false;
+    };
+    let constant = |e: &Expr| match e {
+        Expr::Lit(_) => true,
+        Expr::Path(p) => p.path.segments.last().is_some_and(|s| {
+            s.ident
+                .to_string()
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        }),
+        _ => false,
+    };
+    let ret = match last {
+        Stmt::Expr(e, None) => constant(e),
+        Stmt::Expr(Expr::Return(ExprReturn { expr: Some(e), .. }), _) => constant(e),
+        _ => false,
+    };
+    // Before it: logging macros and plain function calls (`note("...")`) only.
+    ret && before.iter().all(|s| match s {
+        Stmt::Macro(_) => true,
+        Stmt::Expr(Expr::Macro(_), _) => true,
+        Stmt::Expr(Expr::Call(_), Some(_)) => true,
+        _ => false,
+    })
+}
+
+/// Whether an IGNORES body's constant is a failure code (E_NOTIMPL, E_FAIL, DSERR_...): an
+/// honest refusal, unlike S_OK or DS_OK for work not done.
+fn returns_failure(block: &Block) -> bool {
+    let e = match block.stmts.last() {
+        Some(Stmt::Expr(Expr::Return(ExprReturn { expr: Some(e), .. }), _)) => &**e,
+        Some(Stmt::Expr(e, None)) => e,
+        _ => return false,
+    };
+    match e {
+        Expr::Path(p) => p.path.segments.last().is_some_and(|s| {
+            let id = s.ident.to_string();
+            id.starts_with("E_") || id.contains("ERR")
+        }),
+        _ => false,
+    }
 }
 
 /// The name of a macro invocation statement or expression (`todo` for `todo!()`), if `stmt`
@@ -61,7 +136,7 @@ fn macros_in(tokens: proc_macro2::TokenStream, out: &mut Vec<String>) {
 }
 
 /// The stub kind (`stub_kind`) of a builtin with this body.
-fn classify(block: &Block, explicit: bool) -> u8 {
+fn classify(sig: &Signature, block: &Block, explicit: bool) -> u8 {
     if explicit {
         return stub_kind::EXPLICIT;
     }
@@ -88,6 +163,12 @@ fn classify(block: &Block, explicit: bool) -> u8 {
         stub_kind::PARTIAL_STUB
     } else if has("panic") {
         stub_kind::PARTIAL_PANIC
+    } else if ignores_args(sig, block) {
+        if returns_failure(block) {
+            stub_kind::IGNORES_FAILS
+        } else {
+            stub_kind::IGNORES
+        }
     } else {
         stub_kind::NONE
     }
@@ -112,7 +193,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     let input = tokens.clone();
 
     let func: ItemFn = syn::parse_macro_input!(input);
-    let stub_kind = classify(&func.block, explicit_stub);
+    let stub_kind = classify(&func.sig, &func.block, explicit_stub);
     let stub_const = format_ident!("{}_STUB", func.sig.ident);
     let name = func.sig.ident;
     let mut args = Vec::new();
@@ -215,6 +296,29 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
 
     let wrapper_name = format_ident!("{}_stdcall", name);
     let name_lit = name.to_string();
+    // A stub builtin (explicit, or one that ignores its arguments) counts its calls in winapi's
+    // registry of faked features (faked.rs).
+    let faked_hook = match stub_kind {
+        stub_kind::EXPLICIT | stub_kind::IGNORES | stub_kind::IGNORES_FAILS => {
+            // "ignores": succeeds without the work (S_OK); "ignores-fails": returns a failure
+            // code, which the program sees (faked.rs).
+            let kind = if stub_kind == stub_kind::EXPLICIT {
+                "explicit-stub"
+            } else if stub_kind == stub_kind::IGNORES_FAILS {
+                "ignores-fails"
+            } else {
+                "ignores"
+            };
+            quote! {
+                {
+                    static SITE: ::winapi::faked::Site = ::winapi::faked::Site::new(
+                        #kind, "builtin", concat!(module_path!(), "::", #name_lit));
+                    ::winapi::faked::builtin(&SITE);
+                }
+            }
+        }
+        _ => quote! {},
+    };
     let wrapper64_name = format_ident!("{}_win64", name);
     let mut call_args = args.iter().map(|(arg, _)| arg);
     call_args.next(); // skip return_addr
@@ -267,6 +371,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             use ::runtime::*;
             #fetch_args
             ::winapi::trace::note_call(ctx.thread_id, #name_lit, return_addr);
+            #faked_hook
             let trace = ::winapi::trace::get(unsafe { &mut #trace_cache }, file!());
             if matches!(trace, ::winapi::trace::Trace::Before) {
                 #trace
@@ -286,6 +391,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 use ::runtime::*;
                 let sp = ::winapi::win64_home(ctx);
                 #fetch_args64
+                #faked_hook
                 let trace = ::winapi::trace::get(unsafe { &mut #trace_cache }, file!());
                 if matches!(trace, ::winapi::trace::Trace::Before) {
                     #trace

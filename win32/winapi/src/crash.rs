@@ -6,7 +6,9 @@
 //! prints the same line on its console and posts it to telemetry (web/testrun.ts). Fields:
 //! - `kind`: "unknown-addr" (a jump or call to code tc never found; `addr` is the target),
 //!   "panic" (any other Rust panic, `api` naming an unimplemented import), "exit" (ExitProcess,
-//!   with `code`), "fatal" (the program's own fatal error box, MessageBoxA/W). The page adds
+//!   with `code`), "fatal" (the program's own fatal error box, MessageBoxA/W), "unsupported"
+//!   (strict mode, faked.rs: the program hit a feature winapi only fakes; `api` names it, e.g.
+//!   "qi dsound: IDirectSoundBuffer::QueryInterface(IID_IDirectSound3DBuffer) ..."). The page adds
 //!   "trap", "stack" and "oom" for failures the program can't report itself (web/worker.ts).
 //! - `msg`, `at` (the Rust source location), `addr`;
 //! - the guest's state, when the thread has a context: `ret` (the return address of the last
@@ -192,6 +194,12 @@ fn panic_fields(info: &std::panic::PanicHookInfo) -> (&'static str, String) {
         .and_then(|m| m.strip_suffix(" is not implemented"))
     {
         let _ = write!(fields, ",\"api\":{}", json_str(api, 200));
+    }
+    // Strict mode's failures (faked.rs): "unsupported: <kind> <area>: <what> (strict mode...)".
+    if let Some(rest) = msg.strip_prefix("unsupported: ") {
+        let api = rest.split(" (strict mode").next().unwrap_or(rest);
+        let _ = write!(fields, ",\"api\":{}", json_str(api, 300));
+        return ("unsupported", fields);
     }
     match runtime::take_failure() {
         Some((kind, addr)) => {

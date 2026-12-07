@@ -62,11 +62,29 @@ fn buffer_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
             dsound::IDirectSoundBuffer::AddRef(ctx, this);
             this
         }
-        0x279a_fa86 => IDirectSound3DBuffer::new(ctx),
-        0x279a_fa84 => IDirectSound3DListener::new(ctx),
-        0xb021_0783 => IDirectSoundNotify::new(ctx),
+        0x279a_fa86 => {
+            crate::faked::qi_stub_object(
+                "dsound",
+                "IDirectSoundBuffer",
+                "IID_IDirectSound3DBuffer",
+            );
+            IDirectSound3DBuffer::new(ctx)
+        }
+        0x279a_fa84 => {
+            crate::faked::qi_stub_object(
+                "dsound",
+                "IDirectSoundBuffer",
+                "IID_IDirectSound3DListener",
+            );
+            IDirectSound3DListener::new(ctx)
+        }
+        0xb021_0783 => {
+            crate::faked::qi_stub_object("dsound", "IDirectSoundBuffer", "IID_IDirectSoundNotify");
+            IDirectSoundNotify::new(ctx)
+        }
         _ => {
             log::warn!("dsound8: buffer QueryInterface for {iid:#010x}: none");
+            crate::faked::qi_refused(&ctx.memory, "dsound", "IDirectSoundBuffer8", riid);
             ctx.memory.write::<u32>(ppv, 0);
             return E_NOINTERFACE;
         }
