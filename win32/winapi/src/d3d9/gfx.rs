@@ -16,6 +16,11 @@ pub use gl::{Draw, Element, Frame, decl_elements, fvf_elements, rs, ss, tss};
 /// state locked unless said otherwise).
 pub trait Backend {
     fn init(thread: u32, width: u32, height: u32);
+    /// After a lost device (mod.rs rebuild_backend): drop the backend, whose objects the lost
+    /// device held, and make it again (`init`) on the page's new device or context.
+    fn recreate(thread: u32, width: u32, height: u32);
+    /// Wait until the page is done with every command buffer sent (no lock held).
+    fn wait_idle();
     fn forget(this: u32);
     fn draw(ctx: &Context, st: &mut State, d: &Draw);
     fn clear(ctx: &Context, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32, z: f32, s: u32);
@@ -50,6 +55,13 @@ pub struct Gl;
 impl Backend for Gl {
     fn init(thread: u32, width: u32, height: u32) {
         gl::init(thread, width, height)
+    }
+    fn recreate(thread: u32, width: u32, height: u32) {
+        gl::recreate(thread, width, height)
+    }
+    fn wait_idle() {
+        #[cfg(target_family = "wasm")]
+        crate::opengl32::remote::wait_idle();
     }
     fn forget(this: u32) {
         gl::forget(this)
@@ -136,6 +148,8 @@ macro_rules! dispatch {
 
 dispatch! {
     init(thread: u32, width: u32, height: u32);
+    recreate(thread: u32, width: u32, height: u32);
+    wait_idle();
     forget(this: u32);
     draw(ctx: &Context, st: &mut State, d: &Draw);
     clear(ctx: &Context, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32, z: f32, s: u32);
