@@ -173,3 +173,51 @@ fn fpu_state_images_with_a_static_stack() {
     );
     assert!(!gen32(&[0xdd, 0x20]).contains("fcc"));
 }
+
+#[test]
+fn funcs_map() {
+    // One function of two blocks: `xor eax, eax; call $+5` and `ret 8`. The map gives its
+    // extent, the bytes its ret pops and that it calls.
+    use crate::{Block, BlockType, IP};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let block = |addr: u32, bytes: &[u8]| {
+        let instrs =
+            iced_x86::Decoder::with_ip(32, bytes, addr as u64, iced_x86::DecoderOptions::NONE)
+                .into_iter()
+                .map(|iced| Instr {
+                    ip: IP::Flat(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+        Block {
+            name: None,
+            ty: BlockType::Instrs(instrs),
+        }
+    };
+    let mut blocks = HashMap::new();
+    blocks.insert(
+        0x1000,
+        block(0x1000, &[0x31, 0xc0, 0xe8, 0x00, 0x00, 0x00, 0x00]),
+    );
+    blocks.insert(0x1007, block(0x1007, &[0xc2, 0x08, 0x00]));
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        funcs: vec![super::func::Func {
+            entry: 0x1000,
+            blocks: BTreeSet::from([0x1000, 0x1007]),
+        }],
+        owner: BTreeMap::from([(0x1000, 0x1000), (0x1007, 0x1000)]),
+        emitted_blocks: 2,
+        split: HashMap::new(),
+    };
+    let dir = std::env::temp_dir().join(format!("tc-funcs-map-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    super::func::write_funcs_map(dir.to_str().unwrap(), &part, &blocks, &HashMap::new()).unwrap();
+    let text = std::fs::read_to_string(dir.join("funcs.map")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        text,
+        "# theseus funcs map 1\nF 0x1000 0x1000 8 0 1 2\nb 0x1000 0x1007\nb 0x1007 0x100a\n"
+    );
+}

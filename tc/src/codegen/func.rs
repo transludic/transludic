@@ -2231,3 +2231,56 @@ impl<'a> CodeGen<'a> {
 pub fn ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, usize> {
     fpu_ret_depths(part, blocks)
 }
+
+/// `<out>/funcs.map`: each translated function's extent, for tools that run one function on its
+/// own (deusex-web tools/difftest: a translated function against a CPU emulator). Per function,
+/// `F <entry> <group> <ret pop> <float ret> <has call> <blocks>` (group: the entry of the function
+/// a chunk was split from, else its own; ret pop: the bytes its `ret imm16` pops, -1 without a
+/// ret; float ret: x87 depth at its return), then `b <start> <end>` per block (end exclusive).
+pub fn write_funcs_map(
+    outdir: &str,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+) -> anyhow::Result<()> {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(part.owner.len() * 24);
+    let _ = writeln!(out, "# theseus funcs map 1");
+    for f in &part.funcs {
+        let group = part.split.get(&f.entry).copied().unwrap_or(f.entry);
+        let mut pop = -1i64;
+        let mut call = false;
+        let mut lines = String::new();
+        for &b in &f.blocks {
+            let Some(ins) = blocks.get(&b).and_then(instrs) else {
+                continue;
+            };
+            let Some(last) = ins.last() else { continue };
+            for i in ins {
+                match i.iced.mnemonic() {
+                    Mnemonic::Ret => {
+                        let n = if i.iced.op_count() == 1 {
+                            i.iced.immediate16() as i64
+                        } else {
+                            0
+                        };
+                        pop = pop.max(n);
+                    }
+                    Mnemonic::Call => call = true,
+                    _ => {}
+                }
+            }
+            let _ = writeln!(lines, "b {b:#x} {:#x}", last.iced.next_ip32());
+        }
+        let fret = ret_depths.get(&group).copied().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "F {:#x} {group:#x} {pop} {fret} {} {}",
+            f.entry,
+            call as u8,
+            f.blocks.len()
+        );
+        out.push_str(&lines);
+    }
+    crate::write_if_changed(&format!("{outdir}/funcs.map"), out.as_bytes())
+}
