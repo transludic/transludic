@@ -40,23 +40,25 @@ impl Turn {
 
     fn take(&mut self) -> u64 {
         let t = self.next;
-        self.next += 1;
+        // (A u64 of tickets doesn't wrap: one a nanosecond would take 584 years.)
+        self.next = self.next.wrapping_add(1);
         t
     }
 
     /// The turn goes to the next ticket that someone holds.
     fn advance(&mut self) {
-        self.serving += 1;
-        while let Some(i) = self.retired.iter().position(|&t| t == self.serving) {
-            self.retired.swap_remove(i);
-            self.serving += 1;
+        self.serving = self.serving.wrapping_add(1);
+        while self.retired.contains(&self.serving) {
+            let served = self.serving;
+            self.retired.retain(|&t| t != served);
+            self.serving = self.serving.wrapping_add(1);
         }
     }
 
     /// Ticket `t` will never be waited on: give it back if it's the last one taken, or else
     /// have the turn skip it.
     fn retire(&mut self, t: u64) {
-        if t + 1 == self.next {
+        if t.wrapping_add(1) == self.next {
             self.next = t;
         } else if t == self.serving {
             self.advance();
@@ -67,7 +69,10 @@ impl Turn {
 
     /// Whether a ticket besides the one being served is held.
     fn others_queued(&self) -> bool {
-        self.next - self.serving - self.retired.len() as u64 > 1
+        self.next
+            .saturating_sub(self.serving)
+            .saturating_sub(self.retired.len() as u64)
+            > 1
     }
 }
 
@@ -248,6 +253,35 @@ fn release() {
     } else {
         PASSED.notify_all();
     }
+}
+
+/// The guest threads that take turns: the first and those started since (`thread_created`),
+/// less those that ended or failed to start.
+pub fn thread_count() -> u32 {
+    OTHERS.load(Ordering::Relaxed).saturating_add(1)
+}
+
+/// Whether the turn's lock is free (tfork's check of a fork's child: no thread was copied
+/// inside it).
+pub fn turn_free() -> bool {
+    !matches!(TURN.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// Test only: a thread waiting for its turn leaves its futex wait and stays out for `ms`,
+/// blocked on the turn's lock (as a spurious wake-up at the wrong moment would leave it).
+#[cfg(test)]
+pub(crate) fn stall_waiters(ms: std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let turn = TURN.lock().unwrap();
+        parked::wake(&parked::TURN_SEQ);
+        tx.send(()).unwrap();
+        std::thread::sleep(ms);
+        drop(turn);
+    });
+    rx.recv().unwrap();
+    // The woken waiter reaches the lock.
+    std::thread::sleep(std::time::Duration::from_millis(20));
 }
 
 /// Whether other threads exist, so that waits hand over the turn.
@@ -435,7 +469,10 @@ pub fn wait_until<T>(
             continue;
         }
         if parked::on() {
-            // Deterministic turns (see `parked`): look again at the next turn.
+            // Deterministic turns (see `parked`): look again at the next turn. A bot step's
+            // time can run out here too: when every thread waits for good (a deadlock), the
+            // clock moves only through these waits.
+            crate::bot::tick();
             waiting.0 = true;
             idle_turn(now, cap.map(|ms| now.wrapping_add(ms)), false);
             pass_turn();
@@ -524,7 +561,9 @@ pub fn thread_created() -> u64 {
 pub fn thread_failed(ticket: u64) {
     OTHERS.fetch_sub(1, Ordering::Relaxed);
     if parked::on() {
-        TURN.lock().unwrap().retire(ticket);
+        TURN.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retire(ticket);
     }
 }
 

@@ -1965,6 +1965,8 @@ async function main() {
     };
   }
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
+  // Never in a hosted build: HOSTED is a build-time constant, and the hosted bundle doesn't carry
+  // remote.ts at all (it can drive the program and read its memory; hosted_gate_test.mjs).
   if (!HOSTED && params.has("remote")) new Remote(host, "./__remote");
   // Safari ignores user-scalable=no: a pinch or double tap can still zoom the page and leave
   // part of the game off screen. Its own gesture events can be cancelled.
