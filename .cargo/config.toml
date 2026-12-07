@@ -12,6 +12,9 @@ rustflags = ["-C", "link-args=-rdynamic", "-C", "llvm-args=-enable-dfa-jump-thre
 # `xor eax, eax` became `movzx eax, byte ptr`, dropping ah: StarCraft's 0x41ba20, found by
 # tools/difftest; test: runtime registers::tests::byte_load_into_al_keeps_ah, --release).
 # The pass only avoids partial-register stalls. x86 hosts only; wasm doesn't have it.
+# The IR is right (it keeps ah); the backend isn't: .cargo/llvm-fixupbw.ll reproduces it with
+# llc (commands there). Present in LLVM 21.1.8 (rustc 1.94.1) and 23.1.6 (nightly 1.102); remove
+# the flag once llc gets that file right without it.
 [build]
 rustflags = ["-C", "llvm-args=-enable-dfa-jump-thread", "-C", "llvm-args=-fixup-byte-word-insts=false"]
 
