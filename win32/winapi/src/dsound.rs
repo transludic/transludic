@@ -390,6 +390,13 @@ fn log_position(id: u32, b: &mut Buffer, pos: (u32, u32), queued: u32, now: u32)
     }
 }
 
+/// Whether GetCurrentPosition at host time `now` (ms) pumps the mixer: once per ms, the first
+/// call in it (see GetCurrentPosition).
+fn position_pump_due(now: u32) -> bool {
+    static PUMPED_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+    PUMPED_MS.swap(now, std::sync::atomic::Ordering::Relaxed) != now
+}
+
 fn tracing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| host::env_var("THESEUS_DSOUND_TRACE").as_deref() == Some("1"))
@@ -1724,9 +1731,8 @@ pub mod IDirectSoundBuffer {
         // (Bink), would otherwise mix in tiny steps under the lock on every call. (Wine's
         // GetCurrentPosition only reads the cursors its mixer thread keeps: dlls/dsound/buffer.c
         // IDirectSoundBufferImpl_GetCurrentPosition.)
-        static PUMPED_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let now = host::host().time();
-        if PUMPED_MS.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+        if position_pump_due(now) {
             pump_from_app(ctx);
         }
         crate::winmm::mark_audio_timer();
