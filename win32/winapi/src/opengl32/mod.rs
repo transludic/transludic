@@ -697,6 +697,11 @@ pub fn glVertex4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
         crate::gl::exports::glVertex4f(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "immediate-mode variants (glVertex2fv/4f/4fv, glTexCoord3f/4f, glColor3ub/3ubv, glNormal3f/3fv) ignored on the GL 1.x front: nothing emitted"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -706,6 +711,11 @@ pub fn glVertex2fv(_ctx: &mut Context, a0: u32) {
         crate::gl::exports::glVertex2fv(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "immediate-mode variants (glVertex2fv/4f/4fv, glTexCoord3f/4f, glColor3ub/3ubv, glNormal3f/3fv) ignored on the GL 1.x front: nothing emitted"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -715,6 +725,11 @@ pub fn glVertex4fv(_ctx: &mut Context, a0: u32) {
         crate::gl::exports::glVertex4fv(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "immediate-mode variants (glVertex2fv/4f/4fv, glTexCoord3f/4f, glColor3ub/3ubv, glNormal3f/3fv) ignored on the GL 1.x front: nothing emitted"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -724,6 +739,11 @@ pub fn glTexCoord3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
         crate::gl::exports::glTexCoord3f(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "immediate-mode variants (glVertex2fv/4f/4fv, glTexCoord3f/4f, glColor3ub/3ubv, glNormal3f/3fv) ignored on the GL 1.x front: nothing emitted"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -733,6 +753,11 @@ pub fn glTexCoord4f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
         crate::gl::exports::glTexCoord4f(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "immediate-mode variants (glVertex2fv/4f/4fv, glTexCoord3f/4f, glColor3ub/3ubv, glNormal3f/3fv) ignored on the GL 1.x front: nothing emitted"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -742,6 +767,11 @@ pub fn glColor3ub(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
         crate::gl::exports::glColor3ub(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "immediate-mode variants (glVertex2fv/4f/4fv, glTexCoord3f/4f, glColor3ub/3ubv, glNormal3f/3fv) ignored on the GL 1.x front: nothing emitted"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -751,6 +781,11 @@ pub fn glColor3ubv(_ctx: &mut Context, a0: u32) {
         crate::gl::exports::glColor3ubv(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "immediate-mode variants (glVertex2fv/4f/4fv, glTexCoord3f/4f, glColor3ub/3ubv, glNormal3f/3fv) ignored on the GL 1.x front: nothing emitted"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -760,6 +795,11 @@ pub fn glNormal3f(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
         crate::gl::exports::glNormal3f(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "immediate-mode variants (glVertex2fv/4f/4fv, glTexCoord3f/4f, glColor3ub/3ubv, glNormal3f/3fv) ignored on the GL 1.x front: nothing emitted"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -769,6 +809,11 @@ pub fn glNormal3fv(_ctx: &mut Context, a0: u32) {
         crate::gl::exports::glNormal3fv(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "immediate-mode variants (glVertex2fv/4f/4fv, glTexCoord3f/4f, glColor3ub/3ubv, glNormal3f/3fv) ignored on the GL 1.x front: nothing emitted"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -792,6 +837,11 @@ pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
         crate::gl::exports::glTexParameteriv(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glTexParameteriv/fv ignored on the GL 1.x front"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -801,6 +851,11 @@ pub fn glTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
         crate::gl::exports::glTexParameterfv(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glTexParameteriv/fv ignored on the GL 1.x front"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -810,6 +865,11 @@ pub fn glTexEnvi(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {
         crate::gl::exports::glTexEnvi(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "texture environment (glTexEnv*) ignored on the GL 1.x front: every texture modulates (GL 1.1 spec 3.8.5)"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -819,6 +879,11 @@ pub fn glTexEnvf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
         crate::gl::exports::glTexEnvf(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "texture environment (glTexEnv*) ignored on the GL 1.x front: every texture modulates (GL 1.1 spec 3.8.5)"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -828,6 +893,11 @@ pub fn glTexEnviv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
         crate::gl::exports::glTexEnviv(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "texture environment (glTexEnv*) ignored on the GL 1.x front: every texture modulates (GL 1.1 spec 3.8.5)"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -837,6 +907,11 @@ pub fn glTexEnvfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
         crate::gl::exports::glTexEnvfv(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "texture environment (glTexEnv*) ignored on the GL 1.x front: every texture modulates (GL 1.1 spec 3.8.5)"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -846,6 +921,11 @@ pub fn glTexGeni(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {
         crate::gl::exports::glTexGeni(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "texture coordinate generation (glTexGen*) ignored on the GL 1.x front (GL 1.1 spec 2.10.4)"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -855,6 +935,11 @@ pub fn glTexGenf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
         crate::gl::exports::glTexGenf(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "texture coordinate generation (glTexGen*) ignored on the GL 1.x front (GL 1.1 spec 2.10.4)"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -864,6 +949,11 @@ pub fn glTexGenfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
         crate::gl::exports::glTexGenfv(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "texture coordinate generation (glTexGen*) ignored on the GL 1.x front (GL 1.1 spec 2.10.4)"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -885,6 +975,11 @@ pub fn glLoadMatrixd(_ctx: &mut Context, a0: u32) {
         crate::gl::exports::glLoadMatrixd(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "matrix calls (glLoadMatrixd, glMultMatrixd, glTranslated, glScalef/d, glRotatef/d) ignored on the GL 1.x front: the matrix is unchanged"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -894,6 +989,11 @@ pub fn glMultMatrixd(_ctx: &mut Context, a0: u32) {
         crate::gl::exports::glMultMatrixd(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "matrix calls (glLoadMatrixd, glMultMatrixd, glTranslated, glScalef/d, glRotatef/d) ignored on the GL 1.x front: the matrix is unchanged"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -903,6 +1003,11 @@ pub fn glTranslated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
         crate::gl::exports::glTranslated(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "matrix calls (glLoadMatrixd, glMultMatrixd, glTranslated, glScalef/d, glRotatef/d) ignored on the GL 1.x front: the matrix is unchanged"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -912,6 +1017,11 @@ pub fn glScalef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
         crate::gl::exports::glScalef(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "matrix calls (glLoadMatrixd, glMultMatrixd, glTranslated, glScalef/d, glRotatef/d) ignored on the GL 1.x front: the matrix is unchanged"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -921,6 +1031,11 @@ pub fn glScaled(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
         crate::gl::exports::glScaled(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "matrix calls (glLoadMatrixd, glMultMatrixd, glTranslated, glScalef/d, glRotatef/d) ignored on the GL 1.x front: the matrix is unchanged"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -930,6 +1045,11 @@ pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
         crate::gl::exports::glRotatef(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "matrix calls (glLoadMatrixd, glMultMatrixd, glTranslated, glScalef/d, glRotatef/d) ignored on the GL 1.x front: the matrix is unchanged"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -939,6 +1059,11 @@ pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {
         crate::gl::exports::glRotated(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "matrix calls (glLoadMatrixd, glMultMatrixd, glTranslated, glScalef/d, glRotatef/d) ignored on the GL 1.x front: the matrix is unchanged"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -960,6 +1085,11 @@ pub fn glShadeModel(_ctx: &mut Context, a0: u32) {
         crate::gl::exports::glShadeModel(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glShadeModel ignored on the GL 1.x front: GL_FLAT draws smooth"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -981,6 +1111,7 @@ pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {
         crate::gl::exports::glHint(_ctx, a0 as _, a1 as _);
         return;
     }
+    // GL 1.x front: nothing to do (a hint: ignoring it is conformant (GL 1.1 spec 5.6)).
 }
 
 #[win32_derive::dllexport]
@@ -998,7 +1129,13 @@ pub fn glPixelStorei(_ctx: &mut Context, pname: u32, value: i32) {
 }
 
 #[win32_derive::dllexport]
-pub fn glPixelStoref(_ctx: &mut Context, a0: u32, a1: f32) {}
+pub fn glPixelStoref(_ctx: &mut Context, a0: u32, a1: f32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glPixelStoref: pixel-store state ignored (glPixelStorei is honoured)"
+    );
+}
 
 #[win32_derive::dllexport]
 pub fn glReadPixels(
@@ -1041,6 +1178,7 @@ pub fn glFlush(_ctx: &mut Context) {
         crate::gl::exports::glFlush(_ctx);
         return;
     }
+    // GL 1.x front: nothing to do (nothing is queued past a draw call: conformant).
 }
 
 #[win32_derive::dllexport]
@@ -1050,19 +1188,44 @@ pub fn glFinish(_ctx: &mut Context) {
         crate::gl::exports::glFinish(_ctx);
         return;
     }
+    // GL 1.x front: nothing to do (reads flush first: conformant).
 }
 
 #[win32_derive::dllexport]
-pub fn glFogf(_ctx: &mut Context, a0: u32, a1: f32) {}
+pub fn glFogf(_ctx: &mut Context, a0: u32, a1: f32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "fog (glFog*): ignored, nothing is fogged (GL 1.1 spec 3.9)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glFogi(_ctx: &mut Context, a0: u32, a1: i32) {}
+pub fn glFogi(_ctx: &mut Context, a0: u32, a1: i32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "fog (glFog*): ignored, nothing is fogged (GL 1.1 spec 3.9)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glFogfv(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glFogfv(_ctx: &mut Context, a0: u32, a1: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "fog (glFog*): ignored, nothing is fogged (GL 1.1 spec 3.9)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glFogiv(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glFogiv(_ctx: &mut Context, a0: u32, a1: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "fog (glFog*): ignored, nothing is fogged (GL 1.1 spec 3.9)"
+    );
+}
 
 #[win32_derive::dllexport]
 pub fn glLineWidth(_ctx: &mut Context, a0: f32) {
@@ -1083,6 +1246,8 @@ pub fn glPointSize(_ctx: &mut Context, a0: f32) {
         crate::gl::exports::glPointSize(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!("opengl32", "glPointSize ignored on the GL 1.x front");
 }
 
 #[win32_derive::dllexport]
@@ -1092,6 +1257,11 @@ pub fn glPolygonMode(_ctx: &mut Context, a0: u32, a1: u32) {
         crate::gl::exports::glPolygonMode(_ctx, a0 as _, a1 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glPolygonMode ignored on the GL 1.x front: lines and points draw filled"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -1101,19 +1271,45 @@ pub fn glNormalPointer(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
         crate::gl::exports::glNormalPointer(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!("opengl32", "glNormalPointer ignored on the GL 1.x front");
 }
 
 #[win32_derive::dllexport]
-pub fn glPushAttrib(_ctx: &mut Context, a0: u32) {}
+pub fn glPushAttrib(_ctx: &mut Context, a0: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "attribute stack (glPushAttrib/glPopAttrib): state is not saved or restored (GL 1.1 spec 6.1.12)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glPopAttrib(_ctx: &mut Context) {}
+pub fn glPopAttrib(_ctx: &mut Context) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "attribute stack (glPushAttrib/glPopAttrib): state is not saved or restored (GL 1.1 spec 6.1.12)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glPushClientAttrib(_ctx: &mut Context, a0: u32) {}
+pub fn glPushClientAttrib(_ctx: &mut Context, a0: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "client attribute stack (glPushClientAttrib/glPopClientAttrib): arrays and pixel store not saved or restored"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glPopClientAttrib(_ctx: &mut Context) {}
+pub fn glPopClientAttrib(_ctx: &mut Context) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "client attribute stack (glPushClientAttrib/glPopClientAttrib): arrays and pixel store not saved or restored"
+    );
+}
 
 #[win32_derive::dllexport]
 pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
@@ -1152,22 +1348,58 @@ pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
 }
 
 #[win32_derive::dllexport]
-pub fn glLightModeli(_ctx: &mut Context, a0: u32, a1: i32) {}
+pub fn glLightModeli(_ctx: &mut Context, a0: u32, a1: i32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glLightModelfv(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glLightModelfv(_ctx: &mut Context, a0: u32, a1: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glLightf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {}
+pub fn glLightf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glLightfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glLightfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glMaterialfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glMaterialfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glColorMaterial(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glColorMaterial(_ctx: &mut Context, a0: u32, a1: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
+    );
+}
 
 #[win32_derive::dllexport]
 pub fn glGetTexLevelParameteriv(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {
@@ -1176,10 +1408,21 @@ pub fn glGetTexLevelParameteriv(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a
         crate::gl::exports::glGetTexLevelParameteriv(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glGetTexLevelParameteriv on the GL 1.x front: nothing written, the caller reads its own buffer"
+    );
 }
 
 #[win32_derive::dllexport]
-pub fn glGetTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {}
+pub fn glGetTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glGetTexParameteriv: nothing written, the caller reads its own buffer"
+    );
+}
 
 #[win32_derive::dllexport]
 pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
@@ -1188,6 +1431,11 @@ pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
         crate::gl::exports::glReadBuffer(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glReadBuffer/glDrawBuffer ignored on the GL 1.x front: always the back buffer"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -1197,10 +1445,21 @@ pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {
         crate::gl::exports::glDrawBuffer(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glReadBuffer/glDrawBuffer ignored on the GL 1.x front: always the back buffer"
+    );
 }
 
 #[win32_derive::dllexport]
-pub fn glClipPlane(_ctx: &mut Context, a0: u32, a1: u32) {}
+pub fn glClipPlane(_ctx: &mut Context, a0: u32, a1: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "user clip planes (glClipPlane): ignored, nothing is clipped (GL 1.1 spec 2.11)"
+    );
+}
 
 #[win32_derive::dllexport]
 pub fn glLockArraysEXT(_ctx: &mut Context, a0: i32, a1: i32) {
@@ -1209,6 +1468,7 @@ pub fn glLockArraysEXT(_ctx: &mut Context, a0: i32, a1: i32) {
         crate::gl::exports::glLockArraysEXT(_ctx, a0 as _, a1 as _);
         return;
     }
+    // GL 1.x front: nothing to do (EXT_compiled_vertex_array: locking is a hint, arrays are read at draw time).
 }
 
 #[win32_derive::dllexport]
@@ -1218,6 +1478,7 @@ pub fn glUnlockArraysEXT(_ctx: &mut Context) {
         crate::gl::exports::glUnlockArraysEXT(_ctx);
         return;
     }
+    // GL 1.x front: nothing to do (EXT_compiled_vertex_array: locking is a hint).
 }
 
 #[win32_derive::dllexport]
@@ -1227,6 +1488,11 @@ pub fn glActiveTextureARB(_ctx: &mut Context, a0: u32) {
         crate::gl::exports::glActiveTextureARB(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "multitexture (glActiveTextureARB, glClientActiveTextureARB, glMultiTexCoord2f[v]ARB) ignored on the GL 1.x front: unit 0 only"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -1236,6 +1502,11 @@ pub fn glClientActiveTextureARB(_ctx: &mut Context, a0: u32) {
         crate::gl::exports::glClientActiveTextureARB(_ctx, a0 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "multitexture (glActiveTextureARB, glClientActiveTextureARB, glMultiTexCoord2f[v]ARB) ignored on the GL 1.x front: unit 0 only"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -1245,6 +1516,11 @@ pub fn glMultiTexCoord2fARB(_ctx: &mut Context, a0: u32, a1: f32, a2: f32) {
         crate::gl::exports::glMultiTexCoord2fARB(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "multitexture (glActiveTextureARB, glClientActiveTextureARB, glMultiTexCoord2f[v]ARB) ignored on the GL 1.x front: unit 0 only"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -1254,10 +1530,21 @@ pub fn glMultiTexCoord2fvARB(_ctx: &mut Context, a0: u32, a1: u32) {
         crate::gl::exports::glMultiTexCoord2fvARB(_ctx, a0 as _, a1 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "multitexture (glActiveTextureARB, glClientActiveTextureARB, glMultiTexCoord2f[v]ARB) ignored on the GL 1.x front: unit 0 only"
+    );
 }
 
 #[win32_derive::dllexport]
-pub fn glColorTableEXT(_ctx: &mut Context, a0: u32, a1: u32, a2: i32, a3: u32, a4: u32, a5: u32) {}
+pub fn glColorTableEXT(_ctx: &mut Context, a0: u32, a1: u32, a2: i32, a3: u32, a4: u32, a5: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "paletted textures (glColorTableEXT): the palette is ignored"
+    );
+}
 
 #[win32_derive::dllexport]
 pub fn glPrioritizeTextures(_ctx: &mut Context, a0: i32, a1: u32, a2: u32) {
@@ -1266,26 +1553,51 @@ pub fn glPrioritizeTextures(_ctx: &mut Context, a0: i32, a1: u32, a2: u32) {
         crate::gl::exports::glPrioritizeTextures(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // GL 1.x front: nothing to do (a hint: conformant).
 }
 
 #[win32_derive::dllexport]
-pub fn glRasterPos2i(_ctx: &mut Context, a0: i32, a1: i32) {}
+pub fn glRasterPos2i(_ctx: &mut Context, a0: i32, a1: i32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "raster position and pixel drawing (glRasterPos*, glDrawPixels): nothing is drawn (GL 1.1 spec 2.12, 3.6)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glRasterPos2f(_ctx: &mut Context, a0: f32, a1: f32) {}
+pub fn glRasterPos2f(_ctx: &mut Context, a0: f32, a1: f32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "raster position and pixel drawing (glRasterPos*, glDrawPixels): nothing is drawn (GL 1.1 spec 2.12, 3.6)"
+    );
+}
 
 #[win32_derive::dllexport]
 pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32, a5: f32, a6: u32) {
 }
 
 #[win32_derive::dllexport]
-pub fn glDrawPixels(_ctx: &mut Context, a0: i32, a1: i32, a2: u32, a3: u32, a4: u32) {}
+pub fn glDrawPixels(_ctx: &mut Context, a0: i32, a1: i32, a2: u32, a3: u32, a4: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "raster position and pixel drawing (glRasterPos*, glDrawPixels): nothing is drawn (GL 1.1 spec 2.12, 3.6)"
+    );
+}
 
 #[win32_derive::dllexport]
-pub fn glLogicOp(_ctx: &mut Context, a0: u32) {}
+pub fn glLogicOp(_ctx: &mut Context, a0: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!("opengl32", "glLogicOp: logic ops ignored (GLES has none)");
+}
 
 #[win32_derive::dllexport]
-pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {}
+pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!("opengl32", "glLineStipple: lines drawn solid");
+}
 
 // Without the x64 feature these are stubs (see front.rs's versions).
 #[cfg(not(feature = "x64"))]
@@ -1314,6 +1626,11 @@ pub fn glTranslatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
         crate::gl::exports::glTranslatef(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glTranslatef/glPushMatrix/glPopMatrix ignored on the GL 1.x front without the x64 feature"
+    );
 }
 
 #[cfg(not(feature = "x64"))]
@@ -1324,6 +1641,11 @@ pub fn glPushMatrix(_ctx: &mut Context) {
         crate::gl::exports::glPushMatrix(_ctx);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glTranslatef/glPushMatrix/glPopMatrix ignored on the GL 1.x front without the x64 feature"
+    );
 }
 
 #[cfg(not(feature = "x64"))]
@@ -1334,6 +1656,11 @@ pub fn glPopMatrix(_ctx: &mut Context) {
         crate::gl::exports::glPopMatrix(_ctx);
         return;
     }
+    // Known gap on the GL 1.x front (front.rs): registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glTranslatef/glPushMatrix/glPopMatrix ignored on the GL 1.x front without the x64 feature"
+    );
 }
 
 #[cfg(not(feature = "x64"))]
@@ -1351,4 +1678,10 @@ pub fn glDrawElements(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {
 
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]
-pub fn glArrayElement(_ctx: &mut Context, a0: i32) {}
+pub fn glArrayElement(_ctx: &mut Context, a0: i32) {
+    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    crate::faked::faked!(
+        "opengl32",
+        "glArrayElement (without the x64 feature): no vertex emitted"
+    );
+}
