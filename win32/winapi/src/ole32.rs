@@ -117,10 +117,14 @@ pub fn CoGetApartmentType(ctx: &mut Context, pAptType: u32, pAptQualifier: u32) 
 }
 
 /// The classes CoCreateInstance makes (iids.rs names; tc --report-imports reads this).
-pub const CLASSES: &[&str] = &["CLSID_DirectSound", "CLSID_DirectSound8"];
+pub const CLASSES: &[&str] = &[
+    "CLSID_DirectSound",
+    "CLSID_DirectSound8",
+    "CLSID_DxDiagProvider",
+];
 
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
-/// starts the same). Others, such as the A3D and EAX drivers that audio libraries probe for,
+/// starts the same) and the DxDiag provider (dxdiagn.rs). Others, such as the A3D and EAX drivers that audio libraries probe for,
 /// are reported as not registered.
 #[win32_derive::dllexport]
 pub fn CoCreateInstance(
@@ -128,15 +132,24 @@ pub fn CoCreateInstance(
     rclsid: u32,
     _pUnkOuter: u32,
     _dwClsContext: u32,
-    _riid: u32,
+    riid: u32,
     ppv: u32,
 ) -> u32 /* HRESULT */ {
     const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
     const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
+    const CLSID_DXDIAGPROVIDER: u128 = 0xa65b8071_3bfe_4213_9a5b_491da4461ca7;
     const REGDB_E_CLASSNOTREG: u32 = 0x8004_0154;
     let clsid = read_guid(ctx, rclsid);
     let obj = match clsid {
         CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 => crate::dsound::create(ctx),
+        // Wine: dlls/dxdiagn/dxdiag_main.c DXDiagCF_CreateInstance -> DXDiag_CreateDXDiagProvider
+        CLSID_DXDIAGPROVIDER => match crate::dxdiagn::create(ctx, riid) {
+            Ok(obj) => obj,
+            Err(hr) => {
+                ctx.memory.write::<u32>(ppv, 0);
+                return hr;
+            }
+        },
         _ => {
             log::info!("CoCreateInstance: class {clsid:032x} not available");
             // A class Windows has (iids.rs) is a faked feature; others (A3D, EAX drivers

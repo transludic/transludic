@@ -52,6 +52,7 @@ pub mod dinput8;
 mod dllexport;
 pub mod dsound;
 pub mod dsound8;
+pub mod dxdiagn;
 pub mod faked;
 pub mod fxhash;
 pub mod gdi32;
@@ -204,6 +205,10 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // dsound's class objects (DllGetClassObject; dsound8.rs), under the opt-in "dsound8" and
     // last, so no program's builtins renumber.
     ("dsound8", dsound8::IClassFactory::EXPORTS),
+    // The DxDiag provider's interfaces (CoCreateInstance(CLSID_DxDiagProvider); Halo), for a
+    // layout that opts in with "dynamic dxdiagn".
+    ("dxdiagn", dxdiagn::IDxDiagProvider::EXPORTS),
+    ("dxdiagn", dxdiagn::IDxDiagContainer::EXPORTS),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from

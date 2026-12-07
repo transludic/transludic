@@ -20,8 +20,8 @@ pub fn ordinal8(ctx: &mut Context, pvarg: u32) -> u32 {
     0
 }
 
-/// VariantClear (ordinal 9): VT_EMPTY. What it held isn't released: no BSTR or interface is
-/// ever handed out in one here.
+/// VariantClear (ordinal 9): VT_EMPTY. What it held isn't released: the only BSTRs handed out
+/// in one are DxDiag's few properties (dxdiagn.rs), which leak, as nothing else here frees.
 #[win32_derive::dllexport]
 pub fn ordinal9(ctx: &mut Context, pvarg: u32) -> u32 {
     ctx.memory.write::<u16>(pvarg, 0);
