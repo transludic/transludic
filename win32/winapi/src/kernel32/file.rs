@@ -789,6 +789,10 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
         None => (".", &pattern[..]),
     };
+    // A directory other than a drive's root lists "." and ".." first, as Windows (and Wine:
+    // dlls/ntdll/unix/file.c read_directory_data, which passes them on from the host's
+    // directory, and dlls/kernelbase/file.c FindFirstFileExW, which keeps them).
+    let root = dir.len() <= 3 && (dir == "/" || dir.as_bytes().get(1) == Some(&b':'));
     let dir = resolve_real(dir);
     let mut entries = Vec::new();
     for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
@@ -801,7 +805,25 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
             is_dir: entry.is_dir,
         });
     }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    // In NTFS's order: by name, case-insensitively (a program may take the first entry that is a
+    // directory: Halo's profile list, 0x54cb11).
+    entries.sort_by(|a, b| {
+        (a.name.to_ascii_uppercase(), &a.name).cmp(&(b.name.to_ascii_uppercase(), &b.name))
+    });
+    if !root && host::fs::is_dir(&dir) {
+        for d in ["..", "."] {
+            if wildcard_match(file_pattern.as_bytes(), d.as_bytes()) {
+                entries.insert(
+                    0,
+                    FindEntry {
+                        name: d.into(),
+                        size: 0,
+                        is_dir: true,
+                    },
+                );
+            }
+        }
+    }
     if entries.is_empty() {
         super::set_last_error(2); // ERROR_FILE_NOT_FOUND
     }
