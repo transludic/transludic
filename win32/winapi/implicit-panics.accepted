@@ -113,8 +113,14 @@ bot.rs::frame::arith::bot.frames_left-=1 1
 bot.rs::frame::arith::bot.frames_run+=1 1
 bot.rs::frame::unwrap::BOT.lock().unwrap() 1
 bot.rs::init::unwrap::BOT.lock().unwrap() 1
+bot.rs::note_call::arith::host::vclock::elapsed_ns()/1_000_000 1 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
+bot.rs::note_call::index::s.stack[d] 1 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
+bot.rs::note_call::index::s.stack_ret[d] 1 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
+bot.rs::note_exit::arith::codeasu64+1 1 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
 bot.rs::note_stub::arith::*STUBS.lock().unwrap().get_or_insert_with(HashMap::new).entry(what).or_insert(0)+=1 1
 bot.rs::note_stub::unwrap::STUBS.lock().unwrap() 1
+bot.rs::slot::arith::thread+1 2 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
+bot.rs::slot::index::CALLS[threadasusize%CALL_SLOTS] 1 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
 bot.rs::take_coverage::arith::(8*b) 1
 bot.rs::take_coverage::arith::(offset+(w*8+b)asu32) 1
 bot.rs::take_coverage::arith::(offset+iasu32) 1
@@ -122,6 +128,10 @@ bot.rs::take_coverage::arith::m.len/8 1
 bot.rs::take_coverage::arith::n+=1 2
 bot.rs::take_coverage::arith::offset+=m.lenasu32 1
 bot.rs::take_coverage::arith::words*8 1
+bot.rs::threads_json::arith::ended-1 1 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
+bot.rs::threads_json::arith::owner-1 1 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
+bot.rs::threads_json::index::s.stack[d] 1 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
+bot.rs::threads_json::index::s.stack_ret[d] 1 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
 bot.rs::tick::unwrap::BOT.lock().unwrap() 1
 bot.rs::wants_frame::unwrap::BOT.lock().unwrap() 1
 bot.rs::write_ppm::arith::(w*h) 1
@@ -1081,55 +1091,6 @@ d3d9/wgpu/mod.rs::fog_param::index::r[rs::FOGDENSITY] 1
 d3d9/wgpu/mod.rs::fog_param::index::r[rs::FOGEND] 1
 d3d9/wgpu/mod.rs::fog_param::index::r[rs::FOGSTART] 1
 d3d9/wgpu/mod.rs::with::unwrap::GPU.lock().unwrap() 1
-d3d9/wgpu/neutral.rs::Core::array_layer::arith::((1u64<<20)/per.max(1)) 1
-d3d9/wgpu/neutral.rs::Core::array_layer::arith::(ch.2*2) 1
-d3d9/wgpu/neutral.rs::Core::array_layer::arith::c.chunks.len()-1 1
-d3d9/wgpu/neutral.rs::Core::array_layer::arith::self.array_bytes.0+=per*capasu64 1
-d3d9/wgpu/neutral.rs::Core::array_layer::arith::self.array_bytes.1+=level_bytes(w,h,levels,bpt,block) 1
-d3d9/wgpu/neutral.rs::Core::array_layer::arith::self.array_bytes.1+=per 1
-d3d9/wgpu/neutral.rs::Core::array_layer::index::c.chunks[i] 3
-d3d9/wgpu/neutral.rs::Core::array_layer::unwrap::self.arrays.get_mut(&class).unwrap() 1
-d3d9/wgpu/neutral.rs::Core::block::arith::s.blocks_reused+=1 1
-d3d9/wgpu/neutral.rs::Core::count_frame::arith::(all-used) 1
-d3d9/wgpu/neutral.rs::Core::count_frame::arith::(now-s.since) 1
-d3d9/wgpu/neutral.rs::Core::count_frame::arith::(words*4) 1
-d3d9/wgpu/neutral.rs::Core::count_frame::arith::s.frames+=1 1
-d3d9/wgpu/neutral.rs::Core::count_write::arith::s.write_bytes+=nasu64 1
-d3d9/wgpu/neutral.rs::Core::count_write::arith::s.writes+=1 1
-d3d9/wgpu/neutral.rs::Core::draw_now::arith::s.breaks[0]+=1 1
-d3d9/wgpu/neutral.rs::Core::draw_now::arith::s.calls+=1 1
-d3d9/wgpu/neutral.rs::Core::flush_data::arith::s.data_bytes+=nasu64 1
-d3d9/wgpu/neutral.rs::Core::flush_run::arith::header+1 1
-d3d9/wgpu/neutral.rs::Core::flush_run::arith::r.indices.len()*4 1
-d3d9/wgpu/neutral.rs::Core::flush_run::arith::s.calls+=1 2
-d3d9/wgpu/neutral.rs::Core::flush_run::arith::s.merged+=r.draws.len()asu64 1
-d3d9/wgpu/neutral.rs::Core::flush_run::index::r.draws[0] 1
-d3d9/wgpu/neutral.rs::Core::layout::arith::2*slot 1
-d3d9/wgpu/neutral.rs::Core::layout::arith::2*slot+1 1
-d3d9/wgpu/neutral.rs::Core::layout::index::["2d","cube","3d","2d-array"][dimasusize] 1
-d3d9/wgpu/neutral.rs::Core::queue_indexed::arith::i-1 1
-d3d9/wgpu/neutral.rs::Core::queue_indexed::arith::r.indices.len()+countasusize 1
-d3d9/wgpu/neutral.rs::Core::queue_indexed::arith::s.breaks[1]+=1 1
-d3d9/wgpu/neutral.rs::Core::queue_indexed::index::r.ranges[i-1] 1
-d3d9/wgpu/neutral.rs::Core::queue_indexed::index::r.ranges[i] 1
-d3d9/wgpu/neutral.rs::Core::queue_indexed::index::s.breaks[2+i] 1
-d3d9/wgpu/neutral.rs::Core::queue_indexed::unwrap::self.run.as_mut().unwrap() 1
-d3d9/wgpu/neutral.rs::Core::scratch::arith::at+bytes.len() 1
-d3d9/wgpu/neutral.rs::Core::scratch::arith::self.scratch.len().div_ceil(align.max(4))*align.max(4) 1
-d3d9/wgpu/neutral.rs::Core::set_ib::arith::s.ibs+=1 1
-d3d9/wgpu/neutral.rs::Core::set_vb::arith::s.vbs+=1 1
-d3d9/wgpu/neutral.rs::Core::set_vb::index::self.cur.vbs[slot] 2
-d3d9/wgpu/neutral.rs::level_bytes::arith::(lw*lh*bpt) 1
-d3d9/wgpu/neutral.rs::level_bytes::arith::(lw.div_ceil(4)*lh.div_ceil(4)*bpt) 1
-d3d9/wgpu/neutral.rs::words_bytes::arith::w.len()*16 1
-d3d9/wgpu/rec.rs::Rec::call_bytes::arith::at+bytes.len().div_ceil(4) 1
-d3d9/wgpu/rec.rs::Rec::call_bytes::arith::c.len()*4 1
-d3d9/wgpu/rec.rs::Rec::handle::arith::self.handles.get()+1 1
-d3d9/wgpu/rec.rs::Rec::send::arith::self.words.get()+c.len()asu64 1
-d3d9/wgpu/rec.rs::Rec::send::index::BUSY[slot] 1
-d3d9/wgpu/rec.rs::Rec::send::index::BUSY[slot^1] 1
-d3d9/wgpu/rec.rs::Rec::sync::index::BUSY[slot] 1
-d3d9/wgpu/rec.rs::json_str::arith::s.len()+2 1
 d3d9/wgsl.rs::Gen::arith::index::a[k] 1
 d3d9/wgsl.rs::Gen::arith::index::i.src[k] 1
 d3d9/wgsl.rs::Gen::arith::unwrap::i.dst.unwrap() 2
@@ -1175,7 +1136,9 @@ d3d9/wgsl.rs::texture_decls::arith::2*n 1
 d3d9/wgsl.rs::texture_decls::arith::2*n+1 1
 d3d9/wgsl.rs::texture_decls::index::fixups[n] 1
 d3d9/wgsl.rs::texture_decls::index::tex_types[n] 1
-d3d9/wgsl.rs::vertex::index::key.kinds[nasusize&15] 1
+d3d9/wgsl.rs::vertex_conv::arith::1+k 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+d3d9/wgsl.rs::vertex_conv::arith::1+missing.len()asu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+d3d9/wgsl.rs::vertex_conv::index::key.kinds[nasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 d3dx9_27/effect.rs::EffectObj::decode::arith::base+n 1
 d3dx9_27/effect.rs::EffectObj::decode::arith::index-base 1
 d3dx9_27/effect.rs::EffectObj::decode::arith::index-np 1
@@ -1868,8 +1831,10 @@ dsound.rs::Buffer::mix_frames::slice::scratch[1][k..] 1
 dsound.rs::Buffer::positions::arith::framesasu32-1 1
 dsound.rs::Buffer::positions::arith::play*frame_bytes 1
 dsound.rs::Buffer::positions::arith::readasu32*frame_bytes 1
+dsound.rs::IDirectSound::CreateSoundBuffer::arith::host::vclock::elapsed_ns()/1_000_000 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound.rs::IDirectSound::CreateSoundBuffer::unwrap::<DSBUFFERDESC>::read_from_prefix(&ctx.memory[lpcDSBufferDesc..]).unwrap() 1
 dsound.rs::IDirectSound::CreateSoundBuffer::unwrap::<WAVEFORMATEX>::read_from_prefix(&ctx.memory[desc.lpwfxFormat..]).unwrap() 1
+dsound.rs::IDirectSound::DuplicateSoundBuffer::arith::host::vclock::elapsed_ns()/1_000_000 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound.rs::IDirectSound::GetCaps::arith::lpDSCaps+12 1
 dsound.rs::IDirectSound::GetCaps::arith::lpDSCaps+4 2
 dsound.rs::IDirectSound::GetCaps::arith::lpDSCaps+8 1
@@ -1880,8 +1845,11 @@ dsound.rs::IDirectSoundBuffer::Lock::arith::b.trace.locks+=1 1
 dsound.rs::IDirectSoundBuffer::Lock::arith::buffer.addr+at 1
 dsound.rs::IDirectSoundBuffer::Lock::arith::len-len1 1
 dsound.rs::IDirectSoundBuffer::Lock::arith::size-offset 1
+dsound.rs::IDirectSoundBuffer::Play::arith::buffer.plays_total+=1 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound.rs::IDirectSoundBuffer::Play::arith::buffer.trace.plays+=1 1
 dsound.rs::IDirectSoundBuffer::Play::unwrap::state.buffers.get_mut(&this).unwrap() 1
+dsound.rs::IDirectSoundBuffer::Release::arith::released.1+=1 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::IDirectSoundBuffer::Release::unwrap::RELEASED.lock().unwrap() 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound.rs::IDirectSoundBuffer::SetCurrentPosition::arith::buffer.trace.set_pos+=1 1
 dsound.rs::IDirectSoundBuffer::SetCurrentPosition::div::(dwNewPosition/buffer.format.frame_bytes()) 1
 dsound.rs::IDirectSoundBuffer::SetCurrentPosition::div::cursor%frames 1
@@ -1890,7 +1858,7 @@ dsound.rs::IDirectSoundBuffer::Stop::arith::buffer.trace.stops+=1 1
 dsound.rs::IDirectSoundBuffer::Unlock::arith::b.trace.unlocked_bytes+=(dwAudioBytes1+dwAudioBytes2)asu64 1
 dsound.rs::IDirectSoundBuffer::Unlock::arith::b.trace.unlocked_nonzero+=data.chunks_exact(2).filter(|c|c[0]!=0||c[1]!=0).count()asu64 1
 dsound.rs::IDirectSoundBuffer::Unlock::div::(bytes/buffer.format.frame_bytes()) 1
-dsound.rs::IDirectSoundBuffer::Unlock::guest-mem::ctx.memory[p..][..nasusize] 1
+dsound.rs::IDirectSoundBuffer::Unlock::guest-mem::mem[p..][..n] 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound.rs::IDirectSoundBuffer::Unlock::index::c[0] 1
 dsound.rs::IDirectSoundBuffer::Unlock::index::c[1] 1
 dsound.rs::State::mix_chunk::arith::(frames-n) 1
@@ -1906,6 +1874,13 @@ dsound.rs::WaveFormat::frame_bytes::arith::(self.bits/8) 1
 dsound.rs::WaveFormat::frame_bytes::arith::self.channels*(self.bits/8).max(1) 1
 dsound.rs::Written::add::arith::self.bytes+=data.len()asu64 1
 dsound.rs::Written::add::slice::data[..data.len().min(room)] 1
+dsound.rs::bot_report::arith::host::vclock::elapsed_ns()/1_000_000 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::bot_report::index::state.buffers[&id] 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::bot_report::unwrap::RELEASED.lock().unwrap() 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::bot_report::unwrap::STATE.lock().unwrap() 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::gains_3d::arith::(p.inside_cone/2) 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::gains_3d::arith::(p.outside_cone/2) 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::gains_3d::clamp::.clamp(inside,outside) 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound.rs::host_queued_frames::arith::state.stream().queued_bytes()/HOST_FRAME_BYTES 1
 dsound.rs::init::unwrap::STATE.lock().unwrap() 1
 dsound.rs::note_thread::arith::stalledasu64*1000/HOST_RATEasu64 1
@@ -1917,6 +1892,40 @@ dsound.rs::pump_with::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
 dsound.rs::target_queue_bytes::arith::ms.clamp(10,1000)*HOST_RATE/1000*HOST_FRAME_BYTES 1
 dsound.rs::top_up::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
 dsound.rs::trace_report::unwrap::state.buffers.get_mut(&id).unwrap() 1
+dsound8.rs::IDirectSound3DBuffer::buffer::unwrap::BUFFER_OF.lock().unwrap() 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::IDirectSound3DBuffer::of_buffer::unwrap::BUFFER_OF.lock().unwrap() 2 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_listener::arith::at+16 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_listener::arith::at+28 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_listener::arith::at+4 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_listener::arith::at+40 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_listener::arith::at+o 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_params::arith::at+16 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_params::arith::at+28 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_params::arith::at+32 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_params::arith::at+36 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_params::arith::at+4 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_params::arith::at+48 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_params::arith::at+52 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_params::arith::at+56 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_params::arith::at+60 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::read_vec::arith::at+o 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_listener::arith::at+16 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_listener::arith::at+28 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_listener::arith::at+4 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_listener::arith::at+40 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_listener::arith::at+52 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_listener::arith::at+56 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_listener::arith::at+60 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_params::arith::at+16 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_params::arith::at+28 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_params::arith::at+32 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_params::arith::at+36 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_params::arith::at+4 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_params::arith::at+48 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_params::arith::at+52 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_params::arith::at+56 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_params::arith::at+60 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound8.rs::write_vec::arith::at+4*iasu32 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 fxhash.rs::FxHasher::write::slice::w[..rest.len()] 1
 fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
 gdi32/bitmap.rs::CreateCompatibleBitmap::arith::w*h*4 1
@@ -1944,8 +1953,6 @@ gdi32/dc.rs::LineTo::slice::pixels[i..][..4] 2
 gdi32/dc.rs::LineTo::unwrap::state.dcs.get_mut(hdc).unwrap() 1
 gdi32/dc.rs::MoveToEx::unwrap::lppt.write(&mutctx.memory,dc.pos).unwrap() 1
 gdi32/dc.rs::MoveToEx::unwrap::state.dcs.get_mut(hdc).unwrap() 1
-gdi32/dc.rs::SetLayout::explicit::todo!() 1
-gdi32/dc.rs::SetPixel::explicit::todo!() 1
 gdi32/dc.rs::SetROP2::abi-enum::rop2:R2 1
 gdi32/dc.rs::SetROP2::unwrap::state.dcs.get_mut(hdc).unwrap() 1
 gdi32/extra.rs::CreateDIBSection::arith::bitmap.stride()*bitmap.height 1
@@ -2005,6 +2012,402 @@ gil.rs::timed_wait::unwrap::SIGNALED.wait_timeout(signals,std::time::Duration::f
 gil.rs::wait_ticket::unwrap::TURN.lock().unwrap() 2
 gil.rs::wait_until::unwrap::SIGNALED.wait_while(signals,|s|*s==seen).unwrap() 1
 gil.rs::wait_until::unwrap::SIGNALS.lock().unwrap() 2
+gl/arb.rs::Parser::binding::arith::8+i.unwrap_or(0) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::binding::str-slice::s[8..] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::def::arith::DEF_BASE+self.defs.len()asu16 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::fix_scratch::arith::base+(r.num-0x4000) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::instruction::arith::n+1 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::instruction::index::args[0] 7 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::instruction::index::args[1] 4 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::instruction::index::args[2] 4 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::instruction::index::args[3] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::instruction::index::args[k] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::resolve::arith::c+i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::scratch_temp::arith::0x4000+kasu16 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::split_swizzle::arith::dot+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::split_swizzle::str-slice::s[..dot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::split_swizzle::str-slice::s[dot+1..] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::src::index::c[0] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::src::index::c[1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::src::index::c[2] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::src::index::c[3] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::src::index::o.swizzle[kasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::state_matrix::arith::16+idx.unwrap_or(0)asu8 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::state_matrix::arith::TEXTURE0+idx.unwrap_or(0)asu8 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::state_matrix::arith::b.trim().parse::<u8>().unwrap_or(3)+1-first 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::state_matrix::arith::r+4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::state_matrix::arith::r+e 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::state_matrix::str-slice::s[r+4..s[r..].find(']').map_or(s.len(),|e|r+e)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::state_matrix::str-slice::s[r..] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::statement::arith::first+count 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::statement::arith::item.len()-1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::statement::arith::self.temps+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::statement::index::w[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::statement::index::w[1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::statement::str-slice::item[8..] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::statement::str-slice::item[item.find('[').unwrap()+1..item.len()-1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::statement::str-slice::st[..i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::statement::str-slice::st[i..] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::statement::unwrap::item.find('[').unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::Parser::statement::unwrap::r.split_once("..").unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::indexed::arith::i+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::indexed::str-slice::s[..i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::indexed::str-slice::s[i+1..] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::literal::index::out[i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::parse::arith::(n-8) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::parse::arith::8+nasu8 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::parse::str-slice::text[..text.len().min(20)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::split_args::arith::depth+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/arb.rs::split_args::arith::depth-=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::arith::(th-cy) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::arith::(tw-cx) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::arith::(vx+vw).clamp(cx,tw)-cx 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::arith::(vx-cx) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::arith::(vy+vh).clamp(cy,th)-cy 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::arith::(vy-cy) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::arith::(x+w) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::arith::(y+h) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::arith::x1-x0 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::arith::y1-y0 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::clamp::.clamp(0,th) 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::clamp::.clamp(0,tw) 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::clamp::.clamp(cx,tw) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::clamp::.clamp(cy,th) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::clamp::.clamp(x0asi32,tw) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::apply_view::clamp::.clamp(y0asi32,th) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::arb_array::arith::nasusize-8 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::arb_array::index::self.st.generic[nasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::arb_array::index::self.st.texcoord[nasusize-8] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::arb_consts::arith::(atasusize)+k 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::current::arith::nasusize-8 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::current::index::self.st.attribs[nasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::current::index::self.st.units[nasusize-8] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::(8+u) 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::(ffp::PB_ENVasusize)+u 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::(firstasi32+base_vertex) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::-(vminasi32) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::1+k 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::1+wideasu8 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::12+4*(nasusize-8) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::12+4*u 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::2*t.0 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::2*t.0+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::8+uasu32 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::a.ptrasusize+(v*stride)asusize 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::at+es 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::feeds.iter().map(|(_,f)|matchf{Feed::Bytes(b,_,_)=>b.len()+4,_=>0,}).sum::<usize>()+elems.as_ref().map_or(0,|e|e.len()*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::first+count-1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::first+i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::nvertsasusize*16 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::off+4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::ptr-s.1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::ptr-s.1+fsize(fmt) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::s.1+(vmax+1)*s.2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::s.1+vmin*s.2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::s.bind_groups+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::s.draws+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::s.pipelines+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::scratch_need+8192 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::self.draws+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::arith::vmax-vmin+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::div::(out.len()/nvertsasusize) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::explicit::unreachable!() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::guest-mem::mem[atasu32..][..es] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::index::f.units[u] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::index::ix[iasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::index::k.texgen[u][c] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::index::pb[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::index::self.dummies[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::index::self.programs[&p] 4 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::index::self.programs[p] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::index::self.st.texcoord[u] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::index::self.st.units[u] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::index::unit.texgen[c] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::index::vb[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::slice::[0;16][..direct_f.map_or(16,|f|f.1asusize)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::slice::verts[vasusize][off..off+4] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::unwrap::direct_format(&a).unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::unwrap::e.iter().max().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::unwrap::e.iter().min().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::unwrap::imm.unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw::unwrap::unit.matrix.last().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw_elements::arith::(count*size) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw_elements::arith::ptrasusize+n 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw_elements::guest-mem::mem[ptr..][..n] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw_elements::index::c[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw_elements::index::c[1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::draw_elements::unwrap::c.try_into().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_fragment::arith::4+(t-0x84C0)asu8 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_fragment::index::[1,2,3][slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_fragment::index::env.op_alpha[i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_fragment::index::env.op_rgb[i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_fragment::index::env.src_alpha[i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_fragment::index::env.src_rgb[i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_fragment::index::k.units[u] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_fragment::index::self.st.units[u] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_fragment::index::self.st.units[u].bound[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_fragment::index::self.textures[&self.st.units[u].bound[slot]] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::arith::base+4+casu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::arith::base+rasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::arith::ffp::VB_MODELVIEW+rasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::arith::ffp::VB_MVP+rasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::arith::ffp::VB_NORMAL_MATRIX+rasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::arith::ffp::VB_TEXCOORD+uasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::arith::ffp::VB_UNITS+8*uasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::arith::r*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::arith::r*4+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::arith::r*4+2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::index::inv[r*4+1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::index::inv[r*4+2] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::index::inv[r*4] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::index::st.units[u] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::index::unit.texgen[c] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::ffp_vs_block::unwrap::unit.matrix.last().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::matrix::arith::(w-arb::TEXTURE0) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::matrix::arith::arb::TEXTURE0+UNITSasu8 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::matrix::index::self.st.units[(w-arb::TEXTURE0)asusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::module::arith::(8+u) 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::module::index::key.tex_types[uasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::pipeline::index::["none","front","back"][k.cullasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::pipeline::index::["point-list","line-list","line-strip","triangle-list","triangle-strip",][k.topologyasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::pipeline::index::f[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::pipeline::index::f[1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::pipeline::index::f[2] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::pipeline::index::f[3] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::room::arith::self.core.data.len()*16+32768 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::room::arith::self.core.hd.len()*16+16 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::room::arith::self.core.scratch.len()+scratch+4096 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::unit_texture::arith::key[6]-1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::unit_texture::index::["repeat","mirror-repeat","clamp-to-edge"][kasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::Front::unit_texture::index::self.st.units[u].bound[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::alpha_code::arith::(st.alpha_func-0x0200+1) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::component::arith::2*k 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::component::arith::2*k+1 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::component::arith::4*k 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::component::arith::4*k+4 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::component::arith::8*k 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::component::arith::8*k+8 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::component::index::bytes[2*k+1] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::component::index::bytes[2*k] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::component::index::bytes[k] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::component::slice::bytes[4*k..4*k+4] 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::component::slice::bytes[8*k..8*k+8] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::topology::arith::b+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::topology::arith::b+2 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::topology::arith::b+3 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::topology::arith::i+1 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::topology::arith::i+2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::topology::arith::i+3 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::topology::arith::i+=2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::topology::arith::n32/4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::topology::arith::q*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/draw.rs::topology::div::(i+1)%n32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::client_array::index::st.texcoord[u] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::f4::arith::p+4*iasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::get::arith::(0x84C0+st.activeasu32) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::get::arith::(0x84C0+st.client_activeasu32) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::get::index::st.units[st.active] 4 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::get_values::arith::out+4*i 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::get_values::arith::out+8*i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::get_values::arith::out+i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glAreTexturesResident::arith::residences+i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glColor3ubv::arith::v+iasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glColor4ubv::arith::v+iasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glDeleteBuffersARB::arith::buffers+4*i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glDeleteProgramsARB::arith::programs+4*i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glDeleteTextures::arith::textures+4*i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glDisableVertexAttribArrayARB::index::f.st.generic[indexasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glEnableVertexAttribArrayARB::index::f.st.generic[indexasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glGenTextures::arith::textures+4*iasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glMultiTexCoord2fARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glMultiTexCoord2fvARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glMultiTexCoord3fARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glMultiTexCoord3fvARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glMultiTexCoord4fARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glMultiTexCoord4fvARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glProgramStringARB::guest-mem::ctx.memory[string..][..lenasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glPushMatrix::unwrap::s.last().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::arith::((sy*bw+sx)*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::arith::(width*bpp).div_ceil(align)*align 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::arith::k+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::arith::k+2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::arith::k+3 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::arith::o+k 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::arith::pixels+j*row+i*bpp 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::arith::x+i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::arith::y+j 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::index::c[kasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::index::px[k+1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::index::px[k+2] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::index::px[k+3] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::index::px[k] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glStencilFunc::index::f.st.stencil[f.st.stencil_face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glStencilMask::index::f.st.stencil[f.st.stencil_face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glStencilOp::index::f.st.stencil[f.st.stencil_face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glTexCoord2f::index::f.st.units[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glTexCoord2fv::index::f.st.units[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glTexCoord3f::index::f.st.units[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glTexCoord3fv::index::f.st.units[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glTexCoord4f::index::f.st.units[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glTexCoordPointer::index::f.st.texcoord[u] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glTexEnviv::arith::params+4*iasu32 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glTexGeniv::arith::params+4*iasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glVertexAttrib4fARB::index::f.st.attribs[indexasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glVertexAttrib4fvARB::index::f.st.attribs[indexasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glVertexAttribPointerARB::index::f.st.generic[i] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::guest_str::arith::p+s.len()asu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::guest_str::arith::s.len()asu32+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::guest_str::guest-mem::ctx.memory[p..][..s.len()] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::guest_str::slice-api::.copy_from_slice(s.as_bytes()) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::guest_str::unwrap::STRS.lock().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::imm_vertex::arith::12+4*u 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::imm_vertex::arith::16+4*u 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::imm_vertex::index::st.units[u] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::imm_vertex::slice-api::.copy_from_slice(&p) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::imm_vertex::slice-api::.copy_from_slice(&st.color) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::imm_vertex::slice-api::.copy_from_slice(&st.normal) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::imm_vertex::slice-api::.copy_from_slice(&st.units[u].texcoord) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::imm_vertex::slice::x[12+4*u..16+4*u] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::is_cap::arith::(cap-0x0C60) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::is_cap::index::st.units[u] 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::is_cap::index::st.units[u].texgen[(cap-0x0C60)asusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::m16d::arith::p+8*iasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::m16f::arith::p+4*iasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::put_i32s::arith::p+4*iasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::set_cap::arith::(cap-0x0C60) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::set_cap::index::st.units[u] 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::set_cap::index::st.units[u].texgen[(cap-0x0C60)asusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::arith::(pname-0x8580) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::arith::(pname-0x8588) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::arith::(pname-0x8590) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::arith::(pname-0x8598) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::index::env.op_alpha[(pname-0x8598)asusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::index::env.op_rgb[(pname-0x8590)asusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::index::env.src_alpha[(pname-0x8588)asusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::index::env.src_rgb[(pname-0x8580)asusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::index::f.st.units[u] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::index::v[0] 5 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::index::v[1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::index::v[2] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_env::index::v[3] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_gen::arith::j*4+i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_gen::index::f.st.units[u].texgen[c] 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_gen::index::inv[j*4+i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::tex_gen::index::v[i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::fragment::arith::(n-4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::fragment::arith::2*n 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::fragment::arith::2*n+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::fragment::arith::PB_ENV+nasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::fragment::index::aa[i] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::fragment::index::ar[i] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::fragment::index::tc[n] 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::vertex::arith::(8+u) 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::vertex::arith::8+u 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::vertex::arith::VB_MVP+casu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::vertex::arith::VB_TEXCOORD+uasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::vertex::arith::VB_UNITS+8*uasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::vertex::arith::base+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::vertex::arith::base+2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::vertex::arith::base+3 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::vertex::arith::base+4+casu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::vertex::index::k.texgen[u] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/ffp.rs::vertex::index::k.texgen[u][c] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::bind_texture::index::self.st.units[self.st.active].bound[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::bound_name::arith::(t-e::CUBE_POSITIVE_X) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::bound_name::index::self.st.units[self.st.active].bound[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::buffer_data::guest-mem::mem[data..][..sizeasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::buffer_data::slice-api::.copy_from_slice(&mem[data..][..sizeasusize]) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::buffer_sub_data::arith::(offset+size) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::buffer_sub_data::arith::offset+size 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::buffer_sub_data::guest-mem::mem[data..][..sizeasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::buffer_sub_data::slice-api::.copy_from_slice(&mem[data..][..sizeasusize]) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::buffer_sub_data::slice::b.data[offsetasusize..end] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::clear::arith::(x+w) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::clear::arith::(y+h) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::clear::arith::x1-x0 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::clear::arith::y1-y0 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::clear::clamp::.clamp(0,self.hasi32) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::clear::clamp::.clamp(0,self.wasi32) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::clear::clamp::.clamp(x0asi32,self.wasi32) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::clear::clamp::.clamp(y0asi32,self.hasi32) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::compressed_tex_image::arith::(w.div_ceil(4)*block) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::compressed_tex_image::guest-mem::mem[data..][..sizeasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::compressed_tex_image::index::p[3] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::copy_tex::index::t.defined[face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::define_level::arith::32-t.w.max(t.h).max(t.d).leading_zeros() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::define_level::arith::n+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::define_level::arith::w*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::define_level::arith::w.div_ceil(4)*ifk==1{8}else{16} 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::define_level::index::t.defined[face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::define_level::unwrap::self.textures.get_mut(&name).unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::define_level::unwrap::t.gpu.unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::gen_names::arith::self.next_name+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::get_buffer_sub_data::arith::(offset+size) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::get_buffer_sub_data::guest-mem::mem[out..][..src.len()] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::get_buffer_sub_data::slice::b.data[(offsetasusize).min(end)..end] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::gpu_buffer::arith::(b.data.len()asu32).div_ceil(4)*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::gpu_buffer::arith::(z.div_ceil(4)*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::gpu_buffer::arith::s.hazard_submits+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::gpu_buffer::index::self.buffers[&name] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::gpu_buffer::slice::b.data[(len&!3)asusize..] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::gpu_buffer::slice::b.data[aasusize..zasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::gpu_buffer::unwrap::b.gpu.unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::gpu_buffer::unwrap::self.buffers.get_mut(&name).unwrap() 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::level_parameter::arith::(w*h*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::level_parameter::arith::(w.div_ceil(4)*h.div_ceil(4)*ifk==1{8}else{16}) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::map_buffer::guest-mem::ctx.memory[p..][..b.data.len()] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::new::index::dummies[i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::program_string::arith::self.prog_versions+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::read_back::arith::(self.w*self.h*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::realize::unwrap::self.textures.get_mut(&name).unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::swap::arith::self.frames+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::tex_image::arith::h*d 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::tex_sub_image::arith::w*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::tex_sub_image::arith::xasu64+wasu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::tex_sub_image::arith::yasu64+hasu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unmap_buffer::guest-mem::ctx.memory[p..][..n] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unmap_buffer::slice-api::.copy_from_slice(&ctx.memory[p..][..n]) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::arith::((y*w)asusize+x)*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::arith::(row_px*px_bytes).div_ceil(align.max(1)asu32)*align.max(1)asu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::arith::(w*h*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::arith::(w*px_bytes) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::arith::comps*bpc 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::arith::k*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::arith::k*4+4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::arith::ptr+skip_rowsasu32*stride+skip_pxasu32*px_bytes 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::arith::start+y*stride 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::arith::x*px_bytesasusize 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::guest-mem::mem[start+y*stride..][..(w*px_bytes)asusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::index::p[k] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::slice::out[((y*w)asusize+x)*4..][..4] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::slice::p[k*4..k*4+4] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Front::unpack_rgba::slice::row[x*px_bytesasusize..] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::Texture::complete_levels::slice::self.defined[..faces] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::create::unwrap::FRONT.lock().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::make_current::unwrap::FRONT.lock().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::program_wgsl_fragment::index::key.tex_types[uasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/mod.rs::with::unwrap::FRONT.lock().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::Array::elem_size::arith::self.size*self.type_size() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::GlState::mv::unwrap::self.modelview.last().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::GlState::proj::unwrap::self.projection.last().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::GlState::stack::index::self.units[self.active] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::GlState::top::unwrap::self.stack().last_mut().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::mul::arith::c*4+k 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::mul::arith::c*4+row 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::mul::arith::k*4+row 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::mul::index::a[k*4+row] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::mul::index::b[c*4+k] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::mul::index::r[c*4+row] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::row::arith::12+r 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::row::arith::4+r 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::row::arith::8+r 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::row::index::m[12+r] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::row::index::m[4+r] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::row::index::m[8+r] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::row::index::m[r] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::transpose::arith::(i%4)*4+i/4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::transpose::arith::i/4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/state.rs::transpose::index::m[(i%4)*4+i/4] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 handle.rs::V::reserve::arith::self.next.to_raw()+1 1
 heap.rs::FreeList::add_segment::arith::(size-(start-addr)) 1
 heap.rs::FreeList::add_segment::arith::addr+(4u32.wrapping_sub(addr)&SLACK) 1
@@ -2206,6 +2609,10 @@ kernel32/env.rs::env_set::unwrap::SET_VARS.lock().unwrap() 1
 kernel32/event.rs::ReleaseMutex::arith::m.count-=1 1
 kernel32/event.rs::ReleaseSemaphore::arith::s.count+=lReleaseCount 1
 kernel32/event.rs::ReleaseSemaphore::arith::s.countasu64+lReleaseCountasu64 1
+kernel32/event.rs::SetWaitableTimer::arith::((-due)/10_000) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/event.rs::SetWaitableTimer::arith::(-due) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/event.rs::Timer::check::arith::(late+1)*self.period 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/event.rs::Timer::check::div::now.wrapping_sub(due)/self.period 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 kernel32/event.rs::add_ref::arith::*refs+=1 1
 kernel32/event.rs::close::arith::*refs-=1 1
 kernel32/event.rs::named::arith::*refs+=1 1
@@ -2322,6 +2729,23 @@ kernel32/heap.rs::heap_realloc::arith::addrasusize+n 1
 kernel32/heap.rs::heap_realloc::arith::new_addr+old_size 1
 kernel32/heap.rs::heap_realloc::guest-mem::mem[new_addr+old_size..][..(bytes-old_size)asusize] 1
 kernel32/heap.rs::kernel32::heap::explicit::panic!("unknownheaphandle{hHeap:#x}") 1
+kernel32/legacy.rs::GlobalAddAtomA::arith::0xc000+iasu16 2 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalAddAtomA::arith::0xc000+t.names.len()asu16-1 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalAddAtomA::index::t.names[i] 2 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalAddAtomA::unwrap::ATOMS.lock().unwrap() 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalDeleteAtom::arith::(nAtom-0xc000) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalDeleteAtom::unwrap::ATOMS.lock().unwrap() 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalFindAtomA::arith::0xc000+iasu16 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalFindAtomA::unwrap::ATOMS.lock().unwrap() 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalGetAtomNameA::arith::(nAtom-0xc000) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalGetAtomNameA::arith::lpBuffer+nasu32 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalGetAtomNameA::arith::nSizeasusize-1 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalGetAtomNameA::guest-mem::ctx.memory[lpBuffer..][..n] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalGetAtomNameA::slice-api::.copy_from_slice(&name.as_bytes()[..n]) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalGetAtomNameA::slice::name.as_bytes()[..n] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::GlobalGetAtomNameA::unwrap::ATOMS.lock().unwrap() 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::WriteConsoleA::guest-mem::ctx.memory[lpBuffer..][..n] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+kernel32/legacy.rs::lstrcmpW::arith::p+2*i 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 kernel32/misc.rs::GetComputerNameA::arith::lpBuffer.addr+name.len()asu32 1
 kernel32/misc.rs::GetComputerNameA::arith::name.len()+1 1
 kernel32/misc.rs::GetComputerNameA::guest-mem::ctx.memory[lpBuffer.addr..][..name.len()] 1
@@ -3017,6 +3441,12 @@ ole32.rs::read_guid::arith::addr+4 1
 ole32.rs::read_guid::arith::addr+6 1
 ole32.rs::read_guid::arith::addr+8 1
 ole32.rs::read_guid::unwrap::ctx.memory[addr+8..][..8].try_into().unwrap() 1
+oleaut32.rs::ordinal4::arith::(strIn+bytes) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+oleaut32.rs::ordinal4::arith::bytes+6 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+oleaut32.rs::ordinal4::arith::p+4 2 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+oleaut32.rs::ordinal4::arith::p+4+bytes 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+oleaut32.rs::ordinal4::arith::pasusize+4 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+oleaut32.rs::ordinal4::guest-mem::ctx.memory[p+4..][..bytesasusize] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 opengl32/front.rs::Gl::add::arith::2*q 1
 opengl32/front.rs::Gl::add::arith::4*q 2
 opengl32/front.rs::Gl::add::arith::4*q+1 1
@@ -3538,6 +3968,15 @@ shell32.rs::SHGetKnownFolderPath::unwrap::ctx.memory[rfid..][..16].try_into().un
 shell32.rs::SHGetKnownFolderPath::unwrap::guid[..4].try_into().unwrap() 1
 shell32.rs::ShellAboutW::explicit::todo!() 1
 shell32.rs::create_dirs::str-slice::path[3..] 1
+shlwapi.rs::PathFindExtensionA::arith::name+i 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+shlwapi.rs::PathFindExtensionA::arith::pszPath+(name+i)asu32 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+shlwapi.rs::PathFindExtensionA::arith::pszPath+b.len()asu32 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+shlwapi.rs::PathFindExtensionA::slice::b[name+i..] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+shlwapi.rs::PathFindExtensionA::slice::b[name..] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+shlwapi.rs::PathFindFileNameA::arith::pszPath+file_name_at(ctx.memory.read_cstr(pszPath))asu32 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+shlwapi.rs::PathStripToRootA::arith::pszPath+rootasu32 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+shlwapi.rs::PathStripToRootA::index::b[1] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+shlwapi.rs::file_name_at::arith::i+1 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 starcraft.rs::install::arith::SET_VIEW_BYTES.len()/2 1
 starcraft.rs::install::arith::SET_VIEWasusize+n 1
 starcraft.rs::pump::arith::(x+want_x) 1
@@ -3644,7 +4083,8 @@ tfork.rs::restart::arith::(s.tcbasusize+off) 1
 tfork.rs::unregister::unwrap::SLOTS.lock().unwrap() 1
 trace.rs::State::parse::str-slice::part[1..] 2
 trace.rs::get_uncached::unwrap::STATE.get().unwrap() 1
-trace.rs::note_call::index::LAST_CALLS[i] 2
+trace.rs::note_call_on::index::LAST_CALLS[i] 2 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
+trace.rs::note_call_on::index::LAST_CALLS[j] 1 # per-thread call slots (bot and stall telemetry): indices are taken modulo the slot count or bounded by depth
 trace.rs::note_message::arith::1+3*n 1
 trace.rs::note_message::arith::2+3*n 1
 trace.rs::note_message::arith::3+3*n 1
@@ -3689,6 +4129,8 @@ user32/input.rs::Input::set_key::index::self.keys[vkeyasusize] 1
 user32/input.rs::Input::take_async_press::index::self.async_pressed[vkeyasusize] 1
 user32/input.rs::Mouse::at::arith::(hasi32-1) 1
 user32/input.rs::Mouse::at::arith::(wasi32-1) 1
+user32/input.rs::Mouse::buttons_first::index::seen[i] 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
+user32/input.rs::Mouse::buttons_first::index::self.pressed[i] 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/input.rs::Mouse::take_state::index::self.buttons[i] 1
 user32/input.rs::Mouse::take_state::index::self.pressed[i] 1
 user32/input.rs::Mouse::take_state::index::self.reported[i] 1
@@ -3699,6 +4141,12 @@ user32/input.rs::vkey_scancode::arith::first+iasu8 1
 user32/input.rs::vkey_to_char::arith::(vkey-b'0') 1
 user32/input.rs::vkey_to_char::arith::b'0'+(vkey-0x60) 1
 user32/input.rs::vkey_to_char::index::b")!@#$%^&*("[(vkey-b'0')asusize] 1
+user32/legacy.rs::CharUpperA::arith::p+=1 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+user32/legacy.rs::InflateRect::arith::r.bottom+=dy 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+user32/legacy.rs::InflateRect::arith::r.left-=dx 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+user32/legacy.rs::InflateRect::arith::r.right+=dx 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+user32/legacy.rs::InflateRect::arith::r.top-=dy 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
+user32/legacy.rs::SetWindowsHookExA::arith::0x4800+idHookasu32+2 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 user32/message.rs::DispatchMessageW::unwrap::lpMsg.read(&ctx.memory).unwrap() 1
 user32/message.rs::DispatchMessageW::unwrap::state().wndclass.borrow().as_ref().unwrap() 1
 user32/message.rs::GetMessageW::unwrap::lpMsg.write(&mutctx.memory,msg).unwrap() 2
@@ -3706,6 +4154,8 @@ user32/message.rs::MessageQueue::cursor_to::arith::(4*w.max(h)asi32) 2
 user32/message.rs::MessageQueue::cursor_to::arith::(dx.abs().max(dy.abs())+*STEP-1)/*STEP 1
 user32/message.rs::MessageQueue::cursor_to::arith::(hasi32-1) 1
 user32/message.rs::MessageQueue::cursor_to::arith::(wasi32-1) 1
+user32/message.rs::MessageQueue::cursor_to::arith::cx+=px.get(i).copied().unwrap_or(0) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
+user32/message.rs::MessageQueue::cursor_to::arith::cy+=py.get(i).copied().unwrap_or(0) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::MessageQueue::cursor_to::arith::x-fx 1
 user32/message.rs::MessageQueue::cursor_to::arith::x0+far 1
 user32/message.rs::MessageQueue::cursor_to::arith::x0-far 1
@@ -3718,6 +4168,8 @@ user32/message.rs::MessageQueue::cursor_to::div::dx*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::dy*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::sx+dx*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::sy+dy*i/n 1
+user32/message.rs::MessageQueue::enqueue_message::arith::dx-(to.xasi32-input.mouse.x) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
+user32/message.rs::MessageQueue::enqueue_message::arith::dy-(to.yasi32-input.mouse.y) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::MessageQueue::enqueue_message::arith::v.0+dx 1
 user32/message.rs::MessageQueue::enqueue_message::arith::v.1+dy 1
 user32/message.rs::MessageQueue::enqueue_message::unwrap::VIEW_SCROLL.lock().unwrap() 1
@@ -3726,6 +4178,9 @@ user32/message.rs::MessageQueue::msg_from_message::explicit::unreachable!() 1
 user32/message.rs::PeekMessageA::unwrap::lpMsg.write(&mutctx.memory,msg).unwrap() 2
 user32/message.rs::PostThreadMessageA::unwrap::THREAD_MESSAGES.lock().unwrap() 1
 user32/message.rs::add_pump_hook::unwrap::PUMP_HOOKS.lock().unwrap() 1
+user32/message.rs::dinput_reads::arith::left-=dinput_gain(v,k) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
+user32/message.rs::dinput_reads::arith::v+1 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
+user32/message.rs::dinput_reads::arith::v+=1 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::peek_message::index::queue.messages[i] 1
 user32/message.rs::peek_message::unwrap::queue.messages.remove(i).unwrap() 1
 user32/message.rs::peek_thread_message::index::queue[i] 1
@@ -3807,7 +4262,6 @@ user32/window.rs::BeginPaint::unwrap::<[[u8;4]]>::mut_from_bytes_with_elems(&mut
 user32/window.rs::BeginPaint::unwrap::lpPaint.write(&mutctx.memory,PAINTSTRUCT{hdc,fErase:wndclass.background.is_none()asu32,rcPaint,reserved:[0;10],},).unwra 1
 user32/window.rs::BeginPaint::unwrap::window.as_ref().unwrap() 1
 user32/window.rs::BeginPaint::unwrap::wndclass.as_ref().unwrap() 1
-user32/window.rs::COLOR::to_colorref::explicit::todo!("{:?}",self) 1
 user32/window.rs::DefWindowProcW::unwrap::window.as_ref().unwrap() 1
 user32/window.rs::EndPaint::unwrap::lpPaint.read(&ctx.memory).unwrap() 1
 user32/window.rs::EndPaint::unwrap::window.as_ref().unwrap() 1
@@ -3883,6 +4337,142 @@ version.rs::GetFileVersionInfoA::arith::r.startasusize+n 1
 version.rs::VerQueryValueA::arith::pBlock+2 1
 version.rs::VerQueryValueA::arith::pBlock+40 1
 version.rs::version_resource::arith::start+res.len()asu32 1
+webgpu/native.rs::J::value::arith::*i+4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::J::value::arith::*i+=1 11 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::J::value::arith::*i+=4 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::J::value::arith::*i+=5 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::J::value::index::b[*i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::J::value::slice::b[start..*i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::J::ws::arith::*i+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::J::ws::index::b[*i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::compile::arith::(b.group*8+b.binding) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::compile::arith::b.group*8+b.binding 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::exec::arith::(off+first*size) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::exec::arith::k+1 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::exec::arith::self.draws+=1 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::exec::index::self.s.groups[k] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::exec::index::self.s.vbs[k] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::exec::unwrap::self.s.pipeline.as_ref().unwrap() 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::fbo::arith::glow::COLOR_ATTACHMENT0+iasu32 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::pipeline::arith::b.group*8+b.binding 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::pipeline::index::progs[k] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::prepare::arith::(vbs[k].1+off) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::prepare::arith::glow::TEXTURE0+unitasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::prepare::arith::slot_+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::prepare::arith::th-sy 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::prepare::arith::tw-sx 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::prepare::arith::unit+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::prepare::index::self.applied.ssbos[slot_] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::prepare::index::self.applied.units[unit] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::prepare::index::vbs[k] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::present::arith::(hasusize-1-y)*row 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::present::arith::(w*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::present::arith::(w*h*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::present::arith::y*row 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::present::index::p[3] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::present::slice-api::.copy_from_slice(&px[(hasusize-1-y)*row..][..row]) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::present::slice::flipped[y*row..][..row] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::present::slice::px[(hasusize-1-y)*row..][..row] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::read_texture::arith::(w*h*bpt) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::1+(w[at]asusize).div_ceil(4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::at+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+1 11 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+10 4 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+11 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+2 8 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+2+k 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+3 4 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+4 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+5 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+6 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+7 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+8 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+9 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+=1 5 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+=10+words(p+10) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+=11 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+=12 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+=2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+=2+words(p+2) 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+=3 4 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+=4 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+=5 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+=6 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+=7 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+k 5 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p+k+i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::arith::p-1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[at] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[k] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+10] 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+11] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+1] 10 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+2+k] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+2] 5 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+3] 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+4] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+5] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+6] 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+7] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+8] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+9] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+k+i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p+k] 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::run::index::w[p] 17 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::set::arith::h+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::set::index::self.objs[h] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::texture::arith::levelsasi32-1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/native.rs::Player::write_texture::arith::(a[8]/f.bytes.max(1)) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::array_layer::arith::((1u64<<20)/per.max(1)) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::array_layer::arith::(ch.2*2) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::array_layer::arith::c.chunks.len()-1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::array_layer::arith::self.array_bytes.0+=per*capasu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::array_layer::arith::self.array_bytes.1+=level_bytes(w,h,levels,bpt,block) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::array_layer::arith::self.array_bytes.1+=per 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::array_layer::index::c.chunks[i] 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::array_layer::unwrap::self.arrays.get_mut(&class).unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::block::arith::s.blocks_reused+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::count_frame::arith::(all-used) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::count_frame::arith::(now-s.since) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::count_frame::arith::(words*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::count_frame::arith::s.frames+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::count_write::arith::s.write_bytes+=nasu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::count_write::arith::s.writes+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::draw_now::arith::s.breaks[0]+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::draw_now::arith::s.calls+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::flush_data::arith::s.data_bytes+=nasu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::flush_run::arith::header+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::flush_run::arith::r.indices.len()*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::flush_run::arith::s.calls+=1 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::flush_run::arith::s.merged+=r.draws.len()asu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::flush_run::index::r.draws[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::layout::arith::2*slot 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::layout::arith::2*slot+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::layout::index::["2d","cube","3d","2d-array"][dimasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::queue_indexed::arith::i-1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::queue_indexed::arith::r.indices.len()+countasusize 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::queue_indexed::arith::s.breaks[1]+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::queue_indexed::index::r.ranges[i-1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::queue_indexed::index::r.ranges[i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::queue_indexed::index::s.breaks[2+i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::queue_indexed::unwrap::self.run.as_mut().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::scratch::arith::at+bytes.len() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::scratch::arith::self.scratch.len().div_ceil(align.max(4))*align.max(4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::set_ib::arith::s.ibs+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::set_vb::arith::s.vbs+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::Core::set_vb::index::self.cur.vbs[slot] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::level_bytes::arith::(lw*lh*bpt) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::level_bytes::arith::(lw.div_ceil(4)*lh.div_ceil(4)*bpt) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/neutral.rs::words_bytes::arith::w.len()*16 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::Rec::call_bytes::arith::at+bytes.len().div_ceil(4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::Rec::call_bytes::arith::c.len()*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::Rec::handle::arith::self.handles.get()+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::Rec::read_ptr::arith::(r.len()-1) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::Rec::send::arith::self.words.get()+c.len()asu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::Rec::send::index::BUSY[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::Rec::send::index::BUSY[slot^1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::Rec::sync::index::BUSY[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::json_str::arith::s.len()+2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 winmm/misc.rs::PlaySoundW::explicit::todo!() 1
 winmm/mmio.rs::File::read_u32::arith::at+4 1
 winmm/mmio.rs::File::read_u32::unwrap::bytes.try_into().unwrap() 1
@@ -3929,6 +4519,7 @@ winmm/wave.rs::waveOutWrite::unwrap::state.wave.as_mut().unwrap() 1
 ws2_32.rs::gethostname::guest-mem::ctx.memory[name..][..host.len()] 1
 ws2_32.rs::inet_ntoa::guest-mem::ctx.memory[buf..][..s.len()] 1
 ws2_32.rs::inet_ntoa::slice-api::.copy_from_slice(s.as_bytes()) 1
+ws2_32.rs::ordinal151::arith::set+4+4*i 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 wsock32.rs::WSAStartup::arith::lpWSAData+2 1
 wsock32.rs::WSAStartup::arith::lpWSAData+390 1
 wsock32.rs::WSAStartup::arith::lpWSAData+392 1
