@@ -19,7 +19,7 @@ const KEY_TOGGLED: u8 = 0x01;
 /// VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, in DIMOUSESTATE's order (left, right, middle).
 const MOUSE_BUTTON_KEYS: [u8; 3] = [0x01, 0x02, 0x04];
 
-/// DirectInput drops the oldest events when a device's buffer fills. Apps ask
+/// DirectInput drops new events while a device's buffer is full (see EventBuffer::push). Apps ask
 /// for a size via DIPROP_BUFFERSIZE; this caps what we'll honor so an app that
 /// never drains its buffer can't grow us without bound.
 const MAX_BUFFER_SIZE: usize = 1024;
@@ -277,13 +277,21 @@ struct EventBuffer {
 }
 
 impl EventBuffer {
+    /// Queue an event, unless the buffer is full: then the event is dropped and the buffer marked
+    /// overflowed, and nothing more is queued until a read (not a peek) takes the events and
+    /// clears the mark. The events kept are the oldest, so the press a program hasn't read yet
+    /// isn't lost to later ones.
+    // Wine: dlls/dinput/device.c queue_event (returns at once while This->overflow; a full queue
+    // sets it and drops the event), dinput_device_GetDeviceData (a non-peek read clears it).
+    // (Wine's ring holds one event fewer than DIPROP_BUFFERSIZE, next_pos == queue_tail meaning
+    // full; this holds as many as asked.)
     fn push(&mut self, event: DeviceEvent) {
-        if self.size == 0 {
+        if self.size == 0 || self.overflowed {
             return;
         }
         if self.events.len() >= self.size {
-            self.events.pop_front();
             self.overflowed = true;
+            return;
         }
         self.events.push_back(event);
     }
@@ -691,8 +699,11 @@ impl Input {
         } else {
             &mut self.mouse_buffer
         };
+        // Wine: dlls/dinput/device.c dinput_device_set_property DIPROP_BUFFERSIZE (queue emptied,
+        // overflow cleared, at most 1024).
         buffer.size = size.min(MAX_BUFFER_SIZE);
         buffer.events.clear();
+        buffer.overflowed = false;
     }
 
     pub fn take_events(
@@ -1130,6 +1141,42 @@ mod tests {
         let now = host::host().time();
         assert_eq!(input.async_key_state(0x01, now), 0x8001);
         assert_eq!(input.async_key_state(0x01, now), 0);
+    }
+
+    /// A full buffer drops new events (not the oldest) and stays overflowed, queuing nothing,
+    /// until a read takes the events; a peek doesn't clear it.
+    #[test]
+    fn buffer_overflow_drops_new_events() {
+        let mut buffer = EventBuffer::default();
+        buffer.size = 2;
+        let event = |sequence| DeviceEvent {
+            ofs: 0x1e,
+            data: 0x80,
+            time: 0,
+            sequence,
+        };
+        for sequence in 0..3 {
+            buffer.push(event(sequence));
+        }
+        let (events, overflowed) = buffer.take(usize::MAX, true);
+        assert_eq!(
+            events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert!(overflowed);
+        // Overflowed: nothing more is queued, even with room after a peek.
+        buffer.push(event(3));
+        let (events, overflowed) = buffer.take(1, false);
+        assert_eq!(events.iter().map(|e| e.sequence).collect::<Vec<_>>(), [0]);
+        assert!(overflowed);
+        // The read cleared it: events queue again.
+        buffer.push(event(4));
+        let (events, overflowed) = buffer.take(usize::MAX, false);
+        assert_eq!(
+            events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            [1, 4]
+        );
+        assert!(!overflowed);
     }
 
     /// With no MouseTo under way (pointer lock), motion and buttons are read together as before.

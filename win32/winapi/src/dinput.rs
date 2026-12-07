@@ -782,7 +782,13 @@ pub mod IDirectInputDevice {
             log::debug!("dinput: {kind:?}: {} events", events.len());
         }
 
-        if overflowed { DI_BUFFEROVERFLOW } else { DI_OK }
+        // Wine: dlls/dinput/device.c dinput_device_GetDeviceData (DI_BUFFEROVERFLOW only for a
+        // DirectInput 8 device, dwVersion 0x0800; DI_OK for DirectInput 3 to 7).
+        if overflowed && !is_legacy(this) {
+            DI_BUFFEROVERFLOW
+        } else {
+            DI_OK
+        }
     }
 
     #[win32_derive::dllexport]
