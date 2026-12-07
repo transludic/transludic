@@ -8,7 +8,7 @@
  * bytes, padded to a word. */
 import { setGameSize } from "./screen.js";
 import { GlJournal } from "./gljournal.js";
-import { gpuLoss } from "./gpuloss.js";
+import { gpuLoss, showGpuBlocked, verifyWebGL, watchRestore } from "./gpuloss.js";
 
 /** Time texture uploads (?env.THESEUS_GL_STATS): performance.now() around each. */
 const TEX_STATS = new URLSearchParams(location.search).has("env.THESEUS_GL_STATS");
@@ -173,8 +173,14 @@ export class WebGL {
     // ?glpreserve: keep the drawing buffer after it's shown (a debugging aid: screenshots of the
     // canvas between frames).
     const preserveDrawingBuffer = new URLSearchParams(location.search).has("glpreserve");
-    const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer });
-    if (!gl) throw new Error("no WebGL2");
+    // A context that doesn't draw (3D blocked for the site after GPU crashes: none at all) would
+    // leave a white canvas: the page says so instead (gpuloss.ts).
+    const checked = verifyWebGL();
+    const gl = checked.ok ? canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer }) : null;
+    if (!gl) {
+      showGpuBlocked(checked.ok ? "no WebGL 2 context" : checked.why);
+      throw new Error("no WebGL2");
+    }
     this.gl = gl;
     if (GL_PROF.has("split")) this.prof = new PassProf(gl, this.objs);
     if (GL_PROF.size) log(`WebGL: glprof ${[...GL_PROF].join(",")}`);
@@ -183,6 +189,10 @@ export class WebGL {
     // program left them. Meanwhile commands run on the lost context do nothing. Without a
     // journal (a Direct3D 9 or core-profile program, or too many textures) the program makes them
     // again itself, told through Direct3D 9's lost device, or the page reloads (gpuloss.ts).
+    // With the journal: not back in RESTORE_MS (3D blocked for the site), a reload (gpuloss.ts).
+    watchRestore(canvas, "WebGL context", undefined, () => {
+      if (this.journal) void gpuLoss().lost("WebGL context", async () => false);
+    });
     canvas.addEventListener("webglcontextlost", (e) => {
       e.preventDefault();
       log(`WebGL: context lost${this.journal ? "" : " (no journal: the program makes its objects again, or the page reloads)"}`);

@@ -21,7 +21,7 @@ await ts("gpuloss");
 await ts("webgl");
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 await ts("gljournal");
-const { GpuLoss, DEVICE_OK, DEVICE_LOST, DEVICE_NOT_RESET, POLL, watchWebGpu, verifyWebGL, verifyWebGpu, showGpuBlocked, REJECTED } = await import(join(dir, "gpuloss.js"));
+const { GpuLoss, DEVICE_OK, DEVICE_LOST, DEVICE_NOT_RESET, POLL, watchWebGpu, verifyWebGL, verifyWebGpu, showGpuBlocked, REJECTED, watchRestore } = await import(join(dir, "gpuloss.js"));
 
 // ---- a fake environment: time moves by hand, intervals run when it does
 function env({ running = true, reloads = [] } = {}) {
@@ -263,6 +263,24 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   assert.deepEqual(e3.reloaded[0]?.params, { d3d9: "gl" });
 }
 
+// 4d. watchRestore: a context lost and not back within its time is the last resort; one that comes
+// back isn't.
+{
+  const fake = () => { const h = {}; return { h, addEventListener: (k, f) => ((h[k] ??= []).push(f)) }; };
+  const a = fake();
+  let timedOut = 0;
+  watchRestore(a, "WebGL context", 20, () => timedOut++);
+  a.h.webglcontextlost.forEach((f) => f({}));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(timedOut, 1, "not restored: the last resort");
+  const b = fake();
+  watchRestore(b, "WebGL context", 20, () => timedOut++);
+  b.h.webglcontextlost.forEach((f) => f({}));
+  b.h.webglcontextrestored.forEach((f) => f({}));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(timedOut, 1, "restored in time: nothing");
+}
+
 // 5. webgl.ts: a context lost and restored without a journal (a d3d9 program: CoreProfile turns
 // it off) tells gpuloss.ts, and forgets the lost context's objects.
 {
@@ -274,7 +292,24 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   let n = 0;
   const gl0 = { createBuffer: () => ({ buffer: ++n }), getExtension: () => null };
   const canvas = { getContext: () => gl, addEventListener: (k, f) => (handlers[k] = f), width: 0, height: 0, style: {} };
-  globalThis.document = { visibilityState: "visible", createElement: () => ({ style: {}, setAttribute() {} }), body: { appendChild() {} } };
+  // (verifyWebGL's scratch canvas: one that draws, unless `blocked`.)
+  let blocked = false;
+  const scratch = () => {
+    const h = {};
+    return {
+      style: {}, setAttribute() {}, addEventListener: (k, f) => (h[k] = f),
+      getContext: () => {
+        if (blocked) { h.webglcontextcreationerror?.({ statusMessage: "Web page caused context loss and was blocked" }); return null; }
+        return { COLOR_BUFFER_BIT: 1, RGBA: 1, UNSIGNED_BYTE: 1, isContextLost: () => false, clearColor() {}, clear() {}, getExtension: () => null, readPixels: (x, y, w, h2, f, t, out) => out.set([51, 102, 153, 255]) };
+      },
+    };
+  };
+  const shown = [];
+  globalThis.document = {
+    visibilityState: "visible", createElement: scratch,
+    getElementById: (id) => shown.find((n) => n.id === id) ?? null,
+    body: { appendChild: (n) => shown.push(n) },
+  };
   globalThis.sessionStorage = { getItem: () => null, setItem() {} };
   globalThis.performance ??= { now: () => Date.now() };
   const { gpuLoss } = await import(join(dir, "gpuloss.js"));
@@ -300,6 +335,14 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   assert.equal(calls.at(-1)[2] ?? null, null);
   run([12, 1, 13, 0x8892, 1]); // the program's rebuilt objects, numbered from the start
   assert.deepEqual(calls.at(-1), ["bindBuffer", 0x8892, { buffer: 2 }]);
+
+  // 3D blocked for the site (after GPU crashes, at the reload): the GL program's context can't be
+  // made: the page says so (#gpu-blocked), not a white canvas.
+  blocked = true;
+  assert.throws(() => new WebGL(mem, { getContext: () => null, addEventListener() {}, style: {} }, () => {}), /no WebGL2/);
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].id, "gpu-blocked");
+  assert.match(shown[0].textContent, /turned off 3D graphics/);
 }
 console.log("gpuloss_test: ok");
 process.exit(0);

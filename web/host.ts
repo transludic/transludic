@@ -26,7 +26,7 @@ import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
-import { DEVICE_WORD, gpuLoss, showGpuBlocked, verifyWebGL, verifyWebGpu, watchRejections, watchWebGpu } from "./gpuloss.js";
+import { DEVICE_WORD, gpuLoss, setGpuTelemetry, showGpuBlocked, verifyWebGL, verifyWebGpu, watchRejections, watchWebGpu } from "./gpuloss.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -1949,6 +1949,7 @@ async function main() {
   };
   // Unhandled promise rejections as telemetry, by signature (gpuloss.ts).
   watchRejections((sample) => telemetry?.sample(sample as any));
+  setGpuTelemetry((sample) => telemetry?.sample(sample as any));
   // Before the start screen and any download: a program that needs WebGPU, in a browser without it.
   let gpu: Awaited<ReturnType<typeof requestGpu>> | undefined;
   let gpuAsked = false;
@@ -2095,9 +2096,15 @@ async function main() {
   if (program.webgpu) {
     if (!gpuAsked) gpu = await requestGpu((t) => console.warn(t));
     gpuAsked = true;
+    // A device that doesn't draw, or none where the browser has WebGPU (3D blocked for the site
+    // after GPU crashes): a message, not a white canvas (gpuloss.ts).
+    const checked = gpu ? await verifyWebGpu(gpu.device) : { ok: !(navigator as any).gpu, why: "no WebGPU adapter" };
+    if (!checked.ok) return showGpuBlocked(checked.why);
     if (gpu) {
       host.gpuDevice = gpu.device;
       env.push(["THESEUS_WEBGPU_FEATURES", gpu.features.join(",")]);
+      // Lost: a reload (no Direct3D 9 device to rebuild in place), which checks again.
+      host.watchGpu(gpu.device, gpu.features, gpuLog);
     }
     console.log(`OpenGL on WebGPU: ${gpu ? `${gpu.adapter}; features: ${gpu.features.join(", ") || "none"}` : "no WebGPU device: nothing will be drawn"}`);
     telemetry?.sample({ kind: "gl", backend: gpu ? "webgpu" : "none", adapter: gpu?.adapter, features: gpu?.features });

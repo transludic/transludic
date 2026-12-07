@@ -316,9 +316,41 @@ function close(px: ArrayLike<number>, want: number[]): boolean {
   return want.every((v, i) => Math.abs((px[i] ?? -99) - v) <= 2);
 }
 
+/** The page's telemetry, for `showGpuBlocked` called where there's none at hand (host.ts sets it). */
+let gpuSample: ((s: { kind: string; [k: string]: unknown }) => void) | undefined;
+export function setGpuTelemetry(sample: (s: { kind: string; [k: string]: unknown }) => void) {
+  gpuSample = sample;
+}
+
+/** How long a lost WebGL context may take to come back (webglcontextrestored) before the page
+ * reloads: Chrome restores one in about a second after its GPU process restarts, and never while
+ * it blocks 3D for the site. */
+export const RESTORE_MS = 10_000;
+
+/** A WebGL context that restores itself (present.ts, webgl.ts with its journal): lost and not
+ * back within `ms`, the last resort (GpuLoss.lost: such programs have no Direct3D 9 device to
+ * rebuild, so a reload, with a notice). After it a blocked browser gets no context: the page
+ * then draws 2D programs on a 2D canvas, and says so for 3D ones (showGpuBlocked). */
+export function watchRestore(
+  canvas: { addEventListener(type: string, f: (e: any) => void): void },
+  what: string,
+  ms = RESTORE_MS,
+  timeout: () => void = () => void gpuLoss().lost(what, async () => false),
+) {
+  let timer: unknown;
+  canvas.addEventListener("webglcontextlost", () => {
+    clearTimeout(timer as any);
+    timer = setTimeout(() => {
+      console.warn(`GPU recovery: the ${what} didn't come back in ${ms} ms`);
+      timeout();
+    }, ms);
+  });
+  canvas.addEventListener("webglcontextrestored", () => clearTimeout(timer as any));
+}
+
 /** No 3D backend works: say so over the page, once, with telemetry `gpu-blocked`; no reload (one
  * wouldn't help, and the reload guard would only end here again). */
-export function showGpuBlocked(why: string, sample: (s: { kind: string; [k: string]: unknown }) => void, doc: Document = document) {
+export function showGpuBlocked(why: string, sample = gpuSample ?? (() => {}), doc: Document = document) {
   if (doc.getElementById("gpu-blocked")) return;
   console.warn(`GPU: no 3D graphics (${why}): the game can't draw`);
   sample({ kind: "gpu-blocked", why });
