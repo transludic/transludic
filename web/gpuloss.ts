@@ -182,6 +182,55 @@ export function watchWebGpu(
   });
 }
 
+/** What `settle` resolves to when the promise was rejected. */
+export const REJECTED: unique symbol = Symbol("rejected");
+/** How long after a device promise's rejection its device may still turn out lost: Chrome rejects
+ * pending popErrorScope ("Instance dropped") before it resolves `device.lost`. */
+export const LOSS_GRACE_MS = 2000;
+const quiet = new Set<string>();
+
+/** A device promise (popErrorScope, mapAsync, getCompilationInfo, createRenderPipelineAsync...)
+ * with its rejection handled: when the device is lost (or turns out to be within LOSS_GRACE_MS),
+ * the rejection is the loss's, logged once per `what` at debug level, and recovery is GpuLoss's;
+ * any other is reported (`report`). Resolves to the value, or REJECTED. Never rejects. */
+export function settle<T>(p: Promise<T>, what: string, device: any, report: (text: string) => void): Promise<T | typeof REJECTED> {
+  return (p as Promise<T | typeof REJECTED>).catch(async (e: unknown): Promise<typeof REJECTED> => {
+    let lost = false;
+    if (device?.lost) {
+      let timer: unknown;
+      lost = await Promise.race([
+        Promise.resolve(device.lost).then(() => true),
+        new Promise<boolean>((done) => (timer = setTimeout(() => done(false), LOSS_GRACE_MS))),
+      ]);
+      clearTimeout(timer as any);
+    }
+    if (lost) {
+      if (!quiet.has(what)) {
+        quiet.add(what);
+        console.debug(`WebGPU: ${what} rejected with its device lost (recovery is the loss handler's): ${e}`);
+      }
+    } else {
+      report(`WebGPU: ${what} failed: ${e}`);
+    }
+    return REJECTED;
+  });
+}
+
+/** Unhandled promise rejections, page-wide: each a console line and a telemetry sample with a
+ * signature (the error's name, its message without numbers, where it was thrown), so a new one
+ * shows up in the reports instead of passing silently. */
+export function watchRejections(sample: (s: { kind: string; [k: string]: unknown }) => void, target: { addEventListener(type: string, f: (e: any) => void): void } = globalThis as any) {
+  target.addEventListener("unhandledrejection", (e: any) => {
+    const r = e?.reason;
+    const name = r?.name ?? typeof r;
+    const message = String(r?.message ?? r).split("\n")[0]!.slice(0, 300);
+    const at = String(r?.stack ?? "").split("\n").find((l: string) => /:\d+:\d+/.test(l))?.trim().replace(/^at /, "").slice(0, 200) ?? "";
+    const signature = `${name}: ${message.replace(/\d+/g, "N")}${at ? ` @ ${at.replace(/:\d+:\d+(\)?)$/, "$1")}` : ""}`;
+    console.warn(`unhandled rejection: ${signature}`);
+    sample({ kind: "unhandledrejection", signature, name, message, at });
+  });
+}
+
 /** The page's: a notice over the game, then the reload. */
 function browserEnv(): LossEnv {
   const KEY = "gpuLossReloads";
