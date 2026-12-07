@@ -83,7 +83,10 @@ mod tests {
     /// STATUS_NOT_IMPLEMENTED with *used_len 0.
     #[test]
     fn queue_apc_and_query_object() {
-        in_own_process(concat!(module_path!(), "::queue_apc_and_query_object"), body);
+        in_own_process(
+            concat!(module_path!(), "::queue_apc_and_query_object"),
+            body,
+        );
     }
 
     fn body() {
