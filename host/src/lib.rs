@@ -110,6 +110,25 @@ pub fn note_cursor(x: i32, y: i32) {
     }
 }
 
+/// Where the guest memory is in wasm memory, and its size, for test harnesses on the page
+/// (globalThis.guestWords.guest and guestSize; web/remote.ts's `mem` reads a guest address
+/// there). Natively nothing: a native harness reads memory through the bot protocol.
+static GUEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static GUEST_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The program's guest memory is `len` bytes at `base` (see GUEST).
+pub fn note_guest_memory(base: *const u8, len: usize) {
+    if cfg!(target_family = "wasm") {
+        GUEST.store(base as usize as u32, std::sync::atomic::Ordering::Relaxed);
+        GUEST_SIZE.store(
+            len.min(u32::MAX as usize) as u32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        host().word("guest", &GUEST);
+        host().word("guestSize", &GUEST_SIZE);
+    }
+}
+
 /// Wait until the refresh count (refresh_count) is past `seen`, or for `max`, whichever comes
 /// first; without a count, for `max`. Counted as waiting, as `sleep` is.
 pub fn wait_refresh(seen: u32, max: std::time::Duration) {
