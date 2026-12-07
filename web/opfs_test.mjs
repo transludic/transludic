@@ -269,6 +269,31 @@ await test("a slow but steady body of a file with no hash isn't cut off as a sta
   assert(server.log.length === 1, `${server.log.length} requests`);
 });
 
+await test("an old working set's chunks beyond a file's end (it got shorter) add nothing", async () => {
+  reset();
+  game({ "big.u": 3 << 20 });
+  const files = await open();
+  const sizes = [];
+  await files.prefetch([["big.u", 2], ["big.u", 7], ["big.u", 40]], (have, total) => sizes.push(have, total));
+  assert(sizes.every((v) => v >= 0), `progress: ${sizes}`);
+  assert(sizes.at(-1) === 1 << 20, `total ${sizes.at(-1)}`);
+});
+
+await test("where nothing can be stored, a working set fetched ahead fits the memory kept", async () => {
+  reset();
+  const sizes = {};
+  for (let k = 0; k < 5; k++) sizes[`p${k}.u`] = 40 << 20;
+  game(sizes);
+  const files = await open();
+  files.canStore = false;
+  await files.prefetch(Object.keys(sizes).map((p) => [p, -1]), () => {});
+  const fetched = files.stats.fetched;
+  assert(fetched <= 128 << 20, `${fetched >> 20} MB fetched ahead`);
+  assert(await read(files, "p0.u", 5 << 20, 1000), "its first piece still here");
+  assert(files.stats.fetched === fetched, "read from memory");
+  assert(await read(files, "p4.u", 0, 1000), "the rest as read");
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

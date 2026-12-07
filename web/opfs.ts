@@ -434,9 +434,14 @@ export class ProgramFiles {
     const i = this.sets.length;
     const jobs: Job[] = [];
     const seen = new Set<string>();
+    // Where downloads can't be stored they're kept in memory (MEM_BYTES_NO_STORAGE, least
+    // recently read dropped first): a set fetched ahead past half of that would drop its own
+    // first pieces, the ones read first, before the program reads them. The rest comes as read.
+    let budget = this.canStore ? Infinity : MEM_BYTES_NO_STORAGE / 2;
     const add = (path: string, entry: Entry, n: number) => {
       const name = this.pieceName(entry, n);
       if (seen.has(name) || this.setOf.has(name)) return;
+      if ((budget -= this.pieceSize(entry, n)) < 0) return;
       seen.add(name);
       this.setOf.set(name, i);
       jobs.push({ path, entry, n, set: i });
