@@ -13,6 +13,16 @@ log = "0.4"
 runtime = { path = "../../runtime" }
 winapi = { path = "../winapi", features = ["builtin-table"] }
 
+[features]
+# The runtime's x64 feature: the XMM registers, so the interpreter runs SSE (programs tc
+# translates with --sse, e.g. Halo), cpuid reports SSE2 (cpuid_sse2), and winapi binds data
+# imports (msvcrt's _acmdln...). On by default; --no-default-features for a Pentium II cpuid.
+default = ["x64", "guest-2g"]
+x64 = ["winapi/x64", "runtime/x64"]
+# A 2 GB guest (native only): games' address spaces past 1 GB (Halo's static data alone is
+# 1.2 GB). Untouched pages cost nothing.
+guest-2g = ["runtime/guest-2g"]
+
 [workspace]
 
 # As the root manifest's, so a shared target directory reuses its dependencies' builds.

@@ -8,6 +8,23 @@
 //!
 //!   pe-interp <exe>     the guest's command line is THESEUS_CMDLINE (else the exe's name)
 //!
+//! **Modules:** a DLL is winapi's when winapi has builtins of that name (kernel32, msvcrt,
+//! ddraw, sdl2...) or an alias says so; any other DLL the program imports (statically, from any
+//! module, recursively) is loaded from the exe's directory or the current one, as are (without
+//! THESEUS_PE_LAYOUT) all the other DLLs in the exe's directory (for LoadLibrary: Halo's
+//! strings.dll), and
+//! THESEUS_PE_PRELOAD's files (`;`-separated, relative to the exe's directory: StarCraft's
+//! .snp). Each goes at its preferred base if that is free, else is relocated; their imports
+//! bind to each other's exports (forwarders followed) and to winapi; program::run runs the
+//! DllMain of the exe's imports at start, the others' at LoadLibrary, all interpreted.
+//! **Aliases**, as a layout's layer does: THESEUS_PE_ALIAS=ddraw=d3d6,... and THESEUS_PE_LAYER=
+//! <layer file>[;...] (its `module <dll> winapi::<module>` lines) make a DLL winapi's
+//! <module>: imports from it bind there, and GetProcAddress on it finds that module's builtins.
+//! THESEUS_PE_LAYOUT=<file>: also a tc layout's modules (catalog/<game>/<game>.layout: its
+//! `<host path> <Windows path>` lines), at those Windows paths (Hitman's mission DLLs), from
+//! disk even where winapi has the name, as tc's program would (Deus Ex's MSVCRT.dll).
+//! THESEUS_PE_FROM_DISK=<dll>,... loads those from the game's files although winapi has them.
+//!
 //! How it differs from a translated program (winapi::program::run, which this uses):
 //! - **Builtins:** every winapi builtin is in the program (winapi's `BUILTIN_TABLE`), at an
 //!   address of its own; an import winapi lacks gets an entry that fails when called with
@@ -15,8 +32,12 @@
 //! - **GetProcAddress** finds every builtin winapi implements (not a whole stub), and
 //!   GetModuleHandle every DLL winapi has: a program translated by tc finds only what it imports
 //!   and winapi's DYNAMIC_EXPORTS. That is closer to Windows, where every system DLL is there.
-//! - **Data imports** (msvcrt's `_acmdln`, ...) need winapi's x64 feature to be bound; without
-//!   it their slots stay 0 and the loader says so.
+//! - **Missing imports** panic when called, unless THESEUS_SOFT_IMPORTS gives their argument
+//!   size: then they fail softly (0, ERROR_CALL_NOT_IMPLEMENTED) with a `THESEUS_MISSING` line,
+//!   so the rest of a test still runs.
+//! - **Data imports** (msvcrt's `_acmdln`, ...) are bound by winapi with its x64 feature
+//!   (pe-interp's default feature x64, which also gives the interpreter SSE and cpuid SSE2);
+//!   without it their slots stay 0 and the loader says so.
 //! - Speed: the interpreter, not compiled code. Wine's tests are mostly checks that run once.
 
 use std::sync::OnceLock;
@@ -31,72 +52,133 @@ const BUILTIN_BASE: u32 = 0xfafb_0000;
 /// Where missing import N's entry lives.
 const STUB_BASE: u32 = 0xfaf0_0000;
 
-/// The loaded exe: what `init` writes into guest memory.
-struct Image {
-    /// The file.
-    file: Vec<u8>,
-    base: u32,
-    size: u32,
-    /// (guest address, size, file range to copy or None for zeroes, name)
-    sections: Vec<(u32, u32, Option<std::ops::Range<usize>>, String)>,
-    /// IAT slots and the addresses they get.
-    iat: Vec<(u32, u32)>,
-}
-
-static IMAGE: OnceLock<Image> = OnceLock::new();
-/// The names of the imports winapi lacks, by stub index ("dll!func").
+/// The modules' images, as they go into guest memory (`init`).
+static IMAGES: OnceLock<Vec<Image>> = OnceLock::new();
+/// The names of the imports nothing provides, by stub index ("dll!func").
 static MISSING: OnceLock<Vec<String>> = OnceLock::new();
-/// The DLLs the exe imports from (registered as loaded, as tc does).
+/// The winapi DLLs the modules import from (registered as loaded, as tc does).
 static IMPORTED_DLLS: OnceLock<Vec<String>> = OnceLock::new();
+/// The DLLs a layout (THESEUS_PE_LAYOUT) lists: the game's own, even where winapi has the
+/// name (Deus Ex's MSVCRT.dll, whose __dllonexit its DLLs' CRT startup needs).
+static FROM_LAYOUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Data imports: (IAT slot, dll, variable), bound by winapi (x64 feature) before the entry.
+static DATA_IMPORTS: OnceLock<Vec<(u32, &'static str, &'static str)>> = OnceLock::new();
+/// DLL -> winapi module (THESEUS_PE_ALIAS, THESEUS_PE_LAYER).
+static ALIASES: OnceLock<Vec<(String, String)>> = OnceLock::new();
 
-fn missing<const N: usize>(_ctx: &mut Context) -> Cont {
+/// Soft missing imports (THESEUS_SOFT_IMPORTS): the bytes of arguments each missing import's
+/// callee pops (by stub index), for those whose signature is known.
+static SOFT: OnceLock<Vec<Option<u32>>> = OnceLock::new();
+
+fn missing<const N: usize>(ctx: &mut Context) -> Cont {
     let name = MISSING
         .get()
         .and_then(|m| m.get(N))
         .map_or("?", |s| s.as_str());
-    panic!("import {name} is not implemented")
+    let Some(pop) = SOFT.get().and_then(|s| s.get(N).copied().flatten()) else {
+        panic!("import {name} is not implemented")
+    };
+    // Soft: fail the call as an unimplemented function does (0, ERROR_CALL_NOT_IMPLEMENTED),
+    // say so in the output, and go on.
+    static CALLS: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+    let n = {
+        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        match calls.iter_mut().find(|(k, _)| *k == N) {
+            Some((_, n)) => {
+                *n += 1;
+                *n
+            }
+            None => {
+                calls.push((N, 1));
+                1
+            }
+        }
+    };
+    if n <= 3 || n.is_power_of_two() {
+        eprintln!(r#"THESEUS_MISSING {{"api":"{name}","n":{n}}}"#);
+    }
+    winapi::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    ctx.cpu.regs.eax = 0;
+    ctx.cpu.regs.edx = 0;
+    let esp = ctx.cpu.regs.esp;
+    let ret = ctx.memory.read::<u32>(esp);
+    ctx.cpu.regs.esp = esp.wrapping_add(4 + pop);
+    ctx.indirect32(ret)
 }
 
-fn u16_at(b: &[u8], off: usize) -> Result<u16, String> {
-    b.get(off..off + 2)
+/// THESEUS_SOFT_IMPORTS=<file>: lines `<dll>!<func> <bytes>`, the missing imports to fail softly
+/// and the argument bytes each pops (0 for cdecl). deusex-web's conformance harness writes it
+/// from Wine's .spec files.
+fn soft_imports(missing: &[String]) -> Vec<Option<u32>> {
+    let Some(path) = std::env::var_os("THESEUS_SOFT_IMPORTS") else {
+        return Vec::new();
+    };
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        eprintln!(
+            "pe-interp: THESEUS_SOFT_IMPORTS {}: {e}",
+            path.to_string_lossy()
+        );
+        String::new()
+    });
+    let known: std::collections::HashMap<&str, u32> = text
+        .lines()
+        .filter_map(|l| {
+            let (name, bytes) = l.trim().split_once(' ')?;
+            Some((name, bytes.trim().parse().ok()?))
+        })
+        .collect();
+    missing
+        .iter()
+        .map(|m| known.get(m.as_str()).copied())
+        .collect()
+}
+
+/// A module's image as it goes into guest memory.
+struct Image {
+    base: u32,
+    /// The whole image (SizeOfImage), relocated and with its IAT bound.
+    bytes: Vec<u8>,
+    /// (rva, mapped size, name) of the header page and each section.
+    sections: Vec<(u32, u32, String)>,
+}
+
+/// Bounds-checked little-endian reads of an image.
+fn rd16(b: &[u8], off: u32) -> Result<u16, String> {
+    let o = off as usize;
+    b.get(o..o + 2)
         .map(|s| u16::from_le_bytes([s[0], s[1]]))
-        .ok_or_else(|| format!("truncated at {off:#x}"))
+        .ok_or_else(|| format!("read past the image at {off:#x}"))
 }
 
-fn u32_at(b: &[u8], off: usize) -> Result<u32, String> {
-    b.get(off..off + 4)
+fn rd32(b: &[u8], off: u32) -> Result<u32, String> {
+    let o = off as usize;
+    b.get(o..o + 4)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-        .ok_or_else(|| format!("truncated at {off:#x}"))
+        .ok_or_else(|| format!("read past the image at {off:#x}"))
 }
 
-fn cstr_at(b: &[u8], off: usize) -> Result<String, String> {
+fn wr32(b: &mut [u8], off: u32, v: u32) -> Result<(), String> {
+    let o = off as usize;
+    b.get_mut(o..o + 4)
+        .map(|s| s.copy_from_slice(&v.to_le_bytes()))
+        .ok_or_else(|| format!("write past the image at {off:#x}"))
+}
+
+fn cstr(b: &[u8], off: u32) -> Result<String, String> {
     let s = b
-        .get(off..)
-        .ok_or_else(|| format!("name at {off:#x} outside the image"))?;
+        .get(off as usize..)
+        .ok_or_else(|| format!("string at {off:#x} outside the image"))?;
     let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
     Ok(String::from_utf8_lossy(&s[..end]).into_owned())
 }
 
-/// The file offset of an RVA (in a section's raw data, or the headers).
-fn rva_to_off(file: &[u8], sections: &[(u32, u32, u32, u32)], rva: u32) -> Result<usize, String> {
-    for &(va, vsize, raw_off, raw_size) in sections {
-        if rva >= va && rva < va + vsize.max(raw_size) {
-            let off = (rva - va) as usize;
-            if off < raw_size as usize {
-                return Ok(raw_off as usize + off);
-            }
-            return Err(format!("rva {rva:#x} is in a section's uninitialized part"));
-        }
-    }
-    if (rva as usize) < file.len() {
-        return Ok(rva as usize);
-    }
-    Err(format!("rva {rva:#x} outside the image"))
-}
-
-/// A DLL name as tc's module names go: lowercase, without the extension.
+/// A DLL name as tc's module names go: lowercase, without the path or extension.
 fn dll_name(name: &str) -> String {
-    let name = name.to_ascii_lowercase();
+    let name = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
     let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
     match stem {
         "sdl264" => "sdl2".to_string(),
@@ -104,147 +186,679 @@ fn dll_name(name: &str) -> String {
     }
 }
 
-struct Loaded {
-    image: Image,
-    entry: u32,
-    resources: std::ops::Range<u32>,
-    builtins: Vec<(u32, ContFn)>,
-    missing: Vec<String>,
-    dlls: Vec<String>,
+/// A module's file name as Windows matches it: lowercase, without the path, ".dll" when it has
+/// no extension (DeusEx.exe and DeusEx.dll are different modules).
+fn file_key(name: &str) -> String {
+    let name = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    if let Some(stem) = name.strip_suffix('.') {
+        stem.to_string()
+    } else if name.contains('.') {
+        name
+    } else {
+        format!("{name}.dll")
+    }
 }
 
-fn load(file: Vec<u8>) -> Result<Loaded, String> {
-    if u16_at(&file, 0)? != 0x5a4d {
+/// An import: by name or "ordinalN", as tc names them.
+struct Import {
+    /// The DLL as the import table names it (e.g. "Core.dll").
+    dll: String,
+    func: String,
+    /// The IAT slot's rva.
+    slot: u32,
+}
+
+/// A PE file mapped as an image at its preferred base (not yet placed, relocated or bound).
+struct Pe {
+    /// The file name, e.g. "Core.dll".
+    name: String,
+    host_path: std::path::PathBuf,
+    /// Its Windows path, when a layout gives one (else from the host path: `guest_path`).
+    guest: Option<String>,
+    preferred: u32,
+    image: Vec<u8>,
+    sections: Vec<(u32, u32, String)>,
+    entry: u32,
+    is_dll: bool,
+    dirs: Vec<(u32, u32)>,
+    imports: Vec<Import>,
+}
+
+fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<Pe, String> {
+    let f = file;
+    if rd16(f, 0)? != 0x5a4d {
         return Err("not an MZ executable".into());
     }
-    let pe = u32_at(&file, 0x3c)? as usize;
-    if u32_at(&file, pe)? != 0x4550 {
+    let pe = rd32(f, 0x3c)?;
+    if rd32(f, pe)? != 0x4550 {
         return Err("no PE header".into());
     }
-    let machine = u16_at(&file, pe + 4)?;
-    let nsections = u16_at(&file, pe + 6)? as usize;
-    let opt_size = u16_at(&file, pe + 20)? as usize;
+    let machine = rd16(f, pe + 4)?;
+    let nsections = rd16(f, pe + 6)? as u32;
+    let opt_size = rd16(f, pe + 20)? as u32;
+    let characteristics = rd16(f, pe + 22)?;
     let opt = pe + 24;
-    if machine != 0x14c || u16_at(&file, opt)? != 0x10b {
+    if machine != 0x14c || rd16(f, opt)? != 0x10b {
         return Err(format!(
-            "machine {machine:#x}: only 32-bit x86 (PE32) programs are supported"
+            "machine {machine:#x}: only 32-bit x86 (PE32) modules are supported"
         ));
     }
-    let entry_rva = u32_at(&file, opt + 16)?;
-    let base = u32_at(&file, opt + 28)?;
-    let size = u32_at(&file, opt + 56)?;
-    let ndirs = u32_at(&file, opt + 92)?;
-    let dir = |i: u32| -> Result<(u32, u32), String> {
-        if i >= ndirs {
-            return Ok((0, 0));
-        }
-        let at = opt + 96 + 8 * i as usize;
-        Ok((u32_at(&file, at)?, u32_at(&file, at + 4)?))
-    };
-    let mut raw = Vec::new();
-    let mut sections = Vec::new();
+    let entry = rd32(f, opt + 16)?;
+    let preferred = rd32(f, opt + 28)?;
+    let size = runtime::round_to_page(rd32(f, opt + 56)?);
+    let header_size = rd32(f, opt + 60)?;
+    let ndirs = rd32(f, opt + 92)?.min(16);
+    let dirs = (0..ndirs)
+        .map(|i| Ok((rd32(f, opt + 96 + 8 * i)?, rd32(f, opt + 100 + 8 * i)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    if size == 0 || size > 0x2000_0000 {
+        return Err(format!("image size {size:#x}"));
+    }
+    let mut image = vec![0u8; size as usize];
+    let head = (header_size.max(0x1000) as usize)
+        .min(f.len())
+        .min(image.len());
+    image[..head].copy_from_slice(&f[..head]);
+    let mut sections = vec![(0, 0x1000, "header".to_string())];
     let table = opt + opt_size;
     for k in 0..nsections {
         let s = table + 40 * k;
-        let name = cstr_at(&file, s).map(|n| n.chars().take(8).collect::<String>())?;
-        let vsize = u32_at(&file, s + 8)?;
-        let va = u32_at(&file, s + 12)?;
-        let raw_size = u32_at(&file, s + 16)?;
-        let raw_off = u32_at(&file, s + 20)?;
-        let flags = u32_at(&file, s + 36)?;
-        const CODE: u32 = 0x20;
-        const INITIALIZED_DATA: u32 = 0x40;
+        let sname: String = cstr(f, s)?.chars().take(8).collect();
+        let vsize = rd32(f, s + 8)?;
+        let va = rd32(f, s + 12)?;
+        let raw_size = rd32(f, s + 16)?;
+        let raw_off = rd32(f, s + 20)?;
+        let flags = rd32(f, s + 36)?;
         // As tc's load_pe: a section's raw data is loaded for code and initialized data.
-        let data = (flags & (CODE | INITIALIZED_DATA) != 0 && raw_size != 0).then(|| {
-            let lo = (raw_off as usize).min(file.len());
-            lo..(lo + raw_size as usize).min(file.len())
-        });
-        let mapped = runtime::round_to_page(raw_size.max(vsize));
-        sections.push((base.wrapping_add(va), mapped, data, name));
-        raw.push((va, vsize, raw_off, raw_size));
+        if flags & (0x20 | 0x40) != 0 && raw_size != 0 {
+            let lo = (raw_off as usize).min(f.len());
+            let hi = (lo + raw_size as usize).min(f.len());
+            let at = va as usize;
+            let n = (hi - lo).min(image.len().saturating_sub(at));
+            image[at..at + n].copy_from_slice(&f[lo..lo + n]);
+        }
+        let mapped = runtime::round_to_page(raw_size.max(vsize)).min(size.saturating_sub(va));
+        sections.push((va, mapped, sname));
     }
-    let image_end = base as u64 + runtime::round_to_page(size) as u64;
-    if base < 0x10000 || image_end > runtime::guest_size() as u64 {
-        return Err(format!(
-            "image at {base:#x}-{image_end:#x} doesn't fit the guest memory (rebasing isn't supported)"
-        ));
+    let mut pe = Pe {
+        name,
+        host_path,
+        guest: None,
+        preferred,
+        image,
+        sections,
+        entry,
+        is_dll: characteristics & 0x2000 != 0,
+        dirs,
+        imports: Vec::new(),
+    };
+    pe.imports = read_imports(&pe)?;
+    Ok(pe)
+}
+
+fn dir(pe: &Pe, i: usize) -> (u32, u32) {
+    pe.dirs.get(i).copied().unwrap_or((0, 0))
+}
+
+/// The import table, as tc reads it (tc/src/exe.rs read_imports).
+fn read_imports(pe: &Pe) -> Result<Vec<Import>, String> {
+    let img = &pe.image;
+    let mut out = Vec::new();
+    let (rva, _) = dir(pe, 1);
+    if rva == 0 {
+        return Ok(out);
+    }
+    let mut d = rva;
+    loop {
+        let ilt = rd32(img, d)?;
+        let name_rva = rd32(img, d + 12)?;
+        let iat = rd32(img, d + 16)?;
+        if name_rva == 0 && iat == 0 {
+            break;
+        }
+        let dll = cstr(img, name_rva)?;
+        let mut e = if ilt != 0 { ilt } else { iat };
+        let mut slot = iat;
+        loop {
+            let v = rd32(img, e)?;
+            if v == 0 {
+                break;
+            }
+            let func = if v & 0x8000_0000 != 0 {
+                format!("ordinal{}", v & 0xffff)
+            } else {
+                cstr(img, v + 2)?
+            };
+            out.push(Import {
+                dll: dll.clone(),
+                func,
+                slot,
+            });
+            e += 4;
+            slot += 4;
+        }
+        d += 20;
+    }
+    Ok(out)
+}
+
+/// Apply the base relocations for a move by `delta`.
+fn relocate(pe: &mut Pe, delta: u32) -> Result<(), String> {
+    let (rva, size) = dir(pe, 5);
+    if rva == 0 {
+        return Err(format!("{}: moved, but it has no relocations", pe.name));
+    }
+    let mut at = rva;
+    while at + 8 <= rva + size {
+        let page = rd32(&pe.image, at)?;
+        let block = rd32(&pe.image, at + 4)?;
+        if block < 8 {
+            break;
+        }
+        for k in 0..(block - 8) / 2 {
+            let e = rd16(&pe.image, at + 8 + 2 * k)?;
+            match e >> 12 {
+                0 => {}
+                3 => {
+                    let off = page + (e & 0xfff) as u32;
+                    let v = rd32(&pe.image, off)?;
+                    wr32(&mut pe.image, off, v.wrapping_add(delta))?;
+                }
+                t => return Err(format!("{}: relocation type {t}", pe.name)),
+            }
+        }
+        at += block;
+    }
+    Ok(())
+}
+
+/// A module's exports: (name, rva or forwarder) and (ordinal, rva or forwarder).
+enum Target {
+    Rva(u32),
+    Forward(String),
+}
+
+fn read_exports(pe: &Pe) -> Result<(Vec<(String, Target)>, Vec<(u32, Target)>), String> {
+    let img = &pe.image;
+    let (rva, size) = dir(pe, 0);
+    if rva == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let base = rd32(img, rva + 16)?;
+    let nfuncs = rd32(img, rva + 20)?;
+    let nnames = rd32(img, rva + 24)?;
+    let funcs = rd32(img, rva + 28)?;
+    let names = rd32(img, rva + 32)?;
+    let ords = rd32(img, rva + 36)?;
+    let target = |i: u32| -> Result<Target, String> {
+        let f = rd32(img, funcs + 4 * i)?;
+        Ok(if f >= rva && f < rva + size {
+            Target::Forward(cstr(img, f)?)
+        } else {
+            Target::Rva(f)
+        })
+    };
+    let mut by_ord = Vec::new();
+    for i in 0..nfuncs.min(0x10000) {
+        if rd32(img, funcs + 4 * i)? != 0 {
+            by_ord.push((base + i, target(i)?));
+        }
+    }
+    let mut by_name = Vec::new();
+    for i in 0..nnames.min(0x10000) {
+        let name = cstr(img, rd32(img, names + 4 * i)?)?;
+        let idx = rd16(img, ords + 2 * i)? as u32;
+        by_name.push((name, target(idx)?));
+    }
+    Ok((by_name, by_ord))
+}
+
+/// The file `name` in `dir`, matched without regard to case.
+fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let want = name.to_ascii_lowercase();
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+        (n == want && e.path().is_file()).then(|| e.path())
+    })
+}
+
+/// Whether winapi provides this DLL (builtins of that name, or an alias).
+fn is_builtin_dll(dll: &str) -> bool {
+    let stem = dll_name(dll);
+    // THESEUS_PE_FROM_DISK=msvcrt,...: these load from the game's files even though winapi has
+    // them (a layout that translates the game's own MSVCRT.dll, as Deus Ex's does).
+    if std::env::var("THESEUS_PE_FROM_DISK")
+        .is_ok_and(|l| l.split(',').any(|d| dll_name(d.trim()) == stem))
+        || FROM_LAYOUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&stem)
+    {
+        return false;
+    }
+    alias(&stem).is_some()
+        || winapi::BUILTIN_TABLE
+            .iter()
+            .any(|(n, _)| n.split_once("::").is_some_and(|(d, _)| d == stem))
+}
+
+fn alias(stem: &str) -> Option<&'static str> {
+    ALIASES
+        .get()?
+        .iter()
+        .find(|(d, _)| d == stem)
+        .map(|(_, m)| m.as_str())
+}
+
+/// THESEUS_PE_ALIAS (`dll=module,...`) and THESEUS_PE_LAYER's `module <dll> winapi::<module>`.
+fn read_aliases() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(list) = std::env::var("THESEUS_PE_ALIAS") {
+        for pair in list.split(',') {
+            if let Some((d, m)) = pair.split_once('=') {
+                out.push((dll_name(d.trim()), m.trim().to_string()));
+            }
+        }
+    }
+    if let Ok(files) = std::env::var("THESEUS_PE_LAYER") {
+        for file in files.split(';').filter(|f| !f.is_empty()) {
+            let text = std::fs::read_to_string(file).unwrap_or_else(|e| {
+                eprintln!("pe-interp: THESEUS_PE_LAYER {file}: {e}");
+                String::new()
+            });
+            for line in text.lines() {
+                let line = line.split('#').next().unwrap_or("").trim();
+                let mut w = line.split_whitespace();
+                if let (Some("module"), Some(d), Some(m)) = (w.next(), w.next(), w.next())
+                    && let Some(m) = m.strip_prefix("winapi::")
+                {
+                    out.push((dll_name(d), m.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The guest's path of a host file: C:\ is the host's current directory (kernel32's
+/// resolve_path).
+fn guest_path(host: &std::path::Path) -> String {
+    let cwd = std::env::current_dir().ok();
+    let abs = std::fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
+    let rel = cwd
+        .and_then(|c| std::fs::canonicalize(c).ok())
+        .and_then(|c| abs.strip_prefix(c).ok().map(|r| r.to_path_buf()));
+    match rel {
+        Some(r) => format!("C:\\{}", r.to_string_lossy().replace('/', "\\")),
+        None => format!(
+            "C:\\{}",
+            host.file_name()
+                .map_or(String::new(), |n| n.to_string_lossy().into_owned())
+        ),
+    }
+}
+
+struct Program {
+    modules: Vec<&'static ModuleData>,
+    builtins: Vec<(u32, ContFn)>,
+}
+
+/// Load the exe and its DLLs (see the module comment).
+fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
+    let read = |p: &std::path::Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let exe_dir = exe_path
+        .parent()
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                p
+            }
+        })
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    let search = [exe_dir.clone(), std::path::PathBuf::from(".")];
+    let file_name = |p: &std::path::Path| {
+        p.file_name()
+            .map_or("program.exe".into(), |n| n.to_string_lossy().into_owned())
+    };
+    let mut pes = vec![parse_pe(
+        file_name(exe_path),
+        exe_path.to_path_buf(),
+        &read(exe_path)?,
+    )?];
+    if pes[0].is_dll {
+        return Err("a DLL, not an exe".into());
+    }
+    let have = |pes: &[Pe], name: &str| pes.iter().any(|p| file_key(&p.name) == file_key(name));
+    // THESEUS_PE_LAYOUT=<file>: a tc layout's modules (`<host path> <Windows path>`, host paths
+    // relative to the file; catalog/<game>/<game>.layout), with their Windows paths.
+    if let Ok(layout) = std::env::var("THESEUS_PE_LAYOUT") {
+        let text = std::fs::read_to_string(&layout).map_err(|e| format!("{layout}: {e}"))?;
+        let base_dir = std::path::Path::new(&layout)
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        let exe_abs = std::fs::canonicalize(exe_path).ok();
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let mut w = line.split_whitespace();
+            let (Some(host), Some(guest)) = (w.next(), w.next()) else {
+                continue;
+            };
+            if !guest.contains(':') || ["dynamic", "layer", "exe_base", "module"].contains(&host) {
+                continue;
+            }
+            let host = base_dir.join(host);
+            if std::fs::canonicalize(&host).ok() == exe_abs {
+                pes[0].guest = Some(guest.to_string());
+                continue;
+            }
+            let name = file_name(&host);
+            if alias(&dll_name(&name)).is_some() || have(&pes, &name) {
+                continue;
+            }
+            FROM_LAYOUT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(dll_name(&name));
+            match read(&host).and_then(|f| parse_pe(name, host.clone(), &f)) {
+                // Another exe (a layout made for a patched copy of this one) isn't a module, but
+                // its Windows path is the exe's (Hitman's .exe.orig beside the patched exe).
+                Ok(pe) if !pe.is_dll => {
+                    pes[0].guest.get_or_insert_with(|| guest.to_string());
+                }
+                Ok(mut pe) => {
+                    pe.guest = Some(guest.to_string());
+                    pes.push(pe);
+                }
+                Err(e) => eprintln!("pe-interp: not loading {}: {e}", host.display()),
+            }
+        }
+    }
+    // The exe directory's DLLs and THESEUS_PE_PRELOAD's files, then whatever they import.
+    let mut queue: Vec<String> = Vec::new();
+    // Without a layout, every DLL beside the exe; a layout lists the program's modules itself
+    // (as tc's program has them: Halo's handles its Keystone UI failing to load).
+    let scan = std::env::var_os("THESEUS_PE_LAYOUT").is_none();
+    if let Some(rd) = std::fs::read_dir(&exe_dir).ok().filter(|_| scan) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.to_ascii_lowercase().ends_with(".dll"))
+            .collect();
+        names.sort();
+        queue.extend(names);
+    }
+    if let Ok(list) = std::env::var("THESEUS_PE_PRELOAD") {
+        queue.extend(
+            list.split(';')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
+    }
+    for pe in &pes {
+        queue.extend(pe.imports.iter().map(|i| i.dll.clone()));
+    }
+    while let Some(name) = queue.pop() {
+        if is_builtin_dll(&name) || have(&pes, &name) {
+            continue;
+        }
+        let file = if name.contains('.') {
+            name.clone()
+        } else {
+            format!("{name}.dll")
+        };
+        // A preload with a directory: relative to the exe's.
+        let in_dir = std::path::Path::new(&file);
+        let found = if in_dir.components().count() > 1 {
+            let p = exe_dir.join(in_dir);
+            p.is_file().then_some(p)
+        } else {
+            search.iter().find_map(|d| find_file(d, &file))
+        };
+        let Some(path) = found else {
+            continue; // bound to stubs below
+        };
+        match read(&path).and_then(|f| parse_pe(file_name(&path), path.clone(), &f)) {
+            Ok(pe) => {
+                queue.extend(pe.imports.iter().map(|i| i.dll.clone()));
+                pes.push(pe);
+            }
+            Err(e) => eprintln!("pe-interp: not loading {}: {e}", path.display()),
+        }
     }
 
-    // Imports, as tc reads them (tc/src/exe.rs read_imports).
+    // Bases: the preferred one when free, else the next free 64K-aligned place.
+    let limit = runtime::guest_size() as u64;
+    let mut placed: Vec<(u32, u32)> = Vec::new();
+    let mut bases = Vec::new();
+    for (i, pe) in pes.iter().enumerate() {
+        let size = pe.image.len() as u32;
+        let free = |b: u32, placed: &[(u32, u32)]| {
+            b >= 0x10000
+                && (b as u64 + size as u64) <= limit
+                && placed.iter().all(|&(lo, hi)| b >= hi || b + size <= lo)
+        };
+        let base = if free(pe.preferred, &placed) {
+            pe.preferred
+        } else if i == 0 {
+            return Err(format!(
+                "exe at {:#x}+{size:#x} doesn't fit the guest memory (rebasing an exe isn't supported)",
+                pe.preferred
+            ));
+        } else {
+            let mut b = 0x1000_0000u32;
+            while !free(b, &placed) {
+                b = b.wrapping_add(0x10000);
+                if b as u64 + size as u64 > limit {
+                    return Err(format!("{}: no room in the guest memory", pe.name));
+                }
+            }
+            b
+        };
+        placed.push((base, base + size));
+        bases.push(base);
+    }
+    for (pe, &base) in pes.iter_mut().zip(&bases) {
+        if base != pe.preferred {
+            eprintln!(
+                "pe-interp: {} at {base:#x} (prefers {:#x})",
+                pe.name, pe.preferred
+            );
+            relocate(pe, base.wrapping_sub(pe.preferred))?;
+        }
+    }
+
+    // Exports, at their final addresses.
+    let mut exports: Vec<(Vec<(String, Target)>, Vec<(u32, Target)>)> = Vec::new();
+    for pe in &pes {
+        exports.push(read_exports(pe)?);
+    }
     let index: std::collections::HashMap<&str, usize> = winapi::BUILTIN_TABLE
         .iter()
         .enumerate()
         .map(|(i, (name, _))| (*name, i))
         .collect();
-    let mut iat = Vec::new();
     let mut missing: Vec<String> = Vec::new();
-    let mut dlls = Vec::new();
-    let mut data_imports = Vec::new();
-    let (imp_rva, _) = dir(1)?;
-    if imp_rva != 0 {
-        let mut d = rva_to_off(&file, &raw, imp_rva)?;
-        loop {
-            let ilt = u32_at(&file, d)?;
-            let name_rva = u32_at(&file, d + 12)?;
-            let iat_rva = u32_at(&file, d + 16)?;
-            if name_rva == 0 && iat_rva == 0 {
-                break;
-            }
-            let dll = dll_name(&cstr_at(&file, rva_to_off(&file, &raw, name_rva)?)?);
-            if !dlls.contains(&dll) {
-                dlls.push(dll.clone());
-            }
-            let lookup = if ilt != 0 { ilt } else { iat_rva };
-            let mut e = rva_to_off(&file, &raw, lookup)?;
-            let mut slot = base.wrapping_add(iat_rva);
-            loop {
-                let v = u32_at(&file, e)?;
-                if v == 0 {
-                    break;
-                }
-                let func = if v & 0x8000_0000 != 0 {
-                    format!("ordinal{}", v & 0xffff)
-                } else {
-                    cstr_at(&file, rva_to_off(&file, &raw, v)? + 2)?
-                };
-                let key = format!("{dll}::{func}");
-                if winapi::is_data_export(&dll, &func) {
-                    data_imports.push(format!("{dll}!{func}"));
-                } else if let Some(&i) = index.get(key.as_str()) {
-                    iat.push((slot, BUILTIN_BASE + i as u32));
-                } else {
-                    let name = format!("{dll}!{func}");
-                    let k = match missing.iter().position(|m| *m == name) {
-                        Some(k) => k,
-                        None => {
-                            missing.push(name);
-                            missing.len() - 1
-                        }
-                    };
-                    if k >= STUBS.len() {
-                        return Err(format!("more than {} missing imports", STUBS.len()));
+    let mut builtin_dlls: Vec<String> = Vec::new();
+    // The address an import resolves to (`depth` bounds forwarder chains).
+    fn resolve(
+        dll: &str,
+        func: &str,
+        pes: &[Pe],
+        bases: &[u32],
+        exports: &[(Vec<(String, Target)>, Vec<(u32, Target)>)],
+        index: &std::collections::HashMap<&str, usize>,
+        missing: &mut Vec<String>,
+        builtin_dlls: &mut Vec<String>,
+        depth: u32,
+    ) -> Result<u32, String> {
+        let stem = dll_name(dll);
+        let module = (!is_builtin_dll(dll))
+            .then(|| pes.iter().position(|p| file_key(&p.name) == file_key(dll)))
+            .flatten();
+        if let Some(m) = module {
+            let (by_name, by_ord) = &exports[m];
+            let t = match func
+                .strip_prefix("ordinal")
+                .and_then(|n| n.parse::<u32>().ok())
+            {
+                Some(n) => by_ord.iter().find(|(o, _)| *o == n).map(|(_, t)| t),
+                None => by_name.iter().find(|(n, _)| n == func).map(|(_, t)| t),
+            };
+            match t {
+                Some(Target::Rva(r)) => return Ok(bases[m].wrapping_add(*r)),
+                Some(Target::Forward(f)) if depth < 8 => {
+                    if let Some((d, fname)) = f.split_once('.') {
+                        let fname = match fname.strip_prefix('#') {
+                            Some(n) => format!("ordinal{n}"),
+                            None => fname.to_string(),
+                        };
+                        return resolve(
+                            d,
+                            &fname,
+                            pes,
+                            bases,
+                            exports,
+                            index,
+                            missing,
+                            builtin_dlls,
+                            depth + 1,
+                        );
                     }
-                    iat.push((slot, STUB_BASE + k as u32));
                 }
-                e += 4;
-                slot = slot.wrapping_add(4);
+                _ => {}
             }
-            d += 20;
+        } else {
+            let module = alias(&stem).unwrap_or(&stem).to_string();
+            if !builtin_dlls.contains(&stem) {
+                builtin_dlls.push(stem.clone());
+            }
+            if let Some(&i) = index.get(format!("{module}::{func}").as_str()) {
+                return Ok(BUILTIN_BASE + i as u32);
+            }
         }
+        let name = format!("{stem}!{func}");
+        let k = match missing.iter().position(|m| *m == name) {
+            Some(k) => k,
+            None => {
+                missing.push(name);
+                missing.len() - 1
+            }
+        };
+        if k >= STUBS.len() {
+            return Err(format!("more than {} missing imports", STUBS.len()));
+        }
+        Ok(STUB_BASE + k as u32)
     }
-    if !data_imports.is_empty() {
+    let mut data_imports: Vec<(u32, &'static str, &'static str)> = Vec::new();
+    let mut binds: Vec<Vec<(u32, u32)>> = Vec::new();
+    for (m, pe) in pes.iter().enumerate() {
+        let mut b = Vec::new();
+        for imp in &pe.imports {
+            let stem = dll_name(&imp.dll);
+            if is_builtin_dll(&imp.dll)
+                && winapi::is_data_export(alias(&stem).unwrap_or(&stem), &imp.func)
+            {
+                let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+                let dll = leak(alias(&stem).unwrap_or(&stem).to_string());
+                data_imports.push((bases[m].wrapping_add(imp.slot), dll, leak(imp.func.clone())));
+                continue;
+            }
+            let addr = resolve(
+                &imp.dll,
+                &imp.func,
+                &pes,
+                &bases,
+                &exports,
+                &index,
+                &mut missing,
+                &mut builtin_dlls,
+                0,
+            )?;
+            b.push((imp.slot, addr));
+        }
+        binds.push(b);
+    }
+    if !data_imports.is_empty() && !cfg!(feature = "x64") {
         // winapi binds variables only with its x64 feature (data_imports.rs).
+        let names: Vec<String> = data_imports
+            .iter()
+            .map(|(_, d, f)| format!("{d}!{f}"))
+            .collect();
         eprintln!(
-            "pe-interp: data imports left unbound (their slots are 0): {}",
-            data_imports.join(", ")
+            "pe-interp: data imports left unbound (their slots are 0; build with feature x64): {}",
+            names.join(", ")
         );
     }
-    let (res_rva, res_size) = dir(2)?;
-    let resources = if res_rva != 0 {
-        base + res_rva..base + res_rva + res_size
-    } else {
-        0..0
-    };
+    let mut images = Vec::new();
+    let mut modules = Vec::new();
+    let _ = DATA_IMPORTS.set(data_imports);
+    for (i, (mut pe, base)) in pes.into_iter().zip(bases.iter().copied()).enumerate() {
+        for &(slot, addr) in &binds[i] {
+            wr32(&mut pe.image, slot, addr)?;
+        }
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let (by_name, by_ord) = &exports[i];
+        let rva_of = |t: &Target| match t {
+            Target::Rva(r) => Some(base.wrapping_add(*r)),
+            Target::Forward(_) => None,
+        };
+        let ex: Vec<(&'static str, u32)> = by_name
+            .iter()
+            .filter_map(|(n, t)| Some((leak(n.clone()), rva_of(t)?)))
+            .collect();
+        let ords: Vec<(u32, u32)> = by_ord
+            .iter()
+            .filter_map(|(o, t)| Some((*o, rva_of(t)?)))
+            .collect();
+        let mut deps: Vec<&'static str> = Vec::new();
+        for imp in &pe.imports {
+            if !is_builtin_dll(&imp.dll) && !deps.iter().any(|d| dll_name(d) == dll_name(&imp.dll))
+            {
+                deps.push(leak(imp.dll.clone()));
+            }
+        }
+        let (res, res_size) = dir(&pe, 2);
+        let data = ModuleData {
+            name: leak(pe.name.clone()),
+            path: leak(
+                pe.guest
+                    .clone()
+                    .unwrap_or_else(|| guest_path(&pe.host_path)),
+            ),
+            base,
+            size: pe.image.len() as u32,
+            entry: if pe.entry != 0 {
+                base.wrapping_add(pe.entry)
+            } else {
+                0
+            },
+            is_dll: pe.is_dll,
+            exports: Box::leak(ex.into_boxed_slice()),
+            ordinals: Box::leak(ords.into_boxed_slice()),
+            imports: Box::leak(deps.into_boxed_slice()),
+            resources: if res != 0 {
+                base + res..base + res + res_size
+            } else {
+                0..0
+            },
+            blocks: &[],
+            funcs: &[],
+            init: if i == 0 { init } else { init_none },
+        };
+        modules.push(&*Box::leak(Box::new(data)));
+        images.push(Image {
+            base,
+            bytes: pe.image,
+            sections: pe.sections,
+        });
+    }
 
     let mut builtins: Vec<(u32, ContFn)> = winapi::BUILTIN_TABLE
         .iter()
@@ -253,60 +867,67 @@ fn load(file: Vec<u8>) -> Result<Loaded, String> {
         .collect();
     builtins.extend((0..missing.len()).map(|k| (STUB_BASE + k as u32, STUBS[k])));
     builtins.sort_by_key(|(a, _)| *a);
-
-    Ok(Loaded {
-        image: Image {
-            file,
-            base,
-            size,
-            sections,
-            iat,
-        },
-        entry: base.wrapping_add(entry_rva),
-        resources,
-        builtins,
-        missing,
-        dlls,
-    })
+    let _ = SOFT.set(soft_imports(&missing));
+    let _ = MISSING.set(missing);
+    let _ = IMPORTED_DLLS.set(builtin_dlls);
+    let _ = IMAGES.set(images);
+    Ok(Program { modules, builtins })
 }
 
-/// ModuleData::init: the image into guest memory, as tc's generated init writes it.
+/// ModuleData::init of the exe: every module's image into guest memory (program::run calls each
+/// module's init; the DLLs' do nothing).
 fn init(_regs: &mut Regs, memory: &mut Memory, mappings: &mut Mappings) {
-    let Some(img) = IMAGE.get() else {
-        return;
-    };
-    let mut reserve = |desc: &str, addr: u32, size: u32, section: bool| {
-        mappings.reserve(Mapping {
-            desc: desc.to_string(),
-            addr,
-            size,
-            section,
-        });
-    };
-    reserve("null page", 0, 0x1000, false);
-    reserve("exe header", img.base, 0x1000, true);
-    let header = &img.file[..img.file.len().min(0x1000)];
-    memory.bytes[img.base as usize..][..header.len()].copy_from_slice(header);
-    for (addr, size, data, name) in &img.sections {
-        reserve(name, *addr, *size, true);
-        if let Some(r) = data {
-            let bytes = &img.file[r.clone()];
-            memory.bytes[*addr as usize..][..bytes.len()].copy_from_slice(bytes);
-        }
+    #[cfg(feature = "x64")]
+    for &(slot, dll, name) in DATA_IMPORTS.get().into_iter().flatten() {
+        runtime::register_data_import(slot, dll, name);
     }
-    for &(slot, addr) in &img.iat {
-        memory.write::<u32>(slot, addr);
+    mappings.reserve(Mapping {
+        desc: "null page".to_string(),
+        addr: 0,
+        size: 0x1000,
+        section: false,
+    });
+    for img in IMAGES.get().into_iter().flatten() {
+        for (rva, size, name) in &img.sections {
+            if *size == 0 {
+                continue;
+            }
+            mappings.reserve(Mapping {
+                desc: name.clone(),
+                addr: img.base + rva,
+                size: *size,
+                section: true,
+            });
+        }
+        memory.bytes[img.base as usize..][..img.bytes.len()].copy_from_slice(&img.bytes);
     }
 }
+
+fn init_none(_regs: &mut Regs, _memory: &mut Memory, _mappings: &mut Mappings) {}
 
 /// program::run's `register`: what GetProcAddress and GetModuleHandle find (see the module
-/// comment).
+/// comment). Aliases first, so GetProcAddress on an aliased DLL finds its module's builtins.
 fn register() {
+    for (dll, module) in ALIASES.get().into_iter().flatten() {
+        for (i, (name, _)) in winapi::BUILTIN_TABLE.iter().enumerate() {
+            if let Some((m, func)) = name.split_once("::")
+                && m == module
+            {
+                winapi::kernel32::register_export(dll, func, BUILTIN_BASE + i as u32);
+            }
+        }
+        winapi::kernel32::register_module(dll);
+    }
     for (i, (name, _)) in winapi::BUILTIN_TABLE.iter().enumerate() {
         let Some((dll, func)) = name.split_once("::") else {
             continue;
         };
-        if winapi::export_kind(name).is_some_and(winapi::stub_kind::is_whole_stub) {
+        // A function that is a whole stub isn't exported (GetProcAddress answers NULL, as a
+        // program probing for it expects), but a COM method ("Interface::Method") is: winapi
+        // builds an interface's vtable from all of its methods' addresses (com::new_object).
+        if !func.contains("::")
+            && winapi::export_kind(name).is_some_and(winapi::stub_kind::is_whole_stub)
+        {
             continue;
         }
         winapi::kernel32::register_export(dll, func, BUILTIN_BASE + i as u32);
@@ -321,56 +942,32 @@ fn main() {
         eprintln!("usage: pe-interp <exe>  (the guest's command line: THESEUS_CMDLINE)");
         std::process::exit(2);
     };
-    let file = match std::fs::read(&path) {
-        Ok(f) => f,
+    let _ = ALIASES.set(read_aliases());
+    let path = std::path::PathBuf::from(path);
+    let program = match load_program(&path) {
+        Ok(p) => p,
         Err(e) => {
-            eprintln!("pe-interp: {path}: {e}");
+            eprintln!("pe-interp: {}: {e}", path.display());
             std::process::exit(2);
         }
     };
-    let loaded = match load(file) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("pe-interp: {path}: {e}");
-            std::process::exit(2);
-        }
-    };
-    let name: &'static str = Box::leak(
-        std::path::Path::new(&path)
-            .file_name()
-            .map_or("program.exe".into(), |n| n.to_string_lossy().into_owned())
-            .into_boxed_str(),
-    );
     if std::env::var_os("THESEUS_CMDLINE").is_none() {
         // SAFETY: before any other thread exists.
-        unsafe { std::env::set_var("THESEUS_CMDLINE", name) };
+        unsafe { std::env::set_var("THESEUS_CMDLINE", program.modules[0].name) };
     }
-    let path: &'static str = Box::leak(format!("C:\\{name}").into_boxed_str());
-    let module: &'static ModuleData = Box::leak(Box::new(ModuleData {
-        name,
-        path,
-        base: loaded.image.base,
-        size: loaded.image.size,
-        entry: loaded.entry,
-        is_dll: false,
-        exports: &[],
-        ordinals: &[],
-        imports: &[],
-        resources: loaded.resources.clone(),
-        blocks: &[],
-        funcs: &[],
-        init,
-    }));
-    let builtins: &'static [(u32, ContFn)] = Box::leak(loaded.builtins.into_boxed_slice());
-    let _ = MISSING.set(loaded.missing);
-    let _ = IMPORTED_DLLS.set(loaded.dlls);
-    let _ = IMAGE.set(loaded.image);
+    for m in &program.modules[1..] {
+        eprintln!("pe-interp: {} at {:#x} ({})", m.name, m.base, m.path);
+    }
+    let builtins: &'static [(u32, ContFn)] = Box::leak(program.builtins.into_boxed_slice());
+    let exe = program.modules[0];
+    let dlls: &'static [&'static ModuleData] =
+        Box::leak(program.modules[1..].to_vec().into_boxed_slice());
     // The interpreter nests a host call per guest call: a deep guest stack needs a deep host
     // one.
     let main = std::thread::Builder::new()
         .name("main".into())
         .stack_size(1 << 30)
-        .spawn(move || winapi::program::run(module, &[], builtins, register));
+        .spawn(move || winapi::program::run(exe, dlls, builtins, register));
     match main.map(|t| t.join()) {
         Ok(Ok(())) => {}
         Ok(Err(_)) => std::process::exit(101),
