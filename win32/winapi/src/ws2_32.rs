@@ -425,8 +425,26 @@ pub fn ordinal113(_ctx: &mut Context) -> i32 {
 }
 
 /// __WSAFDIsSet (ordinal 151): whether socket `s` is in the fd_set (count, then sockets).
+// Wine: dlls/ws2_32/socket.c __WSAFDIsSet (fd_count read as is there; here at most FD_SETSIZE,
+// 64, entries)
 #[win32_derive::dllexport]
 pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> u32 {
     let n = ctx.memory.read::<u32>(set).min(64);
-    (0..n).any(|i| ctx.memory.read::<u32>(set + 4 + 4 * i) == s) as u32
+    (0..n)
+        .filter_map(|i| set.checked_add(4)?.checked_add(i.checked_mul(4)?))
+        .any(|a| ctx.memory.read::<u32>(a) == s) as u32
+}
+
+#[cfg(test)]
+mod edge_tests {
+    /// __WSAFDIsSet of an fd_set at the top of the address space: the entries past 4 GB aren't
+    /// read (no overflow); one in the set is found.
+    #[test]
+    fn fd_isset_at_edges() {
+        let mut ctx = crate::test_util::context();
+        ctx.memory.write::<[u32; 3]>(0x2000, [2, 7, 9]);
+        assert_eq!(super::ordinal151(&mut ctx, 9, 0x2000), 1);
+        assert_eq!(super::ordinal151(&mut ctx, 8, 0x2000), 0);
+        let _ = super::ordinal151(&mut ctx, 9, u32::MAX - 3);
+    }
 }

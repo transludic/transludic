@@ -123,7 +123,7 @@ pub enum Poll {
 }
 
 /// What a program did that isn't polling.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Progress {
     /// A frame shown (DirectDraw, GDI, OpenGL).
     Frame,
@@ -207,6 +207,7 @@ pub fn progress(what: Progress) {
         streak.progress = true;
         s.set(streak);
     });
+    note_progress(what);
     if CONFIG.stats {
         STATS.with_borrow_mut(|st| match what {
             Progress::Frame => st.frames += 1,
@@ -214,6 +215,50 @@ pub fn progress(what: Progress) {
             Progress::Read => st.reads += 1,
         });
     }
+}
+
+/// Progress of the program as a whole, for the page's stall check (`main_heartbeat`): frames
+/// and file reads of any thread, and messages of threads other than the main one (the main
+/// thread's own message loop going round is what has to be told apart from progress).
+static PROGRESS_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The main thread's last wait for an object ran out (it polls for another thread, e.g. a
+/// loader's event), and the epoch at its last heartbeat.
+static MAIN_POLLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BEAT_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+const MAIN_THREAD_ID: u32 = 1;
+
+fn note_progress(what: Progress) {
+    if what == Progress::Message && crate::crash::thread_id() == Some(MAIN_THREAD_ID) {
+        return;
+    }
+    PROGRESS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A wait for objects by thread `tid` ended: `timed_out` if what it waited for wasn't
+/// signalled. The main thread polling this way is waiting for another thread.
+pub fn note_wait(tid: u32, timed_out: bool) {
+    if tid == MAIN_THREAD_ID {
+        MAIN_POLLING.store(timed_out, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A sign of life from the main thread's message loop or sleep (host::heartbeat). While the
+/// main thread polls for another thread (its last wait for an object ran out), its own loop
+/// going round isn't life: only progress since the last beat (a frame, a file read, another
+/// thread's message) is. So a loader thread that hangs behind a pumping main thread reads as
+/// a stall instead of a static screen.
+/// Whether it beat.
+pub fn main_heartbeat() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let epoch = PROGRESS_EPOCH.load(Relaxed);
+    if MAIN_POLLING.load(Relaxed) && BEAT_EPOCH.load(Relaxed) == epoch {
+        return false;
+    }
+    BEAT_EPOCH.store(epoch, Relaxed);
+    host::heartbeat();
+    true
 }
 
 fn enabled() -> bool {
@@ -364,6 +409,41 @@ fn record(what: Poll, now: u64, gap: u64, ended_us: u64) {
 
 #[cfg(test)]
 mod tests {
+
+    /// The main thread's message loop is a heartbeat, except while it polls for another thread
+    /// (its last wait for an object ran out): then only progress elsewhere (a file read, a
+    /// frame, another thread's message) is, so a hung loader behind a pumping main thread reads
+    /// as a stall. The main thread's own messages aren't progress.
+    #[test]
+    fn main_heartbeat_needs_progress_while_polling() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::main_heartbeat_needs_progress_while_polling"
+            ),
+            || {
+                let ctx = crate::test_util::context();
+                crate::crash::set_context(&ctx);
+                assert!(main_heartbeat());
+                assert!(
+                    main_heartbeat(),
+                    "not polling: the loop going round is life"
+                );
+                note_wait(1, true);
+                assert!(!main_heartbeat(), "polling, nothing happened");
+                progress(Progress::Message); // the main thread's own message
+                assert!(!main_heartbeat());
+                progress(Progress::Read); // the loader read a file
+                assert!(main_heartbeat());
+                assert!(!main_heartbeat());
+                note_wait(2, false); // another thread's wait changes nothing
+                assert!(!main_heartbeat());
+                note_wait(1, false); // what the main thread waited for came
+                assert!(main_heartbeat());
+            },
+        );
+    }
+
     use super::*;
 
     const SPIN: u64 = 500;

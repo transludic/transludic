@@ -14,7 +14,7 @@ fn modes() -> Vec<(u32, u32)> {
     let current = crate::user32::screen();
     if !modes.contains(&current) {
         modes.push(current);
-        modes.sort_by_key(|&(w, h)| (w * h, w));
+        modes.sort_by_key(|&(w, h)| (w.saturating_mul(h), w));
     }
     modes
 }
@@ -23,7 +23,17 @@ fn modes() -> Vec<(u32, u32)> {
 fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units: u32) -> bool {
     let (w, h) = match mode {
         // The current mode follows THESEUS_SCREEN (user32::screen); SDL reads it as the desktop.
-        ENUM_CURRENT_SETTINGS => crate::user32::screen(),
+        ENUM_CURRENT_SETTINGS => {
+            let current = crate::user32::screen();
+            if current != crate::user32::DESKTOP_SIZE {
+                // As GetSystemMetrics: the current mode isn't the desktop window's size yet.
+                crate::faked::faked!(
+                    "user32",
+                    "EnumDisplaySettings(ENUM_CURRENT_SETTINGS): the mode isn't the desktop window's size"
+                );
+            }
+            current
+        }
         m => match modes().get(m as usize) {
             Some(&mode) => mode,
             None => return false,

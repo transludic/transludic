@@ -333,9 +333,10 @@ impl MessageQueue {
                     // a view keeps turning).
                     let mut input = state().input.borrow_mut();
                     let to = input.mouse.moved(dx, dy);
+                    // (Wrapping: host motion and positions are i32 the host chose.)
                     let beyond = (
-                        dx - (to.x as i32 - input.mouse.x),
-                        dy - (to.y as i32 - input.mouse.y),
+                        dx.wrapping_sub((to.x as i32).wrapping_sub(input.mouse.x)),
+                        dy.wrapping_sub((to.y as i32).wrapping_sub(input.mouse.y)),
                     );
                     input.motion_beyond(beyond.0, beyond.1);
                     MouseMove(to)
@@ -436,10 +437,10 @@ impl MessageQueue {
                         dinput_reads(x, *DINPUT_ACCEL),
                         dinput_reads(y, *DINPUT_ACCEL),
                     );
-                    let (mut cx, mut cy) = (0, 0);
+                    let (mut cx, mut cy) = (0i32, 0i32);
                     for i in 0..px.len().max(py.len()) {
-                        cx += px.get(i).copied().unwrap_or(0);
-                        cy += py.get(i).copied().unwrap_or(0);
+                        cx = px.get(i).map_or(cx, |&v| cx.saturating_add(v));
+                        cy = py.get(i).map_or(cy, |&v| cy.saturating_add(v));
                         input.move_to(cx, cy);
                         input.mouse.segment();
                     }
@@ -623,6 +624,7 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     true
 }
 
+// Wine: dlls/user32/message.c PeekMessageA (win32u NtUserPeekMessage)
 #[win32_derive::dllexport]
 pub fn PeekMessageA(
     ctx: &mut Context,
@@ -652,7 +654,7 @@ pub fn PeekMessageA(
     // THESEUS_PACE_2D: a frame shown since the last look waits for the display's refresh.
     crate::pace::before_peek(ctx);
     if ctx.thread_id == MAIN_THREAD_ID {
-        host::heartbeat(); // (the page's stall check: the message loop goes round)
+        crate::idle::main_heartbeat(); // (the page's stall check: the message loop goes round)
     }
     crate::idle::peek_enter();
     let msg = match peek(ctx) {
@@ -832,6 +834,8 @@ pub fn GetMessageA(
     GetMessageW(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax)
 }
 
+// Wine: dlls/user32/message.c GetMessageW (win32u NtUserGetMessage: WM_TIMER is made when
+// nothing else is pending)
 #[win32_derive::dllexport]
 pub fn GetMessageW(
     ctx: &mut Context,
@@ -849,7 +853,7 @@ pub fn GetMessageW(
         return (msg.message != WM::QUIT as u32) as i32;
     }
     crate::winmm::run_timers(ctx);
-    host::heartbeat(); // (the page's stall check: the message loop goes round)
+    crate::idle::main_heartbeat(); // (the page's stall check: the message loop goes round)
     let msg = get_main_message();
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {

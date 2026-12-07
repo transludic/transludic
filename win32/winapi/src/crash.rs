@@ -55,6 +55,10 @@ const STACK_SCAN: u32 = 64 << 10;
 
 /// Whether the bytes before `ret` are a call instruction (rel32, or `call r/m32` in any form).
 pub(crate) fn after_call(mem: &Memory, ret: u32) -> bool {
+    // The call would start up to 7 bytes before `ret` (THESEUS_INTERP_DIFF passes any [esp]).
+    if ret < 8 {
+        return false;
+    }
     let b = |k: u32| mem.read::<u8>(ret - k);
     let call_rm = |k: u32| b(k) == 0xff && (b(k - 1) >> 3) & 7 == 2;
     let md = |k: u32| (b(k) >> 6, b(k) & 7);
@@ -550,6 +554,19 @@ extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_v
             _ => {
                 libc::signal(libc::SIGSEGV, libc::SIG_DFL);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A return address too low to follow a call (THESEUS_INTERP_DIFF's hook passes any [esp])
+    /// isn't one, instead of underflowing `ret - k`.
+    #[test]
+    fn after_call_low_addresses() {
+        let ctx = crate::test_util::context();
+        for ret in 0..8 {
+            assert!(!super::after_call(&ctx.memory, ret));
         }
     }
 }

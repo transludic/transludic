@@ -171,6 +171,8 @@ fn find_aligned(mappings: &runtime::Mappings, size: u32) -> u32 {
     start
 }
 
+// Wine: dlls/kernelbase/memory.c VirtualAlloc (NtAllocateVirtualMemory: a reservation at an
+// address starts at the 64 KiB boundary below it)
 #[win32_derive::dllexport]
 pub fn VirtualAlloc(
     ctx: &mut Context,
@@ -196,8 +198,29 @@ pub fn VirtualAlloc(
         virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize)
     };
     // Executable memory: code made at run time, which the interpreter may run.
-    crate::interp::note_protection(addr, dwSize, flProtect);
+    let (at, len) = protected_range(lpAddress.addr, dwSize, addr);
+    crate::interp::note_protection(at, len, flProtect);
     addr
+}
+
+/// The range VirtualAlloc's protection covers: from the address returned (`got`) to the end of
+/// what was asked for (`requested`, `size`). A new reservation at an unaligned address starts at
+/// the 64 KiB boundary below it, so it is longer than `size`: registering only `size` bytes
+/// from there left the tail (the code at the address asked for) unregistered for the
+/// interpreter. (0, 0) if it failed.
+fn protected_range(requested: u32, size: u32, got: u32) -> (u32, u32) {
+    if got == 0 {
+        return (0, 0);
+    }
+    let from = if requested != 0 && requested >= got {
+        requested
+    } else {
+        got
+    };
+    // At most to 4 GB; got <= from, so the length never underflows.
+    let end = u64::from(from).saturating_add(u64::from(size)).min(1 << 32);
+    let len = end.saturating_sub(u64::from(got));
+    (got, u32::try_from(len).unwrap_or(u32::MAX))
 }
 
 /// VirtualAlloc at `addr`: inside an earlier reservation, committing (or re-protecting) part of
@@ -281,6 +304,29 @@ pub fn VirtualFree(
 
 #[cfg(test)]
 mod tests {
+
+    /// A new reservation at an unaligned address (it starts at the 64 KiB boundary below)
+    /// registers its protection up to the end of what was asked for, not `size` bytes from the
+    /// boundary; an allocation anywhere else covers its own size.
+    #[test]
+    fn protected_range_covers_request() {
+        use super::protected_range;
+        assert_eq!(
+            protected_range(0x1_2345, 0x100, 0x1_0000),
+            (0x1_0000, 0x2445)
+        );
+        assert_eq!(protected_range(0, 0x100, 0x5_0000), (0x5_0000, 0x100));
+        assert_eq!(
+            protected_range(0x5_0000, 0x100, 0x5_0000),
+            (0x5_0000, 0x100)
+        );
+        assert_eq!(protected_range(0x1_2345, 0x100, 0), (0, 0));
+        assert_eq!(
+            protected_range(0xffff_f000, 0x2000, 0xffff_0000),
+            (0xffff_0000, 0x1_0000)
+        );
+    }
+
     /// VirtualAlloc at an address reserves exactly there (rounded to 64 KiB), commits inside a
     /// reservation succeed, and an overlapping or out-of-guest request fails.
     #[test]

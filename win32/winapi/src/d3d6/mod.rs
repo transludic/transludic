@@ -1106,7 +1106,11 @@ fn put_pixel(ctx: &mut Context, at: u32, bpp: u32, v: u32) {
     match bpp {
         1 => ctx.memory.write::<u8>(at, v as u8),
         2 => ctx.memory.write::<u16>(at, v as u16),
-        3 => ctx.memory[at..][..3].copy_from_slice(&v.to_le_bytes()[..3]),
+        3 => {
+            let [b0, b1, b2, _] = v.to_le_bytes();
+            // A pixel outside guest memory isn't written (a surface can't be there).
+            crate::guest::write_bytes(&mut ctx.memory, at, &[b0, b1, b2]);
+        }
         _ => ctx.memory.write::<u32>(at, v),
     }
 }

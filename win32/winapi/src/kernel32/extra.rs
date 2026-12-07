@@ -676,11 +676,11 @@ fn mapped(mappings: &[runtime::Mapping], addr: u32, len: u32) -> bool {
 /// `mapped`, with addresses folded by `mask` (runtime::FOLD_MASK; all ones: none).
 fn mapped_folded(mappings: &[runtime::Mapping], addr: u32, len: u32, mask: u32) -> bool {
     // A range across a fold boundary isn't contiguous in guest memory.
-    if len != 0 && (addr & !mask) != (addr.wrapping_add(len - 1) & !mask) {
+    if len != 0 && (addr & !mask) != (addr.wrapping_add(len.wrapping_sub(1)) & !mask) {
         return false;
     }
     let addr = addr & mask;
-    let end = addr as u64 + len as u64;
+    let end = u64::from(addr).saturating_add(u64::from(len));
     if end > runtime::guest_size() as u64 {
         return false;
     }
@@ -689,7 +689,10 @@ fn mapped_folded(mappings: &[runtime::Mapping], addr: u32, len: u32, mask: u32) 
         if at >= end {
             break;
         }
-        let (start, stop) = (m.addr as u64, m.addr as u64 + m.size as u64);
+        let (start, stop) = (
+            u64::from(m.addr),
+            u64::from(m.addr).saturating_add(u64::from(m.size)),
+        );
         if stop <= at {
             continue;
         }
