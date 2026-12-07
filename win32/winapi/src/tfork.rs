@@ -220,6 +220,9 @@ pub static TORN_FORKS: AtomicU32 = AtomicU32::new(0);
 static CHILD_WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
 static BEFORE_FORK: Mutex<Option<Box<dyn FnMut() + Send>>> = Mutex::new(None);
+/// Test only: run in the parent right after each fork (before it hears from the child).
+#[cfg(test)]
+static AFTER_FORK: Mutex<Option<Box<dyn FnMut() + Send>>> = Mutex::new(None);
 
 /// Fork with every registered thread but the caller parked (waits for them, up to `wait`).
 /// Guest threads that were created but haven't registered yet (a new host thread on its way to
@@ -271,6 +274,10 @@ pub fn fork(wait: std::time::Duration) -> Result<i32, String> {
         }
         if pid > 0 {
             unsafe { libc::close(fds[1]) };
+            #[cfg(test)]
+            if let Some(f) = AFTER_FORK.lock().unwrap().as_mut() {
+                f();
+            }
             let mut ok = 0u8;
             let n = loop {
                 let n = unsafe { libc::read(fds[0], (&mut ok as *mut u8).cast(), 1) };
@@ -389,7 +396,9 @@ mod tests {
 
     /// A parked thread leaves its wait between the check and the fork (here: woken while
     /// another thread holds the turn's lock, so it stays out): the child's copy would be torn,
-    /// so the fork is retried, and the child that returns is whole.
+    /// so the fork is retried, and the child that returns is whole. Deterministic: the first
+    /// fork happens with the lock held (the stall lasts until the parent has forked), so its
+    /// copy is always torn, whatever the machine's load.
     #[test]
     fn torn_fork_is_retried() {
         in_own_process("tfork::tests::torn_fork_is_retried", || {
@@ -402,11 +411,18 @@ mod tests {
             crate::gil::first_thread();
             let ticket = crate::gil::thread_created();
             let t = std::thread::spawn(move || crate::gil::thread_body(ticket, || {}));
+            let stall = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let (before, after) = (stall.clone(), stall.clone());
             let mut first = true;
             *super::BEFORE_FORK.lock().unwrap() = Some(Box::new(move || {
                 if std::mem::take(&mut first) {
-                    crate::gil::stall_waiters(std::time::Duration::from_millis(100));
+                    *before.lock().unwrap() = Some(crate::gil::stall_waiters());
                 }
+            }));
+            // The stall ends once the parent has forked: the waiter goes back to its wait
+            // and the retry finds every thread parked.
+            *super::AFTER_FORK.lock().unwrap() = Some(Box::new(move || {
+                after.lock().unwrap().take();
             }));
             let pid = super::fork(std::time::Duration::from_secs(5)).unwrap();
             if pid == 0 {
@@ -416,6 +432,7 @@ mod tests {
             let mut status = 0;
             unsafe { libc::waitpid(pid, &mut status, 0) };
             *super::BEFORE_FORK.lock().unwrap() = None;
+            *super::AFTER_FORK.lock().unwrap() = None;
             while !t.is_finished() {
                 crate::gil::yield_now();
             }

@@ -348,21 +348,39 @@ pub fn turn_free() -> bool {
     !matches!(TURN.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
-/// Test only: a thread waiting for its turn leaves its futex wait and stays out for `ms`,
-/// blocked on the turn's lock (as a spurious wake-up at the wrong moment would leave it).
+/// Test only: a thread waiting for its turn leaves its futex wait and stays out, blocked on the
+/// turn's lock (as a spurious wake-up at the wrong moment would leave it), until the returned
+/// guard is dropped. The lock is held throughout, so a fork meanwhile copies it held: torn.
 #[cfg(test)]
-pub(crate) fn stall_waiters(ms: std::time::Duration) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+pub(crate) struct Stall(
+    Option<std::sync::mpsc::Sender<()>>,
+    Option<std::thread::JoinHandle<()>>,
+);
+
+#[cfg(test)]
+impl Drop for Stall {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        if let Some(h) = self.1.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stall_waiters() -> Stall {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let h = std::thread::spawn(move || {
         let turn = TURN.lock().unwrap();
         parked::wake(&parked::TURN_SEQ);
-        tx.send(()).unwrap();
-        std::thread::sleep(ms);
+        held_tx.send(()).unwrap();
+        // Until the guard goes (its sender dropped).
+        let _ = release_rx.recv();
         drop(turn);
     });
-    rx.recv().unwrap();
-    // The woken waiter reaches the lock.
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    held_rx.recv().unwrap();
+    Stall(Some(release_tx), Some(h))
 }
 
 /// Whether other threads exist, so that waits hand over the turn.
