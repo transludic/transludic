@@ -19,6 +19,10 @@ pub trait DLLs: Send {
 
     fn load_library(&mut self, filename: &str) -> HMODULE;
     fn module_handle(&self, dll: &str) -> Option<HMODULE>;
+    /// The DLL a handle from `load_library` stands for (for the lookup log), if known.
+    fn module_name(&self, _hmodule: HMODULE) -> Option<String> {
+        None
+    }
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32;
 }
 
@@ -79,6 +83,11 @@ impl DLLs for Exports {
         let name = normalize_module_name(name);
         let index = self.modules.iter().position(|module| *module == name)?;
         Some(MODULE_HANDLE_BASE + index as u32)
+    }
+
+    fn module_name(&self, hmodule: HMODULE) -> Option<String> {
+        let index = hmodule.checked_sub(MODULE_HANDLE_BASE)?;
+        self.modules.get(index as usize).cloned()
     }
 
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32 {
@@ -248,12 +257,60 @@ fn warn_once(msg: String) {
     }
 }
 
+/// Programs may ask for the same name every frame: each distinct lookup line is logged once, and
+/// at most this many in all.
+const LOOKUPS_MAX: usize = 4096;
+
+/// Whether `line` is a lookup not logged before (and the log isn't full).
+fn first_lookup(seen: &mut std::collections::HashSet<String>, line: &str) -> bool {
+    seen.len() < LOOKUPS_MAX && seen.insert(line.to_string())
+}
+
+/// A lookup's log line: `lookup: LoadLibrary(<name>) = <handle>` or `lookup:
+/// GetProcAddress(<handle> <dll>, <name>) = <address>` (0 when refused). deusex-web
+/// tools/catalog/ingest.py --probe reads these from a pe-interp run to work out a layout's
+/// `dynamic` lines and which DLLs the program loads by name.
+fn lookup_line(op: &str, module: Option<(HMODULE, &str)>, name: &str, result: u32) -> String {
+    match module {
+        Some((h, dll)) => format!("lookup: {op}({h:#x} {dll}, {name}) = {result:#x}"),
+        None => format!("lookup: {op}({name}) = {result:#x}"),
+    }
+}
+
+/// Log a LoadLibrary or GetProcAddress answer, successful or not, once per distinct line: at
+/// info level with THESEUS_LOOKUPS=1, else at debug level (RUST_LOG=winapi::kernel32=debug).
+/// (Failures also keep their own warning, warn_once.)
+fn log_lookup(line: String) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| host::env_var("THESEUS_LOOKUPS").is_some_and(|v| v != "0"));
+    let level = if on {
+        log::Level::Info
+    } else {
+        log::Level::Debug
+    };
+    if !log::log_enabled!(level) {
+        return;
+    }
+    if first_lookup(
+        SEEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default(),
+        &line,
+    ) {
+        log::log!(level, "{line}");
+    }
+}
+
 fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
     // A translated module of the program: run its DllMain (with no lock held).
     if let Some(base) = crate::program::load(ctx, filename) {
+        log_lookup(lookup_line("LoadLibrary", None, filename, base));
         return base;
     }
     let addr = lock().dlls.load_library(filename);
+    log_lookup(lookup_line("LoadLibrary", None, filename, addr));
     if addr == 0 {
         warn_once(format!(
             "LoadLibrary({filename}): not supported, returning null"
@@ -268,6 +325,8 @@ pub fn LoadLibraryW(ctx: &mut Context, lpLibFileName: Ptr<u16>) -> HMODULE {
     load_library(ctx, &filename)
 }
 
+// Wine: dlls/kernelbase/loader.c LoadLibraryA (LoadLibraryExW: a missing DLL also sets
+// ERROR_MOD_NOT_FOUND; here only the null and the warning)
 #[win32_derive::dllexport]
 pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
     let filename = ctx.memory.read_str(lpLibFileName.addr);
@@ -275,6 +334,7 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
         return load_library(ctx, &filename);
     }
     let addr = lock().dlls.load_library(&filename);
+    log_lookup(lookup_line("LoadLibrary", None, &filename, addr));
     if addr == 0 {
         warn_once(format!(
             "LoadLibrary({filename}): not supported, returning null"
@@ -289,6 +349,8 @@ pub fn FreeLibrary(_ctx: &mut Context, _hLibModule: HMODULE) -> bool {
     true
 }
 
+// Wine: dlls/kernelbase/loader.c GetProcAddress (an ordinal is a name pointer below 0x10000
+// there, IS_INTRESOURCE; a missing name sets ERROR_PROC_NOT_FOUND)
 #[win32_derive::dllexport]
 pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) -> u32 {
     // A name below 0x1000 is really an ordinal, per the API's convention.
@@ -297,8 +359,14 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
     } else {
         ctx.memory.read_str(lpProcName.addr)
     };
-    if crate::program::find_by_base(hModule).is_some() {
+    if let Some(m) = crate::program::find_by_base(hModule) {
         let addr = crate::program::get_proc_address(hModule, &name).unwrap_or(0);
+        log_lookup(lookup_line(
+            "GetProcAddress",
+            Some((hModule, m.path)),
+            &name,
+            addr,
+        ));
         if addr == 0 {
             warn_once(format!(
                 "GetProcAddress({hModule:#x}, {name}): no such export"
@@ -306,11 +374,68 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         }
         return addr;
     }
-    let addr = lock().dlls.get_proc_address(hModule, &name);
+    let (addr, dll) = {
+        let mut k = lock();
+        let addr = k.dlls.get_proc_address(hModule, &name);
+        (addr, k.dlls.module_name(hModule))
+    };
+    log_lookup(lookup_line(
+        "GetProcAddress",
+        Some((hModule, dll.as_deref().unwrap_or("?"))),
+        &name,
+        addr,
+    ));
     if addr == 0 {
         warn_once(format!(
             "GetProcAddress({hModule:#x}, {name}): not supported, returning null"
         ));
     }
     addr
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_lines() {
+        assert_eq!(
+            lookup_line("LoadLibrary", None, "d3d9.dll", 0xd11_0002),
+            "lookup: LoadLibrary(d3d9.dll) = 0xd110002"
+        );
+        assert_eq!(
+            lookup_line(
+                "GetProcAddress",
+                Some((0xd11_0002, "d3d9")),
+                "Direct3DCreate9",
+                0
+            ),
+            "lookup: GetProcAddress(0xd110002 d3d9, Direct3DCreate9) = 0x0"
+        );
+    }
+
+    #[test]
+    fn each_lookup_once_and_bounded() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(first_lookup(&mut seen, "a"));
+        assert!(!first_lookup(&mut seen, "a"));
+        for i in 0..LOOKUPS_MAX {
+            first_lookup(&mut seen, &i.to_string());
+        }
+        assert_eq!(seen.len(), LOOKUPS_MAX);
+        assert!(!first_lookup(&mut seen, "new"));
+    }
+
+    #[test]
+    fn module_names_by_handle() {
+        let mut e = Exports::default();
+        e.register_export("D3D9.DLL", "Direct3DCreate9", 0x1234);
+        e.register_module("dsound");
+        let h = e.load_library("dsound.dll");
+        assert_eq!(e.module_name(h).as_deref(), Some("dsound"));
+        let h = e.load_library("d3d9");
+        assert_eq!(e.module_name(h).as_deref(), Some("d3d9"));
+        assert_eq!(e.module_name(0), None);
+        assert_eq!(e.module_name(MODULE_HANDLE_BASE + 99), None);
+    }
 }
