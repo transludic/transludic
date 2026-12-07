@@ -705,23 +705,8 @@ fn run_pump_hooks(ctx: &mut Context) {
     }
 }
 
-fn peek_message(
-    ctx: &mut Context,
-    hWnd: HWND,
-    wMsgFilterMin: u32,
-    wMsgFilterMax: u32,
-    remove: bool,
-) -> Option<MSG> {
-    // Games poll for messages every frame: run due timer callbacks here, between the game's
-    // tasks, and keep the audio mixer fed, in case the app renders without flipping.
-    crate::winmm::run_timers(ctx);
-    crate::dsound::pump(ctx);
-    crate::crash::poll(ctx);
-    run_pump_hooks(ctx);
-
-    let mut queue = state().message_queue.borrow_mut();
-    queue.poll_host();
-    // SetTimer's WM_TIMERs, when nothing else is waiting.
+/// SetTimer's WM_TIMERs that are due, when nothing else is waiting (PeekMessage, GetMessage).
+fn queue_due_timers(queue: &mut MessageQueue) {
     let timers = super::misc::due_timers(queue.messages.is_empty(), |hwnd, id| {
         queue
             .messages
@@ -738,6 +723,47 @@ fn peek_message(
             pt: POINT::default(),
         });
     }
+}
+
+/// GetMessage's message on the main thread: the next one, waiting for one if there's none.
+/// With SetTimer timers, the wait for input lasts until the next is due and makes its WM_TIMER
+/// (a GetMessage loop gets its timers as a PeekMessage one does); without, it waits for input.
+fn get_main_message() -> MSG {
+    loop {
+        let next = super::misc::next_timer_in();
+        let mut queue = state().message_queue.borrow_mut();
+        if next.is_none() {
+            return queue.read();
+        }
+        queue.poll_host();
+        queue_due_timers(&mut queue);
+        if let Some(msg) = queue.pop() {
+            return msg;
+        }
+        drop(queue);
+        // Input is looked for again at least every 10 ms meanwhile; other threads run.
+        let ms = next.unwrap_or(0).clamp(1, 10);
+        crate::gil::sleep(ms);
+    }
+}
+
+fn peek_message(
+    ctx: &mut Context,
+    hWnd: HWND,
+    wMsgFilterMin: u32,
+    wMsgFilterMax: u32,
+    remove: bool,
+) -> Option<MSG> {
+    // Games poll for messages every frame: run due timer callbacks here, between the game's
+    // tasks, and keep the audio mixer fed, in case the app renders without flipping.
+    crate::winmm::run_timers(ctx);
+    crate::dsound::pump(ctx);
+    crate::crash::poll(ctx);
+    run_pump_hooks(ctx);
+
+    let mut queue = state().message_queue.borrow_mut();
+    queue.poll_host();
+    queue_due_timers(&mut queue);
     // Filters: a message range (0, 0 = all) and a window (null = any, -1 = thread messages).
     // Games use them, e.g. UE1 collects WM_MOUSEMOVE separately before reading keys.
     let unfiltered = wMsgFilterMin == 0 && wMsgFilterMax == 0;
@@ -811,7 +837,7 @@ pub fn GetMessageW(
     }
     crate::winmm::run_timers(ctx);
     host::heartbeat(); // (the page's stall check: the message loop goes round)
-    let msg = state().message_queue.borrow_mut().read();
+    let msg = get_main_message();
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {
         return 0;
