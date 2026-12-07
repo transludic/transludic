@@ -28,6 +28,9 @@ pub mod bot {
     pub fn tick() {}
     pub fn event(_: String) {}
     pub fn note_stub(_: &'static str) {}
+    pub fn note_call(_: u32, _: &'static &'static str, _: u32) {}
+    pub fn note_return(_: u32) {}
+    pub fn note_exit(_: u32, _: u32) {}
     pub fn set_memory(_: *const u8, _: usize) {}
     pub fn failure(_: &str, _: &str) {}
 }

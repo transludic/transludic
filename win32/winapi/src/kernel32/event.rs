@@ -496,6 +496,7 @@ pub fn ReleaseSemaphore(
 /// Thread `handle` (id `tid`) ended with `code`: signal it, let go of the mutexes it owned
 /// (abandoned), and drop the thread's own handle to it.
 pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
+    crate::bot::note_exit(tid, code);
     let mut k = lock();
     for (_, obj) in k.objects.iter_mut() {
         if let Object::Mutex(m) = obj {

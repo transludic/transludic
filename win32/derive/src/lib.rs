@@ -212,6 +212,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
         quote![log::info!(#fmt_string, return_addr = if return_addr == RETURN_FROM_X86_ADDR32 { ctx.cpu.regs.eip_context } else { return_addr });]
     };
     let trace_cache = format_ident!("{}_trace", name);
+    let call_name = format_ident!("{}_call_name", name);
 
     let wrapper_name = format_ident!("{}_stdcall", name);
     let name_lit = name.to_string();
@@ -261,6 +262,9 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
         #[allow(non_upper_case_globals)]
         pub const #stub_const: u8 = #stub_kind;
         static mut #trace_cache: Option<::winapi::trace::Trace> = None;
+        /// The builtin's name, for the test bots' thread report (winapi bot.rs `threads`).
+        #[allow(non_upper_case_globals)]
+        static #call_name: &str = concat!(module_path!(), "::", stringify!(#name));
         #[allow(static_mut_refs)]
         pub fn #wrapper_name(ctx: &mut ::runtime::Context) -> ::runtime::Cont {
             use ::winapi::{ABIReturn, FromABIParam};
@@ -271,7 +275,21 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             if matches!(trace, ::winapi::trace::Trace::Before) {
                 #trace
             }
+            let bot = ::winapi::bot::on();
+            if bot {
+                // A call from translated code has no x86 return address; its caller's is
+                // eip_context (as in the trace line).
+                let ret = if return_addr == RETURN_FROM_X86_ADDR32 {
+                    ctx.cpu.regs.eip_context
+                } else {
+                    return_addr
+                };
+                ::winapi::bot::note_call(ctx.thread_id, &#call_name, ret);
+            }
             #set_ret
+            if bot {
+                ::winapi::bot::note_return(ctx.thread_id);
+            }
             ctx.cpu.regs.esp += #pop32;
             ctx.indirect32(return_addr)
         }
