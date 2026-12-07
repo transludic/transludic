@@ -462,6 +462,8 @@ fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
 pub struct FpuPlan {
     depth_in: HashMap<u32, usize>,
     after_call: HashMap<u32, usize>,
+    /// Return address of each call -> the x87 depth change the plan assumes for it.
+    call_effect: HashMap<u32, i32>,
     ret: Option<usize>,
 }
 
@@ -701,12 +703,14 @@ fn analyze_fpu_why(
         part,
         ret_depths,
         after_call: HashMap::new(),
+        call_effect: HashMap::new(),
         ret: None,
     };
     let depth_in = dataflow::forward(&cfg, &mut a, f.entry, 0)?;
     Ok(FpuPlan {
         depth_in,
         after_call: a.after_call,
+        call_effect: a.call_effect,
         ret: a.ret,
     })
 }
@@ -727,6 +731,7 @@ struct FpuDepth<'p> {
     part: &'p Partition,
     ret_depths: &'p HashMap<u32, usize>,
     after_call: HashMap<u32, usize>,
+    call_effect: HashMap<u32, i32>,
     ret: Option<usize>,
 }
 
@@ -750,6 +755,7 @@ impl Analysis for FpuDepth<'_> {
             }
             match instr.iced.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
+                    let before = d;
                     let thunk_hint = match near_target(&instr.iced).map(|t| resolve_call(blocks, t))
                     {
                         Some(CallTarget::Builtin(h)) => Some(h),
@@ -780,6 +786,8 @@ impl Analysis for FpuDepth<'_> {
                     }
                     self.after_call
                         .insert(instr.ip.to_addr(), d.max(0) as usize);
+                    self.call_effect
+                        .insert(instr.iced.next_ip32(), d.max(0) - before);
                 }
                 FlowControl::Return => {
                     if m != Mnemonic::Ret {
@@ -2291,4 +2299,87 @@ mod returns_float_tests {
             0
         );
     }
+}
+
+/// `<out>/funcs.map`: `S <1 if translated with --sse>`, then each translated function's extent, for tools that run one function on its
+/// own (deusex-web tools/difftest: a translated function against a CPU emulator). Per function,
+/// `F <entry> <group> <ret pop> <float ret> <has call> <blocks>` (group: the entry of the function
+/// a chunk was split from, else its own; ret pop: the bytes its `ret imm16` pops, -1 without a
+/// ret; float ret: x87 depth at its return), then `b <start> <end>` per block (end exclusive).
+pub fn write_funcs_map(
+    outdir: &str,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+) -> anyhow::Result<()> {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(part.owner.len() * 24);
+    let _ = writeln!(out, "# theseus funcs map 1");
+    // Translated with --sse: cpuid reports SSE2 (runtime cpuid_sse2), so feature checks choose
+    // the SSE paths.
+    let _ = writeln!(out, "S {}", super::sse() as u8);
+    for f in &part.funcs {
+        let group = part.split.get(&f.entry).copied().unwrap_or(f.entry);
+        let mut pop = -1i64;
+        let mut call = false;
+        let mut lines = String::new();
+        let mut inlined = String::new();
+        for &b in &f.blocks {
+            let Some(ins) = blocks.get(&b).and_then(instrs) else {
+                continue;
+            };
+            let Some(last) = ins.last() else { continue };
+            for i in ins {
+                // A call tc emits inline (_ftol): no call at run time.
+                if i.iced.mnemonic() == Mnemonic::Call {
+                    let hint = i.hint.as_deref().or_else(|| match near_target(&i.iced) {
+                        Some(t) => match resolve_call(blocks, t) {
+                            CallTarget::Builtin(h) => Some(h),
+                            CallTarget::Code(_) => None,
+                        },
+                        None => None,
+                    });
+                    if hint.is_some_and(is_inlined_builtin) {
+                        let _ = writeln!(inlined, "i {:#x}", i.iced.next_ip32());
+                    }
+                }
+                match i.iced.mnemonic() {
+                    Mnemonic::Ret => {
+                        let n = if i.iced.op_count() == 1 {
+                            i.iced.immediate16() as i64
+                        } else {
+                            0
+                        };
+                        pop = pop.max(n);
+                    }
+                    Mnemonic::Call => call = true,
+                    _ => {}
+                }
+            }
+            let _ = writeln!(lines, "b {b:#x} {:#x}", last.iced.next_ip32());
+        }
+        let fret = ret_depths.get(&group).copied().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "F {:#x} {group:#x} {pop} {fret} {} {}",
+            f.entry,
+            call as u8,
+            f.blocks.len()
+        );
+        out.push_str(&lines);
+        out.push_str(&inlined);
+        // The x87 depth change the static plan assumes at each call (the stack in locals is
+        // taken from ctx after it, so a stub standing in for the callee must match it).
+        if let Some(plan) = function_has_fpu(f, blocks)
+            .then(|| analyze_fpu(f, part, blocks, ret_depths))
+            .flatten()
+        {
+            let mut effects: Vec<_> = plan.call_effect.iter().collect();
+            effects.sort();
+            for (ret, e) in effects {
+                let _ = writeln!(out, "x {ret:#x} {e}");
+            }
+        }
+    }
+    crate::write_if_changed(&format!("{outdir}/funcs.map"), out.as_bytes())
 }

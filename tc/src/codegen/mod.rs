@@ -974,6 +974,9 @@ regs.esp = {stack_pointer:#x};
             part.emitted_blocks
         );
         let ret_depths = func::ret_depths(&part, blocks);
+        if let Err(e) = func::write_funcs_map(outdir, &part, blocks, &ret_depths) {
+            log::warn!("funcs.map: {e}");
+        }
         if self.module.is_flat_dos() {
             func::find_flag_readers(&part, blocks);
         }
