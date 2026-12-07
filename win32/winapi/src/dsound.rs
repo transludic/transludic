@@ -311,6 +311,12 @@ struct Trace {
     mixed_nonzero: u64,
     peak: f32,
     set_pos: u32,
+    /// THESEUS_DSOUND_POSLOG: GetCurrentPosition calls since the last Play, when the last Play
+    /// was (host ms), the last answer, and how many calls in a row gave it.
+    polls: u32,
+    play_ms: u32,
+    last_pos: (u32, u32),
+    same: u32,
 }
 
 /// What a buffer's program wrote into it since its creation (THESEUS_DSOUND_TRACE): bytes, and
@@ -346,6 +352,42 @@ fn trace_line(text: String) {
     #[cfg(target_arch = "wasm32")]
     host::host().console_write(format!("{text}\n").as_bytes());
     log::info!("{text}");
+}
+
+/// THESEUS_DSOUND_POSLOG=1: what GetCurrentPosition answers. For each sound, the first calls
+/// after its Play (ms since Play, play/write, playing, the host's queue); and a line once a buffer
+/// has given the same answer to 1000 calls in a row (a program spinning on a cursor that doesn't
+/// move).
+fn poslog() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| host::env_var("THESEUS_DSOUND_POSLOG").as_deref() == Some("1"))
+}
+
+fn log_position(id: u32, b: &mut Buffer, pos: (u32, u32), queued: u32, now: u32) {
+    let t = &mut b.trace;
+    t.polls = t.polls.saturating_add(1);
+    if pos == t.last_pos {
+        t.same = t.same.saturating_add(1);
+    } else {
+        t.last_pos = pos;
+        t.same = 1;
+    }
+    if t.polls <= 6 || t.same == 1000 || (t.same > 1000 && t.same.is_power_of_two()) {
+        log::info!(
+            "dsound pos {id:#x}: {} B {} Hz {}: +{} ms poll {}, play {} write {}, {}, cursor {:.0}, mixed {:.0}, host queued {queued}, same x{}",
+            b.size,
+            b.format.rate,
+            if b.looping { "loop" } else { "once" },
+            now.wrapping_sub(t.play_ms),
+            t.polls,
+            pos.0,
+            pos.1,
+            if b.playing { "playing" } else { "stopped" },
+            b.cursor,
+            b.mixed,
+            t.same,
+        );
+    }
 }
 
 fn tracing() -> bool {
@@ -1677,16 +1719,27 @@ pub mod IDirectSoundBuffer {
         pdwCurrentWriteCursor: u32,
     ) -> u32 {
         // Asking where playback is has to move it along first, or an app that
-        // polls in a tight loop would never see it advance.
-        pump_from_app(ctx);
+        // polls in a tight loop would never see it advance. At most once a host ms: a game that
+        // polls every voice each tick (Blood Money's sound thread), or spins on one cursor
+        // (Bink), would otherwise mix in tiny steps under the lock on every call. (Wine's
+        // GetCurrentPosition only reads the cursors its mixer thread keeps: dlls/dsound/buffer.c
+        // IDirectSoundBufferImpl_GetCurrentPosition.)
+        static PUMPED_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let now = host::host().time();
+        if PUMPED_MS.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+            pump_from_app(ctx);
+        }
         crate::winmm::mark_audio_timer();
         note_thread(ctx, 1);
         let mut state = lock();
         let queued = host_queued_frames(&mut state);
-        let Some(buffer) = state.buffers.get(&this) else {
+        let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };
         let (play, write) = buffer.positions(queued);
+        if poslog() {
+            log_position(this, buffer, (play, write), queued, now);
+        }
         drop(state);
 
         if pdwCurrentPlayCursor != 0 {
@@ -1938,6 +1991,8 @@ pub mod IDirectSoundBuffer {
         // stopped exactly at its end has nothing left to resume, so start it
         // over instead of playing nothing.
         buffer.trace.plays += 1;
+        buffer.trace.polls = 0;
+        buffer.trace.play_ms = host::host().time();
         buffer.plays_total = buffer.plays_total.saturating_add(1);
         if tracing() && buffer.size > 32 {
             let (size, rate, flags, was) = (
