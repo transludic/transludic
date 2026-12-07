@@ -90,7 +90,7 @@ const D3DUSAGE_DEPTHSTENCIL: u32 = 2;
 const D3DPOOL_DEFAULT: u32 = 0;
 
 /// The display modes reported for the one adapter (all D3DFMT_X8R8G8B8, 60 Hz).
-const MODES: [(u32, u32); 6] = [
+pub(crate) const MODES: [(u32, u32); 6] = [
     (640, 480),
     (800, 600),
     (1024, 768),

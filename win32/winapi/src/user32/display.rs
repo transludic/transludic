@@ -4,17 +4,30 @@
 
 use crate::Context;
 
-const MODES: [(u32, u32); 3] = [(640, 480), (800, 600), (1024, 768)];
 const ENUM_CURRENT_SETTINGS: u32 = 0xffff_ffff;
+
+/// The modes EnumDisplaySettings lists, by index: Direct3D 9's (d3d9::MODES, 640x480 to the
+/// 1920x1080 desktop, DESKTOP_SIZE), with the current mode (user32::screen, THESEUS_SCREEN)
+/// among them in size order if it isn't one of those.
+fn modes() -> Vec<(u32, u32)> {
+    let mut modes = crate::d3d9::MODES.to_vec();
+    let current = crate::user32::screen();
+    if !modes.contains(&current) {
+        modes.push(current);
+        modes.sort_by_key(|&(w, h)| (w * h, w));
+    }
+    modes
+}
 
 /// Fill a DEVMODE: `name_units` is the byte size of a 32-character name (32 for A, 64 for W).
 fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units: u32) -> bool {
     let (w, h) = match mode {
         // The current mode follows THESEUS_SCREEN (user32::screen); SDL reads it as the desktop.
         ENUM_CURRENT_SETTINGS => crate::user32::screen(),
-        0 => crate::user32::screen(),
-        m if (m as usize) < MODES.len() => MODES[m as usize],
-        _ => return false,
+        m => match modes().get(m as usize) {
+            Some(&mode) => mode,
+            None => return false,
+        },
     };
     let fields = devmode + name_units; // dmSpecVersion
     ctx.memory
@@ -161,4 +174,35 @@ pub fn ChangeDisplaySettingsExW(
     lParam: u32,
 ) -> i32 {
     0 // DISP_CHANGE_SUCCESSFUL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Index 0 is 640x480 (the first mode, not the current one), every index up to the count
+    /// is a mode with the current one among them, and past the count there is none.
+    #[test]
+    fn modes_listed_from_640x480() {
+        let mut ctx = crate::test_util::context();
+        let dm = 0x2000;
+        let size = |ctx: &Context| {
+            let tail = dm + 32 + 38 + 32;
+            (
+                ctx.memory.read::<u32>(tail + 6),
+                ctx.memory.read::<u32>(tail + 10),
+            )
+        };
+        assert!(EnumDisplaySettingsA(&mut ctx, 0, 0, dm));
+        assert_eq!(size(&ctx), (640, 480));
+        let mut seen = Vec::new();
+        let mut i = 0;
+        while EnumDisplaySettingsA(&mut ctx, 0, i, dm) {
+            seen.push(size(&ctx));
+            i += 1;
+        }
+        assert!(seen.contains(&crate::user32::screen()));
+        assert!(seen.contains(&crate::user32::DESKTOP_SIZE));
+        assert_eq!(seen.len(), modes().len());
+    }
 }
