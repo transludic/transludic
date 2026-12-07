@@ -323,6 +323,20 @@ await test("a server ignoring Range: a read waiting on a dropped whole answer fe
   await fill.catch(() => {});
 });
 
+await test("a server ignoring Range: a chunk read while its whole answer comes waits for it", async () => {
+  reset();
+  game({ "big.u": 8 << 20 });
+  server.ignoreRange = true;
+  server.slow.set("big.u", [8, 30]);
+  const files = await open();
+  const first = read(files, "big.u", 1, 100);
+  await sleep(10); // (its answer's headers: Range given up)
+  assert(files.noRange, "Range given up");
+  assert(await read(files, "big.u", 20 * CHUNK + 1, 100), "a later chunk");
+  assert(await first, "the first read");
+  assert(files.stats.fetched === 8 << 20, `${files.stats.fetched >> 20} MB read`);
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

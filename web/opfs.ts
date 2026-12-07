@@ -1054,6 +1054,12 @@ export class ProgramFiles {
     if (this.stats.requests === 0) diag("first file fetch", { path, range });
     this.stats.inflight++;
     try {
+      // The whole file, already coming as the answer to a Range request (a server ignoring Range).
+      const carrier = n < 0 ? this.wholeAnswers.get(path) : undefined;
+      if (carrier) {
+        const d = await carrier;
+        if (d) return d;
+      }
       for (let attempt = 1, failed = 0; ; attempt++) {
         if (flight?.aborted) return undefined;
         let status = 0;
