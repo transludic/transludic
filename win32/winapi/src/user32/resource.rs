@@ -166,15 +166,16 @@ fn find_string(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<&[u8]> {
     use zerocopy::FromBytes;
     // Each block is a sequence of two byte length-prefixed strings.
     // Iterate through them to find the requested index.
-    for i in 0.. {
-        let (len, rest) = <u16>::read_from_prefix(block).unwrap();
-        let (cur, next) = rest.split_at(len as usize * 2);
+    // (A block cut short, by a damaged or hand-made resource, has no such string.)
+    for i in 0..=index {
+        let (len, rest) = <u16>::read_from_prefix(block).ok()?;
+        let (cur, next) = rest.split_at_checked(len as usize * 2)?;
         if i == index {
             return Some(cur);
         }
         block = next;
     }
-    unreachable!()
+    None
 }
 
 #[win32_derive::dllexport]
@@ -185,15 +186,27 @@ pub fn LoadStringW(
     lpBuffer: Ptr<u16>, /* WSTR */
     cchBufferMax: i32,
 ) -> i32 {
-    assert!(cchBufferMax > 0);
     let Some(bytes) = find_string(ctx, hInstance, uID) else {
-        panic!();
+        // No such string: 0, and an empty string in the buffer (as LoadStringA).
+        if cchBufferMax > 0 {
+            ctx.memory.write::<u16>(lpBuffer.addr, 0);
+        }
+        return 0;
     };
-    let buf = Vec::from(bytes);
-    let out = &mut ctx.memory[lpBuffer.addr..][..cchBufferMax as usize * 2];
-    // TODO: handle case where buf.len() > cchBufferMax
-    out[..buf.len()].copy_from_slice(&buf);
-    buf.len() as i32 / 2
+    let chars = bytes.len() / 2;
+    if cchBufferMax <= 0 {
+        // 0: lpBuffer receives a read-only pointer to the string in the resource (not
+        // terminated), and the result is its length.
+        let at = bytes.as_ptr() as usize - ctx.memory.as_ptr() as usize;
+        ctx.memory.write::<u32>(lpBuffer.addr, at as u32);
+        return chars as i32;
+    }
+    // Truncated to the buffer, which always gets a terminator.
+    let n = chars.min(cchBufferMax as usize - 1);
+    let buf = bytes[..n * 2].to_vec();
+    ctx.memory[lpBuffer.addr..][..n * 2].copy_from_slice(&buf);
+    ctx.memory.write::<u16>(lpBuffer.addr + n as u32 * 2, 0);
+    n as i32
 }
 
 /// LoadStringA: the string from `hInstance`'s string table (the exe's, or a DLL's of the
