@@ -433,7 +433,13 @@ impl Buffer {
             // Behind the cursor: what the host still holds, but at least the frames the filter
             // reads before it, which a program refilling up to the play cursor mustn't rewrite.
             let mut behind = host_queued_frames as f64 * step;
-            if self.looping {
+            {
+                // A one-shot too: Blood Money polls each one-shot's play cursor and takes a
+                // cursor still at 0 one game tick after Play for a finished sound. With the
+                // cursor a whole host queue (100 ms) behind, it released most short one-shots
+                // after ~80 ms and started the next at once: 10-16x Wine's one-shots at the
+                // M00 jetty. Wine's play cursor is one mixing period behind for every buffer.
+                //
                 // A program streaming through a short looping buffer refills each part once the
                 // play cursor has left it. With the play cursor a whole host queue behind the
                 // mixer (100 ms; Blood Money streams music and speech through 200 ms buffers,
@@ -454,8 +460,7 @@ impl Buffer {
                 // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCurrentPosition reports
                 // sec_playpos, which mixer.c cp_fields sets to where the mixer's last chunk began:
                 // one mixing period behind the write cursor, never the device's queue behind
-                // that. We differ only in still reporting what is heard for one-shots (unchanged
-                // here) and in capping at PLAY_LAG_MS rather than one period.
+                // that. We differ only in capping at PLAY_LAG_MS rather than one period.
                 behind = behind
                     .min(frames / 8.0)
                     .min(self.format.rate as f64 * PLAY_LAG_MS / 1000.0);
@@ -472,6 +477,13 @@ impl Buffer {
             };
         }
         let play = (play.floor() as u32).min(frames as u32 - 1);
+        if !self.playing {
+            // Stopped, or past a one-shot's natural end (the mixer then set the cursor to 0):
+            // the write cursor is the play cursor. Wine: dlls/dsound/buffer.c
+            // IDirectSoundBufferImpl_Stop (sec_mixpos = sec_playpos) and mixer.c cp_fields (at
+            // a one-shot's end ipos = 0, then sec_playpos = sec_mixpos).
+            return (play * frame_bytes, play * frame_bytes);
+        }
         (play * frame_bytes, read as u32 * frame_bytes)
     }
 
@@ -2493,14 +2505,53 @@ mod tests {
             lag <= frames / 8 + 1,
             "play {play} write {write}: {lag} frames behind"
         );
-        // A one-shot still reports what is heard.
+        // A one-shot's play cursor is as close behind (Wine: mixer.c cp_fields sets sec_playpos
+        // for every buffer).
         let mut once = buffer(&mut mem, HOST_RATE, 2, frames, false);
         let mut out = vec![(0f32, 0f32); frames as usize / 2];
         for chunk in out.chunks_mut(CHUNK_FRAMES) {
             once.mix(&mem, chunk, &filter, &mut scratch);
         }
         let (play, write) = once.positions(queued);
-        assert_eq!((write - play) / 4, queued);
+        let most = (HOST_RATE as f64 * PLAY_LAG_MS / 1000.0) as u32 + 1;
+        assert!(
+            (write - play) / 4 <= most,
+            "one-shot: play {play} write {write}"
+        );
+    }
+
+    /// A one-shot just started (Blood Money's 3D sounds: it polls the play cursor once a game
+    /// tick and takes a cursor still at 0 for a finished sound): after the mixer's first chunk,
+    /// with 100 ms queued in the host, the play cursor has left 0, as Wine's (mixer.c cp_fields:
+    /// sec_playpos is where the last chunk began). At its natural end the buffer stops and both
+    /// cursors read 0 (cp_fields: ipos = 0, then sec_playpos = sec_mixpos).
+    #[test]
+    fn one_shot_cursor_as_wine() {
+        let mut mem = Memory::leak_new(1 << 20);
+        let frames = 7243; // Blood Money's 14486-byte one-shot, mono 16-bit
+        for rate in [HOST_RATE, 31664] {
+            let mut once = buffer(&mut mem, rate, 1, frames, false);
+            let filter = Filter::new(rate, HOST_RATE);
+            let mut scratch = Default::default();
+            let mut out = vec![(0f32, 0f32); CHUNK_FRAMES];
+            once.mix(&mem, &mut out, &filter, &mut scratch);
+            let queued = HOST_RATE / 10; // 100 ms
+            let (play, write) = once.positions(queued);
+            assert!(
+                play > 0,
+                "{rate} Hz: play {play} write {write} after one chunk"
+            );
+            assert!(once.playing);
+            let mut out = vec![(0f32, 0f32); 2 * frames as usize];
+            // (The mixer mixes only playing buffers.)
+            for chunk in out.chunks_mut(CHUNK_FRAMES) {
+                if once.playing {
+                    once.mix(&mem, chunk, &filter, &mut scratch);
+                }
+            }
+            assert!(!once.playing, "{rate} Hz: still playing past the end");
+            assert_eq!(once.positions(queued), (0, 0), "{rate} Hz: past the end");
+        }
     }
 
     /// Galaxy's 1 s looping buffer (Unreal-engine games): it writes each block 40 ms past the
