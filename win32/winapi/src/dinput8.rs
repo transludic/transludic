@@ -376,6 +376,9 @@ pub mod IDirectInputDevice8 {
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
+    // Wine: dlls/dinput/device.c dinput_device_QueryInterface answers IDirectInputDeviceA,
+    // 2A, 7A and 8A with the one IDirectInputDevice8A interface (the older ones are its first
+    // methods: 2A's 27), so those aren't fakes here.
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         crate::faked::qi_any(
@@ -383,7 +386,13 @@ pub mod IDirectInputDevice8 {
             "dinput",
             "IDirectInputDevice8",
             riid,
-            &["IDirectInputDevice8A", "IDirectInputDevice8W"],
+            &[
+                "IDirectInputDevice8A",
+                "IDirectInputDevice8W",
+                "IDirectInputDeviceA",
+                "IDirectInputDevice2A",
+                "IDirectInputDevice7A",
+            ],
         );
         note("IDirectInputDevice8::QueryInterface");
         add_ref(this);
@@ -730,6 +739,38 @@ mod tests {
         // An object made again at the same address starts over.
         made(this);
         assert_eq!(release(this), 0);
+    }
+
+    /// QueryInterface of a device for IDirectInputDevice2A (the Dark Engine's joystick setup
+    /// asks for it, for Poll) is answered with the device itself and isn't reported as a fake:
+    /// Wine's device answers it with its IDirectInputDevice8A interface too.
+    #[test]
+    fn device2a_is_the_device() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::device2a_is_the_device"),
+            || {
+                let mut ctx = crate::test_util::context();
+                let (dev, riid, out) = (0x5000, 0x2000, 0x2100);
+                made(dev);
+                let g = crate::iids::KNOWN
+                    .iter()
+                    .find(|(n, _, _)| *n == "IID_IDirectInputDevice2A")
+                    .unwrap()
+                    .1;
+                ctx.memory.write::<[u8; 16]>(riid, g);
+                assert_eq!(
+                    IDirectInputDevice8::QueryInterface(&mut ctx, dev, riid, out),
+                    S_OK
+                );
+                assert_eq!(ctx.memory.read::<u32>(out), dev);
+                assert!(
+                    !crate::faked::snapshot()
+                        .iter()
+                        .any(|(kind, _, what, _)| *kind == "qi" && what.contains("Device2A")),
+                    "IDirectInputDevice2A reported as faked"
+                );
+            },
+        );
     }
 
     /// A device of a DirectInput 3-7 object (DirectInputCreateA's, handed DirectInput 8's
