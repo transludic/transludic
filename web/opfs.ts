@@ -516,9 +516,18 @@ export class ProgramFiles {
     return { have: this.presentBytes, total: this.totalBytes, failed };
   }
 
-  /** Count what's here (cache/, by file) for the fill's progress. */
-  private async countPresent() {
-    if (this.present) return;
+  /** Count what's here (cache/, by file) for the fill's progress: once (callers share it). */
+  private countPresent(): Promise<void> {
+    if (this.present) return Promise.resolve();
+    return (this.counting ??= this.scanPresent().finally(() => (this.counting = undefined)));
+  }
+  private counting: Promise<void> | undefined;
+  /** Pieces stored while the count scans (stored()), and the names it saw. */
+  private storedDuringCount: [string, Entry, number][] | undefined;
+
+  private async scanPresent() {
+    this.storedDuringCount = [];
+    const seen = new Set<string>();
     // (Files with the same contents share a download: the Deus Ex demo's Default.ini and DeusEx.ini.)
     const byHash = new Map<string, [string, Entry][]>();
     let total = 0;
@@ -531,6 +540,7 @@ export class ProgramFiles {
     const whole = new Set<string>();
     for await (const [name, handle] of entries(this.cache)) {
       if (handle.kind !== "file") continue;
+      seen.add(name);
       const m = /^([0-9a-f]+)(?:\.c(\d+))?$/.exec(name);
       const files = m && byHash.get(m[1]!);
       if (!files) continue;
@@ -548,6 +558,10 @@ export class ProgramFiles {
     this.present = present;
     this.presentBytes = [...present.values()].reduce((a, b) => a + b, 0);
     this.totalBytes = total;
+    // What was stored meanwhile and the scan didn't see (it went past, or not yet there).
+    const during = this.storedDuringCount;
+    this.storedDuringCount = undefined;
+    for (const [path, entry, n] of during) if (!seen.has(this.pieceName(entry, n))) this.stored(path, entry, n);
     this.updateFillStats();
   }
 
@@ -558,7 +572,10 @@ export class ProgramFiles {
 
   /** A piece of `path` was stored: count it (fill progress). */
   private stored(path: string, entry: Entry, n: number) {
-    if (!this.present) return;
+    if (!this.present) {
+      this.storedDuringCount?.push([path, entry, n]);
+      return;
+    }
     for (const [p] of this.sameHash?.get(entry.hash!) ?? [[path, entry]]) {
       if (this.written.has(p)) continue;
       const had = this.present.get(p) ?? 0;

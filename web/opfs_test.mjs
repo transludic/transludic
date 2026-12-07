@@ -206,6 +206,24 @@ await test("a server ignoring Range: the whole file is fetched and stored once, 
   assert([...cache.items.keys()].join() === files.index.get("big.u").hash, `cache: ${[...cache.items.keys()]}`);
 });
 
+await test("pieces stored while the fill counts what's here are counted", async () => {
+  reset();
+  game({ "a.u": 3 << 20, "b.u": 1000, "c.u": 2000 });
+  const files = await open();
+  // An earlier visit's file, so the count has something to scan (slowly).
+  assert(await read(files, "c.u", 0, 10), "c");
+  await settle(files);
+  fs.getFileDelay = 50;
+  const counted = files.countPresent();
+  await sleep(10);
+  assert(await read(files, "a.u", 0, 10), "a");
+  assert(await read(files, "b.u", 0, 10), "b");
+  await settle(files);
+  await counted;
+  const want = CHUNK + 1000 + 2000;
+  assert(files.stats.fill.have === want, `have ${files.stats.fill.have}, not ${want}`);
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);
