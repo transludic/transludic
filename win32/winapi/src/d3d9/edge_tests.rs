@@ -320,3 +320,132 @@ fn shader_validator() {
         assert_eq!((V::AddRef(&mut ctx, v), V::Release(&mut ctx, v)), (2, 1));
     });
 }
+
+/// One D3DVERTEXELEMENT9 as bytes: stream 0, offset, type, method 0, usage, usage index.
+fn element(offset: u16, ty: u8, usage: u8, index: u8) -> [u8; 8] {
+    let o = offset.to_le_bytes();
+    [0, 0, o[0], o[1], ty, 0, usage, index]
+}
+
+/// FVF -> declaration conversions from Wine's test_fvf_decl_conversion (fvf_to_decl_tests).
+#[test]
+fn fvf_to_declaration() {
+    const END: [u8; 8] = [0xff, 0, 0, 0, 17, 0, 0, 0];
+    let cases: &[(u32, &[[u8; 8]])] = &[
+        (0x2, &[element(0, 2, 0, 0)]),
+        (0x4002, &[element(0, 3, 0, 0)]),
+        (0x4, &[element(0, 3, 9, 0)]),
+        (
+            0xe,
+            &[
+                element(0, 2, 0, 0),
+                element(12, 3, 1, 0),
+                element(28, 0, 2, 0),
+            ],
+        ),
+        (
+            0xe | 0x1000,
+            &[
+                element(0, 2, 0, 0),
+                element(12, 3, 1, 0),
+                element(28, 5, 2, 0),
+            ],
+        ),
+        (
+            0xe | 0x8000,
+            &[
+                element(0, 2, 0, 0),
+                element(12, 3, 1, 0),
+                element(28, 4, 2, 0),
+            ],
+        ),
+        (0x6, &[element(0, 2, 0, 0), element(12, 0, 1, 0)]),
+        (0x6 | 0x1000, &[element(0, 2, 0, 0), element(12, 5, 2, 0)]),
+        (
+            0x8 | 0x8000,
+            &[
+                element(0, 2, 0, 0),
+                element(12, 4, 1, 0),
+                element(16, 5, 2, 0),
+            ],
+        ),
+        (0x10, &[element(0, 2, 3, 0)]),
+        (0x20, &[element(0, 0, 4, 0)]),
+        (0x40, &[element(0, 4, 10, 0)]),
+        (0x80, &[element(0, 4, 10, 1)]),
+        // XYZRHW | NORMAL | PSIZE | SPECULAR | TEX2 with TEXCOORDSIZE1(0) and TEXCOORDSIZE4(1).
+        (
+            0x4 | 0x10 | 0x20 | 0x80 | 0x200 | (3 << 16) | (2 << 18),
+            &[
+                element(0, 3, 9, 0),
+                element(16, 2, 3, 0),
+                element(28, 0, 4, 0),
+                element(32, 4, 10, 1),
+                element(36, 0, 5, 0),
+                element(40, 3, 5, 1),
+            ],
+        ),
+    ];
+    for &(fvf, elements) in cases {
+        let mut want: Vec<u8> = elements.iter().flatten().copied().collect();
+        want.extend_from_slice(&END);
+        assert_eq!(vdecl_convert_fvf(fvf), want, "fvf {fvf:#x}");
+    }
+}
+
+/// SetFVF binds a declaration shared per FVF that the device owns (Wine's
+/// test_fvf_decl_management refcounts), GetFVF reports it, FVF 0 changes nothing.
+#[test]
+fn set_fvf_declarations() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::set_fvf_declarations"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        for (i, m) in IDirect3DVertexDeclaration9::EXPORTS.iter().enumerate() {
+            crate::kernel32::register_export(DLL, m, 0x100 + i as u32);
+        }
+        let dev = 0;
+        let (out, fvf_out) = (0x2000, 0x2010);
+        let get = |ctx: &mut Context| {
+            assert_eq!(IDirect3DDevice9::GetVertexDeclaration(ctx, dev, out), S_OK);
+            ctx.memory.read::<u32>(out)
+        };
+        let refs = |d: u32| lock().objects.get(&d).map(|o| o.refs);
+        assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0x4), S_OK);
+        let d1 = get(&mut ctx);
+        let d2 = get(&mut ctx);
+        assert_ne!(d1, 0);
+        assert_eq!(d1, d2);
+        assert_eq!(IDirect3DDevice9::GetFVF(&mut ctx, dev, fvf_out), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(fvf_out), 0x4);
+        assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0x10), S_OK);
+        let d3 = get(&mut ctx);
+        assert_ne!(d3, d1);
+        assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0x4), S_OK);
+        assert_eq!(get(&mut ctx), d1);
+        assert_eq!((refs(d1), refs(d3)), (Some(3), Some(1)));
+        // FVF 0: the bound declaration stays.
+        assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0), S_OK);
+        assert_eq!(get(&mut ctx), d1);
+        // A program's declaration: GetFVF 0, and the binding holds a reference.
+        let elems = 0x3000;
+        ctx.memory.write::<[u8; 8]>(elems, element(0, 2, 0, 0));
+        ctx.memory
+            .write::<[u8; 8]>(elems + 8, [0xff, 0, 0, 0, 17, 0, 0, 0]);
+        assert_eq!(
+            IDirect3DDevice9::CreateVertexDeclaration(&mut ctx, dev, elems, out),
+            S_OK
+        );
+        let own = ctx.memory.read::<u32>(out);
+        assert_eq!(
+            IDirect3DDevice9::SetVertexDeclaration(&mut ctx, dev, own),
+            S_OK
+        );
+        assert_eq!(refs(own), Some(2));
+        assert_eq!(IDirect3DDevice9::GetFVF(&mut ctx, dev, fvf_out), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(fvf_out), 0);
+        // SetFVF unbinds it (its reference goes) and leaves d1's count alone.
+        assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0x4), S_OK);
+        assert_eq!((refs(own), refs(d1)), (Some(1), Some(4)));
+    });
+}

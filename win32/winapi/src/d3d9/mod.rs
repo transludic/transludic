@@ -244,6 +244,10 @@ pub struct State {
     pub indices: u32,
     pub vertex_declaration: u32,
     pub fvf: u32,
+    /// The declarations SetFVF made (FVF -> declaration), kept for the device's life and shared
+    /// by every SetFVF of that FVF, as Wine's `fvf_decls`. Device-owned (`implicit`): binding
+    /// one holds no reference, so GetVertexDeclaration's are the program's only ones.
+    pub fvf_decls: HashMap<u32, u32>,
     pub vertex_shader: u32,
     pub pixel_shader: u32,
     pub viewport: [u32; 6],
@@ -340,8 +344,156 @@ fn bindings(st: &State) -> Vec<u32> {
         st.vertex_shader,
         st.pixel_shader,
     ]);
-    v.retain(|&o| o != 0);
+    v.retain(|&o| o != 0 && fvf_of_decl(st, o).is_none());
     v
+}
+
+/// The FVF a declaration was made from by SetFVF, or None (one the program created).
+fn fvf_of_decl(st: &State, decl: u32) -> Option<u32> {
+    st.fvf_decls
+        .iter()
+        .find_map(|(&fvf, &d)| (d == decl).then_some(fvf))
+}
+
+/// D3DVERTEXELEMENT9s (8 bytes each, through D3DDECL_END) for an FVF.
+// Wine: dlls/d3d9/vertexdeclaration.c vdecl_convert_fvf
+fn vdecl_convert_fvf(fvf: u32) -> Vec<u8> {
+    const XYZRHW: u32 = 0x4;
+    const XYZW: u32 = 0x4002;
+    const XYZB1: u32 = 0x6;
+    const XYZB2: u32 = 0x8;
+    const XYZB5: u32 = 0xe;
+    const LASTBETA_UBYTE4: u32 = 0x1000;
+    const LASTBETA_D3DCOLOR: u32 = 0x8000;
+    // D3DDECLTYPE: FLOAT1..FLOAT4 0..3, D3DCOLOR 4, UBYTE4 5.
+    const FLOAT1: u8 = 0;
+    const D3DCOLOR: u8 = 4;
+    const UBYTE4: u8 = 5;
+    // D3DDECLUSAGE.
+    const POSITION: u8 = 0;
+    const BLENDWEIGHT: u8 = 1;
+    const BLENDINDICES: u8 = 2;
+    const NORMAL: u8 = 3;
+    const PSIZE: u8 = 4;
+    const TEXCOORD: u8 = 5;
+    const POSITIONT: u8 = 9;
+    const COLOR: u8 = 10;
+    let blend_bits = fvf & XYZB5;
+    let has_pos = fvf & 0x400e != 0;
+    let has_blend = blend_bits > XYZRHW;
+    let has_blend_idx =
+        has_blend && (blend_bits == XYZB5 || fvf & (LASTBETA_D3DCOLOR | LASTBETA_UBYTE4) != 0);
+    let mut num_blends = if has_blend {
+        (blend_bits.saturating_sub(XYZB1) >> 1).saturating_add(1)
+    } else {
+        0
+    };
+    if has_blend_idx {
+        num_blends = num_blends.saturating_sub(1);
+    }
+    // (type, usage, usage index)
+    let mut elements: Vec<(u8, u8, u8)> = Vec::new();
+    if has_pos {
+        elements.push(if !has_blend && fvf & XYZRHW != 0 {
+            (3, POSITIONT, 0)
+        } else if !has_blend && fvf & XYZW == XYZW {
+            (3, POSITION, 0)
+        } else {
+            (2, POSITION, 0)
+        });
+    }
+    let b2_color = blend_bits == XYZB2 && fvf & LASTBETA_D3DCOLOR != 0;
+    if has_blend && num_blends > 0 {
+        let ty = if b2_color {
+            D3DCOLOR
+        } else {
+            // 1..=4 weights: FLOAT1..FLOAT4.
+            u8::try_from(num_blends.saturating_sub(1).min(3)).unwrap_or(FLOAT1)
+        };
+        elements.push((ty, BLENDWEIGHT, 0));
+    }
+    if has_blend_idx {
+        let ty = if fvf & LASTBETA_UBYTE4 != 0 || b2_color {
+            UBYTE4
+        } else if fvf & LASTBETA_D3DCOLOR != 0 {
+            D3DCOLOR
+        } else {
+            FLOAT1
+        };
+        elements.push((ty, BLENDINDICES, 0));
+    }
+    if fvf & 0x10 != 0 {
+        elements.push((2, NORMAL, 0));
+    }
+    if fvf & 0x20 != 0 {
+        elements.push((FLOAT1, PSIZE, 0));
+    }
+    if fvf & 0x40 != 0 {
+        elements.push((D3DCOLOR, COLOR, 0));
+    }
+    if fvf & 0x80 != 0 {
+        elements.push((D3DCOLOR, COLOR, 1));
+    }
+    let textures = (fvf & 0xf00) >> 8;
+    for i in 0..textures {
+        // D3DFVF_TEXTUREFORMAT1..4 are 3, 0, 1, 2: FLOAT1..FLOAT4.
+        let ty = match fvf.wrapping_shr(16u32.saturating_add(i.saturating_mul(2))) & 3 {
+            3 => 0,
+            0 => 1,
+            1 => 2,
+            _ => 3,
+        };
+        elements.push((ty, TEXCOORD, u8::try_from(i).unwrap_or(u8::MAX)));
+    }
+    let mut out = Vec::new();
+    let mut offset: u16 = 0;
+    for (ty, usage, index) in elements {
+        // Stream 0, Offset, Type, Method DEFAULT, Usage, UsageIndex.
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&[ty, 0, usage, index]);
+        let size: u16 = match ty {
+            0..=3 => 4u16.saturating_mul(u16::from(ty).saturating_add(1)),
+            _ => 4,
+        };
+        offset = offset.saturating_add(size);
+    }
+    // D3DDECL_END: Stream 0xff, Offset 0, Type UNUSED (17).
+    out.extend_from_slice(&[0xff, 0, 0, 0, 17, 0, 0, 0]);
+    out
+}
+
+/// SetFVF's declaration for `fvf`: the one made before, or a new device-owned one.
+// Wine: dlls/d3d9/device.c device_get_fvf_declaration
+fn fvf_declaration(ctx: &mut Context, fvf: u32) -> u32 {
+    {
+        let st = lock();
+        if let Some(&d) = st.fvf_decls.get(&fvf) {
+            if st
+                .objects
+                .get(&d)
+                .is_some_and(|o| o.kind == Some(Kind::VertexDeclaration))
+            {
+                return d;
+            }
+        }
+    }
+    let d = create(
+        ctx,
+        Kind::VertexDeclaration,
+        Object {
+            blob: vdecl_convert_fvf(fvf),
+            ..Default::default()
+        },
+    );
+    let mut st = lock();
+    if let Some(o) = st.objects.get_mut(&d) {
+        // Wine's d3d9 object drops to no references once wined3d holds its declaration.
+        o.refs = 0;
+        o.implicit = true;
+    }
+    st.fvf_decls.insert(fvf, d);
+    d
 }
 
 /// A render state the backends store but don't apply, with its default (reset_states): setting
@@ -556,6 +708,12 @@ fn rebind(ctx: &mut Context, old: u32, new: u32) {
     if old == new {
         return;
     }
+    // SetFVF's declarations are the device's own: binding them holds no reference.
+    let (old, new) = {
+        let st = lock();
+        let own = |o: u32| if fvf_of_decl(&st, o).is_some() { 0 } else { o };
+        (own(old), own(new))
+    };
     if new != 0 {
         addref(new);
     }
@@ -3801,15 +3959,26 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD FVF)
+    ///
+    /// Binds the FVF's declaration as well (GetVertexDeclaration returns it), one shared per
+    /// FVF; FVF 0 changes nothing. Draws still read the layout from the FVF (`use_decl`).
+    // Wine: dlls/d3d9/device.c d3d9_device_SetFVF
     #[win32_derive::dllexport]
-    pub fn SetFVF(_ctx: &mut Context, _this: u32, FVF: u32) -> u32 {
+    pub fn SetFVF(ctx: &mut Context, _this: u32, FVF: u32) -> u32 {
         note("IDirect3DDevice9::SetFVF");
         if tracing() {
             log::info!("trace SetFVF {FVF:#x}");
         }
+        if FVF == 0 {
+            return S_OK;
+        }
+        let decl = fvf_declaration(ctx, FVF);
         let mut st = lock();
         st.fvf = FVF;
         st.use_decl = false;
+        let old = std::mem::replace(&mut st.vertex_declaration, decl);
+        drop(st);
+        rebind(ctx, old, decl);
         S_OK
     }
 
@@ -3820,7 +3989,12 @@ pub mod IDirect3DDevice9 {
         if super::tracing() {
             log::info!("trace IDirect3DDevice9::GetFVF pFVF={:#x}", pFVF);
         }
-        let f = lock().fvf;
+        // Wine: dlls/d3d9/device.c d3d9_device_GetFVF: the bound declaration's FVF, 0 for one
+        // the program created or none.
+        let f = {
+            let st = lock();
+            fvf_of_decl(&st, st.vertex_declaration).unwrap_or(0)
+        };
         ctx.memory.write::<u32>(pFVF, f);
         S_OK
     }
