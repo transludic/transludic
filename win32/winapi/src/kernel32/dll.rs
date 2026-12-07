@@ -445,8 +445,11 @@ mod lookup_tests {
                         .register_export("kernel32.dll", "ordinal4660", 0x0100_0020);
                 }
                 let put = |ctx: &mut Context, at: u32, s: &str| {
-                    ctx.memory[at..][..s.len()].copy_from_slice(s.as_bytes());
-                    ctx.memory.write::<u8>(at + s.len() as u32, 0);
+                    let mut to = at;
+                    for b in s.bytes().chain([0]) {
+                        ctx.memory.write::<u8>(to, b);
+                        to = to.wrapping_add(1);
+                    }
                     at
                 };
                 let (kernel32, create, missing, nodll) = (
