@@ -449,3 +449,53 @@ fn set_fvf_declarations() {
         assert_eq!((refs(own), refs(d1)), (Some(1), Some(4)));
     });
 }
+
+/// A device made without an automatic depth buffer gets one from a Reset that asks for it
+/// (Wine's test_reset: GetDepthStencilSurface S_OK, not NULL), sized as the back buffer.
+#[test]
+fn reset_adds_auto_depth() {
+    in_own_process(concat!(module_path!(), "::reset_adds_auto_depth"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        for (i, m) in IDirect3DSurface9::EXPORTS.iter().enumerate() {
+            crate::kernel32::register_export(DLL, m, 0x100 + i as u32);
+        }
+        let bb = 0x9000_0001;
+        {
+            let mut st = lock();
+            st.objects.insert(
+                bb,
+                surface(
+                    640,
+                    480,
+                    D3DFMT_X8R8G8B8,
+                    D3DUSAGE_RENDERTARGET,
+                    D3DPOOL_DEFAULT,
+                    0,
+                ),
+            );
+            st.backbuffer = bb;
+        }
+        let (pp_at, out) = (0x3000, 0x3100);
+        assert_eq!(
+            IDirect3DDevice9::GetDepthStencilSurface(&mut ctx, 0, out),
+            D3DERR_NOTFOUND
+        );
+        let mut pp = [0u32; 14];
+        (pp[0], pp[1], pp[2]) = (400, 300, D3DFMT_X8R8G8B8);
+        (pp[9], pp[10]) = (1, D3DFMT_D24S8);
+        ctx.memory.write(pp_at, pp);
+        assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
+        assert_eq!(
+            IDirect3DDevice9::GetDepthStencilSurface(&mut ctx, 0, out),
+            S_OK
+        );
+        let ds = ctx.memory.read::<u32>(out);
+        assert_ne!(ds, 0);
+        let st = lock();
+        let o = &st.objects[&ds];
+        assert_eq!((o.width, o.height, o.format), (400, 300, D3DFMT_D24S8));
+        assert_eq!(st.auto_depth, ds);
+    });
+}

@@ -2353,6 +2353,25 @@ pub mod IDirect3DDevice9 {
             pp[8]
         );
         ctx.memory.write(pPresentationParameters, pp);
+        // A device made without an automatic depth buffer gets one when the Reset asks for it.
+        // Wine: dlls/wined3d/device.c wined3d_device_reset (auto_depth_stencil_view created when
+        // EnableAutoDepthStencil is set)
+        let need_depth = pp[9] != 0 && lock().auto_depth == 0;
+        if need_depth {
+            let depth = create_implicit(
+                ctx,
+                Kind::Surface,
+                surface(
+                    pp[0],
+                    pp[1],
+                    pp[10],
+                    D3DUSAGE_DEPTHSTENCIL,
+                    D3DPOOL_DEFAULT,
+                    0,
+                ),
+            );
+            lock().auto_depth = depth;
+        }
         let mut state = lock();
         state.present_params = pp;
         // Reset unbinds everything, then binds the back buffer and the automatic depth buffer.
