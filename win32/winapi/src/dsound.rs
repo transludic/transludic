@@ -86,6 +86,171 @@ fn gain(hundredths_db: i32) -> f32 {
     10f32.powf(hundredths_db as f32 / 2000.0)
 }
 
+/// DirectSound 3D (IDirectSound3DBuffer, IDirectSound3DListener in dsound8.rs): a CTRL3D
+/// buffer's position against the listener's sets its loudness and its balance, as Wine's
+/// dsound does (sound3d.c, DSOUND_Calc3DBuffer): attenuation by the distance squared past the
+/// minimum distance (scaled by the rolloff factor), silence past the maximum distance for a
+/// MUTE3DATMAXDISTANCE buffer, the cone's outside volume, and a constant-power pan between the
+/// two speakers by the sound's direction. Doppler isn't modelled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Params3d {
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    pub inside_cone: u32,
+    pub outside_cone: u32,
+    pub cone_orientation: [f32; 3],
+    pub cone_outside_volume: i32,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    pub mode: u32,
+}
+
+pub(crate) const DS3DMODE_NORMAL: u32 = 0;
+pub(crate) const DS3DMODE_HEADRELATIVE: u32 = 1;
+#[allow(dead_code)] // (tests)
+pub(crate) const DS3DMODE_DISABLE: u32 = 2;
+
+impl Default for Params3d {
+    fn default() -> Self {
+        Params3d {
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            inside_cone: 360,
+            outside_cone: 360,
+            cone_orientation: [0.0, 0.0, 1.0],
+            cone_outside_volume: 0,
+            min_distance: 1.0,
+            max_distance: 1e9,
+            mode: DS3DMODE_NORMAL,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Listener3d {
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    pub front: [f32; 3],
+    pub top: [f32; 3],
+    pub distance_factor: f32,
+    pub rolloff_factor: f32,
+    pub doppler_factor: f32,
+}
+
+impl Default for Listener3d {
+    fn default() -> Self {
+        Listener3d {
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            front: [0.0, 0.0, 1.0],
+            top: [0.0, 1.0, 0.0],
+            distance_factor: 1.0,
+            rolloff_factor: 1.0,
+            doppler_factor: 1.0,
+        }
+    }
+}
+
+/// A 3D buffer's parameters: in effect, and set with DS3D_DEFERRED for the listener's
+/// CommitDeferredSettings.
+#[derive(Clone, Copy, Default)]
+struct Buffer3d {
+    params: Params3d,
+    pending: Option<Params3d>,
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn angle(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let m = (dot(a, a) * dot(b, b)).sqrt();
+    if m == 0.0 {
+        return 0.0;
+    }
+    (dot(a, b) / m).clamp(-1.0, 1.0).acos()
+}
+
+/// The left and right amplitude factors a 3D buffer's position gives it (on top of its own
+/// volume, its pan unused), or None with 3D processing disabled (its volume and pan as set).
+fn gains_3d(p: &Params3d, l: &Listener3d, mute_at_max: bool) -> Option<(f32, f32)> {
+    let d = match p.mode {
+        DS3DMODE_NORMAL => sub(p.position, l.position),
+        DS3DMODE_HEADRELATIVE => p.position,
+        _ => return None,
+    };
+    let d = if d.iter().any(|v| v.is_nan()) {
+        [0.0; 3]
+    } else {
+        d
+    };
+    let min = if p.min_distance > 0.0 {
+        p.min_distance
+    } else {
+        1.0
+    };
+    let mut distance = dot(d, d).sqrt();
+    if distance > p.max_distance {
+        if mute_at_max {
+            return Some((0.0, 0.0));
+        }
+        distance = p.max_distance;
+    }
+    distance = distance.max(min);
+    distance = min + (distance - min) * l.rolloff_factor;
+    // -20 log10(distance / min) dB: amplitude min / distance.
+    let mut amp = (min / distance).min(1.0);
+    if p.cone_orientation != [0.0; 3] && p.inside_cone != p.outside_cone {
+        let a = angle(p.cone_orientation, [-d[0], -d[1], -d[2]]).to_degrees();
+        let inside = (p.inside_cone / 2) as f32;
+        let mut outside = (p.outside_cone / 2) as f32;
+        if outside == inside {
+            outside += 1.0;
+        }
+        let a = a.clamp(inside, outside);
+        let cone = (a - inside) / (outside - inside) * p.cone_outside_volume as f32;
+        amp *= gain(cone.round() as i32);
+    }
+    // The direction: -pi/2 left, 0 ahead, pi/2 right; behind wraps round to the other side.
+    let az = if d == [0.0; 3] {
+        0.0
+    } else {
+        let left = cross(l.front, l.top);
+        let mut a = angle(left, d);
+        if angle(l.front, d) > std::f32::consts::FRAC_PI_2 {
+            a = -a;
+        }
+        a -= std::f32::consts::FRAC_PI_2;
+        if a < -std::f32::consts::PI {
+            a += 2.0 * std::f32::consts::PI;
+        }
+        a
+    };
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let (left, right) = if (-FRAC_PI_2..FRAC_PI_2).contains(&az) {
+        let t = (az + FRAC_PI_2) / PI;
+        ((1.0 - t).sqrt(), t.sqrt())
+    } else {
+        // Behind: from the right speaker round to the left.
+        let az = if az < -FRAC_PI_2 { az + 2.0 * PI } else { az };
+        let t = (az - FRAC_PI_2) / PI;
+        (t.sqrt(), (1.0 - t).sqrt())
+    };
+    Some((amp * left, amp * right))
+}
+
 #[derive(Clone, Copy)]
 struct WaveFormat {
     channels: u32,
@@ -212,6 +377,9 @@ struct Buffer {
     /// the virtual time of its creation.
     plays_total: u32,
     created_ms: u64,
+    /// A CTRL3D buffer's 3D parameters, and the amplitudes they give it (see `gains_3d`).
+    ds3d: Option<Box<Buffer3d>>,
+    gains3d: Option<(f32, f32)>,
 }
 
 impl Buffer {
@@ -284,6 +452,9 @@ impl Buffer {
     /// Per-channel amplitude, combining volume and pan.
     fn gains(&self) -> (f32, f32) {
         let volume = gain(self.volume);
+        if let Some((left, right)) = self.gains3d {
+            return (volume * left, volume * right);
+        }
         // Panning attenuates the channel you're panning away from.
         let left = if self.pan > 0 { gain(-self.pan) } else { 1.0 };
         let right = if self.pan < 0 { gain(self.pan) } else { 1.0 };
@@ -448,6 +619,9 @@ struct State {
     /// `mix_chunk`), and the frames a buffer's chunk reads.
     filters: HashMap<u32, Filter>,
     scratch: [Vec<f32>; 2],
+    /// The 3D listener (one per device), and its settings made with DS3D_DEFERRED.
+    listener: Listener3d,
+    listener_pending: Option<Listener3d>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -455,6 +629,71 @@ type Lock = LockedState<State>;
 
 fn lock() -> Lock {
     LockedState::from(&STATE)
+}
+
+/// The 3D parameters of `buffer` (a CTRL3D buffer), or None.
+pub(crate) fn get_3d(buffer: u32) -> Option<Params3d> {
+    let state = lock();
+    state
+        .buffers
+        .get(&buffer)?
+        .ds3d
+        .as_ref()
+        .map(|d| d.pending.unwrap_or(d.params))
+}
+
+/// Change the 3D parameters of `buffer`, now or (`deferred`, DS3D_DEFERRED) at the listener's
+/// CommitDeferredSettings. False for a buffer without 3D control.
+pub(crate) fn set_3d(buffer: u32, deferred: bool, f: impl FnOnce(&mut Params3d)) -> bool {
+    let mut state = lock();
+    let Some(d) = state.buffers.get_mut(&buffer).and_then(|b| b.ds3d.as_mut()) else {
+        return false;
+    };
+    if deferred {
+        let mut p = d.pending.unwrap_or(d.params);
+        f(&mut p);
+        d.pending = Some(p);
+    } else {
+        f(&mut d.params);
+        d.pending = None;
+        state.update_3d(buffer);
+    }
+    true
+}
+
+pub(crate) fn get_listener() -> Listener3d {
+    let state = lock();
+    state.listener_pending.unwrap_or(state.listener)
+}
+
+pub(crate) fn set_listener(deferred: bool, f: impl FnOnce(&mut Listener3d)) {
+    let mut state = lock();
+    if deferred {
+        let mut l = state.listener_pending.unwrap_or(state.listener);
+        f(&mut l);
+        state.listener_pending = Some(l);
+    } else {
+        let mut l = state.listener;
+        f(&mut l);
+        state.listener = l;
+        state.update_all_3d();
+    }
+}
+
+/// CommitDeferredSettings: the 3D settings made with DS3D_DEFERRED take effect.
+pub(crate) fn commit_3d() {
+    let mut state = lock();
+    if let Some(l) = state.listener_pending.take() {
+        state.listener = l;
+    }
+    for b in state.buffers.values_mut() {
+        if let Some(d) = b.ds3d.as_mut() {
+            if let Some(p) = d.pending.take() {
+                d.params = p;
+            }
+        }
+    }
+    state.update_all_3d();
 }
 
 fn init() {
@@ -467,11 +706,36 @@ fn init() {
             write: wav_debug_path().map(|path| WavWrite::new(&path)),
             filters: HashMap::default(),
             scratch: Default::default(),
+            listener: Listener3d::default(),
+            listener_pending: None,
         });
     }
 }
 
 impl State {
+    /// Recompute a 3D buffer's amplitudes from its parameters and the listener's.
+    fn update_3d(&mut self, addr: u32) {
+        let listener = self.listener;
+        if let Some(b) = self.buffers.get_mut(&addr) {
+            let mute = b.caps_flags.contains(DSBCAPS_FLAGS::MUTE3DATMAXDISTANCE);
+            b.gains3d = b
+                .ds3d
+                .as_ref()
+                .and_then(|d| gains_3d(&d.params, &listener, mute));
+        }
+    }
+
+    fn update_all_3d(&mut self) {
+        let listener = self.listener;
+        for b in self.buffers.values_mut() {
+            let mute = b.caps_flags.contains(DSBCAPS_FLAGS::MUTE3DATMAXDISTANCE);
+            b.gains3d = b
+                .ds3d
+                .as_ref()
+                .and_then(|d| gains_3d(&d.params, &listener, mute));
+        }
+    }
+
     fn heap(&mut self) -> &Heap {
         self.heap.get_or_insert_with(|| {
             // Games allocate a buffer per sound instance and are lax about releasing them;
@@ -1020,8 +1284,16 @@ pub mod IDirectSound {
                 written: Written::default(),
                 plays_total: 0,
                 created_ms: host::vclock::elapsed_ns() / 1_000_000,
+                ds3d: desc
+                    .dwFlags
+                    .contains(DSBCAPS_FLAGS::CTRL3D)
+                    .then(Default::default),
+                gains3d: None,
             },
         );
+        if desc.dwFlags.contains(DSBCAPS_FLAGS::CTRL3D) {
+            state.update_3d(addr);
+        }
         drop(state);
 
         ctx.memory.write(lplpDirectSoundBuffer, addr);
@@ -1083,6 +1355,8 @@ pub mod IDirectSound {
             written: original.written,
             plays_total: 0,
             created_ms: host::vclock::elapsed_ns() / 1_000_000,
+            ds3d: original.ds3d.clone(),
+            gains3d: original.gains3d,
         };
         state.buffers.insert(addr, duplicate);
         drop(state);
@@ -1829,6 +2103,8 @@ mod tests {
             written: Written::default(),
             plays_total: 0,
             created_ms: 0,
+            ds3d: None,
+            gains3d: None,
         }
     }
 
@@ -1944,6 +2220,78 @@ mod tests {
         }
         assert!(buf.playing && buf.cursor < frames as f64);
         check(&out, 64..n, "looping");
+    }
+
+    /// A 3D sound is quieter with distance (by the distance squared past the minimum distance,
+    /// so -6 dB a doubling), silent past the maximum distance if it mutes there, and panned by
+    /// its direction from the listener (constant power: each side at -3 dB straight ahead).
+    #[test]
+    fn positioned_3d() {
+        let l = Listener3d::default();
+        let at = |position: [f32; 3]| Params3d {
+            position,
+            min_distance: 2.0,
+            max_distance: 100.0,
+            ..Default::default()
+        };
+        let close = |(a, b): (f32, f32), (c, d): (f32, f32)| {
+            assert!(
+                (a - c).abs() < 1e-3 && (b - d).abs() < 1e-3,
+                "{a} {b} vs {c} {d}"
+            )
+        };
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        // Ahead, within the minimum distance: full volume, centered.
+        close(gains_3d(&at([0.0, 0.0, 1.0]), &l, false).unwrap(), (h, h));
+        // Ahead at 10x the minimum distance: -20 dB.
+        close(
+            gains_3d(&at([0.0, 0.0, 20.0]), &l, false).unwrap(),
+            (0.1 * h, 0.1 * h),
+        );
+        // To the right (x), and to the left; behind is centered again.
+        close(
+            gains_3d(&at([4.0, 0.0, 0.0]), &l, false).unwrap(),
+            (0.0, 0.5),
+        );
+        close(
+            gains_3d(&at([-4.0, 0.0, 0.0]), &l, false).unwrap(),
+            (0.5, 0.0),
+        );
+        close(gains_3d(&at([0.0, 0.0, -2.0]), &l, false).unwrap(), (h, h));
+        // Past the maximum distance: muted, or held at the maximum's level.
+        close(
+            gains_3d(&at([0.0, 0.0, 200.0]), &l, true).unwrap(),
+            (0.0, 0.0),
+        );
+        close(
+            gains_3d(&at([0.0, 0.0, 200.0]), &l, false).unwrap(),
+            (0.02 * h, 0.02 * h),
+        );
+        // The listener's rolloff factor scales the distance past the minimum.
+        let half = Listener3d {
+            rolloff_factor: 0.5,
+            ..l
+        };
+        close(
+            gains_3d(&at([0.0, 0.0, 6.0]), &half, false).unwrap(),
+            (0.5 * h, 0.5 * h),
+        );
+        // Head-relative: the position is from the listener, wherever the listener is.
+        let away = Listener3d {
+            position: [100.0, 0.0, 0.0],
+            ..l
+        };
+        let rel = Params3d {
+            mode: DS3DMODE_HEADRELATIVE,
+            ..at([0.0, 0.0, 1.0])
+        };
+        close(gains_3d(&rel, &away, false).unwrap(), (h, h));
+        // Disabled: the buffer's own volume and pan.
+        let off = Params3d {
+            mode: DS3DMODE_DISABLE,
+            ..at([50.0, 0.0, 0.0])
+        };
+        assert_eq!(gains_3d(&off, &l, true), None);
     }
 
     /// A short streaming buffer refilled by halves (Blood Money's 200 ms music and speech
