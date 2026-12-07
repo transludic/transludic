@@ -122,11 +122,54 @@ pub fn __lconv_init(_ctx: &mut Context) -> i32 {
     0
 }
 
-#[win32_derive::dllexport(cdecl)]
-pub fn _lock(_ctx: &mut Context, _locknum: i32) {}
+/// The CRT's internal locks (stdio streams, the heap, the environment, exit...): mtdll.h's
+/// _TOTAL_LOCKS = _STREAM_LOCKS (28) + _IOB_ENTRIES (20).
+const TOTAL_LOCKS: i32 = 48;
+/// A CRITICAL_SECTION's size in the table (24 bytes in 32-bit code, 40 in 64-bit: room for
+/// either).
+const LOCK_STRIDE: u32 = 40;
 
+/// The CRITICAL_SECTION of CRT lock `locknum`, or None for a number past the table (Wine
+/// indexes its table unchecked; a stray number there is memory corruption, here a log line).
+/// The whole table is made and initialized at the first use of any lock (Wine makes each entry
+/// at its first use, under _LOCKTAB_LOCK; here the first use runs inside one builtin call, so
+/// no other thread can race it).
+fn crt_lock(ctx: &mut Context, locknum: i32) -> Option<u32> {
+    if !(0..TOTAL_LOCKS).contains(&locknum) {
+        log::warn!("msvcrt: _lock/_unlock of lock {locknum}, past the table: ignored");
+        return None;
+    }
+    let table = block(
+        ctx,
+        "crt locks",
+        TOTAL_LOCKS as u32 * LOCK_STRIDE,
+        |ctx, table| {
+            for n in 0..TOTAL_LOCKS as u32 {
+                kernel32::InitializeCriticalSection(ctx, table + n * LOCK_STRIDE);
+            }
+        },
+    );
+    Some(table + locknum as u32 * LOCK_STRIDE)
+}
+
+/// Enter one of the CRT's locks (a critical section per lock number, entered recursively by
+/// its owner).
+// Wine: dlls/msvcrt/lock.c _lock (a table of _TOTAL_LOCKS CRITICAL_SECTIONs, created on first
+// use, EnterCriticalSection).
 #[win32_derive::dllexport(cdecl)]
-pub fn _unlock(_ctx: &mut Context, _locknum: i32) {}
+pub fn _lock(ctx: &mut Context, locknum: i32) {
+    if let Some(cs) = crt_lock(ctx, locknum) {
+        kernel32::EnterCriticalSection(ctx, cs);
+    }
+}
+
+// Wine: dlls/msvcrt/lock.c _unlock (LeaveCriticalSection, no check that it's held).
+#[win32_derive::dllexport(cdecl)]
+pub fn _unlock(ctx: &mut Context, locknum: i32) {
+    if let Some(cs) = crt_lock(ctx, locknum) {
+        kernel32::LeaveCriticalSection(ctx, cs);
+    }
+}
 
 /// Call each non-null function pointer in [start, end) (C and C++ initializers).
 #[win32_derive::dllexport(cdecl)]
@@ -449,5 +492,37 @@ mod tests {
 
         let name = s(&mut ctx, 0x5400, "REVIEW3_UNSET");
         assert_eq!(getenv(&mut ctx, name), 0);
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// _lock enters lock n's critical section (recursively for its owner), _unlock leaves it;
+    /// a number past the table is ignored.
+    #[test]
+    fn crt_locks_are_critical_sections() {
+        // kernel32's and msvcrt's state are process-wide: alone in a process.
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::crt_locks_are_critical_sections"),
+            crt_locks_body,
+        );
+    }
+
+    fn crt_locks_body() {
+        let mut ctx = crate::test_util::context();
+        crate::kernel32::init_state(0x40_0000, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        _lock(&mut ctx, 9); // _HEAP_LOCK
+        _lock(&mut ctx, 9);
+        let cs = crt_lock(&mut ctx, 9).unwrap();
+        assert_eq!(ctx.memory.read::<u32>(cs + 12), ctx.thread_id, "owner");
+        assert_eq!(ctx.memory.read::<u32>(cs + 8), 2, "recursion");
+        _unlock(&mut ctx, 9);
+        _unlock(&mut ctx, 9);
+        assert_eq!(ctx.memory.read::<u32>(cs + 12), 0, "left");
+        _lock(&mut ctx, TOTAL_LOCKS);
+        _unlock(&mut ctx, -1);
     }
 }
