@@ -719,6 +719,24 @@ pub(crate) fn commit_3d() {
     state.update_all_3d();
 }
 
+/// Report the buffer capabilities asked for that the mixer doesn't have: effects (SetFX does
+/// nothing) and notifications at positions (SetNotificationPositions does nothing). 3D (CTRL3D,
+/// MUTE3DATMAXDISTANCE) is the mixer's own: dsound8.rs's DS3D and `update_3d`.
+fn report_faked_caps(flags: DSBCAPS_FLAGS) {
+    crate::faked::flags(
+        "dsound",
+        "CreateSoundBuffer",
+        flags.bits(),
+        &[
+            (DSBCAPS_FLAGS::CTRLFX.bits(), "DSBCAPS_CTRLFX"),
+            (
+                DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY.bits(),
+                "DSBCAPS_CTRLPOSITIONNOTIFY",
+            ),
+        ],
+    );
+}
+
 fn init() {
     let mut state = STATE.lock().unwrap();
     if state.is_none() {
@@ -1239,6 +1257,7 @@ pub mod IDirectSound {
         0
     }
 
+    // Wine: dlls/dsound/dsound.c DirectSoundDevice_CreateSoundBuffer
     #[win32_derive::dllexport]
     pub fn CreateSoundBuffer(
         ctx: &mut Context,
@@ -1291,25 +1310,7 @@ pub mod IDirectSound {
             format.bits,
             desc.dwFlags.bits()
         );
-        // Capabilities asked for that the mixer doesn't have: 3D positioning and attenuation,
-        // effects, notifications at positions.
-        crate::faked::flags(
-            "dsound",
-            "CreateSoundBuffer",
-            desc.dwFlags.bits(),
-            &[
-                (DSBCAPS_FLAGS::CTRL3D.bits(), "DSBCAPS_CTRL3D"),
-                (DSBCAPS_FLAGS::CTRLFX.bits(), "DSBCAPS_CTRLFX"),
-                (
-                    DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY.bits(),
-                    "DSBCAPS_CTRLPOSITIONNOTIFY",
-                ),
-                (
-                    DSBCAPS_FLAGS::MUTE3DATMAXDISTANCE.bits(),
-                    "DSBCAPS_MUTE3DATMAXDISTANCE",
-                ),
-            ],
-        );
+        report_faked_caps(desc.dwFlags);
         let mut state = lock();
         // The primary buffer describes the output mix rather than holding
         // samples, so it gets no memory of its own.

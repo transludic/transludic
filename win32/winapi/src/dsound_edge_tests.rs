@@ -355,3 +355,21 @@ fn unlock_traced_garbage_regions() {
         },
     );
 }
+
+/// A 3D buffer (CTRL3D, MUTE3DATMAXDISTANCE) is the mixer's own: CreateSoundBuffer reports no
+/// faked flag for it. Effects (CTRLFX) and position notifications are still faked, and reported.
+#[test]
+fn ds3d_buffer_is_not_faked() {
+    in_own_process(
+        concat!(module_path!(), "::ds3d_buffer_is_not_faked"),
+        || {
+            report_faked_caps(DSBCAPS_FLAGS::CTRL3D | DSBCAPS_FLAGS::MUTE3DATMAXDISTANCE);
+            let snap = crate::faked::snapshot_json();
+            assert!(!snap.contains("CreateSoundBuffer"), "{snap}");
+            report_faked_caps(DSBCAPS_FLAGS::CTRLFX | DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY);
+            let snap = crate::faked::snapshot_json();
+            assert!(snap.contains("DSBCAPS_CTRLFX"), "{snap}");
+            assert!(snap.contains("DSBCAPS_CTRLPOSITIONNOTIFY"), "{snap}");
+        },
+    );
+}
