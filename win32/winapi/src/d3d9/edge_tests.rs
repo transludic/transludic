@@ -381,3 +381,34 @@ fn update_surface_copies_rect() {
         },
     );
 }
+
+/// LockRect's dirty rectangle: clamped into the surface and out to whole DXT blocks; locks
+/// since the upload unite; a lock of the whole surface (no rectangle) is all of it.
+#[test]
+fn lock_dirty_rect() {
+    assert_eq!(
+        lock_extent(D3DFMT_A8R8G8B8, 64, 32, [8, 4, 24, 6]),
+        [8, 4, 24, 6]
+    );
+    assert_eq!(
+        lock_extent(D3DFMT_A8R8G8B8, 64, 32, [-5, 30, 100, 40]),
+        [0, 30, 64, 32]
+    );
+    assert_eq!(
+        lock_extent(D3DFMT_DXT1, 64, 32, [5, 6, 9, 10]),
+        [4, 4, 12, 12]
+    );
+    assert_eq!(lock_extent(D3DFMT_DXT1, 6, 6, [5, 5, 6, 6]), [4, 4, 6, 6]);
+    let nothing = Some([0; 4]);
+    assert_eq!(
+        union_rect(nothing, Some([8, 4, 24, 6])),
+        Some([8, 4, 24, 6])
+    );
+    assert_eq!(
+        union_rect(Some([8, 4, 24, 6]), Some([0, 10, 4, 12])),
+        Some([0, 4, 24, 12])
+    );
+    assert_eq!(union_rect(Some([8, 4, 24, 6]), None), None);
+    assert_eq!(union_rect(None, Some([8, 4, 24, 6])), None);
+    assert_eq!(union_rect(nothing, None), None);
+}

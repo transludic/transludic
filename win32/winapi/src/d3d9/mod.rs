@@ -186,6 +186,10 @@ pub struct Object {
     /// With `dirty`: only these rows (first, last) were written (d3d6's Unlock compares a render
     /// target's rows with what Lock handed out), so only they are uploaded. None: all of it.
     pub dirty_rows: Option<(u32, u32)>,
+    /// With `dirty`: the union (left, top, right, bottom) of the rectangles LockRect handed out
+    /// since the WebGPU backend's upload, which uploads only it. None: all of it (any other
+    /// write goes through `mark_dirty`).
+    pub dirty_rect: Option<[u32; 4]>,
     /// Vertex and index buffers: the byte ranges (offset, length) handed out by Lock since the
     /// GL backend last uploaded the buffer (it keeps a copy in a GL buffer).
     pub locked: Vec<(u32, u32)>,
@@ -1053,7 +1057,13 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32
         } else if let Some(o) = st.objects.get_mut(&surface) {
             o.locks += 1;
             if !read_only {
+                let r = (rect != 0).then(|| ctx.memory.read::<[i32; 4]>(rect));
+                let was = o.dirty;
                 o.dirty = true;
+                o.dirty_rect = union_rect(
+                    if was { o.dirty_rect } else { Some([0; 4]) },
+                    r.map(|r| lock_extent(o.format, o.width, o.height, r)),
+                );
                 o.keep |= relock;
             }
         }
@@ -1125,6 +1135,42 @@ fn surface_copy(
     )
 }
 
+/// Mark a surface written in guest memory, all of it (LockRect marks only its rectangle).
+pub(crate) fn mark_dirty(o: &mut Object) {
+    o.dirty = true;
+    o.dirty_rect = None;
+}
+
+/// A locked rectangle (left, top, right, bottom) inside a `width` x `height` surface of
+/// `format`, out to whole blocks (DXT) but within the surface.
+fn lock_extent(format: u32, width: u32, height: u32, r: [i32; 4]) -> [u32; 4] {
+    let (block, _) = format_block(format);
+    let c = |v: i32, max: u32| (v.max(0) as u32).min(max);
+    let (l, t) = (c(r[0], width), c(r[1], height));
+    let (rr, b) = (c(r[2], width).max(l), c(r[3], height).max(t));
+    [
+        l / block * block,
+        t / block * block,
+        rr.div_ceil(block).saturating_mul(block).min(width),
+        b.div_ceil(block).saturating_mul(block).min(height),
+    ]
+}
+
+/// The dirty rectangle after another lock: `prev` the one so far (Some([0; 4]): nothing yet;
+/// None: all), `next` the lock's (None: all).
+fn union_rect(prev: Option<[u32; 4]>, next: Option<[u32; 4]>) -> Option<[u32; 4]> {
+    match (prev, next) {
+        (Some([0, 0, 0, 0]), n) => n,
+        (Some(a), Some(b)) => Some([
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]),
+        _ => None,
+    }
+}
+
 /// UnlockRect of a surface (or a texture's level).
 fn unlock_rect(surface: u32) {
     if let Some(o) = lock().objects.get_mut(&surface) {
@@ -1138,7 +1184,7 @@ fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
         return D3DERR_INVALIDCALL;
     };
     if let Some(o) = lock().objects.get_mut(&volume) {
-        o.dirty = true;
+        mark_dirty(o);
     }
     let (pitch, slice) = image_size(o.format, o.width, o.height);
     let mut bits = data;
@@ -2948,7 +2994,7 @@ pub mod IDirect3DDevice9 {
             ctx.memory[d + dst_off..][..len as usize].copy_from_slice(&v);
         }
         if let Some(o) = lock().objects.get_mut(&dst_surface) {
-            o.dirty = true;
+            mark_dirty(o);
         }
         S_OK
     }
@@ -2983,7 +3029,7 @@ pub mod IDirect3DDevice9 {
             let v = ctx.memory[sa..][..n].to_vec();
             ctx.memory[da..][..n].copy_from_slice(&v);
             if let Some(o) = lock().objects.get_mut(d) {
-                o.dirty = true;
+                mark_dirty(o);
             }
         }
         S_OK
@@ -3074,7 +3120,7 @@ pub mod IDirect3DDevice9 {
                     }
                 }
                 if let Some(o) = st.objects.get_mut(&surface) {
-                    o.dirty = true;
+                    mark_dirty(o);
                 }
             }
             return S_OK;

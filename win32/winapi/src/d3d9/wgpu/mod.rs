@@ -252,6 +252,49 @@ fn depth_range(minz: u32, maxz: u32) -> (f32, f32) {
     (minz, maxz)
 }
 
+/// A part of a level to upload: the region (x, y, width, height) of the texture, and the
+/// guest bytes from `offset` (`len` of them, `rows` rows or block rows at the level's pitch).
+#[derive(Debug, PartialEq)]
+struct SubRect {
+    region: [u32; 4],
+    offset: u32,
+    len: u32,
+    rows: u32,
+}
+
+/// The upload of rectangle `r` (left, top, right, bottom) of a `size` level of `format` at
+/// `pitch`; for BC blocks uploaded as they are (`blocks`), the region is in whole blocks (WebGPU
+/// copies them so, up to the level's block-rounded size). None when the rectangle is empty or
+/// is the whole level (the whole upload does).
+fn sub_rect(
+    format: u32,
+    size: (u32, u32),
+    pitch: u32,
+    r: [u32; 4],
+    blocks: bool,
+) -> Option<SubRect> {
+    let (block, bytes) = super::format_block(format);
+    let [l, t, rr, b] = r;
+    if l >= rr || t >= b || rr > size.0 || b > size.1 || (l, t, rr, b) == (0, 0, size.0, size.1) {
+        return None;
+    }
+    let (bl, bt) = (l / block, t / block);
+    let (bw, bh) = (rr.div_ceil(block) - bl, b.div_ceil(block) - bt);
+    let offset = bt * pitch + bl * bytes;
+    let len = (bh - 1) * pitch + bw * bytes;
+    let region = if blocks {
+        [bl * block, bt * block, bw * block, bh * block]
+    } else {
+        [l, t, rr - l, b - t]
+    };
+    Some(SubRect {
+        region,
+        offset,
+        len,
+        rows: bh,
+    })
+}
+
 /// The inverse of a 4x4 matrix (Direct3D's row-major layout, as `transforms` holds it), None
 /// when it is singular.
 fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
@@ -568,7 +611,7 @@ impl Gpu {
                 if let Some(co) = st.objects.get_mut(&c)
                     && co.data != 0
                 {
-                    co.dirty = true;
+                    super::mark_dirty(co);
                 }
             }
         }
@@ -585,8 +628,9 @@ impl Gpu {
                 continue;
             }
             po.dirty = false;
+            let rect = po.dirty_rect.take();
             let po = po.clone();
-            self.upload_level(ctx, owner, i as u32, &po);
+            self.upload_level(ctx, owner, i as u32, &po, rect);
         }
         self.textures.get(&owner)
     }
@@ -734,7 +778,16 @@ impl Gpu {
     }
 
     /// Upload part `i` of `owner` (a level, or a cube face's level) from guest memory.
-    fn upload_level(&mut self, ctx: &Context, owner: u32, i: u32, po: &Object) {
+    /// Upload level (or cube face level) `i` of `owner` from guest memory: all of it, or the
+    /// rectangle LockRect handed out (`rect`, Object::dirty_rect; whole blocks for DXT).
+    fn upload_level(
+        &mut self,
+        ctx: &Context,
+        owner: u32,
+        i: u32,
+        po: &Object,
+        rect: Option<[u32; 4]>,
+    ) {
         let t = &self.textures[&owner];
         let (h, upload, bpt, block, ty, levels) = (t.h, t.upload, t.bpt, t.block, t.ty, t.levels);
         if upload != Upload::None && self.core.used_tex.contains(&h) {
@@ -753,6 +806,41 @@ impl Gpu {
         let (w, hgt) = (po.width.max(1), po.height.max(1));
         let depth = if ty == 2 { po.depth.max(1) } else { 1 };
         let mem = &ctx.memory;
+        // Part of a 2D level (a volume's upload is whole).
+        if let Some(r) = rect.filter(|_| depth == 1 && upload != Upload::None)
+            && let Some(sub) = sub_rect(po.format, (w, hgt), pitch, r, block)
+        {
+            let src = &mem[po.data + sub.offset..][..sub.len as usize];
+            let [x, y, sw, sh] = sub.region;
+            match upload {
+                Upload::Raw => {
+                    self.core.emit_bytes(
+                        Op::WriteTexture,
+                        &[h, level, layer, x, y, sw, sh, 1, pitch, sub.rows],
+                        src,
+                    );
+                    self.core.count_write(src.len());
+                }
+                Upload::Convert(f) => {
+                    let px = format::convert(&f, src, pitch as usize, sw, sh, &self.palette);
+                    let px = if f.internal == format::GL_RGB8 {
+                        px.chunks_exact(3)
+                            .flat_map(|p| [p[0], p[1], p[2], 255])
+                            .collect()
+                    } else {
+                        px
+                    };
+                    self.core.emit_bytes(
+                        Op::WriteTexture,
+                        &[h, level, layer, x, y, sw, sh, 1, sw * bpt, sh],
+                        &px,
+                    );
+                    self.core.count_write(px.len());
+                }
+                Upload::None => {}
+            }
+            return;
+        }
         match upload {
             Upload::None => {}
             Upload::Raw if block => {
@@ -2789,6 +2877,34 @@ mod tests {
         let eplane = transform4(&transpose(&inv), plane);
         let dot = |a: [f32; 4], b: [f32; 4]| (0..4).map(|i| a[i] * b[i]).sum::<f32>();
         assert!((dot(eplane, eye) - dot(plane, world)).abs() < 1e-5);
+    }
+
+    /// A locked rectangle's upload: the region, and the guest bytes from its first texel to its
+    /// last at the level's pitch; BC levels in whole blocks; the whole level or an empty
+    /// rectangle isn't a part.
+    #[test]
+    fn sub_rect_upload() {
+        // 64x32 A8R8G8B8 (pitch 256): (8, 4)-(24, 6).
+        let s = sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 24, 6], false).unwrap();
+        assert_eq!(
+            s,
+            SubRect {
+                region: [8, 4, 16, 2],
+                offset: 4 * 256 + 32,
+                len: 256 + 64,
+                rows: 2
+            }
+        );
+        // DXT5 (16-byte blocks) 64x32, pitch 256: (4, 8)-(12, 16) is 2x2 blocks.
+        let s = sub_rect(fmt::DXT5, (64, 32), 256, [4, 8, 12, 16], true).unwrap();
+        assert_eq!(s.region, [4, 8, 8, 8]);
+        assert_eq!((s.offset, s.len, s.rows), (2 * 256 + 16, 256 + 32, 2));
+        // A 6x6 DXT1 level: the last partial block is copied whole.
+        let s = sub_rect(fmt::DXT1, (6, 6), 16, [4, 4, 6, 6], true).unwrap();
+        assert_eq!(s.region, [4, 4, 4, 4]);
+        assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [0, 0, 64, 32], false).is_none());
+        assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 8, 6], false).is_none());
+        assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 65, 6], false).is_none());
     }
 
     /// A negative base vertex reads from base + lowest index, not from the lowest index alone.

@@ -1039,7 +1039,7 @@ impl Backend {
                 if o.data != 0
                     && let Some(so) = st.objects.get_mut(&owner)
                 {
-                    so.dirty = true;
+                    super::mark_dirty(so);
                     so.dirty_rows = None;
                 }
             } else {
@@ -1047,7 +1047,7 @@ impl Backend {
                     if let Some(co) = st.objects.get_mut(c)
                         && co.data != 0
                     {
-                        co.dirty = true;
+                        super::mark_dirty(co);
                         co.dirty_rows = None;
                     }
                 }
