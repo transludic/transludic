@@ -16,9 +16,15 @@ const noExeAssets = {
   enforce: "pre",
   transform(code, id) {
     if (!/[\/]web[\/](host|worker)\.ts$/.test(id)) return null;
-    return code
+    const out = code
       .replaceAll("new URL(`./exe/", "new URL(`${\"\"}./exe/")
       .replaceAll("import(`./exe/", "import(/* @vite-ignore */ `./exe/");
+    // The edits stay within their lines: a line-for-line map keeps a coverage build's source maps
+    // (THESEUS_SITE_SOURCEMAP_DIR) reaching host.ts and worker.ts.
+    // (A publish build, without the variable, gets the plain string as before.)
+    if (!mapsDir) return out;
+    const lines = code.split("\n").length;
+    return { code: out, map: { version: 3, sources: [id], sourcesContent: [code], names: [], mappings: "AAAA" + ";AACA".repeat(lines - 1) } };
   },
 };
 
