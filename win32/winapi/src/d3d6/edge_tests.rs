@@ -1,4 +1,5 @@
-//! DirectDraw surfaces at their edges: GetCaps through the older interface (a 4-byte DDSCAPS).
+//! DirectDraw surfaces at their edges: GetCaps through the older interface (a 4-byte DDSCAPS),
+//! and 24-bit pixels written at the end of guest memory.
 
 use super::*;
 use crate::test_util::{context, in_own_process};
@@ -50,4 +51,18 @@ fn get_caps_v1_writes_ddscaps_only() {
             assert_eq!(ctx.memory.read::<[u32; 4]>(caps), [0x1234, 0x5678, 0, 0]);
         },
     );
+}
+
+/// A 24-bit pixel (a fill's or a Blt's) writes its 3 bytes only: the last pixel of a surface
+/// that ends at the end of guest memory doesn't index past it, and a byte after a pixel inside
+/// the memory is left alone.
+#[test]
+fn put_pixel_24bit_writes_three_bytes() {
+    let mut ctx = context();
+    let end = ctx.memory.bytes.len() as u32;
+    put_pixel(&mut ctx, end - 3, 3, 0x11_22_33_44);
+    assert_eq!(ctx.memory[end - 3..][..3], [0x44, 0x33, 0x22]);
+    ctx.memory[0x2000..][..4].fill(0xaa);
+    put_pixel(&mut ctx, 0x2000, 3, 0x0012_3456);
+    assert_eq!(ctx.memory[0x2000..][..4], [0x56, 0x34, 0x12, 0xaa]);
 }
