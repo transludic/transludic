@@ -98,6 +98,7 @@ pub mod trace;
 pub mod user32;
 pub mod version;
 pub mod webgpu;
+pub mod wininet;
 pub mod winmm;
 pub mod winspool;
 pub mod ws2_32;
