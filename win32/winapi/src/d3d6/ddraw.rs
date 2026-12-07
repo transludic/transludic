@@ -1373,6 +1373,8 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (LPRECT lpSurfaceData)
+    // Wine: dlls/ddraw/surface.c ddraw_surface4_Unlock (a front buffer's Unlock is shown:
+    // ddraw_surface_update_frontbuffer)
     #[win32_derive::dllexport]
     pub fn Unlock(ctx: &mut Context, this: u32, _lpSurfaceData: u32) -> u32 {
         note("IDirectDrawSurface4::Unlock");

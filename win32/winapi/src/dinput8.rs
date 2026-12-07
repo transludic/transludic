@@ -196,6 +196,7 @@ pub mod IDirectInput8 {
     }
 
     /// HRESULT (REFGUID rguid; LPDIRECTINPUTDEVICE8A *lplpDirectInputDevice; LPUNKNOWN pUnkOuter)
+    // Wine: dlls/dinput/ansi.c dinput8_a_CreateDevice (dinput8_CreateDevice)
     #[win32_derive::dllexport]
     pub fn CreateDevice(
         ctx: &mut Context,
@@ -222,6 +223,8 @@ pub mod IDirectInput8 {
     }
 
     /// HRESULT (DWORD dwDevType; LPDIENUMDEVICESCALLBACKA lpCallback; LPVOID pvRef; DWORD dwFlags)
+    // Wine: dlls/dinput/ansi.c dinput8_a_EnumDevices (dinput8_EnumDevices; DirectInput 3-7's
+    // dinput7_EnumDevices reports DIDEVTYPE_* types)
     #[win32_derive::dllexport]
     pub fn EnumDevices(
         ctx: &mut Context,
@@ -407,6 +410,7 @@ pub mod IDirectInputDevice8 {
     }
 
     /// HRESULT (LPDIDEVCAPS lpDIDevCaps)
+    // Wine: dlls/dinput/device.c dinput_device_GetCapabilities
     #[win32_derive::dllexport]
     pub fn GetCapabilities(ctx: &mut Context, this: u32, lpDIDevCaps: u32) -> u32 {
         note("IDirectInputDevice8::GetCapabilities");
@@ -525,6 +529,8 @@ pub mod IDirectInputDevice8 {
     }
 
     /// HRESULT (LPDIDEVICEINSTANCEA pdidi)
+    // Wine: dlls/dinput/device.c dinput_device_GetDeviceInfo (keyboard.c and mouse.c fill
+    // dwDevType by version)
     #[win32_derive::dllexport]
     pub fn GetDeviceInfo(ctx: &mut Context, this: u32, pdidi: u32) -> u32 {
         note("IDirectInputDevice8::GetDeviceInfo");

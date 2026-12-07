@@ -343,6 +343,7 @@ pub mod IDirectInput {
         0
     }
 
+    // Wine: dlls/dinput/ansi.c dinput7_a_CreateDevice (dinput7_CreateDevice)
     #[win32_derive::dllexport]
     pub fn CreateDevice(
         ctx: &mut Context,
@@ -500,6 +501,8 @@ pub mod IDirectInputDevice {
     /// DIDEVCAPS { dwSize, dwFlags, dwDevType, dwAxes, dwButtons, dwPOVs, ... }: an attached
     /// keyboard (LEGACY_DEVTYPE_KEYBOARD, 128 keys) or mouse (LEGACY_DEVTYPE_MOUSE, 3 axes, 4
     /// buttons).
+    // Wine: dlls/dinput/device.c dinput_device_GetCapabilities (dwDevType by the object's version:
+    // keyboard.c, mouse.c)
     #[win32_derive::dllexport]
     pub fn GetCapabilities(ctx: &mut Context, this: u32, lpCaps: u32) -> u32 {
         let size = ctx.memory.read::<u32>(lpCaps).clamp(8, 44);
