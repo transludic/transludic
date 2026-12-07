@@ -1718,6 +1718,8 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCurrentPosition (the cursors from
+    // mixer.c's cp_fields); the mixer is pumped at most once per host ms here, with the same answers.
     #[win32_derive::dllexport]
     pub fn GetCurrentPosition(
         ctx: &mut Context,
