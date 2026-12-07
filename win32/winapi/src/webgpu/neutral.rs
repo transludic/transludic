@@ -369,6 +369,20 @@ impl Core {
         base_vertex: i32,
         did: u32,
     ) {
+        self.draw_instances(indexed, count, 1, first, base_vertex, did);
+    }
+
+    /// A draw of `instances` instances, the first with header `did` (the next ones' headers
+    /// follow it).
+    pub(crate) fn draw_instances(
+        &mut self,
+        indexed: bool,
+        count: u32,
+        instances: u32,
+        first: u32,
+        base_vertex: i32,
+        did: u32,
+    ) {
         self.last_run = None;
         if let Some(s) = self.stats.as_mut() {
             s.calls += 1;
@@ -377,9 +391,12 @@ impl Core {
             }
         }
         if indexed {
-            self.emit(Op::DrawIndexed, &[count, 1, first, base_vertex as u32, did]);
+            self.emit(
+                Op::DrawIndexed,
+                &[count, instances, first, base_vertex as u32, did],
+            );
         } else {
-            self.emit(Op::Draw, &[count, 1, first, did]);
+            self.emit(Op::Draw, &[count, instances, first, did]);
         }
     }
 
@@ -596,6 +613,22 @@ impl Core {
     /// Copy bytes into the frame's scratch buffer (word-aligned): their offset there.
     pub(crate) fn scratch(&mut self, bytes: &[u8], align: usize) -> Option<u32> {
         let at = self.scratch.len().div_ceil(align.max(4)) * align.max(4);
+        if at + bytes.len() > SCRATCH_BYTES as usize {
+            return None;
+        }
+        self.scratch.resize(at, 0);
+        self.scratch.extend_from_slice(bytes);
+        while self.scratch.len() % 4 != 0 {
+            self.scratch.push(0);
+        }
+        Some(at as u32)
+    }
+
+    /// Copy bytes into the scratch buffer at an offset of at least `min_at` (word-aligned): an
+    /// instance stream there is bound `min_at` earlier, so that the draw's firstInstance (its
+    /// header) lands on its first instance (d3d9 instancing).
+    pub(crate) fn scratch_from(&mut self, bytes: &[u8], min_at: usize) -> Option<u32> {
+        let at = self.scratch.len().max(min_at).div_ceil(4) * 4;
         if at + bytes.len() > SCRATCH_BYTES as usize {
             return None;
         }

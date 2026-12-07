@@ -112,6 +112,8 @@ struct PipeKey {
     /// Per slot: (stride); attributes.
     strides: Vec<u32>,
     attrs: Vec<Attr>,
+    /// Slots stepped per instance (bit per slot; SetStreamSourceFreq's INSTANCEDATA).
+    steps: u8,
     topology: u8,
     strip_index: u8,
     state: PipelineKey,
@@ -127,6 +129,9 @@ struct PipeKey {
 pub struct Gpu {
     /// The neutral layer (crate::webgpu::neutral).
     core: Core,
+    /// The page (or the native player) steps vertex buffers per instance ("step":"instance"):
+    /// SetStreamSourceFreq instancing is drawn (the "theseus-instancing" feature).
+    instancing: bool,
     bc: bool,
     textures: HashMap<u32, Tex>,
     /// Attachment views: (texture owner, level, layer) -> view.
@@ -390,6 +395,36 @@ fn transform4(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
     o
 }
 
+/// The pipeline's vertex buffers as the page takes them: per slot its stride, attributes
+/// (location, format, offset) and, for slots in `steps`, "step":"instance".
+fn buffers_json(strides: &[u32], attrs: &[Attr], steps: u8) -> String {
+    let mut bufs = String::new();
+    for (slot, stride) in strides.iter().enumerate() {
+        let mut a = String::new();
+        for x in attrs.iter().filter(|x| x.1 as usize == slot) {
+            if !a.is_empty() {
+                a.push(',');
+            }
+            let _ = write!(a, r#"[{},"{}",{}]"#, x.0, x.2, x.3);
+        }
+        if !bufs.is_empty() {
+            bufs.push(',');
+        }
+        let step = if steps & (1 << slot) != 0 {
+            r#","step":"instance""#
+        } else {
+            ""
+        };
+        let _ = write!(bufs, r#"{{"stride":{stride},"attrs":[{a}]{step}}}"#);
+    }
+    bufs
+}
+
+/// Whether a draw is DrawIndexedPrimitive(UP): the draws SetStreamSourceFreq instances.
+fn indexed_draw(d: &Draw) -> bool {
+    d.indexed.is_some() || d.up_indices.is_some()
+}
+
 /// The first vertex a direct draw reads: an indexed draw's base vertex `start` (which may be
 /// negative) plus its lowest index `first`; a plain draw's `first`.
 fn first_vertex(start: i32, first: u64, indexed: bool) -> u64 {
@@ -529,6 +564,7 @@ impl Gpu {
         let features = host::env_var("THESEUS_WEBGPU_FEATURES").unwrap_or_default();
         #[cfg(not(target_family = "wasm"))]
         let features = crate::webgpu::native::features().join(",");
+        let instancing = features.split(',').any(|f| f == "theseus-instancing");
         let bc = features.split(',').any(|f| f == "texture-compression-bc")
             && host::env_var("THESEUS_D3D9_DXT").as_deref() != Some("decode");
         log::info!(
@@ -574,6 +610,7 @@ impl Gpu {
         }
         Gpu {
             core,
+            instancing,
             bc,
             textures: HashMap::default(),
             att_views: HashMap::default(),
@@ -1159,20 +1196,7 @@ impl Gpu {
         if let Some(&p) = self.pipelines.get(&k) {
             return p;
         }
-        let mut bufs = String::new();
-        for (slot, stride) in k.strides.iter().enumerate() {
-            let mut attrs = String::new();
-            for a in k.attrs.iter().filter(|a| a.1 as usize == slot) {
-                if !attrs.is_empty() {
-                    attrs.push(',');
-                }
-                let _ = write!(attrs, r#"[{},"{}",{}]"#, a.0, a.2, a.3);
-            }
-            if !bufs.is_empty() {
-                bufs.push(',');
-            }
-            let _ = write!(bufs, r#"{{"stride":{stride},"attrs":[{attrs}]}}"#);
-        }
+        let bufs = buffers_json(&k.strides, &k.attrs, k.steps);
         let topo = [
             "point-list",
             "line-list",
@@ -1810,6 +1834,66 @@ impl Gpu {
         // (`restride`); the pipeline reads them at the padded stride.
         let restrided = strides.iter().any(|s| s % 4 != 0);
         let pad = |s: u32| s.div_ceil(4) * 4;
+        // Hardware instancing (SetStreamSourceFreq): an indexed draw draws stream 0's frequency
+        // of instances, INSTANCEDATA streams stepping once per instance.
+        // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive (streams[0].frequency),
+        // dlls/wined3d/context.c (INSTANCEDATA: divisor 1)
+        let freq = |s: u32| st.stream_freq.get(s as usize).copied().unwrap_or(1);
+        let mut instances = if indexed_draw(d) {
+            (freq(0) & 0x7f_ffff).max(1)
+        } else {
+            1
+        };
+        let mut steps = 0u8;
+        if d.up.is_none() && indexed_draw(d) {
+            for (slot, &s) in streams.iter().enumerate() {
+                if freq(s) & super::STREAMSOURCE_INSTANCEDATA != 0 {
+                    steps |= 1 << slot;
+                }
+            }
+        }
+        if (instances > 1 || steps != 0) && !self.instancing {
+            crate::faked::faked!(
+                "d3d9",
+                "SetStreamSourceFreq instancing drawn once (the page doesn't step vertex buffers per instance)"
+            );
+            (instances, steps) = (1, 0);
+        }
+        if instances > 1 || steps != 0 {
+            // Room for the instances' headers and the instance streams (bound back by the
+            // draw's header index, scratch_from): else submit first, then draw what fits.
+            let per: u32 = streams
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| steps & (1 << k) != 0)
+                .map(|(k, _)| pad(strides[k]))
+                .sum();
+            let max_s = (0..streams.len())
+                .filter(|k| steps & (1 << k) != 0)
+                .map(|k| pad(strides[k]))
+                .max()
+                .unwrap_or(0) as usize;
+            let need = |core: &Core, n: u32| {
+                let hd = core.hd.len() + n as usize;
+                (hd * 16 + 16 > HD_BYTES as usize)
+                    || core.scratch.len().max(hd * max_s)
+                        + (n as usize) * (per as usize + 4 * streams.len())
+                        + (1 << 20)
+                        > SCRATCH_BYTES as usize
+            };
+            if need(&self.core, instances) {
+                self.core.submit();
+            }
+            while instances > 1 && need(&self.core, instances) {
+                instances /= 2;
+            }
+            if instances < (freq(0) & 0x7f_ffff).max(1) {
+                crate::faked::faked!(
+                    "d3d9",
+                    "instanced draw beyond the frame's buffers: fewer instances drawn"
+                );
+            }
+        }
         let mut attrs: Vec<Attr> = Vec::new();
         for &(loc, e) in &locations {
             let slot = streams.iter().position(|&s| s == e.stream).unwrap() as u8;
@@ -1853,6 +1937,9 @@ impl Gpu {
             };
             let lo = first_vertex(d.start, first, d.indexed.is_some());
             for (slot, &s) in streams.iter().enumerate() {
+                if steps & (1 << slot) != 0 {
+                    continue;
+                }
                 let (vb, off, stride) = st.streams[&s];
                 let start = off as u64 + lo * stride as u64;
                 let len = (num * stride as u64).min(u32::MAX as u64);
@@ -1926,6 +2013,9 @@ impl Gpu {
                 num = if fan { d.count + 2 } else { verts };
             }
             for (slot, &s) in streams.iter().enumerate() {
+                if steps & (1 << slot) != 0 {
+                    continue;
+                }
                 let (addr, stride) = match d.up {
                     Some((p, stride)) => (p, stride),
                     None => {
@@ -1995,6 +2085,7 @@ impl Gpu {
             ps: ps_h,
             strides: strides.iter().map(|&s| pad(s)).collect(),
             attrs,
+            steps,
             topology,
             strip_index: if is_indexed { strip_index } else { 0 },
             state,
@@ -2061,7 +2152,36 @@ impl Gpu {
         let vbase = self.core.block(vb, true);
         let pbase = self.core.block(pb, false);
         let did = self.core.hd.len() as u32;
-        self.core.hd.push([vbase, pbase, 0, 0]);
+        // One header per instance (the instance index is the header's index): all the same.
+        for _ in 0..instances {
+            self.core.hd.push([vbase, pbase, 0, 0]);
+        }
+        // Instance streams: copied to the scratch buffer at an offset of at least
+        // did * stride and bound did records earlier, so that instance i (firstInstance + i)
+        // reads record i.
+        for (slot, &s) in streams.iter().enumerate() {
+            if steps & (1 << slot) == 0 {
+                continue;
+            }
+            let Some(&(vb, off, stride)) = st.streams.get(&s) else {
+                return;
+            };
+            let Some(o) = st.objects.get(&vb).filter(|o| o.data != 0) else {
+                return;
+            };
+            let (start, len) = ((o.data + off) as usize, (instances * stride) as usize);
+            if start + len > ctx.memory.bytes.len() {
+                return;
+            }
+            let ps = pad(stride);
+            let bytes = restride(&ctx.memory.bytes[start..][..len], stride, ps);
+            let back = did as usize * ps as usize;
+            let Some(at) = self.core.scratch_from(&bytes, back) else {
+                return;
+            };
+            let sh = self.core.scratch_buf;
+            self.core.set_vb(slot, sh, at - back as u32);
+        }
 
         if dump {
             let t = self.core.cur.targets.unwrap_or_default();
@@ -2100,6 +2220,8 @@ impl Gpu {
             s.draws += 1;
         }
         let mergeable = self.core.merge
+            && instances == 1
+            && steps == 0
             && direct
             && topology == 3
             && d.indexed.is_some_and(|(_, _, num)| num != 0)
@@ -2126,7 +2248,7 @@ impl Gpu {
         }
         if is_indexed {
             self.core
-                .draw_now(true, count, first_index, base_vertex, did);
+                .draw_instances(true, count, instances, first_index, base_vertex, did);
         } else {
             let first = if direct { d.start.max(0) as u32 } else { 0 };
             self.core.draw_now(false, count, first, 0, did);
@@ -2905,6 +3027,17 @@ mod tests {
         assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [0, 0, 64, 32], false).is_none());
         assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 8, 6], false).is_none());
         assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 65, 6], false).is_none());
+    }
+
+    /// An INSTANCEDATA stream's buffer steps per instance in the pipeline's JSON; others don't.
+    #[test]
+    fn instance_step_json() {
+        let attrs: Vec<Attr> = vec![(0, 0, "float32x3", 0), (4, 1, "float32x4", 16)];
+        assert_eq!(
+            buffers_json(&[12, 64], &attrs, 0b10),
+            r#"{"stride":12,"attrs":[[0,"float32x3",0]]},{"stride":64,"attrs":[[4,"float32x4",16]],"step":"instance"}"#
+        );
+        assert!(!buffers_json(&[12, 64], &attrs, 0).contains("step"));
     }
 
     /// A negative base vertex reads from base + lowest index, not from the lowest index alone.

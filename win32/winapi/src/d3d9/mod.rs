@@ -248,6 +248,9 @@ pub struct State {
     pub chain_presents: u32,
     pub textures: HashMap<u32, u32>,
     pub streams: HashMap<u32, (u32, u32, u32)>,
+    /// SetStreamSourceFreq per stream: D3DSTREAMSOURCE_INDEXEDDATA / INSTANCEDATA | frequency
+    /// (`stream_freq`); 1 by default.
+    pub stream_freq: [u32; 16],
     pub indices: u32,
     pub vertex_declaration: u32,
     pub fvf: u32,
@@ -474,6 +477,7 @@ pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height:
     st.viewport = [0, 0, width, height, 0, 1.0f32.to_bits()];
     st.textures.clear();
     st.streams.clear();
+    st.stream_freq = [1; 16];
     st.indices = 0;
     st.vertex_declaration = 0;
     st.fvf = 0;
@@ -1133,6 +1137,27 @@ fn surface_copy(
             })
             .collect(),
     )
+}
+
+/// D3DSTREAMSOURCE_INDEXEDDATA: the stream's frequency is the draw's instance count.
+pub const STREAMSOURCE_INDEXEDDATA: u32 = 1 << 30;
+/// D3DSTREAMSOURCE_INSTANCEDATA: the stream steps once per instance.
+pub const STREAMSOURCE_INSTANCEDATA: u32 = 2 << 30;
+
+/// SetStreamSourceFreq's stored value for stream `stream` and `divider` (flags | frequency),
+/// None for what Wine refuses: both flags, INSTANCEDATA on stream 0, a zero divider; and a
+/// stream past MaxStreams (16).
+// Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_stream_source_freq
+pub(crate) fn stream_freq(stream: u32, divider: u32) -> Option<u32> {
+    let flags = divider & (STREAMSOURCE_INDEXEDDATA | STREAMSOURCE_INSTANCEDATA);
+    if stream >= 16
+        || flags == STREAMSOURCE_INDEXEDDATA | STREAMSOURCE_INSTANCEDATA
+        || (flags == STREAMSOURCE_INSTANCEDATA && stream == 0)
+        || divider == 0
+    {
+        return None;
+    }
+    Some(flags | (divider & 0x7f_ffff))
 }
 
 /// Mark a surface written in guest memory, all of it (LockRect marks only its rectangle).
@@ -4384,37 +4409,49 @@ pub mod IDirect3DDevice9 {
     pub fn SetStreamSourceFreq(
         _ctx: &mut Context,
         _this: u32,
-        _StreamNumber: u32,
-        _Divider: u32,
+        StreamNumber: u32,
+        Divider: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetStreamSourceFreq");
         if super::tracing() {
             log::info!(
-                "trace IDirect3DDevice9::SetStreamSourceFreq StreamNumber={:#x} Divider={:#x}",
-                _StreamNumber,
-                _Divider
+                "trace IDirect3DDevice9::SetStreamSourceFreq StreamNumber={StreamNumber:#x} Divider={Divider:#x}"
             );
         }
-        S_OK
+        match stream_freq(StreamNumber, Divider) {
+            Some(v) => {
+                lock().stream_freq[StreamNumber as usize] = v;
+                S_OK
+            }
+            None => D3DERR_INVALIDCALL,
+        }
     }
 
     /// HRESULT (UINT StreamNumber; UINT* Divider)
     #[win32_derive::dllexport]
     pub fn GetStreamSourceFreq(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _StreamNumber: u32,
-        _Divider: u32,
+        StreamNumber: u32,
+        Divider: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetStreamSourceFreq");
         if super::tracing() {
             log::info!(
-                "trace IDirect3DDevice9::GetStreamSourceFreq StreamNumber={:#x} Divider={:#x}",
-                _StreamNumber,
-                _Divider
+                "trace IDirect3DDevice9::GetStreamSourceFreq StreamNumber={StreamNumber:#x} Divider={Divider:#x}"
             );
         }
-        E_NOTIMPL
+        // Wine: dlls/d3d9/device.c d3d9_device_GetStreamSourceFreq (flags | frequency); a
+        // stream past MaxStreams, which Wine would read past its array, or a null pointer:
+        // D3DERR_INVALIDCALL.
+        let Some(&v) = lock().stream_freq.get(StreamNumber as usize) else {
+            return D3DERR_INVALIDCALL;
+        };
+        if Divider == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        ctx.memory.write::<u32>(Divider, v);
+        S_OK
     }
 
     /// HRESULT (IDirect3DIndexBuffer9* pIndexData)

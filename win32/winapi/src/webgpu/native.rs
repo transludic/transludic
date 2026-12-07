@@ -340,6 +340,8 @@ type TexBinding = ((u32, u32), Option<(u32, u32)>);
 struct VertexBuffer {
     stride: u32,
     attrs: Vec<(u32, String, u32)>,
+    /// stepMode "instance": its attributes advance once per instance.
+    instance: bool,
 }
 
 #[derive(Clone)]
@@ -617,7 +619,8 @@ impl Player {
         const UPPER_LEFT: u32 = 0x8CA2;
         const ZERO_TO_ONE: u32 = 0x935F;
         let exts = gl.supported_extensions().clone();
-        let mut features = Vec::new();
+        // Vertex buffers stepped per instance (VertexBuffer::instance).
+        let mut features = vec!["theseus-instancing"];
         if exts.contains("GL_EXT_texture_compression_s3tc") {
             features.push("texture-compression-bc");
         }
@@ -1269,6 +1272,7 @@ impl Player {
             .arr()
             .iter()
             .map(|b| VertexBuffer {
+                instance: b.get("step").s() == "instance",
                 stride: b.get("stride").u(),
                 attrs: b
                     .get("attrs")
@@ -2006,6 +2010,8 @@ impl Player {
                             continue;
                         };
                         gl.enable_vertex_attrib_array(*loc);
+                        // Per instance: fetched at (base instance + i), as WebGPU does.
+                        gl.vertex_attrib_divisor(*loc, vb.instance as u32);
                         let at = (vbs[k].1 + off) as i32;
                         if int {
                             gl.vertex_attrib_pointer_i32(*loc, n, ty, vb.stride as i32, at);
