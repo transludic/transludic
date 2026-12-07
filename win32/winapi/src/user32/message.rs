@@ -429,6 +429,23 @@ impl MessageQueue {
                 input.mouse.segment();
                 input.mouse.x = 0;
                 input.mouse.y = 0;
+                // A program that accelerates each read's motion (THESEUS_DINPUT_ACCEL) gets the
+                // way to (x, y) in reads it moves its cursor by exactly (dinput_reads).
+                if *DINPUT_ACCEL > 0.0 {
+                    let (px, py) = (
+                        dinput_reads(x, *DINPUT_ACCEL),
+                        dinput_reads(y, *DINPUT_ACCEL),
+                    );
+                    let (mut cx, mut cy) = (0, 0);
+                    for i in 0..px.len().max(py.len()) {
+                        cx += px.get(i).copied().unwrap_or(0);
+                        cy += py.get(i).copied().unwrap_or(0);
+                        input.move_to(cx, cy);
+                        input.mouse.segment();
+                    }
+                    input.mouse.x = x;
+                    input.mouse.y = y;
+                }
             }
             let mouse = input.mouse.at(x, y);
             input.mouse.own_cursor = None;
@@ -1031,5 +1048,51 @@ fn note_consumed(msg: &MSG) {
             msg.lParam as u16 as i16 as i32,
             (msg.lParam >> 16) as u16 as i16 as i32,
         );
+    }
+}
+
+/// THESEUS_DINPUT_ACCEL=k: the program moves its cursor by trunc(v + k·v·|v|) for a
+/// GetDeviceState read of v counts (Halo: k = 0.05, its menu cursor at 0x495850), so a warp
+/// can't be one read of (x, y) counts.
+static DINPUT_ACCEL: LazyLock<f64> = LazyLock::new(|| {
+    host::env_var("THESEUS_DINPUT_ACCEL")
+        .and_then(|s| s.parse().ok())
+        .filter(|&k: &f64| k >= 0.0)
+        .unwrap_or(0.0)
+});
+
+/// How far a read of `v` counts moves a cursor accelerated by `k` (see DINPUT_ACCEL).
+fn dinput_gain(v: i32, k: f64) -> i32 {
+    (v as f64 * (1.0 + k * v.abs() as f64)) as i32
+}
+
+/// Reads (counts each, largest first) that move a cursor accelerated by `k` exactly `to`
+/// pixels on from 0: each the largest whose gain still fits. Three at most for a 640x480
+/// screen at Halo's k.
+fn dinput_reads(to: i32, k: f64) -> Vec<i32> {
+    let mut reads = Vec::new();
+    let mut left = to.max(0);
+    while left > 0 {
+        let mut v = 1;
+        while dinput_gain(v + 1, k) <= left {
+            v += 1;
+        }
+        reads.push(v);
+        left -= dinput_gain(v, k);
+    }
+    reads
+}
+
+#[cfg(test)]
+mod dinput_reads_tests {
+    use super::*;
+
+    #[test]
+    fn exact_for_every_target() {
+        for to in 0..=640 {
+            let reads = dinput_reads(to, 0.05);
+            assert_eq!(reads.iter().map(|&v| dinput_gain(v, 0.05)).sum::<i32>(), to);
+            assert!(reads.len() <= 3, "{to}: {reads:?}");
+        }
     }
 }
