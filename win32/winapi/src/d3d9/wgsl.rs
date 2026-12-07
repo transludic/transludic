@@ -909,18 +909,78 @@ impl Gen<'_> {
         })
     }
 
+    /// Translate the shader: its main program, the instructions up to its first `ret` or
+    /// `label` (subroutines follow it).
     fn run(&mut self) {
         let ins = &self.sh.ins;
-        let mut k = 0;
-        while k < ins.len() {
+        let end = ins
+            .iter()
+            .position(|i| matches!(i.op, op::RET | op::LABEL))
+            .unwrap_or(ins.len());
+        self.run_range(0, end, 0);
+    }
+
+    /// Subroutine `l#n`'s instructions: from its `label` to its `ret` (or the next label).
+    fn label_body(&self, n: u16) -> Option<(usize, usize)> {
+        let ins = &self.sh.ins;
+        let at = ins
+            .iter()
+            .position(|i| i.op == op::LABEL && i.src.first().is_some_and(|s| s.reg.num == n))?;
+        let end = ins[at + 1..]
+            .iter()
+            .position(|i| matches!(i.op, op::RET | op::LABEL))
+            .map_or(ins.len(), |e| at + 1 + e);
+        Some((at + 1, end))
+    }
+
+    /// A `call` or `callnz` of subroutine `l#n`: its body inlined here (Direct3D 9 nests calls
+    /// at most 4 deep and has no recursion; the registers are the caller's, as in Direct3D).
+    // Wine: dlls/wined3d/glsl_shader.c shader_glsl_label, shader_glsl_call, shader_glsl_callnz
+    // (a GLSL function per label over global registers; inlining is the same program)
+    fn call(&mut self, n: u16, depth: u32) {
+        if depth >= 8 {
+            self.warnings
+                .push(format!("call l{n}: nested more than 8 deep, not made"));
+            return;
+        }
+        match self.label_body(n) {
+            Some((lo, hi)) => self.run_range(lo, hi, depth + 1),
+            None => self.warnings.push(format!("call l{n}: no such label")),
+        }
+    }
+
+    fn run_range(&mut self, lo: usize, hi: usize, depth: u32) {
+        let ins = &self.sh.ins;
+        let mut k = lo;
+        while k < hi {
             let i = &ins[k];
             match i.op {
                 op::NOP | op::DCL | op::DEF | op::DEFI | op::DEFB | op::PHASE => {
                     k += 1;
                     continue;
                 }
-                op::CALL | op::CALLNZ | op::LABEL | op::RET => {
-                    self.warnings.push(format!("subroutines (opcode {})", i.op));
+                op::RET | op::LABEL => break,
+                op::CALL => {
+                    if let Some(l) = i.src.first() {
+                        self.call(l.reg.num, depth);
+                    }
+                    k += 1;
+                    continue;
+                }
+                op::CALLNZ => {
+                    // callnz l#, b# (or p0.c, `!` negated).
+                    if let (Some(l), Some(c)) = (i.src.first(), i.src.get(1)) {
+                        let cond = if c.reg.ty == reg::PREDICATE {
+                            pred_cond(c, 0)
+                        } else {
+                            self.bool_const(c.reg.num)
+                        };
+                        self.line(&format!("if ({cond}) {{"));
+                        self.indent += 1;
+                        self.call(l.reg.num, depth);
+                        self.indent -= 1;
+                        self.line("}");
+                    }
                     k += 1;
                     continue;
                 }
@@ -1879,6 +1939,50 @@ mod tests {
         assert!(g.contains("if (!p0.z) { r0.x = w_.x; } if (!p0.y) { r0.y = w_.y; } if (!p0.x) { r0.z = w_.z; } if (!p0.w) { r0.w = w_.w; }"), "{g}");
         // Unpredicated writes stay plain.
         assert!(g.contains("oC0 = (r0);"), "{g}");
+    }
+
+    /// call and callnz run their label's body there; the bodies after main's ret don't run
+    /// as part of main.
+    #[test]
+    fn subroutines() {
+        use asm::*;
+        let label = |n| src(reg::LABEL, n);
+        let sh = parse(&shader(
+            PS3,
+            &[
+                ins(op::CALL, 0, &[label(0)]),
+                ins(op::CALLNZ, 0, &[label(1), src(reg::CONSTBOOL, 2)]),
+                ins(op::MOV, 0, &[dst(reg::COLOROUT, 0, 15), src(reg::TEMP, 0)]),
+                ins(op::RET, 0, &[]),
+                ins(op::LABEL, 0, &[label(0)]),
+                ins(op::MOV, 0, &[dst(reg::TEMP, 0, 15), src(reg::CONST, 7)]),
+                ins(op::RET, 0, &[]),
+                ins(op::LABEL, 0, &[label(1)]),
+                ins(
+                    op::ADD,
+                    0,
+                    &[dst(reg::TEMP, 0, 15), src(reg::TEMP, 0), src(reg::CONST, 8)],
+                ),
+                ins(op::CALL, 0, &[label(0)]),
+                ins(op::RET, 0, &[]),
+            ],
+        ))
+        .unwrap();
+        let t = pixel(&sh, PsKey::default()).unwrap();
+        validate(&t.wgsl);
+        let g = &t.wgsl;
+        // l0 runs twice: called from main and from l1, never as main's tail.
+        assert_eq!(g.matches("r0 = (D[cb + 7u]);").count(), 2, "{g}");
+        assert!(g.contains("& 4u) != 0u)) {"), "{g}");
+        let body = &g[g.find("& 4u) != 0u)) {").unwrap()..];
+        assert!(
+            body.find("r0 = (r0 + D[cb + 8u]);").unwrap() < body.find("oC0 = (r0);").unwrap(),
+            "{g}"
+        );
+        // Main's output comes after the calls and before nothing else of the labels.
+        let tail = &g[g.find("oC0 = (r0);").unwrap()..];
+        assert!(!tail.contains("D[cb + 7u]"), "{g}");
+        assert!(!g.contains("subroutines"), "{g}");
     }
 
     #[test]
