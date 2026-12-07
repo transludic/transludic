@@ -244,7 +244,11 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
             // missed while an interrupt was deferred (on_interrupt) run now, up to MAX_CATCH_UP.
             t.next = t.next.wrapping_add(t.period);
             if now.wrapping_sub(t.next) as i32 >= 0 {
-                let missed = (now.wrapping_sub(t.next) / t.period).saturating_add(1);
+                let missed = now
+                    .wrapping_sub(t.next)
+                    .checked_div(t.period)
+                    .unwrap_or(0)
+                    .saturating_add(1);
                 let caught = if catch_up {
                     missed.min(MAX_CATCH_UP)
                 } else {
