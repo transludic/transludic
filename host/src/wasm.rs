@@ -117,6 +117,9 @@ pub struct AudioStream {
     ring: &'static Ring,
     /// The drain while nothing plays, and whether the page was playing at the last look.
     idle: Mutex<(host::Drain, bool)>,
+    /// Whether the ring, while marked running, still plays (host::RingWatch: a suspended
+    /// AudioContext leaves it marked running with a reader that doesn't move).
+    watch: Mutex<host::RingWatch>,
     spec: host::AudioSpec,
     /// Bytes put_data couldn't fit in the ring: since the last report, in all, and when that
     /// report was (real ms).
@@ -139,10 +142,30 @@ impl AudioStream {
         let mut idle = self.idle.lock().unwrap();
         if ring.running.load(Ordering::Acquire) != 0 {
             idle.1 = true;
-            return ring
-                .write
-                .load(Ordering::Relaxed)
-                .wrapping_sub(ring.read.load(Ordering::Acquire));
+            let mut watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+            let was = watch.stalled();
+            let queued = watch.queued(
+                ring.read.load(Ordering::Acquire),
+                ring.write.load(Ordering::Relaxed),
+                host::host().time(),
+            );
+            if watch.stalled() != was {
+                log::warn!(
+                    "audio: the page's audio {} (the ring's reader {}): {}",
+                    if was { "resumed" } else { "stalled" },
+                    if was {
+                        "moves again"
+                    } else {
+                        "stopped with data waiting"
+                    },
+                    if was {
+                        "back to the ring"
+                    } else {
+                        "draining by wall clock meanwhile"
+                    }
+                );
+            }
+            return queued;
         }
         if idle.1 {
             // Stopped: what was waiting in the ring won't play.
@@ -161,6 +184,15 @@ impl AudioStream {
                 .0
                 .put(host::host().time(), data.len());
             return;
+        }
+        {
+            let mut watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+            if watch.stalled() {
+                // Stalled (a suspended AudioContext): drained by wall clock, not written to a
+                // ring that doesn't play.
+                watch.put(host::host().time(), data.len());
+                return;
+            }
         }
         let write = ring.write.load(Ordering::Relaxed);
         let free = RING_BYTES - write.wrapping_sub(ring.read.load(Ordering::Acquire)) as usize;
@@ -265,6 +297,7 @@ impl Host {
         AudioStream {
             ring,
             idle: Mutex::new((host::Drain::new(spec), false)),
+            watch: Mutex::new(host::RingWatch::new(spec)),
             spec,
             dropped: Mutex::new((0, 0, f64::NEG_INFINITY)),
         }
