@@ -100,7 +100,7 @@ const DUMP = Number(new URLSearchParams(location.search).get("gpudump") ?? 0);
 
 /** The device, its features, and the canvas format: made before the program starts (host.ts),
  * since the worker records without asking. */
-export async function requestGpu(log: (s: string) => void): Promise<{ device: any; features: string[]; adapter: string } | undefined> {
+export async function requestGpu(log: (s: string) => void): Promise<{ device: any; features: string[]; adapter: string; lost: boolean } | undefined> {
   const gpu = (navigator as any).gpu;
   if (!gpu) {
     log("WebGPU: navigator.gpu is missing");
@@ -125,8 +125,14 @@ export async function requestGpu(log: (s: string) => void): Promise<{ device: an
     (globalThis as any).__gpu = { gpu, adapter, device };
     const info = adapter.info ?? {};
     const name = [info.vendor, info.architecture, info.description].filter(Boolean).join(" ") || "unknown";
-    device.lost?.then((l: any) => log(`WebGPU: device lost: ${l.reason} ${l.message}`));
-    return { device, features: want, adapter: name };
+    // `lost`: a device made early (before the start tap: host.ts gpucheck) may be gone by the
+    // time the program starts.
+    const out = { device, features: want, adapter: name, lost: false };
+    device.lost?.then((l: any) => {
+      out.lost = true;
+      log(`WebGPU: device lost: ${l.reason} ${l.message}`);
+    });
+    return out;
   } catch (e) {
     log(`WebGPU: no device: ${e}`);
     return undefined;

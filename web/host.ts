@@ -2043,6 +2043,13 @@ async function main() {
   // is made now: the worker records commands without asking the page. With it, the WebGL probe below
   // is skipped (no throwaway context; in headless Chrome a failed WebGL context restarted the GPU
   // process, which lost the device).
+  // A device made at the check above, before the start tap, may have been lost meanwhile (a GPU
+  // process restart, the tab in the background): asked for again (d3d9 falls back to WebGL 2
+  // without one).
+  if (gpu?.lost) {
+    gpuLog("WebGPU: the device made at the start was lost: asking again");
+    gpu = await requestGpu(gpuLog);
+  }
   if (program.webgpu) {
     if (!gpuAsked) gpu = await requestGpu((t) => console.warn(t));
     gpuAsked = true;
