@@ -412,6 +412,14 @@ mod tests {
     /// an interrupt was deferred (esp off the stack) run in the next pass, up to MAX_CATCH_UP.
     #[test]
     fn deferred_ticks_catch_up() {
+        // DEFERRED and RUNNING are process-wide: other tests' passes stay out.
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::deferred_ticks_catch_up"),
+            deferred_ticks_catch_up_body,
+        );
+    }
+
+    fn deferred_ticks_catch_up_body() {
         let mut ctx = context();
         let id = 0x7100_0001;
         let mine = move |t: &Timer| t.id == id;
