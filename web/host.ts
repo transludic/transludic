@@ -669,7 +669,8 @@ class MessageQueue implements PadSink {
       if (e.type === "keydown") this.held.add(e.code);
       else this.held.delete(e.code);
       if (e.code === "Escape") this.lastEscape = performance.now();
-      else if (e.type === "keydown") this.lastOtherKey = performance.now();
+      // (Not a held key's auto-repeat: holding W, Escape would never count as the lock's loss.)
+      else if (e.type === "keydown" && !e.repeat) this.lastOtherKey = performance.now();
       this.enqueue(e);
     };
     window.addEventListener("keydown", key);
