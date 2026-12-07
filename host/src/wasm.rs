@@ -115,11 +115,9 @@ const RING_BYTES: usize = 1 << 18;
 
 pub struct AudioStream {
     ring: &'static Ring,
-    /// The drain while nothing plays, and whether the page was playing at the last look.
-    idle: Mutex<(host::Drain, bool)>,
-    /// Whether the ring, while marked running, still plays (host::RingWatch: a suspended
-    /// AudioContext leaves it marked running with a reader that doesn't move).
-    watch: Mutex<host::RingWatch>,
+    /// The ring's queue while the page plays it, a wall-clock drain while it doesn't
+    /// (host::RingQueue, switched by the page's `running` flag).
+    queue: Mutex<host::RingQueue>,
     spec: host::AudioSpec,
     /// Bytes put_data couldn't fit in the ring: since the last report, in all, and when that
     /// report was (real ms).
@@ -139,60 +137,31 @@ impl AudioStream {
 
     pub fn queued_bytes(&self) -> u32 {
         let ring = self.ring;
-        let mut idle = self.idle.lock().unwrap();
-        if ring.running.load(Ordering::Acquire) != 0 {
-            idle.1 = true;
-            let mut watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
-            let was = watch.stalled();
-            let queued = watch.queued(
-                ring.read.load(Ordering::Acquire),
-                ring.write.load(Ordering::Relaxed),
-                host::host().time(),
-            );
-            if watch.stalled() != was {
-                log::warn!(
-                    "audio: the page's audio {} (the ring's reader {}): {}",
-                    if was { "resumed" } else { "stalled" },
-                    if was {
-                        "moves again"
-                    } else {
-                        "stopped with data waiting"
-                    },
-                    if was {
-                        "back to the ring"
-                    } else {
-                        "draining by wall clock meanwhile"
-                    }
-                );
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let (queued, switched) = queue.queued(
+            ring.running.load(Ordering::Acquire) != 0,
+            ring.read.load(Ordering::Acquire),
+            ring.write.load(Ordering::Relaxed),
+            host::host().time(),
+        );
+        match switched {
+            Some(true) => log::warn!("audio: the page's audio plays again: the ring's queue"),
+            Some(false) => {
+                log::warn!("audio: the page's audio stopped: the queue drains by the clock")
             }
-            return queued;
+            None => {}
         }
-        if idle.1 {
-            // Stopped: what was waiting in the ring won't play.
-            idle.1 = false;
-            idle.0 = host::Drain::new(self.spec);
-        }
-        idle.0.queued(host::host().time())
+        queued
     }
 
     pub fn put_data(&self, data: &[u8]) {
         let ring = self.ring;
         if ring.running.load(Ordering::Acquire) == 0 {
-            self.idle
+            self.queue
                 .lock()
-                .unwrap()
-                .0
-                .put(host::host().time(), data.len());
+                .unwrap_or_else(|e| e.into_inner())
+                .put_idle(host::host().time(), data.len());
             return;
-        }
-        {
-            let mut watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
-            if watch.stalled() {
-                // Stalled (a suspended AudioContext): drained by wall clock, not written to a
-                // ring that doesn't play.
-                watch.put(host::host().time(), data.len());
-                return;
-            }
         }
         let write = ring.write.load(Ordering::Relaxed);
         let free = RING_BYTES - write.wrapping_sub(ring.read.load(Ordering::Acquire)) as usize;
@@ -296,8 +265,7 @@ impl Host {
         self.chan.lock().unwrap().audio_open(ring, spec);
         AudioStream {
             ring,
-            idle: Mutex::new((host::Drain::new(spec), false)),
-            watch: Mutex::new(host::RingWatch::new(spec)),
+            queue: Mutex::new(host::RingQueue::new(spec)),
             spec,
             dropped: Mutex::new((0, 0, f64::NEG_INFINITY)),
         }

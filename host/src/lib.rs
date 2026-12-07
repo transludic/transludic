@@ -189,90 +189,67 @@ impl Drain {
     }
 }
 
-/// The queue of a ring that an audio callback plays from (the web page's AudioWorklet), as the
-/// program should see it. A ring marked running whose reader hasn't moved for `STALL_MS` while
-/// bytes wait is stalled: a suspended AudioContext (iOS after backgrounding or an interruption, a
-/// hidden tab). The queue then drains by wall clock (`Drain`), and new data goes there instead of
-/// into the ring. Cursors keep advancing in real time, as on Windows, where the device always
-/// consumes. Games that spin on a play cursor (Bink) or pace themselves by it would otherwise
-/// stall with the browser.
+/// The queue a program sees of a ring that a page plays (the web's AudioWorklet), switched by the
+/// page's own flag: the ring's queue while the page's AudioContext runs, a wall-clock `Drain`
+/// while it doesn't. "Doesn't" covers not yet started (no tap yet), suspended (a hidden page) and
+/// iOS's "interrupted" (a call, another app's audio); web/audiostate.ts publishes the flag from
+/// AudioContext.state. The program's sound then keeps time as on Windows, where the device always
+/// plays: cursors advance and sounds end, so a game that waits on them carries on.
 ///
-/// This deliberately differs from Wine. dlls/dsound/mixer.c DSOUND_PerformMix mixes only what the
-/// device has consumed (IAudioClient_GetCurrentPadding), so Wine's cursors stop with a stalled
-/// device. Windows' devices don't stall; browser audio does.
+/// This deliberately differs from Wine: dlls/dsound/mixer.c DSOUND_PerformMix mixes only what the
+/// device consumed, so Wine's cursors stop with a stalled device. Windows' devices don't stall;
+/// a browser's do.
 ///
-/// When the reader moves again, the bytes that waited in the ring through the stall were drained
-/// by wall clock already. They play, but the queue doesn't count them again.
-pub struct RingWatch {
+/// No double counting at a switch. When the page stops, what the ring held won't play and the
+/// drain starts empty. When it plays again, the page has skipped the ring's reader to its writer
+/// (audiostate.ts), and what was put meanwhile went to the drain only.
+pub struct RingQueue {
     spec: AudioSpec,
-    last_read: u32,
-    /// When the reader last moved (or the watch first looked), ms.
-    moved_ms: Option<u32>,
-    stall: Option<Drain>,
-    /// Bytes at the ring's read end already drained by wall clock, from the reader at `skip_from`.
-    skip: u32,
-    skip_from: u32,
+    drain: Drain,
+    /// Whether the page played at the last look (None before the first).
+    playing: Option<bool>,
 }
 
-impl RingWatch {
-    /// How long a reader may stay put with bytes waiting before the ring counts as stalled.
-    /// Worklets render 128-frame quanta (about 3 ms), but browsers run them in bursts of a device
-    /// buffer (10-25 ms; more on some Android and Bluetooth outputs). A stall shorter than this is
-    /// a hiccup that the queue absorbs.
-    pub const STALL_MS: u32 = 60;
-
+impl RingQueue {
     pub fn new(spec: AudioSpec) -> Self {
-        RingWatch {
+        RingQueue {
             spec,
-            last_read: 0,
-            moved_ms: None,
-            stall: None,
-            skip: 0,
-            skip_from: 0,
+            drain: Drain::new(spec),
+            playing: None,
         }
     }
 
-    /// Whether the ring counts as stalled now (new data goes to `put`, not the ring).
-    pub fn stalled(&self) -> bool {
-        self.stall.is_some()
-    }
-
-    /// The queue (bytes) of a running ring with these read and write counters at `now` (ms).
-    pub fn queued(&mut self, read: u32, write: u32, now: u32) -> u32 {
-        let in_ring = write.wrapping_sub(read);
-        if self.moved_ms.is_none() || read != self.last_read || in_ring == 0 {
-            if self.stall.take().is_some() {
-                // Resumed: what the ring holds now waited through the stall.
-                self.skip = in_ring;
-                self.skip_from = read;
-            }
-            self.last_read = read;
-            self.moved_ms = Some(now);
-        } else if self.stall.is_none()
-            && now.wrapping_sub(self.moved_ms.unwrap_or(now)) >= Self::STALL_MS
-        {
-            let mut drain = Drain::new(self.spec);
-            drain.put(
-                now,
-                (in_ring - self.unplayed_skip(read).min(in_ring)) as usize,
-            );
-            self.stall = Some(drain);
+    /// The queue (bytes) at `now` (ms), with the page's flag and the ring's counters; and
+    /// Some(playing) when this look found the page switched since the last.
+    pub fn queued(
+        &mut self,
+        running: bool,
+        read: u32,
+        write: u32,
+        now: u32,
+    ) -> (u32, Option<bool>) {
+        let switched = match self.playing {
+            Some(was) if was != running => Some(running),
+            _ => None,
+        };
+        if !running && self.playing != Some(false) {
+            self.drain = Drain::new(self.spec);
         }
-        if let Some(drain) = &mut self.stall {
-            return drain.queued(now);
-        }
-        in_ring - self.unplayed_skip(read).min(in_ring)
-    }
-
-    /// Data written while stalled: counted by the drain, not the ring.
-    pub fn put(&mut self, now: u32, len: usize) {
-        if let Some(drain) = &mut self.stall {
-            drain.put(now, len);
+        self.playing = Some(running);
+        if running {
+            (write.wrapping_sub(read), switched)
+        } else {
+            (self.drain.queued(now), switched)
         }
     }
 
-    fn unplayed_skip(&self, read: u32) -> u32 {
-        self.skip.saturating_sub(read.wrapping_sub(self.skip_from))
+    /// Data put while the page doesn't play: drained by the clock, not written to the ring.
+    pub fn put_idle(&mut self, now: u32, len: usize) {
+        if self.playing != Some(false) {
+            self.drain = Drain::new(self.spec);
+            self.playing = Some(false);
+        }
+        self.drain.put(now, len);
     }
 }
 
@@ -489,80 +466,54 @@ pub fn exit_thread() -> ! {
 }
 
 #[cfg(test)]
-mod ring_watch_tests {
+mod ring_queue_tests {
     use super::*;
 
     const SPEC: AudioSpec = AudioSpec {
         sample_rate: 44100,
         channels: 2,
     };
-    /// 44100 Hz stereo 16-bit: 176.4 bytes a ms.
-    const PER_MS: u32 = 176;
 
-    /// A reader that moves: the ring's own queue.
+    /// While the page plays, the ring's queue, and no switch however long.
     #[test]
-    fn moving_reader_uses_the_ring() {
-        let mut w = RingWatch::new(SPEC);
-        let mut read = 0;
-        for ms in (0..1000).step_by(20) {
-            read += 20 * PER_MS;
-            assert_eq!(w.queued(read, read + 8000, ms), 8000);
-            assert!(!w.stalled());
+    fn playing_uses_the_ring() {
+        let mut q = RingQueue::new(SPEC);
+        let mut read = 0u32;
+        for ms in (0..120_000).step_by(10) {
+            read = read.wrapping_add(1764);
+            assert_eq!(
+                q.queued(true, read, read.wrapping_add(8000), ms),
+                (8000, None)
+            );
         }
     }
 
-    /// A reader that stops with bytes waiting (a suspended AudioContext): after STALL_MS the
-    /// queue drains by wall clock, and data put meanwhile drains too, at the stream's rate.
+    /// The page stops (suspend, interrupted): one switch, then the queue drains by the clock,
+    /// data put meanwhile included, whatever the ring's counters say. It plays again: one switch
+    /// back, and the ring's queue (the page skipped its reader to the writer: empty).
     #[test]
-    fn stalled_reader_drains_by_wall_clock() {
-        let mut w = RingWatch::new(SPEC);
-        assert_eq!(w.queued(1000, 9000, 0), 8000);
-        assert_eq!(w.queued(1000, 9000, RingWatch::STALL_MS - 1), 8000);
-        assert!(!w.stalled());
-        let t = RingWatch::STALL_MS;
-        assert_eq!(w.queued(1000, 9000, t), 8000);
-        assert!(w.stalled());
-        // 10 ms later: 10 ms of it played (by the clock).
-        let q = w.queued(1000, 9000, t + 10);
-        assert!(
-            (8000 - 10 * PER_MS - 8..=8000 - 10 * PER_MS + 8).contains(&q),
-            "{q}"
-        );
-        // Data put while stalled drains as well.
-        w.put(t + 10, 4000);
-        let q2 = w.queued(1000, 9000, t + 20);
-        assert!(
-            (q + 4000 - 10 * PER_MS - 8..=q + 4000 - 10 * PER_MS + 8).contains(&q2),
-            "{q2}"
-        );
-        // Long enough: empty, as a device would have played it all.
-        assert_eq!(w.queued(1000, 9000, t + 1000), 0);
+    fn stop_and_play_switch_once_each_way() {
+        let mut q = RingQueue::new(SPEC);
+        assert_eq!(q.queued(true, 1000, 9000, 0), (8000, None));
+        // Suspended: what the ring held won't play; the drain starts empty.
+        assert_eq!(q.queued(false, 1000, 9000, 10), (0, Some(false)));
+        q.put_idle(10, 17640);
+        let (n, s) = q.queued(false, 1000, 9000, 60);
+        assert_eq!(s, None);
+        assert!((8810..=8830).contains(&n), "{n}"); // 50 ms of 100 played
+        assert_eq!(q.queued(false, 1000, 9000, 5000), (0, None));
+        // Resumed: the page set read = write.
+        assert_eq!(q.queued(true, 9000, 9000, 5010), (0, Some(true)));
+        assert_eq!(q.queued(true, 9000, 13000, 5011), (4000, None));
     }
 
-    /// The reader moves again: back to the ring, without counting what waited in it through
-    /// the stall (the clock drained that already).
+    /// Before the first tap: the drain from the start, and no switch reported for the first look.
     #[test]
-    fn resumed_reader_skips_what_was_drained() {
-        let mut w = RingWatch::new(SPEC);
-        w.queued(1000, 9000, 0);
-        w.queued(1000, 9000, 100);
-        assert!(w.stalled());
-        // Resumes: 128 frames played; 7488 stale bytes still in the ring count as nothing.
-        assert_eq!(w.queued(1512, 9000, 200), 0);
-        assert!(!w.stalled());
-        // New data written after the resume counts; the stale bytes play out uncounted.
-        assert_eq!(w.queued(1512, 13000, 201), 4000);
-        assert_eq!(w.queued(9000, 13000, 240), 4000);
-        assert_eq!(w.queued(11000, 13000, 250), 2000);
-    }
-
-    /// An empty ring whose reader doesn't move (nothing to play) isn't stalled.
-    #[test]
-    fn empty_ring_is_not_stalled() {
-        let mut w = RingWatch::new(SPEC);
-        for ms in (0..1000).step_by(50) {
-            assert_eq!(w.queued(5000, 5000, ms), 0);
-            assert!(!w.stalled());
-        }
+    fn not_started_drains() {
+        let mut q = RingQueue::new(SPEC);
+        assert_eq!(q.queued(false, 0, 0, 0), (0, None));
+        q.put_idle(0, 1764);
+        let (n, _) = q.queued(false, 0, 0, 5);
+        assert!((870..=890).contains(&n), "{n}");
     }
 }
