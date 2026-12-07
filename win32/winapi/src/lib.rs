@@ -55,7 +55,7 @@ pub mod dsound8;
 pub mod faked;
 pub mod fxhash;
 pub mod gdi32;
-mod gil;
+pub mod gil;
 pub mod gl;
 pub mod glu32;
 pub mod guest;

@@ -40,6 +40,10 @@ fn wav_debug_path() -> Option<String> {
 
 /// Host mix rate, in stereo i16.
 const HOST_RATE: u32 = 44100;
+
+/// The most a looping buffer's play cursor reports behind the mixer's read position, in ms
+/// (see `Buffer::positions`): a few ms, as hardware reports, however much the host has queued.
+const PLAY_LAG_MS: f64 = 10.0;
 /// Most stereo frames produced per mixer chunk (~23ms). Programs that stream into a buffer
 /// write ahead of the write cursor by their latency (Galaxy: 40 ms by default), and the mixer
 /// runs their timers before each chunk (see `pump`), so a chunk must stay shorter than that.
@@ -212,14 +216,15 @@ fn gains_3d(p: &Params3d, l: &Listener3d, mute_at_max: bool) -> Option<(f32, f32
     distance = min + (distance - min) * l.rolloff_factor;
     // -20 log10(distance / min) dB: amplitude min / distance.
     let mut amp = (min / distance).min(1.0);
-    if p.cone_orientation != [0.0; 3] && p.inside_cone != p.outside_cone {
+    // (Cones only with inside <= outside: f32::clamp below wants min <= max.)
+    if p.cone_orientation != [0.0; 3] && p.inside_cone < p.outside_cone {
         let a = angle(p.cone_orientation, [-d[0], -d[1], -d[2]]).to_degrees();
         let inside = (p.inside_cone / 2) as f32;
         let mut outside = (p.outside_cone / 2) as f32;
         if outside == inside {
             outside += 1.0;
         }
-        let a = a.clamp(inside, outside);
+        let a = a.max(inside).min(outside);
         let cone = (a - inside) / (outside - inside) * p.cone_outside_volume as f32;
         amp *= gain(cone.round() as i32);
     }
@@ -248,7 +253,9 @@ fn gains_3d(p: &Params3d, l: &Listener3d, mute_at_max: bool) -> Option<(f32, f32
         let t = (az - FRAC_PI_2) / PI;
         (t.sqrt(), (1.0 - t).sqrt())
     };
-    Some((amp * left, amp * right))
+    // Any settings the guest gave (Wine stores them unchecked): no NaN or infinity reaches the mix.
+    let finite = |g: f32| if g.is_finite() { g } else { 0.0 };
+    Some((finite(amp * left), finite(amp * right)))
 }
 
 #[derive(Clone, Copy)]
@@ -432,7 +439,23 @@ impl Buffer {
                 // 100 ms. Hardware reports a play cursor a few ms behind its mixer; here at most
                 // an eighth of the buffer, leaving the program most of a half to refill in. What
                 // the mixer has read is in the host queue already, so rewriting it is safe.
-                behind = behind.min(frames / 8.0);
+                //
+                // And at most PLAY_LAG_MS whatever the buffer's size, so the gap from play to
+                // write stays what the program saw when it started. Galaxy (Unreal-engine games)
+                // mixes into one 1 s looping buffer and anchors its writes to the cursors it
+                // reads at the first refill: it then writes each block Latency (40 ms) past the
+                // play cursor. With the play cursor a whole host queue (100 ms) behind the
+                // mixer, every block landed in what the mixer had already read: Deus Ex's
+                // conversation speech (streamed MP3) was heard only in 17-40 ms bursts, when the
+                // host queue ran low.
+                // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCurrentPosition reports
+                // sec_playpos, which mixer.c cp_fields sets to where the mixer's last chunk began:
+                // one mixing period behind the write cursor, never the device's queue behind
+                // that. We differ only in still reporting what is heard for one-shots (unchanged
+                // here) and in capping at PLAY_LAG_MS rather than one period.
+                behind = behind
+                    .min(frames / 8.0)
+                    .min(self.format.rate as f64 * PLAY_LAG_MS / 1000.0);
             }
             if self.format.rate != HOST_RATE {
                 let history = resample::history(self.format.rate, HOST_RATE) as f64;
@@ -2366,6 +2389,39 @@ mod tests {
         }
         let (play, write) = once.positions(queued);
         assert_eq!((write - play) / 4, queued);
+    }
+
+    /// Galaxy's 1 s looping buffer (Unreal-engine games): it writes each block 40 ms past the
+    /// play cursor it read, so with 100 ms queued in the host the play cursor must still report
+    /// only a few ms behind the mixer, or every block lands in what the mixer has read.
+    #[test]
+    fn play_cursor_lag_is_short_in_a_long_buffer() {
+        let mut mem = Memory::leak_new(1 << 20);
+        let frames = HOST_RATE; // 1 s
+        let mut buf = buffer(&mut mem, HOST_RATE, 2, frames, true);
+        let filter = Filter::new(HOST_RATE, HOST_RATE);
+        let mut scratch = Default::default();
+        let mut out = vec![(0f32, 0f32); frames as usize / 2];
+        for chunk in out.chunks_mut(CHUNK_FRAMES) {
+            buf.mix(&mem, chunk, &filter, &mut scratch);
+        }
+        let queued = HOST_RATE / 10; // 100 ms
+        let (play, write) = buf.positions(queued);
+        let lag = (write / 4 + frames - play / 4) % frames;
+        let most = (HOST_RATE as f64 * PLAY_LAG_MS / 1000.0) as u32 + 1;
+        assert!(
+            lag <= most,
+            "play {play} write {write}: {lag} frames behind"
+        );
+        // 22050 Hz (a resampled buffer): still a few ms.
+        let mut slow = buffer(&mut mem, 22050, 2, 22050, true);
+        let filter = Filter::new(22050, HOST_RATE);
+        for chunk in out.chunks_mut(CHUNK_FRAMES) {
+            slow.mix(&mem, chunk, &filter, &mut scratch);
+        }
+        let (play, write) = slow.positions(queued);
+        let lag = (write / 4 + 22050 - play / 4) % 22050;
+        assert!(lag <= 22050 * 15 / 1000, "22050 Hz: {lag} frames behind");
     }
 
     /// A streaming buffer (music, a movie's sound): the program refills a looping buffer behind

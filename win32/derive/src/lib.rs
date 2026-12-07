@@ -374,6 +374,8 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             use ::winapi::{ABIReturn, FromABIParam};
             use ::runtime::*;
             #fetch_args
+            // THESEUS_THREADS=parallel: winapi's lock, held until the builtin returns.
+            let winapi_lock = ::winapi::gil::enter(#name_lit);
             ::winapi::trace::note_call(ctx.thread_id, #name_lit, if return_addr == RETURN_FROM_X86_ADDR32 { ctx.cpu.regs.eip_context } else { return_addr });
             #faked_hook
             let trace = ::winapi::trace::get(unsafe { &mut #trace_cache }, file!());
@@ -395,6 +397,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             if bot {
                 ::winapi::bot::note_return(ctx.thread_id);
             }
+            drop(winapi_lock);
             ctx.cpu.regs.esp += #pop32;
             ctx.indirect32(return_addr)
         }
@@ -409,12 +412,14 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 use ::runtime::*;
                 let sp = ::winapi::win64_home(ctx);
                 #fetch_args64
+                let winapi_lock = ::winapi::gil::enter(#name_lit);
                 #faked_hook
                 let trace = ::winapi::trace::get(unsafe { &mut #trace_cache }, file!());
                 if matches!(trace, ::winapi::trace::Trace::Before) {
                     #trace
                 }
                 #set_ret64
+                drop(winapi_lock);
                 ctx.cpu64.regs.rsp += 8;
                 ctx.indirect32(return_addr)
             }
