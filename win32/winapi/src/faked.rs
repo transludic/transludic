@@ -16,6 +16,9 @@
 //! - "class", "class-unknown": CoCreateInstance refusing a class, known or not (ole32.rs);
 //! - "flag": a flag, state or mode the program asked for that winapi accepts and ignores;
 //! - "faked": any other faked behaviour (`faked!`);
+//! - "differs": a deliberate difference from Windows and Wine that does more, not less (the
+//!   input tap latches, user32/input.rs): reported so it is never silent, never fatal in strict
+//!   mode;
 //! - "stub": `stub!` (a path of a builtin that logs and returns a value without the work);
 //! - "unimplemented": `unimplemented_call!` (fails with ERROR_CALL_NOT_IMPLEMENTED);
 //! - "explicit-stub": a `#[dllexport(stub)]` builtin (returns success without the work);
@@ -75,12 +78,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Sites that never fail in strict mode: the unknown IIDs and classes, builtins that ignore
+/// Sites that never fail in strict mode: deliberate differences ("differs"), the unknown IIDs and classes, builtins that ignore
 /// their arguments and return a failure code, and those that return success but aren't COM
 /// methods (hundreds of plain functions, most rightly: a heuristic).
 fn soft(site: &Site) -> bool {
     match site.kind {
-        "qi-unknown" | "class-unknown" | "ignores-fails" => true,
+        "qi-unknown" | "class-unknown" | "ignores-fails" | "differs" => true,
         "ignores" => !is_com_method(site.what),
         _ => false,
     }
