@@ -594,7 +594,8 @@ static STALLED_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 static MIXER_CHUNKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Buffers released since the test bots' last `audio` report (bot_report).
-static RELEASED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// (Their reports, at most 256; how many more were dropped.)
+static RELEASED: Mutex<(Vec<String>, u64)> = Mutex::new((Vec::new(), 0));
 
 fn buffer_json(id: u32, b: &Buffer, released: bool) -> String {
     format!(
@@ -620,7 +621,7 @@ fn buffer_json(id: u32, b: &Buffer, released: bool) -> String {
 /// last report. Counters are totals since each buffer's creation (the controller diffs them);
 /// `hash` is the FNV-1a hash of the first 256 KiB written to it (see `Written`).
 pub fn bot_report() -> String {
-    let mut items: Vec<String> = std::mem::take(&mut *RELEASED.lock().unwrap());
+    let (mut items, dropped) = std::mem::take(&mut *RELEASED.lock().unwrap());
     if let Some(state) = STATE.lock().unwrap().as_ref() {
         let mut ids: Vec<u32> = state.buffers.keys().copied().collect();
         ids.sort();
@@ -629,7 +630,7 @@ pub fn bot_report() -> String {
         }
     }
     format!(
-        "{{\"vms\":{},\"buffers\":[{}]}}",
+        "{{\"vms\":{},\"released_dropped\":{dropped},\"buffers\":[{}]}}",
         host::vclock::elapsed_ns() / 1_000_000,
         items.join(",")
     )
@@ -1057,7 +1058,8 @@ pub mod IDirectSound {
             refills: 0,
             ahead: 0.0,
             trace: Trace::default(),
-            written: Written::default(),
+            // The same samples: what was written to the original (and its hash).
+            written: original.written,
             plays_total: 0,
             created_ms: host::vclock::elapsed_ns() / 1_000_000,
         };
@@ -1169,8 +1171,10 @@ pub mod IDirectSoundBuffer {
         if let Some(buffer) = state.buffers.remove(&this) {
             if crate::bot::on() {
                 let mut released = RELEASED.lock().unwrap();
-                if released.len() < 256 {
-                    released.push(buffer_json(this, &buffer, true));
+                if released.0.len() < 256 {
+                    released.0.push(buffer_json(this, &buffer, true));
+                } else {
+                    released.1 += 1;
                 }
             }
             if tracing() && buffer.size > 32 {
@@ -1429,8 +1433,12 @@ pub mod IDirectSoundBuffer {
             let mut state = lock();
             if let Some(b) = state.buffers.get_mut(&this) {
                 for (p, n) in [(pvAudioPtr1, dwAudioBytes1), (pvAudioPtr2, dwAudioBytes2)] {
-                    if p != 0 {
-                        let data = &ctx.memory[p..][..n as usize];
+                    // The second region is often unused (pointer left as anything, length 0);
+                    // the program's pointers are only read when in range.
+                    let mem = &ctx.memory.bytes[..];
+                    let (p, n) = (p as usize, n as usize);
+                    if p != 0 && n != 0 && p.checked_add(n).is_some_and(|e| e <= mem.len()) {
+                        let data = &mem[p..][..n];
                         b.trace.unlocked_nonzero += data
                             .chunks_exact(2)
                             .filter(|c| c[0] != 0 || c[1] != 0)

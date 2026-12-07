@@ -218,42 +218,77 @@ impl Scan {
 
 static SCAN: Mutex<Option<Scan>> = Mutex::new(None);
 
-/// Per guest thread (by id, the first `CALL_SLOTS`): its last winapi call (the dllexport
-/// wrapper's name static), where it was called from, whether the thread is inside it, how many
-/// calls it made and the virtual time of the last one. Atomics, written by the thread itself:
-/// one relaxed store each per call, only with the bots on.
+/// Per guest thread (slot `id % CALL_SLOTS`, taken over by the thread that uses it): the
+/// winapi builtins it is inside, outermost first (a builtin that calls back into the guest, as
+/// DialogBox into a window procedure, nests the callback's calls), its last call, how many it
+/// made and the virtual time of the last one. Atomics written by the thread itself, only with
+/// the bots on; `threads` reads them between steps.
 const CALL_SLOTS: usize = 1024;
+/// Nested builtins kept per thread (deeper ones only count in `depth`).
+const CALL_STACK: usize = 6;
 struct CallSlot {
+    /// The guest thread id using this slot + 1 (0: unused).
+    owner: std::sync::atomic::AtomicU32,
     /// The thread's exit code + 1 once it ended (0: running), from kernel32's thread_ended
     /// (its handle object may be gone by the time `threads` asks).
     ended: AtomicU64,
+    /// Builtins the thread is inside now.
+    depth: std::sync::atomic::AtomicU32,
+    /// Per depth: the builtin (address of its name static) and its x86 caller.
+    stack: [AtomicUsize; CALL_STACK],
+    stack_ret: [std::sync::atomic::AtomicU32; CALL_STACK],
+    /// The last call (it may have returned).
     name: AtomicUsize,
     ret: std::sync::atomic::AtomicU32,
-    inside: AtomicBool,
     calls: AtomicU64,
     vms: AtomicU64,
 }
 static CALLS: [CallSlot; CALL_SLOTS] = [const {
     CallSlot {
+        owner: std::sync::atomic::AtomicU32::new(0),
         ended: AtomicU64::new(0),
+        depth: std::sync::atomic::AtomicU32::new(0),
+        stack: [const { AtomicUsize::new(0) }; CALL_STACK],
+        stack_ret: [const { std::sync::atomic::AtomicU32::new(0) }; CALL_STACK],
         name: AtomicUsize::new(0),
         ret: std::sync::atomic::AtomicU32::new(0),
-        inside: AtomicBool::new(false),
         calls: AtomicU64::new(0),
         vms: AtomicU64::new(0),
     }
 }; CALL_SLOTS];
+/// Threads that took over a slot whose previous thread had not ended (its report is lost).
+static SLOT_CLASHES: AtomicU64 = AtomicU64::new(0);
+
+/// Thread `thread`'s slot, taking it over if another thread had it.
+#[inline]
+fn slot(thread: u32) -> &'static CallSlot {
+    let s = &CALLS[thread as usize % CALL_SLOTS];
+    let owner = s.owner.load(Ordering::Relaxed);
+    if owner != thread + 1 {
+        if owner != 0 && s.ended.load(Ordering::Relaxed) == 0 {
+            SLOT_CLASHES.fetch_add(1, Ordering::Relaxed);
+        }
+        s.owner.store(thread + 1, Ordering::Relaxed);
+        s.ended.store(0, Ordering::Relaxed);
+        s.depth.store(0, Ordering::Relaxed);
+        s.name.store(0, Ordering::Relaxed);
+        s.calls.store(0, Ordering::Relaxed);
+    }
+    s
+}
 
 /// A winapi builtin is called (win32-derive's wrapper, with the bots on).
 #[inline]
 pub fn note_call(thread: u32, name: &'static &'static str, ret: u32) {
-    let Some(s) = CALLS.get(thread as usize) else {
-        return;
-    };
-    s.name
-        .store(name as *const &str as usize, Ordering::Relaxed);
+    let s = slot(thread);
+    let name = name as *const &str as usize;
+    let d = s.depth.fetch_add(1, Ordering::Relaxed) as usize;
+    if d < CALL_STACK {
+        s.stack[d].store(name, Ordering::Relaxed);
+        s.stack_ret[d].store(ret, Ordering::Relaxed);
+    }
+    s.name.store(name, Ordering::Relaxed);
     s.ret.store(ret, Ordering::Relaxed);
-    s.inside.store(true, Ordering::Relaxed);
     s.calls.fetch_add(1, Ordering::Relaxed);
     s.vms
         .store(host::vclock::elapsed_ns() / 1_000_000, Ordering::Relaxed);
@@ -261,20 +296,34 @@ pub fn note_call(thread: u32, name: &'static &'static str, ret: u32) {
 
 /// A guest thread ended (kernel32 thread_ended).
 pub fn note_exit(thread: u32, code: u32) {
-    if let Some(s) = CALLS.get(thread as usize) {
-        s.ended.store(code as u64 + 1, Ordering::Relaxed);
+    if !on() {
+        return;
     }
+    let s = slot(thread);
+    s.ended.store(code as u64 + 1, Ordering::Relaxed);
+    s.depth.store(0, Ordering::Relaxed);
 }
 
 /// The builtin `note_call` noted returned.
 #[inline]
 pub fn note_return(thread: u32) {
-    if let Some(s) = CALLS.get(thread as usize) {
-        s.inside.store(false, Ordering::Relaxed);
+    let s = slot(thread);
+    let d = s.depth.load(Ordering::Relaxed);
+    s.depth.store(d.saturating_sub(1), Ordering::Relaxed);
+}
+
+/// A builtin's name from the address `note_call` stored.
+fn call_name(p: usize) -> &'static str {
+    if p == 0 {
+        ""
+    } else {
+        // Safety: `note_call` stores the address of a `&'static str` static.
+        unsafe { *(p as *const &'static str) }
     }
 }
 
-/// `threads`: `{"threads":[{"id","call","ret","inside","calls","vms","state"}..]}`.
+/// `threads`: `{"threads":[{"id","state","depth","stack":[[call,ret]..],"call","ret","calls",
+/// "vms"}..],"slot_clashes":n}`; `stack` is outermost first.
 fn threads_json() -> String {
     // kernel32's thread objects: ended (exit code) and suspend counts.
     let mut known: HashMap<u32, (Option<u32>, u32)> = HashMap::new();
@@ -284,36 +333,58 @@ fn threads_json() -> String {
         }
     }
     let mut items = Vec::new();
-    for (id, s) in CALLS.iter().enumerate() {
-        let calls = s.calls.load(Ordering::Relaxed);
-        let obj = known.get(&(id as u32)).copied();
-        if calls == 0 && obj.is_none() {
+    for s in CALLS.iter() {
+        let owner = s.owner.load(Ordering::Relaxed);
+        if owner == 0 {
             continue;
         }
-        let p = s.name.load(Ordering::Relaxed);
-        // Safety: `note_call` stores the address of a `&'static str` static.
-        let name = if p == 0 {
-            ""
-        } else {
-            unsafe { *(p as *const &'static str) }
-        };
-        let inside = s.inside.load(Ordering::Relaxed);
+        let id = owner - 1;
+        let obj = known.remove(&id);
+        let depth = s.depth.load(Ordering::Relaxed);
         let ended = s.ended.load(Ordering::Relaxed);
         let state = match obj {
             _ if ended > 0 => format!("ended {}", ended - 1),
             Some((Some(code), _)) => format!("ended {code}"),
             Some((None, n)) if n > 0 => format!("suspended {n}"),
-            _ if inside => "in call".to_string(),
+            _ if depth > 0 => "in call".to_string(),
             _ => "guest code".to_string(),
         };
+        let stack: Vec<String> = (0..(depth as usize).min(CALL_STACK))
+            .map(|d| {
+                format!(
+                    "[{},{}]",
+                    crate::crash::json_str(call_name(s.stack[d].load(Ordering::Relaxed)), 200),
+                    s.stack_ret[d].load(Ordering::Relaxed)
+                )
+            })
+            .collect();
         items.push(format!(
-            "{{\"id\":{id},\"call\":{},\"ret\":{},\"inside\":{inside},\"calls\":{calls},\"vms\":{},\"state\":\"{state}\"}}",
-            crate::crash::json_str(name, 200),
+            "{{\"id\":{id},\"state\":\"{state}\",\"depth\":{depth},\"stack\":[{}],\"call\":{},\"ret\":{},\"calls\":{},\"vms\":{}}}",
+            stack.join(","),
+            crate::crash::json_str(call_name(s.name.load(Ordering::Relaxed)), 200),
             s.ret.load(Ordering::Relaxed),
+            s.calls.load(Ordering::Relaxed),
             s.vms.load(Ordering::Relaxed)
         ));
     }
-    format!("{{\"threads\":[{}]}}", items.join(","))
+    // Threads kernel32 knows that never called a builtin.
+    let mut rest: Vec<_> = known.into_iter().collect();
+    rest.sort();
+    for (id, (code, n)) in rest {
+        let state = match (code, n) {
+            (Some(c), _) => format!("ended {c}"),
+            (None, n) if n > 0 => format!("suspended {n}"),
+            _ => "guest code".to_string(),
+        };
+        items.push(format!(
+            "{{\"id\":{id},\"state\":\"{state}\",\"depth\":0,\"stack\":[],\"call\":\"\",\"ret\":0,\"calls\":0,\"vms\":0}}"
+        ));
+    }
+    format!(
+        "{{\"threads\":[{}],\"slot_clashes\":{}}}",
+        items.join(","),
+        SLOT_CLASHES.load(Ordering::Relaxed)
+    )
 }
 /// The coverage arrays (runtime::coverage_modules), in the order hello lists them.
 static MODULES: std::sync::OnceLock<Vec<runtime::CoverageModule>> = std::sync::OnceLock::new();
