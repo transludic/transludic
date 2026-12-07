@@ -167,6 +167,20 @@ fn get_message_gets_wm_timer() {
     );
 }
 
+/// DispatchMessage of a thread message (hwnd 0, as PostThreadMessage queues), with no window
+/// class registered: nothing to call, 0 (it panicked unwrapping the missing class).
+#[test]
+fn dispatch_thread_message() {
+    in_own_process(concat!(module_path!(), "::dispatch_thread_message"), || {
+        use crate::user32::DispatchMessageW;
+        let mut ctx = context();
+        let msg_at = 0x2000;
+        ctx.memory
+            .write::<[u32; 7]>(msg_at, [0, 0x400, 1, 2, 0, 0, 0]);
+        assert_eq!(DispatchMessageW(&mut ctx, crate::Ptr::new(msg_at)), 0);
+    });
+}
+
 /// Host mouse motion at the i32 extremes: the motion beyond the window's edge is computed
 /// wrapping, not overflowing.
 #[test]

@@ -568,15 +568,28 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
         );
         return 0;
     }
-    let ret = if state().windows.borrow().windows.contains_key(&hwnd) {
+    // A thread message (no window) has no procedure to go to: 0 (the yield below still runs).
+    // Wine: dlls/user32/message.c dispatch_message → win32u init_window_call_params (fails for
+    // a handle that isn't a window of this thread, and the message isn't delivered).
+    let wndclass = state()
+        .wndclass
+        .borrow()
+        .as_ref()
+        .map(|c| c.wndproc.clone());
+    let ret = if hwnd == 0 {
+        0
+    } else if state().windows.borrow().windows.contains_key(&hwnd) {
         super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
-    } else {
-        let wndproc = state().wndclass.borrow().as_ref().unwrap().wndproc.clone();
+    } else if let Some(wndproc) = wndclass {
+        // (An unknown window goes to the registered class's procedure, as it did before.)
         // WNDPROC
         ctx.call_guest(
             wndproc,
             &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
         );
+        0
+    } else {
+        log::warn!("DispatchMessage to {hwnd:#x}: no window and no window class: dropped");
         0
     };
     // A message loop that always has a message to dispatch never reaches PeekMessage's own
