@@ -1365,6 +1365,12 @@ pub fn Direct3DCreate9(ctx: &mut Context, SDKVersion: u32) -> u32 {
     d3d
 }
 
+/// DebugSetMute: silences the debug runtime's output; there is none, so nothing to do, as in
+/// Wine. (A no-op by design, not a stub: Wine's does exactly this.)
+// Wine: dlls/d3d9/d3d9_main.c DebugSetMute ("nothing to do")
+#[win32_derive::dllexport]
+pub fn DebugSetMute(_ctx: &mut Context) {}
+
 /// Direct3DCreate9Ex: no IDirect3D9Ex (its device, swap chain and Ex methods aren't
 /// implemented), so the factory answers as Windows and Wine do where Direct3D 9Ex isn't
 /// available: D3DERR_NOTAVAILABLE and no object. Programs (and Wine's d3d9ex tests) then fall

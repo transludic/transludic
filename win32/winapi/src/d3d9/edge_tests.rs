@@ -286,3 +286,13 @@ fn direct3dcreate9ex_not_available() {
     assert_eq!(Direct3DCreate9Ex(&mut ctx, 32, out), 0x8876_086a);
     assert_eq!(ctx.memory.read::<u32>(out), 0);
 }
+
+/// DebugSetMute exists and does nothing (Wine's d3d9.spec exports it; d3d9_main.c's body is
+/// empty): callable with no arguments and no effect on the stack it doesn't take.
+#[test]
+fn debug_set_mute_is_a_no_op() {
+    let mut ctx = context();
+    let esp = ctx.cpu.regs.esp;
+    DebugSetMute(&mut ctx);
+    assert_eq!(ctx.cpu.regs.esp, esp);
+}
