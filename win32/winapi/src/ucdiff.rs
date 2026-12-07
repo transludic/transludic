@@ -39,6 +39,7 @@ const STUB_EDX: u32 = 0x5cd0_0000;
 const STACK_SIZE: u32 = 0x10_0000;
 
 /// What the harness needs in the child (set before the fork).
+#[derive(Default)]
 struct Env {
     /// stub table: target -> (bytes popped besides the return address, float result, x87
     /// values popped first: the C runtime's _CI* helpers take theirs on the x87 stack)
@@ -57,9 +58,15 @@ struct Env {
 
 static mut ENV: Option<Env> = None;
 
+/// The harness's Env: set by run/snap before any case runs (an empty one otherwise, which stubs
+/// every call as unknown).
 #[allow(static_mut_refs)]
 fn env() -> &'static Env {
-    unsafe { ENV.as_ref().unwrap() }
+    static EMPTY: std::sync::OnceLock<Env> = std::sync::OnceLock::new();
+    match unsafe { ENV.as_ref() } {
+        Some(e) => e,
+        None => EMPTY.get_or_init(Env::default),
+    }
 }
 
 /// A call out of the function, in order.
@@ -83,7 +90,7 @@ pub fn active() -> bool {
 /// Stub `n`: builtin number n of the program, called directly (call_builtin_at pushed a marker
 /// return address, which the stub pops as the builtin would).
 fn bstub<const N: usize>(ctx: &mut Context) -> Cont {
-    let addr = env().builtins[N];
+    let addr = env().builtins.get(N).copied().unwrap_or(0);
     stub(ctx, addr, false);
     Cont(Context::return_from_x86, 0)
 }
@@ -158,8 +165,8 @@ fn stub(ctx: &mut Context, target: u32, guest_ret: bool) -> u32 {
     let r = &mut ctx.cpu.regs;
     let esp = r.esp;
     let mut args = [0u32; 6];
-    for (k, a) in args.iter_mut().enumerate() {
-        *a = ctx.memory.read::<u32>(esp.wrapping_add(4 + 4 * k as u32));
+    for (a, off) in args.iter_mut().zip((4u32..).step_by(4)) {
+        *a = ctx.memory.read::<u32>(esp.wrapping_add(off));
     }
     let (pop, fret, fpop, unknown) = match e.stubs.get(&target) {
         Some(&(p, f, k)) => (p, f, k, false),
@@ -174,13 +181,15 @@ fn stub(ctx: &mut Context, target: u32, guest_ret: bool) -> u32 {
             args,
             unknown_pop: unknown,
         });
-        EV0.with(|c| c.get()) + ev.len() as u32 - 1
+        EV0.with(|c| c.get())
+            .wrapping_add(ev.len() as u32)
+            .wrapping_sub(1)
     });
     let ret = ctx.memory.read::<u32>(esp);
     let r = &mut ctx.cpu.regs;
-    r.esp = esp.wrapping_add(4 + pop);
-    r.eax = e.stub_heap + (n % 256) * 0x1000;
-    r.edx = STUB_EDX + 16 * n;
+    r.esp = esp.wrapping_add(4).wrapping_add(pop);
+    r.eax = e.stub_heap.wrapping_add((n & 0xff).wrapping_shl(12));
+    r.edx = STUB_EDX.wrapping_add(n.wrapping_mul(16));
     // The x87: what the translation's static plan assumes for this call, if it has one (the
     // return address's `x` line in funcs.map), else the target's own effect.
     let site = if guest_ret {
@@ -189,8 +198,10 @@ fn stub(ctx: &mut Context, target: u32, guest_ret: bool) -> u32 {
         ctx.cpu.regs.eip_context
     };
     let (fpop, fpush) = match e.x87_sites.get(&site) {
-        Some(&d) if d + fpop as i32 >= 0 => (fpop, (d + fpop as i32) as u32),
-        Some(&d) => ((-d) as u32, 0),
+        Some(&d) => match d.saturating_add(fpop as i32) {
+            net if net >= 0 => (fpop, net as u32),
+            _ => (d.unsigned_abs(), 0),
+        },
         None => (fpop, fret as u32),
     };
     for _ in 0..fpop {
@@ -226,8 +237,14 @@ fn hex(s: &str) -> u64 {
 }
 
 fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap_or(0))
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|p| {
+            std::str::from_utf8(p)
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .unwrap_or(0)
+        })
         .collect()
 }
 
@@ -236,40 +253,43 @@ fn parse_cases(text: &str) -> Vec<Case> {
     let mut c = Case::default();
     for line in text.lines() {
         let w: Vec<&str> = line.split_whitespace().collect();
+        // A missing field reads as 0 (a malformed line makes a wrong case, not a crash).
+        let at = |i: usize| w.get(i).copied().unwrap_or("0");
+        let rest = w.get(1..).unwrap_or(&[]);
         match w.first().copied() {
             Some("case") => {
                 c = Case {
-                    id: w[1].to_string(),
-                    pc: hex(w[2]) as u32,
-                    group: hex(w[3]) as u32,
-                    ev0: w.get(4).map_or(0, |v| hex(v) as u32),
+                    id: at(1).to_string(),
+                    pc: hex(at(2)) as u32,
+                    group: hex(at(3)) as u32,
+                    ev0: hex(at(4)) as u32,
                     cw: 0x27f,
                     ..Default::default()
                 }
             }
             Some("r") => {
-                for k in 0..8 {
-                    c.regs[k] = hex(w[1 + k]) as u32;
+                for (r, v) in c.regs.iter_mut().zip(rest) {
+                    *r = hex(v) as u32;
                 }
-                c.eflags = hex(w[9]) as u32;
+                c.eflags = hex(at(9)) as u32;
             }
             Some("f") => {
-                c.cw = hex(w[1]) as u16;
-                c.fpu = w[2..].iter().map(|v| hex(v)).collect();
+                c.cw = hex(at(1)) as u16;
+                c.fpu = w.get(2..).unwrap_or(&[]).iter().map(|v| hex(v)).collect();
             }
             Some("x") => {
-                for k in 0..8 {
-                    c.xmm[k] = u128::from_str_radix(w[1 + k], 16).unwrap_or(0);
+                for (x, v) in c.xmm.iter_mut().zip(rest) {
+                    *x = u128::from_str_radix(v, 16).unwrap_or(0);
                 }
             }
             Some("mm") => {
                 let mut mm = [0u64; 8];
-                for (k, v) in mm.iter_mut().enumerate() {
-                    *v = w.get(1 + k).map_or(0, |v| hex(v));
+                for (m, v) in mm.iter_mut().zip(rest) {
+                    *m = hex(v);
                 }
                 c.mm = Some(mm);
             }
-            Some("m") => c.mem.push((hex(w[1]) as u32, unhex(w[2]))),
+            Some("m") => c.mem.push((hex(at(1)) as u32, unhex(at(2)))),
             Some("end") => cases.push(std::mem::take(&mut c)),
             _ => {}
         }
@@ -283,7 +303,7 @@ fn write_all(fd: i32, mut b: &[u8]) {
         if n <= 0 {
             return;
         }
-        b = &b[n as usize..];
+        b = b.get(n as usize..).unwrap_or(&[]);
     }
 }
 
@@ -302,7 +322,7 @@ extern "C" fn on_fault_info(sig: i32, info: *mut libc::siginfo_t, _uctx: *mut li
     let known = sig == libc::SIGSEGV || sig == libc::SIGBUS;
     fault_exit(
         at.wrapping_sub(base),
-        known && at >= base && at - base < 1 << 33,
+        known && at >= base && at.wrapping_sub(base) < 1 << 33,
     );
 }
 
@@ -310,13 +330,17 @@ fn fault_exit(addr: usize, known: bool) {
     unsafe {
         let mut msg = *b"\nstop fault 0000000000\n";
         let n = if known {
-            for k in 0..10 {
-                let d = ((addr >> (4 * (9 - k))) & 15) as u8;
-                msg[13 + k] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            // The 10 hex digits after "stop fault ", most significant first.
+            for (k, slot) in msg.iter_mut().skip(13).take(10).enumerate() {
+                let shift = 36usize.wrapping_sub(k.wrapping_mul(4));
+                let d = addr.wrapping_shr(shift as u32) & 15;
+                *slot = b"0123456789abcdef".get(d).copied().unwrap_or(b'?');
             }
             msg.len()
         } else {
-            msg[12] = b'\n';
+            if let Some(m) = msg.get_mut(12) {
+                *m = b'\n';
+            }
             13
         };
         libc::write(CHILD_FD, msg.as_ptr().cast(), n);
@@ -343,7 +367,9 @@ fn run_case(ctx: &mut Context, c: &Case, fd: i32, guest_len: usize) {
     EV0.set(c.ev0);
     for (addr, bytes) in &c.mem {
         let a = *addr as usize;
-        ctx.memory.bytes[a..a + bytes.len()].copy_from_slice(bytes);
+        // (A patch past guest memory is dropped; the case then differs, not the harness.)
+        let dst = ctx.memory.bytes.get_mut(a..).unwrap_or_default();
+        dst.iter_mut().zip(bytes).for_each(|(d, s)| *d = *s);
     }
     let r = &mut ctx.cpu.regs;
     [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi] = c.regs;
@@ -383,7 +409,7 @@ fn run_case(ctx: &mut Context, c: &Case, fd: i32, guest_len: usize) {
     );
     let f = &ctx.cpu.fpu;
     let _ = write!(out, "f {:x}", f.control);
-    for k in 0..(8 - f.st_top.min(8)) {
+    for k in 0..8usize.saturating_sub(f.st_top) {
         let _ = write!(out, " {:x}", f.get(k).to_bits());
     }
     out.push('\n');
@@ -403,7 +429,7 @@ fn run_case(ctx: &mut Context, c: &Case, fd: i32, guest_len: usize) {
     }
     EVENTS.with(|ev| {
         for (k, e) in ev.borrow().iter().enumerate() {
-            let n = c.ev0 as usize + k;
+            let n = (c.ev0 as usize).wrapping_add(k);
             let _ = write!(
                 out,
                 "e {n} {:x} {:x} {:x} {:x} {:x}",
@@ -432,9 +458,14 @@ fn prepare(ctx: &mut Context) {
     let table: Vec<(u32, ContFn)> = ctx
         .blocks
         .iter()
-        .map(|&(a, f)| match e.builtins.iter().position(|&b| b == a) {
-            Some(n) => (a, STUBS[n >> 8][(n >> 4) & 15][n & 15]),
-            None => (a, f),
+        .map(|&(a, f)| {
+            let stub = e.builtins.iter().position(|&b| b == a).and_then(|n| {
+                STUBS
+                    .get(n >> 8)
+                    .and_then(|p| p.get((n >> 4) & 15))
+                    .and_then(|r| r.get(n & 15))
+            });
+            (a, stub.copied().unwrap_or(f))
         })
         .collect();
     ctx.blocks = Box::leak(table.into_boxed_slice());
@@ -450,23 +481,32 @@ fn prepare(ctx: &mut Context) {
 /// Whether the return address on the stack follows a call (direct to `a`, or indirect): the
 /// depth bound refused a call, rather than code jumping to `a`.
 fn called(ctx: &Context, a: u32) -> bool {
-    let esp = ctx.cpu.regs.esp as usize;
     let mem = &ctx.memory.bytes;
-    if esp + 4 > mem.len() {
+    let word = |at: usize| -> Option<u32> {
+        let b = mem.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes([
+            *b.first()?,
+            *b.get(1)?,
+            *b.get(2)?,
+            *b.get(3)?,
+        ]))
+    };
+    let Some(ret) = word(ctx.cpu.regs.esp as usize) else {
         return false;
-    }
-    let ret = u32::from_le_bytes(mem[esp..esp + 4].try_into().unwrap()) as usize;
-    if ret < 7 || ret > mem.len() {
-        return false;
-    }
-    let b = |k: usize| mem[ret - k];
-    let direct = b(5) == 0xe8
-        && (ret as u32).wrapping_add(u32::from_le_bytes(mem[ret - 4..ret].try_into().unwrap()))
-            == a;
+    };
+    // The byte k before the return address (0 when there is none).
+    let b = |k: u32| {
+        ret.checked_sub(k)
+            .and_then(|at| mem.get(at as usize))
+            .copied()
+            .unwrap_or(0)
+    };
+    let rel = ret.checked_sub(4).and_then(|at| word(at as usize));
+    let direct = b(5) == 0xe8 && rel.is_some_and(|rel| ret.wrapping_add(rel) == a);
     // ff /2 with a modrm and 0, 1, 4 or 5 bytes after it (sib, disp8, disp32).
-    let indirect = [2usize, 3, 4, 6, 7]
+    let indirect = [(2u32, 1u32), (3, 2), (4, 3), (6, 5), (7, 6)]
         .iter()
-        .any(|&k| b(k) == 0xff && (b(k - 1) >> 3) & 7 == 2);
+        .any(|&(k, m)| b(k) == 0xff && (b(m) >> 3) & 7 == 2);
     direct || indirect
 }
 
@@ -558,22 +598,30 @@ fn dirty_pages(ctx: &Context, fd: i32, guest_len: usize) -> bool {
     let first = base >> 12;
     let pages = guest_len.div_ceil(4096);
     let mut buf = vec![0u8; 8 * 4096];
-    let mut k = 0;
+    let mut k = 0usize;
     while k < pages {
-        let n = (pages - k).min(4096);
-        if pm.seek(SeekFrom::Start(((first + k) * 8) as u64)).is_err()
-            || pm.read_exact(&mut buf[..8 * n]).is_err()
-        {
+        let n = pages.saturating_sub(k).min(4096);
+        let Some(chunk) = buf.get_mut(..n.saturating_mul(8)) else {
+            break;
+        };
+        let at = first.saturating_add(k).saturating_mul(8) as u64;
+        if pm.seek(SeekFrom::Start(at)).is_err() || pm.read_exact(chunk).is_err() {
             break;
         }
-        for j in 0..n {
-            let v = u64::from_le_bytes(buf[8 * j..8 * j + 8].try_into().unwrap());
+        for (j, e) in chunk.chunks_exact(8).enumerate() {
+            let v = e
+                .iter()
+                .rev()
+                .fold(0u64, |v, &b| v.wrapping_shl(8) | b as u64);
             if v >> 55 & 1 == 1 {
                 // A host page of the guest memory: its guest address (the base is page aligned
                 // or not; take the whole host page clipped to the guest).
-                let host = (first + k + j) << 12;
+                let host = first.saturating_add(k).saturating_add(j).wrapping_shl(12);
                 let lo = host.saturating_sub(base);
-                let hi = (host + 4096 - base).min(guest_len);
+                let hi = host
+                    .saturating_add(4096)
+                    .saturating_sub(base)
+                    .min(guest_len);
                 if lo >= hi {
                     continue;
                 }
@@ -583,11 +631,11 @@ fn dirty_pages(ctx: &Context, fd: i32, guest_len: usize) -> bool {
                 dirty.push((lo, hi));
             }
         }
-        k += n;
+        k = k.saturating_add(n);
     }
     for (lo, hi) in dirty {
         let mut line = format!("p {lo:x} ");
-        for b in &ctx.memory.bytes[lo..hi] {
+        for b in ctx.memory.bytes.get(lo..hi).unwrap_or(&[]) {
             line.push_str(&format!("{b:02x}"));
         }
         line.push('\n');
@@ -614,7 +662,7 @@ fn in_child(ctx: &mut Context, c: &Case, guest_len: usize) -> String {
         if n <= 0 {
             break;
         }
-        out.extend_from_slice(&buf[..n as usize]);
+        out.extend_from_slice(buf.get(..n as usize).unwrap_or(&[]));
     }
     unsafe {
         libc::close(fds[0]);
@@ -638,30 +686,39 @@ fn diff_pages(ctx: &Context, c: &Case, report: &str, out: &mut String) {
         };
         let lo = hex(addr) as usize;
         let after = unhex(bytes);
-        let mut before = ctx.memory.bytes[lo..lo + after.len()].to_vec();
+        let end = lo.saturating_add(after.len());
+        let Some(mem) = ctx.memory.bytes.get(lo..end) else {
+            continue;
+        };
+        // The case's starting memory over this page: the image, then the case's patches.
+        let mut before = mem.to_vec();
         for (a, b) in &c.mem {
-            let (a, end) = (*a as usize, *a as usize + b.len());
-            let (s, e) = (a.max(lo), end.min(lo + before.len()));
-            if s < e {
-                before[s - lo..e - lo].copy_from_slice(&b[s - a..e - a]);
+            let a = *a as usize;
+            for (off, &v) in b.iter().enumerate() {
+                let at = a.saturating_add(off);
+                if let Some(slot) = at.checked_sub(lo).and_then(|i| before.get_mut(i)) {
+                    *slot = v;
+                }
             }
         }
-        let mut i = 0;
-        while i < after.len() {
-            if after[i] == before[i] {
-                i += 1;
-                continue;
+        // Runs of changed bytes: `w <addr> <hex>`.
+        let mut run: Option<usize> = None;
+        for (i, (&x, &y)) in after.iter().zip(&before).chain([(&0, &0)]).enumerate() {
+            let changed = i < after.len() && x != y;
+            match (changed, run) {
+                (true, None) => {
+                    let _ = write!(out, "w {:x} ", lo.saturating_add(i));
+                    run = Some(i);
+                }
+                (false, Some(_)) => {
+                    out.push('\n');
+                    run = None;
+                }
+                _ => {}
             }
-            let mut j = i;
-            while j < after.len() && after[j] != before[j] {
-                j += 1;
+            if changed {
+                let _ = write!(out, "{x:02x}");
             }
-            let _ = write!(out, "w {:x} ", lo + i);
-            for b in &after[i..j] {
-                let _ = write!(out, "{b:02x}");
-            }
-            out.push('\n');
-            i = j;
         }
     }
 }
@@ -671,9 +728,11 @@ fn load_env(dir: &str, ctx: &Context, stub_heap: u32) -> Env {
     if let Ok(t) = std::fs::read_to_string(format!("{dir}/stubs.txt")) {
         for l in t.lines() {
             let w: Vec<&str> = l.split_whitespace().collect();
-            if w.len() >= 3 && !l.starts_with('#') {
-                let fpop = w.get(3).map_or(0, |v| hex(v) as u32);
-                stubs.insert(hex(w[0]) as u32, (hex(w[1]) as u32, w[2] == "1", fpop));
+            if let [addr, pop, fret, rest @ ..] = w.as_slice() {
+                if !l.starts_with('#') {
+                    let fpop = rest.first().map_or(0, |v| hex(v) as u32);
+                    stubs.insert(hex(addr) as u32, (hex(pop) as u32, *fret == "1", fpop));
+                }
             }
         }
     }
@@ -684,18 +743,19 @@ fn load_env(dir: &str, ctx: &Context, stub_heap: u32) -> Env {
         let mut group = 0;
         for l in t.lines() {
             let w: Vec<&str> = l.split_whitespace().collect();
+            let at = |i: usize| w.get(i).copied().unwrap_or("0");
             match w.first().copied() {
                 Some("F") => {
-                    group = hex(w[2]) as u32;
+                    group = hex(at(2)) as u32;
                     if w.get(5) == Some(&"1") {
                         calls.insert(group);
                     }
                 }
-                Some("x") if w.len() >= 3 => {
-                    x87_sites.insert(hex(w[1]) as u32, w[2].parse().unwrap_or(0));
+                Some("x") => {
+                    x87_sites.insert(hex(at(1)) as u32, at(2).parse().unwrap_or(0));
                 }
                 Some("b") => {
-                    let g = groups.entry(hex(w[1]) as u32).or_default();
+                    let g = groups.entry(hex(at(1)) as u32).or_default();
                     if !g.contains(&group) {
                         g.push(group);
                     }
@@ -725,7 +785,16 @@ fn load_env(dir: &str, ctx: &Context, stub_heap: u32) -> Env {
 
 /// Run the harness (see the module comment) and exit.
 pub fn run(ctx: &mut Context) -> ! {
-    let dir = std::env::var("THESEUS_UCDIFF").unwrap();
+    let dir = std::env::var("THESEUS_UCDIFF").unwrap_or_else(|_| ".".into());
+    let create = |name: &str| -> std::fs::File {
+        match std::fs::File::create(format!("{dir}/{name}")) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("ucdiff: can't write {dir}/{name}: {e}");
+                std::process::exit(2);
+            }
+        }
+    };
     let (stack, heap) = {
         let mut m = crate::kernel32::mappings();
         (
@@ -737,9 +806,8 @@ pub fn run(ctx: &mut Context) -> ! {
     // The image: every mapping's bytes.
     {
         let maps = crate::kernel32::mappings().vec().clone();
-        let mut txt = std::fs::File::create(format!("{dir}/image.txt")).unwrap();
-        let mut bin =
-            std::io::BufWriter::new(std::fs::File::create(format!("{dir}/image.bin")).unwrap());
+        let mut txt = create("image.txt");
+        let mut bin = std::io::BufWriter::new(create("image.bin"));
         let _ = writeln!(txt, "guest_size {guest_len:x}");
         let _ = writeln!(txt, "fs_base {:x}", ctx.cpu.regs.fs_base);
         let _ = writeln!(txt, "stack {stack:x} {STACK_SIZE:x}");
@@ -750,16 +818,15 @@ pub fn run(ctx: &mut Context) -> ! {
         let mut off = 0u64;
         for m in &maps {
             let (a, s) = (m.addr as usize, m.size as usize);
-            if a + s > guest_len {
-                continue;
-            }
-            let bytes = &ctx.memory.bytes[a..a + s];
+            let Some(bytes) = ctx.memory.bytes.get(a..a.saturating_add(s)) else {
+                continue; // past guest memory
+            };
             if bytes.iter().all(|&b| b == 0) {
                 continue;
             }
             let _ = writeln!(txt, "map {a:x} {s:x} {off:x} {}", m.desc.replace(' ', "_"));
             let _ = bin.write_all(bytes);
-            off += s as u64;
+            off = off.wrapping_add(s as u64);
         }
         for &(a, _) in ctx.blocks.iter() {
             let _ = writeln!(txt, "builtin {a:x}");
@@ -772,8 +839,7 @@ pub fn run(ctx: &mut Context) -> ! {
         std::process::exit(0);
     };
     let cases = parse_cases(&text);
-    let mut res =
-        std::io::BufWriter::new(std::fs::File::create(format!("{dir}/results.txt")).unwrap());
+    let mut res = std::io::BufWriter::new(create("results.txt"));
     let t0 = std::time::Instant::now();
     for c in &cases {
         let report = in_child(ctx, c, guest_len);
@@ -845,17 +911,28 @@ extern "C" fn on_touch(_sig: i32, info: *mut libc::siginfo_t, _uctx: *mut libc::
         let at = (*info).si_addr() as usize;
         let (base, len) = (TOUCH_BASE, TOUCH_LEN);
         let page = at & !0xfff;
-        if at < base || at >= base + len || TOUCH_N >= TOUCH_MAX {
+        let n = TOUCH_N;
+        #[allow(static_mut_refs)]
+        let Some(slot) = TOUCH_ADDR.get_mut(n) else {
+            on_fault(0); // more pages than TOUCH_MAX: the sample is dropped
+            return;
+        };
+        if at < base || at.wrapping_sub(base) >= len {
             on_fault(0);
+            return;
         }
         libc::mprotect(
             page as *mut libc::c_void,
             4096,
             libc::PROT_READ | libc::PROT_WRITE,
         );
-        std::ptr::copy_nonoverlapping(page as *const u8, TOUCH_BUF.add(TOUCH_N * 4096), 4096);
-        TOUCH_ADDR[TOUCH_N] = page;
-        TOUCH_N += 1;
+        std::ptr::copy_nonoverlapping(
+            page as *const u8,
+            TOUCH_BUF.wrapping_add(n.wrapping_shl(12)),
+            4096,
+        );
+        *slot = page;
+        TOUCH_N = n.wrapping_add(1);
     }
 }
 
@@ -865,7 +942,7 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
     static TAKEN: AtomicU32 = AtomicU32::new(0);
     static SITES: std::sync::Mutex<Option<HashMap<u32, u32>>> = std::sync::Mutex::new(None);
     let Some(cfg) = SNAP_CFG.get() else { return };
-    if CALLS.fetch_add(1, Relaxed) % cfg.every != 0 {
+    if CALLS.fetch_add(1, Relaxed).checked_rem(cfg.every) != Some(0) {
         return;
     }
     if TAKEN.load(Relaxed) >= cfg.total {
@@ -881,12 +958,14 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
         return;
     }
     {
-        let mut sites = SITES.lock().unwrap();
+        let Ok(mut sites) = SITES.lock() else {
+            return;
+        };
         let n = sites.get_or_insert_with(HashMap::new).entry(r).or_insert(0);
         if *n >= cfg.per_site {
             return;
         }
-        *n += 1;
+        *n = n.saturating_add(1);
     }
     #[allow(static_mut_refs)]
     if unsafe { ENV.is_none() } {
@@ -895,7 +974,8 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
             .and_then(|t| {
                 t.lines().find_map(|l| {
                     l.strip_prefix("stub_heap ")
-                        .map(|v| hex(v.split(' ').next().unwrap()) as u32)
+                        .and_then(|v| v.split(' ').next())
+                        .map(|v| hex(v) as u32)
                 })
             });
         let Some(heap) = heap else {
@@ -911,10 +991,12 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
     }
     let k = TAKEN.fetch_add(1, Relaxed);
     let saved = ctx.cpu.clone();
+    #[allow(unused_mut)]
+    let mut xmm = [0u128; 8];
     #[cfg(feature = "x64")]
-    let xmm: [u128; 8] = ctx.cpu64.xmm[..8].try_into().unwrap();
-    #[cfg(not(feature = "x64"))]
-    let xmm = [0u128; 8];
+    for (d, s) in xmm.iter_mut().zip(ctx.cpu64.xmm.iter()) {
+        *d = *s;
+    }
     let guest_len = ctx.memory.bytes.len();
     // The child runs on a copy of everything; restore ours after (the child changes nothing here,
     // but the fork's return comes back through this frame in both).
@@ -941,14 +1023,15 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
         prepare(ctx);
         let base = ctx.memory.as_ptr() as usize;
         let lo = base & !0xfff;
-        let hi = (base + guest_len + 0xfff) & !0xfff;
+        let hi = base.wrapping_add(guest_len).wrapping_add(0xfff) & !0xfff;
+        let len = hi.wrapping_sub(lo);
         let esp = ctx.cpu.regs.esp;
-        unsafe { libc::mprotect(lo as *mut libc::c_void, hi - lo, libc::PROT_NONE) };
+        unsafe { libc::mprotect(lo as *mut libc::c_void, len, libc::PROT_NONE) };
         let (stop, ret) = snap_run(ctx, r);
         unsafe {
             libc::mprotect(
                 lo as *mut libc::c_void,
-                hi - lo,
+                len,
                 libc::PROT_READ | libc::PROT_WRITE,
             )
         };
@@ -957,7 +1040,7 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
             (esp.max(esp1.saturating_sub(0x1004))..esp1)
                 .rev()
                 .step_by(1)
-                .filter(|a| (esp1 - a) % 4 == 0)
+                .filter(|a| esp1.wrapping_sub(*a) & 3 == 0)
                 .find(|&a| ctx.memory.read::<u32>(a) == c)
         });
         let Some(slot) = slot else {
@@ -982,7 +1065,7 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
         );
         let f = &saved.fpu;
         let _ = write!(out, "f {:x}", f.control);
-        for j in 0..(8 - f.st_top.min(8)) {
+        for j in 0..8usize.saturating_sub(f.st_top) {
             let _ = write!(out, " {:x}", f.get(j).to_bits());
         }
         out.push('\n');
@@ -992,18 +1075,23 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
         }
         out.push('\n');
         let _ = writeln!(out, "# stop {stop}");
-        let n = unsafe { TOUCH_N };
-        for j in 0..n {
-            let host = unsafe { TOUCH_ADDR[j] };
-            let (glo, ghi) = (
-                host.max(base) - base,
-                (host + 4096).min(base + guest_len) - base,
-            );
+        #[allow(static_mut_refs)]
+        let touched = unsafe { TOUCH_ADDR.get(..TOUCH_N).unwrap_or(&[]) };
+        for (j, &host) in touched.iter().enumerate() {
+            // The guest part of the host page: [glo, ghi) in guest offsets.
+            let glo = host.max(base).wrapping_sub(base);
+            let ghi = host
+                .wrapping_add(4096)
+                .min(base.wrapping_add(guest_len))
+                .wrapping_sub(base);
             if glo >= ghi {
                 continue;
             }
+            let from = j
+                .wrapping_shl(12)
+                .wrapping_add(glo.wrapping_add(base).wrapping_sub(host));
             let bytes = unsafe {
-                std::slice::from_raw_parts(TOUCH_BUF.add(j * 4096 + (glo + base - host)), ghi - glo)
+                std::slice::from_raw_parts(TOUCH_BUF.wrapping_add(from), ghi.wrapping_sub(glo))
             };
             out.push_str(&format!("m {glo:x} "));
             for b in bytes {
@@ -1024,7 +1112,7 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
         if n <= 0 {
             break;
         }
-        buf.extend_from_slice(&chunk[..n as usize]);
+        buf.extend_from_slice(chunk.get(..n as usize).unwrap_or(&[]));
     }
     unsafe {
         libc::close(fds[0]);
