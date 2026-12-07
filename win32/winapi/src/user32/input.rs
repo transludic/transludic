@@ -437,6 +437,13 @@ impl KeyLatch {
             .zip(input.dik_released.iter())
         {
             if seen != presses && now.wrapping_sub(*released) <= ASYNC_LATCH_MS {
+                if *key == 0 {
+                    crate::faked::faked!(
+                        kind: "differs",
+                        "dinput",
+                        "GetDeviceState reported a key released since the last read as down (Wine reports it up)"
+                    );
+                }
                 *key = KEY_DOWN;
             }
         }
@@ -595,6 +602,13 @@ impl Input {
                 .async_released
                 .get(i)
                 .is_some_and(|&t| now.wrapping_sub(t) <= ASYNC_LATCH_MS);
+        if latched && !down {
+            crate::faked::faked!(
+                kind: "differs",
+                "user32",
+                "GetAsyncKeyState reported a key released since the last call as down (Wine reports it up)"
+            );
+        }
         (if down || latched { 0x8000 } else { 0 }) | pressed as u16
     }
 
@@ -753,7 +767,15 @@ impl Input {
             &mut self.mouse_buffer
         };
         let max = if split {
-            tap_split(&buffer.events, max, keyboard)
+            let cut = tap_split(&buffer.events, max, keyboard);
+            if cut < max.min(buffer.events.len()) {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "dinput",
+                    "GetDeviceData read ended before a tap's release (Wine returns all)"
+                );
+            }
+            cut
         } else {
             max
         };
