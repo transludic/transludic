@@ -206,6 +206,8 @@ pub struct Device {
     /// Made by a DirectInput 3-7 object (see State::legacy): it reports DIDEVTYPE_* device
     /// types, not DirectInput 8's DI8DEVTYPE_*.
     pub legacy: bool,
+    /// A keyboard's GetDeviceState view (user32::KeyLatch): taps between its reads are seen.
+    pub latch: user32::KeyLatch,
 }
 
 #[derive(Default)]
@@ -243,6 +245,7 @@ pub fn register_device(this: u32, kind: DeviceKind, legacy: bool) {
             kind,
             acquired: false,
             legacy,
+            latch: Default::default(),
         },
     );
 }
@@ -368,6 +371,7 @@ pub mod IDirectInput {
                 kind,
                 acquired: false,
                 legacy: true,
+                latch: Default::default(),
             },
         );
         ctx.memory.write::<u32>(lplpDirectInputDevice, device);
@@ -619,10 +623,15 @@ pub mod IDirectInputDevice {
     }
 
     #[win32_derive::dllexport]
+    // Wine: dlls/dinput/keyboard.c keyboard_acquire/keyboard_unacquire (the device sees keys only
+    // while acquired): the latch starts from the presses so far.
     pub fn Acquire(_ctx: &mut Context, this: u32) -> u32 {
         set_acquired(this, true);
         if device(this).0 == DeviceKind::Mouse {
             user32::state().input.borrow_mut().mouse.dinput = true;
+        }
+        if let Some(device) = lock().devices.get_mut(&this) {
+            device.latch.sync(&user32::state().input.borrow());
         }
         DI_OK
     }
@@ -638,9 +647,12 @@ pub mod IDirectInputDevice {
 
     /// Read immediate device state into the caller's buffer.
     ///
-    /// Keyboard: a byte array indexed by DIK scan code (0x80 = pressed).
+    /// Keyboard: a byte array indexed by DIK scan code (0x80 = pressed), with a key tapped since
+    /// this device's last read reported down for this read (user32::KeyLatch).
     /// Mouse: a DIMOUSESTATE — lX/lY/lZ relative to the last read, then one
-    /// byte per button.
+    /// byte per button, a button clicked since the last read reported down for this read
+    /// (user32::Mouse::pressed).
+    // Wine: dlls/dinput/device.c dinput_device_GetDeviceState; the tap latch is ours (KeyLatch).
     #[win32_derive::dllexport]
     pub fn GetDeviceState(ctx: &mut Context, this: u32, cbData: u32, lpvData: u32) -> u32 {
         let (kind, acquired) = device(this);
@@ -670,8 +682,12 @@ pub mod IDirectInputDevice {
         let mut input = user32::state().input.borrow_mut();
         match kind {
             DeviceKind::Keyboard => {
+                let state = match lock().devices.get_mut(&this) {
+                    Some(device) => device.latch.read(&input),
+                    None => *input.dik_state(),
+                };
                 let keys = len.min(256);
-                buf[..keys].copy_from_slice(&input.dik_state()[..keys]);
+                buf[..keys].copy_from_slice(&state[..keys]);
             }
             DeviceKind::Mouse => {
                 let ((dx, dy), buttons) = input.mouse.take_state();
