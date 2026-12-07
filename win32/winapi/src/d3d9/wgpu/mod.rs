@@ -239,6 +239,19 @@ fn anisotropy(s: &[u32; 14], levels: u32, filterable: bool) -> u32 {
     }
 }
 
+/// A viewport's depth range (MinZ, MaxZ as float bits) as WebGPU takes it: inside [0, 1], and
+/// MaxZ at least MinZ + 0.001 as in wined3d (from tests of Windows): WebGPU refuses a MinZ
+/// above MaxZ, and a refused setViewport loses the frame.
+// Wine: dlls/wined3d/wined3d_private.h wined3d_viewport_get_z_range
+fn depth_range(minz: u32, maxz: u32) -> (f32, f32) {
+    let finite = |v: f32| if v.is_nan() { 0.0 } else { v };
+    let minz = finite(f32::from_bits(minz)).clamp(0.0, 1.0);
+    let maxz = finite(f32::from_bits(maxz))
+        .max(minz + 0.001)
+        .clamp(minz, 1.0);
+    (minz, maxz)
+}
+
 /// A shader's sampler types from its dcls: 0 2D, 1 cube, 2 volume.
 fn sampler_types(sh: &shader::Shader) -> [u8; 16] {
     let mut tex_types = [0; 16];
@@ -788,13 +801,14 @@ impl Gpu {
         let y = y.min(sh);
         let w = w.min(sw - x);
         let h = h.min(sh - y);
+        let (minz, maxz) = depth_range(minz, maxz);
         let vp = [
             (x as f32).to_bits(),
             (y as f32).to_bits(),
             (w as f32).to_bits(),
             (h as f32).to_bits(),
-            f32::from_bits(minz).clamp(0.0, 1.0).to_bits(),
-            f32::from_bits(maxz).clamp(0.0, 1.0).to_bits(),
+            minz.to_bits(),
+            maxz.to_bits(),
         ];
         // WebGPU's viewport must lie inside the target; Direct3D's may run past it (Blood Money
         // draws 640x360 targets with a 1280x720 viewport). The vertex stages map positions from
@@ -2570,6 +2584,20 @@ mod tests {
         s[ss::MIPFILTER] = 2;
         s[ss::MINFILTER] = 2;
         assert_eq!(anisotropy(&s, 10, true), 1);
+    }
+
+    /// MinZ above MaxZ (or equal) gives MaxZ = MinZ + 0.001, as wined3d; both stay in [0, 1].
+    #[test]
+    fn viewport_depth_range() {
+        let r = |a: f32, b: f32| depth_range(a.to_bits(), b.to_bits());
+        assert_eq!(r(0.0, 1.0), (0.0, 1.0));
+        assert_eq!(r(0.25, 0.5), (0.25, 0.5));
+        let (lo, hi) = r(0.75, 0.25);
+        assert!(lo == 0.75 && (hi - 0.751).abs() < 1e-6);
+        assert_eq!(r(1.0, 0.0), (1.0, 1.0));
+        assert_eq!(r(-1.0, 2.0), (0.0, 1.0));
+        let (lo, hi) = r(f32::NAN, f32::NAN);
+        assert!(lo <= hi && (0.0..=1.0).contains(&lo) && (0.0..=1.0).contains(&hi));
     }
 
     /// Against an X8R8G8B8 target, the destination's alpha is 1: DESTALPHA blends as ONE,
