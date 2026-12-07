@@ -15,6 +15,11 @@
 //   ran instead (winapi interp.rs documents the regions; "image" addresses go to tc's
 //   --entry-points-file for the next translation). globalThis.theseusInterpEntries lists them;
 //   telemetry gets each as {kind: "interp-entry", addr, region, exe, t}.
+// - `THESEUS_FAKED {"kind","area","what","n"}`, once per feature winapi fakes for the program
+//   (winapi faked.rs: a refused or stubbed COM interface, an ignored flag, a stub), when the
+//   program first hits it. globalThis.theseusFaked() returns the table with the latest counts;
+//   telemetry gets it as {kind: "faked", faked: [...]} every FAKED_MS when it changed, and at the
+//   end of the session (pagehide, theseusFinish).
 // - globalThis.theseusCoverage(): a coverage build's blocks that ran so far, read straight out of
 //   the shared memory (the worker may be busy or dead), as the JSON object a native run writes
 //   (THESEUS_COVERAGE) and tools/coverage_report.py reads; undefined in other builds. The remote
@@ -55,10 +60,23 @@ export interface CoverageDump {
 
 type Failure = Record<string, unknown> & { kind: string };
 
+/** A feature winapi faked (faked.rs), with how often the program hit it. */
+interface Faked {
+  kind: string;
+  area: string;
+  what: string;
+  n: number;
+}
+
+/** How often a changed table of faked features goes to telemetry. */
+const FAKED_MS = 30000;
+
 export class TestRun {
   readonly failures: Failure[] = [];
   readonly interpEntries: Record<string, unknown>[] = [];
   private regions: Region[] | undefined;
+  private readonly faked = new Map<string, Faked>();
+  private fakedChanged = false;
   private memoryMB = 0;
   private guestTopMB = 0;
 
@@ -73,8 +91,11 @@ export class TestRun {
     g.theseusMemoryMB = () => this.checkMemory();
     g.theseusCoverage = () => this.coverage();
     g.theseusFinish = () => this.finish();
+    g.theseusFaked = () => [...this.faked.values()];
     this.checkMemory();
     setInterval(() => this.checkMemory(), 1000);
+    setInterval(() => this.postFaked(), FAKED_MS);
+    if (telemetry) telemetry.beforeFinal = () => this.postFaked();
   }
 
   /** A report from the program (host's `report`) or the worker: "fail" or "coverage". */
@@ -88,6 +109,26 @@ export class TestRun {
     if (kind === "coverage") this.regions = data.modules;
     else if (kind === "fail") this.fail(data);
     else if (kind === "interp") this.interp(data);
+    else if (kind === "faked") this.fakedReport(data);
+  }
+
+  /** A faked feature's count (sent at its 1st, 2nd, 4th... hit): see the top of the file. */
+  private fakedReport(data: any): void {
+    const key = `${data.kind}\u0000${data.area}\u0000${data.what}`;
+    const old = this.faked.get(key);
+    const entry: Faked = { kind: String(data.kind), area: String(data.area), what: String(data.what), n: Number(data.n) || 1 };
+    if (!old) console.warn(`THESEUS_FAKED ${JSON.stringify(entry)}`);
+    if (!old || entry.n > old.n) {
+      this.faked.set(key, entry);
+      this.fakedChanged = true;
+    }
+  }
+
+  /** The table of faked features to telemetry, if it changed since the last post. */
+  private postFaked(): void {
+    if (!this.fakedChanged || !this.telemetry) return;
+    this.fakedChanged = false;
+    this.telemetry.sample({ kind: "faked", exe: this.exe, faked: [...this.faked.values()] });
   }
 
   /** Code the translation missed, run by the interpreter (winapi interp.rs): once per address. */
@@ -157,6 +198,7 @@ export class TestRun {
       wasmMB: this.checkMemory(),
       failures: this.failures.length,
       kinds: [...new Set(this.failures.map((f) => f.kind))],
+      faked: this.faked.size,
       ...(dump
         ? {
             coverage: {
@@ -170,6 +212,8 @@ export class TestRun {
     console.log(`THESEUS_SUMMARY ${JSON.stringify(summary)}`);
     if (this.telemetry) {
       if (dump) this.telemetry.sample({ kind: "coverage", dump });
+      this.fakedChanged = true;
+      this.postFaked();
       this.telemetry.sample({ kind: "summary", ...summary });
       await this.telemetry.flush();
     }

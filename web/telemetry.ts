@@ -25,6 +25,8 @@ export class Telemetry {
    * not a stall. */
   heartbeat: (() => number) | undefined;
   private lastBeat = 0;
+  /** Called before the last post, when the tab goes away (testrun.ts: the faked features). */
+  beforeFinal: (() => void) | undefined;
 
   constructor(private readonly url: string) {
     this.push({
@@ -54,6 +56,7 @@ export class Telemetry {
     setInterval(() => this.summarize(), SUMMARY_MS);
     // The last window, when the tab goes away (sendBeacon survives the page closing).
     addEventListener("pagehide", () => {
+      this.beforeFinal?.();
       this.summarize(false);
       this.post(true);
     });
