@@ -25,6 +25,8 @@ export class Telemetry {
    * not a stall. */
   heartbeat: (() => number) | undefined;
   private lastBeat = 0;
+  /** The watchdog worker (watchdog.ts): it reports a blocked main thread, which can't. */
+  private watchdog: Worker | undefined;
 
   constructor(private readonly url: string) {
     this.push({
@@ -52,6 +54,16 @@ export class Telemetry {
     addEventListener("resize", viewport);
     navigator.storage?.estimate?.().then((s) => this.push({ kind: "storage", usage: s.usage, quota: s.quota }));
     setInterval(() => this.summarize(), SUMMARY_MS);
+    try {
+      this.watchdog = new Worker(new URL("./watchdog.js", import.meta.url), { type: "module" });
+      this.watchdog.postMessage({ init: { url: new URL(url, location.href).href, session: this.session, origin: performance.timeOrigin } });
+      const beat = () => this.watchdog?.postMessage({ beat: performance.now(), visible: document.visibilityState === "visible" });
+      beat();
+      setInterval(beat, 1000);
+      document.addEventListener("visibilitychange", beat);
+    } catch {
+      // No watchdog: the page's own reports only.
+    }
     // The last window, when the tab goes away (sendBeacon survives the page closing).
     addEventListener("pagehide", () => {
       this.summarize(false);
@@ -62,6 +74,11 @@ export class Telemetry {
   /** A point on the start-up timeline (`ms`, if given, is a duration measured elsewhere). */
   mark(name: string, ms?: number): void {
     this.push({ kind: "mark", name, ...(ms === undefined ? {} : { ms: Math.round(ms) }) });
+  }
+
+  /** The guest threads' latest-call slots (host.ts last_calls), for the watchdog to read. */
+  threads(buffer: ArrayBufferLike, addr: number, slots: number): void {
+    if (buffer instanceof SharedArrayBuffer) this.watchdog?.postMessage({ threads: { buffer, addr, slots } });
   }
 
   /** The program's memory, whose size each summary reports. */
@@ -113,9 +130,12 @@ export class Telemetry {
     const beat = this.heartbeat?.() ?? 0;
     const alive = beat !== this.lastBeat;
     this.lastBeat = beat;
-    if (!n && !alive && this.lastFrame && document.visibilityState === "visible") {
-      // No frame for a whole window while the page shows: the game is stuck, waiting or loading.
-      this.push({ kind: "stall", sinceFrameMs: Math.round(performance.now() - this.lastFrame), ...this.stall?.() });
+    if (!n && this.lastFrame && document.visibilityState === "visible") {
+      // No frame for a whole window while the page shows: the game is stuck, waiting or loading
+      // ("stall"), or alive but not presenting ("static": its message loop runs; a menu that
+      // draws nothing new, or a screen that stopped updating). Both with what the page knows, so
+      // a quiet window is never an empty one.
+      this.push({ kind: alive ? "static" : "stall", sinceFrameMs: Math.round(performance.now() - this.lastFrame), ...this.stall?.() });
     }
     if (n) {
       const sorted = [...this.intervals].sort((a, b) => a - b);

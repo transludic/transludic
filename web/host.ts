@@ -1293,7 +1293,10 @@ class Host implements exe.WasmHost {
       return out;
     };
     (globalThis as any).threadCalls = this.threadCalls; // (for test harnesses)
+    this.onThreadSlots?.(this.wasmMemory.buffer, addr, slots);
   }
+  /** Told where the threads' latest-call slots are (the telemetry's watchdog reads them). */
+  onThreadSlots: ((buffer: ArrayBufferLike, addr: number, slots: number) => void) | undefined;
   threadCalls: (() => object[]) | undefined;
 
   /** The last window messages delivered to the program (host::last_messages; winapi trace.rs
@@ -1915,6 +1918,7 @@ async function main() {
   host.telemetry = telemetry;
   if (telemetry) {
     telemetry.heartbeat = () => host.heartbeat?.() ?? 0;
+    host.onThreadSlots = (buffer, addr, slots) => telemetry.threads(buffer, addr, slots);
     telemetry.stall = () => {
       const { func, at, waiting } = host.lastCall;
       // (Paused by the page's menu: not a stall of the game's own.)
