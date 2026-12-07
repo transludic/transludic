@@ -134,6 +134,12 @@ pub fn block(
     block_from(instrs, Known::default(), is_code, is_iat, info, flow);
 }
 
+/// `reg` was written: the slots based on it are other places now.
+fn forget_base(mem: &mut HashMap<Slot, u64>, reg: Register) {
+    let full = reg.full_register32();
+    mem.retain(|s, _| s.0 != full);
+}
+
 /// Forward over one block's instructions from `known`; what is known at its end.
 fn block_from(
     instrs: &[crate::Instr],
@@ -193,6 +199,8 @@ fn block_from(
                     Some(v) => regs.insert(x.op0_register(), v),
                     None => regs.remove(&x.op0_register()),
                 };
+                // Slots based on the register are other places now.
+                forget_base(&mut mem, x.op0_register());
                 continue;
             }
             Mnemonic::Lea
@@ -202,6 +210,7 @@ fn block_from(
                     && is_code(x.memory_displacement32()) =>
             {
                 regs.insert(x.op0_register(), x.memory_displacement32() as u64);
+                forget_base(&mut mem, x.op0_register());
                 continue;
             }
             Mnemonic::Mov if x.op0_kind() == OpKind::Memory && x.memory_size().size() == 4 => {
@@ -356,6 +365,37 @@ mod tests {
         );
         assert_eq!(flow.evidence, [0x401234]);
         assert!(flow.resolved.is_empty());
+    }
+
+    #[test]
+    fn base_register_moved_or_lea_forgets_slots() {
+        let is_code = |a: u32| (0x400000..0x500000).contains(&a);
+        // mov eax, 401000h; mov [esi+10h], eax; mov esi, edi; call [esi+10h]
+        // mov eax, 401000h; mov [esi+10h], eax; lea esi, [402000h]; call [esi+10h]
+        let codes: [&[u8]; 2] = [
+            &[
+                0xb8, 0x00, 0x10, 0x40, 0x00, 0x89, 0x46, 0x10, 0x89, 0xfe, 0xff, 0x56, 0x10,
+            ],
+            &[
+                0xb8, 0x00, 0x10, 0x40, 0x00, 0x89, 0x46, 0x10, 0x8d, 0x35, 0x00, 0x20, 0x40, 0x00,
+                0xff, 0x56, 0x10,
+            ],
+        ];
+        for code in codes {
+            let mut flow = Flow::default();
+            block(
+                &instrs(code),
+                &is_code,
+                &|_| false,
+                &mut InstructionInfoFactory::new(),
+                &mut flow,
+            );
+            assert!(
+                flow.resolved.is_empty(),
+                "{code:02x?}: {:x?}",
+                flow.resolved
+            );
+        }
     }
 
     #[test]
