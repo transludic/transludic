@@ -342,6 +342,7 @@ pub fn exit_thread(ctx: &mut Context, code: u32) -> ! {
         std::process::exit(code as i32);
     }
     end_thread(ctx, code);
+    crate::winmm::thread_exiting(ctx.thread_id);
     crate::gil::thread_gone();
     host::exit_thread()
 }

@@ -461,3 +461,191 @@ impl<'a> std::ops::IndexMut<std::ops::Range<u32>> for Memory<'a> {
         &mut self.bytes[start..start + index.end.wrapping_sub(index.start) as usize]
     }
 }
+
+/// Guest words that lock-prefixed instructions (tc --atomics) and the Interlocked builtins
+/// update atomically, so guest threads running in parallel (winapi gil.rs, THESEUS_THREADS=
+/// parallel) don't lose each other's updates.
+pub trait AtomicWord: Copy + Eq + MemRead + MemWrite {
+    /// Safety: `p` is valid and aligned to the type's size.
+    unsafe fn load(p: *mut u8) -> Self;
+    unsafe fn cas(p: *mut u8, old: Self, new: Self) -> Result<Self, Self>;
+    unsafe fn swap(p: *mut u8, v: Self) -> Self;
+    unsafe fn fetch_add(p: *mut u8, v: Self) -> Self;
+}
+
+macro_rules! atomic_word {
+    ($t:ty, $a:ty) => {
+        impl AtomicWord for $t {
+            #[inline(always)]
+            unsafe fn load(p: *mut u8) -> Self {
+                unsafe { (*(p as *const $a)).load(std::sync::atomic::Ordering::SeqCst) }
+            }
+            #[inline(always)]
+            unsafe fn cas(p: *mut u8, old: Self, new: Self) -> Result<Self, Self> {
+                use std::sync::atomic::Ordering::SeqCst;
+                unsafe { (*(p as *const $a)).compare_exchange(old, new, SeqCst, SeqCst) }
+            }
+            #[inline(always)]
+            unsafe fn swap(p: *mut u8, v: Self) -> Self {
+                unsafe { (*(p as *const $a)).swap(v, std::sync::atomic::Ordering::SeqCst) }
+            }
+            #[inline(always)]
+            unsafe fn fetch_add(p: *mut u8, v: Self) -> Self {
+                unsafe { (*(p as *const $a)).fetch_add(v, std::sync::atomic::Ordering::SeqCst) }
+            }
+        }
+    };
+}
+atomic_word!(u8, std::sync::atomic::AtomicU8);
+atomic_word!(u16, std::sync::atomic::AtomicU16);
+atomic_word!(u32, std::sync::atomic::AtomicU32);
+atomic_word!(u64, std::sync::atomic::AtomicU64);
+
+/// A misaligned locked access (x86 allows it, a "split lock"; wasm and Rust atomics don't):
+/// done under one process-wide lock. Atomic against other split locks, not against an aligned
+/// atomic or a plain store to the same bytes: rare enough to accept (counted, logged once).
+static SPLIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SPLIT_LOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Memory<'_> {
+    /// The host pointer to an aligned guest word, or None for a misaligned one.
+    #[inline(always)]
+    fn atomic_ptr<T: AtomicWord>(&self, addr: u32) -> (u32, Option<*mut u8>) {
+        let addr = fold(addr);
+        let p = unsafe { self.base().add(addr as usize) };
+        // The host pointer's alignment: wasm's atomic instructions trap on a misaligned one.
+        if p as usize % std::mem::size_of::<T>() == 0 {
+            (addr, Some(p))
+        } else {
+            (addr, None)
+        }
+    }
+
+    #[cold]
+    fn split_lock<T: AtomicWord, R>(&self, addr: u32, f: impl FnOnce(*mut T) -> R) -> R {
+        if SPLIT_LOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            log::warn!("misaligned locked access at {addr:#x} (a split lock): under a global lock");
+        }
+        let _g = SPLIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        f(unsafe { self.base().add(addr as usize) } as *mut T)
+    }
+
+    /// An atomic (seq_cst) read of a guest word.
+    #[inline(always)]
+    pub fn atomic_load<T: AtomicWord>(&self, addr: u32) -> T {
+        match self.atomic_ptr::<T>(addr) {
+            (_, Some(p)) => unsafe { T::load(p) },
+            (a, None) => self.split_lock(a, |p: *mut T| unsafe { p.read_unaligned() }),
+        }
+    }
+
+    /// Compare-and-swap: Ok(old) if the word was `old` and is now `new`, else Err(current).
+    #[inline(always)]
+    pub fn atomic_cas<T: AtomicWord>(&self, addr: u32, old: T, new: T) -> Result<T, T> {
+        match self.atomic_ptr::<T>(addr) {
+            (_, Some(p)) => unsafe { T::cas(p, old, new) },
+            (a, None) => self.split_lock(a, |p: *mut T| unsafe {
+                let cur = p.read_unaligned();
+                if cur == old {
+                    p.write_unaligned(new);
+                    Ok(cur)
+                } else {
+                    Err(cur)
+                }
+            }),
+        }
+    }
+
+    /// cmpxchg: the word's old value; it's now `new` if that was `expected`.
+    #[inline(always)]
+    pub fn atomic_cmpxchg<T: AtomicWord>(&self, addr: u32, expected: T, new: T) -> T {
+        match self.atomic_cas(addr, expected, new) {
+            Ok(v) | Err(v) => v,
+        }
+    }
+
+    /// xchg: store `v`, return the old value.
+    #[inline(always)]
+    pub fn atomic_swap<T: AtomicWord>(&self, addr: u32, v: T) -> T {
+        match self.atomic_ptr::<T>(addr) {
+            (_, Some(p)) => unsafe { T::swap(p, v) },
+            (a, None) => self.split_lock(a, |p: *mut T| unsafe {
+                let cur = p.read_unaligned();
+                p.write_unaligned(v);
+                cur
+            }),
+        }
+    }
+
+    /// xadd: add `v` (wrapping), return the old value.
+    #[inline(always)]
+    pub fn atomic_fetch_add<T: AtomicWord + num_traits::WrappingAdd>(&self, addr: u32, v: T) -> T {
+        match self.atomic_ptr::<T>(addr) {
+            (_, Some(p)) => unsafe { T::fetch_add(p, v) },
+            (a, None) => {
+                let mut cur = self.atomic_load::<T>(a);
+                loop {
+                    match self.atomic_cas(a, cur, num_traits::WrappingAdd::wrapping_add(&cur, &v)) {
+                        Ok(old) => return old,
+                        Err(c) => cur = c,
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod atomic_tests {
+    use super::Memory;
+
+    /// Four threads each add 1 to one word 100,000 times with fetch_add, and as many times with
+    /// a compare-and-swap loop, both aligned and misaligned (the split-lock path): no update is
+    /// lost. A plain read-modify-write loses most of them on a multi-core host.
+    #[test]
+    fn atomics_lose_no_updates() {
+        let mut mem = Memory::leak_new(0x10000);
+        mem.null_page = false;
+        const N: u32 = 100_000;
+        for addr in [0x1000u32, 0x2001] {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let m = mem.unsafe_clone();
+                    std::thread::spawn(move || {
+                        for _ in 0..N {
+                            m.atomic_fetch_add::<u32>(addr, 1);
+                            let mut cur = m.atomic_load::<u32>(addr + 0x100);
+                            while let Err(c) = m.atomic_cas::<u32>(addr + 0x100, cur, cur + 1) {
+                                cur = c;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(mem.read::<u32>(addr), 4 * N, "fetch_add at {addr:#x}");
+            assert_eq!(mem.read::<u32>(addr + 0x100), 4 * N, "cas at {addr:#x}");
+        }
+    }
+
+    /// swap and cmpxchg return the old value; cmpxchg stores only on a match; the narrow types
+    /// touch only their own bytes.
+    #[test]
+    fn atomic_results() {
+        let mut mem = Memory::leak_new(0x10000);
+        mem.null_page = false;
+        mem.write::<u32>(0x100, 7);
+        assert_eq!(mem.atomic_swap::<u32>(0x100, 9), 7);
+        assert_eq!(mem.atomic_cmpxchg::<u32>(0x100, 1, 5), 9);
+        assert_eq!(mem.read::<u32>(0x100), 9);
+        assert_eq!(mem.atomic_cmpxchg::<u32>(0x100, 9, 5), 9);
+        assert_eq!(mem.read::<u32>(0x100), 5);
+        mem.write::<u32>(0x200, 0x1122_3344);
+        assert_eq!(mem.atomic_fetch_add::<u8>(0x201, 0xff), 0x33);
+        assert_eq!(mem.read::<u32>(0x200), 0x1122_3244);
+        assert_eq!(mem.atomic_swap::<u16>(0x203, 0xabcd), 0x0011); // misaligned
+        assert_eq!(mem.read::<u8>(0x204), 0xab);
+    }
+}
