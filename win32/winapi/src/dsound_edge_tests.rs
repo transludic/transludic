@@ -536,3 +536,39 @@ fn buffers_are_software() {
         assert_eq!(lock().buffers.len(), 2);
     });
 }
+
+/// GetCurrentPosition pumps the mixer once per host ms: the first call in a ms does, the rest
+/// don't, and calls in the same ms give the same cursors.
+#[test]
+fn position_pumps_once_a_ms() {
+    in_own_process(
+        concat!(module_path!(), "::position_pumps_once_a_ms"),
+        || {
+            assert!(position_pump_due(1000));
+            assert!(!position_pump_due(1000));
+            assert!(!position_pump_due(1000));
+            assert!(position_pump_due(1001));
+            assert!(position_pump_due(1000));
+
+            let mut ctx = context();
+            init();
+            let this = 0x7000_0001;
+            let mut b = buffer(4096, 2, 16);
+            (b.cursor, b.mixed) = (100.0, 100.0);
+            lock().buffers.insert(this, b);
+            let (p1, w1, p2, w2) = (0x2000, 0x2004, 0x2008, 0x200c);
+            assert_eq!(
+                IDirectSoundBuffer::GetCurrentPosition(&mut ctx, this, p1, w1),
+                DS_OK
+            );
+            assert_eq!(
+                IDirectSoundBuffer::GetCurrentPosition(&mut ctx, this, p2, w2),
+                DS_OK
+            );
+            assert_eq!(
+                (ctx.memory.read::<u32>(p1), ctx.memory.read::<u32>(w1)),
+                (ctx.memory.read::<u32>(p2), ctx.memory.read::<u32>(w2))
+            );
+        },
+    );
+}
