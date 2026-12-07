@@ -337,34 +337,32 @@ pub fn WakeAllConditionVariable(ctx: &mut Context, ConditionVariable: u32) {
     crate::gil::signal();
 }
 
-// ---- interlocked operations: plain, since only one thread runs at a time.
+// ---- interlocked operations: atomic, so they hold against guest threads running in parallel
+// and against translated lock-prefixed instructions (tc TC_ATOMICS=1; threads/PARALLEL.md).
+// Under turns they cost a locked instruction where a plain one would do.
 
 #[win32_derive::dllexport]
 pub fn InterlockedIncrement(ctx: &mut Context, lpAddend: u32) -> u32 {
-    let v = ctx.memory.read::<u32>(lpAddend).wrapping_add(1);
-    ctx.memory.write::<u32>(lpAddend, v);
-    v
+    ctx.memory
+        .atomic_fetch_add::<u32>(lpAddend, 1)
+        .wrapping_add(1)
 }
 
 #[win32_derive::dllexport]
 pub fn InterlockedDecrement(ctx: &mut Context, lpAddend: u32) -> u32 {
-    let v = ctx.memory.read::<u32>(lpAddend).wrapping_sub(1);
-    ctx.memory.write::<u32>(lpAddend, v);
-    v
+    ctx.memory
+        .atomic_fetch_add::<u32>(lpAddend, u32::MAX)
+        .wrapping_sub(1)
 }
 
 #[win32_derive::dllexport]
 pub fn InterlockedExchange(ctx: &mut Context, Target: u32, Value: u32) -> u32 {
-    let old = ctx.memory.read::<u32>(Target);
-    ctx.memory.write::<u32>(Target, Value);
-    old
+    ctx.memory.atomic_swap::<u32>(Target, Value)
 }
 
 #[win32_derive::dllexport]
 pub fn InterlockedExchangeAdd(ctx: &mut Context, Addend: u32, Value: u32) -> u32 {
-    let old = ctx.memory.read::<u32>(Addend);
-    ctx.memory.write::<u32>(Addend, old.wrapping_add(Value));
-    old
+    ctx.memory.atomic_fetch_add::<u32>(Addend, Value)
 }
 
 #[win32_derive::dllexport]
@@ -374,9 +372,32 @@ pub fn InterlockedCompareExchange(
     Exchange: u32,
     Comperand: u32,
 ) -> u32 {
-    let old = ctx.memory.read::<u32>(Destination);
-    if old == Comperand {
-        ctx.memory.write::<u32>(Destination, Exchange);
+    ctx.memory
+        .atomic_cmpxchg::<u32>(Destination, Comperand, Exchange)
+}
+
+#[cfg(test)]
+mod interlocked_tests {
+    use super::*;
+
+    /// The Interlocked builtins' results (Windows': Increment and Decrement return the new
+    /// value, Exchange, ExchangeAdd and CompareExchange the old one), on an aligned and a
+    /// misaligned (split-lock) address.
+    #[test]
+    fn interlocked_results() {
+        let mut ctx = crate::test_util::context();
+        for a in [0x3000u32, 0x3102] {
+            ctx.memory.write::<u32>(a, 41);
+            assert_eq!(InterlockedIncrement(&mut ctx, a), 42);
+            assert_eq!(InterlockedDecrement(&mut ctx, a), 41);
+            assert_eq!(InterlockedExchange(&mut ctx, a, 100), 41);
+            assert_eq!(InterlockedExchangeAdd(&mut ctx, a, 5), 100);
+            assert_eq!(InterlockedCompareExchange(&mut ctx, a, 7, 1), 105);
+            assert_eq!(ctx.memory.read::<u32>(a), 105);
+            assert_eq!(InterlockedCompareExchange(&mut ctx, a, 7, 105), 105);
+            assert_eq!(ctx.memory.read::<u32>(a), 7);
+            ctx.memory.write::<u32>(a, 0);
+            assert_eq!(InterlockedDecrement(&mut ctx, a), u32::MAX);
+        }
     }
-    old
 }
