@@ -112,7 +112,7 @@ const src = readFileSync(new URL("./webgpu.ts", import.meta.url), "utf8");
 const { code } = await transformWithOxc(src, "webgpu.ts", { lang: "ts" });
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 writeFileSync(join(dir, "webgpu.mjs"), code.replace(/"\.\/screen\.js"/, '"./screen.js"'));
-const { WebGPUPlayer, MAGIC } = await import(join(dir, "webgpu.mjs"));
+const { WebGPUPlayer, MAGIC, requestGpu } = await import(join(dir, "webgpu.mjs"));
 
 // ---- a command buffer (rec.rs's form)
 const Op = { Create: 1, Destroy: 2, WriteBuffer: 20, Discard: 22, Targets: 30, Clear: 31, SetPipeline: 32, SetBindGroup: 33, Draw: 36, Blit: 50, Present: 60, Submit: 62 };
@@ -245,6 +245,28 @@ await test("a destroyed buffer's spare storage (Discard) is destroyed with it", 
   assert(bufs.length >= 2, `spares made (${bufs.length})`);
   assert(bufs.every((b) => b.destroyed), `${bufs.filter((b) => !b.destroyed).length} of ${bufs.length} left`);
   assert(player.pool.size === 0, "pool empty");
+});
+
+await test("a vertex buffer with \"step\":\"instance\" steps per instance; others per vertex", () => {
+  const { memory, dev, player } = setup();
+  const r = scene(new Rec(), 1);
+  r.create(4, 4, {
+    layout: 2, vs: 1, fs: 1, topology: "triangle-list", cull: "none", depth: null, targets: [{ format: "bgra8unorm", blend: null, mask: 15 }],
+    buffers: [{ stride: 12, attrs: [[0, "float32x3", 0]] }, { stride: 64, attrs: [[4, "float32x4", 0]], step: "instance" }],
+  });
+  play(player, memory, r);
+  const b = dev.pipelines.at(-1).d.vertex.buffers;
+  assert(b[0].stepMode === "vertex" && b[1].stepMode === "instance", JSON.stringify(b.map((x) => x.stepMode)));
+});
+
+await test("the device's features name the player's instancing (theseus-instancing), not asked of WebGPU", async () => {
+  let asked;
+  const dev = device();
+  navigator.gpu.requestAdapter = async () => ({ features: new Set(["texture-compression-bc"]), info: {}, requestDevice: async (d) => { asked = d.requiredFeatures; return dev; } });
+  const gpu = await requestGpu(() => {});
+  delete navigator.gpu.requestAdapter;
+  assert(gpu.features.includes("theseus-instancing") && gpu.features.includes("texture-compression-bc"), gpu.features.join());
+  assert(!asked.includes("theseus-instancing"), "not a WebGPU feature");
 });
 
 if (failed) {

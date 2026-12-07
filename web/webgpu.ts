@@ -76,7 +76,8 @@ function pipelineDesc(d: any, layout: any, vs: any, fs: any): any {
     layout,
     vertex: {
       module: vs, entryPoint: "main",
-      buffers: d.buffers.map((b: any) => ({ arrayStride: b.stride, attributes: b.attrs.map((a: any[]) => ({ shaderLocation: a[0], format: a[1], offset: a[2] })) })),
+      // "step":"instance": the buffer advances once per instance (d3d9 SetStreamSourceFreq).
+      buffers: d.buffers.map((b: any) => ({ arrayStride: b.stride, stepMode: b.step ?? "vertex", attributes: b.attrs.map((a: any[]) => ({ shaderLocation: a[0], format: a[1], offset: a[2] })) })),
     },
     fragment: {
       module: fs, entryPoint: "main",
@@ -127,7 +128,9 @@ export async function requestGpu(log: (s: string) => void): Promise<{ device: an
     const name = [info.vendor, info.architecture, info.description].filter(Boolean).join(" ") || "unknown";
     // `lost`: a device made early (before the start tap: host.ts gpucheck) may be gone by the
     // time the program starts.
-    const out = { device, features: want, adapter: name, lost: false };
+    // With what the player does beyond WebGPU's features: "theseus-instancing", vertex buffers
+    // stepped per instance (pipelineDesc), which d3d9's instanced draws wait for.
+    const out = { device, features: [...want, "theseus-instancing"], adapter: name, lost: false };
     device.lost?.then((l: any) => {
       out.lost = true;
       log(`WebGPU: device lost: ${l.reason} ${l.message}`);
