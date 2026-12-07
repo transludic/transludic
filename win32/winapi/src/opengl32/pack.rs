@@ -1,0 +1,183 @@
+//! glReadPixels' packing: RGBA8 pixels read back from the framebuffer, converted to the format
+//! and type the program asked for and laid out with its pack alignment. Shared by the GL 1.x
+//! front (front.rs) and the compatibility front (gl/exports.rs).
+//!
+//! GL 1.1 spec 4.3.2 (Reading Pixels) and 3.6.4 (Table 3.5, the component conversions): the
+//! colour is converted to floats in [0, 1], luminance is R + G + B clamped to [0, 1], and
+//! integer types take c * (2^n - 1) (unsigned) or ((2^n - 1) c - 1) / 2 (signed). Mesa:
+//! src/mesa/main/pack.c _mesa_pack_rgba_span_float (luminance as the clamped sum) and
+//! src/mesa/main/readpix.c.
+
+/// GL enums of the formats and types packed here.
+pub mod e {
+    pub const RED: u32 = 0x1903;
+    pub const GREEN: u32 = 0x1904;
+    pub const BLUE: u32 = 0x1905;
+    pub const ALPHA: u32 = 0x1906;
+    pub const RGB: u32 = 0x1907;
+    pub const RGBA: u32 = 0x1908;
+    pub const LUMINANCE: u32 = 0x1909;
+    pub const LUMINANCE_ALPHA: u32 = 0x190a;
+    pub const BGR: u32 = 0x80e0;
+    pub const BGRA: u32 = 0x80e1;
+    pub const BYTE: u32 = 0x1400;
+    pub const UNSIGNED_BYTE: u32 = 0x1401;
+    pub const SHORT: u32 = 0x1402;
+    pub const UNSIGNED_SHORT: u32 = 0x1403;
+    pub const INT: u32 = 0x1404;
+    pub const UNSIGNED_INT: u32 = 0x1405;
+    pub const FLOAT: u32 = 0x1406;
+}
+
+/// The bytes of one component of `ty`, or None for a type not packed here (packed types such
+/// as UNSIGNED_SHORT_5_6_5, HALF_FLOAT, ...).
+fn type_size(ty: u32) -> Option<usize> {
+    Some(match ty {
+        e::BYTE | e::UNSIGNED_BYTE => 1,
+        e::SHORT | e::UNSIGNED_SHORT => 2,
+        e::INT | e::UNSIGNED_INT | e::FLOAT => 4,
+        _ => return None,
+    })
+}
+
+/// The components `format` takes from a pixel, as indices into [r, g, b, a, luminance], or None
+/// for a format not packed here (depth, stencil, colour index).
+fn components(format: u32) -> Option<&'static [usize]> {
+    Some(match format {
+        e::RED => &[0],
+        e::GREEN => &[1],
+        e::BLUE => &[2],
+        e::ALPHA => &[3],
+        e::RGB => &[0, 1, 2],
+        e::RGBA => &[0, 1, 2, 3],
+        e::BGR => &[2, 1, 0],
+        e::BGRA => &[2, 1, 0, 3],
+        e::LUMINANCE => &[4],
+        e::LUMINANCE_ALPHA => &[4, 3],
+        _ => return None,
+    })
+}
+
+/// Whether glReadPixels can pack this format and type.
+pub fn supported(format: u32, ty: u32) -> bool {
+    components(format).is_some() && type_size(ty).is_some()
+}
+
+/// The bytes of one row of `width` pixels, padded to `align` (GL 1.1 spec 3.6.4: rows are
+/// padded only when a component is smaller than the alignment).
+pub fn row_bytes(width: usize, format: u32, ty: u32, align: usize) -> usize {
+    let (Some(c), Some(s)) = (components(format), type_size(ty)) else {
+        return 0;
+    };
+    let n = width * c.len() * s;
+    if s >= align.max(1) {
+        n
+    } else {
+        n.next_multiple_of(align.max(1))
+    }
+}
+
+/// One component as `ty`'s bytes, little-endian.
+fn put(out: &mut [u8], ty: u32, c: f32) {
+    let c = c.clamp(0.0, 1.0);
+    match ty {
+        e::UNSIGNED_BYTE => out[0] = (c * 255.0).round() as u8,
+        e::BYTE => out[0] = ((255.0 * c - 1.0) / 2.0).round() as i8 as u8,
+        e::UNSIGNED_SHORT => out.copy_from_slice(&((c * 65535.0).round() as u16).to_le_bytes()),
+        e::SHORT => {
+            out.copy_from_slice(&(((65535.0 * c - 1.0) / 2.0).round() as i16).to_le_bytes())
+        }
+        e::UNSIGNED_INT => {
+            out.copy_from_slice(&((f64::from(c) * 4294967295.0).round() as u32).to_le_bytes())
+        }
+        e::INT => out.copy_from_slice(
+            &(((f64::from(c) * 4294967295.0 - 1.0) / 2.0).round() as i32).to_le_bytes(),
+        ),
+        _ => out.copy_from_slice(&c.to_le_bytes()), // FLOAT
+    }
+}
+
+/// `rgba` (width x height RGBA8 pixels, GL's row order) packed as the program's `format` and
+/// `ty` with `align`: row_bytes(...) * height bytes. None when the pair isn't `supported`.
+pub fn pack(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    format: u32,
+    ty: u32,
+    align: usize,
+) -> Option<Vec<u8>> {
+    let comps = components(format)?;
+    let size = type_size(ty)?;
+    let row = row_bytes(width, format, ty, align);
+    let mut out = vec![0u8; row * height];
+    for (j, src) in rgba.chunks_exact(width * 4).take(height).enumerate() {
+        let dst = &mut out[j * row..];
+        for (i, p) in src.chunks_exact(4).enumerate() {
+            let f = [p[0], p[1], p[2], p[3]].map(|b| f32::from(b) / 255.0);
+            let l = (f[0] + f[1] + f[2]).min(1.0);
+            let v = [f[0], f[1], f[2], f[3], l];
+            for (k, &ci) in comps.iter().enumerate() {
+                let o = (i * comps.len() + k) * size;
+                put(&mut dst[o..o + size], ty, v[ci]);
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float_rgba_and_rgb() {
+        let px = [64u8, 128, 191, 255];
+        let out = pack(&px, 1, 1, e::RGBA, e::FLOAT, 4).unwrap();
+        let f: Vec<f32> = out
+            .chunks(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(f, vec![64.0 / 255.0, 128.0 / 255.0, 191.0 / 255.0, 1.0]);
+        assert_eq!(pack(&px, 1, 1, e::RGB, e::FLOAT, 4).unwrap().len(), 12);
+    }
+
+    #[test]
+    fn ubyte_rows_padded_to_alignment() {
+        // 3 RGB pixels = 9 bytes, padded to 12 with alignment 4, unpadded with 1.
+        let px = [10u8; 3 * 2 * 4];
+        assert_eq!(
+            pack(&px, 3, 2, e::RGB, e::UNSIGNED_BYTE, 4).unwrap().len(),
+            24
+        );
+        assert_eq!(
+            pack(&px, 3, 2, e::RGB, e::UNSIGNED_BYTE, 1).unwrap().len(),
+            18
+        );
+        // Floats aren't padded below their own size.
+        assert_eq!(row_bytes(3, e::RGB, e::FLOAT, 4), 36);
+    }
+
+    #[test]
+    fn luminance_is_the_clamped_sum_and_bgra_swaps() {
+        let px = [100u8, 100, 100, 7];
+        assert_eq!(
+            pack(&px, 1, 1, e::LUMINANCE, e::UNSIGNED_BYTE, 1).unwrap(),
+            vec![255]
+        );
+        assert_eq!(
+            pack(&[1, 2, 3, 4], 1, 1, e::BGRA, e::UNSIGNED_BYTE, 1).unwrap(),
+            vec![3, 2, 1, 4]
+        );
+        assert_eq!(
+            pack(&px, 1, 1, e::LUMINANCE_ALPHA, e::UNSIGNED_BYTE, 1).unwrap(),
+            vec![255, 7]
+        );
+    }
+
+    #[test]
+    fn depth_is_not_packed() {
+        assert!(!supported(0x1902, e::FLOAT)); // GL_DEPTH_COMPONENT
+        assert!(pack(&[0; 4], 1, 1, 0x1902, e::FLOAT, 4).is_none());
+    }
+}

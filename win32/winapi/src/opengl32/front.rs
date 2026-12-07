@@ -366,8 +366,10 @@ fn present(ctx: &mut Context) {
     }
 }
 
-/// glReadPixels, for RGBA bytes: what OpenGlDrv reads for screenshots (the console's `shot`; a
-/// quicksave's picture is made without it). In the browser this waits for the page (remote.rs).
+/// glReadPixels: the framebuffer's RGBA8 read back (in the browser this waits for the page,
+/// remote.rs) and packed as the program asks (pack.rs: every colour format and component type
+/// of GL 1.1; OpenGlDrv reads RGBA bytes for screenshots, piglit's probes read floats).
+/// Mesa: src/mesa/main/readpix.c _mesa_ReadnPixelsARB, pack.c _mesa_pack_rgba_span_float.
 pub fn read_pixels(
     ctx: &mut Context,
     x: i32,
@@ -378,13 +380,17 @@ pub fn read_pixels(
     ty: u32,
     pixels: u32,
 ) {
-    let bpp = match format {
-        glow::RGBA => 4,
-        glow::RGB => 3,
-        _ => 0,
-    };
-    if bpp == 0 || ty != glow::UNSIGNED_BYTE || width <= 0 || height <= 0 {
-        log::warn!("glReadPixels: format {format:#x} type {ty:#x} {width}x{height} not supported");
+    if width <= 0 || height <= 0 {
+        // GL_INVALID_VALUE for a negative size; zero reads nothing.
+        return;
+    }
+    if !super::pack::supported(format, ty) {
+        // Depth, stencil, colour index and packed types: the program's buffer is left as it was.
+        crate::faked::faked!(
+            "opengl32",
+            "glReadPixels of a depth/stencil/index format or a packed type: nothing written"
+        );
+        log::warn!("glReadPixels: format {format:#x} type {ty:#x} not supported");
         return;
     }
     let (w, h) = (width as usize, height as usize);
@@ -397,13 +403,8 @@ pub fn read_pixels(
         #[cfg(not(feature = "x64"))]
         4
     });
-    // The program's rows: `bpp` bytes per pixel, padded to the pack alignment.
-    let row = (w * bpp).next_multiple_of(align.max(1));
-    let out = &mut ctx.memory[pixels..][..row * h];
-    for (src, dst) in rgba.chunks_exact(w * 4).zip(out.chunks_mut(row)) {
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(bpp)) {
-            d.copy_from_slice(&s[..bpp]);
-        }
+    if let Some(out) = super::pack::pack(&rgba, w, h, format, ty, align) {
+        ctx.memory[pixels..][..out.len()].copy_from_slice(&out);
     }
 }
 

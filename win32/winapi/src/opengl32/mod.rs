@@ -13,6 +13,7 @@ mod compat;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod egl;
 mod front;
+pub(crate) mod pack;
 #[cfg(target_family = "wasm")]
 pub(crate) mod remote;
 pub(crate) mod render;

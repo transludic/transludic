@@ -1239,6 +1239,9 @@ pub fn glLineWidth(_ctx: &mut Context, _width: f32) {}
 pub fn glPointSize(_ctx: &mut Context, _size: f32) {}
 pub fn glDepthBoundsEXT(_ctx: &mut Context, _zmin: f64, _zmax: f64) {}
 
+/// glReadPixels: the frame read back as RGBA8 and packed as the program asks (every colour
+/// format and component type of GL 1.1, opengl32/pack.rs); pixels outside the framebuffer read
+/// as 0. Mesa: src/mesa/main/readpix.c _mesa_ReadnPixelsARB, pack.c _mesa_pack_rgba_span_float.
 #[allow(clippy::too_many_arguments)]
 pub fn glReadPixels(
     ctx: &mut Context,
@@ -1250,41 +1253,33 @@ pub fn glReadPixels(
     ty: u32,
     pixels: u32,
 ) {
+    if !crate::opengl32::pack::supported(format, ty) {
+        crate::faked::faked!(
+            "gl",
+            "glReadPixels of a depth/stencil/index format or a packed type: nothing written"
+        );
+        with(|f| f.warn(format!("glReadPixels of format {format:#x} type {ty:#x}")));
+        return;
+    }
     let Some((px, (bw, bh), align)) =
-        with(|f| (f.read_back(), f.size(), f.st.pack_alignment.max(1) as u32))
+        with(|f| (f.read_back(), f.size(), f.st.pack_alignment.max(1) as usize))
     else {
         return;
     };
-    if ty != e::UNSIGNED_BYTE {
-        with(|f| f.warn(format!("glReadPixels of type {ty:#x}")));
-        return;
-    }
-    let bpp = match format {
-        e::RGBA | e::BGRA => 4,
-        e::RGB | e::BGR => 3,
-        _ => {
-            with(|f| f.warn(format!("glReadPixels of format {format:#x}")));
-            return;
-        }
-    };
-    let row = (width * bpp).div_ceil(align) * align;
-    for j in 0..height {
-        for i in 0..width {
-            let (sx, sy) = (x + i, y + j);
-            let p = if sx < bw && sy < bh {
-                let k = ((sy * bw + sx) * 4) as usize;
-                [px[k], px[k + 1], px[k + 2], px[k + 3]]
-            } else {
-                [0; 4]
-            };
-            let o = pixels + j * row + i * bpp;
-            let c = match format {
-                e::BGRA | e::BGR => [p[2], p[1], p[0], p[3]],
-                _ => p,
-            };
-            for k in 0..bpp {
-                ctx.memory.write::<u8>(o + k, c[k as usize]);
+    let (w, h) = (width as usize, height as usize);
+    let mut rgba = vec![0u8; w * h * 4];
+    for j in 0..h {
+        for i in 0..w {
+            let (sx, sy) = (x as usize + i, y as usize + j);
+            if sx < bw as usize && sy < bh as usize {
+                let k = (sy * bw as usize + sx) * 4;
+                rgba[(j * w + i) * 4..][..4].copy_from_slice(&px[k..k + 4]);
             }
+        }
+    }
+    if let Some(out) = crate::opengl32::pack::pack(&rgba, w, h, format, ty, align) {
+        for (k, b) in out.iter().enumerate() {
+            ctx.memory.write::<u8>(pixels + k as u32, *b);
         }
     }
 }
