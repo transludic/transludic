@@ -178,6 +178,17 @@ await test("a file read in chunks reads offline, also when it's to be fetched wh
   assert(await read(files, "big.u", CHUNK + 5, CHUNK), "offline read (no Range)");
 });
 
+await test("transient failures and server errors on Range requests don't give Range up", async () => {
+  reset();
+  game({ "big.u": 40 << 20 });
+  server.faults.set("big.u", ["drop", 503, "drop", 502]);
+  const files = await open();
+  assert(await read(files, "big.u", 100, 1000), "read");
+  assert(!files.noRange && !files.stats.noRange, "Range still on");
+  assert(await read(files, "big.u", 20 << 20, 1000), "later read");
+  assert(server.log.every(([, r]) => r), "no whole download of the 40 MB file");
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

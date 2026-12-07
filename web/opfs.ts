@@ -183,6 +183,9 @@ export class ProgramFiles {
   /** The server answered a Range request with the whole file, or with something else than the
    * bytes asked for (a compressed slice): whole files from now on. */
   private noRange = false;
+  /** Files whose Range answers' bodies failed twice (a compressed slice that can't be decoded,
+   * or a link that drops them): fetched whole (WHOLE_MAX at most), Range staying on for others. */
+  private rangeBroken = new Set<string>();
 
   /** The working set: its sets' pieces still to fetch, whether each is fetched now (eager: the
    * first set from the start, a later one once the program reads from it), and how many of its
@@ -867,7 +870,7 @@ export class ProgramFiles {
       if (RANK[cls] > RANK[pending.cls]) pending.cls = cls;
       return pending.data;
     }
-    if (n >= 0 && this.noRange) {
+    if (n >= 0 && (this.noRange || this.rangeBroken.has(path))) {
       const from = n * CHUNK;
       return this.fetchPiece(path, entry, -1, cls).then((d) => d?.subarray(from, from + this.pieceSize(entry, n)));
     }
@@ -1060,9 +1063,13 @@ export class ProgramFiles {
           if (flight?.aborted) return undefined;
           if (!dog.stalled()) {
             failed++;
-            // A body that can't be decoded (a compressed slice) fails the same way every time.
-            if (range && failed >= 2) {
-              this.giveUpRange(`${path} (${range}): ${e}`);
+            // A body that can't be decoded (a compressed slice) fails the same way every time:
+            // this file whole, if that fits in memory. Not Range for good: a dropped connection
+            // fails a body too, and a server error (5xx) or a request that got no answer says
+            // nothing about Range; without it a large file would come whole into memory.
+            if (range && status >= 200 && status < 300 && failed >= 2 && entry.size <= WHOLE_MAX) {
+              if (!this.rangeBroken.has(path)) this.log(`${path}: Range answers fail (${e}): the whole file instead.\n`);
+              this.rangeBroken.add(path);
               return this.download(path, entry, -1, flight, cls);
             }
             if (failed === 5) throw e;
