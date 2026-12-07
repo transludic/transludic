@@ -12,6 +12,8 @@
 //   and right after a failure, each only if more blocks ran since the last. The body is bytes
 //   with no Content-Type and the rest is in the query, so another origin's server gets it without
 //   a CORS preflight; keepalive when it fits (64 KiB), so a post sent as the page goes survives.
+//   At pagehide, which can't wait for the compression, the dump goes uncompressed with
+//   sendBeacon (text/plain, no preflight either) if it fits.
 
 import type { CoverageDump } from "./testrun.js";
 
@@ -55,7 +57,25 @@ export class CoverageUpload {
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") void this.upload();
     });
+    addEventListener("pagehide", () => this.last());
     (globalThis as any).coverageUpload = () => this.upload();
+  }
+
+  /** The page is going: what ran since the last upload, uncompressed. */
+  private last(): void {
+    const dump = this.dump();
+    if (!dump) return;
+    const hit = dump.modules.reduce((n, m) => n + m.hit, 0);
+    if (hit === this.lastHit) return;
+    const json = JSON.stringify(dump);
+    if (json.length >= 60000) return;
+    if (navigator.sendBeacon(this.query(), new Blob([json], { type: "text/plain" }))) this.lastHit = hit;
+  }
+
+  private query(): string {
+    const u = new URL(this.url, location.href);
+    u.search = new URLSearchParams({ session: this.session, build: this.build, exe: this.exe }).toString();
+    return u.href;
   }
 
   /** Post the blocks hit so far, if more than at the last post. Resolves to the HTTP status, or
@@ -70,10 +90,7 @@ export class CoverageUpload {
     try {
       const json = new Blob([JSON.stringify(dump)]).stream().pipeThrough(new CompressionStream("gzip"));
       const body = await new Response(json).arrayBuffer();
-      const q = new URLSearchParams({ session: this.session, build: this.build, exe: this.exe });
-      const u = new URL(this.url, location.href);
-      u.search = q.toString();
-      const response = await fetch(u, { method: "POST", body, keepalive: body.byteLength < 60000 });
+      const response = await fetch(this.query(), { method: "POST", body, keepalive: body.byteLength < 60000 });
       if (response.ok) this.lastHit = hit;
       this.uploads++;
       (globalThis as any).coverageUploads = this.uploads;
