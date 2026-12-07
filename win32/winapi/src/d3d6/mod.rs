@@ -107,7 +107,15 @@ pub const DDLOCK_WRITEONLY: u32 = 0x20;
 const USAGE_RT: u32 = 1;
 const USAGE_DS: u32 = 2;
 
-/// The display modes reported (EnumDisplayModes), each at 16 and 32 bits per pixel.
+/// The bits per pixel each of MODES is reported at (EnumDisplayModes). Wine's
+/// ddraw7_EnumDisplayModes (dlls/ddraw/ddraw.c) lists the display's modes in B8G8R8X8, B5G6R5
+/// and P8, so an 8-bit palettized mode is there for programs that want one: the Dark Engine's
+/// software renderer runs in it (Thief II's RGB-lit world draws only there: its 16-bit
+/// software path leaves those surfaces black, under Wine on 16-bit too). 8 comes last, after
+/// the modes reported before it was added.
+pub const MODE_BPPS: [u32; 3] = [16, 32, 8];
+
+/// The display modes reported (EnumDisplayModes), each at MODE_BPPS.
 const MODES: [(u32, u32); 5] = [
     (640, 480),
     (800, 600),
@@ -230,6 +238,11 @@ pub struct State {
     pub mode: Option<(u32, u32, u32)>,
     /// The primary surface and the back buffer of its flipping chain.
     pub primary: u32,
+    /// The palette attached to the primary surface (SetPalette): an 8-bit mode's screen
+    /// colors (Wine: the swapchain's palette, wined3d_swapchain_set_palette).
+    pub screen_palette: u32,
+    /// The surface last presented: what is on the screen.
+    pub shown: u32,
     /// The device's viewports (AddViewport) and the current one.
     pub device_viewports: Vec<u32>,
     pub viewport: u32,
@@ -550,17 +563,28 @@ fn put_object(this: u32, kind: Kind, mut obj: Object) {
     d3d9::lock().objects.insert(this, obj);
 }
 
-/// Make a surface of `w` x `h` in `format`, its pixels where `usage` (render target, depth)
-/// puts them. Returns its interface pointer.
-fn new_surface(ctx: &mut Context, caps: u32, caps2: u32, w: u32, h: u32, format: u32) -> u32 {
-    let this = IDirectDrawSurface4::new(ctx);
-    let usage = if caps & DDSCAPS_ZBUFFER != 0 {
+/// Where a surface of `caps` in `format` keeps its pixels: a depth stencil or render target in
+/// GL (d3d9 usage), or guest memory (0).
+fn surface_usage(caps: u32, format: u32) -> u32 {
+    if caps & DDSCAPS_ZBUFFER != 0 {
         USAGE_DS
+    } else if format == fmt::P8 {
+        // A palettized surface (an 8-bit mode's primary and back buffer) stays in guest
+        // memory: GL can't draw into it or read it back as indices. It is shown through the
+        // screen palette (the primary's, `screen_palette`), converted as it's uploaded.
+        0
     } else if caps & (DDSCAPS_3DDEVICE | DDSCAPS_PRIMARYSURFACE | DDSCAPS_BACKBUFFER) != 0 {
         USAGE_RT
     } else {
         0
-    };
+    }
+}
+
+/// Make a surface of `w` x `h` in `format`, its pixels where `usage` (render target, depth)
+/// puts them. Returns its interface pointer.
+fn new_surface(ctx: &mut Context, caps: u32, caps2: u32, w: u32, h: u32, format: u32) -> u32 {
+    let this = IDirectDrawSurface4::new(ctx);
+    let usage = surface_usage(caps, format);
     let kind = if caps & DDSCAPS_TEXTURE != 0 {
         Kind::Texture
     } else {
@@ -796,12 +820,22 @@ fn free_surface(ctx: &mut Context, this: u32) {
         }
     }
     if lock().primary == this {
-        lock().primary = 0;
+        {
+            let mut st = lock();
+            st.primary = 0;
+            st.screen_palette = 0;
+        }
         crate::user32::clear_ddraw_primary();
     }
     let mut gone = vec![this];
     gone.extend(&owned_keys);
     gone.extend(&children);
+    {
+        let mut st6 = lock();
+        if gone.contains(&st6.shown) {
+            st6.shown = 0;
+        }
+    }
     {
         // Unbind them wherever the device has them.
         let mut st = d3d9::lock();
@@ -1151,12 +1185,45 @@ pub fn present(ctx: &mut Context, rt: u32) {
     }
     crate::memstat::tick(ctx);
     crate::idle::progress(crate::idle::Progress::Frame);
+    lock().shown = rt;
     let obj = surf(rt).map_or(rt, |s| s.obj);
     let mut st = d3d9::lock();
     let frame = backend::present(ctx, &mut st, obj);
     drop(st);
     backend::show(ctx, frame);
     d3d9::frame_done(ctx);
+}
+
+/// The screen palette (the primary's, `entries`) changed or was attached: palettized surfaces
+/// are shown through it from now on, and the front buffer is shown again in its colors, as
+/// Wine's palette SetEntries and SetPalette do (ddraw_surface_update_frontbuffer). Here Flip
+/// shows the back buffer rather than swapping (`present`): a flipping chain's new colors show
+/// at its next Flip; a front buffer drawn into directly (the Dark Engine's menus) is shown
+/// again through `primary_written`, at most as often as its writes are. The screen has no
+/// alpha: peFlags are flags there (PC_NOCOLLAPSE...), so the entries are made opaque.
+pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
+    let mut opaque = *entries;
+    for e in opaque.iter_mut() {
+        e[3] = 0xff;
+    }
+    d3d9::lock().palettes.insert(0, opaque);
+    backend::set_palette(&opaque);
+    let (primary, shown) = {
+        let st = lock();
+        (st.primary, st.shown)
+    };
+    let chain: Vec<u32> = surf(primary)
+        .map(|p| std::iter::once(primary).chain(p.attached).collect())
+        .unwrap_or_default();
+    for s in &chain {
+        if surf(*s).is_some_and(|x| x.format == fmt::P8) {
+            // Converted again at its next upload.
+            mark_written(*s);
+        }
+    }
+    if shown == primary && surf(primary).is_some_and(|x| x.format == fmt::P8) {
+        primary_written(ctx, primary);
+    }
 }
 
 fn read_rect(ctx: &Context, rect: u32, w: u32, h: u32) -> [i32; 4] {

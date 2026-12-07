@@ -175,3 +175,98 @@ fn texture_load_of_another_size_fails() {
         },
     );
 }
+
+/// EnumDisplayModes lists every mode at 8 bits per pixel too (palettized), as Wine's
+/// ddraw7_EnumDisplayModes does (B8G8R8X8, B5G6R5, P8): the Dark Engine's software renderer
+/// takes 640x480x8. A filter on the bit count keeps only that depth's modes.
+#[test]
+fn display_modes_include_8_bit() {
+    let all = listed_modes((None, None, None));
+    assert!(all.contains(&(640, 480, 8)));
+    assert!(all.contains(&(640, 480, 16)) && all.contains(&(640, 480, 32)));
+    // The modes reported before the 8-bit ones were added keep their places.
+    assert_eq!(all[0], (640, 480, 16));
+    let eight = listed_modes((None, None, Some(8)));
+    assert_eq!(eight.len(), MODES.len());
+    assert!(eight.iter().all(|&(_, _, bpp)| bpp == 8));
+    assert_eq!(
+        listed_modes((Some(640), Some(480), Some(8))),
+        vec![(640, 480, 8)]
+    );
+}
+
+/// An 8-bit mode's primary surface and back buffer are kept in guest memory (not GL render
+/// targets: their pixels are palette indices), and a palette attached to the primary is the
+/// screen's: its SetEntries marks the palettized chain for conversion again, with opaque
+/// colors (a screen palette's peFlags aren't alpha).
+#[test]
+fn palettized_primary_and_screen_palette() {
+    in_own_process(
+        concat!(module_path!(), "::palettized_primary_and_screen_palette"),
+        || {
+            let mut ctx = context();
+            let caps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX;
+            assert_eq!(
+                surface_usage(caps, fmt::P8),
+                0,
+                "a P8 primary is a GL render target"
+            );
+            assert_eq!(
+                surface_usage(DDSCAPS_BACKBUFFER | DDSCAPS_3DDEVICE, fmt::P8),
+                0
+            );
+            assert_eq!(surface_usage(caps, fmt::R5G6B5), USAGE_RT);
+            assert_eq!(surface_usage(DDSCAPS_ZBUFFER, fmt::D16), USAGE_DS);
+
+            let (primary, back, pal, other, table) = (0x3000, 0x3010, 0x3100, 0x3110, 0x5000);
+            for (this, c) in [(primary, caps), (back, DDSCAPS_BACKBUFFER)] {
+                put_object(this, Kind::Surface, d3d9::surface(64, 32, fmt::P8, 0, 0, 0));
+                lock().surfaces.insert(
+                    this,
+                    Surf {
+                        refs: 1,
+                        caps: c,
+                        width: 64,
+                        height: 32,
+                        format: fmt::P8,
+                        obj: this,
+                        attached: if this == primary { vec![back] } else { vec![] },
+                        ..Default::default()
+                    },
+                );
+            }
+            lock().primary = primary;
+            let mut entries = [[0u8; 4]; 256];
+            for (i, e) in entries.iter_mut().enumerate() {
+                *e = [i as u8, 0, 0, 0x04];
+            }
+            lock().palettes.insert(pal, entries);
+            lock().palettes.insert(other, entries);
+            assert_eq!(
+                IDirectDrawSurface4::SetPalette(&mut ctx, primary, pal),
+                DD_OK
+            );
+            assert_eq!(lock().screen_palette, pal);
+            assert_eq!(d3d9::lock().palettes[&0][7], [7, 0, 0, 0xff]);
+
+            for s in [primary, back] {
+                d3d9::lock().objects.get_mut(&s).unwrap().dirty = false;
+            }
+            ctx.memory.write::<[u8; 4]>(table, [1, 2, 3, 0]);
+            // Another palette's entries don't touch the screen's colors or its surfaces.
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(&mut ctx, other, 0, 0, 1, table),
+                DD_OK
+            );
+            assert!(!d3d9::lock().objects[&back].dirty);
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(&mut ctx, pal, 0, 0, 1, table),
+                DD_OK
+            );
+            for s in [primary, back] {
+                assert!(d3d9::lock().objects[&s].dirty, "{s:#x} not converted again");
+            }
+            assert_eq!(d3d9::lock().palettes[&0][0], [1, 2, 3, 0xff]);
+        },
+    );
+}

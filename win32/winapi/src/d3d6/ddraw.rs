@@ -66,8 +66,22 @@ fn display_mode_desc(ctx: &mut Context, desc: u32) {
         .write::<[u32; 8]>(desc + 72, pf_of_format(format));
 }
 
-/// EnumDisplayModes: MODES at 16 and 32 bits per pixel, matched against the filter's width,
-/// height and bit count when given. LPDDENUMMODESCALLBACK(2) (desc, context).
+/// The modes EnumDisplayModes reports: MODES at each of MODE_BPPS, those matching the filter's
+/// width, height and bit count where given (width, height, bits per pixel).
+pub fn listed_modes(want: (Option<u32>, Option<u32>, Option<u32>)) -> Vec<(u32, u32, u32)> {
+    MODE_BPPS
+        .iter()
+        .flat_map(|&bpp| MODES.iter().map(move |&(w, h)| (w, h, bpp)))
+        .filter(|&(w, h, bpp)| {
+            !(want.0.is_some_and(|x| x != w)
+                || want.1.is_some_and(|x| x != h)
+                || want.2.is_some_and(|x| x != bpp))
+        })
+        .collect()
+}
+
+/// EnumDisplayModes: `listed_modes`, matched against the filter when given.
+/// LPDDENUMMODESCALLBACK(2) (desc, context).
 fn enum_modes(ctx: &mut Context, filter: u32, context: u32, cb: u32, size: u32) {
     let want = if filter != 0 {
         let flags = ctx.memory.read::<u32>(filter + 4);
@@ -79,22 +93,14 @@ fn enum_modes(ctx: &mut Context, filter: u32, context: u32, cb: u32, size: u32) 
         (None, None, None)
     };
     let desc = heap_alloc(ctx, 124);
-    'modes: for bpp in [16, 32] {
-        for (w, h) in MODES {
-            if want.0.is_some_and(|x| x != w)
-                || want.1.is_some_and(|x| x != h)
-                || want.2.is_some_and(|x| x != bpp)
-            {
-                continue;
-            }
-            ctx.memory.write::<u32>(desc, size);
-            let saved = lock().mode;
-            lock().mode = Some((w, h, bpp));
-            display_mode_desc(ctx, desc);
-            lock().mode = saved;
-            if ctx.call_guest(Cont(Context::enter_func, cb), &[desc, context]) == 0 {
-                break 'modes;
-            }
+    for (w, h, bpp) in listed_modes(want) {
+        ctx.memory.write::<u32>(desc, size);
+        let saved = lock().mode;
+        lock().mode = Some((w, h, bpp));
+        display_mode_desc(ctx, desc);
+        lock().mode = saved;
+        if ctx.call_guest(Cont(Context::enter_func, cb), &[desc, context]) == 0 {
+            break;
         }
     }
     heap_free(ctx, desc);
@@ -1357,13 +1363,28 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (IDirectDrawPalette *palette)
+    // Wine: dlls/ddraw/surface.c ddraw_surface_set_palette (the primary's palette is the
+    // screen's: wined3d_swapchain_set_palette, then the front buffer shown again).
     #[win32_derive::dllexport]
-    pub fn SetPalette(_ctx: &mut Context, this: u32, palette: u32) -> u32 {
+    pub fn SetPalette(ctx: &mut Context, this: u32, palette: u32) -> u32 {
         note("IDirectDrawSurface4::SetPalette");
-        if let Some(s) = lock().surfaces.get_mut(&this) {
-            s.palette = palette;
-        }
-        if let Some(p) = lock().palettes.get(&palette).copied() {
+        let primary = {
+            let mut st = lock();
+            if let Some(s) = st.surfaces.get_mut(&this) {
+                s.palette = palette;
+            }
+            let primary = this != 0 && this == st.primary;
+            if primary {
+                st.screen_palette = palette;
+            }
+            primary
+        };
+        let entries = lock().palettes.get(&palette).copied();
+        if primary {
+            if let Some(p) = entries {
+                screen_palette_changed(ctx, &p);
+            }
+        } else if let Some(p) = entries {
             let mut st = d3d9::lock();
             st.palettes.insert(0, p);
             drop(st);
@@ -1619,7 +1640,13 @@ pub mod IDirectDrawPalette {
             }
             *p
         };
-        backend::set_palette(&p);
+        // Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries (the primary's palette: the
+        // front buffer is shown again in the new colors).
+        if this == lock().screen_palette {
+            screen_palette_changed(ctx, &p);
+        } else {
+            backend::set_palette(&p);
+        }
         DD_OK
     }
 }
