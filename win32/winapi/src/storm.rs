@@ -142,9 +142,12 @@ fn run_native(ctx: &mut Context, kind: Kind, p: &Params) -> (u32, u32, u32) {
     let w = p.width as usize;
     let head = ((4 - (p.dst & 3)) & 3).min(p.width) as usize;
     let (quads, tail) = ((w - head) / 4, (w - head) % 4);
-    let (mut dst, mut src) = (p.dst as usize, p.src as usize);
+    // Guest addresses: a row advance is a 32-bit add (a negative pitch wraps), widened only to
+    // index (as usize, a negative u32 advance would add 4 GB on a 64-bit host).
+    let (mut dst32, mut src32) = (p.dst, p.src);
     let t = p.ebp as usize;
     for _ in 0..p.height {
+        let (dst, src) = (runtime::fold(dst32) as usize, runtime::fold(src32) as usize);
         match kind {
             Kind::Copy => mem.copy_within(src..src + w, dst),
             Kind::BlendDS | Kind::BlendSD => {
@@ -178,8 +181,8 @@ fn run_native(ctx: &mut Context, kind: Kind, p: &Params) -> (u32, u32, u32) {
                 }
             }
         }
-        dst = dst.wrapping_add(w).wrapping_add(p.dst_advance as usize);
-        src = src.wrapping_add(w).wrapping_add(p.src_advance as usize);
+        dst32 = dst32.wrapping_add(p.width).wrapping_add(p.dst_advance);
+        src32 = src32.wrapping_add(p.width).wrapping_add(p.src_advance);
     }
     (ecx, edx, ebx)
 }
@@ -499,9 +502,11 @@ fn sblt_rows(
     copy: bool,
 ) {
     let mem = &mut ctx.memory.bytes;
-    let (mut d, mut s) = (dst as usize, src as usize);
+    // 32-bit guest addresses, as run_native's: a negative pitch wraps within them.
+    let (mut d32, mut s32) = (dst, src);
     let pat = pattern.to_le_bytes();
     for _ in 0..height {
+        let (d, s) = (runtime::fold(d32) as usize, runtime::fold(s32) as usize);
         if copy {
             // Dword by dword, front to back (what the row code does, overlap included).
             for i in (0..w).step_by(4) {
@@ -513,7 +518,48 @@ fn sblt_rows(
                 mem[d + i..][..4].copy_from_slice(&pat);
             }
         }
-        d = d.wrapping_add(dpitch as usize);
-        s = s.wrapping_add(spitch as usize);
+        d32 = d32.wrapping_add(dpitch);
+        s32 = s32.wrapping_add(spitch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::context;
+
+    /// A negative pitch (a bottom-up bitmap: each row's address below the last) is a 32-bit
+    /// wrap: the rows go up through guest memory instead of indexing 4 GB past it on a 64-bit
+    /// host.
+    #[test]
+    fn negative_pitch_rows_go_up() {
+        let mut ctx = context();
+        let (src, dst) = (0x2000u32, 0x3100u32);
+        for i in 0..8 {
+            ctx.memory.write::<u8>(src + i, i as u8 + 1);
+        }
+        // Two rows of 4: the source's are consecutive, the destination's 0x100 bytes apart,
+        // going up.
+        let p = Params {
+            width: 4,
+            height: 2,
+            dst_advance: (-0x104i32) as u32,
+            src_advance: 0,
+            dst,
+            src,
+            ebp: 0,
+            ecx: 0,
+            edx: 0,
+            ebx: 0,
+        };
+        run_native(&mut ctx, Kind::Copy, &p);
+        assert_eq!(ctx.memory[dst..][..4], [1, 2, 3, 4]);
+        assert_eq!(ctx.memory[dst - 0x100..][..4], [5, 6, 7, 8]);
+
+        // SBltROP3's rows: the same, by its pitch arguments.
+        let dst = 0x5100u32;
+        sblt_rows(&mut ctx, dst, src, 4, 2, (-0x100i32) as u32, 4, 0, true);
+        assert_eq!(ctx.memory[dst..][..4], [1, 2, 3, 4]);
+        assert_eq!(ctx.memory[dst - 0x100..][..4], [5, 6, 7, 8]);
     }
 }
