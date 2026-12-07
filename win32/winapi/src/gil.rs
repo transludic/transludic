@@ -91,6 +91,7 @@ pub struct Enter;
 /// `name`: the builtin's (the prototype's per-builtin lock statistics).
 #[inline(always)]
 pub fn enter(_name: &'static str) -> Enter {
+    held::event(held::ENTER);
     Enter
 }
 
@@ -99,8 +100,147 @@ impl Drop for Enter {
     /// slice hands the turn over (`time_slice`). One load when no thread waits for the turn.
     #[inline(always)]
     fn drop(&mut self) {
+        held::event(held::RETURN);
         if WAITING.load(Ordering::Relaxed) != 0 {
             time_slice();
+        }
+    }
+}
+
+/// The turn held with no builtin call (`turn-held`): a thread that loops in its own code
+/// without calling winapi keeps the turn, and the threads waiting for it never run; when what it
+/// waits for is their work, nothing moves again. tc's spin checks (spin_wait) hand the turn over
+/// in the loops that only read; a loop that also stores doesn't (deusex-web threads/hangs.c
+/// flagspin, counting, stopflag, storespin: PARALLEL.md, a known limit of turns, which parallel
+/// mode lifts). So that it shows if a game ever does it, a thread waiting for the turn checks
+/// once a second: the same turn, no builtin entered or left for HELD_MS, and the last thing the
+/// holder did was return to its code (or start a thread's; a callback the program runs from
+/// inside a builtin, e.g. a window procedure, counts as the builtin). Then a `turn-held`
+/// failure (crash.rs: THESEUS_FAIL natively, telemetry on the web) gives the holder's last
+/// return address, once per hold.
+/// Costs a builtin two relaxed loads and three stores (no locked instruction).
+pub mod held {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    pub const ENTER: u32 = 0;
+    pub const RETURN: u32 = 1;
+    /// How long the turn may stay with a thread in its own code, with another waiting (ms).
+    pub const HELD_MS: u32 = 5000;
+
+    /// Builtin entries and returns (only the turn's holder makes them, so a plain increment).
+    static EVENTS: AtomicU32 = AtomicU32::new(0);
+    /// The latest event: ENTER or RETURN.
+    static LAST: AtomicU32 = AtomicU32::new(ENTER);
+    /// Where the latest builtin call returns to (trace::note_call).
+    static RET: AtomicU32 = AtomicU32::new(0);
+
+    #[inline(always)]
+    pub fn event(kind: u32) {
+        EVENTS.store(
+            EVENTS.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
+        LAST.store(kind, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn note_ret(ret: u32) {
+        RET.store(ret, Ordering::Relaxed);
+    }
+
+    /// What a waiting thread saw: the turn being served, the events, and since when (ms).
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub struct Seen {
+        pub serving: u64,
+        pub events: u32,
+        pub since: u32,
+        pub reported: bool,
+    }
+
+    impl Seen {
+        pub fn new(serving: u64, now: u32) -> Self {
+            Seen {
+                serving,
+                events: EVENTS.load(Ordering::Relaxed),
+                since: now,
+                reported: false,
+            }
+        }
+    }
+
+    /// A waiting thread's check (once a second): whether to report the turn held now. `seen`
+    /// is updated: a change of turn or an event starts the count again.
+    pub fn check(seen: &mut Seen, serving: u64, events: u32, in_guest: bool, now: u32) -> bool {
+        if seen.serving != serving || seen.events != events {
+            *seen = Seen {
+                serving,
+                events,
+                since: now,
+                reported: false,
+            };
+            return false;
+        }
+        if seen.reported || !in_guest || now.wrapping_sub(seen.since) < HELD_MS {
+            return false;
+        }
+        seen.reported = true;
+        true
+    }
+
+    /// The check with the live counters; reports when it fires.
+    pub fn watch(seen: &mut Seen, serving: u64) {
+        let now = host::host().time();
+        let events = EVENTS.load(Ordering::Relaxed);
+        let in_guest = LAST.load(Ordering::Relaxed) == RETURN;
+        if check(seen, serving, events, in_guest, now) {
+            let ret = RET.load(Ordering::Relaxed);
+            let secs = now.wrapping_sub(seen.since) / 1000;
+            log::warn!(
+                "turn-held|{ret:#x}: the turn has been in the program's code for {secs} s with no winapi call, another thread waiting"
+            );
+            crate::crash::report_failure(
+                "turn-held",
+                &format!(
+                    ",\"addr\":\"{ret:#x}\",\"msg\":\"the turn held {secs} s in the program's code (no winapi call) with a thread waiting for it\""
+                ),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn seen(serving: u64, events: u32, since: u32) -> Seen {
+            Seen {
+                serving,
+                events,
+                since,
+                reported: false,
+            }
+        }
+
+        /// Held in the program's code past HELD_MS: reported once; a builtin call, a hand-over,
+        /// or a holder inside a builtin (a long host call) don't count.
+        #[test]
+        fn held_reported_once() {
+            let mut s = seen(3, 10, 1000);
+            assert!(!check(&mut s, 3, 10, true, 1000 + HELD_MS - 1));
+            assert!(check(&mut s, 3, 10, true, 1000 + HELD_MS));
+            assert!(!check(&mut s, 3, 10, true, 1000 + 3 * HELD_MS));
+            // An event: counting starts again.
+            assert!(!check(&mut s, 3, 11, true, 1000 + 4 * HELD_MS));
+            assert_eq!(s, seen(3, 11, 1000 + 4 * HELD_MS));
+            assert!(check(&mut s, 3, 11, true, 1000 + 5 * HELD_MS));
+            // The turn moved on.
+            let mut s = seen(3, 10, 0);
+            assert!(!check(&mut s, 4, 10, true, HELD_MS));
+            // Inside a builtin all along: not the program's code.
+            let mut s = seen(3, 10, 0);
+            assert!(!check(&mut s, 3, 10, false, 2 * HELD_MS));
+            // The clock wraps.
+            let mut s = seen(3, 10, u32::MAX - 100);
+            assert!(check(&mut s, 3, 10, true, HELD_MS));
         }
     }
 }
@@ -308,8 +448,16 @@ fn acquire_turn() {
     let mut turn = TURN.lock().unwrap();
     let ticket = turn.take();
     WAITING.fetch_add(1, Ordering::Relaxed);
+    // Waiting, check once a second that the holder isn't stuck in its own code (`held`).
+    let mut seen = held::Seen::new(turn.serving, host::host().time());
     while turn.serving != ticket {
-        turn = PASSED.wait(turn).unwrap();
+        let (t, waited) = PASSED
+            .wait_timeout(turn, std::time::Duration::from_secs(1))
+            .unwrap();
+        turn = t;
+        if waited.timed_out() && turn.serving != ticket {
+            held::watch(&mut seen, turn.serving);
+        }
     }
     WAITING.fetch_sub(1, Ordering::Relaxed);
     drop(turn);
@@ -609,6 +757,8 @@ pub fn thread_body(ticket: u64, body: impl FnOnce()) {
         acquire();
     }
     let _done = Done;
+    // The thread's entry point: the program's code (`held`), as at a builtin's return.
+    held::event(held::RETURN);
     body();
 }
 
