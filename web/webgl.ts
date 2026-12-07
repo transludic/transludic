@@ -609,7 +609,16 @@ export class WebGL {
           this.presented = true;
           const [fb, w, h] = [o[u[p]!], i[p + 1]!, i[p + 2]!];
           if (this.scissor) gl.disable(gl.SCISSOR_TEST);
-          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+          // Touch the canvas before the blit (an empty clear), then bind the frame for reading.
+          // Once a frame has been shown, the canvas's next command clears it first
+          // (preserveDrawingBuffer false). In a WebKitGTK window, when that clear happened in
+          // the blit itself, the blit read from the cleared canvas instead of the frame: right
+          // after it, the canvas and the bound read framebuffer both read black, and Thief's
+          // menus and mission showed black (Deus Ex didn't). Headless screenshots and
+          // ?glpreserve never showed it.
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.clear(0);
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
           gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
           gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
           if (this.scissor) gl.enable(gl.SCISSOR_TEST);
