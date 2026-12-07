@@ -28,11 +28,16 @@ pub struct ClassInfo {
     pub hbr_background: u32,
     pub menu_name: u32,
     pub hicon_sm: u32,
+    /// Registered with the W function: its windows' procedure takes Unicode messages.
+    pub unicode: bool,
 }
 
 pub struct WndInfo {
     pub class: u16,
     pub wndproc: u32,
+    /// IsWindowUnicode: the procedure is a W one (its class's; SetWindowLongA/W(GWL_WNDPROC)
+    /// changes it).
+    pub unicode: bool,
     pub style: u32,
     pub ex_style: u32,
     pub parent: u32,
@@ -135,6 +140,7 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
         hbr_background: 0,
         menu_name: 0,
         hicon_sm: 0,
+        unicode: ctx.try_proc_addr(super::DefWindowProcW_stdcall).is_some(),
     });
 }
 
@@ -242,6 +248,7 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
         hbr_background: r(32),
         menu_name: r(36),
         hicon_sm: r(44),
+        unicode: wide,
     };
     log::info!("RegisterClassEx({:?}) = {atom:#x}", class.name);
     // window.rs keeps one class for painting (its background); that is never needed for
@@ -324,10 +331,10 @@ pub fn create_window_ex(
 ) -> Option<HWND> {
     let key = class_key(ctx, class, wide);
     let atom = find_class(ctx, &key)?;
-    let (wndproc, wnd_extra) = {
+    let (wndproc, wnd_extra, unicode) = {
         let ws = state().windows.borrow();
         let c = ws.classes.iter().find(|c| c.atom == atom).unwrap();
-        (c.wndproc, c.wnd_extra.max(0) as usize)
+        (c.wndproc, c.wnd_extra.max(0) as usize, c.unicode)
     };
     let title = if name == 0 {
         String::new()
@@ -353,6 +360,7 @@ pub fn create_window_ex(
             WndInfo {
                 class: atom,
                 wndproc,
+                unicode,
                 style,
                 ex_style,
                 parent,
@@ -459,8 +467,13 @@ fn get_window_long(hwnd: HWND, index: i32) -> u32 {
     .unwrap_or(0)
 }
 
-fn set_window_long(hwnd: HWND, index: i32, value: u32) -> u32 {
+fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
     with_window(hwnd, |w| {
+        if index == GWL_WNDPROC {
+            // Wine: dlls/win32u/window.c set_window_long (WINPROC_AllocProc(newval, ansi)):
+            // the new procedure is A or W as the function that set it.
+            w.unicode = wide;
+        }
         let slot = match index {
             GWL_WNDPROC => &mut w.wndproc,
             GWL_HINSTANCE => &mut w.hinstance,
@@ -497,12 +510,12 @@ pub fn GetWindowLongA(_ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn SetWindowLongW(_ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32) -> u32 {
-    set_window_long(hWnd, nIndex, dwNewLong)
+    set_window_long(hWnd, nIndex, dwNewLong, true)
 }
 
 #[win32_derive::dllexport]
 pub fn SetWindowLongA(_ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32) -> u32 {
-    set_window_long(hWnd, nIndex, dwNewLong)
+    set_window_long(hWnd, nIndex, dwNewLong, false)
 }
 
 #[win32_derive::dllexport]
@@ -536,6 +549,24 @@ pub fn IsWindow(_ctx: &mut Context, hWnd: HWND) -> bool {
         .borrow()
         .windows
         .contains_key(&hWnd.to_raw())
+}
+
+/// IsWindowUnicode: whether the window's procedure takes Unicode messages; FALSE for a handle
+/// that isn't a window, as Wine's.
+// Wine: dlls/win32u/window.c is_window_unicode (get_window_wndproc_handle's ansi flag)
+#[win32_derive::dllexport]
+pub fn IsWindowUnicode(_ctx: &mut Context, hWnd: HWND) -> bool {
+    if let Some(u) = with_window(hWnd, |w| w.unicode) {
+        return u;
+    }
+    if state().window.borrow().is_some() && !hWnd.is_null() {
+        // window.rs's single host window (no class record): its A/W isn't kept.
+        crate::faked::faked!(
+            "user32",
+            "IsWindowUnicode on window.rs's host window: FALSE (A/W not tracked)"
+        );
+    }
+    false
 }
 
 #[win32_derive::dllexport]
@@ -908,6 +939,7 @@ pub fn create_dialog(ctx: &mut Context, parent: u32, dlgproc: u32, param: u32) -
             WndInfo {
                 class: atom,
                 wndproc: dlgproc,
+                unicode: false, // (CreateDialogParam's A/W isn't passed down)
                 style: WS_POPUP,
                 ex_style: 0,
                 parent,

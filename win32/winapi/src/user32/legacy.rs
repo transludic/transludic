@@ -61,6 +61,18 @@ pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
     lpsz
 }
 
+/// CharNextA: the next character; the ANSI code page (GetACP: 1252) has no lead bytes, so one
+/// byte on, and not past the terminator.
+// Wine: dlls/kernelbase/string.c CharNextA, CharNextExA
+#[win32_derive::dllexport]
+pub fn CharNextA(ctx: &mut Context, lpsz: u32) -> u32 {
+    if ctx.memory.read::<u8>(lpsz) == 0 {
+        lpsz
+    } else {
+        lpsz.wrapping_add(1)
+    }
+}
+
 /// Hooks are accepted and never called (id Tech 4's win_notaskkeys low-level keyboard hook).
 #[win32_derive::dllexport]
 pub fn SetWindowsHookExA(
