@@ -186,7 +186,8 @@ impl Mouse {
     /// The cursor moved by (dx, dy) from where it is, kept inside the window, with the
     /// buttons held as they are.
     pub fn moved(&self, dx: i32, dy: i32) -> host::MouseMessage {
-        self.at(self.x + dx, self.y + dy)
+        // (Saturating: a motion that would overflow is clamped to the window anyway.)
+        self.at(self.x.saturating_add(dx), self.y.saturating_add(dy))
     }
 
     /// Whether the program draws its own cursor from relative motion: it hid the system

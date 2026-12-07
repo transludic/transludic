@@ -999,3 +999,7 @@ pub fn SendMessageA(
 ) -> u32 {
     super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
 }
+
+#[cfg(test)]
+#[path = "edge_tests.rs"]
+mod edge_tests;
