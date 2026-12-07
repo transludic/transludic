@@ -114,7 +114,8 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
         return;
     }
     // DefWindowProc, as the program has it: W, else A (a program importing only one has only
-    // that one; Prey's engine imports DefWindowProcA).
+    // that one; Prey's engine imports DefWindowProcA); 0 (call_wndproc's DefWindowProc) with
+    // neither.
     let wndproc = ctx
         .try_proc_addr(super::DefWindowProcW_stdcall)
         .or_else(|| ctx.try_proc_addr(super::DefWindowProcA_stdcall))
@@ -154,8 +155,12 @@ fn find_class_registered(key: &Result<u16, String>) -> Option<u16> {
 }
 
 /// Call a window procedure (guest code or a builtin such as DefWindowProc), returning its
-/// result.
+/// result. 0 is DefWindowProc: a system class registered for a program that imports neither
+/// DefWindowProcA nor W has no guest address for it.
 pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
+    if wndproc == 0 {
+        return super::DefWindowProcW(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l);
+    }
     let f: Cont = ctx.indirect32(wndproc);
     ctx.call_guest(f, &[hwnd, msg, w, l])
 }
@@ -170,7 +175,7 @@ pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u
         .get(&hwnd)
         .map(|w| w.wndproc);
     match wndproc {
-        Some(p) if p != 0 => call_wndproc(ctx, p, hwnd, msg, w, l),
+        Some(p) => call_wndproc(ctx, p, hwnd, msg, w, l),
         _ => {
             log::warn!("SendMessage({hwnd:#x}, {msg:#x}): no such window");
             0
