@@ -779,13 +779,14 @@ pub fn note_stub(what: &'static str) {
 }
 
 /// A failure crash.rs reports (its JSON): sent as is, then the process ends (another thread's
-/// panic would leave the program running without it). The program's own error box ("fatal")
-/// is only an event: it may not be.
+/// panic would leave the program running without it). Those the program goes on from are only
+/// events: its own error box ("fatal"; it may not end), and a heap out of memory ("oom",
+/// kernel32 heap.rs: HeapAlloc returns NULL and the program may cope).
 pub fn failure(kind: &str, json: &str) {
     if !on() {
         return;
     }
-    if kind == "fatal" {
+    if matches!(kind, "fatal" | "oom") {
         event(json.to_string());
         return;
     }
@@ -1012,6 +1013,25 @@ mod tests {
                 None,
                 "the until step never saw its pixel"
             );
+        });
+    }
+
+    /// A heap out of memory ("oom") is reported, and the program goes on: HeapAlloc returned
+    /// NULL, which it may cope with.
+    #[test]
+    fn oom_is_an_event() {
+        in_own_process("bot::tests::oom_is_an_event", || {
+            let controller = controller(|mut ctl| {
+                ctl.send("step 1 5000");
+                let report = ctl.read();
+                ctl.send("step 100 5000");
+                (report, ctl)
+            });
+            super::init();
+            super::failure("oom", "{\"kind\":\"oom\",\"msg\":\"test\"}");
+            super::frame(4, 2, None);
+            let (report, _ctl) = controller.join().unwrap();
+            assert!(report.contains("\"kind\":\"oom\""), "{report}");
         });
     }
 
