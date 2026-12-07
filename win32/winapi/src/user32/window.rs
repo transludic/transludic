@@ -730,11 +730,12 @@ pub fn InvalidateRect(_ctx: &mut Context, _hWnd: HWND, _lpRect: Ptr<RECT>, _bEra
 }
 
 /// The desktop window: a handle of its own whose rect (GetWindowRect, GetClientRect) is the
-/// screen, DESKTOP_SIZE: 640x480, as GetSystemMetrics reports it. A program that centers its
-/// window on the desktop reads that rect (Halo, changing its resolution: with a null handle it
-/// got no rect and moved its window to 0x0).
+/// screen, DESKTOP_SIZE, the display mode Direct3D 9 reports too. A program that centers its
+/// window on the desktop reads that rect, and Halo also keeps only display modes smaller than it
+/// for a windowed game (0x4b8d50): with a null handle it got no rect (its mode list came out
+/// empty, and a 0x0 window), and with a 640x480 desktop no mode is smaller.
 pub const DESKTOP_HWND: u32 = 0x1_0010;
-pub const DESKTOP_SIZE: (u32, u32) = (640, 480);
+pub const DESKTOP_SIZE: (u32, u32) = (1920, 1080);
 
 pub fn desktop_rect() -> RECT {
     RECT {
@@ -758,9 +759,14 @@ pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
         let window = state().window.borrow();
         match window.as_ref() {
             Some(w) => w.borrow().rect(),
-            // No window yet (a null handle): the screen, as the desktop's. The Dark Engine asks
-            // before it makes its window.
-            None => desktop_rect(),
+            // No window yet (a null handle): 640x480, the screen GetSystemMetrics reports.
+            // The Dark Engine asks before it makes its window.
+            None => RECT {
+                left: 0,
+                top: 0,
+                right: 640,
+                bottom: 480,
+            },
         }
     };
     lpRect.write(&mut ctx.memory, rect).is_some()

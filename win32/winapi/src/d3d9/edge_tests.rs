@@ -189,3 +189,89 @@ fn reset_degenerate_sizes() {
         }
     });
 }
+
+/// EnumAdapterModes gives the modes GetAdapterModeCount counts, for that format, and nothing
+/// past them: D3DERR_INVALIDCALL for an index at or past the count and for a format without
+/// modes, with the caller's D3DDISPLAYMODE untouched (never a zeroed mode that reads as 0x0 at
+/// 0 Hz: Halo lists one).
+#[test]
+fn enum_adapter_modes_in_range_only() {
+    let mut ctx = context();
+    let at = 0x2000;
+    for format in [
+        D3DFMT_X8R8G8B8,
+        D3DFMT_R5G6B5,
+        D3DFMT_A8R8G8B8,
+        D3DFMT_UNKNOWN,
+    ] {
+        let count = IDirect3D9::GetAdapterModeCount(&mut ctx, 0, 0, format);
+        for mode in 0..count {
+            ctx.memory.write::<[u32; 4]>(at, [0; 4]);
+            assert_eq!(
+                IDirect3D9::EnumAdapterModes(&mut ctx, 0, 0, format, mode, at),
+                S_OK
+            );
+            let [w, h, hz, f] = ctx.memory.read::<[u32; 4]>(at);
+            assert!(
+                w >= 640 && h >= 480 && hz > 0,
+                "{format:#x} mode {mode}: {w}x{h} {hz} Hz"
+            );
+            assert_eq!(f, format);
+        }
+        for mode in [count, count + 1, u32::MAX] {
+            let marker = [0xdead_beef_u32; 4];
+            ctx.memory.write(at, marker);
+            assert_eq!(
+                IDirect3D9::EnumAdapterModes(&mut ctx, 0, 0, format, mode, at),
+                D3DERR_INVALIDCALL,
+                "{format:#x} mode {mode} of {count}"
+            );
+            assert_eq!(ctx.memory.read::<[u32; 4]>(at), marker);
+        }
+    }
+    // Another adapter has no modes.
+    assert_eq!(
+        IDirect3D9::GetAdapterModeCount(&mut ctx, 0, 1, D3DFMT_X8R8G8B8),
+        0
+    );
+    assert_eq!(
+        IDirect3D9::EnumAdapterModes(&mut ctx, 0, 1, D3DFMT_X8R8G8B8, 0, at),
+        D3DERR_INVALIDCALL
+    );
+}
+
+/// A windowed Reset to a 0 width or height takes the window's (640x480 with no window), each
+/// side on its own, as Windows and Wine do; full screen keeps 1280x720.
+#[test]
+fn reset_windowed_zero_takes_window_size() {
+    in_own_process(
+        concat!(module_path!(), "::reset_windowed_zero_takes_window_size"),
+        || {
+            for (w, h, windowed, want) in [
+                (0, 0, 1, (640, 480)),
+                (0, 600, 1, (640, 600)),
+                (800, 0, 1, (800, 480)),
+                (1024, 768, 1, (1024, 768)),
+                (0, 0, 0, (1280, 720)),
+                (0, 480, 0, (1280, 720)),
+            ] {
+                let mut pp = [0u32; 14];
+                (pp[0], pp[1], pp[8]) = (w, h, windowed);
+                default_size(&mut pp);
+                assert_eq!((pp[0], pp[1]), want, "{w}x{h} windowed {windowed}");
+            }
+        },
+    );
+}
+
+/// The display mode Direct3D reports is the desktop window's size, and that leaves smaller
+/// modes for a windowed game to pick (Halo keeps only modes smaller than the desktop).
+#[test]
+fn desktop_mode_is_desktop_window() {
+    let mut ctx = context();
+    let at = 0x2000;
+    assert_eq!(IDirect3D9::GetAdapterDisplayMode(&mut ctx, 0, 0, at), S_OK);
+    let [w, h, _, _] = ctx.memory.read::<[u32; 4]>(at);
+    assert_eq!((w, h), crate::user32::DESKTOP_SIZE);
+    assert!(MODES.iter().filter(|&&(mw, mh)| mw < w && mh < h).count() >= 4);
+}

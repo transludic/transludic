@@ -98,8 +98,30 @@ const MODES: [(u32, u32); 6] = [
     (1280, 1024),
     (1920, 1080),
 ];
-/// The desktop mode (GetAdapterDisplayMode).
-const DESKTOP: (u32, u32) = (1920, 1080);
+/// A back buffer width or height of 0 (D3DPRESENT_PARAMETERS words 0 and 1): windowed, the
+/// window's client area's (as Wine and Windows do, each side on its own; 640x480 before there is
+/// a window); full screen, 1280x720. Halo resets to 0x0 when its mode list has nothing to pick
+/// (an empty entry): the back buffer then stays the window's size instead of becoming one the
+/// window doesn't have.
+fn default_size(pp: &mut [u32; 14]) {
+    if pp[0] != 0 && pp[1] != 0 {
+        return;
+    }
+    if pp[8] == 0 {
+        (pp[0], pp[1]) = (1280, 720);
+        return;
+    }
+    let (w, h) = crate::user32::host_window_size().unwrap_or((640, 480));
+    if pp[0] == 0 {
+        pp[0] = w;
+    }
+    if pp[1] == 0 {
+        pp[1] = h;
+    }
+}
+
+/// The desktop mode (GetAdapterDisplayMode): the desktop window's size (user32).
+const DESKTOP: (u32, u32) = crate::user32::DESKTOP_SIZE;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Kind {
@@ -1377,6 +1399,11 @@ pub mod IDirect3D9 {
     #[win32_derive::dllexport]
     pub fn GetAdapterModeCount(_ctx: &mut Context, _this: u32, Adapter: u32, Format: u32) -> u32 {
         note("IDirect3D9::GetAdapterModeCount");
+        mode_count(Adapter, Format)
+    }
+
+    /// The display modes of an adapter in a format: MODES, in the two display formats.
+    pub(super) fn mode_count(Adapter: u32, Format: u32) -> u32 {
         match Format {
             D3DFMT_X8R8G8B8 | D3DFMT_R5G6B5 if Adapter == 0 => MODES.len() as u32,
             _ => 0,
@@ -1394,7 +1421,12 @@ pub mod IDirect3D9 {
         pMode: u32,
     ) -> u32 {
         note("IDirect3D9::EnumAdapterModes");
-        // D3DDISPLAYMODE { Width, Height, RefreshRate, Format }
+        // D3DDISPLAYMODE { Width, Height, RefreshRate, Format }. The modes GetAdapterModeCount
+        // counts for this format, no others (as Wine: D3DERR_INVALIDCALL past the count, and for
+        // a format without modes), never a zeroed mode.
+        if mode_count(Adapter, Format) <= Mode {
+            return D3DERR_INVALIDCALL;
+        }
         match MODES.get(Mode as usize) {
             Some(&(w, h)) if Adapter == 0 => {
                 ctx.memory.write::<[u32; 4]>(pMode, [w, h, 60, Format]);
@@ -1544,12 +1576,10 @@ pub mod IDirect3D9 {
         // D3DPRESENT_PARAMETERS: BackBufferWidth, BackBufferHeight, BackBufferFormat,
         // BackBufferCount, MultiSampleType, MultiSampleQuality, SwapEffect, hDeviceWindow, Windowed,
         // EnableAutoDepthStencil, AutoDepthStencilFormat, Flags, FullScreen_RefreshRateInHz,
-        // PresentationInterval. A zero size or format takes the window's (1280x720 here) or X8R8G8B8.
+        // PresentationInterval. A zero size takes the window's (default_size), a zero format
+        // X8R8G8B8.
         let mut pp: [u32; 14] = ctx.memory.read(pPresentationParameters);
-        if pp[0] == 0 || pp[1] == 0 {
-            pp[0] = 1280;
-            pp[1] = 720;
-        }
+        default_size(&mut pp);
         if pp[2] == D3DFMT_UNKNOWN {
             pp[2] = D3DFMT_X8R8G8B8;
         }
@@ -2026,10 +2056,7 @@ pub mod IDirect3DDevice9 {
             );
         }
         let mut pp: [u32; 14] = ctx.memory.read(pPresentationParameters);
-        if pp[0] == 0 || pp[1] == 0 {
-            pp[0] = 1280;
-            pp[1] = 720;
-        }
+        default_size(&mut pp);
         if pp[2] == D3DFMT_UNKNOWN {
             pp[2] = D3DFMT_X8R8G8B8;
         }
