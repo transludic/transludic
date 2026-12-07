@@ -769,6 +769,9 @@ mod tests {
             concat!(module_path!(), "::shared_memory_named_and_freed"),
             || {
                 let mut ctx = context();
+                // Room above the first 64 KB, where mappings go (runtime LOWEST_AUTO).
+                ctx.memory = runtime::Memory::leak_new(0x4_0000);
+                ctx.memory.null_page = false;
                 crate::kernel32::init_state(0, 0..0);
                 {
                     let mut m = super::super::state::mappings();
