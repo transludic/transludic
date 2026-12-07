@@ -382,7 +382,17 @@ pub fn exit(code: u8) -> ! {
     #[cfg(not(target_family = "wasm"))]
     std::process::exit(code as i32);
     #[cfg(target_family = "wasm")]
-    panic!("program exited with code {code}");
+    {
+        // The page shows "the game has ended" for an exit, and "stopped unexpectedly" for the
+        // trap a bare panic would look like (web/ended.ts): say which first.
+        report_exit(code);
+        panic!("program exited with code {code}");
+    }
+}
+
+/// Tell the page the program ended by itself (the JSON of winapi crash.rs's kind "exit").
+pub fn report_exit(code: u8) {
+    host::report("fail", &format!("{{\"kind\":\"exit\",\"code\":{code},\"msg\":\"exit({code})\"}}"));
 }
 
 /// `int n` from translated code.
