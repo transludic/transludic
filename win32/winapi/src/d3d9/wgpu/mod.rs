@@ -252,6 +252,16 @@ fn depth_range(minz: u32, maxz: u32) -> (f32, f32) {
     (minz, maxz)
 }
 
+/// The first vertex a direct draw reads: an indexed draw's base vertex `start` (which may be
+/// negative) plus its lowest index `first`; a plain draw's `first`.
+fn first_vertex(start: i32, first: u64, indexed: bool) -> u64 {
+    if indexed {
+        (start as i64 + first as i64).max(0) as u64
+    } else {
+        first
+    }
+}
+
 /// A shader's sampler types from its dcls: 0 2D, 1 cube, 2 volume.
 fn sampler_types(sh: &shader::Shader) -> [u8; 16] {
     let mut tex_types = [0; 16];
@@ -1600,14 +1610,10 @@ impl Gpu {
                 Some(_) => (0, u32::MAX as u64),
                 None => (d.start.max(0) as u64, verts as u64),
             };
-            let base = if d.indexed.is_some() {
-                d.start.max(0) as u64
-            } else {
-                0
-            };
+            let lo = first_vertex(d.start, first, d.indexed.is_some());
             for (slot, &s) in streams.iter().enumerate() {
                 let (vb, off, stride) = st.streams[&s];
-                let start = off as u64 + (base + first) * stride as u64;
+                let start = off as u64 + lo * stride as u64;
                 let len = (num * stride as u64).min(u32::MAX as u64);
                 let Some(h) = self.sync_buffer(
                     ctx,
@@ -2598,6 +2604,15 @@ mod tests {
         assert_eq!(r(-1.0, 2.0), (0.0, 1.0));
         let (lo, hi) = r(f32::NAN, f32::NAN);
         assert!(lo <= hi && (0.0..=1.0).contains(&lo) && (0.0..=1.0).contains(&hi));
+    }
+
+    /// A negative base vertex reads from base + lowest index, not from the lowest index alone.
+    #[test]
+    fn negative_base_vertex_range() {
+        assert_eq!(first_vertex(-100, 150, true), 50);
+        assert_eq!(first_vertex(-100, 50, true), 0);
+        assert_eq!(first_vertex(20, 5, true), 25);
+        assert_eq!(first_vertex(0, 7, false), 7);
     }
 
     /// Against an X8R8G8B8 target, the destination's alpha is 1: DESTALPHA blends as ONE,
