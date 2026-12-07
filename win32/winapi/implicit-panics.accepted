@@ -1892,40 +1892,6 @@ dsound.rs::pump_with::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
 dsound.rs::target_queue_bytes::arith::ms.clamp(10,1000)*HOST_RATE/1000*HOST_FRAME_BYTES 1
 dsound.rs::top_up::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
 dsound.rs::trace_report::unwrap::state.buffers.get_mut(&id).unwrap() 1
-dsound8.rs::IDirectSound3DBuffer::buffer::unwrap::BUFFER_OF.lock().unwrap() 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::IDirectSound3DBuffer::of_buffer::unwrap::BUFFER_OF.lock().unwrap() 2 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_listener::arith::at+16 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_listener::arith::at+28 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_listener::arith::at+4 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_listener::arith::at+40 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_listener::arith::at+o 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_params::arith::at+16 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_params::arith::at+28 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_params::arith::at+32 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_params::arith::at+36 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_params::arith::at+4 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_params::arith::at+48 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_params::arith::at+52 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_params::arith::at+56 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_params::arith::at+60 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::read_vec::arith::at+o 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_listener::arith::at+16 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_listener::arith::at+28 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_listener::arith::at+4 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_listener::arith::at+40 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_listener::arith::at+52 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_listener::arith::at+56 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_listener::arith::at+60 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_params::arith::at+16 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_params::arith::at+28 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_params::arith::at+32 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_params::arith::at+36 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_params::arith::at+4 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_params::arith::at+48 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_params::arith::at+52 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_params::arith::at+56 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_params::arith::at+60 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound8.rs::write_vec::arith::at+4*iasu32 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 fxhash.rs::FxHasher::write::slice::w[..rest.len()] 1
 fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
 gdi32/bitmap.rs::CreateCompatibleBitmap::arith::w*h*4 1

@@ -137,3 +137,200 @@ fn lock_tiny_buffers_past_the_end() {
         },
     );
 }
+
+/// The DS3D interfaces with bad guest arguments return DSERR_INVALIDPARAM, as Wine's do, rather
+/// than panic: null out-pointers, a DS3DBUFFER or DS3DLISTENER of the wrong dwSize, settings out
+/// of range (cone angles over 360, an outside volume above 0, an unknown mode, factors outside
+/// 0..=10), structures at the top of the address space (their fields wrap); and an unknown
+/// object. In-range settings go through and read back.
+#[test]
+fn ds3d_bad_arguments() {
+    in_own_process(concat!(module_path!(), "::ds3d_bad_arguments"), || {
+        use crate::dsound8::{IDirectSound3DBuffer as B3, IDirectSound3DListener as L3};
+        let mut ctx = context();
+        init();
+        let (this, obj) = (0x7000_0011, 0x7100_0011);
+        let mut b = buffer(4096, 1, 16);
+        b.caps_flags = DSBCAPS_FLAGS::CTRL3D;
+        b.ds3d = Some(Default::default());
+        lock().buffers.insert(this, b);
+        B3::bind(obj, this);
+        let at = 0x3000;
+        let one = 1f32.to_bits();
+
+        for o in [obj, 0x7200_0000] {
+            assert_eq!(B3::GetPosition(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetVelocity(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetConeAngles(&mut ctx, o, 0, at), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetConeAngles(&mut ctx, o, at, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetConeOrientation(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetConeOutsideVolume(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetMinDistance(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetMaxDistance(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetMode(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetAllParameters(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::SetAllParameters(&mut ctx, o, 0, 0), DSERR_INVALIDPARAM);
+        }
+        // Not a 3D buffer's object: refused, not a panic.
+        assert_eq!(
+            B3::SetPosition(&mut ctx, 0x7200_0000, one, one, one, 0),
+            DSERR_INVALIDPARAM
+        );
+
+        assert_eq!(
+            B3::SetConeAngles(&mut ctx, obj, 361, 360, 0),
+            DSERR_INVALIDPARAM
+        );
+        assert_eq!(
+            B3::SetConeAngles(&mut ctx, obj, 0, u32::MAX, 0),
+            DSERR_INVALIDPARAM
+        );
+        assert_eq!(
+            B3::SetConeOutsideVolume(&mut ctx, obj, 1, 0),
+            DSERR_INVALIDPARAM
+        );
+        assert_eq!(
+            B3::SetConeOutsideVolume(&mut ctx, obj, (-10001i32) as u32, 0),
+            DSERR_INVALIDPARAM
+        );
+        assert_eq!(B3::SetMode(&mut ctx, obj, 3, 0), DSERR_INVALIDPARAM);
+        // Inside wider than outside, and odd distances: accepted, and mixing them doesn't panic.
+        assert_eq!(B3::SetConeAngles(&mut ctx, obj, 360, 10, 0), DS_OK);
+        assert_eq!(B3::SetConeOrientation(&mut ctx, obj, one, 0, 0, 0), DS_OK);
+        assert_eq!(
+            B3::SetMinDistance(&mut ctx, obj, f32::NAN.to_bits(), 0),
+            DS_OK
+        );
+        assert_eq!(
+            B3::SetMaxDistance(&mut ctx, obj, (-5f32).to_bits(), 0),
+            DS_OK
+        );
+        assert_eq!(
+            B3::SetPosition(&mut ctx, obj, f32::INFINITY.to_bits(), 0, 0, 0),
+            DS_OK
+        );
+        let mut out = vec![(0f32, 0f32); 64];
+        let filter = Filter::new(HOST_RATE, HOST_RATE);
+        let mut scratch = Default::default();
+        lock().buffers.get_mut(&this).unwrap().playing = true;
+        let mem = runtime::Memory::leak_new(1 << 20);
+        lock()
+            .buffers
+            .get_mut(&this)
+            .unwrap()
+            .mix(&mem, &mut out, &filter, &mut scratch);
+
+        // DS3DBUFFER: the wrong size, then out-of-range values, then a good one that reads back.
+        let params = |ctx: &mut Context, at: u32, size: u32, inside: u32, mode: u32| {
+            ctx.memory.write::<u32>(at, size);
+            for o in (4..64).step_by(4) {
+                ctx.memory.write::<u32>(at.wrapping_add(o), 0);
+            }
+            ctx.memory.write::<u32>(at.wrapping_add(28), inside);
+            ctx.memory.write::<u32>(at.wrapping_add(32), 360);
+            ctx.memory.write::<u32>(at.wrapping_add(52), one);
+            ctx.memory
+                .write::<u32>(at.wrapping_add(56), 100f32.to_bits());
+            ctx.memory.write::<u32>(at.wrapping_add(60), mode);
+        };
+        for size in [0, 63, 65, u32::MAX] {
+            params(&mut ctx, at, size, 0, 0);
+            assert_eq!(
+                B3::SetAllParameters(&mut ctx, obj, at, 0),
+                DSERR_INVALIDPARAM,
+                "{size}"
+            );
+        }
+        params(&mut ctx, at, 64, 361, 0);
+        assert_eq!(
+            B3::SetAllParameters(&mut ctx, obj, at, 0),
+            DSERR_INVALIDPARAM
+        );
+        params(&mut ctx, at, 64, 0, 7);
+        assert_eq!(
+            B3::SetAllParameters(&mut ctx, obj, at, 0),
+            DSERR_INVALIDPARAM
+        );
+        // At the top of the address space: its fields wrap round.
+        let top = 0xffff_fff0;
+        params(&mut ctx, top, 64, 90, 1);
+        assert_eq!(B3::SetAllParameters(&mut ctx, obj, top, 0), DS_OK);
+        let back = 0x3100;
+        ctx.memory.write::<u32>(back, 32);
+        assert_eq!(
+            B3::GetAllParameters(&mut ctx, obj, back),
+            DSERR_INVALIDPARAM
+        );
+        ctx.memory.write::<u32>(back, 64);
+        assert_eq!(B3::GetAllParameters(&mut ctx, obj, top), DS_OK);
+        assert_eq!(B3::GetAllParameters(&mut ctx, obj, back), DS_OK);
+        assert_eq!(ctx.memory.read::<u32>(back + 28), 90);
+        assert_eq!(ctx.memory.read::<u32>(back + 60), 1);
+
+        // DS3DLISTENER.
+        let listener = |ctx: &mut Context, at: u32, size: u32, rolloff: f32, distance: f32| {
+            ctx.memory.write::<u32>(at, size);
+            for o in (4..64).step_by(4) {
+                ctx.memory.write::<u32>(at.wrapping_add(o), 0);
+            }
+            ctx.memory.write::<u32>(at.wrapping_add(36), one); // front z
+            ctx.memory.write::<u32>(at.wrapping_add(44), one); // top y
+            ctx.memory
+                .write::<u32>(at.wrapping_add(52), distance.to_bits());
+            ctx.memory
+                .write::<u32>(at.wrapping_add(56), rolloff.to_bits());
+            ctx.memory.write::<u32>(at.wrapping_add(60), one);
+        };
+        for (size, rolloff, distance) in [
+            (0, 1.0, 1.0),
+            (63, 1.0, 1.0),
+            (64, 11.0, 1.0),
+            (64, -1.0, 1.0),
+            (64, f32::NAN, 1.0),
+            (64, 1.0, 0.0),
+            (64, 1.0, f32::NAN),
+        ] {
+            listener(&mut ctx, at, size, rolloff, distance);
+            assert_eq!(
+                L3::SetAllParameters(&mut ctx, 0, at, 0),
+                DSERR_INVALIDPARAM,
+                "{size} {rolloff} {distance}"
+            );
+        }
+        assert_eq!(L3::SetAllParameters(&mut ctx, 0, 0, 0), DSERR_INVALIDPARAM);
+        listener(&mut ctx, top, 64, 2.0, 1.0);
+        assert_eq!(L3::SetAllParameters(&mut ctx, 0, top, 1), DS_OK);
+        // Commit on something that isn't the listener: refused; on the listener: done.
+        assert_eq!(
+            L3::CommitDeferredSettings(&mut ctx, 0x7300_0000),
+            DSERR_INVALIDPARAM
+        );
+        L3::bind(0x7300_0000);
+        assert_eq!(L3::CommitDeferredSettings(&mut ctx, 0x7300_0000), DS_OK);
+        assert_eq!(get_listener().rolloff_factor, 2.0);
+        assert_eq!(
+            L3::SetRolloffFactor(&mut ctx, 0, 10.5f32.to_bits(), 0),
+            DSERR_INVALIDPARAM
+        );
+        assert_eq!(
+            L3::SetDopplerFactor(&mut ctx, 0, f32::NAN.to_bits(), 0),
+            DSERR_INVALIDPARAM
+        );
+        assert_eq!(L3::SetDistanceFactor(&mut ctx, 0, 0, 0), DSERR_INVALIDPARAM);
+        for f in [
+            L3::GetPosition as fn(&mut Context, u32, u32) -> u32,
+            L3::GetVelocity,
+            L3::GetRolloffFactor,
+            L3::GetDopplerFactor,
+            L3::GetDistanceFactor,
+            L3::GetAllParameters,
+        ] {
+            assert_eq!(f(&mut ctx, 0, 0), DSERR_INVALIDPARAM);
+        }
+        assert_eq!(L3::GetOrientation(&mut ctx, 0, 0, at), DSERR_INVALIDPARAM);
+        ctx.memory.write::<u32>(back, 64);
+        assert_eq!(L3::GetAllParameters(&mut ctx, 0, back), DS_OK);
+        assert_eq!(f32::from_bits(ctx.memory.read::<u32>(back + 56)), 2.0);
+        lock().buffers.remove(&this);
+    });
+}
