@@ -455,6 +455,20 @@ fn gl_backed(st: &State, surface: u32) -> bool {
         .is_some_and(|o| o.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0)
 }
 
+/// Before a Present takes the device's lock: wait for the page to finish the frames sent, with
+/// the turn given up (wgpu/rec.rs `wait_idle`).
+fn wait_page() {
+    // THESEUS_PRESENT_WAIT=1 turns this on; off, the frame's send waits with the turn held, as
+    // before (it changes every d3d9 game's Present timing, so it starts off until measured).
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| host::env_var("THESEUS_PRESENT_WAIT").as_deref() == Some("1")) {
+        return;
+    }
+    wgpu::wait_idle();
+    #[cfg(target_family = "wasm")]
+    crate::opengl32::remote::wait_idle();
+}
+
 pub fn lock() -> Lock {
     LockedState::from_or_init(&STATE, Default::default)
 }
@@ -2131,6 +2145,7 @@ pub mod IDirect3DDevice9 {
                 _dirty_region
             );
         }
+        super::wait_page();
         let mut st = lock();
         // A game that presents through an additional swap chain shows that chain's back
         // buffer; the device's own is shown when no chain presented since the last frame.
@@ -4379,6 +4394,7 @@ pub mod IDirect3DSwapChain9 {
                 _flags
             );
         }
+        super::wait_page();
         let mut st = lock();
         let Some(bb) = st
             .objects

@@ -21,6 +21,8 @@
 //! This file is the d3d9 front end; what doesn't know Direct3D (rings, the pass's state,
 //! merging, texture arrays' storage, layouts, stats) is the neutral layer, crate::webgpu.
 
+pub(crate) use crate::webgpu::rec::wait_idle;
+
 use super::backend::{Backend, Draw, Element, Frame, decl_elements, fvf_elements, rs, ss, tss};
 use super::ffp_wgsl;
 use super::format::{self, fmt};
