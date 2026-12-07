@@ -1318,7 +1318,7 @@ pub fn DirectSoundEnumerateW(ctx: &mut Context, lpCallback: u32, lpContext: u32)
 
 /// The playback device's name, as Wine's mmdevapi names a default device, and its module (the
 /// device id Wine's send_device passes: "{0.0.0.00000000}.{guid}").
-const DEVICE_NAME: &str = "Speakers";
+pub(crate) const DEVICE_NAME: &str = "Speakers";
 pub(crate) const DEVICE_MODULE: &str = "{0.0.0.00000000}.{40316a1d-605b-d611-87c6-0080ad0002fe}";
 
 fn enumerate(ctx: &mut Context, lpCallback: u32, lpContext: u32, wide: bool) -> u32 {
