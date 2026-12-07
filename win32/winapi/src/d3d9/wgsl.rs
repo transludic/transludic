@@ -253,6 +253,9 @@ struct Gen<'a> {
     ps_key: PsKey,
     /// The group 1 slot of the stage's sampler 0 (VERTEX_SAMPLER_SLOT in vertex shaders).
     slot_base: u16,
+    /// The predicate of the instruction being translated (`(p0.swz) op`): its writes happen per
+    /// component where the predicate's component is true.
+    pred: Option<Src>,
     out: String,
     defs: Vec<(u16, [u32; 4])>,
     defis: Vec<(u16, [u32; 4])>,
@@ -446,14 +449,26 @@ impl Gen<'_> {
         })
     }
 
-    /// `name.mask = value.mask` with `value` of the variable's type.
-    fn masked(name: &str, mask: u8, value: &str) -> String {
-        if mask == 0xf || mask == 0 {
-            return format!("{name} = {value};");
-        }
+    /// `name.mask = value.mask` with `value` of the variable's type; under a predicate, only
+    /// the components whose predicate component is true.
+    fn masked(&self, name: &str, mask: u8, value: &str) -> String {
+        let mask = if mask == 0 { 0xf } else { mask };
+        let Some(p) = self.pred else {
+            if mask == 0xf {
+                return format!("{name} = {value};");
+            }
+            let mut s = format!("{{ let w_ = {value};");
+            for c in mask_comps(mask).chars() {
+                let _ = write!(s, " {name}.{c} = w_.{c};");
+            }
+            s.push_str(" }");
+            return s;
+        };
         let mut s = format!("{{ let w_ = {value};");
-        for c in mask_comps(mask).chars() {
-            let _ = write!(s, " {name}.{c} = w_.{c};");
+        for (k, c) in XYZW.iter().enumerate() {
+            if mask & (1 << k) != 0 {
+                let _ = write!(s, " if ({}) {{ {name}.{c} = w_.{c}; }}", pred_cond(&p, k));
+            }
         }
         s.push_str(" }");
         s
@@ -480,13 +495,16 @@ impl Gen<'_> {
         }
         Some(match name.as_str() {
             // vs_1_1's mov to a0 floors; mova (2.0) rounds (arith).
-            "a0" => Self::masked("a0", d.mask, &format!("vec4i(floor({e}))")),
-            "p0" => Self::masked("p0", d.mask, &format!("(({e}) != vec4f(0.0))")),
+            "a0" => self.masked("a0", d.mask, &format!("vec4i(floor({e}))")),
+            "p0" => self.masked("p0", d.mask, &format!("(({e}) != vec4f(0.0))")),
             "oDepth" => {
                 self.writes_depth = true;
-                format!("oDepth = ({e}).x;")
+                match self.pred {
+                    Some(p) => format!("if ({}) {{ oDepth = ({e}).x; }}", pred_cond(&p, 0)),
+                    None => format!("oDepth = ({e}).x;"),
+                }
             }
-            _ => Self::masked(&name, d.mask, &format!("({e})")),
+            _ => self.masked(&name, d.mask, &format!("({e})")),
         })
     }
 
@@ -526,7 +544,7 @@ impl Gen<'_> {
                 let d = i.dst.unwrap();
                 return Some(format!(
                     "@{}",
-                    Self::masked("a0", d.mask, &format!("vec4i(round({}))", s(0)))
+                    self.masked("a0", d.mask, &format!("vec4i(round({}))", s(0)))
                 ));
             }
             op::MOV => s(0),
@@ -603,7 +621,7 @@ impl Gen<'_> {
                 let d = i.dst.unwrap();
                 return Some(format!(
                     "@{}",
-                    Self::masked("p0", d.mask, &format!("({} {c} {})", s(0), s(1)))
+                    self.masked("p0", d.mask, &format!("({} {c} {})", s(0), s(1)))
                 ));
             }
             _ => return None,
@@ -908,7 +926,17 @@ impl Gen<'_> {
                 }
                 _ => {}
             }
+            // Predicated instructions write only where the predicate holds (`masked`). Wine
+            // ignores predicates ("Predicates not implemented", dlls/wined3d/shader.c
+            // shader_generate_code): this goes beyond it, to what Direct3D does.
+            self.pred = i.predicate;
             if let Some((s, pre, post)) = self.flow(i) {
+                if i.predicate.is_some() {
+                    self.warnings.push(format!(
+                        "predicated flow control (opcode {}) runs always",
+                        i.op
+                    ));
+                }
                 self.indent = (self.indent as i32 + pre).max(1) as usize;
                 self.line(&s);
                 self.indent = (self.indent as i32 + post).max(1) as usize;
@@ -924,9 +952,6 @@ impl Gen<'_> {
                 }
                 k += 1;
                 continue;
-            }
-            if i.predicate.is_some() {
-                self.warnings.push("predicated instruction".into());
             }
             let pair = ins.get(k + 1).filter(|n| n.coissue).cloned();
             match (self.arith(i), i.dst) {
@@ -996,6 +1021,7 @@ fn new_gen(sh: &Shader, ps_key: PsKey, gl: bool) -> Gen<'_> {
         } else {
             0
         },
+        pred: None,
         out: String::new(),
         defs: Vec::new(),
         defis: Vec::new(),
@@ -1810,6 +1836,49 @@ mod tests {
         );
         assert!(g.contains(").wzyx);"), "{g}");
         assert!(!g.contains("not translated"), "{g}");
+    }
+
+    /// `(p0.x) mov r0.xy, c0` writes each component where the predicate's matching component
+    /// holds; `(!p0.zyxw)` swizzles and negates per component.
+    #[test]
+    fn predicated_write() {
+        use asm::*;
+        let sh = parse(&shader(
+            PS3,
+            &[
+                ins(
+                    op::SETP,
+                    4, // <
+                    &[
+                        dst(reg::PREDICATE, 0, 15),
+                        src(reg::CONST, 0),
+                        src(reg::CONST, 1),
+                    ],
+                ),
+                pins(
+                    op::MOV,
+                    src_m(reg::PREDICATE, 0, 0x00, 0),
+                    &[dst(reg::TEMP, 0, 3), src(reg::CONST, 2)],
+                ),
+                pins(
+                    op::MOV,
+                    src_m(reg::PREDICATE, 0, 0xc6, 13), // !p0.zyxw
+                    &[dst(reg::TEMP, 0, 15), src(reg::CONST, 3)],
+                ),
+                ins(op::MOV, 0, &[dst(reg::COLOROUT, 0, 15), src(reg::TEMP, 0)]),
+            ],
+        ))
+        .unwrap();
+        let t = pixel(&sh, PsKey::default()).unwrap();
+        validate(&t.wgsl);
+        let g = &t.wgsl;
+        assert!(
+            g.contains("if (p0.x) { r0.x = w_.x; } if (p0.x) { r0.y = w_.y; } }"),
+            "{g}"
+        );
+        assert!(g.contains("if (!p0.z) { r0.x = w_.x; } if (!p0.y) { r0.y = w_.y; } if (!p0.x) { r0.z = w_.z; } if (!p0.w) { r0.w = w_.w; }"), "{g}");
+        // Unpredicated writes stay plain.
+        assert!(g.contains("oC0 = (r0);"), "{g}");
     }
 
     #[test]
