@@ -111,6 +111,8 @@ const dir = mkdtempSync(join(tmpdir(), "webgpu-test-"));
 const src = readFileSync(new URL("./webgpu.ts", import.meta.url), "utf8");
 const { code } = await transformWithOxc(src, "webgpu.ts", { lang: "ts" });
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
+// (and its gpuloss.ts import: settle, for the device's promises)
+writeFileSync(join(dir, "gpuloss.js"), (await transformWithOxc(readFileSync(new URL("./gpuloss.ts", import.meta.url), "utf8"), "gpuloss.ts", { lang: "ts" })).code);
 writeFileSync(join(dir, "webgpu.mjs"), code.replace(/"\.\/screen\.js"/, '"./screen.js"'));
 const { WebGPUPlayer, MAGIC } = await import(join(dir, "webgpu.mjs"));
 
