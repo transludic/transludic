@@ -195,6 +195,7 @@ fn funcs_map() {
             ty: BlockType::Instrs(instrs),
         }
     };
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
     let mut blocks = HashMap::new();
     blocks.insert(
         0x1000,
@@ -218,7 +219,7 @@ fn funcs_map() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(
         text,
-        "# theseus funcs map 1\nF 0x1000 0x1000 8 0 1 2\nb 0x1000 0x1007\nb 0x1007 0x100a\n"
+        "# theseus funcs map 1\nS 1\nF 0x1000 0x1000 8 0 1 2\nb 0x1000 0x1007\nb 0x1007 0x100a\n"
     );
 }
 

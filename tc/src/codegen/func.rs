@@ -2240,7 +2240,7 @@ pub fn ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
     fpu_ret_depths(part, blocks)
 }
 
-/// `<out>/funcs.map`: each translated function's extent, for tools that run one function on its
+/// `<out>/funcs.map`: `S <1 if translated with --sse>`, then each translated function's extent, for tools that run one function on its
 /// own (deusex-web tools/difftest: a translated function against a CPU emulator). Per function,
 /// `F <entry> <group> <ret pop> <float ret> <has call> <blocks>` (group: the entry of the function
 /// a chunk was split from, else its own; ret pop: the bytes its `ret imm16` pops, -1 without a
@@ -2254,6 +2254,9 @@ pub fn write_funcs_map(
     use std::fmt::Write;
     let mut out = String::with_capacity(part.owner.len() * 24);
     let _ = writeln!(out, "# theseus funcs map 1");
+    // Translated with --sse: cpuid reports SSE2 (runtime cpuid_sse2), so feature checks choose
+    // the SSE paths.
+    let _ = writeln!(out, "S {}", super::sse() as u8);
     for f in &part.funcs {
         let group = part.split.get(&f.entry).copied().unwrap_or(f.entry);
         let mut pop = -1i64;

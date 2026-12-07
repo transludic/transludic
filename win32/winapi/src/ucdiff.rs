@@ -393,7 +393,12 @@ fn run_case(ctx: &mut Context, c: &Case, fd: i32, guest_len: usize) {
         }
     });
     write_all(fd, out.as_bytes());
-    dirty_pages(ctx, fd, guest_len);
+    let stop = if dirty_pages(ctx, fd, guest_len) {
+        stop
+    } else {
+        // A run over guest memory (a loop with a wild count): inconclusive, as a time limit.
+        "bigwrite".to_string()
+    };
     write_all(fd, format!("stop {stop}\n").as_bytes());
 }
 
@@ -434,7 +439,9 @@ fn run_from(ctx: &mut Context, pc: u32, group: u32) -> String {
             if a == MARK {
                 return "ok".to_string();
             }
-            let internal = e.groups.get(&a).is_some_and(|g| g.contains(&group));
+            // Another chunk of the function continues it; its own entry is a (recursive) call
+            // the depth bound refused.
+            let internal = a != group && e.groups.get(&a).is_some_and(|g| g.contains(&group));
             if !internal && !is_code(ctx, a) {
                 return format!("escape {a:x}");
             }
@@ -470,12 +477,16 @@ extern "C" fn on_timeout(_sig: i32) {
 }
 
 /// `p <page address> <4096 bytes as hex>` for every guest page written since clear_refs.
-fn dirty_pages(ctx: &Context, fd: i32, guest_len: usize) {
+/// Pages written: at most MAX_DIRTY_PAGES are reported (false if there were more).
+const MAX_DIRTY_PAGES: usize = 256;
+
+fn dirty_pages(ctx: &Context, fd: i32, guest_len: usize) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let base = ctx.memory.as_ptr() as usize;
     let Ok(mut pm) = std::fs::File::open("/proc/self/pagemap") else {
-        return;
+        return true;
     };
+    let mut dirty = Vec::new();
     let first = base >> 12;
     let pages = guest_len.div_ceil(4096);
     let mut buf = vec![0u8; 8 * 4096];
@@ -485,7 +496,7 @@ fn dirty_pages(ctx: &Context, fd: i32, guest_len: usize) {
         if pm.seek(SeekFrom::Start(((first + k) * 8) as u64)).is_err()
             || pm.read_exact(&mut buf[..8 * n]).is_err()
         {
-            return;
+            break;
         }
         for j in 0..n {
             let v = u64::from_le_bytes(buf[8 * j..8 * j + 8].try_into().unwrap());
@@ -498,16 +509,23 @@ fn dirty_pages(ctx: &Context, fd: i32, guest_len: usize) {
                 if lo >= hi {
                     continue;
                 }
-                let mut line = format!("p {lo:x} ");
-                for b in &ctx.memory.bytes[lo..hi] {
-                    line.push_str(&format!("{b:02x}"));
+                if dirty.len() == MAX_DIRTY_PAGES {
+                    return false;
                 }
-                line.push('\n');
-                write_all(fd, line.as_bytes());
+                dirty.push((lo, hi));
             }
         }
         k += n;
     }
+    for (lo, hi) in dirty {
+        let mut line = format!("p {lo:x} ");
+        for b in &ctx.memory.bytes[lo..hi] {
+            line.push_str(&format!("{b:02x}"));
+        }
+        line.push('\n');
+        write_all(fd, line.as_bytes());
+    }
+    true
 }
 
 /// Fork, run the case in the child, return what it wrote.
