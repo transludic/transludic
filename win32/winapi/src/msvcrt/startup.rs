@@ -128,6 +128,8 @@ const TOTAL_LOCKS: i32 = 48;
 /// A CRITICAL_SECTION's size in the table (24 bytes in 32-bit code, 40 in 64-bit: room for
 /// either).
 const LOCK_STRIDE: u32 = 40;
+/// The table's size in bytes.
+const TABLE_SIZE: u32 = TOTAL_LOCKS as u32 * LOCK_STRIDE;
 
 /// The CRITICAL_SECTION of CRT lock `locknum`, or None for a number past the table (Wine
 /// indexes its table unchecked; a stray number there is memory corruption, here a log line).
@@ -139,17 +141,17 @@ fn crt_lock(ctx: &mut Context, locknum: i32) -> Option<u32> {
         log::warn!("msvcrt: _lock/_unlock of lock {locknum}, past the table: ignored");
         return None;
     }
-    let table = block(
-        ctx,
-        "crt locks",
-        TOTAL_LOCKS as u32 * LOCK_STRIDE,
-        |ctx, table| {
-            for n in 0..TOTAL_LOCKS as u32 {
-                kernel32::InitializeCriticalSection(ctx, table + n * LOCK_STRIDE);
-            }
-        },
-    );
-    Some(table + locknum as u32 * LOCK_STRIDE)
+    // (locknum is in 0..48 and the table in guest memory: none of this arithmetic can wrap;
+    // wrapping ops say so without a panic path.)
+    let table = block(ctx, "crt locks", TABLE_SIZE, |ctx, table| {
+        for n in 0..TOTAL_LOCKS as u32 {
+            kernel32::InitializeCriticalSection(
+                ctx,
+                table.wrapping_add(n.wrapping_mul(LOCK_STRIDE)),
+            );
+        }
+    });
+    Some(table.wrapping_add((locknum as u32).wrapping_mul(LOCK_STRIDE)))
 }
 
 /// Enter one of the CRT's locks (a critical section per lock number, entered recursively by
