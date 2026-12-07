@@ -1507,12 +1507,47 @@ impl Gpu {
     // ---- Draws.
 
     fn draw(&mut self, ctx: &Context, st: &mut State, d: &Draw) {
-        // Room for this draw's blocks, header and scratch, or submit first.
+        // Hardware instancing (SetStreamSourceFreq): an indexed draw draws stream 0's frequency
+        // of instances, INSTANCEDATA streams stepping once per instance.
+        // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive (streams[0].frequency),
+        // dlls/wined3d/context.c (INSTANCEDATA: divisor 1)
+        let asked = if indexed_draw(d) {
+            (st.stream_freq[0] & 0x7f_ffff).max(1)
+        } else {
+            1
+        };
+        // The instance streams bound (padded strides): what the instances' copies may take.
+        let inst_strides: Vec<u32> = (1..16u32)
+            .filter(|&s| {
+                d.up.is_none() && st.stream_freq[s as usize] & super::STREAMSOURCE_INSTANCEDATA != 0
+            })
+            .filter_map(|s| st.streams.get(&s).map(|v| v.2.div_ceil(4) * 4))
+            .collect();
+        let mut instances = if self.instancing { asked } else { 1 };
+        let inst_room = |core: &Core, n: u32| {
+            let hd = core.hd.len() + n as usize;
+            let back = hd * inst_strides.iter().copied().max().unwrap_or(0) as usize;
+            let copies = n as usize * inst_strides.iter().sum::<u32>() as usize;
+            hd * 16 + 16 <= HD_BYTES as usize
+                && core.scratch.len().max(back) + copies + (1 << 20) <= SCRATCH_BYTES as usize
+        };
+        // Room for this draw's blocks, headers and scratch, or submit first (before anything of
+        // the draw is recorded: a submit forgets what the frame part's draws use).
         if self.core.data.len() * 16 + 16384 > DATA_BYTES as usize
             || self.core.hd.len() * 16 + 16 > HD_BYTES as usize
             || self.core.scratch.len() + (1 << 20) > SCRATCH_BYTES as usize
+            || !inst_room(&self.core, instances)
         {
             self.core.submit();
+        }
+        while instances > 1 && !inst_room(&self.core, instances) {
+            instances /= 2;
+        }
+        if instances < asked && self.instancing {
+            crate::faked::faked!(
+                "d3d9",
+                "instanced draw beyond the frame's buffers: fewer instances drawn"
+            );
         }
         let Some((size, colors, dformat, owners)) =
             self.targets(ctx, st, st.render_targets, st.depth_stencil)
@@ -1834,65 +1869,22 @@ impl Gpu {
         // (`restride`); the pipeline reads them at the padded stride.
         let restrided = strides.iter().any(|s| s % 4 != 0);
         let pad = |s: u32| s.div_ceil(4) * 4;
-        // Hardware instancing (SetStreamSourceFreq): an indexed draw draws stream 0's frequency
-        // of instances, INSTANCEDATA streams stepping once per instance.
-        // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive (streams[0].frequency),
-        // dlls/wined3d/context.c (INSTANCEDATA: divisor 1)
-        let freq = |s: u32| st.stream_freq.get(s as usize).copied().unwrap_or(1);
-        let mut instances = if indexed_draw(d) {
-            (freq(0) & 0x7f_ffff).max(1)
-        } else {
-            1
-        };
+        // The instance streams among the draw's (bit per slot).
         let mut steps = 0u8;
         if d.up.is_none() && indexed_draw(d) {
             for (slot, &s) in streams.iter().enumerate() {
-                if freq(s) & super::STREAMSOURCE_INSTANCEDATA != 0 {
+                let f = st.stream_freq.get(s as usize).copied().unwrap_or(1);
+                if f & super::STREAMSOURCE_INSTANCEDATA != 0 {
                     steps |= 1 << slot;
                 }
             }
         }
-        if (instances > 1 || steps != 0) && !self.instancing {
+        if (asked > 1 || steps != 0) && !self.instancing {
             crate::faked::faked!(
                 "d3d9",
                 "SetStreamSourceFreq instancing drawn once (the page doesn't step vertex buffers per instance)"
             );
-            (instances, steps) = (1, 0);
-        }
-        if instances > 1 || steps != 0 {
-            // Room for the instances' headers and the instance streams (bound back by the
-            // draw's header index, scratch_from): else submit first, then draw what fits.
-            let per: u32 = streams
-                .iter()
-                .enumerate()
-                .filter(|&(k, _)| steps & (1 << k) != 0)
-                .map(|(k, _)| pad(strides[k]))
-                .sum();
-            let max_s = (0..streams.len())
-                .filter(|k| steps & (1 << k) != 0)
-                .map(|k| pad(strides[k]))
-                .max()
-                .unwrap_or(0) as usize;
-            let need = |core: &Core, n: u32| {
-                let hd = core.hd.len() + n as usize;
-                (hd * 16 + 16 > HD_BYTES as usize)
-                    || core.scratch.len().max(hd * max_s)
-                        + (n as usize) * (per as usize + 4 * streams.len())
-                        + (1 << 20)
-                        > SCRATCH_BYTES as usize
-            };
-            if need(&self.core, instances) {
-                self.core.submit();
-            }
-            while instances > 1 && need(&self.core, instances) {
-                instances /= 2;
-            }
-            if instances < (freq(0) & 0x7f_ffff).max(1) {
-                crate::faked::faked!(
-                    "d3d9",
-                    "instanced draw beyond the frame's buffers: fewer instances drawn"
-                );
-            }
+            steps = 0;
         }
         let mut attrs: Vec<Attr> = Vec::new();
         for &(loc, e) in &locations {
