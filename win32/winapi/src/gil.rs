@@ -194,7 +194,7 @@ pub mod held {
         let in_guest = LAST.load(Ordering::Relaxed) == RETURN;
         if check(seen, serving, events, in_guest, now) {
             let ret = RET.load(Ordering::Relaxed);
-            let secs = now.wrapping_sub(seen.since) / 1000;
+            let secs = now.wrapping_sub(seen.since).checked_div(1000).unwrap_or(0);
             log::warn!(
                 "turn-held|{ret:#x}: the turn has been in the program's code for {secs} s with no winapi call, another thread waiting"
             );
@@ -453,7 +453,7 @@ fn acquire_turn() {
     while turn.serving != ticket {
         let (t, waited) = PASSED
             .wait_timeout(turn, std::time::Duration::from_secs(1))
-            .unwrap();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         turn = t;
         if waited.timed_out() && turn.serving != ticket {
             held::watch(&mut seen, turn.serving);
