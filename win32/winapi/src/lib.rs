@@ -221,6 +221,10 @@ pub fn is_extern_export(dll: &str, func: &str) -> bool {
 
 // Every builtin with what its body is (`EXPORT_KINDS`), from build.rs.
 include!(concat!(env!("OUT_DIR"), "/export_kinds.rs"));
+// Every builtin with its entry (`BUILTIN_TABLE`), from build.rs: only for hosts that load
+// programs at run time (win32/pe-interp), so a translated program doesn't link all of them.
+#[cfg(feature = "builtin-table")]
+include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
 
 /// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
 /// beside each function, see win32-derive's `stub_kind`).

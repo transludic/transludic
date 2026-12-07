@@ -1,0 +1,20 @@
+# A program host that loads a 32-bit Windows exe at run time and runs all of it in the
+# interpreter, with every winapi builtin linked in: no tc, no per-program build (src/main.rs).
+# A workspace of its own, so the root manifest isn't edited; build it with
+#   cargo build --release --manifest-path win32/pe-interp/Cargo.toml
+# (the root Cargo.lock is copied here first if there is none: deusex-web tools/conformance.sh).
+[package]
+name = "pe-interp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+log = "0.4"
+runtime = { path = "../../runtime" }
+winapi = { path = "../winapi", features = ["builtin-table"] }
+
+[workspace]
+
+# As the root manifest's, so a shared target directory reuses its dependencies' builds.
+[profile.release]
+debug = true
