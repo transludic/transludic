@@ -139,6 +139,7 @@ impl<'a> CodeGen<'a> {
             | Maxss | Maxsd | Sqrtss | Sqrtsd => {
                 let a = self.sse_scalar(instr, 0, double);
                 let b = self.sse_scalar(instr, 1, double);
+                // NaN payloads are Rust's, not x86's: see runtime sse.rs (`packed!`).
                 let v = match m {
                     Addss | Addsd => format!("{a} + {b}"),
                     Subss | Subsd => format!("{a} - {b}"),

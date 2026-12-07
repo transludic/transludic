@@ -206,6 +206,7 @@ impl<'a> CodeGen<'a> {
                     _ => unreachable!(),
                 };
 
+                // NaN payloads are Rust's, not the x87's: see runtime sse.rs (`packed!`).
                 let expr = format!("{arg0} {binop} {arg1}");
 
                 if instr.op_count() == 1 {
