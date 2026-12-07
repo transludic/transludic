@@ -299,6 +299,21 @@ struct GuidRef {
     known: usize,
     addr: u32,
     sites: Vec<u32>,
+    /// Sites in the program's own QueryInterface (`own_qi`): the program implements the
+    /// interface, it doesn't ask for it.
+    own: Vec<u32>,
+}
+
+/// Whether the code at `ofs` (an IID's address) compares the IID as a QueryInterface does:
+/// `repe cmpsd` right after it and E_NOINTERFACE soon after (Blood Money's own
+/// ID3DXEffectStateManager, which it hands to D3DX).
+fn own_qi(text: &[u8], ofs: usize) -> bool {
+    let near = |len: usize, pat: &[u8]| {
+        text[ofs..text.len().min(ofs + len)]
+            .windows(pat.len())
+            .any(|w| w == pat)
+    };
+    near(24, &[0xf3, 0xa7]) && near(64, &[0x02, 0x40, 0x00, 0x80])
 }
 
 /// COM factories: (DLL the program gets it from, factory function or class id, winapi DLL of
@@ -678,6 +693,7 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
                                 known: k,
                                 addr: map.addr + ofs as u32,
                                 sites: Vec::new(),
+                                own: Vec::new(),
                             });
                         }
                     }
@@ -722,7 +738,11 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
             if let Some(&i) = at.get(&v)
                 && guids[i].sites.len() < 64
             {
-                guids[i].sites.push(code.start + ofs as u32);
+                if own_qi(text, ofs) {
+                    guids[i].own.push(code.start + ofs as u32);
+                } else {
+                    guids[i].sites.push(code.start + ofs as u32);
+                }
             }
         }
     }
@@ -1288,6 +1308,8 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
         tier: Option<u8>,
         /// (module, GUID address, [(code site, its block's tier)])
         refs: Vec<(String, u32, Vec<(u32, Option<u8>)>)>,
+        /// Sites in the program's own QueryInterface (it implements the interface).
+        own: Vec<u32>,
     }
     let mut guid_rows: BTreeMap<&'static str, GuidRow> = BTreeMap::new();
     for m in &p.mods {
@@ -1313,8 +1335,10 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
                     bad,
                     tier: None,
                     refs: Vec::new(),
+                    own: Vec::new(),
                 }
             });
+            row.own.extend(&g.own);
             let sites: Vec<(u32, Option<u8>)> = g.sites.iter().map(|&s| (s, tier_at(s))).collect();
             for t in sites.iter().filter_map(|s| s.1) {
                 row.tier = Some(row.tier.map_or(t, |r| r.min(t)));
@@ -1636,9 +1660,18 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
                 )
             })
             .collect();
+        let own = if r.own.is_empty() {
+            String::new()
+        } else {
+            let a: Vec<String> = r.own.iter().take(4).map(|a| format!("{a:#x}")).collect();
+            format!(
+                "; the program's own QueryInterface compares it at {}",
+                a.join(", ")
+            )
+        };
         let _ = writeln!(
             t,
-            "- {} [{}] {}{}, {}: {}",
+            "- {} [{}] {}{}, {}: {}{own}",
             r.name,
             r.family,
             r.status,
@@ -1793,7 +1826,7 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             .collect();
         let _ = write!(
             j,
-            "{}{{\"name\":{},\"family\":{},\"status\":\"{}\",\"methods\":{},\"stub_methods\":{},\"tier\":\"{}\",\"refs\":[{}]}}",
+            "{}{{\"name\":{},\"family\":{},\"status\":\"{}\",\"methods\":{},\"stub_methods\":{},\"tier\":\"{}\",\"refs\":[{}],\"own_qi\":[{}]}}",
             if i > 0 { "," } else { "" },
             json_str(r.name),
             json_str(r.family),
@@ -1801,7 +1834,12 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             r.methods,
             r.bad,
             tier_name(r.tier),
-            refs.join(",")
+            refs.join(","),
+            r.own
+                .iter()
+                .map(|a| format!("\"{a:#x}\""))
+                .collect::<Vec<_>>()
+                .join(",")
         );
     }
     j.push_str("]}\n");

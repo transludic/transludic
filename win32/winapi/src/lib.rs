@@ -306,7 +306,7 @@ macro_rules! stub {
             static SITE: $crate::faked::Site = $crate::faked::Site::new(
                 "stub",
                 module_path!(),
-                concat!("stub at ", file!(), ":", line!()),
+                concat!("stub ", file!(), ": ", stringify!($arg)),
             );
             $crate::faked::hit(&SITE);
         }

@@ -29,10 +29,13 @@
 //! (soft: "qi-unknown", "class-unknown", "ignores-fails", and "ignores" outside COM methods,
 //! a heuristic over hundreds of plain functions): a panic whose message starts with
 //! "unsupported: ", which crash.rs reports as THESEUS_FAIL kind "unsupported" with `api` naming
-//! the interface, flag or function. On by default natively (dev runs, tests, the bots), off on
-//! the web (the page sets THESEUS_STRICT=1 for a dev page, web/host.ts); THESEUS_STRICT=0 or 1
-//! overrides it. THESEUS_STRICT_ALLOW=<substr>,<substr>... lets the sites whose
-//! "<kind> <area>: <what>" contains one of them continue (counted, as without strict mode).
+//! the interface, flag or function. THESEUS_STRICT=1 turns it on (a dev page with ?strict sets
+//! it, web/host.ts), THESEUS_STRICT=0 off; the default is off for now (DEFAULT_STRICT: on
+//! natively once each game's launcher passes its baseline, so that a run that works today
+//! doesn't stop). THESEUS_STRICT_ALLOW=<substr>,<substr>... lets the sites whose
+//! "<kind> <area>: <what>" contains one of them continue (counted, as without strict mode);
+//! natively THESEUS_STRICT_ALLOW_FILE=<path> adds a file of them, one per line, `#` comments (a
+//! game's baseline of what it hits today: deusex-web <game>/strict.accepted).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -88,14 +91,18 @@ fn is_com_method(path: &str) -> bool {
     })
 }
 
+/// Strict mode without THESEUS_STRICT, natively (winapi's own tests and the web: off).
+const DEFAULT_STRICT: bool = false;
+
 /// Whether strict mode is on (see the top of the file).
 pub fn strict() -> bool {
     static STRICT: OnceLock<bool> = OnceLock::new();
     *STRICT.get_or_init(|| match host::env_var("THESEUS_STRICT").as_deref() {
         Some("0") | Some("") | Some("off") => false,
         Some(_) => true,
-        // winapi's own unit tests call stubs on purpose.
-        None => !cfg!(target_family = "wasm") && !cfg!(test),
+        // Off until the games' baselines (deusex-web <game>/strict.accepted) are wired into
+        // their launchers; then natively on (DEFAULT_STRICT).
+        None => DEFAULT_STRICT && !cfg!(target_family = "wasm") && !cfg!(test),
     })
 }
 
@@ -103,15 +110,30 @@ fn allowed(key: &str) -> bool {
     static ALLOW: OnceLock<Vec<String>> = OnceLock::new();
     ALLOW
         .get_or_init(|| {
-            host::env_var("THESEUS_STRICT_ALLOW")
-                .unwrap_or_default()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
+            let mut text = host::env_var("THESEUS_STRICT_ALLOW").unwrap_or_default();
+            // A game's baseline (<game>/strict.accepted in deusex-web, set by its iter script).
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(path) = host::env_var("THESEUS_STRICT_ALLOW_FILE") {
+                match std::fs::read_to_string(&path) {
+                    Ok(t) => text.push_str(&format!("\n{t}")),
+                    Err(e) => log::warn!(target: "faked", "THESEUS_STRICT_ALLOW_FILE {path}: {e}"),
+                }
+            }
+            parse_allow(&text)
         })
         .iter()
         .any(|a| key.contains(a.as_str()))
+}
+
+/// Allow-list entries: separated by newlines or commas, `#` starting a comment; each a
+/// substring of "<kind> <area>: <what>" (a whole key, as `faked` logs it, is the usual entry).
+fn parse_allow(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .flat_map(|l| l.split(','))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// A hit of `site`: counted, the first logged and (strict mode, a fatal kind) a failure.
@@ -375,10 +397,7 @@ mod tests {
         assert_eq!(guid_name(&ds3d), Some("IID_IDirectSound3DBuffer"));
         let other = [1u8; 16];
         assert_eq!(guid_name(&other), None);
-        assert_eq!(
-            guid_text(&other),
-            "{01010101-0101-0101-0101-010101010101}"
-        );
+        assert_eq!(guid_text(&other), "{01010101-0101-0101-0101-010101010101}");
         assert!(crate::iids::KNOWN.windows(2).all(|w| w[0].0 < w[1].0));
     }
 
@@ -403,6 +422,12 @@ mod tests {
         assert!(strict_failure(&UNKNOWN).is_none());
         assert!(strict_failure(&PLAIN).is_none());
         assert!(strict_failure(&FAILS).is_none());
+    }
+
+    #[test]
+    fn allow_lists() {
+        let a = parse_allow("qi dsound: X refused  # why\n\n# note\nflag a: b, flag c: d\n");
+        assert_eq!(a, ["qi dsound: X refused", "flag a: b", "flag c: d"]);
     }
 
     #[test]
