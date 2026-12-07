@@ -323,6 +323,8 @@ pub struct Input {
     /// Presses so far of each DirectInput key (wrapping), by DIK code: a KeyLatch compares them
     /// with the counts it saw at its last read.
     dik_presses: [u32; 256],
+    /// Host time (ms) each DirectInput key was last released, by DIK code (KeyLatch's expiry).
+    dik_released: [u32; 256],
     keyboard_buffer: EventBuffer,
     mouse_buffer: EventBuffer,
     next_sequence: u32,
@@ -338,6 +340,7 @@ impl Default for Input {
             async_pressed: [false; 256],
             async_released: [0; 256],
             dik_presses: [0; 256],
+            dik_released: [0; 256],
             keyboard_buffer: Default::default(),
             mouse_buffer: Default::default(),
             next_sequence: 0,
@@ -384,14 +387,17 @@ impl KeyLatch {
     }
 
     /// The 256-byte keyboard state for one GetDeviceState read through this latch.
-    pub fn read(&mut self, input: &Input) -> [u8; 256] {
+    /// A press older than ASYNC_LATCH_MS since its release isn't latched (a device left acquired
+    /// but unread doesn't report keys tapped long ago).
+    pub fn read(&mut self, input: &Input, now: u32) -> [u8; 256] {
         let mut state = input.dik;
-        for ((key, seen), presses) in state
+        for (((key, seen), presses), released) in state
             .iter_mut()
             .zip(self.seen.iter())
             .zip(input.dik_presses.iter())
+            .zip(input.dik_released.iter())
         {
-            if seen != presses {
+            if seen != presses && now.wrapping_sub(*released) <= ASYNC_LATCH_MS {
                 *key = KEY_DOWN;
             }
         }
@@ -537,8 +543,12 @@ impl Input {
     /// second a loaded machine or an iPad gives us, a touch control's quick tap would be lost.
     /// The latch lasts ASYNC_LATCH_MS after the release, so a key tapped long ago on a screen
     /// that never asked about it doesn't read as down later.
-    pub fn async_key_state(&mut self, vkey: u8, now: u32) -> u16 {
+    pub fn async_key_state(&mut self, vkey: u32, now: u32) -> u16 {
+        // (A key outside 0..255 indexes nothing: 0, as Wine.)
         let i = vkey as usize;
+        if i >= 256 {
+            return 0;
+        }
         let pressed = self.async_pressed.get_mut(i).is_some_and(std::mem::take);
         let down = self.keys.get(i).is_some_and(|k| k & KEY_DOWN != 0);
         let latched = pressed
@@ -569,6 +579,8 @@ impl Input {
             if let Some(presses) = self.dik_presses.get_mut(dik as usize) {
                 *presses = presses.wrapping_add(1);
             }
+        } else if let Some(released) = self.dik_released.get_mut(dik as usize) {
+            *released = now;
         }
         let sequence = self.next_sequence();
         self.keyboard_buffer.push(DeviceEvent {
@@ -890,12 +902,12 @@ pub fn GetKeyState(_ctx: &mut Context, nVirtKey: u32) -> i16 {
 // pumped first, check_for_events).
 #[win32_derive::dllexport]
 pub fn GetAsyncKeyState(_ctx: &mut Context, vKey: u32) -> i16 {
-    let Ok(vkey) = u8::try_from(vKey) else {
+    if vKey >= 256 {
         return 0;
-    };
+    }
     pump_host_input();
     let now = host::host().time();
-    state().input.borrow_mut().async_key_state(vkey, now) as i16
+    state().input.borrow_mut().async_key_state(vKey, now) as i16
 }
 
 /// The key states as of the last key message the program took, as GetKeyState reports
@@ -968,12 +980,12 @@ mod tests {
     fn latch_tap_between_reads_seen_once() {
         let mut input = Input::default();
         let mut latch = KeyLatch::default();
-        assert_eq!(latch.read(&input)[0x1e], 0);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], 0);
         key(&mut input, 0x1e, true);
         key(&mut input, 0x1e, false);
         assert_eq!(input.dik_state()[0x1e], 0);
-        assert_eq!(latch.read(&input)[0x1e], KEY_DOWN);
-        assert_eq!(latch.read(&input)[0x1e], 0);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], KEY_DOWN);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], 0);
     }
 
     /// A key held across reads reads down at each, then up once released, as without the latch.
@@ -983,11 +995,11 @@ mod tests {
         let mut latch = KeyLatch::default();
         key(&mut input, 0x1e, true);
         for _ in 0..3 {
-            assert_eq!(latch.read(&input)[0x1e], KEY_DOWN);
+            assert_eq!(latch.read(&input, host::host().time())[0x1e], KEY_DOWN);
         }
         key(&mut input, 0x1e, false);
-        assert_eq!(latch.read(&input)[0x1e], 0);
-        assert_eq!(latch.read(&input)[0x1e], 0);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], 0);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], 0);
     }
 
     /// Two taps between reads: one press (down at one read, then up), not one per tap.
@@ -999,14 +1011,14 @@ mod tests {
             key(&mut input, 0x1e, true);
             key(&mut input, 0x1e, false);
         }
-        assert_eq!(latch.read(&input)[0x1e], KEY_DOWN);
-        assert_eq!(latch.read(&input)[0x1e], 0);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], KEY_DOWN);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], 0);
         // Released then pressed again between reads: down at the read (it is down anyway).
         key(&mut input, 0x1e, true);
-        assert_eq!(latch.read(&input)[0x1e], KEY_DOWN);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], KEY_DOWN);
         key(&mut input, 0x1e, false);
         key(&mut input, 0x1e, true);
-        assert_eq!(latch.read(&input)[0x1e], KEY_DOWN);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], KEY_DOWN);
     }
 
     /// Each device has its own latch: one device's read doesn't use up another's tap; and a
@@ -1017,12 +1029,12 @@ mod tests {
         let (mut a, mut b) = (KeyLatch::default(), KeyLatch::default());
         key(&mut input, 0x1e, true);
         key(&mut input, 0x1e, false);
-        assert_eq!(a.read(&input)[0x1e], KEY_DOWN);
-        assert_eq!(b.read(&input)[0x1e], KEY_DOWN);
+        assert_eq!(a.read(&input, host::host().time())[0x1e], KEY_DOWN);
+        assert_eq!(b.read(&input, host::host().time())[0x1e], KEY_DOWN);
         key(&mut input, 0x1e, true);
         key(&mut input, 0x1e, false);
         a.sync(&input);
-        assert_eq!(a.read(&input)[0x1e], 0);
+        assert_eq!(a.read(&input, host::host().time())[0x1e], 0);
     }
 
     /// GetAsyncKeyState: a tap between calls reads 0x8001 once, then 0.
@@ -1031,8 +1043,8 @@ mod tests {
         let mut input = Input::default();
         input.set_key(b'A', true, true, 100);
         input.set_key(b'A', false, false, 150);
-        assert_eq!(input.async_key_state(b'A', 300), 0x8001);
-        assert_eq!(input.async_key_state(b'A', 400), 0);
+        assert_eq!(input.async_key_state(b'A' as u32, 300), 0x8001);
+        assert_eq!(input.async_key_state(b'A' as u32, 400), 0);
     }
 
     /// Held across calls: 0x8001 (pressed since), then 0x8000 while held, 0 once released.
@@ -1040,10 +1052,10 @@ mod tests {
     fn async_key_held_across_calls() {
         let mut input = Input::default();
         input.set_key(b'A', true, true, 100);
-        assert_eq!(input.async_key_state(b'A', 200), 0x8001);
-        assert_eq!(input.async_key_state(b'A', 300), 0x8000);
+        assert_eq!(input.async_key_state(b'A' as u32, 200), 0x8001);
+        assert_eq!(input.async_key_state(b'A' as u32, 300), 0x8000);
         input.set_key(b'A', false, false, 350);
-        assert_eq!(input.async_key_state(b'A', 400), 0);
+        assert_eq!(input.async_key_state(b'A' as u32, 400), 0);
     }
 
     /// Two taps between calls: one press, 0x8001 then 0.
@@ -1054,8 +1066,27 @@ mod tests {
             input.set_key(b'A', true, true, t);
             input.set_key(b'A', false, false, t + 50);
         }
-        assert_eq!(input.async_key_state(b'A', 300), 0x8001);
-        assert_eq!(input.async_key_state(b'A', 400), 0);
+        assert_eq!(input.async_key_state(b'A' as u32, 300), 0x8001);
+        assert_eq!(input.async_key_state(b'A' as u32, 400), 0);
+    }
+
+    /// A DirectInput tap older than ASYNC_LATCH_MS since its release isn't latched.
+    #[test]
+    fn latch_expires() {
+        let mut input = Input::default();
+        let mut latch = KeyLatch::default();
+        key(&mut input, 0x1e, true);
+        key(&mut input, 0x1e, false);
+        let late = host::host().time().wrapping_add(ASYNC_LATCH_MS + 1);
+        assert_eq!(latch.read(&input, late)[0x1e], 0);
+    }
+
+    /// Wine's user32 test_get_async_key_state: a key outside 0..255 (1000000, -1000000) is 0.
+    #[test]
+    fn async_out_of_range_is_zero() {
+        let mut input = Input::default();
+        assert_eq!(input.async_key_state(1000000, 0), 0);
+        assert_eq!(input.async_key_state(-1000000i32 as u32, 0), 0);
     }
 
     /// A tap no call saw for longer than ASYNC_LATCH_MS keeps only Wine's 0x0001 bit; the
@@ -1066,7 +1097,7 @@ mod tests {
         input.set_key(b'A', true, true, 100);
         input.set_key(b'A', false, false, 150);
         assert_eq!(
-            input.async_key_state(b'A', 150 + ASYNC_LATCH_MS + 1),
+            input.async_key_state(b'A' as u32, 150 + ASYNC_LATCH_MS + 1),
             0x0001
         );
         input.set_key(0x14, true, true, 100); // VK_CAPITAL

@@ -219,6 +219,17 @@ pub struct State {
     pub legacy: std::collections::HashSet<u32>,
 }
 
+impl Device {
+    /// Acquire: a device that becomes acquired starts its latch from the presses so far; one
+    /// already acquired keeps it (see IDirectInputDevice::Acquire).
+    pub fn acquire(&mut self, input: &user32::Input) {
+        if !self.acquired {
+            self.latch.sync(input);
+            self.acquired = true;
+        }
+    }
+}
+
 /// DIDEVTYPE_KEYBOARD with DIDEVTYPEKEYBOARD_PCENH, DIDEVTYPE_MOUSE with
 /// DIDEVTYPEMOUSE_TRADITIONAL: what DirectInput 3 to 7 report (Wine's keyboard.c, mouse.c).
 pub const LEGACY_DEVTYPE_KEYBOARD: u32 = 3 | (4 << 8);
@@ -623,15 +634,17 @@ pub mod IDirectInputDevice {
     }
 
     #[win32_derive::dllexport]
-    // Wine: dlls/dinput/keyboard.c keyboard_acquire/keyboard_unacquire (the device sees keys only
-    // while acquired): the latch starts from the presses so far.
+    // Wine: dlls/dinput/device.c dinput_device_Acquire (an acquired device is left as it is),
+    // keyboard.c keyboard_acquire/keyboard_unacquire (the device sees keys only while acquired):
+    // the latch starts from the presses so far when the device becomes acquired, not at a repeat
+    // Acquire, which some programs make before every read. (Wine returns DI_NOEFFECT for that
+    // repeat; this returns DI_OK as before.)
     pub fn Acquire(_ctx: &mut Context, this: u32) -> u32 {
-        set_acquired(this, true);
+        if let Some(device) = lock().devices.get_mut(&this) {
+            device.acquire(&user32::state().input.borrow());
+        }
         if device(this).0 == DeviceKind::Mouse {
             user32::state().input.borrow_mut().mouse.dinput = true;
-        }
-        if let Some(device) = lock().devices.get_mut(&this) {
-            device.latch.sync(&user32::state().input.borrow());
         }
         DI_OK
     }
@@ -683,7 +696,7 @@ pub mod IDirectInputDevice {
         match kind {
             DeviceKind::Keyboard => {
                 let state = match lock().devices.get_mut(&this) {
-                    Some(device) => device.latch.read(&input),
+                    Some(device) => device.latch.read(&input, host::host().time()),
                     None => *input.dik_state(),
                 };
                 for (byte, key) in buf.iter_mut().zip(state.iter()) {
@@ -885,5 +898,40 @@ pub mod IDirectInputDevice {
     #[win32_derive::dllexport]
     pub fn SendDeviceData(_ctx: &mut Context, _this: u32) -> u32 {
         todo!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tap, then Acquire again on the acquired device (some programs acquire before every
+    /// read): the next read still sees the tap. Acquired anew (after Unacquire), it doesn't.
+    #[test]
+    fn repeat_acquire_keeps_latch() {
+        let mut input = user32::Input::default();
+        let mut device = Device {
+            kind: DeviceKind::Keyboard,
+            acquired: false,
+            legacy: false,
+            latch: Default::default(),
+        };
+        device.acquire(&input);
+        let key = host::KeyMessage {
+            scancode: 0x1e,
+            vkey: b'A',
+            extended: false,
+            repeat: false,
+        };
+        input.on_key(&key, true);
+        input.on_key(&key, false);
+        device.acquire(&input);
+        let now = host::host().time();
+        assert_eq!(device.latch.read(&input, now)[0x1e], user32::KEY_DOWN);
+        input.on_key(&key, true);
+        input.on_key(&key, false);
+        device.acquired = false; // Unacquire
+        device.acquire(&input);
+        assert_eq!(device.latch.read(&input, now)[0x1e], 0);
     }
 }
