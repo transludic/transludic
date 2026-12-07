@@ -18,7 +18,7 @@ use crate::{
     fxhash::FxHashMap as HashMap,
 };
 
-const DLL: &str = "dsound8";
+pub(crate) const DLL: &str = "dsound8";
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;

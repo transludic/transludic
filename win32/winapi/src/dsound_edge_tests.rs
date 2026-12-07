@@ -214,3 +214,76 @@ fn buffer_query_interface() {
         assert_eq!(ctx.memory.read::<u32>(out), ps, "one object per buffer");
     });
 }
+
+/// As Wine's: a CTRL3D secondary buffer has an IDirectSound3DBuffer, the primary buffer an
+/// IDirectSound3DListener, not the other way round; refused while dsound8.rs's methods aren't
+/// registered.
+#[test]
+fn buffer_query_3d_interfaces() {
+    in_own_process(
+        concat!(module_path!(), "::buffer_query_3d_interfaces"),
+        || {
+            let mut ctx = context();
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+            init();
+            let (secondary, primary) = (0x7000_0001, 0x7000_0101);
+            let mut b = buffer(64, 2, 16);
+            b.caps_flags = DSBCAPS_FLAGS::CTRL3D;
+            b.ds3d = Some(Default::default());
+            lock().buffers.insert(secondary, b);
+            let mut p = buffer(0, 2, 16);
+            p.primary = true;
+            p.caps_flags = DSBCAPS_FLAGS::PRIMARYBUFFER | DSBCAPS_FLAGS::CTRL3D;
+            lock().buffers.insert(primary, p);
+            let (riid, out) = (0x2000, 0x2010);
+            let iid = |ctx: &mut Context, name: &str| {
+                let g = crate::iids::KNOWN
+                    .iter()
+                    .find(|k| k.0 == name)
+                    .map(|k| k.1)
+                    .unwrap_or_default();
+                ctx.memory.write::<[u8; 16]>(riid, g);
+            };
+            let query = |ctx: &mut Context, this: u32, name: &str| {
+                iid(ctx, name);
+                let hr = IDirectSoundBuffer::QueryInterface(ctx, this, riid, out);
+                (hr, ctx.memory.read::<u32>(out))
+            };
+            const E_NOINTERFACE: u32 = 0x8000_4002;
+            assert_eq!(
+                query(&mut ctx, secondary, "IID_IDirectSound3DBuffer"),
+                (E_NOINTERFACE, 0)
+            );
+            let mut next = 0x100;
+            for exports in [
+                crate::dsound8::IDirectSound3DBuffer::EXPORTS,
+                crate::dsound8::IDirectSound3DListener::EXPORTS,
+            ] {
+                for m in exports {
+                    crate::kernel32::register_export(crate::dsound8::DLL, m, next);
+                    next += 1;
+                }
+            }
+            let (hr, b3d) = query(&mut ctx, secondary, "IID_IDirectSound3DBuffer");
+            assert_eq!(hr, DS_OK);
+            assert_ne!(b3d, 0);
+            assert_eq!(
+                query(&mut ctx, secondary, "IID_IDirectSound3DBuffer"),
+                (DS_OK, b3d),
+                "one 3D object per buffer"
+            );
+            assert_eq!(
+                query(&mut ctx, secondary, "IID_IDirectSound3DListener"),
+                (E_NOINTERFACE, 0)
+            );
+            assert_eq!(
+                query(&mut ctx, primary, "IID_IDirectSound3DBuffer"),
+                (E_NOINTERFACE, 0)
+            );
+            let (hr, listener) = query(&mut ctx, primary, "IID_IDirectSound3DListener");
+            assert_eq!(hr, DS_OK);
+            assert_ne!(listener, 0);
+        },
+    );
+}

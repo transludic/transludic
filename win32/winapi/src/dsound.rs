@@ -1131,6 +1131,17 @@ pub fn create(ctx: &mut Context) -> u32 {
 
 /// QueryInterface for an interface we don't implement (IKsPropertySet for EAX, 3D buffers...):
 /// refused, and counted as faked (faked.rs; in strict mode a failure, for a known interface).
+/// Whether a dsound8.rs interface can be handed out: its vtable is built already (a translated
+/// exe's, or one made before), or its methods are registered (the "dsound8" pseudo-DLL: always
+/// under pe-interp; a program translated whole when its layout opts in, "dynamic dsound8").
+/// Without them the query is refused (logged by `no_interface`).
+fn dsound8_has(vtable: u32, exports: &[&str]) -> bool {
+    vtable != 0
+        || exports
+            .iter()
+            .all(|m| crate::kernel32::lookup_export(crate::dsound8::DLL, m).is_some())
+}
+
 fn no_interface(ctx: &mut Context, iface: &str, riid: u32, ppv: u32) -> u32 {
     const E_NOINTERFACE: u32 = 0x8000_4002;
     crate::faked::qi_refused(&ctx.memory, "dsound", iface, riid);
@@ -1652,8 +1663,9 @@ pub mod IDirectSoundBuffer {
     );
 
     /// The buffer itself as IUnknown or IDirectSoundBuffer, its IKsPropertySet (no property
-    /// set supported, as Wine's), anything else refused (logged): IDirectSound3DBuffer and
-    /// IDirectSoundNotify are DirectSound 8's here (dsound8.rs).
+    /// set supported, as Wine's), a CTRL3D secondary buffer's IDirectSound3DBuffer and the
+    /// primary buffer's IDirectSound3DListener (dsound8.rs's objects), anything else refused
+    /// (logged).
     // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
@@ -1669,6 +1681,33 @@ pub mod IDirectSoundBuffer {
                 Some(this)
             }
             Some("IID_IKsPropertySet") => crate::dsound_propset::for_buffer(ctx, this),
+            // Wine: buffer.c hands a secondary CTRL3D buffer its IDirectSound3DBuffer;
+            // primary.c hands the primary buffer the device's IDirectSound3DListener.
+            Some("IID_IDirectSound3DBuffer") => {
+                let is_3d = lock()
+                    .buffers
+                    .get(&this)
+                    .is_some_and(|b| !b.primary && b.caps_flags.contains(DSBCAPS_FLAGS::CTRL3D));
+                (is_3d
+                    && dsound8_has(
+                        unsafe {
+                            *std::ptr::addr_of!(crate::dsound8::IDirectSound3DBuffer::VTABLE)
+                        },
+                        crate::dsound8::IDirectSound3DBuffer::EXPORTS,
+                    ))
+                .then(|| crate::dsound8::IDirectSound3DBuffer::of_buffer(ctx, this))
+            }
+            Some("IID_IDirectSound3DListener") => {
+                let primary = lock().buffers.get(&this).is_some_and(|b| b.primary);
+                (primary
+                    && dsound8_has(
+                        unsafe {
+                            *std::ptr::addr_of!(crate::dsound8::IDirectSound3DListener::VTABLE)
+                        },
+                        crate::dsound8::IDirectSound3DListener::EXPORTS,
+                    ))
+                .then(|| crate::dsound8::IDirectSound3DListener::new(ctx))
+            }
             _ => None,
         };
         match found {

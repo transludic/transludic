@@ -38,9 +38,11 @@ pub fn for_buffer(ctx: &mut Context, buffer: u32) -> Option<u32> {
     if existing.is_some() {
         return existing;
     }
-    let registered = IKsPropertySet::EXPORTS
-        .iter()
-        .all(|m| crate::kernel32::lookup_export(DLL, m).is_some());
+    let built = unsafe { *std::ptr::addr_of!(IKsPropertySet::VTABLE) } != 0;
+    let registered = built
+        || IKsPropertySet::EXPORTS
+            .iter()
+            .all(|m| crate::kernel32::lookup_export(DLL, m).is_some());
     if !registered {
         return None;
     }
