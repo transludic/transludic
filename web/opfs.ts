@@ -707,6 +707,8 @@ export class ProgramFiles {
   private run(job: Job, cls: Cls) {
     const busy = cls === "fill" ? "fillBusy" : "eagerBusy";
     this[busy]++;
+    // Queued again (dropped for the program's read): still its set's piece.
+    let requeued = false;
     const go = async () => {
       const { path, entry } = job;
       let n = job.n;
@@ -746,6 +748,7 @@ export class ProgramFiles {
         }
         queue.unshift(job);
         if (job.set >= 0) this.sets[job.set]!.left++;
+        requeued = true;
         return;
       }
       this.fill.failed.add(path);
@@ -759,7 +762,7 @@ export class ProgramFiles {
         this[busy]--;
         if (job.set >= 0) {
           const set = this.sets[job.set]!;
-          this.setOf.delete(this.pieceName(job.entry, job.n));
+          if (!requeued) this.setOf.delete(this.pieceName(job.entry, job.n));
           if (--set.left === 0) {
             set.done?.();
             set.done = undefined;

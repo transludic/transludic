@@ -240,6 +240,23 @@ await test("Download for offline tries again what the fill failed", async () => 
   assert(r.have === r.total, `${r.have} of ${r.total}`);
 });
 
+await test("a set's piece dropped for the program's read is still the set's", async () => {
+  reset();
+  game({ "big.u": 3 << 20, "other.u": 3 << 20 });
+  server.slow.set("big.u", [16, 80]);
+  const files = await open();
+  files.useWorkset({ v: 2, chunk: CHUNK, sets: [{ name: "start", pieces: [] }, { name: "level", pieces: [["big.u", 0]] }] });
+  const name = `${files.index.get("big.u").hash}.c0`;
+  files.startFill(true);
+  for (let i = 0; i < 300 && files.inflight.get(name)?.cls !== "fill"; i++) await sleep(10);
+  assert(files.inflight.get(name)?.cls === "fill", "the fill fetches the level's piece");
+  await sleep(100);
+  assert(await read(files, "other.u", 0, 10), "the program's read");
+  assert(files.stats.aborted >= 1, "the fill's download dropped");
+  await sleep(50);
+  assert(files.setOf.get(name) === 1, "still the level's");
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);
