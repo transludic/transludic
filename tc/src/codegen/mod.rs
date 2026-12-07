@@ -598,6 +598,9 @@ pub struct CodeGen<'a> {
     buf: String,
     /// Flat DOS: the function whose loop heads `loop_heads` holds, and those blocks.
     loop_heads: std::cell::RefCell<(u32, std::collections::HashSet<u32>)>,
+    /// The function whose spin-check loop heads `spin_heads` holds (func::spin_heads), and those
+    /// blocks: true where the loop has `pause`.
+    spin_heads: std::cell::RefCell<(u32, std::collections::HashMap<u32, bool>)>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -672,6 +675,7 @@ impl<'a> CodeGen<'a> {
             coverage: None,
             buf: Default::default(),
             loop_heads: Default::default(),
+            spin_heads: Default::default(),
         }
     }
 

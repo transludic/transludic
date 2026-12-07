@@ -322,6 +322,25 @@ impl CodeGen<'_> {
         heads.1.contains(&addr)
     }
 
+    /// Whether `addr` heads a loop that may wait for another thread with no call in it, and so
+    /// gets a spin check (spin_heads): Some(true) for a loop with `pause`.
+    fn spin_kind(
+        &self,
+        f: &Func,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+        addr: u32,
+    ) -> Option<bool> {
+        if !spin_checks() {
+            return None;
+        }
+        let mut heads = self.spin_heads.borrow_mut();
+        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
+            *heads = (f.entry, spin_heads(f, part, blocks));
+        }
+        heads.1.get(&addr).copied()
+    }
+
     /// What crosses calls and returns of the flags: nothing, by the ABI (SPILL_DF); in a flat
     /// DOS program, all of them (asm helpers pass CF, see gen_prologue).
     fn spill_flags(&self) -> &'static str {
@@ -452,6 +471,126 @@ fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
             "flags = LFlags::from_bits_retain(",
         )
         .replace("ctx.cpu.flags", "flags")
+}
+
+/// TC_SPIN_CHECK=0 turns the spin checks (spin_heads) off.
+fn spin_checks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TC_SPIN_CHECK").as_deref() != Ok("0"))
+}
+
+/// The most instructions in a loop of the spin-wait shape (spin_heads).
+const SPIN_MAX: usize = 8;
+
+/// The loop heads in `f` that get a spin check, true where the loop has `pause`. Threads take
+/// turns (winapi gil.rs), and the turn changes hands only in winapi calls: a loop with no call
+/// that waits for another thread to change memory never ends unless it hands the turn over.
+/// The single-block read-only self-loop gets `spin_wait()` (gen_block, frame::is_spin_wait);
+/// these are the others:
+/// - a loop with `pause` (a spin-wait by its own account, e.g. a spinlock's retry);
+/// - the spin-wait shape (spin_shape): no call, no store, at most SPIN_MAX instructions, not a
+///   scan. A struct member spin through a pointer, `while (obj->state == BUSY) n += obj->seen +
+///   1;` (two blocks: deusex-web threads/hangs.c statespin), hung. A count, and the hand-over
+///   every 4096 times round, in case a loop of that shape that isn't waiting runs long.
+/// A loop is approximated by its head's address range: from the head to the furthest block that
+/// jumps back to it.
+fn spin_heads(f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, bool> {
+    let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
+    for &b in &f.blocks {
+        if let Some(is) = blocks.get(&b).and_then(instrs) {
+            for t in edges(is, &part.jump_targets).0 {
+                if t <= b && f.blocks.contains(&t) {
+                    let e = ends.entry(t).or_insert(b);
+                    *e = (*e).max(b);
+                }
+            }
+        }
+    }
+    let mut info = iced_x86::InstructionInfoFactory::new();
+    let mut heads = HashMap::new();
+    for (&head, &last) in &ends {
+        let body: Vec<&iced_x86::Instruction> = f
+            .blocks
+            .range(head..=last)
+            .filter_map(|b| blocks.get(b).and_then(instrs))
+            .flatten()
+            .map(|i| &i.iced)
+            .collect();
+        if body.iter().any(|i| i.mnemonic() == Mnemonic::Pause) {
+            heads.insert(head, true);
+        } else if spin_shape(&mut info, &body) {
+            heads.insert(head, false);
+        }
+    }
+    heads
+}
+
+/// Whether a loop's instructions have the spin-wait shape (spin_heads): at most SPIN_MAX, no
+/// call, no store, and not a scan. A scan (strlen, memchr) steps an address register through
+/// memory: some instruction writes a register that a memory operand of the loop addresses with
+/// and reads it too (`inc eax`, `lea eax,[eax+1]`), so it ends by itself; a spin reads the same
+/// places each time round, or a pointer it loads again (`mov ecx,[esi+4]; cmp [ecx],1`).
+pub(super) fn spin_shape(
+    info: &mut iced_x86::InstructionInfoFactory,
+    body: &[&iced_x86::Instruction],
+) -> bool {
+    use iced_x86::{OpAccess, Register};
+    if body.len() > SPIN_MAX
+        || body.iter().any(|i| {
+            matches!(
+                i.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall | FlowControl::Interrupt
+            ) || stores_memory(info, i)
+        })
+    {
+        return false;
+    }
+    let mut addr: Vec<Register> = Vec::new();
+    for i in body {
+        if (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
+            for r in [i.memory_base(), i.memory_index()] {
+                if r != Register::None {
+                    addr.push(r.full_register32());
+                }
+            }
+        }
+    }
+    let reads = |a: OpAccess| {
+        matches!(
+            a,
+            OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+        )
+    };
+    let writes = |a: OpAccess| {
+        matches!(
+            a,
+            OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+        )
+    };
+    !body.iter().any(|i| {
+        let used = info.info(i).used_registers().to_vec();
+        used.iter().any(|u| {
+            let r = u.register().full_register32();
+            writes(u.access())
+                && addr.contains(&r)
+                && used
+                    .iter()
+                    .any(|v| v.register().full_register32() == r && reads(v.access()))
+        })
+    })
+}
+
+/// Whether `i` writes memory (a store, a read-modify-write, a push).
+fn stores_memory(info: &mut iced_x86::InstructionInfoFactory, i: &iced_x86::Instruction) -> bool {
+    info.info(i).used_memory().iter().any(|m| {
+        matches!(
+            m.access(),
+            iced_x86::OpAccess::Write
+                | iced_x86::OpAccess::CondWrite
+                | iced_x86::OpAccess::ReadWrite
+                | iced_x86::OpAccess::ReadCondWrite
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1427,6 +1566,17 @@ impl<'a> CodeGen<'a> {
             && super::frame::is_spin_wait(body.iter().map(|i| &i.iced))
         {
             self.line("runtime::spin_wait();");
+        } else if !self.module.is_flat_dos() {
+            // Other loops that may wait for another thread (spin_heads): with `pause`, the
+            // hand-over every time round, as above; the spin-wait shape every 4096 times round,
+            // since a scan (strlen) has that shape too and mustn't pay a call per iteration.
+            match self.spin_kind(f, part, blocks, addr) {
+                Some(true) => self.line("runtime::spin_wait();"),
+                Some(false) => self.line(
+                    "spins = spins.wrapping_add(1); if spins & 0xfff == 0 { runtime::spin_wait(); }",
+                ),
+                None => {}
+            }
         }
         for instr in body {
             self.gen_func_instr(instr, mode);
@@ -1935,6 +2085,10 @@ impl<'a> CodeGen<'a> {
         // Guest memory never moves, so a local handle keeps its base, length and null-page
         // setting in registers instead of reloading them from ctx after every guest store.
         self.line("let mut mem = ctx.memory.unsafe_clone();");
+        if spin_checks() {
+            // The spin checks' iteration count (spin_heads), shared by the function's loops.
+            self.line("let mut spins: u32 = 0;");
+        }
         if let Some(frame) = self.frame.borrow().as_ref() {
             // The frame base: ebp once the prologue has run. Slots are written through, so guest
             // memory holds them whichever block the function is entered at.
@@ -2290,5 +2444,72 @@ mod returns_float_tests {
             returns_float(&blocks, &decode(&[0xdd, 0x20, 0xd9, 0x18])),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod spin_tests {
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> iced_x86::Instruction {
+        iced_x86::Decoder::with_ip(32, bytes, 0x401000, iced_x86::DecoderOptions::NONE).decode()
+    }
+
+    /// Stores, read-modify-writes and pushes write memory (no spin check: spin_heads); loads,
+    /// compares and `lea` don't.
+    #[test]
+    fn stores_memory_is_writes() {
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        let mut stores = |bytes: &[u8]| stores_memory(&mut info, &decode(bytes));
+        assert!(stores(&[0x89, 0x06])); // mov [esi],eax
+        assert!(stores(&[0xff, 0x05, 0x0c, 0x30, 0x40, 0x00])); // inc dword [40300Ch]
+        assert!(stores(&[0x50])); // push eax
+        assert!(!stores(&[0x8b, 0x41, 0x04])); // mov eax,[ecx+4]
+        assert!(!stores(&[0x83, 0x39, 0x00])); // cmp dword [ecx],0
+        assert!(!stores(&[0x8d, 0x41, 0x04])); // lea eax,[ecx+4]
+    }
+
+    /// The spin-wait shape: a struct member spin and a double indirection are spins; strlen and
+    /// memchr (an address register stepped) and a loop that stores are not.
+    #[test]
+    fn spin_shape_is_not_a_scan() {
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        let mut spin = |code: &[&[u8]]| {
+            let is: Vec<iced_x86::Instruction> = code.iter().map(|b| decode(b)).collect();
+            spin_shape(&mut info, &is.iter().collect::<Vec<_>>())
+        };
+        // mov eax,[ecx+4]; cmp eax,1; jne; mov eax,[ecx+8]; jmp (hangs.c statespin)
+        assert!(spin(&[
+            &[0x8b, 0x41, 0x04],
+            &[0x83, 0xf8, 0x01],
+            &[0x75, 0x05],
+            &[0x8b, 0x41, 0x08],
+            &[0xeb, 0xf3]
+        ]));
+        // mov ecx,[esi+4]; cmp dword [ecx],1; je
+        assert!(spin(&[
+            &[0x8b, 0x4e, 0x04],
+            &[0x83, 0x39, 0x01],
+            &[0x74, 0xf8]
+        ]));
+        // cmp byte [ecx+eax+1],0; lea eax,[eax+1]; jne (strlen)
+        assert!(!spin(&[
+            &[0x80, 0x7c, 0x01, 0x01, 0x00],
+            &[0x8d, 0x40, 0x01],
+            &[0x75, 0xf6]
+        ]));
+        // cmp byte [ecx+eax],21h; je; inc eax; cmp eax,0FF0h; jne (memchr)
+        assert!(!spin(&[
+            &[0x80, 0x3c, 0x01, 0x21],
+            &[0x74, 0x0d],
+            &[0x40],
+            &[0x3d, 0xf0, 0x0f, 0x00, 0x00],
+            &[0x75, 0xf2]
+        ]));
+        // inc dword [40300Ch]; jmp (stores)
+        assert!(!spin(&[
+            &[0xff, 0x05, 0x0c, 0x30, 0x40, 0x00],
+            &[0xeb, 0xf8]
+        ]));
     }
 }
