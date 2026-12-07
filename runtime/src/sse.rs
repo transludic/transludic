@@ -82,6 +82,58 @@ pub fn cmp_pred(a: f64, b: f64, pred: u8) -> bool {
     }
 }
 
+/// The NaN an SSE arithmetic instruction returns (Intel SDM vol. 1, 4.8.3.5, table 4-7): the
+/// first source quieted when it is a NaN, else the second source quieted, else (an invalid
+/// operation such as inf - inf or sqrt(-1)) the default NaN, which is negative. Rust and LLVM
+/// leave a NaN result's payload unspecified: `a + b` may come back with b's NaN when both are
+/// NaNs (LLVM commutes the operands), and wasm returns the positive canonical NaN.
+pub trait SseNan: Copy {
+    /// `self` (the result of an operation on a and b) with an x86 NaN when it's a NaN.
+    fn sse(self, a: Self, b: Self) -> Self;
+}
+impl SseNan for f32 {
+    #[inline(always)]
+    fn sse(self, a: f32, b: f32) -> f32 {
+        if !self.is_nan() {
+            self
+        } else {
+            sse_nan32(a, b)
+        }
+    }
+}
+impl SseNan for f64 {
+    #[inline(always)]
+    fn sse(self, a: f64, b: f64) -> f64 {
+        if !self.is_nan() {
+            self
+        } else {
+            sse_nan64(a, b)
+        }
+    }
+}
+#[cold]
+fn sse_nan32(a: f32, b: f32) -> f32 {
+    let quiet = |x: f32| f32::from_bits(x.to_bits() | 0x40_0000);
+    if a.is_nan() {
+        quiet(a)
+    } else if b.is_nan() {
+        quiet(b)
+    } else {
+        f32::from_bits(0xffc0_0000)
+    }
+}
+#[cold]
+fn sse_nan64(a: f64, b: f64) -> f64 {
+    let quiet = |x: f64| f64::from_bits(x.to_bits() | 1 << 51);
+    if a.is_nan() {
+        quiet(a)
+    } else if b.is_nan() {
+        quiet(b)
+    } else {
+        f64::from_bits(0xfff8_0000_0000_0000)
+    }
+}
+
 // ---- Packed float ops: four f32 or two f64 lanes of a u128.
 
 #[inline(always)]
@@ -127,10 +179,10 @@ macro_rules! packed {
     )*};
 }
 packed! {
-    addps addpd |a, b| a + b;
-    subps subpd |a, b| a - b;
-    mulps mulpd |a, b| a * b;
-    divps divpd |a, b| a / b;
+    addps addpd |a, b| (a + b).sse(a, b);
+    subps subpd |a, b| (a - b).sse(a, b);
+    mulps mulpd |a, b| (a * b).sse(a, b);
+    divps divpd |a, b| (a / b).sse(a, b);
     // Like the scalar forms: the second operand when unordered or both zero.
     minps minpd |a, b| if a < b { a } else { b };
     maxps maxpd |a, b| if a > b { a } else { b };
@@ -138,11 +190,11 @@ packed! {
 
 #[inline]
 pub fn sqrtps(x: u128) -> u128 {
-    from_ps(ps(x).map(f32::sqrt))
+    from_ps(ps(x).map(|a| a.sqrt().sse(a, a)))
 }
 #[inline]
 pub fn sqrtpd(x: u128) -> u128 {
-    from_pd(pd(x).map(f64::sqrt))
+    from_pd(pd(x).map(|a| a.sqrt().sse(a, a)))
 }
 /// rcpss: the approximate reciprocal of the single `x` (as bits), bit for bit as Intel CPUs
 /// compute it (rcp_tables.rs), on every target, so native and wasm runs agree. The result is
@@ -481,6 +533,37 @@ mod tests {
             let (rc, rs, ..) = hardware(x);
             assert_eq!((rcpss(x), rsqrtss(x)), (rc, rs), "{x:#010x}");
         }
+    }
+
+    #[test]
+    fn sse_nan_results() {
+        // Intel SDM vol. 1 table 4-7: both NaNs -> the first source (quieted); one NaN -> it,
+        // quieted; an invalid operation -> the default NaN 0xffc00000.
+        let (qa, qb, sb) = (0xffff_fffeu32, 0xfffe_ffffu32, 0x7f80_0001u32);
+        let one = 0x3f80_0000u32;
+        let inf = 0x7f80_0000u32;
+        let x = from_d([qa, sb, one, inf]);
+        let y = from_d([qb, qb, sb, 0xff80_0000]);
+        assert_eq!(d(addps(x, y)), [qa, 0x7fc0_0001, 0x7fc0_0001, 0xffc0_0000]);
+        assert_eq!(d(mulps(y, x)), [qb, qb, 0x7fc0_0001, 0xff80_0000]); // -inf * inf: valid
+        assert_eq!(
+            d(sqrtps(from_d([0xbf80_0000, sb, qa, one]))),
+            [0xffc0_0000, 0x7fc0_0001, qa, one]
+        );
+        let (a, b) = (
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_0000_0002),
+        );
+        assert_eq!(
+            d(addpd(from_pd([a, 1.0]), from_pd([b, -0.0]))),
+            d(from_pd([f64::from_bits(0x7ff8_0000_0000_0001), 1.0]))
+        );
+        assert_eq!(
+            (f64::INFINITY - f64::INFINITY)
+                .sse(f64::INFINITY, f64::INFINITY)
+                .to_bits(),
+            0xfff8_0000_0000_0000
+        );
     }
 
     #[test]

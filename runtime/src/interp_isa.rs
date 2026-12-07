@@ -1619,10 +1619,10 @@ fn sse(ctx: &mut Context, i: &Instruction) -> bool {
             let (a, b) = (xscalar(ctx, i, 0, double), xscalar(ctx, i, 1, double));
             let v = if double {
                 match m {
-                    Addsd => a + b,
-                    Subsd => a - b,
-                    Mulsd => a * b,
-                    Divsd => a / b,
+                    Addsd => (a + b).sse(a, b),
+                    Subsd => (a - b).sse(a, b),
+                    Mulsd => (a * b).sse(a, b),
+                    Divsd => (a / b).sse(a, b),
                     Minsd => {
                         if a < b {
                             a
@@ -1637,17 +1637,20 @@ fn sse(ctx: &mut Context, i: &Instruction) -> bool {
                             b
                         }
                     }
-                    _ => b.sqrt(),
+                    _ => b.sqrt().sse(b, b),
                 }
             } else {
                 match m {
-                    Addss => f32op(a, b, |x, y| x + y),
-                    Subss => f32op(a, b, |x, y| x - y),
-                    Mulss => f32op(a, b, |x, y| x * y),
-                    Divss => f32op(a, b, |x, y| x / y),
+                    Addss => f32op(a, b, |x, y| (x + y).sse(x, y)),
+                    Subss => f32op(a, b, |x, y| (x - y).sse(x, y)),
+                    Mulss => f32op(a, b, |x, y| (x * y).sse(x, y)),
+                    Divss => f32op(a, b, |x, y| (x / y).sse(x, y)),
                     Minss => f32op(a, b, |x, y| if x < y { x } else { y }),
                     Maxss => f32op(a, b, |x, y| if x > y { x } else { y }),
-                    _ => (b as f32).sqrt() as f64,
+                    _ => {
+                        let b = b as f32;
+                        b.sqrt().sse(b, b) as f64
+                    }
                 }
             };
             xset_scalar(ctx, i, double, v);

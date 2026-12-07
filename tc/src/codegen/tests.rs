@@ -235,3 +235,13 @@ fn fnstsw_top_with_static_stack() {
     // Dynamic stack: the runtime's status word, which includes TOP.
     assert!(gen32_fpu(&[0xdf, 0xe0], None).contains("ctx.cpu.fpu.status()"));
 }
+
+#[test]
+fn sse_scalar_nan_results() {
+    // addss xmm0,xmm1 and sqrtss xmm0,xmm1: NaN results go through the runtime's x86 NaN rule
+    // (the first source's NaN when both are NaNs; LLVM may commute `a + b`).
+    let s = gen32(&[0xf3, 0x0f, 0x58, 0xc1]);
+    assert!(s.contains("(a + b).sse(a, b)"), "{s}");
+    let s = gen32(&[0xf3, 0x0f, 0x51, 0xc1]);
+    assert!(s.contains("b.sqrt().sse(b, b)"), "{s}");
+}
