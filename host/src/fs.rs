@@ -66,10 +66,13 @@ fn changed() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
-/// `imp::open`; one that may create a file counts as a change once it's done.
+/// `imp::open`; one that creates a file counts as a change once it's done. Opening a file that
+/// exists (to write, append or truncate it) changes nothing about which files exist: a log
+/// appended every frame would otherwise invalidate kernel32's missing-file cache every frame.
 pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
+    let creates = (options.create || options.create_new) && !imp::exists(path);
     let r = imp::open(path, options);
-    if options.write || options.create || options.create_new || options.truncate {
+    if creates {
         changed();
     }
     r
@@ -906,12 +909,17 @@ mod mem {
             self.dirty = false;
             retire(&self.path);
             let content = persist(&self.path, &self.data);
-            fs().as_mut()
+            let existed = fs()
+                .as_mut()
                 .unwrap()
                 .files
-                .insert(self.path.clone(), content);
-            // A file created by open exists from here on.
-            super::changed();
+                .insert(self.path.clone(), content)
+                .is_some();
+            // A file created by open exists from here on (a rewrite of one that existed is no
+            // change to which files exist).
+            if !existed {
+                super::changed();
+            }
         }
     }
 
@@ -1296,6 +1304,48 @@ mod tests {
         fn open_mem(&self, path: &str) -> std::io::Result<mem::File> {
             mem::open(Path::new(path), *self)
         }
+    }
+
+    /// Whether `f` leaves the generation as it was, in one of a few tries (other tests change
+    /// files at the same time).
+    fn keeps_generation(mut f: impl FnMut()) -> bool {
+        (0..50).any(|_| {
+            let before = super::generation();
+            f();
+            super::generation() == before
+        })
+    }
+
+    /// Rewriting or appending to a file that exists isn't a change to which files exist: the
+    /// generation (kernel32's missing-file cache) stays. Creating one is a change.
+    #[test]
+    fn rewrite_keeps_generation() {
+        let path = "/t_rewrite_gen/log.txt";
+        let before = super::generation();
+        open(path, |o| o.write(true).create(true))
+            .unwrap()
+            .write_all(b"a")
+            .unwrap();
+        assert_ne!(super::generation(), before, "a new file is a change");
+        assert!(keeps_generation(|| {
+            let mut f = open(path, |o| o.write(true).create(true)).unwrap();
+            f.seek(SeekFrom::End(0)).unwrap();
+            f.write_all(b"more").unwrap();
+        }));
+
+        // Natively too: opening an existing file to write with create (OPEN_ALWAYS).
+        let dir = std::env::temp_dir().join(format!("theseus-gen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("log.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(keeps_generation(|| {
+            super::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .open(&file)
+                .unwrap();
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A large remote file opened to read with create (CreateFile OPEN_ALWAYS without write
