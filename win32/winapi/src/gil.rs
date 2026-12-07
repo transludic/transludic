@@ -435,7 +435,10 @@ pub fn wait_until<T>(
             continue;
         }
         if parked::on() {
-            // Deterministic turns (see `parked`): look again at the next turn.
+            // Deterministic turns (see `parked`): look again at the next turn. A bot step's
+            // time can run out here too: when every thread waits for good (a deadlock), the
+            // clock moves only through these waits.
+            crate::bot::tick();
             waiting.0 = true;
             idle_turn(now, cap.map(|ms| now.wrapping_add(ms)), false);
             pass_turn();

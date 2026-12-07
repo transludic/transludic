@@ -884,3 +884,65 @@ fn write_ppm(path: &str, px: &[u8], w: u32, h: u32) {
     }
     let _ = std::fs::write(path, out);
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::test_util::in_own_process;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Every thread waits for good (a deadlock in WaitForSingleObject): the step still ends at
+    /// its virtual time limit, with a report (a stall).
+    #[test]
+    fn deadlock_ends_the_step() {
+        in_own_process("bot::tests::deadlock_ends_the_step", || {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                eprintln!("the step never ended");
+                std::process::exit(3);
+            });
+            let name = format!("theseus-bot-test-{}", std::process::id());
+            unsafe {
+                std::env::set_var("THESEUS_VCLOCK", "1");
+                std::env::set_var("THESEUS_BOT", format!("@{name}"));
+            }
+            use std::os::linux::net::SocketAddrExt;
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
+            static RELEASE: AtomicBool = AtomicBool::new(false);
+            let controller = std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                assert!(line.contains("\"hello\""), "{line}");
+                w.write_all(b"step 1 50\n").unwrap();
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                // Let the waits end, and the program run on.
+                RELEASE.store(true, Ordering::SeqCst);
+                w.write_all(b"step 1 5000\n").unwrap();
+                (line, w, r)
+            });
+            super::init();
+            let ticket = crate::gil::thread_created();
+            let wait = || {
+                crate::gil::wait_until(
+                    None,
+                    || RELEASE.load(Ordering::SeqCst).then_some(()),
+                    || None,
+                );
+            };
+            let t = std::thread::spawn(move || crate::gil::thread_body(ticket, wait));
+            wait();
+            let (report, _w, _r) = controller.join().unwrap();
+            while !t.is_finished() {
+                crate::gil::yield_now();
+            }
+            t.join().unwrap();
+            assert!(report.contains("\"type\":\"step\""), "{report}");
+            assert!(report.contains("\"stall\":true"), "{report}");
+        });
+    }
+}
