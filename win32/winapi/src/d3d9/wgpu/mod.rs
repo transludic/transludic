@@ -420,6 +420,14 @@ fn buffers_json(strides: &[u32], attrs: &[Attr], steps: u8) -> String {
     bufs
 }
 
+/// A cube texture's child `i`: its (level, face). The children are each face's levels in turn,
+/// `per_face` of them: the texture's levels, but for an AUTOGENMIPMAP texture's one (its
+/// texture has the generated chain under it).
+pub(super) fn child_place(i: u32, per_face: u32) -> (u32, u32) {
+    let n = per_face.max(1);
+    (i % n, i / n)
+}
+
 /// The blits that generate a `levels`-level chain of a `w`x`h` texture: per level from 1, the
 /// level above's size and its own.
 fn mip_chain(w: u32, h: u32, levels: u32) -> Vec<(u32, u32, u32, u32)> {
@@ -668,6 +676,12 @@ impl Gpu {
         } else {
             o.children.clone()
         };
+        // (A cube's children: each face's levels in turn.)
+        let per_face = if o.kind == Some(Kind::CubeTexture) {
+            parts.len() as u32 / 6
+        } else {
+            parts.len() as u32
+        };
         for (i, part) in parts.iter().enumerate() {
             let Some(po) = st.objects.get_mut(part) else {
                 continue;
@@ -678,7 +692,7 @@ impl Gpu {
             po.dirty = false;
             let rect = po.dirty_rect.take();
             let po = po.clone();
-            self.upload_level(ctx, owner, i as u32, &po, rect);
+            self.upload_level(ctx, owner, i as u32, per_face, &po, rect);
         }
         self.textures.get(&owner)
     }
@@ -835,11 +849,12 @@ impl Gpu {
         ctx: &Context,
         owner: u32,
         i: u32,
+        per_face: u32,
         po: &Object,
         rect: Option<[u32; 4]>,
     ) {
         let t = &self.textures[&owner];
-        let (h, upload, bpt, block, ty, levels) = (t.h, t.upload, t.bpt, t.block, t.ty, t.levels);
+        let (h, upload, bpt, block, ty) = (t.h, t.upload, t.bpt, t.block, t.ty);
         if upload != Upload::None && self.core.used_tex.contains(&h) {
             if let Some(s) = self.core.stats.as_mut() {
                 s.hazard_submits += 1;
@@ -848,7 +863,7 @@ impl Gpu {
         }
         let t = &self.textures[&owner];
         let (level, layer) = if ty == 1 {
-            (i % levels, i / levels)
+            child_place(i, per_face)
         } else {
             (i, t.base)
         };
@@ -3084,6 +3099,16 @@ mod tests {
         assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [0, 0, 64, 32], false).is_none());
         assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 8, 6], false).is_none());
         assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 65, 6], false).is_none());
+    }
+
+    /// A cube's children map to (level, face) by the levels the program sees, not the texture's
+    /// (an AUTOGENMIPMAP cube: one child per face, its texture with a whole chain).
+    #[test]
+    fn cube_child_place() {
+        assert_eq!(child_place(1, 1), (0, 1));
+        assert_eq!(child_place(5, 1), (0, 5));
+        assert_eq!(child_place(4, 3), (1, 1));
+        assert_eq!(child_place(2, 3), (2, 0));
     }
 
     /// The generated chain's blits: each level from the one above, halved down to 1x1.

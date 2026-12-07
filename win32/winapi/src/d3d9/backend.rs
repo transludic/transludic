@@ -1077,11 +1077,13 @@ impl Backend {
             let (pitch, slice) = super::image_size(po.format, po.width, po.height);
             let palette = &self.palette;
             let gl = &self.r.gl;
+            // A cube's children: each face's levels in turn, as many as the program sees (one
+            // for an AUTOGENMIPMAP cube, whose texture has the generated chain).
             let (target, level) = match t.target {
-                TEXTURE_CUBE_MAP => (
-                    TEXTURE_CUBE_MAP_POSITIVE_X + i as u32 / t.levels,
-                    i as u32 % t.levels,
-                ),
+                TEXTURE_CUBE_MAP => {
+                    let (level, face) = super::wgpu::child_place(i as u32, parts.len() as u32 / 6);
+                    (TEXTURE_CUBE_MAP_POSITIVE_X + face, level)
+                }
                 tg => (tg, i as u32),
             };
             unsafe {
