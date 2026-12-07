@@ -250,6 +250,12 @@ fn release() {
     }
 }
 
+/// The guest threads that take turns: the first and those started since (`thread_created`),
+/// less those that ended or failed to start.
+pub fn thread_count() -> u32 {
+    OTHERS.load(Ordering::Relaxed) + 1
+}
+
 /// Whether other threads exist, so that waits hand over the turn.
 pub fn threaded() -> bool {
     OTHERS.load(Ordering::Relaxed) != 0

@@ -211,24 +211,31 @@ pub fn park(futex: &AtomicU32, val: u32, timeout: Option<std::time::Duration>) {
 }
 
 /// Fork with every registered thread but the caller parked (waits for them, up to `wait`).
+/// Guest threads that were created but haven't registered yet (a new host thread on its way to
+/// its first turn) are waited for too: the child would lose them, and with them their turn.
 /// In the child the parked threads run again; returns the child's pid / 0 / Err.
 pub fn fork(wait: std::time::Duration) -> Result<i32, String> {
     let me = MINE.with(|m| m.get());
-    let slots = SLOTS.lock().unwrap();
     let start = std::time::Instant::now();
-    loop {
+    let slots = loop {
+        // Not held while waiting: a thread registers under it.
+        let slots = SLOTS.lock().unwrap();
         let busy = slots
             .iter()
             .filter(|s| s.0 != me && unsafe { &*s.0 }.parked.load(Ordering::Acquire) == 0)
             .count();
-        if busy == 0 {
-            break;
+        let missing = (crate::gil::thread_count() as usize).saturating_sub(slots.len());
+        if busy == 0 && missing == 0 {
+            break slots;
         }
+        drop(slots);
         if start.elapsed() > wait {
-            return Err(format!("{busy} thread(s) not parked"));
+            return Err(format!(
+                "{busy} thread(s) not parked, {missing} not registered"
+            ));
         }
         std::thread::yield_now();
-    }
+    };
     let pid = unsafe { libc::syscall(libc::SYS_fork) } as i32;
     if pid < 0 {
         return Err(std::io::Error::last_os_error().to_string());
@@ -301,4 +308,42 @@ pub fn fork_frozen() -> Result<i32, String> {
         unsafe { restart(s.0, off) };
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_util::in_own_process;
+
+    /// A guest thread that was created but hasn't registered yet is waited for: the child
+    /// would lose it.
+    #[test]
+    fn fork_waits_for_a_new_thread() {
+        in_own_process("tfork::tests::fork_waits_for_a_new_thread", || {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                eprintln!("the test timed out");
+                std::process::exit(3);
+            });
+            super::enable();
+            crate::gil::first_thread();
+            let ticket = crate::gil::thread_created();
+            let t = std::thread::spawn(move || {
+                // A host thread slow to start.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                crate::gil::thread_body(ticket, || {});
+            });
+            let pid = super::fork(std::time::Duration::from_secs(5)).unwrap();
+            if pid == 0 {
+                unsafe { libc::_exit(0) };
+            }
+            let registered = super::SLOTS.lock().unwrap().len();
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+            // Let the thread have its turn and end.
+            while !t.is_finished() {
+                crate::gil::yield_now();
+            }
+            t.join().unwrap();
+            assert_eq!(registered, 2, "forked before the new thread registered");
+        });
+    }
 }
