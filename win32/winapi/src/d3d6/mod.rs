@@ -34,6 +34,8 @@
 
 mod d3d;
 mod ddraw;
+#[cfg(test)]
+mod edge_tests;
 
 pub use d3d::*;
 pub use ddraw::*;
@@ -147,6 +149,32 @@ pub struct Surf {
     pub gamma: u32,
     /// The IDirectDrawPalette attached (8-bit surfaces).
     pub palette: u32,
+    /// The interfaces it was handed out as (IFACE_V1, IFACE_V4): this one object serves both,
+    /// and their GetCaps differ in size (see IDirectDrawSurface4::GetCaps).
+    pub ifaces: u8,
+}
+
+/// Surf::ifaces: handed out as an IDirectDrawSurface (DDSCAPS, 4 bytes).
+pub const IFACE_V1: u8 = 1;
+/// Surf::ifaces: handed out as an IDirectDrawSurface4 (DDSCAPS2, 16 bytes).
+pub const IFACE_V4: u8 = 2;
+
+/// Record that `this` (and the surfaces attached to it: a flipping chain, mip levels) was
+/// handed out as interface `iface` (IFACE_V1 or IFACE_V4).
+pub fn note_iface(this: u32, iface: u8) {
+    if iface == 0 {
+        return;
+    }
+    let mut st = lock();
+    let mut todo = vec![this];
+    while let Some(s) = todo.pop() {
+        if let Some(x) = st.surfaces.get_mut(&s) {
+            if x.ifaces & iface != iface {
+                x.ifaces |= iface;
+                todo.extend(x.attached.iter().copied());
+            }
+        }
+    }
 }
 
 /// A viewport (IDirect3DViewport3): D3DVIEWPORT2's fields, and the background color.

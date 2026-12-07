@@ -285,9 +285,11 @@ pub mod IDirectDraw {
     ) -> u32 {
         note("IDirectDraw::CreateSurface");
         // The surface's interface is IDirectDrawSurface4's (IDirectDrawSurface's first methods
-        // are the same; its Lock/GetSurfaceDesc take a DDSURFACEDESC, told apart by dwSize).
+        // are the same; its Lock/GetSurfaceDesc take a DDSURFACEDESC, told apart by dwSize; its
+        // GetCaps a DDSCAPS, told apart by note_iface).
         match create_surface(ctx, surface_desc) {
             Ok(s) => {
+                note_iface(s, IFACE_V1);
                 out_ptr(ctx, surface, s);
                 DD_OK
             }
@@ -376,6 +378,7 @@ pub mod IDirectDraw {
         if p == 0 {
             return DDERR_NOTFOUND;
         }
+        note_iface(p, IFACE_V1);
         surface_addref(p);
         out_ptr(ctx, surface, p);
         DD_OK
@@ -588,6 +591,7 @@ pub mod IDirectDraw4 {
         note("IDirectDraw4::CreateSurface");
         match create_surface(ctx, surface_desc) {
             Ok(s) => {
+                note_iface(s, IFACE_V4);
                 out_ptr(ctx, surface, s);
                 DD_OK
             }
@@ -676,6 +680,7 @@ pub mod IDirectDraw4 {
         if p == 0 {
             return DDERR_NOTFOUND;
         }
+        note_iface(p, IFACE_V4);
         surface_addref(p);
         out_ptr(ctx, surface, p);
         DD_OK
@@ -816,6 +821,11 @@ fn surface_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     let want = iid(ctx, riid);
     let out = match want {
         IID_IUNKNOWN | IID_IDIRECTDRAWSURFACE4 | IID_IDIRECTDRAWSURFACE => {
+            match want {
+                IID_IDIRECTDRAWSURFACE => note_iface(this, IFACE_V1),
+                IID_IDIRECTDRAWSURFACE4 => note_iface(this, IFACE_V4),
+                _ => {}
+            }
             surface_addref(this);
             this
         }
@@ -859,6 +869,29 @@ fn surface_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     };
     out_ptr(ctx, ppv, out);
     DD_OK
+}
+
+/// GetCaps: a DDSCAPS2 (16 bytes) for an IDirectDrawSurface4, a DDSCAPS (4 bytes) for an
+/// IDirectDrawSurface, as Wine's ddraw_surface4_GetCaps and ddraw_surface1_GetCaps. Both are this
+/// one object (the same pointer, see surface_qi), so the size goes by the interfaces it was handed
+/// out as: once it has been an IDirectDrawSurface, only the DDSCAPS is written (16 bytes would
+/// overwrite 12 bytes past a caller's DDSCAPS); a caller holding it as both then gets no dwCaps2
+/// (faked, logged once).
+fn write_caps(ctx: &mut Context, s: &Surf, caps: u32) {
+    if s.ifaces & IFACE_V1 == 0 {
+        ctx.memory.write::<[u32; 4]>(caps, [s.caps, s.caps2, 0, 0]);
+        return;
+    }
+    if s.ifaces & IFACE_V4 != 0 {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::warn!(
+                "d3d6: faked: GetCaps of a surface held as both IDirectDrawSurface and \
+                 IDirectDrawSurface4 writes only a DDSCAPS (no dwCaps2)"
+            )
+        });
+    }
+    ctx.memory.write::<u32>(caps, s.caps);
 }
 
 /// IDirectDrawSurface4: 45 methods.
@@ -1148,6 +1181,7 @@ pub mod IDirectDrawSurface4 {
         let attached = surf(this).map(|s| s.attached).unwrap_or_default();
         for a in attached {
             if surf(a).is_some_and(|s| s.caps & want == want) {
+                note_iface(a, surf(this).map_or(0, |s| s.ifaces));
                 surface_addref(a);
                 out_ptr(ctx, attachment, a);
                 return DD_OK;
@@ -1172,7 +1206,7 @@ pub mod IDirectDrawSurface4 {
         let Some(s) = surf(this) else {
             return DDERR_INVALIDOBJECT;
         };
-        ctx.memory.write::<[u32; 4]>(caps, [s.caps, s.caps2, 0, 0]);
+        write_caps(ctx, &s, caps);
         DD_OK
     }
 
