@@ -198,10 +198,11 @@ pub fn init_guest_size(initial: Option<usize>) {
             "guest-dynamic: initial memory {initial:#x} must cover the module ({base:#x}) and \
              16 MB of guest, within the memory's {current:#x}"
         );
-        // With guest-fold, offsets stop at 512 MB: more guest would never be reached.
+        // With guest-fold, offsets stop at 512 MB: more guest would never be reached. (Without
+        // it the mask is u32::MAX, whose + 1 overflows wasm32's usize: no bound then.)
         let size = ((initial - TOP_GAP - base) & !0xffff)
             .min((1 << 31) - 0x1_0000)
-            .min(FOLD_MASK as usize + 1);
+            .min((FOLD_MASK as usize).saturating_add(1));
         DYNAMIC_SIZE.store(size, std::sync::atomic::Ordering::Relaxed);
         log::info!(
             "guest memory: {} MB at {base:#x} (guest-dynamic)",
