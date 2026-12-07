@@ -2340,17 +2340,11 @@ impl Backend for WebGpu {
                         true
                     }
                 });
-                let gone: Vec<_> = g
-                    .core
-                    .bind_groups
-                    .keys()
-                    .filter(|k| k.1.iter().any(|e| dead.contains(&e.0)))
-                    .cloned()
-                    .collect();
-                for k in gone {
-                    if let Some(b) = g.core.bind_groups.remove(&k) {
-                        g.core.emit(Op::Destroy, &[b]);
+                for b in g.core.bind_groups.forget_views(&dead) {
+                    if g.core.cur.bg1 == b {
+                        g.core.cur.bg1 = 0;
                     }
+                    g.core.emit(Op::Destroy, &[b]);
                 }
                 let subst: Vec<_> = g
                     .depth_subst

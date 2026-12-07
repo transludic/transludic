@@ -45,6 +45,70 @@ pub(crate) struct ArrayClass {
 /// 1 cube 2 3D, filterable); slots 0-15 are the fragment stage's, 16 on the vertex stage's.
 pub(crate) type Sig = Vec<(u8, u8, bool)>;
 
+/// A cached bind group's key: its layout and its (view, sampler) entries.
+pub(crate) type BindGroupKey = (H, Vec<(H, H)>);
+
+/// The bind groups made, by content, with an index from each view to the groups naming it: a
+/// texture's release drops its groups without a scan of the whole cache (streaming games free
+/// textures every frame while thousands of groups are cached).
+#[derive(Default)]
+pub(crate) struct BindGroups {
+    map: HashMap<BindGroupKey, H>,
+    /// View -> groups that named it (some since dropped through another view).
+    by_view: HashMap<H, Vec<H>>,
+    keys: HashMap<H, BindGroupKey>,
+}
+
+impl BindGroups {
+    pub(crate) fn get(&self, k: &BindGroupKey) -> Option<&H> {
+        self.map.get(k)
+    }
+
+    pub(crate) fn insert(&mut self, k: BindGroupKey, b: H) {
+        for &(view, _) in &k.1 {
+            let list = self.by_view.entry(view).or_default();
+            list.push(b);
+            // A long-lived view (a dummy texture's) keeps the groups dropped through others:
+            // prune them as its list doubles.
+            if list.len() >= 64 && list.len().is_power_of_two() {
+                let keys = &self.keys;
+                list.retain(|g| keys.contains_key(g) || *g == b);
+            }
+        }
+        self.keys.insert(b, k.clone());
+        self.map.insert(k, b);
+    }
+
+    /// Drop the groups naming any of `views`; their handles (to destroy).
+    pub(crate) fn forget_views(&mut self, views: &[H]) -> Vec<H> {
+        let mut gone = Vec::new();
+        for v in views {
+            for b in self.by_view.remove(v).unwrap_or_default() {
+                if let Some(k) = self.keys.remove(&b) {
+                    self.map.remove(&k);
+                    gone.push(b);
+                }
+            }
+        }
+        gone
+    }
+
+    pub(crate) fn drain(&mut self) -> std::vec::IntoIter<(BindGroupKey, H)> {
+        self.by_view.clear();
+        self.keys.clear();
+        self.map.drain().collect::<Vec<_>>().into_iter()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&BindGroupKey, &H)> {
+        self.map.iter()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 /// GPUShaderStage bits.
 pub(crate) const STAGE_VERTEX: u32 = 1;
 pub(crate) const STAGE_FRAGMENT: u32 = 2;
@@ -137,7 +201,7 @@ pub(crate) struct Core {
     pub(crate) last_vs: (Vec<[u32; 4]>, u32),
     pub(crate) last_ps: (Vec<[u32; 4]>, u32),
     pub(crate) layouts: HashMap<Sig, (H, H)>,
-    pub(crate) bind_groups: HashMap<(H, Vec<(H, H)>), H>,
+    pub(crate) bind_groups: BindGroups,
     pub(crate) cur: Cur,
     pub(crate) warned: HashSet<String>,
     pub(crate) stats: Option<Stats>,
@@ -199,7 +263,7 @@ impl Core {
             last_vs: (Vec::new(), u32::MAX),
             last_ps: (Vec::new(), u32::MAX),
             layouts: HashMap::default(),
-            bind_groups: HashMap::default(),
+            bind_groups: BindGroups::default(),
             cur: Cur::default(),
             warned: Default::default(),
             stats: host::env_var("THESEUS_D3D9_STATS").map(|_| Stats {
@@ -664,4 +728,40 @@ pub(crate) fn level_bytes(w: u32, h: u32, levels: u32, bpt: u32, block: bool) ->
 pub(crate) fn words_bytes(w: &[[u32; 4]]) -> &[u8] {
     // Safety: plain words.
     unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 16) }
+}
+
+#[cfg(test)]
+mod bind_group_tests {
+    use super::*;
+
+    /// Forgetting a view drops exactly the groups naming it, through the index; a group
+    /// dropped through one view isn't dropped again through another.
+    #[test]
+    fn forget_views_by_index() {
+        let mut g = BindGroups::default();
+        let (l, s) = (1, 2);
+        g.insert((l, vec![(10, s), (11, s)]), 100);
+        g.insert((l, vec![(11, s), (12, s)]), 101);
+        g.insert((l, vec![(12, s)]), 102);
+        assert_eq!(g.forget_views(&[11]), vec![100, 101]);
+        assert_eq!(g.len(), 1);
+        assert!(g.get(&(l, vec![(10, s), (11, s)])).is_none());
+        assert_eq!(g.get(&(l, vec![(12, s)])), Some(&102));
+        // 100 is gone already: 10's entry for it is stale.
+        assert!(g.forget_views(&[10]).is_empty());
+        assert_eq!(g.forget_views(&[12]), vec![102]);
+        assert_eq!(g.len(), 0);
+    }
+
+    /// A view that outlives many groups (a dummy texture) keeps its list pruned.
+    #[test]
+    fn long_lived_view_list_pruned() {
+        let mut g = BindGroups::default();
+        for i in 0..1000u32 {
+            g.insert((1, vec![(7, 2), (1000 + i, 2)]), 5000 + i);
+            g.forget_views(&[1000 + i]);
+        }
+        assert_eq!(g.len(), 0);
+        assert!(g.by_view[&7].len() < 64, "{}", g.by_view[&7].len());
+    }
 }
