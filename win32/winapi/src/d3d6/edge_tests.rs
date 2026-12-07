@@ -144,3 +144,34 @@ fn display_mode_default_agrees() {
         },
     );
 }
+
+/// IDirect3DTexture2::Load between textures of different sizes fails with
+/// D3DERR_TEXTURE_LOAD_FAILED and copies nothing, as Wine's d3d_texture2_Load ("Error in surface
+/// sizes"); between same-sized ones it succeeds.
+#[test]
+fn texture_load_of_another_size_fails() {
+    in_own_process(
+        concat!(module_path!(), "::texture_load_of_another_size_fails"),
+        || {
+            let mut ctx = context();
+            let (big, small, same) = (0x3000, 0x3010, 0x3020);
+            for (this, w) in [(big, 64), (small, 32), (same, 64)] {
+                lock().surfaces.insert(
+                    this,
+                    Surf {
+                        refs: 1,
+                        width: w,
+                        height: w,
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(
+                d3d::IDirect3DTexture2::Load(&mut ctx, big, small),
+                0x8876_02d5,
+                "D3DERR_TEXTURE_LOAD_FAILED"
+            );
+            assert_eq!(d3d::IDirect3DTexture2::Load(&mut ctx, big, same), DD_OK);
+        },
+    );
+}
