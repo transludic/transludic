@@ -151,16 +151,15 @@ pub fn enter(name: &'static str) -> Enter {
         return Enter(None);
     }
     let d = DEPTH.get();
-    let mut t = 0;
     if d == 0 {
         LOCKS.fetch_add(1, Ordering::Relaxed);
         let t0 = lock_stats::now();
+        lock_stats::HELD_NS.set(0);
         acquire();
-        t = lock_stats::now();
-        lock_stats::waited(name, t.saturating_sub(t0));
+        lock_stats::waited(name, lock_stats::now().saturating_sub(t0));
     }
     DEPTH.set(d + 1);
-    Enter(Some((name, t)))
+    Enter(Some((name, 0)))
 }
 
 impl Drop for Enter {
@@ -169,12 +168,12 @@ impl Drop for Enter {
     /// In parallel mode, the outermost builtin's return lets go of the lock.
     #[inline(always)]
     fn drop(&mut self) {
-        if let Some((name, t)) = self.0 {
+        if let Some((name, _)) = self.0 {
             let d = DEPTH.get() - 1;
             DEPTH.set(d);
             if d == 0 {
-                lock_stats::held(name, lock_stats::now().saturating_sub(t));
                 release();
+                lock_stats::held(name, lock_stats::HELD_NS.get());
                 stats_tick();
             }
         } else {
@@ -378,10 +377,32 @@ fn time_slice() {
 }
 
 /// Parallel mode, THESEUS_THREAD_STATS=1: per builtin (outermost entries), the time spent
-/// waiting for the lock and holding it (including any hand-overs inside: blocking calls let it
-/// go meanwhile), total and longest, in µs; the top lines with each stats line. Native only.
+/// waiting for the lock and holding it (not counting blocking calls inside, which let it go),
+/// total and longest, in µs; the top lines with each stats line. Natively the clock is
+/// Instant, on the web performance.now() (a call out of wasm: only with the stats on).
 mod lock_stats {
     use std::sync::Mutex;
+
+    thread_local! {
+        /// When this thread last took the lock (ns), and how long it has held it since the
+        /// outermost `enter` (`acquire` and `release` add each stretch).
+        pub static HELD_SINCE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        pub static HELD_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The lock was taken (parallel mode's acquire).
+    pub fn took() {
+        if on() {
+            HELD_SINCE.set(now());
+        }
+    }
+
+    /// The lock was let go (parallel mode's release).
+    pub fn let_go() {
+        if on() {
+            HELD_NS.set(HELD_NS.get() + now().saturating_sub(HELD_SINCE.get()));
+        }
+    }
     #[derive(Default, Clone, Copy)]
     struct S {
         n: u64,
@@ -397,14 +418,18 @@ mod lock_stats {
         *ON.get_or_init(|| host::env_var("THESEUS_THREAD_STATS").as_deref() == Some("1"))
     }
 
-    /// ns since the first call (0 on the web, or when off).
+    /// ns on a monotonic clock (0 when off).
     pub fn now() -> u64 {
-        #[cfg(not(target_family = "wasm"))]
-        if on() {
-            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            return T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64;
+        if !on() {
+            return 0;
         }
-        0
+        #[cfg(not(target_family = "wasm"))]
+        {
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+        }
+        #[cfg(target_family = "wasm")]
+        host::host().real_time_ns()
     }
 
     fn with(name: &'static str, f: impl FnOnce(&mut S)) {
@@ -702,6 +727,7 @@ fn acquire() {
     loop {
         if parallel() {
             plock::lock();
+            lock_stats::took();
         } else {
             acquire_turn();
         }
@@ -761,6 +787,7 @@ pub fn hold_suspended() {
 fn release() {
     OWN.set(false);
     if parallel() {
+        lock_stats::let_go();
         plock::unlock();
         return;
     }
