@@ -199,6 +199,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("d3d6", d3d6::IDirect3DVertexBuffer::EXPORTS),
     ("d3d6", d3d6::IDirect3DMaterial3::EXPORTS),
     ("d3d6", d3d6::IDirect3DLight::EXPORTS),
+    // dsound's class objects (DllGetClassObject; dsound8.rs), under the opt-in "dsound8" and
+    // last, so no program's builtins renumber.
+    ("dsound8", dsound8::IClassFactory::EXPORTS),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from

@@ -1293,6 +1293,13 @@ pub fn DirectSoundCaptureEnumerateW(ctx: &mut Context, lpCallback: u32, lpContex
     DirectSoundCaptureEnumerateA(ctx, lpCallback, lpContext)
 }
 
+/// DllGetClassObject: DirectSound's and DirectSound8's class factories (dsound8.rs).
+// Wine: dlls/dsound/dsound_main.c DllGetClassObject
+#[win32_derive::dllexport]
+pub fn DllGetClassObject(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> u32 {
+    crate::dsound8::get_class_object(ctx, rclsid, riid, ppv)
+}
+
 /// DirectSoundEnumerateA: the devices, as Wine reports them with a working driver: first the
 /// "Primary Sound Driver" (no GUID: the default device), then each device with its GUID; here the
 /// one playback device. Stops when the callback returns FALSE.
