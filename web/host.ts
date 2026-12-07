@@ -818,11 +818,25 @@ class Host implements exe.WasmHost {
   /** Pauses the program while the page is hidden (lifecycle.ts). */
   pause: Pause | undefined;
 
+  /** Calls from the worker this page has no method for, reported once each. */
+  private unknownCalls = new Set<string>();
+
   onMessage(e: MessageEvent<exe.Msg>) {
     // Paused: the call waits, and the program with it if it waits for the answer.
     if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr)) return;
     const msg = e.data;
     this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
+    if (typeof (this as any)[msg.func] !== "function") {
+      // A call this page doesn't have (a newer worker than the page: a hosted build pairing an
+      // older page with newer wasm): logged once by name; one waited for gets a failure.
+      if (!this.unknownCalls.has(msg.func)) {
+        this.unknownCalls.add(msg.func);
+        console.warn(`the worker called ${msg.func}, which this page doesn't have: ignored`);
+        this.telemetry?.error(`unknown host call: ${msg.func}`);
+      }
+      if (msg.retAddr) this.finishSync(msg.retAddr, SYNC_FAILED);
+      return;
+    }
     let ret;
     try {
       ret = (this as any)[msg.func](...msg.args);
