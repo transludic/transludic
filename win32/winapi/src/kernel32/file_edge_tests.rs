@@ -136,3 +136,22 @@ fn find_entries_dots_and_order() {
         },
     );
 }
+
+/// FindFirstFile's pattern rules (Wine's fixup_mask): a "." before "*" or "?" also matches a
+/// name's end, so "*.*" and "name.*" find names without an extension.
+#[test]
+fn dos_match_extension_wildcards() {
+    for (pattern, name, want) in [
+        ("*.*", "New001", true),
+        ("*.*", "blam.sav", true),
+        ("*", "New001", true),
+        ("New001.*", "New001", true),
+        ("*.sav", "New001", false),
+        ("*.sav", "blam.sav", true),
+        ("*.???", "README", true),
+        ("a.*", "b", false),
+        ("*.*", ".", true),
+    ] {
+        assert_eq!(dos_match(pattern, name), want, "{pattern} vs {name}");
+    }
+}
