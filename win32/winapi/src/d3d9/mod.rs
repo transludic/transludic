@@ -1062,6 +1062,62 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32
     S_OK
 }
 
+/// The rows UpdateSurface copies, as (source offset, destination offset, bytes), from the
+/// source rectangle `rect` (left, top, right, bottom; None: as much of the source as fits) to
+/// `point` in the destination (None: the origin), between surfaces of `format` and these
+/// sizes; None when the rectangle is empty, outside either surface or not on block edges.
+// Wine: dlls/wined3d/device.c wined3d_device_context_copy_sub_resource_region,
+// dlls/wined3d/resource.c wined3d_resource_check_box_dimensions
+fn surface_copy(
+    format: u32,
+    src: (u32, u32),
+    dst: (u32, u32),
+    rect: Option<[i32; 4]>,
+    point: Option<[i32; 2]>,
+) -> Option<Vec<(u32, u32, u32)>> {
+    let (block, bytes) = format_block(format);
+    let [dx, dy] = point.unwrap_or([0, 0]);
+    let (dx, dy) = (u32::try_from(dx).ok()?, u32::try_from(dy).ok()?);
+    let [l, t, r, b] = match rect {
+        Some(rc) => rc.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+        None => [
+            0,
+            0,
+            src.0.min(dst.0.saturating_sub(dx)),
+            src.1.min(dst.1.saturating_sub(dy)),
+        ],
+    };
+    // A box inside its surface, its edges on blocks (but for the surface's own edge).
+    let inside = |l: u32, t: u32, r: u32, b: u32, (w, h): (u32, u32)| {
+        l < r
+            && t < b
+            && r <= w
+            && b <= h
+            && l % block == 0
+            && t % block == 0
+            && (r % block == 0 || r == w)
+            && (b % block == 0 || b == h)
+    };
+    let (w, h) = (r.checked_sub(l)?, b.checked_sub(t)?);
+    if !inside(l, t, r, b, src) || !inside(dx, dy, dx.checked_add(w)?, dy.checked_add(h)?, dst) {
+        return None;
+    }
+    let (sp, _) = image_size(format, src.0, src.1);
+    let (dp, _) = image_size(format, dst.0, dst.1);
+    let row = w.div_ceil(block) * bytes;
+    Some(
+        (0..h.div_ceil(block))
+            .map(|y| {
+                (
+                    (t / block + y) * sp + l / block * bytes,
+                    (dy / block + y) * dp + dx / block * bytes,
+                    row,
+                )
+            })
+            .collect(),
+    )
+}
+
 /// UnlockRect of a surface (or a texture's level).
 fn unlock_rect(surface: u32) {
     if let Some(o) = lock().objects.get_mut(&surface) {
@@ -2851,17 +2907,34 @@ pub mod IDirect3DDevice9 {
         dst_point: u32,
     ) -> u32 {
         note("IDirect3DDevice9::UpdateSurface");
-        // Both live in guest memory: copy the bytes (whole surfaces of one format; rects are
-        // taken whole when they cover the surface).
-        let _ = (src_rect, dst_point);
+        // Wine: dlls/d3d9/device.c d3d9_device_UpdateSurface,
+        // dlls/wined3d/device.c wined3d_device_context_copy_sub_resource_region
+        if src_surface == dst_surface {
+            return D3DERR_INVALIDCALL;
+        }
         let (Some((s, so)), Some((d, dobj))) =
             (object_data(ctx, src_surface), object_data(ctx, dst_surface))
         else {
             return D3DERR_INVALIDCALL;
         };
-        let n = so.size.min(dobj.size) as usize;
-        let v = ctx.memory[s..][..n].to_vec();
-        ctx.memory[d..][..n].copy_from_slice(&v);
+        if so.format != dobj.format {
+            return D3DERR_INVALIDCALL;
+        }
+        let rect = (src_rect != 0).then(|| ctx.memory.read::<[i32; 4]>(src_rect));
+        let point = (dst_point != 0).then(|| ctx.memory.read::<[i32; 2]>(dst_point));
+        let Some(copy) = surface_copy(
+            so.format,
+            (so.width, so.height),
+            (dobj.width, dobj.height),
+            rect,
+            point,
+        ) else {
+            return D3DERR_INVALIDCALL;
+        };
+        for (src_off, dst_off, len) in copy {
+            let v = ctx.memory[s + src_off..][..len as usize].to_vec();
+            ctx.memory[d + dst_off..][..len as usize].copy_from_slice(&v);
+        }
         if let Some(o) = lock().objects.get_mut(&dst_surface) {
             o.dirty = true;
         }

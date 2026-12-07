@@ -275,3 +275,109 @@ fn desktop_mode_is_desktop_window() {
     assert_eq!((w, h), crate::user32::DESKTOP_SIZE);
     assert!(MODES.iter().filter(|&&(mw, mh)| mw < w && mh < h).count() >= 4);
 }
+
+/// UpdateSurface's rows: the source rectangle at the destination point, each surface at its
+/// own pitch; DXT rectangles in whole blocks; a rectangle outside either surface, empty or off
+/// the block edges copies nothing (D3DERR_INVALIDCALL), as in wined3d.
+#[test]
+fn update_surface_rects() {
+    // 8x8 A8R8G8B8 (pitch 32) to 16x4 (pitch 64): rect (2,1)-(5,3) at (10,2).
+    let rows = surface_copy(
+        D3DFMT_A8R8G8B8,
+        (8, 8),
+        (16, 4),
+        Some([2, 1, 5, 3]),
+        Some([10, 2]),
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![(32 + 8, 2 * 64 + 40, 12), (64 + 8, 3 * 64 + 40, 12)]
+    );
+    // No rect: as much as fits at the point.
+    let rows = surface_copy(D3DFMT_A8R8G8B8, (8, 8), (16, 4), None, Some([12, 1])).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], (0, 64 + 48, 16));
+    // DXT1: 4x4 blocks of 8 bytes; a 16x16 surface's pitch is 32.
+    let rows = surface_copy(
+        D3DFMT_DXT1,
+        (16, 16),
+        (16, 16),
+        Some([4, 8, 12, 16]),
+        Some([0, 4]),
+    )
+    .unwrap();
+    assert_eq!(rows, vec![(2 * 32 + 8, 32, 16), (3 * 32 + 8, 2 * 32, 16)]);
+    // A partial block at the surface's own edge is allowed.
+    assert!(
+        surface_copy(
+            D3DFMT_DXT1,
+            (6, 6),
+            (6, 6),
+            Some([4, 4, 6, 6]),
+            Some([4, 4])
+        )
+        .is_some()
+    );
+    for (rect, point) in [
+        (Some([2, 1, 9, 3]), None),         // past the source's right edge
+        (Some([2, 1, 2, 3]), None),         // empty
+        (Some([0, 0, 8, 8]), Some([9, 0])), // past the destination
+        (Some([-1, 0, 4, 4]), None),
+        (Some([0, 0, 4, 4]), Some([-1, 0])),
+    ] {
+        assert!(
+            surface_copy(D3DFMT_A8R8G8B8, (8, 8), (16, 4), rect, point).is_none(),
+            "{rect:?} {point:?}"
+        );
+    }
+    assert!(surface_copy(D3DFMT_DXT1, (16, 16), (16, 16), Some([2, 0, 8, 4]), None).is_none());
+}
+
+/// UpdateSurface copies the rectangle's texels only, at the point; formats must match.
+#[test]
+fn update_surface_copies_rect() {
+    in_own_process(
+        concat!(module_path!(), "::update_surface_copies_rect"),
+        || {
+            let mut ctx = context();
+            let (rect, point) = (0x2100, 0x2200);
+            let mut n = 0x9000_0010;
+            let mut make = |w, h, f| {
+                n += 1;
+                let mut o = surface(w, h, f, 0, 2, 0);
+                o.data = 0x8000 + (n - 0x9000_0010) * 0x1000;
+                let data = o.data;
+                lock().objects.insert(n, o);
+                (n, data)
+            };
+            let (src, sd) = make(4, 4, D3DFMT_A8R8G8B8);
+            let (dst, dd) = make(8, 2, D3DFMT_A8R8G8B8);
+            let (other, _) = make(8, 2, D3DFMT_X8R8G8B8);
+            for i in 0..16u32 {
+                ctx.memory.write::<u32>(sd + 4 * i, 0x100 + i);
+            }
+            ctx.memory.write::<[i32; 4]>(rect, [1, 2, 3, 4]);
+            ctx.memory.write::<[i32; 2]>(point, [5, 0]);
+            assert_eq!(
+                IDirect3DDevice9::UpdateSurface(&mut ctx, 0, src, rect, dst, point),
+                S_OK
+            );
+            let px = |ctx: &Context, x: u32, y: u32| ctx.memory.read::<u32>(dd + y * 32 + x * 4);
+            assert_eq!(
+                [
+                    px(&ctx, 5, 0),
+                    px(&ctx, 6, 0),
+                    px(&ctx, 5, 1),
+                    px(&ctx, 6, 1)
+                ],
+                [0x109, 0x10a, 0x10d, 0x10e]
+            );
+            assert_eq!([px(&ctx, 4, 0), px(&ctx, 7, 0), px(&ctx, 0, 1)], [0, 0, 0]);
+            assert_eq!(
+                IDirect3DDevice9::UpdateSurface(&mut ctx, 0, src, 0, other, 0),
+                D3DERR_INVALIDCALL
+            );
+        },
+    );
+}
