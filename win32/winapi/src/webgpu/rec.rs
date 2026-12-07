@@ -90,6 +90,25 @@ pub enum Kind {
 static BUSY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 const SEND_BYTES: usize = 4 << 20;
 
+/// Wait, giving other threads their turns, until the page is done with every buffer sent. At
+/// Present, before the device's locks are taken: the send that ends the frame then waits for
+/// nothing, where it would hold the turn (and so the program's sound thread, which refills
+/// streaming voice buffers) for as long as the page holds the last frame back (?fps, or a slow
+/// GPU).
+pub fn wait_idle() {
+    #[cfg(target_family = "wasm")]
+    if BUSY
+        .iter()
+        .any(|b| b.load(std::sync::atomic::Ordering::Acquire) != 0)
+    {
+        crate::gil::blocking(|| {
+            for b in &BUSY {
+                host::host().wait_gl(b);
+            }
+        });
+    }
+}
+
 pub struct Rec {
     cmds: RefCell<Vec<u32>>,
     sent: RefCell<Vec<u32>>,

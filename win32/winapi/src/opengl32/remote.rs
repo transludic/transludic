@@ -193,6 +193,21 @@ impl Word for Option<&Handle> {
 /// Set while the page runs a buffer, one flag per buffer (see Host::run_gl).
 static BUSY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
+/// Wait, giving other threads their turns, until the page is done with every buffer sent (see
+/// d3d9's wgpu/rec.rs `wait_idle`); for callers that hold no locks.
+pub fn wait_idle() {
+    if BUSY
+        .iter()
+        .any(|b| b.load(std::sync::atomic::Ordering::Acquire) != 0)
+    {
+        crate::gil::blocking(|| {
+            for b in &BUSY {
+                host::host().wait_gl(b);
+            }
+        });
+    }
+}
+
 /// A buffer this big goes to the page before the frame ends (a level's textures, uploaded in
 /// one frame), so buffers stay small: wasm memory never shrinks.
 const SEND_BYTES: usize = 4 << 20;
