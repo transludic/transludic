@@ -58,6 +58,8 @@ pub const E_NOINTERFACE: u32 = 0x8000_4002;
 pub const D3DERR_NOTFOUND: u32 = 0x8876_0866;
 pub const D3DERR_NOTAVAILABLE: u32 = 0x8876_086A;
 pub const D3DERR_INVALIDCALL: u32 = 0x8876_086C;
+pub const D3DERR_DEVICELOST: u32 = 0x8876_0868;
+pub const D3DERR_DEVICENOTRESET: u32 = 0x8876_0869;
 
 // D3DFORMAT values used here (d3d9types.h).
 pub const D3DFMT_UNKNOWN: u32 = 0;
@@ -287,6 +289,84 @@ fn dump_shader(kind: &str, this: u32, blob: &[u8]) {
     let _ = std::fs::write(format!("{dir}/{kind}-{this:x}.bin"), blob);
 }
 type Lock = LockedState<State>;
+
+/// The device's state after the browser lost its GPU device or WebGL context (a GPU process
+/// crash, a driver reset), kept as Wine keeps it for a deactivated window (dlls/d3d9/d3d9_private.h
+/// D3D9_DEVICE_STATE_*, set in device.c device_parent_activate):
+/// - DEVICE_LOST: stored by the page (web/gpuloss.ts) when it sees the loss. TestCooperativeLevel
+///   and Present answer D3DERR_DEVICELOST, Reset too; the page drops every command buffer sent.
+/// - DEVICE_NOT_RESET: the page has a new device (or the context back). TestCooperativeLevel
+///   answers D3DERR_DEVICENOTRESET: the program releases its D3DPOOL_DEFAULT resources and calls
+///   Reset (as after an alt-tab), which makes the backend again (`rebuild_backend`) and stores
+///   DEVICE_OK.
+/// The page finds the word through Host::word ("d3d9Device", registered at CreateDevice); one
+/// that never registers it (no Direct3D 9 device) is reloaded instead. Natively it stays OK.
+pub(crate) static DEVICE_STATE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(DEVICE_OK);
+pub(crate) const DEVICE_OK: u32 = 0;
+pub(crate) const DEVICE_LOST: u32 = 1;
+pub(crate) const DEVICE_NOT_RESET: u32 = 2;
+
+fn device_state() -> u32 {
+    DEVICE_STATE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Present on a lost device: D3DERR_DEVICELOST (Wine: device.c d3d9_device_Present, swapchain.c
+/// d3d9_swapchain_Present; not a D3D9Ex device, which would get S_PRESENT_OCCLUDED). Nothing is
+/// drawn, so the program's frame loop would spin: it waits a little, as a frame would.
+fn present_lost(ctx: &mut Context) -> Option<u32> {
+    if device_state() == DEVICE_OK {
+        return None;
+    }
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!("d3d9: the device is lost: Present answers D3DERR_DEVICELOST until Reset");
+    }
+    kernel32::Sleep(ctx, 10);
+    Some(D3DERR_DEVICELOST)
+}
+
+/// Reset once the page has a new device (DEVICE_NOT_RESET): make the backend again on it. Every
+/// buffer sent on the lost device was dropped by the page; nothing of the old backend (its GL or
+/// WebGPU objects, its state caches) stands for anything now. Resources come back from their
+/// guest copies: the backends fill a texture or buffer from its guest copy when they make it at
+/// its next use (managed and system-memory resources, and default-pool ones the program wrote
+/// through Lock); render targets and depth buffers come back cleared, as Direct3D leaves
+/// D3DPOOL_DEFAULT contents after a lost device. False if the device was lost again meanwhile.
+fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
+    use std::sync::atomic::Ordering;
+    backend::wait_idle();
+    if DEVICE_STATE
+        .compare_exchange(
+            DEVICE_NOT_RESET,
+            DEVICE_OK,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    backend::recreate(ctx.thread_id, width, height);
+    let mut st = lock();
+    // Levels whose guest copy was freed (THESEUS_D3D9_COPIES=drop) have nothing to come back from.
+    st.uploaded.clear();
+    let gone = st.objects.values().filter(|o| o.dropped).count();
+    for o in st.objects.values_mut() {
+        o.dropped = false;
+    }
+    let n = st.objects.len();
+    drop(st);
+    if gone != 0 {
+        log::error!(
+            "d3d9: device rebuilt: {gone} texture levels had no guest copy (THESEUS_D3D9_COPIES=drop): they come back empty"
+        );
+    }
+    log::warn!(
+        "d3d9: the device was lost: rebuilt at Reset, {n} objects to upload again from their guest copies"
+    );
+    true
+}
 
 /// A frame was presented: count it, trace, and pump host input.
 pub(crate) fn frame_done(ctx: &mut Context) {
@@ -802,18 +882,25 @@ pub(crate) fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)>
 /// and A8L8 kept as R8/RG8: formats GL holds exactly and a framebuffer can read back) frees
 /// its copy once it has stayed unlocked for COPY_FRAMES frames; locked again, it is read back
 /// from GL (restore_copy) and keeps its copy from then on. DXT levels (S3TC blocks can't be
-/// read back), dynamic textures, render targets, volumes and buffers keep theirs. A lost WebGL
-/// context can't be restored for this backend anyway (web/webgl.ts: the page asks for a
-/// reload), so the copies never served that.
+/// read back), dynamic textures, render targets, volumes and buffers keep theirs.
+///
+/// In the browser every copy is kept unless THESEUS_D3D9_COPIES=drop: the browser can lose the
+/// GPU device (a GPU process crash), and the copies are what the rebuilt device is filled from
+/// (rebuild_backend); a level freed here would come back empty. Natively they're freed.
 const COPY_FRAMES: u64 = 120;
 
 fn keep_copies() -> bool {
-    copies_mode() == Some("keep")
+    match copies_mode() {
+        Some("keep") => true,
+        Some(_) => false,
+        None => cfg!(target_family = "wasm"),
+    }
 }
 
-/// THESEUS_D3D9_COPIES: "keep" (free none) or "verify" (free none, but read each level back
-/// when it would be freed and log any that doesn't match its copy; THESEUS_MEMSTAT then counts
-/// the levels checked as freed and the mismatches as read back).
+/// THESEUS_D3D9_COPIES: "keep" (free none: the browser's default), "drop" (free them: the
+/// default natively), or "verify" (free none, but read each level back when it would be freed
+/// and log any that doesn't match its copy; THESEUS_MEMSTAT then counts the levels checked as
+/// freed and the mismatches as read back).
 fn copies_mode() -> Option<&'static str> {
     static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     MODE.get_or_init(|| host::env_var("THESEUS_D3D9_COPIES"))
@@ -1714,6 +1801,10 @@ pub mod IDirect3D9 {
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
         drop(state);
         backend::init(ctx.thread_id, pp[0], pp[1]);
+        // The page can now tell this program of a lost device (DEVICE_STATE). Wine:
+        // dlls/d3d9/directx.c d3d9_CreateDevice: the device is calloc'd, so it starts in
+        // D3D9_DEVICE_STATE_OK (0, d3d9_private.h), as DEVICE_STATE does.
+        host::host().word("d3d9Device", &DEVICE_STATE);
         ctx.memory.write::<u32>(ppReturnedDeviceInterface, device);
         S_OK
     }
@@ -1900,7 +1991,12 @@ pub mod IDirect3DDevice9 {
         if super::tracing() {
             log::info!("trace IDirect3DDevice9::TestCooperativeLevel ");
         }
-        S_OK
+        // Wine: device.c d3d9_device_TestCooperativeLevel (not a D3D9Ex device: always the state).
+        match device_state() {
+            DEVICE_LOST => D3DERR_DEVICELOST,
+            DEVICE_NOT_RESET => D3DERR_DEVICENOTRESET,
+            _ => S_OK,
+        }
     }
 
     /// UINT ()
@@ -2122,6 +2218,12 @@ pub mod IDirect3DDevice9 {
                 pPresentationParameters
             );
         }
+        // Wine: device.c d3d9_device_reset: still lost, D3DERR_DEVICELOST (a D3D9Ex device would
+        // go on).
+        let lost = device_state();
+        if lost == DEVICE_LOST {
+            return D3DERR_DEVICELOST;
+        }
         let mut pp: [u32; 14] = ctx.memory.read(pPresentationParameters);
         default_size(&mut pp);
         if pp[2] == D3DFMT_UNKNOWN {
@@ -2130,6 +2232,14 @@ pub mod IDirect3DDevice9 {
         if !image_fits(pp[2], pp[0], pp[1], 1) {
             log::warn!("d3d9: a {}x{} back buffer: beyond memory", pp[0], pp[1]);
             return D3DERR_INVALIDCALL;
+        }
+        // After a lost device the backend is made again. Wine fails the Reset
+        // (D3DERR_INVALIDCALL, device.c reset_enum_callback) while a D3DPOOL_DEFAULT resource
+        // other than a buffer with a system-memory copy is still alive; here none blocks it (as
+        // no Reset here did before): what's left is made again empty, which is more than Wine
+        // does, never less.
+        if lost == DEVICE_NOT_RESET && !rebuild_backend(ctx, pp[0], pp[1]) {
+            return D3DERR_DEVICELOST;
         }
         log::info!(
             "d3d9: Reset: {}x{} format {}, windowed {}",
@@ -2189,6 +2299,10 @@ pub mod IDirect3DDevice9 {
     ) -> u32 {
         note("IDirect3DDevice9::Present");
         crate::memstat::tick(ctx);
+        // Wine: dlls/d3d9/device.c d3d9_device_Present: D3DERR_DEVICELOST unless the device state is OK.
+        if let Some(hr) = present_lost(ctx) {
+            return hr;
+        }
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::Present src_rect={:#x} dst_rect={:#x} dst_window_override={:#x} dirty_region={:#x}",
@@ -4445,6 +4559,10 @@ pub mod IDirect3DSwapChain9 {
     ) -> u32 {
         note("IDirect3DSwapChain9::Present");
         crate::memstat::tick(ctx);
+        // Wine: dlls/d3d9/swapchain.c d3d9_swapchain_Present: D3DERR_DEVICELOST unless the device state is OK.
+        if let Some(hr) = present_lost(ctx) {
+            return hr;
+        }
         if super::tracing() {
             log::info!(
                 "trace IDirect3DSwapChain9::Present src_rect={:#x} dst_rect={:#x} dst_window_override={:#x} dirty_region={:#x} flags={:#x}",

@@ -26,6 +26,7 @@ import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
+import { DEVICE_WORD, gpuLoss, watchWebGpu } from "./gpuloss.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -1368,6 +1369,8 @@ class Host implements exe.WasmHost {
     const word = new Uint32Array(this.wasmMemory.buffer, addr, 1);
     const words = ((globalThis as any).guestWords ??= {});
     words[name] = () => Atomics.load(word, 0);
+    // d3d9's device state: the page tells the program of a lost GPU device through it.
+    if (name === DEVICE_WORD) gpuLoss().attach(word);
   }
 
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
@@ -1434,6 +1437,20 @@ class Host implements exe.WasmHost {
   /** GL_STATS: frames, and ms spent running their commands. */
   private glStats = { frames: 0, ms: 0, since: performance.now() };
 
+  /** d3d9's WebGPU device: when it's lost (gpuloss.ts watchWebGpu), a new one, and a new player
+   * on the canvas. */
+  watchGpu(device: any, features: string[], log: (text: string) => void) {
+    watchWebGpu(device, features, requestGpu, log, (fresh) => {
+      this.gpuDevice = fresh;
+      if (this.glCanvas && this.webgpu) {
+        this.webgpu = new WebGPUPlayer(this.wasmMemory, this.glCanvas, fresh, (text: string) => {
+          console.error(text);
+          this.console_write(text + "\n");
+        });
+      }
+    });
+  }
+
   /** GL commands from the worker (host/src/wasm.rs run_gl): `len` words at `ptr`, run on the
    * game's canvas. Then the word at `busy` is cleared (and notified): the worker records the next
    * frame meanwhile and waits for this buffer only to start the one after. `frame`: the commands
@@ -1441,6 +1458,13 @@ class Host implements exe.WasmHost {
    * program (and the page shows each frame as soon as it comes). */
   gl_run(ptr: number, len: number, busy: number, frame: number, workerMs?: number): void {
     const flag = new Int32Array(this.wasmMemory.buffer, busy, 1);
+    if (gpuLoss().dropping()) {
+      // Recorded for a lost GPU device (gpuloss.ts): not run (its objects are the lost device's),
+      // nor counted as a frame. The worker goes on at once.
+      Atomics.store(flag, 0, 0);
+      Atomics.notify(flag, 0);
+      return;
+    }
     const start = performance.now();
     let pending: Promise<void> | undefined;
     try {
@@ -2083,6 +2107,7 @@ async function main() {
     if (gpu) {
       host.gpuDevice = gpu.device;
       env.push(["THESEUS_D3D9_BACKEND", "webgpu"], ["THESEUS_WEBGPU_FEATURES", gpu.features.join(",")]);
+      host.watchGpu(gpu.device, gpu.features, gpuLog);
     } else {
       env.push(["THESEUS_D3D9_BACKEND", "gl"]);
     }

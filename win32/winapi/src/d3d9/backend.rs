@@ -351,6 +351,17 @@ pub fn init(thread: u32, width: u32, height: u32) {
     }
 }
 
+/// Make the backend again after a lost device (mod.rs rebuild_backend): the old one's GL objects
+/// were the lost context's, and the page's WebGL (web/webgl.ts) forgot them when the context came
+/// back; the new one numbers its objects from the start and fills each from its guest copy when
+/// it makes it.
+pub fn recreate(thread: u32, width: u32, height: u32) {
+    if let Ok(mut b) = BACKEND.lock() {
+        b.take();
+    }
+    init(thread, width, height);
+}
+
 fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
     #[cfg(not(target_family = "wasm"))]
     let gl = crate::opengl32::egl::create()?;
