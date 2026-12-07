@@ -296,3 +296,27 @@ fn debug_set_mute_is_a_no_op() {
     DebugSetMute(&mut ctx);
     assert_eq!(ctx.cpu.regs.esp, esp);
 }
+
+/// Direct3DShaderValidatorCreate9: Wine's stub validator (one object; Begin/Instruction/End
+/// S_OK, QueryInterface E_NOINTERFACE), NULL when its methods aren't registered.
+#[test]
+fn shader_validator() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::shader_validator"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        assert_eq!(Direct3DShaderValidatorCreate9(&mut ctx), 0);
+        use crate::d3d9_validator::{DLL, IDirect3DShaderValidator9 as V};
+        for (i, m) in V::EXPORTS.iter().enumerate() {
+            crate::kernel32::register_export(DLL, m, 0x100 + i as u32);
+        }
+        let v = Direct3DShaderValidatorCreate9(&mut ctx);
+        assert_ne!(v, 0);
+        assert_eq!(Direct3DShaderValidatorCreate9(&mut ctx), v);
+        assert_eq!(V::Begin(&mut ctx, v, 0, 0, 0), 0);
+        assert_eq!(V::Instruction(&mut ctx, v, 0, 0, 0, 0), 0);
+        assert_eq!(V::End(&mut ctx, v), 0);
+        assert_eq!(V::QueryInterface(&mut ctx, v, 0x2000, 0x2010), 0x8000_4002);
+        assert_eq!((V::AddRef(&mut ctx, v), V::Release(&mut ctx, v)), (2, 1));
+    });
+}

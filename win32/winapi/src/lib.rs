@@ -44,6 +44,7 @@ pub mod crtdll;
 pub mod crypt32;
 pub mod d3d6;
 pub mod d3d9;
+pub mod d3d9_validator;
 pub mod d3dx9_27;
 mod data_imports;
 pub mod ddraw;
@@ -52,6 +53,7 @@ pub mod dinput8;
 mod dllexport;
 pub mod dsound;
 pub mod dsound8;
+pub mod dsound_propset;
 pub mod dxdiagn;
 pub mod faked;
 pub mod fxhash;
@@ -209,6 +211,13 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // layout that opts in with "dynamic dxdiagn".
     ("dxdiagn", dxdiagn::IDxDiagProvider::EXPORTS),
     ("dxdiagn", dxdiagn::IDxDiagContainer::EXPORTS),
+    // The stub shader validator (d3d9's Direct3DShaderValidatorCreate9), opt-in.
+    (
+        "d3d9_validator",
+        d3d9_validator::IDirect3DShaderValidator9::EXPORTS,
+    ),
+    // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
+    ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from

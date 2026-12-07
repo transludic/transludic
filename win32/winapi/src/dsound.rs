@@ -1651,9 +1651,33 @@ pub mod IDirectSoundBuffer {
         ]
     );
 
+    /// The buffer itself as IUnknown or IDirectSoundBuffer, its IKsPropertySet (no property
+    /// set supported, as Wine's), anything else refused (logged): IDirectSound3DBuffer and
+    /// IDirectSoundNotify are DirectSound 8's here (dsound8.rs).
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, ppv: u32) -> u32 {
-        no_interface(ctx, "IDirectSoundBuffer", riid, ppv)
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        if ppv == 0 {
+            return 0x8007_0057; // E_INVALIDARG
+        }
+        let g: [u8; 16] = ctx.memory.read(riid);
+        let found = match crate::faked::guid_name(&g) {
+            Some("IID_IUnknown" | "IID_IDirectSoundBuffer")
+                if lock().buffers.contains_key(&this) =>
+            {
+                AddRef(ctx, this);
+                Some(this)
+            }
+            Some("IID_IKsPropertySet") => crate::dsound_propset::for_buffer(ctx, this),
+            _ => None,
+        };
+        match found {
+            Some(obj) => {
+                ctx.memory.write::<u32>(ppv, obj);
+                DS_OK
+            }
+            None => no_interface(ctx, "IDirectSoundBuffer", riid, ppv),
+        }
     }
 
     #[win32_derive::dllexport]
@@ -1894,6 +1918,19 @@ pub mod IDirectSoundBuffer {
     ) -> u32 {
         crate::winmm::mark_audio_timer();
         note_thread(ctx, 0);
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Lock. Both first-region pointers
+        // are required; the results start out null and 0.
+        if ppvAudioPtr1 == 0 || pdwAudioBytes1 == 0 {
+            return DSERR_INVALIDPARAM;
+        }
+        ctx.memory.write::<u32>(ppvAudioPtr1, 0);
+        ctx.memory.write::<u32>(pdwAudioBytes1, 0);
+        if ppvAudioPtr2 != 0 {
+            ctx.memory.write::<u32>(ppvAudioPtr2, 0);
+        }
+        if pdwAudioBytes2 != 0 {
+            ctx.memory.write::<u32>(pdwAudioBytes2, 0);
+        }
         let mut state = lock();
         let queued = host_queued_frames(&mut state);
         if let Some(b) = state.buffers.get_mut(&this) {
@@ -1904,18 +1941,28 @@ pub mod IDirectSoundBuffer {
         };
 
         let size = buffer.size;
-        let (offset, len) = if dwFlags.contains(DSBLOCK::ENTIREBUFFER) {
-            (0, size)
-        } else if dwFlags.contains(DSBLOCK::FROMWRITECURSOR) {
-            (buffer.positions(queued).1, dwBytes.min(size))
+        let offset = if dwFlags.contains(DSBLOCK::FROMWRITECURSOR) {
+            buffer.positions(queued).1
         } else {
-            (dwOffset.min(size), dwBytes.min(size))
+            dwOffset
         };
-        let len1 = len.min(size - offset);
-        let len2 = len - len1;
-        // Some callers rely on getting null back for an empty region.
-        let ptr = |len: u32, at: u32| if len == 0 { 0 } else { buffer.addr + at };
-        let (ptr1, ptr2) = (ptr(len1, offset), ptr(len2, 0));
+        let len = if dwFlags.contains(DSBLOCK::ENTIREBUFFER) {
+            size
+        } else {
+            dwBytes
+        };
+        // A cursor past the buffer or more bytes than it holds: refused, as Wine's.
+        if offset >= size || len > size {
+            return DSERR_INVALIDPARAM;
+        }
+        // The first region always points at the cursor, even when empty (Galaxy, Deus Ex's
+        // sound library, locks 0 bytes and mixes into the pointer it gets: a null one had it
+        // write over low memory, the stack included). The second is non-null only when the
+        // region wraps; otherwise it stays null, as some callers expect.
+        let len1 = len.min(size.saturating_sub(offset));
+        let len2 = len.saturating_sub(len1);
+        let ptr1 = buffer.addr.wrapping_add(offset);
+        let ptr2 = if len2 == 0 { 0 } else { buffer.addr };
         drop(state);
 
         ctx.memory.write(ppvAudioPtr1, ptr1);
