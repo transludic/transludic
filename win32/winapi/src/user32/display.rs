@@ -14,7 +14,7 @@ fn modes() -> Vec<(u32, u32)> {
     let current = crate::user32::screen();
     if !modes.contains(&current) {
         modes.push(current);
-        modes.sort_by_key(|&(w, h)| (w * h, w));
+        modes.sort_by_key(|&(w, h)| (w.saturating_mul(h), w));
     }
     modes
 }

@@ -210,15 +210,15 @@ fn protected_range(requested: u32, size: u32, got: u32) -> (u32, u32) {
     if got == 0 {
         return (0, 0);
     }
-    let end = if requested != 0 && requested >= got {
-        requested as u64 + size as u64
+    let from = if requested != 0 && requested >= got {
+        requested
     } else {
-        got as u64 + size as u64
+        got
     };
-    (
-        got,
-        (end.min(1 << 32) - got as u64).min(u32::MAX as u64) as u32,
-    )
+    // At most to 4 GB; got <= from, so the length never underflows.
+    let end = u64::from(from).saturating_add(u64::from(size)).min(1 << 32);
+    let len = end.saturating_sub(u64::from(got));
+    (got, u32::try_from(len).unwrap_or(u32::MAX))
 }
 
 /// VirtualAlloc at `addr`: inside an earlier reservation, committing (or re-protecting) part of

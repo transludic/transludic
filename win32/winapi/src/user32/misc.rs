@@ -134,7 +134,7 @@ pub(super) fn next_timer_in() -> Option<u32> {
     let now = now_ms();
     TIMERS
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .map(|t| (t.due.wrapping_sub(now) as i32).max(0) as u32)
         .min()
