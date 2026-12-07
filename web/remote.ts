@@ -47,6 +47,7 @@ type Command = { id: number } & (
   | { op: "stats" }
   | { op: "coverage" }
   | { op: "failures" }
+  | { op: "audiotap"; from?: number; max?: number }
   | { op: "reload"; search?: string }
 );
 
@@ -194,6 +195,15 @@ export class Remote {
         return (globalThis as any).theseusCoverage?.() ?? null;
       case "failures":
         return (globalThis as any).theseusFailures ?? [];
+      // ?audiotap: the page's own audio output from block `from` (at most `max` blocks of 8192
+      // frames: a result stays under the server's 16 MB), to check what a device actually played.
+      case "audiotap": {
+        const tap = (globalThis as any).__audioTap;
+        if (!tap) return null;
+        const max = c.max ?? 200;
+        const part = tap(c.from ?? 0, max);
+        return { ...part, more: part.blocks === max };
+      }
       case "reload":
         return; // after the result is posted (run)
     }

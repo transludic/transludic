@@ -825,6 +825,9 @@ class Host implements exe.WasmHost {
 
   /** ?telemetry: measurements posted to the server (telemetry.ts). */
   telemetry: Telemetry | undefined;
+  /** The input taken since the last "input" sample (serializeMessage). */
+  private inputLog: number[][] = [];
+  private inputLogAt = 0;
 
   /** Screenshots asked for (?remote, remote.ts), answered with the next frame drawn: a WebGL
    * canvas can only be read in the task that drew it (gl_run). */
@@ -1054,6 +1057,12 @@ class Host implements exe.WasmHost {
       this.firstFrame?.();
     }
     this.telemetry?.frame(performance.now() - start, workerMs);
+    // The input log's tail, once input stops (serializeMessage posts while it comes).
+    if (this.inputLog.length && performance.now() - this.inputLogAt > 2000) {
+      this.telemetry?.sample({ kind: "input", events: this.inputLog });
+      this.inputLog = [];
+      this.inputLogAt = performance.now();
+    }
   }
 
   /** Called at the program's first frame (2D or GL). */
@@ -1097,6 +1106,16 @@ class Host implements exe.WasmHost {
   private serializeMessage(event: Event): number[] {
     const msg = this.serializeEvent(event);
     if (debugDom) console.log(`input ${event.type} ${(event as PointerEvent).pointerType ?? ""} -> ${msg}`);
+    // ?telemetry: every message the program takes, as [ms, frames presented, ...message], posted
+    // in "input" samples (a player's session, for replaying it: tools/bots).
+    if (this.telemetry) {
+      this.inputLog.push([Math.round(performance.now()), this.renderStats.frames, ...msg]);
+      if (this.inputLog.length >= 200 || performance.now() - this.inputLogAt > 2000) {
+        this.telemetry.sample({ kind: "input", events: this.inputLog });
+        this.inputLog = [];
+        this.inputLogAt = performance.now();
+      }
+    }
     return msg;
   }
 

@@ -307,8 +307,8 @@ export async function openAudio(
  * rate (all players' blocks in arrival order: a program normally has one stream). */
 const TAP = new URLSearchParams(location.search).has("audiotap");
 const tapped: [Float32Array, Float32Array][] = [];
-(globalThis as any).__audioTap = (from = 0) => {
-  const blocks = tapped.slice(from);
+(globalThis as any).__audioTap = (from = 0, count?: number) => {
+  const blocks = tapped.slice(from, count === undefined ? undefined : from + count);
   const pcm = new Int16Array(blocks.length * 8192 * 2);
   let k = 0;
   for (const [l, r] of blocks) {
