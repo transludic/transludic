@@ -817,6 +817,30 @@ pub fn FindFirstFileA(
         .add(Object::FindHandle(FindHandle { entries, index: 1 }))
 }
 
+/// A name against a FindFirstFile pattern, as Windows matches it: a "." followed by "*" or "?"
+/// also matches the end of a name without one (Wine: dlls/kernelbase/file.c fixup_mask makes it
+/// DOS_DOT), so "*.*" is every name and "name.*" is "name" too. Halo lists its profiles with
+/// "savegames\*.*": the profile directory "New001" has no dot, and it found no profile.
+fn dos_match(pattern: &str, name: &str) -> bool {
+    if wildcard_match(pattern.as_bytes(), name.as_bytes()) {
+        return true;
+    }
+    let p = pattern.as_bytes();
+    // The DOS_DOT: a "." whose rest is only wildcards can match the name's end instead.
+    (0..p.len()).any(|i| {
+        let Some((head, rest)) = p.split_at_checked(i) else {
+            return false;
+        };
+        let Some((&b'.', wild)) = rest.split_first() else {
+            return false;
+        };
+        matches!(wild.first(), Some(b'*' | b'?'))
+            && wild.iter().all(|&c| c == b'*' || c == b'?')
+            && !name.contains('.')
+            && wildcard_match(head, name.as_bytes())
+    })
+}
+
 /// The directory entries a FindFirstFile pattern matches, sorted by name.
 pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let pattern = pattern.replace('\\', "/");
@@ -826,10 +850,14 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
         None => (".", &pattern[..]),
     };
+    // A directory other than a drive's root lists "." and ".." first, as Windows (and Wine:
+    // dlls/ntdll/unix/file.c read_directory_data, which passes them on from the host's
+    // directory, and dlls/kernelbase/file.c FindFirstFileExW, which keeps them).
+    let root = dir.len() <= 3 && (dir == "/" || dir.as_bytes().get(1) == Some(&b':'));
     let dir = resolve_real(dir);
     let mut entries = Vec::new();
     for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
-        if !wildcard_match(file_pattern.as_bytes(), entry.name.as_bytes()) {
+        if !dos_match(file_pattern, &entry.name) {
             continue;
         }
         entries.push(FindEntry {
@@ -838,7 +866,25 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
             is_dir: entry.is_dir,
         });
     }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    // In NTFS's order: by name, case-insensitively (a program may take the first entry that is a
+    // directory: Halo's profile list, 0x54cb11).
+    entries.sort_by(|a, b| {
+        (a.name.to_ascii_uppercase(), &a.name).cmp(&(b.name.to_ascii_uppercase(), &b.name))
+    });
+    if !root && host::fs::is_dir(&dir) {
+        for d in ["..", "."] {
+            if dos_match(file_pattern, d) {
+                entries.insert(
+                    0,
+                    FindEntry {
+                        name: d.into(),
+                        size: 0,
+                        is_dir: true,
+                    },
+                );
+            }
+        }
+    }
     if entries.is_empty() {
         super::set_last_error(2); // ERROR_FILE_NOT_FOUND
     }
