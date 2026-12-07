@@ -509,10 +509,64 @@ pub struct FileMapping {
     file: HANDLE,
     size: u64,
     memory: Option<u32>,
+    /// Open handles to it (a named one is shared: CreateFileMapping of its name again).
+    pub(super) refs: u32,
+}
+
+impl FileMapping {
+    /// Its shared memory (paging-file backed), if any: CloseHandle's last handle lets go of it.
+    pub(super) fn shared_memory(&self) -> Option<u32> {
+        self.memory
+    }
 }
 
 /// The views mapped, by address: their mapping names (for Mappings::remove).
 static VIEWS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+
+/// Paging-file backed mappings' memory: (address, size, holds). A mapping object holds its
+/// memory until its last handle is closed, and each view of it until unmapped; the memory is
+/// unmapped when nothing holds it (closing the handle right after MapViewOfFile is the usual
+/// way to use one).
+static SHARED: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+const SHARED_DESC: &str = "shared memory";
+
+/// Take a hold on the shared memory holding `addr`.
+fn shared_hold(addr: u32) {
+    if let Some(e) = SHARED
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|e| (e.0..e.0 + e.1).contains(&addr))
+    {
+        e.2 += 1;
+    }
+}
+
+/// Let go of a hold on the shared memory holding `addr` (its object's last handle, or a view);
+/// false if no shared memory holds it.
+pub(super) fn shared_release(addr: u32) -> bool {
+    let freed = {
+        let mut shared = SHARED.lock().unwrap();
+        let Some(i) = shared.iter().position(|e| (e.0..e.0 + e.1).contains(&addr)) else {
+            return false;
+        };
+        shared[i].2 -= 1;
+        (shared[i].2 == 0).then(|| shared.remove(i).0)
+    };
+    if let Some(base) = freed {
+        super::state::mappings().remove(base, SHARED_DESC);
+    }
+    true
+}
+
+/// Room for a mapping of `size` bytes in guest memory (Mappings::alloc panics without it).
+fn room_for(size: u64) -> bool {
+    size <= 0xffff_f000 && super::state::mappings().has_room(runtime::round_to_page(size as u32))
+}
+
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_ALREADY_EXISTS: u32 = 183;
 
 #[win32_derive::dllexport]
 pub fn CreateFileMappingA(
@@ -531,20 +585,45 @@ pub fn CreateFileMappingA(
             set_last_error(87); // ERROR_INVALID_PARAMETER
             return HANDLE::null();
         }
-        let addr = super::state::mappings().alloc("shared memory".into(), size);
-        ctx.memory[addr..][..size as usize].fill(0);
-        if lpName != 0 {
-            log::debug!(
-                "CreateFileMappingA: shared memory {:?} ({size:#x} bytes) at {addr:#x}",
-                ctx.memory.read_str(lpName)
-            );
+        // A name made before (by this process: there is no other) is the same mapping, another
+        // handle to it, with ERROR_ALREADY_EXISTS (its size stays).
+        let name = (lpName != 0).then(|| ctx.memory.read_str(lpName).to_string());
+        if let Some(name) = &name {
+            let mut k = lock();
+            if let Some(&h) = k.names.get(name) {
+                if let Some(Object::FileMapping(m)) = k.objects.get_mut(h) {
+                    m.refs += 1;
+                    drop(k);
+                    set_last_error(ERROR_ALREADY_EXISTS);
+                    return h;
+                }
+            }
         }
-        set_last_error(0); // not ERROR_ALREADY_EXISTS: no other process made it
-        return lock().objects.add(Object::FileMapping(FileMapping {
+        if !room_for(size as u64) {
+            log::warn!("CreateFileMappingA: no room for {size:#x} bytes of shared memory");
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return HANDLE::null();
+        }
+        let addr = super::state::mappings().alloc(SHARED_DESC.into(), size);
+        ctx.memory[addr..][..size as usize].fill(0);
+        SHARED
+            .lock()
+            .unwrap()
+            .push((addr, runtime::round_to_page(size), 1));
+        log::debug!("CreateFileMappingA: shared memory {name:?} ({size:#x} bytes) at {addr:#x}");
+        let mut k = lock();
+        let h = k.objects.add(Object::FileMapping(FileMapping {
             file: HANDLE::null(),
             size: size as u64,
             memory: Some(addr),
+            refs: 1,
         }));
+        if let Some(name) = name {
+            k.names.insert(name, h);
+        }
+        drop(k);
+        set_last_error(0);
+        return h;
     }
     let mut k = lock();
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
@@ -571,6 +650,7 @@ pub fn CreateFileMappingA(
         file: hFile,
         size,
         memory: None,
+        refs: 1,
     }))
 }
 
@@ -598,6 +678,8 @@ pub fn MapViewOfFile(
             set_last_error(5); // ERROR_ACCESS_DENIED
             return 0;
         }
+        drop(k);
+        shared_hold(addr);
         return addr + offset as u32;
     }
     let (file_h, size) = (m.file, m.size);
@@ -606,6 +688,12 @@ pub fn MapViewOfFile(
     } else {
         size.saturating_sub(offset)
     };
+    if !room_for(len) {
+        drop(k);
+        log::warn!("MapViewOfFile({hFileMappingObject:?}): no room for {len:#x} bytes");
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     let len = len as u32;
     let desc = format!("view {hFileMappingObject:?}+{offset:#x}");
     let addr = super::state::mappings().alloc(desc.clone(), len.max(1));
@@ -635,8 +723,9 @@ pub fn MapViewOfFile(
 pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     let mut views = VIEWS.lock().unwrap();
     let Some(i) = views.iter().position(|(a, _)| *a == lpBaseAddress) else {
-        // A view of shared memory (not in VIEWS): the memory stays with its mapping.
-        return true;
+        // A view of shared memory (not in VIEWS): its hold on the memory goes.
+        drop(views);
+        return shared_release(lpBaseAddress);
     };
     let (addr, desc) = views.remove(i);
     drop(views);
@@ -648,4 +737,67 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
 #[win32_derive::dllexport]
 pub fn FreeLibraryAndExitThread(ctx: &mut Context, hLibModule: u32, dwExitCode: u32) {
     kernel32::exit_thread(ctx, dwExitCode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{context, in_own_process};
+
+    /// CreateFileMapping of the paging file: a name made again is the same memory (another
+    /// handle, ERROR_ALREADY_EXISTS); the memory stays while a handle or a view holds it and is
+    /// unmapped after the last; a size that doesn't fit in guest memory fails with
+    /// ERROR_NOT_ENOUGH_MEMORY instead of panicking.
+    #[test]
+    fn shared_memory_named_and_freed() {
+        in_own_process(
+            concat!(module_path!(), "::shared_memory_named_and_freed"),
+            || {
+                let mut ctx = context();
+                crate::kernel32::init_state(0, 0..0);
+                {
+                    let mut m = super::super::state::mappings();
+                    m.set_limit(ctx.memory.bytes.len());
+                    m.alloc("null page, test data".into(), 0x4000); // (a mapping isn't at 0)
+                }
+                let paging = HANDLE::from_raw(u32::MAX);
+                let name = 0x2000;
+                ctx.memory[name..][..4].copy_from_slice(b"map\0");
+                let create = |ctx: &mut Context, size: u32| {
+                    CreateFileMappingA(ctx, paging, 0, 4, 0, size, name)
+                };
+
+                let h1 = create(&mut ctx, 0x1000);
+                assert!(!h1.is_null());
+                assert_eq!(crate::kernel32::last_error(), 0);
+                let h2 = create(&mut ctx, 0x1000);
+                assert_eq!(h2, h1);
+                assert_eq!(crate::kernel32::last_error(), ERROR_ALREADY_EXISTS);
+
+                let view = MapViewOfFile(&mut ctx, h1, 6, 0, 0, 0);
+                assert_ne!(view, 0);
+                ctx.memory.write::<u8>(view, 0x77);
+                let view2 = MapViewOfFile(&mut ctx, h2, 6, 0, 0, 0);
+                assert_eq!(ctx.memory.read::<u8>(view2), 0x77);
+                assert!(UnmapViewOfFile(&mut ctx, view2));
+
+                assert!(crate::kernel32::CloseHandle(&mut ctx, h1));
+                assert!(crate::kernel32::CloseHandle(&mut ctx, h2));
+                let mapped = |addr| super::super::state::mappings().find(addr).is_some();
+                assert!(mapped(view), "a view still holds the memory");
+                assert!(UnmapViewOfFile(&mut ctx, view));
+                assert!(!mapped(view), "nothing holds the memory");
+
+                // The name went with the mapping: a new one.
+                let h3 = create(&mut ctx, 0x1000);
+                assert!(!h3.is_null());
+                assert_eq!(crate::kernel32::last_error(), 0);
+                assert!(crate::kernel32::CloseHandle(&mut ctx, h3));
+
+                ctx.memory[name..][..4].copy_from_slice(b"big\0");
+                assert!(create(&mut ctx, 0x7fff_0000).is_null());
+                assert_eq!(crate::kernel32::last_error(), ERROR_NOT_ENOUGH_MEMORY);
+            },
+        );
+    }
 }

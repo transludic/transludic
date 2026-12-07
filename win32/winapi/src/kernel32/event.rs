@@ -31,6 +31,7 @@ impl Object {
             Object::Mutex(m) => Some(&mut m.refs),
             Object::Semaphore(s) => Some(&mut s.refs),
             Object::Timer(t) => Some(&mut t.refs),
+            Object::FileMapping(m) => Some(&mut m.refs),
             _ => None,
         }
     }
@@ -121,7 +122,16 @@ pub fn close(handle: HANDLE) -> bool {
                     return true;
                 }
             }
-            k.objects.remove(handle);
+            let shared = match k.objects.remove(handle) {
+                Some(Object::FileMapping(m)) => m.shared_memory(),
+                _ => None,
+            };
+            // Its name goes with it (a later object of that name is a new one).
+            k.names.retain(|_, h| *h != handle);
+            drop(k);
+            if let Some(addr) = shared {
+                crate::kernel32::shared_release(addr);
+            }
             true
         }
     }
