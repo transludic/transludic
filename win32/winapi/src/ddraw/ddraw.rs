@@ -70,6 +70,10 @@ pub fn release_surface(mem: &mut Memory, addr: u32) -> u32 {
             break;
         };
         let mut surface = surface.borrow_mut();
+        // The primary is gone: the window's GDI frames are shown again (Window::flush).
+        if let Target::Window(window) = &surface.target {
+            window.borrow_mut().ddraw_primary = false;
+        }
         // Games recreate surfaces when changing screens, so returning the
         // pixels keeps the heap from growing without bound.
         if let Some(pixels) = surface.pixels.take() {
@@ -871,6 +875,36 @@ pub fn get_color_key(ctx: &mut Context, this: u32, dwFlags: u32, lpDDColorKey: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Releasing the primary surface lets the window's GDI frames show again: its
+    /// ddraw_primary flag (which keeps GDI pixels off a DirectDraw screen) was never cleared,
+    /// so a program going back to GDI after DirectDraw showed nothing new.
+    #[test]
+    fn primary_release_clears_ddraw_primary() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::primary_release_clears_ddraw_primary"),
+            || {
+                let mut ctx = crate::test_util::context();
+                crate::user32::create_host_window("t", 640, 480);
+                let window = crate::user32::state().window.borrow().clone().unwrap();
+                let mut dd = DirectDraw {
+                    addr: 0x3000,
+                    bytes_per_pixel: 4,
+                    window: Some(window.clone()),
+                };
+                let params = SurfaceParams {
+                    is_primary: true,
+                    width: 640,
+                    height: 480,
+                    bytes_per_pixel: 4,
+                };
+                dd.create_one_surface(0x3100, &params);
+                assert!(window.borrow().ddraw_primary);
+                assert_eq!(release_surface(&mut ctx.memory, 0x3100), 0);
+                assert!(!window.borrow().ddraw_primary);
+            },
+        );
+    }
 
     /// 16-bit surfaces and modes are RGB565, as Surface::to_rgba reads them; 8 is palettized
     /// and 32 the 32-bit format.

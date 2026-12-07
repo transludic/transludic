@@ -118,6 +118,14 @@ pub fn set_ddraw_primary() {
     }
 }
 
+/// The DirectDraw primary surface was released: the window's GDI pixels show again (a program
+/// that leaves DirectDraw for GDI, or draws with GDI between two DirectDraw sessions).
+pub fn clear_ddraw_primary() {
+    if let Some(w) = state().window.borrow().as_ref() {
+        w.borrow_mut().ddraw_primary = false;
+    }
+}
+
 /// Size the host window (a DirectDraw display mode: the screen is the window).
 pub fn resize_host_window(ctx: &mut Context, width: u32, height: u32) {
     let w = state().window.borrow();

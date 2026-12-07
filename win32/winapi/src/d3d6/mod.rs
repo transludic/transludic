@@ -688,6 +688,7 @@ fn free_surface(ctx: &mut Context, this: u32) {
     }
     if lock().primary == this {
         lock().primary = 0;
+        crate::user32::clear_ddraw_primary();
     }
     let mut gone = vec![this];
     gone.extend(&owned_keys);
