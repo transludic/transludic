@@ -5,8 +5,11 @@
 //! szGuidDeviceID, szDescription, szHardwareID and szDriverVersion to pick its sound setup.
 //!
 //! Wine's root also has the system, display, DirectInput, DirectMusic, DirectPlay, device, file,
-//! filter and disk containers; they are left out (logged through faked! at Initialize), as is
-//! szHardwareID, which Wine reads from the MMDevice API's endpoint (none here).
+//! filter and disk containers; they are left out (logged through faked! at Initialize, and each
+//! container or property asked for that isn't here, by name). szHardwareID is what Wine makes
+//! of the endpoint's device path for a device on neither PCI nor USB (winepulse's
+//! get_device_path: "{1}.ROOT\MEDIA\<index>", dsound_enum keeps a ROOT path whole): the output
+//! here is SDL's, no bus device.
 // Wine: dlls/dxdiagn/provider.c (IDxDiagProviderImpl_*, build_information_tree,
 // build_directsound_tree, dsound_enum), dlls/dxdiagn/container.c (IDxDiagContainerImpl_*)
 
@@ -88,6 +91,8 @@ fn build_tree() -> Vec<Node> {
                 ("szDescription", crate::dsound::DEVICE_NAME.to_string()),
                 ("szDriverPath", module.to_string()),
                 ("szDriverName", driver_name.to_string()),
+                // Wine: dlls/winepulse.drv/pulse.c get_device_path (no bus: ROOT\MEDIA\%04u)
+                ("szHardwareID", "ROOT\\MEDIA\\0000".to_string()),
             ],
             vec![],
         ),
@@ -261,7 +266,7 @@ pub mod IDxDiagProvider {
         }
         crate::faked::faked!(
             "dxdiagn",
-            "DxDiag: only DxDiag_DirectSound (no system, display, input, files...; no szHardwareID)"
+            "DxDiag: only DxDiag_DirectSound (no system, display, input, files...)"
         );
         state(|s| s.providers.insert(this, true));
         S_OK
@@ -418,6 +423,12 @@ pub mod IDxDiagContainer {
             Some(at)
         });
         let Some(found) = found else {
+            // Wine has most containers this tree leaves out: name the one asked for.
+            crate::faked::hit_dyn(
+                "refused",
+                "dxdiagn",
+                &format!("GetChildContainer({path}): not in the tree"),
+            );
             return E_INVALIDARG;
         };
         let obj = new_container(ctx, found);
@@ -477,6 +488,11 @@ pub mod IDxDiagContainer {
                 .map(|p| p.1.clone())
         });
         let Some(value) = value else {
+            crate::faked::hit_dyn(
+                "refused",
+                "dxdiagn",
+                &format!("GetProp({name}): not in the tree"),
+            );
             return E_INVALIDARG;
         };
         let bstr = alloc_bstr(ctx, &value);
@@ -593,6 +609,13 @@ mod tests {
             assert_eq!(IDxDiagContainer::GetProp(&mut ctx, dev, prop, var), S_OK);
             assert_eq!(read_wide(&ctx, ctx.memory.read::<u32>(var + 8)), "Speakers");
             let prop = wide(&mut ctx, 0x3300, "szHardwareID");
+            assert_eq!(IDxDiagContainer::GetProp(&mut ctx, dev, prop, var), S_OK);
+            assert_eq!(
+                read_wide(&ctx, ctx.memory.read::<u32>(var + 8)),
+                "ROOT\\MEDIA\\0000"
+            );
+            // Wine has no szDriverVersion for a sound device either.
+            let prop = wide(&mut ctx, 0x3300, "szDriverVersion");
             assert_eq!(
                 IDxDiagContainer::GetProp(&mut ctx, dev, prop, var),
                 E_INVALIDARG
