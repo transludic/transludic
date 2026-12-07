@@ -253,7 +253,9 @@ fn gains_3d(p: &Params3d, l: &Listener3d, mute_at_max: bool) -> Option<(f32, f32
         let t = (az - FRAC_PI_2) / PI;
         (t.sqrt(), (1.0 - t).sqrt())
     };
-    Some((amp * left, amp * right))
+    // Any settings the guest gave (Wine stores them unchecked): no NaN or infinity reaches the mix.
+    let finite = |g: f32| if g.is_finite() { g } else { 0.0 };
+    Some((finite(amp * left), finite(amp * right)))
 }
 
 #[derive(Clone, Copy)]

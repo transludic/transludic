@@ -138,11 +138,11 @@ fn lock_tiny_buffers_past_the_end() {
     );
 }
 
-/// The DS3D interfaces with bad guest arguments return DSERR_INVALIDPARAM, as Wine's do, rather
-/// than panic: null out-pointers, a DS3DBUFFER or DS3DLISTENER of the wrong dwSize, settings out
-/// of range (cone angles over 360, an outside volume above 0, an unknown mode, factors outside
-/// 0..=10), structures at the top of the address space (their fields wrap); and an unknown
-/// object. In-range settings go through and read back.
+/// The DS3D interfaces check what Wine's sound3d.c checks and never panic: null out-pointers and
+/// a DS3DBUFFER or DS3DLISTENER of the wrong dwSize get DSERR_INVALIDPARAM, as does a listener
+/// orientation with front and top parallel, and an unknown object; values Wine stores unchecked
+/// (cone angles over 360, a positive outside volume, an unknown mode, any factor, NaN) are taken,
+/// and mixing with them stays finite; structures at the top of the address space wrap.
 #[test]
 fn ds3d_bad_arguments() {
     in_own_process(concat!(module_path!(), "::ds3d_bad_arguments"), || {
@@ -177,24 +177,18 @@ fn ds3d_bad_arguments() {
             DSERR_INVALIDPARAM
         );
 
+        // Stored as given, as Wine does (sound3d.c's setters don't check them).
+        assert_eq!(B3::SetConeAngles(&mut ctx, obj, 361, 360, 0), DS_OK);
+        assert_eq!(B3::SetMode(&mut ctx, obj, 3, 0), DS_OK);
+        let mode = 0x3200;
+        assert_eq!(B3::GetMode(&mut ctx, obj, mode), DS_OK);
+        assert_eq!(ctx.memory.read::<u32>(mode), 3);
+        assert_eq!(B3::SetMode(&mut ctx, obj, 0, 0), DS_OK);
         assert_eq!(
-            B3::SetConeAngles(&mut ctx, obj, 361, 360, 0),
-            DSERR_INVALIDPARAM
+            B3::SetConeOutsideVolume(&mut ctx, obj, i32::MAX as u32, 0),
+            DS_OK
         );
-        assert_eq!(
-            B3::SetConeAngles(&mut ctx, obj, 0, u32::MAX, 0),
-            DSERR_INVALIDPARAM
-        );
-        assert_eq!(
-            B3::SetConeOutsideVolume(&mut ctx, obj, 1, 0),
-            DSERR_INVALIDPARAM
-        );
-        assert_eq!(
-            B3::SetConeOutsideVolume(&mut ctx, obj, (-10001i32) as u32, 0),
-            DSERR_INVALIDPARAM
-        );
-        assert_eq!(B3::SetMode(&mut ctx, obj, 3, 0), DSERR_INVALIDPARAM);
-        // Inside wider than outside, and odd distances: accepted, and mixing them doesn't panic.
+        // Inside wider than outside, and odd distances: accepted, and mixing them stays finite.
         assert_eq!(B3::SetConeAngles(&mut ctx, obj, 360, 10, 0), DS_OK);
         assert_eq!(B3::SetConeOrientation(&mut ctx, obj, one, 0, 0, 0), DS_OK);
         assert_eq!(
@@ -219,8 +213,9 @@ fn ds3d_bad_arguments() {
             .get_mut(&this)
             .unwrap()
             .mix(&mem, &mut out, &filter, &mut scratch);
+        assert!(out.iter().all(|(l, r)| l.is_finite() && r.is_finite()));
 
-        // DS3DBUFFER: the wrong size, then out-of-range values, then a good one that reads back.
+        // DS3DBUFFER: the wrong size, then values Wine takes, then one that reads back.
         let params = |ctx: &mut Context, at: u32, size: u32, inside: u32, mode: u32| {
             ctx.memory.write::<u32>(at, size);
             for o in (4..64).step_by(4) {
@@ -241,16 +236,8 @@ fn ds3d_bad_arguments() {
                 "{size}"
             );
         }
-        params(&mut ctx, at, 64, 361, 0);
-        assert_eq!(
-            B3::SetAllParameters(&mut ctx, obj, at, 0),
-            DSERR_INVALIDPARAM
-        );
-        params(&mut ctx, at, 64, 0, 7);
-        assert_eq!(
-            B3::SetAllParameters(&mut ctx, obj, at, 0),
-            DSERR_INVALIDPARAM
-        );
+        params(&mut ctx, at, 64, 361, 7);
+        assert_eq!(B3::SetAllParameters(&mut ctx, obj, at, 0), DS_OK);
         // At the top of the address space: its fields wrap round.
         let top = 0xffff_fff0;
         params(&mut ctx, top, 64, 90, 1);
@@ -281,22 +268,22 @@ fn ds3d_bad_arguments() {
                 .write::<u32>(at.wrapping_add(56), rolloff.to_bits());
             ctx.memory.write::<u32>(at.wrapping_add(60), one);
         };
-        for (size, rolloff, distance) in [
-            (0, 1.0, 1.0),
-            (63, 1.0, 1.0),
-            (64, 11.0, 1.0),
-            (64, -1.0, 1.0),
-            (64, f32::NAN, 1.0),
-            (64, 1.0, 0.0),
-            (64, 1.0, f32::NAN),
-        ] {
+        // Wine copies the structure without looking at dwSize or the values.
+        for (size, rolloff, distance) in [(0, 1.0, 1.0), (64, 11.0, 0.0), (64, f32::NAN, f32::NAN)]
+        {
             listener(&mut ctx, at, size, rolloff, distance);
             assert_eq!(
                 L3::SetAllParameters(&mut ctx, 0, at, 0),
-                DSERR_INVALIDPARAM,
+                DS_OK,
                 "{size} {rolloff} {distance}"
             );
         }
+        lock()
+            .buffers
+            .get_mut(&this)
+            .unwrap()
+            .mix(&mem, &mut out, &filter, &mut scratch);
+        assert!(out.iter().all(|(l, r)| l.is_finite() && r.is_finite()));
         assert_eq!(L3::SetAllParameters(&mut ctx, 0, 0, 0), DSERR_INVALIDPARAM);
         listener(&mut ctx, top, 64, 2.0, 1.0);
         assert_eq!(L3::SetAllParameters(&mut ctx, 0, top, 1), DS_OK);
@@ -310,13 +297,22 @@ fn ds3d_bad_arguments() {
         assert_eq!(get_listener().rolloff_factor, 2.0);
         assert_eq!(
             L3::SetRolloffFactor(&mut ctx, 0, 10.5f32.to_bits(), 0),
-            DSERR_INVALIDPARAM
+            DS_OK
         );
         assert_eq!(
             L3::SetDopplerFactor(&mut ctx, 0, f32::NAN.to_bits(), 0),
+            DS_OK
+        );
+        assert_eq!(L3::SetDistanceFactor(&mut ctx, 0, 0, 0), DS_OK);
+        // Front and top parallel: refused (Wine: the angle between them is 0).
+        assert_eq!(
+            L3::SetOrientation(&mut ctx, 0, 0, 0, one, 0, 0, one, 0),
             DSERR_INVALIDPARAM
         );
-        assert_eq!(L3::SetDistanceFactor(&mut ctx, 0, 0, 0), DSERR_INVALIDPARAM);
+        assert_eq!(
+            L3::SetOrientation(&mut ctx, 0, 0, 0, one, 0, one, 0, 0),
+            DS_OK
+        );
         for f in [
             L3::GetPosition as fn(&mut Context, u32, u32) -> u32,
             L3::GetVelocity,
@@ -330,7 +326,7 @@ fn ds3d_bad_arguments() {
         assert_eq!(L3::GetOrientation(&mut ctx, 0, 0, at), DSERR_INVALIDPARAM);
         ctx.memory.write::<u32>(back, 64);
         assert_eq!(L3::GetAllParameters(&mut ctx, 0, back), DS_OK);
-        assert_eq!(f32::from_bits(ctx.memory.read::<u32>(back + 56)), 2.0);
+        assert_eq!(f32::from_bits(ctx.memory.read::<u32>(back + 56)), 10.5);
         lock().buffers.remove(&this);
     });
 }

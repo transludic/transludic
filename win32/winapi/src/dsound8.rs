@@ -112,25 +112,13 @@ fn write_vec(ctx: &mut Context, at: u32, v: [f32; 3]) {
     }
 }
 
-/// DS3D_MAXCONEANGLE, DS3D_MAXROLLOFFFACTOR, DS3D_MAXDOPPLERFACTOR, DSBVOLUME_MIN, and the
-/// last mode (DS3DMODE_DISABLE): out-of-range settings are refused, as Wine refuses them.
-const MAX_CONE_ANGLE: u32 = 360;
-const MAX_FACTOR: f32 = 10.0;
-const VOLUME_MIN: i32 = -10000;
-const MODE_MAX: u32 = 2;
-
-/// A DS3DBUFFER's values in range: cone angles at most 360, the outside volume a volume, a known
-/// mode (DirectSound's checks).
-fn params_ok(p: &dsound::Params3d) -> bool {
-    p.inside_cone <= MAX_CONE_ANGLE
-        && p.outside_cone <= MAX_CONE_ANGLE
-        && (VOLUME_MIN..=0).contains(&p.cone_outside_volume)
-        && p.mode <= MODE_MAX
-}
-
-fn factor_ok(f: f32) -> bool {
-    (0.0..=MAX_FACTOR).contains(&f)
-}
+// Argument checks follow Wine's sound3d.c: a DS3DBUFFER's or DS3DLISTENER's dwSize (GetAll*,
+// the buffer's SetAllParameters), a null GetAllParameters/SetAllParameters pointer, and a
+// listener orientation whose front and top are parallel. The single-value setters take any
+// value, as Wine's do (cone angles, outside volume, mode, the factors are stored as given;
+// dsound.rs gains_3d copes with any of them). Where Wine would dereference a null out-pointer
+// (the single-value getters, the listener's SetAllParameters), we return DSERR_INVALIDPARAM:
+// what native dsound does, and the guest sees an error instead of a fault.
 
 /// sizeof(DS3DBUFFER) and sizeof(DS3DLISTENER), which their dwSize must be (as Wine checks).
 const DS3DBUFFER_SIZE: u32 = 64;
@@ -755,6 +743,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_QueryInterface
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirectSound3DBuffer::QueryInterface");
@@ -762,6 +751,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// ULONG ()
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirectSound3DBuffer::AddRef");
@@ -769,6 +759,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// ULONG ()
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_Release
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirectSound3DBuffer::Release");
@@ -776,6 +767,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (LPDS3DBUFFER lpDs3dBuffer)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_GetAllParameters
     #[win32_derive::dllexport]
     pub fn GetAllParameters(ctx: &mut Context, this: u32, lpDs3dBuffer: u32) -> u32 {
         note("IDirectSound3DBuffer::GetAllParameters");
@@ -790,6 +782,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (LPDWORD lpdwInsideConeAngle; LPDWORD lpdwOutsideConeAngle)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_GetConeAngles
     #[win32_derive::dllexport]
     pub fn GetConeAngles(
         ctx: &mut Context,
@@ -810,6 +803,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (D3DVECTOR* lpvOrientation)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_GetConeOrientation
     #[win32_derive::dllexport]
     pub fn GetConeOrientation(ctx: &mut Context, this: u32, lpvOrientation: u32) -> u32 {
         note("IDirectSound3DBuffer::GetConeOrientation");
@@ -824,6 +818,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (LPLONG lplConeOutsideVolume)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_GetConeOutsideVolume
     #[win32_derive::dllexport]
     pub fn GetConeOutsideVolume(ctx: &mut Context, this: u32, lplConeOutsideVolume: u32) -> u32 {
         note("IDirectSound3DBuffer::GetConeOutsideVolume");
@@ -838,6 +833,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (D3DVALUE* lpflMaxDistance)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_GetMaxDistance
     #[win32_derive::dllexport]
     pub fn GetMaxDistance(ctx: &mut Context, this: u32, lpflMaxDistance: u32) -> u32 {
         note("IDirectSound3DBuffer::GetMaxDistance");
@@ -852,6 +848,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (D3DVALUE* lpflMinDistance)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_GetMinDistance
     #[win32_derive::dllexport]
     pub fn GetMinDistance(ctx: &mut Context, this: u32, lpflMinDistance: u32) -> u32 {
         note("IDirectSound3DBuffer::GetMinDistance");
@@ -866,6 +863,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (LPDWORD lpwdMode)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_GetMode
     #[win32_derive::dllexport]
     pub fn GetMode(ctx: &mut Context, this: u32, lpwdMode: u32) -> u32 {
         note("IDirectSound3DBuffer::GetMode");
@@ -880,6 +878,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (D3DVECTOR* lpvPosition)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_GetPosition
     #[win32_derive::dllexport]
     pub fn GetPosition(ctx: &mut Context, this: u32, lpvPosition: u32) -> u32 {
         note("IDirectSound3DBuffer::GetPosition");
@@ -894,6 +893,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (D3DVECTOR* lpvVelocity)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_GetVelocity
     #[win32_derive::dllexport]
     pub fn GetVelocity(ctx: &mut Context, this: u32, lpvVelocity: u32) -> u32 {
         note("IDirectSound3DBuffer::GetVelocity");
@@ -908,6 +908,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (LPCDS3DBUFFER lpcDs3dBuffer; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_SetAllParameters
     #[win32_derive::dllexport]
     pub fn SetAllParameters(ctx: &mut Context, this: u32, lpcDs3dBuffer: u32, dwApply: u32) -> u32 {
         note("IDirectSound3DBuffer::SetAllParameters");
@@ -915,14 +916,12 @@ pub mod IDirectSound3DBuffer {
             return DSERR_INVALIDPARAM;
         }
         let new = read_params(ctx, lpcDs3dBuffer);
-        if !params_ok(&new) {
-            return DSERR_INVALIDPARAM;
-        }
         trace_3d(|| format!("buffer {:#x}: {new:?} apply {dwApply}", buffer(this)));
         set(this, dwApply, |p| *p = new)
     }
 
     /// HRESULT (DWORD dwInsideConeAngle; DWORD dwOutsideConeAngle; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_SetConeAngles
     #[win32_derive::dllexport]
     pub fn SetConeAngles(
         _ctx: &mut Context,
@@ -932,9 +931,6 @@ pub mod IDirectSound3DBuffer {
         dwApply: u32,
     ) -> u32 {
         note("IDirectSound3DBuffer::SetConeAngles");
-        if dwInsideConeAngle > MAX_CONE_ANGLE || dwOutsideConeAngle > MAX_CONE_ANGLE {
-            return DSERR_INVALIDPARAM;
-        }
         set(this, dwApply, |p| {
             p.inside_cone = dwInsideConeAngle;
             p.outside_cone = dwOutsideConeAngle;
@@ -942,6 +938,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (D3DVALUE x; D3DVALUE y; D3DVALUE z; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_SetConeOrientation
     #[win32_derive::dllexport]
     pub fn SetConeOrientation(
         _ctx: &mut Context,
@@ -956,6 +953,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (LONG lConeOutsideVolume; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_SetConeOutsideVolume
     #[win32_derive::dllexport]
     pub fn SetConeOutsideVolume(
         _ctx: &mut Context,
@@ -964,15 +962,13 @@ pub mod IDirectSound3DBuffer {
         dwApply: u32,
     ) -> u32 {
         note("IDirectSound3DBuffer::SetConeOutsideVolume");
-        if !(VOLUME_MIN..=0).contains(&(lConeOutsideVolume as i32)) {
-            return DSERR_INVALIDPARAM;
-        }
         set(this, dwApply, |p| {
             p.cone_outside_volume = lConeOutsideVolume as i32
         })
     }
 
     /// HRESULT (D3DVALUE flMaxDistance; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_SetMaxDistance
     #[win32_derive::dllexport]
     pub fn SetMaxDistance(_ctx: &mut Context, this: u32, flMaxDistance: u32, dwApply: u32) -> u32 {
         note("IDirectSound3DBuffer::SetMaxDistance");
@@ -982,6 +978,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (D3DVALUE flMinDistance; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_SetMinDistance
     #[win32_derive::dllexport]
     pub fn SetMinDistance(_ctx: &mut Context, this: u32, flMinDistance: u32, dwApply: u32) -> u32 {
         note("IDirectSound3DBuffer::SetMinDistance");
@@ -991,16 +988,15 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (DWORD dwMode; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_SetMode
     #[win32_derive::dllexport]
     pub fn SetMode(_ctx: &mut Context, this: u32, dwMode: u32, dwApply: u32) -> u32 {
         note("IDirectSound3DBuffer::SetMode");
-        if dwMode > MODE_MAX {
-            return DSERR_INVALIDPARAM;
-        }
         set(this, dwApply, |p| p.mode = dwMode)
     }
 
     /// HRESULT (D3DVALUE x; D3DVALUE y; D3DVALUE z; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_SetPosition
     #[win32_derive::dllexport]
     pub fn SetPosition(_ctx: &mut Context, this: u32, x: u32, y: u32, z: u32, dwApply: u32) -> u32 {
         note("IDirectSound3DBuffer::SetPosition");
@@ -1008,6 +1004,7 @@ pub mod IDirectSound3DBuffer {
     }
 
     /// HRESULT (D3DVALUE x; D3DVALUE y; D3DVALUE z; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_SetVelocity
     #[win32_derive::dllexport]
     pub fn SetVelocity(_ctx: &mut Context, this: u32, x: u32, y: u32, z: u32, dwApply: u32) -> u32 {
         note("IDirectSound3DBuffer::SetVelocity");
@@ -1082,6 +1079,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_QueryInterface
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
         note("IDirectSound3DListener::QueryInterface");
@@ -1092,6 +1090,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// ULONG ()
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirectSound3DListener::AddRef");
@@ -1099,6 +1098,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// ULONG ()
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_Release
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirectSound3DListener::Release");
@@ -1106,6 +1106,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT (LPDS3DLISTENER lpListener)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_GetAllParameter
     #[win32_derive::dllexport]
     pub fn GetAllParameters(ctx: &mut Context, _this: u32, lpListener: u32) -> u32 {
         note("IDirectSound3DListener::GetAllParameters");
@@ -1118,6 +1119,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT (D3DVALUE* lpflDistanceFactor)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_GetDistanceFactor
     #[win32_derive::dllexport]
     pub fn GetDistanceFactor(ctx: &mut Context, _this: u32, lpflDistanceFactor: u32) -> u32 {
         note("IDirectSound3DListener::GetDistanceFactor");
@@ -1133,6 +1135,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT (D3DVALUE* lpflDopplerFactor)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_GetDopplerFactor
     #[win32_derive::dllexport]
     pub fn GetDopplerFactor(ctx: &mut Context, _this: u32, lpflDopplerFactor: u32) -> u32 {
         note("IDirectSound3DListener::GetDopplerFactor");
@@ -1148,6 +1151,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT (D3DVECTOR* lpvOrientFront; D3DVECTOR* lpvOrientTop)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_GetOrientation
     #[win32_derive::dllexport]
     pub fn GetOrientation(
         ctx: &mut Context,
@@ -1166,6 +1170,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT (D3DVECTOR* lpvPosition)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_GetPosition
     #[win32_derive::dllexport]
     pub fn GetPosition(ctx: &mut Context, _this: u32, lpvPosition: u32) -> u32 {
         note("IDirectSound3DListener::GetPosition");
@@ -1177,6 +1182,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT (D3DVALUE* lpflRolloffFactor)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_GetRolloffFactor
     #[win32_derive::dllexport]
     pub fn GetRolloffFactor(ctx: &mut Context, _this: u32, lpflRolloffFactor: u32) -> u32 {
         note("IDirectSound3DListener::GetRolloffFactor");
@@ -1192,6 +1198,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT (D3DVECTOR* lpvVelocity)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_GetVelocity
     #[win32_derive::dllexport]
     pub fn GetVelocity(ctx: &mut Context, _this: u32, lpvVelocity: u32) -> u32 {
         note("IDirectSound3DListener::GetVelocity");
@@ -1203,24 +1210,20 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT (LPCDS3DLISTENER lpcListener; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_SetAllParameters
     #[win32_derive::dllexport]
     pub fn SetAllParameters(ctx: &mut Context, _this: u32, lpcListener: u32, dwApply: u32) -> u32 {
         note("IDirectSound3DListener::SetAllParameters");
-        if lpcListener == 0 || ctx.memory.read::<u32>(lpcListener) != DS3DLISTENER_SIZE {
+        if lpcListener == 0 {
             return DSERR_INVALIDPARAM;
         }
         let new = read_listener(ctx, lpcListener);
-        if !factor_ok(new.rolloff_factor)
-            || !factor_ok(new.doppler_factor)
-            || !(new.distance_factor > 0.0)
-        {
-            return DSERR_INVALIDPARAM;
-        }
         trace_3d(|| format!("listener: {new:?} apply {dwApply}"));
         set(dwApply, |l| *l = new)
     }
 
     /// HRESULT (D3DVALUE flDistanceFactor; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_SetDistanceFactor
     #[win32_derive::dllexport]
     pub fn SetDistanceFactor(
         _ctx: &mut Context,
@@ -1229,15 +1232,13 @@ pub mod IDirectSound3DListener {
         dwApply: u32,
     ) -> u32 {
         note("IDirectSound3DListener::SetDistanceFactor");
-        if !(f32::from_bits(flDistanceFactor) > 0.0) {
-            return DSERR_INVALIDPARAM;
-        }
         set(dwApply, |l| {
             l.distance_factor = f32::from_bits(flDistanceFactor)
         })
     }
 
     /// HRESULT (D3DVALUE flDopplerFactor; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_SetDopplerFactor
     #[win32_derive::dllexport]
     pub fn SetDopplerFactor(
         _ctx: &mut Context,
@@ -1246,15 +1247,13 @@ pub mod IDirectSound3DListener {
         dwApply: u32,
     ) -> u32 {
         note("IDirectSound3DListener::SetDopplerFactor");
-        if !factor_ok(f32::from_bits(flDopplerFactor)) {
-            return DSERR_INVALIDPARAM;
-        }
         set(dwApply, |l| {
             l.doppler_factor = f32::from_bits(flDopplerFactor)
         })
     }
 
     /// HRESULT (D3DVALUE xFront; D3DVALUE yFront; D3DVALUE zFront; D3DVALUE xTop; D3DVALUE yTop; D3DVALUE zTop; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_SetOrientation
     #[win32_derive::dllexport]
     pub fn SetOrientation(
         _ctx: &mut Context,
@@ -1268,6 +1267,14 @@ pub mod IDirectSound3DListener {
         dwApply: u32,
     ) -> u32 {
         note("IDirectSound3DListener::SetOrientation");
+        // Front and top at 0 degrees (parallel) are refused; Wine's AngleBetweenVectorsDeg is
+        // acos of the normalised dot product, so a zero vector (NaN) gets through, as there.
+        let (front, top) = (vec(xFront, yFront, zFront), vec(xTop, yTop, zTop));
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cos = dot(front, top) / (dot(front, front).sqrt() * dot(top, top).sqrt());
+        if cos.clamp(-1.0, 1.0).acos().to_degrees() == 0.0 {
+            return DSERR_INVALIDPARAM;
+        }
         set(dwApply, |l| {
             l.front = vec(xFront, yFront, zFront);
             l.top = vec(xTop, yTop, zTop);
@@ -1275,6 +1282,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT (D3DVALUE x; D3DVALUE y; D3DVALUE z; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_SetPosition
     #[win32_derive::dllexport]
     pub fn SetPosition(
         _ctx: &mut Context,
@@ -1289,6 +1297,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT (D3DVALUE flRolloffFactor; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_SetRolloffFactor
     #[win32_derive::dllexport]
     pub fn SetRolloffFactor(
         _ctx: &mut Context,
@@ -1297,15 +1306,13 @@ pub mod IDirectSound3DListener {
         dwApply: u32,
     ) -> u32 {
         note("IDirectSound3DListener::SetRolloffFactor");
-        if !factor_ok(f32::from_bits(flRolloffFactor)) {
-            return DSERR_INVALIDPARAM;
-        }
         set(dwApply, |l| {
             l.rolloff_factor = f32::from_bits(flRolloffFactor)
         })
     }
 
     /// HRESULT (D3DVALUE x; D3DVALUE y; D3DVALUE z; DWORD dwApply)
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_SetVelocity
     #[win32_derive::dllexport]
     pub fn SetVelocity(
         _ctx: &mut Context,
@@ -1320,6 +1327,7 @@ pub mod IDirectSound3DListener {
     }
 
     /// HRESULT ()
+    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_CommitDeferredSettings
     #[win32_derive::dllexport]
     pub fn CommitDeferredSettings(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectSound3DListener::CommitDeferredSettings");
