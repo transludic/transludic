@@ -1,12 +1,120 @@
 use runtime::Context;
 
+const S_OK: u32 = 0;
+const S_FALSE: u32 = 1;
+const E_INVALIDARG: u32 = 0x8007_0057;
+const CO_E_NOTINITIALIZED: u32 = 0x8004_01f0;
+const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+const APTTYPE_CURRENT: u32 = -1i32 as u32;
+const APTTYPE_STA: u32 = 0;
+const APTTYPE_MTA: u32 = 1;
+const APTTYPE_MAINSTA: u32 = 3;
+const APTTYPEQUALIFIER_NONE: u32 = 0;
+const APTTYPEQUALIFIER_IMPLICIT_MTA: u32 = 1;
+
+/// Each thread's COM apartment, as Wine's combase keeps it (tlsdata->apt and ->inits): which
+/// model the thread entered, how many times, and the process's main STA (the first STA made
+/// while there is none) and multithreaded apartment (alive while a thread is in it). No
+/// marshalling: objects are used directly from any thread, so this is bookkeeping for what
+/// CoInitializeEx and CoGetApartmentType answer.
+#[derive(Default)]
+struct Apartments {
+    /// thread id -> (multithreaded, inits)
+    threads: crate::fxhash::FxHashMap<u32, (bool, u32)>,
+    /// Threads in the multithreaded apartment.
+    mta_threads: u32,
+    /// The thread whose STA is the main one.
+    main_sta: Option<u32>,
+}
+
+impl Apartments {
+    // Wine: dlls/combase/combase.c CoInitializeEx, apartment.c enter_apartment
+    fn enter(&mut self, thread: u32, model: u32) -> u32 {
+        let mta = model & COINIT_APARTMENTTHREADED == 0;
+        match self.threads.get_mut(&thread) {
+            None => {
+                self.threads.insert(thread, (mta, 1));
+                if mta {
+                    self.mta_threads = self.mta_threads.saturating_add(1);
+                } else if self.main_sta.is_none() {
+                    self.main_sta = Some(thread);
+                }
+                S_OK
+            }
+            Some((m, _)) if *m != mta => RPC_E_CHANGED_MODE,
+            Some((_, inits)) => {
+                *inits = inits.saturating_add(1);
+                S_FALSE
+            }
+        }
+    }
+
+    // Wine: dlls/combase/combase.c CoUninitialize, apartment.c leave_apartment (a mismatched
+    // call does nothing).
+    fn leave(&mut self, thread: u32) {
+        let Some((mta, inits)) = self.threads.get_mut(&thread) else {
+            return;
+        };
+        *inits = inits.saturating_sub(1);
+        if *inits > 0 {
+            return;
+        }
+        let mta = *mta;
+        self.threads.remove(&thread);
+        if mta {
+            self.mta_threads = self.mta_threads.saturating_sub(1);
+        } else if self.main_sta == Some(thread) {
+            self.main_sta = None;
+        }
+    }
+
+    // Wine: dlls/combase/combase.c CoGetApartmentType: (result, type, qualifier). A thread
+    // outside any apartment is in the MTA implicitly while the process has one.
+    fn query(&self, thread: u32) -> (u32, u32, u32) {
+        match self.threads.get(&thread) {
+            Some((true, _)) => (S_OK, APTTYPE_MTA, APTTYPEQUALIFIER_NONE),
+            Some((false, _)) if self.main_sta == Some(thread) => {
+                (S_OK, APTTYPE_MAINSTA, APTTYPEQUALIFIER_NONE)
+            }
+            Some((false, _)) => (S_OK, APTTYPE_STA, APTTYPEQUALIFIER_NONE),
+            None if self.mta_threads > 0 => (S_OK, APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA),
+            None => (CO_E_NOTINITIALIZED, APTTYPE_CURRENT, APTTYPEQUALIFIER_NONE),
+        }
+    }
+}
+
+static APARTMENTS: std::sync::Mutex<Option<Apartments>> = std::sync::Mutex::new(None);
+
+fn apartments<R>(f: impl FnOnce(&mut Apartments) -> R) -> R {
+    let mut guard = APARTMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(Default::default))
+}
+
+/// CoInitialize: CoInitializeEx with COINIT_APARTMENTTHREADED.
+// Wine: dlls/ole32/compobj.c CoInitialize
 #[win32_derive::dllexport]
-pub fn CoInitialize(_ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
-    0 // S_OK
+pub fn CoInitialize(ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
+    apartments(|a| a.enter(ctx.thread_id, COINIT_APARTMENTTHREADED))
 }
 
 #[win32_derive::dllexport]
-pub fn CoUninitialize(_ctx: &mut Context) {}
+pub fn CoUninitialize(ctx: &mut Context) {
+    apartments(|a| a.leave(ctx.thread_id));
+}
+
+/// CoGetApartmentType: the calling thread's apartment.
+// Wine: dlls/combase/combase.c CoGetApartmentType
+#[win32_derive::dllexport]
+pub fn CoGetApartmentType(ctx: &mut Context, pAptType: u32, pAptQualifier: u32) -> u32 {
+    if pAptType == 0 || pAptQualifier == 0 {
+        return E_INVALIDARG;
+    }
+    let (hr, apt, qualifier) = apartments(|a| a.query(ctx.thread_id));
+    ctx.memory.write::<u32>(pAptType, apt);
+    ctx.memory.write::<u32>(pAptQualifier, qualifier);
+    hr
+}
 
 /// The classes CoCreateInstance makes (iids.rs names; tc --report-imports reads this).
 pub const CLASSES: &[&str] = &["CLSID_DirectSound", "CLSID_DirectSound8"];
@@ -88,9 +196,11 @@ pub fn CLSIDFromString(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("ole32!CLSIDFromString", 0x800401f3u32, a0, a1)
 }
 
+/// CoInitializeEx: enter the thread's apartment of `dwCoInit`'s model (Apartments).
+// Wine: dlls/combase/combase.c CoInitializeEx
 #[win32_derive::dllexport]
-pub fn CoInitializeEx(_ctx: &mut Context, _a0: u32, _a1: u32) -> u32 {
-    0x0
+pub fn CoInitializeEx(ctx: &mut Context, _pvReserved: u32, dwCoInit: u32) -> u32 {
+    apartments(|a| a.enter(ctx.thread_id, dwCoInit))
 }
 
 #[win32_derive::dllexport]
@@ -138,4 +248,42 @@ pub fn CoSetProxyBlanket(
     _dwCapabilities: u32,
 ) -> u32 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wine's combase tests (dlls/combase/tests/roapi.c, dlls/dsound/tests/dsound.c
+    /// check_apttype): a thread's apartment, the main STA, the implicit MTA.
+    #[test]
+    fn apartment_types() {
+        let mut a = Apartments::default();
+        assert_eq!(a.query(1), (CO_E_NOTINITIALIZED, APTTYPE_CURRENT, 0));
+        assert_eq!(a.enter(1, COINIT_APARTMENTTHREADED), S_OK);
+        assert_eq!(a.query(1), (S_OK, APTTYPE_MAINSTA, 0));
+        // A second STA isn't the main one; other threads aren't in any apartment.
+        assert_eq!(a.enter(2, COINIT_APARTMENTTHREADED), S_OK);
+        assert_eq!(a.query(2), (S_OK, APTTYPE_STA, 0));
+        assert_eq!(a.query(3), (CO_E_NOTINITIALIZED, APTTYPE_CURRENT, 0));
+        // Again: S_FALSE; another model: RPC_E_CHANGED_MODE.
+        assert_eq!(a.enter(1, COINIT_APARTMENTTHREADED), S_FALSE);
+        assert_eq!(a.enter(1, 0), RPC_E_CHANGED_MODE);
+        a.leave(1);
+        assert_eq!(a.query(1), (S_OK, APTTYPE_MAINSTA, 0));
+        a.leave(1);
+        assert_eq!(a.query(1), (CO_E_NOTINITIALIZED, APTTYPE_CURRENT, 0));
+        // An MTA makes every thread outside an apartment implicitly in it.
+        assert_eq!(a.enter(4, 0), S_OK);
+        assert_eq!(a.query(4), (S_OK, APTTYPE_MTA, 0));
+        assert_eq!(
+            a.query(3),
+            (S_OK, APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA)
+        );
+        a.leave(4);
+        assert_eq!(a.query(3), (CO_E_NOTINITIALIZED, APTTYPE_CURRENT, 0));
+        // A mismatched CoUninitialize does nothing.
+        a.leave(5);
+        assert_eq!(a.query(2), (S_OK, APTTYPE_STA, 0));
+    }
 }
