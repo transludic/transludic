@@ -517,7 +517,9 @@ impl Input {
             self.async_pressed[vkey as usize] = true;
         } else {
             *state &= !KEY_DOWN;
-            self.async_released[vkey as usize] = now;
+            if let Some(released) = self.async_released.get_mut(vkey as usize) {
+                *released = now;
+            }
         }
     }
 
@@ -536,10 +538,14 @@ impl Input {
     /// The latch lasts ASYNC_LATCH_MS after the release, so a key tapped long ago on a screen
     /// that never asked about it doesn't read as down later.
     pub fn async_key_state(&mut self, vkey: u8, now: u32) -> u16 {
-        let pressed = std::mem::take(&mut self.async_pressed[vkey as usize]);
-        let down = self.keys[vkey as usize] & KEY_DOWN != 0;
-        let latched =
-            pressed && now.wrapping_sub(self.async_released[vkey as usize]) <= ASYNC_LATCH_MS;
+        let i = vkey as usize;
+        let pressed = self.async_pressed.get_mut(i).is_some_and(std::mem::take);
+        let down = self.keys.get(i).is_some_and(|k| k & KEY_DOWN != 0);
+        let latched = pressed
+            && self
+                .async_released
+                .get(i)
+                .is_some_and(|&t| now.wrapping_sub(t) <= ASYNC_LATCH_MS);
         (if down || latched { 0x8000 } else { 0 }) | pressed as u16
     }
 
@@ -560,7 +566,9 @@ impl Input {
         }
         self.dik[dik as usize] = if down { KEY_DOWN } else { 0 };
         if down {
-            self.dik_presses[dik as usize] = self.dik_presses[dik as usize].wrapping_add(1);
+            if let Some(presses) = self.dik_presses.get_mut(dik as usize) {
+                *presses = presses.wrapping_add(1);
+            }
         }
         let sequence = self.next_sequence();
         self.keyboard_buffer.push(DeviceEvent {

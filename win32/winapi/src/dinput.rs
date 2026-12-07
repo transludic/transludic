@@ -686,8 +686,9 @@ pub mod IDirectInputDevice {
                     Some(device) => device.latch.read(&input),
                     None => *input.dik_state(),
                 };
-                let keys = len.min(256);
-                buf[..keys].copy_from_slice(&state[..keys]);
+                for (byte, key) in buf.iter_mut().zip(state.iter()) {
+                    *byte = *key;
+                }
             }
             DeviceKind::Mouse => {
                 let ((dx, dy), buttons) = input.mouse.take_state();
