@@ -528,7 +528,8 @@ pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height:
     set(&mut r, 173, 1); // NORMALDEGREE linear
     set(&mut r, 178, f(1.0)); // MINTESSELLATIONLEVEL
     set(&mut r, 179, f(1.0)); // MAXTESSELLATIONLEVEL
-    set(&mut r, 183, f(1.0)); // ADAPTIVETESS_W
+    // Wine: wined3d/stateblock.c init_default_render_states: ADAPTIVETESS_Z 1.0, X, Y and W 0.
+    set(&mut r, 182, f(1.0)); // ADAPTIVETESS_Z
     for k in 186..=188 {
         set(&mut r, k, 1); // CCW_STENCIL ops keep
     }
