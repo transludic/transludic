@@ -6,7 +6,8 @@
 //! Front ends describe draws in WebGPU terms: buffers, pipelines, bind groups, vertex ranges.
 
 use super::rec::{H, Kind as K, Op, Rec};
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxBuildHasher, FxHashMap as HashMap};
+type HashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 use std::fmt::Write;
 
 /// Bytes of the frame's constant blocks, headers and scratch data: past these a draw submits
@@ -193,8 +194,8 @@ impl Core {
             scratch: Vec::new(),
             last_vs: (Vec::new(), u32::MAX),
             last_ps: (Vec::new(), u32::MAX),
-            layouts: HashMap::new(),
-            bind_groups: HashMap::new(),
+            layouts: HashMap::default(),
+            bind_groups: HashMap::default(),
             cur: Cur::default(),
             warned: Default::default(),
             stats: host::env_var("THESEUS_D3D9_STATS").map(|_| Stats {
@@ -204,10 +205,10 @@ impl Core {
             merge: host::env_var("THESEUS_D3D9_MERGE").is_some_and(|v| v == "1"),
             run: None,
             last_run: None,
-            drawn: HashMap::new(),
-            used_tex: HashSet::new(),
+            drawn: HashMap::default(),
+            used_tex: HashSet::default(),
             texarray: host::env_var("THESEUS_D3D9_TEXARRAY").is_some_and(|v| v == "1"),
-            arrays: HashMap::new(),
+            arrays: HashMap::default(),
             array_bytes: (0, 0),
         }
     }
