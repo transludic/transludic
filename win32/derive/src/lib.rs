@@ -291,6 +291,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 ::winapi::bot::note_return(ctx.thread_id);
             }
             ctx.cpu.regs.esp += #pop32;
+            ::winapi::ucsnap(ctx, return_addr);
             ctx.indirect32(return_addr)
         }
 

@@ -241,6 +241,8 @@ pub fn run(
     {
         #[cfg(target_os = "linux")]
         crate::hookbench::install();
+        #[cfg(target_os = "linux")]
+        crate::ucdiff::install_snap();
         // THESEUS_EXIT_AFTER=<seconds>: exit normally after that long (atexit handlers run, e.g.
         // the one writing a PGO profile, which a timeout's signal would skip).
         if let Some(secs) = std::env::var("THESEUS_EXIT_AFTER")
@@ -349,6 +351,11 @@ pub fn run(
         let bases: Vec<u32> = all.iter().map(|m| m.base).collect();
         kernel32::init_static_tls(&mut ctx, &bases);
         kernel32::run_tls_callbacks(&mut ctx, 1); // DLL_PROCESS_ATTACH
+    }
+    // THESEUS_UCDIFF: the per-function differential test instead of the program (ucdiff.rs).
+    #[cfg(target_os = "linux")]
+    if crate::ucdiff::active() {
+        crate::ucdiff::run(&mut ctx);
     }
 
     // The exe's own imports load before it runs, as the Windows loader would do.
