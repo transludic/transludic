@@ -8,7 +8,7 @@
 // (precache), in case the service worker didn't see them load (the first visit on a server that
 // isolates the page itself, before the worker took control).
 
-import { EXE_BASE, HOSTED, SHIP_RA, SHIP_UT, WASM_BASE } from "./config.js";
+import { exeBase, HOSTED, SHIP_RA, SHIP_UT, wasmBase } from "./config.js";
 
 /** The Cache API cache sw.js keeps, shared with precache (keep the name in step). */
 export const CACHE = "theseus-offline-v1";
@@ -109,6 +109,8 @@ export async function precache(name: string, index: string | undefined): Promise
   }
   // The program's module and wasm: beside the worker on the dev server, where a hosted build's
   // config says otherwise (worker.ts).
+  // (The variant this page runs, config.ts setVariant: a coverage build's own glue and wasm.)
+  const [EXE_BASE, WASM_BASE] = [exeBase(), wasmBase()];
   urls.add(new URL(EXE_BASE ? `${EXE_BASE}${name}/${name}.js` : `./exe/${name}/${name}.js`, document.baseURI).href);
   urls.add(new URL(WASM_BASE ? `${WASM_BASE}${name}_bg.wasm` : `./exe/${name}/${name}_bg.wasm`, document.baseURI).href);
   if (index) urls.add(new URL(index, location.href).href);

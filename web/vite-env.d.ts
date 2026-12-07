@@ -12,6 +12,14 @@ interface ImportMetaEnv {
   readonly VITE_THESEUS_SHIP_DUKE?: string;
   readonly VITE_THESEUS_SHIP_SC?: string;
   readonly VITE_THESEUS_RELATIVE?: string;
+  readonly VITE_THESEUS_BUILD?: string;
+  readonly VITE_THESEUS_TELEMETRY_URL?: string;
+  readonly VITE_THESEUS_TELEMETRY_FRAMES?: string;
+  readonly VITE_THESEUS_COV_GAMES?: string;
+  readonly VITE_THESEUS_COV_PERCENT?: string;
+  readonly VITE_THESEUS_COV_BUILD?: string;
+  readonly VITE_THESEUS_COV_EXE?: string;
+  readonly VITE_THESEUS_COV_WASM?: string;
 }
 interface ImportMeta {
   readonly env: ImportMetaEnv;
