@@ -236,6 +236,8 @@ pub fn int21(ctx: &mut Context) -> Option<runtime::Cont> {
         0x4c => {
             let code = ctx.cpu.regs.get_al();
             trace!("exit", code);
+            #[cfg(target_family = "wasm")]
+            crate::flat::report_exit(code);
             std::process::exit(code as i32);
         }
         // get psp segment

@@ -18,6 +18,7 @@ import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./sc
 import { Presenter } from "./present.js";
 import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, WASM_BASE } from "./config.js";
 import { StartScreen } from "./start.js";
+import { showEnded } from "./ended.js";
 import * as load from "./loading.js";
 import { diag, installDiag } from "./diag.js";
 import { Pause } from "./lifecycle.js";
@@ -837,6 +838,15 @@ class Host implements exe.WasmHost {
     // others waiting for good.
     if (kind === "exit" || (kind === "fail" && !/"kind":"fatal"/.test(json))) this.endThreads();
     if (kind === "exit") this.wakeLock?.release();
+    // Over its last frame, a message that it ended, with a reload (ended.ts). (The program's own
+    // fatal error box is on screen already; its exit follows when it's closed.)
+    if (kind === "exit" || /"kind":"exit"/.test(json)) {
+      this.wakeLock?.release();
+      showEnded(true);
+    } else if (kind === "fail" && !/"kind":"fatal"/.test(json)) {
+      // (A DOS program built before the dos crate reported its exit ends in a panic that says so.)
+      showEnded(this.exitPanic, json);
+    }
   }
 
   /** The screen stays on while the program runs (wakelock.ts). */
@@ -899,10 +909,13 @@ class Host implements exe.WasmHost {
   /** An error in the worker (worker.ts): a panic's message, the trap that ended the program. */
   worker_error(text: string): void {
     diag("worker error", text.slice(0, 4000));
+    if (/program exited with code \d+/.test(text)) this.exitPanic = true;
     // The first few: a program that logs errors in a loop would flood the telemetry.
     if (this.workerErrors++ < 20) this.telemetry?.error(`worker: ${text.slice(0, 4000)}`);
   }
   private workerErrors = 0;
+  /** The program's panic was the dos crate's exit (an older build's: newer ones report "exit"). */
+  private exitPanic = false;
   /** A hosted build's start screen shows the failure (a THESEUS_FAIL report) of a program that
    * hasn't drawn its first frame yet. */
   onWorkerError: ((text: string) => void) | undefined;
@@ -1796,6 +1809,7 @@ async function main() {
   worker.onerror = (e) => {
     diag("worker.onerror", { msg: e.message, at: `${e.filename}:${e.lineno}` });
     host.endThreads();
+    showEnded(false, `worker: ${e.message}`);
     console.error(`worker: ${e.message}`);
     telemetry?.error(`worker: ${e.message}`, { at: `${e.filename}:${e.lineno}` });
   };
