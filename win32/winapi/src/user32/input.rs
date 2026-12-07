@@ -79,9 +79,9 @@ pub struct Mouse {
     /// The program has a DirectInput mouse acquired (dinput Acquire/Unacquire): it may draw its
     /// cursor from the relative motion GetDeviceState reports (Hitman: Blood Money).
     pub dinput: bool,
-    /// Motion closed off for separate GetDeviceState reads (`segment`), oldest first; the
-    /// open motion is dx/dy.
-    segments: std::collections::VecDeque<(i32, i32)>,
+    /// GetDeviceState reads queued ahead of the open motion (dx/dy), oldest first: motion closed
+    /// off for a read of its own (`segment`), and button reports (`buttons_first`).
+    segments: std::collections::VecDeque<Read>,
     /// The buttons GetDeviceState last reported, reported again while motion that was queued
     /// before them is still to come (`take_state`).
     reported: [u8; MOUSE_BUTTONS],
@@ -91,6 +91,15 @@ pub struct Mouse {
     /// The read after the last segment reports the buttons held back too: the cursor rests
     /// over its target for a read before a click (menus act on what the cursor hovered).
     settle: bool,
+}
+
+/// A GetDeviceState read queued in Mouse::segments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Read {
+    /// This motion, with the buttons as last reported.
+    Motion((i32, i32)),
+    /// No motion, with these buttons (from then on the buttons reported).
+    Buttons([u8; MOUSE_BUTTONS]),
 }
 
 impl Default for Mouse {
@@ -118,8 +127,11 @@ impl Mouse {
     /// Consume the accumulated relative motion, as a read of a relative-axis
     /// device does.
     pub fn take_motion(&mut self) -> (i32, i32) {
-        if let Some(motion) = self.segments.pop_front() {
-            return motion;
+        while let Some(read) = self.segments.pop_front() {
+            match read {
+                Read::Motion(motion) => return motion,
+                Read::Buttons(b) => self.reported = b,
+            }
         }
         let motion = (self.dx, self.dy);
         self.dx = 0;
@@ -131,9 +143,17 @@ impl Mouse {
     /// queued before a button change is still to come, the buttons stay as last reported, so a
     /// tap clicks where its motion ends, not where a segment leaves the cursor.
     pub fn take_state(&mut self) -> ((i32, i32), [u8; MOUSE_BUTTONS]) {
-        if let Some(motion) = self.segments.pop_front() {
-            self.settle = true;
-            return (motion, self.reported);
+        match self.segments.pop_front() {
+            Some(Read::Motion(motion)) => {
+                self.settle = true;
+                return (motion, self.reported);
+            }
+            Some(Read::Buttons(b)) => {
+                self.settle = false;
+                self.reported = b;
+                return ((0, 0), b);
+            }
+            None => {}
         }
         if std::mem::take(&mut self.settle) {
             return (self.take_motion(), self.reported);
@@ -149,10 +169,45 @@ impl Mouse {
     /// at the next read.
     pub fn segment(&mut self) {
         if (self.dx, self.dy) != (0, 0) {
-            self.segments.push_back((self.dx, self.dy));
+            self.segments.push_back(Read::Motion((self.dx, self.dy)));
             self.dx = 0;
             self.dy = 0;
         }
+    }
+
+    /// New motion is coming: if reads are still queued (a MouseTo's way to its target, see
+    /// MessageQueue::cursor_to) and a button changed since, the program reads the change before
+    /// the new motion: the cursor rests over the target for a read, then the press, then the
+    /// release if it came too, each a read of its own. Otherwise the click would be reported
+    /// with (or after) the new motion, wherever that takes the cursor: a touch's tap, then the
+    /// cursor parked in the corner (web/host.ts park) before a slow program read the click.
+    fn buttons_first(&mut self) {
+        if self.segments.is_empty() && !self.settle {
+            return;
+        }
+        let expected = self
+            .segments
+            .iter()
+            .rev()
+            .find_map(|r| match r {
+                Read::Buttons(b) => Some(*b),
+                Read::Motion(_) => None,
+            })
+            .unwrap_or(self.reported);
+        let mut seen = self.buttons;
+        for i in 0..MOUSE_BUTTONS {
+            seen[i] |= self.pressed[i];
+        }
+        if seen == expected && self.buttons == expected {
+            return;
+        }
+        self.segment();
+        self.segments.push_back(Read::Motion((0, 0)));
+        self.segments.push_back(Read::Buttons(seen));
+        if self.buttons != seen {
+            self.segments.push_back(Read::Buttons(self.buttons));
+        }
+        self.pressed = [0; MOUSE_BUTTONS];
     }
 
     /// The buttons held, as host::MouseButton.
@@ -438,6 +493,9 @@ impl Input {
     pub fn move_to(&mut self, x: i32, y: i32) {
         if self.mouse.have_position {
             let (dx, dy) = (x - self.mouse.x, y - self.mouse.y);
+            if (dx, dy) != (0, 0) {
+                self.mouse.buttons_first();
+            }
             for (ofs, delta) in [(MOUSE_AXIS_X, dx), (MOUSE_AXIS_Y, dy)] {
                 if delta == 0 {
                     continue;
@@ -464,6 +522,9 @@ impl Input {
     pub fn motion_beyond(&mut self, dx: i32, dy: i32) {
         if !self.mouse.have_position {
             return;
+        }
+        if (dx, dy) != (0, 0) {
+            self.mouse.buttons_first();
         }
         for (ofs, delta) in [(MOUSE_AXIS_X, dx), (MOUSE_AXIS_Y, dy)] {
             if delta == 0 {
@@ -750,4 +811,56 @@ pub fn GetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
 #[win32_derive::dllexport]
 pub fn MapVirtualKeyW(ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
     MapVirtualKeyA(ctx, uCode, uMapType)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tap (a MouseTo's way in segments, then a click), then the cursor parked elsewhere
+    /// before the program read any of it: the click is read where the tap was, the park's
+    /// motion only after.
+    #[test]
+    fn click_read_before_later_motion() {
+        let mut m = Mouse::default();
+        m.dx = 30;
+        m.segment();
+        m.dx = 10;
+        m.segment();
+        // The click: press and release, both before the program's next read.
+        m.buttons[0] = KEY_DOWN;
+        m.pressed[0] = KEY_DOWN;
+        m.buttons[0] = 0;
+        // The park's motion.
+        m.buttons_first();
+        m.dx += 500;
+        let reads: Vec<_> = (0..6).map(|_| m.take_state()).collect();
+        let up = [0; MOUSE_BUTTONS];
+        let mut down = up;
+        down[0] = KEY_DOWN;
+        assert_eq!(
+            reads,
+            [
+                ((30, 0), up),
+                ((10, 0), up),
+                ((0, 0), up),   // rests over the target
+                ((0, 0), down), // the press
+                ((0, 0), up),   // the release
+                ((500, 0), up), // then the park
+            ]
+        );
+    }
+
+    /// With no MouseTo under way (pointer lock), motion and buttons are read together as before.
+    #[test]
+    fn no_reads_queued_no_change() {
+        let mut m = Mouse::default();
+        m.buttons[0] = KEY_DOWN;
+        m.pressed[0] = KEY_DOWN;
+        m.buttons_first();
+        m.dx += 7;
+        let mut down = [0; MOUSE_BUTTONS];
+        down[0] = KEY_DOWN;
+        assert_eq!(m.take_state(), ((7, 0), down));
+    }
 }

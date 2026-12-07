@@ -282,15 +282,17 @@ class MessageQueue implements PadSink {
         this.disarm(tap);
         if (tap.held) {
           this.touch(() => this.touchButton(false), 0);
-          if (this.tapSelect && this.touchLook === undefined) this.park();
         } else if (!tap.moved || tap.hover) {
           // A tap: a click where the cursor already is, down and up a frame or more apart.
           this.touch(() => this.touchButton(true, button), 0);
           this.touch(() => this.touchButton(false, button), TOUCH_STEP_MS, true);
-          if (this.tapSelect && this.touchLook === undefined) this.park();
         } else {
+          // (A finger that moved (tapSelect: no drag) clicks nothing, but its touch put the
+          // cursor under it: parked too.)
+          if (this.tapSelect && this.touchLook === undefined) this.park();
           return;
         }
+        if (this.tapSelect && this.touchLook === undefined) this.park();
         // After the click or drag has gone to the game (one-shot modifiers let go then).
         if (this.onTouchClick) this.touch(() => this.onTouchClick?.());
         return;
@@ -343,16 +345,17 @@ class MessageQueue implements PadSink {
   /** When a mouse button last went down (performance.now()). */
   private mouseDownAt = 0;
 
-  /** Put the game's cursor at canvas pixel (x, y): user32 drives a cursor the game draws itself
-   * there (host::Message::MouseTo); `home` re-finds it first. */
-  /** The game's cursor to the bottom-right corner (tapSelect), a few of its reads after the click
-   * so the click is taken where the tap was. */
+  /** The game's cursor to the bottom-right corner (tapSelect), after the tap's click. Not on a
+   * timer: user32 (MessageQueue::cursor_to) holds the move back until the program has read the
+   * click where the tap was, however slowly it reads (an iPad at 10 fps). */
   private park() {
     this.touch(() => {
       const [w, h] = this.canvas ? gameSize(this.canvas) : [640, 480];
       this.pointerTo(w - 1, h - 1, false);
-    }, 200);
+    }, 0);
   }
+  /** Put the game's cursor at canvas pixel (x, y): user32 drives a cursor the game draws itself
+   * there (host::Message::MouseTo); `home` re-finds it first. */
   private pointerTo(x: number, y: number, home: boolean) {
     this.enqueue(new CustomEvent("pointerto", { detail: [x, y, home ? 1 : 0] }));
   }
