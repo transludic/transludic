@@ -74,6 +74,24 @@ impl Turn {
 /// The first thread holds ticket 0.
 static TURN: Mutex<Turn> = Mutex::new(Turn::new());
 static PASSED: Condvar = Condvar::new();
+/// Every builtin's wrapper (win32-derive's dllexport) enters winapi through `enter`, the guard
+/// living until the builtin returns: where the parallel-threads prototype (branch `parallel`,
+/// deusex-web threads/PARALLEL.md, THESEUS_THREADS=parallel) takes its winapi lock. Here, with
+/// turns only, a guard that does nothing.
+#[must_use]
+pub struct Enter;
+
+/// `name`: the builtin's (the prototype's per-builtin lock statistics).
+#[inline(always)]
+pub fn enter(_name: &'static str) -> Enter {
+    Enter
+}
+
+impl Drop for Enter {
+    #[inline(always)]
+    fn drop(&mut self) {}
+}
+
 /// Threads started besides the first: without any, nothing needs handing over.
 static OTHERS: AtomicU32 = AtomicU32::new(0);
 /// Threads waiting for their turn (ready to run).
