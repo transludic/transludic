@@ -34,6 +34,8 @@
 
 mod d3d;
 mod ddraw;
+#[cfg(test)]
+mod edge_tests;
 
 pub use d3d::*;
 pub use ddraw::*;
@@ -147,6 +149,32 @@ pub struct Surf {
     pub gamma: u32,
     /// The IDirectDrawPalette attached (8-bit surfaces).
     pub palette: u32,
+    /// The interfaces it was handed out as (IFACE_V1, IFACE_V4): this one object serves both,
+    /// and their GetCaps differ in size (see IDirectDrawSurface4::GetCaps).
+    pub ifaces: u8,
+}
+
+/// Surf::ifaces: handed out as an IDirectDrawSurface (DDSCAPS, 4 bytes).
+pub const IFACE_V1: u8 = 1;
+/// Surf::ifaces: handed out as an IDirectDrawSurface4 (DDSCAPS2, 16 bytes).
+pub const IFACE_V4: u8 = 2;
+
+/// Record that `this` (and the surfaces attached to it: a flipping chain, mip levels) was
+/// handed out as interface `iface` (IFACE_V1 or IFACE_V4).
+pub fn note_iface(this: u32, iface: u8) {
+    if iface == 0 {
+        return;
+    }
+    let mut st = lock();
+    let mut todo = vec![this];
+    while let Some(s) = todo.pop() {
+        if let Some(x) = st.surfaces.get_mut(&s) {
+            if x.ifaces & iface != iface {
+                x.ifaces |= iface;
+                todo.extend(x.attached.iter().copied());
+            }
+        }
+    }
 }
 
 /// A viewport (IDirect3DViewport3): D3DVIEWPORT2's fields, and the background color.
@@ -1053,12 +1081,7 @@ pub fn blt(
                 from_argb(d.format, to_argb(s.format, v))
             };
             let at = ddata + dy as u32 * dpitch + dx as u32 * dbpp;
-            match dbpp {
-                1 => ctx.memory.write::<u8>(at, v as u8),
-                2 => ctx.memory.write::<u16>(at, v as u16),
-                3 => ctx.memory[at..][..3].copy_from_slice(&v.to_le_bytes()[..3]),
-                _ => ctx.memory.write::<u32>(at, v),
-            }
+            put_pixel(ctx, at, dbpp, v);
         }
     }
     mark_written(dst);
@@ -1073,6 +1096,17 @@ pub fn from_argb(format: u32, c: u32) -> u32 {
         fmt::X1R5G5B5 | fmt::A1R5G5B5 => (a >> 7) << 15 | (r >> 3) << 10 | (g >> 3) << 5 | b >> 3,
         fmt::A4R4G4B4 | fmt::X4R4G4B4 => (a >> 4) << 12 | (r >> 4) << 8 | (g >> 4) << 4 | b >> 4,
         _ => c,
+    }
+}
+
+/// Write one pixel of `bpp` bytes (1 to 4) at `at`: only its own bytes, so a 24-bit pixel at the
+/// end of a row or of the surface doesn't touch the byte after it.
+fn put_pixel(ctx: &mut Context, at: u32, bpp: u32, v: u32) {
+    match bpp {
+        1 => ctx.memory.write::<u8>(at, v as u8),
+        2 => ctx.memory.write::<u16>(at, v as u16),
+        3 => ctx.memory[at..][..3].copy_from_slice(&v.to_le_bytes()[..3]),
+        _ => ctx.memory.write::<u32>(at, v),
     }
 }
 
@@ -1094,12 +1128,7 @@ fn fill(ctx: &mut Context, this: u32, r: [i32; 4], color: u32) -> u32 {
     let bpp = d3d9::format_block(s.format).1;
     for y in r[1].max(0) as u32..(r[3].max(0) as u32).min(s.height) {
         for x in r[0].max(0) as u32..(r[2].max(0) as u32).min(s.width) {
-            let at = data + y * pitch + x * bpp;
-            match bpp {
-                1 => ctx.memory.write::<u8>(at, color as u8),
-                2 => ctx.memory.write::<u16>(at, color as u16),
-                _ => ctx.memory.write::<u32>(at, color),
-            }
+            put_pixel(ctx, data + y * pitch + x * bpp, bpp, color);
         }
     }
     mark_written(this);

@@ -187,8 +187,8 @@ win32flags! {
         // const NOCOMPACT   = 0x0010;
         // const NODISCARD   = 0x0020;
         const ZEROINIT    = 0x0040;
-        // const MODIFY      = 0x0080;
-        // const DISCARDABLE = 0x0100;
+        const MODIFY      = 0x0080;
+        const DISCARDABLE = 0x0100;
         // const NOT_BANKED  = 0x1000;
         // const SHARE       = 0x2000;
         // const DDESHARE    = 0x2000;
@@ -215,8 +215,26 @@ pub fn GlobalFree(ctx: &mut Context, hMem: Ptr<()>) -> u32 {
 }
 
 /// GlobalReAlloc: memory is fixed (GlobalAlloc), so the block moves as HeapReAlloc's would.
+/// As Wine's LocalReAlloc: GMEM_MODIFY changes only the block's flags (none are kept here) and
+/// returns the handle as it is; GMEM_DISCARDABLE without it is ERROR_INVALID_PARAMETER; a null
+/// handle is ERROR_INVALID_HANDLE. Wine reallocates a fixed block in place unless
+/// GMEM_MOVEABLE is given; here every block is fixed (moveable ones too, see GlobalAlloc), so a
+/// block may move either way.
 #[win32_derive::dllexport]
 pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -> u32 {
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    if hMem == 0 {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if uFlags.contains(GMEM::MODIFY) {
+        return hMem;
+    }
+    if uFlags.contains(GMEM::DISCARDABLE) {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let flags = if uFlags.contains(GMEM::ZEROINIT) {
         HEAP_FLAGS::ZERO_MEMORY
     } else {
@@ -252,6 +270,38 @@ mod tests {
         let mut m = runtime::Memory::leak_new(0x2000);
         m.null_page = false;
         m
+    }
+
+    /// GlobalReAlloc: GMEM_MODIFY returns the handle and leaves the block (its size and
+    /// contents) as it was; a null handle fails with ERROR_INVALID_HANDLE instead of reading the
+    /// block header at address -4; GMEM_DISCARDABLE alone is ERROR_INVALID_PARAMETER.
+    #[test]
+    fn global_realloc_modify_and_null() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::global_realloc_modify_and_null"),
+            || {
+                let mut ctx = crate::test_util::context();
+                kernel32::init_state(0, 0..0);
+                kernel32::lock().process_heap = Heap::new(0x9000, 0x2000);
+                let a = GlobalAlloc(&mut ctx, GMEM::empty(), 0x20);
+                assert_ne!(a, 0);
+                ctx.memory[a..][..0x20].fill(0x5a);
+                let modify = GMEM::MODIFY | GMEM::MOVEABLE;
+                assert_eq!(GlobalReAlloc(&mut ctx, a, 0x400, modify), a);
+                assert_eq!(kernel32::lock().process_heap.size(&mut ctx.memory, a), 0x20);
+                assert!(ctx.memory[a..][..0x20].iter().all(|&b| b == 0x5a));
+
+                kernel32::set_last_error(0);
+                assert_eq!(GlobalReAlloc(&mut ctx, 0, 0x40, GMEM::MOVEABLE), 0);
+                assert_eq!(kernel32::last_error(), 6);
+                assert_eq!(GlobalReAlloc(&mut ctx, a, 0x40, GMEM::DISCARDABLE), 0);
+                assert_eq!(kernel32::last_error(), 87);
+
+                let b = GlobalReAlloc(&mut ctx, a, 0x40, GMEM::MOVEABLE);
+                assert_ne!(b, 0);
+                assert!(ctx.memory[b..][..0x20].iter().all(|&x| x == 0x5a));
+            },
+        );
     }
 
     /// A full heap (one that can't grow) makes HeapAlloc and HeapReAlloc return NULL with
