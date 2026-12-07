@@ -45,6 +45,9 @@ struct Env {
     stubs: HashMap<u32, (u32, bool, u32)>,
     /// block start -> the function groups (tc's split chunks share one) it is a block of
     groups: HashMap<u32, Vec<u32>>,
+    /// The groups that make calls (funcs.map's F lines): a leaf can fall or jump into another
+    /// function, which then runs as part of the case (difftest.py on_block does the same).
+    calls: std::collections::HashSet<u32>,
     /// funcs.map's `x` lines: return address -> the x87 depth change the plan assumes.
     x87_sites: HashMap<u32, i32>,
     /// The builtins' addresses, in the program's table order (index = stub number).
@@ -347,6 +350,8 @@ fn run_case(ctx: &mut Context, c: &Case, fd: i32, guest_len: usize) {
     ctx.cpu.flags = runtime::Flags::from_bits_retain(c.eflags);
     let f = &mut ctx.cpu.fpu;
     *f = Default::default();
+    // Status 0, as after fninit (the reference's prelude); the runtime starts with C3 set.
+    f.cc = 0;
     f.control = c.cw;
     for &v in c.fpu.iter().rev() {
         f.push(f64::from_bits(v));
@@ -442,6 +447,29 @@ fn prepare(ctx: &mut Context) {
 
 /// Translated code or a builtin: where a call or return may go. Anything else ends a case as
 /// `escape` (both sides stop there: a return to a garbage address after a stub's guess).
+/// Whether the return address on the stack follows a call (direct to `a`, or indirect): the
+/// depth bound refused a call, rather than code jumping to `a`.
+fn called(ctx: &Context, a: u32) -> bool {
+    let esp = ctx.cpu.regs.esp as usize;
+    let mem = &ctx.memory.bytes;
+    if esp + 4 > mem.len() {
+        return false;
+    }
+    let ret = u32::from_le_bytes(mem[esp..esp + 4].try_into().unwrap()) as usize;
+    if ret < 7 || ret > mem.len() {
+        return false;
+    }
+    let b = |k: usize| mem[ret - k];
+    let direct = b(5) == 0xe8
+        && (ret as u32).wrapping_add(u32::from_le_bytes(mem[ret - 4..ret].try_into().unwrap()))
+            == a;
+    // ff /2 with a modrm and 0, 1, 4 or 5 bytes after it (sib, disp8, disp32).
+    let indirect = [2usize, 3, 4, 6, 7]
+        .iter()
+        .any(|&k| b(k) == 0xff && (b(k - 1) >> 3) & 7 == 2);
+    direct || indirect
+}
+
 fn is_code(ctx: &Context, a: u32) -> bool {
     ctx.find_func_raw(a).is_some() || env().builtins.contains(&a)
 }
@@ -451,6 +479,8 @@ fn run_from(ctx: &mut Context, pc: u32, group: u32) -> String {
     let e = env();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut pc = pc;
+        let mut cur = group;
+        let group_of = |a: u32| e.groups.get(&a).and_then(|g| g.first().copied());
         for _ in 0..100_000 {
             ctx.depth = 1;
             let a = ctx.dispatch(pc);
@@ -459,11 +489,31 @@ fn run_from(ctx: &mut Context, pc: u32, group: u32) -> String {
             }
             // Another chunk of the function continues it; its own entry is a (recursive) call
             // the depth bound refused.
-            let internal = a != group && e.groups.get(&a).is_some_and(|g| g.contains(&group));
+            let internal = a != cur && e.groups.get(&a).is_some_and(|g| g.contains(&cur));
             if !internal && !is_code(ctx, a) {
                 return format!("escape {a:x}");
             }
-            pc = if internal { a } else { stub(ctx, a, true) };
+            if internal {
+                pc = a;
+                continue;
+            }
+            // A leaf going on into another function by a jump or by falling through (not a
+            // call): that function is now the one under test.
+            if !e.calls.contains(&cur) && !called(ctx, a) {
+                if let Some(g) = group_of(a) {
+                    cur = g;
+                    pc = a;
+                    continue;
+                }
+            }
+            let ret = ctx.memory.read::<u32>(ctx.cpu.regs.esp);
+            // A call from code a leaf fell into: that code's function goes on after it.
+            if !e.calls.contains(&cur) {
+                if let Some(g) = group_of(ret) {
+                    cur = g;
+                }
+            }
+            pc = stub(ctx, a, true);
             if pc == MARK {
                 return "ok".to_string();
             }
@@ -628,13 +678,19 @@ fn load_env(dir: &str, ctx: &Context, stub_heap: u32) -> Env {
         }
     }
     let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut calls = std::collections::HashSet::new();
     let mut x87_sites = HashMap::new();
     if let Ok(t) = std::fs::read_to_string(format!("{dir}/funcs.map")) {
         let mut group = 0;
         for l in t.lines() {
             let w: Vec<&str> = l.split_whitespace().collect();
             match w.first().copied() {
-                Some("F") => group = hex(w[2]) as u32,
+                Some("F") => {
+                    group = hex(w[2]) as u32;
+                    if w.get(5) == Some(&"1") {
+                        calls.insert(group);
+                    }
+                }
                 Some("x") if w.len() >= 3 => {
                     x87_sites.insert(hex(w[1]) as u32, w[2].parse().unwrap_or(0));
                 }
@@ -660,6 +716,7 @@ fn load_env(dir: &str, ctx: &Context, stub_heap: u32) -> Env {
     Env {
         stubs,
         groups,
+        calls,
         x87_sites,
         builtins,
         stub_heap,
