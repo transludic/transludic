@@ -86,8 +86,15 @@ struct MMIOINFO {
 struct File {
     data: Vec<u8>,
     pos: usize,
-    /// Guest-side copy of `data`, allocated on first direct-buffer access.
+    /// The file's bytes in guest memory, for direct-buffer access (mmioGetInfo): a copy of
+    /// `data` made on first use, or a memory file's own buffer (see `owned`).
     buffer: u32,
+    /// `buffer` is our copy, freed at mmioClose. A memory file's buffer is the caller's: as on
+    /// Windows, mmioGetInfo points into it, and pointers taken from it stay valid after the
+    /// close (the Dark Engine keeps pchNext at a sound's 'data' chunk as the sound's samples;
+    /// in a copy, the next sound's header parse overwrote them, and the menu's looping ambience
+    /// played the other file's bytes as bursts of static).
+    owned: bool,
 }
 
 impl File {
@@ -127,6 +134,7 @@ fn ensure_buffer(ctx: &mut Context, hmmio: u32) -> Option<(u32, u32, u32)> {
     let file = mmio.files.get_mut(&hmmio)?;
     ctx.memory[addr..][..file.data.len()].copy_from_slice(&file.data);
     file.buffer = addr;
+    file.owned = true;
     Some((addr, pos, len))
 }
 
@@ -144,14 +152,16 @@ pub fn mciSendCommandA(
 
 #[win32_derive::dllexport]
 pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, _dwOpenFlags: u32) -> u32 {
+    let mut buffer = 0;
     let data = if szFilename == 0 {
         // A memory file: MMIOINFO's fccIOProc is FOURCC_MEM and pchBuffer/cchBuffer the data
         // (the Dark Engine parses its sounds' WAVE headers this way, from resource memory).
-        // Read only: the data is copied.
+        // Read only: reads take a copy of the data; direct access is to the caller's buffer.
         const FOURCC_MEM: u32 = u32::from_le_bytes(*b"MEM ");
         let info = (lpmmioinfo != 0).then(|| ctx.memory.read::<MMIOINFO>(lpmmioinfo));
         match info {
             Some(info) if info.fccIOProc == FOURCC_MEM && info.pchBuffer != 0 => {
+                buffer = info.pchBuffer;
                 ctx.memory[info.pchBuffer..][..info.cchBuffer as usize].to_vec()
             }
             _ => {
@@ -181,7 +191,8 @@ pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, _dwOpenFla
         File {
             data,
             pos: 0,
-            buffer: 0,
+            buffer,
+            owned: false,
         },
     );
     handle
@@ -194,7 +205,7 @@ pub fn mmioClose(ctx: &mut Context, hmmio: u32, _wFlags: u32) -> u32 {
     let Some(file) = mmio.files.remove(&hmmio) else {
         return MMIOERR_CANNOTOPEN;
     };
-    if file.buffer != 0 {
+    if file.owned {
         mmio.heap().free(&mut ctx.memory, file.buffer);
     }
     MMSYSERR_NOERROR
