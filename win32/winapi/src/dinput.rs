@@ -782,8 +782,18 @@ pub mod IDirectInputDevice {
             }
         }
         ctx.memory.write::<u32>(pdwInOut, events.len() as u32);
-        if !events.is_empty() {
-            log::debug!("dinput: {kind:?}: {} events", events.len());
+        if !events.is_empty() && log::log_enabled!(log::Level::Debug) {
+            // (Each event's offset/data@time: how a tap was split across reads, and when.)
+            let list: Vec<String> = events
+                .iter()
+                .map(|e| format!("{:x}/{:x}@{}", e.ofs, e.data, e.time))
+                .collect();
+            log::debug!(
+                "dinput: {kind:?}: {} events (of {capacity}): {} now {}",
+                events.len(),
+                list.join(" "),
+                host::host().time()
+            );
         }
 
         // Wine: dlls/dinput/device.c dinput_device_GetDeviceData (DI_BUFFEROVERFLOW only for a
