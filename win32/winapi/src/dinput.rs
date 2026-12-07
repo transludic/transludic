@@ -755,10 +755,14 @@ pub mod IDirectInputDevice {
         if SEEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
             log::info!("dinput: the program reads the {kind:?} with GetDeviceData");
         }
+        // Wine: dlls/dinput/device.c dinput_device_GetDeviceData returns every queued event that
+        // fits; a read into an array here ends before a tap's release (user32 tap_split), which
+        // the next read returns. A flush (null array) takes them all.
         let (events, overflowed) = user32::state().input.borrow_mut().take_events(
             kind == DeviceKind::Keyboard,
             capacity,
             peek,
+            rgdod != 0,
         );
 
         if rgdod != 0 {

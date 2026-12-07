@@ -313,6 +313,36 @@ impl EventBuffer {
     }
 }
 
+/// How many of the first `max` buffered events one GetDeviceData read returns: all of them, unless
+/// a key's (or mouse button's) release follows its press among them, when the read ends just
+/// before that release; the release and what came after stay buffered, in order, for the next read.
+///
+/// Deliberately unlike Windows and Wine (dlls/dinput/device.c dinput_device_GetDeviceData returns
+/// every queued event that fits): Hitman: Blood Money reads the whole buffer once a frame and keeps
+/// only where each key ended up, so a tap whose press and release both came within one frame was
+/// lost (seen on the web at a few frames a second: a read of "2 events", a press and its release,
+/// and the menu didn't move; one event a read, it did). At 60 fps on Windows a tap hardly ever
+/// fits in a frame; at our frame rates, and with an iPad's touch controls, most do. A program
+/// that reads until the buffer is empty gets the release at its next call, as before; one that
+/// reads once a frame sees the press for a frame. Axes aren't split.
+fn tap_split(events: &VecDeque<DeviceEvent>, max: usize, keyboard: bool) -> usize {
+    let button = |ofs: u32| {
+        keyboard || (MOUSE_BUTTON_0..MOUSE_BUTTON_0 + MOUSE_BUTTONS as u32).contains(&ofs)
+    };
+    let mut pressed: Vec<u32> = Vec::new();
+    for (i, event) in events.iter().take(max).enumerate() {
+        if !button(event.ofs) {
+            continue;
+        }
+        if event.data & KEY_DOWN as u32 != 0 {
+            pressed.push(event.ofs);
+        } else if pressed.contains(&event.ofs) {
+            return i;
+        }
+    }
+    max
+}
+
 pub struct Input {
     /// Indexed by VK_* code, holding GetKeyState's KEY_DOWN|KEY_TOGGLED bits.
     /// The keyboard as of the last key message the app retrieved, which is what GetKeyState
@@ -706,16 +736,25 @@ impl Input {
         buffer.overflowed = false;
     }
 
+    /// Up to `max` buffered events for GetDeviceData, oldest first, and whether the buffer
+    /// overflowed. `split` (a read into an array, not a flush) ends the read before the release
+    /// of a key or button whose press it returns (see tap_split).
     pub fn take_events(
         &mut self,
         keyboard: bool,
         max: usize,
         peek: bool,
+        split: bool,
     ) -> (Vec<DeviceEvent>, bool) {
         let buffer = if keyboard {
             &mut self.keyboard_buffer
         } else {
             &mut self.mouse_buffer
+        };
+        let max = if split {
+            tap_split(&buffer.events, max, keyboard)
+        } else {
+            max
         };
         buffer.take(max, peek)
     }
@@ -1177,6 +1216,54 @@ mod tests {
             [1, 4]
         );
         assert!(!overflowed);
+    }
+
+    /// A tap's press and release buffered before one read: the read returns up to the press,
+    /// the next the release and the rest. A flush (no split) and a held key's lone release don't
+    /// split; mouse motion doesn't.
+    #[test]
+    fn tap_split_between_reads() {
+        let event = |ofs, data, sequence| DeviceEvent {
+            ofs,
+            data,
+            time: 0,
+            sequence,
+        };
+        let mut input = Input::default();
+        input.set_buffer_size(true, 16);
+        for e in [
+            event(0x1c, 0, 0),    // a held key's release
+            event(0x1e, 0x80, 1), // A down
+            event(0x1f, 0x80, 2), // S down
+            event(0x1e, 0, 3),    // A up
+            event(0x1f, 0, 4),    // S up
+        ] {
+            input.keyboard_buffer.push(e);
+        }
+        let seq = |(events, _): (Vec<DeviceEvent>, bool)| {
+            events.iter().map(|e| e.sequence).collect::<Vec<_>>()
+        };
+        assert_eq!(seq(input.take_events(true, 16, true, true)), [0, 1, 2]);
+        assert_eq!(seq(input.take_events(true, 16, false, true)), [0, 1, 2]);
+        assert_eq!(seq(input.take_events(true, 16, false, true)), [3, 4]);
+        // A flush takes everything.
+        input.keyboard_buffer.push(event(0x1e, 0x80, 5));
+        input.keyboard_buffer.push(event(0x1e, 0, 6));
+        assert_eq!(
+            seq(input.take_events(true, usize::MAX, false, false)),
+            [5, 6]
+        );
+        // Mouse: motion between a click's press and release doesn't split; the release does.
+        input.set_buffer_size(false, 16);
+        for e in [
+            event(MOUSE_BUTTON_0, 0x80, 7),
+            event(MOUSE_AXIS_X, 5, 8),
+            event(MOUSE_BUTTON_0, 0, 9),
+        ] {
+            input.mouse_buffer.push(e);
+        }
+        assert_eq!(seq(input.take_events(false, 16, false, true)), [7, 8]);
+        assert_eq!(seq(input.take_events(false, 16, false, true)), [9]);
     }
 
     /// With no MouseTo under way (pointer lock), motion and buttons are read together as before.
