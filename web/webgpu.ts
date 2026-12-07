@@ -242,7 +242,8 @@ export class WebGPUPlayer {
   private frameW = 0;
   private frameH = 0;
 
-  constructor(private memory: WebAssembly.Memory, readonly canvas: HTMLCanvasElement, readonly device: any, private log: (text: string) => void) {
+  /** `onError`: a failure worth reporting beyond the log (telemetry). */
+  constructor(private memory: WebAssembly.Memory, readonly canvas: HTMLCanvasElement, readonly device: any, private log: (text: string) => void, private onError?: (text: string) => void) {
     this.ctx = canvas.getContext("webgpu");
     if (!this.ctx) throw new Error("no WebGPU canvas context");
     this.format = (navigator as any).gpu.getPreferredCanvasFormat();
@@ -283,197 +284,225 @@ export class WebGPUPlayer {
   run(ptr: number, len: number): Promise<void> | undefined {
     if (this.u8.buffer !== this.memory.buffer) this.views(this.memory.buffer as ArrayBuffer);
     const { u32: u, i32: i, f32: f } = this;
-    const words = (at: number) => 1 + ((u[at]! + 3) >>> 2);
     let p = (ptr >>> 2) + 1; // after MAGIC
     const end = (ptr >>> 2) + len;
     let wait: Promise<void> | undefined;
-    while (p < end) {
-      const op = u[p++]!;
-      switch (op) {
-        case Op.Create: {
-          const [h, kind] = [u[p]!, u[p + 1]!];
-          this.create(h, kind, JSON.parse(this.text(p + 2)));
-          p += 2 + words(p + 2);
-          break;
-        }
-        case Op.Destroy: {
-          const o = this.objs[u[p]!];
-          if (o && (o.destroy)) this.destroyAfterSubmit.push(o);
-          this.objs[u[p]!] = null;
-          if (o) this.unshadow(o);
-          p += 1;
-          break;
-        }
-        case Op.WriteBuffer: {
-          const [buf, off, n] = [this.objs[u[p]!], u[p + 1]!, u[p + 2]!];
-          this.writeBuffer(buf, off, this.u8.subarray((p + 3) * 4, (p + 3) * 4 + n));
-          p += 2 + words(p + 2);
-          break;
-        }
-        case Op.WriteTexture: {
-          const tex = this.objs[u[p]!];
-          const n = u[p + 10]!;
-          if (this.used.has(tex)) this.submit();
-          const data = this.u8.subarray((p + 11) * 4, (p + 11) * 4 + n);
-          const is3d = tex.dimension === "3d";
-          this.queue.writeTexture(
-            { texture: tex, mipLevel: u[p + 1], origin: { x: u[p + 3], y: u[p + 4], z: is3d ? 0 : u[p + 2] } },
-            data, { offset: 0, bytesPerRow: u[p + 8], rowsPerImage: u[p + 9] },
-            { width: u[p + 5], height: u[p + 6], depthOrArrayLayers: u[p + 7] });
-          this.commands++;
-          p += 10 + words(p + 10);
-          break;
-        }
-        case Op.Discard: {
-          const h = u[p++]!;
-          const old = this.objs[h];
-          if (old && this.used.has(old)) {
-            const desc = this.bufDesc.get(old)!;
-            this.retired.push([desc, old]);
-            const free = this.pool.get(desc);
-            const fresh = free?.pop() ?? this.newBuffer(desc);
-            this.objs[h] = fresh;
+    try {
+      while (p < end) {
+        const op = u[p++]!;
+        // Where the next op starts, whatever this one does: an op that fails (a destroyed object, a
+        // WebGPU call that throws) is reported and skipped, and the rest of the buffer still runs
+        // (its writes, its read-backs, which the worker waits for). An unknown op stops it.
+        const next = p + this.opWords(op, p);
+        try {
+          switch (op) {
+            case Op.Create: {
+              const [h, kind] = [u[p]!, u[p + 1]!];
+              this.create(h, kind, JSON.parse(this.text(p + 2)));
+              break;
+            }
+            case Op.Destroy: {
+              const t = this.targets;
+              if (t.w && (t.colors.includes(u[p]!) || t.depth === u[p]!)) {
+                // A target of the pass: its pass and a clear still waiting for it go (the backend
+                // sets targets again before it draws: Targets).
+                this.pendingClear = null;
+                this.endPass();
+                t.w = 0;
+              }
+              const o = this.objs[u[p]!];
+              if (o && (o.destroy)) this.destroyAfterSubmit.push(o);
+              this.objs[u[p]!] = null;
+              if (o) this.unshadow(o);
+              break;
+            }
+            case Op.WriteBuffer: {
+              const [buf, off, n] = [this.objs[u[p]!], u[p + 1]!, u[p + 2]!];
+              this.writeBuffer(buf, off, this.u8.subarray((p + 3) * 4, (p + 3) * 4 + n));
+              break;
+            }
+            case Op.WriteTexture: {
+              const tex = this.objs[u[p]!];
+              const n = u[p + 10]!;
+              if (this.used.has(tex)) this.submit();
+              const data = this.u8.subarray((p + 11) * 4, (p + 11) * 4 + n);
+              const is3d = tex.dimension === "3d";
+              this.queue.writeTexture(
+                { texture: tex, mipLevel: u[p + 1], origin: { x: u[p + 3], y: u[p + 4], z: is3d ? 0 : u[p + 2] } },
+                data, { offset: 0, bytesPerRow: u[p + 8], rowsPerImage: u[p + 9] },
+                { width: u[p + 5], height: u[p + 6], depthOrArrayLayers: u[p + 7] });
+              this.commands++;
+              break;
+            }
+            case Op.Discard: {
+              const h = u[p]!;
+              const old = this.objs[h];
+              if (old && this.used.has(old)) {
+                const desc = this.bufDesc.get(old)!;
+                this.retired.push([desc, old]);
+                const free = this.pool.get(desc);
+                const fresh = free?.pop() ?? this.newBuffer(desc);
+                this.objs[h] = fresh;
+              }
+              break;
+            }
+            case Op.Targets: {
+              // A clear of the old targets that nothing was drawn after still happens (ColorFill).
+              this.applyClearOnly();
+              this.endPass();
+              this.targets = { w: u[p]!, h: u[p + 1]!, colors: [u[p + 2]!, u[p + 3]!, u[p + 4]!, u[p + 5]!], depth: u[p + 6]! };
+              // The last pipeline carries over only to targets of the same formats (the program
+              // sets a fitting one otherwise).
+              const sig = [...this.targets.colors, this.targets.depth].map((v) => (v ? this.objs[v]?.__tex?.format ?? "?" : "")).join();
+              if (sig !== this.targetSig) {
+                this.targetSig = sig;
+                this.shadow.pipeline = null;
+              }
+              this.pendingClear = null;
+              break;
+            }
+            case Op.Clear: {
+              this.clear(u[p]!, [f[p + 1]!, f[p + 2]!, f[p + 3]!, f[p + 4]!], f[p + 5]!, u[p + 6]!, [u[p + 7]!, u[p + 8]!, u[p + 9]!, u[p + 10]!]);
+              break;
+            }
+            case Op.SetPipeline: {
+              const pl = this.objs[u[p]!];
+              this.shadow.pipeline = pl;
+              // An invalid one isn't set (it would fail the submit): its draws are skipped (drawable).
+              if (pl.__bad) break;
+              if (this.ensurePass()) {
+                this.pass.setPipeline(pl);
+                this.commands++;
+              }
+              break;
+            }
+            case Op.SetBindGroup: {
+              const [k, bg] = [u[p]!, this.objs[u[p + 1]!]];
+              // Set at the next draw (syncGroups).
+              this.shadow.groups[k] = bg;
+              break;
+            }
+            case Op.SetVertexBuffer: {
+              const [slot, buf, off] = [u[p]!, this.objs[u[p + 1]!], u[p + 2]!];
+              this.shadow.vbs[slot] = [buf, off];
+              if (this.ensurePass()) { this.pass.setVertexBuffer(slot, buf, off); this.commands++; this.used.add(buf); }
+              break;
+            }
+            case Op.SetIndexBuffer: {
+              const [buf, fmt, off] = [this.objs[u[p]!], u[p + 1] ? "uint32" : "uint16", u[p + 2]!];
+              this.shadow.ib = [buf, fmt, off];
+              if (this.ensurePass()) { this.pass.setIndexBuffer(buf, fmt, off); this.commands++; this.used.add(buf); }
+              break;
+            }
+            case Op.Draw:
+              if (this.drawable() && this.ensurePass()) { this.syncGroups(); this.pass.draw(u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!); this.commands++; this.draws++; }
+              break;
+            case Op.DrawIndexed:
+              if (this.drawable() && this.ensurePass()) { this.syncGroups(); this.pass.drawIndexed(u[p]!, u[p + 1]!, u[p + 2]!, i[p + 3]!, u[p + 4]!); this.commands++; this.draws++; }
+              break;
+            case Op.Viewport: {
+              const v = [f[p]!, f[p + 1]!, f[p + 2]!, f[p + 3]!, f[p + 4]!, f[p + 5]!];
+              this.shadow.viewport = v;
+              if (this.pass) { this.pass.setViewport(v[0], v[1], v[2], v[3], v[4], v[5]); this.commands++; }
+              break;
+            }
+            case Op.Scissor: {
+              const s = [u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!];
+              this.shadow.scissor = s;
+              if (this.pass) { this.pass.setScissorRect(s[0], s[1], s[2], s[3]); this.commands++; }
+              break;
+            }
+            case Op.StencilRef:
+              this.shadow.stencilRef = u[p]!;
+              if (this.pass) { this.pass.setStencilReference(u[p]!); this.commands++; }
+              break;
+            case Op.BlendConstant: {
+              const c = [f[p]!, f[p + 1]!, f[p + 2]!, f[p + 3]!];
+              this.shadow.blend = c;
+              if (this.pass) { this.pass.setBlendConstant(c); this.commands++; }
+              break;
+            }
+            case Op.Blit:
+              this.blit(this.objs[u[p]!], this.objs[u[p + 1]!], [i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!], [i[p + 6]!, i[p + 7]!, i[p + 8]!, i[p + 9]!], u[p + 10]!);
+              break;
+            case Op.CopyTexture: {
+              this.applyClearOnly();
+              this.endPass();
+              const [src, dst] = [this.objs[u[p]!], this.objs[u[p + 5]!]];
+              this.encoder().copyTextureToTexture(
+                { texture: src, mipLevel: u[p + 1], origin: { x: u[p + 3], y: u[p + 4], z: u[p + 2] } },
+                { texture: dst, mipLevel: u[p + 6], origin: { x: u[p + 8], y: u[p + 9], z: u[p + 7] } },
+                { width: u[p + 10], height: u[p + 11], depthOrArrayLayers: 1 });
+              this.commands++;
+              this.used.add(src);
+              this.used.add(dst);
+              break;
+            }
+            case Op.ReadTexture:
+              wait = this.readTexture(this.objs[u[p]!], u[p + 1]!, u[p + 2]!, u[p + 3]!, u[p + 4]!, u[p + 5]!, u[p + 6]!);
+              break;
+            case Op.Present:
+              this.present(this.objs[u[p]!]);
+              break;
+            case Op.Canvas: {
+              const c = this.canvas;
+              [this.frameW, this.frameH] = [u[p]!, u[p + 1]!];
+              const h = PAD ? Math.ceil(u[p + 1]! / 64) * 64 : u[p + 1]!;
+              if (c.width !== u[p] || c.height !== h) {
+                c.width = u[p]!;
+                c.height = h;
+                // Configured again at the new size (headless Chrome on Vulkan lost the device
+                // presenting to a canvas resized after configure).
+                this.ctx.configure({ device: this.device, format: this.format, alphaMode: "opaque" });
+              }
+              setGameSize(c, u[p]! / u[p + 2]!, u[p + 1]! / u[p + 2]!);
+              break;
+            }
+            case Op.Submit:
+              this.submit();
+              break;
           }
-          break;
+        } catch (e) {
+          this.opFailed(op, e);
         }
-        case Op.Targets: {
-          // A clear of the old targets that nothing was drawn after still happens (ColorFill).
-          this.applyClearOnly();
-          this.endPass();
-          this.targets = { w: u[p]!, h: u[p + 1]!, colors: [u[p + 2]!, u[p + 3]!, u[p + 4]!, u[p + 5]!], depth: u[p + 6]! };
-          // The last pipeline carries over only to targets of the same formats (the program
-          // sets a fitting one otherwise).
-          const sig = [...this.targets.colors, this.targets.depth].map((v) => (v ? this.objs[v].__tex.format : "")).join();
-          if (sig !== this.targetSig) {
-            this.targetSig = sig;
-            this.shadow.pipeline = null;
-          }
-          this.pendingClear = null;
-          p += 7;
-          break;
-        }
-        case Op.Clear: {
-          this.clear(u[p]!, [f[p + 1]!, f[p + 2]!, f[p + 3]!, f[p + 4]!], f[p + 5]!, u[p + 6]!, [u[p + 7]!, u[p + 8]!, u[p + 9]!, u[p + 10]!]);
-          p += 11;
-          break;
-        }
-        case Op.SetPipeline: {
-          const pl = this.objs[u[p++]!];
-          this.shadow.pipeline = pl;
-          // An invalid one isn't set (it would fail the submit): its draws are skipped (drawable).
-          if (pl.__bad) break;
-          if (this.ensurePass()) {
-            this.pass.setPipeline(pl);
-            this.commands++;
-          }
-          break;
-        }
-        case Op.SetBindGroup: {
-          const [k, bg] = [u[p]!, this.objs[u[p + 1]!]];
-          // Set at the next draw (syncGroups).
-          this.shadow.groups[k] = bg;
-          p += 2;
-          break;
-        }
-        case Op.SetVertexBuffer: {
-          const [slot, buf, off] = [u[p]!, this.objs[u[p + 1]!], u[p + 2]!];
-          this.shadow.vbs[slot] = [buf, off];
-          if (this.ensurePass()) { this.pass.setVertexBuffer(slot, buf, off); this.commands++; this.used.add(buf); }
-          p += 3;
-          break;
-        }
-        case Op.SetIndexBuffer: {
-          const [buf, fmt, off] = [this.objs[u[p]!], u[p + 1] ? "uint32" : "uint16", u[p + 2]!];
-          this.shadow.ib = [buf, fmt, off];
-          if (this.ensurePass()) { this.pass.setIndexBuffer(buf, fmt, off); this.commands++; this.used.add(buf); }
-          p += 3;
-          break;
-        }
-        case Op.Draw:
-          if (this.drawable() && this.ensurePass()) { this.syncGroups(); this.pass.draw(u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!); this.commands++; this.draws++; }
-          p += 4;
-          break;
-        case Op.DrawIndexed:
-          if (this.drawable() && this.ensurePass()) { this.syncGroups(); this.pass.drawIndexed(u[p]!, u[p + 1]!, u[p + 2]!, i[p + 3]!, u[p + 4]!); this.commands++; this.draws++; }
-          p += 5;
-          break;
-        case Op.Viewport: {
-          const v = [f[p]!, f[p + 1]!, f[p + 2]!, f[p + 3]!, f[p + 4]!, f[p + 5]!];
-          this.shadow.viewport = v;
-          if (this.pass) { this.pass.setViewport(v[0], v[1], v[2], v[3], v[4], v[5]); this.commands++; }
-          p += 6;
-          break;
-        }
-        case Op.Scissor: {
-          const s = [u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!];
-          this.shadow.scissor = s;
-          if (this.pass) { this.pass.setScissorRect(s[0], s[1], s[2], s[3]); this.commands++; }
-          p += 4;
-          break;
-        }
-        case Op.StencilRef:
-          this.shadow.stencilRef = u[p]!;
-          if (this.pass) { this.pass.setStencilReference(u[p]!); this.commands++; }
-          p += 1;
-          break;
-        case Op.BlendConstant: {
-          const c = [f[p]!, f[p + 1]!, f[p + 2]!, f[p + 3]!];
-          this.shadow.blend = c;
-          if (this.pass) { this.pass.setBlendConstant(c); this.commands++; }
-          p += 4;
-          break;
-        }
-        case Op.Blit:
-          this.blit(this.objs[u[p]!], this.objs[u[p + 1]!], [i[p + 2]!, i[p + 3]!, i[p + 4]!, i[p + 5]!], [i[p + 6]!, i[p + 7]!, i[p + 8]!, i[p + 9]!], u[p + 10]!);
-          p += 11;
-          break;
-        case Op.CopyTexture: {
-          this.applyClearOnly();
-          this.endPass();
-          const [src, dst] = [this.objs[u[p]!], this.objs[u[p + 5]!]];
-          this.encoder().copyTextureToTexture(
-            { texture: src, mipLevel: u[p + 1], origin: { x: u[p + 3], y: u[p + 4], z: u[p + 2] } },
-            { texture: dst, mipLevel: u[p + 6], origin: { x: u[p + 8], y: u[p + 9], z: u[p + 7] } },
-            { width: u[p + 10], height: u[p + 11], depthOrArrayLayers: 1 });
-          this.commands++;
-          this.used.add(src);
-          this.used.add(dst);
-          p += 12;
-          break;
-        }
-        case Op.ReadTexture:
-          wait = this.readTexture(this.objs[u[p]!], u[p + 1]!, u[p + 2]!, u[p + 3]!, u[p + 4]!, u[p + 5]!, u[p + 6]!);
-          p += 7;
-          break;
-        case Op.Present:
-          this.present(this.objs[u[p]!]);
-          p += 3;
-          break;
-        case Op.Canvas: {
-          const c = this.canvas;
-          [this.frameW, this.frameH] = [u[p]!, u[p + 1]!];
-          const h = PAD ? Math.ceil(u[p + 1]! / 64) * 64 : u[p + 1]!;
-          if (c.width !== u[p] || c.height !== h) {
-            c.width = u[p]!;
-            c.height = h;
-            // Configured again at the new size (headless Chrome on Vulkan lost the device
-            // presenting to a canvas resized after configure).
-            this.ctx.configure({ device: this.device, format: this.format, alphaMode: "opaque" });
-          }
-          setGameSize(c, u[p]! / u[p + 2]!, u[p + 1]! / u[p + 2]!);
-          p += 3;
-          break;
-        }
-        case Op.Submit:
-          this.submit();
-          break;
-        default:
-          throw new Error(`WebGPU: unknown op ${op} at word ${p - 1 - (ptr >>> 2)}`);
+        p = next;
       }
+    } finally {
+      // The run's memory may change once the worker gets it back: writes go now.
+      this.flushWrites();
     }
-    // The run's memory may change once the worker gets it back: writes go now.
-    this.flushWrites();
     return wait;
+  }
+
+  /** The words of op `op`'s arguments, which start at word `p`. */
+  private opWords(op: number, p: number): number {
+    const u = this.u32;
+    const words = (at: number) => 1 + ((u[at]! + 3) >>> 2);
+    switch (op) {
+      case Op.Create: case Op.WriteBuffer: return 2 + words(p + 2);
+      case Op.WriteTexture: return 10 + words(p + 10);
+      case Op.Destroy: case Op.Discard: case Op.SetPipeline: case Op.StencilRef: return 1;
+      case Op.SetBindGroup: return 2;
+      case Op.SetVertexBuffer: case Op.SetIndexBuffer: case Op.Present: case Op.Canvas: return 3;
+      case Op.Draw: case Op.Scissor: case Op.BlendConstant: return 4;
+      case Op.DrawIndexed: return 5;
+      case Op.Viewport: return 6;
+      case Op.Targets: case Op.ReadTexture: return 7;
+      case Op.Clear: case Op.Blit: return 11;
+      case Op.CopyTexture: return 12;
+      case Op.Submit: return 0;
+      default: throw new Error(`WebGPU: unknown op ${op}`);
+    }
+  }
+
+  /** Ops that failed: logged (the first few, and to telemetry), then skipped. */
+  private failedOps = 0;
+  private opFailed(op: number, e: unknown) {
+    const n = ++this.failedOps;
+    if (n > 20 && n % 1000 !== 0) return;
+    const text = `WebGPU: op ${op} failed, skipped (${n} so far): ${e instanceof Error ? e.message : e}`;
+    this.log(text);
+    this.onError?.(text);
   }
 
   /** Whether there is a valid pipeline to draw with. One found invalid only after it was set

@@ -203,6 +203,33 @@ await test("a pipeline found invalid after it was set is neither set again nor d
   assert(logs.some((l) => l.includes("invalid")), "logged");
 });
 
+await test("a clear waiting for a target destroyed before anything was drawn", () => {
+  const { memory, dev, player } = setup();
+  const r = targets(scene(new Rec(), 1), [11]);
+  clear(r, [0, 0, 0, 0]).op(Op.Destroy, 11).op(Op.Submit);
+  play(player, memory, r);
+  assert(dev.passes.length === 0, "no pass on the destroyed view");
+});
+
+await test("an op that throws is skipped, and the rest of the buffer runs", () => {
+  const { memory, dev, player, logs } = setup();
+  const reported = [];
+  player.onError = (t) => reported.push(t);
+  const createTexture = dev.createTexture;
+  dev.createTexture = (d) => { if (d.label === "boom") throw new Error("boom"); return createTexture(d); };
+  let wrote = 0;
+  dev.queue.writeBuffer = () => wrote++;
+  const r = scene(new Rec(), 1);
+  r.create(20, 5, { w: 8, h: 8, d: 1, levels: 1, format: "bgra8unorm", dim: "2d", usage: 4, label: "boom" });
+  r.create(21, 9, { size: 16, usage: 8, label: "b" });
+  r.op(Op.WriteBuffer, 21, 0, 4, 0x01020304);
+  targets(r, [11]).op(Op.SetPipeline, 3).op(Op.Draw, 3, 1, 0, 0).op(Op.Submit);
+  play(player, memory, r);
+  assert(wrote === 1, "the write after it went");
+  assert(dev.submits === 1, "submitted");
+  assert(logs.some((l) => l.includes("boom")) && reported.length === 1, "reported");
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

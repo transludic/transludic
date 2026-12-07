@@ -1421,7 +1421,7 @@ class Host implements exe.WasmHost {
           console.error(text);
           this.console_write(text + "\n");
         };
-        if (gpu) this.webgpu = new WebGPUPlayer(this.wasmMemory, c, this.gpuDevice, log);
+        if (gpu) this.webgpu = new WebGPUPlayer(this.wasmMemory, c, this.gpuDevice, log, (t) => this.telemetry?.error(t));
         else this.webgl = new WebGL(this.wasmMemory, c, log);
         this.firstFrame?.();
       }
