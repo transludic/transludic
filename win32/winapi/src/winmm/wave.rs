@@ -170,7 +170,11 @@ fn thread_proc(
                 // mapper converts too: msacm32's PCM converter, cvtU8S16 in pcmconverter.c).
                 let wide: Vec<u8> = buf
                     .iter()
-                    .flat_map(|&b| (((b as i16) - 128) << 8).to_le_bytes())
+                    .flat_map(|&b| {
+                        (i16::from(b ^ 0x80) as i8 as i16)
+                            .wrapping_shl(8)
+                            .to_le_bytes()
+                    })
                     .collect();
                 stream.put_data(&wide);
             } else {

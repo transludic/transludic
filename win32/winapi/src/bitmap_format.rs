@@ -105,9 +105,10 @@ fn field(pixel: u32, mask: u32) -> u8 {
         return 0;
     }
     let shift = mask.trailing_zeros();
-    let len = (mask >> shift).trailing_ones().min(8);
-    let v = (pixel & mask) >> shift; // len bits
-    let top = v.checked_shl(8 - len).unwrap_or(0) & 0xff; // the field in the top bits
+    let len = mask.wrapping_shr(shift).trailing_ones().min(8);
+    let v = (pixel & mask).wrapping_shr(shift); // len bits
+    // The field in the top bits, then its top bits repeated below.
+    let top = v.checked_shl(8u32.saturating_sub(len)).unwrap_or(0) & 0xff;
     (top | top.checked_shr(len).unwrap_or(0)) as u8
 }
 
@@ -128,11 +129,11 @@ impl std::fmt::Debug for Bitmap {
 
 /// BI_BITFIELDS's red, green and blue masks at the start of `buf`.
 fn read_masks(buf: &[u8]) -> [u32; 3] {
-    let m = |i: usize| {
-        buf.get(i * 4..i * 4 + 4)
-            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    [m(0), m(1), m(2)]
+    let mut masks = [0u32; 3];
+    for (m, b) in masks.iter_mut().zip(buf.chunks_exact(4)) {
+        *m = <[u8; 4]>::try_from(b).map_or(0, u32::from_le_bytes);
+    }
+    masks
 }
 
 impl Bitmap {
@@ -274,71 +275,96 @@ impl Bitmap {
         (bitmap, pixels)
     }
 
+    /// Row `y`'s pixels x1..x2 as RGBA into `dst` (4 bytes each). Pixels past the row's data
+    /// read as black; nothing here panics on a short buffer.
     pub fn read_pixels(&self, pixels: &[u8], y: u32, x1: u32, x2: u32, dst: &mut [u8]) {
+        let row_at = (y as usize).saturating_mul(self.stride() as usize);
+        let row = pixels.get(row_at..).unwrap_or_default();
+        let bytes = |at: usize, n: usize| row.get(at..at.saturating_add(n));
+        let put = |d: &mut [u8], v: [u8; 4]| {
+            for (o, v) in d.iter_mut().zip(v) {
+                *o = v;
+            }
+        };
+        let xs = (x1..x2).map(|x| x as usize);
         match self.bit_count {
             32 => {
-                let len = ((x2 - x1) * 4) as usize;
-                let src = &pixels[(y * self.stride() + x1 * 4) as usize..][..len];
-                if self.bgrx {
-                    for (d, s) in dst[..len].chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                        d.copy_from_slice(&[s[2], s[1], s[0], 0xff]);
-                    }
-                } else {
-                    dst[..len].copy_from_slice(src);
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let s = bytes(x.saturating_mul(4), 4)
+                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                        .unwrap_or_default();
+                    put(
+                        d,
+                        if self.bgrx {
+                            [s[2], s[1], s[0], 0xff]
+                        } else {
+                            s
+                        },
+                    );
                 }
             }
             8 => {
-                let src = &pixels[(y * self.stride()) as usize..];
-                for (srci, dsti) in (x1..x2).zip((0..).step_by(4)) {
-                    let color = self.palette[src[srci as usize] as usize];
-                    dst[dsti..][..4].copy_from_slice(&color.to_pixel());
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let i = row.get(x).copied().unwrap_or(0) as usize;
+                    put(
+                        d,
+                        self.palette.get(i).copied().unwrap_or_default().to_pixel(),
+                    );
                 }
             }
             4 => {
-                let src = &pixels[(y * self.stride()) as usize..];
-                for (srci, dsti) in (x1..x2).zip((0..).step_by(4)) {
-                    let color = self.palette[if srci % 2 == 0 {
-                        src[(srci / 2) as usize] >> 4
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let b = row.get(x.wrapping_shr(1)).copied().unwrap_or(0);
+                    let i = if x & 1 == 0 {
+                        b.wrapping_shr(4)
                     } else {
-                        src[(srci / 2) as usize] & 0xf
-                    } as usize];
-                    dst[dsti..][..4].copy_from_slice(&color.to_pixel());
+                        b & 0xf
+                    } as usize;
+                    put(
+                        d,
+                        self.palette.get(i).copied().unwrap_or_default().to_pixel(),
+                    );
                 }
             }
             // Wine: dlls/win32u/dibdrv/primitives.c pixel_to_colorref_masks (16 bpp: its
             // masks, 5-5-5 for BI_RGB; Deus Ex's 16-bit modes).
             16 => {
-                let row = (y * self.stride()) as usize;
-                for (x, d) in (x1..x2).zip(dst.chunks_exact_mut(4)) {
-                    let at = row + 2 * x as usize;
-                    let p = u16::from_le_bytes([pixels[at], pixels[at + 1]]) as u32;
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let p = bytes(x.saturating_mul(2), 2)
+                        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                        .map_or(0, u16::from_le_bytes) as u32;
                     let [r, g, b] = self.masks.map(|m| field(p, m));
-                    d.copy_from_slice(&[r, g, b, 0xff]);
+                    put(d, [r, g, b, 0xff]);
                 }
             }
             // Wine: pixel_to_colorref_888 (B, G, R bytes).
             24 => {
-                let row = (y * self.stride()) as usize;
-                for (x, d) in (x1..x2).zip(dst.chunks_exact_mut(4)) {
-                    let at = row + 3 * x as usize;
-                    d.copy_from_slice(&[pixels[at + 2], pixels[at + 1], pixels[at], 0xff]);
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let s = bytes(x.saturating_mul(3), 3)
+                        .and_then(|b| <[u8; 3]>::try_from(b).ok())
+                        .unwrap_or_default();
+                    put(d, [s[2], s[1], s[0], 0xff]);
                 }
             }
             // Wine: pixel_to_colorref_colortable at 1 bpp (the high bit is the leftmost pixel).
             1 => {
-                let row = (y * self.stride()) as usize;
-                for (x, d) in (x1..x2).zip(dst.chunks_exact_mut(4)) {
-                    let bit = (pixels[row + (x / 8) as usize] >> (7 - x % 8)) & 1;
-                    let color = self.palette.get(bit as usize).copied().unwrap_or_default();
-                    d.copy_from_slice(&color.to_pixel());
+                for (x, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    let b = row.get(x.wrapping_shr(3)).copied().unwrap_or(0);
+                    let bit = 0x80u8.checked_shr((x & 7) as u32).unwrap_or(0);
+                    let i = usize::from(b & bit != 0);
+                    put(
+                        d,
+                        self.palette.get(i).copied().unwrap_or_default().to_pixel(),
+                    );
                 }
             }
             n => {
                 // Not a DIB depth Windows has (1, 4, 8, 16, 24, 32): nothing to read.
                 log::warn!("read_pixels: {n} bits per pixel");
                 crate::faked::faked!("gdi32", "read_pixels: unsupported depth: black");
-                let len = ((x2 - x1) * 4) as usize;
-                dst[..len].fill(0);
+                for (_, d) in xs.zip(dst.chunks_exact_mut(4)) {
+                    put(d, [0, 0, 0, 0]);
+                }
             }
         }
     }

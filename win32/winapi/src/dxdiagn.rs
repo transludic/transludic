@@ -161,7 +161,7 @@ fn copy_name(ctx: &mut Context, out: u32, cch: u32, name: &str) -> u32 {
     let units: Vec<u16> = name.encode_utf16().collect();
     let n = units.len().min(cch.saturating_sub(1) as usize);
     let mut at = out;
-    for &u in &units[..n] {
+    for &u in units.iter().take(n) {
         ctx.memory.write::<u16>(at, u);
         at = at.wrapping_add(2);
     }
@@ -351,7 +351,9 @@ pub mod IDxDiagContainer {
             return E_INVALIDARG;
         }
         let n = node(this);
-        let count = state(|s| s.tree[n].children.len() as u32);
+        let Some(count) = state(|s| s.tree.get(n).map(|t| t.children.len() as u32)) else {
+            return E_INVALIDARG;
+        };
         ctx.memory.write::<u32>(pdwCount, count);
         S_OK
     }
@@ -370,8 +372,8 @@ pub mod IDxDiagContainer {
         }
         let n = node(this);
         let name = state(|s| {
-            let child = *s.tree[n].children.get(dwIndex as usize)?;
-            Some(s.tree[child].name.clone())
+            let child = *s.tree.get(n)?.children.get(dwIndex as usize)?;
+            Some(s.tree.get(child)?.name.clone())
         });
         match name {
             Some(name) => copy_name(ctx, pwszContainer, cchContainer, &name),
@@ -400,16 +402,18 @@ pub mod IDxDiagContainer {
         let start = node(this);
         let found = state(|s| {
             if path.is_empty() {
-                return s.tree[start].children.is_empty().then_some(start);
+                return s.tree.get(start)?.children.is_empty().then_some(start);
             }
             // A lone trailing '.' ("a.b.") is ignored, as in Wine.
             let path = path.strip_suffix('.').unwrap_or(&path);
             let mut at = start;
             for part in path.split('.') {
-                at = *s.tree[at]
+                at = *s
+                    .tree
+                    .get(at)?
                     .children
                     .iter()
-                    .find(|&&c| s.tree[c].name == part)?;
+                    .find(|&&c| s.tree.get(c).is_some_and(|t| t.name == part))?;
             }
             Some(at)
         });
@@ -428,7 +432,9 @@ pub mod IDxDiagContainer {
             return E_INVALIDARG;
         }
         let n = node(this);
-        let count = state(|s| s.tree[n].props.len() as u32);
+        let Some(count) = state(|s| s.tree.get(n).map(|t| t.props.len() as u32)) else {
+            return E_INVALIDARG;
+        };
         ctx.memory.write::<u32>(pdwCount, count);
         S_OK
     }
@@ -446,7 +452,7 @@ pub mod IDxDiagContainer {
             return E_INVALIDARG;
         }
         let n = node(this);
-        let name = state(|s| s.tree[n].props.get(dwIndex as usize).map(|p| p.0));
+        let name = state(|s| s.tree.get(n)?.props.get(dwIndex as usize).map(|p| p.0));
         match name {
             Some(name) => copy_name(ctx, pwszPropName, cchPropName, name),
             None => E_INVALIDARG,
@@ -463,7 +469,8 @@ pub mod IDxDiagContainer {
         let name = read_wide(ctx, pwszPropName);
         let n = node(this);
         let value = state(|s| {
-            s.tree[n]
+            s.tree
+                .get(n)?
                 .props
                 .iter()
                 .find(|p| p.0 == name)
@@ -511,13 +518,14 @@ mod tests {
                 crate::kernel32::register_export(DLL, m, 0x100 + i as u32);
             }
             let (riid, out, params) = (0x2000, 0x2010, 0x2020);
-            let iid = |v: u128| {
-                let mut b = [0u8; 16];
-                b[..4].copy_from_slice(&((v >> 96) as u32).to_le_bytes());
-                b[4..6].copy_from_slice(&((v >> 80) as u16).to_le_bytes());
-                b[6..8].copy_from_slice(&((v >> 64) as u16).to_le_bytes());
-                b[8..].copy_from_slice(&(v as u64).to_be_bytes());
-                b
+            let iid = |v: u128| -> [u8; 16] {
+                let [a0, a1, a2, a3] = ((v >> 96) as u32).to_le_bytes();
+                let [b0, b1] = ((v >> 80) as u16).to_le_bytes();
+                let [c0, c1] = ((v >> 64) as u16).to_le_bytes();
+                let [d0, d1, d2, d3, d4, d5, d6, d7] = (v as u64).to_be_bytes();
+                [
+                    a0, a1, a2, a3, b0, b1, c0, c1, d0, d1, d2, d3, d4, d5, d6, d7,
+                ]
             };
             ctx.memory.write(riid, iid(IID_IDXDIAGCONTAINER));
             assert_eq!(create(&mut ctx, riid), Err(E_NOINTERFACE));
