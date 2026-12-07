@@ -121,3 +121,26 @@ fn primary_present_due() {
         assert!(!PRIMARY_PENDING.load(std::sync::atomic::Ordering::Relaxed));
     });
 }
+
+/// Before SetDisplayMode, GetDisplayMode reports the mode a primary surface is made in
+/// (DEFAULT_MODE), not another one.
+#[test]
+fn display_mode_default_agrees() {
+    in_own_process(
+        concat!(module_path!(), "::display_mode_default_agrees"),
+        || {
+            let mut ctx = context();
+            let desc = 0x2000;
+            ctx.memory.write::<u32>(desc, 124);
+            assert_eq!(IDirectDraw4::GetDisplayMode(&mut ctx, 0, desc), DD_OK);
+            let (h, w, pitch) = (
+                ctx.memory.read::<u32>(desc + 8),
+                ctx.memory.read::<u32>(desc + 12),
+                ctx.memory.read::<u32>(desc + 16),
+            );
+            let (dw, dh, bpp) = DEFAULT_MODE;
+            assert_eq!((w, h, pitch), (dw, dh, dw * bpp / 8));
+            assert_eq!(display_mode(), DEFAULT_MODE);
+        },
+    );
+}

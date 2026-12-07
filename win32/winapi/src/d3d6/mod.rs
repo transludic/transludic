@@ -314,6 +314,16 @@ fn shadow_stale(this: u32) {
 
 static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
 
+/// The display mode before the program sets one (SetDisplayMode): 640x480 at 16 bits, the
+/// mode of the era's games. GetDisplayMode reports it and a primary surface takes it, so the
+/// two agree (GetDisplayMode said 1024x768x32 while the primary was 640x480x16).
+pub const DEFAULT_MODE: (u32, u32, u32) = (640, 480, 16);
+
+/// The display mode: the program's (SetDisplayMode), else DEFAULT_MODE.
+pub fn display_mode() -> (u32, u32, u32) {
+    lock().mode.unwrap_or(DEFAULT_MODE)
+}
+
 pub fn lock() -> LockedState<State> {
     LockedState::from_or_init(&STATE, Default::default)
 }
@@ -560,7 +570,7 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
     } else {
         0
     };
-    let mode = lock().mode.unwrap_or((640, 480, 16));
+    let mode = display_mode();
     let mut format = if flags & DDSD_PIXELFORMAT != 0 {
         format_of_pf(ctx, desc + 72).ok_or(DDERR_INVALIDPARAMS)?
     } else {

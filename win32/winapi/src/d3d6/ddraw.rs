@@ -46,7 +46,7 @@ fn fill_ddcaps(ctx: &mut Context, caps: u32) {
 
 /// The display mode as a DDSURFACEDESC2 (or DDSURFACEDESC, by its dwSize).
 fn display_mode_desc(ctx: &mut Context, desc: u32) {
-    let (w, h, bpp) = lock().mode.unwrap_or((1024, 768, 32));
+    let (w, h, bpp) = display_mode();
     let size = match ctx.memory.read::<u32>(desc) {
         108 => 108,
         _ => 124,
