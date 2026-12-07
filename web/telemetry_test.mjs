@@ -1,8 +1,18 @@
 // Offline check of telemetry.ts's hosted filter: an unsampled hosted session (what most visitors
 // are) posts its faked-feature table ("faked", testrun.ts) but never an input recording, and holds
 // everything until the start screen's tap (release).
-// Run: node --experimental-transform-types web/telemetry_test.mjs
+// Run: node web/telemetry_test.mjs (node 22)
 import assert from "node:assert/strict";
+
+// A plain `node web/<name>_test.mjs` (merge-fixes runs every web test so): telemetry.ts needs
+// node's type transform (node 22: --experimental-transform-types), so without it the test starts
+// itself again with it, as guestmem_test.mjs does. (Its import of the module below is dynamic.)
+if (!process.features.typescript) {
+  const { spawnSync } = await import("node:child_process");
+  const flags = ["--experimental-transform-types", "--disable-warning=ExperimentalWarning", ...process.execArgv];
+  const r = spawnSync(process.execPath, [...flags, ...process.argv.slice(1)], { stdio: "inherit" });
+  process.exit(r.status ?? 1);
+}
 
 // The browser globals the constructor touches.
 const posts = [];
