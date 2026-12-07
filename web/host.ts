@@ -1283,8 +1283,9 @@ class Host implements exe.WasmHost {
   }
   messageLog: (() => object[]) | undefined;
 
-  /** A named word in wasm memory for test harnesses (host wasm.rs Host::word): the guest's cursor
-   * (user32's, window pixels: x << 16 | y), the frames the program sent. Read as
+  /** A named word in wasm memory for test harnesses (host wasm.rs Host::word): the cursor as the
+   * program last saw it (window pixels, signed 16-bit x << 16 | y; 0xffffffff none yet), the frames
+   * the program sent. Read as
    * globalThis.guestWords[name](). */
   word(name: string, addr: number): void {
     const word = new Uint32Array(this.wasmMemory.buffer, addr, 1);

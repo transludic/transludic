@@ -207,7 +207,6 @@ impl Mouse {
     pub fn warp(&mut self, x: i32, y: i32) {
         self.x = x;
         self.y = y;
-        host::note_cursor(x, y);
         self.have_position = true;
         self.warped = true;
     }
@@ -457,7 +456,6 @@ impl Input {
         self.mouse.have_position = true;
         self.mouse.x = x;
         self.mouse.y = y;
-        host::note_cursor(x, y);
     }
 
     /// Relative motion (under the browser's pointer lock) that user32's cursor didn't follow,

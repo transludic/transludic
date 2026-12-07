@@ -81,7 +81,9 @@ impl Window {
     }
 
     pub fn render(&mut self, surface: &mut Surface) {
-        note_present();
+        if self.id != FAILED {
+            note_present();
+        }
         host::host()
             .chan
             .lock()
@@ -352,8 +354,10 @@ impl Host {
     /// A named word in wasm memory for test harnesses on the page (globalThis.guestWords[name]()):
     /// the guest's cursor (host::note_cursor), the frames it sent (PRESENTS).
     pub fn word(&self, name: &str, word: &'static AtomicU32) {
+        // Straight to the page, not through `chan`: wait() holds it while it blocks for input,
+        // and a GL or input thread's first frame or cursor would then wait for the user.
         let args = js_sys::Array::of2(&JsValue::from(name), &JsValue::from(word.as_ptr() as u32));
-        self.chan.lock().unwrap().send_async("word", args);
+        send_to_host("word", args, 0);
     }
 
     /// Hand a written file to the page, which keeps it across reloads. True if it did (then it
