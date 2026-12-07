@@ -868,6 +868,41 @@ impl<'a> CodeGen<'a> {
                     set_reg(acc, "__old".into())
                 ));
             }
+            Cmpxchg8b if !long_mode() => {
+                use iced_x86::Register::*;
+                // EDX:EAX against m64; equal: m64 = ECX:EBX; else EDX:EAX = m64 (misc.rs).
+                self.line(format!(
+                    "{{ let __e = (({} as u64) << 32) | {} as u64; \
+                     let __m = ctx.memory.atomic_cmpxchg::<u64>({addr}, __e, (({} as u64) << 32) | {} as u64); \
+                     if __m != __e {{ {} {} }} ctx.cpu.flags.set(Flags::ZF, __m == __e); }}",
+                    get_reg(EDX),
+                    get_reg(EAX),
+                    get_reg(ECX),
+                    get_reg(EBX),
+                    set_reg(EAX, "__m as u32".into()),
+                    set_reg(EDX, "(__m >> 32) as u32".into())
+                ));
+            }
+            // A bit string with a register offset: the word the offset reaches, not the operand's
+            // (misc.rs's addressing), changed with a CAS.
+            Bts | Btr | Btc
+                if m == 0
+                    && x.op1_kind() == OpKind::Register
+                    && !self.module.segment_addressed() =>
+            {
+                let new = match x.mnemonic() {
+                    Bts => "__old | (1 << bit)",
+                    Btr => "__old & !(1 << bit)",
+                    _ => "__old ^ (1 << bit)",
+                };
+                let off = misc::bit_offset(x.op1_register());
+                self.line(format!(
+                    "{{ let off = {off}; let __a = ({addr}).wrapping_add(((off >> 5) * 4) as u32); \
+                     let bit = (off & 31) as u32; let mut __old = ctx.memory.atomic_load::<u32>(__a); \
+                     loop {{ match ctx.memory.atomic_cas::<u32>(__a, __old, {new}) {{ Ok(_) => break, \
+                     Err(__c) => __old = __c }} }} ctx.cpu.flags.set(Flags::CF, (__old >> bit) & 1 != 0); }}"
+                ));
+            }
             _ if m == 0 => {
                 let start = self.buf.len();
                 struct Reset;
