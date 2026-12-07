@@ -261,6 +261,23 @@ pub fn CreateProcessW(
     false
 }
 
+/// IsWow64Process: FALSE. The program runs as on 32-bit Windows (GetSystemInfo reports an x86
+/// machine), not under WOW64; a handle that isn't a process (only this one exists) is
+/// ERROR_INVALID_HANDLE.
+// Wine: dlls/kernelbase/process.c IsWow64Process (NtQueryInformationProcess
+// ProcessWow64Information: 0 in a 32-bit prefix)
+#[win32_derive::dllexport]
+pub fn IsWow64Process(ctx: &mut Context, hProcess: HANDLE, Wow64Process: u32) -> bool {
+    if hProcess != CURRENT_PROCESS_HANDLE {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    if Wow64Process != 0 {
+        ctx.memory.write::<u32>(Wow64Process, 0);
+    }
+    true
+}
+
 /// No process was ever started (CreateProcess), so no handle is one.
 #[win32_derive::dllexport]
 pub fn GetExitCodeProcess(_ctx: &mut Context, _hProcess: u32, _lpExitCode: u32) -> bool {
@@ -298,3 +315,19 @@ pub fn PeekNamedPipe(
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_SUPPORTED: u32 = 50;
+
+#[cfg(test)]
+mod wow64_tests {
+    use super::*;
+
+    /// Wine's dlls/kernel32/tests and dinput's hid.c ask IsWow64Process about the current
+    /// process: TRUE with FALSE stored (a 32-bit system); another handle fails.
+    #[test]
+    fn is_wow64_process() {
+        let mut ctx = crate::test_util::context();
+        ctx.memory.write::<u32>(0x2000, 7);
+        assert!(IsWow64Process(&mut ctx, CURRENT_PROCESS_HANDLE, 0x2000));
+        assert_eq!(ctx.memory.read::<u32>(0x2000), 0);
+        assert!(!IsWow64Process(&mut ctx, 0x1234, 0x2000));
+    }
+}
