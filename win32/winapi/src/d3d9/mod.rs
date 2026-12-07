@@ -315,14 +315,16 @@ pub const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
-/// Samplers 0-15 of the pixel stage, then D3DVERTEXTEXTURESAMPLER0-3 (257-260) at 16-19;
-/// D3DDMAPSAMPLER (256) shares 16.
-pub fn sampler_index(s: u32) -> usize {
+/// Samplers 0-15 of the pixel stage, then D3DVERTEXTEXTURESAMPLER0-3 (257-260) at 16-19; None
+/// for others (D3DDMAPSAMPLER, 256, among them), which are ignored. Indices 16-19 are the vertex
+/// samplers too, as in wined3d.
+// Wine: dlls/d3d9/device.c d3d9_device_SetTexture, wined3d_stateblock_set_texture ("Ignoring
+// invalid stage")
+pub fn sampler_index(s: u32) -> Option<usize> {
     match s {
-        0..=15 => s as usize,
-        256 => 16,
-        257..=260 => (s - 241) as usize,
-        _ => 19,
+        0..=19 => Some(s as usize),
+        257..=260 => Some((s - 241) as usize),
+        _ => None,
     }
 }
 
@@ -3256,10 +3258,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetTexture(ctx: &mut Context, _this: u32, Stage: u32, ppTexture: u32) -> u32 {
         note("IDirect3DDevice9::GetTexture");
-        let t = lock()
-            .textures
-            .get(&(sampler_index(Stage) as u32))
-            .copied()
+        // Wine: dlls/d3d9/device.c d3d9_device_GetTexture (an invalid stage reads null)
+        let t = sampler_index(Stage)
+            .and_then(|i| lock().textures.get(&(i as u32)).copied())
             .unwrap_or(0);
         // No texture is a null pointer and success.
         out_ref(ctx, ppTexture, t);
@@ -3273,10 +3274,12 @@ pub mod IDirect3DDevice9 {
         if tracing() {
             log::info!("trace SetTexture {Stage} {pTexture:#x}");
         }
-        let old = lock()
-            .textures
-            .insert(sampler_index(Stage) as u32, pTexture)
-            .unwrap_or(0);
+        // Wine: dlls/d3d9/device.c d3d9_device_SetTexture (an invalid stage is ignored)
+        let Some(i) = sampler_index(Stage) else {
+            log::warn!("d3d9: SetTexture: stage {Stage} ignored");
+            return S_OK;
+        };
+        let old = lock().textures.insert(i as u32, pTexture).unwrap_or(0);
         rebind(ctx, old, pTexture);
         S_OK
     }
@@ -3358,9 +3361,10 @@ pub mod IDirect3DDevice9 {
                 pValue
             );
         }
+        // Wine: dlls/d3d9/device.c d3d9_device_GetSamplerState (an invalid sampler reads 0)
         let v = lock()
             .sampler_states
-            .get(sampler_index(Sampler))
+            .get(sampler_index(Sampler).unwrap_or(usize::MAX))
             .and_then(|t| t.get(Type as usize))
             .copied()
             .unwrap_or(0);
@@ -3386,9 +3390,11 @@ pub mod IDirect3DDevice9 {
                 Value
             );
         }
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_sampler_state (an invalid
+        // sampler is ignored)
         if let Some(v) = lock()
             .sampler_states
-            .get_mut(sampler_index(Sampler))
+            .get_mut(sampler_index(Sampler).unwrap_or(usize::MAX))
             .and_then(|t| t.get_mut(Type as usize))
         {
             *v = Value;

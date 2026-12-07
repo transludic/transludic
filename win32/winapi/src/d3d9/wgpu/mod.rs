@@ -90,7 +90,8 @@ struct Module {
     /// The stage's block size (vec4s) and layout.
     size: u32,
     layout: wgsl::Layout,
-    /// Pixel modules: the samplers used and their texture types.
+    /// The samplers used and their texture types (vertex modules: vertex samplers 0-3, at
+    /// wgsl::VERTEX_SAMPLER_SLOT).
     samplers: u16,
     tex_types: [u8; 16],
     /// Pixel modules: the colour outputs written (wgsl::Translated::outputs).
@@ -218,6 +219,23 @@ fn target_state(
         b
     });
     (blend, mask)
+}
+
+/// A shader's sampler types from its dcls: 0 2D, 1 cube, 2 volume.
+fn sampler_types(sh: &shader::Shader) -> [u8; 16] {
+    let mut tex_types = [0; 16];
+    for i in &sh.ins {
+        if let (shader::op::DCL, Some(d), Some(dc)) = (i.op, i.dst, i.decl)
+            && d.reg.ty == shader::reg::SAMPLER
+        {
+            tex_types[d.reg.num as usize & 15] = match dc.texture_type {
+                3 => 1,
+                4 => 2,
+                _ => 0,
+            };
+        }
+    }
+    tex_types
 }
 
 fn blend_factor(b: u32) -> &'static str {
@@ -811,8 +829,8 @@ impl Gpu {
                         h: 0,
                         size,
                         layout: t.layout,
-                        samplers: 0,
-                        tex_types: [0; 16],
+                        samplers: t.samplers,
+                        tex_types: sampler_types(&sh),
                         outputs: 0,
                         inputs: t.inputs,
                     },
@@ -826,17 +844,7 @@ impl Gpu {
                 // Texture types as the translation saw them (shader model 2+: its dcls).
                 let mut tex_types = k.tex_types;
                 if tex_types == [0; 16] {
-                    for i in &sh.ins {
-                        if let (shader::op::DCL, Some(d), Some(dc)) = (i.op, i.dst, i.decl)
-                            && d.reg.ty == shader::reg::SAMPLER
-                        {
-                            tex_types[d.reg.num as usize & 15] = match dc.texture_type {
-                                3 => 1,
-                                4 => 2,
-                                _ => 0,
-                            };
-                        }
-                    }
+                    tex_types = sampler_types(&sh);
                 }
                 let size = t.layout.size;
                 (
@@ -1271,6 +1279,10 @@ impl Gpu {
                     }
                     locs.push((r as u32, *e));
                 }
+                // Vertex texture samplers (D3DVERTEXTEXTURESAMPLER0-3 at 16-19).
+                for n in 0..4 {
+                    key.fixups[n] = self.stage_fixup(st, wgsl::VERTEX_SAMPLER_SLOT as usize + n);
+                }
                 (ModKey::Vs(obj, key), locs)
             }
             None => {
@@ -1342,7 +1354,8 @@ impl Gpu {
         let Some(vm) = self.module(st, vs_key) else {
             return;
         };
-        let (vs_h, vs_size, vs_layout) = (vm.h, vm.size, vm.layout);
+        let (vs_h, vs_size, vs_layout, vs_samplers, vs_tex_types) =
+            (vm.h, vm.size, vm.layout, vm.samplers, vm.tex_types);
         let Some(pm) = self.module(st, ps_key) else {
             return;
         };
@@ -1360,12 +1373,19 @@ impl Gpu {
         let mut entries: Vec<(H, H)> = Vec::new();
         let dump = keydump(st.frames);
         let mut tex_info = String::new();
-        for n in 0..16usize {
-            if samplers & (1 << n) == 0 {
-                continue;
-            }
-            let ty = tex_types[n];
-            let want_arr = arr_mask & (1 << n) != 0;
+        // The pixel stage's samplers (slots 0-15), then the vertex stage's (vertex texture
+        // fetch: D3DVERTEXTEXTURESAMPLER0-3, slots 16-19, never arrayed).
+        let pixel = (0..16usize).filter(|&n| samplers & (1 << n) != 0);
+        let vertex = (0..4usize)
+            .filter(|&n| vs_samplers & (1 << n) != 0)
+            .map(|n| wgsl::VERTEX_SAMPLER_SLOT as usize + n);
+        for n in pixel.chain(vertex).collect::<Vec<_>>() {
+            let ty = if n >= 16 {
+                vs_tex_types[n - 16]
+            } else {
+                tex_types[n]
+            };
+            let want_arr = n < 16 && arr_mask & (1 << n) != 0;
             let dim = if want_arr { 3 } else { ty };
             let t = st.textures.get(&(n as u32)).copied().unwrap_or(0);
             let mut chosen = None;
@@ -1386,6 +1406,12 @@ impl Gpu {
                     self.core.used_tex.insert(th);
                     let smp = self.sampler(&sstate, levels, filt);
                     chosen = Some((view, smp, filt));
+                } else if n >= 16 && self.textures.get(&t).is_some_and(|x| x.arrayed) {
+                    self.core.warn_once(
+                        "vertex texture fetch from a texture array layer (THESEUS_D3D9_TEXARRAY): \
+                         sampled as a blank texture"
+                            .into(),
+                    );
                 }
             }
             let (view, smp, filt) = chosen.unwrap_or_else(|| {

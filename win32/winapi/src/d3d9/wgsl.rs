@@ -170,7 +170,14 @@ pub struct VsKey {
     /// Per input register: 0 float, 1 unsigned integer (UBYTE4), 2 signed integer (SHORT2/4):
     /// what WebGPU hands the shader for its format.
     pub kinds: [u8; 16],
+    /// Vertex texture samplers s0-s3 (D3DVERTEXTEXTURESAMPLER0-3): their textures' fixup codes
+    /// (`fixup`).
+    pub fixups: [u8; 4],
 }
+
+/// The bind group slot of vertex texture sampler 0 (D3DVERTEXTEXTURESAMPLER0): vertex sampler N
+/// is `T<16 + N>`, `S<16 + N>` in group 1, after the pixel stage's 16.
+pub const VERTEX_SAMPLER_SLOT: u16 = 16;
 
 /// Where a stage's values sit in its constant block, in vec4s from the block's base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -193,7 +200,8 @@ pub struct Translated {
     /// at location N.
     pub inputs: Vec<(u8, u8, u8)>,
     pub layout: Layout,
-    /// Samplers used (bit per sampler).
+    /// Samplers used (bit per sampler; vertex shaders: bit N is vertex sampler N, at slot
+    /// VERTEX_SAMPLER_SLOT + N).
     pub samplers: u16,
     /// Pixel shaders: the colour outputs written (bit n: oCn, at @location(n)); bit 0 always.
     pub outputs: u8,
@@ -243,6 +251,8 @@ struct Gen<'a> {
     stage: Stage,
     ver: u16,
     ps_key: PsKey,
+    /// The group 1 slot of the stage's sampler 0 (VERTEX_SAMPLER_SLOT in vertex shaders).
+    slot_base: u16,
     out: String,
     defs: Vec<(u16, [u32; 4])>,
     defis: Vec<(u16, [u32; 4])>,
@@ -484,7 +494,8 @@ impl Gen<'_> {
     fn sample(&mut self, n: u16, coord: &str, project: bool, bias: Option<String>) -> String {
         self.samplers |= 1 << n;
         let ty = self.ps_key.tex_types[n as usize & 15];
-        let (t, s) = (format!("T{n}"), format!("S{n}"));
+        let slot = n + self.slot_base;
+        let (t, s) = (format!("T{slot}"), format!("S{slot}"));
         let uv = match (ty, project) {
             (0, true) => format!("(({coord}).xy / ({coord}).w)"),
             (0, false) => format!("({coord}).xy"),
@@ -652,8 +663,10 @@ impl Gen<'_> {
                 } else {
                     String::new()
                 };
-                let e =
-                    format!("textureSampleLevel(T{sn}, S{sn}, ({coord}).{c}{arr}, ({coord}).w)");
+                let slot = sn + self.slot_base;
+                let e = format!(
+                    "textureSampleLevel(T{slot}, S{slot}, ({coord}).{c}{arr}, ({coord}).w)"
+                );
                 let e = fixup(self.ps_key.fixups[sn as usize & 15], &e);
                 out.push(self.assign(&d, &e)?);
             }
@@ -871,7 +884,8 @@ impl Gen<'_> {
                 k += 1;
                 continue;
             }
-            if self.stage == Stage::Pixel
+            // Vertex shaders sample with texldl only (vertex texture fetch, vs_3_0).
+            if (self.stage == Stage::Pixel || i.op == op::TEXLDL)
                 && let Some(lines) = self.tex(i)
             {
                 for l in lines {
@@ -939,6 +953,11 @@ fn new_gen(sh: &Shader, ps_key: PsKey, gl: bool) -> Gen<'_> {
         stage: sh.version.stage,
         ver: sh.version.num(),
         ps_key,
+        slot_base: if sh.version.stage == Stage::Vertex {
+            VERTEX_SAMPLER_SLOT
+        } else {
+            0
+        },
         out: String::new(),
         defs: Vec::new(),
         defis: Vec::new(),
@@ -1133,7 +1152,12 @@ pub fn vertex_gl(sh: &Shader, key: VsKey) -> Result<Translated, String> {
 }
 
 fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> {
-    let mut g = new_gen(sh, PsKey::default(), gl);
+    // Vertex texture fetch: the samplers' types from their dcls (new_gen), fixups from the key.
+    // Wine: dlls/wined3d/glsl_shader.c shader_glsl_texldl (vertex samplers after the
+    // fragment ones, WINED3D_VERTEX_SAMPLER_OFFSET)
+    let mut ps_key = PsKey::default();
+    ps_key.fixups[..4].copy_from_slice(&key.fixups);
+    let mut g = new_gen(sh, ps_key, gl);
     g.run();
     let body = std::mem::take(&mut g.out);
     let inputs = dcls(sh, reg::INPUT);
@@ -1155,6 +1179,13 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
     s.push_str(HELPERS);
     s.push_str(if gl { GL_POS } else { FIXUP });
     s.push_str(DID);
+    texture_decls_at(
+        &mut s,
+        g.samplers,
+        &g.ps_key.tex_types,
+        &g.ps_key.fixups,
+        VERTEX_SAMPLER_SLOT as usize,
+    );
     s.push_str(
         "@vertex\nfn main(@builtin(instance_index) iid: u32, @builtin(vertex_index) vid: u32",
     );
@@ -1242,7 +1273,7 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
         wgsl: s,
         inputs,
         layout: l,
-        samplers: 0,
+        samplers: g.samplers,
         outputs: 0,
     })
 }
@@ -1250,6 +1281,17 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
 /// The WGSL declarations of the textures in `samplers` with types `tex_types` (0 2D, 1 cube,
 /// 2 volume).
 pub fn texture_decls(s: &mut String, samplers: u16, tex_types: &[u8; 16], fixups: &[u8; 16]) {
+    texture_decls_at(s, samplers, tex_types, fixups, 0);
+}
+
+/// texture_decls for samplers whose slot 0 is `base` (VERTEX_SAMPLER_SLOT for a vertex stage).
+fn texture_decls_at(
+    s: &mut String,
+    samplers: u16,
+    tex_types: &[u8; 16],
+    fixups: &[u8; 16],
+    base: usize,
+) {
     for n in 0..16 {
         if samplers & (1 << n) != 0 {
             let t = match tex_types[n] {
@@ -1258,11 +1300,12 @@ pub fn texture_decls(s: &mut String, samplers: u16, tex_types: &[u8; 16], fixups
                 _ if fixups[n] & ARRAYED != 0 => "texture_2d_array<f32>",
                 _ => "texture_2d<f32>",
             };
+            let slot = base + n;
             let _ = writeln!(
                 s,
-                "@group(1) @binding({}) var T{n}: {t};\n@group(1) @binding({}) var S{n}: sampler;",
-                2 * n,
-                2 * n + 1
+                "@group(1) @binding({}) var T{slot}: {t};\n@group(1) @binding({}) var S{slot}: sampler;",
+                2 * slot,
+                2 * slot + 1
             );
         }
     }
@@ -1438,6 +1481,7 @@ mod tests {
                         present: 0xffff,
                         color_inputs: 0,
                         kinds: [0; 16],
+                        fixups: [0; 4],
                     };
                     save(&format!("{name}-vs"), &vertex(&sh, key).unwrap().wgsl);
                     key.present = 1;
@@ -1563,6 +1607,79 @@ mod tests {
         validate(&t.wgsl);
         assert_eq!(t.outputs, 1);
         assert!(t.wgsl.contains("-> @location(0) vec4f {"), "{}", t.wgsl);
+    }
+
+    const VS3: u32 = 0xfffe_0300;
+
+    /// vs_3_0's texldl (vertex texture fetch) samples vertex sampler N as T<16 + N> in group 1
+    /// at binding 2 (16 + N), with the texture's fixup.
+    #[test]
+    fn vertex_texldl() {
+        use asm::*;
+        let sh = parse(&shader(
+            VS3,
+            &[
+                dcl(0, 0, dst(reg::INPUT, 0, 15)),
+                dcl(0, 0, dst(reg::TEXCRDOUT, 0, 15)),
+                dcl_sampler(2, 1),
+                ins(
+                    op::TEXLDL,
+                    0,
+                    &[
+                        dst(reg::TEMP, 0, 15),
+                        src(reg::INPUT, 0),
+                        src(reg::SAMPLER, 1),
+                    ],
+                ),
+                ins(
+                    op::ADD,
+                    0,
+                    &[
+                        dst(reg::TEXCRDOUT, 0, 15),
+                        src(reg::INPUT, 0),
+                        src(reg::TEMP, 0),
+                    ],
+                ),
+            ],
+        ))
+        .unwrap();
+        let key = VsKey {
+            present: 1,
+            fixups: [0, 1, 0, 0],
+            ..Default::default()
+        };
+        let t = vertex(&sh, key).unwrap();
+        validate(&t.wgsl);
+        let g = &t.wgsl;
+        assert_eq!(t.samplers, 0b10);
+        assert!(
+            g.contains("@group(1) @binding(34) var T17: texture_2d<f32>;"),
+            "{g}"
+        );
+        assert!(
+            g.contains("@group(1) @binding(35) var S17: sampler;"),
+            "{g}"
+        );
+        assert!(
+            g.contains("textureSampleLevel(T17, S17, (v0).xy, (v0).w)"),
+            "{g}"
+        );
+        assert!(!g.contains("not translated"), "{g}");
+    }
+
+    /// The device's sampler numbers: pixel 0-15, D3DVERTEXTEXTURESAMPLER0-3 at 16-19 (also
+    /// reachable as 16-19, as in wined3d), others (D3DDMAPSAMPLER) ignored.
+    #[test]
+    fn sampler_indices() {
+        use super::super::sampler_index;
+        assert_eq!(sampler_index(0), Some(0));
+        assert_eq!(sampler_index(15), Some(15));
+        assert_eq!(sampler_index(257), Some(16));
+        assert_eq!(sampler_index(260), Some(19));
+        assert_eq!(sampler_index(19), Some(19));
+        assert_eq!(sampler_index(256), None);
+        assert_eq!(sampler_index(20), None);
+        assert_eq!(sampler_index(261), None);
     }
 
     #[test]

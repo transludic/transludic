@@ -41,9 +41,13 @@ pub(crate) struct ArrayClass {
     pub(crate) chunks: Vec<(H, H, u32, Vec<u32>)>,
 }
 
-/// The pixel stage's textures as a bind group layout sees them: per sampler (slot, view
-/// dimension 0 2D 1 cube 2 3D, filterable).
+/// The stages' textures as a bind group layout sees them: per sampler (slot, view dimension 0 2D
+/// 1 cube 2 3D, filterable); slots 0-15 are the fragment stage's, 16 on the vertex stage's.
 pub(crate) type Sig = Vec<(u8, u8, bool)>;
+
+/// GPUShaderStage bits.
+pub(crate) const STAGE_VERTEX: u32 = 1;
+pub(crate) const STAGE_FRAGMENT: u32 = 2;
 
 #[derive(Default, Clone, Copy, PartialEq)]
 pub(crate) struct TargetsKey {
@@ -495,9 +499,15 @@ impl Core {
                 if !e.is_empty() {
                     e.push(',');
                 }
+                // Slots 16 on are the vertex stage's (Direct3D 9's vertex texture samplers).
+                let vis = if slot >= 16 {
+                    STAGE_VERTEX
+                } else {
+                    STAGE_FRAGMENT
+                };
                 let _ = write!(
                     e,
-                    r#"[{},"texture",2,"{vd}","{st}"],[{},"sampler",2,"{sm}"]"#,
+                    r#"[{},"texture",{vis},"{vd}","{st}"],[{},"sampler",{vis},"{sm}"]"#,
                     2 * slot,
                     2 * slot + 1
                 );
