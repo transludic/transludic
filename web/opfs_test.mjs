@@ -79,6 +79,7 @@ globalThis.fetch = async (url, init = {}) => {
   }
   const range = init.headers?.Range;
   server.log.push([path, range]);
+  if (server.headerDelay) await sleep(server.headerDelay);
   const fault = server.faults.get(path)?.shift();
   if (fault === "drop") throw new TypeError("network error");
   if (typeof fault === "number") return new Response("no", { status: fault });
@@ -136,7 +137,7 @@ function reset() {
   fs.getFileDelay = 0;
   fs.writeDelay = 0;
   fs.writes = 0;
-  Object.assign(server, { ignoreRange: false, offline: false, log: [] });
+  Object.assign(server, { ignoreRange: false, offline: false, log: [], headerDelay: 0 });
   server.faults.clear();
   server.slow.clear();
 }
@@ -292,6 +293,34 @@ await test("where nothing can be stored, a working set fetched ahead fits the me
   assert(await read(files, "p0.u", 5 << 20, 1000), "its first piece still here");
   assert(files.stats.fetched === fetched, "read from memory");
   assert(await read(files, "p4.u", 0, 1000), "the rest as read");
+});
+
+await test("a server ignoring Range: chunk requests sent together read the whole file once", async () => {
+  reset();
+  game({ "big.u": 8 << 20 });
+  server.ignoreRange = true;
+  server.slow.set("big.u", [8, 30]);
+  const files = await open();
+  const reads = [0, 9, 17, 25].map((n) => read(files, "big.u", n * CHUNK + 1, 100));
+  assert((await Promise.all(reads)).every(Boolean), "reads");
+  assert(files.stats.fetched === 8 << 20, `${files.stats.fetched >> 20} MB read`);
+});
+
+await test("a server ignoring Range: a read waiting on a dropped whole answer fetches it again", async () => {
+  reset();
+  game({ "big.u": 8 << 20 });
+  server.ignoreRange = true;
+  server.slow.set("big.u", [16, 30]);
+  const files = await open();
+  server.headerDelay = 40;
+  const entry = files.index.get("big.u");
+  // Both sent before the server's first answer: the fill's carries the whole file, and the
+  // read's wait on the network drops the fill's download (netWait).
+  const fill = files.fetchPiece("big.u", entry, 20, "fill");
+  const r = read(files, "big.u", 3 * CHUNK, 100);
+  assert(await r, "the read");
+  assert(files.stats.aborted === 1, "the fill's download dropped");
+  await fill.catch(() => {});
 });
 
 if (failed) {

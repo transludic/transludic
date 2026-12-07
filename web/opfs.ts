@@ -186,6 +186,8 @@ export class ProgramFiles {
   /** Files whose Range answers' bodies failed twice (a compressed slice that can't be decoded,
    * or a link that drops them): fetched whole (WHOLE_MAX at most), Range staying on for others. */
   private rangeBroken = new Set<string>();
+  /** Per file, a whole answer to a Range request being read (see download). */
+  private wholeAnswers = new Map<string, Promise<Uint8Array | undefined>>();
 
   /** The working set: its sets' pieces still to fetch, whether each is fetched now (eager: the
    * first set from the start, a later one once the program reads from it), and how many of its
@@ -1081,7 +1083,28 @@ export class ProgramFiles {
               return this.download(path, entry, -1, flight, cls);
             }
           }
-          const data = await this.body(response, flight, range && status === 200 ? entry.size : len, dog.progress);
+          if (range && status === 200) {
+            // The server ignores Range: the whole file comes. Requests for other chunks of it sent
+            // meanwhile (the working set's lanes) get it too: one body read, the others dropped.
+            this.giveUpRange(`${path}: HTTP 200 to a Range request`);
+            const carrier = this.wholeAnswers.get(path);
+            if (carrier) {
+              response.body?.cancel().catch(() => {});
+              const d = await carrier;
+              if (d) return d;
+              continue; // (That one was dropped: fetched again.)
+            }
+          }
+          const whole = range && status === 200;
+          const read = this.body(response, flight, whole ? entry.size : len, dog.progress);
+          if (whole) {
+            const carried = read.then((d) => (d?.length === entry.size ? d : undefined), () => undefined);
+            this.wholeAnswers.set(path, carried);
+            void carried.finally(() => {
+              if (this.wholeAnswers.get(path) === carried) this.wholeAnswers.delete(path);
+            });
+          }
+          const data = await read;
           if (!data) return undefined;
           this.stats.fetched += data.length;
           this.stats.requests++;
