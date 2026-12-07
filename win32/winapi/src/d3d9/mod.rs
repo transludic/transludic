@@ -6797,8 +6797,8 @@ mod format_check_tests {
     /// sRGB and bump maps as our backends do them.
     #[test]
     fn usage_and_type() {
-        // What the games' boot paths ask (Halo, Blood Money: A8R8G8B8/X8R8G8B8/R5G6B5 textures and
-        // targets, DXT textures, D24S8/D16 depth surfaces, 16-bit float targets).
+        // Common probes that must stay yes (a guess at what Halo and Blood Money ask; to be
+        // replaced by their logged CheckDeviceFormat lines once game builds resume).
         for f in [A8R8G8B8, X8R8G8B8, R5G6B5, A16B16G16R16F] {
             assert_eq!(check(RENDERTARGET, TEXTURE, f), S_OK, "{f}");
             assert_eq!(check(RENDERTARGET, SURFACE, f), S_OK, "{f}");
