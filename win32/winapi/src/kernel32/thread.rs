@@ -123,7 +123,7 @@ impl kernel32::State {
         });
         if let Err(err) = host::spawn_thread(name.clone(), body) {
             log::warn!("{name} not started: {err}");
-            crate::gil::thread_failed();
+            crate::gil::thread_failed(ticket);
             UNSTARTED.lock().unwrap().push(thread_id);
         }
         (handle, thread_id)
