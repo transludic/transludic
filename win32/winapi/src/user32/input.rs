@@ -318,13 +318,13 @@ impl EventBuffer {
 /// before that release; the release and what came after stay buffered, in order, for the next read.
 ///
 /// Deliberately unlike Windows and Wine (dlls/dinput/device.c dinput_device_GetDeviceData returns
-/// every queued event that fits): Hitman: Blood Money reads the whole buffer once a frame and keeps
-/// only where each key ended up, so a tap whose press and release both came within one frame was
-/// lost (seen on the web at a few frames a second: a read of "2 events", a press and its release,
-/// and the menu didn't move; one event a read, it did). At 60 fps on Windows a tap hardly ever
-/// fits in a frame; at our frame rates, and with an iPad's touch controls, most do. A program
-/// that reads until the buffer is empty gets the release at its next call, as before; one that
-/// reads once a frame sees the press for a frame. Axes aren't split.
+/// every queued event that fits). Seen with Hitman: Blood Money on the web at a few frames a
+/// second (it reads with room for 256 events): a read returning a key's press and its release
+/// together was ignored (the menu didn't move), and the same pair over two reads was taken. With
+/// the release held back, the game's next read (8-30 ms later in its logs) returns it, and every
+/// tap was taken. At 60 fps on Windows a tap's press and release hardly ever wait for the same
+/// read; at our frame rates, and with an iPad's touch controls, many do. A program that reads
+/// until the buffer is empty gets the release at its next call. Axes aren't split.
 fn tap_split(events: &VecDeque<DeviceEvent>, max: usize, keyboard: bool) -> usize {
     let button = |ofs: u32| {
         keyboard

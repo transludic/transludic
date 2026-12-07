@@ -796,9 +796,15 @@ pub mod IDirectInputDevice {
             );
         }
 
-        // Wine: dlls/dinput/device.c dinput_device_GetDeviceData (DI_BUFFEROVERFLOW only for a
-        // DirectInput 8 device, dwVersion 0x0800; DI_OK for DirectInput 3 to 7).
-        if overflowed && !is_legacy(this) {
+        data_result(overflowed, is_legacy(this))
+    }
+
+    /// GetDeviceData's success code: DI_BUFFEROVERFLOW when events were dropped, but only for a
+    /// DirectInput 8 device.
+    // Wine: dlls/dinput/device.c dinput_device_GetDeviceData (DI_BUFFEROVERFLOW only when
+    // This->dinput->dwVersion == 0x0800; DI_OK for DirectInput 3 to 7).
+    pub fn data_result(overflowed: bool, legacy: bool) -> u32 {
+        if overflowed && !legacy {
             DI_BUFFEROVERFLOW
         } else {
             DI_OK
@@ -924,6 +930,15 @@ pub mod IDirectInputDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DI_BUFFEROVERFLOW only for a DirectInput 8 device (Wine's dwVersion == 0x0800).
+    #[test]
+    fn overflow_result_by_version() {
+        use IDirectInputDevice::data_result;
+        assert_eq!(data_result(true, false), DI_BUFFEROVERFLOW);
+        assert_eq!(data_result(true, true), DI_OK);
+        assert_eq!(data_result(false, false), DI_OK);
+    }
 
     /// A tap, then Acquire again on the acquired device (some programs acquire before every
     /// read): the next read still sees the tap. Acquired anew (after Unacquire), it doesn't.
