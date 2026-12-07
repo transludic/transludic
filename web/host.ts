@@ -612,6 +612,8 @@ class MessageQueue implements PadSink {
   /** Keys held, by KeyboardEvent.code, released if the page loses focus. */
   private held = new Set<string>();
   private lastEscape = 0;
+  /** When a key other than Escape last went down. */
+  private lastOtherKey = 0;
 
   listenKeys() {
     const key = (e: KeyboardEvent) => {
@@ -619,6 +621,7 @@ class MessageQueue implements PadSink {
       if (e.type === "keydown") this.held.add(e.code);
       else this.held.delete(e.code);
       if (e.code === "Escape") this.lastEscape = performance.now();
+      else if (e.type === "keydown") this.lastOtherKey = performance.now();
       this.enqueue(e);
     };
     window.addEventListener("keydown", key);
@@ -628,9 +631,17 @@ class MessageQueue implements PadSink {
       this.held.clear();
     });
     // The browser takes Escape to release the pointer and doesn't pass it on; the game's
-    // Escape (its menu) is what the player meant, so send one.
+    // Escape (its menu) is what the player meant, so send one. But only for a loss Escape explains:
+    // Firefox also drops the lock on its own (seen at a Return, typing StarCraft's ID name), and an
+    // Escape there cancelled the dialog; nor when the page lost focus or was hidden.
     document.addEventListener("pointerlockchange", () => {
-      if (document.pointerLockElement || performance.now() - this.lastEscape < 200) return;
+      if (document.pointerLockElement) return;
+      const now = performance.now();
+      if (now - this.lastEscape < 200) return;
+      if (now - this.lastOtherKey < 300 || document.hidden || !document.hasFocus()) {
+        console.log("pointer lock lost, not by Escape: no Escape sent to the game");
+        return;
+      }
       for (const type of ["keydown", "keyup"]) this.enqueue(new KeyboardEvent(type, { code: "Escape" }));
     });
   }
