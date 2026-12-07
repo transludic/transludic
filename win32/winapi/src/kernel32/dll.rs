@@ -20,6 +20,12 @@ pub trait DLLs: Send {
     fn load_library(&mut self, filename: &str) -> HMODULE;
     fn module_handle(&self, dll: &str) -> Option<HMODULE>;
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32;
+
+    /// The DLL name (lowercase, without ".dll") a handle from `module_handle` stands for. None
+    /// by default (an implementation without such handles).
+    fn module_name(&self, _hmodule: HMODULE) -> Option<String> {
+        None
+    }
 }
 
 /// Default implementation of DLLs.
@@ -81,6 +87,11 @@ impl DLLs for Exports {
         Some(MODULE_HANDLE_BASE + index as u32)
     }
 
+    fn module_name(&self, hmodule: HMODULE) -> Option<String> {
+        let index = hmodule.checked_sub(MODULE_HANDLE_BASE)?;
+        self.modules.get(usize::try_from(index).ok()?).cloned()
+    }
+
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32 {
         let Some(index) = hmodule.checked_sub(MODULE_HANDLE_BASE) else {
             return 0;
@@ -120,13 +131,21 @@ pub fn lookup_export(dll: &str, func: &str) -> Option<u32> {
 }
 
 /// The Windows path of a translated module of the program (null = the exe).
-fn module_path(hModule: HMODULE) -> Option<&'static str> {
+/// A translated module's Windows path; for a builtin DLL's handle (LoadLibrary of a winapi
+/// DLL), its file in the system directory, where Windows keeps its own DLLs.
+// Wine: dlls/kernelbase/loader.c GetModuleFileNameW (the loader's path of the module; builtins
+// are in system32)
+fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
     let base = if hModule == 0 {
         lock().image_base
     } else {
         hModule
     };
-    crate::program::find_by_base(base).map(|m| m.path)
+    if let Some(m) = crate::program::find_by_base(base) {
+        return Some(m.path.into());
+    }
+    let name = lock().dlls.module_name(base)?;
+    Some(format!("{}\\{name}.dll", super::wide::SYSTEM_DIR).into())
 }
 
 /// Copy `units` (without terminator) into a buffer of `size` units, as GetModuleFileName does:
@@ -146,6 +165,8 @@ fn copy_module_path<T: Copy + Default>(units: &[T], size: u32) -> (Vec<T>, u32) 
     (out, ret)
 }
 
+/// A module's path (`module_path`); 0 with ERROR_MOD_NOT_FOUND for an unknown handle.
+// Wine: dlls/kernelbase/loader.c GetModuleFileNameA
 #[win32_derive::dllexport]
 pub fn GetModuleFileNameA(
     ctx: &mut Context,
@@ -154,6 +175,7 @@ pub fn GetModuleFileNameA(
     nSize: u32,
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
+        crate::kernel32::set_last_error(126); // ERROR_MOD_NOT_FOUND
         return stub!(0);
     };
     let (out, ret) = copy_module_path(path.as_bytes(), nSize);
@@ -163,6 +185,8 @@ pub fn GetModuleFileNameA(
     ret
 }
 
+/// A module's path (`module_path`); 0 with ERROR_MOD_NOT_FOUND for an unknown handle.
+// Wine: dlls/kernelbase/loader.c GetModuleFileNameW
 #[win32_derive::dllexport]
 pub fn GetModuleFileNameW(
     ctx: &mut Context,
@@ -171,6 +195,7 @@ pub fn GetModuleFileNameW(
     nSize: u32,
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
+        crate::kernel32::set_last_error(126); // ERROR_MOD_NOT_FOUND
         return stub!(0);
     };
     let units: Vec<u16> = path.encode_utf16().collect();
@@ -313,4 +338,36 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         ));
     }
     addr
+}
+
+#[cfg(test)]
+mod module_file_name_tests {
+    use super::*;
+    use crate::test_util::{context, in_own_process};
+
+    /// A builtin DLL's handle (LoadLibrary("d3d9.dll")) names its file in the system
+    /// directory, as Windows' own DLLs are; an unknown handle is 0 with ERROR_MOD_NOT_FOUND.
+    #[test]
+    fn builtin_module_path() {
+        in_own_process(concat!(module_path!(), "::builtin_module_path"), || {
+            let mut ctx = context();
+            crate::kernel32::init_state(0, 0..0);
+            register_export("D3D9.DLL", "Direct3DCreate9", 0x100);
+            let h = lock().dlls.module_handle("d3d9").unwrap_or(0);
+            assert_ne!(h, 0);
+            let buf = 0x2000;
+            let want = "C:\\WINDOWS\\SYSTEM\\d3d9.dll";
+            let n = GetModuleFileNameA(&mut ctx, h, Ptr::new(buf), 260);
+            assert_eq!(n as usize, want.len());
+            let got: Vec<u8> = (0..n).map(|i| ctx.memory.read::<u8>(buf + i)).collect();
+            assert_eq!(got, want.as_bytes());
+            let n = GetModuleFileNameW(&mut ctx, h, Ptr::new(buf), 260);
+            assert_eq!(n as usize, want.len());
+            assert_eq!(
+                GetModuleFileNameA(&mut ctx, h + 0x100, Ptr::new(buf), 260),
+                0
+            );
+            assert_eq!(crate::kernel32::last_error(), 126);
+        });
+    }
 }

@@ -529,7 +529,7 @@ fn put_str(ctx: &mut Context, buf: Ptr<u8>, size: u32, s: &str) -> u32 {
 // The Windows directories, as on Windows 98. Nothing is there: programs ask for them to find
 // system files (Unreal's first-run setup looks for DirectX and 3D drivers in them).
 const WINDOWS_DIR: &str = "C:\\WINDOWS";
-const SYSTEM_DIR: &str = "C:\\WINDOWS\\SYSTEM";
+pub(crate) const SYSTEM_DIR: &str = "C:\\WINDOWS\\SYSTEM";
 
 #[win32_derive::dllexport]
 pub fn GetWindowsDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) -> u32 {
