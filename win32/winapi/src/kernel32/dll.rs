@@ -312,6 +312,7 @@ fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
     let addr = lock().dlls.load_library(filename);
     log_lookup(lookup_line("LoadLibrary", None, filename, addr));
     if addr == 0 {
+        super::set_last_error(ERROR_MOD_NOT_FOUND);
         warn_once(format!(
             "LoadLibrary({filename}): not supported, returning null"
         ));
@@ -321,14 +322,24 @@ fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
 
 #[win32_derive::dllexport]
 pub fn LoadLibraryW(ctx: &mut Context, lpLibFileName: Ptr<u16>) -> HMODULE {
+    // Wine: dlls/kernelbase/loader.c LoadLibraryW (LoadLibraryExW: no name is
+    // ERROR_INVALID_PARAMETER, a DLL not found ERROR_MOD_NOT_FOUND)
+    if lpLibFileName.addr == 0 {
+        super::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let filename = ctx.memory.read_wstr(lpLibFileName.addr).to_string_lossy();
     load_library(ctx, &filename)
 }
 
-// Wine: dlls/kernelbase/loader.c LoadLibraryA (LoadLibraryExW: a missing DLL also sets
-// ERROR_MOD_NOT_FOUND; here only the null and the warning)
+// Wine: dlls/kernelbase/loader.c LoadLibraryA (LoadLibraryExW: no name is
+// ERROR_INVALID_PARAMETER, a DLL not found ERROR_MOD_NOT_FOUND)
 #[win32_derive::dllexport]
 pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
+    if lpLibFileName.addr == 0 {
+        super::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let filename = ctx.memory.read_str(lpLibFileName.addr);
     if crate::program::find_by_name(&filename).is_some() {
         return load_library(ctx, &filename);
@@ -336,6 +347,7 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
     let addr = lock().dlls.load_library(&filename);
     log_lookup(lookup_line("LoadLibrary", None, &filename, addr));
     if addr == 0 {
+        super::set_last_error(ERROR_MOD_NOT_FOUND);
         warn_once(format!(
             "LoadLibrary({filename}): not supported, returning null"
         ));
@@ -349,12 +361,12 @@ pub fn FreeLibrary(_ctx: &mut Context, _hLibModule: HMODULE) -> bool {
     true
 }
 
-// Wine: dlls/kernelbase/loader.c GetProcAddress (an ordinal is a name pointer below 0x10000
-// there, IS_INTRESOURCE; a missing name sets ERROR_PROC_NOT_FOUND)
+// Wine: dlls/kernelbase/loader.c GetProcAddress (a name pointer below 0x10000 is an ordinal,
+// IS_INTRESOURCE; LdrGetProcedureAddress: an export not there is ERROR_PROC_NOT_FOUND, a module
+// not loaded ERROR_MOD_NOT_FOUND, and NULL is the exe)
 #[win32_derive::dllexport]
 pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) -> u32 {
-    // A name below 0x1000 is really an ordinal, per the API's convention.
-    let name = if lpProcName.addr < 0x1000 {
+    let name = if lpProcName.addr < 0x10000 {
         format!("ordinal{}", lpProcName.addr)
     } else {
         ctx.memory.read_str(lpProcName.addr)
@@ -368,6 +380,7 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
             addr,
         ));
         if addr == 0 {
+            super::set_last_error(ERROR_PROC_NOT_FOUND);
             warn_once(format!(
                 "GetProcAddress({hModule:#x}, {name}): no such export"
             ));
@@ -386,6 +399,14 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         addr,
     ));
     if addr == 0 {
+        // The exe (NULL) or a module we know without that export: the name is missing; any
+        // other handle isn't a module.
+        let known = hModule == 0 || dll.is_some();
+        super::set_last_error(if known {
+            ERROR_PROC_NOT_FOUND
+        } else {
+            ERROR_MOD_NOT_FOUND
+        });
         warn_once(format!(
             "GetProcAddress({hModule:#x}, {name}): not supported, returning null"
         ));
@@ -393,9 +414,70 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
     addr
 }
 
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+
 #[cfg(test)]
 mod lookup_tests {
     use super::*;
+
+    /// Wine's dlls/kernel32/tests/module.c testLoadLibraryA and testGetProcAddress_Wrong: a
+    /// loaded DLL and its export leave the last error alone; GetProcAddress(NULL, missing) is
+    /// ERROR_PROC_NOT_FOUND, of a handle that isn't a module ERROR_MOD_NOT_FOUND; a DLL that
+    /// isn't there is ERROR_MOD_NOT_FOUND, no name ERROR_INVALID_PARAMETER. And an ordinal is
+    /// any name pointer below 0x10000 (IS_INTRESOURCE), not read as a string.
+    #[test]
+    fn loader_errors_as_wine() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::loader_errors_as_wine"),
+            || {
+                let mut ctx = crate::test_util::context();
+                // Names above the first 64 KB, where a program's strings are (runtime LOWEST_AUTO).
+                ctx.memory = runtime::Memory::leak_new(0x3_0000);
+                ctx.memory.null_page = false;
+                crate::kernel32::init_state(0x40_0000, 0..0);
+                {
+                    let mut k = lock();
+                    k.dlls
+                        .register_export("kernel32.dll", "CreateFileA", 0x0100_0010);
+                    k.dlls
+                        .register_export("kernel32.dll", "ordinal4660", 0x0100_0020);
+                }
+                let put = |ctx: &mut Context, at: u32, s: &str| {
+                    ctx.memory[at..][..s.len()].copy_from_slice(s.as_bytes());
+                    ctx.memory.write::<u8>(at + s.len() as u32, 0);
+                    at
+                };
+                let (kernel32, create, missing, nodll) = (
+                    put(&mut ctx, 0x2_0000, "kernel32.dll"),
+                    put(&mut ctx, 0x2_0100, "CreateFileA"),
+                    put(&mut ctx, 0x2_0200, "non_ex_call"),
+                    put(&mut ctx, 0x2_0300, "nonexistent.dll"),
+                );
+
+                super::super::set_last_error(0xdead_beef);
+                let h = LoadLibraryA(&mut ctx, Ptr::new(kernel32));
+                assert_ne!(h, 0);
+                assert_eq!(GetProcAddress(&mut ctx, h, Ptr::new(create)), 0x0100_0010);
+                assert_eq!(super::super::last_error(), 0xdead_beef);
+                // 0x1234 is an ordinal (it was read as a string below 0x1000's cutoff).
+                assert_eq!(GetProcAddress(&mut ctx, h, Ptr::new(0x1234)), 0x0100_0020);
+
+                assert_eq!(GetProcAddress(&mut ctx, 0, Ptr::new(missing)), 0);
+                assert_eq!(super::super::last_error(), ERROR_PROC_NOT_FOUND);
+                assert_eq!(GetProcAddress(&mut ctx, h, Ptr::new(missing)), 0);
+                assert_eq!(super::super::last_error(), ERROR_PROC_NOT_FOUND);
+                assert_eq!(GetProcAddress(&mut ctx, 0xdead_beef, Ptr::new(missing)), 0);
+                assert_eq!(super::super::last_error(), ERROR_MOD_NOT_FOUND);
+
+                assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(nodll)), 0);
+                assert_eq!(super::super::last_error(), ERROR_MOD_NOT_FOUND);
+                assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(0)), 0);
+                assert_eq!(super::super::last_error(), ERROR_INVALID_PARAMETER);
+            },
+        );
+    }
 
     #[test]
     fn lookup_lines() {
