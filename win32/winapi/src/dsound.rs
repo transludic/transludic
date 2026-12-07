@@ -212,14 +212,15 @@ fn gains_3d(p: &Params3d, l: &Listener3d, mute_at_max: bool) -> Option<(f32, f32
     distance = min + (distance - min) * l.rolloff_factor;
     // -20 log10(distance / min) dB: amplitude min / distance.
     let mut amp = (min / distance).min(1.0);
-    if p.cone_orientation != [0.0; 3] && p.inside_cone != p.outside_cone {
+    // (Cones only with inside <= outside: f32::clamp below wants min <= max.)
+    if p.cone_orientation != [0.0; 3] && p.inside_cone < p.outside_cone {
         let a = angle(p.cone_orientation, [-d[0], -d[1], -d[2]]).to_degrees();
         let inside = (p.inside_cone / 2) as f32;
         let mut outside = (p.outside_cone / 2) as f32;
         if outside == inside {
             outside += 1.0;
         }
-        let a = a.clamp(inside, outside);
+        let a = a.max(inside).min(outside);
         let cone = (a - inside) / (outside - inside) * p.cone_outside_volume as f32;
         amp *= gain(cone.round() as i32);
     }
