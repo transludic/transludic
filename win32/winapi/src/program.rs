@@ -15,7 +15,8 @@ use crate::kernel32;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum InitState {
     NotLoaded,
-    Initializing,
+    /// Its DllMain (or an import's) is running, on this thread.
+    Initializing(u32),
     Ready,
 }
 
@@ -108,17 +109,46 @@ pub fn load(ctx: &mut Context, name: &str) -> Option<u32> {
 /// lpvReserved; null for LoadLibrary and what that brings in. Storm (StarCraft) tells the two
 /// apart: loaded dynamically, it sets up a different MPQ crypt table, and then finds no file in
 /// any archive.
+///
+/// Another thread loading the module meanwhile waits until its DllMain has returned: Windows
+/// runs DllMain under the loader lock, which LoadLibrary takes too (Wine: dlls/ntdll/loader.c,
+/// LdrLoadDll holds loader_section through load_dll and process_attach). DllMain runs guest code
+/// with the winapi lock let go, so without the wait the second LoadLibrary returned a module that
+/// wasn't initialized yet (threads/dllrace). The thread running DllMain itself passes, as the
+/// loader lock is recursive (a DllMain loading a DLL, or imports that cycle).
 fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) {
+    let me = ctx.thread_id;
+    let state = || {
+        let mods = MODULES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mods.iter()
+            .find(|m| std::ptr::eq(m.data, data))
+            .map(|m| m.state)
+            .unwrap_or(InitState::Ready)
+    };
+    if let InitState::Initializing(t) = state()
+        && t != me
+    {
+        log::info!("{}: waiting for thread {t}'s DllMain", data.name);
+        crate::gil::wait_until(
+            None,
+            || match state() {
+                InitState::Initializing(_) => None,
+                _ => Some(()),
+            },
+            || None,
+        );
+    }
     {
         let mut mods = MODULES.lock().unwrap();
-        let m = mods
-            .iter_mut()
-            .find(|m| std::ptr::eq(m.data, data))
-            .unwrap();
+        let Some(m) = mods.iter_mut().find(|m| std::ptr::eq(m.data, data)) else {
+            return;
+        };
         if m.state != InitState::NotLoaded {
             return;
         }
-        m.state = InitState::Initializing;
+        m.state = InitState::Initializing(me);
     }
     for dep in data.imports {
         match find_by_name(dep) {
@@ -150,11 +180,14 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) {
             log::warn!("{}: DllMain returned FALSE", data.name);
         }
     }
-    let mut mods = MODULES.lock().unwrap();
-    mods.iter_mut()
-        .find(|m| std::ptr::eq(m.data, data))
-        .unwrap()
-        .state = InitState::Ready;
+    {
+        let mut mods = MODULES.lock().unwrap();
+        if let Some(m) = mods.iter_mut().find(|m| std::ptr::eq(m.data, data)) {
+            m.state = InitState::Ready;
+        }
+    }
+    // A thread waiting in ensure_init for this DllMain looks again.
+    crate::gil::signal();
 }
 
 /// The modules whose translated code is split out of the program's (host::code_module_index):
