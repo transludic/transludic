@@ -20,7 +20,7 @@ class FileH {
     let buf = new Uint8Array(0);
     return {
       write: async (d) => { buf = new Uint8Array(d instanceof ArrayBuffer ? d : d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength)); },
-      close: async () => { fs.writes++; this.data = buf; },
+      close: async () => { await sleep(fs.writeDelay); fs.writes++; this.data = buf; },
     };
   }
 }
@@ -48,7 +48,7 @@ class DirH {
   }
   async *entries() { for (const e of [...this.items]) yield e; }
 }
-const fs = { root: new DirH(""), getFileDelay: 0, writes: 0 };
+const fs = { root: new DirH(""), getFileDelay: 0, writeDelay: 0, writes: 0 };
 globalThis.FileSystemFileHandle = FileH;
 Object.defineProperty(globalThis, "navigator", {
   value: { storage: { getDirectory: async () => fs.root, estimate: async () => ({ quota: 1e12, usage: 0 }) } },
@@ -132,6 +132,7 @@ function game(sizes) {
 function reset() {
   fs.root = new DirH("");
   fs.getFileDelay = 0;
+  fs.writeDelay = 0;
   fs.writes = 0;
   Object.assign(server, { ignoreRange: false, offline: false, log: [] });
   server.faults.clear();
@@ -187,6 +188,22 @@ await test("transient failures and server errors on Range requests don't give Ra
   assert(!files.noRange && !files.stats.noRange, "Range still on");
   assert(await read(files, "big.u", 20 << 20, 1000), "later read");
   assert(server.log.every(([, r]) => r), "no whole download of the 40 MB file");
+});
+
+await test("a server ignoring Range: the whole file is fetched and stored once", async () => {
+  reset();
+  game({ "big.u": 3 << 20 });
+  server.ignoreRange = true;
+  fs.writeDelay = 200; // (Still being stored when the next read comes.)
+  const files = await open();
+  assert(await read(files, "big.u", 100, 1000), "first read");
+  assert(await read(files, "big.u", 5 * CHUNK + 3, 1000), "second read");
+  const piece = await files.fetchPiece("big.u", files.index.get("big.u"), 7, "fg");
+  void piece;
+  await settle(files);
+  assert(server.log.length === 1, `${server.log.length} requests`);
+  const cache = await (await fs.root.getDirectoryHandle("game")).getDirectoryHandle("cache");
+  assert([...cache.items.keys()].join() === files.index.get("big.u").hash, `cache: ${[...cache.items.keys()]}`);
 });
 
 if (failed) {

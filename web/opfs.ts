@@ -883,7 +883,7 @@ export class ProgramFiles {
         if (!d) return undefined;
         if (d.length === entry.size && n >= 0) {
           // The whole file (the server ignored the Range): store it whole, hand out the chunk.
-          if (!this.have.has(entry.hash!)) this.keepDownload(path, entry, -1, d);
+          this.keepWhole(path, entry, d);
           return d.subarray(n * CHUNK, n * CHUNK + size);
         }
         return d.length === size ? d : undefined;
@@ -893,7 +893,7 @@ export class ProgramFiles {
       });
     this.inflight.set(name, flight);
     const stored: Promise<boolean> = flight.data
-      .then(async (d) => (d && !this.have.has(entry.hash!) ? this.keepDownload(path, entry, n, d, true) : false))
+      .then(async (d) => (d && !this.have.has(entry.hash!) && (n < 0 || !this.storing.has(entry.hash!)) ? this.keepDownload(path, entry, n, d, true) : false))
       .catch(() => false)
       .finally(() => {
         // (An aborted download's place may have been taken by a new one.)
@@ -902,6 +902,23 @@ export class ProgramFiles {
       });
     this.storing.set(name, stored);
     return flight.data;
+  }
+
+  /** A whole file that came for a chunk (a server ignoring Range): stored, and until then read
+   * from memory, as a download of it would be (inflight, storing), so it isn't fetched again
+   * meanwhile nor written twice. */
+  private keepWhole(path: string, entry: Entry, d: Uint8Array) {
+    const name = entry.hash!;
+    if (this.have.has(name) || this.storing.has(name)) return;
+    const flight: Flight = { data: Promise.resolve(d), cls: "fg", abort: new AbortController(), got: d.length, total: d.length, aborted: false, whole: true };
+    if (!this.inflight.has(name)) this.inflight.set(name, flight);
+    const stored: Promise<boolean> = this.keepDownload(path, entry, -1, d, true)
+      .catch(() => false)
+      .finally(() => {
+        if (this.inflight.get(name) === flight) this.inflight.delete(name);
+        if (this.storing.get(name) === stored) this.storing.delete(name);
+      });
+    this.storing.set(name, stored);
   }
 
   /** Store a download (piece `n` of `path`, -1: whole), or keep it in memory if it can't be.
