@@ -156,7 +156,7 @@ fn new_file(ctx: &mut Context) -> u32 {
 fn with_file<R>(handle: u32, f: impl FnOnce(&mut host::fs::File) -> R) -> Option<R> {
     let mut k = kernel32::lock();
     match k.objects.get_mut(crate::HANDLE::from_raw(handle)) {
-        Some(Object::File(file)) => Some(f(file)),
+        Some(Object::File(file)) => Some(f(&mut file.get())),
         _ => None,
     }
 }
@@ -409,7 +409,10 @@ fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
     let host_path = kernel32::resolve_path(path);
     match opts.open(&host_path) {
         Ok(file) => {
-            let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
+            let h = kernel32::lock()
+                .objects
+                .add(Object::File(kernel32::SharedFile::new(file)))
+                .to_raw();
             let fd = new_fd(Target::File(h), text, append);
             Some((fd, stream))
         }

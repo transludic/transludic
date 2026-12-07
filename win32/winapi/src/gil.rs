@@ -854,6 +854,13 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// `blocking` in parallel mode only: a host call that touches no winapi state (a file read),
+/// done outside the winapi lock when threads run in parallel, and as before (keeping the turn)
+/// with turns, so the default mode's schedule doesn't change.
+pub fn blocking_if_parallel<R>(f: impl FnOnce() -> R) -> R {
+    if parallel() { blocking(f) } else { f() }
+}
+
 /// Sleep `ms` (host time) with the turn handed over: Sleep's and the idle wait's sleeps. With
 /// deterministic turns, a wait for that time (other threads run meanwhile; the clock moves when
 /// all of them wait).

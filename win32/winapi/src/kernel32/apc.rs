@@ -78,8 +78,10 @@ pub fn ReadFileEx(
 ) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let offset = overlapped_offset(ctx, lpOverlapped);
-    let mut kernel32 = super::lock();
-    let Some(super::Object::File(file)) = kernel32.objects.get_mut(hFile) else {
+    let Some(file) = (match super::lock().objects.get(hFile) {
+        Some(super::Object::File(file)) => Some(file.clone()),
+        _ => None,
+    }) else {
         static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 4 || n.is_power_of_two() {
@@ -88,25 +90,34 @@ pub fn ReadFileEx(
         set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
-    if let Err(err) = file.seek(SeekFrom::Start(offset)) {
-        log::warn!("ReadFileEx({hFile:?}): seek to {offset:#x}: {err}");
-        return false;
-    }
     let buf = &mut ctx.memory[lpBuffer..][..nNumberOfBytesToRead as usize];
-    let mut total = 0;
-    let mut error = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(err) => {
-                log::warn!("ReadFileEx({hFile:?}): {err}");
-                error = 0x1f; // ERROR_GEN_FAILURE
-                break;
+    // The seek and read are host calls (on the web sync calls to the file worker): outside
+    // kernel32's lock and the turn or winapi lock (SharedFile), the file locked throughout so
+    // another thread's read can't move the position in between.
+    let read = crate::gil::blocking_if_parallel(|| {
+        let mut file = file.get();
+        if let Err(err) = file.seek(SeekFrom::Start(offset)) {
+            log::warn!("ReadFileEx({hFile:?}): seek to {offset:#x}: {err}");
+            return None;
+        }
+        let mut total = 0;
+        let mut error = 0;
+        while total < buf.len() {
+            match file.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(err) => {
+                    log::warn!("ReadFileEx({hFile:?}): {err}");
+                    error = 0x1f; // ERROR_GEN_FAILURE
+                    break;
+                }
             }
         }
-    }
-    drop(kernel32);
+        Some((total, error))
+    });
+    let Some((total, error)) = read else {
+        return false;
+    };
     crate::idle::progress(crate::idle::Progress::Read);
     // Reading at or past the end: ERROR_HANDLE_EOF, and no completion routine.
     if total == 0 && nNumberOfBytesToRead != 0 && error == 0 {

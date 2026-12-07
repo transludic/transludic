@@ -16,7 +16,7 @@ pub enum Object {
     Mutex(Mutex),
     Semaphore(Semaphore),
     Timer(Timer),
-    File(host::fs::File),
+    File(SharedFile),
     FindHandle(crate::kernel32::FindHandle),
     FileMapping(crate::kernel32::FileMapping),
 }
@@ -44,6 +44,50 @@ impl Object {
             suspend: suspended as u32,
             refs: 2,
         })
+    }
+}
+
+/// An open file, shared so a read or write can run outside kernel32's lock (and outside the
+/// winapi lock: `gil::blocking`), the file under its own lock: a read on a loader thread is a
+/// host call (on the web, a sync call to the file worker, a fetch on a first visit) that took
+/// up to 30 ms with every other thread's winapi calls waiting (threads/PARALLEL.md).
+/// Read/Write/Seek lock it per call.
+#[derive(Clone)]
+pub struct SharedFile(std::sync::Arc<std::sync::Mutex<host::fs::File>>);
+
+impl SharedFile {
+    pub fn new(file: host::fs::File) -> Self {
+        SharedFile(std::sync::Arc::new(std::sync::Mutex::new(file)))
+    }
+
+    /// The file, locked (a panic elsewhere while it was held leaves it usable).
+    pub fn get(&self) -> std::sync::MutexGuard<'_, host::fs::File> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        self.get().set_len(len)
+    }
+}
+
+impl std::io::Read for SharedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.get().read(buf)
+    }
+}
+
+impl std::io::Write for SharedFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.get().write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.get().flush()
+    }
+}
+
+impl std::io::Seek for SharedFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.get().seek(pos)
     }
 }
 

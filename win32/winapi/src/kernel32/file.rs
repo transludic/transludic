@@ -457,7 +457,9 @@ pub(super) fn create_file(
                 // These succeed either way; the last error says whether the file was there.
                 super::set_last_error(if existed { 183 } else { 0 }); // ERROR_ALREADY_EXISTS
             }
-            let handle = lock().objects.add(Object::File(file));
+            let handle = lock()
+                .objects
+                .add(Object::File(super::SharedFile::new(file)));
             log::debug!("CreateFile({name:?}) = {handle:?}");
             if write && echoed(name) {
                 ECHO.lock().unwrap().push(handle.to_raw());
@@ -490,24 +492,35 @@ pub fn ReadFile(
     lpOverlapped: Ptr<()>,
 ) -> bool {
     assert_eq!(lpOverlapped.addr, 0);
-    let mut kernel32 = lock();
-    let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
+    let Some(file) = (match lock().objects.get(hFile) {
+        Some(Object::File(file)) => Some(file.clone()),
+        _ => None,
+    }) else {
         log::warn!("ReadFile({hFile:?}): unknown handle");
         return false;
     };
     let buf = &mut ctx.memory[lpBuffer.addr..][..nNumberOfBytesToRead as usize];
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(err) => {
-                log::warn!("ReadFile({hFile:?}): {err}");
-                return false;
+    // The read is a host call (on the web a sync call to the file worker, a fetch on a first
+    // visit): outside kernel32's lock, and in parallel mode outside the winapi lock (SharedFile).
+    let read = crate::gil::blocking_if_parallel(|| {
+        let mut file = file.get();
+        let mut total = 0;
+        while total < buf.len() {
+            match file.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(err) => return Err(err),
             }
         }
-    }
-    drop(kernel32);
+        Ok(total)
+    });
+    let total = match read {
+        Ok(total) => total,
+        Err(err) => {
+            log::warn!("ReadFile({hFile:?}): {err}");
+            return false;
+        }
+    };
     crate::idle::progress(crate::idle::Progress::Read);
     if lpNumberOfBytesRead.addr != 0 {
         lpNumberOfBytesRead

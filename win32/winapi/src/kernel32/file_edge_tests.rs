@@ -11,7 +11,12 @@ fn open(name: &str, data: &[u8]) -> (crate::HANDLE, std::path::PathBuf) {
     let path = std::env::temp_dir().join(format!("winapi-edge-{}-{name}", std::process::id()));
     std::fs::write(&path, data).unwrap();
     let file = host::fs::OpenOptions::new().read(true).open(&path).unwrap();
-    (lock().objects.add(Object::File(file)), path)
+    (
+        lock()
+            .objects
+            .add(Object::File(crate::kernel32::SharedFile::new(file))),
+        path,
+    )
 }
 
 fn read(ctx: &mut Context, h: crate::HANDLE, n: u32) -> (bool, u32) {
