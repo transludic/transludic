@@ -77,6 +77,9 @@ const WAVE_FORMAT_PCM: u16 = 1;
 #[allow(dead_code)]
 const DSERR_NODRIVER: u32 = make_dserror(120);
 const DSERR_INVALIDPARAM: u32 = 0x80070057;
+/// DSERR_UNSUPPORTED is E_NOTIMPL (include/dsound.h).
+const DSERR_UNSUPPORTED: u32 = 0x80004001;
+const DSERR_INVALIDCALL: u32 = make_dserror(50);
 
 /// DSBVOLUME/DSBPAN are in hundredths of a decibel of attenuation, with 0 as
 /// full volume and -10000 as silence.
@@ -430,7 +433,13 @@ impl Buffer {
             // Behind the cursor: what the host still holds, but at least the frames the filter
             // reads before it, which a program refilling up to the play cursor mustn't rewrite.
             let mut behind = host_queued_frames as f64 * step;
-            if self.looping {
+            {
+                // A one-shot too: Blood Money polls each one-shot's play cursor and takes a
+                // cursor still at 0 one game tick after Play for a finished sound. With the
+                // cursor a whole host queue (100 ms) behind, it released most short one-shots
+                // after ~80 ms and started the next at once: 10-16x Wine's one-shots at the
+                // M00 jetty. Wine's play cursor is one mixing period behind for every buffer.
+                //
                 // A program streaming through a short looping buffer refills each part once the
                 // play cursor has left it. With the play cursor a whole host queue behind the
                 // mixer (100 ms; Blood Money streams music and speech through 200 ms buffers,
@@ -451,8 +460,7 @@ impl Buffer {
                 // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCurrentPosition reports
                 // sec_playpos, which mixer.c cp_fields sets to where the mixer's last chunk began:
                 // one mixing period behind the write cursor, never the device's queue behind
-                // that. We differ only in still reporting what is heard for one-shots (unchanged
-                // here) and in capping at PLAY_LAG_MS rather than one period.
+                // that. We differ only in capping at PLAY_LAG_MS rather than one period.
                 behind = behind
                     .min(frames / 8.0)
                     .min(self.format.rate as f64 * PLAY_LAG_MS / 1000.0);
@@ -469,6 +477,14 @@ impl Buffer {
             };
         }
         let play = (play.floor() as u32).min(frames as u32 - 1);
+        if !self.playing {
+            // Stopped, or past a one-shot's natural end (the mixer then set the cursor to 0):
+            // the write cursor is the play cursor. Wine: dlls/dsound/buffer.c
+            // IDirectSoundBufferImpl_Stop (sec_mixpos = sec_playpos) and mixer.c cp_fields (at
+            // a one-shot's end ipos = 0, then sec_playpos = sec_mixpos).
+            let at = play.wrapping_mul(frame_bytes);
+            return (at, at);
+        }
         (play * frame_bytes, read as u32 * frame_bytes)
     }
 
@@ -1267,9 +1283,32 @@ pub mod IDirectSound {
         pUnkOuter: u32,
     ) -> u32 {
         assert_eq!(pUnkOuter, 0);
-        let desc = <DSBUFFERDESC>::read_from_prefix(&ctx.memory[lpcDSBufferDesc..])
+        let mut desc = <DSBUFFERDESC>::read_from_prefix(&ctx.memory[lpcDSBufferDesc..])
             .unwrap()
             .0;
+        if lplpDirectSoundBuffer != 0 {
+            ctx.memory.write::<u32>(lplpDirectSoundBuffer, 0);
+        }
+        // No hardware mixing: a secondary buffer that must be in hardware is refused, so a game
+        // probing for hardware (3D) voices falls back to software ones, as under Wine and under
+        // Windows since Vista (Blood Money probes with 0x300b4 and then uses 0x300b0 voices, as
+        // under Wine).
+        // Wine: dlls/dsound/dsound.c DirectSoundDevice_CreateSoundBuffer ("unable to create
+        // hardware buffer").
+        let primary = desc.dwFlags.contains(DSBCAPS_FLAGS::PRIMARYBUFFER);
+        if !primary && desc.dwFlags.contains(DSBCAPS_FLAGS::LOCHARDWARE) {
+            log::warn!(
+                "dsound: CreateSoundBuffer flags {:#x}: unable to create hardware buffer: DSERR_UNSUPPORTED",
+                desc.dwFlags.bits()
+            );
+            return DSERR_UNSUPPORTED;
+        }
+        // The primary buffer ignores DSBCAPS_LOC* and is always in software.
+        // Wine: dlls/dsound/dsound.c DirectSoundDevice_CreateSoundBuffer (primary branch).
+        if primary {
+            desc.dwFlags.remove(DSBCAPS_FLAGS::LOCHARDWARE);
+            desc.dwFlags.insert(DSBCAPS_FLAGS::LOCSOFTWARE);
+        }
         // A secondary buffer of DSBSIZE_MIN (4) to DSBSIZE_MAX (0x0FFFFFFF) bytes, as DirectSound
         // checks: 0 is no buffer to play, and a garbage size would be gigabytes of heap.
         let bytes = desc.dwBufferBytes;
@@ -1282,7 +1321,6 @@ pub mod IDirectSound {
 
         let addr = IDirectSoundBuffer::new(ctx);
 
-        let primary = desc.dwFlags.contains(DSBCAPS_FLAGS::PRIMARYBUFFER);
         let format = if desc.lpwfxFormat != 0 {
             let fmt = <WAVEFORMATEX>::read_from_prefix(&ctx.memory[desc.lpwfxFormat..])
                 .unwrap()
@@ -1357,24 +1395,56 @@ pub mod IDirectSound {
         DS_OK
     }
 
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_GetCaps, with the caps DirectSoundDevice_Create
+    // sets: a software mixer (every format, continuous rate, "certified"), one primary buffer,
+    // one hardware mixing buffer at most and none free, no hardware 3D buffers or memory.
     #[win32_derive::dllexport]
     pub fn GetCaps(ctx: &mut Context, _this: u32, lpDSCaps: u32) -> u32 {
         if lpDSCaps == 0 {
             return DSERR_INVALIDPARAM;
         }
-        // DSCAPS: dwSize, dwFlags, then a long run of counters. Report a
-        // software-only device with generous limits and zero everything else.
+        const DSCAPS_PRIMARYMONO: u32 = 0x0000_0001;
         const DSCAPS_PRIMARYSTEREO: u32 = 0x0000_0002;
+        const DSCAPS_PRIMARY8BIT: u32 = 0x0000_0004;
         const DSCAPS_PRIMARY16BIT: u32 = 0x0000_0008;
         const DSCAPS_CONTINUOUSRATE: u32 = 0x0000_0010;
+        const DSCAPS_CERTIFIED: u32 = 0x0000_0040;
+        const DSCAPS_SECONDARYMONO: u32 = 0x0000_0100;
+        const DSCAPS_SECONDARYSTEREO: u32 = 0x0000_0200;
+        const DSCAPS_SECONDARY8BIT: u32 = 0x0000_0400;
+        const DSCAPS_SECONDARY16BIT: u32 = 0x0000_0800;
+        const DSBFREQUENCY_MIN: u32 = 100;
+        const DSBFREQUENCY_MAX: u32 = 200_000;
         let size = ctx.memory.read::<u32>(lpDSCaps);
-        ctx.memory[lpDSCaps + 4..][..(size as usize).saturating_sub(4)].fill(0);
-        ctx.memory.write::<u32>(
-            lpDSCaps + 4,
-            DSCAPS_PRIMARYSTEREO | DSCAPS_PRIMARY16BIT | DSCAPS_CONTINUOUSRATE,
-        );
-        ctx.memory.write::<u32>(lpDSCaps + 8, 100); // dwMinSecondarySampleRate
-        ctx.memory.write::<u32>(lpDSCaps + 12, 100000); // dwMaxSecondarySampleRate
+        if (size as usize) < std::mem::size_of::<DSCAPS>() {
+            log::warn!("dsound: GetCaps dwSize {size}: DSERR_INVALIDPARAM");
+            return DSERR_INVALIDPARAM;
+        }
+        // Wine sets every field but dwSize and the two reserved ones (left as the caller had
+        // them).
+        let caps = DSCAPS {
+            dwSize: size,
+            dwFlags: DSCAPS_PRIMARY8BIT
+                | DSCAPS_PRIMARY16BIT
+                | DSCAPS_PRIMARYMONO
+                | DSCAPS_PRIMARYSTEREO
+                | DSCAPS_SECONDARY8BIT
+                | DSCAPS_SECONDARY16BIT
+                | DSCAPS_SECONDARYMONO
+                | DSCAPS_SECONDARYSTEREO
+                | DSCAPS_CONTINUOUSRATE
+                | DSCAPS_CERTIFIED,
+            dwMinSecondarySampleRate: DSBFREQUENCY_MIN,
+            dwMaxSecondarySampleRate: DSBFREQUENCY_MAX,
+            dwPrimaryBuffers: 1,
+            dwMaxHwMixingAllBuffers: 1,
+            dwMaxHwMixingStaticBuffers: 1,
+            dwMaxHwMixingStreamingBuffers: 1,
+            dwReserved1: ctx.memory.read::<u32>(lpDSCaps.wrapping_add(88)),
+            dwReserved2: ctx.memory.read::<u32>(lpDSCaps.wrapping_add(92)),
+            ..Default::default()
+        };
+        ctx.memory.write(lpDSCaps, caps);
         DS_OK
     }
 
@@ -1386,6 +1456,18 @@ pub mod IDirectSound {
         pDSBufferOriginal: u32,
         ppDSBufferDuplicate: u32,
     ) -> u32 {
+        if pDSBufferOriginal == 0 || ppDSBufferDuplicate == 0 {
+            return DSERR_INVALIDPARAM;
+        }
+        match lock().buffers.get(&pDSBufferOriginal) {
+            None => return DSERR_INVALIDPARAM,
+            Some(original) if original.primary => {
+                log::warn!("dsound: DuplicateSoundBuffer of the primary buffer: DSERR_INVALIDCALL");
+                ctx.memory.write::<u32>(ppDSBufferDuplicate, 0);
+                return DSERR_INVALIDCALL;
+            }
+            Some(_) => {}
+        }
         let addr = IDirectSoundBuffer::new(ctx);
 
         let mut state = lock();
@@ -1571,6 +1653,9 @@ pub mod IDirectSoundBuffer {
         if (dwSize as usize) < std::mem::size_of::<DSBCAPS>() {
             return DSERR_INVALIDPARAM;
         }
+        // Every buffer is mixed in software (CreateSoundBuffer refuses LOCHARDWARE ones).
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCaps.
+        let flags = flags | DSBCAPS_FLAGS::LOCSOFTWARE;
         ctx.memory.write(
             lpDSBufferCaps,
             DSBCAPS {
@@ -1693,6 +1778,7 @@ pub mod IDirectSoundBuffer {
     pub fn GetStatus(ctx: &mut Context, this: u32, lpdwStatus: u32) -> u32 {
         const DSBSTATUS_PLAYING: u32 = 0x0001;
         const DSBSTATUS_LOOPING: u32 = 0x0004;
+        const DSBSTATUS_LOCSOFTWARE: u32 = 0x0010;
         // Games wait for a sound to finish by polling this, without pumping
         // messages meanwhile. Mixing here is what lets that wait end: otherwise
         // the app waits for playback that only advances when the app moves on.
@@ -1707,6 +1793,11 @@ pub mod IDirectSoundBuffer {
             if buffer.looping {
                 status |= DSBSTATUS_LOOPING;
             }
+        }
+        // A deferred buffer was placed in software. Wine: dlls/dsound/buffer.c
+        // IDirectSoundBufferImpl_GetStatus.
+        if buffer.caps_flags.contains(DSBCAPS_FLAGS::LOCDEFER) {
+            status |= DSBSTATUS_LOCSOFTWARE;
         }
         drop(state);
         ctx.memory.write::<u32>(lpdwStatus, status);
@@ -2027,6 +2118,39 @@ pub struct DSBCAPS {
     pub dwUnlockTransferRate: u32,
     pub dwPlayCpuOverhead: u32,
 }
+
+/// What IDirectSound::GetCaps reports (include/dsound.h, 96 bytes).
+#[repr(C)]
+#[derive(
+    Debug, Default, Clone, Copy, zerocopy::IntoBytes, zerocopy::FromBytes, zerocopy::Immutable,
+)]
+pub struct DSCAPS {
+    pub dwSize: u32,
+    pub dwFlags: u32,
+    pub dwMinSecondarySampleRate: u32,
+    pub dwMaxSecondarySampleRate: u32,
+    pub dwPrimaryBuffers: u32,
+    pub dwMaxHwMixingAllBuffers: u32,
+    pub dwMaxHwMixingStaticBuffers: u32,
+    pub dwMaxHwMixingStreamingBuffers: u32,
+    pub dwFreeHwMixingAllBuffers: u32,
+    pub dwFreeHwMixingStaticBuffers: u32,
+    pub dwFreeHwMixingStreamingBuffers: u32,
+    pub dwMaxHw3DAllBuffers: u32,
+    pub dwMaxHw3DStaticBuffers: u32,
+    pub dwMaxHw3DStreamingBuffers: u32,
+    pub dwFreeHw3DAllBuffers: u32,
+    pub dwFreeHw3DStaticBuffers: u32,
+    pub dwFreeHw3DStreamingBuffers: u32,
+    pub dwTotalHwMemBytes: u32,
+    pub dwFreeHwMemBytes: u32,
+    pub dwMaxContigFreeHwMemBytes: u32,
+    pub dwUnlockTransferRateHwBuffers: u32,
+    pub dwPlayCpuOverheadSwBuffers: u32,
+    pub dwReserved1: u32,
+    pub dwReserved2: u32,
+}
+const _: () = assert!(std::mem::size_of::<DSCAPS>() == 96);
 
 /// Packed because Windows' WAVEFORMATEX is 18 bytes: cbSize sits at offset 16
 /// with nothing after it, and callers size their buffers by that.
@@ -2382,14 +2506,53 @@ mod tests {
             lag <= frames / 8 + 1,
             "play {play} write {write}: {lag} frames behind"
         );
-        // A one-shot still reports what is heard.
+        // A one-shot's play cursor is as close behind (Wine: mixer.c cp_fields sets sec_playpos
+        // for every buffer).
         let mut once = buffer(&mut mem, HOST_RATE, 2, frames, false);
         let mut out = vec![(0f32, 0f32); frames as usize / 2];
         for chunk in out.chunks_mut(CHUNK_FRAMES) {
             once.mix(&mem, chunk, &filter, &mut scratch);
         }
         let (play, write) = once.positions(queued);
-        assert_eq!((write - play) / 4, queued);
+        let most = (HOST_RATE as f64 * PLAY_LAG_MS / 1000.0) as u32 + 1;
+        assert!(
+            (write - play) / 4 <= most,
+            "one-shot: play {play} write {write}"
+        );
+    }
+
+    /// A one-shot just started (Blood Money's 3D sounds: it polls the play cursor once a game
+    /// tick and takes a cursor still at 0 for a finished sound): after the mixer's first chunk,
+    /// with 100 ms queued in the host, the play cursor has left 0, as Wine's (mixer.c cp_fields:
+    /// sec_playpos is where the last chunk began). At its natural end the buffer stops and both
+    /// cursors read 0 (cp_fields: ipos = 0, then sec_playpos = sec_mixpos).
+    #[test]
+    fn one_shot_cursor_as_wine() {
+        let mut mem = Memory::leak_new(1 << 20);
+        let frames = 7243; // Blood Money's 14486-byte one-shot, mono 16-bit
+        for rate in [HOST_RATE, 31664] {
+            let mut once = buffer(&mut mem, rate, 1, frames, false);
+            let filter = Filter::new(rate, HOST_RATE);
+            let mut scratch = Default::default();
+            let mut out = vec![(0f32, 0f32); CHUNK_FRAMES];
+            once.mix(&mem, &mut out, &filter, &mut scratch);
+            let queued = HOST_RATE / 10; // 100 ms
+            let (play, write) = once.positions(queued);
+            assert!(
+                play > 0,
+                "{rate} Hz: play {play} write {write} after one chunk"
+            );
+            assert!(once.playing);
+            let mut out = vec![(0f32, 0f32); 2 * frames as usize];
+            // (The mixer mixes only playing buffers.)
+            for chunk in out.chunks_mut(CHUNK_FRAMES) {
+                if once.playing {
+                    once.mix(&mem, chunk, &filter, &mut scratch);
+                }
+            }
+            assert!(!once.playing, "{rate} Hz: still playing past the end");
+            assert_eq!(once.positions(queued), (0, 0), "{rate} Hz: past the end");
+        }
     }
 
     /// Galaxy's 1 s looping buffer (Unreal-engine games): it writes each block 40 ms past the
