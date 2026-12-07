@@ -197,7 +197,9 @@ class MessageQueue implements PadSink {
       this.touch(() => this.enqueue(new PointerEvent("pointermove", e)));
       this.touch(() => this.enqueue(e));
     };
-    const other = (e: PointerEvent) => {
+    /** `cancelled`: the browser took the touch over (iOS: a system gesture, a scroll), so a
+     * held press is let go but nothing is clicked. */
+    const other = (e: PointerEvent, cancelled = false) => {
       debug(e);
       const touch = e.pointerType !== "mouse";
       if ((touch ? TOUCH_RELATIVE : RELATIVE) && e.type === "pointermove") {
@@ -276,6 +278,11 @@ class MessageQueue implements PadSink {
         this.tap = undefined;
         if (!tap) return;
         clearTimeout(tap.press);
+        if (cancelled) {
+          this.disarm(tap);
+          if (tap.held) this.touch(() => this.touchButton(false), 0);
+          return;
+        }
         // The button is chosen once for the tap, as it lifts: the right one for an armed
         // long-press or in Order mode (a mode button released before the click's own release,
         // a step later, doesn't split it).
@@ -311,7 +318,7 @@ class MessageQueue implements PadSink {
     };
     dom.onpointerup = other;
     dom.onpointermove = other;
-    dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e));
+    dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e), true);
     dom.oncontextmenu = this.discard;
     // The wheel (and two-finger trackpad scrolling) in notches: Deus Ex switches belt items,
     // lists scroll. Pixel deltas add up to a notch every WHEEL_PX.
