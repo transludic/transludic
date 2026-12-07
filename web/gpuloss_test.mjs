@@ -21,7 +21,7 @@ await ts("gpuloss");
 await ts("webgl");
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 await ts("gljournal");
-const { GpuLoss, DEVICE_OK, DEVICE_LOST, DEVICE_NOT_RESET, watchWebGpu } = await import(join(dir, "gpuloss.js"));
+const { GpuLoss, DEVICE_OK, DEVICE_LOST, DEVICE_NOT_RESET, POLL, watchWebGpu } = await import(join(dir, "gpuloss.js"));
 
 // ---- a fake environment: time moves by hand, intervals run when it does
 function env({ running = true, reloads = [] } = {}) {
@@ -77,19 +77,61 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   assert.deepEqual(e.reloaded, []);
 }
 
-// 2. No Reset within RESET_MS of running time: reload. Hidden time doesn't count.
+// 2. The no-Reset fallback is by progress: only a program that keeps polling (RESET_POLLS
+// TestCooperativeLevel/Present calls) through RESET_MS of running time is reloaded. Hidden and
+// frozen time don't count; a slow poller isn't reloaded before its polls; an idle one never.
 {
   const e = env({ running: false }), g = new GpuLoss(e), w = word();
   g.attach(w);
-  const done = g.lost("WebGL context", async () => true);
+  const poll = (n) => Atomics.add(w, 0, n * POLL); // (d3d9 note_poll)
+  const done = g.lost("WebGPU device", async () => true);
   await flush();
+  assert.equal(Atomics.load(w, 0), DEVICE_NOT_RESET);
+  poll(GpuLoss.RESET_POLLS * 2);
   await e.advance(GpuLoss.RESET_MS * 2);
-  assert.deepEqual(e.reloaded, [], "a hidden page's time doesn't count");
+  assert.deepEqual(e.reloaded, [], "hidden time doesn't count");
   e.setRunning(true);
-  await e.advance(GpuLoss.RESET_MS + 200);
+  // A freeze: the clock jumps a minute between two checks (timers don't catch up: one fires);
+  // at most MAX_STEP_MS of it counts.
+  e.t += 60_000;
+  for (const tm of e.timers.values()) tm.due = e.t;
+  await e.advance(100);
+  assert.deepEqual(e.reloaded, [], "frozen time doesn't count");
+  await e.advance(GpuLoss.RESET_MS);
+  assert.equal(e.reloaded.length, 1, "polling, running, no Reset: reloaded");
   await done;
-  assert.equal(e.reloaded.length, 1);
   assert.equal(g.outcome, "reload");
+}
+{
+  // Slow but polling: past RESET_MS, but not yet RESET_POLLS polls.
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  const done = g.lost("WebGPU device", async () => true);
+  await flush();
+  for (let i = 0; i < 40; i++) {
+    Atomics.add(w, 0, 5 * POLL);
+    await e.advance(1000);
+  }
+  assert.ok(Atomics.load(w, 0) >>> 8 < GpuLoss.RESET_POLLS);
+  assert.deepEqual(e.reloaded, [], "a slow poller isn't reloaded before RESET_POLLS polls");
+  // Its Reset comes late: in place (the state byte decides, whatever the count).
+  Atomics.store(w, 0, DEVICE_OK);
+  await e.advance(200);
+  await done;
+  assert.equal(g.outcome, "in-place");
+  assert.equal(g.dropping(), false);
+}
+{
+  // Idle (no d3d9 calls: paused, waiting for focus): waited for, however long.
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  void g.lost("WebGPU device", async () => true);
+  await flush();
+  await e.advance(10 * 60_000);
+  assert.deepEqual(e.reloaded, []);
+  // The state byte is what dropping reads, not the polls above it.
+  Atomics.store(w, 0, DEVICE_OK + 7 * POLL);
+  assert.equal(g.dropping(), false);
 }
 
 // 3. Recreation fails: reload with the fallback; never answers: reload after RECREATE_MS.

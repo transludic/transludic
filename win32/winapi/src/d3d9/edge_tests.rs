@@ -363,6 +363,15 @@ fn lost_device_until_reset() {
         );
         assert_eq!(present(&mut ctx), D3DERR_DEVICELOST);
         assert_eq!(chain_present(&mut ctx), D3DERR_DEVICELOST);
+        // Each poll while not reset is counted above the state byte, for the page.
+        assert_eq!(
+            DEVICE_STATE.load(Ordering::Acquire),
+            DEVICE_NOT_RESET + 3 * POLL
+        );
+        assert_eq!(
+            IDirect3DDevice9::TestCooperativeLevel(&mut ctx, 0),
+            D3DERR_DEVICENOTRESET
+        );
         assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
         assert_eq!(DEVICE_STATE.load(Ordering::Acquire), DEVICE_OK);
         assert_eq!(IDirect3DDevice9::TestCooperativeLevel(&mut ctx, 0), S_OK);

@@ -15,12 +15,18 @@
  *    again (its managed resources come back from their guest copies) and stores DEVICE_OK.
  * The last resort, a short notice and a reload: a program with no such word (no Direct3D 9
  * device: an OpenGL game without the WebGL journal, d3d6), a device that can't be had again
- * within RECREATE_MS (WebGPU: then the reload falls back to WebGL), or a program that doesn't
- * Reset within RESET_MS of the page's running time (visible and not paused). */
+ * within RECREATE_MS (WebGPU: then the reload falls back to WebGL), or a program that shows it
+ * won't Reset: it polled (TestCooperativeLevel, Present) RESET_POLLS times since DEVICE_NOT_RESET
+ * and RESET_MS of the page's running time passed (visible, not paused, not frozen). A program
+ * that makes no d3d9 calls (paused, waiting for focus) is idle, not stuck: it's waited for. */
 
 export const DEVICE_OK = 0;
 export const DEVICE_LOST = 1;
 export const DEVICE_NOT_RESET = 2;
+/** The word: the state in its low byte; above it (the upper 24 bits), while DEVICE_NOT_RESET, the
+ * program's polls since (d3d9 mod.rs note_poll). */
+export const POLL = 1 << 8;
+const stateOf = (word: Uint32Array) => Atomics.load(word, 0) & 0xff;
 /** The word's name (Host::word). */
 export const DEVICE_WORD = "d3d9Device";
 
@@ -39,8 +45,13 @@ export interface LossEnv {
 }
 
 export class GpuLoss {
-  /** The program's running time to Reset after the new device is ready. */
+  /** The page's running time a polling program has to Reset after the new device is ready... */
   static readonly RESET_MS = 10_000;
+  /** ...and the polls (TestCooperativeLevel, Present) it makes meanwhile without one. */
+  static readonly RESET_POLLS = 300;
+  /** At most this much of an interval between two checks counts as running time: a frozen
+   * page (a suspended process, a throttled tab) jumps the clock when it wakes. */
+  static readonly MAX_STEP_MS = 250;
   /** The page's time to get a device or the context back. */
   static readonly RECREATE_MS = 15_000;
   /** More reloads than this within RELOAD_WINDOW_MS: stop, and say so. */
@@ -64,7 +75,7 @@ export class GpuLoss {
   /** Whether a command buffer from the worker is dropped: recorded for a lost device, or the page
    * is about to reload (frames drawn on a dead device would only look like a recovery). */
   dropping(): boolean {
-    return this.reloading || (!!this.word && Atomics.load(this.word, 0) !== DEVICE_OK);
+    return this.reloading || (!!this.word && stateOf(this.word) !== DEVICE_OK);
   }
 
   /** `what` (e.g. "WebGPU device") was lost. `recreate` gets a new one: true when the page can draw
@@ -107,9 +118,10 @@ export class GpuLoss {
       let last = env.now();
       const id = env.setInterval(() => {
         const now = env.now();
-        if (env.running()) ran += now - last;
+        if (env.running()) ran += Math.min(now - last, GpuLoss.MAX_STEP_MS);
         last = now;
-        const state = Atomics.load(word, 0);
+        const v = Atomics.load(word, 0);
+        const state = v & 0xff, polls = v >>> 8;
         if (state === DEVICE_OK) {
           env.clearInterval(id);
           this.handling = false;
@@ -121,9 +133,9 @@ export class GpuLoss {
           env.clearInterval(id);
           this.handling = false;
           done();
-        } else if (ran >= GpuLoss.RESET_MS) {
+        } else if (ran >= GpuLoss.RESET_MS && polls >= GpuLoss.RESET_POLLS) {
           env.clearInterval(id);
-          env.log(`GPU recovery: the program didn't reset its device in ${GpuLoss.RESET_MS} ms: reloading`);
+          env.log(`GPU recovery: the program polled its device ${polls} times in ${Math.round(ran)} ms of running time without a Reset: reloading`);
           this.reload(`The ${what} was lost. Reloading the game...`);
           done();
         }
