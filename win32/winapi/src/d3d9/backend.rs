@@ -2927,6 +2927,12 @@ pub type Frame = Option<(Vec<u8>, u32, u32)>;
 pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
     let frame = with(ctx, |b| {
         b.count_frame();
+        // A program that changed resolution (Reset, then MoveWindow to the new size): frames
+        // are drawn at the window's new size, as the OpenGL path does (opengl32 front.rs
+        // follow_window_size). Halo at 1280x1024 natively showed its 640x480 frame in a corner.
+        if let Some((ww, wh)) = crate::user32::host_window_size() {
+            b.r.resize(ww, wh);
+        }
         let (fb, (w, h)) = b.framebuffer(ctx, st, [backbuffer, 0, 0, 0], 0)?;
         let frame_fbo = b.r.frame_fbo();
         let (fw_, fh) = (b.r.width * b.r.scale(), b.r.height * b.r.scale());
