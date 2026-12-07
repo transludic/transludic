@@ -373,3 +373,166 @@ fn ds3d_buffer_is_not_faked() {
         },
     );
 }
+
+/// The game's hardware 3D voice probe (Blood Money: flags 0x300b4, 32 bytes of 22050 Hz mono
+/// 16-bit): a secondary DSBCAPS_LOCHARDWARE buffer is refused with DSERR_UNSUPPORTED (E_NOTIMPL),
+/// the out pointer set to NULL and no buffer made, as Wine does. Wine: dlls/dsound/tests/dsound.c
+/// test_hw_buffers ("hr == E_NOTIMPL /* don't support hw buffers */"), dsound8.c the same.
+#[test]
+fn create_hardware_buffer_unsupported() {
+    in_own_process(
+        concat!(module_path!(), "::create_hardware_buffer_unsupported"),
+        || {
+            let mut ctx = context();
+            init();
+            let (desc_at, fmt_at, out) = (0x2000, 0x2100, 0x2200);
+            ctx.memory.write(
+                fmt_at,
+                WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_PCM,
+                    nChannels: 1,
+                    nSamplesPerSec: 22050,
+                    nAvgBytesPerSec: 44100,
+                    nBlockAlign: 2,
+                    wBitsPerSample: 16,
+                    cbSize: 0,
+                },
+            );
+            for flags in [
+                0x300b4,
+                DSBCAPS_FLAGS::LOCHARDWARE.bits(),
+                (DSBCAPS_FLAGS::GETCURRENTPOSITION2
+                    | DSBCAPS_FLAGS::LOCHARDWARE
+                    | DSBCAPS_FLAGS::CTRLVOLUME)
+                    .bits(),
+            ] {
+                ctx.memory.write(
+                    desc_at,
+                    DSBUFFERDESC {
+                        dwSize: 36,
+                        dwFlags: DSBCAPS_FLAGS::from_bits_retain(flags),
+                        dwBufferBytes: 32,
+                        dwReserved: 0,
+                        lpwfxFormat: fmt_at,
+                    },
+                );
+                ctx.memory.write::<u32>(out, 0xdead_beef);
+                assert_eq!(
+                    IDirectSound::CreateSoundBuffer(&mut ctx, 0, desc_at, out, 0),
+                    0x8000_4001,
+                    "flags {flags:#x}"
+                );
+                assert_eq!(ctx.memory.read::<u32>(out), 0, "flags {flags:#x}");
+                assert!(lock().buffers.is_empty(), "flags {flags:#x}");
+            }
+        },
+    );
+}
+
+/// IDirectSound::GetCaps reports Wine's device: a software mixer (flags 0xf5f, as Wine's trace
+/// of Blood Money shows), one primary buffer, one hardware mixing buffer at most and none free,
+/// no hardware 3D buffers; and refuses a DSCAPS smaller than its 96 bytes.
+/// Wine: dlls/dsound/dsound.c DirectSoundDevice_Create, IDirectSound8Impl_GetCaps;
+/// tests/dsound.c test_hw_buffers (dwPrimaryBuffers == 1).
+#[test]
+fn device_caps_match_wine() {
+    let mut ctx = context();
+    let at = 0x2000;
+    ctx.memory[at..][..96].fill(0xab);
+    ctx.memory.write::<u32>(at, 96);
+    assert_eq!(IDirectSound::GetCaps(&mut ctx, 0, at), DS_OK);
+    let caps = <DSCAPS>::read_from_prefix(&ctx.memory[at..]).unwrap().0;
+    assert_eq!(caps.dwSize, 96);
+    assert_eq!(caps.dwFlags, 0xf5f);
+    assert_eq!(caps.dwMinSecondarySampleRate, 100);
+    assert_eq!(caps.dwMaxSecondarySampleRate, 200_000);
+    assert_eq!(caps.dwPrimaryBuffers, 1);
+    assert_eq!(
+        (
+            caps.dwMaxHwMixingAllBuffers,
+            caps.dwMaxHwMixingStaticBuffers,
+            caps.dwMaxHwMixingStreamingBuffers
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        (
+            caps.dwFreeHwMixingAllBuffers,
+            caps.dwFreeHwMixingStaticBuffers,
+            caps.dwFreeHwMixingStreamingBuffers
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        [
+            caps.dwMaxHw3DAllBuffers,
+            caps.dwMaxHw3DStaticBuffers,
+            caps.dwMaxHw3DStreamingBuffers,
+            caps.dwFreeHw3DAllBuffers,
+            caps.dwFreeHw3DStaticBuffers,
+            caps.dwFreeHw3DStreamingBuffers,
+            caps.dwTotalHwMemBytes,
+            caps.dwFreeHwMemBytes,
+            caps.dwMaxContigFreeHwMemBytes,
+            caps.dwUnlockTransferRateHwBuffers,
+            caps.dwPlayCpuOverheadSwBuffers,
+        ],
+        [0; 11]
+    );
+    // The reserved fields are the caller's.
+    assert_eq!(
+        (caps.dwReserved1, caps.dwReserved2),
+        (0xabab_abab, 0xabab_abab)
+    );
+
+    for size in [0, 4, 95] {
+        ctx.memory.write::<u32>(at, size);
+        assert_eq!(
+            IDirectSound::GetCaps(&mut ctx, 0, at),
+            DSERR_INVALIDPARAM,
+            "{size}"
+        );
+    }
+    assert_eq!(IDirectSound::GetCaps(&mut ctx, 0, 0), DSERR_INVALIDPARAM);
+}
+
+/// A buffer's GetCaps says it's in software (Wine ORs in DSBCAPS_LOCSOFTWARE), its GetStatus
+/// says so for a LOCDEFER buffer, and the primary buffer can't be duplicated (DSERR_INVALIDCALL,
+/// NULL out). Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCaps and _GetStatus,
+/// dsound.c DirectSoundDevice_DuplicateSoundBuffer.
+#[test]
+fn buffers_are_software() {
+    in_own_process(concat!(module_path!(), "::buffers_are_software"), || {
+        let mut ctx = context();
+        init();
+        let (this, primary) = (0x7000_0001, 0x7000_0002);
+        let (caps_at, status_at, out) = (0x2000, 0x2100, 0x2200);
+
+        let mut b = buffer(32, 1, 16);
+        b.caps_flags = DSBCAPS_FLAGS::from_bits_retain(0x300b0) | DSBCAPS_FLAGS::LOCDEFER;
+        lock().buffers.insert(this, b);
+        ctx.memory.write::<u32>(caps_at, 20);
+        assert_eq!(IDirectSoundBuffer::GetCaps(&mut ctx, this, caps_at), DS_OK);
+        let flags = ctx.memory.read::<u32>(caps_at + 4);
+        assert_eq!(flags, 0x300b0 | 0x40000 | 0x8, "{flags:#x}");
+        assert_eq!(flags & DSBCAPS_FLAGS::LOCHARDWARE.bits(), 0);
+
+        assert_eq!(
+            IDirectSoundBuffer::GetStatus(&mut ctx, this, status_at),
+            DS_OK
+        );
+        assert_eq!(ctx.memory.read::<u32>(status_at), 0x10); // DSBSTATUS_LOCSOFTWARE
+
+        let mut p = buffer(0, 2, 16);
+        p.primary = true;
+        p.caps_flags = DSBCAPS_FLAGS::PRIMARYBUFFER | DSBCAPS_FLAGS::LOCSOFTWARE;
+        lock().buffers.insert(primary, p);
+        ctx.memory.write::<u32>(out, 0xdead_beef);
+        assert_eq!(
+            IDirectSound::DuplicateSoundBuffer(&mut ctx, 0, primary, out),
+            DSERR_INVALIDCALL
+        );
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
+        assert_eq!(lock().buffers.len(), 2);
+    });
+}
