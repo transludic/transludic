@@ -1111,7 +1111,7 @@ pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {
         crate::gl::exports::glHint(_ctx, a0 as _, a1 as _);
         return;
     }
-    // GL 1.x front: nothing to do (a hint: ignoring it is conformant (GL 1.1 spec 5.6)).
+    // GL 1.x front: nothing to do. A hint may be ignored (GL 1.1 spec 5.6; Mesa: main/hint.c only stores it).
 }
 
 #[win32_derive::dllexport]
@@ -1178,7 +1178,7 @@ pub fn glFlush(_ctx: &mut Context) {
         crate::gl::exports::glFlush(_ctx);
         return;
     }
-    // GL 1.x front: nothing to do (nothing is queued past a draw call: conformant).
+    // GL 1.x front: nothing to do; draws reach GLES when made (Mesa: main/context.c _mesa_Flush only flushes the driver).
 }
 
 #[win32_derive::dllexport]
@@ -1188,7 +1188,7 @@ pub fn glFinish(_ctx: &mut Context) {
         crate::gl::exports::glFinish(_ctx);
         return;
     }
-    // GL 1.x front: nothing to do (reads flush first: conformant).
+    // GL 1.x front: nothing to do; every readback flushes first (Mesa: main/context.c _mesa_Finish waits for the driver).
 }
 
 #[win32_derive::dllexport]
@@ -1468,7 +1468,7 @@ pub fn glLockArraysEXT(_ctx: &mut Context, a0: i32, a1: i32) {
         crate::gl::exports::glLockArraysEXT(_ctx, a0 as _, a1 as _);
         return;
     }
-    // GL 1.x front: nothing to do (EXT_compiled_vertex_array: locking is a hint, arrays are read at draw time).
+    // GL 1.x front: nothing to do; locking is a hint, arrays are read at draw time (Mesa: main/varray.c _mesa_LockArraysEXT only records the range).
 }
 
 #[win32_derive::dllexport]
@@ -1478,7 +1478,7 @@ pub fn glUnlockArraysEXT(_ctx: &mut Context) {
         crate::gl::exports::glUnlockArraysEXT(_ctx);
         return;
     }
-    // GL 1.x front: nothing to do (EXT_compiled_vertex_array: locking is a hint).
+    // GL 1.x front: nothing to do; locking is a hint (Mesa: main/varray.c _mesa_UnlockArraysEXT).
 }
 
 #[win32_derive::dllexport]
@@ -1553,7 +1553,7 @@ pub fn glPrioritizeTextures(_ctx: &mut Context, a0: i32, a1: u32, a2: u32) {
         crate::gl::exports::glPrioritizeTextures(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
-    // GL 1.x front: nothing to do (a hint: conformant).
+    // GL 1.x front: nothing to do; priorities are a hint (Mesa: main/texobj.c _mesa_PrioritizeTextures only stores them).
 }
 
 #[win32_derive::dllexport]
