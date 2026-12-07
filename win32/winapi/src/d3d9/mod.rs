@@ -250,6 +250,8 @@ pub struct State {
     /// by every SetFVF of that FVF, as Wine's `fvf_decls`. Device-owned (`implicit`): binding
     /// one holds no reference, so GetVertexDeclaration's are the program's only ones.
     pub fvf_decls: HashMap<u32, u32>,
+    /// SetPrivateData's entries: (resource, GUID) -> whether it holds an IUnknown, its bytes.
+    pub private_data: HashMap<(u32, [u8; 16]), (bool, Vec<u8>)>,
     pub vertex_shader: u32,
     pub pixel_shader: u32,
     pub viewport: [u32; 6],
@@ -828,6 +830,24 @@ pub fn release(ctx: &mut Context, this: u32) -> u32 {
 
 /// Free an object, its memory and its children (a texture's levels).
 pub(crate) fn free(ctx: &mut Context, this: u32) {
+    // Wine: d3d9 resource cleanup (wined3d_private_store_cleanup): the private data goes, and
+    // the references it held.
+    let held: Vec<u32> = {
+        let mut st = lock();
+        let keys: Vec<_> = st
+            .private_data
+            .keys()
+            .filter(|k| k.0 == this)
+            .copied()
+            .collect();
+        keys.iter()
+            .filter_map(|k| st.private_data.remove(k))
+            .filter_map(|(unk, bytes)| unk.then(|| private_object(&bytes)))
+            .collect()
+    };
+    for obj in held {
+        com_release(ctx, obj);
+    }
     let o = {
         let mut st = lock();
         let Some(o) = st.objects.remove(&this) else {
@@ -1400,6 +1420,146 @@ fn level_count(this: u32) -> u32 {
         1
     };
     o.children.len() as u32 / faces
+}
+
+const D3DERR_MOREDATA: u32 = 0x8876_00a3;
+/// D3DSPD_IUNKNOWN: the data is an IUnknown pointer, held with a reference.
+const D3DSPD_IUNKNOWN: u32 = 1;
+
+/// An IUnknown entry's pointer.
+fn private_object(bytes: &[u8]) -> u32 {
+    bytes
+        .get(..4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// IUnknown::AddRef (`release` false) or Release of a COM object: one of ours directly, else
+/// through the object's vtable (guest code).
+fn com_call(ctx: &mut Context, obj: u32, release: bool) {
+    if obj == 0 {
+        return;
+    }
+    if lock().objects.contains_key(&obj) {
+        if release {
+            self::release(ctx, obj);
+        } else {
+            addref(obj);
+        }
+        return;
+    }
+    let vtable: u32 = ctx.memory.read(obj);
+    let slot = if release { 8 } else { 4 };
+    let method: u32 = ctx.memory.read(vtable.wrapping_add(slot));
+    let f = ctx.indirect32(method);
+    ctx.call_guest(f, &[obj]);
+}
+
+fn com_addref(ctx: &mut Context, obj: u32) {
+    com_call(ctx, obj, false);
+}
+
+fn com_release(ctx: &mut Context, obj: u32) {
+    com_call(ctx, obj, true);
+}
+
+/// SetPrivateData of any resource: `data_size` bytes from `data` under the GUID, or with
+/// D3DSPD_IUNKNOWN the pointer `data` itself, holding a reference to it. A failing call leaves
+/// what was there.
+// Wine: include/wine/wined3d.h wined3d_private_store_set_private_data
+fn set_private_data(
+    ctx: &mut Context,
+    this: u32,
+    guid: u32,
+    data: u32,
+    data_size: u32,
+    flags: u32,
+) -> u32 {
+    if guid == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    let key = (this, ctx.memory.read::<[u8; 16]>(guid));
+    let unk = flags & D3DSPD_IUNKNOWN != 0;
+    let bytes = if unk {
+        if data_size != 4 {
+            return D3DERR_INVALIDCALL;
+        }
+        data.to_le_bytes().to_vec()
+    } else {
+        let (Ok(start), Ok(len)) = (usize::try_from(data), usize::try_from(data_size)) else {
+            return D3DERR_INVALIDCALL;
+        };
+        let range = start..start.saturating_add(len);
+        match ctx.memory.bytes.get(range) {
+            Some(b) if data != 0 || data_size == 0 => b.to_vec(),
+            _ => return D3DERR_INVALIDCALL,
+        }
+    };
+    if unk {
+        com_addref(ctx, data);
+    }
+    let old = lock().private_data.insert(key, (unk, bytes));
+    if let Some((true, old)) = old {
+        com_release(ctx, private_object(&old));
+    }
+    S_OK
+}
+
+/// GetPrivateData: the entry's size through `size`; its bytes too when `data` isn't null and
+/// they fit (D3DERR_MOREDATA if not), an IUnknown with one more reference.
+// Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
+fn get_private_data(ctx: &mut Context, this: u32, guid: u32, data: u32, size: u32) -> u32 {
+    if guid == 0 {
+        return D3DERR_NOTFOUND;
+    }
+    let key = (this, ctx.memory.read::<[u8; 16]>(guid));
+    let Some((unk, bytes)) = lock().private_data.get(&key).cloned() else {
+        return D3DERR_NOTFOUND;
+    };
+    if size == 0 {
+        // Windows faults here (Wine's test_private_data says so); an error instead.
+        return D3DERR_INVALIDCALL;
+    }
+    let size_in: u32 = ctx.memory.read(size);
+    let stored = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    ctx.memory.write::<u32>(size, stored);
+    if data == 0 {
+        return S_OK;
+    }
+    if size_in < stored {
+        return D3DERR_MOREDATA;
+    }
+    let Ok(start) = usize::try_from(data) else {
+        return D3DERR_INVALIDCALL;
+    };
+    let Some(out) = ctx
+        .memory
+        .bytes
+        .get_mut(start..start.saturating_add(bytes.len()))
+    else {
+        return D3DERR_INVALIDCALL;
+    };
+    out.copy_from_slice(&bytes);
+    if unk {
+        com_addref(ctx, private_object(&bytes));
+    }
+    S_OK
+}
+
+/// FreePrivateData: the entry goes, with the reference an IUnknown entry held.
+// Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
+fn free_private_data(ctx: &mut Context, this: u32, guid: u32) -> u32 {
+    if guid == 0 {
+        return D3DERR_NOTFOUND;
+    }
+    let key = (this, ctx.memory.read::<[u8; 16]>(guid));
+    let Some((unk, bytes)) = lock().private_data.remove(&key) else {
+        return D3DERR_NOTFOUND;
+    };
+    if unk {
+        com_release(ctx, private_object(&bytes));
+    }
+    S_OK
 }
 
 /// Write `obj` (with a new reference) through `pp`; D3DERR_NOTFOUND for none.
@@ -5020,37 +5180,40 @@ pub mod IDirect3DSurface9 {
     }
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
     #[win32_derive::dllexport]
     pub fn SetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _guid: u32,
-        _data: u32,
-        _data_size: u32,
-        _flags: u32,
+        ctx: &mut Context,
+        this: u32,
+        guid: u32,
+        data: u32,
+        data_size: u32,
+        flags: u32,
     ) -> u32 {
         note("IDirect3DSurface9::SetPrivateData");
-        S_OK
+        set_private_data(ctx, this, guid, data, data_size, flags)
     }
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
     #[win32_derive::dllexport]
     pub fn GetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _refguid: u32,
-        _pData: u32,
-        _pSizeOfData: u32,
+        ctx: &mut Context,
+        this: u32,
+        refguid: u32,
+        pData: u32,
+        pSizeOfData: u32,
     ) -> u32 {
         note("IDirect3DSurface9::GetPrivateData");
-        E_NOTIMPL
+        get_private_data(ctx, this, refguid, pData, pSizeOfData)
     }
 
     /// HRESULT (REFGUID refguid)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
     #[win32_derive::dllexport]
-    pub fn FreePrivateData(_ctx: &mut Context, _this: u32, _refguid: u32) -> u32 {
+    pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DSurface9::FreePrivateData");
-        E_NOTIMPL
+        free_private_data(ctx, this, refguid)
     }
 
     /// DWORD (DWORD PriorityNew)
@@ -5197,37 +5360,40 @@ pub mod IDirect3DVolume9 {
     }
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
     #[win32_derive::dllexport]
     pub fn SetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _guid: u32,
-        _data: u32,
-        _data_size: u32,
-        _flags: u32,
+        ctx: &mut Context,
+        this: u32,
+        guid: u32,
+        data: u32,
+        data_size: u32,
+        flags: u32,
     ) -> u32 {
         note("IDirect3DVolume9::SetPrivateData");
-        S_OK
+        set_private_data(ctx, this, guid, data, data_size, flags)
     }
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
     #[win32_derive::dllexport]
     pub fn GetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _refguid: u32,
-        _pData: u32,
-        _pSizeOfData: u32,
+        ctx: &mut Context,
+        this: u32,
+        refguid: u32,
+        pData: u32,
+        pSizeOfData: u32,
     ) -> u32 {
         note("IDirect3DVolume9::GetPrivateData");
-        E_NOTIMPL
+        get_private_data(ctx, this, refguid, pData, pSizeOfData)
     }
 
     /// HRESULT (REFGUID refguid)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
     #[win32_derive::dllexport]
-    pub fn FreePrivateData(_ctx: &mut Context, _this: u32, _refguid: u32) -> u32 {
+    pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DVolume9::FreePrivateData");
-        E_NOTIMPL
+        free_private_data(ctx, this, refguid)
     }
 
     /// HRESULT (REFIID riid; void** ppContainer)
@@ -5330,37 +5496,40 @@ pub mod IDirect3DVertexBuffer9 {
     }
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
     #[win32_derive::dllexport]
     pub fn SetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _guid: u32,
-        _data: u32,
-        _data_size: u32,
-        _flags: u32,
+        ctx: &mut Context,
+        this: u32,
+        guid: u32,
+        data: u32,
+        data_size: u32,
+        flags: u32,
     ) -> u32 {
         note("IDirect3DVertexBuffer9::SetPrivateData");
-        S_OK
+        set_private_data(ctx, this, guid, data, data_size, flags)
     }
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
     #[win32_derive::dllexport]
     pub fn GetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _refguid: u32,
-        _pData: u32,
-        _pSizeOfData: u32,
+        ctx: &mut Context,
+        this: u32,
+        refguid: u32,
+        pData: u32,
+        pSizeOfData: u32,
     ) -> u32 {
         note("IDirect3DVertexBuffer9::GetPrivateData");
-        E_NOTIMPL
+        get_private_data(ctx, this, refguid, pData, pSizeOfData)
     }
 
     /// HRESULT (REFGUID refguid)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
     #[win32_derive::dllexport]
-    pub fn FreePrivateData(_ctx: &mut Context, _this: u32, _refguid: u32) -> u32 {
+    pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DVertexBuffer9::FreePrivateData");
-        E_NOTIMPL
+        free_private_data(ctx, this, refguid)
     }
 
     /// DWORD (DWORD PriorityNew)
@@ -5511,37 +5680,40 @@ pub mod IDirect3DIndexBuffer9 {
     }
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
     #[win32_derive::dllexport]
     pub fn SetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _guid: u32,
-        _data: u32,
-        _data_size: u32,
-        _flags: u32,
+        ctx: &mut Context,
+        this: u32,
+        guid: u32,
+        data: u32,
+        data_size: u32,
+        flags: u32,
     ) -> u32 {
         note("IDirect3DIndexBuffer9::SetPrivateData");
-        S_OK
+        set_private_data(ctx, this, guid, data, data_size, flags)
     }
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
     #[win32_derive::dllexport]
     pub fn GetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _refguid: u32,
-        _pData: u32,
-        _pSizeOfData: u32,
+        ctx: &mut Context,
+        this: u32,
+        refguid: u32,
+        pData: u32,
+        pSizeOfData: u32,
     ) -> u32 {
         note("IDirect3DIndexBuffer9::GetPrivateData");
-        E_NOTIMPL
+        get_private_data(ctx, this, refguid, pData, pSizeOfData)
     }
 
     /// HRESULT (REFGUID refguid)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
     #[win32_derive::dllexport]
-    pub fn FreePrivateData(_ctx: &mut Context, _this: u32, _refguid: u32) -> u32 {
+    pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DIndexBuffer9::FreePrivateData");
-        E_NOTIMPL
+        free_private_data(ctx, this, refguid)
     }
 
     /// DWORD (DWORD PriorityNew)
@@ -5693,37 +5865,40 @@ pub mod IDirect3DTexture9 {
     }
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
     #[win32_derive::dllexport]
     pub fn SetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _guid: u32,
-        _data: u32,
-        _data_size: u32,
-        _flags: u32,
+        ctx: &mut Context,
+        this: u32,
+        guid: u32,
+        data: u32,
+        data_size: u32,
+        flags: u32,
     ) -> u32 {
         note("IDirect3DTexture9::SetPrivateData");
-        S_OK
+        set_private_data(ctx, this, guid, data, data_size, flags)
     }
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
     #[win32_derive::dllexport]
     pub fn GetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _refguid: u32,
-        _pData: u32,
-        _pSizeOfData: u32,
+        ctx: &mut Context,
+        this: u32,
+        refguid: u32,
+        pData: u32,
+        pSizeOfData: u32,
     ) -> u32 {
         note("IDirect3DTexture9::GetPrivateData");
-        E_NOTIMPL
+        get_private_data(ctx, this, refguid, pData, pSizeOfData)
     }
 
     /// HRESULT (REFGUID refguid)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
     #[win32_derive::dllexport]
-    pub fn FreePrivateData(_ctx: &mut Context, _this: u32, _refguid: u32) -> u32 {
+    pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DTexture9::FreePrivateData");
-        E_NOTIMPL
+        free_private_data(ctx, this, refguid)
     }
 
     /// DWORD (DWORD PriorityNew)
@@ -5942,37 +6117,40 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
     #[win32_derive::dllexport]
     pub fn SetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _guid: u32,
-        _data: u32,
-        _data_size: u32,
-        _flags: u32,
+        ctx: &mut Context,
+        this: u32,
+        guid: u32,
+        data: u32,
+        data_size: u32,
+        flags: u32,
     ) -> u32 {
         note("IDirect3DCubeTexture9::SetPrivateData");
-        S_OK
+        set_private_data(ctx, this, guid, data, data_size, flags)
     }
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
     #[win32_derive::dllexport]
     pub fn GetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _refguid: u32,
-        _pData: u32,
-        _pSizeOfData: u32,
+        ctx: &mut Context,
+        this: u32,
+        refguid: u32,
+        pData: u32,
+        pSizeOfData: u32,
     ) -> u32 {
         note("IDirect3DCubeTexture9::GetPrivateData");
-        E_NOTIMPL
+        get_private_data(ctx, this, refguid, pData, pSizeOfData)
     }
 
     /// HRESULT (REFGUID refguid)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
     #[win32_derive::dllexport]
-    pub fn FreePrivateData(_ctx: &mut Context, _this: u32, _refguid: u32) -> u32 {
+    pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DCubeTexture9::FreePrivateData");
-        E_NOTIMPL
+        free_private_data(ctx, this, refguid)
     }
 
     /// DWORD (DWORD PriorityNew)
@@ -6184,37 +6362,40 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
     #[win32_derive::dllexport]
     pub fn SetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _guid: u32,
-        _data: u32,
-        _data_size: u32,
-        _flags: u32,
+        ctx: &mut Context,
+        this: u32,
+        guid: u32,
+        data: u32,
+        data_size: u32,
+        flags: u32,
     ) -> u32 {
         note("IDirect3DVolumeTexture9::SetPrivateData");
-        S_OK
+        set_private_data(ctx, this, guid, data, data_size, flags)
     }
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
     #[win32_derive::dllexport]
     pub fn GetPrivateData(
-        _ctx: &mut Context,
-        _this: u32,
-        _refguid: u32,
-        _pData: u32,
-        _pSizeOfData: u32,
+        ctx: &mut Context,
+        this: u32,
+        refguid: u32,
+        pData: u32,
+        pSizeOfData: u32,
     ) -> u32 {
         note("IDirect3DVolumeTexture9::GetPrivateData");
-        E_NOTIMPL
+        get_private_data(ctx, this, refguid, pData, pSizeOfData)
     }
 
     /// HRESULT (REFGUID refguid)
+    // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
     #[win32_derive::dllexport]
-    pub fn FreePrivateData(_ctx: &mut Context, _this: u32, _refguid: u32) -> u32 {
+    pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DVolumeTexture9::FreePrivateData");
-        E_NOTIMPL
+        free_private_data(ctx, this, refguid)
     }
 
     /// DWORD (DWORD PriorityNew)

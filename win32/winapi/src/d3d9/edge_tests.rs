@@ -603,3 +603,104 @@ fn lost_device_until_reset() {
         assert_eq!(DEVICE_STATE.load(Ordering::Acquire), DEVICE_OK);
     });
 }
+
+/// Private data as Wine's test_private_data: an IUnknown entry must be pointer-sized, holds a
+/// reference (released when freed, replaced, or with its resource), GetPrivateData reports the
+/// size, D3DERR_MOREDATA for a short buffer, D3DERR_NOTFOUND for a GUID never set (nothing
+/// written); a texture's data isn't its level's.
+#[test]
+fn private_data() {
+    in_own_process(concat!(module_path!(), "::private_data"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        let (dev, surf, tex, level) = (0x9000_0001, 0x9000_0002, 0x9000_0003, 0x9000_0004);
+        {
+            let mut st = lock();
+            for o in [dev, surf, tex] {
+                st.objects.insert(
+                    o,
+                    Object {
+                        refs: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            st.objects.insert(
+                level,
+                Object {
+                    parent: tex,
+                    ..Default::default()
+                },
+            );
+        }
+        let refs = |o: u32| lock().objects.get(&o).map(|o| o.refs);
+        let (guid, guid2, ptr, size, data) = (0x2000, 0x2010, 0x2020, 0x2024, 0x2030);
+        ctx.memory.write::<[u8; 16]>(guid, [1; 16]);
+        ctx.memory.write::<[u8; 16]>(guid2, [2; 16]);
+        use IDirect3DSurface9 as S;
+        for bad in [0, 5, 8] {
+            assert_eq!(
+                S::SetPrivateData(&mut ctx, surf, guid, dev, bad, 1),
+                D3DERR_INVALIDCALL
+            );
+        }
+        assert_eq!(S::SetPrivateData(&mut ctx, surf, guid, dev, 4, 1), S_OK);
+        assert_eq!(refs(dev), Some(2));
+        // A failing call leaves the old data.
+        assert_eq!(
+            S::SetPrivateData(&mut ctx, surf, guid, dev, 8, 1),
+            D3DERR_INVALIDCALL
+        );
+        ctx.memory.write::<u32>(size, 8);
+        assert_eq!(S::GetPrivateData(&mut ctx, surf, guid, ptr, size), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(ptr), dev);
+        assert_eq!(ctx.memory.read::<u32>(size), 4);
+        assert_eq!(refs(dev), Some(3));
+        ctx.memory.write::<u32>(size, 1);
+        ctx.memory.write::<u32>(ptr, 0xdead_beef);
+        assert_eq!(
+            S::GetPrivateData(&mut ctx, surf, guid, ptr, size),
+            D3DERR_MOREDATA
+        );
+        assert_eq!(ctx.memory.read::<u32>(size), 4);
+        assert_eq!(ctx.memory.read::<u32>(ptr), 0xdead_beef);
+        ctx.memory.write::<u32>(size, 1);
+        assert_eq!(S::GetPrivateData(&mut ctx, surf, guid, 0, size), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(size), 4);
+        ctx.memory.write::<u32>(size, 0xdead_babe);
+        assert_eq!(
+            S::GetPrivateData(&mut ctx, surf, guid2, ptr, size),
+            D3DERR_NOTFOUND
+        );
+        assert_eq!(ctx.memory.read::<u32>(size), 0xdead_babe);
+        // Replacing it releases the old reference; freeing releases the new.
+        assert_eq!(S::SetPrivateData(&mut ctx, surf, guid, surf, 4, 1), S_OK);
+        assert_eq!((refs(dev), refs(surf)), (Some(2), Some(2)));
+        assert_eq!(S::FreePrivateData(&mut ctx, surf, guid), S_OK);
+        assert_eq!(refs(surf), Some(1));
+        assert_eq!(S::FreePrivateData(&mut ctx, surf, guid), D3DERR_NOTFOUND);
+        // Freeing the resource releases what it held.
+        assert_eq!(S::SetPrivateData(&mut ctx, surf, guid, dev, 4, 1), S_OK);
+        assert_eq!(refs(dev), Some(3));
+        free(&mut ctx, surf);
+        assert_eq!(refs(dev), Some(2));
+        // Plain bytes; a texture's entry isn't its level's.
+        ctx.memory.write::<[u32; 4]>(data, [1, 2, 3, 4]);
+        assert_eq!(
+            IDirect3DTexture9::SetPrivateData(&mut ctx, tex, guid, data, 16, 0),
+            S_OK
+        );
+        ctx.memory.write::<[u32; 4]>(data, [0; 4]);
+        ctx.memory.write::<u32>(size, 16);
+        assert_eq!(
+            S::GetPrivateData(&mut ctx, level, guid, data, size),
+            D3DERR_NOTFOUND
+        );
+        assert_eq!(
+            IDirect3DTexture9::GetPrivateData(&mut ctx, tex, guid, data, size),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<[u32; 4]>(data), [1, 2, 3, 4]);
+    });
+}
