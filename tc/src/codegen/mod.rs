@@ -620,6 +620,9 @@ pub struct CodeGen<'a> {
     /// The function whose spin-check loop heads `spin_heads` holds (func::spin_heads), and those
     /// blocks: true where the loop has `pause`.
     spin_heads: std::cell::RefCell<(u32, std::collections::HashMap<u32, bool>)>,
+    /// TC_LOOP_BARRIER: the function whose loop heads that need `runtime::loop_barrier` this
+    /// holds, and those blocks (func::barrier_heads).
+    barrier_heads: std::cell::RefCell<(u32, std::collections::HashSet<u32>)>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -695,6 +698,7 @@ impl<'a> CodeGen<'a> {
             buf: Default::default(),
             loop_heads: Default::default(),
             spin_heads: Default::default(),
+            barrier_heads: Default::default(),
         }
     }
 

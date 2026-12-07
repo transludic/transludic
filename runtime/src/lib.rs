@@ -1,5 +1,5 @@
 mod callprof;
-pub use interrupt::spin_wait;
+pub use interrupt::{loop_barrier, spin_wait};
 mod code_copy;
 mod codemap;
 mod coverage;

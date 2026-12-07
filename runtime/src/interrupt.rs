@@ -134,3 +134,37 @@ impl Drop for GuestRun {
         }
     }
 }
+
+/// Requests for threads running guest code to stop at their next safepoint (a loop head of
+/// code translated with tc's TC_LOOP_BARRIER, or a winapi call): kernel32 counts its suspended
+/// threads here. 0, the common case, costs each loop head one load.
+pub static SAFEPOINT_REQUESTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+static SAFEPOINT_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// What a thread does at a safepoint while requests are pending (winapi: a suspended thread
+/// waits there until it is resumed).
+pub fn set_safepoint_hook(f: fn()) {
+    let _ = SAFEPOINT_HOOK.set(f);
+}
+
+/// At every loop head of code translated for parallel guest threads (tc TC_ATOMICS /
+/// TC_LOOP_BARRIER):
+/// - a compiler barrier, so a loop's guest memory accesses happen in memory each time round
+///   rather than in registers across iterations (`for (;;) n++;` never stored at all);
+/// - a safepoint, so a loop with no call still stops for SuspendThread.
+#[inline(always)]
+pub fn loop_barrier() {
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    if SAFEPOINT_REQUESTS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        safepoint();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn safepoint() {
+    if let Some(f) = SAFEPOINT_HOOK.get() {
+        f();
+    }
+}

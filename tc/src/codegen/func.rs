@@ -322,6 +322,43 @@ impl CodeGen<'_> {
         heads.1.contains(&addr)
     }
 
+    /// Whether `addr` heads a loop that gets `runtime::loop_barrier()` (TC_LOOP_BARRIER, on with
+    /// TC_ATOMICS: guest threads in parallel). The barrier makes the loop's guest memory accesses
+    /// happen in memory each time round, and is a safepoint (SuspendThread). Without it LLVM
+    /// keeps guest words in registers across iterations of a loop with no call:
+    /// `for (;;) counter++;` never stored at all, and `while (!stop) n++;` reads `stop` once
+    /// (deusex-web threads/PARALLEL.md, hangs.c counting and suspend).
+    ///
+    /// But any barrier in a loop also stops LLVM unrolling, vectorizing and keeping values in
+    /// registers there (the benchmark's palette loop took 2x as long), so only loops that may
+    /// wait on or be watched by another thread get one:
+    /// - a loop with no exit (it ends only when another thread changes something, if ever);
+    /// - a loop that accesses memory at an absolute address outside the module's read-only
+    ///   sections: the globals threads share as flags and counters;
+    /// - a loop with a call or an interrupt (the barrier costs nothing beside it, and an inlined
+    ///   callee may touch anything);
+    /// - a loop with `pause` (a spin-wait by its own account);
+    /// - a loop of the spin-wait shape (spin_shape: at most SPIN_MAX instructions, no store, not a
+    ///   scan; `while (obj->state == BUSY) {}` through a pointer).
+    ///
+    /// Others, the counted loops over pointers that are most of a game's hot loops, end on their
+    /// own: their stores are in memory when they do, and a SuspendThread waits for the next
+    /// safepoint after. A loop is approximated by its head's address range: from the head to
+    /// the furthest block that jumps back to it.
+    fn needs_barrier(
+        &self,
+        f: &Func,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+        addr: u32,
+    ) -> bool {
+        let mut heads = self.barrier_heads.borrow_mut();
+        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
+            *heads = (f.entry, barrier_heads(self.module, f, part, blocks));
+        }
+        heads.1.contains(&addr)
+    }
+
     /// Whether `addr` heads a loop that may wait for another thread with no call in it, and so
     /// gets a spin check (spin_heads): Some(true) for a loop with `pause`.
     fn spin_kind(
@@ -590,6 +627,114 @@ fn stores_memory(info: &mut iced_x86::InstructionInfoFactory, i: &iced_x86::Inst
                 | iced_x86::OpAccess::ReadWrite
                 | iced_x86::OpAccess::ReadCondWrite
         )
+    })
+}
+
+/// CodeGen::needs_barrier's loop heads in `f`.
+fn barrier_heads(
+    module: &crate::Module,
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> std::collections::HashSet<u32> {
+    // Each loop head and the furthest block that jumps back to it.
+    let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
+    for &b in &f.blocks {
+        if let Some(is) = blocks.get(&b).and_then(instrs) {
+            for t in edges(is, &part.jump_targets).0 {
+                if t <= b && f.blocks.contains(&t) {
+                    let e = ends.entry(t).or_insert(b);
+                    *e = (*e).max(b);
+                }
+            }
+        }
+    }
+    let mut set = std::collections::HashSet::new();
+    let mut info = iced_x86::InstructionInfoFactory::new();
+    for (&head, &last) in &ends {
+        let body: Vec<&[Instr]> = f
+            .blocks
+            .range(head..=last)
+            .filter_map(|b| blocks.get(b).and_then(instrs))
+            .collect();
+        let end = body
+            .last()
+            .and_then(|is| is.last())
+            .map_or(last, |i| i.next_ip().to_addr());
+        let inside = |t: u32| t >= head && t < end;
+        let mut exits = false;
+        let mut needs = false;
+        for is in &body {
+            let lastf = is.last().map(|i| i.iced.flow_control());
+            if matches!(
+                lastf,
+                Some(FlowControl::Return | FlowControl::Exception | FlowControl::IndirectBranch)
+            ) || edges(is, &part.jump_targets)
+                .0
+                .into_iter()
+                .any(|t| !inside(t))
+            {
+                exits = true;
+            }
+            for i in is.iter() {
+                let fc = i.iced.flow_control();
+                if matches!(
+                    fc,
+                    FlowControl::Call | FlowControl::IndirectCall | FlowControl::Interrupt
+                ) || shared_access(module, &i.iced)
+                    || i.iced.mnemonic() == Mnemonic::Pause
+                {
+                    needs = true;
+                }
+            }
+        }
+        // The spin-wait shape (spin_shape: a few instructions that only read, and not a scan;
+        // `while (obj->state == BUSY) {}` through a pointer): LLVM may read the flag once.
+        let flat: Vec<&iced_x86::Instruction> = body
+            .iter()
+            .flat_map(|is| is.iter())
+            .map(|i| &i.iced)
+            .collect();
+        if spin_shape(&mut info, &flat) {
+            needs = true;
+        }
+        if needs || !exits {
+            set.insert(head);
+        }
+    }
+    set
+}
+
+/// A memory operand at a fixed address that may be shared: not `fs:`'s thread block, not
+/// `lea`, and not in the module's read-only sections (x87 code's float constants).
+fn shared_access(module: &crate::Module, i: &iced_x86::Instruction) -> bool {
+    if i.mnemonic() == Mnemonic::Lea
+        || matches!(
+            i.memory_segment(),
+            iced_x86::Register::FS | iced_x86::Register::GS
+        )
+        || !(0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
+        || i.memory_base() != iced_x86::Register::None
+        || i.memory_index() != iced_x86::Register::None
+    {
+        return false;
+    }
+    let crate::Module::Windows(m) = module else {
+        return true;
+    };
+    let at = i.memory_displacement32();
+    let in_image = at.wrapping_sub(m.image_base) < m.image_size;
+    !in_image || m.writable.iter().any(|r| r.contains(&at))
+}
+
+/// TC_LOOP_BARRIER (default: on with TC_ATOMICS): a compiler barrier at every loop head (see
+/// gen_block). =0 turns it off, =1 on without TC_ATOMICS.
+fn loop_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("TC_LOOP_BARRIER").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => std::env::var("TC_ATOMICS").as_deref() == Ok("1"),
     })
 }
 
@@ -1542,6 +1687,13 @@ impl<'a> CodeGen<'a> {
             let mark = cov.mark(addr);
             self.line(mark);
         }
+        if loop_barriers()
+            && !self.module.is_flat_dos()
+            && self.needs_barrier(f, part, blocks, addr)
+        {
+            // Guest threads in parallel (TC_ATOMICS): see barrier_heads.
+            self.line("runtime::loop_barrier();");
+        }
         if self.module.is_flat_dos() && self.is_loop_head(f, part, blocks, addr) {
             // Flat DOS programs busy-wait on what their interrupt handlers change (the timer
             // tick, the keyboard state) in loops without calls, where runtime interrupts can't
@@ -2453,6 +2605,27 @@ mod spin_tests {
 
     fn decode(bytes: &[u8]) -> iced_x86::Instruction {
         iced_x86::Decoder::with_ip(32, bytes, 0x401000, iced_x86::DecoderOptions::NONE).decode()
+    }
+
+    /// The globals a loop may share with other threads get a barrier: a writable section's,
+    /// or outside the image. A read-only section's (x87 float constants), a register-based
+    /// address, `lea` and the thread block (`fs:`) don't.
+    #[test]
+    fn shared_access_is_writable_globals() {
+        let module = crate::Module::Windows(crate::WindowsModule {
+            image_base: 0x400000,
+            image_size: 0x5000,
+            writable: vec![0x403000..0x404000],
+            ..Default::default()
+        });
+        let shared = |bytes: &[u8]| shared_access(&module, &decode(bytes));
+        assert!(shared(&[0xff, 0x05, 0x0c, 0x30, 0x40, 0x00])); // inc dword [40300Ch]
+        assert!(shared(&[0x83, 0x3d, 0x10, 0x30, 0x40, 0x00, 0x00])); // cmp dword [403010h],0
+        assert!(shared(&[0xa1, 0x00, 0x00, 0x80, 0x00])); // mov eax,[800000h]: outside
+        assert!(!shared(&[0xd8, 0x0d, 0x08, 0x20, 0x40, 0x00])); // fmul dword [402008h]
+        assert!(!shared(&[0x8b, 0x06])); // mov eax,[esi]
+        assert!(!shared(&[0x8d, 0x05, 0x0c, 0x30, 0x40, 0x00])); // lea eax,[40300Ch]
+        assert!(!shared(&[0x64, 0xa1, 0x18, 0x00, 0x00, 0x00])); // mov eax,fs:[18h]
     }
 
     /// Stores, read-modify-writes and pushes write memory (no spin check: spin_heads); loads,

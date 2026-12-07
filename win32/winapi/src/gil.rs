@@ -571,6 +571,18 @@ pub fn install() {
     }
     if parallel() {
         runtime::interrupt::set_guest_hooks(guest_enter, guest_leave);
+        runtime::interrupt::set_safepoint_hook(safepoint);
+    }
+}
+
+/// A loop head of guest code while some thread is suspended (runtime::loop_barrier): a thread
+/// running guest code without the lock takes it and lets it go, and `acquire` holds it there
+/// while it is suspended, as at a winapi call. (In turn mode the other threads are waiting for
+/// the turn already, where the same check stops them.)
+fn safepoint() {
+    if parallel() && !OWN.get() && !ACQUIRING.get() {
+        acquire();
+        release();
     }
 }
 
