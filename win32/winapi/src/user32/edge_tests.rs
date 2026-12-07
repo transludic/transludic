@@ -126,3 +126,43 @@ fn system_metrics_out_of_range() {
     }
     assert_eq!(crate::user32::GetSystemMetrics(&mut ctx, 2), 16); // SM_CXVSCROLL
 }
+
+/// SetTimer's WM_TIMER reaches a GetMessage loop (before, only PeekMessage made them, so
+/// GetMessage waited for input forever), and SetTimer(NULL, id of a thread timer) replaces that
+/// timer instead of adding another.
+#[test]
+fn get_message_gets_wm_timer() {
+    in_own_process(
+        concat!(module_path!(), "::get_message_gets_wm_timer"),
+        || {
+            use crate::user32::{GetMessageW, KillTimer, SetTimer};
+            let mut ctx = context();
+            let msg_at = 0x2000;
+            let null = HWND::from_raw(0);
+            let id = SetTimer(&mut ctx, null, 0, 20, crate::Ptr::new(0));
+            assert_ne!(id, 0);
+            assert_eq!(SetTimer(&mut ctx, null, id, 30, crate::Ptr::new(0)), id);
+            // (No window: its WM_PAINT would come first, until validated.)
+            let start = std::time::Instant::now();
+            let mut msg = [0u32; 3];
+            for _ in 0..4 {
+                assert_eq!(
+                    GetMessageW(&mut ctx, crate::Ptr::new(msg_at), null, 0, 0),
+                    1
+                );
+                msg = ctx.memory.read(msg_at);
+                if msg[1] == 0x113 {
+                    break;
+                }
+            }
+            assert_eq!(msg[1], 0x113, "WM_TIMER"); // message
+            assert_eq!(msg[2], id); // wParam
+            assert!(start.elapsed().as_secs() < 5);
+            assert!(KillTimer(&mut ctx, null, id));
+            assert!(
+                !KillTimer(&mut ctx, null, id),
+                "one timer, replaced, not two"
+            );
+        },
+    );
+}

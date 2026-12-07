@@ -512,6 +512,14 @@ fn is_fpu_state_image(m: Mnemonic) -> bool {
     )
 }
 
+/// The state image instructions after which the x87 stack is no longer what it was: the loads
+/// (frstor, fldenv, fxrstor) and fnsave (which reinitializes the FPU). fnstenv and fxsave only
+/// store the state.
+fn replaces_fpu_stack(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(m, Fnsave | Fsave | Frstor | Fldenv | Fxrstor | Fxrstor64)
+}
+
 fn uses_fpu_state_image(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
     f.blocks.iter().any(|b| {
         instrs(&blocks[b])
@@ -618,10 +626,15 @@ fn builtin_fpu_effect(hint: &str) -> Option<i32> {
 /// one that pushes its own result (`floor`...), or unknown code, ends the guess.
 fn returns_float(blocks: &HashMap<u32, Block>, following: &[Instr]) -> usize {
     for instr in following {
-        // A state image after the call (MSVCRT's `fnsave; call handler; frstor`) replaces the
-        // stack: the call's result doesn't matter.
-        if is_fpu_state_image(instr.iced.mnemonic()) {
+        // A state image loaded after the call (MSVCRT's `fnsave; call handler; frstor`), or
+        // fnsave, which reinitializes the FPU once saved, replaces the stack: the call's result
+        // doesn't matter. fnstenv and fxsave only store the state, leaving the stack as it is:
+        // look on past them.
+        if replaces_fpu_stack(instr.iced.mnemonic()) {
             return 0;
+        }
+        if is_fpu_state_image(instr.iced.mnemonic()) {
+            continue;
         }
         if is_fpu(&instr.iced) {
             return if instr.iced.fpu_stack_increment_info().increment() < 0 {
@@ -2230,4 +2243,50 @@ impl<'a> CodeGen<'a> {
 
 pub fn ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, usize> {
     fpu_ret_depths(part, blocks)
+}
+
+#[cfg(test)]
+mod returns_float_tests {
+    use super::*;
+
+    /// The instructions in `bytes`, decoded as 32-bit code at 0x1000.
+    fn decode(bytes: &[u8]) -> Vec<Instr> {
+        let state = crate::State::default();
+        iced_x86::Decoder::with_ip(32, bytes, 0x1000, iced_x86::DecoderOptions::NONE)
+            .into_iter()
+            .map(|iced| Instr {
+                ip: state.module.local_addr(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect()
+    }
+
+    /// A call followed by fnstenv or fxsave (which store the x87 state, leaving the stack) and
+    /// then fstp: the call returned a float in st(0). After fnsave or frstor the stack is
+    /// replaced, so the result doesn't matter.
+    #[test]
+    fn state_stores_are_transparent() {
+        let blocks = HashMap::default();
+        // fnstenv [esp]; fstp dword [eax]
+        assert_eq!(
+            returns_float(&blocks, &decode(&[0xd9, 0x34, 0x24, 0xd9, 0x18])),
+            1
+        );
+        // fxsave [eax]; fstp dword [eax]
+        assert_eq!(
+            returns_float(&blocks, &decode(&[0x0f, 0xae, 0x00, 0xd9, 0x18])),
+            1
+        );
+        // fnsave [eax]; fstp dword [eax]
+        assert_eq!(
+            returns_float(&blocks, &decode(&[0xdd, 0x30, 0xd9, 0x18])),
+            0
+        );
+        // frstor [eax]; fstp dword [eax]
+        assert_eq!(
+            returns_float(&blocks, &decode(&[0xdd, 0x20, 0xd9, 0x18])),
+            0
+        );
+    }
 }

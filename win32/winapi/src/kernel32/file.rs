@@ -319,7 +319,11 @@ fn echoed(name: &str) -> bool {
 /// the name again lists its directory each time (case-insensitive matching). The entries hold
 /// while no file is created, removed or renamed and the current directory stays
 /// (host::fs::generation).
-fn missing(name: &str, record: Option<u32>) -> Option<u32> {
+///
+/// A record is `(code, generation)`: host::fs::generation as it was before the open that failed.
+/// If a file was created since (by another thread, between that open and the record), the
+/// failure may be stale: it isn't recorded.
+fn missing(name: &str, record: Option<(u32, u64)>) -> Option<u32> {
     use std::collections::HashMap;
     static MISSING: std::sync::Mutex<Option<(u64, HashMap<String, u32>)>> =
         std::sync::Mutex::new(None);
@@ -331,11 +335,41 @@ fn missing(name: &str, record: Option<u32>) -> Option<u32> {
         names.clear();
     }
     match record {
-        Some(code) => {
-            names.insert(name.to_string(), code);
+        Some((code, before)) => {
+            if before == generation {
+                names.insert(name.to_string(), code);
+            }
             None
         }
         None => names.get(name).copied(),
+    }
+}
+
+#[cfg(test)]
+mod missing_tests {
+    /// A failed open recorded after a file was created (the generation moved since the open
+    /// began) isn't cached: the next open looks again instead of failing for good.
+    #[test]
+    fn stale_failure_not_cached() {
+        // Its own process: other tests' file creations move the generation too.
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::stale_failure_not_cached"),
+            || {
+                let name = "missing_tests_stale.txt";
+                let before = host::fs::generation();
+                // Another thread creates a file meanwhile.
+                let dir =
+                    std::env::temp_dir().join(format!("theseus-missing-{}", std::process::id()));
+                host::fs::create_dir(&dir).unwrap();
+                assert_ne!(host::fs::generation(), before);
+                super::missing(name, Some((2, before)));
+                assert_eq!(super::missing(name, None), None);
+                // Recorded as of the current generation, it is cached.
+                super::missing(name, Some((2, host::fs::generation())));
+                assert_eq!(super::missing(name, None), Some(2));
+                host::fs::remove_dir(&dir).unwrap();
+            },
+        );
     }
 }
 
@@ -382,6 +416,9 @@ pub(super) fn create_file(
         super::set_last_error(code);
         return crate::HANDLE::invalid();
     }
+    // Before resolving the name and opening: a missing file recorded below was missing as of
+    // this generation (see `missing`).
+    let generation = host::fs::generation();
     let path = resolve_path(name);
     let read = dwDesiredAccess & GENERIC_READ != 0;
     let mut opts = host::fs::OpenOptions::new();
@@ -436,7 +473,7 @@ pub(super) fn create_file(
             let code = super::io_error_code(&err);
             super::set_last_error(code);
             if plain_open && err.kind() == std::io::ErrorKind::NotFound {
-                missing(name, Some(code));
+                missing(name, Some((code, generation)));
             }
             crate::HANDLE::invalid()
         }

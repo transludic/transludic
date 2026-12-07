@@ -128,6 +128,18 @@ pub(super) fn due_timers(
     out
 }
 
+/// Time (ms) until the next SetTimer timer is due (0: due now), or None without timers: how
+/// long GetMessage may wait for input before it makes a WM_TIMER.
+pub(super) fn next_timer_in() -> Option<u32> {
+    let now = now_ms();
+    TIMERS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|t| (t.due.wrapping_sub(now) as i32).max(0) as u32)
+        .min()
+}
+
 /// Whether the timer (hwnd, id) has a callback: DispatchMessage calls it for WM_TIMER.
 pub(super) fn timer_proc(hwnd: u32, id: u32) -> Option<u32> {
     TIMERS
@@ -231,8 +243,12 @@ pub fn SetTimer(
 ) -> u32 {
     let mut timers = TIMERS.lock().unwrap();
     let hwnd = hWnd.to_raw();
-    // Without a window, the id is the system's choice.
-    let id = if hwnd == 0 {
+    // Without a window, the id is the system's choice, unless nIDEvent is a timer of this kind
+    // already: that one is replaced (its elapse and callback), as Windows and Wine do.
+    let id = if hwnd == 0 && nIDEvent != 0 && timers.iter().any(|t| t.hwnd == 0 && t.id == nIDEvent)
+    {
+        nIDEvent
+    } else if hwnd == 0 {
         (1..)
             .find(|i| !timers.iter().any(|t| t.hwnd == 0 && t.id == *i))
             .unwrap()

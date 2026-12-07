@@ -173,3 +173,33 @@ fn fpu_state_images_with_a_static_stack() {
     );
     assert!(!gen32(&[0xdd, 0x20]).contains("fcc"));
 }
+
+/// The text tc generates for `bytes` decoded as 16-bit real-mode code in a DOS module.
+fn gen16_dos(bytes: &[u8]) -> String {
+    let state = State {
+        module: Module::DOS(crate::DOSModule::default()),
+        ..Default::default()
+    };
+    let cg = CodeGen::new(&state, false, false, false);
+    let iced =
+        iced_x86::Decoder::with_ip(16, bytes, 0x100, iced_x86::DecoderOptions::NONE).decode();
+    assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
+    let instr = Instr {
+        ip: state.module.local_addr(0x100),
+        iced,
+        hint: None,
+    };
+    let mut cg = cg;
+    cg.gen_instr(&instr).unwrap();
+    cg.buf.split_once('\n').unwrap().1.trim().to_string()
+}
+
+/// smsw reports protected mode (PE) to Windows programs, and real mode (PE clear) to DOS ones.
+#[test]
+fn smsw_pe_by_mode() {
+    // smsw ax
+    let win = gen32(&[0x66, 0x0f, 0x01, 0xe0]);
+    assert!(win.contains("0x33u16"), "{win}");
+    let dos = gen16_dos(&[0x0f, 0x01, 0xe0]);
+    assert!(dos.contains("0x32u16"), "{dos}");
+}

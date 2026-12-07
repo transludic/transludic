@@ -118,6 +118,14 @@ pub fn set_ddraw_primary() {
     }
 }
 
+/// The DirectDraw primary surface was released: the window's GDI pixels show again (a program
+/// that leaves DirectDraw for GDI, or draws with GDI between two DirectDraw sessions).
+pub fn clear_ddraw_primary() {
+    if let Some(w) = state().window.borrow().as_ref() {
+        w.borrow_mut().ddraw_primary = false;
+    }
+}
+
 /// Size the host window (a DirectDraw display mode: the screen is the window).
 pub fn resize_host_window(ctx: &mut Context, width: u32, height: u32) {
     let w = state().window.borrow();
@@ -967,6 +975,38 @@ pub fn GetWindowTextW(ctx: &mut Context, _hWnd: u32, lpString: u32, nMaxCount: i
         ctx.memory.write::<u16>(lpString, 0);
     }
     0
+}
+
+/// MsgWaitForMultipleObjects with MWMO_* flags: MWMO_WAITALL (1) waits for all the handles,
+/// MWMO_ALERTABLE (2) also ends the wait for queued APCs (they run, WAIT_IO_COMPLETION), as
+/// Wine's. MWMO_INPUTAVAILABLE changes nothing here: input is reported either way.
+#[win32_derive::dllexport]
+pub fn MsgWaitForMultipleObjectsEx(
+    ctx: &mut Context,
+    nCount: u32,
+    pHandles: Ptr<u32>,
+    dwMilliseconds: u32,
+    dwWakeMask: u32,
+    dwFlags: u32,
+) -> u32 {
+    const MWMO_WAITALL: u32 = 1;
+    const MWMO_ALERTABLE: u32 = 2;
+    let alertable = dwFlags & MWMO_ALERTABLE != 0;
+    if alertable && crate::kernel32::run_apcs(ctx) {
+        return crate::kernel32::WAIT_IO_COMPLETION;
+    }
+    let r = MsgWaitForMultipleObjects(
+        ctx,
+        nCount,
+        pHandles,
+        dwFlags & MWMO_WAITALL != 0,
+        dwMilliseconds,
+        dwWakeMask,
+    );
+    if r == nCount && alertable && crate::kernel32::run_apcs(ctx) {
+        return crate::kernel32::WAIT_IO_COMPLETION;
+    }
+    r
 }
 
 /// SDL_WaitEventTimeout's wait for input, and StarCraft's for its network provider's thread.

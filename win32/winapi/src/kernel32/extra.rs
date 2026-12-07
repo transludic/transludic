@@ -666,8 +666,20 @@ pub fn GetProcessAffinityMask(
 }
 
 /// Whether all of `addr..addr + len` is guest memory the program was given: inside the guest
-/// memory and covered by `mappings` (sorted by address, as Mappings keeps them).
+/// memory and covered by `mappings` (sorted by address, as Mappings keeps them). With
+/// `guest-fold` the mappings are recorded where addresses fold to (Mappings::reserve_at), so the
+/// range is looked up folded, as the memory access will be.
 fn mapped(mappings: &[runtime::Mapping], addr: u32, len: u32) -> bool {
+    mapped_folded(mappings, addr, len, runtime::FOLD_MASK)
+}
+
+/// `mapped`, with addresses folded by `mask` (runtime::FOLD_MASK; all ones: none).
+fn mapped_folded(mappings: &[runtime::Mapping], addr: u32, len: u32, mask: u32) -> bool {
+    // A range across a fold boundary isn't contiguous in guest memory.
+    if len != 0 && (addr & !mask) != (addr.wrapping_add(len - 1) & !mask) {
+        return false;
+    }
+    let addr = addr & mask;
     let end = addr as u64 + len as u64;
     if end > runtime::guest_size() as u64 {
         return false;
@@ -772,6 +784,20 @@ mod tests {
         assert!(!mapped(&ms, 0x1f000, 0x2000)); // starts in the gap
         assert!(!mapped(&ms, 0x20800, 0x1000)); // past the last one
         assert!(!mapped(&ms, 0xffff_f000, 0x2000)); // past 4 GB
+    }
+
+    /// With guest-fold, an address above the guest's 512 MB is read where it folds to (as the
+    /// memory access is), so a mapping there is readable; a range across a fold boundary isn't.
+    #[test]
+    fn mapped_ranges_folded() {
+        use super::mapped_folded;
+        let mask = 0x1fff_ffff;
+        let ms = [m(0x10000, 0x1000), m(0x11000, 0x2000)];
+        assert!(mapped_folded(&ms, 0x2001_0000, 0x1000, mask));
+        assert!(mapped_folded(&ms, 0xe001_0800, 0x2000, mask));
+        assert!(!mapped_folded(&ms, 0x2001_2800, 0x1000, mask)); // runs into the gap
+        assert!(!mapped_folded(&ms, 0x1fff_ff00, 0x200, mask)); // across a fold boundary
+        assert!(!mapped_folded(&ms, 0x2001_0000, 0x1000, u32::MAX)); // unfolded: not mapped
     }
 }
 

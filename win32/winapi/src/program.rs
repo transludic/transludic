@@ -173,12 +173,19 @@ fn split_code(addr: u32) {
     host::load_code_module(i);
 }
 
+/// The name a module's split code goes by (web/wasm_split.py), if it can have any: only DLLs
+/// are split out, so an exe has none. The Deus Ex demo's DeusEx.exe and DeusEx.dll have the
+/// same stem: the exe's range was registered as the DLL's split module.
+fn split_stem(name: &str) -> Option<String> {
+    (!base_name(name).ends_with(".exe")).then(|| stem(name))
+}
+
 /// Register the split modules' ranges with the runtime (none natively).
 fn hook_split_code(all: &[&'static ModuleData]) {
     let split: Vec<(u32, u32, usize)> = all
         .iter()
         .filter_map(|m| {
-            host::code_module_index(&stem(m.name)).map(|i| (m.base, m.base + m.size, i))
+            host::code_module_index(&split_stem(m.name)?).map(|i| (m.base, m.base + m.size, i))
         })
         .collect();
     let (Some(lo), Some(hi)) = (
@@ -384,6 +391,16 @@ pub fn set_x64() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only DLLs have split code: an exe whose stem is a split DLL's (DeusEx.exe beside
+    /// DeusEx.dll) isn't registered as that DLL.
+    #[test]
+    fn split_stem_is_dlls_only() {
+        assert_eq!(split_stem("DeusEx.exe"), None);
+        assert_eq!(split_stem("C:\\Game\\System\\DEUSEX.EXE"), None);
+        assert_eq!(split_stem("DeusEx.dll").as_deref(), Some("deusex"));
+        assert_eq!(split_stem("System/Engine.dll").as_deref(), Some("engine"));
+    }
 
     #[test]
     fn names() {
