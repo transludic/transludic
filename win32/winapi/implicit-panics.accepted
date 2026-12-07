@@ -1926,6 +1926,7 @@ dsound8.rs::write_params::arith::at+52 1 # dsound (bot report, play counters, DS
 dsound8.rs::write_params::arith::at+56 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound8.rs::write_params::arith::at+60 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound8.rs::write_vec::arith::at+4*iasu32 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+faked.rs::hit::explicit::panic!("{msg}") 1  # strict mode (THESEUS_STRICT=1, off by default): failing at the first faked feature is the point; crash.rs reports it as kind "unsupported"
 fxhash.rs::FxHasher::write::slice::w[..rest.len()] 1
 fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
 gdi32/bitmap.rs::CreateCompatibleBitmap::arith::w*h*4 1
