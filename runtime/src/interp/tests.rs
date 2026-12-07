@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::{CPU, Cont, ContFn, Memory};
+use std::sync::Mutex;
 
 const INT1: &[u8] = &[
     0xb9, 0x0a, 0x00, 0x00, 0x00, 0x31, 0xc0, 0x01, 0xc8, 0x49, 0x75, 0xfb, 0x89, 0xc6, 0xb8, 0x07,
@@ -108,7 +109,26 @@ fn builtin(ctx: &mut Context) -> Cont {
     Cont(Context::return_from_x86, 0)
 }
 
-static FUNCS: &[(u32, FuncFn)] = &[(0x20000, add_arg), (0x20100, tail2), (0x20200, tail1)];
+/// A translated function at 0x20500 during which an interrupt is requested (a timer firing).
+fn request_interrupt(ctx: &mut Context, _: u32) -> u32 {
+    crate::interrupt::request();
+    ctx.pop32()
+}
+
+static FUNCS: &[(u32, FuncFn)] = &[
+    (0x20000, add_arg),
+    (0x20100, tail2),
+    (0x20200, tail1),
+    (0x20500, request_interrupt),
+];
+
+/// Interrupt requests are global (interrupt::MAX_DEPTH): the tests that run the interpreter take
+/// turns, so one test's request doesn't refuse another's entry.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 static BLOCKS: &[(u32, ContFn)] = &[(0xfafb_fc00, builtin)];
 
 fn context(code: &[u8]) -> Context {
@@ -131,6 +151,7 @@ fn run_code(ctx: &mut Context) {
 
 #[test]
 fn integer() {
+    let _serial = serial();
     let mut ctx = context(INT1);
     run_code(&mut ctx);
     let r = &ctx.cpu.regs;
@@ -142,6 +163,7 @@ fn integer() {
 
 #[test]
 fn strings() {
+    let _serial = serial();
     let mut ctx = context(STR1);
     run_code(&mut ctx);
     let r = &ctx.cpu.regs;
@@ -156,6 +178,7 @@ fn strings() {
 
 #[test]
 fn x87() {
+    let _serial = serial();
     let mut ctx = context(FPU1);
     ctx.memory.write::<f64>(DATA + 0x10, 2.0);
     ctx.memory.write::<f32>(DATA + 0x18, 3.0);
@@ -177,6 +200,7 @@ fn x87() {
 #[test]
 fn fcmov() {
     // With CF set the first fcmovb copies 1.0 over 0.0; with CF clear the second leaves 0.0.
+    let _serial = serial();
     let mut ctx = context(FCMOV1);
     run_code(&mut ctx);
     assert_eq!(ctx.memory.read::<f64>(DATA), 0.0);
@@ -186,6 +210,7 @@ fn fcmov() {
 
 #[test]
 fn mmx() {
+    let _serial = serial();
     let mut ctx = context(MMX1);
     let words = |w: [u16; 4]| {
         w.iter()
@@ -207,6 +232,7 @@ fn mmx() {
 #[cfg(feature = "x64")]
 #[test]
 fn sse() {
+    let _serial = serial();
     let mut ctx = context(SSE1);
     let ps = |v: [f32; 4]| {
         v.iter()
@@ -239,6 +265,7 @@ fn sse() {
 #[cfg(feature = "x64")]
 #[test]
 fn state_images_and_approximations() {
+    let _serial = serial();
     let mut ctx = context(INS2);
     ctx.memory.write::<f32>(DATA + 0x10, 3.0);
     run_code(&mut ctx);
@@ -255,6 +282,7 @@ fn state_images_and_approximations() {
 /// first instruction reads the flags: interpreted (with the flags set before), not handed over.
 #[test]
 fn calls_and_live_flags() {
+    let _serial = serial();
     let mut ctx = context(BND1);
     ctx.memory.write::<u32>(DATA, 0x20000);
     ctx.memory.write::<u32>(DATA + 4, 0xfafb_fc00);
@@ -267,6 +295,7 @@ fn calls_and_live_flags() {
 /// A tail jump to a builtin (a COM method through its vtable): dispatched, not decoded.
 #[test]
 fn jump_to_builtin() {
+    let _serial = serial();
     let mut ctx = context(BND3);
     ctx.memory.write::<u32>(DATA + 4, 0xfafb_fc00);
     run_code(&mut ctx);
@@ -276,6 +305,7 @@ fn jump_to_builtin() {
 /// A jump onto a translated block whose flags are dead: the translation takes over.
 #[test]
 fn hand_over() {
+    let _serial = serial();
     let mut ctx = context(BND2);
     run_code(&mut ctx);
     assert_eq!(ctx.cpu.regs.edx, 9);
@@ -284,6 +314,7 @@ fn hand_over() {
 /// Depth bound: refused at the bound, the interpreter returns its entry to the trampoline.
 #[test]
 fn depth_bound() {
+    let _serial = serial();
     let mut ctx = context(BND2);
     ctx.depth = u32::MAX;
     assert_eq!(run(&mut ctx, CODE), CODE);
@@ -420,4 +451,29 @@ fn scan_translated() {
     for (k, n) in v {
         eprintln!("  {n:8} {k}");
     }
+}
+
+/// An interrupt yield at a backward jump returns the jump's target to the trampoline, which
+/// dispatches it: not onto translated code that reads flags set before it (entered with zeroed
+/// flags, it would lose ZF here), only where the translation may take over.
+#[test]
+fn interrupt_yield_keeps_live_flags() {
+    // At 0x20300: call 0x20500 (an interrupt is requested); mov ecx, 1; cmp ecx, 1 (ZF set);
+    // jmp 0x20200 (TAIL1: jnz first).
+    const CODE2: &[u8] = &[
+        0xe8, 0xfb, 0x01, 0x00, 0x00, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x83, 0xf9, 0x01, 0xe9, 0xee,
+        0xfe, 0xff, 0xff,
+    ];
+    let _serial = serial();
+    let mut ctx = context(&[]);
+    ctx.memory[0x20300..][..CODE2.len()].copy_from_slice(CODE2);
+    ctx.push32(DONE);
+    let mut r = run(&mut ctx, 0x20300);
+    // The trampoline: serve the interrupt, then dispatch where the interpreter left off.
+    crate::interrupt::serve(&mut ctx);
+    if r != DONE {
+        r = ctx.dispatch(r);
+    }
+    assert_eq!(r, DONE);
+    assert_eq!(ctx.cpu.regs.edx, 1, "jnz after cmp 1, 1 is not taken");
 }

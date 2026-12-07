@@ -584,6 +584,12 @@ fn note_resume(pc: u32) {
     });
 }
 
+/// Whether `t` may be handed to the trampoline, which dispatches it: to the interpreter (no
+/// translation there), or to a translation that doesn't read flags set before it.
+fn resumable(ctx: &mut Context, t: u32) -> bool {
+    decode(ctx, t).1 != EXIT_FLAGS
+}
+
 fn body(ctx: &mut Context, mut pc: u32) -> u32 {
     let mut first = true;
     loop {
@@ -610,8 +616,10 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                     return ctx.dispatch(t);
                 }
                 // A backward jump is a loop: let a pending interrupt in (the trampoline serves
-                // it and dispatches `t` again).
-                if t <= pc && crate::interrupt::max_depth() == 0 {
+                // it and dispatches `t` again). Only where that dispatch may enter translated
+                // code (or the interpreter again): not onto a translation that reads flags set
+                // before it. The interrupt waits for a later jump.
+                if t <= pc && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
                     note_resume(t);
                     return t;
                 }
