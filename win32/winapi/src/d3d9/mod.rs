@@ -463,6 +463,17 @@ fn vdecl_convert_fvf(fvf: u32) -> Vec<u8> {
     out
 }
 
+/// `rebind` for the vertex declaration: SetFVF's declarations are the device's own, so binding
+/// them holds no reference.
+fn rebind_decl(ctx: &mut Context, old: u32, new: u32) {
+    let (old, new) = {
+        let st = lock();
+        let own = |o: u32| if fvf_of_decl(&st, o).is_some() { 0 } else { o };
+        (own(old), own(new))
+    };
+    rebind(ctx, old, new);
+}
+
 /// SetFVF's declaration for `fvf`: the one made before, or a new device-owned one.
 // Wine: dlls/d3d9/device.c device_get_fvf_declaration
 fn fvf_declaration(ctx: &mut Context, fvf: u32) -> u32 {
@@ -708,12 +719,6 @@ fn rebind(ctx: &mut Context, old: u32, new: u32) {
     if old == new {
         return;
     }
-    // SetFVF's declarations are the device's own: binding them holds no reference.
-    let (old, new) = {
-        let st = lock();
-        let own = |o: u32| if fvf_of_decl(&st, o).is_some() { 0 } else { o };
-        (own(old), own(new))
-    };
     if new != 0 {
         addref(new);
     }
@@ -3951,6 +3956,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DVertexDeclaration9* pDecl)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetVertexDeclaration
     #[win32_derive::dllexport]
     pub fn SetVertexDeclaration(ctx: &mut Context, _this: u32, pDecl: u32) -> u32 {
         note("IDirect3DDevice9::SetVertexDeclaration");
@@ -3958,7 +3964,7 @@ pub mod IDirect3DDevice9 {
         let old = std::mem::replace(&mut st.vertex_declaration, pDecl);
         st.use_decl = true;
         drop(st);
-        rebind(ctx, old, pDecl);
+        rebind_decl(ctx, old, pDecl);
         S_OK
     }
 
@@ -3997,7 +4003,7 @@ pub mod IDirect3DDevice9 {
         st.use_decl = false;
         let old = std::mem::replace(&mut st.vertex_declaration, decl);
         drop(st);
-        rebind(ctx, old, decl);
+        rebind_decl(ctx, old, decl);
         S_OK
     }
 
