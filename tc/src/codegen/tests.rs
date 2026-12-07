@@ -245,3 +245,12 @@ fn sse_scalar_nan_results() {
     let s = gen32(&[0xf3, 0x0f, 0x51, 0xc1]);
     assert!(s.contains("b.sqrt().sse(b, b)"), "{s}");
 }
+
+#[test]
+fn x87_nan_results() {
+    // fmul st,st(1) and fimul dword [eax]: NaN results go through the runtime's x87 NaN rule.
+    let s = gen32(&[0xd8, 0xc9]);
+    assert!(s.contains("(a * b).x87(a, b)"), "{s}");
+    let s = gen32(&[0xda, 0x08]);
+    assert!(s.contains("(a * b).x87(a, b)"), "{s}");
+}

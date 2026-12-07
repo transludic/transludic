@@ -14,7 +14,7 @@
 
 use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
-use crate::fpu::FPU;
+use crate::fpu::{FPU, X87Nan};
 use crate::ops::*;
 #[allow(unused_imports)]
 use crate::sse::*;
@@ -1010,7 +1010,8 @@ fn fpu(ctx: &mut Context, i: &Instruction) -> bool {
                 Fsub | Fsubp | Fsubr | Fsubrp => a - b,
                 Fmul | Fmulp => a * b,
                 _ => a / b,
-            };
+            }
+            .x87(a, b);
             if i.op_count() == 1 {
                 ctx.cpu.fpu.set(0, v);
             } else {
@@ -1030,7 +1031,8 @@ fn fpu(ctx: &mut Context, i: &Instruction) -> bool {
                 Fisubr => n - s,
                 Fidiv => s / n,
                 _ => n / s,
-            };
+            }
+            .x87(s, n);
             ctx.cpu.fpu.set(0, v);
         }
         Fprem | Fprem1 => {
