@@ -181,10 +181,16 @@ pub fn SHGetFolderPathW(
     _dwFlags: u32,
     pszPath: u32,
 ) -> u32 /* HRESULT */ {
+    // Wine writes the path only when there is a buffer (SHGetFolderPathAndSubDirW: "if
+    // (SUCCEEDED(hr) && pszPath)"), a MAX_PATH one the caller provides.
     match folder_path(csidl) {
         Ok(path) => {
-            for (i, u) in path.encode_utf16().chain([0]).enumerate() {
-                ctx.memory.write::<u16>(pszPath + 2 * i as u32, u);
+            if pszPath != 0 {
+                let mut at = pszPath;
+                for u in path.encode_utf16().chain([0]) {
+                    ctx.memory.write::<u16>(at, u);
+                    at = at.wrapping_add(2);
+                }
             }
             0 // S_OK
         }
@@ -341,6 +347,8 @@ mod folder_tests {
             .collect();
         assert_eq!(path, "C:\\Users\\Player\\AppData\\Roaming");
         assert!(!SHGetSpecialFolderPathW(&mut ctx, 0, out, 0x7f, false));
+        // No buffer: the folder's result, nothing written.
+        assert_eq!(SHGetFolderPathW(&mut ctx, 0, 0x1c, 0, 0, 0), 0);
         assert!(!Shell_NotifyIconW(&mut ctx, 0, 0x3000));
         assert_eq!(crate::kernel32::last_error(), 0x8000_4005);
     }
