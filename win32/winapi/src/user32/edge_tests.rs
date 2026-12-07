@@ -166,3 +166,18 @@ fn get_message_gets_wm_timer() {
         },
     );
 }
+
+/// Host mouse motion at the i32 extremes: the motion beyond the window's edge is computed
+/// wrapping, not overflowing.
+#[test]
+fn extreme_mouse_motion() {
+    in_own_process(concat!(module_path!(), "::extreme_mouse_motion"), || {
+        let _ctx = context();
+        window(640, 480);
+        let mut queue = crate::user32::state().message_queue.borrow_mut();
+        for (dx, dy) in [(i32::MAX, i32::MIN), (i32::MIN, i32::MAX), (1, -1)] {
+            queue.enqueue_message(host::Message::MouseMotion(dx, dy));
+        }
+        queue.messages.clear();
+    });
+}

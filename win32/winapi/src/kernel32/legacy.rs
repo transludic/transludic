@@ -53,6 +53,22 @@ struct Atoms {
 
 static ATOMS: std::sync::Mutex<Atoms> = std::sync::Mutex::new(Atoms { names: Vec::new() });
 
+fn atoms() -> std::sync::MutexGuard<'static, Atoms> {
+    ATOMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// String atoms are 0xC000 up to 0xFFFF: index `i` of the table, if it has a number.
+fn atom_of(i: usize) -> Option<u16> {
+    u16::try_from(i).ok()?.checked_add(0xc000)
+}
+
+/// The table index of string atom `atom`, if it is one.
+fn index_of(atom: u16) -> Option<usize> {
+    atom.checked_sub(0xc000).map(usize::from)
+}
+
 /// An integer atom ("#123" or a value below 0xC000 passed as the pointer).
 fn int_atom(ctx: &Context, p: u32) -> Option<u16> {
     if p < 0xc000 {
@@ -62,23 +78,34 @@ fn int_atom(ctx: &Context, p: u32) -> Option<u16> {
     s.strip_prefix('#').and_then(|n| n.parse().ok())
 }
 
+/// A full table (0x4000 string atoms) fails as Wine's: 0, ERROR_NOT_ENOUGH_MEMORY.
 #[win32_derive::dllexport]
 pub fn GlobalAddAtomA(ctx: &mut Context, lpString: u32) -> u16 {
     if let Some(a) = int_atom(ctx, lpString) {
         return a;
     }
     let s = ctx.memory.read_str(lpString).to_ascii_lowercase();
-    let mut t = ATOMS.lock().unwrap();
+    let mut t = atoms();
     if let Some(i) = t.names.iter().position(|n| n.0 == s) {
-        t.names[i].1 += 1;
-        return 0xc000 + i as u16;
+        if let Some(n) = t.names.get_mut(i) {
+            n.1 = n.1.saturating_add(1);
+        }
+        return atom_of(i).unwrap_or(0);
     }
-    if let Some(i) = t.names.iter().position(|n| n.1 == 0) {
-        t.names[i] = (s, 1);
-        return 0xc000 + i as u16;
+    let i = match t.names.iter().position(|n| n.1 == 0) {
+        Some(i) => i,
+        None => t.names.len(),
+    };
+    let Some(atom) = atom_of(i) else {
+        drop(t);
+        super::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    };
+    match t.names.get_mut(i) {
+        Some(n) => *n = (s, 1),
+        None => t.names.push((s, 1)),
     }
-    t.names.push((s, 1));
-    0xc000 + t.names.len() as u16 - 1
+    atom
 }
 
 #[win32_derive::dllexport]
@@ -87,41 +114,46 @@ pub fn GlobalFindAtomA(ctx: &mut Context, lpString: u32) -> u16 {
         return a;
     }
     let s = ctx.memory.read_str(lpString).to_ascii_lowercase();
-    let t = ATOMS.lock().unwrap();
+    let t = atoms();
     t.names
         .iter()
         .position(|n| n.0 == s && n.1 > 0)
-        .map_or(0, |i| 0xc000 + i as u16)
+        .and_then(atom_of)
+        .unwrap_or(0)
 }
 
 #[win32_derive::dllexport]
 pub fn GlobalDeleteAtom(_ctx: &mut Context, nAtom: u16) -> u16 {
-    if nAtom >= 0xc000 {
-        let mut t = ATOMS.lock().unwrap();
-        if let Some(n) = t.names.get_mut((nAtom - 0xc000) as usize) {
+    if let Some(i) = index_of(nAtom) {
+        if let Some(n) = atoms().names.get_mut(i) {
             n.1 = n.1.saturating_sub(1);
         }
     }
     0
 }
 
+/// The atom's name into lpBuffer (nSize bytes with its NUL); 0 for an unknown atom, a size of 0
+/// or a buffer outside guest memory (ERROR_INVALID_PARAMETER, as Wine for a bad buffer).
 #[win32_derive::dllexport]
 pub fn GlobalGetAtomNameA(ctx: &mut Context, nAtom: u16, lpBuffer: u32, nSize: i32) -> u32 {
-    let name = if nAtom < 0xc000 {
-        format!("#{nAtom}")
-    } else {
-        let t = ATOMS.lock().unwrap();
-        match t.names.get((nAtom - 0xc000) as usize) {
+    let name = match index_of(nAtom) {
+        None => format!("#{nAtom}"),
+        Some(i) => match atoms().names.get(i) {
             Some(n) if n.1 > 0 => n.0.clone(),
             _ => return 0,
-        }
+        },
     };
-    if nSize <= 0 {
+    let Some(room) = usize::try_from(nSize).ok().and_then(|n| n.checked_sub(1)) else {
+        return 0;
+    };
+    let name = name.as_bytes();
+    let n = name.len().min(room);
+    let mut out = name.get(..n).unwrap_or_default().to_vec();
+    out.push(0);
+    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &out) {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
-    let n = name.len().min(nSize as usize - 1);
-    ctx.memory[lpBuffer..][..n].copy_from_slice(&name.as_bytes()[..n]);
-    ctx.memory.write::<u8>(lpBuffer + n as u32, 0);
     n as u32
 }
 
@@ -155,7 +187,11 @@ pub fn WriteConsoleA(
     _lpReserved: u32,
 ) -> bool {
     let n = nNumberOfCharsToWrite.min(1 << 16) as usize;
-    let text = String::from_utf8_lossy(&ctx.memory[lpBuffer..][..n]).into_owned();
+    let Some(bytes) = crate::guest::bytes(&ctx.memory, lpBuffer, n) else {
+        super::set_last_error(998); // ERROR_NOACCESS
+        return false;
+    };
+    let text = String::from_utf8_lossy(bytes).into_owned();
     log::info!("console: {}", text.trim_end());
     if lpNumberOfCharsWritten != 0 {
         ctx.memory
@@ -199,8 +235,9 @@ pub fn lstrcmpA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i3
 #[win32_derive::dllexport]
 pub fn lstrcmpW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> i32 {
     let read = |p: u32| {
-        (0..)
-            .map(|i| ctx.memory.read::<u16>(p + 2 * i))
+        (0..0x8000_0000u32)
+            .map_while(|i| p.checked_add(i.wrapping_mul(2)))
+            .map(|a| ctx.memory.read::<u16>(a))
             .take_while(|&c| c != 0)
             .collect::<Vec<u16>>()
     };
@@ -251,4 +288,58 @@ pub fn EnumResourceLanguagesA(
 #[win32_derive::dllexport]
 pub fn OpenFile(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("kernel32!OpenFile", 0xffffffffu32, a0, a1, a2)
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+    use crate::test_util::{context, in_own_process};
+
+    /// Atoms at their edges: atom numbers that aren't in the table, a buffer of size 0 or
+    /// outside guest memory, a full table: errors (0), never a panic.
+    #[test]
+    fn atoms_out_of_range() {
+        in_own_process(concat!(module_path!(), "::atoms_out_of_range"), || {
+            let mut ctx = context();
+            let end = ctx.memory.bytes.len() as u32;
+            let s = 0xd000; // (a pointer below 0xC000 is an integer atom)
+            crate::guest::write_bytes(&mut ctx.memory, s, b"abc\0");
+            let a = GlobalAddAtomA(&mut ctx, s);
+            assert_eq!(a, 0xc000);
+            assert_eq!(GlobalFindAtomA(&mut ctx, s), a);
+            for atom in [0xffff, 0xc001, 0xbfff] {
+                GlobalDeleteAtom(&mut ctx, atom);
+            }
+            for (buf, size) in [(0x3000, 0), (0x3000, -5), (end - 2, 16), (u32::MAX, 16)] {
+                assert_eq!(
+                    GlobalGetAtomNameA(&mut ctx, a, buf, size),
+                    0,
+                    "{buf:#x} {size}"
+                );
+            }
+            assert_eq!(GlobalGetAtomNameA(&mut ctx, a, 0x3000, 3), 2);
+            assert_eq!(ctx.memory.read::<[u8; 3]>(0x3000), *b"ab\0");
+            assert_eq!(GlobalGetAtomNameA(&mut ctx, 0xffff, 0x3000, 16), 0);
+            // A full table: 0x4000 string atoms, then none.
+            for i in 1..0x4000 {
+                let name = format!("n{i}\0");
+                crate::guest::write_bytes(&mut ctx.memory, s, name.as_bytes());
+                assert_ne!(GlobalAddAtomA(&mut ctx, s), 0, "{i}");
+            }
+            crate::guest::write_bytes(&mut ctx.memory, s, b"full\0");
+            assert_eq!(GlobalAddAtomA(&mut ctx, s), 0);
+        });
+    }
+
+    /// WriteConsoleA of a buffer past the guest memory fails instead of panicking; lstrcmpW
+    /// of a string running to 4 GB stops there.
+    #[test]
+    fn console_and_strings_out_of_range() {
+        let mut ctx = context();
+        let end = ctx.memory.bytes.len() as u32;
+        assert!(!WriteConsoleA(&mut ctx, 0, end - 4, 100, 0, 0));
+        assert!(WriteConsoleA(&mut ctx, 0, 0x2000, 4, 0, 0));
+        ctx.memory.write::<u16>(0x2000, 0);
+        let _ = lstrcmpW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2000));
+    }
 }

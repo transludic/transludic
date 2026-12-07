@@ -333,9 +333,10 @@ impl MessageQueue {
                     // a view keeps turning).
                     let mut input = state().input.borrow_mut();
                     let to = input.mouse.moved(dx, dy);
+                    // (Wrapping: host motion and positions are i32 the host chose.)
                     let beyond = (
-                        dx - (to.x as i32 - input.mouse.x),
-                        dy - (to.y as i32 - input.mouse.y),
+                        dx.wrapping_sub((to.x as i32).wrapping_sub(input.mouse.x)),
+                        dy.wrapping_sub((to.y as i32).wrapping_sub(input.mouse.y)),
                     );
                     input.motion_beyond(beyond.0, beyond.1);
                     MouseMove(to)
@@ -436,10 +437,10 @@ impl MessageQueue {
                         dinput_reads(x, *DINPUT_ACCEL),
                         dinput_reads(y, *DINPUT_ACCEL),
                     );
-                    let (mut cx, mut cy) = (0, 0);
+                    let (mut cx, mut cy) = (0i32, 0i32);
                     for i in 0..px.len().max(py.len()) {
-                        cx += px.get(i).copied().unwrap_or(0);
-                        cy += py.get(i).copied().unwrap_or(0);
+                        cx = px.get(i).map_or(cx, |&v| cx.saturating_add(v));
+                        cy = py.get(i).map_or(cy, |&v| cy.saturating_add(v));
                         input.move_to(cx, cy);
                         input.mouse.segment();
                     }

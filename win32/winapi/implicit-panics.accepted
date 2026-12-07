@@ -1831,10 +1831,8 @@ dsound.rs::Buffer::mix_frames::slice::scratch[1][k..] 1
 dsound.rs::Buffer::positions::arith::framesasu32-1 1
 dsound.rs::Buffer::positions::arith::play*frame_bytes 1
 dsound.rs::Buffer::positions::arith::readasu32*frame_bytes 1
-dsound.rs::IDirectSound::CreateSoundBuffer::arith::host::vclock::elapsed_ns()/1_000_000 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound.rs::IDirectSound::CreateSoundBuffer::unwrap::<DSBUFFERDESC>::read_from_prefix(&ctx.memory[lpcDSBufferDesc..]).unwrap() 1
 dsound.rs::IDirectSound::CreateSoundBuffer::unwrap::<WAVEFORMATEX>::read_from_prefix(&ctx.memory[desc.lpwfxFormat..]).unwrap() 1
-dsound.rs::IDirectSound::DuplicateSoundBuffer::arith::host::vclock::elapsed_ns()/1_000_000 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound.rs::IDirectSound::GetCaps::arith::lpDSCaps+12 1
 dsound.rs::IDirectSound::GetCaps::arith::lpDSCaps+4 2
 dsound.rs::IDirectSound::GetCaps::arith::lpDSCaps+8 1
@@ -1845,11 +1843,8 @@ dsound.rs::IDirectSoundBuffer::Lock::arith::b.trace.locks+=1 1
 dsound.rs::IDirectSoundBuffer::Lock::arith::buffer.addr+at 1
 dsound.rs::IDirectSoundBuffer::Lock::arith::len-len1 1
 dsound.rs::IDirectSoundBuffer::Lock::arith::size-offset 1
-dsound.rs::IDirectSoundBuffer::Play::arith::buffer.plays_total+=1 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound.rs::IDirectSoundBuffer::Play::arith::buffer.trace.plays+=1 1
 dsound.rs::IDirectSoundBuffer::Play::unwrap::state.buffers.get_mut(&this).unwrap() 1
-dsound.rs::IDirectSoundBuffer::Release::arith::released.1+=1 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
-dsound.rs::IDirectSoundBuffer::Release::unwrap::RELEASED.lock().unwrap() 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound.rs::IDirectSoundBuffer::SetCurrentPosition::arith::buffer.trace.set_pos+=1 1
 dsound.rs::IDirectSoundBuffer::SetCurrentPosition::div::(dwNewPosition/buffer.format.frame_bytes()) 1
 dsound.rs::IDirectSoundBuffer::SetCurrentPosition::div::cursor%frames 1
@@ -1858,7 +1853,6 @@ dsound.rs::IDirectSoundBuffer::Stop::arith::buffer.trace.stops+=1 1
 dsound.rs::IDirectSoundBuffer::Unlock::arith::b.trace.unlocked_bytes+=(dwAudioBytes1+dwAudioBytes2)asu64 1
 dsound.rs::IDirectSoundBuffer::Unlock::arith::b.trace.unlocked_nonzero+=data.chunks_exact(2).filter(|c|c[0]!=0||c[1]!=0).count()asu64 1
 dsound.rs::IDirectSoundBuffer::Unlock::div::(bytes/buffer.format.frame_bytes()) 1
-dsound.rs::IDirectSoundBuffer::Unlock::guest-mem::mem[p..][..n] 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
 dsound.rs::IDirectSoundBuffer::Unlock::index::c[0] 1
 dsound.rs::IDirectSoundBuffer::Unlock::index::c[1] 1
 dsound.rs::State::mix_chunk::arith::(frames-n) 1
@@ -2609,8 +2603,6 @@ kernel32/env.rs::env_set::unwrap::SET_VARS.lock().unwrap() 1
 kernel32/event.rs::ReleaseMutex::arith::m.count-=1 1
 kernel32/event.rs::ReleaseSemaphore::arith::s.count+=lReleaseCount 1
 kernel32/event.rs::ReleaseSemaphore::arith::s.countasu64+lReleaseCountasu64 1
-kernel32/event.rs::SetWaitableTimer::arith::((-due)/10_000) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/event.rs::SetWaitableTimer::arith::(-due) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 kernel32/event.rs::Timer::check::arith::(late+1)*self.period 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 kernel32/event.rs::Timer::check::div::now.wrapping_sub(due)/self.period 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 kernel32/event.rs::add_ref::arith::*refs+=1 1
@@ -2729,23 +2721,6 @@ kernel32/heap.rs::heap_realloc::arith::addrasusize+n 1
 kernel32/heap.rs::heap_realloc::arith::new_addr+old_size 1
 kernel32/heap.rs::heap_realloc::guest-mem::mem[new_addr+old_size..][..(bytes-old_size)asusize] 1
 kernel32/heap.rs::kernel32::heap::explicit::panic!("unknownheaphandle{hHeap:#x}") 1
-kernel32/legacy.rs::GlobalAddAtomA::arith::0xc000+iasu16 2 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalAddAtomA::arith::0xc000+t.names.len()asu16-1 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalAddAtomA::index::t.names[i] 2 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalAddAtomA::unwrap::ATOMS.lock().unwrap() 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalDeleteAtom::arith::(nAtom-0xc000) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalDeleteAtom::unwrap::ATOMS.lock().unwrap() 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalFindAtomA::arith::0xc000+iasu16 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalFindAtomA::unwrap::ATOMS.lock().unwrap() 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalGetAtomNameA::arith::(nAtom-0xc000) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalGetAtomNameA::arith::lpBuffer+nasu32 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalGetAtomNameA::arith::nSizeasusize-1 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalGetAtomNameA::guest-mem::ctx.memory[lpBuffer..][..n] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalGetAtomNameA::slice-api::.copy_from_slice(&name.as_bytes()[..n]) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalGetAtomNameA::slice::name.as_bytes()[..n] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::GlobalGetAtomNameA::unwrap::ATOMS.lock().unwrap() 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::WriteConsoleA::guest-mem::ctx.memory[lpBuffer..][..n] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/legacy.rs::lstrcmpW::arith::p+2*i 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 kernel32/misc.rs::GetComputerNameA::arith::lpBuffer.addr+name.len()asu32 1
 kernel32/misc.rs::GetComputerNameA::arith::name.len()+1 1
 kernel32/misc.rs::GetComputerNameA::guest-mem::ctx.memory[lpBuffer.addr..][..name.len()] 1
@@ -3441,12 +3416,6 @@ ole32.rs::read_guid::arith::addr+4 1
 ole32.rs::read_guid::arith::addr+6 1
 ole32.rs::read_guid::arith::addr+8 1
 ole32.rs::read_guid::unwrap::ctx.memory[addr+8..][..8].try_into().unwrap() 1
-oleaut32.rs::ordinal4::arith::(strIn+bytes) 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-oleaut32.rs::ordinal4::arith::bytes+6 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-oleaut32.rs::ordinal4::arith::p+4 2 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-oleaut32.rs::ordinal4::arith::p+4+bytes 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-oleaut32.rs::ordinal4::arith::pasusize+4 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-oleaut32.rs::ordinal4::guest-mem::ctx.memory[p+4..][..bytesasusize] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 opengl32/front.rs::Gl::add::arith::2*q 1
 opengl32/front.rs::Gl::add::arith::4*q 2
 opengl32/front.rs::Gl::add::arith::4*q+1 1
@@ -3968,14 +3937,6 @@ shell32.rs::SHGetKnownFolderPath::unwrap::ctx.memory[rfid..][..16].try_into().un
 shell32.rs::SHGetKnownFolderPath::unwrap::guid[..4].try_into().unwrap() 1
 shell32.rs::ShellAboutW::explicit::todo!() 1
 shell32.rs::create_dirs::str-slice::path[3..] 1
-shlwapi.rs::PathFindExtensionA::arith::name+i 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-shlwapi.rs::PathFindExtensionA::arith::pszPath+(name+i)asu32 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-shlwapi.rs::PathFindExtensionA::arith::pszPath+b.len()asu32 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-shlwapi.rs::PathFindExtensionA::slice::b[name+i..] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-shlwapi.rs::PathFindExtensionA::slice::b[name..] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-shlwapi.rs::PathFindFileNameA::arith::pszPath+file_name_at(ctx.memory.read_cstr(pszPath))asu32 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-shlwapi.rs::PathStripToRootA::arith::pszPath+rootasu32 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-shlwapi.rs::PathStripToRootA::index::b[1] 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 shlwapi.rs::file_name_at::arith::i+1 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 starcraft.rs::install::arith::SET_VIEW_BYTES.len()/2 1
 starcraft.rs::install::arith::SET_VIEWasusize+n 1
@@ -4141,12 +4102,6 @@ user32/input.rs::vkey_scancode::arith::first+iasu8 1
 user32/input.rs::vkey_to_char::arith::(vkey-b'0') 1
 user32/input.rs::vkey_to_char::arith::b'0'+(vkey-0x60) 1
 user32/input.rs::vkey_to_char::index::b")!@#$%^&*("[(vkey-b'0')asusize] 1
-user32/legacy.rs::CharUpperA::arith::p+=1 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-user32/legacy.rs::InflateRect::arith::r.bottom+=dy 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-user32/legacy.rs::InflateRect::arith::r.left-=dx 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-user32/legacy.rs::InflateRect::arith::r.right+=dx 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-user32/legacy.rs::InflateRect::arith::r.top-=dy 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-user32/legacy.rs::SetWindowsHookExA::arith::0x4800+idHookasu32+2 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 user32/message.rs::DispatchMessageW::unwrap::lpMsg.read(&ctx.memory).unwrap() 1
 user32/message.rs::DispatchMessageW::unwrap::state().wndclass.borrow().as_ref().unwrap() 1
 user32/message.rs::GetMessageW::unwrap::lpMsg.write(&mutctx.memory,msg).unwrap() 2
@@ -4154,8 +4109,6 @@ user32/message.rs::MessageQueue::cursor_to::arith::(4*w.max(h)asi32) 2
 user32/message.rs::MessageQueue::cursor_to::arith::(dx.abs().max(dy.abs())+*STEP-1)/*STEP 1
 user32/message.rs::MessageQueue::cursor_to::arith::(hasi32-1) 1
 user32/message.rs::MessageQueue::cursor_to::arith::(wasi32-1) 1
-user32/message.rs::MessageQueue::cursor_to::arith::cx+=px.get(i).copied().unwrap_or(0) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
-user32/message.rs::MessageQueue::cursor_to::arith::cy+=py.get(i).copied().unwrap_or(0) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::MessageQueue::cursor_to::arith::x-fx 1
 user32/message.rs::MessageQueue::cursor_to::arith::x0+far 1
 user32/message.rs::MessageQueue::cursor_to::arith::x0-far 1
@@ -4168,8 +4121,6 @@ user32/message.rs::MessageQueue::cursor_to::div::dx*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::dy*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::sx+dx*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::sy+dy*i/n 1
-user32/message.rs::MessageQueue::enqueue_message::arith::dx-(to.xasi32-input.mouse.x) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
-user32/message.rs::MessageQueue::enqueue_message::arith::dy-(to.yasi32-input.mouse.y) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::MessageQueue::enqueue_message::arith::v.0+dx 1
 user32/message.rs::MessageQueue::enqueue_message::arith::v.1+dy 1
 user32/message.rs::MessageQueue::enqueue_message::unwrap::VIEW_SCROLL.lock().unwrap() 1
@@ -4519,7 +4470,6 @@ winmm/wave.rs::waveOutWrite::unwrap::state.wave.as_mut().unwrap() 1
 ws2_32.rs::gethostname::guest-mem::ctx.memory[name..][..host.len()] 1
 ws2_32.rs::inet_ntoa::guest-mem::ctx.memory[buf..][..s.len()] 1
 ws2_32.rs::inet_ntoa::slice-api::.copy_from_slice(s.as_bytes()) 1
-ws2_32.rs::ordinal151::arith::set+4+4*i 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 wsock32.rs::WSAStartup::arith::lpWSAData+2 1
 wsock32.rs::WSAStartup::arith::lpWSAData+390 1
 wsock32.rs::WSAStartup::arith::lpWSAData+392 1
