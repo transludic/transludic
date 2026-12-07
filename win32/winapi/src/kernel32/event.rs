@@ -232,7 +232,10 @@ pub fn wait_handles_ex(
                     }
                 }
                 for &h in handles {
-                    try_claim(k.objects.get_mut(h).unwrap(), tid, true);
+                    // (All of them were found just above.)
+                    if let Some(o) = k.objects.get_mut(h) {
+                        try_claim(o, tid, true);
+                    }
                 }
                 return Some(Ok(WAIT_OBJECT_0));
             }
@@ -268,6 +271,9 @@ pub fn wait_handles_ex(
             }
         },
     );
+    if !handles.is_empty() {
+        crate::idle::note_wait(tid, r.is_none());
+    }
     match r {
         None => {
             // A poll (a zero timeout) that finds nothing hands the turn to a thread ready to run,
@@ -623,6 +629,8 @@ pub fn CreateWaitableTimerA(
 /// SetWaitableTimer: the due time is FILETIME units, negative for relative ones (absolute
 /// times count from now too: the guest's clock is the host's); `lPeriod` in ms. Completion
 /// routines aren't supported (none was seen).
+// Wine: dlls/kernelbase/sync.c SetWaitableTimer (NtSetTimer; its completion routine, an APC,
+// isn't queued here: faked)
 #[win32_derive::dllexport]
 pub fn SetWaitableTimer(
     ctx: &mut Context,
@@ -635,9 +643,21 @@ pub fn SetWaitableTimer(
 ) -> bool {
     let due = ctx.memory.read::<i64>(lpDueTime);
     if pfnCompletionRoutine != 0 {
-        log::warn!("SetWaitableTimer: completion routine {pfnCompletionRoutine:#x} not run");
+        crate::faked::faked!(
+            "kernel32",
+            "SetWaitableTimer: the completion routine (an APC) isn't queued"
+        );
     }
-    let ms = if due < 0 { ((-due) / 10_000) as u32 } else { 0 };
+    // A relative due time (negative, 100 ns units), in ms: at most i32::MAX (the timer's due
+    // is compared as a signed difference), so even i64::MIN doesn't overflow.
+    let ms = if due < 0 {
+        due.unsigned_abs()
+            .checked_div(10_000)
+            .unwrap_or(0)
+            .min(i32::MAX as u64) as u32
+    } else {
+        0
+    };
     let mut k = lock();
     match k.objects.get_mut(hTimer) {
         Some(Object::Timer(t)) => {
@@ -662,5 +682,31 @@ pub fn CancelWaitableTimer(_ctx: &mut Context, hTimer: HANDLE) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    /// SetWaitableTimer with the most negative due time (i64::MIN, whose negation overflows)
+    /// or any other: no panic, the timer is set.
+    #[test]
+    fn waitable_timer_extreme_due_times() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::waitable_timer_extreme_due_times"),
+            || {
+                let mut ctx = crate::test_util::context();
+                crate::kernel32::init_state(0, 0..0);
+                let t = CreateWaitableTimerA(&mut ctx, 0, false, 0);
+                for due in [i64::MIN, -1, 0, i64::MAX] {
+                    ctx.memory.write::<i64>(0x2000, due);
+                    assert!(
+                        SetWaitableTimer(&mut ctx, t, 0x2000, -5, 0, 0, false),
+                        "{due}"
+                    );
+                }
+            },
+        );
     }
 }

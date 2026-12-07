@@ -2,27 +2,53 @@
 
 use runtime::Context;
 
-/// The last path component's start.
-fn file_name_at(s: &[u8]) -> usize {
-    s.iter()
-        .rposition(|&c| c == b'\\' || c == b'/' || c == b':')
-        .map_or(0, |i| i + 1)
+/// `pszPath` advanced by `n` bytes (a position inside its string, which read_cstr found in
+/// guest memory, so this doesn't wrap; saturating if it would).
+fn at(pszPath: u32, n: usize) -> u32 {
+    pszPath.saturating_add(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
+/// The file name's start: after the last '\\', '/' or ':' that a character other than a
+/// separator follows (a trailing separator doesn't start an empty name).
+fn file_name_at(s: &[u8]) -> usize {
+    let mut last = 0;
+    for (i, w) in s.windows(2).enumerate() {
+        if let [c, next] = *w {
+            if matches!(c, b'\\' | b'/' | b':') && next != b'\\' && next != b'/' {
+                last = i.saturating_add(1);
+            }
+        }
+    }
+    last
+}
+
+// Wine: dlls/kernelbase/path.c PathFindFileNameA (NULL for a NULL path).
 #[win32_derive::dllexport]
 pub fn PathFindFileNameA(ctx: &mut Context, pszPath: u32) -> u32 {
-    pszPath + file_name_at(ctx.memory.read_cstr(pszPath)) as u32
+    if pszPath == 0 {
+        return 0;
+    }
+    at(pszPath, file_name_at(ctx.memory.read_cstr(pszPath)))
 }
 
-/// The extension's '.' in the last component, or the terminator.
+/// The extension's '.': the last '.' with no '\\' or ' ' after it, else the terminator.
+// Wine: dlls/kernelbase/path.c PathFindExtensionA (NULL for a NULL path; only '\\' and ' '
+// end an extension, not '/').
 #[win32_derive::dllexport]
 pub fn PathFindExtensionA(ctx: &mut Context, pszPath: u32) -> u32 {
-    let b = ctx.memory.read_cstr(pszPath);
-    let name = file_name_at(b);
-    match b[name..].iter().rposition(|&c| c == b'.') {
-        Some(i) if !b[name + i..].contains(&b' ') => pszPath + (name + i) as u32,
-        _ => pszPath + b.len() as u32,
+    if pszPath == 0 {
+        return 0;
     }
+    let b = ctx.memory.read_cstr(pszPath);
+    let mut dot = None;
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'\\' | b' ' => dot = None,
+            b'.' => dot = Some(i),
+            _ => {}
+        }
+    }
+    at(pszPath, dot.unwrap_or(b.len()))
 }
 
 #[win32_derive::dllexport]
@@ -31,16 +57,79 @@ pub fn PathIsUNCA(ctx: &mut Context, pszPath: u32) -> bool {
 }
 
 /// Cut the path to its root ("C:\"); false if it has none.
+// Wine: dlls/kernelbase/path.c PathStripToRootA (a path without a root is emptied; Wine's UNC
+// roots, "\\\\server\\share", are cut to "\\" here: no game passes one).
 #[win32_derive::dllexport]
 pub fn PathStripToRootA(ctx: &mut Context, pszPath: u32) -> bool {
+    if pszPath == 0 {
+        return false;
+    }
     let b = ctx.memory.read_cstr(pszPath);
-    let root = if b.len() >= 2 && b[1] == b':' {
+    let root = if b.get(1) == Some(&b':') {
         if b.get(2) == Some(&b'\\') { 3 } else { 2 }
     } else if b.first() == Some(&b'\\') {
         1
     } else {
+        ctx.memory.write::<u8>(pszPath, 0);
         return false;
     };
-    ctx.memory.write::<u8>(pszPath + root as u32, 0);
+    ctx.memory.write::<u8>(at(pszPath, root), 0);
     true
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    /// Paths at the end of guest memory and at the top of the address space: positions saturate
+    /// instead of overflowing, and short strings have no root.
+    #[test]
+    fn paths_at_edges() {
+        let mut ctx = crate::test_util::context();
+        let end = ctx.memory.bytes.len() as u32;
+        for (at, s) in [
+            (0x2000, &b"C:\\dir\\f.txt\0"[..]),
+            (end - 4, b"a.b\0"),
+            (0x2100, b"\0"),
+        ] {
+            ctx.memory[at..][..s.len()].copy_from_slice(s);
+            let name = PathFindFileNameA(&mut ctx, at);
+            let ext = PathFindExtensionA(&mut ctx, at);
+            assert!(name >= at && ext >= name, "{at:#x}");
+        }
+        assert_eq!(PathFindExtensionA(&mut ctx, end - 4), end - 3);
+        assert!(!PathStripToRootA(&mut ctx, 0x2100));
+        ctx.memory[0x2200..][..2].copy_from_slice(b"C\0");
+        assert!(!PathStripToRootA(&mut ctx, 0x2200));
+        assert_eq!(
+            ctx.memory.read::<u8>(0x2200),
+            0,
+            "a path without a root is emptied"
+        );
+        assert!(PathStripToRootA(&mut ctx, 0x2000));
+        assert_eq!(ctx.memory.read::<[u8; 4]>(0x2000), *b"C:\\\0");
+    }
+
+    /// As Wine: '/' doesn't end an extension but a ' ' does; a trailing separator doesn't start
+    /// an empty file name; NULL gives NULL.
+    #[test]
+    fn wine_semantics() {
+        let mut ctx = crate::test_util::context();
+        let put = |ctx: &mut Context, s: &[u8]| {
+            crate::guest::write_bytes(&mut ctx.memory, 0x3000, s);
+            0x3000
+        };
+        let p = put(&mut ctx, b"C:\\dir.x\\file.txt\0");
+        assert_eq!(PathFindFileNameA(&mut ctx, p), p + 9);
+        assert_eq!(PathFindExtensionA(&mut ctx, p), p + 13);
+        let p = put(&mut ctx, b"a.b/c\0");
+        assert_eq!(PathFindExtensionA(&mut ctx, p), p + 1);
+        let p = put(&mut ctx, b"a.b c\0");
+        assert_eq!(PathFindExtensionA(&mut ctx, p), p + 5);
+        let p = put(&mut ctx, b"dir\\\0");
+        assert_eq!(PathFindFileNameA(&mut ctx, p), p);
+        assert_eq!(PathFindFileNameA(&mut ctx, 0), 0);
+        assert_eq!(PathFindExtensionA(&mut ctx, 0), 0);
+        assert!(!PathStripToRootA(&mut ctx, 0));
+    }
 }

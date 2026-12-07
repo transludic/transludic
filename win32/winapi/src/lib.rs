@@ -58,6 +58,7 @@ pub mod gdi32;
 pub mod gil;
 pub mod gl;
 pub mod glu32;
+pub mod guest;
 mod handle;
 mod heap;
 #[cfg(target_os = "linux")]

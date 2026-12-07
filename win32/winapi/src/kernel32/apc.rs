@@ -37,7 +37,7 @@ fn queue(thread_id: u32, func: u32, args: Vec<u32>) {
 pub fn apc_pending(thread_id: u32) -> bool {
     QUEUE
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .any(|a| a.thread_id == thread_id)
 }

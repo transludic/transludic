@@ -13,11 +13,12 @@ pub fn GetTickCount(_ctx: &mut Context) -> u32 {
 /// ones that come due run during it (programs check that their timer ticks across a Sleep).
 /// Not while this thread holds a lock, which the callback's own thread would wait for: here it
 /// would enter it recursively (see winmm's on_interrupt).
+// Wine: dlls/kernelbase/sync.c Sleep
 #[win32_derive::dllexport]
 pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     if ctx.thread_id == 1 {
-        host::heartbeat(); // (the page's stall check: the main thread waits, not stuck)
+        crate::idle::main_heartbeat(); // (the page's stall check: the main thread waits, not stuck)
     }
     let timers = !crate::kernel32::in_critical_section();
     if dwMilliseconds == 0 {
