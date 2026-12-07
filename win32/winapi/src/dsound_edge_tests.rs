@@ -28,6 +28,8 @@ fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
         ahead: 0.0,
         trace: Trace::default(),
         written: Written::default(),
+        plays_total: 0,
+        created_ms: 0,
     }
 }
 
