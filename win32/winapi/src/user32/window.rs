@@ -133,7 +133,8 @@ pub fn host_window_size() -> Option<(u32, u32)> {
     let w = state().window.borrow();
     w.as_ref().map(|w| {
         let w = w.borrow();
-        (w.width, w.height)
+        // Never 0: callers clamp positions to [0, size - 1].
+        (w.width.max(1), w.height.max(1))
     })
 }
 
@@ -456,7 +457,18 @@ pub fn MoveWindow(
     let mut window = window.borrow_mut();
     window.x = X;
     window.y = Y;
-    window.resize(ctx, nWidth as u32, nHeight as u32);
+    // (A size of 0 (or less) isn't one the host can show, and would leave the window 0 pixels
+    // wide for the cursor and input code: kept as it is, as SetWindowPos does. Halo moves its
+    // window so while changing video modes.)
+    if nWidth > 0 && nHeight > 0 {
+        window.resize(ctx, nWidth as u32, nHeight as u32);
+    } else {
+        log::warn!(
+            "MoveWindow({X}, {Y}, {nWidth}x{nHeight}): size kept at {}x{}",
+            window.width,
+            window.height
+        );
+    }
     if bRepaint {
         // ...
     };

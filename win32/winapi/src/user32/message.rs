@@ -400,7 +400,10 @@ impl MessageQueue {
             return;
         };
         let (w, h) = super::host_window_size().unwrap_or((640, 480));
-        let (x, y) = (x.clamp(0, w as i32 - 1), y.clamp(0, h as i32 - 1));
+        let (x, y) = (
+            x.clamp(0, (w as i32 - 1).max(0)),
+            y.clamp(0, (h as i32 - 1).max(0)),
+        );
         let mut input = state().input.borrow_mut();
         if !input.mouse.drives_own() {
             if home && input.mouse.dinput {

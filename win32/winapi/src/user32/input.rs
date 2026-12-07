@@ -175,8 +175,9 @@ impl Mouse {
     pub fn at(&self, x: i32, y: i32) -> host::MouseMessage {
         let (w, h) = crate::user32::host_window_size().unwrap_or((640, 480));
         host::MouseMessage {
-            x: x.clamp(0, w as i32 - 1) as u32,
-            y: y.clamp(0, h as i32 - 1) as u32,
+            // (max(0): a window 0 pixels wide must not make clamp panic, min > max.)
+            x: x.clamp(0, (w as i32 - 1).max(0)) as u32,
+            y: y.clamp(0, (h as i32 - 1).max(0)) as u32,
             button: host::MouseButton::empty(),
             buttons: self.held(),
         }
