@@ -6,8 +6,9 @@
 ;     movzx eax, word ptr [rsi]; movzx eax, byte ptr [rsi + rax + 2]   (wrong)
 ;   llc -O2 -x86-asm-syntax=intel -fixup-byte-word-insts=false llvm-fixupbw.ll -o -
 ;     movzx eax, word ptr [rsi]; mov al, byte ptr [rsi + rax + 2]      (right)
-; Seen with LLVM 21.1.8 (rustc 1.94.1) and LLVM 23.1.6 (rust nightly 1.102). When llc gives the
-; right code without the flag, the flag in config.toml can go.
+; Seen with LLVM 18.1.3, 21.1.8 (rustc 1.94.1) and 23.1.6 (rust nightly 1.102). Upstream:
+; llvm/llvm-project#238220. The flag in config.toml can go once #238220 is fixed and llc gives the
+; right code for this file without the flag.
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
