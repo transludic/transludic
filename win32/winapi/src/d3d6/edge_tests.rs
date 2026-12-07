@@ -92,3 +92,32 @@ fn shadow_copies_once_and_finds_changed_rows() {
     sh.valid = false;
     assert!(sh.begin(0x1000, &px));
 }
+
+/// Writes to the primary surface sooner than PRIMARY_PRESENT_MS after a present are held for
+/// the message pump (flush_primary), not dropped; across the clock's wrap too. Writes into a
+/// surface that isn't the primary present nothing.
+#[test]
+fn primary_present_due() {
+    assert!(present_due(100, 85));
+    assert!(!present_due(100, 90));
+    assert!(present_due(5, u32::MAX - 20)); // the clock wrapped
+    in_own_process(concat!(module_path!(), "::primary_present_due"), || {
+        let mut ctx = context();
+        lock().primary = 0x3000;
+        // Not the primary: nothing pending, no present (which would need a device).
+        primary_written(&mut ctx, 0x4000);
+        assert!(!PRIMARY_PENDING.load(std::sync::atomic::Ordering::Relaxed));
+        // The primary written right after a present: held for the pump.
+        LAST_PRESENT.store(host::host().time(), std::sync::atomic::Ordering::Relaxed);
+        primary_written(&mut ctx, 0x3000);
+        assert!(PRIMARY_PENDING.load(std::sync::atomic::Ordering::Relaxed));
+        // The primary gone: the pump drops what was held.
+        lock().primary = 0;
+        LAST_PRESENT.store(
+            host::host().time().wrapping_sub(100),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        flush_primary(&mut ctx);
+        assert!(!PRIMARY_PENDING.load(std::sync::atomic::Ordering::Relaxed));
+    });
+}

@@ -1046,8 +1046,62 @@ pub fn unlock_surface(ctx: &mut Context, this: u32) -> u32 {
 /// Draws since the last present (THESEUS_D3D6_LOCKS logs presents that had none).
 pub static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// When the screen was last presented (host ms), and whether the primary surface was written
+/// since then (a present held back, see `primary_written`).
+static LAST_PRESENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PRIMARY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The least time between two presents of writes to the primary surface (ms).
+const PRIMARY_PRESENT_MS: u32 = 15;
+
+/// `this` was written (an Unlock, a Blt or color fill into it): if it is the primary surface,
+/// its writes are on screen at once, as in DirectDraw: the Dark Engine draws its 2D menus
+/// straight into the front buffer and never flips. It is shown at most every
+/// PRIMARY_PRESENT_MS (it locks the front buffer thousands of times a second to draw the
+/// cursor); a write sooner is shown later, by the message pump (`flush_primary`), so the last
+/// one isn't lost.
+pub fn primary_written(ctx: &mut Context, this: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this == 0 || this != lock().primary {
+        return;
+    }
+    if present_due(host::host().time(), LAST_PRESENT.load(Relaxed)) {
+        present(ctx, this);
+        return;
+    }
+    if !PRIMARY_PENDING.swap(true, Relaxed) {
+        static HOOKED: std::sync::Once = std::sync::Once::new();
+        HOOKED.call_once(|| crate::user32::add_pump_hook(flush_primary));
+    }
+}
+
+/// Whether a present of the primary surface may happen at `now`, the last one at `last` (host
+/// ms, wrapping).
+fn present_due(now: u32, last: u32) -> bool {
+    now.wrapping_sub(last) >= PRIMARY_PRESENT_MS
+}
+
+/// The message pump's hook: show the primary surface's held-back writes once it's time.
+fn flush_primary(ctx: &mut Context) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !PRIMARY_PENDING.load(Relaxed) {
+        return;
+    }
+    if !present_due(host::host().time(), LAST_PRESENT.load(Relaxed)) {
+        return;
+    }
+    let primary = lock().primary;
+    if primary == 0 {
+        PRIMARY_PENDING.store(false, Relaxed);
+        return;
+    }
+    present(ctx, primary);
+}
+
 /// Present a render target (Flip, or a Blt to the primary surface).
 pub fn present(ctx: &mut Context, rt: u32) {
+    LAST_PRESENT.store(host::host().time(), std::sync::atomic::Ordering::Relaxed);
+    PRIMARY_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
     let draws = DRAWS.swap(0, std::sync::atomic::Ordering::Relaxed);
     if lock_trace() {
         log::info!("d3d6: present {rt:#x} after {draws} draws");
@@ -1090,7 +1144,11 @@ pub fn blt(
     let dr = read_rect(ctx, dst_rect, d.width, d.height);
     if flags & DDBLT_COLORFILL != 0 {
         let color = ctx.memory.read::<u32>(fx + 80);
-        return fill(ctx, dst, dr, color);
+        let r = fill(ctx, dst, dr, color);
+        if r == DD_OK {
+            primary_written(ctx, dst);
+        }
+        return r;
     }
     if flags & DDBLT_DEPTHFILL != 0 {
         let depth = ctx.memory.read::<u32>(fx + 80);
@@ -1130,6 +1188,7 @@ pub fn blt(
         backend::stretch_rect(ctx, &mut st, s.obj, Some(sr), d.obj, Some(dr), 1);
         drop(st);
         mark_gl(d.obj);
+        primary_written(ctx, dst);
         return DD_OK;
     }
     // In guest memory: both copies current first.
@@ -1192,6 +1251,7 @@ pub fn blt(
         }
     }
     mark_written(dst);
+    primary_written(ctx, dst);
     DD_OK
 }
 

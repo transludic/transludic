@@ -1383,16 +1383,9 @@ pub mod IDirectDrawSurface4 {
             .and_then(|s| s.lock)
             .is_some_and(|f| f & DDLOCK_READONLY == 0);
         let r = unlock_surface(ctx, this);
-        // Writes to the primary surface are on screen at once: the Dark Engine draws its 2D
-        // menus straight into the front buffer and never flips. Show it, at most every 15 ms
-        // (it locks the front buffer thousands of times a second to draw the cursor).
-        if r == DD_OK && written && this == lock().primary {
-            static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let now = host::host().time();
-            if now.wrapping_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 15 {
-                LAST.store(now, std::sync::atomic::Ordering::Relaxed);
-                present(ctx, this);
-            }
+        // Writes to the primary surface are on screen at once (see primary_written).
+        if r == DD_OK && written {
+            primary_written(ctx, this);
         }
         r
     }
