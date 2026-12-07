@@ -241,13 +241,117 @@ pub struct State {
     pub ramp: Option<Vec<u16>>,
     /// The d3d9 device state is initialized (`ensure_device`).
     pub device_ready: bool,
-    /// Render targets' pixels as Lock handed them out (surface -> (guest address, bytes)):
-    /// Unlock uploads only the rows the program changed (the Dark Engine locks its back buffer
-    /// three times a frame for 2D work over the 3D view).
-    pub snapshots: HashMap<u32, (u32, Vec<u8>)>,
+    /// Render targets' guest pixels as of their last Unlock (see Shadow): Unlock uploads only
+    /// the rows the program changed (the Dark Engine locks its back buffer three times a frame
+    /// for 2D work over the 3D view, and its front buffer for every cursor draw).
+    pub shadows: HashMap<u32, Shadow>,
+    /// The rows of a writable Lock given a rectangle (surface -> first and last row): Unlock
+    /// takes them as written without comparing.
+    pub lock_rows: HashMap<u32, (u32, u32)>,
+}
+
+/// A copy of a render target's guest pixels kept across Locks, to find the rows a Lock without a
+/// rectangle changed. It is refreshed only when the guest copy changed outside a Lock (a GL
+/// read-back, a Blt or fill in guest memory: `valid` false), not copied whole at every Lock;
+/// Unlock compares and copies just the rows that changed.
+#[derive(Debug, Default)]
+pub struct Shadow {
+    data: u32,
+    bytes: Vec<u8>,
+    valid: bool,
+}
+
+impl Shadow {
+    /// At Lock: make it the guest pixels `now` (at `data`) unless it is already. Whether it
+    /// copied them.
+    fn begin(&mut self, data: u32, now: &[u8]) -> bool {
+        if self.valid && self.data == data && self.bytes.len() == now.len() {
+            return false;
+        }
+        self.data = data;
+        self.bytes.clear();
+        self.bytes.extend_from_slice(now);
+        self.valid = true;
+        true
+    }
+
+    /// The row length for `height` rows, if `now` is the same size (else none: not comparable).
+    fn pitch(&self, now: &[u8], height: u32) -> Option<usize> {
+        let pitch = self.bytes.len().checked_div(height as usize)?;
+        (pitch != 0 && now.len() == self.bytes.len()).then_some(pitch)
+    }
+
+    /// At Unlock: the first and last of `height` rows that differ from `now`, which it takes.
+    fn end(&mut self, now: &[u8], height: u32) -> Option<(u32, u32)> {
+        let Some(pitch) = self.pitch(now, height) else {
+            self.valid = false;
+            return Some((0, height.saturating_sub(1)));
+        };
+        let mut changed: Option<(u32, u32)> = None;
+        for y in 0..height {
+            let Some((n, b)) = rows(now, &mut self.bytes, y, pitch) else {
+                break;
+            };
+            if n != b {
+                changed = Some(changed.map_or((y, y), |(f, _)| (f, y)));
+                for (d, s) in b.iter_mut().zip(n) {
+                    *d = *s;
+                }
+            }
+        }
+        changed
+    }
+
+    /// At Unlock of a Lock of rows `y0..=y1`: take those rows from `now`.
+    fn take_rows(&mut self, now: &[u8], height: u32, (y0, y1): (u32, u32)) {
+        let Some(pitch) = self
+            .pitch(now, height)
+            .filter(|_| self.valid && y1 < height)
+        else {
+            self.valid = false;
+            return;
+        };
+        for y in y0..=y1 {
+            let Some((n, b)) = rows(now, &mut self.bytes, y, pitch) else {
+                break;
+            };
+            for (d, s) in b.iter_mut().zip(n) {
+                *d = *s;
+            }
+        }
+    }
+}
+
+/// Row `y` (of `pitch` bytes) of `now` and of `shadow`, if both have it.
+fn rows<'a, 'b>(
+    now: &'a [u8],
+    shadow: &'b mut [u8],
+    y: u32,
+    pitch: usize,
+) -> Option<(&'a [u8], &'b mut [u8])> {
+    let start = (y as usize).checked_mul(pitch)?;
+    let end = start.checked_add(pitch)?;
+    Some((now.get(start..end)?, shadow.get_mut(start..end)?))
+}
+
+/// The guest copy of `this` changed outside a Lock: its shadow is out of date.
+fn shadow_stale(this: u32) {
+    if let Some(sh) = lock().shadows.get_mut(&this) {
+        sh.valid = false;
+    }
 }
 
 static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
+
+/// The display mode before the program sets one (SetDisplayMode): 640x480 at 16 bits, the
+/// mode of the era's games. GetDisplayMode reports it and a primary surface takes it, so the
+/// two agree (GetDisplayMode said 1024x768x32 while the primary was 640x480x16).
+pub const DEFAULT_MODE: (u32, u32, u32) = (640, 480, 16);
+
+/// The display mode: the program's (SetDisplayMode), else DEFAULT_MODE.
+pub fn display_mode() -> (u32, u32, u32) {
+    lock().mode.unwrap_or(DEFAULT_MODE)
+}
 
 pub fn lock() -> LockedState<State> {
     LockedState::from_or_init(&STATE, Default::default)
@@ -495,7 +599,7 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
     } else {
         0
     };
-    let mode = lock().mode.unwrap_or((640, 480, 16));
+    let mode = display_mode();
     let mut format = if flags & DDSD_PIXELFORMAT != 0 {
         format_of_pf(ctx, desc + 72).ok_or(DDERR_INVALIDPARAMS)?
     } else {
@@ -653,6 +757,11 @@ fn free_surface(ctx: &mut Context, this: u32) {
     let Some(s) = lock().surfaces.remove(&this) else {
         return;
     };
+    {
+        let mut st = lock();
+        st.shadows.remove(&this);
+        st.lock_rows.remove(&this);
+    }
     let owned: Vec<(u32, Surf)> = {
         let mut st = lock();
         let keys: Vec<u32> = st
@@ -766,6 +875,7 @@ fn guest_pixels(ctx: &mut Context, this: u32) -> Option<(u32, u32)> {
         if let Some(x) = lock().surfaces.get_mut(&this) {
             x.gl_newer = false;
         }
+        shadow_stale(this);
     }
     let (pitch, _) = d3d9::image_size(o.format, o.width, o.height);
     Some((data, pitch))
@@ -773,6 +883,7 @@ fn guest_pixels(ctx: &mut Context, this: u32) -> Option<(u32, u32)> {
 
 /// The guest copy was written: GL takes it at the surface's next use.
 fn mark_written(this: u32) {
+    shadow_stale(this);
     let obj = surf(this).map_or(this, |s| s.obj);
     if let Some(o) = d3d9::lock().objects.get_mut(&obj) {
         o.dirty = true;
@@ -863,16 +974,36 @@ pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u
     let Some((data, pitch)) = guest_pixels(ctx, this) else {
         return DDERR_GENERIC;
     };
-    if flags & DDLOCK_READONLY == 0 && is_gl(s.obj) {
-        let (_, slice) = d3d9::image_size(s.format, s.width, s.height);
-        let bytes = ctx.memory[data..][..slice as usize].to_vec();
-        lock().snapshots.insert(this, (data, bytes));
-    }
+    let writable_gl = flags & DDLOCK_READONLY == 0 && is_gl(s.obj);
     let mut bits = data;
+    let mut rows = None;
     if rect != 0 {
-        let [l, t, _, _]: [i32; 4] = ctx.memory.read(rect);
+        let [l, t, _, b]: [i32; 4] = ctx.memory.read(rect);
         let bpp = d3d9::format_block(s.format).1;
         bits += t.max(0) as u32 * pitch + l.max(0) as u32 * bpp;
+        let y0 = (t.max(0) as u32).min(s.height);
+        let y1 = (b.max(0) as u32).min(s.height);
+        rows = Some((y0, y1));
+    }
+    if writable_gl {
+        match rows {
+            // A rectangle: its rows are what may change (Unlock needn't compare).
+            Some((y0, y1)) => {
+                let mut st = lock();
+                if y1 > y0 {
+                    st.lock_rows.insert(this, (y0, y1.saturating_sub(1)));
+                } else {
+                    st.lock_rows.insert(this, (1, 0)); // none
+                }
+            }
+            None => {
+                let (_, slice) = d3d9::image_size(s.format, s.width, s.height);
+                let now = &ctx.memory[data..][..slice as usize];
+                let mut st = lock();
+                st.lock_rows.remove(&this);
+                st.shadows.entry(this).or_default().begin(data, now);
+            }
+        }
     }
     if let Some(x) = lock().surfaces.get_mut(&this) {
         x.lock = Some(flags);
@@ -901,18 +1032,36 @@ pub fn unlock_surface(ctx: &mut Context, this: u32) -> u32 {
     if let Some(x) = lock().surfaces.get_mut(&this) {
         x.lock = None;
     }
-    // The rows changed since Lock, for a render target (None: not compared, all of them).
-    let snapshot = lock().snapshots.remove(&this);
-    let changed = snapshot.map(|(data, before)| {
-        let pitch = before.len() as u32 / s.height.max(1);
-        let now = &ctx.memory[data..][..before.len()];
-        let differs = |y: &u32| {
-            let r = (*y * pitch) as usize..((*y + 1) * pitch) as usize;
-            now[r.clone()] != before[r]
-        };
-        let first = (0..s.height).find(differs);
-        first.map(|f| (f, (f..s.height).rev().find(differs).unwrap()))
-    });
+    // The rows changed since Lock, for a render target (None: not known, all of them).
+    let changed = if flags & DDLOCK_READONLY != 0 || !is_gl(s.obj) {
+        None
+    } else {
+        let mut st = lock();
+        let rows = st.lock_rows.remove(&this);
+        match st.shadows.get_mut(&this) {
+            Some(sh) => match crate::guest::bytes(&ctx.memory, sh.data, sh.bytes.len()) {
+                // (Not where it was: all rows.)
+                None => {
+                    sh.valid = false;
+                    None
+                }
+                Some(now) => match rows {
+                    Some((y0, y1)) if y0 > y1 => Some(None),
+                    Some(rows) => {
+                        sh.take_rows(now, s.height, rows);
+                        Some(Some(rows))
+                    }
+                    None if sh.valid => Some(sh.end(now, s.height)),
+                    None => None,
+                },
+            },
+            None => match rows {
+                Some((y0, y1)) if y0 > y1 => Some(None),
+                Some(rows) => Some(Some(rows)),
+                None => None,
+            },
+        }
+    };
     if let Some(o) = d3d9::lock().objects.get_mut(&s.obj) {
         o.locks = o.locks.saturating_sub(1);
         if flags & DDLOCK_READONLY == 0 {
@@ -940,8 +1089,62 @@ pub fn unlock_surface(ctx: &mut Context, this: u32) -> u32 {
 /// Draws since the last present (THESEUS_D3D6_LOCKS logs presents that had none).
 pub static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// When the screen was last presented (host ms), and whether the primary surface was written
+/// since then (a present held back, see `primary_written`).
+static LAST_PRESENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PRIMARY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The least time between two presents of writes to the primary surface (ms).
+const PRIMARY_PRESENT_MS: u32 = 15;
+
+/// `this` was written (an Unlock, a Blt or color fill into it): if it is the primary surface,
+/// its writes are on screen at once, as in DirectDraw: the Dark Engine draws its 2D menus
+/// straight into the front buffer and never flips. It is shown at most every
+/// PRIMARY_PRESENT_MS (it locks the front buffer thousands of times a second to draw the
+/// cursor); a write sooner is shown later, by the message pump (`flush_primary`), so the last
+/// one isn't lost.
+pub fn primary_written(ctx: &mut Context, this: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this == 0 || this != lock().primary {
+        return;
+    }
+    if present_due(host::host().time(), LAST_PRESENT.load(Relaxed)) {
+        present(ctx, this);
+        return;
+    }
+    if !PRIMARY_PENDING.swap(true, Relaxed) {
+        static HOOKED: std::sync::Once = std::sync::Once::new();
+        HOOKED.call_once(|| crate::user32::add_pump_hook(flush_primary));
+    }
+}
+
+/// Whether a present of the primary surface may happen at `now`, the last one at `last` (host
+/// ms, wrapping).
+fn present_due(now: u32, last: u32) -> bool {
+    now.wrapping_sub(last) >= PRIMARY_PRESENT_MS
+}
+
+/// The message pump's hook: show the primary surface's held-back writes once it's time.
+fn flush_primary(ctx: &mut Context) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !PRIMARY_PENDING.load(Relaxed) {
+        return;
+    }
+    if !present_due(host::host().time(), LAST_PRESENT.load(Relaxed)) {
+        return;
+    }
+    let primary = lock().primary;
+    if primary == 0 {
+        PRIMARY_PENDING.store(false, Relaxed);
+        return;
+    }
+    present(ctx, primary);
+}
+
 /// Present a render target (Flip, or a Blt to the primary surface).
 pub fn present(ctx: &mut Context, rt: u32) {
+    LAST_PRESENT.store(host::host().time(), std::sync::atomic::Ordering::Relaxed);
+    PRIMARY_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
     let draws = DRAWS.swap(0, std::sync::atomic::Ordering::Relaxed);
     if lock_trace() {
         log::info!("d3d6: present {rt:#x} after {draws} draws");
@@ -984,7 +1187,11 @@ pub fn blt(
     let dr = read_rect(ctx, dst_rect, d.width, d.height);
     if flags & DDBLT_COLORFILL != 0 {
         let color = ctx.memory.read::<u32>(fx + 80);
-        return fill(ctx, dst, dr, color);
+        let r = fill(ctx, dst, dr, color);
+        if r == DD_OK {
+            primary_written(ctx, dst);
+        }
+        return r;
     }
     if flags & DDBLT_DEPTHFILL != 0 {
         let depth = ctx.memory.read::<u32>(fx + 80);
@@ -1024,6 +1231,7 @@ pub fn blt(
         backend::stretch_rect(ctx, &mut st, s.obj, Some(sr), d.obj, Some(dr), 1);
         drop(st);
         mark_gl(d.obj);
+        primary_written(ctx, dst);
         return DD_OK;
     }
     // In guest memory: both copies current first.
@@ -1086,6 +1294,7 @@ pub fn blt(
         }
     }
     mark_written(dst);
+    primary_written(ctx, dst);
     DD_OK
 }
 

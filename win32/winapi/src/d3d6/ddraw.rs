@@ -46,7 +46,7 @@ fn fill_ddcaps(ctx: &mut Context, caps: u32) {
 
 /// The display mode as a DDSURFACEDESC2 (or DDSURFACEDESC, by its dwSize).
 fn display_mode_desc(ctx: &mut Context, desc: u32) {
-    let (w, h, bpp) = lock().mode.unwrap_or((1024, 768, 32));
+    let (w, h, bpp) = display_mode();
     let size = match ctx.memory.read::<u32>(desc) {
         108 => 108,
         _ => 124,
@@ -885,13 +885,10 @@ fn write_caps(ctx: &mut Context, s: &Surf, caps: u32) {
         return;
     }
     if s.ifaces & IFACE_V4 != 0 {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            log::warn!(
-                "d3d6: faked: GetCaps of a surface held as both IDirectDrawSurface and \
-                 IDirectDrawSurface4 writes only a DDSCAPS (no dwCaps2)"
-            )
-        });
+        crate::faked::faked!(
+            "d3d6",
+            "GetCaps of a surface held as both IDirectDrawSurface and IDirectDrawSurface4: a DDSCAPS only (no dwCaps2)"
+        );
     }
     ctx.memory.write::<u32>(caps, s.caps);
 }
@@ -1376,6 +1373,8 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (LPRECT lpSurfaceData)
+    // Wine: dlls/ddraw/surface.c ddraw_surface4_Unlock (a front buffer's Unlock is shown:
+    // ddraw_surface_update_frontbuffer)
     #[win32_derive::dllexport]
     pub fn Unlock(ctx: &mut Context, this: u32, _lpSurfaceData: u32) -> u32 {
         note("IDirectDrawSurface4::Unlock");
@@ -1383,16 +1382,9 @@ pub mod IDirectDrawSurface4 {
             .and_then(|s| s.lock)
             .is_some_and(|f| f & DDLOCK_READONLY == 0);
         let r = unlock_surface(ctx, this);
-        // Writes to the primary surface are on screen at once: the Dark Engine draws its 2D
-        // menus straight into the front buffer and never flips. Show it, at most every 15 ms
-        // (it locks the front buffer thousands of times a second to draw the cursor).
-        if r == DD_OK && written && this == lock().primary {
-            static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let now = host::host().time();
-            if now.wrapping_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 15 {
-                LAST.store(now, std::sync::atomic::Ordering::Relaxed);
-                present(ctx, this);
-            }
+        // Writes to the primary surface are on screen at once (see primary_written).
+        if r == DD_OK && written {
+            primary_written(ctx, this);
         }
         r
     }

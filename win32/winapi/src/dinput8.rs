@@ -74,21 +74,32 @@ fn release(this: u32) -> u32 {
     })
 }
 
+/// A device's dwDevType: DI8DEVTYPE_*, or DIDEVTYPE_* for a device of a DirectInput 3-7 object
+/// (`legacy`, see dinput::State::legacy), as Wine's dinput reports by the object's version.
+fn devtype(kind: DeviceKind, legacy: bool) -> u32 {
+    match (kind, legacy) {
+        (DeviceKind::Keyboard, false) => DEVTYPE_KEYBOARD,
+        (DeviceKind::Mouse, false) => DEVTYPE_MOUSE,
+        (DeviceKind::Keyboard, true) => dinput::LEGACY_DEVTYPE_KEYBOARD,
+        (DeviceKind::Mouse, true) => dinput::LEGACY_DEVTYPE_MOUSE,
+    }
+}
+
 fn device_kind(this: u32) -> DeviceKind {
     dinput::IDirectInputDevice::device(this).0
 }
 
 /// DIDEVICEINSTANCEA (580 bytes): dwSize, guidInstance, guidProduct, dwDevType,
 /// tszInstanceName[260], tszProductName[260], guidFFDriver, wUsagePage, wUsage.
-fn device_instance(ctx: &mut Context, at: u32, kind: DeviceKind) {
+fn device_instance(ctx: &mut Context, at: u32, kind: DeviceKind, legacy: bool) {
     let (guid, devtype, name, usage): (&GUID, u32, &[u8], u32) = match kind {
         DeviceKind::Keyboard => (
             &GUID_SysKeyboard,
-            DEVTYPE_KEYBOARD,
+            devtype(kind, legacy),
             b"Keyboard",
             0x0006_0001,
         ),
-        DeviceKind::Mouse => (&GUID_SysMouse, DEVTYPE_MOUSE, b"Mouse", 0x0002_0001),
+        DeviceKind::Mouse => (&GUID_SysMouse, devtype(kind, legacy), b"Mouse", 0x0002_0001),
     };
     let size = ctx.memory.read::<u32>(at).clamp(1, 580) as usize;
     let mut buf = vec![0u8; 580];
@@ -185,10 +196,11 @@ pub mod IDirectInput8 {
     }
 
     /// HRESULT (REFGUID rguid; LPDIRECTINPUTDEVICE8A *lplpDirectInputDevice; LPUNKNOWN pUnkOuter)
+    // Wine: dlls/dinput/ansi.c dinput8_a_CreateDevice (dinput8_CreateDevice)
     #[win32_derive::dllexport]
     pub fn CreateDevice(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         rguid: u32,
         lplpDirectInputDevice: u32,
         _pUnkOuter: u32,
@@ -204,16 +216,19 @@ pub mod IDirectInput8 {
             return dinput::DIERR_DEVICENOTREG;
         };
         let device = IDirectInputDevice8::new(ctx);
-        dinput::register_device(device, kind);
+        let legacy = dinput::lock().legacy.contains(&this);
+        dinput::register_device(device, kind, legacy);
         ctx.memory.write::<u32>(lplpDirectInputDevice, device);
         S_OK
     }
 
     /// HRESULT (DWORD dwDevType; LPDIENUMDEVICESCALLBACKA lpCallback; LPVOID pvRef; DWORD dwFlags)
+    // Wine: dlls/dinput/ansi.c dinput8_a_EnumDevices (dinput8_EnumDevices; DirectInput 3-7's
+    // dinput7_EnumDevices reports DIDEVTYPE_* types)
     #[win32_derive::dllexport]
     pub fn EnumDevices(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         dwDevType: u32,
         lpCallback: u32,
         pvRef: u32,
@@ -229,10 +244,11 @@ pub mod IDirectInput8 {
         if matches!(dwDevType & 0xff, 0 | 2 | 0x12) {
             kinds.push(DeviceKind::Mouse);
         }
+        let legacy = dinput::lock().legacy.contains(&this);
         let inst = kernel32::lock().process_heap.alloc(&mut ctx.memory, 580);
         for kind in kinds {
             ctx.memory.write::<u32>(inst, 580);
-            device_instance(ctx, inst, kind);
+            device_instance(ctx, inst, kind, legacy);
             let f = ctx.indirect32(lpCallback);
             if ctx.call_guest(f, &[inst, pvRef]) == 0 {
                 break;
@@ -394,14 +410,17 @@ pub mod IDirectInputDevice8 {
     }
 
     /// HRESULT (LPDIDEVCAPS lpDIDevCaps)
+    // Wine: dlls/dinput/device.c dinput_device_GetCapabilities
     #[win32_derive::dllexport]
     pub fn GetCapabilities(ctx: &mut Context, this: u32, lpDIDevCaps: u32) -> u32 {
         note("IDirectInputDevice8::GetCapabilities");
         // DIDEVCAPS: dwSize, dwFlags (DIDC_ATTACHED), dwDevType, dwAxes, dwButtons, dwPOVs, then
         // force feedback and versions (zero).
-        let caps = match device_kind(this) {
-            DeviceKind::Keyboard => [1, DEVTYPE_KEYBOARD, 0, 128, 0],
-            DeviceKind::Mouse => [1, DEVTYPE_MOUSE, 3, 8, 0],
+        let kind = device_kind(this);
+        let ty = devtype(kind, dinput::is_legacy(this));
+        let caps = match kind {
+            DeviceKind::Keyboard => [1, ty, 0, 128, 0],
+            DeviceKind::Mouse => [1, ty, 3, 8, 0],
         };
         let size = ctx.memory.read::<u32>(lpDIDevCaps).min(44);
         let mut buf = [0u32; 11];
@@ -510,11 +529,13 @@ pub mod IDirectInputDevice8 {
     }
 
     /// HRESULT (LPDIDEVICEINSTANCEA pdidi)
+    // Wine: dlls/dinput/device.c dinput_device_GetDeviceInfo (keyboard.c and mouse.c fill
+    // dwDevType by version)
     #[win32_derive::dllexport]
     pub fn GetDeviceInfo(ctx: &mut Context, this: u32, pdidi: u32) -> u32 {
         note("IDirectInputDevice8::GetDeviceInfo");
         let kind = device_kind(this);
-        device_instance(ctx, pdidi, kind);
+        device_instance(ctx, pdidi, kind, dinput::is_legacy(this));
         S_OK
     }
 
@@ -709,5 +730,39 @@ mod tests {
         // An object made again at the same address starts over.
         made(this);
         assert_eq!(release(this), 0);
+    }
+
+    /// A device of a DirectInput 3-7 object (DirectInputCreateA's, handed DirectInput 8's
+    /// objects) reports DIDEVTYPE_KEYBOARD / DIDEVTYPE_MOUSE (3, 2) in GetCapabilities and
+    /// GetDeviceInfo, as Wine's dinput below version 0x800; DirectInput 8's own devices report
+    /// DI8DEVTYPE_KEYBOARD / DI8DEVTYPE_MOUSE (0x13, 0x12).
+    #[test]
+    fn legacy_devices_report_didevtype() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::legacy_devices_report_didevtype"),
+            || {
+                let mut ctx = crate::test_util::context();
+                let (kb3, mouse3, kb8) = (0x5000, 0x5004, 0x5008);
+                dinput::register_device(kb3, DeviceKind::Keyboard, true);
+                dinput::register_device(mouse3, DeviceKind::Mouse, true);
+                dinput::register_device(kb8, DeviceKind::Keyboard, false);
+                let (caps, inst) = (0x2000, 0x3000);
+                let devtype_of = |ctx: &mut Context, dev: u32| {
+                    ctx.memory.write::<u32>(caps, 44);
+                    IDirectInputDevice8::GetCapabilities(ctx, dev, caps);
+                    ctx.memory.write::<u32>(inst, 580);
+                    IDirectInputDevice8::GetDeviceInfo(ctx, dev, inst);
+                    let (a, b) = (
+                        ctx.memory.read::<u32>(caps + 8),
+                        ctx.memory.read::<u32>(inst + 36),
+                    );
+                    assert_eq!(a, b, "GetCapabilities and GetDeviceInfo agree");
+                    a & 0xff
+                };
+                assert_eq!(devtype_of(&mut ctx, kb3), 3);
+                assert_eq!(devtype_of(&mut ctx, mouse3), 2);
+                assert_eq!(devtype_of(&mut ctx, kb8), 0x13);
+            },
+        );
     }
 }

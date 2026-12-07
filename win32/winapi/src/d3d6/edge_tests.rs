@@ -66,3 +66,81 @@ fn put_pixel_24bit_writes_three_bytes() {
     put_pixel(&mut ctx, 0x2000, 3, 0x0012_3456);
     assert_eq!(ctx.memory[0x2000..][..4], [0x56, 0x34, 0x12, 0xaa]);
 }
+
+/// A render target's shadow (what Unlock compares with) is copied whole only when the guest
+/// pixels changed outside a Lock, not at every Lock: Locks in a row (the Dark Engine's cursor
+/// draws into the front buffer) cost a comparison, and Unlock finds the rows that changed and
+/// takes just those.
+#[test]
+fn shadow_copies_once_and_finds_changed_rows() {
+    let (pitch, height) = (8usize, 4u32);
+    let mut px = vec![0u8; pitch * height as usize];
+    let mut sh = Shadow::default();
+    assert!(sh.begin(0x1000, &px), "first Lock copies");
+    assert_eq!(sh.end(&px, height), None, "nothing written");
+    assert!(!sh.begin(0x1000, &px), "unchanged since: no copy");
+    px[pitch + 3] = 7;
+    px[2 * pitch] = 9;
+    assert_eq!(sh.end(&px, height), Some((1, 2)));
+    assert!(!sh.begin(0x1000, &px));
+    assert_eq!(sh.end(&px, height), None, "the changed rows were taken");
+    // A Lock of rows 3..=3: taken without comparing.
+    px[3 * pitch + 1] = 5;
+    sh.take_rows(&px, height, (3, 3));
+    assert_eq!(sh.end(&px, height), None);
+    // Changed outside a Lock: copied again.
+    sh.valid = false;
+    assert!(sh.begin(0x1000, &px));
+}
+
+/// Writes to the primary surface sooner than PRIMARY_PRESENT_MS after a present are held for
+/// the message pump (flush_primary), not dropped; across the clock's wrap too. Writes into a
+/// surface that isn't the primary present nothing.
+#[test]
+fn primary_present_due() {
+    assert!(present_due(100, 85));
+    assert!(!present_due(100, 90));
+    assert!(present_due(5, u32::MAX - 20)); // the clock wrapped
+    in_own_process(concat!(module_path!(), "::primary_present_due"), || {
+        let mut ctx = context();
+        lock().primary = 0x3000;
+        // Not the primary: nothing pending, no present (which would need a device).
+        primary_written(&mut ctx, 0x4000);
+        assert!(!PRIMARY_PENDING.load(std::sync::atomic::Ordering::Relaxed));
+        // The primary written right after a present: held for the pump.
+        LAST_PRESENT.store(host::host().time(), std::sync::atomic::Ordering::Relaxed);
+        primary_written(&mut ctx, 0x3000);
+        assert!(PRIMARY_PENDING.load(std::sync::atomic::Ordering::Relaxed));
+        // The primary gone: the pump drops what was held.
+        lock().primary = 0;
+        LAST_PRESENT.store(
+            host::host().time().wrapping_sub(100),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        flush_primary(&mut ctx);
+        assert!(!PRIMARY_PENDING.load(std::sync::atomic::Ordering::Relaxed));
+    });
+}
+
+/// Before SetDisplayMode, GetDisplayMode reports the mode a primary surface is made in
+/// (DEFAULT_MODE), not another one.
+#[test]
+fn display_mode_default_agrees() {
+    in_own_process(
+        concat!(module_path!(), "::display_mode_default_agrees"),
+        || {
+            let mut ctx = context();
+            let desc = 0x2000;
+            ctx.memory.write::<u32>(desc, 124);
+            assert_eq!(IDirectDraw4::GetDisplayMode(&mut ctx, 0, desc), DD_OK);
+            let (h, w, pitch) = (
+                ctx.memory.read::<u32>(desc + 8),
+                ctx.memory.read::<u32>(desc + 12),
+                ctx.memory.read::<u32>(desc + 16),
+            );
+            let (dw, dh, bpp) = DEFAULT_MODE;
+            assert_eq!((w, h, pitch), (dw, dh, dw * bpp / 8));
+            assert_eq!(display_mode(), DEFAULT_MODE);
+        },
+    );
+}

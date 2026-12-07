@@ -203,29 +203,46 @@ pub enum DeviceKind {
 pub struct Device {
     pub kind: DeviceKind,
     pub acquired: bool,
+    /// Made by a DirectInput 3-7 object (see State::legacy): it reports DIDEVTYPE_* device
+    /// types, not DirectInput 8's DI8DEVTYPE_*.
+    pub legacy: bool,
 }
 
 #[derive(Default)]
 pub struct State {
     /// Maps an IDirectInputDevice interface pointer to the device it represents.
     pub devices: HashMap<u32, Device>,
+    /// DirectInput 8 objects handed out for DirectInputCreateA (DirectInput 3 to 7): their
+    /// devices report the older device types, as Wine's dinput does for a version below 0x800.
+    pub legacy: std::collections::HashSet<u32>,
+}
+
+/// DIDEVTYPE_KEYBOARD with DIDEVTYPEKEYBOARD_PCENH, DIDEVTYPE_MOUSE with
+/// DIDEVTYPEMOUSE_TRADITIONAL: what DirectInput 3 to 7 report (Wine's keyboard.c, mouse.c).
+pub const LEGACY_DEVTYPE_KEYBOARD: u32 = 3 | (4 << 8);
+pub const LEGACY_DEVTYPE_MOUSE: u32 = 2 | (2 << 8);
+
+/// Whether the device `this` belongs to a DirectInput 3-7 object (see State::legacy).
+pub fn is_legacy(this: u32) -> bool {
+    lock().devices.get(&this).is_some_and(|d| d.legacy)
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 type Lock = LockedState<State>;
 
-fn lock() -> Lock {
+pub(crate) fn lock() -> Lock {
     LockedState::from_or_init(&STATE, Default::default)
 }
 
 /// Make the interface pointer `this` (another DirectInput version's device, dinput8.rs) a
 /// device of `kind`, served by IDirectInputDevice's methods.
-pub fn register_device(this: u32, kind: DeviceKind) {
+pub fn register_device(this: u32, kind: DeviceKind, legacy: bool) {
     lock().devices.insert(
         this,
         Device {
             kind,
             acquired: false,
+            legacy,
         },
     );
 }
@@ -280,7 +297,11 @@ pub mod IDirectInput {
 
     pub fn new(ctx: &mut Context) -> u32 {
         match unsafe { VTABLE } {
-            0 => crate::dinput8::IDirectInput8::new(ctx),
+            0 => {
+                let di = crate::dinput8::IDirectInput8::new(ctx);
+                lock().legacy.insert(di);
+                di
+            }
             vtable => new_interface(ctx, vtable),
         }
     }
@@ -322,6 +343,7 @@ pub mod IDirectInput {
         0
     }
 
+    // Wine: dlls/dinput/ansi.c dinput7_a_CreateDevice (dinput7_CreateDevice)
     #[win32_derive::dllexport]
     pub fn CreateDevice(
         ctx: &mut Context,
@@ -345,6 +367,7 @@ pub mod IDirectInput {
             Device {
                 kind,
                 acquired: false,
+                legacy: true,
             },
         );
         ctx.memory.write::<u32>(lplpDirectInputDevice, device);
@@ -476,14 +499,17 @@ pub mod IDirectInputDevice {
     }
 
     /// DIDEVCAPS { dwSize, dwFlags, dwDevType, dwAxes, dwButtons, dwPOVs, ... }: an attached
-    /// keyboard (DIDEVTYPE_KEYBOARD 3, 128 keys) or mouse (DIDEVTYPE_MOUSE 2, 3 axes, 4 buttons).
+    /// keyboard (LEGACY_DEVTYPE_KEYBOARD, 128 keys) or mouse (LEGACY_DEVTYPE_MOUSE, 3 axes, 4
+    /// buttons).
+    // Wine: dlls/dinput/device.c dinput_device_GetCapabilities (dwDevType by the object's version:
+    // keyboard.c, mouse.c)
     #[win32_derive::dllexport]
     pub fn GetCapabilities(ctx: &mut Context, this: u32, lpCaps: u32) -> u32 {
         let size = ctx.memory.read::<u32>(lpCaps).clamp(8, 44);
         ctx.memory[lpCaps + 4..][..size as usize - 4].fill(0);
         let (ty, axes, buttons) = match device(this).0 {
-            DeviceKind::Keyboard => (3 | (1 << 8), 0, 128),
-            DeviceKind::Mouse => (2 | (1 << 8), 3, 4),
+            DeviceKind::Keyboard => (LEGACY_DEVTYPE_KEYBOARD, 0, 128),
+            DeviceKind::Mouse => (LEGACY_DEVTYPE_MOUSE, 3, 4),
         };
         // DIDC_ATTACHED
         for (off, v) in [(4, 1), (8, ty), (12, axes), (16, buttons)] {
