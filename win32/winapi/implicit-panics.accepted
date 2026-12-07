@@ -1892,6 +1892,7 @@ dsound.rs::pump_with::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
 dsound.rs::target_queue_bytes::arith::ms.clamp(10,1000)*HOST_RATE/1000*HOST_FRAME_BYTES 1
 dsound.rs::top_up::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
 dsound.rs::trace_report::unwrap::state.buffers.get_mut(&id).unwrap() 1
+faked.rs::hit::explicit::panic!("{msg}") 1  # strict mode (THESEUS_STRICT=1, off by default): failing at the first faked feature is the point; crash.rs reports it as kind "unsupported"
 fxhash.rs::FxHasher::write::slice::w[..rest.len()] 1
 fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
 gdi32/bitmap.rs::CreateCompatibleBitmap::arith::w*h*4 1
