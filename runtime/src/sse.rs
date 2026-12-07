@@ -112,6 +112,14 @@ fn from_d(v: [u32; 4]) -> u128 {
         .fold(0, |r, (i, &l)| r | (l as u128) << (32 * i))
 }
 
+// NaN results are Rust's, not x86's (a known divergence, kept for speed): with two NaN
+// operands x86 returns the first source quieted (SSE) or the larger significand (x87), and an
+// invalid operation gives the negative default NaN; LLVM may return either operand's NaN, and
+// wasm the positive canonical NaN. Both NaN fixups tried (commit 98837b28, b7437d09 for SSE,
+// 996d6328 for x87) cost 13-390% on arithmetic kernels (ssebench, bench.exe), and no game
+// symptom has pointed at NaN payloads; tools/difftest counts NaN-vs-NaN results as a match.
+// Detecting a program that inspects NaN bits would cost as much as the fix, so there's no
+// faked-registry entry. Revisit if a symptom does.
 macro_rules! packed {
     ($($ps:ident $pd:ident |$a:ident, $b:ident| $e:expr;)*) => {$(
         #[inline]
