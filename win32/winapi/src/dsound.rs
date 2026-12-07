@@ -255,6 +255,17 @@ impl Buffer {
             // Behind the cursor: what the host still holds, but at least the frames the filter
             // reads before it, which a program refilling up to the play cursor mustn't rewrite.
             let mut behind = host_queued_frames as f64 * step;
+            if self.looping {
+                // A program streaming through a short looping buffer refills each part once the
+                // play cursor has left it. With the play cursor a whole host queue behind the
+                // mixer (100 ms; Blood Money streams music and speech through 200 ms buffers,
+                // refilled by halves), it leaves a half just as the mixer needs that half again,
+                // so every refill comes late: a gap in each voice and a click in the music every
+                // 100 ms. Hardware reports a play cursor a few ms behind its mixer; here at most
+                // an eighth of the buffer, leaving the program most of a half to refill in. What
+                // the mixer has read is in the host queue already, so rewriting it is safe.
+                behind = behind.min(frames / 8.0);
+            }
             if self.format.rate != HOST_RATE {
                 let history = resample::history(self.format.rate, HOST_RATE) as f64;
                 behind = behind.max(history + self.cursor.fract());
@@ -1933,6 +1944,37 @@ mod tests {
         }
         assert!(buf.playing && buf.cursor < frames as f64);
         check(&out, 64..n, "looping");
+    }
+
+    /// A short streaming buffer refilled by halves (Blood Money's 200 ms music and speech
+    /// buffers): with 100 ms queued in the host, the play cursor still reports most of a half
+    /// before the mixer comes back to the half the program refills once the cursor leaves it.
+    #[test]
+    fn play_cursor_leaves_time_to_refill() {
+        let mut mem = Memory::leak_new(1 << 20);
+        let frames = 8820; // 200 ms at 44100 Hz
+        let mut buf = buffer(&mut mem, HOST_RATE, 2, frames, true);
+        let filter = Filter::new(HOST_RATE, HOST_RATE);
+        let mut scratch = Default::default();
+        let mut out = vec![(0f32, 0f32); 3 * frames as usize];
+        for chunk in out.chunks_mut(CHUNK_FRAMES) {
+            buf.mix(&mem, chunk, &filter, &mut scratch);
+        }
+        let queued = HOST_RATE / 10; // 100 ms
+        let (play, write) = buf.positions(queued);
+        let lag = (write / 4 + frames - play / 4) % frames;
+        assert!(
+            lag <= frames / 8 + 1,
+            "play {play} write {write}: {lag} frames behind"
+        );
+        // A one-shot still reports what is heard.
+        let mut once = buffer(&mut mem, HOST_RATE, 2, frames, false);
+        let mut out = vec![(0f32, 0f32); frames as usize / 2];
+        for chunk in out.chunks_mut(CHUNK_FRAMES) {
+            once.mix(&mem, chunk, &filter, &mut scratch);
+        }
+        let (play, write) = once.positions(queued);
+        assert_eq!((write - play) / 4, queued);
     }
 
     /// A streaming buffer (music, a movie's sound): the program refills a looping buffer behind
