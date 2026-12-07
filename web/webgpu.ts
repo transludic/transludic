@@ -1,5 +1,5 @@
 /** WebGPU for the program in the worker: the commands its d3d9 WebGPU backend recorded in wasm
- * memory (win32/winapi/src/d3d9/wgpu/rec.rs, which numbers the ops as here), run on the game's
+ * memory (win32/winapi/src/webgpu/rec.rs, which numbers the ops as here), run on the game's
  * canvas, like webgl.ts runs the GL ones (the worker never returns to its event loop, so it can't
  * own a device or present a canvas itself).
  *

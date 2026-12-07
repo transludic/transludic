@@ -1,11 +1,16 @@
 struct Logger {}
 impl log::Log for Logger {
-    fn enabled(&self, _metadata: &log::Metadata) -> bool {
-        true
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        // naga (the native WebGPU player's shader translator) logs every expression it
+        // resolves at debug level: only its warnings and errors.
+        !(metadata.target().starts_with("naga") && metadata.level() > log::Level::Warn)
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
         use colored::Colorize;
         use log::Level::*;
         let level = match record.level() {

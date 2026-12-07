@@ -21,6 +21,8 @@ zerocopy = { workspace = true }
 khronos-egl = { version = "6.0.0", features = ["dynamic"] }
 # hookbench.rs: fork and perf_event_open.
 libc = "0.2"
+# webgpu/native.rs: the WebGPU front ends' WGSL as GLSL for the native player.
+naga = { version = "30.0.2", features = ["wgsl-in", "glsl-out"] }
 
 [features]
 # Interpret code the translation doesn't cover instead of panicking (runtime interp.rs, winapi

@@ -222,6 +222,9 @@ fn mask_comps(mask: u8) -> String {
 
 struct Gen<'a> {
     sh: &'a Shader,
+    /// GL conventions (ARB programs, gl/arb.rs): fragment.position is the fragment's
+    /// position as it is (no floor), and positions go through `gl_pos` (see `vertex_gl`).
+    gl: bool,
     stage: Stage,
     ver: u16,
     ps_key: PsKey,
@@ -342,6 +345,7 @@ impl Gen<'_> {
                 format!("vec4f(select(0.0, 1.0, {b}))")
             }
             reg::LOOP => "vec4f(f32(aL))".to_string(),
+            reg::MISCTYPE if n == 0 && self.gl => "fc".to_string(),
             reg::MISCTYPE => {
                 if n == 0 {
                     "vec4f(floor(fc.xy), 0.0, 0.0)".to_string()
@@ -913,9 +917,10 @@ fn bits4(v: [u32; 4]) -> String {
     )
 }
 
-fn new_gen(sh: &Shader, ps_key: PsKey) -> Gen<'_> {
+fn new_gen(sh: &Shader, ps_key: PsKey, gl: bool) -> Gen<'_> {
     let mut g = Gen {
         sh,
+        gl,
         stage: sh.version.stage,
         ver: sh.version.num(),
         ps_key,
@@ -1075,16 +1080,65 @@ pub fn input_type(k: u8) -> &'static str {
 
 /// Translate a vertex shader.
 pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
-    let mut g = new_gen(sh, PsKey::default());
+    vertex_conv(sh, key, false)
+}
+
+/// The interface between the stages in GL mode: VOUT, the position invariant (passes drawn
+/// with different programs over the same geometry must give the same depths: id Tech 4's
+/// equal-depth multipass).
+pub const VOUT_GL: &str = "struct VOut {
+    @invariant @builtin(position) pos: vec4f,
+    @location(0) c0: vec4f,
+    @location(1) c1: vec4f,
+    @location(2) t0: vec4f,
+    @location(3) t1: vec4f,
+    @location(4) t2: vec4f,
+    @location(5) t3: vec4f,
+    @location(6) t4: vec4f,
+    @location(7) t5: vec4f,
+    @location(8) t6: vec4f,
+    @location(9) t7: vec4f,
+    @location(10) fog: f32,
+    @location(11) @interpolate(flat) did: u32,
+};
+";
+
+/// GL clip space to WebGPU's: z from [-w, w] to [0, w]; `pf` = (x scale, y scale, x offset, y
+/// offset) as `d3d_fixup`'s (the GL front end's y flip: (1, -1, 0, 0) draws GL's row 0 at the
+/// target's row 0).
+pub const GL_POS: &str = "fn gl_pos(p: vec4f, pf: vec4f) -> vec4f {
+    return vec4f(p.x * pf.x + p.w * pf.z, p.y * pf.y + p.w * pf.w, (p.z + p.w) * 0.5, p.w);
+}
+";
+
+/// Translate a vertex shader with GL's conventions (ARB vertex programs): VOUT_GL, `gl_pos`
+/// instead of Direct3D's half-pixel fixup; the block's row 0 is gl_pos's `pf`.
+pub fn vertex_gl(sh: &Shader, key: VsKey) -> Result<Translated, String> {
+    vertex_conv(sh, key, true)
+}
+
+fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> {
+    let mut g = new_gen(sh, PsKey::default(), gl);
     g.run();
     let body = std::mem::take(&mut g.out);
-    let l = layout(&g, 1);
     let inputs = dcls(sh, reg::INPUT);
+    // GL mode: an input without an array reads its current value (glColor, glVertexAttrib...)
+    // from the block's header, after gl_pos's row, in register order.
+    let missing: Vec<u8> = if gl {
+        inputs
+            .iter()
+            .map(|i| i.0)
+            .filter(|&n| key.present & (1 << n) == 0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let l = layout(&g, 1 + missing.len() as u32);
     let mut s = String::new();
     s.push_str(BINDINGS);
-    s.push_str(VOUT);
+    s.push_str(if gl { VOUT_GL } else { VOUT });
     s.push_str(HELPERS);
-    s.push_str(FIXUP);
+    s.push_str(if gl { GL_POS } else { FIXUP });
     s.push_str(DID);
     s.push_str(
         "@vertex\nfn main(@builtin(instance_index) iid: u32, @builtin(vertex_index) vid: u32",
@@ -1102,7 +1156,14 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
     s.push_str(&bases(&l, "vb"));
     for &(n, _, _) in &inputs {
         if key.present & (1 << n) == 0 {
-            let _ = writeln!(s, "    var v{n} = vec4f(0.0, 0.0, 0.0, 1.0);");
+            match missing.iter().position(|&m| m == n) {
+                Some(k) => {
+                    let _ = writeln!(s, "    var v{n} = D[vb + {}u];", 1 + k);
+                }
+                None => {
+                    let _ = writeln!(s, "    var v{n} = vec4f(0.0, 0.0, 0.0, 1.0);");
+                }
+            }
             continue;
         }
         let sw = if key.color_inputs & (1 << n) != 0 {
@@ -1154,7 +1215,11 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
         }
         s.push_str("    o.fog = oFog.x;\n");
     }
-    s.push_str("    o.pos = d3d_fixup(oPos, D[vb]);\n    return o;\n}\n");
+    if gl {
+        s.push_str("    o.pos = gl_pos(oPos, D[vb]);\n    return o;\n}\n");
+    } else {
+        s.push_str("    o.pos = d3d_fixup(oPos, D[vb]);\n    return o;\n}\n");
+    }
     for w in &g.warnings {
         log::warn!("d3d9 vs translation (WGSL): {w}");
     }
@@ -1189,13 +1254,23 @@ pub fn texture_decls(s: &mut String, samplers: u16, tex_types: &[u8; 16], fixups
 
 /// Translate a pixel shader.
 pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
-    let mut g = new_gen(sh, key);
+    pixel_conv(sh, key, false)
+}
+
+/// Translate a pixel shader with GL's conventions (ARB fragment programs): VOUT_GL, and
+/// fragment.position (vPos) as the fragment's position.
+pub fn pixel_gl(sh: &Shader, key: PsKey) -> Result<Translated, String> {
+    pixel_conv(sh, key, true)
+}
+
+fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
+    let mut g = new_gen(sh, key, gl);
     g.run();
     let body = std::mem::take(&mut g.out);
     let l = layout(&g, PS_HEADER);
     let mut s = String::from("diagnostic(off, derivative_uniformity);\n");
     s.push_str(BINDINGS);
-    s.push_str(VOUT);
+    s.push_str(if gl { VOUT_GL } else { VOUT });
     s.push_str(HELPERS);
     texture_decls(&mut s, g.samplers, &g.ps_key.tex_types, &g.ps_key.fixups);
     let depth = g.writes_depth;

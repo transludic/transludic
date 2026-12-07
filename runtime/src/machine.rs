@@ -450,11 +450,15 @@ impl Context {
     }
 
     pub fn proc_addr(&mut self, func: ContFn) -> u32 {
+        self.try_proc_addr(func).unwrap()
+    }
+
+    /// The guest address of a builtin, if the program has it (imports it, or it's dynamic).
+    pub fn try_proc_addr(&self, func: ContFn) -> Option<u32> {
         self.blocks
             .iter()
             .find(|&(_, f)| std::ptr::fn_addr_eq(*f, func))
-            .unwrap()
-            .0
+            .map(|e| e.0)
     }
 }
 

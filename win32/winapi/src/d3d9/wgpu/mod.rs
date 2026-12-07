@@ -1,5 +1,5 @@
 //! The Direct3D 9 device's WebGPU backend, in the browser: the page runs WebGPU (web/webgpu.ts)
-//! from a command stream recorded here (rec.rs). Where the GL backend (backend.rs) turns the
+//! from a command stream recorded here (crate::webgpu::rec). Where the GL backend (backend.rs) turns the
 //! device's state into GL calls per draw, this one turns it into a few encoder commands:
 //!
 //! - **Pipelines** per (vertex module, pixel module, vertex layout, topology, pipeline.rs's
@@ -19,10 +19,7 @@
 //! Direct3D's orientation is WebGPU's: nothing is flipped (wgsl.rs).
 //!
 //! This file is the d3d9 front end; what doesn't know Direct3D (rings, the pass's state,
-//! merging, texture arrays' storage, layouts, stats) is the neutral layer in neutral.rs.
-
-mod neutral;
-mod rec;
+//! merging, texture arrays' storage, layouts, stats) is the neutral layer, crate::webgpu.
 
 use super::backend::{Backend, Draw, Element, Frame, decl_elements, fvf_elements, rs, ss, tss};
 use super::ffp_wgsl;
@@ -32,8 +29,8 @@ use super::pipeline::{self, PipelineKey};
 use super::shader::{self, usage};
 use super::{Kind, Object, State, ffp, glsl, wgsl};
 use crate::fxhash::FxHashMap as HashMap;
-use neutral::*;
-use rec::{H, Kind as K, Op, json_str};
+use crate::webgpu::neutral::*;
+use crate::webgpu::rec::{H, Kind as K, Op, json_str};
 use runtime::Context;
 use std::fmt::Write;
 use std::sync::Mutex;
@@ -117,7 +114,7 @@ struct PipeKey {
 }
 
 pub struct Gpu {
-    /// The neutral layer (neutral.rs).
+    /// The neutral layer (crate::webgpu::neutral).
     core: Core,
     bc: bool,
     textures: HashMap<u32, Tex>,
@@ -258,7 +255,10 @@ fn blendable(f: &str) -> bool {
 
 impl Gpu {
     fn new(w: u32, h: u32) -> Gpu {
+        #[cfg(target_family = "wasm")]
         let features = host::env_var("THESEUS_WEBGPU_FEATURES").unwrap_or_default();
+        #[cfg(not(target_family = "wasm"))]
+        let features = crate::webgpu::native::features().join(",");
         let bc = features.split(',').any(|f| f == "texture-compression-bc")
             && host::env_var("THESEUS_D3D9_DXT").as_deref() != Some("decode");
         log::info!(
@@ -2263,7 +2263,7 @@ impl Backend for WebGpu {
                     o.width,
                     o.height,
                     4,
-                    px.as_mut_ptr() as u32,
+                    g.core.rec.read_ptr(px.as_mut_ptr()),
                 ],
             );
             g.core.flush_run();
@@ -2318,7 +2318,11 @@ impl Backend for WebGpu {
         None
     }
 
-    fn show(_ctx: &mut Context, _frame: Frame) {}
+    fn show(_ctx: &mut Context, _frame: Frame) {
+        // Natively the player read the frame back at Present (webgpu/native.rs).
+        #[cfg(not(target_family = "wasm"))]
+        crate::webgpu::native::show(_ctx);
+    }
 
     fn set_palette(entries: &[[u8; 4]; 256]) {
         with(|g| g.palette = *entries);

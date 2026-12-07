@@ -15,6 +15,7 @@ pub enum Object {
     Event(Event),
     Mutex(Mutex),
     Semaphore(Semaphore),
+    Timer(Timer),
     File(host::fs::File),
     FindHandle(crate::kernel32::FindHandle),
     FileMapping(crate::kernel32::FileMapping),
@@ -29,6 +30,7 @@ impl Object {
             Object::Event(e) => Some(&mut e.refs),
             Object::Mutex(m) => Some(&mut m.refs),
             Object::Semaphore(s) => Some(&mut s.refs),
+            Object::Timer(t) => Some(&mut t.refs),
             _ => None,
         }
     }
@@ -70,6 +72,34 @@ pub struct Semaphore {
     count: u32,
     max: u32,
     refs: u32,
+}
+
+/// A waitable timer (CreateWaitableTimer): signalled from its due time (host ms) on; a periodic
+/// one is due again every `period` ms (id Tech 4's async thread waits on a 16 ms one).
+pub struct Timer {
+    manual_reset: bool,
+    signaled: bool,
+    due: Option<u32>,
+    period: u32,
+    refs: u32,
+}
+
+impl Timer {
+    /// Signal it if its due time has come (and schedule the next period).
+    fn check(&mut self, now: u32) {
+        if let Some(due) = self.due
+            && now.wrapping_sub(due) as i32 >= 0
+        {
+            self.signaled = true;
+            self.due = if self.period == 0 {
+                None
+            } else {
+                // Periods missed while nobody waited don't queue up.
+                let late = now.wrapping_sub(due) / self.period;
+                Some(due.wrapping_add((late + 1) * self.period))
+            };
+        }
+    }
 }
 
 /// Another handle to the same object (DuplicateHandle): it lives until each is closed.
@@ -134,6 +164,14 @@ fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
             }
             s
         }
+        Object::Timer(t) => {
+            t.check(host::host().time());
+            let s = t.signaled;
+            if s && claim && !t.manual_reset {
+                t.signaled = false;
+            }
+            s
+        }
         _ => return None,
     })
 }
@@ -182,10 +220,26 @@ pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -
             None
         },
         || {
-            timers
-                .then(|| crate::winmm::next_timer_in(host::host().time()))
+            let now = host::host().time();
+            let winmm = timers
+                .then(|| crate::winmm::next_timer_in(now))
                 .flatten()
-                .map(|ms| ms as u32)
+                .map(|ms| ms as u32);
+            // Waitable timers among the handles: wake when the first is due.
+            let k = lock();
+            let due = handles
+                .iter()
+                .filter_map(|&h| match k.objects.get(h) {
+                    Some(Object::Timer(t)) => {
+                        t.due.map(|d| (d.wrapping_sub(now) as i32).max(0) as u32)
+                    }
+                    _ => None,
+                })
+                .min();
+            match (winmm, due) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
         },
     );
     match r {
@@ -519,4 +573,70 @@ pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
     }
     drop(k);
     crate::gil::signal();
+}
+
+// ---- Waitable timers
+
+#[win32_derive::dllexport]
+pub fn CreateWaitableTimerA(
+    ctx: &mut Context,
+    _lpTimerAttributes: u32,
+    bManualReset: bool,
+    lpTimerName: u32,
+) -> HANDLE {
+    let name = (lpTimerName != 0).then(|| ctx.memory.read_str(lpTimerName));
+    named(name, || {
+        Object::Timer(Timer {
+            manual_reset: bManualReset,
+            signaled: false,
+            due: None,
+            period: 0,
+            refs: 1,
+        })
+    })
+}
+
+/// SetWaitableTimer: the due time is FILETIME units, negative for relative ones (absolute
+/// times count from now too: the guest's clock is the host's); `lPeriod` in ms. Completion
+/// routines aren't supported (none was seen).
+#[win32_derive::dllexport]
+pub fn SetWaitableTimer(
+    ctx: &mut Context,
+    hTimer: HANDLE,
+    lpDueTime: u32,
+    lPeriod: i32,
+    pfnCompletionRoutine: u32,
+    _lpArgToCompletionRoutine: u32,
+    _fResume: bool,
+) -> bool {
+    let due = ctx.memory.read::<i64>(lpDueTime);
+    if pfnCompletionRoutine != 0 {
+        log::warn!("SetWaitableTimer: completion routine {pfnCompletionRoutine:#x} not run");
+    }
+    let ms = if due < 0 { ((-due) / 10_000) as u32 } else { 0 };
+    let mut k = lock();
+    match k.objects.get_mut(hTimer) {
+        Some(Object::Timer(t)) => {
+            t.signaled = false;
+            t.due = Some(host::host().time().wrapping_add(ms));
+            t.period = lPeriod.max(0) as u32;
+            true
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            false
+        }
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn CancelWaitableTimer(_ctx: &mut Context, hTimer: HANDLE) -> bool {
+    let mut k = lock();
+    match k.objects.get_mut(hTimer) {
+        Some(Object::Timer(t)) => {
+            t.due = None;
+            true
+        }
+        _ => false,
+    }
 }

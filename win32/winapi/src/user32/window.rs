@@ -587,8 +587,13 @@ impl COLOR {
         use COLOR::*;
         match self {
             WINDOW | WINDOWFRAME | MENU | BTNFACE => COLORREF::from_rgb(0xc0, 0xc0, 0xc0),
-            APPWORKSPACE => COLORREF::from_rgb(0x80, 0x80, 0x80),
-            _ => todo!("{:?}", self),
+            APPWORKSPACE | BTNSHADOW | GRAYTEXT | INACTIVECAPTION | INACTIVEBORDER => {
+                COLORREF::from_rgb(0x80, 0x80, 0x80)
+            }
+            ACTIVECAPTION | HIGHLIGHT => COLORREF::from_rgb(0x00, 0x00, 0x80),
+            HIGHLIGHTTEXT | CAPTIONTEXT | BTNHIGHLIGHT => COLORREF::from_rgb(0xff, 0xff, 0xff),
+            MENUTEXT | WINDOWTEXT | BTNTEXT | INACTIVECAPTIONTEXT => COLORREF::from_rgb(0, 0, 0),
+            SCROLLBAR | BACKGROUND | ACTIVEBORDER => COLORREF::from_rgb(0xc0, 0xc0, 0xc0),
         }
     }
 }
@@ -838,9 +843,16 @@ pub fn SetWindowPos(
     true
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn SetWindowTextA(_ctx: &mut Context, _hWnd: HWND, _lpString: Ptr<u8>) -> bool {
-    stub!(true)
+/// Not kept; logged (a program's own error and log windows say what went wrong this way).
+#[win32_derive::dllexport]
+pub fn SetWindowTextA(ctx: &mut Context, hWnd: HWND, lpString: Ptr<u8>) -> bool {
+    if lpString.addr != 0 {
+        let text = ctx.memory.read_str(lpString.addr);
+        if !text.trim().is_empty() {
+            log::info!("SetWindowText({:#x}): {}", hWnd.to_raw(), text.trim_end());
+        }
+    }
+    true
 }
 
 #[win32_derive::dllexport(stub)]

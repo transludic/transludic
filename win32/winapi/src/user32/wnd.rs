@@ -113,7 +113,13 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     if !SYSTEM_CLASSES.contains(&name.as_str()) || find_class_registered(key).is_some() {
         return;
     }
-    let wndproc = ctx.proc_addr(super::DefWindowProcW_stdcall);
+    // DefWindowProc, as the program has it: W, else A (a program importing only one has only
+    // that one; Prey's engine imports DefWindowProcA); 0 (call_wndproc's DefWindowProc) with
+    // neither.
+    let wndproc = ctx
+        .try_proc_addr(super::DefWindowProcW_stdcall)
+        .or_else(|| ctx.try_proc_addr(super::DefWindowProcA_stdcall))
+        .unwrap_or(0);
     let mut ws = state().windows.borrow_mut();
     let atom = 0xc000 + ws.classes.len() as u16;
     ws.classes.push(ClassInfo {
@@ -149,8 +155,12 @@ fn find_class_registered(key: &Result<u16, String>) -> Option<u16> {
 }
 
 /// Call a window procedure (guest code or a builtin such as DefWindowProc), returning its
-/// result.
+/// result. 0 is DefWindowProc: a system class registered for a program that imports neither
+/// DefWindowProcA nor W has no guest address for it.
 pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
+    if wndproc == 0 {
+        return super::DefWindowProcW(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l);
+    }
     let f: Cont = ctx.indirect32(wndproc);
     ctx.call_guest(f, &[hwnd, msg, w, l])
 }
@@ -165,7 +175,7 @@ pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u
         .get(&hwnd)
         .map(|w| w.wndproc);
     match wndproc {
-        Some(p) if p != 0 => call_wndproc(ctx, p, hwnd, msg, w, l),
+        Some(p) => call_wndproc(ctx, p, hwnd, msg, w, l),
         _ => {
             log::warn!("SendMessage({hwnd:#x}, {msg:#x}): no such window");
             0
@@ -180,7 +190,11 @@ pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u
 /// RegisterClass (Red Alert, StarCraft...) were brought up on window.rs's single host window.
 pub fn class_windows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| host::env_var("THESEUS_CLASS_WINDOWS").as_deref() == Some("1"))
+    // (THESEUS_WNDCLASS=ex: the same, as id Tech 4's (Prey's) scripts first named it.)
+    *ON.get_or_init(|| {
+        host::env_var("THESEUS_CLASS_WINDOWS").as_deref() == Some("1")
+            || host::env_var("THESEUS_WNDCLASS").as_deref() == Some("ex")
+    })
 }
 
 /// RegisterClassA/W's WNDCLASS (10 dwords at `p`) as a WNDCLASSEX (register_class_ex).
