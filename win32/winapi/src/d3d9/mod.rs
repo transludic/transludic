@@ -1539,7 +1539,9 @@ fn get_private_data(ctx: &mut Context, this: u32, guid: u32, data: u32, size: u3
     else {
         return D3DERR_INVALIDCALL;
     };
-    out.copy_from_slice(&bytes);
+    for (o, b) in out.iter_mut().zip(&bytes) {
+        *o = *b;
+    }
     if unk {
         com_addref(ctx, private_object(&bytes));
     }
