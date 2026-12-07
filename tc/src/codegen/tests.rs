@@ -221,3 +221,16 @@ fn funcs_map() {
         "# theseus funcs map 1\nF 0x1000 0x1000 8 0 1 2\nb 0x1000 0x1007\nb 0x1007 0x100a\n"
     );
 }
+
+#[test]
+fn fnstsw_top_with_static_stack() {
+    // fnstsw ax with the x87 stack in locals (depth 1): TOP is ctx's entry top less the depth,
+    // not 0 (a real x87 with one value pushed on an empty stack reads TOP = 7).
+    let s = gen32_fpu(&[0xdf, 0xe0], Some(1));
+    assert!(
+        s.contains("ctx.cpu.fpu.cc") && s.contains("wrapping_sub(1)") && s.contains("<< 11"),
+        "{s}"
+    );
+    // Dynamic stack: the runtime's status word, which includes TOP.
+    assert!(gen32_fpu(&[0xdf, 0xe0], None).contains("ctx.cpu.fpu.status()"));
+}
