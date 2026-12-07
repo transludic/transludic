@@ -1192,39 +1192,73 @@ pub fn glFinish(_ctx: &mut Context) {
 }
 
 #[win32_derive::dllexport]
+/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
+/// Mesa: main/fog.c _mesa_Fogfv.
 pub fn glFogf(_ctx: &mut Context, a0: u32, a1: f32) {
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fog (glFog*): ignored, nothing is fogged (GL 1.1 spec 3.9)"
-    );
+    if crate::gl::active() {
+        crate::faked::faked!(
+            "gl",
+            "fog (glFog*): ignored on the compatibility front, nothing is fogged (GL 1.1 spec 3.9)"
+        );
+        return;
+    }
+    front::fog(a0, &[a1]);
 }
 
 #[win32_derive::dllexport]
+/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
+/// Mesa: main/fog.c _mesa_Fogfv.
 pub fn glFogi(_ctx: &mut Context, a0: u32, a1: i32) {
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fog (glFog*): ignored, nothing is fogged (GL 1.1 spec 3.9)"
-    );
+    if crate::gl::active() {
+        crate::faked::faked!(
+            "gl",
+            "fog (glFog*): ignored on the compatibility front, nothing is fogged (GL 1.1 spec 3.9)"
+        );
+        return;
+    }
+    front::fog(a0, &[a1 as f32]);
 }
 
 #[win32_derive::dllexport]
-pub fn glFogfv(_ctx: &mut Context, a0: u32, a1: u32) {
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fog (glFog*): ignored, nothing is fogged (GL 1.1 spec 3.9)"
-    );
+/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
+/// Mesa: main/fog.c _mesa_Fogfv.
+pub fn glFogfv(ctx: &mut Context, a0: u32, a1: u32) {
+    if crate::gl::active() {
+        crate::faked::faked!(
+            "gl",
+            "fog (glFog*): ignored on the compatibility front, nothing is fogged (GL 1.1 spec 3.9)"
+        );
+        return;
+    }
+    let n = if a0 == 0x0b66 { 4 } else { 1 };
+    let v: Vec<f32> = (0..n).map(|i| ctx.memory.read::<f32>(a1 + 4 * i)).collect();
+    front::fog(a0, &v);
 }
 
 #[win32_derive::dllexport]
-pub fn glFogiv(_ctx: &mut Context, a0: u32, a1: u32) {
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fog (glFog*): ignored, nothing is fogged (GL 1.1 spec 3.9)"
-    );
+/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
+/// Mesa: main/fog.c _mesa_Fogfv.
+pub fn glFogiv(ctx: &mut Context, a0: u32, a1: u32) {
+    if crate::gl::active() {
+        crate::faked::faked!(
+            "gl",
+            "fog (glFog*): ignored on the compatibility front, nothing is fogged (GL 1.1 spec 3.9)"
+        );
+        return;
+    }
+    // Colours as integers map [-2^31, 2^31 - 1] to [-1, 1] (GL 1.1 spec 2.13, table 2.6).
+    let n = if a0 == 0x0b66 { 4 } else { 1 };
+    let v: Vec<f32> = (0..n)
+        .map(|i| {
+            let x = ctx.memory.read::<i32>(a1 + 4 * i);
+            if a0 == 0x0b66 {
+                x as f32 / i32::MAX as f32
+            } else {
+                x as f32
+            }
+        })
+        .collect();
+    front::fog(a0, &v);
 }
 
 #[win32_derive::dllexport]

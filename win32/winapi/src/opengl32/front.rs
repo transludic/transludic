@@ -22,6 +22,7 @@ const GL_PROJECTION: u32 = 0x1701;
 const GL_TEXTURE: u32 = 0x1702;
 const GL_FLOAT: u32 = 0x1406;
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_FOG: u32 = 0x0b60;
 /// Capabilities GLES has; others (fog, lighting, texture gen...) are fixed-function only.
 const GLES_CAPS: [u32; 7] = [0x0be2, 0x0b71, 0x0b44, 0x8037, 0x0c11, 0x0bd0, 0x0b90]; // blend depth cull offset scissor dither stencil
 
@@ -35,8 +36,33 @@ struct Array {
     ptr: u32,
 }
 
+/// glFog's state (GL 1.1 spec 3.9; defaults from its table 6.8).
+#[derive(Clone, Copy)]
+struct Fog {
+    enabled: bool,
+    mode: u32,
+    density: f32,
+    start: f32,
+    end: f32,
+    color: [f32; 4],
+}
+
+impl Default for Fog {
+    fn default() -> Self {
+        Fog {
+            enabled: false,
+            mode: 0x0800, // GL_EXP
+            density: 1.,
+            start: 0.,
+            end: 1.,
+            color: [0.; 4],
+        }
+    }
+}
+
 pub struct Gl {
     pub r: Renderer,
+    fog: Fog,
     pending: Vec<Vertex>,
     texturing: bool,
     bound: u32,
@@ -201,6 +227,7 @@ impl Gl {
     pub fn new(r: Renderer) -> Self {
         Gl {
             r,
+            fog: Fog::default(),
             pending: Vec::new(),
             texturing: false,
             bound: 0,
@@ -241,6 +268,7 @@ impl Gl {
             texture: self.texturing.then_some(self.bound),
             alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
             alpha_ref: self.alpha_ref,
+            fog: self.fog_uniform(),
         };
         // Any matrix change flushes first, so the texture matrix applies to the whole batch.
         if let Some(t) = self.matrices.texture() {
@@ -250,6 +278,32 @@ impl Gl {
         }
         self.r.draw(&d, &self.pending);
         self.pending.clear();
+    }
+
+    /// The fog state as render.rs's u_fog (see Draw::fog): all zero with fog off.
+    fn fog_uniform(&self) -> [f32; 16] {
+        let f = &self.fog;
+        let mut u = [0.; 16];
+        let mode = match f.mode {
+            0x2601 => 1., // GL_LINEAR
+            0x0800 => 2., // GL_EXP
+            0x0801 => 3., // GL_EXP2
+            _ => 0.,
+        };
+        if !f.enabled || mode == 0. {
+            return u;
+        }
+        let mv = &self.matrices.m[MODELVIEW];
+        u[..4].copy_from_slice(&[mv[2], mv[6], mv[10], mv[14]]);
+        // Mesa: main/fog.c update_fog_scale, 1 when start == end.
+        let scale = if f.end == f.start {
+            1.
+        } else {
+            1. / (f.end - f.start)
+        };
+        u[4..8].copy_from_slice(&[mode, f.end, scale, f.density]);
+        u[8..12].copy_from_slice(&f.color);
+        u
     }
 
     /// Append a primitive as triangles.
@@ -406,6 +460,38 @@ pub fn read_pixels(
     if let Some(out) = super::pack::pack(&rgba, w, h, format, ty, align) {
         ctx.memory[pixels..][..out.len()].copy_from_slice(&out);
     }
+}
+
+/// glFog{f,i}{,v}: `v` holds the parameter's values as floats (colours already normalized).
+/// GL_FOG_INDEX (colour-index mode) and GL_FOG_COORD_SRC other than fragment depth are
+/// faked-registry sites. Mesa: main/fog.c _mesa_Fogfv.
+pub fn fog(pname: u32, v: &[f32]) {
+    const GL_FOG_INDEX: u32 = 0x0b61;
+    const GL_FOG_DENSITY: u32 = 0x0b62;
+    const GL_FOG_START: u32 = 0x0b63;
+    const GL_FOG_END: u32 = 0x0b64;
+    const GL_FOG_MODE: u32 = 0x0b65;
+    const GL_FOG_COLOR: u32 = 0x0b66;
+    const GL_FOG_COORD_SRC: u32 = 0x8450;
+    const GL_FRAGMENT_DEPTH: u32 = 0x8452;
+    let Some(&x) = v.first() else { return };
+    change(|g| match pname {
+        GL_FOG_MODE => match x as u32 {
+            m @ (0x2601 | 0x0800 | 0x0801) => g.fog.mode = m,
+            m => log::warn!("glFog(GL_FOG_MODE, {m:#x}): GL_INVALID_ENUM, ignored"),
+        },
+        // A negative density is GL_INVALID_VALUE (Mesa leaves the state).
+        GL_FOG_DENSITY if x >= 0. => g.fog.density = x,
+        GL_FOG_START => g.fog.start = x,
+        GL_FOG_END => g.fog.end = x,
+        GL_FOG_COLOR if v.len() >= 4 => g.fog.color = std::array::from_fn(|i| v[i].clamp(0., 1.)),
+        GL_FOG_COORD_SRC if x as u32 == GL_FRAGMENT_DEPTH => {}
+        GL_FOG_INDEX | GL_FOG_COORD_SRC => crate::faked::faked!(
+            "opengl32",
+            "glFog GL_FOG_INDEX / GL_FOG_COORDINATE source ignored: fog from fragment depth"
+        ),
+        _ => log::warn!("glFog({pname:#x}): ignored"),
+    });
 }
 
 /// glPixelStorei: the row alignments of pixel data read back and uploaded.
@@ -792,6 +878,7 @@ fn set_cap(cap: u32, on: bool) {
     change(|g| match cap {
         GL_TEXTURE_2D => g.texturing = on,
         GL_ALPHA_TEST => g.alpha_test = on,
+        GL_FOG => g.fog.enabled = on,
         c if GLES_CAPS.contains(&c) => g.r.set_cap(c, on),
         _ => {}
     });

@@ -23,19 +23,28 @@ pub struct Draw {
     /// GL alpha test function (GL_LESS...), or 0 for no test.
     pub alpha_func: u32,
     pub alpha_ref: f32,
+    /// Fog (GL 1.1 spec 3.9), packed for one uniform: column 0 the modelview's z row (eye z of
+    /// a position), column 1 (mode: 0 off, 1 LINEAR, 2 EXP, 3 EXP2; end; 1 / (end - start);
+    /// density), column 2 the fog colour. A mat4, so the page (remote.rs) needs no new call.
+    pub fog: [f32; 16],
 }
 
 const VERTEX: &str = "#version 300 es
 uniform mat4 u_mvp;
+uniform mat4 u_fog;
 in vec4 a_pos;
 in vec2 a_uv;
 in vec4 a_color;
 out vec2 v_uv;
 out vec4 v_color;
+out float v_fogc;
 void main() {
     gl_Position = u_mvp * a_pos;
     v_uv = a_uv;
     v_color = a_color;
+    // The fog coordinate: eye-space distance as |z_eye| (Mesa: ffvertex_prog.c build_fog,
+    // EYE_PLANE_ABSOLUTE).
+    v_fogc = abs(dot(u_fog[0], a_pos));
 }";
 
 const FRAGMENT: &str = "#version 300 es
@@ -44,12 +53,23 @@ uniform sampler2D u_tex;
 uniform bool u_textured;
 uniform int u_alpha_func;
 uniform float u_alpha_ref;
+uniform mat4 u_fog;
 in vec2 v_uv;
 in vec4 v_color;
+in float v_fogc;
 out vec4 o_color;
 void main() {
     vec4 c = v_color;
     if (u_textured) c *= texture(u_tex, v_uv); // GL_MODULATE
+    // Fog blends the colour, not alpha, before the alpha test (GL 1.1 spec 3.9, 4.1).
+    int fog_mode = int(u_fog[1].x);
+    if (fog_mode != 0) {
+        float z = v_fogc, f = 1.0;
+        if (fog_mode == 1) f = (u_fog[1].y - z) * u_fog[1].z;
+        else if (fog_mode == 2) f = exp(-u_fog[1].w * z);
+        else f = exp(-(u_fog[1].w * z) * (u_fog[1].w * z));
+        c.rgb = mix(u_fog[2].rgb, c.rgb, clamp(f, 0.0, 1.0));
+    }
     float a = c.a, r = u_alpha_ref;
     bool pass = true;
     switch (u_alpha_func) {
@@ -71,6 +91,7 @@ pub struct Renderer {
     u_textured: Option<UniformLocation>,
     u_alpha_func: Option<UniformLocation>,
     u_alpha_ref: Option<UniformLocation>,
+    u_fog: Option<UniformLocation>,
     /// Guest texture name -> GL texture, and the highest mip level uploaded.
     textures: HashMap<u32, (Texture, i32)>,
     /// The program's size: its window's, which its viewports and scissor boxes are in.
@@ -226,6 +247,7 @@ impl Renderer {
                 u_textured: gl.get_uniform_location(program, "u_textured"),
                 u_alpha_func: gl.get_uniform_location(program, "u_alpha_func"),
                 u_alpha_ref: gl.get_uniform_location(program, "u_alpha_ref"),
+                u_fog: gl.get_uniform_location(program, "u_fog"),
                 gl,
                 textures: HashMap::new(),
                 width,
@@ -267,11 +289,15 @@ impl Renderer {
             if last.is_none_or(|l| l.alpha_ref != d.alpha_ref) {
                 gl.uniform_1_f32(self.u_alpha_ref.as_ref(), d.alpha_ref);
             }
+            if last.is_none_or(|l| l.fog != d.fog) {
+                gl.uniform_matrix_4_f32_slice(self.u_fog.as_ref(), false, &d.fog);
+            }
             self.last = Some(Draw {
                 mvp: d.mvp,
                 texture: d.texture,
                 alpha_func: d.alpha_func,
                 alpha_ref: d.alpha_ref,
+                fog: d.fog,
             });
             let bytes = std::slice::from_raw_parts(
                 vertices.as_ptr() as *const u8,
