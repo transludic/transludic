@@ -19,13 +19,11 @@ pub trait DLLs: Send {
 
     fn load_library(&mut self, filename: &str) -> HMODULE;
     fn module_handle(&self, dll: &str) -> Option<HMODULE>;
-    fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32;
-
-    /// The DLL name (lowercase, without ".dll") a handle from `module_handle` stands for. None
-    /// by default (an implementation without such handles).
+    /// The DLL a handle from `load_library` stands for (for the lookup log), if known.
     fn module_name(&self, _hmodule: HMODULE) -> Option<String> {
         None
     }
+    fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32;
 }
 
 /// Default implementation of DLLs.
@@ -130,8 +128,7 @@ pub fn lookup_export(dll: &str, func: &str) -> Option<u32> {
     Some(state.dlls.get_proc_address(hmodule, func)).filter(|&addr| addr != 0)
 }
 
-/// The Windows path of a translated module of the program (null = the exe).
-/// A translated module's Windows path; for a builtin DLL's handle (LoadLibrary of a winapi
+/// A translated module's Windows path (null = the exe); for a builtin DLL's handle (LoadLibrary of a winapi
 /// DLL), its file in the system directory, where Windows keeps its own DLLs.
 // Wine: dlls/kernelbase/loader.c GetModuleFileNameW (the loader's path of the module; builtins
 // are in system32)
@@ -175,7 +172,7 @@ pub fn GetModuleFileNameA(
     nSize: u32,
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
-        crate::kernel32::set_last_error(126); // ERROR_MOD_NOT_FOUND
+        crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
         return stub!(0);
     };
     let (out, ret) = copy_module_path(path.as_bytes(), nSize);
@@ -195,7 +192,7 @@ pub fn GetModuleFileNameW(
     nSize: u32,
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
-        crate::kernel32::set_last_error(126); // ERROR_MOD_NOT_FOUND
+        crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
         return stub!(0);
     };
     let units: Vec<u16> = path.encode_utf16().collect();
@@ -273,13 +270,62 @@ fn warn_once(msg: String) {
     }
 }
 
+/// Programs may ask for the same name every frame: each distinct lookup line is logged once, and
+/// at most this many in all.
+const LOOKUPS_MAX: usize = 4096;
+
+/// Whether `line` is a lookup not logged before (and the log isn't full).
+fn first_lookup(seen: &mut std::collections::HashSet<String>, line: &str) -> bool {
+    seen.len() < LOOKUPS_MAX && seen.insert(line.to_string())
+}
+
+/// A lookup's log line: `lookup: LoadLibrary(<name>) = <handle>` or `lookup:
+/// GetProcAddress(<handle> <dll>, <name>) = <address>` (0 when refused). deusex-web
+/// tools/catalog/ingest.py --probe reads these from a pe-interp run to work out a layout's
+/// `dynamic` lines and which DLLs the program loads by name.
+fn lookup_line(op: &str, module: Option<(HMODULE, &str)>, name: &str, result: u32) -> String {
+    match module {
+        Some((h, dll)) => format!("lookup: {op}({h:#x} {dll}, {name}) = {result:#x}"),
+        None => format!("lookup: {op}({name}) = {result:#x}"),
+    }
+}
+
+/// Log a LoadLibrary or GetProcAddress answer, successful or not, once per distinct line: at
+/// info level with THESEUS_LOOKUPS=1, else at debug level (RUST_LOG=winapi::kernel32=debug).
+/// (Failures also keep their own warning, warn_once.)
+fn log_lookup(line: String) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| host::env_var("THESEUS_LOOKUPS").is_some_and(|v| v != "0"));
+    let level = if on {
+        log::Level::Info
+    } else {
+        log::Level::Debug
+    };
+    if !log::log_enabled!(level) {
+        return;
+    }
+    if first_lookup(
+        SEEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default(),
+        &line,
+    ) {
+        log::log!(level, "{line}");
+    }
+}
+
 fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
     // A translated module of the program: run its DllMain (with no lock held).
     if let Some(base) = crate::program::load(ctx, filename) {
+        log_lookup(lookup_line("LoadLibrary", None, filename, base));
         return base;
     }
     let addr = lock().dlls.load_library(filename);
+    log_lookup(lookup_line("LoadLibrary", None, filename, addr));
     if addr == 0 {
+        super::set_last_error(ERROR_MOD_NOT_FOUND);
         warn_once(format!(
             "LoadLibrary({filename}): not supported, returning null"
         ));
@@ -289,18 +335,32 @@ fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
 
 #[win32_derive::dllexport]
 pub fn LoadLibraryW(ctx: &mut Context, lpLibFileName: Ptr<u16>) -> HMODULE {
+    // Wine: dlls/kernelbase/loader.c LoadLibraryW (LoadLibraryExW: no name is
+    // ERROR_INVALID_PARAMETER, a DLL not found ERROR_MOD_NOT_FOUND)
+    if lpLibFileName.addr == 0 {
+        super::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let filename = ctx.memory.read_wstr(lpLibFileName.addr).to_string_lossy();
     load_library(ctx, &filename)
 }
 
+// Wine: dlls/kernelbase/loader.c LoadLibraryA (LoadLibraryExW: no name is
+// ERROR_INVALID_PARAMETER, a DLL not found ERROR_MOD_NOT_FOUND)
 #[win32_derive::dllexport]
 pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
+    if lpLibFileName.addr == 0 {
+        super::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let filename = ctx.memory.read_str(lpLibFileName.addr);
     if crate::program::find_by_name(&filename).is_some() {
         return load_library(ctx, &filename);
     }
     let addr = lock().dlls.load_library(&filename);
+    log_lookup(lookup_line("LoadLibrary", None, &filename, addr));
     if addr == 0 {
+        super::set_last_error(ERROR_MOD_NOT_FOUND);
         warn_once(format!(
             "LoadLibrary({filename}): not supported, returning null"
         ));
@@ -314,30 +374,168 @@ pub fn FreeLibrary(_ctx: &mut Context, _hLibModule: HMODULE) -> bool {
     true
 }
 
+// Wine: dlls/kernelbase/loader.c GetProcAddress (a name pointer below 0x10000 is an ordinal,
+// IS_INTRESOURCE; LdrGetProcedureAddress: an export not there is ERROR_PROC_NOT_FOUND, a module
+// not loaded ERROR_MOD_NOT_FOUND, and NULL is the exe)
 #[win32_derive::dllexport]
 pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) -> u32 {
-    // A name below 0x1000 is really an ordinal, per the API's convention.
-    let name = if lpProcName.addr < 0x1000 {
+    let name = if lpProcName.addr < 0x10000 {
         format!("ordinal{}", lpProcName.addr)
     } else {
         ctx.memory.read_str(lpProcName.addr)
     };
-    if crate::program::find_by_base(hModule).is_some() {
+    if let Some(m) = crate::program::find_by_base(hModule) {
         let addr = crate::program::get_proc_address(hModule, &name).unwrap_or(0);
+        log_lookup(lookup_line(
+            "GetProcAddress",
+            Some((hModule, m.path)),
+            &name,
+            addr,
+        ));
         if addr == 0 {
+            super::set_last_error(ERROR_PROC_NOT_FOUND);
             warn_once(format!(
                 "GetProcAddress({hModule:#x}, {name}): no such export"
             ));
         }
         return addr;
     }
-    let addr = lock().dlls.get_proc_address(hModule, &name);
+    let (addr, dll) = {
+        let mut k = lock();
+        let addr = k.dlls.get_proc_address(hModule, &name);
+        (addr, k.dlls.module_name(hModule))
+    };
+    log_lookup(lookup_line(
+        "GetProcAddress",
+        Some((hModule, dll.as_deref().unwrap_or("?"))),
+        &name,
+        addr,
+    ));
     if addr == 0 {
+        // The exe (NULL) or a module we know without that export: the name is missing; any
+        // other handle isn't a module.
+        let known = hModule == 0 || dll.is_some();
+        super::set_last_error(if known {
+            ERROR_PROC_NOT_FOUND
+        } else {
+            ERROR_MOD_NOT_FOUND
+        });
         warn_once(format!(
             "GetProcAddress({hModule:#x}, {name}): not supported, returning null"
         ));
     }
     addr
+}
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    /// Wine's dlls/kernel32/tests/module.c testLoadLibraryA and testGetProcAddress_Wrong: a
+    /// loaded DLL and its export leave the last error alone; GetProcAddress(NULL, missing) is
+    /// ERROR_PROC_NOT_FOUND, of a handle that isn't a module ERROR_MOD_NOT_FOUND; a DLL that
+    /// isn't there is ERROR_MOD_NOT_FOUND, no name ERROR_INVALID_PARAMETER. And an ordinal is
+    /// any name pointer below 0x10000 (IS_INTRESOURCE), not read as a string.
+    #[test]
+    fn loader_errors_as_wine() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::loader_errors_as_wine"),
+            || {
+                let mut ctx = crate::test_util::context();
+                // Names above the first 64 KB, where a program's strings are (runtime LOWEST_AUTO).
+                ctx.memory = runtime::Memory::leak_new(0x3_0000);
+                ctx.memory.null_page = false;
+                crate::kernel32::init_state(0x40_0000, 0..0);
+                {
+                    let mut k = lock();
+                    k.dlls
+                        .register_export("kernel32.dll", "CreateFileA", 0x0100_0010);
+                    k.dlls
+                        .register_export("kernel32.dll", "ordinal4660", 0x0100_0020);
+                }
+                let put = |ctx: &mut Context, at: u32, s: &str| {
+                    let mut to = at;
+                    for b in s.bytes().chain([0]) {
+                        ctx.memory.write::<u8>(to, b);
+                        to = to.wrapping_add(1);
+                    }
+                    at
+                };
+                let (kernel32, create, missing, nodll) = (
+                    put(&mut ctx, 0x2_0000, "kernel32.dll"),
+                    put(&mut ctx, 0x2_0100, "CreateFileA"),
+                    put(&mut ctx, 0x2_0200, "non_ex_call"),
+                    put(&mut ctx, 0x2_0300, "nonexistent.dll"),
+                );
+
+                super::super::set_last_error(0xdead_beef);
+                let h = LoadLibraryA(&mut ctx, Ptr::new(kernel32));
+                assert_ne!(h, 0);
+                assert_eq!(GetProcAddress(&mut ctx, h, Ptr::new(create)), 0x0100_0010);
+                assert_eq!(super::super::last_error(), 0xdead_beef);
+                // 0x1234 is an ordinal (it was read as a string below 0x1000's cutoff).
+                assert_eq!(GetProcAddress(&mut ctx, h, Ptr::new(0x1234)), 0x0100_0020);
+
+                assert_eq!(GetProcAddress(&mut ctx, 0, Ptr::new(missing)), 0);
+                assert_eq!(super::super::last_error(), ERROR_PROC_NOT_FOUND);
+                assert_eq!(GetProcAddress(&mut ctx, h, Ptr::new(missing)), 0);
+                assert_eq!(super::super::last_error(), ERROR_PROC_NOT_FOUND);
+                assert_eq!(GetProcAddress(&mut ctx, 0xdead_beef, Ptr::new(missing)), 0);
+                assert_eq!(super::super::last_error(), ERROR_MOD_NOT_FOUND);
+
+                assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(nodll)), 0);
+                assert_eq!(super::super::last_error(), ERROR_MOD_NOT_FOUND);
+                assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(0)), 0);
+                assert_eq!(super::super::last_error(), ERROR_INVALID_PARAMETER);
+            },
+        );
+    }
+
+    #[test]
+    fn lookup_lines() {
+        assert_eq!(
+            lookup_line("LoadLibrary", None, "d3d9.dll", 0xd11_0002),
+            "lookup: LoadLibrary(d3d9.dll) = 0xd110002"
+        );
+        assert_eq!(
+            lookup_line(
+                "GetProcAddress",
+                Some((0xd11_0002, "d3d9")),
+                "Direct3DCreate9",
+                0
+            ),
+            "lookup: GetProcAddress(0xd110002 d3d9, Direct3DCreate9) = 0x0"
+        );
+    }
+
+    #[test]
+    fn each_lookup_once_and_bounded() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(first_lookup(&mut seen, "a"));
+        assert!(!first_lookup(&mut seen, "a"));
+        for i in 0..LOOKUPS_MAX {
+            first_lookup(&mut seen, &i.to_string());
+        }
+        assert_eq!(seen.len(), LOOKUPS_MAX);
+        assert!(!first_lookup(&mut seen, "new"));
+    }
+
+    #[test]
+    fn module_names_by_handle() {
+        let mut e = Exports::default();
+        e.register_export("D3D9.DLL", "Direct3DCreate9", 0x1234);
+        e.register_module("dsound");
+        let h = e.load_library("dsound.dll");
+        assert_eq!(e.module_name(h).as_deref(), Some("dsound"));
+        let h = e.load_library("d3d9");
+        assert_eq!(e.module_name(h).as_deref(), Some("d3d9"));
+        assert_eq!(e.module_name(0), None);
+        assert_eq!(e.module_name(MODULE_HANDLE_BASE + 99), None);
+    }
 }
 
 #[cfg(test)]

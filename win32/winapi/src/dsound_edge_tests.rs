@@ -150,6 +150,441 @@ fn lock_tiny_buffers_past_the_end() {
     );
 }
 
+/// The DS3D interfaces check what Wine's sound3d.c checks and never panic: null out-pointers and
+/// a DS3DBUFFER or DS3DLISTENER of the wrong dwSize get DSERR_INVALIDPARAM, as does a listener
+/// orientation with front and top parallel, and an unknown object; values Wine stores unchecked
+/// (cone angles over 360, a positive outside volume, an unknown mode, any factor, NaN) are taken,
+/// and mixing with them stays finite; structures at the top of the address space wrap.
+#[test]
+fn ds3d_bad_arguments() {
+    in_own_process(concat!(module_path!(), "::ds3d_bad_arguments"), || {
+        use crate::dsound8::{IDirectSound3DBuffer as B3, IDirectSound3DListener as L3};
+        let mut ctx = context();
+        init();
+        let (this, obj) = (0x7000_0011, 0x7100_0011);
+        let mut b = buffer(4096, 1, 16);
+        b.caps_flags = DSBCAPS_FLAGS::CTRL3D;
+        b.ds3d = Some(Default::default());
+        lock().buffers.insert(this, b);
+        B3::bind(obj, this);
+        let at = 0x3000;
+        let one = 1f32.to_bits();
+
+        for o in [obj, 0x7200_0000] {
+            assert_eq!(B3::GetPosition(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetVelocity(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetConeAngles(&mut ctx, o, 0, at), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetConeAngles(&mut ctx, o, at, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetConeOrientation(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetConeOutsideVolume(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetMinDistance(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetMaxDistance(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetMode(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::GetAllParameters(&mut ctx, o, 0), DSERR_INVALIDPARAM);
+            assert_eq!(B3::SetAllParameters(&mut ctx, o, 0, 0), DSERR_INVALIDPARAM);
+        }
+        // Not a 3D buffer's object: refused, not a panic.
+        assert_eq!(
+            B3::SetPosition(&mut ctx, 0x7200_0000, one, one, one, 0),
+            DSERR_INVALIDPARAM
+        );
+
+        // Stored as given, as Wine does (sound3d.c's setters don't check them).
+        assert_eq!(B3::SetConeAngles(&mut ctx, obj, 361, 360, 0), DS_OK);
+        assert_eq!(B3::SetMode(&mut ctx, obj, 3, 0), DS_OK);
+        let mode = 0x3200;
+        assert_eq!(B3::GetMode(&mut ctx, obj, mode), DS_OK);
+        assert_eq!(ctx.memory.read::<u32>(mode), 3);
+        assert_eq!(B3::SetMode(&mut ctx, obj, 0, 0), DS_OK);
+        assert_eq!(
+            B3::SetConeOutsideVolume(&mut ctx, obj, i32::MAX as u32, 0),
+            DS_OK
+        );
+        // Inside wider than outside, and odd distances: accepted, and mixing them stays finite.
+        assert_eq!(B3::SetConeAngles(&mut ctx, obj, 360, 10, 0), DS_OK);
+        assert_eq!(B3::SetConeOrientation(&mut ctx, obj, one, 0, 0, 0), DS_OK);
+        assert_eq!(
+            B3::SetMinDistance(&mut ctx, obj, f32::NAN.to_bits(), 0),
+            DS_OK
+        );
+        assert_eq!(
+            B3::SetMaxDistance(&mut ctx, obj, (-5f32).to_bits(), 0),
+            DS_OK
+        );
+        assert_eq!(
+            B3::SetPosition(&mut ctx, obj, f32::INFINITY.to_bits(), 0, 0, 0),
+            DS_OK
+        );
+        let mut out = vec![(0f32, 0f32); 64];
+        let filter = Filter::new(HOST_RATE, HOST_RATE);
+        let mut scratch = Default::default();
+        lock().buffers.get_mut(&this).unwrap().playing = true;
+        let mem = runtime::Memory::leak_new(1 << 20);
+        lock()
+            .buffers
+            .get_mut(&this)
+            .unwrap()
+            .mix(&mem, &mut out, &filter, &mut scratch);
+        assert!(out.iter().all(|(l, r)| l.is_finite() && r.is_finite()));
+
+        // DS3DBUFFER: the wrong size, then values Wine takes, then one that reads back.
+        let params = |ctx: &mut Context, at: u32, size: u32, inside: u32, mode: u32| {
+            ctx.memory.write::<u32>(at, size);
+            for o in (4..64).step_by(4) {
+                ctx.memory.write::<u32>(at.wrapping_add(o), 0);
+            }
+            ctx.memory.write::<u32>(at.wrapping_add(28), inside);
+            ctx.memory.write::<u32>(at.wrapping_add(32), 360);
+            ctx.memory.write::<u32>(at.wrapping_add(52), one);
+            ctx.memory
+                .write::<u32>(at.wrapping_add(56), 100f32.to_bits());
+            ctx.memory.write::<u32>(at.wrapping_add(60), mode);
+        };
+        for size in [0, 63, 65, u32::MAX] {
+            params(&mut ctx, at, size, 0, 0);
+            assert_eq!(
+                B3::SetAllParameters(&mut ctx, obj, at, 0),
+                DSERR_INVALIDPARAM,
+                "{size}"
+            );
+        }
+        params(&mut ctx, at, 64, 361, 7);
+        assert_eq!(B3::SetAllParameters(&mut ctx, obj, at, 0), DS_OK);
+        // At the top of the address space: its fields wrap round.
+        let top = 0xffff_fff0;
+        params(&mut ctx, top, 64, 90, 1);
+        assert_eq!(B3::SetAllParameters(&mut ctx, obj, top, 0), DS_OK);
+        let back = 0x3100;
+        ctx.memory.write::<u32>(back, 32);
+        assert_eq!(
+            B3::GetAllParameters(&mut ctx, obj, back),
+            DSERR_INVALIDPARAM
+        );
+        ctx.memory.write::<u32>(back, 64);
+        assert_eq!(B3::GetAllParameters(&mut ctx, obj, top), DS_OK);
+        assert_eq!(B3::GetAllParameters(&mut ctx, obj, back), DS_OK);
+        assert_eq!(ctx.memory.read::<u32>(back + 28), 90);
+        assert_eq!(ctx.memory.read::<u32>(back + 60), 1);
+
+        // DS3DLISTENER.
+        let listener = |ctx: &mut Context, at: u32, size: u32, rolloff: f32, distance: f32| {
+            ctx.memory.write::<u32>(at, size);
+            for o in (4..64).step_by(4) {
+                ctx.memory.write::<u32>(at.wrapping_add(o), 0);
+            }
+            ctx.memory.write::<u32>(at.wrapping_add(36), one); // front z
+            ctx.memory.write::<u32>(at.wrapping_add(44), one); // top y
+            ctx.memory
+                .write::<u32>(at.wrapping_add(52), distance.to_bits());
+            ctx.memory
+                .write::<u32>(at.wrapping_add(56), rolloff.to_bits());
+            ctx.memory.write::<u32>(at.wrapping_add(60), one);
+        };
+        // Wine copies the structure without looking at dwSize or the values.
+        for (size, rolloff, distance) in [(0, 1.0, 1.0), (64, 11.0, 0.0), (64, f32::NAN, f32::NAN)]
+        {
+            listener(&mut ctx, at, size, rolloff, distance);
+            assert_eq!(
+                L3::SetAllParameters(&mut ctx, 0, at, 0),
+                DS_OK,
+                "{size} {rolloff} {distance}"
+            );
+        }
+        lock()
+            .buffers
+            .get_mut(&this)
+            .unwrap()
+            .mix(&mem, &mut out, &filter, &mut scratch);
+        assert!(out.iter().all(|(l, r)| l.is_finite() && r.is_finite()));
+        assert_eq!(L3::SetAllParameters(&mut ctx, 0, 0, 0), DSERR_INVALIDPARAM);
+        listener(&mut ctx, top, 64, 2.0, 1.0);
+        assert_eq!(L3::SetAllParameters(&mut ctx, 0, top, 1), DS_OK);
+        // Commit on something that isn't the listener: refused; on the listener: done.
+        assert_eq!(
+            L3::CommitDeferredSettings(&mut ctx, 0x7300_0000),
+            DSERR_INVALIDPARAM
+        );
+        L3::bind(0x7300_0000);
+        assert_eq!(L3::CommitDeferredSettings(&mut ctx, 0x7300_0000), DS_OK);
+        assert_eq!(get_listener().rolloff_factor, 2.0);
+        assert_eq!(
+            L3::SetRolloffFactor(&mut ctx, 0, 10.5f32.to_bits(), 0),
+            DS_OK
+        );
+        assert_eq!(
+            L3::SetDopplerFactor(&mut ctx, 0, f32::NAN.to_bits(), 0),
+            DS_OK
+        );
+        assert_eq!(L3::SetDistanceFactor(&mut ctx, 0, 0, 0), DS_OK);
+        // Front and top parallel: refused (Wine: the angle between them is 0).
+        assert_eq!(
+            L3::SetOrientation(&mut ctx, 0, 0, 0, one, 0, 0, one, 0),
+            DSERR_INVALIDPARAM
+        );
+        assert_eq!(
+            L3::SetOrientation(&mut ctx, 0, 0, 0, one, 0, one, 0, 0),
+            DS_OK
+        );
+        for f in [
+            L3::GetPosition as fn(&mut Context, u32, u32) -> u32,
+            L3::GetVelocity,
+            L3::GetRolloffFactor,
+            L3::GetDopplerFactor,
+            L3::GetDistanceFactor,
+            L3::GetAllParameters,
+        ] {
+            assert_eq!(f(&mut ctx, 0, 0), DSERR_INVALIDPARAM);
+        }
+        assert_eq!(L3::GetOrientation(&mut ctx, 0, 0, at), DSERR_INVALIDPARAM);
+        ctx.memory.write::<u32>(back, 64);
+        assert_eq!(L3::GetAllParameters(&mut ctx, 0, back), DS_OK);
+        assert_eq!(f32::from_bits(ctx.memory.read::<u32>(back + 56)), 10.5);
+        lock().buffers.remove(&this);
+    });
+}
+
+/// With tracing (or the bots) on, Unlock reads the regions it's handed: pointers and lengths
+/// past the guest memory, or adding up past 4 GB, are skipped instead of panicking; Play's and
+/// Release's counters saturate.
+#[test]
+fn unlock_traced_garbage_regions() {
+    in_own_process(
+        concat!(module_path!(), "::unlock_traced_garbage_regions"),
+        || {
+            unsafe { std::env::set_var("THESEUS_DSOUND_TRACE", "1") };
+            let mut ctx = context();
+            init();
+            let end = ctx.memory.bytes.len() as u32;
+            let this = 0x7000_0001;
+            lock().buffers.insert(this, buffer(4096, 2, 16));
+            for (p, n) in [(end - 2, 16), (u32::MAX, 2), (DATA, u32::MAX), (0, 5)] {
+                IDirectSoundBuffer::Unlock(&mut ctx, this, p, n, p, n);
+            }
+            lock().buffers.get_mut(&this).unwrap().plays_total = u32::MAX;
+            IDirectSoundBuffer::Play(&mut ctx, this, 0, 0, 0);
+            assert_eq!(lock().buffers[&this].plays_total, u32::MAX);
+            IDirectSoundBuffer::Release(&mut ctx, this);
+        },
+    );
+}
+
+/// A 3D buffer (CTRL3D, MUTE3DATMAXDISTANCE) is the mixer's own: CreateSoundBuffer reports no
+/// faked flag for it. Effects (CTRLFX) and position notifications are still faked, and reported.
+#[test]
+fn ds3d_buffer_is_not_faked() {
+    in_own_process(
+        concat!(module_path!(), "::ds3d_buffer_is_not_faked"),
+        || {
+            report_faked_caps(DSBCAPS_FLAGS::CTRL3D | DSBCAPS_FLAGS::MUTE3DATMAXDISTANCE);
+            let snap = crate::faked::snapshot_json();
+            assert!(!snap.contains("CreateSoundBuffer"), "{snap}");
+            report_faked_caps(DSBCAPS_FLAGS::CTRLFX | DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY);
+            let snap = crate::faked::snapshot_json();
+            assert!(snap.contains("DSBCAPS_CTRLFX"), "{snap}");
+            assert!(snap.contains("DSBCAPS_CTRLPOSITIONNOTIFY"), "{snap}");
+        },
+    );
+}
+
+/// The game's hardware 3D voice probe (Blood Money: flags 0x300b4, 32 bytes of 22050 Hz mono
+/// 16-bit): a secondary DSBCAPS_LOCHARDWARE buffer is refused with DSERR_UNSUPPORTED (E_NOTIMPL),
+/// the out pointer set to NULL and no buffer made, as Wine does. Wine: dlls/dsound/tests/dsound.c
+/// test_hw_buffers ("hr == E_NOTIMPL /* don't support hw buffers */"), dsound8.c the same.
+#[test]
+fn create_hardware_buffer_unsupported() {
+    in_own_process(
+        concat!(module_path!(), "::create_hardware_buffer_unsupported"),
+        || {
+            let mut ctx = context();
+            init();
+            let (desc_at, fmt_at, out) = (0x2000, 0x2100, 0x2200);
+            ctx.memory.write(
+                fmt_at,
+                WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_PCM,
+                    nChannels: 1,
+                    nSamplesPerSec: 22050,
+                    nAvgBytesPerSec: 44100,
+                    nBlockAlign: 2,
+                    wBitsPerSample: 16,
+                    cbSize: 0,
+                },
+            );
+            for flags in [
+                0x300b4,
+                DSBCAPS_FLAGS::LOCHARDWARE.bits(),
+                (DSBCAPS_FLAGS::GETCURRENTPOSITION2
+                    | DSBCAPS_FLAGS::LOCHARDWARE
+                    | DSBCAPS_FLAGS::CTRLVOLUME)
+                    .bits(),
+            ] {
+                ctx.memory.write(
+                    desc_at,
+                    DSBUFFERDESC {
+                        dwSize: 36,
+                        dwFlags: DSBCAPS_FLAGS::from_bits_retain(flags),
+                        dwBufferBytes: 32,
+                        dwReserved: 0,
+                        lpwfxFormat: fmt_at,
+                    },
+                );
+                ctx.memory.write::<u32>(out, 0xdead_beef);
+                assert_eq!(
+                    IDirectSound::CreateSoundBuffer(&mut ctx, 0, desc_at, out, 0),
+                    0x8000_4001,
+                    "flags {flags:#x}"
+                );
+                assert_eq!(ctx.memory.read::<u32>(out), 0, "flags {flags:#x}");
+                assert!(lock().buffers.is_empty(), "flags {flags:#x}");
+            }
+        },
+    );
+}
+
+/// IDirectSound::GetCaps reports Wine's device: a software mixer (flags 0xf5f, as Wine's trace
+/// of Blood Money shows), one primary buffer, one hardware mixing buffer at most and none free,
+/// no hardware 3D buffers; and refuses a DSCAPS smaller than its 96 bytes.
+/// Wine: dlls/dsound/dsound.c DirectSoundDevice_Create, IDirectSound8Impl_GetCaps;
+/// tests/dsound.c test_hw_buffers (dwPrimaryBuffers == 1).
+#[test]
+fn device_caps_match_wine() {
+    let mut ctx = context();
+    let at = 0x2000;
+    ctx.memory[at..][..96].fill(0xab);
+    ctx.memory.write::<u32>(at, 96);
+    assert_eq!(IDirectSound::GetCaps(&mut ctx, 0, at), DS_OK);
+    let caps = <DSCAPS>::read_from_prefix(&ctx.memory[at..]).unwrap().0;
+    assert_eq!(caps.dwSize, 96);
+    assert_eq!(caps.dwFlags, 0xf5f);
+    assert_eq!(caps.dwMinSecondarySampleRate, 100);
+    assert_eq!(caps.dwMaxSecondarySampleRate, 200_000);
+    assert_eq!(caps.dwPrimaryBuffers, 1);
+    assert_eq!(
+        (
+            caps.dwMaxHwMixingAllBuffers,
+            caps.dwMaxHwMixingStaticBuffers,
+            caps.dwMaxHwMixingStreamingBuffers
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        (
+            caps.dwFreeHwMixingAllBuffers,
+            caps.dwFreeHwMixingStaticBuffers,
+            caps.dwFreeHwMixingStreamingBuffers
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        [
+            caps.dwMaxHw3DAllBuffers,
+            caps.dwMaxHw3DStaticBuffers,
+            caps.dwMaxHw3DStreamingBuffers,
+            caps.dwFreeHw3DAllBuffers,
+            caps.dwFreeHw3DStaticBuffers,
+            caps.dwFreeHw3DStreamingBuffers,
+            caps.dwTotalHwMemBytes,
+            caps.dwFreeHwMemBytes,
+            caps.dwMaxContigFreeHwMemBytes,
+            caps.dwUnlockTransferRateHwBuffers,
+            caps.dwPlayCpuOverheadSwBuffers,
+        ],
+        [0; 11]
+    );
+    // The reserved fields are the caller's.
+    assert_eq!(
+        (caps.dwReserved1, caps.dwReserved2),
+        (0xabab_abab, 0xabab_abab)
+    );
+
+    for size in [0, 4, 95] {
+        ctx.memory.write::<u32>(at, size);
+        assert_eq!(
+            IDirectSound::GetCaps(&mut ctx, 0, at),
+            DSERR_INVALIDPARAM,
+            "{size}"
+        );
+    }
+    assert_eq!(IDirectSound::GetCaps(&mut ctx, 0, 0), DSERR_INVALIDPARAM);
+}
+
+/// A buffer's GetCaps says it's in software (Wine ORs in DSBCAPS_LOCSOFTWARE), its GetStatus
+/// says so for a LOCDEFER buffer, and the primary buffer can't be duplicated (DSERR_INVALIDCALL,
+/// NULL out). Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCaps and _GetStatus,
+/// dsound.c DirectSoundDevice_DuplicateSoundBuffer.
+#[test]
+fn buffers_are_software() {
+    in_own_process(concat!(module_path!(), "::buffers_are_software"), || {
+        let mut ctx = context();
+        init();
+        let (this, primary) = (0x7000_0001, 0x7000_0002);
+        let (caps_at, status_at, out) = (0x2000, 0x2100, 0x2200);
+
+        let mut b = buffer(32, 1, 16);
+        b.caps_flags = DSBCAPS_FLAGS::from_bits_retain(0x300b0) | DSBCAPS_FLAGS::LOCDEFER;
+        lock().buffers.insert(this, b);
+        ctx.memory.write::<u32>(caps_at, 20);
+        assert_eq!(IDirectSoundBuffer::GetCaps(&mut ctx, this, caps_at), DS_OK);
+        let flags = ctx.memory.read::<u32>(caps_at + 4);
+        assert_eq!(flags, 0x300b0 | 0x40000 | 0x8, "{flags:#x}");
+        assert_eq!(flags & DSBCAPS_FLAGS::LOCHARDWARE.bits(), 0);
+
+        assert_eq!(
+            IDirectSoundBuffer::GetStatus(&mut ctx, this, status_at),
+            DS_OK
+        );
+        assert_eq!(ctx.memory.read::<u32>(status_at), 0x10); // DSBSTATUS_LOCSOFTWARE
+
+        let mut p = buffer(0, 2, 16);
+        p.primary = true;
+        p.caps_flags = DSBCAPS_FLAGS::PRIMARYBUFFER | DSBCAPS_FLAGS::LOCSOFTWARE;
+        lock().buffers.insert(primary, p);
+        ctx.memory.write::<u32>(out, 0xdead_beef);
+        assert_eq!(
+            IDirectSound::DuplicateSoundBuffer(&mut ctx, 0, primary, out),
+            DSERR_INVALIDCALL
+        );
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
+        assert_eq!(lock().buffers.len(), 2);
+    });
+}
+
+/// GetCurrentPosition pumps the mixer once per host ms: the first call in a ms does, the rest
+/// don't, and calls in the same ms give the same cursors.
+#[test]
+fn position_pumps_once_a_ms() {
+    in_own_process(
+        concat!(module_path!(), "::position_pumps_once_a_ms"),
+        || {
+            assert!(position_pump_due(1000));
+            assert!(!position_pump_due(1000));
+            assert!(!position_pump_due(1000));
+            assert!(position_pump_due(1001));
+            assert!(position_pump_due(1000));
+
+            let mut ctx = context();
+            init();
+            let this = 0x7000_0001;
+            let mut b = buffer(4096, 2, 16);
+            (b.cursor, b.mixed) = (100.0, 100.0);
+            lock().buffers.insert(this, b);
+            let (p1, w1, p2, w2) = (0x2000, 0x2004, 0x2008, 0x200c);
+            assert_eq!(
+                IDirectSoundBuffer::GetCurrentPosition(&mut ctx, this, p1, w1),
+                DS_OK
+            );
+            assert_eq!(
+                IDirectSoundBuffer::GetCurrentPosition(&mut ctx, this, p2, w2),
+                DS_OK
+            );
+            assert_eq!(
+                (ctx.memory.read::<u32>(p1), ctx.memory.read::<u32>(w1)),
+                (ctx.memory.read::<u32>(p2), ctx.memory.read::<u32>(w2))
+            );
+        },
+    );
+}
+
 /// IDirectSoundBuffer::QueryInterface as Wine's (dsound/tests/ds3d.c test_primary_3d's checks):
 /// IUnknown and IDirectSoundBuffer give the buffer itself with one more reference;
 /// IKsPropertySet gives an object whose Get/Set/QuerySupport are E_PROP_ID_UNSUPPORTED (refused

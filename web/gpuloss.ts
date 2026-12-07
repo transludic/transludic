@@ -1,0 +1,235 @@
+/** A lost GPU device or WebGL context (Chrome's GPU process crashed, a driver reset, the system
+ * reclaiming a backgrounded tab's GPU): the page gets a new device and has the program rebuild
+ * what it drew with, the way Direct3D 9 tells a program of a lost device; or, failing that,
+ * reloads, and the game starts again from its own saves.
+ *
+ * The program's d3d9 registers a word (Host::word "d3d9Device", win32/winapi/src/d3d9/mod.rs
+ * DEVICE_STATE) at CreateDevice. On a loss:
+ * 1. The page stores DEVICE_LOST: TestCooperativeLevel and Present answer D3DERR_DEVICELOST, and
+ *    every command buffer the worker sends from then on is dropped (`dropping`): its objects are
+ *    the lost device's.
+ * 2. `recreate` gets a new device (WebGPU: a new adapter and device, and a new player on the
+ *    canvas) or the context back (WebGL: webglcontextrestored, the page's objects forgotten).
+ * 3. The page stores DEVICE_NOT_RESET: TestCooperativeLevel answers D3DERR_DEVICENOTRESET; the
+ *    program releases its D3DPOOL_DEFAULT resources and calls Reset, which makes d3d9's backend
+ *    again (its managed resources come back from their guest copies) and stores DEVICE_OK.
+ * The last resort, a short notice and a reload: a program with no such word (no Direct3D 9
+ * device: an OpenGL game without the WebGL journal, d3d6), a device that can't be had again
+ * within RECREATE_MS (WebGPU: then the reload falls back to WebGL), or a program that doesn't
+ * Reset within RESET_MS of the page's running time (visible and not paused). */
+
+export const DEVICE_OK = 0;
+export const DEVICE_LOST = 1;
+export const DEVICE_NOT_RESET = 2;
+/** The word's name (Host::word). */
+export const DEVICE_WORD = "d3d9Device";
+
+export interface LossEnv {
+  log(text: string): void;
+  /** Show `notice` briefly, then load the page again, with `params` set in its URL. */
+  reload(notice: string, params?: Record<string, string>): void;
+  now(): number;
+  /** Whether the program can run now (the page visible, not paused): the time it is given to
+   * Reset counts only then. */
+  running(): boolean;
+  setInterval(f: () => void, ms: number): unknown;
+  clearInterval(id: unknown): void;
+  /** The times of this tab's recent reloads for a lost device (sessionStorage). */
+  reloads: { get(): number[]; set(times: number[]): void };
+}
+
+export class GpuLoss {
+  /** The program's running time to Reset after the new device is ready. */
+  static readonly RESET_MS = 10_000;
+  /** The page's time to get a device or the context back. */
+  static readonly RECREATE_MS = 15_000;
+  /** More reloads than this within RELOAD_WINDOW_MS: stop, and say so. */
+  static readonly MAX_RELOADS = 3;
+  static readonly RELOAD_WINDOW_MS = 5 * 60_000;
+
+  private word: Uint32Array | undefined;
+  /** A loss being handled (another one meanwhile is the same loss). */
+  private handling = false;
+  private reloading = false;
+  /** How the last loss ended: "in-place", "reload" or "stopped" (globalThis.gpuRecovery). */
+  outcome: string | undefined;
+
+  constructor(private env: LossEnv) {}
+
+  /** The program's state word (Host::word DEVICE_WORD). */
+  attach(word: Uint32Array) {
+    this.word = word;
+  }
+
+  /** Whether a command buffer from the worker is dropped: recorded for a lost device, or the page
+   * is about to reload (frames drawn on a dead device would only look like a recovery). */
+  dropping(): boolean {
+    return this.reloading || (!!this.word && Atomics.load(this.word, 0) !== DEVICE_OK);
+  }
+
+  /** `what` (e.g. "WebGPU device") was lost. `recreate` gets a new one: true when the page can draw
+   * again; false (or a throw, or no answer in RECREATE_MS) when it can't. `fallback`: the URL
+   * parameters the reload then sets (WebGPU: d3d9=gl). */
+  async lost(what: string, recreate: () => Promise<boolean>, fallback?: Record<string, string>): Promise<void> {
+    if (this.handling || this.reloading) return;
+    this.handling = true;
+    const env = this.env;
+    const start = env.now();
+    const word = this.word;
+    if (!word) {
+      env.log(`GPU recovery: the ${what} was lost, and the program has no Direct3D 9 device to rebuild: reloading`);
+      return this.reload(`The ${what} was lost. Reloading the game...`);
+    }
+    Atomics.store(word, 0, DEVICE_LOST);
+    env.log(`GPU recovery: the ${what} was lost: the program is told its device is lost`);
+    let ok = false;
+    try {
+      ok = await Promise.race([
+        recreate(),
+        new Promise<boolean>((done) => {
+          const id = env.setInterval(() => {
+            env.clearInterval(id);
+            done(false);
+          }, GpuLoss.RECREATE_MS);
+        }),
+      ]);
+    } catch (e) {
+      env.log(`GPU recovery: ${e}`);
+    }
+    if (!ok) {
+      env.log(`GPU recovery: no new ${what} in ${Math.round(env.now() - start)} ms: reloading${fallback ? ` (${Object.entries(fallback).map(([k, v]) => `${k}=${v}`).join(", ")})` : ""}`);
+      return this.reload(`The ${what} was lost and couldn't be made again. Reloading the game...`, fallback);
+    }
+    Atomics.store(word, 0, DEVICE_NOT_RESET);
+    env.log(`GPU recovery: a new ${what} after ${Math.round(env.now() - start)} ms: waiting for the program's Reset`);
+    await new Promise<void>((done) => {
+      let ran = 0;
+      let last = env.now();
+      const id = env.setInterval(() => {
+        const now = env.now();
+        if (env.running()) ran += now - last;
+        last = now;
+        const state = Atomics.load(word, 0);
+        if (state === DEVICE_OK) {
+          env.clearInterval(id);
+          this.handling = false;
+          this.outcome = "in-place";
+          env.log(`GPU recovery: in place: the program reset its device ${Math.round(now - start)} ms after the loss`);
+          done();
+        } else if (state === DEVICE_LOST) {
+          // Lost again while waiting (a second loss is handled as a new one).
+          env.clearInterval(id);
+          this.handling = false;
+          done();
+        } else if (ran >= GpuLoss.RESET_MS) {
+          env.clearInterval(id);
+          env.log(`GPU recovery: the program didn't reset its device in ${GpuLoss.RESET_MS} ms: reloading`);
+          this.reload(`The ${what} was lost. Reloading the game...`);
+          done();
+        }
+      }, 100);
+    });
+  }
+
+  /** The last resort: reload, unless this tab already did so MAX_RELOADS times lately. */
+  private reload(notice: string, params?: Record<string, string>) {
+    const env = this.env;
+    this.reloading = true;
+    const now = Date.now();
+    const recent = env.reloads.get().filter((t) => now - t < GpuLoss.RELOAD_WINDOW_MS);
+    if (recent.length >= GpuLoss.MAX_RELOADS) {
+      this.outcome = "stopped";
+      env.log(`GPU recovery: ${recent.length} reloads in ${GpuLoss.RELOAD_WINDOW_MS / 60_000} minutes: not reloading again`);
+      env.reload("The graphics device keeps failing. Reload the page to try again.", undefined);
+      return;
+    }
+    env.reloads.set([...recent, now]);
+    this.outcome = "reload";
+    env.reload(notice, params);
+  }
+}
+
+/** Watch d3d9's WebGPU `device`: lost other than by destroy() (Chrome's GPU process crashed: the
+ * adapter is gone too), ask for a new adapter and device (`request`: webgpu.ts requestGpu) and
+ * hand it to `use` (a new player on the canvas), then the program rebuilds (GpuLoss.lost). A
+ * device without the features the program was started with (THESEUS_WEBGPU_FEATURES) can't serve
+ * it: the page then reloads on WebGL (?d3d9=gl). */
+export function watchWebGpu(
+  device: any,
+  features: string[],
+  request: (log: (text: string) => void) => Promise<{ device: any; features: string[]; lost: boolean } | undefined>,
+  log: (text: string) => void,
+  use: (device: any) => void,
+  loss: GpuLoss = gpuLoss(),
+  retryMs = 1000,
+) {
+  device.lost?.then((info: any) => {
+    if (info?.reason === "destroyed") return;
+    void loss.lost("WebGPU device", async () => {
+      // Right after a crash the GPU process may still be starting: asked again for a while
+      // (GpuLoss.RECREATE_MS bounds it).
+      for (let i = 0; i < 10; i++) {
+        const gpu = await request(log);
+        if (gpu && !gpu.lost && features.every((f) => gpu.features.includes(f))) {
+          use(gpu.device);
+          watchWebGpu(gpu.device, features, request, log, use, loss, retryMs);
+          return true;
+        }
+        await new Promise((wake) => setTimeout(wake, retryMs));
+      }
+      return false;
+    }, { d3d9: "gl" });
+  });
+}
+
+/** The page's: a notice over the game, then the reload. */
+function browserEnv(): LossEnv {
+  const KEY = "gpuLossReloads";
+  return {
+    log: (text) => console.warn(text),
+    reload(notice, params) {
+      const note = document.createElement("div");
+      note.textContent = notice;
+      note.setAttribute("role", "status");
+      note.style.cssText = "position:fixed;left:50%;top:40%;transform:translate(-50%,-50%);z-index:1000;" +
+        "padding:16px 24px;border-radius:8px;background:rgba(0,0,0,.85);color:#fff;font:16px system-ui,sans-serif;max-width:80vw;text-align:center";
+      document.body.appendChild(note);
+      // ("keeps failing": no params and no reload.)
+      if (notice.startsWith("The graphics device keeps failing")) return;
+      setTimeout(() => {
+        const url = new URL(location.href);
+        for (const [k, v] of Object.entries(params ?? {})) url.searchParams.set(k, v);
+        location.replace(url.href);
+      }, 1500);
+    },
+    now: () => performance.now(),
+    running: () => document.visibilityState === "visible" && !((globalThis as any).pauseState?.().paused ?? false),
+    setInterval: (f, ms) => setInterval(f, ms),
+    clearInterval: (id) => clearInterval(id as any),
+    reloads: {
+      get() {
+        try {
+          return JSON.parse(sessionStorage.getItem(KEY) ?? "[]");
+        } catch {
+          return [];
+        }
+      },
+      set(times) {
+        try {
+          sessionStorage.setItem(KEY, JSON.stringify(times));
+        } catch {}
+      },
+    },
+  };
+}
+
+let instance: GpuLoss | undefined;
+
+/** The page's one GpuLoss (made at first use: tests make their own). */
+export function gpuLoss(): GpuLoss {
+  if (!instance) {
+    instance = new GpuLoss(browserEnv());
+    (globalThis as any).gpuRecovery = () => instance?.outcome;
+  }
+  return instance;
+}

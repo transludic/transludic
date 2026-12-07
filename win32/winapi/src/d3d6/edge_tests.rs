@@ -66,3 +66,207 @@ fn put_pixel_24bit_writes_three_bytes() {
     put_pixel(&mut ctx, 0x2000, 3, 0x0012_3456);
     assert_eq!(ctx.memory[0x2000..][..4], [0x56, 0x34, 0x12, 0xaa]);
 }
+
+/// A render target's shadow (what Unlock compares with) is copied whole only when the guest
+/// pixels changed outside a Lock, not at every Lock: Locks in a row (the Dark Engine's cursor
+/// draws into the front buffer) cost a comparison, and Unlock finds the rows that changed and
+/// takes just those.
+#[test]
+fn shadow_copies_once_and_finds_changed_rows() {
+    let (pitch, height) = (8usize, 4u32);
+    let mut px = vec![0u8; pitch * height as usize];
+    let mut sh = Shadow::default();
+    assert!(sh.begin(0x1000, &px), "first Lock copies");
+    assert_eq!(sh.end(&px, height), None, "nothing written");
+    assert!(!sh.begin(0x1000, &px), "unchanged since: no copy");
+    px[pitch + 3] = 7;
+    px[2 * pitch] = 9;
+    assert_eq!(sh.end(&px, height), Some((1, 2)));
+    assert!(!sh.begin(0x1000, &px));
+    assert_eq!(sh.end(&px, height), None, "the changed rows were taken");
+    // A Lock of rows 3..=3: taken without comparing.
+    px[3 * pitch + 1] = 5;
+    sh.take_rows(&px, height, (3, 3));
+    assert_eq!(sh.end(&px, height), None);
+    // Changed outside a Lock: copied again.
+    sh.valid = false;
+    assert!(sh.begin(0x1000, &px));
+}
+
+/// Writes to the primary surface sooner than PRIMARY_PRESENT_MS after a present are held for
+/// the message pump (flush_primary), not dropped; across the clock's wrap too. Writes into a
+/// surface that isn't the primary present nothing.
+#[test]
+fn primary_present_due() {
+    assert!(present_due(100, 85));
+    assert!(!present_due(100, 90));
+    assert!(present_due(5, u32::MAX - 20)); // the clock wrapped
+    in_own_process(concat!(module_path!(), "::primary_present_due"), || {
+        let mut ctx = context();
+        lock().primary = 0x3000;
+        // Not the primary: nothing pending, no present (which would need a device).
+        primary_written(&mut ctx, 0x4000);
+        assert!(!PRIMARY_PENDING.load(std::sync::atomic::Ordering::Relaxed));
+        // The primary written right after a present: held for the pump.
+        LAST_PRESENT.store(host::host().time(), std::sync::atomic::Ordering::Relaxed);
+        primary_written(&mut ctx, 0x3000);
+        assert!(PRIMARY_PENDING.load(std::sync::atomic::Ordering::Relaxed));
+        // The primary gone: the pump drops what was held.
+        lock().primary = 0;
+        LAST_PRESENT.store(
+            host::host().time().wrapping_sub(100),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        flush_primary(&mut ctx);
+        assert!(!PRIMARY_PENDING.load(std::sync::atomic::Ordering::Relaxed));
+    });
+}
+
+/// Before SetDisplayMode, GetDisplayMode reports the mode a primary surface is made in
+/// (DEFAULT_MODE), not another one.
+#[test]
+fn display_mode_default_agrees() {
+    in_own_process(
+        concat!(module_path!(), "::display_mode_default_agrees"),
+        || {
+            let mut ctx = context();
+            let desc = 0x2000;
+            ctx.memory.write::<u32>(desc, 124);
+            assert_eq!(IDirectDraw4::GetDisplayMode(&mut ctx, 0, desc), DD_OK);
+            let (h, w, pitch) = (
+                ctx.memory.read::<u32>(desc + 8),
+                ctx.memory.read::<u32>(desc + 12),
+                ctx.memory.read::<u32>(desc + 16),
+            );
+            let (dw, dh, bpp) = DEFAULT_MODE;
+            assert_eq!((w, h, pitch), (dw, dh, dw * bpp / 8));
+            assert_eq!(display_mode(), DEFAULT_MODE);
+        },
+    );
+}
+
+/// IDirect3DTexture2::Load between textures of different sizes fails with
+/// D3DERR_TEXTURE_LOAD_FAILED and copies nothing, as Wine's d3d_texture2_Load ("Error in surface
+/// sizes"); between same-sized ones it succeeds.
+#[test]
+fn texture_load_of_another_size_fails() {
+    in_own_process(
+        concat!(module_path!(), "::texture_load_of_another_size_fails"),
+        || {
+            let mut ctx = context();
+            let (big, small, same) = (0x3000, 0x3010, 0x3020);
+            for (this, w) in [(big, 64), (small, 32), (same, 64)] {
+                lock().surfaces.insert(
+                    this,
+                    Surf {
+                        refs: 1,
+                        width: w,
+                        height: w,
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(
+                d3d::IDirect3DTexture2::Load(&mut ctx, big, small),
+                0x8876_02d5,
+                "D3DERR_TEXTURE_LOAD_FAILED"
+            );
+            assert_eq!(d3d::IDirect3DTexture2::Load(&mut ctx, big, same), DD_OK);
+        },
+    );
+}
+
+/// EnumDisplayModes lists every mode at 8 bits per pixel too (palettized), as Wine's
+/// ddraw7_EnumDisplayModes does (B8G8R8X8, B5G6R5, P8): the Dark Engine's software renderer
+/// takes 640x480x8. A filter on the bit count keeps only that depth's modes.
+#[test]
+fn display_modes_include_8_bit() {
+    let all = listed_modes((None, None, None));
+    assert!(all.contains(&(640, 480, 8)));
+    assert!(all.contains(&(640, 480, 16)) && all.contains(&(640, 480, 32)));
+    // The modes reported before the 8-bit ones were added keep their places.
+    assert_eq!(all[0], (640, 480, 16));
+    let eight = listed_modes((None, None, Some(8)));
+    assert_eq!(eight.len(), MODES.len());
+    assert!(eight.iter().all(|&(_, _, bpp)| bpp == 8));
+    assert_eq!(
+        listed_modes((Some(640), Some(480), Some(8))),
+        vec![(640, 480, 8)]
+    );
+}
+
+/// An 8-bit mode's primary surface and back buffer are kept in guest memory (not GL render
+/// targets: their pixels are palette indices), and a palette attached to the primary is the
+/// screen's: its SetEntries marks the palettized chain for conversion again, with opaque
+/// colors (a screen palette's peFlags aren't alpha).
+#[test]
+fn palettized_primary_and_screen_palette() {
+    in_own_process(
+        concat!(module_path!(), "::palettized_primary_and_screen_palette"),
+        || {
+            let mut ctx = context();
+            let caps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX;
+            assert_eq!(
+                surface_usage(caps, fmt::P8),
+                0,
+                "a P8 primary is a GL render target"
+            );
+            assert_eq!(
+                surface_usage(DDSCAPS_BACKBUFFER | DDSCAPS_3DDEVICE, fmt::P8),
+                0
+            );
+            assert_eq!(surface_usage(caps, fmt::R5G6B5), USAGE_RT);
+            assert_eq!(surface_usage(DDSCAPS_ZBUFFER, fmt::D16), USAGE_DS);
+
+            let (primary, back, pal, other, table) = (0x3000, 0x3010, 0x3100, 0x3110, 0x5000);
+            for (this, c) in [(primary, caps), (back, DDSCAPS_BACKBUFFER)] {
+                put_object(this, Kind::Surface, d3d9::surface(64, 32, fmt::P8, 0, 0, 0));
+                lock().surfaces.insert(
+                    this,
+                    Surf {
+                        refs: 1,
+                        caps: c,
+                        width: 64,
+                        height: 32,
+                        format: fmt::P8,
+                        obj: this,
+                        attached: if this == primary { vec![back] } else { vec![] },
+                        ..Default::default()
+                    },
+                );
+            }
+            lock().primary = primary;
+            let mut entries = [[0u8; 4]; 256];
+            for (i, e) in entries.iter_mut().enumerate() {
+                *e = [i as u8, 0, 0, 0x04];
+            }
+            lock().palettes.insert(pal, entries);
+            lock().palettes.insert(other, entries);
+            assert_eq!(
+                IDirectDrawSurface4::SetPalette(&mut ctx, primary, pal),
+                DD_OK
+            );
+            assert_eq!(lock().screen_palette, pal);
+            assert_eq!(d3d9::lock().palettes[&0][7], [7, 0, 0, 0xff]);
+
+            for s in [primary, back] {
+                d3d9::lock().objects.get_mut(&s).unwrap().dirty = false;
+            }
+            ctx.memory.write::<[u8; 4]>(table, [1, 2, 3, 0]);
+            // Another palette's entries don't touch the screen's colors or its surfaces.
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(&mut ctx, other, 0, 0, 1, table),
+                DD_OK
+            );
+            assert!(!d3d9::lock().objects[&back].dirty);
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(&mut ctx, pal, 0, 0, 1, table),
+                DD_OK
+            );
+            for s in [primary, back] {
+                assert!(d3d9::lock().objects[&s].dirty, "{s:#x} not converted again");
+            }
+            assert_eq!(d3d9::lock().palettes[&0][0], [1, 2, 3, 0xff]);
+        },
+    );
+}

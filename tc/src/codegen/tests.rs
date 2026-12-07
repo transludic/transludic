@@ -203,3 +203,79 @@ fn smsw_pe_by_mode() {
     let dos = gen16_dos(&[0x0f, 0x01, 0xe0]);
     assert!(dos.contains("0x32u16"), "{dos}");
 }
+
+/// Coverage builds: a block that loops on itself (emitted as a Rust `loop`) marks coverage, and
+/// so counts down the bots' preemption budget (runtime::cov_tick), on every iteration, not once
+/// before the loop: a spin on one block must still be preempted.
+#[test]
+fn coverage_mark_inside_a_self_loop() {
+    use crate::{Block, BlockType};
+    use std::collections::HashMap;
+    // 0x1000: inc eax; cmp eax, ecx; jne 0x1000 / 0x1005: ret
+    let code = [0x40u8, 0x39, 0xc8, 0x75, 0xfb, 0xc3];
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let decode = |state: &State, at: usize, len: usize| -> Vec<Instr> {
+        iced_x86::Decoder::with_ip(
+            32,
+            &code[at..at + len],
+            0x1000 + at as u64,
+            iced_x86::DecoderOptions::NONE,
+        )
+        .into_iter()
+        .map(|iced| Instr {
+            ip: state.module.local_addr(iced.ip32()),
+            iced,
+            hint: None,
+        })
+        .collect()
+    };
+    let loop_block = decode(&state, 0, 5);
+    let ret_block = decode(&state, 5, 1);
+    for (addr, instrs) in [(0x1000, loop_block), (0x1005, ret_block)] {
+        state.blocks.insert(
+            addr,
+            Block {
+                name: None,
+                ty: BlockType::Instrs(instrs),
+            },
+        );
+    }
+    let mut part = super::func::partition(&state.blocks, &state.jump_targets, 0x1000, &[]);
+    // The dispatcher form (`match pc`), where a self-looping block is a `loop` of its own: a
+    // chunk of a split function keeps it (structure.rs's labeled loops already mark inside).
+    part.split.insert(0x1000, 0x1000);
+    let mut cg = CodeGen::new(&state, false, true, false);
+    cg.coverage = Some(super::coverage::Coverage::new(
+        part.owner.keys().copied(),
+        &state.blocks,
+    ));
+    let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
+    cg.gen_function(f, &part, &state.blocks, &HashMap::new());
+    let text = &cg.buf;
+    let block = &text[text.find("0x1000 => {").expect(text)..];
+    let mark = block.find("cv(").expect(text);
+    let lp = block.find("loop {").expect(text);
+    assert!(
+        lp < mark,
+        "the coverage mark is outside the block's loop:\n{text}"
+    );
+}
+
+#[test]
+fn fnstsw_top_with_static_stack() {
+    // fnstsw ax with the x87 stack in locals (depth 1): TOP is ctx's entry top less the depth,
+    // not 0 (a real x87 with one value pushed on an empty stack reads TOP = 7).
+    let s = gen32_fpu(&[0xdf, 0xe0], Some(1));
+    assert!(
+        s.contains("ctx.cpu.fpu.cc") && s.contains("wrapping_sub(1)") && s.contains("<< 11"),
+        "{s}"
+    );
+    // Dynamic stack: the runtime's status word, which includes TOP.
+    assert!(gen32_fpu(&[0xdf, 0xe0], None).contains("ctx.cpu.fpu.status()"));
+}

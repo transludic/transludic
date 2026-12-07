@@ -333,9 +333,10 @@ impl MessageQueue {
                     // a view keeps turning).
                     let mut input = state().input.borrow_mut();
                     let to = input.mouse.moved(dx, dy);
+                    // (Wrapping: host motion and positions are i32 the host chose.)
                     let beyond = (
-                        dx - (to.x as i32 - input.mouse.x),
-                        dy - (to.y as i32 - input.mouse.y),
+                        dx.wrapping_sub((to.x as i32).wrapping_sub(input.mouse.x)),
+                        dy.wrapping_sub((to.y as i32).wrapping_sub(input.mouse.y)),
                     );
                     input.motion_beyond(beyond.0, beyond.1);
                     MouseMove(to)
@@ -436,10 +437,10 @@ impl MessageQueue {
                         dinput_reads(x, *DINPUT_ACCEL),
                         dinput_reads(y, *DINPUT_ACCEL),
                     );
-                    let (mut cx, mut cy) = (0, 0);
+                    let (mut cx, mut cy) = (0i32, 0i32);
                     for i in 0..px.len().max(py.len()) {
-                        cx += px.get(i).copied().unwrap_or(0);
-                        cy += py.get(i).copied().unwrap_or(0);
+                        cx = px.get(i).map_or(cx, |&v| cx.saturating_add(v));
+                        cy = py.get(i).map_or(cy, |&v| cy.saturating_add(v));
                         input.move_to(cx, cy);
                         input.mouse.segment();
                     }
@@ -567,15 +568,28 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
         );
         return 0;
     }
-    let ret = if state().windows.borrow().windows.contains_key(&hwnd) {
+    // A thread message (no window) has no procedure to go to: 0 (the yield below still runs).
+    // Wine: dlls/user32/message.c dispatch_message → win32u init_window_call_params (fails for
+    // a handle that isn't a window of this thread, and the message isn't delivered).
+    let wndclass = state()
+        .wndclass
+        .borrow()
+        .as_ref()
+        .map(|c| c.wndproc.clone());
+    let ret = if hwnd == 0 {
+        0
+    } else if state().windows.borrow().windows.contains_key(&hwnd) {
         super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
-    } else {
-        let wndproc = state().wndclass.borrow().as_ref().unwrap().wndproc.clone();
+    } else if let Some(wndproc) = wndclass {
+        // (An unknown window goes to the registered class's procedure, as it did before.)
         // WNDPROC
         ctx.call_guest(
             wndproc,
             &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
         );
+        0
+    } else {
+        log::warn!("DispatchMessage to {hwnd:#x}: no window and no window class: dropped");
         0
     };
     // A message loop that always has a message to dispatch never reaches PeekMessage's own
@@ -610,6 +624,7 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     true
 }
 
+// Wine: dlls/user32/message.c PeekMessageA (win32u NtUserPeekMessage)
 #[win32_derive::dllexport]
 pub fn PeekMessageA(
     ctx: &mut Context,
@@ -639,7 +654,7 @@ pub fn PeekMessageA(
     // THESEUS_PACE_2D: a frame shown since the last look waits for the display's refresh.
     crate::pace::before_peek(ctx);
     if ctx.thread_id == MAIN_THREAD_ID {
-        host::heartbeat(); // (the page's stall check: the message loop goes round)
+        crate::idle::main_heartbeat(); // (the page's stall check: the message loop goes round)
     }
     crate::idle::peek_enter();
     let msg = match peek(ctx) {
@@ -819,6 +834,8 @@ pub fn GetMessageA(
     GetMessageW(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax)
 }
 
+// Wine: dlls/user32/message.c GetMessageW (win32u NtUserGetMessage: WM_TIMER is made when
+// nothing else is pending)
 #[win32_derive::dllexport]
 pub fn GetMessageW(
     ctx: &mut Context,
@@ -836,7 +853,7 @@ pub fn GetMessageW(
         return (msg.message != WM::QUIT as u32) as i32;
     }
     crate::winmm::run_timers(ctx);
-    host::heartbeat(); // (the page's stall check: the message loop goes round)
+    crate::idle::main_heartbeat(); // (the page's stall check: the message loop goes round)
     let msg = get_main_message();
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {

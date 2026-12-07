@@ -7,6 +7,7 @@
 
 import { frameBox } from "./screen.js";
 import { framesShown, pressHeld } from "./frames.js";
+import { readGuest, readWords } from "./guestmem.js";
 
 /** Hold a press for `ms` and two frames shown (frames.ts): the program sees it at any frame rate. */
 const held = (ms: number) => pressHeld(framesShown(), performance.now(), ms);
@@ -18,6 +19,8 @@ export interface RemoteHost {
     mouse(button: 0 | 1 | 2, down: boolean): void;
     key(code: string, down: boolean): void;
     wheel(notches: number): void;
+    /** Relative mouse motion, as under pointer lock (mouse-look). */
+    motion(dx: number, dy: number): void;
   };
   /** The next frame the program shows, as an image. */
   capture(): Promise<Shot>;
@@ -49,6 +52,18 @@ type Command = { id: number } & (
   | { op: "failures" }
   | { op: "audiotap"; from?: number; max?: number }
   | { op: "reload"; search?: string }
+  // A route played as the program's own input (tools/bots/webnav.py): keys and buttons held
+  // across ops, mouse-look motion, waits in the page (a batch of ops plays with page timing,
+  // not the poll's), frames shown since `mark`, guest memory and the harness words.
+  | { op: "keydown"; code: string }
+  | { op: "keyup"; code: string }
+  | { op: "mouse"; button?: 0 | 2; down: boolean }
+  | { op: "look"; dx: number; dy: number }
+  | { op: "wait"; ms: number }
+  | { op: "mark" }
+  | { op: "frames"; n: number; max_ms?: number }
+  | { op: "mem"; addr: number; len: number }
+  | { op: "words" }
 );
 
 const POLL_MS = 400;
@@ -58,6 +73,9 @@ const PRESS_MS = 80;
 const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
 
 export class Remote {
+  /** Frames shown at the last `mark` op. */
+  private mark = 0;
+
   constructor(
     private readonly host: RemoteHost,
     private readonly base: string,
@@ -206,6 +224,32 @@ export class Remote {
       }
       case "reload":
         return; // after the result is posted (run)
+      case "keydown":
+      case "keyup":
+        q.key(c.code, c.op === "keydown");
+        return;
+      case "mouse":
+        q.mouse(c.button ?? 0, c.down);
+        return;
+      case "look":
+        q.motion(c.dx, c.dy);
+        return;
+      case "wait":
+        await sleep(c.ms);
+        return;
+      case "mark":
+        this.mark = framesShown();
+        return this.mark;
+      case "frames": {
+        // Frames shown since the mark (at most max_ms of waiting): what a native bot step counts.
+        const end = performance.now() + (c.max_ms ?? 10000);
+        while (framesShown() < this.mark + c.n && performance.now() < end) await sleep(10);
+        return framesShown() - this.mark;
+      }
+      case "mem":
+        return readGuest(globalThis, c.addr, c.len);
+      case "words":
+        return readWords(globalThis);
     }
   }
 }

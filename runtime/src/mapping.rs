@@ -38,6 +38,11 @@ pub struct Mappings {
     high: u32,
 }
 
+/// The lowest address a mapping placed anywhere gets (once something, the null page, is mapped):
+/// Windows keeps the first 64 KB unallocated, so a "pointer" below it is an ordinal or a
+/// resource ID (IS_INTRESOURCE) and never a real string.
+pub const LOWEST_AUTO: u32 = 0x1_0000;
+
 pub fn round_to_page(size: u32) -> u32 {
     (size + 0x1000 - 1) & !(0x1000 - 1)
 }
@@ -184,8 +189,15 @@ impl Mappings {
                     return i;
                 }
             } else {
-                if space >= new_mapping.size {
-                    new_mapping.addr = prev_end;
+                // Placed anywhere: from LOWEST_AUTO up, as Windows hands out nothing in the
+                // first 64 KB (a pointer there is an ordinal or a resource ID, IS_INTRESOURCE).
+                let start = prev_end.max(LOWEST_AUTO);
+                if mapping
+                    .addr
+                    .checked_sub(start)
+                    .is_some_and(|space| space >= new_mapping.size)
+                {
+                    new_mapping.addr = start;
                     return i;
                 }
             }
@@ -193,8 +205,10 @@ impl Mappings {
         }
         if new_mapping.addr != 0 {
             assert!(new_mapping.addr >= prev_end);
-        } else {
+        } else if self.mappings.is_empty() {
             new_mapping.addr = prev_end;
+        } else {
+            new_mapping.addr = prev_end.max(LOWEST_AUTO);
         }
         if self.limit != 0 && new_mapping.addr as u64 + new_mapping.size as u64 > self.limit as u64
         {
@@ -221,5 +235,31 @@ impl Mappings {
             limit: 0,
             high,
         }
+    }
+}
+
+#[cfg(test)]
+mod lowest_auto_tests {
+    use super::*;
+
+    /// Past the null page and a fixed mapping in the first 64 KB, a mapping placed anywhere
+    /// starts at LOWEST_AUTO, not in the gap below it; a fixed one there still goes where asked.
+    #[test]
+    fn nothing_placed_in_the_first_64k() {
+        let mut m = Mappings::new();
+        let fixed = |desc: &str, addr, size| Mapping {
+            desc: desc.into(),
+            addr,
+            size,
+            section: false,
+        };
+        m.reserve(fixed("null page", 0, 0x1000));
+        m.reserve(fixed("vtables", 0x1000, 0x1000));
+        m.reserve(fixed("image", 0x40_0000, 0x1000));
+        assert_eq!(m.alloc("a".into(), 0x1000), LOWEST_AUTO);
+        assert_eq!(m.alloc("b".into(), 0x1000), LOWEST_AUTO + 0x1000);
+        m.reserve(fixed("low", 0x8000, 0x1000));
+        // Too big for the space below the image: past it.
+        assert_eq!(m.alloc("c".into(), 0x40_0000), 0x40_1000);
     }
 }

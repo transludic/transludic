@@ -26,6 +26,7 @@ import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
+import { DEVICE_WORD, gpuLoss, watchWebGpu } from "./gpuloss.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -197,7 +198,9 @@ class MessageQueue implements PadSink {
       this.touch(() => this.enqueue(new PointerEvent("pointermove", e)));
       this.touch(() => this.enqueue(e));
     };
-    const other = (e: PointerEvent) => {
+    /** `cancelled`: the browser took the touch over (iOS: a system gesture, a scroll), so a
+     * held press is let go but nothing is clicked. */
+    const other = (e: PointerEvent, cancelled = false) => {
       debug(e);
       const touch = e.pointerType !== "mouse";
       if ((touch ? TOUCH_RELATIVE : RELATIVE) && e.type === "pointermove") {
@@ -276,6 +279,11 @@ class MessageQueue implements PadSink {
         this.tap = undefined;
         if (!tap) return;
         clearTimeout(tap.press);
+        if (cancelled) {
+          this.disarm(tap);
+          if (tap.held) this.touch(() => this.touchButton(false), 0);
+          return;
+        }
         // The button is chosen once for the tap, as it lifts: the right one for an armed
         // long-press or in Order mode (a mode button released before the click's own release,
         // a step later, doesn't split it).
@@ -311,7 +319,7 @@ class MessageQueue implements PadSink {
     };
     dom.onpointerup = other;
     dom.onpointermove = other;
-    dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e));
+    dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e), true);
     dom.oncontextmenu = this.discard;
     // The wheel (and two-finger trackpad scrolling) in notches: Deus Ex switches belt items,
     // lists scroll. Pixel deltas add up to a notch every WHEEL_PX.
@@ -662,7 +670,8 @@ class MessageQueue implements PadSink {
       if (e.type === "keydown") this.held.add(e.code);
       else this.held.delete(e.code);
       if (e.code === "Escape") this.lastEscape = performance.now();
-      else if (e.type === "keydown") this.lastOtherKey = performance.now();
+      // (Not a held key's auto-repeat: holding W, Escape would never count as the lock's loss.)
+      else if (e.type === "keydown" && !e.repeat) this.lastOtherKey = performance.now();
       this.enqueue(e);
     };
     window.addEventListener("keydown", key);
@@ -810,11 +819,25 @@ class Host implements exe.WasmHost {
   /** Pauses the program while the page is hidden (lifecycle.ts). */
   pause: Pause | undefined;
 
+  /** Calls from the worker this page has no method for, reported once each. */
+  private unknownCalls = new Set<string>();
+
   onMessage(e: MessageEvent<exe.Msg>) {
     // Paused: the call waits, and the program with it if it waits for the answer.
     if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr)) return;
     const msg = e.data;
     this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
+    if (typeof (this as any)[msg.func] !== "function") {
+      // A call this page doesn't have (a newer worker than the page: a hosted build pairing an
+      // older page with newer wasm): logged once by name; one waited for gets a failure.
+      if (!this.unknownCalls.has(msg.func)) {
+        this.unknownCalls.add(msg.func);
+        console.warn(`the worker called ${msg.func}, which this page doesn't have: ignored`);
+        this.telemetry?.error(`unknown host call: ${msg.func}`);
+      }
+      if (msg.retAddr) this.finishSync(msg.retAddr, SYNC_FAILED);
+      return;
+    }
     let ret;
     try {
       ret = (this as any)[msg.func](...msg.args);
@@ -1057,11 +1080,32 @@ class Host implements exe.WasmHost {
   /** The frame the window shows, at the game's size (globalThis.shownFrame, for test harnesses
    * that wait for a screen or compare scalers). */
   shownFrame = (globalThis as any).shownFrame = (): { w: number; h: number; rgba: Uint8Array | Uint8ClampedArray } | undefined => {
+    if (this.glCanvas) {
+      // GL or WebGPU frames: the canvas reads blank outside the task that drew it, so its frames
+      // are copied as they come once this is asked for (snapShown), the latest returned. (The
+      // presenter, which a program may have made for 2D frames before, shows nothing now.)
+      this.wantShown = true;
+      const c = this.glShown;
+      return c && { w: c.width, h: c.height, rgba: c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data };
+    }
     if (this.presenter) return this.presenter.readShown();
     const s = this.shown;
     if (!s) return undefined;
     return { w: s.width, h: s.height, rgba: s.getContext("2d")!.getImageData(0, 0, s.width, s.height).data };
   };
+
+  /** shownFrame for GL and WebGPU: asked for, and the last frame at the game's size. */
+  private wantShown = false;
+  private glShown: HTMLCanvasElement | undefined;
+  private snapShown() {
+    const src = this.glCanvas!;
+    const [w, h] = gameSize(src);
+    const c = (this.glShown ??= document.createElement("canvas"));
+    if (c.width !== w || c.height !== h) [c.width, c.height] = [w, h];
+    // (?gpupad: the frame is the canvas's top rows.)
+    const rows = this.webgpu?.frameRows() || src.height;
+    c.getContext("2d", { willReadFrequently: true })!.drawImage(src, 0, 0, src.width, rows, 0, 0, w, h);
+  }
 
   /** The surface the window shows, and scratch for scaling it (screen.ts draw2d). */
   private shown: HTMLCanvasElement | undefined;
@@ -1325,6 +1369,8 @@ class Host implements exe.WasmHost {
     const word = new Uint32Array(this.wasmMemory.buffer, addr, 1);
     const words = ((globalThis as any).guestWords ??= {});
     words[name] = () => Atomics.load(word, 0);
+    // d3d9's device state: the page tells the program of a lost GPU device through it.
+    if (name === DEVICE_WORD) gpuLoss().attach(word);
   }
 
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
@@ -1391,6 +1437,20 @@ class Host implements exe.WasmHost {
   /** GL_STATS: frames, and ms spent running their commands. */
   private glStats = { frames: 0, ms: 0, since: performance.now() };
 
+  /** d3d9's WebGPU device: when it's lost (gpuloss.ts watchWebGpu), a new one, and a new player
+   * on the canvas. */
+  watchGpu(device: any, features: string[], log: (text: string) => void) {
+    watchWebGpu(device, features, requestGpu, log, (fresh) => {
+      this.gpuDevice = fresh;
+      if (this.glCanvas && this.webgpu) {
+        this.webgpu = new WebGPUPlayer(this.wasmMemory, this.glCanvas, fresh, (text: string) => {
+          console.error(text);
+          this.console_write(text + "\n");
+        });
+      }
+    });
+  }
+
   /** GL commands from the worker (host/src/wasm.rs run_gl): `len` words at `ptr`, run on the
    * game's canvas. Then the word at `busy` is cleared (and notified): the worker records the next
    * frame meanwhile and waits for this buffer only to start the one after. `frame`: the commands
@@ -1398,6 +1458,13 @@ class Host implements exe.WasmHost {
    * program (and the page shows each frame as soon as it comes). */
   gl_run(ptr: number, len: number, busy: number, frame: number, workerMs?: number): void {
     const flag = new Int32Array(this.wasmMemory.buffer, busy, 1);
+    if (gpuLoss().dropping()) {
+      // Recorded for a lost GPU device (gpuloss.ts): not run (its objects are the lost device's),
+      // nor counted as a frame. The worker goes on at once.
+      Atomics.store(flag, 0, 0);
+      Atomics.notify(flag, 0);
+      return;
+    }
     const start = performance.now();
     let pending: Promise<void> | undefined;
     try {
@@ -1421,7 +1488,7 @@ class Host implements exe.WasmHost {
           console.error(text);
           this.console_write(text + "\n");
         };
-        if (gpu) this.webgpu = new WebGPUPlayer(this.wasmMemory, c, this.gpuDevice, log);
+        if (gpu) this.webgpu = new WebGPUPlayer(this.wasmMemory, c, this.gpuDevice, log, (t) => this.telemetry?.error(t));
         else this.webgl = new WebGL(this.wasmMemory, c, log);
         this.firstFrame?.();
       }
@@ -1430,6 +1497,7 @@ class Host implements exe.WasmHost {
       // Count the GPU's time too, what drawing at a higher resolution (?res) costs: reading a
       // pixel waits for everything drawn before it (finish() didn't wait, in Chrome).
       if (GL_STATS && frame) this.webgl?.gl.readPixels(0, 0, 1, 1, WebGL2RenderingContext.RGBA, WebGL2RenderingContext.UNSIGNED_BYTE, ONE_PIXEL);
+      if (frame && this.wantShown && this.glCanvas) this.snapShown();
       if (frame && this.captures.length && this.glCanvas) {
         const shot = shotOf(this.glCanvas);
         for (const ok of this.captures.splice(0)) ok(shot);
@@ -1965,6 +2033,8 @@ async function main() {
     };
   }
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
+  // Never in a hosted build: HOSTED is a build-time constant, and the hosted bundle doesn't carry
+  // remote.ts at all (it can drive the program and read its memory; hosted_gate_test.mjs).
   if (!HOSTED && params.has("remote")) new Remote(host, "./__remote");
   // Safari ignores user-scalable=no: a pinch or double tap can still zoom the page and leave
   // part of the game off screen. Its own gesture events can be cancelled.
@@ -2013,6 +2083,13 @@ async function main() {
   // is made now: the worker records commands without asking the page. With it, the WebGL probe below
   // is skipped (no throwaway context; in headless Chrome a failed WebGL context restarted the GPU
   // process, which lost the device).
+  // A device made at the check above, before the start tap, may have been lost meanwhile (a GPU
+  // process restart, the tab in the background): asked for again (d3d9 falls back to WebGL 2
+  // without one).
+  if (gpu?.lost) {
+    gpuLog("WebGPU: the device made at the start was lost: asking again");
+    gpu = await requestGpu(gpuLog);
+  }
   if (program.webgpu) {
     if (!gpuAsked) gpu = await requestGpu((t) => console.warn(t));
     gpuAsked = true;
@@ -2030,6 +2107,7 @@ async function main() {
     if (gpu) {
       host.gpuDevice = gpu.device;
       env.push(["THESEUS_D3D9_BACKEND", "webgpu"], ["THESEUS_WEBGPU_FEATURES", gpu.features.join(",")]);
+      host.watchGpu(gpu.device, gpu.features, gpuLog);
     } else {
       env.push(["THESEUS_D3D9_BACKEND", "gl"]);
     }

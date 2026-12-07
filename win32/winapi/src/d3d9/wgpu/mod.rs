@@ -1949,6 +1949,20 @@ impl Backend for WebGpu {
         }
     }
 
+    /// The page's new device has none of the old one's objects (web/gpuloss.ts made a new player
+    /// for it): a new recorder, numbering them from the start, and every texture and buffer
+    /// filled from its guest copy when it's made again.
+    fn recreate(thread: u32, width: u32, height: u32) {
+        if let Ok(mut g) = GPU.lock() {
+            g.take();
+        }
+        Self::init(thread, width, height);
+    }
+
+    fn wait_idle() {
+        crate::webgpu::rec::wait_idle();
+    }
+
     fn forget(this: u32) {
         with(|g| {
             if let Some((h, _)) = g.buffers.remove(&this) {

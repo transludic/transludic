@@ -499,3 +499,107 @@ fn reset_adds_auto_depth() {
         assert_eq!(st.auto_depth, ds);
     });
 }
+
+/// A lost device (the page lost the GPU: DEVICE_STATE), as Wine's d3d9 tests/device.c
+/// test_lost_device sees it: lost, TestCooperativeLevel and Present answer D3DERR_DEVICELOST and
+/// Reset fails with it, leaving the device as it was; once the page has a new device,
+/// TestCooperativeLevel answers D3DERR_DEVICENOTRESET while Present still answers
+/// D3DERR_DEVICELOST; Reset then succeeds and everything answers D3D_OK again.
+#[test]
+fn lost_device_until_reset() {
+    in_own_process(concat!(module_path!(), "::lost_device_until_reset"), || {
+        use std::sync::atomic::Ordering;
+        let mut ctx = context();
+        let (bb, ds, sc, level) = (0x9000_0001, 0x9000_0002, 0x9000_0003, 0x9000_0004);
+        {
+            let mut st = lock();
+            st.objects.insert(
+                bb,
+                surface(
+                    640,
+                    480,
+                    D3DFMT_X8R8G8B8,
+                    D3DUSAGE_RENDERTARGET,
+                    D3DPOOL_DEFAULT,
+                    0,
+                ),
+            );
+            st.objects.insert(
+                ds,
+                surface(
+                    640,
+                    480,
+                    D3DFMT_D24S8,
+                    D3DUSAGE_DEPTHSTENCIL,
+                    D3DPOOL_DEFAULT,
+                    0,
+                ),
+            );
+            st.objects.insert(
+                sc,
+                Object {
+                    kind: Some(Kind::SwapChain),
+                    children: vec![bb],
+                    ..Default::default()
+                },
+            );
+            // A managed level whose copy was freed (THESEUS_D3D9_COPIES=drop).
+            let mut l = surface(64, 64, D3DFMT_A8R8G8B8, 0, 1, 0);
+            l.dropped = true;
+            st.objects.insert(level, l);
+            st.backbuffer = bb;
+            st.auto_depth = ds;
+        }
+        let pp_at = 0x3000;
+        let mut pp = [0u32; 14];
+        (pp[0], pp[1], pp[2], pp[8]) = (640, 480, D3DFMT_X8R8G8B8, 1);
+        (pp[9], pp[10]) = (1, D3DFMT_D24S8);
+        ctx.memory.write(pp_at, pp);
+        let present = |ctx: &mut Context| IDirect3DDevice9::Present(ctx, 0, 0, 0, 0, 0);
+        let chain_present =
+            |ctx: &mut Context| IDirect3DSwapChain9::Present(ctx, sc, 0, 0, 0, 0, 0);
+        assert_eq!(IDirect3DDevice9::TestCooperativeLevel(&mut ctx, 0), S_OK);
+
+        DEVICE_STATE.store(DEVICE_LOST, Ordering::Release);
+        assert_eq!(
+            IDirect3DDevice9::TestCooperativeLevel(&mut ctx, 0),
+            D3DERR_DEVICELOST
+        );
+        assert_eq!(present(&mut ctx), D3DERR_DEVICELOST);
+        assert_eq!(chain_present(&mut ctx), D3DERR_DEVICELOST);
+        let before = lock().present_params;
+        ctx.memory.write(pp_at, [800u32, 600]);
+        assert_eq!(
+            IDirect3DDevice9::Reset(&mut ctx, 0, pp_at),
+            D3DERR_DEVICELOST
+        );
+        assert_eq!(
+            lock().present_params,
+            before,
+            "a lost Reset changed the device"
+        );
+        assert_eq!(DEVICE_STATE.load(Ordering::Acquire), DEVICE_LOST);
+
+        DEVICE_STATE.store(DEVICE_NOT_RESET, Ordering::Release);
+        assert_eq!(
+            IDirect3DDevice9::TestCooperativeLevel(&mut ctx, 0),
+            D3DERR_DEVICENOTRESET
+        );
+        assert_eq!(present(&mut ctx), D3DERR_DEVICELOST);
+        assert_eq!(chain_present(&mut ctx), D3DERR_DEVICELOST);
+        assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
+        assert_eq!(DEVICE_STATE.load(Ordering::Acquire), DEVICE_OK);
+        assert_eq!(IDirect3DDevice9::TestCooperativeLevel(&mut ctx, 0), S_OK);
+        {
+            let st = lock();
+            assert_eq!((st.present_params[0], st.present_params[1]), (800, 600));
+            assert!(
+                !st.objects[&level].dropped,
+                "a freed level is told apart once"
+            );
+        }
+        // Reset on a device that wasn't lost leaves it so.
+        assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
+        assert_eq!(DEVICE_STATE.load(Ordering::Acquire), DEVICE_OK);
+    });
+}

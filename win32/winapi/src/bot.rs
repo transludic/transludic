@@ -70,7 +70,12 @@ pub fn draws_skipped() -> bool {
 fn update_skip(frames_left: u32, shot: bool) {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var("THESEUS_BOT_DRAWS").as_deref() == Ok("all"));
-    SKIP_DRAWS.store(!all && frames_left > 2 && !shot, Ordering::Relaxed);
+    // A scripted wait for a pixel (until/tapuntil) looks at frames the step doesn't end with.
+    let probing = crate::user32::script::pixel_wanted().is_some();
+    SKIP_DRAWS.store(
+        !all && frames_left > 2 && !shot && !probing,
+        Ordering::Relaxed,
+    );
 }
 
 struct Bot {
@@ -689,14 +694,14 @@ pub fn init() {
     *BOT.lock().unwrap() = Some(bot);
 }
 
-/// Whether the frame being presented is wanted (`frame` will be given its pixels).
+/// Whether the frame being presented is wanted (`frame` will be given its pixels): the step's
+/// last, which `shot` writes too.
 pub fn wants_frame() -> bool {
     if !on() {
         return false;
     }
     let g = BOT.lock().unwrap();
-    g.as_ref()
-        .is_some_and(|b| b.frames_left <= 1 || b.shot.is_some())
+    g.as_ref().is_some_and(|b| b.frames_left <= 1)
 }
 
 /// Each presented frame (user32 dump_frame), with its RGBA pixels if `wants_frame` said so.
@@ -718,8 +723,11 @@ pub fn frame(width: u32, height: u32, rgba: Option<&[u8]>) {
     if let Some(px) = rgba {
         bot.obs = downscale(px, width as usize, height as usize);
         bot.obs_fresh = true;
-        if let Some(path) = bot.shot.take() {
-            write_ppm(&path, px, width, height);
+        // The step's last frame (a step that stalls before it keeps the shot for a later one).
+        if bot.frames_left <= 1 {
+            if let Some(path) = bot.shot.take() {
+                write_ppm(&path, px, width, height);
+            }
         }
     }
     bot.frames_run += 1;
@@ -771,13 +779,14 @@ pub fn note_stub(what: &'static str) {
 }
 
 /// A failure crash.rs reports (its JSON): sent as is, then the process ends (another thread's
-/// panic would leave the program running without it). The program's own error box ("fatal")
-/// is only an event: it may not be.
+/// panic would leave the program running without it). Those the program goes on from are only
+/// events: its own error box ("fatal"; it may not end), and a heap out of memory ("oom",
+/// kernel32 heap.rs: HeapAlloc returns NULL and the program may cope).
 pub fn failure(kind: &str, json: &str) {
     if !on() {
         return;
     }
-    if kind == "fatal" {
+    if matches!(kind, "fatal" | "oom") {
         event(json.to_string());
         return;
     }
@@ -883,4 +892,181 @@ fn write_ppm(path: &str, px: &[u8], w: u32, h: u32) {
         out.extend_from_slice(&p[..3]);
     }
     let _ = std::fs::write(path, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_util::in_own_process;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The controller's end of the bot's socket.
+    struct Ctl {
+        w: UnixStream,
+        r: BufReader<UnixStream>,
+    }
+
+    impl Ctl {
+        fn send(&mut self, cmd: &str) {
+            self.w.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+        }
+
+        /// A reply's JSON line (its binary part is read and dropped).
+        fn read(&mut self) -> String {
+            let mut line = String::new();
+            self.r.read_line(&mut line).unwrap();
+            let bin = line
+                .split("\"bin\":")
+                .nth(1)
+                .map(|t| t.split(|c: char| !c.is_ascii_digit()).next().unwrap())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0usize);
+            let mut skip = vec![0; bin];
+            self.r.read_exact(&mut skip).unwrap();
+            line
+        }
+    }
+
+    /// For a test in its own process: the virtual clock, a watchdog, and a controller thread
+    /// running `script` once the bot (`super::init`, the test's to call) said hello.
+    fn controller<T: Send + 'static>(
+        script: impl FnOnce(Ctl) -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            eprintln!("the test timed out");
+            std::process::exit(3);
+        });
+        let name = format!("theseus-bot-test-{}", std::process::id());
+        unsafe {
+            std::env::set_var("THESEUS_VCLOCK", "1");
+            std::env::set_var("THESEUS_BOT", format!("@{name}"));
+        }
+        use std::os::linux::net::SocketAddrExt;
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut ctl = Ctl {
+                w: s.try_clone().unwrap(),
+                r: BufReader::new(s),
+            };
+            let hello = ctl.read();
+            assert!(hello.contains("\"hello\""), "{hello}");
+            script(ctl)
+        })
+    }
+
+    /// `shot` writes the step's last frame, not its first.
+    #[test]
+    fn shot_is_the_last_frame() {
+        in_own_process("bot::tests::shot_is_the_last_frame", || {
+            let path = std::env::temp_dir().join(format!("bot-shot-{}.ppm", std::process::id()));
+            let p = path.to_str().unwrap().to_string();
+            let controller = controller(move |mut ctl| {
+                ctl.send(&format!("shot {p}"));
+                ctl.read();
+                ctl.send("step 3 5000");
+                let report = ctl.read();
+                let ppm = std::fs::read(&p).unwrap_or_default();
+                let _ = std::fs::remove_file(&p);
+                ctl.send("step 100 5000");
+                (report, ppm, ctl)
+            });
+            super::init();
+            let (w, h) = (4u32, 2u32);
+            for shade in 1..=3u8 {
+                let px = vec![shade; (w * h * 4) as usize];
+                if super::wants_frame() {
+                    super::frame(w, h, Some(&px));
+                } else {
+                    super::frame(w, h, None);
+                }
+            }
+            let (report, ppm, _ctl) = controller.join().unwrap();
+            assert!(report.contains("\"frames\":3"), "{report}");
+            assert_eq!(ppm.last(), Some(&3), "the shot isn't the step's last frame");
+        });
+    }
+
+    /// A bot step's scripted wait for a pixel (until) completes: the frames are probed.
+    #[test]
+    fn until_sees_the_pixel() {
+        in_own_process("bot::tests::until_sees_the_pixel", || {
+            let controller = controller(|mut ctl| {
+                ctl.send("step 10 5000 until:1,0,030303");
+                ctl
+            });
+            super::init();
+            let _ctl = controller.join().unwrap();
+            let (w, h) = (4u32, 2u32);
+            for shade in 1..=6u8 {
+                crate::user32::script::due_events();
+                crate::user32::dump_frame(w, h, || {
+                    Some(std::borrow::Cow::Owned(vec![shade; (w * h * 4) as usize]))
+                });
+            }
+            crate::user32::script::due_events();
+            assert_eq!(
+                crate::user32::script::pixel_wanted(),
+                None,
+                "the until step never saw its pixel"
+            );
+        });
+    }
+
+    /// A heap out of memory ("oom") is reported, and the program goes on: HeapAlloc returned
+    /// NULL, which it may cope with.
+    #[test]
+    fn oom_is_an_event() {
+        in_own_process("bot::tests::oom_is_an_event", || {
+            let controller = controller(|mut ctl| {
+                ctl.send("step 1 5000");
+                let report = ctl.read();
+                ctl.send("step 100 5000");
+                (report, ctl)
+            });
+            super::init();
+            super::failure("oom", "{\"kind\":\"oom\",\"msg\":\"test\"}");
+            super::frame(4, 2, None);
+            let (report, _ctl) = controller.join().unwrap();
+            assert!(report.contains("\"kind\":\"oom\""), "{report}");
+        });
+    }
+
+    /// Every thread waits for good (a deadlock in WaitForSingleObject): the step still ends at
+    /// its virtual time limit, with a report (a stall).
+    #[test]
+    fn deadlock_ends_the_step() {
+        in_own_process("bot::tests::deadlock_ends_the_step", || {
+            static RELEASE: AtomicBool = AtomicBool::new(false);
+            let controller = controller(|mut ctl| {
+                ctl.send("step 1 50");
+                let report = ctl.read();
+                // Let the waits end, and the program run on.
+                RELEASE.store(true, Ordering::SeqCst);
+                ctl.send("step 1 5000");
+                (report, ctl)
+            });
+            super::init();
+            let ticket = crate::gil::thread_created();
+            let wait = || {
+                crate::gil::wait_until(
+                    None,
+                    || RELEASE.load(Ordering::SeqCst).then_some(()),
+                    || None,
+                );
+            };
+            let t = std::thread::spawn(move || crate::gil::thread_body(ticket, wait));
+            wait();
+            let (report, _ctl) = controller.join().unwrap();
+            while !t.is_finished() {
+                crate::gil::yield_now();
+            }
+            t.join().unwrap();
+            assert!(report.contains("\"type\":\"step\""), "{report}");
+            assert!(report.contains("\"stall\":true"), "{report}");
+        });
+    }
 }

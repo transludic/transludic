@@ -167,6 +167,52 @@ fn get_message_gets_wm_timer() {
     );
 }
 
+/// DispatchMessage of a thread message (hwnd 0, as PostThreadMessage queues), with no window
+/// class registered: nothing to call, 0 (it panicked unwrapping the missing class).
+#[test]
+fn dispatch_thread_message() {
+    in_own_process(concat!(module_path!(), "::dispatch_thread_message"), || {
+        use crate::user32::DispatchMessageW;
+        let mut ctx = context();
+        let msg_at = 0x2000;
+        ctx.memory
+            .write::<[u32; 7]>(msg_at, [0, 0x400, 1, 2, 0, 0, 0]);
+        assert_eq!(DispatchMessageW(&mut ctx, crate::Ptr::new(msg_at)), 0);
+    });
+}
+
+/// Host mouse motion at the i32 extremes: the motion beyond the window's edge is computed
+/// wrapping, not overflowing.
+#[test]
+fn extreme_mouse_motion() {
+    in_own_process(concat!(module_path!(), "::extreme_mouse_motion"), || {
+        let _ctx = context();
+        window(640, 480);
+        let mut queue = crate::user32::state().message_queue.borrow_mut();
+        for (dx, dy) in [(i32::MAX, i32::MIN), (i32::MIN, i32::MAX), (1, -1)] {
+            queue.enqueue_message(host::Message::MouseMotion(dx, dy));
+        }
+        queue.messages.clear();
+    });
+}
+
+/// While the screen and the desktop are two sizes, asking for the screen's size records the
+/// divergence in the faked-feature registry (and never silently).
+#[test]
+fn screen_desktop_split_is_faked() {
+    in_own_process(
+        concat!(module_path!(), "::screen_desktop_split_is_faked"),
+        || {
+            let mut ctx = context();
+            crate::user32::GetSystemMetrics(&mut ctx, 0);
+            let snap = crate::faked::snapshot_json();
+            if crate::user32::screen() != crate::user32::DESKTOP_SIZE {
+                assert!(snap.contains("SM_CXSCREEN"), "{snap}");
+            }
+        },
+    );
+}
+
 /// CharNextA (Wine: dlls/kernelbase/string.c CharNextExA): one byte on in a single-byte code
 /// page, and never past the terminator.
 #[test]

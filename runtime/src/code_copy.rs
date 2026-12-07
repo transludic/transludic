@@ -6,7 +6,10 @@
 //! function, and dispatch runs the original in place of the copy.
 //!
 //! That is only right while the copy is byte-identical to its source: position-independent
-//! code with no patched-in constants. The first call into a copy checks this.
+//! code with no patched-in constants. The first call into a copy checks this. A copy the
+//! program patched after copying it (Galaxy's non-MMX mixer gets its tables' addresses written
+//! into about 70 places) is run by the interpreter instead: its range becomes interpretable
+//! code, and the interpreter decodes the bytes actually there.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -17,6 +20,8 @@ struct CodeCopy {
     len: u32,
     src: u32,
     checked: bool,
+    /// Differs from its source: not run as the source's translation.
+    patched: bool,
 }
 
 static COPIES: Mutex<Vec<CodeCopy>> = Mutex::new(Vec::new());
@@ -70,6 +75,7 @@ pub(crate) fn record(dst: u32, len: u32, src: u32) {
         len,
         src,
         checked: false,
+        patched: false,
     });
 }
 
@@ -81,15 +87,25 @@ impl Context {
         if !c.checked {
             let len = c.len as usize;
             if self.memory[c.dst..][..len] != self.memory[c.src..][..len] {
-                panic!(
-                    "code copied from {:#x} to {:#x} was modified after the copy; \
-                     the translation of the original doesn't match it",
-                    c.src, c.dst
+                // Patched after the copy: the original's translation doesn't match it. Leave it
+                // to the interpreter, which runs the bytes at the copy (without the interpreter,
+                // dispatch fails on it as unknown code).
+                log::warn!(
+                    "code copied from {:#x} to {:#x} ({} bytes) was modified after the copy: \
+                     interpreting the copy",
+                    c.src,
+                    c.dst,
+                    c.len
                 );
+                c.patched = true;
+                crate::interp::add_code_range(c.dst, c.dst.wrapping_add(c.len), false);
             }
             c.checked = true;
         }
-        Some(c.src + (pc - c.dst))
+        if c.patched {
+            return None;
+        }
+        Some(c.src.wrapping_add(pc.wrapping_sub(c.dst)))
     }
 
     /// `rep movs` copying `len` bytes from `src` to `dst`: record the copy if `src` is the

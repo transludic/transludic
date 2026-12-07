@@ -1394,12 +1394,14 @@ impl<'a> CodeGen<'a> {
             (format!("{addr:#x} => {{"), "}")
         };
         self.line(open);
+        if self_loop {
+            self.line("loop {");
+        }
+        // Inside a self-loop's `loop`: the mark also counts the bots' preemption budget down
+        // (coverage.rs), which a spin on this one block must reach on every iteration.
         if let Some(cov) = &self.coverage {
             let mark = cov.mark(addr);
             self.line(mark);
-        }
-        if self_loop {
-            self.line("loop {");
         }
         if self.module.is_flat_dos() && self.is_loop_head(f, part, blocks, addr) {
             // Flat DOS programs busy-wait on what their interrupt handlers change (the timer

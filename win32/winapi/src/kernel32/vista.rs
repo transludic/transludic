@@ -568,15 +568,21 @@ static SHARED: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
 const SHARED_DESC: &str = "shared memory";
 
+fn shared() -> std::sync::MutexGuard<'static, Vec<(u32, u32, u32)>> {
+    SHARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether shared memory `e` (address, size, holds) holds `addr`.
+fn holds(e: &(u32, u32, u32), addr: u32) -> bool {
+    addr >= e.0 && addr.wrapping_sub(e.0) < e.1
+}
+
 /// Take a hold on the shared memory holding `addr`.
 fn shared_hold(addr: u32) {
-    if let Some(e) = SHARED
-        .lock()
-        .unwrap()
-        .iter_mut()
-        .find(|e| (e.0..e.0 + e.1).contains(&addr))
-    {
-        e.2 += 1;
+    if let Some(e) = shared().iter_mut().find(|e| holds(e, addr)) {
+        e.2 = e.2.saturating_add(1);
     }
 }
 
@@ -584,12 +590,21 @@ fn shared_hold(addr: u32) {
 /// false if no shared memory holds it.
 pub(super) fn shared_release(addr: u32) -> bool {
     let freed = {
-        let mut shared = SHARED.lock().unwrap();
-        let Some(i) = shared.iter().position(|e| (e.0..e.0 + e.1).contains(&addr)) else {
+        let mut shared = shared();
+        let Some(i) = shared.iter().position(|e| holds(e, addr)) else {
             return false;
         };
-        shared[i].2 -= 1;
-        (shared[i].2 == 0).then(|| shared.remove(i).0)
+        let left = shared.get_mut(i).map_or(0, |e| {
+            e.2 = e.2.saturating_sub(1);
+            e.2
+        });
+        if left != 0 {
+            None
+        } else {
+            let base = shared.get(i).map(|e| e.0);
+            shared.retain(|e| !holds(e, addr));
+            base
+        }
     };
     if let Some(base) = freed {
         super::state::mappings().remove(base, SHARED_DESC);
@@ -605,6 +620,9 @@ fn room_for(size: u64) -> bool {
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
+// Wine: dlls/kernel32/sync.c CreateFileMappingA (kernelbase CreateFileMappingW: a name that
+// exists is the same section, ERROR_ALREADY_EXISTS; a paging-file mapping of size 0 is
+// ERROR_INVALID_PARAMETER)
 #[win32_derive::dllexport]
 pub fn CreateFileMappingA(
     ctx: &mut Context,
@@ -629,7 +647,7 @@ pub fn CreateFileMappingA(
             let mut k = lock();
             if let Some(&h) = k.names.get(name) {
                 if let Some(Object::FileMapping(m)) = k.objects.get_mut(h) {
-                    m.refs += 1;
+                    m.refs = m.refs.saturating_add(1);
                     drop(k);
                     set_last_error(ERROR_ALREADY_EXISTS);
                     return h;
@@ -643,10 +661,7 @@ pub fn CreateFileMappingA(
         }
         let addr = super::state::mappings().alloc(SHARED_DESC.into(), size);
         ctx.memory[addr..][..size as usize].fill(0);
-        SHARED
-            .lock()
-            .unwrap()
-            .push((addr, runtime::round_to_page(size), 1));
+        shared().push((addr, runtime::round_to_page(size), 1));
         log::debug!("CreateFileMappingA: shared memory {name:?} ({size:#x} bytes) at {addr:#x}");
         let mut k = lock();
         let h = k.objects.add(Object::FileMapping(FileMapping {
@@ -791,6 +806,9 @@ mod tests {
             concat!(module_path!(), "::shared_memory_named_and_freed"),
             || {
                 let mut ctx = context();
+                // Room above the first 64 KB, where mappings go (runtime LOWEST_AUTO).
+                ctx.memory = runtime::Memory::leak_new(0x4_0000);
+                ctx.memory.null_page = false;
                 crate::kernel32::init_state(0, 0..0);
                 {
                     let mut m = super::super::state::mappings();

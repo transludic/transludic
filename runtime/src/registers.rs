@@ -577,3 +577,32 @@ impl Regs64 {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Regs;
+
+    /// `mov ax, m16; mov al, m8` with eax known zero above ax (`xor eax, eax` first, as in
+    /// StarCraft's 0x41ba20): LLVM 21's X86FixupBWInsts pass rewrote the byte load into al as
+    /// `movzx eax, byte ptr [..]`, losing ah, unless .cargo/config.toml turns it off
+    /// (-fixup-byte-word-insts=false). The pattern needs optimization: run with --release.
+    #[test]
+    fn byte_load_into_al_keeps_ah() {
+        #[inline(never)]
+        fn f(r: &mut Regs, mem: &[u8]) {
+            r.eax = 0;
+            let p = mem.as_ptr();
+            // SAFETY: both reads are within `mem` (its index 0x107 at most).
+            r.set_ax(unsafe { std::ptr::read_unaligned(p as *const u16) });
+            r.set_al(unsafe { std::ptr::read_unaligned(p.add(r.eax as usize + 2)) });
+        }
+        let mut mem = vec![0u8; 0x200];
+        mem[0] = 5;
+        mem[1] = 1;
+        mem[0x107] = 9;
+        let mut r = Regs::default();
+        r.eax = 7;
+        f(&mut r, std::hint::black_box(&mem));
+        assert_eq!(r.eax, 0x109);
+    }
+}

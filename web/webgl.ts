@@ -8,6 +8,7 @@
  * bytes, padded to a word. */
 import { setGameSize } from "./screen.js";
 import { GlJournal } from "./gljournal.js";
+import { gpuLoss } from "./gpuloss.js";
 
 /** Time texture uploads (?env.THESEUS_GL_STATS): performance.now() around each. */
 const TEX_STATS = new URLSearchParams(location.search).has("env.THESEUS_GL_STATS");
@@ -179,13 +180,22 @@ export class WebGL {
     if (GL_PROF.size) log(`WebGL: glprof ${[...GL_PROF].join(",")}`);
     // A lost context (a GPU reset, the browser reclaiming memory) comes back if the page asks
     // (preventDefault), with no objects: the journal (gljournal.ts) makes them again as the
-    // program left them. Meanwhile commands run on the lost context do nothing.
+    // program left them. Meanwhile commands run on the lost context do nothing. Without a
+    // journal (a Direct3D 9 or core-profile program, or too many textures) the program makes them
+    // again itself, told through Direct3D 9's lost device, or the page reloads (gpuloss.ts).
     canvas.addEventListener("webglcontextlost", (e) => {
       e.preventDefault();
-      log(`WebGL: context lost${this.journal ? "" : " (it can't be restored: the page has no copy of the textures)"}`);
+      log(`WebGL: context lost${this.journal ? "" : " (no journal: the program makes its objects again, or the page reloads)"}`);
+      if (!this.journal) void gpuLoss().lost("WebGL context", () => new Promise<boolean>((ok) => (this.restored = ok)));
     });
     canvas.addEventListener("webglcontextrestored", () => {
-      if (!this.journal) return log("WebGL: context restored, but the textures are gone: reload the page");
+      if (!this.journal) {
+        this.forget();
+        log("WebGL: context restored: the program's objects are made again by the program");
+        this.restored?.(true);
+        this.restored = undefined;
+        return;
+      }
       const start = performance.now();
       const words = this.journal.replay();
       this.replaying = true;
@@ -211,6 +221,17 @@ export class WebGL {
       });
   /** Running the journal: not recorded again. */
   private replaying = false;
+  /** Waiting for the context back (gpuloss.ts's `recreate`). */
+  private restored: ((ok: boolean) => void) | undefined;
+
+  /** The context came back with no objects: the handles the worker gave out stand for nothing
+   * now (a program that rebuilds numbers its objects from the start again). Commands still
+   * naming an old one get null, never another context's object. */
+  private forget() {
+    this.objs.length = 1;
+    this.scissor = false;
+    this.classes?.bound.clear();
+  }
 
   private countTex(bytes: number, t0: number, compressed = false) {
     const st = this.texStats!;
@@ -647,7 +668,7 @@ export class WebGL {
           // uploads them as blocks; enabling it here makes the formats valid on this context).
           if (gl.getExtension("WEBGL_compressed_texture_s3tc")) this.log("WebGL: S3TC enabled on the game's context");
           if (this.journal) {
-            this.log("WebGL: a core-profile (OpenGL 4.6) program: a lost context can't be restored");
+            this.log("WebGL: a core-profile (OpenGL 4.6) program: no journal (a lost context: the program rebuilds, or the page reloads)");
             this.journal = undefined;
           }
           break;

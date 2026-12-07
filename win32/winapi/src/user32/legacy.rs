@@ -21,15 +21,17 @@ pub fn IsRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
         .is_none_or(|r| r.right <= r.left || r.bottom <= r.top)
 }
 
+// Wine: dlls/user32/uitools.c InflateRect (FALSE for a NULL rect; 32-bit arithmetic)
 #[win32_derive::dllexport]
 pub fn InflateRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool {
     let Some(mut r) = lprc.read(&ctx.memory) else {
         return false;
     };
-    r.left -= dx;
-    r.right += dx;
-    r.top -= dy;
-    r.bottom += dy;
+    // Wrapping, as Windows' 32-bit arithmetic (Wine's InflateRect).
+    r.left = r.left.wrapping_sub(dx);
+    r.right = r.right.wrapping_add(dx);
+    r.top = r.top.wrapping_sub(dy);
+    r.bottom = r.bottom.wrapping_add(dy);
     lprc.write(&mut ctx.memory, r).is_some()
 }
 
@@ -44,6 +46,7 @@ pub fn EqualRect(ctx: &mut Context, lprc1: Ptr<RECT>, lprc2: Ptr<RECT>) -> bool 
 }
 
 /// CharUpperA: one character (high word zero) or a string in place.
+// Wine: dlls/kernelbase/string.c CharUpperA
 #[win32_derive::dllexport]
 pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
     if lpsz >> 16 == 0 {
@@ -56,7 +59,9 @@ pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
             break;
         }
         ctx.memory.write::<u8>(p, c.to_ascii_uppercase());
-        p += 1;
+        // A string running to the top of the address space ends there.
+        let Some(next) = p.checked_add(1) else { break };
+        p = next;
     }
     lpsz
 }
@@ -74,6 +79,8 @@ pub fn CharNextA(ctx: &mut Context, lpsz: u32) -> u32 {
 }
 
 /// Hooks are accepted and never called (id Tech 4's win_notaskkeys low-level keyboard hook).
+// Wine: dlls/user32/hook.c SetWindowsHookExA (hooks are installed and called there; here never
+// called: faked)
 #[win32_derive::dllexport]
 pub fn SetWindowsHookExA(
     _ctx: &mut Context,
@@ -83,7 +90,12 @@ pub fn SetWindowsHookExA(
     _dwThreadId: u32,
 ) -> u32 {
     log::info!("SetWindowsHookExA({idHook}): accepted, not called");
-    0x4800 + idHook as u32 + 2
+    crate::faked::faked!(
+        "user32",
+        "SetWindowsHookExA: the hook is accepted and never called"
+    );
+    // A handle per hook type (WH_MIN is -1): never 0, which would be a failure.
+    0x4802u32.wrapping_add(idHook as u32).max(1)
 }
 
 #[win32_derive::dllexport]
@@ -134,4 +146,39 @@ pub fn GetSysColorBrush(ctx: &mut Context, nIndex: i32) -> u32 {
 #[win32_derive::dllexport]
 pub fn RegisterClipboardFormatA(ctx: &mut Context, lpszFormat: u32) -> u32 {
     crate::kernel32::GlobalAddAtomA(ctx, lpszFormat) as u32
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    /// InflateRect by amounts that overflow wraps as Windows' 32-bit arithmetic; CharUpperA of a
+    /// string at the top of the address space stops there; SetWindowsHookExA of any hook type
+    /// returns a handle that isn't 0.
+    #[test]
+    fn rects_strings_hooks_at_edges() {
+        let mut ctx = crate::test_util::context();
+        let r = Ptr::<RECT>::new(0x2000);
+        r.write(
+            &mut ctx.memory,
+            RECT {
+                left: i32::MIN,
+                top: i32::MIN,
+                right: i32::MAX,
+                bottom: i32::MAX,
+            },
+        );
+        assert!(InflateRect(&mut ctx, Ptr::new(0x2000), i32::MAX, i32::MIN));
+        let r = r.read(&ctx.memory).unwrap();
+        assert_eq!(r.left, i32::MIN.wrapping_sub(i32::MAX));
+        assert_eq!(r.bottom, i32::MAX.wrapping_add(i32::MIN));
+        // A character (high word zero), and a string whose last byte is at 4 GB - 1.
+        assert_eq!(CharUpperA(&mut ctx, b'q' as u32), b'Q' as u32);
+        ctx.memory.write::<u8>(u32::MAX, b'z');
+        assert_eq!(CharUpperA(&mut ctx, u32::MAX), u32::MAX);
+        assert_eq!(ctx.memory.read::<u8>(u32::MAX), b'Z');
+        for id in [i32::MIN, -0x4802, -1, 0, 14, i32::MAX] {
+            assert_ne!(SetWindowsHookExA(&mut ctx, id, 0, 0, 0), 0, "{id}");
+        }
+    }
 }

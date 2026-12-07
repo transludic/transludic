@@ -517,6 +517,30 @@ fn no_hand_over_with_df_set() {
     assert_eq!(&ctx.memory[DATA + 0x10..][..4], &[1, 2, 3, 4]);
 }
 
+/// Code the program copied out of a translated function and then patched (Galaxy's non-MMX
+/// mixer): a call into it interprets the bytes at the copy instead of running the original's
+/// translation, and doesn't fail. An unpatched copy still runs the translation.
+#[test]
+fn patched_code_copy() {
+    let _serial = serial();
+    // TAIL2 (`mov edx, 9; ret`, translated as tail2) copied twice; the second copy patched to
+    // `mov edx, 5`.
+    for (dst, patch, edx) in [(0x40000u32, None, 9), (0x40100, Some(5u32), 5)] {
+        // mov eax, dst; call eax; ret
+        let mut code = vec![0xb8];
+        code.extend_from_slice(&dst.to_le_bytes());
+        code.extend_from_slice(&[0xff, 0xd0, 0xc3]);
+        let mut ctx = context(&code);
+        ctx.memory[dst..][..TAIL2.len()].copy_from_slice(TAIL2);
+        crate::code_copy::record(dst, TAIL2.len() as u32, 0x20100);
+        if let Some(v) = patch {
+            ctx.memory.write::<u32>(dst + 1, v);
+        }
+        run_code(&mut ctx);
+        assert_eq!(ctx.cpu.regs.edx, edx, "{dst:#x}");
+    }
+}
+
 /// tzcnt: trailing zeros; the operand's width (CF set) for a 0 source; a 16-bit destination
 /// keeps the register's upper half.
 #[test]

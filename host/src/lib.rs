@@ -110,6 +110,25 @@ pub fn note_cursor(x: i32, y: i32) {
     }
 }
 
+/// Where the guest memory is in wasm memory, and its size, for test harnesses on the page
+/// (globalThis.guestWords.guest and guestSize; web/remote.ts's `mem` reads a guest address
+/// there). Natively nothing: a native harness reads memory through the bot protocol.
+static GUEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static GUEST_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The program's guest memory is `len` bytes at `base` (see GUEST).
+pub fn note_guest_memory(base: *const u8, len: usize) {
+    if cfg!(target_family = "wasm") {
+        GUEST.store(base as usize as u32, std::sync::atomic::Ordering::Relaxed);
+        GUEST_SIZE.store(
+            len.min(u32::MAX as usize) as u32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        host().word("guest", &GUEST);
+        host().word("guestSize", &GUEST_SIZE);
+    }
+}
+
 /// Wait until the refresh count (refresh_count) is past `seen`, or for `max`, whichever comes
 /// first; without a count, for `max`. Counted as waiting, as `sleep` is.
 pub fn wait_refresh(seen: u32, max: std::time::Duration) {
@@ -167,6 +186,70 @@ impl Drain {
     pub fn put(&mut self, now_ms: u32, len: usize) {
         self.queued(now_ms);
         self.queued += len as f64;
+    }
+}
+
+/// The queue a program sees of a ring that a page plays (the web's AudioWorklet), switched by the
+/// page's own flag: the ring's queue while the page's AudioContext runs, a wall-clock `Drain`
+/// while it doesn't. "Doesn't" covers not yet started (no tap yet), suspended (a hidden page) and
+/// iOS's "interrupted" (a call, another app's audio); web/audiostate.ts publishes the flag from
+/// AudioContext.state. The program's sound then keeps time as on Windows, where the device always
+/// plays: cursors advance and sounds end, so a game that waits on them carries on.
+///
+/// This deliberately differs from Wine: dlls/dsound/mixer.c DSOUND_PerformMix mixes only what the
+/// device consumed, so Wine's cursors stop with a stalled device. Windows' devices don't stall;
+/// a browser's do.
+///
+/// No double counting at a switch. When the page stops, what the ring held won't play and the
+/// drain starts empty. When it plays again, the page has skipped the ring's reader to its writer
+/// (audiostate.ts), and what was put meanwhile went to the drain only.
+pub struct RingQueue {
+    spec: AudioSpec,
+    drain: Drain,
+    /// Whether the page played at the last look (None before the first).
+    playing: Option<bool>,
+}
+
+impl RingQueue {
+    pub fn new(spec: AudioSpec) -> Self {
+        RingQueue {
+            spec,
+            drain: Drain::new(spec),
+            playing: None,
+        }
+    }
+
+    /// The queue (bytes) at `now` (ms), with the page's flag and the ring's counters; and
+    /// Some(playing) when this look found the page switched since the last.
+    pub fn queued(
+        &mut self,
+        running: bool,
+        read: u32,
+        write: u32,
+        now: u32,
+    ) -> (u32, Option<bool>) {
+        let switched = match self.playing {
+            Some(was) if was != running => Some(running),
+            _ => None,
+        };
+        if !running && self.playing != Some(false) {
+            self.drain = Drain::new(self.spec);
+        }
+        self.playing = Some(running);
+        if running {
+            (write.wrapping_sub(read), switched)
+        } else {
+            (self.drain.queued(now), switched)
+        }
+    }
+
+    /// Data put while the page doesn't play: drained by the clock, not written to the ring.
+    pub fn put_idle(&mut self, now: u32, len: usize) {
+        if self.playing != Some(false) {
+            self.drain = Drain::new(self.spec);
+            self.playing = Some(false);
+        }
+        self.drain.put(now, len);
     }
 }
 
@@ -379,5 +462,58 @@ pub fn exit_thread() -> ! {
     #[cfg(not(target_family = "wasm"))]
     loop {
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod ring_queue_tests {
+    use super::*;
+
+    const SPEC: AudioSpec = AudioSpec {
+        sample_rate: 44100,
+        channels: 2,
+    };
+
+    /// While the page plays, the ring's queue, and no switch however long.
+    #[test]
+    fn playing_uses_the_ring() {
+        let mut q = RingQueue::new(SPEC);
+        let mut read = 0u32;
+        for ms in (0..120_000).step_by(10) {
+            read = read.wrapping_add(1764);
+            assert_eq!(
+                q.queued(true, read, read.wrapping_add(8000), ms),
+                (8000, None)
+            );
+        }
+    }
+
+    /// The page stops (suspend, interrupted): one switch, then the queue drains by the clock,
+    /// data put meanwhile included, whatever the ring's counters say. It plays again: one switch
+    /// back, and the ring's queue (the page skipped its reader to the writer: empty).
+    #[test]
+    fn stop_and_play_switch_once_each_way() {
+        let mut q = RingQueue::new(SPEC);
+        assert_eq!(q.queued(true, 1000, 9000, 0), (8000, None));
+        // Suspended: what the ring held won't play; the drain starts empty.
+        assert_eq!(q.queued(false, 1000, 9000, 10), (0, Some(false)));
+        q.put_idle(10, 17640);
+        let (n, s) = q.queued(false, 1000, 9000, 60);
+        assert_eq!(s, None);
+        assert!((8810..=8830).contains(&n), "{n}"); // 50 ms of 100 played
+        assert_eq!(q.queued(false, 1000, 9000, 5000), (0, None));
+        // Resumed: the page set read = write.
+        assert_eq!(q.queued(true, 9000, 9000, 5010), (0, Some(true)));
+        assert_eq!(q.queued(true, 9000, 13000, 5011), (4000, None));
+    }
+
+    /// Before the first tap: the drain from the start, and no switch reported for the first look.
+    #[test]
+    fn not_started_drains() {
+        let mut q = RingQueue::new(SPEC);
+        assert_eq!(q.queued(false, 0, 0, 0), (0, None));
+        q.put_idle(0, 1764);
+        let (n, _) = q.queued(false, 0, 0, 5);
+        assert!((870..=890).contains(&n), "{n}");
     }
 }
