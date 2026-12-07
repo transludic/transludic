@@ -614,6 +614,7 @@ pub fn PeekMessageA(
         let Some(msg) = msg else {
             return false;
         };
+        note_consumed(&msg);
         lpMsg.write(&mut ctx.memory, msg).unwrap();
         return true;
     }
@@ -641,6 +642,7 @@ pub fn PeekMessageA(
         return false;
     };
     crate::idle::progress(crate::idle::Progress::Message);
+    note_consumed(&msg);
     lpMsg.write(&mut ctx.memory, msg).unwrap();
     true
 }
@@ -786,6 +788,7 @@ pub fn GetMessageW(
     crate::crash::poll(ctx);
     if ctx.thread_id != MAIN_THREAD_ID {
         let msg = read_thread_message(ctx.thread_id);
+        note_consumed(&msg);
         lpMsg.write(&mut ctx.memory, msg).unwrap();
         return (msg.message != WM::QUIT as u32) as i32;
     }
@@ -805,6 +808,7 @@ pub fn GetMessageW(
         // TODO: only matching messages
         assert_eq!(msg.hwnd, hWnd);
     }
+    note_consumed(&msg);
     lpMsg.write(&mut ctx.memory, msg).unwrap();
 
     1 // no error, no WM_QUIT
@@ -1016,3 +1020,16 @@ pub fn SendMessageA(
 #[cfg(test)]
 #[path = "edge_tests.rs"]
 mod edge_tests;
+
+/// A mouse message the program takes from its queue: where it saw the cursor, for test
+/// harnesses (host::note_cursor; GetCursorPos reports the same).
+fn note_consumed(msg: &MSG) {
+    if (WM::MOUSEMOVE as u32..=WM::MOUSEWHEEL as u32).contains(&msg.message)
+        && msg.message != WM::MOUSEWHEEL as u32
+    {
+        host::note_cursor(
+            msg.lParam as u16 as i16 as i32,
+            (msg.lParam >> 16) as u16 as i16 as i32,
+        );
+    }
+}

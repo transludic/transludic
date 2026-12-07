@@ -1283,6 +1283,16 @@ class Host implements exe.WasmHost {
   }
   messageLog: (() => object[]) | undefined;
 
+  /** A named word in wasm memory for test harnesses (host wasm.rs Host::word): the cursor as the
+   * program last saw it (window pixels, signed 16-bit x << 16 | y; 0xffffffff none yet), the frames
+   * the program sent. Read as
+   * globalThis.guestWords[name](). */
+  word(name: string, addr: number): void {
+    const word = new Uint32Array(this.wasmMemory.buffer, addr, 1);
+    const words = ((globalThis as any).guestWords ??= {});
+    words[name] = () => Atomics.load(word, 0);
+  }
+
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
    * `request` whenever the time in the word at `due` (the worker's performance.now() in ms, + 1;
    * 0 for none) is `grace` ms past. The worker running the program never yields, so the page

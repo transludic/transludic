@@ -94,6 +94,22 @@ pub fn last_messages(addr: usize, slots: usize) {
     host().last_messages(addr as u32, slots as u32);
 }
 
+/// The cursor as the program last saw it (a mouse message it took, or GetCursorPos), in window
+/// pixels: x in the high half, y in the low, each a signed 16-bit value (u32::MAX: none yet).
+/// For test harnesses on the page (globalThis.guestWords.cursor): a bot driving the game under
+/// pointer lock, where the page sends only motion, steers by it. A program that reads only
+/// DirectInput's relative motion never sets it.
+static CURSOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// The cursor is at (x, y) (see CURSOR).
+pub fn note_cursor(x: i32, y: i32) {
+    let v = ((x.clamp(-0x8000, 0x7ffe) as i16 as u16 as u32) << 16)
+        | y.clamp(-0x8000, 0x7fff) as i16 as u16 as u32;
+    if CURSOR.swap(v, std::sync::atomic::Ordering::Relaxed) == u32::MAX {
+        host().word("cursor", &CURSOR);
+    }
+}
+
 /// Wait until the refresh count (refresh_count) is past `seen`, or for `max`, whichever comes
 /// first; without a count, for `max`. Counted as waiting, as `sleep` is.
 pub fn wait_refresh(seen: u32, max: std::time::Duration) {

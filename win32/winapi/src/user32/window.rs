@@ -860,6 +860,7 @@ pub fn SetCursorPos(_ctx: &mut Context, X: i32, Y: i32) -> bool {
 pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
     crate::user32::pump_host_input();
     let mouse = &state().input.borrow().mouse;
+    host::note_cursor(mouse.x, mouse.y);
     lpPoint
         .write(
             &mut ctx.memory,
