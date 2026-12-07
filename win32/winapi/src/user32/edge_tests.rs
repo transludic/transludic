@@ -181,6 +181,20 @@ fn dispatch_thread_message() {
     });
 }
 
+/// GetDC and ReleaseDC of the desktop before any window exists (Deus Ex's launcher): a memory
+/// DC, released without a window to flush (it panicked unwrapping the missing window).
+#[test]
+fn desktop_dc_without_window() {
+    in_own_process(concat!(module_path!(), "::desktop_dc_without_window"), || {
+        use crate::user32::{GetDC, ReleaseDC};
+        let mut ctx = context();
+        let desktop = HWND::from_raw(crate::user32::DESKTOP_HWND);
+        let dc = GetDC(&mut ctx, desktop);
+        assert!(!dc.is_null());
+        assert_eq!(ReleaseDC(&mut ctx, desktop, dc), 1);
+    });
+}
+
 /// Host mouse motion at the i32 extremes: the motion beyond the window's edge is computed
 /// wrapping, not overflowing.
 #[test]
