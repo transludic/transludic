@@ -115,7 +115,7 @@ writeFileSync(join(dir, "webgpu.mjs"), code.replace(/"\.\/screen\.js"/, '"./scre
 const { WebGPUPlayer, MAGIC } = await import(join(dir, "webgpu.mjs"));
 
 // ---- a command buffer (rec.rs's form)
-const Op = { Create: 1, Destroy: 2, WriteBuffer: 20, Discard: 22, Targets: 30, Clear: 31, SetPipeline: 32, SetBindGroup: 33, Draw: 36, Present: 60, Submit: 62 };
+const Op = { Create: 1, Destroy: 2, WriteBuffer: 20, Discard: 22, Targets: 30, Clear: 31, SetPipeline: 32, SetBindGroup: 33, Draw: 36, Blit: 50, Present: 60, Submit: 62 };
 class Rec {
   constructor() { this.w = [MAGIC]; }
   op(op, ...args) { this.w.push(op, ...args); return this; }
@@ -173,6 +173,18 @@ await test("a partial clear with two render targets bound makes a valid pipeline
   const { memory, player } = setup();
   const r = targets(scene(new Rec(), 2), [11, 13]);
   clear(r, [0, 0, 8, 8]).op(Op.Submit);
+  play(player, memory, r);
+});
+
+await test("more clears and blits in a submit than its aux holds", () => {
+  const { memory, player } = setup();
+  const r = targets(scene(new Rec(), 2), [11]);
+  // A draw first, so the clears are quads in an open pass.
+  r.op(Op.SetPipeline, 3).op(Op.Draw, 3, 1, 0, 0);
+  for (let i = 0; i < 2100; i++) clear(r, [0, 0, 8, 8]);
+  r.op(Op.Draw, 3, 1, 0, 0);
+  for (let i = 0; i < 2100; i++) r.op(Op.Blit, 13, 11, 0, 0, 8, 8, 0, 0, 8, 8, 0); // rt1 into rt0
+  r.op(Op.Submit);
   play(player, memory, r);
 });
 

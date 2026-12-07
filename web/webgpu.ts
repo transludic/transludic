@@ -928,6 +928,9 @@ export class WebGPUPlayer {
       if (flags & 4) pc.stencil = s;
       return;
     }
+    // Its values first: a full aux submits, which ends the pass (more than 2048 clears and blits
+    // in a submit).
+    const k = this.auxPush(color, [z, 0, 0, 0]);
     if (!this.ensurePass()) return;
     const colors = t.colors.map((c) => (c ? this.objs[c].__tex.format : null));
     while (colors.length && !colors[colors.length - 1]) colors.pop();
@@ -952,7 +955,6 @@ export class WebGPUPlayer {
       pl.__group = this.device.createBindGroup({ layout: pl.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: this.aux } }] });
       this.clearPipes.set(key, pl);
     }
-    const k = this.auxPush(color, [z, 0, 0, 0]);
     const pass = this.pass;
     const [x, y, w, h] = rect[2] === 0 ? [0, 0, t.w, t.h] : rect;
     pass.setPipeline(pl);
@@ -976,8 +978,12 @@ export class WebGPUPlayer {
   }
 
   /** Draw `src` scaled into `dst`'s rectangle (a pass of its own). */
-  private blit(src: any, dst: any, s: number[], d: number[], linear: number, encoder = this.encoder()) {
-    if (encoder === this.enc) { this.applyClearOnly(); this.endPass(); }
+  private blit(src: any, dst: any, s: number[], d: number[], linear: number) {
+    this.applyClearOnly();
+    this.endPass();
+    // Its values before the encoder is taken: a full aux submits, which finishes the encoder.
+    const k = this.auxPush([s[0]! / src.__w, s[1]! / src.__h, s[2]! / src.__w, s[3]! / src.__h], [0, 0, 0, 0]);
+    const encoder = this.encoder();
     const fmt = dst.__tex ? dst.__tex.format : this.format;
     let pl = this.blitPipes.get(fmt);
     if (!pl) {
@@ -995,7 +1001,6 @@ export class WebGPUPlayer {
       bg = this.device.createBindGroup({ layout: this.auxLayout, entries: [{ binding: 0, resource: src }, { binding: 1, resource: this.samplers[linear ? 1 : 0] }, { binding: 2, resource: { buffer: this.aux } }] });
       (src.__blit ??= [])[linear] = bg;
     }
-    const k = this.auxPush([s[0]! / src.__w, s[1]! / src.__h, s[2]! / src.__w, s[3]! / src.__h], [0, 0, 0, 0]);
     const pass = encoder.beginRenderPass({ colorAttachments: [{ view: dst, loadOp: "load", storeOp: "store" }] });
     const dw = dst.__w ?? this.canvas.width, dh = dst.__h ?? this.canvas.height;
     const x0 = Math.max(0, Math.min(d[0]!, d[2]!)), y0 = Math.max(0, Math.min(d[1]!, d[3]!));
