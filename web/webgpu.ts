@@ -99,6 +99,11 @@ function pipelineDesc(d: any, layout: any, vs: any, fs: any): any {
  * that frame, as PNG data URLs in `window.__gpudump` (`window.__gpudumpDone` once all are in). */
 const DUMP = Number(new URLSearchParams(location.search).get("gpudump") ?? 0);
 
+/** Frames the GPU may be behind (?inflight=N, 0 for no cap): a present past it waits until the
+ * oldest frame's work is done, or INFLIGHT_WAIT_MS (a hidden tab, a lost device). */
+const INFLIGHT = Number(new URLSearchParams(location.search).get("inflight") ?? 2);
+const INFLIGHT_WAIT_MS = 250;
+
 /** The device, its features, and the canvas format: made before the program starts (host.ts),
  * since the worker records without asking. */
 export async function requestGpu(log: (s: string) => void): Promise<{ device: any; features: string[]; adapter: string; lost: boolean } | undefined> {
@@ -450,9 +455,11 @@ export class WebGPUPlayer {
             case Op.ReadTexture:
               wait = this.readTexture(this.objs[u[p]!], u[p + 1]!, u[p + 2]!, u[p + 3]!, u[p + 4]!, u[p + 5]!, u[p + 6]!);
               break;
-            case Op.Present:
-              this.present(this.objs[u[p]!]);
+            case Op.Present: {
+              const w = this.present(this.objs[u[p]!]);
+              if (w) wait = wait ? Promise.all([wait, w]).then(() => {}) : w;
               break;
+            }
             case Op.Canvas: {
               const c = this.canvas;
               [this.frameW, this.frameH] = [u[p]!, u[p + 1]!];
@@ -1083,7 +1090,14 @@ export class WebGPUPlayer {
     if (dst.__tex) this.used.add(dst.__tex);
   }
 
-  private present(view: any) {
+  /** Frames submitted whose work the GPU hasn't finished (onSubmittedWorkDone), oldest first. */
+  private inFlight: Promise<void>[] = [];
+  /** Cap on `inFlight` (INFLIGHT; a field for the tests). */
+  inflightCap = INFLIGHT;
+
+  /** Show the frame; a promise when the worker should wait for the GPU before the next (more than
+   * `inflightCap` frames queued). */
+  private present(view: any): Promise<void> | undefined {
     this.applyClearOnly();
     this.endPass();
     const out = this.ctx.getCurrentTexture();
@@ -1098,6 +1112,15 @@ export class WebGPUPlayer {
       const all = this.dumps.map((f) => f());
       Promise.all(all).then(() => { (globalThis as any).__gpudumpDone = all.length; this.log(`WebGPU: gpudump: ${all.length} targets`); });
     }
+    if (!this.inflightCap || !this.queue.onSubmittedWorkDone) return undefined;
+    const done = this.queue.onSubmittedWorkDone().catch(() => {});
+    const entry: Promise<void> = done.then(() => { this.inFlight = this.inFlight.filter((e) => e !== entry); });
+    this.inFlight.push(entry);
+    if (this.inFlight.length <= this.inflightCap) return undefined;
+    const oldest = this.inFlight[0]!;
+    let timer: any;
+    const timeout = new Promise<void>((ok) => { timer = setTimeout(() => { this.inFlight = this.inFlight.filter((e) => e !== oldest); ok(); }, INFLIGHT_WAIT_MS); });
+    return Promise.race([oldest, timeout]).then(() => clearTimeout(timer));
   }
 
   private readTexture(tex: any, mip: number, layer: number, w: number, h: number, bpt: number, ptr: number): Promise<void> {

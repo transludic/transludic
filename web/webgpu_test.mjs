@@ -281,6 +281,32 @@ await test("a sampler's \"aniso\" is its maxAnisotropy; 1 without", () => {
   assert(made.at(-2).maxAnisotropy === 8 && made.at(-1).maxAnisotropy === 1, JSON.stringify(made.map((d) => d.maxAnisotropy)));
 });
 
+await test("a present with more than the cap of frames in flight waits for the oldest, or a timeout", async () => {
+  const { memory, dev, player } = setup();
+  const pending = [];
+  dev.queue.onSubmittedWorkDone = () => new Promise((ok) => pending.push(ok));
+  const frame = () => {
+    const r = targets(new Rec(), [11]).op(Op.SetPipeline, 3).op(Op.Draw, 3, 1, 0, 0).op(Op.Present, 11, 0, 0);
+    return play(player, memory, r);
+  };
+  play(player, memory, scene(new Rec(), 1));
+  assert(frame() === undefined && frame() === undefined, "two frames go");
+  const w = frame();
+  assert(w instanceof Promise, "the third waits");
+  let resolved = false;
+  w.then(() => (resolved = true));
+  await new Promise((ok) => setTimeout(ok, 0));
+  assert(!resolved, "until the first is done");
+  pending[0]();
+  await w;
+  // The GPU never answering (a hidden tab): a timeout, not a stall.
+  const t0 = Date.now();
+  await frame();
+  assert(Date.now() - t0 < 2000, "timed out");
+  player.inflightCap = 0;
+  assert(frame() === undefined, "no cap");
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);
