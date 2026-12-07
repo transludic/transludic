@@ -30,6 +30,8 @@ fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
         written: Written::default(),
         plays_total: 0,
         created_ms: 0,
+        ds3d: None,
+        gains3d: None,
     }
 }
 
