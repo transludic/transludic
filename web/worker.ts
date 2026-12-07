@@ -1,6 +1,6 @@
 // Note that the specific exe here doesn't matter, we just need the same types found in all of them.
 import type * as exe from "./exe/basicdd/basicdd.js";
-import { EXE_BASE, WASM_BASE } from "./config.js";
+import { exeBase, setVariant, wasmBase } from "./config.js";
 import { diag, installDiag } from "./diag.js";
 
 installDiag("program worker");
@@ -65,6 +65,7 @@ console.error = (...args: unknown[]) => {
 };
 
 async function run(start: StartMessage) {
+  setVariant(start.variant ?? "");
   const { name, memory } = start;
   io = start.io;
   // The program's clock stands still while the page is paused (lifecycle.ts): performance.now(),
@@ -135,6 +136,7 @@ async function run(start: StartMessage) {
 /** The program's wasm module, fetched here so the page can show its download (host's
  * `progress`, every 64 KB or so, in bytes received: decoded, if the server compressed it). */
 async function wasmResponse(name: string): Promise<Response> {
+  const WASM_BASE = wasmBase();
   const url = WASM_BASE ? new URL(`${WASM_BASE}${name}_bg.wasm`, self.location.href) : new URL(`./exe/${name}/${name}_bg.wasm`, import.meta.url);
   diag("wasm fetch", { url: String(url) });
   let response: Response;
@@ -170,6 +172,7 @@ async function wasmResponse(name: string): Promise<Response> {
 
 /** The program's JavaScript glue: where a hosted build (config.ts) has it, else in exe/. */
 function importGlue(name: string): Promise<any> {
+  const EXE_BASE = exeBase();
   return EXE_BASE
     ? import(/* @vite-ignore */ new URL(`${EXE_BASE}${name}/${name}.js`, self.location.href).href)
     : import(`./exe/${name}/${name}.js`);
@@ -180,6 +183,7 @@ function importGlue(name: string): Promise<any> {
  * its file calls to its own port to the file worker); its clock is the program worker's. */
 async function runThread(start: ThreadStart) {
   const { name, memory, ptr, module, origin } = start;
+  setVariant(start.variant ?? "");
   io = start.io;
   wasmModule = module;
   clockOrigin = origin;
@@ -272,6 +276,8 @@ export interface ThreadStart {
   io?: MessagePort;
   clock?: Int32Array;
   split?: SplitInfo;
+  /** The program's build: "cov", its coverage variant (config.ts setVariant). */
+  variant?: string;
 }
 
 export interface StartMessage {
@@ -288,6 +294,8 @@ export interface StartMessage {
   park?: number;
   /** Its code split into modules (SplitCode). */
   split?: SplitInfo;
+  /** The program's build: "cov", its coverage variant (config.ts setVariant). */
+  variant?: string;
 }
 
 self.onmessage = (e: MessageEvent<StartMessage | { thread: ThreadStart }>) => {

@@ -1,16 +1,52 @@
-// Opt-in telemetry (?telemetry): the page's own measurements, posted to the server that serves
-// the page, which can keep them (the dev server's /__telemetry appends them to a file). For
-// measuring on devices with no debugger to attach, such as an iPad. Nothing is sent without the
-// parameter, and a server without the endpoint just ignores the posts.
+// Telemetry: the page's own measurements, posted as batches ({session, samples}) to a server
+// that keeps them.
+// - The dev server (?telemetry): to its /__telemetry, which appends them to a file. For measuring
+//   on devices with no debugger to attach, such as an iPad. Nothing is sent without the
+//   parameter, and a server without the endpoint just ignores the posts.
+// - A hosted build with a telemetry endpoint (config.ts TELEMETRY_URL; publish/cloudflare/): every
+//   visitor who hasn't opted out (telemetryAllowed) sends crash and error reports; a fraction of
+//   sessions (`sampled`) also frame statistics, marks and the program's log. Nothing is posted
+//   before the start screen's tap (`release`), so the notice there (telemetryNotice) can turn it
+//   off first; input recordings are never sent.
 
 type Sample = Record<string, unknown>;
 
 /** Every SUMMARY_MS: frame statistics, the program's log since the last one, and a post. */
 const SUMMARY_MS = 5000;
 
+export interface TelemetryOptions {
+  /** A hosted build's visitor telemetry: held until `release`, no input samples, and only
+   * CRASH_KINDS unless `sampled`. */
+  hosted?: boolean;
+  /** Everything (frame statistics, marks, the log): always off a hosted build. */
+  sampled?: boolean;
+  /** More fields for the start sample (the build, the program's variant). */
+  start?: Record<string, unknown>;
+}
+
+/** What an unsampled hosted session sends: its start, its failures (and the log before each),
+ * stalls, and which graphics backend it got. */
+const CRASH_KINDS = new Set(["start", "fail", "error", "stall", "static", "interp-entry", "webgpu", "gpucheck", "d3d9", "webgl", "log"]);
+/** A hosted session's failure reports at most (a program failing in a loop). */
+const MAX_CRASHES = 50;
+/** The program's log sent with a hosted session's failure: its last this many characters. */
+const CRASH_LOG = 4096;
+/** A post's body at most (keepalive's limit is 64 KiB, as is the telemetry server's). */
+const MAX_POST = 60000;
+/** The page's parameters a hosted session reports (others may carry anything). */
+const HOSTED_PARAMS = ["exe", "res", "d3d9", "gpucheck", "scale", "2d", "cov", "telemetry"];
+
 export class Telemetry {
   private queue: Sample[] = [];
-  private readonly session = Math.random().toString(36).slice(2, 10);
+  readonly session = Math.random().toString(36).slice(2, 10);
+  private readonly hosted: boolean;
+  private readonly sampled: boolean;
+  /** Hosted: no post until the start screen's tap (release); off: nothing at all (disable). */
+  private held: boolean;
+  private off = false;
+  private crashes = 0;
+  /** Called with each failure sample (the coverage upload posts what ran before it). */
+  onFail: (() => void) | undefined;
   /** Frame-to-frame intervals and the page's time per frame (drawing or replaying GL), in ms. */
   private intervals: number[] = [];
   private pageMs: number[] = [];
@@ -28,18 +64,24 @@ export class Telemetry {
   /** The watchdog worker (watchdog.ts): it reports a blocked main thread, which can't. */
   private watchdog: Worker | undefined;
 
-  constructor(private readonly url: string) {
+  constructor(private readonly url: string, options: TelemetryOptions = {}) {
+    this.hosted = !!options.hosted;
+    this.sampled = !this.hosted || !!options.sampled;
+    this.held = this.hosted;
     this.push({
       kind: "start",
       ua: navigator.userAgent,
       dpr: devicePixelRatio,
-      screen: [screen.width, screen.height],
+      // (Hosted: not the screen's size, which with the rest would single out a device.)
+      ...(this.hosted ? {} : { screen: [screen.width, screen.height] }),
       viewport: [innerWidth, innerHeight],
       cores: navigator.hardwareConcurrency,
       isolated: crossOriginIsolated,
-      params: location.search,
+      params: this.hosted ? hostedParams() : location.search,
       // Since navigation started, so the first marks include the page's own loading.
       loadedMs: Math.round(performance.now()),
+      ...(this.hosted ? { sampled: this.sampled } : {}),
+      ...options.start,
     });
     addEventListener("error", (e) => this.push({ kind: "error", message: String(e.message), at: `${e.filename}:${e.lineno}` }));
     addEventListener("unhandledrejection", (e) => this.push({ kind: "error", message: String(e.reason) }));
@@ -69,6 +111,35 @@ export class Telemetry {
       this.summarize(false);
       this.post(true);
     });
+  }
+
+  /** Hosted: the visitor started the game (the start screen's tap) without turning telemetry
+   * off: what is queued goes now, and from then on as it comes. `start`: fields for the start
+   * sample. */
+  release(start: Record<string, unknown> = {}): void {
+    if (this.off || !this.held) return;
+    this.held = false;
+    // What was decided at the tap (the program's variant): in the start sample, not sent yet.
+    const first = this.queue.find((s) => s["kind"] === "start");
+    if (first) Object.assign(first, start);
+    void this.post(false);
+  }
+
+  /** The visitor turned telemetry off: nothing queued or later is sent. */
+  disable(): void {
+    this.off = true;
+    this.queue = [];
+    this.log = "";
+  }
+
+  /** Whether the visitor left it on (it may still be held). */
+  get enabled(): boolean {
+    return !this.off;
+  }
+
+  /** Whether posts go out (not held, not turned off). */
+  get sending(): boolean {
+    return !this.off && !this.held;
   }
 
   /** A point on the start-up timeline (`ms`, if given, is a duration measured elsewhere). */
@@ -137,7 +208,7 @@ export class Telemetry {
       // a quiet window is never an empty one.
       this.push({ kind: alive ? "static" : "stall", sinceFrameMs: Math.round(performance.now() - this.lastFrame), ...this.stall?.() });
     }
-    if (n) {
+    if (n && this.sampled) {
       const sorted = [...this.intervals].sort((a, b) => a - b);
       const at = (q: number) => +sorted[Math.min(n - 1, Math.floor(q * n))].toFixed(1);
       const sum = this.intervals.reduce((a, b) => a + b, 0);
@@ -159,7 +230,8 @@ export class Telemetry {
     this.intervals = [];
     this.pageMs = [];
     this.workerMs = [];
-    if (this.log) {
+    // (Unsampled: kept, for the next failure's report: push.)
+    if (this.log && this.sampled) {
       this.push({ kind: "log", text: this.log });
       this.log = "";
     }
@@ -182,16 +254,35 @@ export class Telemetry {
   }
 
   private push(sample: Sample): void {
+    if (this.off) return;
+    const kind = String(sample["kind"]);
+    if (this.hosted) {
+      // Never the input recording (a dev feature), and only crash reports unless sampled.
+      if (kind === "input" || kind === "coverage" || (!this.sampled && !CRASH_KINDS.has(kind))) return;
+      if (kind === "fail" || kind === "error") {
+        if (this.crashes++ >= MAX_CRASHES) return;
+        // What the program logged before it: its tail (a sampled session sends all of it anyway).
+        if (!this.sampled && this.log) {
+          this.queue.push({ t: Math.round(performance.now()), kind: "log", text: this.log.slice(-CRASH_LOG) });
+          this.log = "";
+        }
+      }
+    }
     this.queue.push({ t: Math.round(performance.now()), ...sample });
+    if (kind === "fail") this.onFail?.();
   }
 
   private post(final: boolean): Promise<void> | undefined {
-    if (!this.queue.length) return;
-    const body = JSON.stringify({ session: this.session, samples: this.queue });
+    if (!this.queue.length || this.off || this.held) return;
+    const batches = this.hosted ? batched(this.session, this.queue) : [JSON.stringify({ session: this.session, samples: this.queue })];
     this.queue = [];
-    if (final) navigator.sendBeacon(this.url, body);
-    // keepalive (so a post survives navigation) only takes bodies under 64 KiB.
-    else return fetch(this.url, { method: "POST", body, keepalive: body.length < 60000 }).then(() => {}, () => {});
+    if (final) {
+      for (const body of batches) navigator.sendBeacon(this.url, body);
+      return;
+    }
+    // keepalive (so a post survives navigation) only takes bodies under 64 KiB. (A string body is
+    // text/plain: another origin's server gets it without a CORS preflight.)
+    return Promise.all(batches.map((body) => fetch(this.url, { method: "POST", body, keepalive: body.length < MAX_POST }).then(() => {}, () => {}))).then(() => {});
   }
 }
 
@@ -202,4 +293,109 @@ function percentiles(name: string, values: number[]): Record<string, number> {
   const at = (q: number) => +sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))].toFixed(2);
   const avg = values.reduce((a, b) => a + b, 0) / values.length;
   return { [`${name}Avg`]: +avg.toFixed(2), [`${name}P50`]: at(0.5), [`${name}P95`]: at(0.95) };
+}
+
+/** The samples as posts of at most MAX_POST bytes each; a sample too large for one alone is sent
+ * as its kind and time only. */
+function batched(session: string, samples: Sample[]): string[] {
+  const posts: string[] = [];
+  let parts: string[] = [];
+  let size = 0;
+  const head = `{"session":${JSON.stringify(session)},"samples":[`;
+  const flush = () => {
+    if (parts.length) posts.push(head + parts.join(",") + "]}");
+    parts = [];
+    size = 0;
+  };
+  for (const s of samples) {
+    let text = JSON.stringify(s);
+    if (text.length > MAX_POST - head.length - 2) text = JSON.stringify({ t: s["t"], kind: s["kind"], dropped: "too large" });
+    if (size + text.length + 1 > MAX_POST - head.length - 2) flush();
+    parts.push(text);
+    size += text.length + 1;
+  }
+  flush();
+  return posts;
+}
+
+/** The page's parameters a hosted session reports (HOSTED_PARAMS), as a query string. */
+function hostedParams(): string {
+  const all = new URLSearchParams(location.search);
+  const kept = new URLSearchParams();
+  for (const [k, v] of all) if (HOSTED_PARAMS.includes(k)) kept.append(k, v.slice(0, 64));
+  const q = kept.toString();
+  return q ? `?${q}` : "";
+}
+
+/** localStorage's key for a visitor's choice ("off": no telemetry from this browser). */
+const OPT_OUT_KEY = "theseus-telemetry";
+
+function storage(): Storage | undefined {
+  try {
+    return localStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a hosted page may send telemetry: not after ?notelemetry (which also turns it off for
+ * the next visits), the start screen's "Turn off" (both stored in localStorage), or a browser
+ * asking sites not to track (Global Privacy Control, Do Not Track). */
+export function telemetryAllowed(params: URLSearchParams): boolean {
+  const store = storage();
+  if (params.has("notelemetry")) {
+    try {
+      store?.setItem(OPT_OUT_KEY, "off");
+    } catch {}
+    return false;
+  }
+  try {
+    if (store?.getItem(OPT_OUT_KEY) === "off") return false;
+  } catch {}
+  const nav = navigator as Navigator & { globalPrivacyControl?: boolean };
+  return !(nav.globalPrivacyControl === true || nav.doNotTrack === "1");
+}
+
+/** The start screen's one line about telemetry, with a link that turns it off (or, when off by
+ * the visitor's choice, back on from the next start). Returns the line, to remove at the tap. */
+export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | undefined): HTMLElement {
+  const line = document.createElement("p");
+  line.className = "small";
+  line.id = "telemetry-notice";
+  const link = document.createElement("a");
+  link.href = "#";
+  const show = (on: boolean) => {
+    link.textContent = on ? "Turn off" : "Turn on";
+    line.replaceChildren(on ? "This page sends crash reports and anonymous performance statistics to help fix bugs. " : "Crash reports are off for this browser. ", link);
+  };
+  link.onclick = (e) => {
+    e.preventDefault();
+    const store = storage();
+    if (link.textContent === "Turn off") {
+      telemetry?.disable();
+      try {
+        store?.setItem(OPT_OUT_KEY, "off");
+      } catch {}
+      show(false);
+    } else {
+      try {
+        store?.removeItem(OPT_OUT_KEY);
+      } catch {}
+      link.remove();
+      line.textContent = "Crash reports are on from the next start.";
+    }
+  };
+  // (Off by the browser's privacy setting rather than a choice made here: nothing to turn on.)
+  const choseOff = (() => {
+    try {
+      return storage()?.getItem(OPT_OUT_KEY) === "off" || new URLSearchParams(location.search).has("notelemetry");
+    } catch {
+      return false;
+    }
+  })();
+  if (telemetry || choseOff) {
+    show(!!telemetry);
+    screen.appendChild(line);
+  }
+  return line;
 }

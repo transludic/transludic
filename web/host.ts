@@ -11,13 +11,14 @@ import { WebGL } from "./webgl.js";
 import { MAGIC as WEBGPU_MAGIC, WebGPUPlayer, requestGpu } from "./webgpu.js";
 import { frameShown, framesShown, pressHeld } from "./frames.js";
 import { WakeLock } from "./wakelock.js";
-import { Telemetry } from "./telemetry.js";
+import { Telemetry, telemetryAllowed, telemetryNotice } from "./telemetry.js";
+import { CoverageUpload, pickCoverage } from "./coverage.js";
 import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
-import { DATA_BASE, GAMES, HOSTED, INDEX_BASE, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, WASM_BASE } from "./config.js";
-import { StartScreen } from "./start.js";
+import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
+import { StartScreen, startScreenHooks } from "./start.js";
 import { showEnded } from "./ended.js";
 import * as load from "./loading.js";
 import { diag, installDiag } from "./diag.js";
@@ -909,7 +910,7 @@ class Host implements exe.WasmHost {
 
   /** What a guest thread's worker needs from the page (threads/PLAN.md): the program's name, and
    * its file worker and paused clock, if it has them. Set by main. */
-  threadInit: { name: string; ioWorker?: Worker; clock?: Int32Array; split?: worker.SplitInfo } | undefined;
+  threadInit: { name: string; ioWorker?: Worker; clock?: Int32Array; split?: worker.SplitInfo; variant?: string } | undefined;
   /** The program's thread workers, running. */
   threads = new Set<Worker>();
 
@@ -951,7 +952,7 @@ class Host implements exe.WasmHost {
       init.ioWorker.postMessage({ port: channel.port1 }, [channel.port1]);
       io = channel.port2;
     }
-    const thread: worker.ThreadStart = { name: init.name, memory: this.wasmMemory, ptr, module, origin, io, clock: init.clock, split: init.split };
+    const thread: worker.ThreadStart = { name: init.name, memory: this.wasmMemory, ptr, module, origin, io, clock: init.clock, split: init.split, variant: init.variant };
     w.postMessage({ thread }, io ? [io] : []);
   }
 
@@ -1844,8 +1845,14 @@ async function main() {
 
   const params = new URLSearchParams(window.location.search);
   // Before anything can fail, so the failure is reported.
-  // Not in a hosted build: there's no server to take them.
-  const telemetry = !HOSTED && params.has("telemetry") ? new Telemetry("./__telemetry") : undefined;
+  // The dev server's ?telemetry; a hosted build's with a telemetry server (config.ts TELEMETRY_URL),
+  // unless the visitor opted out: held until the start screen's tap, whose notice can turn it off.
+  // A fraction of hosted sessions (or ?telemetry) also send frame statistics and the log.
+  const telemetry = !HOSTED && params.has("telemetry")
+    ? new Telemetry("./__telemetry")
+    : HOSTED && TELEMETRY_URL && telemetryAllowed(params)
+      ? new Telemetry(TELEMETRY_URL, { hosted: true, sampled: params.has("telemetry") || Math.random() < TELEMETRY_FRAMES, start: { build: BUILD } })
+      : undefined;
 
   if (!HOSTED && !params.has("exe")) {
     // No program named (a bookmark or home-screen icon of the bare page): a list of the games
@@ -1886,7 +1893,14 @@ async function main() {
       return;
     }
   }
+  // The start screen's line about telemetry, with its opt-out link.
+  let notice: HTMLElement | undefined;
+  if (HOSTED && TELEMETRY_URL) startScreenHooks.push((screen) => (notice = telemetryNotice(screen, telemetry)));
   const start = HOSTED && program ? await startScreen(program) : undefined;
+  notice?.remove();
+  // The coverage variant of the program, for some of the visitors who send telemetry (coverage.ts).
+  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT)) setVariant("cov");
+  telemetry?.release(exeVariant() ? { variant: exeVariant(), covBuild: COVERAGE_BUILD } : {});
   load.started();
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
   // against a limit per process, and reserves address space for the maximum when it can't use a
@@ -1958,6 +1972,11 @@ async function main() {
     document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
   }
   host.testRun = new TestRun(memory, name, telemetry);
+  // The coverage variant posts the blocks it ran (coverage.ts), and right after a failure.
+  if (exeVariant() === "cov" && telemetry) {
+    const upload = new CoverageUpload(new URL("coverage", new URL(TELEMETRY_URL, location.href)).href, telemetry.session, COVERAGE_BUILD, name, () => host.testRun?.coverage());
+    telemetry.onFail = () => void upload.upload();
+  }
   if (!program) {
     document.body.innerText = `no such program ${name}`;
     return;
@@ -2150,14 +2169,15 @@ async function main() {
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
   setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(touchLayout, holdRight, name));
-  host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined, ...(split ? { split } : {}) };
+  host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined, ...(split ? { split } : {}), ...(exeVariant() ? { variant: exeVariant() } : {}) };
   const park = Number(params.get("parkthreads") ?? 0);
-  const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(split ? { split } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}) };
+  const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(split ? { split } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}), ...(exeVariant() ? { variant: exeVariant() } : {}) };
   diag("worker start", { files: files?.length });
   worker.postMessage(message, io ? [io] : []);
 }
 /** A file of the program's module directory (where worker.ts finds its wasm), as a URL. */
 function exeUrl(name: string, file: string): string {
+  const WASM_BASE = wasmBase();
   return WASM_BASE ? new URL(`${WASM_BASE}${file}`, location.href).href : new URL(`./exe/${name}/${file}`, import.meta.url).href;
 }
 
