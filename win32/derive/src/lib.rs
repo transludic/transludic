@@ -275,7 +275,14 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             }
             let bot = ::winapi::bot::on();
             if bot {
-                ::winapi::bot::note_call(ctx.thread_id, &#call_name, return_addr);
+                // A call from translated code has no x86 return address; its caller's is
+                // eip_context (as in the trace line).
+                let ret = if return_addr == RETURN_FROM_X86_ADDR32 {
+                    ctx.cpu.regs.eip_context
+                } else {
+                    return_addr
+                };
+                ::winapi::bot::note_call(ctx.thread_id, &#call_name, ret);
             }
             #set_ret
             if bot {
