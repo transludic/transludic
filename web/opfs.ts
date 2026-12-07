@@ -872,7 +872,7 @@ export class ProgramFiles {
     }
     if (n >= 0 && (this.noRange || this.rangeBroken.has(path))) {
       const from = n * CHUNK;
-      return this.fetchPiece(path, entry, -1, cls).then((d) => d?.subarray(from, from + this.pieceSize(entry, n)));
+      return this.fetchPiece(path, entry, -1, cls).then((d) => d?.slice(from, from + this.pieceSize(entry, n)));
     }
     const size = this.pieceSize(entry, n);
     const flight: Flight = { data: undefined!, cls, abort: new AbortController(), got: 0, total: size, aborted: false, whole: n < 0 };
@@ -882,9 +882,10 @@ export class ProgramFiles {
       .then((d) => {
         if (!d) return undefined;
         if (d.length === entry.size && n >= 0) {
-          // The whole file (the server ignored the Range): store it whole, hand out the chunk.
+          // The whole file (the server ignored the Range): store it whole, hand out the chunk (a
+          // copy: a view would keep the whole file in memory with it).
           this.keepWhole(path, entry, d);
-          return d.subarray(n * CHUNK, n * CHUNK + size);
+          return d.slice(n * CHUNK, n * CHUNK + size);
         }
         return d.length === size ? d : undefined;
       })

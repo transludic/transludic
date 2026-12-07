@@ -190,7 +190,7 @@ await test("transient failures and server errors on Range requests don't give Ra
   assert(server.log.every(([, r]) => r), "no whole download of the 40 MB file");
 });
 
-await test("a server ignoring Range: the whole file is fetched and stored once", async () => {
+await test("a server ignoring Range: the whole file is fetched and stored once, chunks copied", async () => {
   reset();
   game({ "big.u": 3 << 20 });
   server.ignoreRange = true;
@@ -199,7 +199,7 @@ await test("a server ignoring Range: the whole file is fetched and stored once",
   assert(await read(files, "big.u", 100, 1000), "first read");
   assert(await read(files, "big.u", 5 * CHUNK + 3, 1000), "second read");
   const piece = await files.fetchPiece("big.u", files.index.get("big.u"), 7, "fg");
-  void piece;
+  assert(piece.buffer.byteLength === CHUNK, `a chunk holds ${piece.buffer.byteLength} bytes`);
   await settle(files);
   assert(server.log.length === 1, `${server.log.length} requests`);
   const cache = await (await fs.root.getDirectoryHandle("game")).getDirectoryHandle("cache");
