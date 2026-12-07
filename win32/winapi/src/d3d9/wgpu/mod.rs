@@ -131,7 +131,7 @@ pub struct Gpu {
     att_views: HashMap<(u32, u32, u32), H>,
     /// Depth surfaces standing in at another size: (depth owner, width, height) -> texture.
     depth_subst: HashMap<(u32, u32, u32), (H, H)>,
-    samplers: HashMap<[u32; 8], H>,
+    samplers: HashMap<[u32; 9], H>,
     buffers: HashMap<u32, (H, u32)>,
     modules: HashMap<ModKey, Module>,
     pipelines: HashMap<PipeKey, H>,
@@ -219,6 +219,22 @@ fn target_state(
         b
     });
     (blend, mask)
+}
+
+/// A sampler's maximum anisotropy (1: none): D3DSAMP_MAXANISOTROPY (up to 16, MaxAnisotropy) when
+/// a filter is D3DTEXF_ANISOTROPIC, on a filterable texture with linear mipmaps (WebGPU
+/// requires every filter linear for anisotropy).
+// Wine: dlls/wined3d/stateblock.c wined3d_sampler_desc_from_sampler_states (max_anisotropy)
+fn anisotropy(s: &[u32; 14], levels: u32, filterable: bool) -> u32 {
+    let asked = [ss::MAGFILTER, ss::MINFILTER, ss::MIPFILTER]
+        .iter()
+        .any(|&f| s[f] == 3);
+    let linear_mips = levels > 1 && s[ss::MIPFILTER] >= 2;
+    if asked && filterable && linear_mips {
+        s[ss::MAXANISOTROPY].clamp(1, 16)
+    } else {
+        1
+    }
 }
 
 /// A shader's sampler types from its dcls: 0 2D, 1 cube, 2 volume.
@@ -1016,6 +1032,14 @@ impl Gpu {
                 continue;
             };
             let (blend, mask) = target_state(s, i, f, k.no_alpha & (1 << i) != 0, k.outputs);
+            if blend.is_none() && s.blend.is_some() && mask != 0 {
+                // CheckDeviceFormat refuses QUERY_POSTPIXELSHADER_BLENDING for these.
+                crate::faked::faked!(
+                    kind: "flag",
+                    "d3d9",
+                    "ALPHABLENDENABLE on a 32-bit float render target ignored"
+                );
+            }
             let blend = match blend {
                 Some(b) => {
                     // Min and max ignore the factors in Direct3D; WebGPU wants them one.
@@ -1055,15 +1079,31 @@ impl Gpu {
     fn sampler(&mut self, s: &[u32; 14], levels: u32, filterable: bool) -> H {
         let lin = |v: u32| filterable && v >= 2;
         let mip = if levels > 1 { s[ss::MIPFILTER] } else { 0 };
+        let aniso = anisotropy(s, levels, filterable);
+        if aniso == 1
+            && filterable
+            && [ss::MAGFILTER, ss::MINFILTER, ss::MIPFILTER]
+                .iter()
+                .any(|&f| s[f] == 3)
+            && s[ss::MAXANISOTROPY] > 1
+        {
+            // WebGPU filters anisotropically only with linear mipmaps.
+            crate::faked::faked!(
+                kind: "flag",
+                "d3d9",
+                "D3DTEXF_ANISOTROPIC without a linear mip filter (or mipmaps) filtered without anisotropy"
+            );
+        }
         let key = [
-            lin(s[ss::MAGFILTER]) as u32,
-            lin(s[ss::MINFILTER]) as u32,
+            (lin(s[ss::MAGFILTER]) || aniso > 1) as u32,
+            (lin(s[ss::MINFILTER]) || aniso > 1) as u32,
             (filterable && mip >= 2) as u32,
             s[ss::ADDRESSU],
             s[ss::ADDRESSV],
             s[ss::ADDRESSW],
             if mip == 0 { 0 } else { s[ss::MAXMIPLEVEL] + 1 },
             filterable as u32,
+            aniso,
         ];
         if let Some(&h) = self.samplers.get(&key) {
             return h;
@@ -1083,7 +1123,7 @@ impl Gpu {
         let h = self.core.rec.create(
             K::Sampler,
             &format!(
-                r#"{{"mag":"{}","min":"{}","mip":"{}","u":"{}","v":"{}","w":"{}","lodMin":{lmin},"lodMax":{lmax}}}"#,
+                r#"{{"mag":"{}","min":"{}","mip":"{}","u":"{}","v":"{}","w":"{}","lodMin":{lmin},"lodMax":{lmax},"aniso":{aniso}}}"#,
                 f(key[0]),
                 f(key[1]),
                 f(key[2]),
@@ -1407,10 +1447,10 @@ impl Gpu {
                     let smp = self.sampler(&sstate, levels, filt);
                     chosen = Some((view, smp, filt));
                 } else if n >= 16 && self.textures.get(&t).is_some_and(|x| x.arrayed) {
-                    self.core.warn_once(
-                        "vertex texture fetch from a texture array layer (THESEUS_D3D9_TEXARRAY): \
+                    crate::faked::faked!(
+                        "d3d9",
+                        "vertex texture fetch from a texture array layer (THESEUS_D3D9_TEXARRAY) \
                          sampled as a blank texture"
-                            .into(),
                     );
                 }
             }
@@ -2484,6 +2524,30 @@ mod tests {
                 .0
                 .is_none()
         );
+    }
+
+    /// D3DTEXF_ANISOTROPIC filters with MAXANISOTROPY (clamped to 16) on filterable textures
+    /// with linear mipmaps, as WebGPU allows; otherwise 1.
+    #[test]
+    fn sampler_anisotropy() {
+        let mut s = [0u32; 14];
+        s[ss::MAGFILTER] = 2;
+        s[ss::MINFILTER] = 3;
+        s[ss::MIPFILTER] = 2;
+        s[ss::MAXANISOTROPY] = 8;
+        assert_eq!(anisotropy(&s, 10, true), 8);
+        s[ss::MAXANISOTROPY] = 64;
+        assert_eq!(anisotropy(&s, 10, true), 16);
+        s[ss::MAXANISOTROPY] = 0;
+        assert_eq!(anisotropy(&s, 10, true), 1);
+        s[ss::MAXANISOTROPY] = 8;
+        assert_eq!(anisotropy(&s, 10, false), 1);
+        assert_eq!(anisotropy(&s, 1, true), 1);
+        s[ss::MIPFILTER] = 1;
+        assert_eq!(anisotropy(&s, 10, true), 1);
+        s[ss::MIPFILTER] = 2;
+        s[ss::MINFILTER] = 2;
+        assert_eq!(anisotropy(&s, 10, true), 1);
     }
 
     /// Against an X8R8G8B8 target, the destination's alpha is 1: DESTALPHA blends as ONE,

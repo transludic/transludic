@@ -182,6 +182,7 @@ pub mod ss {
     pub const MINFILTER: usize = 6;
     pub const MIPFILTER: usize = 7;
     pub const MAXMIPLEVEL: usize = 9;
+    pub const MAXANISOTROPY: usize = 10;
 }
 
 /// The arguments of a draw.
