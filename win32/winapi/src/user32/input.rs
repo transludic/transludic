@@ -477,8 +477,8 @@ impl Input {
                 sequence,
             });
         }
-        self.mouse.dx += dx;
-        self.mouse.dy += dy;
+        self.mouse.dx = self.mouse.dx.saturating_add(dx);
+        self.mouse.dy = self.mouse.dy.saturating_add(dy);
     }
 
     fn set_buttons(&mut self, held: host::MouseButton) {

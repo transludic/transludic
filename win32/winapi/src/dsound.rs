@@ -1815,6 +1815,8 @@ mod tests {
             ahead: 0.0,
             trace: Trace::default(),
             written: Written::default(),
+            plays_total: 0,
+            created_ms: 0,
         }
     }
 
