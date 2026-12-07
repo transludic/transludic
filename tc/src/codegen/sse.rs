@@ -139,13 +139,11 @@ impl<'a> CodeGen<'a> {
             | Maxss | Maxsd | Sqrtss | Sqrtsd => {
                 let a = self.sse_scalar(instr, 0, double);
                 let b = self.sse_scalar(instr, 1, double);
-                // NaN results as x86 gives them (runtime SseNan).
-                let op = |o: &str| format!("{{ let (a, b) = ({a}, {b}); (a {o} b).sse(a, b) }}");
                 let v = match m {
-                    Addss | Addsd => op("+"),
-                    Subss | Subsd => op("-"),
-                    Mulss | Mulsd => op("*"),
-                    Divss | Divsd => op("/"),
+                    Addss | Addsd => format!("{a} + {b}"),
+                    Subss | Subsd => format!("{a} - {b}"),
+                    Mulss | Mulsd => format!("{a} * {b}"),
+                    Divss | Divsd => format!("{a} / {b}"),
                     // SSE min/max return the second operand when unordered or both zero.
                     Minss | Minsd => {
                         format!("{{ let (a, b) = ({a}, {b}); if a < b {{ a }} else {{ b }} }}")
@@ -153,7 +151,7 @@ impl<'a> CodeGen<'a> {
                     Maxss | Maxsd => {
                         format!("{{ let (a, b) = ({a}, {b}); if a > b {{ a }} else {{ b }} }}")
                     }
-                    _ => format!("{{ let b = {b}; b.sqrt().sse(b, b) }}"),
+                    _ => format!("{b}.sqrt()"),
                 };
                 self.line(self.sse_set_scalar(instr, double, &v));
             }
