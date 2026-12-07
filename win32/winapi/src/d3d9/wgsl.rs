@@ -668,6 +668,30 @@ impl Gen<'_> {
                     "textureSampleLevel(T{slot}, S{slot}, ({coord}).{c}{arr}, ({coord}).w)"
                 );
                 let e = fixup(self.ps_key.fixups[sn as usize & 15], &e);
+                // The sampler's swizzle applies to the result, as texld's.
+                let e = format!("({e}){}", swz_str(i.src[1].swizzle));
+                out.push(self.assign(&d, &e)?);
+            }
+            op::TEXLDD => {
+                // texldd dst, coord, sampler, ddx, ddy: sampled with explicit gradients.
+                // Wine: dlls/wined3d/glsl_shader.c shader_glsl_texldd
+                let coord = self.src(&i.src[0]);
+                let (dx, dy) = (self.src(&i.src[2]), self.src(&i.src[3]));
+                let sn = i.src[1].reg.num;
+                self.samplers |= 1 << sn;
+                let ty = self.ps_key.tex_types[sn as usize & 15];
+                let c = if ty == 0 { "xy" } else { "xyz" };
+                let arr = if ty == 0 && self.ps_key.fixups[sn as usize & 15] & ARRAYED != 0 {
+                    format!(", {}", layer(sn, PS_LAYERS))
+                } else {
+                    String::new()
+                };
+                let slot = sn + self.slot_base;
+                let e = format!(
+                    "textureSampleGrad(T{slot}, S{slot}, ({coord}).{c}{arr}, ({dx}).{c}, ({dy}).{c})"
+                );
+                let e = fixup(self.ps_key.fixups[sn as usize & 15], &e);
+                let e = format!("({e}){}", swz_str(i.src[1].swizzle));
                 out.push(self.assign(&d, &e)?);
             }
             op::TEXCOORD if self.ver < 0x0104 => {
@@ -1726,6 +1750,66 @@ mod tests {
         let g = &t.wgsl;
         assert!(g.contains("if (!p0.y) {"), "{g}");
         assert!(g.contains("& 8u) != 0u)) {"), "{g}");
+    }
+
+    /// texldd samples with the given gradients (textureSampleGrad), cube maps in three
+    /// dimensions; the sampler's swizzle applies to the result.
+    #[test]
+    fn texldd() {
+        use asm::*;
+        let sh = parse(&shader(
+            PS3,
+            &[
+                dcl(5, 0, dst(reg::INPUT, 0, 15)),
+                dcl_sampler(2, 0),
+                dcl_sampler(3, 1),
+                ins(
+                    op::TEXLDD,
+                    0,
+                    &[
+                        dst(reg::TEMP, 0, 15),
+                        src(reg::INPUT, 0),
+                        src(reg::SAMPLER, 0),
+                        src(reg::CONST, 0),
+                        src(reg::CONST, 1),
+                    ],
+                ),
+                ins(
+                    op::TEXLDD,
+                    0,
+                    &[
+                        dst(reg::TEMP, 1, 15),
+                        src(reg::INPUT, 0),
+                        src_m(reg::SAMPLER, 1, 0x1b, 0), // .wzyx
+                        src(reg::CONST, 0),
+                        src(reg::CONST, 1),
+                    ],
+                ),
+                ins(
+                    op::ADD,
+                    0,
+                    &[
+                        dst(reg::COLOROUT, 0, 15),
+                        src(reg::TEMP, 0),
+                        src(reg::TEMP, 1),
+                    ],
+                ),
+            ],
+        ))
+        .unwrap();
+        let t = pixel(&sh, PsKey::default()).unwrap();
+        validate(&t.wgsl);
+        let g = &t.wgsl;
+        assert!(
+            g.contains("textureSampleGrad(T0, S0, (v0).xy, (D[cb + 0u]).xy, (D[cb + 1u]).xy)"),
+            "{g}"
+        );
+        assert!(
+            g.contains("textureSampleGrad(T1, S1, (v0).xyz, (D[cb + 0u]).xyz"),
+            "{g}"
+        );
+        assert!(g.contains(").wzyx);"), "{g}");
+        assert!(!g.contains("not translated"), "{g}");
     }
 
     #[test]
