@@ -18,6 +18,7 @@
  *   the command buffer uses submits first.
  * - `commands` counts the WebGPU calls made (the page's GL_STATS line reports them per frame). */
 import { setGameSize } from "./screen.js";
+import { REJECTED, settle } from "./gpuloss.js";
 
 export const MAGIC = 0x55475057;
 
@@ -639,7 +640,9 @@ export class WebGPUPlayer {
       if (!vs || !fs || this.warmPipelines.has(key)) return;
       const layout = this.pipelineLayout(JSON.parse(d.layout.slice(1)));
       try {
-        const pl = await this.device.createRenderPipelineAsync(pipelineDesc(d, layout, vs, fs));
+        // (A rejection not of a loss: the pipeline isn't valid any more; made, and reported, on use.)
+        const pl = await settle<any>(this.device.createRenderPipelineAsync(pipelineDesc(d, layout, vs, fs)), "createRenderPipelineAsync (warm)", this.device, () => {});
+        if (pl === REJECTED) return;
         pl.__n = layout.__n;
         if (!this.warmPipelines.has(key)) this.warmPipelines.set(key, pl);
         this.seenPipelines.add(key);
@@ -659,8 +662,8 @@ export class WebGPUPlayer {
         o = this.warmModules.get(hash53(d.code)) ?? dev.createShaderModule({ code: d.code, label: d.label });
         o.__canon = `S${hash53(d.code)}`;
         this.codes.set(o.__canon, d.code);
-        o.getCompilationInfo?.().catch(() => ({ messages: [] })).then((info: any) => {
-          const errs = info.messages.filter((m: any) => m.type === "error");
+        if (o.getCompilationInfo) settle(o.getCompilationInfo(), "getCompilationInfo", dev, this.log).then((info: any) => {
+          const errs = info === REJECTED ? [] : info.messages.filter((m: any) => m.type === "error");
           if (errs.length) {
             const lines = d.code.split("\n");
             const m = errs[0];
@@ -700,8 +703,8 @@ export class WebGPUPlayer {
         // that's known (a frame or so later).
         {
           const pl = o;
-          dev.popErrorScope().then((e: any) => {
-            if (!e) return;
+          settle(dev.popErrorScope(), "popErrorScope (pipeline)", dev, this.log).then((e: any) => {
+            if (!e || e === REJECTED) return;
             pl.__bad = true;
             this.seenPipelines.delete(key);
             this.warmPipelines.delete(key);
@@ -907,7 +910,8 @@ export class WebGPUPlayer {
       return e === 0 ? sg * m * 2 ** -24 : e === 31 ? (m ? NaN : sg * Infinity) : sg * (1 + m / 1024) * 2 ** (e - 15);
     };
     this.dumps.push(() => new Promise<void>((done) => {
-      buf.mapAsync(1).then(() => {
+      settle(buf.mapAsync(1), "mapAsync (gpudump)", this.device, this.log).then((r) => {
+        if (r === REJECTED) return done();
         const src = new Uint8Array(buf.getMappedRange());
         const cv = document.createElement("canvas");
         cv.width = w; cv.height = h;
@@ -936,7 +940,7 @@ export class WebGPUPlayer {
         buf.unmap();
         ((globalThis as any).__gpudump ??= []).push([label, cv.toDataURL("image/png")]);
         done();
-      }, () => done());
+      });
     }));
   }
 
@@ -1106,12 +1110,13 @@ export class WebGPUPlayer {
     enc.copyTextureToBuffer({ texture: tex, mipLevel: mip, origin: { x: 0, y: 0, z: layer } }, { buffer: buf, bytesPerRow: row }, { width: w, height: h, depthOrArrayLayers: 1 });
     this.queue.submit([enc.finish()]);
     this.commands += 4;
-    return buf.mapAsync((globalThis as any).GPUMapMode.READ).then(() => {
+    return settle(buf.mapAsync((globalThis as any).GPUMapMode.READ), "mapAsync (read-back)", this.device, this.log).then((r) => {
+      if (r === REJECTED) return;
       const src = new Uint8Array(buf.getMappedRange());
       const dst = new Uint8Array(this.memory.buffer);
       for (let y = 0; y < h; y++) dst.set(src.subarray(y * row, y * row + w * bpt), ptr + y * w * bpt);
       buf.unmap();
       buf.destroy();
-    }).catch((e: any) => this.log(`WebGPU: read-back failed: ${e}`));
+    });
   }
 }

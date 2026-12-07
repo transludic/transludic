@@ -26,7 +26,7 @@ import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
-import { DEVICE_WORD, gpuLoss, watchWebGpu } from "./gpuloss.js";
+import { DEVICE_WORD, gpuLoss, watchRejections, watchWebGpu } from "./gpuloss.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -1947,6 +1947,8 @@ async function main() {
     console.warn(t);
     telemetry?.sample({ kind: "webgpu", text: t });
   };
+  // Unhandled promise rejections as telemetry, by signature (gpuloss.ts).
+  watchRejections((sample) => telemetry?.sample(sample as any));
   // Before the start screen and any download: a program that needs WebGPU, in a browser without it.
   let gpu: Awaited<ReturnType<typeof requestGpu>> | undefined;
   let gpuAsked = false;

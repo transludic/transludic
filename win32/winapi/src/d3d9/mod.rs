@@ -299,6 +299,9 @@ type Lock = LockedState<State>;
 ///   answers D3DERR_DEVICENOTRESET: the program releases its D3DPOOL_DEFAULT resources and calls
 ///   Reset (as after an alt-tab), which makes the backend again (`rebuild_backend`) and stores
 ///   DEVICE_OK.
+/// The state is the word's low byte. Above it (`POLL`), while DEVICE_NOT_RESET, the program's
+/// TestCooperativeLevel and Present calls since the page stored it (`note_poll`): the page reloads
+/// only a program that keeps polling without calling Reset, never one that is merely idle.
 /// The page finds the word through Host::word ("d3d9Device", registered at CreateDevice); one
 /// that never registers it (no Direct3D 9 device) is reloaded instead. Natively it stays OK.
 pub(crate) static DEVICE_STATE: std::sync::atomic::AtomicU32 =
@@ -306,9 +309,24 @@ pub(crate) static DEVICE_STATE: std::sync::atomic::AtomicU32 =
 pub(crate) const DEVICE_OK: u32 = 0;
 pub(crate) const DEVICE_LOST: u32 = 1;
 pub(crate) const DEVICE_NOT_RESET: u32 = 2;
+/// One poll in DEVICE_STATE (the count is the word's upper 24 bits).
+pub(crate) const POLL: u32 = 1 << 8;
 
 fn device_state() -> u32 {
-    DEVICE_STATE.load(std::sync::atomic::Ordering::Acquire)
+    DEVICE_STATE.load(std::sync::atomic::Ordering::Acquire) & 0xff
+}
+
+/// The program asked whether its device is back (TestCooperativeLevel, Present): counted while
+/// it waits to be reset (web/gpuloss.ts), up to the count's maximum.
+fn note_poll() {
+    use std::sync::atomic::Ordering;
+    let _ = DEVICE_STATE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        if v & 0xff == DEVICE_NOT_RESET {
+            v.checked_add(POLL)
+        } else {
+            None
+        }
+    });
 }
 
 /// Present on a lost device: D3DERR_DEVICELOST (Wine: device.c d3d9_device_Present, swapchain.c
@@ -318,6 +336,7 @@ fn present_lost(ctx: &mut Context) -> Option<u32> {
     if device_state() == DEVICE_OK {
         return None;
     }
+    note_poll();
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         log::warn!("d3d9: the device is lost: Present answers D3DERR_DEVICELOST until Reset");
@@ -336,13 +355,11 @@ fn present_lost(ctx: &mut Context) -> Option<u32> {
 fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
     use std::sync::atomic::Ordering;
     backend::wait_idle();
+    // (Whatever the poll count: the state byte decides.)
     if DEVICE_STATE
-        .compare_exchange(
-            DEVICE_NOT_RESET,
-            DEVICE_OK,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            (v & 0xff == DEVICE_NOT_RESET).then_some(DEVICE_OK)
+        })
         .is_err()
     {
         return false;
@@ -1994,7 +2011,10 @@ pub mod IDirect3DDevice9 {
         // Wine: device.c d3d9_device_TestCooperativeLevel (not a D3D9Ex device: always the state).
         match device_state() {
             DEVICE_LOST => D3DERR_DEVICELOST,
-            DEVICE_NOT_RESET => D3DERR_DEVICENOTRESET,
+            DEVICE_NOT_RESET => {
+                note_poll();
+                D3DERR_DEVICENOTRESET
+            }
             _ => S_OK,
         }
     }
