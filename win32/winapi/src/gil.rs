@@ -347,9 +347,11 @@ fn idle_turn(now: u32, wake_at: Option<u32>, spin: bool) {
 }
 
 /// Deterministic turns: the thread holding the turn ran a quantum of guest code (bot.rs's
-/// virtual CPU): the next thread in line runs.
+/// virtual CPU): the next thread in line runs. That thread had work to do, so the idle round
+/// starts over: the clock doesn't jump to a waiter's time while another thread computes.
 pub fn preempt() {
     if parked::on() && threaded() && others_queued() {
+        progress();
         pass_turn();
     }
 }
@@ -578,6 +580,49 @@ mod tests {
         let t = turn.take();
         turn.advance();
         assert_eq!(turn.serving, t);
+    }
+
+    /// With deterministic turns, a thread that runs out its quantum (`preempt`) had work to do:
+    /// a waiter's turns while it computes aren't a round of idle turns, so the virtual clock
+    /// doesn't jump to the waiter's time.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn preemption_is_not_an_idle_turn() {
+        in_own_process("gil::tests::preemption_is_not_an_idle_turn", || {
+            unsafe { std::env::set_var("THESEUS_VCLOCK", "1") };
+            assert!(host::vclock::on());
+            watchdog(20);
+            crate::tfork::enable();
+            super::first_thread();
+            let ticket = super::thread_created();
+            let start = host::host().time();
+            // The latest clock reading the busy thread saw between its quanta.
+            let latest = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(start));
+            let l = latest.clone();
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let d = done.clone();
+            let t = std::thread::spawn(move || {
+                super::thread_body(ticket, || {
+                    for _ in 0..10 {
+                        l.store(host::host().time(), std::sync::atomic::Ordering::SeqCst);
+                        super::preempt();
+                    }
+                    d.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+            });
+            // This thread waits for 1 s while the other one computes, then lets it finish.
+            super::sleep(1000);
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                super::yield_now();
+            }
+            t.join().unwrap();
+            let busy = latest.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                busy.wrapping_sub(start) < 1000,
+                "the clock reached the waiter's time while the other thread was busy: {} ms",
+                busy.wrapping_sub(start)
+            );
+        });
     }
 
     #[test]
