@@ -1,7 +1,7 @@
 use runtime::*;
 
 use super::*;
-use crate::{Ptr, dllexport::win32flags, gdi32, handle::HANDLE, kernel32, stub};
+use crate::{Ptr, gdi32, handle::HANDLE, kernel32, stub};
 
 #[win32_derive::dllexport]
 pub fn LoadCursorA(_ctx: &mut Context, _hInstance: HINSTANCE, lpCursorName: Ptr<u8>) -> HCURSOR {
@@ -15,60 +15,69 @@ pub fn LoadIconA(_ctx: &mut Context, _hInstance: HINSTANCE, lpIconName: Ptr<u8>)
     0xc_0000 | (lpIconName.addr & 0xffff)
 }
 
-#[derive(Debug, PartialEq, Eq, win32_derive::ABIEnum)]
-pub enum IMAGE {
-    BITMAP = 0,
-    ICON = 1,
-    CURSOR = 2,
-}
-
-win32flags! {
-    pub struct LR {
-        // TODO: add flags
-    }
-}
+const IMAGE_BITMAP: u32 = 0;
+const IMAGE_ICON: u32 = 1;
+const IMAGE_CURSOR: u32 = 2;
+const LR_LOADFROMFILE: u32 = 0x10;
+const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
 
 fn is_intresource(x: u32) -> bool {
     x >> 16 == 0
 }
 
+/// LoadImageA: a bitmap resource as a GDI bitmap (as LoadBitmapA, from any of the program's
+/// modules), an icon or cursor as LoadIconA/LoadCursorA's handle (they aren't drawn), and 0 for
+/// any other type, as Wine's.
+// Wine: dlls/user32/cursoricon.c LoadImageA, LoadImageW (IMAGE_BITMAP -> BITMAP_Load,
+// IMAGE_ICON/IMAGE_CURSOR -> CURSORICON_Load, others 0)
 #[win32_derive::dllexport]
 pub fn LoadImageA(
     ctx: &mut Context,
     hInst: HINSTANCE,
     name: Ptr<u8>,
-    typ: IMAGE,
+    typ: u32,
     cx: u32,
     cy: u32,
-    fuLoad: LR,
+    fuLoad: u32,
 ) -> HANDLE {
-    assert!(hInst == 0 || hInst == kernel32::lock().image_base);
-
-    assert!(is_intresource(name.addr));
-    let name = exe::ResourceName::Id(name.addr);
-
-    assert!(typ == IMAGE::BITMAP);
-    let typ = exe::ResourceName::Id(match typ {
-        IMAGE::CURSOR => exe::RT::CURSOR,
-        IMAGE::BITMAP => exe::RT::BITMAP,
-        IMAGE::ICON => exe::RT::ICON,
-    } as u32);
-
-    // assert!(cx == 0);
-    // assert!(cy == 0);
-    assert!(fuLoad.is_empty());
-
-    let Some(buf) = kernel32::lock().find_resource(ctx, typ, name) else {
-        log::warn!("LoadImage: resource not found");
+    if fuLoad & LR_LOADFROMFILE != 0 {
+        crate::faked::faked!("user32", "LoadImageA(LR_LOADFROMFILE) refused: 0");
+        return HANDLE::null();
+    }
+    match typ {
+        IMAGE_ICON | IMAGE_CURSOR => {
+            // CURSORICON_Load's icon: no cursor or icon is drawn, so a stable non-null handle
+            // per resource, as LoadIconA/LoadCursorA give.
+            crate::faked::faked!("user32", "LoadImageA(IMAGE_ICON/CURSOR): an undrawn handle");
+            return HANDLE::from_raw(0xc_0000 | (name.addr & 0xffff));
+        }
+        IMAGE_BITMAP => {}
+        _ => return HANDLE::null(),
+    }
+    let wide: widestring::U16String;
+    let res_name = if is_intresource(name.addr) {
+        exe::ResourceName::Id(name.addr)
+    } else {
+        wide = widestring::U16String::from_str(&ctx.memory.read_str(name.addr).to_string());
+        exe::ResourceName::Name(&wide)
+    };
+    let found = kernel32::lock().find_resource_in(
+        ctx,
+        hInst,
+        exe::ResourceName::Id(exe::RT::BITMAP as u32),
+        res_name,
+    );
+    let Some(buf) = found else {
+        log::warn!("LoadImageA({hInst:#x}, {:#x}): not found", name.addr);
+        kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
         return HANDLE::null();
     };
     let (mut bitmap, pixels) = gdi32::Bitmap::parse(buf);
-    assert_eq!(bitmap.width, cx);
-    assert_eq!(bitmap.height, cy);
-
-    let pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) };
-    bitmap.pixels = pixels as u32;
-
+    if (cx != 0 && cx != bitmap.width) || (cy != 0 && cy != bitmap.height) {
+        // BITMAP_Load stretches to the asked size; this one stays as the resource has it.
+        crate::faked::faked!("user32", "LoadImageA: bitmap not stretched to cx/cy");
+    }
+    bitmap.pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) } as u32;
     gdi32::lock().new_bitmap_handle(bitmap).0
 }
 

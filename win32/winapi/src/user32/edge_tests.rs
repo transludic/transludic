@@ -219,3 +219,19 @@ fn is_window_unicode() {
         assert!(IsWindowUnicode(&mut ctx, a));
     });
 }
+
+/// LoadImageA with types and flags Wine's cursoricon tests pass (dlls/user32/tests/cursoricon.c
+/// test_LoadImage): an unknown type (IMAGE_ENHMETAFILE 3, 0x55) is 0 as in Wine's LoadImageW,
+/// LR_LOADFROMFILE is refused, an icon is a handle; none panics.
+#[test]
+fn load_image_types() {
+    use crate::Ptr;
+    let mut ctx = context();
+    let load =
+        |ctx: &mut _, typ, flags| crate::user32::LoadImageA(ctx, 0, Ptr::new(1), typ, 0, 0, flags);
+    assert!(load(&mut ctx, 3, 0).is_null());
+    assert!(load(&mut ctx, 0x55, 0).is_null());
+    assert!(load(&mut ctx, 0, 0x10).is_null());
+    assert!(!load(&mut ctx, 1, 0).is_null());
+    assert!(!load(&mut ctx, 2, 0x8000).is_null());
+}
