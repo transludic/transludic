@@ -630,11 +630,15 @@ fn ignored_render_state(state: u32) -> Option<(&'static str, u32)> {
         157 => ("D3DRS_POINTSCALEENABLE", 0),
         163 => ("D3DRS_PATCHEDGESTYLE", 0),
         167 => ("D3DRS_INDEXEDVERTEXBLENDENABLE", 0),
+        // Neither backend applies a polygon offset yet (issue 235). Wine: wined3d ffp_gl.c
+        // state_depthbias (glPolygonOffset from DEPTHBIAS and SLOPESCALEDEPTHBIAS).
+        175 => ("D3DRS_SLOPESCALEDEPTHBIAS", 0),
         184 => ("D3DRS_ENABLEADAPTIVETESSELLATION", 0),
         190 => ("D3DRS_COLORWRITEENABLE1", 0xf),
         191 => ("D3DRS_COLORWRITEENABLE2", 0xf),
         192 => ("D3DRS_COLORWRITEENABLE3", 0xf),
         194 => ("D3DRS_SRGBWRITEENABLE", 0),
+        195 => ("D3DRS_DEPTHBIAS", 0),
         _ => return None,
     })
 }
@@ -3245,9 +3249,15 @@ pub mod IDirect3DDevice9 {
         dst_point: u32,
     ) -> u32 {
         note("IDirect3DDevice9::UpdateSurface");
-        // Both live in guest memory: copy the bytes (whole surfaces of one format; rects are
-        // taken whole when they cover the surface).
-        let _ = (src_rect, dst_point);
+        // Both live in guest memory: copy the bytes (whole surfaces of one format). A source
+        // rect or destination point is not honoured: the copy starts at both surfaces' origin
+        // (issue 237). Wine: wined3d_device_context_copy_sub_resource_region copies the rect.
+        if src_rect != 0 || dst_point != 0 {
+            crate::faked::faked!(
+                "d3d9",
+                "UpdateSurface: source rect / destination point ignored (whole-surface copy)"
+            );
+        }
         let (Some((s, so)), Some((d, dobj))) =
             (object_data(ctx, src_surface), object_data(ctx, dst_surface))
         else {
@@ -3324,6 +3334,12 @@ pub mod IDirect3DDevice9 {
         _pDestSurface: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetFrontBufferData");
+        // The destination is left as it is (issue 236). Wine:
+        // wined3d_swapchain_get_front_buffer_data copies the front buffer into it.
+        crate::faked::faked!(
+            "d3d9",
+            "GetFrontBufferData: destination not written (no front-buffer read-back)"
+        );
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::GetFrontBufferData iSwapChain={:#x} pDestSurface={:#x}",
