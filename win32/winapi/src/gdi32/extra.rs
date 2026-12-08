@@ -88,6 +88,7 @@ pub fn CreateDIBSection(
         .alloc(&mut ctx.memory, size.max(4));
     ctx.memory[pixels..][..size as usize].fill(0);
     bitmap.pixels = pixels;
+    bitmap.dib = true;
     log::info!("CreateDIBSection: {bitmap:?}");
     if ppvBits.addr != 0 {
         ctx.memory.write::<u32>(ppvBits.addr, pixels);

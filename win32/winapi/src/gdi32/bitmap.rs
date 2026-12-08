@@ -150,45 +150,67 @@ pub fn SetDIBitsToDevice(
     lpbmi: Ptr<u8>, /* BITMAPINFO */
     ColorUse: u32,  /* DIB_USAGE */
 ) -> u32 {
-    let (bmp_src, _) = Bitmap::parse(&ctx.memory[lpbmi.addr..]);
-
-    assert_eq!(StartScan, 0);
-    assert_eq!(ColorUse, 0); // DIB_RGB_COLORS
-    assert_eq!(cLines, h); // why would these ever be different?
-
-    let state = gdi32::lock();
-    let dc_dst = state.dcs.get(hdc).unwrap();
-    let bmp_dst = &dc_dst.bitmap.1;
-    assert!(bmp_dst.is_simple());
-
-    let [pixels_src, pixels_dst] = ctx
-        .memory
-        .bytes
-        .get_disjoint_mut([
-            lpvBits.addr as usize..(lpvBits.addr + (h * bmp_src.stride())) as usize,
-            bmp_dst.pixels_range(),
-        ])
-        .unwrap();
-
-    // for i in (0..pixels_src.len()).step_by(bmp_src.stride() as usize) {
-    //     log::info!("{:x?}", &pixels_src[i..][..bmp_src.stride() as usize]);
-    // }
-
-    for y in 0..h {
-        let dst = &mut pixels_dst[((yDest + y) * bmp_dst.stride() + xDest * 4) as usize..];
-        let y_src = ySrc + y;
-        bmp_src.read_pixels(
-            pixels_src,
-            if bmp_src.is_bottom_up {
-                h - y_src - 1
-            } else {
-                y_src
-            },
-            xSrc,
-            xSrc + w,
-            dst,
-        );
+    // Wine: dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal: NULL bits or info, or an unknown
+    // DC, is 0; else the scan lines set.
+    if lpvBits.addr == 0 || lpbmi.addr == 0 {
+        return 0;
     }
-
+    let header_size = ctx.memory.read::<u32>(lpbmi.addr);
+    if header_size != 12 && header_size < 40 {
+        return 0;
+    }
+    let (bmp_src, _) = Bitmap::parse(&ctx.memory[lpbmi.addr..]);
+    let state = gdi32::lock();
+    let Some(dc_dst) = state.dcs.get(hdc) else {
+        return 0;
+    };
+    let bmp_dst = dc_dst.bitmap.1.clone();
+    drop(state);
+    // What is drawn: all of a DIB_RGB_COLORS image from scan 0, rows inside both bitmaps,
+    // into a 32-bit top-down bitmap. Anything else draws nothing (faked): Wine does it all.
+    let inside = |x: u32, y: u32, w: u32, h: u32, bw: u32, bh: u32| {
+        x.checked_add(w).is_some_and(|e| e <= bw) && y.checked_add(h).is_some_and(|e| e <= bh)
+    };
+    if StartScan != 0
+        || ColorUse != 0
+        || cLines != h
+        || !bmp_dst.is_simple()
+        || !inside(xDest, yDest, w, h, bmp_dst.width, bmp_dst.height)
+        || !inside(xSrc, ySrc, w, h, bmp_src.width, bmp_src.height)
+    {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice other than a whole DIB_RGB_COLORS image into a 32-bit top-down bitmap: nothing drawn"
+        );
+        return cLines;
+    }
+    let src_len = (bmp_src.height as usize).saturating_mul(bmp_src.stride() as usize);
+    let Some(pixels_src) =
+        crate::guest::bytes(&ctx.memory, lpvBits.addr, src_len).map(<[u8]>::to_vec)
+    else {
+        return 0;
+    };
+    let Some(pixels_dst) = ctx.memory.bytes.get_mut(bmp_dst.pixels_range()) else {
+        return 0;
+    };
+    let stride = bmp_dst.stride() as usize;
+    for y in 0..h {
+        let at = (yDest.saturating_add(y) as usize)
+            .saturating_mul(stride)
+            .saturating_add((xDest as usize).saturating_mul(4));
+        let Some(dst) = pixels_dst
+            .get_mut(at..)
+            .and_then(|d| d.get_mut(..(w as usize).saturating_mul(4)))
+        else {
+            break;
+        };
+        let row = ySrc.saturating_add(y);
+        let row = if bmp_src.is_bottom_up {
+            bmp_src.height.saturating_sub(row).saturating_sub(1)
+        } else {
+            row
+        };
+        bmp_src.read_pixels(&pixels_src, row, xSrc, xSrc.saturating_add(w), dst);
+    }
     cLines
 }

@@ -92,6 +92,8 @@ pub struct Bitmap {
     pub bgrx: bool,
     /// 16-bit pixels' red, green and blue masks: BI_BITFIELDS's, else 5-5-5 (BI_RGB).
     pub masks: [u32; 3],
+    /// A DIB section (CreateDIBSection): GetObject describes it as a DIBSECTION, with its bits.
+    pub dib: bool,
 }
 
 /// BI_RGB's 16-bit layout. Wine: dlls/win32u/dibdrv/dc.c bit_fields_555
@@ -148,6 +150,7 @@ impl Bitmap {
             pixels,
             bgrx: false,
             masks: MASKS_555,
+            dib: false,
         }
     }
 
@@ -237,6 +240,7 @@ impl Bitmap {
             pixels: 0,
             bgrx: true,
             masks: MASKS_555,
+            dib: false,
         };
         (bitmap, pixels)
     }
@@ -277,6 +281,7 @@ impl Bitmap {
             pixels: 0,
             bgrx: true,
             masks: MASKS_555,
+            dib: false,
         };
         (bitmap, pixels)
     }
