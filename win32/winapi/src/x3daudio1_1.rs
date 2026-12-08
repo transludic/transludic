@@ -48,8 +48,9 @@
 //! Calculate computes from whatever it is given. This port does the same, with these exceptions,
 //! where release FAudio's behaviour is undefined (a fault or a write outside the arrays):
 //! - a required pointer (handle, listener, emitter, DSP settings, a matrix or delay array the
-//!   flags ask for) that is NULL or not guest memory, or a curve, cone or azimuth array that
-//!   isn't: the call stops at that access, logged (Windows would fault there). Results already
+//!   flags ask for) that is NULL or not guest memory, or a curve, cone or azimuth array the
+//!   calculation follows that isn't: the call stops at that access, logged (Windows would fault
+//!   there). Pointers the flags don't make it follow are never checked, as in Wine. Results already
 //!   written stay written, as they would before a fault.
 //! - a matrix element FAudio would write outside the matrix because the speaker configuration has
 //!   no LFE speaker (an emitter channel at azimuth 2PI, or X3DAUDIO_CALCULATE_REDIRECT_TO_LFE,
@@ -159,6 +160,32 @@ fn rd_ptr(mem: &Memory, abi: Abi, addr: u32, what: &'static str) -> R<u32> {
         return Err(Fault(what));
     }
     Ok(lo)
+}
+
+/// A pointer field of the listener or emitter, as stored (4 or 8 bytes), checked only where
+/// F3DAudioCalculate dereferences it: a pointer the call never follows (a curve whose flag
+/// isn't set) never stops it, whatever its value, as in Wine's release build.
+#[derive(Clone, Copy, PartialEq)]
+struct GuestPtr(u64);
+
+impl GuestPtr {
+    fn is_null(self) -> bool {
+        self.0 == 0
+    }
+    /// The guest address, for a dereference: one above 4 GB (an x64 pointer) isn't guest memory.
+    fn addr(self, what: &'static str) -> R<u32> {
+        u32::try_from(self.0).map_err(|_| Fault(what))
+    }
+}
+
+fn rd_guest_ptr(mem: &Memory, abi: Abi, addr: u32, what: &'static str) -> R<GuestPtr> {
+    let lo = u64::from(rd_u32(mem, addr, what)?);
+    let hi = if abi.ptr == 8 {
+        u64::from(rd_u32(mem, addr.wrapping_add(4), what)?)
+    } else {
+        0
+    };
+    Ok(GuestPtr(hi << 32 | lo))
 }
 
 fn wr_f32(mem: &mut Memory, addr: u32, v: f32, what: &'static str) -> R<()> {
@@ -365,10 +392,13 @@ enum Curve {
     Default([(f32, f32); 2]),
 }
 
-fn rd_curve(mem: &Memory, abi: Abi, addr: u32, what: &'static str) -> R<Option<Curve>> {
-    if addr == 0 {
+/// The F3DAUDIO_DISTANCE_CURVE at `p`, read where the calculation uses it; NULL is no curve.
+fn rd_curve(mem: &Memory, abi: Abi, p: GuestPtr) -> R<Option<Curve>> {
+    let what = "distance curve";
+    if p.is_null() {
         return Ok(None);
     }
+    let addr = p.addr(what)?;
     Ok(Some(Curve::Guest {
         points: rd_ptr(mem, abi, addr, what)?,
         count: rd_u32(mem, addr.wrapping_add(abi.ptr), what)?,
@@ -404,7 +434,7 @@ struct Listener {
     orient_top: Vector,
     position: Vector,
     velocity: Vector,
-    cone: u32,
+    cone: GuestPtr,
 }
 
 fn rd_listener(mem: &Memory, abi: Abi, at: u32) -> R<Listener> {
@@ -414,13 +444,13 @@ fn rd_listener(mem: &Memory, abi: Abi, at: u32) -> R<Listener> {
         orient_top: rd_vector(mem, at.wrapping_add(12), w)?,
         position: rd_vector(mem, at.wrapping_add(24), w)?,
         velocity: rd_vector(mem, at.wrapping_add(36), w)?,
-        cone: rd_ptr(mem, abi, at.wrapping_add(48), w)?,
+        cone: rd_guest_ptr(mem, abi, at.wrapping_add(48), w)?,
     })
 }
 
 /// F3DAUDIO_EMITTER.
 struct Emitter {
-    cone: u32,
+    cone: GuestPtr,
     orient_front: Vector,
     orient_top: Vector,
     position: Vector,
@@ -429,12 +459,12 @@ struct Emitter {
     inner_radius_angle: f32,
     channel_count: u32,
     channel_radius: f32,
-    channel_azimuths: u32,
-    volume_curve: Option<Curve>,
-    lfe_curve: Option<Curve>,
-    lpf_direct_curve: Option<Curve>,
-    lpf_reverb_curve: Option<Curve>,
-    reverb_curve: Option<Curve>,
+    channel_azimuths: GuestPtr,
+    volume_curve: GuestPtr,
+    lfe_curve: GuestPtr,
+    lpf_direct_curve: GuestPtr,
+    lpf_reverb_curve: GuestPtr,
+    reverb_curve: GuestPtr,
     curve_distance_scaler: f32,
     doppler_scaler: f32,
 }
@@ -445,18 +475,17 @@ fn rd_emitter(mem: &Memory, abi: Abi, at: u32) -> R<Emitter> {
     let f = |o: u32| rd_f32(mem, at.wrapping_add(o), w);
     // pChannelAzimuths, then the five curve pointers.
     let ptrs = p.wrapping_add(64);
-    let curve = |k: u32| -> R<Option<Curve>> {
-        let pc = rd_ptr(
+    let curve = |k: u32| {
+        rd_guest_ptr(
             mem,
             abi,
             at.wrapping_add(ptrs).wrapping_add(p.wrapping_mul(k)),
             w,
-        )?;
-        rd_curve(mem, abi, pc, "distance curve")
+        )
     };
     let scalers = ptrs.wrapping_add(p.wrapping_mul(6));
     Ok(Emitter {
-        cone: rd_ptr(mem, abi, at, w)?,
+        cone: rd_guest_ptr(mem, abi, at, w)?,
         orient_front: rd_vector(mem, at.wrapping_add(p), w)?,
         orient_top: rd_vector(mem, at.wrapping_add(p).wrapping_add(12), w)?,
         position: rd_vector(mem, at.wrapping_add(p).wrapping_add(24), w)?,
@@ -465,7 +494,7 @@ fn rd_emitter(mem: &Memory, abi: Abi, at: u32) -> R<Emitter> {
         inner_radius_angle: f(p.wrapping_add(52))?,
         channel_count: rd_u32(mem, at.wrapping_add(p).wrapping_add(56), w)?,
         channel_radius: f(p.wrapping_add(60))?,
-        channel_azimuths: rd_ptr(mem, abi, at.wrapping_add(ptrs), w)?,
+        channel_azimuths: rd_guest_ptr(mem, abi, at.wrapping_add(ptrs), w)?,
         volume_curve: curve(1)?,
         lfe_curve: curve(2)?,
         lpf_direct_curve: curve(3)?,
@@ -1044,10 +1073,16 @@ fn calculate_matrix(
     abi: Abi,
 ) -> R<()> {
     let cur_config = get_config_info(channel_mask);
-    let mut attenuation =
-        compute_distance_attenuation(mem, normalized_distance, emitter.volume_curve)?;
-    let mut lfe_attenuation =
-        compute_distance_attenuation(mem, normalized_distance, emitter.lfe_curve)?;
+    let mut attenuation = compute_distance_attenuation(
+        mem,
+        normalized_distance,
+        rd_curve(mem, abi, emitter.volume_curve)?,
+    )?;
+    let mut lfe_attenuation = compute_distance_attenuation(
+        mem,
+        normalized_distance,
+        rd_curve(mem, abi, emitter.lfe_curve)?,
+    )?;
 
     if emitter.inner_radius_angle != 0.0 {
         note_once(
@@ -1057,8 +1092,8 @@ fn calculate_matrix(
     }
 
     // (For both cones the angle may be NaN at distance 0; ComputeConeParameter checks that.)
-    if listener.cone != 0 {
-        let cone = rd_cone(mem, listener.cone, "listener cone")?;
+    if !listener.cone.is_null() {
+        let cone = rd_cone(mem, listener.cone.addr("listener cone")?, "listener cone")?;
         // Negated (FAudio: "because we need listenerToEmitter in this case"), so the angle is
         // never above half the inner angle and the listener cone always gives InnerVolume
         // unless it is omnidirectional: FAudio's behaviour, kept.
@@ -1076,8 +1111,8 @@ fn calculate_matrix(
         lfe_attenuation *= listener_cone_param;
     }
 
-    if emitter.cone != 0 && emitter.channel_count == 1 {
-        let cone = rd_cone(mem, emitter.cone, "emitter cone")?;
+    if !emitter.cone.is_null() && emitter.channel_count == 1 {
+        let cone = rd_cone(mem, emitter.cone.addr("emitter cone")?, "emitter cone")?;
         let angle =
             (vector_dot(emitter.orient_front, emitter_to_listener) / e_to_l_distance).acos();
         let emitter_cone_param = compute_cone_parameter(
@@ -1114,10 +1149,13 @@ fn calculate_matrix(
         let mut iec: u32 = 0;
         while iec < emitter.channel_count {
             let mut cur_em_azimuth = 0.0f32;
-            if emitter.channel_azimuths != 0 {
+            if !emitter.channel_azimuths.is_null() {
                 cur_em_azimuth = rd_f32(
                     mem,
-                    emitter.channel_azimuths.wrapping_add(iec.wrapping_mul(4)),
+                    emitter
+                        .channel_azimuths
+                        .addr("channel azimuths")?
+                        .wrapping_add(iec.wrapping_mul(4)),
                     "channel azimuths",
                 )?;
             }
@@ -1156,8 +1194,11 @@ fn calculate_matrix(
                 // (Multi-channel emitters dereference pChannelAzimuths unconditionally.)
                 let em_ch_azimuth = rd_f32(
                     mem,
-                    required(emitter.channel_azimuths, "channel azimuths")?
-                        .wrapping_add(iec.wrapping_mul(4)),
+                    required(
+                        emitter.channel_azimuths.addr("channel azimuths")?,
+                        "channel azimuths",
+                    )?
+                    .wrapping_add(iec.wrapping_mul(4)),
                     "channel azimuths",
                 )?;
                 if em_ch_azimuth == X3DAUDIO_2PI {
@@ -1327,17 +1368,17 @@ fn calculate(
     }
 
     if flags & X3DAUDIO_CALCULATE_LPF_DIRECT != 0 {
-        let curve = emitter.lpf_direct_curve.unwrap_or(LPF_DIRECT_DEFAULT);
+        let curve = rd_curve(mem, abi, emitter.lpf_direct_curve)?.unwrap_or(LPF_DIRECT_DEFAULT);
         let v = compute_distance_attenuation(mem, normalized_distance, Some(curve))?;
         wr_f32(mem, o.lpf_direct, v, "DSP settings")?;
     }
     if flags & X3DAUDIO_CALCULATE_LPF_REVERB != 0 {
-        let curve = emitter.lpf_reverb_curve.unwrap_or(LPF_REVERB_DEFAULT);
+        let curve = rd_curve(mem, abi, emitter.lpf_reverb_curve)?.unwrap_or(LPF_REVERB_DEFAULT);
         let v = compute_distance_attenuation(mem, normalized_distance, Some(curve))?;
         wr_f32(mem, o.lpf_reverb, v, "DSP settings")?;
     }
     if flags & X3DAUDIO_CALCULATE_REVERB != 0 {
-        let curve = emitter.reverb_curve.unwrap_or(REVERB_DEFAULT);
+        let curve = rd_curve(mem, abi, emitter.reverb_curve)?.unwrap_or(REVERB_DEFAULT);
         let v = compute_distance_attenuation(mem, normalized_distance, Some(curve))?;
         wr_f32(mem, o.reverb_level, v, "DSP settings")?;
     }
@@ -2197,11 +2238,11 @@ mod tests {
                 want.emitter_velocity
             ]
         );
-        // An x64 pointer above 4 GB isn't guest memory.
+        // An x64 pointer above 4 GB isn't guest memory: the listener cone, followed under MATRIX.
         put(&mut ctx, LISTENER.wrapping_add(48), &[LISTENER, 1]);
         assert_eq!(
             calculate(&mut ctx.memory, X64, HANDLE, LISTENER, EMITTER, flags, DSP),
-            Err(Fault("listener"))
+            Err(Fault("listener cone"))
         );
     }
 
@@ -2331,5 +2372,69 @@ mod tests {
             calculate(&mut ctx.memory, I386, HANDLE, LISTENER, EMITTER, M, DSP),
             Ok(())
         );
+    }
+
+    /// Pointers the flags don't make FAudio follow are never checked (Wine's release build
+    /// doesn't dereference them): unmapped curves with DOPPLER alone, and unmapped LPF and
+    /// reverb curves under MATRIX | DOPPLER, still compute.
+    #[test]
+    fn unused_pointers_unchecked() {
+        let mut ctx = context();
+        let p = [0.0, 0.0, 10.0];
+        let s = Scene {
+            curves: [NOWHERE; 5],
+            emitter_velocity: [0.0, 0.0, -10.0],
+            ..at(p)
+        };
+        let out = run(&mut ctx, &s, SPEAKER_STEREO, X3DAUDIO_CALCULATE_DOPPLER);
+        assert_eq!(out.doppler, 0x3f83_d68c);
+        let s = Scene {
+            curves: [0, 0, NOWHERE, NOWHERE, NOWHERE],
+            ..s
+        };
+        let out = run(&mut ctx, &s, SPEAKER_STEREO, M | X3DAUDIO_CALCULATE_DOPPLER);
+        assert_eq!(out.matrix, [0x3d4c_cccd, 0x3d4c_cccd]);
+        assert_eq!(out.doppler, 0x3f83_d68c);
+        // ... but a curve the flags use stops the call there.
+        setup(&mut ctx, I386, &s, SPEAKER_STEREO);
+        assert_eq!(
+            calculate(
+                &mut ctx.memory,
+                I386,
+                HANDLE,
+                LISTENER,
+                EMITTER,
+                X3DAUDIO_CALCULATE_REVERB,
+                DSP
+            ),
+            Err(Fault("distance curve"))
+        );
+        // An x64 cone pointer above 4 GB, unused by a multi-channel emitter: not checked.
+        putf(&mut ctx, AZIMUTHS, &[4.712389, 1.570796]);
+        let m = Scene {
+            channel_count: 2,
+            channel_radius: 1.0,
+            azimuths: AZIMUTHS,
+            ..at(p)
+        };
+        setup(&mut ctx, X64, &m, SPEAKER_STEREO);
+        put(&mut ctx, EMITTER, &[CONE, 1]);
+        assert_eq!(
+            calculate(&mut ctx.memory, X64, HANDLE, LISTENER, EMITTER, M, DSP),
+            Ok(())
+        );
+    }
+
+    /// The x64-named exports outside long mode (a 32-bit program never imports them) take the
+    /// i386 layout: the same results as the decorated names.
+    #[test]
+    fn x64_names_outside_long_mode() {
+        let mut ctx = context();
+        let s = at([3.0, 0.0, 4.0]);
+        let want = run(&mut ctx, &s, SPEAKER_STEREO, M);
+        let n = setup(&mut ctx, I386, &s, SPEAKER_STEREO);
+        X3DAudioInitialize(&mut ctx, SPEAKER_STEREO, SPEED, HANDLE);
+        X3DAudioCalculate(&mut ctx, HANDLE, LISTENER, EMITTER, M, DSP);
+        assert_eq!(read_out(&ctx, I386, n).matrix, want.matrix);
     }
 }
