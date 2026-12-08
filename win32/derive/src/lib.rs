@@ -27,14 +27,9 @@ mod stub_kind {
     pub const IGNORES_FAILS: u8 = 8;
 }
 
-/// Whether a builtin accepts its arguments and ignores them all: it has at least one besides
-/// the context (`this` counts: a method that ignores its object), each named `_...`, and its body is a constant (a literal or a
-/// constant's path) after nothing but logging and counting calls. DirectSound 3D's methods
-/// were such (`note(..); S_OK`): Blood Money's sound effects asked for 3D attenuation, got
-/// S_OK, and played at full volume.
-fn ignores_args(sig: &Signature, block: &Block) -> bool {
-    let names: Vec<String> = sig
-        .inputs
+/// The argument names of a builtin (the context excluded; `this` included).
+fn arg_names(sig: &Signature) -> Vec<String> {
+    sig.inputs
         .iter()
         .skip(1)
         .filter_map(|a| match a {
@@ -44,18 +39,110 @@ fn ignores_args(sig: &Signature, block: &Block) -> bool {
             },
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// Every identifier in `tokens`, nested groups included.
+fn idents_in(tokens: proc_macro2::TokenStream, out: &mut Vec<String>) {
+    for t in tokens {
+        match t {
+            proc_macro2::TokenTree::Group(g) => idents_in(g.stream(), out),
+            proc_macro2::TokenTree::Ident(i) => out.push(i.to_string()),
+            _ => {}
+        }
+    }
+}
+
+fn mentions(tokens: proc_macro2::TokenStream, names: &[String]) -> bool {
+    let mut ids = Vec::new();
+    idents_in(tokens, &mut ids);
+    ids.iter().any(|i| names.contains(i))
+}
+
+/// A logging statement: a logging macro (`log::info!`, `trace!`...), or an `if` without `else`
+/// whose block is only logging (`if tracing() { log::info!(..) }`, which shows the arguments
+/// without using them).
+fn is_logging(stmt: &Stmt) -> bool {
+    let logging = |m: &str| matches!(m, "info" | "warn" | "debug" | "trace" | "error");
+    if stmt_macro(stmt).is_some_and(|m| logging(&m)) {
+        return true;
+    }
+    match stmt {
+        Stmt::Expr(
+            Expr::If(ExprIf {
+                then_branch,
+                else_branch: None,
+                ..
+            }),
+            _,
+        ) => then_branch.stmts.iter().all(is_logging),
+        _ => false,
+    }
+}
+
+/// A forwarding branch: an `if` without `else` whose block ends in `return` (opengl32's
+/// `if crate::gl::active() { exports::glRotatef(..); return; }`): the work happens on another
+/// front, and what follows it is what this builtin does on its own.
+fn is_forward(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Expr(
+            Expr::If(ExprIf {
+                then_branch,
+                else_branch: None,
+                ..
+            }),
+            _,
+        ) => matches!(
+            then_branch.stmts.last(),
+            Some(Stmt::Expr(Expr::Return(_), _))
+        ),
+        _ => false,
+    }
+}
+
+/// Whether a builtin accepts its arguments and ignores them all, and where its own part starts
+/// (after any forwarding branches): it has at least one argument besides the context (`this`
+/// counts: a method that ignores its object), and once logging (trace blocks included) and
+/// forwarding branches are set aside, its body is a constant (a literal or a constant's path;
+/// nothing for a function without a result) after nothing but plain calls that name no
+/// argument (`note("...")`). DirectSound 3D's methods were such (`note(..); S_OK`): Blood
+/// Money's sound effects asked for 3D attenuation, got S_OK, and played at full volume. An
+/// `if tracing() { log::info!(.., x) }` (issue 114) or a forward to the compat GL front
+/// (issue 162) hid such bodies. A body that reports itself (`faked!`, `stub!`,
+/// `unimplemented_call!`) isn't silent, so isn't one.
+///
+/// Some(index of the first statement after the last forwarding branch) when it ignores them.
+fn ignores_args(sig: &Signature, block: &Block) -> Option<usize> {
+    let names = arg_names(sig);
     // AddRef and Release of an object that isn't counted are right to ignore it.
     let name = sig.ident.to_string();
-    if names.is_empty()
-        || !names.iter().all(|n| n.starts_with('_'))
-        || matches!(name.as_str(), "AddRef" | "Release")
-    {
-        return false;
+    if names.is_empty() || matches!(name.as_str(), "AddRef" | "Release") {
+        return None;
     }
-    let Some((last, before)) = block.stmts.split_last() else {
-        return false;
-    };
+    let mut macros = Vec::new();
+    macros_in(block.to_token_stream(), &mut macros);
+    if macros
+        .iter()
+        .any(|m| matches!(m.as_str(), "faked" | "stub" | "unimplemented_call"))
+    {
+        return None;
+    }
+    let start = block
+        .stmts
+        .iter()
+        .rposition(is_forward)
+        .map_or(0, |i| i + 1);
+    // Forwards only before the builtin's own part; logging anywhere.
+    let own: Vec<&Stmt> = block.stmts[start..]
+        .iter()
+        .filter(|s| !is_logging(s))
+        .collect();
+    if block.stmts[..start]
+        .iter()
+        .any(|s| !is_forward(s) && !is_logging(s))
+    {
+        return None;
+    }
     let constant = |e: &Expr| match e {
         Expr::Lit(_) => true,
         Expr::Path(p) => p.path.segments.last().is_some_and(|s| {
@@ -66,18 +153,53 @@ fn ignores_args(sig: &Signature, block: &Block) -> bool {
         }),
         _ => false,
     };
-    let ret = match last {
-        Stmt::Expr(e, None) => constant(e),
-        Stmt::Expr(Expr::Return(ExprReturn { expr: Some(e), .. }), _) => constant(e),
-        _ => false,
+    let void = matches!(sig.output, ReturnType::Default);
+    let (body, ret_ok) = match own.split_last() {
+        None => (&own[..], void),
+        Some((last, before)) => match last {
+            Stmt::Expr(e, None) if !void => (before, constant(e)),
+            Stmt::Expr(Expr::Return(ExprReturn { expr: Some(e), .. }), _) if !void => {
+                (before, constant(e))
+            }
+            _ if void => (&own[..], true),
+            _ => (before, false),
+        },
     };
-    // Before it: logging macros and plain function calls (`note("...")`) only.
-    ret && before.iter().all(|s| match s {
-        Stmt::Macro(_) => true,
-        Stmt::Expr(Expr::Macro(_), _) => true,
-        Stmt::Expr(Expr::Call(_), Some(_)) => true,
+    // Before it: plain function calls that name no argument and not the context
+    // (`note("...")`) only: a call given the context does work (`swap_buffers(ctx)`).
+    let mut named = names.clone();
+    if let Some(FnArg::Typed(t)) = sig.inputs.first()
+        && let Pat::Ident(i) = t.pat.as_ref()
+    {
+        named.push(i.ident.to_string());
+    }
+    let quiet = body.iter().all(|s| match s {
+        Stmt::Macro(_) | Stmt::Expr(Expr::Macro(_), _) => true,
+        Stmt::Expr(e @ Expr::Call(_), Some(_)) => !mentions(e.to_token_stream(), &named),
         _ => false,
-    })
+    });
+    if ret_ok && quiet {
+        return Some(start);
+    }
+    // The rule before trace blocks and forwards were set aside, which let a call take the
+    // context: every argument `_`-named, the body a constant after logging and plain calls.
+    let old = names.iter().all(|n| n.starts_with('_'))
+        && block.stmts.split_last().is_some_and(|(last, before)| {
+            let ret = match last {
+                Stmt::Expr(e, None) => constant(e),
+                Stmt::Expr(Expr::Return(ExprReturn { expr: Some(e), .. }), _) => constant(e),
+                _ => false,
+            };
+            ret && before.iter().all(|s| {
+                matches!(
+                    s,
+                    Stmt::Macro(_)
+                        | Stmt::Expr(Expr::Macro(_), _)
+                        | Stmt::Expr(Expr::Call(_), Some(_))
+                )
+            })
+        });
+    old.then_some(0)
 }
 
 /// Whether an IGNORES body's constant is a failure code (E_NOTIMPL, E_FAIL, DSERR_...): an
@@ -91,7 +213,14 @@ fn returns_failure(block: &Block) -> bool {
     match e {
         Expr::Path(p) => p.path.segments.last().is_some_and(|s| {
             let id = s.ident.to_string();
-            id.starts_with("E_") || id.contains("ERR")
+            // E_NOTIMPL, DSERR_*, DDERR_*; FAIL/SOCKET_ERROR-like and INVALID_* values; Winsock's
+            // WSAE*/WSASYS* errors.
+            id.starts_with("E_")
+                || id.contains("ERR")
+                || id.contains("FAIL")
+                || id.starts_with("INVALID")
+                || id.starts_with("WSAE")
+                || id.starts_with("WSASYS")
         }),
         _ => false,
     }
@@ -163,7 +292,7 @@ fn classify(sig: &Signature, block: &Block, explicit: bool) -> u8 {
         stub_kind::PARTIAL_STUB
     } else if has("panic") {
         stub_kind::PARTIAL_PANIC
-    } else if ignores_args(sig, block) {
+    } else if ignores_args(sig, block).is_some() {
         if returns_failure(block) {
             stub_kind::IGNORES_FAILS
         } else {
@@ -194,6 +323,32 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
 
     let func: ItemFn = syn::parse_macro_input!(input);
     let stub_kind = classify(&func.sig, &func.block, explicit_stub);
+    // A silent body behind forwarding branches (`if gl::active() { ..; return; }`) is counted
+    // where it falls through, not on every call: the forwarded calls do the work. The hit goes
+    // into the body there, and the wrapper has none (`faked_hook` below).
+    let ignores_kind = stub_kind == stub_kind::IGNORES || stub_kind == stub_kind::IGNORES_FAILS;
+    let fallthrough = ignores_args(&func.sig, &func.block).filter(|&i| ignores_kind && i > 0);
+    if let Some(at) = fallthrough {
+        let kind = if stub_kind == stub_kind::IGNORES_FAILS {
+            "ignores-fails"
+        } else {
+            "ignores"
+        };
+        let name_lit = func.sig.ident.to_string();
+        let hit: Stmt = syn::parse_quote! {
+            {
+                static SITE: ::winapi::faked::Site = ::winapi::faked::Site::new(
+                    #kind, "builtin", concat!(module_path!(), "::", #name_lit));
+                ::winapi::faked::builtin(&SITE);
+            }
+        };
+        let mut f: ItemFn = match syn::parse(tokens.clone()) {
+            Ok(f) => f,
+            Err(e) => return e.to_compile_error().into(),
+        };
+        f.block.stmts.insert(at, hit);
+        tokens = quote!(#f).into();
+    }
     let stub_const = format_ident!("{}_STUB", func.sig.ident);
     let name = func.sig.ident;
     let mut args = Vec::new();
@@ -300,6 +455,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     // A stub builtin (explicit, or one that ignores its arguments) counts its calls in winapi's
     // registry of faked features (faked.rs).
     let faked_hook = match stub_kind {
+        stub_kind::IGNORES | stub_kind::IGNORES_FAILS if fallthrough.is_some() => quote! {},
         stub_kind::EXPLICIT | stub_kind::IGNORES | stub_kind::IGNORES_FAILS => {
             // "ignores": succeeds without the work (S_OK); "ignores-fails": returns a failure
             // code, which the program sees (faked.rs).
@@ -484,4 +640,215 @@ pub fn abi_enum(item: proc_macro::TokenStream) -> proc_macro::TokenStream {
         }
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(src: &str) -> (u8, Option<usize>) {
+        let f: ItemFn = syn::parse_str(src).unwrap();
+        (
+            classify(&f.sig, &f.block, false),
+            ignores_args(&f.sig, &f.block),
+        )
+    }
+
+    /// The shapes the IGNORES check sees (issues 114, 162): a constant after logging; the same
+    /// behind an `if tracing() { log::info!(..) }` that shows the arguments; a void body that
+    /// only forwards to another front; and what isn't one.
+    #[test]
+    fn ignores_shapes() {
+        // Underscored arguments, a constant: as before.
+        assert_eq!(
+            kind("fn F(_ctx: &mut Context, _a: u32) -> u32 { note(\"F\"); S_OK }").0,
+            stub_kind::IGNORES
+        );
+        // A trace block naming the arguments hides nothing now.
+        let traced =
+            "fn SetClipPlane(ctx: &mut Context, _this: u32, index: u32, plane: u32) -> u32 {
+            note(\"IDirect3DDevice9::SetClipPlane\");
+            if super::tracing() { log::info!(\"trace {} {}\", index, plane); }
+            D3D_OK
+        }";
+        assert_eq!(kind(traced), (stub_kind::IGNORES, Some(0)));
+        // An argument only logged, not used: ignored.
+        assert_eq!(
+            kind("fn F(_ctx: &mut Context, a: u32) -> u32 { log::warn!(\"{a}\"); 0 }").0,
+            stub_kind::IGNORES
+        );
+        // A failure constant: IGNORES_FAILS.
+        assert_eq!(kind("fn F(_ctx: &mut Context, a: u32) -> u32 { if tracing() { log::info!(\"{a}\") } E_NOTIMPL }").0, stub_kind::IGNORES_FAILS);
+        // Forwarding only: silent on the fall-through path, counted after the branch.
+        let fwd = "fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32) {
+            if crate::gl::active() { crate::gl::exports::glRotatef(_ctx, a0 as _, a1 as _); return; }
+        }";
+        assert_eq!(kind(fwd), (stub_kind::IGNORES, Some(1)));
+        // Forwarding, then a reported gap: not silent.
+        let fwd_faked = "fn glRotatef(_ctx: &mut Context, a0: f32) {
+            if crate::gl::active() { crate::gl::exports::glRotatef(_ctx, a0); return; }
+            crate::faked::faked!(\"opengl32\", \"glRotatef\");
+        }";
+        assert_eq!(kind(fwd_faked), (stub_kind::NONE, None));
+        // Forwarding, then real work with the arguments: implemented.
+        let fwd_work = "fn glScalef(ctx: &mut Context, x: f32) {
+            if crate::gl::active() { crate::gl::exports::glScalef(ctx, x); return; }
+            front(ctx).scale(x);
+        }";
+        assert_eq!(kind(fwd_work).0, stub_kind::NONE);
+        // A call that uses an argument, a value computed from one, AddRef/Release: not ignored.
+        assert_eq!(
+            kind("fn F(ctx: &mut Context, a: u32) -> u32 { store(a); S_OK }").0,
+            stub_kind::NONE
+        );
+        assert_eq!(
+            kind("fn F(_ctx: &mut Context, a: u32) -> u32 { a + 1 }").0,
+            stub_kind::NONE
+        );
+        assert_eq!(
+            kind("fn Release(_ctx: &mut Context, this: u32) -> u32 { 0 }").0,
+            stub_kind::NONE
+        );
+        // A call given the context does work (SwapBuffers' swap_buffers(ctx)).
+        let swap = "fn SwapBuffers(ctx: &mut Context, hdc: u32) -> bool {
+            if crate::gl::active() { crate::gl::exports::swap_buffers(ctx); return true; }
+            crate::opengl32::swap_buffers(ctx);
+            true
+        }";
+        assert_eq!(kind(swap).0, stub_kind::NONE);
+        // ... unless every argument is `_`-named (the rule before): still counted.
+        assert_eq!(
+            kind("fn F(ctx: &mut Context, _a: u32) -> u32 { pump(ctx); S_OK }").0,
+            stub_kind::IGNORES
+        );
+        // Honest failures: ignores-fails.
+        assert_eq!(
+            kind("fn bind(_ctx: &mut Context, s: u32) -> i32 { FAIL }").0,
+            stub_kind::IGNORES_FAILS
+        );
+        assert_eq!(
+            kind(
+                "fn socket(_ctx: &mut Context, af: i32) -> u32 { fail(\"socket\"); INVALID_SOCKET }"
+            )
+            .0,
+            stub_kind::IGNORES_FAILS
+        );
+        // No arguments: nothing to ignore.
+        assert_eq!(
+            kind("fn F(_ctx: &mut Context) -> u32 { 0 }").0,
+            stub_kind::NONE
+        );
+        // A trace block that does work isn't logging.
+        assert_eq!(
+            kind("fn F(ctx: &mut Context, a: u32) -> u32 { if tracing() { save(a); } 0 }").0,
+            stub_kind::NONE
+        );
+    }
+
+    /// The rule before trace blocks and forwards were set aside (main 5a4189f4): every argument
+    /// `_`-named, the whole body a constant after logging macros and plain calls.
+    fn old_rule(f: &ItemFn) -> bool {
+        let names = arg_names(&f.sig);
+        if names.is_empty()
+            || !names.iter().all(|n| n.starts_with('_'))
+            || matches!(f.sig.ident.to_string().as_str(), "AddRef" | "Release")
+        {
+            return false;
+        }
+        let Some((last, before)) = f.block.stmts.split_last() else {
+            return false;
+        };
+        let constant = |e: &Expr| match e {
+            Expr::Lit(_) => true,
+            Expr::Path(p) => p.path.segments.last().is_some_and(|s| {
+                s.ident
+                    .to_string()
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            }),
+            _ => false,
+        };
+        let ret = match last {
+            Stmt::Expr(e, None) => constant(e),
+            Stmt::Expr(Expr::Return(ExprReturn { expr: Some(e), .. }), _) => constant(e),
+            _ => false,
+        };
+        ret && before.iter().all(|s| {
+            matches!(
+                s,
+                Stmt::Macro(_) | Stmt::Expr(Expr::Macro(_), _) | Stmt::Expr(Expr::Call(_), Some(_))
+            )
+        })
+    }
+
+    fn dllexports<'a>(items: &'a [Item], path: &str, out: &mut Vec<(String, &'a ItemFn)>) {
+        for item in items {
+            match item {
+                Item::Fn(f)
+                    if f.attrs.iter().any(|a| {
+                        a.path()
+                            .segments
+                            .last()
+                            .is_some_and(|s| s.ident == "dllexport")
+                            && !a.to_token_stream().to_string().contains("stub")
+                    }) =>
+                {
+                    out.push((format!("{path}::{}", f.sig.ident), f))
+                }
+                Item::Mod(m) => {
+                    if let Some((_, items)) = &m.content {
+                        dllexports(items, &format!("{path}::{}", m.ident), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The builtins this check finds silent that the old rule didn't: `cargo test -p
+    /// win32-derive newly_silent -- --ignored --nocapture` (reads win32/winapi/src).
+    #[test]
+    #[ignore]
+    fn newly_silent() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../winapi/src");
+        let mut files = vec![];
+        let mut dirs = vec![std::path::PathBuf::from(root)];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        let mut n = 0;
+        for p in files {
+            let Ok(file) = syn::parse_file(&std::fs::read_to_string(&p).unwrap()) else {
+                continue;
+            };
+            let rel = p.strip_prefix(root).unwrap().display().to_string();
+            let mut fns = vec![];
+            dllexports(&file.items, &rel, &mut fns);
+            for (name, f) in fns {
+                let k = classify(&f.sig, &f.block, false);
+                if (k == stub_kind::IGNORES || k == stub_kind::IGNORES_FAILS) && !old_rule(f) {
+                    let fwd = ignores_args(&f.sig, &f.block).is_some_and(|i| i > 0);
+                    let kind = if k == stub_kind::IGNORES {
+                        "ignores"
+                    } else {
+                        "ignores-fails"
+                    };
+                    println!(
+                        "NEW {kind}{} {name}",
+                        if fwd { " (after a forward)" } else { "" }
+                    );
+                    n += 1;
+                }
+            }
+        }
+        println!("newly silent: {n}");
+    }
 }
