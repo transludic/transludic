@@ -307,28 +307,6 @@ pub fn glGetPolygonStipple(_ctx: &mut Context, a0: u32) {
 }
 
 #[win32_derive::dllexport]
-pub fn glGetTexEnvfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    crate::unimplemented_call!(
-        "opengl32!glGetTexEnvfv",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glGetTexEnviv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    crate::unimplemented_call!(
-        "opengl32!glGetTexEnviv",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32
-    );
-}
-
-#[win32_derive::dllexport]
 pub fn glGetTexGendv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::unimplemented_call!(
         "opengl32!glGetTexGendv",
@@ -364,18 +342,6 @@ pub fn glGetTexGeniv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
 #[win32_derive::dllexport]
 pub fn glGetTexImage(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) {
     crate::gl::exports::glGetTexImage(ctx, a0, a1, a2, a3, a4)
-}
-
-#[win32_derive::dllexport]
-pub fn glGetTexLevelParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
-    crate::unimplemented_call!(
-        "opengl32!glGetTexLevelParameterfv",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32,
-        a3 as u32
-    );
 }
 
 #[win32_derive::dllexport]

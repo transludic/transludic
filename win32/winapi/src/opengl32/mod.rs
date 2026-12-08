@@ -21,10 +21,12 @@ pub(crate) mod pack;
 #[cfg(target_family = "wasm")]
 pub(crate) mod remote;
 pub(crate) mod render;
+mod texenv;
 pub use compat::*;
 pub use front::*;
 pub use imm::*;
 use render::Renderer;
+pub use texenv::*;
 
 /// Every name OpenGlDrv resolves; UE1 disables OpenGL if any of them is missing.
 pub const EXPORTS: &[&str] = &[
@@ -986,88 +988,6 @@ pub fn glTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
 }
 
 #[win32_derive::dllexport]
-pub fn glTexEnvi(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexEnvi(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    if list::save(move |c| glTexEnvi(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "texture environment (glTexEnv*) ignored on the GL 1.x front: every texture modulates (GL 1.1 spec 3.8.5)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glTexEnvf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexEnvf(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    if list::save(move |c| glTexEnvf(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "texture environment (glTexEnv*) ignored on the GL 1.x front: every texture modulates (GL 1.1 spec 3.8.5)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glTexEnviv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexEnviv(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glTexEnviv(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "texture environment (glTexEnv*) ignored on the GL 1.x front: every texture modulates (GL 1.1 spec 3.8.5)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glTexEnvfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexEnvfv(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glTexEnvfv(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "texture environment (glTexEnv*) ignored on the GL 1.x front: every texture modulates (GL 1.1 spec 3.8.5)"
-    );
-}
-
-#[win32_derive::dllexport]
 pub fn glTexGeni(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {
     if crate::gl::active() {
         // compat:
@@ -1768,23 +1688,6 @@ pub fn glColorMaterial(_ctx: &mut Context, a0: u32, a1: u32) {
     crate::faked::faked!(
         "opengl32",
         "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glGetTexLevelParameteriv(_ctx: &mut Context, a0: u32, a1: i32, a2: u32, a3: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glGetTexLevelParameteriv(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "glGetTexLevelParameteriv on the GL 1.x front: nothing written, the caller reads its own buffer"
     );
 }
 

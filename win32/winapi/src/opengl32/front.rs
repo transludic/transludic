@@ -7,6 +7,7 @@
 
 use super::list;
 use super::render::{Draw, Renderer, Vertex};
+use super::texenv::TexEnv;
 use crate::Context;
 #[cfg(not(target_family = "wasm"))]
 use glow::HasContext;
@@ -104,6 +105,13 @@ pub struct Gl {
     frame: Vec<u8>,
     /// glDrawArrays' vertices, kept between calls (OpenGlDrv draws each polygon with one).
     scratch: Vec<Vertex>,
+    /// The texture environment (glTexEnv, texenv.rs).
+    tex_env: TexEnv,
+    /// Each texture level's image as specified (glTexImage2D): what glGetTexLevelParameter
+    /// returns and the base internal format the texture environment uses (GL 1.1 spec 3.8.1).
+    levels: std::collections::HashMap<(u32, i32), Level>,
+    /// The proxy texture's level images (GL_PROXY_TEXTURE_2D, 3.8.1): sized, never stored.
+    proxy: std::collections::HashMap<i32, Level>,
     /// glPixelStorei's GL_PACK_ALIGNMENT and GL_UNPACK_ALIGNMENT: the row alignment of the
     /// program's pixel data for glReadPixels and texture uploads.
     pack_align: u32,
@@ -427,6 +435,9 @@ impl Gl {
             scratch: Vec::new(),
             pack_align: 4,
             unpack_align: 4,
+            tex_env: TexEnv::default(),
+            levels: Default::default(),
+            proxy: Default::default(),
             shadow: Shadow::default(),
         }
     }
@@ -444,6 +455,11 @@ impl Gl {
         let d = Draw {
             mvp,
             texture: self.texturing.then_some(self.bound),
+            env: self.tex_env.shader_mode()
+                | self
+                    .levels
+                    .get(&(self.bound, 0))
+                    .map_or(0, |l| l.base.bits()),
             alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
             alpha_ref: self.alpha_ref,
             fog: self.fog_uniform(),
@@ -468,7 +484,11 @@ impl Gl {
             0x0801 => 3., // GL_EXP2
             _ => 0.,
         };
+        let [.., e0, e1, e2, e3] = self.tex_env.color;
         if !f.enabled || mode == 0. {
+            let mut u = u;
+            let [.., u12, u13, u14, u15] = &mut u;
+            (*u12, *u13, *u14, *u15) = (e0, e1, e2, e3);
             return u;
         }
         let mv = &self.matrices.m[MODELVIEW];
@@ -481,7 +501,7 @@ impl Gl {
         };
         [
             mv[2], mv[6], mv[10], mv[14], mode, f.end, scale, f.density, c[0], c[1], c[2], c[3],
-            0., 0., 0., 0.,
+            e0, e1, e2, e3,
         ]
     }
 
@@ -1427,6 +1447,7 @@ struct Saved {
     alpha_test: bool,
     alpha_func: u32,
     alpha_ref: f32,
+    tex_env: TexEnv,
     mode: usize,
     color: [f32; 4],
     tc: [f32; 4],
@@ -1487,6 +1508,7 @@ impl Gl {
             alpha_test: self.alpha_test,
             alpha_func: self.alpha_func,
             alpha_ref: self.alpha_ref,
+            tex_env: self.tex_env,
             mode: self.matrices.mode,
             color: self.color,
             tc: self.tc,
@@ -1571,6 +1593,7 @@ impl Gl {
         }
         if on(TEXTURE) {
             self.bound = s.bound;
+            self.tex_env = s.tex_env;
         }
         if on(SCISSOR) {
             d.scissor = s.shadow.scissor;
@@ -1884,6 +1907,7 @@ pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
                 continue;
             }
             g.r.delete_texture(t);
+            g.levels.retain(|&(n, _), _| n != t);
             g.names.remove(&t);
             // A deleted texture that is bound reverts the binding to 0 (so a later upload
             // doesn't make it again).
@@ -2066,7 +2090,193 @@ pub fn glTexImage2D(
         );
     }
 
+    if target == GL_PROXY_TEXTURE_2D {
+        // Executed at once, never compiled (5.4); the texture is only sized (3.8.1).
+        if !list::outside_begin_end() {
+            return;
+        }
+        let fits =
+            |n: i32| n >= 0 && n.saturating_sub(border.saturating_mul(2)) <= MAX_TEXTURE_SIZE;
+        let l = Level {
+            w,
+            h,
+            border,
+            internal,
+            base: Base::of(internal, format),
+        };
+        // "If the image is too large, the proxy state is set to 0" (3.8.1).
+        let l = if fits(w)
+            && fits(h)
+            && (0..=1).contains(&border)
+            && level >= 0
+            && level < MAX_LEVELS
+        {
+            l
+        } else {
+            Level::default()
+        };
+        with(|g| g.proxy.insert(level, l));
+        return;
+    }
+    if format_bytes(format, ty).is_some() {
+        define_level(
+            level,
+            Level {
+                w,
+                h,
+                border,
+                internal,
+                base: Base::of(internal, format),
+            },
+        );
+    }
     upload(ctx, level, None, w, h, format, ty, pixels);
+}
+
+/// GL_PROXY_TEXTURE_2D (GL 1.1 spec 3.8.1).
+const GL_PROXY_TEXTURE_2D: u32 = 0x8064;
+const GL_PROXY_TEXTURE_1D: u32 = 0x8063;
+const GL_TEXTURE_1D: u32 = 0x0de0;
+/// glGetIntegerv(GL_MAX_TEXTURE_SIZE) (mod.rs), and its number of mipmap levels.
+const MAX_TEXTURE_SIZE: i32 = 2048;
+const MAX_LEVELS: i32 = 12;
+
+/// A texture image as glTexImage2D specified it (GL 1.1 spec 3.8.1, table 6.15): width and
+/// height (border included), border, the internal format as given, and its base format.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Level {
+    w: i32,
+    h: i32,
+    border: i32,
+    internal: i32,
+    base: Base,
+}
+
+impl Default for Level {
+    /// No image: zero sizes; the internal format GL_RGBA as Mesa reports it (OpenGL 4.0: "the
+    /// initial internal format of a texel array is RGBA instead of 1"; Mesa: main/texparam.c
+    /// get_tex_level_parameter_image).
+    fn default() -> Self {
+        Level {
+            w: 0,
+            h: 0,
+            border: 0,
+            internal: 0x1908,
+            base: Base::None,
+        }
+    }
+}
+
+/// Base internal formats (GL 1.1 spec table 3.15).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Base {
+    None,
+    Rgba,
+    Rgb,
+    Alpha,
+    Luminance,
+    LuminanceAlpha,
+    Intensity,
+}
+
+impl Base {
+    /// An internal format's base (table 3.16's sized formats included); an unknown one (an
+    /// error in GL) by the pixel format uploaded with it, as before.
+    fn of(internal: i32, format: u32) -> Base {
+        let by = |f: u32| match f {
+            4 | 0x1908 | 0x8055..=0x805b => Some(Base::Rgba),
+            3 | 0x1907 | 0x2a10 | 0x804f..=0x8054 => Some(Base::Rgb),
+            0x1906 | 0x803b..=0x803e => Some(Base::Alpha),
+            1 | 0x1909 | 0x803f..=0x8042 => Some(Base::Luminance),
+            2 | 0x190a | 0x8043..=0x8048 => Some(Base::LuminanceAlpha),
+            0x8049..=0x804d => Some(Base::Intensity),
+            _ => None,
+        };
+        by(internal as u32).or(by(format)).unwrap_or(Base::Rgba)
+    }
+
+    /// As render.rs's Draw::env numbers it.
+    fn bits(self) -> i32 {
+        match self {
+            Base::None | Base::Rgba => 0,
+            Base::Rgb => 8,
+            Base::Alpha => 16,
+            Base::Luminance => 24,
+            Base::LuminanceAlpha => 32,
+            Base::Intensity => 40,
+        }
+    }
+}
+
+/// Record the bound texture's image at `level` (glTexImage2D), in order with its upload.
+fn define_level(level: i32, l: Level) {
+    if list::save(move |_| define_level(level, l)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    with(|g| {
+        let name = g.bound;
+        g.levels.insert((name, level), l);
+    });
+}
+
+/// glGetTexLevelParameteriv (GL 1.1 spec 6.1.3, table 6.15), or None after recording the
+/// error: a target other than GL_TEXTURE_1D/2D and their proxies or a bad pname is
+/// GL_INVALID_ENUM, a level outside [0, log2(GL_MAX_TEXTURE_SIZE)] GL_INVALID_VALUE (Mesa:
+/// main/texparam.c get_tex_level_parameteriv). Sizes are the 8 bits per component the images
+/// are stored with, 0 for a component the base format lacks.
+pub fn tex_level_parameter(target: u32, level: i32, pname: u32) -> Option<i32> {
+    if !list::outside_begin_end() {
+        return None;
+    }
+    if ![
+        GL_TEXTURE_1D,
+        GL_TEXTURE_2D,
+        GL_PROXY_TEXTURE_1D,
+        GL_PROXY_TEXTURE_2D,
+    ]
+    .contains(&target)
+    {
+        list::error(list::GL_INVALID_ENUM);
+        return None;
+    }
+    if !(0..MAX_LEVELS).contains(&level) {
+        list::error(list::GL_INVALID_VALUE);
+        return None;
+    }
+    let l = with(|g| match target {
+        GL_TEXTURE_2D => g.levels.get(&(g.bound, level)).copied(),
+        GL_PROXY_TEXTURE_2D => g.proxy.get(&level).copied(),
+        _ => None, // no 1D textures are stored (glTexImage1D, mod.rs)
+    })
+    .unwrap_or_default();
+    let has = |bases: &[Base]| if bases.contains(&l.base) { 8 } else { 0 };
+    use Base::{Alpha, Intensity, Luminance, LuminanceAlpha, Rgb, Rgba};
+    Some(match pname {
+        0x1000 => l.w,                                 // GL_TEXTURE_WIDTH
+        0x1001 => l.h,                                 // GL_TEXTURE_HEIGHT
+        0x1003 => l.internal,                          // GL_TEXTURE_INTERNAL_FORMAT
+        0x1005 => l.border,                            // GL_TEXTURE_BORDER
+        0x805c..=0x805e => has(&[Rgb, Rgba]),          // GL_TEXTURE_RED/GREEN/BLUE_SIZE
+        0x805f => has(&[Alpha, LuminanceAlpha, Rgba]), // GL_TEXTURE_ALPHA_SIZE
+        0x8060 => has(&[Luminance, LuminanceAlpha]),   // GL_TEXTURE_LUMINANCE_SIZE
+        0x8061 => has(&[Intensity]),                   // GL_TEXTURE_INTENSITY_SIZE
+        _ => {
+            list::error(list::GL_INVALID_ENUM);
+            return None;
+        }
+    })
+}
+
+/// glTexEnv's state change (texenv.rs).
+pub fn set_tex_env(f: impl FnOnce(&mut TexEnv)) {
+    change(|g| f(&mut g.tex_env));
+}
+
+pub fn tex_env() -> TexEnv {
+    with(|g| g.tex_env)
 }
 
 #[win32_derive::dllexport]

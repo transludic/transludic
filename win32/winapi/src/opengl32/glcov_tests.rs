@@ -1161,3 +1161,374 @@ fn client_attrib_stack() {
     assert_eq!(ints(ctx, GL_UNPACK_ALIGNMENT, 1), [8]);
     assert_eq!(glIsEnabled(ctx, GL_VERTEX_ARRAY), 0);
 }
+
+/// Draw a full-viewport quad in color `cf` with the 1x1 texture `texel` (of `format`) at the
+/// current texture environment, and read the center pixel.
+fn textured(ctx: &mut Context, format: u32, texel: &[u8], cf: [f32; 4]) -> [u8; 4] {
+    const GL_TEXTURE_2D: u32 = 0x0de1;
+    const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+    const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+    const GL_NEAREST: i32 = 0x2600;
+    const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5;
+    let p = SCRATCH + 0x200;
+    put::<u8>(ctx, p, texel);
+    glPixelStorei(ctx, GL_UNPACK_ALIGNMENT, 1);
+    glBindTexture(ctx, GL_TEXTURE_2D, 1);
+    glTexParameteri(ctx, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(ctx, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(
+        ctx,
+        GL_TEXTURE_2D,
+        0,
+        format as i32,
+        1,
+        1,
+        0,
+        format,
+        GL_UNSIGNED_BYTE,
+        p,
+    );
+    glEnable(ctx, GL_TEXTURE_2D);
+    clear(ctx, [0., 0., 0., 0.]);
+    glColor4f(ctx, cf[0], cf[1], cf[2], cf[3]);
+    glBegin(ctx, GL_QUADS);
+    for (x, y) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+        glTexCoord2f(ctx, 0.5, 0.5);
+        glVertex2f(ctx, x, y);
+    }
+    glEnd(ctx);
+    let px = center();
+    glDisable(ctx, GL_TEXTURE_2D);
+    px
+}
+
+/// Each component within one step of 8-bit rounding of the expected value.
+fn near(px: [u8; 4], want: [f32; 4]) -> bool {
+    px.iter()
+        .zip(want)
+        .all(|(&p, w)| (p as f32 - w * 255.).abs() <= 1.5)
+}
+
+/// GL 1.1 spec 3.8.5, table 3.11 (GL_ADD: GL 1.3 table 3.23): the texture function of each
+/// mode for each base format, Cf/Af the fragment's color, Ct/At (Lt, It) the texel's, Cc/Ac
+/// the environment color. Expected values are the table's formulas on these inputs.
+#[test]
+fn texture_environment_table_3_11() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_RGBA: u32 = 0x1908;
+    const GL_RGB: u32 = 0x1907;
+    const GL_ALPHA: u32 = 0x1906;
+    const GL_LUMINANCE: u32 = 0x1909;
+    const GL_LUMINANCE_ALPHA: u32 = 0x190a;
+    let env = |ctx: &mut Context, mode: u32| {
+        glTexEnvi(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, mode as i32)
+    };
+    let cf = [0.4, 0.6, 1.0, 0.8];
+    // Texels 0.5 = 128/255 and 0.25 = 64/255, exactly as stored.
+    let (h, q) = (128. / 255., 64. / 255.);
+    let rgba = [128u8, 64, 255, 128];
+    let (ct, at) = ([h, q, 1.], h);
+    let cc = [0.2, 0.0, 1.0, 0.5];
+    let p = SCRATCH + 0x300;
+    put::<f32>(ctx, p, &cc);
+    glTexEnvfv(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, p);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+
+    // The initial mode is GL_MODULATE (table 6.13): Cf Ct, Af At.
+    let m = [cf[0] * ct[0], cf[1] * ct[1], cf[2] * ct[2], cf[3] * at];
+    let px = textured(ctx, GL_RGBA, &rgba, cf);
+    assert!(near(px, m), "MODULATE RGBA {px:?} want {m:?}");
+
+    env(ctx, GL_REPLACE); // RGBA: Ct, At
+    let px = textured(ctx, GL_RGBA, &rgba, cf);
+    assert!(near(px, [h, q, 1., h]), "REPLACE RGBA {px:?}");
+    let px = textured(ctx, GL_RGB, &rgba[..3], cf); // RGB: Ct, Af
+    assert!(near(px, [h, q, 1., cf[3]]), "REPLACE RGB {px:?}");
+    let px = textured(ctx, GL_ALPHA, &[128], cf); // ALPHA: Cf, At
+    assert!(near(px, [cf[0], cf[1], cf[2], h]), "REPLACE ALPHA {px:?}");
+    let px = textured(ctx, GL_LUMINANCE, &[64], cf); // LUMINANCE: Lt, Af
+    assert!(near(px, [q, q, q, cf[3]]), "REPLACE LUMINANCE {px:?}");
+    let px = textured(ctx, GL_LUMINANCE_ALPHA, &[64, 128], cf); // Lt, At
+    assert!(near(px, [q, q, q, h]), "REPLACE LUMINANCE_ALPHA {px:?}");
+
+    env(ctx, GL_MODULATE);
+    let px = textured(ctx, GL_ALPHA, &[128], cf); // ALPHA: Cf, Af At
+    assert!(
+        near(px, [cf[0], cf[1], cf[2], cf[3] * h]),
+        "MODULATE ALPHA {px:?}"
+    );
+    let px = textured(ctx, GL_LUMINANCE, &[64], cf); // Cf Lt, Af
+    assert!(
+        near(px, [cf[0] * q, cf[1] * q, cf[2] * q, cf[3]]),
+        "MODULATE LUMINANCE {px:?}"
+    );
+
+    env(ctx, GL_DECAL); // RGBA: Cf (1 - At) + Ct At, Af
+    let mix = |f: f32, t: f32, a: f32| f * (1. - a) + t * a;
+    let px = textured(ctx, GL_RGBA, &rgba, cf);
+    let want = [
+        mix(cf[0], ct[0], at),
+        mix(cf[1], ct[1], at),
+        mix(cf[2], ct[2], at),
+        cf[3],
+    ];
+    assert!(near(px, want), "DECAL RGBA {px:?} want {want:?}");
+    let px = textured(ctx, GL_RGB, &rgba[..3], cf); // RGB: Ct, Af
+    assert!(near(px, [h, q, 1., cf[3]]), "DECAL RGB {px:?}");
+
+    env(ctx, GL_BLEND); // RGBA: Cf (1 - Ct) + Cc Ct, Af At
+    let px = textured(ctx, GL_RGBA, &rgba, cf);
+    let want = [
+        mix(cf[0], cc[0], ct[0]),
+        mix(cf[1], cc[1], ct[1]),
+        mix(cf[2], cc[2], ct[2]),
+        cf[3] * at,
+    ];
+    assert!(near(px, want), "BLEND RGBA {px:?} want {want:?}");
+    let px = textured(ctx, GL_LUMINANCE, &[64], cf); // Cf (1 - Lt) + Cc Lt, Af
+    let want = [
+        mix(cf[0], cc[0], q),
+        mix(cf[1], cc[1], q),
+        mix(cf[2], cc[2], q),
+        cf[3],
+    ];
+    assert!(near(px, want), "BLEND LUMINANCE {px:?} want {want:?}");
+    let px = textured(ctx, GL_ALPHA, &[128], cf); // Cf, Af At
+    assert!(
+        near(px, [cf[0], cf[1], cf[2], cf[3] * h]),
+        "BLEND ALPHA {px:?}"
+    );
+
+    env(ctx, GL_ADD); // GL 1.3 table 3.23, RGBA: Cf + Ct (clamped), Af At
+    let px = textured(ctx, GL_RGBA, &rgba, cf);
+    let want = [
+        (cf[0] + ct[0]).min(1.),
+        (cf[1] + ct[1]).min(1.),
+        1.,
+        cf[3] * at,
+    ];
+    assert!(near(px, want), "ADD RGBA {px:?} want {want:?}");
+    let px = textured(ctx, GL_LUMINANCE, &[64], cf); // Cf + Lt, Af
+    let want = [cf[0] + q, (cf[1] + q).min(1.), 1., cf[3]];
+    assert!(near(px, want), "ADD LUMINANCE {px:?} want {want:?}");
+}
+
+/// 3.8.5 and 6.1.3: the mode and color are queried back (the color clamped to [0, 1] when
+/// specified, and as integers by 6.1.2's conversion); a bad target, pname or mode is
+/// GL_INVALID_ENUM and changes nothing (2.5); GL_TEXTURE_BIT saves and restores both (6.1.12,
+/// table 6.13); they compile into display lists with the values read at compile time (5.4).
+#[test]
+fn texture_environment_state() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let p = SCRATCH + 0x300;
+    let q = SCRATCH + 0x400;
+    let mode = |ctx: &mut Context| {
+        glGetTexEnviv(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, q);
+        ctx.memory.read::<i32>(q) as u32
+    };
+    let color = |ctx: &mut Context| {
+        glGetTexEnvfv(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, q);
+        (0..4)
+            .map(|i| ctx.memory.read::<f32>(q + 4 * i))
+            .collect::<Vec<f32>>()
+    };
+    assert_eq!(mode(ctx), GL_MODULATE);
+    assert_eq!(color(ctx), [0., 0., 0., 0.]);
+    glGetTexEnvfv(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, q);
+    assert_eq!(ctx.memory.read::<f32>(q), GL_MODULATE as f32);
+
+    glTexEnvf(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL as f32);
+    assert_eq!(mode(ctx), GL_DECAL);
+    glTexEnvi(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_BLEND as i32);
+    assert_eq!(mode(ctx), GL_BLEND);
+    put::<i32>(ctx, p, &[GL_REPLACE as i32]);
+    glTexEnviv(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, p);
+    assert_eq!(mode(ctx), GL_REPLACE);
+    put::<f32>(ctx, p, &[GL_MODULATE as f32]);
+    glTexEnvfv(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, p);
+    assert_eq!(mode(ctx), GL_MODULATE);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+
+    // Clamped when specified.
+    put::<f32>(ctx, p, &[-1., 0.25, 2., 0.5]);
+    glTexEnvfv(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, p);
+    assert_eq!(color(ctx), [0., 0.25, 1., 0.5]);
+    // Integers by table 2.6: the most positive is 1.0, 0 is (2*0 + 1) / (2^32 - 2) ~ 0.
+    put::<i32>(ctx, p, &[i32::MAX, 0, i32::MAX, -1]);
+    glTexEnviv(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, p);
+    let c = color(ctx);
+    assert!(close(&c, &[1., 0., 1., 0.]), "{c:?}");
+    glGetTexEnviv(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, q);
+    assert_eq!(ctx.memory.read::<i32>(q), i32::MAX);
+    assert_eq!(ctx.memory.read::<i32>(q + 4), 0);
+
+    // Errors: nothing changes.
+    glTexEnvi(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, 0x1234);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    glTexEnvi(ctx, 0x1234, GL_TEXTURE_ENV_MODE, GL_DECAL as i32);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    glTexEnvi(ctx, GL_TEXTURE_ENV, 0x1234, GL_DECAL as i32);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    assert_eq!(mode(ctx), GL_MODULATE);
+    ctx.memory.write::<i32>(q, 7);
+    glGetTexEnviv(ctx, 0x1234, GL_TEXTURE_ENV_MODE, q);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    assert_eq!(ctx.memory.read::<i32>(q), 7);
+    // Inside glBegin/glEnd: GL_INVALID_OPERATION (2.6.3).
+    glBegin(ctx, GL_TRIANGLES);
+    glTexEnvi(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL as i32);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    assert_eq!(mode(ctx), GL_MODULATE);
+
+    // GL_TEXTURE_BIT.
+    const GL_TEXTURE_BIT: u32 = 0x40000;
+    glPushAttrib(ctx, GL_TEXTURE_BIT);
+    glTexEnvi(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL as i32);
+    put::<f32>(ctx, p, &[1., 1., 1., 1.]);
+    glTexEnvfv(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, p);
+    glPopAttrib(ctx);
+    assert_eq!(mode(ctx), GL_MODULATE);
+    assert!(close(&color(ctx), &[1., 0., 1., 0.]));
+
+    // Display lists keep the values read at compile time.
+    put::<f32>(ctx, p, &[0.5, 0.5, 0.5, 0.5]);
+    glNewList(ctx, 1, GL_COMPILE);
+    glTexEnvfv(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, p);
+    glTexEnvi(ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_BLEND as i32);
+    glEndList(ctx);
+    assert_eq!(mode(ctx), GL_MODULATE);
+    put::<f32>(ctx, p, &[0., 0., 0., 0.]);
+    glCallList(ctx, 1);
+    assert_eq!(mode(ctx), GL_BLEND);
+    assert_eq!(color(ctx), [0.5, 0.5, 0.5, 0.5]);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+}
+
+/// 6.1.3, table 6.15: each level's width, height (border included), border and internal
+/// format as specified, and the component sizes of its base format (3.8.1, table 3.15); no
+/// image gives zeros and Mesa's GL_RGBA. GL_PROXY_TEXTURE_2D sizes an image without storing it,
+/// a too large one setting every value to 0 (3.8.1). A bad target or pname is GL_INVALID_ENUM,
+/// a level outside [0, log2(GL_MAX_TEXTURE_SIZE)] GL_INVALID_VALUE (Mesa: main/texparam.c).
+#[test]
+fn texture_level_parameters() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_TEXTURE_2D: u32 = 0x0de1;
+    const GL_PROXY_TEXTURE_2D: u32 = 0x8064;
+    const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    const GL_RGB: u32 = 0x1907;
+    const GL_RGBA: u32 = 0x1908;
+    const GL_RGB8: i32 = 0x8051;
+    const GL_LUMINANCE_ALPHA: u32 = 0x190a;
+    const WIDTH: u32 = 0x1000;
+    const HEIGHT: u32 = 0x1001;
+    const INTERNAL: u32 = 0x1003;
+    const BORDER: u32 = 0x1005;
+    const RED: u32 = 0x805c;
+    const ALPHA: u32 = 0x805f;
+    const LUM: u32 = 0x8060;
+    let q = SCRATCH + 0x400;
+    let get = |ctx: &mut Context, target: u32, level: i32, pname: u32| {
+        ctx.memory.write::<i32>(q, -7);
+        glGetTexLevelParameteriv(ctx, target, level, pname, q);
+        ctx.memory.read::<i32>(q)
+    };
+    glBindTexture(ctx, GL_TEXTURE_2D, 3);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, INTERNAL), GL_RGBA as i32);
+    let p = SCRATCH + 0x800;
+    glTexImage2D(
+        ctx,
+        GL_TEXTURE_2D,
+        0,
+        GL_RGB8,
+        8,
+        4,
+        0,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        p,
+    );
+    glTexImage2D(
+        ctx,
+        GL_TEXTURE_2D,
+        1,
+        2,
+        4,
+        2,
+        0,
+        GL_LUMINANCE_ALPHA,
+        GL_UNSIGNED_BYTE,
+        p,
+    );
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, WIDTH), 8);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, HEIGHT), 4);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, BORDER), 0);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, INTERNAL), GL_RGB8);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, RED), 8);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, ALPHA), 0); // RGB has no alpha
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, LUM), 0);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 1, WIDTH), 4);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 1, INTERNAL), 2);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 1, RED), 0);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 1, LUM), 8);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 1, ALPHA), 8);
+    glGetTexLevelParameterfv(ctx, GL_TEXTURE_2D, 0, WIDTH, q);
+    assert_eq!(ctx.memory.read::<f32>(q), 8.);
+    // Another texture's levels are its own; deleting one forgets them.
+    glBindTexture(ctx, GL_TEXTURE_2D, 4);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
+    glBindTexture(ctx, GL_TEXTURE_2D, 3);
+    put::<u32>(ctx, SCRATCH + 0x300, &[3]);
+    glDeleteTextures(ctx, 1, SCRATCH + 0x300);
+    glBindTexture(ctx, GL_TEXTURE_2D, 3);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
+
+    // The proxy: sized, not stored in the bound texture.
+    glTexImage2D(
+        ctx,
+        GL_PROXY_TEXTURE_2D,
+        0,
+        GL_RGB as i32,
+        64,
+        32,
+        0,
+        GL_RGB,
+        GL_UNSIGNED_BYTE,
+        0,
+    );
+    assert_eq!(get(ctx, GL_PROXY_TEXTURE_2D, 0, WIDTH), 64);
+    assert_eq!(get(ctx, GL_PROXY_TEXTURE_2D, 0, HEIGHT), 32);
+    assert_eq!(get(ctx, GL_PROXY_TEXTURE_2D, 0, INTERNAL), GL_RGB as i32);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
+    glTexImage2D(
+        ctx,
+        GL_PROXY_TEXTURE_2D,
+        0,
+        GL_RGB as i32,
+        1 << 20,
+        32,
+        0,
+        GL_RGB,
+        GL_UNSIGNED_BYTE,
+        0,
+    );
+    assert_eq!(get(ctx, GL_PROXY_TEXTURE_2D, 0, WIDTH), 0);
+    assert_eq!(get(ctx, GL_PROXY_TEXTURE_2D, 0, HEIGHT), 0);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+
+    // Errors write nothing.
+    assert_eq!(get(ctx, 0x1234, 0, WIDTH), -7);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 0, 0x1234), -7);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, -1, WIDTH), -7);
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+    assert_eq!(get(ctx, GL_TEXTURE_2D, 12, WIDTH), -7);
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+}
