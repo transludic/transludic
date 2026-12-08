@@ -89,7 +89,14 @@ struct K {
     /// Registers (full) holding a value derived from a register's value at a function's entry:
     /// (the function, that register).
     sym: HashMap<Register, (u32, Register)>,
+    /// Registers (full) whose low 16 bits equal a register's value at a function's entry plus a
+    /// constant: (the function, that register, the constant). A port in one is resolved from
+    /// the function's callers (an I/O wrapper: Watcom's inp/outp take it in eax).
+    ent: HashMap<Register, Ent>,
 }
+
+/// (function, register at its entry, constant added).
+type Ent = (u32, Register, i32);
 
 impl K {
     fn meet(&mut self, o: &K) {
@@ -106,12 +113,14 @@ impl K {
         self.addr.retain(|r, s| o.addr.get(r) == Some(s));
         self.mem.retain(|s, v| o.mem.get(s) == Some(v));
         self.sym.retain(|r, s| o.sym.get(r) == Some(s));
+        self.ent.retain(|r, s| o.ent.get(r) == Some(s));
     }
 
     /// At a function's entry (a call target): only the registers' entry values are known.
     fn entry(f: u32) -> K {
         K {
             sym: GPRS.iter().map(|&r| (r, (f, r))).collect(),
+            ent: GPRS.iter().map(|&r| (r, (f, r, 0))).collect(),
             ..K::default()
         }
     }
@@ -141,6 +150,7 @@ impl K {
         }
         self.addr.remove(&full);
         self.sym.remove(&full);
+        self.ent.remove(&full);
         if full == Register::EDX {
             // A whole DX from somewhere unknown: a base (an add of a constant may follow).
             self.dx_rel = if v.is_none() && first == 0 && n >= 2 {
@@ -160,6 +170,7 @@ impl K {
         let full = reg.full_register32();
         self.addr.remove(&full);
         self.sym.remove(&full);
+        self.ent.remove(&full);
         if full == Register::ESP {
             self.addr.retain(|_, s| s.0 != Register::ESP);
             self.mem.retain(|s, _| s.0 != Register::ESP);
@@ -171,6 +182,7 @@ impl K {
         self.dx_rel = None;
         self.addr.clear();
         self.sym.clear();
+        self.ent.clear();
     }
 
     /// After a call: memory and the registers callers can't rely on are unknown; esi, edi and
@@ -181,6 +193,7 @@ impl K {
             if !keep.contains(r) {
                 self.bytes[i] = [None; 4];
                 self.sym.remove(r);
+                self.ent.remove(r);
             }
         }
         self.dx_rel = None;
@@ -241,6 +254,11 @@ struct Report {
     /// key -> (sites, first site, how: "const", "wildcard", "int386", "base-relative" ...)
     services: BTreeMap<String, (u32, u32, &'static str)>,
     unresolved: Vec<(u32, String)>,
+    /// Sites in bytes that read as data (text, zeros): not listed (see data_like).
+    dropped: Vec<(u32, String)>,
+    /// Ports read from configuration globals, pinned to the machine the dos crate emulates:
+    /// (site, global, port, why).
+    pinned: Vec<(u32, u32, u16, &'static str)>,
     notes: Vec<String>,
 }
 
@@ -361,9 +379,144 @@ struct CallSite {
     /// Each of GPRS: its constant, and the entry value it derives from.
     consts: [Option<u32>; 7],
     syms: [Option<(u32, Register)>; 7],
+    ents: [Option<Ent>; 7],
     /// The function and BL in the REGS edx points at (int386's `in`).
     ax: Option<u16>,
     bl: Option<u8>,
+}
+
+/// A site whose port (or function) is a function's entry value: resolved from its callers.
+struct Deferred {
+    at: u32,
+    f: u32,
+    r: Register,
+    off: i32,
+    what: Site,
+    text: String,
+}
+
+#[derive(Clone, Copy)]
+enum Site {
+    Port { out: bool, width: u16 },
+    Int { n: u8, bl: Option<u8> },
+}
+
+/// The values register `r` has at the entry of function `f`, plus `off`, from its direct
+/// callers' constants (and theirs, `depth` calls up, where a caller passes its own entry value
+/// on): None if a caller's value is unknown, or there are too many to list.
+fn caller_values(
+    by_target: &HashMap<u32, Vec<&CallSite>>,
+    f: u32,
+    r: Register,
+    off: i32,
+    depth: usize,
+) -> Option<BTreeSet<u32>> {
+    let i = gpr_index(r)?;
+    let callers = by_target.get(&f)?;
+    let mut out = BTreeSet::new();
+    for c in callers {
+        match (c.consts[i], c.ents[i]) {
+            (Some(v), _) => {
+                out.insert(v.wrapping_add(off as u32));
+            }
+            (None, Some((f2, r2, o2))) if depth > 0 && f2 != f => {
+                out.extend(caller_values(
+                    by_target,
+                    f2,
+                    r2,
+                    off.wrapping_add(o2),
+                    depth - 1,
+                )?);
+            }
+            _ => return None,
+        }
+        if out.len() > 32 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// An access's direction (true: out) and width in ports.
+fn port_dir_width(x: &Instruction) -> (bool, u16) {
+    let out = matches!(
+        x.mnemonic(),
+        Mnemonic::Out | Mnemonic::Outsb | Mnemonic::Outsw | Mnemonic::Outsd
+    );
+    let pi = if x.mnemonic() == Mnemonic::In { 1 } else { 0 };
+    let width = match x.mnemonic() {
+        Mnemonic::Insw | Mnemonic::Outsw => 2,
+        Mnemonic::Insd | Mnemonic::Outsd => 4,
+        Mnemonic::In | Mnemonic::Out => x.op_register(1 - pi).size().max(1) as u16,
+        _ => 1,
+    };
+    (out, width)
+}
+
+fn port_wildcard(out: bool) -> String {
+    format!("port:*/{}", if out { "out" } else { "in" })
+}
+
+/// An unresolved site: listed (true), or dropped if the bytes around it read as data.
+fn unknown_site(rep: &mut Report, state: &State, at: u32, text: String) -> bool {
+    let code = state.module.code_memory();
+    let from = at.saturating_sub(16).max(code.start);
+    let to = at.saturating_add(16).min(code.end);
+    let bytes: Vec<u8> = (from..to).map(|a| state.mem.read::<u8>(a)).collect();
+    if data_like(&bytes, (at - from) as usize) {
+        rep.dropped.push((at, text));
+        false
+    } else {
+        rep.unresolved.push((at, text));
+        true
+    }
+}
+
+/// Bytes around a site (it at `site`) that read as data rather than code: a run of 8 zeros
+/// (`add [eax],al` four times) leading to it, or mostly text (85% printable ASCII, tab, CR,
+/// LF or NUL). Strings and zero-filled tables decoded as code are where `ins`/`outs` ('l',
+/// 'm', 'n', 'o') and stray `in`/`out`/`int` turn up; x86 code has too many opcode and ModRM
+/// bytes above 7Fh (8Bh, 89h, E8h, FFh, 0Fh...) to pass, and no 8 zeros in a row before a
+/// real `out` (`mov eax, 0` has 4; padding after a function's end comes after it).
+fn data_like(bytes: &[u8], site: usize) -> bool {
+    if bytes.len() < 8 {
+        return false;
+    }
+    if bytes[..site.min(bytes.len())]
+        .windows(8)
+        .any(|w| w.iter().all(|&b| b == 0))
+    {
+        return true;
+    }
+    let text = bytes
+        .iter()
+        .filter(|&&b| (0x20..0x7f).contains(&b) || matches!(b, 0 | 9 | 10 | 13))
+        .count();
+    text * 100 >= bytes.len() * 85
+}
+
+/// The Sound Blaster's base addresses (BLASTER Annn) and the MPU-401's (Pnnn).
+const SB_BASES: [u32; 8] = [0x210, 0x220, 0x230, 0x240, 0x250, 0x260, 0x270, 0x280];
+const MPU_BASES: [u32; 7] = [0x300, 0x310, 0x320, 0x330, 0x332, 0x334, 0x340];
+
+/// A port read from a configuration global the program also stores constants to, pinned to
+/// the machine the dos crate emulates (BLASTER=A220 I5 D1 H5 P330 T6, dos/src/flat/mod.rs; no
+/// Gravis UltraSound): only when every constant stored is one card's base address, so the
+/// rest of the stores are that base parsed from the environment.
+fn pin(g: &GStore, off: i32) -> Option<(u16, &'static str)> {
+    if !g.unknown || g.consts.is_empty() {
+        return None;
+    }
+    if g.consts.iter().all(|v| SB_BASES.contains(v)) && (0..0x10).contains(&off) {
+        return Some((
+            (dos::services::SB_BASE as i32 + off) as u16,
+            "Sound Blaster base (BLASTER A220)",
+        ));
+    }
+    if g.consts.iter().all(|v| MPU_BASES.contains(v)) && (0..2).contains(&off) {
+        return Some(((0x330 + off) as u16, "MPU-401 base (BLASTER P330)"));
+    }
+    None
 }
 
 pub fn run(state: &State, out: &str, exe: &str) -> anyhow::Result<()> {
@@ -410,12 +563,13 @@ pub fn run(state: &State, out: &str, exe: &str) -> anyhow::Result<()> {
     let mut unstable: HashSet<u32> = HashSet::new();
     let mut globals: Globals = HashMap::new();
     let mut pass = 0;
-    let (mut rep, calls, mut int386, table_unknown, n_instrs) = loop {
+    let (mut rep, calls, mut int386, table_unknown, n_instrs, deferred) = loop {
         pass += 1;
         let mut exit: HashMap<u32, K> = HashMap::new();
         let mut g2: Globals = HashMap::new();
         let mut rep = Report::default();
         let mut calls: Vec<CallSite> = Vec::new();
+        let mut deferred: Vec<Deferred> = Vec::new();
         // int386 functions: function -> the register it takes the vector in.
         let mut int386: HashMap<u32, Register> = HashMap::new();
         let mut table_unknown = 0;
@@ -480,14 +634,32 @@ pub fn run(state: &State, out: &str, exe: &str) -> anyhow::Result<()> {
                                 k.byte(Register::AL),
                                 k.byte(Register::BL),
                             );
-                            if !rep.add_int(n, ah, al, bl, at, "const") {
-                                rep.unresolved.push((
+                            let ent = k.ent.get(&Register::EAX).copied();
+                            if ah.is_some() || ent.is_none() || ent.is_some_and(|e| e.2 != 0) {
+                                if !rep.add_int(n, ah, al, bl, at, "const") {
+                                    unknown_site(
+                                        &mut rep,
+                                        state,
+                                        at,
+                                        format!(
+                                            "{x} (function unknown) after: {}",
+                                            context(instrs, idx)
+                                        ),
+                                    );
+                                }
+                            } else if let Some((f, r, _)) = ent {
+                                // AX is the function's own argument: its callers say.
+                                deferred.push(Deferred {
                                     at,
-                                    format!(
+                                    f,
+                                    r,
+                                    off: 0,
+                                    what: Site::Int { n, bl },
+                                    text: format!(
                                         "{x} (function unknown) after: {}",
                                         context(instrs, idx)
                                     ),
-                                ));
+                                });
                             }
                         }
                         // Results come back in any register.
@@ -504,10 +676,25 @@ pub fn run(state: &State, out: &str, exe: &str) -> anyhow::Result<()> {
                     | Mnemonic::Outsd => {
                         let dx = k.get(Register::DX);
                         if !port_site(&mut rep, x, dx, k.dx_rel, &globals, at) {
-                            rep.unresolved.push((
-                                at,
-                                format!("{x} (port unknown) after: {}", context(instrs, idx)),
-                            ));
+                            let text =
+                                format!("{x} (port unknown) after: {}", context(instrs, idx));
+                            let (out, width) = port_dir_width(x);
+                            match k.ent.get(&Register::EDX).copied() {
+                                // The port is the function's own argument: its callers say.
+                                Some((f, r, off)) => deferred.push(Deferred {
+                                    at,
+                                    f,
+                                    r,
+                                    off,
+                                    what: Site::Port { out, width },
+                                    text,
+                                }),
+                                None => {
+                                    if unknown_site(&mut rep, state, at, text) {
+                                        rep.add(port_wildcard(out), at, "wildcard");
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -524,6 +711,7 @@ pub fn run(state: &State, out: &str, exe: &str) -> anyhow::Result<()> {
                         target,
                         consts: GPRS.map(|r| k.get(r)),
                         syms: GPRS.map(|r| k.sym.get(&r).copied()),
+                        ents: GPRS.map(|r| k.ent.get(&r).copied()),
                         ax,
                         bl,
                     });
@@ -549,7 +737,7 @@ pub fn run(state: &State, out: &str, exe: &str) -> anyhow::Result<()> {
         prev_exit = exit;
         globals = g2;
         if done {
-            break (rep, calls, int386, table_unknown, n_instrs);
+            break (rep, calls, int386, table_unknown, n_instrs, deferred);
         }
     };
     if pass >= MAX_PASSES {
@@ -615,6 +803,70 @@ pub fn run(state: &State, out: &str, exe: &str) -> anyhow::Result<()> {
                 ));
             }
         }
+    }
+    // Ports and functions passed in by the callers: each constant they pass (two calls up).
+    let mut by_target: HashMap<u32, Vec<&CallSite>> = HashMap::new();
+    for c in &calls {
+        by_target.entry(c.target).or_default().push(c);
+    }
+    let mut via_callers = 0;
+    for d in deferred {
+        let vals = caller_values(&by_target, d.f, d.r, d.off, 2);
+        match (vals, d.what) {
+            (Some(vals), Site::Port { out, width }) if !vals.is_empty() => {
+                via_callers += 1;
+                for v in vals {
+                    for i in 0..width {
+                        rep.add(
+                            port_name((v as u16).wrapping_add(i), out),
+                            d.at,
+                            "caller-const",
+                        );
+                    }
+                }
+            }
+            (Some(vals), Site::Int { n, bl }) if !vals.is_empty() => {
+                via_callers += 1;
+                let mut all = true;
+                for v in vals {
+                    let (ah, al) = ((v >> 8) as u8, v as u8);
+                    all &= rep.add_int(n, Some(ah), Some(al), bl, d.at, "caller-const");
+                }
+                if !all {
+                    rep.unresolved.push((d.at, d.text));
+                }
+            }
+            (vals, what) => {
+                let why = match vals {
+                    None => "a caller passes an unknown value, or it has none we see",
+                    Some(_) => "no callers",
+                };
+                let text = format!(
+                    "{}; from {:?} at the entry of {:x}{}: {why}",
+                    d.text,
+                    d.r,
+                    d.f,
+                    if d.off != 0 {
+                        format!(" + {:#x}", d.off)
+                    } else {
+                        String::new()
+                    }
+                );
+                if unknown_site(&mut rep, state, d.at, text) {
+                    match what {
+                        Site::Port { out, .. } => rep.add(port_wildcard(out), d.at, "wildcard"),
+                        Site::Int { n, .. } => {
+                            rep.add(format!("int{n:02X}:*"), d.at, "wildcard");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if via_callers > 0 {
+        rep.notes.push(format!(
+            "{via_callers} sites take their port or function from the caller: listed from the constants their callers pass"
+        ));
     }
     if !tables.is_empty() {
         let mut f: Vec<_> = int386.iter().map(|(a, r)| (*a, *r)).collect();
@@ -712,6 +964,31 @@ fn write(
         ));
     }
     s.push_str("  ],\n");
+    rep.dropped.sort();
+    s.push_str(&format!(
+        "  \"dropped_as_data_count\": {},\n  \"dropped_as_data\": [\n",
+        rep.dropped.len()
+    ));
+    let shown: Vec<_> = rep.dropped.iter().take(400).collect();
+    for (i, (at, what)) in shown.iter().enumerate() {
+        s.push_str(&format!(
+            "    [\"{at:x}\", {}]{}\n",
+            json_str(what),
+            if i + 1 < shown.len() { "," } else { "" }
+        ));
+    }
+    s.push_str("  ],\n");
+    rep.pinned.sort();
+    rep.pinned.dedup();
+    s.push_str("  \"pinned\": [\n");
+    for (i, (at, gl, p, why)) in rep.pinned.iter().enumerate() {
+        s.push_str(&format!(
+            "    {{\"site\": \"{at:x}\", \"global\": \"{gl:x}\", \"value\": \"{p:#x}\", \"why\": {}}}{}\n",
+            json_str(why),
+            if i + 1 < rep.pinned.len() { "," } else { "" }
+        ));
+    }
+    s.push_str("  ],\n");
     s.push_str(&format!(
         "  \"notes\": [{}]\n}}\n",
         rep.notes
@@ -742,7 +1019,7 @@ fn context(instrs: &[Instr], i: usize) -> String {
     v.join("; ")
 }
 
-/// List a port access; false if its port is unknown (listed as the wildcard).
+/// List a port access; false if its port is unknown (the caller lists it).
 fn port_site(
     rep: &mut Report,
     x: &Instruction,
@@ -751,21 +1028,11 @@ fn port_site(
     globals: &Globals,
     at: u32,
 ) -> bool {
-    let out = matches!(
-        x.mnemonic(),
-        Mnemonic::Out | Mnemonic::Outsb | Mnemonic::Outsw | Mnemonic::Outsd
-    );
-    let dir = if out { "out" } else { "in" };
+    let (out, width) = port_dir_width(x);
     // Port operand: `in al, imm8` (op 1), `out imm8, al` (op 0); else dx.
     let pi = if x.mnemonic() == Mnemonic::In { 1 } else { 0 };
     let imm =
         matches!(x.mnemonic(), Mnemonic::In | Mnemonic::Out) && x.op_kind(pi) == OpKind::Immediate8;
-    let width = match x.mnemonic() {
-        Mnemonic::Insw | Mnemonic::Outsw => 2,
-        Mnemonic::Insd | Mnemonic::Outsd => 4,
-        Mnemonic::In | Mnemonic::Out => x.op_register(1 - pi).size().max(1) as u16,
-        _ => 1,
-    };
     let (ports, how): (Vec<u16>, &'static str) = if imm {
         (vec![x.immediate8() as u16], "const")
     } else {
@@ -776,17 +1043,25 @@ fn port_site(
                 if gl != 0
                     && globals
                         .get(&gl)
-                        .is_some_and(|v| v.as_ref().is_some_and(|s| !s.is_empty())) =>
+                        .is_some_and(|g| !g.unknown && !g.consts.is_empty()) =>
             {
                 let set = globals[&gl]
-                    .as_ref()
-                    .map(|s| {
-                        s.iter()
-                            .map(|&v| (v as u16).wrapping_add(off as u16))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                    .consts
+                    .iter()
+                    .map(|&v| (v as u16).wrapping_add(off as u16))
+                    .collect();
                 (set, "global")
+            }
+            // A configuration global: pinned to the emulated machine's card.
+            (None, Some((gl, off)))
+                if gl != 0 && globals.get(&gl).and_then(|g| pin(g, off)).is_some() =>
+            {
+                let (p, why) = globals
+                    .get(&gl)
+                    .and_then(|g| pin(g, off))
+                    .unwrap_or((0, ""));
+                rep.pinned.push((at, gl, p, why));
+                (vec![p], "pinned")
             }
             // An unknown base plus 1..15: a Sound Blaster register (the only device the dos
             // crate places at a configurable base).
@@ -796,20 +1071,15 @@ fn port_site(
             _ => (vec![], "wildcard"),
         }
     };
-    match ports.is_empty() {
-        false => {
-            for p in ports {
-                for i in 0..width {
-                    rep.add(port_name(p.wrapping_add(i), out), at, how);
-                }
-            }
-            true
-        }
-        true => {
-            rep.add(format!("port:*/{dir}"), at, "wildcard");
-            false
+    if ports.is_empty() {
+        return false;
+    }
+    for p in ports {
+        for i in 0..width {
+            rep.add(port_name(p.wrapping_add(i), out), at, how);
         }
     }
+    true
 }
 
 fn regions(rep: &mut Report, x: &Instruction, flat: bool, at: u32) {
@@ -860,24 +1130,31 @@ fn imm_of(x: &Instruction, i: u32) -> Option<u32> {
 }
 
 /// The effect of one (non-call, non-int) instruction on what is known.
-/// Every value stored to each global (an absolute address): None once a store's value is unknown.
-type Globals = HashMap<u32, Option<BTreeSet<u32>>>;
+/// The values stored to each global (an absolute address): the constants (at most 8), and
+/// whether a store's value was unknown (or there were more).
+#[derive(Default, Clone)]
+struct GStore {
+    consts: BTreeSet<u32>,
+    unknown: bool,
+}
+
+type Globals = HashMap<u32, GStore>;
 
 fn note_global(g: &mut Globals, slot: Option<Slot>, size: usize, v: Option<u32>) {
     let Some((Register::None, d)) = slot else {
         return;
     };
-    let e = g.entry(d as u32).or_insert_with(|| Some(BTreeSet::new()));
-    match (e.as_mut(), v) {
-        (Some(set), Some(v)) if set.len() < 8 => {
+    let e = g.entry(d as u32).or_default();
+    match v {
+        Some(v) if e.consts.len() < 8 => {
             let mask = if size >= 4 {
                 u32::MAX
             } else {
                 (1u32 << (8 * size)) - 1
             };
-            set.insert(v & mask);
+            e.consts.insert(v & mask);
         }
-        _ => *e = None,
+        _ => e.unknown = true,
     }
 }
 
@@ -913,7 +1190,13 @@ fn model(k: &mut K, x: &Instruction, info: &mut InstructionInfoFactory, g: &mut 
                     let sym = (r.size() == 4)
                         .then(|| k.sym.get(&src.full_register32()).copied())
                         .flatten();
+                    let ent = (r.size() >= 2 && src.size() >= 2)
+                        .then(|| k.ent.get(&src.full_register32()).copied())
+                        .flatten();
                     k.set(r, v);
+                    if let Some(e) = ent {
+                        k.ent.insert(r.full_register32(), e);
+                    }
                     if let Some(a) = a {
                         k.addr.insert(r.full_register32(), a);
                     }
@@ -970,6 +1253,7 @@ fn model(k: &mut K, x: &Instruction, info: &mut InstructionInfoFactory, g: &mut 
                 let v = k.get(r).map(|v| v.wrapping_add(d as u32));
                 let a = k.addr.get(&r.full_register32()).copied();
                 let sym = k.sym.get(&r.full_register32()).copied();
+                let ent = k.ent.get(&r.full_register32()).copied();
                 let rel = k.dx_rel;
                 // `inc edx` with only dx known: dx moves (a port number doesn't carry out).
                 let low16 = (v.is_none() && r.size() == 4)
@@ -981,6 +1265,11 @@ fn model(k: &mut K, x: &Instruction, info: &mut InstructionInfoFactory, g: &mut 
                 }
                 if let (Some(sy), 4) = (sym, r.size()) {
                     k.sym.insert(r.full_register32(), sy);
+                }
+                // A port base's low byte doesn't carry (`add dl, 2` on a base in dx).
+                if let (Some((f, er, o)), true) = (ent, r.size() >= 2 || r == Register::DL) {
+                    k.ent
+                        .insert(r.full_register32(), (f, er, o.wrapping_add(d)));
                 }
                 // `add dl, 8` on a base in dx: the base's low byte doesn't carry, as a port base.
                 if v.is_none() && r == Register::DL {
@@ -1010,6 +1299,12 @@ fn model(k: &mut K, x: &Instruction, info: &mut InstructionInfoFactory, g: &mut 
                 .first()
                 .copied()
                 .filter(|d| derived.iter().all(|e| e == d));
+            let ent = match s {
+                Some((b, d)) if b != Register::None => {
+                    k.ent.get(&b).map(|&(f, er, o)| (f, er, o.wrapping_add(d)))
+                }
+                _ => None,
+            };
             match s {
                 Some((Register::None, d)) => k.set(r, Some(d as u32)),
                 Some(s) => {
@@ -1020,6 +1315,69 @@ fn model(k: &mut K, x: &Instruction, info: &mut InstructionInfoFactory, g: &mut 
             }
             if let Some(sy) = sym {
                 k.sym.insert(r, sy);
+            }
+            if let Some(e) = ent {
+                k.ent.insert(r, e);
+            }
+            return;
+        }
+        // A zero- or sign-extended 16-bit register keeps its low 16 bits (a port).
+        Mnemonic::Movzx | Mnemonic::Movsx
+            if r0.is_some_and(|r| r.size() == 4) && r1.is_some_and(|r| r.size() == 2) =>
+        {
+            let (r, src) = (r0.unwrap_or(Register::None), r1.unwrap_or(Register::None));
+            let v = k.get(src);
+            let ent = k.ent.get(&src.full_register32()).copied();
+            k.set(
+                r,
+                v.map(|v| {
+                    if x.mnemonic() == Mnemonic::Movsx {
+                        v as u16 as i16 as i32 as u32
+                    } else {
+                        v
+                    }
+                }),
+            );
+            if let Some(e) = ent {
+                k.ent.insert(r, e);
+            }
+            return;
+        }
+        // Two registers swap (Watcom's outp: `xchg eax, edx`).
+        Mnemonic::Xchg
+            if r0.is_some_and(|r| r.size() >= 2)
+                && r1.is_some_and(|r| r.size() == r0.map_or(0, |r| r.size())) =>
+        {
+            let (a, b) = (r0.unwrap_or(Register::None), r1.unwrap_or(Register::None));
+            if a.full_register32() == Register::ESP || b.full_register32() == Register::ESP {
+                k.clobber(a);
+                k.clobber(b);
+                return;
+            }
+            let (va, vb) = (k.get(a), k.get(b));
+            let (ea, eb) = (
+                k.ent.get(&a.full_register32()).copied(),
+                k.ent.get(&b.full_register32()).copied(),
+            );
+            let (sa, sb) = (
+                k.sym.get(&a.full_register32()).copied(),
+                k.sym.get(&b.full_register32()).copied(),
+            );
+            k.set(a, vb);
+            k.set(b, va);
+            if let Some(e) = eb {
+                k.ent.insert(a.full_register32(), e);
+            }
+            if let Some(e) = ea {
+                k.ent.insert(b.full_register32(), e);
+            }
+            if a.size() == 4 {
+                if let Some(sy) = sb {
+                    k.sym.insert(a, sy);
+                }
+                if let Some(sy) = sa {
+                    k.sym.insert(b, sy);
+                }
             }
             return;
         }
@@ -1086,4 +1444,187 @@ fn json_str(s: &str) -> String {
     }
     o.push('"');
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Module, WindowsModule, gather::EntryPoint, gather::Gather};
+
+    /// A flat DOS program from `code` at 0x1000 (entered there), discovered as tc does, and
+    /// its listing.
+    fn listing(code: &[u8], name: &str) -> String {
+        let mut state = State::default();
+        state.module = Module::Windows(WindowsModule {
+            bits: 32,
+            flat_dos: true,
+            code_memory: 0x1000..0x3000,
+            ..Default::default()
+        });
+        state.mem.reserve("code".into(), 0x1000, 0x5000);
+        state.mem.write_bytes(0x1000, code);
+        state.gather(Gather {
+            entry_points: vec![EntryPoint::Single(crate::IP::Flat(0x1000))],
+            ..Default::default()
+        });
+        let out =
+            std::env::temp_dir().join(format!("tc-dosreport-{}-{name}.json", std::process::id()));
+        run(&state, out.to_str().unwrap(), name).unwrap();
+        let v = std::fs::read_to_string(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        v
+    }
+
+    /// The keys of the listing's "services" object.
+    fn services(v: &str) -> Vec<String> {
+        let a = v.find("\"services\": {").unwrap();
+        let b = a + v[a..].find("\n  },").unwrap();
+        v[a..b]
+            .lines()
+            .skip(1)
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix('"')?
+                    .split('"')
+                    .next()
+                    .map(String::from)
+            })
+            .collect()
+    }
+
+    /// A number field of the listing.
+    fn field(v: &str, name: &str) -> u64 {
+        let k = format!("\"{name}\": ");
+        let a = v.find(&k).unwrap() + k.len();
+        v[a..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// An I/O wrapper taking its port in eax (Watcom's outp: `mov edx, eax; out dx, al`): the
+    /// port is each constant its callers pass, and two calls up (a caller passing its own
+    /// eax on, plus an offset in the wrapper).
+    #[test]
+    fn port_from_callers() {
+        let mut c = vec![];
+        // 1000: mov eax,3C8h; call 1100; mov eax,3C9h; call 1100; mov eax,220h; call 1200; ret
+        for (port, target) in [(0x3c8u32, 0x1100u32), (0x3c9, 0x1100), (0x220, 0x1200)] {
+            c.push(0xb8);
+            c.extend(port.to_le_bytes());
+            let at = 0x1000 + c.len() as u32;
+            c.push(0xe8);
+            c.extend(target.wrapping_sub(at + 5).to_le_bytes());
+        }
+        c.push(0xc3);
+        c.resize(0x100, 0x90);
+        // 1100: mov edx,eax; out dx,al; ret
+        c.extend([0x89, 0xc2, 0xee, 0xc3]);
+        c.resize(0x200, 0x90);
+        // 1200: call 1300 (eax passed on); ret
+        let at = 0x1200u32;
+        c.push(0xe8);
+        c.extend(0x1300u32.wrapping_sub(at + 5).to_le_bytes());
+        c.push(0xc3);
+        c.resize(0x300, 0x90);
+        // 1300: lea edx,[eax+0Ch]; in al,dx; ret
+        c.extend([0x8d, 0x50, 0x0c, 0xec, 0xc3]);
+        let v = listing(&c, "callers");
+        let s = services(&v);
+        assert!(s.contains(&"port:0x3C8/out".into()), "{s:?}");
+        assert!(s.contains(&"port:0x3C9/out".into()), "{s:?}");
+        assert!(s.contains(&"port:0x220+0xC/in".into()), "{s:?}");
+        assert_eq!(field(&v, "unresolved_count"), 0, "{v}");
+        assert!(!s.iter().any(|k| k.starts_with("port:*")), "{s:?}");
+    }
+
+    /// A port read from a configuration global the program sets both to a card's default base
+    /// and to what it parsed (an unknown value): pinned to the emulated machine's card
+    /// (A220, P330), and recorded in "pinned". A global with other constants isn't.
+    #[test]
+    fn config_global_pinned() {
+        let mut c = vec![];
+        // mov dword [4000h],220h; mov [4000h],eax; mov dword [4004h],330h; mov [4004h],ecx;
+        // mov dword [4008h],1234h; mov [4008h],ebx
+        for (g, v, r) in [
+            (0x4000u32, 0x220u32, 0x05u8),
+            (0x4004, 0x330, 0x0d),
+            (0x4008, 0x1234, 0x1d),
+        ] {
+            c.extend([0xc7, 0x05]);
+            c.extend(g.to_le_bytes());
+            c.extend(v.to_le_bytes());
+            c.extend([0x89, r]);
+            c.extend(g.to_le_bytes());
+        }
+        // mov edx,[4000h]; out dx,al; mov edx,[4004h]; inc edx; in al,dx; mov edx,[4008h]; out dx,al; ret
+        c.extend([0x8b, 0x15]);
+        c.extend(0x4000u32.to_le_bytes());
+        c.push(0xee);
+        c.extend([0x8b, 0x15]);
+        c.extend(0x4004u32.to_le_bytes());
+        c.extend([0x42, 0xec]);
+        c.extend([0x8b, 0x15]);
+        c.extend(0x4008u32.to_le_bytes());
+        c.extend([0xee, 0xc3]);
+        let v = listing(&c, "pinned");
+        let s = services(&v);
+        assert!(s.contains(&"port:0x220+0x0/out".into()), "{s:?}");
+        assert!(s.contains(&"port:0x331/in".into()), "{s:?}");
+        assert!(
+            v.contains("\"global\": \"4000\", \"value\": \"0x220\""),
+            "{v}"
+        );
+        assert!(
+            v.contains("\"global\": \"4004\", \"value\": \"0x331\""),
+            "{v}"
+        );
+        assert!(!v.contains("\"global\": \"4008\""), "{v}");
+        assert_eq!(
+            field(&v, "unresolved_count"),
+            1,
+            "the 1234h global stays unknown"
+        );
+    }
+
+    /// Text and zero runs read as data, code doesn't.
+    #[test]
+    fn data_like_bytes() {
+        assert!(data_like(b"Sound Blaster not found\r\n\0Please", 16));
+        // `insd` after `add [eax],al` x4 (Duke's 444992).
+        let mut z = vec![0x8b, 0x45, 0x08, 0xe8];
+        z.extend([0; 8]);
+        z.extend([0x6d, 0x8b, 0x45, 0x08]);
+        assert!(data_like(&z, 12));
+        // Zero padding after the code doesn't make it data; `mov eax, 0` before it neither.
+        let mut c = vec![
+            0xb8, 0, 0, 0, 0, 0x8b, 0x15, 0x08, 0x40, 0x00, 0x00, 0xee, 0xc3,
+        ];
+        c.extend([0; 16]);
+        assert!(!data_like(&c, 11));
+        // mov edx,[ebx+8]; or al,4; out dx,al; mov eax,ecx; ret; push ebp; mov ebp,esp
+        assert!(!data_like(
+            &[
+                0x8b, 0x53, 0x08, 0x0c, 0x04, 0xee, 0x89, 0xc8, 0xc3, 0x55, 0x89, 0xe5, 0x8b, 0x45,
+                0x08, 0xe8, 0x10, 0x20, 0xff, 0xff
+            ],
+            5
+        ));
+    }
+
+    /// Port sites in text decoded as code are dropped (and counted), not listed.
+    #[test]
+    fn sites_in_text_dropped() {
+        // jmp over a string holding 'l' (insb) and 'n' (outsb); the string is decoded through a
+        // jump into it: 1000: jmp 1020; 1002: "...lln..."; 1020: jmp 1004; ret.
+        let mut c = vec![0xeb, 0x1e];
+        c.extend(b"Hello, world. ln Here we go...");
+        c.resize(0x20, b' ');
+        c.extend([0xeb, 0xe2, 0xc3]);
+        let v = listing(&c, "text");
+        assert_eq!(field(&v, "unresolved_count"), 0, "{v}");
+        assert!(field(&v, "dropped_as_data_count") >= 1, "{v}");
+    }
 }
