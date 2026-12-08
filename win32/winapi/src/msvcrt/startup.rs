@@ -259,6 +259,29 @@ pub fn abort(ctx: &mut Context) {
     std::process::exit(3);
 }
 
+/// assert() failed: the message, then abort.
+// Wine: dlls/msvcrt/exit.c _assert/_wassert: "Assertion failed: %s, file %s, line %d" on stderr,
+// then abort() (exit code 3). (A GUI program gets a message box first on Windows and Wine;
+// here the message goes to the console either way.)
+#[win32_derive::dllexport(cdecl)]
+pub fn _assert(ctx: &mut Context, str: u32, file: u32, line: u32) {
+    let text = |p: u32| {
+        if p == 0 {
+            String::new()
+        } else {
+            ctx.memory.read_str(p)
+        }
+    };
+    let msg = format!(
+        "Assertion failed: {}, file {}, line {line}\n\n",
+        text(str),
+        text(file)
+    );
+    log::error!("{}", msg.trim_end());
+    host::host().console_write(msg.as_bytes());
+    abort(ctx);
+}
+
 /// Fatal runtime error (R6xxx): msvcrt reports it and exits with 255.
 #[win32_derive::dllexport(cdecl)]
 pub fn _amsg_exit(_ctx: &mut Context, errnum: i32) {

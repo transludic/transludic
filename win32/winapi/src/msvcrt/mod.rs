@@ -15,7 +15,7 @@ mod heap;
 mod math;
 mod musl;
 mod musl_data;
-mod printf;
+pub(crate) mod printf;
 mod qsort;
 mod scanf;
 mod setjmp;

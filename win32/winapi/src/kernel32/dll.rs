@@ -342,7 +342,18 @@ pub fn LoadLibraryW(ctx: &mut Context, lpLibFileName: Ptr<u16>) -> HMODULE {
         return 0;
     }
     let filename = ctx.memory.read_wstr(lpLibFileName.addr).to_string_lossy();
-    load_library(ctx, &filename)
+    load_library(ctx, trim_trailing_spaces(&filename))
+}
+
+/// A library name without its trailing spaces (all but the first character's).
+// Wine: dlls/kernelbase/loader.c LoadLibraryExW ("library name has trailing spaces")
+fn trim_trailing_spaces(name: &str) -> &str {
+    let t = name.trim_end_matches(' ');
+    if t.is_empty() {
+        name.get(..1).unwrap_or(name)
+    } else {
+        t
+    }
 }
 
 // Wine: dlls/kernelbase/loader.c LoadLibraryA (LoadLibraryExW: no name is
@@ -354,6 +365,7 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
         return 0;
     }
     let filename = ctx.memory.read_str(lpLibFileName.addr);
+    let filename = trim_trailing_spaces(&filename).to_string();
     if crate::program::find_by_name(&filename).is_some() {
         return load_library(ctx, &filename);
     }
@@ -567,5 +579,92 @@ mod module_file_name_tests {
             );
             assert_eq!(crate::kernel32::last_error(), 126);
         });
+    }
+}
+
+/// A loaded image's (SizeOfImage, AddressOfEntryPoint as an address) from its PE header in guest
+/// memory, if one is there.
+fn image_info(ctx: &Context, base: u32) -> Option<(u32, u32)> {
+    let header = |off: u32| -> Option<u32> {
+        let b = crate::guest::bytes(&ctx.memory, base.checked_add(off)?, 4)?;
+        Some(u32::from_le_bytes(b.try_into().ok()?))
+    };
+    let nt = base.checked_add(header(0x3c)?)?;
+    let field = |off: u32| -> Option<u32> {
+        let b = crate::guest::bytes(&ctx.memory, nt.checked_add(off)?, 4)?;
+        Some(u32::from_le_bytes(b.try_into().ok()?))
+    };
+    if field(0)? != 0x4550 {
+        return None; // "PE\0\0"
+    }
+    let size = field(0x50)?;
+    let entry = field(0x28)?;
+    Some((
+        size,
+        if entry == 0 {
+            0
+        } else {
+            base.wrapping_add(entry)
+        },
+    ))
+}
+
+/// GetModuleInformation: a module's MODULEINFO {lpBaseOfDll, SizeOfImage, EntryPoint}.
+// Wine: dlls/kernelbase/debug.c GetModuleInformation (K32GetModuleInformation): a count under
+// sizeof(MODULEINFO) is ERROR_INSUFFICIENT_BUFFER; a NULL module is the process image; a handle
+// that is no loaded module's ERROR_INVALID_HANDLE. Here there is one process, whatever handle
+// names it. A winapi builtin DLL has no image in guest memory: its base is its handle, with
+// size and entry point 0 (faked: Wine reports the builtin's PE image).
+#[win32_derive::dllexport]
+pub fn K32GetModuleInformation(
+    ctx: &mut Context,
+    _hProcess: u32,
+    hModule: HMODULE,
+    lpmodinfo: u32,
+    cb: u32,
+) -> bool {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    if cb < 12 {
+        super::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    let image_base = lock().image_base;
+    let module = if hModule == 0 { image_base } else { hModule };
+    let info = if let Some(data) = crate::program::find_by_base(module) {
+        Some((module, data.size, data.entry))
+    } else if module == image_base {
+        image_info(ctx, module).map(|(size, entry)| (module, size, entry))
+    } else if lock().dlls.module_name(module).is_some() {
+        crate::faked::faked!(
+            "kernel32",
+            "GetModuleInformation of a builtin DLL: no image (size and entry point 0)"
+        );
+        Some((module, 0, 0))
+    } else {
+        None
+    };
+    let Some((base, size, entry)) = info else {
+        super::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    let mut out = [0u8; 12];
+    for (dst, v) in out.chunks_exact_mut(4).zip([base, size, entry]) {
+        for (d, s) in dst.iter_mut().zip(v.to_le_bytes()) {
+            *d = s;
+        }
+    }
+    crate::guest::write_bytes(&mut ctx.memory, lpmodinfo, &out)
+}
+
+#[cfg(test)]
+mod trim_tests {
+    /// Wine's module.c: LoadLibraryA("kernel32   ") loads kernel32.
+    #[test]
+    fn library_names_lose_trailing_spaces() {
+        assert_eq!(super::trim_trailing_spaces("kernel32   "), "kernel32");
+        assert_eq!(super::trim_trailing_spaces("a b.dll"), "a b.dll");
+        assert_eq!(super::trim_trailing_spaces("   "), " ");
+        assert_eq!(super::trim_trailing_spaces(""), "");
     }
 }

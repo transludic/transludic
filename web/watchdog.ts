@@ -3,7 +3,8 @@
 // BLOCKED_MS while the page was showing, it posts a "pageBlocked" sample itself (the page's own
 // posts stop with its main thread), with the guest threads' latest winapi calls read straight
 // from the program's memory (host.ts last_calls), again every REPEAT_MS while it lasts, and a
-// "pageResumed" when the beats come back.
+// "pageResumed" when the beats come back. It is started only once the page may post (telemetry.ts:
+// at a hosted session's tap), and {stop} (the start screen's "Turn off") ends its posts for good.
 
 const BLOCKED_MS = 8000;
 const REPEAT_MS = 15000;
@@ -17,6 +18,7 @@ let lastBeat = 0;
 let visible = true;
 let blockedSince = 0;
 let reported = 0;
+let stopped = false;
 
 /** The page's clock (its performance.now()), from this worker's. */
 const pageNow = () => (init ? performance.timeOrigin + performance.now() - init.origin : performance.now());
@@ -38,13 +40,14 @@ function threadCalls(): object[] {
 }
 
 function post(sample: Record<string, unknown>) {
-  if (!init) return;
+  if (!init || stopped) return;
   const body = JSON.stringify({ session: init.session, samples: [{ t: Math.round(pageNow()), ...sample }] });
   fetch(init.url, { method: "POST", body }).catch(() => {});
 }
 
 onmessage = (e: MessageEvent) => {
   const m = e.data;
+  if (m.stop) stopped = true;
   if (m.init) init = m.init;
   if (m.threads) threads = m.threads;
   if (m.beat !== undefined) {

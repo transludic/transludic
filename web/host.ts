@@ -1004,7 +1004,10 @@ class Host implements exe.WasmHost {
   /** A start-up milestone, from the page or the worker (worker.ts). */
   mark(name: string, ms?: number): void {
     this.telemetry?.mark(name, ms);
+    this.onMark?.(name);
   }
+  /** The page's own use of the milestones (the start screen's stages, start.ts). */
+  onMark: ((name: string) => void) | undefined;
 
   console_write(text: string): void {
     this.telemetry?.write(text);
@@ -1885,9 +1888,11 @@ async function startScreen(program: Program): Promise<StartScreen> {
   document.title = title;
   const screen = new StartScreen(title);
   let total: number | undefined;
+  let wasm: number | undefined;
   try {
     const first = await (await fetch(program.files!.first!, { cache: "no-cache" })).json();
     total = first.wasm + first.files;
+    wasm = first.wasm;
   } catch {
     // Unknown: the bar shows the bytes alone.
   }
@@ -1895,7 +1900,7 @@ async function startScreen(program: Program): Promise<StartScreen> {
   await screen.tap(`The first start downloads ${mb}; the browser keeps them for the next time.`,
     "The rest of the game downloads in the background while you play.");
   diag("tap", { total });
-  screen.downloading(total);
+  screen.downloading(total, wasm);
   return screen;
 }
 
@@ -2002,6 +2007,10 @@ async function main() {
   const host = new Host(memory);
   if (start) {
     host.onProgress = (bytes) => start.wasmBytes(bytes);
+    // The worker's module compiled and instantiated (worker.ts): "Starting game…".
+    host.onMark = (name) => {
+      if (name === "wasm-ready") start.instantiated();
+    };
     host.firstFrame = () => {
       diag("first frame");
       start.frame();
@@ -2252,6 +2261,7 @@ async function main() {
           load.fileStats(m.stats);
           // The start screen counts what the game waits for, not the background download.
           start?.fileBytes(m.stats.fetched - m.stats.fillFetched, m.stats.fgInflight);
+          start?.fileReads(m.stats.reads);
         }
         else if (m.prefetch) {
           // The working set downloading before the program starts (io.ts).

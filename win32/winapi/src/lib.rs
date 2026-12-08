@@ -111,6 +111,7 @@ pub mod tfork;
 pub mod trace;
 #[cfg(target_os = "linux")]
 pub mod ucdiff;
+pub mod urlmon;
 pub mod user32;
 pub mod uxtheme;
 pub mod version;
@@ -120,6 +121,7 @@ pub mod winmm;
 pub mod winspool;
 pub mod ws2_32;
 pub mod wsock32;
+pub mod x3daudio1_1;
 
 /// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
 /// instead of importing statically. The translator reserves a callable address
@@ -273,6 +275,7 @@ include!(concat!(env!("OUT_DIR"), "/extern_builtins.rs"));
 /// for the differential test (ucdiff.rs); one relaxed load when off.
 #[inline(always)]
 pub fn ucsnap(ctx: &mut runtime::Context, return_addr: u32) {
+    kernel32::flush_last_error(ctx);
     #[cfg(target_os = "linux")]
     if ucdiff::SNAP_ON.load(std::sync::atomic::Ordering::Relaxed) {
         ucdiff::snap(ctx, return_addr);

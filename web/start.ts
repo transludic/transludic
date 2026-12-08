@@ -6,6 +6,8 @@
 // The background download after the first frame (opfs.ts) isn't counted.
 
 import { unlockAudio } from "./audio.js";
+import { framesShown } from "./frames.js";
+import { StartStatus, statusLine, type Stage } from "./startstatus.js";
 
 const CSS = `
 #start { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
@@ -22,7 +24,21 @@ const CSS = `
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 #start a { color: #8bd; }
 #start p.small { font-size: 13px; color: #888; }
+#startstatus { position: fixed; right: 12px; bottom: 12px; z-index: 9; pointer-events: none;
+  padding: 4px 10px; border-radius: 12px; background: rgba(0, 0, 0, 0.6); color: #ddd;
+  font: 13px/1.4 system-ui, -apple-system, sans-serif; }
+#startstatus[hidden] { display: none; }
+/* Where loading.ts's network "Loading…" shows, and instead of it: one line, with the seconds. */
+body.startstatus #loading { display: none; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
+  white-space: nowrap; }
 `;
+
+/** What a screen reader hears at each stage (startstatus.ts), once per stage. */
+const SPOKEN: Record<Stage, string> = {
+  download: "Downloading the game", compile: "Compiling game code", start: "Starting game",
+  running: "", loading: "Loading", done: "",
+};
 
 /** Other features' additions to the start screen (buttons such as saves or offline play): each
  * is called with the screen's element when it shows its start button, and may append to it
@@ -46,6 +62,14 @@ export class StartScreen {
   private frameAt: number | undefined;
   private filesAt = 0;
   private timer: number | undefined;
+  /** The stages after the download (startstatus.ts): under the bar until the first frame, then
+   * in a corner over the game while it loads behind a still screen. */
+  private status: StartStatus | undefined;
+  private pill = document.createElement("div");
+  private spoken = document.createElement("div");
+  private said: Stage | undefined;
+  private wasmTotal: number | undefined;
+  private statusTimer: number | undefined;
 
   constructor(private title: string) {
     const style = document.createElement("style");
@@ -87,9 +111,29 @@ export class StartScreen {
     });
   }
 
-  /** Show the download: `total` bytes expected before the first frame, if known. */
-  downloading(total: number | undefined) {
+  /** Show the download: `total` bytes expected before the first frame, if known (`wasm` of them
+   * the program's module). */
+  downloading(total: number | undefined, wasm?: number) {
     this.total = total;
+    this.wasmTotal = wasm;
+    this.status = new StartStatus(() => performance.now());
+    this.pill.id = "startstatus";
+    this.pill.hidden = true;
+    this.pill.setAttribute("aria-hidden", "true");
+    this.spoken.className = "sr-only";
+    this.spoken.setAttribute("role", "status");
+    this.spoken.setAttribute("aria-live", "polite");
+    document.body.append(this.pill, this.spoken);
+    this.statusTimer = setInterval(() => {
+      this.status!.frames(framesShown());
+      this.showStatus();
+      if (this.status!.finished) {
+        clearInterval(this.statusTimer);
+        this.pill.remove();
+        this.spoken.remove();
+        document.body.classList.remove("startstatus");
+      }
+    }, 250);
     this.bar.className = total ? "bar" : "bar unknown";
     this.fill.className = "fill";
     this.bar.appendChild(this.fill);
@@ -101,7 +145,20 @@ export class StartScreen {
   /** Bytes of the wasm module received so far. */
   wasmBytes(n: number) {
     this.wasm = n;
+    if (this.wasmTotal && n >= this.wasmTotal) this.status?.wasmDone();
     this.show();
+  }
+
+  /** The module is compiled and instantiated: the program starts. */
+  instantiated() {
+    this.status?.wasmDone();
+    this.status?.instantiated();
+    this.show();
+  }
+
+  /** The program's file reads so far (opfs.ts stats.reads). */
+  fileReads(n: number) {
+    this.status?.fileReads(n);
   }
 
   /** Bytes of game files fetched so far, and requests under way. */
@@ -114,6 +171,7 @@ export class StartScreen {
   /** The game drew its first frame: the screen goes once the download pauses for a moment, or
    * has all the bytes expected, or after a while in any case (a game streaming a movie). */
   frame() {
+    this.status?.frames(Math.max(1, framesShown()));
     if (this.frameAt !== undefined) return;
     this.frameAt = this.filesAt = performance.now();
     this.timer = setInterval(() => {
@@ -125,6 +183,14 @@ export class StartScreen {
 
   private show() {
     if (this.stopped) return;
+    this.speak();
+    // Past the download: the stage, with the seconds since the tap.
+    const stage = this.status && statusLine(this.status.view());
+    if (stage && this.frameAt === undefined) {
+      if (this.total) this.fill.style.width = "100%";
+      this.text.textContent = stage;
+      return;
+    }
     const got = this.wasm + this.files;
     const mb = (n: number) => (n / 2 ** 20).toFixed(1);
     if (this.total) {
@@ -133,6 +199,26 @@ export class StartScreen {
     } else {
       this.text.textContent = got ? `Downloading: ${mb(got)} MB` : "Starting…";
     }
+  }
+
+  /** The status each tick: under the bar before the first frame, in the corner after it. */
+  private showStatus() {
+    if (this.dom.isConnected && this.frameAt === undefined) return this.show();
+    if (this.stopped) return;
+    const v = this.status!.view();
+    const text = this.dom.isConnected ? undefined : statusLine(v);
+    this.pill.hidden = text === undefined;
+    document.body.classList.toggle("startstatus", !this.pill.hidden);
+    if (text !== undefined && this.pill.textContent !== text) this.pill.textContent = text;
+    this.speak();
+  }
+
+  /** The stage to a screen reader, once each (not the seconds, which tick). */
+  private speak() {
+    const stage = this.status?.view().stage;
+    if (stage === undefined || stage === this.said || !SPOKEN[stage]) return;
+    this.said = stage;
+    this.spoken.textContent = SPOKEN[stage];
   }
 
   /** Out of the way (globalThis.startDone: the bytes fetched by then, for test harnesses). */
@@ -148,6 +234,9 @@ export class StartScreen {
   failed(text: string) {
     if (this.stopped || !this.dom.isConnected) return;
     this.stopped = true;
+    clearInterval(this.statusTimer);
+    this.pill.remove();
+    document.body.classList.remove("startstatus");
     this.bar.remove();
     this.text.textContent = text;
     if (!this.text.isConnected) this.dom.appendChild(this.text);

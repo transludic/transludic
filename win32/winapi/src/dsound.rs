@@ -80,6 +80,8 @@ const DSERR_INVALIDPARAM: u32 = 0x80070057;
 /// DSERR_UNSUPPORTED is E_NOTIMPL (include/dsound.h).
 const DSERR_UNSUPPORTED: u32 = 0x80004001;
 const DSERR_INVALIDCALL: u32 = make_dserror(50);
+const DSERR_ALREADYINITIALIZED: u32 = make_dserror(130);
+const DSERR_CONTROLUNAVAIL: u32 = make_dserror(30);
 
 /// DSBVOLUME/DSBPAN are in hundredths of a decibel of attenuation, with 0 as
 /// full volume and -10000 as silence.
@@ -1610,7 +1612,13 @@ pub mod IDirectSound {
         let (data, size) = if primary {
             (0, 0)
         } else {
-            let size = desc.dwBufferBytes;
+            // Wine: dlls/dsound/buffer.c secondarybuffer_create: a size that isn't a whole
+            // number of blocks (nBlockAlign) is rounded up to one.
+            let block = format.frame_bytes().max(1);
+            let size = match desc.dwBufferBytes.checked_rem(block).unwrap_or(0) {
+                0 => desc.dwBufferBytes,
+                r => desc.dwBufferBytes.saturating_add(block.saturating_sub(r)),
+            };
             (state.heap().alloc(&mut ctx.memory, size), size)
         };
         state.buffers.insert(
@@ -1916,7 +1924,10 @@ pub mod IDirectSoundBuffer {
         let mut state = lock();
         if let Some(buffer) = state.buffers.get_mut(&this) {
             buffer.refs = buffer.refs.saturating_sub(1);
-            if buffer.refs > 0 {
+            // The primary buffer is the device's: released to 0 it stays, and an AddRef
+            // after that counts from 0 again (Wine: dlls/dsound/primary.c
+            // PrimaryBufferImpl_Release, which only drops the device's reference count).
+            if buffer.refs > 0 || buffer.primary {
                 return buffer.refs;
             }
         }
@@ -2066,24 +2077,40 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetVolume (DSBCAPS_CTRLVOLUME or
+    // DSERR_CONTROLUNAVAIL, then a NULL pointer DSERR_INVALIDPARAM).
     #[win32_derive::dllexport]
     pub fn GetVolume(ctx: &mut Context, this: u32, lplVolume: u32) -> u32 {
         let state = lock();
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
         };
+        if !buffer.caps_flags.contains(DSBCAPS_FLAGS::CTRLVOLUME) {
+            return DSERR_CONTROLUNAVAIL;
+        }
+        if lplVolume == 0 {
+            return DSERR_INVALIDPARAM;
+        }
         let volume = buffer.volume;
         drop(state);
         ctx.memory.write::<i32>(lplVolume, volume);
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetPan (DSBCAPS_CTRLPAN or
+    // DSERR_CONTROLUNAVAIL, then a NULL pointer DSERR_INVALIDPARAM).
     #[win32_derive::dllexport]
     pub fn GetPan(ctx: &mut Context, this: u32, lplPan: u32) -> u32 {
         let state = lock();
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
         };
+        if !buffer.caps_flags.contains(DSBCAPS_FLAGS::CTRLPAN) {
+            return DSERR_CONTROLUNAVAIL;
+        }
+        if lplPan == 0 {
+            return DSERR_INVALIDPARAM;
+        }
         let pan = buffer.pan;
         drop(state);
         ctx.memory.write::<i32>(lplPan, pan);
@@ -2132,6 +2159,8 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    /// A buffer CreateSoundBuffer made is initialized already.
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Initialize (DSERR_ALREADYINITIALIZED).
     #[win32_derive::dllexport]
     pub fn Initialize(
         _ctx: &mut Context,
@@ -2139,7 +2168,7 @@ pub mod IDirectSoundBuffer {
         _lpDirectSound: u32,
         _lpcDSBufferDesc: u32,
     ) -> u32 {
-        DS_OK
+        DSERR_ALREADYINITIALIZED
     }
 
     /// Hand out pointers straight into the buffer's memory. The app writes
@@ -2340,12 +2369,17 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetCurrentPosition: a position at or
+    // past the end is E_INVALIDARG; others are rounded down to a block.
     #[win32_derive::dllexport]
     pub fn SetCurrentPosition(_ctx: &mut Context, this: u32, dwNewPosition: u32) -> u32 {
         let mut state = lock();
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };
+        if !buffer.primary && dwNewPosition >= buffer.size {
+            return DSERR_INVALIDPARAM; // E_INVALIDARG, the same value
+        }
         buffer.trace.set_pos += 1;
         let frames = buffer.frame_count();
         let cursor = (dwNewPosition / buffer.format.frame_bytes()) as f64;
@@ -2369,32 +2403,54 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetVolume: DSBCAPS_CTRLVOLUME or
+    // DSERR_CONTROLUNAVAIL; a volume outside DSBVOLUME_MIN..=DSBVOLUME_MAX DSERR_INVALIDPARAM.
     #[win32_derive::dllexport]
     pub fn SetVolume(_ctx: &mut Context, this: u32, lVolume: i32) -> u32 {
         let mut state = lock();
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };
-        buffer.volume = lVolume.clamp(DSBVOLUME_MIN, 0);
+        if !buffer.caps_flags.contains(DSBCAPS_FLAGS::CTRLVOLUME) {
+            return DSERR_CONTROLUNAVAIL;
+        }
+        if !(DSBVOLUME_MIN..=0).contains(&lVolume) {
+            return DSERR_INVALIDPARAM;
+        }
+        buffer.volume = lVolume;
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetPan: a pan outside
+    // DSBPAN_LEFT..=DSBPAN_RIGHT is DSERR_INVALIDPARAM, then DSBCAPS_CTRLPAN or
+    // DSERR_CONTROLUNAVAIL.
     #[win32_derive::dllexport]
     pub fn SetPan(_ctx: &mut Context, this: u32, lPan: i32) -> u32 {
         let mut state = lock();
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };
-        buffer.pan = lPan.clamp(DSBVOLUME_MIN, -DSBVOLUME_MIN);
+        if !(DSBVOLUME_MIN..=-DSBVOLUME_MIN).contains(&lPan) {
+            return DSERR_INVALIDPARAM;
+        }
+        if !buffer.caps_flags.contains(DSBCAPS_FLAGS::CTRLPAN) {
+            return DSERR_CONTROLUNAVAIL;
+        }
+        buffer.pan = lPan;
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFrequency: the primary buffer and a
+    // buffer without DSBCAPS_CTRLFREQUENCY are DSERR_CONTROLUNAVAIL.
     #[win32_derive::dllexport]
     pub fn SetFrequency(_ctx: &mut Context, this: u32, dwFrequency: u32) -> u32 {
         let mut state = lock();
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };
+        if buffer.primary || !buffer.caps_flags.contains(DSBCAPS_FLAGS::CTRLFREQUENCY) {
+            return DSERR_CONTROLUNAVAIL;
+        }
         // Zero means "back to the buffer's original rate", which for us is the
         // rate it was created with; we only ever change it from here.
         if dwFrequency != 0 {
@@ -2403,6 +2459,7 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Restore (DS_OK).
     #[win32_derive::dllexport]
     pub fn Restore(_ctx: &mut Context, _this: u32) -> u32 {
         // Buffers live in our own memory and are never lost.

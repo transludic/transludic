@@ -5,8 +5,8 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-<title>Theseus game demos</title>
-<meta name="description" content="1990s PC games, statically translated from x86 to WebAssembly by Theseus, running in the browser." />
+<title>Utsushi game demos</title>
+<meta name="description" content="1990s PC games, statically translated from x86 to WebAssembly by Utsushi, running in the browser." />
 <link rel="icon" href="data:," />
 <style>
   :root {
@@ -61,12 +61,12 @@
 </style>
 <main>
   <h1>PC games, translated to WebAssembly</h1>
-  <p class="lede">Games from the 1990s, running in your browser as WebAssembly, translated ahead of time from their original x86 code by <a href="https://github.com/evmar/theseus">Theseus</a>.</p>
+  <p class="lede">Games from the 1990s, running in your browser as WebAssembly, translated ahead of time from their original x86 code by <a href="https://github.com/utsushiapp/utsushi">Utsushi</a>, built on Evan Martin's <a href="https://github.com/evmar/theseus">Theseus</a>.</p>
 
   <p class="warn" id="warn"></p>
 
-  <p>Theseus is a compiler. It reads a program's x86 machine code and writes it out as Rust, which is then compiled to WebAssembly. Nothing is emulated or recompiled while the game runs: the game's own code, translated once, runs as wasm. Theseus also implements what the game calls: the parts of Windows a Windows game uses (DirectDraw and OpenGL draw with WebGL2, DirectSound plays through Web Audio), or, for a DOS game, its DOS extender and the PC hardware it programs (VGA, Sound Blaster, timer, keyboard). Files are fetched on demand and kept in the browser's storage.</p>
-  <p>These builds come from a development branch of Theseus. Expect rough edges: this is a technology demo, not a remaster.</p>
+  <p>Utsushi is a compiler. It reads a program's x86 machine code and writes it out as Rust, which is then compiled to WebAssembly. Nothing is emulated or recompiled while the game runs: the game's own code, translated once, runs as wasm. Utsushi also implements what the game calls: the parts of Windows a Windows game uses (DirectDraw and OpenGL draw with WebGL2, DirectSound plays through Web Audio), or, for a DOS game, its DOS extender and the PC hardware it programs (VGA, Sound Blaster, timer, keyboard). Files are fetched on demand and kept in the browser's storage.</p>
+  <p>These builds come from a development branch of Utsushi. Expect rough edges: this is a technology demo, not a remaster.</p>
 
   <div class="games">
     <section class="game" data-prog="rap_prog">
@@ -115,7 +115,7 @@
   </ul>
 
   <footer>
-    <p><a href="credits.html">Credits and licences</a>: Theseus is open source under the Apache License 2.0. The games belong to their publishers, who have not endorsed this site.</p>
+    <p><a href="credits.html">Credits and licences</a>: Utsushi, built on Theseus, is open source under the Apache License 2.0. The games belong to their publishers, who have not endorsed this site.</p>
   </footer>
 </main>
 <script type="module" src="./landing.ts"></script>

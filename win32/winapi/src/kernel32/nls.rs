@@ -209,7 +209,7 @@ const CP1252_HIGH: [u16; 32] = [
 
 const CP_UTF8: u32 = 65001;
 
-fn cp1252_to_unicode(b: u8) -> u16 {
+pub(crate) fn cp1252_to_unicode(b: u8) -> u16 {
     match b {
         0x80..=0x9f => match CP1252_HIGH[(b - 0x80) as usize] {
             0 => b as u16,
@@ -219,7 +219,7 @@ fn cp1252_to_unicode(b: u8) -> u16 {
     }
 }
 
-fn unicode_to_cp1252(u: u16) -> Option<u8> {
+pub(crate) fn unicode_to_cp1252(u: u16) -> Option<u8> {
     match u {
         0..=0x7f | 0xa0..=0xff => Some(u as u8),
         _ => CP1252_HIGH

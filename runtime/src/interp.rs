@@ -596,6 +596,30 @@ fn resumable(ctx: &mut Context, t: u32) -> bool {
     !df_set(ctx) && decode(ctx, t).1 != EXIT_FLAGS
 }
 
+/// How often an interpreted loop gives another thread the turn: every SPIN_EVERY backward jumps
+/// (a power of two), as tc's spin checks count a call-free loop's iterations (tc
+/// codegen/func.rs spin_heads). A loop that waits for another thread without calling winapi
+/// would otherwise keep the turn for good (turn mode): Halo under pe-interp after its first
+/// frame (deusex-web issue 367). `spin_wait` hands over only when a thread waits for the turn
+/// (gil::yield_now), an atomic load otherwise.
+const SPIN_EVERY: u32 = 4096;
+
+thread_local! {
+    static BACK_EDGES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A backward jump: every SPIN_EVERY-th one, a spin wait.
+#[inline]
+fn back_edge() {
+    BACK_EDGES.with(|c| {
+        let n = c.get().wrapping_add(1);
+        c.set(n);
+        if n & (SPIN_EVERY - 1) == 0 {
+            crate::interrupt::spin_wait();
+        }
+    });
+}
+
 fn body(ctx: &mut Context, mut pc: u32) -> u32 {
     let mut first = true;
     loop {
@@ -625,6 +649,9 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                 // it and dispatches `t` again). Only where that dispatch may enter translated
                 // code (or the interpreter again): not onto a translation that reads flags set
                 // before it, or with DF set (see df_set). The interrupt waits for a later jump.
+                if t <= pc {
+                    back_edge();
+                }
                 if t <= pc && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
                     note_resume(t);
                     return t;
