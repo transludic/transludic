@@ -303,6 +303,13 @@ pub fn _exit(ctx: &mut Context, status: i32) {
 pub fn abort(ctx: &mut Context) {
     let ver = super::version::msvcr_ver();
     if (ver > 0 && ver < 100) || ver == 120 {
+        // Wine shows a "Runtime error!" message box instead for a GUI program
+        // (__set_app_type 2) when the error mode is the default or _OUT_TO_MSGBOX.
+        crate::faked::faked!(
+            kind: "differs",
+            "msvcrt",
+            "abort: message written to the console, never a message box"
+        );
         host::host().console_write(b"\nabnormal program termination\n");
     }
     raise(ctx, SIGABRT);
@@ -613,8 +620,11 @@ pub fn _wgetenv(ctx: &mut Context, name: u32) -> u32 {
         super::set_errno(ctx, EINVAL);
         return 0;
     }
-    // The name and value convert through the ANSI code page (Wine keeps _wenviron in step with
-    // _environ by MultiByteToWideChar(CP_ACP)); an unmappable name character becomes '?'.
+    // Wine reads _wenviron, built from the process's wide environment and kept in step with
+    // _environ through MultiByteToWideChar(CP_ACP) on _putenv. Here the environment is kept
+    // narrow, so values convert through the ANSI code page (1252, GetACP's): the same for any
+    // value _putenv set; a process variable with characters outside 1252 would differ. An
+    // unmappable name character becomes '?'.
     let wname: Vec<u8> = ctx
         .memory
         .read_wstr(name)

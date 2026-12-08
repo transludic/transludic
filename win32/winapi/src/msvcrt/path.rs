@@ -201,6 +201,11 @@ fn fullpath(ctx: &mut Context, wide: bool, buf: u32, rel: u32, size: u32) -> u32
         .unwrap_or(u32::MAX)
         .saturating_add(1);
     if !wide {
+        // _fullpath resolves into abs_pathW[MAX_PATH] first: a longer result is NULL there
+        // (GetFullPathNameW doesn't fit, errno untouched), whatever the caller's buffer.
+        if !rel_text.is_empty() && needed > MAX_PATH {
+            return 0;
+        }
         if buf == 0 {
             let p = super::heap::alloc(ctx, needed);
             if p != 0 {

@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 00006F5121E00000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B740000: builtin
 _initterm: a b c
 _initterm(empty):|
 matherr type=1 name=log arg1=-1 retval=-1.#IND
