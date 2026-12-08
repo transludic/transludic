@@ -491,10 +491,13 @@ pub fn MoveWindow(
             window.height
         );
     }
+    drop(window);
+    // bRepaint: the window is redrawn where it now is (Wine: dlls/win32u/window.c
+    // NtUserMoveWindow, SetWindowPos without SWP_NOREDRAW: its area invalidated and erased).
     if bRepaint {
-        // ...
-    };
-    true // sucess
+        super::paint::invalidate_all(_hWnd.to_raw());
+    }
+    true
 }
 
 /// Wine: dlls/user32/painting.c UpdateWindow: NtUserRedrawWindow(hwnd, NULL, 0,
@@ -1016,22 +1019,10 @@ pub fn MapWindowPoints(
     lpPoints: Ptr<POINT>,
     cPoints: u32,
 ) -> i32 {
-    let state = state();
-    let window = state.window.borrow();
-    let window_origin = |hwnd: HWND| -> POINT {
-        if hwnd.is_null() {
-            return POINT::default();
-        }
-
-        let _window = window.as_ref().unwrap().borrow();
-        POINT {
-            x: 0,
-            y: 0,
-            // TODO: screen coordinates, need MSG.point to translate as well
-            // x: window.x,
-            // y: window.y,
-        }
-    };
+    // Every window's client area is at the screen origin here (faked, as ClientToScreen's: no
+    // window position or frame), the desktop's and the screen's (a null hWnd) too: no window
+    // need exist yet (MapWindowPoints(GetDesktopWindow(), ...) before CreateWindow).
+    let window_origin = |_hwnd: HWND| -> POINT { POINT::default() };
 
     let from = window_origin(hWndFrom);
     let to = window_origin(hWndTo);

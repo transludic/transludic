@@ -647,11 +647,9 @@ pub fn CallWindowProcA(
 
 #[win32_derive::dllexport]
 pub fn IsWindow(_ctx: &mut Context, hWnd: HWND) -> bool {
-    state()
-        .windows
-        .borrow()
-        .windows
-        .contains_key(&hWnd.to_raw())
+    // Wine: dlls/win32u/window.c is_window: any window of the session, the desktop included
+    // (and the legacy host window, a window of the program).
+    hWnd.to_raw() == super::DESKTOP_HWND || is_window(hWnd.to_raw())
 }
 
 /// IsWindowUnicode: whether the window's procedure takes Unicode messages; FALSE for a handle
