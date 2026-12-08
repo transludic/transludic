@@ -704,6 +704,7 @@ fn text_extent(
     ctx: &mut Context,
     hdc: HDC,
     text: &[u32],
+    indices: bool,
     max_ext: i32,
     nfit: u32,
     dxs: u32,
@@ -714,7 +715,19 @@ fn text_extent(
     };
     let mut pos = Vec::with_capacity(text.len());
     let mut x = 0i32;
-    for a in f.advances(text) {
+    let advances = match indices {
+        // Wine: font.c font_GetTextExtentExPointI, each glyph's GGO_METRICS A + B + C.
+        true => with_face(hdc, |r, f| match f {
+            Some(f) => text
+                .iter()
+                .map(|&i| r.glyph_for_index(f, i).map_or(0, |g| r.glyph_advance(f, g)))
+                .collect(),
+            None => vec![r.tm.ave_char_width; text.len()],
+        })
+        .unwrap_or_default(),
+        false => f.advances(text),
+    };
+    for a in advances {
         x = x.saturating_add(a);
         pos.push(x);
     }
@@ -758,7 +771,33 @@ pub fn GetTextExtentExPointW(
         ctx.memory.write::<i32>(lpnFit, 0);
     }
     let text = read_w(&ctx.memory, lpszString, cchString as usize);
-    text_extent(ctx, hdc, &text, nMaxExtent, lpnFit, lpnDx, lpSize)
+    text_extent(ctx, hdc, &text, false, nMaxExtent, lpnFit, lpnDx, lpSize)
+}
+
+// Wine: dlls/gdi32/text.c GetTextExtentExPointI, dlls/win32u/font.c NtGdiGetTextExtentExW
+// (flags 1: glyph indices)
+#[win32_derive::dllexport]
+pub fn GetTextExtentExPointI(
+    ctx: &mut Context,
+    hdc: HDC,
+    lpwszString: u32,
+    cwchString: i32,
+    nMaxExtent: i32,
+    lpnFit: u32,
+    lpnDx: u32,
+    lpSize: u32,
+) -> bool {
+    if cwchString < 0 {
+        return false;
+    }
+    let idx = read_w(&ctx.memory, lpwszString, cwchString as usize);
+    text_extent(ctx, hdc, &idx, true, nMaxExtent, lpnFit, lpnDx, lpSize)
+}
+
+// Wine: dlls/gdi32/text.c GetTextExtentPointI
+#[win32_derive::dllexport]
+pub fn GetTextExtentPointI(ctx: &mut Context, hdc: HDC, pgiIn: u32, cgi: i32, psize: u32) -> bool {
+    GetTextExtentExPointI(ctx, hdc, pgiIn, cgi, 0, 0, 0, psize)
 }
 
 // Wine: dlls/gdi32/text.c GetTextExtentExPointA (count < 0 or max_ext < -1: FALSE)
@@ -780,7 +819,7 @@ pub fn GetTextExtentExPointA(
         ctx.memory.write::<i32>(lpnFit, 0);
     }
     let text = read_a(&ctx.memory, lpszString, cchString as usize);
-    text_extent(ctx, hdc, &text, nMaxExtent, lpnFit, lpnDx, lpSize)
+    text_extent(ctx, hdc, &text, false, nMaxExtent, lpnFit, lpnDx, lpSize)
 }
 
 // Wine: dlls/gdi32/text.c GetTextExtentPoint32W
@@ -4230,6 +4269,24 @@ mod tests {
                 0,
                 "{face}: FS_LATIN1"
             );
+        }
+    }
+
+    /// GetTextExtentExPointI over GetGlyphIndices' indices measures as the characters do: Wine
+    /// computes both from the same glyph metrics (font.c get_char_positions and
+    /// get_char_positions_indices); a negative count fails (NtGdiGetTextExtentExW).
+    #[test]
+    fn text_extent_by_index_as_wine() {
+        let mut ctx = context();
+        for face in ["Tahoma", "System"] {
+            let hdc = glyph_dc(&mut ctx, face, 16, 0, false);
+            let n = put_w(&mut ctx, "Wine test");
+            assert!(GetTextExtentPoint32W(&mut ctx, hdc, STR, n, OUT));
+            let by_char = read_ints(&ctx.memory, OUT, 2);
+            assert_eq!(GetGlyphIndicesW(&mut ctx, hdc, STR, n, BUF, 0), n as u32);
+            assert!(GetTextExtentPointI(&mut ctx, hdc, BUF, n, OUT));
+            assert_eq!(read_ints(&ctx.memory, OUT, 2), by_char, "{face}");
+            assert!(!GetTextExtentExPointI(&mut ctx, hdc, BUF, -1, 0, 0, 0, OUT));
         }
     }
 }
