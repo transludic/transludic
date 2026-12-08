@@ -645,31 +645,42 @@ pub fn glPushName(_ctx: &mut Context, a0: u32) {
     crate::unimplemented_call!("opengl32!glPushName", 0u32, a0 as u32);
 }
 
+// Unimplemented (reported when called; a whole stub, so NULL from wglGetProcAddress); the
+// reference to implement it from is Mesa: mesa/main/feedback.c _mesa_RenderMode
 #[win32_derive::dllexport]
 pub fn glRenderMode(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("opengl32!glRenderMode", 0u32, a0 as u32)
 }
 
+// Unimplemented (reported when called; a whole stub, so NULL from wglGetProcAddress); the
+// reference to implement it from is Mesa: mesa/main/feedback.c _mesa_SelectBuffer
 #[win32_derive::dllexport]
 pub fn glSelectBuffer(_ctx: &mut Context, a0: u32, a1: u32) {
     crate::unimplemented_call!("opengl32!glSelectBuffer", 0u32, a0 as u32, a1 as u32);
 }
 
+// Unimplemented (reported when called; a whole stub, so NULL from wglGetProcAddress); the
+// reference to implement it from is Mesa: mesa/main/texgen.c _mesa_TexGend
 #[win32_derive::dllexport]
 pub fn glTexGend(_ctx: &mut Context, a0: u32, a1: u32, a2: f64) {
     crate::unimplemented_call!("opengl32!glTexGend", 0u32, a0 as u32, a1 as u32);
 }
 
+// Unimplemented (reported when called; a whole stub, so NULL from wglGetProcAddress); the
+// reference to implement it from is Mesa: mesa/main/texgen.c _mesa_TexGendv
 #[win32_derive::dllexport]
 pub fn glTexGendv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::unimplemented_call!("opengl32!glTexGendv", 0u32, a0 as u32, a1 as u32, a2 as u32);
 }
 
+// The compatibility front's (gl/exports.rs); Mesa: mesa/main/texgen.c _mesa_TexGeniv
 #[win32_derive::dllexport]
 pub fn glTexGeniv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::gl::exports::glTexGeniv(ctx, a0, a1, a2)
 }
 
+// Unimplemented (reported when called; a whole stub, so NULL from wglGetProcAddress); the
+// reference to implement it from is Mesa: mesa/main/teximage.c _mesa_TexSubImage1D
 #[win32_derive::dllexport]
 pub fn glTexSubImage1D(
     _ctx: &mut Context,

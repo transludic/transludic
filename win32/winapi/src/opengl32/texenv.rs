@@ -120,6 +120,7 @@ fn count(pname: u32) -> u32 {
     if pname == GL_TEXTURE_ENV_COLOR { 4 } else { 1 }
 }
 
+// Mesa: mesa/main/texenv.c _mesa_TexEnvf
 #[win32_derive::dllexport]
 pub fn glTexEnvf(ctx: &mut Context, target: u32, pname: u32, param: f32) {
     if crate::gl::active() {
@@ -130,6 +131,7 @@ pub fn glTexEnvf(ctx: &mut Context, target: u32, pname: u32, param: f32) {
     command(target, pname, [param, 0., 0., 0.]);
 }
 
+// Mesa: mesa/main/texenv.c _mesa_TexEnvi
 #[win32_derive::dllexport]
 pub fn glTexEnvi(ctx: &mut Context, target: u32, pname: u32, param: i32) {
     if crate::gl::active() {
@@ -141,6 +143,7 @@ pub fn glTexEnvi(ctx: &mut Context, target: u32, pname: u32, param: i32) {
     command(target, pname, [param as f32, 0., 0., 0.]);
 }
 
+// Mesa: mesa/main/texenv.c _mesa_TexEnvfv
 #[win32_derive::dllexport]
 pub fn glTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if crate::gl::active() {
@@ -157,6 +160,7 @@ pub fn glTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     command(target, pname, p);
 }
 
+// Mesa: mesa/main/texenv.c _mesa_TexEnviv
 #[win32_derive::dllexport]
 pub fn glTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if crate::gl::active() {
@@ -200,6 +204,7 @@ fn get(target: u32, pname: u32) -> Option<Value> {
     }
 }
 
+// Mesa: mesa/main/texenv.c _mesa_GetTexEnvfv
 #[win32_derive::dllexport]
 pub fn glGetTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if crate::gl::active() {
@@ -219,6 +224,7 @@ pub fn glGetTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     }
 }
 
+// Mesa: mesa/main/texenv.c _mesa_GetTexEnviv
 #[win32_derive::dllexport]
 pub fn glGetTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if crate::gl::active() {
@@ -238,6 +244,7 @@ pub fn glGetTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     }
 }
 
+// Mesa: mesa/main/texparam.c _mesa_GetTexLevelParameteriv
 #[win32_derive::dllexport]
 pub fn glGetTexLevelParameteriv(
     ctx: &mut Context,
@@ -262,6 +269,7 @@ pub fn glGetTexLevelParameteriv(
     }
 }
 
+// Mesa: mesa/main/texparam.c _mesa_GetTexLevelParameterfv
 #[win32_derive::dllexport]
 pub fn glGetTexLevelParameterfv(
     ctx: &mut Context,

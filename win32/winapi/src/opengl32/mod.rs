@@ -416,6 +416,7 @@ const GL_MAX_TEXTURE_UNITS_ARB: u32 = 0x84e2;
 
 /// GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS. No extensions: single texture units,
 /// no paletted textures, plain RGBA uploads.
+// Mesa: mesa/main/getstring.c _mesa_GetString
 #[win32_derive::dllexport]
 pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
     if crate::gl::active() {
@@ -526,6 +527,7 @@ fn get_values(
     }
 }
 
+// Mesa: mesa/main/get.c _mesa_GetFloatv
 #[win32_derive::dllexport]
 pub fn glGetFloatv(ctx: &mut Context, pname: u32, params: u32) {
     if crate::gl::active() {
@@ -548,6 +550,7 @@ pub fn glGetFloatv(ctx: &mut Context, pname: u32, params: u32) {
     });
 }
 
+// Mesa: mesa/main/get.c _mesa_GetDoublev
 #[win32_derive::dllexport]
 pub fn glGetDoublev(ctx: &mut Context, pname: u32, params: u32) {
     if crate::gl::active() {
@@ -586,6 +589,7 @@ pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
     });
 }
 
+// Mesa: mesa/main/texobj.c _mesa_GenTextures
 #[win32_derive::dllexport]
 pub fn glGenTextures(ctx: &mut Context, n: i32, textures: u32) {
     if crate::gl::active() {
@@ -607,6 +611,7 @@ pub fn glGenTextures(ctx: &mut Context, n: i32, textures: u32) {
     }
 }
 
+// Mesa: mesa/main/getstring.c _mesa_GetError
 #[win32_derive::dllexport]
 pub fn glGetError(_ctx: &mut Context) -> u32 {
     if crate::gl::active() {
@@ -637,6 +642,7 @@ pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
     front::is_enabled(cap) as u32
 }
 
+// Mesa: mesa/main/texobj.c _mesa_IsTexture
 #[win32_derive::dllexport]
 pub fn glIsTexture(_ctx: &mut Context, texture: u32) -> u32 {
     if crate::gl::active() {
@@ -1069,6 +1075,7 @@ pub fn glClearStencil(_ctx: &mut Context, a0: i32) {
     front::clear_stencil(a0);
 }
 
+// Mesa: mesa/main/matrix.c _mesa_LoadMatrixd
 #[win32_derive::dllexport]
 pub fn glLoadMatrixd(ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1083,6 +1090,7 @@ pub fn glLoadMatrixd(ctx: &mut Context, a0: u32) {
     front::matrix_cmd(v, true);
 }
 
+// Mesa: mesa/main/matrix.c _mesa_MultMatrixd
 #[win32_derive::dllexport]
 pub fn glMultMatrixd(ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1097,6 +1105,7 @@ pub fn glMultMatrixd(ctx: &mut Context, a0: u32) {
     front::matrix_cmd(v, false);
 }
 
+// Mesa: mesa/main/matrix.c _mesa_Translated
 #[win32_derive::dllexport]
 pub fn glTranslated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
     if crate::gl::active() {
@@ -1107,6 +1116,7 @@ pub fn glTranslated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
     front::matrix_cmd(front::translation(a0 as f32, a1 as f32, a2 as f32), false);
 }
 
+// Mesa: mesa/main/matrix.c _mesa_Scalef
 #[win32_derive::dllexport]
 pub fn glScalef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
     if crate::gl::active() {
@@ -1117,6 +1127,7 @@ pub fn glScalef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
     front::matrix_cmd(front::scaling(a0, a1, a2), false);
 }
 
+// Mesa: mesa/main/matrix.c _mesa_Scaled
 #[win32_derive::dllexport]
 pub fn glScaled(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
     if crate::gl::active() {
@@ -1127,6 +1138,7 @@ pub fn glScaled(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
     front::matrix_cmd(front::scaling(a0 as f32, a1 as f32, a2 as f32), false);
 }
 
+// Mesa: mesa/main/matrix.c _mesa_Rotatef
 #[win32_derive::dllexport]
 pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
     if crate::gl::active() {
@@ -1138,6 +1150,7 @@ pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
     front::matrix_cmd(m.unwrap_or(front::IDENTITY), false);
 }
 
+// Mesa: mesa/main/matrix.c _mesa_Rotated
 #[win32_derive::dllexport]
 pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {
     if crate::gl::active() {
@@ -1170,6 +1183,7 @@ pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     front::color_mask([a0 != 0, a1 != 0, a2 != 0, a3 != 0]);
 }
 
+// Mesa: mesa/main/light.c _mesa_ShadeModel
 #[win32_derive::dllexport]
 pub fn glShadeModel(_ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1226,6 +1240,7 @@ pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {
     front::hint(a0, a1);
 }
 
+// Mesa: mesa/main/pixelstore.c _mesa_PixelStorei
 #[win32_derive::dllexport]
 pub fn glPixelStorei(_ctx: &mut Context, pname: u32, value: i32) {
     if crate::gl::active() {
@@ -1255,6 +1270,7 @@ pub fn glPixelStoref(_ctx: &mut Context, a0: u32, a1: f32) {
     );
 }
 
+// Mesa: mesa/main/readpix.c _mesa_ReadPixels
 #[win32_derive::dllexport]
 pub fn glReadPixels(
     ctx: &mut Context,
