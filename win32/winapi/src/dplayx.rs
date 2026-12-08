@@ -95,12 +95,13 @@ fn guid_value(b: &[u8; 16]) -> u128 {
 
 /// The GUID `v` as its bytes in memory.
 fn guid_bytes(v: u128) -> [u8; 16] {
-    let mut b = [0u8; 16];
-    b[0..4].copy_from_slice(&((v >> 96) as u32).to_le_bytes());
-    b[4..6].copy_from_slice(&((v >> 80) as u16).to_le_bytes());
-    b[6..8].copy_from_slice(&((v >> 64) as u16).to_le_bytes());
-    b[8..16].copy_from_slice(&(v as u64).to_be_bytes());
-    b
+    let [a0, a1, a2, a3] = ((v >> 96) as u32).to_le_bytes();
+    let [b0, b1] = ((v >> 80) as u16).to_le_bytes();
+    let [c0, c1] = ((v >> 64) as u16).to_le_bytes();
+    let [d0, d1, d2, d3, d4, d5, d6, d7] = (v as u64).to_be_bytes();
+    [
+        a0, a1, a2, a3, b0, b1, c0, c1, d0, d1, d2, d3, d4, d5, d6, d7,
+    ]
 }
 
 const IID_IUNKNOWN: u128 = 0x00000000_0000_0000_c000_000000000046;
@@ -276,7 +277,11 @@ fn play_iface(obj: usize, iid: u128) -> Option<u32> {
         IID_IDIRECTPLAY4 => Dp::V4,
         _ => return None,
     };
-    state(|s| s.plays.get(obj).map(|o| o.ifaces[k as usize]))
+    state(|s| {
+        s.plays
+            .get(obj)
+            .and_then(|o| o.ifaces.get(k as usize).copied())
+    })
 }
 
 /// The methods of IDirectPlay2 to IDirectPlay4A: each version's and each A/W interface's method
@@ -1036,7 +1041,7 @@ fn lobby_iface(obj: usize, iid: u128) -> Option<u32> {
         IID_IDIRECTPLAYLOBBYA | IID_IDIRECTPLAYLOBBY2A | IID_IDIRECTPLAYLOBBY3A => 1,
         _ => return None,
     };
-    state(|s| s.lobbies.get(obj).map(|o| o.ifaces[i]))
+    state(|s| s.lobbies.get(obj).and_then(|o| o.ifaces.get(i).copied()))
 }
 
 /// One element of a compound address (DPCOMPOUNDADDRESSELEMENT, or CreateAddress's two).
