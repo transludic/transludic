@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8" />
+<meta name="robots" content="noindex,nofollow" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Credits and licences</title>
+<link rel="icon" href="data:," />
+<style>
+  :root { --bg: #f7f6f2; --fg: #1d1d1b; --muted: #5d5b55; --line: #dddad2; --accent: #1f6f4a; color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #121312; --fg: #e9e8e3; --muted: #a3a19a; --line: #2e312e; --accent: #5fbf8d; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 40px 16px 56px; }
+  h1 { font-size: 28px; margin: 0 0 16px; }
+  h2 { font-size: 20px; margin: 28px 0 6px; }
+  a { color: var(--accent); }
+  .table { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  td, th { text-align: left; border-bottom: 1px solid var(--line); padding: 4px 8px 4px 0; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+</style>
+<main>
+<h1>Credits and licences</h1>
+<p><a href="./">Back to the games</a> · <a href="licenses.txt">Full licence texts</a></p>
+
+<h2>Theseus</h2>
+<p><a href="https://github.com/evmar/theseus">Theseus</a>, by Evan Martin and contributors, translates the games' x86 code to Rust and implements the Windows APIs they use (for a DOS game, its DOS extender and PC hardware). It is licensed under the <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache License 2.0</a>. These builds are from a development branch with changes for this demo (browser platform, performance and Windows coverage).</p>
+
+<h2>Shaders</h2>
+<p>The page can scale 2D games' frames with these shaders (<code>?scale=</code>), ported to WebGL2. Their notices are in <a href="licenses.txt">licenses.txt</a>.</p>
+<div class="table"><table><tr><th>Scaler</th><th>From</th><th>Licence</th></tr>
+<tr><td>sharp</td><td>written for Theseus, after the technique of libretro's sharp-bilinear shaders (public domain)</td><td>Apache-2.0</td></tr>
+<tr><td>xBR-lv2</td><td>Hyllian, libretro glsl-shaders xbr/shaders/xbr-lv2.glsl</td><td>MIT</td></tr>
+<tr><td>ScaleFX</td><td>Sp00kyFox, libretro glsl-shaders scalefx/shaders/scalefx-pass0..4.glsl</td><td>MIT</td></tr>
+<tr><td>MMPX</td><td>Morgan McGuire &amp; Mara Gagiu, the JCGT 2021 paper's supplement</td><td>MIT</td></tr>
+<tr><td>CRT</td><td>Timothy Lottes, libretro glsl-shaders crt/shaders/crt-lottes.glsl</td><td>public domain</td></tr>
+<tr><td>FSR 1 (EASU, RCAS)</td><td>AMD FidelityFX Super Resolution 1.0, via libretro glsl-shaders fsr/shaders</td><td>MIT</td></tr>
+</table></div>
+
+<h2>Rust crates in the WebAssembly modules</h2>
+<p>Besides Theseus itself, the modules contain these crates. Their licence files are in <a href="licenses.txt">licenses.txt</a>.</p>
+<div class="table"><table><tr><th>Crate</th><th>Version</th><th>Licence</th><th></th></tr>
+<tr><td>anyhow</td><td>1.0.102</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>bitflags</td><td>2.11.0</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>cfg-if</td><td>1.0.4</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>colored</td><td>3.1.1</td><td>MPL-2.0</td><td>Rust crate</td></tr>
+<tr><td>console_error_panic_hook</td><td>0.1.7</td><td>Apache-2.0/MIT</td><td>Rust crate</td></tr>
+<tr><td>futures-core</td><td>0.3.32</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>futures-task</td><td>0.3.32</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>futures-util</td><td>0.3.32</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>js-sys</td><td>0.3.107</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>log</td><td>0.4.29</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>num-traits</td><td>0.2.19</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>pin-project-lite</td><td>0.2.17</td><td>Apache-2.0 OR MIT</td><td>Rust crate</td></tr>
+<tr><td>slab</td><td>0.4.12</td><td>MIT</td><td>Rust crate</td></tr>
+<tr><td>unicode-ident</td><td>1.0.24</td><td>(MIT OR Apache-2.0) AND Unicode-3.0</td><td>Rust crate</td></tr>
+<tr><td>wasm-bindgen</td><td>0.2.130</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>wasm-bindgen-shared</td><td>0.2.130</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>web-sys</td><td>0.3.107</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>widestring</td><td>1.2.1</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>zerocopy</td><td>0.8.40</td><td>BSD-2-Clause OR Apache-2.0 OR MIT</td><td>Rust crate</td></tr>
+<tr><td>bitflags-derive</td><td>0.0.4</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>glow</td><td>0.18.0</td><td>MIT OR Apache-2.0 OR Zlib</td><td>Rust crate</td></tr>
+<tr><td>iced-x86</td><td>1.21.0</td><td>MIT</td><td>Rust crate</td></tr>
+<tr><td>lazy_static</td><td>1.5.0</td><td>MIT OR Apache-2.0</td><td>Rust crate</td></tr>
+<tr><td>slotmap</td><td>1.1.1</td><td>Zlib</td><td>Rust crate</td></tr>
+<tr><td>alloc</td><td>0.0.0</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>cfg-if</td><td>1.0.4</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>compiler_builtins</td><td>0.1.160</td><td>MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)</td><td>Rust standard library</td></tr>
+<tr><td>core</td><td>0.0.0</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>dlmalloc</td><td>0.2.14</td><td>MIT/Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>hashbrown</td><td>0.17.1</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>libc</td><td>0.2.191</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>panic_abort</td><td>0.0.0</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>rustc-demangle</td><td>0.1.28</td><td>MIT/Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>rustc-std-workspace-alloc</td><td>1.99.0</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>rustc-std-workspace-core</td><td>1.99.0</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>std</td><td>0.0.0</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>std_detect</td><td>0.1.5</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+<tr><td>unwind</td><td>0.0.0</td><td>MIT OR Apache-2.0</td><td>Rust standard library</td></tr>
+</table></div>
+<p>colored 3.1.1 (MPL-2.0) is used unmodified; its source is at <a href="https://crates.io/crates/colored/3.1.1">crates.io/crates/colored/3.1.1</a>.</p>
+<p>The Rust standard library's own notices, including the third-party code in it: <a href="rust-library-copyright.html">rust-library-copyright.html</a>.</p>
+<p>The page's scripts contain Vite's module preload helper (MIT) and the JavaScript glue wasm-bindgen generates (MIT OR Apache-2.0).</p>
+
+<h2>Duke Nukem 3D (shareware)</h2>
+<p>Duke Nukem 3D &copy; 1996 3D Realms Entertainment, a division of Apogee Software, Ltd. Duke Nukem is a trademark of its owner.</p>
+<p>The shareware version 1.3D (episode one) may be given away free of charge, and free web sites may offer it for downloading, provided all of its files are included without modification (its <code>LICENSE.TXT</code>, one of those files). The game files here are the 17 files of the official shareware archive (<code>3dduke13.zip</code>, inside it <code>DN3DSW13.SHR</code>), unmodified and checked byte for byte against the archive, <code>LICENSE.TXT</code> among them. One file is added: <code>DUKE3D.CFG</code>, the settings the game's own setup program would write (320x200, Sound Blaster 16, no music). The game's program, <code>DUKE3D.EXE</code>, is translated to WebAssembly by Theseus; nothing is charged for this site.</p><h2>StarCraft (demo)</h2>
+<p>StarCraft &copy; 1998 Blizzard Entertainment. StarCraft and Blizzard Entertainment are trademarks or registered trademarks of Blizzard Entertainment, Inc. in the U.S. and/or other countries.</p>
+<p>The demo is Blizzard's 1998 shareware release, <code>SCDemo.exe</code>, as the Internet Archive's Wayback Machine archived it from Blizzard's FTP server; the complete, original package is <a href="https://web.archive.org/web/20040624124014id_/http://ftp.blizzard.com:80/pub/starcraft/demos/SCDemo.exe">downloadable there</a> (sha256 <code>c979399d8543917bb091266fbd12c1e1d8631647231163cf5ac931ef4de9cb83</code>). Its licence agreement lets anyone "install or distribute additional copies of the Shareware on an unlimited number of computers", and forbids exploiting it for any commercial purpose; nothing is charged for this site. The full agreement, as its installer shows it, is in <a href="licenses.txt">licenses.txt</a>; the installed game's own <code>License.txt</code> is among its files.</p>
+<p>The game files here are what the demo's installer installs: the ten files it copies, unmodified and checked byte for byte against the archive. Two are added: <code>patch_rt.mpq</code>, which holds what the installer would add to the game's data archive (the demo's own fonts and font table, encrypted with the shareware's fixed key as the installer does, and that key and owner name), kept in a separate archive so that <code>StardatED.mpq</code> stays unmodified; and <code>registry.txt</code>, the registry values the installer sets. The game's program, <code>Starcraft.exe</code> with Blizzard's <code>storm.dll</code>, RAD Game Tools' <code>Smackw32.dll</code> and the demo's other DLLs, is translated to WebAssembly by Theseus. Battle.net and network play aren't available.</p><h2>Deus Ex (demo)</h2>
+<p>Deus Ex &copy; 2000 Eidos Interactive. Developed by Ion Storm. Deus Ex is a trademark of its owner.</p>
+<p>The demo is Eidos's June 2000 release (version 1002f), <code>DeusExDemo.exe</code>, as the Internet Archive keeps it (<a href="https://archive.org/details/DeusExDemo">archive.org/details/DeusExDemo</a>; sha256 <code>997700876bbc3af74fa0a7d336dbe0e9ea085f871a73261239dfc2801d9fa6bd</code>). Its licence agreement, as its installer shows it, is in <a href="licenses.txt">licenses.txt</a>; the installed game's own <code>System\license.int</code> is among its files. The full game is sold by GOG as Deus Ex GOTY Edition.</p>
+<p>The game files here are the 120 files the demo's installer installs, unmodified and checked byte for byte against the archive. Two files are added: <code>System\DeusExWeb.ini</code>, the settings the browser version runs with (the demo's own <code>Default.ini</code> with the OpenGL renderer, a 640x480 window and the first-run wizard skipped), so that the demo's <code>DeusEx.ini</code> stays unmodified; and <code>WebOverlay\System\OpenGlDrv.ini</code>, the demo's OpenGL settings with texture precaching off, which the browser version reads in place of the demo's own <code>System\OpenGlDrv.ini</code>. The game's program, <code>DeusEx.exe</code> and its DLLs, is translated to WebAssembly by Theseus; the translation gives the demo's OpenGL renderer's viewport to the save game's snapshot, which that renderer leaves out. Nothing is charged for this site.</p><h2>Thief Gold (demo)</h2>
+<p>Thief Gold &copy; 1999 Eidos Interactive. Developed by Looking Glass Studios. Thief is a trademark of its owner.</p>
+<p>The demo is Eidos's September 1999 release (the Thieves' Guild mission), <code>Thief Gold.exe</code>, as the Internet Archive keeps it (<a href="https://archive.org/details/ThiefGold">archive.org/details/ThiefGold</a>; sha256 <code>1269ca31ac803ccf1581cfc3fb6f9659bceddefab22f827012ea0e7b1a3097bd</code>); the same file was on magazine cover discs in 1999. The package has no licence agreement; its readme, <code>README.WRI</code>, is among the files. The full game is sold by GOG as Thief Gold.</p>
+<p>The game files here are the files of the game's folder that the demo's installer copies, unmodified and checked byte for byte against the archive, except its three movies (<code>MOVIES\B15.AVI</code>, the mission briefing, and <code>DEATH.AVI</code>, <code>SUCCESS.AVI</code>): the browser version can't play their Indeo 5 video, so they aren't here, and an empty file of the same name stands in for each (the game skips a movie it can't play). One file is added: <code>install.cfg</code>, the paths the installer writes. The game's program, <code>THIEF.EXE</code> and its script module <code>CONVICT.OSM</code>, is translated to WebAssembly by Theseus. Nothing is charged for this site.</p><h2>Halo: Combat Evolved Trial</h2>
+<p>Halo &copy; 2003 Microsoft Corporation. Developed by Bungie Studios; the PC version by Gearbox Software. Halo is a trademark of Microsoft Corporation.</p>
+<p>The trial is Microsoft's 2003 download, <code>HaloTrialSetup.exe</code> (137,398,872 bytes), as the Internet Archive's Wayback Machine archived it from Microsoft's download server (<a href="https://web.archive.org/web/20060320030439id_/http://download.microsoft.com/download/7/d/c/7dc35eef-ddf3-4b21-8b81-a5452ab2ad68/HaloTrialSetup.exe">the original package</a>; sha256 <code>c08ef3f4a261a747ab45889b1c11c8dbe2e651657186d937818399ce14689bee</code>). Its licence agreement, <a href="halo/HaloTrial/Eula.rtf">Eula.rtf</a>, is shown before the game first starts, as the trial's own setup shows it; its readme is <a href="halo/HaloTrial/Readme.rtf">Readme.rtf</a>. Nothing is charged for this site.</p>
+<p>The game files here are the files of the trial's game folder that the game reads (the program and its DLLs, the maps, shaders, settings table and the trailer), with the agreement, the readme and the Ogg Vorbis libraries' licence (in <a href="licenses.txt">licenses.txt</a>), unmodified and checked byte for byte against the archive. One file is added: <code>registry.txt</code>, the registry values the installer and the agreement dialog set. The game's program, <code>halo.exe</code>, with its DLLs (Xiph's Ogg Vorbis, RAD Game Tools' Bink, Microsoft's C runtime for those), is translated to WebAssembly by Theseus. Network play isn't available.</p><h2>Thief II: The Metal Age (demo)</h2>
+<p>Thief II: The Metal Age &copy; 2000 Eidos Interactive. Developed by Looking Glass Studios. Thief is a trademark of its owner.</p>
+<p>The demo is Eidos's November 1999 release (version Alpha 1.01, the mission The Unwelcome Guest), <code>thief2.exe</code>, as the Internet Archive keeps it (<a href="https://archive.org/details/ThiefIiTheMetalAgeDemo">archive.org/details/ThiefIiTheMetalAgeDemo</a>; sha256 <code>9d5c7581f1f629a33ee89b1973216298dec5db9f5a0672b8d70c05a2a8c4e317</code>); the same file was on magazine cover discs in 2000. The package has no licence agreement; its readme ends "All trademarks are the property of their respective owners." The full game is sold by GOG as Thief 2: The Metal Age.</p>
+<p>The game files here are the files of the demo's game folder that the game reads (the program, its three script modules, its settings, key bindings and data), unmodified and checked byte for byte against the archive. Not here: the readme, the movie player's DirectShow filter (<code>LGVID.AX</code>), the level editor's resources and the four movies (<code>MOVIES\B11.AVI</code>, the mission briefing, <code>INTRO.AVI</code>, <code>DEATH.AVI</code> and <code>SUCCESS.AVI</code>): the browser version can't play their Indeo 5 video, so an empty file of the same name stands in for each (the game skips a movie it can't play). Two files are added: <code>install.cfg</code> and <code>darkinst.cfg</code>, the paths the installer writes, under the two names the game reads. The game's program, <code>thf2demo.exe</code> and its script modules <code>GEN.OSM</code>, <code>CONVICT.OSM</code> and <code>ARCHER.OSM</code>, is translated to WebAssembly by Theseus. Nothing is charged for this site.</p>
+
+<h2>Not affiliated</h2>
+<p>This is a technology demonstration of Theseus. It is not affiliated with, sponsored or endorsed by 3D Realms, Apogee Software or the owners of Duke Nukem or Blizzard Entertainment, Inc. or Eidos Interactive, Ion Storm or the owners of Deus Ex or Eidos Interactive, Looking Glass Studios or the owners of Thief or Microsoft Corporation, Bungie, Gearbox Software or the owners of Halo or Eidos Interactive, Looking Glass Studios or the owners of Thief II: The Metal Age.</p>
+</main>

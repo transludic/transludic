@@ -1,0 +1,6 @@
+# The registry the translated Halo Trial sees (THESEUS_REGISTRY; format in winapi advapi32.rs).
+# EXE Path: what the trial's installer writes (SETUPENU.DLL names it). FIRSTRUN: set by the
+# trial's EULA dialog (eula.dll EBUEula) once the licensee accepts the EULA; with it the game
+# skips eula.dll, which isn't translated.
+HKLM\Software\Microsoft\Microsoft Games\Halo Trial	EXE Path	sz	C:\HaloTrial
+HKCU\Software\Microsoft\Microsoft Games\Halo Trial	FIRSTRUN	dword	1

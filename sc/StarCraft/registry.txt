@@ -1,0 +1,7 @@
+# The registry the translated StarCraft demo sees (THESEUS_REGISTRY; format in winapi advapi32.rs):
+# the values its installer sets (SetupDat\Inst_Regs.ins) for the tree starcraft/install.sh builds.
+# StarCD is the installer's own directory ($(AppDir)), where the game looks for StardatED.mpq if
+# it isn't beside the exe; here, the install directory. The uninstaller's keys are left out.
+HKLM\SOFTWARE\Blizzard Entertainment\Starcraft Shareware(ED)	InstallPath	sz	C:\StarCraft
+HKLM\SOFTWARE\Blizzard Entertainment\Starcraft Shareware(ED)	Program	sz	C:\StarCraft\Starcraft.exe
+HKLM\SOFTWARE\Blizzard Entertainment\Starcraft Shareware(ED)	StarCD	sz	C:\StarCraft

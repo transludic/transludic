@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<script type="module" crossorigin src="./assets/play-crGsXrYS.js"></script>
+<link rel="modulepreload" crossorigin href="./assets/offline-B8ih9rPc.js">
+
+<meta charset="utf-8" />
+<meta name="robots" content="noindex,nofollow" />
+<title>Theseus</title>
+<link rel="icon" href="data:," />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="mobile-web-app-capable" content="yes" />
+<style>
+    .window {
+        border: solid 1px black;
+        position: absolute;
+    }
+    canvas {
+        image-rendering: crisp-edges;
+    }
+    /* A program drawing with OpenGL fills the screen, letterboxed; its log is hidden unless
+       ?log, then shown over the game. ?debug shows the last pointer event. */
+    body:has(canvas.game) {
+        margin: 0;
+        background: #000;
+        overflow: hidden;
+        overscroll-behavior: none;
+    }
+    canvas.game {
+        position: fixed;
+        inset: 0;
+        width: 100vw;
+        height: 100dvh;
+        object-fit: contain;
+        border: none;
+        image-rendering: auto;
+        touch-action: none;
+        /* The game draws its own cursor (user32 puts it under the pointer). */
+        cursor: none;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+    }
+    body:has(canvas.game) #console {
+        display: none;
+    }
+    body.log:has(canvas.game) #console {
+        display: block;
+        position: fixed;
+        top: 0;
+        left: 0;
+        margin: 0;
+        z-index: 1;
+        color: #8f8;
+        font-size: 10px;
+        background: rgba(0, 0, 0, 0.5);
+        pointer-events: none;
+    }
+    #debug {
+        position: fixed;
+        bottom: 0;
+        left: 0;
+        z-index: 2;
+        color: #ff0;
+        font: 12px monospace;
+        background: rgba(0, 0, 0, 0.6);
+        pointer-events: none;
+    }
+</style>
