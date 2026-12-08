@@ -13,6 +13,11 @@
 mod dxt;
 mod effect;
 pub mod fx;
+mod image;
+#[cfg(test)]
+mod image_test_data;
+#[cfg(test)]
+mod image_tests;
 mod math;
 #[cfg(test)]
 mod math_tests;
@@ -26,11 +31,15 @@ mod surface_test_data;
 mod surface_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+mod texture;
+#[cfg(test)]
+mod texture_tests;
 mod values;
 
 pub use effect::ID3DXEffect;
 pub use math::*;
 pub use surface::*;
+pub use texture::*;
 
 use std::{collections::HashMap, sync::Mutex};
 
@@ -111,7 +120,7 @@ fn read_defines(ctx: &Context, mut p: u32) -> Vec<(String, String)> {
 }
 
 /// A new ID3DXBuffer holding `data`.
-fn new_buffer(ctx: &mut Context, data: &[u8]) -> u32 {
+pub(super) fn new_buffer(ctx: &mut Context, data: &[u8]) -> u32 {
     let mem = kernel32::lock()
         .process_heap
         .alloc(&mut ctx.memory, data.len().max(4) as u32);
@@ -367,6 +376,11 @@ pub fn D3DXVec4Transform(ctx: &mut Context, pOut: u32, pV: u32, pM: u32) -> u32 
 
 /// Fill in what D3DX_DEFAULT (or 0) leaves open: 256x256, a full mip chain, A8R8G8B8. Sizes are
 /// kept as they are: the device takes any size.
+///
+/// Differs from Wine (dlls/d3dx9_36/texture.c D3DXCheckTextureRequirements; ported as
+/// texture.rs check_texture_requirements, which the file loaders use): 0 is 256 not 1, no
+/// format fallback or block rounding. Kept until a Blood Money run moves it (issue 341).
+// Wine: dlls/d3dx9_36/texture.c D3DXCheckTextureRequirements (differs as above, issue 341)
 #[win32_derive::dllexport]
 pub fn D3DXCheckTextureRequirements(
     ctx: &mut Context,
@@ -406,6 +420,9 @@ pub fn D3DXCheckTextureRequirements(
     S_OK
 }
 
+/// Its sizes and format as D3DXCheckTextureRequirements above (issue 341).
+// Wine: dlls/d3dx9_36/texture.c D3DXCreateTexture (D3DXCheckTextureRequirements, then
+// IDirect3DDevice9_CreateTexture; the requirements differ as above, issue 341)
 #[win32_derive::dllexport]
 pub fn D3DXCreateTexture(
     ctx: &mut Context,

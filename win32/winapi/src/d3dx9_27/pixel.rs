@@ -4,10 +4,11 @@
 //! encoding through dxt.rs) with the same integer and f32 operations.
 //!
 //! Pixels live in host buffers here (`Px`): surface.rs copies the guest's bytes in and the
-//! result back. Only the formats a D3DFORMAT names are in the table (util.c
-//! d3dx_pixel_format_id_from_d3dformat): Wine's DXGI-only and internal formats (BC4/BC5, R8,
-//! R16, P1/P2/P4, R16G16B16) can't reach D3DXLoadSurfaceFromMemory or D3DXSaveSurfaceTo*, so
-//! their paths (index unpacking, BC4/BC5) aren't ported.
+//! result back. The table holds the formats a D3DFORMAT names (util.c
+//! d3dx_pixel_format_id_from_d3dformat) and the internal ones image files decode to (P1/P2/P4,
+//! R16G16B16: image.rs). Wine's DXGI-only formats (BC4/BC5, R8, R16, ...) can't reach d3dx9:
+//! a DDS file of one fails d3dximage_info_from_d3dx_image (D3DXERR_INVALIDDATA) before any
+//! pixel is read, which image.rs answers the same way, so their paths aren't ported.
 
 use super::dxt;
 use super::math::float_32_to_16;
@@ -73,6 +74,7 @@ pub(super) enum Ct {
 
 const FMT_DXT: u32 = 1;
 const FMT_PACKED: u32 = 2;
+const FMT_INTERNAL: u32 = 4;
 const FMT_PM_ALPHA: u32 = 0x10;
 
 /// Wine's enum d3dx_pixel_format_id, the formats a D3DFORMAT names.
@@ -123,6 +125,11 @@ pub(super) enum Id {
     G8R8G8B8,
     Uyvy,
     Yuy2,
+    // Wine's FMT_FLAG_INTERNAL formats: what WIC decodes some files to.
+    R16G16B16,
+    P1,
+    P2,
+    P4,
 }
 
 /// Wine's struct pixel_format_desc: bits and shifts are alpha, red, green, blue.
@@ -191,6 +198,10 @@ pub(super) fn desc(id: Id) -> Desc {
         G8R8G8B8 =>      ([0; 4],           [0; 4],           1, 2, 1, 4, Empty, Unorm, FMT_PACKED),
         Uyvy =>          ([0; 4],           [0; 4],           1, 2, 1, 4, Empty, Unorm, FMT_PACKED),
         Yuy2 =>          ([0; 4],           [0; 4],           1, 2, 1, 4, Empty, Unorm, FMT_PACKED),
+        R16G16B16 =>     ([0, 16, 16, 16],  [0, 0, 16, 32],   6, 1, 1, 6, Empty, Unorm, FMT_INTERNAL),
+        P1 =>            ([8, 8, 8, 8],     [0; 4],           1, 8, 1, 1, Index, Index, FMT_INTERNAL),
+        P2 =>            ([8, 8, 8, 8],     [0; 4],           1, 4, 1, 1, Index, Index, FMT_INTERNAL),
+        P4 =>            ([8, 8, 8, 8],     [0; 4],           1, 2, 1, 1, Index, Index, FMT_INTERNAL),
     };
     Desc {
         id,
@@ -263,6 +274,115 @@ pub(super) fn from_d3dformat(format: u32) -> Option<Id> {
     })
 }
 
+/// Wine: dlls/d3dx9_36/util.c d3dformat_from_d3dx_pixel_format_id (None: D3DFMT_UNKNOWN, the
+/// internal formats).
+pub(super) fn to_d3dformat(id: Id) -> Option<u32> {
+    D3DFORMATS.iter().find(|(_, i)| *i == id).map(|(f, _)| *f)
+}
+
+/// Every D3DFORMAT from_d3dformat knows, for the way back.
+const D3DFORMATS: &[(u32, Id)] = &[
+    (20, Id::B8G8R8),
+    (21, Id::B8G8R8A8),
+    (22, Id::B8G8R8X8),
+    (32, Id::R8G8B8A8),
+    (33, Id::R8G8B8X8),
+    (23, Id::B5G6R5),
+    (24, Id::B5G5R5X1),
+    (25, Id::B5G5R5A1),
+    (27, Id::B2G3R3),
+    (29, Id::B2G3R3A8),
+    (26, Id::B4G4R4A4),
+    (30, Id::B4G4R4X4),
+    (35, Id::B10G10R10A2),
+    (31, Id::R10G10B10A2),
+    (36, Id::R16G16B16A16),
+    (34, Id::R16G16),
+    (28, Id::A8),
+    (51, Id::L8A8),
+    (52, Id::L4A4),
+    (50, Id::L8),
+    (81, Id::L16),
+    (fourcc(b"DXT1"), Id::Dxt1),
+    (fourcc(b"DXT2"), Id::Dxt2),
+    (fourcc(b"DXT3"), Id::Dxt3),
+    (fourcc(b"DXT4"), Id::Dxt4),
+    (fourcc(b"DXT5"), Id::Dxt5),
+    (111, Id::R16F),
+    (112, Id::R16G16F),
+    (113, Id::R16G16B16A16F),
+    (114, Id::R32F),
+    (115, Id::R32G32F),
+    (116, Id::R32G32B32A32F),
+    (41, Id::P8),
+    (40, Id::P8A8),
+    (63, Id::U8V8W8Q8),
+    (60, Id::U8V8),
+    (117, Id::U8V8Cx),
+    (64, Id::U16V16),
+    (62, Id::U8V8L8X8),
+    (67, Id::U10V10W10A2),
+    (110, Id::U16V16W16Q16),
+    (fourcc(b"RGBG"), Id::R8G8B8G8),
+    (fourcc(b"GRGB"), Id::G8R8G8B8),
+    (fourcc(b"UYVY"), Id::Uyvy),
+    (fourcc(b"YUY2"), Id::Yuy2),
+];
+
+/// Every format of the table, in Wine's formats[] order (get_format_info_idx), for
+/// check_texture_requirements' fallback search.
+pub(super) const ALL: &[Id] = &[
+    Id::B8G8R8,
+    Id::B8G8R8A8,
+    Id::B8G8R8X8,
+    Id::R8G8B8A8,
+    Id::R8G8B8X8,
+    Id::B5G6R5,
+    Id::B5G5R5X1,
+    Id::B5G5R5A1,
+    Id::B2G3R3,
+    Id::B2G3R3A8,
+    Id::B4G4R4A4,
+    Id::B4G4R4X4,
+    Id::B10G10R10A2,
+    Id::R10G10B10A2,
+    Id::R16G16B16,
+    Id::R16G16B16A16,
+    Id::R16G16,
+    Id::A8,
+    Id::L8A8,
+    Id::L4A4,
+    Id::L8,
+    Id::L16,
+    Id::Dxt1,
+    Id::Dxt2,
+    Id::Dxt3,
+    Id::Dxt4,
+    Id::Dxt5,
+    Id::R16F,
+    Id::R16G16F,
+    Id::R16G16B16A16F,
+    Id::R32F,
+    Id::R32G32F,
+    Id::R32G32B32A32F,
+    Id::P1,
+    Id::P2,
+    Id::P4,
+    Id::P8,
+    Id::P8A8,
+    Id::U8V8W8Q8,
+    Id::U16V16W16Q16,
+    Id::U8V8,
+    Id::U8V8Cx,
+    Id::U16V16,
+    Id::U8V8L8X8,
+    Id::U10V10W10A2,
+    Id::R8G8B8G8,
+    Id::G8R8G8B8,
+    Id::Uyvy,
+    Id::Yuy2,
+];
+
 impl Desc {
     pub fn compressed(&self) -> bool {
         self.flags & FMT_DXT != 0
@@ -291,7 +411,7 @@ impl Desc {
             _ => 5,
         }
     }
-    /// Wine: d3dx_calculate_pixels_size: (row pitch, slice size) of width x height.
+    /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_calculate_pixels_size: (row pitch, slice size) of width x height.
     pub fn pitch_size(&self, w: u32, h: u32) -> (u32, u32) {
         if self.bw != 1 || self.bh != 1 {
             let pitch = self
@@ -306,8 +426,8 @@ impl Desc {
     }
 }
 
-/// Wine: format_types_match.
-fn types_match(src: &Desc, dst: &Desc) -> bool {
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c format_types_match.
+pub(super) fn types_match(src: &Desc, dst: &Desc) -> bool {
     if src.a != Ct::Empty && dst.a != Ct::Empty && src.a != dst.a {
         return false;
     }
@@ -342,7 +462,7 @@ pub(super) struct Px {
     pub rect: [i32; 4],
 }
 
-/// Wine: d3dx_pixels_init: where the pixels start (bytes from `data`) and their geometry. A
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_pixels_init: where the pixels start (bytes from `data`) and their geometry. A
 /// compressed format starts at the block holding (left, top), its unaligned rect relative to
 /// that block. (left, top...) are uint32 in Wine; a negative RECT wraps the same way.
 pub(super) fn pixels_init(
@@ -661,7 +781,7 @@ struct ArgbInfo {
     channelmask: u32,
 }
 
-/// Wine: init_argb_conversion_info.
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c init_argb_conversion_info.
 fn argb_info(src: &Desc, dst: &Desc) -> ArgbInfo {
     let mut info = ArgbInfo {
         src: *src,
@@ -704,7 +824,7 @@ fn argb_info(src: &Desc, dst: &Desc) -> ArgbInfo {
     info
 }
 
-/// Wine: get_relevant_argb_components.
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c get_relevant_argb_components.
 fn relevant_components(info: &ArgbInfo, col: &[u8; 16]) -> [u32; 4] {
     let mut out = [0u32; 4];
     for (i, o) in out.iter_mut().enumerate() {
@@ -731,7 +851,7 @@ fn relevant_components(info: &ArgbInfo, col: &[u8; 16]) -> [u32; 4] {
     out
 }
 
-/// Wine: make_argb_color (bits repeated down to the destination's width).
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c make_argb_color (bits repeated down to the destination's width).
 fn make_argb(info: &ArgbInfo, input: &[u32; 4]) -> u32 {
     let mut val = 0u32;
     for i in 0..4usize {
@@ -761,7 +881,7 @@ struct ColorKey {
     max: [u8; 4],
 }
 
-/// Wine: d3dx_init_color_key: a channel narrower than 8 bits matches every 8-bit value that
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_init_color_key: a channel narrower than 8 bits matches every 8-bit value that
 /// rounds to the key's.
 fn init_color_key(f: &Desc, key: u32) -> ColorKey {
     let mut ck = ColorKey {
@@ -819,7 +939,7 @@ fn keyed(ck: &ColorKey, pixel: u32) -> bool {
     })
 }
 
-/// Wine: linear_color_from_format (with check_color_key against A8R8G8B8).
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c linear_color_from_format (with check_color_key against A8R8G8B8).
 fn linear_color(
     f: &Desc,
     src: &[u8; 16],
@@ -849,7 +969,7 @@ fn linear_color(
     c
 }
 
-/// Wine: format_from_linear_color.
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c format_from_linear_color.
 fn from_linear(f: &Desc, c: &Color, flags: u32) -> [u8; 16] {
     let mut c = *c;
     if flags & CONV_SRGB_OUT != 0 {
@@ -896,7 +1016,7 @@ impl<'a> Conv<'a> {
         }
     }
 
-    /// Wine: convert_argb_pixel: bit shuffling between matching types of up to 4 bytes,
+    /// Wine: dlls/d3dx9_36/d3dx_helpers.c convert_argb_pixel: bit shuffling between matching types of up to 4 bytes,
     /// else through a d3dx_color.
     fn pixel(&self, src: &[u8; 16]) -> [u8; 16] {
         if types_match(&self.sd, &self.dd)
@@ -923,7 +1043,7 @@ impl<'a> Conv<'a> {
     }
 }
 
-/// Wine: copy_pixels (block rows of the format, as they are).
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c copy_pixels (block rows of the format, as they are).
 fn copy_pixels(src: &Px, dst: &mut Px, size: [u32; 3], d: &Desc) {
     let row_bytes =
         div(size[0].wrapping_add(d.bw.wrapping_sub(1)), d.bw).wrapping_mul(d.block_bytes);
@@ -950,7 +1070,7 @@ impl Px {
     }
 }
 
-/// Wine: convert_argb_pixels: min(src, dst) pixels converted, the rest of each destination
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c convert_argb_pixels: min(src, dst) pixels converted, the rest of each destination
 /// row and the rows below blacked out.
 fn convert_pixels(src: &Px, ssize: [u32; 3], dst: &mut Px, dsize: [u32; 3], conv: &Conv) {
     let (sb, db) = (conv.sd.bpp, conv.dd.bpp);
@@ -989,7 +1109,7 @@ fn convert_pixels(src: &Px, ssize: [u32; 3], dst: &mut Px, dsize: [u32; 3], conv
     }
 }
 
-/// Wine: point_filter_argb_pixels: the source pixel at (x * sw / dw, ...).
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c point_filter_argb_pixels: the source pixel at (x * sw / dw, ...).
 fn point_filter(src: &Px, ssize: [u32; 3], dst: &mut Px, dsize: [u32; 3], conv: &Conv) {
     let (sb, db) = (conv.sd.bpp, conv.dd.bpp);
     let scale = |v: u32, s: u32, d: u32| div(v.wrapping_mul(s), d);
@@ -1007,7 +1127,7 @@ fn point_filter(src: &Px, ssize: [u32; 3], dst: &mut Px, dsize: [u32; 3], conv: 
     }
 }
 
-/// Wine: box_filter_argb_pixels: each destination pixel the mean of a 2x2 (x2) source box.
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c box_filter_argb_pixels: each destination pixel the mean of a 2x2 (x2) source box.
 fn box_filter(src: &Px, ssize: [u32; 3], dst: &mut Px, conv: &Conv) {
     let (sb, db) = (conv.sd.bpp, conv.dd.bpp);
     let (rgb_unorm, rgb_snorm) = range(conv.sd.rgb);
@@ -1075,7 +1195,7 @@ fn intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
     (r[0] < r[2] && r[1] < r[3]).then_some(r)
 }
 
-/// Wine: d3dx_pixels_decompress for DXT1-5: R8G8B8A8 pixels of the source's unaligned rect
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_pixels_decompress for DXT1-5: R8G8B8A8 pixels of the source's unaligned rect
 /// (`is_dst`: of the destination's aligned blocks, decoding only the blocks the rect covers in
 /// part, which the load overwrites in part).
 fn decompress(px: &Px, d: &Desc, is_dst: bool) -> (Px, Desc) {
@@ -1178,7 +1298,65 @@ fn decompress(px: &Px, d: &Desc, is_dst: bool) -> (Px, Desc) {
     (out, ud)
 }
 
-/// Wine: d3dx_pixels_compress: R8G8B8A8 pixels into DXT blocks (a partial block zero-filled).
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_pixels_unpack_index: P1/P2/P4 indices (most
+/// significant bits first) as P8, one byte a pixel, with the source's palette.
+fn unpack_index(px: &Px, d: &Desc) -> (Px, Desc) {
+    let ud = desc(Id::P8);
+    let [w, h, depth] = px.size;
+    let row = w;
+    let slice = row.wrapping_mul(h);
+    let mut buf = vec![0u8; (slice as usize).saturating_mul(depth as usize)];
+    let shift = div(8, d.bw);
+    let mask = ((1u32 << (shift & 31)).wrapping_sub(1)) as u8;
+    for z in 0..depth {
+        for y in 0..h {
+            let mut src_at = px.pos(0, y, z, 0);
+            let mut x = 0u32;
+            while x < w {
+                let packed = px.buf.get(src_at).copied().unwrap_or(0);
+                for i in 0..d.bw {
+                    if x.wrapping_add(i) >= w {
+                        break;
+                    }
+                    let cur = d.bw.wrapping_sub(1).wrapping_sub(i).wrapping_mul(shift) & 7;
+                    let at = (z as usize)
+                        .wrapping_mul(slice as usize)
+                        .wrapping_add((y as usize).wrapping_mul(row as usize))
+                        .wrapping_add(x.wrapping_add(i) as usize);
+                    if let Some(b) = buf.get_mut(at) {
+                        *b = (packed >> cur) & mask;
+                    }
+                }
+                x = x.wrapping_add(d.bw);
+                src_at = src_at.wrapping_add(1);
+            }
+        }
+    }
+    let out = Px {
+        buf,
+        off: 0,
+        row_pitch: row,
+        slice_pitch: slice,
+        palette: px.palette.clone(),
+        size: px.size,
+        rect: [0, 0, w as i32, h as i32],
+    };
+    (out, ud)
+}
+
+/// The bytes of one pixel of `f` holding the colour `v` (r, g, b, a) in full range: Wine's
+/// set_d3dx_color(.., RANGE_FULL, RANGE_FULL) and format_from_d3dx_color (D3DXFillTexture).
+pub(super) fn encode_full(f: &Desc, v: [f32; 4]) -> [u8; 16] {
+    from_color(
+        f,
+        &Color {
+            v,
+            ..Color::default()
+        },
+    )
+}
+
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_pixels_compress: R8G8B8A8 pixels into DXT blocks (a partial block zero-filled).
 fn compress(src: &Px, dst: &mut Px, d: &Desc) {
     let [w, h, depth] = src.size;
     for z in 0..depth {
@@ -1289,6 +1467,11 @@ pub(super) fn load(
         } else {
             (filter & !0xf) | D3DX_FILTER_TRIANGLE
         };
+    }
+
+    if sd.index() && sd.bw > 1 {
+        let (unpacked, ud) = unpack_index(src, sd);
+        return load(dst, dd, &unpacked, &ud, filter, color_key);
     }
 
     if sd.compressed() {
