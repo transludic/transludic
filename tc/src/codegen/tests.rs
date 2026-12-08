@@ -189,7 +189,6 @@ fn gen16_dos(bytes: &[u8]) -> String {
         iced,
         hint: None,
     };
-    let mut cg = cg;
     cg.gen_instr(&instr).unwrap();
     cg.buf.split_once('\n').unwrap().1.trim().to_string()
 }

@@ -610,8 +610,8 @@ impl Player {
         // Safety: the names are GL 4.3/4.5 entry points with these signatures.
         let (texture_view, clip_control): (FnTextureView, FnClipControl) = unsafe {
             (
-                std::mem::transmute(texture_view),
-                std::mem::transmute(clip_control),
+                std::mem::transmute::<*const std::ffi::c_void, FnTextureView>(texture_view),
+                std::mem::transmute::<*const std::ffi::c_void, FnClipControl>(clip_control),
             )
         };
         const UPPER_LEFT: u32 = 0x8CA2;
@@ -1095,11 +1095,12 @@ impl Player {
                 let Ok(v) = self.gl.create_texture() else {
                     return Obj::None;
                 };
-                let internal = if d.get("aspect").s() == "depth-only" && t.fmt.stencil {
-                    t.fmt.internal
-                } else {
-                    t.fmt.internal
-                };
+                // A view of a depth-stencil texture keeps its internal format (glTextureView
+                // allows no other in that class); a depth-only view samples depth, which is
+                // GL_DEPTH_STENCIL_TEXTURE_MODE's default. Only a stencil view would need that mode
+                // set to GL_STENCIL_INDEX (Wine: dlls/wined3d/view.c create_texture_view), and
+                // nothing here asks for one.
+                let internal = t.fmt.internal;
                 (self.texture_view)(
                     v.0.get(),
                     target,

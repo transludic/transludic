@@ -13,7 +13,7 @@ const B: u32 = 0x2200;
 const C: u32 = 0x2300;
 const D: u32 = 0x2400;
 const E: u32 = 0x2500;
-const D3DX_PI: f32 = 3.141_592_7;
+const D3DX_PI: f32 = std::f32::consts::PI; // d3dx9math.h: 3.141592654f, the same f32
 
 /// Wine's compare_float: the floats' distance in ulps (sign-magnitude to two's complement).
 fn ulps(f: f32, g: f32) -> u32 {
@@ -413,12 +413,12 @@ fn quaternions() {
     ctx.memory.write(A, [0.0f32; 4]);
     D3DXQuaternionToAxisAngle(&mut ctx, A, OUT, E);
     expect([0.0; 3], got3(&ctx), 0);
-    expect([3.141_592_7], [ctx.memory.read::<f32>(E)], 0);
+    expect([D3DX_PI], [ctx.memory.read::<f32>(E)], 0);
     ctx.memory.write(E, 0.0f32);
     D3DXQuaternionToAxisAngle(&mut ctx, A, OUT, 0);
     D3DXQuaternionToAxisAngle(&mut ctx, A, 0, E);
     expect([0.0; 3], got3(&ctx), 0);
-    expect([3.141_592_7], [ctx.memory.read::<f32>(E)], 0);
+    expect([D3DX_PI], [ctx.memory.read::<f32>(E)], 0);
 }
 
 /// D3DXVector3Test's view and world matrices and viewport.
