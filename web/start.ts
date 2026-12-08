@@ -124,14 +124,11 @@ export class StartScreen {
     this.spoken.setAttribute("role", "status");
     this.spoken.setAttribute("aria-live", "polite");
     document.body.append(this.pill, this.spoken);
-    const input = () => this.status?.input();
-    for (const type of ["keydown", "pointerdown", "touchstart"]) addEventListener(type, input, { capture: true, passive: true });
     this.statusTimer = setInterval(() => {
       this.status!.frames(framesShown());
       this.showStatus();
       if (this.status!.finished) {
         clearInterval(this.statusTimer);
-        for (const type of ["keydown", "pointerdown", "touchstart"]) removeEventListener(type, input, { capture: true });
         this.pill.remove();
         this.spoken.remove();
         document.body.classList.remove("startstatus");

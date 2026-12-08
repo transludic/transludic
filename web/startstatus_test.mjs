@@ -78,23 +78,26 @@ const line = (s) => statusLine(s.view());
     s.fileReads(10);
     assert.equal(line(s), undefined, `still screen at ${t} ms`);
   }
-  // The player clicks: ended, reads or not.
-  s.input();
-  t = 25000;
-  s.fileReads(99);
-  assert.equal(line(s), undefined);
-  assert.ok(s.finished);
 }
 
-// Input before the first frame doesn't end it (the tap itself, keys pressed while it downloads).
+// The player clicks the still splash while it loads (is it alive?): the status stays (there's no
+// input() to end it; only frames or the time limit do).
 {
   t = 0;
   const s = new StartStatus(clock);
-  s.input();
-  s.wasmDone();
-  t = 2000;
-  assert.equal(line(s), "Compiling game code… 2 s");
+  s.instantiated();
+  s.fileReads(0);
+  t = 1000;
+  s.frame();
+  t = 3500;
+  s.fileReads(4);
+  assert.equal(line(s), "Loading… 2 s");
+  assert.equal(s.input, undefined, "input doesn't end the status");
+  t = 6000;
+  s.fileReads(9);
+  assert.equal(line(s), "Loading… 5 s");
 }
+
 
 // Reading but never presenting steadily: ended GIVE_UP_MS after the first frame.
 {

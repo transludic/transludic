@@ -11,8 +11,9 @@
 //   within READ_MS (opfs.ts stats.reads: what it reads, from the network or the browser's copy):
 //   a still screen without reads is the game's own (a logo shown for a time, a splash waiting
 //   for a click), not ours to explain. Once shown it stays until the next frame (a load can
-//   compute between reads); it ends for good once the program presents steadily or the player
-//   gives input, or GIVE_UP_MS after the first frame.
+//   compute between reads); it ends for good once the program presents steadily, or GIVE_UP_MS
+//   after the first frame. Not on input: a player clicking a still splash to see whether it's
+//   alive is the one it's for.
 // DOM-free (a clock passed in): startstatus_test.mjs drives it; start.ts shows it.
 
 /** No new frame for this long after the first: the program may be loading behind a still screen. */
@@ -79,11 +80,6 @@ export class StartStatus {
     this.stage = this.recent.length >= STEADY_FRAMES ? "done" : "running";
   }
   private count = 0;
-
-  /** The player gave input after the first frame: the game has their attention; not ours to say. */
-  input() {
-    if (this.firstFrameAt !== undefined) this.stage = "done";
-  }
 
   /** The program's file reads so far (opfs.ts stats.reads), sampled. */
   fileReads(n: number) {
