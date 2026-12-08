@@ -563,3 +563,38 @@ fn tzcnt() {
     assert!(ctx.cpu.flags.contains(crate::flags::Flags::CF));
     assert!(!ctx.cpu.flags.contains(crate::flags::Flags::ZF));
 }
+
+/// Spin hook calls seen by `spin_turns` (the hook is process-wide: set once, counted here).
+static SPINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A call-free interpreted loop hands the turn over as translated code does: the spin hook
+/// (winapi: gil::yield_now) runs every SPIN_EVERY backward jumps, and at every pause. Without
+/// it a loop waiting for another thread kept the turn for good (deusex-web issue 367: Halo
+/// under pe-interp).
+#[test]
+fn spin_turns() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _serial = serial();
+    crate::interrupt::set_spin_hook(|| {
+        SPINS.fetch_add(1, Relaxed);
+    });
+    // mov ecx, 3*SPIN_EVERY; l: dec ecx; jnz l; ret
+    let n = 3 * SPIN_EVERY;
+    let mut code = vec![0xb9];
+    code.extend_from_slice(&n.to_le_bytes());
+    code.extend_from_slice(&[0x49, 0x75, 0xfd, 0xc3]);
+    let before = SPINS.load(Relaxed);
+    let mut ctx = context(&code);
+    run_code(&mut ctx);
+    assert_eq!(ctx.cpu.regs.ecx, 0);
+    let spins = SPINS.load(Relaxed) - before;
+    assert!(
+        (2..=4).contains(&spins),
+        "{spins} spin waits in {n} iterations"
+    );
+    // mov ecx, 5; l: pause; dec ecx; jnz l; ret
+    let before = SPINS.load(Relaxed);
+    let mut ctx = context(&[0xb9, 5, 0, 0, 0, 0xf3, 0x90, 0x49, 0x75, 0xfb, 0xc3]);
+    run_code(&mut ctx);
+    assert!(SPINS.load(Relaxed) - before >= 5);
+}
