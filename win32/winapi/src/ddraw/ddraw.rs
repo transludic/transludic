@@ -579,6 +579,7 @@ fn enum_strings(ctx: &mut Context) -> (u32, u32) {
     })
 }
 
+// Wine: dlls/ddraw/main.c DirectDrawEnumerateA
 #[win32_derive::dllexport]
 pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> DD {
     let (desc, name) = enum_strings(ctx);
