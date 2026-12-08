@@ -1981,3 +1981,40 @@ fn lighting_state() {
     assert_eq!(light(ctx, GL_LIGHT0, GL_AMBIENT, 4), [0.1, 0.2, 0.3, 0.4]);
     assert_eq!(glGetError(ctx), GL_NO_ERROR);
 }
+
+/// glReadPixels with a negative width or height is GL_INVALID_VALUE (GL 1.1 spec 4.3.2; Mesa
+/// _mesa_ReadnPixelsARB); a destination past the program's memory writes nothing and fails
+/// the call (guest::bad_pointer) instead of wrapping around. Internal formats host drivers
+/// take under Wine (generic compressed, S3TC, sRGB; Mesa _mesa_base_tex_format) are accepted
+/// and reported as given (6.1.3).
+#[test]
+fn read_pixels_errors_and_later_internal_formats() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_RGBA: u32 = 0x1908;
+    const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    const GL_TEXTURE_2D: u32 = 0x0de1;
+    glReadPixels(ctx, 0, 0, -1, 1, GL_RGBA, GL_UNSIGNED_BYTE, SCRATCH);
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+    glReadPixels(ctx, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, u32::MAX - 8);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    assert_eq!(ctx.memory.read::<u32>(0), 0); // nothing wrapped to the bottom of memory
+    for internal in [0x83f1, 0x84ee, 0x8c43] {
+        // GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA, GL_SRGB8_ALPHA8
+        glTexImage2D(
+            ctx,
+            GL_TEXTURE_2D,
+            0,
+            internal,
+            2,
+            2,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            SCRATCH,
+        );
+        assert_eq!(glGetError(ctx), GL_NO_ERROR, "{internal:#x}");
+        glGetTexLevelParameteriv(ctx, GL_TEXTURE_2D, 0, 0x1003, SCRATCH + 0x100);
+        assert_eq!(ctx.memory.read::<i32>(SCRATCH + 0x100), internal);
+    }
+}

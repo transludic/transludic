@@ -852,8 +852,11 @@ pub fn read_pixels(
     ty: u32,
     pixels: u32,
 ) {
-    if width <= 0 || height <= 0 {
-        // GL_INVALID_VALUE for a negative size; zero reads nothing.
+    if width < 0 || height < 0 {
+        // GL 1.1 spec 4.3.2 (Mesa: main/readpix.c _mesa_ReadnPixelsARB).
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    if width == 0 || height == 0 {
         return;
     }
     if !super::pack::supported(format, ty) {
@@ -883,11 +886,12 @@ pub fn read_pixels(
     let Some(rows) = super::pack::place(&rgba, c, width as usize, format, ty, align) else {
         return;
     };
+    // A row past the program's memory: Windows faults in the driver; here the call stops
+    // there (guest::bad_pointer).
     for (off, row) in rows {
-        let mut at = pixels.wrapping_add(off);
-        for b in row {
-            ctx.memory.write::<u8>(at, b);
-            at = at.wrapping_add(1);
+        let at = pixels.checked_add(off);
+        if !at.is_some_and(|at| crate::guest::write_bytes(&mut ctx.memory, at, &row)) {
+            return crate::guest::bad_pointer("glReadPixels", at.unwrap_or(pixels));
         }
     }
 }
@@ -2268,19 +2272,9 @@ fn upload(
     // driver) nothing is uploaded rather than a short image.
     let data = match pixels {
         0 => None,
-        p => match ctx
-            .memory
-            .bytes
-            .get(p as usize..)
-            .and_then(|b| b.get(..len))
-        {
+        p => match crate::guest::bytes(&ctx.memory, p, len) {
             Some(b) => Some(b),
-            None => {
-                log::warn!(
-                    "OpenGL: texture pixels {p:#x} (+{len:#x}) outside memory: not uploaded"
-                );
-                return;
-            }
+            None => return crate::guest::bad_pointer("glTexImage2D", p),
         },
     };
     if list::compiling() {
@@ -2478,6 +2472,23 @@ impl Base {
             1 | 0x1909 | 0x803f..=0x8042 => Some(Base::Luminance),
             2 | 0x190a | 0x8043..=0x8048 => Some(Base::LuminanceAlpha),
             0x8049..=0x804d => Some(Base::Intensity),
+            // Formats of later versions and extensions that host drivers take under Wine
+            // (Mesa: main/glformats.c _mesa_base_tex_format): generic compressed (GL 1.3),
+            // S3TC and sRGB. Stored uncompressed and linear here: registered.
+            f @ (0x84e9..=0x84ee | 0x83f0..=0x83f3 | 0x8c40..=0x8c47) => {
+                crate::faked::faked!(
+                    "opengl32",
+                    "compressed (generic, S3TC) or sRGB internal format stored as plain 8-bit on the GL 1.x front"
+                );
+                Some(match f {
+                    0x84e9 => Base::Alpha,
+                    0x84ea | 0x8c46 | 0x8c47 => Base::Luminance,
+                    0x84eb | 0x8c44 | 0x8c45 => Base::LuminanceAlpha,
+                    0x84ec => Base::Intensity,
+                    0x84ed | 0x83f0 | 0x8c40 | 0x8c41 => Base::Rgb,
+                    _ => Base::Rgba,
+                })
+            }
             _ => None,
         }
     }
