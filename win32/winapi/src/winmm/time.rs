@@ -374,13 +374,6 @@ mod tests {
     use crate::winmm::state;
     use std::sync::atomic::Ordering;
 
-    /// One timer test at a time: run() skips its pass while another thread's runs, so two
-    /// tests running theirs at once would see nothing fire.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn timer(id: u32, periodic: bool, callback: u32) -> Timer {
         Timer {
             id,
@@ -398,7 +391,15 @@ mod tests {
     /// or a one-shot timer killed by an earlier callback of the pass doesn't fire.
     #[test]
     fn timers_killed_in_the_same_pass_dont_fire() {
-        let _serial = serial();
+        // Its own process: the timers, RUNNING and DEFERRED are global, and run() skips its
+        // pass beside another thread's (a parallel test's).
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::timers_killed_in_the_same_pass_dont_fire"),
+            timers_killed_in_the_same_pass_dont_fire_body,
+        );
+    }
+
+    fn timers_killed_in_the_same_pass_dont_fire_body() {
         let mut ctx = context();
         // Ids far from timeSetEvent's, picked by user data so other tests' timers stay out.
         let (a, b, c, d) = (0x7000_0001, 0x7000_0002, 0x7000_0003, 0x7000_0004);
@@ -434,7 +435,15 @@ mod tests {
     /// kill it (TIMERR_NOERROR); afterwards, or for an id never set, it's TIMERR_NOCANDO.
     #[test]
     fn one_shot_kills_itself_in_its_callback() {
-        let _serial = serial();
+        // Its own process: the timers, RUNNING and DEFERRED are global, and run() skips its
+        // pass beside another thread's (a parallel test's).
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::one_shot_kills_itself_in_its_callback"),
+            one_shot_kills_itself_in_its_callback_body,
+        );
+    }
+
+    fn one_shot_kills_itself_in_its_callback_body() {
         let mut ctx = context();
         let a = 0x7100_0001;
         let mine = move |t: &Timer| t.id == a;
@@ -456,6 +465,15 @@ mod tests {
     /// inside code that uses esp as a data register (Deus Ex's renderer loops).
     #[test]
     fn interrupts_need_esp_on_the_stack() {
+        // Its own process: the timers, RUNNING and DEFERRED are global, and run() skips its
+        // pass beside another thread's (a parallel test's).
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::interrupts_need_esp_on_the_stack"),
+            interrupts_need_esp_on_the_stack_body,
+        );
+    }
+
+    fn interrupts_need_esp_on_the_stack_body() {
         let mut ctx = context();
         let teb = 0x2000;
         ctx.memory.write::<[u32; 3]>(teb, [0, 0x8000, 0x4000]); // ExceptionList, base, limit
@@ -475,7 +493,6 @@ mod tests {
     /// an interrupt was deferred (esp off the stack) run in the next pass, up to MAX_CATCH_UP.
     #[test]
     fn deferred_ticks_catch_up() {
-        let _serial = serial();
         // DEFERRED and RUNNING are process-wide: other tests' passes stay out.
         crate::test_util::in_own_process(
             concat!(module_path!(), "::deferred_ticks_catch_up"),
@@ -507,7 +524,6 @@ mod tests {
     /// callback isn't entered a second time. Once that pass ends, it runs here.
     #[test]
     fn no_pass_beside_another_threads() {
-        let _serial = serial();
         // RUNNING is process-wide: the other tests' passes stay out.
         crate::test_util::in_own_process(
             concat!(module_path!(), "::no_pass_beside_another_threads"),
