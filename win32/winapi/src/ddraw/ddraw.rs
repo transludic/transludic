@@ -608,6 +608,7 @@ pub fn DirectDrawEnumerateExW(
     DD::ERR_UNSUPPORTED
 }
 
+// Wine: dlls/ddraw/main.c DirectDrawCreate (DDRAW_Create for IDirectDraw).
 #[win32_derive::dllexport]
 pub fn DirectDrawCreate(ctx: &mut Context, lpGUID: u32, lplpDD: u32, pUnkOuter: u32) -> DD {
     create(ctx, lpGUID, lplpDD, None, pUnkOuter)
