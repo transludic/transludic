@@ -417,10 +417,18 @@ fn blend_argb_constant_alpha(dst: u32, src: u32, alpha: u32) -> u32 {
 }
 
 // Wine: dlls/win32u/dibdrv/primitives.c blend_argb (a premultiplied source, constant 255)
+// Each channel's sum is ORed into a DWORD at its shift as Wine builds it, so a channel that
+// overflows (a source that isn't premultiplied) sets the next channel's low bit and the alpha's
+// carry is dropped.
 fn blend_argb(dst: u32, src: u32) -> u32 {
     let (d, s) = (dst.to_le_bytes(), src.to_le_bytes());
     let keep = 255u8.wrapping_sub(s.last().copied().unwrap_or(0));
-    u32::from_le_bytes(zip4(d, s, |d, s| s.wrapping_add(scale(d, keep))))
+    let mut out = 0u32;
+    for (i, (d, s)) in d.into_iter().zip(s).enumerate() {
+        let sum = u32::from(s).wrapping_add(u32::from(scale(d, keep)));
+        out |= sum.checked_shl((i as u32).wrapping_mul(8)).unwrap_or(0);
+    }
+    out
 }
 
 // Wine: dlls/win32u/dibdrv/primitives.c blend_argb_alpha (a premultiplied source scaled by the
@@ -682,6 +690,29 @@ mod tests {
                         [0x40102030, 0xff808080, 0x80ff4020, 0x00000000],
                     ),
                 ];
+                // Sources that aren't premultiplied: each channel's sum overflows into the next
+                // (Wine ORs them into one DWORD) and the alpha's carry is lost.
+                let np: &[u32] = &[0x00ff0000, 0x00ffffff, 0x80ff00ff, 0xffffffff];
+                let nd = [0x00010000, 0x80808080, 0xffffffff, 0xffffffff];
+                for (name, ftn, want) in [
+                    (
+                        "nonpremul255",
+                        blend(255, 1),
+                        [0x01000000, 0x817f7f7f, 0xff7e7f7e, 0xffffffff],
+                    ),
+                    (
+                        "nonpremul128",
+                        blend(128, 1),
+                        [0x00810000, 0x81010100, 0xff3fbf3f, 0xffffffff],
+                    ),
+                ] {
+                    let mut ctx = crate::test_util::context();
+                    let sdc = dib_dc(&mut ctx, 0x2000, np);
+                    let ddc = dib_dc(&mut ctx, 0x4000, &nd);
+                    assert!(AlphaBlend(&mut ctx, ddc, 0, 0, 4, 1, sdc, 0, 0, 4, 1, ftn));
+                    let got = dwords(&ctx, 0x4000, 4);
+                    assert_eq!(got, want, "{name}: {got:08x?}");
+                }
                 for (name, src, d, s, ftn, want) in cases {
                     let (ok, got) = ab(src, d, s, ftn);
                     assert!(ok, "{name}");
