@@ -1,6 +1,7 @@
 mod dma;
 mod dosapi;
 pub mod flat;
+pub mod services;
 mod sound_blaster;
 mod timer;
 mod vga;
@@ -291,6 +292,7 @@ fn int2f(ctx: &mut Context, next_ip: u16) {
 // TODO: should this take a Cont for next instead?
 pub fn int(ctx: &mut Context, next_ip: u16, interrupt: u8) -> runtime::Cont {
     // https://en.wikibooks.org/wiki/First_steps_towards_system_programming_under_MS-DOS_7/Selected_interrupt_handlers
+    services::note_int(interrupt, ctx.cpu.regs.get_ax());
     match interrupt {
         0x10 => int10(ctx),
         0x16 => {
@@ -326,6 +328,7 @@ bitflags::bitflags! {
 /// IN — Input From Port
 pub fn in_(ctx: &mut Context, port: u16) -> u8 {
     // BLASTER=A220 means sound ports are 226, 22a, 22c, and 22e
+    services::note_port(port, false);
     match port {
         0x21 => {
             // pic data
@@ -341,6 +344,7 @@ pub fn in_(ctx: &mut Context, port: u16) -> u8 {
 
 pub fn out(ctx: &mut Context, port: u16, data: u8) {
     // log::info!("out({port:x}, {data:x})");
+    services::note_port(port, true);
     let mut state = state();
     match port {
         0x0..=0x0f | 0x80..0x8f => state.dma.out(ctx, port, data),

@@ -541,3 +541,30 @@ fn dump_on_open(ctx: &Context, path: &str) {
     #[cfg(target_family = "wasm")]
     let _ = (ctx, path);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runtime::{CPU, Memory};
+
+    /// A context with a megabyte of guest memory and no code (services run on registers).
+    fn ctx() -> Context {
+        Context::new(CPU::default(), 0, 1, Memory::leak_new(1 << 20), &[], &[])
+    }
+
+    /// int21:30 (get DOS version): 6.20, and DOS/4GW's 'DX' in eax's high word when asked with
+    /// ebx = 'PHAR' (Watcom's startup).
+    #[test]
+    fn int21_30_version() {
+        let mut c = ctx();
+        c.cpu.regs.eax = 0x3000;
+        c.cpu.regs.ebx = 0x1234;
+        int21(&mut c);
+        assert_eq!(c.cpu.regs.eax, 0x1406);
+        assert_eq!(c.cpu.regs.get_bx(), 0);
+        c.cpu.regs.eax = 0x3000;
+        c.cpu.regs.ebx = 0x5048_4152;
+        int21(&mut c);
+        assert_eq!(c.cpu.regs.eax, 0x4458_1406);
+    }
+}

@@ -342,6 +342,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     };
     ctx.call32_x86(entry, vec![]);
     let code = state().exit_code.unwrap_or(0);
+    crate::services::flush();
     log::info!("dos: program returned from its entry point (exit code {code})");
 }
 
@@ -379,6 +380,7 @@ fn window_title(env: Option<String>, given: &str, exe_path: &str) -> String {
 pub fn exit(code: u8) -> ! {
     log::info!("dos: exit({code})");
     vga::flush_log();
+    crate::services::flush();
     #[cfg(not(target_family = "wasm"))]
     std::process::exit(code as i32);
     #[cfg(target_family = "wasm")]
@@ -392,11 +394,15 @@ pub fn exit(code: u8) -> ! {
 
 /// Tell the page the program ended by itself (the JSON of winapi crash.rs's kind "exit").
 pub fn report_exit(code: u8) {
-    host::report("fail", &format!("{{\"kind\":\"exit\",\"code\":{code},\"msg\":\"exit({code})\"}}"));
+    host::report(
+        "fail",
+        &format!("{{\"kind\":\"exit\",\"code\":{code},\"msg\":\"exit({code})\"}}"),
+    );
 }
 
 /// `int n` from translated code.
 fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
+    crate::services::note_int(n, ctx.cpu.regs.get_ax());
     if stats::on() {
         match n {
             0x1a => stats::count(stats::Stat::Int1a),
