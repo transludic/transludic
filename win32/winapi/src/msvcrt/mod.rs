@@ -23,6 +23,7 @@ mod startup;
 mod stdio;
 mod string;
 mod time;
+pub mod version;
 
 pub use heap::*;
 pub use math::*;
