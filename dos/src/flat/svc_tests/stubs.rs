@@ -118,6 +118,8 @@ fn int31_0301_0302_real_mode_calls() {
         assert_eq!((cs, ip), callback_address(0));
         let at = rm_call(&mut c, cs, ip, 0x55aa);
         c.memory.write::<u32>(at + 0x10, 0x77); // ebx
+        c.memory.write::<u16>(at + 0x2e, 0x0100); // sp
+        c.memory.write::<u16>(at + 0x30, 0x1234); // ss
         let esp = c.cpu.regs.esp;
         c.cpu.regs.set_ax(0x0301);
         int31(&mut c);
@@ -126,6 +128,15 @@ fn int31_0301_0302_real_mode_calls() {
         let seen = calls();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].1.edi, 0x3000, "ES:EDI = its structure");
+        // DPMI 0.9 0303h: ES:EDI the structure's selector:offset, DS:ESI a selector for the
+        // real-mode SS and SP (not linear addresses through the flat selector).
+        assert_eq!(seen[0].1.es, SEL_DATA, "ES = the structure's selector");
+        assert_eq!(seen[0].1.esi, 0x0100, "ESI = SP");
+        assert_eq!(
+            runtime::dos::seg_base_of(seen[0].1.ds),
+            0x12340,
+            "DS = a selector for SS"
+        );
         assert_eq!(
             c.memory.read::<u32>(0x3000 + 0x10),
             0x77,

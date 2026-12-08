@@ -30,6 +30,7 @@ fn real_with(name: &str, files: &[(&str, &[u8])], blocks: &[(u32, runtime::ContF
     {
         let mut st = crate::state();
         st.psp_segment = PSP;
+        st.arena_first = 0;
         st.dta = (PSP, 0x80);
     }
     state().dta = PSP as u32 * 16 + 0x80;
@@ -990,5 +991,101 @@ fn real_interrupt_flag() {
             "back from the BIOS's service with IF set"
         );
         assert_eq!(c.cpu.regs.esp, 0xf000);
+    });
+}
+
+/// A BIOS or DOS service runs with interrupts on, as the BIOS's and DOS's `sti` on entry (a
+/// wait for a key must see the IRQs the program's handlers feed it, even after a `cli` or a hook
+/// entered with IF clear), and the caller's IF comes back after (their iret).
+#[test]
+fn real_service_runs_with_interrupts_on() {
+    run(|| {
+        let mut c = real("svcif", &[]);
+        runtime::dos::set_if(false);
+        let inside = crate::as_bios(&mut c, |_| runtime::dos::interrupts_enabled());
+        assert!(inside, "IF set inside the service");
+        assert!(!runtime::dos::interrupts_enabled(), "the caller's IF after");
+        int(&mut c, 0x21, 0x1900);
+        assert!(
+            !runtime::dos::interrupts_enabled(),
+            "a service leaves the caller's IF"
+        );
+        runtime::dos::set_if(true);
+    });
+}
+
+/// The environment is an arena block of its own before the program's, owned by its PSP (RBIL
+/// INT 21/AH=49h: programs free their environment with ES = PSP:[2Ch]; DOSBox DOS_NewPSP): 49h
+/// frees it, and 48h's first fit then hands it out again.
+#[test]
+fn real_int21_49_frees_the_environment() {
+    run(|| {
+        let mut c = real("envmcb", &[]);
+        let env = 0x0800;
+        let first = mcb::env_block(&mut c.memory, env, 200, PSP);
+        assert_eq!(first, Some(env - 1));
+        crate::state().arena_first = env - 1;
+        c.cpu.regs.es = env;
+        call(&mut c, 0x4900);
+        assert!(!cf(&c), "the environment is a block");
+        c.cpu.regs.set_bx(0x10);
+        call(&mut c, 0x4800);
+        assert!(!cf(&c));
+        assert_eq!(ax(&c), env, "first fit: the freed environment");
+        // The program's own block is still the next in the chain.
+        c.cpu.regs.es = PSP;
+        c.cpu.regs.set_bx(0x100);
+        call(&mut c, 0x4a00);
+        assert!(!cf(&c));
+        crate::state().arena_first = 0;
+    });
+}
+
+/// A damaged arena (sizes live in the program's memory): a chain that runs past the top of the
+/// address space is 07h, "memory control blocks destroyed" (RBIL INT 21/AH=48h), not an
+/// overflow or an endless walk.
+#[test]
+fn real_int21_48_damaged_arena() {
+    run(|| {
+        let mut c = real("mcbbad", &[]);
+        let m = (PSP - 1) as usize * 16;
+        c.memory.bytes[m] = b'M';
+        c.memory.bytes[m + 3..m + 5].copy_from_slice(&0xfff0u16.to_le_bytes());
+        c.cpu.regs.set_bx(0xfff8);
+        call(&mut c, 0x4800);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 7);
+    });
+}
+
+/// 4Ah growing into a free block too small for the request: the block is made as large as it
+/// can be, and the call fails with that size in BX (RBIL INT 21/AH=4Ah: DOS 2.1-6.0; DOSBox
+/// DOS_ResizeMemory sets the size to the maximum before DOSERR_INSUFFICIENT_MEMORY).
+#[test]
+fn real_int21_4a_grows_to_the_most_it_can() {
+    run(|| {
+        let mut c = real("mcbgrow", &[]);
+        c.cpu.regs.es = PSP;
+        c.cpu.regs.set_bx(0x1000);
+        call(&mut c, 0x4a00);
+        assert!(!cf(&c));
+        c.cpu.regs.set_bx(0x100);
+        call(&mut c, 0x4800);
+        let a = ax(&c);
+        assert_eq!(a, PSP + 0x1001);
+        c.cpu.regs.set_bx(0x200);
+        call(&mut c, 0x4800);
+        assert!(!cf(&c));
+        c.cpu.regs.es = a;
+        call(&mut c, 0x4900);
+        assert!(!cf(&c));
+        c.cpu.regs.es = PSP;
+        c.cpu.regs.set_bx(0x1200);
+        call(&mut c, 0x4a00);
+        assert!(cf(&c));
+        assert_eq!((ax(&c), c.cpu.regs.get_bx()), (8, 0x1101));
+        let m = (PSP - 1) as usize * 16;
+        let size = u16::from_le_bytes([c.memory.bytes[m + 3], c.memory.bytes[m + 4]]);
+        assert_eq!(size, 0x1101, "made as large as it can be");
     });
 }

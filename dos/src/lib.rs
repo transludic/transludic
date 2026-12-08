@@ -131,6 +131,9 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
     .join(b"\0".as_slice());
     let environment_segment = 0x7ca; // from dosbox
     memory[segofs(environment_segment, 0)..][..environment.len()].copy_from_slice(&environment);
+    // The environment is an arena block of its own, before the program's.
+    let first = dosapi::mcb::env_block(&mut memory, environment_segment, environment.len(), psp);
+    state().arena_first = first.unwrap_or(0);
 
     let mut psp = PSP::new();
     psp.memory_top = 0x9fff; // from dosbox
@@ -261,6 +264,8 @@ pub struct State {
     // We wrap this in some threading goop so that we can check it on every iteration through the main trampoline.
     exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
     psp_segment: u16,
+    /// The first MCB of the arena (the environment's: dosapi::mcb::env_block); 0: the PSP's.
+    pub(crate) arena_first: u16,
     /// The disk transfer area as the program set it (int 21h 1Ah, 2Fh): segment, offset.
     dta: (u16, u16),
 }
@@ -270,6 +275,7 @@ impl State {
         State {
             exited: Default::default(),
             psp_segment: 0,
+            arena_first: 0,
             dta: (0, 0x80),
         }
     }
@@ -412,6 +418,22 @@ fn real_bases(ctx: &Context) -> flat::bios::Real {
 /// `int` (it ended).
 pub fn service(ctx: &mut Context, n: u8) -> Option<Cont> {
     services::note_int(n, ctx.cpu.regs.get_ax());
+    as_bios(ctx, |ctx| service_body(ctx, n))
+}
+
+/// A BIOS or DOS service runs with interrupts on, as theirs do (they `sti` on entry, and return
+/// with the caller's flags): one that waits (a key, int 16h 00h) must see the hardware
+/// interrupts the program's own handlers feed it, even when the program called it after a `cli`
+/// or through a hook the INT entered with IF clear. The caller's IF comes back after.
+fn as_bios<R>(ctx: &mut Context, f: impl FnOnce(&mut Context) -> R) -> R {
+    let saved = runtime::dos::interrupts_enabled();
+    runtime::dos::set_if(true);
+    let r = f(ctx);
+    runtime::dos::set_if(saved);
+    r
+}
+
+fn service_body(ctx: &mut Context, n: u8) -> Option<Cont> {
     with_16bit_regs(ctx, |ctx| {
         match n {
             // Terminate and stay resident: the run ends here (dosapi::tsr).

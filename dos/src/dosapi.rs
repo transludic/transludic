@@ -20,9 +20,15 @@ fn ok(ctx: &mut Context) {
     ctx.cpu.flags.remove(Flags::CF);
 }
 
-/// The first memory control block of the chain 48h-4Ah walk: the program's own (its PSP's).
+/// The first memory control block of the chain 48h-4Ah walk: the environment's when `load`
+/// made it a block (mcb::env_block), else the program's own (its PSP's).
 fn first_mcb() -> u16 {
-    state().psp_segment - 1
+    let st = state();
+    if st.arena_first != 0 {
+        st.arena_first
+    } else {
+        st.psp_segment.wrapping_sub(1)
+    }
 }
 
 /// DOS's memory arena: a chain of memory control blocks, each a paragraph before its block
@@ -53,22 +59,35 @@ pub mod mcb {
         m.typ == b'M' || m.typ == b'Z'
     }
 
-    /// Join the free blocks after the one at `seg` into it (if it is free).
+    /// The MCB after the block at `seg` of `size` paragraphs; None past the top of the address
+    /// space (a damaged chain: sizes live in guest memory).
+    fn next(seg: u16, size: u16) -> Option<u16> {
+        seg.checked_add(1)?.checked_add(size)
+    }
+
+    /// Join the free blocks after the one at `seg` into it (if it is free). Each step moves the
+    /// next MCB strictly up, so a damaged chain can't loop.
     fn merge(mem: &mut Memory, seg: u16) {
         loop {
             let m = at(mem, seg);
             if m.typ != b'M' || m.owner.get() != 0 {
                 return;
             }
-            let next = seg + 1 + m.size.get();
+            let size = m.size.get();
+            let Some(next) = next(seg, size) else {
+                return;
+            };
             let n = at(mem, next);
             if !valid(n) || n.owner.get() != 0 {
                 return;
             }
-            let (typ, size) = (n.typ, n.size.get());
+            let (typ, nsize) = (n.typ, n.size.get());
+            let Some(joined) = size.checked_add(1).and_then(|s| s.checked_add(nsize)) else {
+                return;
+            };
             let m = at(mem, seg);
             m.typ = typ;
-            m.size.set(m.size.get() + 1 + size);
+            m.size.set(joined);
         }
     }
 
@@ -79,16 +98,19 @@ pub mod mcb {
         if size <= paras {
             return;
         }
+        let Some(rest_at) = next(seg, paras) else {
+            return;
+        };
         let typ = m.typ;
         m.typ = b'M';
         m.size.set(paras);
-        let rest = at(mem, seg + 1 + paras);
+        let rest = at(mem, rest_at);
         rest.typ = typ;
         rest.owner.set(0);
-        rest.size.set(size - paras - 1);
+        rest.size.set(size.wrapping_sub(paras).wrapping_sub(1)); // size > paras
         rest.reserved = [0; 3];
         rest.owner_name = [0; 8];
-        merge(mem, seg + 1 + paras);
+        merge(mem, rest_at);
     }
 
     /// Set up the arena: the program's block at `first` (its MCB), owned by `psp`, holding
@@ -98,12 +120,34 @@ pub mod mcb {
         let m = at(mem, first);
         m.typ = b'Z';
         m.owner.set(psp);
-        m.size.set(TOP - first - 1);
+        m.size.set(TOP.saturating_sub(first).saturating_sub(1));
         m.reserved = [0; 3];
         m.owner_name = [0; 8];
     }
 
-    /// First fit: the new block's segment.
+    /// The environment's block before the program's (`env` its segment, owned by `psp`, up to
+    /// the program's MCB at psp - 1), as DOS allocates a program's environment as an arena
+    /// block of its own (RBIL INT 21/AH=49h: programs free it with ES = PSP:[2Ch]; DOSBox
+    /// DOS_NewPSP). The chain then starts at its MCB, which is returned; None (no block made)
+    /// when the PSP isn't above the environment's `len` bytes.
+    pub fn env_block(mem: &mut Memory, env: u16, len: usize, psp: u16) -> Option<u16> {
+        let paras = u16::try_from(len.div_ceil(16)).ok()?;
+        let first = env.checked_sub(1)?;
+        let size = psp.checked_sub(1)?.checked_sub(env)?;
+        if size < paras {
+            return None;
+        }
+        let m = at(mem, first);
+        m.typ = b'M';
+        m.owner.set(psp);
+        m.size.set(size);
+        m.reserved = [0; 3];
+        m.owner_name = [0; 8];
+        Some(first)
+    }
+
+    /// First fit: the new block's segment. A chain that runs past the top of the address space
+    /// or into something that isn't an MCB is 07h (arena trashed).
     pub fn alloc(mem: &mut Memory, first: u16, owner: u16, paras: u16) -> Result<u16, Error> {
         let mut seg = first;
         let mut largest = 0;
@@ -118,27 +162,32 @@ pub mod mcb {
                 if size >= paras {
                     split(mem, seg, paras);
                     at(mem, seg).owner.set(owner);
-                    return Ok(seg + 1);
+                    return seg.checked_add(1).ok_or(Error::Bad(7));
                 }
                 largest = largest.max(size);
             }
             if typ == b'Z' {
                 return Err(Error::TooLarge(largest));
             }
-            seg = seg + 1 + size;
+            seg = next(seg, size).ok_or(Error::Bad(7))?;
         }
     }
 
     pub fn free(mem: &mut Memory, block: u16) -> Result<(), Error> {
-        let m = at(mem, block.wrapping_sub(1));
+        let seg = block.wrapping_sub(1);
+        let m = at(mem, seg);
         if !valid(m) || m.owner.get() == 0 {
             return Err(Error::Bad(9));
         }
         m.owner.set(0);
-        merge(mem, block - 1);
+        merge(mem, seg);
         Ok(())
     }
 
+    /// In place: shrinking splits the rest off; growing takes the free block after it. When
+    /// that isn't enough, the block is made as large as it can be all the same, and fails with
+    /// that size (RBIL INT 21/AH=4Ah: DOS 2.1-6.0 do so; DOSBox DOS_ResizeMemory sets the size
+    /// to the maximum, returns it in BX, then DOSERR_INSUFFICIENT_MEMORY).
     pub fn resize(mem: &mut Memory, block: u16, paras: u16) -> Result<(), Error> {
         let seg = block.wrapping_sub(1);
         let m = at(mem, seg);
@@ -150,25 +199,28 @@ pub mod mcb {
             split(mem, seg, paras);
             return Ok(());
         }
-        // Growing: into the free block after it, if there is one and it is large enough.
-        let mut max = size;
-        if typ == b'M' {
-            let next = seg + 1 + size;
+        // Growing: into the free block after it, if there is one.
+        if typ == b'M'
+            && let Some(next) = next(seg, size)
+        {
             merge(mem, next);
             let n = at(mem, next);
             if valid(n) && n.owner.get() == 0 {
-                max = size + 1 + n.size.get();
+                let (ntyp, nsize) = (n.typ, n.size.get());
+                let Some(max) = size.checked_add(1).and_then(|s| s.checked_add(nsize)) else {
+                    return Err(Error::Bad(7));
+                };
+                let m = at(mem, seg);
+                m.typ = ntyp;
+                m.size.set(max);
                 if max >= paras {
-                    let (ntyp, nsize) = (n.typ, n.size.get());
-                    let m = at(mem, seg);
-                    m.typ = ntyp;
-                    m.size.set(size + 1 + nsize);
                     split(mem, seg, paras);
                     return Ok(());
                 }
+                return Err(Error::TooLarge(max));
             }
         }
-        Err(Error::TooLarge(max))
+        Err(Error::TooLarge(size))
     }
 }
 

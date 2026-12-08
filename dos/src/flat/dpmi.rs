@@ -554,7 +554,7 @@ pub fn int31(ctx: &mut Context) {
         // addresses are handed out and freed, never entered (logged per procedure).
         0x0303 => {
             super::info_once(format!(
-                "DPMI 0303h: real-mode callback to {:04x}:{:08x} allocated; no real-mode code runs to call it",
+                "DPMI 0303h: real-mode callback to {:04x}:{:08x} allocated (0301h/0302h calls reach it)",
                 ctx.get_sreg(3),
                 ctx.cpu.regs.esi
             ));
@@ -775,10 +775,13 @@ fn real_mode_call(ctx: &mut Context, at: u32) {
         return;
     }
     if let Some(i) = (0..CALLBACKS).find(|&i| callback_address(i) == (rm.cs, rm.ip)) {
-        if let Some((sel, ofs, regs_sel, regs_ofs)) = state().callbacks[i] {
-            // The procedure sees ES:EDI = its call structure (a copy of the caller's) and
-            // DS:ESI = the real-mode stack; it returns with iret, the results in the structure.
-            // (call_handler gives it the flat selectors: EDI and ESI are linear.)
+        let entry = state().callbacks[i];
+        if let Some((sel, ofs, regs_sel, regs_ofs)) = entry {
+            // The procedure sees ES:EDI = its call structure (a copy of the caller's) as the
+            // selector:offset it gave 0303h, and DS:ESI = the real-mode SS:SP through a selector
+            // for SS (DPMI 0.9, 0303h: "DS:(E)SI = selector:offset of real mode SS:SP, ES:(E)DI =
+            // selector:offset of real mode call structure"); it returns with iret, the results
+            // in the structure.
             let regs = runtime::dos::seg_base_of(regs_sel).wrapping_add(regs_ofs);
             // Either call structure past the end of memory: a program error, refused (logged)
             // rather than a panic.
@@ -795,11 +798,20 @@ fn real_mode_call(ctx: &mut Context, at: u32) {
             }
             let bytes = ctx.memory.bytes[at as usize..at as usize + 0x32].to_vec();
             ctx.memory.bytes[regs as usize..regs as usize + 0x32].copy_from_slice(&bytes);
+            let Some((ss_sel, _)) = state().selectors.for_segment(rm.ss) else {
+                log::warn!(
+                    "DPMI 0301h/0302h callback {i}: no selector left for SS {:04x}",
+                    rm.ss
+                );
+                fail(ctx, 0x8011);
+                return;
+            };
+            runtime::dos::set_seg_base(ss_sel, rm.ss as u32 * 16);
             let saved = (ctx.cpu.regs, ctx.cpu.flags);
-            ctx.cpu.regs.edi = regs;
-            ctx.cpu.regs.esi = rm.ss as u32 * 16 + rm.sp as u32;
+            ctx.cpu.regs.edi = regs_ofs;
+            ctx.cpu.regs.esi = rm.sp as u32;
             let _ = sel;
-            super::call_handler(ctx, ofs, false);
+            super::call_handler_with(ctx, ofs, false, (ss_sel, regs_sel));
             (ctx.cpu.regs, ctx.cpu.flags) = saved;
             let bytes = ctx.memory.bytes[regs as usize..regs as usize + 0x32].to_vec();
             ctx.memory.bytes[at as usize..at as usize + 0x32].copy_from_slice(&bytes);
