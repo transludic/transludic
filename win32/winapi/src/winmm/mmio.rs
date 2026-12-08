@@ -202,6 +202,7 @@ pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, _dwOpenFla
     handle
 }
 
+// Wine: dlls/winmm/mmio.c mmioClose
 #[win32_derive::dllexport]
 pub fn mmioClose(ctx: &mut Context, hmmio: u32, _wFlags: u32) -> u32 {
     let mut winmm = super::state();
@@ -324,6 +325,7 @@ pub fn mmioDescend(ctx: &mut Context, hmmio: u32, lpck: u32, lpckParent: u32, wF
     MMSYSERR_NOERROR
 }
 
+// Wine: dlls/winmm/mmio.c mmioAscend
 #[win32_derive::dllexport]
 pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32 {
     let chunk = ctx.memory.read::<MMCKINFO>(lpck);
@@ -338,6 +340,8 @@ pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32
 }
 
 /// Expose the file's contents as a buffer the caller can read from directly.
+// Wine: dlls/winmm/mmio.c mmioGetInfo (our buffer is the whole resident file, not an
+// MMIO_ALLOCBUF window: issue 219)
 #[win32_derive::dllexport]
 pub fn mmioGetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
     let Some((buffer, pos, len)) = ensure_buffer(ctx, hmmio) else {
@@ -364,6 +368,7 @@ pub fn mmioGetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
 }
 
 /// Take back the file position the caller advanced through pchNext.
+// Wine: dlls/winmm/mmio.c mmioSetInfo (buffer model as mmioGetInfo, issue 219)
 #[win32_derive::dllexport]
 pub fn mmioSetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
     let Ok((info, _)) = <MMIOINFO>::ref_from_prefix(&ctx.memory[lpmmioinfo..]) else {
@@ -380,6 +385,7 @@ pub fn mmioSetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
 
 /// Refill the caller's buffer window. The whole file is already resident, so
 /// this only syncs the position; pchNext == pchEndRead then signals EOF.
+// Wine: dlls/winmm/mmio.c mmioAdvance (buffer model as mmioGetInfo, issue 219)
 #[win32_derive::dllexport]
 pub fn mmioAdvance(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
     let Some((buffer, _, len)) = ensure_buffer(ctx, hmmio) else {
