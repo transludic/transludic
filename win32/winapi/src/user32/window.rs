@@ -12,7 +12,6 @@ use crate::{
 pub struct Window {
     /// There is a single unique HWND for each window, it's not a refcounted handle.
     pub hwnd: HWND,
-    pub dirty: bool, // triggers WM_PAINT
     pub x: i32,
     pub y: i32,
     pub width: u32,
@@ -324,7 +323,6 @@ impl State {
     ) {
         let window = Rc::new(RefCell::new(Window {
             hwnd,
-            dirty: true,
             x,
             y,
             width,
@@ -336,6 +334,9 @@ impl State {
         }));
         *self.window.borrow_mut() = Some(window.clone());
         self.message_queue.borrow_mut().window = Some(window);
+        // Shown, so exposed: painted first thing (a hidden table window waits for ShowWindow,
+        // as paint.rs's visibility has it).
+        super::paint::invalidate_all(hwnd.to_raw());
     }
 }
 
@@ -496,9 +497,16 @@ pub fn MoveWindow(
     true // sucess
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn UpdateWindow(_ctx: &mut Context, _hWnd: HWND) -> bool {
-    stub!(true)
+/// Wine: dlls/user32/painting.c UpdateWindow: NtUserRedrawWindow(hwnd, NULL, 0,
+/// RDW_UPDATENOW | RDW_ALLCHILDREN): WM_PAINT sent now to each window of it needing one.
+#[win32_derive::dllexport]
+pub fn UpdateWindow(ctx: &mut Context, hWnd: HWND) -> bool {
+    use super::paint::*;
+    if hWnd.is_null() {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return false;
+    }
+    redraw(ctx, hWnd.to_raw(), None, 0, RDW_UPDATENOW | RDW_ALLCHILDREN)
 }
 
 #[win32_derive::dllexport]
@@ -524,6 +532,9 @@ pub fn DefWindowProcW(
         Ok(msg) => msg,
         // WM_NCCREATE: TRUE lets creation proceed.
         Err(0x81) => return 1,
+        // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with
+        // the class background brush, TRUE if there is one.
+        Err(0x14) => return erase_background(_ctx, _hWnd) as u32,
         // Predefined controls' messages (WM_SETREDRAW, WM_GETTEXT, WM_GETTEXTLENGTH, the edit
         // control's EM_*: Unreal's log window appends to one): the controls are empty here.
         Err(0x0b | 0x0d | 0x0e | 0xb0..=0xda) => return 0,
@@ -534,18 +545,66 @@ pub fn DefWindowProcW(
     };
 
     // WM_PAINT validates the window (Wine: dlls/win32u/defwnd.c default_window_proc WM_PAINT:
-    // BeginPaint/EndPaint). Only the host window keeps an update state here; a call for any
-    // other window, or before there is a host window, has nothing to validate.
+    // BeginPaint/EndPaint).
     if let WM::PAINT = msg {
-        let window = state().window.borrow();
-        if let Some(window) = window.as_ref() {
-            let mut window = window.borrow_mut();
-            if window.hwnd == _hWnd {
-                window.dirty = false;
-            }
+        if let Some((hdc, _, _)) = super::paint::begin_paint(_ctx, _hWnd.to_raw()) {
+            gdi32::lock().release_dc(HDC::from_raw(hdc));
         }
     }
     0
+}
+
+/// The window's class background: the legacy class's brush, or a table window's class
+/// hbrBackground (a COLOR_* + 1 value, or a brush handle). Wine: dlls/win32u/defwnd.c
+/// default_window_proc WM_ERASEBKGND (GetClassLongPtr(GCLP_HBRBACKGROUND)).
+fn class_background(ctx: &mut Context, hwnd: HWND) -> Option<COLORREF> {
+    if let Some(hbr) = super::wnd::class_brush(hwnd.to_raw()) {
+        if hbr == 0 {
+            return None;
+        }
+        if hbr <= 32 {
+            let c = super::GetSysColor(ctx, (hbr as i32).wrapping_sub(1));
+            return Some(COLORREF::from_rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8));
+        }
+        return match gdi32::lock().objects.get(gdi32::HGDIOBJ::from_raw(hbr)) {
+            Some(gdi32::Object::Brush(brush)) => Some(brush.0.clone()),
+            _ => None,
+        };
+    }
+    state()
+        .wndclass
+        .borrow()
+        .as_ref()
+        .and_then(|c| c.background.as_ref().map(|b| b.0))
+}
+
+/// WM_ERASEBKGND's default: the class background filled into the window, TRUE; FALSE with no
+/// background. Only the host window has pixels here: another window's erase is taken as done
+/// (faked).
+fn erase_background(ctx: &mut Context, hwnd: HWND) -> bool {
+    let Some(color) = class_background(ctx, hwnd) else {
+        return false;
+    };
+    let host = state().window.borrow().clone();
+    match host {
+        Some(window) if window.borrow().hwnd == hwnd => {
+            let mut window = window.borrow_mut();
+            let pixels = window.ensure_pixels(ctx);
+            let count = (window.width as usize).saturating_mul(window.height as usize);
+            let px = color.to_pixel();
+            if let Some(bytes) =
+                crate::guest::bytes_mut(&mut ctx.memory, pixels, count.saturating_mul(4))
+            {
+                for p in bytes.chunks_exact_mut(4) {
+                    p.copy_from_slice(&px);
+                }
+            }
+        }
+        _ => {
+            crate::faked::faked!("user32", "WM_ERASEBKGND: only the host window is drawn");
+        }
+    }
+    true
 }
 
 #[repr(C)]
@@ -680,30 +739,15 @@ pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> H
         crate::guest::bad_pointer("BeginPaint", lpPaint.addr);
         return HDC::null();
     }
-    let window = state().window.borrow();
-    let mut window = window.as_ref().unwrap().borrow_mut();
-
-    let wndclass = state().wndclass.borrow();
-    let wndclass = wndclass.as_ref().unwrap();
-    if let Some(background) = &wndclass.background {
-        // TODO: send WM_ERASEBKGND, let DefWindowProc handle it
-        let pixels = window.ensure_pixels(ctx);
-        let pixel_count = (window.width * (window.height)) as usize;
-        use zerocopy::FromBytes;
-        let pixels = <[[u8; 4]]>::mut_from_bytes_with_elems(
-            &mut ctx.memory[pixels..][..pixel_count * 4],
-            pixel_count,
-        )
-        .unwrap();
-        pixels.fill(background.0.to_pixel());
+    // NtUserBeginPaint: the update region is validated, WM_ERASEBKGND sent if an erase is due
+    // (DefWindowProc fills the class background), and rcPaint is the region's box (paint.rs).
+    let Some((hdc, rcPaint, erase)) = super::paint::begin_paint(ctx, hWnd.to_raw()) else {
+        return HDC::null();
     };
-    let rcPaint = window.rect();
-    drop(window);
-
-    let hdc = GetDC(ctx, hWnd);
+    let hdc = HDC::from_raw(hdc);
     let paint = PAINTSTRUCT {
         hdc,
-        fErase: wndclass.background.is_none() as u32,
+        fErase: erase as u32,
         rcPaint,
         reserved: [0; 10],
     };
@@ -722,11 +766,12 @@ pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bo
         crate::guest::bad_pointer("EndPaint", lpPaint.addr);
         return false;
     };
-    let window = state().window.borrow();
-    let mut window = window.as_ref().unwrap().borrow_mut();
+    // (flush_window_surfaces: what was drawn shows.)
     gdi32::lock().release_dc(paint.hdc);
-    window.dirty = false;
-    window.flush(ctx);
+    let window = state().window.borrow().clone();
+    if let Some(window) = window {
+        window.borrow_mut().flush(ctx);
+    }
     true
 }
 
@@ -746,7 +791,15 @@ pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
 
     let state = state();
     let window = state.window.borrow();
-    let mut window = window.as_ref().unwrap().borrow_mut();
+    let Some(window) = window.as_ref() else {
+        // No host window yet: a reference DC (nothing is shown).
+        crate::faked::faked!(
+            "user32",
+            "GetDC of a window before the host window: a memory DC"
+        );
+        return gdi32::CreateCompatibleDC(ctx, HDC::null());
+    };
+    let mut window = window.borrow_mut();
 
     let pixels = window.ensure_pixels(ctx);
     let bitmap = gdi32::Bitmap::new_simple(window.width, window.height, pixels);
@@ -774,14 +827,21 @@ pub fn ReleaseDC(ctx: &mut Context, hWnd: HWND, hDC: HDC) -> i32 {
 }
 
 #[win32_derive::dllexport]
-pub fn InvalidateRect(_ctx: &mut Context, _hWnd: HWND, _lpRect: Ptr<RECT>, _bErase: bool) -> bool {
-    // A null hWnd invalidates every window (the Dark Engine, leaving a DirectDraw mode): the one
-    // host window either way.
-    let window = user32::state().window.borrow();
-    if let Some(window) = window.as_ref() {
-        window.borrow_mut().dirty = true;
+pub fn InvalidateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, bErase: bool) -> bool {
+    // Wine: dlls/win32u/dce.c NtUserInvalidateRect: RDW_INVALIDATE (| RDW_ERASE); a null hWnd
+    // (the Dark Engine, leaving a DirectDraw mode) invalidates and erases every window.
+    use super::paint::*;
+    let rect = if lpRect.addr == 0 {
+        None
+    } else {
+        lpRect.read(&ctx.memory)
+    };
+    if hWnd.is_null() {
+        let flags = RDW_ALLCHILDREN | RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_ERASENOW;
+        return redraw(ctx, 0, None, 0, flags);
     }
-    true
+    let flags = RDW_INVALIDATE | if bErase { RDW_ERASE } else { 0 };
+    redraw(ctx, hWnd.to_raw(), rect, 0, flags)
 }
 
 /// The desktop window: a handle of its own whose rect (GetWindowRect, GetClientRect) is the
@@ -1003,13 +1063,21 @@ pub fn MapWindowPoints(
 }
 
 #[win32_derive::dllexport]
-pub fn ValidateRect(_ctx: &mut Context, _hWnd: HWND, _lpRect: Ptr<RECT>) -> bool {
-    // Painted (UE1's WM_PAINT handler validates instead of BeginPaint/EndPaint): stop
-    // sending WM_PAINT. Without this the viewport redraws forever inside one tick.
-    if let Some(window) = state().window.borrow().as_ref() {
-        window.borrow_mut().dirty = false;
+pub fn ValidateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
+    // Wine: dlls/win32u/dce.c NtUserValidateRect: RDW_VALIDATE of the rect (UE1's WM_PAINT
+    // handler validates instead of BeginPaint/EndPaint, which stops the WM_PAINTs); a null
+    // hWnd invalidates and erases every window, as on Windows.
+    use super::paint::*;
+    if hWnd.is_null() {
+        let flags = RDW_ALLCHILDREN | RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_ERASENOW;
+        return redraw(ctx, 0, None, 0, flags);
     }
-    true
+    let rect = if lpRect.addr == 0 {
+        None
+    } else {
+        lpRect.read(&ctx.memory)
+    };
+    redraw(ctx, hWnd.to_raw(), rect, 0, RDW_VALIDATE)
 }
 
 /// Window text isn't kept: every window's is empty.

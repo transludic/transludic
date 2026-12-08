@@ -33,24 +33,17 @@ pub fn EnumChildWindows(
 }
 
 #[win32_derive::dllexport]
-pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, _bErase: bool) -> bool {
-    // Report the pending repaint region so the app's WM_PAINT handler enters its paint block and
-    // validates. WC2's handler reads GetUpdateRect and, on false, skips BeginPaint/ValidateRect
-    // entirely (`je` past them) — so a blanket false leaves the window dirty and WM_PAINT is
-    // re-issued forever. Return the window rect while dirty, false once painted/validated.
-    // Only the host window (wnd.rs: the one shown, whose `dirty` this is) has an update region;
-    // other windows (and the host window once validated) report false and an empty rect.
-    let dirty = state()
-        .window
-        .borrow()
-        .as_ref()
-        .map(|w| w.borrow())
-        .filter(|w| hWnd.is_null() || w.hwnd == hWnd)
-        .and_then(|w| w.dirty.then(|| w.rect()));
+pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, bErase: bool) -> bool {
+    // Wine: dlls/win32u/dce.c NtUserGetUpdateRect (paint.rs get_update_rect): the update box,
+    // empty with none, TRUE while there is one. (WC2's WM_PAINT handler reads it and skips its
+    // paint block, and the ValidateRect in it, on FALSE.)
+    let Some((rect, pending)) = super::paint::get_update_rect(ctx, hWnd.to_raw(), bErase) else {
+        return false;
+    };
     if lpRect.addr != 0 {
-        lpRect.write(&mut ctx.memory, dirty.unwrap_or_default());
+        lpRect.write(&mut ctx.memory, rect);
     }
-    dirty.is_some()
+    pending
 }
 
 #[win32_derive::dllexport]

@@ -206,13 +206,11 @@ pub fn WaitMessage(_ctx: &mut Context) -> bool {
 
 impl MessageQueue {
     fn paint_msg(&self) -> Option<MSG> {
-        let window = self.window.as_ref()?.borrow();
-        if !window.dirty {
-            return None;
-        }
-
+        // Wine: server/queue.c get_message's paint step, server/window.c
+        // find_window_to_repaint (paint.rs).
+        let hwnd = super::paint::window_to_repaint()?;
         Some(MSG {
-            hwnd: window.hwnd,
+            hwnd: HWND::from_raw(hwnd),
             message: WM::PAINT as u32,
             wParam: 0,
             lParam: 0,
@@ -360,8 +358,12 @@ impl MessageQueue {
         };
         #[cfg(not(target_family = "wasm"))]
         if matches!(msg, host::Message::Paint) {
+            // An expose: the host window is invalidated and erased (Wine: the driver's expose
+            // handling, NtUserRedrawWindow with RDW_INVALIDATE | RDW_ERASE | RDW_FRAME |
+            // RDW_ALLCHILDREN).
             if let Some(window) = &self.window {
-                window.borrow_mut().dirty = true;
+                let hwnd = window.borrow().hwnd.to_raw();
+                super::paint::invalidate_all(hwnd);
             }
             return;
         }

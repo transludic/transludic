@@ -189,15 +189,21 @@ pub fn CallNextHookEx(
     0
 }
 
+/// Wine: dlls/win32u/dce.c NtUserRedrawWindow (paint.rs redraw).
 #[win32_derive::dllexport]
 pub fn RedrawWindow(
-    _ctx: &mut Context,
-    _hWnd: HWND,
-    _lprcUpdate: u32,
-    _hrgnUpdate: u32,
-    _flags: u32,
+    ctx: &mut Context,
+    hWnd: HWND,
+    lprcUpdate: u32,
+    hrgnUpdate: u32,
+    flags: u32,
 ) -> bool {
-    true
+    let rect = if lprcUpdate == 0 {
+        None
+    } else {
+        Ptr::<RECT>::new(lprcUpdate).read(&ctx.memory)
+    };
+    super::paint::redraw(ctx, hWnd.to_raw(), rect, hrgnUpdate, flags)
 }
 
 #[win32_derive::dllexport]

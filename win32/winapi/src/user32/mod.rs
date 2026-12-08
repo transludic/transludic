@@ -6,6 +6,7 @@ mod input;
 mod legacy;
 mod message;
 mod misc;
+pub(crate) mod paint;
 mod rect;
 mod text;
 mod resource;

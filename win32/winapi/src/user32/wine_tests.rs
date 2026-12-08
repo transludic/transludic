@@ -59,8 +59,13 @@ const MSGP: u32 = 0x1_0800;
 const WCX: u32 = 0x1_0900;
 const PT: u32 = 0x1_0a00;
 
+/// A context with a process heap (1 MB at 1 MB) for the host window's pixels (GetDC,
+/// BeginPaint).
 fn context() -> Context {
-    context_of(0x2_0000)
+    let ctx = context_of(0x20_0000);
+    crate::kernel32::init_state(0, 0..0);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+    ctx
 }
 
 /// What the test window procedure (CALLBACK_4) was called with: (hwnd, msg, wParam, lParam).
@@ -1215,5 +1220,267 @@ fn hooks_set_and_unhook() {
         }
         // (A hook is never called here, so CallNextHookEx has no next hook: 0.)
         assert_eq!(CallNextHookEx(ctx, 0, 0, 0, 0), 0);
+    });
+}
+
+const RDW_INVALIDATE: u32 = 0x0001;
+const RDW_ERASE: u32 = 0x0004;
+const RDW_VALIDATE: u32 = 0x0008;
+const RDW_NOERASE: u32 = 0x0020;
+const RDW_NOFRAME: u32 = 0x0800;
+const RDW_INTERNALPAINT: u32 = 0x0002;
+const WM_ERASEBKGND: u32 = 0x0014;
+const SW_SHOW: u32 = 5;
+const SW_HIDE: u32 = 0;
+
+fn rect_at(ctx: &mut Context, at: u32, r: [i32; 4]) -> u32 {
+    ctx.memory.write::<[i32; 4]>(at, r);
+    at
+}
+
+/// GetUpdateRect's box (and its result).
+fn update_rect(ctx: &mut Context, hwnd: u32) -> (bool, [i32; 4]) {
+    let at = STR + 0xc00;
+    ctx.memory.write::<[i32; 4]>(at, [-1; 4]);
+    let ret = GetUpdateRect(ctx, HWND::from_raw(hwnd), Ptr::new(at), false);
+    (ret, ctx.memory.read(at))
+}
+
+/// Wine's dlls/user32/tests/msg.c test_paint_messages, its RedrawWindow-with-a-rect part
+/// (check_update_rgn compares regions; here their boxes, which is what GetUpdateRect reports):
+/// a shown and updated window has no update region; RDW_INVALIDATE of a rect adds it, ordered
+/// when its corners are swapped; an empty or zeroed rect adds nothing; RDW_VALIDATE |
+/// RDW_NOFRAME | RDW_NOERASE validates everything. Two rects make one region whose box is
+/// both (the rect part of test_paint_messages's 10,10-20,20 and 20,20-30,30).
+#[test]
+fn paint_redraw_rects() {
+    in_own_process(concat!(module_path!(), "::paint_redraw_rects"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WinePaintClass", 0);
+        let hwnd = create(
+            ctx,
+            "WinePaintClass",
+            WS_OVERLAPPEDWINDOW,
+            [100, 100, 200, 200],
+            0,
+            0,
+        );
+        assert_ne!(hwnd, 0);
+        let h = HWND::from_raw(hwnd);
+        ShowWindow(ctx, h, SW_SHOW);
+        // (The test window procedure doesn't validate on WM_PAINT: validate as Wine's
+        // flush_events leaves it, painted.)
+        assert!(RedrawWindow(
+            ctx,
+            h,
+            0,
+            0,
+            RDW_VALIDATE | RDW_NOFRAME | RDW_NOERASE
+        ));
+        drain(ctx);
+        assert_eq!(update_rect(ctx, hwnd), (false, [0, 0, 0, 0]));
+
+        let validate = |ctx: &mut Context| {
+            assert!(RedrawWindow(
+                ctx,
+                h,
+                0,
+                0,
+                RDW_VALIDATE | RDW_NOFRAME | RDW_NOERASE
+            ));
+        };
+        let r = |ctx: &mut Context, v: [i32; 4]| rect_at(ctx, STR + 0xd00, v);
+
+        let a = r(ctx, [10, 10, 20, 20]);
+        assert!(RedrawWindow(ctx, h, a, 0, RDW_INVALIDATE));
+        assert_eq!(update_rect(ctx, hwnd), (true, [10, 10, 20, 20]));
+        let b = r(ctx, [20, 20, 30, 30]);
+        assert!(RedrawWindow(ctx, h, b, 0, RDW_INVALIDATE));
+        assert_eq!(update_rect(ctx, hwnd), (true, [10, 10, 30, 30]));
+        assert!(RedrawWindow(ctx, h, 0, 0, RDW_VALIDATE));
+        assert_eq!(update_rect(ctx, hwnd), (false, [0, 0, 0, 0]));
+
+        for empty in [
+            [10, 10, 10, 15],
+            [0, 0, 0, 0],
+            [5, 30, 5, 10],
+            [17, 10, 5, 10],
+        ] {
+            validate(ctx);
+            let e = r(ctx, empty);
+            assert!(RedrawWindow(ctx, h, e, 0, RDW_INVALIDATE));
+            assert_eq!(update_rect(ctx, hwnd), (false, [0, 0, 0, 0]), "{empty:?}");
+        }
+        for (given, ordered) in [
+            ([10, 5, 17, 21], [10, 5, 17, 21]),
+            ([21, 12, 7, 30], [7, 12, 21, 30]),
+            ([7, 30, 21, 12], [7, 12, 21, 30]),
+            ([21, 30, 7, 12], [7, 12, 21, 30]),
+        ] {
+            validate(ctx);
+            let g = r(ctx, given);
+            assert!(RedrawWindow(ctx, h, g, 0, RDW_INVALIDATE));
+            assert_eq!(update_rect(ctx, hwnd), (true, ordered), "{given:?}");
+        }
+        set_last_error(DEADBEEF);
+        assert!(!RedrawWindow(
+            ctx,
+            HWND::from_raw(0xdead),
+            0,
+            0,
+            RDW_INVALIDATE
+        ));
+        assert_eq!(last_error(), ERROR_INVALID_WINDOW_HANDLE);
+    });
+}
+
+/// Wine's dlls/user32/tests/win.c test_GetUpdateRect (its first part): a child hidden in its
+/// parent exposes the parent there (10,10-40,40: the child's rect in the parent's client
+/// area), not the grandparent, and the WM_PAINT that follows goes to the parent only.
+#[test]
+fn paint_hidden_child_exposes_parent() {
+    in_own_process(
+        concat!(module_path!(), "::paint_hidden_child_exposes_parent"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            let grandparent = create(ctx, "static", WS_OVERLAPPEDWINDOW, [0, 0, 100, 100], 0, 0);
+            let parent = create(
+                ctx,
+                "static",
+                WS_CHILD | WS_VISIBLE,
+                [0, 0, 100, 100],
+                grandparent,
+                0,
+            );
+            let child = create(
+                ctx,
+                "static",
+                WS_CHILD | WS_VISIBLE,
+                [10, 10, 30, 30],
+                parent,
+                0,
+            );
+            assert!(grandparent != 0 && parent != 0 && child != 0);
+            ShowWindow(ctx, HWND::from_raw(grandparent), SW_SHOW);
+            UpdateWindow(ctx, HWND::from_raw(grandparent));
+            drain(ctx);
+            assert!(!update_rect(ctx, grandparent).0);
+
+            ShowWindow(ctx, HWND::from_raw(child), SW_HIDE);
+            assert_eq!(update_rect(ctx, grandparent), (false, [0, 0, 0, 0]));
+            assert_eq!(update_rect(ctx, parent), (true, [10, 10, 40, 40]));
+
+            let (mut parent_paint, mut grandparent_paint) = (false, false);
+            for _ in 0..100 {
+                if !peek(ctx, 0, 0, 0, PM_REMOVE) {
+                    break;
+                }
+                let m = read_msg(ctx);
+                if m[1] == WM_PAINT {
+                    parent_paint |= m[0] == parent;
+                    grandparent_paint |= m[0] == grandparent;
+                }
+                DispatchMessageA(ctx, Ptr::new(MSGP));
+            }
+            assert!(parent_paint, "WM_PAINT should have been received in parent");
+            assert!(
+                !grandparent_paint,
+                "WM_PAINT should NOT have been received in grandparent"
+            );
+        },
+    );
+}
+
+/// BeginPaint as Wine's NtUserBeginPaint: the update region is validated (no more WM_PAINT),
+/// rcPaint is its box, WM_ERASEBKGND comes when the invalidation asked for an erase, and fErase
+/// is TRUE when the procedure left it unhandled (dce.c send_erase: need_erase =
+/// !WM_ERASEBKGND); with nothing to paint, rcPaint is empty and no WM_ERASEBKGND comes
+/// (msg.c test_paint_messages: "BeginPaint with no update region"). An internal paint
+/// (RDW_INTERNALPAINT) makes one WM_PAINT with no update region.
+#[test]
+fn paint_begin_end() {
+    in_own_process(concat!(module_path!(), "::paint_begin_end"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineBeginPaint", 0);
+        let hwnd = create(
+            ctx,
+            "WineBeginPaint",
+            WS_POPUP | WS_VISIBLE,
+            [0, 0, 50, 40],
+            0,
+            0,
+        );
+        let h = HWND::from_raw(hwnd);
+        assert!(RedrawWindow(
+            ctx,
+            h,
+            0,
+            0,
+            RDW_VALIDATE | RDW_NOFRAME | RDW_NOERASE
+        ));
+        drain(ctx);
+        let ps = STR + 0xe00;
+        let r = rect_at(ctx, STR + 0xd00, [5, 6, 15, 16]);
+
+        calls.borrow_mut().clear();
+        assert!(InvalidateRect(ctx, h, Ptr::new(r), true));
+        assert!(peek(ctx, 0, 0, 0, PM_NOREMOVE));
+        assert_eq!(read_msg(ctx)[..2], [hwnd, WM_PAINT]);
+        let hdc = BeginPaint(ctx, h, Ptr::new(ps));
+        assert!(!hdc.is_null());
+        let p: [u32; 6] = ctx.memory.read(ps);
+        assert_eq!(p[0], hdc.to_raw());
+        assert_eq!(p[1], 1, "fErase: WM_ERASEBKGND was left unhandled (0)");
+        assert_eq!(p[2..6], [5, 6, 15, 16]);
+        assert!(
+            calls
+                .borrow()
+                .iter()
+                .any(|c| c[1] == WM_ERASEBKGND && c[2] == hdc.to_raw())
+        );
+        assert!(EndPaint(ctx, h, Ptr::new(ps)));
+        assert!(!update_rect(ctx, hwnd).0);
+        assert!(!peek(ctx, 0, 0, 0, PM_NOREMOVE), "validated: no WM_PAINT");
+
+        // Without bErase: no WM_ERASEBKGND, fErase FALSE.
+        calls.borrow_mut().clear();
+        assert!(InvalidateRect(ctx, h, Ptr::new(0), false));
+        BeginPaint(ctx, h, Ptr::new(ps));
+        let p: [u32; 6] = ctx.memory.read(ps);
+        assert_eq!(p[1], 0);
+        assert_eq!(p[2..6], [0, 0, 50, 40]);
+        assert!(!calls.borrow().iter().any(|c| c[1] == WM_ERASEBKGND));
+        EndPaint(ctx, h, Ptr::new(ps));
+
+        // Nothing to paint: an empty rcPaint.
+        BeginPaint(ctx, h, Ptr::new(ps));
+        let p: [u32; 6] = ctx.memory.read(ps);
+        assert_eq!(p[1..6], [0, 0, 0, 0, 0]);
+        EndPaint(ctx, h, Ptr::new(ps));
+
+        // RDW_INTERNALPAINT: one WM_PAINT, with no update region.
+        assert!(RedrawWindow(ctx, h, 0, 0, RDW_INTERNALPAINT));
+        assert!(!update_rect(ctx, hwnd).0);
+        assert!(peek(ctx, 0, 0, 0, PM_REMOVE));
+        assert_eq!(read_msg(ctx)[1], WM_PAINT);
+        assert!(!peek(ctx, 0, 0, 0, PM_REMOVE));
+
+        // ValidateRect of a band of the update box takes it off; of the rest, all of it.
+        let r = rect_at(ctx, STR + 0xd00, [0, 0, 50, 10]);
+        assert!(InvalidateRect(ctx, h, Ptr::new(0), false));
+        assert!(ValidateRect(ctx, h, Ptr::new(r)));
+        assert_eq!(update_rect(ctx, hwnd), (true, [0, 10, 50, 40]));
+        assert!(ValidateRect(ctx, h, Ptr::new(0)));
+        assert!(!update_rect(ctx, hwnd).0);
+        let _ = RDW_ERASE;
     });
 }

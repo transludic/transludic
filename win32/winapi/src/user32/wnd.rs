@@ -70,6 +70,8 @@ pub struct Windows {
     pub atoms: Vec<String>,
     /// Window properties (SetProp): (hwnd, the name's global atom) -> value.
     pub props: BTreeMap<(u32, u16), u32>,
+    /// Each window's update region and paint flags (paint.rs).
+    pub updates: super::paint::Updates,
 }
 
 const WS_CHILD: u32 = 0x4000_0000;
@@ -493,6 +495,11 @@ pub fn create_window_ex(
         0,
         (y as u32) << 16 | (x as u32 & 0xffff),
     );
+    // Created visible: shown, so painted (Wine: dlls/user32/win.c WIN_CreateWindowEx shows a
+    // WS_VISIBLE window, which exposes it).
+    if style & WS_VISIBLE != 0 {
+        super::paint::invalidate_all(hwnd);
+    }
     Some(HWND::from_raw(hwnd))
 }
 
@@ -517,6 +524,8 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
         ws.focus = None;
     }
     ws.last_active.remove(&hwnd);
+    drop(ws);
+    super::paint::forget(hwnd);
     true
 }
 
@@ -679,6 +688,13 @@ pub fn set_visible(hwnd: HWND, cmd: u32) -> bool {
             note_activated(hwnd.to_raw());
         }
     }
+    // Shown: its whole area is exposed, so invalidated and erased (Wine: show_window,
+    // set_window_pos with SWP_SHOWWINDOW; server/window.c expose_window).
+    if r.is_some_and(|(was, _)| !was) && cmd != 0 {
+        super::paint::invalidate_all(hwnd.to_raw());
+    } else if r.is_some_and(|(was, _)| was) && cmd == 0 {
+        super::paint::expose_in_parent(hwnd.to_raw());
+    }
     r.is_some_and(|(was, _)| was)
 }
 
@@ -734,7 +750,6 @@ pub fn take_host_window(ctx: &mut Context, hwnd: u32) {
     log::info!("host window: {old:#x} -> {hwnd:#x}");
     let mut host = host.borrow_mut();
     host.hwnd = HWND::from_raw(hwnd);
-    host.dirty = true;
     let (w, h) = (
         (rect.right - rect.left).max(1) as u32,
         (rect.bottom - rect.top).max(1) as u32,
@@ -742,6 +757,9 @@ pub fn take_host_window(ctx: &mut Context, hwnd: u32) {
     if (w, h) != (host.width, host.height) {
         host.resize(ctx, w, h);
     }
+    drop(host);
+    // The host window now shows it: all of it is exposed.
+    super::paint::invalidate_all(hwnd);
 }
 
 #[win32_derive::dllexport]
@@ -1171,7 +1189,19 @@ pub(crate) fn is_window(hwnd: u32) -> bool {
 
 /// Send a message to any window of the program: a `windows` one's procedure, or the legacy
 /// host window's class procedure (as DispatchMessage reaches it).
-fn send_to_window(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
+/// A table window's class hbrBackground (None: not a table window).
+pub(crate) fn class_brush(hwnd: u32) -> Option<u32> {
+    let ws = state().windows.borrow();
+    let atom = ws.windows.get(&hwnd)?.class;
+    Some(
+        ws.classes
+            .iter()
+            .find(|c| c.atom == atom)
+            .map_or(0, |c| c.hbr_background),
+    )
+}
+
+pub(crate) fn send_to_window(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
     if state().windows.borrow().windows.contains_key(&hwnd) {
         return send_message(ctx, hwnd, msg, w, l);
     }
