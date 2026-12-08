@@ -450,6 +450,16 @@ fn kernel32_getenv(ctx: &mut Context, name: &[u8]) -> u32 {
         return 0;
     };
     let key = name.to_ascii_uppercase();
+    if !value.is_ascii() {
+        // Wine converts the process's wide environment to _environ through the ANSI code page
+        // (and _wgetenv reads it wide); the value is kept here as its UTF-8 bytes, so getenv's
+        // bytes and _wgetenv's characters (through cp1252) differ for non-ASCII text.
+        crate::faked::faked!(
+            kind: "differs",
+            "msvcrt",
+            "getenv/_wgetenv: a non-ASCII process variable is UTF-8 bytes, not the ANSI code page"
+        );
+    }
     let value = value.into_bytes();
     if let Some((v, addr)) = state().kernel32_env.get(&key) {
         if *v == value {
