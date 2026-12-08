@@ -126,7 +126,7 @@ impl Ctx<'_> {
         if winapi::is_extern_export(dll, func) {
             return Class::Implemented;
         }
-        let key = format!("{dll}::{func}");
+        let key = format!("{dll}::{}", crate::layout::rust_name(func));
         if !self.have.contains(&key) {
             return Class::Missing;
         }

@@ -183,6 +183,20 @@ impl Layer {
 /// The winapi module that provides an import-table DLL name (a stem, e.g. "kernel32"): its
 /// own, except for DLLs that are another build of a winapi module (SDL2's 64-bit Windows
 /// build is SDL264.dll).
+/// The Rust name of the builtin for export `func`: the name itself, or for a name that isn't an
+/// identifier (a decorated stdcall export, `_X3DAudioCalculate@20`, as x3daudio1_1.spec exports
+/// it on i386) each other character as `_` (`_X3DAudioCalculate_20`), the name winapi's function
+/// has and tools/winapi_have.py lists. `ordinal<N>` and `Interface::Method` are left alone.
+pub fn rust_name(func: &str) -> std::borrow::Cow<'_, str> {
+    if func.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
+        return func.into();
+    }
+    func.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == ':' { c } else { '_' })
+        .collect::<String>()
+        .into()
+}
+
 pub fn winapi_dll(stem: &str) -> String {
     match stem {
         "sdl264" => "sdl2",
@@ -457,7 +471,8 @@ impl Layout {
         let mut table = String::new();
         let mut missing = 0;
         for ((dll, func), addr) in &v {
-            let key = format!("{dll}::{func}");
+            let rust = rust_name(func);
+            let key = format!("{dll}::{rust}");
             let suffix = if self.bits == 64 {
                 "_win64"
             } else {
@@ -473,7 +488,7 @@ impl Layout {
                 ));
             } else if available.contains(&key) {
                 table.push_str(&format!(
-                    "({addr:#x}, winapi::{dll}::{func}{suffix} as ContFn),\n"
+                    "({addr:#x}, winapi::{dll}::{rust}{suffix} as ContFn),\n"
                 ));
             } else {
                 missing += 1;
@@ -542,7 +557,7 @@ impl Layout {
                     .any(|(d, f)| d == dll && f == func);
             let implemented = self.layer.provides(dll, func)
                 || winapi::is_extern_export(dll, func)
-                || available.contains(&format!("{dll}::{func}"));
+                || available.contains(&format!("{dll}::{}", rust_name(func)));
             if !registered && implemented {
                 register.push_str(&format!(
                     "winapi::kernel32::register_export({dll:?}, {func:?}, {addr:#x});\n"
@@ -637,6 +652,38 @@ mod tests {
         assert!(register.contains("register_module(\"theseusnodll\")"));
         // The unimplemented ones still have their (panicking) stubs in the table.
         assert!(out.contains("stubs::kernel32__TheseusNoSuchFunction"));
+    }
+
+    /// A decorated stdcall export (x3daudio1_1's `_X3DAudioCalculate@20` on i386) binds to
+    /// winapi's function of the identifier name (`_X3DAudioCalculate_20`, as winapi_have.py
+    /// lists it), and is registered for GetProcAddress under its real name (issue 296).
+    #[test]
+    fn decorated_export_names() {
+        assert_eq!(rust_name("_X3DAudioCalculate@20"), "_X3DAudioCalculate_20");
+        assert_eq!(rust_name("GetModuleHandleA"), "GetModuleHandleA");
+        assert_eq!(rust_name("IFoo::Bar"), "IFoo::Bar");
+        assert_eq!(rust_name("ordinal2"), "ordinal2");
+        let builtins = [("x3daudio1_1", "_X3DAudioCalculate@20"), ("x3daudio1_1", "_Other@4")]
+            .iter()
+            .enumerate()
+            .map(|(i, (d, f))| ((d.to_string(), f.to_string()), BUILTIN_BASE + i as u32))
+            .collect();
+        let layout = Layout {
+            modules: vec![],
+            bits: 32,
+            builtins,
+            layer: Layer::default(),
+        };
+        let available = ["x3daudio1_1::_X3DAudioCalculate_20".to_string()].into();
+        let out = layout.emit_builtins(&available);
+        assert!(out.contains(&format!(
+            "({BUILTIN_BASE:#x}, winapi::x3daudio1_1::_X3DAudioCalculate_20_stdcall as ContFn),"
+        )));
+        assert!(out.contains(&format!(
+            "register_export(\"x3daudio1_1\", \"_X3DAudioCalculate@20\", {BUILTIN_BASE:#x})"
+        )));
+        // Not in winapi: a stub whose name is an identifier.
+        assert!(out.contains("stubs::x3daudio1_1___Other_4"));
     }
 
     const LAYER: &str = "\
