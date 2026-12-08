@@ -49,11 +49,22 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(s.get_or_insert_with(Default::default))
 }
 
+/// A zeroed block of `size` bytes; 0 (NULL, as SDL_malloc's SDL_OutOfMemory) if the heap can't
+/// give one (it panicked).
 fn alloc(ctx: &mut Context, size: u32) -> u32 {
-    let addr = crate::kernel32::lock()
+    let Some(addr) = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, size.max(1));
-    ctx.memory[addr..][..size as usize].fill(0);
+        .try_alloc(&mut ctx.memory, size.max(1))
+    else {
+        log::warn!("SDL: out of memory for {size:#x} bytes");
+        return 0;
+    };
+    // (The heap's block is guest memory: a range outside it is a heap bug.)
+    if !crate::guest::fill(&mut ctx.memory, addr, size as usize, 0) {
+        log::error!("SDL: block {addr:#x}+{size:#x} isn't guest memory");
+        free(ctx, addr);
+        return 0;
+    }
     addr
 }
 
@@ -71,14 +82,17 @@ fn static_str(ctx: &mut Context, s: &str) -> u32 {
         return addr;
     }
     let addr = alloc(ctx, s.len() as u32 + 1);
-    ctx.memory[addr..][..s.len()].copy_from_slice(s.as_bytes());
+    // (alloc's zeroed block holds the text and its nul; NULL when the heap is full.)
+    if addr == 0 || !crate::guest::write_bytes(&mut ctx.memory, addr, s.as_bytes()) {
+        return 0;
+    }
     with(|st| st.strings.insert(s.to_string(), addr));
     addr
 }
 
-fn copy(ctx: &mut Context, dst: u32, src: u32, len: u32) {
-    let data = ctx.memory[src..][..len as usize].to_vec();
-    ctx.memory[dst..][..len as usize].copy_from_slice(&data);
+/// memmove: false (nothing copied) if either range isn't guest memory.
+fn copy(ctx: &mut Context, dst: u32, src: u32, len: u32) -> bool {
+    crate::guest::copy(&mut ctx.memory, dst, src, len as usize)
 }
 
 fn put32(e: &mut [u8], off: usize, v: u32) {
@@ -909,14 +923,21 @@ pub fn SDL_free(ctx: &mut Context, mem: u32) {
 }
 
 #[win32_derive::dllexport]
+// SDL: src/stdlib/SDL_string.c SDL_memcpy is the C library's memcpy, which faults on a range
+// outside the memory: here nothing is copied (guest::bad_pointer logs it).
 pub fn SDL_memcpy(ctx: &mut Context, dst: u32, src: u32, len: u32) -> u32 {
-    copy(ctx, dst, src, len);
+    if !copy(ctx, dst, src, len) {
+        crate::guest::bad_pointer("SDL_memcpy", dst);
+    }
     dst
 }
 
 #[win32_derive::dllexport]
+// SDL: SDL_memset is the C library's memset (as SDL_memcpy: nothing written on a bad range).
 pub fn SDL_memset(ctx: &mut Context, dst: u32, c: i32, len: u32) -> u32 {
-    ctx.memory[dst..][..len as usize].fill(c as u8);
+    if !crate::guest::fill(&mut ctx.memory, dst, len as usize, c as u8) {
+        crate::guest::bad_pointer("SDL_memset", dst);
+    }
     dst
 }
 
@@ -948,7 +969,14 @@ pub fn SDL_iconv_string(
         c.starts_with("UTF-16") || c.starts_with("UCS-2") || c == "WCHAR_T"
     };
     let (to, from) = (ctx.memory.read_str(tocode), ctx.memory.read_str(fromcode));
-    let input = ctx.memory[inbuf..][..inbytesleft as usize].to_vec();
+    // SDL: src/stdlib/SDL_iconv.c SDL_iconv_string reads the input with SDL_iconv, which
+    // faults on a range outside the memory: here NULL (its result for a failed conversion).
+    let Some(input) =
+        crate::guest::user_bytes(&ctx.memory, inbuf, inbytesleft as usize).map(|b| b.to_vec())
+    else {
+        crate::guest::bad_pointer("SDL_iconv_string", inbuf);
+        return 0;
+    };
     let text: String = if wide(&from) {
         let units: Vec<u16> = input
             .chunks_exact(2)
@@ -965,7 +993,10 @@ pub fn SDL_iconv_string(
         text.as_bytes().to_vec()
     };
     let out = alloc(ctx, bytes.len() as u32 + 4);
-    ctx.memory[out..][..bytes.len()].copy_from_slice(&bytes);
+    // (alloc's zeroed block ends in the terminator; NULL when the heap is full, as SDL's.)
+    if out == 0 || !crate::guest::write_bytes(&mut ctx.memory, out, &bytes) {
+        return 0;
+    }
     out
 }
 

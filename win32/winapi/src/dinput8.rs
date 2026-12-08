@@ -23,7 +23,7 @@ const E_NOTIMPL: u32 = 0x8000_4001;
 const DEVTYPE_KEYBOARD: u32 = 0x13 | (4 << 8);
 const DEVTYPE_MOUSE: u32 = 0x12 | (2 << 8);
 
-fn guid_bytes(g: &GUID) -> [u8; 16] {
+pub(crate) fn guid_bytes(g: &GUID) -> [u8; 16] {
     let (a, b, c, d) = g.0;
     let mut out = [0u8; 16];
     out[..4].copy_from_slice(&a.to_le_bytes());
@@ -112,7 +112,11 @@ fn device_instance(ctx: &mut Context, at: u32, kind: DeviceKind, legacy: bool) {
     buf[576..580].copy_from_slice(&usage.to_le_bytes());
     // Keep the caller's dwSize (DIDEVICEINSTANCE_DX3A is shorter).
     buf[..4].copy_from_slice(&(size as u32).to_le_bytes());
-    ctx.memory[at..][..size].copy_from_slice(&buf[..size]);
+    // (size is at most 580, buf's length; `at` is a heap block, or GetDeviceInfo's checked
+    // pointer: a range outside the memory is logged, nothing written.)
+    if !crate::guest::write_bytes(&mut ctx.memory, at, buf.get(..size).unwrap_or(&[])) {
+        log::error!("DIDEVICEINSTANCEA at {at:#x}: not guest memory");
+    }
 }
 
 #[win32_derive::dllexport]
@@ -546,10 +550,25 @@ pub mod IDirectInputDevice8 {
 
     /// HRESULT (LPDIDEVICEINSTANCEA pdidi)
     // Wine: dlls/dinput/device.c dinput_device_GetDeviceInfo (keyboard.c and mouse.c fill
-    // dwDevType by version)
+    // dwDevType by version); ansi.c dinput_device_a_GetDeviceInfo: NULL is E_POINTER, a dwSize
+    // that is neither DIDEVICEINSTANCEA's (580) nor DIDEVICEINSTANCE_DX3A's (560) is
+    // DIERR_INVALIDPARAM (tests/joystick8.c); a bad pointer faults (guest::bad_pointer,
+    // E_POINTER).
     #[win32_derive::dllexport]
     pub fn GetDeviceInfo(ctx: &mut Context, this: u32, pdidi: u32) -> u32 {
         note("IDirectInputDevice8::GetDeviceInfo");
+        if pdidi == 0 {
+            return 0x80004003; // E_POINTER
+        }
+        let size = match crate::Ptr::<u32>::new(pdidi).read(&ctx.memory) {
+            Some(size @ (580 | 560)) => size,
+            Some(_) => return 0x80070057, // DIERR_INVALIDPARAM
+            None => 0,
+        };
+        if crate::guest::user_bytes(&ctx.memory, pdidi, size as usize).is_none() || size == 0 {
+            crate::guest::bad_pointer("IDirectInputDevice8::GetDeviceInfo", pdidi);
+            return 0x80004003; // E_POINTER
+        }
         let kind = device_kind(this);
         device_instance(ctx, pdidi, kind, dinput::is_legacy(this));
         S_OK

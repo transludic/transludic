@@ -130,7 +130,12 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
     ]
     .join(b"\0".as_slice());
     let environment_segment = 0x7ca; // from dosbox
-    memory[segofs(environment_segment, 0)..][..environment.len()].copy_from_slice(&environment);
+    // (A constant block at a constant address in conventional memory: stored a byte at a time,
+    // no slice of the memory by its length.)
+    let env_at = segofs(environment_segment, 0);
+    for (i, &b) in environment.iter().enumerate() {
+        memory.write::<u8>(env_at.wrapping_add(i as u32), b);
+    }
 
     let mut psp = PSP::new();
     psp.memory_top = 0x9fff; // from dosbox

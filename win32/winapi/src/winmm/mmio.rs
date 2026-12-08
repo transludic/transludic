@@ -134,9 +134,17 @@ fn ensure_buffer(ctx: &mut Context, hmmio: u32) -> Option<(u32, u32, u32)> {
         return Some((buffer, pos, len));
     }
 
-    let addr = mmio.heap().alloc(&mut ctx.memory, len.max(1));
+    // A buffer the heap can't give (it panicked), or (a heap bug) one outside the guest memory:
+    // no buffer, and the callers fail the call.
+    let Some(addr) = mmio.heap().try_alloc(&mut ctx.memory, len.max(1)) else {
+        log::warn!("mmio {hmmio:#x}: no {len:#x}-byte buffer for direct access");
+        return None;
+    };
     let file = mmio.files.get_mut(&hmmio)?;
-    ctx.memory[addr..][..file.data.len()].copy_from_slice(&file.data);
+    if !crate::guest::write_bytes(&mut ctx.memory, addr, &file.data) {
+        log::error!("mmio {hmmio:#x}: buffer {addr:#x} isn't guest memory");
+        return None;
+    }
     file.buffer = addr;
     file.owned = true;
     Some((addr, pos, len))
@@ -166,7 +174,17 @@ pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, _dwOpenFla
         match info {
             Some(info) if info.fccIOProc == FOURCC_MEM && info.pchBuffer != 0 => {
                 buffer = info.pchBuffer;
-                ctx.memory[info.pchBuffer..][..info.cchBuffer as usize].to_vec()
+                // Wine: dlls/winmm/mmio.c MMIO_Open takes the caller's buffer as it is and
+                // reads it with memcpy, which faults on one outside the memory: here the open
+                // fails (guest::bad_pointer, a NULL HMMIO).
+                match crate::guest::user_bytes(&ctx.memory, info.pchBuffer, info.cchBuffer as usize)
+                {
+                    Some(data) => data.to_vec(),
+                    None => {
+                        crate::guest::bad_pointer("mmioOpenA", info.pchBuffer);
+                        return 0;
+                    }
+                }
             }
             _ => {
                 log::warn!("mmioOpenA: no filename, and not a memory file");

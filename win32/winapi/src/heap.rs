@@ -64,7 +64,12 @@ fn pool_take(size: u32, mem: &mut Memory) -> Option<u32> {
         pool.remove(i);
     }
     drop(pool);
-    mem[addr..][..size as usize].fill(0);
+    // (The pool's ranges are heap memory, so guest memory: one that isn't is a pool bug, and
+    // the range is dropped rather than handed out.)
+    if !crate::guest::fill(mem, addr, size as usize, 0) {
+        log::error!("heap pool: range {addr:#x}+{size:#x} isn't guest memory");
+        return None;
+    }
     Some(addr)
 }
 

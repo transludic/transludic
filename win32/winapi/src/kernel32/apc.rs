@@ -77,6 +77,11 @@ pub fn ReadFileEx(
     lpCompletionRoutine: u32,
 ) -> bool {
     use std::io::{Read, Seek, SeekFrom};
+    // Wine: dlls/kernelbase/file.c ReadFileEx: no OVERLAPPED is ERROR_INVALID_PARAMETER.
+    if lpOverlapped == 0 {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
     let offset = overlapped_offset(ctx, lpOverlapped);
     let mut kernel32 = super::lock();
     let Some(super::Object::File(file)) = kernel32.objects.get_mut(hFile) else {
@@ -92,7 +97,15 @@ pub fn ReadFileEx(
         log::warn!("ReadFileEx({hFile:?}): seek to {offset:#x}: {err}");
         return false;
     }
-    let buf = &mut ctx.memory[lpBuffer..][..nNumberOfBytesToRead as usize];
+    // Wine: ReadFileEx -> NtReadFile, whose check of the user buffer fails the call with
+    // STATUS_ACCESS_VIOLATION (FALSE, ERROR_NOACCESS: guest::bad_pointer), as ReadFile's.
+    let Some(buf) =
+        crate::guest::user_bytes_mut(&mut ctx.memory, lpBuffer, nNumberOfBytesToRead as usize)
+    else {
+        drop(kernel32);
+        crate::guest::bad_pointer("ReadFileEx", lpBuffer);
+        return false;
+    };
     let mut total = 0;
     let mut error = 0;
     while total < buf.len() {

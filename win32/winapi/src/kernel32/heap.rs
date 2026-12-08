@@ -54,8 +54,13 @@ fn heap_alloc(heap: &Heap, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: 
         alloc_failed("HeapAlloc", heap, flags, bytes);
         return 0;
     };
-    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) {
-        mem[addr..][..bytes as usize].fill(0);
+    // (The heap's block is guest memory: a range outside it is a heap bug, failed as a full heap.)
+    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) && !crate::guest::fill(mem, addr, bytes as usize, 0)
+    {
+        log::error!("HeapAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
+        heap.free(mem, addr);
+        alloc_failed("HeapAlloc", heap, flags, bytes);
+        return 0;
     }
     addr
 }
@@ -175,8 +180,21 @@ fn heap_realloc(
     let n = old_size.min(bytes) as usize;
     mem.bytes
         .copy_within(addr as usize..addr as usize + n, new_addr as usize);
-    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) && bytes > old_size {
-        mem[new_addr + old_size..][..(bytes - old_size) as usize].fill(0);
+    if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
+        && bytes > old_size
+        && !crate::guest::fill(
+            mem,
+            new_addr.wrapping_add(old_size),
+            bytes.saturating_sub(old_size) as usize,
+            0,
+        )
+    {
+        // (The new block is guest memory: a range outside it is a heap bug, failed as a full
+        // heap, the old block left as it was.)
+        log::error!("HeapReAlloc: block {new_addr:#x}+{bytes:#x} isn't guest memory");
+        heap.free(mem, new_addr);
+        alloc_failed("HeapReAlloc", heap, flags, bytes);
+        return 0;
     }
     heap.free(mem, addr);
     new_addr
@@ -231,14 +249,25 @@ win32flags! {
     }
 }
 
+// Wine: dlls/kernelbase/memory.c GlobalAlloc, LocalAlloc: a fixed block is HeapAlloc on the
+// process heap (GMEM_ZEROINIT: HEAP_ZERO_MEMORY), and a fixed 0-byte GlobalAlloc is 1 byte. A
+// size the heap can't give: NULL with ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c), as
+// heap_alloc fails (it panicked on the full heap, then sliced past the memory).
 #[win32_derive::dllexport]
 pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
     // Movable memory is fixed here: GlobalLock returns the handle, which is the pointer.
-    let ptr = lock().process_heap.alloc(&mut ctx.memory, dwBytes);
-    if uFlags.contains(GMEM::ZEROINIT) {
-        ctx.memory[ptr..][..dwBytes as usize].fill(0);
-    }
-    ptr
+    let flags = if uFlags.contains(GMEM::ZEROINIT) {
+        HEAP_FLAGS::ZERO_MEMORY
+    } else {
+        HEAP_FLAGS::empty()
+    };
+    let bytes = if !uFlags.contains(GMEM::MOVEABLE) && dwBytes == 0 {
+        1
+    } else {
+        dwBytes
+    };
+    let state = lock();
+    heap_alloc(&state.process_heap, &mut ctx.memory, flags, bytes)
 }
 
 #[win32_derive::dllexport]

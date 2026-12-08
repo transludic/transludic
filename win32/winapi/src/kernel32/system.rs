@@ -8,6 +8,7 @@
 use runtime::Context;
 
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+const ERROR_BAD_LENGTH: u32 = 24;
 
 /// VirtualQuery: every address is in a committed read/write/execute page of its own.
 /// MEMORY_BASIC_INFORMATION is 28 bytes in 32-bit code and 48 in 64-bit code.
@@ -43,10 +44,18 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
             ],
         )
     };
+    // Wine: dlls/kernelbase/memory.c VirtualQueryEx (0 and the NTSTATUS's error), ntdll/unix/
+    // virtual.c get_basic_memory_info: a short buffer is STATUS_INFO_LENGTH_MISMATCH
+    // (ERROR_BAD_LENGTH); the structure is then stored straight into the buffer, so one outside
+    // the guest memory faults (guest::bad_pointer: 0, ERROR_NOACCESS).
     if dwLength < size {
+        crate::kernel32::set_last_error(ERROR_BAD_LENGTH);
         return 0;
     }
-    ctx.memory[lpBuffer..][..size as usize].fill(0);
+    if !crate::guest::fill(&mut ctx.memory, lpBuffer, size as usize, 0) {
+        crate::guest::bad_pointer("VirtualQuery", lpBuffer);
+        return 0;
+    }
     for &(off, v) in fields {
         ctx.memory.write::<u32>(lpBuffer + off, v);
     }
