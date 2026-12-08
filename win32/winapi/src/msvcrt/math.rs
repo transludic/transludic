@@ -141,22 +141,47 @@ pub fn tan(ctx: &mut Context, x: f64) -> f64 {
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn sinh(_ctx: &mut Context, x: f64) -> f64 {
-    libm::sinh(x)
+pub fn sinh(ctx: &mut Context, x: f64) -> f64 {
+    // Wine: msvcrt.spec binds sinh to its musl sinh (libs/musl/src/math/sinh.c): expm1 below
+    // log(DBL_MAX), __expo2 (msvcrt's exp, whose overflow is a _matherr/ERANGE report) above; a
+    // NaN keeps its sign and comes out quiet. (tools/wineprobe/msvcrt_batch2: sinh(1e300) is
+    // inf with errno ERANGE.)
+    let bits = x.to_bits();
+    let h = if bits >> 63 != 0 { -0.5 } else { 0.5 };
+    let ax = f64::from_bits(bits & !(1 << 63));
+    let w = (ax.to_bits() >> 32) as u32;
+    if w < 0x4086_2e42 {
+        let t = libm::expm1(ax);
+        if w < 0x3ff0_0000 {
+            if w < 0x3e50_0000 {
+                return x;
+            }
+            return h * (2.0 * t - t * t / (t + 1.0));
+        }
+        return h * (t + t / (t + 1.0));
+    }
+    if w > 0x7ff0_0000 {
+        return f64::from_bits(bits | 0x0008_0000_0000_0000);
+    }
+    expo2(ctx, ax, 2.0 * h)
 }
 
-/// exp as msvcrt's own (musl.rs), its error value without the error report.
-fn exp_value(x: f64) -> f64 {
-    musl::exp(x).unwrap_or_else(|(_, v)| v)
+/// musl's __expo2: exp(x - k ln2) * 2^(k-1) with k = 2043, on msvcrt's exp (which reports its
+/// overflow).
+// Wine: libs/musl/src/math/__expo2.c.
+fn expo2(ctx: &mut Context, x: f64, sign: f64) -> f64 {
+    let kln2 = f64::from_bits(0x4096_2066_151a_dd8b);
+    let scale = f64::from_bits(0x7fc0_0000_0000_0000); // 2^(2043 / 2), as musl builds it
+    exp(ctx, x - kln2) * (sign * scale) * scale
 }
 
 /// cosh: musl's algorithm on msvcrt's exp. (libm::cosh is the same algorithm on libm's exp,
 /// which rounds differently: cosh(-1) one ulp off Wine's; tools/wineprobe/msvcrt_batch1.)
 // Wine: msvcrt.spec binds cosh to its musl cosh (libs/musl/src/math/cosh.c), whose exp() is
-// msvcrt's own: expm1 below log(2), 0.5 * (exp(x) + 1/exp(x)) below log(DBL_MAX), __expo2 above;
-// a NaN keeps its sign and comes out quiet.
+// msvcrt's own (its overflow a _matherr/ERANGE report): expm1 below log(2), 0.5 * (exp(x) +
+// 1/exp(x)) below log(DBL_MAX), __expo2 above; a NaN keeps its sign and comes out quiet.
 #[win32_derive::dllexport(cdecl)]
-pub fn cosh(_ctx: &mut Context, x: f64) -> f64 {
+pub fn cosh(ctx: &mut Context, x: f64) -> f64 {
     let bits = x.to_bits();
     let sign = bits & (1 << 63);
     let ax = f64::from_bits(bits & !(1 << 63));
@@ -170,27 +195,31 @@ pub fn cosh(_ctx: &mut Context, x: f64) -> f64 {
         return 1.0 + t * t / (2.0 * (1.0 + t));
     }
     if w < 0x4086_2e42 {
-        let t = exp_value(ax);
+        let t = exp(ctx, ax);
         return 0.5 * (t + 1.0 / t);
     }
     if w > 0x7ff0_0000 {
         return f64::from_bits(ax.to_bits() | sign | 0x0008_0000_0000_0000);
     }
-    // __expo2(x, 1): exp(x - k ln2) * 2^(k-1), k = 2043.
-    let kln2 = f64::from_bits(0x4096_2066_151a_dd8b);
-    let scale = f64::from_bits(0x7fc0_0000_0000_0000); // 2^(2043 / 2), as musl builds it
-    exp_value(ax - kln2) * scale * scale
+    expo2(ctx, ax, 1.0)
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn tanh(_ctx: &mut Context, x: f64) -> f64 {
+pub fn tanh(ctx: &mut Context, x: f64) -> f64 {
+    // Wine: dlls/msvcrt/math.c MSVCRT_tanh: a NaN is a _DOMAIN error returning it quieted; else
+    // musl's tanh, as libm::tanh.
+    if x.is_nan() {
+        return math_error(ctx, DOMAIN, "tanh", x, 0.0, quiet(x));
+    }
     libm::tanh(x)
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn sqrt(ctx: &mut Context, x: f64) -> f64 {
+    // Wine: dlls/msvcrt/math.c MSVCRT_sqrt (sqrt_validate, i386): a NaN is a _DOMAIN error returning
+    // it; a negative number one returning the default NaN; zeros and infinities are themselves.
     if x.is_nan() {
-        quiet(x)
+        math_error(ctx, DOMAIN, "sqrt", x, 0.0, quiet(x))
     } else if x < 0.0 {
         math_error(ctx, DOMAIN, "sqrt", x, 0.0, default_nan())
     } else {
@@ -265,12 +294,26 @@ pub fn fabs(_ctx: &mut Context, x: f64) -> f64 {
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn ldexp(_ctx: &mut Context, x: f64, e: i32) -> f64 {
-    libm::ldexp(x, e)
+pub fn ldexp(ctx: &mut Context, x: f64, e: i32) -> f64 {
+    // Wine: dlls/msvcrt/math.c ldexp: scalbn, then a finite x going infinite is _OVERFLOW and a
+    // nonzero finite x going to zero _UNDERFLOW (_matherr, else errno ERANGE).
+    let z = libm::scalbn(x, e);
+    if x.is_finite() && !z.is_finite() {
+        return math_error(ctx, OVERFLOW, "ldexp", x, e as f64, z);
+    }
+    if x != 0.0 && x.is_finite() && z == 0.0 {
+        return math_error(ctx, UNDERFLOW, "ldexp", x, e as f64, z);
+    }
+    z
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn frexp(ctx: &mut Context, x: f64, e: u32) -> f64 {
+    // Wine: msvcrt.spec binds frexp to musl's (libs/musl/src/math/frexp.c): an infinity or NaN is
+    // returned with *e untouched.
+    if !x.is_finite() {
+        return x;
+    }
     let (m, n) = libm::frexp(x);
     ctx.memory.write::<i32>(e, n);
     m

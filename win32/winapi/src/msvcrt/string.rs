@@ -76,9 +76,20 @@ pub fn strcmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
 
 #[win32_derive::dllexport(cdecl)]
 pub fn strncmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+    // Wine: dlls/msvcrt/string.c strncmp: msvcrt.dll (_MSVCR_VER 0) returns the difference of the
+    // first differing bytes, unsigned (tools/wineprobe/msvcrt_batch2: "abc" against "ABD" is 32);
+    // msvcr70/71 and msvcr110 on return -1/0/1.
     let (a, b) = (cstr(ctx, a), cstr(ctx, b));
-    let n = n as usize;
-    sign(a[..a.len().min(n)].cmp(&b[..b.len().min(n)]))
+    for i in 0..n as usize {
+        let (c1, c2) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
+        if c1 != c2 || c1 == 0 {
+            return i32::from(c1).wrapping_sub(i32::from(c2));
+        }
+    }
+    0
 }
 
 /// The difference of the first differing characters, lowercased.

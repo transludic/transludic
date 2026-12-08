@@ -12,11 +12,16 @@ use runtime::Context;
 use super::*;
 use crate::test_util::{context, in_own_process};
 
+#[track_caller]
+fn wine(probe: &str, line: &str) {
+    wine_in(probe, line)
+}
+
 const BATCH1: &str = include_str!("probes/msvcrt_batch1.wine.txt");
 
 /// Assert that Wine's probe output has `line`; on failure, show Wine's line for the same call.
 #[track_caller]
-fn wine(probe: &str, line: &str) {
+pub(super) fn wine_in(probe: &str, line: &str) {
     if probe.lines().any(|l| l == line) {
         return;
     }
@@ -29,7 +34,7 @@ fn wine(probe: &str, line: &str) {
 }
 
 /// A context with a process heap (malloc) and kernel32's state, in a process of its own.
-fn ctx() -> Context {
+pub(super) fn ctx() -> Context {
     let ctx = context();
     crate::kernel32::init_state(0x40_0000, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
@@ -37,32 +42,32 @@ fn ctx() -> Context {
 }
 
 /// Guest scratch for strings: 0x2000.. (the stack is below 0x8000, the heap at 0x9000).
-const A: u32 = 0x2000;
-const B: u32 = 0x2800;
-const C: u32 = 0x3000;
-const D: u32 = 0x3800;
-const E: u32 = 0x4000;
+pub(super) const A: u32 = 0x2000;
+pub(super) const B: u32 = 0x2800;
+pub(super) const C: u32 = 0x3000;
+pub(super) const D: u32 = 0x3800;
+pub(super) const E: u32 = 0x4000;
 
-fn put(ctx: &mut Context, at: u32, s: &[u8]) -> u32 {
+pub(super) fn put(ctx: &mut Context, at: u32, s: &[u8]) -> u32 {
     for (i, &c) in s.iter().chain(std::iter::once(&0)).enumerate() {
         ctx.memory.write::<u8>(at + i as u32, c);
     }
     at
 }
 
-fn putw(ctx: &mut Context, at: u32, s: &[u16]) -> u32 {
+pub(super) fn putw(ctx: &mut Context, at: u32, s: &[u16]) -> u32 {
     for (i, &c) in s.iter().chain(std::iter::once(&0)).enumerate() {
         ctx.memory.write::<u16>(at + 2 * i as u32, c);
     }
     at
 }
 
-fn w(s: &str) -> Vec<u16> {
+pub(super) fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
 /// The narrow string at `at`, bytes as Latin-1 (the probe's output is decoded so).
-fn get(ctx: &Context, at: u32) -> String {
+pub(super) fn get(ctx: &Context, at: u32) -> String {
     ctx.memory
         .read_cstr(at)
         .iter()
@@ -80,12 +85,12 @@ fn hexw(ctx: &Context, at: u32) -> String {
         .collect()
 }
 
-fn errno(ctx: &mut Context) -> i32 {
+pub(super) fn errno(ctx: &mut Context) -> i32 {
     let at = _errno(ctx);
     ctx.memory.read::<i32>(at)
 }
 
-fn set_errno0(ctx: &mut Context) {
+pub(super) fn set_errno0(ctx: &mut Context) {
     let at = _errno(ctx);
     ctx.memory.write::<i32>(at, 0);
 }
@@ -96,7 +101,7 @@ fn doserrno(ctx: &mut Context) -> u32 {
 }
 
 /// The probe's showd(): a double's bits.
-fn bits(d: f64) -> String {
+pub(super) fn bits(d: f64) -> String {
     format!("{:016x}", d.to_bits())
 }
 

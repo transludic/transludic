@@ -11,6 +11,8 @@
 //! read and written at the program's pointer size (`ptr_size`); variadic functions read their
 //! arguments through `Args`.
 
+#[cfg(test)]
+mod batch2_tests;
 mod heap;
 mod math;
 mod musl;
