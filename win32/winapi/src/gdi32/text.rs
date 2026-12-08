@@ -1276,6 +1276,238 @@ pub fn TextOutA(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lpString: u32, c: i
     ExtTextOutA(ctx, hdc, x, y, 0, 0, lpString, c as u32, 0)
 }
 
+// --- outline text metrics, current objects ---------------------------------------------------
+
+/// OUTLINETEXTMETRICW's size before its strings, and OUTLINETEXTMETRICA's (TEXTMETRICA is 4
+/// bytes smaller).
+const OTM_W_SIZE: usize = 216;
+const OTM_A_SIZE: usize = 212;
+
+/// A face's English name (name table `id`: 1 family, 2 style, 3 unique, 4 full).
+fn face_name(f: &ttf_parser::Face, id: u16) -> String {
+    f.names()
+        .into_iter()
+        .filter(|n| n.name_id == id && n.is_unicode())
+        .find_map(|n| n.to_string())
+        .unwrap_or_default()
+}
+
+/// OUTLINETEXTMETRIC's fields after its TEXTMETRIC (from otmFiller to otmsUnderscorePosition,
+/// 152 bytes), and its four names (family, style, face, full). None: no outline metrics (the
+/// face's file can't be read). Wine: dlls/win32u/freetype.c freetype_set_outline_text_metrics.
+fn outline_fields(r: &Realized) -> Option<(Vec<u8>, [String; 4])> {
+    let data = r.data()?;
+    let f = ttf_parser::Face::parse(&data, 0).ok()?;
+    let table = |t: &[u8; 4]| {
+        f.raw_face()
+            .table(ttf_parser::Tag::from_bytes(t))
+            .unwrap_or(&[])
+    };
+    let (os2, hhea, head, post) = (
+        table(b"OS/2"),
+        table(b"hhea"),
+        table(b"head"),
+        table(b"post"),
+    );
+    let be = |t: &[u8], o: usize| {
+        t.get(o..o.saturating_add(2))
+            .map_or(0, |b| i16::from_be_bytes([byte(b, 0), byte(b, 1)]))
+    };
+    let ube = |t: &[u8], o: usize| be(t, o) as u16;
+    let sy = |v: i16| r.scale_units(v as i64) as i32;
+    let os2_version = ube(os2, 0);
+    let mut v = Vec::with_capacity(152);
+    v.push(0); // otmFiller
+    v.extend(os2.get(32..42).map_or([0u8; 10].to_vec(), |p| p.to_vec())); // otmPanoseNumber
+    v.push(0); // (alignment)
+    let mut fs_selection = ube(os2, 62) as u32;
+    if r.fake_italic {
+        fs_selection |= 1;
+    }
+    if r.fake_bold {
+        fs_selection |= 1 << 5;
+    }
+    let ints: [i32; 31] = [
+        fs_selection as i32,
+        (ube(os2, 8) & 0x30e) as i32, // otmfsType: the embedding bits only
+        be(hhea, 18) as i32,          // otmsCharSlopeRise
+        be(hhea, 20) as i32,          // otmsCharSlopeRun
+        0,                            // otmItalicAngle ("POST table")
+        r.units_per_em as i32,        // otmEMSquare
+        sy(be(os2, 68)),              // otmAscent: sTypoAscender
+        sy(be(os2, 70)),              // otmDescent
+        sy(be(os2, 72)),              // otmLineGap
+        if os2_version >= 2 { sy(be(os2, 88)) } else { 0 }, // otmsCapEmHeight
+        if os2_version >= 2 { sy(be(os2, 86)) } else { 0 }, // otmsXHeight
+        sy(be(head, 36)),             // otmrcFontBox: left, top, right, bottom
+        sy(be(head, 42)),
+        sy(be(head, 40)),
+        sy(be(head, 38)),
+        r.tm.ascent,                   // otmMacAscent
+        r.tm.descent.saturating_neg(), // otmMacDescent
+        sy(be(hhea, 8)),               // otmMacLineGap
+        0,                             // otmusMinimumPPEM
+        sy(be(os2, 10)),               // otmptSubscriptSize
+        sy(be(os2, 12)),
+        sy(be(os2, 14)), // otmptSubscriptOffset
+        sy(be(os2, 16)),
+        sy(be(os2, 18)), // otmptSuperscriptSize
+        sy(be(os2, 20)),
+        sy(be(os2, 22)), // otmptSuperscriptOffset
+        sy(be(os2, 24)),
+        sy(be(os2, 26)),                                    // otmsStrikeoutSize
+        sy(be(os2, 28)),                                    // otmsStrikeoutPosition
+        if post.is_empty() { 0 } else { sy(be(post, 10)) }, // otmsUnderscoreSize
+        if post.is_empty() { 0 } else { sy(be(post, 8)) },  // otmsUnderscorePosition
+    ];
+    for i in ints.iter() {
+        v.extend(i.to_le_bytes());
+    }
+    let names = [
+        face_name(&f, 1),
+        face_name(&f, 2),
+        face_name(&f, 4),
+        face_name(&f, 3),
+    ];
+    Some((v, names))
+}
+
+fn outline_metrics(ctx: &mut Context, hdc: HDC, size: u32, out: u32, ansi: bool) -> u32 {
+    let Some(f) = realize(&mut gdi32::lock(), hdc) else {
+        return 0;
+    };
+    let DcFont::Real(r, _) = &f;
+    let Some((rest, names)) = outline_fields(r) else {
+        return 0;
+    };
+    let (tm, base) = if ansi {
+        (textmetric_a(&r.tm), OTM_A_SIZE)
+    } else {
+        (textmetric_w(&r.tm), OTM_W_SIZE)
+    };
+    let encoded: Vec<Vec<u8>> = names
+        .iter()
+        .map(|n| {
+            if ansi {
+                n.encode_utf16()
+                    .map(|c| crate::kernel32::unicode_to_cp1252(c).unwrap_or(b'?'))
+                    .chain([0])
+                    .collect()
+            } else {
+                n.encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect()
+            }
+        })
+        .collect();
+    let needed = encoded.iter().fold(base, |n, e| n.saturating_add(e.len()));
+    if out == 0 {
+        return needed as u32;
+    }
+    // W: nothing written unless all of it fits (Wine: font_GetOutlineTextMetrics); A: the first
+    // `size` bytes, otmSize saying how many (Wine: gdi32/text.c GetOutlineTextMetricsA).
+    if !ansi && (size as usize) < needed {
+        return needed as u32;
+    }
+    let mut v = Vec::with_capacity(needed);
+    let otm_size = if ansi {
+        needed.min(size as usize)
+    } else {
+        needed
+    };
+    v.extend((otm_size as u32).to_le_bytes());
+    v.extend(&tm);
+    v.extend(&rest);
+    // otmpFamilyName, otmpFaceName, otmpStyleName, otmpFullName: offsets from the struct, the
+    // strings in Wine's order (family, style, face, full).
+    let mut at = base;
+    let mut offsets = [0u32; 4];
+    for (i, e) in encoded.iter().enumerate() {
+        if let Some(o) = offsets.get_mut(i) {
+            *o = at as u32;
+        }
+        at = at.saturating_add(e.len());
+    }
+    let [family, style, face, full] = offsets;
+    for o in [family, face, style, full] {
+        v.extend(o.to_le_bytes());
+    }
+    v.resize(base, 0);
+    for e in &encoded {
+        v.extend(e);
+    }
+    v.truncate(otm_size);
+    guest::write_bytes(&mut ctx.memory, out, &v);
+    otm_size as u32
+}
+
+// Wine: dlls/win32u/font.c font_GetOutlineTextMetrics (the size needed; nothing written into a
+// smaller buffer)
+#[win32_derive::dllexport]
+pub fn GetOutlineTextMetricsW(ctx: &mut Context, hdc: HDC, cjCopy: u32, potm: u32) -> u32 {
+    outline_metrics(ctx, hdc, cjCopy, potm, false)
+}
+
+// Wine: dlls/gdi32/text.c GetOutlineTextMetricsA (a smaller buffer gets its first bytes)
+#[win32_derive::dllexport]
+pub fn GetOutlineTextMetricsA(ctx: &mut Context, hdc: HDC, cjCopy: u32, potm: u32) -> u32 {
+    outline_metrics(ctx, hdc, cjCopy, potm, true)
+}
+
+const OBJ_PEN: u32 = 1;
+const OBJ_BRUSH: u32 = 2;
+const OBJ_DC: u32 = 3;
+const OBJ_PAL: u32 = 5;
+const OBJ_FONT: u32 = 6;
+const OBJ_BITMAP: u32 = 7;
+const OBJ_MEMDC: u32 = 10;
+
+// Wine: dlls/gdi32/objects.c GetCurrentObject (an unknown DC or type: NULL)
+#[win32_derive::dllexport]
+pub fn GetCurrentObject(_ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
+    let state = &mut *gdi32::lock();
+    let Some(dc) = state.dcs.get(hdc) else {
+        return HGDIOBJ::null();
+    };
+    match type_ {
+        OBJ_FONT => {
+            let font = dc.font;
+            if font.is_null() {
+                stock_font(state, SYSTEM_FONT)
+            } else {
+                font
+            }
+        }
+        OBJ_BITMAP => dc.bitmap.0,
+        OBJ_PEN => dc.pen.0,
+        _ => {
+            crate::faked::faked!("gdi32", "GetCurrentObject of a brush or palette: NULL");
+            HGDIOBJ::null()
+        }
+    }
+}
+
+// Wine: dlls/gdi32/objects.c GetObjectType (an unknown handle: 0, ERROR_INVALID_HANDLE)
+#[win32_derive::dllexport]
+pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
+    let state = gdi32::lock();
+    if let Some(dc) = state.dcs.get(h) {
+        return if dc.hwnd == 0 { OBJ_MEMDC } else { OBJ_DC };
+    }
+    match state.objects.get(h) {
+        Some(Object::Pen(_)) => OBJ_PEN,
+        Some(Object::Brush(_)) => OBJ_BRUSH,
+        Some(Object::Palette(_)) => OBJ_PAL,
+        Some(Object::Font(_)) => OBJ_FONT,
+        Some(Object::Bitmap(_)) => OBJ_BITMAP,
+        None => {
+            crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+            0
+        }
+    }
+}
+
 // --- enumeration -----------------------------------------------------------------------------
 
 const TRUETYPE_FONTTYPE: u32 = 4;
@@ -2050,5 +2282,49 @@ mod tests {
             1
         );
         ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+    }
+
+    /// GetOutlineTextMetrics: the size needed, the struct and its names (W only into a buffer
+    /// that fits, A's first bytes into a smaller one); GetCurrentObject and GetObjectType.
+    #[test]
+    fn outline_metrics_and_objects_as_wine() {
+        let mut ctx = context();
+        let hdc = dc_with(&mut ctx, dib(32, 4, 4, false), -16);
+        let need = GetOutlineTextMetricsW(&mut ctx, hdc, 0, 0);
+        assert!(need as usize > OTM_W_SIZE);
+        guest::bytes_mut(&mut ctx.memory, OUT, need as usize)
+            .unwrap()
+            .fill(0xcc);
+        assert_eq!(GetOutlineTextMetricsW(&mut ctx, hdc, need - 1, OUT), need);
+        assert_eq!(
+            ctx.memory.read::<u32>(OUT),
+            0xcccc_cccc,
+            "nothing written into a short buffer"
+        );
+        assert_eq!(GetOutlineTextMetricsW(&mut ctx, hdc, need, OUT), need);
+        assert_eq!(ctx.memory.read::<u32>(OUT), need);
+        assert_eq!(ctx.memory.read::<u32>(OUT + 4), 19, "tmHeight");
+        assert_eq!(ctx.memory.read::<u32>(OUT + 96), 2048, "otmEMSquare");
+        let family = ctx.memory.read::<u32>(OUT + 200);
+        let name: Vec<u16> = read_w(&ctx.memory, OUT + family, 6)
+            .into_iter()
+            .map(|c| c as u16)
+            .collect();
+        assert_eq!(String::from_utf16_lossy(&name), "Tahoma");
+        let need_a = GetOutlineTextMetricsA(&mut ctx, hdc, 0, 0);
+        assert!(need_a as usize > OTM_A_SIZE);
+        assert_eq!(GetOutlineTextMetricsA(&mut ctx, hdc, 100, OUT), 100);
+        assert_eq!(ctx.memory.read::<u32>(OUT), 100);
+        assert_eq!(GetOutlineTextMetricsA(&mut ctx, hdc, need_a, OUT), need_a);
+        assert_eq!(ctx.memory.read::<u32>(OUT + 92), 2048, "otmEMSquare (A)");
+
+        let font = GetCurrentObject(&mut ctx, hdc, OBJ_FONT);
+        assert_eq!(GetObjectType(&mut ctx, font), OBJ_FONT);
+        assert_eq!(GetObjectType(&mut ctx, hdc), OBJ_MEMDC);
+        assert_eq!(GetObjectType(&mut ctx, HGDIOBJ::from_raw(0xdead)), 0);
+        let plain = gdi32::lock().new_memory_dc(dib(32, 4, 4, false));
+        let system = GetCurrentObject(&mut ctx, plain, OBJ_FONT);
+        let stock = gdi32::GetStockObject(&mut ctx, Ok(gdi32::GetStockObjectArg::SYSTEM_FONT));
+        assert_eq!(system, stock, "a DC's default font is SYSTEM_FONT");
     }
 }

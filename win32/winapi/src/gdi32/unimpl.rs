@@ -32,11 +32,6 @@ pub fn GetCharABCWidthsA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32)
 }
 
 #[win32_derive::dllexport]
-pub fn GetCurrentObject(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("gdi32!GetCurrentObject", 0x0u32, a0, a1)
-}
-
-#[win32_derive::dllexport]
 pub fn GetDIBits(
     _ctx: &mut Context,
     a0: u32,

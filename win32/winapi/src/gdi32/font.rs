@@ -1024,6 +1024,11 @@ impl Realized {
         self.data.get_or_init(|| font_file(self.face)).clone()
     }
 
+    /// Font units to pixels at this size (FreeType's FT_MulFix by em_scale: Wine's SCALE_X/Y).
+    pub fn scale_units(&self, v: i64) -> i64 {
+        self.scale(v)
+    }
+
     fn scale(&self, v: i64) -> i64 {
         mul_fix(v, self.em_scale)
     }
