@@ -632,20 +632,30 @@ pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
     if super::wnd::class_windows() {
         return super::wnd::register_class(ctx, lpWndClass.addr, true);
     }
-    let wndclass = lpWndClass.read(&ctx.memory).unwrap();
+    // Wine: dlls/user32/class.c RegisterClassW reads *wc (a bad pointer faults:
+    // guest::bad_pointer).
+    let Some(wndclass) = lpWndClass.read(&ctx.memory) else {
+        crate::guest::bad_pointer("RegisterClass", lpWndClass.addr);
+        return 0;
+    };
     let background = if wndclass.hbrBackground.is_null() {
         None
     } else if wndclass.hbrBackground.to_raw() < 32 {
         let color = COLOR::from_abi(wndclass.hbrBackground.to_raw());
         Some(Brush(color.to_colorref()))
     } else {
-        Some(
-            gdi32::lock()
-                .objects
-                .get(wndclass.hbrBackground)
-                .unwrap()
-                .unwrap_brush(),
-        )
+        // Wine keeps hbrBackground as given (win32u class.c): a handle that isn't a brush
+        // erases nothing (NtGdiFillRgn with it fails), so no background here.
+        match gdi32::lock().objects.get(wndclass.hbrBackground) {
+            Some(gdi32::Object::Brush(brush)) => Some(brush.clone()),
+            _ => {
+                log::warn!(
+                    "RegisterClass: hbrBackground {:?} isn't a brush: no background",
+                    wndclass.hbrBackground
+                );
+                None
+            }
+        }
     };
     state().register_class(WndClass {
         wndproc: ctx.indirect32(wndclass.lpfnWndProc),
@@ -665,6 +675,12 @@ pub struct PAINTSTRUCT {
 
 #[win32_derive::dllexport]
 pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> HDC {
+    // Wine: dlls/win32u/dce.c NtUserBeginPaint stores *ps (a bad pointer faults:
+    // guest::bad_pointer); checked before anything is painted.
+    if !lpPaint.valid(&ctx.memory) {
+        crate::guest::bad_pointer("BeginPaint", lpPaint.addr);
+        return HDC::null();
+    }
     let window = state().window.borrow();
     let mut window = window.as_ref().unwrap().borrow_mut();
 
@@ -686,25 +702,29 @@ pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> H
     drop(window);
 
     let hdc = GetDC(ctx, hWnd);
-    lpPaint
-        .write(
-            &mut ctx.memory,
-            PAINTSTRUCT {
-                hdc,
-                fErase: wndclass.background.is_none() as u32,
-                rcPaint,
-                reserved: [0; 10],
-            },
-        )
-        .unwrap();
+    let paint = PAINTSTRUCT {
+        hdc,
+        fErase: wndclass.background.is_none() as u32,
+        rcPaint,
+        reserved: [0; 10],
+    };
+    let _ = lpPaint.write(&mut ctx.memory, paint); // (valid: checked above)
     hdc
 }
 
 #[win32_derive::dllexport]
 pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bool {
+    // Wine: dlls/win32u/dce.c NtUserEndPaint: NULL is FALSE; it reads ps->hdc (a bad pointer
+    // faults: guest::bad_pointer).
+    if lpPaint.addr == 0 {
+        return false;
+    }
+    let Some(paint) = lpPaint.read(&ctx.memory) else {
+        crate::guest::bad_pointer("EndPaint", lpPaint.addr);
+        return false;
+    };
     let window = state().window.borrow();
     let mut window = window.as_ref().unwrap().borrow_mut();
-    let paint = lpPaint.read(&ctx.memory).unwrap();
     gdi32::lock().release_dc(paint.hdc);
     window.dirty = false;
     window.flush(ctx);
@@ -957,10 +977,25 @@ pub fn MapWindowPoints(
     let to = window_origin(hWndTo);
     let delta = from.sub(to);
 
+    // Wine: dlls/user32/win.c MapWindowPoints updates each of the points (a bad pointer faults:
+    // guest::bad_pointer, which MSDN's failure value 0 reports). The whole array is checked
+    // first, so a failed call changes none.
+    let len = (cPoints as usize).checked_mul(std::mem::size_of::<POINT>());
+    if cPoints != 0
+        && (lpPoints.addr < 0x1000
+            || len
+                .and_then(|n| crate::guest::bytes(&ctx.memory, lpPoints.addr, n))
+                .is_none())
+    {
+        crate::guest::bad_pointer("MapWindowPoints", lpPoints.addr);
+        return 0;
+    }
     let mut points = lpPoints;
     for _ in 0..cPoints {
-        let point = points.read(&ctx.memory).unwrap();
-        points.write(&mut ctx.memory, point.add(delta)).unwrap();
+        // (Valid: checked above.)
+        if let Some(point) = points.read(&ctx.memory) {
+            let _ = points.write(&mut ctx.memory, point.add(delta));
+        }
         points.advance();
     }
 

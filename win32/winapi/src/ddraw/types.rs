@@ -13,6 +13,9 @@ pub enum DD {
     ERR_INVALIDPARAMS = 0x80070057,
     ERR_UNSUPPORTED = 0x80004001,
     ERR_GENERIC = 0x80004005,
+    /// A method called on an object winapi doesn't know (a released one: Windows and Wine
+    /// would use freed memory).
+    ERR_INVALIDOBJECT = 0x887600a2,
     ERR_CANNOTATTACHSURFACE = 0x8876000a,
     ERR_NOCOLORKEY = 0x887600d4,
     ERR_NOTFOUND = 0x887600ff,

@@ -22,14 +22,25 @@ impl<T> Ptr<T> {
     }
 }
 
+impl<T> Ptr<T> {
+    /// Whether a whole T at the address is guest memory outside the null page: what `read` and
+    /// `write` need (memory never shrinks, so a check up front holds for a later write).
+    pub fn valid(&self, memory: &Memory) -> bool {
+        self.addr >= 0x1000
+            && crate::guest::bytes(memory, self.addr, std::mem::size_of::<T>()).is_some()
+    }
+}
+
 impl<T: zerocopy::FromBytes> Ptr<T> {
+    /// The T at the address; None (logged) in the null page or past the guest memory, where
+    /// Windows would raise an access violation (callers fail the call: `guest::bad_pointer`).
     pub fn read(&self, memory: &Memory) -> Option<T> {
         if self.addr < 0x1000 {
             memory.null_ptr(self.addr);
             return None;
         }
-        let bytes = &memory[self.addr..][..std::mem::size_of::<T>()];
-        Some(<T>::read_from_bytes(bytes).unwrap())
+        let bytes = crate::guest::bytes(memory, self.addr, std::mem::size_of::<T>())?;
+        <T>::read_from_bytes(bytes).ok()
     }
 }
 
@@ -40,14 +51,15 @@ impl<T: zerocopy::FromBytes + zerocopy::Immutable + zerocopy::KnownLayout> Ptr<T
 }
 
 impl<T: zerocopy::IntoBytes + zerocopy::Immutable> Ptr<T> {
+    /// Store the T at the address; None (nothing written) in the null page or past the guest
+    /// memory, as `read`.
     pub fn write(&self, memory: &mut Memory, value: T) -> Option<()> {
         if self.addr < 0x1000 {
             memory.null_ptr(self.addr);
             return None;
         }
-        let bytes = &mut memory[self.addr..][..std::mem::size_of::<T>()];
-        value.write_to(bytes).unwrap();
-        Some(())
+        let bytes = crate::guest::bytes_mut(memory, self.addr, std::mem::size_of::<T>())?;
+        value.write_to(bytes).ok()
     }
 }
 

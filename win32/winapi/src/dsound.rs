@@ -1540,9 +1540,15 @@ pub mod IDirectSound {
         pUnkOuter: u32,
     ) -> u32 {
         assert_eq!(pUnkOuter, 0);
-        let mut desc = <DSBUFFERDESC>::read_from_prefix(&ctx.memory[lpcDSBufferDesc..])
-            .unwrap()
-            .0;
+        // Wine: DirectSoundDevice_CreateSoundBuffer: a NULL dsbd is DSERR_INVALIDPARAM; a bad one
+        // faults (guest::bad_pointer: DSERR_INVALIDPARAM too).
+        let Some(mut desc) = crate::Ptr::<DSBUFFERDESC>::new(lpcDSBufferDesc).read(&ctx.memory)
+        else {
+            if lpcDSBufferDesc != 0 {
+                crate::guest::bad_pointer("IDirectSound::CreateSoundBuffer", lpcDSBufferDesc);
+            }
+            return DSERR_INVALIDPARAM;
+        };
         if lplpDirectSoundBuffer != 0 {
             ctx.memory.write::<u32>(lplpDirectSoundBuffer, 0);
         }
@@ -1576,12 +1582,22 @@ pub mod IDirectSound {
             return DSERR_INVALIDPARAM;
         }
 
+        // The format is read before the buffer object exists, so a bad pointer leaves none.
+        // Wine reads *dsbd->lpwfxFormat (a bad pointer faults: guest::bad_pointer,
+        // DSERR_INVALIDPARAM).
+        let wave = if desc.lpwfxFormat != 0 {
+            let Some(fmt) = crate::Ptr::<WAVEFORMATEX>::new(desc.lpwfxFormat).read(&ctx.memory)
+            else {
+                crate::guest::bad_pointer("IDirectSound::CreateSoundBuffer", desc.lpwfxFormat);
+                return DSERR_INVALIDPARAM;
+            };
+            Some(fmt)
+        } else {
+            None
+        };
         let addr = IDirectSoundBuffer::new(ctx);
 
-        let format = if desc.lpwfxFormat != 0 {
-            let fmt = <WAVEFORMATEX>::read_from_prefix(&ctx.memory[desc.lpwfxFormat..])
-                .unwrap()
-                .0;
+        let format = if let Some(fmt) = wave {
             if fmt.wFormatTag != WAVE_FORMAT_PCM {
                 let tag = fmt.wFormatTag; // packed: copy before formatting
                 log::warn!("dsound: non-PCM format {tag}");
@@ -2390,9 +2406,15 @@ pub mod IDirectSoundBuffer {
 
     #[win32_derive::dllexport]
     pub fn SetFormat(ctx: &mut Context, this: u32, pcfxFormat: u32) -> u32 {
-        let fmt = <WAVEFORMATEX>::read_from_prefix(&ctx.memory[pcfxFormat..])
-            .unwrap()
-            .0;
+        // Wine: dlls/dsound/primary.c PrimaryBufferImpl_SetFormat -> primarybuffer_SetFormat: a
+        // NULL format is DSERR_INVALIDPARAM; a bad one faults (guest::bad_pointer,
+        // DSERR_INVALIDPARAM).
+        let Some(fmt) = crate::Ptr::<WAVEFORMATEX>::new(pcfxFormat).read(&ctx.memory) else {
+            if pcfxFormat != 0 {
+                crate::guest::bad_pointer("IDirectSoundBuffer::SetFormat", pcfxFormat);
+            }
+            return DSERR_INVALIDPARAM;
+        };
         let mut state = lock();
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;

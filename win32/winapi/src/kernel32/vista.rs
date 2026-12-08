@@ -557,10 +557,14 @@ pub fn GetTempPathA(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32
     if (nBufferLength as usize) < s.len() + 1 {
         return s.len() as u32 + 1;
     }
-    let mut z = s.to_vec();
-    z.push(0);
-    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &z) {
-        set_last_error(ERROR_INVALID_PARAMETER);
+    // Wine: dlls/kernelbase/file.c copy_filename_WtoA stores the string only into a non-NULL
+    // buffer (NULL gets the size needed); the store isn't under __TRY, so a bad buffer faults
+    // there: guest::bad_pointer (ERROR_NOACCESS), 0.
+    if lpBuffer == 0 {
+        return (s.len() as u32).saturating_add(1);
+    }
+    if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer, s) {
+        crate::guest::bad_pointer("GetTempPathA", lpBuffer);
         return 0;
     }
     s.len() as u32

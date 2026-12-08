@@ -378,8 +378,13 @@ pub fn GetLogicalDriveStringsA(ctx: &mut Context, nBufferLength: u32, lpBuffer: 
         return out.len() as u32 + 1;
     }
     out.push(0);
-    ctx.memory.bytes[lpBuffer as usize..lpBuffer as usize + out.len()].copy_from_slice(&out);
-    out.len() as u32 - 1
+    // Wine: dlls/kernelbase/volume.c GetLogicalDriveStringsW stores the list (a bad pointer
+    // faults: guest::bad_pointer, 0 as its failure).
+    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &out) {
+        crate::guest::bad_pointer("GetLogicalDriveStringsA", lpBuffer);
+        return 0;
+    }
+    out.len().saturating_sub(1) as u32
 }
 
 /// Volume label, serial number, longest file name component, flags and file system: the
@@ -910,8 +915,12 @@ pub fn GetPrivateProfileStringA(
         }
     });
     let n = value.len().min(nSize as usize - 1);
-    ctx.memory[lpReturnedString..][..n].copy_from_slice(&value.as_bytes()[..n]);
-    ctx.memory.write::<u8>(lpReturnedString + n as u32, 0);
+    // Wine: dlls/kernel32/profile.c GetPrivateProfileStringA stores the string (a bad pointer
+    // faults: guest::bad_pointer, 0).
+    if !crate::guest::write_cstr(&mut ctx.memory, lpReturnedString, &value.as_bytes()[..n]) {
+        crate::guest::bad_pointer("GetPrivateProfileStringA", lpReturnedString);
+        return 0;
+    }
     n as u32
 }
 

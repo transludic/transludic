@@ -113,10 +113,16 @@ pub mod IDirectDraw7 {
         lplpDDSurface: u32,
         _pUnkOuter: u32,
     ) -> DD {
+        // Wine: dlls/ddraw/ddraw.c ddraw7_CreateSurface: a NULL descriptor is
+        // DDERR_INVALIDPARAMS (a bad one faults: guest::bad_pointer, DDERR_INVALIDPARAMS too).
+        let Some(desc) = crate::Ptr::<DDSURFACEDESC2>::new(lpDDSurfaceDesc2).read(&ctx.memory)
+        else {
+            if lpDDSurfaceDesc2 != 0 {
+                crate::guest::bad_pointer("IDirectDraw7::CreateSurface", lpDDSurfaceDesc2);
+            }
+            return DD::ERR_INVALIDPARAMS;
+        };
         let mut ddraw = state().get_ddraw(this);
-        let desc = <DDSURFACEDESC2>::read_from_prefix(&ctx.memory[lpDDSurfaceDesc2..])
-            .unwrap()
-            .0;
 
         let surface = ddraw.create_surface(&desc, &mut || IDirectDrawSurface7::new(ctx));
         ctx.memory.write(lplpDDSurface, surface.borrow().addr);
@@ -356,6 +362,13 @@ pub mod IDirectDraw7 {
     }
 }
 
+/// A method called with a `this` that isn't a live surface: the guest called through a
+/// released object (Windows and Wine would use freed memory): DDERR_INVALIDOBJECT, not a panic.
+fn unknown_surface(method: &str, this: u32) -> DD {
+    log::warn!("IDirectDrawSurface7::{method}({this:#x}): not a live surface: DDERR_INVALIDOBJECT");
+    DD::ERR_INVALIDOBJECT
+}
+
 pub mod IDirectDrawSurface7 {
     use super::*;
 
@@ -540,6 +553,7 @@ pub mod IDirectDrawSurface7 {
         todo!()
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_Flip
     #[win32_derive::dllexport]
     pub fn Flip(
         ctx: &mut Context,
@@ -549,8 +563,10 @@ pub mod IDirectDrawSurface7 {
     ) -> DD {
         {
             let surfaces = state().surf.borrow_mut();
-            let mut surface = surfaces.get(&this).unwrap().borrow_mut();
-            surface.flip(&mut ctx.memory);
+            let Some(surface) = surfaces.get(&this) else {
+                return unknown_surface("Flip", this);
+            };
+            surface.borrow_mut().flip(&mut ctx.memory);
         }
         // A frame flip is the one thing a game does every frame no matter what
         // it's doing, so it's where we keep the audio mixer fed.
@@ -629,9 +645,17 @@ pub mod IDirectDrawSurface7 {
         todo!()
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_GetPixelFormat
     #[win32_derive::dllexport]
     pub fn GetPixelFormat(ctx: &mut Context, _this: u32, _lpDDPixelFormat: u32) -> DD {
-        let bpp = state().surf.borrow()[&_this].borrow().bytes_per_pixel * 8;
+        let Some(bpp) = state()
+            .surf
+            .borrow()
+            .get(&_this)
+            .map(|s| s.borrow().bytes_per_pixel.saturating_mul(8))
+        else {
+            return unknown_surface("GetPixelFormat", _this);
+        };
         ctx.memory
             .write(_lpDDPixelFormat, crate::ddraw::pixel_format(bpp));
         DD::OK
@@ -639,10 +663,26 @@ pub mod IDirectDrawSurface7 {
 
     #[win32_derive::dllexport]
     pub fn GetSurfaceDesc(ctx: &mut Context, this: u32, lpDDSurfaceDesc2: u32) -> DD {
-        let surfaces = state().surf.borrow_mut();
-        let surface = surfaces.get(&this).unwrap().borrow();
+        // Wine: dlls/ddraw/surface.c ddraw_surface7_GetSurfaceDesc: NULL, or a dwSize other than
+        // sizeof(DDSURFACEDESC2), is DDERR_INVALIDPARAMS (a bad pointer faults:
+        // guest::bad_pointer, DDERR_INVALIDPARAMS too).
+        if lpDDSurfaceDesc2 == 0 {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        let ptr = crate::Ptr::<DDSURFACEDESC2>::new(lpDDSurfaceDesc2);
+        if !ptr.valid(&ctx.memory) {
+            crate::guest::bad_pointer("IDirectDrawSurface7::GetSurfaceDesc", lpDDSurfaceDesc2);
+            return DD::ERR_INVALIDPARAMS;
+        }
         let size = ctx.memory.read::<u32>(lpDDSurfaceDesc2);
-        assert_eq!(size, std::mem::size_of::<DDSURFACEDESC2>() as u32);
+        if size != std::mem::size_of::<DDSURFACEDESC2>() as u32 {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        let surfaces = state().surf.borrow_mut();
+        let Some(surface) = surfaces.get(&this) else {
+            return unknown_surface("GetSurfaceDesc", this);
+        };
+        let surface = surface.borrow();
         ctx.memory.write(
             lpDDSurfaceDesc2,
             DDSURFACEDESC2 {
@@ -667,6 +707,7 @@ pub mod IDirectDrawSurface7 {
         DD::OK // our surfaces are never lost
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_Lock
     #[win32_derive::dllexport]
     pub fn Lock(
         ctx: &mut Context,
@@ -677,7 +718,10 @@ pub mod IDirectDrawSurface7 {
         _hEvent: u32,
     ) -> DD {
         let surfaces = state().surf.borrow_mut();
-        let mut surface = surfaces.get(&_this).unwrap().borrow_mut();
+        let Some(surface) = surfaces.get(&_this) else {
+            return unknown_surface("Lock", _this);
+        };
+        let mut surface = surface.borrow_mut();
 
         // With a rect, the pointer is to its top left pixel.
         let pitch = surface.width * surface.bytes_per_pixel;
@@ -734,10 +778,14 @@ pub mod IDirectDrawSurface7 {
         todo!()
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_Unlock
     #[win32_derive::dllexport]
     pub fn Unlock(ctx: &mut Context, _this: u32, _lpSurfaceData: u32) -> DD {
         let surfaces = state().surf.borrow_mut();
-        let mut surface = surfaces.get(&_this).unwrap().borrow_mut();
+        let Some(surface) = surfaces.get(&_this) else {
+            return unknown_surface("Unlock", _this);
+        };
+        let mut surface = surface.borrow_mut();
         // unlock presents window-backed surfaces itself.
         surface.unlock(&mut ctx.memory);
         DD::OK

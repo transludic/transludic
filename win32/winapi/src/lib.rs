@@ -385,6 +385,8 @@ pub mod stub_kind {
 }
 
 #[cfg(test)]
+mod bad_input_tests;
+#[cfg(test)]
 mod export_kinds_tests {
     /// Every `#[win32_derive::dllexport]` function is in EXPORT_KINDS (and so in BUILTIN_TABLE
     /// and GetProcAddress's view). Issue 171: a comment between the attribute and `pub fn` hid

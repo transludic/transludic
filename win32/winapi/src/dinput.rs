@@ -385,7 +385,14 @@ pub mod IDirectInput {
         lplpDirectInputDevice: u32,
         _pUnkOuter: u32,
     ) -> u32 {
-        let guid = crate::Ptr::<GUID>::new(lpGUID).read(&ctx.memory).unwrap();
+        // Wine: dlls/dinput/dinput.c dinput7_CreateDeviceEx/dinput8_CreateDevice: a NULL guid is
+        // E_POINTER; a bad one faults (guest::bad_pointer: E_POINTER here too).
+        let Some(guid) = crate::Ptr::<GUID>::new(lpGUID).read(&ctx.memory) else {
+            if lpGUID != 0 {
+                crate::guest::bad_pointer("CreateDevice", lpGUID);
+            }
+            return 0x80004003; // E_POINTER
+        };
         let kind = if guid == GUID_SysKeyboard {
             DeviceKind::Keyboard
         } else if guid == GUID_SysMouse {

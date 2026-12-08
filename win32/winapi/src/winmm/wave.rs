@@ -190,8 +190,30 @@ fn thread_proc(
             let Ok(addr) = crate::gil::blocking(|| receiver.recv()) else {
                 return;
             };
-            let header = <WAVEHDR>::ref_from_prefix(&ctx.memory[addr..]).unwrap().0;
-            let buf = &ctx.memory[header.lpData..][..header.dwBufferLength as usize];
+            // (waveOutWrite checked the header is guest memory; a WAVEHDR needn't be aligned, so
+            // it is copied out rather than referenced.)
+            let Some(header) = crate::Ptr::<WAVEHDR>::new(addr).read(&ctx.memory) else {
+                continue;
+            };
+            // The samples: a block whose lpData/dwBufferLength run off the guest memory plays
+            // nothing but is still marked done, so a program waiting for it goes on (Wine's
+            // mixer would fault reading it, in its own thread).
+            let buf = match crate::guest::bytes(
+                &ctx.memory,
+                header.lpData,
+                header.dwBufferLength as usize,
+            ) {
+                Some(buf) => buf,
+                None => {
+                    log::warn!(
+                        "waveOutWrite block {addr:#x}: data {:#x}+{:#x} isn't guest memory: played as nothing",
+                        header.lpData,
+                        header.dwBufferLength
+                    );
+                    &[]
+                }
+            };
+            let block_len = buf.len() as u32;
             if bits == 8 {
                 // Unsigned 8-bit samples as the signed 16-bit ones the stream takes (Wine's
                 // mapper converts too: msacm32's PCM converter, cvtU8S16 in pcmconverter.c).
@@ -207,10 +229,10 @@ fn thread_proc(
             } else {
                 stream.put_data(buf);
             }
-            total_pending += header.dwBufferLength;
+            total_pending = total_pending.wrapping_add(block_len);
             queued_blocks.push_back(QueuedBlock {
                 addr,
-                len: header.dwBufferLength,
+                len: block_len,
             });
         }
 
@@ -222,10 +244,11 @@ fn thread_proc(
                 total_pending -= len;
                 queued_blocks.pop_front();
 
-                let header = <WAVEHDR>::mut_from_prefix(&mut ctx.memory[addr..])
-                    .unwrap()
-                    .0;
-                header.dwFlags.insert(WHDR::DONE);
+                let ptr = crate::Ptr::<WAVEHDR>::new(addr);
+                if let Some(mut header) = ptr.read(&ctx.memory) {
+                    header.dwFlags.insert(WHDR::DONE);
+                    let _ = ptr.write(&mut ctx.memory, header);
+                }
 
                 let hwo = 1u32; // (the only handle waveOutOpen gives)
                 notify.send(ctx, hwo, MM_WOM::DONE as u32, addr);
@@ -272,9 +295,11 @@ pub fn waveOutOpen(
     if uDeviceID != 0 && uDeviceID != WAVE_MAPPER {
         return fail(ctx, MMSYSERR_BADDEVICEID);
     }
-    let fmt = <WAVEFORMATEX>::read_from_prefix(&ctx.memory[pwfx..])
-        .unwrap()
-        .0;
+    // Wine reads *lpFormat (a bad pointer faults: guest::bad_pointer, MMSYSERR_INVALPARAM).
+    let Some(fmt) = crate::Ptr::<WAVEFORMATEX>::new(pwfx).read(&ctx.memory) else {
+        crate::guest::bad_pointer("waveOutOpen", pwfx);
+        return fail(ctx, MMSYSERR_INVALPARAM);
+    };
     if fmt.wFormatTag != WAVE_FORMAT_PCM {
         // Wine's mapper finds an ACM codec for some (ADPCM...); there are none here.
         crate::faked::faked!("winmm", "waveOutOpen: a non-PCM format: WAVERR_BADFORMAT");
@@ -372,10 +397,15 @@ pub fn waveOutPrepareHeader(ctx: &mut Context, _hwo: u32, pwh: u32, cbwh: u32) -
     if pwh == 0 || cbwh < std::mem::size_of::<WAVEHDR>() as u32 {
         return MMSYSERR_INVALPARAM;
     }
-    let header = <WAVEHDR>::mut_from_prefix(&mut ctx.memory[pwh..])
-        .unwrap()
-        .0;
+    // Wine updates header->dwFlags (a bad pointer faults: guest::bad_pointer,
+    // MMSYSERR_INVALPARAM). A WAVEHDR needn't be aligned: copied, not referenced.
+    let ptr = crate::Ptr::<WAVEHDR>::new(pwh);
+    let Some(mut header) = ptr.read(&ctx.memory) else {
+        crate::guest::bad_pointer("waveOutPrepareHeader", pwh);
+        return MMSYSERR_INVALPARAM;
+    };
     header.dwFlags.remove(WHDR::DONE);
+    let _ = ptr.write(&mut ctx.memory, header);
     MMSYSERR_NOERROR
 }
 
@@ -389,6 +419,12 @@ pub fn waveOutWrite(_ctx: &mut Context, _hwo: u32, pwh: u32, cbwh: u32) -> u32 {
     // Wine: dlls/winmm/waveform.c waveOutWrite/WOD_PushData (MMSYSERR_INVALHANDLE without an
     // open device); the header size as waveOutPrepareHeader checks it.
     if pwh == 0 || cbwh < std::mem::size_of::<WAVEHDR>() as u32 {
+        return MMSYSERR_INVALPARAM;
+    }
+    // The mixer thread reads the header later: a bad pointer fails here (Wine faults reading
+    // it: guest::bad_pointer, MMSYSERR_INVALPARAM).
+    if !crate::Ptr::<WAVEHDR>::new(pwh).valid(&_ctx.memory) {
+        crate::guest::bad_pointer("waveOutWrite", pwh);
         return MMSYSERR_INVALPARAM;
     }
     let mut state = state();

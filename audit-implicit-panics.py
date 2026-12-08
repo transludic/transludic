@@ -21,6 +21,11 @@ Usage: audit-implicit-panics.py <clippy.json>... [--crate <path>] [--entry <rege
   --top          how many findings to print (default 40)
   --accept       rewrite the accepted file with the current findings (keeping '# why' comments);
                  only after looking at each new one
+  --shrink       rewrite the accepted file without the keys no finding has any more and with
+                 lower counts where fewer remain; it never adds a key or raises a count (the
+                 burn-down's step after a fix; other lines and their '# why' stay as they are)
+  --keys         write each finding's key, site (file:line), category and tier there, one per
+                 line, tab-separated (audit-panic-tiers.py reads it)
 
 Findings, by category (how they panic):
   clamp       x.clamp(lo, hi) with a bound that isn't a literal: panics when lo > hi (heuristic
@@ -468,6 +473,8 @@ def main():
     ap.add_argument("--report")
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--accept", action="store_true")
+    ap.add_argument("--keys")
+    ap.add_argument("--shrink", action="store_true")
     a = ap.parse_args()
     crate = a.crate.strip("/")
     name = crate.rsplit("/", 1)[-1]
@@ -598,6 +605,10 @@ def main():
     for x in findings:
         x["key"] = f'{x["file"]}::{x["fn"]}::{x["key_cat"]}::{norm_code(x["code"])}'
     counts = collections.Counter(x["key"] for x in findings)
+    if a.keys:
+        with open(a.keys, "w") as out:
+            for x in findings:
+                out.write(f'{x["key"]}\t{prefix}{x["file"]}:{x["line"]}\t{x["cat"]}\tt{x["tier"]}\n')
 
     by_cat = collections.Counter(x["cat"] for x in findings)
     by_tier = collections.Counter(x["tier"] for x in findings)
@@ -616,6 +627,29 @@ def main():
                 out.write(fmt(x) + "\n")
 
     acc = load_accepted(a.accepted)
+    if a.shrink:
+        out, dropped, lowered = [], 0, 0
+        with open(a.accepted) as f:
+            for line in f:
+                if line.lstrip().startswith("#") or not line.strip():
+                    out.append(line)
+                    continue
+                key, _, rest = line.rstrip("\n").partition(" ")
+                n = acc.get(key, (1, ""))[0]
+                have = counts.get(key, 0)
+                if have == 0:
+                    dropped += 1
+                    continue
+                if have < n:
+                    lowered += 1
+                    count, _, tail = rest.strip().partition(" ")
+                    line = f"{key} {have}" + (f" {tail}" if tail else "") + "\n"
+                out.append(line)
+        with open(a.accepted, "w") as f:
+            f.writelines(out)
+        print(head)
+        print(f"audit-implicit-panics: shrank {a.accepted}: {dropped} keys dropped, {lowered} counts lowered")
+        return 0
     if a.accept:
         with open(a.accepted, "w") as out:
             out.write(f"# Implicit panics in {name}, accepted (audit-implicit-panics.py): one key and its count\n"

@@ -81,8 +81,11 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
     if (size as usize) < name.len() + 1 {
         return false;
     }
-    ctx.memory[lpBuffer.addr..][..name.len()].copy_from_slice(name);
-    ctx.memory.write::<u8>(lpBuffer.addr + name.len() as u32, 0);
+    // Wine: dlls/kernel32/computername.c GetComputerNameA stores the string (a bad pointer faults: guest::bad_pointer).
+    if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer.addr, name) {
+        crate::guest::bad_pointer("GetComputerNameA", lpBuffer.addr);
+        return false;
+    }
     nSize.write(&mut ctx.memory, name.len() as u32);
     true
 }
@@ -143,7 +146,11 @@ pub fn GetStartupInfoA(ctx: &mut Context, lpStartupInfo: Ptr<STARTUPINFOA>) {
         cb: std::mem::size_of::<STARTUPINFOA>() as u32,
         ..Default::default()
     };
-    lpStartupInfo.write(&mut ctx.memory, info).unwrap();
+    // Wine: dlls/kernelbase/process.c GetStartupInfoW stores *info (a bad pointer faults:
+    // guest::bad_pointer; the function returns nothing).
+    if lpStartupInfo.write(&mut ctx.memory, info).is_none() {
+        crate::guest::bad_pointer("GetStartupInfoA", lpStartupInfo.addr);
+    }
 }
 
 #[win32_derive::dllexport]
@@ -165,7 +172,12 @@ pub struct OSVERSIONINFO {
 
 #[win32_derive::dllexport]
 pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>) -> bool {
-    let size = ctx.memory.read::<u32>(lpVersionInformation.addr);
+    // Wine: dlls/kernelbase/version.c GetVersionExA reads dwOSVersionInfoSize and stores the
+    // structure (a bad pointer faults: guest::bad_pointer).
+    let Some(size) = Ptr::<u32>::new(lpVersionInformation.addr).read(&ctx.memory) else {
+        crate::guest::bad_pointer("GetVersionExA", lpVersionInformation.addr);
+        return false;
+    };
     if size < std::mem::size_of::<OSVERSIONINFO>() as u32 {
         log::error!("GetVersionExA undersized buffer");
         return false;
@@ -176,8 +188,10 @@ pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>
         dwPlatformId: 2,   /* VER_PLATFORM_WIN32_NT */
         ..Default::default()
     };
-    lpVersionInformation.write(&mut ctx.memory, info).unwrap();
-
+    if lpVersionInformation.write(&mut ctx.memory, info).is_none() {
+        crate::guest::bad_pointer("GetVersionExA", lpVersionInformation.addr);
+        return false;
+    }
     true
 }
 
@@ -434,13 +448,32 @@ pub fn OutputDebugStringW(ctx: &mut Context, lpOutputString: Ptr<u16>) {
 
 #[win32_derive::dllexport]
 pub fn lstrcpyW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> u32 /* WSTR */ {
-    let buf = &ctx.memory[lpString2.addr..];
-    let len = buf.chunks_exact(2).position(|c| c == &[0, 0]).unwrap();
-    let src = lpString2.addr as usize;
-    let dst = lpString1.addr as usize;
-    ctx.memory
-        .bytes
-        .copy_within(src..src + len + 2, dst as usize);
+    // Wine: dlls/kernel32/virtual.c lstrcpyW: wcscpy under __TRY; a fault (a string without a
+    // terminator in memory, a destination outside it, NULL) is NULL with
+    // ERROR_INVALID_PARAMETER.
+    let fail = || {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        0
+    };
+    if lpString1.addr == 0 || lpString2.addr == 0 {
+        return fail();
+    }
+    let mem = &ctx.memory.bytes;
+    let Some(units) = mem.get(runtime::fold(lpString2.addr) as usize..) else {
+        return fail();
+    };
+    let Some(len) = units.chunks_exact(2).position(|c| c == [0, 0]) else {
+        return fail();
+    };
+    let Some(src) = units
+        .get(..len.saturating_mul(2).saturating_add(2))
+        .map(|s| s.to_vec())
+    else {
+        return fail();
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, lpString1.addr, &src) {
+        return fail();
+    }
     lpString1.addr
 }
 

@@ -63,9 +63,20 @@ pub fn GetTimeZoneInformation(ctx: &mut Context, lpTimeZoneInformation: crate::P
 {
     // TIME_ZONE_INFORMATION is 172 bytes: only the bias (UTC = local + bias, in minutes), as
     // GetLocalTime uses it; no names or daylight saving rules.
-    ctx.memory[lpTimeZoneInformation.addr..][..172].fill(0);
-    ctx.memory
-        .write::<i32>(lpTimeZoneInformation.addr, -host::wall_clock().1);
+    // Wine: dlls/kernelbase/locale.c GetTimeZoneInformation stores the structure (a bad pointer
+    // faults: guest::bad_pointer, TIME_ZONE_ID_INVALID).
+    let mut info = [0u8; 172];
+    // Bias (UTC = local + bias, in minutes) first.
+    for (d, s) in info
+        .iter_mut()
+        .zip(host::wall_clock().1.wrapping_neg().to_le_bytes())
+    {
+        *d = s;
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, lpTimeZoneInformation.addr, &info) {
+        crate::guest::bad_pointer("GetTimeZoneInformation", lpTimeZoneInformation.addr);
+        return 0xffff_ffff; // TIME_ZONE_ID_INVALID
+    }
     0 // TIME_ZONE_ID_UNKNOWN
 }
 
@@ -94,7 +105,12 @@ pub fn FileTimeToSystemTime(
     lpSystemTime: crate::Ptr<u8>,
 ) -> bool {
     // SYSTEMTIME is 16 bytes; the game only shows these values incidentally.
-    ctx.memory[lpSystemTime.addr..][..16].fill(0);
+    // Wine: dlls/kernelbase/file.c FileTimeToSystemTime stores *systime (a bad pointer faults:
+    // guest::bad_pointer).
+    if !crate::guest::write_bytes(&mut ctx.memory, lpSystemTime.addr, &[0; 16]) {
+        crate::guest::bad_pointer("FileTimeToSystemTime", lpSystemTime.addr);
+        return false;
+    }
     true
 }
 
@@ -106,13 +122,22 @@ pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr
     }
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let now = crate::idle::clock_ns() / 1_000_000; // host().time(), unless the program spins on it
-    lpPerformanceCount.write(&mut ctx.memory, now).unwrap();
+    // Wine: dlls/ntdll/time.c RtlQueryPerformanceCounter -> NtQueryPerformanceCounter stores *counter (a bad pointer faults:
+    // guest::bad_pointer).
+    if lpPerformanceCount.write(&mut ctx.memory, now).is_none() {
+        crate::guest::bad_pointer("QueryPerformanceCounter", lpPerformanceCount.addr);
+        return false;
+    }
     true
 }
 
 #[win32_derive::dllexport]
 pub fn QueryPerformanceFrequency(ctx: &mut Context, lpFrequency: crate::Ptr<u64>) -> bool {
-    lpFrequency.write(&mut ctx.memory, 1000).unwrap();
+    // Wine: dlls/ntdll/time.c RtlQueryPerformanceFrequency stores *frequency (a bad pointer faults).
+    if lpFrequency.write(&mut ctx.memory, 1000).is_none() {
+        crate::guest::bad_pointer("QueryPerformanceFrequency", lpFrequency.addr);
+        return false;
+    }
     true
 }
 
