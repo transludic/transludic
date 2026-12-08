@@ -72,8 +72,11 @@ pub fn GetEnvironmentVariableA(
     if b.len() as u32 >= nSize {
         return b.len() as u32 + 1; // the size needed, with the terminator
     }
-    ctx.memory[lpBuffer.addr..][..b.len()].copy_from_slice(b);
-    ctx.memory.write::<u8>(lpBuffer.addr + b.len() as u32, 0);
+    // Wine: dlls/kernelbase/process.c GetEnvironmentVariableA stores the string (a bad pointer faults: guest::bad_pointer).
+    if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer.addr, b) {
+        crate::guest::bad_pointer("GetEnvironmentVariableA", lpBuffer.addr);
+        return 0;
+    }
     b.len() as u32
 }
 

@@ -71,6 +71,19 @@ pub fn write_bytes(mem: &mut Memory, addr: u32, src: &[u8]) -> bool {
     }
 }
 
+/// Copy `src` and a terminating nul to guest address `addr`; false (nothing written) if they
+/// don't fit.
+pub fn write_cstr(mem: &mut Memory, addr: u32, src: &[u8]) -> bool {
+    let Some(dst) = src.len().checked_add(1).and_then(|n| bytes_mut(mem, addr, n)) else {
+        return false;
+    };
+    // (dst is one byte longer than src: the text, then the nul the chain's end leaves.)
+    for (d, s) in dst.iter_mut().zip(src.iter().chain(std::iter::once(&0))) {
+        *d = *s;
+    }
+    true
+}
+
 /// Where `addr` is in the guest memory's bytes, if `len` bytes from it fold to one range.
 fn range(addr: u32, len: usize) -> Option<usize> {
     let len32 = u32::try_from(len).ok()?;

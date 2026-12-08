@@ -507,3 +507,66 @@ fn string_copies_bad_pointers() {
     );
     assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
 }
+
+/// Strings and structures stored into a guest buffer that runs off the memory: each call fails
+/// with its failure value (lstrcpyA/lstrcatA: NULL with ERROR_INVALID_PARAMETER, as Wine's
+/// __TRY; the others ERROR_NOACCESS), where the span used to panic.
+#[test]
+fn guest_buffers_past_memory() {
+    let mut ctx = context();
+    use crate::kernel32 as k;
+    let set = |code| k::set_last_error(code);
+    set(0);
+    assert_eq!(
+        k::GetTimeZoneInformation(&mut ctx, Ptr::new(TAIL)),
+        0xffff_ffff
+    );
+    assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+    assert!(!k::FileTimeToSystemTime(
+        &mut ctx,
+        Ptr::new(0x2000),
+        Ptr::new(TAIL)
+    ));
+    assert_eq!(k::GetCurrentDirectoryA(&mut ctx, 260, Ptr::new(TAIL)), 0);
+    assert_eq!(k::GetTempPathA(&mut ctx, 260, TAIL), 0);
+    ctx.memory.write::<u32>(0x2000, 64);
+    assert!(!k::GetComputerNameA(
+        &mut ctx,
+        Ptr::new(TAIL),
+        Ptr::new(0x2000)
+    ));
+    ctx.memory.write::<u32>(0x2000, 64);
+    assert!(!crate::advapi32::GetUserNameA(
+        &mut ctx,
+        Ptr::new(TAIL),
+        Ptr::new(0x2000)
+    ));
+    ctx.memory.write::<[u8; 4]>(0x3000, *b"abc\0");
+    set(0);
+    assert_eq!(k::lstrcpyA(&mut ctx, Ptr::new(TAIL), Ptr::new(0x3000)), 0);
+    assert_eq!(last_error(&mut ctx), ERROR_INVALID_PARAMETER);
+    ctx.memory.write::<u8>(TAIL, b'x'); // "x" then the end of memory: no room for "abc"
+    assert_eq!(k::lstrcatA(&mut ctx, Ptr::new(TAIL), Ptr::new(0x3000)), 0);
+    assert_eq!(
+        k::CompareStringA(&mut ctx, 0, 0, Ptr::new(0), 1, Ptr::new(0x3000), 1),
+        0
+    );
+    assert_eq!(
+        k::CompareStringA(&mut ctx, 0, 0, Ptr::new(TAIL), 100, Ptr::new(0x3000), 1),
+        0
+    );
+    // The good cases still work.
+    assert_eq!(
+        k::lstrcpyA(&mut ctx, Ptr::new(0x2100), Ptr::new(0x3000)),
+        0x2100
+    );
+    assert_eq!(
+        k::lstrcatA(&mut ctx, Ptr::new(0x2100), Ptr::new(0x3000)),
+        0x2100
+    );
+    assert_eq!(ctx.memory.read::<[u8; 7]>(0x2100), *b"abcabc\0");
+    assert_eq!(
+        k::CompareStringA(&mut ctx, 0, 0, Ptr::new(0x2100), 3, Ptr::new(0x3000), 3),
+        2
+    );
+}

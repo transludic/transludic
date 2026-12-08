@@ -63,9 +63,20 @@ pub fn GetTimeZoneInformation(ctx: &mut Context, lpTimeZoneInformation: crate::P
 {
     // TIME_ZONE_INFORMATION is 172 bytes: only the bias (UTC = local + bias, in minutes), as
     // GetLocalTime uses it; no names or daylight saving rules.
-    ctx.memory[lpTimeZoneInformation.addr..][..172].fill(0);
-    ctx.memory
-        .write::<i32>(lpTimeZoneInformation.addr, -host::wall_clock().1);
+    // Wine: dlls/kernelbase/locale.c GetTimeZoneInformation stores the structure (a bad pointer
+    // faults: guest::bad_pointer, TIME_ZONE_ID_INVALID).
+    let mut info = [0u8; 172];
+    // Bias (UTC = local + bias, in minutes) first.
+    for (d, s) in info
+        .iter_mut()
+        .zip(host::wall_clock().1.wrapping_neg().to_le_bytes())
+    {
+        *d = s;
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, lpTimeZoneInformation.addr, &info) {
+        crate::guest::bad_pointer("GetTimeZoneInformation", lpTimeZoneInformation.addr);
+        return 0xffff_ffff; // TIME_ZONE_ID_INVALID
+    }
     0 // TIME_ZONE_ID_UNKNOWN
 }
 
@@ -94,7 +105,12 @@ pub fn FileTimeToSystemTime(
     lpSystemTime: crate::Ptr<u8>,
 ) -> bool {
     // SYSTEMTIME is 16 bytes; the game only shows these values incidentally.
-    ctx.memory[lpSystemTime.addr..][..16].fill(0);
+    // Wine: dlls/kernelbase/file.c FileTimeToSystemTime stores *systime (a bad pointer faults:
+    // guest::bad_pointer).
+    if !crate::guest::write_bytes(&mut ctx.memory, lpSystemTime.addr, &[0; 16]) {
+        crate::guest::bad_pointer("FileTimeToSystemTime", lpSystemTime.addr);
+        return false;
+    }
     true
 }
 

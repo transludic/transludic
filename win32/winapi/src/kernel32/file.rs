@@ -719,9 +719,11 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
     if (nBufferLength as usize) < bytes.len() + 1 {
         return bytes.len() as u32 + 1;
     }
-    ctx.memory[lpBuffer.addr..][..bytes.len()].copy_from_slice(bytes);
-    ctx.memory
-        .write::<u8>(lpBuffer.addr + bytes.len() as u32, 0);
+    // Wine: dlls/kernelbase/file.c GetCurrentDirectoryA stores the string (a bad pointer faults: guest::bad_pointer).
+    if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer.addr, bytes) {
+        crate::guest::bad_pointer("GetCurrentDirectoryA", lpBuffer.addr);
+        return 0;
+    }
     bytes.len() as u32
 }
 

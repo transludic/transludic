@@ -208,7 +208,12 @@ pub fn GetFileInformationByHandle(
     if lpFileInformation.addr < 0x1000 {
         return false;
     }
-    let info = &mut ctx.memory[lpFileInformation.addr..][..52];
+    // Wine: dlls/kernelbase/file.c GetFileInformationByHandle stores the structure (a bad
+    // pointer faults: guest::bad_pointer).
+    let Some(info) = crate::guest::bytes_mut(&mut ctx.memory, lpFileInformation.addr, 52) else {
+        crate::guest::bad_pointer("GetFileInformationByHandle", lpFileInformation.addr);
+        return false;
+    };
     info.fill(0);
     let mut put =
         |offset: usize, value: u32| info[offset..offset + 4].copy_from_slice(&value.to_le_bytes());

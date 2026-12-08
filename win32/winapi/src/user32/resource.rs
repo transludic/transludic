@@ -249,7 +249,11 @@ pub fn LoadStringA(
         String::from_utf8_lossy(&text)
     );
     let n = text.len().min(cchBufferMax as usize - 1);
-    ctx.memory[lpBuffer..][..n].copy_from_slice(&text[..n]);
-    ctx.memory.write::<u8>(lpBuffer + n as u32, 0);
+    // Wine: dlls/user32/resource.c LoadStringA stores the string (a bad pointer faults:
+    // guest::bad_pointer, 0).
+    if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer, &text[..n]) {
+        crate::guest::bad_pointer("LoadStringA", lpBuffer);
+        return 0;
+    }
     n as i32
 }

@@ -81,8 +81,11 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
     if (size as usize) < name.len() + 1 {
         return false;
     }
-    ctx.memory[lpBuffer.addr..][..name.len()].copy_from_slice(name);
-    ctx.memory.write::<u8>(lpBuffer.addr + name.len() as u32, 0);
+    // Wine: dlls/kernel32/computername.c GetComputerNameA stores the string (a bad pointer faults: guest::bad_pointer).
+    if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer.addr, name) {
+        crate::guest::bad_pointer("GetComputerNameA", lpBuffer.addr);
+        return false;
+    }
     nSize.write(&mut ctx.memory, name.len() as u32);
     true
 }

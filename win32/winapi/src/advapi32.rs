@@ -270,8 +270,11 @@ pub fn GetUserNameA(
     if (size as usize) < name.len() + 1 {
         return false;
     }
-    ctx.memory[lpBuffer.addr..][..name.len()].copy_from_slice(name);
-    ctx.memory.write::<u8>(lpBuffer.addr + name.len() as u32, 0);
+    // Wine: dlls/advapi32/advapi.c GetUserNameA stores the string (a bad pointer faults: guest::bad_pointer).
+    if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer.addr, name) {
+        crate::guest::bad_pointer("GetUserNameA", lpBuffer.addr);
+        return false;
+    }
     pcbBuffer.write(&mut ctx.memory, name.len() as u32 + 1);
     true
 }
@@ -427,7 +430,12 @@ pub fn RegQueryValueExA(
     if room < data.len() {
         return ERROR_MORE_DATA;
     }
-    ctx.memory[lpData..][..data.len()].copy_from_slice(&data);
+    // Wine: dlls/advapi32 RegQueryValueExA -> NtQueryValueKey, whose user-buffer check returns
+    // STATUS_ACCESS_VIOLATION: ERROR_NOACCESS (guest::bad_pointer).
+    if !crate::guest::write_bytes(&mut ctx.memory, lpData, &data) {
+        crate::guest::bad_pointer("RegQueryValueExA", lpData);
+        return crate::guest::ERROR_NOACCESS;
+    }
     0
 }
 
@@ -638,7 +646,13 @@ pub fn RegSetValueExA(
     } else {
         ctx.memory.read_str(lpValueName)
     };
-    let data = ctx.memory[lpData..][..cbData as usize].to_vec();
+    // Wine: dlls/advapi32 RegSetValueExA -> NtSetValueKey: data the process can't read is
+    // STATUS_ACCESS_VIOLATION, ERROR_NOACCESS (guest::bad_pointer).
+    let Some(data) = crate::guest::bytes(&ctx.memory, lpData, cbData as usize).map(|d| d.to_vec())
+    else {
+        crate::guest::bad_pointer("RegSetValueExA", lpData);
+        return crate::guest::ERROR_NOACCESS;
+    };
     if registry::set_value(hKey, &name, dwType, data) {
         0
     } else {

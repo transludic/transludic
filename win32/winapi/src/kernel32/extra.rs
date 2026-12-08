@@ -915,8 +915,12 @@ pub fn GetPrivateProfileStringA(
         }
     });
     let n = value.len().min(nSize as usize - 1);
-    ctx.memory[lpReturnedString..][..n].copy_from_slice(&value.as_bytes()[..n]);
-    ctx.memory.write::<u8>(lpReturnedString + n as u32, 0);
+    // Wine: dlls/kernel32/profile.c GetPrivateProfileStringA stores the string (a bad pointer
+    // faults: guest::bad_pointer, 0).
+    if !crate::guest::write_cstr(&mut ctx.memory, lpReturnedString, &value.as_bytes()[..n]) {
+        crate::guest::bad_pointer("GetPrivateProfileStringA", lpReturnedString);
+        return 0;
+    }
     n as u32
 }
 

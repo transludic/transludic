@@ -7,10 +7,8 @@ advapi32.rs::AllocateAndInitializeSid::arith::sid+2 1
 advapi32.rs::AllocateAndInitializeSid::arith::sid+8+4*i 1
 advapi32.rs::AllocateAndInitializeSid::index::subs[iasusize] 1
 advapi32.rs::GetLengthSid::arith::pSid+1 1
-advapi32.rs::GetUserNameA::arith::lpBuffer.addr+name.len()asu32 1
 advapi32.rs::GetUserNameA::arith::name.len()+1 1
 advapi32.rs::GetUserNameA::arith::name.len()asu32+1 1
-advapi32.rs::GetUserNameA::guest-mem::ctx.memory[lpBuffer.addr..][..name.len()] 1
 advapi32.rs::GetUserNameW::arith::lpBuffer.addr+2*iasu32 1
 advapi32.rs::GetUserNameW::arith::name.len()asu32+1 2
 advapi32.rs::InitializeAcl::arith::pAcl+1 1
@@ -18,8 +16,6 @@ advapi32.rs::InitializeAcl::arith::pAcl+2 1
 advapi32.rs::InitializeAcl::arith::pAcl+4 1
 advapi32.rs::InitializeAcl::arith::pAcl+6 1
 advapi32.rs::InitializeSecurityDescriptor::guest-mem::ctx.memory[pSecurityDescriptor..][..20] 1
-advapi32.rs::RegQueryValueExA::guest-mem::ctx.memory[lpData..][..data.len()] 1
-advapi32.rs::RegSetValueExA::guest-mem::ctx.memory[lpData..][..cbDataasusize] 1
 advapi32.rs::SetSecurityDescriptorDacl::arith::pSecurityDescriptor+16 1
 advapi32.rs::SetSecurityDescriptorDacl::arith::pSecurityDescriptor+2 2
 advapi32.rs::SetSecurityDescriptorGroup::arith::pSecurityDescriptor+8 1
@@ -2474,8 +2470,6 @@ kernel32/dll.rs::warn_once::unwrap::SEEN.lock().unwrap() 1
 kernel32/env.rs::GetEnvironmentStrings::slice::_ctx.memory[addr..][..2] 1
 kernel32/env.rs::GetEnvironmentStringsW::guest-mem::ctx.memory[addr..][..4] 1
 kernel32/env.rs::GetEnvironmentVariableA::arith::b.len()asu32+1 1
-kernel32/env.rs::GetEnvironmentVariableA::arith::lpBuffer.addr+b.len()asu32 1
-kernel32/env.rs::GetEnvironmentVariableA::guest-mem::ctx.memory[lpBuffer.addr..][..b.len()] 1
 kernel32/env.rs::env_get::unwrap::SET_VARS.lock().unwrap() 1
 kernel32/env.rs::env_set::unwrap::SET_VARS.lock().unwrap() 1
 kernel32/event.rs::ReleaseMutex::arith::m.count-=1 1
@@ -2494,10 +2488,7 @@ kernel32/extra.rs::GetComputerNameW::arith::name.len()asu32+1 2
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::b'A'+i 1
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::out.len()asu32+1 2
 kernel32/extra.rs::GetLogicalDrives::arith::(cd.letter-b'A') 1
-kernel32/extra.rs::GetPrivateProfileStringA::arith::lpReturnedString+nasu32 1
 kernel32/extra.rs::GetPrivateProfileStringA::arith::nSizeasusize-1 1
-kernel32/extra.rs::GetPrivateProfileStringA::guest-mem::ctx.memory[lpReturnedString..][..n] 1
-kernel32/extra.rs::GetPrivateProfileStringA::slice-api::.copy_from_slice(&value.as_bytes()[..n]) 1
 kernel32/extra.rs::GetPrivateProfileStringA::slice::value.as_bytes()[..n] 1
 kernel32/extra.rs::GetSystemInfo::arith::p+12 1
 kernel32/extra.rs::GetSystemInfo::arith::p+16 1
@@ -2548,8 +2539,6 @@ kernel32/file.rs::CloseHandle::unwrap::ECHO.lock().unwrap() 1
 kernel32/file.rs::FindNextFileA::arith::find.index+=1 1
 kernel32/file.rs::GetCurrentDirectoryA::arith::bytes.len()+1 1
 kernel32/file.rs::GetCurrentDirectoryA::arith::bytes.len()asu32+1 1
-kernel32/file.rs::GetCurrentDirectoryA::arith::lpBuffer.addr+bytes.len()asu32 1
-kernel32/file.rs::GetCurrentDirectoryA::guest-mem::ctx.memory[lpBuffer.addr..][..bytes.len()] 1
 kernel32/file.rs::ReadFile::arith::total+=n 1
 kernel32/file.rs::ReadFile::slice::buf[total..] 1
 kernel32/file.rs::WriteFile::unwrap::ECHO.lock().unwrap() 1
@@ -2583,9 +2572,7 @@ kernel32/heap.rs::heap_realloc::arith::addrasusize+n 1
 kernel32/heap.rs::heap_realloc::arith::new_addr+old_size 1
 kernel32/heap.rs::heap_realloc::guest-mem::mem[new_addr+old_size..][..(bytes-old_size)asusize] 1
 kernel32/heap.rs::kernel32::heap::explicit::panic!("unknownheaphandle{hHeap:#x}") 1
-kernel32/misc.rs::GetComputerNameA::arith::lpBuffer.addr+name.len()asu32 1
 kernel32/misc.rs::GetComputerNameA::arith::name.len()+1 1
-kernel32/misc.rs::GetComputerNameA::guest-mem::ctx.memory[lpBuffer.addr..][..name.len()] 1
 kernel32/misc.rs::find_aligned::arith::(a+GRANULARITY-1) 1
 kernel32/misc.rs::find_aligned::arith::m.addr+m.size 1
 kernel32/misc.rs::find_aligned::arith::m.addr-start 1
@@ -2693,12 +2680,6 @@ kernel32/seh.rs::seh_after_handler::explicit::panic!("handlercontinuedanoncontin
 kernel32/seh.rs::write_context::arith::at+o 2
 kernel32/state.rs::init_state::unwrap::STATE.lock().unwrap() 1
 kernel32/state.rs::mappings::unwrap::MAPPINGS.lock().unwrap() 1
-kernel32/strings.rs::lstrcatA::arith::lpString1.addr+dst_len 1
-kernel32/strings.rs::lstrcatA::arith::lpString1.addr+dst_len+bytes.len()asu32 1
-kernel32/strings.rs::lstrcatA::guest-mem::ctx.memory[lpString1.addr+dst_len..][..bytes.len()] 1
-kernel32/strings.rs::lstrcpyA::arith::lpString1.addr+bytes.len()asu32 1
-kernel32/strings.rs::lstrcpyA::guest-mem::ctx.memory[lpString1.addr..][..bytes.len()] 1
-kernel32/strings.rs::read_counted_a::guest-mem::ctx.memory[addr..][..countasusize] 1
 kernel32/strings.rs::read_counted_w::arith::addr+=2 2
 kernel32/sync.rs::InitializeCriticalSection::arith::lpCriticalSection+4 1
 kernel32/sync.rs::InitializeCriticalSection::arith::lpCriticalSection+4*i 1
@@ -2749,10 +2730,7 @@ kernel32/thread.rs::unstarted::unwrap::UNSTARTED.lock().unwrap() 1
 kernel32/time.rs::DosDateTimeToFileTime::arith::(secs*10_000_000+UNIX_EPOCH_FILETIME) 1
 kernel32/time.rs::DosDateTimeToFileTime::arith::1980+(date>>9) 1
 kernel32/time.rs::DosDateTimeToFileTime::arith::days*86400+(time>>11)*3600+(time>>5&63)*60+(time&31)*2 1
-kernel32/time.rs::FileTimeToSystemTime::guest-mem::ctx.memory[lpSystemTime.addr..][..16] 1
 kernel32/time.rs::GetTickCount::arith::(crate::idle::clock_ns()/1_000_000) 1
-kernel32/time.rs::GetTimeZoneInformation::arith::-host::wall_clock().1 1
-kernel32/time.rs::GetTimeZoneInformation::guest-mem::ctx.memory[lpTimeZoneInformation.addr..][..172] 1
 kernel32/time.rs::QueryPerformanceCounter::arith::crate::idle::clock_ns()/1_000_000 1
 kernel32/time.rs::Sleep::clamp::.clamp(1,left) 1
 kernel32/time.rs::civil_from_days::arith::(153*mp+2)/5 1
@@ -2794,10 +2772,8 @@ kernel32/vista.rs::GetProcessTimes::arith::host::host().time()asu64*10_000 1
 kernel32/vista.rs::GetStartupInfoW::guest-mem::ctx.memory[lpStartupInfo..][..68] 1
 kernel32/vista.rs::GetTempFileNameA::arith::lpTempFileName+b.len()asu32 1
 kernel32/vista.rs::GetTempFileNameA::guest-mem::ctx.memory[lpTempFileName..][..b.len()] 1
-kernel32/vista.rs::GetTempPathA::arith::lpBuffer+s.len()asu32 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()+1 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()asu32+1 1
-kernel32/vista.rs::GetTempPathA::guest-mem::ctx.memory[lpBuffer..][..s.len()] 1
 kernel32/vista.rs::GlobalMemoryStatusEx::arith::2*total 1
 kernel32/vista.rs::GlobalMemoryStatusEx::arith::3*total 1
 kernel32/vista.rs::GlobalMemoryStatusEx::arith::4*total 1
@@ -2823,7 +2799,6 @@ kernel32/wide.rs::GetFileAttributesExA::arith::lpFileInformation+28 1
 kernel32/wide.rs::GetFileAttributesExA::arith::lpFileInformation+32 1
 kernel32/wide.rs::GetFileAttributesExA::arith::lpFileInformation+4+4*i 1
 kernel32/wide.rs::GetFileInformationByHandle::arith::offset+4 1
-kernel32/wide.rs::GetFileInformationByHandle::guest-mem::ctx.memory[lpFileInformation.addr..][..52] 1
 kernel32/wide.rs::GetFileInformationByHandle::slice-api::.copy_from_slice(&value.to_le_bytes()) 1
 kernel32/wide.rs::GetFileInformationByHandle::slice::info[offset..offset+4] 1
 kernel32/wide.rs::find_data_w::index::cFileName[i] 1
@@ -3995,11 +3970,8 @@ user32/rect.rs::OffsetRect::arith::rect.left+=dx 1
 user32/rect.rs::OffsetRect::arith::rect.right+=dx 1
 user32/rect.rs::OffsetRect::arith::rect.top+=dy 1
 user32/resource.rs::LoadStringA::arith::cchBufferMaxasusize-1 1
-user32/resource.rs::LoadStringA::arith::lpBuffer+nasu32 1
-user32/resource.rs::LoadStringA::guest-mem::ctx.memory[lpBuffer..][..n] 1
 user32/resource.rs::LoadStringA::index::c[0] 1
 user32/resource.rs::LoadStringA::index::c[1] 1
-user32/resource.rs::LoadStringA::slice-api::.copy_from_slice(&text[..n]) 1
 user32/resource.rs::LoadStringA::slice::text[..n] 1
 user32/resource.rs::LoadStringW::arith::bytes.as_ptr()asusize-ctx.memory.as_ptr()asusize 1
 user32/resource.rs::LoadStringW::arith::bytes.len()/2 1
