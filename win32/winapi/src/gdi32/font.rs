@@ -38,6 +38,10 @@ pub struct Face {
     pub file: &'static str,
     pub weight: u16,
     pub italic: bool,
+    /// FreeType's FT_STYLE_FLAG_BOLD (OS/2 fsSelection's bold bit, else head's macStyle; a
+    /// bitmap face's weight over FW_NORMAL): what Wine's NTM_BOLD, matching and synthesised
+    /// bold go by, not usWeightClass. Wine: dlls/win32u/freetype.c get_ntm_flags.
+    pub bold: bool,
     /// Fixed pitch (every advance the same).
     pub fixed: bool,
     /// FF_* of its family.
@@ -63,6 +67,8 @@ const fn face(
         file,
         weight,
         italic,
+        // Every face in FACES: its style flag agrees with this (faces_table_matches_files).
+        bold: weight >= FW_BOLD,
         fixed,
         family_kind,
         symbol,
@@ -442,14 +448,19 @@ pub fn find_face(lf: &LogFont) -> (&'static Face, bool, bool) {
         // default sans face, Arial's stand-in.
         "Liberation Sans"
     };
-    // The face closest in boldness and slant; what it lacks is simulated.
+    // The face closest in boldness and slant by their style flags, ties going to the first in
+    // the family's style order (regular, bold, italic, bold italic); what it lacks is
+    // simulated. Wine: font.c find_best_matching_face (score (italic ^ it) + (bold ^ bd)),
+    // style_order, create_gdi_font (fake_bold: no NTM_BOLD and a weight under 550).
     let best = family(name)
         .min_by_key(|f| {
-            let bold = f.weight >= FW_SEMIBOLD;
-            ((bold != want_bold) as u32) << 1 | (f.italic != want_italic) as u32
+            let score =
+                ((f.bold != want_bold) as u32).saturating_add((f.italic != want_italic) as u32);
+            let order = (f.bold as u32) | ((f.italic as u32) << 1);
+            (score, order)
         })
         .unwrap_or(&TAHOMA);
-    let fake_bold = want_bold && best.weight < 550;
+    let fake_bold = want_bold && !best.bold && best.weight < 550;
     let fake_italic = want_italic && !best.italic;
     (best, fake_bold, fake_italic)
 }
@@ -583,6 +594,7 @@ pub fn add_font_file(path: &str, data: Vec<u8>) -> u32 {
         file,
         weight: f.weight().to_number(),
         italic: f.is_italic(),
+        bold: style_bold(&f),
         fixed,
         family_kind,
         symbol,
@@ -2608,6 +2620,23 @@ pub fn sfnt_table(data: &[u8], tag: u32) -> Option<(usize, usize)> {
     })
 }
 
+/// FreeType's FT_STYLE_FLAG_BOLD for an sfnt: OS/2 fsSelection bit 5 when there's an OS/2
+/// table, else head's macStyle bit 0. Wine: freetype.c get_ntm_flags reads it.
+pub fn style_bold(f: &ttf_parser::Face) -> bool {
+    let raw = f.raw_face();
+    let be16 = |t: &[u8], at: usize| -> Option<u16> {
+        let b = t.get(at..at.checked_add(2)?)?;
+        Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+    };
+    match raw.table(ttf_parser::Tag::from_bytes(b"OS/2")) {
+        Some(os2) => be16(os2, 62).is_some_and(|fs| fs & 0x20 != 0),
+        None => raw
+            .table(ttf_parser::Tag::from_bytes(b"head"))
+            .and_then(|h| be16(h, 44))
+            .is_some_and(|m| m & 1 != 0),
+    }
+}
+
 /// OS/2's usDefaultChar (version 2 and later), None without one.
 fn os2_default_char(f: &ttf_parser::Face) -> Option<u32> {
     let os2 = f.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2"))?;
@@ -2897,6 +2926,7 @@ mod tests {
             let weight = f.tables().os2.map_or(400, |o| o.weight().to_number());
             assert_eq!(weight, face.weight, "{}: weight", face.file);
             assert_eq!(f.is_italic(), face.italic, "{}: italic", face.file);
+            assert_eq!(style_bold(&f), face.bold, "{}: bold style flag", face.file);
             assert_eq!(file_metrics(&data), metrics(face), "{}: metrics", face.file);
             checked += 1;
         }

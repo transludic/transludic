@@ -2638,7 +2638,8 @@ fn enum_entry(
     tm.ave_char_width = scale(big.ave_char_width);
     tm.max_char_width = scale(big.max_char_width);
     tm.charset = charset;
-    let bold = face.weight >= font::FW_BOLD;
+    // Wine: freetype.c get_ntm_flags: NTM_BOLD from the style flag, not the weight.
+    let bold = face.bold;
     let mut flags = 0;
     if face.italic {
         flags |= NTM_ITALIC;
@@ -4288,5 +4289,40 @@ mod tests {
             assert_eq!(read_ints(&ctx.memory, OUT, 2), by_char, "{face}");
             assert!(!GetTextExtentExPointI(&mut ctx, hdc, BUF, -1, 0, 0, 0, OUT));
         }
+    }
+
+    /// Wine's gdi32 font.c test_font_weight: wine_heavy (usWeightClass 700, no bold style
+    /// flag) enumerates as NTM_REGULAR with tmWeight 700, and a FW_BOLD request isn't
+    /// emboldened (the same tmMaxCharWidth as FW_REGULAR's): Wine goes by the style flag for
+    /// NTM_BOLD and by the weight for synthesised bold.
+    #[test]
+    fn font_weight_as_wine() {
+        let mut ctx = context();
+        font::use_wine_fonts();
+        let path = b"..\\..\\..\\wine\\wine-12.0-rc1\\dlls\\gdi32\\tests\\wine_heavy.ttf\0";
+        guest::write_bytes(&mut ctx.memory, STR, path);
+        assert_eq!(AddFontResourceExA(&mut ctx, STR, 0, 0), 1);
+        let (_, faces) = families()
+            .into_iter()
+            .find(|(n, _)| n == "wine_heavy")
+            .unwrap();
+        let e = enum_entry("wine_heavy", faces[0], None, 0, None);
+        assert_eq!(e.ntm_flags & (NTM_REGULAR | NTM_BOLD), NTM_REGULAR);
+        assert_eq!(e.tm.weight, 700);
+        let max_width = |ctx: &mut Context, weight: i32| {
+            let name: Vec<u16> = "wine_heavy".encode_utf16().collect();
+            guest::write_bytes(
+                &mut ctx.memory,
+                LF,
+                &logfont_w([90, 0, 0, 0, weight], [0, 0, 0, 1, 0, 0, 0, 0], &name),
+            );
+            let hdc = gdi32::lock().new_memory_dc(dib(32, 4, 4, false));
+            let f = CreateFontIndirectW(ctx, LF);
+            gdi32::SelectObject(ctx, hdc, f);
+            assert!(GetTextMetricsW(ctx, hdc, OUT));
+            read_ints(&ctx.memory, OUT, 7)[6]
+        };
+        assert_eq!(max_width(&mut ctx, 400), max_width(&mut ctx, 700));
+        assert!(RemoveFontResourceExA(&mut ctx, STR, 0, 0));
     }
 }
