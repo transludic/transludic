@@ -91,11 +91,13 @@ fn bad_string(ctx: &Context, p: u32, max: u32, unit: u32) -> bool {
     false
 }
 
+// Wine: dlls/kernel32/virtual.c IsBadStringPtrA
 #[win32_derive::dllexport]
 pub fn IsBadStringPtrA(ctx: &mut Context, lpsz: u32, ucchMax: u32) -> bool {
     bad_string(ctx, lpsz, ucchMax, 1)
 }
 
+// Wine: dlls/kernelbase/memory.c IsBadStringPtrW
 #[win32_derive::dllexport]
 pub fn IsBadStringPtrW(ctx: &mut Context, lpsz: u32, ucchMax: u32) -> bool {
     bad_string(ctx, lpsz, ucchMax, 2)

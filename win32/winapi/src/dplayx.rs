@@ -1975,24 +1975,28 @@ fn lobby_create(
 }
 
 /// DirectPlayCreate by ordinal (1).
+// Wine: dlls/dplayx/dplay.c DirectPlayCreate (dplayx.spec ordinal 1)
 #[win32_derive::dllexport]
 pub fn ordinal1(ctx: &mut Context, lpGUID: u32, lplpDP: u32, pUnk: u32) -> u32 {
     DirectPlayCreate(ctx, lpGUID, lplpDP, pUnk)
 }
 
 /// DirectPlayEnumerateA by ordinal (2).
+// Wine: dlls/dplayx/dplay.c DirectPlayEnumerateA (dplayx.spec ordinal 2)
 #[win32_derive::dllexport]
 pub fn ordinal2(ctx: &mut Context, lpEnumCallback: u32, lpContext: u32) -> u32 {
     DirectPlayEnumerateA(ctx, lpEnumCallback, lpContext)
 }
 
 /// DirectPlayEnumerateW by ordinal (3).
+// Wine: dlls/dplayx/dplay.c DirectPlayEnumerateW (dplayx.spec ordinal 3)
 #[win32_derive::dllexport]
 pub fn ordinal3(ctx: &mut Context, lpEnumCallback: u32, lpContext: u32) -> u32 {
     DirectPlayEnumerateW(ctx, lpEnumCallback, lpContext)
 }
 
 /// DirectPlayLobbyCreateA by ordinal (4).
+// Wine: dlls/dplayx/dplobby.c DirectPlayLobbyCreateA (dplayx.spec ordinal 4)
 #[win32_derive::dllexport]
 pub fn ordinal4(
     ctx: &mut Context,
@@ -2006,6 +2010,7 @@ pub fn ordinal4(
 }
 
 /// DirectPlayLobbyCreateW by ordinal (5).
+// Wine: dlls/dplayx/dplobby.c DirectPlayLobbyCreateW (dplayx.spec ordinal 5)
 #[win32_derive::dllexport]
 pub fn ordinal5(
     ctx: &mut Context,
@@ -2019,6 +2024,7 @@ pub fn ordinal5(
 }
 
 /// DirectPlayEnumerate by ordinal (9).
+// Wine: dlls/dplayx/dplay.c DirectPlayEnumerateA (dplayx.spec ordinal 9)
 #[win32_derive::dllexport]
 pub fn ordinal9(ctx: &mut Context, lpEnumCallback: u32, lpContext: u32) -> u32 {
     DirectPlayEnumerateA(ctx, lpEnumCallback, lpContext)
