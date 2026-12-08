@@ -100,6 +100,7 @@ pub mod program;
 pub mod psapi;
 mod ptr;
 mod rect;
+pub mod region;
 mod resample;
 pub mod rpcrt4;
 pub mod sdl2;
@@ -323,6 +324,16 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
             "D3D8GetSWInfo",
         ],
     ),
+    // DirectDraw's other interfaces (IDirectDraw2, 4; IDirectDrawSurface2, 3, 4; the clipper,
+    // the gamma control) and DirectDrawCreateClipper, last, so no program's builtins renumber.
+    ("ddraw", ddraw::IDirectDraw2::EXPORTS),
+    ("ddraw", ddraw::IDirectDraw4::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface2::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface3::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface4::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawClipper::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawGammaControl::EXPORTS),
+    ("ddraw", &["DirectDrawCreateClipper"]),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from

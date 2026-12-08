@@ -4,22 +4,44 @@ use std::{
     rc::Rc,
 };
 
-mod ddraw;
+pub mod clipper;
+pub mod ddraw;
 mod ddraw1;
+mod ddraw2;
 mod ddraw7;
+pub mod methods;
+pub mod palette;
+pub mod surface;
+mod surface1;
+mod surface7;
 pub mod types;
 
+pub use clipper::IDirectDrawClipper;
 pub use ddraw::*;
 pub use ddraw1::*;
+pub use ddraw2::*;
 pub use ddraw7::*;
+pub use palette::{IDirectDrawPalette, Palette};
+pub use surface1::*;
+pub use surface7::*;
 pub use types::DD;
 
-pub const VTABLES: [(&'static str, &[&str]); 5] = [
+pub const VTABLES: [(&'static str, &[&str]); 12] = [
     ("IDirectDraw", IDirectDraw::VTABLE_ENTRIES),
     ("IDirectDrawSurface", IDirectDrawSurface::VTABLE_ENTRIES),
     ("IDirectDraw7", IDirectDraw7::VTABLE_ENTRIES),
     ("IDirectDrawSurface7", IDirectDrawSurface7::VTABLE_ENTRIES),
     ("IDirectDrawPalette", IDirectDrawPalette::VTABLE_ENTRIES),
+    ("IDirectDraw2", IDirectDraw2::VTABLE_ENTRIES),
+    ("IDirectDraw4", IDirectDraw4::VTABLE_ENTRIES),
+    ("IDirectDrawSurface2", IDirectDrawSurface2::VTABLE_ENTRIES),
+    ("IDirectDrawSurface3", IDirectDrawSurface3::VTABLE_ENTRIES),
+    ("IDirectDrawSurface4", IDirectDrawSurface4::VTABLE_ENTRIES),
+    ("IDirectDrawClipper", IDirectDrawClipper::VTABLE_ENTRIES),
+    (
+        "IDirectDrawGammaControl",
+        IDirectDrawGammaControl::VTABLE_ENTRIES,
+    ),
 ];
 
 #[repr(C)]
@@ -48,13 +70,19 @@ pub struct State {
     pub ddraw: RefCell<Option<DirectDraw>>,
     pub surf: RefCell<HashMap<u32, Rc<RefCell<Surface>>>>,
     pub palette: RefCell<HashMap<u32, Rc<RefCell<Palette>>>>,
+    pub clipper: RefCell<HashMap<u32, clipper::Clipper>>,
 }
 
 impl State {
-    pub fn get_ddraw(&self, ptr: u32) -> RefMut<'_, DirectDraw> {
-        let ddraw = RefMut::map(self.ddraw.borrow_mut(), |ddraw| ddraw.as_mut().unwrap());
-        assert!(ptr == ddraw.addr);
-        ddraw
+    /// The live DirectDraw object `ptr` is an interface of, or None (a released or unknown
+    /// object: callers answer DDERR_INVALIDOBJECT).
+    pub fn get_ddraw(&self, ptr: u32) -> Option<RefMut<'_, DirectDraw>> {
+        RefMut::filter_map(self.ddraw.borrow_mut(), |ddraw| {
+            ddraw
+                .as_mut()
+                .filter(|dd| ptr != 0 && dd.ifaces.contains(&ptr))
+        })
+        .ok()
     }
 }
 

@@ -329,6 +329,8 @@ fn ddraw_bad_objects_and_pointers() {
                 IDirectDrawSurface::Lock(&mut ctx, dead, 0, PAST, 0, 0),
                 DD::ERR_INVALIDPARAMS
             );
+            // (A DDSURFACEDESC's dwSize, so it is the dead surface that fails.)
+            ctx.memory.write::<u32>(0x2000, 108);
             assert_eq!(
                 IDirectDrawSurface::GetSurfaceDesc(&mut ctx, dead, 0x2000),
                 DD::ERR_INVALIDOBJECT
@@ -363,20 +365,29 @@ fn ddraw_bad_objects_and_pointers() {
                 IDirectDrawPalette::SetEntries(&mut ctx, dead, 0, 0, 4, 0),
                 DD::ERR_INVALIDPARAMS
             );
-            let flags = crate::ddraw::types::DDPCAPS::_8BIT;
+            let flags = crate::ddraw::types::DDPCAPS::_8BIT.bits();
+            // A DirectDraw object with a cooperative level (CreatePalette needs one); its
+            // vtable made up: no layout here.
+            unsafe { IDirectDraw::VTABLE = 0x8100 };
             assert_eq!(
-                IDirectDraw::CreatePalette(&mut ctx, 0, flags, PAST, 0x2100, 0),
+                crate::ddraw::DirectDrawCreate(&mut ctx, 0, 0x2300, 0),
+                DD::OK
+            );
+            let dd = ctx.memory.read::<u32>(0x2300);
+            assert_eq!(IDirectDraw::SetCooperativeLevel(&mut ctx, dd, 0, 8), DD::OK);
+            assert_eq!(
+                IDirectDraw::CreatePalette(&mut ctx, dd, flags, PAST, 0x2100, 0),
                 DD::ERR_INVALIDPARAMS
             );
             assert_eq!(
-                IDirectDraw::CreatePalette(&mut ctx, 0, flags, TAIL, 0x2100, 0),
+                IDirectDraw::CreatePalette(&mut ctx, dd, flags, TAIL, 0x2100, 0),
                 DD::ERR_INVALIDPARAMS
             );
             // A good palette (its vtable made up: no layout here), its entries set with a count
             // past its 256 and a bad pointer.
             unsafe { IDirectDrawPalette::VTABLE = 0x8000 };
             assert_eq!(
-                IDirectDraw::CreatePalette(&mut ctx, 0, flags, 0x3000, 0x2100, 0),
+                IDirectDraw::CreatePalette(&mut ctx, dd, flags, 0x3000, 0x2100, 0),
                 DD::OK
             );
             let pal = ctx.memory.read::<u32>(0x2100);
@@ -389,11 +400,11 @@ fn ddraw_bad_objects_and_pointers() {
                 DD::ERR_INVALIDPARAMS
             );
             assert_eq!(
-                IDirectDraw::CreateSurface(&mut ctx, 0, 0, 0x2200, 0),
+                IDirectDraw::CreateSurface(&mut ctx, dd, 0, 0x2200, 0),
                 DD::ERR_INVALIDPARAMS
             );
             assert_eq!(
-                IDirectDraw::CreateSurface(&mut ctx, 0, PAST, 0x2200, 0),
+                IDirectDraw::CreateSurface(&mut ctx, dd, PAST, 0x2200, 0),
                 DD::ERR_INVALIDPARAMS
             );
         },
