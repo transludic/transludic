@@ -80,7 +80,8 @@ pub fn waveOutGetDevCapsA(ctx: &mut Context, uDeviceID: u32, pwoc: u32, cbwoc: u
     };
     let bytes = zerocopy::IntoBytes::as_bytes(&caps);
     let n = (cbwoc as usize).min(bytes.len());
-    ctx.memory[pwoc..][..n].copy_from_slice(&bytes[..n]);
+    // (An unwritable buffer: Windows faults, Wine's memcpy too; nothing is written here.)
+    crate::guest::write_bytes(&mut ctx.memory, pwoc, bytes.get(..n).unwrap_or_default());
     MMSYSERR_NOERROR
 }
 

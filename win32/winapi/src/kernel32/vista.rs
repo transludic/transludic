@@ -700,7 +700,9 @@ fn create_file_mapping(
             return HANDLE::null();
         }
         let addr = super::state::mappings().alloc(SHARED_DESC.into(), size);
-        ctx.memory[addr..][..size as usize].fill(0);
+        if let Some(bytes) = crate::guest::bytes_mut(&mut ctx.memory, addr, size as usize) {
+            bytes.fill(0);
+        }
         shared().push((addr, runtime::round_to_page(size), 1));
         log::debug!("CreateFileMappingA: shared memory {name:?} ({size:#x} bytes) at {addr:#x}");
         let mut k = lock();

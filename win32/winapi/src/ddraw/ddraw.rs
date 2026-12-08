@@ -565,12 +565,14 @@ pub fn DirectDrawEnumerateExA(
 fn enum_strings(ctx: &mut Context) -> (u32, u32) {
     static STRINGS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *STRINGS.get_or_init(|| {
+        // (Short constant strings: their lengths can't overflow.)
         let mut put = |s: &[u8]| {
+            let len = (s.len() as u32).saturating_add(1);
             let a = crate::kernel32::lock()
                 .process_heap
-                .alloc(&mut ctx.memory, s.len() as u32 + 1);
-            ctx.memory[a..][..s.len()].copy_from_slice(s);
-            ctx.memory.write::<u8>(a + s.len() as u32, 0);
+                .alloc(&mut ctx.memory, len);
+            crate::guest::write_bytes(&mut ctx.memory, a, s);
+            crate::guest::write_bytes(&mut ctx.memory, a.wrapping_add(s.len() as u32), &[0]);
             a
         };
         (put(b"Primary Display Driver"), put(b"display"))

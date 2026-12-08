@@ -294,24 +294,26 @@ pub fn mmioDescend(ctx: &mut Context, hmmio: u32, lpck: u32, lpckParent: u32, wF
             return MMIOERR_CHUNKNOTFOUND;
         };
         ck.ckid = ckid;
-        let Some(cksize) = file.read_u32(pos + 4) else {
+        let Some(cksize) = file.read_u32(pos.saturating_add(4)) else {
             file.pos = start;
             ctx.memory.write(lpck, ck);
             return MMIOERR_CHUNKNOTFOUND;
         };
         ck.cksize = cksize;
-        if let Some(fcc) = file.read_u32(pos + 8) {
+        if let Some(fcc) = file.read_u32(pos.saturating_add(8)) {
             ck.fccType = fcc;
         }
-        ck.dwDataOffset = (pos + 8) as u32;
+        ck.dwDataOffset = pos.saturating_add(8) as u32;
         if (find_id == 0 || find_id == ck.ckid) && (find_type == 0 || find_type == ck.fccType) {
             break;
         }
-        pos = (pos + 8).saturating_add((cksize as usize).saturating_add(1) & !1);
+        pos = pos
+            .saturating_add(8)
+            .saturating_add((cksize as usize).saturating_add(1) & !1);
     }
     ck.dwFlags = 0;
     file.pos = if ck.ckid == FOURCC_RIFF || ck.ckid == FOURCC_LIST {
-        ck.dwDataOffset as usize + 4
+        (ck.dwDataOffset as usize).saturating_add(4)
     } else {
         ck.fccType = 0;
         ck.dwDataOffset as usize

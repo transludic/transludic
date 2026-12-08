@@ -1151,8 +1151,9 @@ fn mouse_input(
     if flags & MOUSEEVENTF_MOVE != 0 {
         if flags & MOUSEEVENTF_ABSOLUTE != 0 {
             let (w, h) = crate::user32::screen();
-            let x = ((dx as i64 * w as i64) >> 16).max(0) as u32;
-            let y = ((dy as i64 * h as i64) >> 16).max(0) as u32;
+            // (i64 products of an i32 and a u32 can't overflow.)
+            let x = ((dx as i64).wrapping_mul(w as i64) >> 16).max(0) as u32;
+            let y = ((dy as i64).wrapping_mul(h as i64) >> 16).max(0) as u32;
             out.push(host::Message::MouseMove(host::MouseMessage {
                 x,
                 y,
@@ -1259,7 +1260,7 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
             }
             _ => {}
         }
-        sent += 1;
+        sent = i.wrapping_add(1);
     }
     inject(out);
     sent
