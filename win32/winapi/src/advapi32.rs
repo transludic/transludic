@@ -872,41 +872,12 @@ pub fn RegEnumKeyA(
     ERROR_NO_MORE_ITEMS
 }
 
-/// Fill `buf` with random bytes from the host's cryptographic source: natively the OS's
-/// (/dev/urandom); false if it can't be read. On the web there is no host randomness hook yet
-/// (crypto.getRandomValues isn't reachable from the worker's winapi): the bytes come from the
-/// clock and a counter mixed through splitmix64, reported through faked!.
+/// Fill `buf` with random bytes from the host's cryptographic source (host::random_bytes:
+/// the OS's natively, crypto.getRandomValues on the web); false if there is none.
 // Wine: dlls/cryptbase/cryptbase_main.c SystemFunction036 (fill_random_buffer: the system's
 // random source; NTE_FAIL if it can't be read)
 pub fn gen_random(buf: &mut [u8]) -> bool {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        use std::io::Read;
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(buf))
-            .is_ok()
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        crate::faked::faked!(
-            "advapi32",
-            "SystemFunction036 (RtlGenRandom) on the web: no host randomness hook, bytes from the clock and a counter"
-        );
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut x = host::host().time_ns() ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        for chunk in buf.chunks_mut(8) {
-            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = x;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
-            for (d, s) in chunk.iter_mut().zip(z.to_le_bytes()) {
-                *d = s;
-            }
-        }
-        true
-    }
+    host::random_bytes(buf)
 }
 
 /// SystemFunction036 (RtlGenRandom): `RandomBufferLength` random bytes at `RandomBuffer`.
