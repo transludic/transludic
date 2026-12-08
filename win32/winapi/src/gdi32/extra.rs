@@ -411,6 +411,41 @@ mod dib_tests {
         });
     }
 
+    /// Wine's dlls/gdi32/tests/bitmap.c test_dibsections color table checks: GetDIBColorTable of
+    /// a 1-bit DIB section selected into a DC gives its 2 colors as made (RGBQUADs); asked from
+    /// past the table, 0; SetDIBColorTable changes the entries it has, their count, and
+    /// GetDIBColorTable reads them back; a bitmap without a table (32-bit) has none.
+    #[test]
+    fn dib_color_table() {
+        crate::test_util::in_own_process(concat!(module_path!(), "::dib_color_table"), || {
+            use crate::gdi32::{GetDIBColorTable, SelectObject, SetDIBColorTable};
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            let ctx = &mut ctx;
+            kernel32::mappings().set_limit(4 << 20);
+            let (bi, out) = (0x1_0000u32, 0x1_2000u32);
+            header(ctx, bi, 1, 1, BI_RGB);
+            ctx.memory
+                .write::<[u32; 2]>(bi + 40, [0x00ff_0000, 0x0000_ff00]);
+            let dib = CreateDIBSection(ctx, HDC::null(), Ptr::new(bi), 0, Ptr::new(0), 0, 0);
+            assert!(!dib.is_null());
+            let mem = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            SelectObject(ctx, mem, dib);
+            assert_eq!(GetDIBColorTable(ctx, mem, 0, 256, out), 2);
+            assert_eq!(ctx.memory.read::<[u32; 2]>(out), [0x00ff_0000, 0x0000_ff00]);
+            assert_eq!(GetDIBColorTable(ctx, mem, 2, 1, out), 0);
+            ctx.memory.write::<u32>(out, 0x0012_3456);
+            assert_eq!(SetDIBColorTable(ctx, mem, 1, 5, out), 1);
+            assert_eq!(GetDIBColorTable(ctx, mem, 1, 1, out + 8), 1);
+            assert_eq!(ctx.memory.read::<u32>(out + 8), 0x0012_3456);
+
+            header(ctx, bi, 1, 32, BI_RGB);
+            let dib32 = CreateDIBSection(ctx, HDC::null(), Ptr::new(bi), 0, Ptr::new(0), 0, 0);
+            SelectObject(ctx, mem, dib32);
+            assert_eq!(GetDIBColorTable(ctx, mem, 0, 256, out), 0);
+            assert_eq!(GetDIBColorTable(ctx, HDC::from_raw(0x7777), 0, 1, out), 0);
+        });
+    }
+
     /// Wine's dlls/gdi32/tests/bitmap.c test_dib_formats (its CreateDIBSection checks, over a
     /// sample of its bpp/planes range: every compression and usage): a section is made only
     /// for a valid format (1/4/8/24 bpp BI_RGB, 16/32 bpp BI_RGB or BI_BITFIELDS), with planes

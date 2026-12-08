@@ -150,16 +150,94 @@ pub fn SetSystemPaletteUse(_ctx: &mut Context, _hdc: HDC, _use: u32) -> u32 {
     1
 }
 
-/// A DIB section's color table (8-bit palettized drawing): accepted; DIB sections here keep
-/// the colors they were made with. Returns the number of entries set.
+/// The color table of the DIB section selected into a DC: its entries (biClrUsed: a DIB of 8
+/// bits or fewer has one, any other bitmap none).
+fn dib_color_count(b: &crate::bitmap_format::Bitmap) -> u32 {
+    if b.dib && b.bit_count <= 8 {
+        b.palette.len() as u32
+    } else {
+        0
+    }
+}
+
+/// Wine: dlls/gdi32/objects.c SetDIBColorTable (win32u dib.c set_dib_dc_color_table): the
+/// entries from `iStart` of the selected DIB section's color table that it has, their count;
+/// 0 for an unknown DC or a bitmap without a color table.
 #[win32_derive::dllexport]
 pub fn SetDIBColorTable(
-    _ctx: &mut Context,
-    _hdc: HDC,
-    _iStart: u32,
+    ctx: &mut Context,
+    hdc: HDC,
+    iStart: u32,
     cEntries: u32,
-    _prgbq: u32,
+    prgbq: u32,
 ) -> u32 {
-    log::debug!("SetDIBColorTable: {cEntries} entries (ignored)");
-    cEntries
+    let mut gdi = super::lock();
+    let Some(dc) = gdi.dcs.get(hdc) else {
+        return 0;
+    };
+    let (hbitmap, bitmap) = (dc.bitmap.0, dc.bitmap.1.clone());
+    let used = dib_color_count(&bitmap);
+    if iStart >= used {
+        return 0;
+    }
+    let n = cEntries.min(used.saturating_sub(iStart));
+    let mut b = crate::bitmap_format::Bitmap {
+        width: bitmap.width,
+        height: bitmap.height,
+        is_bottom_up: bitmap.is_bottom_up,
+        bit_count: bitmap.bit_count,
+        palette: bitmap.palette.clone(),
+        pixels: bitmap.pixels,
+        bgrx: bitmap.bgrx,
+        masks: bitmap.masks,
+        dib: bitmap.dib,
+    };
+    for i in 0..n {
+        let [blue, green, red, _]: [u8; 4] = ctx.memory.read(prgbq.wrapping_add(i.wrapping_mul(4)));
+        if let Some(c) = b.palette.get_mut(iStart.saturating_add(i) as usize) {
+            *c = super::COLORREF::from_rgb(red, green, blue);
+        }
+    }
+    // The new table goes to the bitmap object and to the DC that has it selected.
+    let b = std::sync::Arc::new(b);
+    if let Some(super::Object::Bitmap(obj)) = gdi.objects.get_mut(hbitmap) {
+        *obj = b.clone();
+    }
+    if let Some(dc) = gdi.dcs.get_mut(hdc) {
+        dc.bitmap.1 = b;
+    }
+    n
+}
+
+/// Wine: dlls/gdi32/objects.c GetDIBColorTable (win32u dib.c get_dib_dc_color_table): the
+/// entries from `iStart` of the selected DIB section's color table, as RGBQUADs, their count;
+/// 0 for an unknown DC or a bitmap without a color table.
+#[win32_derive::dllexport]
+pub fn GetDIBColorTable(
+    ctx: &mut Context,
+    hdc: HDC,
+    iStart: u32,
+    cEntries: u32,
+    prgbq: u32,
+) -> u32 {
+    let gdi = super::lock();
+    let Some(dc) = gdi.dcs.get(hdc) else {
+        return 0;
+    };
+    let bitmap = dc.bitmap.1.clone();
+    drop(gdi);
+    let used = dib_color_count(&bitmap);
+    if iStart >= used {
+        return 0;
+    }
+    let n = cEntries.min(used.saturating_sub(iStart));
+    for i in 0..n {
+        let [r, g, b] = bitmap
+            .palette
+            .get(iStart.saturating_add(i) as usize)
+            .map_or([0; 3], |c| c.to_rgb());
+        ctx.memory
+            .write::<[u8; 4]>(prgbq.wrapping_add(i.wrapping_mul(4)), [b, g, r, 0]);
+    }
+    n
 }
