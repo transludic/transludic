@@ -47,6 +47,8 @@ pub struct EffectObj {
     pub pass_base: Vec<usize>,
     /// The source, for CloneEffect (not kept with D3DXFX_NOT_CLONEABLE).
     pub source: Vec<u8>,
+    /// The ID3DXEffectPool it was created with (a reference held), or 0.
+    pub pool: u32,
 }
 
 #[derive(Default)]
@@ -407,6 +409,20 @@ fn capture_device(ops: &[Op]) -> Vec<Op> {
     out
 }
 
+/// Give `effect` its pool: a reference held until the effect goes (Wine: d3dx9_effect_init
+/// AddRefs it, d3dx_effect_cleanup releases it).
+pub fn set_pool(ctx: &mut Context, effect: u32, pool: u32) {
+    if pool == 0 {
+        return;
+    }
+    super::pool::ID3DXEffectPool::AddRef(ctx, pool);
+    crate::faked::faked!(
+        "d3dx9",
+        "D3DXCreateEffect with an ID3DXEffectPool: parameters marked shared keep per-effect values (Wine shares them across the pool's effects)"
+    );
+    with(effect, |e| e.pool = pool);
+}
+
 /// Create an effect object from a compiled effect: parse it, create its shaders and strings.
 pub fn create(ctx: &mut Context, device: u32, blob: &[u8], flags: u32) -> Result<u32, String> {
     let mut fx = Effect::parse(blob).map_err(|e| e.0)?;
@@ -484,6 +500,7 @@ pub fn create(ctx: &mut Context, device: u32, blob: &[u8], flags: u32) -> Result
                 begin_flags: 0,
                 pass_base,
                 source,
+                pool: 0,
             },
         );
     });
@@ -690,6 +707,9 @@ pub mod ID3DXEffect {
         });
         let Some((refs, gone)) = gone else { return 0 };
         if let Some(e) = gone {
+            if e.pool != 0 {
+                super::super::pool::ID3DXEffectPool::Release(ctx, e.pool);
+            }
             // Release what the effect holds: textures, shaders, the device, the manager.
             for p in &e.fx.params {
                 if p.bytes == 4 && p.element_count == 0 && p.class == fx::PC_OBJECT {
@@ -1708,13 +1728,17 @@ pub mod ID3DXEffect {
 
     /// HRESULT (ID3DXEffectPool **pool)
     #[win32_derive::dllexport]
-    pub fn GetPool(ctx: &mut Context, _this: u32, pool: u32) -> u32 {
+    pub fn GetPool(ctx: &mut Context, this: u32, pool: u32) -> u32 {
         note("ID3DXEffect::GetPool");
         if pool == 0 {
             return D3DERR_INVALIDCALL;
         }
-        // Effects are created without pools here.
-        ctx.memory.write::<u32>(pool, 0);
+        // Wine: d3dx_effect_GetPool: the pool AddRef'd, or NULL.
+        let p = with(this, |e| e.pool).unwrap_or(0);
+        ctx.memory.write::<u32>(pool, p);
+        if p != 0 {
+            super::super::pool::ID3DXEffectPool::AddRef(ctx, p);
+        }
         S_OK
     }
 
@@ -2040,15 +2064,18 @@ pub mod ID3DXEffect {
         if effect == 0 || device == 0 {
             return D3DERR_INVALIDCALL;
         }
-        let Some((source, flags)) = with(this, |e| (e.source.clone(), e.flags)) else {
+        let Some((source, flags, pool)) = with(this, |e| (e.source.clone(), e.flags, e.pool))
+        else {
             return D3DERR_INVALIDCALL;
         };
         if flags & D3DXFX_NOT_CLONEABLE != 0 || source.is_empty() {
             return E_FAIL;
         }
         // A fresh effect from the same data (parameter values aren't copied yet).
+        // Wine: d3dx_effect_CloneEffect creates the clone in the same pool.
         match create(ctx, device, &source, flags) {
             Ok(e) => {
+                super::set_pool(ctx, e, pool);
                 ctx.memory.write::<u32>(effect, e);
                 S_OK
             }

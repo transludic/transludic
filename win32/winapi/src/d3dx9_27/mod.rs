@@ -29,6 +29,7 @@ pub mod mesh;
 #[cfg(test)]
 mod mesh_tests;
 mod pixel;
+pub mod pool;
 pub mod preshader;
 pub mod render;
 #[cfg(test)]
@@ -65,6 +66,7 @@ pub use effect::ID3DXEffect;
 pub use line::*;
 pub use math::*;
 pub use mesh::*;
+pub use pool::*;
 pub use render::*;
 pub use shader::*;
 pub use surface::*;
@@ -607,8 +609,9 @@ pub fn D3DXCreateEffect(
     if ppEffect == 0 {
         return S_OK;
     }
-    if pPool != 0 {
-        log::warn!("d3dx: D3DXCreateEffect: effect pools aren't supported; ignored");
+    // Wine: D3DXCreateEffectEx takes an ID3DXEffectPool it made (it asserts the vtable).
+    if pPool != 0 && !pool::is_pool(pPool) {
+        return D3DERR_INVALIDCALL;
     }
     let src = source_bytes(ctx, pSrcData, SrcDataLen);
     dump(&src);
@@ -661,6 +664,7 @@ pub fn D3DXCreateEffect(
                 "d3dx: D3DXCreateEffect(flags {Flags:#x}): effect {e:#x}, {} bytes",
                 blob.len()
             );
+            effect::set_pool(ctx, e, pPool);
             ctx.memory.write::<u32>(ppEffect, e);
             S_OK
         }
