@@ -509,6 +509,13 @@ const TEMP_DIR: &str = "C:\\TEMP\\";
 fn ensure_temp_dir() {
     let path = super::resolve_path(TEMP_DIR.trim_end_matches('\\'));
     if !host::fs::is_dir(&path) {
+        // A fallback, reported: the setup tree (ingest, setup_tree.sh) should provide C:\TEMP
+        // as a Wine prefix does; making it writes a directory into the game's C: drive.
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "GetTempPath created a missing C:\\TEMP in the game's C: drive (Windows and a Wine prefix have it)"
+        );
         if let Err(e) = host::fs::create_dir(&path) {
             log::warn!("GetTempPath: creating {TEMP_DIR}: {e}");
         }
