@@ -172,6 +172,8 @@ pub struct Values {
     /// (vertex buffer, offset, stride).
     pub streams: [(u32, u32, u32); STREAMS],
     pub indices: u32,
+    /// d3d8's base vertex index (IDirect3DDevice8::SetIndices), saved with the index buffer.
+    pub base_vertex_index: u32,
     /// (declaration, FVF, the declaration is the one in use): the device's
     /// (vertex_declaration, fvf, use_decl).
     pub vdecl: (u32, u32, bool),
@@ -234,6 +236,7 @@ impl Default for Values {
             textures: [0; SAMPLERS],
             streams: [(0, 0, 0); STREAMS],
             indices: 0,
+            base_vertex_index: 0,
             vdecl: (0, 0, false),
             vs: 0,
             ps: 0,
@@ -378,9 +381,13 @@ impl StateBlock {
                 None => v.transforms.remove(&t),
             };
         }
+        // Wine: wined3d_stateblock_capture: the index buffer and the base vertex index together.
         if s.indices && v.indices != st.indices {
             refs.push((v.indices, st.indices));
             v.indices = st.indices;
+        }
+        if s.indices {
+            v.base_vertex_index = st.base_vertex_index;
         }
         let dev_vdecl = (st.vertex_declaration, st.fvf, st.use_decl);
         if s.vdecl && v.vdecl != dev_vdecl {
@@ -486,6 +493,8 @@ impl StateBlock {
         }
         if s.indices {
             refs.push((std::mem::replace(&mut st.indices, v.indices), v.indices));
+            // Wine: wined3d_stateblock_apply (wined3d_stateblock_set_base_vertex_index).
+            st.base_vertex_index = v.base_vertex_index;
         }
         // "if (stateblock->changed.vertexDecl && state->vertex_declaration)"
         if s.vdecl && vdecl_set(v.vdecl) {
@@ -601,6 +610,11 @@ impl StateBlock {
             *d = plane;
             self.saved.clip |= bit(index) as u8;
         }
+    }
+    /// d3d8's SetIndices base vertex index. Like Wine's wined3d_stateblock_set_base_vertex_index it
+    /// marks nothing saved itself: the index buffer set with it does (`record_indices`).
+    pub fn record_base_vertex_index(&mut self, base: u32) {
+        self.v.base_vertex_index = base;
     }
     pub fn record_indices(&mut self, ib: u32) -> u32 {
         self.saved.indices = true;

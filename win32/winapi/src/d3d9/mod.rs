@@ -255,6 +255,12 @@ pub struct State {
     pub textures: HashMap<u32, u32>,
     pub streams: HashMap<u32, (u32, u32, u32)>,
     pub indices: u32,
+    /// The base vertex index of d3d8's SetIndices, which d3d8's DrawIndexedPrimitive draws with
+    /// (d3d9 passes it to DrawIndexedPrimitive instead; d3d9 never sets it).
+    pub base_vertex_index: u32,
+    /// Objects are made with d3d8's interfaces (vtables): a d3d8 device is the device
+    /// (d3d8::create_device sets it, d3d9's CreateDevice clears it).
+    pub d3d8: bool,
     pub vertex_declaration: u32,
     pub fvf: u32,
     /// The declarations SetFVF made (FVF -> declaration), kept for the device's life and shared
@@ -719,6 +725,8 @@ pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height:
     set(&mut r, 208, 1); // DESTBLENDALPHA zero
     set(&mut r, 209, 1); // BLENDOPALPHA add
     st.render_states = r;
+    // Wine: wined3d_stateblock_reset zeroes it with the rest of the state.
+    st.base_vertex_index = 0;
     st.stage_states = (0..8)
         .map(|i| {
             let mut t = [0u32; 33];
@@ -830,7 +838,19 @@ fn heap_free(ctx: &mut Context, addr: u32) {
 
 /// A new object of `kind`: its interface pointer (vtable from the interface's exports).
 pub fn create(ctx: &mut Context, kind: Kind, mut obj: Object) -> u32 {
-    let this = match kind {
+    // On a d3d8 device the objects d3d8 hands out get d3d8's interfaces (d3d8/mod.rs).
+    let this = match crate::d3d8::new_object(ctx, kind) {
+        Some(this) => this,
+        None => create_d3d9(ctx, kind),
+    };
+    obj.refs = 1;
+    obj.kind = Some(kind);
+    lock().objects.insert(this, obj);
+    this
+}
+
+fn create_d3d9(ctx: &mut Context, kind: Kind) -> u32 {
+    match kind {
         Kind::D3D => IDirect3D9::new(ctx),
         Kind::Device => IDirect3DDevice9::new(ctx),
         Kind::SwapChain => IDirect3DSwapChain9::new(ctx),
@@ -846,11 +866,7 @@ pub fn create(ctx: &mut Context, kind: Kind, mut obj: Object) -> u32 {
         Kind::PixelShader => IDirect3DPixelShader9::new(ctx),
         Kind::StateBlock => IDirect3DStateBlock9::new(ctx),
         Kind::Query => IDirect3DQuery9::new(ctx),
-    };
-    obj.refs = 1;
-    obj.kind = Some(kind);
-    lock().objects.insert(this, obj);
-    this
+    }
 }
 
 /// Reference counts follow Wine's d3d9: a texture's level surfaces count on their texture
@@ -2196,6 +2212,30 @@ pub mod IDirect3D9 {
         ppReturnedDeviceInterface: u32,
     ) -> u32 {
         note("IDirect3D9::CreateDevice");
+        // A d3d9 device: its objects get d3d9's interfaces (a d3d8 device made before is gone).
+        lock().d3d8 = false;
+        create_device(
+            ctx,
+            Adapter,
+            DeviceType,
+            hFocusWindow,
+            BehaviorFlags,
+            pPresentationParameters,
+            ppReturnedDeviceInterface,
+        )
+    }
+
+    /// CreateDevice's work, shared with d3d8's (d3d8::create_device), which sets `State::d3d8`
+    /// first and passes d3d9's present parameters.
+    pub(crate) fn create_device(
+        ctx: &mut Context,
+        Adapter: u32,
+        DeviceType: u32,
+        hFocusWindow: u32,
+        BehaviorFlags: u32,
+        pPresentationParameters: u32,
+        ppReturnedDeviceInterface: u32,
+    ) -> u32 {
         // D3DPRESENT_PARAMETERS: BackBufferWidth, BackBufferHeight, BackBufferFormat,
         // BackBufferCount, MultiSampleType, MultiSampleQuality, SwapEffect, hDeviceWindow, Windowed,
         // EnableAutoDepthStencil, AutoDepthStencilFormat, Flags, FullScreen_RefreshRateInHz,

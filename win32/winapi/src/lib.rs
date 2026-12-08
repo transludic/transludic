@@ -43,6 +43,7 @@ pub mod crash;
 pub mod crtdll;
 pub mod crypt32;
 pub mod d3d6;
+pub mod d3d8;
 pub mod d3d9;
 pub mod d3d9_validator;
 pub mod d3dx9_27;
@@ -221,6 +222,20 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ),
     // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
     ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
+    // Direct3D 8 on the Direct3D 9 device (d3d8/): its interfaces' methods and the factory, for
+    // programs that import d3d8 or load it by name (layouts opt in with "dynamic d3d8"). Last,
+    // so no other program's builtins renumber.
+    ("d3d8", d3d8::IDirect3D8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DDevice8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DSwapChain8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DSurface8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DVolume8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DVertexBuffer8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DIndexBuffer8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DTexture8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DCubeTexture8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DVolumeTexture8::EXPORTS),
+    ("d3d8", &["Direct3DCreate8"]),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
