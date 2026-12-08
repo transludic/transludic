@@ -1,3 +1,4 @@
+import { parseBackendMap } from "./d3d9backend.js";
 // Build-time settings for a hosted build of the page (a static site: tools in deusex-web publish/,
 // vite.host.config.js), from VITE_THESEUS_* variables. The dev server sets none of them, and then
 // everything is as before: files from public/, modules from exe/, the test features on request.
@@ -73,6 +74,9 @@ export function wasmBase(): string | undefined {
 export const DIAG = import.meta.env.VITE_THESEUS_DIAG === "1";
 /** The programs a hosted build ships (comma-separated names, e.g. "rap_prog,utp_prog"). */
 export const GAMES = (import.meta.env.VITE_THESEUS_GAMES ?? "").split(",").filter(Boolean);
+/** The build's per-program Direct3D 9 backend preferences ("prog=gl,..."; publish/build.py's
+ * GAMES[...]["d3d9_backend"]): d3d9backend.ts. */
+export const D3D9_BACKENDS = parseBackendMap(import.meta.env.VITE_THESEUS_D3D9_BACKEND);
 /** Whether the build has each game (always, outside a hosted build): constants, so a hosted build
  * leaves the others' entries out of its code. */
 export const SHIP_RA = !HOSTED || import.meta.env.VITE_THESEUS_SHIP_RA === "1";
