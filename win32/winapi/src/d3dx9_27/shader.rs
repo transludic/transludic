@@ -254,6 +254,7 @@ fn device_caps(ctx: &mut Context, device: u32) -> [u32; 76] {
 }
 
 /// const char * (IDirect3DDevice9 *device)
+// Wine: dlls/d3dx9_36/shader.c D3DXGetPixelShaderProfile
 #[win32_derive::dllexport]
 pub fn D3DXGetPixelShaderProfile(ctx: &mut Context, device: u32) -> u32 {
     note("D3DXGetPixelShaderProfile");
@@ -268,6 +269,7 @@ pub fn D3DXGetPixelShaderProfile(ctx: &mut Context, device: u32) -> u32 {
 }
 
 /// const char * (IDirect3DDevice9 *device)
+// Wine: dlls/d3dx9_36/shader.c D3DXGetVertexShaderProfile
 #[win32_derive::dllexport]
 pub fn D3DXGetVertexShaderProfile(ctx: &mut Context, device: u32) -> u32 {
     note("D3DXGetVertexShaderProfile");
@@ -1337,6 +1339,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// ULONG ()
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXConstantTable::AddRef");
@@ -1350,6 +1353,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// ULONG ()
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXConstantTable::Release");
@@ -1371,6 +1375,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// void * ()
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_GetBufferPointer
     #[win32_derive::dllexport]
     pub fn GetBufferPointer(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXConstantTable::GetBufferPointer");
@@ -1378,6 +1383,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// DWORD ()
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_GetBufferSize
     #[win32_derive::dllexport]
     pub fn GetBufferSize(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXConstantTable::GetBufferSize");
@@ -1591,6 +1597,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; BOOL b)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetBool
     #[win32_derive::dllexport]
     pub fn SetBool(ctx: &mut Context, this: u32, device: u32, constant: u32, b: u32) -> u32 {
         note("ID3DXConstantTable::SetBool");
@@ -1598,6 +1605,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; const BOOL *b; UINT count)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetBoolArray
     #[win32_derive::dllexport]
     pub fn SetBoolArray(
         ctx: &mut Context,
@@ -1624,6 +1632,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; INT n)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetInt
     #[win32_derive::dllexport]
     pub fn SetInt(ctx: &mut Context, this: u32, device: u32, constant: u32, n: u32) -> u32 {
         note("ID3DXConstantTable::SetInt");
@@ -1631,6 +1640,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; const INT *n; UINT count)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetIntArray
     #[win32_derive::dllexport]
     pub fn SetIntArray(
         ctx: &mut Context,
@@ -1657,6 +1667,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; FLOAT f)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetFloat
     #[win32_derive::dllexport]
     pub fn SetFloat(ctx: &mut Context, this: u32, device: u32, constant: u32, f: f32) -> u32 {
         note("ID3DXConstantTable::SetFloat");
@@ -1664,6 +1675,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; const FLOAT *f; UINT count)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetFloatArray
     #[win32_derive::dllexport]
     pub fn SetFloatArray(
         ctx: &mut Context,
@@ -1712,6 +1724,7 @@ pub mod ID3DXConstantTable {
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; const D3DXVECTOR4 *vector;
     /// UINT count)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetVectorArray
     #[win32_derive::dllexport]
     pub fn SetVectorArray(
         ctx: &mut Context,
@@ -1769,6 +1782,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; const D3DXMATRIX *matrix)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetMatrix
     #[win32_derive::dllexport]
     pub fn SetMatrix(ctx: &mut Context, this: u32, device: u32, constant: u32, matrix: u32) -> u32 {
         note("ID3DXConstantTable::SetMatrix");
@@ -1776,6 +1790,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; const D3DXMATRIX *matrix; UINT count)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetMatrixArray
     #[win32_derive::dllexport]
     pub fn SetMatrixArray(
         ctx: &mut Context,
@@ -1790,6 +1805,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; const D3DXMATRIX **matrix; UINT count)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetMatrixPointerArray
     #[win32_derive::dllexport]
     pub fn SetMatrixPointerArray(
         ctx: &mut Context,
@@ -1812,6 +1828,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; const D3DXMATRIX *matrix)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetMatrixTranspose
     #[win32_derive::dllexport]
     pub fn SetMatrixTranspose(
         ctx: &mut Context,
@@ -1825,6 +1842,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; const D3DXMATRIX *matrix; UINT count)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetMatrixTransposeArray
     #[win32_derive::dllexport]
     pub fn SetMatrixTransposeArray(
         ctx: &mut Context,
@@ -1839,6 +1857,7 @@ pub mod ID3DXConstantTable {
     }
 
     /// HRESULT (IDirect3DDevice9 *device; D3DXHANDLE constant; const D3DXMATRIX **matrix; UINT count)
+    // Wine: dlls/d3dx9_36/shader.c ID3DXConstantTableImpl_SetMatrixTransposePointerArray
     #[win32_derive::dllexport]
     pub fn SetMatrixTransposePointerArray(
         ctx: &mut Context,
