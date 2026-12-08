@@ -545,20 +545,15 @@ pub fn DirectDrawEnumerateExA(
     ctx: &mut Context,
     lpCallback: u32,
     lpContext: u32,
-    _dwFlags: u32,
+    dwFlags: u32,
 ) -> DD {
-    static STRINGS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    let &(desc, name) = STRINGS.get_or_init(|| {
-        let mut put = |s: &[u8]| {
-            let a = crate::kernel32::lock()
-                .process_heap
-                .alloc(&mut ctx.memory, s.len() as u32 + 1);
-            ctx.memory[a..][..s.len()].copy_from_slice(s);
-            ctx.memory.write::<u8>(a + s.len() as u32, 0);
-            a
-        };
-        (put(b"Primary Display Driver"), put(b"display"))
-    });
+    // Wine: dlls/ddraw/main.c DirectDrawEnumerateExA: flags other than DDENUM_ATTACHED-
+    // SECONDARYDEVICES, DETACHEDSECONDARYDEVICES and NONDISPLAYDEVICES are invalid. (Secondary
+    // devices: there are none.)
+    if dwFlags & !0x7 != 0 {
+        return DD::ERR_INVALIDPARAMS;
+    }
+    let (desc, name) = enum_strings(ctx);
     ctx.call_guest(
         Cont(Context::enter_func, lpCallback),
         &[0, desc, name, lpContext, 0],
@@ -566,9 +561,60 @@ pub fn DirectDrawEnumerateExA(
     DD::OK
 }
 
+/// The enumerated device's description and driver name, in guest memory allocated once.
+fn enum_strings(ctx: &mut Context) -> (u32, u32) {
+    static STRINGS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *STRINGS.get_or_init(|| {
+        // (Short constant strings: their lengths can't overflow.)
+        let mut put = |s: &[u8]| {
+            let len = (s.len() as u32).saturating_add(1);
+            let a = crate::kernel32::lock()
+                .process_heap
+                .alloc(&mut ctx.memory, len);
+            crate::guest::write_bytes(&mut ctx.memory, a, s);
+            crate::guest::write_bytes(&mut ctx.memory, a.wrapping_add(s.len() as u32), &[0]);
+            a
+        };
+        (put(b"Primary Display Driver"), put(b"display"))
+    })
+}
+
+// Wine: dlls/ddraw/main.c DirectDrawEnumerateA
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> DD {
+    let (desc, name) = enum_strings(ctx);
+    ctx.call_guest(
+        Cont(Context::enter_func, lpCallback),
+        &[0, desc, name, lpContext],
+    );
+    DD::OK
+}
+
+/// Not implemented on Windows. Wine: dlls/ddraw/main.c DirectDrawEnumerateW.
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateW(_ctx: &mut Context, lpCallback: u32, _lpContext: u32) -> DD {
+    if lpCallback == 0 {
+        DD::ERR_INVALIDPARAMS
+    } else {
+        DD::ERR_UNSUPPORTED
+    }
+}
+
+/// Not implemented on Windows. Wine: dlls/ddraw/main.c DirectDrawEnumerateExW.
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateExW(
+    _ctx: &mut Context,
+    _lpCallback: u32,
+    _lpContext: u32,
+    _dwFlags: u32,
+) -> DD {
+    DD::ERR_UNSUPPORTED
+}
+
+// Wine: dlls/ddraw/main.c DirectDrawCreate (DDRAW_Create for IDirectDraw).
 #[win32_derive::dllexport]
 pub fn DirectDrawCreate(ctx: &mut Context, lpGUID: u32, lplpDD: u32, pUnkOuter: u32) -> DD {
-    DirectDrawCreateEx(ctx, lpGUID, lplpDD, 0, pUnkOuter)
+    create(ctx, lpGUID, lplpDD, None, pUnkOuter)
 }
 
 #[win32_derive::dllexport]
@@ -577,23 +623,39 @@ pub fn DirectDrawCreateEx(
     lpGuid: u32,
     lplpDD: u32,
     iid: u32,
-    _pUnkOuter: u32,
+    pUnkOuter: u32,
 ) -> DD {
-    assert!(lpGuid == 0);
-    let iid = if iid == 0 {
-        None
-    } else {
-        Some(ctx.memory.read::<GUID>(iid))
-    };
+    // Wine: dlls/ddraw/main.c DirectDrawCreateEx: only IDirectDraw7, else DDERR_INVALIDPARAMS.
+    let iid = crate::Ptr::<GUID>::new(iid).read(&ctx.memory);
+    if iid != Some(ddraw7::IID_IDirectDraw7) {
+        return DD::ERR_INVALIDPARAMS;
+    }
+    create(ctx, lpGuid, lplpDD, iid, pUnkOuter)
+}
 
+/// Wine: dlls/ddraw/main.c DDRAW_Create: the driver GUID picks a device type (any other value
+/// is the default HAL), *out is cleared first, and aggregation is refused.
+fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u32) -> DD {
+    if lplpDD != 0 {
+        ctx.memory.write(lplpDD, 0u32);
+    }
+    if outer != 0 {
+        return DD::CLASS_E_NOAGGREGATION;
+    }
     let addr: u32 = match iid {
         None => ddraw1::IDirectDraw::new(ctx),
-        Some(ddraw7::IID_IDirectDraw7) => ddraw7::IDirectDraw7::new(ctx),
-        _ => panic!(),
+        Some(_) => ddraw7::IDirectDraw7::new(ctx),
     };
 
     let mut ddraw = state().ddraw.borrow_mut();
-    assert!(ddraw.is_none());
+    if ddraw.is_some() {
+        // One DirectDraw object at a time (Release doesn't count references): a program that
+        // made one before, released or not, gets a new one in its place. Wine keeps each.
+        crate::faked::faked!(
+            "ddraw",
+            "a second DirectDraw object replaces the first (one object at a time)"
+        );
+    }
     *ddraw = Some(DirectDraw {
         addr,
         bytes_per_pixel: 4,

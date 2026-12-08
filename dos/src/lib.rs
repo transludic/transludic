@@ -1,10 +1,20 @@
-mod dma;
+//! DOS for real-mode (16-bit MZ and COM) programs, and (flat/) for flat 32-bit DOS/4GW ones.
+//!
+//! One machine serves both: the BIOS, DOS and the PC's hardware are the flat layer's (flat/:
+//! the 8259 PIC, the 8253 PIT, the keyboard controller, VGA, CMOS, the Sound Blaster with its
+//! DMA and OPL3; int 10h, 16h, 1Ah, 33h, 15h, 2Fh; DOS's int 21h), with their registers read
+//! as 16 bits and their pointers as segment:offset when the program runs in real mode
+//! (`ctx.cpu.real_mode`). What this file adds is what a real-mode program sees differently:
+//!
+//! - its `int n` goes through the IVT (`int`): a vector the program hooked runs its handler;
+//!   the others, and a handler that chains to the vector it replaced, reach the BIOS's
+//!   handler for the vector, a builtin at F000:FE00h + n (`bios_stub`) that runs the service;
+//! - hardware interrupts (flat::deliver_pending) call the IVT's handler (`irq16`);
+//! - DOS's real-mode memory, vectors, PSP and overlays (dosapi.rs).
+
 mod dosapi;
 pub mod flat;
 pub mod services;
-mod sound_blaster;
-mod timer;
-mod vga;
 
 use std::{
     cell::{RefCell, RefMut},
@@ -12,13 +22,16 @@ use std::{
 };
 
 use host::SingleThreader;
-use runtime::{CPU, Context, EXEData, Mappings, Memory, Regs, SegOfs, segofs};
+use runtime::{CPU, Cont, Context, EXEData, Mappings, Memory, Regs, SegOfs, segofs};
 use zerocopy::FromBytes;
-
-use crate::{dma::DMA, sound_blaster::SoundBlaster, timer::PIT, vga::VGA};
 
 /// DOSBox-X loads com files into this segment.
 pub const DOSBOX_SEG: u16 = 0x813;
+
+/// A real-mode program's memory: every address a segment:offset can form (FFFF:FFFFh is
+/// 10FFEFh, the high memory area, as with the A20 line enabled), and room for a buffer that
+/// starts there, so a guest pointer never reaches past the end.
+pub const REAL_MEMORY: usize = 0x12_0000;
 
 pub fn ivt<'a>(mem: &'a mut Memory) -> &'a mut [SegOfs] {
     <[SegOfs]>::mut_from_prefix_with_elems(&mut mem.bytes, 0x400)
@@ -54,9 +67,9 @@ impl PSP {
     }
 
     fn set_args(&mut self, args: &str) {
-        assert!(args.len() <= 0x7e);
+        let args = &args.as_bytes()[..args.len().min(0x7e)];
         self.args_len = args.len() as u8;
-        self.args[..args.len()].copy_from_slice(args.as_bytes());
+        self.args[..args.len()].copy_from_slice(args);
         self.args[args.len()] = b'\r';
     }
 }
@@ -83,38 +96,33 @@ struct MCB {
 pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
     host::init();
 
-    let memory_size = 1 << 20;
-    let mut memory = Memory::leak_new(memory_size as usize);
+    let mut memory = Memory::leak_new(REAL_MEMORY);
     // programs can write to memory address zero to overwrite the IVT
     memory.null_page = false;
 
-    let ivt = ivt(&mut memory);
-    // cpu exception handler
-    ivt[0] = (0xf000, 0xca60).into(); // from dosbox
-    // TSR handler
-    // ivt[0x2f] = IVTEntry::from((0xf000, 0xd220)); // from dosbox
-    // expanded memory manager
-    // This is present if dosbox configured with ems=true, but leave out for now.
-    // ivt[0x67] = IVTEntry(0xc401, 0x4); // from dosbox
+    // The IVT (every vector at the BIOS's handler) and the BIOS data area, as the flat
+    // layer's.
+    flat::setup_bios(&mut memory);
 
-    let mut state = state();
-    state.psp_segment = (exe.image_base >> 4) as u16;
+    let psp = (exe.image_base >> 4) as u16;
+    {
+        let mut state = state();
+        state.psp_segment = psp;
+        state.dta = (psp, 0x80);
+    }
+    flat::state().dta = psp as u32 * 16 + 0x80;
 
-    // TODO: values copied from dosbox
-    *state.program_mcb(&mut memory) = MCB {
-        typ: b'M',
-        owner: U16::new(0x813),
-        size: U16::new(0x2cb1),
-        reserved: [0; 3],
-        owner_name: [0; 8],
-    };
+    // The program's memory block: all of conventional memory, as DOS gives an EXE (it gives
+    // back what it doesn't need with int 21h 4Ah).
+    dosapi::mcb::init(&mut memory, psp - 1, psp);
 
-    // from dosbox
+    // from dosbox; BLASTER as the emulated card (flat/sb.rs: base 220h, IRQ 5, DMA 1, high
+    // DMA 5), the flat layer's.
     let environment = [
         b"COMSPEC=Z:\\COMMAND.COM".as_slice(),
         b"PATH=Z:\\;Z:\\SYSTEM;Z:\\BIN;Z:\\DOS;Z:\\4DOS;Z:\\DEBUG;Z:\\TEXTUTIL",
         b"PROMPT=$P$G",
-        b"BLASTER=A220 I7 D1 H5 P330 T6",
+        b"BLASTER=A220 I5 D1 H5 P330 T6",
         b"",     // list terminator
         b"\x01", // count of following strings
         b"S:\\READ.EXE",
@@ -134,10 +142,29 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
     let mut mappings = Mappings::default();
     (exe.init)(&mut regs, &mut memory, &mut mappings);
 
-    let mut ctx = Context::new(CPU::default(), 0, 1, memory, exe.blocks, exe.funcs);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        1,
+        memory,
+        with_bios(exe.blocks),
+        exe.funcs,
+    );
     ctx.cpu.regs = regs;
     ctx.cpu.real_mode = true;
     ctx
+}
+
+/// The program's blocks and the BIOS's handlers (bios_stub), sorted by address.
+pub(crate) fn with_bios(blocks: &[(u32, runtime::ContFn)]) -> &'static [(u32, runtime::ContFn)] {
+    let mut all: Vec<(u32, runtime::ContFn)> = blocks.to_vec();
+    for (n, f) in BIOS_STUBS.iter().flatten().enumerate() {
+        let (seg, ofs) = flat::bios_vector(n as u8);
+        all.push((seg as u32 * 16 + ofs as u32, *f));
+    }
+    all.sort_by_key(|(a, _)| *a);
+    all.dedup_by_key(|(a, _)| *a);
+    Box::leak(all.into_boxed_slice())
 }
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
@@ -158,38 +185,64 @@ pub fn run_loop(
     let mut i = 0;
     while cond(ctx) {
         if allow_interrupts && i % 0x2000 == 0 {
-            // Note that we must release the state() lock to call the interrupt handler,
-            // and weirdly `while let Some(hanlder) = state().check` doesn't release it
-            // in its body?
-            loop {
-                let Some(handler) = state().check_interrupts(ctx) else {
-                    break;
-                };
-                log::info!("calling interrupt handler {handler}");
-                call_interrupt(ctx, handler);
-                break;
-            }
+            // The hardware interrupts that came due (the shared machine's: flat/hw.rs), and
+            // the host's input, frames and audio.
+            flat::deliver_pending(ctx);
         }
         f = f.0(ctx);
         i += 1;
     }
 }
 
-/// Call a seg:ofs as an interrupt handler,
-/// which means putting 3 things on the stack so it can iret.
+/// A hardware interrupt `vector` came due (flat::deliver_pending, with the PIC's in-service
+/// bit set; it ends the interrupt when this returns): the IVT's handler runs, with an
+/// interrupt frame, until it irets. If it is the BIOS's own, its default runs directly: the
+/// timer (08h) counts the BIOS tick at 0040:006Ch; the others do nothing.
+pub fn irq16(ctx: &mut Context, vector: u8) {
+    let handler = ivt(&mut ctx.memory)[vector as usize];
+    if is_bios(handler, vector) {
+        bios_irq_default(ctx, vector);
+        return;
+    }
+    call_interrupt(ctx, handler);
+}
+
+fn is_bios(v: SegOfs, n: u8) -> bool {
+    (v.seg, v.ofs) == flat::bios_vector(n)
+}
+
+/// The BIOS's handler of hardware interrupt `vector`, with the PIC handled by the caller.
+fn bios_irq_default(ctx: &mut Context, vector: u8) {
+    if vector == 0x08 {
+        let t = ctx.memory.read::<u32>(0x46c);
+        ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+    }
+}
+
+/// Call a seg:ofs as an interrupt handler: an interrupt frame (flags, cs, ip) on the stack, run
+/// until it irets (the stack back where it was), then continue where we were (the frame's
+/// return address isn't used: it is the handler's own, a valid address).
 fn call_interrupt(ctx: &mut Context, handler: SegOfs) {
-    assert!(handler.seg != 0);
     let cs = ctx.cpu.regs.cs;
     let esp = ctx.cpu.regs.esp;
     ctx.push16(ctx.cpu.flags.bits() as u16);
-    // We need to push a return address here, but we won't use it for returning.
-    // So push the handler address as it's known to be a valid address.
     ctx.push16(handler.seg);
     ctx.push16(handler.ofs);
+    let f = ctx.jmpf16(handler.seg, handler.ofs);
+    run_loop(ctx, f, false, |ctx| ctx.cpu.regs.esp != esp);
+    ctx.cpu.regs.cs = cs;
+}
 
-    ctx.cpu.regs.cs = handler.seg;
-    let f = ctx.indirect16(handler);
-    // TODO: should check ss here too
+/// Call a far procedure seg:ofs (it returns with retf) with the registers as they are (a
+/// driver's callback into the program: the mouse event handler).
+pub fn call_far16(ctx: &mut Context, seg: u16, ofs: u16) {
+    let cs = ctx.cpu.regs.cs;
+    let esp = ctx.cpu.regs.esp;
+    // The return address: the procedure's own, never used (the loop ends when the stack is
+    // back where it was).
+    ctx.push16(seg);
+    ctx.push16(ofs);
+    let f = ctx.jmpf16(seg, ofs);
     run_loop(ctx, f, false, |ctx| ctx.cpu.regs.esp != esp);
     ctx.cpu.regs.cs = cs;
 }
@@ -202,44 +255,23 @@ pub fn run(exe: &EXEData) {
 static STATE: LazyLock<SingleThreader<RefCell<State>>> =
     LazyLock::new(|| SingleThreader::new(RefCell::new(State::new())));
 
+/// The real-mode layer's own state; the machine's (hardware, files, BIOS) is flat::state()'s.
 pub struct State {
     /// Whether the process has exited.
     // We wrap this in some threading goop so that we can check it on every iteration through the main trampoline.
     exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
     psp_segment: u16,
-    pit: PIT,
-    vga: Option<VGA>,
-    sound_blaster: SoundBlaster,
-    pub read_file: Option<Box<dyn FnMut(&str) -> Option<Vec<u8>>>>,
-    files: Vec<dosapi::File>,
-    dma: DMA,
+    /// The disk transfer area as the program set it (int 21h 1Ah, 2Fh): segment, offset.
+    dta: (u16, u16),
 }
 
 impl State {
     fn new() -> Self {
-        let mut files: Vec<dosapi::File> = vec![];
-        // Initial files: stdin, stdout, stderr, stdaux, stdprn; file handles are indexes into this vector
-        // TODO: the JFT belongs in the PSP I guess.
-        files.resize_with(5, Default::default);
         State {
             exited: Default::default(),
             psp_segment: 0,
-            pit: PIT::default(),
-            vga: None,
-            sound_blaster: SoundBlaster::default(),
-            read_file: None,
-            files,
-            dma: Default::default(),
+            dta: (0, 0x80),
         }
-    }
-
-    fn read_file(&mut self, path: &str) -> Option<Vec<u8>> {
-        let read_file = self.read_file.as_mut()?;
-        read_file(path)
-    }
-
-    fn program_mcb<'a>(&self, mem: &'a mut Memory) -> &'a mut MCB {
-        MCB::mut_from_bytes(&mut mem[segofs(self.psp_segment - 1, 0)..][..0x10]).unwrap()
     }
 }
 
@@ -247,144 +279,208 @@ pub fn state() -> RefMut<'static, State> {
     STATE.get().borrow_mut()
 }
 
-/// int10 is graphics calls.
-fn int10(ctx: &mut Context) {
-    let func = ctx.cpu.regs.get_ah();
-    match func {
-        0x0 => {
-            let mode = ctx.cpu.regs.get_al();
-            assert_eq!(mode, 0x13);
-            state().vga = Some(VGA::new());
-        }
-        _ => log::error!("TODO: int 10h (video) call {func:02x}"),
+/// `int n` from translated code, `next_ip` the instruction after it. As on the machine, it
+/// goes through the IVT: a vector the program hooked gets an interrupt frame and its handler;
+/// one still at the BIOS's handler is served here directly (what the handler would do, without
+/// the round trip), and execution continues at `next_ip` unless the service ends the program.
+pub fn int(ctx: &mut Context, next_ip: u16, interrupt: u8) -> Cont {
+    let v = ivt(&mut ctx.memory)[interrupt as usize];
+    if !is_bios(v, interrupt) {
+        ctx.push16(ctx.cpu.flags.bits() as u16);
+        ctx.push16(ctx.cpu.regs.cs);
+        ctx.push16(next_ip);
+        return ctx.jmpf16(v.seg, v.ofs);
     }
-}
-
-/// int 2f: multiplex interrupt for calling into TSR.
-/// https://en.wikibooks.org/wiki/First_steps_towards_system_programming_under_MS-DOS_7/Selected_interrupt_handlers#8.03_Interrupt_handlers,_loaded_by_drivers_and_TSR_programs
-fn int2f(ctx: &mut Context, next_ip: u16) {
-    let entry = ivt(&mut ctx.memory)[0x2f];
-    if !entry.is_null() {
-        log::info!("calling tsr {:x?}, esp={:x}", entry, ctx.cpu.regs.get_sp());
-        // TODO: centralize calling into x86 like in runtime::call32_x86.
-        // but interrupt calls are different because they also push/pop flags, hmm.
-        let orig_sp = ctx.cpu.regs.get_sp();
-        ctx.push16(0); // flags
-        ctx.push16(ctx.cpu.regs.get_cs()); // cs
-        ctx.push16(next_ip); // ip
-
-        let mut f = ctx.jmpf16(entry.seg, entry.ofs);
-        // TODO: loop until return address is popped, like runtime::cpu_loop.
-        while ctx.cpu.regs.get_sp() != orig_sp {
-            log::info!("loop esp={:x}", ctx.cpu.regs.get_sp());
-            // TODO: interrupts are disabled when calling interrupts, but also it appears
-            // the dosbox interrupt handlers immediately reenable interrupts when they are invoked.
-            // if i % 0x2000 == 0 {
-            //     state().check_interrupts(ctx);
-            // }
-            f = f.0(ctx);
-        }
-    } else {
-        log::error!("TODO: int2f TSR query, ax={:x}", ctx.cpu.regs.get_ax());
+    if let Some(next) = service(ctx, interrupt) {
+        return next;
     }
-}
-
-// TODO: should this take a Cont for next instead?
-pub fn int(ctx: &mut Context, next_ip: u16, interrupt: u8) -> runtime::Cont {
-    // https://en.wikibooks.org/wiki/First_steps_towards_system_programming_under_MS-DOS_7/Selected_interrupt_handlers
-    services::note_int(interrupt, ctx.cpu.regs.get_ax());
-    match interrupt {
-        0x10 => int10(ctx),
-        0x16 => {
-            // TODO: dos int 0x16, keyboard?
-            ctx.cpu.flags.insert(runtime::Flags::ZF);
-        }
-        0x21 => {
-            if let Some(next) = dosapi::int21(ctx) {
-                return next;
-            }
-        }
-        0x2f => int2f(ctx, next_ip),
-        _ => log::error!("TODO: dos int {interrupt:x}h"),
-    }
-    // TODO: interrupts are fall calls with far returns
     ctx.indirect16((ctx.cpu.regs.cs, next_ip).into())
 }
 
-bitflags::bitflags! {
-    /// Interrupt Mask Register
-    pub struct IMR: u8 {
-        const printer = 1 << 7;
-        const diskette = 1 << 6;
-        const disk = 1 << 5;
-        const serial1 = 1 << 4;
-        const serial2 = 1 << 3;
-        const video = 1 << 2;
-        const input = 1 << 1;
-        const timer = 1 << 0;
+/// The BIOS's handler of vector N (F000:FE00h + N; the IVT's entry until the program sets
+/// it), reached by a far jump or call from the program's own handler of N chaining to it, or
+/// by a hardware interrupt the program's handler passed on. A software interrupt's service runs
+/// and returns as the BIOS's do, with `retf 2`: its results in the flags too. A hardware
+/// interrupt's default (bios_irq_default) returns with `iret`.
+fn bios_stub<const N: u8>(ctx: &mut Context) -> Cont {
+    if let Some(next) = service(ctx, N) {
+        return next;
+    }
+    if matches!(N, 0x08..=0x0f | 0x70..=0x77) {
+        return ctx.iret16();
+    }
+    let ip = ctx.pop16();
+    let cs = ctx.pop16();
+    ctx.pop16(); // the caller's flags, discarded: the service's stand
+    ctx.jmpf16(cs, ip)
+}
+
+macro_rules! stub_row {
+    ($h:literal) => {
+        [
+            bios_stub::<{ $h * 16 }>,
+            bios_stub::<{ $h * 16 + 1 }>,
+            bios_stub::<{ $h * 16 + 2 }>,
+            bios_stub::<{ $h * 16 + 3 }>,
+            bios_stub::<{ $h * 16 + 4 }>,
+            bios_stub::<{ $h * 16 + 5 }>,
+            bios_stub::<{ $h * 16 + 6 }>,
+            bios_stub::<{ $h * 16 + 7 }>,
+            bios_stub::<{ $h * 16 + 8 }>,
+            bios_stub::<{ $h * 16 + 9 }>,
+            bios_stub::<{ $h * 16 + 10 }>,
+            bios_stub::<{ $h * 16 + 11 }>,
+            bios_stub::<{ $h * 16 + 12 }>,
+            bios_stub::<{ $h * 16 + 13 }>,
+            bios_stub::<{ $h * 16 + 14 }>,
+            bios_stub::<{ $h * 16 + 15 }>,
+        ]
+    };
+}
+
+/// The BIOS's handlers, by vector (16 rows of 16).
+static BIOS_STUBS: [[runtime::ContFn; 16]; 16] = [
+    stub_row!(0),
+    stub_row!(1),
+    stub_row!(2),
+    stub_row!(3),
+    stub_row!(4),
+    stub_row!(5),
+    stub_row!(6),
+    stub_row!(7),
+    stub_row!(8),
+    stub_row!(9),
+    stub_row!(10),
+    stub_row!(11),
+    stub_row!(12),
+    stub_row!(13),
+    stub_row!(14),
+    stub_row!(15),
+];
+
+/// Run a service with the registers as a 16-bit program has them: the flat layer's services
+/// read ECX, EDX, ESI, EDI as counts and offsets and may write whole 32-bit registers, so they
+/// see the high halves as zero, and the program's high halves come back unchanged (a real-mode
+/// DOS or BIOS call doesn't touch them).
+fn with_16bit_regs<T>(ctx: &mut Context, f: impl FnOnce(&mut Context) -> T) -> T {
+    let r = &mut ctx.cpu.regs;
+    let high = [r.eax, r.ebx, r.ecx, r.edx, r.esi, r.edi, r.ebp].map(|v| v & 0xffff_0000);
+    for v in [
+        &mut r.eax, &mut r.ebx, &mut r.ecx, &mut r.edx, &mut r.esi, &mut r.edi, &mut r.ebp,
+    ] {
+        *v &= 0xffff;
+    }
+    let out = f(ctx);
+    let r = &mut ctx.cpu.regs;
+    for (v, h) in [
+        &mut r.eax, &mut r.ebx, &mut r.ecx, &mut r.edx, &mut r.esi, &mut r.edi, &mut r.ebp,
+    ]
+    .into_iter()
+    .zip(high)
+    {
+        *v = h | (*v & 0xffff);
+    }
+    out
+}
+
+/// The real-mode program's segment bases for the flat layer's services that take them.
+fn real_bases(ctx: &Context) -> flat::bios::Real {
+    flat::bios::Real {
+        es: (ctx.cpu.regs.es as u32) << 4,
+        ds: (ctx.cpu.regs.ds as u32) << 4,
     }
 }
 
-/// IN — Input From Port
+/// The services of software interrupt `n` (the BIOS's and DOS's handlers): the shared
+/// machine's (flat/), with 16-bit registers. Some(next) if the program doesn't go on after the
+/// `int` (it ended).
+pub fn service(ctx: &mut Context, n: u8) -> Option<Cont> {
+    services::note_int(n, ctx.cpu.regs.get_ax());
+    with_16bit_regs(ctx, |ctx| {
+        match n {
+            // Terminate and stay resident: the run ends here (dosapi::tsr).
+            0x21 if ctx.cpu.regs.get_ah() == 0x31 => return Some(dosapi::tsr(ctx)),
+            0x10 => {
+                let real = real_bases(ctx);
+                flat::bios::int10_real(ctx, Some(&real));
+            }
+            0x16 => flat::bios::int16(ctx),
+            0x1a => flat::bios::int1a(ctx),
+            0x21 => {
+                let real = real_bases(ctx);
+                flat::int21::int21_real(ctx, &real);
+            }
+            0x2f => flat::bios::int2f(ctx),
+            0x33 => flat::bios::int33(ctx),
+            0x15 => flat::bios::int15(ctx),
+            // Equipment list (RBIL INT 11): the BIOS data area's word at 0040:0010h (the
+            // program may have changed it, as Fate of Atlantis does for the video bits).
+            0x11 => {
+                let w = ctx.memory.read::<u16>(0x410);
+                ctx.cpu.regs.set_ax(w);
+            }
+            // Conventional memory size (RBIL INT 12): KB, the BIOS data area's 0040:0013h.
+            0x12 => {
+                let kb = ctx.memory.read::<u16>(0x413);
+                ctx.cpu.regs.set_ax(kb);
+            }
+            // EMS (RBIL INT 67): no expanded memory manager (no EMM386: programs find none,
+            // the "EMMXXXX0" device doesn't open). Its vector is the BIOS's iret: registers
+            // unchanged, so a program that calls it anyway sees AH nonzero, an error (logged).
+            0x67 => flat::info_once(format!(
+                "int 67h ax={:04x}: no EMS driver (registers unchanged)",
+                ctx.cpu.regs.get_ax()
+            )),
+            // The hardware interrupts' vectors, reached by software (`int 08h`, or a handler
+            // passing the interrupt on): the BIOS's defaults (the timer counts its tick).
+            0x08..=0x0f | 0x70..=0x77 => bios_irq_default(ctx, n),
+            // Breakpoint, user timer tick, Ctrl-Break, critical error and Ctrl-C (03h, 1Ch,
+            // 1Bh, 23h, 24h): the BIOS's and DOS's defaults return at once (24h: AL = 00h,
+            // ignore the error; RBIL INT 24).
+            0x03 | 0x1b | 0x1c | 0x23 => {}
+            0x24 => ctx.cpu.regs.set_al(0),
+            // int 20h (RBIL INT 20, the PSP's first bytes): terminate with code 0.
+            0x20 => flat::exit(0),
+            _ => flat::info_once(format!(
+                "int {n:02x}h ax={:04x}: no handler (the BIOS's iret, registers unchanged)",
+                ctx.cpu.regs.get_ax()
+            )),
+        }
+        None
+    })
+}
+
+/// Supply the program's files (by DOS name) instead of the host's directory: they are then
+/// all the files there are, read-only (flat::files::Files::provider).
+pub fn set_read_file(f: impl FnMut(&str) -> Option<Vec<u8>> + 'static) {
+    flat::state().files.provider = Some(Box::new(f));
+}
+
+/// IN — Input From Port: the shared machine's ports (flat/hw.rs), absent ones reading FFh.
 pub fn in_(ctx: &mut Context, port: u16) -> u8 {
-    // BLASTER=A220 means sound ports are 226, 22a, 22c, and 22e
-    services::note_port(port, false);
-    match port {
-        0x21 => {
-            // pic data
-            log::info!("in({port:x}), read pic data");
-            0b1011_1100
-        }
-        0x220..=0x22f => state().sound_blaster.in_(ctx, port),
-        _ => {
-            todo!("in port {port:x}")
-        }
-    }
+    flat::hw::port_in(ctx, port, 8) as u8
 }
 
+/// IN AX, DX: two byte reads, port then port + 1.
+pub fn in16(ctx: &mut Context, port: u16) -> u16 {
+    flat::hw::port_in(ctx, port, 16) as u16
+}
+
+/// OUT: the shared machine's ports (flat/hw.rs), writes to absent ones logged and dropped.
 pub fn out(ctx: &mut Context, port: u16, data: u8) {
-    // log::info!("out({port:x}, {data:x})");
-    services::note_port(port, true);
-    let mut state = state();
-    match port {
-        0x0..=0x0f | 0x80..0x8f => state.dma.out(ctx, port, data),
-        0x21 => {
-            log::info!("out({port:x}, {data:b}), write pic data");
-        }
-        0x20 => { /* end of interrupt, ignore */ }
-        0x40..=0x43 => state.pit.out(ctx, port, data),
-        0x220..=0x22f => state.sound_blaster.out(ctx, port, data),
-        0x3C0..=0x3DF => state.vga.as_mut().unwrap().io_out(port, data),
-        _ => log::error!("TODO: out({:#x}, {:#x})", port, data),
-    }
+    flat::hw::port_out(ctx, port, 8, data as u32);
+}
+
+/// OUT DX, AX: two byte writes, AL to port, AH to port + 1 (as the VGA's index/data pairs take
+/// them).
+pub fn out16(ctx: &mut Context, port: u16, data: u16) {
+    flat::hw::port_out(ctx, port, 16, data as u32);
 }
 
 pub fn dump_com(ctx: &mut Context) -> &[u8] {
     let data = &ctx.memory[segofs(DOSBOX_SEG, 0x100)..];
-    let end = data.iter().rposition(|&x| x != 0);
-    let data = &data[..end.unwrap() + 1];
-    data
-}
-
-impl State {
-    fn check_interrupts(&mut self, ctx: &mut Context) -> Option<SegOfs> {
-        if self.pit.check_timer() {
-            return Some(ivt(&mut ctx.memory)[8]);
-        }
-
-        if self.sound_blaster.check(ctx, &mut self.dma) {
-            let vector_offset = 0x8; // 8259 offsets interrupts by this for IVT
-            let irq = 7; // from BLASTER
-            let handler = ivt(&mut ctx.memory)[vector_offset + irq];
-            return Some(handler);
-        }
-
-        if let Some(vga) = &mut self.vga {
-            vga.update_screen(ctx);
-        }
-
-        None
-    }
+    let end = data.iter().rposition(|&x| x != 0).map_or(0, |e| e + 1);
+    &data[..end]
 }
 
 /// Handler for address 0; what happens if the entry point returns.

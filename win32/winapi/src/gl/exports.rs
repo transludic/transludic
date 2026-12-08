@@ -768,16 +768,36 @@ pub fn glDrawRangeElementsEXT(
 ) {
     glDrawElements(ctx, mode, count, ty, indices)
 }
+// EXT_compiled_vertex_array: locking is a hint that the arrays won't change, letting a driver
+// cache transformed vertices; drawing without that cache is conformant (its spec, "Overview").
+// Mesa: src/mesa/main/varray.c _mesa_LockArraysEXT
 pub fn glLockArraysEXT(_ctx: &mut Context, _first: u32, _count: u32) {}
+// Mesa: src/mesa/main/varray.c _mesa_UnlockArraysEXT
 pub fn glUnlockArraysEXT(_ctx: &mut Context) {}
 
 // ---- Textures.
 
-pub fn glActiveTextureARB(_ctx: &mut Context, texture: u32) {
-    w(|f| f.st.active = unit_of(texture))
+const GL_INVALID_ENUM: u32 = 0x0500;
+
+/// The unit `texture` names (GL_TEXTURE0 + i), or None outside the units there are.
+fn valid_unit(texture: u32) -> Option<usize> {
+    let i = texture.wrapping_sub(0x84C0) as usize;
+    (i < UNITS).then_some(i)
 }
+// A unit outside GL_TEXTURE0..GL_TEXTURE0 + units is GL_INVALID_ENUM and changes nothing (ARB_multitexture).
+// Mesa: src/mesa/main/texstate.c active_texture
+pub fn glActiveTextureARB(_ctx: &mut Context, texture: u32) {
+    w(|f| match valid_unit(texture) {
+        Some(i) => f.st.active = i,
+        None => f.set_error(GL_INVALID_ENUM),
+    })
+}
+// Mesa: src/mesa/main/texstate.c _mesa_ClientActiveTexture
 pub fn glClientActiveTextureARB(_ctx: &mut Context, texture: u32) {
-    w(|f| f.st.client_active = unit_of(texture))
+    w(|f| match valid_unit(texture) {
+        Some(i) => f.st.client_active = i,
+        None => f.set_error(GL_INVALID_ENUM),
+    })
 }
 pub fn glGenTextures(ctx: &mut Context, n: u32, textures: u32) {
     let names = with(|f| f.gen_names(n as usize)).unwrap_or_default();
@@ -1236,7 +1256,13 @@ pub fn glReadBuffer(_ctx: &mut Context, _mode: u32) {}
 pub fn glHint(_ctx: &mut Context, _target: u32, _mode: u32) {}
 pub fn glShadeModel(_ctx: &mut Context, _mode: u32) {}
 pub fn glLineWidth(_ctx: &mut Context, _width: f32) {}
-pub fn glPointSize(_ctx: &mut Context, _size: f32) {}
+pub fn glPointSize(_ctx: &mut Context, size: f32) {
+    // WebGPU rasterises points one pixel wide; GL's wide points (GL 1.1 spec 3.3) aren't drawn.
+    // Size 1 is GL's default and what is drawn, so only other sizes are a fake.
+    if size != 1.0 {
+        crate::faked::faked!(kind: "flag", "opengl32", "glPointSize != 1 ignored: points are one pixel (WebGPU has no wide points)");
+    }
+}
 pub fn glDepthBoundsEXT(_ctx: &mut Context, _zmin: f64, _zmax: f64) {}
 
 /// glReadPixels: the frame read back as RGBA8 and packed as the program asks (every colour
@@ -1309,4 +1335,80 @@ pub fn swap_buffers(ctx: &mut Context) {
     #[cfg(not(target_family = "wasm"))]
     crate::webgpu::native::show(ctx);
     let _ = ctx;
+}
+
+/// ARB_multitexture's and EXT_compiled_vertex_array's entry points against their specs and Mesa.
+#[cfg(test)]
+mod multitexture_tests {
+    use super::*;
+
+    const GL_TEXTURE0: u32 = 0x84C0;
+
+    /// The front end is one global: tests that use it run one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn setup() -> (std::sync::MutexGuard<'static, ()>, Context) {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = crate::test_util::context();
+        super::super::create(64, 64);
+        // A clean slate: unit 0 active, no pending error.
+        with(|f| {
+            f.st.active = 0;
+            f.st.client_active = 0;
+            f.error = 0;
+        });
+        (guard, ctx)
+    }
+
+    #[test]
+    fn active_texture_selects_and_rejects() {
+        let (_g, mut ctx) = setup();
+        glActiveTextureARB(&mut ctx, GL_TEXTURE0 + 2);
+        assert_eq!(with(|f| f.st.active), Some(2));
+        assert_eq!(glGetError(&mut ctx), 0);
+        // One past the last unit: INVALID_ENUM, the active unit unchanged (Mesa active_texture).
+        glActiveTextureARB(&mut ctx, GL_TEXTURE0 + UNITS as u32);
+        assert_eq!(with(|f| f.st.active), Some(2));
+        assert_eq!(glGetError(&mut ctx), GL_INVALID_ENUM);
+        assert_eq!(glGetError(&mut ctx), 0, "glGetError clears the flag");
+        glActiveTextureARB(&mut ctx, 0);
+        assert_eq!(glGetError(&mut ctx), GL_INVALID_ENUM);
+        // The range accepted is what GL_MAX_TEXTURE_UNITS_ARB reports.
+        assert_eq!(with(|f| get(f, 0x84E2)).flatten(), Some(vec![UNITS as f32]));
+    }
+
+    #[test]
+    fn client_active_texture_selects_and_rejects() {
+        let (_g, mut ctx) = setup();
+        glClientActiveTextureARB(&mut ctx, GL_TEXTURE0 + 1);
+        assert_eq!(with(|f| f.st.client_active), Some(1));
+        glClientActiveTextureARB(&mut ctx, GL_TEXTURE0 + 99);
+        assert_eq!(with(|f| f.st.client_active), Some(1));
+        assert_eq!(glGetError(&mut ctx), GL_INVALID_ENUM);
+    }
+
+    #[test]
+    fn multitexcoord_sets_its_unit_only() {
+        let (_g, mut ctx) = setup();
+        let before = with(|f| f.st.units[0].texcoord).unwrap();
+        // (s, t) with r = 0 and q = 1 (GL 1.3 spec 2.7), on the unit named, whichever is active.
+        glMultiTexCoord2fARB(&mut ctx, GL_TEXTURE0 + 1, 0.25, 0.75);
+        assert_eq!(
+            with(|f| f.st.units[1].texcoord),
+            Some([0.25, 0.75, 0.0, 1.0])
+        );
+        assert_eq!(with(|f| f.st.units[0].texcoord), Some(before));
+        assert_eq!(glGetError(&mut ctx), 0);
+    }
+
+    #[test]
+    fn lock_arrays_is_a_hint() {
+        let (_g, mut ctx) = setup();
+        glActiveTextureARB(&mut ctx, GL_TEXTURE0 + 1);
+        glLockArraysEXT(&mut ctx, 0, 16);
+        glUnlockArraysEXT(&mut ctx);
+        // No error and no state change (EXT_compiled_vertex_array; Mesa main/varray.c).
+        assert_eq!(glGetError(&mut ctx), 0);
+        assert_eq!(with(|f| f.st.active), Some(1));
+    }
 }

@@ -519,11 +519,17 @@ impl<'a> CodeGen<'a> {
                 self.line(self.set_op(instr, 0, format!("input as u{}", op_size(instr, 0))));
             }
             Out if !self.module.is_dos() => {}
+            // Port I/O in a real-mode program: dos::in_/out for bytes, dos::in16/out16 for words
+            // (`in ax,dx`, `out dx,ax`: two byte accesses, port then port + 1).
             In => {
                 assert_eq!(instr.op_count(), 2);
-
+                let f = if op_size(instr, 0) == 16 {
+                    "in16"
+                } else {
+                    "in_"
+                };
                 self.line(format!(
-                    "let input = dos::in_(ctx, {} as u16);",
+                    "let input = dos::{f}(ctx, {} as u16);",
                     self.get_op(instr, 1)
                 ));
                 self.line(self.set_op(instr, 0, "input".into()));
@@ -536,7 +542,12 @@ impl<'a> CodeGen<'a> {
                 } else {
                     self.get_op(instr, 0)
                 };
-                self.line(format!("dos::out(ctx, {port}, {});", self.get_op(instr, 1)));
+                let f = if op_size(instr, 1) == 16 {
+                    "out16"
+                } else {
+                    "out"
+                };
+                self.line(format!("dos::{f}(ctx, {port}, {});", self.get_op(instr, 1)));
             }
 
             Lds | Les | Lfs | Lgs | Lss => {

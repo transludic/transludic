@@ -19,6 +19,11 @@ impl<T> SingleThreader<T> {
         }
     }
 
+    /// Whether this is the thread it was created on.
+    pub fn is_current(&self) -> bool {
+        std::thread::current().id() == self.id
+    }
+
     pub fn get(&self) -> &T {
         assert_eq!(std::thread::current().id(), self.id);
         &self.data

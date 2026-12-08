@@ -644,6 +644,47 @@ pub fn CreateFileMappingA(
     dwMaximumSizeLow: u32,
     lpName: u32,
 ) -> HANDLE {
+    let name = (lpName != 0).then(|| ctx.memory.read_str(lpName).to_string());
+    create_file_mapping(
+        ctx,
+        hFile,
+        flProtect,
+        dwMaximumSizeHigh,
+        dwMaximumSizeLow,
+        name,
+    )
+}
+
+// Wine: dlls/kernelbase/sync.c CreateFileMappingW (CreateFileMappingA's, with a UTF-16 name).
+#[win32_derive::dllexport]
+pub fn CreateFileMappingW(
+    ctx: &mut Context,
+    hFile: HANDLE,
+    lpFileMappingAttributes: u32,
+    flProtect: u32,
+    dwMaximumSizeHigh: u32,
+    dwMaximumSizeLow: u32,
+    lpName: u32,
+) -> HANDLE {
+    let name = (lpName != 0).then(|| ctx.memory.read_wstr(lpName).to_string_lossy());
+    create_file_mapping(
+        ctx,
+        hFile,
+        flProtect,
+        dwMaximumSizeHigh,
+        dwMaximumSizeLow,
+        name,
+    )
+}
+
+fn create_file_mapping(
+    ctx: &mut Context,
+    hFile: HANDLE,
+    flProtect: u32,
+    dwMaximumSizeHigh: u32,
+    dwMaximumSizeLow: u32,
+    name: Option<String>,
+) -> HANDLE {
     if hFile.to_raw() == u32::MAX {
         // Backed by the paging file: zeroed memory of the maximum size.
         let size = dwMaximumSizeLow;
@@ -653,7 +694,6 @@ pub fn CreateFileMappingA(
         }
         // A name made before (by this process: there is no other) is the same mapping, another
         // handle to it, with ERROR_ALREADY_EXISTS (its size stays).
-        let name = (lpName != 0).then(|| ctx.memory.read_str(lpName).to_string());
         if let Some(name) = &name {
             let mut k = lock();
             if let Some(&h) = k.names.get(name) {
@@ -671,7 +711,9 @@ pub fn CreateFileMappingA(
             return HANDLE::null();
         }
         let addr = super::state::mappings().alloc(SHARED_DESC.into(), size);
-        ctx.memory[addr..][..size as usize].fill(0);
+        if let Some(bytes) = crate::guest::bytes_mut(&mut ctx.memory, addr, size as usize) {
+            bytes.fill(0);
+        }
         shared().push((addr, runtime::round_to_page(size), 1));
         log::debug!("CreateFileMappingA: shared memory {name:?} ({size:#x} bytes) at {addr:#x}");
         let mut k = lock();

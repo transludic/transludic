@@ -325,6 +325,16 @@ fn simulate_rm_int(ctx: &mut Context, n: u8, at: u32) {
         0x21 => int21::int21_real(ctx, &real),
         0x16 => bios::int16(ctx),
         0x1a => bios::int1a(ctx),
+        0x2f => bios::int2f(ctx),
+        0x15 => bios::int15(ctx),
+        0x11 => ctx.cpu.regs.set_ax(0x0021),
+        0x12 => ctx.cpu.regs.set_ax(640),
+        // The BIOS's timer tick: the count at 0040:006Ch (and its user hook, 1Ch, an iret).
+        0x08 => {
+            let t = ctx.memory.read::<u32>(0x46c);
+            ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+        }
+        0x1c => {}
         _ => {
             todo_once(format!(
                 "DPMI 0300h: real-mode int {n:02x}h ax={:04x}",
@@ -530,18 +540,58 @@ pub fn int31(ctx: &mut Context) {
             let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
             simulate_rm_int(ctx, n, at);
         }
-        // Call real-mode procedures: none exist to call.
+        // Call a real-mode procedure with a far return (0301h) or iret (0302h) frame: CS:IP
+        // and the registers in the call structure at ES:EDI, the results back in it
+        // (DPMI 0.9). See real_mode_call for which procedures exist.
         0x0301 | 0x0302 => {
-            todo_once(format!("DPMI {ax:04x}h (call real-mode procedure)"));
-            fail(ctx, 0x8001);
+            let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
+            real_mode_call(ctx, at);
         }
-        // Allocate a real-mode callback: none can be called, but hand out an address.
+        // Allocate a real-mode callback (DPMI 0.9 0303h): ds:esi the protected-mode procedure,
+        // es:edi its real-mode call structure -> cx:dx the real-mode address that calls it;
+        // CF set if none is left (the spec has hosts give at least 16). Only real-mode code
+        // can call one, and none runs here (the BIOS and DOS services are ours): the
+        // addresses are handed out and freed, never entered (logged per procedure).
         0x0303 => {
-            todo_once("DPMI 0303h (real-mode callback)".into());
-            ctx.cpu.regs.set_cx(0xf000);
-            ctx.cpu.regs.set_dx(0xff53);
+            super::info_once(format!(
+                "DPMI 0303h: real-mode callback to {:04x}:{:08x} allocated; no real-mode code runs to call it",
+                ctx.get_sreg(3),
+                ctx.cpu.regs.esi
+            ));
+            let entry = (
+                ctx.get_sreg(3),
+                ctx.cpu.regs.esi,
+                ctx.get_sreg(0),
+                ctx.cpu.regs.edi,
+            );
+            let mut st = state();
+            match st.callbacks.iter().position(|c| c.is_none()) {
+                Some(i) => {
+                    st.callbacks[i] = Some(entry);
+                    drop(st);
+                    let (seg, ofs) = callback_address(i);
+                    ctx.cpu.regs.set_cx(seg);
+                    ctx.cpu.regs.set_dx(ofs);
+                }
+                None => {
+                    drop(st);
+                    fail(ctx, 0x8015);
+                }
+            }
         }
-        0x0304 => {}
+        // Free a real-mode callback (cx:dx): CF set if it isn't one.
+        0x0304 => {
+            let (seg, ofs) = (ctx.cpu.regs.get_cx(), ctx.cpu.regs.get_dx());
+            let i = (0..CALLBACKS).find(|&i| callback_address(i) == (seg, ofs));
+            let mut st = state();
+            match i {
+                Some(i) if st.callbacks[i].is_some() => st.callbacks[i] = None,
+                _ => {
+                    drop(st);
+                    fail(ctx, 0x8024);
+                }
+            }
+        }
         // Version 0.9, 32-bit, processor 486, PIC bases 08h and 70h.
         0x0400 => {
             ctx.cpu.regs.set_ax(0x005a);
@@ -637,8 +687,15 @@ pub fn int31(ctx: &mut Context) {
                 // The VBE framebuffer (int 10h 4F01h's PhysBasePtr).
                 set_bx_cx(ctx, phys - lfb.start + super::vga::LFB_BASE);
             } else {
-                todo_once(format!("DPMI 0800h: map physical {phys:#x}"));
-                fail(ctx, 0x8021);
+                // Any other physical address (DPMI 0.9: the host maps whatever is asked, for
+                // memory-mapped devices): nothing is there on this machine, which reads as an
+                // empty bus, all 1 bits. Each range maps once, to guest memory filled with FFh
+                // (writes stay there: a difference from an empty bus, logged).
+                let size = si_di(ctx).max(1);
+                match map_absent(ctx, phys, size) {
+                    Some(lin) => set_bx_cx(ctx, lin),
+                    None => fail(ctx, 0x8012),
+                }
             }
         }
         0x0801 => {}
@@ -662,6 +719,106 @@ pub fn int31(ctx: &mut Context) {
             fail(ctx, 0x8001);
         }
     }
+}
+
+/// 0800h for a physical range with no device: its linear address (the same one again for a
+/// range mapped before), or None if the heap has no room.
+fn map_absent(ctx: &mut Context, phys: u32, size: u32) -> Option<u32> {
+    let mut st = state();
+    if let Some(&(p, s, lin)) = st
+        .phys_maps
+        .iter()
+        .find(|&&(p, s, _)| phys >= p && phys as u64 + size as u64 <= p as u64 + s as u64)
+    {
+        let _ = s;
+        return Some(lin + (phys - p));
+    }
+    let lin = st.heap.alloc(size)?;
+    st.phys_maps.push((phys, size, lin));
+    drop(st);
+    super::info_once(format!(
+        "DPMI 0800h: physical {phys:#x} (+{size:#x}) has no device: mapped to {lin:#x}, reading FFh"
+    ));
+    ctx.memory.bytes[lin as usize..(lin + size) as usize].fill(0xff);
+    runtime::note_guest_top(lin + size);
+    Some(lin)
+}
+
+/// DPMI 0301h/0302h: call the real-mode procedure at the call structure's CS:IP. No real-mode
+/// code runs on this machine; the real-mode procedures that exist are the ones it provides:
+/// - a BIOS/DOS vector's entry (F000:FE00h + n, where the IVT points; also reached by
+///   chaining to an old real-mode handler): its service, as 0300h simulates int n;
+/// - the BIOS's dummy iret (F000:FF53h): returns at once;
+/// - the VBE window function (int 10h 4F01h's WinFuncPtr): a bank switch, as int 10h 4F05h;
+/// - a real-mode callback (0303h): its protected-mode procedure.
+/// A procedure of the program's own (real-mode code it copied into conventional memory) can't
+/// run: refused, CF set (logged).
+fn real_mode_call(ctx: &mut Context, at: u32) {
+    let rm = RmRegs::read(ctx, at);
+    let (vseg, vofs) = super::bios_vector(0);
+    if rm.cs == vseg && (vofs..=vofs + 0xff).contains(&rm.ip) {
+        simulate_rm_int(ctx, (rm.ip - vofs) as u8, at);
+        return;
+    }
+    if (rm.cs, rm.ip) == (0xf000, 0xff53) {
+        return;
+    }
+    if (rm.cs, rm.ip) == bios::VBE_WINDOW_FN {
+        // The window function takes 4F05h's registers (BH 0 set, 1 get; BL window; DX
+        // position) without AX.
+        ctx.memory
+            .write::<u32>(at + 28, (rm.eax & 0xffff_0000) | 0x4f05);
+        simulate_rm_int(ctx, 0x10, at);
+        let mut out = RmRegs::read(ctx, at);
+        out.eax = rm.eax;
+        out.write(ctx, at);
+        return;
+    }
+    if let Some(i) = (0..CALLBACKS).find(|&i| callback_address(i) == (rm.cs, rm.ip)) {
+        if let Some((sel, ofs, regs_sel, regs_ofs)) = state().callbacks[i] {
+            // The procedure sees ES:EDI = its call structure (a copy of the caller's) and
+            // DS:ESI = the real-mode stack; it returns with iret, the results in the structure.
+            // (call_handler gives it the flat selectors: EDI and ESI are linear.)
+            let regs = runtime::dos::seg_base_of(regs_sel).wrapping_add(regs_ofs);
+            // Either call structure past the end of memory: a program error, refused (logged)
+            // rather than a panic.
+            let len = ctx.memory.bytes.len();
+            if [at, regs]
+                .iter()
+                .any(|&a| (a as usize).saturating_add(0x32) > len)
+            {
+                log::warn!(
+                    "DPMI 0301h/0302h callback {i}: call structure at {at:#x} or {regs:#x} past the end of memory"
+                );
+                fail(ctx, 0x8021);
+                return;
+            }
+            let bytes = ctx.memory.bytes[at as usize..at as usize + 0x32].to_vec();
+            ctx.memory.bytes[regs as usize..regs as usize + 0x32].copy_from_slice(&bytes);
+            let saved = (ctx.cpu.regs, ctx.cpu.flags);
+            ctx.cpu.regs.edi = regs;
+            ctx.cpu.regs.esi = rm.ss as u32 * 16 + rm.sp as u32;
+            let _ = sel;
+            super::call_handler(ctx, ofs, false);
+            (ctx.cpu.regs, ctx.cpu.flags) = saved;
+            let bytes = ctx.memory.bytes[regs as usize..regs as usize + 0x32].to_vec();
+            ctx.memory.bytes[at as usize..at as usize + 0x32].copy_from_slice(&bytes);
+            return;
+        }
+    }
+    todo_once(format!(
+        "DPMI 0301h/0302h: the program's own real-mode procedure at {:04x}:{:04x} (no real-mode code runs here)",
+        rm.cs, rm.ip
+    ));
+    fail(ctx, 0x8001);
+}
+
+/// Real-mode callbacks (0303h): how many, and where each is (F000:FF00h up, below the BIOS
+/// iret at F000:FF53h).
+pub const CALLBACKS: usize = 16;
+
+pub fn callback_address(i: usize) -> (u16, u16) {
+    (0xf000, 0xff00 + i as u16 * 4)
 }
 
 fn clear(ctx: &mut Context, addr: u32, size: u32) {

@@ -1,11 +1,13 @@
 #!/bin/bash
-# audit-implicit-panics.sh [--accept] [report-file]: run clippy's restriction lints on winapi
-# (natively, and for wasm32 when that target is installed), then audit-implicit-panics.py on the
-# result: implicit panics (computed clamp bounds, indexing, slicing, unwrap, division, underflow
-# feeding an index) ranked by reachability, and a gate that fails on findings not in
-# win32/winapi/implicit-panics.accepted. A few minutes (a clippy check of winapi and its deps).
-#   --accept      rewrite the accepted list with the current findings (after review only)
-#   report-file   the full ranked list (default: target-panic/implicit-panics.txt)
+# audit-implicit-panics.sh [--accept] [report-file]: run clippy's restriction lints on each audited
+# crate, winapi and dos (natively, and for wasm32 when that target is installed), then
+# audit-implicit-panics.py on the result: implicit panics (computed clamp bounds, indexing,
+# slicing, unwrap, division, underflow feeding an index) ranked by reachability, and a gate that
+# fails on findings not in the crate's implicit-panics.accepted (win32/winapi/, dos/). A few
+# minutes (a clippy check of each crate and its deps).
+#   --accept      rewrite the accepted lists with the current findings (after review only)
+#   report-file   the full ranked list (default: target-panic/implicit-panics.txt; the dos
+#                 crate's beside it, implicit-panics-dos.txt)
 #   PANIC_GATE=0 skips it. CARGO_TARGET_DIR defaults to target-panic (clippy's own build).
 # Exit as audit-implicit-panics.py's: 0 pass, 1 new findings, 2 bad input or a build error.
 set -uo pipefail
@@ -20,22 +22,34 @@ LINTS=(-A clippy::all -W clippy::indexing_slicing -W clippy::arithmetic_side_eff
        -W clippy::unwrap_used -W clippy::expect_used -W clippy::get_unwrap -W clippy::panic
        -W clippy::integer_division -W clippy::modulo_arithmetic -W clippy::string_slice
        -W clippy::unreachable -W clippy::todo -W clippy::unimplemented)
-JSONS=()
-run() {  # run <name> [cargo args]: clippy's JSON into $OUT/<name>.json
-  local name=$1; shift
-  # (touch: clippy reports only for a crate it checks, not one cargo considers fresh.)
-  touch "$T/win32/winapi/src/lib.rs"
-  if (cd "$T" && timeout 3600 cargo clippy -p winapi --lib --message-format=json "$@" -- "${LINTS[@]}" \
-        > "$OUT/$name.json" 2> "$OUT/$name.log"); then
-    JSONS+=("$OUT/$name.json")
-  else
-    echo "implicit-panic gate: clippy ($name) failed (see $OUT/$name.log)"; tail -3 "$OUT/$name.log"
-    return 1
+# Audited crates: package, path, and (for a crate without dllexports) its entry points: the DOS
+# layers' dispatchers and port handlers, which translated code calls with the guest's registers.
+DOS_ENTRY='int|in_|in16|out|out16|service|bios_stub|irq16|interrupt|port_in|port_out|int21|int21_real|int10|int10_real|int16|int1a|int33|int2f|int15|int31|services|real_mode_call|deliver_pending|poll_host|mouse_events'
+rc=0
+for spec in "winapi:win32/winapi:" "dos:dos:$DOS_ENTRY"; do
+  IFS=: read -r PKG CRATE ENTRY <<< "$spec"
+  JSONS=()
+  run() {  # run <name> [cargo args]: clippy's JSON into $OUT/<name>.json
+    local name=$1; shift
+    # (touch: clippy reports only for a crate it checks, not one cargo considers fresh.)
+    touch "$T/$CRATE/src/lib.rs"
+    if (cd "$T" && timeout 3600 cargo clippy -p "$PKG" --lib --message-format=json "$@" -- "${LINTS[@]}" \
+          > "$OUT/$name.json" 2> "$OUT/$name.log"); then
+      JSONS+=("$OUT/$name.json")
+    else
+      echo "implicit-panic gate: clippy ($name) failed (see $OUT/$name.log)"; tail -3 "$OUT/$name.log"
+      return 1
+    fi
+  }
+  run "$PKG-native" || exit 2
+  # The web's build (cfg(target_family = "wasm") code); stable clippy checks it without build-std.
+  if rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown; then
+    run "$PKG-wasm32" --target wasm32-unknown-unknown || echo "implicit-panic gate: $PKG wasm32 pass skipped"
   fi
-}
-run native || exit 2
-# The web's build (cfg(target_family = "wasm") code); stable clippy checks it without build-std.
-if rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown; then
-  run wasm32 --target wasm32-unknown-unknown || echo "implicit-panic gate: wasm32 pass skipped"
-fi
-python3 -I "$T/audit-implicit-panics.py" "${JSONS[@]}" --report "$REPORT" $ACCEPT
+  R=$REPORT; [ "$PKG" = winapi ] || R=${REPORT%.txt}-$PKG.txt
+  python3 -I "$T/audit-implicit-panics.py" "${JSONS[@]}" --crate "$CRATE" ${ENTRY:+--entry "$ENTRY"} \
+    --report "$R" $ACCEPT
+  r=$?
+  [ $r -gt $rc ] && rc=$r
+done
+exit $rc
