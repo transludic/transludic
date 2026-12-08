@@ -903,7 +903,8 @@ fn validate_device() {
 
 /// Integer and boolean shader constants: 16 registers each; a count running past the end is
 /// clamped, not refused; NULL data and a first register past the end are D3DERR_INVALIDCALL.
-/// Expected values from Wine (wine 9.0, d3d9 on Xvfb, a test program run under it:
+/// Expected values from Wine 12.0-rc1 (deusex-web tools/wine_oracle/d3d9_oracle.c through
+/// tools/wine12.sh --display; output in d3d9_oracle.wine.txt:
 /// SetPixelShaderConstantB(14, b, 4) = D3D_OK and registers 14-15 set, 12-13 untouched;
 /// (12, 4), (15, 1) D3D_OK; (16, 1), (16, 0), (0, NULL, 1) D3DERR_INVALIDCALL;
 /// GetPixelShaderConstantB(14, 4) D3D_OK, (16, 1) D3DERR_INVALIDCALL), as
@@ -973,8 +974,8 @@ fn shader_constants_ib_clamp() {
 }
 
 /// SetPrivateData with NULL data and size 0 stores an empty entry (D3D_OK; GetPrivateData then
-/// reports size 0), for surfaces and vertex buffers alike. Expected values from Wine (wine 9.0,
-/// d3d9 on Xvfb, a test program run under it: SetPrivateData(NULL, 0) = D3D_OK,
+/// reports size 0), for surfaces and vertex buffers alike. Expected values from Wine 12.0-rc1
+/// (tools/wine_oracle/d3d9_oracle.c through tools/wine12.sh: SetPrivateData(NULL, 0) = D3D_OK,
 /// GetPrivateData(NULL, &size) = D3D_OK with size 0), as wined3d_private_store_set_private_data
 /// copies zero bytes. Found by: mutation (tools/mutation_check.py).
 #[test]
