@@ -1,3 +1,5 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B540000: builtin
 _itoa(0,10)=0
 _ltoa(0,10)=0
 _ultoa(0,10)=0
@@ -82,9 +84,9 @@ wcsstr(empty,empty)=-1
 wcsncmp(abc,abd,2)=0
 wcsncmp(abc,abd,3)=-1
 wcsncmp(abd,abc,3)=1
-wcsncmp(ab,abc,5)=-1
+wcsncmp(ab,abc,5)=-99
 wcsncmp(x,y,0)=0
-wcsncmp(e9,41,1)=1
+wcsncmp(e9,41,1)=168
 _wcsicmp(ABC,abd)=-1
 _wcsicmp(ABC,abc)=0
 _wcsicmp(c0,e0)=-32
@@ -647,7 +649,7 @@ _rmdir(none)=-1 errno=2 doserrno=2
 _chdir(dir)=0 errno=0
 _chdir: cwd ends in probe_dir=1
 _fullpath(NULL) is cwd\x.txt=1
-_fullpath(size 4)=00000000 errno=0
+_fullpath(size 4)=00000000 errno=34
 _chdir(..)=0
 _chdir(none)=-1 errno=2 doserrno=2
 _waccess(w)=0
@@ -665,7 +667,7 @@ _fullpath(size 3)=00000000 errno=34
 _fullpath(c:\x\y)=c:\x\y
 _fullpath(c:\x\y\)=c:\x\y\
 _fullpath(c:/x/../z)=c:\z
-_fullpath(c:\x\y,6)=(null) errno=0
+_fullpath(c:\x\y,6)=(null) errno=34
 _fullpath(c:\x\y,7)=c:\x\y
 _fullpath(c:\x\y,8)=c:\x\y
 atexit(NULL)=0

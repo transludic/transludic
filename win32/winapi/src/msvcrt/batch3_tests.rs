@@ -524,3 +524,106 @@ fn lowio_streams_ctype() {
         }
     });
 }
+
+/// The review's cases (issue 463's re-recording): std handles through _open_osfhandle, open-flag
+/// checks, _stat's path rules and modes, _memicmp's errno.
+#[test]
+fn handles_flags_stat_paths() {
+    in_own_process(
+        concat!(module_path!(), "::handles_flags_stat_paths"),
+        || {
+            in_temp_dir("review");
+            let mut ctx = ctx();
+            let fd = _open_osfhandle(&mut ctx, 0xF11E_0002, 0x4000);
+            wine(&format!("_open_osfhandle(stdout)>2={}", (fd > 2) as i32));
+            wine(&format!("_eof(stdout fd)={}", _eof(&mut ctx, fd)));
+            set_errno0(&mut ctx);
+            let dos_at = __doserrno(&mut ctx);
+            ctx.memory.write::<u32>(dos_at, 0);
+            let fd2 = _open_osfhandle(&mut ctx, 0x12345, 0);
+            let (e, dos) = (errno(&mut ctx), ctx.memory.read::<u32>(dos_at));
+            wine(&format!(
+                "_open_osfhandle(bogus)={fd2} errno={e} doserrno={dos}"
+            ));
+
+            std::fs::write("probe3r.txt", b"abc").unwrap();
+            let name = put(&mut ctx, A, b"probe3r.txt");
+            set_errno0(&mut ctx);
+            let fd = _sopen(&mut ctx, name, 0, 0x99, 0);
+            wine(&format!(
+                "_sopen(bad shflag)={fd} errno={}",
+                errno(&mut ctx)
+            ));
+            set_errno0(&mut ctx);
+            ctx.memory.write::<u32>(dos_at, 0);
+            let fd = _open(&mut ctx, name, O_TRUNC, 0);
+            let (e, dos) = (errno(&mut ctx), ctx.memory.read::<u32>(dos_at));
+            let size = if fd > 2 {
+                _filelength(&mut ctx, fd)
+            } else {
+                -2
+            };
+            wine(&format!(
+                "_open(RDONLY|TRUNC)>2={} errno={e} doserrno={dos} size={size}",
+                (fd > 2) as i32
+            ));
+            set_errno0(&mut ctx);
+            let x = put(&mut ctx, B, b"x");
+            let r = _write(&mut ctx, fd, x, 1);
+            wine(&format!(
+                "_write(RDONLY|TRUNC)={r} errno={}",
+                errno(&mut ctx)
+            ));
+            _close(&mut ctx, fd);
+            std::fs::write("probe3r.txt", b"abc").unwrap();
+            let fd = _open(&mut ctx, name, 3, 0);
+            set_errno0(&mut ctx);
+            let r = _read(&mut ctx, fd, BUF, 3);
+            wine(&format!(
+                "_open(mode 3)>2={} _read={r} errno={}",
+                (fd > 2) as i32,
+                errno(&mut ctx)
+            ));
+            set_errno0(&mut ctx);
+            let r = _write(&mut ctx, fd, x, 1);
+            wine(&format!("_write(mode 3)={r} errno={}", errno(&mut ctx)));
+            _close(&mut ctx, fd);
+
+            std::fs::create_dir_all("probe3_dir").unwrap();
+            let st = 0x5800;
+            let mut stat = |ctx: &mut Context, path: &str| {
+                let p = put(ctx, C, path.as_bytes());
+                set_errno0(ctx);
+                let r = _stat(ctx, p, st);
+                (r, errno(ctx), ctx.memory.read::<u16>(st + 6))
+            };
+            let (r, e, _) = stat(&mut ctx, "probe3_dir\\");
+            wine(&format!("_stat(dir\\)={r} errno={e}"));
+            let (r, e, _) = stat(&mut ctx, "probe3_dir/");
+            wine(&format!("_stat(dir/)={r} errno={e}"));
+            let (r, _, _) = stat(&mut ctx, "probe3_dir  ");
+            wine(&format!("_stat(dir blanks)={r}"));
+            std::fs::write("probe3x.exe", b"").unwrap();
+            std::fs::write("probe3x.Bat", b"").unwrap();
+            let (r, _, m) = stat(&mut ctx, "probe3x.exe");
+            wine(&format!("_stat(exe)={r} mode={m:#x}"));
+            let (r, _, m) = stat(&mut ctx, "probe3x.Bat");
+            wine(&format!("_stat(Bat)={r} mode={m:#x}"));
+            let (r, e, _) = stat(&mut ctx, "C:");
+            wine(&format!("_stat(C:)={r} errno={e}"));
+            let (r, _, m) = stat(&mut ctx, "C:\\");
+            wine(&format!("_stat(C:\\)={r} mode={m:#x}"));
+
+            let a = put(&mut ctx, A, b"ab\xe9");
+            let b = put(&mut ctx, B, b"AB\xc9");
+            set_errno0(&mut ctx);
+            let r = _memicmp(&mut ctx, a, b, 3);
+            wine(&format!("_memicmp(e9,c9)={r} errno={}", errno(&mut ctx)));
+            let a = put(&mut ctx, A, b"abc");
+            let b = put(&mut ctx, B, b"ABD");
+            set_errno0(&mut ctx);
+            let r = _memicmp(&mut ctx, a, b, 3);
+            wine(&format!("_memicmp(ascii)={r} errno={}", errno(&mut ctx)));
+        },
+    );
+}

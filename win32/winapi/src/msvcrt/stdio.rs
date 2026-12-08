@@ -30,6 +30,10 @@ pub(super) struct Fd {
     append: bool,
     /// A Ctrl-Z or the end was reached in text mode: reads give 0 until a seek.
     at_eof: bool,
+    /// What _open asked for (1 read, 2 write, 3 both, 0 neither: mode 3, no case in Wine's
+    /// access switch): reading or writing without it fails with EBADF, as the GENERIC_READ/WRITE
+    /// handle's ReadFile/WriteFile does under Wine (tools/wineprobe/msvcrt_batch3).
+    access: u8,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -75,6 +79,7 @@ pub(super) fn iob(ctx: &mut Context) -> u32 {
                     text: true,
                     append: false,
                     at_eof: false,
+                    access: 3,
                 },
             );
             let file = iob + size * i as u32;
@@ -128,6 +133,7 @@ fn new_fd(target: Target, text: bool, append: bool) -> i32 {
             text,
             append,
             at_eof: false,
+            access: 3,
         },
     );
     fd as i32
@@ -171,6 +177,9 @@ fn fd_info(fd: i32) -> Option<(Target, bool, bool)> {
 /// _write: bytes to a descriptor, "\n" as "\r\n" in text mode. Returns `data.len()`.
 fn fd_write(ctx: &mut Context, fd: i32, data: &[u8]) -> Result<usize, i32> {
     ensure_std(ctx);
+    if state().fd(fd).is_some_and(|f| f.access & 2 == 0) {
+        return Err(EBADF);
+    }
     let Some((target, text, append)) = fd_info(fd) else {
         return Err(EBADF);
     };
@@ -212,6 +221,9 @@ fn fd_write(ctx: &mut Context, fd: i32, data: &[u8]) -> Result<usize, i32> {
 /// "\r\n" and ends at Ctrl-Z. Returns the bytes stored (0 at the end).
 fn fd_read(ctx: &mut Context, fd: i32, dst: u32, count: u32) -> Result<u32, i32> {
     ensure_std(ctx);
+    if state().fd(fd).is_some_and(|f| f.access & 1 == 0) {
+        return Err(EBADF);
+    }
     let Some((target, text, _)) = fd_info(fd) else {
         return Err(EBADF);
     };
@@ -799,7 +811,7 @@ const S_IFREG: u16 = 0o100000;
 
 /// The size and kind of a path, if it exists.
 fn stat_path(path: &str) -> Option<(u64, bool)> {
-    let p = kernel32::resolve_path(path.trim_end_matches(['\\', '/']));
+    let p = kernel32::resolve_path(path);
     if host::fs::is_dir(&p) {
         return Some((0, true));
     }
@@ -807,27 +819,83 @@ fn stat_path(path: &str) -> Option<(u64, bool)> {
     Some((f.seek(SeekFrom::End(0)).ok()?, false))
 }
 
-/// struct _stat64 (the same in 32-bit and 64-bit code). Times aren't known: 0.
+/// What _stat and _stat64 report: (size, st_mode, drive number), or None for ENOENT.
+// Wine: dlls/msvcrt/file.c _wstat64: trailing blanks are dropped; "X:" alone and (msvcrt before
+// msvcr140) a trailing '\' or '/' not after ':' are ENOENT; mode is read for all, write unless
+// read-only, exec for directories and for .exe/.bat/.cmd/.com; st_dev = st_rdev = the drive
+// letter's number, else _getdrive() - 1. Times come from GetFileAttributesExW; host files
+// here carry none, so they stay 0 (faked).
+fn stat_info(path: &str) -> Option<(u64, u16, u32)> {
+    let p = path.trim_end_matches(' ');
+    let b = p.as_bytes();
+    if b.len() == 2 && b.get(1) == Some(&b':') {
+        return None;
+    }
+    if b.len() >= 2
+        && b.get(b.len().wrapping_sub(2)) != Some(&b':')
+        && matches!(b.last(), Some(b'\\' | b'/'))
+    {
+        return None;
+    }
+    let (size, dir) = stat_path(p)?;
+    crate::faked::faked!(
+        "msvcrt",
+        "_stat/_findfirst times are 0 (host files carry no times)"
+    );
+    let exec = !dir
+        && b.len() > 6
+        && b.get(b.len().wrapping_sub(4)) == Some(&b'.')
+        && p.get(p.len().wrapping_sub(3)..).is_some_and(|e| {
+            ["exe", "bat", "cmd", "com"]
+                .iter()
+                .any(|x| e.eq_ignore_ascii_case(x))
+        });
+    let mut mode = 0o444 | 0o222;
+    if dir {
+        mode |= S_IFDIR | 0o111;
+    } else {
+        mode |= S_IFREG;
+        if exec {
+            mode |= 0o111;
+        }
+    }
+    let letter = kernel32::drive_letter(p)
+        .or_else(|| {
+            kernel32::current_dir_win()
+                .bytes()
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+        })
+        .unwrap_or(b'C');
+    Some((size, mode, u32::from(letter.wrapping_sub(b'A'))))
+}
+
+/// struct _stat64 (the same in 32-bit and 64-bit code).
+// Wine: dlls/msvcrt/file.c _stat64 (_wstat64; see stat_info).
 #[win32_derive::dllexport(cdecl)]
 pub fn _stat64(ctx: &mut Context, path: u32, buf: u32) -> i32 {
     let name = ctx.memory.read_str(path);
-    let Some((size, dir)) = stat_path(&name) else {
+    let Some((size, mode, drive)) = stat_info(&name) else {
         set_errno(ctx, ENOENT);
         return -1;
     };
-    ctx.memory[buf..][..56].fill(0);
-    let drive = kernel32::drive_letter(&name).map_or(2, |d| (d - b'A') as u32);
-    let mode = if dir { S_IFDIR | 0o111 } else { S_IFREG } | 0o444 | 0o222;
+    for i in 0..56u32 {
+        ctx.memory.write::<u8>(buf.wrapping_add(i), 0);
+    }
     ctx.memory.write::<u32>(buf, drive);
-    ctx.memory.write::<u16>(buf + 6, mode);
-    ctx.memory.write::<i16>(buf + 8, 1);
-    ctx.memory.write::<u32>(buf + 16, drive);
-    ctx.memory.write::<u64>(buf + 24, size);
+    ctx.memory.write::<u16>(buf.wrapping_add(6), mode);
+    ctx.memory.write::<i16>(buf.wrapping_add(8), 1);
+    ctx.memory.write::<u32>(buf.wrapping_add(16), drive);
+    ctx.memory.write::<u64>(buf.wrapping_add(24), size);
     0
 }
 
 /// _findfirst64's struct _finddata64_t: attrib, three times, size, name[260].
 fn write_find(ctx: &mut Context, buf: u32, e: &kernel32::FindEntry) {
+    crate::faked::faked!(
+        "msvcrt",
+        "_stat/_findfirst times are 0 (host files carry no times)"
+    );
     ctx.memory[buf..][..304].fill(0);
     ctx.memory
         .write::<u32>(buf, if e.is_dir { 0x10 } else { 0x20 });
@@ -1026,11 +1094,33 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     }
     // _O_RANDOM, _O_SEQUENTIAL and _O_SHORT_LIVED are caching hints (FILE_FLAG_RANDOM_ACCESS,
     // FILE_FLAG_SEQUENTIAL_SCAN, FILE_ATTRIBUTE_TEMPORARY): no visible behaviour to match.
+    // Wine: _wsopen_dispatch refuses a share mode outside _SH_DENYRW/WR/RD/NO/_SH_SECURE (ERR,
+    // EINVAL from the dispatch, -1 from _sopen).
+    if !matches!(shflag, 0x10 | 0x20 | 0x30 | 0x40 | 0x80) {
+        return -1;
+    }
+    // Wine: _O_RDONLY|_O_TRUNC is TRUNCATE_EXISTING with GENERIC_READ, which truncates and
+    // gives a read-only descriptor (tools/wineprobe/msvcrt_batch3): the host file is cut first,
+    // then opened for reading.
+    if oflag & 3 == 0 && oflag & O_TRUNC != 0 && oflag & O_CREAT == 0 {
+        let p = kernel32::resolve_path(path);
+        let cut = host::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&p);
+        if let Err(e) = cut {
+            super::path::set_oserr(ctx, kernel32::io_error_code(&e));
+            return -1;
+        }
+    }
     let mut opts = host::fs::OpenOptions::new();
     match oflag & 3 {
         0 => opts.read(true),
         O_WRONLY => opts.write(true),
-        _ => opts.read(true).write(true),
+        O_RDWR => opts.read(true).write(true),
+        // Access mode 3 matches no case in Wine's switch: the file opens with no access, and
+        // reads and writes on it fail (Fd::access).
+        _ => opts.read(true),
     };
     if oflag & O_CREAT != 0 {
         if oflag & O_EXCL != 0 {
@@ -1039,7 +1129,7 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
             opts.write(true).create(true);
         }
     }
-    if oflag & O_TRUNC != 0 {
+    if oflag & O_TRUNC != 0 && (oflag & 3 != 0 || oflag & O_CREAT != 0) {
         opts.write(true).truncate(true);
     }
     if shflag != 0x40 {
@@ -1061,7 +1151,17 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     match opts.open(kernel32::resolve_path(path)) {
         Ok(file) => {
             let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
-            new_fd(Target::File(h), text, oflag & O_APPEND != 0)
+            let fd = new_fd(Target::File(h), text, oflag & O_APPEND != 0);
+            let access = match oflag & 3 {
+                0 => 1,
+                O_WRONLY => 2,
+                O_RDWR => 3,
+                _ => 0,
+            };
+            if let Some(f) = state().fds.get_mut(fd as usize).and_then(|f| f.as_mut()) {
+                f.access = access;
+            }
+            fd
         }
         Err(e) => {
             super::path::set_oserr(ctx, kernel32::io_error_code(&e));
@@ -1150,6 +1250,11 @@ pub fn _eof(_ctx: &mut Context, fd: i32) -> i32 {
     if state().fd(fd).is_some_and(|f| f.at_eof) {
         return 1;
     }
+    // A console: SetFilePointer fails for both the current and the end position, which then
+    // compare equal (Wine's _eof gives TRUE).
+    if matches!(fd_info(fd), Some((Target::Console(_), _, _))) {
+        return 1;
+    }
     let cur = fd_seek(fd, SeekFrom::Current(0));
     let end = fd_seek(fd, SeekFrom::End(0));
     match (cur, end) {
@@ -1235,25 +1340,30 @@ pub fn _get_osfhandle(ctx: &mut Context, fd: i32) -> u32 {
 }
 
 /// _open_osfhandle: a descriptor for a kernel32 file handle (_O_APPEND, _O_TEXT, _O_RDONLY).
-// Wine: dlls/msvcrt/file.c _open_osfhandle: -1 with EBADF for a handle GetFileType doesn't know;
+// Wine: dlls/msvcrt/file.c _open_osfhandle: -1 with msvcrt_set_errno(GetLastError()) for a
+// handle GetFileType doesn't know; a character device (the console) gets WX_TTY;
 // binary unless _O_TEXT is given (Wine adds _O_BINARY when neither mode is).
 #[win32_derive::dllexport(cdecl)]
 pub fn _open_osfhandle(ctx: &mut Context, handle: u32, flags: i32) -> i32 {
-    let known = matches!(
-        kernel32::lock()
-            .objects
-            .get(crate::HANDLE::from_raw(handle)),
-        Some(Object::File(_))
-    );
-    if !known {
-        set_errno(ctx, EBADF);
-        return -1;
-    }
-    new_fd(
-        Target::File(handle),
-        flags & O_TEXT != 0,
-        flags & O_APPEND != 0,
-    )
+    // The standard handles (GetStdHandle's) are the console: GetFileType FILE_TYPE_CHAR, WX_TTY.
+    let target = match handle {
+        0xF11E_0001 => Target::Console(0),
+        0xF11E_0002 => Target::Console(1),
+        0xF11E_0003 => Target::Console(2),
+        h if matches!(
+            kernel32::lock().objects.get(crate::HANDLE::from_raw(h)),
+            Some(Object::File(_))
+        ) =>
+        {
+            Target::File(h)
+        }
+        // GetFileType fails with ERROR_INVALID_HANDLE: msvcrt_set_errno gives EBADF.
+        _ => {
+            super::path::set_oserr(ctx, 6);
+            return -1;
+        }
+    };
+    new_fd(target, flags & O_TEXT != 0, flags & O_APPEND != 0)
 }
 
 /// _filbuf: the next character of an empty stream buffer (EOF at the end). Streams here are
@@ -1272,20 +1382,18 @@ pub fn _flsbuf(ctx: &mut Context, c: i32, file: u32) -> i32 {
 }
 
 /// struct _stat (32-bit): st_dev, st_ino, st_mode, st_nlink, st_uid, st_gid, st_rdev, st_size,
-/// st_atime, st_mtime, st_ctime; times unknown (0), as _stat64's.
+/// st_atime, st_mtime, st_ctime (see stat_info).
 // Wine: dlls/msvcrt/file.c _stat (_stat64 converted): -1 with ENOENT for no such path.
 #[win32_derive::dllexport(cdecl)]
 pub fn _stat(ctx: &mut Context, path: u32, buf: u32) -> i32 {
     let name = ctx.memory.read_str(path);
-    let Some((size, dir)) = stat_path(&name) else {
+    let Some((size, mode, drive)) = stat_info(&name) else {
         set_errno(ctx, ENOENT);
         return -1;
     };
     for i in 0..36u32 {
         ctx.memory.write::<u8>(buf.wrapping_add(i), 0);
     }
-    let drive = kernel32::drive_letter(&name).map_or(2, |d| u32::from(d.wrapping_sub(b'A')));
-    let mode = if dir { S_IFDIR | 0o111 } else { S_IFREG } | 0o444 | 0o222;
     ctx.memory.write::<u32>(buf, drive);
     ctx.memory.write::<u16>(buf.wrapping_add(6), mode);
     ctx.memory.write::<i16>(buf.wrapping_add(8), 1);
@@ -1299,6 +1407,10 @@ pub fn _stat(ctx: &mut Context, path: u32, buf: u32) -> i32 {
 
 /// struct _finddata_t (32-bit): attrib, time_create, time_access, time_write, size, name[260].
 fn write_find32(ctx: &mut Context, buf: u32, e: &kernel32::FindEntry) {
+    crate::faked::faked!(
+        "msvcrt",
+        "_stat/_findfirst times are 0 (host files carry no times)"
+    );
     for i in 0..280u32 {
         ctx.memory.write::<u8>(buf.wrapping_add(i), 0);
     }

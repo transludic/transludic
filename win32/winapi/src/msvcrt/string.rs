@@ -825,8 +825,17 @@ pub fn _memicmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
         return NLSCMPERROR;
     }
     for i in 0..n as usize {
-        let c1 = i32::from(lower_ansi(ctx.memory.read::<u8>(at(a, i))));
-        let c2 = i32::from(lower_ansi(ctx.memory.read::<u8>(at(b, i))));
+        let (b1, b2) = (
+            ctx.memory.read::<u8>(at(a, i)),
+            ctx.memory.read::<u8>(at(b, i)),
+        );
+        // A byte from 0x80 reaches _tolower_l as a negative int, which isn't a lead byte in
+        // the code page: EILSEQ (Wine: ctype.c _tolower_l).
+        if b1 >= 0x80 || b2 >= 0x80 {
+            set_errno(ctx, 42); // EILSEQ
+        }
+        let c1 = i32::from(lower_ansi(b1));
+        let c2 = i32::from(lower_ansi(b2));
         if c1 != c2 {
             return c1.wrapping_sub(c2);
         }

@@ -1,3 +1,5 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AEF0000: builtin
 x
 putchar=120
 _open(creat excl)>2=1
@@ -53,6 +55,23 @@ _findfirst(dir) attrib=0x10 name=probe3_dir
 _findfirst(none)=-1 errno=2
 _chmod=0
 _chmod(missing)=-1 errno=2
+_open_osfhandle(stdout)>2=1
+_eof(stdout fd)=1
+_open_osfhandle(bogus)=-1 errno=9 doserrno=6
+_sopen(bad shflag)=-1 errno=0
+_open(RDONLY|TRUNC)>2=1 errno=0 doserrno=0 size=0
+_write(RDONLY|TRUNC)=-1 errno=9
+_open(mode 3)>2=1 _read=-1 errno=9
+_write(mode 3)=-1 errno=9
+_stat(dir\)=-1 errno=2
+_stat(dir/)=-1 errno=2
+_stat(dir blanks)=0
+_stat(exe)=0 mode=0x81ff
+_stat(Bat)=0 mode=0x81ff
+_stat(C:)=-1 errno=2
+_stat(C:\)=0 mode=0x41ff
+_memicmp(e9,c9)=0 errno=42
+_memicmp(ascii)=-1 errno=0
 bsearch(7)=3 calls: 7
 bsearch(1)=0 calls: 7 3 1
 bsearch(13)=6 calls: 7 11 13

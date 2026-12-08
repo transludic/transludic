@@ -295,12 +295,18 @@ pub fn _exit(ctx: &mut Context, status: i32) {
     crate::kernel32::ExitProcess(ctx, status as u32);
 }
 
-/// msvcrt prints the message and exits with code 3.
+/// abort: raise(SIGABRT), then _exit(3). msvcrt.dll prints nothing; msvcr71/msvcr80/msvcr90
+/// and msvcr120 print "abnormal program termination" first.
+// Wine: dlls/msvcrt/exit.c abort (_WRITE_ABORT_MSG only when 0 < _MSVCR_VER < 100 or 120, to the
+// console here: no message box for console programs).
 #[win32_derive::dllexport(cdecl)]
 pub fn abort(ctx: &mut Context) {
+    let ver = super::version::msvcr_ver();
+    if (ver > 0 && ver < 100) || ver == 120 {
+        host::host().console_write(b"\nabnormal program termination\n");
+    }
     raise(ctx, SIGABRT);
-    host::host().console_write(b"\nabnormal program termination\n");
-    std::process::exit(3);
+    _exit(ctx, 3);
 }
 
 /// assert() failed: the message, then abort.
@@ -369,17 +375,22 @@ fn valid_signal(sig: i32) -> bool {
     )
 }
 
+/// signal: install `handler` for `sig`, returning the previous one; SIG_ERR (errno untouched)
+/// for a signal msvcrt doesn't handle or for SIG_ERR as the handler.
+// Wine: dlls/msvcrt/except.c signal (SIGABRT, SIGFPE, SIGILL, SIGSEGV, SIGINT, SIGTERM,
+// SIGBREAK; anything else is SIG_ERR without errno, tools/wineprobe/msvcrt_batch4).
 #[win32_derive::dllexport(cdecl)]
-pub fn signal(ctx: &mut Context, sig: i32, handler: u32) -> u32 {
-    if !valid_signal(sig) {
-        super::set_errno(ctx, EINVAL);
+pub fn signal(_ctx: &mut Context, sig: i32, handler: u32) -> u32 {
+    if handler == SIG_ERR || !valid_signal(sig) {
         return SIG_ERR;
     }
     state().signals.insert(sig, handler).unwrap_or(SIG_DFL)
 }
 
 /// Run the handler of `sig` (reset to the default first, as msvcrt does), or the default
-/// action: terminate with exit code 3.
+/// action: _exit(3).
+// Wine: dlls/msvcrt/except.c raise: an unknown signal is -1; SIG_DFL is _exit(3); otherwise the
+// handler is reset to SIG_DFL (SIGFPE included) and called, SIGFPE's with _FPE_EXPLICITGEN.
 #[win32_derive::dllexport(cdecl)]
 pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
     if !valid_signal(sig) {
@@ -388,15 +399,9 @@ pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
     let handler = state().signals.get(&sig).copied().unwrap_or(SIG_DFL);
     match handler {
         SIG_IGN => {}
-        SIG_DFL => {
-            if sig != SIGABRT {
-                std::process::exit(3);
-            }
-        }
+        SIG_DFL => _exit(ctx, 3),
         f => {
-            if sig != SIGFPE {
-                state().signals.insert(sig, SIG_DFL);
-            }
+            state().signals.insert(sig, SIG_DFL);
             if sig == SIGFPE {
                 call_cdecl(ctx, f, &[sig as u32, 0x8d]); // _FPE_EXPLICITGEN
             } else {

@@ -15,6 +15,8 @@
 mod batch2_tests;
 #[cfg(test)]
 mod batch3_tests;
+#[cfg(test)]
+mod batch4_tests;
 mod heap;
 mod math;
 mod musl;

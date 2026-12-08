@@ -178,11 +178,12 @@ pub fn _wmakepath(ctx: &mut Context, path: u32, drive: u32, dir: u32, fname: u32
 const MAX_PATH: u32 = 260;
 
 /// _fullpath/_wfullpath: GetFullPathName into `buf` (`size` characters), or a malloc'ed
-/// MAX_PATH buffer when `buf` is NULL; an empty or NULL path is the current directory.
-// Wine: dlls/msvcrt/dir.c _wfullpath: an empty path is _wgetcwd(buf, size); size < 4 is ERANGE; a
-// result GetFullPathNameW can't fit is NULL with errno untouched. Wine 12's msvcrt.dll does the
-// same for _fullpath (tools/wineprobe/msvcrt_batch1: sizes 0-3 ERANGE, 4-6 NULL for
-// "c:\x\y"), although dir.c's _fullpath reads as ERANGE for both.
+/// buffer when `buf` is NULL; an empty or NULL path is the current directory.
+// Wine: dlls/msvcrt/dir.c _wfullpath: an empty path is _wgetcwd(buf, size) (ERANGE when the
+// directory and its NUL don't fit); NULL buf mallocs MAX_PATH; size < 4 is ERANGE; a result
+// GetFullPathNameW can't fit is NULL with errno untouched. _fullpath instead resolves into a
+// MAX_PATH wide buffer, then: NULL buf is a strdup of the result, and a result whose length with
+// its NUL is over `size` is NULL with ERANGE.
 fn fullpath(ctx: &mut Context, wide: bool, buf: u32, rel: u32, size: u32) -> u32 {
     let rel_text = if rel == 0 {
         Vec::new()
@@ -196,9 +197,43 @@ fn fullpath(ctx: &mut Context, wide: bool, buf: u32, rel: u32, size: u32) -> u32
             .encode_utf16()
             .collect()
     };
+    let needed = u32::try_from(full.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(1);
+    if !wide {
+        if buf == 0 {
+            let p = super::heap::alloc(ctx, needed);
+            if p != 0 {
+                put(ctx, p, &full, false);
+            }
+            return p;
+        }
+        if needed > size {
+            set_errno(ctx, ERANGE);
+            return 0;
+        }
+        put(ctx, buf, &full, false);
+        return buf;
+    }
+    if rel_text.is_empty() {
+        // _wgetcwd(buf, size): NULL buf is a copy of the directory's own length.
+        let (dst, room) = if buf == 0 {
+            (super::heap::alloc(ctx, needed.saturating_mul(2)), needed)
+        } else {
+            (buf, size)
+        };
+        if dst == 0 {
+            return 0;
+        }
+        if needed > room {
+            set_errno(ctx, ERANGE);
+            return 0;
+        }
+        put(ctx, dst, &full, true);
+        return dst;
+    }
     let (dst, size) = if buf == 0 {
-        let unit = if wide { 2 } else { 1 };
-        let p = super::heap::alloc(ctx, MAX_PATH.wrapping_mul(unit));
+        let p = super::heap::alloc(ctx, MAX_PATH.wrapping_mul(2));
         if p == 0 {
             return 0;
         }
@@ -206,17 +241,16 @@ fn fullpath(ctx: &mut Context, wide: bool, buf: u32, rel: u32, size: u32) -> u32
     } else {
         (buf, size)
     };
-    if size < 4 || full.len() >= size as usize {
+    if size < 4 || needed > size {
         if buf == 0 {
             super::heap::release(ctx, dst);
         }
-        // Below 4 characters is ERANGE; a larger buffer the path doesn't fit is NULL alone.
         if size < 4 {
             set_errno(ctx, ERANGE);
         }
         return 0;
     }
-    put(ctx, dst, &full, wide);
+    put(ctx, dst, &full, true);
     dst
 }
 

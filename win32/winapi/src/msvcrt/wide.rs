@@ -110,15 +110,15 @@ pub fn wcsstr(ctx: &mut Context, s: u32, sub: u32) -> u32 {
         .map_or(0, |i| at(s, i.wrapping_mul(2)))
 }
 
-/// The sign of the first difference within n characters (-1, 0, 1).
-// Wine: dlls/msvcrt/wcs.c wcsncmp; Wine 12's msvcrt.dll answers -1/1 (tools/wineprobe/msvcrt_batch1:
-// "ab" against "abc" is -1, not -99).
+/// The difference of the first differing characters within n (*a - *b), 0 if none.
+// Wine: dlls/msvcrt/wcs.c wcsncmp: returns *str1 - *str2 (an earlier probe recorded -1/1: it ran
+// the host Wine 9's msvcrt, issue 463).
 #[win32_derive::dllexport(cdecl)]
 pub fn wcsncmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
     for i in 0..n as usize {
         let (c1, c2) = (wc(ctx, a, i), wc(ctx, b, i));
         if c1 != c2 || c1 == 0 {
-            return c1.cmp(&c2) as i32;
+            return i32::from(c1).wrapping_sub(i32::from(c2));
         }
     }
     0

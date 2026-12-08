@@ -217,11 +217,20 @@ pub fn tanh(ctx: &mut Context, x: f64) -> f64 {
 #[win32_derive::dllexport(cdecl)]
 pub fn sqrt(ctx: &mut Context, x: f64) -> f64 {
     // Wine: dlls/msvcrt/math.c MSVCRT_sqrt (sqrt_validate, i386): a NaN is a _DOMAIN error returning
-    // it; a negative number one returning the default NaN; zeros and infinities are themselves.
+    // it; a negative number one returning ret_nan(TRUE), (x - x) / (x - x), which Wine 12's
+    // build folds to the positive quiet NaN 7ff8... (tools/wineprobe/msvcrt_batch2); zeros and
+    // infinities are themselves.
     if x.is_nan() {
         math_error(ctx, DOMAIN, "sqrt", x, 0.0, quiet(x))
     } else if x < 0.0 {
-        math_error(ctx, DOMAIN, "sqrt", x, 0.0, default_nan())
+        math_error(
+            ctx,
+            DOMAIN,
+            "sqrt",
+            x,
+            0.0,
+            f64::from_bits(0x7ff8_0000_0000_0000),
+        )
     } else {
         libm::sqrt(x)
     }
@@ -488,10 +497,19 @@ pub fn _CIsinh(ctx: &mut Context) {
     ci1(ctx, sinh)
 }
 
-// Wine: dlls/msvcrt/math.c CREATE_FPU_FUNC1(_CIsqrt)
+// Wine: dlls/msvcrt/math.c CREATE_FPU_FUNC1(_CIsqrt, sqrt): the same domain errors as sqrt, but
+// a negative argument gives the x87 default NaN fff8... (recorded under Wine 12,
+// tools/wineprobe/msvcrt_batch1), where sqrt's ret_nan folds to 7ff8....
 #[win32_derive::dllexport(cdecl)]
 pub fn _CIsqrt(ctx: &mut Context) {
-    ci1(ctx, sqrt)
+    fn ci_sqrt(ctx: &mut Context, x: f64) -> f64 {
+        if x < 0.0 {
+            math_error(ctx, DOMAIN, "sqrt", x, 0.0, default_nan())
+        } else {
+            sqrt(ctx, x)
+        }
+    }
+    ci1(ctx, ci_sqrt)
 }
 
 // Wine: dlls/msvcrt/math.c CREATE_FPU_FUNC1(_CItan)

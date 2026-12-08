@@ -1,0 +1,24 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 00006F5121E00000: builtin
+_initterm: a b c
+_initterm(empty):|
+matherr type=1 name=log arg1=-1 retval=-1.#IND
+log(-1) handled=42 errno=0
+matherr type=1 name=log arg1=-1 retval=-1.#IND
+log(-1) unhandled=42 errno=33
+matherr type=3 name=exp arg1=1000 retval=1.#INF
+exp(1000) handled=42 errno=0
+signal(SIGINT) prev=00000000
+signal(SIGINT) again prev==on_sig 1
+signal(99)=FFFFFFFF errno=0
+raise(SIGINT)=0 got=2
+after raise handler=00000000
+raise(SIGINT ignored)=0
+raise(99)=-1
+raise(SIGTERM)=0 got=15
+_vsnwprintf=16 [002d.0031.0032.007c.0020.0020.0020.0061.0062.007c.007a.0020.0020.007c.0066.0066.0000.]
+_vsnwprintf(trunc)=-1 [0061.0062.0063.0064.cccc.]
+_vsnwprintf(exact)=6 [0061.0062.0063.0064.0065.0066.cccc.]
+_vsnwprintf(hs ls S)=11 [006e.0061.0072.0020.0077.0069.0064.0020.0062.0069.0067.0000.]
+w7
+wprintf=3
