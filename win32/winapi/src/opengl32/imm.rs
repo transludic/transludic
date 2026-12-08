@@ -914,3 +914,190 @@ pub fn glRectsv(ctx: &mut Context, v1: u32, v2: u32) {
     let c = [r(v1), r(v1.wrapping_add(2)), r(v2), r(v2.wrapping_add(2))];
     glRectf(ctx, c[0], c[1], c[2], c[3]);
 }
+
+// ---- glRasterPos (GL 1.1 spec 2.12): every form becomes glRasterPos4f (2: z 0, w 1; 3: w 1);
+// integer coordinates aren't normalized.
+
+/// glRasterPos4f: the current raster position (front.rs raster_pos). Pixel drawing at it
+/// (glDrawPixels, glBitmap) is a registered gap; the position, its validity, color, texture
+/// coordinates and distance are kept and read back.
+#[win32_derive::dllexport]
+pub fn glRasterPos4f(_ctx: &mut Context, x: f32, y: f32, z: f32, w: f32) {
+    if crate::gl::active() {
+        crate::faked::faked!(
+            "opengl32",
+            "glRasterPos on the compatibility front: no raster position"
+        );
+        return;
+    }
+    raster_pos(x, y, z, w);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos2d(ctx: &mut Context, x: f64, y: f64) {
+    glRasterPos4f(ctx, x as f32, y as f32, 0., 1.);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos2dv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<f64>(v);
+    let y = ctx.memory.read::<f64>(v.wrapping_add(8));
+    glRasterPos2d(ctx, x, y);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos2f(ctx: &mut Context, x: f32, y: f32) {
+    glRasterPos4f(ctx, x, y, 0., 1.);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos2fv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<f32>(v);
+    let y = ctx.memory.read::<f32>(v.wrapping_add(4));
+    glRasterPos2f(ctx, x, y);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos2i(ctx: &mut Context, x: u32, y: u32) {
+    glRasterPos4f(ctx, x as i32 as f32, y as i32 as f32, 0., 1.);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos2iv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<u32>(v);
+    let y = ctx.memory.read::<u32>(v.wrapping_add(4));
+    glRasterPos2i(ctx, x, y);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos2s(ctx: &mut Context, x: u32, y: u32) {
+    glRasterPos4f(ctx, x as u16 as i16 as f32, y as u16 as i16 as f32, 0., 1.);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos2sv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<u16>(v) as u32;
+    let y = ctx.memory.read::<u16>(v.wrapping_add(2)) as u32;
+    glRasterPos2s(ctx, x, y);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos3d(ctx: &mut Context, x: f64, y: f64, z: f64) {
+    glRasterPos4f(ctx, x as f32, y as f32, z as f32, 1.);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos3dv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<f64>(v);
+    let y = ctx.memory.read::<f64>(v.wrapping_add(8));
+    let z = ctx.memory.read::<f64>(v.wrapping_add(16));
+    glRasterPos3d(ctx, x, y, z);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos3f(ctx: &mut Context, x: f32, y: f32, z: f32) {
+    glRasterPos4f(ctx, x, y, z, 1.);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos3fv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<f32>(v);
+    let y = ctx.memory.read::<f32>(v.wrapping_add(4));
+    let z = ctx.memory.read::<f32>(v.wrapping_add(8));
+    glRasterPos3f(ctx, x, y, z);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos3i(ctx: &mut Context, x: u32, y: u32, z: u32) {
+    glRasterPos4f(ctx, x as i32 as f32, y as i32 as f32, z as i32 as f32, 1.);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos3iv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<u32>(v);
+    let y = ctx.memory.read::<u32>(v.wrapping_add(4));
+    let z = ctx.memory.read::<u32>(v.wrapping_add(8));
+    glRasterPos3i(ctx, x, y, z);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos3s(ctx: &mut Context, x: u32, y: u32, z: u32) {
+    glRasterPos4f(
+        ctx,
+        x as u16 as i16 as f32,
+        y as u16 as i16 as f32,
+        z as u16 as i16 as f32,
+        1.,
+    );
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos3sv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<u16>(v) as u32;
+    let y = ctx.memory.read::<u16>(v.wrapping_add(2)) as u32;
+    let z = ctx.memory.read::<u16>(v.wrapping_add(4)) as u32;
+    glRasterPos3s(ctx, x, y, z);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos4d(ctx: &mut Context, x: f64, y: f64, z: f64, w: f64) {
+    glRasterPos4f(ctx, x as f32, y as f32, z as f32, w as f32);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos4dv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<f64>(v);
+    let y = ctx.memory.read::<f64>(v.wrapping_add(8));
+    let z = ctx.memory.read::<f64>(v.wrapping_add(16));
+    let w = ctx.memory.read::<f64>(v.wrapping_add(24));
+    glRasterPos4d(ctx, x, y, z, w);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos4fv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<f32>(v);
+    let y = ctx.memory.read::<f32>(v.wrapping_add(4));
+    let z = ctx.memory.read::<f32>(v.wrapping_add(8));
+    let w = ctx.memory.read::<f32>(v.wrapping_add(12));
+    glRasterPos4f(ctx, x, y, z, w);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos4i(ctx: &mut Context, x: u32, y: u32, z: u32, w: u32) {
+    glRasterPos4f(
+        ctx,
+        x as i32 as f32,
+        y as i32 as f32,
+        z as i32 as f32,
+        w as i32 as f32,
+    );
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos4iv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<u32>(v);
+    let y = ctx.memory.read::<u32>(v.wrapping_add(4));
+    let z = ctx.memory.read::<u32>(v.wrapping_add(8));
+    let w = ctx.memory.read::<u32>(v.wrapping_add(12));
+    glRasterPos4i(ctx, x, y, z, w);
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos4s(ctx: &mut Context, x: u32, y: u32, z: u32, w: u32) {
+    glRasterPos4f(
+        ctx,
+        x as u16 as i16 as f32,
+        y as u16 as i16 as f32,
+        z as u16 as i16 as f32,
+        w as u16 as i16 as f32,
+    );
+}
+
+#[win32_derive::dllexport]
+pub fn glRasterPos4sv(ctx: &mut Context, v: u32) {
+    let x = ctx.memory.read::<u16>(v) as u32;
+    let y = ctx.memory.read::<u16>(v.wrapping_add(2)) as u32;
+    let z = ctx.memory.read::<u16>(v.wrapping_add(4)) as u32;
+    let w = ctx.memory.read::<u16>(v.wrapping_add(6)) as u32;
+    glRasterPos4s(ctx, x, y, z, w);
+}

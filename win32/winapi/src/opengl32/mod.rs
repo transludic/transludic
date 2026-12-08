@@ -1965,36 +1965,6 @@ pub fn glPrioritizeTextures(_ctx: &mut Context, a0: i32, a1: u32, a2: u32) {
 }
 
 #[win32_derive::dllexport]
-pub fn glRasterPos2i(_ctx: &mut Context, a0: i32, a1: i32) {
-    if list::save(move |c| glRasterPos2i(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "raster position and pixel drawing (glRasterPos*, glDrawPixels): nothing is drawn (GL 1.1 spec 2.12, 3.6)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glRasterPos2f(_ctx: &mut Context, a0: f32, a1: f32) {
-    if list::save(move |c| glRasterPos2f(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "raster position and pixel drawing (glRasterPos*, glDrawPixels): nothing is drawn (GL 1.1 spec 2.12, 3.6)"
-    );
-}
-
-#[win32_derive::dllexport]
 pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32, a5: f32, a6: u32) {
     // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
     if list::save(move |c| glBitmap(c, a0, a1, a2, a3, a4, a5, a6)) {
@@ -2024,7 +1994,7 @@ pub fn glDrawPixels(_ctx: &mut Context, a0: i32, a1: i32, a2: u32, a3: u32, a4: 
     // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
     crate::faked::faked!(
         "opengl32",
-        "raster position and pixel drawing (glRasterPos*, glDrawPixels): nothing is drawn (GL 1.1 spec 2.12, 3.6)"
+        "pixel drawing (glDrawPixels): nothing is drawn at the raster position (GL 1.1 spec 3.6)"
     );
 }
 

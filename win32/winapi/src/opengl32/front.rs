@@ -85,6 +85,11 @@ pub struct Gl {
     edge: bool,
     /// glShadeModel(GL_FLAT).
     flat: bool,
+    /// glViewport and glDepthRange as set (the raster position's window transform, 2.10.1).
+    viewport: Option<[i32; 4]>,
+    depth_range: [f64; 2],
+    /// The current raster position (GL 1.1 spec 2.12, table 6.5).
+    raster: Raster,
     /// Between glBegin and glEnd: the mode and the vertices so far.
     immediate: Option<(u32, Vec<Vertex>)>,
     vertex_array: Array,
@@ -388,6 +393,9 @@ impl Gl {
             index: 1.,
             edge: true,
             flat: false,
+            viewport: None,
+            depth_range: [0., 1.],
+            raster: Raster::default(),
             immediate: None,
             vertex_array: Array::default(),
             color_array: Array::default(),
@@ -1285,7 +1293,99 @@ pub fn hint(target: u32, mode: u32) {
 /// glGetIntegerv's pnames whose floats map [-1, 1] onto the whole integer range instead of
 /// rounding (GL 1.1 spec 6.1.2: RGBA color components and normal coordinates).
 pub fn get_is_normalized(pname: u32) -> bool {
-    matches!(pname, 0x0b00 | 0x0b02) // GL_CURRENT_COLOR, GL_CURRENT_NORMAL
+    // GL_CURRENT_COLOR, GL_CURRENT_NORMAL, GL_CURRENT_RASTER_COLOR, GL_DEPTH_RANGE
+    matches!(pname, 0x0b00 | 0x0b02 | 0x0b04 | 0x0b70)
+}
+
+/// The current raster position's state (GL 1.1 spec 2.12; initial values from table 6.5).
+#[derive(Clone, Copy)]
+struct Raster {
+    pos: [f32; 4],
+    valid: bool,
+    distance: f32,
+    color: [f32; 4],
+    index: f32,
+    tc: [f32; 4],
+}
+
+impl Default for Raster {
+    fn default() -> Self {
+        Raster {
+            pos: [0., 0., 0., 1.],
+            valid: true,
+            distance: 0.,
+            color: [1.; 4],
+            index: 1.,
+            tc: [0., 0., 0., 1.],
+        }
+    }
+}
+
+/// Column-major `m` times the column vector `v`.
+fn transform(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
+    let [x, y, z, w] = v;
+    let row = |r: [f32; 4]| r[0] * x + r[1] * y + r[2] * z + r[3] * w;
+    [
+        row([m[0], m[4], m[8], m[12]]),
+        row([m[1], m[5], m[9], m[13]]),
+        row([m[2], m[6], m[10], m[14]]),
+        row([m[3], m[7], m[11], m[15]]),
+    ]
+}
+
+/// glRasterPos4f's work (GL 1.1 spec 2.12): the point is transformed as a vertex; clipped away,
+/// the raster position is invalid; else it is the window coordinates (2.10.1), with the current
+/// color, index and texture coordinates (no lighting on this front), and the eye-space
+/// distance. Compiled into lists.
+pub fn raster_pos(x: f32, y: f32, z: f32, w: f32) {
+    if list::save(move |_| raster_pos(x, y, z, w)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    with(|g| {
+        let m = &g.matrices;
+        let eye = transform(&m.m[MODELVIEW], [x, y, z, w]);
+        let clip = transform(&m.m[PROJECTION], eye);
+        let [cx, cy, cz, cw] = clip;
+        let inside = cw > 0. && [cx, cy, cz].iter().all(|c| -cw <= *c && *c <= cw);
+        if !inside {
+            g.raster.valid = false;
+            return;
+        }
+        let [vx, vy, vw, vh] = g
+            .viewport
+            .unwrap_or([0, 0, g.r.width as i32, g.r.height as i32]);
+        let [n, fr] = g.depth_range;
+        let (xd, yd, zd) = (cx / cw, cy / cw, cz / cw);
+        let tc = match m.texture() {
+            Some(t) => transform(t, g.tc),
+            None => g.tc,
+        };
+        g.raster = Raster {
+            pos: [
+                (xd + 1.) * vw as f32 / 2. + vx as f32,
+                (yd + 1.) * vh as f32 / 2. + vy as f32,
+                ((fr - n) / 2. * zd as f64 + (n + fr) / 2.) as f32,
+                cw,
+            ],
+            valid: true,
+            distance: (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt(),
+            color: g.color,
+            index: g.index,
+            tc,
+        };
+    });
+}
+
+/// glViewport's and glDepthRange's values as set, for the raster position.
+pub fn keep_viewport(v: [i32; 4]) {
+    with(|g| g.viewport = Some(v));
+}
+
+pub fn keep_depth_range(n: f64, f: f64) {
+    with(|g| g.depth_range = [n.clamp(0., 1.), f.clamp(0., 1.)]);
 }
 
 /// glShadeModel (GL 1.1 spec 2.13.7): GL_FLAT or GL_SMOOTH, else GL_INVALID_ENUM.
@@ -1345,6 +1445,21 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
             0x0b03 => f(&g.tc),             // GL_CURRENT_TEXTURE_COORDS
             0x0b43 => vec![b(g.edge)],      // GL_EDGE_FLAG
             0x0b54 => vec![if g.flat { 0x1d00 } else { 0x1d01 } as f64], // GL_SHADE_MODEL
+            // The raster position (table 6.5).
+            0x0b04 => f(&g.raster.color), // GL_CURRENT_RASTER_COLOR
+            0x0b05 => vec![g.raster.index as f64], // GL_CURRENT_RASTER_INDEX
+            0x0b06 => f(&g.raster.tc),    // GL_CURRENT_RASTER_TEXTURE_COORDS
+            0x0b07 => f(&g.raster.pos),   // GL_CURRENT_RASTER_POSITION
+            0x0b08 => vec![b(g.raster.valid)], // GL_CURRENT_RASTER_POSITION_VALID
+            0x0b09 => vec![g.raster.distance as f64], // GL_CURRENT_RASTER_DISTANCE
+            // GL_VIEWPORT (initially the window), GL_DEPTH_RANGE (table 6.6).
+            0x0ba2 => {
+                let v = g
+                    .viewport
+                    .unwrap_or([0, 0, g.r.width as i32, g.r.height as i32]);
+                v.iter().map(|&x| x as f64).collect()
+            }
+            0x0b70 => g.depth_range.to_vec(),
             // Transformation state (table 6.6).
             0x0ba0 => vec![m.mode_enum() as f64], // GL_MATRIX_MODE
             0x0ba3 => vec![m.depth(MODELVIEW) as f64], // GL_MODELVIEW_STACK_DEPTH
@@ -1981,6 +2096,7 @@ pub fn glDepthRange(_ctx: &mut Context, n: f64, f: f64) {
     }
     // Unreal Tournament's OpenGLDrv sets near > far; WebGL allows only near <= far (see
     // Gl::flip_depth).
+    keep_depth_range(n, f);
     change(|g| unsafe {
         g.flip_depth = n > f;
         g.r.gl.depth_range_f32(n.min(f) as f32, n.max(f) as f32)
@@ -2025,6 +2141,11 @@ pub fn glViewport(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
     if !list::outside_begin_end() {
         return;
     }
+    // Negative sizes are GL_INVALID_VALUE (GL 1.1 spec 2.10.1).
+    if w < 0 || h < 0 {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    keep_viewport([x, y, w, h]);
     change(|g| g.r.viewport(x, y, w, h));
 }
 

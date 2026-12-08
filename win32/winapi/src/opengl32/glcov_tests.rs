@@ -946,3 +946,120 @@ fn rect_variants() {
     glCallList(ctx, l);
     assert_eq!(px(16), [0, 255, 0, 255]);
 }
+
+/// 2.12 and 2.10.1: the raster position is the point through the matrices into window
+/// coordinates (xw = (xd + 1) w / 2 + x, zw = (f - n) zd / 2 + (n + f) / 2), with the current
+/// color and texture coordinates; clipped away it's invalid. Initial values: table 6.5.
+/// GL_VIEWPORT is initially the window (2.10.1).
+#[test]
+fn raster_position() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const POS: u32 = 0x0b07;
+    const VALID: u32 = 0x0b08;
+    const RCOLOR: u32 = 0x0b04;
+    const RTC: u32 = 0x0b06;
+    const DIST: u32 = 0x0b09;
+    const GL_VIEWPORT: u32 = 0x0ba2;
+    let p = SCRATCH + 0x100;
+    assert_eq!(floats(ctx, POS, 4), [0., 0., 0., 1.]);
+    assert_eq!(floats(ctx, VALID, 1), [1.]);
+    assert_eq!(floats(ctx, RCOLOR, 4), [1., 1., 1., 1.]);
+    assert_eq!(ints(ctx, GL_VIEWPORT, 4), [0, 0, 64, 64]);
+    // Identity matrices, viewport (0, 0, 64, 64), depth range [0, 1]: (0.5, -0.5, 0.5) lands at
+    // (48, 16, 0.75).
+    glColor4f(ctx, 0.25, 0.5, 0.75, 1.);
+    glTexCoord2f(ctx, 0.5, 0.25);
+    glRasterPos3f(ctx, 0.5, -0.5, 0.5);
+    assert_eq!(floats(ctx, POS, 4), [48., 16., 0.75, 1.]);
+    assert_eq!(floats(ctx, VALID, 1), [1.]);
+    assert_eq!(floats(ctx, RCOLOR, 4), [0.25, 0.5, 0.75, 1.]);
+    assert_eq!(floats(ctx, RTC, 4), [0.5, 0.25, 0., 1.]);
+    assert!(close(&floats(ctx, DIST, 1), &[(0.75f32).sqrt()]));
+    // Through a viewport and depth range of its own and a translation; integer forms.
+    glViewport(ctx, 10, 20, 32, 16);
+    glDepthRange(ctx, 0.5, 1.);
+    glTranslatef(ctx, 0.5, 0., 0.);
+    glRasterPos2i(ctx, 0, 1);
+    assert_eq!(floats(ctx, POS, 4), [10. + 1.5 * 16., 20. + 16., 0.75, 1.]);
+    glLoadIdentity(ctx);
+    let forms: [(&str, fn(&mut Context, u32)); 22] = [
+        ("2d", |c, _| glRasterPos2d(c, 0., 1.)),
+        ("2f", |c, _| glRasterPos2f(c, 0., 1.)),
+        ("2s", |c, _| glRasterPos2s(c, 0, 1)),
+        ("3d", |c, _| glRasterPos3d(c, 0., 1., 0.)),
+        ("3i", |c, _| glRasterPos3i(c, 0, 1, 0)),
+        ("3s", |c, _| glRasterPos3s(c, 0, 1, 0)),
+        ("4d", |c, _| glRasterPos4d(c, 0., 2., 0., 2.)),
+        ("4f", |c, _| glRasterPos4f(c, 0., 1., 0., 1.)),
+        ("4i", |c, _| glRasterPos4i(c, 0, 2, 0, 2)),
+        ("4s", |c, _| glRasterPos4s(c, 0, 1, 0, 1)),
+        ("2dv", |c, p| {
+            put::<f64>(c, p, &[0., 1.]);
+            glRasterPos2dv(c, p)
+        }),
+        ("2fv", |c, p| {
+            put::<f32>(c, p, &[0., 1.]);
+            glRasterPos2fv(c, p)
+        }),
+        ("2iv", |c, p| {
+            put::<i32>(c, p, &[0, 1]);
+            glRasterPos2iv(c, p)
+        }),
+        ("2sv", |c, p| {
+            put::<i16>(c, p, &[0, 1]);
+            glRasterPos2sv(c, p)
+        }),
+        ("3dv", |c, p| {
+            put::<f64>(c, p, &[0., 1., 0.]);
+            glRasterPos3dv(c, p)
+        }),
+        ("3fv", |c, p| {
+            put::<f32>(c, p, &[0., 1., 0.]);
+            glRasterPos3fv(c, p)
+        }),
+        ("3iv", |c, p| {
+            put::<i32>(c, p, &[0, 1, 0]);
+            glRasterPos3iv(c, p)
+        }),
+        ("3sv", |c, p| {
+            put::<i16>(c, p, &[0, 1, 0]);
+            glRasterPos3sv(c, p)
+        }),
+        ("4dv", |c, p| {
+            put::<f64>(c, p, &[0., 1., 0., 1.]);
+            glRasterPos4dv(c, p)
+        }),
+        ("4fv", |c, p| {
+            put::<f32>(c, p, &[0., 1., 0., 1.]);
+            glRasterPos4fv(c, p)
+        }),
+        ("4iv", |c, p| {
+            put::<i32>(c, p, &[0, 1, 0, 1]);
+            glRasterPos4iv(c, p)
+        }),
+        ("4sv", |c, p| {
+            put::<i16>(c, p, &[0, 1, 0, 1]);
+            glRasterPos4sv(c, p)
+        }),
+    ];
+    for (name, form) in forms {
+        glRasterPos2f(ctx, 0., 0.);
+        form(ctx, p);
+        let pos = floats(ctx, POS, 4);
+        // (0, 1) with w = 1 or (0, 2) with w = 2: x 10 + 16, y 20 + 16, z 0.75, w as given.
+        assert_eq!(pos[..3], [26., 36., 0.75], "glRasterPos{name}");
+    }
+    // Outside the clip volume: invalid (2.12).
+    glRasterPos2f(ctx, 2., 0.);
+    assert_eq!(floats(ctx, VALID, 1), [0.]);
+    glRasterPos2f(ctx, 0., 0.);
+    assert_eq!(floats(ctx, VALID, 1), [1.]);
+    // Not between glBegin and glEnd (2.6.3).
+    glBegin(ctx, GL_TRIANGLES);
+    glRasterPos2f(ctx, 0., 0.);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    glViewport(ctx, 0, 0, -1, 1);
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+}
