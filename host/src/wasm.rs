@@ -452,6 +452,34 @@ pub(crate) fn now_ms() -> f64 {
     PERF.with(|p| p.now())
 }
 
+/// A wait for the page's answer outside worker mode (`wasm_worker`, which every build-wasm.sh
+/// build has): the page can only answer once this thread returns to its event loop, which a
+/// synchronous call never does, so the call can't complete. A build without the feature is a
+/// configuration error (only `cargo check` makes one), not something a program can cause.
+#[cfg(not(feature = "wasm_worker"))]
+#[cold]
+fn no_worker(call: &str) -> ! {
+    panic!("host: {call} waits for the page, which needs worker mode (build with -F wasm_worker)")
+}
+
+/// A page message kind this module doesn't know: logged, and reported once per kind.
+#[cold]
+fn unknown_message(kind: i32) {
+    static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&kind) {
+        return;
+    }
+    seen.push(kind);
+    log::warn!("host: unknown page message kind {kind}: skipped");
+    crate::report(
+        "faked",
+        &format!(
+            "{{\"kind\":\"faked\",\"area\":\"host\",\"what\":\"page message kind {kind} unknown: skipped\",\"n\":1}}"
+        ),
+    );
+}
+
 /// How many input events the page has queued for the program (see poll_message), in shared
 /// memory: the page adds to it and notifies waiters (wait_input) as input arrives.
 static PENDING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -468,8 +496,10 @@ pub(crate) fn wait_input(ms: f64) {
     unsafe {
         std::arch::wasm32::memory_atomic_wait32(PENDING.as_ptr(), 0, (ms * 1e6) as i64);
     }
+    // Without worker mode (a check build; every build-wasm.sh build has it) the main thread
+    // can't block: returning early is within this wait's contract (an upper bound).
     #[cfg(not(feature = "wasm_worker"))]
-    unimplemented!("synchronous blocking requires worker mode");
+    let _ = ms;
 }
 
 /// The display's refreshes, counted by the page in shared memory (0 until it has its address,
@@ -501,8 +531,9 @@ pub(crate) fn wait_refresh(seen: u32, ms: f64) {
     unsafe {
         std::arch::wasm32::memory_atomic_wait32(REFRESHES.as_ptr(), seen as i32, (ms * 1e6) as i64);
     }
+    // Without worker mode, as wait_input: an early return.
     #[cfg(not(feature = "wasm_worker"))]
-    unimplemented!("synchronous blocking requires worker mode");
+    let _ = (seen, ms);
 }
 
 thread_local! {
@@ -574,7 +605,7 @@ impl Host {
                 );
             }
             #[cfg(not(feature = "wasm_worker"))]
-            unimplemented!("synchronous blocking requires worker mode");
+            no_worker("wait_gl");
         }
         note_wait(now_ms() - start);
     }
@@ -963,7 +994,12 @@ impl WebHostSendChannel {
             9 => host::Message::MouseWheel(buf[1]),
             10 => host::Message::ViewScroll(buf[1], buf[2]),
             11 => host::Message::Activate,
-            msg => todo!("host message {msg}"),
+            msg => {
+                // A page newer than this module (or a corrupt message): skipped, and reported
+                // once per kind, rather than ending the program.
+                unknown_message(msg);
+                return None;
+            }
         })
     }
 
@@ -1041,7 +1077,7 @@ impl WebHostSendChannel {
         note_wait(now_ms() - start);
 
         #[cfg(not(feature = "wasm_worker"))]
-        unimplemented!("synchronous blocking requires worker mode");
+        no_worker(msg);
     }
 
     fn send_async(&mut self, msg: &str, args: js_sys::Array) {
