@@ -1,0 +1,676 @@
+_itoa(0,10)=0
+_ltoa(0,10)=0
+_ultoa(0,10)=0
+_itoa(12345678,10)=12345678
+_ltoa(12345678,10)=12345678
+_ultoa(12345678,10)=12345678
+_itoa(-12345678,10)=-12345678
+_ltoa(-12345678,10)=-12345678
+_ultoa(4282621618,10)=4282621618
+_itoa(43690,2)=1010101010101010
+_ltoa(43690,2)=1010101010101010
+_ultoa(43690,2)=1010101010101010
+_itoa(1092009,36)=nell
+_ltoa(1092009,36)=nell
+_ultoa(1092009,36)=nell
+_itoa(5704,18)=hag
+_ltoa(5704,18)=hag
+_ultoa(5704,18)=hag
+_itoa(-1,16)=ffffffff
+_ltoa(-1,16)=ffffffff
+_ultoa(4294967295,16)=ffffffff
+_itoa(-1,2)=11111111111111111111111111111111
+_ltoa(-1,2)=11111111111111111111111111111111
+_ultoa(4294967295,2)=11111111111111111111111111111111
+_itoa(-2147483648,10)=-2147483648
+_ltoa(-2147483648,10)=-2147483648
+_ultoa(2147483648,10)=2147483648
+_itoa(-255,8)=37777777401
+_ltoa(-255,8)=37777777401
+_ultoa(4294967041,8)=37777777401
+_itoa(255,16)=ff
+_ltoa(255,16)=ff
+_ultoa(255,16)=ff
+_strlwr=mixed 123 Àé z@[`az{
+_strupr=MIXED 123 Àé Z@[`AZ{
+_strrev(abcde)=edcba
+_strrev(abcd)=dcba
+_strrev()=
+_memicmp(abC,ABd,2)=0
+_memicmp(abC,ABd,3)=-1
+_memicmp(Z,a,1)=25
+_memicmp(80,01,1)=127
+_memicmp(e9,c9,1)=0
+_memicmp(x,x,0)=0
+_isctype: 0 20 20 20 20 20 20 20 20 20 28 28 28 28 28 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 48 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 84 84 84 84 84 84 84 84 84 84 10 10 10 10 10 10 10 81 81 81 81 81 81 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 10 10 10 10 10 10 82 82 82 82 82 82 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 10 10 10 10 20 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+_isctype(256,ffff)=0
+_isctype(-2,ffff)=0
+isleadbyte(0x81)=0 isleadbyte(0xe0)=0
+_ismbblead(0x81)=0 _ismbblead(0xe0)=0
+_mbscmp(abc,abd)=-1
+_mbscmp(abc,abc)=0
+_mbscmp(b,a)=1
+_mbscmp(ab,abc)=-1
+_mbsicmp(ABC,abd)=-1
+_mbsicmp(ABC,abc)=0
+_mbsicmp(z,A)=25
+mbtowc(A,1)=1 0041
+mbtowc(e9,1)=1 00e9
+mbtowc(nul,1)=0 0000
+mbtowc(A,0)=0 1234
+mbtowc(NULL)=0
+wctomb(a)=1 61 errno=0
+wctomb(e9)=1 e9 errno=0
+wctomb(100)=-1 000000000058 errno=42
+wctomb(NULL,a)=-1 errno=34
+wctomb(NULL,100)=-1 errno=42
+wcsncpy(abc,6)=0061.0062.0063.
+wcsncpy(abc,6)[5]=0000 [6]=7777
+wcsncpy(abcdef,3)=0061 0062 0063 7777
+wcsncat(ab,cdef,2)=0061.0062.0063.0064.
+wcsncat(ab,cd,9)=0061.0062.0063.0064.
+wcschr(o)=4
+wcschr(0)=11
+wcschr(z)=-1
+wcsrchr(o)=7
+wcsrchr(0)=11
+wcsrchr(z)=-1
+wcsstr(wor)=6
+wcsstr(empty)=0
+wcsstr(worlds)=-1
+wcsstr(empty,empty)=-1
+wcsncmp(abc,abd,2)=0
+wcsncmp(abc,abd,3)=-1
+wcsncmp(abd,abc,3)=1
+wcsncmp(ab,abc,5)=-1
+wcsncmp(x,y,0)=0
+wcsncmp(e9,41,1)=1
+_wcsicmp(ABC,abd)=-1
+_wcsicmp(ABC,abc)=0
+_wcsicmp(c0,e0)=-32
+_wcsicmp([,a)=-6
+_wcsicmp(ab,abc)=-99
+_wcsnicmp(ABC,abd,2)=0
+_wcsnicmp(ABC,abd,3)=-1
+_wcsnicmp(x,y,0)=0
+towlower: 0061 007a 0061 0040 005b 00c0 00c9 0100 0391 0410 ff21 ffff
+towupper: 0041 005a 0041 0060 007b 00e0 00e9 00ff 0101 03b1 0430 ff41
+_wcsdup(dup)=0064.0075.0070.
+_wcsdup(NULL)=00000000
+_wcslwr=006d.0069.0078.0065.0064.0020.0031.00c0.00e9.007a.
+_wcsupr=004d.0049.0058.0045.0044.0020.0031.00c0.00e9.005a.
+wchars: 0000 0009 000a 000d 0020 0021 0030 0039 0041 0046 0047 0061 0066 0067 007e 007f 0080 0085 00a0 00aa 00b2 00b5 00b9 00ba 00bc 00c0 00d7 00df 00f7 00ff 0100 0101 2000 3000 0391 03b1 0410 0430 0660 0669 2028 4e00 ff10 ff21 feff ffff
+iswalpha: 0 0 0 0 0 0 0 0 101 101 101 102 102 102 0 0 0 0 0 0 0 0 0 0 0 101 0 102 0 102 101 102 0 0 101 102 101 102 0 0 0 100 0 101 0 0
+iswalnum: 0 0 0 0 0 0 4 4 101 101 101 102 102 102 0 0 0 0 0 0 4 0 4 0 0 101 0 102 0 102 101 102 0 0 101 102 101 102 4 4 0 100 4 101 0 0
+iswdigit: 0 0 0 0 0 0 4 4 0 0 0 0 0 0 0 0 0 0 0 0 4 0 4 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 4 4 0 0 4 0 0 0
+iswupper: 0 0 0 0 0 0 0 0 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 1 0 0 0 1 0 1 0 0 0 0 0 0 1 0 0
+iswlower: 0 0 0 0 0 0 0 0 0 0 0 2 2 2 0 0 0 0 0 0 0 0 0 0 0 0 0 2 0 2 0 2 0 0 0 2 0 2 0 0 0 0 0 0 0 0
+iswspace: 0 8 8 8 8 0 0 0 0 0 0 0 0 0 0 0 0 0 8 0 0 0 0 0 0 0 0 0 0 0 0 0 8 8 0 0 0 0 0 0 8 0 0 0 0 0
+iswpunct: 0 0 0 0 0 10 0 0 0 0 0 0 0 0 10 0 0 0 0 10 10 10 10 10 10 0 10 0 10 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+iswcntrl: 20 20 20 20 0 0 0 0 0 0 0 0 0 0 0 20 20 20 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0
+iswxdigit: 0 0 0 0 0 0 80 80 80 80 0 80 80 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 80 80 0 0
+iswprint: 0 40 0 0 40 10 4 4 101 101 101 102 102 102 10 0 0 0 40 10 14 10 14 10 10 101 10 102 10 102 101 102 0 40 101 102 101 102 4 4 0 100 4 101 40 0
+iswgraph: 0 0 0 0 0 10 4 4 101 101 101 102 102 102 10 0 0 0 0 10 14 10 14 10 10 101 10 102 10 102 101 102 0 0 101 102 101 102 4 4 0 100 4 101 0 0
+iswctype(ffff): 20 68 28 28 48 10 84 84 181 181 101 182 182 102 10 20 20 20 48 10 14 10 14 10 10 101 10 102 10 102 301 302 208 248 301 302 301 302 204 204 208 300 284 381 260 0
+_pwctype: 20 20 20 20 20 20 20 20 20 68 28 28 28 28 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 48 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 84 84 84 84 84 84 84 84 84 84 10 10 10 10 10 10 10 181 181 181 181 181 181 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 10 10 10 10 10 10 182 182 182 182 182 182 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 10 10 10 10 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 48 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 14 14 10 10 10 10 10 14 10 10 10 10 10 10 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 101 10 101 101 101 101 101 101 101 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 102 10 102 102 102 102 102 102 102 102
+wcstol(0,10)=123 end=3 errno=0
+wcstoul(0,10)=123 end=3 errno=0
+wcstol(1,10)=-42 end=5 errno=0
+wcstoul(1,10)=4294967254 end=5 errno=0
+wcstol(2,10)=7 end=2 errno=0
+wcstoul(2,10)=7 end=2 errno=0
+wcstol(3,10)=0 end=1 errno=0
+wcstoul(3,10)=0 end=1 errno=0
+wcstol(4,10)=0 end=1 errno=0
+wcstoul(4,10)=0 end=1 errno=0
+wcstol(5,10)=0 end=1 errno=0
+wcstoul(5,10)=0 end=1 errno=0
+wcstol(6,10)=0 end=1 errno=0
+wcstoul(6,10)=0 end=1 errno=0
+wcstol(7,10)=10 end=3 errno=0
+wcstoul(7,10)=10 end=3 errno=0
+wcstol(8,10)=0 end=0 errno=0
+wcstoul(8,10)=0 end=0 errno=0
+wcstol(9,10)=0 end=0 errno=0
+wcstoul(9,10)=0 end=0 errno=0
+wcstol(10,10)=0 end=0 errno=0
+wcstoul(10,10)=0 end=0 errno=0
+wcstol(11,10)=2147483647 end=10 errno=0
+wcstoul(11,10)=2147483647 end=10 errno=0
+wcstol(12,10)=2147483647 end=10 errno=34
+wcstoul(12,10)=2147483648 end=10 errno=0
+wcstol(13,10)=-2147483648 end=11 errno=0
+wcstoul(13,10)=2147483648 end=11 errno=0
+wcstol(14,10)=-2147483648 end=11 errno=34
+wcstoul(14,10)=2147483647 end=11 errno=0
+wcstol(15,10)=2147483647 end=10 errno=34
+wcstoul(15,10)=4294967295 end=10 errno=0
+wcstol(16,10)=2147483647 end=10 errno=34
+wcstoul(16,10)=4294967295 end=10 errno=34
+wcstol(17,10)=-2147483648 end=11 errno=34
+wcstoul(17,10)=1 end=11 errno=0
+wcstol(18,10)=-2147483648 end=11 errno=34
+wcstoul(18,10)=1 end=11 errno=34
+wcstol(19,10)=2147483647 end=20 errno=34
+wcstoul(19,10)=4294967295 end=20 errno=34
+wcstol(20,10)=5 end=4 errno=0
+wcstoul(20,10)=5 end=4 errno=0
+wcstol(21,10)=12 end=2 errno=0
+wcstoul(21,10)=12 end=2 errno=0
+wcstol(22,10)=12 end=2 errno=0
+wcstoul(22,10)=12 end=2 errno=0
+wcstol(23,10)=0 end=0 errno=0
+wcstoul(23,10)=0 end=0 errno=0
+wcstol(24,10)=0 end=0 errno=0
+wcstoul(24,10)=0 end=0 errno=0
+wcstol(0,0)=123 end=3 errno=0
+wcstoul(0,0)=123 end=3 errno=0
+wcstol(1,0)=-42 end=5 errno=0
+wcstoul(1,0)=4294967254 end=5 errno=0
+wcstol(2,0)=7 end=2 errno=0
+wcstoul(2,0)=7 end=2 errno=0
+wcstol(3,0)=26 end=4 errno=0
+wcstoul(3,0)=26 end=4 errno=0
+wcstol(4,0)=26 end=4 errno=0
+wcstoul(4,0)=26 end=4 errno=0
+wcstol(5,0)=0 end=0 errno=0
+wcstoul(5,0)=0 end=0 errno=0
+wcstol(6,0)=0 end=0 errno=0
+wcstoul(6,0)=0 end=0 errno=0
+wcstol(7,0)=8 end=3 errno=0
+wcstoul(7,0)=8 end=3 errno=0
+wcstol(8,0)=0 end=0 errno=0
+wcstoul(8,0)=0 end=0 errno=0
+wcstol(9,0)=0 end=0 errno=0
+wcstoul(9,0)=0 end=0 errno=0
+wcstol(10,0)=0 end=0 errno=0
+wcstoul(10,0)=0 end=0 errno=0
+wcstol(11,0)=2147483647 end=10 errno=0
+wcstoul(11,0)=2147483647 end=10 errno=0
+wcstol(12,0)=2147483647 end=10 errno=34
+wcstoul(12,0)=2147483648 end=10 errno=0
+wcstol(13,0)=-2147483648 end=11 errno=0
+wcstoul(13,0)=2147483648 end=11 errno=0
+wcstol(14,0)=-2147483648 end=11 errno=34
+wcstoul(14,0)=2147483647 end=11 errno=0
+wcstol(15,0)=2147483647 end=10 errno=34
+wcstoul(15,0)=4294967295 end=10 errno=0
+wcstol(16,0)=2147483647 end=10 errno=34
+wcstoul(16,0)=4294967295 end=10 errno=34
+wcstol(17,0)=-2147483648 end=11 errno=34
+wcstoul(17,0)=1 end=11 errno=0
+wcstol(18,0)=-2147483648 end=11 errno=34
+wcstoul(18,0)=1 end=11 errno=34
+wcstol(19,0)=2147483647 end=20 errno=34
+wcstoul(19,0)=4294967295 end=20 errno=34
+wcstol(20,0)=5 end=4 errno=0
+wcstoul(20,0)=5 end=4 errno=0
+wcstol(21,0)=12 end=2 errno=0
+wcstoul(21,0)=12 end=2 errno=0
+wcstol(22,0)=12 end=2 errno=0
+wcstoul(22,0)=12 end=2 errno=0
+wcstol(23,0)=0 end=0 errno=0
+wcstoul(23,0)=0 end=0 errno=0
+wcstol(24,0)=0 end=0 errno=0
+wcstoul(24,0)=0 end=0 errno=0
+wcstol(0,16)=291 end=3 errno=0
+wcstoul(0,16)=291 end=3 errno=0
+wcstol(1,16)=-66 end=5 errno=0
+wcstoul(1,16)=4294967230 end=5 errno=0
+wcstol(2,16)=7 end=2 errno=0
+wcstoul(2,16)=7 end=2 errno=0
+wcstol(3,16)=26 end=4 errno=0
+wcstoul(3,16)=26 end=4 errno=0
+wcstol(4,16)=26 end=4 errno=0
+wcstoul(4,16)=26 end=4 errno=0
+wcstol(5,16)=0 end=0 errno=0
+wcstoul(5,16)=0 end=0 errno=0
+wcstol(6,16)=0 end=0 errno=0
+wcstoul(6,16)=0 end=0 errno=0
+wcstol(7,16)=16 end=3 errno=0
+wcstoul(7,16)=16 end=3 errno=0
+wcstol(8,16)=0 end=0 errno=0
+wcstoul(8,16)=0 end=0 errno=0
+wcstol(9,16)=0 end=0 errno=0
+wcstoul(9,16)=0 end=0 errno=0
+wcstol(10,16)=2748 end=3 errno=0
+wcstoul(10,16)=2748 end=3 errno=0
+wcstol(11,16)=2147483647 end=10 errno=34
+wcstoul(11,16)=4294967295 end=10 errno=34
+wcstol(12,16)=2147483647 end=10 errno=34
+wcstoul(12,16)=4294967295 end=10 errno=34
+wcstol(13,16)=-2147483648 end=11 errno=34
+wcstoul(13,16)=1 end=11 errno=34
+wcstol(14,16)=-2147483648 end=11 errno=34
+wcstoul(14,16)=1 end=11 errno=34
+wcstol(15,16)=2147483647 end=10 errno=34
+wcstoul(15,16)=4294967295 end=10 errno=34
+wcstol(16,16)=2147483647 end=10 errno=34
+wcstoul(16,16)=4294967295 end=10 errno=34
+wcstol(17,16)=-2147483648 end=11 errno=34
+wcstoul(17,16)=1 end=11 errno=34
+wcstol(18,16)=-2147483648 end=11 errno=34
+wcstoul(18,16)=1 end=11 errno=34
+wcstol(19,16)=2147483647 end=20 errno=34
+wcstoul(19,16)=4294967295 end=20 errno=34
+wcstol(20,16)=5 end=4 errno=0
+wcstoul(20,16)=5 end=4 errno=0
+wcstol(21,16)=18 end=2 errno=0
+wcstoul(21,16)=18 end=2 errno=0
+wcstol(22,16)=18 end=2 errno=0
+wcstoul(22,16)=18 end=2 errno=0
+wcstol(23,16)=0 end=0 errno=0
+wcstoul(23,16)=0 end=0 errno=0
+wcstol(24,16)=0 end=0 errno=0
+wcstoul(24,16)=0 end=0 errno=0
+wcstol(0,36)=1371 end=3 errno=0
+wcstoul(0,36)=1371 end=3 errno=0
+wcstol(1,36)=-6855803 end=8 errno=0
+wcstoul(1,36)=4288111493 end=8 errno=0
+wcstol(2,36)=7 end=2 errno=0
+wcstoul(2,36)=7 end=2 errno=0
+wcstol(3,36)=42814 end=4 errno=0
+wcstoul(3,36)=42814 end=4 errno=0
+wcstol(4,36)=42814 end=4 errno=0
+wcstoul(4,36)=42814 end=4 errno=0
+wcstol(5,36)=33 end=2 errno=0
+wcstoul(5,36)=33 end=2 errno=0
+wcstol(6,36)=1204 end=3 errno=0
+wcstoul(6,36)=1204 end=3 errno=0
+wcstol(7,36)=36 end=3 errno=0
+wcstoul(7,36)=36 end=3 errno=0
+wcstol(8,36)=0 end=0 errno=0
+wcstoul(8,36)=0 end=0 errno=0
+wcstol(9,36)=0 end=0 errno=0
+wcstoul(9,36)=0 end=0 errno=0
+wcstol(10,36)=13368 end=3 errno=0
+wcstoul(10,36)=13368 end=3 errno=0
+wcstol(11,36)=2147483647 end=10 errno=34
+wcstoul(11,36)=4294967295 end=10 errno=34
+wcstol(12,36)=2147483647 end=10 errno=34
+wcstoul(12,36)=4294967295 end=10 errno=34
+wcstol(13,36)=-2147483648 end=11 errno=34
+wcstoul(13,36)=1 end=11 errno=34
+wcstol(14,36)=-2147483648 end=11 errno=34
+wcstoul(14,36)=1 end=11 errno=34
+wcstol(15,36)=2147483647 end=10 errno=34
+wcstoul(15,36)=4294967295 end=10 errno=34
+wcstol(16,36)=2147483647 end=10 errno=34
+wcstoul(16,36)=4294967295 end=10 errno=34
+wcstol(17,36)=-2147483648 end=11 errno=34
+wcstoul(17,36)=1 end=11 errno=34
+wcstol(18,36)=-2147483648 end=11 errno=34
+wcstoul(18,36)=1 end=11 errno=34
+wcstol(19,36)=2147483647 end=20 errno=34
+wcstoul(19,36)=4294967295 end=20 errno=34
+wcstol(20,36)=5 end=4 errno=0
+wcstoul(20,36)=5 end=4 errno=0
+wcstol(21,36)=38 end=2 errno=0
+wcstoul(21,36)=38 end=2 errno=0
+wcstol(22,36)=38 end=2 errno=0
+wcstoul(22,36)=38 end=2 errno=0
+wcstol(23,36)=35 end=1 errno=0
+wcstoul(23,36)=35 end=1 errno=0
+wcstol(24,36)=1295 end=2 errno=0
+wcstoul(24,36)=1295 end=2 errno=0
+wcstol(0,8)=83 end=3 errno=0
+wcstoul(0,8)=83 end=3 errno=0
+wcstol(1,8)=-34 end=5 errno=0
+wcstoul(1,8)=4294967262 end=5 errno=0
+wcstol(2,8)=7 end=2 errno=0
+wcstoul(2,8)=7 end=2 errno=0
+wcstol(3,8)=0 end=1 errno=0
+wcstoul(3,8)=0 end=1 errno=0
+wcstol(4,8)=0 end=1 errno=0
+wcstoul(4,8)=0 end=1 errno=0
+wcstol(5,8)=0 end=1 errno=0
+wcstoul(5,8)=0 end=1 errno=0
+wcstol(6,8)=0 end=1 errno=0
+wcstoul(6,8)=0 end=1 errno=0
+wcstol(7,8)=8 end=3 errno=0
+wcstoul(7,8)=8 end=3 errno=0
+wcstol(8,8)=0 end=0 errno=0
+wcstoul(8,8)=0 end=0 errno=0
+wcstol(9,8)=0 end=0 errno=0
+wcstoul(9,8)=0 end=0 errno=0
+wcstol(10,8)=0 end=0 errno=0
+wcstoul(10,8)=0 end=0 errno=0
+wcstol(11,8)=9020 end=5 errno=0
+wcstoul(11,8)=9020 end=5 errno=0
+wcstol(12,8)=9020 end=5 errno=0
+wcstoul(12,8)=9020 end=5 errno=0
+wcstol(13,8)=-9020 end=6 errno=0
+wcstoul(13,8)=4294958276 end=6 errno=0
+wcstol(14,8)=-9020 end=6 errno=0
+wcstoul(14,8)=4294958276 end=6 errno=0
+wcstol(15,8)=34 end=2 errno=0
+wcstoul(15,8)=34 end=2 errno=0
+wcstol(16,8)=34 end=2 errno=0
+wcstoul(16,8)=34 end=2 errno=0
+wcstol(17,8)=-34 end=3 errno=0
+wcstoul(17,8)=4294967262 end=3 errno=0
+wcstol(18,8)=-34 end=3 errno=0
+wcstoul(18,8)=4294967262 end=3 errno=0
+wcstol(19,8)=0 end=0 errno=0
+wcstoul(19,8)=0 end=0 errno=0
+wcstol(20,8)=5 end=4 errno=0
+wcstoul(20,8)=5 end=4 errno=0
+wcstol(21,8)=10 end=2 errno=0
+wcstoul(21,8)=10 end=2 errno=0
+wcstol(22,8)=10 end=2 errno=0
+wcstoul(22,8)=10 end=2 errno=0
+wcstol(23,8)=0 end=0 errno=0
+wcstoul(23,8)=0 end=0 errno=0
+wcstol(24,8)=0 end=0 errno=0
+wcstoul(24,8)=0 end=0 errno=0
+_wtoi(0)=123 errno=0
+_wtoi(1)=-42 errno=0
+_wtoi(2)=7 errno=0
+_wtoi(3)=0 errno=0
+_wtoi(4)=0 errno=0
+_wtoi(5)=0 errno=0
+_wtoi(6)=0 errno=0
+_wtoi(7)=10 errno=0
+_wtoi(8)=0 errno=0
+_wtoi(9)=0 errno=0
+_wtoi(10)=0 errno=0
+_wtoi(11)=2147483647 errno=0
+_wtoi(12)=2147483647 errno=34
+_wtoi(13)=-2147483648 errno=0
+_wtoi(14)=-2147483648 errno=34
+_wtoi(15)=2147483647 errno=34
+_wtoi(16)=2147483647 errno=34
+_wtoi(17)=-2147483648 errno=34
+_wtoi(18)=-2147483648 errno=34
+_wtoi(19)=2147483647 errno=34
+_wtoi(20)=5 errno=0
+_wtoi(21)=12 errno=0
+_wtoi(22)=12 errno=0
+_wtoi(23)=0 errno=0
+_wtoi(24)=0 errno=0
+wcstol(base 1)=0 errno=0 end=1
+wcstol(base 37)=0 errno=0 end=1
+_hypot(3,4)=4014000000000000
+_hypot(1e308,1e308)=7fe92c80954c51f5
+_hypot(-0,-0)=0000000000000000
+_hypot(inf,nan)=7ff0000000000000
+_hypot(1e-310,1e-310)=00001a088b6bf34f
+_cabs(3,4)=4014000000000000
+_cabs(-5,12)=402a000000000000
+_cabs(1e200,1e200)=7ff0000000000000
+_cabs errno=0
+_logb(8)=4008000000000000
+_logb(0.1)=c010000000000000
+_logb(-1024)=4024000000000000
+_logb(0)=fff0000000000000
+_logb(0) errno=34
+_logb(inf)=7ff0000000000000
+_logb(-inf)=7ff0000000000000
+_logb(4.9e-324)=c090c80000000000
+_nextafter(1,2)=3ff0000000000001
+_nextafter(1,0)=3fefffffffffffff
+_nextafter(0,-1)=8000000000000001
+_nextafter(1,1)=3ff0000000000000
+_nextafter(max,inf)=7ff0000000000000
+_nextafter(max,inf) errno=34
+_splitpath(c:\dir\sub\name.ext)=[c:][\dir\sub\][name][.ext] errno=0
+_splitpath(c:name)=[c:][][name][] errno=0
+_splitpath(\dir/name.tar.gz)=[][\dir/][name.tar][.gz] errno=0
+_splitpath(name)=[][][name][] errno=0
+_splitpath(dir\)=[][dir\][][] errno=0
+_splitpath(.hidden)=[][][][.hidden] errno=0
+_splitpath(c:)=[c:][][][] errno=0
+_splitpath()=[][][][] errno=0
+_splitpath(a.b\c)=[][a.b\][c][] errno=0
+_splitpath(x:\y\.z)=[x:][\y\][][.z] errno=0
+_splitpath(NULLs)=[b][.c]
+_splitpath(longdir)=[][][][] errno=34
+_splitpath(longdir,nodir)=[][] errno=0
+_wsplitpath.drive=0063.003a.
+_wsplitpath.dir=005c.0064.0069.0072.005c.
+_wsplitpath.fname=006e.0061.006d.0065.
+_wsplitpath.ext=002e.0065.0078.0074.
+_makepath(0)=c:dir\name.ext
+_makepath(1)=c:dir\name.ext
+_makepath(2)=name
+_makepath(3)=dir/
+_makepath(4)=x:.e
+_makepath(5)=\
+_wmakepath=0063.003a.0064.0069.0072.005c.006e.0061.006d.0065.002e.0065.0078.0074.
+_strlwr(NULL)=00000000 errno=22
+_wcslwr(NULL)=00000000 errno=22
+_strupr(NULL)=00000000 errno=22
+_wcsupr(NULL)=00000000 errno=22
+_strrev(NULL)=00000000 errno=0
+_mbscmp(NULL)=7fffffff errno=22
+_mbsicmp(NULL)=7fffffff errno=22
+_memicmp(NULL,1)=7fffffff errno=22
+_wcsicmp(NULL)=7fffffff errno=22
+_wcsnicmp(NULL,0)=0 errno=0
+_wcsnicmp(NULL,1)=7fffffff errno=22
+_CIacos(0.5)==3ff0c152382d7366
+_CIacos(0.5) errno=0
+_CIacos(-0.25)==3ffd2cf5c7c70f0c
+_CIacos(-0.25) errno=0
+_CIacos(2)==fff8000000000000
+_CIacos(2) errno=33
+_CIacos(0)==3ff921fb54442d18
+_CIacos(0) errno=0
+_CIacos(-1)==400921fb54442d18
+_CIacos(-1) errno=0
+_CIacos(4)==fff8000000000000
+_CIacos(4) errno=33
+_CIasin(0.5)==3fe0c152382d7366
+_CIasin(0.5) errno=0
+_CIasin(-0.25)==bfd02be9ce0b87cd
+_CIasin(-0.25) errno=0
+_CIasin(2)==fff8000000000000
+_CIasin(2) errno=33
+_CIasin(0)==0000000000000000
+_CIasin(0) errno=0
+_CIasin(-1)==bff921fb54442d18
+_CIasin(-1) errno=0
+_CIasin(4)==fff8000000000000
+_CIasin(4) errno=33
+_CIatan(0.5)==3fddac670561bb4f
+_CIatan(0.5) errno=0
+_CIatan(-0.25)==bfcf5b75f92c80dd
+_CIatan(-0.25) errno=0
+_CIatan(2)==3ff1b6e192ebbe44
+_CIatan(2) errno=0
+_CIatan(0)==0000000000000000
+_CIatan(0) errno=0
+_CIatan(-1)==bfe921fb54442d18
+_CIatan(-1) errno=0
+_CIatan(4)==3ff5368c951e9cfd
+_CIatan(4) errno=0
+_CIcos(0.5)==3fec1528065b7d50
+_CIcos(0.5) errno=0
+_CIcos(-0.25)==3fef01549f7deea1
+_CIcos(-0.25) errno=0
+_CIcos(2)==bfdaa22657537205
+_CIcos(2) errno=0
+_CIcos(0)==3ff0000000000000
+_CIcos(0) errno=0
+_CIcos(-1)==3fe14a280fb5068c
+_CIcos(-1) errno=0
+_CIcos(4)==bfe4eaa606db24c1
+_CIcos(4) errno=0
+_CIcosh(0.5)==3ff20ac1862ae8d0
+_CIcosh(0.5) errno=0
+_CIcosh(-0.25)==3ff080ab05ca6146
+_CIcosh(-0.25) errno=0
+_CIcosh(2)==400e18fa0df2d9bc
+_CIcosh(2) errno=0
+_CIcosh(0)==3ff0000000000000
+_CIcosh(0) errno=0
+_CIcosh(-1)==3ff8b07551d9f550
+_CIcosh(-1) errno=0
+_CIcosh(4)==403b4ee858de3e80
+_CIcosh(4) errno=0
+_CIexp(0.5)==3ffa61298e1e069c
+_CIexp(0.5) errno=0
+_CIexp(-0.25)==3fe8ebef9eac820b
+_CIexp(-0.25) errno=0
+_CIexp(2)==401d8e64b8d4ddae
+_CIexp(2) errno=0
+_CIexp(0)==3ff0000000000000
+_CIexp(0) errno=0
+_CIexp(-1)==3fd78b56362cef38
+_CIexp(-1) errno=0
+_CIexp(4)==404b4c902e273a58
+_CIexp(4) errno=0
+_CIlog(0.5)==bfe62e42fefa39ef
+_CIlog(0.5) errno=0
+_CIlog(-0.25)==fff8000000000000
+_CIlog(-0.25) errno=33
+_CIlog(2)==3fe62e42fefa39ef
+_CIlog(2) errno=0
+_CIlog(0)==fff0000000000000
+_CIlog(0) errno=34
+_CIlog(-1)==fff8000000000000
+_CIlog(-1) errno=33
+_CIlog(4)==3ff62e42fefa39ef
+_CIlog(4) errno=0
+_CIlog10(0.5)==bfd34413509f79ff
+_CIlog10(0.5) errno=0
+_CIlog10(-0.25)==fff8000000000000
+_CIlog10(-0.25) errno=33
+_CIlog10(2)==3fd34413509f79ff
+_CIlog10(2) errno=0
+_CIlog10(0)==fff0000000000000
+_CIlog10(0) errno=34
+_CIlog10(-1)==fff8000000000000
+_CIlog10(-1) errno=33
+_CIlog10(4)==3fe34413509f79ff
+_CIlog10(4) errno=0
+_CIsin(0.5)==3fdeaee8744b05f0
+_CIsin(0.5) errno=0
+_CIsin(-0.25)==bfcfaaeed4f31577
+_CIsin(-0.25) errno=0
+_CIsin(2)==3fed18f6ead1b446
+_CIsin(2) errno=0
+_CIsin(0)==0000000000000000
+_CIsin(0) errno=0
+_CIsin(-1)==bfeaed548f090cee
+_CIsin(-1) errno=0
+_CIsin(4)==bfe837b9dddc1eae
+_CIsin(4) errno=0
+_CIsinh(0.5)==3fe0acd00fe63b97
+_CIsinh(0.5) errno=0
+_CIsinh(-0.25)==bfd02accd9d08102
+_CIsinh(-0.25) errno=0
+_CIsinh(2)==400d03cf63b6e1a0
+_CIsinh(2) errno=0
+_CIsinh(0)==0000000000000000
+_CIsinh(0) errno=0
+_CIsinh(-1)==bff2cd9fc44eb982
+_CIsinh(-1) errno=0
+_CIsinh(4)==403b4a3803703630
+_CIsinh(4) errno=0
+_CIsqrt(0.5)==3fe6a09e667f3bcd
+_CIsqrt(0.5) errno=0
+_CIsqrt(-0.25)==fff8000000000000
+_CIsqrt(-0.25) errno=33
+_CIsqrt(2)==3ff6a09e667f3bcd
+_CIsqrt(2) errno=0
+_CIsqrt(0)==0000000000000000
+_CIsqrt(0) errno=0
+_CIsqrt(-1)==fff8000000000000
+_CIsqrt(-1) errno=33
+_CIsqrt(4)==4000000000000000
+_CIsqrt(4) errno=0
+_CItan(0.5)==3fe17b4f5bf3474a
+_CItan(0.5) errno=0
+_CItan(-0.25)==bfd05785a43c4c56
+_CItan(-0.25) errno=0
+_CItan(2)==c0017af62e0950f8
+_CItan(2) errno=0
+_CItan(0)==0000000000000000
+_CItan(0) errno=0
+_CItan(-1)==bff8eb245cbee3a6
+_CItan(-1) errno=0
+_CItan(4)==3ff2866f9be4de14
+_CItan(4) errno=0
+_CItanh(0.5)==3fdd9353d7568af3
+_CItanh(0.5) errno=0
+_CItanh(-0.25)==bfcf597ea69a1c86
+_CItanh(-0.25) errno=0
+_CItanh(2)==3feed9505e1bc3d4
+_CItanh(2) errno=0
+_CItanh(0)==0000000000000000
+_CItanh(0) errno=0
+_CItanh(-1)==bfe85efab514f394
+_CItanh(-1) errno=0
+_CItanh(4)==3feffa81708a0b42
+_CItanh(4) errno=0
+_CIatan2(0.5,-0.25)==4000468a8ace4df6
+_CIatan2(0.5,-0.25) errno=0
+_CIatan2(-0.25,2)==bfbfd5ba9aac2f6e
+_CIatan2(-0.25,2) errno=0
+_CIatan2(2,0)==3ff921fb54442d18
+_CIatan2(2,0) errno=0
+_CIatan2(0,-1)==400921fb54442d18
+_CIatan2(0,-1) errno=0
+_CIatan2(-1,4)==bfcf5b75f92c80dd
+_CIatan2(-1,4) errno=0
+_CIfmod(0.5,-0.25)==0000000000000000
+_CIfmod(0.5,-0.25) errno=0
+_CIfmod(-0.25,2)==bfd0000000000000
+_CIfmod(-0.25,2) errno=0
+_CIfmod(2,0)==fff8000000000000
+_CIfmod(2,0) errno=0
+_CIfmod(0,-1)==0000000000000000
+_CIfmod(0,-1) errno=0
+_CIfmod(-1,4)==bff0000000000000
+_CIfmod(-1,4) errno=0
+_CIpow(0.5,-0.25)==3ff306fe0a31b715
+_CIpow(0.5,-0.25) errno=0
+_CIpow(-0.25,2)==3fb0000000000000
+_CIpow(-0.25,2) errno=0
+_CIpow(2,0)==3ff0000000000000
+_CIpow(2,0) errno=0
+_CIpow(0,-1)==7ff0000000000000
+_CIpow(0,-1) errno=34
+_CIpow(-1,4)==3ff0000000000000
+_CIpow(-1,4) errno=0
+_access(f,0)=0 errno=0
+_access(f,6)=0
+_access(dir,0)=0
+_access(none)=-1 errno=2 doserrno=2
+_access(nodir)=-1 errno=2 doserrno=3
+_rmdir(nonempty)=-1 errno=41 doserrno=145
+_unlink(dir)=-1 errno=13 doserrno=5
+_unlink(f)=0 errno=0
+_unlink(gone)=-1 errno=2 doserrno=2
+_rmdir(none)=-1 errno=2 doserrno=2
+_chdir(dir)=0 errno=0
+_chdir: cwd ends in probe_dir=1
+_fullpath(NULL) is cwd\x.txt=1
+_fullpath(size 4)=00000000 errno=0
+_chdir(..)=0
+_chdir(none)=-1 errno=2 doserrno=2
+_waccess(w)=0
+_waccess(none)=-1 errno=2 doserrno=2
+_wunlink(w)=0 errno=0
+_wunlink(gone)=-1 errno=2 doserrno=2
+_wfullpath(NULL,c:/x/../y)=0063.003a.005c.0079.
+_wfullpath(size 3)=00000000 errno=34
+_wfullpath(size 6)=00000000 errno=0
+_wfullpath(size 7)=0063.003a.005c.0078.005c.0079.
+_rmdir(empty)=0 errno=0
+_fullpath(empty) is cwd=1
+_fullpath(a/./b/../c) ends=\a\c
+_fullpath(size 3)=00000000 errno=34
+_fullpath(c:\x\y)=c:\x\y
+_fullpath(c:\x\y\)=c:\x\y\
+_fullpath(c:/x/../z)=c:\z
+_fullpath(c:\x\y,6)=(null) errno=0
+_fullpath(c:\x\y,7)=c:\x\y
+_fullpath(c:\x\y,8)=c:\x\y
+atexit(NULL)=0
+_onexit(NULL)=00000000
+__dllonexit(NULL start)=00000000
+__dllonexit(NULL *start)=00000000
+__dllonexit(1 entry)=00002222 entries=2 [0]=00001111 [1]=00002222
+__dllonexit(empty)=00003333 entries=1 [0]=00003333

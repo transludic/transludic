@@ -15,6 +15,7 @@ mod heap;
 mod math;
 mod musl;
 mod musl_data;
+mod path;
 pub(crate) mod printf;
 mod qsort;
 mod scanf;
@@ -22,11 +23,15 @@ mod setjmp;
 mod startup;
 mod stdio;
 mod string;
+#[cfg(test)]
+mod tests;
 mod time;
 pub mod version;
+mod wide;
 
 pub use heap::*;
 pub use math::*;
+pub use path::*;
 pub use printf::*;
 pub use qsort::*;
 pub use scanf::*;
@@ -35,6 +40,7 @@ pub use startup::*;
 pub use stdio::*;
 pub use string::*;
 pub use time::*;
+pub use wide::*;
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -58,6 +64,7 @@ pub const DATA_EXPORTS: &[&str] = &[
     "_iob",
     "_adjust_fdiv",
     "__mb_cur_max",
+    "_pctype",
 ];
 
 /// Host-side C runtime state, for the whole process.
@@ -265,6 +272,12 @@ pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
             ctx.memory.write::<u32>(a, string::SYS_NERR)
         }),
         "_iob" => stdio::iob(ctx),
+        // The C locale's character class table, indexed -1 (EOF)..255.
+        // Wine: dlls/msvcrt/locale.c MSVCRT__pctype (the C locale's pctype: ctype.c MSVCRT__ctype + 1).
+        "_pctype" => {
+            let table = string::pctype_table(ctx);
+            block(ctx, "_pctype", ps, |ctx, a| write_ptr(ctx, a, table))
+        }
         _ => return None,
     })
 }

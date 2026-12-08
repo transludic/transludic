@@ -666,3 +666,314 @@ pub fn wcstombs(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
     }
     count
 }
+
+/// `addr + i`, wrapping as guest pointer arithmetic does.
+pub(super) fn at(addr: u32, i: usize) -> u32 {
+    addr.wrapping_add(i as u32)
+}
+
+/// Write `s` and a NUL at `dst`.
+pub(super) fn put_cstr(ctx: &mut Context, dst: u32, s: &[u8]) {
+    for (i, &c) in s.iter().chain(std::iter::once(&0)).enumerate() {
+        ctx.memory.write::<u8>(at(dst, i), c);
+    }
+}
+
+/// The digits of `v` in `radix` (lowercase letters above 9), most significant first.
+fn digits(mut v: u32, radix: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let d = v.checked_rem(radix).unwrap_or(0) as u8;
+        v = v.checked_div(radix).unwrap_or(0);
+        out.push(if d < 10 {
+            b'0'.wrapping_add(d)
+        } else {
+            b'a'.wrapping_add(d).wrapping_sub(10)
+        });
+        if v == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// A radix outside 2..36: Wine's _itoa/_ltoa/_ultoa don't check it (0 divides by zero, 1
+/// never ends, above 36 writes characters past 'z'); here the result is an empty string, as
+/// _itoa_s leaves the buffer for one.
+fn bad_radix(ctx: &mut Context, s: u32) -> u32 {
+    crate::faked::faked!(
+        kind: "differs",
+        "msvcrt",
+        "_itoa/_ltoa/_ultoa radix outside 2..36: an empty string (Wine and Windows don't check it)"
+    );
+    ctx.memory.write::<u8>(s, 0);
+    s
+}
+
+/// _itoa/_ltoa: a minus sign only in base 10; other bases print the 32-bit two's complement.
+// Wine: dlls/msvcrt/string.c _itoa/_ltoa (ltoa_helper).
+fn ltoa(ctx: &mut Context, value: i32, s: u32, radix: i32) -> u32 {
+    if !(2..=36).contains(&radix) {
+        return bad_radix(ctx, s);
+    }
+    let neg = value < 0 && radix == 10;
+    let mag = if neg {
+        value.unsigned_abs()
+    } else {
+        value as u32
+    };
+    let mut text = if neg { vec![b'-'] } else { Vec::new() };
+    text.extend(digits(mag, radix as u32));
+    put_cstr(ctx, s, &text);
+    s
+}
+
+// Wine: dlls/msvcrt/string.c _itoa
+#[win32_derive::dllexport(cdecl)]
+pub fn _itoa(ctx: &mut Context, value: i32, s: u32, radix: i32) -> u32 {
+    ltoa(ctx, value, s, radix)
+}
+
+// Wine: dlls/msvcrt/string.c _ltoa
+#[win32_derive::dllexport(cdecl)]
+pub fn _ltoa(ctx: &mut Context, value: i32, s: u32, radix: i32) -> u32 {
+    ltoa(ctx, value, s, radix)
+}
+
+// Wine: dlls/msvcrt/string.c _ultoa (no sign; the radix: see bad_radix).
+#[win32_derive::dllexport(cdecl)]
+pub fn _ultoa(ctx: &mut Context, value: u32, s: u32, radix: i32) -> u32 {
+    if !(2..=36).contains(&radix) {
+        return bad_radix(ctx, s);
+    }
+    let text = digits(value, radix as u32);
+    put_cstr(ctx, s, &text);
+    s
+}
+
+/// Map each byte of the string at `s` in place.
+fn map_in_place(ctx: &mut Context, s: u32, f: fn(&mut u8)) -> u32 {
+    let mut i = 0;
+    loop {
+        let mut c = ctx.memory.read::<u8>(at(s, i));
+        if c == 0 {
+            return s;
+        }
+        f(&mut c);
+        ctx.memory.write::<u8>(at(s, i), c);
+        i = i.wrapping_add(1);
+    }
+}
+
+/// Lower-cases the string in place (the C locale: A-Z only) and returns it.
+// Wine: dlls/msvcrt/string.c _strlwr (_strlwr_s_l with the C locale's tolower).
+#[win32_derive::dllexport(cdecl)]
+pub fn _strlwr(ctx: &mut Context, s: u32) -> u32 {
+    if s == 0 {
+        set_errno(ctx, super::EINVAL);
+        return 0;
+    }
+    map_in_place(ctx, s, u8::make_ascii_lowercase)
+}
+
+/// Upper-cases the string in place (the C locale) and returns it.
+// Wine: dlls/msvcrt/string.c _strupr.
+#[win32_derive::dllexport(cdecl)]
+pub fn _strupr(ctx: &mut Context, s: u32) -> u32 {
+    if s == 0 {
+        set_errno(ctx, super::EINVAL);
+        return 0;
+    }
+    map_in_place(ctx, s, u8::make_ascii_uppercase)
+}
+
+/// Reverses the string in place.
+// Wine: dlls/msvcrt/string.c _strrev.
+#[win32_derive::dllexport(cdecl)]
+pub fn _strrev(ctx: &mut Context, s: u32) -> u32 {
+    if s == 0 {
+        return 0;
+    }
+    let mut text = cstr(ctx, s).to_vec();
+    text.reverse();
+    put_cstr(ctx, s, &text);
+    s
+}
+
+/// Compares `n` bytes, case-insensitively (the C locale): the difference of the first
+/// differing lowercased bytes.
+// Wine: dlls/msvcrt/string.c _memicmp (_memicmp_l): NULL with n != 0 is _NLSCMPERROR, EINVAL.
+#[win32_derive::dllexport(cdecl)]
+pub fn _memicmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    if a == 0 || b == 0 {
+        set_errno(ctx, super::EINVAL);
+        return NLSCMPERROR;
+    }
+    for i in 0..n as usize {
+        let c1 = i32::from(lower_ansi(ctx.memory.read::<u8>(at(a, i))));
+        let c2 = i32::from(lower_ansi(ctx.memory.read::<u8>(at(b, i))));
+        if c1 != c2 {
+            return c1.wrapping_sub(c2);
+        }
+    }
+    0
+}
+
+/// tolower as _memicmp sees it: A-Z, and above 0x7f code page 1252's lower case.
+// Wine: dlls/msvcrt/string.c _memicmp_l passes each signed char to _tolower_l, which sends the
+// negative ones (bytes from 0x80) through LCMapStringA(LCMAP_LOWERCASE) in the ANSI code page
+// (1252) and returns the byte unsigned: tools/wineprobe/msvcrt_batch1 has 0xe9 equal to 0xc9 and
+// 0x80 - 0x01 = 127.
+fn lower_ansi(c: u8) -> u8 {
+    match c {
+        b'A'..=b'Z' => c.wrapping_add(32),
+        0xc0..=0xde if c != 0xd7 => c.wrapping_add(32),
+        0x8a | 0x8c | 0x8e => c.wrapping_add(0x10),
+        0x9f => 0xff,
+        _ => c,
+    }
+}
+
+/// _NLSCMPERROR: what the comparison functions return for a NULL argument.
+pub(super) const NLSCMPERROR: i32 = 0x7fff_ffff;
+
+/// The C locale's character classes (msvcrt's _ctype table without its leading EOF entry):
+/// _UPPER 1, _LOWER 2, _DIGIT 4, _SPACE 8, _PUNCT 0x10, _CONTROL 0x20, _BLANK 0x40, _HEX 0x80.
+// Wine: dlls/msvcrt/ctype.c MSVCRT__ctype (the same classes, written out as a table).
+pub(super) fn ctype(c: u8) -> u16 {
+    let mut t = 0u16;
+    if c.is_ascii_uppercase() {
+        t |= 0x1;
+    }
+    if c.is_ascii_lowercase() {
+        t |= 0x2;
+    }
+    if c.is_ascii_digit() {
+        t |= 0x4;
+    }
+    if is_space(c) {
+        t |= 0x8;
+    }
+    if c.is_ascii_punctuation() {
+        t |= 0x10;
+    }
+    if c < 0x20 || c == 0x7f {
+        t |= 0x20;
+    }
+    if c == b' ' {
+        t |= 0x40;
+    }
+    if c.is_ascii_hexdigit() {
+        t |= 0x80;
+    }
+    t
+}
+
+/// The 257-entry table _pctype points into (at its second entry: index -1 is EOF).
+pub(super) fn pctype_table(ctx: &mut Context) -> u32 {
+    let base = super::block(ctx, "_ctype", 2 * 257, |ctx, a| {
+        for c in 0..=255u8 {
+            ctx.memory.write::<u16>(
+                a.wrapping_add(2).wrapping_add(u32::from(c).wrapping_mul(2)),
+                ctype(c),
+            );
+        }
+    });
+    base.wrapping_add(2)
+}
+
+/// Whether `c` has any of the classes in `mask` (the C locale; EOF and others outside -1..255
+/// have none).
+// Wine: dlls/msvcrt/ctype.c _isctype_l: pctype[c] & type for -1..255; a multibyte code page's
+// two-byte characters go to GetStringTypeExA, which the C locale (mb_cur_max 1) never reaches.
+#[win32_derive::dllexport(cdecl)]
+pub fn _isctype(_ctx: &mut Context, c: i32, mask: i32) -> i32 {
+    match u8::try_from(c) {
+        Ok(c) => (ctype(c) as i32) & mask,
+        Err(_) => 0,
+    }
+}
+
+/// The C locale has no lead bytes.
+// Wine: dlls/msvcrt/ctype.c isleadbyte (_isctype(c, _LEADBYTE)); _LEADBYTE (0x8000) is never
+// set in the C locale's table.
+#[win32_derive::dllexport(cdecl)]
+pub fn isleadbyte(_ctx: &mut Context, _c: i32) -> i32 {
+    0
+}
+
+/// The C locale (code page 0 to _setmbcp) has no lead bytes.
+// Wine: dlls/msvcrt/mbcs.c _ismbblead (_ismbblead_l): mbctype[c + 1] & _M1, which only a
+// multibyte code page (_setmbcp(932) and the like) sets.
+#[win32_derive::dllexport(cdecl)]
+pub fn _ismbblead(_ctx: &mut Context, _c: u32) -> i32 {
+    0
+}
+
+/// strcmp, as _mbscmp is in a single-byte code page.
+// Wine: dlls/msvcrt/mbcs.c _mbscmp (_mbscmp_l): NULL is _NLSCMPERROR with EINVAL; without a
+// multibyte code page it is strcmp.
+#[win32_derive::dllexport(cdecl)]
+pub fn _mbscmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
+    if a == 0 || b == 0 {
+        set_errno(ctx, super::EINVAL);
+        return NLSCMPERROR;
+    }
+    strcmp(ctx, a, b)
+}
+
+/// _stricmp, as _mbsicmp is in a single-byte code page.
+// Wine: dlls/msvcrt/mbcs.c _mbsicmp (_mbsicmp_l): _stricmp without a multibyte code page.
+#[win32_derive::dllexport(cdecl)]
+pub fn _mbsicmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
+    if a == 0 || b == 0 {
+        set_errno(ctx, super::EINVAL);
+        return NLSCMPERROR;
+    }
+    _stricmp(ctx, a, b)
+}
+
+/// One C-locale multibyte character (a byte) to a wide character: 1, or 0 for the NUL, a NULL
+/// string or an empty buffer.
+// Wine: dlls/msvcrt/mbcs.c mbtowc (_mbtowc_l): n 0 or NULL str is 0; the NUL stores 0 and is 0;
+// the C locale's character is the byte, zero-extended (lc_codepage 0).
+#[win32_derive::dllexport(cdecl)]
+pub fn mbtowc(ctx: &mut Context, dst: u32, s: u32, n: u32) -> i32 {
+    if s == 0 || n == 0 {
+        return 0;
+    }
+    let c = ctx.memory.read::<u8>(s);
+    if dst != 0 {
+        ctx.memory.write::<u16>(dst, c as u16);
+    }
+    (c != 0) as i32
+}
+
+/// A wide character to its C-locale multibyte character (a byte): 1, or -1 above U+00FF
+/// (EILSEQ) or for a NULL buffer (ERANGE).
+// Wine: dlls/msvcrt/wcs.c wctomb (_wctomb_l -> _wctomb_s_l with size MB_LEN_MAX, 0 for NULL):
+// the C locale refuses wch > 0xff with EILSEQ, then a zero size with ERANGE; len stays -1.
+#[win32_derive::dllexport(cdecl)]
+pub fn wctomb(ctx: &mut Context, dst: u32, wc: u32) -> i32 {
+    let wc = wc as u16;
+    if wc > 0xff {
+        // (Wine clears the MB_LEN_MAX (5) bytes of a buffer it refuses.)
+        if dst != 0 {
+            for i in 0..5 {
+                ctx.memory.write::<u8>(at(dst, i), 0);
+            }
+        }
+        set_errno(ctx, 42); // EILSEQ
+        return -1;
+    }
+    if dst == 0 {
+        set_errno(ctx, ERANGE);
+        return -1;
+    }
+    ctx.memory.write::<u8>(dst, wc as u8);
+    1
+}

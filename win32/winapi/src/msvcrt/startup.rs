@@ -214,9 +214,53 @@ pub fn _onexit(_ctx: &mut Context, func: u32) -> u32 {
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn atexit(_ctx: &mut Context, func: u32) -> i32 {
-    state().onexit.push(func);
-    0
+pub fn atexit(ctx: &mut Context, func: u32) -> i32 {
+    // Wine: dlls/msvcrt/exit.c atexit: _onexit(func) == func ? 0 : -1. _onexit(NULL) registers
+    // nothing and returns NULL, so atexit(NULL) is 0.
+    if _onexit(ctx, func) == func { 0 } else { -1 }
+}
+
+/// A DLL's private atexit table (its CRT startup's __onexit): append `func` to the table between
+/// *start and *end, reallocating it, and return func; NULL for a bad table.
+// Wine: dlls/msvcrt/exit.c __dllonexit: start, *start, end and *end must be non-NULL; the table
+// grows by one entry through realloc and *start/*end are updated.
+#[win32_derive::dllexport(cdecl)]
+pub fn __dllonexit(ctx: &mut Context, func: u32, start: u32, end: u32) -> u32 {
+    if start == 0 || end == 0 {
+        return 0;
+    }
+    let (first, last) = (read_ptr(ctx, start), read_ptr(ctx, end));
+    if first == 0 || last == 0 {
+        return 0;
+    }
+    let ps = ptr_size(ctx);
+    let Some(len) = last
+        .checked_sub(first)
+        .and_then(|bytes| bytes.checked_div(ps))
+        .and_then(|n| n.checked_add(1))
+    else {
+        return 0;
+    };
+    let Some(size) = len.checked_mul(ps) else {
+        return 0;
+    };
+    let table = super::heap::realloc(ctx, first, size);
+    if table == 0 {
+        return 0;
+    }
+    let new_end = table.wrapping_add(size);
+    write_ptr(ctx, start, table);
+    write_ptr(ctx, end, new_end);
+    write_ptr(ctx, new_end.wrapping_sub(ps), func);
+    func
+}
+
+/// A pure virtual function was called: runtime error R6025.
+// Wine: dlls/msvcrt/exit.c _purecall: the handler _set_purecall_handler installed (msvcr71 and
+// later; msvcrt.dll has none), then _amsg_exit(25).
+#[win32_derive::dllexport(cdecl)]
+pub fn _purecall(ctx: &mut Context) {
+    _amsg_exit(ctx, 25);
 }
 
 /// Run the atexit/_onexit functions, last registered first.
@@ -284,10 +328,13 @@ pub fn _assert(ctx: &mut Context, str: u32, file: u32, line: u32) {
 
 /// Fatal runtime error (R6xxx): msvcrt reports it and exits with 255.
 #[win32_derive::dllexport(cdecl)]
-pub fn _amsg_exit(_ctx: &mut Context, errnum: i32) {
+pub fn _amsg_exit(ctx: &mut Context, errnum: i32) {
     let msg = format!("runtime error R60{errnum:02}\n");
+    log::error!("{}", msg.trim_end());
     host::host().console_write(msg.as_bytes());
-    std::process::exit(255);
+    // Wine: dlls/msvcrt/exit.c _amsg_exit ends with _aexit_rtn(255), _exit: ExitProcess (which
+    // reports the exit, as `exit` does).
+    crate::kernel32::ExitProcess(ctx, 255);
 }
 
 /// x64 SEH language handler of `__try` scopes (named by .xdata unwind info). It is only reached
