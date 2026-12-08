@@ -770,7 +770,9 @@ pub fn glDrawRangeElementsEXT(
 }
 // EXT_compiled_vertex_array: locking is a hint that the arrays won't change, letting a driver
 // cache transformed vertices; drawing without that cache is conformant (its spec, "Overview").
+// Mesa: src/mesa/main/varray.c _mesa_LockArraysEXT
 pub fn glLockArraysEXT(_ctx: &mut Context, _first: u32, _count: u32) {}
+// Mesa: src/mesa/main/varray.c _mesa_UnlockArraysEXT
 pub fn glUnlockArraysEXT(_ctx: &mut Context) {}
 
 // ---- Textures.
@@ -782,14 +784,15 @@ fn valid_unit(texture: u32) -> Option<usize> {
     let i = texture.wrapping_sub(0x84C0) as usize;
     (i < UNITS).then_some(i)
 }
-// A unit outside GL_TEXTURE0..GL_TEXTURE0 + units is GL_INVALID_ENUM and changes nothing (ARB_multitexture;
-// Mesa: main/texstate.c active_texture, _mesa_ClientActiveTexture).
+// A unit outside GL_TEXTURE0..GL_TEXTURE0 + units is GL_INVALID_ENUM and changes nothing (ARB_multitexture).
+// Mesa: src/mesa/main/texstate.c active_texture
 pub fn glActiveTextureARB(_ctx: &mut Context, texture: u32) {
     w(|f| match valid_unit(texture) {
         Some(i) => f.st.active = i,
         None => f.set_error(GL_INVALID_ENUM),
     })
 }
+// Mesa: src/mesa/main/texstate.c _mesa_ClientActiveTexture
 pub fn glClientActiveTextureARB(_ctx: &mut Context, texture: u32) {
     w(|f| match valid_unit(texture) {
         Some(i) => f.st.client_active = i,
