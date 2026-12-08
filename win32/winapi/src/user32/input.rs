@@ -1006,9 +1006,357 @@ pub fn MapVirtualKeyW(ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
     MapVirtualKeyA(ctx, uCode, uMapType)
 }
 
+/// Input the program synthesized (SendInput, keybd_event, mouse_event), in the order sent:
+/// the message queue takes it as host input (poll_host), so window messages, GetKeyState,
+/// GetAsyncKeyState and DirectInput see it as they see the user's.
+static INJECTED: std::sync::Mutex<VecDeque<host::Message>> = std::sync::Mutex::new(VecDeque::new());
+
+/// The synthesized input not yet taken (message.rs's poll).
+pub(super) fn take_injected() -> Vec<host::Message> {
+    let mut q = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    q.drain(..).collect()
+}
+
+const KEYEVENTF_EXTENDEDKEY: u32 = 0x1;
+const KEYEVENTF_KEYUP: u32 = 0x2;
+const KEYEVENTF_UNICODE: u32 = 0x4;
+const KEYEVENTF_SCANCODE: u32 = 0x8;
+
+/// The virtual key of a set-1 scan code (`extended`: 0xe0-prefixed), side-specific where
+/// Windows has sides (MAPVK_VSC_TO_VK_EX); 0 for none.
+// Wine: dlls/win32u/input.c map_scan_to_kbd_vkey over the US layout's kbdus tables.
+fn scan_vkey(scan: u8, extended: bool) -> u8 {
+    if extended {
+        // The keys whose scan codes the keypad shares, and the right-hand modifiers.
+        let ext = match scan {
+            0x1c => Some(0x0d), // keypad enter: VK_RETURN
+            0x1d => Some(0xa3), // VK_RCONTROL
+            0x35 => Some(0x6f), // VK_DIVIDE
+            0x38 => Some(0xa5), // VK_RMENU
+            0x47 => Some(0x24), // VK_HOME
+            0x48 => Some(0x26), // VK_UP
+            0x49 => Some(0x21), // VK_PRIOR
+            0x4b => Some(0x25), // VK_LEFT
+            0x4d => Some(0x27), // VK_RIGHT
+            0x4f => Some(0x23), // VK_END
+            0x50 => Some(0x28), // VK_DOWN
+            0x51 => Some(0x22), // VK_NEXT
+            0x52 => Some(0x2d), // VK_INSERT
+            0x53 => Some(0x2e), // VK_DELETE
+            0x5b => Some(0x5b), // VK_LWIN
+            0x5c => Some(0x5c), // VK_RWIN
+            0x5d => Some(0x5d), // VK_APPS
+            _ => None,
+        };
+        if let Some(v) = ext {
+            return v;
+        }
+    }
+    match scan {
+        0x2a => 0xa0, // VK_LSHIFT
+        0x36 => 0xa1, // VK_RSHIFT
+        0x1d => 0xa2, // VK_LCONTROL
+        0x38 => 0xa4, // VK_LMENU
+        0 => 0,
+        _ => (1..=0xfe).find(|&v| vkey_scancode(v) == scan).unwrap_or(0),
+    }
+}
+
+/// One KEYBDINPUT as the queue's key message.
+// Wine: dlls/win32u/message.c send_hardware_message (KEYEVENTF_SCANCODE: the vkey from the
+// scan code, which keeps its low byte; the scan code's 0xe0 prefix is KEYEVENTF_EXTENDEDKEY) and
+// server/queue.c queue_keyboard_message (VK_SHIFT, VK_CONTROL, VK_MENU become the left or right
+// key, by KEYEVENTF_EXTENDEDKEY). Otherwise the vkey and scan code are the caller's, unchecked: a
+// keybd_event(VK_SPACE, 0, ...) carries scan code 0, which DirectInput reports as such.
+fn key_input(vk: u16, scan: u16, flags: u32) -> Option<host::Message> {
+    if flags & KEYEVENTF_UNICODE != 0 {
+        // VK_PACKET, a character with no key: there's no WM_CHAR path for it here.
+        crate::faked::faked!(
+            "user32",
+            "SendInput KEYEVENTF_UNICODE (VK_PACKET) input dropped"
+        );
+        return None;
+    }
+    let mut extended = flags & KEYEVENTF_EXTENDEDKEY != 0;
+    let scancode = (scan & 0xff) as u8;
+    let vkey = if flags & KEYEVENTF_SCANCODE != 0 {
+        let v = scan_vkey(scancode, extended);
+        // (map_scan_to_kbd_vkey: the extended flag is the scan code's own.)
+        extended = extended && v != 0;
+        v
+    } else {
+        match vk as u8 {
+            0x10 | 0xa0 | 0xa1 => {
+                if extended {
+                    0xa1
+                } else {
+                    0xa0
+                }
+            }
+            0x11 | 0xa2 | 0xa3 => {
+                if extended {
+                    0xa3
+                } else {
+                    0xa2
+                }
+            }
+            0x12 | 0xa4 | 0xa5 => {
+                if extended {
+                    0xa5
+                } else {
+                    0xa4
+                }
+            }
+            v => v,
+        }
+    };
+    let key = host::KeyMessage {
+        scancode,
+        vkey,
+        extended,
+        repeat: false,
+        time: None,
+    };
+    Some(if flags & KEYEVENTF_KEYUP != 0 {
+        host::Message::KeyUp(key)
+    } else {
+        host::Message::KeyDown(key)
+    })
+}
+
+const MOUSEEVENTF_MOVE: u32 = 0x1;
+const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+const MOUSEEVENTF_WHEEL: u32 = 0x800;
+const MOUSEEVENTF_XDOWN: u32 = 0x80;
+const MOUSEEVENTF_XUP: u32 = 0x100;
+const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+
+/// One MOUSEINPUT as the queue's mouse messages: motion first, then the buttons in
+/// MOUSEEVENTF_* order, then the wheel (the order of the flag bits, which is the order
+/// server/queue.c queue_mouse_message posts them in).
+// Wine: dlls/win32u/input.c update_mouse_coords: absolute coordinates are 0..65535 over the
+// primary monitor; relative ones are accelerated by SPI_GETMOUSE, which is off here (wnd.rs),
+// so they are taken as they are.
+fn mouse_input(
+    dx: i32,
+    dy: i32,
+    data: u32,
+    flags: u32,
+    held: &mut host::MouseButton,
+) -> Vec<host::Message> {
+    let mut out = Vec::new();
+    if flags & MOUSEEVENTF_MOVE != 0 {
+        if flags & MOUSEEVENTF_ABSOLUTE != 0 {
+            let (w, h) = crate::user32::screen();
+            let x = ((dx as i64 * w as i64) >> 16).max(0) as u32;
+            let y = ((dy as i64 * h as i64) >> 16).max(0) as u32;
+            out.push(host::Message::MouseMove(host::MouseMessage {
+                x,
+                y,
+                button: host::MouseButton::empty(),
+                buttons: *held,
+                time: None,
+            }));
+        } else if (dx, dy) != (0, 0) {
+            out.push(host::Message::MouseMotion(dx, dy));
+        }
+    }
+    use host::MouseButton as B;
+    for (bit, button, down) in [
+        (0x02, B::Left, true),
+        (0x04, B::Left, false),
+        (0x08, B::Right, true),
+        (0x10, B::Right, false),
+        (0x20, B::Middle, true),
+        (0x40, B::Middle, false),
+    ] {
+        if flags & bit == 0 {
+            continue;
+        }
+        held.set(button, down);
+        let m = host::MouseMessage {
+            x: host::AT_CURSOR,
+            y: host::AT_CURSOR,
+            button,
+            buttons: *held,
+            time: None,
+        };
+        out.push(if down {
+            host::Message::MouseDown(m)
+        } else {
+            host::Message::MouseUp(m)
+        });
+    }
+    if flags & (MOUSEEVENTF_XDOWN | MOUSEEVENTF_XUP | MOUSEEVENTF_HWHEEL) != 0 {
+        // X buttons and the horizontal wheel: the input state has neither.
+        crate::faked::faked!(
+            "user32",
+            "SendInput X button or horizontal wheel input dropped"
+        );
+    }
+    if flags & MOUSEEVENTF_WHEEL != 0 {
+        out.push(host::Message::MouseWheel(data as i32));
+    }
+    out
+}
+
+/// Queue synthesized input (`inputs`, in order) and take it into the input state at once, as
+/// the queue's next poll would: on Windows it is the raw input thread's at once too.
+fn inject(inputs: Vec<host::Message>) {
+    if inputs.is_empty() {
+        return;
+    }
+    INJECTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(inputs);
+    // (try: a SendInput from inside a message dispatch that holds the queue is taken at the
+    // queue's next poll.)
+    if let Ok(mut queue) = state().message_queue.try_borrow_mut() {
+        queue.poll_host_all();
+    }
+}
+
+/// sizeof(INPUT) on i386: the type, then the largest of MOUSEINPUT (24 bytes), KEYBDINPUT and
+/// HARDWAREINPUT.
+const INPUT_SIZE: u32 = 28;
+
+// Wine: dlls/win32u/input.c NtUserSendInput: a size other than sizeof(INPUT) and a count of 0
+// are ERROR_INVALID_PARAMETER, a NULL array ERROR_NOACCESS (all returning 0); INPUT_HARDWARE
+// stops there with ERROR_CALL_NOT_IMPLEMENTED; the result is how many were sent.
+#[win32_derive::dllexport]
+pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> u32 {
+    if cbSize as u32 != INPUT_SIZE || cInputs == 0 {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if pInputs == 0 {
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        return 0;
+    }
+    let mut held = state().input.borrow().mouse.held();
+    let mut out = Vec::new();
+    let mut sent = 0;
+    for i in 0..cInputs {
+        let at = pInputs.wrapping_add(i.wrapping_mul(INPUT_SIZE));
+        let read = |off: u32| ctx.memory.read::<u32>(at.wrapping_add(off));
+        match read(0) {
+            0 => out.extend(mouse_input(
+                read(4) as i32,
+                read(8) as i32,
+                read(12),
+                read(16),
+                &mut held,
+            )),
+            1 => out.extend(key_input(read(4) as u16, (read(4) >> 16) as u16, read(8))),
+            2 => {
+                inject(out);
+                crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+                return 0;
+            }
+            _ => {}
+        }
+        sent += 1;
+    }
+    inject(out);
+    sent
+}
+
+// Wine: dlls/user32/input.c keybd_event (one INPUT_KEYBOARD through SendInput).
+#[win32_derive::dllexport]
+pub fn keybd_event(_ctx: &mut Context, bVk: u32, bScan: u32, dwFlags: u32, _dwExtraInfo: u32) {
+    // (BYTE arguments: their low bytes.)
+    inject(
+        key_input(bVk as u8 as u16, bScan as u8 as u16, dwFlags)
+            .into_iter()
+            .collect(),
+    );
+}
+
+// Wine: dlls/user32/input.c mouse_event (one INPUT_MOUSE through SendInput).
+#[win32_derive::dllexport]
+pub fn mouse_event(
+    _ctx: &mut Context,
+    dwFlags: u32,
+    dx: u32,
+    dy: u32,
+    dwData: u32,
+    _dwExtraInfo: u32,
+) {
+    let mut held = state().input.borrow().mouse.held();
+    inject(mouse_input(
+        dx as i32, dy as i32, dwData, dwFlags, &mut held,
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sent_key(m: Option<host::Message>) -> (bool, u8, u8, bool) {
+        match m.expect("a key message") {
+            host::Message::KeyDown(k) => (true, k.vkey, k.scancode, k.extended),
+            host::Message::KeyUp(k) => (false, k.vkey, k.scancode, k.extended),
+            _ => panic!("not a key message"),
+        }
+    }
+
+    /// SendInput's keyboard input as Wine's send_hardware_message and queue_keyboard_message
+    /// make it: a scan code names the key, the generic modifiers become a side.
+    #[test]
+    fn send_input_keys_as_wine() {
+        // keybd_event(0, DIK_F, KEYEVENTF_SCANCODE): 'F'.
+        assert_eq!(
+            sent_key(key_input(0, 0x21, KEYEVENTF_SCANCODE)),
+            (true, b'F', 0x21, false)
+        );
+        // Extended scan codes: right control, the arrow keys (not the keypad's).
+        assert_eq!(
+            sent_key(key_input(
+                0,
+                0x1d,
+                KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY
+            )),
+            (true, 0xa3, 0x1d, true)
+        );
+        assert_eq!(
+            sent_key(key_input(
+                0,
+                0x48,
+                KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+            )),
+            (false, 0x26, 0x48, true)
+        );
+        // VK_SHIFT is the left shift unless extended; the scan code is the caller's, even 0.
+        assert_eq!(sent_key(key_input(0x10, 0, 0)), (true, 0xa0, 0, false));
+        assert_eq!(
+            sent_key(key_input(0x10, 0x36, KEYEVENTF_EXTENDEDKEY)),
+            (true, 0xa1, 0x36, true)
+        );
+        assert_eq!(
+            sent_key(key_input(0x20, 0x39, KEYEVENTF_KEYUP)),
+            (false, 0x20, 0x39, false)
+        );
+        assert!(key_input(0, 'a' as u16, KEYEVENTF_UNICODE).is_none());
+    }
+
+    /// SendInput's mouse input: motion, then each button's press or release, then the wheel.
+    #[test]
+    fn send_input_mouse_order() {
+        let mut held = host::MouseButton::empty();
+        let out = mouse_input(10, -5, 120, 0x1 | 0x2 | 0x800, &mut held);
+        assert!(matches!(out[0], host::Message::MouseMotion(10, -5)));
+        assert!(
+            matches!(&out[1], host::Message::MouseDown(m) if m.button == host::MouseButton::Left && m.x == host::AT_CURSOR)
+        );
+        assert!(matches!(out[2], host::Message::MouseWheel(120)));
+        assert_eq!(held, host::MouseButton::Left);
+        let out = mouse_input(0, 0, 0, 0x4, &mut held);
+        assert!(matches!(&out[0], host::Message::MouseUp(m) if m.buttons.is_empty()));
+    }
 
     /// A tap (a MouseTo's way in segments, then a click), then the cursor parked elsewhere
     /// before the program read any of it: the click is read where the tap was, the park's

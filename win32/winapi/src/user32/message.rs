@@ -261,6 +261,9 @@ impl MessageQueue {
         for message in super::script::due_events() {
             self.enqueue_message(message);
         }
+        for message in super::input::take_injected() {
+            self.enqueue_message(message);
+        }
         let Some(message) = host::host().poll() else {
             return;
         };
@@ -272,6 +275,9 @@ impl MessageQueue {
     pub fn poll_host_all(&mut self) {
         crate::bot::tick();
         for message in super::script::due_events() {
+            self.enqueue_message(message);
+        }
+        for message in super::input::take_injected() {
             self.enqueue_message(message);
         }
         while let Some(message) = host::host().poll() {
