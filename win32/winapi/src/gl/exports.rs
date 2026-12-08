@@ -768,6 +768,8 @@ pub fn glDrawRangeElementsEXT(
 ) {
     glDrawElements(ctx, mode, count, ty, indices)
 }
+// EXT_compiled_vertex_array: locking is a hint that the arrays won't change, letting a driver
+// cache transformed vertices; drawing without that cache is conformant (its spec, "Overview").
 pub fn glLockArraysEXT(_ctx: &mut Context, _first: u32, _count: u32) {}
 pub fn glUnlockArraysEXT(_ctx: &mut Context) {}
 
@@ -1236,7 +1238,13 @@ pub fn glReadBuffer(_ctx: &mut Context, _mode: u32) {}
 pub fn glHint(_ctx: &mut Context, _target: u32, _mode: u32) {}
 pub fn glShadeModel(_ctx: &mut Context, _mode: u32) {}
 pub fn glLineWidth(_ctx: &mut Context, _width: f32) {}
-pub fn glPointSize(_ctx: &mut Context, _size: f32) {}
+pub fn glPointSize(_ctx: &mut Context, size: f32) {
+    // WebGPU rasterises points one pixel wide; GL's wide points (GL 1.1 spec 3.3) aren't drawn.
+    // Size 1 is GL's default and what is drawn, so only other sizes are a fake.
+    if size != 1.0 {
+        crate::faked::faked!(kind: "flag", "opengl32", "glPointSize != 1 ignored: points are one pixel (WebGPU has no wide points)");
+    }
+}
 pub fn glDepthBoundsEXT(_ctx: &mut Context, _zmin: f64, _zmax: f64) {}
 
 /// glReadPixels: the frame read back as RGBA8 and packed as the program asks (every colour
