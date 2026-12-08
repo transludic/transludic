@@ -569,3 +569,76 @@ mod module_file_name_tests {
         });
     }
 }
+
+/// A loaded image's (SizeOfImage, AddressOfEntryPoint as an address) from its PE header in guest
+/// memory, if one is there.
+fn image_info(ctx: &Context, base: u32) -> Option<(u32, u32)> {
+    let header = |off: u32| -> Option<u32> {
+        let b = crate::guest::bytes(&ctx.memory, base.checked_add(off)?, 4)?;
+        Some(u32::from_le_bytes(b.try_into().ok()?))
+    };
+    let nt = base.checked_add(header(0x3c)?)?;
+    let field = |off: u32| -> Option<u32> {
+        let b = crate::guest::bytes(&ctx.memory, nt.checked_add(off)?, 4)?;
+        Some(u32::from_le_bytes(b.try_into().ok()?))
+    };
+    if field(0)? != 0x4550 {
+        return None; // "PE\0\0"
+    }
+    let size = field(0x50)?;
+    let entry = field(0x28)?;
+    Some((
+        size,
+        if entry == 0 {
+            0
+        } else {
+            base.wrapping_add(entry)
+        },
+    ))
+}
+
+/// GetModuleInformation: a module's MODULEINFO {lpBaseOfDll, SizeOfImage, EntryPoint}.
+// Wine: dlls/kernelbase/debug.c GetModuleInformation (K32GetModuleInformation): a count under
+// sizeof(MODULEINFO) is ERROR_INSUFFICIENT_BUFFER; a NULL module is the process image; a handle
+// that is no loaded module's ERROR_INVALID_HANDLE. Here there is one process, whatever handle
+// names it. A winapi builtin DLL has no image in guest memory: its base is its handle, with
+// size and entry point 0 (faked: Wine reports the builtin's PE image).
+#[win32_derive::dllexport]
+pub fn K32GetModuleInformation(
+    ctx: &mut Context,
+    _hProcess: u32,
+    hModule: HMODULE,
+    lpmodinfo: u32,
+    cb: u32,
+) -> bool {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    if cb < 12 {
+        super::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    let image_base = lock().image_base;
+    let module = if hModule == 0 { image_base } else { hModule };
+    let info = if let Some(data) = crate::program::find_by_base(module) {
+        Some((module, data.size, data.entry))
+    } else if module == image_base {
+        image_info(ctx, module).map(|(size, entry)| (module, size, entry))
+    } else if lock().dlls.module_name(module).is_some() {
+        crate::faked::faked!(
+            "kernel32",
+            "GetModuleInformation of a builtin DLL: no image (size and entry point 0)"
+        );
+        Some((module, 0, 0))
+    } else {
+        None
+    };
+    let Some((base, size, entry)) = info else {
+        super::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    let mut out = [0u8; 12];
+    for (dst, v) in out.chunks_exact_mut(4).zip([base, size, entry]) {
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
+    crate::guest::write_bytes(&mut ctx.memory, lpmodinfo, &out)
+}
