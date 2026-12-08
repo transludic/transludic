@@ -24,6 +24,8 @@ pub(crate) const GUID_SysKeyboard: GUID = GUID((
 ));
 
 const DI_OK: u32 = 0;
+/// S_FALSE: the call changed nothing (a repeat Acquire). Wine: include/dinput.h.
+const DI_NOEFFECT: u32 = 1;
 /// More events were buffered than the app's buffer could hold.
 const DI_BUFFEROVERFLOW: u32 = 1;
 /// DirectInput reports plain win32 error codes as HRESULTs, which is what
@@ -222,13 +224,16 @@ pub struct State {
 }
 
 impl Device {
-    /// Acquire: a device that becomes acquired starts its latch from the presses so far; one
-    /// already acquired keeps it (see IDirectInputDevice::Acquire).
-    pub fn acquire(&mut self, input: &user32::Input) {
-        if !self.acquired {
-            self.latch.sync(input);
-            self.acquired = true;
+    /// Acquire: a device that becomes acquired starts its latch from the presses so far (DI_OK);
+    /// one already acquired keeps it, and the call is DI_NOEFFECT (see
+    /// IDirectInputDevice::Acquire). Wine: dlls/dinput/device.c:483-484 dinput_device_Acquire.
+    pub fn acquire(&mut self, input: &user32::Input) -> u32 {
+        if self.acquired {
+            return DI_NOEFFECT;
         }
+        self.latch.sync(input);
+        self.acquired = true;
+        DI_OK
     }
 }
 
@@ -664,16 +669,17 @@ pub mod IDirectInputDevice {
     // Wine: dlls/dinput/device.c dinput_device_Acquire (an acquired device is left as it is),
     // keyboard.c keyboard_acquire/keyboard_unacquire (the device sees keys only while acquired):
     // the latch starts from the presses so far when the device becomes acquired, not at a repeat
-    // Acquire, which some programs make before every read. (Wine returns DI_NOEFFECT for that
-    // repeat; this returns DI_OK as before.)
+    // Acquire, which some programs make before every read; that repeat is DI_NOEFFECT, as
+    // Wine's (device.c:483-484).
     pub fn Acquire(_ctx: &mut Context, this: u32) -> u32 {
-        if let Some(device) = lock().devices.get_mut(&this) {
-            device.acquire(&user32::state().input.borrow());
-        }
+        let hr = match lock().devices.get_mut(&this) {
+            Some(device) => device.acquire(&user32::state().input.borrow()),
+            None => DI_OK,
+        };
         if device(this).0 == DeviceKind::Mouse {
             user32::state().input.borrow_mut().mouse.dinput = true;
         }
-        DI_OK
+        hr
     }
 
     #[win32_derive::dllexport]
@@ -984,7 +990,7 @@ mod tests {
             latch: Default::default(),
             event: 0,
         };
-        device.acquire(&input);
+        assert_eq!(device.acquire(&input), DI_OK);
         let key = host::KeyMessage {
             scancode: 0x1e,
             vkey: b'A',
@@ -994,7 +1000,8 @@ mod tests {
         };
         input.on_key(&key, true);
         input.on_key(&key, false);
-        device.acquire(&input);
+        // Wine: device.c:483-484, a repeat Acquire is DI_NOEFFECT.
+        assert_eq!(device.acquire(&input), DI_NOEFFECT);
         let now = host::host().time();
         assert_eq!(device.latch.read(&input, now)[0x1e], user32::KEY_DOWN);
         input.on_key(&key, true);
