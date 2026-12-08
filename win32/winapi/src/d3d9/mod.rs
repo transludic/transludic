@@ -4182,9 +4182,21 @@ pub mod IDirect3DDevice9 {
         S_OK
     }
 
-    /// HRESULT (DWORD* pNumPasses)
+    /// HRESULT (DWORD* pNumPasses): as Wine's, D3DERR_UNSUPPORTEDTEXTUREFILTER while any
+    /// sampler's MINFILTER or MAGFILTER is D3DTEXF_NONE, D3DERR_CONFLICTINGRENDERSTATE when depth
+    /// or stencil is on and the depth-stencil surface is smaller than render target 0; else one
+    /// pass. A failure leaves *pNumPasses as it was (Wine's test_filter checks both).
+    /// Wine's E_FAIL for a non-filterable texture with a filter other than point isn't here:
+    /// every format winapi offers answers D3DUSAGE_QUERY_FILTER, so there's no such texture.
+    // Wine: dlls/wined3d/device.c wined3d_device_validate_device (d3d9/device.c
+    // d3d9_device_ValidateDevice); checks: dlls/d3d9/tests/device.c test_filter.
     #[win32_derive::dllexport]
     pub fn ValidateDevice(ctx: &mut Context, _this: u32, pNumPasses: u32) -> u32 {
+        const D3DERR_UNSUPPORTEDTEXTUREFILTER: u32 = 0x8876_0822;
+        const D3DERR_CONFLICTINGRENDERSTATE: u32 = 0x8876_0821;
+        const D3DTEXF_NONE: u32 = 0;
+        const D3DSAMP_MAGFILTER: usize = 5;
+        const D3DSAMP_MINFILTER: usize = 6;
         note("IDirect3DDevice9::ValidateDevice");
         if super::tracing() {
             log::info!(
@@ -4192,6 +4204,25 @@ pub mod IDirect3DDevice9 {
                 pNumPasses
             );
         }
+        let st = lock();
+        if st.sampler_states.iter().any(|t| {
+            t.get(D3DSAMP_MINFILTER) == Some(&D3DTEXF_NONE)
+                || t.get(D3DSAMP_MAGFILTER) == Some(&D3DTEXF_NONE)
+        }) {
+            return D3DERR_UNSUPPORTEDTEXTUREFILTER;
+        }
+        let rs = |i: usize| st.render_states.get(i).copied().unwrap_or(0);
+        // D3DRS_ZENABLE 7, D3DRS_ZWRITEENABLE 14, D3DRS_STENCILENABLE 52.
+        if rs(7) != 0 || rs(14) != 0 || rs(52) != 0 {
+            let size = |h: u32| st.objects.get(&h).map(|o| (o.width, o.height));
+            if let (Some((dw, dh)), Some((rw, rh))) =
+                (size(st.depth_stencil), size(st.render_targets[0]))
+                && (dw < rw || dh < rh)
+            {
+                return D3DERR_CONFLICTINGRENDERSTATE;
+            }
+        }
+        drop(st);
         if pNumPasses != 0 {
             ctx.memory.write::<u32>(pNumPasses, 1);
         }
@@ -4720,9 +4751,12 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetVertexShaderConstantI");
         let mut st = lock();
         let len = st.vs_const_i.len() as u32;
-        if reg_idx.saturating_add(count) > len {
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_i: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
+        let count = count.min(len - reg_idx);
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<[i32; 4]> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(16))))
@@ -4748,9 +4782,12 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetVertexShaderConstantI");
         let st = lock();
         let len = st.vs_const_i.len() as u32;
-        if StartRegister.saturating_add(Count) > len {
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_i: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
+        let Count = Count.min(len - StartRegister);
         for i in 0..Count {
             ctx.memory.write::<[i32; 4]>(
                 pConstantData + 16 * i,
@@ -4773,9 +4810,12 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetVertexShaderConstantB");
         let mut st = lock();
         let len = st.vs_const_b.len() as u32;
-        if reg_idx.saturating_add(count) > len {
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_b: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
+        let count = count.min(len - reg_idx);
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<u32> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(4))))
@@ -4801,9 +4841,12 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetVertexShaderConstantB");
         let st = lock();
         let len = st.vs_const_b.len() as u32;
-        if StartRegister.saturating_add(Count) > len {
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_b: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
+        let Count = Count.min(len - StartRegister);
         for i in 0..Count {
             ctx.memory.write::<u32>(
                 pConstantData + 4 * i,
@@ -5096,9 +5139,12 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetPixelShaderConstantI");
         let mut st = lock();
         let len = st.ps_const_i.len() as u32;
-        if reg_idx.saturating_add(count) > len {
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_i: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
+        let count = count.min(len - reg_idx);
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<[i32; 4]> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(16))))
@@ -5124,9 +5170,12 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetPixelShaderConstantI");
         let st = lock();
         let len = st.ps_const_i.len() as u32;
-        if StartRegister.saturating_add(Count) > len {
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_i: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
+        let Count = Count.min(len - StartRegister);
         for i in 0..Count {
             ctx.memory.write::<[i32; 4]>(
                 pConstantData + 16 * i,
@@ -5149,9 +5198,12 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetPixelShaderConstantB");
         let mut st = lock();
         let len = st.ps_const_b.len() as u32;
-        if reg_idx.saturating_add(count) > len {
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_b: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
+        let count = count.min(len - reg_idx);
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<u32> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(4))))
@@ -5177,9 +5229,12 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetPixelShaderConstantB");
         let st = lock();
         let len = st.ps_const_b.len() as u32;
-        if StartRegister.saturating_add(Count) > len {
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_b: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
+        let Count = Count.min(len - StartRegister);
         for i in 0..Count {
             ctx.memory.write::<u32>(
                 pConstantData + 4 * i,
