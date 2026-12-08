@@ -1361,8 +1361,28 @@ impl Realized {
         tm
     }
 
-    /// The glyph for a character (0: .notdef, as a missing character draws).
+    /// A bitmap face's glyph for an ANSI byte. Wine's bitmap faces are .fon files (FreeType's
+    /// winfnt driver), whose glyphs are the bytes first_char..=last_char and whose glyph 0 is
+    /// the default character: a byte outside the range (or none) draws the default character.
+    /// Ours are the strike .ttf's glyphs for those bytes' characters.
+    fn bitmap_byte_glyph(&self, f: &ttf_parser::Face, b: Option<u32>) -> ttf_parser::GlyphId {
+        let tm = &self.tm;
+        let b = b
+            .filter(|&b| b >= tm.first_char as u32 && b <= tm.last_char as u32)
+            .unwrap_or(tm.default_char as u32);
+        let u = crate::kernel32::cp1252_to_unicode(b.min(0xff) as u8) as u32;
+        char::from_u32(u)
+            .and_then(|ch| f.glyph_index(ch))
+            .unwrap_or(ttf_parser::GlyphId(0))
+    }
+
+    /// The glyph for a character (0: .notdef, as a missing character draws). A bitmap face's
+    /// through the ANSI code page. Wine: dlls/win32u/font.c get_glyph_index (a face without
+    /// a Unicode charmap: wc_to_index into the font's code page, then the byte's glyph).
     pub fn glyph(&self, f: &ttf_parser::Face, c: u32) -> ttf_parser::GlyphId {
+        if self.bitmap.is_some() {
+            return self.bitmap_byte_glyph(f, ansi_byte(c));
+        }
         let ch = char::from_u32(c).unwrap_or('\u{fffd}');
         f.glyph_index(ch)
             .or_else(|| {
@@ -1377,28 +1397,51 @@ impl Realized {
             .unwrap_or(ttf_parser::GlyphId(0))
     }
 
+    /// The glyph for a GGO_GLYPH_INDEX / GetCharABCWidthsI index. A bitmap face's index is the
+    /// ANSI byte ("Small Fonts uses ANSI character code as glyph index. Treasure Adventure Game
+    /// depends on this"); an outline face's an index into its glyphs, None (FreeType's
+    /// FT_Load_Glyph failing: GDI_ERROR) past the last. Wine: dlls/win32u/font.c
+    /// get_glyph_outline, freetype.c freetype_get_glyph_outline.
+    pub fn glyph_for_index(&self, f: &ttf_parser::Face, index: u32) -> Option<ttf_parser::GlyphId> {
+        if self.bitmap.is_some() {
+            return Some(self.bitmap_byte_glyph(f, Some(index)));
+        }
+        u16::try_from(index)
+            .ok()
+            .filter(|&i| i < f.number_of_glyphs())
+            .map(ttf_parser::GlyphId)
+    }
+
+    /// GetGlyphIndices' indices for `text`. A bitmap face's are the characters' ANSI bytes; an
+    /// outline face's its cmap's glyphs. A character without one is 0xffff with
+    /// GGI_MARK_NONEXISTING_GLYPHS, else the default glyph: a bitmap face's default character,
+    /// an outline face's OS/2 usDefaultChar's glyph (0 when it names none). Wine:
+    /// dlls/win32u/font.c font_GetGlyphIndices, freetype.c freetype_get_default_glyph.
+    pub fn glyph_indices(&self, f: &ttf_parser::Face, text: &[u32], mark: bool) -> Vec<u16> {
+        let default = if mark {
+            0xffff
+        } else if self.bitmap.is_some() {
+            self.tm.default_char
+        } else {
+            os2_default_char(f)
+                .filter(|&c| c != 0)
+                .map_or(0, |c| self.glyph(f, c).0)
+        };
+        text.iter()
+            .map(|&c| {
+                let g = if self.bitmap.is_some() {
+                    ansi_byte(c).unwrap_or(0)
+                } else {
+                    self.glyph(f, c).0 as u32
+                };
+                if g == 0 { default } else { g as u16 }
+            })
+            .collect()
+    }
+
     /// A character's advance in pixels (rounded as GDI's integer widths are).
     pub fn advance(&self, f: &ttf_parser::Face, c: u32) -> i32 {
-        let g = self.glyph(f, c);
-        // A bitmap face: the strike's own advance (the FNT char table's width), scaled, rounded
-        // up, then a synthesised bold's pixel (Wine: freetype.c get_advance_metric, the scale
-        // matrix from get_transform_matrices).
-        if let Some((s, _)) = self.bitmap {
-            if let Some(adv) = strike_advance(f, s.height, g) {
-                let px = (adv as f64 * self.x_scale as f64).ceil() as i32;
-                return px.saturating_add(self.fake_bold as i32);
-            }
-        }
-        let adv = f.glyph_hor_advance(g).unwrap_or(0) as i64;
-        let px = (adv as f64 * self.ppem as f64 / self.units_per_em as f64) * self.x_scale as f64;
-        let px = px.round() as i32;
-        // A synthesised bold glyph is a pixel wider (Wine: freetype.c, fake bold's
-        // emboldening adds to the advance).
-        if self.fake_bold {
-            px.saturating_add(1)
-        } else {
-            px
-        }
+        self.glyph_advance(f, self.glyph(f, c))
     }
 
     /// The width and height of a string (GetTextExtentPoint32): the advances summed, the
@@ -1569,6 +1612,306 @@ impl Realized {
     }
 }
 
+/// A glyph's GLYPHMETRICS and ABC, and its box in 26.6 pixels (x right, y up from the baseline).
+/// Wine: dlls/win32u/freetype.c freetype_get_glyph_outline (the metrics clipped to the text
+/// metrics), get_transformed_bbox and compute_metrics, for the identity matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GlyphInfo {
+    pub black_box: (u32, u32),
+    pub origin: (i32, i32),
+    pub cell_inc: i32,
+    /// abcA, abcB, abcC.
+    pub abc: (i32, u32, i32),
+    /// xMin, yMin, xMax, yMax (26.6, on whole pixels).
+    pub bbox: (i64, i64, i64, i64),
+}
+
+/// GetGlyphOutline's bitmap formats.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GlyphFormat {
+    /// GGO_BITMAP: 1 bit a pixel, rows padded to 4 bytes.
+    Mono,
+    /// GGO_GRAY2/4/8_BITMAP: a byte a pixel, 0..=levels, rows padded to 4 bytes.
+    Gray(u8),
+}
+
+impl Realized {
+    /// FreeType's glyph metrics (26.6) for glyph `g`: horiBearingX, horiBearingY, width, height,
+    /// on whole pixels as a hinted load gives them (FT_LOAD_DEFAULT: Wine loads glyphs hinted).
+    /// A bitmap face's are its strike's, scaled. Then synthesised bold's extra pixel of width
+    /// (freetype_get_glyph_outline: get_bold_glyph_outline), then the clip to the text metrics.
+    fn glyph_box(&self, f: &ttf_parser::Face, g: ttf_parser::GlyphId) -> (i64, i64, i64, i64) {
+        let (bx, by, w, h) = if let Some((s, scale_y)) = self.bitmap {
+            match f.glyph_raster_image(g, s.height.clamp(1, u16::MAX as i32) as u16) {
+                Some(img) if img.pixels_per_em as i32 == s.height => {
+                    let sx = self.x_scale as f64;
+                    let x0 = ((img.x as f64) * sx).floor() as i64;
+                    let x1 = (((img.x as i64).saturating_add(img.width as i64)) as f64 * sx).ceil()
+                        as i64;
+                    let sy = scale_y as i64;
+                    let top = (img.y as i64)
+                        .saturating_add(img.height as i64)
+                        .saturating_mul(sy);
+                    let h = (img.height as i64).saturating_mul(sy);
+                    (x0 << 6, top << 6, x1.saturating_sub(x0) << 6, h << 6)
+                }
+                _ => (0, 0, 0, 0),
+            }
+        } else {
+            match f.glyph_bounding_box(g) {
+                Some(b) => {
+                    let scale = self.ppem as f64 / self.units_per_em as f64;
+                    let sx = scale * self.x_scale as f64;
+                    let slant = if self.fake_italic { 0.2 } else { 0.0 };
+                    let (y0, y1) = (b.y_min as f64 * scale, b.y_max as f64 * scale);
+                    // A slanted glyph's box: its corners moved by y * slant.
+                    let xs = [
+                        b.x_min as f64 * sx + y0 * slant,
+                        b.x_min as f64 * sx + y1 * slant,
+                        b.x_max as f64 * sx + y0 * slant,
+                        b.x_max as f64 * sx + y1 * slant,
+                    ];
+                    let x0 = xs.iter().copied().fold(f64::INFINITY, f64::min).floor() as i64;
+                    let x1 = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max).ceil() as i64;
+                    let (top, bottom) = (y1.ceil() as i64, y0.floor() as i64);
+                    (
+                        x0 << 6,
+                        top << 6,
+                        x1.saturating_sub(x0) << 6,
+                        top.saturating_sub(bottom) << 6,
+                    )
+                }
+                None => (0, 0, 0, 0),
+            }
+        };
+        let w = if self.fake_bold && w != 0 {
+            w.saturating_add(64)
+        } else {
+            w
+        };
+        // Clip to the text metrics' ascent and descent.
+        let ascent = (self.tm.ascent as i64) << 6;
+        let descent = (self.tm.descent as i64) << 6;
+        let mut top = by.min(ascent);
+        let mut bottom = by.saturating_sub(h).max(descent.saturating_neg());
+        if top < bottom {
+            std::mem::swap(&mut top, &mut bottom);
+        }
+        (bx, top, w, top.saturating_sub(bottom))
+    }
+
+    /// GetGlyphOutline's GLYPHMETRICS and the ABC widths for glyph `g` (the identity matrix).
+    /// Wine: freetype.c get_transformed_bbox and compute_metrics (no matrices).
+    pub fn glyph_info(&self, f: &ttf_parser::Face, g: ttf_parser::GlyphId) -> GlyphInfo {
+        let (bx, by, w, h) = self.glyph_box(f, g);
+        let x_min = bx & -64;
+        let x_max = bx.saturating_add(w).saturating_add(63) & -64;
+        let y_max = by.saturating_add(63) & -64;
+        let y_min = by.saturating_sub(h) & -64;
+        let adv = self.glyph_advance(f, g);
+        let a = (x_min >> 6) as i32;
+        let b = ((w.saturating_add(63) >> 6) as u32).max(1);
+        let c = adv.saturating_sub(a).saturating_sub(b as i32);
+        GlyphInfo {
+            black_box: (
+                ((x_max.saturating_sub(x_min) >> 6) as u32).max(1),
+                ((y_max.saturating_sub(y_min) >> 6) as u32).max(1),
+            ),
+            origin: ((x_min >> 6) as i32, (y_max >> 6) as i32),
+            cell_inc: adv,
+            abc: (a, b, c),
+            bbox: (x_min, y_min, x_max, y_max),
+        }
+    }
+
+    /// A glyph's advance in pixels, GetGlyphOutline's gmCellIncX. Wine: freetype.c
+    /// get_advance_metric: a bitmap face's is the strike's own (its FNT width), scaled and
+    /// rounded up; an outline's scaled from hmtx; a synthesised bold glyph's a pixel more.
+    pub fn glyph_advance(&self, f: &ttf_parser::Face, g: ttf_parser::GlyphId) -> i32 {
+        if let Some((s, _)) = self.bitmap {
+            if let Some(adv) = strike_advance(f, s.height, g) {
+                let px = (adv as f64 * self.x_scale as f64).ceil() as i32;
+                return px.saturating_add(self.fake_bold as i32);
+            }
+        }
+        let adv = f.glyph_hor_advance(g).unwrap_or(0) as f64;
+        let px = (adv * self.ppem as f64 / self.units_per_em as f64 * self.x_scale as f64).round()
+            as i32;
+        px.saturating_add(self.fake_bold as i32)
+    }
+
+    /// GetGlyphOutline's bitmap of glyph `g` in `format`: the bytes (rows top-down, each padded
+    /// to 4 bytes), or none for an empty glyph. Wine: freetype.c get_mono_glyph_bitmap (the
+    /// pitch ((width + 31) >> 5) << 2) and get_antialias_glyph_bitmap (pitch (width + 3) & ~3,
+    /// each FreeType coverage value v as v * (levels + 1) / 256; a bitmap face's set pixels at
+    /// the top level).
+    pub fn glyph_bitmap(
+        &self,
+        f: &ttf_parser::Face,
+        g: ttf_parser::GlyphId,
+        format: GlyphFormat,
+    ) -> Vec<u8> {
+        let info = self.glyph_info(f, g);
+        let (x_min, y_min, x_max, y_max) = info.bbox;
+        let width = (x_max.saturating_sub(x_min) >> 6).max(0) as usize;
+        let height = (y_max.saturating_sub(y_min) >> 6).max(0) as usize;
+        let pitch = match format {
+            GlyphFormat::Mono => (width.saturating_add(31) >> 5) << 2,
+            GlyphFormat::Gray(_) => width.saturating_add(3) & !3,
+        };
+        let mut out = vec![0u8; pitch.saturating_mul(height)];
+        if width == 0 || height == 0 {
+            return out;
+        }
+        let cov = self.glyph_coverage(
+            f,
+            g,
+            (x_min >> 6) as i32,
+            (y_max >> 6) as i32,
+            width,
+            height,
+        );
+        for y in 0..height {
+            for x in 0..width {
+                let v = cov
+                    .get(y.saturating_mul(width).saturating_add(x))
+                    .copied()
+                    .unwrap_or(0);
+                match format {
+                    GlyphFormat::Mono => {
+                        if v >= 128 {
+                            if let Some(b) =
+                                out.get_mut(y.saturating_mul(pitch).saturating_add(x >> 3))
+                            {
+                                *b |= 0x80u8 >> (x & 7);
+                            }
+                        }
+                    }
+                    GlyphFormat::Gray(levels) => {
+                        let level =
+                            (v as u32).saturating_mul((levels as u32).saturating_add(1)) >> 8;
+                        if let Some(b) = out.get_mut(y.saturating_mul(pitch).saturating_add(x)) {
+                            *b = level.min(levels as u32) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// GGO_NATIVE (or with `bezier`, GGO_BEZIER) records for glyph `g`; None for a bitmap
+    /// face, which has no outline (Wine: "loaded a bitmap", GDI_ERROR). Wine: freetype.c
+    /// freetype_get_glyph_outline. Its points are FreeType's hinted ones; ours are the outline
+    /// scaled to the pixel size, unhinted (GGO_UNHINTED's), so they can differ by a fraction
+    /// of a pixel.
+    pub fn glyph_outline(
+        &self,
+        f: &ttf_parser::Face,
+        g: ttf_parser::GlyphId,
+        bezier: bool,
+    ) -> Option<Vec<u8>> {
+        if self.bitmap.is_some() {
+            return None;
+        }
+        if self.fake_bold {
+            // Wine emboldens the outline (get_bold_glyph_outline: FT_Outline_EmboldenXY).
+            crate::faked::faked!(
+                "gdi32",
+                "GetGlyphOutline: synthesised bold outlines aren't emboldened"
+            );
+        }
+        let mut raw = RawContours::default();
+        f.outline_glyph(g, &mut raw);
+        let scale = self.ppem as f64 / self.units_per_em as f64;
+        let slant = if self.fake_italic { 0.2 } else { 0.0 };
+        let contours: Vec<Vec<(i64, i64, bool)>> = raw
+            .contours
+            .iter()
+            .map(|c| {
+                c.iter()
+                    .map(|&(x, y, on)| {
+                        let (sx, sy) = (x as f64 * scale * self.x_scale as f64, y as f64 * scale);
+                        (
+                            ((sx + sy * slant) * 64.0).round() as i64,
+                            (sy * 64.0).round() as i64,
+                            on,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        Some(if bezier {
+            bezier_outline(&contours)
+        } else {
+            native_outline(&contours)
+        })
+    }
+
+    /// Glyph `g`'s coverage (0..=255) in a `width` x `height` box whose top left is at (left,
+    /// top) in pixels from the origin (y up). Outlines antialiased; a strike's pixels 255.
+    fn glyph_coverage(
+        &self,
+        f: &ttf_parser::Face,
+        g: ttf_parser::GlyphId,
+        left: i32,
+        top: i32,
+        width: usize,
+        height: usize,
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; width.saturating_mul(height)];
+        if let Some((s, scale_y)) = self.bitmap {
+            if let Some(img) = f
+                .glyph_raster_image(g, s.height.clamp(1, u16::MAX as i32) as u16)
+                .filter(|i| i.pixels_per_em as i32 == s.height)
+            {
+                let img_top = (img.y as i32)
+                    .saturating_add(img.height as i32)
+                    .saturating_mul(scale_y);
+                let img_left = ((img.x as f64) * self.x_scale as f64).floor() as i32;
+                blit_strike_scaled(
+                    &img,
+                    &mut out,
+                    (width as u32, height as u32),
+                    (img_left.saturating_sub(left), top.saturating_sub(img_top)),
+                    (self.x_scale as f64, scale_y),
+                    self.fake_bold,
+                );
+            }
+            return out;
+        }
+        let scale = self.ppem as f32 / self.units_per_em as f32;
+        let mut r = ab_glyph_rasterizer::Rasterizer::new(width, height);
+        let mut b = Outline {
+            r: &mut r,
+            scale,
+            x_scale: self.x_scale,
+            slant: if self.fake_italic { 0.2 } else { 0.0 },
+            dx: left.saturating_neg() as f32,
+            baseline: top as f32,
+            last: ab_glyph_rasterizer::point(0.0, 0.0),
+            start: ab_glyph_rasterizer::point(0.0, 0.0),
+        };
+        f.outline_glyph(g, &mut b);
+        let bold = self.fake_bold;
+        r.for_each_pixel_2d(|x, y, v| {
+            let v = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            for dx in 0..=(bold as u32) {
+                let i = (y as usize)
+                    .saturating_mul(width)
+                    .saturating_add(x.saturating_add(dx) as usize);
+                if x.saturating_add(dx) as usize >= width {
+                    continue;
+                }
+                if let Some(o) = out.get_mut(i) {
+                    *o = (*o).max(v);
+                }
+            }
+        });
+        out
+    }
+}
+
 /// An embedded bitmap glyph into the coverage buffer (w x h) at (left, top): 1-bit (row-aligned
 /// or packed) and 8-bit gray strikes; other formats are skipped.
 fn blit_strike(
@@ -1662,6 +2005,254 @@ fn blit_strike_scaled(
             }
         }
     }
+}
+
+/// A character's byte in the ANSI code page (1252), None when it has none. The bytes 1252
+/// leaves undefined (0x81, 0x8d, 0x8f, 0x90, 0x9d) map to the same code points, as Wine's
+/// c_1252 table does. Wine: dlls/win32u/font.c wc_to_index (no default character).
+pub fn ansi_byte(c: u32) -> Option<u32> {
+    let u = u16::try_from(c).ok()?;
+    crate::kernel32::unicode_to_cp1252(u)
+        .or_else(|| {
+            (u < 0x100 && crate::kernel32::cp1252_to_unicode(u as u8) == u).then_some(u as u8)
+        })
+        .map(u32::from)
+}
+
+/// A glyph's contours as TrueType stores them: points (x, y, on-curve), implied on-curve
+/// midpoints and the closing point left out, as FreeType's FT_Outline has them. ttf_parser
+/// hands out segments; a quad whose end is the midpoint of its control and the next quad's
+/// was an implied point.
+#[derive(Default)]
+struct RawContours {
+    contours: Vec<Vec<(f32, f32, bool)>>,
+    last_ctrl: Option<(f32, f32)>,
+}
+
+impl RawContours {
+    fn push(&mut self, p: (f32, f32, bool)) {
+        if let Some(c) = self.contours.last_mut() {
+            c.push(p);
+        }
+    }
+}
+
+impl ttf_parser::OutlineBuilder for RawContours {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.contours.push(vec![(x, y, true)]);
+        self.last_ctrl = None;
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.push((x, y, true));
+        self.last_ctrl = None;
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        if let (Some((cx, cy)), Some(c)) = (self.last_ctrl, self.contours.last_mut()) {
+            let (mx, my) = ((cx + x1) / 2.0, (cy + y1) / 2.0);
+            if c.len() > 1
+                && c.last().is_some_and(|&(px, py, on)| {
+                    on && (px - mx).abs() < 1e-3 && (py - my).abs() < 1e-3
+                })
+            {
+                c.pop();
+            }
+        }
+        self.push((x1, y1, false));
+        self.push((x, y, true));
+        self.last_ctrl = Some((x1, y1));
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        // A CFF outline's cubic controls; FreeType tags them FT_CURVE_TAG_CUBIC, which Wine's
+        // outline code treats as off-curve too.
+        self.push((x1, y1, false));
+        self.push((x2, y2, false));
+        self.push((x, y, true));
+        self.last_ctrl = None;
+    }
+    fn close(&mut self) {
+        // ttf_parser closes each contour with a segment back to its first point.
+        if let Some(c) = self.contours.last_mut() {
+            if c.len() > 1 {
+                c.pop();
+            }
+        }
+        self.last_ctrl = None;
+    }
+}
+
+/// A 26.6 point as POINTFX (two FIXEDs: WORD fract, short value). Wine: freetype.c
+/// FTVectorToPOINTFX.
+fn pointfx(out: &mut Vec<u8>, (x, y): (i64, i64)) {
+    for v in [x, y] {
+        let value = (v >> 6) as i16;
+        let mut fract = ((v & 0x3f) << 10) as u16;
+        fract |= (fract >> 6) | (fract >> 12);
+        out.extend_from_slice(&fract.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+const TT_POLYGON_TYPE: u32 = 24;
+pub(crate) const TT_PRIM_LINE: u16 = 1;
+pub(crate) const TT_PRIM_QSPLINE: u16 = 2;
+pub(crate) const TT_PRIM_CSPLINE: u16 = 3;
+
+/// A TTPOLYGONHEADER (cb filled in by the caller) at the end of `out`; its offset.
+fn polygon_header(out: &mut Vec<u8>, start: (i64, i64)) -> usize {
+    let at = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&TT_POLYGON_TYPE.to_le_bytes());
+    pointfx(out, start);
+    at
+}
+
+fn put_u16(out: &mut [u8], at: usize, v: u16) {
+    put_bytes(out, at, &v.to_le_bytes());
+}
+
+fn put_u32(out: &mut [u8], at: usize, v: u32) {
+    put_bytes(out, at, &v.to_le_bytes());
+}
+
+fn put_bytes(out: &mut [u8], at: usize, v: &[u8]) {
+    for (o, b) in out.iter_mut().skip(at).zip(v) {
+        *o = *b;
+    }
+}
+
+/// GGO_NATIVE: TTPOLYGONHEADERs, each followed by TTPOLYCURVEs of lines and quadratic
+/// splines. Wine: freetype.c get_native_glyph_outline.
+fn native_outline(contours: &[Vec<(i64, i64, bool)>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for pts in contours {
+        // Contours of one point are left out.
+        let n = pts.len();
+        let Some(&(sx, sy, _)) = pts.first().filter(|_| n > 1) else {
+            continue;
+        };
+        let pt = |i: usize| pts.get(i).map_or((0, 0), |&(x, y, _)| (x, y));
+        let on = |i: usize| pts.get(i).is_some_and(|p| p.2);
+        let header = polygon_header(&mut out, (sx, sy));
+        let mut i = 1;
+        while i < n {
+            let kind = if on(i) { TT_PRIM_LINE } else { TT_PRIM_QSPLINE };
+            let curve = out.len();
+            out.extend_from_slice(&[0; 4]);
+            let mut cpfx: u16 = 0;
+            loop {
+                pointfx(&mut out, pt(i));
+                cpfx = cpfx.saturating_add(1);
+                i = i.saturating_add(1);
+                if !(i < n && on(i) == on(i.saturating_sub(1))) {
+                    break;
+                }
+            }
+            // At the end of a contour Windows adds the start point, but only for splines.
+            if i >= n && !on(i.saturating_sub(1)) {
+                pointfx(&mut out, pt(0));
+                cpfx = cpfx.saturating_add(1);
+            } else if i < n && on(i) {
+                // A spline's closing on-curve point.
+                pointfx(&mut out, pt(i));
+                cpfx = cpfx.saturating_add(1);
+                i = i.saturating_add(1);
+            }
+            put_u16(&mut out, curve, kind);
+            put_u16(&mut out, curve.saturating_add(2), cpfx);
+        }
+        let cb = out.len().saturating_sub(header) as u32;
+        put_u32(&mut out, header, cb);
+    }
+    out
+}
+
+/// GGO_BEZIER: as GGO_NATIVE with the quadratic splines as cubic ones (each three points).
+/// Wine: freetype.c get_bezier_glyph_outline.
+fn bezier_outline(contours: &[Vec<(i64, i64, bool)>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for pts in contours {
+        let n = pts.len();
+        let Some(&(sx, sy, _)) = pts.first() else {
+            continue;
+        };
+        let pt = |i: usize| pts.get(i).map_or((0, 0), |&(x, y, _)| (x, y));
+        let on = |i: usize| pts.get(i).is_some_and(|p| p.2);
+        let mid = |a: (i64, i64), b: (i64, i64)| {
+            (
+                a.0.saturating_add(b.0).saturating_add(1) >> 1,
+                a.1.saturating_add(b.1).saturating_add(1) >> 1,
+            )
+        };
+        let header = polygon_header(&mut out, (sx, sy));
+        let mut i = 1;
+        while i < n {
+            let line = on(i);
+            let curve = out.len();
+            out.extend_from_slice(&[0; 4]);
+            let mut cpfx: u16 = 0;
+            loop {
+                if line {
+                    pointfx(&mut out, pt(i));
+                    cpfx = cpfx.saturating_add(1);
+                } else {
+                    let p = pt(i);
+                    let prev = i.saturating_sub(1);
+                    let c0 = if on(prev) { pt(prev) } else { mid(pt(prev), p) };
+                    let next = i.saturating_add(1);
+                    let c3 = if next >= n {
+                        pt(0)
+                    } else if on(next) {
+                        pt(next)
+                    } else {
+                        mid(pt(next), p)
+                    };
+                    // r1 = 1/3 p0 + 2/3 p1, r2 = 1/3 p2 + 2/3 p1.
+                    let third = |v: i64| v.saturating_add(1).checked_div(3).unwrap_or(0);
+                    let two = (third(p.0.saturating_mul(2)), third(p.1.saturating_mul(2)));
+                    let c1 = (
+                        two.0.saturating_add(third(c0.0)),
+                        two.1.saturating_add(third(c0.1)),
+                    );
+                    let c2 = (
+                        two.0.saturating_add(third(c3.0)),
+                        two.1.saturating_add(third(c3.1)),
+                    );
+                    pointfx(&mut out, c1);
+                    pointfx(&mut out, c2);
+                    pointfx(&mut out, c3);
+                    cpfx = cpfx.saturating_add(3);
+                }
+                i = i.saturating_add(1);
+                if !(i < n && on(i) == on(i.saturating_sub(1))) {
+                    break;
+                }
+            }
+            // A spline's closing point is already its last.
+            if i < n && on(i) {
+                i = i.saturating_add(1);
+            }
+            put_u16(
+                &mut out,
+                curve,
+                if line { TT_PRIM_LINE } else { TT_PRIM_CSPLINE },
+            );
+            put_u16(&mut out, curve.saturating_add(2), cpfx);
+        }
+        let cb = out.len().saturating_sub(header) as u32;
+        put_u32(&mut out, header, cb);
+    }
+    out
+}
+
+/// OS/2's usDefaultChar (version 2 and later), None without one.
+fn os2_default_char(f: &ttf_parser::Face) -> Option<u32> {
+    let os2 = f.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2"))?;
+    let be16 = |at: usize| -> Option<u16> {
+        let b = os2.get(at..at.checked_add(2)?)?;
+        Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+    };
+    (be16(0)? >= 2).then_some(())?;
+    be16(0x58).map(u32::from)
 }
 
 /// A glyph's advance in a strike (EBLC/EBDT; the same tables FreeType's sfnt driver reads for

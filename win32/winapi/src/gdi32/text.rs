@@ -874,6 +874,408 @@ pub fn GetCharWidthA(ctx: &mut Context, hdc: HDC, iFirst: u32, iLast: u32, lpBuf
     GetCharWidth32A(ctx, hdc, iFirst, iLast, lpBuffer)
 }
 
+// --- glyphs: indices, outlines, ABC widths ---------------------------------------------------
+
+const GGO_METRICS: u32 = 0;
+const GGO_BITMAP: u32 = 1;
+const GGO_NATIVE: u32 = 2;
+const GGO_BEZIER: u32 = 3;
+const GGO_GRAY2_BITMAP: u32 = 4;
+const GGO_GRAY4_BITMAP: u32 = 5;
+const GGO_GRAY8_BITMAP: u32 = 6;
+const GGO_GLYPH_INDEX: u32 = 0x80;
+const GGO_UNHINTED: u32 = 0x100;
+const GGI_MARK_NONEXISTING_GLYPHS: u32 = 1;
+/// MAT2's identity: four FIXEDs (WORD fract, short value), 1.0 0 0 1.0.
+const MAT2_IDENTITY: [u8; 16] = [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+
+/// The DC's realised font and its parsed file, for `f` (the face None when the font's file
+/// can't be read: logged by Realized::data). None: no such DC.
+fn with_face<T>(hdc: HDC, f: impl FnOnce(&Realized, Option<&ttf_parser::Face>) -> T) -> Option<T> {
+    let font = realize(&mut gdi32::lock(), hdc)?;
+    let DcFont::Real(r, _) = &font;
+    let data = r.data();
+    let face = data
+        .as_deref()
+        .and_then(|d| ttf_parser::Face::parse(d, 0).ok());
+    Some(f(r, face.as_ref()))
+}
+
+/// Wine: dlls/win32u/font.c NtGdiGetGlyphIndicesW, font_GetGlyphIndices (GDI_ERROR for a bad
+/// DC; else the count, an index written for each character).
+fn glyph_indices(ctx: &mut Context, hdc: HDC, text: &[u32], out: u32, flags: u32) -> u32 {
+    let mark = flags & GGI_MARK_NONEXISTING_GLYPHS != 0;
+    let Some(gi) = with_face(hdc, |r, f| match f {
+        Some(f) => r.glyph_indices(f, text, mark),
+        None => vec![if mark { 0xffff } else { 0 }; text.len()],
+    }) else {
+        return GDI_ERROR;
+    };
+    let bytes: Vec<u8> = gi.iter().flat_map(|g| g.to_le_bytes()).collect();
+    if !bytes.is_empty() && !guest::write_bytes(&mut ctx.memory, out, &bytes) {
+        return GDI_ERROR;
+    }
+    text.len() as u32
+}
+
+// Wine: dlls/win32u/font.c NtGdiGetGlyphIndicesW
+#[win32_derive::dllexport]
+pub fn GetGlyphIndicesW(ctx: &mut Context, hdc: HDC, lpstr: u32, c: i32, pgi: u32, fl: u32) -> u32 {
+    let text = read_w(&ctx.memory, lpstr, c.max(0) as usize);
+    glyph_indices(ctx, hdc, &text, pgi, fl)
+}
+
+// Wine: dlls/gdi32/text.c GetGlyphIndicesA (the string through the ANSI code page)
+#[win32_derive::dllexport]
+pub fn GetGlyphIndicesA(ctx: &mut Context, hdc: HDC, lpstr: u32, c: i32, pgi: u32, fl: u32) -> u32 {
+    let text = read_a(&ctx.memory, lpstr, c.max(0) as usize);
+    glyph_indices(ctx, hdc, &text, pgi, fl)
+}
+
+/// GLYPHMETRICS: gmBlackBoxX, gmBlackBoxY (UINT), gmptGlyphOrigin (POINT), gmCellIncX,
+/// gmCellIncY (short).
+fn glyph_metrics_bytes(g: &font::GlyphInfo) -> Vec<u8> {
+    let mut b = Vec::with_capacity(20);
+    b.extend_from_slice(&g.black_box.0.to_le_bytes());
+    b.extend_from_slice(&g.black_box.1.to_le_bytes());
+    b.extend_from_slice(&g.origin.0.to_le_bytes());
+    b.extend_from_slice(&g.origin.1.to_le_bytes());
+    b.extend_from_slice(&(g.cell_inc as i16).to_le_bytes());
+    b.extend_from_slice(&0i16.to_le_bytes());
+    b
+}
+
+// Wine: dlls/win32u/font.c NtGdiGetGlyphOutline, get_glyph_outline; freetype.c
+// freetype_get_glyph_outline, get_mono_glyph_bitmap, get_antialias_glyph_bitmap
+#[win32_derive::dllexport]
+pub fn GetGlyphOutlineW(
+    ctx: &mut Context,
+    hdc: HDC,
+    uChar: u32,
+    fuFormat: u32,
+    lpgm: u32,
+    cjBuffer: u32,
+    pvBuffer: u32,
+    lpmat2: u32,
+) -> u32 {
+    if lpmat2 == 0 {
+        return GDI_ERROR;
+    }
+    if guest::bytes(&ctx.memory, lpmat2, 16).is_some_and(|m| m != MAT2_IDENTITY) {
+        // Wine transforms the outline by the matrix (get_transform_matrices); ours is drawn
+        // untransformed.
+        crate::faked::faked!("gdi32", "GetGlyphOutline: a non-identity MAT2 is ignored");
+    }
+    let by_index = fuFormat & GGO_GLYPH_INDEX != 0;
+    let format = fuFormat & !(GGO_GLYPH_INDEX | GGO_UNHINTED);
+    let ch = uChar & 0xffff;
+    enum Out {
+        Error,
+        Metrics(font::GlyphInfo),
+        /// A bitmap; a glyph without one (needed 0) is an error when there's a buffer.
+        Bitmap(font::GlyphInfo, Vec<u8>),
+        /// Outline records; none (an empty glyph) is 0 bytes.
+        Outline(font::GlyphInfo, Vec<u8>),
+    }
+    let out = with_face(hdc, |r, f| {
+        let Some(f) = f else { return Out::Error };
+        let g = if by_index {
+            match r.glyph_for_index(f, ch) {
+                Some(g) => g,
+                None => return Out::Error,
+            }
+        } else {
+            r.glyph(f, ch)
+        };
+        let info = r.glyph_info(f, g);
+        let fmt = match format {
+            GGO_METRICS => return Out::Metrics(info),
+            GGO_BITMAP => font::GlyphFormat::Mono,
+            GGO_GRAY2_BITMAP => font::GlyphFormat::Gray(4),
+            GGO_GRAY4_BITMAP => font::GlyphFormat::Gray(16),
+            GGO_GRAY8_BITMAP => font::GlyphFormat::Gray(64),
+            GGO_NATIVE | GGO_BEZIER => {
+                return match r.glyph_outline(f, g, format == GGO_BEZIER) {
+                    Some(o) => Out::Outline(info, o),
+                    None => Out::Error,
+                };
+            }
+            _ => return Out::Error,
+        };
+        Out::Bitmap(info, r.glyph_bitmap(f, g, fmt))
+    });
+    let (info, ret) = match out {
+        None | Some(Out::Error) => return GDI_ERROR,
+        Some(Out::Metrics(info)) => (info, 1),
+        Some(Out::Bitmap(info, bits)) => {
+            let needed = bits.len() as u32;
+            let ret = if pvBuffer == 0 || cjBuffer == 0 {
+                needed
+            } else if needed == 0 || needed > cjBuffer {
+                GDI_ERROR // an empty glyph, or too small a buffer
+            } else {
+                guest::write_bytes(&mut ctx.memory, pvBuffer, &bits);
+                needed
+            };
+            (info, ret)
+        }
+        Some(Out::Outline(info, recs)) => {
+            let needed = recs.len() as u32;
+            let ret = if pvBuffer == 0 || cjBuffer == 0 {
+                needed
+            } else if needed > cjBuffer {
+                GDI_ERROR
+            } else {
+                guest::write_bytes(&mut ctx.memory, pvBuffer, &recs);
+                needed
+            };
+            (info, ret)
+        }
+    };
+    // Wine: get_glyph_outline returns before copying the metrics on an error.
+    if ret != GDI_ERROR && lpgm != 0 {
+        guest::write_bytes(&mut ctx.memory, lpgm, &glyph_metrics_bytes(&info));
+    }
+    ret
+}
+
+// Wine: dlls/gdi32/text.c GetGlyphOutlineA (a character, not an index, through the ANSI code
+// page; 1252 has no lead bytes)
+#[win32_derive::dllexport]
+pub fn GetGlyphOutlineA(
+    ctx: &mut Context,
+    hdc: HDC,
+    uChar: u32,
+    fuFormat: u32,
+    lpgm: u32,
+    cjBuffer: u32,
+    pvBuffer: u32,
+    lpmat2: u32,
+) -> u32 {
+    if lpmat2 == 0 {
+        return GDI_ERROR;
+    }
+    let ch = if fuFormat & GGO_GLYPH_INDEX != 0 {
+        uChar
+    } else {
+        crate::kernel32::cp1252_to_unicode(uChar as u8) as u32
+    };
+    GetGlyphOutlineW(ctx, hdc, ch, fuFormat, lpgm, cjBuffer, pvBuffer, lpmat2)
+}
+
+/// Which glyphs to measure: characters, or glyph indices.
+enum Glyphs<'a> {
+    Chars(&'a [u32]),
+    Indices(&'a [u32]),
+}
+
+/// The glyphs' ABC widths; None for an index past the font's glyphs (Wine leaves that
+/// entry unwritten), or no such DC (the outer None).
+fn abc_widths(hdc: HDC, glyphs: Glyphs) -> Option<Vec<Option<(i32, u32, i32)>>> {
+    with_face(hdc, |r, f| {
+        let n = match glyphs {
+            Glyphs::Chars(c) | Glyphs::Indices(c) => c.len(),
+        };
+        let Some(f) = f else {
+            return vec![Some((0, r.tm.ave_char_width.max(0) as u32, 0)); n];
+        };
+        match glyphs {
+            Glyphs::Chars(c) => c
+                .iter()
+                .map(|&c| Some(r.glyph_info(f, r.glyph(f, c)).abc))
+                .collect(),
+            Glyphs::Indices(i) => i
+                .iter()
+                .map(|&i| r.glyph_for_index(f, i).map(|g| r.glyph_info(f, g).abc))
+                .collect(),
+        }
+    })
+}
+
+/// Write ABC (or ABCFLOAT) entries, 12 bytes each, skipping the unknown ones.
+fn write_abcs(ctx: &mut Context, out: u32, abcs: &[Option<(i32, u32, i32)>], float: bool) -> bool {
+    for (i, abc) in abcs.iter().enumerate() {
+        let Some((a, b, c)) = *abc else { continue };
+        let bytes: Vec<u8> = if float {
+            [a as f32, b as f32, c as f32]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        } else {
+            [a.to_le_bytes(), b.to_le_bytes(), c.to_le_bytes()].concat()
+        };
+        let at = out.saturating_add((i as u32).saturating_mul(12));
+        if !guest::write_bytes(&mut ctx.memory, at, &bytes) {
+            return false;
+        }
+    }
+    true
+}
+
+/// first..=last, as the W functions' ranges (Wine: count = last - first + 1; a reversed
+/// range, which would wrap, fails). The count is capped as GetCharWidth32W's.
+fn char_range(first: u32, last: u32) -> Option<Vec<u32>> {
+    (last >= first).then(|| (first..=last.min(first.saturating_add(0xffff))).collect())
+}
+
+/// The A functions' ranges: bytes, through the ANSI code page. Wine: dlls/gdi32/text.c
+/// get_chars_by_range (an empty range or a last past 0xff: FALSE).
+fn ansi_range(first: u32, last: u32) -> Option<Vec<u32>> {
+    if last < first || last > 0xff {
+        return None;
+    }
+    Some(
+        (first..=last)
+            .map(|b| crate::kernel32::cp1252_to_unicode(b as u8) as u32)
+            .collect(),
+    )
+}
+
+/// Wine: dlls/win32u/font.c NtGdiGetCharABCWidthsW (FALSE for a bad DC or a NULL buffer).
+fn get_abc(ctx: &mut Context, hdc: HDC, glyphs: Option<Glyphs>, out: u32, float: bool) -> bool {
+    let Some(glyphs) = glyphs else { return false };
+    if out == 0 {
+        return false;
+    }
+    let Some(abcs) = abc_widths(hdc, glyphs) else {
+        return false;
+    };
+    write_abcs(ctx, out, &abcs, float)
+}
+
+// Wine: dlls/gdi32/text.c GetCharABCWidthsW
+#[win32_derive::dllexport]
+pub fn GetCharABCWidthsW(ctx: &mut Context, hdc: HDC, wFirst: u32, wLast: u32, lpABC: u32) -> bool {
+    let chars = char_range(wFirst, wLast);
+    get_abc(ctx, hdc, chars.as_deref().map(Glyphs::Chars), lpABC, false)
+}
+
+// Wine: dlls/gdi32/text.c GetCharABCWidthsA
+#[win32_derive::dllexport]
+pub fn GetCharABCWidthsA(ctx: &mut Context, hdc: HDC, wFirst: u32, wLast: u32, lpABC: u32) -> bool {
+    let chars = ansi_range(wFirst, wLast);
+    get_abc(ctx, hdc, chars.as_deref().map(Glyphs::Chars), lpABC, false)
+}
+
+// Wine: dlls/gdi32/text.c GetCharABCWidthsFloatW (MM_TEXT: the integer widths as floats)
+#[win32_derive::dllexport]
+pub fn GetCharABCWidthsFloatW(
+    ctx: &mut Context,
+    hdc: HDC,
+    iFirst: u32,
+    iLast: u32,
+    lpABC: u32,
+) -> bool {
+    let chars = char_range(iFirst, iLast);
+    get_abc(ctx, hdc, chars.as_deref().map(Glyphs::Chars), lpABC, true)
+}
+
+// Wine: dlls/gdi32/text.c GetCharABCWidthsFloatA
+#[win32_derive::dllexport]
+pub fn GetCharABCWidthsFloatA(
+    ctx: &mut Context,
+    hdc: HDC,
+    iFirst: u32,
+    iLast: u32,
+    lpABC: u32,
+) -> bool {
+    let chars = ansi_range(iFirst, iLast);
+    get_abc(ctx, hdc, chars.as_deref().map(Glyphs::Chars), lpABC, true)
+}
+
+/// GetCharABCWidthsI and GetCharWidthI's glyphs: `pgi`'s `count` WORDs, or first..first+count.
+fn index_range(mem: &Memory, first: u32, count: u32, pgi: u32) -> Vec<u32> {
+    let count = count.min(0x10000) as usize;
+    if pgi != 0 {
+        guest::bytes(mem, pgi, count.saturating_mul(2))
+            .unwrap_or_default()
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([byte(c, 0), byte(c, 1)]) as u32)
+            .collect()
+    } else {
+        (0..count as u32).map(|i| first.saturating_add(i)).collect()
+    }
+}
+
+// Wine: dlls/gdi32/text.c GetCharABCWidthsI, dlls/win32u/font.c font_GetCharABCWidthsI
+#[win32_derive::dllexport]
+pub fn GetCharABCWidthsI(
+    ctx: &mut Context,
+    hdc: HDC,
+    giFirst: u32,
+    cgi: u32,
+    pgi: u32,
+    pabc: u32,
+) -> bool {
+    let idx = index_range(&ctx.memory, giFirst, cgi, pgi);
+    get_abc(ctx, hdc, Some(Glyphs::Indices(&idx)), pabc, false)
+}
+
+// Wine: dlls/gdi32/text.c GetCharWidthI, dlls/win32u/font.c NtGdiGetCharWidthW
+// (NTGDI_GETCHARWIDTH_INDICES: each A + B + C)
+#[win32_derive::dllexport]
+pub fn GetCharWidthI(
+    ctx: &mut Context,
+    hdc: HDC,
+    giFirst: u32,
+    cgi: u32,
+    pgi: u32,
+    piWidths: u32,
+) -> bool {
+    let idx = index_range(&ctx.memory, giFirst, cgi, pgi);
+    if piWidths == 0 {
+        return false;
+    }
+    let Some(abcs) = abc_widths(hdc, Glyphs::Indices(&idx)) else {
+        return false;
+    };
+    let widths: Vec<i32> = abcs
+        .iter()
+        .map(|abc| abc.map_or(0, |(a, b, c)| a.saturating_add(b as i32).saturating_add(c)))
+        .collect();
+    write_ints(&mut ctx.memory, piWidths, &widths)
+}
+
+/// Wine: dlls/win32u/font.c NtGdiGetCharWidthW without NTGDI_GETCHARWIDTH_INT: the widths
+/// times |xformVport2World.eM11| / 16 (MM_TEXT: the width / 16, as Windows; gdi32's font.c
+/// get_char_width_proc checks i / 16.0 == f).
+fn char_widths_float(ctx: &mut Context, hdc: HDC, chars: Option<Vec<u32>>, out: u32) -> bool {
+    let Some(chars) = chars else { return false };
+    let Some(f) = realize(&mut gdi32::lock(), hdc) else {
+        return false;
+    };
+    let bytes: Vec<u8> = f
+        .advances(&chars)
+        .iter()
+        .flat_map(|&w| (w as f32 / 16.0).to_le_bytes())
+        .collect();
+    out != 0 && guest::write_bytes(&mut ctx.memory, out, &bytes)
+}
+
+// Wine: dlls/gdi32/text.c GetCharWidthFloatW
+#[win32_derive::dllexport]
+pub fn GetCharWidthFloatW(
+    ctx: &mut Context,
+    hdc: HDC,
+    iFirst: u32,
+    iLast: u32,
+    pxBuffer: u32,
+) -> bool {
+    char_widths_float(ctx, hdc, char_range(iFirst, iLast), pxBuffer)
+}
+
+// Wine: dlls/gdi32/text.c GetCharWidthFloatA
+#[win32_derive::dllexport]
+pub fn GetCharWidthFloatA(
+    ctx: &mut Context,
+    hdc: HDC,
+    iFirst: u32,
+    iLast: u32,
+    pxBuffer: u32,
+) -> bool {
+    char_widths_float(ctx, hdc, ansi_range(iFirst, iLast), pxBuffer)
+}
+
 // --- drawing ---------------------------------------------------------------------------------
 
 /// The palette entry nearest a color. Wine: dlls/win32u/dibdrv/primitives.c
@@ -2496,5 +2898,410 @@ mod tests {
         let system = GetCurrentObject(&mut ctx, plain, OBJ_FONT);
         let stock = gdi32::GetStockObject(&mut ctx, Ok(gdi32::GetStockObjectArg::SYSTEM_FONT));
         assert_eq!(system, stock, "a DC's default font is SYSTEM_FONT");
+    }
+
+    const MAT: u32 = 0x3800;
+    const GM: u32 = 0x3900;
+    const BUF: u32 = 0x5000;
+    const GDI_ERR: u32 = GDI_ERROR;
+
+    /// A memory DC with `face` at (height, width) selected.
+    fn glyph_dc(ctx: &mut Context, face: &str, height: i32, width: i32, italic: bool) -> HDC {
+        font::use_wine_fonts();
+        guest::write_bytes(&mut ctx.memory, MAT, &MAT2_IDENTITY);
+        let hdc = gdi32::lock().new_memory_dc(dib(32, 4, 4, false));
+        let name: Vec<u16> = face.encode_utf16().collect();
+        let raw = logfont_w(
+            [height, width, 0, 0, 0],
+            [italic as u8, 0, 0, 0, 0, 0, 0, 0],
+            &name,
+        );
+        guest::write_bytes(&mut ctx.memory, LF, &raw);
+        let f = CreateFontIndirectW(ctx, LF);
+        gdi32::SelectObject(ctx, hdc, f);
+        hdc
+    }
+
+    fn gm(ctx: &Context) -> (u32, u32, i32, i32, i16) {
+        let v = read_ints(&ctx.memory, GM, 4);
+        let inc = guest::bytes(&ctx.memory, GM + 16, 2).unwrap();
+        (
+            v[0] as u32,
+            v[1] as u32,
+            v[2],
+            v[3],
+            i16::from_le_bytes([inc[0], inc[1]]),
+        )
+    }
+
+    fn abc(ctx: &Context, at: u32) -> (i32, u32, i32) {
+        let v = read_ints(&ctx.memory, at, 3);
+        (v[0], v[1] as u32, v[2])
+    }
+
+    /// Wine's gdi32 font.c test_GetGlyphOutline: a NULL MAT2 fails; an empty glyph (space) is
+    /// 1x1 with every format, needs 0 bytes, and is GDI_ERROR (the GLYPHMETRICS untouched) for
+    /// a bitmap format given a buffer; too small a buffer fails.
+    #[test]
+    fn glyph_outline_as_wine() {
+        let mut ctx = context();
+        let hdc = glyph_dc(&mut ctx, "Tahoma", 72, 0, false);
+        assert_ne!(
+            GetGlyphOutlineA(&mut ctx, hdc, 'A' as u32, GGO_METRICS, GM, 0, 0, MAT),
+            GDI_ERR
+        );
+        assert_eq!(
+            GetGlyphOutlineA(&mut ctx, hdc, 'A' as u32, GGO_METRICS, GM, 0, 0, 0),
+            GDI_ERR
+        );
+        assert_eq!(
+            GetGlyphOutlineW(&mut ctx, hdc, 'A' as u32, GGO_METRICS, GM, 0, 0, 0),
+            GDI_ERR
+        );
+        assert_eq!(
+            GetGlyphOutlineW(&mut ctx, HDC::null(), ' ' as u32, GGO_NATIVE, GM, 0, 0, MAT),
+            GDI_ERR
+        );
+
+        assert_eq!(
+            GetGlyphOutlineW(&mut ctx, hdc, ' ' as u32, GGO_NATIVE, GM, 0, 0, MAT),
+            0
+        );
+        assert_eq!((gm(&ctx).0, gm(&ctx).1), (1, 1));
+        assert_eq!(
+            GetGlyphOutlineA(&mut ctx, hdc, 'A' as u32, GGO_NATIVE, GM, 4, BUF, MAT),
+            GDI_ERR
+        );
+
+        for fmt in [
+            GGO_METRICS,
+            GGO_BITMAP,
+            GGO_GRAY2_BITMAP,
+            GGO_GRAY4_BITMAP,
+            GGO_GRAY8_BITMAP,
+        ] {
+            for (size, buf) in [(0, 0), (0, BUF), (4, 0)] {
+                guest::write_bytes(&mut ctx.memory, GM, &[0xab; 20]);
+                let ret = GetGlyphOutlineW(&mut ctx, hdc, ' ' as u32, fmt, GM, size, buf, MAT);
+                if fmt == GGO_METRICS {
+                    assert_ne!(ret, GDI_ERR);
+                } else {
+                    assert_eq!(ret, 0, "format {fmt}");
+                }
+                assert_eq!((gm(&ctx).0, gm(&ctx).1), (1, 1), "format {fmt}");
+            }
+            guest::write_bytes(&mut ctx.memory, GM, &[0xab; 20]);
+            let ret = GetGlyphOutlineW(&mut ctx, hdc, ' ' as u32, fmt, GM, 4, BUF, MAT);
+            if fmt == GGO_METRICS {
+                assert_ne!(ret, GDI_ERR);
+                assert_eq!((gm(&ctx).0, gm(&ctx).1), (1, 1));
+            } else {
+                assert_eq!(ret, GDI_ERR, "format {fmt}");
+                assert_eq!(guest::bytes(&ctx.memory, GM, 20).unwrap(), &[0xab; 20]);
+            }
+        }
+
+        // 'A': the bitmaps' sizes follow the black box (rows padded to 4 bytes), the gray
+        // levels top out at 4, 16 and 64.
+        assert_eq!(
+            GetGlyphOutlineW(&mut ctx, hdc, 'A' as u32, GGO_METRICS, GM, 0, 0, MAT),
+            1
+        );
+        let (bx, by, ox, oy, inc) = gm(&ctx);
+        assert!(
+            bx > 30 && by > 40 && oy > 40 && ox > -4 && inc > 30,
+            "{bx} {by} {ox} {oy} {inc}"
+        );
+        let mono = GetGlyphOutlineW(&mut ctx, hdc, 'A' as u32, GGO_BITMAP, GM, 0, 0, MAT);
+        assert_eq!(mono, ((bx + 31) >> 5) * 4 * by);
+        for (fmt, top) in [
+            (GGO_GRAY2_BITMAP, 4u8),
+            (GGO_GRAY4_BITMAP, 16),
+            (GGO_GRAY8_BITMAP, 64),
+        ] {
+            let needed = GetGlyphOutlineW(&mut ctx, hdc, 'A' as u32, fmt, GM, 0, 0, MAT);
+            assert_eq!(needed, ((bx + 3) & !3) * by);
+            assert_eq!(
+                GetGlyphOutlineW(&mut ctx, hdc, 'A' as u32, fmt, GM, needed - 1, BUF, MAT),
+                GDI_ERR
+            );
+            assert_eq!(
+                GetGlyphOutlineW(&mut ctx, hdc, 'A' as u32, fmt, GM, needed, BUF, MAT),
+                needed
+            );
+            let bits = guest::bytes(&ctx.memory, BUF, needed as usize).unwrap();
+            assert_eq!(bits.iter().max(), Some(&top));
+        }
+
+        // A glyph index past the font's glyphs fails; within it, as the character's.
+        assert_eq!(
+            GetGlyphOutlineW(
+                &mut ctx,
+                hdc,
+                0xfffe,
+                GGO_METRICS | GGO_GLYPH_INDEX,
+                GM,
+                0,
+                0,
+                MAT
+            ),
+            GDI_ERR
+        );
+        let n = put_w(&mut ctx, "A");
+        assert_eq!(GetGlyphIndicesW(&mut ctx, hdc, STR, n, OUT, 0), 1);
+        let gi = u16::from_le_bytes(
+            guest::bytes(&ctx.memory, OUT, 2)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert_ne!(gi, 0);
+        let by_char = gm(&ctx);
+        GetGlyphOutlineW(
+            &mut ctx,
+            hdc,
+            gi as u32,
+            GGO_METRICS | GGO_GLYPH_INDEX,
+            GM,
+            0,
+            0,
+            MAT,
+        );
+        assert_eq!(gm(&ctx), by_char);
+    }
+
+    /// GGO_NATIVE and GGO_BEZIER records: TTPOLYGONHEADERs (cb, TT_POLYGON_TYPE) each followed
+    /// by TTPOLYCURVEs, lines and quadratic splines (native) or cubic ones in threes (bezier).
+    /// Wine: freetype.c get_native_glyph_outline, get_bezier_glyph_outline.
+    #[test]
+    fn glyph_outline_records_as_wine() {
+        let mut ctx = context();
+        let hdc = glyph_dc(&mut ctx, "Tahoma", 72, 0, false);
+        for (fmt, spline) in [
+            (GGO_NATIVE, font::TT_PRIM_QSPLINE),
+            (GGO_BEZIER, font::TT_PRIM_CSPLINE),
+        ] {
+            let needed = GetGlyphOutlineW(&mut ctx, hdc, 'O' as u32, fmt, GM, 0, 0, MAT);
+            assert!(needed > 16 && needed < 0x3000, "{needed}");
+            assert_eq!(
+                GetGlyphOutlineW(&mut ctx, hdc, 'O' as u32, fmt, GM, needed, BUF, MAT),
+                needed
+            );
+            let b = guest::bytes(&ctx.memory, BUF, needed as usize)
+                .unwrap()
+                .to_vec();
+            let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            let u16_at = |i: usize| u16::from_le_bytes(b[i..i + 2].try_into().unwrap());
+            let (mut at, mut polygons, mut splines) = (0usize, 0, 0);
+            while at < b.len() {
+                let cb = u32_at(at) as usize;
+                assert_eq!(u32_at(at + 4), 24, "TT_POLYGON_TYPE");
+                let end = at + cb;
+                let mut c = at + 16;
+                while c < end {
+                    let (kind, cpfx) = (u16_at(c), u16_at(c + 2) as usize);
+                    assert!(kind == font::TT_PRIM_LINE || kind == spline, "{kind}");
+                    if kind == font::TT_PRIM_CSPLINE {
+                        assert_eq!(cpfx % 3, 0);
+                    }
+                    splines += (kind == spline) as u32;
+                    c += 4 + cpfx * 8;
+                }
+                assert_eq!(c, end);
+                at = end;
+                polygons += 1;
+            }
+            assert_eq!(polygons, 2, "'O' is two contours");
+            assert!(splines > 0);
+        }
+        // The pixel values: 'O' lies within its black box.
+        GetGlyphOutlineW(&mut ctx, hdc, 'O' as u32, GGO_METRICS, GM, 0, 0, MAT);
+        let (bx, _, ox, oy, _) = gm(&ctx);
+        let start_x = i16::from_le_bytes(
+            guest::bytes(&ctx.memory, BUF + 10, 2)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        let start_y = i16::from_le_bytes(
+            guest::bytes(&ctx.memory, BUF + 14, 2)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert!(
+            (ox..=ox + bx as i32).contains(&(start_x as i32)),
+            "{start_x}"
+        );
+        assert!(start_y as i32 <= oy, "{start_y}");
+    }
+
+    /// Wine's gdi32 font.c test_GetCharABCWidths: System at lfHeight 20; NULL DCs and buffers
+    /// fail; the A ranges are bytes; Tahoma's space is B 1; abcA and abcB are GetGlyphOutline's
+    /// gmptGlyphOrigin.x and gmBlackBoxX at every width.
+    #[test]
+    fn abc_widths_as_wine() {
+        let mut ctx = context();
+        let hdc = glyph_dc(&mut ctx, "System", 20, 0, false);
+        let n = put_w(&mut ctx, "i");
+        assert_eq!(GetGlyphIndicesW(&mut ctx, hdc, STR, n, OUT, 0), 1);
+        assert_eq!(
+            guest::bytes(&ctx.memory, OUT, 2).unwrap(),
+            &[b'i', 0],
+            "a bitmap face's index is the byte"
+        );
+        assert!(!GetCharABCWidthsI(&mut ctx, HDC::null(), 0, 1, OUT, BUF));
+        assert!(!GetCharABCWidthsI(&mut ctx, hdc, 0, 1, OUT, 0));
+        assert!(GetCharABCWidthsI(&mut ctx, hdc, 0, 1, OUT, BUF));
+        let by_index = abc(&ctx, BUF);
+        assert!(!GetCharABCWidthsW(
+            &mut ctx,
+            HDC::null(),
+            'a' as u32,
+            'a' as u32,
+            BUF
+        ));
+        assert!(!GetCharABCWidthsW(&mut ctx, hdc, 'a' as u32, 'a' as u32, 0));
+        assert!(GetCharABCWidthsW(
+            &mut ctx, hdc, 'i' as u32, 'i' as u32, BUF
+        ));
+        assert_eq!(abc(&ctx, BUF), by_index);
+        assert!(!GetCharABCWidthsFloatW(
+            &mut ctx,
+            HDC::null(),
+            'a' as u32,
+            'a' as u32,
+            BUF
+        ));
+        assert!(!GetCharABCWidthsFloatW(
+            &mut ctx, hdc, 'a' as u32, 'a' as u32, 0
+        ));
+        assert!(GetCharABCWidthsFloatW(
+            &mut ctx, hdc, 'a' as u32, 'a' as u32, BUF
+        ));
+
+        // ANSI_CHARSET's row of the ranges table.
+        for (first, last, ok) in [
+            (0xff, 0xff, true),
+            (0x100, 0x100, false),
+            (0xff, 0x100, false),
+            (0x1ff, 0xff00, false),
+            (0xffff, 0xffff, false),
+            (0x10000, 0x10000, false),
+            (0xffffffff, 0xffffffff, false),
+            (0x00, 0xff, true),
+        ] {
+            assert_eq!(
+                GetCharABCWidthsA(&mut ctx, hdc, first, last, BUF),
+                ok,
+                "{first:x}-{last:x}"
+            );
+            if ok {
+                let full = abc(&ctx, BUF + (last - first) * 12);
+                assert!(GetCharABCWidthsA(&mut ctx, hdc, last, last, OUT));
+                assert_eq!(abc(&ctx, OUT), full);
+            }
+        }
+        assert!(GetCharABCWidthsA(&mut ctx, hdc, 0x41, 0x41, OUT));
+        assert!(GetCharABCWidthsA(&mut ctx, hdc, 0, 0x41, BUF));
+        assert_eq!(abc(&ctx, BUF + 0x41 * 12), abc(&ctx, OUT));
+
+        let hdc = glyph_dc(&mut ctx, "Tahoma", 200, 0, false);
+        assert!(GetCharABCWidthsFloatW(
+            &mut ctx, hdc, ' ' as u32, ' ' as u32, BUF
+        ));
+        let fb = f32::from_le_bytes(
+            guest::bytes(&ctx.memory, BUF + 4, 4)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(fb, 1.0);
+        assert!(GetCharABCWidthsW(
+            &mut ctx, hdc, ' ' as u32, ' ' as u32, BUF
+        ));
+        assert_eq!(abc(&ctx, BUF).1, 1);
+
+        for (face, code, italic) in [("Tahoma", 'a', false), ("Times New Roman", 'f', true)] {
+            for width in [1, 7, 20, 41, 80] {
+                let hdc = glyph_dc(&mut ctx, face, 20, width, italic);
+                assert_ne!(
+                    GetGlyphOutlineA(&mut ctx, hdc, code as u32, GGO_METRICS, GM, 0, 0, MAT),
+                    0
+                );
+                assert!(GetCharABCWidthsA(
+                    &mut ctx,
+                    hdc,
+                    code as u32,
+                    code as u32,
+                    BUF
+                ));
+                let (a, b, _) = abc(&ctx, BUF);
+                let (bx, _, ox, _, _) = gm(&ctx);
+                assert_eq!((a, b), (ox, bx), "{face} at width {width}");
+            }
+        }
+    }
+
+    /// GetCharWidthI is each glyph's A + B + C, GetCharWidth32's for the characters' glyphs;
+    /// GetCharWidthFloat is the width / 16 (gdi32 font.c get_char_width_proc); GetGlyphIndices
+    /// marks a missing glyph 0xffff with GGI_MARK_NONEXISTING_GLYPHS, else the default (0).
+    #[test]
+    fn char_widths_and_indices_as_wine() {
+        let mut ctx = context();
+        for face in ["Tahoma", "System", "MS Sans Serif"] {
+            let hdc = glyph_dc(&mut ctx, face, 16, 0, false);
+            let n = put_w(&mut ctx, "Wim");
+            assert_eq!(GetGlyphIndicesW(&mut ctx, hdc, STR, n, OUT, 0), 3);
+            assert!(GetCharWidthI(&mut ctx, hdc, 0, 3, OUT, BUF));
+            let by_index = read_ints(&ctx.memory, BUF, 3);
+            for (i, c) in "Wim".chars().enumerate() {
+                assert!(GetCharWidth32W(&mut ctx, hdc, c as u32, c as u32, BUF));
+                assert_eq!(read_ints(&ctx.memory, BUF, 1)[0], by_index[i], "{face} {c}");
+                assert!(GetCharABCWidthsW(&mut ctx, hdc, c as u32, c as u32, BUF));
+                let (a, b, cc) = abc(&ctx, BUF);
+                assert_eq!(a + b as i32 + cc, by_index[i], "{face} {c} ABC");
+                assert!(GetCharWidthFloatA(&mut ctx, hdc, c as u32, c as u32, BUF));
+                let f = f32::from_le_bytes(
+                    guest::bytes(&ctx.memory, BUF, 4)
+                        .unwrap()
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(f, by_index[i] as f32 / 16.0, "{face} {c} float");
+            }
+            assert!(!GetCharWidthI(&mut ctx, hdc, 0, 3, OUT, 0));
+            assert!(!GetCharWidthFloatW(
+                &mut ctx, hdc, 'b' as u32, 'a' as u32, BUF
+            ));
+        }
+
+        let hdc = glyph_dc(&mut ctx, "Tahoma", 16, 0, false);
+        let n = put_w(&mut ctx, "a\u{4e00}");
+        assert_eq!(
+            GetGlyphIndicesW(&mut ctx, hdc, STR, n, OUT, GGI_MARK_NONEXISTING_GLYPHS),
+            2
+        );
+        let gi = guest::bytes(&ctx.memory, OUT, 4).unwrap().to_vec();
+        assert_ne!(&gi[..2], &[0xff, 0xff]);
+        assert_eq!(&gi[2..], &[0xff, 0xff]);
+        assert_eq!(GetGlyphIndicesW(&mut ctx, hdc, STR, n, OUT, 0), 2);
+        assert_eq!(guest::bytes(&ctx.memory, OUT + 2, 2).unwrap(), &[0, 0]);
+        assert_eq!(
+            GetGlyphIndicesW(&mut ctx, HDC::null(), STR, n, OUT, 0),
+            GDI_ERR
+        );
+        guest::write_bytes(&mut ctx.memory, STR, b"a\x80");
+        assert_eq!(GetGlyphIndicesA(&mut ctx, hdc, STR, 2, BUF, 0), 2);
+
+        // A bitmap face: the bytes, missing characters its default character.
+        let hdc = glyph_dc(&mut ctx, "MS Sans Serif", 13, 0, false);
+        let n = put_w(&mut ctx, "a\u{20ac}\u{4e00}");
+        assert_eq!(GetGlyphIndicesW(&mut ctx, hdc, STR, n, OUT, 0), 3);
+        assert!(GetTextMetricsW(&mut ctx, hdc, BUF));
+        let d = guest::bytes(&ctx.memory, BUF + 48, 2).unwrap();
+        let default = u16::from_le_bytes([d[0], d[1]]);
+        let gi = guest::bytes(&ctx.memory, OUT, 6).unwrap().to_vec();
+        assert_eq!(gi, [b'a', 0, 0x80, 0, default as u8, (default >> 8) as u8]);
     }
 }
