@@ -780,6 +780,19 @@ fn real_mode_call(ctx: &mut Context, at: u32) {
             // DS:ESI = the real-mode stack; it returns with iret, the results in the structure.
             // (call_handler gives it the flat selectors: EDI and ESI are linear.)
             let regs = runtime::dos::seg_base_of(regs_sel).wrapping_add(regs_ofs);
+            // Either call structure past the end of memory: a program error, refused (logged)
+            // rather than a panic.
+            let len = ctx.memory.bytes.len();
+            if [at, regs]
+                .iter()
+                .any(|&a| (a as usize).saturating_add(0x32) > len)
+            {
+                log::warn!(
+                    "DPMI 0301h/0302h callback {i}: call structure at {at:#x} or {regs:#x} past the end of memory"
+                );
+                fail(ctx, 0x8021);
+                return;
+            }
             let bytes = ctx.memory.bytes[at as usize..at as usize + 0x32].to_vec();
             ctx.memory.bytes[regs as usize..regs as usize + 0x32].copy_from_slice(&bytes);
             let saved = (ctx.cpu.regs, ctx.cpu.flags);

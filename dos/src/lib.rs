@@ -28,6 +28,11 @@ use zerocopy::FromBytes;
 /// DOSBox-X loads com files into this segment.
 pub const DOSBOX_SEG: u16 = 0x813;
 
+/// A real-mode program's memory: every address a segment:offset can form (FFFF:FFFFh is
+/// 10FFEFh, the high memory area, as with the A20 line enabled), and room for a buffer that
+/// starts there, so a guest pointer never reaches past the end.
+pub const REAL_MEMORY: usize = 0x12_0000;
+
 pub fn ivt<'a>(mem: &'a mut Memory) -> &'a mut [SegOfs] {
     <[SegOfs]>::mut_from_prefix_with_elems(&mut mem.bytes, 0x400)
         .unwrap()
@@ -91,8 +96,7 @@ struct MCB {
 pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
     host::init();
 
-    let memory_size = 1 << 20;
-    let mut memory = Memory::leak_new(memory_size as usize);
+    let mut memory = Memory::leak_new(REAL_MEMORY);
     // programs can write to memory address zero to overwrite the IVT
     memory.null_page = false;
 

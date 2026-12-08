@@ -78,9 +78,10 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
         // String output, '$'-terminated.
         0x09 => {
             let at = ds.wrapping_add(edx);
-            let buf = &ctx.memory.bytes[at as usize..];
+            // A pointer past the end of memory, or no '$' before it, prints nothing.
+            let buf = ctx.memory.bytes.get(at as usize..).unwrap_or(&[]);
             let end = buf.iter().position(|&c| c == b'$').unwrap_or(0);
-            let s = buf[..end].to_vec();
+            let s = buf.get(..end).unwrap_or(&[]).to_vec();
             console(&s);
             ctx.cpu.regs.set_al(b'$');
         }
@@ -428,11 +429,21 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
         },
         // Current directory of drive dl -> ds:esi (no drive or leading backslash).
         0x47 => {
-            let cwd = state().files.cwd.to_ascii_uppercase();
+            let mut cwd = state().files.cwd.to_ascii_uppercase().into_bytes();
+            cwd.push(0);
             let at = ds.wrapping_add(ctx.cpu.regs.esi) as usize;
-            ctx.memory.bytes[at..at + cwd.len()].copy_from_slice(cwd.as_bytes());
-            ctx.memory.bytes[at + cwd.len()] = 0;
-            ok(ctx);
+            // A buffer past the end of memory (a real-mode FFFF:xxxx): the CPU would fault or
+            // wrap; refused as an invalid buffer (05h, logged), never a panic.
+            match ctx.memory.bytes.get_mut(at..at + cwd.len()) {
+                Some(buf) => {
+                    buf.copy_from_slice(&cwd);
+                    ok(ctx);
+                }
+                None => {
+                    log::warn!("dos: int 21h 47h: buffer at {at:#x} past the end of memory");
+                    err(ctx, 5);
+                }
+            }
         }
         // A real-mode program's memory: the DOS arena of memory control blocks.
         0x48 if ctx.cpu.real_mode => crate::dosapi::alloc(ctx),
@@ -521,6 +532,12 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 (st.files.search.pop(), st.dta)
             };
             match next {
+                // The DTA past the end of memory (set by 1Ah near FFFF:FFFF): refused as no more
+                // files (logged), never a panic.
+                Some(_) if (dta as usize).saturating_add(0x2b) > ctx.memory.bytes.len() => {
+                    log::warn!("dos: find: the DTA at {dta:#x} is past the end of memory");
+                    err(ctx, 18);
+                }
                 Some(e) => {
                     let m = &mut ctx.memory;
                     m.write::<u8>(dta + 0x15, if e.is_dir { 0x10 } else { 0x20 });
@@ -529,8 +546,11 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                     m.write::<u32>(dta + 0x1a, e.len as u32);
                     let name = e.name.to_ascii_uppercase();
                     let at = (dta + 0x1e) as usize;
-                    m.bytes[at..at + 13].fill(0);
-                    m.bytes[at..at + name.len()].copy_from_slice(name.as_bytes());
+                    let name = &name.as_bytes()[..name.len().min(12)];
+                    if let Some(field) = m.bytes.get_mut(at..at + 13) {
+                        field.fill(0);
+                        field[..name.len()].copy_from_slice(name);
+                    }
                     ok(ctx);
                 }
                 None => err(ctx, 18),

@@ -174,7 +174,7 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
     use super::vga::{LFB_BASE, LFB_PHYS, VESA_MODES, VRAM, Vesa};
     if !super::vga::vesa_available(ctx.memory.bytes.len()) {
         // No VBE on this machine (RBIL INT 10/AX=4F00h: AX = 4F00h-style failure, AH nonzero):
-        // its framebuffer doesn't fit (a real-mode program's 1 MB, or a small wasm guest).
+        // its framebuffer doesn't fit (a real-mode program's 1 MB + HMA, or a small wasm guest).
         super::info_once(
             "int 10h 4Fh (VESA): no room for a framebuffer in guest memory: no VBE".into(),
         );

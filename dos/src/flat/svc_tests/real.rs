@@ -16,11 +16,11 @@ const PSP: u16 = 0x1000;
 /// The high halves the 32-bit registers carry into every call.
 const HIGH: u32 = 0xdead_0000;
 
-/// A real-mode context: 1 MB, the IVT and BIOS data area as `load` sets them, the PSP at 1000h
+/// A real-mode context: crate::REAL_MEMORY, the IVT and BIOS data area as `load` sets them, the PSP at 1000h
 /// with all memory its block, C:\ a fresh directory with `files`, and `blocks` (the BIOS's
 /// handlers added), a stack at 0900:F000h.
 fn real_with(name: &str, files: &[(&str, &[u8])], blocks: &[(u32, runtime::ContFn)]) -> Context {
-    let mut mem = Memory::leak_new(1 << 20);
+    let mut mem = Memory::leak_new(crate::REAL_MEMORY);
     mem.null_page = false;
     crate::flat::setup_bios(&mut mem);
     let mut c = Context::new(CPU::default(), 0, 1, mem, crate::with_bios(blocks), &[]);
@@ -371,7 +371,8 @@ fn real_int21_25_35_vectors() {
 
 /// 1Ah set DTA, 2Fh get DTA (ES:BX as set; the PSP's 80h at first), 4Eh find first, 4Fh find
 /// next (RBIL INT 21/AH=1Ah, 2Fh, 4Eh, 4Fh): matches fill the DTA at its segment:offset (21:
-/// attribute, 1Ah: size, 1Eh: the name), in name order, then 12h (no more files).
+/// attribute, 1Ah: size, 1Eh: the name), in name order, then 12h (no more files); a DTA at
+/// FFFF:FFF0h works (the high memory area).
 #[test]
 fn real_int21_1a_2f_4e_4f_find() {
     run(|| {
@@ -404,11 +405,20 @@ fn real_int21_1a_2f_4e_4f_find() {
         call(&mut c, 0x4f00);
         assert!(cf(&c));
         assert_eq!(ax(&c), 0x12);
+        // A DTA at the top of the high memory area (FFFF:FFF0h): filled there.
+        c.cpu.regs.ds = 0xffff;
+        c.cpu.regs.set_dx(0xfff0);
+        call(&mut c, 0x1a00);
+        name(&mut c, "RESOURCE.*");
+        call(&mut c, 0x4e00);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.read_str(0x10ffe0 + 0x1e), "RESOURCE.001");
     });
 }
 
 /// 19h current drive (AL = 2, C:), 0Bh input status (AL = 00h, FFh with a key waiting), 30h
-/// version (AL.AH = 6.20), 47h current directory to DS:SI (no drive, no leading backslash),
+/// version (AL.AH = 6.20), 47h current directory to DS:SI (no drive, no leading backslash;
+/// FFFF:FFF0h too, in the high memory area),
 /// 09h a '$'-terminated string from DS:DX to the console (RBIL INT 21/AH=19h, 0Bh, 30h, 47h,
 /// 09h).
 #[test]
@@ -431,6 +441,13 @@ fn real_int21_19_0b_30_47_09_misc() {
         call(&mut c, 0x4700);
         assert!(!cf(&c));
         assert_eq!(c.memory.read_str(0x30200), "GAME");
+        // The top of the high memory area (FFFF:FFF0h, 10FFE0h): there is memory there.
+        c.cpu.regs.ds = 0xffff;
+        c.cpu.regs.set_si(0xfff0);
+        call(&mut c, 0x4700);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.read_str(0x10ffe0), "GAME");
+        c.cpu.regs.ds = 0x3000;
         super::super::vga::take_console();
         put_str(&mut c, 0x30300, "hi$");
         c.cpu.regs.set_dx(0x300);
@@ -537,7 +554,7 @@ fn real_int21_4b_overlay() {
 /// int 10h (RBIL INT 10): 00h sets mode 13h (the BIOS data area's mode 13h, 40 columns) and
 /// back to 03h (80 columns); 0Fh reads it (AL mode, AH columns); 0Eh teletype to the console;
 /// 1012h sets CX DAC registers from ES:DX, 1017h reads them to ES:DX (segment:offset); no VBE
-/// in a 1 MB machine (4F00h: AX = 014Fh).
+/// in a real-mode machine's memory (4F00h: AX = 014Fh).
 #[test]
 fn real_int10_00_0f_0e_10_4f() {
     run(|| {

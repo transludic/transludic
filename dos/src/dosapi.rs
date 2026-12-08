@@ -265,7 +265,7 @@ fn mz(buf: &[u8]) -> Option<Mz> {
 /// Load overlay (RBIL INT 21/AX=4B03h): DS:DX the file, ES:BX the parameter block (WORD the
 /// segment to load at, WORD the relocation factor). An MZ file's load image goes there, its
 /// relocations adjusted by the factor; another file is loaded whole, as it is. A missing file
-/// is 02h; a damaged MZ header, or an image that doesn't fit below 1 MB, 0Bh (invalid
+/// is 02h; a damaged MZ header, or an image that doesn't fit in memory, 0Bh (invalid
 /// format). On success AX and DX are 0 (DOSBox's; RBIL leaves them undefined).
 pub fn load_overlay(ctx: &mut Context) {
     let name = ctx
