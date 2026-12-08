@@ -1209,6 +1209,7 @@ fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LP
     true
 }
 
+// Wine: dlls/win32u/message.c NtUserPostMessage (post_window_message)
 #[win32_derive::dllexport]
 pub fn PostMessageW(
     ctx: &mut Context,
@@ -1220,6 +1221,7 @@ pub fn PostMessageW(
     post_window_message(ctx, hWnd, Msg, wParam, lParam)
 }
 
+// Wine: dlls/win32u/message.c NtUserPostMessage (post_window_message)
 #[win32_derive::dllexport]
 pub fn PostMessageA(
     ctx: &mut Context,

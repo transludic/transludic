@@ -147,6 +147,7 @@ pub fn KillTimer(_ctx: &mut Context, hWnd: HWND, uIDEvent: u32) -> bool {
     timers.len() != n
 }
 
+// Wine: dlls/user32/msgbox.c MessageBoxA (the default button: message_box_answer)
 #[win32_derive::dllexport]
 pub fn MessageBoxA(
     ctx: &mut Context,
@@ -231,6 +232,7 @@ pub fn GetActiveWindow(_ctx: &mut Context) -> HWND {
     }
 }
 
+// Wine: dlls/user32/msgbox.c MessageBoxW (the default button: message_box_answer)
 #[win32_derive::dllexport]
 pub fn MessageBoxW(
     ctx: &mut Context,

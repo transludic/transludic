@@ -784,6 +784,7 @@ pub fn RegisterWindowMessageW(ctx: &mut Context, lpString: Ptr<u16>) -> u32 {
     register_window_message(name)
 }
 
+// Wine: dlls/user32/message.c RegisterWindowMessageA (win32u NtUserRegisterWindowMessage)
 #[win32_derive::dllexport]
 pub fn RegisterWindowMessageA(ctx: &mut Context, lpString: Ptr<u8>) -> u32 {
     // (Wine converts NULL to an empty string first: ERROR_INVALID_NAME, as "".)
@@ -1148,6 +1149,7 @@ fn focus_window() -> u32 {
     })
 }
 
+// Wine: dlls/win32u/input.c get_focus (NtUserGetGUIThreadInfo hwndFocus)
 #[win32_derive::dllexport]
 pub fn GetFocus(_ctx: &mut Context) -> HWND {
     HWND::from_raw(focus_window())
@@ -1479,11 +1481,13 @@ fn map_point(ctx: &mut Context, hwnd: u32, p: u32, sign: i32) -> bool {
     ptr.write(&mut ctx.memory, pt).is_some()
 }
 
+// Wine: dlls/win32u/window.c client_to_screen
 #[win32_derive::dllexport]
 pub fn ClientToScreen(ctx: &mut Context, hWnd: HWND, lpPoint: u32) -> bool {
     map_point(ctx, hWnd.to_raw(), lpPoint, 1)
 }
 
+// Wine: dlls/win32u/window.c screen_to_client
 #[win32_derive::dllexport]
 pub fn ScreenToClient(ctx: &mut Context, hWnd: HWND, lpPoint: u32) -> bool {
     map_point(ctx, hWnd.to_raw(), lpPoint, -1)
@@ -1592,21 +1596,25 @@ fn set_class_long(hwnd: HWND, index: i32, value: u32) -> u32 {
     }
 }
 
+// Wine: dlls/win32u/class.c get_class_long_size (NtUserCallHwndParam GetClassLongA)
 #[win32_derive::dllexport]
 pub fn GetClassLongA(_ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u32 {
     get_class_long(hWnd, nIndex)
 }
 
+// Wine: dlls/win32u/class.c get_class_long_size
 #[win32_derive::dllexport]
 pub fn GetClassLongW(_ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u32 {
     get_class_long(hWnd, nIndex)
 }
 
+// Wine: dlls/win32u/class.c NtUserSetClassLong (set_class_long_size)
 #[win32_derive::dllexport]
 pub fn SetClassLongA(_ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32) -> u32 {
     set_class_long(hWnd, nIndex, dwNewLong)
 }
 
+// Wine: dlls/win32u/class.c NtUserSetClassLong (set_class_long_size)
 #[win32_derive::dllexport]
 pub fn SetClassLongW(_ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32) -> u32 {
     set_class_long(hWnd, nIndex, dwNewLong)
@@ -1637,11 +1645,13 @@ fn unregister_class(ctx: &mut Context, name: u32, wide: bool) -> bool {
     true
 }
 
+// Wine: dlls/user32/class.c UnregisterClassA (NtUserUnregisterClass)
 #[win32_derive::dllexport]
 pub fn UnregisterClassA(ctx: &mut Context, lpClassName: u32, _hInstance: u32) -> bool {
     unregister_class(ctx, lpClassName, false)
 }
 
+// Wine: dlls/user32/class.c UnregisterClassW (NtUserUnregisterClass)
 #[win32_derive::dllexport]
 pub fn UnregisterClassW(ctx: &mut Context, lpClassName: u32, _hInstance: u32) -> bool {
     unregister_class(ctx, lpClassName, true)
