@@ -391,6 +391,15 @@ mod tests {
     /// or a one-shot timer killed by an earlier callback of the pass doesn't fire.
     #[test]
     fn timers_killed_in_the_same_pass_dont_fire() {
+        // Its own process: the timers, RUNNING and DEFERRED are global, and run() skips its
+        // pass beside another thread's (a parallel test's).
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::timers_killed_in_the_same_pass_dont_fire"),
+            timers_killed_in_the_same_pass_dont_fire_body,
+        );
+    }
+
+    fn timers_killed_in_the_same_pass_dont_fire_body() {
         let mut ctx = context();
         // Ids far from timeSetEvent's, picked by user data so other tests' timers stay out.
         let (a, b, c, d) = (0x7000_0001, 0x7000_0002, 0x7000_0003, 0x7000_0004);
@@ -426,6 +435,15 @@ mod tests {
     /// kill it (TIMERR_NOERROR); afterwards, or for an id never set, it's TIMERR_NOCANDO.
     #[test]
     fn one_shot_kills_itself_in_its_callback() {
+        // Its own process: the timers, RUNNING and DEFERRED are global, and run() skips its
+        // pass beside another thread's (a parallel test's).
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::one_shot_kills_itself_in_its_callback"),
+            one_shot_kills_itself_in_its_callback_body,
+        );
+    }
+
+    fn one_shot_kills_itself_in_its_callback_body() {
         let mut ctx = context();
         let a = 0x7100_0001;
         let mine = move |t: &Timer| t.id == a;
@@ -447,6 +465,15 @@ mod tests {
     /// inside code that uses esp as a data register (Deus Ex's renderer loops).
     #[test]
     fn interrupts_need_esp_on_the_stack() {
+        // Its own process: the timers, RUNNING and DEFERRED are global, and run() skips its
+        // pass beside another thread's (a parallel test's).
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::interrupts_need_esp_on_the_stack"),
+            interrupts_need_esp_on_the_stack_body,
+        );
+    }
+
+    fn interrupts_need_esp_on_the_stack_body() {
         let mut ctx = context();
         let teb = 0x2000;
         ctx.memory.write::<[u32; 3]>(teb, [0, 0x8000, 0x4000]); // ExceptionList, base, limit
