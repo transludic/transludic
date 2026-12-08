@@ -1898,6 +1898,43 @@ mod state_tests {
         assert_eq!(draw(&mut ctx, false), [255, 255, 255, 255]);
     }
 
+    /// The write masks hold for glClear too (GL 1.5 4.2.3; piglit's masked-clear, which can't
+    /// read depth or stencil back here: WebGL2's readPixels has no depth or stencil formats).
+    /// Judged by drawing: a quad at depth 0.5 under GL_LESS, and GL_EQUAL stencil tests.
+    #[test]
+    fn masked_depth_and_stencil_clears() {
+        let Some(mut ctx) = setup() else { return };
+        const GL_DEPTH_BUFFER_BIT: u32 = 0x100;
+        const GL_DEPTH_TEST: u32 = 0x0b71;
+        const GL_LESS: u32 = 0x0201;
+        glEnable(&mut ctx, GL_DEPTH_TEST);
+        glDepthFunc(&mut ctx, GL_LESS);
+        // Depth cleared to 0, then a masked clear to 1: still 0, so 0.5 < 0 fails.
+        glClearDepth(&mut ctx, 0.);
+        glClear(&mut ctx, GL_DEPTH_BUFFER_BIT);
+        glDepthMask(&mut ctx, 0);
+        glClearDepth(&mut ctx, 1.);
+        glClear(&mut ctx, GL_DEPTH_BUFFER_BIT);
+        assert_eq!(draw(&mut ctx, false), [0, 0, 0, 0]);
+        // Unmasked, the clear to 1 lands and the quad passes.
+        glDepthMask(&mut ctx, 1);
+        glClear(&mut ctx, GL_DEPTH_BUFFER_BIT);
+        assert_eq!(draw(&mut ctx, false), [255, 255, 255, 255]);
+        glDisable(&mut ctx, GL_DEPTH_TEST);
+        // Stencil cleared to 0, then to ~0 through a mask of bit 1: 2.
+        gl::glStencilMask(&mut ctx, !0);
+        gl::glClearStencil(&mut ctx, 0);
+        glClear(&mut ctx, GL_STENCIL_BUFFER_BIT);
+        gl::glStencilMask(&mut ctx, 1 << 1);
+        gl::glClearStencil(&mut ctx, -1);
+        glClear(&mut ctx, GL_STENCIL_BUFFER_BIT);
+        glEnable(&mut ctx, GL_STENCIL_TEST);
+        gl::glStencilFunc(&mut ctx, GL_EQUAL, 2, 0xff);
+        assert_eq!(draw(&mut ctx, false), [255, 255, 255, 255]);
+        gl::glStencilFunc(&mut ctx, GL_EQUAL, 0xff, 0xff);
+        assert_eq!(draw(&mut ctx, false), [0, 0, 0, 0]);
+    }
+
     #[test]
     fn front_face() {
         let Some(mut ctx) = setup() else { return };
