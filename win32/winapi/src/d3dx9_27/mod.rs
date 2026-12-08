@@ -12,6 +12,9 @@
 
 mod effect;
 pub mod fx;
+mod math;
+#[cfg(test)]
+mod math_tests;
 pub mod preshader;
 mod store;
 #[cfg(test)]
@@ -19,6 +22,7 @@ pub(crate) mod tests;
 mod values;
 
 pub use effect::ID3DXEffect;
+pub use math::*;
 
 use std::{collections::HashMap, sync::Mutex};
 
