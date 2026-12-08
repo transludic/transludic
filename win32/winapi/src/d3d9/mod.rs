@@ -964,6 +964,7 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
     for obj in held {
         com_release(ctx, obj);
     }
+    drop_surface_dcs(this);
     let (o, block) = {
         let mut st = lock();
         let Some(o) = st.objects.remove(&this) else {
@@ -1490,6 +1491,24 @@ fn surface_dcs() -> std::sync::MutexGuard<'static, Vec<(u32, u32, u32)>> {
     SURFACE_DCS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A DC still out on a freed surface (or texture) goes with it: wined3d frees a texture's DC
+/// with the texture (texture.c wined3d_texture_destroy_dc).
+fn drop_surface_dcs(this: u32) {
+    let stale: Vec<u32> = {
+        let mut dcs = surface_dcs();
+        let stale = dcs
+            .iter()
+            .filter(|&&(s, r, _)| s == this || r == this)
+            .map(|&(_, _, d)| d)
+            .collect();
+        dcs.retain(|&(s, r, _)| s != this && r != this);
+        stale
+    };
+    for hdc in stale {
+        crate::gdi32::lock().release_dc(crate::gdi32::HDC::from_raw(hdc));
+    }
 }
 
 /// The resource a surface's DC and locks count against: its texture, or the surface itself

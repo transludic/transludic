@@ -13,12 +13,19 @@ pub type HDC = HANDLE;
 impl State {
     pub fn new_memory_dc(&mut self, bitmap: Bitmap) -> HDC {
         let (hbitmap, bitmap) = self.new_bitmap_handle(bitmap);
-        let dc = DC::new(hbitmap, bitmap);
+        let mut dc = DC::new(hbitmap, bitmap);
+        dc.own_bitmap = hbitmap;
         self.dcs.add(dc)
     }
 
+    /// Free a DC new_memory_dc made, with the bitmap object it made (a surface's GetDC and
+    /// ReleaseDC pair otherwise leaves one per call).
     pub fn release_dc(&mut self, hdc: HDC) {
-        self.dcs.remove(hdc);
+        if let Some(dc) = self.dcs.remove(hdc)
+            && !dc.own_bitmap.is_null()
+        {
+            self.objects.remove(dc.own_bitmap);
+        }
     }
 }
 
@@ -40,6 +47,8 @@ pub struct DC {
     pub text_align: u32,
     /// The window a window DC (GetDC, BeginPaint) draws into: drawing marks its pixels dirty.
     pub hwnd: u32,
+    /// The bitmap object new_memory_dc made for this DC, freed with it (release_dc).
+    pub(crate) own_bitmap: HBITMAP,
 }
 
 impl DC {
@@ -56,6 +65,7 @@ impl DC {
             bk_mode: super::text::OPAQUE,
             text_align: 0,
             hwnd: 0,
+            own_bitmap: HBITMAP::null(),
         }
     }
 

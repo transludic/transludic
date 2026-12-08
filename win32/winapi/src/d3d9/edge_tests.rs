@@ -925,5 +925,22 @@ fn surface_get_dc_as_wine() {
         assert_eq!(S::GetDC(&mut ctx, face0, dc_at), S_OK);
         let dc = ctx.memory.read::<u32>(dc_at);
         assert_eq!(S::ReleaseDC(&mut ctx, face0, dc), S_OK);
+
+        // GetDC and ReleaseDC pairs leave no GDI objects behind (issue: each pair leaked a
+        // bitmap object).
+        let objects = || crate::gdi32::lock().objects.iter().count();
+        let dcs = || crate::gdi32::lock().dcs.iter().count();
+        let before = (objects(), dcs());
+        for _ in 0..8 {
+            assert_eq!(S::GetDC(&mut ctx, plain, dc_at), S_OK);
+            let dc = ctx.memory.read::<u32>(dc_at);
+            assert_eq!(S::ReleaseDC(&mut ctx, plain, dc), S_OK);
+        }
+        assert_eq!((objects(), dcs()), before);
+        // A DC still out when its surface goes is freed with it.
+        assert_eq!(S::GetDC(&mut ctx, plain, dc_at), S_OK);
+        super::drop_surface_dcs(plain);
+        assert_eq!((objects(), dcs()), before);
+        assert!(super::surface_dcs().iter().all(|&(s, _, _)| s != plain));
     });
 }

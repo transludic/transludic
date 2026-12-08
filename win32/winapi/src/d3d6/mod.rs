@@ -835,6 +835,20 @@ fn free_surface(ctx: &mut Context, this: u32) {
     let mut gone = vec![this];
     gone.extend(&owned_keys);
     gone.extend(&children);
+    // A DC still out on a freed surface goes with it.
+    let stale: Vec<u32> = {
+        let mut dcs = surface_dcs();
+        let stale = dcs
+            .iter()
+            .filter(|(s, _, _)| gone.contains(s))
+            .map(|&(_, d, _)| d)
+            .collect();
+        dcs.retain(|(s, _, _)| !gone.contains(s));
+        stale
+    };
+    for hdc in stale {
+        crate::gdi32::lock().release_dc(crate::gdi32::HDC::from_raw(hdc));
+    }
     {
         let mut st6 = lock();
         if gone.contains(&st6.shown) {
