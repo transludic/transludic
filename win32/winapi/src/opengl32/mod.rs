@@ -661,8 +661,47 @@ pub fn wglGetCurrentDC(_ctx: &mut Context) -> u32 {
     STATE.lock().unwrap().dc
 }
 
+/// Whether `h` is one of the context handles wglCreateContext (HGLRC) or
+/// wglCreateContextAttribsARB (opengl32_core's) hands out.
+fn is_context(h: u32) -> bool {
+    h == HGLRC || h == crate::opengl32_core::HGLRC_CORE
+}
+
+/// Every context is the one context (wglCreateContext returns the same handle), so its lists
+/// are already shared. Wine: dlls/opengl32/wgl.c wglShareLists (FALSE, ERROR_INVALID_HANDLE
+/// for a handle that isn't a context).
 #[win32_derive::dllexport]
 pub fn wglShareLists(_ctx: &mut Context, a: u32, b: u32) -> bool {
+    if !is_context(a) || !is_context(b) {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    crate::faked::faked!(
+        "opengl32",
+        "one GL context: wglShareLists shares nothing (every HGLRC is the same context)"
+    );
+    true
+}
+
+/// wglCopyContext: with one context, source and destination are the same state, so there is
+/// nothing to copy. Wine: dlls/opengl32/wgl.c wglCopyContext (FALSE, ERROR_INVALID_HANDLE for
+/// a handle that isn't a context; otherwise the mask's attribute groups are copied).
+#[win32_derive::dllexport]
+pub fn wglCopyContext(_ctx: &mut Context, src: u32, dst: u32, mask: u32) -> bool {
+    // Wine refuses the current context as the destination; with one context (made current by
+    // wglMakeCurrent with a DC), every destination is it.
+    let current = STATE.lock().unwrap().dc != 0;
+    if (current && dst == wglGetCurrentContext(_ctx)) || !is_context(src) || !is_context(dst) {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    if mask == 0 {
+        return true;
+    }
+    crate::faked::faked!(
+        "opengl32",
+        "one GL context: wglCopyContext copies nothing (every HGLRC is the same context)"
+    );
     true
 }
 
@@ -1191,9 +1230,9 @@ pub fn glFinish(_ctx: &mut Context) {
     // GL 1.x front: nothing to do; every readback flushes first (Mesa: main/context.c _mesa_Finish waits for the driver).
 }
 
-#[win32_derive::dllexport]
 /// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
 /// Mesa: main/fog.c _mesa_Fogfv.
+#[win32_derive::dllexport]
 pub fn glFogf(_ctx: &mut Context, a0: u32, a1: f32) {
     if crate::gl::active() {
         crate::faked::faked!(
@@ -1205,9 +1244,9 @@ pub fn glFogf(_ctx: &mut Context, a0: u32, a1: f32) {
     front::fog(a0, &[a1]);
 }
 
-#[win32_derive::dllexport]
 /// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
 /// Mesa: main/fog.c _mesa_Fogfv.
+#[win32_derive::dllexport]
 pub fn glFogi(_ctx: &mut Context, a0: u32, a1: i32) {
     if crate::gl::active() {
         crate::faked::faked!(
@@ -1219,9 +1258,9 @@ pub fn glFogi(_ctx: &mut Context, a0: u32, a1: i32) {
     front::fog(a0, &[a1 as f32]);
 }
 
-#[win32_derive::dllexport]
 /// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
 /// Mesa: main/fog.c _mesa_Fogfv.
+#[win32_derive::dllexport]
 pub fn glFogfv(ctx: &mut Context, a0: u32, a1: u32) {
     if crate::gl::active() {
         crate::faked::faked!(
@@ -1235,9 +1274,9 @@ pub fn glFogfv(ctx: &mut Context, a0: u32, a1: u32) {
     front::fog(a0, &v);
 }
 
-#[win32_derive::dllexport]
 /// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
 /// Mesa: main/fog.c _mesa_Fogfv.
+#[win32_derive::dllexport]
 pub fn glFogiv(ctx: &mut Context, a0: u32, a1: u32) {
     if crate::gl::active() {
         crate::faked::faked!(
