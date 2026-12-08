@@ -43,12 +43,16 @@ pub fn XInputSetState(_ctx: &mut Context, dwUserIndex: u32, pVibration: u32) -> 
 }
 
 /// Ordinal 2 (xinput1_3.spec): XInputGetState.
+// Wine: dlls/xinput1_3/xinput1_3.spec "2 stdcall XInputGetState(long ptr)" -> main.c
+// XInputGetState (imported by ordinal: the same function).
 #[win32_derive::dllexport]
 pub fn ordinal2(ctx: &mut Context, dwUserIndex: u32, pState: u32) -> u32 {
     XInputGetState(ctx, dwUserIndex, pState)
 }
 
 /// Ordinal 3 (xinput1_3.spec): XInputSetState.
+// Wine: dlls/xinput1_3/xinput1_3.spec "3 stdcall XInputSetState(long ptr)" -> main.c
+// XInputSetState (imported by ordinal: the same function).
 #[win32_derive::dllexport]
 pub fn ordinal3(ctx: &mut Context, dwUserIndex: u32, pVibration: u32) -> u32 {
     XInputSetState(ctx, dwUserIndex, pVibration)
