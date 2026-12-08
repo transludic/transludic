@@ -11,9 +11,17 @@ const WSAHOST_NOT_FOUND: i32 = 11001;
 /// INVALID_SOCKET and SOCKET_ERROR: all ones (sign-extended to 64 bits for x64 code).
 const FAIL: i32 = -1;
 
+/// WSAStartup: WSASYSNOTREADY ("the network subsystem is unavailable"), always: there are no
+/// sockets in the browser. Wine fills the WSADATA and succeeds for any version with a nonzero
+/// major (WSAVERNOTSUPPORTED for major 0, WSAEFAULT for a NULL WSADATA); here every call is
+/// refused, registered as faked.
+// Wine: dlls/ws2_32/socket.c WSAStartup
 #[win32_derive::dllexport]
 pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> i32 {
-    log::warn!("WSAStartup: no network");
+    crate::faked::faked!(
+        "ws2_32",
+        "WSAStartup: WSASYSNOTREADY, no sockets in the browser (Wine succeeds)"
+    );
     WSASYSNOTREADY
 }
 #[win32_derive::dllexport]
@@ -443,6 +451,17 @@ pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> u32 {
 
 #[cfg(test)]
 mod edge_tests {
+    /// WSAStartup refuses whatever the version: no sockets in the browser.
+    #[test]
+    fn startup_refused() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(
+            super::WSAStartup(&mut ctx, 0x202, 0x2000),
+            super::WSASYSNOTREADY
+        );
+        assert_eq!(super::WSAStartup(&mut ctx, 0x101, 0), super::WSASYSNOTREADY);
+    }
+
     /// htonl and ntohl swap a long's bytes (Wine: dlls/ws2_32/protocol.c).
     #[test]
     fn byte_order() {
