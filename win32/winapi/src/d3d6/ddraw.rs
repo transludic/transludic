@@ -1237,12 +1237,11 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (HDC *lphDC)
+    // Wine: dlls/ddraw/surface.c ddraw_surface4_GetDC (ddraw_surface7_GetDC)
     #[win32_derive::dllexport]
-    pub fn GetDC(_ctx: &mut Context, this: u32, _lphDC: u32) -> u32 {
+    pub fn GetDC(ctx: &mut Context, this: u32, lphDC: u32) -> u32 {
         note("IDirectDrawSurface4::GetDC");
-        log::warn!("d3d6: GetDC({this:#x}): not supported");
-        crate::faked::faked!("ddraw", "GetDC: not supported");
-        DDERR_CANTCREATEDC
+        super::get_dc(ctx, this, lphDC)
     }
 
     /// HRESULT (DWORD dwFlags)
@@ -1320,10 +1319,11 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (HDC hDC)
+    // Wine: dlls/ddraw/surface.c ddraw_surface4_ReleaseDC (ddraw_surface7_ReleaseDC)
     #[win32_derive::dllexport]
-    pub fn ReleaseDC(_ctx: &mut Context, _this: u32, _hDC: u32) -> u32 {
+    pub fn ReleaseDC(ctx: &mut Context, this: u32, hDC: u32) -> u32 {
         note("IDirectDrawSurface4::ReleaseDC");
-        DD_OK
+        super::release_dc(ctx, this, hDC)
     }
 
     /// HRESULT ()
