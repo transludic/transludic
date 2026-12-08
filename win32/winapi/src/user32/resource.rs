@@ -72,7 +72,15 @@ pub fn LoadImageA(
         kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
         return HANDLE::null();
     };
-    let (mut bitmap, pixels) = gdi32::Bitmap::parse(buf);
+    // A resource that isn't a DIB Wine would take: NULL (Wine: user32 cursoricon.c
+    // BITMAP_Load, bitmap_info_size failing).
+    let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
+        log::warn!(
+            "LoadImageA({hInst:#x}, {:#x}): not a bitmap we can read",
+            name.addr
+        );
+        return HANDLE::null();
+    };
     if (cx != 0 && cx != bitmap.width) || (cy != 0 && cy != bitmap.height) {
         // BITMAP_Load stretches to the asked size; this one stays as the resource has it.
         crate::faked::faked!("user32", "LoadImageA: bitmap not stretched to cx/cy");
@@ -99,7 +107,11 @@ pub fn LoadBitmapA(ctx: &mut Context, hInstance: HINSTANCE, lpBitmapName: u32) -
         log::warn!("LoadBitmapA({hInstance:#x}, {lpBitmapName}): not found");
         return 0;
     };
-    let (mut bitmap, pixels) = gdi32::Bitmap::parse(buf);
+    // Wine: user32 cursoricon.c BITMAP_Load: a resource it can't read is 0.
+    let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
+        log::warn!("LoadBitmapA({hInstance:#x}, {lpBitmapName}): not a bitmap we can read");
+        return 0;
+    };
     bitmap.pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) } as u32;
     gdi32::lock().new_bitmap_handle(bitmap).0.to_raw()
 }

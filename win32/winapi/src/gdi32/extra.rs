@@ -81,12 +81,40 @@ pub fn CreateDIBSection(
     if size != 12 && size < 40 {
         return HBITMAP::null();
     }
-    let (mut bitmap, _) = Bitmap::parse(&ctx.memory[pbmi.addr..]);
-    let size = bitmap.stride() * bitmap.height;
-    let pixels = kernel32::lock()
+    let Some((mut bitmap, _)) = ctx
+        .memory
+        .bytes
+        .get(pbmi.addr as usize..)
+        .and_then(Bitmap::parse)
+    else {
+        return HBITMAP::null();
+    };
+    // The bits: zeroed, or NULL when they can't be had (Wine: dib.c NtGdiCreateDIBSection's
+    // "goto error" when the section or memory isn't there). Sizes are reckoned in 64 bits, so a
+    // huge width or height is refused rather than wrapping.
+    let size = u64::from(bitmap.width)
+        .checked_mul(u64::from(bitmap.bit_count))
+        .and_then(|bits| bits.checked_add(31))
+        .map(|bits| (bits >> 5) << 2)
+        .and_then(|stride| stride.checked_mul(u64::from(bitmap.height)))
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n < 0x8000_0000);
+    let Some(size) = size else {
+        return HBITMAP::null();
+    };
+    let Some(pixels) = kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, size.max(4));
-    ctx.memory[pixels..][..size as usize].fill(0);
+        .try_alloc(&mut ctx.memory, size.max(4))
+    else {
+        return HBITMAP::null();
+    };
+    if let Some(bits) = ctx
+        .memory
+        .bytes
+        .get_mut(pixels as usize..(pixels as usize).saturating_add(size as usize))
+    {
+        bits.fill(0);
+    }
     bitmap.pixels = pixels;
     bitmap.dib = true;
     log::info!("CreateDIBSection: {bitmap:?}");
