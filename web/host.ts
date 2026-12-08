@@ -123,8 +123,15 @@ class MessageQueue implements PadSink {
         }
         // Without pointer lock, the button acts where the pointer is: the game's cursor is
         // put there first (see pointerTo). (The lock asked for above comes later, if at all.)
+        // Homed only the first time after its position went stale (a rebase, other input): a
+        // homing turns a 3D view (Halo, a DirectInput program: a far move up and left), and
+        // after it the moves keep the cursor under the pointer (user32 cursor_to), so a click
+        // while playing (firing, with an iPad's trackpad) doesn't turn the view.
         if (!mouseRelative(dom)) return this.enqueue(e);
-        this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), true);
+        const homeNow = !this.aligned || !this.following || this.fresh;
+        this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), homeNow);
+        this.aligned = true;
+        this.fresh = false;
         this.enqueue(e);
         // Moves while the button is held follow on from here (drags), never homing.
         this.following = true;
@@ -652,10 +659,14 @@ class MessageQueue implements PadSink {
   /** The pointer's last position is stale (it entered the game, the page got the focus back, the
    * lock changed): its next move is a rebase. True as the game starts. */
   private fresh = true;
+  /** The game's cursor was homed under the pointer by a click since the last rebase (see
+   * onpointerdown). */
+  private aligned = false;
   /** A fresh reference for the game's cursor at canvas pixel (x, y), with no motion
    * (host::Message::MouseRebase: bit 1 of MouseTo's flags; a program from before it takes a plain
    * MouseTo there, as before). */
   private rebase(x: number, y: number) {
+    this.aligned = false;
     this.enqueue(new CustomEvent("pointerto", { detail: [x, y, 2] }));
   }
   /** Relative motion, in steps of at most 32 pixels (few enough for a DirectInput buffer). */

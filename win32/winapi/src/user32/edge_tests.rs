@@ -171,6 +171,51 @@ fn dinput_reads_unlocked_moves() {
     );
 }
 
+/// A program that accelerates each GetDeviceState read's motion (THESEUS_DINPUT_ACCEL, Halo's
+/// menu cursor: trunc(v + k·v·|v|)) gets a move without homing in reads it moves its cursor by
+/// exactly the pointer's distance, either way, so that cursor stays under the pointer between
+/// clicks and a click needn't home (a homing turns a 3D view). Issue 331.
+#[test]
+fn dinput_accelerated_moves_are_exact() {
+    in_own_process(
+        concat!(module_path!(), "::dinput_accelerated_moves_are_exact"),
+        || {
+            // SAFETY: this test's own process, before anything reads the environment.
+            unsafe { std::env::set_var("THESEUS_DINPUT_ACCEL", "0.05") };
+            let _ctx = context();
+            window(640, 480);
+            crate::user32::state().input.borrow_mut().mouse.dinput = true;
+            let mut queue = crate::user32::state().message_queue.borrow_mut();
+            let gain = |v: i32| (v as f64 * (1.0 + 0.05 * v.abs() as f64)) as i32;
+            // What the program's cursor moves by over every read the move queued.
+            let drawn = || {
+                let mut sum = (0, 0);
+                for _ in 0..16 {
+                    let ((dx, dy), _) =
+                        crate::user32::state().input.borrow_mut().mouse.take_state();
+                    sum = (sum.0 + gain(dx), sum.1 + gain(dy));
+                }
+                sum
+            };
+            queue.enqueue_message(host::Message::MouseRebase { x: 300, y: 200 });
+            assert_eq!(drawn(), (0, 0));
+            for (dx, dy) in [(8, 0), (-8, 0), (40, 0), (-37, 12), (0, -100), (200, 150)] {
+                let (x0, y0) = {
+                    let m = &crate::user32::state().input.borrow().mouse;
+                    (m.x, m.y)
+                };
+                queue.enqueue_message(host::Message::MouseTo {
+                    x: x0 + dx,
+                    y: y0 + dy,
+                    home: false,
+                });
+                assert_eq!(drawn(), (dx, dy), "a move of ({dx}, {dy})");
+            }
+            queue.messages.clear();
+        },
+    );
+}
+
 /// MoveWindow to a size of 0 or less keeps the window's size (as SetWindowPos does); any other
 /// size, 1x1 or huge, is taken.
 #[test]

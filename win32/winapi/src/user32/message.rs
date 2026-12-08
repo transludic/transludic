@@ -453,6 +453,28 @@ impl MessageQueue {
                     input.mouse.x = x;
                     input.mouse.y = y;
                 }
+            } else if input.mouse.dinput && *DINPUT_ACCEL > 0.0 {
+                // A move (no homing) for a program that accelerates each read's motion: the way
+                // from user32's cursor to (x, y) in reads it moves its cursor by exactly, so the
+                // cursor it draws keeps under the pointer after one homing (the page then homes only
+                // a click after a rebase: a homing in a 3D view turns it).
+                let (x0, y0) = (input.mouse.x, input.mouse.y);
+                let signed = |d: i32| -> Vec<i32> {
+                    let reads = dinput_reads(d.saturating_abs(), *DINPUT_ACCEL);
+                    reads.into_iter().map(|v| v * d.signum()).collect()
+                };
+                let (px, py) = (signed(x - x0), signed(y - y0));
+                if !px.is_empty() || !py.is_empty() {
+                    let (mut cx, mut cy) = (x0, y0);
+                    for i in 0..px.len().max(py.len()) {
+                        cx = px.get(i).map_or(cx, |&v| cx.saturating_add(v));
+                        cy = py.get(i).map_or(cy, |&v| cy.saturating_add(v));
+                        input.move_to(cx, cy);
+                        input.mouse.segment();
+                    }
+                    input.mouse.x = x;
+                    input.mouse.y = y;
+                }
             }
             let mouse = input.mouse.at(x, y);
             input.mouse.own_cursor = None;

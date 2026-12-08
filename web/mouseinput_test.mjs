@@ -284,6 +284,41 @@ let drive, at;
   });
 }
 
+// A click homes the game's cursor only the first time after its position went stale (a rebase):
+// later clicks while the pointer moves on don't (a homing turns a 3D view; Halo fired with an
+// iPad's trackpad). Issue 331.
+{
+  const mod = await load("");
+  const p = page(mod, { scale: 2, locked: false, touchLook: false });
+  const click = (gx, gy) => {
+    const [x, y] = [box.left + (gx + 0.5) * box.scale, box.top + (gy + 0.5) * box.scale];
+    p.canvas.onpointerdown(new PointerEvent("pointerdown", { clientX: x, clientY: y, button: 0, buttons: 1 }));
+    p.canvas.onpointerup(new PointerEvent("pointerup", { clientX: x, clientY: y, button: 0, buttons: 0 }));
+  };
+  const flags = () => p.sent().filter((m) => m[0] === 8).map((m) => m[3]);
+  at(p, 100, 100);
+  at(p, 110, 100);
+  test("click after a rebase: homed", () => {
+    flags();
+    click(110, 100);
+    eq(flags(), [1], "MouseTo flags");
+  });
+  test("moves and clicks after it: none homed", () => {
+    at(p, 120, 100);
+    click(120, 100);
+    at(p, 130, 104);
+    click(130, 104);
+    eq(flags(), [0, 0, 0, 0], "MouseTo flags");
+  });
+  test("after the pointer re-entered: a rebase, then the next click homes again", () => {
+    p.canvas.onpointerenter(new PointerEvent("pointerenter"));
+    at(p, 300, 200);
+    at(p, 304, 200);
+    click(304, 200);
+    eq(flags(), [2, 0, 1], "MouseTo flags");
+  });
+}
+
 if (failed) {
   console.log(`mouseinput_test: ${failed} failed`);
   process.exit(1);
