@@ -122,6 +122,36 @@ pub mod ws2_32;
 pub mod wsock32;
 pub mod x3daudio1_1;
 
+/// Import-table DLL names that another winapi module serves: (the DLL's stem, lowercase, as
+/// an import names it; the winapi module). tc binds such imports to the module
+/// (tc/src/layout.rs winapi_dll), and the deusex-web tools read this list for coverage
+/// (tools/catalog/ingest.py winapi_facts, tools/api_coverage.py WINAPI_ALIAS). A version
+/// alias is listed only when every export its known importers take exists in the module.
+///
+/// - sdl264: SDL2's 64-bit Windows build is SDL264.dll.
+/// - d3dx9_30 -> d3dx9_27 (fo2demo: D3DXCreateEffect, D3DXLoadSurfaceFromMemory,
+///   D3DXSaveSurfaceToFileA). Wine builds every d3dx9_NN from dlls/d3dx9_36 with
+///   -DD3DX_SDK_VERSION=NN; the code that reads it (wine-12.0-rc1) is effect.c and
+///   include/d3dx9effect.h (>= 26: DeleteParameterBlock; >= 27: SetRawValue and
+///   IID_ID3DXEffect; <= 36: D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY when compiling effect
+///   source), shader.c (<= 36, < 42, == 42/43) and include/d3dx9shader.h (< 43), and main.c
+///   D3DXCheckVersion (the DLL's own version: winapi's d3dx9_27 has no D3DXCheckVersion, so no
+///   alias answers it wrongly). Every one of those gives the same result for 27 and 30, so 30's
+///   effect vtable, IID and exports behave as 27's. Wine's d3dx9_30.spec gives the three the
+///   same signatures as d3dx9_27.spec; 30 only adds the D3DXPreprocessShader* exports, which
+///   winapi doesn't have under either name. Other versions aren't listed: bf2142demo's
+///   RendDX9.dll takes d3dx9_29 exports winapi lacks, and the importers of 31, 35 and 41
+///   haven't been checked.
+pub const DLL_ALIASES: &[(&str, &str)] = &[("sdl264", "sdl2"), ("d3dx9_30", "d3dx9_27")];
+
+/// The winapi module serving an import-table DLL stem (DLL_ALIASES, else the stem itself).
+pub fn winapi_dll(stem: &str) -> &str {
+    DLL_ALIASES
+        .iter()
+        .find(|(from, _)| *from == stem)
+        .map_or(stem, |(_, to)| *to)
+}
+
 /// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
 /// instead of importing statically. The translator reserves a callable address
 /// for each of these, so a call through the returned pointer lands somewhere.
