@@ -121,6 +121,10 @@ enum Entry {
 struct Handles {
     entries: Vec<Entry>,
     free: Vec<u32>,
+    /// The device the table is for, and the IDirect3D8 it holds (Wine: device_init's
+    /// IDirect3D8_AddRef; d3d8_device_Release drops both the table and that reference).
+    device: u32,
+    parent: u32,
 }
 
 impl Handles {
@@ -331,7 +335,11 @@ pub fn ValidateVertexShader(
         let v = ctx.memory.read::<u32>(vs_code);
         if v != 0xfffe_0101 && v != 0xfffe_0100 {
             (E_FAIL, "Unsupported shader version.\n")
-        } else if caps != 0 && v > ctx.memory.read::<u32>(caps.wrapping_add(4 * 48)) {
+        } else if caps != 0
+            && v > ctx
+                .memory
+                .read::<u32>(caps.wrapping_add(translate::caps::VERTEX_SHADER_VERSION_AT))
+        {
             (E_FAIL, "Shader version not supported by caps.\n")
         } else {
             (S_OK, "")
@@ -357,7 +365,11 @@ pub fn ValidatePixelShader(
     let v = ctx.memory.read::<u32>(ps_code);
     let (hr, message) = if !(0xffff_0100..=0xffff_0104).contains(&v) {
         (E_FAIL, "Unsupported shader version.\n")
-    } else if caps != 0 && v > ctx.memory.read::<u32>(caps.wrapping_add(4 * 50)) {
+    } else if caps != 0
+        && v > ctx
+            .memory
+            .read::<u32>(caps.wrapping_add(translate::caps::PIXEL_SHADER_VERSION_AT))
+    {
         (E_FAIL, "Shader version not supported by caps.\n")
     } else {
         (S_OK, "")
@@ -392,7 +404,7 @@ fn create_device(
     }
     // D3DCREATE_MULTITHREADED (4): every call takes the d3d9 lock anyway.
     d3d9::lock().d3d8 = true;
-    let hr = with_present_params(ctx, pp, |ctx, pp9| {
+    let hr = with_present_params(ctx, pp, false, |ctx, pp9| {
         d3d9::IDirect3D9::create_device(ctx, adapter, device_type, focus_window, flags, pp9, out)
     });
     if hr != S_OK {
@@ -404,8 +416,24 @@ fn create_device(
     d3d9::lock().d3d = this;
     d3d9::addref(this);
     // A new device: the old one's handles are gone with it, and their d3d9 objects.
-    let old = with_handles(std::mem::take);
-    for e in old.entries {
+    let device = ctx.memory.read::<u32>(out);
+    let old = with_handles(|h| {
+        std::mem::replace(
+            h,
+            Handles {
+                device,
+                parent: this,
+                ..Default::default()
+            },
+        )
+    });
+    drop_handles(ctx, old.entries);
+    S_OK
+}
+
+/// Release the d3d9 objects behind handle table entries.
+fn drop_handles(ctx: &mut Context, entries: Vec<Entry>) {
+    for e in entries {
         match e {
             Entry::Vs(vs) => {
                 for o in [vs.shader, vs.decl] {
@@ -420,7 +448,29 @@ fn create_device(
             Entry::Free => {}
         }
     }
-    S_OK
+}
+
+/// IDirect3DDevice8::Release: the last reference frees the device and drops its reference on
+/// the IDirect3D8 (Wine: dlls/d3d8/device.c d3d8_device_Release, IDirect3D8_Release(parent)).
+/// Wine frees the handle table there too; here it stays until the next CreateDevice: d3d9's
+/// resources hold no device reference (Wine's do), so a program that releases the device before
+/// its resources reaches 0 early and may still delete its shaders and state blocks.
+fn release_device(ctx: &mut Context, this: u32) -> u32 {
+    let n = d3d9::release(ctx, this);
+    if n != 0 || d3d9::lock().objects.contains_key(&this) {
+        return n;
+    }
+    let parent = with_handles(|h| {
+        if h.device == this {
+            std::mem::take(&mut h.parent)
+        } else {
+            0
+        }
+    });
+    if parent != 0 {
+        d3d9::release(ctx, parent);
+    }
+    0
 }
 
 /// Run a d3d9 call with d3d9's present parameters converted from the d3d8 ones at `pp`, and
@@ -428,6 +478,7 @@ fn create_device(
 fn with_present_params(
     ctx: &mut Context,
     pp: u32,
+    reset: bool,
     f: impl FnOnce(&mut Context, u32) -> u32,
 ) -> u32 {
     let p8: [u32; 13] = ctx.memory.read(pp);
@@ -436,8 +487,8 @@ fn with_present_params(
         .write::<[u32; 14]>(s.addr, translate::present_params_9(&p8));
     let hr = f(ctx, s.addr);
     if hr == S_OK {
-        let p9: [u32; 14] = ctx.memory.read(s.addr);
-        ctx.memory.write(pp, translate::present_params_8(&p9));
+        ctx.memory
+            .write(pp, translate::present_params_written_back(&p8, reset));
     }
     s.free(ctx);
     hr
@@ -792,6 +843,16 @@ fn state_block_token(
     if hr != S_OK {
         return hr;
     }
+    // A d3d8 state block is a handle, not a COM object: it holds no reference on the device
+    // (Wine: d3d8_device_CreateStateBlock/EndStateBlock keep a wined3d_stateblock), unlike d3d9's
+    // IDirect3DStateBlock9.
+    let device = d3d9::lock()
+        .stateblocks
+        .get_mut(&sb)
+        .map_or(0, |b| std::mem::take(&mut b.device));
+    if device != 0 {
+        d3d9::release(ctx, device);
+    }
     let i = with_handles(|h| h.alloc(Entry::Sb(sb)));
     ctx.memory.write::<u32>(token, i.wrapping_add(1));
     S_OK
@@ -959,14 +1020,11 @@ fn vertex_shader(handle: u32) -> Option<VertexShader> {
 /// Wine: d3d8_device_SetVertexShader: an FVF (no shader) or a handle's declaration and shader.
 fn set_vertex_shader(ctx: &mut Context, this: u32, handle: u32) -> u32 {
     match translate::vertex_shader_arg(handle) {
-        translate::VertexShaderArg::Fvf(0) => {
-            // Wine binds FVF 0's (empty) declaration: no vertex shader, GetVertexShader 0. d3d9's
-            // SetFVF(0) keeps the bound declaration, so it is unbound here instead.
-            d3d9::IDirect3DDevice9::SetVertexDeclaration(ctx, this, 0);
-            d3d9::IDirect3DDevice9::SetVertexShader(ctx, this, 0)
-        }
         translate::VertexShaderArg::Fvf(fvf) => {
-            d3d9::IDirect3DDevice9::SetFVF(ctx, this, fvf);
+            // Wine binds the FVF's declaration, FVF 0's (empty) one too: GetVertexShader then
+            // answers 0, and a state block captures and restores it (d3d9's SetFVF(0) binds
+            // nothing, and a null declaration isn't applied).
+            d3d9::set_fvf(ctx, fvf);
             d3d9::IDirect3DDevice9::SetVertexShader(ctx, this, 0)
         }
         translate::VertexShaderArg::Handle(_) => {

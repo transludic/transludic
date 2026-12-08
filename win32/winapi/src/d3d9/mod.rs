@@ -602,6 +602,24 @@ fn rebind_decl(ctx: &mut Context, old: u32, new: u32) {
     rebind(ctx, old, new);
 }
 
+/// Bind `fvf`'s declaration (SetFVF; d3d8's SetVertexShader with an FVF, 0 included: Wine's
+/// d3d8_device_SetVertexShader binds d3d8_device_get_fvf_declaration's for any FVF).
+pub(crate) fn set_fvf(ctx: &mut Context, fvf: u32) -> u32 {
+    let decl = fvf_declaration(ctx, fvf);
+    let mut st = lock();
+    if let Some(b) = st.recording.as_mut() {
+        // Recording: the FVF's own declaration, as SetFVF binds it (conformance-fixes).
+        b.record_vdecl((decl, fvf, false));
+        return S_OK;
+    }
+    st.fvf = fvf;
+    st.use_decl = false;
+    let old = std::mem::replace(&mut st.vertex_declaration, decl);
+    drop(st);
+    rebind_decl(ctx, old, decl);
+    S_OK
+}
+
 /// SetFVF's declaration for `fvf`: the one made before, or a new device-owned one.
 // Wine: dlls/d3d9/device.c device_get_fvf_declaration
 fn fvf_declaration(ctx: &mut Context, fvf: u32) -> u32 {
@@ -3663,7 +3681,9 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     // Wine: dlls/d3d9/device.c d3d9_device_MultiplyTransform, dlls/wined3d/stateblock.c
     // wined3d_stateblock_multiply_transform (multiply_matrix(mat, mat, matrix): the argument
-    // times the current matrix, into the block being recorded while one is).
+    // times the current matrix), on device->state: never recorded into a state block, even
+    // while one is being recorded (tests/device.c test_multiply_transform: "goes directly into
+    // the primary stateblock").
     pub fn MultiplyTransform(ctx: &mut Context, _this: u32, state: u32, matrix: u32) -> u32 {
         note("IDirect3DDevice9::MultiplyTransform");
         if super::tracing() {
@@ -3675,18 +3695,8 @@ pub mod IDirect3DDevice9 {
         }
         let m: [f32; 16] = ctx.memory.read(matrix);
         let mut st = lock();
-        let cur = match st.recording.as_ref() {
-            Some(b) => b.v.transforms.get(&state).copied(),
-            None => st.transforms.get(&state).copied(),
-        }
-        .unwrap_or(IDENTITY);
-        let product = multiply_matrix(&m, &cur);
-        match st.recording.as_mut() {
-            Some(b) => b.record_transform(state, product),
-            None => {
-                st.transforms.insert(state, product);
-            }
-        }
+        let cur = st.transforms.get(&state).copied().unwrap_or(IDENTITY);
+        st.transforms.insert(state, multiply_matrix(&m, &cur));
         S_OK
     }
 
@@ -4526,22 +4536,11 @@ pub mod IDirect3DDevice9 {
         if tracing() {
             log::info!("trace SetFVF {FVF:#x}");
         }
+        // Wine: d3d9_device_SetFVF: FVF 0 is "not a valid FVF", D3D_OK and nothing bound.
         if FVF == 0 {
             return S_OK;
         }
-        let decl = fvf_declaration(ctx, FVF);
-        let mut st = lock();
-        if let Some(b) = st.recording.as_mut() {
-            // Recording: the FVF's own declaration, as SetFVF binds it (conformance-fixes).
-            b.record_vdecl((decl, FVF, false));
-            return S_OK;
-        }
-        st.fvf = FVF;
-        st.use_decl = false;
-        let old = std::mem::replace(&mut st.vertex_declaration, decl);
-        drop(st);
-        rebind_decl(ctx, old, decl);
-        S_OK
+        super::set_fvf(ctx, FVF)
     }
 
     /// HRESULT (DWORD* pFVF)

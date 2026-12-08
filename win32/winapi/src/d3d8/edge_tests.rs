@@ -3,6 +3,7 @@
 //! IDirect3D8/IDirect3DDevice8 methods themselves. Each test runs in a process of its own
 //! (d3d9's device is global state).
 
+use super::translate::caps;
 use super::*;
 use crate::d3d9::shader::{asm, reg};
 use crate::test_util::{context, in_own_process};
@@ -544,11 +545,15 @@ fn vertex_shaders() {
         );
         assert_eq!(out(&ctx), 0);
 
-        // 0: no shader and no declaration (Wine binds FVF 0's empty one).
+        // 0: no shader, and FVF 0's (empty) declaration, as Wine binds.
         assert_eq!(IDirect3DDevice8::SetVertexShader(&mut ctx, dev, 0), S_OK);
         assert_eq!(IDirect3DDevice8::GetVertexShader(&mut ctx, dev, OUT), S_OK);
         assert_eq!(out(&ctx), 0);
-        assert_eq!(d3d9::lock().vertex_declaration, 0);
+        {
+            let st = d3d9::lock();
+            assert_eq!(st.vertex_shader, 0);
+            assert_eq!(st.fvf_decls.get(&0), Some(&st.vertex_declaration));
+        }
         // An FVF.
         assert_eq!(
             IDirect3DDevice8::SetVertexShader(&mut ctx, dev, 0x142),
@@ -761,6 +766,119 @@ fn state_blocks() {
     });
 }
 
+/// A d3d8 state block token holds no reference on the device, and the device's last Release
+/// drops its IDirect3D8 (Wine: tests/device.c test_begin_end_state_block, visual.c
+/// release_test_context: "Device has %lu references left", "D3D object has %lu references
+/// left"); SetVertexShader(0) binds FVF 0's declaration, so a captured block restores it
+/// (stateblock.c resource_check_data, chain stage 3).
+#[test]
+fn state_block_and_device_lifetimes() {
+    in_own_process(
+        concat!(module_path!(), "::state_block_and_device_lifetimes"),
+        || {
+            let mut ctx = setup();
+            let (d3d, dev) = device(&mut ctx);
+            let (decl, code) = vs_decl_and_code();
+            write_words(&mut ctx, A, &decl);
+            write_words(&mut ctx, A + 0x100, &code);
+            assert_eq!(
+                IDirect3DDevice8::CreateVertexShader(&mut ctx, dev, A, A + 0x100, OUT, 0),
+                S_OK
+            );
+            let vs = out(&ctx);
+
+            // Recorded: SetVertexShader(vs). Captured: the device's FVF 0. Applied: FVF 0 again.
+            assert_eq!(IDirect3DDevice8::SetVertexShader(&mut ctx, dev, 0), S_OK);
+            assert_eq!(IDirect3DDevice8::BeginStateBlock(&mut ctx, dev), S_OK);
+            assert_eq!(IDirect3DDevice8::SetVertexShader(&mut ctx, dev, vs), S_OK);
+            assert_eq!(IDirect3DDevice8::EndStateBlock(&mut ctx, dev, OUT), S_OK);
+            let sb = out(&ctx);
+            assert_eq!(IDirect3DDevice8::CaptureStateBlock(&mut ctx, dev, sb), S_OK);
+            assert_eq!(IDirect3DDevice8::SetVertexShader(&mut ctx, dev, vs), S_OK);
+            assert_eq!(IDirect3DDevice8::GetVertexShader(&mut ctx, dev, OUT), S_OK);
+            assert_eq!(out(&ctx), vs);
+            assert_eq!(IDirect3DDevice8::ApplyStateBlock(&mut ctx, dev, sb), S_OK);
+            assert_eq!(IDirect3DDevice8::GetVertexShader(&mut ctx, dev, OUT), S_OK);
+            assert_eq!(out(&ctx), 0);
+
+            // Two state blocks left undeleted hold no device references.
+            assert_eq!(
+                IDirect3DDevice8::CreateStateBlock(&mut ctx, dev, 1, OUT),
+                S_OK
+            );
+            assert_eq!(IDirect3DDevice8::AddRef(&mut ctx, dev), 2);
+            assert_eq!(IDirect3DDevice8::Release(&mut ctx, dev), 1);
+            // The IDirect3D8: the program's reference and the device's.
+            assert_eq!(IDirect3D8::AddRef(&mut ctx, d3d), 3);
+            assert_eq!(IDirect3D8::Release(&mut ctx, d3d), 2);
+            assert_eq!(IDirect3DDevice8::Release(&mut ctx, dev), 0);
+            assert!(!d3d9::lock().objects.contains_key(&dev));
+            assert_eq!(IDirect3D8::Release(&mut ctx, d3d), 0);
+            assert!(!d3d9::lock().objects.contains_key(&d3d));
+        },
+    );
+}
+
+/// What CreateAdditionalSwapChain and Reset write back is what was passed (a 0 size stays 0),
+/// with at least one back buffer (Wine: tests/device.c test_swapchain, test_reset:
+/// "Got unexpected BackBufferWidth"); DrawIndexedPrimitiveUP leaves base vertex index 0
+/// (test_draw_indexed: "Unexpected base vertex index").
+#[test]
+fn write_back_and_draw_up() {
+    in_own_process(concat!(module_path!(), "::write_back_and_draw_up"), || {
+        let mut ctx = setup();
+        let (_, dev) = device(&mut ctx);
+        let mut p = present_params();
+        (p[0], p[1], p[3]) = (0, 0, 0);
+        ctx.memory.write(A, p);
+        assert_eq!(
+            IDirect3DDevice8::CreateAdditionalSwapChain(&mut ctx, dev, A, OUT),
+            S_OK
+        );
+        let back: [u32; 13] = ctx.memory.read(A);
+        assert_eq!(
+            (back[0], back[1], back[2], back[3]),
+            (0, 0, D3DFMT_X8R8G8B8, 1)
+        );
+        let sc = out(&ctx);
+        IDirect3DSwapChain8::Release(&mut ctx, sc);
+        ctx.memory.write(A, p);
+        assert_eq!(IDirect3DDevice8::Reset(&mut ctx, dev, A), S_OK);
+        let back: [u32; 13] = ctx.memory.read(A);
+        assert_eq!((back[0], back[1], back[3]), (0, 0, 1));
+
+        assert_eq!(
+            IDirect3DDevice8::CreateIndexBuffer(&mut ctx, dev, 64, 0, 101, 1, OUT),
+            S_OK
+        );
+        let ib = out(&ctx);
+        assert_eq!(IDirect3DDevice8::SetIndices(&mut ctx, dev, ib, 1), S_OK);
+        assert_eq!(IDirect3DDevice8::SetVertexShader(&mut ctx, dev, 0x42), S_OK);
+        ctx.memory.write::<[u16; 3]>(A + 0x100, [0, 1, 2]);
+        assert_eq!(
+            IDirect3DDevice8::DrawIndexedPrimitiveUP(
+                &mut ctx,
+                dev,
+                4,
+                0,
+                3,
+                1,
+                A + 0x100,
+                101,
+                A,
+                16
+            ),
+            S_OK
+        );
+        assert_eq!(
+            IDirect3DDevice8::GetIndices(&mut ctx, dev, OUT, OUT + 4),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<[u32; 2]>(OUT), [0, 0]);
+        IDirect3DIndexBuffer8::Release(&mut ctx, ib);
+    });
+}
+
 /// SetStreamSource without an offset (a NULL buffer keeps the stride), 16 streams; SetIndices'
 /// base vertex index. Wine: device.c d3d8_device_SetStreamSource, GetStreamSource, SetIndices.
 #[test]
@@ -813,19 +931,26 @@ fn streams_and_indices() {
     });
 }
 
-/// D3DCAPS8 from both GetDeviceCaps: shader versions clamped to 1.1 and 1.4.
-/// Wine: d3dcaps_from_wined3dcaps; tests/device.c test_get_caps... (the version checks).
+/// D3DCAPS8 from both GetDeviceCaps (include/d3d8caps.h's layout, 212 bytes): shader versions
+/// clamped to 1.1 and 1.4, the fields between them copied, nothing past MaxPixelShaderValue.
 #[test]
 fn caps_and_adapter() {
     in_own_process(concat!(module_path!(), "::caps_and_adapter"), || {
         let mut ctx = setup();
         let (d3d, dev) = device(&mut ctx);
         let check = |ctx: &Context| {
-            let vs = ctx.memory.read::<u32>(A + 4 * 48);
-            let ps = ctx.memory.read::<u32>(A + 4 * 50);
-            assert!(vs == 0xfffe_0101 || vs == 0xfffe_0000, "{vs:#x}");
-            assert!(ps == 0xffff_0104 || ps == 0xffff_0000, "{ps:#x}");
-            assert!(ctx.memory.read::<u32>(A + 4 * 49) <= 256);
+            let word = |i: usize| ctx.memory.read::<u32>(A + 4 * i as u32);
+            assert_eq!(translate::CAPS8_SIZE, 212);
+            assert_eq!(word(caps::VERTEX_SHADER_VERSION), 0xfffe_0101);
+            assert_eq!(word(caps::PIXEL_SHADER_VERSION), 0xffff_0104);
+            assert_eq!(word(caps::MAX_VERTEX_SHADER_CONST), 256);
+            assert_eq!(word(caps::MAX_STREAM_STRIDE), 255);
+            assert_eq!(word(caps::STENCIL_CAPS) & 0x100, 0, "no TWOSIDED");
+            assert_eq!(word(caps::VERTEX_PROCESSING_CAPS) & !0xfb, 0);
+            assert_eq!(word(caps::CAPS3) & !0x8000_003f, 0);
+            assert_eq!(word(caps::SRC_BLEND_CAPS), 0x1fff);
+            assert_ne!(word(caps::RASTER_CAPS) & 0x4000, 0, "ZBIAS");
+            assert_eq!(f32::from_bits(word(caps::MAX_PIXEL_SHADER_VALUE)), 65504.0);
             // Nothing past D3DCAPS8 is written.
             assert_eq!(
                 ctx.memory.read::<u32>(A + translate::CAPS8_SIZE as u32),
@@ -1183,7 +1308,10 @@ fn validate_shaders() {
         let msg = ctx.memory.read_str(out(&ctx));
         assert_eq!(msg, "Unsupported shader version.\n");
         ctx.memory.write::<u32>(A, asm::vs(1, 1));
-        ctx.memory.write::<u32>(A + 0x100 + 4 * 48, asm::vs(1, 0));
+        ctx.memory.write::<u32>(
+            A + 0x100 + 4 * caps::VERTEX_SHADER_VERSION as u32,
+            asm::vs(1, 0),
+        );
         assert_eq!(
             ValidateVertexShader(&mut ctx, A, 0, A + 0x100, 0, OUT),
             E_FAIL
@@ -1193,7 +1321,10 @@ fn validate_shaders() {
         assert_eq!(ValidatePixelShader(&mut ctx, 0, 0, 0, 0), E_FAIL);
         ctx.memory.write::<u32>(A, asm::ps(1, 4));
         assert_eq!(ValidatePixelShader(&mut ctx, A, 0, 0, 0), S_OK);
-        ctx.memory.write::<u32>(A + 0x100 + 4 * 50, asm::ps(1, 1));
+        ctx.memory.write::<u32>(
+            A + 0x100 + 4 * caps::PIXEL_SHADER_VERSION as u32,
+            asm::ps(1, 1),
+        );
         assert_eq!(ValidatePixelShader(&mut ctx, A, A + 0x100, 0, 0), E_FAIL);
         ctx.memory.write::<u32>(A, asm::ps(2, 0));
         assert_eq!(ValidatePixelShader(&mut ctx, A, 0, 0, 0), E_FAIL);

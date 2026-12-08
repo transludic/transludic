@@ -251,7 +251,8 @@ pub fn shader_version_ok(vertex: bool, version_token: u32) -> bool {
 /// A d3d8 vertex shader's byte code as d3d9 takes it: d3d8 shaders have no dcl instructions,
 /// their inputs are bound by register through the declaration (wined3d: element->output_slot =
 /// the register). d3d9 binds by semantic (dcl), so a dcl with the register's semantic
-/// (`register_usage`) is put in for every input register the declaration feeds or the code reads;
+/// (`register_usage`) is put in for every input register the declaration feeds (code that reads
+/// one it doesn't feed is refused);
 /// the declaration's D3DVSD_CONST values become def instructions (the shader's local constants,
 /// which override SetVertexShaderConstant's, as wined3d_shader_set_local_constants_float does).
 /// Wine: dlls/d3d8/shader.c d3d8_vertex_shader_init, vertexdeclaration.c.
@@ -261,7 +262,8 @@ pub fn vs_with_dcls(code: &[u32], decl: &Declaration) -> Result<Vec<u32>, u32> {
         return Err(D3DERR_INVALIDCALL);
     }
     let parsed = shader::parse(code).map_err(|_| D3DERR_INVALIDCALL)?;
-    let mut regs: Vec<u32> = decl.elements.iter().map(|e| e.reg as u32).collect();
+    let declared: Vec<u32> = decl.elements.iter().map(|e| e.reg as u32).collect();
+    let mut regs = declared.clone();
     let mut have_dcl = Vec::new();
     for ins in &parsed.ins {
         if ins.op == shader::op::DCL
@@ -271,6 +273,12 @@ pub fn vs_with_dcls(code: &[u32], decl: &Declaration) -> Result<Vec<u32>, u32> {
         }
         for s in &ins.src {
             if s.reg.ty == reg::INPUT {
+                // Every input register the shader reads must be supplied by the declaration
+                // (Wine: wined3d/vertexdeclaration.c vertex_declaration_supplies_shader_inputs;
+                // tests/device.c test_shader: Pure Pinball depends on the refusal).
+                if !declared.contains(&(s.reg.num as u32)) {
+                    return Err(D3DERR_INVALIDCALL);
+                }
                 regs.push(s.reg.num as u32);
             }
         }
@@ -408,11 +416,19 @@ pub fn present_params_9(p: &[u32; 13]) -> [u32; 14] {
     ]
 }
 
-/// d3d9's present parameters back as d3d8's (what CreateDevice/Reset fill in).
-pub fn present_params_8(p: &[u32; 14]) -> [u32; 13] {
-    [
-        p[0], p[1], p[2], p[3], p[4], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13],
-    ]
+/// What d3d8's CreateDevice, CreateAdditionalSwapChain and Reset write back into the program's
+/// present parameters: not the swap chain's actual size and format (as d3d9 does) but what was
+/// passed, with at least one back buffer; CreateDevice and CreateAdditionalSwapChain also keep
+/// only D3DPRESENTFLAGS_MASK (0xfff) of the flags. Wine: dlls/d3d8/device.c
+/// present_parameters_from_wined3d_swapchain_desc (the desc wined3d_swapchain_desc_from_d3d8
+/// made), d3d8_device_Reset (BackBufferCount only).
+pub fn present_params_written_back(p: &[u32; 13], reset: bool) -> [u32; 13] {
+    let mut out = *p;
+    out[3] = p[3].max(1);
+    if !reset {
+        out[10] = p[10] & 0xfff;
+    }
+    out
 }
 
 /// Wine's checks of d3d8 present parameters: a swap effect from DISCARD (1) to COPY_VSYNC (4);
@@ -430,13 +446,42 @@ pub fn present_params_valid(p: &[u32; 13]) -> bool {
     matches!(interval, 0 | 1 | 2 | 4 | 8 | 0x8000_0000)
 }
 
-/// sizeof(D3DCAPS8) (include/d3d8caps.h, 52 words): D3DCAPS9 up to MaxPixelShaderValue
-/// (PixelShader1xMaxValue), the same fields in the same order.
-pub const CAPS8_SIZE: usize = 208;
+/// sizeof(D3DCAPS8) (include/d3d8caps.h, 53 words: MaxTextureWidth and MaxTextureHeight share
+/// a line): D3DCAPS9 up to MaxPixelShaderValue (PixelShader1xMaxValue), the same fields in the
+/// same order.
+pub const CAPS8_SIZE: usize = 212;
 
-/// D3DCAPS9's bytes cut to D3DCAPS8, with Wine's d3d8 adjustments.
-/// Wine: dlls/d3d8/device.c d3dcaps_from_wined3dcaps.
+/// Word indexes in D3DCAPS8 (and D3DCAPS9).
+pub mod caps {
+    pub const CAPS2: usize = 3;
+    pub const CAPS3: usize = 4;
+    pub const PRIMITIVE_MISC_CAPS: usize = 8;
+    pub const RASTER_CAPS: usize = 9;
+    pub const SRC_BLEND_CAPS: usize = 11;
+    pub const DEST_BLEND_CAPS: usize = 12;
+    pub const TEXTURE_CAPS: usize = 15;
+    pub const TEXTURE_FILTER_CAPS: usize = 16;
+    pub const CUBE_TEXTURE_FILTER_CAPS: usize = 17;
+    pub const VOLUME_TEXTURE_FILTER_CAPS: usize = 18;
+    pub const LINE_CAPS: usize = 21;
+    pub const STENCIL_CAPS: usize = 34;
+    pub const MAX_STREAM_STRIDE: usize = 48;
+    pub const VERTEX_PROCESSING_CAPS: usize = 39;
+    pub const VERTEX_SHADER_VERSION: usize = 49;
+    pub const MAX_VERTEX_SHADER_CONST: usize = 50;
+    pub const PIXEL_SHADER_VERSION: usize = 51;
+    pub const MAX_PIXEL_SHADER_VALUE: usize = 52;
+    /// Byte offsets of the shader versions (ValidateVertexShader/ValidatePixelShader's caps).
+    pub const VERTEX_SHADER_VERSION_AT: u32 = 4 * VERTEX_SHADER_VERSION as u32;
+    pub const PIXEL_SHADER_VERSION_AT: u32 = 4 * PIXEL_SHADER_VERSION as u32;
+}
+
+/// D3DCAPS9's bytes cut to D3DCAPS8, with Wine's d3d8 adjustments: each caps field keeps only
+/// the flags d3d8 defines, DEPTHBIAS becomes ZBIAS, antialiased lines become ANTIALIASEDGES, no
+/// two-sided stencil, shader versions clamped to vs 1.1 and ps 1.4, 256 vertex shader constants
+/// at most. Wine: dlls/d3d8/device.c d3dcaps_from_wined3dcaps.
 pub fn caps_8(caps9: &[u8]) -> Vec<u8> {
+    use caps::*;
     let mut c: Vec<u32> = caps9
         .get(..CAPS8_SIZE)
         .unwrap_or_default()
@@ -444,35 +489,81 @@ pub fn caps_8(caps9: &[u8]) -> Vec<u8> {
         .map(|b| u32::from_le_bytes(<[u8; 4]>::try_from(b).unwrap_or_default()))
         .collect();
     c.resize(CAPS8_SIZE >> 2, 0);
+    let and = |c: &mut Vec<u32>, i: usize, mask: u32| {
+        if let Some(w) = c.get_mut(i) {
+            *w &= mask;
+        }
+    };
     let rd = |c: &[u32], i: usize| c.get(i).copied().unwrap_or(0);
     let wr = |c: &mut Vec<u32>, i: usize, v: u32| {
         if let Some(w) = c.get_mut(i) {
             *w = v;
         }
     };
-    // Word indexes in D3DCAPS8.
-    const PRESENTATION_INTERVALS: usize = 5;
-    const RASTER_CAPS: usize = 9;
-    const STENCIL_CAPS: usize = 33;
-    const VERTEX_PROCESSING_CAPS: usize = 38;
-    const VERTEX_SHADER_VERSION: usize = 48;
-    const MAX_VERTEX_SHADER_CONST: usize = 49;
-    const PIXEL_SHADER_VERSION: usize = 50;
-    wr(&mut c, PRESENTATION_INTERVALS, 0x8000_0001); // IMMEDIATE | ONE
-    // D3DPRASTERCAPS_ZBIAS (0x4000) for wined3d's DEPTHBIAS (0x4000000).
+    // CANCALIBRATEGAMMA, CANRENDERWINDOWED, CANMANAGERESOURCE, DYNAMICTEXTURES, FULLSCREENGAMMA,
+    // NO2DDURING3DSCENE, RESERVED.
+    and(
+        &mut c,
+        CAPS2,
+        0x0010_0000 | 0x0008_0000 | 0x1000_0000 | 0x2000_0000 | 0x0002_0000 | 0x2 | 0x0200_0000,
+    );
+    // ALPHA_FULLSCREEN_FLIP_OR_DISCARD, RESERVED.
+    and(&mut c, CAPS3, 0x20 | 0x8000_001f);
+    // MASKZ, LINEPATTERNREP, CULLNONE, CULLCW, CULLCCW, COLORWRITEENABLE, CLIPPLANESCALEDPOINTS,
+    // CLIPTLVERTS, TSSARGTEMP, BLENDOP, NULLREFERENCE.
+    and(&mut c, PRIMITIVE_MISC_CAPS, 0x1ff6);
+    // DITHER, PAT, ZTEST, FOGVERTEX, FOGTABLE, ANTIALIASEDGES, MIPMAPLODBIAS, ZBUFFERLESSHSR,
+    // FOGRANGE, ANISOTROPY, WBUFFER, WFOG, ZFOG, COLORPERSPECTIVE, STRETCHBLTMULTISAMPLE, and
+    // wined3d's DEPTHBIAS (0x0400_0000), which becomes D3DPRASTERCAPS_ZBIAS (0x4000).
+    and(
+        &mut c,
+        RASTER_CAPS,
+        0x1 | 0x8
+            | 0x10
+            | 0x80
+            | 0x100
+            | 0x1000
+            | 0x2000
+            | 0x8000
+            | 0x1_0000
+            | 0x2_0000
+            | 0x4_0000
+            | 0x10_0000
+            | 0x20_0000
+            | 0x40_0000
+            | 0x80_0000
+            | 0x0400_0000,
+    );
     let r = rd(&c, RASTER_CAPS);
-    let r = if r & 0x0400_0000 != 0 {
-        (r | 0x4000) & !0x0400_0000
-    } else {
-        r
-    };
-    wr(&mut c, RASTER_CAPS, r);
-    let s = rd(&c, STENCIL_CAPS) & !0x100; // no D3DSTENCILCAPS_TWOSIDED
-    wr(&mut c, STENCIL_CAPS, s);
-    // TEXGEN | MATERIALSOURCE7 | DIRECTIONALLIGHTS | POSITIONALLIGHTS | LOCALVIEWER | TWEENING
-    // | NO_VSDT_UBYTE4.
-    let v = rd(&c, VERTEX_PROCESSING_CAPS) & (0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80);
-    wr(&mut c, VERTEX_PROCESSING_CAPS, v);
+    if r & 0x0400_0000 != 0 {
+        wr(&mut c, RASTER_CAPS, (r | 0x4000) & !0x0400_0000);
+    }
+    // ZERO through BOTHINVSRCALPHA.
+    and(&mut c, SRC_BLEND_CAPS, 0x1fff);
+    and(&mut c, DEST_BLEND_CAPS, 0x1fff);
+    // PERSPECTIVE, POW2, ALPHA, SQUAREONLY, TEXREPEATNOTSCALEDBYSIZE, ALPHAPALETTE,
+    // NONPOW2CONDITIONAL, PROJECTED, CUBEMAP, VOLUMEMAP, MIPMAP, MIPVOLUMEMAP, MIPCUBEMAP,
+    // CUBEMAP_POW2, VOLUMEMAP_POW2.
+    and(&mut c, TEXTURE_CAPS, 0x7_ede7);
+    // MINF POINT/LINEAR/ANISOTROPIC, MIPF POINT/LINEAR, MAGF POINT/LINEAR/ANISOTROPIC/
+    // AFLATCUBIC/GAUSSIANCUBIC.
+    for i in [
+        TEXTURE_FILTER_CAPS,
+        CUBE_TEXTURE_FILTER_CAPS,
+        VOLUME_TEXTURE_FILTER_CAPS,
+    ] {
+        and(&mut c, i, 0x1f03_0700);
+    }
+    // wined3d's antialiased lines (WINED3DLINECAPS_ANTIALIAS 0x20) are D3DPRASTERCAPS_ANTIALIASEDGES.
+    if rd(&c, LINE_CAPS) & 0x20 != 0 {
+        let r = rd(&c, RASTER_CAPS);
+        wr(&mut c, RASTER_CAPS, r | 0x1000);
+    }
+    and(&mut c, LINE_CAPS, !0x20);
+    and(&mut c, STENCIL_CAPS, !0x100); // no D3DSTENCILCAPS_TWOSIDED
+    // TEXGEN, MATERIALSOURCE7, DIRECTIONALLIGHTS, POSITIONALLIGHTS, LOCALVIEWER, TWEENING,
+    // NO_VSDT_UBYTE4.
+    and(&mut c, VERTEX_PROCESSING_CAPS, 0xfb);
     let vs = if rd(&c, VERTEX_SHADER_VERSION) != 0 {
         0xfffe_0101
     } else {
@@ -485,7 +576,7 @@ pub fn caps_8(caps9: &[u8]) -> Vec<u8> {
         0xffff_0000
     };
     wr(&mut c, PIXEL_SHADER_VERSION, ps);
-    let n = rd(&c, MAX_VERTEX_SHADER_CONST).min(256);
+    let n = rd(&c, MAX_VERTEX_SHADER_CONST).min(256); // D3D8_MAX_VERTEX_SHADER_CONSTANTF
     wr(&mut c, MAX_VERTEX_SHADER_CONST, n);
     c.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
@@ -658,9 +749,10 @@ mod tests {
         assert!(!shader_version_ok(false, vs(1, 1)));
     }
 
-    /// A vs_1_1 without dcls (as d3d8 compiles them) gets a dcl per declared or read input
-    /// register, with its d3d8 semantic, and the declaration's constants as defs; the result
-    /// parses as d3d9 shader model 1 and keeps every instruction.
+    /// A vs_1_1 without dcls (as d3d8 compiles them) gets a dcl per declared input register,
+    /// with its d3d8 semantic, and the declaration's constants as defs; the result parses as d3d9
+    /// shader model 1 and keeps every instruction. Reading a register the declaration doesn't
+    /// supply is refused (Wine: vertex_declaration_supplies_shader_inputs).
     #[test]
     fn dcls_injected() {
         let code = vec![
@@ -677,6 +769,7 @@ mod tests {
             src(reg::INPUT, 9, "xyzw", 0), // read, not declared
             0x0000_ffff,
         ];
+        let mut code = code;
         let toks = [
             konst(1, 1),
             1,
@@ -690,6 +783,11 @@ mod tests {
             D3DVSD_END,
         ];
         let d = convert_declaration(&toks, false).unwrap();
+        assert_eq!(vs_with_dcls(&code, &d), Err(D3DERR_INVALIDCALL));
+        let v9 = code.len() - 2;
+        code[v9] = src(reg::INPUT, 6, "xyzw", 0);
+        assert_eq!(vs_with_dcls(&code, &d), Err(D3DERR_INVALIDCALL));
+        code[v9] = src(reg::INPUT, 7, "xyzw", 0);
         let out = vs_with_dcls(&code, &d).unwrap();
         let sh = shader::parse(&out).unwrap();
         let dcls: Vec<_> = sh
@@ -707,7 +805,6 @@ mod tests {
                 (0, usage::POSITION, 0),
                 (5, usage::COLOR, 0),
                 (7, usage::TEXCOORD, 0),
-                (9, usage::TEXCOORD, 2),
             ]
         );
         let def = sh.ins.iter().find(|i| i.op == shader::op::DEF).unwrap();
@@ -730,9 +827,8 @@ mod tests {
     }
 
     /// The injected byte code translates through both backends' translators (GLSL ES and WGSL):
-    /// every input register the code reads has its attribute, the declaration's CONST values are
-    /// def'd constants, and a register read but not declared still has its input (it reads the
-    /// GL default when no element feeds it).
+    /// every input register the code reads has its attribute and the declaration's CONST values
+    /// are def'd constants.
     #[test]
     fn injected_code_translates() {
         let one = 1.0f32.to_bits();
@@ -759,6 +855,7 @@ mod tests {
             stream(0),
             reg_tok(0, 2),
             reg_tok(5, 4),
+            reg_tok(9, 1),
             D3DVSD_END,
         ];
         let d = convert_declaration(&decl, false).unwrap();
@@ -850,15 +947,29 @@ mod tests {
         assert_eq!(stage_state(32), StageState::Invalid);
     }
 
-    /// Present parameters round-trip through d3d9's layout; Wine's validity rules.
+    /// Present parameters through d3d9's layout and back; Wine's validity rules.
     #[test]
     fn present_params() {
+        let with_count0 = |p: &[u32; 13]| {
+            let mut p = *p;
+            p[3] = 0;
+            p
+        };
         let p8 = [640, 480, 22, 1, 0, 1, 0x1234, 1, 1, 75, 0, 60, 0x8000_0000];
         let p9 = present_params_9(&p8);
         assert_eq!(p9[5], 0);
         assert_eq!(p9[6], 1);
         assert_eq!(p9[13], 0x8000_0000);
-        assert_eq!(present_params_8(&p9), p8);
+        // Written back: what was passed, with at least one back buffer; Reset leaves the flags.
+        let mut passed = with_count0(&p8);
+        passed[10] = 0x1_0234; // Flags
+        let back = present_params_written_back(&passed, false);
+        assert_eq!(back[3], 1);
+        assert_eq!(back[10], 0x234);
+        assert_eq!(back[0..3], p8[0..3]);
+        assert_eq!(back[4..10], p8[4..10]);
+        let back = present_params_written_back(&passed, true);
+        assert_eq!((back[3], back[10]), (1, 0x1_0234));
         assert!(present_params_valid(&p8));
         let with = |i: usize, v: u32| {
             let mut p = p8;
@@ -877,35 +988,60 @@ mod tests {
         assert!(!present_params_valid(&with(12, 3)));
     }
 
-    /// Caps: cut to D3DCAPS8 with shader versions clamped to 1.1/1.4, ZBIAS for DEPTHBIAS, no
-    /// two-sided stencil, 256 vertex shader constants at most.
+    /// Caps: cut to D3DCAPS8 (53 words, include/d3d8caps.h) with Wine's d3dcaps_from_wined3dcaps
+    /// masks, shader versions clamped to 1.1/1.4, ZBIAS for DEPTHBIAS, no two-sided stencil, 256
+    /// vertex shader constants at most; the fields between are copied.
     #[test]
     fn caps_conversion() {
+        use super::caps::*;
         let mut w9 = vec![0u32; 76];
-        let put = |c: &mut Vec<u32>, i: usize, v: u32| c[i] = v;
-        put(&mut w9, 9, 0x0400_0001);
-        put(&mut w9, 33, 0x1ff);
-        put(&mut w9, 38, 0xffff);
-        put(&mut w9, 48, 0xfffe_0300);
-        put(&mut w9, 49, 1024);
-        put(&mut w9, 50, 0xffff_0300);
+        w9[5] = 0x8000_000f; // PresentationIntervals: copied
+        w9[CAPS2] = 0xffff_ffff;
+        w9[CAPS3] = 0x320;
+        w9[PRIMITIVE_MISC_CAPS] = 0x000f_cef2;
+        w9[RASTER_CAPS] = 0x0f73_2191; // d3d9's device_caps
+        w9[SRC_BLEND_CAPS] = 0x3fff;
+        w9[DEST_BLEND_CAPS] = 0x3fff;
+        w9[TEXTURE_CAPS] = 0xffff_ffff;
+        w9[TEXTURE_FILTER_CAPS] = 0xffff_ffff;
+        w9[LINE_CAPS] = 0x3f;
+        w9[STENCIL_CAPS] = 0x1ff;
+        w9[MAX_STREAM_STRIDE] = 255;
+        w9[VERTEX_PROCESSING_CAPS] = 0x17b;
+        w9[VERTEX_SHADER_VERSION] = 0xfffe_0300;
+        w9[MAX_VERTEX_SHADER_CONST] = 1024;
+        w9[PIXEL_SHADER_VERSION] = 0xffff_0300;
+        w9[MAX_PIXEL_SHADER_VALUE] = 65504f32.to_bits();
+        w9[53] = 0x51; // DevCaps2: past D3DCAPS8
         let c9: Vec<u8> = w9.iter().flat_map(|w| w.to_le_bytes()).collect();
         let c8 = caps_8(&c9);
         let get = |i: usize| u32::from_le_bytes(c8[4 * i..4 * i + 4].try_into().unwrap());
         assert_eq!(c8.len(), CAPS8_SIZE);
-        assert_eq!(get(9), 0x4001);
-        assert_eq!(get(33), 0xff);
-        assert_eq!(get(38), 0xfb);
-        assert_eq!(get(48), 0xfffe_0101);
-        assert_eq!(get(49), 256);
-        assert_eq!(get(50), 0xffff_0104);
-        assert_eq!(get(5), 0x8000_0001);
+        assert_eq!(CAPS8_SIZE, 4 * 53);
+        assert_eq!(get(5), 0x8000_000f);
+        assert_eq!(get(CAPS2), 0x321a_0002);
+        assert_eq!(get(CAPS3), 0x20);
+        assert_eq!(get(PRIMITIVE_MISC_CAPS), 0xef2);
+        // DEPTHBIAS (0x0400_0000) is ZBIAS (0x4000); SCISSORTEST, SLOPESCALEDEPTHBIAS and
+        // MULTISAMPLE_TOGGLE go; LineCaps' ANTIALIAS is ANTIALIASEDGES (0x1000).
+        assert_eq!(get(RASTER_CAPS), 0x0073_7191);
+        assert_eq!(get(LINE_CAPS), 0x1f);
+        assert_eq!(get(SRC_BLEND_CAPS), 0x1fff);
+        assert_eq!(get(DEST_BLEND_CAPS), 0x1fff);
+        assert_eq!(get(TEXTURE_CAPS), 0x7_ede7);
+        assert_eq!(get(TEXTURE_FILTER_CAPS), 0x1f03_0700);
+        assert_eq!(get(STENCIL_CAPS), 0xff);
+        assert_eq!(get(MAX_STREAM_STRIDE), 255);
+        assert_eq!(get(VERTEX_PROCESSING_CAPS), 0x7b);
+        assert_eq!(get(VERTEX_SHADER_VERSION), 0xfffe_0101);
+        assert_eq!(get(MAX_VERTEX_SHADER_CONST), 256);
+        assert_eq!(get(PIXEL_SHADER_VERSION), 0xffff_0104);
+        assert_eq!(get(MAX_PIXEL_SHADER_VALUE), 65504f32.to_bits());
         // No shaders stays none.
         let c8 = caps_8(&vec![0u8; 304]);
-        assert_eq!(
-            u32::from_le_bytes(c8[192..196].try_into().unwrap()),
-            0xfffe_0000
-        );
+        let get = |i: usize| u32::from_le_bytes(c8[4 * i..4 * i + 4].try_into().unwrap());
+        assert_eq!(get(VERTEX_SHADER_VERSION), 0xfffe_0000);
+        assert_eq!(get(PIXEL_SHADER_VERSION), 0xffff_0000);
         // A short input is padded, not a panic.
         assert_eq!(caps_8(&[]).len(), CAPS8_SIZE);
     }

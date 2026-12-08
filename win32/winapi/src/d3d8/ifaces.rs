@@ -436,7 +436,7 @@ pub mod IDirect3DDevice8 {
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice8::Release");
-        d3d9::release(ctx, this)
+        release_device(ctx, this)
     }
 
     /// HRESULT ()
@@ -563,7 +563,7 @@ pub mod IDirect3DDevice8 {
         {
             return D3DERR_INVALIDCALL;
         }
-        with_present_params(ctx, pPresentationParameters, |ctx, pp9| {
+        with_present_params(ctx, pPresentationParameters, false, |ctx, pp9| {
             d3d9::IDirect3DDevice9::CreateAdditionalSwapChain(ctx, this, pp9, pSwapChain)
         })
     }
@@ -580,7 +580,7 @@ pub mod IDirect3DDevice8 {
         if !translate::present_params_valid(&p) {
             return D3DERR_INVALIDCALL;
         }
-        let hr = with_present_params(ctx, pPresentationParameters, |ctx, pp9| {
+        let hr = with_present_params(ctx, pPresentationParameters, true, |ctx, pp9| {
             d3d9::IDirect3DDevice9::Reset(ctx, this, pp9)
         });
         if hr == S_OK {
@@ -1386,7 +1386,7 @@ pub mod IDirect3DDevice8 {
         stride: u32,
     ) -> u32 {
         note("IDirect3DDevice8::DrawIndexedPrimitiveUP");
-        d3d9::IDirect3DDevice9::DrawIndexedPrimitiveUP(
+        let hr = d3d9::IDirect3DDevice9::DrawIndexedPrimitiveUP(
             ctx,
             this,
             primitive_type,
@@ -1397,7 +1397,13 @@ pub mod IDirect3DDevice8 {
             index_format,
             data,
             stride,
-        )
+        );
+        // Wine: d3d8_device_DrawIndexedPrimitiveUP: after drawing, stream 0, the indices and the
+        // base vertex index are unset on the device's state, not the one being recorded.
+        if hr == S_OK && primitive_count != 0 && stride != 0 {
+            d3d9::lock().base_vertex_index = 0;
+        }
+        hr
     }
 
     /// HRESULT (UINT  SrcStartIndex; UINT  DestIndex; UINT  VertexCount; IDirect3DVertexBuffer8 * pDestBuffer; DWORD  Flags)

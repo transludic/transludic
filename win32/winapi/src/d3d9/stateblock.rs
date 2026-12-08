@@ -260,10 +260,11 @@ pub(crate) fn default_light() -> [u32; 26] {
     l
 }
 
-/// The device's binding of a vertex declaration: something set (Wine applies a block's
-/// declaration only when it isn't NULL).
+/// The device's binding of a vertex declaration: something set (Wine: wined3d_stateblock_apply
+/// applies a block's declaration only when it isn't NULL). An FVF's binding is its declaration
+/// too, FVF 0's (d3d8's SetVertexShader(0)) included.
 fn vdecl_set(v: (u32, u32, bool)) -> bool {
-    if v.2 { v.0 != 0 } else { v.1 != 0 }
+    v.0 != 0
 }
 
 #[derive(Clone, Debug, Default)]
