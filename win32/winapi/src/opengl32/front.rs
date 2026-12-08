@@ -90,6 +90,10 @@ pub struct Gl {
     depth_range: [f64; 2],
     /// The current raster position (GL 1.1 spec 2.12, table 6.5).
     raster: Raster,
+    /// glPushAttrib's saved state, with each push's mask.
+    attribs: Vec<(u32, Box<Saved>)>,
+    /// glPushClientAttrib's: the mask, the arrays and the pixel-store alignments.
+    client_attribs: Vec<(u32, [Array; 3], [u32; 2])>,
     /// Between glBegin and glEnd: the mode and the vertices so far.
     immediate: Option<(u32, Vec<Vertex>)>,
     vertex_array: Array,
@@ -127,6 +131,15 @@ struct Shadow {
     line_width: f32,
     /// glHint's (target, mode) pairs set so far; any other target is GL_DONT_CARE.
     hints: Vec<(u32, u32)>,
+    /// glBlendFunc (source, destination), glDepthFunc, glCullFace, glPolygonOffset (factor,
+    /// units), glClearColor, glClearDepth, glScissor's box (None: the window's).
+    blend: (u32, u32),
+    depth_func: u32,
+    cull_mode: u32,
+    offset: (f32, f32),
+    clear_color: [f32; 4],
+    clear_depth: f64,
+    scissor: Option<[i32; 4]>,
 }
 
 const GL_ALWAYS: u32 = 0x0207;
@@ -148,6 +161,13 @@ impl Default for Shadow {
             front_face: GL_CCW,
             line_width: 1.,
             hints: Vec::new(),
+            blend: (1, 0),      // GL_ONE, GL_ZERO
+            depth_func: 0x0201, // GL_LESS
+            cull_mode: 0x0405,  // GL_BACK
+            offset: (0., 0.),
+            clear_color: [0.; 4],
+            clear_depth: 1.,
+            scissor: None,
         }
     }
 }
@@ -396,6 +416,8 @@ impl Gl {
             viewport: None,
             depth_range: [0., 1.],
             raster: Raster::default(),
+            attribs: Vec::new(),
+            client_attribs: Vec::new(),
             immediate: None,
             vertex_array: Array::default(),
             color_array: Array::default(),
@@ -1294,7 +1316,11 @@ pub fn hint(target: u32, mode: u32) {
 /// rounding (GL 1.1 spec 6.1.2: RGBA color components and normal coordinates).
 pub fn get_is_normalized(pname: u32) -> bool {
     // GL_CURRENT_COLOR, GL_CURRENT_NORMAL, GL_CURRENT_RASTER_COLOR, GL_DEPTH_RANGE
-    matches!(pname, 0x0b00 | 0x0b02 | 0x0b04 | 0x0b70)
+    // GL_COLOR_CLEAR_VALUE, GL_DEPTH_CLEAR_VALUE, GL_ALPHA_TEST_REF (Mesa: TYPE_FLOATN)
+    matches!(
+        pname,
+        0x0b00 | 0x0b02 | 0x0b04 | 0x0b70 | 0x0c22 | 0x0b73 | 0x0bc2
+    )
 }
 
 /// The current raster position's state (GL 1.1 spec 2.12; initial values from table 6.5).
@@ -1388,6 +1414,273 @@ pub fn keep_depth_range(n: f64, f: f64) {
     with(|g| g.depth_range = [n.clamp(0., 1.), f.clamp(0., 1.)]);
 }
 
+/// GL_MAX_ATTRIB_STACK_DEPTH: at least 16 (GL 1.1 table 6.29), Mesa's MAX_ATTRIB_STACK_DEPTH.
+const MAX_ATTRIB_STACK_DEPTH: usize = 16;
+
+/// The server state glPushAttrib saves: everything the front keeps (GL 1.1 spec 6.1.12 and the
+/// attribute column of tables 6.5-6.27).
+#[derive(Clone)]
+struct Saved {
+    fog: Fog,
+    texturing: bool,
+    bound: u32,
+    alpha_test: bool,
+    alpha_func: u32,
+    alpha_ref: f32,
+    mode: usize,
+    color: [f32; 4],
+    tc: [f32; 4],
+    normal: [f32; 3],
+    index: f32,
+    edge: bool,
+    flat: bool,
+    viewport: Option<[i32; 4]>,
+    depth_range: [f64; 2],
+    flip_depth: bool,
+    raster: Raster,
+    shadow: Shadow,
+    list_base: u32,
+}
+
+/// glPushAttrib's groups (GL 1.1 table 6.4's bits).
+mod bits {
+    pub const CURRENT: u32 = 0x1;
+    pub const LINE: u32 = 0x4;
+    pub const POLYGON: u32 = 0x8;
+    pub const LIGHTING: u32 = 0x40;
+    pub const FOG: u32 = 0x80;
+    pub const DEPTH_BUFFER: u32 = 0x100;
+    pub const STENCIL_BUFFER: u32 = 0x400;
+    pub const VIEWPORT: u32 = 0x800;
+    pub const TRANSFORM: u32 = 0x1000;
+    pub const ENABLE: u32 = 0x2000;
+    pub const COLOR_BUFFER: u32 = 0x4000;
+    pub const HINT: u32 = 0x8000;
+    pub const LIST: u32 = 0x20000;
+    pub const TEXTURE: u32 = 0x40000;
+    pub const SCISSOR: u32 = 0x80000;
+}
+
+/// The capabilities each group saves with its own state (GL 1.1 tables 6.x, "attribute").
+fn cap_group(cap: u32) -> u32 {
+    use bits::*;
+    match cap {
+        0x0b44 | 0x8037 | 0x0b41 | 0x0b42 | 0x2a01 | 0x2a02 => POLYGON, // cull, offset fill, smooth, stipple
+        0x0b20 | 0x0b24 => LINE,
+        0x0b50 | 0x0b57 | 0x4000..=0x4007 => LIGHTING,
+        0x0b71 => DEPTH_BUFFER,
+        0x0b90 => STENCIL_BUFFER,
+        0x0ba1 | 0x3000..=0x3005 => TRANSFORM, // normalize, clip planes
+        0x0be2 | 0x0bd0 | 0x0bf1 | 0x0bf2 => COLOR_BUFFER, // blend, dither, logic op
+        0x0c11 => SCISSOR,
+        0x0c60..=0x0c63 | 0x0de0 => TEXTURE,
+        _ => 0,
+    }
+}
+
+impl Gl {
+    fn save(&self) -> Saved {
+        Saved {
+            fog: self.fog,
+            texturing: self.texturing,
+            bound: self.bound,
+            alpha_test: self.alpha_test,
+            alpha_func: self.alpha_func,
+            alpha_ref: self.alpha_ref,
+            mode: self.matrices.mode,
+            color: self.color,
+            tc: self.tc,
+            normal: self.normal,
+            index: self.index,
+            edge: self.edge,
+            flat: self.flat,
+            viewport: self.viewport,
+            depth_range: self.depth_range,
+            flip_depth: self.flip_depth,
+            raster: self.raster,
+            shadow: self.shadow.clone(),
+            list_base: list::base(),
+        }
+    }
+
+    /// Put back the groups in `mask` from `s` (6.1.12), then set the GLES state that mirrors
+    /// the front's to match.
+    fn restore(&mut self, mask: u32, s: Saved) {
+        use bits::*;
+        let all = mask == !0;
+        let on = |b: u32| all || mask & b != 0;
+        let d = &mut self.shadow;
+        if on(CURRENT) {
+            (self.color, self.tc, self.normal, self.index, self.edge) =
+                (s.color, s.tc, s.normal, s.index, s.edge);
+            self.raster = s.raster;
+        }
+        if on(LINE) {
+            d.line_width = s.shadow.line_width;
+        }
+        if on(POLYGON) {
+            (d.cull_mode, d.front_face, d.offset) =
+                (s.shadow.cull_mode, s.shadow.front_face, s.shadow.offset);
+        }
+        if on(LIGHTING) {
+            self.flat = s.flat;
+        }
+        if on(FOG) || on(ENABLE) {
+            self.fog.enabled = s.fog.enabled;
+        }
+        if on(FOG) {
+            self.fog = s.fog;
+        }
+        if on(DEPTH_BUFFER) {
+            (d.depth_func, d.clear_depth, d.depth_mask) = (
+                s.shadow.depth_func,
+                s.shadow.clear_depth,
+                s.shadow.depth_mask,
+            );
+        }
+        if on(STENCIL_BUFFER) {
+            (
+                d.stencil_func,
+                d.stencil_op,
+                d.stencil_mask,
+                d.clear_stencil,
+            ) = (
+                s.shadow.stencil_func,
+                s.shadow.stencil_op,
+                s.shadow.stencil_mask,
+                s.shadow.clear_stencil,
+            );
+        }
+        if on(VIEWPORT) {
+            (self.viewport, self.depth_range, self.flip_depth) =
+                (s.viewport, s.depth_range, s.flip_depth);
+        }
+        if on(TRANSFORM) {
+            self.matrices.mode = s.mode;
+        }
+        if on(COLOR_BUFFER) {
+            (self.alpha_func, self.alpha_ref) = (s.alpha_func, s.alpha_ref);
+            (d.blend, d.color_mask, d.clear_color) =
+                (s.shadow.blend, s.shadow.color_mask, s.shadow.clear_color);
+        }
+        if on(HINT) {
+            d.hints = s.shadow.hints.clone();
+        }
+        if on(LIST) {
+            list::set_base(s.list_base);
+        }
+        if on(TEXTURE) {
+            self.bound = s.bound;
+        }
+        if on(SCISSOR) {
+            d.scissor = s.shadow.scissor;
+        }
+        // Enables: ENABLE restores all of them, a group its own.
+        if on(ENABLE) || on(COLOR_BUFFER) {
+            self.alpha_test = s.alpha_test;
+        }
+        if on(ENABLE) || on(TEXTURE) {
+            self.texturing = s.texturing;
+        }
+        let keep = |c: u32| !(on(ENABLE) || on(cap_group(c)) && cap_group(c) != 0);
+        let mut caps: Vec<u32> = d.caps.iter().copied().filter(|&c| keep(c)).collect();
+        caps.extend(s.shadow.caps.iter().copied().filter(|&c| !keep(c)));
+        d.caps = caps;
+        self.apply_gles();
+    }
+
+    /// Set the GLES state the front mirrors (capabilities, masks, stencil, faces, blending,
+    /// depth, offsets, clear values, viewport and scissor) from the front's copy.
+    fn apply_gles(&mut self) {
+        let s = self.shadow.clone();
+        for c in GLES_CAPS {
+            self.r.set_cap(c, s.caps.contains(&c));
+        }
+        let (n, f) = (self.depth_range[0], self.depth_range[1]);
+        let [vx, vy, vw, vh] =
+            self.viewport
+                .unwrap_or([0, 0, self.r.width as i32, self.r.height as i32]);
+        self.r.viewport(vx, vy, vw, vh);
+        if let Some([x, y, w, h]) = s.scissor {
+            self.r.scissor(x, y, w, h);
+        }
+        let gl = &self.r.gl;
+        let m = s.color_mask;
+        unsafe {
+            gl.color_mask(m[0], m[1], m[2], m[3]);
+            gl.depth_mask(s.depth_mask);
+            gl.stencil_func_separate(
+                GL_FRONT_AND_BACK,
+                s.stencil_func.0,
+                s.stencil_func.1,
+                s.stencil_func.2,
+            );
+            let [a, b, c] = s.stencil_op;
+            gl.stencil_op_separate(GL_FRONT_AND_BACK, a, b, c);
+            gl.stencil_mask_separate(GL_FRONT_AND_BACK, s.stencil_mask);
+            gl.clear_stencil(s.clear_stencil);
+            gl.front_face(s.front_face);
+            gl.line_width(s.line_width);
+            gl.blend_func(s.blend.0, s.blend.1);
+            gl.depth_func(s.depth_func);
+            gl.cull_face(s.cull_mode);
+            gl.polygon_offset(s.offset.0, s.offset.1);
+            let c = s.clear_color;
+            gl.clear_color(c[0], c[1], c[2], c[3]);
+            gl.clear_depth_f32(s.clear_depth as f32);
+            gl.depth_range_f32(n.min(f) as f32, n.max(f) as f32);
+        }
+    }
+}
+
+/// glPushAttrib (GL 1.1 spec 6.1.12): a full stack is GL_STACK_OVERFLOW.
+pub fn push_attrib(mask: u32) {
+    with(|g| {
+        if g.attribs.len() >= MAX_ATTRIB_STACK_DEPTH {
+            return list::error(list::GL_STACK_OVERFLOW);
+        }
+        let s = g.save();
+        g.attribs.push((mask, Box::new(s)));
+    });
+}
+
+/// glPopAttrib: an empty stack is GL_STACK_UNDERFLOW.
+pub fn pop_attrib() {
+    change(|g| match g.attribs.pop() {
+        Some((mask, s)) => g.restore(mask, *s),
+        None => list::error(list::GL_STACK_UNDERFLOW),
+    });
+}
+
+/// glPushClientAttrib (GL 1.1 spec 6.1.12): GL_CLIENT_PIXEL_STORE_BIT (the alignments) and
+/// GL_CLIENT_VERTEX_ARRAY_BIT (the arrays, enables included); a full stack (16, as Mesa's
+/// MAX_CLIENT_ATTRIB_STACK_DEPTH) is GL_STACK_OVERFLOW.
+pub fn push_client_attrib(mask: u32) {
+    with(|g| {
+        if g.client_attribs.len() >= MAX_ATTRIB_STACK_DEPTH {
+            return list::error(list::GL_STACK_OVERFLOW);
+        }
+        let arrays = [g.vertex_array, g.color_array, g.uv_array];
+        g.client_attribs
+            .push((mask, arrays, [g.pack_align, g.unpack_align]));
+    });
+}
+
+/// glPopClientAttrib: an empty stack is GL_STACK_UNDERFLOW.
+pub fn pop_client_attrib() {
+    change(|g| match g.client_attribs.pop() {
+        Some((mask, [v, c, t], [pack, unpack])) => {
+            if mask & 0x1 != 0 {
+                (g.pack_align, g.unpack_align) = (pack, unpack);
+            }
+            if mask & 0x2 != 0 {
+                (g.vertex_array, g.color_array, g.uv_array) = (v, c, t);
+            }
+        }
+        None => list::error(list::GL_STACK_UNDERFLOW),
+    });
+}
+
 /// glShadeModel (GL 1.1 spec 2.13.7): GL_FLAT or GL_SMOOTH, else GL_INVALID_ENUM.
 pub fn shade_model(mode: u32) {
     match mode {
@@ -1460,6 +1753,28 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
                 v.iter().map(|&x| x as f64).collect()
             }
             0x0b70 => g.depth_range.to_vec(),
+            0x0be1 => vec![s.blend.0 as f64],    // GL_BLEND_SRC
+            0x0be0 => vec![s.blend.1 as f64],    // GL_BLEND_DST
+            0x0b74 => vec![s.depth_func as f64], // GL_DEPTH_FUNC
+            0x0b45 => vec![s.cull_mode as f64],  // GL_CULL_FACE_MODE
+            0x8038 => vec![s.offset.0 as f64],   // GL_POLYGON_OFFSET_FACTOR
+            0x2a00 => vec![s.offset.1 as f64],   // GL_POLYGON_OFFSET_UNITS
+            0x0c22 => f(&s.clear_color),         // GL_COLOR_CLEAR_VALUE
+            0x0b73 => vec![s.clear_depth],       // GL_DEPTH_CLEAR_VALUE
+            0x0c10 => {
+                // GL_SCISSOR_BOX, initially the window (4.1.2)
+                let v = s
+                    .scissor
+                    .unwrap_or([0, 0, g.r.width as i32, g.r.height as i32]);
+                v.iter().map(|&x| x as f64).collect()
+            }
+            0x0bc1 => vec![g.alpha_func as f64], // GL_ALPHA_TEST_FUNC
+            0x0bc2 => vec![g.alpha_ref as f64],  // GL_ALPHA_TEST_REF
+            0x8069 => vec![g.bound as f64],      // GL_TEXTURE_BINDING_2D
+            0x0d35 => vec![MAX_ATTRIB_STACK_DEPTH as f64], // GL_MAX_ATTRIB_STACK_DEPTH
+            0x0bb0 => vec![g.attribs.len() as f64], // GL_ATTRIB_STACK_DEPTH
+            0x0bb1 => vec![g.client_attribs.len() as f64], // GL_CLIENT_ATTRIB_STACK_DEPTH
+            0x0d3b => vec![MAX_ATTRIB_STACK_DEPTH as f64], // GL_MAX_CLIENT_ATTRIB_STACK_DEPTH
             // Transformation state (table 6.6).
             0x0ba0 => vec![m.mode_enum() as f64], // GL_MATRIX_MODE
             0x0ba3 => vec![m.depth(MODELVIEW) as f64], // GL_MODELVIEW_STACK_DEPTH
@@ -2030,7 +2345,10 @@ pub fn glBlendFunc(_ctx: &mut Context, s: u32, d: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    change(|g| unsafe { g.r.gl.blend_func(s, d) });
+    change(|g| unsafe {
+        g.shadow.blend = (s, d);
+        g.r.gl.blend_func(s, d)
+    });
 }
 
 #[win32_derive::dllexport]
@@ -2050,7 +2368,10 @@ pub fn glDepthFunc(_ctx: &mut Context, f: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    change(|g| unsafe { g.r.gl.depth_func(f) });
+    change(|g| unsafe {
+        g.shadow.depth_func = f;
+        g.r.gl.depth_func(f)
+    });
 }
 
 // Mesa: main/depth.c _mesa_DepthMask (the flag kept for glGet GL_DEPTH_WRITEMASK)
@@ -2120,7 +2441,10 @@ pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
     if !list::outside_begin_end() {
         return;
     }
-    change(|g| unsafe { g.r.gl.polygon_offset(factor, units) });
+    change(|g| unsafe {
+        g.shadow.offset = (factor, units);
+        g.r.gl.polygon_offset(factor, units)
+    });
 }
 
 /// In the program's pixels, which may be drawn at a higher resolution (render.rs).
@@ -2166,7 +2490,10 @@ pub fn glScissor(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
     if !list::outside_begin_end() {
         return;
     }
-    change(|g| g.r.scissor(x, y, w, h));
+    change(|g| {
+        g.shadow.scissor = Some([x, y, w, h]);
+        g.r.scissor(x, y, w, h)
+    });
 }
 
 #[win32_derive::dllexport]
@@ -2186,7 +2513,10 @@ pub fn glCullFace(_ctx: &mut Context, mode: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    change(|g| unsafe { g.r.gl.cull_face(mode) });
+    change(|g| unsafe {
+        g.shadow.cull_mode = mode;
+        g.r.gl.cull_face(mode)
+    });
 }
 
 #[win32_derive::dllexport]
@@ -2206,7 +2536,10 @@ pub fn glClearColor(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
     if !list::outside_begin_end() {
         return;
     }
-    change(|g| unsafe { g.r.gl.clear_color(r, gr, b, a) });
+    change(|g| unsafe {
+        g.shadow.clear_color = [r, gr, b, a].map(|c| c.clamp(0., 1.));
+        g.r.gl.clear_color(r, gr, b, a)
+    });
 }
 
 #[win32_derive::dllexport]
@@ -2226,7 +2559,10 @@ pub fn glClearDepth(_ctx: &mut Context, d: f64) {
     if !list::outside_begin_end() {
         return;
     }
-    change(|g| unsafe { g.r.gl.clear_depth_f32(d as f32) });
+    change(|g| unsafe {
+        g.shadow.clear_depth = d.clamp(0., 1.);
+        g.r.gl.clear_depth_f32(d as f32)
+    });
 }
 
 #[win32_derive::dllexport]

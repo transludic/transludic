@@ -1063,3 +1063,101 @@ fn raster_position() {
     glViewport(ctx, 0, 0, -1, 1);
     assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
 }
+
+/// 6.1.12 (piglit beginend-coverage's glPushAttrib(GL_COLOR_BUFFER_BIT)): glPopAttrib puts back
+/// only the pushed groups; the stack's depth and limits (table 6.29, at least 16).
+#[test]
+fn attrib_stack() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
+    const GL_CURRENT_BIT: u32 = 0x1;
+    const GL_ENABLE_BIT: u32 = 0x2000;
+    const GL_DEPTH_BUFFER_BIT: u32 = 0x100;
+    const GL_ALL_ATTRIB_BITS: u32 = 0xffff_ffff;
+    const GL_BLEND: u32 = 0x0be2;
+    const GL_DEPTH_TEST: u32 = 0x0b71;
+    const GL_LIGHTING: u32 = 0x0b50;
+    const GL_COLOR_CLEAR_VALUE: u32 = 0x0c22;
+    const GL_BLEND_SRC: u32 = 0x0be1;
+    const GL_DEPTH_FUNC: u32 = 0x0b74;
+    const GL_ATTRIB_STACK_DEPTH: u32 = 0x0bb0;
+    const GL_MAX_ATTRIB_STACK_DEPTH: u32 = 0x0d35;
+    let max = ints(ctx, GL_MAX_ATTRIB_STACK_DEPTH, 1)[0];
+    assert!(max >= 16);
+    glPopAttrib(ctx);
+    assert_eq!(glGetError(ctx), GL_STACK_UNDERFLOW);
+    // GL_COLOR_BUFFER_BIT: clear color and blend func come back; the current color doesn't.
+    glClearColor(ctx, 0.25, 0.5, 0.75, 1.);
+    glBlendFunc(ctx, 0x0302, 0x0303); // SRC_ALPHA, ONE_MINUS_SRC_ALPHA
+    glDepthFunc(ctx, 0x0203); // LEQUAL
+    glPushAttrib(ctx, GL_COLOR_BUFFER_BIT);
+    assert_eq!(ints(ctx, GL_ATTRIB_STACK_DEPTH, 1), [1]);
+    glClearColor(ctx, 1., 0., 0., 1.);
+    glBlendFunc(ctx, 1, 1);
+    glDepthFunc(ctx, 0x0207);
+    glColor3f(ctx, 0., 1., 0.);
+    glPopAttrib(ctx);
+    assert_eq!(floats(ctx, GL_COLOR_CLEAR_VALUE, 4), [0.25, 0.5, 0.75, 1.]);
+    assert_eq!(ints(ctx, GL_BLEND_SRC, 1), [0x0302]);
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [0x0207]); // not in the group
+    assert_eq!(color(ctx), [0., 1., 0., 1.]);
+    // The restored clear color clears.
+    glClear(ctx, GL_COLOR_BUFFER_BIT);
+    assert_eq!(center(), [64, 128, 191, 255]);
+    // GL_CURRENT_BIT and GL_DEPTH_BUFFER_BIT.
+    glPushAttrib(ctx, GL_CURRENT_BIT | GL_DEPTH_BUFFER_BIT);
+    glColor3f(ctx, 1., 0., 0.);
+    glDepthFunc(ctx, 0x0201);
+    glPopAttrib(ctx);
+    assert_eq!(color(ctx), [0., 1., 0., 1.]);
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [0x0207]);
+    // GL_ENABLE_BIT: every enable, GLES-backed or not.
+    glEnable(ctx, GL_BLEND);
+    glPushAttrib(ctx, GL_ENABLE_BIT);
+    glDisable(ctx, GL_BLEND);
+    glEnable(ctx, GL_DEPTH_TEST);
+    glEnable(ctx, GL_LIGHTING);
+    glPopAttrib(ctx);
+    assert_eq!(glIsEnabled(ctx, GL_BLEND), 1);
+    assert_eq!(glIsEnabled(ctx, GL_DEPTH_TEST), 0);
+    assert_eq!(glIsEnabled(ctx, GL_LIGHTING), 0);
+    // A full stack.
+    for _ in 0..max {
+        glPushAttrib(ctx, GL_ALL_ATTRIB_BITS);
+    }
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    glPushAttrib(ctx, GL_ALL_ATTRIB_BITS);
+    assert_eq!(glGetError(ctx), GL_STACK_OVERFLOW);
+    for _ in 0..max {
+        glPopAttrib(ctx);
+    }
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    assert_eq!(ints(ctx, GL_ATTRIB_STACK_DEPTH, 1), [0]);
+}
+
+/// 6.1.12: glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT) saves the arrays and their enables,
+/// GL_CLIENT_PIXEL_STORE_BIT the pixel-store state; an empty stack underflows.
+#[test]
+fn client_attrib_stack() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_VERTEX_ARRAY: u32 = 0x8074;
+    const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5;
+    glPopClientAttrib(ctx);
+    assert_eq!(glGetError(ctx), GL_STACK_UNDERFLOW);
+    glEnableClientState(ctx, GL_VERTEX_ARRAY);
+    glPixelStorei(ctx, GL_UNPACK_ALIGNMENT, 2);
+    glPushClientAttrib(ctx, 0x2); // GL_CLIENT_VERTEX_ARRAY_BIT
+    glDisableClientState(ctx, GL_VERTEX_ARRAY);
+    glPixelStorei(ctx, GL_UNPACK_ALIGNMENT, 8);
+    glPopClientAttrib(ctx);
+    assert_eq!(glIsEnabled(ctx, GL_VERTEX_ARRAY), 1);
+    assert_eq!(ints(ctx, GL_UNPACK_ALIGNMENT, 1), [8]);
+    glPushClientAttrib(ctx, 0x1); // GL_CLIENT_PIXEL_STORE_BIT
+    glPixelStorei(ctx, GL_UNPACK_ALIGNMENT, 1);
+    glDisableClientState(ctx, GL_VERTEX_ARRAY);
+    glPopClientAttrib(ctx);
+    assert_eq!(ints(ctx, GL_UNPACK_ALIGNMENT, 1), [8]);
+    assert_eq!(glIsEnabled(ctx, GL_VERTEX_ARRAY), 0);
+}

@@ -1554,32 +1554,38 @@ pub fn glNormalPointer(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
 
 #[win32_derive::dllexport]
 pub fn glPushAttrib(_ctx: &mut Context, a0: u32) {
+    if crate::gl::active() {
+        crate::faked::faked!(
+            "opengl32",
+            "attribute stack on the compatibility front: not saved"
+        );
+        return;
+    }
     if list::save(move |c| glPushAttrib(c, a0)) {
         return;
     }
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "attribute stack (glPushAttrib/glPopAttrib): state is not saved or restored (GL 1.1 spec 6.1.12)"
-    );
+    front::push_attrib(a0);
 }
 
 #[win32_derive::dllexport]
 pub fn glPopAttrib(_ctx: &mut Context) {
+    if crate::gl::active() {
+        crate::faked::faked!(
+            "opengl32",
+            "attribute stack on the compatibility front: not saved"
+        );
+        return;
+    }
     if list::save(move |c| glPopAttrib(c)) {
         return;
     }
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "attribute stack (glPushAttrib/glPopAttrib): state is not saved or restored (GL 1.1 spec 6.1.12)"
-    );
+    front::pop_attrib();
 }
 
 #[win32_derive::dllexport]
@@ -1587,11 +1593,14 @@ pub fn glPushClientAttrib(_ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "client attribute stack (glPushClientAttrib/glPopClientAttrib): arrays and pixel store not saved or restored"
-    );
+    if crate::gl::active() {
+        crate::faked::faked!(
+            "opengl32",
+            "client attribute stack on the compatibility front: not saved"
+        );
+        return;
+    }
+    front::push_client_attrib(a0);
 }
 
 #[win32_derive::dllexport]
@@ -1599,11 +1608,14 @@ pub fn glPopClientAttrib(_ctx: &mut Context) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "client attribute stack (glPushClientAttrib/glPopClientAttrib): arrays and pixel store not saved or restored"
-    );
+    if crate::gl::active() {
+        crate::faked::faked!(
+            "opengl32",
+            "client attribute stack on the compatibility front: not saved"
+        );
+        return;
+    }
+    front::pop_client_attrib();
 }
 
 // Mesa: main/stencil.c _mesa_StencilFunc (both faces)
