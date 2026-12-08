@@ -639,34 +639,23 @@ pub mod ID3DXEffect {
 
     /// HRESULT (REFIID riid; void **out)
     // Wine: dlls/d3dx9_36/effect.c d3dx_effect_QueryInterface: IUnknown and the build's own
-    // IID_ID3DXEffect; anything else E_NOINTERFACE. The other versions' IID_ID3DXEffect are
-    // refused as there; other IIDs are still answered with the effect (a "qi" fake, as before).
+    // IID_ID3DXEffect (AddRef, *out = this, S_OK); anything else E_NOINTERFACE with *out left
+    // as it is. The other versions' IID_ID3DXEffect are refused too. (Other IIDs used to be
+    // answered with the effect, a "qi" fake; no Blood Money run ever queried its effects.)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
+        note("ID3DXEffect::QueryInterface");
         let own = if super::super::sdk::version(&ctx.memory) == 26 {
             IID_ID3DXEFFECT_26
         } else {
             IID_ID3DXEFFECT_27
         };
-        let iid = crate::guest::bytes(&ctx.memory, riid, 16).map(<[u8]>::to_vec);
-        if let Some(g) = &iid
-            && g != &own
-            && g != &IID_IUNKNOWN
-            && [IID_ID3DXEFFECT_25, IID_ID3DXEFFECT_26, IID_ID3DXEFFECT_27]
-                .iter()
-                .any(|i| g == i)
-        {
-            note("ID3DXEffect::QueryInterface");
+        let ok = crate::guest::bytes(&ctx.memory, riid, 16)
+            .is_some_and(|g| g == own.as_slice() || g == IID_IUNKNOWN.as_slice());
+        if !ok {
+            log::warn!("ID3DXEffect::QueryInterface({riid:#x}): E_NOINTERFACE");
             return E_NOINTERFACE;
         }
-        crate::faked::qi_any(
-            &ctx.memory,
-            "d3dx9",
-            "ID3DXEffect",
-            riid,
-            &["ID3DXBaseEffect"],
-        );
-        note("ID3DXEffect::QueryInterface");
         ID3DXEffect::AddRef(ctx, this);
         ctx.memory.write::<u32>(out, this);
         S_OK

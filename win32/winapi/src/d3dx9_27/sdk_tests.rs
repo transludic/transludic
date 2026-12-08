@@ -128,6 +128,12 @@ fn query_interface_per_version() {
             assert_eq!(qi(c, unknown), 0);
             assert_eq!(qi(c, E::IID_ID3DXEFFECT_26), E_NOINTERFACE);
             assert_eq!(qi(c, E::IID_ID3DXEFFECT_25), E_NOINTERFACE);
+            // Any other IID too (IDirect3DDevice9, ID3DXBaseEffect): Wine's E_NOINTERFACE.
+            let device = guid("d0223b96-bf7a-43fd-92bd-a43b0d82b9eb");
+            assert_eq!(qi(c, device), E_NOINTERFACE);
+            assert_eq!(c.memory.read::<u32>(OUT), 0);
+            let base = guid("017c18ac-103f-4417-8c51-6bf6ef1e56be");
+            assert_eq!(qi(c, base), E_NOINTERFACE);
         },
     );
 }
