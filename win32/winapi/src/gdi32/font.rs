@@ -411,10 +411,12 @@ pub fn find_face(lf: &LogFont) -> (&'static Face, bool, bool) {
     // OUT_TT_ONLY_PRECIS: no bitmap faces (Wine: font.c font_SelectFont's can_use_bitmap and
     // can_select_face); the bitmap-only families then match as if unknown.
     let can_use_bitmap = lf.out_precision != OUT_TT_ONLY_PRECIS;
-    let family = move |name: &str| {
+    let faces = all_faces();
+    let family = |name: &str| {
         let name = name.to_string();
-        FACES
-            .iter()
+        faces
+            .clone()
+            .into_iter()
             .filter(move |f| eq_nocase(f.family, &name) && (can_use_bitmap || !is_bitmap(f)))
     };
     let named = family(name).next().is_some();
@@ -450,6 +452,163 @@ pub fn find_face(lf: &LogFont) -> (&'static Face, bool, bool) {
     let fake_bold = want_bold && best.weight < 550;
     let fake_italic = want_italic && !best.italic;
     (best, fake_bold, fake_italic)
+}
+
+// --- faces a program adds (AddFontResource) -------------------------------------------------
+
+/// A face AddFontResource(Ex) or AddFontMemResourceEx added: the Face (leaked: a program adds
+/// a handful, and a font realised from one may outlive its removal), its metrics read from
+/// the file, and the path it was added by (RemoveFontResource's key). Every one is
+/// enumerated: Wine ignores FR_PRIVATE and FR_NOT_ENUM for that.
+/// Wine: dlls/win32u/freetype.c freetype_add_font, AddFaceToList.
+struct AddedFace {
+    face: &'static Face,
+    metrics: Metrics,
+    path: String,
+}
+
+static ADDED: Mutex<Vec<AddedFace>> = Mutex::new(Vec::new());
+
+fn added() -> std::sync::MutexGuard<'static, Vec<AddedFace>> {
+    ADDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Every face fonts are matched against: ours, then those the program added.
+pub fn all_faces() -> Vec<&'static Face> {
+    FACES.iter().chain(added().iter().map(|a| a.face)).collect()
+}
+
+/// A name record's text (Windows platform, Unicode BMP), English (US) preferred. Wine:
+/// freetype.c get_face_name (the system language, then English).
+fn face_name(f: &ttf_parser::Face, id: u16) -> Option<String> {
+    let names: Vec<_> = f
+        .names()
+        .into_iter()
+        .filter(|n| n.name_id == id && n.is_unicode())
+        .collect();
+    names
+        .iter()
+        .find(|n| n.language_id == 0x409)
+        .or_else(|| names.first())
+        .and_then(|n| n.to_string())
+}
+
+/// A face's TrueType metrics, as FreeType reads them (head, hhea, OS/2), for faces outside
+/// METRICS. None without the tables.
+fn read_metrics(f: &ttf_parser::Face) -> Option<Metrics> {
+    let raw = f.raw_face();
+    let table = |t: &[u8; 4]| raw.table(ttf_parser::Tag::from_bytes(t));
+    let be = |t: &[u8], o: usize| -> Option<u16> {
+        let b = t.get(o..o.checked_add(2)?)?;
+        Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+    };
+    let s = |t: &[u8], o: usize| be(t, o).map(|v| v as i16 as i64);
+    let (head, hhea, os2) = (table(b"head")?, table(b"hhea")?, table(b"OS/2")?);
+    Some(Metrics {
+        upem: be(head, 18)? as i64,
+        win_ascent: be(os2, 74)? as i64,
+        win_descent: s(os2, 76)?.saturating_abs(),
+        hhea_ascent: s(hhea, 4)?,
+        hhea_descent: s(hhea, 6)?,
+        line_gap: s(hhea, 8)?,
+        avg_width: s(os2, 2)?,
+        x_min: s(head, 36)?,
+        x_max: s(head, 40)?,
+        first_char: be(os2, 64)? as u32,
+        last_char: be(os2, 66)? as u32,
+    })
+}
+
+/// A face's FF_* from OS/2's PANOSE, and whether it's fixed pitch. Wine: freetype.c
+/// freetype_set_outline_text_metrics (tmPitchAndFamily: "Yes TPMF_FIXED_PITCH is correct").
+fn pitch_and_family(f: &ttf_parser::Face) -> (bool, u8) {
+    let os2 = f.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2"));
+    let panose = |i: usize| {
+        os2.and_then(|t| t.get(32usize.saturating_add(i)).copied())
+            .unwrap_or(0)
+    };
+    let version = os2
+        .and_then(|t| Some(u16::from_be_bytes([*t.first()?, *t.get(1)?])))
+        .unwrap_or(0xffff);
+    const PAN_PROP_MONOSPACED: u8 = 9;
+    let variable = !f.is_monospaced() && (version == 0xffff || panose(3) != PAN_PROP_MONOSPACED);
+    let kind = match panose(0) {
+        3 => FF_SCRIPT,     // PAN_FAMILY_SCRIPT
+        4 => FF_DECORATIVE, // PAN_FAMILY_DECORATIVE
+        _ if !variable || panose(3) == PAN_PROP_MONOSPACED => FF_MODERN,
+        _ => match panose(1) {
+            2..=10 => FF_ROMAN,  // the cove, square, thin, bone, exaggerated, triangle serifs
+            11..=15 => FF_SWISS, // the sans serifs, flared and rounded
+            _ => FF_DONTCARE,
+        },
+    };
+    (!variable, kind)
+}
+
+/// Add the faces of the font file `data`, read from `path`; the number added (0: not a font
+/// we can read). A collection's first face only. Wine: freetype.c freetype_add_font,
+/// AddFontToList (every face of a collection; a .fon's bitmap faces).
+pub fn add_font_file(path: &str, data: Vec<u8>) -> u32 {
+    let Ok(f) = ttf_parser::Face::parse(&data, 0) else {
+        crate::faked::faked!(
+            "gdi32",
+            "AddFontResource of a file that isn't a TrueType/OpenType font (a .fon): not added"
+        );
+        return 0;
+    };
+    if ttf_parser::fonts_in_collection(&data).is_some_and(|n| n > 1) {
+        crate::faked::faked!(
+            "gdi32",
+            "AddFontResource of a font collection: its first face only"
+        );
+    }
+    // Wine keeps a family's name in WCHAR[LF_FACESIZE] (font.c create_family: lstrcpynW).
+    let family = face_name(&f, 1).map(|n| n.chars().take(31).collect::<String>());
+    let (Some(family), Some(metrics)) = (family, read_metrics(&f)) else {
+        log::warn!("gdi32: AddFontResource {path}: no family name or metrics");
+        return 0;
+    };
+    let (fixed, family_kind) = pitch_and_family(&f);
+    let symbol = f.tables().cmap.is_some_and(|c| {
+        c.subtables
+            .into_iter()
+            .any(|s| s.platform_id == ttf_parser::PlatformId::Windows && s.encoding_id == 0)
+    });
+    let mut list = added();
+    let file: &'static str = Box::leak(format!("<added {}>{path}", list.len()).into_boxed_str());
+    let face: &'static Face = Box::leak(Box::new(Face {
+        family: Box::leak(family.into_boxed_str()),
+        file,
+        weight: f.weight().to_number(),
+        italic: f.is_italic(),
+        fixed,
+        family_kind,
+        symbol,
+        wine: false,
+    }));
+    FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(file, Some(Arc::new(data)));
+    list.push(AddedFace {
+        face,
+        metrics,
+        path: path.to_string(),
+    });
+    1
+}
+
+/// Remove the faces added from `path` (compared without case); whether there were any.
+/// Wine: freetype.c remove_font_resource (remove_font). Fonts already realised from them keep
+/// their file.
+pub fn remove_font_file(path: &str) -> bool {
+    let mut list = added();
+    let before = list.len();
+    list.retain(|a| !a.path.eq_ignore_ascii_case(path));
+    list.len() != before
 }
 
 // --- font files ------------------------------------------------------------------------------
@@ -969,6 +1128,12 @@ pub fn metrics(face: &Face) -> Metrics {
         .iter()
         .find(|(f, _)| *f == face.file)
         .map(|(_, m)| *m)
+        .or_else(|| {
+            added()
+                .iter()
+                .find(|a| a.face.file == face.file)
+                .map(|a| a.metrics)
+        })
         .unwrap_or(Metrics {
             upem: 2048,
             ..Default::default()

@@ -1568,6 +1568,173 @@ pub fn GetCharacterPlacementA(
     character_placement(ctx, hdc, &text, lpResults, dwFlags, true)
 }
 
+// --- font resources --------------------------------------------------------------------------
+
+/// A NUL-terminated string's characters (A through code page 1252), at most MAX_PATH-ish.
+fn read_str(mem: &Memory, addr: u32, wide: bool) -> Option<String> {
+    if addr == 0 {
+        return None;
+    }
+    let chars = if wide {
+        read_w(mem, addr, 1024)
+    } else {
+        read_a(mem, addr, 1024)
+    };
+    Some(
+        chars
+            .into_iter()
+            .take_while(|&c| c != 0)
+            .map(|c| char::from_u32(c).unwrap_or('\u{fffd}'))
+            .collect(),
+    )
+}
+
+/// The files a font resource name may be: the name as a path, then for a bare file name
+/// C:\windows\Fonts\<name> (and the shared fonts directory) and C:\windows\system32\<name>.
+/// Wine: dlls/gdi32/text.c add_font_resource, dlls/win32u/font.c add_system_font_resource.
+fn font_resource_paths(name: &str) -> Vec<std::path::PathBuf> {
+    let mut paths = vec![crate::kernel32::resolve_path(name)];
+    if !name.contains('\\') {
+        paths.push(crate::kernel32::resolve_path(&format!(
+            "C:\\windows\\Fonts\\{name}"
+        )));
+        if let Some(dir) = std::env::var_os(font::FONTS_ENV) {
+            paths.push(std::path::Path::new(&dir).join(name));
+        }
+        paths.push(crate::kernel32::resolve_path(&format!(
+            "C:\\windows\\system32\\{name}"
+        )));
+    }
+    paths
+}
+
+/// Wine: dlls/gdi32/text.c AddFontResourceExW, dlls/win32u/font.c add_font_resource: the
+/// number of faces added, 0 when no file of that name is a font. The flags change nothing
+/// (FR_PRIVATE only keeps Wine's font cache out of it).
+fn add_font_resource(name: Option<String>) -> i32 {
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        return 0;
+    };
+    for path in font_resource_paths(&name) {
+        let Ok(data) = host::fs::read(&path) else {
+            continue;
+        };
+        let key = path.to_string_lossy();
+        let n = font::add_font_file(&key, data);
+        if n != 0 {
+            return n as i32;
+        }
+    }
+    0
+}
+
+/// Wine: dlls/gdi32/text.c RemoveFontResourceExW (the same names as add_font_resource).
+fn remove_font_resource(name: Option<String>) -> bool {
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    font_resource_paths(&name)
+        .iter()
+        .any(|p| font::remove_font_file(&p.to_string_lossy()))
+}
+
+static MEM_FONTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+// Wine: dlls/win32u/font.c NtGdiAddFontMemResourceEx: the bytes copied and their faces added;
+// a NULL pointer, a size of 0 or a NULL count is ERROR_INVALID_PARAMETER; no font, NULL. The
+// handle is only something unique (Wine's is the copy's address scrambled).
+#[win32_derive::dllexport]
+pub fn AddFontMemResourceEx(
+    ctx: &mut Context,
+    pFileView: u32,
+    cjSize: u32,
+    pvResrved: u32,
+    pNumFonts: u32,
+) -> u32 {
+    let _ = pvResrved;
+    if pFileView == 0 || cjSize == 0 || pNumFonts == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(data) = guest::bytes(&ctx.memory, pFileView, cjSize as usize).map(<[u8]>::to_vec)
+    else {
+        return 0;
+    };
+    let id = MEM_FONTS
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .saturating_add(1);
+    let n = font::add_font_file(&format!("<memory {id}>"), data);
+    if n == 0 {
+        return 0;
+    }
+    ctx.memory.write::<u32>(pNumFonts, n);
+    0x8765_0000 | (id & 0xffff)
+}
+
+// Wine: dlls/win32u/font.c NtGdiRemoveFontMemResourceEx is a stub returning TRUE; its faces
+// stay, as Wine's do.
+#[win32_derive::dllexport]
+pub fn RemoveFontMemResourceEx(_ctx: &mut Context, h: u32) -> bool {
+    let _ = h;
+    crate::faked::faked!(
+        "gdi32",
+        "RemoveFontMemResourceEx: the faces stay (Wine's is a stub too)"
+    );
+    true
+}
+
+// Wine: dlls/gdi32/text.c AddFontResourceExW
+#[win32_derive::dllexport]
+pub fn AddFontResourceExW(ctx: &mut Context, name: u32, fl: u32, res: u32) -> i32 {
+    let _ = (fl, res);
+    add_font_resource(read_str(&ctx.memory, name, true))
+}
+
+// Wine: dlls/gdi32/text.c AddFontResourceExA
+#[win32_derive::dllexport]
+pub fn AddFontResourceExA(ctx: &mut Context, name: u32, fl: u32, res: u32) -> i32 {
+    let _ = (fl, res);
+    add_font_resource(read_str(&ctx.memory, name, false))
+}
+
+// Wine: dlls/gdi32/text.c AddFontResourceW
+#[win32_derive::dllexport]
+pub fn AddFontResourceW(ctx: &mut Context, name: u32) -> i32 {
+    add_font_resource(read_str(&ctx.memory, name, true))
+}
+
+// Wine: dlls/gdi32/text.c AddFontResourceA
+#[win32_derive::dllexport]
+pub fn AddFontResourceA(ctx: &mut Context, name: u32) -> i32 {
+    add_font_resource(read_str(&ctx.memory, name, false))
+}
+
+// Wine: dlls/gdi32/text.c RemoveFontResourceExW
+#[win32_derive::dllexport]
+pub fn RemoveFontResourceExW(ctx: &mut Context, name: u32, fl: u32, pdv: u32) -> bool {
+    let _ = (fl, pdv);
+    remove_font_resource(read_str(&ctx.memory, name, true))
+}
+
+// Wine: dlls/gdi32/text.c RemoveFontResourceExA
+#[win32_derive::dllexport]
+pub fn RemoveFontResourceExA(ctx: &mut Context, name: u32, fl: u32, pdv: u32) -> bool {
+    let _ = (fl, pdv);
+    remove_font_resource(read_str(&ctx.memory, name, false))
+}
+
+// Wine: dlls/gdi32/text.c RemoveFontResourceW
+#[win32_derive::dllexport]
+pub fn RemoveFontResourceW(ctx: &mut Context, name: u32) -> bool {
+    remove_font_resource(read_str(&ctx.memory, name, true))
+}
+
+// Wine: dlls/gdi32/text.c RemoveFontResourceA
+#[win32_derive::dllexport]
+pub fn RemoveFontResourceA(ctx: &mut Context, name: u32) -> bool {
+    remove_font_resource(read_str(&ctx.memory, name, false))
+}
+
 // --- drawing ---------------------------------------------------------------------------------
 
 /// The palette entry nearest a color. Wine: dlls/win32u/dibdrv/primitives.c
@@ -2246,7 +2413,8 @@ struct EnumEntry {
 /// The families as Wine lists them: ours, and the replacement names over Liberation's
 /// (win32u/font.c's family tree, by name without case). Each with its faces.
 fn families() -> Vec<(String, Vec<&'static font::Face>)> {
-    let mut names: Vec<(String, &'static str)> = font::FACES
+    let faces = font::all_faces();
+    let mut names: Vec<(String, &'static str)> = faces
         .iter()
         .map(|f| (f.family.to_string(), f.family))
         .collect();
@@ -2262,13 +2430,41 @@ fn families() -> Vec<(String, Vec<&'static font::Face>)> {
     names
         .into_iter()
         .map(|(name, real)| {
-            let faces = font::FACES
+            let faces = faces
                 .iter()
+                .copied()
                 .filter(|f| f.family.eq_ignore_ascii_case(real))
                 .collect();
             (name, faces)
         })
         .collect()
+}
+
+/// Wine: dlls/win32u/mapping.c muldiv: a * b / c rounded half away from zero; -1 for a zero
+/// divisor or a result past an int.
+fn muldiv(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0 {
+        return -1;
+    }
+    let (a, c) = if c < 0 {
+        ((a as i64).saturating_neg(), (c as i64).saturating_neg())
+    } else {
+        (a as i64, c as i64)
+    };
+    let p = a.saturating_mul(b as i64);
+    let half = c >> 1;
+    let r = if (a < 0) == (b < 0) {
+        p.saturating_add(half)
+    } else {
+        p.saturating_sub(half)
+    }
+    .checked_div(c)
+    .unwrap_or(-1);
+    if r > 2147483647 || r < -2147483647 {
+        -1
+    } else {
+        r as i32
+    }
 }
 
 /// Wine: dlls/win32u/font.c get_face_enum_data (the metrics at the em square, the
@@ -2297,20 +2493,9 @@ fn enum_entry(
     let big = &r.tm;
     let cell_height = big.height;
     let mut tm = big.clone();
-    let ntm_height = (32i64)
-        .saturating_mul(cell_height as i64)
-        .checked_div(upem as i64)
-        .unwrap_or(0) as i32;
-    let scale = |v: i32| -> i32 {
-        if big.height == 0 {
-            0
-        } else {
-            (ntm_height as i64)
-                .saturating_mul(v as i64)
-                .checked_div(big.height as i64)
-                .unwrap_or(0) as i32
-        }
-    };
+    // Wine: SCALE_NTM and the height through muldiv, which rounds.
+    let ntm_height = muldiv(32, cell_height, upem);
+    let scale = |v: i32| -> i32 { muldiv(ntm_height, v, big.height) };
     tm.height = ntm_height;
     tm.ascent = scale(big.ascent);
     tm.descent = ntm_height.saturating_sub(tm.ascent);
@@ -3784,5 +3969,101 @@ mod tests {
         );
         assert_eq!(n_glyphs(&ctx), 9);
         assert_eq!(first(&ctx), [b'W', 0]);
+    }
+
+    /// Wine's gdi32 font.c test_AddFontMemResource (bad arguments are ERROR_INVALID_PARAMETER;
+    /// wine_test.ttf adds one face, enumerated as Wine does) and test_long_names
+    /// (AddFontResourceExA by path; the family's name is its first 31 characters;
+    /// RemoveFontResourceExA by the same path, once).
+    #[test]
+    fn font_resources_as_wine() {
+        let mut ctx = context();
+        font::use_wine_fonts();
+        let tests = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
+        );
+        for (ptr, size, count) in [(0, 0, 0), (0, 10, 0), (0, 0, OUT), (0, 10, OUT)] {
+            crate::kernel32::set_last_error(0xdead_beef);
+            assert_eq!(AddFontMemResourceEx(&mut ctx, ptr, size, 0, count), 0);
+            assert_eq!(
+                crate::kernel32::GetLastError(&mut ctx),
+                ERROR_INVALID_PARAMETER
+            );
+        }
+        let data = std::fs::read(format!("{tests}wine_test.ttf")).unwrap();
+        guest::write_bytes(&mut ctx.memory, BUF, &data);
+        ctx.memory.write::<u32>(OUT, 0xdead_beef);
+        crate::kernel32::set_last_error(0xdead_beef);
+        assert_eq!(
+            AddFontMemResourceEx(&mut ctx, BUF, 10, 0, OUT),
+            0,
+            "10 bytes aren't a font"
+        );
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 0xdead_beef);
+        assert_eq!(read_ints(&ctx.memory, OUT, 1)[0] as u32, 0xdead_beef);
+        let h = AddFontMemResourceEx(&mut ctx, BUF, data.len() as u32, 0, OUT);
+        assert_ne!(h, 0);
+        assert_eq!(read_ints(&ctx.memory, OUT, 1)[0], 1);
+        assert!(
+            families().iter().any(|(n, _)| n == "wine_test"),
+            "enumerated (todo_wine)"
+        );
+        let hdc = glyph_dc(&mut ctx, "wine_test", 20, 0, false);
+        assert_eq!(GetTextFaceA(&mut ctx, hdc, 32, OUT), 9);
+        assert_eq!(guest::bytes(&ctx.memory, OUT, 10).unwrap(), b"wine_test\0");
+        assert!(RemoveFontMemResourceEx(&mut ctx, h));
+
+        // A relative path, from the current directory (the crate's).
+        let path = b"..\\..\\..\\wine\\wine-12.0-rc1\\dlls\\gdi32\\tests\\wine_longname.ttf\0";
+        guest::write_bytes(&mut ctx.memory, STR, path);
+        assert_eq!(
+            AddFontResourceExA(&mut ctx, STR, 0x10 /* FR_PRIVATE */, 0),
+            1
+        );
+        let names: Vec<String> = families().into_iter().map(|(n, _)| n).collect();
+        assert!(
+            names.iter().any(|n| n == "wine_3_this_is_a_very_long_name"),
+            "{names:?}"
+        );
+        let hdc = glyph_dc(&mut ctx, "wine_3_this_is_a_very_long_name", 20, 0, false);
+        assert_eq!(GetTextFaceA(&mut ctx, hdc, 32, OUT), 31);
+        assert!(RemoveFontResourceExA(&mut ctx, STR, 0x10, 0));
+        assert!(!RemoveFontResourceExA(&mut ctx, STR, 0x10, 0));
+        assert!(!families().iter().any(|(n, _)| n.starts_with("wine_3")));
+        guest::write_bytes(&mut ctx.memory, STR, b"no_such_font.ttf\0");
+        assert_eq!(AddFontResourceA(&mut ctx, STR), 0);
+    }
+
+    /// Wine's gdi32 font.c test_text_metrics' NEWTEXTMETRIC checks: tmHeight is
+    /// MulDiv(32, ntmCellHeight, ntmSizeEM) and the rest MulDiv(tmHeight, value, cell height),
+    /// rounded (Arial: 2288 / 2048 at 32 is 36, not 35).
+    #[test]
+    fn enum_ntm_scaling_as_wine() {
+        font::use_wine_fonts();
+        let mul_div = |a: i64, b: i64, c: i64| ((a * b + c / 2) / c) as i32;
+        for family in ["Arial", "Marlett", "Tahoma"] {
+            let (_, faces) = families().into_iter().find(|(n, _)| n == family).unwrap();
+            let e = enum_entry(family, faces[0], None, 0, None);
+            let (cell, em) = (e.cell_height as i64, e.size_em as i64);
+            let height = mul_div(32, cell, em);
+            assert_eq!(e.tm.height, height, "{family} tmHeight");
+            let m = font::metrics(faces[0]);
+            assert_eq!(
+                e.tm.ave_char_width,
+                mul_div(height as i64, e.avg_width as i64, cell),
+                "{family} avg"
+            );
+            assert_eq!(
+                e.tm.ascent,
+                mul_div(height as i64, m.win_ascent, cell),
+                "{family} ascent"
+            );
+            assert_eq!(
+                e.tm.internal_leading,
+                mul_div(height as i64, cell - em, cell),
+                "{family} leading"
+            );
+        }
     }
 }
