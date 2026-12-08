@@ -335,6 +335,7 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
         let hi = port_in(ctx, port + 1, 8);
         return lo | hi << 8;
     }
+    crate::services::note_port(port, false);
     if stats::on() {
         match port {
             0x3da | 0x3ba => stats::count(Stat::Retrace),
@@ -401,6 +402,7 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
         return;
     }
     let v = value as u8;
+    crate::services::note_port(port, true);
     let mut st = state();
     match port {
         0x00..=0x0f | 0x80..=0x8f | 0xc0..=0xdf => st.sb.dma.out(port, v),

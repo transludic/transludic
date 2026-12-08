@@ -137,6 +137,7 @@ pub fn init_from_env() {
 /// A winapi call (every dllexport wrapper): this thread's slot notes it.
 #[inline]
 pub fn note_call(thread_id: u32, name: &'static str, ret: u32) {
+    crate::gil::held::note_ret(ret);
     let calls = CALLS.load(Ordering::Relaxed);
     if calls != CALLS_ON {
         if calls == CALLS_OFF {

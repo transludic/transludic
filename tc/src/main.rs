@@ -137,6 +137,10 @@ struct Args {
     /// (--exe is ignored; see tc/src/stubreport.rs)
     #[argh(option)]
     report_imports: Option<String>,
+    /// a DOS program: after discovery, write the DOS services its code uses (int functions,
+    /// ports, memory-mapped regions; see tc/src/dosreport.rs) to this JSON file and exit
+    #[argh(option)]
+    report_dos_services: Option<String>,
     /// with --report-imports: a run's call profile (THESEUS_CALL_PROFILE) to mark what ran
     #[argh(option)]
     import_profile: Option<String>,
@@ -362,6 +366,9 @@ fn run() -> anyhow::Result<()> {
         candidates,
     });
 
+    if let Some(out) = &args.report_dos_services {
+        return tc::dosreport::run(&state, out, &args.exe);
+    }
     tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
     tc::REPORT_INDIRECT.store(args.report_indirect, std::sync::atomic::Ordering::Relaxed);
     tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);

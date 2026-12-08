@@ -713,3 +713,44 @@ fn private_data() {
         assert_eq!(ctx.memory.read::<[u32; 4]>(data), [1, 2, 3, 4]);
     });
 }
+
+/// What the backends don't do is said (faked.rs), never silent: a depth bias (issue 235), a front
+/// buffer read-back (issue 236), an UpdateSurface sub-rectangle (issue 237).
+#[test]
+fn silent_ignores_are_flagged() {
+    in_own_process(
+        concat!(module_path!(), "::silent_ignores_are_flagged"),
+        || {
+            let mut ctx = context();
+            let hit = |what: &str| {
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|s| s.1 == "d3d9" && s.2.contains(what))
+            };
+            assert!(!hit("D3DRS_DEPTHBIAS"));
+            // The defaults (0) are what the backends draw with: not flagged.
+            assert_eq!(IDirect3DDevice9::SetRenderState(&mut ctx, 0, 195, 0), S_OK);
+            assert_eq!(IDirect3DDevice9::SetRenderState(&mut ctx, 0, 175, 0), S_OK);
+            assert!(!hit("DEPTHBIAS"));
+            assert_eq!(
+                IDirect3DDevice9::SetRenderState(&mut ctx, 0, 195, 1.0f32.to_bits()),
+                S_OK
+            );
+            assert!(hit("D3DRS_DEPTHBIAS"));
+            assert_eq!(
+                IDirect3DDevice9::SetRenderState(&mut ctx, 0, 175, 1.0f32.to_bits()),
+                S_OK
+            );
+            assert!(hit("D3DRS_SLOPESCALEDEPTHBIAS"));
+            assert!(!hit("GetFrontBufferData"));
+            IDirect3DDevice9::GetFrontBufferData(&mut ctx, 0, 0, 0);
+            assert!(hit("GetFrontBufferData"));
+            assert!(!hit("UpdateSurface"));
+            // Whole surfaces (NULL rect and point): nothing ignored.
+            IDirect3DDevice9::UpdateSurface(&mut ctx, 0, 0, 0, 0, 0);
+            assert!(!hit("UpdateSurface"));
+            IDirect3DDevice9::UpdateSurface(&mut ctx, 0, 0, 0x2000, 0, 0);
+            assert!(hit("UpdateSurface"));
+        },
+    );
+}

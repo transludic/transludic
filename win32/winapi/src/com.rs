@@ -22,6 +22,47 @@ macro_rules! __com_methods {
 #[doc(inline)]
 pub use __com_methods as com_methods;
 
+/// Whether objects of `dll` with these methods can be made: their vtable is built already (a
+/// translated exe's, set by generated code, or one made before), or each method has an address
+/// (a program translated whole whose layout opts in with "dynamic <dll>", or pe-interp's
+/// registration). Entry points that make objects of a DLL the program may not have opted in to
+/// (CoCreateInstance) check this first and refuse the class rather than reach `new_object`'s
+/// panic (issue 302).
+pub fn can_make(dll: &str, vtable: u32, methods: &[&str]) -> bool {
+    vtable != 0
+        || methods
+            .iter()
+            .all(|m| kernel32::lookup_export(dll, m).is_some())
+}
+
+/// REGDB_E_CLASSNOTREG: what CoCreateInstance returns for a class it can't make.
+pub const REGDB_E_CLASSNOTREG: u32 = 0x8004_0154;
+
+/// A new COM object of `dll`, or REGDB_E_CLASSNOTREG (counted as a faked class: "class's DLL
+/// not in this game's layout") when its methods have no addresses (see `can_make`).
+pub fn try_new_object(
+    ctx: &mut Context,
+    dll: &str,
+    vtable: &mut u32,
+    methods: &[&str],
+) -> Result<u32, u32> {
+    if !can_make(dll, *vtable, methods) {
+        let iface = methods
+            .first()
+            .and_then(|m| m.split("::").next())
+            .unwrap_or("?");
+        crate::faked::hit_dyn(
+            "class",
+            "com",
+            &format!(
+                "{dll} {iface}: class's DLL not in this game's layout (add \"dynamic {dll}\")"
+            ),
+        );
+        return Err(REGDB_E_CLASSNOTREG);
+    }
+    Ok(new_object(ctx, dll, vtable, methods))
+}
+
 /// A new COM object of `dll`: a pointer to the interface's vtable.
 ///
 /// A single translated exe gets its vtables from the translator (`VTABLE`, set by generated
@@ -29,6 +70,9 @@ pub use __com_methods as com_methods;
 /// method instead, registered as an export of `dll` (see DYNAMIC_EXPORTS; a program that only
 /// creates the objects through CoCreateInstance opts in with "dynamic <dll>"), and the vtable
 /// is built from those on first use.
+///
+/// Panics when a method has no address: callers are reached through the DLL's own exports or
+/// objects (so the layout has it); a path that isn't (CoCreateInstance) uses `try_new_object`.
 pub fn new_object(ctx: &mut Context, dll: &str, vtable: &mut u32, methods: &[&str]) -> u32 {
     if *vtable == 0 {
         let addr = kernel32::lock()

@@ -4,6 +4,7 @@ use crate::memory::Memory;
 
 mod codegen;
 pub mod com;
+pub mod dosreport;
 pub mod exe;
 mod gather;
 pub mod layout;

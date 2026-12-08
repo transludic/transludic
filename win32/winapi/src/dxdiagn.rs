@@ -145,7 +145,8 @@ pub fn create(ctx: &mut Context, riid: u32) -> Result<u32, u32> {
     if iid != IID_IUNKNOWN && iid != IID_IDXDIAGPROVIDER {
         return Err(E_NOINTERFACE);
     }
-    let obj = IDxDiagProvider::new(ctx);
+    // Without "dynamic dxdiagn" in a layout: REGDB_E_CLASSNOTREG, faked (issue 302).
+    let obj = IDxDiagProvider::try_new(ctx)?;
     state(|s| s.providers.insert(obj, false));
     Ok(obj)
 }
@@ -214,8 +215,8 @@ pub mod IDxDiagProvider {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+    pub fn try_new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },

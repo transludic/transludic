@@ -304,6 +304,7 @@ impl RmRegs {
 /// addresses through the segment registers, which the services read as `real` addresses.
 fn simulate_rm_int(ctx: &mut Context, n: u8, at: u32) {
     let rm = RmRegs::read(ctx, at);
+    crate::services::note_int(n, rm.eax as u16);
     let saved = (ctx.cpu.regs, ctx.cpu.flags);
     let r = &mut ctx.cpu.regs;
     r.eax = rm.eax;
