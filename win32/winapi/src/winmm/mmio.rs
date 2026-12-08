@@ -13,8 +13,12 @@ use zerocopy::FromBytes;
 use crate::{dllexport::win32flags, heap::Heap, kernel32};
 
 const MMSYSERR_NOERROR: u32 = 0;
-const MMIOERR_CANNOTOPEN: u32 = 258;
-const MMIOERR_CHUNKNOTFOUND: u32 = 261;
+// Wine: include/mmsystem.h (MMIOERR_BASE 256). This was 261 (MMIOERR_CANNOTREAD's value).
+const MMIOERR_CHUNKNOTFOUND: u32 = 265;
+const MMSYSERR_INVALPARAM: u32 = 11;
+/// What mmioClose, mmioAscend, mmioGetInfo, mmioSetInfo and mmioAdvance return for a handle that
+/// isn't open (Wine: dlls/winmm/mmio.c, MMIO_Get failing). Was MMIOERR_CANNOTOPEN.
+const MMSYSERR_INVALHANDLE: u32 = 5;
 
 /// mmioRead/mmioSeek report failure as -1.
 const MMIO_FAILURE: i32 = -1;
@@ -203,7 +207,7 @@ pub fn mmioClose(ctx: &mut Context, hmmio: u32, _wFlags: u32) -> u32 {
     let mut winmm = super::state();
     let mmio = winmm.mmio();
     let Some(file) = mmio.files.remove(&hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     if file.owned {
         mmio.heap().free(&mut ctx.memory, file.buffer);
@@ -244,69 +248,78 @@ pub fn mmioSeek(_ctx: &mut Context, hmmio: u32, lOffset: i32, iOrigin: i32) -> i
     file.pos as i32
 }
 
+// Wine: dlls/winmm/mmio.c mmioDescend: a NULL chunk is MMSYSERR_INVALPARAM; with a parent, the
+// position must be inside the parent's data (the search itself isn't bounded by it). Each chunk
+// header (ckid, cksize and the next dword as fccType) is read into *lpck as it is examined; a
+// short read is MMIOERR_CHUNKNOTFOUND, with the position put back. FINDCHUNK matches ckid (0: any
+// chunk), FINDRIFF and FINDLIST a RIFF or LIST chunk whose fccType is lpck's (0: any). The found
+// chunk's dwFlags is 0; the position is past the form type of a RIFF or LIST, else at the data,
+// and fccType 0.
 #[win32_derive::dllexport]
 pub fn mmioDescend(ctx: &mut Context, hmmio: u32, lpck: u32, lpckParent: u32, wFlags: MMIO) -> u32 {
-    let mut want = ctx.memory.read::<MMCKINFO>(lpck);
-    // A parent chunk bounds the search to its contents.
-    let parent_end = if lpckParent != 0 {
-        let parent = ctx.memory.read::<MMCKINFO>(lpckParent);
-        parent.dwDataOffset.saturating_add(parent.cksize) as usize
-    } else {
-        usize::MAX
-    };
+    if lpck == 0 {
+        return MMSYSERR_INVALPARAM;
+    }
+    let mut ck = ctx.memory.read::<MMCKINFO>(lpck);
+    let parent = (lpckParent != 0).then(|| ctx.memory.read::<MMCKINFO>(lpckParent));
 
     let mut winmm = super::state();
     let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMIOERR_CHUNKNOTFOUND;
     };
-
-    loop {
-        let header = file.pos;
-        if header + 8 > file.data.len() || header + 8 > parent_end {
+    let start = file.pos;
+    if let Some(parent) = parent {
+        let begin = parent.dwDataOffset as usize;
+        if start < begin || start >= begin.saturating_add(parent.cksize as usize) {
             return MMIOERR_CHUNKNOTFOUND;
         }
-        let ckid = file.read_u32(header).unwrap();
-        let cksize = file.read_u32(header + 4).unwrap();
-        // RIFF and LIST chunks start with a form type, and the API reports
-        // dwDataOffset pointing at it.
-        let body = header + 8;
-        let container = ckid == FOURCC_RIFF || ckid == FOURCC_LIST;
-        let fcc_type = if container {
-            file.read_u32(body).unwrap_or(0)
-        } else {
-            0
-        };
-
-        let matched = if wFlags.contains(MMIO::FINDRIFF) {
-            ckid == FOURCC_RIFF && fcc_type == want.fccType
-        } else if wFlags.contains(MMIO::FINDLIST) {
-            ckid == FOURCC_LIST && fcc_type == want.fccType
-        } else if wFlags.contains(MMIO::FINDCHUNK) {
-            ckid == want.ckid
-        } else {
-            true // just describe whatever chunk is here
-        };
-
-        if matched {
-            want.ckid = ckid;
-            want.cksize = cksize;
-            want.fccType = fcc_type;
-            want.dwDataOffset = body as u32;
-            // Descending leaves the file at the chunk's readable contents,
-            // which for a container is past the form type.
-            file.pos = if container { body + 4 } else { body };
-            ctx.memory.write(lpck, want);
-            return MMSYSERR_NOERROR;
-        }
-
-        // On to the next sibling; chunks are word-aligned.
-        let mut next = body + cksize as usize;
-        next += next % 2;
-        if next <= header || next >= file.data.len() || next >= parent_end {
-            return MMIOERR_CHUNKNOTFOUND;
-        }
-        file.pos = next;
     }
+    let (mut find_id, mut find_type) = (0, 0);
+    if wFlags.contains(MMIO::FINDCHUNK) {
+        find_id = ck.ckid;
+    }
+    if wFlags.contains(MMIO::FINDLIST) {
+        (find_id, find_type) = (FOURCC_LIST, ck.fccType);
+    }
+    if wFlags.contains(MMIO::FINDRIFF) {
+        (find_id, find_type) = (FOURCC_RIFF, ck.fccType);
+    }
+
+    let mut pos = start;
+    loop {
+        // mmioRead of three dwords into *lpck: what is there of them.
+        let Some(ckid) = file.read_u32(pos) else {
+            file.pos = start;
+            ctx.memory.write(lpck, ck);
+            return MMIOERR_CHUNKNOTFOUND;
+        };
+        ck.ckid = ckid;
+        let Some(cksize) = file.read_u32(pos + 4) else {
+            file.pos = start;
+            ctx.memory.write(lpck, ck);
+            return MMIOERR_CHUNKNOTFOUND;
+        };
+        ck.cksize = cksize;
+        if let Some(fcc) = file.read_u32(pos + 8) {
+            ck.fccType = fcc;
+        }
+        ck.dwDataOffset = (pos + 8) as u32;
+        if (find_id == 0 || find_id == ck.ckid) && (find_type == 0 || find_type == ck.fccType) {
+            break;
+        }
+        pos = (pos + 8).saturating_add((cksize as usize).saturating_add(1) & !1);
+    }
+    ck.dwFlags = 0;
+    file.pos = if ck.ckid == FOURCC_RIFF || ck.ckid == FOURCC_LIST {
+        ck.dwDataOffset as usize + 4
+    } else {
+        ck.fccType = 0;
+        ck.dwDataOffset as usize
+    };
+    // (mmioSeek past the end of the data clamps here: a chunk cut short reads as empty.)
+    file.pos = file.pos.min(file.data.len());
+    ctx.memory.write(lpck, ck);
+    MMSYSERR_NOERROR
 }
 
 #[win32_derive::dllexport]
@@ -316,7 +329,7 @@ pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32
     end += end % 2;
     let mut winmm = super::state();
     let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     file.pos = end.min(file.data.len());
     MMSYSERR_NOERROR
@@ -326,10 +339,10 @@ pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32
 #[win32_derive::dllexport]
 pub fn mmioGetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
     let Some((buffer, pos, len)) = ensure_buffer(ctx, hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let Ok(info) = <MMIOINFO>::mut_from_prefix(&mut ctx.memory[lpmmioinfo..]) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let info = info.0;
     // MMIO_DIRTY is for writing, which we don't support; report a plain
@@ -352,12 +365,12 @@ pub fn mmioGetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
 #[win32_derive::dllexport]
 pub fn mmioSetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
     let Ok((info, _)) = <MMIOINFO>::ref_from_prefix(&ctx.memory[lpmmioinfo..]) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let (next, buffer) = (info.pchNext, info.pchBuffer);
     let mut winmm = super::state();
     let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     file.pos = (next.saturating_sub(buffer) as usize).min(file.data.len());
     MMSYSERR_NOERROR
@@ -368,22 +381,22 @@ pub fn mmioSetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
 #[win32_derive::dllexport]
 pub fn mmioAdvance(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
     let Some((buffer, _, len)) = ensure_buffer(ctx, hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let Ok((info, _)) = <MMIOINFO>::ref_from_prefix(&ctx.memory[lpmmioinfo..]) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let pos = info.pchNext.saturating_sub(buffer).min(len);
     {
         let mut winmm = super::state();
         let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
-            return MMIOERR_CANNOTOPEN;
+            return MMSYSERR_INVALHANDLE;
         };
         file.pos = pos as usize;
     }
 
     let Ok(info) = <MMIOINFO>::mut_from_prefix(&mut ctx.memory[lpmmioinfo..]) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let info = info.0;
     info.pchNext = buffer + pos;
