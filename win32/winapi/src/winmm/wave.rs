@@ -183,8 +183,12 @@ fn thread_proc(
 
     loop {
         while stream.queued_bytes() < 8 << 10 {
-            // The device was reopened (a new sender): this stream is done.
-            let Ok(addr) = receiver.recv() else { return };
+            // The device was reopened (a new sender): this stream is done. The wait hands the
+            // turn over (crate::gil): holding it, the program could never write the block this
+            // waits for.
+            let Ok(addr) = crate::gil::blocking(|| receiver.recv()) else {
+                return;
+            };
             let header = <WAVEHDR>::ref_from_prefix(&ctx.memory[addr..]).unwrap().0;
             let buf = &ctx.memory[header.lpData..][..header.dwBufferLength as usize];
             if bits == 8 {
@@ -227,7 +231,8 @@ fn thread_proc(
             }
         }
 
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // (With the turn handed over, as Sleep does.)
+        crate::gil::sleep(50);
     }
 }
 
