@@ -529,6 +529,8 @@ fn guest_buffers_past_memory() {
     ));
     assert_eq!(k::GetCurrentDirectoryA(&mut ctx, 260, Ptr::new(TAIL)), 0);
     assert_eq!(k::GetTempPathA(&mut ctx, 260, TAIL), 0);
+    // A NULL buffer gets the size needed, as Wine's copy_filename_WtoA gives.
+    assert_eq!(k::GetTempPathA(&mut ctx, 260, 0), 9);
     ctx.memory.write::<u32>(0x2000, 64);
     assert!(!k::GetComputerNameA(
         &mut ctx,

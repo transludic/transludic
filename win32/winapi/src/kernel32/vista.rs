@@ -561,7 +561,7 @@ pub fn GetTempPathA(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32
     // buffer (NULL gets the size needed); the store isn't under __TRY, so a bad buffer faults
     // there: guest::bad_pointer (ERROR_NOACCESS), 0.
     if lpBuffer == 0 {
-        return s.len() as u32 + 1;
+        return (s.len() as u32).saturating_add(1);
     }
     if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer, s) {
         crate::guest::bad_pointer("GetTempPathA", lpBuffer);
