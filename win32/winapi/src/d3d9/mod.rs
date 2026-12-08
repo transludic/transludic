@@ -2222,6 +2222,7 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; HWND hFocusWindow; DWORD BehaviorFlags; D3DPRESENT_PARAMETERS* pPresentationParameters; struct IDirect3DDevice9** ppReturnedDeviceInterface)
+    // Wine: dlls/d3d9/directx.c d3d9_CreateDevice
     #[win32_derive::dllexport]
     pub fn CreateDevice(
         ctx: &mut Context,
