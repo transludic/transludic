@@ -81,6 +81,96 @@ fn mouse_messages_in_degenerate_windows() {
     );
 }
 
+/// A rebase (the pointer re-entered the game, the page came back) moves user32's cursor with no
+/// motion: a program that reads DirectInput's relative motion (Halo) sees only what the pointer
+/// moves after it, not the stale distance from where the pointer was last seen. Issue 324.
+#[test]
+fn rebase_is_no_motion() {
+    in_own_process(concat!(module_path!(), "::rebase_is_no_motion"), || {
+        let _ctx = context();
+        window(640, 480);
+        let mut queue = crate::user32::state().message_queue.borrow_mut();
+        let to = |x, y| host::Message::MouseTo { x, y, home: false };
+        queue.enqueue_message(to(100, 100));
+        queue.enqueue_message(to(110, 100));
+        let input = || {
+            crate::user32::state()
+                .input
+                .borrow_mut()
+                .mouse
+                .take_motion()
+        };
+        assert_eq!(input(), (10, 0), "a move of 10 is motion of 10");
+        // The pointer left and came back elsewhere: a rebase there, then a move of 5.
+        queue.enqueue_message(host::Message::MouseRebase { x: 400, y: 300 });
+        queue.enqueue_message(to(405, 300));
+        assert_eq!(input(), (5, 0), "only the move after the rebase is motion");
+        let mouse = &crate::user32::state().input.borrow().mouse;
+        assert_eq!((mouse.x, mouse.y), (405, 300), "user32's cursor follows");
+        queue.messages.clear();
+    });
+}
+
+/// What a DirectInput mouse reads (GetDeviceState's lX/lY: Mouse::take_state) for an unlocked
+/// pointer's moves (MouseTo without homing), in a program that draws no cursor of its own through
+/// WM_MOUSEMOVE (Halo): exactly the pointer's motion, lY 0 for a horizontal move. A homing MouseTo
+/// pins the cursor far up and left first: a large motion a 3D view turns by, which is why the page
+/// homes only for a click and takes a fresh reference (MouseRebase) otherwise. Issue 324.
+#[test]
+fn dinput_reads_unlocked_moves() {
+    in_own_process(
+        concat!(module_path!(), "::dinput_reads_unlocked_moves"),
+        || {
+            let _ctx = context();
+            window(640, 480);
+            crate::user32::state().input.borrow_mut().mouse.dinput = true;
+            let mut queue = crate::user32::state().message_queue.borrow_mut();
+            let read = || {
+                crate::user32::state()
+                    .input
+                    .borrow_mut()
+                    .mouse
+                    .take_state()
+                    .0
+            };
+            queue.enqueue_message(host::Message::MouseRebase { x: 320, y: 240 });
+            assert_eq!(read(), (0, 0), "a rebase is no motion");
+            for n in [1, 4, 8, 40] {
+                queue.enqueue_message(host::Message::MouseTo {
+                    x: 320 + n,
+                    y: 240,
+                    home: false,
+                });
+                assert_eq!(read(), (n, 0), "a move of {n} px right: lX {n}, lY 0");
+                queue.enqueue_message(host::Message::MouseTo {
+                    x: 320,
+                    y: 240,
+                    home: false,
+                });
+                assert_eq!(read(), (-n, 0), "and back");
+            }
+            queue.enqueue_message(host::Message::MouseTo {
+                x: 320,
+                y: 247,
+                home: false,
+            });
+            assert_eq!(read(), (0, 7), "a move of 7 px down: lX 0, lY 7");
+            // Homing: the first read is the far move up and left.
+            queue.enqueue_message(host::Message::MouseTo {
+                x: 328,
+                y: 247,
+                home: true,
+            });
+            let (hx, hy) = read();
+            assert!(
+                hx < -1000 && hy < -1000,
+                "a homing MouseTo reads as a large motion: {hx}, {hy}"
+            );
+            queue.messages.clear();
+        },
+    );
+}
+
 /// MoveWindow to a size of 0 or less keeps the window's size (as SetWindowPos does); any other
 /// size, 1x1 or huge, is taken.
 #[test]
@@ -185,14 +275,17 @@ fn dispatch_thread_message() {
 /// DC, released without a window to flush (it panicked unwrapping the missing window).
 #[test]
 fn desktop_dc_without_window() {
-    in_own_process(concat!(module_path!(), "::desktop_dc_without_window"), || {
-        use crate::user32::{GetDC, ReleaseDC};
-        let mut ctx = context();
-        let desktop = HWND::from_raw(crate::user32::DESKTOP_HWND);
-        let dc = GetDC(&mut ctx, desktop);
-        assert!(!dc.is_null());
-        assert_eq!(ReleaseDC(&mut ctx, desktop, dc), 1);
-    });
+    in_own_process(
+        concat!(module_path!(), "::desktop_dc_without_window"),
+        || {
+            use crate::user32::{GetDC, ReleaseDC};
+            let mut ctx = context();
+            let desktop = HWND::from_raw(crate::user32::DESKTOP_HWND);
+            let dc = GetDC(&mut ctx, desktop);
+            assert!(!dc.is_null());
+            assert_eq!(ReleaseDC(&mut ctx, desktop, dc), 1);
+        },
+    );
 }
 
 /// Host mouse motion at the i32 extremes: the motion beyond the window's edge is computed

@@ -549,6 +549,8 @@ pub fn poll_host(ctx: &mut Context) {
             }
             // A touch or a pointer without lock, at a frame pixel: motion from the last
             // position, except when homed (a finger landing), which must not turn the view.
+            // A fresh reference (the pointer entered, the page came back): no motion.
+            host::Message::MouseRebase { x, y } => st.hw.last_abs = Some((x, y)),
             host::Message::MouseTo { x, y, home } => {
                 if let Some((lx, ly)) = st.hw.last_abs.filter(|_| !home) {
                     st.mouse.motion(x - lx, y - ly);

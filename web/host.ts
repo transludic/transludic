@@ -127,7 +127,7 @@ class MessageQueue implements PadSink {
         this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), true);
         this.enqueue(e);
         // Moves while the button is held follow on from here (drags), never homing.
-        [this.following, this.followed] = [true, performance.now()];
+        this.following = true;
         return;
       }
       // A second finger on the game: Escape (the game's menu; skips cutscenes), for touch-only
@@ -259,11 +259,17 @@ class MessageQueue implements PadSink {
           this.touch(() => this.pointerTo(x, y, false), 0);
         } else {
           // A mouse or trackpad: the game's cursor follows the pointer exactly (a 3D view
-          // turns by as much as the pointer moves). It is re-found (homed) after other input
-          // or a pause, either of which may have moved it (a menu that opened, say).
-          const now = performance.now();
-          this.pointerTo(x, y, e.buttons === 0 && (!this.following || now - this.followed > 500));
-          [this.following, this.followed] = [true, now];
+          // turns by as much as the pointer moves). Where the pointer was before is stale once
+          // it (re)entered the game, the page got the focus back, the lock was released or other
+          // input came: the first move after any of those is a fresh reference
+          // (rebase), no motion, not the pointer's distance from where it was last seen (that
+          // threw Halo's view at the sky). Never a homing MouseTo: for a program that draws its
+          // cursor from DirectInput's motion (Halo) that is a far move up and left, which turned its
+          // view by 70-200 px at every move after a rest (a click still homes: pointerdown).
+          if (e.buttons === 0 && (this.fresh || !this.following)) this.rebase(x, y);
+          else this.pointerTo(x, y, false);
+          this.fresh = false;
+          this.following = true;
         }
         return;
       }
@@ -326,6 +332,10 @@ class MessageQueue implements PadSink {
       if (e.isPrimary) this.touch(() => this.enqueue(e), TOUCH_STEP_MS, e.type === "pointerup");
     };
     dom.onpointerup = other;
+    // The pointer (re)enters the game: where it was is stale (see rebase).
+    dom.onpointerenter = () => {
+      this.fresh = true;
+    };
     dom.onpointermove = other;
     dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e), true);
     dom.oncontextmenu = this.discard;
@@ -639,7 +649,15 @@ class MessageQueue implements PadSink {
   /** The game's cursor is where the last pointer move put it: only pointer moves came since
    * (mouseRelative; see enqueue). */
   private following = false;
-  private followed = 0;
+  /** The pointer's last position is stale (it entered the game, the page got the focus back, the
+   * lock changed): its next move is a rebase. True as the game starts. */
+  private fresh = true;
+  /** A fresh reference for the game's cursor at canvas pixel (x, y), with no motion
+   * (host::Message::MouseRebase: bit 1 of MouseTo's flags; a program from before it takes a plain
+   * MouseTo there, as before). */
+  private rebase(x: number, y: number) {
+    this.enqueue(new CustomEvent("pointerto", { detail: [x, y, 2] }));
+  }
   /** Relative motion, in steps of at most 32 pixels (few enough for a DirectInput buffer). */
   private relative(dx: number, dy: number) {
     const n = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 32));
@@ -703,6 +721,7 @@ class MessageQueue implements PadSink {
       if (!deactivated) return;
       deactivated = false;
       this.enqueue(new CustomEvent("activate"));
+      this.fresh = true;
     };
     window.addEventListener("focus", activate);
     document.addEventListener("visibilitychange", activate);
@@ -711,6 +730,7 @@ class MessageQueue implements PadSink {
     // Firefox also drops the lock on its own (seen at a Return, typing StarCraft's ID name), and an
     // Escape there cancelled the dialog; nor when the page lost focus or was hidden.
     document.addEventListener("pointerlockchange", () => {
+      this.fresh = true;
       if (document.pointerLockElement) return;
       const now = performance.now();
       if (now - this.lastEscape < 200) return;

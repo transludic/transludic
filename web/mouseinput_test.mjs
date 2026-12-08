@@ -10,7 +10,12 @@
 //   button acts there; never a plain position (code 4), which programs that re-centre the cursor and
 //   read motion from there (Deus Ex, Thief) took as the pointer's whole distance from the centre;
 // - the touch controls' look speed (touchLook, lookShape) changes nothing a mouse sends;
-// - the mouse speed is kept per program, and touch ignores it.
+// - the mouse speed is kept per program, and touch ignores it;
+// - the first move after the pointer enters the game or the lock is released is a fresh reference (a
+//   rebase, MouseTo flag 2), never a jump by the pointer's stale distance from where it was last seen;
+//   and a move never homes (flag 1: for a DirectInput program a far move up and left, which turned
+//   Halo's view by 70-200 px at every move after a rest), so an 8 px move after a rest is 8 px of
+//   horizontal motion (issue 324).
 // Run: third_party/node22/bin/node web/mouseinput_test.mjs (needs web/node_modules: vite's oxc
 // transform turns the TypeScript into JavaScript).
 import { transformWithOxc } from "vite";
@@ -64,7 +69,8 @@ Object.defineProperty(globalThis, "navigator", { value: { userAgent: "Mozilla/5.
 globalThis.addEventListener = () => {};
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 globalThis.devicePixelRatio = 1;
-globalThis.document = { pointerLockElement: null, addEventListener() {}, createElement: () => ({ style: {} }), hidden: false, hasFocus: () => true };
+const docListeners = {};
+globalThis.document = { pointerLockElement: null, addEventListener: (type, f) => (docListeners[type] ??= []).push(f), createElement: () => ({ style: {} }), hidden: false, hasFocus: () => true };
 globalThis.Element = class {};
 Element.prototype.requestPointerLock = function () {};
 
@@ -150,6 +156,7 @@ for (const [search, lockable] of [["", true], ["?nolock", false]]) {
               const codes = new Set(sent.map((m) => m[0]));
               if (codes.has(4)) throw new Error(`a plain position (code 4) went to the program: ${JSON.stringify(sent.find((m) => m[0] === 4))}`);
               eq([...codes], [8], "codes sent");
+              if (sent.some((m) => m[3] & 1)) throw new Error(`a move homed: ${JSON.stringify(sent.find((m) => m[3] & 1))}`);
               const last = sent[sent.length - 1];
               eq([last[1], last[2]], gamePixel(x, y), "the game's cursor ends under the pointer");
             }
@@ -202,6 +209,79 @@ for (const [search, lockable] of [["", true], ["?nolock", false]]) {
 {
   await load("?mousespeed=2");
   test("?mousespeed= overrides the setting", () => eq(speed.mouseSpeed(), 2, "speed"));
+}
+
+let drive, at;
+// The first move after entry or the lock's release: no jump. A model of the host's side
+// (user32 MessageQueue::cursor_to and rebase for a program reading DirectInput's relative motion, as
+// Halo does): a rebase moves the cursor with no motion, a MouseTo without homing by the distance, and a
+// homing MouseTo first pins the cursor far up and left.
+{
+  const mod = await load("");
+  drive = (sent, state) => {
+    for (const m of sent) {
+      if (m[0] !== 8) continue;
+      const [, x, y, flags] = m;
+      if (flags & 2) [state.x, state.y] = [x, y];
+      else if (flags & 1) { state.motion[1] += -4000 + y; [state.x, state.y] = [x, y]; }
+      else if (state.x !== undefined) { state.motion[0] += x - state.x; state.motion[1] += y - state.y; [state.x, state.y] = [x, y]; }
+      else [state.x, state.y] = [x, y];
+    }
+  };
+  at = (p, gx, gy, buttons = 0) => p.canvas.onpointermove(new PointerEvent("pointermove", { clientX: box.left + (gx + 0.5) * box.scale, clientY: box.top + (gy + 0.5) * box.scale, buttons }));
+  for (const [what, between] of [
+    ["the pointer re-enters the game elsewhere", (p) => p.canvas.onpointerenter?.(new PointerEvent("pointerenter"))],
+    ["the pointer lock was released", (p) => {
+      // (Not by Escape, as the page sees it: no Escape for the game to serialize here.)
+      p.q.listenKeys();
+      const hasFocus = document.hasFocus;
+      document.hasFocus = () => false;
+      for (const f of docListeners.pointerlockchange ?? []) f();
+      document.hasFocus = hasFocus;
+    }],
+  ]) {
+    await (async () => {
+      const p = page(mod, { scale: 2, locked: false, touchLook: false });
+      const state = { motion: [0, 0] };
+      // The game starts: the first move is a rebase.
+      at(p, 50, 50);
+      let first = p.sent();
+      test(`${what}: the game's first move is a rebase`, () => eq(first.map((m) => m[3]), [2], "MouseTo flags"));
+      drive(first, state);
+      at(p, 60, 50);
+      drive(p.sent(), state);
+      await between(p);
+      // The pointer comes back far away (it left the canvas, or was on the start screen), then moves 5.
+      at(p, 500, 400);
+      at(p, 505, 400);
+      const sent = p.sent();
+      drive(sent, state);
+      test(`${what}: no jump, only the pointer's own motion`, () => {
+        eq(sent.map((m) => m[3]), [2, 0], "MouseTo flags");
+        eq(state.motion, [15, 0], "motion the program sees");
+      });
+    })();
+  }
+}
+
+// A rest is not stale: the pointer's moves after it are motion as before, never a homing (HALO_MOUSE:
+// one 8 px move after each rest turned Halo's view by 70-200 px, up as well).
+{
+  const mod = await load("");
+  const p = page(mod, { scale: 2, locked: false, touchLook: false });
+  const state = { motion: [0, 0] };
+  at(p, 320, 240);
+  drive(p.sent(), state);
+  for (let i = 1; i <= 4; i++) {
+    await new Promise((ok) => setTimeout(ok, 600));
+    at(p, 320 + 4 * i, 240); // 8 CSS px at scale 2
+  }
+  const sent = p.sent();
+  drive(sent, state);
+  test("moves after rests: plain motion, no homing, no vertical", () => {
+    eq(sent.map((m) => m[3]), [0, 0, 0, 0], "MouseTo flags");
+    eq(state.motion, [16, 0], "motion the program sees");
+  });
 }
 
 if (failed) {

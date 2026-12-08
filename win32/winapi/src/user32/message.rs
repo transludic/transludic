@@ -288,6 +288,7 @@ impl MessageQueue {
     fn enqueue_message(&mut self, msg: host::Message) {
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
+            host::Message::MouseRebase { x, y } => return self.rebase(x, y),
             host::Message::MouseWheel(delta) => return self.wheel(delta),
             host::Message::Activate => {
                 let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else {
@@ -505,6 +506,32 @@ impl MessageQueue {
         }
     }
 
+    /// The pointer is at (x, y), and where it was before is stale (host::Message::MouseRebase):
+    /// a fresh reference for the MouseTo moves that follow, with no motion of its own.
+    /// - A program that draws its own cursor from WM_MOUSEMOVE distances (Mouse::drives_own):
+    ///   homed there, whose moves end where they started (no turn of a 3D view).
+    /// - Any other: user32's cursor is put there without a message or DirectInput motion. A
+    ///   cursor the program reads (GetCursorPos) is then there; one it draws from DirectInput's
+    ///   relative motion (Halo) stays where it was, and the moves that follow move it by as much
+    ///   as the pointer moves, instead of by the pointer's stale distance from where it was last
+    ///   seen (the start screen, before the lock), which threw Halo's view at the sky.
+    fn rebase(&mut self, x: i32, y: i32) {
+        if self.window.is_none() {
+            return;
+        }
+        let (w, h) = super::host_window_size().unwrap_or((640, 480));
+        let (x, y) = (
+            x.clamp(0, (w as i32 - 1).max(0)),
+            y.clamp(0, (h as i32 - 1).max(0)),
+        );
+        let mut input = state().input.borrow_mut();
+        if input.mouse.drives_own() {
+            drop(input);
+            return self.cursor_to(x, y, true);
+        }
+        input.mouse.rebase(x, y);
+    }
+
     /// The wheel turned (host::Message::MouseWheel): WM_MOUSEWHEEL, at the cursor.
     fn wheel(&mut self, delta: i32) {
         let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else {
@@ -531,7 +558,12 @@ impl MessageQueue {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
             MouseMove(mouse) => mouse_msg(WM::MOUSEMOVE, hwnd, &mouse),
-            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) | ViewScroll(..) | Activate => {
+            MouseMotion(..)
+            | MouseTo { .. }
+            | MouseRebase { .. }
+            | MouseWheel(..)
+            | ViewScroll(..)
+            | Activate => {
                 unreachable!("converted in enqueue_message")
             }
             KeyDown(key) => key_msg(hwnd, &key, true),
