@@ -1086,6 +1086,7 @@ pub mod IDirectInputDevice {
         _pvRef: u32,
         _dwEffType: u32,
     ) -> u32 {
+        crate::wine_noop!("dlls/dinput/device.c dinput_device_EnumEffects");
         if lpCallback == 0 {
             return DIERR_INVALIDPARAM;
         }
@@ -1096,6 +1097,7 @@ pub mod IDirectInputDevice {
     /// (ansi.c checks the A size): DIERR_DEVICENOTREG without force feedback.
     #[win32_derive::dllexport]
     pub fn GetEffectInfo(ctx: &mut Context, _this: u32, pdei: u32, _rguid: u32) -> u32 {
+        crate::wine_noop!("dlls/dinput/device.c dinput_device_GetEffectInfo");
         if pdei == 0 {
             return E_POINTER;
         }
@@ -1121,6 +1123,7 @@ pub mod IDirectInputDevice {
     /// feedback.
     #[win32_derive::dllexport]
     pub fn SendForceFeedbackCommand(_ctx: &mut Context, _this: u32, dwFlags: u32) -> u32 {
+        crate::wine_noop!("dlls/dinput/device.c dinput_device_SendForceFeedbackCommand");
         // DISFFC_RESET, STOPALL, PAUSE, CONTINUE, SETACTUATORSON, SETACTUATORSOFF.
         if ![0x01, 0x02, 0x04, 0x08, 0x10, 0x20].contains(&dwFlags) {
             return DIERR_INVALIDPARAM;
@@ -1138,6 +1141,7 @@ pub mod IDirectInputDevice {
         _pvRef: u32,
         fl: u32,
     ) -> u32 {
+        crate::wine_noop!("dlls/dinput/device.c dinput_device_EnumCreatedEffectObjects");
         if lpCallback == 0 || fl != 0 {
             return DIERR_INVALIDPARAM;
         }
