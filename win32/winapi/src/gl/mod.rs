@@ -1027,8 +1027,12 @@ impl Front {
             crate::guest::bad_pointer("glBufferSubData", data);
             return;
         };
-        for (d, s) in b.data.iter_mut().skip(offset as usize).zip(src) {
-            *d = *s;
+        // (offset..end is inside the buffer, checked above; equal lengths, so the loop is a
+        // memcpy.)
+        if let Some(dst) = b.data.get_mut(offset as usize..end) {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = *s;
+            }
         }
         b.dirty = Some(match b.dirty {
             Some((a, z)) => (a.min(offset), z.max(offset + size)),

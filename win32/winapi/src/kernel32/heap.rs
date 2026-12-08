@@ -334,6 +334,39 @@ mod tests {
         m
     }
 
+    /// GlobalAlloc as Wine's kernelbase/memory.c: HeapAlloc on the process heap, so a size it
+    /// can't give is NULL with ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c checks that error
+    /// for HeapAlloc's and GlobalAlloc's failures; it panicked); a fixed 0-byte block is 1
+    /// byte; GMEM_ZEROINIT zeroes the block. (A growing heap's big blocks near 4 GB: heap.rs
+    /// grows_by_segments.)
+    #[test]
+    fn global_alloc_full_heap_is_null() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::global_alloc_full_heap_is_null"),
+            || {
+                let mut ctx = crate::test_util::context();
+                kernel32::init_state(0, 0..0);
+                kernel32::lock().process_heap = Heap::new(0x9000, 0x2000);
+                for size in [0x4000, 0xffff_f000, u32::MAX] {
+                    kernel32::set_last_error(0);
+                    assert_eq!(GlobalAlloc(&mut ctx, GMEM::ZEROINIT, size), 0, "{size:#x}");
+                    assert_eq!(kernel32::last_error(), 8, "{size:#x}");
+                }
+                let z = GlobalAlloc(&mut ctx, GMEM::empty(), 0);
+                assert_ne!(z, 0);
+                assert_eq!(kernel32::lock().process_heap.size(&mut ctx.memory, z), 1);
+                let a = GlobalAlloc(&mut ctx, GMEM::empty(), 0x40);
+                assert!(crate::guest::fill(&mut ctx.memory, a, 0x40, 0x5a));
+                GlobalFree(&mut ctx, crate::Ptr::new(a));
+                let b = GlobalAlloc(&mut ctx, GMEM::ZEROINIT, 0x40);
+                assert!(
+                    crate::guest::bytes(&ctx.memory, b, 0x40)
+                        .is_some_and(|x| x.iter().all(|&v| v == 0))
+                );
+            },
+        );
+    }
+
     /// GlobalReAlloc: GMEM_MODIFY returns the handle and leaves the block (its size and
     /// contents) as it was; a null handle fails with ERROR_INVALID_HANDLE instead of reading the
     /// block header at address -4; GMEM_DISCARDABLE alone is ERROR_INVALID_PARAMETER.

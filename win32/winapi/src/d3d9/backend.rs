@@ -1966,9 +1966,10 @@ impl Backend {
                     // The bytes of vertices first..first+count of this stream.
                     let start = addr + first * stride;
                     let len = (count * stride.max(1)) as usize;
-                    // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitive and the UP draws don't
-                    // check the vertex range against the buffer (wined3d draws what is there).
-                    // A range past the guest memory (a StartVertex or count of the program's)
+                    // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitive doesn't check the
+                    // vertex range against the buffer (wined3d draws what is there); the UP
+                    // draws copy from the program's pointer, which faults past the memory. A
+                    // range past the guest memory (a StartVertex or count of the program's)
                     // skips the draw instead of slicing past the memory.
                     let Some(bytes) = crate::guest::bytes(&ctx.memory, start, len) else {
                         log::warn!(

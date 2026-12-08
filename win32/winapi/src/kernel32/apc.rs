@@ -209,4 +209,21 @@ mod tests {
             },
         );
     }
+
+    /// ReadFileEx as Wine's kernelbase/file.c: no OVERLAPPED is FALSE with
+    /// ERROR_INVALID_PARAMETER, before the handle is looked at (it read the offset at address 8).
+    #[test]
+    fn read_file_ex_needs_an_overlapped() {
+        let mut ctx = context();
+        crate::kernel32::set_last_error(0);
+        assert!(!ReadFileEx(
+            &mut ctx,
+            HANDLE::from_raw(0x1234),
+            0x2000,
+            16,
+            0,
+            0
+        ));
+        assert_eq!(crate::kernel32::last_error(), 87);
+    }
 }

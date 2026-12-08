@@ -1519,9 +1519,10 @@ impl Gpu {
                 None => None,
                 Some(a) => {
                     let n = if fan { d.count + 2 } else { verts };
-                    // Wine: d3d9_device_DrawIndexedPrimitive(UP) doesn't check the index range
-                    // (wined3d draws what is there); a range past the guest memory (a
-                    // StartIndex of the program's) skips the draw instead of slicing past it.
+                    // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive doesn't check
+                    // the index range (wined3d draws what is there), and the UP draw copies from
+                    // the program's pointer, faulting past the memory; a range past the guest
+                    // memory skips the draw instead of slicing past it.
                     let Some(bytes) =
                         crate::guest::bytes(&ctx.memory, a + start_index * isz, (n * isz) as usize)
                     else {

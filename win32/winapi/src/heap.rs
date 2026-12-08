@@ -178,7 +178,9 @@ impl Heap {
     /// the data 8-aligned), so that size() and shrink() read it the same way.
     fn alloc_big(&self, mem: &mut Memory, requested: u32) -> Option<u32> {
         let block = requested.checked_add(4 + SLACK)? & !SLACK;
-        let range_size = runtime::round_to_page(block.checked_add(4)?);
+        // (Rounded up with a checked add: round_to_page wrapped a request near 4 GB to a 0-byte
+        // range, handed out as a block.)
+        let range_size = block.checked_add(4)?.checked_add(0xfff)? & !0xfff;
         let start = match pool_take(range_size, mem) {
             Some(addr) => addr,
             None => {
@@ -702,6 +704,10 @@ mod tests {
         assert_eq!(heap.size(&mut mem, c), 0x10000);
         // No room: None, not a panic.
         assert!(heap.try_alloc(&mut mem, 0x40_0000).is_none());
+        // A big block near 4 GB: None (its range rounded to 0 bytes and was handed out).
+        for size in [0xffff_f000, 0xffff_fff0, u32::MAX] {
+            assert!(heap.try_alloc(&mut mem, size).is_none(), "{size:#x}");
+        }
     }
 
     /// A big block gets a range of its own; freed, the range serves another heap's big block or

@@ -240,4 +240,21 @@ mod tests {
         assert_eq!(ctx.cpu.regs.esp, STACK);
         assert_eq!(ctx.cpu.regs.eax, 1);
     }
+
+    /// VirtualQuery as Wine's ntdll/unix/virtual.c get_basic_memory_info: a buffer shorter than
+    /// MEMORY_BASIC_INFORMATION (28 bytes in 32-bit code) is 0 with ERROR_BAD_LENGTH
+    /// (STATUS_INFO_LENGTH_MISMATCH, ntdll/error.h); one running past the guest memory fails
+    /// with ERROR_NOACCESS instead of slicing past it; a whole one gets the 28 bytes.
+    #[test]
+    fn virtual_query_lengths() {
+        let mut ctx = context();
+        crate::kernel32::set_last_error(0);
+        assert_eq!(super::VirtualQuery(&mut ctx, 0x40_1234, 0x2000, 27), 0);
+        assert_eq!(crate::kernel32::last_error(), 24);
+        let end = ctx.memory.bytes.len() as u32;
+        assert_eq!(super::VirtualQuery(&mut ctx, 0x40_1234, end - 8, 28), 0);
+        assert_eq!(crate::kernel32::last_error(), 998);
+        assert_eq!(super::VirtualQuery(&mut ctx, 0x40_1234, 0x2000, 28), 28);
+        assert_eq!(ctx.memory.read::<u32>(0x2000), 0x40_1000); // BaseAddress
+    }
 }
