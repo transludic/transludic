@@ -353,6 +353,51 @@ mod dib_tests {
         );
     }
 
+    /// Wine's dlls/gdi32/tests/gdiobj.c test_gdi_objects (DeleteObject(NULL): FALSE, the last
+    /// error untouched) and NtGdiDeleteObjectApp's rules: a stock object stays (TRUE), a
+    /// deleted object is gone (GetObjectType 0, a second DeleteObject FALSE), one selected into
+    /// a DC is TRUE (its deletion deferred), a DC handle deletes the DC.
+    #[test]
+    fn delete_object_rules() {
+        crate::test_util::in_own_process(concat!(module_path!(), "::delete_object_rules"), || {
+            use crate::gdi32::{GetObjectType, GetStockObject, GetStockObjectArg, SelectObject};
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            let ctx = &mut ctx;
+            kernel32::mappings().set_limit(4 << 20);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x4_0000, 0x4_0000);
+            crate::kernel32::set_last_error(0);
+            assert!(!gdi32::DeleteObject(ctx, HGDIOBJ::null()));
+            assert_eq!(crate::kernel32::GetLastError(ctx), 0);
+
+            let stock = GetStockObject(ctx, Ok(GetStockObjectArg::BLACK_PEN));
+            assert!(gdi32::DeleteObject(ctx, stock));
+            assert_eq!(GetObjectType(ctx, stock), 1, "OBJ_PEN, still");
+
+            let brush = gdi32::CreateSolidBrush(ctx, COLORREF::from_rgb(1, 2, 3));
+            assert_eq!(GetObjectType(ctx, brush), 2); // OBJ_BRUSH
+            assert!(gdi32::DeleteObject(ctx, brush));
+            assert_eq!(GetObjectType(ctx, brush), 0);
+            assert!(!gdi32::DeleteObject(ctx, brush));
+
+            let bi = 0x1_0000;
+            header(ctx, bi, 1, 32, BI_RGB);
+            let dib = CreateDIBSection(ctx, HDC::null(), Ptr::new(bi), 0, Ptr::new(0x1_1000), 0, 0);
+            assert!(!dib.is_null());
+            let mem = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let old = SelectObject(ctx, mem, dib);
+            assert!(
+                gdi32::DeleteObject(ctx, dib),
+                "selected: deletion deferred, TRUE"
+            );
+            SelectObject(ctx, mem, old);
+            assert!(gdi32::DeleteObject(ctx, dib));
+            assert_eq!(GetObjectType(ctx, dib), 0);
+            assert!(gdi32::DeleteObject(ctx, mem), "a DC: deleted");
+            assert_eq!(GetObjectType(ctx, mem), 0);
+        });
+    }
+
     /// Wine's dlls/gdi32/tests/bitmap.c test_dib_formats (its CreateDIBSection checks, over a
     /// sample of its bpp/planes range: every compression and usage): a section is made only
     /// for a valid format (1/4/8/24 bpp BI_RGB, 16/32 bpp BI_RGB or BI_BITFIELDS), with planes

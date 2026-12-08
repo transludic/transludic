@@ -179,8 +179,76 @@ pub enum GetStockObjectArg {
     DC_PEN = 19,
 }
 
+/// The stock objects' handles (GetStockObject's): system objects, which DeleteObject keeps
+/// (Wine: dlls/win32u/gdiobj.c make_gdi_object_system).
+static STOCK: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn stock() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u32>> {
+    STOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Wine: dlls/win32u/gdiobj.c NtGdiDeleteObjectApp: an unknown handle is FALSE (no last error);
+/// a stock object is kept (TRUE); one selected into a DC is deleted when deselected (TRUE: here
+/// it is kept, faked); a DIB section's bits are released (dib.c dib_DeleteObject's
+/// NtFreeVirtualMemory). A DC handle is deleted as DeleteDC deletes it.
 #[win32_derive::dllexport]
-pub fn GetStockObject(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
+pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
+    if ho.is_null() {
+        return false;
+    }
+    if stock().contains(&ho.to_raw()) {
+        return true;
+    }
+    let mut state = gdi32::lock();
+    if state.objects.get(ho).is_none() {
+        if state.dcs.get(ho).is_some() {
+            drop(state);
+            return gdi32::DeleteDC(ctx, ho);
+        }
+        return false;
+    }
+    let selected = state
+        .dcs
+        .iter()
+        .any(|(_, dc)| dc.bitmap.0 == ho || dc.pen.0 == ho || dc.font == ho)
+        || SELECTED_PALETTES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|&(_, p)| p == ho);
+    if selected {
+        crate::faked::faked!(
+            "gdi32",
+            "DeleteObject of an object selected into a DC: kept, not deleted on deselection"
+        );
+        return true;
+    }
+    let dib_bits = match state.objects.remove(ho) {
+        Some(Object::Bitmap(b)) if b.dib && b.pixels != 0 => Some(b.pixels),
+        _ => None,
+    };
+    drop(state);
+    if let Some(bits) = dib_bits {
+        const MEM_RELEASE: u32 = 0x8000;
+        crate::kernel32::VirtualFree(ctx, crate::Ptr::new(bits), 0, MEM_RELEASE);
+    }
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn GetStockObject(ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
+    let h = stock_object(ctx, i);
+    if !h.is_null() {
+        stock().insert(h.to_raw());
+    }
+    h
+}
+
+// Wine: dlls/win32u/gdiobj.c GetStockObject (the objects init_gdi_objects makes).
+fn stock_object(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
     use GetStockObjectArg::*;
     // No such stock object: NULL, as Windows answers.
     let Ok(i) = i else {

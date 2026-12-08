@@ -4,11 +4,6 @@ use crate::{gdi32::HDC, stub};
 
 pub type HGDIOBJ = u32;
 
-#[win32_derive::dllexport(stub)]
-pub fn DeleteObject(_ctx: &mut Context, _ho: HGDIOBJ) -> bool {
-    stub!(true)
-}
-
 #[win32_derive::dllexport]
 pub fn GetSystemPaletteEntries(
     ctx: &mut Context,
