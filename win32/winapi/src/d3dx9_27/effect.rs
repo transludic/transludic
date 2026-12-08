@@ -690,6 +690,7 @@ pub mod ID3DXEffect {
     }
 
     /// ULONG ()
+    // Wine: dlls/d3dx9_36/effect.c d3dx_effect_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXEffect::Release");

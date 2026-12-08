@@ -66,6 +66,7 @@ pub mod ID3DXEffectPool {
     }
 
     /// ULONG ()
+    // Wine: dlls/d3dx9_36/effect.c d3dx_effect_pool_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXEffectPool::AddRef");
@@ -76,6 +77,7 @@ pub mod ID3DXEffectPool {
     }
 
     /// ULONG ()
+    // Wine: dlls/d3dx9_36/effect.c d3dx_effect_pool_Release
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXEffectPool::Release");

@@ -2320,6 +2320,7 @@ pub mod ID3DXMesh {
     }
 
     /// ULONG ()
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXMesh::AddRef");
@@ -2410,6 +2411,7 @@ pub mod ID3DXMesh {
     }
 
     /// DWORD ()
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_GetNumFaces
     #[win32_derive::dllexport]
     pub fn GetNumFaces(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXMesh::GetNumFaces");
@@ -2417,6 +2419,7 @@ pub mod ID3DXMesh {
     }
 
     /// DWORD ()
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_GetNumVertices
     #[win32_derive::dllexport]
     pub fn GetNumVertices(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXMesh::GetNumVertices");
@@ -2424,6 +2427,7 @@ pub mod ID3DXMesh {
     }
 
     /// DWORD ()
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_GetFVF
     #[win32_derive::dllexport]
     pub fn GetFVF(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXMesh::GetFVF");
@@ -2446,6 +2450,7 @@ pub mod ID3DXMesh {
     }
 
     /// DWORD ()
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_GetNumBytesPerVertex
     #[win32_derive::dllexport]
     pub fn GetNumBytesPerVertex(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXMesh::GetNumBytesPerVertex");
@@ -2453,6 +2458,7 @@ pub mod ID3DXMesh {
     }
 
     /// DWORD ()
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_GetOptions
     #[win32_derive::dllexport]
     pub fn GetOptions(_ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXMesh::GetOptions");
@@ -2460,6 +2466,7 @@ pub mod ID3DXMesh {
     }
 
     /// HRESULT (IDirect3DDevice9 **device)
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_GetDevice
     #[win32_derive::dllexport]
     pub fn GetDevice(ctx: &mut Context, this: u32, device: u32) -> u32 {
         note("ID3DXMesh::GetDevice");
@@ -2519,6 +2526,7 @@ pub mod ID3DXMesh {
     }
 
     /// HRESULT (IDirect3DVertexBuffer9 **vertex_buffer)
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_GetVertexBuffer
     #[win32_derive::dllexport]
     pub fn GetVertexBuffer(ctx: &mut Context, this: u32, vertex_buffer: u32) -> u32 {
         note("ID3DXMesh::GetVertexBuffer");
@@ -2534,6 +2542,7 @@ pub mod ID3DXMesh {
     }
 
     /// HRESULT (IDirect3DIndexBuffer9 **index_buffer)
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_GetIndexBuffer
     #[win32_derive::dllexport]
     pub fn GetIndexBuffer(ctx: &mut Context, this: u32, index_buffer: u32) -> u32 {
         note("ID3DXMesh::GetIndexBuffer");
@@ -2549,6 +2558,7 @@ pub mod ID3DXMesh {
     }
 
     /// HRESULT (DWORD flags; void **data)
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_LockVertexBuffer
     #[win32_derive::dllexport]
     pub fn LockVertexBuffer(ctx: &mut Context, this: u32, flags: u32, data: u32) -> u32 {
         note("ID3DXMesh::LockVertexBuffer");
@@ -2559,6 +2569,7 @@ pub mod ID3DXMesh {
     }
 
     /// HRESULT ()
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_UnlockVertexBuffer
     #[win32_derive::dllexport]
     pub fn UnlockVertexBuffer(ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXMesh::UnlockVertexBuffer");
@@ -2566,6 +2577,7 @@ pub mod ID3DXMesh {
     }
 
     /// HRESULT (DWORD flags; void **data)
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_LockIndexBuffer
     #[win32_derive::dllexport]
     pub fn LockIndexBuffer(ctx: &mut Context, this: u32, flags: u32, data: u32) -> u32 {
         note("ID3DXMesh::LockIndexBuffer");
@@ -2576,6 +2588,7 @@ pub mod ID3DXMesh {
     }
 
     /// HRESULT ()
+    // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_UnlockIndexBuffer
     #[win32_derive::dllexport]
     pub fn UnlockIndexBuffer(ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXMesh::UnlockIndexBuffer");
