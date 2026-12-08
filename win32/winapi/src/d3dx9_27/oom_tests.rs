@@ -68,8 +68,16 @@ fn bmp_rle8(w: u32, h: u32) -> Vec<u8> {
 /// w x h host vector either way.
 #[test]
 fn bmp_rle_huge() {
-    assert!(image::init(&bmp_rle8(0x4000_0001, 2), 0, false).is_err());
-    assert!(image::init(&bmp_rle8(0x7000, 0x7000), 0, false).is_err());
+    // Wine: bmpdecode.c UIntMult(width, 4) / UIntMult(bytesperrow, height) fail -> E_FAIL;
+    // malloc(datasize) of 3.2 GB in a 32-bit process -> E_OUTOFMEMORY.
+    assert_eq!(
+        image::init(&bmp_rle8(0x4000_0001, 2), 0, false).err(),
+        Some(image::E_FAIL)
+    );
+    assert_eq!(
+        image::init(&bmp_rle8(0x7000, 0x7000), 0, false).err(),
+        Some(E_OUTOFMEMORY)
+    );
 }
 
 /// A CTAB whose struct type lists itself as its member: D3DXERR_INVALIDDATA (None) after the
@@ -93,4 +101,27 @@ fn ctab_self_referential_struct() {
     put32(&mut c, 60, 64); // member info
     put32(&mut c, 68, 48); // the member's type: the struct itself
     assert!(parse_ctab_constants(&c).is_none());
+}
+
+/// A PNG whose IHDR is wider than libpng's PNG_USER_WIDTH_MAX (1,000,000): Wine's libpng refuses
+/// it in png_check_IHDR, so windowscodecs answers WINCODEC_ERR_UNKNOWNIMAGEFORMAT, before any row
+/// buffer of that width exists (the png crate would size its scratch row from it).
+#[test]
+fn png_too_wide() {
+    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend(0x1c00_0000u32.to_be_bytes());
+    ihdr.extend(1u32.to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]); // 8-bit RGBA, no interlace
+    v.extend(13u32.to_be_bytes());
+    v.extend(b"IHDR");
+    v.extend(&ihdr);
+    v.extend([0u8; 4]); // CRC (not checked: png_decode ignores checksums, as before)
+    v.extend(0u32.to_be_bytes());
+    v.extend(b"IEND");
+    v.extend([0u8; 4]);
+    assert_eq!(
+        image::init(&v, 0, false).err(),
+        Some(image::WINCODEC_ERR_UNKNOWNIMAGEFORMAT)
+    );
 }

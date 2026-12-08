@@ -22,9 +22,9 @@ use crate::faked::faked;
 
 pub(super) const D3DXERR_INVALIDDATA: u32 = 0x8876_0b59;
 const E_NOTIMPL: u32 = 0x8000_4001;
-const E_FAIL: u32 = 0x8000_4005;
+pub(super) const E_FAIL: u32 = 0x8000_4005;
 /// What Wine's PNG decoder answers for a file libpng refuses.
-const WINCODEC_ERR_UNKNOWNIMAGEFORMAT: u32 = 0x8898_2f07;
+pub(super) const WINCODEC_ERR_UNKNOWNIMAGEFORMAT: u32 = 0x8898_2f07;
 
 /// D3DXIMAGE_FILEFORMAT.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -924,8 +924,10 @@ fn dib_to_bmp(data: &[u8]) -> Option<Vec<u8>> {
 fn png_decode(data: &[u8]) -> Result<Wic, u32> {
     use png::{ColorType, Transformations};
     let err = |_| WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
-    // libpng has no allocation limit of its own (the png crate's default is 64 MiB): a 32-bit
-    // malloc's bound instead, with the output buffer sized by checked math below.
+    // Wine's libpng refuses an IHDR wider or taller than 1,000,000 (PNG_USER_WIDTH_MAX and
+    // PNG_USER_HEIGHT_MAX, checked below before any row buffer exists); past that, the png
+    // crate's own 64 MiB default would refuse images libpng decodes, so its limit is a 32-bit
+    // malloc's bound, with the output buffer sized by checked math below.
     let mut dec = png::Decoder::new_with_limits(
         data,
         png::Limits {
@@ -937,6 +939,13 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
     let mut reader = dec.read_info().map_err(err)?;
     let info = reader.info();
     let (width, height) = (info.width, info.height);
+    // Wine: libpng png_check_IHDR (pnglibconf.h PNG_USER_WIDTH_MAX / PNG_USER_HEIGHT_MAX
+    // 1000000) -> windowscodecs/libpng.c: WINCODEC_ERR_UNKNOWNIMAGEFORMAT. Before next_frame,
+    // whose scratch row buffer is sized by the width.
+    const PNG_USER_DIM_MAX: u32 = 1_000_000;
+    if width > PNG_USER_DIM_MAX || height > PNG_USER_DIM_MAX {
+        return Err(WINCODEC_ERR_UNKNOWNIMAGEFORMAT);
+    }
     let color = info.color_type;
     let depth = info.bit_depth as u32;
     let trns = info.trns.as_ref().map(|t| t.to_vec());

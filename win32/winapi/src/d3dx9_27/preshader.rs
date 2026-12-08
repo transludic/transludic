@@ -130,9 +130,6 @@ fn bytes_of(w: &[u32]) -> Vec<u8> {
     w.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-/// Wine's parse_ctab_constant_type (dlls/d3dx9_36/shader.c): `offset` is the default value's
-/// offset in the CTAB, advanced past each leaf as Wine does.
-#[allow(clippy::too_many_arguments)]
 /// How much of a CTAB's type tree parse_ctab_type may walk: a struct member may point back at
 /// its own type (or members nest 4096 wide, level after level), which Wine would recurse into
 /// until its stack ran out. Past either bound the table is D3DXERR_INVALIDDATA instead.
@@ -145,6 +142,9 @@ struct Budget {
 const MAX_CTAB_NODES: u32 = 65536;
 const MAX_CTAB_DEPTH: u32 = 64;
 
+/// Wine's parse_ctab_constant_type (dlls/d3dx9_36/shader.c): `offset` is the default value's
+/// offset in the CTAB, advanced past each leaf as Wine does.
+#[allow(clippy::too_many_arguments)]
 fn parse_ctab_type(
     budget: &mut Budget,
     ctab: &[u8],
@@ -312,6 +312,12 @@ pub fn parse_ctab_constants(ctab: &[u8]) -> Option<Vec<ConstDesc>> {
         c.reserved = reserved;
         out.push(c);
         if budget.exceeded {
+            // Wine would recurse until its stack ran out (a crash); refused instead.
+            crate::faked::faked!(
+                kind: "differs",
+                "d3dx9",
+                "a constant table's type tree past 65536 nodes or 64 levels (a self-referential struct): D3DXERR_INVALIDDATA where Wine's recursion overflows its stack"
+            );
             return None;
         }
     }
@@ -497,13 +503,30 @@ pub struct RegStore {
 }
 
 impl RegStore {
-    fn alloc(&mut self, t: usize) {
-        let n = off_of(t, self.sizes[t]) as usize;
-        if t == T_IMMED {
-            self.immed = vec![0.0; n];
-        } else {
-            self.tables[t] = vec![0; n];
+    /// A table sized by the bytecode's register numbers: Wine's calloc of
+    /// get_offset_reg(table, size) * component_size fails with E_OUTOFMEMORY, and so does this,
+    /// past a 32-bit malloc's bound or when the host can't provide it (no panic).
+    // Wine: dlls/d3dx9_36/preshader.c regstore_alloc_table
+    fn alloc(&mut self, t: usize) -> Result<(), Error> {
+        let n = off_of(t, self.sizes[t]);
+        let size = if t == T_IMMED { 8u64 } else { 4 };
+        let oom = || Error("out of memory for a preshader register table (E_OUTOFMEMORY)".into());
+        if u64::from(n).saturating_mul(size) > super::pixel::MAX_ALLOC {
+            return Err(oom());
         }
+        let n = n as usize;
+        if t == T_IMMED {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).map_err(|_| oom())?;
+            v.resize(n, 0.0);
+            self.immed = v;
+        } else if let Some(slot) = self.tables.get_mut(t) {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).map_err(|_| oom())?;
+            v.resize(n, 0);
+            *slot = v;
+        }
+        Ok(())
     }
 
     fn get(&self, t: usize, off: u32) -> f64 {
@@ -962,7 +985,7 @@ impl Effect {
             let s = &mut pres.regs.sizes[o.table];
             *s = (*s).max(reg_of(o.table, o.offset) + 1);
         }
-        pres.regs.alloc(T_IMMED);
+        pres.regs.alloc(T_IMMED)?;
         pres.regs.immed[..const_count].copy_from_slice(&dconst);
         Ok(pres)
     }
@@ -996,7 +1019,7 @@ impl Effect {
             eval.pres.regs.sizes = sizes;
         }
         for t in T_INPUT..T_COUNT {
-            eval.pres.regs.alloc(t);
+            eval.pres.regs.alloc(t)?;
         }
         eval.pres.regs.alloc_missing();
         Ok(Some(Box::new(eval)))

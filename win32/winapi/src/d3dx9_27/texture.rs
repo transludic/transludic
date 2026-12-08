@@ -2307,7 +2307,10 @@ pub fn D3DXCreateBuffer(ctx: &mut Context, NumBytes: u32, ppBuffer: u32) -> u32 
     let buf = super::ID3DXBuffer::new(ctx);
     super::lock().buffers.insert(buf, (1, mem, NumBytes));
     if !guest::write_bytes(&mut ctx.memory, ppBuffer, &buf.to_le_bytes()) {
+        // Wine's store through the pointer would fault: the buffer is released, not leaked.
         guest::bad_pointer("D3DXCreateBuffer", ppBuffer);
+        super::ID3DXBuffer::Release(ctx, buf);
+        return D3DERR_INVALIDCALL;
     }
     S_OK
 }
