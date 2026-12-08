@@ -519,36 +519,6 @@ pub fn GetProcessWorkingSetSize(
     true
 }
 
-#[win32_derive::dllexport]
-pub fn FormatMessageA(
-    _ctx: &mut Context,
-    _dwFlags: u32,
-    _lpSource: u32,
-    dwMessageId: u32,
-    _dwLanguageId: u32,
-    _lpBuffer: u32,
-    _nSize: u32,
-    _Arguments: u32,
-) -> u32 {
-    log::warn!("FormatMessageA({dwMessageId}): no message tables");
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn FormatMessageW(
-    _ctx: &mut Context,
-    _dwFlags: u32,
-    _lpSource: u32,
-    dwMessageId: u32,
-    _dwLanguageId: u32,
-    _lpBuffer: u32,
-    _nSize: u32,
-    _Arguments: u32,
-) -> u32 {
-    log::warn!("FormatMessageW({dwMessageId}): no message tables");
-    0
-}
-
 // ---- arithmetic, atoms, time conversion
 
 #[win32_derive::dllexport]
