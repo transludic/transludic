@@ -1531,6 +1531,7 @@ pub fn glDepthFunc(_ctx: &mut Context, f: u32) {
     change(|g| unsafe { g.r.gl.depth_func(f) });
 }
 
+// Mesa: main/depth.c _mesa_DepthMask (the flag kept for glGet GL_DEPTH_WRITEMASK)
 #[win32_derive::dllexport]
 pub fn glDepthMask(_ctx: &mut Context, m: u32) {
     if crate::gl::active() {
