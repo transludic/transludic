@@ -334,6 +334,7 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("ddraw", ddraw::IDirectDrawClipper::EXPORTS),
     ("ddraw", ddraw::IDirectDrawGammaControl::EXPORTS),
     ("ddraw", &["DirectDrawCreateClipper"]),
+    ("ddraw", &["GetSurfaceFromDC"]),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from

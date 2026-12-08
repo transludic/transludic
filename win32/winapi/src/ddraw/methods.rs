@@ -450,9 +450,15 @@ pub fn get_surface_from_dc(ctx: &mut Context, this: u32, hdc: u32, out: u32) -> 
     let Some(iface) = ddraw_iface_of(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
+    // Wine: dlls/ddraw/ddraw.c ddraw4_GetSurfaceFromDC hands out the surface's
+    // IDirectDrawSurface interface ("Tests say this is true"); ddraw7's its IDirectDrawSurface7.
+    let version = match iface {
+        DdIface::V7 => SurfIface::V7,
+        _ => SurfIface::V1,
+    };
     let found = crate::ddraw::ddraw::surface_with_dc(hdc)
         .and_then(|s| crate::ddraw::ddraw::surface_of(s))
-        .and_then(|(s, _)| surface_iface(ctx, &s, surface_version(iface).0));
+        .and_then(|(s, _)| surface_iface(ctx, &s, version));
     if let Some(a) = found {
         surface_addref(a);
     }

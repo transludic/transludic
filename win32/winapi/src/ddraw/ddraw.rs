@@ -575,6 +575,11 @@ pub fn create_surface_chain(
     if !desc.dwFlags.contains(DDSD::LPSURFACE) {
         desc.lPitch_dwLinearSize = pitch;
     }
+    // Wine: dlls/ddraw/surface.c ddraw_texture_init: every level's description has DDSD_PITCH
+    // (and not DDSD_LINEARSIZE) for an uncompressed format. Without it a DDSURFACEDESC
+    // (IDirectDrawSurface..3's Lock and GetSurfaceDesc, DDSD2_to_DDSD) carries no pitch.
+    desc.dwFlags.insert(DDSD::PITCH);
+    desc.dwFlags.remove(DDSD::LINEARSIZE);
     let is_primary = has(&desc, DDSCAPS::PRIMARYSURFACE);
     let back_count = if desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
         desc.dwBackBufferCount_dwDepth
@@ -1520,6 +1525,34 @@ pub fn class_create_clipper(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) 
     let hr = crate::ddraw::IDirectDrawClipper::QueryInterface(ctx, c, riid, ppv);
     crate::ddraw::IDirectDrawClipper::Release(ctx, c);
     hr as u32
+}
+
+/// ddraw.dll's GetSurfaceFromDC. Wine: dlls/ddraw/main.c GetSurfaceFromDC: a NULL `surface`
+/// is E_INVALIDARG; a NULL `device_dc` clears *surface, E_INVALIDARG; else the DirectDraw
+/// object's IDirectDraw4::GetSurfaceFromDC (the surface's IDirectDrawSurface interface) with
+/// *device_dc NULL (Wine's FIXME), or *surface and *device_dc NULL and DDERR_NOTFOUND.
+#[win32_derive::dllexport]
+pub fn GetSurfaceFromDC(ctx: &mut Context, dc: u32, surface: u32, device_dc: u32) -> DD {
+    if surface == 0 {
+        return DD::ERR_INVALIDPARAMS; // E_INVALIDARG
+    }
+    let put = |ctx: &mut Context, at: u32, v: u32| {
+        crate::guest::write_bytes(&mut ctx.memory, at, &v.to_le_bytes());
+    };
+    if device_dc == 0 {
+        put(ctx, surface, 0);
+        return DD::ERR_INVALIDPARAMS;
+    }
+    if let Some(dd4) = ddraw_iface(ctx, DdIface::V4) {
+        let hr = crate::ddraw::methods::get_surface_from_dc(ctx, dd4, dc, surface);
+        if hr == DD::OK {
+            put(ctx, device_dc, 0);
+            return DD::OK;
+        }
+    }
+    put(ctx, surface, 0);
+    put(ctx, device_dc, 0);
+    DD::ERR_NOTFOUND
 }
 
 /// Wine: dlls/ddraw/main.c DirectDrawCreateClipper (clipper.rs create_clipper).
