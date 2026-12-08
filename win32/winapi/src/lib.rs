@@ -231,7 +231,6 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("d3dx9_27", d3dx9_27::ID3DXEffect::EXPORTS),
     ("d3dx9_27", d3dx9_27::ID3DXEffectCompiler::EXPORTS),
     ("d3dx9_27", d3dx9_27::ID3DXBuffer::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXConstantTable::EXPORTS),
     ("dinput8", dinput8::IDirectInput8::EXPORTS),
     ("dinput8", dinput8::IDirectInputDevice8::EXPORTS),
     ("dsound8", dsound8::IDirectSound8::EXPORTS),
@@ -277,6 +276,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ),
     // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
     ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
+    // Appended last, so the builtins of every existing program keep their numbers: d3dx9_27's
+    // ID3DXConstantTable (D3DXGetShaderConstantTable).
+    ("d3dx9_27", d3dx9_27::ID3DXConstantTable::EXPORTS),
     // DirectPlay's and DirectPlayLobby's COM methods and class objects (dplayx.rs), last, so no
     // program's builtins renumber.
     ("dplayx", dplayx::IDirectPlay::EXPORTS),
