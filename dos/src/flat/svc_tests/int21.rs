@@ -422,3 +422,266 @@ fn int21_ed_f3_invalid() {
         }
     });
 }
+
+/// 02h and 06h (DL other than FFh) write DL to standard output, AL = the character (RBIL);
+/// 09h writes a '$'-terminated string at DS:EDX, AL = 24h.
+#[test]
+fn int21_02_06_09_output() {
+    run(|| {
+        let mut c = ctx();
+        vga::take_console();
+        c.cpu.regs.edx = b'H' as u32;
+        call(&mut c, 0x0200);
+        assert_eq!(c.cpu.regs.get_al(), b'H');
+        c.cpu.regs.edx = b'i' as u32;
+        call(&mut c, 0x0600);
+        assert_eq!(c.cpu.regs.get_al(), b'i');
+        c.memory.bytes[0x2000..0x2007].copy_from_slice(b" there$");
+        c.cpu.regs.edx = 0x2000;
+        call(&mut c, 0x0900);
+        assert_eq!(c.cpu.regs.get_al(), b'$');
+        assert_eq!(vga::take_console(), b"Hi there");
+    });
+}
+
+/// 06h with DL = FFh reads a key without waiting: ZF clear and AL the character, or ZF set
+/// (AL = 00h) if none; 0Bh: AL = FFh if a character waits, else 00h; 0Ch flushes the buffer
+/// and then runs function AL (here 06h).
+#[test]
+fn int21_06_0b_0c_input_status() {
+    run(|| {
+        let mut c = ctx();
+        call(&mut c, 0x0b00);
+        assert_eq!(c.cpu.regs.get_al(), 0);
+        c.cpu.regs.edx = 0xff;
+        call(&mut c, 0x0600);
+        assert!(zf(&c));
+        assert_eq!(c.cpu.regs.get_al(), 0);
+        state().bios_keys.extend([(0x1e, b'a'), (0x30, b'b')]);
+        call(&mut c, 0x0b00);
+        assert_eq!(c.cpu.regs.get_al(), 0xff);
+        c.cpu.regs.edx = 0xff;
+        call(&mut c, 0x0600);
+        assert!(!zf(&c));
+        assert_eq!(c.cpu.regs.get_al(), b'a');
+        // 0Ch: the waiting 'b' is flushed, so 06h finds nothing.
+        c.cpu.regs.edx = 0xff;
+        call(&mut c, 0x0c06);
+        assert!(zf(&c));
+        assert!(state().bios_keys.is_empty());
+    });
+}
+
+/// Drives and the DTA: 0Eh select drive (AL = the number of drive letters), 19h current
+/// drive (2 = C:), 1Ah set and 2Fh get the disk transfer area (ES:EBX); 36h free space (AX
+/// sectors per cluster, BX free clusters, CX bytes per sector, DX total clusters, free <=
+/// total); 2Bh/2Dh set date/time answer AL = 00h.
+#[test]
+fn int21_0e_19_1a_2f_36_2b_2d_drives() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.edx = 2;
+        call(&mut c, 0x0e00);
+        assert!(c.cpu.regs.get_al() >= 3);
+        call(&mut c, 0x1900);
+        assert_eq!(c.cpu.regs.get_al(), 2);
+        c.cpu.regs.edx = 0x5000;
+        call(&mut c, 0x1a00);
+        c.set_sreg(0, 0);
+        call(&mut c, 0x2f00);
+        assert_eq!((c.get_sreg(0), c.cpu.regs.ebx), (SEL_DATA, 0x5000));
+        c.cpu.regs.edx = 3;
+        call(&mut c, 0x3600);
+        let r = &c.cpu.regs;
+        assert!(r.get_ax() > 0 && r.get_cx() == 512 && r.get_bx() <= r.get_dx());
+        call(&mut c, 0x2b00);
+        assert_eq!(c.cpu.regs.get_al(), 0);
+        call(&mut c, 0x2d00);
+        assert_eq!(c.cpu.regs.get_al(), 0);
+    });
+}
+
+/// Directories (RBIL INT 21/AH=39h, 3Ah, 3Bh, 47h): make, change into (47h then gives the
+/// path without drive or leading backslash, upper case), change back, remove; removing one
+/// that isn't there fails (03h), as does changing into it.
+#[test]
+fn int21_39_3a_3b_47_directories() {
+    run(|| {
+        let dir = drive_c("dirs");
+        let mut c = ctx();
+        let path = |c: &mut Context, s: &str| {
+            put_str(c, 0x2000, s);
+            c.cpu.regs.edx = 0x2000;
+        };
+        path(&mut c, "SAVES");
+        call(&mut c, 0x3900);
+        assert!(!cf(&c));
+        assert!(dir.join("SAVES").is_dir());
+        path(&mut c, "saves");
+        call(&mut c, 0x3b00);
+        assert!(!cf(&c));
+        c.cpu.regs.esi = 0x3000;
+        c.cpu.regs.edx = 0;
+        call(&mut c, 0x4700);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.read_str(0x3000), "SAVES");
+        // A file made now lands in it.
+        let h = create(&mut c, "GAME.SAV");
+        assert!(close(&mut c, h));
+        assert!(dir.join("SAVES").join("GAME.SAV").exists());
+        path(&mut c, "\\");
+        call(&mut c, 0x3b00);
+        assert!(!cf(&c));
+        c.cpu.regs.esi = 0x3000;
+        call(&mut c, 0x4700);
+        assert_eq!(c.memory.read_str(0x3000), "");
+        path(&mut c, "NOPE");
+        call(&mut c, 0x3b00);
+        assert!(cf(&c));
+        assert_eq!(c.cpu.regs.get_ax(), 3);
+        std::fs::remove_file(dir.join("SAVES").join("GAME.SAV")).unwrap();
+        path(&mut c, "SAVES");
+        call(&mut c, 0x3a00);
+        assert!(!cf(&c));
+        assert!(!dir.join("SAVES").exists());
+        call(&mut c, 0x3a00);
+        assert!(cf(&c));
+    });
+}
+
+/// 43h 00h get attributes (RBIL INT 21/AX=4300h): CX 20h (archive) for a file, 10h for a
+/// directory; 02h if it isn't there. 56h rename (DS:EDX to ES:EDI); 57h 00h file date and
+/// time (CX time, DX date: a valid date); 68h commit.
+#[test]
+fn int21_43_56_57_68_file_info() {
+    run(|| {
+        let dir = drive_c("info");
+        let mut c = ctx();
+        let h = create(&mut c, "OLD.TXT");
+        std::fs::create_dir(dir.join("SUB")).unwrap();
+        put_str(&mut c, 0x2000, "OLD.TXT");
+        c.cpu.regs.edx = 0x2000;
+        call(&mut c, 0x4300);
+        assert!(!cf(&c));
+        assert_eq!(c.cpu.regs.get_cx(), 0x20);
+        put_str(&mut c, 0x2000, "sub");
+        call(&mut c, 0x4300);
+        assert_eq!(c.cpu.regs.get_cx(), 0x10);
+        put_str(&mut c, 0x2000, "NONE.TXT");
+        call(&mut c, 0x4300);
+        assert!(cf(&c));
+        assert_eq!(c.cpu.regs.get_ax(), 2);
+        c.cpu.regs.set_bx(h);
+        call(&mut c, 0x5700);
+        assert!(!cf(&c));
+        let date = c.cpu.regs.get_dx();
+        assert!((1..=12).contains(&(date >> 5 & 15)) && (1..=31).contains(&(date & 31)));
+        c.cpu.regs.set_bx(h);
+        call(&mut c, 0x6800);
+        assert!(!cf(&c));
+        assert!(close(&mut c, h));
+        put_str(&mut c, 0x2000, "OLD.TXT");
+        put_str(&mut c, 0x2100, "NEW.TXT");
+        c.cpu.regs.edx = 0x2000;
+        c.cpu.regs.edi = 0x2100;
+        call(&mut c, 0x5600);
+        assert!(!cf(&c));
+        assert!(dir.join("NEW.TXT").exists() && !dir.join("OLD.TXT").exists());
+    });
+}
+
+/// 4Eh find first, 4Fh find next (RBIL INT 21/AH=4Eh, 4Fh): each match of DS:EDX's pattern in
+/// the DTA (attribute at 15h, size at 1Ah, the name upper case at 1Eh), one per call, then
+/// 12h (no more files); directories only when CX asks for them (10h).
+#[test]
+fn int21_4e_4f_find() {
+    run(|| {
+        let dir = drive_c("find");
+        std::fs::write(dir.join("a.dat"), b"12345").unwrap();
+        std::fs::write(dir.join("B.DAT"), b"").unwrap();
+        std::fs::write(dir.join("c.txt"), b"").unwrap();
+        std::fs::create_dir(dir.join("D.DAT")).unwrap();
+        let mut c = ctx();
+        c.cpu.regs.edx = 0x5000;
+        call(&mut c, 0x1a00);
+        put_str(&mut c, 0x2000, "*.DAT");
+        c.cpu.regs.edx = 0x2000;
+        c.cpu.regs.ecx = 0;
+        call(&mut c, 0x4e00);
+        let mut found = Vec::new();
+        while !cf(&c) {
+            found.push((
+                c.memory.read_str(0x501e),
+                c.memory.read::<u8>(0x5015),
+                c.memory.read::<u32>(0x501a),
+            ));
+            call(&mut c, 0x4f00);
+        }
+        assert_eq!(c.cpu.regs.get_ax(), 0x12);
+        // DOS returns directory order, which isn't defined: compare as a set.
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("A.DAT".to_string(), 0x20, 5),
+                ("B.DAT".to_string(), 0x20, 0)
+            ]
+        );
+        c.cpu.regs.edx = 0x2000;
+        c.cpu.regs.ecx = 0x10;
+        call(&mut c, 0x4e00);
+        let mut n = 0;
+        while !cf(&c) {
+            n += 1;
+            call(&mut c, 0x4f00);
+        }
+        assert_eq!(n, 3, "with directories");
+    });
+}
+
+/// IOCTL 44h: 01h set device information (accepted), 08h removable media (AX = 1: fixed),
+/// 09h remote drive (DX bit 12 clear: local), 0Eh logical drive map (AL = 0: one letter).
+#[test]
+fn int21_44_01_08_09_0e_ioctl() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_bx(1);
+        c.cpu.regs.edx = 0x80d3;
+        call(&mut c, 0x4401);
+        assert!(!cf(&c));
+        c.cpu.regs.set_bl(3);
+        call(&mut c, 0x4408);
+        assert!(!cf(&c));
+        assert_eq!(c.cpu.regs.get_ax(), 1);
+        call(&mut c, 0x4409);
+        assert!(!cf(&c));
+        assert_eq!(c.cpu.regs.get_dx() & 0x1000, 0);
+        call(&mut c, 0x440e);
+        assert!(!cf(&c));
+        assert_eq!(c.cpu.regs.get_al(), 0);
+    });
+}
+
+/// Process functions: 4Bh exec fails (no other programs: CF set); 4Dh the child's return
+/// code (AX = 0); 51h and 62h the PSP (BX = DOS/4GW's PSP selector); 59h extended error
+/// information (AX = 0: none).
+#[test]
+fn int21_4b_4d_51_62_59_process() {
+    run(|| {
+        let mut c = ctx();
+        put_str(&mut c, 0x2000, "C:\\COMMAND.COM");
+        c.cpu.regs.edx = 0x2000;
+        call(&mut c, 0x4b00);
+        assert!(cf(&c));
+        call(&mut c, 0x4d00);
+        assert_eq!(c.cpu.regs.get_ax(), 0);
+        for ah in [0x51, 0x62] {
+            c.cpu.regs.ebx = 0;
+            call(&mut c, ah << 8);
+            assert_eq!(c.cpu.regs.get_bx(), SEL_PSP);
+        }
+        c.cpu.regs.ebx = 0;
+        call(&mut c, 0x5900);
+        assert_eq!(c.cpu.regs.get_ax(), 0);
+    });
+}

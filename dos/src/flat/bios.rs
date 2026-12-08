@@ -351,7 +351,20 @@ pub fn int16(ctx: &mut Context) {
             let flags = ctx.memory.read::<u8>(0x417);
             ctx.cpu.regs.set_al(flags);
         }
-        0x03 | 0x05 => {}
+        // Set the typematic rate: the host's key repeat stays (logged).
+        0x03 => super::info_once("int 16h 03h: typematic rate not applied (the host's)".into()),
+        // Store a keystroke (CH scan code, CL ASCII) in the buffer: AL = 00h, or 01h if full
+        // (RBIL INT 16/AH=05h; the BIOS buffer holds 15).
+        0x05 => {
+            let mut st = state();
+            if st.bios_keys.len() >= 15 {
+                ctx.cpu.regs.set_al(1);
+            } else {
+                st.bios_keys
+                    .push_back((ctx.cpu.regs.get_ch(), ctx.cpu.regs.get_cl()));
+                ctx.cpu.regs.set_al(0);
+            }
+        }
         _ => todo_once(format!("int 16h {ah:02x}h")),
     }
 }

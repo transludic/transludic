@@ -48,8 +48,13 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
     let al = ctx.cpu.regs.get_al();
     let edx = ctx.cpu.regs.edx;
     match ah {
-        // Character output.
-        0x02 => console(&[ctx.cpu.regs.get_dl()]),
+        // Character output; AL = the character (RBIL INT 21/AH=02h: "AL = last character
+        // output", despite the official documentation).
+        0x02 => {
+            let c = ctx.cpu.regs.get_dl();
+            console(&[c]);
+            ctx.cpu.regs.set_al(c);
+        }
         // Direct console I/O: dl = ff reads a key (ZF set if none).
         0x06 if ctx.cpu.regs.get_dl() == 0xff => match state().bios_keys.pop_front() {
             Some((_, ascii)) => {
@@ -61,7 +66,12 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 ctx.cpu.flags.insert(runtime::Flags::ZF);
             }
         },
-        0x06 => console(&[ctx.cpu.regs.get_dl()]),
+        // Direct console output (DL other than FFh): AL = the character (RBIL INT 21/AH=06h).
+        0x06 => {
+            let c = ctx.cpu.regs.get_dl();
+            console(&[c]);
+            ctx.cpu.regs.set_al(c);
+        }
         // Character input (waits); 01h echoes it to standard output (RBIL INT 21/AH=01h).
         0x01 | 0x07 | 0x08 => {
             let (_, ascii) = bios::wait_key(ctx);
@@ -113,7 +123,13 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ctx.cpu.regs.set_dl(d);
             ctx.cpu.regs.set_al(wd);
         }
-        0x2b | 0x2d => ctx.cpu.regs.set_al(0),
+        // Set date, set time: AL = 00h, accepted; the host's clock stays (logged).
+        0x2b | 0x2d => {
+            super::info_once(format!(
+                "int 21h {ah:02x}h: set date/time not applied (the host's clock)"
+            ));
+            ctx.cpu.regs.set_al(0);
+        }
         // Time.
         0x2c => {
             let (h, m, s, cs) = bios::time();

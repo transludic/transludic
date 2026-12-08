@@ -447,3 +447,83 @@ fn dispatch_vectors() {
         assert!(!cf(&c));
     });
 }
+
+/// int 16h 05h stores a keystroke (CH scan code, CL ASCII) for 00h to read (AL = 00h; 01h
+/// once the 15-key buffer is full); 03h (typematic rate) is accepted.
+#[test]
+fn int16_03_05_store_key() {
+    run(|| {
+        let mut c = ctx();
+        regs_ax(&mut c, 0x0500);
+        c.cpu.regs.set_cx(0x2c7a);
+        int16(&mut c);
+        assert_eq!(c.cpu.regs.get_al(), 0);
+        regs_ax(&mut c, 0x0000);
+        int16(&mut c);
+        assert_eq!(c.cpu.regs.get_ax(), 0x2c7a);
+        for _ in 0..15 {
+            regs_ax(&mut c, 0x0500);
+            int16(&mut c);
+            assert_eq!(c.cpu.regs.get_al(), 0);
+        }
+        regs_ax(&mut c, 0x0500);
+        int16(&mut c);
+        assert_eq!(c.cpu.regs.get_al(), 1, "full");
+        regs_ax(&mut c, 0x0305);
+        c.cpu.regs.set_bx(0);
+        int16(&mut c);
+    });
+}
+
+/// VBE 06h logical scan line (BX bytes, CX pixels, DX lines in video memory), 07h display
+/// start (BL 00h set CX:DX, 01h get it back), 09h palette data (BL 00h set CX entries from
+/// DX at ES:EDI as blue, green, red, 0; 01h get), 0Ah protected-mode interface: none (AX =
+/// 014Fh, callers fall back to int 10h).
+#[test]
+fn int10_4f_06_07_09_0a_vbe() {
+    run(|| {
+        let mut c = ctx();
+        regs_ax(&mut c, 0x4f02);
+        c.cpu.regs.set_bx(0x4101);
+        int10(&mut c);
+        assert_eq!(c.cpu.regs.get_ax(), 0x004f);
+        regs_ax(&mut c, 0x4f06);
+        c.cpu.regs.set_bl(1);
+        int10(&mut c);
+        assert_eq!(c.cpu.regs.get_ax(), 0x004f);
+        assert_eq!((c.cpu.regs.get_bx(), c.cpu.regs.get_cx()), (640, 640));
+        assert!(c.cpu.regs.get_dx() >= 480 * 2, "room for two pages");
+        regs_ax(&mut c, 0x4f07);
+        c.cpu.regs.set_bx(0x0000);
+        c.cpu.regs.set_cx(0);
+        c.cpu.regs.set_dx(480);
+        int10(&mut c);
+        assert_eq!(c.cpu.regs.get_ax(), 0x004f);
+        regs_ax(&mut c, 0x4f07);
+        c.cpu.regs.set_bx(0x0001);
+        c.cpu.regs.set_cx(99);
+        c.cpu.regs.set_dx(99);
+        int10(&mut c);
+        assert_eq!((c.cpu.regs.get_cx(), c.cpu.regs.get_dx()), (0, 480));
+        c.memory.bytes[0x2000..0x2008].copy_from_slice(&[3, 2, 1, 0, 30, 20, 10, 0]);
+        regs_ax(&mut c, 0x4f09);
+        c.cpu.regs.set_bx(0x0000);
+        c.cpu.regs.set_cx(2);
+        c.cpu.regs.set_dx(40);
+        c.cpu.regs.edi = 0x2000;
+        int10(&mut c);
+        assert_eq!(c.cpu.regs.get_ax(), 0x004f);
+        assert_eq!(state().vga.dac(40), [1, 2, 3]);
+        assert_eq!(state().vga.dac(41), [10, 20, 30]);
+        regs_ax(&mut c, 0x4f09);
+        c.cpu.regs.set_bx(0x0001);
+        c.cpu.regs.set_cx(1);
+        c.cpu.regs.set_dx(41);
+        c.cpu.regs.edi = 0x3000;
+        int10(&mut c);
+        assert_eq!(&c.memory.bytes[0x3000..0x3003], &[30, 20, 10]);
+        regs_ax(&mut c, 0x4f0a);
+        int10(&mut c);
+        assert_eq!(c.cpu.regs.get_ax(), 0x014f);
+    });
+}
