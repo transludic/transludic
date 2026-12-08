@@ -123,7 +123,10 @@ fn primary_present_due() {
 }
 
 /// Before SetDisplayMode, GetDisplayMode reports the mode a primary surface is made in
-/// (DEFAULT_MODE), not another one.
+/// (display_mode), not another one. The mode itself diverges from Wine's (the desktop's) on
+/// purpose and is logged as faked (issue 500), so no value is asserted here: only that the two
+/// agree, as Wine's primary and GetDisplayMode do (dlls/ddraw/surface.c ddraw_surface_create
+/// sizes a primary from wined3d_output_get_display_mode, as ddraw7_GetDisplayMode reports).
 #[test]
 fn display_mode_default_agrees() {
     in_own_process(
@@ -138,9 +141,8 @@ fn display_mode_default_agrees() {
                 ctx.memory.read::<u32>(desc + 12),
                 ctx.memory.read::<u32>(desc + 16),
             );
-            let (dw, dh, bpp) = DEFAULT_MODE;
+            let (dw, dh, bpp) = display_mode();
             assert_eq!((w, h, pitch), (dw, dh, dw * bpp / 8));
-            assert_eq!(display_mode(), DEFAULT_MODE);
         },
     );
 }

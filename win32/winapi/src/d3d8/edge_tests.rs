@@ -1052,8 +1052,10 @@ fn surfaces() {
 }
 
 /// CopyRects between system-memory surfaces: rects to points, rects to the origin, the whole
-/// surface; Wine's refusals (formats differ, depth stencil) and rectangles outside either.
-/// Wine: device.c d3d8_device_CopyRects; tests/device.c test_copy_rects... (surface_copy).
+/// surface; Wine's refusals (formats differ, depth stencil), and rectangles outside either
+/// surface, which copy nothing and still answer D3D_OK. Wine: dlls/d3d8/device.c
+/// d3d8_device_CopyRects (no Wine test calls it with rects outside a surface: the expected
+/// values are that function's: D3DERR_INVALIDCALL for the refusals, D3D_OK otherwise).
 #[test]
 fn copy_rects_between_surfaces() {
     in_own_process(
@@ -1121,14 +1123,26 @@ fn copy_rects_between_surfaces() {
                 bad
             );
             ctx.memory.write::<[i32; 2]>(A + 16, [7, 7]);
+            let before = px(&ctx, db, 7, 7);
             assert_eq!(
                 IDirect3DDevice8::CopyRects(&mut ctx, dev, src, A, 1, dst, A + 16),
-                bad
+                S_OK
+            );
+            assert_eq!(
+                px(&ctx, db, 7, 7),
+                before,
+                "outside the destination: nothing copied"
             );
             ctx.memory.write::<[i32; 4]>(A, [4, 4, 9, 5]);
+            let before = px(&ctx, db, 0, 0);
             assert_eq!(
                 IDirect3DDevice8::CopyRects(&mut ctx, dev, src, A, 1, dst, 0),
-                bad
+                S_OK
+            );
+            assert_eq!(
+                px(&ctx, db, 0, 0),
+                before,
+                "outside the source: nothing copied"
             );
             assert_eq!(
                 IDirect3DDevice8::GetDepthStencilSurface(&mut ctx, dev, OUT),

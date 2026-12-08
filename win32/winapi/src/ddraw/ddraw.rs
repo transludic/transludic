@@ -911,10 +911,15 @@ impl Surface {
         match self.pixels {
             Some(addr) => addr,
             None => {
-                let size = self.width * self.height * self.bytes_per_pixel;
+                let size = self
+                    .width
+                    .saturating_mul(self.height)
+                    .saturating_mul(self.bytes_per_pixel);
                 let addr = kernel32::lock().process_heap.alloc(mem, size);
                 // scribble on pixels so we can see it
-                mem[addr..][..size as usize].fill(0x8F);
+                if let Some(px) = crate::guest::bytes_mut(mem, addr, size as usize) {
+                    px.fill(0x8F);
+                }
                 self.pixels = Some(addr);
                 addr
             }
@@ -940,8 +945,11 @@ impl Surface {
         palette: &Option<Rc<RefCell<Palette>>>,
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
         let addr = self.pixels?;
-        let size = self.width * self.height * self.bytes_per_pixel;
-        let pixels = &mem[addr..][..size as usize];
+        let size = self
+            .width
+            .saturating_mul(self.height)
+            .saturating_mul(self.bytes_per_pixel);
+        let pixels = crate::guest::bytes(mem, addr, size as usize)?;
         Some(match self.bytes_per_pixel {
             1 => {
                 let palette = palette.as_ref()?;
@@ -1021,7 +1029,8 @@ impl Surface {
         {
             c.copy_from_slice(&[e.peRed, e.peGreen, e.peBlue, 0xff]);
         }
-        let pixels = &mem[addr..][..(self.width * self.height) as usize];
+        let pixels =
+            crate::guest::bytes(mem, addr, self.width.saturating_mul(self.height) as usize)?;
         Some(Frame::Indexed(pixels, colors))
     }
 

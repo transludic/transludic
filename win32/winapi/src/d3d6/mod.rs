@@ -361,9 +361,20 @@ static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
 /// two agree (GetDisplayMode said 1024x768x32 while the primary was 640x480x16).
 pub const DEFAULT_MODE: (u32, u32, u32) = (640, 480, 16);
 
-/// The display mode: the program's (SetDisplayMode), else DEFAULT_MODE.
+/// The display mode: the program's (SetDisplayMode), else DEFAULT_MODE. Wine reports the
+/// output's real mode before SetDisplayMode (dlls/ddraw/ddraw.c ddraw7_GetDisplayMode ->
+/// wined3d_output_get_display_mode: the desktop's, 32 bits here as gdi32's BITSPIXEL); this
+/// keeps 640x480x16 so a primary made before SetDisplayMode stays the size and depth the era's
+/// games expect: a divergence, logged as faked (issue 500).
 pub fn display_mode() -> (u32, u32, u32) {
-    lock().mode.unwrap_or(DEFAULT_MODE)
+    let mode = lock().mode;
+    mode.unwrap_or_else(|| {
+        crate::faked::faked!(
+            "ddraw",
+            "d3d6: before SetDisplayMode the display mode is 640x480x16, not the desktop's (Wine reports the desktop mode)"
+        );
+        DEFAULT_MODE
+    })
 }
 
 pub fn lock() -> LockedState<State> {
@@ -1014,7 +1025,11 @@ pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u
     if rect != 0 {
         let [l, t, _, b]: [i32; 4] = ctx.memory.read(rect);
         let bpp = d3d9::format_block(s.format).1;
-        bits += t.max(0) as u32 * pitch + l.max(0) as u32 * bpp;
+        // A guest RECT: wrapping, never an overflow panic (an out-of-surface rect gives an
+        // address past the pixels, as Wine's lock of one would).
+        bits = bits
+            .wrapping_add((t.max(0) as u32).wrapping_mul(pitch))
+            .wrapping_add((l.max(0) as u32).wrapping_mul(bpp));
         let y0 = (t.max(0) as u32).min(s.height);
         let y1 = (b.max(0) as u32).min(s.height);
         rows = Some((y0, y1));

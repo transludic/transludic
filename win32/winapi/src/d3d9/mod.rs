@@ -4833,11 +4833,14 @@ pub mod IDirect3DDevice9 {
                 Stride
             );
         }
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_stream_source: past
+        // WINED3D_MAX_STREAMS, D3DERR_INVALIDCALL, recording or not.
+        if StreamNumber as usize >= super::stateblock::STREAMS {
+            return D3DERR_INVALIDCALL;
+        }
         let s = (pStreamData, OffsetInBytes, Stride);
         let mut st = lock();
         let old = match st.recording.as_mut() {
-            // Wine: wined3d_stateblock_set_stream_source: past WINED3D_MAX_STREAMS,
-            // D3DERR_INVALIDCALL.
             Some(b) => match b.record_stream(StreamNumber, s) {
                 Some(old) => old,
                 None => return D3DERR_INVALIDCALL,
