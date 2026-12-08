@@ -17,5 +17,10 @@ wasm-bindgen = { workspace = true }
 js-sys = { workspace = true }
 web-sys = { workspace = true, features = ["Performance", "WorkerGlobalScope"] }
 
+[target.'cfg(target_family = "wasm")'.dev-dependencies]
+# host::random_bytes's test on the web's path (tests/random_wasm.rs; tools/test-infra.sh runs it
+# under node with wasm-bindgen-test-runner).
+wasm-bindgen-test = "0.3"
+
 [features]
 wasm_worker = []

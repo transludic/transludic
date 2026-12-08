@@ -410,6 +410,62 @@ pub fn host() -> &'static Host {
     &*HOST
 }
 
+/// Fill `buf` with random bytes from the platform's cryptographic source: natively the OS's
+/// (/dev/urandom), on the web the worker's crypto.getRandomValues (in 65536-byte calls, its
+/// limit, into a fresh unshared array: it refuses views of the shared wasm memory). False when
+/// there is no such source or it fails (`buf` is then unspecified). Called from the wasm
+/// glue, not through the page's message channel (web/host.ts), so no page changes.
+pub fn random_bytes(buf: &mut [u8]) -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        use wasm_bindgen::JsCast;
+        let global = js_sys::global();
+        let Ok(crypto) = js_sys::Reflect::get(&global, &"crypto".into()) else {
+            return false;
+        };
+        let Ok(get) = js_sys::Reflect::get(&crypto, &"getRandomValues".into()) else {
+            return false;
+        };
+        let Ok(get) = get.dyn_into::<js_sys::Function>() else {
+            return false;
+        };
+        for chunk in buf.chunks_mut(65536) {
+            let n = u32::try_from(chunk.len()).unwrap_or(65536);
+            let arr = js_sys::Uint8Array::new_with_length(n);
+            if get.call1(&crypto, &arr).is_err() {
+                return false;
+            }
+            arr.copy_to(chunk);
+        }
+        true
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(buf))
+            .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod random_tests {
+    /// Two draws differ and aren't all zero; an empty buffer is fine; a buffer larger than one
+    /// getRandomValues call (65536) is filled to its end.
+    #[test]
+    fn random_bytes() {
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        assert!(super::random_bytes(&mut a));
+        assert!(super::random_bytes(&mut b));
+        assert_ne!(a, b);
+        assert_ne!(a, [0; 32]);
+        assert!(super::random_bytes(&mut []));
+        let mut big = vec![0u8; 65536 * 2 + 100];
+        assert!(super::random_bytes(&mut big));
+        assert!(big.iter().rev().take(64).any(|&x| x != 0));
+    }
+}
+
 /// The wall clock: milliseconds since 1970-01-01 UTC, and the local time's offset from UTC in
 /// minutes (natively 0: local time is UTC there).
 pub fn wall_clock() -> (f64, i32) {
