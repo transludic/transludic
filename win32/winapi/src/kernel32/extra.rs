@@ -272,7 +272,9 @@ pub fn HeapValidate(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32, _lpMem: u32)
 
 #[win32_derive::dllexport]
 pub fn HeapCompact(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32) -> u32 {
-    0x10_0000
+    // Wine: dlls/kernelbase/memory.c HeapCompact (RtlCompactHeap): 0, the last error left
+    // alone (recorded under Wine: tools/wineprobe/kernel32_k32cov.c).
+    0
 }
 
 #[win32_derive::dllexport]
@@ -589,15 +591,34 @@ pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
     }
 }
 
+/// GetVersionExW. Wine: dlls/kernelbase/version.c GetVersionExW: dwOSVersionInfoSize must be
+/// sizeof(OSVERSIONINFOW) (276) or sizeof(OSVERSIONINFOEXW) (284), else FALSE with the last
+/// error left alone; the numbers are GetVersionExA's (misc.rs: NT 6.0), szCSDVersion empty;
+/// the EX fields: service pack 0.0, suite mask 0, VER_NT_WORKSTATION, wReserved untouched
+/// (recorded under Wine: tools/wineprobe/kernel32_k32cov.c).
 #[win32_derive::dllexport]
 pub fn GetVersionExW(ctx: &mut Context, lpVersionInformation: u32) -> bool {
-    // OSVERSIONINFOW: size, major, minor, build, platform, szCSDVersion[128]. Matches
-    // GetVersionExA (NT 6.0).
     let p = lpVersionInformation;
-    for (i, v) in [6u32, 0, 0, 2].iter().enumerate() {
-        ctx.memory.write::<u32>(p + 4 + 4 * i as u32, *v);
+    let Some(size) = Ptr::<u32>::new(p).read(&ctx.memory) else {
+        crate::guest::bad_pointer("GetVersionExW", p);
+        return false;
+    };
+    if size != 276 && size != 284 {
+        return false;
     }
-    ctx.memory.write::<u16>(p + 20, 0);
+    let mut out: Vec<u8> = [6u32, 0, 0, 2]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    out.extend([0u8; 256]); // szCSDVersion: empty
+    if size == 284 {
+        out.extend([0u8, 0, 0, 0, 0, 0]); // wServicePackMajor/Minor, wSuiteMask
+        out.push(1); // wProductType: VER_NT_WORKSTATION
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, p.wrapping_add(4), &out) {
+        crate::guest::bad_pointer("GetVersionExW", p);
+        return false;
+    }
     true
 }
 
@@ -836,8 +857,16 @@ pub fn OpenEventA(
     0
 }
 
+/// DisableThreadLibraryCalls. Wine: dlls/kernelbase/loader.c DisableThreadLibraryCalls
+/// (LdrDisableThreadCalloutsForDll): a module that isn't loaded (NULL included) is
+/// ERROR_MOD_NOT_FOUND; a loaded one is TRUE (winapi calls no DLL's thread notifications to
+/// begin with).
 #[win32_derive::dllexport]
-pub fn DisableThreadLibraryCalls(_ctx: &mut Context, _hLibModule: u32) -> bool {
+pub fn DisableThreadLibraryCalls(_ctx: &mut Context, hLibModule: u32) -> bool {
+    if hLibModule == 0 || !super::module_known(hLibModule) {
+        set_last_error(126); // ERROR_MOD_NOT_FOUND
+        return false;
+    }
     true
 }
 

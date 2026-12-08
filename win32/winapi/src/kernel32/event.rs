@@ -129,6 +129,7 @@ pub fn close(handle: HANDLE) -> bool {
             // Its name goes with it (a later object of that name is a new one).
             k.names.retain(|_, h| *h != handle);
             drop(k);
+            crate::kernel32::drop_file_locks(handle.to_raw());
             if let Some(addr) = shared {
                 crate::kernel32::shared_release(addr);
             }

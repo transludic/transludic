@@ -178,17 +178,27 @@ pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>
         crate::guest::bad_pointer("GetVersionExA", lpVersionInformation.addr);
         return false;
     };
-    if size < std::mem::size_of::<OSVERSIONINFO>() as u32 {
-        log::error!("GetVersionExA undersized buffer");
+    // Wine: sizeof(OSVERSIONINFOA) (148) or sizeof(OSVERSIONINFOEXA) (156) only, else
+    // ERROR_INSUFFICIENT_BUFFER.
+    if size != 148 && size != 156 {
+        super::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return false;
     }
 
-    let info = OSVERSIONINFO {
-        dwMajorVersion: 6, // ? pulled from debugger
-        dwPlatformId: 2,   /* VER_PLATFORM_WIN32_NT */
-        ..Default::default()
-    };
-    if lpVersionInformation.write(&mut ctx.memory, info).is_none() {
+    // Wine stores the fields after dwOSVersionInfoSize (it is left as the program set it):
+    // NT 6.0 (platform VER_PLATFORM_WIN32_NT), szCSDVersion empty, and for OSVERSIONINFOEXA
+    // service pack 0.0, suite mask 0, VER_NT_WORKSTATION.
+    let mut out: Vec<u8> = [6u32, 0, 0, 2]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    out.extend([0u8; 128]); // szCSDVersion
+    if size == 156 {
+        out.extend([0u8, 0, 0, 0, 0, 0]);
+        out.push(1); // wProductType
+    }
+    let at = lpVersionInformation.addr.wrapping_add(4);
+    if !crate::guest::write_bytes(&mut ctx.memory, at, &out) {
         crate::guest::bad_pointer("GetVersionExA", lpVersionInformation.addr);
         return false;
     }

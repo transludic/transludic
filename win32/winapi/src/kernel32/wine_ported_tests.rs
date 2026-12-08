@@ -1177,3 +1177,383 @@ fn output_debug_string() {
     OutputDebugStringW(&mut ctx, Ptr::new(0));
     assert_eq!(last_error(), 0xdeadbeef);
 }
+
+/// A fresh directory of the test's own (in the host's temporary directory), made the current
+/// one: relative Windows names resolve in it.
+fn own_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("winapi-k32cov-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_current_dir(&dir).unwrap();
+    dir
+}
+
+// ---- file.c test_CopyFileW (911-952)
+
+#[test]
+fn copy_file_w() {
+    in_own_process(concat!(module_path!(), "::copy_file_w"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        let dir = own_dir("copyw");
+        std::fs::write(dir.join("source"), b"").unwrap();
+        std::fs::write(dir.join("dest"), b"").unwrap();
+        put_w(&mut ctx, 0x2000, &w("source"));
+        put_w(&mut ctx, 0x2100, &w("dest"));
+        // 933-935 the destination exists: ERROR_FILE_EXISTS
+        assert!(!CopyFileW(
+            &mut ctx,
+            Ptr::new(0x2000),
+            Ptr::new(0x2100),
+            true
+        ));
+        assert_eq!(last_error(), 80);
+        // 937-941 overwriting: TRUE, ERROR_SUCCESS
+        set_last_error(0xdeadbeef);
+        assert!(CopyFileW(
+            &mut ctx,
+            Ptr::new(0x2000),
+            Ptr::new(0x2100),
+            false
+        ));
+        assert_eq!(last_error(), 0);
+        // test_CopyFileA, file.c:700-703: copying a file to itself is ERROR_SHARING_VIOLATION
+        put_a(&mut ctx, 0x2200, b"source\0");
+        assert!(!CopyFileA(
+            &mut ctx,
+            Ptr::new(0x2200),
+            Ptr::new(0x2200),
+            false
+        ));
+        assert_eq!(last_error(), 32);
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}
+
+// ---- file.c test_LockFile (2292-2352)
+
+#[test]
+fn lock_file() {
+    in_own_process(concat!(module_path!(), "::lock_file"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        let dir = own_dir("lock");
+        put_a(&mut ctx, 0x2000, b"lockfile\0");
+        let h = CreateFileA(
+            &mut ctx,
+            Ptr::new(0x2000),
+            0xc000_0000,
+            0,
+            Ptr::new(0),
+            Ok(CreationDisposition::CREATE_ALWAYS),
+            0,
+            0,
+        );
+        assert!(!h.is_invalid());
+        let h = h.to_raw();
+        let lock = |ctx: &mut runtime::Context, o, n| LockFile(ctx, h, o, 0, n, 0);
+        let unlock = |ctx: &mut runtime::Context, o, n| UnlockFile(ctx, h, o, 0, n, 0);
+        // 2333-2334
+        assert!(lock(&mut ctx, 0, 0));
+        assert!(unlock(&mut ctx, 0, 0));
+        // 2336-2340: a second unlock of 0,0 may succeed or not (limited_UnLockFile)
+        let _ = unlock(&mut ctx, 0, 0);
+        // 2342-2352
+        assert!(lock(&mut ctx, 10, 20));
+        assert!(!lock(&mut ctx, 12, 10)); // overlapping locks must fail
+        assert!(!lock(&mut ctx, 5, 6));
+        assert!(lock(&mut ctx, 5, 5)); // non-overlapping locks must succeed
+        assert!(!unlock(&mut ctx, 10, 10));
+        assert!(unlock(&mut ctx, 10, 20));
+        assert!(!unlock(&mut ctx, 10, 20));
+        assert!(unlock(&mut ctx, 5, 5));
+        // 2354-2355
+        assert!(lock(&mut ctx, 5, 5));
+        assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(h)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}
+
+// ---- functions Wine's own tests don't check: expected values recorded under Wine by
+// deusex-web tools/wineprobe/kernel32_k32cov.c (its header lists the output, quoted here).
+
+/// "cmdline same_ptr=1 matches_W=1 nonempty=1": GetCommandLineA is the same string each call,
+/// the ANSI form of GetCommandLineW's.
+#[test]
+fn get_command_line() {
+    in_own_process(concat!(module_path!(), "::get_command_line"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        // The process's command line, as init_process lays it out: ANSI and UTF-16 copies.
+        let cmd = "\"C:\\game\\demo.exe\" -window\0";
+        put_a(&mut ctx, 0x2000, cmd.as_bytes());
+        put_w(&mut ctx, 0x2400, &cmd.encode_utf16().collect::<Vec<_>>());
+        lock().command_line = crate::kernel32::CommandLine {
+            command_line_8: 0x2000,
+            command_line_16: 0x2400,
+        };
+        let (a, b) = (GetCommandLineA(&mut ctx), GetCommandLineA(&mut ctx));
+        assert_eq!(a, b);
+        let text = ctx.memory.read_str(a);
+        assert!(!text.is_empty());
+        let wptr = GetCommandLineW(&mut ctx);
+        let wide = ctx.memory.read_wstr(wptr).to_string_lossy();
+        assert_eq!(text, wide);
+    });
+}
+
+/// "SetHandleCount(17)=17 err=deadbeef (0)=0 (1000)=1000 (0xffffffff)=4294967295"
+#[test]
+fn set_handle_count() {
+    let mut ctx = context();
+    set_last_error(0xdeadbeef);
+    assert_eq!(SetHandleCount(&mut ctx, 17), 17);
+    assert_eq!(last_error(), 0xdeadbeef);
+    for n in [0, 1000, u32::MAX] {
+        assert_eq!(SetHandleCount(&mut ctx, n), n);
+    }
+}
+
+/// "GetLocalTime err=deadbeef", "local - FileTimeToLocalFileTime(utc) within 1s: 1",
+/// "LocalFileTimeToFileTime ret=1 err=deadbeef roundtrip=1",
+/// "LocalFileTimeToFileTime(0) ret=1 err=deadbeef out=430e234000 bias=480" (0 + bias minutes),
+/// "LocalFileTimeToFileTime(max) ret=1 err=deadbeef out=43:e233fff" (wrapping).
+#[test]
+fn local_time_and_file_times() {
+    let mut ctx = context();
+    let (utc, local, ft_utc, ft_local, conv, back) =
+        (0x2000, 0x2010, 0x2020, 0x2028, 0x2030, 0x2038);
+    GetSystemTime(&mut ctx, Ptr::new(utc));
+    set_last_error(0xdeadbeef);
+    GetLocalTime(&mut ctx, Ptr::new(local));
+    assert_eq!(last_error(), 0xdeadbeef);
+    assert!(SystemTimeToFileTime(&mut ctx, utc, ft_utc));
+    assert!(SystemTimeToFileTime(&mut ctx, local, ft_local));
+    assert!(FileTimeToLocalFileTime(
+        &mut ctx,
+        Ptr::new(ft_utc),
+        Ptr::new(conv)
+    ));
+    let d = ctx.memory.read::<u64>(ft_local) as i64 - ctx.memory.read::<u64>(conv) as i64;
+    assert!(d.abs() < 10_000_000, "{d}");
+    set_last_error(0xdeadbeef);
+    assert!(LocalFileTimeToFileTime(&mut ctx, conv, back));
+    assert_eq!(last_error(), 0xdeadbeef);
+    assert_eq!(ctx.memory.read::<u64>(back), ctx.memory.read::<u64>(ft_utc));
+    // Bias in minutes (UTC = local + bias): GetTimeZoneInformation's first field.
+    GetTimeZoneInformation(&mut ctx, Ptr::new(0x2100));
+    let bias = ctx.memory.read::<i32>(0x2100) as i64;
+    for (local_ft, want) in [
+        (0u64, (bias * 600_000_000) as u64),
+        (u64::MAX, u64::MAX.wrapping_add((bias * 600_000_000) as u64)),
+    ] {
+        ctx.memory.write::<u64>(0x2040, local_ft);
+        set_last_error(0xdeadbeef);
+        assert!(LocalFileTimeToFileTime(&mut ctx, 0x2040, 0x2048));
+        assert_eq!(last_error(), 0xdeadbeef);
+        assert_eq!(ctx.memory.read::<u64>(0x2048), want);
+    }
+}
+
+/// "DisableThreadLibraryCalls(exe)=1 ... (kernel32)=1 err=deadbeef ... (NULL)=0 err=7e
+/// ... (bogus)=0 err=7e"
+#[test]
+fn disable_thread_library_calls() {
+    in_own_process(
+        concat!(module_path!(), "::disable_thread_library_calls"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            lock().dlls.register_module("kernel32");
+            put_a(&mut ctx, 0x2000, b"kernel32.dll\0");
+            let k32 = GetModuleHandleA(&mut ctx, Ptr::new(0x2000));
+            assert!(k32 != 0);
+            set_last_error(0xdeadbeef);
+            assert!(DisableThreadLibraryCalls(&mut ctx, k32));
+            assert_eq!(last_error(), 0xdeadbeef);
+            for bad in [0, 0x1234_0000] {
+                set_last_error(0xdeadbeef);
+                assert!(!DisableThreadLibraryCalls(&mut ctx, bad));
+                assert_eq!(last_error(), 126);
+            }
+        },
+    );
+}
+
+/// "HeapCompact(process)=0 err=deadbeef", "HeapCompact(new growable)=0 err=deadbeef"
+#[test]
+fn heap_compact() {
+    in_own_process(concat!(module_path!(), "::heap_compact"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        let heap = GetProcessHeap(&mut ctx);
+        set_last_error(0xdeadbeef);
+        assert_eq!(HeapCompact(&mut ctx, heap, 0), 0);
+        assert_eq!(last_error(), 0xdeadbeef);
+    });
+}
+
+/// "GetPriorityClass(self)=20 err=deadbeef", "GetPriorityClass(bogus)=0 err=6",
+/// "SetPriorityClass(self, HIGH)=1 err=deadbeef now=80", "SetPriorityClass(self, bad)=0
+/// err=57", "SetPriorityClass(bogus)=0 err=6"
+#[test]
+fn priority_class() {
+    in_own_process(concat!(module_path!(), "::priority_class"), || {
+        let mut ctx = context();
+        let me = GetCurrentProcess(&mut ctx);
+        set_last_error(0xdeadbeef);
+        assert_eq!(GetPriorityClass(&mut ctx, me), 0x20);
+        assert_eq!(last_error(), 0xdeadbeef);
+        assert_eq!(GetPriorityClass(&mut ctx, 0x1234), 0);
+        assert_eq!(last_error(), 6);
+        set_last_error(0xdeadbeef);
+        assert!(SetPriorityClass(&mut ctx, me, 0x80));
+        assert_eq!(last_error(), 0xdeadbeef);
+        assert_eq!(GetPriorityClass(&mut ctx, me), 0x80);
+        assert!(!SetPriorityClass(&mut ctx, me, 0x12345));
+        assert_eq!(last_error(), 0x57);
+        assert!(SetPriorityClass(&mut ctx, me, 0x20));
+        assert!(!SetPriorityClass(&mut ctx, 0x1234, 0x20));
+        assert_eq!(last_error(), 6);
+    });
+}
+
+/// "IsDebuggerPresent=0 err=deadbeef"
+#[test]
+fn is_debugger_present() {
+    let mut ctx = context();
+    set_last_error(0xdeadbeef);
+    assert!(!IsDebuggerPresent(&mut ctx));
+    assert_eq!(last_error(), 0xdeadbeef);
+}
+
+/// "GetVersionExW ret=1 err=deadbeef same_as_A=1 ... csd0=0 platform=2",
+/// "GetVersionExW(size-1) ret=0 err=deadbeef", "GetVersionExW(size+1) ret=0 err=deadbeef",
+/// "GetVersionExW(EX) ret=1 err=deadbeef sp=0.0 suite=0 product=1 reserved=cc",
+/// "GetVersionExA(size+1) ret=0 err=7a"
+#[test]
+fn get_version_ex() {
+    let mut ctx = context();
+    let (wp, ap) = (0x2000, 0x2400);
+    put_a(&mut ctx, wp, &[0xcc; 284]);
+    ctx.memory.write::<u32>(wp, 276);
+    set_last_error(0xdeadbeef);
+    assert!(GetVersionExW(&mut ctx, wp));
+    assert_eq!(last_error(), 0xdeadbeef);
+    ctx.memory.write::<u32>(ap, 148);
+    assert!(GetVersionExA(&mut ctx, Ptr::new(ap)));
+    for i in 1..5 {
+        assert_eq!(
+            ctx.memory.read::<u32>(wp + 4 * i),
+            ctx.memory.read::<u32>(ap + 4 * i)
+        );
+    }
+    assert_eq!(ctx.memory.read::<u32>(wp), 276); // (the size isn't rewritten)
+    assert_eq!(ctx.memory.read::<u32>(wp + 16), 2); // platform
+    assert_eq!(ctx.memory.read::<u16>(wp + 20), 0); // szCSDVersion[0]
+    for size in [275, 277] {
+        ctx.memory.write::<u32>(wp, size);
+        set_last_error(0xdeadbeef);
+        assert!(!GetVersionExW(&mut ctx, wp));
+        assert_eq!(last_error(), 0xdeadbeef);
+    }
+    put_a(&mut ctx, wp, &[0xcc; 284]);
+    ctx.memory.write::<u32>(wp, 284);
+    set_last_error(0xdeadbeef);
+    assert!(GetVersionExW(&mut ctx, wp));
+    assert_eq!(last_error(), 0xdeadbeef);
+    assert_eq!(get_a(&ctx, wp + 276, 8), [0, 0, 0, 0, 0, 0, 1, 0xcc]);
+    ctx.memory.write::<u32>(ap, 149);
+    set_last_error(0xdeadbeef);
+    assert!(!GetVersionExA(&mut ctx, Ptr::new(ap)));
+    assert_eq!(last_error(), 0x7a);
+}
+
+/// "SetErrorMode initial=0 then=1 then=3 then=0"
+#[test]
+fn set_error_mode() {
+    in_own_process(concat!(module_path!(), "::set_error_mode"), || {
+        let mut ctx = context();
+        let o1 = SetErrorMode(&mut ctx, 1);
+        let o2 = SetErrorMode(&mut ctx, 3);
+        let o3 = SetErrorMode(&mut ctx, 0);
+        let o4 = SetErrorMode(&mut ctx, o1);
+        assert_eq!((o1, o2, o3, o4), (0, 1, 3, 0));
+    });
+}
+
+/// "GetFileInformationByHandle ret=1 err=deadbeef attr=20 size=0:5 links=1",
+/// "GetFileInformationByHandle(bogus) ret=0 err=6", "GetFileAttributesW(file)=20",
+/// "(dir)=10", "(missing)=ffffffff err=2", "(missing dir)=ffffffff err=3",
+/// "SetFileAttributesW(file, RO)=1 err=deadbeef now=21", "(file, NORMAL)=1 ... now=20",
+/// "SetFileAttributesW(missing)=0 err=2"
+#[test]
+fn file_attributes_and_information() {
+    in_own_process(
+        concat!(module_path!(), "::file_attributes_and_information"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("attrs");
+            std::fs::create_dir(dir.join("k32dir")).unwrap();
+            put_w(&mut ctx, 0x2000, &w("k32file"));
+            let h = CreateFileW(
+                &mut ctx,
+                Ptr::new(0x2000),
+                0xc000_0000,
+                0,
+                Ptr::new(0),
+                Ok(CreationDisposition::CREATE_ALWAYS),
+                0,
+                0,
+            );
+            assert!(!h.is_invalid());
+            put_a(&mut ctx, 0x2100, b"hello");
+            assert_eq!(
+                WriteFile(
+                    &mut ctx,
+                    h.to_raw(),
+                    Ptr::new(0x2100),
+                    5,
+                    Ptr::new(0x2110),
+                    Ptr::new(0)
+                ),
+                1
+            );
+            put_a(&mut ctx, BUF, &[0xcc; 52]);
+            set_last_error(0xdeadbeef);
+            assert!(GetFileInformationByHandle(&mut ctx, h, Ptr::new(BUF)));
+            assert_eq!(last_error(), 0xdeadbeef);
+            let field = |i: u32| ctx.memory.read::<u32>(BUF + i);
+            assert_eq!((field(0), field(32), field(36), field(40)), (0x20, 0, 5, 1));
+            set_last_error(0xdeadbeef);
+            assert!(!GetFileInformationByHandle(
+                &mut ctx,
+                crate::HANDLE::from_raw(0x1234),
+                Ptr::new(BUF)
+            ));
+            assert_eq!(last_error(), 6);
+            assert!(CloseHandle(&mut ctx, h));
+            let attrs = |ctx: &mut runtime::Context, name: &str| {
+                put_w(ctx, 0x2200, &w(name));
+                set_last_error(0xdeadbeef);
+                (GetFileAttributesW(ctx, Ptr::new(0x2200)), last_error())
+            };
+            assert_eq!(attrs(&mut ctx, "k32file"), (0x20, 0xdeadbeef));
+            assert_eq!(attrs(&mut ctx, "k32dir"), (0x10, 0xdeadbeef));
+            assert_eq!(attrs(&mut ctx, "k32missing"), (u32::MAX, 2));
+            assert_eq!(attrs(&mut ctx, "k32nodir\\x"), (u32::MAX, 3));
+            let set = |ctx: &mut runtime::Context, name: &str, a: u32| {
+                put_w(ctx, 0x2200, &w(name));
+                set_last_error(0xdeadbeef);
+                (SetFileAttributesW(ctx, Ptr::new(0x2200), a), last_error())
+            };
+            assert_eq!(set(&mut ctx, "k32file", 1), (true, 0xdeadbeef));
+            assert_eq!(attrs(&mut ctx, "k32file").0, 0x21);
+            assert_eq!(set(&mut ctx, "k32file", 0x80), (true, 0xdeadbeef));
+            assert_eq!(attrs(&mut ctx, "k32file").0, 0x20);
+            assert_eq!(set(&mut ctx, "k32missing", 0x80), (false, 2));
+            std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
+}

@@ -1145,28 +1145,114 @@ mod tests {
 }
 
 /// One program: no other process to keep out of a file's byte range.
+/// Byte-range locks, by file handle: (start, end) as Wine's server keeps them (end = start +
+/// count; an end of 0 reaches the end of any file). Wine keeps them per file (inode), so a
+/// second handle to the same file sees the first one's locks; winapi keeps them per handle
+/// (counted as faked when a lock is taken). A handle's locks go when it is closed
+/// (`drop_file_locks`).
+static FILE_LOCKS: std::sync::Mutex<Vec<(u32, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn drop_file_locks(handle: u32) {
+    FILE_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(h, _, _)| h != handle);
+}
+
+/// Wine: server/fd.c lock_overlaps.
+fn lock_overlaps(lock: (u64, u64), start: u64, end: u64) -> bool {
+    !((lock.1 != 0 && start >= lock.1) || (end != 0 && lock.0 >= end))
+}
+
+fn is_disk_file(h: u32) -> bool {
+    matches!(
+        lock().objects.get(crate::HANDLE::from_raw(h)),
+        Some(Object::File(_))
+    )
+}
+
+/// LockFile. Wine: dlls/kernelbase/file.c LockFile (NtLockFile, exclusive, fail immediately)
+/// and server/fd.c lock_fd: a range that wraps is ERROR_INVALID_PARAMETER; one overlapping a
+/// lock is ERROR_LOCK_VIOLATION (STATUS_FILE_LOCK_CONFLICT); a handle that isn't a disk file is
+/// ERROR_INVALID_HANDLE (a console or pipe: ERROR_INVALID_FUNCTION in Wine).
 #[win32_derive::dllexport]
 pub fn LockFile(
     _ctx: &mut Context,
-    _hFile: u32,
-    _dwFileOffsetLow: u32,
-    _dwFileOffsetHigh: u32,
-    _nNumberOfBytesToLockLow: u32,
-    _nNumberOfBytesToLockHigh: u32,
+    hFile: u32,
+    dwFileOffsetLow: u32,
+    dwFileOffsetHigh: u32,
+    nNumberOfBytesToLockLow: u32,
+    nNumberOfBytesToLockHigh: u32,
 ) -> bool {
+    if !is_disk_file(hFile) {
+        super::set_last_error(
+            if hFile == STDIN_HFILE || hFile == STDOUT_HFILE || hFile == STDERR_HFILE {
+                1 // ERROR_INVALID_FUNCTION
+            } else {
+                6 // ERROR_INVALID_HANDLE
+            },
+        );
+        return false;
+    }
+    let start = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    let count = (nNumberOfBytesToLockHigh as u64) << 32 | nNumberOfBytesToLockLow as u64;
+    let end = start.wrapping_add(count);
+    if end != 0 && end < start {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let mut locks = FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if locks
+        .iter()
+        .any(|&(h, s, e)| h == hFile && lock_overlaps((s, e), start, end))
+    {
+        drop(locks);
+        super::set_last_error(33); // ERROR_LOCK_VIOLATION
+        return false;
+    }
+    locks.push((hFile, start, end));
+    drop(locks);
+    crate::faked::faked!(
+        "kernel32",
+        "LockFile: byte-range locks are per handle (Wine's are per file: another handle isn't blocked)"
+    );
     true
 }
 
+/// UnlockFile. Wine: dlls/kernelbase/file.c UnlockFile (NtUnlockFile) and server/fd.c
+/// unlock_fd: removes the lock of exactly that range, else ERROR_NOT_LOCKED
+/// (STATUS_RANGE_NOT_LOCKED).
 #[win32_derive::dllexport]
 pub fn UnlockFile(
     _ctx: &mut Context,
-    _hFile: u32,
-    _dwFileOffsetLow: u32,
-    _dwFileOffsetHigh: u32,
-    _nNumberOfBytesToUnlockLow: u32,
-    _nNumberOfBytesToUnlockHigh: u32,
+    hFile: u32,
+    dwFileOffsetLow: u32,
+    dwFileOffsetHigh: u32,
+    nNumberOfBytesToUnlockLow: u32,
+    nNumberOfBytesToUnlockHigh: u32,
 ) -> bool {
-    true
+    if !is_disk_file(hFile) {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    let start = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    let count = (nNumberOfBytesToUnlockHigh as u64) << 32 | nNumberOfBytesToUnlockLow as u64;
+    let end = start.wrapping_add(count);
+    let mut locks = FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    match locks
+        .iter()
+        .position(|&(h, s, e)| h == hFile && s == start && e == end)
+    {
+        Some(i) => {
+            locks.remove(i);
+            true
+        }
+        None => {
+            drop(locks);
+            super::set_last_error(158); // ERROR_NOT_LOCKED
+            false
+        }
+    }
 }
 
 #[cfg(test)]
