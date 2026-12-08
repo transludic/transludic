@@ -231,6 +231,7 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("d3dx9_27", d3dx9_27::ID3DXEffect::EXPORTS),
     ("d3dx9_27", d3dx9_27::ID3DXEffectCompiler::EXPORTS),
     ("d3dx9_27", d3dx9_27::ID3DXBuffer::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXConstantTable::EXPORTS),
     ("dinput8", dinput8::IDirectInput8::EXPORTS),
     ("dinput8", dinput8::IDirectInputDevice8::EXPORTS),
     ("dsound8", dsound8::IDirectSound8::EXPORTS),
