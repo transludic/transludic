@@ -188,3 +188,38 @@ pub fn TextOutW(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _lpString: u32,
 pub fn SetBkColor(_ctx: &mut Context, _hdc: HDC, _color: COLORREF) -> u32 {
     0xffffff // the default, white, was the previous color
 }
+
+const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+const STATUS_NOT_SUPPORTED: u32 = 0xc000_00bb;
+
+/// D3DKMTCreateDCFromMemory: a memory DC over the caller's pixels, which Wine makes as a DIB
+/// section on that memory. winapi's DIB sections own their bits, so it is refused after Wine's
+/// argument checks (a known gap; Wine's opengl32 tests call it, no game seen does).
+/// Wine: dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory
+#[win32_derive::dllexport]
+pub fn D3DKMTCreateDCFromMemory(ctx: &mut Context, desc: u32) -> u32 {
+    // D3DKMT_CREATEDCFROMMEMORY: pMemory is its first field.
+    if desc == 0 || ctx.memory.read::<u32>(desc) == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    crate::faked::faked!(
+        "gdi32",
+        "D3DKMTCreateDCFromMemory refused (STATUS_NOT_SUPPORTED): no DIB sections over caller memory"
+    );
+    STATUS_NOT_SUPPORTED
+}
+
+/// D3DKMTDestroyDCFromMemory: nothing is ever made by D3DKMTCreateDCFromMemory, so every
+/// handle pair is one Wine would refuse too (it checks hDc is a memory DC holding hBitmap).
+/// Wine: dlls/win32u/dib.c NtGdiDdDDIDestroyDCFromMemory
+#[win32_derive::dllexport]
+pub fn D3DKMTDestroyDCFromMemory(_ctx: &mut Context, desc: u32) -> u32 {
+    if desc != 0 {
+        // Wine would delete a memory DC and bitmap made some other way; they stay.
+        crate::faked::faked!(
+            "gdi32",
+            "D3DKMTDestroyDCFromMemory refused (STATUS_INVALID_PARAMETER): nothing deleted"
+        );
+    }
+    STATUS_INVALID_PARAMETER
+}

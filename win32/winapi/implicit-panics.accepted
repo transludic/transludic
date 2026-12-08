@@ -2188,20 +2188,7 @@ gl/exports.rs::glMultiTexCoord4fARB::index::f.st.units[unit_of(target)] 1 # Open
 gl/exports.rs::glMultiTexCoord4fvARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glProgramStringARB::guest-mem::ctx.memory[string..][..lenasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glPushMatrix::unwrap::s.last().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::arith::((sy*bw+sx)*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::arith::(width*bpp).div_ceil(align)*align 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::arith::k+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::arith::k+2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::arith::k+3 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::arith::o+k 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::arith::pixels+j*row+i*bpp 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::arith::x+i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::arith::y+j 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::index::c[kasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::index::px[k+1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::index::px[k+2] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::index::px[k+3] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::index::px[k] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+gl/exports.rs::glReadPixels::slice-api::.chunks_exact_mut(w.max(1).saturating_mul(4)) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 gl/exports.rs::glStencilFunc::index::f.st.stencil[f.st.stencil_face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glStencilMask::index::f.st.stencil[f.st.stencil_face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glStencilOp::index::f.st.stencil[f.st.stencil_face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -3416,16 +3403,6 @@ opengl32/front.rs::read_array::arith::base+4*k 1
 opengl32/front.rs::read_array::arith::base+k 1
 opengl32/front.rs::read_array::index::out[kasusize] 1
 opengl32/front.rs::read_f32s::arith::p+4*iasu32 1
-opengl32/front.rs::read_pixels::arith::(w*bpp) 1
-opengl32/front.rs::read_pixels::arith::row*h 1
-opengl32/front.rs::read_pixels::arith::w*4 1
-opengl32/front.rs::read_pixels::arith::w*h*4 1
-opengl32/front.rs::read_pixels::guest-mem::ctx.memory[pixels..][..row*h] 1
-opengl32/front.rs::read_pixels::slice-api::.chunks_exact(w*4) 1
-opengl32/front.rs::read_pixels::slice-api::.chunks_exact_mut(bpp) 1
-opengl32/front.rs::read_pixels::slice-api::.chunks_mut(row) 1
-opengl32/front.rs::read_pixels::slice-api::.copy_from_slice(&s[..bpp]) 1
-opengl32/front.rs::read_pixels::slice::s[..bpp] 1
 opengl32/front.rs::stats::arith::frames+1 2
 opengl32/front.rs::stats::arith::texels+n 1
 opengl32/front.rs::stats::arith::texels/100 1
@@ -3453,6 +3430,10 @@ opengl32/mod.rs::glGetString::index::s.strings[i] 3
 opengl32/mod.rs::glGetString::unwrap::STATE.lock().unwrap() 1
 opengl32/mod.rs::wglGetCurrentDC::unwrap::STATE.lock().unwrap() 1
 opengl32/mod.rs::wglMakeCurrent::unwrap::STATE.lock().unwrap() 1
+opengl32/pack.rs::pack::slice-api::.chunks_exact(src_row) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
+opengl32/pack.rs::pack::slice-api::.chunks_mut(pixel) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
+opengl32/pack.rs::pack::slice-api::.chunks_mut(row) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
+opengl32/pack.rs::pack::slice-api::.chunks_mut(size) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 opengl32/remote.rs::Gl::call_bytes::arith::at+bytes.len().div_ceil(4) 1
 opengl32/remote.rs::Gl::call_bytes::arith::cmds.len()*4 1
 opengl32/remote.rs::Gl::compressed_tex_sub_image_2d::explicit::unimplemented!("compressed_tex_sub_image_2dfromabuffer") 1
