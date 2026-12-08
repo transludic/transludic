@@ -770,6 +770,7 @@ pub mod ID3DXEffect {
     }
 
     /// HRESULT (D3DXHANDLE pass; D3DXPASS_DESC* desc)
+    // Wine: dlls/d3dx9_36/effect.c d3dx_effect_GetPassDesc
     #[win32_derive::dllexport]
     pub fn GetPassDesc(ctx: &mut Context, this: u32, pass: u32, desc: u32) -> u32 {
         note("ID3DXEffect::GetPassDesc");

@@ -3399,6 +3399,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DBaseTexture9* pSourceTexture; IDirect3DBaseTexture9* pDestinationTexture)
+    // Wine: dlls/d3d9/device.c d3d9_device_UpdateTexture (wined3d_device_update_texture: the
+    // levels copied from the smallest up)
     #[win32_derive::dllexport]
     pub fn UpdateTexture(
         ctx: &mut Context,

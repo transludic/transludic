@@ -2421,6 +2421,8 @@ pub fn glCreateShader(_ctx: &mut Context, kind: u32) -> u32 {
     with(|c, _| c.new_shader(kind))
 }
 
+// Mesa: src/mesa/main/shaderapi.c _mesa_ShaderSource (opengl32's glShaderSource goes to the
+// driver)
 #[win32_derive::dllexport]
 pub fn glShaderSource(ctx: &mut Context, shader: u32, count: i32, strings: u32, lengths: u32) {
     let mut src = String::new();

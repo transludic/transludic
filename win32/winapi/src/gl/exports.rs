@@ -1192,6 +1192,8 @@ pub fn glBindProgramARB(_ctx: &mut Context, target: u32, program: u32) {
         }
     })
 }
+// Mesa: src/mesa/main/arbprogram.c _mesa_ProgramStringARB (opengl32's glProgramStringARB goes
+// to the driver)
 pub fn glProgramStringARB(ctx: &mut Context, target: u32, _format: u32, len: u32, string: u32) {
     // Mesa (Wine's opengl32 forwards to it) copies `len` bytes of the string, which faults past
     // the guest memory: here no program (guest::bad_pointer).

@@ -922,9 +922,10 @@ pub fn SDL_free(ctx: &mut Context, mem: u32) {
     free(ctx, mem);
 }
 
+// Wine: none (SDL2 isn't a Wine DLL). SDL: src/stdlib/SDL_string.c SDL_memcpy is the C
+// library's memcpy, which faults on a range outside the memory: here nothing is copied
+// (guest::bad_pointer logs it).
 #[win32_derive::dllexport]
-// SDL: src/stdlib/SDL_string.c SDL_memcpy is the C library's memcpy, which faults on a range
-// outside the memory: here nothing is copied (guest::bad_pointer logs it).
 pub fn SDL_memcpy(ctx: &mut Context, dst: u32, src: u32, len: u32) -> u32 {
     if !copy(ctx, dst, src, len) {
         crate::guest::bad_pointer("SDL_memcpy", dst);
@@ -932,8 +933,9 @@ pub fn SDL_memcpy(ctx: &mut Context, dst: u32, src: u32, len: u32) -> u32 {
     dst
 }
 
+// Wine: none (SDL2 isn't a Wine DLL). SDL: src/stdlib/SDL_string.c SDL_memset is the C
+// library's memset (as SDL_memcpy: nothing written on a bad range).
 #[win32_derive::dllexport]
-// SDL: SDL_memset is the C library's memset (as SDL_memcpy: nothing written on a bad range).
 pub fn SDL_memset(ctx: &mut Context, dst: u32, c: i32, len: u32) -> u32 {
     if !crate::guest::fill(&mut ctx.memory, dst, len as usize, c as u8) {
         crate::guest::bad_pointer("SDL_memset", dst);
@@ -956,6 +958,7 @@ pub fn SDL_wcslen(ctx: &mut Context, s: u32) -> u32 {
 
 /// SDL_iconv_string between the encodings games use: UTF-8/ASCII and UTF-16LE/UCS-2 (SDL2main
 /// converts the wide command line with it). The result ends in a 4-byte terminator, as SDL's.
+// Wine: none (SDL2 isn't a Wine DLL); SDL: src/stdlib/SDL_iconv.c SDL_iconv_string
 #[win32_derive::dllexport]
 pub fn SDL_iconv_string(
     ctx: &mut Context,
