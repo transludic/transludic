@@ -48,25 +48,43 @@ pub fn StretchBlt(
     hSrc: i32,
     rop: u32, /* ROP_CODE */
 ) -> bool {
-    assert_eq!(rop, 0xcc0020);
-
     let state = gdi32::lock();
-    let dc_src = state.dcs.get(hdcSrc).unwrap();
+    // Wine: dlls/gdi32/painting.c StretchBlt / win32u bitblt.c NtGdiStretchBlt: an unknown DC
+    // is FALSE.
+    let (Some(dc_src), Some(dc_dst)) = (state.dcs.get(hdcSrc), state.dcs.get(hdcDest)) else {
+        return false;
+    };
     let bmp_src = &dc_src.bitmap.1;
-
-    let dc_dst = state.dcs.get(hdcDest).unwrap();
     let bmp_dst = &dc_dst.bitmap.1;
-    assert!(bmp_dst.is_simple());
+    // What is drawn: SRCCOPY, unstretched, into a 32-bit top-down bitmap, both rectangles
+    // inside their bitmaps. Anything else draws nothing (faked): Wine does it all.
+    let inside = |x: i32, y: i32, w: i32, h: i32, bmp: &Bitmap| {
+        x >= 0
+            && y >= 0
+            && w >= 0
+            && h >= 0
+            && (x as i64 + w as i64) <= bmp.width as i64
+            && (y as i64 + h as i64) <= bmp.height as i64
+    };
+    if rop != 0xcc0020
+        || wDest != wSrc
+        || hDest != hSrc
+        || !bmp_dst.is_simple()
+        || !inside(xDest, yDest, wDest, hDest, bmp_dst)
+        || !inside(xSrc, ySrc, wSrc, hSrc, bmp_src)
+    {
+        crate::faked::faked!(
+            "gdi32",
+            "StretchBlt/BitBlt other than an unstretched SRCCOPY inside 32-bit top-down bitmaps: nothing drawn"
+        );
+        return true;
+    }
 
     let [pixels_src, pixels_dst] = ctx
         .memory
         .bytes
         .get_disjoint_mut([bmp_src.pixels_range(), bmp_dst.pixels_range()])
         .unwrap();
-
-    // stretching not implemented yet
-    assert_eq!(wDest, wSrc);
-    assert_eq!(hDest, hSrc);
 
     let xSrc = xSrc as u32;
     let ySrc = ySrc as u32;

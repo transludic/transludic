@@ -117,7 +117,7 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     let Some(dc) = state.dcs.get_mut(hdc) else {
         return false;
     };
-    let bitmap = dc.bitmap();
+    let bitmap = dc.bitmap().clone();
     if !bitmap.is_simple() {
         // Only 32-bit top-down bitmaps are drawn into; the pen position still moves.
         crate::faked::faked!(
@@ -128,39 +128,72 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         return true;
     }
 
+    // The mixes drawn: R2_COPYPEN, R2_BLACK, R2_WHITE; R2_NOP draws nothing. Others draw
+    // nothing either (faked).
     let color = match dc.rop2 {
-        R2::COPYPEN => dc.pen.1.0,
-        R2::WHITE => COLORREF::from_rgb(0xff, 0xff, 0xff),
-        _ => todo!("{:?}", dc.rop2),
+        R2::COPYPEN => Some(dc.pen.1.0),
+        R2::WHITE => Some(COLORREF::from_rgb(0xff, 0xff, 0xff)),
+        R2::BLACK => Some(COLORREF::from_rgb(0, 0, 0)),
+        R2::NOP => None,
+        _ => {
+            crate::faked::faked!(
+                "gdi32",
+                "LineTo with a ROP2 mix other than COPYPEN, BLACK, WHITE, NOP: nothing drawn"
+            );
+            None
+        }
     };
-
-    let pixels = bitmap.pixels_mut(&mut ctx.memory);
-    if x == dc.pos.x {
-        for y in ascending(dc.pos.y, y) {
-            let i = ((y as u32 * bitmap.stride()) + (x as u32 * 4)) as usize;
-            pixels[i..][..4].copy_from_slice(&color.to_pixel());
-        }
-    } else if y == dc.pos.y {
-        for x in ascending(dc.pos.x, x) {
-            let i = ((y as u32 * bitmap.stride()) + (x as u32 * 4)) as usize;
-            pixels[i..][..4].copy_from_slice(&color.to_pixel());
-        }
-    } else {
-        todo!(); // only axis-aligned supported for now
-    }
-
+    let from = dc.pos;
     dc.pos = POINT { x, y };
-
+    let Some(color) = color else {
+        return true;
+    };
+    if x != from.x && y != from.y {
+        // Only axis-aligned lines are drawn.
+        crate::faked::faked!("gdi32", "LineTo of a diagonal line: nothing drawn");
+        return true;
+    }
+    // (Like Windows, the end point itself isn't drawn; points outside the bitmap are clipped.)
+    let (w, h, stride) = (
+        bitmap.width as i64,
+        bitmap.height as i64,
+        bitmap.stride() as i64,
+    );
+    let pixels = bitmap.pixels_mut(&mut ctx.memory);
+    let points: Vec<(i32, i32)> = if x == from.x {
+        ascending(from.y, y).map(|py| (x, py)).collect()
+    } else {
+        ascending(from.x, x).map(|px| (px, y)).collect()
+    };
+    for (px, py) in points {
+        if (px, py) == (x, y) || !(0..w).contains(&(px as i64)) || !(0..h).contains(&(py as i64)) {
+            continue;
+        }
+        let i = (py as i64)
+            .saturating_mul(stride)
+            .saturating_add((px as i64).saturating_mul(4));
+        if let Some(dst) = usize::try_from(i)
+            .ok()
+            .and_then(|i| pixels.get_mut(i..))
+            .and_then(|p| p.get_mut(..4))
+        {
+            dst.copy_from_slice(&color.to_pixel());
+        }
+    }
     true
 }
 
+// Wine: dlls/gdi32/dc.c MoveToEx (win32u NtGdiMoveTo): the previous position goes to *pt; an
+// unknown DC is FALSE.
 #[win32_derive::dllexport]
 pub fn MoveToEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: Ptr<POINT>) -> bool {
     let mut state = gdi32::lock();
-    let dc = state.dcs.get_mut(hdc).unwrap();
-    dc.pos = POINT { x, y };
+    let Some(dc) = state.dcs.get_mut(hdc) else {
+        return false;
+    };
+    let prev = std::mem::replace(&mut dc.pos, POINT { x, y });
     if lppt.addr != 0 {
-        lppt.write(&mut ctx.memory, dc.pos).unwrap();
+        let _ = lppt.write(&mut ctx.memory, prev);
     }
     true
 }

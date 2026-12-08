@@ -246,7 +246,11 @@ impl Bitmap {
         match header.biCompression {
             c if c == BI::RGB as u32 => {}
             3 => {} // BI_BITFIELDS: the caller skipped the masks
-            c => todo!("compression {c:?}"),
+            // BI_RLE8, BI_RLE4, BI_JPEG, BI_PNG: not decoded; the bits are taken as BI_RGB's.
+            _ => crate::faked::faked!(
+                "gdi32",
+                "a compressed DIB (RLE, JPEG, PNG): its bits are read as uncompressed"
+            ),
         }
         let palette_len = if header.biClrUsed > 0 {
             header.biClrUsed as usize
