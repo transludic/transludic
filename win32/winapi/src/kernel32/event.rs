@@ -425,6 +425,14 @@ fn set_event(h: HANDLE, f: impl FnOnce(&mut Event)) -> bool {
     ok
 }
 
+/// SetEvent from winapi's own code (DirectInput's SetEventNotification): false if `h` isn't an
+/// event.
+pub(crate) fn signal_event(h: HANDLE) -> bool {
+    let ok = set_event(h, |e| e.signaled = true);
+    crate::gil::signal();
+    ok
+}
+
 #[win32_derive::dllexport]
 pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
     let ok = set_event(hEvent, |e| e.signaled = true);

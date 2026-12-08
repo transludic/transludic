@@ -735,10 +735,14 @@ pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
 
 #[win32_derive::dllexport]
 pub fn ReleaseDC(ctx: &mut Context, hWnd: HWND, hDC: HDC) -> i32 {
-    if !hWnd.is_null() {
+    // The screen's DC (GetDC of 0 or the desktop) is a memory DC with no window to show: Deus
+    // Ex's launcher releases one before it has a window (it panicked unwrapping the missing
+    // window). Wine: dlls/win32u/dce.c release_dc (1 for a DC in use; ours is always 1).
+    if !hWnd.is_null() && hWnd.to_raw() != DESKTOP_HWND {
         let window = user32::state().window.borrow();
-        let mut window = window.as_ref().unwrap().borrow_mut();
-        window.flush(ctx);
+        if let Some(window) = window.as_ref() {
+            window.borrow_mut().flush(ctx);
+        }
     }
     gdi32::lock().release_dc(hDC);
     1 // success

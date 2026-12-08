@@ -4,11 +4,6 @@ use runtime::Context;
 
 use super::{PSP, SEL_PSP, bios, dpmi, files, set_cf, state, todo_once, vga};
 
-/// The linear address of ds:edx-style pointer registers, in protected mode.
-fn ptr(ctx: &Context, sreg: u8, ofs: u32) -> u32 {
-    ctx.seg_base(sreg).wrapping_add(ofs)
-}
-
 fn ok(ctx: &mut Context) {
     set_cf(ctx, false);
 }
@@ -48,8 +43,13 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
     let al = ctx.cpu.regs.get_al();
     let edx = ctx.cpu.regs.edx;
     match ah {
-        // Character output.
-        0x02 => console(&[ctx.cpu.regs.get_dl()]),
+        // Character output; AL = the character (RBIL INT 21/AH=02h: "AL = last character
+        // output", despite the official documentation).
+        0x02 => {
+            let c = ctx.cpu.regs.get_dl();
+            console(&[c]);
+            ctx.cpu.regs.set_al(c);
+        }
         // Direct console I/O: dl = ff reads a key (ZF set if none).
         0x06 if ctx.cpu.regs.get_dl() == 0xff => match state().bios_keys.pop_front() {
             Some((_, ascii)) => {
@@ -61,18 +61,27 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 ctx.cpu.flags.insert(runtime::Flags::ZF);
             }
         },
-        0x06 => console(&[ctx.cpu.regs.get_dl()]),
-        // Character input (waits).
+        // Direct console output (DL other than FFh): AL = the character (RBIL INT 21/AH=06h).
+        0x06 => {
+            let c = ctx.cpu.regs.get_dl();
+            console(&[c]);
+            ctx.cpu.regs.set_al(c);
+        }
+        // Character input (waits); 01h echoes it to standard output (RBIL INT 21/AH=01h).
         0x01 | 0x07 | 0x08 => {
             let (_, ascii) = bios::wait_key(ctx);
+            if ah == 0x01 {
+                console(&[ascii]);
+            }
             ctx.cpu.regs.set_al(ascii);
         }
         // String output, '$'-terminated.
         0x09 => {
             let at = ds.wrapping_add(edx);
-            let buf = &ctx.memory.bytes[at as usize..];
+            // A pointer past the end of memory, or no '$' before it, prints nothing.
+            let buf = ctx.memory.bytes.get(at as usize..).unwrap_or(&[]);
             let end = buf.iter().position(|&c| c == b'$').unwrap_or(0);
-            let s = buf[..end].to_vec();
+            let s = buf.get(..end).unwrap_or(&[]).to_vec();
             console(&s);
             ctx.cpu.regs.set_al(b'$');
         }
@@ -94,8 +103,16 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
         0x0e => ctx.cpu.regs.set_al(3),
         // Current drive: C:.
         0x19 => ctx.cpu.regs.set_al(2),
-        // Set the disk transfer area.
-        0x1a => state().dta = ds.wrapping_add(edx),
+        // Set the disk transfer area (a real-mode program's also kept as its far pointer, for
+        // 2Fh).
+        0x1a => {
+            state().dta = ds.wrapping_add(edx);
+            if ctx.cpu.real_mode {
+                crate::state().dta = (ctx.cpu.regs.ds, ctx.cpu.regs.get_dx());
+            }
+        }
+        // A real-mode program's vectors are the IVT's (crate::dosapi).
+        0x25 if ctx.cpu.real_mode => crate::dosapi::set_vector(ctx),
         // Set interrupt vector al to ds:edx.
         0x25 => {
             let sel = ctx.get_sreg(3);
@@ -110,7 +127,13 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ctx.cpu.regs.set_dl(d);
             ctx.cpu.regs.set_al(wd);
         }
-        0x2b | 0x2d => ctx.cpu.regs.set_al(0),
+        // Set date, set time: AL = 00h, accepted; the host's clock stays (logged).
+        0x2b | 0x2d => {
+            super::info_once(format!(
+                "int 21h {ah:02x}h: set date/time not applied (the host's clock)"
+            ));
+            ctx.cpu.regs.set_al(0);
+        }
         // Time.
         0x2c => {
             let (h, m, s, cs) = bios::time();
@@ -119,6 +142,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ctx.cpu.regs.set_dh(s);
             ctx.cpu.regs.set_dl(cs);
         }
+        0x2f if ctx.cpu.real_mode => crate::dosapi::get_dta(ctx),
         // Get the disk transfer area -> es:ebx (a flat pointer).
         0x2f => {
             ctx.cpu.regs.ebx = state().dta;
@@ -132,6 +156,28 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ctx.cpu.regs.set_bx(0);
             ctx.cpu.regs.set_cx(0);
         }
+        // The switch character (RBIL INT 21/AX=3700h-3703h, DOS 2-4): 00h get it -> DL, 01h
+        // set it from DL; 02h the device prefix flag -> DL (nonzero: /DEV/ not needed), 03h set
+        // (accepted, the prefix is never needed); AL = 00h. Another AL: FFh, unsupported.
+        0x37 => match al {
+            0x00 => {
+                ctx.cpu.regs.set_dl(state().switchar);
+                ctx.cpu.regs.set_al(0);
+            }
+            0x01 => {
+                state().switchar = ctx.cpu.regs.get_dl();
+                ctx.cpu.regs.set_al(0);
+            }
+            0x02 => {
+                ctx.cpu.regs.set_dl(0xff);
+                ctx.cpu.regs.set_al(0);
+            }
+            0x03 => ctx.cpu.regs.set_al(0),
+            _ => ctx.cpu.regs.set_al(0xff),
+        },
+        0x35 if ctx.cpu.real_mode => crate::dosapi::get_vector(ctx),
+        // The InDOS flag's address, in a real-mode program (DOS/4GW doesn't extend 34h).
+        0x34 if ctx.cpu.real_mode => crate::dosapi::indos(ctx),
         // Get interrupt vector al -> es:ebx.
         0x35 => {
             let (sel, ofs) = state().pm_vectors[al as usize];
@@ -170,6 +216,8 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             let host = st.files.host_path(&path);
             if host::fs::is_dir(&host) {
                 let rel = host
+                    .strip_prefix(&st.files.root)
+                    .unwrap_or(&host)
                     .components()
                     .filter_map(|c| match c {
                         std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
@@ -295,6 +343,8 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             }
         }
         // Seek: origin al, offset cx:dx -> dx:ax (DOS/4GW also eax).
+        // An origin other than 0-2 is invalid (RBIL INT 21/AH=42h: error 01h).
+        0x42 if al > 2 => err(ctx, 1),
         0x42 => {
             let h = ctx.cpu.regs.get_bx();
             let offset =
@@ -347,6 +397,17 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 ok(ctx);
             }
             0x01 => ok(ctx),
+            // Output status (RBIL INT 21/AX=4407h): AL = FFh, ready (the console and files
+            // are always ready to take output); 06h for a handle not open.
+            0x07 => {
+                let h = ctx.cpu.regs.get_bx();
+                if h < 5 || state().files.is_open(h) {
+                    ctx.cpu.regs.set_al(0xff);
+                    ok(ctx);
+                } else {
+                    err(ctx, 6);
+                }
+            }
             // Removable media? No.
             0x08 => {
                 ctx.cpu.regs.set_ax(1);
@@ -368,12 +429,26 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
         },
         // Current directory of drive dl -> ds:esi (no drive or leading backslash).
         0x47 => {
-            let cwd = state().files.cwd.to_ascii_uppercase();
+            let mut cwd = state().files.cwd.to_ascii_uppercase().into_bytes();
+            cwd.push(0);
             let at = ds.wrapping_add(ctx.cpu.regs.esi) as usize;
-            ctx.memory.bytes[at..at + cwd.len()].copy_from_slice(cwd.as_bytes());
-            ctx.memory.bytes[at + cwd.len()] = 0;
-            ok(ctx);
+            // A buffer past the end of memory (a real-mode FFFF:xxxx): the CPU would fault or
+            // wrap; refused as an invalid buffer (05h, logged), never a panic.
+            match ctx.memory.bytes.get_mut(at..at + cwd.len()) {
+                Some(buf) => {
+                    buf.copy_from_slice(&cwd);
+                    ok(ctx);
+                }
+                None => {
+                    log::warn!("dos: int 21h 47h: buffer at {at:#x} past the end of memory");
+                    err(ctx, 5);
+                }
+            }
         }
+        // A real-mode program's memory: the DOS arena of memory control blocks.
+        0x48 if ctx.cpu.real_mode => crate::dosapi::alloc(ctx),
+        0x49 if ctx.cpu.real_mode => crate::dosapi::free(ctx),
+        0x4a if ctx.cpu.real_mode => crate::dosapi::resize(ctx),
         // Allocate memory: ebx paragraphs -> ax selector (DOS/4GW).
         0x48 => {
             let paras = ctx.cpu.regs.ebx;
@@ -417,6 +492,8 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 }
             }
         }
+        // Load overlay, in a real-mode program.
+        0x4b if ctx.cpu.real_mode && al == 0x03 => crate::dosapi::load_overlay(ctx),
         // Exec: no other programs.
         0x4b => {
             let path = ctx.memory.read_str(ds.wrapping_add(edx));
@@ -455,6 +532,12 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 (st.files.search.pop(), st.dta)
             };
             match next {
+                // The DTA past the end of memory (set by 1Ah near FFFF:FFFF): refused as no more
+                // files (logged), never a panic.
+                Some(_) if (dta as usize).saturating_add(0x2b) > ctx.memory.bytes.len() => {
+                    log::warn!("dos: find: the DTA at {dta:#x} is past the end of memory");
+                    err(ctx, 18);
+                }
                 Some(e) => {
                     let m = &mut ctx.memory;
                     m.write::<u8>(dta + 0x15, if e.is_dir { 0x10 } else { 0x20 });
@@ -463,8 +546,11 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                     m.write::<u32>(dta + 0x1a, e.len as u32);
                     let name = e.name.to_ascii_uppercase();
                     let at = (dta + 0x1e) as usize;
-                    m.bytes[at..at + 13].fill(0);
-                    m.bytes[at..at + name.len()].copy_from_slice(name.as_bytes());
+                    let name = &name.as_bytes()[..name.len().min(12)];
+                    if let Some(field) = m.bytes.get_mut(at..at + 13) {
+                        field.fill(0);
+                        field[..name.len()].copy_from_slice(name);
+                    }
                     ok(ctx);
                 }
                 None => err(ctx, 18),
@@ -496,10 +582,47 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ctx.cpu.regs.set_bx(0);
             ctx.cpu.regs.set_cx(0);
         }
+        // PSP: a real-mode program's segment.
+        0x51 | 0x62 if ctx.cpu.real_mode => ctx.cpu.regs.set_bx(crate::state().psp_segment),
         // PSP: its selector.
         0x51 | 0x62 => ctx.cpu.regs.set_bx(SEL_PSP),
+        // The swappable data area and the network functions, in a real-mode program.
+        0x5d if ctx.cpu.real_mode => crate::dosapi::sda(ctx),
         // Commit file.
         0x68 => ok(ctx),
+        // DOS/4G's own API: AH = FFh, DH = function, DL = subfunction; CF set if invalid
+        // (RBIL INT 21/AH=FFh "Rational Systems DOS/4GW"). AX=FF00h DX=0078h is the
+        // installation check and DH=00h "GET VERSION" (RBIL INT 21/AX=FF00h DX=0078h: AL
+        // nonzero if installed, GS = the kernel's segment if nonzero; DH=00h: CF clear and
+        // EAX = 4734FFFFh, 'G4'). We are the DOS/4GW the program was bound to: installed. GS
+        // is left as it is: there is no separate kernel segment (a divergence, logged). The
+        // other functions reach into the kernel's internals: invalid here, logged.
+        0xff if ctx.cpu.regs.get_dx() == 0x0078 && al == 0 => {
+            super::info_once(
+                "int 21h ff00h dx=0078h: DOS/4G installed (GS: no kernel segment, left as it was)"
+                    .into(),
+            );
+            ctx.cpu.regs.eax = 0x4734_ffff;
+            ok(ctx);
+        }
+        0xff => {
+            super::info_once(format!(
+                "int 21h ffh dx={:04x} al={al:02x}: DOS/4G kernel function not provided: invalid (CF set)",
+                ctx.cpu.regs.get_dx()
+            ));
+            set_cf(ctx, true);
+        }
+        // Functions no DOS we are has (RBIL: AH=EDh is OS/286-OS/386's "get segment or
+        // window descriptor" and NetWare's "clear file"; AH=F3h DoubleDOS's "add character to
+        // keyboard buffer", NetWare's "file server file copy"): answered as DOS answers a
+        // function it doesn't have, AL = 00h and nothing else changed, CF included (FreeDOS
+        // kernel/inthndlr.c int21_service: the switch's default sets lr.AL = 0). Logged.
+        0xed | 0xf3 => {
+            super::info_once(format!(
+                "int 21h {ah:02x}h: not a DOS function here (OS/386, NetWare, DoubleDOS): AL = 00h"
+            ));
+            ctx.cpu.regs.set_al(0);
+        }
         _ => {
             todo_once(format!("int 21h {ah:02x}h (al={al:02x})"));
             err(ctx, 1);

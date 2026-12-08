@@ -30,20 +30,31 @@ pub fn DecodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
     Ptr
 }
 
-/// SLIST_HEADER (8 bytes: Next, Depth|Sequence). Threads take turns (gil.rs), so plain
-/// accesses are atomic enough.
+/// SLIST_HEADER (8 bytes: Next, Depth (u16), Sequence (u16)), all zero.
+/// Wine: dlls/ntdll/sync.c RtlInitializeSListHead
 #[win32_derive::dllexport]
 pub fn InitializeSListHead(ctx: &mut Context, ListHead: u32) {
     ctx.memory.write::<u64>(ListHead, 0);
 }
+
+/// Pushes `ListEntry` and returns the previous first entry. A 64-bit compare-and-swap of the
+/// whole header, as Windows does it, so it stays atomic against guest code doing its own
+/// cmpxchg8b on the header and against threads running in parallel; the depth and the sequence
+/// count up. Wine: dlls/ntdll/sync.c RtlInterlockedPushEntrySList (32-bit header).
 #[win32_derive::dllexport]
 pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u32) -> u32 {
-    let first = ctx.memory.read::<u32>(ListHead);
-    ctx.memory.write::<u32>(ListEntry, first);
-    ctx.memory.write::<u32>(ListHead, ListEntry);
-    let depth = ctx.memory.read::<u16>(ListHead + 4);
-    ctx.memory.write::<u16>(ListHead + 4, depth.wrapping_add(1));
-    first
+    let mut old = ctx.memory.atomic_load::<u64>(ListHead);
+    loop {
+        let (first, depth, sequence) = (old as u32, (old >> 32) as u16, (old >> 48) as u16);
+        ctx.memory.write::<u32>(ListEntry, first);
+        let new = ListEntry as u64
+            | (depth.wrapping_add(1) as u64) << 32
+            | (sequence.wrapping_add(1) as u64) << 48;
+        match ctx.memory.atomic_cas::<u64>(ListHead, old, new) {
+            Ok(_) => return first,
+            Err(now) => old = now,
+        }
+    }
 }
 
 /// IsProcessorFeaturePresent: what the program's own `cpuid` says, as Wine derives the
@@ -633,6 +644,47 @@ pub fn CreateFileMappingA(
     dwMaximumSizeLow: u32,
     lpName: u32,
 ) -> HANDLE {
+    let name = (lpName != 0).then(|| ctx.memory.read_str(lpName).to_string());
+    create_file_mapping(
+        ctx,
+        hFile,
+        flProtect,
+        dwMaximumSizeHigh,
+        dwMaximumSizeLow,
+        name,
+    )
+}
+
+// Wine: dlls/kernelbase/sync.c CreateFileMappingW (CreateFileMappingA's, with a UTF-16 name).
+#[win32_derive::dllexport]
+pub fn CreateFileMappingW(
+    ctx: &mut Context,
+    hFile: HANDLE,
+    lpFileMappingAttributes: u32,
+    flProtect: u32,
+    dwMaximumSizeHigh: u32,
+    dwMaximumSizeLow: u32,
+    lpName: u32,
+) -> HANDLE {
+    let name = (lpName != 0).then(|| ctx.memory.read_wstr(lpName).to_string_lossy());
+    create_file_mapping(
+        ctx,
+        hFile,
+        flProtect,
+        dwMaximumSizeHigh,
+        dwMaximumSizeLow,
+        name,
+    )
+}
+
+fn create_file_mapping(
+    ctx: &mut Context,
+    hFile: HANDLE,
+    flProtect: u32,
+    dwMaximumSizeHigh: u32,
+    dwMaximumSizeLow: u32,
+    name: Option<String>,
+) -> HANDLE {
     if hFile.to_raw() == u32::MAX {
         // Backed by the paging file: zeroed memory of the maximum size.
         let size = dwMaximumSizeLow;
@@ -642,7 +694,6 @@ pub fn CreateFileMappingA(
         }
         // A name made before (by this process: there is no other) is the same mapping, another
         // handle to it, with ERROR_ALREADY_EXISTS (its size stays).
-        let name = (lpName != 0).then(|| ctx.memory.read_str(lpName).to_string());
         if let Some(name) = &name {
             let mut k = lock();
             if let Some(&h) = k.names.get(name) {
@@ -660,7 +711,9 @@ pub fn CreateFileMappingA(
             return HANDLE::null();
         }
         let addr = super::state::mappings().alloc(SHARED_DESC.into(), size);
-        ctx.memory[addr..][..size as usize].fill(0);
+        if let Some(bytes) = crate::guest::bytes_mut(&mut ctx.memory, addr, size as usize) {
+            bytes.fill(0);
+        }
         shared().push((addr, runtime::round_to_page(size), 1));
         log::debug!("CreateFileMappingA: shared memory {name:?} ({size:#x} bytes) at {addr:#x}");
         let mut k = lock();
@@ -793,6 +846,25 @@ pub fn FreeLibraryAndExitThread(ctx: &mut Context, hLibModule: u32, dwExitCode: 
 
 #[cfg(test)]
 mod tests {
+    /// InterlockedPushEntrySList links the entry in front and counts depth and sequence up, as
+    /// Wine's RtlInterlockedPushEntrySList (kernel32 tests/sync.c test_slist pushes then reads
+    /// the depth).
+    #[test]
+    fn slist_push() {
+        crate::test_util::in_own_process(concat!(module_path!(), "::slist_push"), || {
+            let mut ctx = crate::test_util::context();
+            let (head, a, b) = (0x2000, 0x2010, 0x2020);
+            super::InitializeSListHead(&mut ctx, head);
+            assert_eq!(super::InterlockedPushEntrySList(&mut ctx, head, a), 0);
+            assert_eq!(super::InterlockedPushEntrySList(&mut ctx, head, b), a);
+            assert_eq!(ctx.memory.read::<u32>(head), b);
+            assert_eq!(ctx.memory.read::<u32>(b), a);
+            assert_eq!(ctx.memory.read::<u32>(a), 0);
+            assert_eq!(ctx.memory.read::<u16>(head + 4), 2, "depth");
+            assert_eq!(ctx.memory.read::<u16>(head + 6), 2, "sequence");
+        });
+    }
+
     use super::*;
     use crate::test_util::{context, in_own_process};
 

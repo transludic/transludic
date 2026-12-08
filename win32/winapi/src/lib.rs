@@ -52,6 +52,7 @@ pub mod ddraw;
 pub mod dinput;
 pub mod dinput8;
 mod dllexport;
+pub mod dplayx;
 pub mod dsound;
 pub mod dsound8;
 pub mod dsound_propset;
@@ -70,6 +71,7 @@ pub mod hookbench;
 pub mod host_texture;
 pub mod idle;
 pub mod iids;
+pub mod imagehlp;
 pub mod imm32;
 mod interp;
 pub mod iphlpapi;
@@ -77,7 +79,9 @@ pub mod kernel32;
 mod locked_state;
 pub mod memstat;
 pub mod msacm32;
+pub mod msimg32;
 pub mod msvcrt;
+pub mod netapi32;
 pub mod ntdll;
 pub mod ole32;
 pub mod oleacc;
@@ -92,9 +96,11 @@ pub mod psapi;
 mod ptr;
 mod rect;
 mod resample;
+pub mod rpcrt4;
 pub mod sdl2;
 pub mod setupapi;
 pub mod shell32;
+pub mod shfolder;
 pub mod shlwapi;
 pub mod starcraft;
 pub mod storm;
@@ -222,6 +228,18 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ),
     // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
     ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
+    // DirectPlay's and DirectPlayLobby's COM methods and class objects (dplayx.rs), last, so no
+    // program's builtins renumber.
+    ("dplayx", dplayx::IDirectPlay::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay2A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay2::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay3A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay3::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay4A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay4::EXPORTS),
+    ("dplayx", dplayx::IDirectPlayLobby3::EXPORTS),
+    ("dplayx", dplayx::IDirectPlayLobby3A::EXPORTS),
+    ("dplayx", dplayx::IClassFactory::EXPORTS),
     // Direct3D 8 on the Direct3D 9 device (d3d8/): its interfaces' methods and the factory, for
     // programs that import d3d8 or load it by name (layouts opt in with "dynamic d3d8"). Last,
     // so no other program's builtins renumber.
@@ -301,9 +319,11 @@ pub mod stub_kind {
     pub const PARTIAL_STUB: u8 = 5;
     /// `panic!` on some path of an otherwise implemented body.
     pub const PARTIAL_PANIC: u8 = 6;
-    /// The body ignores all of its arguments (each named `_...`, `this` included) and returns a
-    /// constant, without a stub macro: accepts the call and does nothing (DirectSound 3D's
-    /// methods before they were implemented). A heuristic: counted (faked.rs), never fatal.
+    /// The body ignores all of its arguments (`this` included) and returns a constant, without a
+    /// stub macro: accepts the call and does nothing (DirectSound 3D's methods before they were
+    /// implemented). Logging, `if tracing() { .. }` blocks and forwarding branches
+    /// (`if gl::active() { ..; return; }`, counted only when the call falls through) are set
+    /// aside first (win32-derive ignores_args). A heuristic: counted (faked.rs).
     pub const IGNORES: u8 = 7;
     /// IGNORES returning a failure code (E_NOTIMPL...): the program sees the refusal.
     pub const IGNORES_FAILS: u8 = 8;
@@ -328,6 +348,74 @@ pub mod stub_kind {
     /// --strict-stubs treats as missing. A function with a stub on one path only isn't.
     pub fn is_whole_stub(kind: u8) -> bool {
         matches!(kind, TODO | FAILS | EXPLICIT)
+    }
+}
+
+#[cfg(test)]
+mod export_kinds_tests {
+    /// Every `#[win32_derive::dllexport]` function is in EXPORT_KINDS (and so in BUILTIN_TABLE
+    /// and GetProcAddress's view). Issue 171: a comment between the attribute and `pub fn` hid
+    /// glFogfv and IDirectInputDevice::Acquire from build.rs's scan. This scan is a different
+    /// one: line by line, the first line after the attribute that isn't another attribute, a
+    /// comment or blank names the function.
+    #[test]
+    fn every_dllexport_is_listed() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src.clone()];
+        let mut missing = vec![];
+        let mut seen = 0;
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                if p.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                let rel = p.strip_prefix(&src).unwrap();
+                let top = rel
+                    .iter()
+                    .next()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace(".rs", "");
+                let text = std::fs::read_to_string(&p).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                for (i, l) in lines.iter().enumerate() {
+                    if !l.trim_start().starts_with("#[win32_derive::dllexport") {
+                        continue;
+                    }
+                    let Some(def) = lines[i + 1..]
+                        .iter()
+                        .map(|l| l.trim())
+                        .find(|l| !l.is_empty() && !l.starts_with("#[") && !l.starts_with("//"))
+                    else {
+                        continue;
+                    };
+                    let Some(name) = def
+                        .split("fn ")
+                        .nth(1)
+                        .and_then(|r| r.split(|c: char| c == '(' || c == '<').next())
+                    else {
+                        continue;
+                    };
+                    seen += 1;
+                    let listed = super::EXPORT_KINDS.iter().any(|(k, _)| {
+                        k.starts_with(&format!("{top}::")) && k.ends_with(&format!("::{name}"))
+                    });
+                    if !listed {
+                        missing.push(format!("{}:{} {name}", rel.display(), i + 1));
+                    }
+                }
+            }
+        }
+        assert!(seen > 500, "scanned only {seen} builtins");
+        assert!(
+            missing.is_empty(),
+            "builtins missing from EXPORT_KINDS: {missing:#?}"
+        );
     }
 }
 

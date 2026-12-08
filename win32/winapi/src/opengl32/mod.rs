@@ -440,6 +440,7 @@ pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
     s.strings[i]
 }
 
+// Mesa: main/get.c _mesa_GetIntegerv (masks, stencil, front face, line width, hints as set)
 #[win32_derive::dllexport]
 pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
     if crate::gl::active() {
@@ -451,6 +452,13 @@ pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
         let v = crate::opengl32_core::shared::get_integers(pname).unwrap_or(vec![0]);
         for (i, x) in v.iter().enumerate() {
             ctx.memory.write::<i32>(params + 4 * i as u32, *x);
+        }
+        return;
+    }
+    if let Some(v) = front::get(pname) {
+        for (i, x) in v.iter().enumerate() {
+            let a = params.wrapping_add((i as u32).wrapping_mul(4));
+            ctx.memory.write::<i32>(a, x.round() as i32);
         }
         return;
     }
@@ -478,6 +486,12 @@ fn get_values(
     const GL_MODELVIEW_MATRIX: u32 = 0x0ba6;
     const GL_PROJECTION_MATRIX: u32 = 0x0ba7;
     const GL_TEXTURE_MATRIX: u32 = 0x0ba8;
+    if let Some(v) = front::get(pname) {
+        for (i, x) in v.into_iter().enumerate() {
+            write(ctx, params.wrapping_add((i as u32).wrapping_mul(size)), x);
+        }
+        return;
+    }
     let n = match pname {
         GL_MODELVIEW_MATRIX | GL_PROJECTION_MATRIX | GL_TEXTURE_MATRIX => 16,
         _ => {
@@ -522,6 +536,7 @@ pub fn glGetDoublev(ctx: &mut Context, pname: u32, params: u32) {
     });
 }
 
+// Mesa: main/get.c _mesa_GetBooleanv (any nonzero value is GL_TRUE)
 #[win32_derive::dllexport]
 pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
     if crate::gl::active() {
@@ -537,7 +552,7 @@ pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
         return;
     }
     get_values(ctx, pname, params, 1, |ctx, a, v| {
-        ctx.memory.write::<u8>(a, v as u8)
+        ctx.memory.write::<u8>(a, (v != 0.) as u8)
     });
 }
 
@@ -568,6 +583,7 @@ pub fn glGetError(_ctx: &mut Context) -> u32 {
     0
 }
 
+// Mesa: main/enable.c _mesa_IsEnabled
 #[win32_derive::dllexport]
 pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
     if crate::gl::active() {
@@ -578,7 +594,7 @@ pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
         return crate::opengl32_core::shared::is_enabled(cap);
     }
 
-    0
+    front::is_enabled(cap) as u32
 }
 
 #[win32_derive::dllexport]
@@ -703,6 +719,141 @@ pub fn wglCopyContext(_ctx: &mut Context, src: u32, dst: u32, mask: u32) -> bool
         "one GL context: wglCopyContext copies nothing (every HGLRC is the same context)"
     );
     true
+}
+
+/// Layer planes (overlay/underlay) as Wine has them: layer 0 is the main plane, so its context
+/// is wglCreateContext's; any other layer has no handler (NULL, logged as Wine's FIXME is).
+/// Wine: dlls/opengl32/wgl.c wglCreateLayerContext.
+#[win32_derive::dllexport]
+pub fn wglCreateLayerContext(ctx: &mut Context, hdc: u32, layer: i32) -> u32 {
+    if layer == 0 {
+        return wglCreateContext(ctx, hdc);
+    }
+    log::warn!("wglCreateLayerContext: no handler for layer {layer} (as Wine)");
+    0
+}
+
+/// No layer planes: FALSE, as Wine. Wine: dlls/opengl32/wgl.c wglDescribeLayerPlane.
+#[win32_derive::dllexport]
+pub fn wglDescribeLayerPlane(
+    _ctx: &mut Context,
+    hdc: u32,
+    format: i32,
+    layer: i32,
+    bytes: u32,
+    plpd: u32,
+) -> bool {
+    log::warn!(
+        "wglDescribeLayerPlane({hdc:#x}, {format}, {layer}, {bytes}, {plpd:#x}): no layer planes (FALSE, as Wine)"
+    );
+    false
+}
+
+/// No layer palettes: 0 entries, as Wine. Wine: dlls/opengl32/wgl.c wglGetLayerPaletteEntries.
+#[win32_derive::dllexport]
+pub fn wglGetLayerPaletteEntries(
+    _ctx: &mut Context,
+    hdc: u32,
+    layer: i32,
+    start: i32,
+    count: i32,
+    colors: u32,
+) -> i32 {
+    log::warn!(
+        "wglGetLayerPaletteEntries({hdc:#x}, {layer}, {start}, {count}, {colors:#x}): no layer palettes (0, as Wine)"
+    );
+    0
+}
+
+/// No layer palettes: FALSE, as Wine. Wine: dlls/opengl32/wgl.c wglRealizeLayerPalette.
+#[win32_derive::dllexport]
+pub fn wglRealizeLayerPalette(_ctx: &mut Context, hdc: u32, layer: i32, realize: bool) -> bool {
+    log::warn!(
+        "wglRealizeLayerPalette({hdc:#x}, {layer}, {realize}): no layer palettes (FALSE, as Wine)"
+    );
+    false
+}
+
+/// No layer palettes: 0 entries set, as Wine. Wine: dlls/opengl32/wgl.c wglSetLayerPaletteEntries.
+#[win32_derive::dllexport]
+pub fn wglSetLayerPaletteEntries(
+    _ctx: &mut Context,
+    hdc: u32,
+    layer: i32,
+    start: i32,
+    count: i32,
+    colors: u32,
+) -> i32 {
+    log::warn!(
+        "wglSetLayerPaletteEntries({hdc:#x}, {layer}, {start}, {count}, {colors:#x}): no layer palettes (0, as Wine)"
+    );
+    0
+}
+
+const WGL_SWAP_MAIN_PLANE: u32 = 1;
+
+/// The main plane swaps as SwapBuffers does; other planes don't exist and are ignored (TRUE),
+/// as Wine. Wine: dlls/opengl32/wgl.c wglSwapLayerBuffers (wglSwapBuffers for the main plane,
+/// a WARN for the rest).
+#[win32_derive::dllexport]
+pub fn wglSwapLayerBuffers(ctx: &mut Context, hdc: u32, planes: u32) -> bool {
+    if planes & WGL_SWAP_MAIN_PLANE != 0 && !crate::gdi32::SwapBuffers(ctx, hdc) {
+        return false;
+    }
+    let rest = planes & !WGL_SWAP_MAIN_PLANE;
+    if rest != 0 {
+        log::warn!("wglSwapLayerBuffers: layers {rest:#x} unhandled (as Wine)");
+    }
+    true
+}
+
+/// Font display lists. Wine builds them from GetGlyphOutline (bitmaps through glBitmap, outlines
+/// through GLU tessellation); winapi has neither display lists (glNewList) nor drawn bitmaps, so
+/// it refuses: FALSE, the failure Wine returns, and a faked-registry entry because it does less.
+/// Wine: dlls/opengl32/wgl.c wglUseFontBitmaps_common, wglUseFontOutlines_common.
+#[win32_derive::dllexport]
+pub fn wglUseFontBitmapsA(
+    _ctx: &mut Context,
+    hdc: u32,
+    first: u32,
+    count: u32,
+    list_base: u32,
+) -> bool {
+    let _ = (hdc, first, count, list_base);
+    crate::faked::faked!(
+        "opengl32",
+        "wglUseFontBitmapsA refused (FALSE): no display lists or glBitmap drawing"
+    );
+    false
+}
+
+/// See wglUseFontBitmapsA. Wine: dlls/opengl32/wgl.c wglUseFontOutlinesA.
+#[win32_derive::dllexport]
+pub fn wglUseFontOutlinesA(
+    _ctx: &mut Context,
+    hdc: u32,
+    first: u32,
+    count: u32,
+    list_base: u32,
+    deviation: f32,
+    extrusion: f32,
+    format: i32,
+    lpgmf: u32,
+) -> bool {
+    let _ = (
+        hdc, first, count, list_base, deviation, extrusion, format, lpgmf,
+    );
+    crate::faked::faked!(
+        "opengl32",
+        "wglUseFontOutlinesA refused (FALSE): no display lists or GLU tessellation"
+    );
+    false
+}
+
+/// An undocumented export; Wine's returns 0 and does nothing. Wine: dlls/opengl32/wgl.c glDebugEntry.
+#[win32_derive::dllexport]
+pub fn glDebugEntry(_ctx: &mut Context, _unknown1: i32, _unknown2: i32) -> i32 {
+    0
 }
 
 /// Extension entry points: the core profile's (opengl32_core, when the program's layout has
@@ -995,6 +1146,7 @@ pub fn glTexGenfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     );
 }
 
+// Mesa: main/stencil.c _mesa_ClearStencil
 #[win32_derive::dllexport]
 pub fn glClearStencil(_ctx: &mut Context, a0: i32) {
     if crate::gl::active() {
@@ -1005,6 +1157,8 @@ pub fn glClearStencil(_ctx: &mut Context, a0: i32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::clear_stencil(a0);
     }
+
+    front::clear_stencil(a0);
 }
 
 #[win32_derive::dllexport]
@@ -1105,6 +1259,7 @@ pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {
     );
 }
 
+// Mesa: main/blend.c _mesa_ColorMask
 #[win32_derive::dllexport]
 pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     if crate::gl::active() {
@@ -1115,6 +1270,8 @@ pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::color_mask([a0 != 0, a1 != 0, a2 != 0, a3 != 0]);
     }
+
+    front::color_mask([a0 != 0, a1 != 0, a2 != 0, a3 != 0]);
 }
 
 #[win32_derive::dllexport]
@@ -1131,6 +1288,7 @@ pub fn glShadeModel(_ctx: &mut Context, a0: u32) {
     );
 }
 
+// Mesa: main/polygon.c _mesa_FrontFace
 #[win32_derive::dllexport]
 pub fn glFrontFace(_ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1141,8 +1299,11 @@ pub fn glFrontFace(_ctx: &mut Context, a0: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::front_face(a0);
     }
+
+    front::front_face(a0);
 }
 
+// Mesa: main/hint.c _mesa_Hint (stores the mode; drawing ignores it)
 #[win32_derive::dllexport]
 pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {
     if crate::gl::active() {
@@ -1150,7 +1311,9 @@ pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {
         crate::gl::exports::glHint(_ctx, a0 as _, a1 as _);
         return;
     }
-    // GL 1.x front: nothing to do. A hint may be ignored (GL 1.1 spec 5.6; Mesa: main/hint.c only stores it).
+    // GL 1.x front: hints don't change drawing (GL 1.5 5.6 lets an implementation ignore
+    // them); the mode is kept for glGet.
+    front::hint(a0, a1);
 }
 
 #[win32_derive::dllexport]
@@ -1302,6 +1465,7 @@ pub fn glFogiv(ctx: &mut Context, a0: u32, a1: u32) {
     front::fog(a0, &v);
 }
 
+// Mesa: main/lines.c _mesa_LineWidth (width <= 0: GL_INVALID_VALUE, unchanged)
 #[win32_derive::dllexport]
 pub fn glLineWidth(_ctx: &mut Context, a0: f32) {
     if crate::gl::active() {
@@ -1312,6 +1476,8 @@ pub fn glLineWidth(_ctx: &mut Context, a0: f32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::line_width(a0);
     }
+
+    front::line_width(a0);
 }
 
 #[win32_derive::dllexport]
@@ -1386,6 +1552,7 @@ pub fn glPopClientAttrib(_ctx: &mut Context) {
     );
 }
 
+// Mesa: main/stencil.c _mesa_StencilFunc (both faces)
 #[win32_derive::dllexport]
 pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
     if crate::gl::active() {
@@ -1396,8 +1563,11 @@ pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_func(a0, a1, a2);
     }
+
+    front::stencil_func(a0, a1, a2);
 }
 
+// Mesa: main/stencil.c _mesa_StencilOp (both faces)
 #[win32_derive::dllexport]
 pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if crate::gl::active() {
@@ -1408,8 +1578,11 @@ pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_op(a0, a1, a2);
     }
+
+    front::stencil_op(a0, a1, a2);
 }
 
+// Mesa: main/stencil.c _mesa_StencilMask (both faces)
 #[win32_derive::dllexport]
 pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1420,6 +1593,8 @@ pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_mask(a0);
     }
+
+    front::stencil_mask(a0);
 }
 
 #[win32_derive::dllexport]
@@ -1651,6 +1826,13 @@ pub fn glRasterPos2f(_ctx: &mut Context, a0: f32, a1: f32) {
 
 #[win32_derive::dllexport]
 pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32, a5: f32, a6: u32) {
+    // Known gap, as glDrawPixels: no raster position, so the bitmap is neither drawn nor
+    // advances it (GL 1.1 spec 3.7 "Bitmaps"). Registered, never silent.
+    let _ = (a0, a1, a2, a3, a4, a5, a6);
+    crate::faked::faked!(
+        "opengl32",
+        "glBitmap: nothing is drawn and the raster position doesn't move (GL 1.1 spec 3.7)"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -1675,24 +1857,6 @@ pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {
 }
 
 // Without the x64 feature these are stubs (see front.rs's versions).
-#[cfg(not(feature = "x64"))]
-#[win32_derive::dllexport]
-pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexParameterf(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    if crate::opengl32_core::active() {
-        return crate::opengl32_core::shared::tex_parameter(
-            None,
-            a0,
-            a1,
-            crate::opengl32_core::shared::TexParam::F(a2),
-        );
-    }
-}
-
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]
 pub fn glTranslatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
@@ -1759,4 +1923,69 @@ pub fn glArrayElement(_ctx: &mut Context, a0: i32) {
         "opengl32",
         "glArrayElement (without the x64 feature): no vertex emitted"
     );
+}
+
+/// Layer planes, font lists and glDebugEntry as Wine has them (dlls/opengl32/wgl.c; Wine's
+/// opengl32 tests don't cover them, so these are the checks).
+#[cfg(test)]
+mod wgl_tests {
+    use super::*;
+
+    #[test]
+    fn layer_planes_refused_as_wine() {
+        let mut ctx = crate::test_util::context();
+        // Layer 0 is wglCreateContext's (not made here: it needs a renderer); others are NULL.
+        assert_eq!(wglCreateLayerContext(&mut ctx, 0x1234, 1), 0);
+        assert_eq!(wglCreateLayerContext(&mut ctx, 0x1234, -1), 0);
+        assert!(!wglDescribeLayerPlane(&mut ctx, 0x1234, 1, 1, 32, 0x2000));
+        assert_eq!(
+            wglGetLayerPaletteEntries(&mut ctx, 0x1234, 1, 0, 16, 0x2000),
+            0
+        );
+        assert_eq!(
+            wglSetLayerPaletteEntries(&mut ctx, 0x1234, 1, 0, 16, 0x2000),
+            0
+        );
+        assert!(!wglRealizeLayerPalette(&mut ctx, 0x1234, 1, true));
+        // Only overlay planes (WGL_SWAP_OVERLAY1 = 2): ignored, TRUE, nothing swapped.
+        assert!(wglSwapLayerBuffers(&mut ctx, 0x1234, 2));
+        assert!(wglSwapLayerBuffers(&mut ctx, 0x1234, 0));
+    }
+
+    #[test]
+    fn font_lists_refused_and_registered() {
+        let mut ctx = crate::test_util::context();
+        assert!(!wglUseFontBitmapsA(&mut ctx, 0x1234, 0, 256, 1000));
+        assert!(!wglUseFontOutlinesA(
+            &mut ctx, 0x1234, 0, 256, 1000, 0.0, 0.1, 1, 0
+        ));
+        let snap = crate::faked::snapshot();
+        for f in ["wglUseFontBitmapsA", "wglUseFontOutlinesA"] {
+            assert!(
+                snap.iter().any(|(_k, area, what, n)| *area == "opengl32"
+                    && what.starts_with(f)
+                    && *n > 0),
+                "{f} not in the faked registry"
+            );
+        }
+    }
+
+    #[test]
+    fn gl_debug_entry_is_zero() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(glDebugEntry(&mut ctx, 1, 2), 0);
+    }
+
+    #[test]
+    fn gl_bitmap_is_registered() {
+        let mut ctx = crate::test_util::context();
+        glBitmap(&mut ctx, 8, 8, 0.0, 0.0, 8.0, 0.0, 0x2000);
+        assert!(
+            crate::faked::snapshot()
+                .iter()
+                .any(|(_k, area, what, n)| *area == "opengl32"
+                    && what.starts_with("glBitmap")
+                    && *n > 0)
+        );
+    }
 }

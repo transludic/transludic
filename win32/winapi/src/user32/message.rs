@@ -261,6 +261,9 @@ impl MessageQueue {
         for message in super::script::due_events() {
             self.enqueue_message(message);
         }
+        for message in super::input::take_injected() {
+            self.enqueue_message(message);
+        }
         let Some(message) = host::host().poll() else {
             return;
         };
@@ -272,6 +275,9 @@ impl MessageQueue {
     pub fn poll_host_all(&mut self) {
         crate::bot::tick();
         for message in super::script::due_events() {
+            self.enqueue_message(message);
+        }
+        for message in super::input::take_injected() {
             self.enqueue_message(message);
         }
         while let Some(message) = host::host().poll() {
@@ -372,6 +378,18 @@ impl MessageQueue {
                 | host::Message::MouseMove(mouse) => input.on_mouse(mouse),
                 _ => {}
             }
+        }
+        // DirectInput's event notification (auto-repeat changes no device state).
+        match &msg {
+            host::Message::KeyDown(key) | host::Message::KeyUp(key) if !key.repeat => {
+                crate::dinput::notify(crate::dinput::DeviceKind::Keyboard)
+            }
+            host::Message::MouseDown(_)
+            | host::Message::MouseUp(_)
+            | host::Message::MouseMove(_) => {
+                crate::dinput::notify(crate::dinput::DeviceKind::Mouse)
+            }
+            _ => {}
         }
 
         // No window yet (input while the program starts, or a page reload's leftover keys): the
