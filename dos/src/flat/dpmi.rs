@@ -806,7 +806,7 @@ fn real_mode_call(ctx: &mut Context, at: u32) {
                 fail(ctx, 0x8011);
                 return;
             };
-            runtime::dos::set_seg_base(ss_sel, rm.ss as u32 * 16);
+            runtime::dos::set_seg_base(ss_sel, u32::from(rm.ss).wrapping_mul(16));
             let saved = (ctx.cpu.regs, ctx.cpu.flags);
             ctx.cpu.regs.edi = regs_ofs;
             ctx.cpu.regs.esi = rm.sp as u32;

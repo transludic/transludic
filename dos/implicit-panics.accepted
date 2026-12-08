@@ -7,7 +7,6 @@
 # slice-api, str-slice, unwrap, explicit) says why it can't fire; 'baseline' keys (indexing and
 # overflow arithmetic of the emulated devices, opl3's port of ymfm) are tracked here so that new
 # ones fail the gate, not individually proven safe.
-dosapi.rs::first_mcb::arith::state().psp_segment-1 1  # baseline
 dosapi.rs::get_vector::index::ivt(&mutctx.memory)[nasusize] 1  # baseline
 dosapi.rs::indos::arith::SDA.1+1 1  # baseline
 dosapi.rs::load_overlay::arith::at+image.len() 1  # baseline
@@ -20,20 +19,9 @@ dosapi.rs::load_overlay::index::word[1] 1  # baseline
 dosapi.rs::load_overlay::slice-api::.copy_from_slice(&v.to_le_bytes()) 1  # mz() checked start <= end <= len; dest and word come from get_mut with the same lengths
 dosapi.rs::load_overlay::slice-api::.copy_from_slice(image) 1  # mz() checked start <= end <= len; dest and word come from get_mut with the same lengths
 dosapi.rs::load_overlay::slice::buf[m.image.0..m.image.1] 1  # mz() checked start <= end <= len; dest and word come from get_mut with the same lengths
-dosapi.rs::mcb::alloc::arith::seg+1 1  # baseline
-dosapi.rs::mcb::alloc::arith::seg+1+size 1  # baseline
 dosapi.rs::mcb::at::arith::segasusize*16 1  # seg*16+16 <= 0x100000 <= REAL_MEMORY for any u16 seg; 16 bytes always form an MCB
 dosapi.rs::mcb::at::slice::mem.bytes[segasusize*16..][..16] 1  # seg*16+16 <= 0x100000 <= REAL_MEMORY for any u16 seg; 16 bytes always form an MCB
 dosapi.rs::mcb::at::unwrap::MCB::mut_from_bytes(&mutmem.bytes[segasusize*16..][..16]).unwrap() 1  # seg*16+16 <= 0x100000 <= REAL_MEMORY for any u16 seg; 16 bytes always form an MCB
-dosapi.rs::mcb::free::arith::block-1 1  # baseline
-dosapi.rs::mcb::init::arith::TOP-first-1 1  # baseline
-dosapi.rs::mcb::merge::arith::m.size.get()+1+size 1  # baseline
-dosapi.rs::mcb::merge::arith::seg+1+m.size.get() 1  # baseline
-dosapi.rs::mcb::resize::arith::seg+1+size 1  # baseline
-dosapi.rs::mcb::resize::arith::size+1+n.size.get() 1  # baseline
-dosapi.rs::mcb::resize::arith::size+1+nsize 1  # baseline
-dosapi.rs::mcb::split::arith::seg+1+paras 2  # baseline
-dosapi.rs::mcb::split::arith::size-paras-1 1  # baseline
 dosapi.rs::mz::arith::(pagesasusize).checked_sub(1)?*512+nasusize 1  # baseline
 dosapi.rs::mz::arith::hdrasusize*16 1  # baseline
 dosapi.rs::mz::arith::o+1 1  # baseline
@@ -221,7 +209,6 @@ flat/dpmi.rs::real_mode_call::arith::(rm.ip-vofs) 1  # baseline
 flat/dpmi.rs::real_mode_call::arith::at+28 1  # baseline
 flat/dpmi.rs::real_mode_call::arith::atasusize+0x32 2  # baseline
 flat/dpmi.rs::real_mode_call::arith::regsasusize+0x32 2  # baseline
-flat/dpmi.rs::real_mode_call::arith::rm.ssasu32*16+rm.spasu32 1  # baseline
 flat/dpmi.rs::real_mode_call::arith::vofs+0xff 1  # baseline
 flat/dpmi.rs::real_mode_call::index::state().callbacks[i] 1  # baseline
 flat/dpmi.rs::real_mode_call::slice-api::.copy_from_slice(&bytes) 2  # bounds checked just before (both call structures within memory)
@@ -273,9 +260,6 @@ flat/hw.rs::Pic::data::index::self.mask[chip] 1  # baseline
 flat/hw.rs::Pic::masked::arith::(irq-8) 1  # baseline
 flat/hw.rs::Pic::read::arith::(chip*8) 1  # baseline
 flat/hw.rs::Pic::read::index::self.read_isr[chip] 1  # baseline
-flat/hw.rs::Pit::count0::arith::(self.divisorasu64-elapsed) 1  # baseline
-flat/hw.rs::Pit::count0::div::now.saturating_sub(self.last)%self.divisorasu64 1  # PIT divisors are 1..=65536: Access::write maps 0 to 65536, the default is 65536
-flat/hw.rs::Pit::count2::arith::(self.ch2_divisorasu64-elapsed%self.ch2_divisorasu64) 1  # baseline
 flat/hw.rs::Pit::guest_ms::arith::(self.delivered*1000/PIT_HZ) 1  # baseline
 flat/hw.rs::Pit::guest_ms::arith::self.delivered*1000 1  # baseline
 flat/hw.rs::Pit::next_due_ms::arith::((self.last+self.divisorasu64)*1000/PIT_HZ) 1  # baseline
@@ -295,11 +279,9 @@ flat/hw.rs::ns_to_pit::arith::nsasu128*PIT_HZasu128 1  # baseline
 flat/hw.rs::poll_host::arith::x-lx 2  # baseline
 flat/hw.rs::poll_host::arith::y-ly 2  # baseline
 flat/hw.rs::port_in::arith::(now/15_000) 1  # baseline
-flat/hw.rs::port_in::arith::port+1 1  # baseline
 flat/hw.rs::port_in::index::st.vga.crtc[(st.vga.crtc_index&0x1f)asusize] 1  # baseline
 flat/hw.rs::port_in::index::st.vga.gc[(st.vga.gc_indexasusize).min(8)] 1  # baseline
 flat/hw.rs::port_in::index::st.vga.seq[(st.vga.seq_index&7)asusize] 1  # baseline
-flat/hw.rs::port_out::arith::port+1 1  # baseline
 flat/hw.rs::port_out::index::st.vga.crtc[i] 1  # baseline
 flat/hw.rs::port_out::index::st.vga.gc[i] 1  # baseline
 flat/hw.rs::port_out::index::st.vga.seq[i] 1  # baseline
