@@ -93,6 +93,52 @@ pub struct Gl {
     pack_align: u32,
     #[cfg(feature = "x64")]
     unpack_align: u32,
+    /// The state the program reads back (glIsEnabled, glGet*), as it last set it.
+    shadow: Shadow,
+}
+
+/// GL 1.x state kept for reads (the page's WebGL state can't be read without a round trip),
+/// with GL's initial values (GL 1.5 spec, tables 6.20 (pixel ops), 6.21 (framebuffer control),
+/// 6.13 (rasterization), 6.29 (hints)).
+#[derive(Clone)]
+struct Shadow {
+    /// Capabilities GLES has (GLES_CAPS) that are on.
+    caps: Vec<u32>,
+    color_mask: [bool; 4],
+    depth_mask: bool,
+    /// glStencilFunc: function, reference, value mask.
+    stencil_func: (u32, i32, u32),
+    /// glStencilOp: stencil fail, depth fail, depth pass.
+    stencil_op: [u32; 3],
+    stencil_mask: u32,
+    clear_stencil: i32,
+    front_face: u32,
+    line_width: f32,
+    /// glHint's (target, mode) pairs set so far; any other target is GL_DONT_CARE.
+    hints: Vec<(u32, u32)>,
+}
+
+const GL_ALWAYS: u32 = 0x0207;
+const GL_KEEP: u32 = 0x1e00;
+const GL_CCW: u32 = 0x0901;
+const GL_DONT_CARE: u32 = 0x1100;
+const GL_FRONT_AND_BACK: u32 = 0x0408;
+
+impl Default for Shadow {
+    fn default() -> Self {
+        Shadow {
+            caps: vec![0x0bd0], // GL_DITHER starts on
+            color_mask: [true; 4],
+            depth_mask: true,
+            stencil_func: (GL_ALWAYS, 0, !0),
+            stencil_op: [GL_KEEP; 3],
+            stencil_mask: !0,
+            clear_stencil: 0,
+            front_face: GL_CCW,
+            line_width: 1.,
+            hints: Vec::new(),
+        }
+    }
 }
 
 thread_local! {
@@ -250,6 +296,7 @@ impl Gl {
             pack_align: 4,
             #[cfg(feature = "x64")]
             unpack_align: 4,
+            shadow: Shadow::default(),
         }
     }
 
@@ -891,9 +938,136 @@ fn set_cap(cap: u32, on: bool) {
         GL_TEXTURE_2D => g.texturing = on,
         GL_ALPHA_TEST => g.alpha_test = on,
         GL_FOG => g.fog.enabled = on,
-        c if GLES_CAPS.contains(&c) => g.r.set_cap(c, on),
+        c if GLES_CAPS.contains(&c) => {
+            g.shadow.caps.retain(|&x| x != c);
+            if on {
+                g.shadow.caps.push(c);
+            }
+            g.r.set_cap(c, on)
+        }
         _ => {}
     });
+}
+
+/// glIsEnabled on the GL 1.x front: what glEnable/glDisable and glEnableClientState set.
+pub fn is_enabled(cap: u32) -> bool {
+    with(|g| match cap {
+        GL_TEXTURE_2D => g.texturing,
+        GL_ALPHA_TEST => g.alpha_test,
+        GL_FOG => g.fog.enabled,
+        GL_VERTEX_ARRAY => g.vertex_array.enabled,
+        GL_COLOR_ARRAY => g.color_array.enabled,
+        GL_TEXTURE_COORD_ARRAY => g.uv_array.enabled,
+        c => g.shadow.caps.contains(&c),
+    })
+}
+
+/// glColorMask (GL 1.5 4.2.2).
+pub fn color_mask(m: [bool; 4]) {
+    change(|g| {
+        g.shadow.color_mask = m;
+        unsafe { g.r.gl.color_mask(m[0], m[1], m[2], m[3]) }
+    });
+}
+
+/// glStencilFunc (GL 1.5 4.1.5): both faces, as GL 1.x has one stencil state.
+pub fn stencil_func(func: u32, reference: i32, mask: u32) {
+    change(|g| {
+        g.shadow.stencil_func = (func, reference, mask);
+        unsafe {
+            g.r.gl
+                .stencil_func_separate(GL_FRONT_AND_BACK, func, reference, mask)
+        }
+    });
+}
+
+/// glStencilOp (GL 1.5 4.1.5).
+pub fn stencil_op(fail: u32, zfail: u32, zpass: u32) {
+    change(|g| {
+        g.shadow.stencil_op = [fail, zfail, zpass];
+        unsafe {
+            g.r.gl
+                .stencil_op_separate(GL_FRONT_AND_BACK, fail, zfail, zpass)
+        }
+    });
+}
+
+/// glStencilMask (GL 1.5 4.2.2).
+pub fn stencil_mask(mask: u32) {
+    change(|g| {
+        g.shadow.stencil_mask = mask;
+        unsafe { g.r.gl.stencil_mask_separate(GL_FRONT_AND_BACK, mask) }
+    });
+}
+
+/// glClearStencil (GL 1.5 4.2.3).
+pub fn clear_stencil(s: i32) {
+    change(|g| {
+        g.shadow.clear_stencil = s;
+        unsafe { g.r.gl.clear_stencil(s) }
+    });
+}
+
+/// glFrontFace (GL 1.5 2.14.1).
+pub fn front_face(mode: u32) {
+    change(|g| {
+        g.shadow.front_face = mode;
+        unsafe { g.r.gl.front_face(mode) }
+    });
+}
+
+/// glLineWidth (GL 1.5 3.4.2). WebGL draws only width 1 (its aliased range is [1, 1]); the
+/// width is kept and read back as set.
+pub fn line_width(width: f32) {
+    if width <= 0. {
+        return; // GL_INVALID_VALUE: no change
+    }
+    change(|g| {
+        g.shadow.line_width = width;
+        unsafe { g.r.gl.line_width(width) }
+    });
+}
+
+/// glHint (GL 1.5 5.6): "the interpretation of hints is implementation dependent"; an
+/// implementation may ignore them, as this one does for drawing. The mode is kept for
+/// glGet (Mesa: main/hint.c stores it the same way).
+pub fn hint(target: u32, mode: u32) {
+    with(|g| {
+        g.shadow.hints.retain(|&(t, _)| t != target);
+        g.shadow.hints.push((target, mode));
+    });
+}
+
+/// glGet* of the state above, as GL's values (booleans 0/1), or None for another pname.
+pub fn get(pname: u32) -> Option<Vec<f64>> {
+    let b = |x: bool| if x { 1. } else { 0. };
+    with(|g| {
+        let s = &g.shadow;
+        Some(match pname {
+            0x0c23 => s.color_mask.iter().map(|&x| b(x)).collect(), // GL_COLOR_WRITEMASK
+            0x0b72 => vec![b(s.depth_mask)],                        // GL_DEPTH_WRITEMASK
+            0x0b92 => vec![s.stencil_func.0 as f64],                // GL_STENCIL_FUNC
+            0x0b97 => vec![s.stencil_func.1 as f64],                // GL_STENCIL_REF
+            0x0b93 => vec![s.stencil_func.2 as i32 as f64],         // GL_STENCIL_VALUE_MASK
+            0x0b94 => vec![s.stencil_op[0] as f64],                 // GL_STENCIL_FAIL
+            0x0b95 => vec![s.stencil_op[1] as f64],                 // GL_STENCIL_PASS_DEPTH_FAIL
+            0x0b96 => vec![s.stencil_op[2] as f64],                 // GL_STENCIL_PASS_DEPTH_PASS
+            0x0b98 => vec![s.stencil_mask as i32 as f64],           // GL_STENCIL_WRITEMASK
+            0x0b91 => vec![s.clear_stencil as f64],                 // GL_STENCIL_CLEAR_VALUE
+            0x0b46 => vec![s.front_face as f64],                    // GL_FRONT_FACE
+            0x0b21 => vec![s.line_width as f64],                    // GL_LINE_WIDTH
+            // GL_PERSPECTIVE_CORRECTION_HINT .. GL_FOG_HINT
+            t @ 0x0c50..=0x0c54 => {
+                let mode = s
+                    .hints
+                    .iter()
+                    .find(|&&(x, _)| x == t)
+                    .map_or(GL_DONT_CARE, |&(_, m)| m);
+                vec![mode as f64]
+            }
+            _ => return None,
+        })
+    })
 }
 
 #[win32_derive::dllexport]
@@ -1239,7 +1413,6 @@ pub fn glTranslatef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
     change(|g| g.matrices.mult(&m));
 }
 
-#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glTexParameterf(ctx: &mut Context, target: u32, pname: u32, value: f32) {
     if crate::gl::active() {
@@ -1369,7 +1542,10 @@ pub fn glDepthMask(_ctx: &mut Context, m: u32) {
         return crate::opengl32_core::shared::depth_mask(m != 0);
     }
 
-    change(|g| unsafe { g.r.gl.depth_mask(m != 0) });
+    change(|g| {
+        g.shadow.depth_mask = m != 0;
+        unsafe { g.r.gl.depth_mask(m != 0) }
+    });
 }
 
 #[win32_derive::dllexport]
@@ -1561,5 +1737,251 @@ mod tests {
         assert_eq!(upload_len(0, 4, 4, 4), 0);
         assert_eq!(upload_len(4, 0, 4, 4), 0);
         assert_eq!(upload_len(-1, 4, 4, 4), 0);
+    }
+}
+
+/// The GL 1.x front's state calls on a real GLES 3 context (EGL surfaceless, as native runs
+/// use): each sets the driver's state, reads back as set (glGet*, glIsEnabled), and changes
+/// what is drawn as GL 1.x says. Skipped when no EGL device is available.
+#[cfg(all(test, not(target_family = "wasm")))]
+mod state_tests {
+    use super::*;
+    use crate::opengl32 as gl;
+
+    const SCRATCH: u32 = 0x4000;
+    const GL_TRIANGLE_FAN: u32 = 6;
+    const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
+    const GL_STENCIL_BUFFER_BIT: u32 = 0x400;
+    const GL_STENCIL_TEST: u32 = 0x0b90;
+    const GL_CULL_FACE: u32 = 0x0b44;
+    const GL_EQUAL: u32 = 0x0202;
+    const GL_REPLACE: u32 = 0x1e01;
+    const GL_CW: u32 = 0x0900;
+
+    /// A test context and a 64x64 GL 1.x context current on this thread.
+    fn setup() -> Option<Context> {
+        let glc = match super::super::egl::create() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no EGL context, skipped: {e}");
+                return None;
+            }
+        };
+        let r = Renderer::new(glc, 64, 64).ok()?;
+        GL.with_borrow_mut(|g| *g = Some(Gl::new(r)));
+        Some(crate::test_util::context())
+    }
+
+    fn driver_i(pname: u32) -> i32 {
+        with(|g| unsafe { g.r.gl.get_parameter_i32(pname) })
+    }
+
+    fn get_i(ctx: &mut Context, pname: u32, n: u32) -> Vec<i32> {
+        gl::glGetIntegerv(ctx, pname, SCRATCH);
+        (0..n)
+            .map(|i| ctx.memory.read::<i32>(SCRATCH + 4 * i))
+            .collect()
+    }
+
+    fn get_b(ctx: &mut Context, pname: u32, n: u32) -> Vec<u8> {
+        gl::glGetBooleanv(ctx, pname, SCRATCH);
+        (0..n).map(|i| ctx.memory.read::<u8>(SCRATCH + i)).collect()
+    }
+
+    /// Clear to black, then a white quad over the whole viewport, wound counter-clockwise
+    /// (or clockwise), and the center pixel.
+    fn draw(ctx: &mut Context, clockwise: bool) -> [u8; 4] {
+        glClearColor(ctx, 0., 0., 0., 0.);
+        glClear(ctx, GL_COLOR_BUFFER_BIT);
+        quad(ctx, clockwise)
+    }
+
+    fn quad(ctx: &mut Context, clockwise: bool) -> [u8; 4] {
+        glColor4f(ctx, 1., 1., 1., 1.);
+        glBegin(ctx, GL_TRIANGLE_FAN);
+        let mut corners = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)];
+        if clockwise {
+            corners.reverse();
+        }
+        for (x, y) in corners {
+            glVertex2f(ctx, x, y);
+        }
+        glEnd(ctx);
+        let mut px = [0u8; 4];
+        with(|g| {
+            g.flush();
+            g.r.read_rect(32, 32, 1, 1, &mut px)
+        });
+        px
+    }
+
+    #[test]
+    fn color_mask() {
+        let Some(mut ctx) = setup() else { return };
+        assert_eq!(get_b(&mut ctx, 0x0c23, 4), [1, 1, 1, 1]);
+        assert_eq!(draw(&mut ctx, false), [255, 255, 255, 255]);
+        // Green off: the quad leaves it as cleared. (DX's OpenGlDrv: PF_Invisible.)
+        glClearColor(&mut ctx, 0., 0., 0., 0.);
+        glClear(&mut ctx, GL_COLOR_BUFFER_BIT);
+        gl::glColorMask(&mut ctx, 1, 0, 1, 1);
+        assert_eq!(quad(&mut ctx, false), [255, 0, 255, 255]);
+        assert_eq!(get_b(&mut ctx, 0x0c23, 4), [1, 0, 1, 1]);
+        let mut m = [0u8; 4];
+        with(|g| unsafe {
+            let mut v = [0i32; 4];
+            g.r.gl.get_parameter_i32_slice(0x0c23, &mut v);
+            m = v.map(|x| x as u8);
+        });
+        assert_eq!(m, [1, 0, 1, 1]);
+        // Nothing written at all: glClear is masked too (GL 1.5 4.2.3).
+        gl::glColorMask(&mut ctx, 0, 0, 0, 0);
+        glClearColor(&mut ctx, 0., 1., 0., 1.);
+        glClear(&mut ctx, GL_COLOR_BUFFER_BIT);
+        assert_eq!(quad(&mut ctx, false), [255, 0, 255, 255]);
+    }
+
+    #[test]
+    fn depth_mask() {
+        let Some(mut ctx) = setup() else { return };
+        assert_eq!(get_b(&mut ctx, 0x0b72, 1), [1]);
+        glDepthMask(&mut ctx, 0);
+        assert_eq!(get_b(&mut ctx, 0x0b72, 1), [0]);
+        assert_eq!(driver_i(0x0b72), 0);
+    }
+
+    #[test]
+    fn stencil_func_and_clear() {
+        let Some(mut ctx) = setup() else { return };
+        assert_eq!(get_i(&mut ctx, 0x0b92, 1), [GL_ALWAYS as i32]);
+        assert_eq!(get_i(&mut ctx, 0x0b93, 1), [-1]);
+        gl::glClearStencil(&mut ctx, 1);
+        assert_eq!(get_i(&mut ctx, 0x0b91, 1), [1]);
+        assert_eq!(driver_i(0x0b91), 1);
+        glClear(&mut ctx, GL_STENCIL_BUFFER_BIT);
+        glEnable(&mut ctx, GL_STENCIL_TEST);
+        gl::glStencilFunc(&mut ctx, GL_EQUAL, 1, 0xff);
+        assert_eq!(draw(&mut ctx, false), [255, 255, 255, 255]);
+        gl::glStencilFunc(&mut ctx, GL_EQUAL, 0, 0xff);
+        assert_eq!(draw(&mut ctx, false), [0, 0, 0, 0]);
+        assert_eq!(get_i(&mut ctx, 0x0b92, 1), [GL_EQUAL as i32]);
+        assert_eq!(get_i(&mut ctx, 0x0b97, 1), [0]);
+        assert_eq!(get_i(&mut ctx, 0x0b93, 1), [0xff]);
+        assert_eq!(driver_i(0x0b92), GL_EQUAL as i32);
+        assert_eq!(driver_i(0x8800), GL_EQUAL as i32); // GL_STENCIL_BACK_FUNC
+    }
+
+    #[test]
+    fn stencil_op_and_mask() {
+        let Some(mut ctx) = setup() else { return };
+        for pname in [0x0b94, 0x0b95, 0x0b96] {
+            assert_eq!(get_i(&mut ctx, pname, 1), [GL_KEEP as i32]);
+        }
+        gl::glClearStencil(&mut ctx, 0);
+        glClear(&mut ctx, GL_STENCIL_BUFFER_BIT);
+        glEnable(&mut ctx, GL_STENCIL_TEST);
+        // Write 2 where the quad passes, then draw only where the stencil is 2.
+        gl::glStencilFunc(&mut ctx, GL_ALWAYS, 2, 0xff);
+        gl::glStencilOp(&mut ctx, GL_KEEP, GL_KEEP, GL_REPLACE);
+        assert_eq!(get_i(&mut ctx, 0x0b96, 1), [GL_REPLACE as i32]);
+        assert_eq!(driver_i(0x0b96), GL_REPLACE as i32);
+        draw(&mut ctx, false);
+        gl::glStencilFunc(&mut ctx, GL_EQUAL, 2, 0xff);
+        assert_eq!(draw(&mut ctx, false), [255, 255, 255, 255]);
+        // A write mask of 0 keeps the stencil: replacing with 3 changes nothing.
+        gl::glStencilMask(&mut ctx, 0);
+        assert_eq!(get_i(&mut ctx, 0x0b98, 1), [0]);
+        assert_eq!(driver_i(0x0b98), 0);
+        gl::glStencilFunc(&mut ctx, GL_ALWAYS, 3, 0xff);
+        draw(&mut ctx, false);
+        gl::glStencilFunc(&mut ctx, GL_EQUAL, 2, 0xff);
+        assert_eq!(draw(&mut ctx, false), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn front_face() {
+        let Some(mut ctx) = setup() else { return };
+        assert_eq!(get_i(&mut ctx, 0x0b46, 1), [GL_CCW as i32]);
+        glEnable(&mut ctx, GL_CULL_FACE); // back faces culled
+        assert_eq!(draw(&mut ctx, false), [255, 255, 255, 255]);
+        assert_eq!(draw(&mut ctx, true), [0, 0, 0, 0]);
+        gl::glFrontFace(&mut ctx, GL_CW);
+        assert_eq!(draw(&mut ctx, false), [0, 0, 0, 0]);
+        assert_eq!(draw(&mut ctx, true), [255, 255, 255, 255]);
+        assert_eq!(get_i(&mut ctx, 0x0b46, 1), [GL_CW as i32]);
+        assert_eq!(driver_i(0x0b46), GL_CW as i32);
+    }
+
+    #[test]
+    fn line_width() {
+        let Some(mut ctx) = setup() else { return };
+        assert_eq!(get_i(&mut ctx, 0x0b21, 1), [1]);
+        gl::glLineWidth(&mut ctx, 2.5);
+        gl::glGetFloatv(&mut ctx, 0x0b21, SCRATCH);
+        assert_eq!(ctx.memory.read::<f32>(SCRATCH), 2.5);
+        // GL_INVALID_VALUE: unchanged.
+        gl::glLineWidth(&mut ctx, 0.);
+        gl::glGetFloatv(&mut ctx, 0x0b21, SCRATCH);
+        assert_eq!(ctx.memory.read::<f32>(SCRATCH), 2.5);
+    }
+
+    #[test]
+    fn is_enabled() {
+        let Some(mut ctx) = setup() else { return };
+        assert_eq!(gl::glIsEnabled(&mut ctx, 0x0bd0), 1); // GL_DITHER starts on
+        for cap in [
+            GL_STENCIL_TEST,
+            GL_CULL_FACE,
+            GL_TEXTURE_2D,
+            GL_ALPHA_TEST,
+            GL_FOG,
+        ] {
+            assert_eq!(gl::glIsEnabled(&mut ctx, cap), 0, "{cap:#x}");
+            glEnable(&mut ctx, cap);
+            assert_eq!(gl::glIsEnabled(&mut ctx, cap), 1, "{cap:#x}");
+            glDisable(&mut ctx, cap);
+            assert_eq!(gl::glIsEnabled(&mut ctx, cap), 0, "{cap:#x}");
+        }
+        glEnable(&mut ctx, GL_STENCIL_TEST);
+        assert!(with(|g| unsafe { g.r.gl.is_enabled(GL_STENCIL_TEST) }));
+        glEnableClientState(&mut ctx, GL_VERTEX_ARRAY);
+        assert_eq!(gl::glIsEnabled(&mut ctx, GL_VERTEX_ARRAY), 1);
+        assert_eq!(get_b(&mut ctx, GL_STENCIL_TEST, 1), [0]); // not a glGet pname here
+    }
+
+    #[test]
+    fn tex_parameter_f() {
+        let Some(mut ctx) = setup() else { return };
+        const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+        const GL_NEAREST: u32 = 0x2600;
+        glBindTexture(&mut ctx, GL_TEXTURE_2D, 5);
+        glTexParameterf(
+            &mut ctx,
+            GL_TEXTURE_2D,
+            GL_TEXTURE_MIN_FILTER,
+            GL_NEAREST as f32,
+        );
+        // tex_parameter left texture 5 bound.
+        let got = with(|g| unsafe {
+            g.r.gl
+                .get_tex_parameter_i32(glow::TEXTURE_2D, GL_TEXTURE_MIN_FILTER)
+        });
+        assert_eq!(got, GL_NEAREST as i32);
+    }
+
+    #[test]
+    fn hint() {
+        let Some(mut ctx) = setup() else { return };
+        const GL_PERSPECTIVE_CORRECTION_HINT: u32 = 0x0c50;
+        const GL_NICEST: u32 = 0x1102;
+        assert_eq!(
+            get_i(&mut ctx, GL_PERSPECTIVE_CORRECTION_HINT, 1),
+            [GL_DONT_CARE as i32]
+        );
+        gl::glHint(&mut ctx, GL_PERSPECTIVE_CORRECTION_HINT, GL_NICEST);
+        assert_eq!(
+            get_i(&mut ctx, GL_PERSPECTIVE_CORRECTION_HINT, 1),
+            [GL_NICEST as i32]
+        );
+        assert_eq!(get_i(&mut ctx, 0x0c54, 1), [GL_DONT_CARE as i32]); // GL_FOG_HINT
     }
 }
