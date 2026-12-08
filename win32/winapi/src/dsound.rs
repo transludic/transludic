@@ -1608,9 +1608,9 @@ pub mod IDirectSound {
             // Wine: dlls/dsound/buffer.c secondarybuffer_create: a size that isn't a whole
             // number of blocks (nBlockAlign) is rounded up to one.
             let block = format.frame_bytes().max(1);
-            let size = match desc.dwBufferBytes % block {
+            let size = match desc.dwBufferBytes.checked_rem(block).unwrap_or(0) {
                 0 => desc.dwBufferBytes,
-                r => desc.dwBufferBytes.saturating_add(block - r),
+                r => desc.dwBufferBytes.saturating_add(block.saturating_sub(r)),
             };
             (state.heap().alloc(&mut ctx.memory, size), size)
         };

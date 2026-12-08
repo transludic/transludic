@@ -63,8 +63,8 @@ pub fn StretchBlt(
             && y >= 0
             && w >= 0
             && h >= 0
-            && (x as i64 + w as i64) <= bmp.width as i64
-            && (y as i64 + h as i64) <= bmp.height as i64
+            && (x as i64).saturating_add(w as i64) <= bmp.width as i64
+            && (y as i64).saturating_add(h as i64) <= bmp.height as i64
     };
     if rop != 0xcc0020
         || wDest != wSrc
@@ -80,34 +80,42 @@ pub fn StretchBlt(
         return true;
     }
 
-    let [pixels_src, pixels_dst] = ctx
+    // The source is copied first: it may be the destination bitmap itself (a blit within one
+    // DC, or two DCs holding the same bitmap).
+    let pixels_src = ctx
         .memory
         .bytes
-        .get_disjoint_mut([bmp_src.pixels_range(), bmp_dst.pixels_range()])
-        .unwrap();
-
-    let xSrc = xSrc as u32;
-    let ySrc = ySrc as u32;
-    let xDst = xDest as u32;
-    let yDst = yDest as u32;
-    let wSrc = wSrc as u32;
-    let hSrc = hSrc as u32;
-    let wDst = wDest as u32;
-    for y in 0..hDest as u32 {
-        let dst = &mut pixels_dst[(((yDst + y) * bmp_dst.stride()) + (xDst * 4)) as usize..]
-            [..wDst as usize * 4];
-        let y_src = ySrc + y;
-        bmp_src.read_pixels(
-            &pixels_src,
-            if bmp_src.is_bottom_up {
-                hSrc - y_src - 1
-            } else {
-                y_src
-            },
-            xSrc,
-            xSrc + wSrc,
-            dst,
-        );
+        .get(bmp_src.pixels_range())
+        .unwrap_or_default()
+        .to_vec();
+    let (bmp_src, bmp_dst) = (bmp_src.clone(), bmp_dst.clone());
+    drop(state);
+    let Some(pixels_dst) = ctx.memory.bytes.get_mut(bmp_dst.pixels_range()) else {
+        return false;
+    };
+    // The rectangles are inside both bitmaps (checked above), so these don't wrap.
+    let (x_src, y_src, x_dst, y_dst) = (xSrc as u32, ySrc as u32, xDest as u32, yDest as u32);
+    let (w, h) = (wSrc as u32, hSrc as u32);
+    let stride = bmp_dst.stride() as usize;
+    for y in 0..h {
+        let at = (y_dst.saturating_add(y) as usize)
+            .saturating_mul(stride)
+            .saturating_add((x_dst as usize).saturating_mul(4));
+        let Some(dst) = pixels_dst
+            .get_mut(at..)
+            .and_then(|d| d.get_mut(..(w as usize).saturating_mul(4)))
+        else {
+            break;
+        };
+        let row = y_src.saturating_add(y);
+        // A bottom-up source stores its last row first: its row index counts from the bitmap's
+        // height (it counted from the rectangle's).
+        let row = if bmp_src.is_bottom_up {
+            bmp_src.height.saturating_sub(row).saturating_sub(1)
+        } else {
+            row
+        };
+        bmp_src.read_pixels(&pixels_src, row, x_src, x_src.saturating_add(w), dst);
     }
 
     true

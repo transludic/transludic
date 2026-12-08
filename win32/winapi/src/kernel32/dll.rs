@@ -638,7 +638,9 @@ pub fn K32GetModuleInformation(
     };
     let mut out = [0u8; 12];
     for (dst, v) in out.chunks_exact_mut(4).zip([base, size, entry]) {
-        dst.copy_from_slice(&v.to_le_bytes());
+        for (d, s) in dst.iter_mut().zip(v.to_le_bytes()) {
+            *d = s;
+        }
     }
     crate::guest::write_bytes(&mut ctx.memory, lpmodinfo, &out)
 }

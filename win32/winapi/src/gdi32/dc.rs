@@ -177,7 +177,9 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
             .and_then(|i| pixels.get_mut(i..))
             .and_then(|p| p.get_mut(..4))
         {
-            dst.copy_from_slice(&color.to_pixel());
+            for (d, s) in dst.iter_mut().zip(color.to_pixel()) {
+                *d = s;
+            }
         }
     }
     true
