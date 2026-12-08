@@ -461,9 +461,12 @@ impl MessageQueue {
                 let (x0, y0) = (input.mouse.x, input.mouse.y);
                 let signed = |d: i32| -> Vec<i32> {
                     let reads = dinput_reads(d.saturating_abs(), *DINPUT_ACCEL);
-                    reads.into_iter().map(|v| v * d.signum()).collect()
+                    reads
+                        .into_iter()
+                        .map(|v| v.saturating_mul(d.signum()))
+                        .collect()
                 };
-                let (px, py) = (signed(x - x0), signed(y - y0));
+                let (px, py) = (signed(x.saturating_sub(x0)), signed(y.saturating_sub(y0)));
                 if !px.is_empty() || !py.is_empty() {
                     let (mut cx, mut cy) = (x0, y0);
                     for i in 0..px.len().max(py.len()) {
@@ -543,8 +546,21 @@ impl MessageQueue {
         }
         let (w, h) = super::host_window_size().unwrap_or((640, 480));
         let (x, y) = (
-            x.clamp(0, (w as i32 - 1).max(0)),
-            y.clamp(0, (h as i32 - 1).max(0)),
+            // (Saturating: a host size past i32 is clamped to the window anyway.)
+            x.clamp(
+                0,
+                i32::try_from(w)
+                    .unwrap_or(i32::MAX)
+                    .saturating_sub(1)
+                    .max(0),
+            ),
+            y.clamp(
+                0,
+                i32::try_from(h)
+                    .unwrap_or(i32::MAX)
+                    .saturating_sub(1)
+                    .max(0),
+            ),
         );
         let mut input = state().input.borrow_mut();
         if input.mouse.drives_own() {
