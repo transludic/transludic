@@ -18,7 +18,7 @@
 //!   code).
 //!
 //! **Coverage** (coverage builds, tc TC_COVERAGE=1, which register one byte per block with the
-//! runtime): natively `THESEUS_COVERAGE=<file>` writes them at exit, on a panic and every
+//! runtime): natively `THESEUS_COVERAGE=<file>` (`%p` in it: the process id) writes them at exit, on a panic and every
 //! THESEUS_COVERAGE_EVERY seconds (default 30), as JSON (`coverage_json`); on the web the page
 //! gets where the arrays are and reads them itself from the shared memory, at any time.
 //!
@@ -375,10 +375,26 @@ pub fn dump_coverage() {
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
         .unwrap_or_default();
     let json = coverage_json(&exe, "native");
-    let path = std::path::PathBuf::from(path);
+    let path = std::path::PathBuf::from(coverage_path(&path.to_string_lossy(), std::process::id()));
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// THESEUS_COVERAGE's file name with `%p` replaced by the process id: a test suite that starts the
+/// program many times (tools/bots/regress.sh) keeps each run's dump instead of the last one's.
+#[cfg(not(target_family = "wasm"))]
+fn coverage_path(path: &str, pid: u32) -> String {
+    path.replace("%p", &pid.to_string())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod coverage_path_tests {
+    #[test]
+    fn pid_placeholder() {
+        assert_eq!(super::coverage_path("/t/cov-%p.json", 42), "/t/cov-42.json");
+        assert_eq!(super::coverage_path("/t/cov.json", 42), "/t/cov.json");
     }
 }
 
