@@ -329,9 +329,39 @@ fn unreadable_string(mem: &Memory, func: &str, addr: u32, len: usize) -> bool {
     log::warn!("gdi32: {func}: string at {addr:#x} ({len} bytes) unreadable");
     crate::faked::faked!(
         "gdi32",
-        "GetTextExtentExPoint/ExtTextOut of an unreadable string (Windows faults): FALSE"
+        "a text function given an unreadable string (Windows faults): fails"
     );
     true
+}
+
+/// CreateFont's face name: up to its NUL, at most LF_FACESIZE - 1 characters (Wine: gdi32
+/// CreateFontW's lstrcpynW, CreateFontA's through the ANSI code page), read a character at a time
+/// so a name ending near unmapped memory is whole. None (logged): unreadable before its NUL,
+/// where Windows faults.
+fn read_face_name(mem: &Memory, addr: u32, wide: bool) -> Option<Vec<u16>> {
+    let size = if wide { 2 } else { 1 };
+    let mut name = Vec::new();
+    for i in 0..31u32 {
+        let at = addr.wrapping_add(i.wrapping_mul(size));
+        let Some(b) = guest::bytes(mem, at, size as usize) else {
+            log::warn!("gdi32: CreateFont: face name at {addr:#x} unreadable");
+            crate::faked::faked!(
+                "gdi32",
+                "CreateFont with an unreadable face name (Windows faults): NULL"
+            );
+            return None;
+        };
+        let c = if wide {
+            u16::from_le_bytes([byte(b, 0), byte(b, 1)])
+        } else {
+            crate::kernel32::cp1252_to_unicode(byte(b, 0))
+        };
+        if c == 0 {
+            break;
+        }
+        name.push(c);
+    }
+    Some(name)
 }
 
 fn read_ints(mem: &Memory, addr: u32, count: usize) -> Vec<i32> {
@@ -422,10 +452,10 @@ pub fn CreateFontW(
     let name = if pszFaceName == 0 {
         Vec::new()
     } else {
-        read_w(&ctx.memory, pszFaceName, 32)
-            .into_iter()
-            .map(|c| c as u16)
-            .collect()
+        let Some(name) = read_face_name(&ctx.memory, pszFaceName, true) else {
+            return HGDIOBJ::null();
+        };
+        name
     };
     create_font_fields(
         cHeight,
@@ -469,11 +499,10 @@ pub fn CreateFontA(
     let name: Vec<u16> = if pszFaceName == 0 {
         Vec::new()
     } else {
-        read_a(&ctx.memory, pszFaceName, 32)
-            .into_iter()
-            .take_while(|&c| c != 0)
-            .map(|c| c as u16)
-            .collect()
+        let Some(name) = read_face_name(&ctx.memory, pszFaceName, false) else {
+            return HGDIOBJ::null();
+        };
+        name
     };
     create_font_fields(
         cHeight,
@@ -1070,6 +1099,10 @@ fn glyph_indices(ctx: &mut Context, hdc: HDC, text: &[u32], out: u32, flags: u32
 // Wine: dlls/win32u/font.c NtGdiGetGlyphIndicesW
 #[win32_derive::dllexport]
 pub fn GetGlyphIndicesW(ctx: &mut Context, hdc: HDC, lpstr: u32, c: i32, pgi: u32, fl: u32) -> u32 {
+    let len = (c.max(0) as usize).saturating_mul(2);
+    if unreadable_string(&ctx.memory, "GetGlyphIndicesW", lpstr, len) {
+        return GDI_ERROR;
+    }
     let text = read_w(&ctx.memory, lpstr, c.max(0) as usize);
     glyph_indices(ctx, hdc, &text, pgi, fl)
 }
@@ -1077,6 +1110,9 @@ pub fn GetGlyphIndicesW(ctx: &mut Context, hdc: HDC, lpstr: u32, c: i32, pgi: u3
 // Wine: dlls/gdi32/text.c GetGlyphIndicesA (the string through the ANSI code page)
 #[win32_derive::dllexport]
 pub fn GetGlyphIndicesA(ctx: &mut Context, hdc: HDC, lpstr: u32, c: i32, pgi: u32, fl: u32) -> u32 {
+    if unreadable_string(&ctx.memory, "GetGlyphIndicesA", lpstr, c.max(0) as usize) {
+        return GDI_ERROR;
+    }
     let text = read_a(&ctx.memory, lpstr, c.max(0) as usize);
     glyph_indices(ctx, hdc, &text, pgi, fl)
 }
@@ -1730,6 +1766,10 @@ pub fn GetCharacterPlacementW(
     dwFlags: u32,
 ) -> u32 {
     let _ = nMaxExtent; // Wine ignores it too (nMaxFit isn't set)
+    let len = (nCount.max(0) as usize).saturating_mul(2);
+    if unreadable_string(&ctx.memory, "GetCharacterPlacementW", lpString, len) {
+        return 0;
+    }
     let text = read_w(&ctx.memory, lpString, nCount.max(0) as usize);
     character_placement(ctx, hdc, &text, lpResults, dwFlags, false)
 }
@@ -1747,6 +1787,10 @@ pub fn GetCharacterPlacementA(
     dwFlags: u32,
 ) -> u32 {
     let _ = nMaxExtent;
+    let len = nCount.max(0) as usize;
+    if unreadable_string(&ctx.memory, "GetCharacterPlacementA", lpString, len) {
+        return 0;
+    }
     let text = read_a(&ctx.memory, lpString, nCount.max(0) as usize);
     character_placement(ctx, hdc, &text, lpResults, dwFlags, true)
 }
@@ -3658,6 +3702,25 @@ mod tests {
             0,
             OUT
         ));
+    }
+
+    /// Text functions given an unreadable string fail rather than treating it as empty
+    /// (Windows faults): GetGlyphIndices GDI_ERROR, GetCharacterPlacement 0, CreateFont NULL.
+    #[test]
+    fn unreadable_strings_fail() {
+        let mut ctx = context();
+        let hdc = dc_with(&mut ctx, dib(32, 4, 4, false), -16);
+        const BAD: u32 = 0xffff_0000;
+        assert_eq!(GetGlyphIndicesW(&mut ctx, hdc, BAD, 4, OUT, 0), GDI_ERROR);
+        assert_eq!(GetGlyphIndicesA(&mut ctx, hdc, BAD, 4, OUT, 0), GDI_ERROR);
+        assert_eq!(GetCharacterPlacementW(&mut ctx, hdc, BAD, 4, 0, 0, 0), 0);
+        assert_eq!(GetCharacterPlacementA(&mut ctx, hdc, BAD, 4, 0, 0, 0), 0);
+        let f = CreateFontW(&mut ctx, 16, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, BAD);
+        assert!(f.is_null());
+        let f = CreateFontA(&mut ctx, 16, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, BAD);
+        assert!(f.is_null());
+        // A count of 0 reads nothing: no failure.
+        assert_eq!(GetGlyphIndicesW(&mut ctx, hdc, BAD, 0, OUT, 0), 0);
     }
 
     /// The pixel writer: 16-bit 5-6-5, 8-bit through the palette, 24-bit bottom-up.
