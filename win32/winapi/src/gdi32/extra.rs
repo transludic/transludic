@@ -118,8 +118,10 @@ pub fn CreateDIBSection(
         return HBITMAP::null();
     }
     if info.compression == BI_BITFIELDS {
-        // (The masks follow a BITMAPINFOHEADER; none may be 0, nor are palette colors allowed.)
-        let masks: [u32; 3] = ctx.memory.read(pbmi.addr.wrapping_add(info.header_size));
+        // (The masks are at bmiColors, offset 40, whatever the header's size: Wine's
+        // bitmapinfo_from_user_bitmapinfo reads a V4/V5 header's masks from there too
+        // (dlls/win32u/dib.c). None may be 0, nor are palette colors allowed.)
+        let masks: [u32; 3] = ctx.memory.read(pbmi.addr.wrapping_add(40));
         if usage == DIB_PAL_COLORS || masks.contains(&0) {
             return HBITMAP::null();
         }
@@ -450,7 +452,15 @@ mod dib_tests {
                         }
                     }
                 }
-                // A NULL BITMAPINFO: NULL, and *bits NULL.
+                // A BITMAPV5HEADER (124 bytes) with BI_BITFIELDS: its masks are at offset 40
+            // (dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo), and it is made.
+            header(ctx, bi, 1, 32, BI_BITFIELDS);
+            ctx.memory.write::<u32>(bi, 124);
+            ctx.memory.write::<[u32; 3]>(bi + 40, [0xff_0000, 0xff00, 0xff]);
+            crate::guest::write_bytes(&mut ctx.memory, bi + 52, &[0; 72]);
+            assert!(!CreateDIBSection(ctx, HDC::null(), Ptr::new(bi), 0, Ptr::new(pbits), 0, 0).is_null());
+
+            // A NULL BITMAPINFO: NULL, and *bits NULL.
                 ctx.memory.write::<u32>(pbits, 0xdead_beef);
                 let h = CreateDIBSection(ctx, HDC::null(), Ptr::new(0), 0, Ptr::new(pbits), 0, 0);
                 assert!(h.is_null());

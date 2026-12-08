@@ -226,6 +226,23 @@ impl Context {
         self.indirect(addr, || format!("{addr:x}"))
     }
 
+    /// `indirect32` for an address that may not be code: None instead of the panic (a callback
+    /// address the program passed as data, which Windows would call inside an exception
+    /// handler).
+    pub fn try_indirect32(&self, addr: u32) -> Option<Cont> {
+        if addr == 0 {
+            return None;
+        }
+        if let Some(cont) = self.cache.borrow_mut().get(addr) {
+            return Some(cont);
+        }
+        let known = self.find_block(addr).is_some()
+            || self.find_func(addr).is_some()
+            || self.copied_code(addr).is_some()
+            || crate::interp::accepts(self, addr);
+        known.then(|| self.indirect32(addr))
+    }
+
     /// Given an address (jump target), look up the Cont registered for it.
     fn indirect(&self, addr: u32, addr_str: impl FnOnce() -> String) -> Cont {
         if addr == 0 {

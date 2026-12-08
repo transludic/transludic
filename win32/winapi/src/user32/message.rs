@@ -660,9 +660,18 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     // A WM_TIMER with an lParam: TIMERPROC(hwnd, WM_TIMER, id, GetTickCount()) instead of the
     // window procedure, its result DispatchMessage's (any lParam, not only SetTimer's). Wine:
     // dlls/user32/message.c DispatchMessageA/W (CallWindowProc(msg->lParam, ..., GetTickCount())).
+    // Wine calls it inside __TRY/__EXCEPT and returns 0 when it faults: an lParam that isn't
+    // code here (PostMessage(WM_TIMER) with any data) is 0, not a crash (faked: no exception
+    // is raised).
     if msg.message == WM::TIMER as u32 && msg.lParam != 0 {
         let now = crate::kernel32::GetTickCount(ctx);
-        let f: Cont = ctx.indirect32(msg.lParam); // (as call_wndproc reaches a procedure)
+        let Some(f) = ctx.try_indirect32(msg.lParam) else {
+            crate::faked::faked!(
+                "user32",
+                "DispatchMessage(WM_TIMER): an lParam that isn't code is 0, as Wine's __EXCEPT"
+            );
+            return 0;
+        };
         return ctx.call_guest(f, &[hwnd, msg.message, msg.wParam, now]);
     }
     // A thread message (no window) has no procedure to go to: 0 (the yield below still runs).
