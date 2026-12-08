@@ -342,7 +342,18 @@ pub fn LoadLibraryW(ctx: &mut Context, lpLibFileName: Ptr<u16>) -> HMODULE {
         return 0;
     }
     let filename = ctx.memory.read_wstr(lpLibFileName.addr).to_string_lossy();
-    load_library(ctx, &filename)
+    load_library(ctx, trim_trailing_spaces(&filename))
+}
+
+/// A library name without its trailing spaces (all but the first character's).
+// Wine: dlls/kernelbase/loader.c LoadLibraryExW ("library name has trailing spaces")
+fn trim_trailing_spaces(name: &str) -> &str {
+    let t = name.trim_end_matches(' ');
+    if t.is_empty() {
+        name.get(..1).unwrap_or(name)
+    } else {
+        t
+    }
 }
 
 // Wine: dlls/kernelbase/loader.c LoadLibraryA (LoadLibraryExW: no name is
@@ -354,6 +365,7 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
         return 0;
     }
     let filename = ctx.memory.read_str(lpLibFileName.addr);
+    let filename = trim_trailing_spaces(&filename).to_string();
     if crate::program::find_by_name(&filename).is_some() {
         return load_library(ctx, &filename);
     }
@@ -643,4 +655,16 @@ pub fn K32GetModuleInformation(
         }
     }
     crate::guest::write_bytes(&mut ctx.memory, lpmodinfo, &out)
+}
+
+#[cfg(test)]
+mod trim_tests {
+    /// Wine's module.c: LoadLibraryA("kernel32   ") loads kernel32.
+    #[test]
+    fn library_names_lose_trailing_spaces() {
+        assert_eq!(super::trim_trailing_spaces("kernel32   "), "kernel32");
+        assert_eq!(super::trim_trailing_spaces("a b.dll"), "a b.dll");
+        assert_eq!(super::trim_trailing_spaces("   "), " ");
+        assert_eq!(super::trim_trailing_spaces(""), "");
+    }
 }
