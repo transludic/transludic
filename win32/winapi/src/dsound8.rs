@@ -67,7 +67,7 @@ fn buffer_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
             this
         }
         0x279a_fa86 => IDirectSound3DBuffer::of_buffer(ctx, this),
-        0x279a_fa84 => IDirectSound3DListener::new(ctx),
+        0x279a_fa84 => IDirectSound3DListener::new(ctx, this),
         0xb021_0783 => {
             crate::faked::qi_stub_object("dsound", "IDirectSoundBuffer", "IID_IDirectSoundNotify");
             IDirectSoundNotify::new(ctx)
@@ -679,8 +679,28 @@ pub mod IDirectSound3DBuffer {
 
     pub static mut VTABLE: u32 = 0;
 
-    /// 3D interface object -> its buffer.
-    static BUFFER_OF: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
+    /// 3D interface object -> its buffer and the interface's own reference count (Wine's
+    /// `ref3D`). The entry lives as long as its buffer: the buffer is destroyed only when both its
+    /// own count and this one are 0 (Wine's `numIfaces`), and then `forget` drops the entry.
+    static BUFFER_OF: Mutex<Option<HashMap<u32, (u32, u32)>>> = Mutex::new(None);
+
+    fn with_map<R>(f: impl FnOnce(&mut HashMap<u32, (u32, u32)>) -> R) -> R {
+        f(BUFFER_OF
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default))
+    }
+
+    /// Whether `buffer`'s 3D interface still has references (the buffer then outlives its own
+    /// final Release). Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Release (numIfaces).
+    pub fn holds(buffer: u32) -> bool {
+        with_map(|m| m.values().any(|&(b, refs)| b == buffer && refs > 0))
+    }
+
+    /// `buffer` was destroyed: its 3D interface goes with it.
+    pub fn forget(buffer: u32) {
+        with_map(|m| m.retain(|_, (b, _)| *b != buffer));
+    }
 
     pub fn new(ctx: &mut Context) -> u32 {
         com::new_object(
@@ -691,43 +711,33 @@ pub mod IDirectSound3DBuffer {
         )
     }
 
-    /// The 3D interface of `buffer`: one object per buffer, handed out again on each query.
+    /// The 3D interface of `buffer`, with one more reference: one object per buffer, handed out
+    /// again on each query. Wine: dlls/dsound/buffer.c:920-923 (QueryInterface AddRefs it).
     pub fn of_buffer(ctx: &mut Context, buffer: u32) -> u32 {
-        if let Some(obj) = BUFFER_OF
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(Default::default)
-            .iter()
-            .find_map(|(o, b)| (*b == buffer).then_some(*o))
-        {
+        let have = with_map(|m| {
+            m.iter_mut().find_map(|(o, (b, refs))| {
+                (*b == buffer).then(|| {
+                    *refs = refs.saturating_add(1);
+                    *o
+                })
+            })
+        });
+        if let Some(obj) = have {
             return obj;
         }
         let obj = new(ctx);
-        BUFFER_OF
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(Default::default)
-            .insert(obj, buffer);
+        with_map(|m| m.insert(obj, (buffer, 1)));
         obj
     }
 
-    /// Make `obj` stand for `buffer` (tests: `of_buffer` makes a COM object).
+    /// Make `obj` stand for `buffer`, with one reference (tests: `of_buffer` makes a COM object).
     #[cfg(test)]
     pub(crate) fn bind(obj: u32, buffer: u32) {
-        BUFFER_OF
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(Default::default)
-            .insert(obj, buffer);
+        with_map(|m| m.insert(obj, (buffer, 1)));
     }
 
     fn buffer(this: u32) -> u32 {
-        BUFFER_OF
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|m| m.get(&this).copied())
-            .unwrap_or(0)
+        with_map(|m| m.get(&this).map_or(0, |e| e.0))
     }
 
     fn get(this: u32) -> Option<dsound::Params3d> {
@@ -752,18 +762,36 @@ pub mod IDirectSound3DBuffer {
 
     /// ULONG ()
     // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_AddRef
+    // (sound3d.c:406-417: its own count, ref3D.)
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectSound3DBuffer::AddRef");
-        1
+        with_map(|m| {
+            m.get_mut(&this).map_or(0, |(_, refs)| {
+                *refs = refs.saturating_add(1);
+                *refs
+            })
+        })
     }
 
     /// ULONG ()
-    // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_Release
+    // Wine: dlls/dsound/sound3d.c:419-430 IDirectSound3DBufferImpl_Release: at 0, the buffer is
+    // destroyed if its own interfaces are released too (numIfaces).
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectSound3DBuffer::Release");
-        0
+        let Some((buffer, refs)) = with_map(|m| {
+            m.get_mut(&this).map(|(b, refs)| {
+                *refs = refs.saturating_sub(1);
+                (*b, *refs)
+            })
+        }) else {
+            return 0;
+        };
+        if refs == 0 {
+            dsound::IDirectSoundBuffer::destroy_if_released(ctx, buffer);
+        }
+        refs
     }
 
     /// HRESULT (LPDS3DBUFFER lpDs3dBuffer)
@@ -1045,9 +1073,16 @@ pub mod IDirectSound3DListener {
     /// The device's listener object (0: none yet): every query hands out the same one, as the
     /// primary buffer has one listener.
     static LISTENER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    /// The primary buffer it belongs to (its QueryInterface is the buffer's), and its own
+    /// reference count (Wine's `ref3D` on the primary buffer).
+    static PRIMARY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static REFS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-    pub fn new(ctx: &mut Context) -> u32 {
+    /// The listener of `primary`, with one more reference (Wine: dlls/dsound/primary.c:1134-1136).
+    pub fn new(ctx: &mut Context, primary: u32) -> u32 {
         use std::sync::atomic::Ordering;
+        PRIMARY.store(primary, Ordering::Relaxed);
+        REFS.fetch_add(1, Ordering::Relaxed);
         let have = LISTENER.load(Ordering::Relaxed);
         if have != 0 {
             return have;
@@ -1080,29 +1115,37 @@ pub mod IDirectSound3DListener {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_QueryInterface
+    // (sound3d.c:797-805: the primary buffer's QueryInterface: the buffer for IUnknown and
+    // IDirectSoundBuffer, the listener again, E_NOINTERFACE (logged) for anything else.)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, this: u32, _riid: u32, ppvObject: u32) -> u32 {
+    pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirectSound3DListener::QueryInterface");
-        if ppvObject != 0 {
-            ctx.memory.write::<u32>(ppvObject, this);
-        }
-        S_OK
+        let primary = PRIMARY.load(std::sync::atomic::Ordering::Relaxed);
+        dsound::IDirectSoundBuffer::QueryInterface(ctx, primary, riid, ppvObject)
     }
 
     /// ULONG ()
-    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_AddRef
+    // Wine: dlls/dsound/sound3d.c:807-818 IDirectSound3DListenerImpl_AddRef (its own ref3D)
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirectSound3DListener::AddRef");
-        1
+        REFS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1)
     }
 
     /// ULONG ()
-    // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_Release
+    // Wine: dlls/dsound/sound3d.c:820-832 IDirectSound3DListenerImpl_Release (capped at 0; the
+    // primary buffer is the device's and stays)
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
+        use std::sync::atomic::Ordering;
         note("IDirectSound3DListener::Release");
-        0
+        let old = REFS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |r| {
+                Some(r.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        old.saturating_sub(1)
     }
 
     /// HRESULT (LPDS3DLISTENER lpListener)
