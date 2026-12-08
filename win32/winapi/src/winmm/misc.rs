@@ -2,14 +2,21 @@ use runtime::Context;
 
 use crate::kernel32::HMODULE;
 
+/// Wine: dlls/winmm/playsound.c PlaySoundW plays a wave file, resource or alias (a NULL
+/// sound stops the current one). No sound is played here: stopping succeeds (nothing plays),
+/// anything else fails as Wine's does for a sound it can't open (FALSE), reported.
 #[win32_derive::dllexport]
 pub fn PlaySoundW(
     _ctx: &mut Context,
-    _pszSound: u32, /* WSTR */
+    pszSound: u32, /* WSTR */
     _hmod: HMODULE,
     _fdwSound: u32, /* SND_FLAGS */
 ) -> bool {
-    todo!()
+    if pszSound == 0 {
+        return true;
+    }
+    crate::faked::faked!("winmm", "PlaySoundW: no sound played (FALSE)");
+    false
 }
 
 // Auxiliary audio devices (CD audio volume) and mixers: there are none. Galaxy asks for them to

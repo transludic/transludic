@@ -78,7 +78,10 @@ pub fn WinHelpW(
     _uCommand: u32,
     _dwData: u32,
 ) -> bool {
-    todo!()
+    // Wine: dlls/user32/winhelp.c WinHelpA starts winhlp32.exe and fails (FALSE) when it can't.
+    // There is no help viewer here, reported.
+    crate::faked::faked!("user32", "WinHelpW: no help viewer (FALSE)");
+    false
 }
 
 #[win32_derive::dllexport(stub)]
@@ -96,7 +99,11 @@ pub fn GetMenuItemRect(
     _uItem: u32,
     _lprcItem: Ptr<RECT>,
 ) -> bool {
-    todo!()
+    // Wine: dlls/user32/menu.c GetMenuItemRect (win32u NtUserGetMenuItemRect): the item's
+    // rectangle in screen coordinates, FALSE for a menu or item it doesn't find. Menus aren't
+    // laid out here, so no item is found: FALSE, reported.
+    crate::faked::faked!("user32", "GetMenuItemRect: menus have no layout (FALSE)");
+    false
 }
 
 /// A SetTimer timer: WM_TIMER for (hwnd, id) every `elapse` ms, or `proc` called at dispatch.

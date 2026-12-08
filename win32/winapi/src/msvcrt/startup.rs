@@ -331,6 +331,50 @@ pub fn signal(ctx: &mut Context, sig: i32, handler: u32) -> u32 {
     state().signals.insert(sig, handler).unwrap_or(SIG_DFL)
 }
 
+/// The C runtime's exception filter (Wine: dlls/msvcrt/except.c msvcrt_exception_filter): an
+/// access violation, a floating-point exception or an illegal instruction goes to the
+/// program's SIGSEGV, SIGFPE or SIGILL handler, if it set one (reset to SIG_DFL first; SIGFPE's
+/// gets the _FPE_ code too), and execution continues (EXCEPTION_CONTINUE_EXECUTION, -1);
+/// SIG_IGN continues without a call; otherwise EXCEPTION_CONTINUE_SEARCH (0). (Wine also points
+/// _pxcptinfoptrs at the exception for the handler's duration; not here.)
+pub(super) fn exception_filter(ctx: &mut Context, ptrs: u32) -> i32 {
+    const CONTINUE_SEARCH: i32 = 0;
+    const CONTINUE_EXECUTION: i32 = -1;
+    if ptrs == 0 {
+        return CONTINUE_SEARCH;
+    }
+    let record = ctx.memory.read::<u32>(ptrs);
+    if record == 0 {
+        return CONTINUE_SEARCH;
+    }
+    let code = ctx.memory.read::<u32>(record);
+    let (sig, fpe) = match code {
+        0xc000_0005 => (SIGSEGV, None),      // EXCEPTION_ACCESS_VIOLATION
+        0xc000_008d => (SIGFPE, Some(0x82)), // FLT_DENORMAL_OPERAND: _FPE_DENORMAL
+        0xc000_008e => (SIGFPE, Some(0x83)), // FLT_DIVIDE_BY_ZERO: _FPE_ZERODIVIDE
+        0xc000_008f => (SIGFPE, Some(0x86)), // FLT_INEXACT_RESULT: _FPE_INEXACT
+        0xc000_0090 => (SIGFPE, Some(0x81)), // FLT_INVALID_OPERATION: _FPE_INVALID
+        0xc000_0091 => (SIGFPE, Some(0x84)), // FLT_OVERFLOW: _FPE_OVERFLOW
+        0xc000_0092 => (SIGFPE, Some(0x8a)), // FLT_STACK_CHECK: _FPE_STACKOVERFLOW
+        0xc000_0093 => (SIGFPE, Some(0x85)), // FLT_UNDERFLOW: _FPE_UNDERFLOW
+        0xc000_001d | 0xc000_0096 => (SIGILL, None), // ILLEGAL/PRIV_INSTRUCTION
+        _ => return CONTINUE_SEARCH,
+    };
+    let handler = state().signals.get(&sig).copied().unwrap_or(SIG_DFL);
+    match handler {
+        SIG_DFL => CONTINUE_SEARCH,
+        SIG_IGN => CONTINUE_EXECUTION,
+        f => {
+            state().signals.insert(sig, SIG_DFL);
+            match fpe {
+                Some(fpe) => call_cdecl(ctx, f, &[sig as u32, fpe]),
+                None => call_cdecl(ctx, f, &[sig as u32]),
+            };
+            CONTINUE_EXECUTION
+        }
+    }
+}
+
 /// Run the handler of `sig` (reset to the default first, as msvcrt does), or the default
 /// action: terminate with exit code 3.
 #[win32_derive::dllexport(cdecl)]
