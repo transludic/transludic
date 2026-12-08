@@ -261,10 +261,10 @@ impl<'a> CodeGen<'a> {
                         instr.next_ip32()
                     ));
                 } else {
-                    self.todo(format!("int {:#x}", instr.immediate8()));
+                    super::unsupported(format_args!("software interrupt in Windows code"));
                 }
             }
-            Int3 | Xgetbv | Div => self.todo(instr_name(instr)),
+            Int3 | Xgetbv | Div => super::unsupported(format_args!("not translated")),
 
             Cpuid if long_mode() => self.line("ctx.cpuid64();"),
             Cpuid if super::sse() => self.line("ctx.cpuid_sse2();"),
@@ -281,8 +281,7 @@ impl<'a> CodeGen<'a> {
                     && instr.op1_kind() == iced_x86::OpKind::Register
                 {
                     if self.module.segment_addressed() {
-                        self.todo(format!("{instr}"));
-                        return true;
+                        super::unsupported(format_args!("bit-string addressing in segmented code"));
                     }
                     // Bit-string addressing, as for Bt.
                     let off = bit_offset(instr.op1_register());
@@ -357,8 +356,7 @@ impl<'a> CodeGen<'a> {
                 if instr.op0_kind() == iced_x86::OpKind::Memory
                     && instr.op1_kind() == iced_x86::OpKind::Register
                 {
-                    self.todo(format!("{instr}"));
-                    return true;
+                    super::unsupported(format_args!("bit-string addressing in segmented code"));
                 }
                 let size = op_size(instr, 0);
                 self.line(format!(
@@ -554,8 +552,7 @@ impl<'a> CodeGen<'a> {
                 assert_eq!(instr.op_count(), 2);
                 if self.module.bitness() != 16 {
                     // Usually a junk block from a misidentified code pointer.
-                    self.todo(instr_name(instr));
-                    return true;
+                    super::unsupported(format_args!("far pointer load outside 16-bit code"));
                 }
                 self.line(format!(
                     "let ptr = {};",

@@ -384,3 +384,38 @@ fn real_mode_port_io_sizes() {
     let in8i = gen16(&[0xe4, 0x60]); // in al,60h
     assert!(in8i.contains("dos::in_(ctx, 0x60"), "{in8i}");
 }
+
+/// gen_instr_caught's result for the 32-bit instruction in `bytes` (as gen32).
+fn caught32(bytes: &[u8]) -> Result<(), String> {
+    let state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut cg = CodeGen::new(&state, false, false, false);
+    let iced =
+        iced_x86::Decoder::with_ip(32, bytes, 0x1000, iced_x86::DecoderOptions::NONE).decode();
+    let instr = Instr {
+        ip: state.module.local_addr(0x1000),
+        iced,
+        hint: None,
+    };
+    let r = cg.gen_instr_caught(&instr);
+    assert_eq!(cg.gaps, r.is_err() as usize);
+    r
+}
+
+#[test]
+fn translation_gaps() {
+    // jmp fword ptr [eax]: a far indirect jump, which the generators don't handle. A gap
+    // naming the instruction and its operand, not a panic that stops the translation.
+    let e = caught32(&[0xff, 0x28]).unwrap_err();
+    assert!(e.contains("jmp") && e.contains("SegPtr32"), "{e}");
+    // 16-bit addressing in 32-bit code (data decoded as code): gen_instr's own error.
+    let e = caught32(&[0x67, 0x8b, 0x00]).unwrap_err();
+    assert!(e.contains("16-bit addressing"), "{e}");
+    // A supported instruction: no gap.
+    caught32(&[0x8b, 0x00]).unwrap();
+}
