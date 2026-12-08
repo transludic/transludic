@@ -488,6 +488,7 @@ pub fn MoveFileExW(
     move_file(&from, &to, dwFlags & 1 != 0) // MOVEFILE_REPLACE_EXISTING
 }
 
+// Wine: dlls/kernelbase/file.c CopyFileW (copy_file)
 #[win32_derive::dllexport]
 pub fn CopyFileW(
     ctx: &mut Context,
@@ -591,6 +592,7 @@ fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
     ok
 }
 
+// Wine: dlls/kernel32/path.c CopyFileA (kernelbase/file.c copy_file)
 #[win32_derive::dllexport]
 pub fn CopyFileA(
     ctx: &mut Context,
