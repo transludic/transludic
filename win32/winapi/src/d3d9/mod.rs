@@ -4776,7 +4776,7 @@ pub mod IDirect3DDevice9 {
         if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
-        let count = count.min(len - reg_idx);
+        let count = count.min(len.saturating_sub(reg_idx));
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<[i32; 4]> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(16))))
@@ -4807,7 +4807,7 @@ pub mod IDirect3DDevice9 {
         if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
-        let Count = Count.min(len - StartRegister);
+        let Count = Count.min(len.saturating_sub(StartRegister));
         for i in 0..Count {
             ctx.memory.write::<[i32; 4]>(
                 pConstantData + 16 * i,
@@ -4835,7 +4835,7 @@ pub mod IDirect3DDevice9 {
         if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
-        let count = count.min(len - reg_idx);
+        let count = count.min(len.saturating_sub(reg_idx));
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<u32> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(4))))
@@ -4866,7 +4866,7 @@ pub mod IDirect3DDevice9 {
         if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
-        let Count = Count.min(len - StartRegister);
+        let Count = Count.min(len.saturating_sub(StartRegister));
         for i in 0..Count {
             ctx.memory.write::<u32>(
                 pConstantData + 4 * i,
@@ -5164,7 +5164,7 @@ pub mod IDirect3DDevice9 {
         if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
-        let count = count.min(len - reg_idx);
+        let count = count.min(len.saturating_sub(reg_idx));
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<[i32; 4]> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(16))))
@@ -5195,7 +5195,7 @@ pub mod IDirect3DDevice9 {
         if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
-        let Count = Count.min(len - StartRegister);
+        let Count = Count.min(len.saturating_sub(StartRegister));
         for i in 0..Count {
             ctx.memory.write::<[i32; 4]>(
                 pConstantData + 16 * i,
@@ -5223,7 +5223,7 @@ pub mod IDirect3DDevice9 {
         if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
-        let count = count.min(len - reg_idx);
+        let count = count.min(len.saturating_sub(reg_idx));
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<u32> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(4))))
@@ -5254,7 +5254,7 @@ pub mod IDirect3DDevice9 {
         if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
-        let Count = Count.min(len - StartRegister);
+        let Count = Count.min(len.saturating_sub(StartRegister));
         for i in 0..Count {
             ctx.memory.write::<u32>(
                 pConstantData + 4 * i,
