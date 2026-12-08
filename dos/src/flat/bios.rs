@@ -172,8 +172,12 @@ pub const VBE_WINDOW_FN: (u16, u16) = (0xc000, 0x0100);
 /// int 10h 4Fxx, function `al`; `buf` the linear address of es:di.
 fn vbe(ctx: &mut Context, al: u8, buf: u32) {
     use super::vga::{LFB_BASE, LFB_PHYS, VESA_MODES, VRAM, Vesa};
-    if !super::vga::vesa_available() {
-        todo_once("int 10h 4Fh (VESA): no room for a framebuffer in guest memory".into());
+    if !super::vga::vesa_available(ctx.memory.bytes.len()) {
+        // No VBE on this machine (RBIL INT 10/AX=4F00h: AX = 4F00h-style failure, AH nonzero):
+        // its framebuffer doesn't fit (a real-mode program's 1 MB, or a small wasm guest).
+        super::info_once(
+            "int 10h 4Fh (VESA): no room for a framebuffer in guest memory: no VBE".into(),
+        );
         ctx.cpu.regs.set_ax(0x014f);
         return;
     }
@@ -443,8 +447,23 @@ pub fn int2f(ctx: &mut Context) {
             ctx.set_sreg(0, 0);
             ctx.cpu.regs.edi = 0;
         }
-        // DPMI - detect mode: AX = 0000h, in protected mode under DPMI (as the program is).
+        // DPMI - detect mode (RBIL INT 2F/AX=1686h): a real-mode program runs with no DPMI
+        // host (nothing answers: AX stays nonzero, "real mode"); a flat program is in
+        // protected mode under DPMI: AX = 0000h.
+        0x1686 if ctx.cpu.real_mode => super::info_once(
+            "int 2fh 1686h: real mode, no DPMI host (AX unchanged, nonzero)".into(),
+        ),
         0x1686 => ctx.cpu.regs.set_ax(0),
+        // DPMI - installation check (RBIL INT 2F/AX=1687h: AX = 0000h if installed): a
+        // real-mode program has no DPMI host to switch to (the flat layer's is the extender a
+        // flat program was bound to, not one a real-mode program can enter): AX unchanged.
+        0x1687 => super::info_once(
+            "int 2fh 1687h: no DPMI host for a real-mode switch (AX unchanged)".into(),
+        ),
+        // XMS - installation check (RBIL INT 2F/AX=4300h: AL = 80h if an XMS driver is
+        // installed): none (no HIMEM.SYS; flat programs get extended memory from DPMI): AL
+        // unchanged.
+        0x4300 => super::info_once("int 2fh 4300h: no XMS driver (AL unchanged)".into()),
         // Not installed, registers unchanged: EGA.SYS (BC00h: AL stays 00h, OK to install) and
         // MediaVision MVSOUND.SYS (BC00h with BX=3F3Fh: BX^CX^DX isn't 4D56h 'MV'; BC02h-BC04h:
         // AX isn't 4D56h); AX=FA00h-FA22h, "Multiplex - ??? - INSTALLATION CHECK???" in RBIL
@@ -736,14 +755,14 @@ pub fn mouse_events(ctx: &mut Context) {
     let call = {
         let mut st = state();
         let m = &mut st.mouse;
-        let Some((mask, _sel, ofs)) = m.handler else {
+        let Some((mask, seg, ofs)) = m.handler else {
             m.events = 0;
             return;
         };
         let events = std::mem::take(&mut m.events) & mask;
-        (events != 0).then(|| (events, m.buttons, m.x, m.y, m.mickeys, ofs))
+        (events != 0).then(|| (events, m.buttons, m.x, m.y, m.mickeys, seg, ofs))
     };
-    let Some((events, buttons, x, y, mickeys, ofs)) = call else {
+    let Some((events, buttons, x, y, mickeys, seg, ofs)) = call else {
         return;
     };
     if RUNNING.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -757,7 +776,12 @@ pub fn mouse_events(ctx: &mut Context) {
     r.edx = y as u32 & 0xffff;
     r.esi = mickeys.0 as u32 & 0xffff;
     r.edi = mickeys.1 as u32 & 0xffff;
-    super::call_far(ctx, ofs);
+    if ctx.cpu.real_mode {
+        // A real-mode program's handler: a far procedure at seg:ofs.
+        crate::call_far16(ctx, seg, ofs as u16);
+    } else {
+        super::call_far(ctx, ofs);
+    }
     (ctx.cpu.regs, ctx.cpu.flags) = saved;
     RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
 }
@@ -811,10 +835,10 @@ pub fn int33(ctx: &mut Context) {
             );
             m.set_range(ax == 8, a, b);
         }
-        // The graphics cursor (0009h): BX/CX the hot spot, ES:EDX 16 words of screen mask then
-        // 16 of cursor mask.
+        // The graphics cursor (0009h): BX/CX the hot spot, ES:EDX (ES:DX in real mode) 16
+        // words of screen mask then 16 of cursor mask.
         0x0009 => {
-            let at = ctx.seg_base(0).wrapping_add(ctx.cpu.regs.edx);
+            let at = super::lin(ctx, 0, ctx.cpu.regs.edx);
             let word = |i: u32| ctx.memory.read::<u16>(at + i * 2);
             m.shape = CursorShape {
                 screen: std::array::from_fn(|i| word(i as u32)),
@@ -829,11 +853,16 @@ pub fn int33(ctx: &mut Context) {
             ctx.cpu.regs.set_dx(dy.clamp(-32768, 32767) as u16);
         }
         // The event handler (000Ch): CX the call mask, ES:EDX the handler (DOS/4GW: a
-        // protected-mode far procedure); a mask of 0 disables it. Called from the host poll
-        // (mouse_events).
+        // protected-mode far procedure; in a real-mode program ES:DX, a real-mode one); a
+        // mask of 0 disables it. Called from the host poll (mouse_events).
         0x000c => {
             let mask = ctx.cpu.regs.get_cx();
-            m.handler = (mask != 0).then(|| (mask, ctx.get_sreg(0), ctx.cpu.regs.edx));
+            let ofs = if ctx.cpu.real_mode {
+                ctx.cpu.regs.get_dx() as u32
+            } else {
+                ctx.cpu.regs.edx
+            };
+            m.handler = (mask != 0).then(|| (mask, ctx.get_sreg(0), ofs));
             m.events = 0;
         }
         // Mickey/pixel ratio (000Fh): CX horizontal, DX vertical mickeys per 8 pixels.

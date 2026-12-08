@@ -4,11 +4,6 @@ use runtime::Context;
 
 use super::{PSP, SEL_PSP, bios, dpmi, files, set_cf, state, todo_once, vga};
 
-/// The linear address of ds:edx-style pointer registers, in protected mode.
-fn ptr(ctx: &Context, sreg: u8, ofs: u32) -> u32 {
-    ctx.seg_base(sreg).wrapping_add(ofs)
-}
-
 fn ok(ctx: &mut Context) {
     set_cf(ctx, false);
 }
@@ -107,8 +102,16 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
         0x0e => ctx.cpu.regs.set_al(3),
         // Current drive: C:.
         0x19 => ctx.cpu.regs.set_al(2),
-        // Set the disk transfer area.
-        0x1a => state().dta = ds.wrapping_add(edx),
+        // Set the disk transfer area (a real-mode program's also kept as its far pointer, for
+        // 2Fh).
+        0x1a => {
+            state().dta = ds.wrapping_add(edx);
+            if ctx.cpu.real_mode {
+                crate::state().dta = (ctx.cpu.regs.ds, ctx.cpu.regs.get_dx());
+            }
+        }
+        // A real-mode program's vectors are the IVT's (crate::dosapi).
+        0x25 if ctx.cpu.real_mode => crate::dosapi::set_vector(ctx),
         // Set interrupt vector al to ds:edx.
         0x25 => {
             let sel = ctx.get_sreg(3);
@@ -138,6 +141,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ctx.cpu.regs.set_dh(s);
             ctx.cpu.regs.set_dl(cs);
         }
+        0x2f if ctx.cpu.real_mode => crate::dosapi::get_dta(ctx),
         // Get the disk transfer area -> es:ebx (a flat pointer).
         0x2f => {
             ctx.cpu.regs.ebx = state().dta;
@@ -170,6 +174,11 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             0x03 => ctx.cpu.regs.set_al(0),
             _ => ctx.cpu.regs.set_al(0xff),
         },
+        0x35 if ctx.cpu.real_mode => crate::dosapi::get_vector(ctx),
+        // Terminate and stay resident, in a real-mode program.
+        0x31 if ctx.cpu.real_mode => crate::dosapi::tsr(ctx),
+        // The InDOS flag's address, in a real-mode program (DOS/4GW doesn't extend 34h).
+        0x34 if ctx.cpu.real_mode => crate::dosapi::indos(ctx),
         // Get interrupt vector al -> es:ebx.
         0x35 => {
             let (sel, ofs) = state().pm_vectors[al as usize];
@@ -389,6 +398,17 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 ok(ctx);
             }
             0x01 => ok(ctx),
+            // Output status (RBIL INT 21/AX=4407h): AL = FFh, ready (the console and files
+            // are always ready to take output); 06h for a handle not open.
+            0x07 => {
+                let h = ctx.cpu.regs.get_bx();
+                if h < 5 || state().files.is_open(h) {
+                    ctx.cpu.regs.set_al(0xff);
+                    ok(ctx);
+                } else {
+                    err(ctx, 6);
+                }
+            }
             // Removable media? No.
             0x08 => {
                 ctx.cpu.regs.set_ax(1);
@@ -416,6 +436,10 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ctx.memory.bytes[at + cwd.len()] = 0;
             ok(ctx);
         }
+        // A real-mode program's memory: the DOS arena of memory control blocks.
+        0x48 if ctx.cpu.real_mode => crate::dosapi::alloc(ctx),
+        0x49 if ctx.cpu.real_mode => crate::dosapi::free(ctx),
+        0x4a if ctx.cpu.real_mode => crate::dosapi::resize(ctx),
         // Allocate memory: ebx paragraphs -> ax selector (DOS/4GW).
         0x48 => {
             let paras = ctx.cpu.regs.ebx;
@@ -459,6 +483,8 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 }
             }
         }
+        // Load overlay, in a real-mode program.
+        0x4b if ctx.cpu.real_mode && al == 0x03 => crate::dosapi::load_overlay(ctx),
         // Exec: no other programs.
         0x4b => {
             let path = ctx.memory.read_str(ds.wrapping_add(edx));
@@ -538,8 +564,12 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ctx.cpu.regs.set_bx(0);
             ctx.cpu.regs.set_cx(0);
         }
+        // PSP: a real-mode program's segment.
+        0x51 | 0x62 if ctx.cpu.real_mode => ctx.cpu.regs.set_bx(crate::state().psp_segment),
         // PSP: its selector.
         0x51 | 0x62 => ctx.cpu.regs.set_bx(SEL_PSP),
+        // The swappable data area and the network functions, in a real-mode program.
+        0x5d if ctx.cpu.real_mode => crate::dosapi::sda(ctx),
         // Commit file.
         0x68 => ok(ctx),
         // DOS/4G's own API: AH = FFh, DH = function, DL = subfunction; CF set if invalid

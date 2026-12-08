@@ -20,12 +20,12 @@
 //! objects follow at 4 MB (tc's LE_LOAD_BASE), then the extended-memory heap (DPMI 0501h), from
 //! 8 MB or the end of the objects if that is higher.
 
-mod bios;
+pub(crate) mod bios;
 mod dpmi;
 pub(crate) mod files;
 mod fm;
-mod hw;
-mod int21;
+pub(crate) mod hw;
+pub(crate) mod int21;
 mod opl3;
 mod pace;
 mod sb;
@@ -178,6 +178,17 @@ pub(crate) fn info_once(what: String) {
     }
 }
 
+/// The linear address of a pointer in segment register `sreg` (es cs ss ds fs gs) with offset
+/// `ofs`: in a real-mode program the segment times 16 plus the offset's low 16 bits, else the
+/// selector's base plus the offset.
+pub(crate) fn lin(ctx: &Context, sreg: u8, ofs: u32) -> u32 {
+    if ctx.cpu.real_mode {
+        ((ctx.get_sreg(sreg) as u32) << 4) + (ofs & 0xffff)
+    } else {
+        ctx.seg_base(sreg).wrapping_add(ofs)
+    }
+}
+
 fn set_cf(ctx: &mut Context, on: bool) {
     ctx.cpu.flags.set(Flags::CF, on);
 }
@@ -189,9 +200,18 @@ pub fn bios_vector(n: u8) -> (u16, u16) {
 
 /// THESEUS_CMDLINE: the program's command line arguments (after its name) for the PSP.
 fn setup_real_mode(memory: &mut Memory, args: &str, exe_path: &str) {
+    setup_bios(memory);
+    setup_psp(memory, args, exe_path);
+}
+
+/// The BIOS's part of real-mode memory, the same for both layers: the IVT and the BIOS data
+/// area.
+pub(crate) fn setup_bios(memory: &mut Memory) {
     // The IVT points each real-mode vector at an iret of its own in the BIOS area (F000:FE00h
-    // + n): no real-mode code runs, but DPMI 0301h/0302h calls to these addresses run the
-    // vector's service (dpmi.rs real_mode_call). F000:FF53h is the BIOS's dummy iret.
+    // + n). In a flat program no real-mode code runs, but DPMI 0301h/0302h calls to these
+    // addresses run the vector's service (dpmi.rs real_mode_call); in a real-mode program
+    // they are the BIOS's handlers, which a program that hooks a vector chains to
+    // (crate::bios_stub).
     for n in 0..256u32 {
         let (seg, ofs) = bios_vector(n as u8);
         memory.write::<u16>(n * 4, ofs);
@@ -230,6 +250,9 @@ fn setup_real_mode(memory: &mut Memory, args: &str, exe_path: &str) {
     memory.write::<u8>(0x462, 0);
     memory.write::<u16>(0x485, 16);
     memory.write::<u8>(0x487, 0x60);
+}
+
+fn setup_psp(memory: &mut Memory, args: &str, exe_path: &str) {
     // The PSP: int 20h, top of memory, environment selector, command tail.
     memory.write::<u16>(PSP, 0x20cd);
     memory.write::<u16>(PSP + 2, 0x9fff);
@@ -662,10 +685,10 @@ pub fn deliver_pending(ctx: &mut Context) {
             let irq = st.hw.next_irq(&mut st.sb, &ctx.memory);
             irq.map(|irq| {
                 let vector = if irq < 8 { 8 + irq } else { 0x70 + irq - 8 };
-                (irq, st.pm_vectors[vector as usize].1)
+                (irq, vector, st.pm_vectors[vector as usize].1)
             })
         };
-        let Some((irq, handler)) = next else {
+        let Some((irq, vector, handler)) = next else {
             break;
         };
         state().in_irq = true;
@@ -681,13 +704,20 @@ pub fn deliver_pending(ctx: &mut Context) {
                 state().hw.port60
             );
         }
-        match handler {
-            DEFAULT_TIMER => {
-                let t = ctx.memory.read::<u32>(0x46c);
-                ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+        // The one difference between the layers: where the interrupt goes. A real-mode
+        // program's handlers are in the IVT (crate::irq16); a flat program's are its
+        // protected-mode vectors.
+        if ctx.cpu.real_mode {
+            crate::irq16(ctx, vector);
+        } else {
+            match handler {
+                DEFAULT_TIMER => {
+                    let t = ctx.memory.read::<u32>(0x46c);
+                    ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+                }
+                DEFAULT_HANDLER => {}
+                h => call_handler(ctx, h, true),
             }
-            DEFAULT_HANDLER => {}
-            h => call_handler(ctx, h, true),
         }
         let mut st = state();
         st.in_irq = false;
