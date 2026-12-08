@@ -4,12 +4,19 @@ found before a user hits it. On wasm a panic aborts the whole game: Halo's mouse
 `x.clamp(0, w as i32 - 1)` while a mode change had the window 0 pixels wide (min > max).
 audit-panics.py finds the explicit ones (todo!, untranslated instructions); this finds the rest.
 
-Usage: audit-implicit-panics.py <clippy.json>... [--src <winapi src>] [--accepted <file>]
-                                [--report <file>] [--top N] [--accept]
+Usage: audit-implicit-panics.py <clippy.json>... [--crate <path>] [--entry <regex>]
+                                [--src <src>] [--accepted <file>] [--report <file>] [--top N]
+                                [--accept]
   <clippy.json>  cargo clippy --message-format=json output with the restriction lints below
                  (audit-implicit-panics.sh runs it, natively and for wasm32); several are merged
-  --src          winapi's sources (default: this checkout's win32/winapi/src)
-  --accepted     the accepted findings (default: win32/winapi/implicit-panics.accepted)
+  --crate        the crate audited, by its path in this checkout (default win32/winapi; the dos
+                 crate is dos): its sources are <crate>/src, its accepted list
+                 <crate>/implicit-panics.accepted
+  --entry        a regex of function names that are the crate's entry points (tier 1), for a
+                 crate without dllexports: the DOS layers' dispatchers and port handlers, which
+                 translated code calls with the guest's registers
+  --src          the crate's sources (default: <crate>/src)
+  --accepted     the accepted findings (default: <crate>/implicit-panics.accepted)
   --report       write the full ranked list there (default: none; stdout gets the top N)
   --top          how many findings to print (default 40)
   --accept       rewrite the accepted file with the current findings (keeping '# why' comments);
@@ -333,8 +340,9 @@ def span_text(sp):
     return " ".join(p.strip() for p in parts)
 
 
-def clippy_findings(paths, src_root):
-    """{(rel, line, col): (category, code, message)} from clippy JSON, winapi's files only."""
+def clippy_findings(paths, src_root, prefix="win32/winapi/src/"):
+    """{(rel, line, col): (category, code, message)} from clippy JSON, the audited crate's
+    files only (`prefix`: its sources' path in the checkout)."""
     found = {}
     for p in paths:
         with open(p) as f:
@@ -353,13 +361,13 @@ def clippy_findings(paths, src_root):
                 if not sp:
                     continue
                 # The span where the code is written, not inside a macro's expansion.
-                while sp.get("expansion") and sp["expansion"].get("span") and "winapi/src" not in sp["file_name"]:
+                while sp.get("expansion") and sp["expansion"].get("span") and prefix not in sp["file_name"]:
                     sp = sp["expansion"]["span"]
                 fn = sp["file_name"]
-                k = fn.find("win32/winapi/src/")
+                k = fn.find(prefix)
                 if k < 0:
                     continue
-                rel = fn[k + len("win32/winapi/src/"):]
+                rel = fn[k + len(prefix):]
                 cat = LINT_CAT[code]
                 text = span_text(sp)
                 if cat == "index" and re.search(r"\[[^\]]*\.\.[^\]]*\]\s*$", text):
@@ -404,6 +412,14 @@ def norm_code(t):
     return re.sub(r"\s+", "", t)[:120]
 
 
+def is_test_file(rel):
+    """A unit-test source: a tests.rs or *_tests.rs, or a file in a tests or *_tests directory
+    (dos's svc_tests/)."""
+    parts = rel.split("/")
+    return any(p == "tests" or p.endswith("_tests") for p in parts[:-1]) or \
+        parts[-1] == "tests.rs" or parts[-1].endswith("_tests.rs")
+
+
 def load_accepted(path):
     """{key: (count, why)}. Keys have no spaces (the code's whitespace is taken out) but may
     hold '#', so a line is: key, count, then an optional '# why'."""
@@ -426,12 +442,20 @@ def load_accepted(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("clippy", nargs="+")
-    ap.add_argument("--src", default=str(HERE / "win32/winapi/src"))
-    ap.add_argument("--accepted", default=str(HERE / "win32/winapi/implicit-panics.accepted"))
+    ap.add_argument("--crate", default="win32/winapi")
+    ap.add_argument("--entry")
+    ap.add_argument("--src")
+    ap.add_argument("--accepted")
     ap.add_argument("--report")
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--accept", action="store_true")
     a = ap.parse_args()
+    crate = a.crate.strip("/")
+    name = crate.rsplit("/", 1)[-1]
+    prefix = crate + "/src/"
+    a.src = a.src or str(HERE / crate / "src")
+    a.accepted = a.accepted or str(HERE / crate / "implicit-panics.accepted")
+    entry = re.compile(a.entry) if a.entry else None
     src_root = pathlib.Path(a.src)
     if not src_root.is_dir():
         print(f"audit-implicit-panics: no {src_root}", file=sys.stderr)
@@ -445,6 +469,9 @@ def main():
     files, funcs_by_file, by_name = {}, {}, collections.defaultdict(list)
     for path in sorted(src_root.rglob("*.rs")):
         rel = str(path.relative_to(src_root))
+        # Unit tests panic by design (their assertions) and never run in a game.
+        if is_test_file(rel):
+            continue
         src = path.read_text(errors="replace")
         funcs, s, line_at = scan_file(rel, src)
         files[rel] = (src.splitlines(), s, line_at)
@@ -457,6 +484,8 @@ def main():
     frontier = []
     for fs in funcs_by_file.values():
         for f in fs:
+            if entry and entry.fullmatch(f.name):
+                f.export = True
             if f.export or f.host:
                 tier[id(f)] = 1
                 frontier.append(f)
@@ -489,7 +518,7 @@ def main():
                     enum_args.append((rel, line, 0, "abi-enum", f"{m.group(1)}: {ty}",
                                       "a guest value outside the enum panics in from_abi"))
 
-    clip = clippy_findings(a.clippy, src_root)
+    clip = clippy_findings(a.clippy, src_root, prefix)
     if not clip:
         print("audit-implicit-panics: no clippy findings in the input (wrong lints, or a build error?)", file=sys.stderr)
         return 2
@@ -537,7 +566,7 @@ def main():
         t = tier.get(id(f), 3) if f else 3
         w = unwrap_weight(src_line) if cat == "unwrap" else WEIGHT[cat]
         score = w * TIER_WEIGHT[t] + (FOCUS_BONUS if FOCUS.match(rel) else 0)
-        why = ("dllexport" if f and f.export else "host values" if f and f.host else
+        why = (("entry" if entry else "dllexport") if f and f.export else "host values" if f and f.host else
                "called from an entry" if t == 2 else "")
         findings.append({
             "file": rel, "line": line, "fn": f.qual if f else "-", "cat": cat, "tier": t,
@@ -553,12 +582,12 @@ def main():
 
     by_cat = collections.Counter(x["cat"] for x in findings)
     by_tier = collections.Counter(x["tier"] for x in findings)
-    head = (f"implicit panics in winapi: {len(findings)} findings; by category: "
+    head = (f"implicit panics in {name}: {len(findings)} findings; by category: "
             + ", ".join(f"{c} {n}" for c, n in sorted(by_cat.items(), key=lambda kv: -WEIGHT[kv[0]]))
             + f"; tier 1 {by_tier[1]}, tier 2 {by_tier[2]}, tier 3 {by_tier[3]}")
 
     def fmt(x):
-        return (f'{x["score"]:3d} t{x["tier"]} {x["cat"]:<9} win32/winapi/src/{x["file"]}:{x["line"]}  '
+        return (f'{x["score"]:3d} t{x["tier"]} {x["cat"]:<9} {prefix}{x["file"]}:{x["line"]}  '
                 f'{x["fn"]}{" (" + x["why"] + ")" if x["why"] else ""}\n      {x["src"][:150]}')
 
     if a.report:
@@ -570,7 +599,7 @@ def main():
     acc = load_accepted(a.accepted)
     if a.accept:
         with open(a.accepted, "w") as out:
-            out.write("# Implicit panics in winapi, accepted (audit-implicit-panics.py): one key and its count\n"
+            out.write(f"# Implicit panics in {name}, accepted (audit-implicit-panics.py): one key and its count\n"
                       "# per line, '# why' after it. A finding not here (or more often) fails the gate.\n")
             for key in sorted(counts):
                 why = acc.get(key, (0, ""))[1]
