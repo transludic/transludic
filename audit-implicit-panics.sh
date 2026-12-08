@@ -26,6 +26,14 @@ LINTS=(-A clippy::all -W clippy::indexing_slicing -W clippy::arithmetic_side_eff
 # layers' dispatchers and port handlers, which translated code calls with the guest's registers.
 DOS_ENTRY='int|in_|in16|out|out16|service|bios_stub|irq16|interrupt|port_in|port_out|int21|int21_real|int10|int10_real|int16|int1a|int33|int2f|int15|int31|services|real_mode_call|deliver_pending|poll_host|mouse_events'
 rc=0
+# A suppressed lint hides its findings from the gate: none of the audited lints may be allowed or
+# expected in an audited crate's sources (issue 489).
+AUDITED=$(printf '%s\n' "${LINTS[@]}" | sed -n 's/^clippy::\(.*\)/\1/p' | grep -vx all | paste -sd'|')
+SUPP=$(cd "$T" && grep -rnE "(allow|expect)\([^)]*clippy::($AUDITED)\b" win32/winapi/src dos/src)
+if [ -n "$SUPP" ]; then
+  echo "implicit-panic gate: FAILED, an audited lint is suppressed (fix the site instead):"; echo "$SUPP"
+  rc=1
+fi
 for spec in "winapi:win32/winapi:" "dos:dos:$DOS_ENTRY"; do
   IFS=: read -r PKG CRATE ENTRY <<< "$spec"
   JSONS=()
@@ -44,7 +52,8 @@ for spec in "winapi:win32/winapi:" "dos:dos:$DOS_ENTRY"; do
   run "$PKG-native" || exit 2
   # The web's build (cfg(target_family = "wasm") code); stable clippy checks it without build-std.
   if rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown; then
-    run "$PKG-wasm32" --target wasm32-unknown-unknown || echo "implicit-panic gate: $PKG wasm32 pass skipped"
+    # A failed pass is a build error, not a skip: the cfg(wasm) sites would go unchecked (issue 489).
+    run "$PKG-wasm32" --target wasm32-unknown-unknown || exit 2
   fi
   R=$REPORT; [ "$PKG" = winapi ] || R=${REPORT%.txt}-$PKG.txt
   python3 -I "$T/audit-implicit-panics.py" "${JSONS[@]}" --crate "$CRATE" ${ENTRY:+--entry "$ENTRY"} \
