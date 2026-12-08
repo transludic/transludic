@@ -994,4 +994,72 @@ mod tests {
         // The first call drops the backlog; then ~120 in the second.
         assert!((118..=122).contains(&ticks), "{ticks}");
     }
+
+    /// The 8254's counts on an explicit clock (PIT ticks): channel 0 counts down from its
+    /// divisor, restarting each period; a latch (43h 00h) holds the count until both bytes
+    /// are read; the access modes read low byte only (1), high byte only (2) or both (3).
+    #[test]
+    fn pit_channel0_counts_and_latches() {
+        let mut pit = Pit::default();
+        pit.out_at(0x43, 0x34, 0); // channel 0, low/high, mode 2
+        pit.out_at(0x40, 0x00, 1000);
+        pit.out_at(0x40, 0x10, 1000); // 4096, loaded at t = 1000
+        assert_eq!(pit.divisor(), 0x1000);
+        let read16 =
+            |pit: &mut Pit, now| pit.in_at(0x40, now) as u16 | (pit.in_at(0x40, now) as u16) << 8;
+        assert_eq!(read16(&mut pit, 1000), 0x1000);
+        assert_eq!(read16(&mut pit, 1100), 0x1000 - 100);
+        assert_eq!(
+            read16(&mut pit, 1000 + 0x1000 + 5),
+            0x1000 - 5,
+            "the next period"
+        );
+        // Latched at t = 1200: the reads later see 4096 - 200.
+        pit.out_at(0x43, 0x00, 1200);
+        assert_eq!(pit.in_at(0x40, 3000), 0x38);
+        assert_eq!(pit.in_at(0x40, 3500), 0x0f);
+        // The latch is released: the count moves again.
+        assert_eq!(read16(&mut pit, 1300), 0x1000 - 300);
+        // Low byte only, high byte only.
+        pit.out_at(0x43, 0x14, 0);
+        assert_eq!(pit.in_at(0x40, 1300), (0x1000u16 - 300) as u8);
+        assert_eq!(
+            pit.in_at(0x40, 1300),
+            (0x1000u16 - 300) as u8,
+            "no flip-flop"
+        );
+        pit.out_at(0x43, 0x24, 0);
+        assert_eq!(pit.in_at(0x40, 1300), ((0x1000u16 - 300) >> 8) as u8);
+    }
+
+    /// Channel 2 (gated from t = 0): mode 0's output is low until the count runs out, then
+    /// high, and the count goes on down from FFFFh; mode 3's output is high for the first
+    /// half of each period.
+    #[test]
+    fn pit_channel2_output() {
+        let mut pit = Pit::default();
+        pit.out_at(0x43, 0xb0, 0); // channel 2, low/high, mode 0
+        pit.out_at(0x42, 100, 0);
+        pit.out_at(0x42, 0, 0);
+        assert!(!pit.out2(0));
+        assert!(!pit.out2(99));
+        assert!(pit.out2(100));
+        assert!(pit.out2(5000), "stays high");
+        pit.out_at(0x43, 0x80, 50); // latch
+        let c = pit.in_at(0x42, 60) as u16 | (pit.in_at(0x42, 60) as u16) << 8;
+        assert_eq!(c, 50);
+        let c = pit.in_at(0x42, 101) as u16 | (pit.in_at(0x42, 101) as u16) << 8;
+        assert_eq!(c, 0xffff, "past zero: from FFFFh on");
+        pit.out_at(0x43, 0xb6, 0); // mode 3
+        pit.out_at(0x42, 10, 0);
+        pit.out_at(0x42, 0, 0);
+        let wave: Vec<bool> = (0..20).map(|t| pit.out2(t)).collect();
+        assert_eq!(
+            &wave[..10],
+            [
+                true, true, true, true, true, false, false, false, false, false
+            ]
+        );
+        assert_eq!(&wave[10..], &wave[..10]);
+    }
 }

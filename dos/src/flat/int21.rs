@@ -547,13 +547,14 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
         }
         // Functions no DOS we are has (RBIL: AH=EDh is OS/286-OS/386's "get segment or
         // window descriptor" and NetWare's "clear file"; AH=F3h DoubleDOS's "add character to
-        // keyboard buffer", NetWare's "file server file copy"): invalid function, as DOS 3+
-        // answers one it doesn't know, CF set and AX = 0001h. Logged.
+        // keyboard buffer", NetWare's "file server file copy"): answered as DOS answers a
+        // function it doesn't have, AL = 00h and nothing else changed, CF included (FreeDOS
+        // kernel/inthndlr.c int21_service: the switch's default sets lr.AL = 0). Logged.
         0xed | 0xf3 => {
             super::info_once(format!(
-                "int 21h {ah:02x}h: not a DOS function here (OS/386, NetWare, DoubleDOS): invalid function"
+                "int 21h {ah:02x}h: not a DOS function here (OS/386, NetWare, DoubleDOS): AL = 00h"
             ));
-            err(ctx, 1);
+            ctx.cpu.regs.set_al(0);
         }
         _ => {
             todo_once(format!("int 21h {ah:02x}h (al={al:02x})"));

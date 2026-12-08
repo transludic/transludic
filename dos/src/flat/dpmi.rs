@@ -539,8 +539,13 @@ pub fn int31(ctx: &mut Context) {
         // es:edi its real-mode call structure -> cx:dx the real-mode address that calls it;
         // CF set if none is left (the spec has hosts give at least 16). Only real-mode code
         // can call one, and none runs here (the BIOS and DOS services are ours): the
-        // addresses are handed out and freed, never entered.
+        // addresses are handed out and freed, never entered (logged per procedure).
         0x0303 => {
+            super::info_once(format!(
+                "DPMI 0303h: real-mode callback to {:04x}:{:08x} allocated; no real-mode code runs to call it",
+                ctx.get_sreg(3),
+                ctx.cpu.regs.esi
+            ));
             let entry = (
                 ctx.get_sreg(3),
                 ctx.cpu.regs.esi,
@@ -670,8 +675,9 @@ pub fn int31(ctx: &mut Context) {
                 // The VBE framebuffer (int 10h 4F01h's PhysBasePtr).
                 set_bx_cx(ctx, phys - lfb.start + super::vga::LFB_BASE);
             } else {
-                // No device there to map (a refusal, logged): CF set, 8021h invalid value.
-                log::warn!("dpmi: 0800h: no device at physical {phys:#x}: refused");
+                // No device there to map: a DPMI host maps any physical address; we have nothing
+                // behind this one. CF set, 8021h invalid value.
+                todo_once(format!("DPMI 0800h: map physical {phys:#x}"));
                 fail(ctx, 0x8021);
             }
         }
