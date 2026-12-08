@@ -360,7 +360,8 @@ pub fn is_extern_export(dll: &str, func: &str) -> bool {
 include!(concat!(env!("OUT_DIR"), "/export_kinds.rs"));
 // Every builtin with its entry (`BUILTIN_TABLE`), from build.rs: only for hosts that load
 // programs at run time (win32/pe-interp), so a translated program doesn't link all of them.
-#[cfg(feature = "builtin-table")]
+// Unit tests have it too: the wtrace replay (wtrace_replay.rs) calls builtins by name.
+#[cfg(any(test, feature = "builtin-table"))]
 include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
 
 /// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
@@ -414,6 +415,8 @@ pub mod stub_kind {
 
 #[cfg(test)]
 mod bad_input_tests;
+#[cfg(test)]
+mod wtrace_replay;
 #[cfg(test)]
 mod export_kinds_tests {
     /// Every `#[win32_derive::dllexport]` function is in EXPORT_KINDS (and so in BUILTIN_TABLE

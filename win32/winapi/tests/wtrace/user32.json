@@ -1,0 +1,30 @@
+{
+  "oracle": "wine-12.0-rc1",
+  "driver": "winex11 on Xvfb 1024x768x24",
+  "date": "2026-12-08",
+  "generator": "deusex-web tools/wtrace/wtrace.py oracle",
+  "calls": [
+    {"fn":"user32!CharUpperBuffA","bufs":[{"cmp":true,"fill":"cc","init":"4100","size":4}],"slots":[["b",0,0],["u","00000001"]],"games":1,"conv":"stdcall","ret":"u32","wine":{"pop":8,"err":null,"ret":1,"out":{"0":"4100cccc"}}},
+    {"fn":"user32!CharUpperBuffA","bufs":[{"cmp":true,"fill":"cc","init":"5f00","size":4}],"slots":[["b",0,0],["u","00000001"]],"games":1,"conv":"stdcall","ret":"u32","wine":{"pop":8,"err":null,"ret":1,"out":{"0":"5f00cccc"}}},
+    {"fn":"user32!GetKeyboardType","bufs":[],"slots":[["u","00000000"]],"games":3,"conv":"stdcall","ret":"i32","wine":{"pop":4,"err":null,"ret":4}},
+    {"fn":"user32!GetKeyboardType","bufs":[],"slots":[["u","00000001"]],"games":2,"conv":"stdcall","ret":"i32","wine":{"pop":4,"err":null,"ret":0}},
+    {"fn":"user32!GetKeyboardType","bufs":[],"slots":[["u","00000002"]],"games":2,"conv":"stdcall","ret":"i32","wine":{"pop":4,"err":null,"ret":12}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","00000040"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":0,"ret":306}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","00000020"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":32}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","00000021"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":305}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","00000022"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":478}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","00000023"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":307}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","00000024"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":308}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","00000025"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":309}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","00000026"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":311}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","00000027"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":222}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","00000028"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":65535}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","00000029"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":65535}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","0000002a"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":312}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","0000002b"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":443}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","0000002c"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":188}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","0000002d"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":189}},
+    {"fn":"user32!VkKeyScanA","bufs":[],"slots":[["u","0000002e"]],"games":1,"conv":"stdcall","ret":"u16","wine":{"pop":4,"err":null,"ret":190}},
+    {"fn":"user32!wvsprintfA","bufs":[{"cmp":true,"fill":"cc","size":1025},{"cmp":false,"fill":"cc","init":"61623d25642067683d256400","size":12},{"cmp":false,"fill":"cc","init":"80020000e0010000","size":8}],"slots":[["b",0,0],["b",1,0],["b",2,0]],"games":1,"conv":"stdcall","ret":"i32","wine":{"pop":12,"err":null,"ret":13,"out":{"0":"61623d3634302067683d34383000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}}
+  ]
+}
