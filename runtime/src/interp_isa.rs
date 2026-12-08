@@ -712,7 +712,10 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
             }
             ctx.cpu.flags.set(Flags::ZF, eq);
         }
-        Pause | Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
+        // A spin-wait loop's pause: the turn to a thread waiting for it, as tc emits
+        // runtime::spin_wait() for it.
+        Pause => crate::interrupt::spin_wait(),
+        Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
         | Prefetchw | Endbr32 | Nop | Wait => {}
         Cmp => {
             binop_flags(ctx, i, true);
