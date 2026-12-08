@@ -102,6 +102,8 @@ pub mod tapi32;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod tfork;
 pub mod trace;
+#[cfg(target_os = "linux")]
+pub mod ucdiff;
 pub mod user32;
 pub mod uxtheme;
 pub mod version;
@@ -224,6 +226,18 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
 // the glue build.rs generates for this checkout's setting (empty without one).
 include!(concat!(env!("OUT_DIR"), "/extern_builtins.rs"));
+
+/// After every builtin (the dllexport wrapper's end): THESEUS_UCSNAP's sampling of real states
+/// for the differential test (ucdiff.rs); one relaxed load when off.
+#[inline(always)]
+pub fn ucsnap(ctx: &mut runtime::Context, return_addr: u32) {
+    #[cfg(target_os = "linux")]
+    if ucdiff::SNAP_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        ucdiff::snap(ctx, return_addr);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ctx, return_addr);
+}
 
 /// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may
 /// repeat names of DYNAMIC_EXPORTS: an extern module standing in for a winapi DLL).
