@@ -1,0 +1,1223 @@
+//! Direct3D 8 (IDirect3D8, IDirect3DDevice8 and their resources) as a front end on the Direct3D 9
+//! device (d3d9/): one object model and one renderer for both, as Wine shares wined3d between its
+//! d3d8 and d3d9. Semantics follow Wine's d3d8 (dlls/d3d8, LGPL; read, not linked), cited at
+//! each method.
+//!
+//! - **One object, two interfaces.** A d3d8 object is a d3d9 object (d3d9::State's `objects`,
+//!   keyed by its interface pointer) whose vtable is d3d8's: while the device is a d3d8 one
+//!   (`State::d3d8`), d3d9's `create` gives the objects d3d8 hands out (the device, its swap
+//!   chain, surfaces, volumes, buffers, textures and their levels) d3d8's interfaces
+//!   (`new_object`). The d3d8 methods (ifaces.rs) convert their arguments and call the d3d9
+//!   method on the same object, so reference counts, private data, locks, uploads and drawing
+//!   are d3d9's. Vertex declarations, shaders and state blocks stay d3d9 objects: d3d8 names
+//!   them by DWORD handles (`Handles`, Wine's handle table).
+//! - **What d3d8 does differently** (translate.rs, unit tested): vertex shader declarations are
+//!   DWORD token streams bound to input registers, not D3DVERTEXELEMENT9 (converted, and the
+//!   vs 1.x byte code gets the dcls d3d9 binds attributes by); SetVertexShader takes an FVF or a
+//!   handle; ZBIAS and EDGEANTIALIAS are other render states; the sampler states are texture
+//!   stage states; D3DPRESENT_PARAMETERS, D3DCAPS8, the surface and volume descriptions and the
+//!   adapter identifier have other layouts; SetIndices carries the base vertex index; CopyRects
+//!   and GetFrontBuffer are d3d8's copies.
+//! - What d3d8 offers and this doesn't do is refused or answered as Wine does and registered in
+//!   faked.rs (N-patches, GetInfo, RESZ, the d3d8-only render states the backends don't apply).
+//!
+//! Programs reach the methods through the "d3d8" dynamic exports (lib.rs DYNAMIC_EXPORTS); one
+//! that loads d3d8.dll by name opts in with "dynamic d3d8" in its layout.
+
+#![allow(non_snake_case)]
+
+#[cfg(test)]
+mod edge_tests;
+mod ifaces;
+pub mod translate;
+
+pub use ifaces::*;
+
+use std::sync::Mutex;
+
+use runtime::Context;
+
+use crate::{
+    com::note,
+    d3d9::{self, Kind, Object},
+    kernel32,
+};
+
+pub const DLL: &str = "d3d8";
+
+pub const S_OK: u32 = 0;
+pub const S_FALSE: u32 = 1;
+pub const E_FAIL: u32 = 0x8000_4005;
+pub const D3DERR_INVALIDCALL: u32 = 0x8876_086C;
+pub const D3DERR_NOTFOUND: u32 = 0x8876_0866;
+
+const D3DUSAGE_RENDERTARGET: u32 = 1;
+const D3DUSAGE_DEPTHSTENCIL: u32 = 2;
+const D3DUSAGE_WRITEONLY: u32 = 8;
+const D3DPOOL_MANAGED: u32 = 1;
+const D3DPOOL_SYSTEMMEM: u32 = 2;
+const D3DPOOL_SCRATCH: u32 = 3;
+const D3DLOCK_READONLY: u32 = 0x10;
+const D3DFMT_X8R8G8B8: u32 = 22;
+const D3DFMT_R5G6B5: u32 = 23;
+const D3DTEXF_POINT: u32 = 1;
+
+/// The formats whose display modes d3d8 lists (it has no format argument).
+const MODE_FORMATS: &[u32] = &[D3DFMT_X8R8G8B8, D3DFMT_R5G6B5];
+
+/// The interface pointer of a d3d8 object of `kind`, while the device is a d3d8 one; None for a
+/// d3d9 device, and for the kinds d3d8 never hands out (they keep d3d9's interfaces). The
+/// IDirect3D8 object is Direct3DCreate8's alone: d3d9's create() of Kind::D3D is
+/// Direct3DCreate9's, which must stay an IDirect3D9 after a d3d8 device (its CreateDevice is
+/// what makes the device a d3d9 one again).
+pub(crate) fn new_object(ctx: &mut Context, kind: Kind) -> Option<u32> {
+    if !d3d9::lock().d3d8 {
+        return None;
+    }
+    Some(match kind {
+        Kind::Device => IDirect3DDevice8::new(ctx),
+        Kind::SwapChain => IDirect3DSwapChain8::new(ctx),
+        Kind::Surface => IDirect3DSurface8::new(ctx),
+        Kind::Volume => IDirect3DVolume8::new(ctx),
+        Kind::VertexBuffer => IDirect3DVertexBuffer8::new(ctx),
+        Kind::IndexBuffer => IDirect3DIndexBuffer8::new(ctx),
+        Kind::Texture => IDirect3DTexture8::new(ctx),
+        Kind::CubeTexture => IDirect3DCubeTexture8::new(ctx),
+        Kind::VolumeTexture => IDirect3DVolumeTexture8::new(ctx),
+        Kind::D3D
+        | Kind::VertexDeclaration
+        | Kind::VertexShader
+        | Kind::PixelShader
+        | Kind::StateBlock
+        | Kind::Query => return None,
+    })
+}
+
+// ---- the handle table ----
+
+/// A vertex shader handle's objects: its d3d9 declaration and shader (0 for a fixed-function
+/// declaration), the program's declaration tokens and byte code as given.
+#[derive(Debug, Clone, Default)]
+struct VertexShader {
+    decl: u32,
+    shader: u32,
+    tokens: Vec<u32>,
+    code: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+enum Entry {
+    Free,
+    Vs(VertexShader),
+    /// A pixel shader: its d3d9 shader and byte code.
+    Ps(u32, Vec<u32>),
+    /// A state block: its d3d9 state block.
+    Sb(u32),
+}
+
+/// Wine: dlls/d3d8/device.c d3d8_handle_table: one table of vertex shaders, pixel shaders and
+/// state blocks; a freed entry is the next one handed out (last freed first).
+#[derive(Default)]
+struct Handles {
+    entries: Vec<Entry>,
+    free: Vec<u32>,
+    /// The device the table is for, and the IDirect3D8 it holds (Wine: device_init's
+    /// IDirect3D8_AddRef; d3d8_device_Release drops both the table and that reference).
+    device: u32,
+    parent: u32,
+}
+
+impl Handles {
+    fn alloc(&mut self, e: Entry) -> u32 {
+        if let Some(i) = self.free.pop()
+            && let Some(slot) = self.entries.get_mut(i as usize)
+        {
+            *slot = e;
+            return i;
+        }
+        let i = self.entries.len() as u32;
+        self.entries.push(e);
+        i
+    }
+
+    fn get(&self, i: u32) -> Option<&Entry> {
+        self.entries.get(i as usize)
+    }
+
+    /// Free entry `i` if `is` accepts it (its type); what it held.
+    fn take(&mut self, i: u32, is: impl Fn(&Entry) -> bool) -> Option<Entry> {
+        let slot = self.entries.get_mut(i as usize)?;
+        if !is(slot) {
+            return None;
+        }
+        self.free.push(i);
+        Some(std::mem::replace(slot, Entry::Free))
+    }
+}
+
+static HANDLES: Mutex<Option<Handles>> = Mutex::new(None);
+
+fn with_handles<R>(f: impl FnOnce(&mut Handles) -> R) -> R {
+    let mut g = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Default::default))
+}
+
+// ---- guest memory ----
+
+/// A block of guest memory for a d3d9 call's in/out structure, freed after.
+struct Scratch {
+    addr: u32,
+}
+
+impl Scratch {
+    fn new(ctx: &mut Context, size: u32) -> Scratch {
+        let addr = kernel32::lock()
+            .process_heap
+            .alloc(&mut ctx.memory, size.max(4));
+        for i in 0..size.div_ceil(4) {
+            ctx.memory
+                .write::<u32>(addr.wrapping_add(i.wrapping_mul(4)), 0);
+        }
+        Scratch { addr }
+    }
+
+    fn read(&self, ctx: &Context, n: usize) -> Vec<u8> {
+        read_bytes(ctx, self.addr, n)
+    }
+
+    fn free(self, ctx: &mut Context) {
+        kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, self.addr);
+    }
+}
+
+fn read_bytes(ctx: &Context, addr: u32, n: usize) -> Vec<u8> {
+    (0..n as u32)
+        .map(|i| ctx.memory.read::<u8>(addr.wrapping_add(i)))
+        .collect()
+}
+
+fn write_bytes(ctx: &mut Context, addr: u32, bytes: &[u8]) {
+    for (i, &b) in bytes.iter().enumerate() {
+        ctx.memory.write::<u8>(addr.wrapping_add(i as u32), b);
+    }
+}
+
+fn write_words(ctx: &mut Context, addr: u32, words: &[u32]) {
+    for (i, &w) in words.iter().enumerate() {
+        ctx.memory
+            .write::<u32>(addr.wrapping_add((i as u32).wrapping_mul(4)), w);
+    }
+}
+
+/// Copy `n` bytes between guest addresses (a word at a time, then the tail).
+fn copy_guest(ctx: &mut Context, dst: u32, src: u32, n: u32) {
+    let words = n >> 2;
+    for i in 0..words {
+        let at = i.wrapping_mul(4);
+        let w = ctx.memory.read::<u32>(src.wrapping_add(at));
+        ctx.memory.write::<u32>(dst.wrapping_add(at), w);
+    }
+    for i in (words << 2)..n {
+        let b = ctx.memory.read::<u8>(src.wrapping_add(i));
+        ctx.memory.write::<u8>(dst.wrapping_add(i), b);
+    }
+}
+
+/// A declaration's tokens from guest memory up to and including D3DVSD_END, each token's data
+/// (D3DVSD_CONST's values) taken whole so a value can't end it; None without an end.
+fn read_declaration(ctx: &Context, addr: u32) -> Option<Vec<u32>> {
+    let mut v = Vec::new();
+    let mut at = addr;
+    while v.len() < translate::MAX_DECL_TOKENS {
+        let t = ctx.memory.read::<u32>(at);
+        v.push(t);
+        at = at.wrapping_add(4);
+        if t == translate::D3DVSD_END {
+            return Some(v);
+        }
+        for _ in 1..translate::token_len(t) {
+            v.push(ctx.memory.read::<u32>(at));
+            at = at.wrapping_add(4);
+        }
+    }
+    None
+}
+
+/// Shader byte code from guest memory, to its end token.
+fn read_code(ctx: &Context, addr: u32) -> Option<Vec<u32>> {
+    translate::shader_tokens(
+        |i| ctx.memory.read::<u32>(addr.wrapping_add(i.wrapping_mul(4))),
+        1 << 16,
+    )
+}
+
+// ---- IUnknown ----
+
+/// QueryInterface: the object itself (as d3d9's: an IID it doesn't have is a faked "qi").
+/// Wine: dlls/d3d8 d3d8_*_QueryInterface answer their interface, its bases and IUnknown.
+fn qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32, iface: &str, has: &[&str]) -> u32 {
+    if ppv == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    crate::faked::qi_any(&ctx.memory, "d3d8", iface, riid, has);
+    d3d9::addref(this);
+    ctx.memory.write::<u32>(ppv, this);
+    S_OK
+}
+
+// ---- factories ----
+
+/// Direct3DCreate8: the IDirect3D8 object. Wine: dlls/d3d8/d3d8_main.c Direct3DCreate8 (no
+/// version check).
+#[win32_derive::dllexport]
+pub fn Direct3DCreate8(ctx: &mut Context, SDKVersion: u32) -> u32 {
+    note("Direct3DCreate8");
+    log::info!("d3d8: Direct3DCreate8({SDKVersion:#x})");
+    let d3d = IDirect3D8::new(ctx);
+    // Not the device's IDirect3D (State::d3d) until it makes one: a program that only probes
+    // d3d8 keeps its d3d9 device's.
+    d3d9::lock().objects.insert(
+        d3d,
+        Object {
+            refs: 1,
+            kind: Some(Kind::D3D),
+            ..Default::default()
+        },
+    );
+    d3d
+}
+
+/// DebugSetMute: there is no debug runtime to mute. Wine: dlls/d3d8/d3d8_main.c DebugSetMute
+/// ("nothing to do").
+#[win32_derive::dllexport]
+pub fn DebugSetMute(_ctx: &mut Context) {}
+
+/// D3D8GetSWInfo: Wine's is a FIXME returning NULL; so is this.
+/// Wine: dlls/d3d8/d3d8_main.c D3D8GetSWInfo.
+#[win32_derive::dllexport]
+pub fn D3D8GetSWInfo(_ctx: &mut Context) -> u32 {
+    crate::faked::faked!("d3d8", "D3D8GetSWInfo: NULL (as Wine)");
+    0
+}
+
+/// The error text ValidateVertexShader/ValidatePixelShader hand back: a process heap string
+/// (empty unless the caller asked for errors), as Wine's HeapAlloc.
+fn validation_message(ctx: &mut Context, return_error: u32, errors: u32, message: &str) {
+    if errors == 0 {
+        return;
+    }
+    let message = if return_error != 0 { message } else { "" };
+    let n = (message.len() as u32).saturating_add(1);
+    let addr = kernel32::lock().process_heap.alloc(&mut ctx.memory, n);
+    write_bytes(ctx, addr, message.as_bytes());
+    ctx.memory
+        .write::<u8>(addr.wrapping_add(message.len() as u32), 0);
+    ctx.memory.write::<u32>(errors, addr);
+}
+
+/// ValidateVertexShader: the version only (vs 1.0 or 1.1, not past the caps'), as Wine's.
+/// Wine: dlls/d3d8/d3d8_main.c ValidateVertexShader (a FIXME: no validation beyond it).
+#[win32_derive::dllexport]
+pub fn ValidateVertexShader(
+    ctx: &mut Context,
+    vs_code: u32,
+    declaration: u32,
+    caps: u32,
+    return_error: u32,
+    errors: u32,
+) -> u32 {
+    let _ = declaration;
+    let (hr, message) = if vs_code == 0 {
+        (E_FAIL, "Invalid code pointer.\n")
+    } else {
+        let v = ctx.memory.read::<u32>(vs_code);
+        if v != 0xfffe_0101 && v != 0xfffe_0100 {
+            (E_FAIL, "Unsupported shader version.\n")
+        } else if caps != 0
+            && v > ctx
+                .memory
+                .read::<u32>(caps.wrapping_add(translate::caps::VERTEX_SHADER_VERSION_AT))
+        {
+            (E_FAIL, "Shader version not supported by caps.\n")
+        } else {
+            (S_OK, "")
+        }
+    };
+    validation_message(ctx, return_error, errors, message);
+    hr
+}
+
+/// ValidatePixelShader: the version only (ps 1.0 to 1.4, not past the caps'), as Wine's.
+/// Wine: dlls/d3d8/d3d8_main.c ValidatePixelShader.
+#[win32_derive::dllexport]
+pub fn ValidatePixelShader(
+    ctx: &mut Context,
+    ps_code: u32,
+    caps: u32,
+    return_error: u32,
+    errors: u32,
+) -> u32 {
+    if ps_code == 0 {
+        return E_FAIL;
+    }
+    let v = ctx.memory.read::<u32>(ps_code);
+    let (hr, message) = if !(0xffff_0100..=0xffff_0104).contains(&v) {
+        (E_FAIL, "Unsupported shader version.\n")
+    } else if caps != 0
+        && v > ctx
+            .memory
+            .read::<u32>(caps.wrapping_add(translate::caps::PIXEL_SHADER_VERSION_AT))
+    {
+        (E_FAIL, "Shader version not supported by caps.\n")
+    } else {
+        (S_OK, "")
+    };
+    validation_message(ctx, return_error, errors, message);
+    hr
+}
+
+// ---- the device ----
+
+/// IDirect3D8::CreateDevice: d3d9's device, made with d3d8's interfaces.
+/// Wine: dlls/d3d8/device.c device_init (one adapter; the present parameters checked by
+/// wined3d_swapchain_desc_from_d3d8 and written back; POINTSIZE_MIN 0).
+#[allow(clippy::too_many_arguments)]
+fn create_device(
+    ctx: &mut Context,
+    this: u32,
+    adapter: u32,
+    device_type: u32,
+    focus_window: u32,
+    flags: u32,
+    pp: u32,
+    out: u32,
+) -> u32 {
+    if pp == 0 || out == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    ctx.memory.write::<u32>(out, 0);
+    let p: [u32; 13] = ctx.memory.read(pp);
+    if adapter != 0 || !translate::present_params_valid(&p) {
+        return D3DERR_INVALIDCALL;
+    }
+    // D3DCREATE_MULTITHREADED (4): every call takes the d3d9 lock anyway.
+    d3d9::lock().d3d8 = true;
+    let hr = with_present_params(ctx, pp, false, |ctx, pp9| {
+        d3d9::IDirect3D9::create_device(ctx, adapter, device_type, focus_window, flags, pp9, out)
+    });
+    if hr != S_OK {
+        d3d9::lock().d3d8 = false;
+        return hr;
+    }
+    d3d8_defaults();
+    // The device holds its IDirect3D8 (Wine: device_init's IDirect3D8_AddRef).
+    d3d9::lock().d3d = this;
+    d3d9::addref(this);
+    // A new device: the old one's handles are gone with it, and their d3d9 objects.
+    let device = ctx.memory.read::<u32>(out);
+    let old = with_handles(|h| {
+        std::mem::replace(
+            h,
+            Handles {
+                device,
+                parent: this,
+                ..Default::default()
+            },
+        )
+    });
+    drop_handles(ctx, old.entries);
+    S_OK
+}
+
+/// Release the d3d9 objects behind handle table entries.
+fn drop_handles(ctx: &mut Context, entries: Vec<Entry>) {
+    for e in entries {
+        match e {
+            Entry::Vs(vs) => {
+                for o in [vs.shader, vs.decl] {
+                    if o != 0 {
+                        d3d9::release(ctx, o);
+                    }
+                }
+            }
+            Entry::Ps(o, _) | Entry::Sb(o) => {
+                d3d9::release(ctx, o);
+            }
+            Entry::Free => {}
+        }
+    }
+}
+
+/// IDirect3DDevice8::Release: the last reference frees the device and drops its reference on
+/// the IDirect3D8 (Wine: dlls/d3d8/device.c d3d8_device_Release, IDirect3D8_Release(parent)).
+/// Wine frees the handle table there too; here it stays until the next CreateDevice: d3d9's
+/// resources hold no device reference (Wine's do), so a program that releases the device before
+/// its resources reaches 0 early and may still delete its shaders and state blocks.
+fn release_device(ctx: &mut Context, this: u32) -> u32 {
+    let n = d3d9::release(ctx, this);
+    if n != 0 || d3d9::lock().objects.contains_key(&this) {
+        return n;
+    }
+    let parent = with_handles(|h| {
+        if h.device == this {
+            std::mem::take(&mut h.parent)
+        } else {
+            0
+        }
+    });
+    if parent != 0 {
+        d3d9::release(ctx, parent);
+    }
+    0
+}
+
+/// Run a d3d9 call with d3d9's present parameters converted from the d3d8 ones at `pp`, and
+/// write back what it filled in (sizes, formats).
+fn with_present_params(
+    ctx: &mut Context,
+    pp: u32,
+    reset: bool,
+    f: impl FnOnce(&mut Context, u32) -> u32,
+) -> u32 {
+    let p8: [u32; 13] = ctx.memory.read(pp);
+    let s = Scratch::new(ctx, 4 * 14);
+    ctx.memory
+        .write::<[u32; 14]>(s.addr, translate::present_params_9(&p8));
+    let hr = f(ctx, s.addr);
+    if hr == S_OK {
+        ctx.memory
+            .write(pp, translate::present_params_written_back(&p8, reset));
+    }
+    s.free(ctx);
+    hr
+}
+
+/// What a d3d8 device starts (and resets) with that a d3d9 one doesn't: POINTSIZE_MIN 0 (Wine:
+/// device_init and d3d8_device_Reset), and the d3d8-only states at wined3d's defaults.
+fn d3d8_defaults() {
+    let mut st = d3d9::lock();
+    for state in [10u32, 30, 40, 47, 153, 164] {
+        if let Some((_, default)) = translate::d3d8_only_state(state)
+            && let Some(slot) = st.render_states.get_mut(state as usize)
+        {
+            *slot = default;
+        }
+    }
+    if let Some(slot) = st.render_states.get_mut(155) {
+        *slot = 0; // D3DRS_POINTSIZE_MIN
+    }
+}
+
+/// D3DCAPS8 from a d3d9 GetDeviceCaps into scratch memory.
+fn device_caps(ctx: &mut Context, caps: u32, f: impl FnOnce(&mut Context, u32) -> u32) -> u32 {
+    const CAPS9_SIZE: u32 = 304;
+    let s = Scratch::new(ctx, CAPS9_SIZE);
+    let hr = f(ctx, s.addr);
+    if hr == S_OK {
+        let c9 = s.read(ctx, CAPS9_SIZE as usize);
+        write_bytes(ctx, caps, &translate::caps_8(&c9));
+    }
+    s.free(ctx);
+    hr
+}
+
+/// SetRenderState. Wine: dlls/d3d8/device.c d3d8_device_SetRenderState,
+/// wined3d_render_state_from_d3d.
+fn set_render_state(ctx: &mut Context, this: u32, state: u32, value: u32) -> u32 {
+    const D3DRS_POINTSIZE: u32 = 154;
+    const RESZ_CODE: u32 = 0x7fa0_5000;
+    if state == D3DRS_POINTSIZE && value == RESZ_CODE {
+        // Wine resolves the depth buffer into texture 0 (resolve_depth_buffer), a driver hack.
+        crate::faked::faked!(
+            "d3d8",
+            "SetRenderState POINTSIZE RESZ: depth buffer not resolved"
+        );
+    }
+    if let Some((name, default)) = translate::d3d8_only_state(state)
+        && value != default
+    {
+        static SITES: crate::faked::Sites<256> = crate::faked::Sites::new();
+        SITES.hit(state as usize, "flag", "d3d8", || {
+            format!("SetRenderState {name} (non-default values) ignored")
+        });
+    }
+    let s = match translate::render_state(state) {
+        translate::RenderState::Same(s) | translate::RenderState::Moved(s) => s,
+    };
+    d3d9::IDirect3DDevice9::SetRenderState(ctx, this, s, value)
+}
+
+/// The size of a surface or volume (format, width, height, depth): the bytes of its image.
+fn image_bytes(o: &Object) -> u32 {
+    d3d9::image_size(o.format, o.width, o.height)
+        .1
+        .saturating_mul(o.depth.max(1))
+}
+
+/// IDirect3DSurface8::GetDesc (and a texture level's): d3d9's with Size.
+/// Wine: dlls/d3d8/surface.c d3d8_surface_GetDesc.
+fn surface_desc(ctx: &mut Context, surface: u32, desc: u32) -> u32 {
+    if desc == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    let Some(size) = d3d9::lock()
+        .objects
+        .get(&surface)
+        .map(|o| d3d9::image_size(o.format, o.width, o.height).1)
+    else {
+        return D3DERR_INVALIDCALL;
+    };
+    let s = Scratch::new(ctx, 32);
+    let hr = d3d9::IDirect3DSurface9::GetDesc(ctx, surface, s.addr);
+    if hr == S_OK {
+        let d: [u32; 8] = ctx.memory.read(s.addr);
+        ctx.memory.write(desc, translate::surface_desc_8(&d, size));
+    }
+    s.free(ctx);
+    hr
+}
+
+/// IDirect3DVolume8::GetDesc (and a volume texture level's): d3d9's with Size.
+/// Wine: dlls/d3d8/volume.c d3d8_volume_GetDesc.
+fn volume_desc(ctx: &mut Context, volume: u32, desc: u32) -> u32 {
+    if desc == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    let Some(size) = d3d9::lock().objects.get(&volume).map(image_bytes) else {
+        return D3DERR_INVALIDCALL;
+    };
+    let s = Scratch::new(ctx, 28);
+    let hr = d3d9::IDirect3DVolume9::GetDesc(ctx, volume, s.addr);
+    if hr == S_OK {
+        let d: [u32; 7] = ctx.memory.read(s.addr);
+        ctx.memory.write(desc, translate::volume_desc_8(&d, size));
+    }
+    s.free(ctx);
+    hr
+}
+
+/// IDirect3DSurface8::LockRect: a rectangle outside a surface that isn't a texture's level is
+/// D3DERR_INVALIDCALL, with a null pointer and pitch. Wine: dlls/d3d8/surface.c
+/// d3d8_surface_LockRect.
+fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32) -> u32 {
+    if locked == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    let Some((w, h, level)) = d3d9::lock()
+        .objects
+        .get(&surface)
+        .map(|o| (o.width as i32, o.height as i32, o.parent != 0))
+    else {
+        return D3DERR_INVALIDCALL;
+    };
+    if rect != 0 && !level {
+        let [l, t, r, b]: [i32; 4] = ctx.memory.read(rect);
+        if l < 0 || t < 0 || l >= r || t >= b || r > w || b > h {
+            ctx.memory.write::<[u32; 2]>(locked, [0, 0]);
+            return D3DERR_INVALIDCALL;
+        }
+    }
+    d3d9::IDirect3DSurface9::LockRect(ctx, surface, locked, rect, flags)
+}
+
+/// A surface's size, format and usage.
+fn surface_info(surface: u32) -> Option<(u32, u32, u32, u32)> {
+    d3d9::lock()
+        .objects
+        .get(&surface)
+        .filter(|o| o.kind == Some(Kind::Surface))
+        .map(|o| (o.width, o.height, o.format, o.usage))
+}
+
+/// Whether GL holds a surface's contents (render targets and depth buffers; d3d9's gl_backed).
+fn in_gl(usage: u32) -> bool {
+    usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0
+}
+
+/// IDirect3DDevice8::CopyRects: rectangles of one surface copied to points of another of the
+/// same format, without stretching. Wine: dlls/d3d8/device.c d3d8_device_CopyRects (no depth
+/// stencil surfaces; the formats must match; no rects and no points copy the whole source; rects
+/// without points go to the destination's origin). A rectangle outside either surface is
+/// D3DERR_INVALIDCALL (Wine's blits fail on it; Wine still answers D3D_OK).
+fn copy_rects(
+    ctx: &mut Context,
+    src: u32,
+    src_rects: u32,
+    count: u32,
+    dst: u32,
+    dst_points: u32,
+) -> u32 {
+    let (Some((sw, sh, sf, su)), Some((dw, dh, df, du))) = (surface_info(src), surface_info(dst))
+    else {
+        return D3DERR_INVALIDCALL;
+    };
+    if su & D3DUSAGE_DEPTHSTENCIL != 0 || du & D3DUSAGE_DEPTHSTENCIL != 0 || sf != df {
+        return D3DERR_INVALIDCALL;
+    }
+    let mut copies: Vec<([u32; 4], [u32; 2])> = Vec::new();
+    if count == 0 && src_rects == 0 && dst_points == 0 {
+        copies.push(([0, 0, sw, sh], [0, 0]));
+    } else {
+        if src_rects == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        for i in 0..count.min(1 << 16) {
+            let r: [i32; 4] = ctx.memory.read(src_rects.wrapping_add(i.wrapping_mul(16)));
+            let p: [i32; 2] = if dst_points != 0 {
+                ctx.memory.read(dst_points.wrapping_add(i.wrapping_mul(8)))
+            } else {
+                [0, 0]
+            };
+            let ok = r[0] >= 0 && r[1] >= 0 && r[0] < r[2] && r[1] < r[3] && p[0] >= 0 && p[1] >= 0;
+            if !ok {
+                return D3DERR_INVALIDCALL;
+            }
+            let r = r.map(|v| v as u32);
+            copies.push((r, [p[0] as u32, p[1] as u32]));
+        }
+    }
+    for &(r, p) in &copies {
+        let (w, h) = (r[2].saturating_sub(r[0]), r[3].saturating_sub(r[1]));
+        if r[2] > sw || r[3] > sh || p[0].saturating_add(w) > dw || p[1].saturating_add(h) > dh {
+            return D3DERR_INVALIDCALL;
+        }
+    }
+    if in_gl(du) {
+        // GL holds the destination: d3d9's StretchRect copies on the GPU (a guest source is
+        // uploaded first), point filtered at the same size.
+        let rects = Scratch::new(ctx, 32);
+        for &(r, p) in &copies {
+            let d = [
+                p[0],
+                p[1],
+                p[0].saturating_add(r[2].saturating_sub(r[0])),
+                p[1].saturating_add(r[3].saturating_sub(r[1])),
+            ];
+            let dst_rect = rects.addr.wrapping_add(16);
+            ctx.memory.write::<[u32; 4]>(rects.addr, r);
+            ctx.memory.write::<[u32; 4]>(dst_rect, d);
+            d3d9::IDirect3DDevice9::StretchRect(
+                ctx,
+                0,
+                src,
+                rects.addr,
+                dst,
+                dst_rect,
+                D3DTEXF_POINT,
+            );
+        }
+        rects.free(ctx);
+        return S_OK;
+    }
+    // The destination is in guest memory: the source's bytes (read back from GL if it is a
+    // render target) copied row by row, in the format's blocks.
+    let locked = Scratch::new(ctx, 16);
+    let hr = d3d9::IDirect3DSurface9::LockRect(ctx, src, locked.addr, 0, D3DLOCK_READONLY);
+    if hr != S_OK {
+        locked.free(ctx);
+        return hr;
+    }
+    let hr = d3d9::IDirect3DSurface9::LockRect(ctx, dst, locked.addr.wrapping_add(8), 0, 0);
+    if hr != S_OK {
+        d3d9::IDirect3DSurface9::UnlockRect(ctx, src);
+        locked.free(ctx);
+        return hr;
+    }
+    let [sp, sbits, dp, dbits]: [u32; 4] = ctx.memory.read(locked.addr);
+    let (block, bytes) = d3d9::format_block(sf);
+    let block = block.max(1);
+    for &(r, p) in &copies {
+        let blocks = |v: u32| v.checked_div(block).unwrap_or(0);
+        let row_bytes = r[2]
+            .saturating_sub(r[0])
+            .div_ceil(block)
+            .saturating_mul(bytes);
+        let rows = r[3].saturating_sub(r[1]).div_ceil(block);
+        for y in 0..rows {
+            let s = sbits
+                .wrapping_add(blocks(r[1]).wrapping_add(y).wrapping_mul(sp))
+                .wrapping_add(blocks(r[0]).wrapping_mul(bytes));
+            let d = dbits
+                .wrapping_add(blocks(p[1]).wrapping_add(y).wrapping_mul(dp))
+                .wrapping_add(blocks(p[0]).wrapping_mul(bytes));
+            copy_guest(ctx, d, s, row_bytes);
+        }
+    }
+    d3d9::IDirect3DSurface9::UnlockRect(ctx, dst);
+    d3d9::IDirect3DSurface9::UnlockRect(ctx, src);
+    locked.free(ctx);
+    S_OK
+}
+
+/// IDirect3DDevice8::GetFrontBuffer: the back buffer read back into the surface. Wine copies
+/// the front buffer, the last presented frame (wined3d_swapchain_get_front_buffer_data); the
+/// back buffer is that frame until the program draws the next one: faked.
+/// Wine: dlls/d3d8/device.c d3d8_device_GetFrontBuffer (no surface is D3DERR_INVALIDCALL).
+fn get_front_buffer(ctx: &mut Context, dest: u32) -> u32 {
+    if dest == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    let bb = d3d9::lock().backbuffer;
+    let (Some((bw, bh, _, _)), Some((dw, dh, _, _))) = (surface_info(bb), surface_info(dest))
+    else {
+        return D3DERR_INVALIDCALL;
+    };
+    if dw < bw || dh < bh {
+        return D3DERR_INVALIDCALL;
+    }
+    crate::faked::faked!(
+        "d3d8",
+        "GetFrontBuffer: the back buffer is read, not the last presented frame"
+    );
+    d3d9::IDirect3DDevice9::GetRenderTargetData(ctx, 0, bb, dest)
+}
+
+/// IDirect3DDevice8::SetRenderTarget: the depth stencil always, the render target when given.
+/// Wine: dlls/d3d8/device.c d3d8_device_SetRenderTarget (a depth stencil smaller than the
+/// render target, or than the current one when none is given, is D3DERR_INVALIDCALL; no
+/// current one, D3DERR_NOTFOUND).
+fn set_render_target(ctx: &mut Context, this: u32, rt: u32, ds: u32) -> u32 {
+    if ds != 0 {
+        let target = if rt != 0 {
+            rt
+        } else {
+            d3d9::lock().render_targets[0]
+        };
+        if target == 0 {
+            return D3DERR_NOTFOUND;
+        }
+        let (Some((rw, rh, _, _)), Some((dw, dh, _, du))) =
+            (surface_info(target), surface_info(ds))
+        else {
+            return D3DERR_INVALIDCALL;
+        };
+        if dw < rw || dh < rh || du & D3DUSAGE_DEPTHSTENCIL == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+    }
+    if rt != 0 && surface_info(rt).is_none() {
+        return D3DERR_INVALIDCALL;
+    }
+    let hr = d3d9::IDirect3DDevice9::SetDepthStencilSurface(ctx, this, ds);
+    if hr != S_OK || rt == 0 {
+        return hr;
+    }
+    d3d9::IDirect3DDevice9::SetRenderTarget(ctx, this, 0, rt)
+}
+
+/// IDirect3DDevice8::SetViewport: inside the render target. Wine: dlls/d3d8/device.c
+/// d3d8_device_SetViewport (no render target is D3DERR_NOTFOUND).
+fn set_viewport(ctx: &mut Context, this: u32, viewport: u32) -> u32 {
+    if viewport == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    let rt = d3d9::lock().render_targets[0];
+    let Some((w, h, _, _)) = surface_info(rt) else {
+        return D3DERR_NOTFOUND;
+    };
+    let [x, y, vw, vh]: [u32; 4] = ctx.memory.read(viewport);
+    if x > w || vw > w.saturating_sub(x) || y > h || vh > h.saturating_sub(y) {
+        return D3DERR_INVALIDCALL;
+    }
+    d3d9::IDirect3DDevice9::SetViewport(ctx, this, viewport)
+}
+
+// ---- state blocks (Wine: dlls/d3d8/device.c, tokens in the handle table) ----
+
+fn recording() -> bool {
+    d3d9::lock().recording.is_some()
+}
+
+/// A d3d9 state block made by `f` (into scratch memory), given a token (its index + 1).
+fn state_block_token(
+    ctx: &mut Context,
+    token: u32,
+    f: impl FnOnce(&mut Context, u32) -> u32,
+) -> u32 {
+    let s = Scratch::new(ctx, 4);
+    let hr = f(ctx, s.addr);
+    let sb = ctx.memory.read::<u32>(s.addr);
+    s.free(ctx);
+    if hr != S_OK {
+        return hr;
+    }
+    // A d3d8 state block is a handle, not a COM object: it holds no reference on the device
+    // (Wine: d3d8_device_CreateStateBlock/EndStateBlock keep a wined3d_stateblock), unlike d3d9's
+    // IDirect3DStateBlock9.
+    let device = d3d9::lock()
+        .stateblocks
+        .get_mut(&sb)
+        .map_or(0, |b| std::mem::take(&mut b.device));
+    if device != 0 {
+        d3d9::release(ctx, device);
+    }
+    let i = with_handles(|h| h.alloc(Entry::Sb(sb)));
+    ctx.memory.write::<u32>(token, i.wrapping_add(1));
+    S_OK
+}
+
+/// Wine: d3d8_device_CreateStateBlock: D3DSBT_ALL, PIXELSTATE or VERTEXSTATE; not while
+/// recording.
+fn create_state_block(ctx: &mut Context, this: u32, ty: u32, token: u32) -> u32 {
+    if token == 0 || !(1..=3).contains(&ty) || recording() {
+        return D3DERR_INVALIDCALL;
+    }
+    state_block_token(ctx, token, |ctx, out| {
+        d3d9::IDirect3DDevice9::CreateStateBlock(ctx, this, ty, out)
+    })
+}
+
+/// Wine: d3d8_device_BeginStateBlock (d3d9's: D3DERR_INVALIDCALL while recording).
+fn begin_state_block(ctx: &mut Context, this: u32) -> u32 {
+    d3d9::IDirect3DDevice9::BeginStateBlock(ctx, this)
+}
+
+/// Wine: d3d8_device_EndStateBlock.
+fn end_state_block(ctx: &mut Context, this: u32, token: u32) -> u32 {
+    if token == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    state_block_token(ctx, token, |ctx, out| {
+        d3d9::IDirect3DDevice9::EndStateBlock(ctx, this, out)
+    })
+}
+
+/// Wine: d3d8_device_ApplyStateBlock (token 0: D3D_OK, nothing applied) and
+/// d3d8_device_CaptureStateBlock; neither while recording.
+fn apply_state_block(ctx: &mut Context, token: u32, capture: bool) -> u32 {
+    if token == 0 && !capture {
+        return S_OK;
+    }
+    if recording() {
+        return D3DERR_INVALIDCALL;
+    }
+    let sb = with_handles(|h| match h.get(token.wrapping_sub(1)) {
+        Some(Entry::Sb(sb)) => Some(*sb),
+        _ => None,
+    });
+    let Some(sb) = sb else {
+        return D3DERR_INVALIDCALL;
+    };
+    if capture {
+        d3d9::IDirect3DStateBlock9::Capture(ctx, sb)
+    } else {
+        d3d9::IDirect3DStateBlock9::Apply(ctx, sb)
+    }
+}
+
+/// Wine: d3d8_device_DeleteStateBlock.
+fn delete_state_block(ctx: &mut Context, token: u32) -> u32 {
+    let e = with_handles(|h| h.take(token.wrapping_sub(1), |e| matches!(e, Entry::Sb(_))));
+    let Some(Entry::Sb(sb)) = e else {
+        return D3DERR_INVALIDCALL;
+    };
+    d3d9::release(ctx, sb);
+    S_OK
+}
+
+// ---- shaders (Wine: dlls/d3d8/device.c, shader.c, vertexdeclaration.c) ----
+
+/// Put `words` in scratch memory, run `f` on it with a scratch out pointer: the object it made.
+fn make_object(
+    ctx: &mut Context,
+    words: &[u32],
+    f: impl FnOnce(&mut Context, u32, u32) -> u32,
+) -> Result<u32, u32> {
+    let bytes = (words.len() as u32).saturating_mul(4);
+    let s = Scratch::new(ctx, bytes.saturating_add(4));
+    write_words(ctx, s.addr, words);
+    let out = s.addr.wrapping_add(bytes);
+    let hr = f(ctx, s.addr, out);
+    let obj = ctx.memory.read::<u32>(out);
+    s.free(ctx);
+    if hr == S_OK { Ok(obj) } else { Err(hr) }
+}
+
+/// Wine: d3d8_device_CreateVertexShader, d3d8_vertex_shader_init: the declaration converted (a
+/// d3d9 declaration), the byte code given its inputs' dcls (a d3d9 shader); a handle above
+/// VS_HIGHESTFIXEDFXF. Failures write a zero handle.
+fn create_vertex_shader(
+    ctx: &mut Context,
+    this: u32,
+    declaration: u32,
+    byte_code: u32,
+    shader: u32,
+    usage: u32,
+) -> u32 {
+    if shader == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    ctx.memory.write::<u32>(shader, 0);
+    if declaration == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    let Some(tokens) = read_declaration(ctx, declaration) else {
+        return D3DERR_INVALIDCALL;
+    };
+    let decl = match translate::convert_declaration(&tokens, byte_code == 0) {
+        Ok(d) => d,
+        Err(hr) => return hr,
+    };
+    if usage != 0 {
+        // D3DUSAGE_SOFTWAREPROCESSING: Wine's FIXME "Usage not implemented"; vertices are
+        // processed the one way there is.
+        crate::faked::faked!(kind: "flag", "d3d8", "CreateVertexShader usage ignored");
+    }
+    let mut vs = VertexShader {
+        tokens: decl.tokens.clone(),
+        ..Default::default()
+    };
+    if byte_code != 0 {
+        let Some(code) = read_code(ctx, byte_code) else {
+            return D3DERR_INVALIDCALL;
+        };
+        let code9 = match translate::vs_with_dcls(&code, &decl) {
+            Ok(c) => c,
+            Err(hr) => return hr,
+        };
+        vs.shader = match make_object(ctx, &code9, |ctx, c, out| {
+            d3d9::IDirect3DDevice9::CreateVertexShader(ctx, this, c, out)
+        }) {
+            Ok(s) => s,
+            Err(hr) => return hr,
+        };
+        vs.code = code;
+    }
+    let elements: Vec<u32> = decl
+        .elements9()
+        .chunks(4)
+        .map(|c| c.iter().rev().fold(0u32, |w, &b| w << 8 | b as u32))
+        .collect();
+    vs.decl = match make_object(ctx, &elements, |ctx, e, out| {
+        d3d9::IDirect3DDevice9::CreateVertexDeclaration(ctx, this, e, out)
+    }) {
+        Ok(d) => d,
+        Err(hr) => {
+            if vs.shader != 0 {
+                d3d9::release(ctx, vs.shader);
+            }
+            return hr;
+        }
+    };
+    let i = with_handles(|h| h.alloc(Entry::Vs(vs)));
+    ctx.memory
+        .write::<u32>(shader, translate::vertex_shader_handle(i));
+    S_OK
+}
+
+fn vertex_shader(handle: u32) -> Option<VertexShader> {
+    let translate::VertexShaderArg::Handle(i) = translate::vertex_shader_arg(handle) else {
+        return None;
+    };
+    with_handles(|h| match h.get(i) {
+        Some(Entry::Vs(vs)) => Some(vs.clone()),
+        _ => None,
+    })
+}
+
+/// Wine: d3d8_device_SetVertexShader: an FVF (no shader) or a handle's declaration and shader.
+fn set_vertex_shader(ctx: &mut Context, this: u32, handle: u32) -> u32 {
+    match translate::vertex_shader_arg(handle) {
+        translate::VertexShaderArg::Fvf(fvf) => {
+            // Wine binds the FVF's declaration, FVF 0's (empty) one too: GetVertexShader then
+            // answers 0, and a state block captures and restores it (d3d9's SetFVF(0) binds
+            // nothing, and a null declaration isn't applied).
+            d3d9::set_fvf(ctx, fvf);
+            d3d9::IDirect3DDevice9::SetVertexShader(ctx, this, 0)
+        }
+        translate::VertexShaderArg::Handle(_) => {
+            let Some(vs) = vertex_shader(handle) else {
+                return D3DERR_INVALIDCALL;
+            };
+            d3d9::IDirect3DDevice9::SetVertexDeclaration(ctx, this, vs.decl);
+            d3d9::IDirect3DDevice9::SetVertexShader(ctx, this, vs.shader)
+        }
+    }
+}
+
+/// The bound vertex shader's handle, or FVF: from the bound declaration, as Wine's
+/// d3d8_device_GetVertexShader (a declaration's shader_handle).
+fn bound_vertex_shader() -> u32 {
+    let (decl, fvf) = {
+        let st = d3d9::lock();
+        let fvf = st
+            .fvf_decls
+            .iter()
+            .find(|&(_, &d)| d == st.vertex_declaration)
+            .map(|(&f, _)| f);
+        (st.vertex_declaration, fvf)
+    };
+    if decl == 0 {
+        return 0;
+    }
+    let handle = with_handles(|h| {
+        h.entries.iter().enumerate().find_map(|(i, e)| match e {
+            Entry::Vs(vs) if vs.decl == decl => Some(translate::vertex_shader_handle(i as u32)),
+            _ => None,
+        })
+    });
+    handle.or(fvf).unwrap_or(0)
+}
+
+/// Wine: d3d8_device_DeleteVertexShader: a bound shader is unbound first (SetVertexShader(0)).
+fn delete_vertex_shader(ctx: &mut Context, this: u32, handle: u32) -> u32 {
+    let translate::VertexShaderArg::Handle(i) = translate::vertex_shader_arg(handle) else {
+        return D3DERR_INVALIDCALL;
+    };
+    let Some(Entry::Vs(vs)) = with_handles(|h| h.take(i, |e| matches!(e, Entry::Vs(_)))) else {
+        return D3DERR_INVALIDCALL;
+    };
+    if vs.shader != 0 && d3d9::lock().vertex_shader == vs.shader {
+        set_vertex_shader(ctx, this, 0);
+    }
+    if vs.shader != 0 {
+        d3d9::release(ctx, vs.shader);
+    }
+    d3d9::release(ctx, vs.decl);
+    S_OK
+}
+
+/// Copy `words` out as Wine's GetVertexShaderDeclaration and wined3d_shader_get_byte_code do:
+/// no buffer answers the size; a smaller one is D3DERR_INVALIDCALL.
+fn out_words(ctx: &mut Context, words: &[u32], data: u32, size: u32) -> u32 {
+    if size == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    let bytes = (words.len() as u32).saturating_mul(4);
+    if data == 0 {
+        ctx.memory.write::<u32>(size, bytes);
+        return S_OK;
+    }
+    if ctx.memory.read::<u32>(size) < bytes {
+        return D3DERR_INVALIDCALL;
+    }
+    write_words(ctx, data, words);
+    S_OK
+}
+
+/// Wine: d3d8_device_GetVertexShaderDeclaration.
+fn vertex_shader_declaration(ctx: &mut Context, handle: u32, data: u32, size: u32) -> u32 {
+    let Some(vs) = vertex_shader(handle) else {
+        return D3DERR_INVALIDCALL;
+    };
+    out_words(ctx, &vs.tokens, data, size)
+}
+
+/// Wine: d3d8_device_GetVertexShaderFunction (no byte code: size 0) and
+/// d3d8_device_GetPixelShaderFunction: the byte code as the program gave it.
+fn shader_function(ctx: &mut Context, handle: u32, data: u32, size: u32, vertex: bool) -> u32 {
+    let code = if vertex {
+        vertex_shader(handle).map(|vs| vs.code)
+    } else {
+        pixel_shader(handle).map(|(_, code)| code)
+    };
+    let Some(code) = code else {
+        return D3DERR_INVALIDCALL;
+    };
+    if vertex && code.is_empty() {
+        if size != 0 {
+            ctx.memory.write::<u32>(size, 0);
+        }
+        return S_OK;
+    }
+    out_words(ctx, &code, data, size)
+}
+
+fn pixel_shader(handle: u32) -> Option<(u32, Vec<u32>)> {
+    let translate::VertexShaderArg::Handle(i) = translate::vertex_shader_arg(handle) else {
+        return None;
+    };
+    with_handles(|h| match h.get(i) {
+        Some(Entry::Ps(ps, code)) => Some((*ps, code.clone())),
+        _ => None,
+    })
+}
+
+/// Wine: d3d8_device_CreatePixelShader: ps 1.0 to 1.4 (d3d8's caps), a handle as a vertex
+/// shader's.
+fn create_pixel_shader(ctx: &mut Context, this: u32, byte_code: u32, shader: u32) -> u32 {
+    if shader == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    ctx.memory.write::<u32>(shader, 0);
+    if byte_code == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    let Some(code) = read_code(ctx, byte_code) else {
+        return D3DERR_INVALIDCALL;
+    };
+    if !code
+        .first()
+        .is_some_and(|&v| translate::shader_version_ok(false, v))
+    {
+        return D3DERR_INVALIDCALL;
+    }
+    let ps = match make_object(ctx, &code, |ctx, c, out| {
+        d3d9::IDirect3DDevice9::CreatePixelShader(ctx, this, c, out)
+    }) {
+        Ok(ps) => ps,
+        Err(hr) => return hr,
+    };
+    let i = with_handles(|h| h.alloc(Entry::Ps(ps, code)));
+    ctx.memory
+        .write::<u32>(shader, translate::vertex_shader_handle(i));
+    S_OK
+}
+
+/// Wine: d3d8_device_SetPixelShader (0 unbinds).
+fn set_pixel_shader(ctx: &mut Context, this: u32, handle: u32) -> u32 {
+    if handle == 0 {
+        return d3d9::IDirect3DDevice9::SetPixelShader(ctx, this, 0);
+    }
+    let Some((ps, _)) = pixel_shader(handle) else {
+        return D3DERR_INVALIDCALL;
+    };
+    d3d9::IDirect3DDevice9::SetPixelShader(ctx, this, ps)
+}
+
+/// Wine: d3d8_device_GetPixelShader: the bound shader's handle.
+fn bound_pixel_shader() -> u32 {
+    let ps = d3d9::lock().pixel_shader;
+    if ps == 0 {
+        return 0;
+    }
+    with_handles(|h| {
+        h.entries.iter().enumerate().find_map(|(i, e)| match e {
+            Entry::Ps(p, _) if *p == ps => Some(translate::vertex_shader_handle(i as u32)),
+            _ => None,
+        })
+    })
+    .unwrap_or(0)
+}
+
+/// Wine: d3d8_device_DeletePixelShader: a bound shader is unbound first.
+fn delete_pixel_shader(ctx: &mut Context, this: u32, handle: u32) -> u32 {
+    let translate::VertexShaderArg::Handle(i) = translate::vertex_shader_arg(handle) else {
+        return D3DERR_INVALIDCALL;
+    };
+    let Some(Entry::Ps(ps, _)) = with_handles(|h| h.take(i, |e| matches!(e, Entry::Ps(..)))) else {
+        return D3DERR_INVALIDCALL;
+    };
+    if d3d9::lock().pixel_shader == ps {
+        d3d9::IDirect3DDevice9::SetPixelShader(ctx, this, 0);
+    }
+    d3d9::release(ctx, ps);
+    S_OK
+}
+
+/// IDirect3DDevice8::SetIndices: the base vertex index (recorded with the index buffer while
+/// a state block is recorded), then d3d9's SetIndices.
+/// Wine: d3d8_device_SetIndices (wined3d_stateblock_set_base_vertex_index, then
+/// wined3d_stateblock_set_index_buffer).
+fn set_indices(ctx: &mut Context, this: u32, ib: u32, base: u32) -> u32 {
+    {
+        let mut st = d3d9::lock();
+        match st.recording.as_mut() {
+            Some(b) => b.record_base_vertex_index(base),
+            None => st.base_vertex_index = base,
+        }
+    }
+    d3d9::IDirect3DDevice9::SetIndices(ctx, this, ib)
+}

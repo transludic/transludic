@@ -755,6 +755,57 @@ fn silent_ignores_are_flagged() {
     );
 }
 
+/// MultiplyTransform: the argument times the current matrix (identity when none was set), into
+/// the device's state, or the block being recorded. Wine: wined3d_stateblock_multiply_transform;
+/// d3d9 tests/device.c test_multiply_transform.
+#[test]
+fn multiply_transform() {
+    in_own_process(concat!(module_path!(), "::multiply_transform"), || {
+        let mut ctx = context();
+        let (a, b, out) = (0x2000, 0x2100, 0x2200);
+        // A translation by (1, 2, 3) and a scale by 2, row-major (row vectors, D3D's).
+        let mut t = IDENTITY;
+        (t[12], t[13], t[14]) = (1.0, 2.0, 3.0);
+        let mut s = IDENTITY;
+        (s[0], s[5], s[10]) = (2.0, 2.0, 2.0);
+        ctx.memory.write(a, t);
+        ctx.memory.write(b, s);
+        // Nothing set: identity times the argument.
+        assert_eq!(
+            IDirect3DDevice9::MultiplyTransform(&mut ctx, 0, 256, a),
+            S_OK
+        );
+        assert_eq!(IDirect3DDevice9::GetTransform(&mut ctx, 0, 256, out), S_OK);
+        assert_eq!(ctx.memory.read::<[f32; 16]>(out), t);
+        // The argument on the left: scale times translation keeps the translation as is.
+        assert_eq!(
+            IDirect3DDevice9::MultiplyTransform(&mut ctx, 0, 256, b),
+            S_OK
+        );
+        assert_eq!(IDirect3DDevice9::GetTransform(&mut ctx, 0, 256, out), S_OK);
+        let m = ctx.memory.read::<[f32; 16]>(out);
+        assert_eq!((m[0], m[5], m[10], m[15]), (2.0, 2.0, 2.0, 1.0));
+        assert_eq!((m[12], m[13], m[14]), (1.0, 2.0, 3.0));
+        assert_eq!(multiply_matrix(&t, &s)[12..15], [2.0, 4.0, 6.0]);
+        // While a state block is recorded it still goes to the device, and isn't recorded.
+        assert_eq!(IDirect3DDevice9::SetTransform(&mut ctx, 0, 256, a), S_OK);
+        assert_eq!(IDirect3DDevice9::BeginStateBlock(&mut ctx, 0), S_OK);
+        assert_eq!(
+            IDirect3DDevice9::MultiplyTransform(&mut ctx, 0, 256, b),
+            S_OK
+        );
+        assert!(
+            lock()
+                .recording
+                .as_ref()
+                .is_some_and(|r| !r.v.transforms.contains_key(&256))
+        );
+        assert_eq!(IDirect3DDevice9::GetTransform(&mut ctx, 0, 256, out), S_OK);
+        let m = ctx.memory.read::<[f32; 16]>(out);
+        assert_eq!((m[0], m[12]), (2.0, 1.0));
+    });
+}
+
 /// Methods Wine leaves as FIXME stubs answer as Wine's do (dlls/d3d9/device.c): patches and
 /// texture palettes are D3DERR_INVALIDCALL, not success or E_NOTIMPL.
 #[test]

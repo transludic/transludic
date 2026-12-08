@@ -255,6 +255,12 @@ pub struct State {
     pub textures: HashMap<u32, u32>,
     pub streams: HashMap<u32, (u32, u32, u32)>,
     pub indices: u32,
+    /// The base vertex index of d3d8's SetIndices, which d3d8's DrawIndexedPrimitive draws with
+    /// (d3d9 passes it to DrawIndexedPrimitive instead; d3d9 never sets it).
+    pub base_vertex_index: u32,
+    /// Objects are made with d3d8's interfaces (vtables): a d3d8 device is the device
+    /// (d3d8::create_device sets it, d3d9's CreateDevice clears it).
+    pub d3d8: bool,
     pub vertex_declaration: u32,
     pub fvf: u32,
     /// The declarations SetFVF made (FVF -> declaration), kept for the device's life and shared
@@ -425,6 +431,18 @@ pub(crate) fn frame_done(ctx: &mut Context) {
 }
 
 /// The identity matrix: every transform's default.
+/// `a` times `b`, row-major D3DMATRIX: (a b)[r][c] = sum over k of a[r][k] b[k][c].
+/// Wine: dlls/wined3d/utils.c multiply_matrix(dst, src1 = b, src2 = a).
+pub(crate) fn multiply_matrix(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    std::array::from_fn(|i| {
+        let (r, c) = (i >> 2, i & 3);
+        (0..4).fold(0.0, |s, k| {
+            s + a.get(r << 2 | k).copied().unwrap_or(0.0)
+                * b.get(k << 2 | c).copied().unwrap_or(0.0)
+        })
+    })
+}
+
 pub const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -584,6 +602,24 @@ fn rebind_decl(ctx: &mut Context, old: u32, new: u32) {
     rebind(ctx, old, new);
 }
 
+/// Bind `fvf`'s declaration (SetFVF; d3d8's SetVertexShader with an FVF, 0 included: Wine's
+/// d3d8_device_SetVertexShader binds d3d8_device_get_fvf_declaration's for any FVF).
+pub(crate) fn set_fvf(ctx: &mut Context, fvf: u32) -> u32 {
+    let decl = fvf_declaration(ctx, fvf);
+    let mut st = lock();
+    if let Some(b) = st.recording.as_mut() {
+        // Recording: the FVF's own declaration, as SetFVF binds it (conformance-fixes).
+        b.record_vdecl((decl, fvf, false));
+        return S_OK;
+    }
+    st.fvf = fvf;
+    st.use_decl = false;
+    let old = std::mem::replace(&mut st.vertex_declaration, decl);
+    drop(st);
+    rebind_decl(ctx, old, decl);
+    S_OK
+}
+
 /// SetFVF's declaration for `fvf`: the one made before, or a new device-owned one.
 // Wine: dlls/d3d9/device.c device_get_fvf_declaration
 fn fvf_declaration(ctx: &mut Context, fvf: u32) -> u32 {
@@ -711,6 +747,8 @@ pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height:
     set(&mut r, 208, 1); // DESTBLENDALPHA zero
     set(&mut r, 209, 1); // BLENDOPALPHA add
     st.render_states = r;
+    // Wine: wined3d_stateblock_reset zeroes it with the rest of the state.
+    st.base_vertex_index = 0;
     st.stage_states = (0..8)
         .map(|i| {
             let mut t = [0u32; 33];
@@ -822,7 +860,19 @@ fn heap_free(ctx: &mut Context, addr: u32) {
 
 /// A new object of `kind`: its interface pointer (vtable from the interface's exports).
 pub fn create(ctx: &mut Context, kind: Kind, mut obj: Object) -> u32 {
-    let this = match kind {
+    // On a d3d8 device the objects d3d8 hands out get d3d8's interfaces (d3d8/mod.rs).
+    let this = match crate::d3d8::new_object(ctx, kind) {
+        Some(this) => this,
+        None => create_d3d9(ctx, kind),
+    };
+    obj.refs = 1;
+    obj.kind = Some(kind);
+    lock().objects.insert(this, obj);
+    this
+}
+
+fn create_d3d9(ctx: &mut Context, kind: Kind) -> u32 {
+    match kind {
         Kind::D3D => IDirect3D9::new(ctx),
         Kind::Device => IDirect3DDevice9::new(ctx),
         Kind::SwapChain => IDirect3DSwapChain9::new(ctx),
@@ -838,11 +888,7 @@ pub fn create(ctx: &mut Context, kind: Kind, mut obj: Object) -> u32 {
         Kind::PixelShader => IDirect3DPixelShader9::new(ctx),
         Kind::StateBlock => IDirect3DStateBlock9::new(ctx),
         Kind::Query => IDirect3DQuery9::new(ctx),
-    };
-    obj.refs = 1;
-    obj.kind = Some(kind);
-    lock().objects.insert(this, obj);
-    this
+    }
 }
 
 /// Reference counts follow Wine's d3d9: a texture's level surfaces count on their texture
@@ -2176,6 +2222,7 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; HWND hFocusWindow; DWORD BehaviorFlags; D3DPRESENT_PARAMETERS* pPresentationParameters; struct IDirect3DDevice9** ppReturnedDeviceInterface)
+    // Wine: dlls/d3d9/directx.c d3d9_CreateDevice
     #[win32_derive::dllexport]
     pub fn CreateDevice(
         ctx: &mut Context,
@@ -2188,6 +2235,30 @@ pub mod IDirect3D9 {
         ppReturnedDeviceInterface: u32,
     ) -> u32 {
         note("IDirect3D9::CreateDevice");
+        // A d3d9 device: its objects get d3d9's interfaces (a d3d8 device made before is gone).
+        lock().d3d8 = false;
+        create_device(
+            ctx,
+            Adapter,
+            DeviceType,
+            hFocusWindow,
+            BehaviorFlags,
+            pPresentationParameters,
+            ppReturnedDeviceInterface,
+        )
+    }
+
+    /// CreateDevice's work, shared with d3d8's (d3d8::create_device), which sets `State::d3d8`
+    /// first and passes d3d9's present parameters.
+    pub(crate) fn create_device(
+        ctx: &mut Context,
+        Adapter: u32,
+        DeviceType: u32,
+        hFocusWindow: u32,
+        BehaviorFlags: u32,
+        pPresentationParameters: u32,
+        ppReturnedDeviceInterface: u32,
+    ) -> u32 {
         // D3DPRESENT_PARAMETERS: BackBufferWidth, BackBufferHeight, BackBufferFormat,
         // BackBufferCount, MultiSampleType, MultiSampleQuality, SwapEffect, hDeviceWindow, Windowed,
         // EnableAutoDepthStencil, AutoDepthStencilFormat, Flags, FullScreen_RefreshRateInHz,
@@ -3625,16 +3696,25 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (D3DTRANSFORMSTATETYPE state; const D3DMATRIX *matrix)
     #[win32_derive::dllexport]
-    pub fn MultiplyTransform(_ctx: &mut Context, _this: u32, _state: u32, _matrix: u32) -> u32 {
+    // Wine: dlls/d3d9/device.c d3d9_device_MultiplyTransform, dlls/wined3d/stateblock.c
+    // wined3d_stateblock_multiply_transform (multiply_matrix(mat, mat, matrix): the argument
+    // times the current matrix), on device->state: never recorded into a state block, even
+    // while one is being recorded (tests/device.c test_multiply_transform: "goes directly into
+    // the primary stateblock").
+    pub fn MultiplyTransform(ctx: &mut Context, _this: u32, state: u32, matrix: u32) -> u32 {
         note("IDirect3DDevice9::MultiplyTransform");
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::MultiplyTransform state={:#x} matrix={:#x}",
-                _state,
-                _matrix
+                state,
+                matrix
             );
         }
-        E_NOTIMPL
+        let m: [f32; 16] = ctx.memory.read(matrix);
+        let mut st = lock();
+        let cur = st.transforms.get(&state).copied().unwrap_or(IDENTITY);
+        st.transforms.insert(state, multiply_matrix(&m, &cur));
+        S_OK
     }
 
     /// HRESULT (const D3DVIEWPORT9 *viewport)
@@ -4483,22 +4563,11 @@ pub mod IDirect3DDevice9 {
         if tracing() {
             log::info!("trace SetFVF {FVF:#x}");
         }
+        // Wine: d3d9_device_SetFVF: FVF 0 is "not a valid FVF", D3D_OK and nothing bound.
         if FVF == 0 {
             return S_OK;
         }
-        let decl = fvf_declaration(ctx, FVF);
-        let mut st = lock();
-        if let Some(b) = st.recording.as_mut() {
-            // Recording: the FVF's own declaration, as SetFVF binds it (conformance-fixes).
-            b.record_vdecl((decl, FVF, false));
-            return S_OK;
-        }
-        st.fvf = FVF;
-        st.use_decl = false;
-        let old = std::mem::replace(&mut st.vertex_declaration, decl);
-        drop(st);
-        rebind_decl(ctx, old, decl);
-        S_OK
+        super::set_fvf(ctx, FVF)
     }
 
     /// HRESULT (DWORD* pFVF)
