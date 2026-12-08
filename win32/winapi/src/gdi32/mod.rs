@@ -6,6 +6,8 @@ mod bitmap;
 pub use bitmap::*;
 mod dc;
 pub mod font;
+mod text;
+pub use text::*;
 pub use dc::*;
 mod extra;
 pub use extra::*;

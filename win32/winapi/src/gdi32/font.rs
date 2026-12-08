@@ -73,29 +73,236 @@ const fn face(
 /// stand-ins for Arial, Times New Roman and Courier New (win32u/font.c default_serif_list,
 /// default_fixed_list, default_sans_list). Checked against the files by fonts_table_matches_files.
 pub static FACES: &[Face] = &[
-    face("Tahoma", "tahoma.ttf", 400, false, false, FF_SWISS, false, true),
-    face("Tahoma", "tahomabd.ttf", 700, false, false, FF_SWISS, false, true),
-    face("MS Sans Serif", "ms_sans_serif.ttf", 400, false, false, FF_SWISS, false, true),
-    face("System", "system.ttf", 700, false, false, FF_SWISS, false, true),
-    face("Courier", "courier.ttf", 400, false, true, FF_MODERN, false, true),
-    face("Fixedsys", "fixedsys.ttf", 400, false, true, FF_MODERN, false, true),
-    face("Small Fonts", "small_fonts.ttf", 400, false, false, FF_SWISS, false, true),
-    face("Marlett", "marlett.ttf", 500, false, false, FF_DECORATIVE, true, true),
-    face("Symbol", "symbol.ttf", 400, false, false, FF_DECORATIVE, true, true),
-    face("Wingdings", "wingding.ttf", 400, false, false, FF_DECORATIVE, true, true),
-    face("Webdings", "webdings.ttf", 500, false, false, FF_DECORATIVE, true, true),
-    face("Liberation Sans", "LiberationSans-Regular.ttf", 400, false, false, FF_SWISS, false, false),
-    face("Liberation Sans", "LiberationSans-Bold.ttf", 700, false, false, FF_SWISS, false, false),
-    face("Liberation Sans", "LiberationSans-Italic.ttf", 400, true, false, FF_SWISS, false, false),
-    face("Liberation Sans", "LiberationSans-BoldItalic.ttf", 700, true, false, FF_SWISS, false, false),
-    face("Liberation Serif", "LiberationSerif-Regular.ttf", 400, false, false, FF_ROMAN, false, false),
-    face("Liberation Serif", "LiberationSerif-Bold.ttf", 700, false, false, FF_ROMAN, false, false),
-    face("Liberation Serif", "LiberationSerif-Italic.ttf", 400, true, false, FF_ROMAN, false, false),
-    face("Liberation Serif", "LiberationSerif-BoldItalic.ttf", 700, true, false, FF_ROMAN, false, false),
-    face("Liberation Mono", "LiberationMono-Regular.ttf", 400, false, true, FF_MODERN, false, false),
-    face("Liberation Mono", "LiberationMono-Bold.ttf", 700, false, true, FF_MODERN, false, false),
-    face("Liberation Mono", "LiberationMono-Italic.ttf", 400, true, true, FF_MODERN, false, false),
-    face("Liberation Mono", "LiberationMono-BoldItalic.ttf", 700, true, true, FF_MODERN, false, false),
+    face(
+        "Tahoma",
+        "tahoma.ttf",
+        400,
+        false,
+        false,
+        FF_SWISS,
+        false,
+        true,
+    ),
+    face(
+        "Tahoma",
+        "tahomabd.ttf",
+        700,
+        false,
+        false,
+        FF_SWISS,
+        false,
+        true,
+    ),
+    face(
+        "MS Sans Serif",
+        "ms_sans_serif.ttf",
+        400,
+        false,
+        false,
+        FF_SWISS,
+        false,
+        true,
+    ),
+    face(
+        "System",
+        "system.ttf",
+        700,
+        false,
+        false,
+        FF_SWISS,
+        false,
+        true,
+    ),
+    face(
+        "Courier",
+        "courier.ttf",
+        400,
+        false,
+        true,
+        FF_MODERN,
+        false,
+        true,
+    ),
+    face(
+        "Fixedsys",
+        "fixedsys.ttf",
+        400,
+        false,
+        true,
+        FF_MODERN,
+        false,
+        true,
+    ),
+    face(
+        "Small Fonts",
+        "small_fonts.ttf",
+        400,
+        false,
+        false,
+        FF_SWISS,
+        false,
+        true,
+    ),
+    face(
+        "Marlett",
+        "marlett.ttf",
+        500,
+        false,
+        false,
+        FF_DECORATIVE,
+        true,
+        true,
+    ),
+    face(
+        "Symbol",
+        "symbol.ttf",
+        400,
+        false,
+        false,
+        FF_DECORATIVE,
+        true,
+        true,
+    ),
+    face(
+        "Wingdings",
+        "wingding.ttf",
+        400,
+        false,
+        false,
+        FF_DECORATIVE,
+        true,
+        true,
+    ),
+    face(
+        "Webdings",
+        "webdings.ttf",
+        500,
+        false,
+        false,
+        FF_DECORATIVE,
+        true,
+        true,
+    ),
+    face(
+        "Liberation Sans",
+        "LiberationSans-Regular.ttf",
+        400,
+        false,
+        false,
+        FF_SWISS,
+        false,
+        false,
+    ),
+    face(
+        "Liberation Sans",
+        "LiberationSans-Bold.ttf",
+        700,
+        false,
+        false,
+        FF_SWISS,
+        false,
+        false,
+    ),
+    face(
+        "Liberation Sans",
+        "LiberationSans-Italic.ttf",
+        400,
+        true,
+        false,
+        FF_SWISS,
+        false,
+        false,
+    ),
+    face(
+        "Liberation Sans",
+        "LiberationSans-BoldItalic.ttf",
+        700,
+        true,
+        false,
+        FF_SWISS,
+        false,
+        false,
+    ),
+    face(
+        "Liberation Serif",
+        "LiberationSerif-Regular.ttf",
+        400,
+        false,
+        false,
+        FF_ROMAN,
+        false,
+        false,
+    ),
+    face(
+        "Liberation Serif",
+        "LiberationSerif-Bold.ttf",
+        700,
+        false,
+        false,
+        FF_ROMAN,
+        false,
+        false,
+    ),
+    face(
+        "Liberation Serif",
+        "LiberationSerif-Italic.ttf",
+        400,
+        true,
+        false,
+        FF_ROMAN,
+        false,
+        false,
+    ),
+    face(
+        "Liberation Serif",
+        "LiberationSerif-BoldItalic.ttf",
+        700,
+        true,
+        false,
+        FF_ROMAN,
+        false,
+        false,
+    ),
+    face(
+        "Liberation Mono",
+        "LiberationMono-Regular.ttf",
+        400,
+        false,
+        true,
+        FF_MODERN,
+        false,
+        false,
+    ),
+    face(
+        "Liberation Mono",
+        "LiberationMono-Bold.ttf",
+        700,
+        false,
+        true,
+        FF_MODERN,
+        false,
+        false,
+    ),
+    face(
+        "Liberation Mono",
+        "LiberationMono-Italic.ttf",
+        400,
+        true,
+        true,
+        FF_MODERN,
+        false,
+        false,
+    ),
+    face(
+        "Liberation Mono",
+        "LiberationMono-BoldItalic.ttf",
+        700,
+        true,
+        true,
+        FF_MODERN,
+        false,
+        false,
+    ),
 ];
 
 /// Face names that stand for another (Wine's FontSubstitutes, loader/wine.inf.in, for code page
@@ -111,6 +318,20 @@ static SUBSTITUTES: &[(&str, &str)] = &[
     ("MS Shell Dlg", "MS Sans Serif"),
     ("MS Shell Dlg 2", "Tahoma"),
 ];
+
+/// The faces Wine registers under Windows' names (win32u/font.c load_font_list_from_cache's
+/// replacements, FontReplacements): GetTextFace reports the name asked for.
+static REPLACED: &[&str] = &["Arial", "Times New Roman", "Courier New"];
+
+/// The face name GetTextFace reports for a realised LOGFONT: Windows' name for a replaced face,
+/// else the family matched. Wine: font.c get_gdi_font_name.
+pub fn reported_name(lf: &LogFont, face: &Face) -> String {
+    let asked = lf.face_name.trim();
+    match REPLACED.iter().find(|r| eq_nocase(r, asked)) {
+        Some(r) => r.to_string(),
+        None => face.family.to_string(),
+    }
+}
 
 /// A family with no face of ours: the substitute named here, logged (faked!) once per name.
 /// Windows' other core fonts by kind; anything else goes by pitch and family (find_face).
@@ -208,7 +429,9 @@ pub(crate) static TEST_FONTS_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new
 
 /// A face's file, read once (None if it isn't there: logged once).
 pub fn font_file(face: &Face) -> Option<Arc<Vec<u8>>> {
-    let mut files = FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut files = FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let files = files.get_or_insert_with(HashMap::new);
     if let Some(f) = files.get(face.file) {
         return f.clone();
@@ -227,7 +450,10 @@ pub fn font_file(face: &Face) -> Option<Arc<Vec<u8>>> {
     let data = match host::fs::read(&path) {
         Ok(d) if ttf_parser::Face::parse(&d, 0).is_ok() => Some(Arc::new(d)),
         Ok(_) => {
-            log::error!("gdi32: font file {} isn't a font we can read", path.display());
+            log::error!(
+                "gdi32: font file {} isn't a font we can read",
+                path.display()
+            );
             None
         }
         Err(e) => {
@@ -453,7 +679,11 @@ impl Realized {
             };
             tm.default_char = tm.break_char.saturating_sub(1);
         }
-        tm.italic = if self.fake_italic || f.is_italic() { 255 } else { 0 };
+        tm.italic = if self.fake_italic || f.is_italic() {
+            255
+        } else {
+            0
+        };
         tm.underlined = if self.lf.underline != 0 { 255 } else { 0 };
         tm.struck_out = if self.lf.strike_out != 0 { 255 } else { 0 };
         // TMPF_FIXED_PITCH set means *variable* pitch ("Yes TPMF_FIXED_PITCH is correct;
@@ -517,7 +747,33 @@ impl Realized {
     /// top left of the cell (the baseline tm.ascent below it). Non-antialiased qualities give 0
     /// or 255 only, as GDI's default for TrueType text.
     pub fn rasterize(&self, text: &[u32]) -> (u32, u32, Vec<u8>) {
-        let (w, h) = self.extent(text);
+        self.rasterize_dx(text, None)
+    }
+
+    /// The characters' advances in pixels.
+    pub fn advances(&self, text: &[u32]) -> Vec<i32> {
+        let Ok(f) = ttf_parser::Face::parse(&self.data, 0) else {
+            return vec![0; text.len()];
+        };
+        text.iter().map(|&c| self.advance(&f, c)).collect()
+    }
+
+    /// rasterize, each character placed at the sum of the advances before it: `dx`'s
+    /// (ExtTextOut's lpDx) where given, else the font's.
+    pub fn rasterize_dx(&self, text: &[u32], dx: Option<&[i32]>) -> (u32, u32, Vec<u8>) {
+        let own = self.advances(text);
+        let advances: Vec<i32> = match dx {
+            Some(dx) => (0..text.len())
+                .map(|i| {
+                    dx.get(i)
+                        .copied()
+                        .unwrap_or(own.get(i).copied().unwrap_or(0))
+                })
+                .collect(),
+            None => own,
+        };
+        let w = advances.iter().fold(0i32, |w, &a| w.saturating_add(a));
+        let h = self.tm.height;
         let (w, h) = (w.max(0) as u32, h.max(0) as u32);
         let mut out = vec![0u8; (w as usize).saturating_mul(h as usize)];
         let Ok(f) = ttf_parser::Face::parse(&self.data, 0) else {
@@ -527,9 +783,8 @@ impl Realized {
         let antialias = matches!(self.lf.quality, 4 | 5 | 6); // ANTIALIASED, CLEARTYPE, CLEARTYPE_NATURAL
         let slant = if self.fake_italic { 0.2 } else { 0.0 };
         let mut pen_x = 0i32;
-        for &c in text {
+        for (&c, &adv) in text.iter().zip(&advances) {
             let g = self.glyph(&f, c);
-            let adv = self.advance(&f, c);
             if let Some(bbox) = f.glyph_bounding_box(g) {
                 let gx0 = (bbox.x_min as f32 * scale * self.x_scale).floor() as i32 - 1;
                 let gx1 = (bbox.x_max as f32 * scale * self.x_scale).ceil() as i32 + 2;
@@ -623,15 +878,19 @@ impl ttf_parser::OutlineBuilder for Outline<'_> {
     }
 }
 
+/// Tests read Wine's own fonts from its source tree (deusex-web third_party/wine).
+#[cfg(test)]
+pub(crate) fn use_wine_fonts() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../wine/wine-12.0-rc1/fonts");
+    *TEST_FONTS_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    pub(crate) fn use_wine_fonts() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../wine/wine-12.0-rc1/fonts");
-        *TEST_FONTS_DIR.lock().unwrap() = Some(dir);
-    }
 
     fn lf(face: &str, height: i32, weight: i32) -> LogFont {
         LogFont {
@@ -661,7 +920,11 @@ mod tests {
             (192, 192, 159, 33, 33, 0, true),
         ];
         let near = |got: i32, want: i32, exact: bool| {
-            if exact { got == want } else { (got - want).abs() <= 1 }
+            if exact {
+                got == want
+            } else {
+                (got - want).abs() <= 1
+            }
         };
         for (req, h, a, d, il, el, exact) in rows {
             let r = Realized::new(&lf("Tahoma", req, 400)).expect("Tahoma");
@@ -683,7 +946,10 @@ mod tests {
     #[test]
     fn faces_match_as_wine() {
         let (f, b, i) = find_face(&lf("Arial", 12, 400));
-        assert_eq!((f.family, f.weight, b, i), ("Liberation Sans", 400, false, false));
+        assert_eq!(
+            (f.family, f.weight, b, i),
+            ("Liberation Sans", 400, false, false)
+        );
         let (f, b, _) = find_face(&lf("tahoma", 12, 700));
         assert_eq!((f.file, b), ("tahomabd.ttf", false));
         let mut l = lf("Tahoma", 12, 400);
@@ -696,7 +962,10 @@ mod tests {
         l.pitch_and_family = FIXED_PITCH;
         assert_eq!(find_face(&l).0.family, "Liberation Mono");
         assert_eq!(find_face(&lf("", 0, 0)).0.family, "Liberation Sans");
-        assert_eq!(find_face(&lf("MS Shell Dlg", 0, 0)).0.family, "MS Sans Serif");
+        assert_eq!(
+            find_face(&lf("MS Shell Dlg", 0, 0)).0.family,
+            "MS Sans Serif"
+        );
         l.charset = SYMBOL_CHARSET;
         l.face_name = "Nope".into();
         assert_eq!(find_face(&l).0.family, "Symbol");
@@ -715,7 +984,11 @@ mod tests {
                 .filter(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
                 .find_map(|n| n.to_string())
                 .unwrap_or_default();
-            assert!(eq_nocase(&family, face.family), "{}: family {family}", face.file);
+            assert!(
+                eq_nocase(&family, face.family),
+                "{}: family {family}",
+                face.file
+            );
             let weight = f.tables().os2.map_or(400, |o| o.weight().to_number());
             assert_eq!(weight, face.weight, "{}: weight", face.file);
         }

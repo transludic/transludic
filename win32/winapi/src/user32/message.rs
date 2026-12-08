@@ -798,6 +798,15 @@ fn peek_message(
     crate::dsound::pump(ctx);
     crate::crash::poll(ctx);
     run_pump_hooks(ctx);
+    // Text drawn into a window DC that is kept (never released): shown here, as Wine flushes
+    // window surfaces while a thread waits for messages. Wine: dlls/win32u/dce.c
+    // flush_window_surfaces, from message.c's waits.
+    if crate::gdi32::WINDOW_DRAWN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        let window = super::state().window.borrow();
+        if let Some(window) = window.as_ref() {
+            window.borrow_mut().flush(ctx);
+        }
+    }
 
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();

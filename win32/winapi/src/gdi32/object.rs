@@ -47,8 +47,8 @@ pub enum Object {
     Bitmap(Arc<Bitmap>),
     Brush(Brush),
     Pen(Pen),
-    /// Text isn't drawn; fonts only need to exist.
-    Font,
+    /// A font: its LOGFONTW (text.rs).
+    Font(Box<gdi32::LogFontW>),
     /// A logical palette: its PALETTEENTRYs (red, green, blue, flags; little-endian u32s). It
     /// only holds colors: an 8-bit game's screen palette is DirectDraw's.
     Palette(Vec<u32>),
@@ -128,14 +128,17 @@ fn bitmap_object(bitmap: &crate::bitmap_format::Bitmap, count: u32, out: u32) ->
     (DIBSECTION_SIZE, v)
 }
 
-fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32) -> u32 {
+fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32, ansi: bool) -> u32 {
     let state = gdi32::lock();
-    // Bitmaps are described; other objects aren't yet (0, as for an invalid handle).
-    let Some(Object::Bitmap(bitmap)) = state.objects.get(handle) else {
-        crate::faked::faked!("gdi32", "GetObject of a pen, brush, font or palette: 0");
-        return 0;
+    // Bitmaps and fonts are described; other objects aren't yet (0, as for an invalid handle).
+    let (ret, bytes) = match state.objects.get(handle) {
+        Some(Object::Bitmap(bitmap)) => bitmap_object(bitmap, count, out),
+        Some(Object::Font(raw)) => gdi32::font_object(raw, count, out, ansi),
+        _ => {
+            crate::faked::faked!("gdi32", "GetObject of a pen, brush or palette: 0");
+            return 0;
+        }
     };
-    let (ret, bytes) = bitmap_object(bitmap, count, out);
     drop(state);
     if !bytes.is_empty() && !crate::guest::write_bytes(&mut ctx.memory, out, &bytes) {
         return 0;
@@ -146,13 +149,13 @@ fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32) -> u32 {
 // Wine: dlls/gdi32/objects.c GetObjectA (as GetObjectW but for fonts' LOGFONTA)
 #[win32_derive::dllexport]
 pub fn GetObjectA(ctx: &mut Context, handle: HGDIOBJ, c: i32, pv: u32) -> u32 {
-    get_object(ctx, handle, c.max(0) as u32, pv)
+    get_object(ctx, handle, c.max(0) as u32, pv, true)
 }
 
 // Wine: dlls/gdi32/objects.c GetObjectW
 #[win32_derive::dllexport]
 pub fn GetObjectW(ctx: &mut Context, handle: HGDIOBJ, c: i32, pv: u32) -> u32 {
-    get_object(ctx, handle, c.max(0) as u32, pv)
+    get_object(ctx, handle, c.max(0) as u32, pv, false)
 }
 
 #[derive(Debug, win32_derive::ABIEnum)]
@@ -196,7 +199,12 @@ pub fn GetStockObject(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> 
         BLACK_BRUSH => Object::Brush(Brush(COLORREF::from_rgb(0x00, 0x00, 0x00))),
         WHITE_PEN => Object::Pen(Pen(COLORREF::from_rgb(0xff, 0xff, 0xff))),
         BLACK_PEN | NULL_PEN | DC_PEN => Object::Pen(Pen(COLORREF::from_rgb(0, 0, 0))),
-        _ => Object::Font, // the fonts, and DEFAULT_PALETTE
+        DEFAULT_PALETTE => return default_palette(),
+        // The fonts: the same handle each time. Wine: dlls/win32u/gdiobj.c init_gdi_objects
+        OEM_FIXED_FONT | ANSI_FIXED_FONT | ANSI_VAR_FONT | SYSTEM_FONT | DEVICE_DEFAULT_FONT
+        | SYSTEM_FIXED_FONT | DEFAULT_GUI_FONT => {
+            return gdi32::stock_font(&mut gdi32::lock(), i as u32);
+        }
     };
     gdi32::lock().objects.add(object)
 }
@@ -209,6 +217,9 @@ pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     }
     // Wine: dlls/gdi32/objects.c SelectObject: an unknown DC or object selects nothing (NULL).
     let state = &mut *gdi32::lock();
+    if let Some(Object::Font(_)) = state.objects.get(h) {
+        return gdi32::select_font(state, hdc, h);
+    }
     let (Some(dc), Some(object)) = (state.dcs.get_mut(hdc), state.objects.get(h)) else {
         return HGDIOBJ::null();
     };
@@ -223,8 +234,9 @@ pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
             dc.pen = (h, pen.clone());
             prev
         }
-        // Brushes and fonts don't affect anything drawn here.
-        Object::Brush(_) | Object::Font => HGDIOBJ::null(),
+        // Brushes don't affect anything drawn here.
+        Object::Brush(_) => HGDIOBJ::null(),
+        Object::Font(_) => HGDIOBJ::null(), // select_font, above
         // SelectPalette selects palettes.
         Object::Palette(_) => HGDIOBJ::null(),
     }

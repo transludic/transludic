@@ -97,66 +97,6 @@ pub fn CreateDIBSection(
 }
 
 #[win32_derive::dllexport]
-pub fn CreateFontW(
-    _ctx: &mut Context,
-    _cHeight: i32,
-    _cWidth: i32,
-    _cEscapement: i32,
-    _cOrientation: i32,
-    _cWeight: i32,
-    _bItalic: u32,
-    _bUnderline: u32,
-    _bStrikeOut: u32,
-    _iCharSet: u32,
-    _iOutPrecision: u32,
-    _iClipPrecision: u32,
-    _iQuality: u32,
-    _iPitchAndFamily: u32,
-    _pszFaceName: u32,
-) -> HGDIOBJ {
-    gdi32::lock().objects.add(Object::Font)
-}
-
-#[win32_derive::dllexport]
-pub fn SetBkMode(_ctx: &mut Context, _hdc: HDC, _mode: i32) -> i32 {
-    1 // TRANSPARENT was the previous mode
-}
-
-#[win32_derive::dllexport]
-pub fn SetTextColor(_ctx: &mut Context, _hdc: HDC, _color: COLORREF) -> u32 {
-    0
-}
-
-fn text_extent(ctx: &mut Context, n: i32, size: u32) -> bool {
-    // A nominal 8x16 font.
-    ctx.memory.write::<i32>(size, n.max(0) * 8);
-    ctx.memory.write::<i32>(size + 4, 16);
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn GetTextExtentPoint32W(
-    ctx: &mut Context,
-    _hdc: HDC,
-    _lpString: u32,
-    c: i32,
-    psizl: u32,
-) -> bool {
-    text_extent(ctx, c, psizl)
-}
-
-#[win32_derive::dllexport]
-pub fn GetTextExtentPoint32A(
-    ctx: &mut Context,
-    _hdc: HDC,
-    _lpString: u32,
-    c: i32,
-    psizl: u32,
-) -> bool {
-    text_extent(ctx, c, psizl)
-}
-
-#[win32_derive::dllexport]
 pub fn PatBlt(
     _ctx: &mut Context,
     _hdc: HDC,
@@ -167,33 +107,6 @@ pub fn PatBlt(
     _rop: u32,
 ) -> bool {
     true
-}
-
-// Text output: Window.dll draws its log window and dialogs with these. Those windows aren't shown
-// (only the game's viewport is), so the text is dropped.
-#[win32_derive::dllexport]
-pub fn ExtTextOutA(
-    _ctx: &mut Context,
-    _hdc: HDC,
-    _x: i32,
-    _y: i32,
-    _options: u32,
-    _lprect: u32,
-    _lpString: u32,
-    _c: u32,
-    _lpDx: u32,
-) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn TextOutW(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _lpString: u32, _c: i32) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn SetBkColor(_ctx: &mut Context, _hdc: HDC, _color: COLORREF) -> u32 {
-    0xffffff // the default, white, was the previous color
 }
 
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;

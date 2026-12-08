@@ -4,7 +4,7 @@ use runtime::Context;
 
 use crate::{
     HANDLE, POINT, Ptr,
-    gdi32::{self, Bitmap, COLORREF, HBITMAP, HPEN, Pen, State},
+    gdi32::{self, Bitmap, COLORREF, HBITMAP, HGDIOBJ, HPEN, Pen, State},
     stub,
 };
 
@@ -27,7 +27,19 @@ pub struct DC {
     pub bitmap: (HBITMAP, Arc<Bitmap>),
     pub pen: (HPEN, Pen),
     rop2: R2,
-    pos: POINT,
+    pub(crate) pos: POINT,
+    /// The selected font (null: the stock SYSTEM_FONT, a DC's default), and it realised
+    /// (text.rs realize), dropped when another is selected.
+    pub font: HGDIOBJ,
+    pub(crate) realized: Option<super::text::DcFont>,
+    /// COLORREFs, BkMode and TextAlign: Wine dlls/win32u/dc.c set_initial_dc_state's defaults
+    /// (black text, a white OPAQUE background, TA_LEFT | TA_TOP).
+    pub text_color: u32,
+    pub bk_color: u32,
+    pub bk_mode: i32,
+    pub text_align: u32,
+    /// The window a window DC (GetDC, BeginPaint) draws into: drawing marks its pixels dirty.
+    pub hwnd: u32,
 }
 
 impl DC {
@@ -37,6 +49,13 @@ impl DC {
             pen: (HPEN::null(), Pen(COLORREF::default())),
             rop2: R2::COPYPEN,
             pos: POINT::default(),
+            font: HGDIOBJ::null(),
+            realized: None,
+            text_color: 0,
+            bk_color: 0xffffff,
+            bk_mode: super::text::OPAQUE,
+            text_align: 0,
+            hwnd: 0,
         }
     }
 
