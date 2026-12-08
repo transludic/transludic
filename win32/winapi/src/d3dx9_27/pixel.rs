@@ -296,8 +296,8 @@ impl Desc {
         if self.bw != 1 || self.bh != 1 {
             let pitch = self
                 .block_bytes
-                .wrapping_mul(div(w.wrapping_add(self.bw - 1), self.bw).max(1));
-            let rows = div(h.wrapping_add(self.bh - 1), self.bh).max(1);
+                .wrapping_mul(div(w.wrapping_add(self.bw.wrapping_sub(1)), self.bw).max(1));
+            let rows = div(h.wrapping_add(self.bh.wrapping_sub(1)), self.bh).max(1);
             (pitch, pitch.wrapping_mul(rows))
         } else {
             let pitch = w.wrapping_mul(self.bpp);
@@ -357,8 +357,8 @@ pub(super) fn pixels_init(
         .wrapping_add(div(top, d.bh).wrapping_mul(row_pitch))
         .wrapping_add(div(left, d.bw).wrapping_mul(d.block_bytes));
     let rect = if d.compressed() {
-        let la = left & !(d.bw - 1);
-        let ta = top & !(d.bh - 1);
+        let la = left & !(d.bw.wrapping_sub(1));
+        let ta = top & !(d.bh.wrapping_sub(1));
         [
             left.wrapping_sub(la) as i32,
             top.wrapping_sub(ta) as i32,
@@ -399,20 +399,25 @@ impl Px {
     pub fn span(&self, d: &Desc) -> usize {
         let w = self.size[0].max(self.rect[2].max(0) as u32);
         let h = self.size[1].max(self.rect[3].max(0) as u32);
-        let cols = div(w.wrapping_add(d.bw - 1), d.bw);
-        let rows = div(h.wrapping_add(d.bh - 1), d.bh);
+        let cols = div(w.wrapping_add(d.bw.wrapping_sub(1)), d.bw);
+        let rows = div(h.wrapping_add(d.bh.wrapping_sub(1)), d.bh);
         if cols == 0 || rows == 0 || self.size[2] == 0 {
             return 0;
         }
-        let last_row = u64::from(self.size[2] - 1) * u64::from(self.slice_pitch)
-            + u64::from(rows - 1) * u64::from(self.row_pitch);
-        usize::try_from(last_row + u64::from(cols) * u64::from(d.block_bytes)).unwrap_or(usize::MAX)
+        let last_row = u64::from(self.size[2].wrapping_sub(1))
+            .saturating_mul(u64::from(self.slice_pitch))
+            .saturating_add(
+                u64::from(rows.wrapping_sub(1)).saturating_mul(u64::from(self.row_pitch)),
+            );
+        let end = last_row.saturating_add(u64::from(cols).saturating_mul(u64::from(d.block_bytes)));
+        usize::try_from(end).unwrap_or(usize::MAX)
     }
 
     fn pos(&self, x: u32, y: u32, z: u32, bpp: u32) -> usize {
-        let rel = u64::from(z) * u64::from(self.slice_pitch)
-            + u64::from(y) * u64::from(self.row_pitch)
-            + u64::from(x) * u64::from(bpp);
+        let rel = u64::from(z)
+            .saturating_mul(u64::from(self.slice_pitch))
+            .saturating_add(u64::from(y).saturating_mul(u64::from(self.row_pitch)))
+            .saturating_add(u64::from(x).saturating_mul(u64::from(bpp)));
         self.off
             .saturating_add(usize::try_from(rel).unwrap_or(usize::MAX))
     }
@@ -630,10 +635,10 @@ fn from_color(f: &Desc, c: &Color) -> [u8; 16] {
         let mut i = (shift >> 3) << 3;
         while i < shift.wrapping_add(bits) {
             let byte = if shift > i {
-                let s = (shift - i) & 31;
+                let s = shift.wrapping_sub(i) & 31;
                 (v << s) & (mask32 << s)
             } else {
-                let s = (i - shift) & 31;
+                let s = i.wrapping_sub(shift) & 31;
                 (v >> s) & (mask32 >> s)
             };
             if let Some(d) = dst.get_mut((i >> 3) as usize) {
@@ -714,9 +719,9 @@ fn relevant_components(info: &ArgbInfo, col: &[u8; 16]) -> [u32; 4] {
             let b = u32::from(at(col, j as usize)) & mask;
             let pos = j.wrapping_mul(8);
             component |= if srcshift < pos {
-                b.wrapping_shl(pos - srcshift)
+                b.wrapping_shl(pos.wrapping_sub(srcshift))
             } else {
-                b.wrapping_shr(srcshift - pos)
+                b.wrapping_shr(srcshift.wrapping_sub(pos))
             };
             mask >>= 8;
             j = j.wrapping_add(1);
@@ -739,10 +744,10 @@ fn make_argb(info: &ArgbInfo, input: &[u32; 4]) -> u32 {
         let mut shift = i64::from(at(&info.destshift, i));
         while shift > dshift {
             val |= v.wrapping_shl(shift as u32);
-            shift -= sbits;
+            shift = shift.wrapping_sub(sbits);
         }
         val |= v
-            .wrapping_shr((dshift - shift) as u32)
+            .wrapping_shr(dshift.wrapping_sub(shift) as u32)
             .wrapping_shl(dshift as u32);
     }
     val | info.channelmask
@@ -920,8 +925,9 @@ impl<'a> Conv<'a> {
 
 /// Wine: copy_pixels (block rows of the format, as they are).
 fn copy_pixels(src: &Px, dst: &mut Px, size: [u32; 3], d: &Desc) {
-    let row_bytes = div(size[0].wrapping_add(d.bw - 1), d.bw).wrapping_mul(d.block_bytes);
-    let rows = div(size[1].wrapping_add(d.bh - 1), d.bh);
+    let row_bytes =
+        div(size[0].wrapping_add(d.bw.wrapping_sub(1)), d.bw).wrapping_mul(d.block_bytes);
+    let rows = div(size[1].wrapping_add(d.bh.wrapping_sub(1)), d.bh);
     for z in 0..size[2] {
         for y in 0..rows {
             let s = src.pos(0, y, z, 0);
@@ -964,20 +970,21 @@ fn convert_pixels(src: &Px, ssize: [u32; 3], dst: &mut Px, dsize: [u32; 3], conv
                 let at = dst.pos(mw, y, z, db);
                 dst.fill(
                     at,
-                    (db as usize).saturating_mul((dsize[0] - ssize[0]) as usize),
+                    (db as usize).saturating_mul(dsize[0].wrapping_sub(ssize[0]) as usize),
                 );
             }
         }
         if ssize[1] < dsize[1] {
             // Wine blacks out from dst + src height rows (not the slice's): slice 0's rows.
             let at = dst.pos(0, ssize[1], 0, 0);
-            let n = (dst.row_pitch as usize).saturating_mul((dsize[1] - ssize[1]) as usize);
+            let n =
+                (dst.row_pitch as usize).saturating_mul(dsize[1].wrapping_sub(ssize[1]) as usize);
             dst.fill(at, n);
         }
     }
     if ssize[2] < dsize[2] {
         let at = dst.pos(0, 0, ssize[2], 0);
-        let n = (dst.slice_pitch as usize).saturating_mul((dsize[2] - ssize[2]) as usize);
+        let n = (dst.slice_pitch as usize).saturating_mul(dsize[2].wrapping_sub(ssize[2]) as usize);
         dst.fill(at, n);
     }
 }
@@ -1103,22 +1110,34 @@ fn decompress(px: &Px, d: &Desc, is_dst: bool) -> (Px, Desc) {
     for z in 0..depth {
         let mut y = 0i32;
         while y < aligned[3] {
-            let mut src_pos = px.pos(0, (y / bh) as u32, z, 0);
+            let mut src_pos = px.pos(0, y.checked_div(bh).unwrap_or(0) as u32, z, 0);
             let mut x = 0i32;
             while x < aligned[2] {
                 let block = px.read_row(src_pos, d.block_bytes as usize);
                 let cell = [x, y, x.wrapping_add(bw), y.wrapping_add(bh)];
                 if let Some(sr) = intersect(cell, px.rect) {
-                    let (dl, dt) = (sr[0] - px.rect[0], sr[1] - px.rect[1]);
-                    let (bwid, bhgt) = (sr[2] - sr[0], sr[3] - sr[1]);
+                    let (dl, dt) = (
+                        sr[0].wrapping_sub(px.rect[0]),
+                        sr[1].wrapping_sub(px.rect[1]),
+                    );
+                    let (bwid, bhgt) = (sr[2].wrapping_sub(sr[0]), sr[3].wrapping_sub(sr[1]));
                     let decoded = dxt::decode(d.dxt(), &block);
                     if bwid != bw || bhgt != bh {
                         if !is_dst {
                             for yy in 0..bhgt {
                                 for xx in 0..bwid {
-                                    let i = (sr[1] - y + yy) * 4 + (sr[0] - x + xx);
+                                    let i = sr[1]
+                                        .wrapping_sub(y)
+                                        .wrapping_add(yy)
+                                        .wrapping_mul(4)
+                                        .wrapping_add(sr[0].wrapping_sub(x).wrapping_add(xx));
                                     let p = decoded.get(i as usize).copied().unwrap_or_default();
-                                    let at = out.pos((dl + xx) as u32, (dt + yy) as u32, z, 4);
+                                    let at = out.pos(
+                                        dl.wrapping_add(xx) as u32,
+                                        dt.wrapping_add(yy) as u32,
+                                        z,
+                                        4,
+                                    );
                                     out.write(at, &p);
                                 }
                             }
@@ -1126,8 +1145,13 @@ fn decompress(px: &Px, d: &Desc, is_dst: bool) -> (Px, Desc) {
                             // The whole block, partly overwritten by the load.
                             for (i, p) in decoded.iter().enumerate() {
                                 let (xx, yy) = ((i & 3) as i32, (i >> 2) as i32);
-                                if x + xx < w as i32 && y + yy < h as i32 {
-                                    let at = out.pos((x + xx) as u32, (y + yy) as u32, z, 4);
+                                if x.wrapping_add(xx) < w as i32 && y.wrapping_add(yy) < h as i32 {
+                                    let at = out.pos(
+                                        x.wrapping_add(xx) as u32,
+                                        y.wrapping_add(yy) as u32,
+                                        z,
+                                        4,
+                                    );
                                     out.write(at, p);
                                 }
                             }
@@ -1135,7 +1159,12 @@ fn decompress(px: &Px, d: &Desc, is_dst: bool) -> (Px, Desc) {
                     } else if !is_dst {
                         for (i, p) in decoded.iter().enumerate() {
                             let (xx, yy) = ((i & 3) as i32, (i >> 2) as i32);
-                            let at = out.pos((dl + xx) as u32, (dt + yy) as u32, z, 4);
+                            let at = out.pos(
+                                dl.wrapping_add(xx) as u32,
+                                dt.wrapping_add(yy) as u32,
+                                z,
+                                4,
+                            );
                             out.write(at, p);
                         }
                     }
@@ -1155,15 +1184,16 @@ fn compress(src: &Px, dst: &mut Px, d: &Desc) {
     for z in 0..depth {
         let mut y = 0;
         while y < h {
-            let bh = d.bh.min(h - y);
+            let bh = d.bh.min(h.wrapping_sub(y));
             let mut x = 0;
             while x < w {
-                let bw = d.bw.min(w - x);
+                let bw = d.bw.min(w.wrapping_sub(x));
                 let mut block: dxt::Block = [[0; 4]; 16];
                 for yy in 0..bh {
                     for xx in 0..bw {
-                        let p = src.read(src.pos(x + xx, y + yy, z, 4), 4);
-                        if let Some(b) = block.get_mut((yy * 4 + xx) as usize) {
+                        let p = src.read(src.pos(x.wrapping_add(xx), y.wrapping_add(yy), z, 4), 4);
+                        if let Some(b) = block.get_mut(yy.wrapping_mul(4).wrapping_add(xx) as usize)
+                        {
                             *b = [p[0], p[1], p[2], p[3]];
                         }
                     }
@@ -1225,16 +1255,16 @@ pub(super) fn load(
 
     if sd.id == dd.id
         && dsize[0] == ssize[0]
-        && dsize[0] & (dd.bw - 1) == 0
+        && dsize[0] & (dd.bw.wrapping_sub(1)) == 0
         && dsize[1] == ssize[1]
-        && dsize[1] & (dd.bh - 1) == 0
+        && dsize[1] & (dd.bh.wrapping_sub(1)) == 0
         && dsize[2] == ssize[2]
         && color_key == 0
         && flags == 0
-        && src.rect[0] & (sd.bw as i32 - 1) == 0
-        && src.rect[1] & (sd.bh as i32 - 1) == 0
-        && dst.rect[0] & (dd.bw as i32 - 1) == 0
-        && dst.rect[1] & (dd.bh as i32 - 1) == 0
+        && src.rect[0] & (sd.bw as i32).wrapping_sub(1) == 0
+        && src.rect[1] & (sd.bh as i32).wrapping_sub(1) == 0
+        && dst.rect[0] & (dd.bw as i32).wrapping_sub(1) == 0
+        && dst.rect[1] & (dd.bh as i32).wrapping_sub(1) == 0
     {
         copy_pixels(src, dst, ssize, sd);
         return Ok(());

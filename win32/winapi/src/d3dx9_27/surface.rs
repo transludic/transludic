@@ -97,7 +97,13 @@ fn read_palette(ctx: &Context, p: u32) -> Option<Vec<[u8; 4]>> {
     Some(
         bytes
             .chunks_exact(4)
-            .map(|c| [c[0], c[1], c[2], c[3]])
+            .map(|c| {
+                let mut e = [0u8; 4];
+                for (d, s) in e.iter_mut().zip(c) {
+                    *d = *s;
+                }
+                e
+            })
             .collect(),
     )
 }
@@ -121,17 +127,17 @@ fn handle_load_filter(filter: u32) -> Result<u32, u32> {
 fn aligned_rect(r: [i32; 4], w: u32, h: u32, d: &Desc) -> [i32; 4] {
     let (bw, bh) = (d.bw as i32, d.bh as i32);
     let mut a = r;
-    if a[0] & (bw - 1) != 0 {
-        a[0] &= !(bw - 1);
+    if a[0] & bw.wrapping_sub(1) != 0 {
+        a[0] &= !bw.wrapping_sub(1);
     }
-    if a[1] & (bh - 1) != 0 {
-        a[1] &= !(bh - 1);
+    if a[1] & bh.wrapping_sub(1) != 0 {
+        a[1] &= !bh.wrapping_sub(1);
     }
-    if a[2] & (bw - 1) != 0 && a[2] as u32 != w {
-        a[2] = ((a[2].wrapping_add(bw - 1) & !(bw - 1)) as u32).min(w) as i32;
+    if a[2] & bw.wrapping_sub(1) != 0 && a[2] as u32 != w {
+        a[2] = ((a[2].wrapping_add(bw.wrapping_sub(1)) & !bw.wrapping_sub(1)) as u32).min(w) as i32;
     }
-    if a[3] & (bh - 1) != 0 && a[3] as u32 != h {
-        a[3] = ((a[3].wrapping_add(bh - 1) & !(bh - 1)) as u32).min(h) as i32;
+    if a[3] & bh.wrapping_sub(1) != 0 && a[3] as u32 != h {
+        a[3] = ((a[3].wrapping_add(bh.wrapping_sub(1)) & !bh.wrapping_sub(1)) as u32).min(h) as i32;
     }
     a
 }
@@ -472,7 +478,9 @@ fn closest(list: &[Id], id: Id) -> Option<Id> {
     let rgb_channels = if f.rgb == Ct::Luma {
         3
     } else {
-        nz(f.bits[1]) + nz(f.bits[2]) + nz(f.bits[3])
+        nz(f.bits[1])
+            .wrapping_add(nz(f.bits[2]))
+            .wrapping_add(nz(f.bits[3]))
     };
     let a_channel = nz(f.bits[0]);
     let mut best: Option<(i32, Id)> = None;
@@ -486,7 +494,9 @@ fn closest(list: &[Id], id: Id) -> Option<Id> {
         {
             continue;
         }
-        let c_rgb = nz(c.bits[1]) + nz(c.bits[2]) + nz(c.bits[3]);
+        let c_rgb = nz(c.bits[1])
+            .wrapping_add(nz(c.bits[2]))
+            .wrapping_add(nz(c.bits[3]));
         let c_a = nz(c.bits[0]);
         let mut score: i32 = if types_match_pub(&c, &f) { 512 } else { 0 };
         score = score.wrapping_sub(c_a.wrapping_sub(a_channel).wrapping_abs().wrapping_mul(32));
@@ -617,8 +627,8 @@ fn crc32(data: &[u8]) -> u32 {
 fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     for &x in data {
-        a = (a + u32::from(x)) % 65521;
-        b = (b + a) % 65521;
+        a = a.wrapping_add(u32::from(x)).checked_rem(65521).unwrap_or(0);
+        b = b.wrapping_add(a).checked_rem(65521).unwrap_or(0);
     }
     (b << 16) | a
 }
@@ -644,15 +654,16 @@ fn encode_png(px: &Px, id: Id) -> Vec<u8> {
     let mut raw = Vec::new();
     for row in rows(px, (w as usize).saturating_mul(bytes)) {
         raw.push(0u8);
-        for p in row.chunks_exact(bytes) {
-            match id {
-                Id::B8G8R8 => raw.extend([p[2], p[1], p[0]]),
-                Id::R16G16B16A16 => {
-                    for c in p.chunks_exact(2) {
-                        raw.extend([c[1], c[0]]);
-                    }
-                }
-                _ => raw.extend([p[2], p[1], p[0], p[3]]),
+        // PNG's channel order (RGB, RGBA; 16-bit samples big-endian) from D3DX's bytes.
+        let order: &[usize] = match id {
+            Id::B8G8R8 => &[2, 1, 0],
+            Id::R16G16B16A16 => &[1, 0, 3, 2, 5, 4, 7, 6],
+            _ => &[2, 1, 0, 3],
+        };
+        for x in 0..w as usize {
+            let base = x.wrapping_mul(bytes);
+            for &o in order {
+                raw.push(row.get(base.wrapping_add(o)).copied().unwrap_or(0));
             }
         }
     }
