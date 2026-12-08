@@ -380,6 +380,7 @@ pub fn D3DXVec4Transform(ctx: &mut Context, pOut: u32, pV: u32, pM: u32) -> u32 
 /// Differs from Wine (dlls/d3dx9_36/texture.c D3DXCheckTextureRequirements; ported as
 /// texture.rs check_texture_requirements, which the file loaders use): 0 is 256 not 1, no
 /// format fallback or block rounding. Kept until a Blood Money run moves it (issue 341).
+// Wine: dlls/d3dx9_36/texture.c D3DXCheckTextureRequirements (differs as above, issue 341)
 #[win32_derive::dllexport]
 pub fn D3DXCheckTextureRequirements(
     ctx: &mut Context,
@@ -420,6 +421,8 @@ pub fn D3DXCheckTextureRequirements(
 }
 
 /// Its sizes and format as D3DXCheckTextureRequirements above (issue 341).
+// Wine: dlls/d3dx9_36/texture.c D3DXCreateTexture (D3DXCheckTextureRequirements, then
+// IDirect3DDevice9_CreateTexture; the requirements differ as above, issue 341)
 #[win32_derive::dllexport]
 pub fn D3DXCreateTexture(
     ctx: &mut Context,
