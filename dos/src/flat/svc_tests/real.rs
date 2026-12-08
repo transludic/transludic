@@ -25,6 +25,8 @@ fn real_with(name: &str, files: &[(&str, &[u8])], blocks: &[(u32, runtime::ContF
     crate::flat::setup_bios(&mut mem);
     let mut c = Context::new(CPU::default(), 0, 1, mem, crate::with_bios(blocks), &[]);
     c.cpu.real_mode = true;
+    runtime::dos::set_if(true); // a program starts with interrupts on
+
     {
         let mut st = crate::state();
         st.psp_segment = PSP;
@@ -904,5 +906,89 @@ fn real_supplied_files() {
         call(&mut c, 0x4b03);
         assert!(!cf(&c));
         assert_eq!(&c.memory.bytes[0x40000..0x40004], b"drv!");
+    });
+}
+
+/// The program's int 08h handler (1000:0400h): counts at 0000:0630h, records IF (runtime::dos,
+/// what hardware interrupt delivery reads) at 0000:0632h, acknowledges the PIC, irets.
+fn timer_handler(c: &mut Context) -> Cont {
+    let n = c.memory.read::<u8>(0x630);
+    c.memory.write::<u8>(0x630, n + 1);
+    c.memory
+        .write::<u8>(0x632, runtime::dos::interrupts_enabled() as u8);
+    crate::out(c, 0x20, 0x20);
+    c.iret16()
+}
+
+/// The program's int 21h hook (2000:0200h, as hook21) that records IF at 0000:0618h first.
+fn hook21_if(c: &mut Context) -> Cont {
+    c.memory
+        .write::<u8>(0x618, runtime::dos::interrupts_enabled() as u8);
+    hook21(c)
+}
+
+/// The interrupt flag in a real-mode program (issue 497; Intel SDM CLI/STI, INT n and IRET in
+/// real-address mode, and the 8259 delivering only while IF is set): with interrupts off (the
+/// translated `cli`) a due tick doesn't reach the program's int 08h handler, and does after
+/// `sti`; the handler runs with IF clear (the interrupt's entry cleared it) and its `iret`
+/// restores it. `int 21h` into the program's own hook enters it with IF clear, the frame
+/// carrying the caller's IF, and chaining to the BIOS's service comes back with IF set again.
+#[test]
+fn real_interrupt_flag() {
+    run(|| {
+        let mut c = real_with(
+            "iflag",
+            &[],
+            &[
+                (0x10400, timer_handler),
+                (0x20102, after_int),
+                (0x20200, hook21_if),
+            ],
+        );
+        crate::ivt(&mut c.memory)[8] = runtime::SegOfs::new(0x1000, 0x400);
+        crate::out(&mut c, 0x43, 0x34);
+        crate::out(&mut c, 0x40, 0x00);
+        crate::out(&mut c, 0x40, 0x01); // 256: ~4.7 kHz
+        crate::out(&mut c, 0x21, 0xfe); // IRQ0 only
+        runtime::dos::set_if_at(false, 0x100); // cli
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        super::super::deliver_pending(&mut c);
+        assert_eq!(
+            c.memory.read::<u8>(0x630),
+            0,
+            "a tick during cli isn't delivered"
+        );
+        runtime::dos::set_if(true); // sti
+        super::super::deliver_pending(&mut c);
+        assert!(c.memory.read::<u8>(0x630) >= 1, "delivered after sti");
+        assert_eq!(
+            c.memory.read::<u8>(0x632),
+            0,
+            "the handler runs with IF clear"
+        );
+        assert!(runtime::dos::interrupts_enabled(), "its iret restores IF");
+        assert_eq!(c.cpu.regs.esp, 0xf000);
+        crate::out(&mut c, 0x21, 0xff);
+
+        let old = crate::ivt(&mut c.memory)[0x21];
+        c.memory.write::<u16>(0x614, old.ofs);
+        c.memory.write::<u16>(0x616, old.seg);
+        crate::ivt(&mut c.memory)[0x21] = runtime::SegOfs::new(0x2000, 0x200);
+        c.memory.write::<u8>(0x610, 0);
+        c.memory.write::<u8>(0x618, 0xee);
+        c.cpu.regs.set_ax(0x1900);
+        let k = crate::int(&mut c, 0x102, 0x21);
+        assert_eq!(
+            c.memory.read::<u16>(0x9000 + 0xf000 - 2) & 0x200,
+            0x200,
+            "the frame's flags carry the caller's IF"
+        );
+        run_until_after(&mut c, k);
+        assert_eq!(c.memory.read::<u8>(0x618), 0, "the hook runs with IF clear");
+        assert!(
+            runtime::dos::interrupts_enabled(),
+            "back from the BIOS's service with IF set"
+        );
+        assert_eq!(c.cpu.regs.esp, 0xf000);
     });
 }

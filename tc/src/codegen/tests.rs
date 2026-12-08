@@ -385,3 +385,32 @@ fn real_mode_port_io_sizes() {
     let in8i = gen16(&[0xe4, 0x60]); // in al,60h
     assert!(in8i.contains("dos::in_(ctx, 0x60"), "{in8i}");
 }
+
+/// The interrupt flag in real-mode code (issue 497): cli/sti set runtime::dos's IF, which
+/// hardware interrupt delivery reads (Intel SDM CLI/STI); pushf/pushfd push it as bit 9 and
+/// popf/popfd restore it, so `pushf; cli; ...; popf` sections hold off the program's own IRQ
+/// handlers as on the CPU.
+#[test]
+fn real_mode_interrupt_flag() {
+    let cli = gen16(&[0xfa]);
+    assert!(cli.contains("runtime::dos::set_if_at(false, "), "{cli}");
+    let sti = gen16(&[0xfb]);
+    assert!(sti.contains("runtime::dos::set_if(true)"), "{sti}");
+    let pushf = gen16(&[0x9c]);
+    assert!(
+        pushf.contains("push16") && pushf.contains("runtime::dos::if_bit()"),
+        "{pushf}"
+    );
+    let popf = gen16(&[0x9d]);
+    assert!(
+        popf.contains("pop16") && popf.contains("set_if_at(popped_flags & 0x200 != 0"),
+        "{popf}"
+    );
+    let pushfd = gen16(&[0x66, 0x9c]);
+    assert!(pushfd.contains("runtime::dos::if_bit()"), "{pushfd}");
+    let popfd = gen16(&[0x66, 0x9d]);
+    assert!(
+        popfd.contains("set_if_at(popped_flags & 0x200 != 0"),
+        "{popfd}"
+    );
+}
