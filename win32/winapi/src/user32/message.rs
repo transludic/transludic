@@ -379,6 +379,18 @@ impl MessageQueue {
                 _ => {}
             }
         }
+        // DirectInput's event notification (auto-repeat changes no device state).
+        match &msg {
+            host::Message::KeyDown(key) | host::Message::KeyUp(key) if !key.repeat => {
+                crate::dinput::notify(crate::dinput::DeviceKind::Keyboard)
+            }
+            host::Message::MouseDown(_)
+            | host::Message::MouseUp(_)
+            | host::Message::MouseMove(_) => {
+                crate::dinput::notify(crate::dinput::DeviceKind::Mouse)
+            }
+            _ => {}
+        }
 
         // No window yet (input while the program starts, or a page reload's leftover keys): the
         // input state above has it, but there is no window to address a message to.

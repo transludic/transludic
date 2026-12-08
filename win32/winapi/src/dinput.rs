@@ -208,6 +208,8 @@ pub struct Device {
     pub legacy: bool,
     /// A keyboard's GetDeviceState view (user32::KeyLatch): taps between its reads are seen.
     pub latch: user32::KeyLatch,
+    /// SetEventNotification's event (0: none), set when the acquired device's state changes.
+    pub event: u32,
 }
 
 #[derive(Default)]
@@ -257,8 +259,25 @@ pub fn register_device(this: u32, kind: DeviceKind, legacy: bool) {
             acquired: false,
             legacy,
             latch: Default::default(),
+            event: 0,
         },
     );
+}
+
+/// The input state of `kind` changed (user32's queue took a key, button or motion): set the
+/// notification event of each acquired device of that kind.
+// Wine: dlls/dinput/keyboard.c keyboard_handle_event, mouse.c dinput_mouse_hook (SetEvent on
+// the device's hEvent when its state changed; the hooks only run while it is acquired).
+pub fn notify(kind: DeviceKind) {
+    let events: Vec<u32> = lock()
+        .devices
+        .values()
+        .filter(|d| d.kind == kind && d.acquired && d.event != 0)
+        .map(|d| d.event)
+        .collect();
+    for event in events {
+        kernel32::signal_event(crate::HANDLE::from_raw(event));
+    }
 }
 
 /// A new interface pointer on the translator's vtable (a single translated exe). A program
@@ -383,6 +402,7 @@ pub mod IDirectInput {
                 acquired: false,
                 legacy: true,
                 latch: Default::default(),
+                event: 0,
             },
         );
         ctx.memory.write::<u32>(lplpDirectInputDevice, device);
@@ -816,8 +836,13 @@ pub mod IDirectInputDevice {
         DI_OK
     }
 
+    // Wine: dlls/dinput/device.c dinput_device_SetEventNotification (the handle is kept as it
+    // is; NULL turns notification off). See `notify`.
     #[win32_derive::dllexport]
-    pub fn SetEventNotification(_ctx: &mut Context, _this: u32, _hEvent: u32) -> u32 {
+    pub fn SetEventNotification(_ctx: &mut Context, this: u32, hEvent: u32) -> u32 {
+        if let Some(device) = lock().devices.get_mut(&this) {
+            device.event = hEvent;
+        }
         DI_OK
     }
 
@@ -950,6 +975,7 @@ mod tests {
             acquired: false,
             legacy: false,
             latch: Default::default(),
+            event: 0,
         };
         device.acquire(&input);
         let key = host::KeyMessage {
