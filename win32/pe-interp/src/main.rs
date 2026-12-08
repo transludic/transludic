@@ -33,8 +33,8 @@
 //!   GetModuleHandle every DLL winapi has: a program translated by tc finds only what it imports
 //!   and winapi's DYNAMIC_EXPORTS. That is closer to Windows, where every system DLL is there.
 //! - **Missing imports** panic when called, unless THESEUS_SOFT_IMPORTS gives their argument
-//!   size: then they fail softly (0, ERROR_CALL_NOT_IMPLEMENTED) with a `THESEUS_MISSING` line,
-//!   so the rest of a test still runs.
+//!   size: then they fail softly (0, or the failure value THESEUS_SOFT_FAIL gives, and
+//!   ERROR_CALL_NOT_IMPLEMENTED) with a `THESEUS_MISSING` line, so the rest of a test still runs.
 //! - **Data imports** (msvcrt's `_acmdln`, ...) are bound by winapi with its x64 feature
 //!   (pe-interp's default feature x64, which also gives the interpreter SSE and cpuid SSE2);
 //!   without it their slots stay 0 and the loader says so.
@@ -67,19 +67,20 @@ static DATA_IMPORTS: OnceLock<Vec<(u32, &'static str, &'static str)>> = OnceLock
 static ALIASES: OnceLock<Vec<(String, String)>> = OnceLock::new();
 
 /// Soft missing imports (THESEUS_SOFT_IMPORTS): the bytes of arguments each missing import's
-/// callee pops (by stub index), for those whose signature is known.
-static SOFT: OnceLock<Vec<Option<u32>>> = OnceLock::new();
+/// callee pops and the value it returns (by stub index), for those whose signature is known.
+static SOFT: OnceLock<Vec<Option<(u32, u32)>>> = OnceLock::new();
 
 fn missing<const N: usize>(ctx: &mut Context) -> Cont {
     let name = MISSING
         .get()
         .and_then(|m| m.get(N))
         .map_or("?", |s| s.as_str());
-    let Some(pop) = SOFT.get().and_then(|s| s.get(N).copied().flatten()) else {
+    let Some((pop, fail)) = SOFT.get().and_then(|s| s.get(N).copied().flatten()) else {
         panic!("import {name} is not implemented")
     };
-    // Soft: fail the call as an unimplemented function does (0, ERROR_CALL_NOT_IMPLEMENTED),
-    // say so in the output, and go on.
+    // Soft: fail the call as an unimplemented function does (its failure value: 0, or the one
+    // THESEUS_SOFT_FAIL gives, such as ERROR_CALL_NOT_IMPLEMENTED for an LSTATUS function, where
+    // 0 is ERROR_SUCCESS; and ERROR_CALL_NOT_IMPLEMENTED as the last error), say so, and go on.
     static CALLS: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
     let n = {
         let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -98,7 +99,7 @@ fn missing<const N: usize>(ctx: &mut Context) -> Cont {
         eprintln!(r#"THESEUS_MISSING {{"api":"{name}","n":{n}}}"#);
     }
     winapi::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
-    ctx.cpu.regs.eax = 0;
+    ctx.cpu.regs.eax = fail;
     ctx.cpu.regs.edx = 0;
     let esp = ctx.cpu.regs.esp;
     let ret = ctx.memory.read::<u32>(esp);
@@ -107,30 +108,53 @@ fn missing<const N: usize>(ctx: &mut Context) -> Cont {
 }
 
 /// THESEUS_SOFT_IMPORTS=<file>: lines `<dll>!<func> <bytes>`, the missing imports to fail softly
-/// and the argument bytes each pops (0 for cdecl). deusex-web's conformance harness writes it
-/// from Wine's .spec files.
-fn soft_imports(missing: &[String]) -> Vec<Option<u32>> {
-    let Some(path) = std::env::var_os("THESEUS_SOFT_IMPORTS") else {
+/// and the argument bytes each pops (0 for cdecl). THESEUS_SOFT_FAIL=<file>: lines
+/// `<dll>!<func> <value>`, what those whose 0 means success return instead (decimal or 0x hex;
+/// default 0). deusex-web's conformance harness writes both from Wine's .spec files.
+fn soft_imports(missing: &[String]) -> Vec<Option<(u32, u32)>> {
+    let Some(text) = env_file("THESEUS_SOFT_IMPORTS") else {
         return Vec::new();
     };
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        eprintln!(
-            "pe-interp: THESEUS_SOFT_IMPORTS {}: {e}",
-            path.to_string_lossy()
-        );
-        String::new()
-    });
+    let fail_text = env_file("THESEUS_SOFT_FAIL").unwrap_or_default();
     let known: std::collections::HashMap<&str, u32> = text
         .lines()
-        .filter_map(|l| {
-            let (name, bytes) = l.trim().split_once(' ')?;
-            Some((name, bytes.trim().parse().ok()?))
-        })
+        .filter_map(|l| soft_line(l, |v| v.parse().ok()))
+        .collect();
+    let fail: std::collections::HashMap<&str, u32> = fail_text
+        .lines()
+        .filter_map(|l| soft_line(l, parse_u32))
         .collect();
     missing
         .iter()
-        .map(|m| known.get(m.as_str()).copied())
+        .map(|m| {
+            let pop = *known.get(m.as_str())?;
+            Some((pop, fail.get(m.as_str()).copied().unwrap_or(0)))
+        })
         .collect()
+}
+
+/// The text of the file an environment variable names (None when unset; empty, with a note,
+/// when unreadable).
+fn env_file(var: &str) -> Option<String> {
+    let path = std::env::var_os(var)?;
+    Some(std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        eprintln!("pe-interp: {var} {}: {e}", path.to_string_lossy());
+        String::new()
+    }))
+}
+
+/// One `<name> <number>` line of THESEUS_SOFT_IMPORTS or THESEUS_SOFT_FAIL.
+fn soft_line(l: &str, num: impl Fn(&str) -> Option<u32>) -> Option<(&str, u32)> {
+    let (name, v) = l.trim().split_once(' ')?;
+    Some((name, num(v.trim())?))
+}
+
+/// Decimal, or hex with 0x.
+fn parse_u32(v: &str) -> Option<u32> {
+    match v.strip_prefix("0x") {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => v.parse().ok(),
+    }
 }
 
 /// A module's image as it goes into guest memory.
@@ -975,5 +999,28 @@ fn main() {
             eprintln!("pe-interp: can't start the program's thread: {e}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_u32, soft_line};
+
+    #[test]
+    fn soft_lines() {
+        assert_eq!(
+            soft_line("user32!Foo 8", parse_u32),
+            Some(("user32!Foo", 8))
+        );
+        assert_eq!(
+            soft_line("advapi32!RegEnumValueW 120", parse_u32),
+            Some(("advapi32!RegEnumValueW", 120))
+        );
+        assert_eq!(
+            soft_line("ole32!Bar 0x80004001", parse_u32),
+            Some(("ole32!Bar", 0x8000_4001))
+        );
+        assert_eq!(soft_line("bad", parse_u32), None);
+        assert_eq!(soft_line("x!y nope", parse_u32), None);
     }
 }
