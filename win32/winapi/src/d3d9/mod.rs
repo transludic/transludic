@@ -425,6 +425,18 @@ pub(crate) fn frame_done(ctx: &mut Context) {
 }
 
 /// The identity matrix: every transform's default.
+/// `a` times `b`, row-major D3DMATRIX: (a b)[r][c] = sum over k of a[r][k] b[k][c].
+/// Wine: dlls/wined3d/utils.c multiply_matrix(dst, src1 = b, src2 = a).
+pub(crate) fn multiply_matrix(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    std::array::from_fn(|i| {
+        let (r, c) = (i >> 2, i & 3);
+        (0..4).fold(0.0, |s, k| {
+            s + a.get(r << 2 | k).copied().unwrap_or(0.0)
+                * b.get(k << 2 | c).copied().unwrap_or(0.0)
+        })
+    })
+}
+
 pub const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -3609,16 +3621,33 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (D3DTRANSFORMSTATETYPE state; const D3DMATRIX *matrix)
     #[win32_derive::dllexport]
-    pub fn MultiplyTransform(_ctx: &mut Context, _this: u32, _state: u32, _matrix: u32) -> u32 {
+    // Wine: dlls/d3d9/device.c d3d9_device_MultiplyTransform, dlls/wined3d/stateblock.c
+    // wined3d_stateblock_multiply_transform (multiply_matrix(mat, mat, matrix): the argument
+    // times the current matrix, into the block being recorded while one is).
+    pub fn MultiplyTransform(ctx: &mut Context, _this: u32, state: u32, matrix: u32) -> u32 {
         note("IDirect3DDevice9::MultiplyTransform");
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::MultiplyTransform state={:#x} matrix={:#x}",
-                _state,
-                _matrix
+                state,
+                matrix
             );
         }
-        E_NOTIMPL
+        let m: [f32; 16] = ctx.memory.read(matrix);
+        let mut st = lock();
+        let cur = match st.recording.as_ref() {
+            Some(b) => b.v.transforms.get(&state).copied(),
+            None => st.transforms.get(&state).copied(),
+        }
+        .unwrap_or(IDENTITY);
+        let product = multiply_matrix(&m, &cur);
+        match st.recording.as_mut() {
+            Some(b) => b.record_transform(state, product),
+            None => {
+                st.transforms.insert(state, product);
+            }
+        }
+        S_OK
     }
 
     /// HRESULT (const D3DVIEWPORT9 *viewport)
