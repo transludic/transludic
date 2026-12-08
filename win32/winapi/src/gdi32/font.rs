@@ -1922,7 +1922,7 @@ impl Realized {
             .fold(0i32, |w, &a| w.saturating_add(a))
             .max(0);
         let (x0, x1) = window.unwrap_or((0, total));
-        let (x0, x1) = (x0.clamp(0, total), x1.clamp(0, total));
+        let (x0, x1) = (x0.max(0).min(total), x1.max(0).min(total));
         let w = x1.saturating_sub(x0).max(0) as u32;
         let h = self.tm.height.max(0) as u32;
         let n = (w as usize).saturating_mul(h as usize);
