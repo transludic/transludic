@@ -139,6 +139,7 @@ bot.rs::write_ppm::slice::p[..3] 1
 com.rs::log_counts::arith::*merged.entry(name).or_insert(0)+=n 1
 com.rs::new_object::arith::4*methods.len()asu32 1
 com.rs::new_object::arith::addr+4*iasu32 1
+com.rs::new_object::dyn-export::lookup_export(dll,name).unwrap_or_else 1  # entry points whose DLL a layout may not have (CoCreateInstance) go through try_new_object/can_make first (issue 302); the rest are reached through the DLL's own exports
 com.rs::new_object::explicit::panic!("{dll}:noaddressfor{name};add\"dynamic{dll}\"tothelayout") 1
 com.rs::note::arith::*n+=1 1
 com.rs::note::arith::*total+=1 1

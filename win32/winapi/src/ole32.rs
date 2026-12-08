@@ -127,6 +127,8 @@ pub const CLASSES: &[&str] = &[
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
 /// starts the same) and the DxDiag provider (dxdiagn.rs). Others, such as the A3D and EAX drivers that audio libraries probe for,
 /// are reported as not registered.
+// Wine: dlls/combase/combase.c CoCreateInstance (CoCreateInstanceEx: REGDB_E_CLASSNOTREG for a class
+// without a registered server)
 #[win32_derive::dllexport]
 pub fn CoCreateInstance(
     ctx: &mut Context,
@@ -139,10 +141,17 @@ pub fn CoCreateInstance(
     const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
     const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
     const CLSID_DXDIAGPROVIDER: u128 = 0xa65b8071_3bfe_4213_9a5b_491da4461ca7;
-    const REGDB_E_CLASSNOTREG: u32 = 0x8004_0154;
+    const REGDB_E_CLASSNOTREG: u32 = crate::com::REGDB_E_CLASSNOTREG;
     let clsid = read_guid(ctx, rclsid);
     let obj = match clsid {
-        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 => crate::dsound::create(ctx),
+        // A layout without "dynamic dsound": refused, faked (com::try_new_object, issue 302).
+        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 => match crate::dsound::try_create(ctx) {
+            Ok(obj) => obj,
+            Err(hr) => {
+                ctx.memory.write::<u32>(ppv, 0);
+                return hr;
+            }
+        },
         // Wine: dlls/dxdiagn/dxdiag_main.c DXDiagCF_CreateInstance -> DXDiag_CreateDXDiagProvider
         CLSID_DXDIAGPROVIDER => match crate::dxdiagn::create(ctx, riid) {
             Ok(obj) => obj,
@@ -267,6 +276,86 @@ pub fn CoSetProxyBlanket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every class CoCreateInstance makes (CLASSES), in a program whose layout didn't opt in to
+    /// the class's DLL: REGDB_E_CLASSNOTREG and a null object, not a panic (issue 302: Halo's
+    /// CLSID_DxDiagProvider without "dynamic dxdiagn"); with the methods registered, S_OK.
+    #[test]
+    fn classes_without_layout_opt_in() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::classes_without_layout_opt_in"),
+            || {
+                let mut ctx = crate::test_util::context();
+                crate::kernel32::init_state(0, 0..0);
+                crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+                let classes: [(&str, u128, &str, &[&[&str]]); 3] = [
+                    (
+                        "CLSID_DirectSound",
+                        0x47d4d946_62e8_11cf_93bc_444553540000,
+                        "dsound",
+                        &[crate::dsound::IDirectSound::EXPORTS],
+                    ),
+                    (
+                        "CLSID_DirectSound8",
+                        0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b,
+                        "dsound",
+                        &[crate::dsound::IDirectSound::EXPORTS],
+                    ),
+                    (
+                        "CLSID_DxDiagProvider",
+                        0xa65b8071_3bfe_4213_9a5b_491da4461ca7,
+                        "dxdiagn",
+                        &[
+                            crate::dxdiagn::IDxDiagProvider::EXPORTS,
+                            crate::dxdiagn::IDxDiagContainer::EXPORTS,
+                        ],
+                    ),
+                ];
+                assert_eq!(
+                    classes.iter().map(|c| c.0).collect::<Vec<_>>(),
+                    CLASSES,
+                    "a class CoCreateInstance makes is missing from this test"
+                );
+                let (clsid, riid, ppv) = (0x2000, 0x2010, 0x2020);
+                let write_guid = |ctx: &mut Context, at: u32, g: u128| {
+                    ctx.memory.write::<u32>(at, (g >> 96) as u32);
+                    ctx.memory.write::<u16>(at + 4, (g >> 80) as u16);
+                    ctx.memory.write::<u16>(at + 6, (g >> 64) as u16);
+                    ctx.memory
+                        .write::<[u8; 8]>(at + 8, (g as u64).to_be_bytes());
+                };
+                // IID_IUnknown.
+                write_guid(&mut ctx, riid, 0x00000000_0000_0000_c000_000000000046);
+                for &(name, g, _, _) in &classes {
+                    write_guid(&mut ctx, clsid, g);
+                    ctx.memory.write::<u32>(ppv, 0xdead);
+                    assert_eq!(
+                        CoCreateInstance(&mut ctx, clsid, 0, 1, riid, ppv),
+                        crate::com::REGDB_E_CLASSNOTREG,
+                        "{name} without its layout opt-in"
+                    );
+                    assert_eq!(ctx.memory.read::<u32>(ppv), 0, "{name}");
+                }
+                // Opted in: the methods' addresses, as a program's registration gives them.
+                let mut addr = 0x100;
+                for &(_, _, dll, ifaces) in &classes {
+                    for m in ifaces.iter().copied().flatten() {
+                        crate::kernel32::register_export(dll, m, addr);
+                        addr += 1;
+                    }
+                }
+                for &(name, g, _, _) in &classes {
+                    write_guid(&mut ctx, clsid, g);
+                    assert_eq!(
+                        CoCreateInstance(&mut ctx, clsid, 0, 1, riid, ppv),
+                        0,
+                        "{name} opted in"
+                    );
+                    assert_ne!(ctx.memory.read::<u32>(ppv), 0, "{name}");
+                }
+            },
+        );
+    }
 
     /// Wine's combase tests (dlls/combase/tests/roapi.c, dlls/dsound/tests/dsound.c
     /// check_apttype): a thread's apartment, the main STA, the implicit MTA.
