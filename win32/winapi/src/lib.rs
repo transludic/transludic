@@ -151,10 +151,14 @@ pub mod x3daudio1_1;
 ///   d3dx9_41). Wine's spec files give the exports these DLLs share with d3dx9_27.spec the
 ///   same signatures; the later ones only add exports (D3DXPreprocessShader*,
 ///   D3DXGetShaderConstantTableEx, D3DXSHMultiply*, ...).
-/// - d3dx9_26 is not an alias: its IID_ID3DXEffect differs (d3dx9effect.h:202) and its
-///   ID3DXEffect vtable lacks SetRawValue.
+/// - d3dx9_26 -> d3dx9_27 too, though not alike in everything: its IID_ID3DXEffect differs
+///   (d3dx9effect.h:202) and its ID3DXEffect vtable lacks SetRawValue, 27's last method. Every
+///   other row gives 26 what it gives 27, so the module serves it and picks 26's effect
+///   interface itself, from the program's import directories (d3dx9_27/sdk.rs). No builtin is
+///   added: other programs' numbering is unchanged.
 pub const DLL_ALIASES: &[(&str, &str)] = &[
     ("sdl264", "sdl2"),
+    ("d3dx9_26", "d3dx9_27"),
     ("d3dx9_29", "d3dx9_27"),
     ("d3dx9_30", "d3dx9_27"),
     ("d3dx9_31", "d3dx9_27"),

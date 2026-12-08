@@ -602,18 +602,63 @@ pub mod ID3DXEffect {
 
     pub static mut VTABLE: u32 = 0;
 
+    /// d3dx9_26's ID3DXEffect (sdk.rs): 27's methods without the last, SetRawValue.
+    // Wine: include/d3dx9effect.h:290-296, dlls/d3dx9_36/effect.c:4601-4606 (the vtable:
+    // DeleteParameterBlock from 26, then CloneEffect, then SetRawValue from 27)
+    pub const EXPORTS_26: &[&str] = match EXPORTS.split_last() {
+        Some((_, rest)) => rest,
+        None => EXPORTS,
+    };
+    pub static mut VTABLE_26: u32 = 0;
+
+    /// IID_ID3DXEffect by SDK version. Wine: include/d3dx9effect.h:200-206.
+    pub const IID_ID3DXEFFECT_25: [u8; 16] = [
+        0xb1, 0xcc, 0x65, 0xd1, 0xb0, 0x62, 0x33, 0x4a, 0xb3, 0xfa, 0xa9, 0x23, 0x00, 0x30, 0x5a,
+        0x11,
+    ];
+    pub const IID_ID3DXEFFECT_26: [u8; 16] = [
+        0x51, 0x76, 0xb1, 0xc7, 0x20, 0x54, 0x0e, 0x49, 0x8a, 0x7f, 0x92, 0x36, 0x75, 0xa2, 0xd6,
+        0x87,
+    ];
+    pub const IID_ID3DXEFFECT_27: [u8; 16] = [
+        0xb3, 0xb4, 0xce, 0xf6, 0x4c, 0x4e, 0xdd, 0x40, 0xb8, 0x83, 0x8d, 0x8d, 0xe5, 0xea, 0x0c,
+        0xd5,
+    ];
+    const IID_IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+    const E_NOINTERFACE: u32 = 0x8000_4002;
+
+    /// The program's ID3DXEffect: d3dx9_26's for a program that imports it, else 27's.
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            super::super::DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        let (vtable, methods) = if super::super::sdk::version(&ctx.memory) == 26 {
+            (std::ptr::addr_of_mut!(VTABLE_26), EXPORTS_26)
+        } else {
+            (std::ptr::addr_of_mut!(VTABLE), EXPORTS)
+        };
+        com::new_object(ctx, super::super::DLL, unsafe { &mut *vtable }, methods)
     }
 
     /// HRESULT (REFIID riid; void **out)
+    // Wine: dlls/d3dx9_36/effect.c d3dx_effect_QueryInterface: IUnknown and the build's own
+    // IID_ID3DXEffect; anything else E_NOINTERFACE. The other versions' IID_ID3DXEffect are
+    // refused as there; other IIDs are still answered with the effect (a "qi" fake, as before).
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
+        let own = if super::super::sdk::version(&ctx.memory) == 26 {
+            IID_ID3DXEFFECT_26
+        } else {
+            IID_ID3DXEFFECT_27
+        };
+        let iid = crate::guest::bytes(&ctx.memory, riid, 16).map(<[u8]>::to_vec);
+        if let Some(g) = &iid
+            && g != &own
+            && g != &IID_IUNKNOWN
+            && [IID_ID3DXEFFECT_25, IID_ID3DXEFFECT_26, IID_ID3DXEFFECT_27]
+                .iter()
+                .any(|i| g == i)
+        {
+            note("ID3DXEffect::QueryInterface");
+            return E_NOINTERFACE;
+        }
         crate::faked::qi_any(
             &ctx.memory,
             "d3dx9",
