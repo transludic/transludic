@@ -4,17 +4,50 @@ use crate::{Ptr, kernel32, stub};
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 
+/// The thread's last error is its TEB's LastErrorValue, as on Windows: code may read and write
+/// it there directly (Wine's own headers inline GetLastError/SetLastError that way). Builtins
+/// set it through set_last_error (no Context at hand), which keeps it here; the dllexport
+/// wrapper's end (ucsnap) copies it to the TEB (flush_last_error).
+// Wine: dlls/ntdll/error.c RtlGetLastWin32Error / RtlSetLastWin32Error (NtCurrentTeb()->LastErrorValue)
 #[win32_derive::dllexport]
-pub fn GetLastError(_ctx: &mut Context) -> u32 {
-    LAST_ERROR.with(|e| e.get())
+pub fn GetLastError(ctx: &mut Context) -> u32 {
+    flush_last_error(ctx);
+    match teb_last_error(ctx) {
+        Some(at) => {
+            let v = ctx.memory.read::<u32>(at);
+            LAST_ERROR.with(|e| e.set(v));
+            v
+        }
+        None => LAST_ERROR.with(|e| e.get()),
+    }
 }
 
 thread_local! {
     static LAST_ERROR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// set_last_error since the last flush_last_error.
+    static LAST_ERROR_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn set_last_error(code: u32) {
     LAST_ERROR.with(|e| e.set(code));
+    LAST_ERROR_DIRTY.with(|d| d.set(true));
+}
+
+/// The address of the running thread's TEB LastErrorValue (32-bit code with a TEB).
+fn teb_last_error(ctx: &Context) -> Option<u32> {
+    let fs = ctx.cpu.regs.fs_base;
+    (fs != 0 && !ctx.cpu.long_mode()).then(|| fs.wrapping_add(0x34))
+}
+
+/// Copy an error set_last_error set to the TEB (after every builtin: lib.rs ucsnap).
+#[inline(always)]
+pub fn flush_last_error(ctx: &mut Context) {
+    if LAST_ERROR_DIRTY.with(|d| d.replace(false)) {
+        if let Some(at) = teb_last_error(ctx) {
+            let v = LAST_ERROR.with(|e| e.get());
+            ctx.memory.write::<u32>(at, v);
+        }
+    }
 }
 
 /// This thread's last error (GetLastError).
@@ -34,9 +67,11 @@ pub fn io_error_code(err: &std::io::Error) -> u32 {
     }
 }
 
+// Wine: dlls/ntdll/error.c RtlSetLastWin32Error
 #[win32_derive::dllexport]
-pub fn SetLastError(_ctx: &mut Context, dwErrCode: u32) {
+pub fn SetLastError(ctx: &mut Context, dwErrCode: u32) {
     set_last_error(dwErrCode);
+    flush_last_error(ctx);
 }
 
 #[win32_derive::dllexport]
