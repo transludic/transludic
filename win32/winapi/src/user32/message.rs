@@ -897,6 +897,26 @@ fn get_main_message() -> MSG {
     }
 }
 
+/// GetMessage with a window or range filter: the first matching message, waiting for one; a
+/// WM_QUIT is taken whatever the window, when its value is in the range (win32u peek_message
+/// checks the quit flag before the queue's messages).
+fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> MSG {
+    let quit_in_range = (min == 0 && max == 0) || (min..=max).contains(&(WM::QUIT as u32));
+    loop {
+        if quit_in_range {
+            if let Some(quit) = state().message_queue.borrow_mut().quit.take() {
+                return quit;
+            }
+        }
+        if let Some(msg) = peek_message(ctx, hWnd, min, max, true) {
+            return msg;
+        }
+        // Input is looked for again at least every 10 ms meanwhile; other threads run.
+        let ms = super::misc::next_timer_in().unwrap_or(10).clamp(1, 10);
+        crate::gil::sleep(ms);
+    }
+}
+
 fn peek_message(
     ctx: &mut Context,
     hWnd: HWND,
@@ -985,8 +1005,8 @@ pub fn GetMessageW(
     ctx: &mut Context,
     lpMsg: Ptr<MSG>,
     hWnd: HWND,
-    _wMsgFilterMin: u32,
-    _wMsgFilterMax: u32,
+    wMsgFilterMin: u32,
+    wMsgFilterMax: u32,
 ) -> i32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     crate::crash::poll(ctx);
@@ -1004,7 +1024,13 @@ pub fn GetMessageW(
     }
     crate::winmm::run_timers(ctx);
     crate::idle::main_heartbeat(); // (the page's stall check: the message loop goes round)
-    let msg = get_main_message();
+    // Wine: dlls/win32u/message.c peek_message: only a message for the window (null: any; -1:
+    // thread messages) and in the range (0, 0: all) is taken; the rest wait.
+    let msg = if hWnd.is_null() && wMsgFilterMin == 0 && wMsgFilterMax == 0 {
+        get_main_message()
+    } else {
+        get_filtered_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax)
+    };
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {
         // Wine: dlls/win32u/message.c NtUserGetMessage stores the WM_QUIT message too (its
@@ -1013,14 +1039,6 @@ pub fn GetMessageW(
         return 0;
     }
 
-    if hWnd.is_null() {
-    } else if hWnd.is_invalid() {
-        // TODO: only null hwnd messages
-        assert!(msg.hwnd.is_null());
-    } else {
-        // TODO: only matching messages
-        assert_eq!(msg.hwnd, hWnd);
-    }
     note_consumed(&msg);
     let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
 
