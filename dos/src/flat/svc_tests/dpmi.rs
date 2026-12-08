@@ -440,30 +440,40 @@ fn int31_0600_0604_paging() {
 
 /// 0800h physical address mapping (BX:CX physical, SI:DI size -> BX:CX linear): the first
 /// megabyte maps to itself; the VBE framebuffer's physical address to where it is in guest
-/// memory; an address with no device is refused (CF, 8021h). 0801h free: accepted.
+/// memory; an address with no device maps to memory reading FFh (an empty bus), the same
+/// range again to the same place, a part of it inside it. 0801h free: accepted.
 #[test]
 fn int31_0800_0801_physical_mapping() {
     run(|| {
         let mut c = ctx();
-        c.cpu.regs.set_bx(0x000a);
-        c.cpu.regs.set_cx(0x0000);
-        c.cpu.regs.set_si(0x0001);
-        c.cpu.regs.set_di(0x0000);
-        call(&mut c, 0x0800);
-        assert!(!cf(&c));
-        assert_eq!((c.cpu.regs.get_bx(), c.cpu.regs.get_cx()), (0x000a, 0x0000));
+        let map = |c: &mut Context, phys: u32, size: u32| -> Option<u32> {
+            c.cpu.regs.set_bx((phys >> 16) as u16);
+            c.cpu.regs.set_cx(phys as u16);
+            c.cpu.regs.set_si((size >> 16) as u16);
+            c.cpu.regs.set_di(size as u16);
+            call(c, 0x0800);
+            (!cf(c)).then(|| (c.cpu.regs.get_bx() as u32) << 16 | c.cpu.regs.get_cx() as u32)
+        };
+        assert_eq!(map(&mut c, 0xa0000, 0x10000), Some(0xa0000));
         let phys = crate::flat::vga::LFB_PHYS;
-        c.cpu.regs.set_bx((phys >> 16) as u16);
-        c.cpu.regs.set_cx(phys as u16);
-        call(&mut c, 0x0800);
-        assert!(!cf(&c));
-        let lin = (c.cpu.regs.get_bx() as u32) << 16 | c.cpu.regs.get_cx() as u32;
-        assert_eq!(lin, crate::flat::vga::LFB_BASE);
-        c.cpu.regs.set_bx(0x1000);
-        c.cpu.regs.set_cx(0x0000);
-        call(&mut c, 0x0800);
-        assert!(cf(&c));
-        assert_eq!(c.cpu.regs.get_ax(), 0x8021);
+        assert_eq!(map(&mut c, phys, 0x1000), Some(crate::flat::vga::LFB_BASE));
+        let lin = map(&mut c, 0xfebf_0000, 0x2000).expect("an absent device maps");
+        assert!(lin >= 0x10_0000 && (lin as usize) + 0x2000 <= MEM);
+        assert!(
+            c.memory.bytes[lin as usize..][..0x2000]
+                .iter()
+                .all(|&b| b == 0xff)
+        );
+        assert_eq!(
+            map(&mut c, 0xfebf_0000, 0x2000),
+            Some(lin),
+            "the same range again"
+        );
+        assert_eq!(
+            map(&mut c, 0xfebf_1000, 0x100),
+            Some(lin + 0x1000),
+            "a part of it"
+        );
         call(&mut c, 0x0801);
         assert!(!cf(&c));
     });

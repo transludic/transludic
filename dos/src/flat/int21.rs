@@ -151,6 +151,25 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ctx.cpu.regs.set_bx(0);
             ctx.cpu.regs.set_cx(0);
         }
+        // The switch character (RBIL INT 21/AX=3700h-3703h, DOS 2-4): 00h get it -> DL, 01h
+        // set it from DL; 02h the device prefix flag -> DL (nonzero: /DEV/ not needed), 03h set
+        // (accepted, the prefix is never needed); AL = 00h. Another AL: FFh, unsupported.
+        0x37 => match al {
+            0x00 => {
+                ctx.cpu.regs.set_dl(state().switchar);
+                ctx.cpu.regs.set_al(0);
+            }
+            0x01 => {
+                state().switchar = ctx.cpu.regs.get_dl();
+                ctx.cpu.regs.set_al(0);
+            }
+            0x02 => {
+                ctx.cpu.regs.set_dl(0xff);
+                ctx.cpu.regs.set_al(0);
+            }
+            0x03 => ctx.cpu.regs.set_al(0),
+            _ => ctx.cpu.regs.set_al(0xff),
+        },
         // Get interrupt vector al -> es:ebx.
         0x35 => {
             let (sel, ofs) = state().pm_vectors[al as usize];

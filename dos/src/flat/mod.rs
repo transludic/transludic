@@ -98,6 +98,12 @@ pub struct State {
     /// DPMI 0303h's real-mode callbacks: (procedure selector, offset, call structure
     /// selector, offset).
     pub callbacks: [Option<(u16, u32, u16, u32)>; dpmi::CALLBACKS],
+    /// DPMI 0800h's mappings of physical addresses with no device: (physical, size, linear).
+    pub phys_maps: Vec<(u32, u32, u32)>,
+    /// int 1Ah 01h: the tick count set, as an offset from the clock's (ticks).
+    pub tick_adjust: i64,
+    /// int 21h 3701h: the switch character.
+    pub switchar: u8,
 }
 
 impl State {
@@ -129,6 +135,9 @@ impl State {
             in_irq: false,
             exit_code: None,
             callbacks: [None; dpmi::CALLBACKS],
+            phys_maps: Vec::new(),
+            tick_adjust: 0,
+            switchar: b'/',
         }
     }
 }
@@ -173,12 +182,21 @@ fn set_cf(ctx: &mut Context, on: bool) {
     ctx.cpu.flags.set(Flags::CF, on);
 }
 
+/// The real-mode address vector `n` starts at (an iret of its own; setup_real_mode).
+pub fn bios_vector(n: u8) -> (u16, u16) {
+    (0xf000, 0xfe00 + n as u16)
+}
+
 /// THESEUS_CMDLINE: the program's command line arguments (after its name) for the PSP.
 fn setup_real_mode(memory: &mut Memory, args: &str, exe_path: &str) {
-    // The IVT points every real-mode vector at an iret in the BIOS area.
+    // The IVT points each real-mode vector at an iret of its own in the BIOS area (F000:FE00h
+    // + n): no real-mode code runs, but DPMI 0301h/0302h calls to these addresses run the
+    // vector's service (dpmi.rs real_mode_call). F000:FF53h is the BIOS's dummy iret.
     for n in 0..256u32 {
-        memory.write::<u16>(n * 4, 0xff53 + 0); // offset of the iret
-        memory.write::<u16>(n * 4 + 2, 0xf000);
+        let (seg, ofs) = bios_vector(n as u8);
+        memory.write::<u16>(n * 4, ofs);
+        memory.write::<u16>(n * 4 + 2, seg);
+        memory.write::<u8>(seg as u32 * 16 + ofs as u32, 0xcf); // iret
     }
     memory.write::<u8>(0xfff53, 0xcf); // iret
     // BIOS data area.
@@ -188,6 +206,22 @@ fn setup_real_mode(memory: &mut Memory, args: &str, exe_path: &str) {
     memory.write::<u16>(0x44a, 80); // columns
     memory.write::<u16>(0x463, 0x3d4); // CRTC port
     memory.write::<u8>(0x484, 24); // rows - 1
+    // No serial or parallel ports (0400h-0407h COM1-4, 0408h-040Dh LPT1-3: 0 = absent).
+    for a in (0x400..0x40e).step_by(2) {
+        memory.write::<u16>(a, 0);
+    }
+    // The keyboard buffer: empty (head = tail), at 001Eh-003Eh (0480h/0482h its bounds).
+    memory.write::<u16>(0x41a, 0x1e);
+    memory.write::<u16>(0x41c, 0x1e);
+    memory.write::<u16>(0x480, 0x1e);
+    memory.write::<u16>(0x482, 0x3e);
+    // Text mode 03h's page: 4000 bytes, page 0 at offset 0; 16-line characters; EGA/VGA
+    // info (0487h: 60h, 256 KB, the VGA active).
+    memory.write::<u16>(0x44c, 4000);
+    memory.write::<u16>(0x44e, 0);
+    memory.write::<u8>(0x462, 0);
+    memory.write::<u16>(0x485, 16);
+    memory.write::<u8>(0x487, 0x60);
     // The PSP: int 20h, top of memory, environment selector, command tail.
     memory.write::<u16>(PSP, 0x20cd);
     memory.write::<u16>(PSP + 2, 0x9fff);
@@ -513,6 +547,20 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool) {
         ctx.cpu.regs.es = saved_regs.es;
     }
     runtime::dos::set_if(saved_if);
+}
+
+/// Call a protected-mode far procedure (it returns with retf) with the registers as they are,
+/// on the program's stack, ds/es the flat data selector (a driver's callback: the mouse
+/// event handler). The caller saves and restores what it must.
+pub fn call_far(ctx: &mut Context, proc_: u32) {
+    let saved_ds_es = (ctx.cpu.regs.ds, ctx.cpu.regs.es);
+    let esp = ctx.cpu.regs.esp;
+    ctx.push32(SEL_CODE as u32);
+    ctx.push32(runtime::RETURN_FROM_X86_ADDR32);
+    ctx.cpu.regs.ds = SEL_DATA;
+    ctx.cpu.regs.es = SEL_DATA;
+    ctx.cpu_loop(Cont(Context::enter_func, proc_), esp);
+    (ctx.cpu.regs.ds, ctx.cpu.regs.es) = saved_ds_es;
 }
 
 /// Runtime interrupts (runtime::interrupt): the ticker found the next timer tick due.

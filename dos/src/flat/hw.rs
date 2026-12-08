@@ -419,6 +419,26 @@ impl Hardware {
         )
     }
 
+    /// The PC speaker's tone (Hz), if it sounds one: port 61h's gate (bit 0) and speaker data
+    /// enable (bit 1) on, with timer channel 2 in a periodic mode (2 or 3) driving it. With the
+    /// gate off and bit 1 toggled by the program (sampled speech through the speaker) nothing
+    /// is played (logged).
+    pub fn speaker_tone(&self) -> Option<u32> {
+        match self.port61 & 3 {
+            3 if matches!(self.pit.ch2.mode, 2 | 3) => {
+                Some((PIT_HZ / self.pit.ch2_divisor as u64) as u32)
+            }
+            3 => None,
+            2 => {
+                super::info_once(
+                    "PC speaker driven directly (port 61h bit 1, gate off): not played".into(),
+                );
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// When the timer's next interrupt is due (host ns), if the program takes it.
     pub fn next_tick_ns(&self) -> Option<u64> {
         (!self.pic.masked(0)).then(|| self.pit.next_due_ns())
@@ -492,6 +512,35 @@ impl Hardware {
         let more = !self.kbd_busy() && !self.kbd_queue.is_empty();
         if self.kbd_full || more { 0x15 } else { 0x14 }
     }
+}
+
+/// Ports of devices this machine doesn't have, which programs probe for: the monochrome
+/// adapter (3B4h/3B5h CRTC, 3B8h mode, 3BFh Hercules config), SVGA chipsets' extensions
+/// (3CDh Tseng segment select, 3D6h/3D7h and 3DEh/3DFh Paradise/Oak/Trident, 1CEh/1CFh ATI,
+/// 46E8h, 103h), the 8514/A and S3 (42ECh, 42EDh, 52ECh) and the PC's Super I/O or POST ports
+/// (14h, 4Eh-56h).
+fn absent(port: u16) -> bool {
+    matches!(
+        port,
+        0x14 | 0x4e
+            ..=0x56
+                | 0x103
+                | 0x1ce
+                | 0x1cf
+                | 0x3b4
+                | 0x3b5
+                | 0x3b8
+                | 0x3bf
+                | 0x3cd
+                | 0x3d6
+                | 0x3d7
+                | 0x3de
+                | 0x3df
+                | 0x42ec
+                | 0x42ed
+                | 0x46e8
+                | 0x52ec
+    )
 }
 
 fn cmos(index: u8) -> u8 {
@@ -627,6 +676,13 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
         0x201 => 0xff,
         // MPU-401, GUS and others: nothing there.
         0x330 | 0x331 => 0xff,
+        // Devices this machine (a plain VGA, no monochrome adapter, no SVGA chipset or 8514,
+        // no Super I/O) doesn't have, which programs probe: an empty bus reads FFh.
+        p if absent(p) => {
+            drop(st);
+            super::info_once(format!("in {p:04x}h: no device there (reads FFh)"));
+            return 0xff;
+        }
         _ => {
             drop(st);
             todo_once(format!("in {port:04x}h"));
@@ -654,6 +710,8 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
             st.hw.pit.out(port, v);
             let hw = &st.hw;
             update_ticker(hw);
+            let tone = st.hw.speaker_tone();
+            st.sb.speaker = tone;
         }
         0x60 | 0x64 => {} // keyboard LEDs and commands
         // Port B: channel 2's gate (bit 0; rising, it restarts the count) and the speaker.
@@ -661,10 +719,9 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
             if v & 1 != 0 && st.hw.port61 & 1 == 0 {
                 st.hw.pit.ch2_start = pit_now();
             }
-            if v & 3 == 3 {
-                todo_once("PC speaker (port 61h bits 0-1 on): not emulated, silent".into());
-            }
             st.hw.port61 = v & 0x0f;
+            let tone = st.hw.speaker_tone();
+            st.sb.speaker = tone;
         }
         0x70 => st.hw.cmos_index = v,
         0x71 => {}
@@ -697,6 +754,14 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
             st.vga.crtc[i] = v;
         }
         0x201 | 0x330 | 0x331 | 0x378 => {}
+        // Clear the FPU's busy latch (386/486 with an external coprocessor): nothing to do.
+        0xf0 => {}
+        // The read-only miscellaneous output port (3CCh): writes go nowhere on a VGA.
+        0x3cc => {}
+        p if absent(p) => {
+            drop(st);
+            super::info_once(format!("out {p:04x}h: no device there (ignored)"));
+        }
         _ => {
             drop(st);
             todo_once(format!("out {port:04x}h"));
@@ -813,22 +878,30 @@ pub fn poll_host(ctx: &mut Context) {
             _ => {}
         }
     }
-    let st = &mut *st;
-    st.vga.present(&ctx.memory, now, false);
-    #[cfg(not(target_family = "wasm"))]
-    if let Some(first) = trace_mem(&ctx.memory, st.vga.frames) {
-        trace_shot(&st.vga, &ctx.memory, first, st.vga.frames);
+    {
+        let st = &mut *st;
+        st.vga.sync_window(&mut ctx.memory);
+        let cursor = st.mouse.cursor();
+        st.vga.present(&ctx.memory, now, false, cursor);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(first) = trace_mem(&ctx.memory, st.vga.frames) {
+            trace_shot(&st.vga, &ctx.memory, first, st.vga.frames);
+        }
+        let ticks = st.hw.pit.delivered;
+        st.sb.pump(&ctx.memory, ticks);
     }
-    let ticks = st.hw.pit.delivered;
-    st.sb.pump(&ctx.memory, ticks);
+    drop(st);
     stats::log(now);
+    bios::mouse_events(ctx);
 }
 
 /// The program finished a frame (pace.rs): present it now (and trace it).
 pub fn present_frame(ctx: &mut Context, now: u32) {
     let mut st = state();
     let st = &mut *st;
-    st.vga.frame_done(&ctx.memory, now);
+    st.vga.sync_window(&mut ctx.memory);
+    let cursor = st.mouse.cursor();
+    st.vga.frame_done(&ctx.memory, now, cursor);
     #[cfg(not(target_family = "wasm"))]
     if let Some(first) = trace_mem(&ctx.memory, st.vga.frames) {
         trace_shot(&st.vga, &ctx.memory, first, st.vga.frames);

@@ -33,6 +33,10 @@ pub struct Vesa {
     pub height: u32,
     /// The display start (4F07h), bytes into the framebuffer.
     pub start: u32,
+    /// Banked access (set without 4F02h's bit 14): window A at A0000h shows 64 KB of the
+    /// framebuffer from `bank` * 64 KB (4F05h).
+    pub banked: bool,
+    pub bank: u32,
 }
 
 pub struct Vga {
@@ -167,6 +171,31 @@ impl Vga {
         runtime::dos::watch_frame_copies(LFB_BASE, vesa.width * vesa.height / 4);
     }
 
+    /// Banked VBE modes: the framebuffer is LFB_BASE.., and window A (A0000h-AFFFFh) holds a
+    /// copy of the bank it shows. Write the window back into the framebuffer (before the frame
+    /// is shown, and before the bank changes).
+    pub fn sync_window(&mut self, memory: &mut Memory) {
+        if let Some(v) = self.vesa.filter(|v| v.banked) {
+            let at = (LFB_BASE + v.bank * 0x10000) as usize;
+            memory.bytes.copy_within(0xa0000..0xb0000, at);
+        }
+    }
+
+    /// 4F05h: show bank `bank` (64 KB units) in window A; false if it's past the framebuffer
+    /// or no banked mode is set.
+    pub fn set_bank(&mut self, bank: u32, memory: &mut Memory) -> bool {
+        match self.vesa {
+            Some(v) if v.banked && bank < VRAM / 0x10000 => {
+                self.sync_window(memory);
+                let from = (LFB_BASE + bank * 0x10000) as usize;
+                memory.bytes.copy_within(from..from + 0x10000, 0xa0000);
+                self.vesa = Some(Vesa { bank, ..v });
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn set_dac(&mut self, index: u8, rgb: [u8; 3]) {
         self.dac[index as usize] = rgb.map(|c| c & 63);
         self.palette_dirty = true;
@@ -268,7 +297,13 @@ impl Vga {
 
     /// Show the frame in the VGA window, at most 70 times a second (`force`: now). Periodic
     /// (poll_host) unless `force`; see frame_done.
-    pub fn present(&mut self, memory: &Memory, now: u32, force: bool) {
+    pub fn present(
+        &mut self,
+        memory: &Memory,
+        now: u32,
+        force: bool,
+        cursor: Option<((i32, i32), super::bios::CursorShape)>,
+    ) {
         if self.mode != 0x13 && self.vesa.is_none() {
             return;
         }
@@ -306,7 +341,15 @@ impl Vga {
             }
         };
         self.last_present = now;
-        let pixels = &memory.bytes[base..][..(width * height) as usize];
+        let mut pixels = &memory.bytes[base..][..(width * height) as usize];
+        // The mouse cursor (int 33h), over the frame in mode 13h.
+        let with_cursor;
+        if let (Some((at, shape)), None) = (cursor, self.vesa) {
+            let mut buf = pixels.to_vec();
+            draw_cursor(&mut buf, width, height, at, &shape);
+            with_cursor = buf;
+            pixels = &with_cursor;
+        }
         let palette = self.palette();
         self.palette_dirty = false;
         if super::pace::on() {
@@ -330,9 +373,42 @@ impl Vga {
     }
 
     /// The program finished a frame (pace.rs): show it now.
-    pub fn frame_done(&mut self, memory: &Memory, now: u32) {
+    pub fn frame_done(
+        &mut self,
+        memory: &Memory,
+        now: u32,
+        cursor: Option<((i32, i32), super::bios::CursorShape)>,
+    ) {
         self.frame_done_at = Some(now);
-        self.present(memory, now, true);
+        self.present(memory, now, true, cursor);
+    }
+}
+
+/// Draw the mouse cursor over a frame (`width` x `height`, a byte a pixel) with its top-left
+/// at `at`, as the mouse driver does in mode 13h: where a screen mask bit is 0 the pixel is
+/// ANDed to 0, where a cursor mask bit is 1 it is XORed with 0Fh (white).
+pub fn draw_cursor(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    at: (i32, i32),
+    shape: &super::bios::CursorShape,
+) {
+    for row in 0..16 {
+        for col in 0..16 {
+            let (x, y) = (at.0 + col, at.1 + row);
+            if !(0..width as i32).contains(&x) || !(0..height as i32).contains(&y) {
+                continue;
+            }
+            let bit = 0x8000u16 >> col;
+            let p = &mut buf[(y as u32 * width + x as u32) as usize];
+            if shape.screen[row as usize] & bit == 0 {
+                *p = 0;
+            }
+            if shape.cursor[row as usize] & bit != 0 {
+                *p ^= 0x0f;
+            }
+        }
     }
 }
 

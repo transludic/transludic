@@ -31,6 +31,14 @@ pub fn int10_real(ctx: &mut Context, real: Option<&Real>) {
             // The BIOS data area: the mode and its text columns.
             ctx.memory.write::<u8>(0x449, mode);
             ctx.memory.write::<u16>(0x44a, columns(mode) as u16);
+            // The page's size, page 0, and the character height (8 in mode 13h).
+            let graphics = mode == 0x13;
+            ctx.memory
+                .write::<u16>(0x44c, if graphics { 0xfa00 } else { 4000 });
+            ctx.memory.write::<u16>(0x44e, 0);
+            ctx.memory.write::<u8>(0x462, 0);
+            ctx.memory
+                .write::<u16>(0x485, if graphics { 8 } else { 16 });
         }
         // Cursor shape, position: text mode only.
         0x01 | 0x02 => {}
@@ -139,10 +147,13 @@ fn columns(mode: u8) -> u8 {
 
 /// Where the VBE info's strings and mode list are (real-mode memory, in the video BIOS's area).
 const VBE_ROM: u32 = 0xc0000;
+/// The VBE window function (4F01h's WinFuncPtr): a far return in the video BIOS, which DPMI
+/// 0301h calls run as 4F05h (dpmi.rs real_mode_call).
+pub const VBE_WINDOW_FN: (u16, u16) = (0xc000, 0x0100);
 
 /// int 10h 4Fxx, function `al`; `buf` the linear address of es:di.
 fn vbe(ctx: &mut Context, al: u8, buf: u32) {
-    use super::vga::{LFB_PHYS, VESA_MODES, VRAM, Vesa};
+    use super::vga::{LFB_BASE, LFB_PHYS, VESA_MODES, VRAM, Vesa};
     if !super::vga::vesa_available() {
         todo_once("int 10h 4Fh (VESA): no room for a framebuffer in guest memory".into());
         ctx.cpu.regs.set_ax(0x014f);
@@ -199,6 +210,9 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
                 m.write::<u8>(buf + 0x1d, (VRAM / (w * h)).min(64) as u8 - 1); // image pages - 1
                 m.write::<u8>(buf + 0x1e, 1);
                 m.write::<u32>(buf + 0x28, LFB_PHYS);
+                let (seg, ofs) = VBE_WINDOW_FN;
+                m.write::<u8>(seg as u32 * 16 + ofs as u32, 0xcb); // retf
+                m.write::<u32>(buf + 0x0c, (seg as u32) << 16 | ofs as u32);
                 true
             }
             None => false,
@@ -212,19 +226,23 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
                     .set_mode(bx as u8 & 0x7f, bx & 0x8000 == 0, &mut ctx.memory);
                 true
             } else if let Some((mode, width, height)) = mode_of(bx) {
-                if bx & 0x4000 == 0 {
-                    todo_once(
-                        "VBE banked (windowed) access: only the linear framebuffer is emulated"
-                            .into(),
-                    );
-                }
+                // Without bit 14: banked, through window A (4F05h).
                 let v = Vesa {
                     mode,
                     width,
                     height,
                     start: 0,
+                    banked: bx & 0x4000 == 0,
+                    bank: 0,
                 };
-                state().vga.set_vesa(v, bx & 0x8000 == 0, &mut ctx.memory);
+                let mut st = state();
+                st.vga.set_vesa(v, bx & 0x8000 == 0, &mut ctx.memory);
+                if v.banked {
+                    // Window A shows bank 0.
+                    ctx.memory
+                        .bytes
+                        .copy_within(LFB_BASE as usize..LFB_BASE as usize + 0x10000, 0xa0000);
+                }
                 true
             } else {
                 false
@@ -232,10 +250,33 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
         }
         0x03 => {
             let st = state();
-            let mode = st.vga.vesa.map_or(st.vga.mode as u16, |v| v.mode | 0x4000);
+            let mode = st.vga.vesa.map_or(st.vga.mode as u16, |v| {
+                v.mode | if v.banked { 0 } else { 0x4000 }
+            });
             drop(st);
             ctx.cpu.regs.set_bx(mode);
             true
+        }
+        // Display window control (4F05h): BH 00h set window BL (only A, 0) to DX (64 KB
+        // units), 01h get it -> DX.
+        0x05 => {
+            let (bh, bl) = (ctx.cpu.regs.get_bh(), ctx.cpu.regs.get_bl());
+            if bl != 0 {
+                false
+            } else if bh == 0 {
+                let bank = ctx.cpu.regs.get_dx() as u32;
+                state().vga.set_bank(bank, &mut ctx.memory)
+            } else if bh == 1 {
+                match state().vga.vesa.filter(|v| v.banked) {
+                    Some(v) => {
+                        ctx.cpu.regs.set_dx(v.bank as u16);
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            }
         }
         // Logical scan line length: fixed at the mode's width.
         0x06 => match state().vga.vesa {
@@ -460,14 +501,22 @@ fn clock() -> (u64, u32) {
 pub fn int1a(ctx: &mut Context) {
     let ah = ctx.cpu.regs.get_ah();
     match ah {
-        // Ticks since midnight.
+        // Ticks since midnight (CX:DX; AL nonzero if midnight passed since the last read:
+        // never here).
         0x00 => {
-            let (h, m, s, cs) = time();
-            let secs = h as f64 * 3600.0 + m as f64 * 60.0 + s as f64 + cs as f64 / 100.0;
-            let ticks = (secs * 18.2065) as u32;
+            let adjust = state().tick_adjust;
+            let ticks = (clock_ticks() as i64 + adjust).rem_euclid(TICKS_PER_DAY as i64) as u32;
             ctx.cpu.regs.set_cx((ticks >> 16) as u16);
             ctx.cpu.regs.set_dx(ticks as u16);
             ctx.cpu.regs.set_al(0);
+        }
+        // Set the tick count to CX:DX (RBIL INT 1A/AH=01h): 00h counts on from it; the BIOS
+        // data area's count (006Ch) too.
+        0x01 => {
+            let set = (ctx.cpu.regs.get_cx() as u32) << 16 | ctx.cpu.regs.get_dx() as u32;
+            state().tick_adjust = set as i64 - clock_ticks() as i64;
+            ctx.memory.write::<u32>(0x46c, set);
+            ctx.memory.write::<u8>(0x470, 0);
         }
         // RTC time and date, BCD.
         0x02 => {
@@ -489,11 +538,43 @@ pub fn int1a(ctx: &mut Context) {
     }
 }
 
+/// Timer ticks in a day (the BIOS's count wraps at 1800B0h).
+const TICKS_PER_DAY: u32 = 0x1800b0;
+
+/// The host's local time of day in BIOS timer ticks (18.2065 a second).
+fn clock_ticks() -> u32 {
+    let (h, m, s, cs) = time();
+    let secs = h as f64 * 3600.0 + m as f64 * 60.0 + s as f64 + cs as f64 / 100.0;
+    (secs * 18.2065) as u32
+}
+
 fn bcd(v: u8) -> u8 {
     ((v / 10) << 4) | (v % 10)
 }
 
-/// The mouse driver's state.
+/// The default graphics cursor: an arrow, its screen mask (ANDed) and cursor mask (XORed),
+/// a row per word, bit 15 the leftmost pixel; the hot spot at its tip (0, 0).
+const ARROW: ([u16; 16], [u16; 16]) = (
+    [
+        0x3fff, 0x1fff, 0x0fff, 0x07ff, 0x03ff, 0x01ff, 0x00ff, 0x007f, 0x003f, 0x001f, 0x01ff,
+        0x10ff, 0x30ff, 0xf87f, 0xf87f, 0xfc7f,
+    ],
+    [
+        0x0000, 0x4000, 0x6000, 0x7000, 0x7800, 0x7c00, 0x7e00, 0x7f00, 0x7f80, 0x7c00, 0x6c00,
+        0x4600, 0x0600, 0x0300, 0x0300, 0x0000,
+    ],
+);
+
+/// The graphics cursor's shape (int 33h 0009h): screen mask, cursor mask, hot spot.
+#[derive(Clone, Copy)]
+pub struct CursorShape {
+    pub screen: [u16; 16],
+    pub cursor: [u16; 16],
+    pub hot: (i16, i16),
+}
+
+/// The mouse driver's state. References: RBIL INT 33 (the Microsoft Mouse driver's
+/// functions).
 pub struct Mouse {
     pub x: i32,
     pub y: i32,
@@ -505,6 +586,23 @@ pub struct Mouse {
     /// Presses and releases per button since the last query: (count, x, y).
     pub presses: [(u16, i32, i32); 3],
     pub releases: [(u16, i32, i32); 3],
+    /// The cursor flag: shown when 0; 0001h increments it (to 0 at most), 0002h decrements
+    /// it; -1 after a reset.
+    pub cursor_flag: i32,
+    pub shape: CursorShape,
+    /// The event handler (000Ch): its call mask and selector:offset (protected mode, DOS/4GW).
+    pub handler: Option<(u16, u16, u32)>,
+    /// Events since the handler was last called (the call mask's bits).
+    pub events: u16,
+    /// Mickeys per 8 pixels, horizontal and vertical (000Fh; 8 and 16 after a reset).
+    pub ratio: (i32, i32),
+    /// Sensitivity (001Ah): horizontal, vertical (1-100, 50 normal), double-speed threshold.
+    pub sensitivity: (u16, u16, u16),
+    /// The double-speed threshold in mickeys a second (0013h; 64 after a reset).
+    pub threshold: u32,
+    /// Fractions of a pixel carried between motions, and the host time (ms) of the last one.
+    frac: (f32, f32),
+    last_ms: Option<u32>,
 }
 
 impl Default for Mouse {
@@ -518,16 +616,55 @@ impl Default for Mouse {
             range_y: (0, 199),
             presses: Default::default(),
             releases: Default::default(),
+            cursor_flag: -1,
+            shape: CursorShape {
+                screen: ARROW.0,
+                cursor: ARROW.1,
+                hot: (0, 0),
+            },
+            handler: None,
+            events: 0,
+            ratio: (8, 16),
+            sensitivity: (50, 50, 50),
+            threshold: 64,
+            frac: (0.0, 0.0),
+            last_ms: None,
         }
     }
 }
 
 impl Mouse {
-    pub fn motion(&mut self, dx: i32, dy: i32) {
+    /// The host's motion, in mickeys (`now`: host ms). The mickey counters count it as it is;
+    /// the pointer moves by it scaled: by the mickey/pixel ratios relative to their defaults
+    /// (the host's motion is already in screen units: at the defaults a mickey is a pixel of
+    /// the driver's 640x200 space, as before), by the sensitivity (50 = 1x), and doubled while
+    /// the speed is above the double-speed threshold.
+    pub fn motion_at(&mut self, dx: i32, dy: i32, now: u32) {
         self.mickeys.0 += dx;
         self.mickeys.1 += dy;
-        self.x = (self.x + dx).clamp(self.range_x.0, self.range_x.1);
-        self.y = (self.y + dy).clamp(self.range_y.0, self.range_y.1);
+        let dt = self
+            .last_ms
+            .map_or(u32::MAX, |t| now.wrapping_sub(t))
+            .max(1);
+        self.last_ms = Some(now);
+        let speed = ((dx.abs().max(dy.abs()) as u64) * 1000 / dt as u64) as u32;
+        let double = if speed > self.threshold { 2.0 } else { 1.0 };
+        let sx = 8.0 / self.ratio.0 as f32 * self.sensitivity.0 as f32 / 50.0 * double;
+        let sy = 16.0 / self.ratio.1 as f32 * self.sensitivity.1 as f32 / 50.0 * double;
+        let fx = self.frac.0 + dx as f32 * sx;
+        let fy = self.frac.1 + dy as f32 * sy;
+        let (px, py) = (fx.trunc() as i32, fy.trunc() as i32);
+        self.frac = (fx - px as f32, fy - py as f32);
+        let (ox, oy) = (self.x, self.y);
+        self.x = (self.x + px).clamp(self.range_x.0, self.range_x.1);
+        self.y = (self.y + py).clamp(self.range_y.0, self.range_y.1);
+        if (self.x, self.y) != (ox, oy) || dx != 0 || dy != 0 {
+            self.events |= 1;
+        }
+    }
+
+    pub fn motion(&mut self, dx: i32, dy: i32) {
+        self.motion_at(dx, dy, host::host().time())
     }
 
     /// int 33h 07h/08h: the range of x (or y), the bounds in either order; the pointer moves
@@ -554,7 +691,57 @@ impl Mouse {
             let r = &mut self.releases[index];
             *r = (r.0.wrapping_add(1), self.x, self.y);
         }
+        // Event bits: 1/2 left pressed/released, 3/4 right, 5/6 middle.
+        self.events |= 1 << (1 + index * 2 + if down { 0 } else { 1 });
     }
+
+    /// The cursor to draw over the frame, if shown: its top-left pixel in a 320-pixel mode
+    /// (the driver's x is in 640ths) and its shape.
+    pub fn cursor(&self) -> Option<((i32, i32), CursorShape)> {
+        (self.cursor_flag >= 0).then(|| {
+            (
+                (
+                    self.x / 2 - self.shape.hot.0 as i32,
+                    self.y - self.shape.hot.1 as i32,
+                ),
+                self.shape,
+            )
+        })
+    }
+}
+
+/// Call the program's mouse event handler (000Ch) if events it asked for happened: a far
+/// call (it returns with retf) with AX = the events, BX the buttons, CX/DX the position, SI/DI
+/// the motion counters (RBIL INT 33/AX=000Ch). Not again while one runs.
+pub fn mouse_events(ctx: &mut Context) {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let call = {
+        let mut st = state();
+        let m = &mut st.mouse;
+        let Some((mask, _sel, ofs)) = m.handler else {
+            m.events = 0;
+            return;
+        };
+        let events = std::mem::take(&mut m.events) & mask;
+        (events != 0).then(|| (events, m.buttons, m.x, m.y, m.mickeys, ofs))
+    };
+    let Some((events, buttons, x, y, mickeys, ofs)) = call else {
+        return;
+    };
+    if RUNNING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let saved = (ctx.cpu.regs, ctx.cpu.flags);
+    let r = &mut ctx.cpu.regs;
+    r.eax = events as u32;
+    r.ebx = buttons as u32;
+    r.ecx = x as u32 & 0xffff;
+    r.edx = y as u32 & 0xffff;
+    r.esi = mickeys.0 as u32 & 0xffff;
+    r.edi = mickeys.1 as u32 & 0xffff;
+    super::call_far(ctx, ofs);
+    (ctx.cpu.regs, ctx.cpu.flags) = saved;
+    RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn int33(ctx: &mut Context) {
@@ -564,21 +751,19 @@ pub fn int33(ctx: &mut Context) {
     let mut st = state();
     let m = &mut st.mouse;
     match ax {
-        // Reset: installed, 3 buttons.
+        // Reset (0000h hardware and software, 0021h software): installed (AX FFFFh), 3
+        // buttons; the cursor hidden, centred, the arrow; no handler; default ratios.
         0x0000 | 0x0021 => {
             *m = Mouse::default();
             ctx.cpu.regs.set_ax(0xffff);
             ctx.cpu.regs.set_bx(3);
         }
-        // Show the cursor, call an event handler, mickey/pixel ratio, double-speed threshold,
-        // sensitivity: not emulated (no cursor is drawn, no handler called, motion is the
-        // host's), logged.
-        0x0001 | 0x000c | 0x000f | 0x0013 | 0x001a => {
-            drop(st);
-            todo_once(format!("int 33h {ax:04x}h (not emulated)"));
-        }
-        // Hide the cursor: none is drawn.
-        0x0002 => {}
+        // Show the cursor: the flag counts up to 0, where it shows (drawn over the frame as it
+        // is presented, not into video memory: a difference from the real driver, which
+        // saves and restores what it covers).
+        0x0001 => m.cursor_flag = (m.cursor_flag + 1).min(0),
+        // Hide it.
+        0x0002 => m.cursor_flag -= 1,
         0x0003 => {
             ctx.cpu.regs.set_bx(m.buttons);
             ctx.cpu.regs.set_cx(m.x as u16);
@@ -608,25 +793,68 @@ pub fn int33(ctx: &mut Context) {
             );
             m.set_range(ax == 8, a, b);
         }
+        // The graphics cursor (0009h): BX/CX the hot spot, ES:EDX 16 words of screen mask then
+        // 16 of cursor mask.
+        0x0009 => {
+            let at = ctx.seg_base(0).wrapping_add(ctx.cpu.regs.edx);
+            let word = |i: u32| ctx.memory.read::<u16>(at + i * 2);
+            m.shape = CursorShape {
+                screen: std::array::from_fn(|i| word(i as u32)),
+                cursor: std::array::from_fn(|i| word(16 + i as u32)),
+                hot: (ctx.cpu.regs.get_bx() as i16, ctx.cpu.regs.get_cx() as i16),
+            };
+        }
         // Motion counters since the last call.
         0x000b => {
             let (dx, dy) = std::mem::take(&mut m.mickeys);
             ctx.cpu.regs.set_cx(dx.clamp(-32768, 32767) as u16);
             ctx.cpu.regs.set_dx(dy.clamp(-32768, 32767) as u16);
         }
-        // Cursor shapes, light pen emulation, the exclusion area, the display page: they only
-        // change how the cursor would be drawn, and none is.
-        0x0009 | 0x000a | 0x000d | 0x000e | 0x0010 | 0x001d => {}
+        // The event handler (000Ch): CX the call mask, ES:EDX the handler (DOS/4GW: a
+        // protected-mode far procedure); a mask of 0 disables it. Called from the host poll
+        // (mouse_events).
+        0x000c => {
+            let mask = ctx.cpu.regs.get_cx();
+            m.handler = (mask != 0).then(|| (mask, ctx.get_sreg(0), ctx.cpu.regs.edx));
+            m.events = 0;
+        }
+        // Mickey/pixel ratio (000Fh): CX horizontal, DX vertical mickeys per 8 pixels.
+        0x000f => {
+            m.ratio = (
+                (ctx.cpu.regs.get_cx() as i32).max(1),
+                (ctx.cpu.regs.get_dx() as i32).max(1),
+            );
+        }
+        // Double-speed threshold (0013h): DX mickeys a second, 0 the default (64).
+        0x0013 => {
+            let t = ctx.cpu.regs.get_dx() as u32;
+            m.threshold = if t == 0 { 64 } else { t };
+        }
+        // Set sensitivity (001Ah): BX horizontal, CX vertical (1-100), DX the double-speed
+        // threshold's.
+        0x001a => {
+            let c = |v: u16| v.clamp(1, 100);
+            m.sensitivity = (
+                c(ctx.cpu.regs.get_bx()),
+                c(ctx.cpu.regs.get_cx()),
+                c(ctx.cpu.regs.get_dx()),
+            );
+        }
+        // Get sensitivity (001Bh).
+        0x001b => {
+            let (h, v, d) = m.sensitivity;
+            ctx.cpu.regs.set_bx(h);
+            ctx.cpu.regs.set_cx(v);
+            ctx.cpu.regs.set_dx(d);
+        }
+        // The text cursor, light pen emulation, the exclusion area, the display page: they
+        // only matter to a cursor drawn in text modes or on other pages, which isn't done.
+        0x000a | 0x000d | 0x000e | 0x0010 | 0x001d => {}
         // Driver version and type (RBIL INT 33/AX=0024h): BX = version (6.26), CH = type
         // (04h PS/2), CL = IRQ (00h for PS/2).
         0x0024 => {
             ctx.cpu.regs.set_bx(0x0626);
             ctx.cpu.regs.set_cx(0x0400);
-        }
-        0x001b => {
-            ctx.cpu.regs.set_bx(50);
-            ctx.cpu.regs.set_cx(50);
-            ctx.cpu.regs.set_dx(50);
         }
         _ => {
             drop(st);
@@ -647,9 +875,9 @@ mod tests {
         assert_eq!(m.range_x, (100, 600));
         m.set_range(true, 150, -50);
         assert_eq!(m.range_y, (-50, 150));
-        m.motion(10_000, -10_000);
+        m.motion_at(10_000, -10_000, 0);
         assert_eq!((m.x, m.y), (600, -50));
-        m.motion(-10_000, 10_000);
+        m.motion_at(-10_000, 10_000, 10_000);
         assert_eq!((m.x, m.y), (100, 150));
         // Mickeys count the full motion regardless of the range.
         assert_eq!(m.mickeys, (0, 0));

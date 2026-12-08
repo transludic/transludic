@@ -23,6 +23,7 @@ mod dpmi;
 mod int21;
 mod ports;
 mod real;
+mod stubs;
 
 /// The payload of `super::exit` in tests: the exit code.
 #[derive(Debug)]
@@ -86,7 +87,12 @@ pub const MEM: usize = 64 << 20;
 /// A context with the flat selectors loaded (ds = es = the flat data selector, base 0) and no
 /// code: services run on registers and memory.
 pub fn ctx() -> Context {
-    let mut c = Context::new(CPU::default(), 0, 1, Memory::leak_new(MEM), &[], &[]);
+    ctx_with(&[])
+}
+
+/// ctx() with code: `blocks` (sorted by address) at their addresses.
+pub fn ctx_with(blocks: &'static [(u32, runtime::ContFn)]) -> Context {
+    let mut c = Context::new(CPU::default(), 0, 1, Memory::leak_new(MEM), blocks, &[]);
     runtime::dos::set_seg_base(SEL_DATA, 0);
     c.set_sreg(0, SEL_DATA);
     c.set_sreg(3, SEL_DATA);
