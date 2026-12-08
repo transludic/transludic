@@ -548,9 +548,23 @@ pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
 /// program without IMAGE_FILE_LARGE_ADDRESS_AWARE the physical and virtual ones at most
 /// MAXLONG; the free page file cut so that it and the free physical memory stay below 2 GB;
 /// for a program built for Windows before 4.0 the page file ones at most MAXLONG.
+///
+/// Deliberately not GlobalMemoryStatusEx's figures (faked): those (twice the guest memory,
+/// page file four times it) clamp to MAXLONG free physical memory and MAXDWORD free page
+/// file, and Halo Trial's hardware check refuses that and exits (issue 457). Main's figures
+/// for it stand: 256 MB of physical memory (192 MB free), a 512 MB page file (384 MB free).
 #[win32_derive::dllexport]
 pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
-    let (load, [tp, ap, tpf, apf, tv, av]) = super::memory_status();
+    crate::faked::faked!(
+        "kernel32",
+        "GlobalMemoryStatus: 256 MB of memory and a 512 MB page file, not GlobalMemoryStatusEx's figures"
+    );
+    let (_, [_, _, _, _, tv, av]) = super::memory_status();
+    let (tp, ap, tpf, apf): (u64, u64, u64, u64) = (256 << 20, 192 << 20, 512 << 20, 384 << 20);
+    let load = tp
+        .wrapping_sub(ap)
+        .checked_div(tp.checked_div(100).unwrap_or(0))
+        .unwrap_or(0) as u32;
     let dw = |v: u64| v.min(u32::MAX as u64) as u32;
     let (mut tp, mut ap, mut tpf, mut apf, mut tv, mut av) = (
         dw(tp),

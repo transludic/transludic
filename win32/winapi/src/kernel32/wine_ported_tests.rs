@@ -1101,29 +1101,21 @@ fn global_memory_status() {
         assert_eq!(total_v, (hi - lo) as u64 + 1);
         assert!(avail_v <= total_v);
         assert_eq!(ex(6), 0);
-        // 3671-3687 MEMORYSTATUS from the same figures (the test program isn't
-        // LARGE_ADDRESS_AWARE: the physical ones at most MAXLONG, "~(SIZE_T)0 >> 1")
+        // 3671-3687 MEMORYSTATUS. Its figures are not the Ex ones here (faked, issue 457:
+        // Halo Trial refuses the clamped ones); Wine's rules for them still hold: the test
+        // program isn't LARGE_ADDRESS_AWARE, so the physical ones are at most MAXLONG, the
+        // total page file at most 0xfff7ffff (kernel32/heap.c GlobalMemoryStatus), free
+        // physical + free page file below 2 GB (the Photoshop cut, a DWORD sum), and the load
+        // Wine's formula over them (memory.c GlobalMemoryStatusEx).
         let m = |i: u32| ctx.memory.read::<u32>(0x2000 + 4 * i);
         assert_eq!(m(0), 32);
-        assert_eq!(m(1), load);
-        assert_eq!(m(2) as u64, total_phys.min(0x7fff_ffff));
-        assert_eq!(m(3) as u64, avail_phys.min(0x7fff_ffff));
-        // (heap.c:3679-3682 wants min(~0, total) under todo_wine_if(total > 0xfff7ffff): Wine
-        // keeps the total page file at most 0xfff7ffff, kernel32/heap.c GlobalMemoryStatus.)
-        assert_eq!(m(4) as u64, total_pf.min(0xfff7_ffff));
-        // (IS_WITHIN_RANGE of the free page file: heap.c:3684.) Wine's cut, kernel32/heap.c
-        // GlobalMemoryStatus: free physical + free page file stay below 2 GB.
-        let ap32 = m(3) as u64;
-        // (two DWORDs: the sum wraps, kernel32/heap.c:474)
-        let apf32 = avail_pf.min(0xffff_ffff) as u32;
-        let want_apf = if (ap32 as u32).wrapping_add(apf32) >= 0x8000_0000 {
-            (2u64 << 30) - ap32 - 1
-        } else {
-            apf32 as u64
-        };
-        assert_eq!(m(5) as u64, want_apf);
-        // Issue 457: the cut leaves a free page file (Halo Trial's hardware check).
-        assert!(m(5) > 0);
+        assert!(m(2) <= 0x7fff_ffff && m(3) <= m(2));
+        assert_eq!(m(1), (m(2) - m(3)) / (m(2) / 100));
+        assert!(m(4) <= 0xfff7_ffff && m(5) <= m(4));
+        assert!(m(3).wrapping_add(m(5)) < 0x8000_0000);
+        let _ = (avail_pf, total_pf, load);
+        // Issue 457: a free page file and no clamped figure (Halo Trial's hardware check).
+        assert!(m(5) > 0 && m(3) < 0x7fff_ffff);
         assert_eq!(m(6) as u64, total_v);
         assert_eq!(m(7) as u64, avail_v);
     });
