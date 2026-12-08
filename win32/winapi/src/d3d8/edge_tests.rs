@@ -26,6 +26,10 @@ const VT_TEXTURE: u32 = 0x711c;
 const VT_CUBE: u32 = 0x7120;
 const VT_VOLTEX: u32 = 0x7124;
 
+const VT_D3D9: u32 = 0x7200;
+const VT_DEVICE9: u32 = 0x7204;
+const VT_SURFACE9: u32 = 0x7208;
+
 const W: u32 = 16;
 const H: u32 = 16;
 const D3DFMT_A8R8G8B8: u32 = 21;
@@ -46,6 +50,10 @@ fn setup() -> Context {
         IDirect3DTexture8::VTABLE = VT_TEXTURE;
         IDirect3DCubeTexture8::VTABLE = VT_CUBE;
         IDirect3DVolumeTexture8::VTABLE = VT_VOLTEX;
+        d3d9::IDirect3D9::VTABLE = VT_D3D9;
+        d3d9::IDirect3DDevice9::VTABLE = VT_DEVICE9;
+        d3d9::IDirect3DSurface9::VTABLE = VT_SURFACE9;
+        d3d9::IDirect3DSwapChain9::VTABLE = VT_SURFACE9 + 4;
         let ret = crate::test_util::RET;
         d3d9::IDirect3DVertexDeclaration9::VTABLE = ret;
         d3d9::IDirect3DVertexShader9::VTABLE = ret;
@@ -241,10 +249,45 @@ fn device_has_d3d8_interfaces() {
                 S_OK
             );
             assert_eq!(vtable(&ctx, out(&ctx)), VT_IB);
-            // A d3d9 device made afterwards is d3d9's again.
-            assert!(d3d9::lock().d3d8);
         },
     );
+}
+
+/// After a d3d8 device, Direct3DCreate9 is an IDirect3D9 and its device a d3d9 one with d3d9's
+/// interfaces; a d3d8 probe after a d3d9 device leaves the device's IDirect3D9 its own.
+#[test]
+fn d3d9_after_d3d8() {
+    in_own_process(concat!(module_path!(), "::d3d9_after_d3d8"), || {
+        let mut ctx = setup();
+        let (d3d8, _) = device(&mut ctx);
+        assert_eq!(d3d9::lock().d3d, d3d8);
+        let d9 = d3d9::Direct3DCreate9(&mut ctx, 32);
+        assert_eq!(vtable(&ctx, d9), VT_D3D9);
+        let mut pp9 = [0u32; 14];
+        (pp9[0], pp9[1], pp9[2], pp9[3], pp9[6], pp9[8]) = (W, H, D3DFMT_X8R8G8B8, 1, 1, 1);
+        ctx.memory.write(A, pp9);
+        assert_eq!(
+            d3d9::IDirect3D9::CreateDevice(&mut ctx, d9, 0, 1, 0, 0x40, A, OUT),
+            S_OK
+        );
+        let dev9 = out(&ctx);
+        assert_eq!(vtable(&ctx, dev9), VT_DEVICE9);
+        assert!(!d3d9::lock().d3d8);
+        assert_eq!(
+            d3d9::IDirect3DDevice9::GetBackBuffer(&mut ctx, dev9, 0, 0, 0, OUT),
+            S_OK
+        );
+        assert_eq!(vtable(&ctx, out(&ctx)), VT_SURFACE9);
+        // A d3d8 probe now: not the device's.
+        let probe = Direct3DCreate8(&mut ctx, 220);
+        assert_eq!(vtable(&ctx, probe), VT_D3D);
+        assert_eq!(
+            d3d9::IDirect3DDevice9::GetDirect3D(&mut ctx, dev9, OUT),
+            S_OK
+        );
+        assert_eq!(out(&ctx), d9);
+        DebugSetMute(&mut ctx);
+    });
 }
 
 /// Wine's creation refusals: no format, D3DUSAGE_WRITEONLY textures, render target or depth
@@ -501,6 +544,11 @@ fn vertex_shaders() {
         );
         assert_eq!(out(&ctx), 0);
 
+        // 0: no shader and no declaration (Wine binds FVF 0's empty one).
+        assert_eq!(IDirect3DDevice8::SetVertexShader(&mut ctx, dev, 0), S_OK);
+        assert_eq!(IDirect3DDevice8::GetVertexShader(&mut ctx, dev, OUT), S_OK);
+        assert_eq!(out(&ctx), 0);
+        assert_eq!(d3d9::lock().vertex_declaration, 0);
         // An FVF.
         assert_eq!(
             IDirect3DDevice8::SetVertexShader(&mut ctx, dev, 0x142),

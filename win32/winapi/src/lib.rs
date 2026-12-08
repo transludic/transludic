@@ -235,7 +235,16 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("d3d8", d3d8::IDirect3DTexture8::EXPORTS),
     ("d3d8", d3d8::IDirect3DCubeTexture8::EXPORTS),
     ("d3d8", d3d8::IDirect3DVolumeTexture8::EXPORTS),
-    ("d3d8", &["Direct3DCreate8"]),
+    (
+        "d3d8",
+        &[
+            "Direct3DCreate8",
+            "DebugSetMute",
+            "ValidateVertexShader",
+            "ValidatePixelShader",
+            "D3D8GetSWInfo",
+        ],
+    ),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from

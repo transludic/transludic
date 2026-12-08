@@ -729,6 +729,58 @@ mod tests {
         assert_eq!(ops, vec![shader::op::DP4, shader::op::MOV, shader::op::MOV]);
     }
 
+    /// The injected byte code translates through both backends' translators (GLSL ES and WGSL):
+    /// every input register the code reads has its attribute, the declaration's CONST values are
+    /// def'd constants, and a register read but not declared still has its input (it reads the
+    /// GL default when no element feeds it).
+    #[test]
+    fn injected_code_translates() {
+        let one = 1.0f32.to_bits();
+        let code = vec![
+            vs(1, 1),
+            ins(shader::op::DP4),
+            dst(reg::RASTOUT, 0, 0xf),
+            src(reg::INPUT, 0, "xyzw", 0),
+            src(reg::CONST, 4, "xyzw", 0),
+            ins(shader::op::MOV),
+            dst(reg::ATTROUT, 0, 0xf),
+            src(reg::INPUT, 5, "xyzw", 0),
+            ins(shader::op::MOV),
+            dst(reg::TEXCRDOUT, 0, 0xf),
+            src(reg::INPUT, 9, "xyzw", 0),
+            0x0000_ffff,
+        ];
+        let decl = [
+            konst(4, 1),
+            one,
+            one,
+            one,
+            one,
+            stream(0),
+            reg_tok(0, 2),
+            reg_tok(5, 4),
+            D3DVSD_END,
+        ];
+        let d = convert_declaration(&decl, false).unwrap();
+        let sh = shader::parse(&vs_with_dcls(&code, &d).unwrap()).unwrap();
+        let g = crate::d3d9::glsl::vertex(&sh, Default::default()).unwrap();
+        let regs: Vec<u8> = g.inputs.iter().map(|i| i.0).collect();
+        assert_eq!(regs, vec![0, 5, 9]);
+        for n in [0, 5, 9] {
+            assert!(
+                g.glsl.contains(&format!("in vec4 vs_in{n};")),
+                "v{n}:\n{}",
+                g.glsl
+            );
+        }
+        let w = crate::d3d9::wgsl::vertex(&sh, Default::default()).unwrap();
+        assert_eq!(
+            w.inputs.iter().map(|i| i.0).collect::<Vec<_>>(),
+            vec![0, 5, 9]
+        );
+        assert!(!w.wgsl.is_empty());
+    }
+
     /// A shader that already has a dcl for a register keeps it, without a second one; vs 2.0 and
     /// garbage are refused.
     #[test]

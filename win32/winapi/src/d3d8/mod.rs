@@ -66,13 +66,15 @@ const D3DTEXF_POINT: u32 = 1;
 const MODE_FORMATS: &[u32] = &[D3DFMT_X8R8G8B8, D3DFMT_R5G6B5];
 
 /// The interface pointer of a d3d8 object of `kind`, while the device is a d3d8 one; None for a
-/// d3d9 device, and for the kinds d3d8 never hands out (they keep d3d9's interfaces).
+/// d3d9 device, and for the kinds d3d8 never hands out (they keep d3d9's interfaces). The
+/// IDirect3D8 object is Direct3DCreate8's alone: d3d9's create() of Kind::D3D is
+/// Direct3DCreate9's, which must stay an IDirect3D9 after a d3d8 device (its CreateDevice is
+/// what makes the device a d3d9 one again).
 pub(crate) fn new_object(ctx: &mut Context, kind: Kind) -> Option<u32> {
     if !d3d9::lock().d3d8 {
         return None;
     }
     Some(match kind {
-        Kind::D3D => IDirect3D8::new(ctx),
         Kind::Device => IDirect3DDevice8::new(ctx),
         Kind::SwapChain => IDirect3DSwapChain8::new(ctx),
         Kind::Surface => IDirect3DSurface8::new(ctx),
@@ -82,7 +84,8 @@ pub(crate) fn new_object(ctx: &mut Context, kind: Kind) -> Option<u32> {
         Kind::Texture => IDirect3DTexture8::new(ctx),
         Kind::CubeTexture => IDirect3DCubeTexture8::new(ctx),
         Kind::VolumeTexture => IDirect3DVolumeTexture8::new(ctx),
-        Kind::VertexDeclaration
+        Kind::D3D
+        | Kind::VertexDeclaration
         | Kind::VertexShader
         | Kind::PixelShader
         | Kind::StateBlock
@@ -269,8 +272,9 @@ pub fn Direct3DCreate8(ctx: &mut Context, SDKVersion: u32) -> u32 {
     note("Direct3DCreate8");
     log::info!("d3d8: Direct3DCreate8({SDKVersion:#x})");
     let d3d = IDirect3D8::new(ctx);
-    let mut st = d3d9::lock();
-    st.objects.insert(
+    // Not the device's IDirect3D (State::d3d) until it makes one: a program that only probes
+    // d3d8 keeps its d3d9 device's.
+    d3d9::lock().objects.insert(
         d3d,
         Object {
             refs: 1,
@@ -278,7 +282,6 @@ pub fn Direct3DCreate8(ctx: &mut Context, SDKVersion: u32) -> u32 {
             ..Default::default()
         },
     );
-    st.d3d = d3d;
     d3d
 }
 
@@ -388,8 +391,6 @@ fn create_device(
         return D3DERR_INVALIDCALL;
     }
     // D3DCREATE_MULTITHREADED (4): every call takes the d3d9 lock anyway.
-    // A new device: the old one's handles are gone with it.
-    with_handles(|h| *h = Handles::default());
     d3d9::lock().d3d8 = true;
     let hr = with_present_params(ctx, pp, |ctx, pp9| {
         d3d9::IDirect3D9::create_device(ctx, adapter, device_type, focus_window, flags, pp9, out)
@@ -400,7 +401,25 @@ fn create_device(
     }
     d3d8_defaults();
     // The device holds its IDirect3D8 (Wine: device_init's IDirect3D8_AddRef).
+    d3d9::lock().d3d = this;
     d3d9::addref(this);
+    // A new device: the old one's handles are gone with it, and their d3d9 objects.
+    let old = with_handles(std::mem::take);
+    for e in old.entries {
+        match e {
+            Entry::Vs(vs) => {
+                for o in [vs.shader, vs.decl] {
+                    if o != 0 {
+                        d3d9::release(ctx, o);
+                    }
+                }
+            }
+            Entry::Ps(o, _) | Entry::Sb(o) => {
+                d3d9::release(ctx, o);
+            }
+            Entry::Free => {}
+        }
+    }
     S_OK
 }
 
@@ -940,6 +959,12 @@ fn vertex_shader(handle: u32) -> Option<VertexShader> {
 /// Wine: d3d8_device_SetVertexShader: an FVF (no shader) or a handle's declaration and shader.
 fn set_vertex_shader(ctx: &mut Context, this: u32, handle: u32) -> u32 {
     match translate::vertex_shader_arg(handle) {
+        translate::VertexShaderArg::Fvf(0) => {
+            // Wine binds FVF 0's (empty) declaration: no vertex shader, GetVertexShader 0. d3d9's
+            // SetFVF(0) keeps the bound declaration, so it is unbound here instead.
+            d3d9::IDirect3DDevice9::SetVertexDeclaration(ctx, this, 0);
+            d3d9::IDirect3DDevice9::SetVertexShader(ctx, this, 0)
+        }
         translate::VertexShaderArg::Fvf(fvf) => {
             d3d9::IDirect3DDevice9::SetFVF(ctx, this, fvf);
             d3d9::IDirect3DDevice9::SetVertexShader(ctx, this, 0)
