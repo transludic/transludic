@@ -464,9 +464,22 @@ fn from_tga(data: &[u8], info_only: bool) -> Result<Image, u32> {
                 .collect(),
         );
     }
-    let mut out = vec![0u8; slice_pitch as usize];
+    // Wine mallocs the image (E_OUTOFMEMORY past what a 32-bit process gets) and, for RLE, a
+    // row; a file whose packets can't cover the image (each byte yields at most 64 pixels: a
+    // 2-byte run packet of 128) then fails to decode with D3DXERR_INVALIDDATA, which is
+    // answered before allocating.
+    if u64::from(slice_pitch) > pixel::MAX_ALLOC {
+        return Err(pixel::E_OUTOFMEMORY);
+    }
+    if rle
+        && u64::from(width).saturating_mul(u64::from(height))
+            > (data.len().saturating_sub(header_size) as u64).saturating_mul(64)
+    {
+        return Err(D3DXERR_INVALIDDATA);
+    }
+    let mut out = pixel::zeroed(u64::from(slice_pitch))?;
     let mut pos = header_size;
-    let mut rle_row = vec![0u8; row_pitch as usize];
+    let mut rle_row = pixel::zeroed(u64::from(row_pitch))?;
     for i in 0..height {
         let dst_row = if bottom_to_top {
             height.wrapping_sub(i).wrapping_sub(1)
@@ -744,10 +757,19 @@ fn bmp_decode(data: &[u8], packed: bool, decode: bool) -> Result<Wic, u32> {
                 .map(|i| le32(data, palette_offset.wrapping_add(i.wrapping_mul(4))))
                 .collect();
             let color = |i: u8| pal.get(usize::from(i)).copied().unwrap_or(0);
-            let n = (width as usize)
-                .checked_mul(height as usize)
+            // Wine: UIntMult(width, 4) and UIntMult(bytesperrow, height) (E_FAIL on overflow),
+            // then malloc (E_OUTOFMEMORY).
+            let datasize = width
+                .checked_mul(4)
+                .and_then(|r| r.checked_mul(height))
                 .ok_or(E_FAIL)?;
-            let mut bgr = vec![0u32; n];
+            let n = datasize.wrapping_div(4) as usize;
+            if u64::from(datasize) > pixel::MAX_ALLOC {
+                return Err(pixel::E_OUTOFMEMORY);
+            }
+            let mut bgr: Vec<u32> = Vec::new();
+            bgr.try_reserve_exact(n).map_err(|_| pixel::E_OUTOFMEMORY)?;
+            bgr.resize(n, 0);
             let mut put = |x: &mut u32, y: u32, c: u32| {
                 let i = (y as usize)
                     .wrapping_mul(width as usize)
@@ -902,7 +924,14 @@ fn dib_to_bmp(data: &[u8]) -> Option<Vec<u8>> {
 fn png_decode(data: &[u8]) -> Result<Wic, u32> {
     use png::{ColorType, Transformations};
     let err = |_| WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
-    let mut dec = png::Decoder::new(data);
+    // libpng has no allocation limit of its own (the png crate's default is 64 MiB): a 32-bit
+    // malloc's bound instead, with the output buffer sized by checked math below.
+    let mut dec = png::Decoder::new_with_limits(
+        data,
+        png::Limits {
+            bytes: usize::try_from(pixel::MAX_ALLOC).unwrap_or(usize::MAX),
+        },
+    );
     dec.set_transformations(Transformations::IDENTITY);
     dec.ignore_checksums(true);
     let mut reader = dec.read_info().map_err(err)?;
@@ -912,7 +941,8 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
     let depth = info.bit_depth as u32;
     let trns = info.trns.as_ref().map(|t| t.to_vec());
     let plte = info.palette.as_ref().map(|p| p.to_vec());
-    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let line = reader.output_line_size(width) as u64;
+    let mut raw = pixel::zeroed(line.saturating_mul(u64::from(height)))?;
     reader.next_frame(&mut raw).map_err(err)?;
     let raw_row = raw.len().checked_div(height as usize).unwrap_or(0);
 
