@@ -871,3 +871,74 @@ pub fn RegEnumKeyA(
 ) -> u32 {
     ERROR_NO_MORE_ITEMS
 }
+
+/// Fill `buf` with random bytes from the host's cryptographic source: natively the OS's
+/// (/dev/urandom); false if it can't be read. On the web there is no host randomness hook yet
+/// (crypto.getRandomValues isn't reachable from the worker's winapi): the bytes come from the
+/// clock and a counter mixed through splitmix64, reported through faked!.
+// Wine: dlls/cryptbase/cryptbase_main.c SystemFunction036 (fill_random_buffer: the system's
+// random source; NTE_FAIL if it can't be read)
+pub fn gen_random(buf: &mut [u8]) -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(buf))
+            .is_ok()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        crate::faked::faked!(
+            "advapi32",
+            "SystemFunction036 (RtlGenRandom) on the web: no host randomness hook, bytes from the clock and a counter"
+        );
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut x = host::host().time_ns() ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for chunk in buf.chunks_mut(8) {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            for (d, s) in chunk.iter_mut().zip(z.to_le_bytes()) {
+                *d = s;
+            }
+        }
+        true
+    }
+}
+
+/// SystemFunction036 (RtlGenRandom): `RandomBufferLength` random bytes at `RandomBuffer`.
+// Wine: dlls/cryptbase/cryptbase_main.c SystemFunction036 (advapi32 forwards to it; TRUE, or
+// FALSE with NTE_FAIL when the random source fails)
+#[win32_derive::dllexport]
+pub fn SystemFunction036(ctx: &mut Context, RandomBuffer: u32, RandomBufferLength: u32) -> bool {
+    let len = usize::try_from(RandomBufferLength).unwrap_or(usize::MAX);
+    let filled =
+        crate::guest::bytes_mut(&mut ctx.memory, RandomBuffer, len).is_some_and(gen_random);
+    if !filled {
+        crate::kernel32::set_last_error(0x8009_0020); // NTE_FAIL
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod random_tests {
+    use super::*;
+
+    /// The buffer is filled (two draws differ), and a buffer outside guest memory fails.
+    #[test]
+    fn system_function_036() {
+        let mut ctx = crate::test_util::context();
+        assert!(SystemFunction036(&mut ctx, 0x2000, 32));
+        assert!(SystemFunction036(&mut ctx, 0x2020, 32));
+        let a = ctx.memory.read::<[u8; 32]>(0x2000);
+        let b = ctx.memory.read::<[u8; 32]>(0x2020);
+        assert_ne!(a, b);
+        assert_ne!(a, [0; 32]);
+        assert!(SystemFunction036(&mut ctx, 0x2000, 0));
+        assert!(!SystemFunction036(&mut ctx, 0xffff_fff0, 64));
+    }
+}

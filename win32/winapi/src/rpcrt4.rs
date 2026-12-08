@@ -84,44 +84,14 @@ fn store(ctx: &mut Context, uuid: u32, u: &[u8; 16]) -> u32 {
     RPC_S_OK
 }
 
-/// 128 pseudo-random bits. Wine draws them from RtlGenRandom (the system's CSPRNG); there is
-/// none in the browser guest's reach that every host has, so this mixes the host clock, a
-/// counter and std's per-process random hash keys (OS entropy natively) through splitmix64.
-/// What programs rely on, a fresh id per call, holds; nothing in a game's use of UuidCreate
-/// (session and save ids) needs cryptographic randomness.
-fn random_bytes() -> [u8; 16] {
-    use std::hash::{BuildHasher, Hasher};
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u64(n);
-    h.write_u64(host::host().time_ns());
-    let mut x = h.finish() ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let mut next = || {
-        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = x;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-    let (a, b) = (next().to_le_bytes(), next().to_le_bytes());
-    std::array::from_fn(|i| {
-        if i < 8 {
-            a.get(i)
-        } else {
-            b.get(i.wrapping_sub(8))
-        }
-        .copied()
-        .unwrap_or(0)
-    })
-}
-
 /// UuidCreate: an RFC 4122 version 4 UUID (random, version nibble 4, variant bits 10).
-// Wine: dlls/rpcrt4/rpcrt4_main.c UuidCreate (RtlGenRandom, then Data3 &= 0x0fff |= 0x4000,
+// Wine: dlls/rpcrt4/rpcrt4_main.c UuidCreate (RtlGenRandom (advapi32::gen_random), then Data3 &= 0x0fff |= 0x4000,
 // Data4[0] &= 0x3f |= 0x80; always RPC_S_OK)
 #[win32_derive::dllexport]
 pub fn UuidCreate(ctx: &mut Context, Uuid: u32) -> u32 {
-    let mut u = random_bytes();
+    let mut u = [0u8; 16];
+    // Wine ignores RtlGenRandom's result (the source doesn't fail in practice); the same here.
+    crate::advapi32::gen_random(&mut u);
     // Data3 is bytes 6..8, little-endian: its top nibble is byte 7's.
     u[7] = (u[7] & 0x0f) | 0x40;
     u[8] = (u[8] & 0x3f) | 0x80;
@@ -294,6 +264,12 @@ mod tests {
         let a = read_uuid(&ctx, 0x2000);
         let b = read_uuid(&ctx, 0x2010);
         assert_ne!(a, b);
+        // A hundred more, all different.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100 {
+            UuidCreate(&mut ctx, 0x2020);
+            assert!(seen.insert(read_uuid(&ctx, 0x2020)), "a UUID repeated");
+        }
         for u in [a, b] {
             let d3 = u16::from_le_bytes([u[6], u[7]]);
             assert_eq!(d3 >> 12, 4, "version");
