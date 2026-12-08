@@ -17,6 +17,7 @@ import { Telemetry, telemetryAllowed, telemetryNotice } from "./telemetry.js";
 import { CoverageUpload, pickCoverage } from "./coverage.js";
 import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
+import { mouseSlider, mouseSpeed, setMouseProgram } from "./mousespeed.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
@@ -316,7 +317,11 @@ class MessageQueue implements PadSink {
         const wait = this.mouseDownAt + TOUCH_STEP_MS - performance.now();
         if (wait > 0) return void setTimeout(() => this.enqueue(e), wait);
       }
-      if (!touch && e.type === "pointermove" && document.pointerLockElement === dom) return this.lockedMotion(e.movementX, e.movementY);
+      if (!touch && e.type === "pointermove" && document.pointerLockElement === dom) {
+        // Scaled by the player's mouse speed (mousespeed.ts; the fractions carry over).
+        const k = mouseSpeed();
+        return this.lockedMotion(e.movementX * k, e.movementY * k);
+      }
       if (!touch) return this.enqueue(e);
       if (e.isPrimary) this.touch(() => this.enqueue(e), TOUCH_STEP_MS, e.type === "pointerup");
     };
@@ -1951,6 +1956,7 @@ async function main() {
     return;
   }
   const name = params.get("exe") ?? "";
+  setMouseProgram(name);
   // Not in a hosted build: only its own programs.
   const program = PROGRAMS.get(name) ?? (HOSTED ? undefined : await externalProgram(name));
   // A hosted build starts with a tap (start.ts), then shows the download until the first frame.
@@ -2287,7 +2293,10 @@ async function main() {
     io = channel.port2;
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
-  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(touchLayout, holdRight, name));
+  // (Settings: the mouse speed under pointer lock (mousespeed.ts), then the touch controls'.)
+  const settings = document.createElement("div");
+  settings.append(mouseSlider(), ...[touchSettings(touchLayout, holdRight, name)].filter((e) => e !== undefined));
+  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, settings);
   host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined, ...(split ? { split } : {}), ...(exeVariant() ? { variant: exeVariant() } : {}) };
   const park = Number(params.get("parkthreads") ?? 0);
   const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(split ? { split } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}), ...(exeVariant() ? { variant: exeVariant() } : {}) };

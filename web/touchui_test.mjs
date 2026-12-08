@@ -20,7 +20,7 @@ const ts = async (name) => (await transformWithOxc(readFileSync(new URL(`./${nam
 writeFileSync(join(dir, "touchui.mjs"), (await ts("touchui")).replace('"./frames.js"', '"./frames.mjs"').replace('"./config.js"', '"./config.mjs"'));
 writeFileSync(join(dir, "frames.mjs"), await ts("frames"));
 writeFileSync(join(dir, "config.mjs"), "export const HOSTED = false, SHIP_DUKE = false, SHIP_SC = false, SHIP_UT = false;\n");
-const { TouchControls } = await import(join(dir, "touchui.mjs"));
+const { TouchControls, hasTouch } = await import(join(dir, "touchui.mjs"));
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 /** The controls' press timing alone: act() on an object with only the state it uses. */
@@ -81,6 +81,31 @@ await test("a press queued behind a release is dropped when everything is let go
   const mine = events.filter((e) => e[1] === "mouse0").map((e) => e[2]);
   assert(mine.at(-1) === false, `ends ${mine.join()}`);
 });
+
+// The controls show at once only on a touch screen: a coarse pointer without touch points (a desktop
+// browser with a tablet or pen driver) leaves them for the first touch, so they never cover a mouse
+// (issue 307).
+for (const [coarse, points, want] of [[true, 0, false], [true, 5, true], [false, 5, false], [false, 0, false]]) {
+  await test(`controls at start: pointer coarse ${coarse}, ${points} touch points: ${want ? "shown" : "on first touch"}`, () => {
+    const saved = [globalThis.matchMedia, Object.getOwnPropertyDescriptor(globalThis, "navigator"), globalThis.document];
+    globalThis.document = { createElement: () => ({}) };
+    globalThis.matchMedia = (q) => ({ matches: q === "(pointer: coarse)" ? coarse : false, addEventListener() {} });
+    Object.defineProperty(globalThis, "navigator", { value: { maxTouchPoints: points }, configurable: true });
+    let shown = false;
+    const show = TouchControls.prototype.show;
+    TouchControls.prototype.show = () => { shown = true; };
+    try {
+      assert(hasTouch() === points > 0, "hasTouch");
+      new TouchControls({ buttons: [] }, {});
+      assert(shown === want, `shown ${shown}`);
+    } finally {
+      TouchControls.prototype.show = show;
+      globalThis.matchMedia = saved[0];
+      if (saved[1]) Object.defineProperty(globalThis, "navigator", saved[1]);
+      globalThis.document = saved[2];
+    }
+  });
+}
 
 if (failed) {
   console.log(`${failed} failed`);

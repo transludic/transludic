@@ -2,13 +2,15 @@
 // Host.serializeEvent: the words host/src/wasm.rs parse_message reads). Drives the page's own pointer
 // handlers with pointer events for N device pixels of motion at devicePixelRatio 1, 1.5 and 2, on a
 // game frame shown at several scales, with the pointer lock held and not held, and checks:
-// - locked: the program gets the motion 1:1 in CSS pixels (as a DPI-unaware Windows program gets the
-//   mouse), whatever the canvas scale, and nothing else (code 7, MouseMotion);
+// - locked: the program gets the motion in CSS pixels (as a DPI-unaware Windows program gets the mouse)
+//   times the mouse speed (mousespeed.ts: 0.5 unless the player chose another for this program),
+//   whatever the canvas scale and DPR, and nothing else (code 7, MouseMotion);
 // - not locked (?nolock, and a desktop browser before the first click, after Escape, or with the lock
 //   refused): the game's cursor is put under the pointer, in game pixels (code 8, MouseTo), and a
 //   button acts there; never a plain position (code 4), which programs that re-centre the cursor and
 //   read motion from there (Deus Ex, Thief) took as the pointer's whole distance from the centre;
-// - the touch controls' look speed (touchLook, lookShape) changes nothing a mouse sends.
+// - the touch controls' look speed (touchLook, lookShape) changes nothing a mouse sends;
+// - the mouse speed is kept per program, and touch ignores it.
 // Run: third_party/node22/bin/node web/mouseinput_test.mjs (needs web/node_modules: vite's oxc
 // transform turns the TypeScript into JavaScript).
 import { transformWithOxc } from "vite";
@@ -33,11 +35,19 @@ const start = js.lastIndexOf("main().catch(");
 if (start < 0) throw new Error("host.ts: main() call not found");
 js = `${stubs}\n${js.slice(0, start)}\nif (false) ${js.slice(start)}\nexport { MessageQueue, Host };\n`;
 
+// The real mouse speed (mousespeed.ts), with a localStorage of the test's.
+const store = new Map();
+globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
+writeFileSync(join(dir, "mousespeed.mjs"), (await transformWithOxc(readFileSync(new URL("./mousespeed.ts", import.meta.url), "utf8"), "mousespeed.ts", { lang: "ts" })).code);
+let speedLoads = 0;
+const speedModule = () => import(pathToFileURL(join(dir, "mousespeed.mjs")).href + `?${speedLoads++}`);
+
 // The browser, as much as host.ts's top level and the pointer handlers use.
 const stub = new Proxy(function () {}, { get: (t, k) => (k === Symbol.toPrimitive ? () => "" : stub), apply: () => stub, construct: () => stub });
 globalThis.__stub = stub;
 let box = { left: 0, top: 0, scale: 1, w: 640, h: 480 };
 globalThis.__stubs = { frameBox: () => box, gameSize: () => [box.w, box.h], holdOrdersOn: () => true, eventAge: () => 0, HOSTED: false };
+let speed;
 class Ev {
   constructor(type, init = {}) { Object.assign(this, { type, timeStamp: performance.now(), ...init }); }
   preventDefault() {}
@@ -62,6 +72,8 @@ Element.prototype.requestPointerLock = function () {};
 let loads = 0;
 async function load(search) {
   location.search = search;
+  speed = await speedModule();
+  Object.assign(globalThis.__stubs, { mouseSpeed: speed.mouseSpeed, setMouseProgram: speed.setMouseProgram, mouseSlider: speed.mouseSlider });
   const file = join(dir, `host-${loads++}.mjs`);
   writeFileSync(file, js);
   return import(pathToFileURL(file).href);
@@ -131,8 +143,9 @@ for (const [search, lockable] of [["", true], ["?nolock", false]]) {
             if (locked) {
               eq([...new Set(sent.map((m) => m[0]))], [7], "codes sent");
               const sum = sent.reduce((a, m) => [a[0] + m[1], a[1] + m[2]], [0, 0]);
-              // 1:1 in CSS px (whole pixels; the fraction left waits for the next move).
-              eq(sum, [Math.trunc(240 / dpr), Math.trunc(120 / dpr)], "motion sent");
+              // CSS px times the mouse speed (whole pixels; the fraction left waits for the next move).
+              const k = speed.MOUSE_SPEED_DEFAULT;
+              eq(sum, [Math.trunc((240 / dpr) * k + 1e-9), Math.trunc((120 / dpr) * k + 1e-9)], "motion sent");
             } else {
               const codes = new Set(sent.map((m) => m[0]));
               if (codes.has(4)) throw new Error(`a plain position (code 4) went to the program: ${JSON.stringify(sent.find((m) => m[0] === 4))}`);
@@ -158,6 +171,37 @@ for (const [search, lockable] of [["", true], ["?nolock", false]]) {
       }
     }
   }
+}
+
+// The mouse speed: the default, the player's choice per program, ?mousespeed=; touch ignores it.
+{
+  const mod = await load("");
+  test("the default mouse speed is 0.5", () => eq(speed.mouseSpeed(), 0.5, "speed"));
+  test("a mouse speed chosen for one program applies to it, not to another", () => {
+    speed.setMouseProgram("dxd_prog");
+    speed.setMouseSpeed(1.5);
+    speed.setMouseProgram("th2_prog");
+    eq(speed.mouseSpeed(), 0.5, "th2_prog's speed");
+    speed.setMouseProgram("dxd_prog");
+    eq(speed.mouseSpeed(), 1.5, "dxd_prog's speed");
+    const p = page(mod, { scale: 2, locked: true, touchLook: false });
+    move(p, { dpr: 1, scale: 2, device: 100, steps: 10 });
+    eq(p.sent().reduce((a, m) => [a[0] + m[1], a[1] + m[2]], [0, 0]), [150, 75], "motion sent at 1.5");
+    store.clear();
+    speed.setMouseProgram("dxd_prog");
+  });
+  test("touch looking ignores the mouse speed", () => {
+    speed.setMouseSpeed(0.1);
+    const p = page(mod, { scale: 2, locked: false, touchLook: true });
+    p.q.look(40, 0);
+    eq(p.sent().reduce((a, m) => a + (m[0] === 7 ? m[1] : 0), 0), 160, "touch look motion (4x)");
+    store.clear();
+    speed.setMouseProgram("dxd_prog");
+  });
+}
+{
+  await load("?mousespeed=2");
+  test("?mousespeed= overrides the setting", () => eq(speed.mouseSpeed(), 2, "speed"));
 }
 
 if (failed) {
