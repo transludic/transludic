@@ -1,0 +1,91 @@
+//! xinput1_3.dll: XInput controllers. None is connected: winapi doesn't route the browser's
+//! Gamepad API to XInput, so every pad index answers as Wine's does with no controller plugged
+//! in. Programs import XInputGetState and XInputSetState by ordinal (2 and 3, xinput1_3.spec).
+
+use runtime::Context;
+
+const XUSER_MAX_COUNT: u32 = 4;
+const ERROR_BAD_ARGUMENTS: u32 = 160;
+const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+
+fn no_controller() {
+    crate::faked::faked!(
+        "xinput1_3",
+        "no XInput controller connected (the browser's gamepads aren't routed to XInput): Wine's ERROR_DEVICE_NOT_CONNECTED"
+    );
+}
+
+/// XInputGetState: ERROR_DEVICE_NOT_CONNECTED for pads 0-3, ERROR_BAD_ARGUMENTS for no state
+/// or another index.
+// Wine: dlls/xinput1_3/main.c XInputGetState -> xinput_get_state (!state or index >=
+// XUSER_MAX_COUNT: ERROR_BAD_ARGUMENTS; no device after update_controller_list:
+// ERROR_DEVICE_NOT_CONNECTED; *state untouched)
+#[win32_derive::dllexport]
+pub fn XInputGetState(_ctx: &mut Context, dwUserIndex: u32, pState: u32) -> u32 {
+    if pState == 0 || dwUserIndex >= XUSER_MAX_COUNT {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    no_controller();
+    ERROR_DEVICE_NOT_CONNECTED
+}
+
+/// XInputSetState: ERROR_DEVICE_NOT_CONNECTED for pads 0-3, ERROR_BAD_ARGUMENTS otherwise.
+// Wine: dlls/xinput1_3/main.c XInputSetState (index >= XUSER_MAX_COUNT: ERROR_BAD_ARGUMENTS; no
+// device: ERROR_DEVICE_NOT_CONNECTED; the vibration unread)
+#[win32_derive::dllexport]
+pub fn XInputSetState(_ctx: &mut Context, dwUserIndex: u32, pVibration: u32) -> u32 {
+    let _ = pVibration;
+    if dwUserIndex >= XUSER_MAX_COUNT {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    no_controller();
+    ERROR_DEVICE_NOT_CONNECTED
+}
+
+/// Ordinal 2 (xinput1_3.spec): XInputGetState.
+#[win32_derive::dllexport]
+pub fn ordinal2(ctx: &mut Context, dwUserIndex: u32, pState: u32) -> u32 {
+    XInputGetState(ctx, dwUserIndex, pState)
+}
+
+/// Ordinal 3 (xinput1_3.spec): XInputSetState.
+#[win32_derive::dllexport]
+pub fn ordinal3(ctx: &mut Context, dwUserIndex: u32, pVibration: u32) -> u32 {
+    XInputSetState(ctx, dwUserIndex, pVibration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wine's tests/xinput.c test_get_state/test_set_state on a machine with no controller:
+    /// ERROR_DEVICE_NOT_CONNECTED for 0-3 (state untouched), ERROR_BAD_ARGUMENTS for
+    /// XUSER_MAX_COUNT+ and a NULL state; through the ordinals too.
+    #[test]
+    fn no_controller_answers() {
+        let mut ctx = crate::test_util::context();
+        crate::guest::write_bytes(&mut ctx.memory, 0x2000, &[0xaa; 16]);
+        for i in 0..XUSER_MAX_COUNT {
+            assert_eq!(
+                XInputGetState(&mut ctx, i, 0x2000),
+                ERROR_DEVICE_NOT_CONNECTED
+            );
+            assert_eq!(ordinal2(&mut ctx, i, 0x2000), ERROR_DEVICE_NOT_CONNECTED);
+            assert_eq!(
+                XInputSetState(&mut ctx, i, 0x3000),
+                ERROR_DEVICE_NOT_CONNECTED
+            );
+            assert_eq!(ordinal3(&mut ctx, i, 0x3000), ERROR_DEVICE_NOT_CONNECTED);
+        }
+        assert_eq!(ctx.memory.read::<[u8; 16]>(0x2000), [0xaa; 16]);
+        assert_eq!(
+            XInputGetState(&mut ctx, XUSER_MAX_COUNT, 0x2000),
+            ERROR_BAD_ARGUMENTS
+        );
+        assert_eq!(XInputGetState(&mut ctx, 0, 0), ERROR_BAD_ARGUMENTS);
+        assert_eq!(
+            XInputSetState(&mut ctx, XUSER_MAX_COUNT, 0x3000),
+            ERROR_BAD_ARGUMENTS
+        );
+    }
+}
