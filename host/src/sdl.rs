@@ -30,6 +30,9 @@ pub struct MainThread {
 
 pub struct Host {
     pub main_thread: SingleThreader<MainThread>,
+    /// THESEUS_HEADLESS: no window and no input device, so a window or a poll from another
+    /// thread needs nothing of the main thread's (see `poll`, `create_window`).
+    headless: bool,
 }
 
 impl Host {
@@ -37,7 +40,15 @@ impl Host {
         let headless = std::env::var("THESEUS_HEADLESS").unwrap_or_default() != "";
         Self {
             main_thread: SingleThreader::new(MainThread::new(headless)),
+            headless,
         }
+    }
+
+    /// Headless, on a thread other than the one SDL was set up on: SDL's video and event
+    /// state belong to that thread, and there is none to read here (Wine's tests create
+    /// windows and pump messages on threads of their own).
+    fn headless_elsewhere(&self) -> bool {
+        self.headless && !self.main_thread.is_current()
     }
 }
 
@@ -507,12 +518,21 @@ impl AudioStream {
 
 impl Host {
     pub fn poll(&self) -> Option<host::Message> {
+        if self.headless_elsewhere() {
+            return None;
+        }
         self.main_thread.get().poll()
     }
     pub fn wait(&self) -> host::Message {
         self.main_thread.get().wait()
     }
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
+        if self.headless_elsewhere() {
+            return Window {
+                window: std::ptr::null_mut(),
+                renderer: std::ptr::null_mut(),
+            };
+        }
         self.main_thread.get().create_window(title, width, height)
     }
 
