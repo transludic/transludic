@@ -499,3 +499,80 @@ fn ports_absent_devices() {
         );
     });
 }
+
+/// int 10h's absent extensions: 5F00h (Chips & Technologies, Realtek) and 6F00h (Video7, BX
+/// = 0000h in) leave the registers as they were, so their installation checks fail (no AL =
+/// 5Fh, no BX = 'V7'); FAh (the EGA Register Interface Library's interrogate) answers BX =
+/// 0000h, not present; F1h (write one register) changes nothing.
+#[test]
+fn int10_5f_6f_f1_fa_absent_extensions() {
+    run(|| {
+        let mut c = machine();
+        for ax in [0x5f00u16, 0x6f00, 0xf100] {
+            c.cpu.regs.eax = ax as u32;
+            c.cpu.regs.ebx = 0;
+            c.cpu.regs.edx = 0x0008;
+            let before = c.cpu.regs;
+            int10(&mut c);
+            assert_eq!(
+                (
+                    c.cpu.regs.eax,
+                    c.cpu.regs.ebx,
+                    c.cpu.regs.ecx,
+                    c.cpu.regs.edx
+                ),
+                (before.eax, before.ebx, before.ecx, before.edx),
+                "{ax:04x}h"
+            );
+        }
+        assert_ne!(c.cpu.regs.get_bx(), 0x5637);
+        c.cpu.regs.eax = 0xfa00;
+        c.cpu.regs.ebx = 0x1234;
+        int10(&mut c);
+        assert_eq!(c.cpu.regs.get_bx(), 0);
+    });
+}
+
+/// The user interrupts (60h-67h): with no handler installed, nothing (no resident driver,
+/// registers unchanged); with the program's own handler (int 21h 25h), it runs.
+#[test]
+fn dispatch_user_interrupts() {
+    run(|| {
+        let mut c = machine();
+        c.cpu.regs.eax = 0x0688;
+        crate::flat::interrupt(&mut c, 0x66, 0);
+        assert_eq!(c.cpu.regs.eax, 0x0688);
+        assert!(calls().is_empty());
+        c.cpu.regs.eax = 0x2566;
+        c.cpu.regs.edx = IRET_PROC;
+        int21(&mut c);
+        c.cpu.regs.edi = 0x6000; // IRET_PROC answers at ES:EDI
+        c.cpu.regs.eax = 0x0688;
+        crate::flat::interrupt(&mut c, 0x66, 0);
+        let seen = calls();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1.eax, 0x0688);
+        assert_eq!(c.memory.read::<u32>(0x6000 + 0x1c), 0xcafe);
+    });
+}
+
+/// The parallel ports (378h-37Ah, 278h-27Ah, 3BCh-3BEh): none here (the BIOS data area's LPT
+/// bases are 0): reads are FFh, writes are taken.
+#[test]
+fn ports_no_parallel_port() {
+    run(|| {
+        let mut c = machine();
+        assert_eq!(c.memory.read::<u16>(0x408), 0, "no LPT1");
+        for p in [
+            0x278u16, 0x279, 0x27a, 0x378, 0x379, 0x37a, 0x3bc, 0x3bd, 0x3be,
+        ] {
+            port_out(&mut c, p, 8, 0x55);
+            assert_eq!(port_in(&mut c, p, 8), 0xff, "{p:x}");
+        }
+        assert_eq!(
+            (c.memory.read::<u8>(0x417), c.memory.read::<u8>(0x418)),
+            (0, 0)
+        );
+        assert_eq!(c.memory.read::<u16>(0x404), 0, "no COM3");
+    });
+}

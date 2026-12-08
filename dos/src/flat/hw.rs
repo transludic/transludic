@@ -674,6 +674,13 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
         0x3c2 => 0,
         // The game port: no joystick.
         0x201 => 0xff,
+        // The parallel ports (LPT at 378h, 278h, 3BCh: data, status, control): none on this
+        // machine (the BIOS data area lists no LPT), an empty bus.
+        0x278..=0x27a | 0x378..=0x37a | 0x3bc..=0x3be => {
+            drop(st);
+            super::info_once(format!("in {port:04x}h: no parallel port (reads FFh)"));
+            return 0xff;
+        }
         // MPU-401, GUS and others: nothing there.
         0x330 | 0x331 => 0xff,
         // Devices this machine (a plain VGA, no monochrome adapter, no SVGA chipset or 8514,
@@ -753,7 +760,12 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
             let i = (st.vga.crtc_index & 0x1f) as usize;
             st.vga.crtc[i] = v;
         }
-        0x201 | 0x330 | 0x331 | 0x378 => {}
+        0x201 | 0x330 | 0x331 => {}
+        // No parallel port (see port_in).
+        0x278..=0x27a | 0x378..=0x37a | 0x3bc..=0x3be => {
+            drop(st);
+            super::info_once(format!("out {port:04x}h: no parallel port (ignored)"));
+        }
         // Clear the FPU's busy latch (386/486 with an external coprocessor): nothing to do.
         0xf0 => {}
         // The read-only miscellaneous output port (3CCh): writes go nowhere on a VGA.

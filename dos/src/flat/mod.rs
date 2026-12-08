@@ -206,10 +206,18 @@ fn setup_real_mode(memory: &mut Memory, args: &str, exe_path: &str) {
     memory.write::<u16>(0x44a, 80); // columns
     memory.write::<u16>(0x463, 0x3d4); // CRTC port
     memory.write::<u8>(0x484, 24); // rows - 1
-    // No serial or parallel ports (0400h-0407h COM1-4, 0408h-040Dh LPT1-3: 0 = absent).
-    for a in (0x400..0x40e).step_by(2) {
-        memory.write::<u16>(a, 0);
-    }
+    // No serial or parallel ports: the base addresses of COM1-4 (0400h-0407h) and LPT1-3
+    // (0408h-040Dh) are 0 (absent).
+    memory.write::<u16>(0x400, 0); // COM1
+    memory.write::<u16>(0x402, 0); // COM2
+    memory.write::<u16>(0x404, 0); // COM3
+    memory.write::<u16>(0x406, 0); // COM4
+    memory.write::<u16>(0x408, 0); // LPT1
+    memory.write::<u16>(0x40a, 0); // LPT2
+    memory.write::<u16>(0x40c, 0); // LPT3
+    // The keyboard flags (0417h, 0418h): no shift, lock or held keys.
+    memory.write::<u8>(0x417, 0);
+    memory.write::<u8>(0x418, 0);
     // The keyboard buffer: empty (head = tail), at 001Eh-003Eh (0480h/0482h its bounds).
     memory.write::<u16>(0x41a, 0x1e);
     memory.write::<u16>(0x41c, 0x1e);
@@ -490,6 +498,21 @@ fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
         0x11 => ctx.cpu.regs.set_ax(0x0021),
         0x12 => ctx.cpu.regs.set_ax(640),
         0x03 => {}
+        // The user interrupts (RBIL INT 60h-67h, "reserved for user interrupt"): TSR drivers'
+        // APIs (int 66h: DIGPAK/MIDPAK sound drivers, among others). The handler the program
+        // installed runs; with none, no driver is resident: the BIOS's iret, registers
+        // unchanged (logged).
+        0x60..=0x67 => {
+            let (_, handler) = state().pm_vectors[n as usize];
+            if handler != DEFAULT_HANDLER && handler != DEFAULT_TIMER {
+                call_handler(ctx, handler, false);
+            } else {
+                info_once(format!(
+                    "int {n:02x}h (a user interrupt) ax={:04x}: no driver resident",
+                    ctx.cpu.regs.get_ax()
+                ));
+            }
+        }
         _ => {
             // A vector the program installed itself (e.g. its own software interrupt).
             let (_, handler) = state().pm_vectors[n as usize];

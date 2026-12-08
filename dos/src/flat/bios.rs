@@ -123,6 +123,24 @@ pub fn int10_real(ctx: &mut Context, real: Option<&Real>) {
             ctx.cpu.regs.set_al(0x1a);
             ctx.cpu.regs.set_bx(0x0008);
         }
+        // SVGA vendors' extensions (RBIL: AX=5Fxxh Chips & Technologies and Realtek,
+        // AX=6Fxxh Video7 and HP Vectra): this is a plain VGA with VBE. Their installation
+        // checks (5F00h: AL = 5Fh if supported; 6F00h BX=0000h: BX = 5637h 'V7' if present)
+        // then fail: registers unchanged, as a BIOS without them leaves them. Logged.
+        0x5f | 0x6f => super::info_once(format!(
+            "int 10h {ah:02x}{al:02x}h: SVGA vendor extension, not present (registers unchanged)"
+        )),
+        // The EGA Register Interface Library (EGA.SYS: F0h-F7h, FAh interrogate): not
+        // installed (RBIL INT 10/AH=FAh BX=0000h: BX = 0000h if not present); the other
+        // functions reach the BIOS, which ignores them. Logged.
+        0xf0..=0xf7 | 0xfa => {
+            if ah == 0xfa {
+                ctx.cpu.regs.set_bx(0);
+            }
+            super::info_once(format!(
+                "int 10h {ah:02x}h: EGA Register Interface Library not installed"
+            ));
+        }
         // VESA BIOS extensions (VBE 2.0).
         0x4f => {
             let di = if real.is_some() {
