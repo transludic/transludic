@@ -2037,6 +2037,110 @@ impl Realized {
         pairs
     }
 
+    /// The face's FONTSIGNATURE (fsUsb[4], fsCsb[2]): OS/2's Unicode and code page ranges
+    /// (version 0: Latin 1, or Symbol for a font starting at U+F000); a bitmap face's (Wine's
+    /// .fon: no OS/2) its charset's, Latin 1; with no ranges, Latin 1 for a Unicode cmap and
+    /// Symbol for a symbol one. Wine: dlls/win32u/freetype.c get_fontsig.
+    pub fn font_signature(&self, f: Option<&ttf_parser::Face>) -> [u32; 6] {
+        const FS_LATIN1: u32 = 1;
+        const FS_SYMBOL: u32 = 0x8000_0000;
+        let mut fs = [0u32; 6];
+        let os2 = f
+            .filter(|_| self.bitmap.is_none())
+            .and_then(|f| f.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")));
+        let be32 = |t: &[u8], at: usize| -> Option<u32> {
+            Some(u32::from_be_bytes(
+                t.get(at..at.checked_add(4)?)?.try_into().ok()?,
+            ))
+        };
+        let be16 = |t: &[u8], at: usize| -> Option<u16> {
+            let b = t.get(at..at.checked_add(2)?)?;
+            Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+        };
+        if let Some(t) = os2 {
+            for (i, at) in [42usize, 46, 50, 54].into_iter().enumerate() {
+                if let Some(v) = fs.get_mut(i) {
+                    *v = be32(t, at).unwrap_or(0);
+                }
+            }
+            if be16(t, 0).unwrap_or(0) == 0 {
+                let first = be16(t, 64).unwrap_or(0);
+                fs[4] = if (0xf000..0xf100).contains(&first) {
+                    FS_SYMBOL
+                } else {
+                    FS_LATIN1
+                };
+            } else {
+                fs[4] = be32(t, 78).unwrap_or(0);
+                fs[5] = be32(t, 82).unwrap_or(0);
+            }
+        } else if self.bitmap.is_some() {
+            fs[4] = FS_LATIN1; // the .fon's ANSI_CHARSET
+        }
+        if fs[4] == 0 {
+            if let Some(cmap) = f.and_then(|f| f.tables().cmap) {
+                for sub in cmap.subtables {
+                    if sub.is_unicode() || sub.platform_id == ttf_parser::PlatformId::Macintosh {
+                        fs[4] |= FS_LATIN1;
+                    } else if sub.platform_id == ttf_parser::PlatformId::Windows
+                        && sub.encoding_id == 0
+                    {
+                        fs[4] |= FS_SYMBOL;
+                    }
+                }
+            }
+        }
+        fs
+    }
+
+    /// GetFontUnicodeRanges' ranges: (first character, count) over the characters the Unicode
+    /// cmap maps to a glyph; none for a bitmap face (its .fon has no Unicode charmap in
+    /// Wine). Wine: dlls/win32u/freetype.c freetype_get_unicode_ranges.
+    pub fn unicode_ranges(&self, f: &ttf_parser::Face) -> Vec<(u16, u16)> {
+        if self.bitmap.is_some() {
+            return Vec::new();
+        }
+        let Some(cmap) = f.tables().cmap else {
+            return Vec::new();
+        };
+        // FreeType's choice: the full-repertoire Windows table (3, 10), else the BMP one.
+        let subs: Vec<_> = cmap
+            .subtables
+            .into_iter()
+            .filter(|s| s.is_unicode())
+            .collect();
+        let Some(sub) = subs
+            .iter()
+            .find(|s| s.platform_id == ttf_parser::PlatformId::Windows && s.encoding_id == 10)
+            .or_else(|| {
+                subs.iter()
+                    .find(|s| s.platform_id == ttf_parser::PlatformId::Windows)
+            })
+            .or_else(|| subs.first())
+        else {
+            return Vec::new();
+        };
+        let mut cps = Vec::new();
+        sub.codepoints(|c| {
+            if sub.glyph_index(c).is_some_and(|g| g.0 != 0) {
+                cps.push(c);
+            }
+        });
+        cps.sort_unstable();
+        cps.dedup();
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for c in cps {
+            match ranges.last_mut() {
+                Some((low, n)) if low.saturating_add(*n) == c => *n = n.saturating_add(1),
+                _ => ranges.push((c, 1)),
+            }
+        }
+        ranges
+            .into_iter()
+            .map(|(l, n)| (l as u16, n as u16))
+            .collect()
+    }
+
     /// GGO_NATIVE (or with `bezier`, GGO_BEZIER) records for glyph `g`; None for a bitmap
     /// face, which has no outline (Wine: "loaded a bitmap", GDI_ERROR). Wine: freetype.c
     /// freetype_get_glyph_outline. Its points are FreeType's hinted ones; ours are the outline

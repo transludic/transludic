@@ -1735,6 +1735,101 @@ pub fn RemoveFontResourceA(ctx: &mut Context, name: u32) -> bool {
     remove_font_resource(read_str(&ctx.memory, name, false))
 }
 
+// --- charsets ----------------------------------------------------------------------------------
+
+/// Wine: dlls/gdi32/text.c charset_info: charset, ANSI code page, fsCsb[0].
+const CHARSET_INFO: [(u32, u32, u32); 17] = [
+    (0, 1252, 0x1),          // ANSI_CHARSET, FS_LATIN1
+    (238, 1250, 0x2),        // EASTEUROPE_CHARSET, FS_LATIN2
+    (204, 1251, 0x4),        // RUSSIAN_CHARSET, FS_CYRILLIC
+    (161, 1253, 0x8),        // GREEK_CHARSET, FS_GREEK
+    (162, 1254, 0x10),       // TURKISH_CHARSET, FS_TURKISH
+    (177, 1255, 0x20),       // HEBREW_CHARSET, FS_HEBREW
+    (178, 1256, 0x40),       // ARABIC_CHARSET, FS_ARABIC
+    (186, 1257, 0x80),       // BALTIC_CHARSET, FS_BALTIC
+    (163, 1258, 0x100),      // VIETNAMESE_CHARSET, FS_VIETNAMESE
+    (222, 874, 0x10000),     // THAI_CHARSET, FS_THAI
+    (128, 932, 0x20000),     // SHIFTJIS_CHARSET, FS_JISJAPAN
+    (134, 936, 0x40000),     // GB2312_CHARSET, FS_CHINESESIMP
+    (129, 949, 0x80000),     // HANGEUL_CHARSET, FS_WANSUNG
+    (136, 950, 0x100000),    // CHINESEBIG5_CHARSET, FS_CHINESETRAD
+    (130, 1361, 0x200000),   // JOHAB_CHARSET, FS_JOHAB
+    (254, 65001, 0x4000000), // CP_UTF8
+    (2, 42, 0x8000_0000),    // SYMBOL_CHARSET, CP_SYMBOL, FS_SYMBOL
+];
+
+// Wine: dlls/gdi32/text.c TranslateCharsetInfo (TCI_SRCCHARSET 1 and TCI_SRCCODEPAGE 2 take
+// the value itself in lpSrc; TCI_SRCFONTSIG 3 a pointer to fsCsb)
+#[win32_derive::dllexport]
+pub fn TranslateCharsetInfo(ctx: &mut Context, lpSrc: u32, lpCs: u32, dwFlags: u32) -> bool {
+    let found = match dwFlags {
+        3 => {
+            let Some(csb) = read_ints(&ctx.memory, lpSrc, 1).first().map(|&v| v as u32) else {
+                return false;
+            };
+            CHARSET_INFO.iter().find(|c| c.2 & csb != 0)
+        }
+        2 => CHARSET_INFO.iter().find(|c| c.1 == lpSrc),
+        1 => CHARSET_INFO.iter().find(|c| c.0 == lpSrc),
+        _ => None,
+    };
+    let Some(&(charset, acp, csb)) = found else {
+        return false;
+    };
+    // CHARSETINFO: ciCharset, ciACP, FONTSIGNATURE (fsUsb[4], fsCsb[2]).
+    let v = [charset, acp, 0, 0, 0, 0, csb, 0];
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    guest::write_bytes(&mut ctx.memory, lpCs, &bytes)
+}
+
+// Wine: dlls/win32u/font.c NtGdiGetTextCharsetInfo, font_GetTextCharsetInfo (a bad DC:
+// DEFAULT_CHARSET; the font's FONTSIGNATURE when asked)
+#[win32_derive::dllexport]
+pub fn GetTextCharsetInfo(ctx: &mut Context, hdc: HDC, lpSig: u32, dwFlags: u32) -> u32 {
+    let _ = dwFlags;
+    let Some(info) = with_face(hdc, |r, f| (r.tm.charset as u32, r.font_signature(f))) else {
+        return 1; // DEFAULT_CHARSET
+    };
+    if lpSig != 0 {
+        let bytes: Vec<u8> = info.1.iter().flat_map(|x| x.to_le_bytes()).collect();
+        guest::write_bytes(&mut ctx.memory, lpSig, &bytes);
+    }
+    info.0
+}
+
+// Wine: dlls/gdi32/text.c GetTextCharset (GetTextCharsetInfo without a signature)
+#[win32_derive::dllexport]
+pub fn GetTextCharset(ctx: &mut Context, hdc: HDC) -> u32 {
+    GetTextCharsetInfo(ctx, hdc, 0, 0)
+}
+
+// Wine: dlls/win32u/font.c NtGdiGetFontUnicodeRanges, font_GetFontUnicodeRanges: the
+// GLYPHSET's size (cbThis, flAccel, cGlyphsSupported, cRanges, then WCRANGEs); 0 for a bad DC
+#[win32_derive::dllexport]
+pub fn GetFontUnicodeRanges(ctx: &mut Context, hdc: HDC, lpgs: u32) -> u32 {
+    let Some(ranges) = with_face(hdc, |r, f| {
+        f.map(|f| r.unicode_ranges(f)).unwrap_or_default()
+    }) else {
+        return 0;
+    };
+    let size = (ranges.len() as u32).saturating_mul(4).saturating_add(16);
+    if lpgs != 0 {
+        let supported = ranges
+            .iter()
+            .fold(0u32, |n, r| n.saturating_add(r.1 as u32));
+        let mut bytes: Vec<u8> = [size, 0, supported, ranges.len() as u32]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        for (low, n) in &ranges {
+            bytes.extend_from_slice(&low.to_le_bytes());
+            bytes.extend_from_slice(&n.to_le_bytes());
+        }
+        guest::write_bytes(&mut ctx.memory, lpgs, &bytes);
+    }
+    size
+}
+
 // --- drawing ---------------------------------------------------------------------------------
 
 /// The palette entry nearest a color. Wine: dlls/win32u/dibdrv/primitives.c
@@ -4063,6 +4158,77 @@ mod tests {
                 e.tm.internal_leading,
                 mul_div(height as i64, cell - em, cell),
                 "{family} leading"
+            );
+        }
+    }
+
+    /// Wine's gdi32 font.c test_TranslateCharsetInfo (every code page and charset: only the
+    /// table's, with its values) and test_GetFontUnicodeRanges; GetTextCharsetInfo's charset
+    /// and Tahoma's FONTSIGNATURE (its OS/2 ranges, as get_fontsig).
+    #[test]
+    fn charsets_and_ranges_as_wine() {
+        let mut ctx = context();
+        let tests: [(u32, u32, u32); 17] = [
+            (0, 1252, 1),
+            (238, 1250, 2),
+            (204, 1251, 4),
+            (161, 1253, 8),
+            (162, 1254, 0x10),
+            (177, 1255, 0x20),
+            (178, 1256, 0x40),
+            (186, 1257, 0x80),
+            (163, 1258, 0x100),
+            (222, 874, 0x10000),
+            (128, 932, 0x20000),
+            (134, 936, 0x40000),
+            (129, 949, 0x80000),
+            (136, 950, 0x100000),
+            (130, 1361, 0x200000),
+            (254, 65001, 0x04000000),
+            (2, 42, 0x80000000),
+        ];
+        let csi = |ctx: &Context| {
+            read_ints(&ctx.memory, OUT, 8)
+                .iter()
+                .map(|&v| v as u32)
+                .collect::<Vec<_>>()
+        };
+        for cp in 0..65536u32 {
+            let ok = TranslateCharsetInfo(&mut ctx, cp, OUT, 2);
+            let want = tests.iter().find(|t| t.1 == cp);
+            assert_eq!(ok, want.is_some(), "code page {cp}");
+            if let Some(&(cs, acp, csb)) = want {
+                assert_eq!(csi(&ctx), [cs, acp, 0, 0, 0, 0, csb, 0]);
+            }
+        }
+        for cs in 0..256u32 {
+            let ok = TranslateCharsetInfo(&mut ctx, cs, OUT, 1);
+            let want = tests.iter().find(|t| t.0 == cs);
+            assert_eq!(ok, want.is_some(), "charset {cs}");
+            if let Some(&(c, acp, csb)) = want {
+                assert_eq!(csi(&ctx), [c, acp, 0, 0, 0, 0, csb, 0]);
+            }
+        }
+        ctx.memory.write::<u32>(BUF, 0x8);
+        assert!(TranslateCharsetInfo(&mut ctx, BUF, OUT, 3));
+        assert_eq!(csi(&ctx)[0], 161);
+        assert!(!TranslateCharsetInfo(&mut ctx, 0, OUT, 4));
+
+        assert_eq!(GetFontUnicodeRanges(&mut ctx, HDC::null(), 0), 0);
+        assert_eq!(GetTextCharset(&mut ctx, HDC::null()), 1, "DEFAULT_CHARSET");
+        for face in ["Arial", "Tahoma"] {
+            let hdc = glyph_dc(&mut ctx, face, 16, 0, false);
+            let size = GetFontUnicodeRanges(&mut ctx, hdc, 0);
+            assert!(size > 16 && size < 0x3000, "{face} {size}");
+            assert_eq!(GetFontUnicodeRanges(&mut ctx, hdc, BUF), size);
+            let gs = read_ints(&ctx.memory, BUF, 4);
+            assert_eq!((gs[0] as u32, gs[3] as u32), (size, (size - 16) / 4));
+            assert_ne!(gs[3], 0, "{face}: ranges");
+            assert_eq!(GetTextCharsetInfo(&mut ctx, hdc, OUT, 0), 0, "ANSI_CHARSET");
+            assert_ne!(
+                read_ints(&ctx.memory, OUT + 16, 1)[0] & 1,
+                0,
+                "{face}: FS_LATIN1"
             );
         }
     }
