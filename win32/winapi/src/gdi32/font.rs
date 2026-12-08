@@ -26,6 +26,7 @@ pub const ANSI_CHARSET: u8 = 0;
 pub const DEFAULT_CHARSET: u8 = 1;
 pub const SYMBOL_CHARSET: u8 = 2;
 pub const OEM_CHARSET: u8 = 255;
+pub const OUT_TT_ONLY_PRECIS: u8 = 7;
 pub const FW_NORMAL: u16 = 400;
 pub const FW_SEMIBOLD: u16 = 600;
 pub const FW_BOLD: u16 = 700;
@@ -347,10 +348,17 @@ static REPLACED: &[&str] = &["Arial", "Times New Roman", "Courier New"];
 /// else the family matched. Wine: font.c get_gdi_font_name.
 pub fn reported_name(lf: &LogFont, face: &Face) -> String {
     let asked = lf.face_name.trim();
-    match REPLACED.iter().find(|r| eq_nocase(r, asked)) {
-        Some(r) => r.to_string(),
-        None => face.family.to_string(),
+    if let Some(r) = REPLACED.iter().find(|r| eq_nocase(r, asked)) {
+        return r.to_string();
     }
+    // A FontSubstitutes name (MS Shell Dlg, Helv...) is reported as the LOGFONT has it
+    // (Wine: font.c select_font's font->use_logfont_name = substituted; get_gdi_font_name).
+    // (Only when the substitute's family was the one found: Wine clears `substituted` when it
+    // falls back to find_any_face.)
+    if substitute(asked).is_some_and(|to| eq_nocase(to, face.family)) {
+        return lf.face_name.clone();
+    }
+    face.family.to_string()
 }
 
 /// A family with no face of ours: the substitute named here, logged (faked!) once per name.
@@ -393,15 +401,22 @@ fn eq_nocase(a: &str, b: &str) -> bool {
 /// Wine: dlls/win32u/font.c find_matching_face (substitutes, then the family by name, then by
 /// charset and pitch and family; bold and italic synthesised when the family lacks them).
 pub fn find_face(lf: &LogFont) -> (&'static Face, bool, bool) {
-    let want_bold = lf.weight >= FW_SEMIBOLD as i32;
+    // Wine: font.c find_best_matching_face and create_gdi_font: bold is a weight over 550.
+    let want_bold = lf.weight > 550;
     let want_italic = lf.italic != 0;
     let mut name = lf.face_name.trim();
     if let Some(&(_, to)) = SUBSTITUTES.iter().find(|(from, _)| eq_nocase(from, name)) {
         name = to;
     }
-    fn family(name: &str) -> impl Iterator<Item = &'static Face> + '_ {
-        FACES.iter().filter(move |f| eq_nocase(f.family, name))
-    }
+    // OUT_TT_ONLY_PRECIS: no bitmap faces (Wine: font.c font_SelectFont's can_use_bitmap and
+    // can_select_face); the bitmap-only families then match as if unknown.
+    let can_use_bitmap = lf.out_precision != OUT_TT_ONLY_PRECIS;
+    let family = move |name: &str| {
+        let name = name.to_string();
+        FACES
+            .iter()
+            .filter(move |f| eq_nocase(f.family, &name) && (can_use_bitmap || !is_bitmap(f)))
+    };
     let named = family(name).next().is_some();
     if !named && !name.is_empty() {
         if let Some(&(_, to)) = NEAREST.iter().find(|(from, _)| eq_nocase(from, name)) {
@@ -432,7 +447,7 @@ pub fn find_face(lf: &LogFont) -> (&'static Face, bool, bool) {
             ((bold != want_bold) as u32) << 1 | (f.italic != want_italic) as u32
         })
         .unwrap_or(&TAHOMA);
-    let fake_bold = want_bold && best.weight < FW_SEMIBOLD;
+    let fake_bold = want_bold && best.weight < 550;
     let fake_italic = want_italic && !best.italic;
     (best, fake_bold, fake_italic)
 }
@@ -564,6 +579,9 @@ pub struct Realized {
     pub x_scale: f32,
     pub fake_bold: bool,
     pub fake_italic: bool,
+    /// A bitmap-only face's strike and its integer vertical scale (select_strike); None for an
+    /// outline face.
+    pub bitmap: Option<(&'static Strike, i32)>,
     pub tm: TextMetric,
 }
 
@@ -957,6 +975,152 @@ pub fn metrics(face: &Face) -> Metrics {
         })
 }
 
+/// A bitmap-only face's size, as the FNT header Wine builds for it.
+///
+/// Wine registers MS Sans Serif, System, Courier, Small Fonts and Fixedsys from .fon files.
+/// tools/sfnt2fon/sfnt2fon.c (fill_fontinfo) makes them from the same .ttf files we ship, one
+/// FNT per `#pragma makedep font` size in fonts/<face>.sfd. win32u/freetype.c skips the .ttf
+/// files themselves ("Wine bitmap-only TrueType font", which has an EBSC table). Each strike is a
+/// non-scalable face of its own: win32u/font.c find_best_matching_face picks one by height, and
+/// freetype.c freetype_set_bitmap_text_metrics takes its TEXTMETRIC from the header.
+///
+/// These rows are the code page 1252, 96 dpi files (sserife.fon, vgasys.fon, coure.fon,
+/// smalle.fon, vgafix.fon), read from sfnt2fon's output. They agree with Wine's gdi32 font.c
+/// test_bitmap_font_metrics table. bitmap_strikes_match_files checks them against the .ttf files.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Strike {
+    /// dfPixHeight: the strike's pixels per em, and tmHeight.
+    pub height: i32,
+    pub ascent: i32,
+    pub internal_leading: i32,
+    pub external_leading: i32,
+    /// dfAvgWidth (sfnt2fon's command line) and dfMaxWidth (the widest advance, 0x20..=0xff).
+    pub avg_width: i32,
+    pub max_width: i32,
+    pub weight: u16,
+    /// tmDefaultChar (sfnt2fon -d).
+    pub default_char: u8,
+    /// dfPitchAndFamily: TMPF_FIXED_PITCH (variable pitch) and FF_*, without TMPF_VECTOR or
+    /// TMPF_TRUETYPE.
+    pub pitch_and_family: u8,
+}
+
+const fn strike(
+    height: i32,
+    ascent: i32,
+    internal_leading: i32,
+    avg_width: i32,
+    max_width: i32,
+    weight: u16,
+    default_char: u8,
+    pitch_and_family: u8,
+) -> Strike {
+    Strike {
+        height,
+        ascent,
+        internal_leading,
+        external_leading: 0,
+        avg_width,
+        max_width,
+        weight,
+        default_char,
+        pitch_and_family,
+    }
+}
+
+/// The bitmap-only faces' strikes, in height order, as Wine's fonts/Makefile builds them:
+/// `sfnt2fon -d <default> <ppem>,1252,<avg width>...`. The first character is 0x20, the last
+/// 0xff, the break character 0x20, the charset ANSI.
+static STRIKES: &[(&str, &[Strike])] = &[
+    // sserife.fon: -d 129 13,1252,5 16,1252,7 20,1252,8
+    (
+        "ms_sans_serif.ttf",
+        &[
+            strike(13, 11, 2, 5, 11, 400, 129, 0x21),
+            strike(16, 13, 3, 7, 14, 400, 129, 0x21),
+            strike(20, 16, 4, 8, 16, 400, 129, 0x21),
+        ],
+    ),
+    // vgasys.fon: -d 128 16,1252,7
+    ("system.ttf", &[strike(16, 13, 3, 7, 15, 700, 128, 0x21)]),
+    // coure.fon: -d 128 13,1252,8 (sfnt2fon gives Courier no internal leading)
+    ("courier.ttf", &[strike(13, 11, 0, 8, 8, 400, 128, 0x30)]),
+    // smalle.fon: -d 128 11,1252,5
+    ("small_fonts.ttf", &[strike(11, 9, 2, 5, 9, 400, 128, 0x21)]),
+    // vgafix.fon: -d 128 15,1252,8 (sfnt2fon gives Fixedsys an internal leading of 3)
+    ("fixedsys.ttf", &[strike(15, 12, 3, 8, 8, 400, 128, 0x30)]),
+];
+
+/// A face's strikes: empty for a scalable (outline) face.
+pub fn strikes(face: &Face) -> &'static [Strike] {
+    STRIKES
+        .iter()
+        .find(|(f, _)| *f == face.file)
+        .map_or(&[], |(_, s)| s)
+}
+
+/// Whether a face is bitmap-only (Wine: !face->scalable).
+pub fn is_bitmap(face: &Face) -> bool {
+    !strikes(face).is_empty()
+}
+
+/// The strike a LOGFONT height gets, and its integer scale.
+/// - The strike: Wine: dlls/win32u/font.c find_best_matching_face. A positive height is compared
+///   with the strike's height, a negative one with its height less its internal leading. It
+///   takes the largest strike at or below the request, else the smallest above it. Each
+///   strike is a face of its own there, in height order.
+/// - The scale: Wine: font.c select_font's "Windows uses integer scaling factors for bitmap
+///   fonts" block.
+pub fn select_strike(strikes: &'static [Strike], lf_height: i32) -> Option<(&'static Strike, i32)> {
+    let diff_of = |s: &Strike| -> i32 {
+        if lf_height > 0 {
+            lf_height.saturating_sub(s.height)
+        } else {
+            lf_height
+                .saturating_neg()
+                .saturating_sub(s.height.saturating_sub(s.internal_leading))
+        }
+    };
+    let mut best: Option<(&'static Strike, i32)> = None;
+    for s in strikes {
+        let diff = diff_of(s);
+        let better = match best {
+            None => true,
+            Some((_, best_diff)) => {
+                (best_diff > 0 && diff >= 0 && diff < best_diff)
+                    || (best_diff < 0 && diff > best_diff)
+            }
+        };
+        if better {
+            best = Some((s, diff));
+            if diff == 0 {
+                break;
+            }
+        }
+    }
+    let (s, diff) = best?;
+    let fh = s.height.max(1);
+    let mut height = lf_height.saturating_abs();
+    if height != 0 {
+        height = diff;
+    }
+    height = height.saturating_add(fh);
+    let mut scale = height
+        .saturating_add(fh)
+        .saturating_sub(1)
+        .checked_div(fh)
+        .unwrap_or(1);
+    let scaled_height = scale.saturating_mul(fh);
+    // Only jump to the next height if the difference <= 25% original height; the jump between
+    // unscaled and doubled is delayed by 1. (fh / 4: fh is positive.)
+    let quarter = fh >> 2;
+    let over = scaled_height.saturating_sub(height);
+    if (scale > 2 && over > quarter) || (scale == 2 && over > quarter.saturating_sub(1)) {
+        scale = scale.saturating_sub(1);
+    }
+    Some((s, scale.max(1)))
+}
+
 /// Wine: dlls/win32u/freetype.c calc_ppem_for_height.
 fn calc_ppem_for_height(m: &Metrics, height: i32) -> i64 {
     const MAX_PPEM: i64 = (1 << 16) - 1;
@@ -993,7 +1157,11 @@ impl Realized {
             );
         }
         let m = metrics(face);
-        let ppem = calc_ppem_for_height(&m, lf.height);
+        let bitmap = select_strike(strikes(face), lf.height);
+        let ppem = match bitmap {
+            Some((s, _)) => s.height as i64,
+            None => calc_ppem_for_height(&m, lf.height),
+        };
         let units_per_em = m.upem.max(1);
         let em_scale = mul_div(ppem, 1 << 16, units_per_em);
         let mut r = Realized {
@@ -1006,17 +1174,98 @@ impl Realized {
             x_scale: 1.0,
             fake_bold,
             fake_italic,
+            bitmap,
             tm: TextMetric::default(),
         };
-        r.tm = r.text_metrics(&m);
-        // lfWidth: the average character width asked for, the glyphs stretched to it
-        // (Wine: freetype.c, font->scale_x from lfWidth over the face's average width).
-        if lf.width > 0 && r.tm.ave_char_width > 0 {
-            r.x_scale = lf.width as f32 / r.tm.ave_char_width as f32;
-            r.tm.ave_char_width = lf.width;
-            r.tm.max_char_width = (r.tm.max_char_width as f32 * r.x_scale).round() as i32;
-        }
+        let tm = match bitmap {
+            Some((s, _)) => r.bitmap_text_metrics(s),
+            None => r.text_metrics(&m),
+        };
+        let (tm, x_scale) = r.scale_font_metrics(tm);
+        r.tm = tm;
+        r.x_scale = x_scale as f32;
         r
+    }
+
+    /// Wine: dlls/win32u/font.c scale_font_metrics, with select_font's aveWidth (lfWidth when
+    /// lfHeight isn't 0; SelectFont takes its absolute value). The heights scale by the bitmap
+    /// scale, the widths by lfWidth over the average width (else the bitmap scale); a
+    /// synthesised bold is a pixel wider, and a bitmap one overhangs a pixel. Returns the
+    /// metrics and the horizontal scale glyphs are drawn and measured at.
+    fn scale_font_metrics(&self, mut tm: TextMetric) -> (TextMetric, f64) {
+        let scale_y = self.bitmap.map_or(1, |(_, s)| s);
+        let mut ave_width = if self.lf.height != 0 {
+            self.lf.width.saturating_abs()
+        } else {
+            0
+        };
+        // "Make sure that the font has sane width/height ratio"
+        if ave_width != 0
+            && tm.height > 0
+            && ave_width
+                .saturating_add(tm.height)
+                .saturating_sub(1)
+                .checked_div(tm.height)
+                .unwrap_or(0)
+                > 100
+        {
+            ave_width = 0;
+        }
+        let scale_x = if ave_width != 0 && tm.ave_char_width > 0 {
+            ave_width as f64 / tm.ave_char_width as f64
+        } else {
+            scale_y as f64
+        };
+        // GDI_ROUND
+        let sx = |v: i32| ((v as f64) * scale_x + 0.5).floor() as i32;
+        let sy = |v: i32| v.saturating_mul(scale_y);
+        tm.height = sy(tm.height);
+        tm.ascent = sy(tm.ascent);
+        tm.descent = sy(tm.descent);
+        tm.internal_leading = sy(tm.internal_leading);
+        tm.external_leading = sy(tm.external_leading);
+        tm.overhang = sx(tm.overhang);
+        if self.fake_bold {
+            if self.bitmap.is_some() {
+                tm.overhang = tm.overhang.saturating_add(1);
+            }
+            tm.ave_char_width = tm.ave_char_width.saturating_add(1);
+            tm.max_char_width = tm.max_char_width.saturating_add(1);
+        }
+        tm.ave_char_width = sx(tm.ave_char_width);
+        tm.max_char_width = sx(tm.max_char_width);
+        (tm, scale_x)
+    }
+
+    /// Wine: dlls/win32u/freetype.c freetype_set_bitmap_text_metrics, from the strike's FNT
+    /// header (see Strike).
+    fn bitmap_text_metrics(&self, s: &Strike) -> TextMetric {
+        TextMetric {
+            height: s.height,
+            ascent: s.ascent,
+            descent: s.height.saturating_sub(s.ascent),
+            internal_leading: s.internal_leading,
+            external_leading: s.external_leading,
+            ave_char_width: s.avg_width,
+            max_char_width: s.max_width,
+            weight: if self.fake_bold {
+                FW_BOLD as i32
+            } else {
+                s.weight as i32
+            },
+            overhang: 0,
+            digitized_aspect_x: 96,
+            digitized_aspect_y: 96,
+            first_char: 0x20,
+            last_char: 0xff,
+            default_char: s.default_char as u16,
+            break_char: 0x20,
+            italic: 0,
+            underlined: if self.lf.underline != 0 { 255 } else { 0 },
+            struck_out: if self.lf.strike_out != 0 { 255 } else { 0 },
+            pitch_and_family: s.pitch_and_family,
+            charset: ANSI_CHARSET,
+        }
     }
 
     /// The face's file (None, logged, when it can't be read: no glyphs then).
@@ -1131,6 +1380,15 @@ impl Realized {
     /// A character's advance in pixels (rounded as GDI's integer widths are).
     pub fn advance(&self, f: &ttf_parser::Face, c: u32) -> i32 {
         let g = self.glyph(f, c);
+        // A bitmap face: the strike's own advance (the FNT char table's width), scaled, rounded
+        // up, then a synthesised bold's pixel (Wine: freetype.c get_advance_metric, the scale
+        // matrix from get_transform_matrices).
+        if let Some((s, _)) = self.bitmap {
+            if let Some(adv) = strike_advance(f, s.height, g) {
+                let px = (adv as f64 * self.x_scale as f64).ceil() as i32;
+                return px.saturating_add(self.fake_bold as i32);
+            }
+        }
         let adv = f.glyph_hor_advance(g).unwrap_or(0) as i64;
         let px = (adv as f64 * self.ppem as f64 / self.units_per_em as f64) * self.x_scale as f64;
         let px = px.round() as i32;
@@ -1205,27 +1463,47 @@ impl Realized {
         let antialias = matches!(self.lf.quality, 4 | 5 | 6); // ANTIALIASED, CLEARTYPE, CLEARTYPE_NATURAL
         let slant = if self.fake_italic { 0.2 } else { 0.0 };
         let mut pen_x = 0i32;
-        // Embedded bitmaps (EBDT) where a strike is the font's size, for 1-bit text with no
-        // transform, as FreeType loads them (Wine: freetype.c get_glyph_outline, FT_LOAD_NO_BITMAP
-        // only for other formats or matrices). MS Sans Serif, System, Courier, Fixedsys and Small
-        // Fonts are only bitmaps (their outlines are empty).
+        // An outline face's embedded bitmaps (EBDT, Tahoma's) where a strike is the font's size,
+        // for 1-bit text with no transform, as FreeType loads them (Wine: freetype.c
+        // get_glyph_outline, FT_LOAD_NO_BITMAP only for other formats or matrices).
         let strikes_ok = !antialias && self.x_scale == 1.0 && !self.fake_bold && !self.fake_italic;
         let ppem = self.ppem.clamp(1, u16::MAX as i64) as u16;
         for (&c, &adv) in text.iter().zip(&advances) {
             let g = self.glyph(&f, c);
+            // A bitmap face always draws from its strike, whatever the quality: FreeType ignores
+            // FT_LOAD_NO_BITMAP for a bitmap-only face (Wine: freetype.c
+            // freetype_get_glyph_outline). Synthesised bold ORs each row with itself a pixel to
+            // the right (get_mono_glyph_bitmap's fake_bold); there's no synthesised italic for
+            // bitmaps.
+            // Wine copies a bitmap glyph at the strike's size even when the font is scaled
+            // (FreeType can't transform bitmaps), though its metrics are scaled; we replicate its
+            // pixels by the scale, as Windows draws a scaled raster font.
+            if let Some((s, scale_y)) = self.bitmap {
+                if let Some(img) = f
+                    .glyph_raster_image(g, s.height.clamp(1, u16::MAX as i32) as u16)
+                    .filter(|i| i.pixels_per_em as i32 == s.height)
+                {
+                    let top = (s.ascent)
+                        .saturating_sub(img.y as i32)
+                        .saturating_sub(img.height as i32)
+                        .saturating_mul(scale_y);
+                    let left = ((img.x as f64) * self.x_scale as f64).floor() as i32;
+                    blit_strike_scaled(
+                        &img,
+                        &mut out,
+                        (w, h),
+                        (pen_x.saturating_add(left), top),
+                        (self.x_scale as f64, scale_y),
+                        self.fake_bold,
+                    );
+                }
+                pen_x = pen_x.saturating_add(adv);
+                continue;
+            }
             let image = f.glyph_raster_image(g, ppem);
             let exact = image.filter(|i| strikes_ok && i.pixels_per_em == ppem);
             let bbox = f.glyph_bounding_box(g);
-            // No exact strike and no outline: the nearest strike, where FreeType would draw
-            // nothing (faked!: a bitmap font at a size it lacks).
-            let nearest = image.filter(|_| exact.is_none() && bbox.is_none());
-            if nearest.is_some() {
-                crate::faked::faked!(
-                    "gdi32",
-                    "a bitmap-only font at a size without a strike: its nearest strike drawn"
-                );
-            }
-            if let Some(img) = exact.or(nearest) {
+            if let Some(img) = exact {
                 let top = (self.tm.ascent as i32)
                     .saturating_sub(img.y as i32)
                     .saturating_sub(img.height as i32);
@@ -1338,6 +1616,132 @@ fn blit_strike(
             }
         }
     }
+}
+
+/// An embedded bitmap glyph into the coverage buffer `size` at `at`, each pixel `scale` (x, y)
+/// pixels, and with `bold` a pixel more to its right.
+fn blit_strike_scaled(
+    img: &ttf_parser::RasterGlyphImage,
+    out: &mut [u8],
+    size: (u32, u32),
+    at: (i32, i32),
+    scale: (f64, i32),
+    bold: bool,
+) {
+    let (iw, ih) = (img.width as usize, img.height as usize);
+    let (sx, sy) = scale;
+    let mut one = vec![0u8; iw.saturating_mul(ih)];
+    blit_strike(img, &mut one, iw as u32, ih as u32, 0, 0);
+    let (w, h) = size;
+    for y in 0..ih {
+        for x in 0..iw {
+            if one.get(y.saturating_mul(iw).saturating_add(x)) != Some(&255) {
+                continue;
+            }
+            let x0 = ((x as f64) * sx).floor() as i32;
+            let x1 = ((x.saturating_add(1) as f64) * sx).floor() as i32;
+            let x1 = x1.max(x0.saturating_add(1)).saturating_add(bold as i32);
+            let y0 = (y as i32).saturating_mul(sy);
+            for py in y0..y0.saturating_add(sy) {
+                let py = at.1.saturating_add(py);
+                if py < 0 || py as u32 >= h {
+                    continue;
+                }
+                for px in x0..x1 {
+                    let px = at.0.saturating_add(px);
+                    if px < 0 || px as u32 >= w {
+                        continue;
+                    }
+                    let i = (py as usize)
+                        .saturating_mul(w as usize)
+                        .saturating_add(px as usize);
+                    if let Some(o) = out.get_mut(i) {
+                        *o = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A glyph's advance in a strike (EBLC/EBDT; the same tables FreeType's sfnt driver reads for
+/// an embedded bitmap's metrics). Index subtable formats 1 to 5; image formats with small
+/// (1, 2, 8) or big (6, 7, 9) metrics, or the index's (5). None: the glyph isn't in the strike.
+fn strike_advance(f: &ttf_parser::Face, ppem: i32, g: ttf_parser::GlyphId) -> Option<i32> {
+    let eblc = f.raw_face().table(ttf_parser::Tag::from_bytes(b"EBLC"))?;
+    let ebdt = f.raw_face().table(ttf_parser::Tag::from_bytes(b"EBDT"))?;
+    // Offsets are checked: a font with bad offsets has no advance here (hmtx's is used).
+    let at = |base: usize, plus: usize| base.checked_add(plus);
+    let u8_at = |t: &[u8], o: usize| t.get(o).copied();
+    let u16_at = |t: &[u8], o: usize| -> Option<u16> {
+        Some(u16::from_be_bytes(t.get(o..at(o, 2)?)?.try_into().ok()?))
+    };
+    let u32_at = |t: &[u8], o: usize| -> Option<usize> {
+        Some(u32::from_be_bytes(t.get(o..at(o, 4)?)?.try_into().ok()?) as usize)
+    };
+    // smallGlyphMetrics and bigGlyphMetrics both have the horizontal advance at byte 4.
+    let advance_at = |t: &[u8], o: usize| u8_at(t, at(o, 4)?).map(i32::from);
+    let gid = g.0;
+    let sizes = u32_at(eblc, 4)?;
+    for i in 0..sizes {
+        // bitmapSizeTable (48 bytes): ppemY at 45, start and end glyph at 40 and 42.
+        let st = at(8, i.checked_mul(48)?)?;
+        if i32::from(u8_at(eblc, at(st, 45)?)?) != ppem {
+            continue;
+        }
+        let (first, last) = (u16_at(eblc, at(st, 40)?)?, u16_at(eblc, at(st, 42)?)?);
+        if gid < first || gid > last {
+            return None;
+        }
+        let array = u32_at(eblc, st)?;
+        for j in 0..u32_at(eblc, at(st, 8)?)? {
+            let e = at(array, j.checked_mul(8)?)?;
+            let (lo, hi) = (u16_at(eblc, e)?, u16_at(eblc, at(e, 2)?)?);
+            if gid < lo || gid > hi {
+                continue;
+            }
+            let sub = at(array, u32_at(eblc, at(e, 4)?)?)?;
+            let (index_format, image_format) = (u16_at(eblc, sub)?, u16_at(eblc, at(sub, 2)?)?);
+            let image_base = u32_at(eblc, at(sub, 4)?)?;
+            let k = usize::from(gid.checked_sub(lo)?);
+            let offset = match index_format {
+                1 => u32_at(eblc, at(at(sub, 8)?, k.checked_mul(4)?)?)?,
+                3 => usize::from(u16_at(eblc, at(at(sub, 8)?, k.checked_mul(2)?)?)?),
+                // Constant metrics: imageSize, then bigGlyphMetrics.
+                2 => return advance_at(eblc, at(sub, 12)?),
+                5 => {
+                    let n = u32_at(eblc, at(sub, 20)?)?;
+                    let ids = at(sub, 24)?;
+                    let listed = (0..n).any(|x| {
+                        x.checked_mul(2)
+                            .and_then(|o| at(ids, o))
+                            .and_then(|o| u16_at(eblc, o))
+                            == Some(gid)
+                    });
+                    return if listed {
+                        advance_at(eblc, at(sub, 12)?)
+                    } else {
+                        None
+                    };
+                }
+                4 => {
+                    let n = u32_at(eblc, at(sub, 8)?)?;
+                    let pairs = at(sub, 12)?;
+                    let pair = (0..n)
+                        .filter_map(|x| at(pairs, x.checked_mul(4)?))
+                        .find(|&o| u16_at(eblc, o) == Some(gid))?;
+                    usize::from(u16_at(eblc, at(pair, 2)?)?)
+                }
+                _ => return None,
+            };
+            return match image_format {
+                1 | 2 | 6 | 7 | 8 | 9 => advance_at(ebdt, at(image_base, offset)?),
+                _ => None,
+            };
+        }
+        return None;
+    }
+    None
 }
 
 /// ttf-parser's outline into the rasteriser: font units to pixels, y down from the cell's top.
@@ -1585,6 +1989,212 @@ mod tests {
                 "{face}: below the baseline"
             );
         }
+    }
+
+    /// The strike a height gets and its scale (Wine: font.c find_best_matching_face and
+    /// select_font): the largest at or below the request, else the smallest above; a negative
+    /// height is the strike's height less its internal leading.
+    #[test]
+    fn bitmap_strike_selection_as_wine() {
+        let sans = FACES.iter().find(|f| f.family == "MS Sans Serif").unwrap();
+        let courier = FACES.iter().find(|f| f.family == "Courier").unwrap();
+        for (face, req, height, scale) in [
+            (sans, 0, 13, 1),
+            (sans, 12, 13, 1),
+            (sans, 13, 13, 1),
+            (sans, 15, 13, 1),
+            (sans, 16, 16, 1),
+            (sans, 18, 16, 1),
+            (sans, 20, 20, 1),
+            (sans, 26, 20, 1),
+            (sans, -11, 13, 1),
+            (sans, -13, 16, 1),
+            (sans, -16, 20, 1),
+            (courier, 12, 13, 1),
+            (courier, 26, 13, 2),
+            (courier, 39, 13, 3),
+        ] {
+            let (s, sc) = select_strike(strikes(face), req).unwrap();
+            assert_eq!((s.height, sc), (height, scale), "{} at {req}", face.family);
+        }
+        assert!(select_strike(strikes(&TAHOMA), 12).is_none());
+    }
+
+    /// Wine's gdi32 font.c test_bitmap_font_metrics rows (96 dpi, code page 1252) for the sizes
+    /// Wine's .fon files have, and test_stock_fonts' heights: ANSI_VAR_FONT (MS Sans Serif 12),
+    /// ANSI_FIXED_FONT (Courier 12) and SYSTEM_FONT (System 16) are 13, 13 and 16 high.
+    #[test]
+    fn bitmap_font_metrics_as_wine() {
+        // face, weight, height, ascent, descent, internal and external leading, average and
+        // maximum width, first, last, default and break characters
+        for (face, weight, height, ascent, descent, il, el, ave, max, first, last, def, brk) in [
+            (
+                "MS Sans Serif",
+                400,
+                13,
+                11,
+                2,
+                2,
+                0,
+                5,
+                11,
+                0x20,
+                0xff,
+                0x81,
+                0x20,
+            ),
+            (
+                "MS Sans Serif",
+                400,
+                16,
+                13,
+                3,
+                3,
+                0,
+                7,
+                14,
+                0x20,
+                0xff,
+                0x81,
+                0x20,
+            ),
+            (
+                "MS Sans Serif",
+                400,
+                20,
+                16,
+                4,
+                4,
+                0,
+                8,
+                16,
+                0x20,
+                0xff,
+                0x81,
+                0x20,
+            ),
+            // Windows' System is 14 wide at most; Wine's vgasys.fon 15.
+            (
+                "System", 700, 16, 13, 3, 3, 0, 7, 15, 0x20, 0xff, 0x80, 0x20,
+            ),
+            (
+                "Fixedsys", 400, 15, 12, 3, 3, 0, 8, 8, 0x20, 0xff, 0x80, 0x20,
+            ),
+        ] {
+            let r = Realized::new(&lf(face, height, 0));
+            let tm = &r.tm;
+            assert_eq!(
+                (tm.weight, tm.height, tm.ascent, tm.descent),
+                (weight, height, ascent, descent),
+                "{face} {height}"
+            );
+            assert_eq!(
+                (tm.internal_leading, tm.external_leading),
+                (il, el),
+                "{face} {height}"
+            );
+            assert_eq!((tm.ave_char_width, tm.max_char_width), (ave, max), "{face}");
+            assert_eq!(
+                (tm.first_char, tm.last_char, tm.default_char, tm.break_char),
+                (first, last, def, brk),
+                "{face}"
+            );
+            assert_eq!(
+                tm.pitch_and_family & 0x06,
+                0,
+                "{face}: not TMPF_VECTOR/TRUETYPE"
+            );
+            assert_eq!(tm.overhang, 0);
+        }
+        for (face, height, weight, want) in [
+            ("MS Sans Serif", 12, 400, 13),
+            ("Courier", 12, 400, 13),
+            ("System", 16, 700, 16),
+        ] {
+            assert_eq!(
+                Realized::new(&lf(face, height, weight)).tm.height,
+                want,
+                "{face}"
+            );
+        }
+    }
+
+    /// Wine's test_fake_bold_font (bitmap half) and scale_font_metrics: Courier bold is a
+    /// pixel wider and overhangs one; doubled (height 26) the widths double first.
+    #[test]
+    fn bitmap_fake_bold_and_scaling_as_wine() {
+        use_wine_fonts();
+        for (height, diff) in [(0, 1), (26, 2)] {
+            let normal = Realized::new(&lf("Courier", height, 400));
+            let bold = Realized::new(&lf("Courier", height, 700));
+            assert!(bold.fake_bold);
+            let (n, b) = (&normal.tm, &bold.tm);
+            assert_eq!((n.height, n.ascent), (b.height, b.ascent));
+            assert_eq!(b.ave_char_width - n.ave_char_width, diff, "at {height}");
+            assert_eq!(b.max_char_width - n.max_char_width, diff, "at {height}");
+            assert_eq!((n.overhang, b.overhang), (0, 1));
+            let (wn, wb) = (normal.advances(&['v' as u32]), bold.advances(&['v' as u32]));
+            assert_eq!(wn[0] + 1, wb[0], "GetCharWidth at {height}");
+        }
+        let x2 = Realized::new(&lf("Courier", 26, 400));
+        assert_eq!((x2.tm.height, x2.tm.ascent, x2.tm.descent), (26, 22, 4));
+        assert_eq!(x2.advances(&['A' as u32]), vec![16]);
+    }
+
+    /// OUT_TT_ONLY_PRECIS takes no bitmap face (Wine: font_SelectFont's can_use_bitmap).
+    #[test]
+    fn tt_only_precision_skips_bitmap_faces() {
+        let mut l = lf("MS Sans Serif", 12, 400);
+        l.out_precision = OUT_TT_ONLY_PRECIS;
+        let r = Realized::new(&l);
+        assert!(r.bitmap.is_none());
+        assert_ne!(r.face.family, "MS Sans Serif");
+    }
+
+    /// The strike rows against the .ttf files sfnt2fon builds the .fon files from: a strike of
+    /// that size whose EBLC ascender is the row's, the widest advance over 0x20..=0xff (code
+    /// page 1252) the row's maximum width, and MS Sans Serif's "A" as Wine's FNT tables have
+    /// it (7, 9 and 11).
+    #[test]
+    fn bitmap_strikes_match_files() {
+        use_wine_fonts();
+        for (file, rows) in STRIKES {
+            let face = FACES.iter().find(|f| f.file == *file).unwrap();
+            let data = font_file(face).unwrap();
+            let f = ttf_parser::Face::parse(&data, 0).unwrap();
+            let eblc = f
+                .raw_face()
+                .table(ttf_parser::Tag::from_bytes(b"EBLC"))
+                .unwrap();
+            let n = u32::from_be_bytes(eblc[4..8].try_into().unwrap()) as usize;
+            for s in *rows {
+                let table = (0..n)
+                    .map(|i| &eblc[8 + 48 * i..8 + 48 * (i + 1)])
+                    .find(|t| t[45] as i32 == s.height)
+                    .unwrap_or_else(|| panic!("{file}: no {} strike", s.height));
+                assert_eq!(
+                    table[16] as i8 as i32, s.ascent,
+                    "{file} {}: ascent",
+                    s.height
+                );
+                let r = Realized::new(&LogFont {
+                    height: s.height,
+                    face_name: face.family.into(),
+                    ..Default::default()
+                });
+                let cp1252: Vec<u32> = (0x20u8..=0xff)
+                    .map(|b| crate::kernel32::cp1252_to_unicode(b) as u32)
+                    .collect();
+                let widest = r.advances(&cp1252).into_iter().max().unwrap();
+                assert_eq!(widest, s.max_width, "{file} {}: max width", s.height);
+            }
+        }
+        let sans = FACES.iter().find(|f| f.family == "MS Sans Serif").unwrap();
+        let a: Vec<i32> = strikes(sans)
+            .iter()
+            .map(|s| Realized::new(&lf("MS Sans Serif", s.height, 0)).advances(&['A' as u32])[0])
+            .collect();
+        assert_eq!(a, vec![7, 9, 11]);
     }
 
     /// Natively the fonts come from THESEUS_FONTS when the program's tree has none.

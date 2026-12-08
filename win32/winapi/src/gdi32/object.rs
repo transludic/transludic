@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use runtime::Context;
 
-use crate::{
-    gdi32::{self, Bitmap, COLORREF, HDC, HGDIOBJ, HPEN},
-};
+use crate::gdi32::{self, Bitmap, COLORREF, HDC, HGDIOBJ, HPEN};
 
 #[derive(Debug, Clone)]
 pub struct Brush(pub COLORREF);
@@ -211,12 +209,17 @@ pub fn GetStockObject(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> 
 
 #[win32_derive::dllexport]
 pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
+    // Wine: dlls/gdi32/objects.c SelectObject: an unknown DC is NULL with ERROR_INVALID_HANDLE
+    // (gdi32/dc.c get_dc_attr); an unknown object selects nothing (NULL).
+    let state = &mut *gdi32::lock();
+    if state.dcs.get(hdc).is_none() {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return HGDIOBJ::null();
+    }
     if h.is_null_or_invalid() {
         log::warn!("SelectObject: ignoring null select, likely from a prior stub");
         return HGDIOBJ::null();
     }
-    // Wine: dlls/gdi32/objects.c SelectObject: an unknown DC or object selects nothing (NULL).
-    let state = &mut *gdi32::lock();
     if let Some(Object::Font(_)) = state.objects.get(h) {
         return gdi32::select_font(state, hdc, h);
     }

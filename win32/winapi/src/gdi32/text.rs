@@ -732,7 +732,9 @@ fn text_extent(
         write_ints(&mut ctx.memory, dxs, &pos);
     }
     if size != 0 {
-        write_ints(&mut ctx.memory, size, &[x, f.tm().height]);
+        // Wine: font.c get_char_positions: an empty string is 0 x 0, not the font's height.
+        let cy = if text.is_empty() { 0 } else { f.tm().height };
+        write_ints(&mut ctx.memory, size, &[x, cy]);
     }
     true
 }
@@ -1377,6 +1379,11 @@ fn outline_metrics(ctx: &mut Context, hdc: HDC, size: u32, out: u32, ansi: bool)
         return 0;
     };
     let DcFont::Real(r, _) = &f;
+    // A bitmap font has no outline metrics (Wine: win32u/font.c font_GetOutlineTextMetrics,
+    // "if (!physdev->font->scalable) return 0").
+    if r.bitmap.is_some() {
+        return 0;
+    }
     let Some((rest, names)) = outline_fields(r) else {
         return 0;
     };
@@ -1405,17 +1412,14 @@ fn outline_metrics(ctx: &mut Context, hdc: HDC, size: u32, out: u32, ansi: bool)
     if out == 0 {
         return needed as u32;
     }
-    // W: nothing written unless all of it fits (Wine: font_GetOutlineTextMetrics); A: the first
-    // `size` bytes, otmSize saying how many (Wine: gdi32/text.c GetOutlineTextMetricsA).
-    if !ansi && (size as usize) < needed {
-        return needed as u32;
-    }
+    // A buffer smaller than the whole gets its first `size` bytes, and `size` is returned:
+    // - W (Wine: win32u/font.c NtGdiGetOutlineTextMetricsInternalW, the memcpy of cbData bytes):
+    //   otmSize still says the whole size;
+    // - A (Wine: gdi32/text.c GetOutlineTextMetricsA): otmSize says the bytes written, and a
+    //   name offset that points past them is NULL ("doesn't fit").
+    let written = needed.min(size as usize);
+    let otm_size = if ansi { written } else { needed };
     let mut v = Vec::with_capacity(needed);
-    let otm_size = if ansi {
-        needed.min(size as usize)
-    } else {
-        needed
-    };
     v.extend((otm_size as u32).to_le_bytes());
     v.extend(&tm);
     v.extend(&rest);
@@ -1430,16 +1434,25 @@ fn outline_metrics(ctx: &mut Context, hdc: HDC, size: u32, out: u32, ansi: bool)
         at = at.saturating_add(e.len());
     }
     let [family, style, face, full] = offsets;
-    for o in [family, face, style, full] {
+    let pointers = base.saturating_sub(16);
+    v.resize(pointers, 0);
+    for (i, o) in [family, face, style, full].into_iter().enumerate() {
+        let field_end = pointers
+            .saturating_add(i.saturating_mul(4))
+            .saturating_add(4);
+        let o = if ansi && written < needed && field_end <= otm_size && o as usize >= otm_size {
+            0
+        } else {
+            o
+        };
         v.extend(o.to_le_bytes());
     }
-    v.resize(base, 0);
     for e in &encoded {
         v.extend(e);
     }
-    v.truncate(otm_size);
+    v.truncate(written);
     guest::write_bytes(&mut ctx.memory, out, &v);
-    otm_size as u32
+    written as u32
 }
 
 // Wine: dlls/win32u/font.c font_GetOutlineTextMetrics (the size needed; nothing written into a
@@ -1510,6 +1523,7 @@ pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
 
 // --- enumeration -----------------------------------------------------------------------------
 
+const RASTER_FONTTYPE: u32 = 1;
 const TRUETYPE_FONTTYPE: u32 = 4;
 const NTM_ITALIC: u32 = 0x1;
 const NTM_BOLD: u32 = 0x20;
@@ -1531,6 +1545,8 @@ struct EnumEntry {
     avg_width: u32,
     /// FONTSIGNATURE fsCsb[0].
     csb0: u32,
+    /// The callback's FontType: TRUETYPE_FONTTYPE, or RASTER_FONTTYPE for a bitmap face.
+    font_type: u32,
 }
 
 /// The families as Wine lists them: ours, and the replacement names over Liberation's
@@ -1566,9 +1582,13 @@ fn families() -> Vec<(String, Vec<&'static font::Face>)> {
 fn enum_entry(
     family: &str,
     face: &'static font::Face,
+    strike: Option<&font::Strike>,
     charset: u8,
     subst: Option<&str>,
 ) -> EnumEntry {
+    if let Some(s) = strike {
+        return bitmap_enum_entry(family, face, s, charset, subst);
+    }
     let m = font::metrics(face);
     let upem = m.upem.max(1) as i32;
     let mut lf = LogFont {
@@ -1658,6 +1678,55 @@ fn enum_entry(
         cell_height: cell_height as u32,
         avg_width: m.avg_width as u32,
         csb0: if face.symbol { 0x8000_0000 } else { 1 },
+        font_type: TRUETYPE_FONTTYPE,
+    }
+}
+
+/// A bitmap face's strike enumerated: Wine: dlls/win32u/font.c get_face_enum_data's
+/// set_bitmap_text_metrics branch (the strike's own metrics; ntmSizeEM its height less its
+/// internal leading) and get_font_type (no TMPF_VECTOR: RASTER_FONTTYPE).
+fn bitmap_enum_entry(
+    family: &str,
+    face: &'static font::Face,
+    s: &font::Strike,
+    charset: u8,
+    subst: Option<&str>,
+) -> EnumEntry {
+    let lf = LogFont {
+        height: s.height,
+        face_name: face.family.to_string(),
+        ..Default::default()
+    };
+    let mut tm = Realized::new(&lf).tm.clone();
+    tm.charset = charset;
+    let bold = tm.weight > font::FW_NORMAL as i32;
+    let name: Vec<u16> = subst.unwrap_or(family).encode_utf16().collect();
+    let lf = logfont_w(
+        [tm.height, tm.ave_char_width, 0, 0, tm.weight],
+        [
+            tm.italic,
+            tm.underlined,
+            tm.struck_out,
+            charset,
+            OUT_STROKE_PRECIS,
+            CLIP_STROKE_PRECIS,
+            DRAFT_QUALITY,
+            (tm.pitch_and_family & 0xf1).wrapping_add(1),
+        ],
+        &name,
+    );
+    EnumEntry {
+        lf,
+        full_name: face.family.to_string(),
+        style: if bold { "Bold" } else { "Regular" }.to_string(),
+        script: "Western",
+        ntm_flags: if bold { NTM_BOLD } else { NTM_REGULAR },
+        size_em: tm.height.saturating_sub(tm.internal_leading) as u32,
+        cell_height: tm.height as u32,
+        avg_width: tm.ave_char_width as u32,
+        tm,
+        csb0: 1,
+        font_type: RASTER_FONTTYPE,
     }
 }
 
@@ -1721,18 +1790,31 @@ fn enum_fonts(ctx: &mut Context, lf: Option<LogFont>, proc_: u32, lparam: u32, a
         .filter(|n| !n.is_empty());
     let families = families();
     let mut entries = Vec::new();
-    let mut add = |family: &str, face: &'static font::Face, subst: Option<&str>| {
-        // Our faces have one charset each (ANSI, or SYMBOL for symbol fonts): Windows' and
-        // Wine's list every charset the face covers (faked!).
-        let own = if face.symbol {
-            font::SYMBOL_CHARSET
-        } else {
-            font::ANSI_CHARSET
+    let mut add =
+        |family: &str, face: &'static font::Face, subst: Option<&str>, all_strikes: bool| {
+            // Our faces have one charset each (ANSI, or SYMBOL for symbol fonts): Windows' and
+            // Wine's list every charset the face covers (faked!).
+            let own = if face.symbol {
+                font::SYMBOL_CHARSET
+            } else {
+                font::ANSI_CHARSET
+            };
+            if charset == font::DEFAULT_CHARSET || charset == own {
+                match font::strikes(face) {
+                    [] => entries.push(enum_entry(family, face, None, own, subst)),
+                    // Each strike is a face of its own (Strike); a family's first face is its
+                    // smallest.
+                    strikes => {
+                        for s in strikes
+                            .iter()
+                            .take(if all_strikes { strikes.len() } else { 1 })
+                        {
+                            entries.push(enum_entry(family, face, Some(s), own, subst));
+                        }
+                    }
+                }
+            }
         };
-        if charset == font::DEFAULT_CHARSET || charset == own {
-            entries.push(enum_entry(family, face, own, subst));
-        }
-    };
     match &name {
         Some(name) => {
             let (family_name, subst) =
@@ -1746,7 +1828,7 @@ fn enum_fonts(ctx: &mut Context, lf: Option<LogFont>, proc_: u32, lparam: u32, a
             for (family, faces) in &families {
                 if family.eq_ignore_ascii_case(&family_name) {
                     for face in faces {
-                        add(family, face, subst);
+                        add(family, face, subst, true);
                     }
                 }
             }
@@ -1754,7 +1836,7 @@ fn enum_fonts(ctx: &mut Context, lf: Option<LogFont>, proc_: u32, lparam: u32, a
         None => {
             for (family, faces) in &families {
                 if let Some(face) = faces.first() {
-                    add(family, face, None);
+                    add(family, face, None, false);
                 }
             }
         }
@@ -1777,7 +1859,7 @@ fn enum_fonts(ctx: &mut Context, lf: Option<LogFont>, proc_: u32, lparam: u32, a
         guest::write_bytes(&mut ctx.memory, elf_at, &elf);
         guest::write_bytes(&mut ctx.memory, ntm_at, &ntm);
         ctx.cpu.regs.esp = ntm_at.wrapping_sub(16);
-        ret = ctx.call_guest(callback, &[elf_at, ntm_at, TRUETYPE_FONTTYPE, lparam]) as i32;
+        ret = ctx.call_guest(callback, &[elf_at, ntm_at, e.font_type, lparam]) as i32;
         ctx.cpu.regs.esp = saved_esp;
         if ret == 0 {
             break;
@@ -2066,6 +2148,55 @@ mod tests {
         assert_eq!(read_ints(&ctx.memory, OUT + 0x30, 1)[0], 1);
         assert!(!GetTextExtentExPointW(&mut ctx, hdc, STR, -1, 0, 0, 0, OUT));
         assert!(!GetCharWidth32W(&mut ctx, hdc, 2, 1, OUT));
+        // Wine's test_text_extents: an empty string is 0 x 0.
+        write_ints(&mut ctx.memory, OUT, &[-1, -1]);
+        assert!(GetTextExtentPoint32W(&mut ctx, hdc, STR, 0, OUT));
+        assert_eq!(read_ints(&ctx.memory, OUT, 2), vec![0, 0]);
+    }
+
+    /// Wine's test_select_object (SelectObject on no DC: NULL, ERROR_INVALID_HANDLE),
+    /// test_GetOutlineTextMetrics_subst (GetTextFace of a substituted name is the name asked
+    /// for) and test_GetTextMetrics2 (an lfWidth over 100 times the height is ignored).
+    #[test]
+    fn selection_names_and_widths_as_wine() {
+        let mut ctx = context();
+        let f = tahoma(&mut ctx, -16);
+        crate::kernel32::set_last_error(0xdead_beef);
+        assert!(gdi32::SelectObject(&mut ctx, HDC::null(), f).is_null());
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 6);
+
+        let hdc = gdi32::lock().new_memory_dc(dib(32, 4, 4, false));
+        let name: Vec<u16> = "MS SHELL DLG".encode_utf16().collect();
+        guest::write_bytes(&mut ctx.memory, LF, &logfont_w([0; 5], [0; 8], &name));
+        let shell = CreateFontIndirectW(&mut ctx, LF);
+        gdi32::SelectObject(&mut ctx, hdc, shell);
+        assert_eq!(GetTextFaceA(&mut ctx, hdc, 32, OUT), 12);
+        assert_eq!(
+            guest::bytes(&ctx.memory, OUT, 13).unwrap(),
+            b"MS SHELL DLG\0"
+        );
+
+        let name: Vec<u16> = "Tahoma".encode_utf16().collect();
+        let tm_of = |ctx: &mut Context, height: i32, width: i32| {
+            guest::write_bytes(
+                &mut ctx.memory,
+                LF,
+                &logfont_w([height, width, 0, 0, 400], [0; 8], &name),
+            );
+            let f = CreateFontIndirectW(ctx, LF);
+            gdi32::SelectObject(ctx, hdc, f);
+            assert!(GetTextMetricsW(ctx, hdc, OUT));
+            read_ints(&ctx.memory, OUT, 7)
+        };
+        let base = tm_of(&mut ctx, -11, 0);
+        let wide = tm_of(&mut ctx, -11, base[5] * 3);
+        assert_eq!(wide[5], base[5] * 3, "lfWidth scales the average width");
+        let silly = tm_of(&mut ctx, -11, base[0] * 101);
+        assert_eq!(silly[5], base[5], "an insane lfWidth is ignored");
+        let negative = tm_of(&mut ctx, -11, -base[5] * 3);
+        assert_eq!(negative[5], base[5] * 3, "lfWidth's absolute value");
+        let no_height = tm_of(&mut ctx, 0, base[5] * 3);
+        assert_ne!(no_height[5], base[5] * 3, "no lfHeight: lfWidth ignored");
     }
 
     /// TextOut draws the text color's ink in its cell (top-left aligned), on the background
@@ -2238,11 +2369,28 @@ mod tests {
             assert!(names.iter().any(|n| n == want), "{want} in {names:?}");
         }
         assert_eq!(names.iter().filter(|n| *n == "Tahoma").count(), 1);
-        assert!(
-            seen.borrow()
-                .iter()
-                .all(|e| e.2 == TRUETYPE_FONTTYPE && e.3 == 7)
-        );
+        // The bitmap-only faces are raster fonts, enumerated once (their smallest strike) without
+        // a name, and each strike for their own name (Wine: get_font_type, font_EnumFonts).
+        for e in seen.borrow().iter() {
+            let raster = [
+                "MS Sans Serif",
+                "System",
+                "Courier",
+                "Small Fonts",
+                "Fixedsys",
+            ]
+            .contains(&e.0.as_str());
+            let want = if raster {
+                RASTER_FONTTYPE
+            } else {
+                TRUETYPE_FONTTYPE
+            };
+            assert_eq!((e.2, e.3), (want, 7), "{}", e.0);
+            if e.0 == "MS Sans Serif" {
+                assert_eq!(e.4, 13, "the 13-pixel strike first");
+            }
+        }
+        assert_eq!(names.iter().filter(|n| *n == "MS Sans Serif").count(), 1);
 
         seen.borrow_mut().clear();
         let name: Vec<u8> = "arial\0"
@@ -2295,11 +2443,14 @@ mod tests {
         guest::bytes_mut(&mut ctx.memory, OUT, need as usize)
             .unwrap()
             .fill(0xcc);
-        assert_eq!(GetOutlineTextMetricsW(&mut ctx, hdc, need - 1, OUT), need);
+        // Wine's gdi32 font.c test_GetKerningPairs: GetOutlineTextMetricsW(hdc, sizeof(otm), &otm)
+        // returns sizeof(otm), the first bytes written, otmSize the whole size.
+        assert_eq!(GetOutlineTextMetricsW(&mut ctx, hdc, 216, OUT), 216);
+        assert_eq!(ctx.memory.read::<u32>(OUT), need, "otmSize: the whole size");
         assert_eq!(
-            ctx.memory.read::<u32>(OUT),
-            0xcccc_cccc,
-            "nothing written into a short buffer"
+            ctx.memory.read::<u8>(OUT + 216),
+            0xcc,
+            "nothing past the buffer"
         );
         assert_eq!(GetOutlineTextMetricsW(&mut ctx, hdc, need, OUT), need);
         assert_eq!(ctx.memory.read::<u32>(OUT), need);
@@ -2315,6 +2466,25 @@ mod tests {
         assert!(need_a as usize > OTM_A_SIZE);
         assert_eq!(GetOutlineTextMetricsA(&mut ctx, hdc, 100, OUT), 100);
         assert_eq!(ctx.memory.read::<u32>(OUT), 100);
+        // Wine's test_GetOutlineTextMetrics: sizeof(OUTLINETEXTMETRICA) gets NULL name offsets
+        // (the names don't fit); one pointer less leaves otmpFullName as it was.
+        guest::bytes_mut(&mut ctx.memory, OUT, need_a as usize)
+            .unwrap()
+            .fill(0xaa);
+        assert_eq!(GetOutlineTextMetricsA(&mut ctx, hdc, 212, OUT), 212);
+        for at in [196, 200, 204, 208] {
+            assert_eq!(ctx.memory.read::<u32>(OUT + at), 0, "name offset at {at}");
+        }
+        guest::bytes_mut(&mut ctx.memory, OUT, need_a as usize)
+            .unwrap()
+            .fill(0xaa);
+        assert_eq!(GetOutlineTextMetricsA(&mut ctx, hdc, 208, OUT), 208);
+        assert_eq!(ctx.memory.read::<u32>(OUT + 196), 0);
+        assert_eq!(
+            ctx.memory.read::<u32>(OUT + 208),
+            0xaaaa_aaaa,
+            "otmpFullName untouched"
+        );
         assert_eq!(GetOutlineTextMetricsA(&mut ctx, hdc, need_a, OUT), need_a);
         assert_eq!(ctx.memory.read::<u32>(OUT + 92), 2048, "otmEMSquare (A)");
 
