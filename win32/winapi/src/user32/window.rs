@@ -922,6 +922,7 @@ pub fn SetWindowPos(
     cy: i32,
     uFlags: u32,
 ) -> bool {
+    // Wine: dlls/win32u/window.c NtUserSetWindowPos (its size and position checks, window_pos).
     // Moves and resizes like MoveWindow (programs change resolution this way, e.g. UE1's
     // SetRes); z-order, activation and frame changes don't apply to the single window.
     const SWP_NOSIZE: u32 = 0x1;

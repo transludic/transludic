@@ -263,6 +263,8 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
 
 #[win32_derive::dllexport]
 pub fn GetStockObject(ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
+    // Wine: dlls/gdi32/objects.c GetStockObject: the system objects, which DeleteObject keeps
+    // (win32u gdiobj.c make_gdi_object_system).
     let h = stock_object(ctx, i);
     if !h.is_null() {
         stock().insert(h.to_raw());
