@@ -13,6 +13,7 @@
 pub mod compile;
 mod dxt;
 mod effect;
+pub mod font;
 pub mod fx;
 mod image;
 #[cfg(test)]
@@ -63,6 +64,7 @@ mod values;
 
 pub use compile::*;
 pub use effect::ID3DXEffect;
+pub use font::*;
 pub use line::*;
 pub use math::*;
 pub use mesh::*;
