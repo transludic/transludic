@@ -42,12 +42,31 @@ enum WAVE_FORMAT {
     _4M16 = 0x0000_0400,
 }
 
+// Wine: dlls/winmm/waveform.c waveOutGetDevCapsA/W: a NULL caps pointer is MMSYSERR_INVALPARAM,
+// WAVE_MAPPER (-1) the mapper's caps, a device past the last MMSYSERR_BADDEVICEID; the caps are
+// copied up to the caller's size (shorter is allowed: min(uSize, sizeof)).
 #[win32_derive::dllexport]
-pub fn waveOutGetDevCapsA(ctx: &mut Context, _uDeviceID: u32, pwoc: u32, cbwoc: u32) -> u32 {
-    assert_eq!(cbwoc, std::mem::size_of::<WAVEOUTCAPS>() as u32);
-
-    ctx.memory.write(
-        pwoc,
+pub fn waveOutGetDevCapsA(ctx: &mut Context, uDeviceID: u32, pwoc: u32, cbwoc: u32) -> u32 {
+    if pwoc == 0 {
+        return MMSYSERR_INVALPARAM;
+    }
+    let caps = if uDeviceID == u32::MAX {
+        // The mapper (WAVE_MAPPER), as Wine's mapper_caps.
+        let mut name = [0u8; 32];
+        name[..22].copy_from_slice(b"Microsoft Sound Mapper");
+        WAVEOUTCAPS {
+            wMid: 0xff,
+            wPid: 0xff,
+            vDriverVersion: 0x0001_0001,
+            szPname: name,
+            dwFormats: 0xffff_ffff,
+            wChannels: 2,
+            wReserved1: 0,
+            dwSupport: 0x4 | 0x8 | 0x20, // WAVECAPS_VOLUME, LRVOLUME, SAMPLEACCURATE
+        }
+    } else if uDeviceID >= 1 {
+        return MMSYSERR_BADDEVICEID;
+    } else {
         WAVEOUTCAPS {
             wMid: 0,
             wPid: 0,
@@ -57,8 +76,11 @@ pub fn waveOutGetDevCapsA(ctx: &mut Context, _uDeviceID: u32, pwoc: u32, cbwoc: 
             wChannels: 1, // mono
             wReserved1: 0,
             dwSupport: 0, // no features
-        },
-    );
+        }
+    };
+    let bytes = zerocopy::IntoBytes::as_bytes(&caps);
+    let n = (cbwoc as usize).min(bytes.len());
+    ctx.memory[pwoc..][..n].copy_from_slice(&bytes[..n]);
     MMSYSERR_NOERROR
 }
 
