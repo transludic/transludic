@@ -205,6 +205,29 @@ pub fn winapi_dll(stem: &str) -> String {
     .to_string()
 }
 
+/// A module line's host file and Windows path. Either may hold spaces (a catalog game installed
+/// under "C:\\PFiles\\Kalypso Media\\Tropico 4 Demo"; issue 316): the Windows path starts at
+/// the first drive ("X:\\") after whitespace, as tools/api_coverage.py and layout_com_check.py
+/// read layouts. Without a drive, the line splits at its first whitespace, as before.
+pub fn split_module_line(line: &str) -> Option<(&str, &str)> {
+    let b = line.as_bytes();
+    let drive_at = |i: usize| {
+        b.get(i).is_some_and(u8::is_ascii_alphabetic)
+            && b.get(i + 1) == Some(&b':')
+            && b.get(i + 2) == Some(&b'\\')
+    };
+    for (i, c) in line.char_indices() {
+        if c.is_whitespace() {
+            let rest = &line[i..];
+            let start = i + (rest.len() - rest.trim_start().len());
+            if start < line.len() && drive_at(start) {
+                return Some((line[..i].trim_end(), &line[start..]));
+            }
+        }
+    }
+    line.split_once(char::is_whitespace)
+}
+
 pub fn stem(name: &str) -> String {
     let name = name
         .rsplit(['\\', '/'])
@@ -288,7 +311,7 @@ impl Layout {
                 exe_base = Some(addr);
                 continue;
             }
-            let (file, win_path) = line.split_once(char::is_whitespace).ok_or_else(|| {
+            let (file, win_path) = split_module_line(line).ok_or_else(|| {
                 anyhow::anyhow!("{path}: expected '<file> <windows path>': {line}")
             })?;
             // A trailing "smc": the module patches its own code.
@@ -619,6 +642,35 @@ mod tests {
             dll_base(DLL_BASE, 0x5000, &exe(0x1000_0000, 0x1_0000)),
             DLL_BASE
         );
+    }
+
+    /// Module lines whose host path has spaces split at the Windows path's drive; lines without
+    /// spaces split as before (issue 316).
+    #[test]
+    fn module_lines_with_spaces() {
+        let line = "../../game/PFiles/Kalypso Media/Tropico 4 Demo/Tropico4-demo.exe C:\\PFiles\\Kalypso Media\\Tropico 4 Demo\\Tropico4-demo.exe";
+        assert_eq!(
+            split_module_line(line),
+            Some((
+                "../../game/PFiles/Kalypso Media/Tropico 4 Demo/Tropico4-demo.exe",
+                "C:\\PFiles\\Kalypso Media\\Tropico 4 Demo\\Tropico4-demo.exe"
+            ))
+        );
+        // As before: no spaces, or no drive (and a trailing "smc" stays with the Windows path).
+        assert_eq!(
+            split_module_line("a.exe C:\\a.exe"),
+            Some(("a.exe", "C:\\a.exe"))
+        );
+        assert_eq!(
+            split_module_line("a.exe C:\\a.exe smc"),
+            Some(("a.exe", "C:\\a.exe smc"))
+        );
+        assert_eq!(split_module_line("a.exe a.exe"), Some(("a.exe", "a.exe")));
+        assert_eq!(
+            split_module_line("a.exe   D:\\x y.exe"),
+            Some(("a.exe", "D:\\x y.exe"))
+        );
+        assert_eq!(split_module_line("a.exe"), None);
     }
 
     /// Only implemented builtins are GetProcAddress exports; every DLL with a builtin is
