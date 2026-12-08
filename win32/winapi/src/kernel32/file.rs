@@ -286,7 +286,12 @@ fn std_slot(n: u32) -> Option<usize> {
 #[win32_derive::dllexport]
 pub fn GetStdHandle(_ctx: &mut Context, nStdHandle: u32) -> u32 {
     match std_slot(nStdHandle) {
-        Some(i) => STD_HANDLES.lock().unwrap_or_else(|e| e.into_inner())[i],
+        Some(i) => STD_HANDLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(i)
+            .copied()
+            .unwrap_or(u32::MAX),
         None => {
             super::set_last_error(ERROR_INVALID_HANDLE_STD);
             u32::MAX // INVALID_HANDLE_VALUE
@@ -300,7 +305,13 @@ pub fn GetStdHandle(_ctx: &mut Context, nStdHandle: u32) -> u32 {
 pub fn SetStdHandle(_ctx: &mut Context, nStdHandle: u32, hHandle: u32) -> bool {
     match std_slot(nStdHandle) {
         Some(i) => {
-            STD_HANDLES.lock().unwrap_or_else(|e| e.into_inner())[i] = hHandle;
+            if let Some(slot) = STD_HANDLES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(i)
+            {
+                *slot = hHandle;
+            }
             true
         }
         None => {

@@ -114,6 +114,7 @@ pub fn FreeEnvironmentStringsA(ctx: &mut Context, penv: Ptr<u8>) -> bool {
     super::HeapFree(ctx, heap, 0, Ptr::new(penv.addr))
 }
 
+// Wine: dlls/kernelbase/process.c FreeEnvironmentStringsW
 #[win32_derive::dllexport]
 pub fn FreeEnvironmentStringsW(ctx: &mut Context, penv: Ptr<u16>) -> bool {
     let heap = super::GetProcessHeap(ctx);

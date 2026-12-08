@@ -117,15 +117,15 @@ pub fn SetCriticalSectionSpinCount(
 #[win32_derive::dllexport]
 pub fn DeleteCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     let cs = lpCriticalSection;
-    if ctx.memory.read::<u32>(cs + CS_OWNER) == ctx.thread_id {
-        let n = ctx.memory.read::<u32>(cs + CS_RECURSION);
+    if ctx.memory.read::<u32>(cs.wrapping_add(CS_OWNER)) == ctx.thread_id {
+        let n = ctx.memory.read::<u32>(cs.wrapping_add(CS_RECURSION));
         HELD.set(HELD.get().saturating_sub(n));
     }
     ctx.memory.write::<u32>(cs, 0); // DebugInfo
-    ctx.memory.write::<u32>(cs + 4, u32::MAX); // LockCount
-    ctx.memory.write::<u32>(cs + CS_RECURSION, 0);
-    ctx.memory.write::<u32>(cs + CS_OWNER, 0);
-    ctx.memory.write::<u32>(cs + 16, 0); // LockSemaphore
+    ctx.memory.write::<u32>(cs.wrapping_add(4), u32::MAX); // LockCount
+    ctx.memory.write::<u32>(cs.wrapping_add(CS_RECURSION), 0);
+    ctx.memory.write::<u32>(cs.wrapping_add(CS_OWNER), 0);
+    ctx.memory.write::<u32>(cs.wrapping_add(16), 0); // LockSemaphore
 }
 
 #[win32_derive::dllexport]

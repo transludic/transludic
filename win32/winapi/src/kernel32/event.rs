@@ -416,6 +416,7 @@ fn new_event(manual_reset: bool, signaled: bool) -> Object {
     })
 }
 
+// Wine: dlls/kernelbase/sync.c CreateEventA (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateEventA(
     ctx: &mut Context,
@@ -429,6 +430,7 @@ pub fn CreateEventA(
     })
 }
 
+// Wine: dlls/kernelbase/sync.c CreateEventW (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateEventW(
     ctx: &mut Context,
@@ -500,6 +502,7 @@ fn new_mutex(owner: u32) -> Object {
     })
 }
 
+// Wine: dlls/kernelbase/sync.c CreateMutexA (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateMutexA(
     ctx: &mut Context,
@@ -511,6 +514,7 @@ pub fn CreateMutexA(
     named(name_a(ctx, lpName), is_mutex, || new_mutex(owner))
 }
 
+// Wine: dlls/kernelbase/sync.c CreateMutexW (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateMutexW(
     ctx: &mut Context,
@@ -568,6 +572,7 @@ fn new_semaphore(initial: u32, max: u32) -> Object {
     })
 }
 
+// Wine: dlls/kernel32/sync.c CreateSemaphoreA (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateSemaphoreA(
     ctx: &mut Context,
@@ -585,6 +590,7 @@ pub fn CreateSemaphoreA(
     })
 }
 
+// Wine: dlls/kernelbase/sync.c CreateSemaphoreW (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateSemaphoreW(
     ctx: &mut Context,
@@ -666,6 +672,7 @@ pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
 
 // ---- Waitable timers
 
+// Wine: dlls/kernel32/sync.c CreateWaitableTimerA (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateWaitableTimerA(
     ctx: &mut Context,
