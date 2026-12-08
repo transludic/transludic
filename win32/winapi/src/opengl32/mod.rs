@@ -10,6 +10,7 @@ use crate::Context;
 use std::sync::Mutex;
 
 mod compat;
+mod contexts;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod egl;
 mod front;
@@ -604,10 +605,15 @@ pub fn glGenTextures(ctx: &mut Context, n: i32, textures: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    let mut s = STATE.lock().unwrap();
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     for i in 0..n.max(0) as u32 {
-        ctx.memory.write::<u32>(textures + 4 * i, s.next_texture);
-        s.next_texture += 1;
+        ctx.memory
+            .write::<u32>(textures.wrapping_add(i.wrapping_mul(4)), s.next_texture);
+        s.next_texture = s.next_texture.wrapping_add(1);
+    }
+    drop(s);
+    if n > 0 {
+        contexts::touch();
     }
 }
 
@@ -665,7 +671,8 @@ const HGLRC: u32 = 0x6c_0001;
 #[win32_derive::dllexport]
 pub fn wglCreateContext(_ctx: &mut Context, hdc: u32) -> u32 {
     // The compatibility front end on the WebGPU layer (crate::gl), for programs that opted in.
-    if crate::gl::wanted() {
+    // (Once the GL 1.x front exists, the program uses it.)
+    if !gl1() && crate::gl::wanted() {
         let Some((w, h)) = crate::user32::host_window_size() else {
             return 0;
         };
@@ -681,7 +688,9 @@ pub fn wglCreateContext(_ctx: &mut Context, hdc: u32) -> u32 {
         }
         g.is_some()
     });
-    if made { HGLRC } else { 0 }
+    // Each context its own state and share group (contexts.rs; Wine: wgl.c
+    // wglCreateContextAttribsARB, alloc_client_context).
+    if made { contexts::create() } else { 0 }
 }
 
 fn create_renderer() -> Result<Renderer, String> {
@@ -702,15 +711,55 @@ fn create_renderer() -> Result<Renderer, String> {
 
 #[win32_derive::dllexport]
 pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
+    // Wine: wgl.c wglDeleteContext: ERROR_INVALID_HANDLE for a handle that isn't a context;
+    // the current context is released first.
+    if !gl1() || hglrc == crate::opengl32_core::HGLRC_CORE {
+        return true;
+    }
+    if !contexts::delete(hglrc) {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    if contexts::current() == 0 {
+        STATE.lock().unwrap_or_else(|e| e.into_inner()).dc = 0;
+    }
     true
 }
 
 #[win32_derive::dllexport]
 pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
     crate::opengl32_core::make_current(hglrc);
-    crate::gl::make_current(hglrc == HGLRC);
-    STATE.lock().unwrap().dc = if hglrc == 0 { 0 } else { hdc };
+    // The compatibility front's one handle; GL 1.x front handles count from the same number.
+    crate::gl::make_current(!gl1() && hglrc == HGLRC);
+    if gl1() && hglrc != crate::opengl32_core::HGLRC_CORE {
+        // Wine: wgl.c wglMakeCurrent / wglMakeContextCurrentARB: NULL, NULL with none current
+        // and a handle that isn't a context are ERROR_INVALID_HANDLE.
+        let ok = if hglrc == 0 {
+            contexts::release() || hdc != 0
+        } else {
+            contexts::make_current(hglrc)
+        };
+        if !ok {
+            crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+            return false;
+        }
+    }
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).dc = if hglrc == 0 { 0 } else { hdc };
     true
+}
+
+/// Whether the GL 1.x front is in use (wglCreateContext made it): its contexts are
+/// contexts.rs's. The compatibility front (gl::wanted) and core contexts keep one handle.
+fn gl1() -> bool {
+    GL.with_borrow(|g| g.is_some())
+}
+
+/// glGenTextures' next name, which belongs to the current share group (contexts.rs).
+fn swap_next_texture(n: &mut u32) {
+    std::mem::swap(
+        &mut STATE.lock().unwrap_or_else(|e| e.into_inner()).next_texture,
+        n,
+    );
 }
 
 #[win32_derive::dllexport]
@@ -718,7 +767,11 @@ pub fn wglGetCurrentContext(_ctx: &mut Context) -> u32 {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::HGLRC_CORE;
     }
-    HGLRC
+    if !gl1() {
+        return HGLRC;
+    }
+    // Wine: wgl.c wglGetCurrentContext, the thread's current context or NULL.
+    contexts::current()
 }
 
 #[win32_derive::dllexport]
@@ -729,23 +782,33 @@ pub fn wglGetCurrentDC(_ctx: &mut Context) -> u32 {
 /// Whether `h` is one of the context handles wglCreateContext (HGLRC) or
 /// wglCreateContextAttribsARB (opengl32_core's) hands out.
 fn is_context(h: u32) -> bool {
-    h == HGLRC || h == crate::opengl32_core::HGLRC_CORE
+    h == crate::opengl32_core::HGLRC_CORE
+        || if !gl1() {
+            h == HGLRC
+        } else {
+            contexts::is_context(h)
+        }
 }
 
-/// Every context is the one context (wglCreateContext returns the same handle), so its lists
-/// are already shared. Wine: dlls/opengl32/wgl.c wglShareLists (FALSE, ERROR_INVALID_HANDLE
-/// for a handle that isn't a context).
+/// The destination context takes the source's share group (display lists and textures;
+/// contexts.rs). Wine: dlls/opengl32/wgl.c wglShareLists (FALSE, ERROR_INVALID_HANDLE for a
+/// handle that isn't a context, FALSE for a destination whose objects were modified).
 #[win32_derive::dllexport]
 pub fn wglShareLists(_ctx: &mut Context, a: u32, b: u32) -> bool {
     if !is_context(a) || !is_context(b) {
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     }
-    crate::faked::faked!(
-        "opengl32",
-        "one GL context: wglShareLists shares nothing (every HGLRC is the same context)"
-    );
-    true
+    if !gl1() || a == crate::opengl32_core::HGLRC_CORE || b == crate::opengl32_core::HGLRC_CORE {
+        crate::faked::faked!(
+            "opengl32",
+            "one GL context on the compatibility/core fronts: wglShareLists shares nothing"
+        );
+        return true;
+    }
+    // Wine: wgl.c wglShareLists (the destination takes the source's lists unless its own
+    // were modified).
+    contexts::share(a, b)
 }
 
 /// wglCopyContext: with one context, source and destination are the same state, so there is

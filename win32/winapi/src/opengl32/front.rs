@@ -400,11 +400,44 @@ fn upload_len(w: i32, h: i32, bpp: u32, align: u32) -> usize {
     row * (h - 1) + w * bpp as usize
 }
 
-impl Gl {
-    pub fn new(r: Renderer) -> Self {
-        list::reset();
-        Gl {
-            r,
+/// One context's state (wglCreateContext): everything the front keeps but the renderer and
+/// what the context's share group holds (Group). contexts.rs keeps it while another context
+/// is current. Its default is a new context's (GL 1.1 spec chapter 6's initial values).
+pub struct CtxState {
+    fog: Fog,
+    pending: Vec<Vertex>,
+    texturing: bool,
+    bound: u32,
+    alpha_test: bool,
+    alpha_func: u32,
+    alpha_ref: f32,
+    matrices: Matrices,
+    flip_depth: bool,
+    color: [f32; 4],
+    tc: [f32; 4],
+    normal: [f32; 3],
+    index: f32,
+    edge: bool,
+    flat: bool,
+    viewport: Option<[i32; 4]>,
+    depth_range: [f64; 2],
+    raster: Raster,
+    attribs: Vec<(u32, Box<Saved>)>,
+    client_attribs: Vec<(u32, [Array; 3], [u32; 2])>,
+    immediate: Option<(u32, Vec<Vertex>)>,
+    vertex_array: Array,
+    color_array: Array,
+    uv_array: Array,
+    tex_env: TexEnv,
+    proxy: std::collections::HashMap<i32, Level>,
+    pack_align: u32,
+    unpack_align: u32,
+    shadow: Shadow,
+}
+
+impl Default for CtxState {
+    fn default() -> Self {
+        CtxState {
             fog: Fog::default(),
             pending: Vec::new(),
             texturing: false,
@@ -413,7 +446,6 @@ impl Gl {
             alpha_func: 0x207, // GL_ALWAYS
             alpha_ref: 0.,
             matrices: Matrices::default(),
-            names: Default::default(),
             flip_depth: false,
             color: [1.; 4],
             tc: [0., 0., 0., 1.],
@@ -430,16 +462,146 @@ impl Gl {
             vertex_array: Array::default(),
             color_array: Array::default(),
             uv_array: Array::default(),
+            tex_env: TexEnv::default(),
+            proxy: Default::default(),
+            pack_align: 4,
+            unpack_align: 4,
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// A share group's objects (wglShareLists, Wine: dlls/opengl32/wgl.c struct display_lists):
+/// texture names and images and their GL textures. The display lists are list.rs's.
+#[derive(Default)]
+pub struct Group {
+    names: std::collections::HashSet<u32>,
+    levels: std::collections::HashMap<(u32, i32), Level>,
+    textures: super::render::Textures,
+}
+
+impl Group {
+    /// The group's GL textures, to delete with its last context.
+    pub fn into_textures(self) -> super::render::Textures {
+        self.textures
+    }
+}
+
+impl Gl {
+    pub fn new(r: Renderer) -> Self {
+        list::reset();
+        let CtxState {
+            fog,
+            pending,
+            texturing,
+            bound,
+            alpha_test,
+            alpha_func,
+            alpha_ref,
+            matrices,
+            flip_depth,
+            color,
+            tc,
+            normal,
+            index,
+            edge,
+            flat,
+            viewport,
+            depth_range,
+            raster,
+            attribs,
+            client_attribs,
+            immediate,
+            vertex_array,
+            color_array,
+            uv_array,
+            tex_env,
+            proxy,
+            pack_align,
+            unpack_align,
+            shadow,
+        } = CtxState::default();
+        Gl {
+            r,
+            names: Default::default(),
+            levels: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             frame: Vec::new(),
             scratch: Vec::new(),
-            pack_align: 4,
-            unpack_align: 4,
-            tex_env: TexEnv::default(),
-            levels: Default::default(),
-            proxy: Default::default(),
-            shadow: Shadow::default(),
+            fog,
+            pending,
+            texturing,
+            bound,
+            alpha_test,
+            alpha_func,
+            alpha_ref,
+            matrices,
+            flip_depth,
+            color,
+            tc,
+            normal,
+            index,
+            edge,
+            flat,
+            viewport,
+            depth_range,
+            raster,
+            attribs,
+            client_attribs,
+            immediate,
+            vertex_array,
+            color_array,
+            uv_array,
+            tex_env,
+            proxy,
+            pack_align,
+            unpack_align,
+            shadow,
         }
+    }
+
+    /// Exchange the current context's state with `c` (wglMakeCurrent, contexts.rs): what is
+    /// pending is drawn first, and the GLES state that mirrors the front's is set to match.
+    pub fn swap_context(&mut self, c: &mut CtxState) {
+        self.flush();
+        std::mem::swap(&mut self.fog, &mut c.fog);
+        std::mem::swap(&mut self.pending, &mut c.pending);
+        std::mem::swap(&mut self.texturing, &mut c.texturing);
+        std::mem::swap(&mut self.bound, &mut c.bound);
+        std::mem::swap(&mut self.alpha_test, &mut c.alpha_test);
+        std::mem::swap(&mut self.alpha_func, &mut c.alpha_func);
+        std::mem::swap(&mut self.alpha_ref, &mut c.alpha_ref);
+        std::mem::swap(&mut self.matrices, &mut c.matrices);
+        std::mem::swap(&mut self.flip_depth, &mut c.flip_depth);
+        std::mem::swap(&mut self.color, &mut c.color);
+        std::mem::swap(&mut self.tc, &mut c.tc);
+        std::mem::swap(&mut self.normal, &mut c.normal);
+        std::mem::swap(&mut self.index, &mut c.index);
+        std::mem::swap(&mut self.edge, &mut c.edge);
+        std::mem::swap(&mut self.flat, &mut c.flat);
+        std::mem::swap(&mut self.viewport, &mut c.viewport);
+        std::mem::swap(&mut self.depth_range, &mut c.depth_range);
+        std::mem::swap(&mut self.raster, &mut c.raster);
+        std::mem::swap(&mut self.attribs, &mut c.attribs);
+        std::mem::swap(&mut self.client_attribs, &mut c.client_attribs);
+        std::mem::swap(&mut self.immediate, &mut c.immediate);
+        std::mem::swap(&mut self.vertex_array, &mut c.vertex_array);
+        std::mem::swap(&mut self.color_array, &mut c.color_array);
+        std::mem::swap(&mut self.uv_array, &mut c.uv_array);
+        std::mem::swap(&mut self.tex_env, &mut c.tex_env);
+        std::mem::swap(&mut self.proxy, &mut c.proxy);
+        std::mem::swap(&mut self.pack_align, &mut c.pack_align);
+        std::mem::swap(&mut self.unpack_align, &mut c.unpack_align);
+        std::mem::swap(&mut self.shadow, &mut c.shadow);
+        self.apply_gles();
+    }
+
+    /// Exchange the current share group's objects with `o` (contexts.rs).
+    pub fn swap_group(&mut self, o: &mut Group) {
+        self.flush();
+        std::mem::swap(&mut self.names, &mut o.names);
+        std::mem::swap(&mut self.levels, &mut o.levels);
+        self.r.swap_textures(&mut o.textures);
     }
 
     pub fn flush(&mut self) {
@@ -1940,8 +2102,8 @@ pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
         if g.bound != texture {
             g.flush();
             g.bound = texture;
-            if texture != 0 {
-                g.names.insert(texture);
+            if texture != 0 && g.names.insert(texture) {
+                super::contexts::touch();
             }
         }
     });
@@ -1977,6 +2139,7 @@ pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
             }
             g.r.delete_texture(t);
             g.levels.retain(|&(n, _), _| n != t);
+            super::contexts::touch();
             g.names.remove(&t);
             // A deleted texture that is bound reverts the binding to 0 (so a later upload
             // doesn't make it again).

@@ -1703,3 +1703,108 @@ fn hint_enums_and_stencil_ref_clamp() {
     glStencilFunc(ctx, GL_ALWAYS, -5i32 as _, 0xff);
     assert_eq!(ints(ctx, GL_STENCIL_REF, 1), [0]);
 }
+
+/// Wine dlls/opengl32/tests/opengl.c test_sharelists, ported: each context keeps its own state
+/// across wglMakeCurrent; a new context has its own share group; wglShareLists gives the
+/// destination the source's objects (textures and display lists) unless the destination's
+/// were modified, even if deleted since; deleting a group's last context frees it, so a new
+/// context's names start again at 1. wglShareLists(NULL, NULL) and wglMakeCurrent(NULL, NULL)
+/// with none current fail.
+#[test]
+fn contexts_and_share_groups() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_TEXTURE_2D: u32 = 0x0de1;
+    const GL_VIEWPORT: u32 = 0x0ba2;
+    const GL_DEPTH_FUNC: u32 = 0x0b74;
+    const GL_COLOR_CLEAR_VALUE: u32 = 0x0c22;
+    const GL_LESS: u32 = 0x0201;
+    const GL_GREATER: u32 = 0x0204;
+    let hdc = 0x1234;
+    assert!(!wglShareLists(ctx, 0, 0));
+    assert!(!wglMakeCurrent(ctx, 0, 0));
+    let (source, dest) = (wglCreateContext(ctx, hdc), wglCreateContext(ctx, hdc));
+    assert!(source != 0 && dest != 0 && source != dest);
+    assert_eq!(wglGetCurrentContext(ctx), 0);
+
+    assert!(wglMakeCurrent(ctx, hdc, source));
+    assert_eq!(wglGetCurrentContext(ctx), source);
+    glViewport(ctx, 0, 0, 256, 256);
+    glDepthFunc(ctx, GL_LESS);
+    glClearColor(ctx, 0.1, 0.2, 0.3, 1.0);
+    assert!(wglMakeCurrent(ctx, hdc, dest));
+    glViewport(ctx, 0, 0, 128, 128);
+    glDepthFunc(ctx, GL_GREATER);
+    glClearColor(ctx, 0.3, 0.2, 0.1, 1.0);
+
+    assert!(wglMakeCurrent(ctx, hdc, source));
+    assert_eq!(ints(ctx, GL_VIEWPORT, 4), [0, 0, 256, 256]);
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [GL_LESS as i32]);
+    assert_eq!(floats(ctx, GL_COLOR_CLEAR_VALUE, 4), [0.1, 0.2, 0.3, 1.0]);
+    assert!(wglMakeCurrent(ctx, hdc, dest));
+    assert_eq!(ints(ctx, GL_VIEWPORT, 4), [0, 0, 128, 128]);
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [GL_GREATER as i32]);
+    assert_eq!(floats(ctx, GL_COLOR_CLEAR_VALUE, 4), [0.3, 0.2, 0.1, 1.0]);
+    assert!(wglMakeCurrent(ctx, 0, 0));
+    assert_eq!(wglGetCurrentContext(ctx), 0);
+    assert!(wglDeleteContext(ctx, source));
+    assert!(wglDeleteContext(ctx, dest));
+    assert!(!wglDeleteContext(ctx, dest));
+
+    // The object part, for textures and display lists.
+    let names = SCRATCH + 0x100;
+    let new_texture = |ctx: &mut Context| {
+        glGenTextures(ctx, 1, names);
+        let t = ctx.memory.read::<u32>(names);
+        glBindTexture(ctx, GL_TEXTURE_2D, t);
+        t
+    };
+    let (c1, c2, c3) = (
+        wglCreateContext(ctx, hdc),
+        wglCreateContext(ctx, hdc),
+        wglCreateContext(ctx, hdc),
+    );
+    assert!(wglMakeCurrent(ctx, hdc, c1));
+    assert_eq!(glIsTexture(ctx, 1), 0);
+    assert_eq!(glIsList(ctx, 1), 0);
+    assert_eq!(new_texture(ctx), 1);
+    assert_eq!(glGenLists(ctx, 1), 1);
+    assert_eq!(glIsTexture(ctx, 1), 1);
+    assert_eq!(glIsList(ctx, 1), 1);
+    assert!(wglShareLists(ctx, c1, c2));
+    assert_eq!(glIsTexture(ctx, 1), 1);
+    assert!(wglMakeCurrent(ctx, hdc, c2));
+    assert_eq!(glIsTexture(ctx, 1), 1);
+    assert_eq!(glIsList(ctx, 1), 1);
+    assert!(wglMakeCurrent(ctx, hdc, c3));
+    assert_eq!(glIsTexture(ctx, 1), 0);
+    assert_eq!(glIsList(ctx, 1), 0);
+    assert!(wglShareLists(ctx, c1, c3));
+    assert_eq!(glIsTexture(ctx, 1), 1);
+    assert_eq!(glIsList(ctx, 1), 1);
+    assert!(wglDeleteContext(ctx, c1));
+
+    // A new context's group: its own names, from 1; a modified group can't be replaced.
+    let c1 = wglCreateContext(ctx, hdc);
+    assert!(wglMakeCurrent(ctx, hdc, c1));
+    assert_eq!(glIsTexture(ctx, 1), 0);
+    assert_eq!(new_texture(ctx), 1);
+    let t2 = new_texture(ctx);
+    glDeleteTextures(ctx, 1, names);
+    assert_eq!(glIsTexture(ctx, t2), 0);
+    assert!(!wglShareLists(ctx, c1, c3));
+    assert!(!wglShareLists(ctx, c2, c1));
+    assert!(wglMakeCurrent(ctx, hdc, c2));
+    assert_eq!(glIsTexture(ctx, 1), 1);
+    // Objects made in a shared group are seen by every context in it.
+    // (GL 1.1 spec 3.8.8: any name not in use; Wine's test allows that it isn't the next.)
+    let t = new_texture(ctx);
+    assert_ne!(t, 1);
+    assert!(wglMakeCurrent(ctx, hdc, c3));
+    assert_eq!(glIsTexture(ctx, t), 1);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    for c in [c1, c2, c3] {
+        assert!(wglDeleteContext(ctx, c));
+    }
+    assert_eq!(wglGetCurrentContext(ctx), 0);
+}
