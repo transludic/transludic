@@ -202,7 +202,7 @@ pub fn bsearch(ctx: &mut Context, key: u32, base: u32, nmemb: u32, size: u32, co
     }
     let (mut min, mut max) = (0i64, i64::from(nmemb).wrapping_sub(1));
     while min <= max {
-        let cursor = min.wrapping_add(max.wrapping_sub(min) / 2);
+        let cursor = min.wrapping_add(max.wrapping_sub(min).wrapping_div(2));
         let elem = base.wrapping_add((cursor as u32).wrapping_mul(size));
         let ret = super::call_cdecl(ctx, compar, &[key, elem]);
         if ret == 0 {

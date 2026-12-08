@@ -1040,6 +1040,7 @@ pub fn _open(ctx: &mut Context, path: u32, oflag: i32) -> i32 {
     sopen(ctx, &p, oflag, 0x40)
 }
 
+// Wine: dlls/msvcrt/file.c _wopen (_wsopen_dispatch with _SH_DENYNO).
 #[win32_derive::dllexport(cdecl)]
 pub fn _wopen(ctx: &mut Context, path: u32, oflag: i32) -> i32 {
     let p = read_wide(ctx, path);
