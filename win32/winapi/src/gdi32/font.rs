@@ -1800,6 +1800,78 @@ impl Realized {
         out
     }
 
+    /// The 'kern' table's pairs (format 0 subtables), as (first, second, amount in pixels), the
+    /// glyphs named by the first (lowest) character the Unicode cmap maps to each. None for a
+    /// bitmap face (Wine's are .fon files, not sfnts: no kerning data). Wine: freetype.c
+    /// freetype_get_kerning_pairs, parse_format0_kern_subtable (its rounding: "appears to
+    /// better match what Windows does").
+    pub fn kerning_pairs(&self, f: &ttf_parser::Face, data: &[u8]) -> Vec<(u16, u16, i32)> {
+        if self.bitmap.is_some() {
+            return Vec::new();
+        }
+        let Some((start, len)) = sfnt_table(data, u32::from_le_bytes(*b"kern")) else {
+            return Vec::new();
+        };
+        let Some(kern) = data.get(start..start.saturating_add(len)) else {
+            return Vec::new();
+        };
+        let be16 = |at: usize| -> Option<u16> {
+            let b = kern.get(at..at.checked_add(2)?)?;
+            Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+        };
+        // glyph -> character: the first character mapping to it, in code point order.
+        let mut glyph_to_char = std::collections::HashMap::new();
+        if let Some(sub) = f
+            .tables()
+            .cmap
+            .and_then(|c| c.subtables.into_iter().find(|s| s.is_unicode()))
+        {
+            let mut cps = Vec::new();
+            sub.codepoints(|cp| cps.push(cp));
+            cps.sort_unstable();
+            for cp in cps {
+                if let Some(g) = sub.glyph_index(cp) {
+                    glyph_to_char.entry(g.0).or_insert(cp as u16);
+                }
+            }
+        }
+        let (ppem, upem) = (self.ppem, self.units_per_em.max(1));
+        let mut pairs = Vec::new();
+        let mut at = 4usize;
+        for _ in 0..be16(2).unwrap_or(0) {
+            let (Some(length), Some(coverage)) =
+                (be16(at.saturating_add(2)), be16(at.saturating_add(4)))
+            else {
+                break;
+            };
+            if coverage >> 8 == 0 {
+                let base = at.saturating_add(6);
+                for i in 0..be16(base).unwrap_or(0) as usize {
+                    let p = base.saturating_add(8).saturating_add(i.saturating_mul(6));
+                    let (Some(l), Some(r), Some(v)) = (
+                        be16(p),
+                        be16(p.saturating_add(2)),
+                        be16(p.saturating_add(4)),
+                    ) else {
+                        break;
+                    };
+                    let mut amount = (v as i16 as i64).saturating_mul(ppem);
+                    let round = (upem >> 1).saturating_add(ppem);
+                    if amount < 0 {
+                        amount = amount.saturating_sub(round);
+                    } else if amount > 0 {
+                        amount = amount.saturating_add(round);
+                    }
+                    let amount = amount.checked_div(upem).unwrap_or(0) as i32;
+                    let ch = |g: u16| glyph_to_char.get(&g).copied().unwrap_or(0);
+                    pairs.push((ch(l), ch(r), amount));
+                }
+            }
+            at = at.saturating_add(length as usize);
+        }
+        pairs
+    }
+
     /// GGO_NATIVE (or with `bezier`, GGO_BEZIER) records for glyph `g`; None for a bitmap
     /// face, which has no outline (Wine: "loaded a bitmap", GDI_ERROR). Wine: freetype.c
     /// freetype_get_glyph_outline. Its points are FreeType's hinted ones; ours are the outline
@@ -2242,6 +2314,29 @@ fn bezier_outline(contours: &[Vec<(i64, i64, bool)>]) -> Vec<u8> {
         put_u32(&mut out, header, cb);
     }
     out
+}
+
+/// An sfnt table's bytes in the file: (start, length) for the tag as GetFontData packs it (the
+/// four characters little-endian, 'name' = 0x656d616e); 0 is the whole file. None: no such
+/// table. Wine: freetype.c freetype_get_font_data (FT_Load_Sfnt_Table).
+pub fn sfnt_table(data: &[u8], tag: u32) -> Option<(usize, usize)> {
+    if tag == 0 {
+        return Some((0, data.len()));
+    }
+    let be16 = |at: usize| -> Option<usize> {
+        let b = data.get(at..at.checked_add(2)?)?;
+        Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]) as usize)
+    };
+    let be32 = |at: usize| -> Option<usize> {
+        let b = data.get(at..at.checked_add(4)?)?;
+        Some(u32::from_be_bytes(b.try_into().ok()?) as usize)
+    };
+    let want = tag.to_le_bytes();
+    (0..be16(4)?).find_map(|i| {
+        let rec = i.checked_mul(16)?.checked_add(12)?;
+        (data.get(rec..rec.checked_add(4)?)? == want)
+            .then(|| Some((be32(rec.checked_add(8)?)?, be32(rec.checked_add(12)?)?)))?
+    })
 }
 
 /// OS/2's usDefaultChar (version 2 and later), None without one.

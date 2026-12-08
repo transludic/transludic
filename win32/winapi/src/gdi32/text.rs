@@ -1276,6 +1276,121 @@ pub fn GetCharWidthFloatA(
     char_widths_float(ctx, hdc, ansi_range(iFirst, iLast), pxBuffer)
 }
 
+/// Wine: dlls/win32u/font.c NtGdiGetFontData, freetype.c freetype_get_font_data: the table's
+/// size without a buffer (or with a size of 0); else up to that many bytes from `dwOffset`
+/// into it (a read past the file's end, or a missing table, GDI_ERROR). A bitmap face isn't
+/// an sfnt in Wine (a .fon): GDI_ERROR.
+#[win32_derive::dllexport]
+pub fn GetFontData(
+    ctx: &mut Context,
+    hdc: HDC,
+    dwTable: u32,
+    dwOffset: u32,
+    pvBuffer: u32,
+    cjBuffer: u32,
+) -> u32 {
+    let Some(font) = realize(&mut gdi32::lock(), hdc) else {
+        return GDI_ERROR;
+    };
+    let DcFont::Real(r, _) = &font;
+    if r.bitmap.is_some() {
+        return GDI_ERROR;
+    }
+    let Some(data) = r.data() else {
+        return GDI_ERROR;
+    };
+    let Some((start, len)) = font::sfnt_table(&data, dwTable) else {
+        return GDI_ERROR;
+    };
+    if pvBuffer == 0 || cjBuffer == 0 {
+        return len as u32;
+    }
+    let n = (cjBuffer as usize).min(len);
+    let Some(bytes) = start
+        .checked_add(dwOffset as usize)
+        .and_then(|at| data.get(at..at.checked_add(n)?))
+    else {
+        return GDI_ERROR;
+    };
+    if !guest::write_bytes(&mut ctx.memory, pvBuffer, bytes) {
+        return GDI_ERROR;
+    }
+    n as u32
+}
+
+/// The DC's font's kerning pairs. None: no such DC.
+fn kerning_pairs(hdc: HDC) -> Option<Vec<(u16, u16, i32)>> {
+    let font = realize(&mut gdi32::lock(), hdc)?;
+    let DcFont::Real(r, _) = &font;
+    let Some(data) = r.data() else {
+        return Some(Vec::new());
+    };
+    let pairs = ttf_parser::Face::parse(&data, 0)
+        .map(|f| r.kerning_pairs(&f, &data))
+        .unwrap_or_default();
+    Some(pairs)
+}
+
+/// KERNINGPAIRs (WORD wFirst, WORD wSecond, int iKernAmount), at most `count` of them; the
+/// number written, or with no buffer the number there are.
+fn write_kerning_pairs(ctx: &mut Context, pairs: &[(u16, u16, i32)], count: u32, out: u32) -> u32 {
+    if count == 0 || out == 0 {
+        return pairs.len() as u32;
+    }
+    let n = pairs.len().min(count as usize);
+    let bytes: Vec<u8> = pairs
+        .iter()
+        .take(n)
+        .flat_map(|&(a, b, k)| {
+            [a.to_le_bytes(), b.to_le_bytes()]
+                .concat()
+                .into_iter()
+                .chain(k.to_le_bytes())
+        })
+        .collect();
+    if !bytes.is_empty() && !guest::write_bytes(&mut ctx.memory, out, &bytes) {
+        return 0;
+    }
+    n as u32
+}
+
+// Wine: dlls/win32u/font.c NtGdiGetKerningPairs, font_GetKerningPairs (a buffer with a count
+// of 0: ERROR_INVALID_PARAMETER and 0; a bad DC 0)
+#[win32_derive::dllexport]
+pub fn GetKerningPairsW(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u32) -> u32 {
+    if nPairs == 0 && lpKernPair != 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(pairs) = kerning_pairs(hdc) else {
+        return 0;
+    };
+    write_kerning_pairs(ctx, &pairs, nPairs, lpKernPair)
+}
+
+// Wine: dlls/gdi32/text.c GetKerningPairsA: the pairs whose characters both have a byte in the
+// ANSI code page (not its default character, '?'), as bytes. WideCharToMultiByte's best-fit
+// mappings aren't made here: such a pair is left out.
+#[win32_derive::dllexport]
+pub fn GetKerningPairsA(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u32) -> u32 {
+    if nPairs == 0 && lpKernPair != 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(pairs) = kerning_pairs(hdc) else {
+        return 0;
+    };
+    let byte = |c: u16| font::ansi_byte(c as u32).filter(|&b| b != b'?' as u32);
+    let ansi: Vec<(u16, u16, i32)> = pairs
+        .iter()
+        .filter_map(|&(a, b, k)| Some((byte(a)? as u16, byte(b)? as u16, k)))
+        .collect();
+    if lpKernPair == 0 {
+        return ansi.len() as u32;
+    }
+    write_kerning_pairs(ctx, &ansi, nPairs, lpKernPair)
+}
+
 // --- drawing ---------------------------------------------------------------------------------
 
 /// The palette entry nearest a color. Wine: dlls/win32u/dibdrv/primitives.c
@@ -3303,5 +3418,145 @@ mod tests {
         let default = u16::from_le_bytes([d[0], d[1]]);
         let gi = guest::bytes(&ctx.memory, OUT, 6).unwrap().to_vec();
         assert_eq!(gi, [b'a', 0, 0x80, 0, default as u8, (default >> 8) as u8]);
+    }
+
+    /// GetFontData: the whole file for table 0, a table's size without a buffer, a missing
+    /// table GDI_ERROR. Wine: freetype.c freetype_get_font_data; gdi32 font.c reads tables as
+    /// here (get_ttf_nametable_entry's MS_NAME_TAG: the size with no buffer, then all of it).
+    #[test]
+    fn font_data_as_wine() {
+        let mut ctx = context();
+        let hdc = glyph_dc(&mut ctx, "Tahoma", 16, 0, false);
+        let whole = GetFontData(&mut ctx, hdc, 0, 0, 0, 0);
+        assert!(whole > 10_000 && whole != GDI_ERR, "{whole}");
+        assert_eq!(GetFontData(&mut ctx, hdc, 0, 0, BUF, 4), 4);
+        assert_eq!(guest::bytes(&ctx.memory, BUF, 4).unwrap(), &[0, 1, 0, 0]);
+        let name = u32::from_le_bytes(*b"name");
+        let size = GetFontData(&mut ctx, hdc, name, 0, 0, 0);
+        assert!(size > 6 && size < whole, "{size}");
+        assert_eq!(GetFontData(&mut ctx, hdc, name, 0, BUF, 2), 2);
+        assert_eq!(GetFontData(&mut ctx, hdc, name, 0, BUF, 0), size);
+        assert!(size < 0x4000);
+        assert_eq!(GetFontData(&mut ctx, hdc, name, 0, BUF, size), size);
+        assert_eq!(
+            GetFontData(&mut ctx, hdc, u32::from_le_bytes(*b"zzzz"), 0, 0, 0),
+            GDI_ERR
+        );
+        assert_eq!(GetFontData(&mut ctx, hdc, 0, whole, BUF, 4), GDI_ERR);
+        assert_eq!(GetFontData(&mut ctx, HDC::null(), 0, 0, 0, 0), GDI_ERR);
+        let hdc = glyph_dc(&mut ctx, "MS Sans Serif", 13, 0, false);
+        assert_eq!(GetFontData(&mut ctx, hdc, 0, 0, 0, 0), GDI_ERR);
+    }
+
+    /// Wine's gdi32 font.c test_GetKerningPairs: a buffer with a count of 0 is
+    /// ERROR_INVALID_PARAMETER; Arial's pairs at its heights (Liberation Sans here: its kern
+    /// table is Arial's metric-compatible one) and the A pairs as bytes.
+    #[test]
+    fn kerning_pairs_as_wine() {
+        let mut ctx = context();
+        let hdc = glyph_dc(&mut ctx, "Arial", -34, 0, false);
+        crate::kernel32::set_last_error(0xdead_beef);
+        assert_eq!(GetKerningPairsW(&mut ctx, hdc, 0, BUF), 0);
+        assert_eq!(
+            crate::kernel32::GetLastError(&mut ctx),
+            ERROR_INVALID_PARAMETER
+        );
+        assert_eq!(GetKerningPairsA(&mut ctx, hdc, 0, BUF), 0);
+        assert_eq!(GetKerningPairsW(&mut ctx, HDC::null(), 0, 0), 0);
+        let pairs = |ctx: &mut Context, hdc: HDC, ansi: bool| -> Vec<(u16, u16, i32)> {
+            let get = if ansi {
+                GetKerningPairsA
+            } else {
+                GetKerningPairsW
+            };
+            let n = get(ctx, hdc, 0, 0).min(0x3000 / 8);
+            assert_eq!(get(ctx, hdc, n, BUF), n);
+            (0..n)
+                .map(|i| {
+                    let b = guest::bytes(&ctx.memory, BUF + i * 8, 8).unwrap();
+                    (
+                        u16::from_le_bytes([b[0], b[1]]),
+                        u16::from_le_bytes([b[2], b[3]]),
+                        i32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    )
+                })
+                .collect()
+        };
+        const PAIRS: [(u16, u16); 26] = [
+            (32, 65),
+            (32, 84),
+            (32, 89),
+            (49, 49),
+            (65, 32),
+            (65, 84),
+            (65, 86),
+            (65, 87),
+            (65, 89),
+            (65, 118),
+            (65, 119),
+            (65, 121),
+            (70, 44),
+            (70, 46),
+            (70, 65),
+            (76, 32),
+            (76, 84),
+            (76, 86),
+            (76, 87),
+            (76, 89),
+            (915, 912),
+            (915, 913),
+            (910, 912),
+            (910, 913),
+            (933, 970),
+            (933, 972),
+        ];
+        for (height, amounts) in [
+            (
+                12,
+                [
+                    -1, 0, 0, -1, -1, -1, -1, 0, -1, 0, 0, 0, -1, -1, -1, 0, -1, -1, -1, -1, 1, -1,
+                    1, -1, 1, -1,
+                ],
+            ),
+            (
+                -34,
+                [
+                    -2, -1, -1, -3, -2, -3, -3, -1, -3, -1, -1, -1, -4, -4, -2, -1, -3, -3, -3, -3,
+                    3, -3, 3, -3, 2, -3,
+                ],
+            ),
+            (
+                120,
+                [
+                    -6, -2, -2, -8, -6, -8, -8, -4, -8, -2, -2, -2, -12, -12, -6, -4, -8, -8, -8,
+                    -8, 9, -10, 9, -8, 6, -10,
+                ],
+            ),
+        ] {
+            let hdc = glyph_dc(&mut ctx, "Arial", height, 0, false);
+            let w = pairs(&mut ctx, hdc, false);
+            let a = pairs(&mut ctx, hdc, true);
+            assert!(a.len() < w.len());
+            for ((first, second), k) in PAIRS.iter().zip(amounts) {
+                let find = |v: &[(u16, u16, i32)]| {
+                    v.iter()
+                        .find(|p| (p.0, p.1) == (*first, *second))
+                        .map(|p| p.2)
+                };
+                assert_eq!(find(&w), Some(k), "{height}: {first} {second}");
+                // The A pairs: only those whose characters are in code page 1252.
+                assert_eq!(
+                    find(&a),
+                    (*first < 0x100).then_some(k),
+                    "{height} A: {first} {second}"
+                );
+            }
+        }
+        let hdc = glyph_dc(&mut ctx, "MS Sans Serif", 13, 0, false);
+        assert_eq!(
+            GetKerningPairsW(&mut ctx, hdc, 0, 0),
+            0,
+            "a bitmap face has none"
+        );
     }
 }
