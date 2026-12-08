@@ -1242,6 +1242,13 @@ pub fn create(ctx: &mut Context) -> u32 {
     IDirectSound::new(ctx)
 }
 
+/// CoCreateInstance's IDirectSound: REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in
+/// to "dynamic dsound" (com::try_new_object, issue 302).
+pub fn try_create(ctx: &mut Context) -> Result<u32, u32> {
+    init();
+    IDirectSound::try_new(ctx)
+}
+
 /// QueryInterface for an interface we don't implement (IKsPropertySet for EAX, 3D buffers...):
 /// refused, and counted as faked (faked.rs; in strict mode a failure, for a known interface).
 /// Whether a dsound8.rs interface can be handed out: its vtable is built already (a translated
@@ -1787,6 +1794,15 @@ pub mod IDirectSound {
 
     pub fn new(ctx: &mut Context) -> u32 {
         com::new_object(
+            ctx,
+            "dsound",
+            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            EXPORTS,
+        )
+    }
+
+    pub fn try_new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             "dsound",
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },

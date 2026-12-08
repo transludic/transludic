@@ -34,6 +34,10 @@ Findings, by category (how they panic):
   clamp-guarded  a clamp whose bounds' variables the function compared or bounded first
   slice-api   split_at/copy_from_slice/chunks/step_by/windows/drain with a computed argument
               (heuristic source scan)
+  dyn-export  a dynamic export's lookup (lookup_export/get_proc_address) unwrapped or panicking
+              when the address is missing: a layout without "dynamic <dll>" turns a Win32 call
+              into a crash (issue 302: CoCreateInstance(CLSID_DxDiagProvider) in Halo); refuse
+              instead (com::try_new_object, can_make) (heuristic source scan)
   explicit    panic!/todo!/unimplemented!/unreachable! (audit-panics.py's territory; listed
               only so the gate sees new ones)
 
@@ -61,7 +65,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 
 WEIGHT = {
-    "clamp": 10, "div": 8, "abi-enum": 7, "slice": 7, "sub-feeds": 7, "str-slice": 6, "slice-api": 6,
+    "clamp": 10, "dyn-export": 9, "div": 8, "abi-enum": 7, "slice": 7, "sub-feeds": 7, "str-slice": 6, "slice-api": 6,
     "index": 5, "unwrap": 4, "explicit": 3, "clamp-guarded": 2, "index-guarded": 2, "guest-mem": 2, "arith": 1,
 }
 TIER_WEIGHT = {1: 3, 2: 2, 3: 1}
@@ -234,6 +238,8 @@ def enclosing(funcs, line):
 
 LIT = r"\s*-?\*?(0x[0-9a-fA-F_]+(_?[iu](8|16|32|64|size))?|\d[\d_]*(\.\d*)?([eE][+-]?\d+)?(_?[iuf](8|16|32|64|128|size))?|[A-Z][A-Z0-9_]*(::[A-Z][A-Z0-9_]*)*|(i|u|f)(8|16|32|64|128|size)::(MIN|MAX))\s*"
 CLAMP = re.compile(r"\.clamp\s*\(")
+DYN_LOOKUP = re.compile(r"\b(lookup_export|get_proc_address)\s*\(")
+DYN_PANIC = re.compile(r"\s*\.\s*(unwrap\s*\(|expect\s*\(|unwrap_or_else\s*\(\s*\|[^|]*\|\s*\{?\s*(panic|unreachable|todo|unimplemented)!)")
 SLICE_API = re.compile(r"\.(split_at|split_at_mut|copy_from_slice|clone_from_slice|chunks|chunks_exact|chunks_mut|chunks_exact_mut|step_by|windows|drain|swap_remove|split_off|rotate_left|rotate_right)\s*\(")
 
 
@@ -273,6 +279,19 @@ def source_findings(rel, s, line_at):
             continue
         line = line_at[m.start()]
         out.append((line, "clamp", ".clamp(" + ", ".join(a.strip() for a in args) + ")", "clamp with a computed bound"))
+    for m in DYN_LOOKUP.finditer(s):
+        if re.search(r"\bfn\s*$", s[max(0, m.start() - 8):m.start()]):
+            continue
+        args = call_args(s, m.end() - 1)
+        if args is None:
+            continue
+        # The call's closing parenthesis: the arguments' text plus their commas.
+        close = m.end() + sum(len(x) for x in args) + max(0, len(args) - 1) + 1
+        tail = DYN_PANIC.match(s, close)
+        if tail:
+            line = line_at[m.start()]
+            out.append((line, "dyn-export", f"{m.group(1)}(" + ", ".join(a.strip() for a in args) + ")." + tail.group(1).split("(")[0].strip(),
+                        "a missing dynamic export panics: refuse instead (layout without its \"dynamic <dll>\")"))
     for m in SLICE_API.finditer(s):
         args = call_args(s, m.end() - 1)
         if args is None:
