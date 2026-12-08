@@ -722,3 +722,48 @@ fn buffer_query_3d_interfaces() {
         },
     );
 }
+
+/// IDirectSoundBuffer (DirectSound 7) Initialize, Restore and Stop, as Wine's buffer.c: a
+/// created buffer is initialized already (DSERR_ALREADYINITIALIZED), Restore is DS_OK (nothing
+/// is ever lost), and Stop ends play (GetStatus: not playing) and keeps the play cursor, so a
+/// second Stop is DS_OK and a Play resumes from there.
+#[test]
+fn buffer_initialize_restore_stop() {
+    in_own_process(
+        concat!(module_path!(), "::buffer_initialize_restore_stop"),
+        buffer_initialize_restore_stop_body,
+    );
+}
+
+fn buffer_initialize_restore_stop_body() {
+    let mut ctx = context();
+    init();
+    let this = 0x7000_0101;
+    let (status_at, play_at, write_at) = (0x2000, 0x2100, 0x2104);
+    lock().buffers.insert(this, buffer(4096, 2, 16));
+    assert_eq!(
+        IDirectSoundBuffer::Initialize(&mut ctx, this, 0, 0),
+        DSERR_ALREADYINITIALIZED
+    );
+    assert_eq!(IDirectSoundBuffer::Restore(&mut ctx, this), DS_OK);
+    assert_eq!(IDirectSoundBuffer::Play(&mut ctx, this, 0, 0, 1), DS_OK);
+    assert_eq!(
+        IDirectSoundBuffer::GetStatus(&mut ctx, this, status_at),
+        DS_OK
+    );
+    assert_eq!(ctx.memory.read::<u32>(status_at) & 1, 1); // DSBSTATUS_PLAYING
+    lock().buffers.get_mut(&this).unwrap().cursor = 100.0;
+    assert_eq!(IDirectSoundBuffer::Stop(&mut ctx, this), DS_OK);
+    assert_eq!(
+        IDirectSoundBuffer::GetStatus(&mut ctx, this, status_at),
+        DS_OK
+    );
+    assert_eq!(ctx.memory.read::<u32>(status_at) & 1, 0);
+    assert_eq!(IDirectSoundBuffer::Stop(&mut ctx, this), DS_OK);
+    assert_eq!(
+        IDirectSoundBuffer::GetCurrentPosition(&mut ctx, this, play_at, write_at),
+        DS_OK
+    );
+    assert_eq!(ctx.memory.read::<u32>(play_at), 400); // 100 frames of 4 bytes
+    lock().buffers.remove(&this);
+}

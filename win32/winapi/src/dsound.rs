@@ -80,6 +80,7 @@ const DSERR_INVALIDPARAM: u32 = 0x80070057;
 /// DSERR_UNSUPPORTED is E_NOTIMPL (include/dsound.h).
 const DSERR_UNSUPPORTED: u32 = 0x80004001;
 const DSERR_INVALIDCALL: u32 = make_dserror(50);
+const DSERR_ALREADYINITIALIZED: u32 = make_dserror(130);
 
 /// DSBVOLUME/DSBPAN are in hundredths of a decibel of attenuation, with 0 as
 /// full volume and -10000 as silence.
@@ -2116,6 +2117,8 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    /// A buffer CreateSoundBuffer made is initialized already.
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Initialize (DSERR_ALREADYINITIALIZED).
     #[win32_derive::dllexport]
     pub fn Initialize(
         _ctx: &mut Context,
@@ -2123,7 +2126,7 @@ pub mod IDirectSoundBuffer {
         _lpDirectSound: u32,
         _lpcDSBufferDesc: u32,
     ) -> u32 {
-        DS_OK
+        DSERR_ALREADYINITIALIZED
     }
 
     /// Hand out pointers straight into the buffer's memory. The app writes
@@ -2387,6 +2390,7 @@ pub mod IDirectSoundBuffer {
         DS_OK
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Restore (DS_OK).
     #[win32_derive::dllexport]
     pub fn Restore(_ctx: &mut Context, _this: u32) -> u32 {
         // Buffers live in our own memory and are never lost.
