@@ -10,6 +10,8 @@ pub struct Files {
     pub cwd: String,
     /// find first/next: the remaining matches of the last search.
     pub search: Vec<host::fs::DirEntry>,
+    /// The host directory that is C:\ (the host's current directory; unit tests use their own).
+    pub root: std::path::PathBuf,
 }
 
 pub struct Handle {
@@ -29,6 +31,7 @@ impl Files {
             handles,
             cwd: String::new(),
             search: Vec::new(),
+            root: std::path::PathBuf::from("."),
         }
     }
 
@@ -70,7 +73,7 @@ impl Files {
     /// The host path for a DOS path: each component matched case-insensitively against what
     /// exists, else upper-cased (for files about to be created).
     pub fn host_path(&self, path: &str) -> std::path::PathBuf {
-        let mut at = std::path::PathBuf::from(".");
+        let mut at = self.root.clone();
         for comp in self.components(path) {
             let found = host::fs::read_dir(&at).ok().and_then(|entries| {
                 entries

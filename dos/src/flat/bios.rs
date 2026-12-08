@@ -28,7 +28,9 @@ pub fn int10_real(ctx: &mut Context, real: Option<&Real>) {
             let mode = al & 0x7f;
             log::info!("int 10h: set mode {mode:02x}h");
             state().vga.set_mode(mode, al & 0x80 == 0, &mut ctx.memory);
+            // The BIOS data area: the mode and its text columns.
             ctx.memory.write::<u8>(0x449, mode);
+            ctx.memory.write::<u16>(0x44a, columns(mode) as u16);
         }
         // Cursor shape, position: text mode only.
         0x01 | 0x02 => {}
@@ -39,9 +41,12 @@ pub fn int10_real(ctx: &mut Context, real: Option<&Real>) {
         0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0b | 0x0c => {}
         // Teletype output.
         0x0e => super::vga::console_write(&[al]),
+        // Current video mode (RBIL INT 10/AH=0Fh): AH = character columns, AL = the mode, BH =
+        // the active page.
         0x0f => {
-            ctx.cpu.regs.set_al(state().vga.mode);
-            ctx.cpu.regs.set_ah(80);
+            let mode = state().vga.mode;
+            ctx.cpu.regs.set_al(mode);
+            ctx.cpu.regs.set_ah(columns(mode));
             ctx.cpu.regs.set_bh(0);
         }
         // Palette registers and the DAC.
@@ -120,6 +125,15 @@ pub fn int10_real(ctx: &mut Context, real: Option<&Real>) {
             vbe(ctx, al, es.wrapping_add(di));
         }
         _ => todo_once(format!("int 10h {ah:02x}h (al={al:02x})")),
+    }
+}
+
+/// A video mode's text columns: 40 in the 320-pixel-wide modes (00h, 01h, 04h, 05h, 0Dh,
+/// 13h), else 80.
+fn columns(mode: u8) -> u8 {
+    match mode & 0x7f {
+        0x00 | 0x01 | 0x04 | 0x05 | 0x0d | 0x13 => 40,
+        _ => 80,
     }
 }
 
@@ -342,6 +356,56 @@ pub fn int16(ctx: &mut Context) {
     }
 }
 
+/// int 2Fh, the multiplex interrupt: no TSRs, no Windows, and no DPMI host to switch to (we
+/// are it). A function no TSR answers reaches the BIOS's default handler, an iret: the
+/// registers come back unchanged, which is how installation checks see "not installed".
+/// References: RBIL INT 2F.
+pub fn int2f(ctx: &mut Context) {
+    let ax = ctx.cpu.regs.get_ax();
+    match ax {
+        // MS Windows - enhanced mode installation check: AL = 00h, neither Windows 3+ enhanced
+        // mode nor Windows/386 2.x running.
+        0x1600 => ctx.cpu.regs.set_al(0),
+        // MS Windows - get device API entry point (BX = VxD ID): ES:DI = 0000h:0000h, none.
+        0x1684 => {
+            ctx.set_sreg(0, 0);
+            ctx.cpu.regs.edi = 0;
+        }
+        // DPMI - detect mode: AX = 0000h, in protected mode under DPMI (as the program is).
+        0x1686 => ctx.cpu.regs.set_ax(0),
+        // Not installed, registers unchanged: EGA.SYS (BC00h: AL stays 00h, OK to install) and
+        // MediaVision MVSOUND.SYS (BC00h with BX=3F3Fh: BX^CX^DX isn't 4D56h 'MV'; BC02h-BC04h:
+        // AX isn't 4D56h); AX=FA00h-FA22h, "Multiplex - ??? - INSTALLATION CHECK???" in RBIL
+        // (WinEmacs, Matlab), no product here.
+        0xbc00..=0xbc04 | 0xfa00..=0xfa22 => {
+            super::info_once(format!(
+                "int 2fh {ax:04x}h: not installed (registers unchanged)"
+            ));
+        }
+        _ => todo_once(format!("int 2fh ax={ax:04x}")),
+    }
+}
+
+/// int 15h, the BIOS's system services. References: RBIL INT 15.
+pub fn int15(ctx: &mut Context) {
+    let ax = ctx.cpu.regs.get_ax();
+    match ax {
+        // Wait CX:DX microseconds (RBIL INT 15/AH=86h "BIOS - WAIT (AT,PS)"): CF clear when
+        // the wait completed. Hardware interrupts come due meanwhile and are delivered after.
+        0x8600..=0x86ff => {
+            let us = (ctx.cpu.regs.get_cx() as u64) << 16 | ctx.cpu.regs.get_dx() as u64;
+            host::sleep(std::time::Duration::from_micros(us));
+            ctx.cpu.flags.remove(runtime::Flags::CF);
+        }
+        _ => {
+            // Unsupported: CF set, AH = 86h (RBIL: "function not supported").
+            todo_once(format!("int 15h ax={ax:04x}"));
+            ctx.cpu.regs.set_ah(0x86);
+            ctx.cpu.flags.insert(runtime::Flags::CF);
+        }
+    }
+}
+
 /// (year, month, day, weekday) of the host's clock (local time).
 pub fn date() -> (u16, u8, u8, u8) {
     let (secs, _) = clock();
@@ -493,7 +557,15 @@ pub fn int33(ctx: &mut Context) {
             ctx.cpu.regs.set_ax(0xffff);
             ctx.cpu.regs.set_bx(3);
         }
-        0x0001 | 0x0002 => {}
+        // Show the cursor, call an event handler, mickey/pixel ratio, double-speed threshold,
+        // sensitivity: not emulated (no cursor is drawn, no handler called, motion is the
+        // host's), logged.
+        0x0001 | 0x000c | 0x000f | 0x0013 | 0x001a => {
+            drop(st);
+            todo_once(format!("int 33h {ax:04x}h (not emulated)"));
+        }
+        // Hide the cursor: none is drawn.
+        0x0002 => {}
         0x0003 => {
             ctx.cpu.regs.set_bx(m.buttons);
             ctx.cpu.regs.set_cx(m.x as u16);
@@ -529,11 +601,14 @@ pub fn int33(ctx: &mut Context) {
             ctx.cpu.regs.set_cx(dx.clamp(-32768, 32767) as u16);
             ctx.cpu.regs.set_dx(dy.clamp(-32768, 32767) as u16);
         }
-        0x0007..=0x0010 | 0x0013 | 0x001a | 0x001d | 0x0024 => {
-            if ax == 0x0024 {
-                ctx.cpu.regs.set_bx(0x0626); // version 6.26
-                ctx.cpu.regs.set_cx(0x0400); // PS/2
-            }
+        // Cursor shapes, light pen emulation, the exclusion area, the display page: they only
+        // change how the cursor would be drawn, and none is.
+        0x0009 | 0x000a | 0x000d | 0x000e | 0x0010 | 0x001d => {}
+        // Driver version and type (RBIL INT 33/AX=0024h): BX = version (6.26), CH = type
+        // (04h PS/2), CL = IRQ (00h for PS/2).
+        0x0024 => {
+            ctx.cpu.regs.set_bx(0x0626);
+            ctx.cpu.regs.set_cx(0x0400);
         }
         0x001b => {
             ctx.cpu.regs.set_bx(50);

@@ -535,13 +535,46 @@ pub fn int31(ctx: &mut Context) {
             todo_once(format!("DPMI {ax:04x}h (call real-mode procedure)"));
             fail(ctx, 0x8001);
         }
-        // Allocate a real-mode callback: none can be called, but hand out an address.
+        // Allocate a real-mode callback (DPMI 0.9 0303h): ds:esi the protected-mode procedure,
+        // es:edi its real-mode call structure -> cx:dx the real-mode address that calls it;
+        // CF set if none is left (the spec has hosts give at least 16). Only real-mode code
+        // can call one, and none runs here (the BIOS and DOS services are ours): the
+        // addresses are handed out and freed, never entered.
         0x0303 => {
-            todo_once("DPMI 0303h (real-mode callback)".into());
-            ctx.cpu.regs.set_cx(0xf000);
-            ctx.cpu.regs.set_dx(0xff53);
+            let entry = (
+                ctx.get_sreg(3),
+                ctx.cpu.regs.esi,
+                ctx.get_sreg(0),
+                ctx.cpu.regs.edi,
+            );
+            let mut st = state();
+            match st.callbacks.iter().position(|c| c.is_none()) {
+                Some(i) => {
+                    st.callbacks[i] = Some(entry);
+                    drop(st);
+                    let (seg, ofs) = callback_address(i);
+                    ctx.cpu.regs.set_cx(seg);
+                    ctx.cpu.regs.set_dx(ofs);
+                }
+                None => {
+                    drop(st);
+                    fail(ctx, 0x8015);
+                }
+            }
         }
-        0x0304 => {}
+        // Free a real-mode callback (cx:dx): CF set if it isn't one.
+        0x0304 => {
+            let (seg, ofs) = (ctx.cpu.regs.get_cx(), ctx.cpu.regs.get_dx());
+            let i = (0..CALLBACKS).find(|&i| callback_address(i) == (seg, ofs));
+            let mut st = state();
+            match i {
+                Some(i) if st.callbacks[i].is_some() => st.callbacks[i] = None,
+                _ => {
+                    drop(st);
+                    fail(ctx, 0x8024);
+                }
+            }
+        }
         // Version 0.9, 32-bit, processor 486, PIC bases 08h and 70h.
         0x0400 => {
             ctx.cpu.regs.set_ax(0x005a);
@@ -637,7 +670,8 @@ pub fn int31(ctx: &mut Context) {
                 // The VBE framebuffer (int 10h 4F01h's PhysBasePtr).
                 set_bx_cx(ctx, phys - lfb.start + super::vga::LFB_BASE);
             } else {
-                todo_once(format!("DPMI 0800h: map physical {phys:#x}"));
+                // No device there to map (a refusal, logged): CF set, 8021h invalid value.
+                log::warn!("dpmi: 0800h: no device at physical {phys:#x}: refused");
                 fail(ctx, 0x8021);
             }
         }
@@ -662,6 +696,14 @@ pub fn int31(ctx: &mut Context) {
             fail(ctx, 0x8001);
         }
     }
+}
+
+/// Real-mode callbacks (0303h): how many, and where each is (F000:FF00h up, below the BIOS
+/// iret at F000:FF53h).
+pub const CALLBACKS: usize = 16;
+
+pub fn callback_address(i: usize) -> (u16, u16) {
+    (0xf000, 0xff00 + i as u16 * 4)
 }
 
 fn clear(ctx: &mut Context, addr: u32, size: u32) {

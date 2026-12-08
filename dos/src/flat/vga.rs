@@ -48,6 +48,10 @@ pub struct Vga {
     /// Port 0x3c8/0x3c7 index and the component (0-2) the next 0x3c9 access is.
     write_index: (u8, u8),
     read_index: (u8, u8),
+    /// The DAC state (port 3C7h read): the last index written was the read index (3C7h).
+    dac_reading: bool,
+    /// The pixel mask (port 3C6h).
+    dac_mask: u8,
     pub seq_index: u8,
     pub seq: [u8; 8],
     pub crtc_index: u8,
@@ -84,6 +88,8 @@ impl Vga {
             dac,
             write_index: (0, 0),
             read_index: (0, 0),
+            dac_reading: false,
+            dac_mask: 0xff,
             seq_index: 0,
             seq: [0; 8],
             crtc_index: 0,
@@ -173,8 +179,21 @@ impl Vga {
     /// Writes to the DAC and attribute ports (0x3c0-0x3c9).
     pub fn dac_out(&mut self, port: u16, v: u8) {
         match port {
-            0x3c7 => self.read_index = (v, 0),
-            0x3c8 => self.write_index = (v, 0),
+            // The pixel mask: ANDed with each pixel before the DAC; only FFh (all) is drawn so.
+            0x3c6 => {
+                if v != 0xff {
+                    super::todo_once(format!("VGA pixel mask {v:02x}h (not applied)"));
+                }
+                self.dac_mask = v;
+            }
+            0x3c7 => {
+                self.read_index = (v, 0);
+                self.dac_reading = true;
+            }
+            0x3c8 => {
+                self.write_index = (v, 0);
+                self.dac_reading = false;
+            }
             0x3c9 => {
                 let (i, c) = self.write_index;
                 self.dac[i as usize][c as usize] = v & 63;
@@ -191,7 +210,15 @@ impl Vga {
 
     pub fn dac_in(&mut self, port: u16) -> u8 {
         match port {
-            0x3c7 => 0, // DAC state: in write mode
+            0x3c6 => self.dac_mask,
+            // DAC state: bits 1-0 are 00b in write mode, 11b in read mode.
+            0x3c7 => {
+                if self.dac_reading {
+                    3
+                } else {
+                    0
+                }
+            }
             0x3c8 => self.write_index.0,
             0x3c9 => {
                 let (i, c) = self.read_index;
@@ -357,6 +384,13 @@ pub fn console_write(bytes: &[u8]) {
             b => buf.push(b),
         }
     }
+}
+
+/// Unit tests: what the console has been sent since the last call (lines and the unfinished
+/// one).
+#[cfg(test)]
+pub fn take_console() -> Vec<u8> {
+    std::mem::take(&mut *CONSOLE.lock().unwrap())
 }
 
 pub fn flush_log() {

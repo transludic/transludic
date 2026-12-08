@@ -22,7 +22,7 @@
 
 mod bios;
 mod dpmi;
-mod files;
+pub(crate) mod files;
 mod fm;
 mod hw;
 mod int21;
@@ -95,6 +95,9 @@ pub struct State {
     /// Running a hardware interrupt handler: no other is delivered meanwhile.
     pub in_irq: bool,
     pub exit_code: Option<u8>,
+    /// DPMI 0303h's real-mode callbacks: (procedure selector, offset, call structure
+    /// selector, offset).
+    pub callbacks: [Option<(u16, u32, u16, u32)>; dpmi::CALLBACKS],
 }
 
 impl State {
@@ -125,6 +128,7 @@ impl State {
             dta: PSP + 0x80,
             in_irq: false,
             exit_code: None,
+            callbacks: [None; dpmi::CALLBACKS],
         }
     }
 }
@@ -150,6 +154,17 @@ pub(crate) fn todo_once(what: String) {
     let mut seen = SEEN.lock().unwrap();
     if !seen.contains(&what) {
         log::warn!("dos: TODO {what}");
+        seen.push(what);
+    }
+}
+
+/// Log a deliberate answer (a documented divergence, or a function that isn't there) once per
+/// message: never a silent stub.
+pub(crate) fn info_once(what: String) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&what) {
+        log::info!("dos: {what}");
         seen.push(what);
     }
 }
@@ -381,9 +396,12 @@ pub fn exit(code: u8) -> ! {
     log::info!("dos: exit({code})");
     vga::flush_log();
     crate::services::flush();
-    #[cfg(not(target_family = "wasm"))]
+    // Unit tests (svc_tests): an exit unwinds to the test, which checks the code.
+    #[cfg(test)]
+    std::panic::panic_any(svc_tests::Exited(code));
+    #[cfg(all(not(target_family = "wasm"), not(test)))]
     std::process::exit(code as i32);
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(test)))]
     {
         // The page shows "the game has ended" for an exit, and "stopped unexpectedly" for the
         // trap a bare panic would look like (web/ended.ts): say which first.
@@ -419,14 +437,21 @@ fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
         0x16 => bios::int16(ctx),
         0x1a => bios::int1a(ctx),
         0x33 => bios::int33(ctx),
-        0x2f => {
-            // Multiplex: no TSRs, no Windows, no DPMI host to switch to (we are it).
-            todo_once(format!("int 2fh ax={:04x}", ctx.cpu.regs.get_ax()));
-        }
-        0x15 => {
-            // System services: nothing; CF set means unsupported.
-            todo_once(format!("int 15h ax={:04x}", ctx.cpu.regs.get_ax()));
-            set_cf(ctx, true);
+        0x2f => bios::int2f(ctx),
+        0x15 => bios::int15(ctx),
+        // int 6 (RBIL INT 06: the CPU's invalid-opcode exception). An `int 6` instruction is a
+        // software interrupt, not the exception: it runs the protected-mode handler the
+        // program installed, else is reflected to real mode, whose vector 6 is the BIOS's
+        // dummy iret (as setup_real_mode's IVT): nothing happens. Logged.
+        0x06 => {
+            let (_, handler) = state().pm_vectors[6];
+            if handler != DEFAULT_HANDLER && handler != DEFAULT_TIMER {
+                call_handler(ctx, handler, false);
+            } else {
+                info_once(format!(
+                    "int 06h at {next_ip:x}: no handler installed: the BIOS's iret"
+                ));
+            }
         }
         0x11 => ctx.cpu.regs.set_ax(0x0021),
         0x12 => ctx.cpu.regs.set_ax(640),
@@ -634,6 +659,9 @@ pub fn stack_trail(ctx: &Context) -> Vec<u32> {
     }
     trail
 }
+
+#[cfg(test)]
+mod svc_tests;
 
 #[cfg(test)]
 mod tests {

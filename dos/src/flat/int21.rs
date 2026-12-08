@@ -62,9 +62,12 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             }
         },
         0x06 => console(&[ctx.cpu.regs.get_dl()]),
-        // Character input (waits).
+        // Character input (waits); 01h echoes it to standard output (RBIL INT 21/AH=01h).
         0x01 | 0x07 | 0x08 => {
             let (_, ascii) = bios::wait_key(ctx);
+            if ah == 0x01 {
+                console(&[ascii]);
+            }
             ctx.cpu.regs.set_al(ascii);
         }
         // String output, '$'-terminated.
@@ -170,6 +173,8 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             let host = st.files.host_path(&path);
             if host::fs::is_dir(&host) {
                 let rel = host
+                    .strip_prefix(&st.files.root)
+                    .unwrap_or(&host)
                     .components()
                     .filter_map(|c| match c {
                         std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
@@ -295,6 +300,8 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             }
         }
         // Seek: origin al, offset cx:dx -> dx:ax (DOS/4GW also eax).
+        // An origin other than 0-2 is invalid (RBIL INT 21/AH=42h: error 01h).
+        0x42 if al > 2 => err(ctx, 1),
         0x42 => {
             let h = ctx.cpu.regs.get_bx();
             let offset =
@@ -500,6 +507,38 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
         0x51 | 0x62 => ctx.cpu.regs.set_bx(SEL_PSP),
         // Commit file.
         0x68 => ok(ctx),
+        // DOS/4G's own API: AH = FFh, DH = function, DL = subfunction; CF set if invalid
+        // (RBIL INT 21/AH=FFh "Rational Systems DOS/4GW"). AX=FF00h DX=0078h is the
+        // installation check and DH=00h "GET VERSION" (RBIL INT 21/AX=FF00h DX=0078h: AL
+        // nonzero if installed, GS = the kernel's segment if nonzero; DH=00h: CF clear and
+        // EAX = 4734FFFFh, 'G4'). We are the DOS/4GW the program was bound to: installed. GS
+        // is left as it is: there is no separate kernel segment (a divergence, logged). The
+        // other functions reach into the kernel's internals: invalid here, logged.
+        0xff if ctx.cpu.regs.get_dx() == 0x0078 && al == 0 => {
+            super::info_once(
+                "int 21h ff00h dx=0078h: DOS/4G installed (GS: no kernel segment, left as it was)"
+                    .into(),
+            );
+            ctx.cpu.regs.eax = 0x4734_ffff;
+            ok(ctx);
+        }
+        0xff => {
+            super::info_once(format!(
+                "int 21h ffh dx={:04x} al={al:02x}: DOS/4G kernel function not provided: invalid (CF set)",
+                ctx.cpu.regs.get_dx()
+            ));
+            set_cf(ctx, true);
+        }
+        // Functions no DOS we are has (RBIL: AH=EDh is OS/286-OS/386's "get segment or
+        // window descriptor" and NetWare's "clear file"; AH=F3h DoubleDOS's "add character to
+        // keyboard buffer", NetWare's "file server file copy"): invalid function, as DOS 3+
+        // answers one it doesn't know, CF set and AX = 0001h. Logged.
+        0xed | 0xf3 => {
+            super::info_once(format!(
+                "int 21h {ah:02x}h: not a DOS function here (OS/386, NetWare, DoubleDOS): invalid function"
+            ));
+            err(ctx, 1);
+        }
         _ => {
             todo_once(format!("int 21h {ah:02x}h (al={al:02x})"));
             err(ctx, 1);
