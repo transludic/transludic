@@ -275,7 +275,13 @@ export class ProgramFiles {
       new Map<string, Entry>([
         ...list.map(([path, size, hash, at]): [string, Entry] => [
           path,
-          at !== undefined ? { size, hash, url: new URL(at, dirUrl).href } : hash === undefined ? { size } : { size, hash },
+          at !== undefined
+            ? hash === undefined
+              ? { size, url: new URL(at, dirUrl).href }
+              : { size, hash, url: new URL(at, dirUrl).href }
+            : hash === undefined
+              ? { size }
+              : { size, hash },
         ]),
         ...extra.map(([path, size, hash, url]): [string, Entry] => [path, { size, hash, url }]),
       ]),
