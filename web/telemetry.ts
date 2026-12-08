@@ -29,8 +29,9 @@ export interface TelemetryOptions {
 /** What an unsampled hosted session sends: its start, its failures (and the log before each),
  * stalls, which graphics backend it got, and the table of features winapi faked for the program
  * ("faked", testrun.ts: kind, area, what and a count each; no input, nothing the player typed),
- * which the catalog's scorecard reads for every session, not a sample (C5). */
-const CRASH_KINDS = new Set(["start", "fail", "error", "stall", "static", "interp-entry", "webgpu", "gpucheck", "d3d9", "webgl", "log", "faked"]);
+ * which the catalog's scorecard reads for every session, not a sample (C5); and the page's own
+ * failures gpuloss.ts reports (gpu-blocked: no usable GPU; unhandledrejection). */
+const CRASH_KINDS = new Set(["start", "fail", "error", "stall", "static", "interp-entry", "webgpu", "gpucheck", "d3d9", "webgl", "log", "faked", "gpu-blocked", "unhandledrejection"]);
 /** A hosted session's failure reports at most (a program failing in a loop). */
 const MAX_CRASHES = 50;
 /** The program's log sent with a hosted session's failure: its last this many characters. */

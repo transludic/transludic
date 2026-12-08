@@ -53,6 +53,15 @@ s.release();
 await s.flush();
 assert.deepEqual(kinds(), ["start", "mark"]);
 
+// The page's own failures (gpuloss.ts) are crash reports too: sent by an unsampled session.
+posts.length = 0;
+const u = new Telemetry("https://example.test/api/telemetry", { hosted: true, sampled: false });
+u.sample({ kind: "gpu-blocked", why: "webgl" });
+u.sample({ kind: "unhandledrejection", signature: "x", name: "TypeError", message: "m", at: "a.js:1" });
+u.release();
+await u.flush();
+assert.deepEqual(kinds(), ["start", "gpu-blocked", "unhandledrejection"], "unsampled: gpu-blocked and unhandledrejection go");
+
 // Who sends the full log: a random fraction of sessions; a ?telemetry link only in a browser whose
 // visitor allowed it here before (stored). Someone else's link turns nothing on.
 const link = new URLSearchParams("?exe=sc_prog&telemetry");
