@@ -430,7 +430,7 @@ pub fn RegQueryValueExA(
     if room < data.len() {
         return ERROR_MORE_DATA;
     }
-    // Wine: dlls/advapi32 RegQueryValueExA -> NtQueryValueKey, whose user-buffer check returns
+    // Wine: dlls/kernelbase/registry.c RegQueryValueExA -> NtQueryValueKey, whose user-buffer check returns
     // STATUS_ACCESS_VIOLATION: ERROR_NOACCESS (guest::bad_pointer).
     if !crate::guest::write_bytes(&mut ctx.memory, lpData, &data) {
         crate::guest::bad_pointer("RegQueryValueExA", lpData);
@@ -646,7 +646,7 @@ pub fn RegSetValueExA(
     } else {
         ctx.memory.read_str(lpValueName)
     };
-    // Wine: dlls/advapi32 RegSetValueExA -> NtSetValueKey: data the process can't read is
+    // Wine: dlls/kernelbase/registry.c RegSetValueExA -> NtSetValueKey: data the process can't read is
     // STATUS_ACCESS_VIOLATION, ERROR_NOACCESS (guest::bad_pointer).
     let Some(data) = crate::guest::bytes(&ctx.memory, lpData, cbData as usize).map(|d| d.to_vec())
     else {

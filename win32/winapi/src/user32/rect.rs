@@ -23,7 +23,7 @@ pub fn ClientToScreen(_ctx: &mut Context, _hWnd: HWND, _lpPoint: Ptr<POINT>) -> 
 
 #[win32_derive::dllexport]
 pub fn PtInRect(ctx: &mut Context, lprc: Ptr<RECT>, x: i32, y: i32) -> bool {
-    // Wine: dlls/user32/rect.c PtInRect: NULL is FALSE; it reads *rect (a bad pointer faults:
+    // Wine: dlls/user32/uitools.c PtInRect: NULL is FALSE; it reads *rect (a bad pointer faults:
     // guest::bad_pointer).
     if lprc.addr == 0 {
         return false;
@@ -45,7 +45,7 @@ pub fn SetRect(
     xRight: i32,
     yBottom: i32,
 ) -> bool {
-    // Wine: dlls/user32/rect.c SetRect: NULL is FALSE; it stores *rect (a bad pointer faults:
+    // Wine: dlls/user32/uitools.c SetRect: NULL is FALSE; it stores *rect (a bad pointer faults:
     // guest::bad_pointer).
     if lprc.addr == 0 {
         return false;

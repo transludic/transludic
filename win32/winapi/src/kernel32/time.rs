@@ -122,7 +122,7 @@ pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr
     }
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let now = crate::idle::clock_ns() / 1_000_000; // host().time(), unless the program spins on it
-    // Wine: dlls/ntdll RtlQueryPerformanceCounter stores *counter (a bad pointer faults:
+    // Wine: dlls/ntdll/time.c RtlQueryPerformanceCounter -> NtQueryPerformanceCounter stores *counter (a bad pointer faults:
     // guest::bad_pointer).
     if lpPerformanceCount.write(&mut ctx.memory, now).is_none() {
         crate::guest::bad_pointer("QueryPerformanceCounter", lpPerformanceCount.addr);
@@ -133,7 +133,7 @@ pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr
 
 #[win32_derive::dllexport]
 pub fn QueryPerformanceFrequency(ctx: &mut Context, lpFrequency: crate::Ptr<u64>) -> bool {
-    // Wine: dlls/ntdll RtlQueryPerformanceFrequency stores *frequency (a bad pointer faults).
+    // Wine: dlls/ntdll/time.c RtlQueryPerformanceFrequency stores *frequency (a bad pointer faults).
     if lpFrequency.write(&mut ctx.memory, 1000).is_none() {
         crate::guest::bad_pointer("QueryPerformanceFrequency", lpFrequency.addr);
         return false;

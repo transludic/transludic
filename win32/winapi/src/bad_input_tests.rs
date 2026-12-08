@@ -570,3 +570,25 @@ fn guest_buffers_past_memory() {
         2
     );
 }
+
+/// RegSetValueExA with data past the memory: ERROR_NOACCESS returned (Wine: NtSetValueKey's
+/// STATUS_ACCESS_VIOLATION); d3d6 SetLightState before the render-state table exists records
+/// nothing (it indexed an empty table).
+#[test]
+fn registry_and_light_state() {
+    in_own_process(
+        concat!(module_path!(), "::registry_and_light_state"),
+        || {
+            let mut ctx = context();
+            const HKEY_CURRENT_USER: u32 = 0x8000_0001;
+            assert_eq!(
+                crate::advapi32::RegSetValueExA(&mut ctx, HKEY_CURRENT_USER, 0, 0, 3, TAIL, 100),
+                ERROR_NOACCESS
+            );
+            assert_eq!(
+                crate::d3d6::IDirect3DDevice3::SetLightState(&mut ctx, 0, 2, 0x0080_8080),
+                0
+            );
+        },
+    );
+}

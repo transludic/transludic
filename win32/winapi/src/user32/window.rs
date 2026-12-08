@@ -675,7 +675,7 @@ pub struct PAINTSTRUCT {
 
 #[win32_derive::dllexport]
 pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> HDC {
-    // Wine: dlls/win32u NtUserBeginPaint stores *ps (a bad pointer faults:
+    // Wine: dlls/win32u/dce.c NtUserBeginPaint stores *ps (a bad pointer faults:
     // guest::bad_pointer); checked before anything is painted.
     if !lpPaint.valid(&ctx.memory) {
         crate::guest::bad_pointer("BeginPaint", lpPaint.addr);
@@ -714,7 +714,7 @@ pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> H
 
 #[win32_derive::dllexport]
 pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bool {
-    // Wine: dlls/win32u NtUserEndPaint: NULL is FALSE; it reads ps->hdc (a bad pointer
+    // Wine: dlls/win32u/dce.c NtUserEndPaint: NULL is FALSE; it reads ps->hdc (a bad pointer
     // faults: guest::bad_pointer).
     if lpPaint.addr == 0 {
         return false;
@@ -977,7 +977,7 @@ pub fn MapWindowPoints(
     let to = window_origin(hWndTo);
     let delta = from.sub(to);
 
-    // Wine: dlls/win32u MapWindowPoints updates each of the points (a bad pointer faults:
+    // Wine: dlls/user32/win.c MapWindowPoints updates each of the points (a bad pointer faults:
     // guest::bad_pointer, which MSDN's failure value 0 reports). The whole array is checked
     // first, so a failed call changes none.
     let len = (cPoints as usize).checked_mul(std::mem::size_of::<POINT>());
