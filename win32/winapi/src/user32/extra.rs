@@ -341,6 +341,12 @@ pub fn RegisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32, fsModifiers: u32, 
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
+    // Wine: server/queue.c register_hotkey: a window of another thread (the desktop's is) is
+    // ERROR_WINDOW_OF_OTHER_THREAD.
+    if win == super::DESKTOP_HWND {
+        crate::kernel32::set_last_error(1408); // ERROR_WINDOW_OF_OTHER_THREAD
+        return false;
+    }
     let mut keys = HOTKEYS.lock().unwrap_or_else(|e| e.into_inner());
     if keys
         .iter()

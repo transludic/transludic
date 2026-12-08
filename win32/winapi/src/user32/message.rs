@@ -760,6 +760,14 @@ pub fn PeekMessageA(
         0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0080 | 0x0100 | 0x0400;
     let qs = wRemoveMsg >> 16;
     let only_sent = qs != 0 && qs & QS_QUEUED == 0;
+    if qs != 0 && !only_sent && qs & QS_QUEUED != QS_QUEUED {
+        // Some kinds only (PM_QS_INPUT, PM_QS_PAINT, PM_QS_POSTMESSAGE...): Wine's server
+        // looks at those alone (server/queue.c get_message); here every kind is (faked).
+        crate::faked::faked!(
+            "user32",
+            "PeekMessage: a PM_QS_* mask of some message kinds is taken as all of them"
+        );
+    }
     // Wine: dlls/user32/message.c PeekMessageW stores *msg (a bad pointer faults:
     // guest::bad_pointer). Checked before a message is taken, so none is lost.
     if !lpMsg.valid(&ctx.memory) {

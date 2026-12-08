@@ -22,10 +22,14 @@ pub struct Window {
     /// A DirectDraw primary surface shows on this window: it is the screen, and the window's
     /// own GDI pixels aren't presented over it (see flush).
     pub ddraw_primary: bool,
+    /// The size the program gave the window when it can't be the host's (0 wide or high): what
+    /// GetClientRect reports, while the host keeps its last size. None: the host's size.
+    pub guest_size: Option<(u32, u32)>,
 }
 
 impl Window {
     pub fn resize(&mut self, ctx: &mut Context, width: u32, height: u32) {
+        self.guest_size = None;
         self.width = width;
         self.height = height;
         self.host.resize(width, height);
@@ -331,6 +335,7 @@ impl State {
             pixels: None,
             surface: None,
             ddraw_primary: false,
+            guest_size: None,
         }));
         *self.window.borrow_mut() = Some(window.clone());
         self.message_queue.borrow_mut().window = Some(window);
@@ -462,6 +467,7 @@ pub fn MoveWindow(
     nHeight: i32,
     bRepaint: bool,
 ) -> bool {
+    let (X, Y, nWidth, nHeight) = window_pos(X, Y, nWidth, nHeight);
     let state = state();
     let window = state.window.borrow();
     super::set_rect(
@@ -469,8 +475,8 @@ pub fn MoveWindow(
         RECT {
             left: X,
             top: Y,
-            right: X + nWidth,
-            bottom: Y + nHeight,
+            right: X.wrapping_add(nWidth),
+            bottom: Y.wrapping_add(nHeight),
         },
     );
     let Some(window) = window.as_ref().filter(|w| w.borrow().hwnd == _hWnd) else {
@@ -479,18 +485,7 @@ pub fn MoveWindow(
     let mut window = window.borrow_mut();
     window.x = X;
     window.y = Y;
-    // (A size of 0 (or less) isn't one the host can show, and would leave the window 0 pixels
-    // wide for the cursor and input code: kept as it is, as SetWindowPos does. Halo moves its
-    // window so while changing video modes.)
-    if nWidth > 0 && nHeight > 0 {
-        window.resize(ctx, nWidth as u32, nHeight as u32);
-    } else {
-        log::warn!(
-            "MoveWindow({X}, {Y}, {nWidth}x{nHeight}): size kept at {}x{}",
-            window.width,
-            window.height
-        );
-    }
+    host_size(ctx, &mut window, nWidth as u32, nHeight as u32);
     drop(window);
     // bRepaint: the window is redrawn where it now is (Wine: dlls/win32u/window.c
     // NtUserMoveWindow, SetWindowPos without SWP_NOREDRAW: its area invalidated and erased).
@@ -855,13 +850,21 @@ pub fn InvalidateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, bErase: 
 pub const DESKTOP_HWND: u32 = 0x1_0010;
 pub const DESKTOP_SIZE: (u32, u32) = (1920, 1080);
 
-pub fn desktop_rect() -> RECT {
-    RECT {
-        left: 0,
-        top: 0,
-        right: DESKTOP_SIZE.0 as i32,
-        bottom: DESKTOP_SIZE.1 as i32,
+/// The desktop window's size: the screen's when THESEUS_SCREEN sets it (on Windows the desktop
+/// window is the screen: Wine's dlls/win32u/sysparams.c get_virtual_screen_rect), else
+/// DESKTOP_SIZE, which stays apart from the 640x480 default screen (faked; theseus branch
+/// desktop-unify-fixes makes them one, pending a decision on the default).
+pub fn desktop_size() -> (u32, u32) {
+    if host::env_var("THESEUS_SCREEN").is_some() {
+        screen()
+    } else {
+        DESKTOP_SIZE
     }
+}
+
+pub fn desktop_rect() -> RECT {
+    let (w, h) = desktop_size();
+    RECT::from_size(w, h)
 }
 
 #[win32_derive::dllexport]
@@ -871,12 +874,28 @@ pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
 
 #[win32_derive::dllexport]
 pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
+    let host = state().window.borrow().as_ref().map(|w| w.borrow().hwnd);
     let rect = if hWnd.to_raw() == DESKTOP_HWND {
         desktop_rect()
+    } else if let Some(r) = super::get_rect(hWnd).filter(|_| host != Some(hWnd)) {
+        // Another window of the program: its own size (no frame here: the client area is the
+        // whole window). Wine: dlls/win32u/window.c get_client_rect.
+        RECT {
+            left: 0,
+            top: 0,
+            right: r.right.wrapping_sub(r.left).max(0),
+            bottom: r.bottom.wrapping_sub(r.top).max(0),
+        }
     } else {
         let window = state().window.borrow();
         match window.as_ref() {
-            Some(w) => w.borrow().rect(),
+            Some(w) => {
+                let w = w.borrow();
+                match w.guest_size {
+                    Some((gw, gh)) => RECT::from_size(gw, gh),
+                    None => w.rect(),
+                }
+            }
             // No window yet (a null handle): 640x480, the screen GetSystemMetrics reports.
             // The Dark Engine asks before it makes its window.
             None => RECT {
@@ -920,13 +939,14 @@ pub fn SetWindowPos(
         } else {
             (cx, cy)
         };
+        let (x, y, w, h) = window_pos(x, y, w, h);
         super::set_rect(
             hWnd,
             RECT {
                 left: x,
                 top: y,
-                right: x + w,
-                bottom: y + h,
+                right: x.wrapping_add(w),
+                bottom: y.wrapping_add(h),
             },
         );
     }
@@ -946,20 +966,49 @@ pub fn SetWindowPos(
     } else {
         (cx as u32, cy as u32)
     };
+    let (x, y, w, h) = window_pos(x, y, w as i32, h as i32);
     super::set_rect(
         hWnd,
         RECT {
             left: x,
             top: y,
-            right: x + w as i32,
-            bottom: y + h as i32,
+            right: x.wrapping_add(w),
+            bottom: y.wrapping_add(h),
         },
     );
     (window.x, window.y) = (x, y);
-    if (w, h) != (window.width, window.height) && w > 0 && h > 0 {
-        window.resize(ctx, w, h);
-    }
+    host_size(ctx, &mut window, w as u32, h as u32);
     true
+}
+
+/// Wine: dlls/win32u/window.c SetWindowPos's checks (NtUserMoveWindow goes there too): the
+/// position within -32768..=32767, the size within 0..=32767.
+fn window_pos(x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    (
+        x.clamp(-32768, 32767),
+        y.clamp(-32768, 32767),
+        w.clamp(0, 32767),
+        h.clamp(0, 32767),
+    )
+}
+
+/// The host window takes the program's size; one 0 wide or high can't be shown, and would
+/// leave the cursor and input code a window of no pixels, so the host keeps its size and the
+/// program's is what GetClientRect reports (Halo moves its window to 0x0 while changing video
+/// modes).
+fn host_size(ctx: &mut Context, window: &mut Window, w: u32, h: u32) {
+    if w == 0 || h == 0 {
+        log::warn!(
+            "window size {w}x{h}: the host window stays {}x{}",
+            window.width,
+            window.height
+        );
+        window.guest_size = Some((w, h));
+    } else if (w, h) != (window.width, window.height) {
+        window.resize(ctx, w, h);
+    } else {
+        window.guest_size = None;
+    }
 }
 
 /// Not kept; logged (a program's own error and log windows say what went wrong this way).

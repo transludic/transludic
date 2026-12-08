@@ -190,6 +190,29 @@ fn stock() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u32>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The default bitmap (Wine's stock object STOCK_LAST + 1, DEFAULT_BITMAP: 1x1 monochrome),
+/// one handle, a stock object.
+pub(crate) fn default_bitmap() -> HGDIOBJ {
+    static DEFAULT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let raw = *DEFAULT.get_or_init(|| {
+        let bitmap = Bitmap {
+            width: 1,
+            height: 1,
+            is_bottom_up: false,
+            bit_count: 1,
+            palette: Box::new([COLORREF::default()]),
+            pixels: 0,
+            bgrx: false,
+            masks: crate::bitmap_format::MASKS_555,
+            dib: false,
+        };
+        let h = gdi32::lock().new_bitmap_handle(bitmap).0;
+        stock().insert(h.to_raw());
+        h.to_raw()
+    });
+    HGDIOBJ::from_raw(raw)
+}
+
 /// Wine: dlls/win32u/gdiobj.c NtGdiDeleteObjectApp: an unknown handle is FALSE (no last error);
 /// a stock object is kept (TRUE); one selected into a DC is deleted when deselected (TRUE: here
 /// it is kept, faked); a DIB section's bits are released (dib.c dib_DeleteObject's

@@ -909,6 +909,12 @@ fn hotkeys() {
         assert_eq!(last_error(), ERROR_HOTKEY_NOT_REGISTERED);
         let key = b'A' as u32;
         assert!(RegisterHotKey(ctx, w, 5, MOD_WIN, key));
+        // Another thread's window, the desktop's: ERROR_WINDOW_OF_OTHER_THREAD
+        // (server/queue.c register_hotkey).
+        set_last_error(DEADBEEF);
+        let desktop = GetDesktopWindow(ctx);
+        assert!(!RegisterHotKey(ctx, desktop, 7, MOD_WIN, key + 1));
+        assert_eq!(last_error(), 1408);
         for (win, id) in [(w, 4), (HWND::null(), 5), (w, 5)] {
             set_last_error(DEADBEEF);
             assert!(!RegisterHotKey(ctx, win, id, MOD_WIN, key));
@@ -1101,6 +1107,11 @@ fn class_info() {
         let calls = Calls::default();
         wndproc(&calls);
         let atom = register(ctx, "WineTestClassInfo", 4);
+        // A negative cbClsExtra is ERROR_INVALID_PARAMETER (dlls/win32u/class.c
+        // NtUserRegisterClassExWOW).
+        set_last_error(DEADBEEF);
+        assert_eq!(register(ctx, "WineTestNegExtra", (-1i32) as u32), 0);
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
         let out = STR + 0x800;
         let name = cstr(ctx, STR, "WineTestClassInfo");
         assert_eq!(GetClassInfoA(ctx, 0x40_0000, name, out), atom as u32);
@@ -1116,8 +1127,13 @@ fn class_info() {
         assert_eq!(GetClassInfoA(ctx, 0, none, out), 0);
         assert_eq!(last_error(), ERROR_CLASS_DOES_NOT_EXIST);
         set_last_error(DEADBEEF);
-        assert_eq!(GetClassInfoA(ctx, 0, name, 0), 0);
+        // GetClassInfoExA checks its WNDCLASSEX first (ERROR_NOACCESS); GetClassInfoA looks
+        // the class up first (dlls/user32/class.c).
+        assert_eq!(GetClassInfoExA(ctx, 0, name, 0), 0);
         assert_eq!(last_error(), 998); // ERROR_NOACCESS
+        set_last_error(DEADBEEF);
+        assert_eq!(GetClassInfoA(ctx, 0, none, 0), 0);
+        assert_eq!(last_error(), ERROR_CLASS_DOES_NOT_EXIST);
     });
 }
 

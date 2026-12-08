@@ -234,6 +234,17 @@ pub fn register_class(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     atom
 }
 
+/// cbClsExtra's bytes, at most 4 KB here (Wine takes any size; a larger one is faked).
+fn class_extra_len(n: u32) -> usize {
+    if n > 0x1000 {
+        crate::faked::faked!(
+            "user32",
+            "RegisterClassEx: cbClsExtra above 4 KB is cut to 4 KB"
+        );
+    }
+    n.min(0x1000) as usize
+}
+
 fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     // WNDCLASSEX: cbSize style lpfnWndProc cbClsExtra cbWndExtra hInstance hIcon hCursor
     // hbrBackground lpszMenuName lpszClassName hIconSm
@@ -252,6 +263,12 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     } else {
         ctx.memory.read_str(name_ptr).to_string()
     };
+    // Wine: dlls/win32u/class.c NtUserRegisterClassExWOW: a WNDCLASSEX of another size or a
+    // negative cbClsExtra/cbWndExtra is ERROR_INVALID_PARAMETER.
+    if r(0) != 48 || (r(12) as i32) < 0 || (r(16) as i32) < 0 {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     if find_class(ctx, &Err(name.clone())).is_some() {
         crate::kernel32::set_last_error(1410); // ERROR_CLASS_ALREADY_EXISTS
         return 0;
@@ -276,7 +293,7 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
         menu_name: r(36),
         hicon_sm: r(44),
         // (Wine only warns past 40 bytes, dlls/win32u/class.c; bounded here all the same.)
-        extra: vec![0; (r(12) as i32).clamp(0, 0x1000) as usize],
+        extra: vec![0; class_extra_len(r(12))],
         unicode: wide,
     };
     log::info!("RegisterClassEx({:?}) = {atom:#x}", class.name);
@@ -334,7 +351,13 @@ fn class_info(ctx: &mut Context, name: u32, wide: bool) -> Option<(u16, [u32; 12
     ))
 }
 
+/// Wine: dlls/user32/class.c GetClassInfoExA/W: a NULL WNDCLASSEX is FALSE with ERROR_NOACCESS,
+/// before the class is looked for.
 fn get_class_info_ex(ctx: &mut Context, name: u32, out: u32, wide: bool) -> u32 {
+    if out == 0 {
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        return 0;
+    }
     let Some((atom, vals)) = class_info(ctx, name, wide) else {
         return 0;
     };
@@ -345,17 +368,18 @@ fn get_class_info_ex(ctx: &mut Context, name: u32, out: u32, wide: bool) -> u32 
     atom as u32
 }
 
-/// Wine: dlls/user32/class.c GetClassInfoA/W: GetClassInfoEx's fields as a WNDCLASS (style ..
-/// lpszClassName), the class's atom as the result; a NULL WNDCLASS is FALSE with ERROR_NOACCESS
-/// (GetClassInfoExA's check).
+/// Wine: dlls/user32/class.c GetClassInfoA/W: GetClassInfoEx into a WNDCLASSEX of its own, then
+/// its fields as a WNDCLASS (style .. lpszClassName), the class's atom as the result. The class
+/// is looked for first (none: ERROR_CLASS_DOES_NOT_EXIST); a NULL WNDCLASS for a class that
+/// exists is written through, a fault (guest::bad_pointer).
 fn get_class_info(ctx: &mut Context, name: u32, out: u32, wide: bool) -> u32 {
-    if out == 0 {
-        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
-        return 0;
-    }
     let Some((atom, vals)) = class_info(ctx, name, wide) else {
         return 0;
     };
+    if out < 0x1000 {
+        crate::guest::bad_pointer("GetClassInfo", out);
+        return 0;
+    }
     for (i, v) in vals.iter().skip(1).take(10).enumerate() {
         ctx.memory
             .write::<u32>(out.wrapping_add((i as u32).wrapping_mul(4)), *v);
@@ -982,10 +1006,19 @@ fn prop_key(ctx: &Context, hwnd: HWND, name: u32, wide: bool, add: bool) -> Opti
             } else {
                 ctx.memory.read_str(name).to_string()
             };
-            if add {
-                crate::kernel32::add_global_atom(&s)?
-            } else {
-                crate::kernel32::find_global_atom(&s)?
+            // A property the window already has keeps its one reference to the name's global
+            // atom (server/window.c set_property: the atom is added for a new property only).
+            let existing = crate::kernel32::find_global_atom(&s).filter(|&a| {
+                state()
+                    .windows
+                    .borrow()
+                    .props
+                    .contains_key(&(hwnd.to_raw(), a))
+            });
+            match existing {
+                Some(a) => a,
+                None if add => crate::kernel32::add_global_atom(&s)?,
+                None => crate::kernel32::find_global_atom(&s)?,
             }
         }
     };
@@ -1173,6 +1206,18 @@ const WM_CAPTURECHANGED: u32 = 0x0215;
 
 /// window.rs's host window when it isn't one of `windows`: the one window of a program that
 /// registered its class with RegisterClass (the single-window path).
+/// A call about the legacy host window, which keeps no record in the window table (no class,
+/// id or tree): it answers as for no window, logged as faked.
+fn note_legacy_host(hwnd: u32, what: &str) {
+    if legacy_host_window() == Some(hwnd) {
+        log::warn!("{what} of the legacy host window {hwnd:#x}: not kept");
+        crate::faked::faked!(
+            "user32",
+            "the legacy host window has no class, id or place in the window tree"
+        );
+    }
+}
+
 fn legacy_host_window() -> Option<u32> {
     let hwnd = state().window.borrow().as_ref()?.borrow().hwnd.to_raw();
     (!state().windows.borrow().windows.contains_key(&hwnd)).then_some(hwnd)
@@ -1438,6 +1483,7 @@ pub fn GetWindow(_ctx: &mut Context, hWnd: u32, uCmd: u32) -> u32 {
         };
     }
     let Some((style, parent)) = with_window(HWND::from_raw(hwnd), |w| (w.style, w.parent)) else {
+        note_legacy_host(hwnd, "GetWindow");
         const ERROR_INVALID_HANDLE: u32 = 6;
         crate::kernel32::set_last_error(if uCmd == GW_OWNER {
             ERROR_INVALID_HANDLE
@@ -1591,6 +1637,7 @@ fn with_class<R>(hwnd: HWND, f: impl FnOnce(&mut ClassInfo) -> R) -> Option<R> {
     let class = atom.and_then(|a| ws.classes.iter_mut().find(|c| c.atom == a));
     let Some(class) = class else {
         drop(ws);
+        note_legacy_host(hwnd.to_raw(), "GetClassLong/SetClassLong");
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return None;
     };
@@ -1821,6 +1868,11 @@ pub fn GetClassNameA(ctx: &mut Context, hWnd: HWND, lpClassName: u32, nMaxCount:
 pub fn GetDlgCtrlID(_ctx: &mut Context, hWnd: HWND) -> i32 {
     match with_window(hWnd, |w| w.id) {
         Some(id) => id as i32,
+        None if legacy_host_window() == Some(hWnd.to_raw()) => {
+            // A top-level window's id: its menu, none here.
+            note_legacy_host(hWnd.to_raw(), "GetDlgCtrlID");
+            0
+        }
         None => {
             crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
             0

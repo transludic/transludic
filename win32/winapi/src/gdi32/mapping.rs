@@ -203,7 +203,12 @@ impl Mapping {
 /// is reported (drawing doesn't apply it).
 fn with_mapping<R>(hdc: HDC, f: impl FnOnce(&mut Mapping) -> R) -> Option<R> {
     let mut gdi = super::lock();
-    let dc = gdi.dcs.get_mut(hdc)?;
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
+        drop(gdi);
+        // (Wine: dlls/gdi32/dc.c get_dc_attr: ERROR_INVALID_HANDLE.)
+        crate::kernel32::set_last_error(6);
+        return None;
+    };
     let r = f(&mut dc.mapping);
     if !dc.mapping.is_identity() {
         crate::faked::faked!(
@@ -580,6 +585,9 @@ mod tests {
         assert_eq!(SetMapMode(ctx, hdc, MM_TEXT), 0);
         assert!(!GetWindowExtEx(ctx, hdc, OUT));
         assert!(!LPtoDP(ctx, hdc, OUT, 1));
+        crate::kernel32::set_last_error(0xdead_beef);
+        assert!(!GetWindowExtEx(ctx, hdc, OUT));
+        assert_eq!(crate::kernel32::GetLastError(ctx), 6); // ERROR_INVALID_HANDLE
     }
 
     fn set_window_ext(ctx: &mut Context, hdc: HDC, cx: i32, cy: i32, vp: (i32, i32)) {

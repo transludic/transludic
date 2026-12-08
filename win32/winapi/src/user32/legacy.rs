@@ -91,7 +91,7 @@ fn hooks() -> std::sync::MutexGuard<'static, (u32, std::collections::BTreeSet<u3
 /// Wine: dlls/win32u/hook.c NtUserSetWindowsHookEx and server/hook.c set_hook: the checks a
 /// hook must pass. Hooks are then accepted and never called (id Tech 4's win_notaskkeys
 /// low-level keyboard hook): faked.
-fn set_windows_hook(id: i32, proc_: u32, hmod: u32, tid: u32, func: &str) -> u32 {
+fn set_windows_hook(id: i32, proc_: u32, hmod: u32, tid: u32, cur: u32, func: &str) -> u32 {
     const WH_MINHOOK: i32 = -1;
     const WH_JOURNALRECORD: i32 = 0;
     const WH_JOURNALPLAYBACK: i32 = 1;
@@ -128,14 +128,32 @@ fn set_windows_hook(id: i32, proc_: u32, hmod: u32, tid: u32, func: &str) -> u32
         // (server: STATUS_INVALID_PARAMETER)
         return fail(ERROR_INVALID_PARAMETER);
     }
+    if tid != 0 && tid != cur {
+        // (The server's get_thread_from_id refuses a thread that doesn't exist; any is taken
+        // here, faked.)
+        crate::faked::faked!("user32", "SetWindowsHookEx: the thread id isn't checked");
+    }
     log::info!("{func}({id}): accepted, not called");
     crate::faked::faked!(
         "user32",
         "SetWindowsHookEx: the hook is accepted and never called"
     );
     let mut h = hooks();
-    h.0 = h.0.wrapping_add(1);
-    let handle = 0x4800_0000 | (h.0 & 0xffff);
+    // A handle no installed hook has (64K of them at most at once).
+    let mut handle = 0;
+    for _ in 0..=0x1_0000u32 {
+        h.0 = h.0.wrapping_add(1);
+        let candidate = 0x4800_0000 | (h.0 & 0xffff);
+        if !h.1.contains(&candidate) {
+            handle = candidate;
+            break;
+        }
+    }
+    if handle == 0 {
+        drop(h);
+        crate::kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    }
     h.1.insert(handle);
     handle
 }
@@ -143,25 +161,39 @@ fn set_windows_hook(id: i32, proc_: u32, hmod: u32, tid: u32, func: &str) -> u32
 // Wine: dlls/user32/hook.c SetWindowsHookExA
 #[win32_derive::dllexport]
 pub fn SetWindowsHookExA(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     idHook: i32,
     lpfn: u32,
     hmod: u32,
     dwThreadId: u32,
 ) -> u32 {
-    set_windows_hook(idHook, lpfn, hmod, dwThreadId, "SetWindowsHookExA")
+    set_windows_hook(
+        idHook,
+        lpfn,
+        hmod,
+        dwThreadId,
+        ctx.thread_id,
+        "SetWindowsHookExA",
+    )
 }
 
 // Wine: dlls/user32/hook.c SetWindowsHookExW
 #[win32_derive::dllexport]
 pub fn SetWindowsHookExW(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     idHook: i32,
     lpfn: u32,
     hmod: u32,
     dwThreadId: u32,
 ) -> u32 {
-    set_windows_hook(idHook, lpfn, hmod, dwThreadId, "SetWindowsHookExW")
+    set_windows_hook(
+        idHook,
+        lpfn,
+        hmod,
+        dwThreadId,
+        ctx.thread_id,
+        "SetWindowsHookExW",
+    )
 }
 
 /// Wine: dlls/win32u/hook.c NtUserUnhookWindowsHookEx: an unknown hook is FALSE with

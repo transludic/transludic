@@ -55,7 +55,7 @@ pub fn CreateDIBitmap(
     iUsage: u32,
 ) -> HBITMAP {
     // Wine: dlls/gdi32/objects.c CreateDIBitmap: no header, or a header of neither size, or a
-    // JPEG/PNG one, is NULL; a 0 width or height is the default 1x1 bitmap (here a new 1x1).
+    // JPEG/PNG one, is NULL; a 0 width or height is the default bitmap (the stock 1x1 one).
     // Then dlls/win32u/dib.c NtGdiCreateDIBitmapInternal: a usage past DIB_PAL_INDICES or a
     // negative width is NULL, and CBM_INIT sets the bits (set_di_bits).
     const CBM_INIT: u32 = 4;
@@ -69,7 +69,7 @@ pub fn CreateDIBitmap(
     }
     let (w, h) = (header.width, header.height);
     if w == 0 || h == 0 {
-        return new_bitmap(ctx, 1, 1);
+        return gdi32::default_bitmap();
     }
     if iUsage > DIB_PAL_INDICES || w < 0 {
         return HBITMAP::null();
@@ -345,6 +345,16 @@ mod dib_tests {
                 crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x2_0000, 0x2_0000);
                 assert!(CreateDIBitmap(ctx, HDC::null(), 0, 4, 0, 0, 0).is_null());
                 assert!(CreateDIBitmap(ctx, HDC::null(), 0, 0, 0, 0, 0).is_null());
+                // A 0 size: the stock default bitmap (objects.c CreateDIBitmap's
+                // GetStockObject(STOCK_LAST + 1)), the same each time, kept by DeleteObject.
+                let bi0 = 0x1_4000;
+                header(ctx, bi0, 1, 32, BI_RGB);
+                ctx.memory.write::<u32>(bi0 + 4, 0);
+                let a = CreateDIBitmap(ctx, HDC::null(), bi0, 0, 0, 0, 0);
+                assert!(!a.is_null());
+                assert_eq!(CreateDIBitmap(ctx, HDC::null(), bi0, 0, 0, 0, 0), a);
+                assert!(gdi32::DeleteObject(ctx, a));
+                assert_eq!(gdi32::GetObjectType(ctx, a), 7); // OBJ_BITMAP, still
                 let bi = 0x1_0000;
                 for compr in 0..8u32 {
                     header(ctx, bi, 1, 7, compr);
@@ -453,14 +463,18 @@ mod dib_tests {
                     }
                 }
                 // A BITMAPV5HEADER (124 bytes) with BI_BITFIELDS: its masks are at offset 40
-            // (dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo), and it is made.
-            header(ctx, bi, 1, 32, BI_BITFIELDS);
-            ctx.memory.write::<u32>(bi, 124);
-            ctx.memory.write::<[u32; 3]>(bi + 40, [0xff_0000, 0xff00, 0xff]);
-            crate::guest::write_bytes(&mut ctx.memory, bi + 52, &[0; 72]);
-            assert!(!CreateDIBSection(ctx, HDC::null(), Ptr::new(bi), 0, Ptr::new(pbits), 0, 0).is_null());
+                // (dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo), and it is made.
+                header(ctx, bi, 1, 32, BI_BITFIELDS);
+                ctx.memory.write::<u32>(bi, 124);
+                ctx.memory
+                    .write::<[u32; 3]>(bi + 40, [0xff_0000, 0xff00, 0xff]);
+                crate::guest::write_bytes(&mut ctx.memory, bi + 52, &[0; 72]);
+                assert!(
+                    !CreateDIBSection(ctx, HDC::null(), Ptr::new(bi), 0, Ptr::new(pbits), 0, 0)
+                        .is_null()
+                );
 
-            // A NULL BITMAPINFO: NULL, and *bits NULL.
+                // A NULL BITMAPINFO: NULL, and *bits NULL.
                 ctx.memory.write::<u32>(pbits, 0xdead_beef);
                 let h = CreateDIBSection(ctx, HDC::null(), Ptr::new(0), 0, Ptr::new(pbits), 0, 0);
                 assert!(h.is_null());

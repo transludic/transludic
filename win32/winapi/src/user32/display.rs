@@ -26,7 +26,7 @@ fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units:
         // The current mode follows THESEUS_SCREEN (user32::screen); SDL reads it as the desktop.
         ENUM_CURRENT_SETTINGS => {
             let current = crate::user32::screen();
-            if current != crate::user32::DESKTOP_SIZE {
+            if current != crate::user32::desktop_size() {
                 // As GetSystemMetrics: the current mode isn't the desktop window's size yet.
                 crate::faked::faked!(
                     "user32",
