@@ -30,7 +30,8 @@ pub fn DecodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
     Ptr
 }
 
-/// SLIST_HEADER (8 bytes: Next, Depth (u16), Sequence (u16)).
+/// SLIST_HEADER (8 bytes: Next, Depth (u16), Sequence (u16)), all zero.
+/// Wine: dlls/ntdll/sync.c RtlInitializeSListHead
 #[win32_derive::dllexport]
 pub fn InitializeSListHead(ctx: &mut Context, ListHead: u32) {
     ctx.memory.write::<u64>(ListHead, 0);
