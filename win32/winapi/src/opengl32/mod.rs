@@ -690,7 +690,7 @@ pub fn wglShareLists(_ctx: &mut Context, a: u32, b: u32) -> bool {
 pub fn wglCopyContext(_ctx: &mut Context, src: u32, dst: u32, mask: u32) -> bool {
     // Wine refuses the current context as the destination; with one context (made current by
     // wglMakeCurrent with a DC), every destination is it.
-    let current = STATE.lock().unwrap().dc != 0;
+    let current = STATE.lock().unwrap_or_else(|e| e.into_inner()).dc != 0;
     if (current && dst == wglGetCurrentContext(_ctx)) || !is_context(src) || !is_context(dst) {
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
@@ -1269,8 +1269,10 @@ pub fn glFogfv(ctx: &mut Context, a0: u32, a1: u32) {
         );
         return;
     }
-    let n = if a0 == 0x0b66 { 4 } else { 1 };
-    let v: Vec<f32> = (0..n).map(|i| ctx.memory.read::<f32>(a1 + 4 * i)).collect();
+    let n: u32 = if a0 == 0x0b66 { 4 } else { 1 };
+    let v: Vec<f32> = (0..n)
+        .map(|i| ctx.memory.read::<f32>(a1.wrapping_add(i.wrapping_mul(4))))
+        .collect();
     front::fog(a0, &v);
 }
 
@@ -1286,10 +1288,10 @@ pub fn glFogiv(ctx: &mut Context, a0: u32, a1: u32) {
         return;
     }
     // Colours as integers map [-2^31, 2^31 - 1] to [-1, 1] (GL 1.1 spec 2.13, table 2.6).
-    let n = if a0 == 0x0b66 { 4 } else { 1 };
+    let n: u32 = if a0 == 0x0b66 { 4 } else { 1 };
     let v: Vec<f32> = (0..n)
         .map(|i| {
-            let x = ctx.memory.read::<i32>(a1 + 4 * i);
+            let x = ctx.memory.read::<i32>(a1.wrapping_add(i.wrapping_mul(4)));
             if a0 == 0x0b66 {
                 x as f32 / i32::MAX as f32
             } else {

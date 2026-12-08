@@ -283,7 +283,7 @@ impl Gl {
     /// The fog state as render.rs's u_fog (see Draw::fog): all zero with fog off.
     fn fog_uniform(&self) -> [f32; 16] {
         let f = &self.fog;
-        let mut u = [0.; 16];
+        let u = [0.; 16];
         let mode = match f.mode {
             0x2601 => 1., // GL_LINEAR
             0x0800 => 2., // GL_EXP
@@ -294,16 +294,17 @@ impl Gl {
             return u;
         }
         let mv = &self.matrices.m[MODELVIEW];
-        u[..4].copy_from_slice(&[mv[2], mv[6], mv[10], mv[14]]);
+        let c = f.color;
         // Mesa: main/fog.c update_fog_scale, 1 when start == end.
         let scale = if f.end == f.start {
             1.
         } else {
             1. / (f.end - f.start)
         };
-        u[4..8].copy_from_slice(&[mode, f.end, scale, f.density]);
-        u[8..12].copy_from_slice(&f.color);
-        u
+        [
+            mv[2], mv[6], mv[10], mv[14], mode, f.end, scale, f.density, c[0], c[1], c[2], c[3],
+            0., 0., 0., 0.,
+        ]
     }
 
     /// Append a primitive as triangles.
@@ -448,7 +449,10 @@ pub fn read_pixels(
         return;
     }
     let (w, h) = (width as usize, height as usize);
-    let mut rgba = vec![0; w * h * 4];
+    let Some(n) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    let mut rgba = vec![0; n];
     let align = with(|g| {
         g.flush();
         g.r.read_rect(x, y, width, height, &mut rgba);
@@ -458,7 +462,11 @@ pub fn read_pixels(
         4
     });
     if let Some(out) = super::pack::pack(&rgba, w, h, format, ty, align) {
-        ctx.memory[pixels..][..out.len()].copy_from_slice(&out);
+        let mut at = pixels;
+        for &b in &out {
+            ctx.memory.write::<u8>(at, b);
+            at = at.wrapping_add(1);
+        }
     }
 }
 
@@ -484,7 +492,11 @@ pub fn fog(pname: u32, v: &[f32]) {
         GL_FOG_DENSITY if x >= 0. => g.fog.density = x,
         GL_FOG_START => g.fog.start = x,
         GL_FOG_END => g.fog.end = x,
-        GL_FOG_COLOR if v.len() >= 4 => g.fog.color = std::array::from_fn(|i| v[i].clamp(0., 1.)),
+        GL_FOG_COLOR => {
+            if let [r, gr, b, a, ..] = *v {
+                g.fog.color = [r, gr, b, a].map(|c| c.clamp(0., 1.));
+            }
+        }
         GL_FOG_COORD_SRC if x as u32 == GL_FRAGMENT_DEPTH => {}
         GL_FOG_INDEX | GL_FOG_COORD_SRC => crate::faked::faked!(
             "opengl32",

@@ -64,41 +64,42 @@ pub fn supported(format: u32, ty: u32) -> bool {
 }
 
 /// The bytes of one row of `width` pixels, padded to `align` (GL 1.1 spec 3.6.4: rows are
-/// padded only when a component is smaller than the alignment).
+/// padded only when a component is smaller than the alignment). 0 for an unsupported pair or
+/// a size past usize.
 pub fn row_bytes(width: usize, format: u32, ty: u32, align: usize) -> usize {
     let (Some(c), Some(s)) = (components(format), type_size(ty)) else {
         return 0;
     };
-    let n = width * c.len() * s;
+    let Some(n) = width.checked_mul(c.len()).and_then(|n| n.checked_mul(s)) else {
+        return 0;
+    };
     if s >= align.max(1) {
         n
     } else {
-        n.next_multiple_of(align.max(1))
+        n.checked_next_multiple_of(align.max(1)).unwrap_or(0)
     }
 }
 
-/// One component as `ty`'s bytes, little-endian.
+/// One component as `ty`'s bytes, little-endian (`out` is the component's own bytes).
 fn put(out: &mut [u8], ty: u32, c: f32) {
     let c = c.clamp(0.0, 1.0);
-    match ty {
-        e::UNSIGNED_BYTE => out[0] = (c * 255.0).round() as u8,
-        e::BYTE => out[0] = ((255.0 * c - 1.0) / 2.0).round() as i8 as u8,
-        e::UNSIGNED_SHORT => out.copy_from_slice(&((c * 65535.0).round() as u16).to_le_bytes()),
-        e::SHORT => {
-            out.copy_from_slice(&(((65535.0 * c - 1.0) / 2.0).round() as i16).to_le_bytes())
-        }
-        e::UNSIGNED_INT => {
-            out.copy_from_slice(&((f64::from(c) * 4294967295.0).round() as u32).to_le_bytes())
-        }
-        e::INT => out.copy_from_slice(
-            &(((f64::from(c) * 4294967295.0 - 1.0) / 2.0).round() as i32).to_le_bytes(),
-        ),
-        _ => out.copy_from_slice(&c.to_le_bytes()), // FLOAT
+    let bytes: &[u8] = match ty {
+        e::UNSIGNED_BYTE => &[(c * 255.0).round() as u8],
+        e::BYTE => &[((255.0 * c - 1.0) / 2.0).round() as i8 as u8],
+        e::UNSIGNED_SHORT => &((c * 65535.0).round() as u16).to_le_bytes(),
+        e::SHORT => &(((65535.0 * c - 1.0) / 2.0).round() as i16).to_le_bytes(),
+        e::UNSIGNED_INT => &((f64::from(c) * 4294967295.0).round() as u32).to_le_bytes(),
+        e::INT => &(((f64::from(c) * 4294967295.0 - 1.0) / 2.0).round() as i32).to_le_bytes(),
+        _ => &c.to_le_bytes(), // FLOAT
+    };
+    for (d, b) in out.iter_mut().zip(bytes) {
+        *d = *b;
     }
 }
 
 /// `rgba` (width x height RGBA8 pixels, GL's row order) packed as the program's `format` and
-/// `ty` with `align`: row_bytes(...) * height bytes. None when the pair isn't `supported`.
+/// `ty` with `align`: row_bytes(...) * height bytes. None when the pair isn't `supported` or
+/// the size doesn't fit.
 pub fn pack(
     rgba: &[u8],
     width: usize,
@@ -110,16 +111,20 @@ pub fn pack(
     let comps = components(format)?;
     let size = type_size(ty)?;
     let row = row_bytes(width, format, ty, align);
-    let mut out = vec![0u8; row * height];
-    for (j, src) in rgba.chunks_exact(width * 4).take(height).enumerate() {
-        let dst = &mut out[j * row..];
-        for (i, p) in src.chunks_exact(4).enumerate() {
-            let f = [p[0], p[1], p[2], p[3]].map(|b| f32::from(b) / 255.0);
+    let mut out = vec![0u8; row.checked_mul(height)?];
+    let pixel = comps.len().checked_mul(size)?;
+    let src_row = width.checked_mul(4)?;
+    if row == 0 || src_row == 0 {
+        return Some(out);
+    }
+    for (src, dst) in rgba.chunks_exact(src_row).zip(out.chunks_mut(row)) {
+        for (p, d) in src.chunks_exact(4).zip(dst.chunks_mut(pixel)) {
+            let &[r, g, b, a] = p else { continue };
+            let f = [r, g, b, a].map(|b| f32::from(b) / 255.0);
             let l = (f[0] + f[1] + f[2]).min(1.0);
             let v = [f[0], f[1], f[2], f[3], l];
-            for (k, &ci) in comps.iter().enumerate() {
-                let o = (i * comps.len() + k) * size;
-                put(&mut dst[o..o + size], ty, v[ci]);
+            for (&ci, o) in comps.iter().zip(d.chunks_mut(size)) {
+                put(o, ty, v.get(ci).copied().unwrap_or(0.));
             }
         }
     }

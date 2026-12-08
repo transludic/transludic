@@ -1267,19 +1267,33 @@ pub fn glReadPixels(
         return;
     };
     let (w, h) = (width as usize, height as usize);
-    let mut rgba = vec![0u8; w * h * 4];
-    for j in 0..h {
-        for i in 0..w {
-            let (sx, sy) = (x as usize + i, y as usize + j);
-            if sx < bw as usize && sy < bh as usize {
-                let k = (sy * bw as usize + sx) * 4;
-                rgba[(j * w + i) * 4..][..4].copy_from_slice(&px[k..k + 4]);
+    let Some(n) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    let mut rgba = vec![0u8; n];
+    let (bw, bh) = (bw as usize, bh as usize);
+    for (j, row) in rgba
+        .chunks_exact_mut(w.max(1).saturating_mul(4))
+        .enumerate()
+    {
+        let sy = (y as usize).saturating_add(j);
+        for (i, d) in row.chunks_exact_mut(4).enumerate() {
+            let sx = (x as usize).saturating_add(i);
+            if sx < bw && sy < bh {
+                let k = sy.saturating_mul(bw).saturating_add(sx).saturating_mul(4);
+                if let Some(p) = px.get(k..k.saturating_add(4)) {
+                    for (o, b) in d.iter_mut().zip(p) {
+                        *o = *b;
+                    }
+                }
             }
         }
     }
     if let Some(out) = crate::opengl32::pack::pack(&rgba, w, h, format, ty, align) {
-        for (k, b) in out.iter().enumerate() {
-            ctx.memory.write::<u8>(pixels + k as u32, *b);
+        let mut at = pixels;
+        for &b in &out {
+            ctx.memory.write::<u8>(at, b);
+            at = at.wrapping_add(1);
         }
     }
 }
