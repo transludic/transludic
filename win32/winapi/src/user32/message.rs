@@ -294,6 +294,7 @@ impl MessageQueue {
     fn enqueue_message(&mut self, msg: host::Message) {
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
+            host::Message::MouseRebase { x, y } => return self.rebase(x, y),
             host::Message::MouseWheel(delta) => return self.wheel(delta),
             host::Message::Activate => {
                 let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else {
@@ -470,6 +471,31 @@ impl MessageQueue {
                     input.mouse.x = x;
                     input.mouse.y = y;
                 }
+            } else if input.mouse.dinput && *DINPUT_ACCEL > 0.0 {
+                // A move (no homing) for a program that accelerates each read's motion: the way
+                // from user32's cursor to (x, y) in reads it moves its cursor by exactly, so the
+                // cursor it draws keeps under the pointer after one homing (the page then homes only
+                // a click after a rebase: a homing in a 3D view turns it).
+                let (x0, y0) = (input.mouse.x, input.mouse.y);
+                let signed = |d: i32| -> Vec<i32> {
+                    let reads = dinput_reads(d.saturating_abs(), *DINPUT_ACCEL);
+                    reads
+                        .into_iter()
+                        .map(|v| v.saturating_mul(d.signum()))
+                        .collect()
+                };
+                let (px, py) = (signed(x.saturating_sub(x0)), signed(y.saturating_sub(y0)));
+                if !px.is_empty() || !py.is_empty() {
+                    let (mut cx, mut cy) = (x0, y0);
+                    for i in 0..px.len().max(py.len()) {
+                        cx = px.get(i).map_or(cx, |&v| cx.saturating_add(v));
+                        cy = py.get(i).map_or(cy, |&v| cy.saturating_add(v));
+                        input.move_to(cx, cy);
+                        input.mouse.segment();
+                    }
+                    input.mouse.x = x;
+                    input.mouse.y = y;
+                }
             }
             let mouse = input.mouse.at(x, y);
             input.mouse.own_cursor = None;
@@ -523,6 +549,45 @@ impl MessageQueue {
         }
     }
 
+    /// The pointer is at (x, y), and where it was before is stale (host::Message::MouseRebase):
+    /// a fresh reference for the MouseTo moves that follow, with no motion of its own.
+    /// - A program that draws its own cursor from WM_MOUSEMOVE distances (Mouse::drives_own):
+    ///   homed there, whose moves end where they started (no turn of a 3D view).
+    /// - Any other: user32's cursor is put there without a message or DirectInput motion. A
+    ///   cursor the program reads (GetCursorPos) is then there; one it draws from DirectInput's
+    ///   relative motion (Halo) stays where it was, and the moves that follow move it by as much
+    ///   as the pointer moves, instead of by the pointer's stale distance from where it was last
+    ///   seen (the start screen, before the lock), which threw Halo's view at the sky.
+    fn rebase(&mut self, x: i32, y: i32) {
+        if self.window.is_none() {
+            return;
+        }
+        let (w, h) = super::host_window_size().unwrap_or((640, 480));
+        let (x, y) = (
+            // (Saturating: a host size past i32 is clamped to the window anyway.)
+            x.clamp(
+                0,
+                i32::try_from(w)
+                    .unwrap_or(i32::MAX)
+                    .saturating_sub(1)
+                    .max(0),
+            ),
+            y.clamp(
+                0,
+                i32::try_from(h)
+                    .unwrap_or(i32::MAX)
+                    .saturating_sub(1)
+                    .max(0),
+            ),
+        );
+        let mut input = state().input.borrow_mut();
+        if input.mouse.drives_own() {
+            drop(input);
+            return self.cursor_to(x, y, true);
+        }
+        input.mouse.rebase(x, y);
+    }
+
     /// The wheel turned (host::Message::MouseWheel): WM_MOUSEWHEEL, at the cursor.
     fn wheel(&mut self, delta: i32) {
         let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else {
@@ -549,7 +614,12 @@ impl MessageQueue {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
             MouseMove(mouse) => mouse_msg(WM::MOUSEMOVE, hwnd, &mouse),
-            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) | ViewScroll(..) | Activate => {
+            MouseMotion(..)
+            | MouseTo { .. }
+            | MouseRebase { .. }
+            | MouseWheel(..)
+            | ViewScroll(..)
+            | Activate => {
                 unreachable!("converted in enqueue_message")
             }
             KeyDown(key) => key_msg(hwnd, &key, true),

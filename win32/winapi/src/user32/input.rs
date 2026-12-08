@@ -258,6 +258,15 @@ impl Mouse {
         self.show_count < 0 && self.warped && !*ABSOLUTE
     }
 
+    /// The pointer is at (x, y) as of now (MessageQueue::rebase): the tracked cursor goes there
+    /// with no relative motion, and unlike `warp` the program didn't move it.
+    pub fn rebase(&mut self, x: i32, y: i32) {
+        self.x = x;
+        self.y = y;
+        self.have_position = true;
+        self.own_cursor = None;
+    }
+
     /// Move the tracked cursor without generating relative motion, so a
     /// SetCursorPos warp isn't mistaken for the user moving the mouse.
     pub fn warp(&mut self, x: i32, y: i32) {

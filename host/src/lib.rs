@@ -318,6 +318,14 @@ pub enum Message {
         y: i32,
         home: bool,
     },
+    /// The pointer is at (x, y), client pixels, as far as the next MouseTo is concerned: it
+    /// (re)entered the game, the page got the focus back, the pointer lock was released, or other
+    /// input came (web host.ts). Where it was before is stale, so this is no motion: the
+    /// cursor is re-found there without a turn of a 3D view (user32 MessageQueue::rebase).
+    MouseRebase {
+        x: i32,
+        y: i32,
+    },
     /// The mouse wheel turned by this many WHEEL_DELTA units (120 a notch; positive is away
     /// from the user), with the cursor where user32 tracks it.
     MouseWheel(i32),

@@ -17,6 +17,7 @@ import { Telemetry, telemetryAllowed, telemetryNotice } from "./telemetry.js";
 import { CoverageUpload, pickCoverage } from "./coverage.js";
 import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
+import { mouseSlider, mouseSpeed, setMouseProgram } from "./mousespeed.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
@@ -103,8 +104,9 @@ class MessageQueue implements PadSink {
     this.canvas = dom;
     // Pointer events cover mouse, trackpad, pen and touch (iPad). A mouse or trackpad click
     // takes pointer lock where there is one, so the game gets unbounded motion for
-    // mouse-look. Without it (iPad Safari; ?nolock: RELATIVE), the pointer's positions go as
-    // MouseTo, which user32 turns into the motion that puts a cursor the game draws itself
+    // mouse-look. Without it (iPad Safari; ?nolock; and on any browser while the lock isn't held:
+    // before the first click, after Escape released it, or when the browser refused it), the
+    // pointer's positions go as MouseTo, which user32 turns into the motion that puts a cursor the game draws itself
     // (from relative motion, as Deus Ex does) under the pointer. Touch is direct too: the
     // cursor goes under the finger, and a tap clicks what is there.
     dom.style.touchAction = "none";
@@ -116,16 +118,23 @@ class MessageQueue implements PadSink {
           try {
             (dom.requestPointerLock() as any)?.catch?.(() => {});
           } catch {
-            // No pointer lock after all: RELATIVE handles motion.
+            // No pointer lock after all: mouseRelative handles motion.
           }
         }
         // Without pointer lock, the button acts where the pointer is: the game's cursor is
-        // put there first (see pointerTo).
-        if (!RELATIVE) return this.enqueue(e);
-        this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), true);
+        // put there first (see pointerTo). (The lock asked for above comes later, if at all.)
+        // Homed only the first time after its position went stale (a rebase, other input): a
+        // homing turns a 3D view (Halo, a DirectInput program: a far move up and left), and
+        // after it the moves keep the cursor under the pointer (user32 cursor_to), so a click
+        // while playing (firing, with an iPad's trackpad) doesn't turn the view.
+        if (!mouseRelative(dom)) return this.enqueue(e);
+        const homeNow = !this.aligned || !this.following || this.fresh;
+        this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), homeNow);
+        this.aligned = true;
+        this.fresh = false;
         this.enqueue(e);
         // Moves while the button is held follow on from here (drags), never homing.
-        [this.following, this.followed] = [true, performance.now()];
+        this.following = true;
         return;
       }
       // A second finger on the game: Escape (the game's menu; skips cutscenes), for touch-only
@@ -205,7 +214,7 @@ class MessageQueue implements PadSink {
     const other = (e: PointerEvent, cancelled = false) => {
       debug(e);
       const touch = e.pointerType !== "mouse";
-      if ((touch ? TOUCH_RELATIVE : RELATIVE) && e.type === "pointermove") {
+      if ((touch ? TOUCH_RELATIVE : mouseRelative(dom)) && e.type === "pointermove") {
         if (touch && this.scroll) {
           if (this.scroll.at.has(e.pointerId)) {
             this.scroll.at.set(e.pointerId, [e.clientX, e.clientY]);
@@ -257,11 +266,17 @@ class MessageQueue implements PadSink {
           this.touch(() => this.pointerTo(x, y, false), 0);
         } else {
           // A mouse or trackpad: the game's cursor follows the pointer exactly (a 3D view
-          // turns by as much as the pointer moves). It is re-found (homed) after other input
-          // or a pause, either of which may have moved it (a menu that opened, say).
-          const now = performance.now();
-          this.pointerTo(x, y, e.buttons === 0 && (!this.following || now - this.followed > 500));
-          [this.following, this.followed] = [true, now];
+          // turns by as much as the pointer moves). Where the pointer was before is stale once
+          // it (re)entered the game, the page got the focus back, the lock was released or other
+          // input came: the first move after any of those is a fresh reference
+          // (rebase), no motion, not the pointer's distance from where it was last seen (that
+          // threw Halo's view at the sky). Never a homing MouseTo: for a program that draws its
+          // cursor from DirectInput's motion (Halo) that is a far move up and left, which turned its
+          // view by 70-200 px at every move after a rest (a click still homes: pointerdown).
+          if (e.buttons === 0 && (this.fresh || !this.following)) this.rebase(x, y);
+          else this.pointerTo(x, y, false);
+          this.fresh = false;
+          this.following = true;
         }
         return;
       }
@@ -315,11 +330,19 @@ class MessageQueue implements PadSink {
         const wait = this.mouseDownAt + TOUCH_STEP_MS - performance.now();
         if (wait > 0) return void setTimeout(() => this.enqueue(e), wait);
       }
-      if (!touch && e.type === "pointermove" && document.pointerLockElement === dom) return this.lockedMotion(e.movementX, e.movementY);
+      if (!touch && e.type === "pointermove" && document.pointerLockElement === dom) {
+        // Scaled by the player's mouse speed (mousespeed.ts; the fractions carry over).
+        const k = mouseSpeed();
+        return this.lockedMotion(e.movementX * k, e.movementY * k);
+      }
       if (!touch) return this.enqueue(e);
       if (e.isPrimary) this.touch(() => this.enqueue(e), TOUCH_STEP_MS, e.type === "pointerup");
     };
     dom.onpointerup = other;
+    // The pointer (re)enters the game: where it was is stale (see rebase).
+    dom.onpointerenter = () => {
+      this.fresh = true;
+    };
     dom.onpointermove = other;
     dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e), true);
     dom.oncontextmenu = this.discard;
@@ -411,7 +434,7 @@ class MessageQueue implements PadSink {
     if (ix || iy) this.relative(ix, iy);
   }
 
-  /** The finger down (RELATIVE): where it landed, whether it has moved off there, whether it
+  /** The finger down (TOUCH_RELATIVE): where it landed, whether it has moved off there, whether it
    * holds the button down (pressed and held still), and the timer that presses it. */
   private tap: { from: [number, number]; moved: boolean; held: boolean; armed: boolean; hover: boolean; press: number } | undefined;
   /** What a finger on the game does, set by the on-screen controls (touchui.ts) while a mode button
@@ -622,7 +645,7 @@ class MessageQueue implements PadSink {
     const [x, y] = edge ?? s.rest;
     this.touch(() => this.pointerTo(x, y, true), 0);
   }
-  /** The finger on the game's canvas (RELATIVE), by pointerId. */
+  /** The finger on the game's canvas (TOUCH_RELATIVE), by pointerId. */
   private finger: number | undefined;
   /** A mouse button (the left one unless said), pressed or released by touch, where the game's
    * cursor is. */
@@ -631,9 +654,21 @@ class MessageQueue implements PadSink {
     this.enqueue(new PointerEvent(down ? "pointerdown" : "pointerup", at));
   }
   /** The game's cursor is where the last pointer move put it: only pointer moves came since
-   * (RELATIVE; see enqueue). */
+   * (mouseRelative; see enqueue). */
   private following = false;
-  private followed = 0;
+  /** The pointer's last position is stale (it entered the game, the page got the focus back, the
+   * lock changed): its next move is a rebase. True as the game starts. */
+  private fresh = true;
+  /** The game's cursor was homed under the pointer by a click since the last rebase (see
+   * onpointerdown). */
+  private aligned = false;
+  /** A fresh reference for the game's cursor at canvas pixel (x, y), with no motion
+   * (host::Message::MouseRebase: bit 1 of MouseTo's flags; a program from before it takes a plain
+   * MouseTo there, as before). */
+  private rebase(x: number, y: number) {
+    this.aligned = false;
+    this.enqueue(new CustomEvent("pointerto", { detail: [x, y, 2] }));
+  }
   /** Relative motion, in steps of at most 32 pixels (few enough for a DirectInput buffer). */
   private relative(dx: number, dy: number) {
     const n = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 32));
@@ -697,6 +732,7 @@ class MessageQueue implements PadSink {
       if (!deactivated) return;
       deactivated = false;
       this.enqueue(new CustomEvent("activate"));
+      this.fresh = true;
     };
     window.addEventListener("focus", activate);
     document.addEventListener("visibilitychange", activate);
@@ -705,6 +741,7 @@ class MessageQueue implements PadSink {
     // Firefox also drops the lock on its own (seen at a Return, typing StarCraft's ID name), and an
     // Escape there cancelled the dialog; nor when the page lost focus or was hidden.
     document.addEventListener("pointerlockchange", () => {
+      this.fresh = true;
       if (document.pointerLockElement) return;
       const now = performance.now();
       if (now - this.lastEscape < 200) return;
@@ -732,7 +769,15 @@ const LOCKED_MOTION = new WeakSet<Event>();
 const NO_LOCK = new URLSearchParams(window.location.search).has("nolock") || !("requestPointerLock" in Element.prototype);
 /** Without pointer lock: pointer and touch positions as MouseTo (?absolute: plain positions). */
 const ABSOLUTE = new URLSearchParams(window.location.search).has("absolute");
-const RELATIVE = NO_LOCK && !ABSOLUTE;
+/** A mouse's positions go as MouseTo (pointerto) unless the canvas holds the pointer lock: not only
+ * where there is no lock (?nolock, iPad Safari), but also on a desktop browser while it isn't held
+ * (before the first click on the game, after Escape released it, a request the browser refused).
+ * Sent as plain positions instead (WM_MOUSEMOVE at the pointer), they broke every program that
+ * re-centres the cursor and reads motion from there (Deus Ex, Thief): each move counted as the
+ * pointer's whole distance from the centre (the menu cursor jumped off, the view spun). */
+function mouseRelative(canvas: HTMLCanvasElement): boolean {
+  return !ABSOLUTE && document.pointerLockElement !== canvas;
+}
 /** Touch is handled the same way whether or not the browser has pointer lock (which is for a
  * mouse): the cursor under the finger, taps, holds, two-finger scrolling, looking (?absolute:
  * plain positions). */
@@ -1263,8 +1308,9 @@ class Host implements exe.WasmHost {
           return atCursor;
         }
         // Motion arrives as pointerto/pointerrel (listen); buttons where the guest's cursor is.
-        // (Touch: whether or not the browser has pointer lock, see TOUCH_RELATIVE.)
-        if (RELATIVE || (TOUCH_RELATIVE && e.pointerType !== "mouse")) return e.type === "pointermove" ? [7, 0, 0, 0] : atCursor;
+        // (A mouse without the lock, see mouseRelative; touch whether or not the browser has
+        // pointer lock, see TOUCH_RELATIVE.)
+        if (!ABSOLUTE) return e.type === "pointermove" ? [7, 0, 0, 0] : atCursor;
         const [x, y] = canvasPos(canvas, e.clientX, e.clientY);
         const down = e.type === "pointermove" ? 0 : 1 << button;
         return [code, x, y, down | (hostButtons(e.buttons) << 16)];
@@ -1946,6 +1992,7 @@ async function main() {
     return;
   }
   const name = params.get("exe") ?? "";
+  setMouseProgram(name);
   // Not in a hosted build: only its own programs.
   const program = PROGRAMS.get(name) ?? (HOSTED ? undefined : await externalProgram(name));
   // A hosted build starts with a tap (start.ts), then shows the download until the first frame.
@@ -2287,7 +2334,10 @@ async function main() {
     io = channel.port2;
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
-  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(touchLayout, holdRight, name));
+  // (Settings: the mouse speed under pointer lock (mousespeed.ts), then the touch controls'.)
+  const settings = document.createElement("div");
+  settings.append(mouseSlider(), ...[touchSettings(touchLayout, holdRight, name)].filter((e) => e !== undefined));
+  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, settings);
   host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined, ...(split ? { split } : {}), ...(exeVariant() ? { variant: exeVariant() } : {}) };
   const park = Number(params.get("parkthreads") ?? 0);
   const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(split ? { split } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}), ...(exeVariant() ? { variant: exeVariant() } : {}) };

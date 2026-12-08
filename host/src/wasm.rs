@@ -950,6 +950,11 @@ impl WebHostSendChannel {
                 }
             }
             7 => host::Message::MouseMotion(buf[1], buf[2]),
+            // (Bit 1 of the flags: a rebase. A page older than that sends only bit 0.)
+            8 if buf[3] & 2 != 0 => host::Message::MouseRebase {
+                x: buf[1],
+                y: buf[2],
+            },
             8 => host::Message::MouseTo {
                 x: buf[1],
                 y: buf[2],

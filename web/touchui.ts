@@ -363,6 +363,11 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   } } : {}),
 };
 
+/** A touch screen: the browser reports touch points. */
+export function hasTouch(): boolean {
+  return (globalThis.navigator?.maxTouchPoints ?? 0) > 0;
+}
+
 /** Look speed (a factor on the layout's `look`): ?looksens=, else the player's choice (⋯ menu),
  * else 1. */
 const LOOK_KEY = "theseus-look-speed";
@@ -720,7 +725,10 @@ export class TouchControls {
     const param = new URLSearchParams(window.location.search).get("touchui");
     if (param === "0") return;
     const show = () => this.show();
-    if (param === "1" || window.matchMedia("(pointer: coarse)").matches) show();
+    // At once on a touch screen; elsewhere at its first touch. Not on a coarse pointer alone: a desktop
+    // whose browser reports one (a tablet or pen driver) but no touch points would show the controls
+    // over a mouse (issue 307).
+    if (param === "1" || (window.matchMedia("(pointer: coarse)").matches && hasTouch())) show();
     else window.addEventListener("touchstart", show, { once: true, capture: true });
   }
 
@@ -1577,7 +1585,9 @@ function tapGame(at: [number, number], pointerId: number) {
 export function touchSettings(layout: TouchLayout | undefined, holdRight?: "now" | "lift", program = ""): HTMLElement | undefined {
   layout ??= { buttons: [] };
   const wrap = document.createElement("div");
-  if (layout.look) wrap.append(lookSlider());
+  // (Touch look speed only where there is touch: on a desktop it changes nothing, as a mouse never goes
+  // through it; the mouse has its own speed, mousespeed.ts.)
+  if (layout.look && hasTouch()) wrap.append(lookSlider());
   const changed = () => window.dispatchEvent(new Event(SETTINGS_EVENT));
   if (holdRight) {
     // Long-press orders' "On" says what a held finger does: it follows Hold to right-click (the
