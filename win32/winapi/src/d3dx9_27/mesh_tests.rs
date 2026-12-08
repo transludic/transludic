@@ -560,6 +560,33 @@ fn create_polygon() {
     });
 }
 
+/// Guest counts far past any mesh: the call fails without building the adjacency table first
+/// (Wine builds it only after a successful create, when asked for: sides = 0xffffffff used to
+/// loop 4G times on the host) or panicking in the attribute table's allocation (Wine's bound
+/// check comes first). Only failure is asserted: the HRESULT is whichever step Wine fails at.
+#[test]
+fn create_huge_counts_fail() {
+    in_own_process(concat!(module_path!(), "::create_huge_counts_fail"), || {
+        let mut ctx = setup();
+        let c = &mut ctx;
+        assert_ne!(D3DXCreatePolygon(c, DEV, 2.0, u32::MAX, OUT, ADJ), S_OK);
+        assert_ne!(D3DXCreatePolygon(c, DEV, 2.0, u32::MAX, OUT, 0), S_OK);
+        let decl1 = [
+            elem(0, FLOAT3, USAGE_POSITION, 0),
+            elem(12, FLOAT3, USAGE_NORMAL, 0),
+            END,
+        ];
+        let d1 = put_decl(c, BIG, &decl1);
+        for faces in [0x3000_0000, 0x4000_0000, u32::MAX] {
+            assert_ne!(
+                D3DXCreateMesh(c, faces, 3, D3DXMESH_MANAGED, d1, DEV, OUT),
+                S_OK,
+                "{faces:#x}"
+            );
+        }
+    });
+}
+
 #[test]
 fn create_sphere() {
     in_own_process(concat!(module_path!(), "::create_sphere"), || {

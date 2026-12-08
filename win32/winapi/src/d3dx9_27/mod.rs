@@ -225,10 +225,7 @@ pub(super) fn with_scratch<R>(
 ) -> Option<R> {
     let p = kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, size.max(4));
-    if p == 0 {
-        return None;
-    }
+        .try_alloc(&mut ctx.memory, size.max(4))?;
     if let Some(b) = crate::guest::bytes_mut(&mut ctx.memory, p, size as usize) {
         b.fill(0);
     }

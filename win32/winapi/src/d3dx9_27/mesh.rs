@@ -630,16 +630,22 @@ fn create_mesh(
             return Err(hr);
         }
     };
+    // The bound first, then an allocation that can fail (Heap::alloc panics when full): Wine's
+    // E_OUTOFMEMORY for an attribute table that doesn't fit.
     let bytes = numfaces.wrapping_mul(4);
-    let attrib = kernel32::lock()
-        .process_heap
-        .alloc(&mut ctx.memory, bytes.max(4));
-    if attrib == 0 || numfaces > 0x3fff_ffff {
+    let attrib = if numfaces > 0x3fff_ffff {
+        None
+    } else {
+        kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, bytes.max(4))
+    };
+    let Some(attrib) = attrib else {
         d3d9::release(ctx, ib);
         d3d9::release(ctx, vb);
         d3d9::release(ctx, vdecl);
         return Err(E_OUTOFMEMORY);
-    }
+    };
     if let Some(b) = guest::bytes_mut(&mut ctx.memory, attrib, bytes as usize) {
         b.fill(0);
     }
@@ -1732,15 +1738,18 @@ fn finish_shape(
     r: Result<u32, u32>,
     mesh_out: u32,
     adjacency: u32,
-    table: Option<Vec<u32>>,
+    table: Option<&dyn Fn() -> Vec<u32>>,
 ) -> u32 {
     let m = match r {
         Ok(m) => m,
         Err(hr) => return hr,
     };
     if adjacency != 0 {
+        // Built only now, for a mesh that was created and an adjacency the caller asked for (Wine
+        // builds it inside `if (adjacency)` after a successful create): a guest's sides count
+        // that fails the create costs nothing.
         let adj = match table {
-            Some(t) => t,
+            Some(t) => t(),
             None => {
                 let Some(mm) = mesh(m) else {
                     return D3DERR_INVALIDCALL;
@@ -1801,21 +1810,24 @@ pub fn D3DXCreatePolygon(
             set_face(f, i, 0, i.wrapping_add(1), last);
         }
     });
-    let mut adj = Vec::new();
-    for i in 0..sides {
-        let prev = if i == 0 {
-            sides.wrapping_sub(1)
-        } else {
-            i.wrapping_sub(1)
-        };
-        let next = if i == sides.wrapping_sub(1) {
-            0
-        } else {
-            i.wrapping_add(1)
-        };
-        adj.extend([prev, u32::MAX, next]);
-    }
-    finish_shape(ctx, r, mesh, adjacency, Some(adj))
+    let adj = || {
+        let mut adj = Vec::new();
+        for i in 0..sides {
+            let prev = if i == 0 {
+                sides.wrapping_sub(1)
+            } else {
+                i.wrapping_sub(1)
+            };
+            let next = if i == sides.wrapping_sub(1) {
+                0
+            } else {
+                i.wrapping_add(1)
+            };
+            adj.extend([prev, u32::MAX, next]);
+        }
+        adj
+    };
+    finish_shape(ctx, r, mesh, adjacency, Some(&adj))
 }
 
 /// HRESULT (IDirect3DDevice9 *device; float width; float height; float depth;
@@ -1891,7 +1903,7 @@ pub fn D3DXCreateBox(
             set_face(f, i, a, b, c);
         }
     });
-    finish_shape(ctx, r, mesh, adjacency, Some(ADJACENCY.to_vec()))
+    finish_shape(ctx, r, mesh, adjacency, Some(&|| ADJACENCY.to_vec()))
 }
 
 /// Wine's compute_sincos_table.
