@@ -1111,7 +1111,17 @@ fn global_memory_status() {
         // (heap.c:3679-3682 wants min(~0, total) under todo_wine_if(total > 0xfff7ffff): Wine
         // keeps the total page file at most 0xfff7ffff, kernel32/heap.c GlobalMemoryStatus.)
         assert_eq!(m(4) as u64, total_pf.min(0xfff7_ffff));
-        let _ = avail_pf; // (IS_WITHIN_RANGE of the free page file: heap.c:3684)
+        // (IS_WITHIN_RANGE of the free page file: heap.c:3684.) Wine's cut, kernel32/heap.c
+        // GlobalMemoryStatus: free physical + free page file stay below 2 GB.
+        let ap32 = m(3) as u64;
+        let want_apf = if ap32 + avail_pf.min(0xffff_ffff) >= 2 << 30 {
+            (2u64 << 30) - ap32 - 1
+        } else {
+            avail_pf
+        };
+        assert_eq!(m(5) as u64, want_apf);
+        // Issue 457: the made-up figures leave a free page file (Halo Trial's hardware check).
+        assert!(m(5) > 0);
         assert_eq!(m(6) as u64, total_v);
         assert_eq!(m(7) as u64, avail_v);
     });
