@@ -226,7 +226,7 @@ fn returns_failure(block: &Block) -> bool {
     }
 }
 
-/// The name of a macro invocation statement or expression (`todo` for `todo!()`), if `stmt`
+/// The name of a macro invocation statement or expression (`todo` for a `todo!` call), if `stmt`
 /// is one.
 fn stmt_macro(stmt: &Stmt) -> Option<String> {
     let mac = match stmt {
@@ -316,7 +316,14 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             "" => {}
             "cdecl" => cdecl = true,
             "stub" => explicit_stub = true,
-            other => panic!("dllexport: unknown option {other:?}"),
+            other => {
+                return syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    format!("dllexport: unknown option {other:?} (cdecl, stub)"),
+                )
+                .to_compile_error()
+                .into();
+            }
         }
     }
     let input = tokens.clone();
@@ -356,11 +363,20 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     let u32_ty = syn::parse::<syn::Type>(quote!(u32).into()).unwrap();
     args.push((&return_addr, &u32_ty));
     for arg in func.sig.inputs.iter().skip(1) {
+        // A builtin's arguments are plain `name: Type` (no `self`, no patterns): a compile
+        // error naming the argument otherwise.
         let FnArg::Typed(arg) = arg else {
-            unimplemented!()
+            return syn::Error::new_spanned(arg, "dllexport: a builtin takes no `self`")
+                .to_compile_error()
+                .into();
         };
         let Pat::Ident(name) = arg.pat.as_ref() else {
-            unimplemented!()
+            return syn::Error::new_spanned(
+                &arg.pat,
+                "dllexport: each argument must be a plain name (`name: Type`)",
+            )
+            .to_compile_error()
+            .into();
         };
         args.push((&name.ident, &*arg.ty));
     }
