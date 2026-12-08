@@ -23,7 +23,7 @@ const WTD_CHOICE_CERT: u32 = 5;
 const WTD_STATEACTION_IGNORE: u32 = 0;
 const WTD_STATEACTION_VERIFY: u32 = 1;
 const WTD_STATEACTION_CLOSE: u32 = 2;
-/// WINTRUST_FILE_INFO.pcwszFilePath.
+/// WINTRUST_FILE_INFO.pcwszFilePath (hFile follows at 8).
 const WFI_FILE_PATH: u32 = 4;
 
 /// The old-style actions Wine sends to their own handlers (WIN_SPUB_ACTION_PUBLISHED_SOFTWARE,
@@ -118,7 +118,12 @@ fn verify_file(ctx: &Context, data: u32) -> u32 {
     }
     let path_at = ctx.memory.read::<u32>(file.wrapping_add(WFI_FILE_PATH));
     if path_at == 0 {
-        return ERROR_FILE_NOT_FOUND;
+        // Wine reads the file through hFile when it is given; winapi reads by path only.
+        crate::faked::faked!(
+            "wintrust",
+            "WinVerifyTrust: a file subject with only a handle (no path) isn't read, answered TRUST_E_NOSIGNATURE; Wine reads through hFile"
+        );
+        return TRUST_E_NOSIGNATURE;
     }
     let path = ctx.memory.read_wstr(path_at).to_string_lossy();
     match subject(&path) {
@@ -308,6 +313,16 @@ mod tests {
                 WTD_STATEACTION_VERIFY,
                 ERROR_SUCCESS,
             );
+            // Only a handle, no path: not read (faked), TRUST_E_NOSIGNATURE.
+            ctx.memory.write::<u32>(file.wrapping_add(WFI_FILE_PATH), 0);
+            ctx.memory
+                .write::<u32>(data.wrapping_add(WTD_STATE_ACTION), WTD_STATEACTION_VERIFY);
+            assert_eq!(
+                WinVerifyTrust(&mut ctx, 0, 0x1800, data),
+                TRUST_E_NOSIGNATURE
+            );
+            ctx.memory
+                .write::<u32>(file.wrapping_add(WFI_FILE_PATH), path);
             // An unknown union choice: ERROR_INVALID_PARAMETER (SoftpubLoadMessage).
             ctx.memory
                 .write::<u32>(data.wrapping_add(WTD_UNION_CHOICE), 9);

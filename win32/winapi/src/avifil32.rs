@@ -54,11 +54,12 @@ pub fn AVIFileExit(_ctx: &mut Context) {
 /// AVIFileOpen's answer once the name is read: the file's attributes (INVALID_FILE_ATTRIBUTES
 /// when missing) and the mode decide it.
 // Wine: dlls/avifil32/api.c AVIFileOpenW (*ppfile = NULL; OF_CREATE implies OF_WRITE) and
-// avifile.c IPersistFile_fnLoad (mmioOpenW failing: AVIERR_FILEOPEN)
+// avifile.c IPersistFile_fnLoad (mmioOpenW failing, a missing file without OF_CREATE:
+// AVIERR_FILEOPEN)
 fn open(ctx: &mut Context, ppfile: u32, attributes: u32, uMode: u32, name: &str) -> u32 {
     ctx.memory.write::<u32>(ppfile, 0);
-    let writing = uMode & (OF_CREATE | OF_WRITE | OF_READWRITE) != 0;
-    if !writing && attributes == INVALID_FILE_ATTRIBUTES {
+    // mmioOpen of a missing file fails unless OF_CREATE asks for it, writing or not.
+    if uMode & OF_CREATE == 0 && attributes == INVALID_FILE_ATTRIBUTES {
         return AVIERR_FILEOPEN;
     }
     crate::faked::faked!(
@@ -370,7 +371,12 @@ mod tests {
             assert_eq!(AVIFileOpenA(&mut ctx, 0x2000, 0, 0, 0), AVIERR_BADPARAM);
             assert_eq!(AVIFileOpenW(&mut ctx, 0, 0x3200, 0, 0), AVIERR_BADPARAM);
             put(&mut ctx, "C:\\missing.avi");
-            for (mode, want) in [(0, AVIERR_FILEOPEN), (OF_CREATE, AVIERR_UNSUPPORTED)] {
+            for (mode, want) in [
+                (0, AVIERR_FILEOPEN),
+                (OF_WRITE, AVIERR_FILEOPEN),
+                (OF_READWRITE, AVIERR_FILEOPEN),
+                (OF_CREATE, AVIERR_UNSUPPORTED),
+            ] {
                 ctx.memory.write::<u32>(0x2000, 0xdead);
                 assert_eq!(AVIFileOpenA(&mut ctx, 0x2000, 0x3000, mode, 0), want);
                 assert_eq!(ctx.memory.read::<u32>(0x2000), 0);
