@@ -24,10 +24,12 @@ const CSS = `
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 #start a { color: #8bd; }
 #start p.small { font-size: 13px; color: #888; }
-#startstatus { position: fixed; left: 8px; bottom: 8px; z-index: 9; pointer-events: none;
-  padding: 4px 10px; border-radius: 6px; background: rgba(0, 0, 0, 0.7); color: #ddd;
+#startstatus { position: fixed; right: 12px; bottom: 12px; z-index: 9; pointer-events: none;
+  padding: 4px 10px; border-radius: 12px; background: rgba(0, 0, 0, 0.6); color: #ddd;
   font: 13px/1.4 system-ui, -apple-system, sans-serif; }
 #startstatus[hidden] { display: none; }
+/* Where loading.ts's network "Loading…" shows, and instead of it: one line, with the seconds. */
+body.startstatus #loading { display: none; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
   white-space: nowrap; }
 `;
@@ -132,6 +134,7 @@ export class StartScreen {
         for (const type of ["keydown", "pointerdown", "touchstart"]) removeEventListener(type, input, { capture: true });
         this.pill.remove();
         this.spoken.remove();
+        document.body.classList.remove("startstatus");
       }
     }, 250);
     this.bar.className = total ? "bar" : "bar unknown";
@@ -208,6 +211,7 @@ export class StartScreen {
     const v = this.status!.view();
     const text = this.dom.isConnected ? undefined : statusLine(v);
     this.pill.hidden = text === undefined;
+    document.body.classList.toggle("startstatus", !this.pill.hidden);
     if (text !== undefined && this.pill.textContent !== text) this.pill.textContent = text;
     this.speak();
   }
@@ -235,6 +239,7 @@ export class StartScreen {
     this.stopped = true;
     clearInterval(this.statusTimer);
     this.pill.remove();
+    document.body.classList.remove("startstatus");
     this.bar.remove();
     this.text.textContent = text;
     if (!this.text.isConnected) this.dom.appendChild(this.text);
