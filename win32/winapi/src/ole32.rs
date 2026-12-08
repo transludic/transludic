@@ -124,6 +124,20 @@ pub const CLASSES: &[&str] = &[
     "CLSID_DxDiagProvider",
 ];
 
+const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
+const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
+const CLSID_DXDIAGPROVIDER: u128 = 0xa65b8071_3bfe_4213_9a5b_491da4461ca7;
+
+/// Each class in CLASSES: its CLSID and the DLL whose methods a program translated whole needs in
+/// its layout ("dynamic <dll>") for CoCreateInstance to make it. deusex-web's
+/// tools/layout_com_check.py reads this table (one `("CLSID_..", 0x.., "dll"),` per line) and fails
+/// a layout whose binaries hold a CLSID here without its DLL's line (issue 302).
+pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
+    ("CLSID_DirectSound", CLSID_DIRECTSOUND, "dsound"),
+    ("CLSID_DirectSound8", CLSID_DIRECTSOUND8, "dsound"),
+    ("CLSID_DxDiagProvider", CLSID_DXDIAGPROVIDER, "dxdiagn"),
+];
+
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
 /// starts the same) and the DxDiag provider (dxdiagn.rs). Others, such as the A3D and EAX drivers that audio libraries probe for,
 /// are reported as not registered.
@@ -138,9 +152,6 @@ pub fn CoCreateInstance(
     riid: u32,
     ppv: u32,
 ) -> u32 /* HRESULT */ {
-    const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
-    const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
-    const CLSID_DXDIAGPROVIDER: u128 = 0xa65b8071_3bfe_4213_9a5b_491da4461ca7;
     const REGDB_E_CLASSNOTREG: u32 = crate::com::REGDB_E_CLASSNOTREG;
     let clsid = read_guid(ctx, rclsid);
     let obj = match clsid {
@@ -288,33 +299,25 @@ mod tests {
                 let mut ctx = crate::test_util::context();
                 crate::kernel32::init_state(0, 0..0);
                 crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
-                let classes: [(&str, u128, &str, &[&[&str]]); 3] = [
-                    (
-                        "CLSID_DirectSound",
-                        0x47d4d946_62e8_11cf_93bc_444553540000,
-                        "dsound",
-                        &[crate::dsound::IDirectSound::EXPORTS],
-                    ),
-                    (
-                        "CLSID_DirectSound8",
-                        0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b,
-                        "dsound",
-                        &[crate::dsound::IDirectSound::EXPORTS],
-                    ),
-                    (
-                        "CLSID_DxDiagProvider",
-                        0xa65b8071_3bfe_4213_9a5b_491da4461ca7,
-                        "dxdiagn",
-                        &[
+                // Each class's interfaces, by the DLL CLASS_DLLS names.
+                let ifaces = |dll: &str| -> &[&[&str]] {
+                    match dll {
+                        "dsound" => &[crate::dsound::IDirectSound::EXPORTS],
+                        "dxdiagn" => &[
                             crate::dxdiagn::IDxDiagProvider::EXPORTS,
                             crate::dxdiagn::IDxDiagContainer::EXPORTS,
                         ],
-                    ),
-                ];
+                        _ => panic!("{dll}: add its interfaces to this test"),
+                    }
+                };
+                let classes: Vec<(&str, u128, &str, &[&[&str]])> = CLASS_DLLS
+                    .iter()
+                    .map(|&(n, g, dll)| (n, g, dll, ifaces(dll)))
+                    .collect();
                 assert_eq!(
                     classes.iter().map(|c| c.0).collect::<Vec<_>>(),
                     CLASSES,
-                    "a class CoCreateInstance makes is missing from this test"
+                    "CLASS_DLLS and CLASSES differ"
                 );
                 let (clsid, riid, ppv) = (0x2000, 0x2010, 0x2020);
                 let write_guid = |ctx: &mut Context, at: u32, g: u128| {
