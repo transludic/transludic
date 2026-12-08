@@ -104,6 +104,7 @@ pub mod tfork;
 pub mod trace;
 #[cfg(target_os = "linux")]
 pub mod ucdiff;
+pub mod urlmon;
 pub mod user32;
 pub mod uxtheme;
 pub mod version;
