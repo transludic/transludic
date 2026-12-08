@@ -143,7 +143,11 @@ pub fn GetStartupInfoA(ctx: &mut Context, lpStartupInfo: Ptr<STARTUPINFOA>) {
         cb: std::mem::size_of::<STARTUPINFOA>() as u32,
         ..Default::default()
     };
-    lpStartupInfo.write(&mut ctx.memory, info).unwrap();
+    // Wine: dlls/kernelbase/process.c GetStartupInfoW stores *info (a bad pointer faults:
+    // guest::bad_pointer; the function returns nothing).
+    if lpStartupInfo.write(&mut ctx.memory, info).is_none() {
+        crate::guest::bad_pointer("GetStartupInfoA", lpStartupInfo.addr);
+    }
 }
 
 #[win32_derive::dllexport]
@@ -165,7 +169,12 @@ pub struct OSVERSIONINFO {
 
 #[win32_derive::dllexport]
 pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>) -> bool {
-    let size = ctx.memory.read::<u32>(lpVersionInformation.addr);
+    // Wine: dlls/kernelbase/version.c GetVersionExA reads dwOSVersionInfoSize and stores the
+    // structure (a bad pointer faults: guest::bad_pointer).
+    let Some(size) = Ptr::<u32>::new(lpVersionInformation.addr).read(&ctx.memory) else {
+        crate::guest::bad_pointer("GetVersionExA", lpVersionInformation.addr);
+        return false;
+    };
     if size < std::mem::size_of::<OSVERSIONINFO>() as u32 {
         log::error!("GetVersionExA undersized buffer");
         return false;
@@ -176,8 +185,10 @@ pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>
         dwPlatformId: 2,   /* VER_PLATFORM_WIN32_NT */
         ..Default::default()
     };
-    lpVersionInformation.write(&mut ctx.memory, info).unwrap();
-
+    if lpVersionInformation.write(&mut ctx.memory, info).is_none() {
+        crate::guest::bad_pointer("GetVersionExA", lpVersionInformation.addr);
+        return false;
+    }
     true
 }
 

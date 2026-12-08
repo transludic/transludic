@@ -6,6 +6,45 @@
 
 use runtime::Memory;
 
+pub const ERROR_NOACCESS: u32 = 998;
+
+/// A call handed a guest pointer it can't use (the null page, or past the guest memory): on
+/// Windows, and in Wine's plain `*out = x` stores, an access violation inside the function; the
+/// NT kernel's checks of user buffers fail the call with STATUS_ACCESS_VIOLATION instead
+/// (ReadFile: FALSE, ERROR_NOACCESS). We have no guest access-violation path, so every such call
+/// fails like the kernel's check: the caller returns its failure value after this sets
+/// ERROR_NOACCESS. Logged per call site (its first 3 hits, then at powers of two) and counted
+/// as one faked feature: a game that wraps such a call in SEH and relies on the exception
+/// would behave differently; if telemetry ever shows one, a guest access-violation path is the
+/// real fix (coordinator, 2026-12-08).
+#[cold]
+#[track_caller]
+pub fn bad_pointer(call: &str, addr: u32) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SITES: Mutex<Option<HashMap<(&'static str, u32), u64>>> = Mutex::new(None);
+    let at = std::panic::Location::caller();
+    let n = {
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        let n = sites
+            .get_or_insert_with(HashMap::new)
+            .entry((at.file(), at.line()))
+            .or_insert(0);
+        *n = n.saturating_add(1);
+        *n
+    };
+    if n <= 3 || n.is_power_of_two() {
+        log::warn!(
+            "{call}: bad guest pointer {addr:#x} (hit {n} at {at}): the call fails with ERROR_NOACCESS"
+        );
+    }
+    crate::faked::faked!(
+        "guest",
+        "bad guest pointer: the call fails with ERROR_NOACCESS instead of an access violation (SEH around it isn't run)"
+    );
+    crate::kernel32::set_last_error(ERROR_NOACCESS);
+}
+
 /// The `len` bytes at guest address `addr`, if all of them are guest memory.
 pub fn bytes<'m>(mem: &'m Memory, addr: u32, len: usize) -> Option<&'m [u8]> {
     let start = range(addr, len)?;

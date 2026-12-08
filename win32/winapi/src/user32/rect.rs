@@ -23,7 +23,15 @@ pub fn ClientToScreen(_ctx: &mut Context, _hWnd: HWND, _lpPoint: Ptr<POINT>) -> 
 
 #[win32_derive::dllexport]
 pub fn PtInRect(ctx: &mut Context, lprc: Ptr<RECT>, x: i32, y: i32) -> bool {
-    let rect = lprc.read(&ctx.memory).unwrap();
+    // Wine: dlls/user32/rect.c PtInRect: NULL is FALSE; it reads *rect (a bad pointer faults:
+    // guest::bad_pointer).
+    if lprc.addr == 0 {
+        return false;
+    }
+    let Some(rect) = lprc.read(&ctx.memory) else {
+        crate::guest::bad_pointer("PtInRect", lprc.addr);
+        return false;
+    };
     let point = POINT { x, y };
     rect.contains(point)
 }
@@ -37,16 +45,21 @@ pub fn SetRect(
     xRight: i32,
     yBottom: i32,
 ) -> bool {
-    lprc.write(
-        &mut ctx.memory,
-        RECT {
-            left: xLeft,
-            top: yTop,
-            right: xRight,
-            bottom: yBottom,
-        },
-    )
-    .unwrap();
+    // Wine: dlls/user32/rect.c SetRect: NULL is FALSE; it stores *rect (a bad pointer faults:
+    // guest::bad_pointer).
+    if lprc.addr == 0 {
+        return false;
+    }
+    let rect = RECT {
+        left: xLeft,
+        top: yTop,
+        right: xRight,
+        bottom: yBottom,
+    };
+    if lprc.write(&mut ctx.memory, rect).is_none() {
+        crate::guest::bad_pointer("SetRect", lprc.addr);
+        return false;
+    }
     true
 }
 

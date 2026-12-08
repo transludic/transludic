@@ -495,7 +495,17 @@ pub fn ReadFile(
         log::warn!("ReadFile({hFile:?}): unknown handle");
         return false;
     };
-    let buf = &mut ctx.memory[lpBuffer.addr..][..nNumberOfBytesToRead as usize];
+    // Wine: dlls/kernelbase/file.c ReadFile -> NtReadFile, whose check of the user buffer fails
+    // the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS) for memory the process can't write.
+    let Some(buf) = crate::guest::bytes_mut(
+        &mut ctx.memory,
+        lpBuffer.addr,
+        nNumberOfBytesToRead as usize,
+    ) else {
+        drop(kernel32);
+        crate::guest::bad_pointer("ReadFile", lpBuffer.addr);
+        return false;
+    };
     let mut total = 0;
     while total < buf.len() {
         match file.read(&mut buf[total..]) {
@@ -509,10 +519,14 @@ pub fn ReadFile(
     }
     drop(kernel32);
     crate::idle::progress(crate::idle::Progress::Read);
-    if lpNumberOfBytesRead.addr != 0 {
-        lpNumberOfBytesRead
+    // Wine: ReadFile stores *result when result isn't NULL (a bad one faults: guest::bad_pointer).
+    if lpNumberOfBytesRead.addr != 0
+        && lpNumberOfBytesRead
             .write(&mut ctx.memory, total as u32)
-            .unwrap();
+            .is_none()
+    {
+        crate::guest::bad_pointer("ReadFile", lpNumberOfBytesRead.addr);
+        return false;
     }
     true
 }
@@ -527,15 +541,31 @@ pub fn WriteFile(
     lpOverlapped: Ptr<()>,
 ) -> u32 {
     assert_eq!(lpOverlapped.addr, 0);
-    if hFile == STDOUT_HFILE || hFile == STDERR_HFILE {
-        let buf = &ctx.memory[lpBuffer.addr..][..nNumberOfBytesToWrite as usize];
-        host::host().console_write(buf);
-        if lpNumberOfBytesWritten.addr != 0 {
-            lpNumberOfBytesWritten
+    // Wine: dlls/kernelbase/file.c WriteFile -> NtWriteFile: a buffer the process can't read
+    // fails the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS); *result is stored when
+    // result isn't NULL (a bad one faults: guest::bad_pointer).
+    let written = |ctx: &mut Context| -> u32 {
+        if lpNumberOfBytesWritten.addr != 0
+            && lpNumberOfBytesWritten
                 .write(&mut ctx.memory, nNumberOfBytesToWrite)
-                .unwrap();
+                .is_none()
+        {
+            crate::guest::bad_pointer("WriteFile", lpNumberOfBytesWritten.addr);
+            return 0;
         }
-        return 1;
+        1
+    };
+    if crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize).is_none() {
+        crate::guest::bad_pointer("WriteFile", lpBuffer.addr);
+        return 0;
+    }
+    if hFile == STDOUT_HFILE || hFile == STDERR_HFILE {
+        if let Some(buf) =
+            crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
+        {
+            host::host().console_write(buf);
+        }
+        return written(ctx);
     }
 
     let mut kernel32 = lock();
@@ -543,19 +573,17 @@ pub fn WriteFile(
         log::warn!("WriteFile({hFile:x}): unknown handle");
         return 0;
     };
-    let buf = &ctx.memory[lpBuffer.addr..][..nNumberOfBytesToWrite as usize];
+    let Some(buf) = crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
+    else {
+        return 0; // (checked above)
+    };
     if ECHO.lock().unwrap().contains(&hFile) {
         host::host().console_write(buf);
     }
     match file.write_all(buf) {
         Ok(()) => {
             drop(kernel32);
-            if lpNumberOfBytesWritten.addr != 0 {
-                lpNumberOfBytesWritten
-                    .write(&mut ctx.memory, nNumberOfBytesToWrite)
-                    .unwrap();
-            }
-            1
+            written(ctx)
         }
         Err(err) => {
             log::warn!("WriteFile({hFile:x}): {err}");
@@ -576,8 +604,13 @@ pub fn SetFilePointer(
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return INVALID_SET_FILE_POINTER;
     };
+    // Wine: dlls/kernelbase/file.c SetFilePointer reads and stores *highword when highword
+    // isn't NULL (a bad one faults: guest::bad_pointer).
     let distance = if lpDistanceToMoveHigh.addr != 0 {
-        let high = lpDistanceToMoveHigh.read(&ctx.memory).unwrap();
+        let Some(high) = lpDistanceToMoveHigh.read(&ctx.memory) else {
+            crate::guest::bad_pointer("SetFilePointer", lpDistanceToMoveHigh.addr);
+            return INVALID_SET_FILE_POINTER;
+        };
         ((high as i64) << 32) | (lDistanceToMove as u32 as i64)
     } else {
         lDistanceToMove as i64
@@ -595,10 +628,13 @@ pub fn SetFilePointer(
     match file.seek(from) {
         Ok(pos) => {
             drop(kernel32);
-            if lpDistanceToMoveHigh.addr != 0 {
-                lpDistanceToMoveHigh
+            if lpDistanceToMoveHigh.addr != 0
+                && lpDistanceToMoveHigh
                     .write(&mut ctx.memory, (pos >> 32) as i32)
-                    .unwrap();
+                    .is_none()
+            {
+                crate::guest::bad_pointer("SetFilePointer", lpDistanceToMoveHigh.addr);
+                return INVALID_SET_FILE_POINTER;
             }
             pos as u32
         }
@@ -814,12 +850,18 @@ pub fn FindFirstFileA(
     let pattern = ctx.memory.read_str(lpFileName.addr);
     let entries = find_entries(&pattern);
     log::debug!("FindFirstFile({pattern:?}): {} entries", entries.len());
-    if entries.is_empty() {
+    let Some(first) = entries.first() else {
+        return crate::HANDLE::invalid();
+    };
+    // Wine: dlls/kernelbase/file.c FindFirstFileExW stores *data (a bad pointer faults:
+    // guest::bad_pointer).
+    if lpFindFileData
+        .write(&mut ctx.memory, find_data(first))
+        .is_none()
+    {
+        crate::guest::bad_pointer("FindFirstFileA", lpFindFileData.addr);
         return crate::HANDLE::invalid();
     }
-    lpFindFileData
-        .write(&mut ctx.memory, find_data(&entries[0]))
-        .unwrap();
     lock()
         .objects
         .add(Object::FindHandle(FindHandle { entries, index: 1 }))
@@ -918,7 +960,11 @@ pub fn FindNextFileA(
     let data = find_data(entry);
     find.index += 1;
     drop(kernel32);
-    lpFindFileData.write(&mut ctx.memory, data).unwrap();
+    // Wine: dlls/kernelbase/file.c FindNextFileW stores *data (a bad pointer faults).
+    if lpFindFileData.write(&mut ctx.memory, data).is_none() {
+        crate::guest::bad_pointer("FindNextFileA", lpFindFileData.addr);
+        return false;
+    }
     true
 }
 

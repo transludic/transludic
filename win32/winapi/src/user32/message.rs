@@ -648,7 +648,12 @@ pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
-    let msg = lpMsg.read(&ctx.memory).unwrap();
+    // Wine: dlls/user32/message.c DispatchMessageW reads *msg (a bad pointer faults:
+    // guest::bad_pointer).
+    let Some(msg) = lpMsg.read(&ctx.memory) else {
+        crate::guest::bad_pointer("DispatchMessage", lpMsg.addr);
+        return 0;
+    };
     let hwnd = msg.hwnd.to_raw();
     // A SetTimer callback: TIMERPROC(hwnd, WM_TIMER, id, time) instead of the window procedure.
     if msg.message == WM::TIMER as u32
@@ -728,6 +733,12 @@ pub fn PeekMessageA(
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
+    // Wine: dlls/user32/message.c PeekMessageW stores *msg (a bad pointer faults:
+    // guest::bad_pointer). Checked before a message is taken, so none is lost.
+    if !lpMsg.valid(&ctx.memory) {
+        crate::guest::bad_pointer("PeekMessage", lpMsg.addr);
+        return false;
+    }
     if ctx.thread_id != MAIN_THREAD_ID {
         // Another thread's own message loop (e.g. StarCraft's network provider, standard.snp,
         // pumps one): it sees only what was posted to it. The windows, input and timers are
@@ -740,7 +751,7 @@ pub fn PeekMessageA(
             return false;
         };
         note_consumed(&msg);
-        lpMsg.write(&mut ctx.memory, msg).unwrap();
+        let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
         return true;
     }
     let peek = |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove);
@@ -768,7 +779,7 @@ pub fn PeekMessageA(
     };
     crate::idle::progress(crate::idle::Progress::Message);
     note_consumed(&msg);
-    lpMsg.write(&mut ctx.memory, msg).unwrap();
+    let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
     true
 }
 
@@ -939,10 +950,16 @@ pub fn GetMessageW(
 ) -> i32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     crate::crash::poll(ctx);
+    // Windows' GetMessage returns -1 for an invalid lpMsg (Wine's stores *msg, which faults:
+    // guest::bad_pointer). Checked before a message is taken, so none is lost.
+    if !lpMsg.valid(&ctx.memory) {
+        crate::guest::bad_pointer("GetMessage", lpMsg.addr);
+        return -1;
+    }
     if ctx.thread_id != MAIN_THREAD_ID {
         let msg = read_thread_message(ctx.thread_id);
         note_consumed(&msg);
-        lpMsg.write(&mut ctx.memory, msg).unwrap();
+        let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
         return (msg.message != WM::QUIT as u32) as i32;
     }
     crate::winmm::run_timers(ctx);
@@ -962,7 +979,7 @@ pub fn GetMessageW(
         assert_eq!(msg.hwnd, hWnd);
     }
     note_consumed(&msg);
-    lpMsg.write(&mut ctx.memory, msg).unwrap();
+    let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
 
     1 // no error, no WM_QUIT
 }

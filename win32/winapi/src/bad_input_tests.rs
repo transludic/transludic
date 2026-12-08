@@ -1,0 +1,419 @@
+//! Guest-reachable panics found by the implicit-panic audit's tier A (panicburn): each class of
+//! site fed the bad input that used to panic, answered as Wine answers it (or, where Wine
+//! faults on a bad pointer, failing with ERROR_NOACCESS: guest::bad_pointer).
+
+use crate::Ptr;
+use crate::test_util::{context, in_own_process};
+
+/// Past the test memory (0x10000 bytes): no guest memory there.
+const PAST: u32 = 0x2_0000;
+/// The last bytes of the test memory: a struct starting here runs past its end.
+const TAIL: u32 = 0x1_0000 - 2;
+const ERROR_NOACCESS: u32 = 998;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+fn last_error(ctx: &mut runtime::Context) -> u32 {
+    crate::kernel32::GetLastError(ctx)
+}
+
+/// Ptr::read/write: None in the null page, past the memory and across its end (they indexed the
+/// memory and panicked there); `valid` agrees.
+#[test]
+fn ptr_outside_guest_memory_is_none() {
+    let mut ctx = context();
+    for addr in [0, 0x10, PAST, TAIL, u32::MAX - 1] {
+        let p = Ptr::<u32>::new(addr);
+        assert_eq!(p.read(&ctx.memory), None, "{addr:#x}");
+        assert_eq!(p.write(&mut ctx.memory, 7), None, "{addr:#x}");
+        assert!(!p.valid(&ctx.memory), "{addr:#x}");
+    }
+    let p = Ptr::<u32>::new(0x2000);
+    assert_eq!(p.write(&mut ctx.memory, 7), Some(()));
+    assert_eq!(p.read(&ctx.memory), Some(7));
+    assert!(p.valid(&ctx.memory));
+}
+
+/// Out-parameters stored after the work (QueryPerformanceCounter's, WriteFile's count,
+/// GetVersionExA's structure): a bad pointer fails the call with ERROR_NOACCESS.
+#[test]
+fn bad_out_pointer_fails_with_noaccess() {
+    let mut ctx = context();
+    for addr in [PAST, TAIL] {
+        crate::kernel32::set_last_error(0);
+        assert!(!crate::kernel32::QueryPerformanceCounter(
+            &mut ctx,
+            Ptr::new(addr)
+        ));
+        assert_eq!(last_error(&mut ctx), ERROR_NOACCESS, "{addr:#x}");
+        crate::kernel32::set_last_error(0);
+        assert!(!crate::kernel32::QueryPerformanceFrequency(
+            &mut ctx,
+            Ptr::new(addr)
+        ));
+        assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+        crate::kernel32::set_last_error(0);
+        assert!(!crate::kernel32::GetVersionExA(&mut ctx, Ptr::new(addr)));
+        assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+        // WriteFile to stdout: a buffer past the memory, then a bad count pointer. (A buffer in
+        // the null page is guest memory to guest::bytes: Ptr alone refuses that page.)
+        let stdout = 0xF11E_0002;
+        assert_eq!(
+            crate::kernel32::WriteFile(
+                &mut ctx,
+                stdout,
+                Ptr::new(addr),
+                16,
+                Ptr::new(0),
+                Ptr::new(0)
+            ),
+            0
+        );
+        assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+        assert_eq!(
+            crate::kernel32::WriteFile(
+                &mut ctx,
+                stdout,
+                Ptr::new(0x2000),
+                0,
+                Ptr::new(addr),
+                Ptr::new(0)
+            ),
+            0
+        );
+        assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+    }
+    // A good one still works.
+    assert!(crate::kernel32::QueryPerformanceFrequency(
+        &mut ctx,
+        Ptr::new(0x2000)
+    ));
+    assert_eq!(ctx.memory.read::<u64>(0x2000), 1000);
+}
+
+/// user32's rectangle and point helpers: NULL is FALSE (Wine: rect.c), a bad pointer fails
+/// with ERROR_NOACCESS; MapWindowPoints with an array running off the memory changes nothing.
+#[test]
+fn rect_and_points_bad_pointers() {
+    let mut ctx = context();
+    assert!(!crate::user32::SetRect(&mut ctx, Ptr::new(0), 1, 2, 3, 4));
+    assert!(!crate::user32::PtInRect(&mut ctx, Ptr::new(0), 1, 2));
+    crate::kernel32::set_last_error(0);
+    assert!(!crate::user32::SetRect(
+        &mut ctx,
+        Ptr::new(PAST),
+        1,
+        2,
+        3,
+        4
+    ));
+    assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+    assert!(!crate::user32::PtInRect(&mut ctx, Ptr::new(TAIL), 1, 2));
+    assert!(crate::user32::SetRect(
+        &mut ctx,
+        Ptr::new(0x2000),
+        0,
+        0,
+        10,
+        10
+    ));
+    assert!(crate::user32::PtInRect(&mut ctx, Ptr::new(0x2000), 5, 5));
+}
+
+/// MultiByteToWideChar / WideCharToMultiByte: Wine's parameter checks (ERROR_INVALID_PARAMETER)
+/// and a source or destination past the memory (ERROR_NOACCESS), instead of a slice panic.
+#[test]
+fn code_page_conversion_bad_arguments() {
+    let mut ctx = context();
+    use crate::kernel32::{MultiByteToWideChar, WideCharToMultiByte};
+    ctx.memory.write::<[u8; 3]>(0x2000, *b"ab\0");
+    // NULL source, zero length, a size without a destination, a negative size.
+    for (src, len, dst, dlen) in [
+        (0, 3, 0x3000, 8),
+        (0x2000, 0, 0x3000, 8),
+        (0x2000, 3, 0, 8),
+        (0x2000, 3, 0x3000, -1),
+    ] {
+        crate::kernel32::set_last_error(0);
+        assert_eq!(
+            MultiByteToWideChar(&mut ctx, 0, 0, Ptr::new(src), len, Ptr::new(dst), dlen),
+            0
+        );
+        assert_eq!(
+            last_error(&mut ctx),
+            ERROR_INVALID_PARAMETER,
+            "{src:#x} {len} {dst:#x} {dlen}"
+        );
+        crate::kernel32::set_last_error(0);
+        assert_eq!(
+            WideCharToMultiByte(
+                &mut ctx,
+                0,
+                0,
+                Ptr::new(src),
+                len,
+                Ptr::new(dst),
+                dlen,
+                Ptr::new(0),
+                Ptr::new(0)
+            ),
+            0
+        );
+        assert_eq!(last_error(&mut ctx), ERROR_INVALID_PARAMETER);
+    }
+    crate::kernel32::set_last_error(0);
+    assert_eq!(
+        MultiByteToWideChar(&mut ctx, 0, 0, Ptr::new(TAIL), 100, Ptr::new(0x3000), 200),
+        0
+    );
+    assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+    ctx.memory
+        .write::<[u16; 3]>(0x2000, [b'a' as u16, b'b' as u16, 0]);
+    crate::kernel32::set_last_error(0);
+    assert_eq!(
+        WideCharToMultiByte(
+            &mut ctx,
+            0,
+            0,
+            Ptr::new(0x2000),
+            3,
+            Ptr::new(TAIL),
+            3,
+            Ptr::new(0),
+            Ptr::new(0)
+        ),
+        0
+    );
+    assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+    // The good case: the sizes asked for, then the text.
+    assert_eq!(
+        MultiByteToWideChar(&mut ctx, 0, 0, Ptr::new(0x2000), 1, Ptr::new(0x3000), 4),
+        1
+    );
+    assert_eq!(
+        WideCharToMultiByte(
+            &mut ctx,
+            0,
+            0,
+            Ptr::new(0x2000),
+            3,
+            Ptr::new(0x3000),
+            3,
+            Ptr::new(0),
+            Ptr::new(0)
+        ),
+        3
+    );
+    assert_eq!(ctx.memory.read::<[u8; 3]>(0x3000), *b"ab\0");
+}
+
+/// The message loop: a bad MSG pointer is -1 from GetMessage (as Windows documents) and FALSE
+/// from PeekMessage, before any message is taken; DispatchMessage of one is 0.
+#[test]
+fn message_loop_bad_msg_pointer() {
+    in_own_process(
+        concat!(module_path!(), "::message_loop_bad_msg_pointer"),
+        || {
+            let mut ctx = context();
+            use crate::user32::{DispatchMessageW, GetMessageW, HWND, PeekMessageA};
+            for addr in [0, PAST, TAIL] {
+                crate::kernel32::set_last_error(0);
+                assert_eq!(
+                    GetMessageW(&mut ctx, Ptr::new(addr), HWND::null(), 0, 0),
+                    -1
+                );
+                assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+                assert!(!PeekMessageA(
+                    &mut ctx,
+                    Ptr::new(addr),
+                    HWND::null(),
+                    0,
+                    0,
+                    1
+                ));
+                assert_eq!(DispatchMessageW(&mut ctx, Ptr::new(addr)), 0);
+            }
+        },
+    );
+}
+
+/// DirectSound's CreateSoundBuffer and SetFormat: a NULL or bad descriptor or format is
+/// DSERR_INVALIDPARAM (Wine: dsound.c DirectSoundDevice_CreateSoundBuffer).
+#[test]
+fn dsound_bad_descriptors() {
+    in_own_process(concat!(module_path!(), "::dsound_bad_descriptors"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        use crate::dsound::IDirectSound;
+        const DSERR_INVALIDPARAM: u32 = 0x80070057;
+        for desc in [0, PAST, TAIL] {
+            assert_eq!(
+                IDirectSound::CreateSoundBuffer(&mut ctx, 0, desc, 0x2100, 0),
+                DSERR_INVALIDPARAM
+            );
+        }
+        // A descriptor whose format pointer runs off the memory.
+        let mut d = [0u32; 5];
+        (d[0], d[2], d[4]) = (20, 0x1000, PAST);
+        ctx.memory.write(0x2000, d);
+        assert_eq!(
+            IDirectSound::CreateSoundBuffer(&mut ctx, 0, 0x2000, 0x2100, 0),
+            DSERR_INVALIDPARAM
+        );
+        assert_eq!(
+            crate::dsound::IDirectSoundBuffer::SetFormat(&mut ctx, 0, 0),
+            DSERR_INVALIDPARAM
+        );
+        assert_eq!(
+            crate::dsound::IDirectSoundBuffer::SetFormat(&mut ctx, 0, PAST),
+            DSERR_INVALIDPARAM
+        );
+    });
+}
+
+/// DirectInput's CreateDevice: a NULL or bad GUID pointer is E_POINTER (Wine: dinput.c).
+#[test]
+fn dinput_create_device_bad_guid() {
+    let mut ctx = context();
+    for guid in [0, PAST, TAIL] {
+        assert_eq!(
+            crate::dinput::IDirectInput::CreateDevice(&mut ctx, 0, guid, 0x2000, 0),
+            0x80004003
+        );
+        assert_eq!(
+            crate::dinput8::IDirectInput8::CreateDevice(&mut ctx, 0, guid, 0x2000, 0),
+            0x80004003
+        );
+    }
+}
+
+/// DirectDraw: methods called on an object that isn't live are DDERR_INVALIDOBJECT; NULL or
+/// bad descriptors and palette entries are DDERR_INVALIDPARAMS (Wine: ddraw.c, surface.c,
+/// palette.c); CreatePalette with bad entries makes no palette.
+#[test]
+fn ddraw_bad_objects_and_pointers() {
+    in_own_process(
+        concat!(module_path!(), "::ddraw_bad_objects_and_pointers"),
+        || {
+            let mut ctx = context();
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+            use crate::ddraw::{
+                DD, IDirectDraw, IDirectDrawPalette, IDirectDrawSurface, IDirectDrawSurface7,
+            };
+            let dead = 0x7777;
+            assert_eq!(
+                IDirectDrawSurface::Flip(&mut ctx, dead, 0, 0),
+                DD::ERR_INVALIDOBJECT
+            );
+            assert_eq!(
+                IDirectDrawSurface::Unlock(&mut ctx, dead, 0),
+                DD::ERR_INVALIDOBJECT
+            );
+            assert_eq!(
+                IDirectDrawSurface::GetPixelFormat(&mut ctx, dead, 0x2000),
+                DD::ERR_INVALIDOBJECT
+            );
+            assert_eq!(
+                IDirectDrawSurface::SetPalette(&mut ctx, dead, 0),
+                DD::ERR_INVALIDOBJECT
+            );
+            assert_eq!(
+                IDirectDrawSurface::Lock(&mut ctx, dead, 0, 0x2000, 0, 0),
+                DD::ERR_INVALIDOBJECT
+            );
+            assert_eq!(
+                IDirectDrawSurface::Lock(&mut ctx, dead, 0, 0, 0, 0),
+                DD::ERR_INVALIDPARAMS
+            );
+            assert_eq!(
+                IDirectDrawSurface::Lock(&mut ctx, dead, 0, PAST, 0, 0),
+                DD::ERR_INVALIDPARAMS
+            );
+            assert_eq!(
+                IDirectDrawSurface::GetSurfaceDesc(&mut ctx, dead, 0x2000),
+                DD::ERR_INVALIDOBJECT
+            );
+            assert_eq!(
+                IDirectDrawSurface7::Flip(&mut ctx, dead, 0, 0),
+                DD::ERR_INVALIDOBJECT
+            );
+            assert_eq!(
+                IDirectDrawSurface7::Unlock(&mut ctx, dead, 0),
+                DD::ERR_INVALIDOBJECT
+            );
+            assert_eq!(
+                IDirectDrawSurface7::GetPixelFormat(&mut ctx, dead, 0x2000),
+                DD::ERR_INVALIDOBJECT
+            );
+            assert_eq!(
+                IDirectDrawSurface7::GetSurfaceDesc(&mut ctx, dead, 0),
+                DD::ERR_INVALIDPARAMS
+            );
+            // GetSurfaceDesc's dwSize must be DDSURFACEDESC2's (it asserted).
+            ctx.memory.write::<u32>(0x2000, 4);
+            assert_eq!(
+                IDirectDrawSurface7::GetSurfaceDesc(&mut ctx, dead, 0x2000),
+                DD::ERR_INVALIDPARAMS
+            );
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(&mut ctx, dead, 0, 0, 4, 0x2000),
+                DD::ERR_INVALIDOBJECT
+            );
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(&mut ctx, dead, 0, 0, 4, 0),
+                DD::ERR_INVALIDPARAMS
+            );
+            let flags = crate::ddraw::types::DDPCAPS::_8BIT;
+            assert_eq!(
+                IDirectDraw::CreatePalette(&mut ctx, 0, flags, PAST, 0x2100, 0),
+                DD::ERR_INVALIDPARAMS
+            );
+            assert_eq!(
+                IDirectDraw::CreatePalette(&mut ctx, 0, flags, TAIL, 0x2100, 0),
+                DD::ERR_INVALIDPARAMS
+            );
+            // A good palette (its vtable made up: no layout here), its entries set with a count
+            // past its 256 and a bad pointer.
+            unsafe { IDirectDrawPalette::VTABLE = 0x8000 };
+            assert_eq!(
+                IDirectDraw::CreatePalette(&mut ctx, 0, flags, 0x3000, 0x2100, 0),
+                DD::OK
+            );
+            let pal = ctx.memory.read::<u32>(0x2100);
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(&mut ctx, pal, 0, 250, 100, 0x3000),
+                DD::OK
+            );
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(&mut ctx, pal, 0, 0, 4, PAST),
+                DD::ERR_INVALIDPARAMS
+            );
+            assert_eq!(
+                IDirectDraw::CreateSurface(&mut ctx, 0, 0, 0x2200, 0),
+                DD::ERR_INVALIDPARAMS
+            );
+            assert_eq!(
+                IDirectDraw::CreateSurface(&mut ctx, 0, PAST, 0x2200, 0),
+                DD::ERR_INVALIDPARAMS
+            );
+        },
+    );
+}
+
+/// CreateThread with a bad lpThreadId fails before a thread exists (Wine stores *id).
+#[test]
+fn create_thread_bad_id_pointer() {
+    let mut ctx = context();
+    crate::kernel32::set_last_error(0);
+    let h = crate::kernel32::CreateThread(
+        &mut ctx,
+        Ptr::new(0),
+        0,
+        Ptr::new(0x1100),
+        Ptr::new(0),
+        0,
+        Ptr::new(PAST),
+    );
+    assert!(h.is_null());
+    assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+}

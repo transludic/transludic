@@ -359,6 +359,13 @@ pub fn CreateThread(
     dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
     lpThreadId: Ptr<u32>,
 ) -> HANDLE {
+    // Wine: dlls/kernelbase/thread.c CreateRemoteThreadEx stores *id when id isn't NULL (a bad
+    // pointer faults): checked before the thread exists, so a failed call starts none
+    // (guest::bad_pointer).
+    if lpThreadId.addr != 0 && lpThreadId.write(&mut ctx.memory, 0).is_none() {
+        crate::guest::bad_pointer("CreateThread", lpThreadId.addr);
+        return HANDLE::null();
+    }
     let mut lock = kernel32::lock();
     let name = format!("thread {}@{:x}", lock.next_thread_id, lpStartAddress.addr);
     let suspended = dwCreationFlags & CREATE_SUSPENDED != 0;
@@ -369,7 +376,8 @@ pub fn CreateThread(
     });
     drop(lock);
     if lpThreadId.addr != 0 {
-        lpThreadId.write(&mut ctx.memory, id).unwrap();
+        // (Writable: checked above.)
+        let _ = lpThreadId.write(&mut ctx.memory, id);
     }
     handle
 }
