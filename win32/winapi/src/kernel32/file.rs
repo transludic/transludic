@@ -639,10 +639,18 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     true
 }
 
+// Wine: dlls/kernelbase/file.c DeleteFileA -> DeleteFileW: FALSE with the last error set
+// (ERROR_FILE_NOT_FOUND for a missing file; kernel32 path.c test_GetTempFileNameA checks it).
 #[win32_derive::dllexport]
 pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpFileName.addr);
-    host::fs::remove_file(&resolve_path(&name)).is_ok()
+    match host::fs::remove_file(&resolve_path(&name)) {
+        Ok(()) => true,
+        Err(err) => {
+            super::set_last_error(super::io_error_code(&err));
+            false
+        }
+    }
 }
 
 #[win32_derive::dllexport]

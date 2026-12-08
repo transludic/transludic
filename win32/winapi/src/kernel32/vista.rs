@@ -502,23 +502,119 @@ pub fn GetFileInformationByHandleEx(
 
 const TEMP_DIR: &str = "C:\\TEMP\\";
 
+/// The temporary directory, created if it is missing: on Windows the directory GetTempPath
+/// names exists (Wine: dlls/kernelbase/file.c GetTempPathW takes TMP/TEMP/USERPROFILE, which
+/// the prefix has), and programs create files in it without checking (Wine's imagehlp tests
+/// write C:\TEMP\testdll.dll). Ours is C:\TEMP under the guest drive.
+fn ensure_temp_dir() {
+    let path = super::resolve_path(TEMP_DIR.trim_end_matches('\\'));
+    if !host::fs::is_dir(&path) {
+        // A fallback, reported: the setup tree (ingest, setup_tree.sh) should provide C:\TEMP
+        // as a Wine prefix does; making it writes a directory into the game's C: drive.
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "GetTempPath created a missing C:\\TEMP in the game's C: drive (Windows and a Wine prefix have it)"
+        );
+        if let Err(e) = host::fs::create_dir(&path) {
+            log::warn!("GetTempPath: creating {TEMP_DIR}: {e}");
+        }
+    }
+}
+
+// Wine: dlls/kernelbase/file.c GetTempPathA (GetTempPathW, then converted): the length without
+// the terminator, or the size needed with it when the buffer is too small.
 #[win32_derive::dllexport]
 pub fn GetTempPathA(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32 {
+    ensure_temp_dir();
     let s = TEMP_DIR.as_bytes();
     if (nBufferLength as usize) < s.len() + 1 {
         return s.len() as u32 + 1;
     }
-    ctx.memory[lpBuffer..][..s.len()].copy_from_slice(s);
-    ctx.memory.write::<u8>(lpBuffer + s.len() as u32, 0);
+    let mut z = s.to_vec();
+    z.push(0);
+    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &z) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     s.len() as u32
 }
 
+// Wine: dlls/kernelbase/file.c GetTempPathW
 #[win32_derive::dllexport]
 pub fn GetTempPathW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u16>) -> u32 {
+    ensure_temp_dir();
     put_wstr(ctx, lpBuffer, nBufferLength, TEMP_DIR)
 }
 
-/// The name only (prefix + hex number + .tmp); the file isn't created.
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_DIRECTORY: u32 = 267;
+const ERROR_FILE_EXISTS: u32 = 80;
+const ERROR_SHARING_VIOLATION: u32 = 32;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+/// The last number a name was made from (Wine's `static UINT last`).
+static LAST_TEMP: Mutex<u32> = Mutex::new(0);
+
+/// GetTempFileName's name and number, or 0 with the last error set.
+// Wine: dlls/kernelbase/file.c GetTempFileNameW: the directory must exist (else
+// ERROR_DIRECTORY); a '\' is added if missing; at most 3 prefix characters; a nonzero unique
+// (low 16 bits) only names the file ("%X.tmp"); with 0, numbers from the tick count are tried
+// (not within 10 of the last one used) until CreateFile(CREATE_NEW) makes a new file, stopping
+// on an error other than ERROR_FILE_EXISTS/ERROR_SHARING_VIOLATION (the number is returned
+// either way, as Wine does).
+fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
+    let attr = file_attributes(dir);
+    if attr == u32::MAX || attr & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        set_last_error(ERROR_DIRECTORY);
+        return (String::new(), 0);
+    }
+    let mut base = dir.to_string();
+    if !base.ends_with('\\') {
+        base.push('\\');
+    }
+    base.extend(prefix.chars().take(3));
+    let unique = unique & 0xffff;
+    if unique != 0 {
+        return (format!("{base}{unique:X}.tmp"), unique);
+    }
+    let mut last = LAST_TEMP.lock().unwrap_or_else(|e| e.into_inner());
+    let mut num = (crate::idle::clock_ns().checked_div(1_000_000).unwrap_or(0) as u32) & 0xffff;
+    if last.wrapping_sub(num) < 10 {
+        num = last.wrapping_add(1);
+    }
+    if num == 0 {
+        num = 1;
+    }
+    let mut unique = num;
+    loop {
+        let name = format!("{base}{unique:X}.tmp");
+        let h = super::create_file(
+            &name,
+            0x4000_0000, /* GENERIC_WRITE */
+            super::CreationDisposition::CREATE_NEW,
+        );
+        if !h.is_invalid() {
+            super::event::close(h);
+            *last = unique;
+            return (name, unique);
+        }
+        let err = kernel32::last_error();
+        if err != ERROR_FILE_EXISTS && err != ERROR_SHARING_VIOLATION {
+            return (name, unique);
+        }
+        unique = unique.wrapping_add(1);
+        if unique & 0xffff == 0 {
+            unique = 1;
+        }
+        if unique == num {
+            return (name, unique);
+        }
+    }
+}
+
+// Wine: dlls/kernelbase/file.c GetTempFileNameA (GetTempFileNameW on the converted strings;
+// a NULL path or buffer is ERROR_INVALID_PARAMETER, a NULL prefix is none).
 #[win32_derive::dllexport]
 pub fn GetTempFileNameA(
     ctx: &mut Context,
@@ -527,23 +623,49 @@ pub fn GetTempFileNameA(
     uUnique: u32,
     lpTempFileName: u32,
 ) -> u32 {
+    if lpPathName == 0 || lpTempFileName == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let dir = ctx.memory.read_str(lpPathName).to_string();
-    let prefix: String = ctx
-        .memory
-        .read_str(lpPrefixString)
-        .chars()
-        .take(3)
-        .collect();
-    let n = if uUnique != 0 {
-        uUnique & 0xffff
+    let prefix = if lpPrefixString == 0 {
+        String::new()
     } else {
-        (host::host().time() as u32 & 0xffff).max(1)
+        ctx.memory.read_str(lpPrefixString).to_string()
     };
-    let sep = if dir.ends_with('\\') { "" } else { "\\" };
-    let name = format!("{dir}{sep}{prefix}{n:X}.tmp");
-    let b = name.as_bytes();
-    ctx.memory[lpTempFileName..][..b.len()].copy_from_slice(b);
-    ctx.memory.write::<u8>(lpTempFileName + b.len() as u32, 0);
+    let (name, n) = temp_file_name(&dir, &prefix, uUnique);
+    if n != 0 {
+        let mut z = name.into_bytes();
+        z.push(0);
+        crate::guest::write_bytes(&mut ctx.memory, lpTempFileName, &z);
+    }
+    n
+}
+
+// Wine: dlls/kernelbase/file.c GetTempFileNameW
+#[win32_derive::dllexport]
+pub fn GetTempFileNameW(
+    ctx: &mut Context,
+    lpPathName: Ptr<u16>,
+    lpPrefixString: Ptr<u16>,
+    uUnique: u32,
+    lpTempFileName: Ptr<u16>,
+) -> u32 {
+    if lpPathName.addr == 0 || lpTempFileName.addr == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let dir = wstr(ctx, lpPathName);
+    let prefix = if lpPrefixString.addr == 0 {
+        String::new()
+    } else {
+        wstr(ctx, lpPrefixString)
+    };
+    let (name, n) = temp_file_name(&dir, &prefix, uUnique);
+    if n != 0 {
+        // MAX_PATH units, as Wine's swprintf bound.
+        put_wstr(ctx, lpTempFileName, 260, &name);
+    }
     n
 }
 
@@ -953,5 +1075,99 @@ mod feature_tests {
         assert_eq!(sse, cfg!(feature = "x64"));
         assert!(!IsProcessorFeaturePresent(&mut ctx, 13)); // SSE3
         assert!(!IsProcessorFeaturePresent(&mut ctx, 23)); // PF_FASTFAIL_AVAILABLE
+    }
+}
+
+#[cfg(test)]
+mod temp_tests {
+    use super::*;
+    use crate::test_util::in_own_process;
+
+    fn put_a(ctx: &mut Context, at: u32, s: &str) -> u32 {
+        let mut z = s.as_bytes().to_vec();
+        z.push(0);
+        assert!(crate::guest::write_bytes(&mut ctx.memory, at, &z));
+        at
+    }
+
+    fn put_w(ctx: &mut Context, at: u32, s: &str) -> Ptr<u16> {
+        let z: Vec<u8> = s
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(crate::guest::write_bytes(&mut ctx.memory, at, &z));
+        Ptr::new(at)
+    }
+
+    /// Wine's GetTempFileName contract (dlls/kernelbase/file.c; checks from Wine's
+    /// dlls/kernel32/tests/path.c test_GetTempFileNameA and test_GetTempPathW): GetTempPath's
+    /// directory exists; a nonzero unique only names "<dir>\<3 prefix chars><HEX>.tmp" and
+    /// creates nothing; 0 creates a new file and returns its number; a missing directory is
+    /// ERROR_DIRECTORY; a NULL path or buffer is ERROR_INVALID_PARAMETER.
+    #[test]
+    fn temp_file_names() {
+        in_own_process(concat!(module_path!(), "::temp_file_names"), || {
+            let root = std::env::temp_dir().join(format!("winapi-temp-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            std::env::set_current_dir(&root).unwrap();
+            let mut ctx = crate::test_util::context();
+            kernel32::init_state(0, 0..0);
+            assert_eq!(GetTempPathA(&mut ctx, 260, 0x1000), 8);
+            assert_eq!(ctx.memory.read_str(0x1000), "C:\\TEMP\\");
+            assert!(root.join("TEMP").is_dir(), "GetTempPath's directory exists");
+
+            let dir = put_a(&mut ctx, 0x2000, "C:\\TEMP");
+            let pre = put_a(&mut ctx, 0x2100, "wineprefix");
+            assert_eq!(
+                GetTempFileNameA(&mut ctx, dir, pre, 0x1_abcd, 0x3000),
+                0xabcd
+            );
+            assert_eq!(ctx.memory.read_str(0x3000), "C:\\TEMP\\winABCD.tmp");
+            assert!(
+                !root.join("TEMP").join("winABCD.tmp").exists(),
+                "only named"
+            );
+            // ... so deleting it fails with ERROR_FILE_NOT_FOUND (path.c checks this).
+            set_last_error(0xdead_beef);
+            assert!(!kernel32::DeleteFileA(&mut ctx, Ptr::new(0x3000)));
+            assert_eq!(kernel32::last_error(), 2);
+
+            let n = GetTempFileNameA(&mut ctx, dir, 0, 0, 0x3000);
+            assert!(n != 0 && n <= 0xffff);
+            let name = ctx.memory.read_str(0x3000).to_string();
+            assert_eq!(name, format!("C:\\TEMP\\{n:X}.tmp"));
+            assert!(
+                root.join("TEMP").join(format!("{n:X}.tmp")).is_file(),
+                "created"
+            );
+            let m = GetTempFileNameA(&mut ctx, dir, 0, 0, 0x3000);
+            assert!(m != 0 && m != n, "a second call makes another file");
+
+            let wdir = put_w(&mut ctx, 0x4000, "C:\\TEMP\\");
+            let wpre = put_w(&mut ctx, 0x4100, "ab");
+            let k = GetTempFileNameW(
+                &mut ctx,
+                Ptr::new(wdir.addr),
+                Ptr::new(wpre.addr),
+                0,
+                Ptr::new(0x5000),
+            );
+            assert!(k != 0);
+            let wname = ctx.memory.read_wstr(0x5000).to_string_lossy();
+            assert_eq!(wname, format!("C:\\TEMP\\ab{k:X}.tmp"));
+            assert!(root.join("TEMP").join(format!("ab{k:X}.tmp")).is_file());
+
+            let missing = put_a(&mut ctx, 0x2200, "C:\\no-such-dir");
+            set_last_error(0xdead_beef);
+            assert_eq!(GetTempFileNameA(&mut ctx, missing, pre, 0, 0x3000), 0);
+            assert_eq!(kernel32::last_error(), ERROR_DIRECTORY);
+            set_last_error(0xdead_beef);
+            assert_eq!(GetTempFileNameA(&mut ctx, 0, pre, 0, 0x3000), 0);
+            assert_eq!(kernel32::last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(GetTempFileNameW(&mut ctx, wdir, wpre, 0, Ptr::new(0)), 0);
+            assert_eq!(kernel32::last_error(), ERROR_INVALID_PARAMETER);
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 }
