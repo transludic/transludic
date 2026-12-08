@@ -594,7 +594,9 @@ fn erase_background(ctx: &mut Context, hwnd: HWND) -> bool {
                 crate::guest::bytes_mut(&mut ctx.memory, pixels, count.saturating_mul(4))
             {
                 for p in bytes.chunks_exact_mut(4) {
-                    p.copy_from_slice(&px);
+                    for (d, s) in p.iter_mut().zip(px) {
+                        *d = s;
+                    }
                 }
             }
         }

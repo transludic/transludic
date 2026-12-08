@@ -335,7 +335,7 @@ fn subtree(hwnd: u32) -> Vec<u32> {
             break;
         }
         out.extend(children_of(h).into_iter().map(|(c, _)| c));
-        i += 1;
+        i = i.saturating_add(1);
     }
     out
 }

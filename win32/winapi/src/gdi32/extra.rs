@@ -113,7 +113,8 @@ pub fn CreateDIBSection(
         || !info.valid_format(false)
         || (usage == DIB_PAL_INDICES && (info.bit_count != 1 || info.compression != BI_RGB))
         || usage > DIB_PAL_COLORS
-        || (info.planes != 1 && u32::from(info.planes) * u32::from(info.bit_count) > 16)
+        || (info.planes != 1
+            && u32::from(info.planes).saturating_mul(u32::from(info.bit_count)) > 16)
     {
         return HBITMAP::null();
     }
