@@ -3569,6 +3569,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DTRANSFORMSTATETYPE state; const D3DMATRIX *matrix)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetTransform
     #[win32_derive::dllexport]
     pub fn SetTransform(ctx: &mut Context, _this: u32, state: u32, matrix: u32) -> u32 {
         note("IDirect3DDevice9::SetTransform");
@@ -3621,6 +3622,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (const D3DVIEWPORT9 *viewport)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetViewport
     #[win32_derive::dllexport]
     pub fn SetViewport(ctx: &mut Context, _this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice9::SetViewport");
@@ -3657,6 +3659,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (const D3DMATERIAL9 *material)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetMaterial
     #[win32_derive::dllexport]
     pub fn SetMaterial(ctx: &mut Context, _this: u32, material: u32) -> u32 {
         note("IDirect3DDevice9::SetMaterial");
@@ -3719,6 +3722,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD Index; BOOL Enable)
+    // Wine: dlls/d3d9/device.c d3d9_device_LightEnable
     #[win32_derive::dllexport]
     pub fn LightEnable(_ctx: &mut Context, _this: u32, Index: u32, Enable: u32) -> u32 {
         note("IDirect3DDevice9::LightEnable");
@@ -3794,6 +3798,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DRENDERSTATETYPE State; DWORD Value)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetRenderState
     #[win32_derive::dllexport]
     pub fn SetRenderState(_ctx: &mut Context, _this: u32, State: u32, Value: u32) -> u32 {
         note("IDirect3DDevice9::SetRenderState");
@@ -3934,6 +3939,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD Stage; IDirect3DBaseTexture9* pTexture)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetTexture
     #[win32_derive::dllexport]
     pub fn SetTexture(ctx: &mut Context, _this: u32, Stage: u32, pTexture: u32) -> u32 {
         note("IDirect3DDevice9::SetTexture");
@@ -3982,6 +3988,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD Stage; D3DTEXTURESTAGESTATETYPE Type; DWORD Value)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetTextureStageState
     #[win32_derive::dllexport]
     pub fn SetTextureStageState(
         _ctx: &mut Context,
@@ -4046,6 +4053,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD Sampler; D3DSAMPLERSTATETYPE Type; DWORD Value)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetSamplerState
     #[win32_derive::dllexport]
     pub fn SetSamplerState(
         _ctx: &mut Context,
@@ -4152,6 +4160,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (const RECT *rect)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetScissorRect
     #[win32_derive::dllexport]
     pub fn SetScissorRect(ctx: &mut Context, _this: u32, rect: u32) -> u32 {
         note("IDirect3DDevice9::SetScissorRect");
@@ -4515,6 +4524,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DVertexShader9* pShader)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetVertexShader
     #[win32_derive::dllexport]
     pub fn SetVertexShader(ctx: &mut Context, _this: u32, pShader: u32) -> u32 {
         note("IDirect3DDevice9::SetVertexShader");
@@ -4550,6 +4560,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT reg_idx; const float *data; UINT count)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetVertexShaderConstantF
     #[win32_derive::dllexport]
     pub fn SetVertexShaderConstantF(
         ctx: &mut Context,
@@ -4602,6 +4613,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT reg_idx; const int *data; UINT count)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetVertexShaderConstantI
     #[win32_derive::dllexport]
     pub fn SetVertexShaderConstantI(
         ctx: &mut Context,
@@ -4654,6 +4666,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT reg_idx; const BOOL *data; UINT count)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetVertexShaderConstantB
     #[win32_derive::dllexport]
     pub fn SetVertexShaderConstantB(
         ctx: &mut Context,
@@ -4820,6 +4833,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DIndexBuffer9* pIndexData)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetIndices
     #[win32_derive::dllexport]
     pub fn SetIndices(ctx: &mut Context, _this: u32, pIndexData: u32) -> u32 {
         note("IDirect3DDevice9::SetIndices");
@@ -4886,6 +4900,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DPixelShader9* pShader)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetPixelShader
     #[win32_derive::dllexport]
     pub fn SetPixelShader(ctx: &mut Context, _this: u32, pShader: u32) -> u32 {
         note("IDirect3DDevice9::SetPixelShader");
@@ -4921,6 +4936,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT reg_idx; const float *data; UINT count)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetPixelShaderConstantF
     #[win32_derive::dllexport]
     pub fn SetPixelShaderConstantF(
         ctx: &mut Context,
@@ -4973,6 +4989,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT reg_idx; const int *data; UINT count)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetPixelShaderConstantI
     #[win32_derive::dllexport]
     pub fn SetPixelShaderConstantI(
         ctx: &mut Context,
@@ -5025,6 +5042,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT reg_idx; const BOOL *data; UINT count)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetPixelShaderConstantB
     #[win32_derive::dllexport]
     pub fn SetPixelShaderConstantB(
         ctx: &mut Context,
