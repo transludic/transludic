@@ -17,6 +17,7 @@ mod front;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod glcov_tests;
 mod imm;
+mod lighting;
 pub(crate) mod list;
 pub(crate) mod pack;
 #[cfg(target_family = "wasm")]
@@ -26,6 +27,7 @@ mod texenv;
 pub use compat::*;
 pub use front::*;
 pub use imm::*;
+pub use lighting::*;
 use render::Renderer;
 pub use texenv::*;
 
@@ -1678,96 +1680,6 @@ pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
         return;
     }
     front::stencil_mask(a0);
-}
-
-#[win32_derive::dllexport]
-pub fn glLightModeli(_ctx: &mut Context, a0: u32, a1: i32) {
-    if list::save(move |c| glLightModeli(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glLightModelfv(_ctx: &mut Context, a0: u32, a1: u32) {
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glLightModelfv(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glLightf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
-    if list::save(move |c| glLightf(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glLightfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glLightfv(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glMaterialfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    // Compiled with its pointer: the values aren't read (a registered gap).
-    if list::save(move |c| glMaterialfv(c, a0, a1, a2)) {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glColorMaterial(_ctx: &mut Context, a0: u32, a1: u32) {
-    if list::save(move |c| glColorMaterial(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
 }
 
 #[win32_derive::dllexport]

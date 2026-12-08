@@ -139,6 +139,8 @@ struct Shadow {
     line_width: f32,
     /// glHint's (target, mode) pairs set so far; any other target is GL_DONT_CARE.
     hints: Vec<(u32, u32)>,
+    /// glLight*, glLightModel*, glMaterial*, glColorMaterial (lighting.rs).
+    lighting: Box<super::lighting::Lighting>,
     /// glBlendFunc (source, destination), glDepthFunc, glCullFace, glPolygonOffset (factor,
     /// units), glClearColor, glClearDepth, glScissor's box (None: the window's).
     blend: (u32, u32),
@@ -169,6 +171,7 @@ impl Default for Shadow {
             front_face: GL_CCW,
             line_width: 1.,
             hints: Vec::new(),
+            lighting: Box::default(),
             blend: (1, 0),      // GL_ONE, GL_ZERO
             depth_func: 0x0201, // GL_LESS
             cull_mode: 0x0405,  // GL_BACK
@@ -1410,6 +1413,10 @@ pub fn glDisable(_ctx: &mut Context, cap: u32) {
 }
 
 fn set_cap(cap: u32, on: bool) {
+    if cap == super::lighting::GL_COLOR_MATERIAL && !on {
+        // The tracked parameters keep the color they last had (2.13.3).
+        super::lighting::commit_color_material();
+    }
     change(|g| match cap {
         GL_TEXTURE_2D => g.texturing = on,
         GL_ALPHA_TEST => g.alpha_test = on,
@@ -1769,6 +1776,7 @@ impl Gl {
         }
         if on(LIGHTING) {
             self.flat = s.flat;
+            d.lighting = s.shadow.lighting.clone();
         }
         if on(FOG) || on(ENABLE) {
             self.fog.enabled = s.fog.enabled;
@@ -1973,6 +1981,9 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
     if let Some(v) = list::get(pname) {
         return Some(v);
     }
+    if let Some(v) = super::lighting::query(pname) {
+        return Some(v);
+    }
     let b = |x: bool| if x { 1. } else { 0. };
     let f = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
     GL.with_borrow_mut(|g| {
@@ -2110,6 +2121,21 @@ pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
 }
 
 /// glIsTexture: whether a name was made a texture by glBindTexture and not deleted since.
+/// The current context's lighting state (lighting.rs).
+pub fn lighting<R: Default>(f: impl FnOnce(&mut super::lighting::Lighting) -> R) -> R {
+    with(|g| f(&mut g.shadow.lighting))
+}
+
+/// The current modelview matrix (column-major).
+pub fn modelview() -> [f32; 16] {
+    with(|g| g.matrices.m.get(MODELVIEW).copied()).unwrap_or(IDENTITY)
+}
+
+/// The current color (glColor).
+pub fn current_color() -> [f32; 4] {
+    with(|g| g.color)
+}
+
 pub fn is_texture(texture: u32) -> bool {
     with(|g| g.names.contains(&texture))
 }

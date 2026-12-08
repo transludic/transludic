@@ -1808,3 +1808,176 @@ fn contexts_and_share_groups() {
     }
     assert_eq!(wglGetCurrentContext(ctx), 0);
 }
+
+/// GL 1.1 spec 2.13 and tables 6.9/6.10: the lighting state's initial values, glLight's
+/// position transformed by the modelview matrix and its spot direction by the matrix's upper
+/// left 3x3, the integer forms' conversions (table 2.6 in, 6.1.2 out), glLightModel and
+/// glMaterial (allowed between glBegin and glEnd), GL_COLOR_MATERIAL tracking the current
+/// color (2.13.3), GL_LIGHTING_BIT and display lists; errors as Mesa main/light.c gives them.
+#[test]
+fn lighting_state() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_LIGHT0: u32 = 0x4000;
+    const GL_LIGHT1: u32 = 0x4001;
+    const GL_AMBIENT: u32 = 0x1200;
+    const GL_DIFFUSE: u32 = 0x1201;
+    const GL_SPECULAR: u32 = 0x1202;
+    const GL_POSITION: u32 = 0x1203;
+    const GL_SPOT_DIRECTION: u32 = 0x1204;
+    const GL_SPOT_EXPONENT: u32 = 0x1205;
+    const GL_SPOT_CUTOFF: u32 = 0x1206;
+    const GL_CONSTANT_ATTENUATION: u32 = 0x1207;
+    const GL_EMISSION: u32 = 0x1600;
+    const GL_SHININESS: u32 = 0x1601;
+    const GL_AMBIENT_AND_DIFFUSE: u32 = 0x1602;
+    const GL_COLOR_INDEXES: u32 = 0x1603;
+    const GL_FRONT: u32 = 0x0404;
+    const GL_BACK: u32 = 0x0405;
+    const GL_FRONT_AND_BACK: u32 = 0x0408;
+    const GL_LIGHT_MODEL_TWO_SIDE: u32 = 0x0b52;
+    const GL_LIGHT_MODEL_AMBIENT: u32 = 0x0b53;
+    const GL_COLOR_MATERIAL: u32 = 0x0b57;
+    const GL_LIGHTING_BIT: u32 = 0x40;
+    let q = SCRATCH + 0x400;
+    let p = SCRATCH + 0x300;
+    let light = |ctx: &mut Context, l: u32, pname: u32, n: u32| {
+        glGetLightfv(ctx, l, pname, q);
+        (0..n)
+            .map(|i| ctx.memory.read::<f32>(q + 4 * i))
+            .collect::<Vec<f32>>()
+    };
+    let mat = |ctx: &mut Context, face: u32, pname: u32, n: u32| {
+        glGetMaterialfv(ctx, face, pname, q);
+        (0..n)
+            .map(|i| ctx.memory.read::<f32>(q + 4 * i))
+            .collect::<Vec<f32>>()
+    };
+    // Table 6.9.
+    assert_eq!(light(ctx, GL_LIGHT0, GL_AMBIENT, 4), [0., 0., 0., 1.]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_DIFFUSE, 4), [1., 1., 1., 1.]);
+    assert_eq!(light(ctx, GL_LIGHT1, GL_DIFFUSE, 4), [0., 0., 0., 1.]);
+    assert_eq!(light(ctx, GL_LIGHT1, GL_SPECULAR, 4), [0., 0., 0., 1.]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_POSITION, 4), [0., 0., 1., 0.]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_SPOT_DIRECTION, 3), [0., 0., -1.]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_SPOT_CUTOFF, 1), [180.]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_CONSTANT_ATTENUATION, 1), [1.]);
+    assert_eq!(floats(ctx, GL_LIGHT_MODEL_AMBIENT, 4), [0.2, 0.2, 0.2, 1.0]);
+    assert_eq!(ints(ctx, GL_LIGHT_MODEL_TWO_SIDE, 1), [0]);
+    assert_eq!(ints(ctx, 0x0d31, 1), [8]); // GL_MAX_LIGHTS
+    // Table 6.10.
+    assert_eq!(mat(ctx, GL_FRONT, GL_AMBIENT, 4), [0.2, 0.2, 0.2, 1.]);
+    assert_eq!(mat(ctx, GL_BACK, GL_DIFFUSE, 4), [0.8, 0.8, 0.8, 1.]);
+    assert_eq!(mat(ctx, GL_FRONT, GL_EMISSION, 4), [0., 0., 0., 1.]);
+    assert_eq!(mat(ctx, GL_FRONT, GL_COLOR_INDEXES, 3), [0., 1., 1.]);
+
+    // Position and direction in eye coordinates, by the modelview matrix of the time.
+    glTranslatef(ctx, 1., 2., 3.);
+    put::<f32>(ctx, p, &[1., 1., 1., 1.]);
+    glLightfv(ctx, GL_LIGHT1, GL_POSITION, p);
+    assert_eq!(light(ctx, GL_LIGHT1, GL_POSITION, 4), [2., 3., 4., 1.]);
+    put::<f32>(ctx, p, &[1., 0., 0., 0.]);
+    glLightfv(ctx, GL_LIGHT1, GL_POSITION, p); // a direction: w 0, not translated
+    assert_eq!(light(ctx, GL_LIGHT1, GL_POSITION, 4), [1., 0., 0., 0.]);
+    glLoadIdentity(ctx);
+    glRotatef(ctx, 90., 0., 0., 1.); // x -> y
+    put::<f32>(ctx, p, &[1., 0., 0.]);
+    glLightfv(ctx, GL_LIGHT1, GL_SPOT_DIRECTION, p);
+    let d = light(ctx, GL_LIGHT1, GL_SPOT_DIRECTION, 3);
+    assert!(close(&d, &[0., 1., 0.]), "{d:?}");
+    glLoadIdentity(ctx);
+
+    // Integer forms.
+    put::<i32>(ctx, p, &[i32::MAX, 0, i32::MAX, i32::MAX]);
+    glLightiv(ctx, GL_LIGHT1, GL_AMBIENT, p);
+    assert!(close(
+        &light(ctx, GL_LIGHT1, GL_AMBIENT, 4),
+        &[1., 0., 1., 1.]
+    ));
+    glGetLightiv(ctx, GL_LIGHT1, GL_AMBIENT, q);
+    assert_eq!(ctx.memory.read::<i32>(q), i32::MAX);
+    glLighti(ctx, GL_LIGHT1, GL_SPOT_EXPONENT, 7);
+    assert_eq!(light(ctx, GL_LIGHT1, GL_SPOT_EXPONENT, 1), [7.]);
+    glLightf(ctx, GL_LIGHT1, GL_SPOT_CUTOFF, 45.5);
+    glGetLightiv(ctx, GL_LIGHT1, GL_SPOT_CUTOFF, q);
+    assert_eq!(ctx.memory.read::<i32>(q), 45);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+
+    // Errors: nothing changes.
+    for (l, pname, v, err) in [
+        (0x4008, GL_SPOT_EXPONENT, 1., GL_INVALID_ENUM),
+        (GL_LIGHT1, 0x1234, 1., GL_INVALID_ENUM),
+        (GL_LIGHT1, GL_SPOT_EXPONENT, 129., GL_INVALID_VALUE),
+        (GL_LIGHT1, GL_SPOT_EXPONENT, -1., GL_INVALID_VALUE),
+        (GL_LIGHT1, GL_SPOT_CUTOFF, 91., GL_INVALID_VALUE),
+        (GL_LIGHT1, GL_CONSTANT_ATTENUATION, -0.5, GL_INVALID_VALUE),
+    ] {
+        glLightf(ctx, l, pname, v);
+        assert_eq!(glGetError(ctx), err, "{l:#x} {pname:#x} {v}");
+    }
+    glLightf(ctx, GL_LIGHT1, GL_SPOT_CUTOFF, 180.);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    assert_eq!(light(ctx, GL_LIGHT1, GL_SPOT_EXPONENT, 1), [7.]);
+
+    // glLightModel.
+    put::<f32>(ctx, p, &[0., 1., 0., 1.]);
+    glLightModelfv(ctx, GL_LIGHT_MODEL_AMBIENT, p);
+    glLightModeli(ctx, GL_LIGHT_MODEL_TWO_SIDE, 1);
+    assert_eq!(floats(ctx, GL_LIGHT_MODEL_AMBIENT, 4), [0., 1., 0., 1.]);
+    assert_eq!(ints(ctx, GL_LIGHT_MODEL_TWO_SIDE, 1), [1]);
+    glLightModelf(ctx, 0x1234, 1.);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+
+    // glMaterial: both faces, between glBegin and glEnd too; shininess limits.
+    put::<f32>(ctx, p, &[0.5, 0.25, 0.125, 1.]);
+    glBegin(ctx, GL_TRIANGLES);
+    glMaterialfv(ctx, GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, p);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    assert_eq!(mat(ctx, GL_BACK, GL_AMBIENT, 4), [0.5, 0.25, 0.125, 1.]);
+    assert_eq!(mat(ctx, GL_FRONT, GL_DIFFUSE, 4), [0.5, 0.25, 0.125, 1.]);
+    glMateriali(ctx, GL_FRONT, GL_SHININESS, 64);
+    assert_eq!(mat(ctx, GL_FRONT, GL_SHININESS, 1), [64.]);
+    assert_eq!(mat(ctx, GL_BACK, GL_SHININESS, 1), [0.]);
+    glMaterialf(ctx, GL_FRONT, GL_SHININESS, 129.);
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+    glMaterialf(ctx, 0x1234, GL_SHININESS, 1.);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    glGetMaterialfv(ctx, GL_FRONT_AND_BACK, GL_AMBIENT, q);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    put::<i32>(ctx, p, &[i32::MAX, 0, 0, i32::MAX]);
+    glMaterialiv(ctx, GL_FRONT, GL_EMISSION, p);
+    glGetMaterialiv(ctx, GL_FRONT, GL_EMISSION, q);
+    assert_eq!(ctx.memory.read::<i32>(q), i32::MAX);
+
+    // GL_COLOR_MATERIAL: the named parameters follow the current color, and keep it after.
+    glColorMaterial(ctx, GL_FRONT, GL_SPECULAR);
+    assert_eq!(ints(ctx, 0x0b55, 1), [GL_FRONT as i32]); // GL_COLOR_MATERIAL_FACE
+    assert_eq!(ints(ctx, 0x0b56, 1), [GL_SPECULAR as i32]); // GL_COLOR_MATERIAL_PARAMETER
+    glEnable(ctx, GL_COLOR_MATERIAL);
+    glColor4f(ctx, 0.25, 0.5, 0.75, 1.);
+    assert_eq!(mat(ctx, GL_FRONT, GL_SPECULAR, 4), [0.25, 0.5, 0.75, 1.]);
+    assert_eq!(mat(ctx, GL_BACK, GL_SPECULAR, 4), [0., 0., 0., 1.]);
+    glDisable(ctx, GL_COLOR_MATERIAL);
+    glColor4f(ctx, 1., 1., 1., 1.);
+    assert_eq!(mat(ctx, GL_FRONT, GL_SPECULAR, 4), [0.25, 0.5, 0.75, 1.]);
+    glColorMaterial(ctx, GL_FRONT, 0x1234);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+
+    // GL_LIGHTING_BIT saves and restores it; display lists keep values read at compile time.
+    glPushAttrib(ctx, GL_LIGHTING_BIT);
+    glLightModeli(ctx, GL_LIGHT_MODEL_TWO_SIDE, 0);
+    glLightf(ctx, GL_LIGHT0, GL_SPOT_EXPONENT, 3.);
+    glPopAttrib(ctx);
+    assert_eq!(ints(ctx, GL_LIGHT_MODEL_TWO_SIDE, 1), [1]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_SPOT_EXPONENT, 1), [0.]);
+    put::<f32>(ctx, p, &[0.1, 0.2, 0.3, 0.4]);
+    glNewList(ctx, 9, GL_COMPILE);
+    glLightfv(ctx, GL_LIGHT0, GL_AMBIENT, p);
+    glEndList(ctx);
+    put::<f32>(ctx, p, &[0.; 4]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_AMBIENT, 4), [0., 0., 0., 1.]);
+    glCallList(ctx, 9);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_AMBIENT, 4), [0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+}

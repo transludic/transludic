@@ -223,28 +223,6 @@ pub fn glGetClipPlane(_ctx: &mut Context, a0: u32, a1: u32) {
 }
 
 #[win32_derive::dllexport]
-pub fn glGetLightfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    crate::unimplemented_call!(
-        "opengl32!glGetLightfv",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glGetLightiv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    crate::unimplemented_call!(
-        "opengl32!glGetLightiv",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32
-    );
-}
-
-#[win32_derive::dllexport]
 pub fn glGetMapdv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::unimplemented_call!("opengl32!glGetMapdv", 0u32, a0 as u32, a1 as u32, a2 as u32);
 }
@@ -257,28 +235,6 @@ pub fn glGetMapfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
 #[win32_derive::dllexport]
 pub fn glGetMapiv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::unimplemented_call!("opengl32!glGetMapiv", 0u32, a0 as u32, a1 as u32, a2 as u32);
-}
-
-#[win32_derive::dllexport]
-pub fn glGetMaterialfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    crate::unimplemented_call!(
-        "opengl32!glGetMaterialfv",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glGetMaterialiv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    crate::unimplemented_call!(
-        "opengl32!glGetMaterialiv",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32
-    );
 }
 
 #[win32_derive::dllexport]
@@ -385,31 +341,6 @@ pub fn glInterleavedArrays(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
         a1 as u32,
         a2 as u32
     );
-}
-
-#[win32_derive::dllexport]
-pub fn glLightModelf(_ctx: &mut Context, a0: u32, a1: f32) {
-    crate::unimplemented_call!(
-        "opengl32!glLightModelf",
-        0u32,
-        a0 as u32,
-        a1.to_bits() as u32
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glLightModeliv(_ctx: &mut Context, a0: u32, a1: u32) {
-    crate::unimplemented_call!("opengl32!glLightModeliv", 0u32, a0 as u32, a1 as u32);
-}
-
-#[win32_derive::dllexport]
-pub fn glLighti(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    crate::unimplemented_call!("opengl32!glLighti", 0u32, a0 as u32, a1 as u32, a2 as u32);
-}
-
-#[win32_derive::dllexport]
-pub fn glLightiv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    crate::unimplemented_call!("opengl32!glLightiv", 0u32, a0 as u32, a1 as u32, a2 as u32);
 }
 
 #[win32_derive::dllexport]
@@ -531,39 +462,6 @@ pub fn glMapGrid2f(_ctx: &mut Context, a0: u32, a1: f32, a2: f32, a3: u32, a4: f
         a3 as u32,
         a4.to_bits() as u32,
         a5.to_bits() as u32
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glMaterialf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
-    crate::unimplemented_call!(
-        "opengl32!glMaterialf",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2.to_bits() as u32
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glMateriali(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    crate::unimplemented_call!(
-        "opengl32!glMateriali",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glMaterialiv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    crate::unimplemented_call!(
-        "opengl32!glMaterialiv",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32
     );
 }
 
