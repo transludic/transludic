@@ -292,35 +292,75 @@ pub fn RegisterClassExA(ctx: &mut Context, lpwcx: u32) -> u16 {
     register_class_ex(ctx, lpwcx, false)
 }
 
-fn get_class_info_ex(ctx: &mut Context, name: u32, out: u32, wide: bool) -> u32 {
+/// A class's WNDCLASSEX fields (cbSize .. hIconSm, lpszClassName as `name`) and its atom;
+/// None, with ERROR_CLASS_DOES_NOT_EXIST, for a class that doesn't exist. The system classes
+/// are found too (registered on first use). Wine: dlls/user32/class.c GetClassInfoExA/W
+/// (NtUserGetClassInfoEx); the instance isn't compared here (one module's classes).
+fn class_info(ctx: &mut Context, name: u32, wide: bool) -> Option<(u16, [u32; 12])> {
     let key = class_key(ctx, name, wide);
     let atom = find_class(ctx, &key);
     let ws = state().windows.borrow();
     let Some(c) = atom.and_then(|atom| ws.classes.iter().find(|c| c.atom == atom)) else {
         drop(ws);
         crate::kernel32::set_last_error(1411); // ERROR_CLASS_DOES_NOT_EXIST
+        return None;
+    };
+    Some((
+        c.atom,
+        [
+            48,
+            c.style,
+            c.wndproc,
+            c.cls_extra as u32,
+            c.wnd_extra as u32,
+            c.hinstance,
+            c.hicon,
+            c.hcursor,
+            c.hbr_background,
+            c.menu_name,
+            name,
+            c.hicon_sm,
+        ],
+    ))
+}
+
+fn get_class_info_ex(ctx: &mut Context, name: u32, out: u32, wide: bool) -> u32 {
+    let Some((atom, vals)) = class_info(ctx, name, wide) else {
         return 0;
     };
-    let vals = [
-        48,
-        c.style,
-        c.wndproc,
-        c.cls_extra as u32,
-        c.wnd_extra as u32,
-        c.hinstance,
-        c.hicon,
-        c.hcursor,
-        c.hbr_background,
-        c.menu_name,
-        name,
-        c.hicon_sm,
-    ];
-    let atom = c.atom;
-    drop(ws);
     for (i, v) in vals.iter().enumerate() {
         ctx.memory.write::<u32>(out + 4 * i as u32, *v);
     }
     atom as u32
+}
+
+/// Wine: dlls/user32/class.c GetClassInfoA/W: GetClassInfoEx's fields as a WNDCLASS (style ..
+/// lpszClassName), the class's atom as the result; a NULL WNDCLASS is FALSE with ERROR_NOACCESS
+/// (GetClassInfoExA's check).
+fn get_class_info(ctx: &mut Context, name: u32, out: u32, wide: bool) -> u32 {
+    if out == 0 {
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        return 0;
+    }
+    let Some((atom, vals)) = class_info(ctx, name, wide) else {
+        return 0;
+    };
+    for (i, v) in vals.iter().skip(1).take(10).enumerate() {
+        ctx.memory.write::<u32>(out + 4 * i as u32, *v);
+    }
+    atom as u32
+}
+
+// Wine: dlls/user32/class.c GetClassInfoA
+#[win32_derive::dllexport]
+pub fn GetClassInfoA(ctx: &mut Context, _hInstance: u32, lpClassName: u32, lpWndClass: u32) -> u32 {
+    get_class_info(ctx, lpClassName, lpWndClass, false)
+}
+
+// Wine: dlls/user32/class.c GetClassInfoW
+#[win32_derive::dllexport]
+pub fn GetClassInfoW(ctx: &mut Context, _hInstance: u32, lpClassName: u32, lpWndClass: u32) -> u32 {
+    get_class_info(ctx, lpClassName, lpWndClass, true)
 }
 
 #[win32_derive::dllexport]

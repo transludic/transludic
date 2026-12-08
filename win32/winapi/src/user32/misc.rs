@@ -295,148 +295,347 @@ pub fn SetTimer(
 /// Documented maximum output of wsprintf, including the nul.
 const WSPRINTF_MAX_LEN: usize = 1024;
 
-/// The formatting shared by wsprintfA/W, over UTF-16 code units (bytes for the A version).
-/// `wide`: %s takes a wide string and %S a narrow one (the W version), else the reverse.
-fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> Vec<u16> {
+/// The formatting shared by wsprintfA/W and wvsprintfA: Wine's dlls/user32/wsprintf.c
+/// (WPRINTF_ParseFormatA/W, WPRINTF_GetLen, wvsnprintfA/W) over UTF-16 code units, which are
+/// bytes for the A versions (`wide` false). The ANSI code page is Windows-1252 (GetACP): no
+/// lead bytes, one byte a character, and a character it lacks is '?' (WideCharToMultiByte's
+/// default char). Returns the output, without the nul; wsprintf's result is its length, or 1024
+/// when it was cut at 1024 units including the nul.
+fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (Vec<u16>, i32) {
+    const LEFTALIGN: u32 = 0x1;
+    const PREFIX_HEX: u32 = 0x2;
+    const ZEROPAD: u32 = 0x4;
+    const LONG: u32 = 0x8;
+    const SHORT: u32 = 0x10;
+    const UPPER_HEX: u32 = 0x20;
+    const WIDE: u32 = 0x40;
+    const INTPTR: u32 = 0x80;
+    const I64: u32 = 0x100;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ty {
+        Unknown,
+        Char,
+        WChar,
+        Str,
+        WStr,
+        Signed,
+        Unsigned,
+        Hexa,
+    }
     // Varargs are 4-byte slots in 32-bit code, 8-byte ones in 64-bit code (win64_home put
-    // the register arguments in their slots); 32-bit values and addresses are the low half.
+    // the register arguments in their slots); a LONGLONG takes two 32-bit slots.
     let slot = varargs_slot(ctx);
-    let bytes = fmt;
+    let acp_of = |u: u16| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?') as u16;
+    let unicode_of = |b: u8| crate::kernel32::cp1252_to_unicode(b);
+    let at = |i: usize| fmt.get(i).copied().unwrap_or(0);
+    let is = |i: usize, c: u8| at(i) == c as u16;
+    let digit = |i: usize| (b'0' as u16..=b'9' as u16).contains(&at(i));
     let mut out: Vec<u16> = Vec::new();
+    let mut maxlen: u32 = WSPRINTF_MAX_LEN as u32;
     let mut i = 0;
-    let is = |c: Option<&u16>, ch: u8| c == Some(&(ch as u16));
-    while i < bytes.len() {
-        let c = bytes[i];
-        i += 1;
-        if c != b'%' as u16 {
-            out.push(c);
+    while at(i) != 0 && maxlen > 1 {
+        if !is(i, b'%') {
+            out.push(at(i));
+            i += 1;
+            maxlen -= 1;
             continue;
         }
-        let mut left = false;
-        let mut zero = false;
-        loop {
-            match bytes.get(i).map(|&c| c as u8 as char) {
-                Some('-') => {
-                    left = true;
-                    i += 1;
-                }
-                Some('0') => {
-                    zero = true;
-                    i += 1;
-                }
-                Some('#') => i += 1,
-                _ => break,
-            }
+        i += 1;
+        if is(i, b'%') {
+            out.push(b'%' as u16);
+            i += 1;
+            maxlen -= 1;
+            continue;
         }
-        let digit = |c: Option<&u16>| {
-            c.filter(|&&c| (b'0' as u16..=b'9' as u16).contains(&c))
-                .map(|&c| (c - b'0' as u16) as usize)
-        };
-        let mut width = 0usize;
-        while let Some(d) = digit(bytes.get(i)) {
-            // Clamped because the width sizes an allocation here, and a format string can
-            // ask for gigabytes of padding.
-            width = (width * 10 + d).min(WSPRINTF_MAX_LEN);
+        // WPRINTF_ParseFormatA/W: [-][#][0][width][.precision][l|h|w|I64|I32|I]type
+        let (mut flags, mut width, mut precision) = (0u32, 0u32, 0u32);
+        if is(i, b'-') {
+            flags |= LEFTALIGN;
             i += 1;
         }
-        let mut precision = None;
-        if is(bytes.get(i), b'.') {
+        if is(i, b'#') {
+            flags |= PREFIX_HEX;
             i += 1;
-            let mut p = 0usize;
-            while let Some(d) = digit(bytes.get(i)) {
-                p = (p * 10 + d).min(WSPRINTF_MAX_LEN);
+        }
+        if is(i, b'0') {
+            flags |= ZEROPAD;
+            i += 1;
+        }
+        while digit(i) {
+            width = width
+                .wrapping_mul(10)
+                .wrapping_add((at(i) - b'0' as u16) as u32);
+            i += 1;
+        }
+        if is(i, b'.') {
+            i += 1;
+            while digit(i) {
+                precision = precision
+                    .wrapping_mul(10)
+                    .wrapping_add((at(i) - b'0' as u16) as u32);
                 i += 1;
             }
-            precision = Some(p);
         }
-        let mut long = false;
-        let mut short = false;
-        while is(bytes.get(i), b'l') || is(bytes.get(i), b'h') {
-            long |= is(bytes.get(i), b'l');
-            short |= is(bytes.get(i), b'h');
+        if is(i, b'l') {
+            flags |= LONG;
             i += 1;
+        } else if is(i, b'h') {
+            flags |= SHORT;
+            i += 1;
+        } else if is(i, b'w') {
+            flags |= WIDE;
+            i += 1;
+        } else if is(i, b'I') {
+            if is(i + 1, b'6') && is(i + 2, b'4') {
+                flags |= I64;
+                i += 3;
+            } else if is(i + 1, b'3') && is(i + 2, b'2') {
+                i += 3;
+            } else {
+                flags |= INTPTR;
+                i += 1;
+            }
         }
-        let spec = bytes.get(i).copied().unwrap_or(b'%' as u16) as u8;
-        i += 1;
-        let mut next_arg = || {
-            let value = ctx.memory.read::<u32>(arg_addr);
-            arg_addr += slot;
-            value
-        };
-        let units = |s: String| -> Vec<u16> { s.encode_utf16().collect() };
-        // String arguments: hs is always narrow, ls always wide, plain s/S per the version.
-        let wide_str = |spec: u8| match spec {
-            b's' => {
-                if short {
-                    false
-                } else if long {
-                    true
+        let ty = match at(i) as u8 as char {
+            // The A and W versions differ in what plain c/C and s/S mean.
+            'c' if !wide => {
+                if flags & LONG != 0 {
+                    Ty::WChar
                 } else {
-                    wide
+                    Ty::Char
                 }
             }
-            _ => {
-                if short {
-                    false
-                } else if long {
-                    true
+            'c' => {
+                if flags & SHORT != 0 {
+                    Ty::Char
                 } else {
-                    !wide
+                    Ty::WChar
                 }
             }
+            'C' if !wide => {
+                if flags & SHORT != 0 {
+                    Ty::Char
+                } else {
+                    Ty::WChar
+                }
+            }
+            'C' => {
+                if flags & LONG != 0 {
+                    Ty::WChar
+                } else {
+                    Ty::Char
+                }
+            }
+            'd' | 'i' => Ty::Signed,
+            's' if !wide => {
+                if flags & (LONG | WIDE) != 0 {
+                    Ty::WStr
+                } else {
+                    Ty::Str
+                }
+            }
+            's' => {
+                if flags & SHORT != 0 && flags & WIDE == 0 {
+                    Ty::Str
+                } else {
+                    Ty::WStr
+                }
+            }
+            'S' if !wide => {
+                if flags & (SHORT | WIDE) != 0 {
+                    Ty::Str
+                } else {
+                    Ty::WStr
+                }
+            }
+            'S' => {
+                if flags & (LONG | WIDE) != 0 {
+                    Ty::WStr
+                } else {
+                    Ty::Str
+                }
+            }
+            'u' => Ty::Unsigned,
+            'p' => {
+                width = 2 * slot;
+                flags |= ZEROPAD | INTPTR | UPPER_HEX;
+                Ty::Hexa
+            }
+            'X' => {
+                flags |= UPPER_HEX;
+                Ty::Hexa
+            }
+            'x' => Ty::Hexa,
+            _ => Ty::Unknown,
         };
-        let mut formatted: Vec<u16> = match spec {
-            b'%' => vec![b'%' as u16],
-            b'd' | b'i' => units(format!("{}", next_arg() as i32)),
-            b'u' => units(format!("{}", next_arg())),
-            b'x' => units(format!("{:x}", next_arg())),
-            b'X' => units(format!("{:X}", next_arg())),
-            b'c' | b'C' => vec![next_arg() as u16],
-            b's' | b'S' => {
-                let addr = next_arg();
-                if addr == 0 {
-                    units("(null)".into())
-                } else if wide_str(spec) {
-                    ctx.memory.read_wstr(addr).into_vec()
+        if ty != Ty::Unknown {
+            i += 1; // (an unknown type character is printed as a normal one)
+        }
+        let mut next = |n: u32| {
+            let v = if n == 8 {
+                ctx.memory.read::<u64>(arg_addr)
+            } else {
+                ctx.memory.read::<u32>(arg_addr) as u64
+            };
+            arg_addr += n.max(slot);
+            v
+        };
+        // The argument (WPRINTF_DATA).
+        let (mut ch, mut ptr, mut int) = (0u16, 0u32, 0i64);
+        match ty {
+            Ty::WChar | Ty::Char => ch = next(4) as u16,
+            Ty::Str | Ty::WStr => ptr = next(slot) as u32,
+            Ty::Hexa | Ty::Signed | Ty::Unsigned => {
+                int = if flags & INTPTR != 0 {
+                    if slot == 8 {
+                        next(8) as i64
+                    } else {
+                        next(4) as u32 as i32 as i64
+                    }
+                } else if flags & I64 != 0 {
+                    next(8) as i64
+                } else {
+                    next(4) as u32 as i32 as i64
+                };
+            }
+            Ty::Unknown => {}
+        }
+        // WPRINTF_GetLen: the units to print (precision) and their source.
+        let limit = maxlen - 1;
+        if flags & LEFTALIGN != 0 {
+            flags &= !ZEROPAD;
+        }
+        width = width.min(limit);
+        let mut body: Vec<u16> = Vec::new(); // the units, sign and digits included
+        let mut len: u32;
+        match ty {
+            Ty::Char => {
+                body.push(if wide {
+                    unicode_of(ch as u8)
+                } else {
+                    ch as u8 as u16
+                });
+                len = 1;
+                precision = 1;
+            }
+            Ty::WChar => {
+                body.push(if wide { ch } else { acp_of(ch) });
+                len = 1;
+                precision = 1;
+            }
+            Ty::Str | Ty::WStr => {
+                let null: Vec<u16> = "(null)".encode_utf16().collect();
+                let src: Vec<u16> = if ptr == 0 {
+                    null
+                } else if ty == Ty::WStr {
+                    ctx.memory.read_wstr(ptr).into_vec()
                 } else {
                     ctx.memory
-                        .read_cstr(addr)
+                        .read_cstr(ptr)
                         .iter()
                         .map(|&b| b as u16)
                         .collect()
+                };
+                let n = if precision == 0 {
+                    src.len()
+                } else {
+                    src.len().min(precision as usize)
+                };
+                len = (n as u32).min(limit);
+                body = src
+                    .iter()
+                    .take(len as usize)
+                    .map(|&u| match (ty, wide) {
+                        (Ty::Str, true) => unicode_of(u as u8),
+                        (Ty::WStr, false) => acp_of(u),
+                        _ => u,
+                    })
+                    .collect();
+                precision = len;
+            }
+            Ty::Signed | Ty::Unsigned | Ty::Hexa => {
+                let mut num = int as u64;
+                let mut neg = false;
+                if ty == Ty::Signed && int < 0 {
+                    neg = true;
+                    num = int.unsigned_abs();
+                }
+                if flags & INTPTR != 0 {
+                    if slot == 4 {
+                        num &= 0xffff_ffff;
+                    }
+                } else if flags & I64 == 0 {
+                    num &= 0xffff_ffff;
+                }
+                let digits = match (ty, flags & UPPER_HEX != 0) {
+                    (Ty::Hexa, true) => format!("{num:X}"),
+                    (Ty::Hexa, false) => format!("{num:x}"),
+                    _ => format!("{num}"),
+                };
+                if neg {
+                    body.push(b'-' as u16);
+                }
+                body.extend(digits.bytes().map(|b| b as u16));
+                len = (body.len() as u32).min(limit);
+                body.truncate(len as usize);
+                precision = precision.max(len).min(limit);
+                if flags & ZEROPAD != 0 && width > precision {
+                    precision = width;
+                }
+                // (Wine adds the "0x" to every number's length but prints it, and takes it back,
+                // for %x only: for %d it would copy two bytes past the digits. Here only %x has
+                // it.)
+                if flags & PREFIX_HEX != 0 && ty == Ty::Hexa {
+                    len += 2;
                 }
             }
-            _ => {
-                // Consume the arg anyway: skipping it would shift every argument after
-                // this one.
-                next_arg();
-                log::warn!("wsprintf: unhandled %{}", spec as char);
-                vec![b'%' as u16, spec as u16]
-            }
-        };
-        if matches!(spec, b's' | b'S') {
-            if let Some(p) = precision {
-                formatted.truncate(p);
+            Ty::Unknown => {
+                // (wvsnprintf: `continue`, the specification gone, its character printed next)
+                continue;
             }
         }
-        if formatted.len() < width {
-            let pad = if zero && !left { b'0' } else { b' ' } as u16;
-            let padding = std::iter::repeat(pad).take(width - formatted.len());
-            if left {
-                out.extend(formatted);
-                out.extend(padding);
-            } else {
-                out.extend(padding);
-                out.extend(formatted);
+        // wvsnprintfA/W: padding, then the units.
+        if flags & LEFTALIGN == 0 {
+            for _ in precision..width {
+                out.push(b' ' as u16);
+                maxlen = maxlen.wrapping_sub(1);
             }
-        } else {
-            out.extend(formatted);
         }
+        match ty {
+            Ty::Hexa | Ty::Signed | Ty::Unsigned => {
+                if ty == Ty::Hexa && flags & PREFIX_HEX != 0 && maxlen > 3 {
+                    out.push(b'0' as u16);
+                    out.push(if flags & UPPER_HEX != 0 { b'X' } else { b'x' } as u16);
+                    maxlen -= 2;
+                    len -= 2;
+                }
+                let sign = usize::from(ty != Ty::Unsigned && body.first() == Some(&(b'-' as u16)));
+                if sign == 1 {
+                    out.push(b'-' as u16);
+                }
+                for _ in len..precision {
+                    out.push(b'0' as u16);
+                    maxlen = maxlen.wrapping_sub(1);
+                }
+                out.extend_from_slice(body.get(sign..len as usize).unwrap_or(&[]));
+            }
+            _ => out.extend_from_slice(&body),
+        }
+        if flags & LEFTALIGN != 0 {
+            for _ in precision..width {
+                out.push(b' ' as u16);
+                maxlen = maxlen.wrapping_sub(1);
+            }
+        }
+        maxlen = maxlen.wrapping_sub(len);
     }
-    // The real wsprintf writes at most 1024 characters including the nul, and callers
-    // size their buffers for that.
+    let ret = if maxlen > 1 {
+        out.len() as i32
+    } else {
+        WSPRINTF_MAX_LEN as i32
+    };
     out.truncate(WSPRINTF_MAX_LEN - 1);
-    out
+    (out, ret)
 }
 
 /// The size of a varargs slot: 4 bytes in 32-bit code, 8 in 64-bit code.
@@ -464,11 +663,11 @@ pub fn wsprintfW(ctx: &mut Context) -> i32 {
         .memory
         .read_wstr(ctx.memory.read::<u32>(sp + 2 * slot))
         .into_vec();
-    let out = wsprintf_core(ctx, &fmt, sp + 3 * slot, true);
+    let (out, ret) = wsprintf_core(ctx, &fmt, sp + 3 * slot, true);
     for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
         ctx.memory.write::<u16>(dst + 2 * i as u32, *u);
     }
-    out.len() as i32
+    ret
 }
 
 #[win32_derive::dllexport]
@@ -481,11 +680,11 @@ pub fn wsprintfA(ctx: &mut Context) -> i32 {
         .iter()
         .map(|&b| b as u16)
         .collect();
-    let out = wsprintf_core(ctx, &fmt, sp + 3 * slot, false);
+    let (out, ret) = wsprintf_core(ctx, &fmt, sp + 3 * slot, false);
     for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
         ctx.memory.write::<u8>(dst + i as u32, *u as u8);
     }
-    out.len() as i32
+    ret
 }
 
 /// wvsprintfA: wsprintfA with its arguments in a va_list.
@@ -497,11 +696,11 @@ pub fn wvsprintfA(ctx: &mut Context, lpOutput: u32, lpFmt: u32, arglist: u32) ->
         .iter()
         .map(|&b| b as u16)
         .collect();
-    let out = wsprintf_core(ctx, &fmt, arglist, false);
+    let (out, ret) = wsprintf_core(ctx, &fmt, arglist, false);
     for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
         ctx.memory.write::<u8>(lpOutput + i as u32, *u as u8);
     }
-    out.len() as i32
+    ret
 }
 
 #[win32_derive::dllexport]
@@ -561,4 +760,89 @@ pub fn DefMDIChildProcW(
     lParam: u32,
 ) -> u32 {
     DefWindowProcW(ctx, hWnd, msg, wParam, lParam)
+}
+
+/// Wine: dlls/user32/tests/wsprintf.c wsprintfATest and wsprintfWTest (their single-byte code
+/// page checks: the multi-byte ones are skipped for Windows-1252 there too).
+#[cfg(test)]
+mod wsprintf_tests {
+    use super::*;
+
+    const BUF: u32 = 0x3000;
+    const FMT: u32 = 0x3800;
+
+    /// wsprintfA(BUF, fmt, args...) through the varargs entry, with a 32-bit stack.
+    fn sprintf(ctx: &mut Context, wide: bool, fmt: &str, args: &[u32]) -> (i32, String) {
+        if wide {
+            for (i, c) in fmt.encode_utf16().chain([0]).enumerate() {
+                ctx.memory.write::<u16>(FMT + 2 * i as u32, c);
+            }
+        } else {
+            crate::guest::write_bytes(&mut ctx.memory, FMT, fmt.as_bytes());
+            ctx.memory.write::<u8>(FMT + fmt.len() as u32, 0);
+        }
+        ctx.cpu.regs.esp = crate::test_util::STACK;
+        let mut all = vec![BUF, FMT];
+        all.extend_from_slice(args);
+        crate::test_util::push_call(ctx, &all);
+        let rc = if wide { wsprintfW(ctx) } else { wsprintfA(ctx) };
+        let s = if wide {
+            ctx.memory.read_wstr(BUF).to_string_lossy()
+        } else {
+            ctx.memory
+                .read_cstr(BUF)
+                .iter()
+                .map(|&b| b as char)
+                .collect()
+        };
+        (rc, s)
+    }
+
+    fn lo_hi(v: u64) -> [u32; 2] {
+        [v as u32, (v >> 32) as u32]
+    }
+
+    /// wsprintf.c i64_formats (32-bit): the value is a ULONGLONG argument, two stack slots.
+    const I64: &[(&str, u64, &str)] = &[
+        ("%I64X", (0x12345u64 << 32) | 0x67890a, "123450067890A"),
+        ("%I32X", (0x12345u64 << 32) | 0x67890a, "67890A"),
+        ("%I64d", 543210u64 * 1000000, "543210000000"),
+        ("%I64X", -0x12345i64 as u64, "FFFFFFFFFFFEDCBB"),
+        ("%I32x", -0x12345i64 as u64, "fffedcbb"),
+        ("%I64u", -123i64 as u64, "18446744073709551493"),
+        ("%Id", -12345i64 as u64, "-12345"),
+        ("%Ix", (0x12345u64 << 32) | 0x67890a, "67890a"),
+        ("%Ix", -0x12345i64 as u64, "fffedcbb"),
+        ("%p", -0x12345i64 as u64, "FFFEDCBB"),
+    ];
+
+    #[test]
+    fn wsprintf_as_wine() {
+        let mut ctx = crate::test_util::context();
+        let ctx = &mut ctx;
+        for wide in [false, true] {
+            assert_eq!(
+                sprintf(ctx, wide, "%010ld", &[-1i32 as u32]),
+                (10, "-000000001".into())
+            );
+            for &(fmt, v, res) in I64 {
+                assert_eq!(
+                    sprintf(ctx, wide, fmt, &lo_hi(v)),
+                    (res.len() as i32, res.into()),
+                    "{fmt}"
+                );
+            }
+        }
+        // wsprintfWTest: %2c pads; %c is a WCHAR; %C a CHAR (its low byte), 0xA1 is U+00A1.
+        assert_eq!(sprintf(ctx, true, "%2c", &[b'*' as u32]), (2, " *".into()));
+        assert_eq!(sprintf(ctx, true, "%c", &[0x2605]), (1, "\u{2605}".into()));
+        assert_eq!(sprintf(ctx, true, "%C", &[0xa1]), (1, "\u{a1}".into()));
+        assert_eq!(sprintf(ctx, true, "%C", &[0x81a1]), (1, "\u{a1}".into()));
+        // wsprintfATest's testcase table, single-byte: %2c of 0xe199 is " \x99".
+        let (rc, _) = sprintf(ctx, false, "%2c", &[0xe199]);
+        assert_eq!(rc, 2);
+        assert_eq!(ctx.memory.read::<[u8; 3]>(BUF), [b' ', 0x99, 0]);
+        // A wide character Windows-1252 lacks: its default char.
+        assert_eq!(sprintf(ctx, false, "%C", &[0xfffd]), (1, "?".into()));
+    }
 }

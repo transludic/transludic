@@ -1082,3 +1082,36 @@ fn key_state() {
         assert_eq!(GetAsyncKeyState(ctx, x) as u16 & 0x8000, 0, "physically up");
     });
 }
+
+/// Wine: dlls/user32/tests/msg.c register_classes (GetClassInfoA(0, "#32770") succeeds: the
+/// dialog class is a system class) and class.c ClassTest's GetClassInfo checks (a registered
+/// class's fields come back, the result is its atom; one that doesn't exist is FALSE with
+/// ERROR_CLASS_DOES_NOT_EXIST; dlls/user32/class.c GetClassInfoExA: a NULL WNDCLASS is
+/// ERROR_NOACCESS).
+#[test]
+fn class_info() {
+    in_own_process(concat!(module_path!(), "::class_info"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        let atom = register(ctx, "WineTestClassInfo", 4);
+        let out = STR + 0x800;
+        let name = cstr(ctx, STR, "WineTestClassInfo");
+        assert_eq!(GetClassInfoA(ctx, 0x40_0000, name, out), atom as u32);
+        let wc: [u32; 10] = ctx.memory.read(out);
+        assert_eq!(
+            wc,
+            [0x3, CALLBACK_4, 4, 8, 0x40_0000, 0x11, 0x22, 6, 0, name]
+        );
+        let dialog = cstr(ctx, STR + 0x100, "#32770");
+        assert_ne!(GetClassInfoA(ctx, 0, dialog, out), 0, "the dialog class");
+        let none = cstr(ctx, STR + 0x200, "WineTestNoSuchClass");
+        set_last_error(DEADBEEF);
+        assert_eq!(GetClassInfoA(ctx, 0, none, out), 0);
+        assert_eq!(last_error(), ERROR_CLASS_DOES_NOT_EXIST);
+        set_last_error(DEADBEEF);
+        assert_eq!(GetClassInfoA(ctx, 0, name, 0), 0);
+        assert_eq!(last_error(), 998); // ERROR_NOACCESS
+    });
+}

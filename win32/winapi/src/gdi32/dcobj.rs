@@ -85,6 +85,19 @@ pub fn CreateDCW(
     create_dc(ctx, driver, device)
 }
 
+/// Wine: dlls/gdi32/objects.c GdiSetBatchLimit (1, the old limit: GDI calls aren't batched).
+#[win32_derive::dllexport]
+pub fn GdiSetBatchLimit(_ctx: &mut Context, dw: u32) -> u32 {
+    let _ = dw;
+    1
+}
+
+/// Wine: dlls/gdi32/objects.c GdiGetBatchLimit (1).
+#[win32_derive::dllexport]
+pub fn GdiGetBatchLimit(_ctx: &mut Context) -> u32 {
+    1
+}
+
 /// Wine: dlls/gdi32/dc.c GdiFlush (NtGdiFlush: TRUE; nothing is batched here either).
 #[win32_derive::dllexport]
 pub fn GdiFlush(_ctx: &mut Context) -> bool {
@@ -129,5 +142,8 @@ mod tests {
         let mem = gdi32::CreateCompatibleDC(ctx, HDC::null());
         assert_eq!(GetObjectType(ctx, mem), OBJ_MEMDC);
         assert!(GdiFlush(ctx));
+        // Wine's GdiSetBatchLimit/GdiGetBatchLimit: 1 (objects.c).
+        assert_eq!(GdiSetBatchLimit(ctx, 20), 1);
+        assert_eq!(GdiGetBatchLimit(ctx), 1);
     }
 }

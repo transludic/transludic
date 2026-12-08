@@ -79,11 +79,6 @@ pub fn FlashWindowEx(_ctx: &mut Context, _a0: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn GetClassInfoA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetClassInfoA", 0x0u32, a0, a1, a2)
-}
-
-#[win32_derive::dllexport]
 pub fn GetClassNameA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("user32!GetClassNameA", 0x0u32, a0, a1, a2)
 }
