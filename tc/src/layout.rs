@@ -180,29 +180,34 @@ impl Layer {
     }
 }
 
-/// The winapi module that provides an import-table DLL name (a stem, e.g. "kernel32"): its
-/// own, except for DLLs that are another build of a winapi module (SDL2's 64-bit Windows
-/// build is SDL264.dll).
 /// The Rust name of the builtin for export `func`: the name itself, or for a name that isn't an
 /// identifier (a decorated stdcall export, `_X3DAudioCalculate@20`, as x3daudio1_1.spec exports
 /// it on i386) each other character as `_` (`_X3DAudioCalculate_20`), the name winapi's function
 /// has and tools/winapi_have.py lists. `ordinal<N>` and `Interface::Method` are left alone.
 pub fn rust_name(func: &str) -> std::borrow::Cow<'_, str> {
-    if func.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
+    if func
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+    {
         return func.into();
     }
     func.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == ':' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == ':' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect::<String>()
         .into()
 }
 
+/// The winapi module that provides an import-table DLL name (a stem, e.g. "kernel32"): its
+/// own, except for DLLs another winapi module serves (winapi::DLL_ALIASES: SDL2's 64-bit
+/// Windows build SDL264.dll, D3DX 9 versions bound to d3dx9_27).
 pub fn winapi_dll(stem: &str) -> String {
-    match stem {
-        "sdl264" => "sdl2",
-        s => s,
-    }
-    .to_string()
+    winapi::winapi_dll(stem).to_string()
 }
 
 /// A module line's host file and Windows path. Either may hold spaces (a catalog game installed
@@ -673,6 +678,41 @@ mod tests {
         assert_eq!(split_module_line("a.exe"), None);
     }
 
+    /// Import names bind to the module winapi::DLL_ALIASES names (d3dx9_30 to d3dx9_27, SDL264
+    /// to sdl2); every other DLL, d3dx9_27 itself and versions not listed keep their own name.
+    /// A layout file names a DLL as winapi does, so an alias there is refused.
+    #[test]
+    fn dll_aliases() {
+        assert_eq!(winapi_dll("d3dx9_30"), "d3dx9_27");
+        assert_eq!(winapi_dll(&stem("D3DX9_30.dll")), "d3dx9_27");
+        assert_eq!(winapi_dll("sdl264"), "sdl2");
+        for own in ["d3dx9_27", "d3dx9_29", "d3dx9_41", "kernel32", "sdl2", ""] {
+            assert_eq!(winapi_dll(own), own);
+        }
+        for (from, to) in winapi::DLL_ALIASES {
+            assert_ne!(from, to);
+            assert_eq!(winapi_dll(to), *to, "{to} is itself aliased");
+        }
+        let mut layer = Layer::default();
+        assert!(
+            layer
+                .parse(
+                    "t",
+                    "module d3dx9_30 l::d3dx\nstatic d3dx9_30 D3DXCreateEffect"
+                )
+                .is_err()
+        );
+        let mut layer = Layer::default();
+        assert!(
+            layer
+                .parse(
+                    "t",
+                    "module d3dx9_27 l::d3dx\nstatic d3dx9_27 D3DXCreateEffect"
+                )
+                .is_ok()
+        );
+    }
+
     /// Only implemented builtins are GetProcAddress exports; every DLL with a builtin is
     /// registered as loaded, including one whose imports are all unimplemented.
     #[test]
@@ -715,11 +755,14 @@ mod tests {
         assert_eq!(rust_name("GetModuleHandleA"), "GetModuleHandleA");
         assert_eq!(rust_name("IFoo::Bar"), "IFoo::Bar");
         assert_eq!(rust_name("ordinal2"), "ordinal2");
-        let builtins = [("x3daudio1_1", "_X3DAudioCalculate@20"), ("x3daudio1_1", "_Other@4")]
-            .iter()
-            .enumerate()
-            .map(|(i, (d, f))| ((d.to_string(), f.to_string()), BUILTIN_BASE + i as u32))
-            .collect();
+        let builtins = [
+            ("x3daudio1_1", "_X3DAudioCalculate@20"),
+            ("x3daudio1_1", "_Other@4"),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, (d, f))| ((d.to_string(), f.to_string()), BUILTIN_BASE + i as u32))
+        .collect();
         let layout = Layout {
             modules: vec![],
             bits: 32,

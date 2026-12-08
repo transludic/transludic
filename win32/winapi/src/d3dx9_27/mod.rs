@@ -14,9 +14,9 @@ mod dxt;
 mod effect;
 pub mod fx;
 mod math;
-mod pixel;
 #[cfg(test)]
 mod math_tests;
+mod pixel;
 pub mod preshader;
 mod store;
 mod surface;
