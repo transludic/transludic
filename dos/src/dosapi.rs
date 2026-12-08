@@ -274,10 +274,10 @@ pub fn load_overlay(ctx: &mut Context) {
     let params = runtime::SegOfs::new(ctx.cpu.regs.es, ctx.cpu.regs.get_bx()).abs();
     let seg = ctx.memory.read::<u16>(params);
     let relo = ctx.memory.read::<u16>(params + 2);
-    let host = flat::state().files.host_path(&name);
-    let buf = match host::fs::read(&host) {
-        Ok(b) if !host::fs::is_dir(&host) => b,
-        _ => {
+    let found = flat::state().files.read_whole(&name);
+    let buf = match found {
+        Some(b) => b,
+        None => {
             log::warn!("dos: load overlay {name:?}: not found");
             return fail(ctx, 2);
         }
@@ -368,13 +368,14 @@ pub fn get_dta(ctx: &mut Context) {
 }
 
 /// Terminate and stay resident (RBIL INT 21/AH=31h): AL the return code, DX the paragraphs to
-/// keep. There is no command shell to return to and nothing runs afterwards: the program ends
-/// with AL, as 4Ch (logged).
-pub fn tsr(ctx: &mut Context) -> ! {
-    let code = ctx.cpu.regs.get_al();
+/// keep. The program's run ends (`start` returns) with its memory as it is, so whoever
+/// embeds it can call into what stayed resident (sbaitso's SBTALKER); nothing else runs after
+/// it. (DOS would return to its parent through vector 22h; there is no parent here.)
+pub fn tsr(ctx: &mut Context) -> runtime::Cont {
     flat::info_once(format!(
-        "int 21h 31h: terminate and stay resident ({:#x} paragraphs): nothing runs after it, the program ends",
+        "int 21h 31h: terminate and stay resident (code {}, {:#x} paragraphs): the run ends, memory kept",
+        ctx.cpu.regs.get_al(),
         ctx.cpu.regs.get_dx()
     ));
-    flat::exit(code)
+    crate::exit(ctx)
 }

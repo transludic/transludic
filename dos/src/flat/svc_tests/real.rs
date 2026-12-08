@@ -313,8 +313,10 @@ fn real_int21_48_49_4a_memory() {
     });
 }
 
-/// 4Ch terminate (RBIL INT 21/AH=4Ch): the program ends with code AL; 31h terminate and stay
-/// resident ends it too (nothing runs after it), with AL; int 20h with 0.
+/// 4Ch terminate (RBIL INT 21/AH=4Ch): the program ends with code AL; int 20h with 0. 31h
+/// terminate and stay resident (RBIL INT 21/AH=31h) ends the run, not the process: the
+/// continuation is the run loop's end and the layer says it exited, memory kept (sbaitso calls
+/// into what stayed resident).
 #[test]
 fn real_int21_4c_31_int20_exit() {
     run(|| {
@@ -328,12 +330,14 @@ fn real_int21_4c_31_int20_exit() {
         );
         c.cpu.regs.set_ax(0x3107);
         c.cpu.regs.set_dx(0x100);
-        assert_eq!(
-            exit_code_of(|| {
-                let _ = crate::service(&mut c, 0x21);
-            }),
-            7
+        c.memory.write::<u8>(0x20000, 0x5a);
+        assert!(crate::service(&mut c, 0x21).is_some(), "the run ends");
+        assert!(
+            crate::state()
+                .exited
+                .load(std::sync::atomic::Ordering::Relaxed)
         );
+        assert_eq!(c.memory.read::<u8>(0x20000), 0x5a, "memory kept");
         assert_eq!(
             exit_code_of(|| {
                 let _ = crate::service(&mut c, 0x20);
@@ -830,5 +834,58 @@ fn real_ports_shared_machine() {
         assert_eq!(crate::in_(&mut c, 0x201), 0xff);
         assert_eq!(crate::in_(&mut c, 0x2a0), 0xff);
         crate::out(&mut c, 0x2a0, 0x12);
+    });
+}
+
+/// Files supplied by the embedding program (crate::set_read_file, sbaitso's BLASTER.DRV) are
+/// all the files there are, read-only: 3Dh opens one (3Fh reads it, 42h seeks), a name it
+/// doesn't supply is 02h, opening one for writing or creating one 05h; 4B03h loads from them.
+#[test]
+fn real_supplied_files() {
+    run(|| {
+        let mut c = real("supplied", &[("HOST.TXT", b"host")]);
+        crate::set_read_file(|name| match name {
+            "BLASTER.DRV" => Some(b"drv!".to_vec()),
+            _ => None,
+        });
+        name(&mut c, "BLASTER.DRV");
+        call(&mut c, 0x3d00);
+        assert!(!cf(&c));
+        let h = ax(&c);
+        c.cpu.regs.set_bx(h);
+        c.cpu.regs.set_cx(0);
+        c.cpu.regs.set_dx(0);
+        call(&mut c, 0x4202);
+        assert_eq!(ax(&c), 4, "its size");
+        c.cpu.regs.set_bx(h);
+        c.cpu.regs.set_dx(0);
+        call(&mut c, 0x4200);
+        c.cpu.regs.set_bx(h);
+        c.cpu.regs.set_cx(10);
+        c.cpu.regs.ds = 0x3000;
+        c.cpu.regs.set_dx(0);
+        call(&mut c, 0x3f00);
+        assert_eq!(ax(&c), 4);
+        assert_eq!(&c.memory.bytes[0x30000..0x30004], b"drv!");
+        c.cpu.regs.set_bx(h);
+        c.cpu.regs.set_cx(1);
+        call(&mut c, 0x4000);
+        assert!(cf(&c), "read-only");
+        name(&mut c, "HOST.TXT");
+        call(&mut c, 0x3d00);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 2, "only the supplied files");
+        name(&mut c, "BLASTER.DRV");
+        call(&mut c, 0x3d02);
+        assert_eq!((cf(&c), ax(&c)), (true, 5));
+        call(&mut c, 0x3c00);
+        assert_eq!((cf(&c), ax(&c)), (true, 5));
+        c.memory.write::<u16>(0x31000, 0x4000);
+        c.memory.write::<u16>(0x31002, 0);
+        c.cpu.regs.es = 0x3100;
+        c.cpu.regs.set_bx(0);
+        call(&mut c, 0x4b03);
+        assert!(!cf(&c));
+        assert_eq!(&c.memory.bytes[0x40000..0x40004], b"drv!");
     });
 }

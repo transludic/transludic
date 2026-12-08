@@ -394,6 +394,8 @@ pub fn service(ctx: &mut Context, n: u8) -> Option<Cont> {
     services::note_int(n, ctx.cpu.regs.get_ax());
     with_16bit_regs(ctx, |ctx| {
         match n {
+            // Terminate and stay resident: the run ends here (dosapi::tsr).
+            0x21 if ctx.cpu.regs.get_ah() == 0x31 => return Some(dosapi::tsr(ctx)),
             0x10 => {
                 let real = real_bases(ctx);
                 flat::bios::int10_real(ctx, Some(&real));
@@ -440,8 +442,14 @@ pub fn service(ctx: &mut Context, n: u8) -> Option<Cont> {
                 ctx.cpu.regs.get_ax()
             )),
         }
-    });
-    None
+        None
+    })
+}
+
+/// Supply the program's files (by DOS name) instead of the host's directory: they are then
+/// all the files there are, read-only (flat::files::Files::provider).
+pub fn set_read_file(f: impl FnMut(&str) -> Option<Vec<u8>> + 'static) {
+    flat::state().files.provider = Some(Box::new(f));
 }
 
 /// IN — Input From Port: the shared machine's ports (flat/hw.rs), absent ones reading FFh.

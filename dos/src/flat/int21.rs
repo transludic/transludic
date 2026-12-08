@@ -175,8 +175,6 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             _ => ctx.cpu.regs.set_al(0xff),
         },
         0x35 if ctx.cpu.real_mode => crate::dosapi::get_vector(ctx),
-        // Terminate and stay resident, in a real-mode program.
-        0x31 if ctx.cpu.real_mode => crate::dosapi::tsr(ctx),
         // The InDOS flag's address, in a real-mode program (DOS/4GW doesn't extend 34h).
         0x34 if ctx.cpu.real_mode => crate::dosapi::indos(ctx),
         // Get interrupt vector al -> es:ebx.
