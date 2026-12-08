@@ -75,6 +75,12 @@ pub fn CreateDIBSection(
     if usage != 0 {
         log::warn!("CreateDIBSection: palette usage {usage}");
     }
+    // Wine: dlls/win32u/dib.c bitmapinfoheader_from_user_bitmapinfo: a header that is neither a
+    // BITMAPCOREHEADER nor at least a BITMAPINFOHEADER is refused (NULL).
+    let size = ctx.memory.read::<u32>(pbmi.addr);
+    if size != 12 && size < 40 {
+        return HBITMAP::null();
+    }
     let (mut bitmap, _) = Bitmap::parse(&ctx.memory[pbmi.addr..]);
     let size = bitmap.stride() * bitmap.height;
     let pixels = kernel32::lock()
@@ -82,6 +88,7 @@ pub fn CreateDIBSection(
         .alloc(&mut ctx.memory, size.max(4));
     ctx.memory[pixels..][..size as usize].fill(0);
     bitmap.pixels = pixels;
+    bitmap.dib = true;
     log::info!("CreateDIBSection: {bitmap:?}");
     if ppvBits.addr != 0 {
         ctx.memory.write::<u32>(ppvBits.addr, pixels);

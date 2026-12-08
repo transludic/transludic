@@ -271,6 +271,8 @@ pub fn EnumSystemLocalesW(_ctx: &mut Context, lpLocaleEnumProc: u32, dwFlags: u3
 
 // --- modules ---------------------------------------------------------------------------------
 
+/// LoadLibraryW; the flags (LOAD_LIBRARY_AS_DATAFILE, the search-path ones) aren't honoured.
+// Wine: dlls/kernelbase/loader.c LoadLibraryExW
 #[win32_derive::dllexport]
 pub fn LoadLibraryExW(
     ctx: &mut Context,
@@ -278,7 +280,31 @@ pub fn LoadLibraryExW(
     hFile: u32,
     dwFlags: u32,
 ) -> kernel32::HMODULE {
+    if dwFlags != 0 {
+        crate::faked::faked!(
+            "kernel32",
+            "LoadLibraryEx flags (as data file, search paths): loaded as LoadLibrary"
+        );
+    }
     kernel32::LoadLibraryW(ctx, lpLibFileName)
+}
+
+/// LoadLibraryA; the flags aren't honoured, as LoadLibraryExW.
+// Wine: dlls/kernelbase/loader.c LoadLibraryExA
+#[win32_derive::dllexport]
+pub fn LoadLibraryExA(
+    ctx: &mut Context,
+    lpLibFileName: Ptr<u8>,
+    hFile: u32,
+    dwFlags: u32,
+) -> kernel32::HMODULE {
+    if dwFlags != 0 {
+        crate::faked::faked!(
+            "kernel32",
+            "LoadLibraryEx flags (as data file, search paths): loaded as LoadLibrary"
+        );
+    }
+    kernel32::LoadLibraryA(ctx, lpLibFileName)
 }
 
 /// GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) names a module by an address in it: the exe's.

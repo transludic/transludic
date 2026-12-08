@@ -722,3 +722,95 @@ fn buffer_query_3d_interfaces() {
         },
     );
 }
+
+/// IDirectSoundBuffer (DirectSound 7) Initialize, Restore and Stop, as Wine's buffer.c: a
+/// created buffer is initialized already (DSERR_ALREADYINITIALIZED), Restore is DS_OK (nothing
+/// is ever lost), and Stop ends play (GetStatus: not playing) and keeps the play cursor, so a
+/// second Stop is DS_OK and a Play resumes from there.
+#[test]
+fn buffer_initialize_restore_stop() {
+    in_own_process(
+        concat!(module_path!(), "::buffer_initialize_restore_stop"),
+        buffer_initialize_restore_stop_body,
+    );
+}
+
+fn buffer_initialize_restore_stop_body() {
+    let mut ctx = context();
+    init();
+    let this = 0x7000_0101;
+    let (status_at, play_at, write_at) = (0x2000, 0x2100, 0x2104);
+    lock().buffers.insert(this, buffer(4096, 2, 16));
+    assert_eq!(
+        IDirectSoundBuffer::Initialize(&mut ctx, this, 0, 0),
+        DSERR_ALREADYINITIALIZED
+    );
+    assert_eq!(IDirectSoundBuffer::Restore(&mut ctx, this), DS_OK);
+    assert_eq!(IDirectSoundBuffer::Play(&mut ctx, this, 0, 0, 1), DS_OK);
+    assert_eq!(
+        IDirectSoundBuffer::GetStatus(&mut ctx, this, status_at),
+        DS_OK
+    );
+    assert_eq!(ctx.memory.read::<u32>(status_at) & 1, 1); // DSBSTATUS_PLAYING
+    lock().buffers.get_mut(&this).unwrap().cursor = 100.0;
+    assert_eq!(IDirectSoundBuffer::Stop(&mut ctx, this), DS_OK);
+    assert_eq!(
+        IDirectSoundBuffer::GetStatus(&mut ctx, this, status_at),
+        DS_OK
+    );
+    assert_eq!(ctx.memory.read::<u32>(status_at) & 1, 0);
+    assert_eq!(IDirectSoundBuffer::Stop(&mut ctx, this), DS_OK);
+    assert_eq!(
+        IDirectSoundBuffer::GetCurrentPosition(&mut ctx, this, play_at, write_at),
+        DS_OK
+    );
+    assert_eq!(ctx.memory.read::<u32>(play_at), 400); // 100 frames of 4 bytes
+    lock().buffers.remove(&this);
+}
+
+/// Volume, pan and frequency need their DSBCAPS_CTRL* flag (DSERR_CONTROLUNAVAIL), values out
+/// of range are DSERR_INVALIDPARAM, and a position at or past the end is E_INVALIDARG, as
+/// Wine's buffer.c (dsound.c 949-966 and ds3d8.c 722-725 check them).
+#[test]
+fn buffer_controls_as_wine() {
+    in_own_process(
+        concat!(module_path!(), "::buffer_controls_as_wine"),
+        buffer_controls_as_wine_body,
+    );
+}
+
+fn buffer_controls_as_wine_body() {
+    let mut ctx = context();
+    init();
+    let (plain, ctrl, out) = (0x7000_0201, 0x7000_0202, 0x2000);
+    lock().buffers.insert(plain, buffer(4096, 2, 16));
+    let mut b = buffer(4096, 2, 16);
+    b.caps_flags =
+        DSBCAPS_FLAGS::CTRLVOLUME | DSBCAPS_FLAGS::CTRLPAN | DSBCAPS_FLAGS::CTRLFREQUENCY;
+    lock().buffers.insert(ctrl, b);
+    use IDirectSoundBuffer as B;
+    assert_eq!(B::GetPan(&mut ctx, plain, out), DSERR_CONTROLUNAVAIL);
+    assert_eq!(B::SetPan(&mut ctx, plain, 0), DSERR_CONTROLUNAVAIL);
+    assert_eq!(B::SetPan(&mut ctx, plain, 20000), DSERR_INVALIDPARAM);
+    assert_eq!(B::GetVolume(&mut ctx, plain, out), DSERR_CONTROLUNAVAIL);
+    assert_eq!(B::SetVolume(&mut ctx, plain, 0), DSERR_CONTROLUNAVAIL);
+    assert_eq!(
+        B::SetFrequency(&mut ctx, plain, 22050),
+        DSERR_CONTROLUNAVAIL
+    );
+    assert_eq!(B::SetPan(&mut ctx, ctrl, -500), DS_OK);
+    assert_eq!(B::GetPan(&mut ctx, ctrl, out), DS_OK);
+    assert_eq!(ctx.memory.read::<i32>(out), -500);
+    assert_eq!(B::SetVolume(&mut ctx, ctrl, 1), DSERR_INVALIDPARAM);
+    assert_eq!(B::SetVolume(&mut ctx, ctrl, -10001), DSERR_INVALIDPARAM);
+    assert_eq!(B::SetVolume(&mut ctx, ctrl, -300), DS_OK);
+    assert_eq!(B::GetVolume(&mut ctx, ctrl, 0), DSERR_INVALIDPARAM);
+    assert_eq!(B::SetFrequency(&mut ctx, ctrl, 11025), DS_OK);
+    assert_eq!(
+        B::SetCurrentPosition(&mut ctx, ctrl, 4096),
+        DSERR_INVALIDPARAM
+    );
+    assert_eq!(B::SetCurrentPosition(&mut ctx, ctrl, 4095), DS_OK);
+    lock().buffers.remove(&plain);
+    lock().buffers.remove(&ctrl);
+}

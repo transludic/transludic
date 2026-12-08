@@ -92,6 +92,8 @@ pub struct Bitmap {
     pub bgrx: bool,
     /// 16-bit pixels' red, green and blue masks: BI_BITFIELDS's, else 5-5-5 (BI_RGB).
     pub masks: [u32; 3],
+    /// A DIB section (CreateDIBSection): GetObject describes it as a DIBSECTION, with its bits.
+    pub dib: bool,
 }
 
 /// BI_RGB's 16-bit layout. Wine: dlls/win32u/dibdrv/dc.c bit_fields_555
@@ -148,6 +150,7 @@ impl Bitmap {
             pixels,
             bgrx: false,
             masks: MASKS_555,
+            dib: false,
         }
     }
 
@@ -195,11 +198,13 @@ impl Bitmap {
                 bitmap.masks = masks;
                 (bitmap, pixels)
             }
-            // BITMAPV4HEADER (108) / BITMAPV5HEADER (124): a BITMAPINFOHEADER followed by
-            // color masks and colorspace/gamma fields. We read the core and skip the extras,
-            // the masks included (they are part of these headers); the palette (if any) and
-            // pixels follow the full header.
-            108 | 124 => {
+            // BITMAPV4HEADER (108) / BITMAPV5HEADER (124), and any other header longer than a
+            // BITMAPINFOHEADER (Wine: dlls/win32u/dib.c bitmapinfoheader_from_user_bitmapinfo
+            // takes every biSize >= sizeof(BITMAPINFOHEADER): V2's 52, V3's 56...): a
+            // BITMAPINFOHEADER followed by color masks and colorspace/gamma fields. We read the
+            // core and skip the extras, the masks included (they are part of these headers); the
+            // palette (if any) and pixels follow the full header.
+            n if n > 40 => {
                 let (header, _) = BITMAPINFOHEADER::read_from_prefix(buf).unwrap();
                 let rest = &buf[header_size as usize..];
                 let (mut bitmap, pixels) = Self::parseBMPv3(&header, rest);
@@ -235,6 +240,7 @@ impl Bitmap {
             pixels: 0,
             bgrx: true,
             masks: MASKS_555,
+            dib: false,
         };
         (bitmap, pixels)
     }
@@ -244,7 +250,11 @@ impl Bitmap {
         match header.biCompression {
             c if c == BI::RGB as u32 => {}
             3 => {} // BI_BITFIELDS: the caller skipped the masks
-            c => todo!("compression {c:?}"),
+            // BI_RLE8, BI_RLE4, BI_JPEG, BI_PNG: not decoded; the bits are taken as BI_RGB's.
+            _ => crate::faked::faked!(
+                "gdi32",
+                "a compressed DIB (RLE, JPEG, PNG): its bits are read as uncompressed"
+            ),
         }
         let palette_len = if header.biClrUsed > 0 {
             header.biClrUsed as usize
@@ -271,6 +281,7 @@ impl Bitmap {
             pixels: 0,
             bgrx: true,
             masks: MASKS_555,
+            dib: false,
         };
         (bitmap, pixels)
     }

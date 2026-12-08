@@ -5,7 +5,6 @@ use crate::{
     dllexport::win32flags,
     heap::Heap,
     kernel32::{self, HANDLE, lock},
-    stub,
 };
 
 win32flags! {
@@ -17,7 +16,9 @@ win32flags! {
     }
 }
 
+const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// An allocation from `heap` failed (it is full and the guest memory has no room for another
 /// segment): HeapAlloc/HeapReAlloc return NULL, as on Windows, and the program may cope. Before
@@ -59,10 +60,16 @@ fn heap_alloc(heap: &Heap, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: 
     addr
 }
 
+// Wine: dlls/ntdll/heap.c RtlAllocateHeap. A handle that isn't a heap: NULL with
+// ERROR_INVALID_HANDLE (Windows and Wine read through it and crash).
 #[win32_derive::dllexport]
 pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
     let state = kernel32::lock();
-    heap_alloc(state.heap(hHeap), &mut ctx.memory, dwFlags, dwBytes)
+    let Some(heap) = state.heap(hHeap) else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    heap_alloc(heap, &mut ctx.memory, dwFlags, dwBytes)
 }
 
 #[win32_derive::dllexport]
@@ -82,9 +89,21 @@ pub fn HeapCreate(
     addr
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn HeapDestroy(_ctx: &mut Context, _hHeap: HANDLE) -> bool {
-    stub!(true) // success
+/// The heap's handle stops working; its memory isn't given back (a mapping stays reserved).
+// Wine: dlls/kernelbase/memory.c HeapDestroy, dlls/ntdll/heap.c RtlDestroyHeap: the process
+// heap can't be destroyed, nor a handle that isn't a heap (FALSE, ERROR_INVALID_HANDLE).
+#[win32_derive::dllexport]
+pub fn HeapDestroy(_ctx: &mut Context, hHeap: HANDLE) -> bool {
+    let mut state = kernel32::lock();
+    if state.heaps.remove(&hHeap).is_some() {
+        crate::faked::faked!(
+            "kernel32",
+            "HeapDestroy: the heap's memory stays reserved (not unmapped)"
+        );
+        return true;
+    }
+    kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    false
 }
 
 #[win32_derive::dllexport]
@@ -95,10 +114,14 @@ pub fn HeapSize(
     lpMem: Ptr<()>,
 ) -> u32 {
     if dwFlags != 0 {
-        log::warn!("HeapFree flags {dwFlags:x}");
+        log::warn!("HeapSize flags {dwFlags:x}");
     }
+    // Wine: dlls/ntdll/heap.c RtlSizeHeap (not a heap: ~0, ERROR_INVALID_PARAMETER)
     let state = kernel32::lock();
-    let heap = state.heap(hHeap);
+    let Some(heap) = state.heap(hHeap) else {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return u32::MAX;
+    };
     heap.size(&mut ctx.memory, lpMem.addr)
 }
 
@@ -112,8 +135,16 @@ pub fn HeapFree(
     if dwFlags != 0 {
         log::warn!("HeapFree flags {dwFlags:x}");
     }
+    // Wine: dlls/ntdll/heap.c RtlFreeHeap: NULL is freed (TRUE) whatever the handle; a
+    // handle that isn't a heap is FALSE, ERROR_INVALID_PARAMETER.
+    if lpMem.addr == 0 {
+        return true;
+    }
     let state = kernel32::lock();
-    let heap = state.heap(hHeap);
+    let Some(heap) = state.heap(hHeap) else {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
     heap.free(&mut ctx.memory, lpMem.addr);
     true
 }
@@ -159,25 +190,27 @@ pub fn HeapReAlloc(
     lpMem: Ptr<()>,
     dwBytes: u32,
 ) -> u32 {
+    // Wine: dlls/ntdll/heap.c RtlReAllocateHeap: NULL gives NULL; a handle that isn't a heap,
+    // NULL with ERROR_INVALID_HANDLE.
+    if lpMem.addr == 0 {
+        return 0;
+    }
     let state = kernel32::lock();
-    heap_realloc(
-        state.heap(hHeap),
-        &mut ctx.memory,
-        dwFlags,
-        lpMem.addr,
-        dwBytes,
-    )
+    let Some(heap) = state.heap(hHeap) else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    heap_realloc(heap, &mut ctx.memory, dwFlags, lpMem.addr, dwBytes)
 }
 
 impl kernel32::State {
     /// The heap behind a heap handle: one from HeapCreate, or the process heap.
-    pub fn heap(&self, hHeap: HANDLE) -> &Heap {
+    /// None for a handle that is neither.
+    pub fn heap(&self, hHeap: HANDLE) -> Option<&Heap> {
         if hHeap == self.process_heap.addr {
-            return &self.process_heap;
+            return Some(&self.process_heap);
         }
-        self.heaps
-            .get(&hHeap)
-            .unwrap_or_else(|| panic!("unknown heap handle {hHeap:#x}"))
+        self.heaps.get(&hHeap)
     }
 }
 
@@ -352,5 +385,44 @@ mod tests {
         heap.free(&mut mem, a);
         heap.free(&mut mem, b);
         heap.free(&mut mem, fence);
+    }
+}
+
+#[cfg(test)]
+mod invalid_handle_tests {
+    use super::*;
+    use crate::{kernel32, test_util::context};
+
+    /// Wine's heap.c border cases: NULL frees under any handle, NULL reallocs to NULL, and a
+    /// handle that isn't a heap fails (it panicked).
+    #[test]
+    fn heap_functions_refuse_unknown_handles() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::heap_functions_refuse_unknown_handles"),
+            body,
+        );
+    }
+
+    fn body() {
+        let mut ctx = context();
+        kernel32::init_state(0, 0..0);
+        kernel32::lock().process_heap = Heap::new(0x9000, 0x2000);
+        let bad: HANDLE = 0x7ff0_0000;
+        assert!(HeapFree(&mut ctx, 0, 0, Ptr::new(0)));
+        assert_eq!(
+            HeapReAlloc(&mut ctx, bad, HEAP_FLAGS::empty(), Ptr::new(0), 1),
+            0
+        );
+        assert!(!HeapFree(&mut ctx, bad, 0, Ptr::new(0x1000)));
+        assert_eq!(kernel32::last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(HeapAlloc(&mut ctx, bad, HEAP_FLAGS::empty(), 16), 0);
+        assert_eq!(kernel32::last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(
+            HeapReAlloc(&mut ctx, bad, HEAP_FLAGS::empty(), Ptr::new(0x1000), 1),
+            0
+        );
+        assert_eq!(HeapSize(&mut ctx, bad, 0, Ptr::new(0x1000)), u32::MAX);
+        assert!(!HeapDestroy(&mut ctx, bad));
+        assert_eq!(kernel32::last_error(), ERROR_INVALID_HANDLE);
     }
 }

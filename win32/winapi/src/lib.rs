@@ -251,6 +251,7 @@ include!(concat!(env!("OUT_DIR"), "/extern_builtins.rs"));
 /// for the differential test (ucdiff.rs); one relaxed load when off.
 #[inline(always)]
 pub fn ucsnap(ctx: &mut runtime::Context, return_addr: u32) {
+    kernel32::flush_last_error(ctx);
     #[cfg(target_os = "linux")]
     if ucdiff::SNAP_ON.load(std::sync::atomic::Ordering::Relaxed) {
         ucdiff::snap(ctx, return_addr);
