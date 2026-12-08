@@ -4116,6 +4116,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT PaletteNumber; PALETTEENTRY* pEntries)
+    // Wine: dlls/d3d9/device.c d3d9_device_GetPaletteEntries (a FIXME stub: D3DERR_INVALIDCALL)
     #[win32_derive::dllexport]
     pub fn GetPaletteEntries(
         _ctx: &mut Context,
@@ -4131,7 +4132,11 @@ pub mod IDirect3DDevice9 {
                 _pEntries
             );
         }
-        E_NOTIMPL
+        crate::faked::faked!(
+            "d3d9",
+            "GetPaletteEntries: D3DERR_INVALIDCALL, unimplemented (as Wine)"
+        );
+        D3DERR_INVALIDCALL
     }
 
     /// HRESULT (UINT PaletteNumber)
@@ -4147,6 +4152,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT *PaletteNumber)
+    // Wine: dlls/d3d9/device.c d3d9_device_GetCurrentTexturePalette (a FIXME stub: D3DERR_INVALIDCALL)
     #[win32_derive::dllexport]
     pub fn GetCurrentTexturePalette(_ctx: &mut Context, _this: u32, _PaletteNumber: u32) -> u32 {
         note("IDirect3DDevice9::GetCurrentTexturePalette");
@@ -4156,7 +4162,11 @@ pub mod IDirect3DDevice9 {
                 _PaletteNumber
             );
         }
-        E_NOTIMPL
+        crate::faked::faked!(
+            "d3d9",
+            "GetCurrentTexturePalette: D3DERR_INVALIDCALL, unimplemented (as Wine)"
+        );
+        D3DERR_INVALIDCALL
     }
 
     /// HRESULT (const RECT *rect)
@@ -5137,13 +5147,18 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT Handle)
+    // Wine: dlls/d3d9/device.c d3d9_device_DeletePatch (a FIXME stub: D3DERR_INVALIDCALL)
     #[win32_derive::dllexport]
     pub fn DeletePatch(_ctx: &mut Context, _this: u32, _Handle: u32) -> u32 {
         note("IDirect3DDevice9::DeletePatch");
         if super::tracing() {
             log::info!("trace IDirect3DDevice9::DeletePatch Handle={:#x}", _Handle);
         }
-        S_OK
+        crate::faked::faked!(
+            "d3d9",
+            "DeletePatch: D3DERR_INVALIDCALL, unimplemented (as Wine)"
+        );
+        D3DERR_INVALIDCALL
     }
 
     /// HRESULT (D3DQUERYTYPE Type; IDirect3DQuery9** ppQuery)

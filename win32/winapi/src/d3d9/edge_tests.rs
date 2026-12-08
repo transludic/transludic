@@ -713,3 +713,22 @@ fn private_data() {
         assert_eq!(ctx.memory.read::<[u32; 4]>(data), [1, 2, 3, 4]);
     });
 }
+
+/// Methods Wine leaves as FIXME stubs answer as Wine's do (dlls/d3d9/device.c): patches and
+/// texture palettes are D3DERR_INVALIDCALL, not success or E_NOTIMPL.
+#[test]
+fn wine_fixme_stubs_answer_invalidcall() {
+    let mut ctx = context();
+    assert_eq!(
+        IDirect3DDevice9::DeletePatch(&mut ctx, 0, 1),
+        D3DERR_INVALIDCALL
+    );
+    assert_eq!(
+        IDirect3DDevice9::GetCurrentTexturePalette(&mut ctx, 0, 0x100),
+        D3DERR_INVALIDCALL
+    );
+    assert_eq!(
+        IDirect3DDevice9::GetPaletteEntries(&mut ctx, 0, 0, 0x100),
+        D3DERR_INVALIDCALL
+    );
+}
