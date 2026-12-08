@@ -23,6 +23,8 @@ mod math;
 mod math_tests;
 mod pixel;
 pub mod preshader;
+#[cfg(test)]
+mod sdk_version_tests;
 mod store;
 mod surface;
 #[cfg(test)]
