@@ -119,6 +119,7 @@ pub mod winmm;
 pub mod winspool;
 pub mod ws2_32;
 pub mod wsock32;
+pub mod x3daudio1_1;
 
 /// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
 /// instead of importing statically. The translator reserves a callable address
