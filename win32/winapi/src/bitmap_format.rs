@@ -195,11 +195,13 @@ impl Bitmap {
                 bitmap.masks = masks;
                 (bitmap, pixels)
             }
-            // BITMAPV4HEADER (108) / BITMAPV5HEADER (124): a BITMAPINFOHEADER followed by
-            // color masks and colorspace/gamma fields. We read the core and skip the extras,
-            // the masks included (they are part of these headers); the palette (if any) and
-            // pixels follow the full header.
-            108 | 124 => {
+            // BITMAPV4HEADER (108) / BITMAPV5HEADER (124), and any other header longer than a
+            // BITMAPINFOHEADER (Wine: dlls/win32u/dib.c bitmapinfoheader_from_user_bitmapinfo
+            // takes every biSize >= sizeof(BITMAPINFOHEADER): V2's 52, V3's 56...): a
+            // BITMAPINFOHEADER followed by color masks and colorspace/gamma fields. We read the
+            // core and skip the extras, the masks included (they are part of these headers); the
+            // palette (if any) and pixels follow the full header.
+            n if n > 40 => {
                 let (header, _) = BITMAPINFOHEADER::read_from_prefix(buf).unwrap();
                 let rest = &buf[header_size as usize..];
                 let (mut bitmap, pixels) = Self::parseBMPv3(&header, rest);

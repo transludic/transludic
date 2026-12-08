@@ -113,9 +113,20 @@ fn ascending(a: i32, b: i32) -> std::ops::RangeInclusive<i32> {
 #[win32_derive::dllexport]
 pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     let mut state = gdi32::lock();
-    let dc = state.dcs.get_mut(hdc).unwrap();
+    // Wine: dlls/gdi32/painting.c LineTo (an unknown DC: FALSE).
+    let Some(dc) = state.dcs.get_mut(hdc) else {
+        return false;
+    };
     let bitmap = dc.bitmap();
-    assert!(bitmap.is_simple());
+    if !bitmap.is_simple() {
+        // Only 32-bit top-down bitmaps are drawn into; the pen position still moves.
+        crate::faked::faked!(
+            "gdi32",
+            "LineTo into a bitmap that isn't 32-bit top-down: nothing drawn"
+        );
+        dc.pos = POINT { x, y };
+        return true;
+    }
 
     let color = match dc.rop2 {
         R2::COPYPEN => dc.pen.1.0,

@@ -13,6 +13,9 @@ pub struct Brush(pub COLORREF);
 #[derive(Debug, Clone)]
 pub struct Pen(pub COLORREF);
 
+// Wine: dlls/gdi32/objects.c CreatePen (a style outside PS_SOLID..PS_INSIDEFRAME is PS_SOLID),
+// dlls/win32u/pen.c NtGdiCreatePen (PS_NULL is the stock NULL_PEN). Any style and width make a
+// pen; LineTo draws every pen solid and one pixel wide (faked below).
 #[win32_derive::dllexport]
 pub fn CreatePen(
     _ctx: &mut Context,
@@ -20,8 +23,23 @@ pub fn CreatePen(
     cWidth: i32,
     color: COLORREF,
 ) -> HPEN {
-    assert_eq!(iStyle, 0); // PS_SOLID
-    assert_eq!(cWidth, 1);
+    const PS_NULL: u32 = 5;
+    const PS_INSIDEFRAME: u32 = 6;
+    let style = if iStyle as i32 > PS_INSIDEFRAME as i32 || (iStyle as i32) < 0 {
+        0
+    } else {
+        iStyle
+    };
+    if style == PS_NULL {
+        return GetStockObject(_ctx, Ok(GetStockObjectArg::NULL_PEN));
+    }
+    if style != 0 || cWidth > 1 {
+        crate::faked::faked!(
+            kind: "flag",
+            "gdi32",
+            "CreatePen style other than PS_SOLID, or wider than 1: drawn solid, 1 pixel wide"
+        );
+    }
     let pen = Pen(color);
     gdi32::lock().objects.add(Object::Pen(pen))
 }
@@ -134,9 +152,11 @@ pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         log::warn!("SelectObject: ignoring null select, likely from a prior stub");
         return HGDIOBJ::null();
     }
+    // Wine: dlls/gdi32/objects.c SelectObject: an unknown DC or object selects nothing (NULL).
     let state = &mut *gdi32::lock();
-    let dc = state.dcs.get_mut(hdc).unwrap();
-    let object = state.objects.get(h).unwrap();
+    let (Some(dc), Some(object)) = (state.dcs.get_mut(hdc), state.objects.get(h)) else {
+        return HGDIOBJ::null();
+    };
     match object {
         Object::Bitmap(bitmap) => {
             let prev = dc.bitmap.0;
