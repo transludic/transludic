@@ -5,6 +5,7 @@ use crate::{ABIReturn, FromABIParam, HANDLE, handle::Handles, locked_state::Lock
 mod bitmap;
 pub use bitmap::*;
 mod dc;
+pub mod font;
 pub use dc::*;
 mod extra;
 pub use extra::*;
