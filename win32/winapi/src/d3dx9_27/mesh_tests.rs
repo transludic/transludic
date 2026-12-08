@@ -1023,3 +1023,42 @@ fn mesh_methods() {
         assert_eq!(ID3DXMesh::Release(c, m), 0);
     });
 }
+
+/// test_compute_normals' box cases: a mesh without a normal is D3DERR_INVALIDCALL; with the
+/// box's adjacency, each corner's normal is the average of its three faces' (Wine's
+/// box_normals_adjacency).
+#[test]
+fn compute_normals_adjacency() {
+    in_own_process(
+        concat!(module_path!(), "::compute_normals_adjacency"),
+        || {
+            let mut ctx = setup();
+            let c = &mut ctx;
+            assert_eq!(D3DXCreateBox(c, DEV, 1.0, 1.0, 1.0, OUT, ADJ), S_OK);
+            let m = c.memory.read::<u32>(OUT);
+            let adj = ID3DXBuffer::GetBufferPointer(c, c.memory.read::<u32>(ADJ));
+            assert_eq!(
+                ID3DXMesh::CloneMeshFVF(c, m, D3DXMESH_MANAGED, D3DFVF_XYZ, DEV, OUT),
+                S_OK
+            );
+            let xyz = c.memory.read::<u32>(OUT);
+            assert_eq!(D3DXComputeNormals(c, xyz, 0), D3DERR_INVALIDCALL);
+            assert_eq!(ID3DXMesh::Release(c, xyz), 0);
+            assert_eq!(D3DXComputeNormals(c, m, adj), S_OK);
+            let k = 1.0 / 3f32.sqrt();
+            let want = compute_box(1.0, 1.0, 1.0);
+            assert_eq!(ID3DXMesh::LockVertexBuffer(c, m, 0, OUT), S_OK);
+            let vp = c.memory.read::<u32>(OUT);
+            for (i, (p, _)) in want.vertices.iter().enumerate() {
+                // The corner's direction: the signs of its position.
+                let n = p.map(|x| if x < 0.0 { -k } else { k });
+                let got: [f32; 3] = c
+                    .memory
+                    .read(vp.wrapping_add((i as u32).wrapping_mul(24).wrapping_add(12)));
+                assert!(close(got, n), "normal {i}: {got:?} {n:?}");
+            }
+            ID3DXMesh::UnlockVertexBuffer(c, m);
+            assert_eq!(ID3DXMesh::Release(c, m), 0);
+        },
+    );
+}
