@@ -320,6 +320,20 @@ fn read_w(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
         .collect()
 }
 
+/// A guest string of `len` bytes Windows would fault reading (unmapped): logged, and the caller
+/// fails instead of measuring or drawing nothing as if it were empty.
+fn unreadable_string(mem: &Memory, func: &str, addr: u32, len: usize) -> bool {
+    if len == 0 || guest::bytes(mem, addr, len).is_some() {
+        return false;
+    }
+    log::warn!("gdi32: {func}: string at {addr:#x} ({len} bytes) unreadable");
+    crate::faked::faked!(
+        "gdi32",
+        "GetTextExtentExPoint/ExtTextOut of an unreadable string (Windows faults): FALSE"
+    );
+    true
+}
+
 fn read_ints(mem: &Memory, addr: u32, count: usize) -> Vec<i32> {
     guest::bytes(mem, addr, count.saturating_mul(4))
         .unwrap_or_default()
@@ -794,6 +808,14 @@ pub fn GetTextExtentExPointW(
     if lpnFit != 0 {
         ctx.memory.write::<i32>(lpnFit, 0);
     }
+    if unreadable_string(
+        &ctx.memory,
+        "GetTextExtentExPointW",
+        lpszString,
+        (cchString as usize).saturating_mul(2),
+    ) {
+        return false;
+    }
     let text = read_w(&ctx.memory, lpszString, cchString as usize);
     text_extent(ctx, hdc, &text, false, nMaxExtent, lpnFit, lpnDx, lpSize)
 }
@@ -897,6 +919,14 @@ pub fn GetTextExtentExPointA(
     }
     if lpnFit != 0 {
         ctx.memory.write::<i32>(lpnFit, 0);
+    }
+    if unreadable_string(
+        &ctx.memory,
+        "GetTextExtentExPointA",
+        lpszString,
+        cchString as usize,
+    ) {
+        return false;
     }
     let text = read_a(&ctx.memory, lpszString, cchString as usize);
     text_extent(ctx, hdc, &text, false, nMaxExtent, lpnFit, lpnDx, lpSize)
@@ -1091,8 +1121,9 @@ pub fn GetGlyphOutlineW(
     enum Out {
         Error,
         Metrics(font::GlyphInfo),
-        /// A bitmap; a glyph without one (needed 0) is an error when there's a buffer.
-        Bitmap(font::GlyphInfo, Vec<u8>),
+        /// A bitmap's size and, when it was drawn, its bytes; a glyph without one (needed 0)
+        /// is an error when there's a buffer.
+        Bitmap(font::GlyphInfo, usize, Option<Vec<u8>>),
         /// Outline records; none (an empty glyph) is 0 bytes.
         Outline(font::GlyphInfo, Vec<u8>),
     }
@@ -1121,20 +1152,26 @@ pub fn GetGlyphOutlineW(
             }
             _ => return Out::Error,
         };
-        Out::Bitmap(info, r.glyph_bitmap(f, g, fmt))
+        // Wine: get_mono_glyph_bitmap / get_antialias_glyph_bitmap: the size first; no
+        // buffer returns it, an empty glyph or a short buffer fails, all before rendering.
+        let needed = font::glyph_bitmap_size(&info, fmt);
+        if pvBuffer == 0 || cjBuffer == 0 || needed == 0 || needed > cjBuffer as usize {
+            return Out::Bitmap(info, needed, None);
+        }
+        Out::Bitmap(info, needed, Some(r.glyph_bitmap(f, g, fmt)))
     });
     let (info, ret) = match out {
         None | Some(Out::Error) => return GDI_ERROR,
         Some(Out::Metrics(info)) => (info, 1),
-        Some(Out::Bitmap(info, bits)) => {
-            let needed = bits.len() as u32;
-            let ret = if pvBuffer == 0 || cjBuffer == 0 {
-                needed
-            } else if needed == 0 || needed > cjBuffer {
-                GDI_ERROR // an empty glyph, or too small a buffer
-            } else {
-                guest::write_bytes(&mut ctx.memory, pvBuffer, &bits);
-                needed
+        Some(Out::Bitmap(info, needed, bits)) => {
+            let needed = u32::try_from(needed).unwrap_or(u32::MAX);
+            let ret = match bits {
+                _ if pvBuffer == 0 || cjBuffer == 0 => needed,
+                Some(bits) => {
+                    guest::write_bytes(&mut ctx.memory, pvBuffer, &bits);
+                    needed
+                }
+                None => GDI_ERROR, // an empty glyph, or too small a buffer
             };
             (info, ret)
         }
@@ -1565,7 +1602,34 @@ fn character_placement(
         return 0;
     };
     let advances = f.advances(text);
-    let width = advances.iter().fold(0i32, |w, &a| w.saturating_add(a));
+    // Wine sizes the string (and each caret step) with GetTextExtentPoint32W, so the DC's
+    // character extra and justification count; lpDx is GetCharWidth32W's, without them.
+    let (extra, break_extra, break_rem) = gdi32::lock().dcs.get(hdc).map_or((0, 0, 0), |dc| {
+        (dc.char_extra, dc.break_extra, dc.break_rem)
+    });
+    let break_char = f.tm().break_char as u32;
+    let mut spaced = advances.clone();
+    justify(
+        &mut spaced,
+        |i| text.get(i).copied() == Some(break_char),
+        break_extra,
+        break_rem,
+    );
+    let width = spaced
+        .iter()
+        .fold(0i32, |w, &a| w.saturating_add(a).saturating_add(extra));
+    // One character's extent on its own: a break character gets the extra and, while there's
+    // a remainder, one pixel more (get_char_positions over a one-character string).
+    let one = |i: usize| -> i32 {
+        let mut a = [advances.get(i).copied().unwrap_or(0)];
+        justify(
+            &mut a,
+            |_| text.get(i).copied() == Some(break_char),
+            break_extra,
+            break_rem,
+        );
+        a.first().copied().unwrap_or(0).saturating_add(extra)
+    };
     let height = f.tm().height;
     let make_long = |cx: i32| (cx as u32 & 0xffff) | ((height as u32 & 0xffff) << 16);
     if results == 0 {
@@ -1643,7 +1707,7 @@ fn character_placement(
         for i in 0..n.saturating_sub(1) {
             pos = pos
                 .saturating_add(kern.get(i).copied().unwrap_or(0))
-                .saturating_add(advances.get(i).copied().unwrap_or(0));
+                .saturating_add(one(i));
             carets.push(pos);
         }
         write_ints(&mut ctx.memory, r.caret_pos, &carets);
@@ -2238,7 +2302,9 @@ impl<'a, 'm> Canvas<'a, 'm> {
         guest::write_bytes(self.mem, addr, &bytes);
     }
 
-    fn fill(&mut self, (l, t, r, b): (i32, i32, i32, i32), rgb: [u8; 3]) {
+    fn fill(&mut self, rect: (i32, i32, i32, i32), rgb: [u8; 3]) {
+        // Only the part inside the clip: a guest's huge rect is a few loop steps, not billions.
+        let (l, t, r, b) = intersect(rect, self.clip);
         for y in t..b {
             for x in l..r {
                 self.put(x, y, rgb, 255);
@@ -2393,6 +2459,8 @@ pub(crate) fn ext_text_out(
     drop(state);
 
     let mut canvas = Canvas::new(&bmp, &mut ctx.memory);
+    // Wine: win32u/font.c NtGdiExtTextOutW orders the rect (order_rect) before using it.
+    let rect = rect.map(|(l, t, r, b)| (l.min(r), t.min(b), l.max(r), t.max(b)));
     let rc = if let Some(rc) = rect.filter(|_| flags & (ETO_OPAQUE | ETO_CLIPPED) != 0) {
         if flags & ETO_OPAQUE != 0 {
             canvas.fill(rc, bk_rgb);
@@ -2431,7 +2499,12 @@ pub(crate) fn ext_text_out(
             if r.lf.underline != 0 || r.lf.strike_out != 0 {
                 crate::faked::faked!("gdi32", "underlined or struck-out text: no lines drawn");
             }
-            let (w, h, cov) = r.rasterize_dx(text, Some(&advances));
+            let window = (
+                canvas.clip.0.saturating_sub(x),
+                canvas.clip.2.saturating_sub(x),
+            );
+            let (x0, w, h, cov) = r.rasterize_dx(text, Some(&advances), Some(window));
+            let x = x.saturating_add(x0);
             let top = y.saturating_sub(tm.ascent);
             let w = w.max(1) as usize;
             for (at, &v) in cov.iter().enumerate().take(w.saturating_mul(h as usize)) {
@@ -2476,6 +2549,14 @@ pub fn ExtTextOutW(
             "ExtTextOut ETO_GLYPH_INDEX: the indices drawn as characters"
         );
     }
+    if unreadable_string(
+        &ctx.memory,
+        "ExtTextOutW",
+        lpString,
+        (c as usize).saturating_mul(2),
+    ) {
+        return false;
+    }
     let text = read_w(&ctx.memory, lpString, c as usize);
     let n = if options & ETO_PDY != 0 { 2 } else { 1 };
     let dx = (lpDx != 0).then(|| read_ints(&ctx.memory, lpDx, (c as usize).saturating_mul(n)));
@@ -2502,6 +2583,9 @@ pub fn ExtTextOutA(
     }
     if options & ETO_GLYPH_INDEX != 0 {
         return ExtTextOutW(ctx, hdc, x, y, options, lprect, lpString, c, lpDx);
+    }
+    if unreadable_string(&ctx.memory, "ExtTextOutA", lpString, c as usize) {
+        return false;
     }
     let text = read_a(&ctx.memory, lpString, c as usize);
     let n = if options & ETO_PDY != 0 { 2 } else { 1 };
@@ -3541,6 +3625,41 @@ mod tests {
         }
     }
 
+    /// A guest's lpDx and rect can't size the drawing past the bitmap (issue 495): dx 0x7fffffff
+    /// draws the first glyph and returns; a huge ETO_OPAQUE rect, given right to left (ordered
+    /// as Wine's order_rect), fills just the bitmap; an unreadable string fails.
+    #[test]
+    fn ext_text_out_guest_extremes() {
+        let mut ctx = context();
+        let (w, h) = (40, 24);
+        let hdc = dc_with(&mut ctx, dib(32, w, h, false), -16);
+        SetBkColor(&mut ctx, hdc, 0x00ff00);
+        let n = put_w(&mut ctx, "HH");
+        let dx = OUT + 0x40;
+        write_ints(&mut ctx.memory, dx, &[0x7fff_ffff, 0x7fff_ffff]);
+        let started = std::time::Instant::now();
+        assert!(ExtTextOutW(&mut ctx, hdc, 0, 0, 0, 0, STR, n as u32, dx));
+        write_ints(
+            &mut ctx.memory,
+            OUT,
+            &[i32::MAX, i32::MAX, i32::MIN, i32::MIN],
+        );
+        assert!(ExtTextOutW(&mut ctx, hdc, 0, 0, ETO_OPAQUE, OUT, STR, 0, 0));
+        assert!(started.elapsed().as_secs() < 5);
+        assert!((0..h).all(|y| (0..w).all(|x| px32(&ctx, w, x, y) != [0xff; 3])));
+        assert!(!ExtTextOutW(&mut ctx, hdc, 0, 0, 0, 0, 0xffff_0000, 4, 0));
+        assert!(!GetTextExtentExPointW(
+            &mut ctx,
+            hdc,
+            0xffff_0000,
+            4,
+            0,
+            0,
+            0,
+            OUT
+        ));
+    }
+
     /// The pixel writer: 16-bit 5-6-5, 8-bit through the palette, 24-bit bottom-up.
     #[test]
     fn draws_into_every_format() {
@@ -4353,6 +4472,15 @@ mod tests {
         );
         assert_eq!(n_glyphs(&ctx), 9);
         assert_eq!(first(&ctx), [b'W', 0]);
+
+        // The size is GetTextExtentPoint32's (Wine: gdi32/text.c GetCharacterPlacementW), so
+        // the DC's character extra and justification count.
+        SetTextCharacterExtra(&mut ctx, hdc, 2);
+        SetTextJustification(&mut ctx, hdc, 3, 1);
+        assert!(GetTextExtentPoint32A(&mut ctx, hdc, STR, 9, OUT));
+        let ext = read_ints(&ctx.memory, OUT, 2);
+        let size = GetCharacterPlacementA(&mut ctx, hdc, STR, 9, 0, 0, 0);
+        assert_eq!((size & 0xffff, size >> 16), (ext[0] as u32, ext[1] as u32));
     }
 
     /// Wine's gdi32 font.c test_AddFontMemResource (bad arguments are ERROR_INVALID_PARAMETER;

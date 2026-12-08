@@ -137,7 +137,13 @@ fn parse_fnt(b: &[u8]) -> Option<Fnt> {
         }
         let byte = (first as u32).checked_add(i as u32)?;
         // EBDT's small metrics hold a byte: wider glyphs are left empty.
-        let width = u8::try_from(width).unwrap_or(0);
+        let width = u8::try_from(width).unwrap_or_else(|_| {
+            crate::faked::faked!(
+                "gdi32",
+                "a .fon glyph wider than 255 pixels (EBDT small metrics hold a byte): drawn empty"
+            );
+            0
+        });
         glyphs.push((width, byte, rows));
     }
     let strike = Strike {
@@ -317,7 +323,9 @@ pub fn build_ttf(fonts: &[&Fnt]) -> Vec<u8> {
     be32(&mut head, 0); // checkSumAdjustment
     be32(&mut head, 0x5f0f_3cf5);
     be16(&mut head, 0);
-    be16(&mut head, max_height as u16); // unitsPerEm
+    // unitsPerEm: the tallest strike, at least 16 (ttf-parser, as the OpenType spec, refuses a
+    // head outside 16..=16384; Small Fonts' strike is 11 pixels).
+    be16(&mut head, max_height.clamp(16, 16384) as u16); // unitsPerEm
     head.extend_from_slice(&[0; 16]); // created, modified
     head.extend_from_slice(&[0; 8]); // the bounding box
     be16(&mut head, 0); // macStyle
@@ -639,6 +647,36 @@ mod tests {
                     "{ch} at {ppem}"
                 );
             }
+        }
+    }
+
+    /// Every Wine bitmap .fon (including Small Fonts' 11-pixel and Courier's 13-pixel ones)
+    /// rebuilds as a TrueType file ttf_parser opens, with each strike's glyphs.
+    #[test]
+    fn every_wine_fon_rebuilds() {
+        for name in [
+            "sserife.fon",
+            "vgasys.fon",
+            "coure.fon",
+            "smalle.fon",
+            "vgafix.fon",
+        ] {
+            let data = std::fs::read(format!("/usr/share/wine/fonts/{name}")).unwrap();
+            let fonts = parse(&data);
+            assert!(!fonts.is_empty(), "{name}");
+            let refs: Vec<&Fnt> = fonts.iter().collect();
+            let ttf = build_ttf(&refs);
+            let f = ttf_parser::Face::parse(&ttf, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+            for fnt in &fonts {
+                let g = f.glyph_index('A').unwrap();
+                let img = f.glyph_raster_image(g, fnt.strike.height as u16).unwrap();
+                assert_eq!(img.pixels_per_em as i32, fnt.strike.height, "{name}");
+            }
+            assert_eq!(
+                font::add_font_file(&format!("/test/{name}"), data, false),
+                fonts.len() as u32
+            );
+            assert!(font::remove_font_file(&format!("/test/{name}"), false));
         }
     }
 

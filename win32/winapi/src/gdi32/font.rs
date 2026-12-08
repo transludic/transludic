@@ -670,6 +670,10 @@ fn add_fon_file(path: &str, data: &[u8], private: bool) -> u32 {
             );
         }
         let ttf = super::fon::build_ttf(&group);
+        if ttf_parser::Face::parse(&ttf, 0).is_err() {
+            log::warn!("gdi32: AddFontResource {path}: {name}'s rebuilt strikes don't parse");
+            continue;
+        }
         let strikes: &'static [Strike] = Box::leak(
             group
                 .iter()
@@ -1874,7 +1878,8 @@ impl Realized {
     /// top left of the cell (the baseline tm.ascent below it). Non-antialiased qualities give 0
     /// or 255 only, as GDI's default for TrueType text.
     pub fn rasterize(&self, text: &[u32]) -> (u32, u32, Vec<u8>) {
-        self.rasterize_dx(text, None)
+        let (_, w, h, out) = self.rasterize_dx(text, None, None);
+        (w, h, out)
     }
 
     /// The characters' advances in pixels.
@@ -1891,7 +1896,16 @@ impl Realized {
 
     /// rasterize, each character placed at the sum of the advances before it: `dx`'s
     /// (ExtTextOut's lpDx) where given, else the font's.
-    pub fn rasterize_dx(&self, text: &[u32], dx: Option<&[i32]>) -> (u32, u32, Vec<u8>) {
+    /// Only the columns `window` (from, to; the string's x, origin 0) are drawn, the box clipped to
+    /// them and to the string: (the box's left, its width, height, coverage). ExtTextOut passes
+    /// its clip, so a guest's lpDx can't size the box past the canvas (Wine's dibdrv_ExtTextOut
+    /// draws glyph by glyph, clipped).
+    pub fn rasterize_dx(
+        &self,
+        text: &[u32],
+        dx: Option<&[i32]>,
+        window: Option<(i32, i32)>,
+    ) -> (i32, u32, u32, Vec<u8>) {
         let own = self.advances(text);
         let advances: Vec<i32> = match dx {
             Some(dx) => (0..text.len())
@@ -1903,26 +1917,49 @@ impl Realized {
                 .collect(),
             None => own,
         };
-        let w = advances.iter().fold(0i32, |w, &a| w.saturating_add(a));
-        let h = self.tm.height;
-        let (w, h) = (w.max(0) as u32, h.max(0) as u32);
-        let mut out = vec![0u8; (w as usize).saturating_mul(h as usize)];
+        let total = advances
+            .iter()
+            .fold(0i32, |w, &a| w.saturating_add(a))
+            .max(0);
+        let (x0, x1) = window.unwrap_or((0, total));
+        let (x0, x1) = (x0.clamp(0, total), x1.clamp(0, total));
+        let w = x1.saturating_sub(x0).max(0) as u32;
+        let h = self.tm.height.max(0) as u32;
+        let n = (w as usize).saturating_mul(h as usize);
+        let mut out = Vec::new();
+        if out.try_reserve_exact(n).is_err() {
+            crate::faked::faked!("gdi32", "a text box too large to allocate: not drawn");
+            return (x0, 0, 0, out);
+        }
+        out.resize(n, 0u8);
         let Some(data) = self.data() else {
-            return (w, h, out);
+            return (x0, w, h, out);
         };
         let Ok(f) = ttf_parser::Face::parse(&data, 0) else {
-            return (w, h, out);
+            return (x0, w, h, out);
         };
         let scale = self.ppem as f32 / self.units_per_em as f32;
         let antialias = matches!(self.lf.quality, 4 | 5 | 6); // ANTIALIASED, CLEARTYPE, CLEARTYPE_NATURAL
         let slant = if self.fake_italic { 0.2 } else { 0.0 };
-        let mut pen_x = 0i32;
+        // Pen positions are relative to the box's left.
+        let mut pen_x = x0.saturating_neg();
         // An outline face's embedded bitmaps (EBDT, Tahoma's) where a strike is the font's size,
         // for 1-bit text with no transform, as FreeType loads them (Wine: freetype.c
         // get_glyph_outline, FT_LOAD_NO_BITMAP only for other formats or matrices).
         let strikes_ok = !antialias && self.x_scale == 1.0 && !self.fake_bold && !self.fake_italic;
         let ppem = self.ppem.clamp(1, u16::MAX as i64) as u16;
         for (&c, &adv) in text.iter().zip(&advances) {
+            // A glyph well outside the box isn't drawn: a margin of twice the widest of the em
+            // and the widest character covers any overhang (italic, bold, a scaled strike).
+            let margin = (self.ppem.clamp(0, i32::MAX as i64) as i32)
+                .max(self.tm.max_char_width)
+                .saturating_mul(2);
+            if pen_x.saturating_add(adv.max(0)).saturating_add(margin) < 0
+                || pen_x.saturating_sub(margin) > w as i32
+            {
+                pen_x = pen_x.saturating_add(adv);
+                continue;
+            }
             let g = self.glyph(&f, c);
             // A bitmap face always draws from its strike, whatever the quality: FreeType ignores
             // FT_LOAD_NO_BITMAP for a bitmap-only face (Wine: freetype.c
@@ -2019,7 +2056,7 @@ impl Realized {
             }
             pen_x = pen_x.saturating_add(adv);
         }
-        (w, h, out)
+        (x0, w, h, out)
     }
 }
 
@@ -2044,6 +2081,27 @@ pub enum GlyphFormat {
     Mono,
     /// GGO_GRAY2/4/8_BITMAP: a byte a pixel, 0..=levels, rows padded to 4 bytes.
     Gray(u8),
+}
+
+/// A glyph bitmap's width, height and row pitch in `format`. Wine: freetype.c
+/// get_mono_glyph_bitmap (pitch ((width + 31) >> 5) << 2), get_antialias_glyph_bitmap (pitch
+/// (width + 3) & ~3), each from the glyph's box.
+fn glyph_bitmap_dims(info: &GlyphInfo, format: GlyphFormat) -> (usize, usize, usize) {
+    let (x_min, y_min, x_max, y_max) = info.bbox;
+    let width = (x_max.saturating_sub(x_min) >> 6).max(0) as usize;
+    let height = (y_max.saturating_sub(y_min) >> 6).max(0) as usize;
+    let pitch = match format {
+        GlyphFormat::Mono => (width.saturating_add(31) >> 5) << 2,
+        GlyphFormat::Gray(_) => width.saturating_add(3) & !3,
+    };
+    (width, height, pitch)
+}
+
+/// The bytes GetGlyphOutline's bitmap of the glyph `info` describes needs (pitch x height),
+/// known without drawing it: Wine returns it (or fails a short buffer) before rasterising.
+pub fn glyph_bitmap_size(info: &GlyphInfo, format: GlyphFormat) -> usize {
+    let (_, height, pitch) = glyph_bitmap_dims(info, format);
+    pitch.saturating_mul(height)
 }
 
 impl Realized {
@@ -2163,13 +2221,8 @@ impl Realized {
         format: GlyphFormat,
     ) -> Vec<u8> {
         let info = self.glyph_info(f, g);
-        let (x_min, y_min, x_max, y_max) = info.bbox;
-        let width = (x_max.saturating_sub(x_min) >> 6).max(0) as usize;
-        let height = (y_max.saturating_sub(y_min) >> 6).max(0) as usize;
-        let pitch = match format {
-            GlyphFormat::Mono => (width.saturating_add(31) >> 5) << 2,
-            GlyphFormat::Gray(_) => width.saturating_add(3) & !3,
-        };
+        let (x_min, _, _, y_max) = info.bbox;
+        let (width, height, pitch) = glyph_bitmap_dims(&info, format);
         let mut out = vec![0u8; pitch.saturating_mul(height)];
         if width == 0 || height == 0 {
             return out;
