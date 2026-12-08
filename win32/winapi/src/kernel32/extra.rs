@@ -565,11 +565,26 @@ pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
         .wrapping_sub(ap)
         .checked_div(tp.checked_div(100).unwrap_or(0))
         .unwrap_or(0) as u32;
-    let dw = |v: u64| v.min(u32::MAX as u64) as u32;
+    // Wine clamps to MAXDWORD (the total page file to 0xfff7ffff) only when GetVersionExW
+    // reports major version 5 or later, or a Win9x platform; otherwise the DWORDs are the
+    // 64-bit figures truncated (osversion.rs: the per-title version decides it).
+    let os = super::osversion::reported(super::osversion::pe_os_version(ctx));
+    let clamp = os.major >= 5 || os.platform == 1;
+    let dw = |v: u64| {
+        if clamp {
+            v.min(u32::MAX as u64) as u32
+        } else {
+            v as u32
+        }
+    };
     let (mut tp, mut ap, mut tpf, mut apf, mut tv, mut av) = (
         dw(tp),
         dw(ap),
-        tpf.min(0xfff7_ffff) as u32,
+        if clamp {
+            tpf.min(0xfff7_ffff) as u32
+        } else {
+            tpf as u32
+        },
         dw(apf),
         dw(tv),
         dw(av),
