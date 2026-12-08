@@ -898,6 +898,24 @@ fn validate_device() {
             );
             assert_eq!(D::SetRenderState(&mut ctx, 0, rs, 0), S_OK);
         }
+        // Smaller in one dimension conflicts too; as large or larger doesn't (Wine 12.0-rc1:
+        // deusex-web tools/wine_oracle/d3d9_oracle.c, a 64x64 render target, depth on).
+        assert_eq!(D::SetRenderState(&mut ctx, 0, 7, 1), S_OK);
+        for (w, h, hr) in [
+            (64, 32, D3DERR_CONFLICTINGRENDERSTATE),
+            (32, 64, D3DERR_CONFLICTINGRENDERSTATE),
+            (64, 64, S_OK),
+            (128, 128, S_OK),
+        ] {
+            if let Some(o) = lock().objects.get_mut(&ds) {
+                (o.width, o.height) = (w, h);
+            }
+            assert_eq!(
+                D::ValidateDevice(&mut ctx, 0, passes),
+                hr,
+                "depth-stencil {w}x{h}"
+            );
+        }
     });
 }
 
