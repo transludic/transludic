@@ -1122,7 +1122,7 @@ fn global_memory_status() {
             apf32 as u64
         };
         assert_eq!(m(5) as u64, want_apf);
-        // Issue 457: the made-up figures leave a free page file (Halo Trial's hardware check).
+        // Issue 457: the cut leaves a free page file (Halo Trial's hardware check).
         assert!(m(5) > 0);
         assert_eq!(m(6) as u64, total_v);
         assert_eq!(m(7) as u64, avail_v);

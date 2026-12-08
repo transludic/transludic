@@ -175,19 +175,19 @@ pub fn GetProcessId(_ctx: &mut Context, Process: u32) -> u32 {
 
 /// The memory figures GlobalMemoryStatusEx reports: (dwMemoryLoad, TotalPhys, AvailPhys,
 /// TotalPageFile, AvailPageFile, TotalVirtual, AvailVirtual). Wine: dlls/kernelbase/memory.c
-/// GlobalMemoryStatusEx computes them from the system's page counts; here the physical and
-/// page-file sizes are made up (counted as faked): the 256 MB of physical memory (192 MB
-/// free) and 512 MB page file (384 MB free) every port has run with, the virtual range
-/// GetSystemInfo's (0x10000..=0x7ffeffff) and the load Wine's formula. They stay below
-/// GlobalMemoryStatus's clamps: figures derived from the guest size (2x and 4x of it) left a
-/// non-LARGE_ADDRESS_AWARE program 0 bytes of free page file after Wine's 2 GB cut, and
-/// Halo Trial refused to start (issue 457).
+/// GlobalMemoryStatusEx computes them from the system's page counts; here "physical memory"
+/// is twice the guest memory with half of it free and the page file four times it with three
+/// quarters free (made-up sizes, counted as faked, as main's GlobalMemoryStatusEx reported
+/// them), the virtual range GetSystemInfo's (0x10000..=0x7ffeffff) and the load Wine's
+/// formula. GlobalMemoryStatus derives its DWORDs from these as Wine's does, with Wine's
+/// wrapping 2 GB cut (extra.rs; issue 457: a u64 sum cut the free page file to 0).
 pub(crate) fn memory_status() -> (u32, [u64; 6]) {
     crate::faked::faked!(
         "kernel32",
-        "GlobalMemoryStatus(Ex): physical and page-file sizes are made up (256 MB, 512 MB page file)"
+        "GlobalMemoryStatus(Ex): physical and page-file sizes are made up from the guest memory size"
     );
-    let (total_phys, avail_phys): (u64, u64) = (256 << 20, 192 << 20);
+    let total = runtime::guest_size() as u64; // (at most 4 GB: no overflow below)
+    let (total_phys, avail_phys) = (total.wrapping_mul(2), total);
     let total_virtual = 0x7ffe_0000u64; // HighestUserAddress - LowestUserAddress + 1
     let load = total_phys
         .wrapping_sub(avail_phys)
@@ -198,8 +198,8 @@ pub(crate) fn memory_status() -> (u32, [u64; 6]) {
         [
             total_phys,
             avail_phys,
-            512 << 20,
-            384 << 20,
+            total.wrapping_mul(4),
+            total.wrapping_mul(3),
             total_virtual,
             0x6000_0000,
         ],
