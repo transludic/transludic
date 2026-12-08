@@ -1,0 +1,515 @@
+//! int 31h: DPMI 0.9 as DOS/4GW provides it. Reference: the DOS Protected Mode Interface
+//! (DPMI) Specification 0.9 (function numbers, registers in and out; CF set on error). The
+//! error codes in AX are DPMI 1.0's (8011h descriptor unavailable, 8013h linear memory
+//! unavailable, 8015h callback unavailable, 8021h invalid value, 8022h invalid selector,
+//! 8023h invalid handle, 8024h invalid callback), which 0.9 hosts leave undefined.
+
+use super::*;
+use crate::flat::dpmi::{CALLBACKS, callback_address, int31};
+use crate::flat::{DEFAULT_HANDLER, SEL_CODE};
+
+fn call(c: &mut Context, ax: u16) {
+    c.cpu.regs.set_ax(ax);
+    int31(c);
+}
+
+fn base(sel: u16) -> u32 {
+    runtime::dos::seg_base_of(sel)
+}
+
+/// 0000h allocate LDT descriptors (CX of them, consecutive: AX the first, the next at +8 as
+/// 0003h says), 0001h free one, 0003h the selector increment.
+#[test]
+fn int31_0000_0001_0003_descriptors() {
+    run(|| {
+        let mut c = ctx();
+        call(&mut c, 0x0003);
+        assert_eq!(c.cpu.regs.get_ax(), 8);
+        c.cpu.regs.set_cx(3);
+        call(&mut c, 0x0000);
+        assert!(!cf(&c));
+        let first = c.cpu.regs.get_ax();
+        assert_eq!(base(first), 0, "a new descriptor's base is 0");
+        // All three are distinct from the fixed ones and freeable once.
+        for i in 0..3 {
+            let sel = first + i * 8;
+            assert!(![SEL_CODE, SEL_DATA].contains(&sel));
+            c.cpu.regs.set_bx(sel);
+            call(&mut c, 0x0001);
+            assert!(!cf(&c), "free {sel:#x}");
+        }
+        c.cpu.regs.set_bx(first);
+        call(&mut c, 0x0001);
+        assert!(cf(&c), "freed twice");
+        assert_eq!(c.cpu.regs.get_ax(), 0x8022);
+        // The program's own selectors can't be freed.
+        c.cpu.regs.set_bx(SEL_DATA);
+        call(&mut c, 0x0001);
+        assert!(cf(&c));
+    });
+}
+
+/// 0002h segment to descriptor: a selector whose base is BX * 16; the same segment gets the
+/// same selector again (the spec: "multiple calls for the same segment return the same
+/// selector").
+#[test]
+fn int31_0002_segment_to_descriptor() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_bx(0xa000);
+        call(&mut c, 0x0002);
+        assert!(!cf(&c));
+        let sel = c.cpu.regs.get_ax();
+        assert_eq!(base(sel), 0xa0000);
+        c.cpu.regs.set_bx(0xa000);
+        call(&mut c, 0x0002);
+        assert_eq!(c.cpu.regs.get_ax(), sel);
+        c.cpu.regs.set_bx(0xb800);
+        call(&mut c, 0x0002);
+        assert_ne!(c.cpu.regs.get_ax(), sel);
+        assert_eq!(base(c.cpu.regs.get_ax()), 0xb8000);
+    });
+}
+
+/// 0006h get segment base address (BX selector -> CX:DX), 0007h set it (CX:DX), 0008h/0009h
+/// limit and access rights (accepted), 000Ah create an alias (same base, a new selector).
+#[test]
+fn int31_0006_0007_000a_segment_base() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_cx(1);
+        call(&mut c, 0x0000);
+        let sel = c.cpu.regs.get_ax();
+        c.cpu.regs.set_bx(sel);
+        c.cpu.regs.set_cx(0x0012);
+        c.cpu.regs.set_dx(0x3450);
+        call(&mut c, 0x0007);
+        assert!(!cf(&c));
+        c.cpu.regs.set_cx(0);
+        c.cpu.regs.set_dx(0);
+        call(&mut c, 0x0006);
+        assert!(!cf(&c));
+        assert_eq!((c.cpu.regs.get_cx(), c.cpu.regs.get_dx()), (0x0012, 0x3450));
+        // The flat data selector's base is 0.
+        c.cpu.regs.set_bx(SEL_DATA);
+        call(&mut c, 0x0006);
+        assert_eq!((c.cpu.regs.get_cx(), c.cpu.regs.get_dx()), (0, 0));
+        c.cpu.regs.set_bx(sel);
+        c.cpu.regs.set_cx(0xffff);
+        c.cpu.regs.set_dx(0xffff);
+        call(&mut c, 0x0008);
+        assert!(!cf(&c));
+        call(&mut c, 0x0009);
+        assert!(!cf(&c));
+        c.cpu.regs.set_bx(sel);
+        call(&mut c, 0x000a);
+        assert!(!cf(&c));
+        let alias = c.cpu.regs.get_ax();
+        assert_ne!(alias, sel);
+        assert_eq!(base(alias), 0x0012_3450);
+    });
+}
+
+/// 000Bh get descriptor (8 bytes at ES:EDI: limit 15-0, base 23-0, access, limit 19-16 and
+/// flags, base 31-24), 000Ch set one from ES:EDI (its base is what the runtime uses).
+#[test]
+fn int31_000b_000c_descriptor() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_cx(1);
+        call(&mut c, 0x0000);
+        let sel = c.cpu.regs.get_ax();
+        runtime::dos::set_seg_base(sel, 0x1234_5678);
+        c.cpu.regs.set_bx(sel);
+        c.cpu.regs.edi = 0x2000;
+        call(&mut c, 0x000b);
+        assert!(!cf(&c));
+        let d = &c.memory.bytes[0x2000..0x2008];
+        assert_eq!(&d[2..5], &[0x78, 0x56, 0x34]);
+        assert_eq!(d[7], 0x12);
+        assert_eq!(d[5] & 0x80, 0x80, "present");
+        // Set it back with another base.
+        c.memory.bytes[0x2002..0x2005].copy_from_slice(&[0x00, 0x00, 0x20]);
+        c.memory.bytes[0x2007] = 0x00;
+        call(&mut c, 0x000c);
+        assert!(!cf(&c));
+        assert_eq!(base(sel), 0x0020_0000);
+    });
+}
+
+/// 0100h allocate DOS memory (BX paragraphs -> AX real-mode segment, DX a selector for it),
+/// 0102h resize, 0101h free (DX selector): the block is below 1 MB, the selector's base is
+/// segment * 16; too large fails with 08h and BX = the largest available.
+#[test]
+fn int31_0100_0101_0102_dos_memory() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_bx(0x100);
+        call(&mut c, 0x0100);
+        assert!(!cf(&c));
+        let (seg, sel) = (c.cpu.regs.get_ax(), c.cpu.regs.get_dx());
+        assert!(
+            (seg as u32) * 16 + 0x1000 <= 0xa0000,
+            "below the video memory"
+        );
+        assert_eq!(base(sel), seg as u32 * 16);
+        c.cpu.regs.set_bx(0x100);
+        call(&mut c, 0x0100);
+        let seg2 = c.cpu.regs.get_ax();
+        assert!(seg2 >= seg + 0x100 || seg2 + 0x100 <= seg, "blocks overlap");
+        // Too large for 640 KB.
+        c.cpu.regs.set_bx(0xffff);
+        call(&mut c, 0x0100);
+        assert!(cf(&c));
+        assert_eq!(c.cpu.regs.get_ax(), 8);
+        let largest = c.cpu.regs.get_bx();
+        assert!(largest > 0 && largest < 0xa000);
+        // Shrink the first in place.
+        c.cpu.regs.set_dx(sel);
+        c.cpu.regs.set_bx(0x80);
+        call(&mut c, 0x0102);
+        assert!(!cf(&c));
+        // Free it; again: 09h.
+        c.cpu.regs.set_dx(sel);
+        call(&mut c, 0x0101);
+        assert!(!cf(&c));
+        c.cpu.regs.set_dx(sel);
+        call(&mut c, 0x0101);
+        assert!(cf(&c));
+    });
+}
+
+/// 0200h get and 0201h set a real-mode interrupt vector (BL; CX:DX segment:offset): the
+/// interrupt vector table at linear 0.
+#[test]
+fn int31_0200_0201_real_vectors() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_bl(0x1c);
+        c.cpu.regs.set_cx(0x1234);
+        c.cpu.regs.set_dx(0x5678);
+        call(&mut c, 0x0201);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.read::<u16>(0x1c * 4), 0x5678);
+        assert_eq!(c.memory.read::<u16>(0x1c * 4 + 2), 0x1234);
+        c.memory.write::<u16>(0x08 * 4, 0xfea5);
+        c.memory.write::<u16>(0x08 * 4 + 2, 0xf000);
+        c.cpu.regs.set_bl(0x08);
+        call(&mut c, 0x0200);
+        assert!(!cf(&c));
+        assert_eq!((c.cpu.regs.get_cx(), c.cpu.regs.get_dx()), (0xf000, 0xfea5));
+    });
+}
+
+/// 0204h get and 0205h set a protected-mode interrupt vector (BL; CX:EDX selector:offset);
+/// 0202h/0203h the exception handlers (a default one, set accepted).
+#[test]
+fn int31_0202_0203_0204_0205_pm_vectors() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_bl(0x08);
+        call(&mut c, 0x0204);
+        assert_eq!(c.cpu.regs.get_cx(), SEL_CODE, "the default handler");
+        c.cpu.regs.set_bl(0x08);
+        c.cpu.regs.set_cx(SEL_CODE);
+        c.cpu.regs.edx = 0x0040_1000;
+        call(&mut c, 0x0205);
+        assert!(!cf(&c));
+        assert_eq!(state().pm_vectors[8], (SEL_CODE, 0x0040_1000));
+        c.cpu.regs.set_bl(0x08);
+        c.cpu.regs.set_cx(0);
+        c.cpu.regs.edx = 0;
+        call(&mut c, 0x0204);
+        assert_eq!(
+            (c.cpu.regs.get_cx(), c.cpu.regs.edx),
+            (SEL_CODE, 0x0040_1000)
+        );
+        c.cpu.regs.set_bl(0x0d);
+        call(&mut c, 0x0202);
+        assert!(!cf(&c));
+        assert_eq!(
+            (c.cpu.regs.get_cx(), c.cpu.regs.edx),
+            (SEL_CODE, DEFAULT_HANDLER)
+        );
+        call(&mut c, 0x0203);
+        assert!(!cf(&c));
+    });
+}
+
+/// 0300h simulate a real-mode interrupt (BL, the 50-byte call structure at ES:EDI): the
+/// service runs on the structure's registers and its results come back in the structure;
+/// the caller's own registers are kept. Here int 21h 30h (DOS version) and int 21h 2Ah.
+#[test]
+fn int31_0300_simulate_real_interrupt() {
+    run(|| {
+        let mut c = ctx();
+        let at = 0x2000u32;
+        c.memory.bytes[at as usize..at as usize + 0x32].fill(0);
+        c.memory.write::<u32>(at + 0x1c, 0x3000); // eax
+        c.cpu.regs.set_bl(0x21);
+        c.cpu.regs.set_bh(0);
+        c.cpu.regs.set_cx(0);
+        c.cpu.regs.edi = at;
+        c.cpu.regs.esi = 0xdead_beef;
+        call(&mut c, 0x0300);
+        assert!(!cf(&c));
+        assert_eq!(
+            c.memory.read::<u32>(at + 0x1c) & 0xffff,
+            0x1406,
+            "DOS 6.20 in the structure's eax"
+        );
+        assert_eq!(
+            c.cpu.regs.esi, 0xdead_beef,
+            "the caller's registers are kept"
+        );
+        assert_eq!(c.cpu.regs.edi, at);
+    });
+}
+
+/// 0303h allocate a real-mode callback (DS:ESI the procedure, ES:EDI its call structure ->
+/// CX:DX the real-mode address), 0304h free one (CX:DX): addresses are distinct, the spec's
+/// 16 are there, a 17th fails, freeing an unknown address fails.
+#[test]
+fn int31_0303_0304_callbacks() {
+    run(|| {
+        let mut c = ctx();
+        let mut seen = Vec::new();
+        for i in 0..CALLBACKS {
+            c.cpu.regs.esi = 0x40_0000 + i as u32;
+            c.cpu.regs.edi = 0x2000;
+            call(&mut c, 0x0303);
+            assert!(!cf(&c), "callback {i}");
+            let a = (c.cpu.regs.get_cx(), c.cpu.regs.get_dx());
+            assert!(!seen.contains(&a));
+            // Not the BIOS iret every vector starts at.
+            assert_ne!(a, (0xf000, 0xff53));
+            seen.push(a);
+        }
+        assert_eq!(
+            state().callbacks[3],
+            Some((SEL_DATA, 0x40_0003, SEL_DATA, 0x2000))
+        );
+        call(&mut c, 0x0303);
+        assert!(cf(&c));
+        assert_eq!(c.cpu.regs.get_ax(), 0x8015);
+        let (seg, ofs) = callback_address(5);
+        c.cpu.regs.set_cx(seg);
+        c.cpu.regs.set_dx(ofs);
+        call(&mut c, 0x0304);
+        assert!(!cf(&c));
+        assert!(state().callbacks[5].is_none());
+        c.cpu.regs.set_cx(seg);
+        c.cpu.regs.set_dx(ofs);
+        call(&mut c, 0x0304);
+        assert!(cf(&c), "freed twice");
+        // Freed: allocated again.
+        call(&mut c, 0x0303);
+        assert!(!cf(&c));
+        assert_eq!((c.cpu.regs.get_cx(), c.cpu.regs.get_dx()), (seg, ofs));
+    });
+}
+
+/// 0400h get version: 0.90 (AH major, AL minor 5Ah), BX flags bit 0 (32-bit host), CL the
+/// processor (4 = 486), DH/DL the PIC base vectors (08h, 70h).
+#[test]
+fn int31_0400_version() {
+    run(|| {
+        let mut c = ctx();
+        call(&mut c, 0x0400);
+        assert!(!cf(&c));
+        assert_eq!(c.cpu.regs.get_ax(), 0x005a);
+        assert_eq!(c.cpu.regs.get_bx() & 1, 1);
+        assert_eq!(c.cpu.regs.get_cl(), 4);
+        assert_eq!(c.cpu.regs.get_dx(), 0x0870);
+    });
+}
+
+/// 0500h free memory information (48 bytes at ES:EDI; unsupported fields -1): offset 0 the
+/// largest block available in bytes, which 0501h can then allocate.
+#[test]
+fn int31_0500_free_memory_info() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.edi = 0x2000;
+        call(&mut c, 0x0500);
+        assert!(!cf(&c));
+        let largest = c.memory.read::<u32>(0x2000);
+        assert!(largest >= 0x10_0000, "{largest:#x}");
+        assert_eq!(
+            c.memory.read::<u32>(0x2004),
+            largest / 4096,
+            "max unlocked pages"
+        );
+        assert_eq!(c.memory.read::<u32>(0x2024), 0xffff_ffff, "unsupported: -1");
+        let total = c.memory.read::<u32>(0x2018);
+        assert!(total * 4096 >= largest);
+        let before = c.memory.read::<u32>(0x2014);
+        c.cpu.regs.set_bx(0x0001);
+        c.cpu.regs.set_cx(0x0000);
+        call(&mut c, 0x0501);
+        assert!(!cf(&c));
+        c.cpu.regs.edi = 0x2000; // 0501h returned the handle in SI:DI
+        call(&mut c, 0x0500);
+        assert_eq!(
+            c.memory.read::<u32>(0x2014),
+            before - 16,
+            "64 KB = 16 pages fewer free"
+        );
+    });
+}
+
+/// 0501h allocate (BX:CX bytes -> BX:CX linear address, SI:DI handle), 0503h resize (keeps
+/// the contents, the block may move), 0502h free (SI:DI): blocks are zeroed and don't
+/// overlap; a freed handle is invalid (8023h); too large fails.
+#[test]
+fn int31_0501_0502_0503_memory_blocks() {
+    run(|| {
+        let mut c = ctx();
+        let alloc = |c: &mut Context, size: u32| -> Option<(u32, u32)> {
+            c.cpu.regs.set_bx((size >> 16) as u16);
+            c.cpu.regs.set_cx(size as u16);
+            call(c, 0x0501);
+            (!cf(c)).then(|| {
+                let r = &c.cpu.regs;
+                (
+                    (r.get_bx() as u32) << 16 | r.get_cx() as u32,
+                    (r.get_si() as u32) << 16 | r.get_di() as u32,
+                )
+            })
+        };
+        let (a, ha) = alloc(&mut c, 0x2000).expect("alloc");
+        assert!(
+            c.memory.bytes[a as usize..][..0x2000]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        c.memory.bytes[a as usize..][..0x2000].fill(0x5a);
+        let (b, hb) = alloc(&mut c, 0x1000).expect("alloc");
+        assert!(b >= a + 0x2000 || b + 0x1000 <= a, "blocks overlap");
+        assert_ne!(ha, hb);
+        // Resize a to 64 KB (b is in the way: it may move): the contents come along, the new
+        // part is zeroed.
+        c.cpu.regs.set_si((ha >> 16) as u16);
+        c.cpu.regs.set_di(ha as u16);
+        c.cpu.regs.set_bx(0x0001);
+        c.cpu.regs.set_cx(0x0000);
+        call(&mut c, 0x0503);
+        assert!(!cf(&c));
+        let a2 = (c.cpu.regs.get_bx() as u32) << 16 | c.cpu.regs.get_cx() as u32;
+        assert!(
+            c.memory.bytes[a2 as usize..][..0x2000]
+                .iter()
+                .all(|&x| x == 0x5a)
+        );
+        assert!(
+            c.memory.bytes[a2 as usize + 0x2000..][..0xe000]
+                .iter()
+                .all(|&x| x == 0)
+        );
+        let ha2 = (c.cpu.regs.get_si() as u32) << 16 | c.cpu.regs.get_di() as u32;
+        // 0502h frees it; again fails.
+        for (h, ok) in [(ha2, true), (ha2, false), (hb, true)] {
+            c.cpu.regs.set_si((h >> 16) as u16);
+            c.cpu.regs.set_di(h as u16);
+            call(&mut c, 0x0502);
+            assert_eq!(!cf(&c), ok, "free {h:#x}");
+            if !ok {
+                assert_eq!(c.cpu.regs.get_ax(), 0x8023);
+            }
+        }
+        // More than there is: 8013h.
+        assert_eq!(alloc(&mut c, 0xffff_0000), None);
+        assert_eq!(c.cpu.regs.get_ax(), 0x8013);
+    });
+}
+
+/// 0600h-0603h lock and unlock (nothing pages: accepted), 0604h page size (BX:CX = 4096).
+#[test]
+fn int31_0600_0604_paging() {
+    run(|| {
+        let mut c = ctx();
+        for ax in 0x0600..=0x0603 {
+            call(&mut c, ax);
+            assert!(!cf(&c), "{ax:04x}h");
+        }
+        call(&mut c, 0x0604);
+        assert!(!cf(&c));
+        assert_eq!((c.cpu.regs.get_bx(), c.cpu.regs.get_cx()), (0, 4096));
+    });
+}
+
+/// 0800h physical address mapping (BX:CX physical, SI:DI size -> BX:CX linear): the first
+/// megabyte maps to itself; the VBE framebuffer's physical address to where it is in guest
+/// memory; an address with no device maps to memory reading FFh (an empty bus), the same
+/// range again to the same place, a part of it inside it. 0801h free: accepted.
+#[test]
+fn int31_0800_0801_physical_mapping() {
+    run(|| {
+        let mut c = ctx();
+        let map = |c: &mut Context, phys: u32, size: u32| -> Option<u32> {
+            c.cpu.regs.set_bx((phys >> 16) as u16);
+            c.cpu.regs.set_cx(phys as u16);
+            c.cpu.regs.set_si((size >> 16) as u16);
+            c.cpu.regs.set_di(size as u16);
+            call(c, 0x0800);
+            (!cf(c)).then(|| (c.cpu.regs.get_bx() as u32) << 16 | c.cpu.regs.get_cx() as u32)
+        };
+        assert_eq!(map(&mut c, 0xa0000, 0x10000), Some(0xa0000));
+        let phys = crate::flat::vga::LFB_PHYS;
+        assert_eq!(map(&mut c, phys, 0x1000), Some(crate::flat::vga::LFB_BASE));
+        let lin = map(&mut c, 0xfebf_0000, 0x2000).expect("an absent device maps");
+        assert!(lin >= 0x10_0000 && (lin as usize) + 0x2000 <= MEM);
+        assert!(
+            c.memory.bytes[lin as usize..][..0x2000]
+                .iter()
+                .all(|&b| b == 0xff)
+        );
+        assert_eq!(
+            map(&mut c, 0xfebf_0000, 0x2000),
+            Some(lin),
+            "the same range again"
+        );
+        assert_eq!(
+            map(&mut c, 0xfebf_1000, 0x100),
+            Some(lin + 0x1000),
+            "a part of it"
+        );
+        call(&mut c, 0x0801);
+        assert!(!cf(&c));
+    });
+}
+
+/// 0900h disable, 0901h enable, 0902h get the virtual interrupt state: AL = the state before
+/// (0 disabled, 1 enabled).
+#[test]
+fn int31_0900_0901_0902_interrupt_state() {
+    run(|| {
+        let mut c = ctx();
+        call(&mut c, 0x0900);
+        assert_eq!(c.cpu.regs.get_al(), 1);
+        assert!(!runtime::dos::interrupts_enabled());
+        call(&mut c, 0x0902);
+        assert_eq!(c.cpu.regs.get_al(), 0);
+        call(&mut c, 0x0901);
+        assert_eq!(c.cpu.regs.get_al(), 0);
+        assert!(runtime::dos::interrupts_enabled());
+        call(&mut c, 0x0902);
+        assert_eq!(c.cpu.regs.get_al(), 1);
+    });
+}
+
+/// 0A00h vendor API entry point: none (CF set); 0E00h coprocessor status (AX bit 0 enabled,
+/// bit 2 present, bits 7-4 the type, 4 = 80487): 0045h; 0E01h set emulation: accepted.
+#[test]
+fn int31_0a00_0e00_0e01() {
+    run(|| {
+        let mut c = ctx();
+        call(&mut c, 0x0a00);
+        assert!(cf(&c));
+        call(&mut c, 0x0e00);
+        assert!(!cf(&c));
+        assert_eq!(c.cpu.regs.get_ax(), 0x0045);
+        call(&mut c, 0x0e01);
+        assert!(!cf(&c));
+    });
+}

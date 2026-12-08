@@ -100,14 +100,10 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
     let mut state = state();
     state.psp_segment = (exe.image_base >> 4) as u16;
 
-    // TODO: values copied from dosbox
-    *state.program_mcb(&mut memory) = MCB {
-        typ: b'M',
-        owner: U16::new(0x813),
-        size: U16::new(0x2cb1),
-        reserved: [0; 3],
-        owner_name: [0; 8],
-    };
+    // The program's memory block: all of conventional memory, as DOS gives an EXE (it gives
+    // back what it doesn't need with int 21h 4Ah).
+    let psp = state.psp_segment;
+    dosapi::mcb::init(&mut memory, psp - 1, psp);
 
     // from dosbox
     let environment = [
@@ -210,17 +206,22 @@ pub struct State {
     pit: PIT,
     vga: Option<VGA>,
     sound_blaster: SoundBlaster,
+    /// The program's files by name; if not set, the host's (C:\ is the host's current
+    /// directory, names matched case-insensitively, as the flat layer's).
     pub read_file: Option<Box<dyn FnMut(&str) -> Option<Vec<u8>>>>,
-    files: Vec<dosapi::File>,
+    /// Open files by handle; 0-4 are the standard devices.
+    files: Vec<Option<dosapi::File>>,
+    /// Host paths for DOS names, when read_file isn't set.
+    paths: flat::files::Files,
     dma: DMA,
 }
 
 impl State {
     fn new() -> Self {
-        let mut files: Vec<dosapi::File> = vec![];
+        let mut files: Vec<Option<dosapi::File>> = vec![];
         // Initial files: stdin, stdout, stderr, stdaux, stdprn; file handles are indexes into this vector
         // TODO: the JFT belongs in the PSP I guess.
-        files.resize_with(5, Default::default);
+        files.resize_with(5, || Some(Default::default()));
         State {
             exited: Default::default(),
             psp_segment: 0,
@@ -229,17 +230,22 @@ impl State {
             sound_blaster: SoundBlaster::default(),
             read_file: None,
             files,
+            paths: flat::files::Files::new(),
             dma: Default::default(),
         }
     }
 
     fn read_file(&mut self, path: &str) -> Option<Vec<u8>> {
-        let read_file = self.read_file.as_mut()?;
-        read_file(path)
-    }
-
-    fn program_mcb<'a>(&self, mem: &'a mut Memory) -> &'a mut MCB {
-        MCB::mut_from_bytes(&mut mem[segofs(self.psp_segment - 1, 0)..][..0x10]).unwrap()
+        match self.read_file.as_mut() {
+            Some(read_file) => read_file(path),
+            None => {
+                let host = self.paths.host_path(path);
+                if host::fs::is_dir(&host) {
+                    return None;
+                }
+                host::fs::read(&host).ok()
+            }
+        }
     }
 }
 

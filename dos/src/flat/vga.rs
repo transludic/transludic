@@ -33,6 +33,10 @@ pub struct Vesa {
     pub height: u32,
     /// The display start (4F07h), bytes into the framebuffer.
     pub start: u32,
+    /// Banked access (set without 4F02h's bit 14): window A at A0000h shows 64 KB of the
+    /// framebuffer from `bank` * 64 KB (4F05h).
+    pub banked: bool,
+    pub bank: u32,
 }
 
 pub struct Vga {
@@ -48,6 +52,10 @@ pub struct Vga {
     /// Port 0x3c8/0x3c7 index and the component (0-2) the next 0x3c9 access is.
     write_index: (u8, u8),
     read_index: (u8, u8),
+    /// The DAC state (port 3C7h read): the last index written was the read index (3C7h).
+    dac_reading: bool,
+    /// The pixel mask (port 3C6h).
+    dac_mask: u8,
     pub seq_index: u8,
     pub seq: [u8; 8],
     pub crtc_index: u8,
@@ -84,6 +92,8 @@ impl Vga {
             dac,
             write_index: (0, 0),
             read_index: (0, 0),
+            dac_reading: false,
+            dac_mask: 0xff,
             seq_index: 0,
             seq: [0; 8],
             crtc_index: 0,
@@ -161,6 +171,31 @@ impl Vga {
         runtime::dos::watch_frame_copies(LFB_BASE, vesa.width * vesa.height / 4);
     }
 
+    /// Banked VBE modes: the framebuffer is LFB_BASE.., and window A (A0000h-AFFFFh) holds a
+    /// copy of the bank it shows. Write the window back into the framebuffer (before the frame
+    /// is shown, and before the bank changes).
+    pub fn sync_window(&mut self, memory: &mut Memory) {
+        if let Some(v) = self.vesa.filter(|v| v.banked) {
+            let at = (LFB_BASE + v.bank * 0x10000) as usize;
+            memory.bytes.copy_within(0xa0000..0xb0000, at);
+        }
+    }
+
+    /// 4F05h: show bank `bank` (64 KB units) in window A; false if it's past the framebuffer
+    /// or no banked mode is set.
+    pub fn set_bank(&mut self, bank: u32, memory: &mut Memory) -> bool {
+        match self.vesa {
+            Some(v) if v.banked && bank < VRAM / 0x10000 => {
+                self.sync_window(memory);
+                let from = (LFB_BASE + bank * 0x10000) as usize;
+                memory.bytes.copy_within(from..from + 0x10000, 0xa0000);
+                self.vesa = Some(Vesa { bank, ..v });
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn set_dac(&mut self, index: u8, rgb: [u8; 3]) {
         self.dac[index as usize] = rgb.map(|c| c & 63);
         self.palette_dirty = true;
@@ -173,8 +208,21 @@ impl Vga {
     /// Writes to the DAC and attribute ports (0x3c0-0x3c9).
     pub fn dac_out(&mut self, port: u16, v: u8) {
         match port {
-            0x3c7 => self.read_index = (v, 0),
-            0x3c8 => self.write_index = (v, 0),
+            // The pixel mask: ANDed with each pixel before the DAC; only FFh (all) is drawn so.
+            0x3c6 => {
+                if v != 0xff {
+                    super::todo_once(format!("VGA pixel mask {v:02x}h (not applied)"));
+                }
+                self.dac_mask = v;
+            }
+            0x3c7 => {
+                self.read_index = (v, 0);
+                self.dac_reading = true;
+            }
+            0x3c8 => {
+                self.write_index = (v, 0);
+                self.dac_reading = false;
+            }
             0x3c9 => {
                 let (i, c) = self.write_index;
                 self.dac[i as usize][c as usize] = v & 63;
@@ -191,7 +239,15 @@ impl Vga {
 
     pub fn dac_in(&mut self, port: u16) -> u8 {
         match port {
-            0x3c7 => 0, // DAC state: in write mode
+            0x3c6 => self.dac_mask,
+            // DAC state: bits 1-0 are 00b in write mode, 11b in read mode.
+            0x3c7 => {
+                if self.dac_reading {
+                    3
+                } else {
+                    0
+                }
+            }
             0x3c8 => self.write_index.0,
             0x3c9 => {
                 let (i, c) = self.read_index;
@@ -241,7 +297,13 @@ impl Vga {
 
     /// Show the frame in the VGA window, at most 70 times a second (`force`: now). Periodic
     /// (poll_host) unless `force`; see frame_done.
-    pub fn present(&mut self, memory: &Memory, now: u32, force: bool) {
+    pub fn present(
+        &mut self,
+        memory: &Memory,
+        now: u32,
+        force: bool,
+        cursor: Option<((i32, i32), super::bios::CursorShape)>,
+    ) {
         if self.mode != 0x13 && self.vesa.is_none() {
             return;
         }
@@ -279,7 +341,15 @@ impl Vga {
             }
         };
         self.last_present = now;
-        let pixels = &memory.bytes[base..][..(width * height) as usize];
+        let mut pixels = &memory.bytes[base..][..(width * height) as usize];
+        // The mouse cursor (int 33h), over the frame in mode 13h.
+        let with_cursor;
+        if let (Some((at, shape)), None) = (cursor, self.vesa) {
+            let mut buf = pixels.to_vec();
+            draw_cursor(&mut buf, width, height, at, &shape);
+            with_cursor = buf;
+            pixels = &with_cursor;
+        }
         let palette = self.palette();
         self.palette_dirty = false;
         if super::pace::on() {
@@ -303,9 +373,42 @@ impl Vga {
     }
 
     /// The program finished a frame (pace.rs): show it now.
-    pub fn frame_done(&mut self, memory: &Memory, now: u32) {
+    pub fn frame_done(
+        &mut self,
+        memory: &Memory,
+        now: u32,
+        cursor: Option<((i32, i32), super::bios::CursorShape)>,
+    ) {
         self.frame_done_at = Some(now);
-        self.present(memory, now, true);
+        self.present(memory, now, true, cursor);
+    }
+}
+
+/// Draw the mouse cursor over a frame (`width` x `height`, a byte a pixel) with its top-left
+/// at `at`, as the mouse driver does in mode 13h: where a screen mask bit is 0 the pixel is
+/// ANDed to 0, where a cursor mask bit is 1 it is XORed with 0Fh (white).
+pub fn draw_cursor(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    at: (i32, i32),
+    shape: &super::bios::CursorShape,
+) {
+    for row in 0..16 {
+        for col in 0..16 {
+            let (x, y) = (at.0 + col, at.1 + row);
+            if !(0..width as i32).contains(&x) || !(0..height as i32).contains(&y) {
+                continue;
+            }
+            let bit = 0x8000u16 >> col;
+            let p = &mut buf[(y as u32 * width + x as u32) as usize];
+            if shape.screen[row as usize] & bit == 0 {
+                *p = 0;
+            }
+            if shape.cursor[row as usize] & bit != 0 {
+                *p ^= 0x0f;
+            }
+        }
     }
 }
 
@@ -357,6 +460,13 @@ pub fn console_write(bytes: &[u8]) {
             b => buf.push(b),
         }
     }
+}
+
+/// Unit tests: what the console has been sent since the last call (lines and the unfinished
+/// one).
+#[cfg(test)]
+pub fn take_console() -> Vec<u8> {
+    std::mem::take(&mut *CONSOLE.lock().unwrap())
 }
 
 pub fn flush_log() {
