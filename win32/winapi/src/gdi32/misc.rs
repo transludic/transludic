@@ -72,9 +72,15 @@ pub enum GetDeviceCapsArg {
 }
 
 #[win32_derive::dllexport]
-pub fn GetDeviceCaps(_ctx: &mut Context, _hdc: HDC, index: Result<GetDeviceCapsArg, u32>) -> i32 {
+pub fn GetDeviceCaps(_ctx: &mut Context, hdc: HDC, index: Result<GetDeviceCapsArg, u32>) -> i32 {
+    // Wine: dlls/win32u/dc.c NtGdiGetDeviceCaps (the display driver's answers, nulldrv_GetDeviceCaps).
     // An index not in the enum (SHADEBLENDCAPS 120, COLORMGMTCAPS 121, a garbage one): 0, as
     // for the known ones not answered.
+    if super::lock().dcs.get(hdc).is_none() {
+        // (get_dc_ptr: an unknown DC is 0, ERROR_INVALID_HANDLE)
+        crate::kernel32::set_last_error(6);
+        return 0;
+    }
     let index = match index {
         Ok(index) => index,
         Err(index) => {
@@ -91,8 +97,24 @@ pub(crate) fn device_caps(index: GetDeviceCapsArg) -> i32 {
     match index {
         // Wine: dlls/win32u/driver.c nulldrv_GetDeviceCaps: HORZSIZE/VERTSIZE in millimetres
         // from the resolution and LOGPIXELS (muldiv(res, 254, dpi * 10)).
-        HORZSIZE => super::muldiv(device_caps(HORZRES), 254, device_caps(LOGPIXELSX) * 10),
-        VERTSIZE => super::muldiv(device_caps(VERTRES), 254, device_caps(LOGPIXELSY) * 10),
+        HORZSIZE => super::muldiv(
+            device_caps(HORZRES),
+            254,
+            device_caps(LOGPIXELSX).wrapping_mul(10),
+        ),
+        VERTSIZE => super::muldiv(
+            device_caps(VERTRES),
+            254,
+            device_caps(LOGPIXELSY).wrapping_mul(10),
+        ),
+        // Wine: dlls/win32u/driver.c nulldrv_GetDeviceCaps's constants.
+        DRIVERVERSION => 0x4000,
+        TECHNOLOGY => 1, // DT_RASDISPLAY
+        NUMBRUSHES | NUMPENS => -1,
+        CLIPCAPS => 1, // CP_RECTANGLE
+        ASPECTX | ASPECTY => 36,
+        ASPECTXY => 51, // (int)(hypot(36, 36) + 0.5)
+        NUMRESERVED => 20,
         NUMCOLORS => -1i32, // true color
         BITSPIXEL => 32,
         PLANES => 1,

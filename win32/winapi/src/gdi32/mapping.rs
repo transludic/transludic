@@ -50,16 +50,21 @@ pub fn muldiv(a: i32, b: i32, c: i32) -> i32 {
     if c == 0 {
         return -1;
     }
+    // (i64: every product and sum of two i32s fits.)
     let (a, c) = if c < 0 {
-        (-(a as i64), -(c as i64))
+        ((a as i64).wrapping_neg(), (c as i64).wrapping_neg())
     } else {
         (a as i64, c as i64)
     };
-    let p = a * b as i64;
+    let p = a.wrapping_mul(b as i64);
+    let half = c >> 1; // (c > 0)
     let r = if (a < 0) == ((b as i64) < 0) {
-        (p + c / 2) / c
+        p.wrapping_add(half).checked_div(c)
     } else {
-        (p - c / 2) / c
+        p.wrapping_sub(half).checked_div(c)
+    };
+    let Some(r) = r else {
+        return -1;
     };
     if !(-2147483647..=2147483647).contains(&r) {
         -1
@@ -109,11 +114,11 @@ impl Mapping {
             return true;
         }
         let (size, res) = device_size_res();
-        let metric = |wx: i32, wy: i32| ((wx, wy), (res.0, -res.1));
+        let metric = |wx: i32, wy: i32| ((wx, wy), (res.0, res.1.wrapping_neg()));
         let (wnd, vport) = match mode {
             MM_TEXT => ((1, 1), (1, 1)),
-            MM_LOMETRIC | MM_ISOTROPIC => metric(size.0 * 10, size.1 * 10),
-            MM_HIMETRIC => metric(size.0 * 100, size.1 * 100),
+            MM_LOMETRIC | MM_ISOTROPIC => metric(size.0.wrapping_mul(10), size.1.wrapping_mul(10)),
+            MM_HIMETRIC => metric(size.0.wrapping_mul(100), size.1.wrapping_mul(100)),
             MM_LOENGLISH => metric(muldiv(1000, size.0, 254), muldiv(1000, size.1, 254)),
             MM_HIENGLISH => metric(muldiv(10000, size.0, 254), muldiv(10000, size.1, 254)),
             MM_TWIPS => metric(muldiv(14400, size.0, 254), muldiv(14400, size.1, 254)),
@@ -379,7 +384,10 @@ fn scale_ext(ctx: &mut Context, hdc: HDC, f: [i32; 4], out: u32, viewport: bool)
             return (old, false);
         }
         let scale = |v: i32, n: i32, d: i32| {
-            let s = (v as i64 * n as i64 / d as i64) as i32;
+            let s = (v as i64)
+                .wrapping_mul(n as i64)
+                .checked_div(d as i64)
+                .unwrap_or(0) as i32;
             if s == 0 { 1 } else { s }
         };
         let new = (scale(old.0, xn, xd), scale(old.1, yn, yd));
@@ -447,7 +455,7 @@ fn transform(ctx: &mut Context, hdc: HDC, pts: u32, count: i32, to_device: bool)
         return false;
     }
     for i in 0..n {
-        let at = pts + 8 * i;
+        let at = pts.wrapping_add(i.wrapping_mul(8));
         let [x, y] = ctx.memory.read::<[i32; 2]>(at);
         let p = POINT { x, y };
         let q = if to_device {

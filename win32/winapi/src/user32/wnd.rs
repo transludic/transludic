@@ -329,7 +329,8 @@ fn get_class_info_ex(ctx: &mut Context, name: u32, out: u32, wide: bool) -> u32 
         return 0;
     };
     for (i, v) in vals.iter().enumerate() {
-        ctx.memory.write::<u32>(out + 4 * i as u32, *v);
+        ctx.memory
+            .write::<u32>(out.wrapping_add((i as u32).wrapping_mul(4)), *v);
     }
     atom as u32
 }
@@ -346,7 +347,8 @@ fn get_class_info(ctx: &mut Context, name: u32, out: u32, wide: bool) -> u32 {
         return 0;
     };
     for (i, v) in vals.iter().skip(1).take(10).enumerate() {
-        ctx.memory.write::<u32>(out + 4 * i as u32, *v);
+        ctx.memory
+            .write::<u32>(out.wrapping_add((i as u32).wrapping_mul(4)), *v);
     }
     atom as u32
 }
@@ -890,7 +892,7 @@ pub fn user_atom(name: &str) -> Option<u16> {
         Some(i) => i,
         None if ws.atoms.len() < 0x3fff => {
             ws.atoms.push(name.to_string());
-            ws.atoms.len() - 1
+            ws.atoms.len().saturating_sub(1)
         }
         None => {
             const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
@@ -899,7 +901,7 @@ pub fn user_atom(name: &str) -> Option<u16> {
             return None;
         }
     };
-    Some(0xc000 + i as u16)
+    Some(0xc000 | i as u16) // (i < 0x3fff)
 }
 
 #[win32_derive::dllexport]
@@ -1481,7 +1483,7 @@ fn client_offset(hwnd: u32) -> Option<(i32, i32)> {
     if hwnd == super::DESKTOP_HWND || legacy_host_window() == Some(hwnd) {
         return Some((0, 0));
     }
-    let (mut x, mut y) = (0, 0);
+    let (mut x, mut y) = (0i32, 0i32);
     let mut h = hwnd;
     for _ in 0..64 {
         let (style, parent, rect) =
@@ -1495,8 +1497,8 @@ fn client_offset(hwnd: u32) -> Option<(i32, i32)> {
             }
             break;
         }
-        x += rect.left;
-        y += rect.top;
+        x = x.wrapping_add(rect.left);
+        y = y.wrapping_add(rect.top);
         h = parent;
     }
     Some((x, y))
@@ -1515,8 +1517,8 @@ fn map_point(ctx: &mut Context, hwnd: u32, p: u32, sign: i32) -> bool {
         return false;
     };
     let pt = crate::POINT {
-        x: pt.x.wrapping_add(sign * dx),
-        y: pt.y.wrapping_add(sign * dy),
+        x: pt.x.wrapping_add(sign.wrapping_mul(dx)),
+        y: pt.y.wrapping_add(sign.wrapping_mul(dy)),
     };
     ptr.write(&mut ctx.memory, pt).is_some()
 }
@@ -1620,7 +1622,9 @@ fn set_class_long(hwnd: HWND, index: i32, value: u32) -> u32 {
                     return Err(ERROR_INVALID_INDEX);
                 };
                 let old = u32::from_le_bytes(b.try_into().unwrap_or([0; 4]));
-                b.copy_from_slice(&value.to_le_bytes());
+                for (d, s) in b.iter_mut().zip(value.to_le_bytes()) {
+                    *d = s;
+                }
                 return Ok(old);
             }
         };

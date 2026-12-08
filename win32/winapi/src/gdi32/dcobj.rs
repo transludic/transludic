@@ -7,10 +7,14 @@ use crate::gdi32::{self, HDC};
 /// Wine: dlls/gdi32/dc.c is_display_device: "\\.\DISPLAY<digits>".
 fn is_display_device(name: &str) -> bool {
     let prefix = r"\\.\DISPLAY";
-    name.len() > prefix.len()
-        && name.is_char_boundary(prefix.len())
-        && name[..prefix.len()].eq_ignore_ascii_case(prefix)
-        && name[prefix.len()..].bytes().all(|b| b.is_ascii_digit())
+    match (name.get(..prefix.len()), name.get(prefix.len()..)) {
+        (Some(head), Some(tail)) => {
+            head.eq_ignore_ascii_case(prefix)
+                && !tail.is_empty()
+                && tail.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
 }
 
 /// Wine: dlls/gdi32/dc.c CreateDCW: a display DC for the driver "display" (any case) or a
@@ -145,5 +149,61 @@ mod tests {
         // Wine's GdiSetBatchLimit/GdiGetBatchLimit: 1 (objects.c).
         assert_eq!(GdiSetBatchLimit(ctx, 20), 1);
         assert_eq!(GdiGetBatchLimit(ctx), 1);
+    }
+
+    /// Wine's dlls/gdi32/tests/dc.c test_dc_values (the miter limit and an invalid DC's
+    /// GetDeviceCaps) and test_DeleteDC (a deleted DC answers no GetDeviceCaps).
+    #[test]
+    fn miter_limit_and_delete_dc() {
+        use crate::gdi32::{
+            DeleteDC, GetDeviceCaps, GetDeviceCapsArg, GetMiterLimit, R2, SetMiterLimit, SetROP2,
+        };
+        const TECHNOLOGY: GetDeviceCapsArg = GetDeviceCapsArg::TECHNOLOGY;
+        const DT_RASDISPLAY: i32 = 1;
+        let mut ctx = crate::test_util::context();
+        let ctx = &mut ctx;
+        crate::guest::write_bytes(&mut ctx.memory, 0x2300, b"DISPLAY\0");
+        let hdc = CreateDCA(ctx, 0x2300, 0, 0, 0);
+        assert!(!hdc.is_null());
+        let limit = 0x2400;
+        let get = |ctx: &Context| ctx.memory.read::<f32>(limit);
+
+        crate::kernel32::set_last_error(0xdeadbeef);
+        let bad = HDC::from_raw(0xdeadbeef);
+        assert_eq!(GetDeviceCaps(ctx, bad, Ok(TECHNOLOGY)), 0);
+        assert_eq!(crate::kernel32::GetLastError(ctx), 6); // ERROR_INVALID_HANDLE
+
+        ctx.memory.write::<f32>(limit, 123.0);
+        assert!(GetMiterLimit(ctx, hdc, limit));
+        assert_eq!(get(ctx), 10.0);
+        ctx.memory.write::<f32>(limit, 456.0);
+        assert!(!SetMiterLimit(ctx, hdc, 0.9, limit));
+        assert_eq!(get(ctx), 456.0);
+        ctx.memory.write::<f32>(limit, 0.0);
+        assert!(SetMiterLimit(ctx, hdc, 1.0, limit));
+        assert_eq!(get(ctx), 10.0);
+        assert!(SetMiterLimit(ctx, hdc, 3.4, limit));
+        assert_eq!(get(ctx), 1.0);
+        assert!(GetMiterLimit(ctx, hdc, limit));
+        assert_eq!(get(ctx), 3.4);
+        assert!(SetMiterLimit(ctx, hdc, 3.6, limit));
+        assert_eq!(get(ctx), 3.4);
+        assert!(GetMiterLimit(ctx, hdc, limit));
+        assert_eq!(get(ctx), 3.6);
+
+        // test_DeleteDC
+        assert_eq!(GetObjectType(ctx, hdc), OBJ_DC);
+        assert_eq!(GetDeviceCaps(ctx, hdc, Ok(TECHNOLOGY)), DT_RASDISPLAY);
+        assert!(DeleteDC(ctx, hdc));
+        assert_eq!(GetDeviceCaps(ctx, hdc, Ok(TECHNOLOGY)), 0);
+        assert!(!DeleteDC(ctx, hdc));
+
+        // dlls/gdi32/dc.c SetROP2: a mode outside R2_BLACK..R2_WHITE is 0, ERROR_INVALID_PARAMETER.
+        let mem = gdi32::CreateCompatibleDC(ctx, HDC::null());
+        crate::kernel32::set_last_error(0xdeadbeef);
+        assert_eq!(SetROP2(ctx, mem, Err(0)), 0);
+        assert_eq!(crate::kernel32::GetLastError(ctx), 87);
+        assert_eq!(SetROP2(ctx, mem, Ok(R2::XORPEN)), R2::COPYPEN as i32);
+        assert_eq!(SetROP2(ctx, bad, Ok(R2::XORPEN)), 0);
     }
 }

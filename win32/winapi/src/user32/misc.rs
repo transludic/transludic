@@ -332,68 +332,68 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
     let digit = |i: usize| (b'0' as u16..=b'9' as u16).contains(&at(i));
     let mut out: Vec<u16> = Vec::new();
     let mut maxlen: u32 = WSPRINTF_MAX_LEN as u32;
-    let mut i = 0;
+    let mut i: usize = 0;
     while at(i) != 0 && maxlen > 1 {
         if !is(i, b'%') {
             out.push(at(i));
-            i += 1;
-            maxlen -= 1;
+            i = i.wrapping_add(1);
+            maxlen = maxlen.wrapping_sub(1);
             continue;
         }
-        i += 1;
+        i = i.wrapping_add(1);
         if is(i, b'%') {
             out.push(b'%' as u16);
-            i += 1;
-            maxlen -= 1;
+            i = i.wrapping_add(1);
+            maxlen = maxlen.wrapping_sub(1);
             continue;
         }
         // WPRINTF_ParseFormatA/W: [-][#][0][width][.precision][l|h|w|I64|I32|I]type
         let (mut flags, mut width, mut precision) = (0u32, 0u32, 0u32);
         if is(i, b'-') {
             flags |= LEFTALIGN;
-            i += 1;
+            i = i.wrapping_add(1);
         }
         if is(i, b'#') {
             flags |= PREFIX_HEX;
-            i += 1;
+            i = i.wrapping_add(1);
         }
         if is(i, b'0') {
             flags |= ZEROPAD;
-            i += 1;
+            i = i.wrapping_add(1);
         }
         while digit(i) {
             width = width
                 .wrapping_mul(10)
-                .wrapping_add((at(i) - b'0' as u16) as u32);
-            i += 1;
+                .wrapping_add(at(i).wrapping_sub(b'0' as u16) as u32);
+            i = i.wrapping_add(1);
         }
         if is(i, b'.') {
-            i += 1;
+            i = i.wrapping_add(1);
             while digit(i) {
                 precision = precision
                     .wrapping_mul(10)
-                    .wrapping_add((at(i) - b'0' as u16) as u32);
-                i += 1;
+                    .wrapping_add(at(i).wrapping_sub(b'0' as u16) as u32);
+                i = i.wrapping_add(1);
             }
         }
         if is(i, b'l') {
             flags |= LONG;
-            i += 1;
+            i = i.wrapping_add(1);
         } else if is(i, b'h') {
             flags |= SHORT;
-            i += 1;
+            i = i.wrapping_add(1);
         } else if is(i, b'w') {
             flags |= WIDE;
-            i += 1;
+            i = i.wrapping_add(1);
         } else if is(i, b'I') {
-            if is(i + 1, b'6') && is(i + 2, b'4') {
+            if is(i.wrapping_add(1), b'6') && is(i.wrapping_add(2), b'4') {
                 flags |= I64;
-                i += 3;
-            } else if is(i + 1, b'3') && is(i + 2, b'2') {
-                i += 3;
+                i = i.wrapping_add(3);
+            } else if is(i.wrapping_add(1), b'3') && is(i.wrapping_add(2), b'2') {
+                i = i.wrapping_add(3);
             } else {
                 flags |= INTPTR;
-                i += 1;
+                i = i.wrapping_add(1);
             }
         }
         let ty = match at(i) as u8 as char {
@@ -457,7 +457,7 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
             }
             'u' => Ty::Unsigned,
             'p' => {
-                width = 2 * slot;
+                width = slot.wrapping_mul(2);
                 flags |= ZEROPAD | INTPTR | UPPER_HEX;
                 Ty::Hexa
             }
@@ -469,7 +469,7 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
             _ => Ty::Unknown,
         };
         if ty != Ty::Unknown {
-            i += 1; // (an unknown type character is printed as a normal one)
+            i = i.wrapping_add(1); // (an unknown type character is printed as a normal one)
         }
         let mut next = |n: u32| {
             let v = if n == 8 {
@@ -477,7 +477,7 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
             } else {
                 ctx.memory.read::<u32>(arg_addr) as u64
             };
-            arg_addr += n.max(slot);
+            arg_addr = arg_addr.wrapping_add(n.max(slot));
             v
         };
         // The argument (WPRINTF_DATA).
@@ -501,7 +501,7 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
             Ty::Unknown => {}
         }
         // WPRINTF_GetLen: the units to print (precision) and their source.
-        let limit = maxlen - 1;
+        let limit = maxlen.saturating_sub(1);
         if flags & LEFTALIGN != 0 {
             flags &= !ZEROPAD;
         }
@@ -586,7 +586,7 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
                 // for %x only: for %d it would copy two bytes past the digits. Here only %x has
                 // it.)
                 if flags & PREFIX_HEX != 0 && ty == Ty::Hexa {
-                    len += 2;
+                    len = len.wrapping_add(2);
                 }
             }
             Ty::Unknown => {
@@ -606,8 +606,8 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
                 if ty == Ty::Hexa && flags & PREFIX_HEX != 0 && maxlen > 3 {
                     out.push(b'0' as u16);
                     out.push(if flags & UPPER_HEX != 0 { b'X' } else { b'x' } as u16);
-                    maxlen -= 2;
-                    len -= 2;
+                    maxlen = maxlen.wrapping_sub(2);
+                    len = len.wrapping_sub(2);
                 }
                 let sign = usize::from(ty != Ty::Unsigned && body.first() == Some(&(b'-' as u16)));
                 if sign == 1 {
@@ -655,6 +655,7 @@ fn varargs_sp(ctx: &Context) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn wsprintfW(ctx: &mut Context) -> i32 {
+    // Wine: dlls/user32/wsprintf.c wsprintfW (wvsnprintfW, ported as wsprintf_core).
     // Cdecl varargs: declared with no args so the wrapper leaves the caller's stack alone.
     // [sp] = return addr, [sp+slot] = dst, [sp+2*slot] = fmt, [sp+3*slot...] = args.
     let (sp, slot) = (varargs_sp(ctx), varargs_slot(ctx));
@@ -672,6 +673,7 @@ pub fn wsprintfW(ctx: &mut Context) -> i32 {
 
 #[win32_derive::dllexport]
 pub fn wsprintfA(ctx: &mut Context) -> i32 {
+    // Wine: dlls/user32/wsprintf.c wsprintfA (wvsnprintfA, ported as wsprintf_core).
     let (sp, slot) = (varargs_sp(ctx), varargs_slot(ctx));
     let dst = ctx.memory.read::<u32>(sp + slot);
     let fmt: Vec<u16> = ctx
@@ -690,6 +692,7 @@ pub fn wsprintfA(ctx: &mut Context) -> i32 {
 /// wvsprintfA: wsprintfA with its arguments in a va_list.
 #[win32_derive::dllexport]
 pub fn wvsprintfA(ctx: &mut Context, lpOutput: u32, lpFmt: u32, arglist: u32) -> i32 {
+    // Wine: dlls/user32/wsprintf.c wvsprintfA.
     let fmt: Vec<u16> = ctx
         .memory
         .read_cstr(lpFmt)
