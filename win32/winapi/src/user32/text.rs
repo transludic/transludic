@@ -583,15 +583,28 @@ fn draw_text_ex_w(
     cchText: i32,
     lprc: u32,
     format: u32,
-    dtp: Option<Dtp>,
+    dtp: Result<Option<Dtp>, ()>,
 ) -> i32 {
+    // Wine's order: no string; then no DC's metrics (before the string is read: an invalid DC
+    // ignores the other arguments); then a count of 0 is the line height; only then a
+    // DRAWTEXTPARAMS of the wrong size, 0.
     if lpchText == 0 {
         return 0;
     }
+    let Some(tm) = gdi32::dc_text_metrics(hdc) else {
+        return 0;
+    };
     let first = ctx.memory.read::<u16>(lpchText);
     if first != 0 && cchText == 0 {
-        return gdi32::dc_text_metrics(hdc).map_or(0, |tm| tm.height);
+        return if format & DT_EXTERNALLEADING != 0 {
+            tm.height.saturating_add(tm.external_leading)
+        } else {
+            tm.height
+        };
     }
+    let Ok(dtp) = dtp else {
+        return 0;
+    };
     let count = if cchText == -1 {
         let n = wstrlen(ctx, lpchText);
         if n == 0 {
@@ -635,7 +648,8 @@ fn draw_text_ex_a(
     draw_text(ctx, hdc, &text, lprc, format, dtp)
 }
 
-// Wine: dlls/user32/text.c DrawTextExW (a DRAWTEXTPARAMS of the wrong size: 0)
+// Wine: dlls/user32/text.c DrawTextExW (no string or DC: 0; a count of 0 the line height; then
+// a DRAWTEXTPARAMS of the wrong size: 0)
 #[win32_derive::dllexport]
 pub fn DrawTextExW(
     ctx: &mut Context,
@@ -646,10 +660,8 @@ pub fn DrawTextExW(
     format: u32,
     lpdtp: u32,
 ) -> i32 {
-    match read_dtp(ctx, lpdtp) {
-        Ok(dtp) => draw_text_ex_w(ctx, hdc, lpchText, cchText, lprc, format, dtp),
-        Err(()) => 0,
-    }
+    let dtp = read_dtp(ctx, lpdtp);
+    draw_text_ex_w(ctx, hdc, lpchText, cchText, lprc, format, dtp)
 }
 
 // Wine: dlls/user32/text.c DrawTextExA (no DC: ERROR_INVALID_HANDLE; the text through the
@@ -695,7 +707,7 @@ pub fn DrawTextW(
     format: u32,
 ) -> i32 {
     let (dtp, format) = draw_text_params(format);
-    draw_text_ex_w(ctx, hdc, lpchText, cchText, lprc, format, dtp)
+    draw_text_ex_w(ctx, hdc, lpchText, cchText, lprc, format, Ok(dtp))
 }
 
 // Wine: dlls/user32/text.c DrawTextA
@@ -959,6 +971,29 @@ mod tests {
     fn w(hdc: HDC, s: &str) -> i32 {
         let t: Vec<u32> = s.chars().map(|c| c as u32).collect();
         width(hdc, &t)
+    }
+
+    /// DrawTextExW checks in Wine's order (dlls/user32/text.c DrawTextExW).
+    #[test]
+    fn draw_text_ex_checks_in_wines_order() {
+        let mut ctx = context();
+        let hdc = dc(&mut ctx, 8, 8);
+        let lh = gdi32::dc_text_metrics(hdc).unwrap().height;
+        put_w(&mut ctx, "Hi");
+        set_rect(&mut ctx, [0, 0, 100, 100]);
+        // Wine's user32 text.c test_DrawTextCalcRect: a DRAWTEXTPARAMS of the wrong size
+        // doesn't stop a count of 0 being the line height, nor is uiLengthDrawn written.
+        let dtp = 0x3200;
+        ctx.memory.write::<[i32; 5]>(dtp, [-1, 0, 0, 0, 1337]);
+        assert_eq!(DrawTextExW(&mut ctx, hdc, STR, 0, RECT, 0, dtp), lh);
+        assert_eq!(ctx.memory.read::<i32>(dtp + 16), 1337);
+        assert_eq!(DrawTextExW(&mut ctx, hdc, STR, -1, RECT, 0, dtp), 0);
+        // An invalid DC: 0, its other arguments unread (no access at 0xdeadbeef).
+        let bad = HDC::from_raw(0xdead_beef);
+        assert_eq!(
+            DrawTextExW(&mut ctx, bad, 0xdead_beef, 100000, RECT, 0, 0),
+            0
+        );
     }
 
     /// DT_CALCRECT: one line's width and height; word breaking makes lines; a prefix
