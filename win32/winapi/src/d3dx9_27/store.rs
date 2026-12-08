@@ -23,8 +23,31 @@ pub fn fnv64(data: &[u8], seed: u64) -> u64 {
 
 pub const FNV_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// The key of a compile: the source's hash, then a hash of the defines and flags.
+/// The key of a compile (deusex-web tools/shadercap/capkey.py, KEY SPEC v1): the source's
+/// hash, then a hash of the defines and flags. An effect's key (`.fxo`); a preprocess (`.pp`)
+/// is keyed the same with flags 0.
 pub fn key(source: &[u8], defines: &[(String, String)], flags: u32) -> String {
+    key_tail(source, defines, flags, &[])
+}
+
+/// A shader compile's key (`.cso`): the defines and flags, then the tail
+/// `function\0profile\0` (a NULL pointer as "").
+pub fn shader_key(
+    source: &[u8],
+    defines: &[(String, String)],
+    flags: u32,
+    function: &str,
+    profile: &str,
+) -> String {
+    let mut tail = Vec::new();
+    for s in [function, profile] {
+        tail.extend_from_slice(s.as_bytes());
+        tail.push(0);
+    }
+    key_tail(source, defines, flags, &tail)
+}
+
+fn key_tail(source: &[u8], defines: &[(String, String)], flags: u32, tail: &[u8]) -> String {
     let mut d = Vec::new();
     for (n, v) in defines {
         d.extend_from_slice(n.as_bytes());
@@ -33,6 +56,7 @@ pub fn key(source: &[u8], defines: &[(String, String)], flags: u32) -> String {
         d.push(0);
     }
     d.extend_from_slice(&flags.to_le_bytes());
+    d.extend_from_slice(tail);
     format!(
         "{:016x}-{:016x}",
         fnv64(source, FNV_SEED),
@@ -46,8 +70,23 @@ fn store_dir() -> String {
 
 /// The compiled effect stored for `key`, if the ingest made one.
 pub fn lookup(key: &str) -> Option<Vec<u8>> {
-    let path = kernel32::resolve_path(&format!("{}\\{key}.fxo", store_dir()));
+    lookup_ext(key, "fxo")
+}
+
+/// The store's `<key>.<ext>` (fxo: an effect, cso: a shader, pp: preprocessed text).
+pub fn lookup_ext(key: &str, ext: &str) -> Option<Vec<u8>> {
+    let path = kernel32::resolve_path(&format!("{}\\{key}.{ext}", store_dir()));
     host::fs::read(&path).ok()
+}
+
+/// A compile the store has no result for: a `THESEUS_SHADER_STORE_MISS {json}` report (the
+/// page's telemetry on the web), naming the call and the key, for the next shadercap ingest.
+pub fn report_miss(api: &str, key: &str, ext: &str) {
+    log::warn!("d3dx: {api}: no {key}.{ext} in the shader store (tools/shadercap)");
+    host::report(
+        "shader_store_miss",
+        &format!(r#"{{"api":"{api}","key":"{key}","ext":"{ext}"}}"#),
+    );
 }
 
 /// `#include` names in HLSL source ("..." and <...>), conditionals ignored.
@@ -77,7 +116,7 @@ pub fn includes(src: &[u8]) -> Vec<String> {
 }
 
 /// Call the game's ID3DXInclude::Open for `name` (local include): the file's bytes.
-fn open_include(ctx: &mut Context, include: u32, name: &str) -> Option<Vec<u8>> {
+pub(super) fn open_include(ctx: &mut Context, include: u32, name: &str) -> Option<Vec<u8>> {
     let (scratch, name_ptr) = {
         let k = kernel32::lock();
         let scratch = k.process_heap.alloc(&mut ctx.memory, 8);
@@ -100,7 +139,7 @@ fn open_include(ctx: &mut Context, include: u32, name: &str) -> Option<Vec<u8>> 
         ctx.call_guest(f, &[include, data]);
         Some(v)
     } else {
-        log::warn!("d3dx: capture: include {name} not opened ({hr:#x})");
+        log::warn!("d3dx: include {name} not opened ({hr:#x})");
         None
     };
     let k = kernel32::lock();
