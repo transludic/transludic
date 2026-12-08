@@ -276,8 +276,10 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ),
     // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
     ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
-    // Appended last, so the builtins of every existing program keep their numbers: d3dx9_27's
-    // ID3DXConstantTable (D3DXGetShaderConstantTable).
+    // d3dx9_27's ID3DXConstantTable (D3DXGetShaderConstantTable). Its place in this list doesn't
+    // matter for numbering: tc numbers a program's builtins in sorted name order (layout.rs), so
+    // every d3dx9_27 importer gains these 27 and its later builtins shift. Only a separate DLL
+    // name (as opengl32_core or d3d9_validator below) leaves other programs' numbers alone.
     ("d3dx9_27", d3dx9_27::ID3DXConstantTable::EXPORTS),
     // DirectPlay's and DirectPlayLobby's COM methods and class objects (dplayx.rs), last, so no
     // program's builtins renumber.
