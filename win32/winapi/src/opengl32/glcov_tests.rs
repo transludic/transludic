@@ -1532,3 +1532,174 @@ fn texture_level_parameters() {
     assert_eq!(get(ctx, GL_TEXTURE_2D, 12, WIDTH), -7);
     assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
 }
+
+/// GL 1.1 spec 2.8: glArrayElement(i) is glColor, glTexCoord and (last) glVertex of the
+/// enabled arrays' element i, so the current color and texture coordinates become the
+/// element's, a disabled array is not read and a disabled vertex array emits no vertex (Mesa:
+/// main/api_arrayelt.c).
+#[test]
+fn array_element_sets_the_current_attributes() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_FLOAT: u32 = 0x1406;
+    const GL_VERTEX_ARRAY: u32 = 0x8074;
+    const GL_COLOR_ARRAY: u32 = 0x8076;
+    const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078;
+    let (pos, col, tex) = (SCRATCH + 0x100, SCRATCH + 0x200, SCRATCH + 0x300);
+    put::<f32>(
+        ctx,
+        pos,
+        &[-1., -1., 0., 1., -1., 0., 1., 1., 0., -1., 1., 0.],
+    );
+    put::<f32>(
+        ctx,
+        col,
+        &[0., 0., 0., 0.5, 0.25, 1., 0., 1., 0., 0., 0., 1.],
+    );
+    put::<f32>(ctx, tex, &[0., 0., 0.75, 0.5, 0., 0., 0., 0.]);
+    glVertexPointer(ctx, 3, GL_FLOAT, 0, pos);
+    glColorPointer(ctx, 3, GL_FLOAT, 0, col);
+    glTexCoordPointer(ctx, 2, GL_FLOAT, 0, tex);
+    glColor4f(ctx, 0.1, 0.2, 0.3, 0.4);
+    glTexCoord4f(ctx, 9., 9., 9., 9.);
+    // Disabled arrays leave the current values.
+    glArrayElement(ctx, 1);
+    assert!(
+        close(&color(ctx), &[0.1, 0.2, 0.3, 0.4]),
+        "{:?}",
+        color(ctx)
+    );
+    glEnableClientState(ctx, GL_COLOR_ARRAY);
+    glEnableClientState(ctx, GL_TEXTURE_COORD_ARRAY);
+    glArrayElement(ctx, 1);
+    // A 3-component color array: alpha 1; 2-component coordinates: r 0, q 1.
+    assert!(close(&color(ctx), &[0.5, 0.25, 1., 1.]), "{:?}", color(ctx));
+    assert_eq!(
+        floats(ctx, GL_CURRENT_TEXTURE_COORDS, 4),
+        [0.75, 0.5, 0., 1.]
+    );
+    // With the vertex array disabled no vertex is emitted: a quad of glArrayElement draws
+    // nothing; enabled, it covers the viewport in the 4th element's color (smooth shading
+    // mixes them, so the center isn't the clear color).
+    glDisableClientState(ctx, GL_TEXTURE_COORD_ARRAY);
+    clear(ctx, [0., 0., 0., 0.]);
+    glBegin(ctx, GL_QUADS);
+    for i in 0..4 {
+        glArrayElement(ctx, i);
+    }
+    glEnd(ctx);
+    assert_eq!(center(), [0, 0, 0, 0]);
+    glEnableClientState(ctx, GL_VERTEX_ARRAY);
+    glBegin(ctx, GL_QUADS);
+    for i in 0..4 {
+        glArrayElement(ctx, i);
+    }
+    glEnd(ctx);
+    assert_ne!(center(), [0, 0, 0, 0]);
+    assert!(close(&color(ctx), &[0., 0., 1., 1.]), "{:?}", color(ctx));
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+}
+
+/// 2.9.2: glFrustum with near or far <= 0, near == far, left == right or bottom == top, and
+/// glOrtho with left == right, bottom == top or near == far, are GL_INVALID_VALUE and leave the
+/// matrix (Mesa: main/matrix.c matrix_frustum, matrix_ortho).
+#[test]
+fn frustum_and_ortho_reject_degenerate_volumes() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let m = |ctx: &mut Context| floats(ctx, GL_MODELVIEW_MATRIX, 16);
+    let id = m(ctx);
+    for (l, r, b, t, n, f) in [
+        (-1., 1., -1., 1., 0., 10.),
+        (-1., 1., -1., 1., 1., -10.),
+        (-1., 1., -1., 1., 2., 2.),
+        (1., 1., -1., 1., 1., 10.),
+        (-1., 1., 2., 2., 1., 10.),
+    ] {
+        glFrustum(ctx, l, r, b, t, n, f);
+        assert_eq!(
+            glGetError(ctx),
+            GL_INVALID_VALUE,
+            "frustum {l} {r} {b} {t} {n} {f}"
+        );
+    }
+    for (l, r, b, t, n, f) in [
+        (1., 1., -1., 1., -1., 1.),
+        (-1., 1., 0., 0., -1., 1.),
+        (-1., 1., -1., 1., 3., 3.),
+    ] {
+        glOrtho(ctx, l, r, b, t, n, f);
+        assert_eq!(
+            glGetError(ctx),
+            GL_INVALID_VALUE,
+            "ortho {l} {r} {b} {t} {n} {f}"
+        );
+    }
+    assert_eq!(m(ctx), id);
+    // A negative near plane is fine for glOrtho.
+    glOrtho(ctx, -1., 1., -1., 1., -1., 1.);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+}
+
+/// 3.8.1: an internal format outside tables 3.15/3.16 is GL_INVALID_VALUE and specifies no
+/// image; glTexParameterf in a GL_COMPILE_AND_EXECUTE list is recorded once (5.4).
+#[test]
+fn tex_image_internal_format_and_tex_parameterf_in_lists() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_TEXTURE_2D: u32 = 0x0de1;
+    const GL_RGBA: u32 = 0x1908;
+    const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+    const GL_NEAREST: f32 = 0x2600 as f32;
+    glBindTexture(ctx, GL_TEXTURE_2D, 5);
+    glTexImage2D(
+        ctx,
+        GL_TEXTURE_2D,
+        0,
+        0x1234,
+        2,
+        2,
+        0,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        SCRATCH,
+    );
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+    glGetTexLevelParameteriv(ctx, GL_TEXTURE_2D, 0, 0x1000, SCRATCH + 0x100);
+    assert_eq!(ctx.memory.read::<i32>(SCRATCH + 0x100), 0);
+    glNewList(ctx, 7, GL_COMPILE_AND_EXECUTE);
+    glTexParameterf(ctx, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glEndList(ctx);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    let n = super::list::len(7);
+    assert_eq!(n, Some(1));
+}
+
+/// GL 1.1 table 4.7: glHint takes the five GL 1.1 targets and GL_DONT_CARE, GL_FASTEST or
+/// GL_NICEST, else GL_INVALID_ENUM and nothing changes (Mesa: main/hint.c _mesa_Hint).
+/// glGet(GL_STENCIL_REF) is the reference clamped to [0, 2^s - 1], s = 8 here (Mesa:
+/// main/stencil.h _mesa_get_stencil_ref).
+#[test]
+fn hint_enums_and_stencil_ref_clamp() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_FOG_HINT: u32 = 0x0c54;
+    const GL_NICEST: u32 = 0x1102;
+    const GL_DONT_CARE: u32 = 0x1100;
+    assert_eq!(ints(ctx, GL_FOG_HINT, 1), [GL_DONT_CARE as i32]);
+    glHint(ctx, GL_FOG_HINT, GL_NICEST);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    assert_eq!(ints(ctx, GL_FOG_HINT, 1), [GL_NICEST as i32]);
+    glHint(ctx, GL_FOG_HINT, 0x1234);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    glHint(ctx, 0x1234, GL_NICEST);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    assert_eq!(ints(ctx, GL_FOG_HINT, 1), [GL_NICEST as i32]);
+    const GL_ALWAYS: u32 = 0x0207;
+    const GL_STENCIL_REF: u32 = 0x0b97;
+    glStencilFunc(ctx, GL_ALWAYS, 300, 0xff);
+    assert_eq!(ints(ctx, GL_STENCIL_REF, 1), [255]);
+    glStencilFunc(ctx, GL_ALWAYS, -5i32 as _, 0xff);
+    assert_eq!(ints(ctx, GL_STENCIL_REF, 1), [0]);
+}

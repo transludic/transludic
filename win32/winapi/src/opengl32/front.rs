@@ -560,6 +560,16 @@ impl Gl {
                 }
             }),
             (6 | 9, []) => {}
+            // GL_POINTS (0), GL_LINES (1), GL_LINE_LOOP (2), GL_LINE_STRIP (3): this front
+            // draws triangles only (GL 1.1 spec 3.3, 3.4 rasterize points and lines). Registered.
+            (0, _) => crate::faked::faked!(
+                "opengl32",
+                "GL_POINTS not drawn on the GL 1.x front (GL 1.1 spec 3.3)"
+            ),
+            (1..=3, _) => crate::faked::faked!(
+                "opengl32",
+                "GL_LINES/GL_LINE_LOOP/GL_LINE_STRIP not drawn on the GL 1.x front (GL 1.1 spec 3.4)"
+            ),
             _ => log::warn!("OpenGL: primitive {mode} not drawn"),
         }
     }
@@ -609,11 +619,12 @@ fn read_array(ctx: &Context, a: &Array, i: u32, out: &mut [f32]) {
     } else {
         a.size * elem
     };
-    let base = a.ptr + i * stride;
-    for k in 0..a.size.min(out.len() as u32) {
-        out[k as usize] = match a.ty {
-            GL_FLOAT => ctx.memory.read::<f32>(base + 4 * k),
-            GL_UNSIGNED_BYTE => ctx.memory.read::<u8>(base + k) as f32 / 255.,
+    // Wrapping: the index and stride are the program's (a negative glArrayElement index too).
+    let base = a.ptr.wrapping_add(i.wrapping_mul(stride));
+    for (k, o) in (0..a.size).zip(out.iter_mut()) {
+        *o = match a.ty {
+            GL_FLOAT => ctx.memory.read::<f32>(base.wrapping_add(k.wrapping_mul(4))),
+            GL_UNSIGNED_BYTE => ctx.memory.read::<u8>(base.wrapping_add(k)) as f32 / 255.,
             t => {
                 log::warn!("OpenGL: array type {t:#x}");
                 0.
@@ -689,19 +700,27 @@ pub fn read_pixels(
         log::warn!("glReadPixels: format {format:#x} type {ty:#x} not supported");
         return;
     }
-    let (w, h) = (width as usize, height as usize);
-    let Some(n) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+    // Only the part inside the window is read and written (pack::clip): the program's size
+    // can't make this allocate more than the framebuffer.
+    let Some((rgba, c, align)) = with(|g| {
+        let fb = (i64::from(g.r.width), i64::from(g.r.height));
+        let c = super::pack::clip(x.into(), y.into(), width.into(), height.into(), fb)?;
+        let n = c.w.checked_mul(c.h)?.checked_mul(4)?;
+        let mut rgba = vec![0; n];
+        g.flush();
+        let (cx, cy) = (i32::try_from(c.x).ok()?, i32::try_from(c.y).ok()?);
+        let (cw, ch) = (i32::try_from(c.w).ok()?, i32::try_from(c.h).ok()?);
+        g.r.read_rect(cx, cy, cw, ch, &mut rgba);
+        Some((rgba, c, g.pack_align as usize))
+    }) else {
         return;
     };
-    let mut rgba = vec![0; n];
-    let align = with(|g| {
-        g.flush();
-        g.r.read_rect(x, y, width, height, &mut rgba);
-        g.pack_align as usize
-    });
-    if let Some(out) = super::pack::pack(&rgba, w, h, format, ty, align) {
-        let mut at = pixels;
-        for &b in &out {
+    let Some(rows) = super::pack::place(&rgba, c, width as usize, format, ty, align) else {
+        return;
+    };
+    for (off, row) in rows {
+        let mut at = pixels.wrapping_add(off);
+        for b in row {
             ctx.memory.write::<u8>(at, b);
             at = at.wrapping_add(1);
         }
@@ -1135,21 +1154,36 @@ pub fn glArrayElement(ctx: &mut Context, i: i32) {
         );
         return;
     }
-    // Compiled as the vertex the arrays give now (GL 1.1 spec 5.4).
-    let v = with(|g| array_vertex(ctx, g, i as u32));
-    if list::save(move |_| push_vertex(v)) {
-        return;
+    // GL 1.1 spec 2.8: the enabled arrays' element i, as glColor, glTexCoord and (last)
+    // glVertex would give it, so the current color and texture coordinates follow and a
+    // disabled vertex array emits no vertex (Mesa: main/api_arrayelt.c). Through the
+    // canonical commands, a display list records the values the arrays hold now (5.4).
+    let i = i as u32;
+    let (color, tc, pos) = with(|g| {
+        let read = |a: &Array, init: [f32; 4]| {
+            a.enabled.then(|| {
+                let mut v = init;
+                read_array(ctx, a, i, &mut v);
+                v
+            })
+        };
+        // A 3-component color has alpha 1; s, t given, r 0 and q 1; x, y, z given, w 1.
+        Some((
+            read(&g.color_array, [0., 0., 0., 1.]),
+            read(&g.uv_array, [0., 0., 0., 1.]),
+            read(&g.vertex_array, [0., 0., 0., 1.]),
+        ))
+    })
+    .unwrap_or((None, None, None));
+    if let Some([r, gr, b, a]) = color {
+        glColor4f(ctx, r, gr, b, a);
     }
-    push_vertex(v);
-}
-
-/// A vertex for the open glBegin (outside one, GL leaves the result undefined: nothing).
-fn push_vertex(v: Vertex) {
-    with(|g| {
-        if let Some((_, vs)) = g.immediate.as_mut() {
-            vs.push(v);
-        }
-    });
+    if let Some([s, t, r, q]) = tc {
+        glTexCoord4f(ctx, s, t, r, q);
+    }
+    if let Some([x, y, z, w]) = pos {
+        glVertex4f(ctx, x, y, z, w);
+    }
 }
 
 #[win32_derive::dllexport]
@@ -1324,8 +1358,14 @@ pub fn line_width(width: f32) {
 
 /// glHint (GL 1.5 5.6): "the interpretation of hints is implementation dependent"; an
 /// implementation may ignore them, as this one does for drawing. The mode is kept for
-/// glGet (Mesa: main/hint.c stores it the same way).
+/// glGet (Mesa: main/hint.c stores it the same way). A mode other than GL_DONT_CARE,
+/// GL_FASTEST and GL_NICEST, or a target GL 1.1 doesn't have (table 4.7: the perspective
+/// correction, point/line/polygon smoothing and fog hints; the later ones need GL versions
+/// this front doesn't report), is GL_INVALID_ENUM (Mesa: _mesa_Hint).
 pub fn hint(target: u32, mode: u32) {
+    if !(0x1100..=0x1102).contains(&mode) || !(0x0c50..=0x0c54).contains(&target) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
     with(|g| {
         g.shadow.hints.retain(|&(t, _)| t != target);
         g.shadow.hints.push((target, mode));
@@ -1624,9 +1664,12 @@ impl Gl {
             self.viewport
                 .unwrap_or([0, 0, self.r.width as i32, self.r.height as i32]);
         self.r.viewport(vx, vy, vw, vh);
-        if let Some([x, y, w, h]) = s.scissor {
-            self.r.scissor(x, y, w, h);
-        }
+        // Never set: the initial box, the window (GL 1.1 spec 4.1.2, table 6.18), as Mesa's
+        // attrib.c restores the scissor unconditionally.
+        let [x, y, w, h] = s
+            .scissor
+            .unwrap_or([0, 0, self.r.width as i32, self.r.height as i32]);
+        self.r.scissor(x, y, w, h);
         let gl = &self.r.gl;
         let m = s.color_mask;
         unsafe {
@@ -1812,15 +1855,17 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
             0x0c23 => s.color_mask.iter().map(|&x| b(x)).collect(), // GL_COLOR_WRITEMASK
             0x0b72 => vec![b(s.depth_mask)],                        // GL_DEPTH_WRITEMASK
             0x0b92 => vec![s.stencil_func.0 as f64],                // GL_STENCIL_FUNC
-            0x0b97 => vec![s.stencil_func.1 as f64],                // GL_STENCIL_REF
-            0x0b93 => vec![s.stencil_func.2 as i32 as f64],         // GL_STENCIL_VALUE_MASK
-            0x0b94 => vec![s.stencil_op[0] as f64],                 // GL_STENCIL_FAIL
-            0x0b95 => vec![s.stencil_op[1] as f64],                 // GL_STENCIL_PASS_DEPTH_FAIL
-            0x0b96 => vec![s.stencil_op[2] as f64],                 // GL_STENCIL_PASS_DEPTH_PASS
-            0x0b98 => vec![s.stencil_mask as i32 as f64],           // GL_STENCIL_WRITEMASK
-            0x0b91 => vec![s.clear_stencil as f64],                 // GL_STENCIL_CLEAR_VALUE
-            0x0b46 => vec![s.front_face as f64],                    // GL_FRONT_FACE
-            0x0b21 => vec![s.line_width as f64],                    // GL_LINE_WIDTH
+            // GL_STENCIL_REF, clamped to [0, 2^8 - 1] for the 8-bit stencil buffer (GL 2.0
+            // spec 4.1.5; Mesa: main/stencil.h _mesa_get_stencil_ref).
+            0x0b97 => vec![(s.stencil_func.1 as i32).clamp(0, 255) as f64],
+            0x0b93 => vec![s.stencil_func.2 as i32 as f64], // GL_STENCIL_VALUE_MASK
+            0x0b94 => vec![s.stencil_op[0] as f64],         // GL_STENCIL_FAIL
+            0x0b95 => vec![s.stencil_op[1] as f64],         // GL_STENCIL_PASS_DEPTH_FAIL
+            0x0b96 => vec![s.stencil_op[2] as f64],         // GL_STENCIL_PASS_DEPTH_PASS
+            0x0b98 => vec![s.stencil_mask as i32 as f64],   // GL_STENCIL_WRITEMASK
+            0x0b91 => vec![s.clear_stencil as f64],         // GL_STENCIL_CLEAR_VALUE
+            0x0b46 => vec![s.front_face as f64],            // GL_FRONT_FACE
+            0x0b21 => vec![s.line_width as f64],            // GL_LINE_WIDTH
             // GL_PERSPECTIVE_CORRECTION_HINT .. GL_FOG_HINT
             t @ 0x0c50..=0x0c54 => {
                 let mode = s
@@ -2006,16 +2051,28 @@ fn upload(
     };
     let align = alignment(false);
     let len = upload_len(w, h, bpp, align);
+    // The program's pixels; past the end of its memory (Windows: an access violation in the
+    // driver) nothing is uploaded rather than a short image.
+    let data = match pixels {
+        0 => None,
+        p => match ctx
+            .memory
+            .bytes
+            .get(p as usize..)
+            .and_then(|b| b.get(..len))
+        {
+            Some(b) => Some(b),
+            None => {
+                log::warn!(
+                    "OpenGL: texture pixels {p:#x} (+{len:#x}) outside memory: not uploaded"
+                );
+                return;
+            }
+        },
+    };
     if list::compiling() {
         // Compiled with a copy of the pixels (GL 1.1 spec 5.4).
-        let data: Option<std::rc::Rc<[u8]>> = (pixels != 0).then(|| {
-            ctx.memory
-                .bytes
-                .get(pixels as usize..)
-                .and_then(|b| b.get(..len))
-                .unwrap_or_default()
-                .into()
-        });
+        let data: Option<std::rc::Rc<[u8]>> = data.map(|b| b.into());
         let saved = data.clone();
         if !list::save(move |_| upload_bytes(level, offset, w, h, format, align, saved.as_deref()))
         {
@@ -2023,7 +2080,6 @@ fn upload(
         }
         return;
     }
-    let data = (pixels != 0).then(|| &ctx.memory.bytes[pixels as usize..][..len]);
     upload_bytes(level, offset, w, h, format, align, data);
 }
 
@@ -2090,6 +2146,26 @@ pub fn glTexImage2D(
         );
     }
 
+    // GL 1.1 spec 3.8.1: an internal format outside tables 3.15 and 3.16 is GL_INVALID_VALUE
+    // (Mesa: main/teximage.c texture_error_check). In a display list the error belongs to
+    // the list's execution, which this front doesn't defer: the image is compiled with its
+    // pixel format's base instead, registered.
+    let base = match Base::of(internal) {
+        Some(b) => b,
+        None if list::compiling() => {
+            crate::faked::faked!(
+                "opengl32",
+                "glTexImage2D compiled with an unknown internal format: its pixel format's base used"
+            );
+            Base::of(format as i32).unwrap_or(Base::Rgba)
+        }
+        None => {
+            if list::outside_begin_end() {
+                list::error(list::GL_INVALID_VALUE);
+            }
+            return;
+        }
+    };
     if target == GL_PROXY_TEXTURE_2D {
         // Executed at once, never compiled (5.4); the texture is only sized (3.8.1).
         if !list::outside_begin_end() {
@@ -2102,7 +2178,7 @@ pub fn glTexImage2D(
             h,
             border,
             internal,
-            base: Base::of(internal, format),
+            base,
         };
         // "If the image is too large, the proxy state is set to 0" (3.8.1).
         let l = if fits(w)
@@ -2126,7 +2202,7 @@ pub fn glTexImage2D(
                 h,
                 border,
                 internal,
-                base: Base::of(internal, format),
+                base,
             },
         );
     }
@@ -2180,10 +2256,9 @@ pub(crate) enum Base {
 }
 
 impl Base {
-    /// An internal format's base (table 3.16's sized formats included); an unknown one (an
-    /// error in GL) by the pixel format uploaded with it, as before.
-    fn of(internal: i32, format: u32) -> Base {
-        let by = |f: u32| match f {
+    /// An internal format's base (table 3.16's sized formats included), None for another.
+    fn of(internal: i32) -> Option<Base> {
+        match internal as u32 {
             4 | 0x1908 | 0x8055..=0x805b => Some(Base::Rgba),
             3 | 0x1907 | 0x2a10 | 0x804f..=0x8054 => Some(Base::Rgb),
             0x1906 | 0x803b..=0x803e => Some(Base::Alpha),
@@ -2191,8 +2266,7 @@ impl Base {
             2 | 0x190a | 0x8043..=0x8048 => Some(Base::LuminanceAlpha),
             0x8049..=0x804d => Some(Base::Intensity),
             _ => None,
-        };
-        by(internal as u32).or(by(format)).unwrap_or(Base::Rgba)
+        }
     }
 
     /// As render.rs's Draw::env numbers it.
@@ -2447,12 +2521,8 @@ pub fn glTexParameterf(ctx: &mut Context, target: u32, pname: u32, value: f32) {
         );
     }
 
-    if list::save(move |c| glTexParameterf(c, target, pname, value)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
+    // glTexParameteri records it in a display list and checks glBegin/glEnd: recording it
+    // here too would run it twice from a GL_COMPILE_AND_EXECUTE list.
     glTexParameteri(ctx, target, pname, value as i32);
 }
 
@@ -2478,6 +2548,10 @@ pub fn glFrustum(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: 
     }
     if !list::outside_begin_end() {
         return;
+    }
+    // GL 1.1 spec 2.9.2: GL_INVALID_VALUE (Mesa: main/matrix.c matrix_frustum).
+    if n <= 0. || f <= 0. || n == f || l == r || t == b {
+        return list::error(list::GL_INVALID_VALUE);
     }
     let m = [
         2. * n / (r - l),
@@ -2513,6 +2587,10 @@ pub fn glOrtho(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f6
     }
     if !list::outside_begin_end() {
         return;
+    }
+    // GL 1.1 spec 2.9.2: GL_INVALID_VALUE (Mesa: main/matrix.c matrix_ortho).
+    if l == r || b == t || n == f {
+        return list::error(list::GL_INVALID_VALUE);
     }
     let m = [
         2. / (r - l),

@@ -248,6 +248,12 @@ pub fn delete_lists(list: u32, range: i32) {
     });
 }
 
+/// The number of commands in list `name` (tests: what a command records).
+#[cfg(test)]
+pub fn len(name: u32) -> Option<usize> {
+    with(|s| s.lists.get(&name).map(|l| l.len()))
+}
+
 /// glIsList (5.4): whether the name is in use.
 pub fn is_list(name: u32) -> bool {
     if !outside_begin_end() {
