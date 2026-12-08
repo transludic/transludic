@@ -1277,6 +1277,8 @@ pub mod ID3DXEffectCompiler {
     }
 
     /// HRESULT (DWORD flags; ID3DXBuffer **effect; ID3DXBuffer **error_msgs)
+    // Wine: dlls/d3dx9_36/effect.c ID3DXEffectCompilerImpl_CompileEffect (a FIXME stub there;
+    // here served from the precompiled store by key, store.rs)
     #[win32_derive::dllexport]
     pub fn CompileEffect(
         ctx: &mut Context,
