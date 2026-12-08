@@ -6,6 +6,7 @@ interface ImportMetaEnv {
   readonly VITE_THESEUS_EXE?: string;
   readonly VITE_THESEUS_WASM?: string;
   readonly VITE_THESEUS_GAMES?: string;
+  readonly VITE_THESEUS_D3D9_BACKEND?: string;
   readonly VITE_THESEUS_DIAG?: string;
   readonly VITE_THESEUS_SHIP_RA?: string;
   readonly VITE_THESEUS_SHIP_UT?: string;

@@ -12,13 +12,14 @@ import { WebGL } from "./webgl.js";
 import { MAGIC as WEBGPU_MAGIC, WebGPUPlayer, requestGpu } from "./webgpu.js";
 import { frameShown, framesShown, pressHeld } from "./frames.js";
 import { WakeLock } from "./wakelock.js";
+import { d3d9Backend, type D3d9Backend } from "./d3d9backend.js";
 import { Telemetry, telemetryAllowed, telemetryNotice } from "./telemetry.js";
 import { CoverageUpload, pickCoverage } from "./coverage.js";
 import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
-import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
+import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
 import { showEnded } from "./ended.js";
 import * as load from "./loading.js";
@@ -1633,6 +1634,9 @@ type Program = {
   scrollView?: boolean;
   /** A Direct3D 9 program: it renders with WebGPU where there is a device (`?d3d9=gl|webgpu`). */
   d3d9?: boolean;
+  /** The Direct3D 9 backend it starts on without `?d3d9=` (default WebGPU; WebGL 2 stays the
+   * fallback either way): d3d9backend.ts. */
+  d3d9Backend?: D3d9Backend;
   /** It doesn't run properly without WebGPU: where the browser has no WebGPU device, the page says
    * so before downloading anything, with a link to try anyway (`?gpucheck=0`; `?gpucheck=1` checks for any program). */
   needsWebGPU?: boolean;
@@ -2112,7 +2116,7 @@ async function main() {
     telemetry?.sample({ kind: "gl", backend: gpu ? "webgpu" : "none", adapter: gpu?.adapter, features: gpu?.features });
   }
   if (program.d3d9) {
-    const want = params.get("d3d9") ?? "webgpu";
+    const want = d3d9Backend(params, name, program, D3D9_BACKENDS);
     if (want !== "webgpu") gpu = undefined;
     else if (!gpuAsked) gpu = await requestGpu(gpuLog);
     // Each backend checked before it's declared ready (gpuloss.ts: Chrome may have turned 3D off

@@ -22,6 +22,7 @@ const GL_PROJECTION: u32 = 0x1701;
 const GL_TEXTURE: u32 = 0x1702;
 const GL_FLOAT: u32 = 0x1406;
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_FOG: u32 = 0x0b60;
 /// Capabilities GLES has; others (fog, lighting, texture gen...) are fixed-function only.
 const GLES_CAPS: [u32; 7] = [0x0be2, 0x0b71, 0x0b44, 0x8037, 0x0c11, 0x0bd0, 0x0b90]; // blend depth cull offset scissor dither stencil
 
@@ -35,8 +36,33 @@ struct Array {
     ptr: u32,
 }
 
+/// glFog's state (GL 1.1 spec 3.9; defaults from its table 6.8).
+#[derive(Clone, Copy)]
+struct Fog {
+    enabled: bool,
+    mode: u32,
+    density: f32,
+    start: f32,
+    end: f32,
+    color: [f32; 4],
+}
+
+impl Default for Fog {
+    fn default() -> Self {
+        Fog {
+            enabled: false,
+            mode: 0x0800, // GL_EXP
+            density: 1.,
+            start: 0.,
+            end: 1.,
+            color: [0.; 4],
+        }
+    }
+}
+
 pub struct Gl {
     pub r: Renderer,
+    fog: Fog,
     pending: Vec<Vertex>,
     texturing: bool,
     bound: u32,
@@ -201,6 +227,7 @@ impl Gl {
     pub fn new(r: Renderer) -> Self {
         Gl {
             r,
+            fog: Fog::default(),
             pending: Vec::new(),
             texturing: false,
             bound: 0,
@@ -241,6 +268,7 @@ impl Gl {
             texture: self.texturing.then_some(self.bound),
             alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
             alpha_ref: self.alpha_ref,
+            fog: self.fog_uniform(),
         };
         // Any matrix change flushes first, so the texture matrix applies to the whole batch.
         if let Some(t) = self.matrices.texture() {
@@ -250,6 +278,33 @@ impl Gl {
         }
         self.r.draw(&d, &self.pending);
         self.pending.clear();
+    }
+
+    /// The fog state as render.rs's u_fog (see Draw::fog): all zero with fog off.
+    fn fog_uniform(&self) -> [f32; 16] {
+        let f = &self.fog;
+        let u = [0.; 16];
+        let mode = match f.mode {
+            0x2601 => 1., // GL_LINEAR
+            0x0800 => 2., // GL_EXP
+            0x0801 => 3., // GL_EXP2
+            _ => 0.,
+        };
+        if !f.enabled || mode == 0. {
+            return u;
+        }
+        let mv = &self.matrices.m[MODELVIEW];
+        let c = f.color;
+        // Mesa: main/fog.c update_fog_scale, 1 when start == end.
+        let scale = if f.end == f.start {
+            1.
+        } else {
+            1. / (f.end - f.start)
+        };
+        [
+            mv[2], mv[6], mv[10], mv[14], mode, f.end, scale, f.density, c[0], c[1], c[2], c[3],
+            0., 0., 0., 0.,
+        ]
     }
 
     /// Append a primitive as triangles.
@@ -366,8 +421,10 @@ fn present(ctx: &mut Context) {
     }
 }
 
-/// glReadPixels, for RGBA bytes: what OpenGlDrv reads for screenshots (the console's `shot`; a
-/// quicksave's picture is made without it). In the browser this waits for the page (remote.rs).
+/// glReadPixels: the framebuffer's RGBA8 read back (in the browser this waits for the page,
+/// remote.rs) and packed as the program asks (pack.rs: every colour format and component type
+/// of GL 1.1; OpenGlDrv reads RGBA bytes for screenshots, piglit's probes read floats).
+/// Mesa: src/mesa/main/readpix.c _mesa_ReadnPixelsARB, pack.c _mesa_pack_rgba_span_float.
 pub fn read_pixels(
     ctx: &mut Context,
     x: i32,
@@ -378,17 +435,24 @@ pub fn read_pixels(
     ty: u32,
     pixels: u32,
 ) {
-    let bpp = match format {
-        glow::RGBA => 4,
-        glow::RGB => 3,
-        _ => 0,
-    };
-    if bpp == 0 || ty != glow::UNSIGNED_BYTE || width <= 0 || height <= 0 {
-        log::warn!("glReadPixels: format {format:#x} type {ty:#x} {width}x{height} not supported");
+    if width <= 0 || height <= 0 {
+        // GL_INVALID_VALUE for a negative size; zero reads nothing.
+        return;
+    }
+    if !super::pack::supported(format, ty) {
+        // Depth, stencil, colour index and packed types: the program's buffer is left as it was.
+        crate::faked::faked!(
+            "opengl32",
+            "glReadPixels of a depth/stencil/index format or a packed type: nothing written"
+        );
+        log::warn!("glReadPixels: format {format:#x} type {ty:#x} not supported");
         return;
     }
     let (w, h) = (width as usize, height as usize);
-    let mut rgba = vec![0; w * h * 4];
+    let Some(n) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    let mut rgba = vec![0; n];
     let align = with(|g| {
         g.flush();
         g.r.read_rect(x, y, width, height, &mut rgba);
@@ -397,14 +461,49 @@ pub fn read_pixels(
         #[cfg(not(feature = "x64"))]
         4
     });
-    // The program's rows: `bpp` bytes per pixel, padded to the pack alignment.
-    let row = (w * bpp).next_multiple_of(align.max(1));
-    let out = &mut ctx.memory[pixels..][..row * h];
-    for (src, dst) in rgba.chunks_exact(w * 4).zip(out.chunks_mut(row)) {
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(bpp)) {
-            d.copy_from_slice(&s[..bpp]);
+    if let Some(out) = super::pack::pack(&rgba, w, h, format, ty, align) {
+        let mut at = pixels;
+        for &b in &out {
+            ctx.memory.write::<u8>(at, b);
+            at = at.wrapping_add(1);
         }
     }
+}
+
+/// glFog{f,i}{,v}: `v` holds the parameter's values as floats (colours already normalized).
+/// GL_FOG_INDEX (colour-index mode) and GL_FOG_COORD_SRC other than fragment depth are
+/// faked-registry sites. Mesa: main/fog.c _mesa_Fogfv.
+pub fn fog(pname: u32, v: &[f32]) {
+    const GL_FOG_INDEX: u32 = 0x0b61;
+    const GL_FOG_DENSITY: u32 = 0x0b62;
+    const GL_FOG_START: u32 = 0x0b63;
+    const GL_FOG_END: u32 = 0x0b64;
+    const GL_FOG_MODE: u32 = 0x0b65;
+    const GL_FOG_COLOR: u32 = 0x0b66;
+    const GL_FOG_COORD_SRC: u32 = 0x8450;
+    const GL_FRAGMENT_DEPTH: u32 = 0x8452;
+    let Some(&x) = v.first() else { return };
+    change(|g| match pname {
+        GL_FOG_MODE => match x as u32 {
+            m @ (0x2601 | 0x0800 | 0x0801) => g.fog.mode = m,
+            m => log::warn!("glFog(GL_FOG_MODE, {m:#x}): GL_INVALID_ENUM, ignored"),
+        },
+        // A negative density is GL_INVALID_VALUE (Mesa leaves the state).
+        GL_FOG_DENSITY if x >= 0. => g.fog.density = x,
+        GL_FOG_START => g.fog.start = x,
+        GL_FOG_END => g.fog.end = x,
+        GL_FOG_COLOR => {
+            if let [r, gr, b, a, ..] = *v {
+                g.fog.color = [r, gr, b, a].map(|c| c.clamp(0., 1.));
+            }
+        }
+        GL_FOG_COORD_SRC if x as u32 == GL_FRAGMENT_DEPTH => {}
+        GL_FOG_INDEX | GL_FOG_COORD_SRC => crate::faked::faked!(
+            "opengl32",
+            "glFog GL_FOG_INDEX / GL_FOG_COORDINATE source ignored: fog from fragment depth"
+        ),
+        _ => log::warn!("glFog({pname:#x}): ignored"),
+    });
 }
 
 /// glPixelStorei: the row alignments of pixel data read back and uploaded.
@@ -791,6 +890,7 @@ fn set_cap(cap: u32, on: bool) {
     change(|g| match cap {
         GL_TEXTURE_2D => g.texturing = on,
         GL_ALPHA_TEST => g.alpha_test = on,
+        GL_FOG => g.fog.enabled = on,
         c if GLES_CAPS.contains(&c) => g.r.set_cap(c, on),
         _ => {}
     });

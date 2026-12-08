@@ -253,12 +253,15 @@ fn builtins_in(text: &str) -> Vec<(Option<String>, String, bool)> {
             break;
         };
         let mut i = at + close + 1;
-        // Further attributes and whitespace, then `pub [unsafe] fn <name>`.
+        // Further attributes, comments and whitespace, then `pub [unsafe] fn <name>` (a doc
+        // comment between the attribute and the function must not hide the builtin).
         loop {
             while i < b.len() && b[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if text[i..].starts_with("#[") {
+            if text[i..].starts_with("//") {
+                i += text[i..].find('\n').unwrap_or(text.len() - i);
+            } else if text[i..].starts_with("#[") {
                 match text[i..].find(']') {
                     Some(c) => i += c + 1,
                     None => break,

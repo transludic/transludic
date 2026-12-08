@@ -16,16 +16,42 @@ const noExeAssets = {
   enforce: "pre",
   transform(code, id) {
     if (!/[\/]web[\/](host|worker)\.ts$/.test(id)) return null;
-    return code
+    const out = code
       .replaceAll("new URL(`./exe/", "new URL(`${\"\"}./exe/")
       .replaceAll("import(`./exe/", "import(/* @vite-ignore */ `./exe/");
+    // The edits stay within their lines: a line-for-line map keeps a coverage build's source maps
+    // (THESEUS_SITE_SOURCEMAP_DIR) reaching host.ts and worker.ts.
+    // (A publish build, without the variable, gets the plain string as before.)
+    if (!mapsDir) return out;
+    const lines = code.split("\n").length;
+    return { code: out, map: { version: 3, sources: [id], sourcesContent: [code], names: [], mappings: "AAAA" + ";AACA".repeat(lines - 1) } };
+  },
+};
+
+/** THESEUS_SITE_SOURCEMAP_DIR=<dir> (coverage runs only: deusex-web tools/webcov.sh): source maps
+ * are generated ("hidden": no sourceMappingURL in the modules) and moved out of the site into <dir>
+ * as soon as they are written, at their paths in the site (assets/<module>.js.map). The site itself
+ * never holds a map, so a publish from the same output can't carry one. */
+const mapsDir = process.env.THESEUS_SITE_SOURCEMAP_DIR;
+const mapsOut = {
+  name: "theseus-maps-out",
+  apply: "build",
+  async writeBundle(options, bundle) {
+    const { mkdirSync, renameSync } = await import("node:fs");
+    const { dirname, join } = await import("node:path");
+    for (const name of Object.keys(bundle)) {
+      if (!name.endsWith(".map")) continue;
+      const to = join(mapsDir, name);
+      mkdirSync(dirname(to), { recursive: true });
+      renameSync(join(options.dir, name), to);
+    }
   },
 };
 
 export default defineConfig({
   root: site,
-  plugins: [noExeAssets],
-  worker: { plugins: () => [noExeAssets] }, // (worker.ts is built by the worker pipeline)
+  plugins: mapsDir ? [noExeAssets, mapsOut] : [noExeAssets],
+  worker: { plugins: () => (mapsDir ? [noExeAssets, mapsOut] : [noExeAssets]) }, // (worker.ts is built by the worker pipeline)
   // "/" for a site at its domain's root (Cloudflare Pages); "./" (THESEUS_SITE_BASE) for one
   // served from any path (GitHub Pages' /<repo>/): every URL in the pages and modules relative.
   base: process.env.THESEUS_SITE_BASE ?? "/",
@@ -36,7 +62,8 @@ export default defineConfig({
     outDir: process.env.THESEUS_SITE_OUT ?? resolve(import.meta.dirname, "dist-host"),
     emptyOutDir: true,
     // Shown as is (no source maps): the page's code is open source anyway, but maps would carry paths.
-    sourcemap: false,
+    // A coverage run's build (THESEUS_SITE_SOURCEMAP_DIR) has them, outside the site (mapsOut).
+    sourcemap: mapsDir ? "hidden" : false,
     rolldownOptions: {
       input: {
         index: resolve(site, "index.html"),

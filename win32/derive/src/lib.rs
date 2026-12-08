@@ -399,6 +399,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             }
             drop(winapi_lock);
             ctx.cpu.regs.esp += #pop32;
+            ::winapi::ucsnap(ctx, return_addr);
             ctx.indirect32(return_addr)
         }
 
