@@ -127,6 +127,8 @@ pub const CLASSES: &[&str] = &[
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
 /// starts the same) and the DxDiag provider (dxdiagn.rs). Others, such as the A3D and EAX drivers that audio libraries probe for,
 /// are reported as not registered.
+// Wine: dlls/combase/combase.c CoCreateInstance (CoCreateInstanceEx: REGDB_E_CLASSNOTREG for a class
+// without a registered server)
 #[win32_derive::dllexport]
 pub fn CoCreateInstance(
     ctx: &mut Context,
