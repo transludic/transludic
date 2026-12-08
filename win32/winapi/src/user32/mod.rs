@@ -11,6 +11,8 @@ mod text;
 mod resource;
 pub(crate) mod script;
 mod window;
+#[cfg(test)]
+mod wine_tests;
 mod wnd;
 
 use std::{

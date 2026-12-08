@@ -120,11 +120,6 @@ pub fn LockWindowUpdate(_ctx: &mut Context, _hWndLock: HWND) -> bool {
 }
 
 #[win32_derive::dllexport]
-pub fn IsChild(_ctx: &mut Context, _hWndParent: HWND, _hWnd: HWND) -> bool {
-    false
-}
-
-#[win32_derive::dllexport]
 pub fn WindowFromPoint(_ctx: &mut Context, _x: i32, _y: i32) -> u32 {
     0
 }
@@ -142,10 +137,19 @@ pub fn GetSysColorBrush(ctx: &mut Context, nIndex: i32) -> u32 {
     crate::gdi32::CreateSolidBrush(ctx, rgb).to_raw()
 }
 
-/// RegisterClipboardFormatA: a format number per name (MFC registers its own at start-up).
+/// RegisterClipboardFormatA: a format number per name (MFC registers its own at start-up), an
+/// atom of the user atom table, as RegisterWindowMessage's (not the global atom table's: user32
+/// tests clipboard.c test_RegisterClipboardFormatA). Wine: dlls/user32/clipboard.c
+/// RegisterClipboardFormatA -> RegisterClipboardFormatW (NtAddAtom).
 #[win32_derive::dllexport]
 pub fn RegisterClipboardFormatA(ctx: &mut Context, lpszFormat: u32) -> u32 {
-    crate::kernel32::GlobalAddAtomA(ctx, lpszFormat) as u32
+    // (NULL converts to an empty string: ERROR_INVALID_NAME, as "".)
+    let name = if lpszFormat == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpszFormat).to_string()
+    };
+    super::user_atom(&name).map_or(0, u32::from)
 }
 
 #[cfg(test)]

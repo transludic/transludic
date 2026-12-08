@@ -716,6 +716,12 @@ pub(crate) mod test_util {
     ];
 
     pub fn context() -> Context {
+        context_of(0x10000)
+    }
+
+    /// `context()` with `size` bytes of guest memory: past 0x10000, an address isn't taken for
+    /// an atom or a resource id (MAKEINTATOM) by the functions that take either.
+    pub fn context_of(size: usize) -> Context {
         // Builtins may reach the host (winmm's timers read its clock): headless, with SDL's
         // dummy drivers, so a test never opens a window or audio device on the desktop.
         static HEADLESS: std::sync::Once = std::sync::Once::new();
@@ -725,7 +731,7 @@ pub(crate) mod test_util {
             std::env::set_var("SDL_AUDIODRIVER", "dummy");
         });
         crate::trace::init("");
-        let mut mem = Memory::leak_new(0x10000);
+        let mut mem = Memory::leak_new(size);
         mem.null_page = false;
         let mut ctx = Context::new(CPU::default(), 0, 1, mem, &BLOCKS, &[]);
         ctx.cpu.regs.esp = STACK;

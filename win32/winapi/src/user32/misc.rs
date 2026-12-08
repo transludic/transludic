@@ -60,16 +60,6 @@ pub fn CreateCursor(
     stub!(0)
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn ReleaseCapture(_ctx: &mut Context) -> bool {
-    stub!(true)
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn SetCapture(_ctx: &mut Context, _hWnd: HWND) -> HWND {
-    stub!(HWND::null())
-}
-
 #[win32_derive::dllexport]
 pub fn WinHelpW(
     _ctx: &mut Context,
@@ -149,16 +139,6 @@ pub(super) fn next_timer_in() -> Option<u32> {
         .min()
 }
 
-/// Whether the timer (hwnd, id) has a callback: DispatchMessage calls it for WM_TIMER.
-pub(super) fn timer_proc(hwnd: u32, id: u32) -> Option<u32> {
-    TIMERS
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|t| t.hwnd == hwnd && t.id == id && t.proc_ != 0)
-        .map(|t| t.proc_)
-}
-
 #[win32_derive::dllexport]
 pub fn KillTimer(_ctx: &mut Context, hWnd: HWND, uIDEvent: u32) -> bool {
     let mut timers = TIMERS.lock().unwrap();
@@ -189,8 +169,49 @@ pub fn MessageBoxA(
     // Programs show fatal errors this way (UE1's appError, the C runtime's): a failure for
     // test runs (crash.rs).
     crate::crash::report_fatal(&caption, &text);
+    message_box_answer(_uType)
+}
+
+/// MessageBox's answer with no dialog shown: its default button, as pressing Enter at once
+/// would give. Wine: dlls/user32/msgbox.c MSGBOX_OnInit (the buttons of the MB_TYPEMASK type,
+/// in buttonOrder; the default is the (MB_DEFMASK >> 8)th shown, MB_HELP adds IDHELP).
+/// Faked: nobody is asked.
+pub(crate) fn message_box_answer(ty: u32) -> u32 {
     const IDOK: u32 = 1;
-    IDOK
+    const IDCANCEL: u32 = 2;
+    const IDABORT: u32 = 3;
+    const IDRETRY: u32 = 4;
+    const IDIGNORE: u32 = 5;
+    const IDYES: u32 = 6;
+    const IDNO: u32 = 7;
+    const IDHELP: u32 = 9;
+    const IDTRYAGAIN: u32 = 10;
+    const IDCONTINUE: u32 = 11;
+    const MB_HELP: u32 = 0x4000;
+    crate::faked::faked!(
+        "user32",
+        "MessageBox: no dialog is shown, the default button is the answer"
+    );
+    let mut buttons: Vec<u32> = match ty & 0xf {
+        1 => vec![IDOK, IDCANCEL],                   // MB_OKCANCEL
+        2 => vec![IDABORT, IDRETRY, IDIGNORE],       // MB_ABORTRETRYIGNORE
+        3 => vec![IDYES, IDNO, IDCANCEL],            // MB_YESNOCANCEL
+        4 => vec![IDYES, IDNO],                      // MB_YESNO
+        5 => vec![IDRETRY, IDCANCEL],                // MB_RETRYCANCEL
+        6 => vec![IDCANCEL, IDTRYAGAIN, IDCONTINUE], // MB_CANCELTRYCONTINUE
+        _ => vec![IDOK],                             // MB_OK (and unknown types)
+    };
+    if ty & MB_HELP != 0 {
+        buttons.push(IDHELP);
+    }
+    // (buttonOrder: IDYES, IDNO, IDOK, IDABORT, IDRETRY, IDCANCEL, IDIGNORE, IDTRYAGAIN,
+    // IDCONTINUE, IDHELP; each list above is already in that order.)
+    let default = ((ty & 0xf00) >> 8) as usize; // MB_DEFMASK
+    buttons
+        .get(default)
+        .or(buttons.first())
+        .copied()
+        .unwrap_or(IDOK)
 }
 
 /// No other program's windows exist, so a lookup by class or title (typically "is another copy
@@ -211,12 +232,6 @@ pub fn GetActiveWindow(_ctx: &mut Context) -> HWND {
 }
 
 #[win32_derive::dllexport]
-pub fn GetLastActivePopup(_ctx: &mut Context, hWnd: HWND) -> HWND {
-    // No popups, so a window is its own last active popup.
-    hWnd
-}
-
-#[win32_derive::dllexport]
 pub fn MessageBoxW(
     ctx: &mut Context,
     _hWnd: HWND,
@@ -234,7 +249,7 @@ pub fn MessageBoxW(
     let (caption, text) = (read(lpCaption), read(lpText));
     log::warn!("MessageBoxW: {caption} / {text}");
     crate::crash::report_fatal(&caption, &text);
-    stub!(0)
+    message_box_answer(_uType)
 }
 
 #[win32_derive::dllexport(stub)]

@@ -655,16 +655,13 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
         return 0;
     };
     let hwnd = msg.hwnd.to_raw();
-    // A SetTimer callback: TIMERPROC(hwnd, WM_TIMER, id, time) instead of the window procedure.
-    if msg.message == WM::TIMER as u32
-        && msg.lParam != 0
-        && super::misc::timer_proc(hwnd, msg.wParam) == Some(msg.lParam)
-    {
-        ctx.call_guest(
-            Cont(Context::enter_func, msg.lParam),
-            &[hwnd, msg.message, msg.wParam, msg.time],
-        );
-        return 0;
+    // A WM_TIMER with an lParam: TIMERPROC(hwnd, WM_TIMER, id, GetTickCount()) instead of the
+    // window procedure, its result DispatchMessage's (any lParam, not only SetTimer's). Wine:
+    // dlls/user32/message.c DispatchMessageA/W (CallWindowProc(msg->lParam, ..., GetTickCount())).
+    if msg.message == WM::TIMER as u32 && msg.lParam != 0 {
+        let now = crate::kernel32::GetTickCount(ctx);
+        let f: Cont = ctx.indirect32(msg.lParam); // (as call_wndproc reaches a procedure)
+        return ctx.call_guest(f, &[hwnd, msg.message, msg.wParam, now]);
     }
     // A thread message (no window) has no procedure to go to: 0 (the yield below still runs).
     // Wine: dlls/user32/message.c dispatch_message → win32u init_window_call_params (fails for
@@ -679,13 +676,12 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     } else if state().windows.borrow().windows.contains_key(&hwnd) {
         super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
     } else if let Some(wndproc) = wndclass {
-        // (An unknown window goes to the registered class's procedure, as it did before.)
-        // WNDPROC
+        // (An unknown window goes to the registered class's procedure, as it did before: the
+        // single-window path's window isn't in the table.) Its result is DispatchMessage's.
         ctx.call_guest(
             wndproc,
             &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
-        );
-        0
+        )
     } else {
         log::warn!("DispatchMessage to {hwnd:#x}: no window and no window class: dropped");
         0
@@ -698,22 +694,33 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     ret
 }
 
+// Wine: dlls/win32u/message.c NtUserTranslateMessage: FALSE outside WM_KEYFIRST..WM_KEYLAST,
+// TRUE for every key message in it (WM_KEYUP and WM_SYSKEYUP too); WM_KEYDOWN posts WM_CHAR and
+// WM_SYSKEYDOWN WM_SYSCHAR for the key's character, if it has one, TRUE either way.
 #[win32_derive::dllexport]
 pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
+    const WM_KEYFIRST: u32 = 0x100;
+    const WM_KEYLAST: u32 = 0x109;
+    const WM_SYSCHAR: u32 = 0x106;
     let Some(msg) = lpMsg.read(&ctx.memory) else {
         return false;
     };
-    if msg.message != WM::KEYDOWN as u32 {
+    if !(WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) {
         return false;
     }
+    let message = match msg.message {
+        m if m == WM::KEYDOWN as u32 => WM::CHAR as u32,
+        m if m == WM::SYSKEYDOWN as u32 => WM_SYSCHAR,
+        _ => return true,
+    };
     let Some(ch) = char_for_key(msg.wParam as u8) else {
-        return false;
+        return true;
     };
     // The character is the next message the app gets: Windows retrieves posted messages
     // before pending input, so it arrives ahead of any keys pressed after this one.
     state().message_queue.borrow_mut().messages.push_front(MSG {
         hwnd: msg.hwnd,
-        message: WM::CHAR as u32,
+        message,
         wParam: ch as u32,
         lParam: msg.lParam,
         time: 0,
@@ -733,10 +740,23 @@ pub fn PeekMessageA(
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
+    // PM_QS_* (the high word: QS_* bits) limits what is looked at. Sent messages aren't queued
+    // here (SendMessage calls the procedure at once), so a mask with none of the posted, input,
+    // paint, timer or hotkey kinds (PM_QS_SENDMESSAGE alone) finds nothing. Wine:
+    // dlls/win32u/message.c peek_message (the server's get_message: only the kinds in the
+    // mask); user32 tests msg.c test_quit_message (WM_QUIT isn't seen with PM_QS_SENDMESSAGE).
+    const QS_QUEUED: u32 =
+        0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0080 | 0x0100 | 0x0400;
+    let qs = wRemoveMsg >> 16;
+    let only_sent = qs != 0 && qs & QS_QUEUED == 0;
     // Wine: dlls/user32/message.c PeekMessageW stores *msg (a bad pointer faults:
     // guest::bad_pointer). Checked before a message is taken, so none is lost.
     if !lpMsg.valid(&ctx.memory) {
         crate::guest::bad_pointer("PeekMessage", lpMsg.addr);
+        return false;
+    }
+    if only_sent {
+        crate::gil::yield_now();
         return false;
     }
     if ctx.thread_id != MAIN_THREAD_ID {
@@ -976,6 +996,9 @@ pub fn GetMessageW(
     let msg = get_main_message();
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {
+        // Wine: dlls/win32u/message.c NtUserGetMessage stores the WM_QUIT message too (its
+        // wParam is the exit code), then returns FALSE. User32 tests msg.c test_quit_message.
+        let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
         return 0;
     }
 
@@ -994,7 +1017,7 @@ pub fn GetMessageW(
 }
 
 /// The thread the program starts on, which owns the windows and their message queue.
-const MAIN_THREAD_ID: u32 = 1;
+pub(crate) const MAIN_THREAD_ID: u32 = 1;
 
 /// Messages posted to the program's other threads (PostThreadMessage), which they read with
 /// GetMessage.
@@ -1150,28 +1173,62 @@ pub fn PostQuitMessage(_ctx: &mut Context, nExitCode: i32) {
     });
 }
 
-#[win32_derive::dllexport]
-pub fn PostMessageW(
-    _ctx: &mut Context,
-    hWnd: HWND,
-    Msg: u32,
-    wParam: WPARAM,
-    lParam: LPARAM,
-) -> bool {
-    post_message(hWnd, Msg, wParam, lParam);
+/// Wine: dlls/win32u/message.c NtUserPostMessage: a null window posts to the thread
+/// (NtUserPostThreadMessage); HWND_BROADCAST (0xffff) posts to every top-level window; a
+/// handle that isn't a window is FALSE with ERROR_INVALID_WINDOW_HANDLE (get_window_thread).
+/// The desktop window takes messages too (it belongs to another thread there; nobody reads
+/// them here).
+fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
+    const HWND_BROADCAST: u32 = 0xffff;
+    let hwnd = hWnd.to_raw();
+    if hwnd == 0 {
+        return PostThreadMessageA(ctx, ctx.thread_id, msg, w, l);
+    }
+    if hwnd == HWND_BROADCAST {
+        let tops: Vec<u32> = state()
+            .windows
+            .borrow()
+            .windows
+            .iter()
+            .filter(|(_, wi)| wi.style & 0x4000_0000 == 0) // not WS_CHILD
+            .map(|(&h, _)| h)
+            .collect();
+        for h in tops {
+            post_message(HWND::from_raw(h), msg, w, l);
+        }
+        return true;
+    }
+    if hwnd == super::DESKTOP_HWND {
+        return true;
+    }
+    if !super::wnd::is_window(hwnd) {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return false;
+    }
+    post_message(hWnd, msg, w, l);
     true
 }
 
 #[win32_derive::dllexport]
-pub fn PostMessageA(
-    _ctx: &mut Context,
+pub fn PostMessageW(
+    ctx: &mut Context,
     hWnd: HWND,
     Msg: u32,
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> bool {
-    post_message(hWnd, Msg, wParam, lParam);
-    true
+    post_window_message(ctx, hWnd, Msg, wParam, lParam)
+}
+
+#[win32_derive::dllexport]
+pub fn PostMessageA(
+    ctx: &mut Context,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> bool {
+    post_window_message(ctx, hWnd, Msg, wParam, lParam)
 }
 
 #[win32_derive::dllexport]

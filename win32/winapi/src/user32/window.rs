@@ -533,21 +533,19 @@ pub fn DefWindowProcW(
         }
     };
 
-    let window = state().window.borrow();
-    let mut window = window.as_ref().unwrap().borrow_mut();
-
-    match msg {
-        WM::PAINT => {
-            window.dirty = false;
+    // WM_PAINT validates the window (Wine: dlls/win32u/defwnd.c default_window_proc WM_PAINT:
+    // BeginPaint/EndPaint). Only the host window keeps an update state here; a call for any
+    // other window, or before there is a host window, has nothing to validate.
+    if let WM::PAINT = msg {
+        let window = state().window.borrow();
+        if let Some(window) = window.as_ref() {
+            let mut window = window.borrow_mut();
+            if window.hwnd == _hWnd {
+                window.dirty = false;
+            }
         }
-        _ => {}
     }
     0
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn SetFocus(_ctx: &mut Context, _hWnd: HWND) -> HWND {
-    stub!(HWND::null())
 }
 
 #[repr(C)]
@@ -657,6 +655,7 @@ pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
             }
         }
     };
+    state().windows.borrow_mut().legacy_class = true;
     state().register_class(WndClass {
         wndproc: ctx.indirect32(wndclass.lpfnWndProc),
         background,
@@ -906,11 +905,6 @@ pub fn SetWindowTextA(ctx: &mut Context, hWnd: HWND, lpString: Ptr<u8>) -> bool 
         }
     }
     true
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn EnableWindow(_ctx: &mut Context, _hWnd: HWND, _bEnable: bool) -> bool {
-    stub!(false)
 }
 
 /// The cursor SetCursor last set (nothing is drawn: the host shows its own).
