@@ -5,6 +5,7 @@
 
 #![allow(non_snake_case)]
 
+use super::list;
 use super::render::{Draw, Renderer, Vertex};
 use crate::Context;
 #[cfg(not(target_family = "wasm"))]
@@ -75,8 +76,15 @@ pub struct Gl {
     /// glDepthRange with near > far, which WebGL refuses (INVALID_OPERATION): the range is set
     /// the right way round and clip-space z negated, which maps depth the same way.
     flip_depth: bool,
+    /// The current vertex attributes (GL 1.1 spec 2.7, table 6.5): color, texture coordinates
+    /// (s, t, r, q), normal, color index, edge flag.
     color: [f32; 4],
-    uv: [f32; 2],
+    tc: [f32; 4],
+    normal: [f32; 3],
+    index: f32,
+    edge: bool,
+    /// glShadeModel(GL_FLAT).
+    flat: bool,
     /// Between glBegin and glEnd: the mode and the vertices so far.
     immediate: Option<(u32, Vec<Vertex>)>,
     vertex_array: Array,
@@ -89,9 +97,7 @@ pub struct Gl {
     scratch: Vec<Vertex>,
     /// glPixelStorei's GL_PACK_ALIGNMENT and GL_UNPACK_ALIGNMENT: the row alignment of the
     /// program's pixel data for glReadPixels and texture uploads.
-    #[cfg(feature = "x64")]
     pack_align: u32,
-    #[cfg(feature = "x64")]
     unpack_align: u32,
     /// The state the program reads back (glIsEnabled, glGet*), as it last set it.
     shadow: Shadow,
@@ -158,7 +164,7 @@ fn change(f: impl FnOnce(&mut Gl)) {
     })
 }
 
-const IDENTITY: [f32; 16] = [
+pub(crate) const IDENTITY: [f32; 16] = [
     1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
 ];
 
@@ -176,12 +182,14 @@ struct Matrices {
     /// The index of the mode matrix calls edit.
     mode: usize,
     m: [[f32; 16]; 3],
-    /// glPushMatrix's saved matrices, per mode. (This and the pixel-store alignments come with
-    /// the x64 feature, for OpenArena: off, Gl, a thread-local, keeps the layout of a build
-    /// without them.)
-    #[cfg(feature = "x64")]
+    /// glPushMatrix's saved matrices, per mode.
     stacks: [Vec<[f32; 16]>; 3],
 }
+
+/// The stack depths, as Mesa's (main/config.h MAX_MODELVIEW_STACK_DEPTH 32,
+/// MAX_PROJECTION_STACK_DEPTH 32, MAX_TEXTURE_STACK_DEPTH 10; GL 1.1 table 6.28 asks for at
+/// least 32, 2 and 2).
+const MAX_STACK_DEPTH: [usize; 3] = [32, 32, 10];
 
 const MODELVIEW: usize = 0;
 const PROJECTION: usize = 1;
@@ -192,7 +200,6 @@ impl Default for Matrices {
         Matrices {
             mode: MODELVIEW,
             m: [IDENTITY; 3],
-            #[cfg(feature = "x64")]
             stacks: Default::default(),
         }
     }
@@ -206,11 +213,17 @@ impl Matrices {
             GL_MODELVIEW => MODELVIEW,
             GL_PROJECTION => PROJECTION,
             GL_TEXTURE => TEXTURE,
-            _ => {
-                log::warn!("glMatrixMode({mode:#x}): ignored");
-                return;
-            }
+            _ => return list::error(list::GL_INVALID_ENUM),
         };
+    }
+
+    /// The GL enum of the mode matrix calls edit (GL_MATRIX_MODE).
+    fn mode_enum(&self) -> u32 {
+        match self.mode {
+            PROJECTION => GL_PROJECTION,
+            TEXTURE => GL_TEXTURE,
+            _ => GL_MODELVIEW,
+        }
     }
 
     fn current(&mut self) -> &mut [f32; 16] {
@@ -222,17 +235,35 @@ impl Matrices {
         *cur = mul(cur, m);
     }
 
-    #[cfg(feature = "x64")]
+    /// glPushMatrix (GL 1.1 spec 2.9.2): a full stack is GL_STACK_OVERFLOW, nothing pushed.
     fn push(&mut self) {
-        let m = self.m[self.mode];
-        self.stacks[self.mode].push(m);
+        let max = MAX_STACK_DEPTH.get(self.mode).copied().unwrap_or(0);
+        let Some(&m) = self.m.get(self.mode) else {
+            return;
+        };
+        let Some(stack) = self.stacks.get_mut(self.mode) else {
+            return;
+        };
+        if stack.len() >= max.saturating_sub(1) {
+            return list::error(list::GL_STACK_OVERFLOW);
+        }
+        stack.push(m);
     }
 
-    #[cfg(feature = "x64")]
+    /// glPopMatrix: with one matrix on the stack, GL_STACK_UNDERFLOW and the matrix stays.
     fn pop(&mut self) {
-        if let Some(m) = self.stacks[self.mode].pop() {
-            self.m[self.mode] = m;
+        match self.stacks.get_mut(self.mode).and_then(|s| s.pop()) {
+            Some(m) => *self.current() = m,
+            None => list::error(list::GL_STACK_UNDERFLOW),
         }
+    }
+
+    /// A stack's depth, the current matrix included (GL_*_STACK_DEPTH).
+    fn depth(&self, mode: usize) -> usize {
+        self.stacks
+            .get(mode)
+            .map_or(0, |s| s.len())
+            .saturating_add(1)
     }
 
     /// Projection times modelview.
@@ -244,6 +275,73 @@ impl Matrices {
     fn texture(&self) -> Option<&[f32; 16]> {
         (self.m[TEXTURE] != IDENTITY).then_some(&self.m[TEXTURE])
     }
+}
+
+/// glLoadMatrix (`load`) or glMultMatrix of `m` on the current matrix: every matrix command's
+/// work, compiled into a display list with the matrix itself (GL 1.1 spec 5.4: pointer
+/// arguments are read when the command is compiled).
+pub fn matrix_cmd(m: [f32; 16], load: bool) {
+    if list::save(move |_| matrix_cmd(m, load)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    change(|g| {
+        if load {
+            *g.matrices.current() = m;
+        } else {
+            g.matrices.mult(&m);
+        }
+    });
+}
+
+/// glRotate's matrix (GL 1.1 spec 2.9.2): `angle` degrees about (x, y, z), normalized. A zero
+/// axis leaves the matrix as it was (Mesa: math/m_matrix.c _math_matrix_rotate).
+pub fn rotation(angle: f64, x: f64, y: f64, z: f64) -> Option<[f32; 16]> {
+    let len = (x * x + y * y + z * z).sqrt();
+    if len == 0. {
+        return None;
+    }
+    let (x, y, z) = (x / len, y / len, z / len);
+    let (s, c) = angle.to_radians().sin_cos();
+    let t = 1. - c;
+    // Column-major: R = u u^T (1 - c) + I c + S s.
+    Some(
+        [
+            x * x * t + c,
+            y * x * t + z * s,
+            x * z * t - y * s,
+            0.,
+            x * y * t - z * s,
+            y * y * t + c,
+            y * z * t + x * s,
+            0.,
+            x * z * t + y * s,
+            y * z * t - x * s,
+            z * z * t + c,
+            0.,
+            0.,
+            0.,
+            0.,
+            1.,
+        ]
+        .map(|v| v as f32),
+    )
+}
+
+/// glTranslate's matrix (2.9.2).
+pub fn translation(x: f32, y: f32, z: f32) -> [f32; 16] {
+    let mut m = IDENTITY;
+    (m[12], m[13], m[14]) = (x, y, z);
+    m
+}
+
+/// glScale's matrix (2.9.2).
+pub fn scaling(x: f32, y: f32, z: f32) -> [f32; 16] {
+    let mut m = IDENTITY;
+    (m[0], m[5], m[10]) = (x, y, z);
+    m
 }
 
 /// Texture coordinates (s, t, 0, 1) through the texture matrix. Vertices carry two coordinates,
@@ -271,6 +369,7 @@ fn upload_len(w: i32, h: i32, bpp: u32, align: u32) -> usize {
 
 impl Gl {
     pub fn new(r: Renderer) -> Self {
+        list::reset();
         Gl {
             r,
             fog: Fog::default(),
@@ -284,7 +383,11 @@ impl Gl {
             names: Default::default(),
             flip_depth: false,
             color: [1.; 4],
-            uv: [0.; 2],
+            tc: [0., 0., 0., 1.],
+            normal: [0., 0., 1.],
+            index: 1.,
+            edge: true,
+            flat: false,
             immediate: None,
             vertex_array: Array::default(),
             color_array: Array::default(),
@@ -292,9 +395,7 @@ impl Gl {
             #[cfg(not(target_family = "wasm"))]
             frame: Vec::new(),
             scratch: Vec::new(),
-            #[cfg(feature = "x64")]
             pack_align: 4,
-            #[cfg(feature = "x64")]
             unpack_align: 4,
             shadow: Shadow::default(),
         }
@@ -354,45 +455,88 @@ impl Gl {
         ]
     }
 
-    /// Append a primitive as triangles.
+    /// Append a primitive as triangles. With glShadeModel(GL_FLAT), every vertex of a
+    /// primitive takes its provoking vertex's color (GL 1.1 spec 2.13.7, table 2.9: the last
+    /// vertex of each triangle, quad and strip or fan element; a polygon's first vertex).
     fn add(&mut self, mode: u32, v: &[Vertex]) {
-        let n = v.len();
-        let tri = |p: &mut Vec<Vertex>, a: usize, b: usize, c: usize| p.extend([v[a], v[b], v[c]]);
+        let flat = self.flat;
         let p = &mut self.pending;
-        match mode {
-            4 => p.extend_from_slice(&v[..n / 3 * 3]), // GL_TRIANGLES
-            6 | 9 => (1..n.saturating_sub(1)).for_each(|i| tri(p, 0, i, i + 1)), // FAN, POLYGON
-            5 => (0..n.saturating_sub(2)).for_each(|i| {
-                // TRIANGLE_STRIP
-                if i % 2 == 0 {
-                    tri(p, i, i + 1, i + 2)
-                } else {
-                    tri(p, i + 1, i, i + 2)
+        let mut tri = |a: &Vertex, b: &Vertex, c: &Vertex, pv: &Vertex| {
+            let mut t = [*a, *b, *c];
+            if flat {
+                let [.., r, g, b, alpha] = *pv;
+                for x in &mut t {
+                    (x[6], x[7], x[8], x[9]) = (r, g, b, alpha);
+                }
+            }
+            p.extend(t);
+        };
+        match (mode, v) {
+            (4, _) => v.chunks_exact(3).for_each(|t| {
+                if let [a, b, c] = t {
+                    tri(a, b, c, c); // GL_TRIANGLES
                 }
             }),
-            7 => (0..n / 4).for_each(|q| {
-                // QUADS
-                tri(p, 4 * q, 4 * q + 1, 4 * q + 2);
-                tri(p, 4 * q, 4 * q + 2, 4 * q + 3);
+            (6, [first, rest @ ..]) => rest.windows(2).for_each(|w| {
+                if let [b, c] = w {
+                    tri(first, b, c, c); // GL_TRIANGLE_FAN
+                }
             }),
-            8 => (0..n.saturating_sub(2) / 2).for_each(|q| {
-                // QUAD_STRIP
-                let i = 2 * q;
-                tri(p, i, i + 1, i + 3);
-                tri(p, i, i + 3, i + 2);
+            (9, [first, rest @ ..]) => rest.windows(2).for_each(|w| {
+                if let [b, c] = w {
+                    tri(first, b, c, first); // GL_POLYGON
+                }
             }),
+            (5, _) => v.windows(3).enumerate().for_each(|(i, w)| {
+                // GL_TRIANGLE_STRIP: every other triangle turned to keep the winding.
+                if let [a, b, c] = w {
+                    if i & 1 == 0 {
+                        tri(a, b, c, c)
+                    } else {
+                        tri(b, a, c, c)
+                    }
+                }
+            }),
+            (7, _) => v.chunks_exact(4).for_each(|q| {
+                if let [a, b, c, d] = q {
+                    tri(a, b, c, d); // GL_QUADS
+                    tri(a, c, d, d);
+                }
+            }),
+            (8, _) => v.windows(4).step_by(2).for_each(|q| {
+                if let [a, b, c, d] = q {
+                    tri(a, b, d, d); // GL_QUAD_STRIP
+                    tri(a, d, c, d);
+                }
+            }),
+            (6 | 9, []) => {}
             _ => log::warn!("OpenGL: primitive {mode} not drawn"),
         }
     }
 
+    /// The current texture coordinates as a vertex carries them: (s, t), divided by q when q
+    /// isn't 1 (GL divides per fragment, after interpolating; a registered approximation).
+    fn uv(&self) -> [f32; 2] {
+        let [s, t, _, q] = self.tc;
+        if q == 1. || q == 0. {
+            return [s, t];
+        }
+        crate::faked::faked!(
+            "opengl32",
+            "projective texture coordinates (q != 1) divided per vertex on the GL 1.x front, not per fragment"
+        );
+        [s / q, t / q]
+    }
+
     fn vertex(&mut self, x: f32, y: f32, z: f32, w: f32) {
+        let [u, v] = self.uv();
         let v = [
             x,
             y,
             z,
             w,
-            self.uv[0],
-            self.uv[1],
+            u,
+            v,
             self.color[0],
             self.color[1],
             self.color[2],
@@ -503,10 +647,7 @@ pub fn read_pixels(
     let align = with(|g| {
         g.flush();
         g.r.read_rect(x, y, width, height, &mut rgba);
-        #[cfg(feature = "x64")]
-        return g.pack_align as usize;
-        #[cfg(not(feature = "x64"))]
-        4
+        g.pack_align as usize
     });
     if let Some(out) = super::pack::pack(&rgba, w, h, format, ty, align) {
         let mut at = pixels;
@@ -554,7 +695,6 @@ pub fn fog(pname: u32, v: &[f32]) {
 }
 
 /// glPixelStorei: the row alignments of pixel data read back and uploaded.
-#[cfg(feature = "x64")]
 pub fn pixel_store(pname: u32, value: i32) {
     const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5;
     const GL_PACK_ALIGNMENT: u32 = 0x0d05;
@@ -566,18 +706,7 @@ pub fn pixel_store(pname: u32, value: i32) {
     });
 }
 
-/// glPixelStorei without the x64 feature: the alignments stay 4.
-#[cfg(not(feature = "x64"))]
-pub fn pixel_store(_pname: u32, _value: i32) {}
-
 /// glGetIntegerv for the pixel-store alignments.
-#[cfg(not(feature = "x64"))]
-pub fn alignment(_pack: bool) -> u32 {
-    4
-}
-
-/// glGetIntegerv for the pixel-store alignments.
-#[cfg(feature = "x64")]
 pub fn alignment(pack: bool) -> u32 {
     GL.with_borrow(|g| {
         g.as_ref()
@@ -602,6 +731,18 @@ pub fn glBegin(_ctx: &mut Context, mode: u32) {
         crate::gl::exports::glBegin(_ctx, mode as _);
         return;
     }
+    if list::save(move |c| glBegin(c, mode)) {
+        return;
+    }
+    // GL 1.1 spec 2.6.3: glBegin inside glBegin/glEnd is GL_INVALID_OPERATION; 2.6.1: a mode
+    // other than GL_POINTS..GL_POLYGON is GL_INVALID_ENUM (Mesa: main/dlist.c, vbo_exec_Begin).
+    if list::inside() {
+        return list::error(list::GL_INVALID_OPERATION);
+    }
+    if mode > 9 {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    list::begin(true);
     with(|g| g.immediate = Some((mode, Vec::new())));
 }
 
@@ -612,6 +753,13 @@ pub fn glEnd(_ctx: &mut Context) {
         crate::gl::exports::glEnd(_ctx);
         return;
     }
+    if list::save(glEnd) {
+        return;
+    }
+    // glEnd without glBegin: GL_INVALID_OPERATION (2.6.3).
+    if !list::begin(false) {
+        return;
+    }
     with(|g| {
         if let Some((mode, vs)) = g.immediate.take() {
             g.add(mode, &vs);
@@ -619,68 +767,65 @@ pub fn glEnd(_ctx: &mut Context) {
     });
 }
 
+/// glVertex4f, which every glVertex variant becomes (GL 1.1 spec 2.7: Vertex2 sets z = 0 and
+/// w = 1, Vertex3 w = 1).
 #[win32_derive::dllexport]
-pub fn glVertex2f(_ctx: &mut Context, x: f32, y: f32) {
+pub fn glVertex4f(_ctx: &mut Context, x: f32, y: f32, z: f32, w: f32) {
     if crate::gl::active() {
         // compat:
-        crate::gl::exports::glVertex2f(_ctx, x as _, y as _);
+        crate::gl::exports::glVertex4f(_ctx, x as _, y as _, z as _, w as _);
         return;
     }
-    with(|g| g.vertex(x, y, 0., 1.));
+    if list::save(move |c| glVertex4f(c, x, y, z, w)) {
+        return;
+    }
+    with(|g| g.vertex(x, y, z, w));
 }
 
 #[win32_derive::dllexport]
-pub fn glVertex3f(_ctx: &mut Context, x: f32, y: f32, z: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glVertex3f(_ctx, x as _, y as _, z as _);
-        return;
-    }
-    with(|g| g.vertex(x, y, z, 1.));
+pub fn glVertex2f(ctx: &mut Context, x: f32, y: f32) {
+    glVertex4f(ctx, x, y, 0., 1.);
+}
+
+#[win32_derive::dllexport]
+pub fn glVertex3f(ctx: &mut Context, x: f32, y: f32, z: f32) {
+    glVertex4f(ctx, x, y, z, 1.);
 }
 
 #[win32_derive::dllexport]
 pub fn glVertex3fv(ctx: &mut Context, v: u32) {
+    let [x, y, z] = read_f32s(ctx, v);
+    glVertex4f(ctx, x, y, z, 1.);
+}
+
+/// glTexCoord4f, which every glTexCoord variant becomes (2.7: TexCoord1 sets t = 0, r = 0,
+/// q = 1; TexCoord2 r = 0, q = 1; TexCoord3 q = 1).
+#[win32_derive::dllexport]
+pub fn glTexCoord4f(_ctx: &mut Context, s: f32, t: f32, r: f32, q: f32) {
     if crate::gl::active() {
         // compat:
-        crate::gl::exports::glVertex3fv(ctx, v as _);
+        crate::gl::exports::glTexCoord4f(_ctx, s as _, t as _, r as _, q as _);
         return;
     }
-    let [x, y, z] = read_f32s(ctx, v);
-    with(|g| g.vertex(x, y, z, 1.));
+    if list::save(move |c| glTexCoord4f(c, s, t, r, q)) {
+        return;
+    }
+    with(|g| g.tc = [s, t, r, q]);
 }
 
 #[win32_derive::dllexport]
-pub fn glTexCoord2f(_ctx: &mut Context, s: f32, t: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexCoord2f(_ctx, s as _, t as _);
-        return;
-    }
-    with(|g| g.uv = [s, t]);
+pub fn glTexCoord2f(ctx: &mut Context, s: f32, t: f32) {
+    glTexCoord4f(ctx, s, t, 0., 1.);
 }
 
 #[win32_derive::dllexport]
 pub fn glTexCoord2fv(ctx: &mut Context, v: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexCoord2fv(ctx, v as _);
-        return;
-    }
-    let uv = read_f32s(ctx, v);
-    with(|g| g.uv = uv);
+    let [s, t] = read_f32s(ctx, v);
+    glTexCoord4f(ctx, s, t, 0., 1.);
 }
 
-#[win32_derive::dllexport]
-pub fn glColor3f(_ctx: &mut Context, r: f32, gr: f32, b: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glColor3f(_ctx, r as _, gr as _, b as _);
-        return;
-    }
-    with(|g| g.color = [r, gr, b, 1.]);
-}
-
+/// glColor4f, which every glColor variant becomes (2.7: Color3 sets alpha 1; table 2.6
+/// converts integer components).
 #[win32_derive::dllexport]
 pub fn glColor4f(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
     if crate::gl::active() {
@@ -688,51 +833,55 @@ pub fn glColor4f(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
         crate::gl::exports::glColor4f(_ctx, r as _, gr as _, b as _, a as _);
         return;
     }
+    if list::save(move |c| glColor4f(c, r, gr, b, a)) {
+        return;
+    }
     with(|g| g.color = [r, gr, b, a]);
 }
 
 #[win32_derive::dllexport]
+pub fn glColor3f(ctx: &mut Context, r: f32, gr: f32, b: f32) {
+    glColor4f(ctx, r, gr, b, 1.);
+}
+
+#[win32_derive::dllexport]
 pub fn glColor3fv(ctx: &mut Context, v: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glColor3fv(ctx, v as _);
-        return;
-    }
     let [r, gr, b] = read_f32s(ctx, v);
-    with(|g| g.color = [r, gr, b, 1.]);
+    glColor4f(ctx, r, gr, b, 1.);
 }
 
 #[win32_derive::dllexport]
 pub fn glColor4fv(ctx: &mut Context, v: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glColor4fv(ctx, v as _);
-        return;
-    }
-    let c = read_f32s(ctx, v);
-    with(|g| g.color = c);
+    let [r, gr, b, a] = read_f32s(ctx, v);
+    glColor4f(ctx, r, gr, b, a);
 }
 
 #[win32_derive::dllexport]
-pub fn glColor4ub(_ctx: &mut Context, r: u32, gr: u32, b: u32, a: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glColor4ub(_ctx, r as _, gr as _, b as _, a as _);
-        return;
-    }
-    let f = |x: u32| (x & 0xff) as f32 / 255.;
-    with(|g| g.color = [f(r), f(gr), f(b), f(a)]);
+pub fn glColor4ub(ctx: &mut Context, r: u32, gr: u32, b: u32, a: u32) {
+    let f = super::imm::ub;
+    glColor4f(ctx, f(r), f(gr), f(b), f(a));
 }
 
 #[win32_derive::dllexport]
 pub fn glColor4ubv(ctx: &mut Context, v: u32) {
+    let [r, gr, b, a] = std::array::from_fn(|i| ctx.memory.read::<u8>(v + i as u32) as u32);
+    glColor4ub(ctx, r, gr, b, a);
+}
+
+/// glNormal3f, which every glNormal variant becomes (2.7; table 2.6 for integer components).
+/// The GL 1.x front doesn't light (glEnable(GL_LIGHTING) is a registered gap): the normal is
+/// kept for glGet.
+#[win32_derive::dllexport]
+pub fn glNormal3f(_ctx: &mut Context, x: f32, y: f32, z: f32) {
     if crate::gl::active() {
         // compat:
-        crate::gl::exports::glColor4ubv(ctx, v as _);
+        crate::gl::exports::glNormal3f(_ctx, x as _, y as _, z as _);
         return;
     }
-    let c: [f32; 4] = std::array::from_fn(|i| ctx.memory.read::<u8>(v + i as u32) as f32 / 255.);
-    with(|g| g.color = c);
+    if list::save(move |c| glNormal3f(c, x, y, z)) {
+        return;
+    }
+    with(|g| g.normal = [x, y, z]);
 }
 
 #[win32_derive::dllexport]
@@ -740,6 +889,9 @@ pub fn glEnableClientState(_ctx: &mut Context, array: u32) {
     if crate::gl::active() {
         // compat:
         crate::gl::exports::glEnableClientState(_ctx, array as _);
+        return;
+    }
+    if !list::outside_begin_end() {
         return;
     }
     set_client_state(array, true);
@@ -750,6 +902,9 @@ pub fn glDisableClientState(_ctx: &mut Context, array: u32) {
     if crate::gl::active() {
         // compat:
         crate::gl::exports::glDisableClientState(_ctx, array as _);
+        return;
+    }
+    if !list::outside_begin_end() {
         return;
     }
     set_client_state(array, false);
@@ -802,6 +957,9 @@ pub fn glColorPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, ptr: 
         crate::gl::exports::glColorPointer(_ctx, size as _, ty as _, stride as _, ptr as _);
         return;
     }
+    if !list::outside_begin_end() {
+        return;
+    }
     set_pointer(GL_COLOR_ARRAY, size, ty, stride, ptr);
 }
 
@@ -819,7 +977,7 @@ pub fn glTexCoordPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, pt
 fn array_vertex(ctx: &Context, g: &Gl, i: u32) -> Vertex {
     let mut pos = [0., 0., 0., 1.];
     read_array(ctx, &g.vertex_array, i, &mut pos);
-    let mut uv = g.uv;
+    let mut uv = g.uv();
     if g.uv_array.enabled {
         read_array(ctx, &g.uv_array, i, &mut uv);
     }
@@ -836,8 +994,26 @@ fn array_vertex(ctx: &Context, g: &Gl, i: u32) -> Vertex {
     ]
 }
 
-/// Draw the client arrays' elements `indices`.
+/// Draw the client arrays' elements `indices`. Compiled into a display list as the vertices
+/// they give now (GL 1.1 spec 5.4: arrays are dereferenced when the command is compiled).
 fn draw_arrays(ctx: &Context, mode: u32, indices: impl Iterator<Item = u32>) {
+    if list::compiling() {
+        let vs: std::rc::Rc<[Vertex]> = with(|g| {
+            if !g.vertex_array.enabled {
+                return Vec::new();
+            }
+            indices.map(|i| array_vertex(ctx, g, i)).collect()
+        })
+        .into();
+        let saved = vs.clone();
+        if !list::save(move |_| draw_vertices(mode, &saved)) {
+            draw_vertices(mode, &vs);
+        }
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     with(|g| {
         if !g.vertex_array.enabled {
             return;
@@ -848,6 +1024,13 @@ fn draw_arrays(ctx: &Context, mode: u32, indices: impl Iterator<Item = u32>) {
         g.add(mode, &vs);
         g.scratch = vs;
     });
+}
+
+/// A primitive's vertices, as a display list keeps glDrawArrays and glDrawElements.
+fn draw_vertices(mode: u32, vs: &[Vertex]) {
+    if list::outside_begin_end() {
+        with(|g| g.add(mode, vs));
+    }
 }
 
 #[win32_derive::dllexport]
@@ -869,7 +1052,6 @@ pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
 }
 
 /// glDrawElements: `count` indices of type `ty` (unsigned byte/short/int) at `indices`.
-#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices: u32) {
     if crate::gl::active() {
@@ -885,20 +1067,35 @@ pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices
     const GL_UNSIGNED_INT: u32 = 0x1405;
     let m = &ctx.memory;
     let index = |k: u32| match ty {
-        GL_UNSIGNED_BYTE => m.read::<u8>(indices + k) as u32,
-        GL_UNSIGNED_SHORT => m.read::<u16>(indices + 2 * k) as u32,
-        GL_UNSIGNED_INT => m.read::<u32>(indices + 4 * k),
+        GL_UNSIGNED_BYTE => m.read::<u8>(indices.wrapping_add(k)) as u32,
+        GL_UNSIGNED_SHORT => m.read::<u16>(indices.wrapping_add(k.wrapping_mul(2))) as u32,
+        GL_UNSIGNED_INT => m.read::<u32>(indices.wrapping_add(k.wrapping_mul(4))),
         _ => 0,
     };
     draw_arrays(ctx, mode, (0..count.max(0) as u32).map(index));
 }
 
 /// glArrayElement: one vertex from the client arrays, between glBegin and glEnd.
-#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glArrayElement(ctx: &mut Context, i: i32) {
+    if crate::gl::active() {
+        crate::faked::faked!(
+            "opengl32",
+            "glArrayElement on the compatibility front: no vertex emitted"
+        );
+        return;
+    }
+    // Compiled as the vertex the arrays give now (GL 1.1 spec 5.4).
+    let v = with(|g| array_vertex(ctx, g, i as u32));
+    if list::save(move |_| push_vertex(v)) {
+        return;
+    }
+    push_vertex(v);
+}
+
+/// A vertex for the open glBegin (outside one, GL leaves the result undefined: nothing).
+fn push_vertex(v: Vertex) {
     with(|g| {
-        let v = array_vertex(ctx, g, i as u32);
         if let Some((_, vs)) = g.immediate.as_mut() {
             vs.push(v);
         }
@@ -916,6 +1113,12 @@ pub fn glEnable(_ctx: &mut Context, cap: u32) {
         return crate::opengl32_core::shared::set_cap(cap, true);
     }
 
+    if list::save(move |c| glEnable(c, cap)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     set_cap(cap, true);
 }
 
@@ -930,6 +1133,12 @@ pub fn glDisable(_ctx: &mut Context, cap: u32) {
         return crate::opengl32_core::shared::set_cap(cap, false);
     }
 
+    if list::save(move |c| glDisable(c, cap)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     set_cap(cap, false);
 }
 
@@ -945,9 +1154,44 @@ fn set_cap(cap: u32, on: bool) {
             }
             g.r.set_cap(c, on)
         }
-        _ => {}
+        c if UNDRAWN_CAPS.iter().any(|r| r.contains(&c)) => {
+            // Kept for glIsEnabled; drawing ignores it: registered, never silent.
+            g.shadow.caps.retain(|&x| x != c);
+            if on {
+                g.shadow.caps.push(c);
+                crate::faked::faked!(
+                    "opengl32",
+                    "glEnable of a GL 1.x capability the GL 1.x front doesn't draw (lighting, clip planes, texgen, stipple, smoothing, logic op, evaluators, 1D textures): kept for glIsEnabled only"
+                );
+            }
+        }
+        // Mesa: main/enable.c _mesa_set_enable, an unknown capability.
+        _ => list::error(list::GL_INVALID_ENUM),
     });
 }
+
+/// GL 1.1 capabilities (glEnable's table, GL 1.1 spec 6.2) the GL 1.x front keeps but doesn't
+/// draw: point/line/polygon smoothing and stipple, lighting and its lights, color material,
+/// normalize, clip planes, texture generation, logic ops, evaluator maps and auto normals,
+/// 1D textures, point and line polygon offset.
+const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 16] = [
+    0x0b10..=0x0b10, // GL_POINT_SMOOTH
+    0x0b20..=0x0b20, // GL_LINE_SMOOTH
+    0x0b24..=0x0b24, // GL_LINE_STIPPLE
+    0x0b41..=0x0b42, // GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE
+    0x0b50..=0x0b50, // GL_LIGHTING
+    0x0b57..=0x0b57, // GL_COLOR_MATERIAL
+    0x0ba1..=0x0ba1, // GL_NORMALIZE
+    0x0bf1..=0x0bf2, // GL_INDEX_LOGIC_OP, GL_COLOR_LOGIC_OP
+    0x0c60..=0x0c63, // GL_TEXTURE_GEN_S..Q
+    0x0d80..=0x0d80, // GL_AUTO_NORMAL
+    0x0d90..=0x0d98, // GL_MAP1_*
+    0x0db0..=0x0db8, // GL_MAP2_*
+    0x0de0..=0x0de0, // GL_TEXTURE_1D
+    0x2a01..=0x2a02, // GL_POLYGON_OFFSET_POINT, GL_POLYGON_OFFSET_LINE
+    0x3000..=0x3005, // GL_CLIP_PLANE0..5
+    0x4000..=0x4007, // GL_LIGHT0..7
+];
 
 /// glIsEnabled on the GL 1.x front: what glEnable/glDisable and glEnableClientState set.
 pub fn is_enabled(cap: u32) -> bool {
@@ -1038,12 +1282,80 @@ pub fn hint(target: u32, mode: u32) {
     });
 }
 
+/// glGetIntegerv's pnames whose floats map [-1, 1] onto the whole integer range instead of
+/// rounding (GL 1.1 spec 6.1.2: RGBA color components and normal coordinates).
+pub fn get_is_normalized(pname: u32) -> bool {
+    matches!(pname, 0x0b00 | 0x0b02) // GL_CURRENT_COLOR, GL_CURRENT_NORMAL
+}
+
+/// glShadeModel (GL 1.1 spec 2.13.7): GL_FLAT or GL_SMOOTH, else GL_INVALID_ENUM.
+pub fn shade_model(mode: u32) {
+    match mode {
+        0x1d00 | 0x1d01 => with(|g| g.flat = mode == 0x1d00),
+        _ => list::error(list::GL_INVALID_ENUM),
+    }
+}
+
+/// glRect (GL 1.1 spec 2.10): Begin(POLYGON); Vertex2(x1, y1); Vertex2(x2, y1);
+/// Vertex2(x2, y2); Vertex2(x1, y2); End, with the current attributes.
+pub fn rect(x1: f32, y1: f32, x2: f32, y2: f32) {
+    if list::save(move |_| rect(x1, y1, x2, y2)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    with(|g| {
+        g.immediate = Some((9, Vec::with_capacity(4)));
+        for (x, y) in [(x1, y1), (x2, y1), (x2, y2), (x1, y2)] {
+            g.vertex(x, y, 0., 1.);
+        }
+        if let Some((mode, vs)) = g.immediate.take() {
+            g.add(mode, &vs);
+        }
+    });
+}
+
+/// The current color index (glIndex).
+pub fn set_index(c: f32) {
+    with(|g| g.index = c);
+}
+
+/// The current edge flag (glEdgeFlag).
+pub fn set_edge_flag(on: bool) {
+    with(|g| g.edge = on);
+}
+
 /// glGet* of the state above, as GL's values (booleans 0/1), or None for another pname.
 pub fn get(pname: u32) -> Option<Vec<f64>> {
+    if let Some(v) = list::get(pname) {
+        return Some(v);
+    }
     let b = |x: bool| if x { 1. } else { 0. };
-    with(|g| {
+    let f = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
+    GL.with_borrow_mut(|g| {
+        let g = g.as_mut()?;
         let s = &g.shadow;
+        let m = &g.matrices;
         Some(match pname {
+            // Current vertex attributes (GL 1.1 spec table 6.5).
+            0x0b00 => f(&g.color),          // GL_CURRENT_COLOR
+            0x0b01 => vec![g.index as f64], // GL_CURRENT_INDEX
+            0x0b02 => f(&g.normal),         // GL_CURRENT_NORMAL
+            0x0b03 => f(&g.tc),             // GL_CURRENT_TEXTURE_COORDS
+            0x0b43 => vec![b(g.edge)],      // GL_EDGE_FLAG
+            0x0b54 => vec![if g.flat { 0x1d00 } else { 0x1d01 } as f64], // GL_SHADE_MODEL
+            // Transformation state (table 6.6).
+            0x0ba0 => vec![m.mode_enum() as f64], // GL_MATRIX_MODE
+            0x0ba3 => vec![m.depth(MODELVIEW) as f64], // GL_MODELVIEW_STACK_DEPTH
+            0x0ba4 => vec![m.depth(PROJECTION) as f64],
+            0x0ba5 => vec![m.depth(TEXTURE) as f64],
+            0x0ba6 => f(&m.m[MODELVIEW]), // GL_MODELVIEW_MATRIX
+            0x0ba7 => f(&m.m[PROJECTION]),
+            0x0ba8 => f(&m.m[TEXTURE]),
+            0x0d36 => vec![MAX_STACK_DEPTH[MODELVIEW] as f64], // GL_MAX_MODELVIEW_STACK_DEPTH
+            0x0d38 => vec![MAX_STACK_DEPTH[PROJECTION] as f64],
+            0x0d39 => vec![MAX_STACK_DEPTH[TEXTURE] as f64],
             0x0c23 => s.color_mask.iter().map(|&x| b(x)).collect(), // GL_COLOR_WRITEMASK
             0x0b72 => vec![b(s.depth_mask)],                        // GL_DEPTH_WRITEMASK
             0x0b92 => vec![s.stencil_func.0 as f64],                // GL_STENCIL_FUNC
@@ -1077,6 +1389,12 @@ pub fn glAlphaFunc(_ctx: &mut Context, func: u32, r: f32) {
         crate::gl::exports::glAlphaFunc(_ctx, func as _, r as _);
         return;
     }
+    if list::save(move |c| glAlphaFunc(c, func, r)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| (g.alpha_func, g.alpha_ref) = (func, r));
 }
 
@@ -1091,6 +1409,12 @@ pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
         return crate::opengl32_core::shared::bind_texture(target, texture);
     }
 
+    if list::save(move |c| glBindTexture(c, target, texture)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     with(|g| {
         if g.bound != texture {
             g.flush();
@@ -1118,6 +1442,9 @@ pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
         return crate::opengl32_core::shared::delete_textures(ctx, n, textures);
     }
 
+    if !list::outside_begin_end() {
+        return;
+    }
     let names: Vec<u32> = (0..n.max(0) as u32)
         .map(|i| ctx.memory.read::<u32>(textures + 4 * i))
         .collect();
@@ -1223,10 +1550,43 @@ fn upload(
         log::warn!("OpenGL: texture format {format:#x}/{ty:#x} not supported");
         return;
     };
-    stats(Some((w * h) as u64));
     let align = alignment(false);
     let len = upload_len(w, h, bpp, align);
+    if list::compiling() {
+        // Compiled with a copy of the pixels (GL 1.1 spec 5.4).
+        let data: Option<std::rc::Rc<[u8]>> = (pixels != 0).then(|| {
+            ctx.memory
+                .bytes
+                .get(pixels as usize..)
+                .and_then(|b| b.get(..len))
+                .unwrap_or_default()
+                .into()
+        });
+        let saved = data.clone();
+        if !list::save(move |_| upload_bytes(level, offset, w, h, format, align, saved.as_deref()))
+        {
+            upload_bytes(level, offset, w, h, format, align, data.as_deref());
+        }
+        return;
+    }
     let data = (pixels != 0).then(|| &ctx.memory.bytes[pixels as usize..][..len]);
+    upload_bytes(level, offset, w, h, format, align, data);
+}
+
+/// glTexImage2D's and glTexSubImage2D's upload of `data`, outside glBegin/glEnd.
+fn upload_bytes(
+    level: i32,
+    offset: Option<(i32, i32)>,
+    w: i32,
+    h: i32,
+    format: u32,
+    align: u32,
+    data: Option<&[u8]>,
+) {
+    if !list::outside_begin_end() {
+        return;
+    }
+    stats(Some((w as i64).saturating_mul(h as i64) as u64));
     change(|g| {
         let name = g.bound;
         g.r.upload(name, level, offset, w, h, format, align, data)
@@ -1341,6 +1701,12 @@ pub fn glTexParameteri(_ctx: &mut Context, target: u32, pname: u32, value: i32) 
         );
     }
 
+    if list::save(move |c| glTexParameteri(c, target, pname, value)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| {
         let name = g.bound;
         g.r.tex_parameter(name, pname, value)
@@ -1354,6 +1720,12 @@ pub fn glMatrixMode(_ctx: &mut Context, mode: u32) {
         crate::gl::exports::glMatrixMode(_ctx, mode as _);
         return;
     }
+    if list::save(move |c| glMatrixMode(c, mode)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     with(|g| g.matrices.set_mode(mode));
 }
 
@@ -1364,7 +1736,7 @@ pub fn glLoadIdentity(_ctx: &mut Context) {
         crate::gl::exports::glLoadIdentity(_ctx);
         return;
     }
-    change(|g| *g.matrices.current() = IDENTITY);
+    matrix_cmd(IDENTITY, true);
 }
 
 #[win32_derive::dllexport]
@@ -1374,11 +1746,9 @@ pub fn glLoadMatrixf(ctx: &mut Context, m: u32) {
         crate::gl::exports::glLoadMatrixf(ctx, m as _);
         return;
     }
-    let m = read_f32s(ctx, m);
-    change(|g| *g.matrices.current() = m);
+    matrix_cmd(read_f32s(ctx, m), true);
 }
 
-#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glPushMatrix(_ctx: &mut Context) {
     if crate::gl::active() {
@@ -1386,10 +1756,15 @@ pub fn glPushMatrix(_ctx: &mut Context) {
         crate::gl::exports::glPushMatrix(_ctx);
         return;
     }
+    if list::save(move |c| glPushMatrix(c)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     with(|g| g.matrices.push());
 }
 
-#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glPopMatrix(_ctx: &mut Context) {
     if crate::gl::active() {
@@ -1397,10 +1772,15 @@ pub fn glPopMatrix(_ctx: &mut Context) {
         crate::gl::exports::glPopMatrix(_ctx);
         return;
     }
+    if list::save(move |c| glPopMatrix(c)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| g.matrices.pop());
 }
 
-#[cfg(feature = "x64")]
 #[win32_derive::dllexport]
 pub fn glTranslatef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
     if crate::gl::active() {
@@ -1408,9 +1788,7 @@ pub fn glTranslatef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
         crate::gl::exports::glTranslatef(_ctx, x as _, y as _, z as _);
         return;
     }
-    let mut m = IDENTITY;
-    m[12..15].copy_from_slice(&[x, y, z]);
-    change(|g| g.matrices.mult(&m));
+    matrix_cmd(translation(x, y, z), false);
 }
 
 #[win32_derive::dllexport]
@@ -1429,6 +1807,12 @@ pub fn glTexParameterf(ctx: &mut Context, target: u32, pname: u32, value: f32) {
         );
     }
 
+    if list::save(move |c| glTexParameterf(c, target, pname, value)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     glTexParameteri(ctx, target, pname, value as i32);
 }
 
@@ -1439,8 +1823,7 @@ pub fn glMultMatrixf(ctx: &mut Context, m: u32) {
         crate::gl::exports::glMultMatrixf(ctx, m as _);
         return;
     }
-    let m = read_f32s(ctx, m);
-    change(|g| g.matrices.mult(&m));
+    matrix_cmd(read_f32s(ctx, m), false);
 }
 
 #[win32_derive::dllexport]
@@ -1448,6 +1831,12 @@ pub fn glFrustum(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: 
     if crate::gl::active() {
         // compat:
         crate::gl::exports::glFrustum(_ctx, l as _, r as _, b as _, t as _, n as _, f as _);
+        return;
+    }
+    if list::save(move |c| glFrustum(c, l, r, b, t, n, f)) {
+        return;
+    }
+    if !list::outside_begin_end() {
         return;
     }
     let m = [
@@ -1477,6 +1866,12 @@ pub fn glOrtho(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f6
     if crate::gl::active() {
         // compat:
         crate::gl::exports::glOrtho(_ctx, l as _, r as _, b as _, t as _, n as _, f as _);
+        return;
+    }
+    if list::save(move |c| glOrtho(c, l, r, b, t, n, f)) {
+        return;
+    }
+    if !list::outside_begin_end() {
         return;
     }
     let m = [
@@ -1514,6 +1909,12 @@ pub fn glBlendFunc(_ctx: &mut Context, s: u32, d: u32) {
         return crate::opengl32_core::shared::blend_func(s, d);
     }
 
+    if list::save(move |c| glBlendFunc(c, s, d)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| unsafe { g.r.gl.blend_func(s, d) });
 }
 
@@ -1528,6 +1929,12 @@ pub fn glDepthFunc(_ctx: &mut Context, f: u32) {
         return crate::opengl32_core::shared::depth_func(f);
     }
 
+    if list::save(move |c| glDepthFunc(c, f)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| unsafe { g.r.gl.depth_func(f) });
 }
 
@@ -1543,6 +1950,12 @@ pub fn glDepthMask(_ctx: &mut Context, m: u32) {
         return crate::opengl32_core::shared::depth_mask(m != 0);
     }
 
+    if list::save(move |c| glDepthMask(c, m)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| {
         g.shadow.depth_mask = m != 0;
         unsafe { g.r.gl.depth_mask(m != 0) }
@@ -1560,6 +1973,12 @@ pub fn glDepthRange(_ctx: &mut Context, n: f64, f: f64) {
         return crate::opengl32_core::shared::depth_range(n, f);
     }
 
+    if list::save(move |c| glDepthRange(c, n, f)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     // Unreal Tournament's OpenGLDrv sets near > far; WebGL allows only near <= far (see
     // Gl::flip_depth).
     change(|g| unsafe {
@@ -1579,6 +1998,12 @@ pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
         return crate::opengl32_core::shared::polygon_offset(factor, units);
     }
 
+    if list::save(move |c| glPolygonOffset(c, factor, units)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| unsafe { g.r.gl.polygon_offset(factor, units) });
 }
 
@@ -1594,6 +2019,12 @@ pub fn glViewport(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
         return crate::opengl32_core::shared::viewport(x, y, w, h);
     }
 
+    if list::save(move |c| glViewport(c, x, y, w, h)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| g.r.viewport(x, y, w, h));
 }
 
@@ -1608,6 +2039,12 @@ pub fn glScissor(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
         return crate::opengl32_core::shared::scissor(x, y, w, h);
     }
 
+    if list::save(move |c| glScissor(c, x, y, w, h)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| g.r.scissor(x, y, w, h));
 }
 
@@ -1622,6 +2059,12 @@ pub fn glCullFace(_ctx: &mut Context, mode: u32) {
         return crate::opengl32_core::shared::cull_face(mode);
     }
 
+    if list::save(move |c| glCullFace(c, mode)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| unsafe { g.r.gl.cull_face(mode) });
 }
 
@@ -1636,6 +2079,12 @@ pub fn glClearColor(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
         return crate::opengl32_core::shared::clear_color(r, gr, b, a);
     }
 
+    if list::save(move |c| glClearColor(c, r, gr, b, a)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| unsafe { g.r.gl.clear_color(r, gr, b, a) });
 }
 
@@ -1650,6 +2099,12 @@ pub fn glClearDepth(_ctx: &mut Context, d: f64) {
         return crate::opengl32_core::shared::clear_depth(d);
     }
 
+    if list::save(move |c| glClearDepth(c, d)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| unsafe { g.r.gl.clear_depth_f32(d as f32) });
 }
 
@@ -1664,6 +2119,12 @@ pub fn glClear(_ctx: &mut Context, mask: u32) {
         return crate::opengl32_core::shared::clear(_ctx, mask);
     }
 
+    if list::save(move |c| glClear(c, mask)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     change(|g| unsafe { g.r.gl.clear(mask) });
 }
 
@@ -1698,7 +2159,6 @@ mod tests {
         assert_eq!(m.mvp(), mul(&translate(0., 0., 1.), &modelview));
     }
 
-    #[cfg(feature = "x64")]
     #[test]
     fn matrix_stacks_per_mode() {
         let mut m = Matrices::default();

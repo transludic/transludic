@@ -1,0 +1,948 @@
+//! The GL 1.x front's command rules and immediate-mode variants on a real GLES 3 context (EGL
+//! surfaceless; skipped without one). Expected values come from the GL 1.1 specification (the
+//! section is cited at each check) and piglit's tests of the same rules (tests/spec/gl-1.0:
+//! beginend-coverage, dlist-*), never from this implementation's output.
+
+use super::front::{GL, Gl};
+use super::render::Renderer;
+use super::*;
+
+const SCRATCH: u32 = 0x4000;
+const GL_NO_ERROR: u32 = 0;
+const GL_INVALID_ENUM: u32 = 0x0500;
+const GL_INVALID_VALUE: u32 = 0x0501;
+const GL_INVALID_OPERATION: u32 = 0x0502;
+const GL_STACK_OVERFLOW: u32 = 0x0503;
+const GL_STACK_UNDERFLOW: u32 = 0x0504;
+const GL_COMPILE: u32 = 0x1300;
+const GL_COMPILE_AND_EXECUTE: u32 = 0x1301;
+const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
+const GL_TRIANGLES: u32 = 4;
+const GL_QUADS: u32 = 7;
+const GL_CURRENT_COLOR: u32 = 0x0b00;
+const GL_CURRENT_INDEX: u32 = 0x0b01;
+const GL_CURRENT_NORMAL: u32 = 0x0b02;
+const GL_CURRENT_TEXTURE_COORDS: u32 = 0x0b03;
+const GL_EDGE_FLAG: u32 = 0x0b43;
+const GL_MATRIX_MODE: u32 = 0x0ba0;
+const GL_MODELVIEW_STACK_DEPTH: u32 = 0x0ba3;
+const GL_PROJECTION_STACK_DEPTH: u32 = 0x0ba4;
+const GL_MODELVIEW_MATRIX: u32 = 0x0ba6;
+const GL_PROJECTION_MATRIX: u32 = 0x0ba7;
+const GL_MAX_MODELVIEW_STACK_DEPTH: u32 = 0x0d36;
+const GL_LIST_MODE: u32 = 0x0b30;
+const GL_MAX_LIST_NESTING: u32 = 0x0b31;
+const GL_LIST_BASE: u32 = 0x0b32;
+const GL_LIST_INDEX: u32 = 0x0b33;
+const GL_MODELVIEW: u32 = 0x1700;
+const GL_PROJECTION: u32 = 0x1701;
+
+fn setup() -> Option<Context> {
+    let glc = match super::egl::create() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no EGL context, skipped: {e}");
+            return None;
+        }
+    };
+    let r = Renderer::new(glc, 64, 64).ok()?;
+    GL.with_borrow_mut(|g| *g = Some(Gl::new(r)));
+    Some(crate::test_util::context())
+}
+
+fn floats(ctx: &mut Context, pname: u32, n: u32) -> Vec<f32> {
+    glGetFloatv(ctx, pname, SCRATCH);
+    (0..n)
+        .map(|i| ctx.memory.read::<f32>(SCRATCH + 4 * i))
+        .collect()
+}
+
+fn ints(ctx: &mut Context, pname: u32, n: u32) -> Vec<i32> {
+    glGetIntegerv(ctx, pname, SCRATCH);
+    (0..n)
+        .map(|i| ctx.memory.read::<i32>(SCRATCH + 4 * i))
+        .collect()
+}
+
+fn color(ctx: &mut Context) -> Vec<f32> {
+    floats(ctx, GL_CURRENT_COLOR, 4)
+}
+
+fn close(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6)
+}
+
+/// The center pixel after drawing what's pending.
+fn center() -> [u8; 4] {
+    let mut px = [0u8; 4];
+    super::front::GL.with_borrow_mut(|g| {
+        let g = g.as_mut().unwrap();
+        g.flush();
+        g.r.read_rect(32, 32, 1, 1, &mut px)
+    });
+    px
+}
+
+fn clear(ctx: &mut Context, c: [f32; 4]) {
+    glClearColor(ctx, c[0], c[1], c[2], c[3]);
+    glClear(ctx, GL_COLOR_BUFFER_BIT);
+}
+
+fn put<T: Copy>(ctx: &mut Context, at: u32, v: &[T])
+where
+    T: zerocopy::IntoBytes + zerocopy::Immutable,
+{
+    let size = std::mem::size_of::<T>() as u32;
+    for (i, x) in v.iter().enumerate() {
+        ctx.memory.write::<T>(at + size * i as u32, *x);
+    }
+}
+
+/// GL 1.1 spec table 2.6: a signed type's most positive value is 1.0 and its most negative
+/// -1.0; an unsigned type's maximum 1.0 and 0 0.0. Color3 sets alpha 1 (2.7).
+#[test]
+fn color_variants_convert_by_table_2_6() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let p = SCRATCH + 0x100;
+    let one = [1., 1., 1., 1.];
+    let minus = [-1., -1., -1., -1.];
+    // Signed types: max and min.
+    glColor4b(ctx, 127, 127, 127, 127);
+    assert!(close(&color(ctx), &one));
+    glColor4b(
+        ctx,
+        -128i32 as u32,
+        -128i32 as u32,
+        -128i32 as u32,
+        -128i32 as u32,
+    );
+    assert!(close(&color(ctx), &minus), "{:?}", color(ctx));
+    glColor3b(ctx, -128i32 as u32, 127, -128i32 as u32);
+    assert!(close(&color(ctx), &[-1., 1., -1., 1.]));
+    glColor4s(ctx, 32767, 0x8000, 32767, 0x8000);
+    assert!(close(&color(ctx), &[1., -1., 1., -1.]));
+    glColor3s(ctx, 0x8000, 32767, 32767);
+    assert!(close(&color(ctx), &[-1., 1., 1., 1.]));
+    glColor4i(
+        ctx,
+        i32::MAX as u32,
+        i32::MIN as u32,
+        i32::MAX as u32,
+        i32::MAX as u32,
+    );
+    assert!(close(&color(ctx), &[1., -1., 1., 1.]));
+    glColor3i(ctx, i32::MIN as u32, i32::MIN as u32, i32::MAX as u32);
+    assert!(close(&color(ctx), &[-1., -1., 1., 1.]));
+    // Unsigned types: max and zero.
+    glColor4ub(ctx, 255, 0, 255, 0);
+    assert!(close(&color(ctx), &[1., 0., 1., 0.]));
+    glColor3ub(ctx, 0, 255, 0);
+    assert!(close(&color(ctx), &[0., 1., 0., 1.]));
+    glColor4us(ctx, 0xffff, 0, 0, 0xffff);
+    assert!(close(&color(ctx), &[1., 0., 0., 1.]));
+    glColor3us(ctx, 0, 0, 0xffff);
+    assert!(close(&color(ctx), &[0., 0., 1., 1.]));
+    glColor4ui(ctx, u32::MAX, 0, u32::MAX, 0);
+    assert!(close(&color(ctx), &[1., 0., 1., 0.]));
+    glColor3ui(ctx, 0, u32::MAX, 0);
+    assert!(close(&color(ctx), &[0., 1., 0., 1.]));
+    // Floating point: as given, not clamped (clamping is at rasterization, 2.13.9).
+    glColor4d(ctx, 0.25, 0.5, -0.75, 2.0);
+    assert!(close(&color(ctx), &[0.25, 0.5, -0.75, 2.]));
+    glColor3d(ctx, 0.125, 0.25, 0.5);
+    assert!(close(&color(ctx), &[0.125, 0.25, 0.5, 1.]));
+    glColor4f(ctx, 0.5, 0.25, 0.125, 0.75);
+    assert!(close(&color(ctx), &[0.5, 0.25, 0.125, 0.75]));
+    glColor3f(ctx, 0.75, 0.5, 0.25);
+    assert!(close(&color(ctx), &[0.75, 0.5, 0.25, 1.]));
+    // The pointer forms read the components in order.
+    put::<i8>(ctx, p, &[127, -128, 127, -128]);
+    glColor4bv(ctx, p);
+    assert!(close(&color(ctx), &[1., -1., 1., -1.]));
+    glColor3bv(ctx, p);
+    assert!(close(&color(ctx), &[1., -1., 1., 1.]));
+    put::<u8>(ctx, p, &[0, 255, 255, 0]);
+    glColor4ubv(ctx, p);
+    assert!(close(&color(ctx), &[0., 1., 1., 0.]));
+    glColor3ubv(ctx, p);
+    assert!(close(&color(ctx), &[0., 1., 1., 1.]));
+    put::<i16>(ctx, p, &[-32768, 32767, -32768, 32767]);
+    glColor4sv(ctx, p);
+    assert!(close(&color(ctx), &[-1., 1., -1., 1.]));
+    glColor3sv(ctx, p);
+    assert!(close(&color(ctx), &[-1., 1., -1., 1.]));
+    put::<u16>(ctx, p, &[65535, 0, 0, 65535]);
+    glColor4usv(ctx, p);
+    assert!(close(&color(ctx), &[1., 0., 0., 1.]));
+    glColor3usv(ctx, p);
+    assert!(close(&color(ctx), &[1., 0., 0., 1.]));
+    put::<i32>(ctx, p, &[i32::MIN, i32::MAX, i32::MAX, i32::MIN]);
+    glColor4iv(ctx, p);
+    assert!(close(&color(ctx), &[-1., 1., 1., -1.]));
+    glColor3iv(ctx, p);
+    assert!(close(&color(ctx), &[-1., 1., 1., 1.]));
+    put::<u32>(ctx, p, &[0, u32::MAX, 0, u32::MAX]);
+    glColor4uiv(ctx, p);
+    assert!(close(&color(ctx), &[0., 1., 0., 1.]));
+    glColor3uiv(ctx, p);
+    assert!(close(&color(ctx), &[0., 1., 0., 1.]));
+    put::<f32>(ctx, p, &[0.5, 0.25, 0.125, 0.0625]);
+    glColor4fv(ctx, p);
+    assert!(close(&color(ctx), &[0.5, 0.25, 0.125, 0.0625]));
+    glColor3fv(ctx, p);
+    assert!(close(&color(ctx), &[0.5, 0.25, 0.125, 1.]));
+    put::<f64>(ctx, p, &[0.0625, 0.125, 0.25, 0.5]);
+    glColor4dv(ctx, p);
+    assert!(close(&color(ctx), &[0.0625, 0.125, 0.25, 0.5]));
+    glColor3dv(ctx, p);
+    assert!(close(&color(ctx), &[0.0625, 0.125, 0.25, 1.]));
+    // glGetIntegerv maps color components [-1, 1] onto the integer range (6.1.2).
+    glColor4f(ctx, 1., 0., 1., 0.);
+    assert_eq!(ints(ctx, GL_CURRENT_COLOR, 4), [i32::MAX, 0, i32::MAX, 0]);
+    // The drawn color is the current one.
+    clear(ctx, [0., 0., 0., 0.]);
+    glColor3ub(ctx, 255, 0, 255);
+    glBegin(ctx, GL_QUADS);
+    for (x, y) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+        glVertex2f(ctx, x, y);
+    }
+    glEnd(ctx);
+    assert_eq!(center(), [255, 0, 255, 255]);
+}
+
+/// 2.7: every glVertex form gives a vertex (Vertex2 z = 0, w = 1; Vertex3 w = 1); integer
+/// coordinates aren't normalized. Each form draws a quad over the viewport (an orthographic
+/// projection of [0, 2] x [0, 2] puts integer corners at the window's corners).
+#[test]
+fn vertex_variants_draw() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let p = SCRATCH + 0x100;
+    glMatrixMode(ctx, GL_PROJECTION);
+    glLoadIdentity(ctx);
+    glOrtho(ctx, 0., 2., 0., 2., -1., 1.);
+    glMatrixMode(ctx, GL_MODELVIEW);
+    let corners = [(0i32, 0i32), (2, 0), (2, 2), (0, 2)];
+    type Draw = fn(&mut Context, i32, i32, u32);
+    let forms: Vec<(&str, Draw)> = vec![
+        ("2d", |c, x, y, _| glVertex2d(c, x as f64, y as f64)),
+        ("2f", |c, x, y, _| glVertex2f(c, x as f32, y as f32)),
+        ("2i", |c, x, y, _| glVertex2i(c, x as u32, y as u32)),
+        ("2s", |c, x, y, _| glVertex2s(c, x as u32, y as u32)),
+        ("3d", |c, x, y, _| glVertex3d(c, x as f64, y as f64, 0.)),
+        ("3f", |c, x, y, _| glVertex3f(c, x as f32, y as f32, 0.)),
+        ("3i", |c, x, y, _| glVertex3i(c, x as u32, y as u32, 0)),
+        ("3s", |c, x, y, _| glVertex3s(c, x as u32, y as u32, 0)),
+        // w = 2 with doubled coordinates: the same point after the perspective division (2.10).
+        ("4d", |c, x, y, _| {
+            glVertex4d(c, 2. * x as f64, 2. * y as f64, 0., 2.)
+        }),
+        ("4f", |c, x, y, _| glVertex4f(c, x as f32, y as f32, 0., 1.)),
+        ("4i", |c, x, y, _| {
+            glVertex4i(c, 2 * x as u32, 2 * y as u32, 0, 2)
+        }),
+        ("4s", |c, x, y, _| glVertex4s(c, x as u32, y as u32, 0, 1)),
+        ("2dv", |c, x, y, p| {
+            put::<f64>(c, p, &[x as f64, y as f64]);
+            glVertex2dv(c, p)
+        }),
+        ("2fv", |c, x, y, p| {
+            put::<f32>(c, p, &[x as f32, y as f32]);
+            glVertex2fv(c, p)
+        }),
+        ("2iv", |c, x, y, p| {
+            put::<i32>(c, p, &[x, y]);
+            glVertex2iv(c, p)
+        }),
+        ("2sv", |c, x, y, p| {
+            put::<i16>(c, p, &[x as i16, y as i16]);
+            glVertex2sv(c, p)
+        }),
+        ("3dv", |c, x, y, p| {
+            put::<f64>(c, p, &[x as f64, y as f64, 0.]);
+            glVertex3dv(c, p)
+        }),
+        ("3fv", |c, x, y, p| {
+            put::<f32>(c, p, &[x as f32, y as f32, 0.]);
+            glVertex3fv(c, p)
+        }),
+        ("3iv", |c, x, y, p| {
+            put::<i32>(c, p, &[x, y, 0]);
+            glVertex3iv(c, p)
+        }),
+        ("3sv", |c, x, y, p| {
+            put::<i16>(c, p, &[x as i16, y as i16, 0]);
+            glVertex3sv(c, p)
+        }),
+        ("4dv", |c, x, y, p| {
+            put::<f64>(c, p, &[x as f64, y as f64, 0., 1.]);
+            glVertex4dv(c, p)
+        }),
+        ("4fv", |c, x, y, p| {
+            put::<f32>(c, p, &[2. * x as f32, 2. * y as f32, 0., 2.]);
+            glVertex4fv(c, p)
+        }),
+        ("4iv", |c, x, y, p| {
+            put::<i32>(c, p, &[x, y, 0, 1]);
+            glVertex4iv(c, p)
+        }),
+        ("4sv", |c, x, y, p| {
+            put::<i16>(c, p, &[x as i16, y as i16, 0, 1]);
+            glVertex4sv(c, p)
+        }),
+    ];
+    for (name, form) in forms {
+        clear(ctx, [0., 0., 0., 0.]);
+        glColor3f(ctx, 1., 1., 1.);
+        glBegin(ctx, GL_QUADS);
+        for &(x, y) in &corners {
+            form(ctx, x, y, p);
+        }
+        glEnd(ctx);
+        assert_eq!(center(), [255; 4], "glVertex{name}");
+        // A quad over the right half only: the center column's left neighbour stays clear.
+        clear(ctx, [0., 0., 0., 0.]);
+        glBegin(ctx, GL_QUADS);
+        for &(x, y) in &[(1, 0), (2, 0), (2, 2), (1, 2)] {
+            form(ctx, x, y, p);
+        }
+        glEnd(ctx);
+        let mut px = [0u8; 4];
+        GL.with_borrow_mut(|g| {
+            let g = g.as_mut().unwrap();
+            g.flush();
+            g.r.read_rect(16, 32, 1, 1, &mut px)
+        });
+        assert_eq!(px, [0; 4], "glVertex{name}: left half");
+        assert_eq!(glGetError(ctx), GL_NO_ERROR, "glVertex{name}");
+    }
+}
+
+/// 2.7: TexCoord1 sets t = 0, r = 0, q = 1; TexCoord2 r = 0, q = 1; TexCoord3 q = 1; integer
+/// coordinates are not normalized.
+#[test]
+fn tex_coord_variants() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let p = SCRATCH + 0x100;
+    let mut tc = |ctx: &mut Context| floats(ctx, GL_CURRENT_TEXTURE_COORDS, 4);
+    glTexCoord1d(ctx, 0.5);
+    assert_eq!(tc(ctx), [0.5, 0., 0., 1.]);
+    glTexCoord1f(ctx, 0.25);
+    assert_eq!(tc(ctx), [0.25, 0., 0., 1.]);
+    glTexCoord1i(ctx, -3i32 as u32);
+    assert_eq!(tc(ctx), [-3., 0., 0., 1.]);
+    glTexCoord1s(ctx, 0x8000);
+    assert_eq!(tc(ctx), [-32768., 0., 0., 1.]);
+    glTexCoord2d(ctx, 0.5, 0.25);
+    assert_eq!(tc(ctx), [0.5, 0.25, 0., 1.]);
+    glTexCoord2f(ctx, 2., 3.);
+    assert_eq!(tc(ctx), [2., 3., 0., 1.]);
+    glTexCoord2i(ctx, 3, -4i32 as u32);
+    assert_eq!(tc(ctx), [3., -4., 0., 1.]);
+    glTexCoord2s(ctx, 7, 0xffff);
+    assert_eq!(tc(ctx), [7., -1., 0., 1.]);
+    glTexCoord3d(ctx, 1., 2., 3.);
+    assert_eq!(tc(ctx), [1., 2., 3., 1.]);
+    glTexCoord3f(ctx, 0.5, 0.5, 0.5);
+    assert_eq!(tc(ctx), [0.5, 0.5, 0.5, 1.]);
+    glTexCoord3i(ctx, 1, 2, 3);
+    assert_eq!(tc(ctx), [1., 2., 3., 1.]);
+    glTexCoord3s(ctx, 4, 5, 6);
+    assert_eq!(tc(ctx), [4., 5., 6., 1.]);
+    glTexCoord4d(ctx, 1., 2., 3., 4.);
+    assert_eq!(tc(ctx), [1., 2., 3., 4.]);
+    glTexCoord4f(ctx, 0.5, 1., 1.5, 2.);
+    assert_eq!(tc(ctx), [0.5, 1., 1.5, 2.]);
+    glTexCoord4i(ctx, 1, 2, 3, 4);
+    assert_eq!(tc(ctx), [1., 2., 3., 4.]);
+    glTexCoord4s(ctx, 5, 6, 7, 8);
+    assert_eq!(tc(ctx), [5., 6., 7., 8.]);
+    put::<f64>(ctx, p, &[1., 2., 3., 4.]);
+    glTexCoord1dv(ctx, p);
+    assert_eq!(tc(ctx), [1., 0., 0., 1.]);
+    glTexCoord2dv(ctx, p);
+    assert_eq!(tc(ctx), [1., 2., 0., 1.]);
+    glTexCoord3dv(ctx, p);
+    assert_eq!(tc(ctx), [1., 2., 3., 1.]);
+    glTexCoord4dv(ctx, p);
+    assert_eq!(tc(ctx), [1., 2., 3., 4.]);
+    put::<f32>(ctx, p, &[5., 6., 7., 8.]);
+    glTexCoord1fv(ctx, p);
+    assert_eq!(tc(ctx), [5., 0., 0., 1.]);
+    glTexCoord2fv(ctx, p);
+    assert_eq!(tc(ctx), [5., 6., 0., 1.]);
+    glTexCoord3fv(ctx, p);
+    assert_eq!(tc(ctx), [5., 6., 7., 1.]);
+    glTexCoord4fv(ctx, p);
+    assert_eq!(tc(ctx), [5., 6., 7., 8.]);
+    put::<i32>(ctx, p, &[-1, -2, -3, -4]);
+    glTexCoord1iv(ctx, p);
+    assert_eq!(tc(ctx), [-1., 0., 0., 1.]);
+    glTexCoord2iv(ctx, p);
+    assert_eq!(tc(ctx), [-1., -2., 0., 1.]);
+    glTexCoord3iv(ctx, p);
+    assert_eq!(tc(ctx), [-1., -2., -3., 1.]);
+    glTexCoord4iv(ctx, p);
+    assert_eq!(tc(ctx), [-1., -2., -3., -4.]);
+    put::<i16>(ctx, p, &[9, -10, 11, -12]);
+    glTexCoord1sv(ctx, p);
+    assert_eq!(tc(ctx), [9., 0., 0., 1.]);
+    glTexCoord2sv(ctx, p);
+    assert_eq!(tc(ctx), [9., -10., 0., 1.]);
+    glTexCoord3sv(ctx, p);
+    assert_eq!(tc(ctx), [9., -10., 11., 1.]);
+    glTexCoord4sv(ctx, p);
+    assert_eq!(tc(ctx), [9., -10., 11., -12.]);
+}
+
+/// 2.7 and table 2.6: integer normals are normalized like signed colors; the initial normal
+/// is (0, 0, 1) (table 6.5). glGetIntegerv maps normals like colors (6.1.2).
+#[test]
+fn normal_variants() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let p = SCRATCH + 0x100;
+    let mut n = |ctx: &mut Context| floats(ctx, GL_CURRENT_NORMAL, 3);
+    assert_eq!(n(ctx), [0., 0., 1.]);
+    glNormal3b(ctx, 127, -128i32 as u32, 127);
+    assert!(close(&n(ctx), &[1., -1., 1.]));
+    glNormal3s(ctx, 0x8000, 32767, 0x8000);
+    assert!(close(&n(ctx), &[-1., 1., -1.]));
+    glNormal3i(ctx, i32::MAX as u32, i32::MAX as u32, i32::MIN as u32);
+    assert!(close(&n(ctx), &[1., 1., -1.]));
+    glNormal3d(ctx, 0.5, -0.25, 2.);
+    assert_eq!(n(ctx), [0.5, -0.25, 2.]);
+    glNormal3f(ctx, 0., 1., 0.);
+    assert_eq!(n(ctx), [0., 1., 0.]);
+    assert_eq!(ints(ctx, GL_CURRENT_NORMAL, 3), [0, i32::MAX, 0]);
+    put::<i8>(ctx, p, &[-128, 127, -128]);
+    glNormal3bv(ctx, p);
+    assert!(close(&n(ctx), &[-1., 1., -1.]));
+    put::<i16>(ctx, p, &[32767, 32767, -32768]);
+    glNormal3sv(ctx, p);
+    assert!(close(&n(ctx), &[1., 1., -1.]));
+    put::<i32>(ctx, p, &[i32::MIN, i32::MAX, i32::MIN]);
+    glNormal3iv(ctx, p);
+    assert!(close(&n(ctx), &[-1., 1., -1.]));
+    put::<f32>(ctx, p, &[0.25, 0.5, 0.75]);
+    glNormal3fv(ctx, p);
+    assert_eq!(n(ctx), [0.25, 0.5, 0.75]);
+    put::<f64>(ctx, p, &[0.75, 0.5, 0.25]);
+    glNormal3dv(ctx, p);
+    assert_eq!(n(ctx), [0.75, 0.5, 0.25]);
+}
+
+/// 2.7: the current color index (initially 1, table 6.5) and edge flag (initially TRUE,
+/// table 6.5); indices aren't normalized.
+#[test]
+fn index_and_edge_flag() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let p = SCRATCH + 0x100;
+    let mut i = |ctx: &mut Context| floats(ctx, GL_CURRENT_INDEX, 1)[0];
+    assert_eq!(i(ctx), 1.);
+    glIndexd(ctx, 2.5);
+    assert_eq!(i(ctx), 2.5);
+    glIndexf(ctx, 3.5);
+    assert_eq!(i(ctx), 3.5);
+    glIndexi(ctx, 7);
+    assert_eq!(i(ctx), 7.);
+    glIndexs(ctx, 9);
+    assert_eq!(i(ctx), 9.);
+    glIndexub(ctx, 200);
+    assert_eq!(i(ctx), 200.);
+    put::<f64>(ctx, p, &[4.5]);
+    glIndexdv(ctx, p);
+    assert_eq!(i(ctx), 4.5);
+    put::<f32>(ctx, p, &[5.5]);
+    glIndexfv(ctx, p);
+    assert_eq!(i(ctx), 5.5);
+    put::<i32>(ctx, p, &[11]);
+    glIndexiv(ctx, p);
+    assert_eq!(i(ctx), 11.);
+    put::<i16>(ctx, p, &[12]);
+    glIndexsv(ctx, p);
+    assert_eq!(i(ctx), 12.);
+    put::<u8>(ctx, p, &[13]);
+    glIndexubv(ctx, p);
+    assert_eq!(i(ctx), 13.);
+    assert_eq!(floats(ctx, GL_EDGE_FLAG, 1), [1.]);
+    glEdgeFlag(ctx, 0);
+    assert_eq!(floats(ctx, GL_EDGE_FLAG, 1), [0.]);
+    put::<u8>(ctx, p, &[1]);
+    glEdgeFlagv(ctx, p);
+    assert_eq!(floats(ctx, GL_EDGE_FLAG, 1), [1.]);
+}
+
+/// 2.6.3 (piglit gl-1.0 beginend-coverage): a command not allowed between glBegin and glEnd
+/// is GL_INVALID_OPERATION and does nothing; glGetError there is itself an error and returns 0;
+/// glBegin inside, glEnd outside, are errors; a bad mode is GL_INVALID_ENUM (2.6.1). The error
+/// flag keeps the first error (2.5).
+#[test]
+fn begin_end_rules() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    glBegin(ctx, 10);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    // A disallowed command inside: no effect, the error after glEnd.
+    clear(ctx, [0., 0., 0., 0.]);
+    glBegin(ctx, GL_TRIANGLES);
+    glClearColor(ctx, 1., 0., 0., 1.);
+    glClear(ctx, GL_COLOR_BUFFER_BIT);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    assert_eq!(center(), [0; 4]);
+    // glGetError inside returns 0 and sets GL_INVALID_OPERATION.
+    glBegin(ctx, GL_TRIANGLES);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    // glBegin inside glBegin.
+    glBegin(ctx, GL_TRIANGLES);
+    glBegin(ctx, GL_TRIANGLES);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    // Allowed inside: vertex attributes, glCallList (piglit's ok_tests).
+    glBegin(ctx, GL_TRIANGLES);
+    glColor3f(ctx, 1., 1., 1.);
+    glTexCoord2f(ctx, 0., 0.);
+    glNormal3f(ctx, 0., 0., 1.);
+    glIndexi(ctx, 1);
+    glEdgeFlag(ctx, 1);
+    glCallList(ctx, 1);
+    glVertex2f(ctx, 0., 0.);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    // The first error stays until read.
+    glEnd(ctx);
+    glMatrixMode(ctx, 0x1800 - 1);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+}
+
+/// 5.4: glGenLists reserves names glIsList reports; glDeleteLists frees them; GL_COMPILE
+/// records without executing and GL_COMPILE_AND_EXECUTE does both; the list state is
+/// queryable (table 6.27); the errors 5.4 lists.
+#[test]
+fn display_lists() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    assert_eq!(glGenLists(ctx, 0), 0);
+    let l = glGenLists(ctx, 3);
+    assert_ne!(l, 0);
+    for i in 0..3 {
+        assert_eq!(glIsList(ctx, l + i), 1);
+    }
+    assert_eq!(glIsList(ctx, l + 3), 0);
+    let m = glGenLists(ctx, 2);
+    assert!(m + 1 < l || m > l + 2, "{m} overlaps {l}..{}", l + 2);
+    glDeleteLists(ctx, l + 1, 2);
+    assert_eq!(glIsList(ctx, l), 1);
+    assert_eq!(glIsList(ctx, l + 1), 0);
+    assert_eq!(glIsList(ctx, l + 2), 0);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    // GL_COMPILE: nothing runs until glCallList (piglit dlist-clear).
+    clear(ctx, [0., 0., 0., 0.]);
+    glNewList(ctx, l, GL_COMPILE);
+    assert_eq!(ints(ctx, GL_LIST_INDEX, 1), [l as i32]);
+    assert_eq!(ints(ctx, GL_LIST_MODE, 1), [GL_COMPILE as i32]);
+    glClearColor(ctx, 0., 1., 0., 1.);
+    glClear(ctx, GL_COLOR_BUFFER_BIT);
+    glEndList(ctx);
+    assert_eq!(ints(ctx, GL_LIST_INDEX, 1), [0]);
+    assert_eq!(center(), [0; 4]);
+    glCallList(ctx, l);
+    assert_eq!(center(), [0, 255, 0, 255]);
+    // GL_COMPILE_AND_EXECUTE: runs now and again.
+    glNewList(ctx, m, GL_COMPILE_AND_EXECUTE);
+    glClearColor(ctx, 1., 0., 0., 1.);
+    glClear(ctx, GL_COLOR_BUFFER_BIT);
+    glEndList(ctx);
+    assert_eq!(center(), [255, 0, 0, 255]);
+    glCallList(ctx, l);
+    assert_eq!(center(), [0, 255, 0, 255]);
+    glCallList(ctx, m);
+    assert_eq!(center(), [255, 0, 0, 255]);
+    // Pointer arguments are read when compiled (5.4).
+    let p = SCRATCH + 0x100;
+    put::<f32>(ctx, p, &[0., 0., 1.]);
+    glNewList(ctx, m, GL_COMPILE);
+    glColor3fv(ctx, p);
+    glEndList(ctx);
+    put::<f32>(ctx, p, &[1., 0., 0.]);
+    glColor3f(ctx, 1., 1., 1.);
+    glCallList(ctx, m);
+    assert_eq!(color(ctx), [0., 0., 1., 1.]);
+    // Commands 5.4 executes immediately aren't compiled: glGenLists, glIsList.
+    glNewList(ctx, m, GL_COMPILE);
+    let k = glGenLists(ctx, 1);
+    assert_ne!(k, 0);
+    assert_eq!(glIsList(ctx, k), 1);
+    glEndList(ctx);
+    // Errors: name 0, a bad mode, glNewList inside glNewList, glEndList without one, a
+    // negative range.
+    glNewList(ctx, 0, GL_COMPILE);
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+    glNewList(ctx, k, 0x1302);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    glEndList(ctx);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    glNewList(ctx, k, GL_COMPILE);
+    glNewList(ctx, k + 1, GL_COMPILE);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    glEndList(ctx);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    assert_eq!(glGenLists(ctx, -1), 0);
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+    glDeleteLists(ctx, k, -1);
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+    assert_eq!(ints(ctx, GL_MAX_LIST_NESTING, 1)[0] >= 64, true);
+    // An undefined list does nothing.
+    glCallList(ctx, 0xdead);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+}
+
+/// 5.4 (piglit gl-1.0 beginend-coverage's test_dlist_*): a list compiled with GL_COMPILE
+/// generates no error until it runs; one with a Begin/End error fails when called.
+#[test]
+fn list_errors_happen_when_run() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let l = glGenLists(ctx, 1);
+    glNewList(ctx, l, GL_COMPILE);
+    glBegin(ctx, 0);
+    glClearColor(ctx, 0., 0., 0., 0.);
+    glEnd(ctx);
+    glEndList(ctx);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    glCallList(ctx, l);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    // Called between Begin and End, a list of a disallowed command fails too.
+    glNewList(ctx, l, GL_COMPILE);
+    glClearColor(ctx, 0., 0., 0., 0.);
+    glEndList(ctx);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    glBegin(ctx, 0);
+    glCallList(ctx, l);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    // GL_COMPILE_AND_EXECUTE: the error now and again when called.
+    glNewList(ctx, l, GL_COMPILE_AND_EXECUTE);
+    glBegin(ctx, 0);
+    glClearColor(ctx, 0., 0., 0., 0.);
+    glEnd(ctx);
+    glEndList(ctx);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    glCallList(ctx, l);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    // piglit's test_endlist: glEndList inside Begin/End fails and leaves the list open.
+    glNewList(ctx, l, GL_COMPILE_AND_EXECUTE);
+    glBegin(ctx, 0);
+    glEndList(ctx);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    assert_eq!(ints(ctx, GL_LIST_INDEX, 1), [l as i32]);
+    glEndList(ctx);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+}
+
+/// 5.4: glCallLists offsets each name by glListBase (read when it runs), with the types'
+/// layouts (GL_2_BYTES big-endian pairs...); a list calling itself stops at the nesting limit.
+#[test]
+fn call_lists_and_nesting() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let base = glGenLists(ctx, 3);
+    for (i, c) in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+        .iter()
+        .enumerate()
+    {
+        glNewList(ctx, base + i as u32, GL_COMPILE);
+        glColor3f(ctx, c[0], c[1], c[2]);
+        glEndList(ctx);
+    }
+    let p = SCRATCH + 0x100;
+    glListBase(ctx, base);
+    assert_eq!(ints(ctx, GL_LIST_BASE, 1), [base as i32]);
+    put::<u8>(ctx, p, &[2, 1]);
+    glCallLists(ctx, 1, 0x1401, p); // GL_UNSIGNED_BYTE
+    assert_eq!(color(ctx), [0., 0., 1., 1.]);
+    glCallLists(ctx, 2, 0x1401, p); // the last one called wins
+    assert_eq!(color(ctx), [0., 1., 0., 1.]);
+    put::<u8>(ctx, p, &[0, 2]);
+    glCallLists(ctx, 1, 0x1407, p); // GL_2_BYTES: 0 * 256 + 2
+    assert_eq!(color(ctx), [0., 0., 1., 1.]);
+    put::<u8>(ctx, p, &[0, 0, 0, 1]);
+    glCallLists(ctx, 1, 0x1409, p); // GL_4_BYTES
+    assert_eq!(color(ctx), [0., 1., 0., 1.]);
+    put::<f32>(ctx, p, &[0.]);
+    glCallLists(ctx, 1, 0x1406, p); // GL_FLOAT
+    assert_eq!(color(ctx), [1., 0., 0., 1.]);
+    glCallLists(ctx, 1, 0x1234, p);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    glCallLists(ctx, -1, 0x1401, p);
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+    // glListBase applies when the call runs, not when it's compiled.
+    let outer = glGenLists(ctx, 1);
+    put::<u8>(ctx, p, &[1]);
+    glListBase(ctx, 0);
+    glNewList(ctx, outer, GL_COMPILE);
+    glCallLists(ctx, 1, 0x1401, p);
+    glEndList(ctx);
+    glListBase(ctx, base);
+    glCallList(ctx, outer);
+    assert_eq!(color(ctx), [0., 1., 0., 1.]);
+    // A list calling itself ends (GL_MAX_LIST_NESTING).
+    let rec = glGenLists(ctx, 1);
+    glNewList(ctx, rec, GL_COMPILE);
+    glCallList(ctx, rec);
+    glEndList(ctx);
+    glCallList(ctx, rec);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+}
+
+/// 5.4: vertex arrays in a list are read when it's compiled; the list draws those vertices.
+#[test]
+fn draw_arrays_in_a_list_read_at_compile() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_VERTEX_ARRAY: u32 = 0x8074;
+    const GL_FLOAT: u32 = 0x1406;
+    let p = SCRATCH + 0x200;
+    put::<f32>(ctx, p, &[-1., -1., 1., -1., 1., 1., -1., 1.]);
+    glVertexPointer(ctx, 2, GL_FLOAT, 0, p);
+    glEnableClientState(ctx, GL_VERTEX_ARRAY);
+    let l = glGenLists(ctx, 1);
+    glNewList(ctx, l, GL_COMPILE);
+    glDrawArrays(ctx, GL_QUADS, 0, 4);
+    glEndList(ctx);
+    // The array now covers nothing; the list keeps the old vertices.
+    put::<f32>(ctx, p, &[0.; 8]);
+    clear(ctx, [0., 0., 0., 0.]);
+    glColor3f(ctx, 1., 1., 1.);
+    glCallList(ctx, l);
+    assert_eq!(center(), [255; 4]);
+    clear(ctx, [0., 0., 0., 0.]);
+    glDrawArrays(ctx, GL_QUADS, 0, 4);
+    assert_eq!(center(), [0; 4]);
+}
+
+/// 2.9.2: glRotate, glScale, glTranslate and glLoad/MultMatrix (column-major) on the current
+/// matrix, read back with glGet*v (table 6.6); glMatrixMode of a bad mode is GL_INVALID_ENUM.
+#[test]
+fn matrix_commands() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let mv = |ctx: &mut Context| floats(ctx, GL_MODELVIEW_MATRIX, 16);
+    #[rustfmt::skip]
+    let ident = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+    assert_eq!(mv(ctx), ident);
+    assert_eq!(ints(ctx, GL_MATRIX_MODE, 1), [GL_MODELVIEW as i32]);
+    // 90 degrees about z: x -> y, y -> -x.
+    glRotatef(ctx, 90., 0., 0., 1.);
+    #[rustfmt::skip]
+    let rz = [0., 1., 0., 0., -1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+    assert!(close(&mv(ctx), &rz), "{:?}", mv(ctx));
+    glLoadIdentity(ctx);
+    // The axis is normalized: (0, 0, 2) is z.
+    glRotated(ctx, 90., 0., 0., 2.);
+    assert!(close(&mv(ctx), &rz));
+    // 180 about x: y -> -y, z -> -z.
+    glLoadIdentity(ctx);
+    glRotatef(ctx, 180., 1., 0., 0.);
+    #[rustfmt::skip]
+    let rx = [1., 0., 0., 0., 0., -1., 0., 0., 0., 0., -1., 0., 0., 0., 0., 1.];
+    assert!(close(&mv(ctx), &rx), "{:?}", mv(ctx));
+    glLoadIdentity(ctx);
+    glScalef(ctx, 2., 3., 4.);
+    glScaled(ctx, 0.5, 2., 1.);
+    #[rustfmt::skip]
+    let s = [1., 0., 0., 0., 0., 6., 0., 0., 0., 0., 4., 0., 0., 0., 0., 1.];
+    assert_eq!(mv(ctx), s);
+    glLoadIdentity(ctx);
+    glTranslated(ctx, 1., 2., 3.);
+    glTranslatef(ctx, 1., 1., 1.);
+    #[rustfmt::skip]
+    let t = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 2., 3., 4., 1.];
+    assert_eq!(mv(ctx), t);
+    // glMultMatrixd post-multiplies: T * S.
+    let p = SCRATCH + 0x100;
+    #[rustfmt::skip]
+    put::<f64>(ctx, p, &[2., 0., 0., 0., 0., 2., 0., 0., 0., 0., 2., 0., 0., 0., 0., 1.]);
+    glMultMatrixd(ctx, p);
+    #[rustfmt::skip]
+    let ts = [2., 0., 0., 0., 0., 2., 0., 0., 0., 0., 2., 0., 2., 3., 4., 1.];
+    assert_eq!(mv(ctx), ts);
+    glLoadMatrixd(ctx, p);
+    #[rustfmt::skip]
+    let s2 = [2., 0., 0., 0., 0., 2., 0., 0., 0., 0., 2., 0., 0., 0., 0., 1.];
+    assert_eq!(mv(ctx), s2);
+    // The projection matrix is its own.
+    glMatrixMode(ctx, GL_PROJECTION);
+    assert_eq!(floats(ctx, GL_PROJECTION_MATRIX, 16), ident);
+    glMatrixMode(ctx, 0x1234);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    assert_eq!(ints(ctx, GL_MATRIX_MODE, 1), [GL_PROJECTION as i32]);
+    glMatrixMode(ctx, GL_MODELVIEW);
+    // A rotation draws: a quad over the right half, turned 180 degrees about y, covers the
+    // left half.
+    glLoadIdentity(ctx);
+    clear(ctx, [0., 0., 0., 0.]);
+    glRotatef(ctx, 180., 0., 1., 0.);
+    glColor3f(ctx, 1., 1., 1.);
+    glBegin(ctx, GL_QUADS);
+    for (x, y) in [(0.1, -1.), (1., -1.), (1., 1.), (0.1, 1.)] {
+        glVertex2f(ctx, x, y);
+    }
+    glEnd(ctx);
+    let mut px = [[0u8; 4]; 2];
+    GL.with_borrow_mut(|g| {
+        let g = g.as_mut().unwrap();
+        g.flush();
+        g.r.read_rect(16, 32, 1, 1, &mut px[0]);
+        g.r.read_rect(48, 32, 1, 1, &mut px[1]);
+    });
+    assert_eq!(px, [[255; 4], [0; 4]]);
+}
+
+/// 2.9.2: glPushMatrix and glPopMatrix per mode, the depth (table 6.6), and a full or empty
+/// stack's GL_STACK_OVERFLOW / GL_STACK_UNDERFLOW leaving it as it was.
+#[test]
+fn matrix_stacks() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let max = ints(ctx, GL_MAX_MODELVIEW_STACK_DEPTH, 1)[0];
+    assert!(max >= 32, "{max}"); // GL 1.1 table 6.28's minimum
+    assert_eq!(ints(ctx, GL_MODELVIEW_STACK_DEPTH, 1), [1]);
+    glPopMatrix(ctx);
+    assert_eq!(glGetError(ctx), GL_STACK_UNDERFLOW);
+    glTranslatef(ctx, 1., 0., 0.);
+    glPushMatrix(ctx);
+    glTranslatef(ctx, 1., 0., 0.);
+    assert_eq!(ints(ctx, GL_MODELVIEW_STACK_DEPTH, 1), [2]);
+    assert_eq!(ints(ctx, GL_PROJECTION_STACK_DEPTH, 1), [1]);
+    glPopMatrix(ctx);
+    assert_eq!(floats(ctx, GL_MODELVIEW_MATRIX, 16)[12], 1.);
+    for _ in 1..max {
+        glPushMatrix(ctx);
+    }
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    assert_eq!(ints(ctx, GL_MODELVIEW_STACK_DEPTH, 1), [max]);
+    glPushMatrix(ctx);
+    assert_eq!(glGetError(ctx), GL_STACK_OVERFLOW);
+    assert_eq!(ints(ctx, GL_MODELVIEW_STACK_DEPTH, 1), [max]);
+}
+
+/// 2.13.7, table 2.9: with GL_FLAT a primitive takes its provoking vertex's color: the last
+/// vertex of a triangle or quad, the first of a polygon; GL_SHADE_MODEL reads back; a bad mode
+/// is GL_INVALID_ENUM.
+#[test]
+fn flat_shading_uses_the_provoking_vertex() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_SHADE_MODEL: u32 = 0x0b54;
+    const GL_FLAT: u32 = 0x1d00;
+    const GL_SMOOTH: u32 = 0x1d01;
+    const GL_POLYGON: u32 = 9;
+    assert_eq!(ints(ctx, GL_SHADE_MODEL, 1), [GL_SMOOTH as i32]);
+    glShadeModel(ctx, GL_FLAT);
+    assert_eq!(ints(ctx, GL_SHADE_MODEL, 1), [GL_FLAT as i32]);
+    let colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
+    let quad = |ctx: &mut Context, mode: u32| {
+        clear(ctx, [0., 0., 0., 0.]);
+        glBegin(ctx, mode);
+        for (c, (x, y)) in colors
+            .iter()
+            .zip([(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)])
+        {
+            glColor3ub(ctx, c[0], c[1], c[2]);
+            glVertex2f(ctx, x, y);
+        }
+        glEnd(ctx);
+        center()
+    };
+    assert_eq!(quad(ctx, GL_QUADS), [255, 255, 0, 255]); // the 4th vertex
+    assert_eq!(quad(ctx, GL_POLYGON), [255, 0, 0, 255]); // the 1st vertex
+    glShadeModel(ctx, 0x1234);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    assert_eq!(ints(ctx, GL_SHADE_MODEL, 1), [GL_FLAT as i32]);
+    glShadeModel(ctx, GL_SMOOTH);
+    let px = quad(ctx, GL_QUADS);
+    assert!(px != [255, 255, 0, 255] && px != [255, 0, 0, 255], "{px:?}");
+}
+
+/// 2.10: glRect(x1, y1, x2, y2) is a polygon (x1, y1), (x2, y1), (x2, y2), (x1, y2) with the
+/// current attributes; every form, integer corners unnormalized; inside glBegin/glEnd it is
+/// GL_INVALID_OPERATION (2.6.3); compiled into lists (piglit dlist-beginend uses glRectf).
+#[test]
+fn rect_variants() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let p = SCRATCH + 0x100;
+    let q = SCRATCH + 0x200;
+    glMatrixMode(ctx, GL_PROJECTION);
+    glOrtho(ctx, 0., 2., 0., 2., -1., 1.);
+    glMatrixMode(ctx, GL_MODELVIEW);
+    // Each draws the right half: x 1..2 over the whole height.
+    type Draw = fn(&mut Context, u32, u32);
+    let forms: Vec<(&str, Draw)> = vec![
+        ("d", |c, _, _| glRectd(c, 1., 0., 2., 2.)),
+        ("f", |c, _, _| glRectf(c, 1., 0., 2., 2.)),
+        ("i", |c, _, _| glRecti(c, 1, 0, 2, 2)),
+        ("s", |c, _, _| glRects(c, 1, 0, 2, 2)),
+        ("dv", |c, p, q| {
+            put::<f64>(c, p, &[1., 0.]);
+            put::<f64>(c, q, &[2., 2.]);
+            glRectdv(c, p, q)
+        }),
+        ("fv", |c, p, q| {
+            put::<f32>(c, p, &[1., 0.]);
+            put::<f32>(c, q, &[2., 2.]);
+            glRectfv(c, p, q)
+        }),
+        ("iv", |c, p, q| {
+            put::<i32>(c, p, &[1, 0]);
+            put::<i32>(c, q, &[2, 2]);
+            glRectiv(c, p, q)
+        }),
+        ("sv", |c, p, q| {
+            put::<i16>(c, p, &[1, 0]);
+            put::<i16>(c, q, &[2, 2]);
+            glRectsv(c, p, q)
+        }),
+    ];
+    let px = |x: i32| {
+        let mut v = [0u8; 4];
+        GL.with_borrow_mut(|g| {
+            let g = g.as_mut().unwrap();
+            g.flush();
+            g.r.read_rect(x, 32, 1, 1, &mut v)
+        });
+        v
+    };
+    for (name, form) in forms {
+        clear(ctx, [0., 0., 0., 0.]);
+        glColor3f(ctx, 0., 1., 0.);
+        form(ctx, p, q);
+        assert_eq!((px(48), px(16)), ([0, 255, 0, 255], [0; 4]), "glRect{name}");
+    }
+    glBegin(ctx, GL_TRIANGLES);
+    glRectf(ctx, 0., 0., 2., 2.);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_INVALID_OPERATION);
+    // Compiled: drawn when the list runs.
+    let l = glGenLists(ctx, 1);
+    glNewList(ctx, l, GL_COMPILE);
+    glRectf(ctx, 0., 0., 1., 2.);
+    glEndList(ctx);
+    clear(ctx, [0., 0., 0., 0.]);
+    assert_eq!(px(16), [0; 4]);
+    glCallList(ctx, l);
+    assert_eq!(px(16), [0, 255, 0, 255]);
+}
