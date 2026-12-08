@@ -259,24 +259,31 @@ pub fn RegCloseKey(_ctx: &mut Context, hKey: HKEY) -> u32 /* WIN32_ERROR */ {
     0
 }
 
+/// GetUserNameA: the user's name ("user") and its size with the NUL in *pcbBuffer; a buffer
+/// too small (or none) gets the size needed and ERROR_INSUFFICIENT_BUFFER.
+// Wine: dlls/advapi32/advapi.c GetUserNameA (length = the name's with its NUL; `name &&
+// length <= *size`: copy, *size = length, TRUE; else *size = length, ERROR_INSUFFICIENT_BUFFER,
+// FALSE)
 #[win32_derive::dllexport]
 pub fn GetUserNameA(
     ctx: &mut Context,
     lpBuffer: crate::Ptr<u8>,
     pcbBuffer: crate::Ptr<u32>,
 ) -> bool {
-    let name = b"user";
+    const NAME: &[u8] = b"user\0";
+    let length = NAME.len() as u32;
     let size = pcbBuffer.read(&ctx.memory).unwrap_or(0);
-    if (size as usize) < name.len() + 1 {
-        return false;
-    }
-    // Wine: dlls/advapi32/advapi.c GetUserNameA stores the string (a bad pointer faults: guest::bad_pointer).
-    if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer.addr, name) {
+    let fits = lpBuffer.addr != 0 && length <= size;
+    if fits && !crate::guest::write_bytes(&mut ctx.memory, lpBuffer.addr, NAME) {
+        // A buffer outside guest memory: Wine's copy would fault (guest::bad_pointer).
         crate::guest::bad_pointer("GetUserNameA", lpBuffer.addr);
         return false;
     }
-    pcbBuffer.write(&mut ctx.memory, name.len() as u32 + 1);
-    true
+    pcbBuffer.write(&mut ctx.memory, length);
+    if !fits {
+        crate::kernel32::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+    }
+    fits
 }
 
 #[win32_derive::dllexport(stub)]
@@ -912,6 +919,25 @@ pub fn SystemFunction036(ctx: &mut Context, RandomBuffer: u32, RandomBufferLengt
 #[cfg(test)]
 mod random_tests {
     use super::*;
+
+    /// Wine's GetUserNameA: the size with the NUL either way; too small or no buffer is
+    /// ERROR_INSUFFICIENT_BUFFER.
+    #[test]
+    fn get_user_name_a() {
+        let mut ctx = crate::test_util::context();
+        let size = || crate::Ptr::<u32>::new(0x3000);
+        ctx.memory.write::<u32>(0x3000, 64);
+        assert!(GetUserNameA(&mut ctx, crate::Ptr::new(0x2000), size()));
+        assert_eq!(ctx.memory.read_str(0x2000), "user");
+        assert_eq!(ctx.memory.read::<u32>(0x3000), 5);
+        for (b, n) in [(0x2000, 4), (0, 64)] {
+            ctx.memory.write::<u32>(0x3000, n);
+            crate::kernel32::set_last_error(0);
+            assert!(!GetUserNameA(&mut ctx, crate::Ptr::new(b), size()));
+            assert_eq!(crate::kernel32::last_error(), 122);
+            assert_eq!(ctx.memory.read::<u32>(0x3000), 5);
+        }
+    }
 
     /// The buffer is filled (two draws differ), and a buffer outside guest memory fails.
     #[test]

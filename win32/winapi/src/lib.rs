@@ -8,6 +8,7 @@
 extern crate self as winapi;
 
 pub mod advapi32;
+pub mod avifil32;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod bot;
 /// The test bots run natively on x86-64 Linux only (bot.rs).
@@ -58,6 +59,7 @@ pub mod dsound8;
 pub mod dsound_propset;
 pub mod dxdiagn;
 pub mod faked;
+pub mod faultrep;
 pub mod fxhash;
 pub mod gdi32;
 pub mod gil;
@@ -78,9 +80,11 @@ pub mod iphlpapi;
 pub mod kernel32;
 mod locked_state;
 pub mod memstat;
+pub mod mpr;
 pub mod msacm32;
 pub mod msimg32;
 pub mod msvcrt;
+pub mod msvfw32;
 pub mod netapi32;
 pub mod ntdll;
 pub mod ole32;
@@ -91,6 +95,7 @@ pub mod opengl32_core;
 pub mod opengl32_ext;
 pub mod pace;
 mod point;
+pub mod powrprof;
 pub mod program;
 pub mod psapi;
 mod ptr;
@@ -119,9 +124,11 @@ pub mod webgpu;
 pub mod wininet;
 pub mod winmm;
 pub mod winspool;
+pub mod wintrust;
 pub mod ws2_32;
 pub mod wsock32;
 pub mod x3daudio1_1;
+pub mod xinput1_3;
 
 /// Import-table DLL names that another winapi module serves: (the DLL's stem, lowercase, as
 /// an import names it; the winapi module). tc binds such imports to the module
