@@ -445,13 +445,32 @@ pub fn OutputDebugStringW(ctx: &mut Context, lpOutputString: Ptr<u16>) {
 
 #[win32_derive::dllexport]
 pub fn lstrcpyW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> u32 /* WSTR */ {
-    let buf = &ctx.memory[lpString2.addr..];
-    let len = buf.chunks_exact(2).position(|c| c == &[0, 0]).unwrap();
-    let src = lpString2.addr as usize;
-    let dst = lpString1.addr as usize;
-    ctx.memory
-        .bytes
-        .copy_within(src..src + len + 2, dst as usize);
+    // Wine: dlls/kernel32/virtual.c lstrcpyW: wcscpy under __TRY; a fault (a string without a
+    // terminator in memory, a destination outside it, NULL) is NULL with
+    // ERROR_INVALID_PARAMETER.
+    let fail = || {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        0
+    };
+    if lpString1.addr == 0 || lpString2.addr == 0 {
+        return fail();
+    }
+    let mem = &ctx.memory.bytes;
+    let Some(units) = mem.get(runtime::fold(lpString2.addr) as usize..) else {
+        return fail();
+    };
+    let Some(len) = units.chunks_exact(2).position(|c| c == [0, 0]) else {
+        return fail();
+    };
+    let Some(src) = units
+        .get(..len.saturating_mul(2).saturating_add(2))
+        .map(|s| s.to_vec())
+    else {
+        return fail();
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, lpString1.addr, &src) {
+        return fail();
+    }
     lpString1.addr
 }
 

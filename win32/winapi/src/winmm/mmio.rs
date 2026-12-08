@@ -222,11 +222,17 @@ pub fn mmioRead(ctx: &mut Context, hmmio: u32, pch: u32, cch: u32) -> i32 {
     let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
         return MMIO_FAILURE;
     };
-    let end = (file.pos + cch as usize).min(file.data.len());
-    let read = end - file.pos;
-    ctx.memory[pch..][..read].copy_from_slice(&file.data[file.pos..end]);
-    file.pos = end;
-    read as i32
+    // Wine: dlls/winmm/mmio.c mmioRead copies what is left of the buffer or file into pch (a
+    // bad pointer faults: guest::bad_pointer, -1 as its read errors). The position is at most
+    // the data's length (mmioSeek, mmioDescend clamp it); taken as such here too.
+    let data = file.data.get(file.pos..).unwrap_or(&[]);
+    let chunk = data.get(..cch as usize).unwrap_or(data);
+    if !crate::guest::write_bytes(&mut ctx.memory, pch, chunk) {
+        crate::guest::bad_pointer("mmioRead", pch);
+        return -1;
+    }
+    file.pos = file.pos.saturating_add(chunk.len());
+    chunk.len() as i32
 }
 
 #[win32_derive::dllexport]

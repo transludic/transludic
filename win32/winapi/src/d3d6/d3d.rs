@@ -994,8 +994,12 @@ pub mod IDirect3DDevice3 {
             8 => Some(141),
             _ => None,
         };
-        if let Some(rs) = rs {
-            d3d9::lock().render_states[rs] = dwLightState;
+        // (The render-state table is filled when the device is set up; before that there is
+        // nothing to record into.)
+        if let Some(rs) = rs
+            && let Some(v) = d3d9::lock().render_states.get_mut(rs)
+        {
+            *v = dwLightState;
         }
         DD_OK
     }
