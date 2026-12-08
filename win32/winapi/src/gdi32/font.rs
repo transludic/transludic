@@ -476,6 +476,8 @@ struct AddedFace {
     face: &'static Face,
     metrics: Metrics,
     path: String,
+    /// A bitmap face's sizes (a .fon's FNT fonts), in height order; empty for an outline face.
+    strikes: &'static [Strike],
 }
 
 static ADDED: Mutex<Vec<AddedFace>> = Mutex::new(Vec::new());
@@ -563,11 +565,7 @@ fn pitch_and_family(f: &ttf_parser::Face) -> (bool, u8) {
 /// AddFontToList (every face of a collection; a .fon's bitmap faces).
 pub fn add_font_file(path: &str, data: Vec<u8>) -> u32 {
     let Ok(f) = ttf_parser::Face::parse(&data, 0) else {
-        crate::faked::faked!(
-            "gdi32",
-            "AddFontResource of a file that isn't a TrueType/OpenType font (a .fon): not added"
-        );
-        return 0;
+        return add_fon_file(path, &data);
     };
     if ttf_parser::fonts_in_collection(&data).is_some_and(|n| n > 1) {
         crate::faked::faked!(
@@ -609,8 +607,88 @@ pub fn add_font_file(path: &str, data: Vec<u8>) -> u32 {
         face,
         metrics,
         path: path.to_string(),
+        strikes: &[],
     });
     1
+}
+
+/// Add a .fon's (or .fnt's) raster fonts: a face for each name, weight and slant, with its
+/// sizes as strikes. Wine (FreeType's winfnt) makes each FNT a face of its own, and matches
+/// a size among a family's bitmap faces as select_strike does among strikes. The number of
+/// FNT fonts added. Wine: freetype.c freetype_add_font, get_ntm_flags (a weight over
+/// FW_NORMAL is NTM_BOLD), freetype_set_bitmap_text_metrics.
+fn add_fon_file(path: &str, data: &[u8]) -> u32 {
+    let fonts = super::fon::parse(data);
+    if fonts.is_empty() {
+        crate::faked::faked!(
+            "gdi32",
+            "AddFontResource of a file that is neither a TrueType/OpenType font nor a raster .fon/.fnt: not added"
+        );
+        return 0;
+    }
+    let mut keys: Vec<(String, u16, u8)> = Vec::new();
+    for f in &fonts {
+        let k = (f.face.clone(), f.strike.weight, f.strike.italic);
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    let mut added_count = 0u32;
+    for (name, weight, italic) in keys {
+        let mut group: Vec<&super::fon::Fnt> = fonts
+            .iter()
+            .filter(|f| f.face == name && f.strike.weight == weight && f.strike.italic == italic)
+            .collect();
+        group.sort_by_key(|f| f.strike.height);
+        group.dedup_by_key(|f| f.strike.height);
+        if group.iter().any(|f| f.strike.charset != ANSI_CHARSET) {
+            crate::faked::faked!(
+                "gdi32",
+                "a .fon in a charset other than ANSI: its bytes mapped through code page 1252"
+            );
+        }
+        let ttf = super::fon::build_ttf(&group);
+        let strikes: &'static [Strike] = Box::leak(
+            group
+                .iter()
+                .map(|f| f.strike)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let first = group.first().map(|f| f.strike);
+        let pitch = first.map_or(0, |s| s.pitch_and_family);
+        let mut list = added();
+        let file: &'static str =
+            Box::leak(format!("<added {}>{path}", list.len()).into_boxed_str());
+        let face: &'static Face = Box::leak(Box::new(Face {
+            family: Box::leak(name.into_boxed_str()),
+            file,
+            weight,
+            italic: italic != 0,
+            bold: weight > FW_NORMAL,
+            fixed: pitch & 1 == 0,
+            family_kind: pitch & 0xf0,
+            symbol: first.is_some_and(|s| s.charset == SYMBOL_CHARSET),
+            wine: false,
+        }));
+        FILES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(file, Some(Arc::new(ttf)));
+        let height = first.map_or(1, |s| s.height as i64);
+        list.push(AddedFace {
+            face,
+            metrics: Metrics {
+                upem: height.max(1),
+                ..Default::default()
+            },
+            path: path.to_string(),
+            strikes,
+        });
+        added_count = added_count.saturating_add(group.len() as u32);
+    }
+    added_count
 }
 
 /// Remove the faces added from `path` (compared without case); whether there were any.
@@ -1180,6 +1258,14 @@ pub struct Strike {
     /// dfPitchAndFamily: TMPF_FIXED_PITCH (variable pitch) and FF_*, without TMPF_VECTOR or
     /// TMPF_TRUETYPE.
     pub pitch_and_family: u8,
+    /// tmFirstChar, tmLastChar and tmBreakChar (the FNT's first, last, and first + break).
+    pub first_char: u8,
+    pub last_char: u8,
+    pub break_char: u8,
+    /// dfItalic, dfCharSet, and the horizontal and vertical resolutions (tmDigitizedAspectX/Y).
+    pub italic: u8,
+    pub charset: u8,
+    pub dpi: (i32, i32),
 }
 
 const fn strike(
@@ -1202,6 +1288,12 @@ const fn strike(
         weight,
         default_char,
         pitch_and_family,
+        first_char: 0x20,
+        last_char: 0xff,
+        break_char: 0x20,
+        italic: 0,
+        charset: ANSI_CHARSET,
+        dpi: (96, 96),
     }
 }
 
@@ -1233,7 +1325,14 @@ pub fn strikes(face: &Face) -> &'static [Strike] {
     STRIKES
         .iter()
         .find(|(f, _)| *f == face.file)
-        .map_or(&[], |(_, s)| s)
+        .map(|(_, s)| *s)
+        .or_else(|| {
+            added()
+                .iter()
+                .find(|a| a.face.file == face.file)
+                .map(|a| a.strikes)
+        })
+        .unwrap_or(&[])
 }
 
 /// Whether a face is bitmap-only (Wine: !face->scalable).
@@ -1431,17 +1530,17 @@ impl Realized {
                 s.weight as i32
             },
             overhang: 0,
-            digitized_aspect_x: 96,
-            digitized_aspect_y: 96,
-            first_char: 0x20,
-            last_char: 0xff,
+            digitized_aspect_x: s.dpi.0,
+            digitized_aspect_y: s.dpi.1,
+            first_char: s.first_char as u16,
+            last_char: s.last_char as u16,
             default_char: s.default_char as u16,
-            break_char: 0x20,
-            italic: 0,
+            break_char: s.break_char as u16,
+            italic: s.italic,
             underlined: if self.lf.underline != 0 { 255 } else { 0 },
             struck_out: if self.lf.strike_out != 0 { 255 } else { 0 },
             pitch_and_family: s.pitch_and_family,
-            charset: ANSI_CHARSET,
+            charset: s.charset,
         }
     }
 

@@ -5,10 +5,11 @@ use crate::{ABIReturn, FromABIParam, HANDLE, handle::Handles, locked_state::Lock
 mod bitmap;
 pub use bitmap::*;
 mod dc;
+mod fon;
 pub mod font;
 mod text;
-pub use text::*;
 pub use dc::*;
+pub use text::*;
 mod extra;
 pub use extra::*;
 mod misc;
