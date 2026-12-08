@@ -648,21 +648,23 @@ pub fn _wgetenv(ctx: &mut Context, name: u32) -> u32 {
     addr
 }
 
-/// system: there is no command interpreter to run commands with. system(NULL) says so (0,
-/// errno ENOENT) and a command fails (-1, ENOENT), as msvcrt does when it can't start one.
-// Wine: dlls/msvcrt/process.c system/_wsystem: NULL asks whether %COMSPEC% (default "cmd")
-// exists (1); a command runs as "comspec /c cmd" through msvcrt_spawn, which gives -1 with
-// msvcrt_set_errno(GetLastError()) when CreateProcess fails. Wine always finds cmd; we have
-// none, so we differ (faked).
+/// system: system(NULL) is 1 (a command interpreter is named), as Wine's; running a command
+/// fails (-1, ENOENT) since no process can be started here.
+// Wine: dlls/msvcrt/process.c system/_wsystem: NULL gives 1 whenever msvcrt_get_comspec()
+// returns a name (%COMSPEC%, else "cmd", unchecked); a command runs as "comspec /c cmd" through
+// msvcrt_spawn, which gives -1 with msvcrt_set_errno(GetLastError()) when CreateProcess fails.
 #[win32_derive::dllexport(cdecl)]
 pub fn system(ctx: &mut Context, cmd: u32) -> i32 {
+    if cmd == 0 {
+        return 1;
+    }
     crate::faked::faked!(
         kind: "differs",
         "msvcrt",
-        "system: no command interpreter (system(NULL) is 0, commands fail with ENOENT)"
+        "system: commands aren't run (no process creation): -1 with ENOENT"
     );
     super::set_errno(ctx, super::ENOENT);
-    if cmd == 0 { 0 } else { -1 }
+    -1
 }
 
 /// _beginthreadex: CreateThread with the program's start routine (already __stdcall

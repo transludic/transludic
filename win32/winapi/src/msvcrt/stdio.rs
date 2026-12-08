@@ -978,6 +978,11 @@ const O_APPEND: i32 = 0x8;
 const O_CREAT: i32 = 0x100;
 const O_TRUNC: i32 = 0x200;
 const O_EXCL: i32 = 0x400;
+const O_TEMPORARY: i32 = 0x40;
+const O_NOINHERIT: i32 = 0x80;
+const O_WTEXT: i32 = 0x1_0000;
+const O_U16TEXT: i32 = 0x2_0000;
+const O_U8TEXT: i32 = 0x4_0000;
 
 /// _sopen's work: open `path` with _O_ flags (the share mode isn't enforced: see below) and
 /// give it a descriptor; -1 with errno and _doserrno as msvcrt_set_errno maps the error.
@@ -987,7 +992,40 @@ const O_EXCL: i32 = 0x400;
 // when neither _O_TEXT nor _O_BINARY is given (split_oflags); CreateFileW's error through
 // msvcrt_set_errno. The share flags become CreateFileW's sharing, which kernel32's host files
 // don't enforce (a faked site when a program asks to deny access).
-fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32) -> i32 {
+fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> i32 {
+    // Wine: file.c _wsopen_dispatch maps these to CreateFileW flags and attributes; host
+    // files have neither, so each one we can't honour is a faked site.
+    if oflag & O_TEMPORARY != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "msvcrt",
+            "_open _O_TEMPORARY ignored (the file isn't deleted on close)"
+        );
+    }
+    if oflag & (O_WTEXT | O_U16TEXT | O_U8TEXT) != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "msvcrt",
+            "_open _O_WTEXT/_O_U16TEXT/_O_U8TEXT opened as plain text (no Unicode translation)"
+        );
+    }
+    if oflag & O_NOINHERIT != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "msvcrt",
+            "_open _O_NOINHERIT ignored (no child processes inherit descriptors)"
+        );
+    }
+    if oflag & O_CREAT != 0 && pmode & 0x80 == 0 {
+        // _S_IWRITE clear: Wine creates the file FILE_ATTRIBUTE_READONLY.
+        crate::faked::faked!(
+            kind: "flag",
+            "msvcrt",
+            "_open read-only pmode ignored (files carry no read-only attribute)"
+        );
+    }
+    // _O_RANDOM, _O_SEQUENTIAL and _O_SHORT_LIVED are caching hints (FILE_FLAG_RANDOM_ACCESS,
+    // FILE_FLAG_SEQUENTIAL_SCAN, FILE_ATTRIBUTE_TEMPORARY): no visible behaviour to match.
     let mut opts = host::fs::OpenOptions::new();
     match oflag & 3 {
         0 => opts.read(true),
@@ -1035,30 +1073,35 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32) -> i32 {
 /// _open(path, oflag[, pmode]): _sopen with _SH_DENYNO.
 // Wine: dlls/msvcrt/file.c _open (pmode only with _O_CREAT; read-only creation isn't modelled).
 #[win32_derive::dllexport(cdecl)]
-pub fn _open(ctx: &mut Context, path: u32, oflag: i32) -> i32 {
+pub fn _open(ctx: &mut Context, path: u32, oflag: i32, pmode: i32) -> i32 {
+    // The variadic pmode is read only with _O_CREAT, as Wine's va_arg.
+    let pmode = if oflag & O_CREAT != 0 { pmode } else { 0x180 };
     let p = ctx.memory.read_str(path);
-    sopen(ctx, &p, oflag, 0x40)
+    sopen(ctx, &p, oflag, 0x40, pmode)
 }
 
 // Wine: dlls/msvcrt/file.c _wopen (_wsopen_dispatch with _SH_DENYNO).
 #[win32_derive::dllexport(cdecl)]
-pub fn _wopen(ctx: &mut Context, path: u32, oflag: i32) -> i32 {
+pub fn _wopen(ctx: &mut Context, path: u32, oflag: i32, pmode: i32) -> i32 {
+    let pmode = if oflag & O_CREAT != 0 { pmode } else { 0x180 };
     let p = read_wide(ctx, path);
-    sopen(ctx, &p, oflag, 0x40)
+    sopen(ctx, &p, oflag, 0x40, pmode)
 }
 
 // Wine: dlls/msvcrt/file.c _sopen (_sopen_dispatch with the share mode).
 #[win32_derive::dllexport(cdecl)]
-pub fn _sopen(ctx: &mut Context, path: u32, oflag: i32, shflag: i32) -> i32 {
+pub fn _sopen(ctx: &mut Context, path: u32, oflag: i32, shflag: i32, pmode: i32) -> i32 {
+    let pmode = if oflag & O_CREAT != 0 { pmode } else { 0x180 };
     let p = ctx.memory.read_str(path);
-    sopen(ctx, &p, oflag, shflag)
+    sopen(ctx, &p, oflag, shflag, pmode)
 }
 
 // Wine: dlls/msvcrt/file.c _wsopen.
 #[win32_derive::dllexport(cdecl)]
-pub fn _wsopen(ctx: &mut Context, path: u32, oflag: i32, shflag: i32) -> i32 {
+pub fn _wsopen(ctx: &mut Context, path: u32, oflag: i32, shflag: i32, pmode: i32) -> i32 {
+    let pmode = if oflag & O_CREAT != 0 { pmode } else { 0x180 };
     let p = read_wide(ctx, path);
-    sopen(ctx, &p, oflag, shflag)
+    sopen(ctx, &p, oflag, shflag, pmode)
 }
 
 /// _fsopen: fopen with a share mode (not enforced: see sopen).

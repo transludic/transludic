@@ -61,10 +61,15 @@ fn lowio_descriptors() {
         in_temp_dir("lowio");
         let mut ctx = ctx();
         let name = put(&mut ctx, A, b"probe3.txt");
-        let fd = _open(&mut ctx, name, O_WRONLY | O_CREAT | O_EXCL | O_BINARY);
+        let fd = _open(
+            &mut ctx,
+            name,
+            O_WRONLY | O_CREAT | O_EXCL | O_BINARY,
+            0x180,
+        );
         wine(&format!("_open(creat excl)>2={}", (fd > 2) as i32));
         set_errno0(&mut ctx);
-        let fd2 = _open(&mut ctx, name, O_WRONLY | O_CREAT | O_EXCL);
+        let fd2 = _open(&mut ctx, name, O_WRONLY | O_CREAT | O_EXCL, 0x180);
         wine(&format!(
             "_open(excl again)={fd2} errno={}",
             errno(&mut ctx)
@@ -107,13 +112,13 @@ fn lowio_descriptors() {
 
         set_errno0(&mut ctx);
         let missing = put(&mut ctx, C, b"no_such3.txt");
-        let fd = _open(&mut ctx, missing, 0);
+        let fd = _open(&mut ctx, missing, 0, 0);
         let e = errno(&mut ctx);
         let dos_at = __doserrno(&mut ctx);
         let dos = ctx.memory.read::<u32>(dos_at);
         wine(&format!("_open(missing)={fd} errno={e} doserrno={dos}"));
 
-        let fd = _sopen(&mut ctx, name, O_BINARY, SH_DENYNO);
+        let fd = _sopen(&mut ctx, name, O_BINARY, SH_DENYNO, 0);
         wine(&format!("_sopen>2={}", (fd > 2) as i32));
         wine(&format!("_eof(start)={}", _eof(&mut ctx, fd)));
         let r = _read(&mut ctx, fd, BUF, 5);
@@ -162,7 +167,7 @@ fn lowio_descriptors() {
         ));
 
         let wname = putw(&mut ctx, D, &w("probe3.txt"));
-        let fd = _wopen(&mut ctx, wname, O_BINARY);
+        let fd = _wopen(&mut ctx, wname, O_BINARY, 0);
         let r = _read(&mut ctx, fd, BUF, 2);
         wine(&format!(
             "_wopen>2={} _read={r} [{}]",
@@ -170,7 +175,7 @@ fn lowio_descriptors() {
             bytes(&ctx, r)
         ));
         _close(&mut ctx, fd);
-        let fd = _wsopen(&mut ctx, wname, O_RDWR | O_APPEND | O_BINARY, SH_DENYNO);
+        let fd = _wsopen(&mut ctx, wname, O_RDWR | O_APPEND | O_BINARY, SH_DENYNO, 0);
         let z = put(&mut ctx, B, b"Z");
         let r = _write(&mut ctx, fd, z, 1);
         let p = _lseeki64(&mut ctx, fd, 0, 0, 2);
@@ -179,7 +184,7 @@ fn lowio_descriptors() {
             (fd > 2) as i32
         ));
         _close(&mut ctx, fd);
-        let fd = _open(&mut ctx, name, O_WRONLY | O_TRUNC | O_BINARY);
+        let fd = _open(&mut ctx, name, O_WRONLY | O_TRUNC | O_BINARY, 0);
         wine(&format!(
             "_open(trunc) size={}",
             _lseeki64(&mut ctx, fd, 0, 0, 2)
@@ -447,6 +452,8 @@ fn environment_time_version_threads() {
                 errno(&mut ctx)
             ));
 
+            wine(&format!("system(NULL)={}", system(&mut ctx, 0)));
+
             ctx.cpu.regs.eax = 1234;
             wine(&format!("_chkesp eax={}", _chkesp(&mut ctx)));
         },
@@ -460,7 +467,7 @@ fn lowio_streams_ctype() {
         std::fs::write("probe3.txt", b"abc\ndefQ").unwrap();
         let mut ctx = ctx();
         let name = put(&mut ctx, A, b"probe3.txt");
-        let fd = _open(&mut ctx, name, O_RDWR | O_BINARY);
+        let fd = _open(&mut ctx, name, O_RDWR | O_BINARY, 0);
         let l = _lseek(&mut ctx, fd, 2, 0);
         wine(&format!(
             "_lseek(2,SET)={l} _filelength={}",

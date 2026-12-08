@@ -69,6 +69,7 @@ _wctime(-1)=00000000 errno=22
 _winmajor==major 1 _winminor==minor 1 _winver==major<<8|minor 1 _osver==build 1
 _beginthreadex(NULL)=0 errno=22
 _beginthreadex!=0 1 id!=0 1 exit=42
+system(NULL)=1
 _chkesp eax=1234
 _lseek(2,SET)=2 _filelength=8
 _filelength(99)=-1 errno=9
