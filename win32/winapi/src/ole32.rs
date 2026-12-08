@@ -122,16 +122,18 @@ pub const CLASSES: &[&str] = &[
     "CLSID_DirectSound",
     "CLSID_DirectSound8",
     "CLSID_DxDiagProvider",
+    "CLSID_DirectPlay",
+    "CLSID_DirectPlayLobby",
 ];
 
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
-/// starts the same) and the DxDiag provider (dxdiagn.rs). Others, such as the A3D and EAX drivers that audio libraries probe for,
+/// starts the same), the DxDiag provider (dxdiagn.rs) and DirectPlay and its lobby (dplayx.rs). Others, such as the A3D and EAX drivers that audio libraries probe for,
 /// are reported as not registered.
 #[win32_derive::dllexport]
 pub fn CoCreateInstance(
     ctx: &mut Context,
     rclsid: u32,
-    _pUnkOuter: u32,
+    pUnkOuter: u32,
     _dwClsContext: u32,
     riid: u32,
     ppv: u32,
@@ -151,6 +153,18 @@ pub fn CoCreateInstance(
                 return hr;
             }
         },
+        // Wine: dlls/dplayx/dpclassfactory.c IClassFactoryImpl_CreateInstance -> dplay_create,
+        // dplobby_create
+        crate::dplayx::CLSID_DIRECTPLAY | crate::dplayx::CLSID_DIRECTPLAYLOBBY => {
+            let lobby = clsid == crate::dplayx::CLSID_DIRECTPLAYLOBBY;
+            match crate::dplayx::create_instance(ctx, lobby, pUnkOuter, riid) {
+                Ok(obj) => obj,
+                Err(hr) => {
+                    ctx.memory.write::<u32>(ppv, 0);
+                    return hr;
+                }
+            }
+        }
         _ => {
             log::info!("CoCreateInstance: class {clsid:032x} not available");
             // A class Windows has (iids.rs) is a faked feature; others (A3D, EAX drivers
