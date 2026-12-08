@@ -10,6 +10,10 @@ bitflags = { workspace = true }
 bitflags-derive = { workspace = true }
 exe = { workspace = true }
 glow = "0.18.0"
+# gdi32 fonts (plans/GDI_FONTS.md in deusex-web): TrueType tables and glyph outlines, and
+# coverage rasterisation of the outlines. Pure Rust, no_std, MIT/Apache-2.0.
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
+ab_glyph_rasterizer = "0.1.10"
 host = { workspace = true }
 log = { workspace = true }
 runtime = { workspace = true }

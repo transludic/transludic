@@ -266,10 +266,23 @@ export class ProgramFiles {
     }
     const dir = await root.getDirectoryHandle(name, { create: true });
     // The index is what says a file changed: never an old copy of it.
-    const list: [string, number, string?][] = await (await fetch(index, { cache: "no-cache" })).json();
+    // A row's optional fourth element: where the file is, relative to the program's files (a file
+    // the site keeps once for every program, e.g. ../shared/fonts/<hash>/tahoma.ttf, which the
+    // program sees as C:\\windows\\Fonts\\tahoma.ttf: tools/web_index.py --shared).
+    const list: [string, number, string?, string?][] = await (await fetch(index, { cache: "no-cache" })).json();
+    const dirUrl = new URL(base.endsWith("/") ? base : `${base}/`, self.location.href);
     const files = new ProgramFiles(
       new Map<string, Entry>([
-        ...list.map(([path, size, hash]): [string, Entry] => [path, hash === undefined ? { size } : { size, hash }]),
+        ...list.map(([path, size, hash, at]): [string, Entry] => [
+          path,
+          at !== undefined
+            ? hash === undefined
+              ? { size, url: new URL(at, dirUrl).href }
+              : { size, hash, url: new URL(at, dirUrl).href }
+            : hash === undefined
+              ? { size }
+              : { size, hash },
+        ]),
         ...extra.map(([path, size, hash, url]): [string, Entry] => [path, { size, hash, url }]),
       ]),
       base,

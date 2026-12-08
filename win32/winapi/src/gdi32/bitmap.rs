@@ -159,7 +159,15 @@ pub fn SetDIBitsToDevice(
     if header_size != 12 && header_size < 40 {
         return 0;
     }
-    let (bmp_src, _) = Bitmap::parse(&ctx.memory[lpbmi.addr..]);
+    // A BITMAPINFO Wine refuses, or one past the end of memory: 0 lines.
+    let Some((bmp_src, _)) = ctx
+        .memory
+        .bytes
+        .get(lpbmi.addr as usize..)
+        .and_then(Bitmap::parse)
+    else {
+        return 0;
+    };
     let state = gdi32::lock();
     let Some(dc_dst) = state.dcs.get(hdc) else {
         return 0;

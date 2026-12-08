@@ -731,6 +731,8 @@ pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bo
     true
 }
 
+// Wine: dlls/user32/painting.c GetDC (win32u dce.c NtUserGetDCEx): a DC drawing into the
+// window's surface, which ReleaseDC (or a message wait, flush_window_surfaces) shows.
 #[win32_derive::dllexport]
 pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
     if hWnd.is_null() || hWnd.to_raw() == DESKTOP_HWND {
@@ -748,8 +750,8 @@ pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
 
     let mut lock = gdi32::lock();
     let (hbitmap, bitmap) = lock.new_bitmap_handle(bitmap);
-    let dc = DC::new(hbitmap, bitmap);
-    // dc.hwnd = Some(hWnd);
+    let mut dc = DC::new(hbitmap, bitmap);
+    dc.hwnd = hWnd.to_raw();
     lock.dcs.add(dc)
 }
 

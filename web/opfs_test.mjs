@@ -337,6 +337,21 @@ await test("a server ignoring Range: a chunk read while its whole answer comes w
   assert(files.stats.fetched === 8 << 20, `${files.stats.fetched >> 20} MB read`);
 });
 
+await test("an index row with a URL of its own (a shared file) is fetched from there", async () => {
+  reset();
+  game({ "game.dat": 1000 });
+  const font = new Uint8Array(5000).map((_, i) => (i * 13) & 0xff);
+  server.files.set("/shared/fonts/abc/tahoma.ttf", font);
+  server.index.push(["windows/Fonts/tahoma.ttf", font.length, "00000000000000ff", "../shared/fonts/abc/tahoma.ttf"]);
+  const files = await open();
+  const into = new Uint8Array(100);
+  assert(await files.read("windows/Fonts/tahoma.ttf", into, 10), "read");
+  assert(into.every((v, i) => v === font[10 + i]), "its bytes");
+  assert(server.log.some(([p]) => p === "/shared/fonts/abc/tahoma.ttf"), "fetched from the shared URL");
+  assert(!server.log.some(([p]) => p.includes("windows/Fonts")), "not from the program's files");
+  assert(await read(files, "game.dat", 0, 100), "the program's own file");
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);
