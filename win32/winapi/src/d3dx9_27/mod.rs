@@ -23,6 +23,13 @@ mod math;
 mod math_tests;
 mod pixel;
 pub mod preshader;
+#[cfg(test)]
+mod sdk_version_tests;
+pub mod shader;
+#[cfg(test)]
+mod shader_test_data;
+#[cfg(test)]
+mod shader_tests;
 mod store;
 mod surface;
 #[cfg(test)]
@@ -38,6 +45,7 @@ mod values;
 
 pub use effect::ID3DXEffect;
 pub use math::*;
+pub use shader::*;
 pub use surface::*;
 pub use texture::*;
 
