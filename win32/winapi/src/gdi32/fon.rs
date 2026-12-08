@@ -374,6 +374,175 @@ pub fn build_ttf(fonts: &[&Fnt]) -> Vec<u8> {
     out
 }
 
+/// The first resource of `type_id` in an NE file's resource table. Wine: dlls/gdi32/text.c
+/// find_resource.
+fn ne_resource(data: &[u8], type_id: u16) -> Option<&[u8]> {
+    if data.get(..2)? != b"MZ" {
+        return None;
+    }
+    let ne = u32_at(data, 0x3c)? as usize;
+    if ne >= 0x1000 {
+        return None; // RTL_IMAGE_MAX_DOS_HEADER
+    }
+    let mut at = ne.checked_add(u16_at(data, ne.checked_add(0x24)?)? as usize)?;
+    let shift = u16_at(data, at)? as u32;
+    at = at.checked_add(2)?;
+    loop {
+        let t = u16_at(data, at)?;
+        if t == 0 {
+            return None;
+        }
+        let count = u16_at(data, at.checked_add(2)?)? as usize;
+        if t == type_id {
+            if count == 0 {
+                return None;
+            }
+            let off = (u16_at(data, at.checked_add(8)?)? as usize).checked_shl(shift)?;
+            let len = (u16_at(data, at.checked_add(10)?)? as usize).checked_shl(shift)?;
+            return data.get(off..off.checked_add(len)?);
+        }
+        at = at.checked_add(8)?.checked_add(count.checked_mul(12)?)?;
+    }
+}
+
+/// A .fot's TrueType file name (its 0x80cc resource) and whether it's hidden (its FONTDIR's
+/// dfType has 0x80). Wine: dlls/gdi32/text.c get_scalable_filename.
+pub fn fot_target(data: &[u8]) -> Option<(String, bool)> {
+    let fontdir = ne_resource(data, 0x8007)?;
+    let hidden = fontdir.get(70).is_some_and(|t| t & 0x80 != 0);
+    let name = ne_resource(data, 0x80cc)?;
+    let end = name.iter().position(|&c| c == 0)?;
+    let s = name
+        .get(..end)?
+        .iter()
+        .map(|&c| crate::kernel32::cp1252_to_unicode(c))
+        .filter_map(|u| char::from_u32(u as u32))
+        .collect();
+    Some((s, hidden))
+}
+
+fn put(out: &mut [u8], at: usize, v: &[u8]) {
+    for (o, b) in out.iter_mut().skip(at).zip(v) {
+        *o = *b;
+    }
+}
+
+/// CreateScalableFontResource's .fot: an NE library of two resources, the FONTDIR (0x8007)
+/// and the TrueType file's name (0x80cc), laid out as Wine's create_fot writes it. `font_file`
+/// is the name as given (ANSI bytes, no NUL); `fontdir` font.rs font_dir's 251 bytes.
+/// Wine: dlls/gdi32/text.c create_fot.
+pub fn build_fot(font_file: &[u8], fontdir: &[u8]) -> Vec<u8> {
+    const NE_SIZE: usize = 64;
+    const RSRC_SIZE: usize = 52;
+    let lfanew: usize = 128;
+    let last_part = match font_file.iter().rposition(|&c| c == b'\\') {
+        Some(i) => font_file.get(i.saturating_add(1)..).unwrap_or_default(),
+        None => font_file,
+    };
+    let import_name_len = last_part.len().saturating_add(1);
+    let res_name_len = last_part
+        .iter()
+        .position(|&c| c == b'.')
+        .unwrap_or(import_name_len.saturating_sub(1));
+    // The face name: szFaceName (at 118) past the family name.
+    let names = fontdir.get(118..).unwrap_or_default();
+    let family_end = names.iter().position(|&c| c == 0).unwrap_or(names.len());
+    let rest = names
+        .get(family_end.saturating_add(1)..)
+        .unwrap_or_default();
+    let face_name = rest
+        .get(..rest.iter().position(|&c| c == 0).unwrap_or(rest.len()))
+        .unwrap_or_default();
+    let non_res_name_len = 8usize.saturating_add(face_name.len());
+    let font_file_len = font_file.len().saturating_add(1);
+
+    let cbnrestab = 1usize.saturating_add(non_res_name_len).saturating_add(3);
+    let rsrctab = NE_SIZE;
+    let restab = rsrctab.saturating_add(RSRC_SIZE);
+    let imptab = restab
+        .saturating_add(1)
+        .saturating_add(res_name_len)
+        .saturating_add(5);
+    let enttab = imptab.saturating_add(1).saturating_add(import_name_len);
+    let cbenttab = 2usize;
+    let nrestab = enttab
+        .saturating_add(cbenttab)
+        .saturating_add(2)
+        .saturating_add(lfanew);
+    let scalable_off = nrestab.saturating_add(cbnrestab).saturating_add(0xf) >> 4;
+    let scalable_len = font_file_len.saturating_add(0xf) >> 4;
+    let fontdir_off = scalable_off.saturating_add(scalable_len);
+    let fontdir_len = 251usize.saturating_add(0xf) >> 4;
+    let size = fontdir_off.saturating_add(fontdir_len) << 4;
+    let mut out = vec![0u8; size];
+
+    put(&mut out, 0, b"MZ");
+    put(&mut out, 0x3c, &(lfanew as u32).to_le_bytes());
+    put(&mut out, 64, b"This is a TrueType resource file");
+    let w = |v: usize| (v as u16).to_le_bytes();
+    let mut ne = Vec::with_capacity(NE_SIZE);
+    ne.extend_from_slice(b"NE");
+    ne.extend_from_slice(&[5, 1]);
+    ne.extend_from_slice(&w(enttab));
+    ne.extend_from_slice(&w(cbenttab));
+    ne.extend_from_slice(&0u32.to_le_bytes()); // crc
+    ne.extend_from_slice(&0x8000u16.to_le_bytes()); // NE_FFLAGS_LIBMODULE
+    ne.extend_from_slice(&[0; 4]); // autodata, heap
+    ne.extend_from_slice(&[0; 2]); // stack
+    ne.extend_from_slice(&[0; 8]); // csip, sssp
+    ne.extend_from_slice(&[0; 4]); // cseg, cmod
+    ne.extend_from_slice(&w(cbnrestab));
+    ne.extend_from_slice(&w(NE_SIZE)); // segtab
+    ne.extend_from_slice(&w(rsrctab));
+    ne.extend_from_slice(&w(restab));
+    ne.extend_from_slice(&w(imptab)); // modtab
+    ne.extend_from_slice(&w(imptab));
+    ne.extend_from_slice(&(nrestab as u32).to_le_bytes());
+    ne.extend_from_slice(&[0; 2]); // cmovent
+    ne.extend_from_slice(&4u16.to_le_bytes()); // align
+    ne.extend_from_slice(&2u16.to_le_bytes()); // cres
+    ne.extend_from_slice(&[2, 0]); // NE_OSFLAGS_WINDOWS
+    ne.extend_from_slice(&[0; 6]); // pretthunks, psegrefbytes, swaparea
+    ne.extend_from_slice(&0x300u16.to_le_bytes());
+    put(&mut out, lfanew, &ne);
+
+    let mut r = Vec::with_capacity(RSRC_SIZE);
+    r.extend_from_slice(&4u16.to_le_bytes());
+    for (type_id, off, len, id) in [
+        (0x8007u16, fontdir_off, fontdir_len, 0x2cu16),
+        (0x80cc, scalable_off, scalable_len, 0x8001),
+    ] {
+        r.extend_from_slice(&type_id.to_le_bytes());
+        r.extend_from_slice(&1u16.to_le_bytes());
+        r.extend_from_slice(&0u32.to_le_bytes());
+        r.extend_from_slice(&w(off));
+        r.extend_from_slice(&w(len));
+        r.extend_from_slice(&0x0c50u16.to_le_bytes());
+        r.extend_from_slice(&id.to_le_bytes());
+        r.extend_from_slice(&0u32.to_le_bytes());
+    }
+    r.extend_from_slice(&0u16.to_le_bytes());
+    r.extend_from_slice(&[7, b'F', b'O', b'N', b'T', b'D', b'I', b'R']);
+    put(&mut out, lfanew.saturating_add(rsrctab), &r);
+
+    let at = lfanew.saturating_add(restab);
+    put(&mut out, at, &[res_name_len as u8]);
+    put(
+        &mut out,
+        at.saturating_add(1),
+        last_part.get(..res_name_len).unwrap_or_default(),
+    );
+    let at = lfanew.saturating_add(imptab);
+    put(&mut out, at, &[import_name_len as u8]);
+    put(&mut out, at.saturating_add(1), last_part);
+    put(&mut out, nrestab, &[non_res_name_len as u8]);
+    put(&mut out, nrestab.saturating_add(1), b"FONTRES:");
+    put(&mut out, nrestab.saturating_add(9), face_name);
+    put(&mut out, scalable_off << 4, font_file);
+    put(&mut out, fontdir_off << 4, fontdir);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,7 +647,7 @@ mod tests {
     #[test]
     fn fon_added_as_wine() {
         let data = std::fs::read("/usr/share/wine/fonts/vgasys.fon").unwrap();
-        assert_eq!(font::add_font_file("/test/vgasys.fon", data), 1);
+        assert_eq!(font::add_font_file("/test/vgasys.fon", data, false), 1);
         assert!(
             font::all_faces()
                 .iter()
@@ -490,9 +659,9 @@ mod tests {
             .unwrap();
         assert!(font::is_bitmap(added));
         assert!(added.bold, "System is FW_BOLD: NTM_BOLD (get_ntm_flags)");
-        assert!(font::remove_font_file("/test/vgasys.fon"));
+        assert!(font::remove_font_file("/test/vgasys.fon", false));
         assert_eq!(
-            font::add_font_file("/test/junk.fon", b"MZ not a font".to_vec()),
+            font::add_font_file("/test/junk.fon", b"MZ not a font".to_vec(), false),
             0
         );
     }

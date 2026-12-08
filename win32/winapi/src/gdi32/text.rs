@@ -1727,19 +1727,27 @@ fn font_resource_paths(name: &str) -> Vec<std::path::PathBuf> {
     paths
 }
 
-/// Wine: dlls/gdi32/text.c AddFontResourceExW, dlls/win32u/font.c add_font_resource: the
-/// number of faces added, 0 when no file of that name is a font. The flags change nothing
-/// (FR_PRIVATE only keeps Wine's font cache out of it).
-fn add_font_resource(name: Option<String>) -> i32 {
-    let Some(name) = name.filter(|n| !n.is_empty()) else {
-        return 0;
-    };
-    for path in font_resource_paths(&name) {
+const FR_PRIVATE: u32 = 0x10;
+const FR_NOT_ENUM: u32 = 0x20;
+
+/// The file a font resource name reads (and its path, the faces' key): the first of
+/// font_resource_paths there is.
+fn font_resource_file(name: &str) -> Option<(String, Vec<u8>)> {
+    font_resource_paths(name).into_iter().find_map(|p| {
+        host::fs::read(&p)
+            .ok()
+            .map(|d| (p.to_string_lossy().into_owned(), d))
+    })
+}
+
+/// Wine: dlls/win32u/font.c add_font_resource: the number of faces added from the first file
+/// of that name that is a font, 0 when none is.
+fn add_font_file_named(name: &str, flags: u32) -> i32 {
+    for path in font_resource_paths(name) {
         let Ok(data) = host::fs::read(&path) else {
             continue;
         };
-        let key = path.to_string_lossy();
-        let n = font::add_font_file(&key, data);
+        let n = font::add_font_file(&path.to_string_lossy(), data, flags & FR_PRIVATE != 0);
         if n != 0 {
             return n as i32;
         }
@@ -1747,14 +1755,53 @@ fn add_font_resource(name: Option<String>) -> i32 {
     0
 }
 
-/// Wine: dlls/gdi32/text.c RemoveFontResourceExW (the same names as add_font_resource).
-fn remove_font_resource(name: Option<String>) -> bool {
+/// Wine: dlls/gdi32/text.c AddFontResourceExW: the name as a font file; else as a .fot
+/// (get_scalable_filename), its TrueType file added, FR_PRIVATE | FR_NOT_ENUM when the .fot
+/// is hidden. FR_PRIVATE must match at removal; FR_NOT_ENUM changes nothing (Wine enumerates
+/// such faces too).
+fn add_font_resource(name: Option<String>, flags: u32) -> i32 {
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        return 0;
+    };
+    let n = add_font_file_named(&name, flags);
+    if n != 0 {
+        return n;
+    }
+    let Some((target, hidden)) =
+        font_resource_file(&name).and_then(|(_, d)| super::fon::fot_target(&d))
+    else {
+        return 0;
+    };
+    let flags = if hidden {
+        flags | FR_PRIVATE | FR_NOT_ENUM
+    } else {
+        flags
+    };
+    add_font_file_named(&target, flags)
+}
+
+/// Wine: dlls/gdi32/text.c RemoveFontResourceExW (the same names as AddFontResourceExW, a .fot
+/// to its TrueType file; FR_PRIVATE as the faces were added).
+fn remove_font_resource(name: Option<String>, flags: u32) -> bool {
     let Some(name) = name.filter(|n| !n.is_empty()) else {
         return false;
     };
-    font_resource_paths(&name)
+    let private = flags & FR_PRIVATE != 0;
+    if font_resource_paths(&name)
         .iter()
-        .any(|p| font::remove_font_file(&p.to_string_lossy()))
+        .any(|p| font::remove_font_file(&p.to_string_lossy(), private))
+    {
+        return true;
+    }
+    let Some((target, hidden)) =
+        font_resource_file(&name).and_then(|(_, d)| super::fon::fot_target(&d))
+    else {
+        return false;
+    };
+    let private = private || hidden;
+    font_resource_paths(&target)
+        .iter()
+        .any(|p| font::remove_font_file(&p.to_string_lossy(), private))
 }
 
 static MEM_FONTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1782,7 +1829,7 @@ pub fn AddFontMemResourceEx(
     let id = MEM_FONTS
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         .saturating_add(1);
-    let n = font::add_font_file(&format!("<memory {id}>"), data);
+    let n = font::add_font_file(&format!("<memory {id}>"), data, true);
     if n == 0 {
         return 0;
     }
@@ -1802,56 +1849,163 @@ pub fn RemoveFontMemResourceEx(_ctx: &mut Context, h: u32) -> bool {
     true
 }
 
+const ERROR_FILE_EXISTS: u32 = 80;
+
+/// Wine: dlls/gdi32/text.c CreateScalableFontResourceW: the TrueType file (font_path\font_file,
+/// or font_file) made a FONTDIR (NtGdiMakeFontDir, hidden in dfType), written with its name
+/// as a new .fot (create_fot: CREATE_NEW, so an existing file is ERROR_FILE_EXISTS). No
+/// font_file, too long a path, or a file that isn't a TrueType font: ERROR_INVALID_PARAMETER.
+fn create_scalable_font_resource(
+    hidden: u32,
+    resource: Option<String>,
+    font_file: Option<String>,
+    font_path: Option<String>,
+) -> bool {
+    let fail = || {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        false
+    };
+    let Some(font_file) = font_file else {
+        return fail();
+    };
+    let path = match font_path.filter(|p| !p.is_empty()) {
+        Some(dir) => {
+            if dir
+                .chars()
+                .count()
+                .saturating_add(font_file.chars().count())
+                .saturating_add(2)
+                > 260
+            {
+                return fail();
+            }
+            format!("{dir}\\{font_file}")
+        }
+        None => font_file.clone(),
+    };
+    let Some(dir) = host::fs::read(crate::kernel32::resolve_path(&path))
+        .ok()
+        .and_then(|d| font::font_dir(&d, hidden != 0))
+    else {
+        return fail();
+    };
+    let name: Vec<u8> = font_file
+        .chars()
+        .map(|c| font::ansi_byte(c as u32).unwrap_or(b'?' as u32) as u8)
+        .collect();
+    let fot = super::fon::build_fot(&name, &dir);
+    let Some(resource) = resource else {
+        return fail();
+    };
+    let target = crate::kernel32::resolve_path(&resource);
+    let written = host::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &fot));
+    match written {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            crate::kernel32::set_last_error(ERROR_FILE_EXISTS);
+            false
+        }
+        Err(e) => {
+            log::warn!(
+                "gdi32: CreateScalableFontResource {}: {e}",
+                target.display()
+            );
+            crate::kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+            false
+        }
+    }
+}
+
+// Wine: dlls/gdi32/text.c CreateScalableFontResourceW
+#[win32_derive::dllexport]
+pub fn CreateScalableFontResourceW(
+    ctx: &mut Context,
+    fdwHidden: u32,
+    lpszFont: u32,
+    lpszFile: u32,
+    lpszPath: u32,
+) -> bool {
+    let m = &ctx.memory;
+    let (res, file, path) = (
+        read_str(m, lpszFont, true),
+        read_str(m, lpszFile, true),
+        read_str(m, lpszPath, true),
+    );
+    create_scalable_font_resource(fdwHidden, res, file, path)
+}
+
+// Wine: dlls/gdi32/text.c CreateScalableFontResourceA (the strings through the ANSI code page)
+#[win32_derive::dllexport]
+pub fn CreateScalableFontResourceA(
+    ctx: &mut Context,
+    fdwHidden: u32,
+    lpszFont: u32,
+    lpszFile: u32,
+    lpszPath: u32,
+) -> bool {
+    let m = &ctx.memory;
+    let (res, file, path) = (
+        read_str(m, lpszFont, false),
+        read_str(m, lpszFile, false),
+        read_str(m, lpszPath, false),
+    );
+    create_scalable_font_resource(fdwHidden, res, file, path)
+}
+
 // Wine: dlls/gdi32/text.c AddFontResourceExW
 #[win32_derive::dllexport]
 pub fn AddFontResourceExW(ctx: &mut Context, name: u32, fl: u32, res: u32) -> i32 {
-    let _ = (fl, res);
-    add_font_resource(read_str(&ctx.memory, name, true))
+    let _ = res;
+    add_font_resource(read_str(&ctx.memory, name, true), fl)
 }
 
 // Wine: dlls/gdi32/text.c AddFontResourceExA
 #[win32_derive::dllexport]
 pub fn AddFontResourceExA(ctx: &mut Context, name: u32, fl: u32, res: u32) -> i32 {
-    let _ = (fl, res);
-    add_font_resource(read_str(&ctx.memory, name, false))
+    let _ = res;
+    add_font_resource(read_str(&ctx.memory, name, false), fl)
 }
 
 // Wine: dlls/gdi32/text.c AddFontResourceW
 #[win32_derive::dllexport]
 pub fn AddFontResourceW(ctx: &mut Context, name: u32) -> i32 {
-    add_font_resource(read_str(&ctx.memory, name, true))
+    add_font_resource(read_str(&ctx.memory, name, true), 0)
 }
 
 // Wine: dlls/gdi32/text.c AddFontResourceA
 #[win32_derive::dllexport]
 pub fn AddFontResourceA(ctx: &mut Context, name: u32) -> i32 {
-    add_font_resource(read_str(&ctx.memory, name, false))
+    add_font_resource(read_str(&ctx.memory, name, false), 0)
 }
 
 // Wine: dlls/gdi32/text.c RemoveFontResourceExW
 #[win32_derive::dllexport]
 pub fn RemoveFontResourceExW(ctx: &mut Context, name: u32, fl: u32, pdv: u32) -> bool {
-    let _ = (fl, pdv);
-    remove_font_resource(read_str(&ctx.memory, name, true))
+    let _ = pdv;
+    remove_font_resource(read_str(&ctx.memory, name, true), fl)
 }
 
 // Wine: dlls/gdi32/text.c RemoveFontResourceExA
 #[win32_derive::dllexport]
 pub fn RemoveFontResourceExA(ctx: &mut Context, name: u32, fl: u32, pdv: u32) -> bool {
-    let _ = (fl, pdv);
-    remove_font_resource(read_str(&ctx.memory, name, false))
+    let _ = pdv;
+    remove_font_resource(read_str(&ctx.memory, name, false), fl)
 }
 
 // Wine: dlls/gdi32/text.c RemoveFontResourceW
 #[win32_derive::dllexport]
 pub fn RemoveFontResourceW(ctx: &mut Context, name: u32) -> bool {
-    remove_font_resource(read_str(&ctx.memory, name, true))
+    remove_font_resource(read_str(&ctx.memory, name, true), 0)
 }
 
 // Wine: dlls/gdi32/text.c RemoveFontResourceA
 #[win32_derive::dllexport]
 pub fn RemoveFontResourceA(ctx: &mut Context, name: u32) -> bool {
-    remove_font_resource(read_str(&ctx.memory, name, false))
+    remove_font_resource(read_str(&ctx.memory, name, false), 0)
 }
 
 // --- charsets ----------------------------------------------------------------------------------
@@ -4477,5 +4631,100 @@ mod tests {
             0x8000_0000u32 as i32
         );
         assert!(!SetTextJustification(&mut ctx, HDC::null(), 1, 1));
+    }
+
+    /// Wine's gdi32 font.c test_CreateScalableFontResource (on wine_vdmx.ttf, a family no other
+    /// test adds): an existing .fot is ERROR_FILE_EXISTS, a missing font file or none
+    /// ERROR_INVALID_PARAMETER; the .fot adds and removes its TrueType file, FR_PRIVATE as it
+    /// was added, once for each add; a hidden .fot's file is added FR_PRIVATE.
+    #[test]
+    fn scalable_font_resource_as_wine() {
+        let mut ctx = context();
+        font::use_wine_fonts();
+        let dir = std::env::temp_dir().join(format!("theseus-fot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tests = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
+        );
+        std::fs::copy(format!("{tests}wine_vdmx.ttf"), dir.join("wine_vdmx.ttf")).unwrap();
+        // DOS paths to `dir`, relative to the current directory (as the guest sees it).
+        let up = "..\\".repeat(std::env::current_dir().unwrap().components().count() - 1);
+        let dos = |name: &str| {
+            let rel: Vec<String> = dir
+                .components()
+                .skip(1)
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            format!("{up}{}\\{name}", rel.join("\\"))
+        };
+        let (fot, ttf, dpath) = (
+            dos("x.fot"),
+            dos("wine_vdmx.ttf"),
+            dos("").trim_end_matches('\\').to_string(),
+        );
+        const FOT: u32 = 0x5000;
+        const TTF: u32 = 0x5400;
+        const DIR: u32 = 0x5800;
+        const NAME: u32 = 0x5c00;
+        for (at, v) in [(FOT, &fot), (TTF, &ttf), (DIR, &dpath)] {
+            guest::write_bytes(&mut ctx.memory, at, format!("{v}\0").as_bytes());
+        }
+        let installed = || families().iter().any(|(n, _)| n == "wine_vdmx");
+        std::fs::write(dir.join("x.fot"), b"").unwrap();
+        for (file, path) in [(TTF, 0), (TTF, NAME)] {
+            guest::write_bytes(&mut ctx.memory, NAME, b"\0");
+            crate::kernel32::set_last_error(0xdead_beef);
+            assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, file, path));
+            assert_eq!(crate::kernel32::GetLastError(&mut ctx), ERROR_FILE_EXISTS);
+        }
+        guest::write_bytes(&mut ctx.memory, NAME, b"wine_vdmx.ttf\0");
+        crate::kernel32::set_last_error(0xdead_beef);
+        assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, NAME, DIR));
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), ERROR_FILE_EXISTS);
+        guest::write_bytes(&mut ctx.memory, NAME, b"random file name\0");
+        crate::kernel32::set_last_error(0xdead_beef);
+        assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, NAME, DIR));
+        assert_eq!(
+            crate::kernel32::GetLastError(&mut ctx),
+            ERROR_INVALID_PARAMETER
+        );
+        crate::kernel32::set_last_error(0xdead_beef);
+        assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, 0, TTF));
+        assert_eq!(
+            crate::kernel32::GetLastError(&mut ctx),
+            ERROR_INVALID_PARAMETER
+        );
+        std::fs::remove_file(dir.join("x.fot")).unwrap();
+        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+
+        // A public .fot.
+        assert!(CreateScalableFontResourceA(&mut ctx, 0, FOT, TTF, 0));
+        assert!(!installed());
+        assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
+        assert!(installed());
+        assert!(
+            !RemoveFontResourceExA(&mut ctx, FOT, FR_PRIVATE, 0),
+            "not matching flags"
+        );
+        assert!(RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+        assert!(!installed());
+        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+        for _ in 0..5 {
+            assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
+        }
+        for _ in 0..5 {
+            assert!(RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+        }
+        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+        std::fs::remove_file(dir.join("x.fot")).unwrap();
+
+        // A hidden one: its file is added FR_PRIVATE (and enumerated, as in Wine: todo_wine).
+        assert!(CreateScalableFontResourceA(&mut ctx, 1, FOT, TTF, 0));
+        assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
+        assert!(RemoveFontResourceExA(&mut ctx, FOT, FR_PRIVATE, 0));
+        assert!(!installed());
+        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

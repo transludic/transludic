@@ -469,13 +469,18 @@ pub fn find_face(lf: &LogFont) -> (&'static Face, bool, bool) {
 
 /// A face AddFontResource(Ex) or AddFontMemResourceEx added: the Face (leaked: a program adds
 /// a handful, and a font realised from one may outlive its removal), its metrics read from
-/// the file, and the path it was added by (RemoveFontResource's key). Every one is
-/// enumerated: Wine ignores FR_PRIVATE and FR_NOT_ENUM for that.
-/// Wine: dlls/win32u/freetype.c freetype_add_font, AddFaceToList.
+/// the file, the path it was added by (RemoveFontResource's key), whether it was added
+/// FR_PRIVATE (a removal must say the same), and how many times it was added. Every one is
+/// enumerated: Wine doesn't act on FR_NOT_ENUM.
+/// Wine: dlls/win32u/freetype.c freetype_add_font, AddFaceToList; font.c
+/// insert_face_in_family_list (the same file again: refcount + 1), remove_font (the flags'
+/// low word must match: ADDFONT_ADD_TO_CACHE is set without FR_PRIVATE).
 struct AddedFace {
     face: &'static Face,
     metrics: Metrics,
     path: String,
+    private: bool,
+    refcount: u32,
     /// A bitmap face's sizes (a .fon's FNT fonts), in height order; empty for an outline face.
     strikes: &'static [Strike],
 }
@@ -563,9 +568,24 @@ fn pitch_and_family(f: &ttf_parser::Face) -> (bool, u8) {
 /// Add the faces of the font file `data`, read from `path`; the number added (0: not a font
 /// we can read). A collection's first face only. Wine: freetype.c freetype_add_font,
 /// AddFontToList (every face of a collection; a .fon's bitmap faces).
-pub fn add_font_file(path: &str, data: Vec<u8>) -> u32 {
+pub fn add_font_file(path: &str, data: Vec<u8>, private: bool) -> u32 {
+    {
+        // The same file again: its faces' reference counts go up.
+        let mut list = added();
+        let mut n = 0u32;
+        for a in list
+            .iter_mut()
+            .filter(|a| a.path.eq_ignore_ascii_case(path))
+        {
+            a.refcount = a.refcount.saturating_add(1);
+            n = n.saturating_add(1);
+        }
+        if n != 0 {
+            return n;
+        }
+    }
     let Ok(f) = ttf_parser::Face::parse(&data, 0) else {
-        return add_fon_file(path, &data);
+        return add_fon_file(path, &data, private);
     };
     if ttf_parser::fonts_in_collection(&data).is_some_and(|n| n > 1) {
         crate::faked::faked!(
@@ -607,6 +627,8 @@ pub fn add_font_file(path: &str, data: Vec<u8>) -> u32 {
         face,
         metrics,
         path: path.to_string(),
+        private,
+        refcount: 1,
         strikes: &[],
     });
     1
@@ -617,7 +639,7 @@ pub fn add_font_file(path: &str, data: Vec<u8>) -> u32 {
 /// a size among a family's bitmap faces as select_strike does among strikes. The number of
 /// FNT fonts added. Wine: freetype.c freetype_add_font, get_ntm_flags (a weight over
 /// FW_NORMAL is NTM_BOLD), freetype_set_bitmap_text_metrics.
-fn add_fon_file(path: &str, data: &[u8]) -> u32 {
+fn add_fon_file(path: &str, data: &[u8], private: bool) -> u32 {
     let fonts = super::fon::parse(data);
     if fonts.is_empty() {
         crate::faked::faked!(
@@ -684,6 +706,8 @@ fn add_fon_file(path: &str, data: &[u8]) -> u32 {
                 ..Default::default()
             },
             path: path.to_string(),
+            private,
+            refcount: 1,
             strikes,
         });
         added_count = added_count.saturating_add(group.len() as u32);
@@ -691,14 +715,115 @@ fn add_fon_file(path: &str, data: &[u8]) -> u32 {
     added_count
 }
 
-/// Remove the faces added from `path` (compared without case); whether there were any.
-/// Wine: freetype.c remove_font_resource (remove_font). Fonts already realised from them keep
-/// their file.
-pub fn remove_font_file(path: &str) -> bool {
+/// NtGdiMakeFontDir's FONTDIR (251 bytes) for a TrueType file, CreateScalableFontResource's
+/// FONTDIR resource: the font realised at lfHeight 100, its TEXTMETRIC in the FNT header's
+/// fields, dfType 0x4003 (0x80 more when hidden), then the family, face and style names.
+/// None for a file that isn't a TrueType font (a .fon). Wine: dlls/win32u/font.c
+/// NtGdiMakeFontDir.
+pub fn font_dir(data: &[u8], hidden: bool) -> Option<Vec<u8>> {
+    let f = ttf_parser::Face::parse(data, 0).ok()?;
+    let m = read_metrics(&f)?;
+    let (fixed, family_kind) = pitch_and_family(&f);
+    // A face of its own (leaked, as added faces are; CreateScalableFontResource is rare) whose
+    // file is these bytes.
+    let file: &'static str = Box::leak(format!("<fontdir {:p}>", data.as_ptr()).into_boxed_str());
+    let face: &'static Face = Box::leak(Box::new(Face {
+        family: "",
+        file,
+        weight: f.weight().to_number(),
+        italic: f.is_italic(),
+        bold: style_bold(&f),
+        fixed,
+        family_kind,
+        symbol: false,
+        wine: false,
+    }));
+    FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(file, Some(Arc::new(data.to_vec())));
+    let lf = LogFont {
+        height: 100,
+        ..Default::default()
+    };
+    let tm = Realized::with_face(&lf, face, false, false, m).tm;
+    if let Some(files) = FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        files.remove(file);
+    }
+    let mut d = vec![0u8; 251];
+    let put = |d: &mut Vec<u8>, at: usize, v: &[u8]| {
+        for (o, b) in d.iter_mut().skip(at).zip(v) {
+            *o = *b;
+        }
+    };
+    let w16 = |v: i32| (v as u16).to_le_bytes();
+    put(&mut d, 0, &1u16.to_le_bytes()); // num_of_resources
+    put(&mut d, 4, &0x200u16.to_le_bytes()); // dfVersion
+    put(&mut d, 6, &149u32.to_le_bytes()); // dfSize: offsetof(szFaceName[LF_FACESIZE - 1])
+    put(&mut d, 10, b"Wine fontdir");
+    put(
+        &mut d,
+        70,
+        &(0x4003u16 | if hidden { 0x80 } else { 0 }).to_le_bytes(),
+    );
+    put(&mut d, 72, &w16(m.upem as i32)); // dfPoints: otmEMSquare
+    put(&mut d, 74, &72u16.to_le_bytes());
+    put(&mut d, 76, &72u16.to_le_bytes());
+    put(&mut d, 78, &w16(tm.ascent));
+    put(&mut d, 80, &w16(tm.internal_leading));
+    put(&mut d, 82, &w16(tm.external_leading));
+    put(&mut d, 84, &[tm.italic, tm.underlined, tm.struck_out]);
+    put(&mut d, 87, &w16(tm.weight));
+    put(&mut d, 89, &[tm.charset]);
+    put(&mut d, 92, &w16(tm.height));
+    put(&mut d, 94, &[tm.pitch_and_family]);
+    put(&mut d, 95, &w16(tm.ave_char_width));
+    put(&mut d, 97, &w16(tm.max_char_width));
+    put(
+        &mut d,
+        99,
+        &[
+            tm.first_char as u8,
+            tm.last_char as u8,
+            tm.default_char as u8,
+            tm.break_char as u8,
+        ],
+    );
+    put(&mut d, 109, &118u32.to_le_bytes()); // dfFace
+    let mut names = Vec::new();
+    for id in [1, 4, 2] {
+        let n = face_name(&f, id).unwrap_or_default();
+        names.extend(
+            n.chars()
+                .map(|c| ansi_byte(c as u32).unwrap_or(b'?' as u32) as u8)
+                .take(31),
+        );
+        names.push(0);
+    }
+    put(&mut d, 118, &names);
+    Some(d)
+}
+
+/// Release the faces added from `path` (compared without case) with the same FR_PRIVATE: each
+/// is gone when its count reaches 0. Whether there were any. Wine: font.c remove_font,
+/// release_face. Fonts already realised from them keep their file.
+pub fn remove_font_file(path: &str, private: bool) -> bool {
     let mut list = added();
-    let before = list.len();
-    list.retain(|a| !a.path.eq_ignore_ascii_case(path));
-    list.len() != before
+    let mut matched = false;
+    for a in list
+        .iter_mut()
+        .filter(|a| a.path.eq_ignore_ascii_case(path) && a.private == private)
+    {
+        a.refcount = a.refcount.saturating_sub(1);
+        matched = true;
+    }
+    list.retain(|a| a.refcount != 0);
+    matched
 }
 
 // --- font files ------------------------------------------------------------------------------
@@ -1432,7 +1557,17 @@ impl Realized {
                 "synthesised bold or italic (a face the family lacks): drawn emboldened or slanted"
             );
         }
-        let m = metrics(face);
+        Self::with_face(lf, face, fake_bold, fake_italic, metrics(face))
+    }
+
+    /// `face` realised for `lf`, with its metrics `m`.
+    fn with_face(
+        lf: &LogFont,
+        face: &'static Face,
+        fake_bold: bool,
+        fake_italic: bool,
+        m: Metrics,
+    ) -> Self {
         let bitmap = select_strike(strikes(face), lf.height);
         let ppem = match bitmap {
             Some((s, _)) => s.height as i64,
