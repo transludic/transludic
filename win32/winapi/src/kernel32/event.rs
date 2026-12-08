@@ -145,6 +145,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_TOO_MANY_POSTS: u32 = 298;
 const ERROR_NOT_OWNER: u32 = 288;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// Whether `obj` is signalled for thread `tid`, and if `claim`, take it (reset an auto-reset
 /// event, own a mutex, take a semaphore count). None: not waitable.
@@ -347,15 +348,33 @@ pub fn WaitForMultipleObjectsEx(
 }
 
 /// A named object: the existing one (ERROR_ALREADY_EXISTS), or a new one, made by `make`.
-fn named(name: Option<String>, make: impl FnOnce() -> Object) -> HANDLE {
+/// Create a named object, or open the existing one of that name (case-sensitive), with
+/// ERROR_ALREADY_EXISTS. Wine: dlls/kernelbase/sync.c CreateEventExW/CreateMutexExW/
+/// CreateSemaphoreExW (NtCreate*: an object of that name of another type is
+/// STATUS_OBJECT_TYPE_MISMATCH, ERROR_INVALID_HANDLE and NULL).
+fn named(
+    name: Option<String>,
+    same_kind: fn(&Object) -> bool,
+    make: impl FnOnce() -> Object,
+) -> HANDLE {
     let mut k = lock();
     if let Some(name) = &name {
         if let Some(&h) = k.names.get(name) {
-            if let Some(refs) = k.objects.get_mut(h).and_then(Object::refs) {
-                *refs += 1;
-                drop(k);
-                set_last_error(ERROR_ALREADY_EXISTS);
-                return h;
+            match k.objects.get_mut(h) {
+                Some(obj) if !same_kind(obj) => {
+                    drop(k);
+                    set_last_error(ERROR_INVALID_HANDLE);
+                    return HANDLE::null();
+                }
+                Some(obj) => {
+                    if let Some(refs) = obj.refs() {
+                        *refs += 1;
+                        drop(k);
+                        set_last_error(ERROR_ALREADY_EXISTS);
+                        return h;
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -366,6 +385,19 @@ fn named(name: Option<String>, make: impl FnOnce() -> Object) -> HANDLE {
     drop(k);
     set_last_error(0);
     h
+}
+
+fn is_event(o: &Object) -> bool {
+    matches!(o, Object::Event(_))
+}
+fn is_mutex(o: &Object) -> bool {
+    matches!(o, Object::Mutex(_))
+}
+fn is_semaphore(o: &Object) -> bool {
+    matches!(o, Object::Semaphore(_))
+}
+fn is_timer(o: &Object) -> bool {
+    matches!(o, Object::Timer(_))
 }
 
 fn name_a(ctx: &Context, name: Ptr<u8>) -> Option<String> {
@@ -392,7 +424,7 @@ pub fn CreateEventA(
     bInitialState: bool,
     lpName: Ptr<u8>,
 ) -> HANDLE {
-    named(name_a(ctx, lpName), || {
+    named(name_a(ctx, lpName), is_event, || {
         new_event(bManualReset, bInitialState)
     })
 }
@@ -405,7 +437,7 @@ pub fn CreateEventW(
     bInitialState: bool,
     lpName: Ptr<u16>,
 ) -> HANDLE {
-    named(name_w(ctx, lpName), || {
+    named(name_w(ctx, lpName), is_event, || {
         new_event(bManualReset, bInitialState)
     })
 }
@@ -476,7 +508,7 @@ pub fn CreateMutexA(
     lpName: Ptr<u8>,
 ) -> HANDLE {
     let owner = if bInitialOwner { ctx.thread_id } else { 0 };
-    named(name_a(ctx, lpName), || new_mutex(owner))
+    named(name_a(ctx, lpName), is_mutex, || new_mutex(owner))
 }
 
 #[win32_derive::dllexport]
@@ -487,27 +519,31 @@ pub fn CreateMutexW(
     lpName: Ptr<u16>,
 ) -> HANDLE {
     let owner = if bInitialOwner { ctx.thread_id } else { 0 };
-    named(name_w(ctx, lpName), || new_mutex(owner))
+    named(name_w(ctx, lpName), is_mutex, || new_mutex(owner))
 }
 
 #[win32_derive::dllexport]
 pub fn ReleaseMutex(ctx: &mut Context, hMutex: HANDLE) -> bool {
+    // Wine: dlls/kernelbase/sync.c ReleaseMutex (NtReleaseMutant): a mutex this thread
+    // doesn't own is STATUS_MUTANT_NOT_OWNED (ERROR_NOT_OWNER); a handle that isn't a mutex
+    // is ERROR_INVALID_HANDLE.
     let freed = match lock().objects.get_mut(hMutex) {
         Some(Object::Mutex(m)) if m.owner == ctx.thread_id && m.count > 0 => {
             m.count -= 1;
             if m.count == 0 {
                 m.owner = 0;
             }
-            Some(m.count == 0)
+            Ok(m.count == 0)
         }
-        _ => None,
+        Some(Object::Mutex(_)) => Err(ERROR_NOT_OWNER),
+        _ => Err(ERROR_INVALID_HANDLE),
     };
     match freed {
-        None => {
-            set_last_error(ERROR_NOT_OWNER);
+        Err(e) => {
+            set_last_error(e);
             false
         }
-        Some(freed) => {
+        Ok(freed) => {
             crate::kernel32::lock_left();
             if freed {
                 crate::gil::signal();
@@ -515,6 +551,13 @@ pub fn ReleaseMutex(ctx: &mut Context, hMutex: HANDLE) -> bool {
             true
         }
     }
+}
+
+/// Wine: dlls/ntdll/unix/sync.c NtCreateSemaphore: a maximum below 1, or an initial count
+/// below 0 or above the maximum, is STATUS_INVALID_PARAMETER (counts are LONGs).
+fn semaphore_counts_valid(initial: u32, max: u32) -> bool {
+    let (initial, max) = (initial as i32, max as i32);
+    max > 0 && initial >= 0 && initial <= max
 }
 
 fn new_semaphore(initial: u32, max: u32) -> Object {
@@ -533,7 +576,11 @@ pub fn CreateSemaphoreA(
     lMaximumCount: u32,
     lpName: Ptr<u8>,
 ) -> HANDLE {
-    named(name_a(ctx, lpName), || {
+    if !semaphore_counts_valid(lInitialCount, lMaximumCount) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return HANDLE::null();
+    }
+    named(name_a(ctx, lpName), is_semaphore, || {
         new_semaphore(lInitialCount, lMaximumCount)
     })
 }
@@ -546,7 +593,11 @@ pub fn CreateSemaphoreW(
     lMaximumCount: u32,
     lpName: Ptr<u16>,
 ) -> HANDLE {
-    named(name_w(ctx, lpName), || {
+    if !semaphore_counts_valid(lInitialCount, lMaximumCount) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return HANDLE::null();
+    }
+    named(name_w(ctx, lpName), is_semaphore, || {
         new_semaphore(lInitialCount, lMaximumCount)
     })
 }
@@ -623,7 +674,7 @@ pub fn CreateWaitableTimerA(
     lpTimerName: u32,
 ) -> HANDLE {
     let name = (lpTimerName != 0).then(|| ctx.memory.read_str(lpTimerName));
-    named(name, || {
+    named(name, is_timer, || {
         Object::Timer(Timer {
             manual_reset: bManualReset,
             signaled: false,

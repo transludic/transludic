@@ -85,6 +85,8 @@ pub fn InitializeCriticalSectionAndSpinCount(
     lpCriticalSection: u32,
     _dwSpinCount: u32,
 ) -> bool {
+    // Wine: dlls/ntdll/sync.c RtlInitializeCriticalSectionEx: SpinCount 0 on one processor
+    // (GetSystemInfo reports one).
     InitializeCriticalSection(ctx, lpCriticalSection);
     true
 }
@@ -109,8 +111,22 @@ pub fn SetCriticalSectionSpinCount(
     0
 }
 
+/// DeleteCriticalSection. Wine: dlls/ntdll/sync.c RtlDeleteCriticalSection: LockCount -1,
+/// RecursionCount 0, OwningThread 0, DebugInfo NULL, LockSemaphore 0 (the SpinCount stays).
+/// A section this thread still held stops counting as held.
 #[win32_derive::dllexport]
-pub fn DeleteCriticalSection(_ctx: &mut Context, _lpCriticalSection: u32) {}
+pub fn DeleteCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
+    let cs = lpCriticalSection;
+    if ctx.memory.read::<u32>(cs + CS_OWNER) == ctx.thread_id {
+        let n = ctx.memory.read::<u32>(cs + CS_RECURSION);
+        HELD.set(HELD.get().saturating_sub(n));
+    }
+    ctx.memory.write::<u32>(cs, 0); // DebugInfo
+    ctx.memory.write::<u32>(cs + 4, u32::MAX); // LockCount
+    ctx.memory.write::<u32>(cs + CS_RECURSION, 0);
+    ctx.memory.write::<u32>(cs + CS_OWNER, 0);
+    ctx.memory.write::<u32>(cs + 16, 0); // LockSemaphore
+}
 
 #[win32_derive::dllexport]
 pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {

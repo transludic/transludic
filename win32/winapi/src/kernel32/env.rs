@@ -1,48 +1,74 @@
 use runtime::Context;
 
-use crate::{Ptr, kernel32::lock, stub};
+use crate::{Ptr, kernel32::lock};
 
-#[win32_derive::dllexport]
-pub fn GetEnvironmentStrings(_ctx: &mut Context) -> u32 {
-    /*
-        // Yes, this function without "A" suffix exists:
-        // https://devblogs.microsoft.com/oldnewthing/20130117-00/?p=5533
-        let mut measure = EncoderAnsi::new(&mut []);
-        let state = get_state(sys);
-        encode_env(&mut measure, &state.env);
-        let len = measure.status().unwrap_err();
+/// The guest's environment block: `NAME=value` strings, each nul-terminated, then a nul (two
+/// for an empty block, as Windows'), in `width`-byte units.
+fn environment_block(wide: bool) -> Vec<u8> {
+    let vars = SET_VARS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut text: Vec<u16> = Vec::new();
+    for (name, value) in vars.iter().flat_map(|m| m.values()) {
+        if let Some(value) = value {
+            text.extend(format!("{name}={value}").encode_utf16());
+            text.push(0);
+        }
+    }
+    if text.is_empty() {
+        text.push(0);
+    }
+    text.push(0);
+    if wide {
+        text.iter().flat_map(|u| u.to_le_bytes()).collect()
+    } else {
+        text.iter()
+            .map(|&u| super::unicode_to_cp1252(u).unwrap_or(b'?'))
+            .collect()
+    }
+}
 
-        let addr = sys.memory().process_heap.alloc(sys.mem(), len as u32);
-
-        let mut encoder = EncoderAnsi::from_mem(sys.mem(), addr, len as u32);
-        encode_env(&mut encoder, &state.env);
-        encoder.status().unwrap();
-    */
-    // An empty environment block: a list of nul-terminated strings,
-    // terminated by an extra nul.
-    let kernel32 = lock();
-    let addr = kernel32.process_heap.alloc(&mut _ctx.memory, 2);
-    _ctx.memory[addr..][..2].fill(0);
+/// A copy of the block on the process heap (NULL if the heap can't hold it).
+fn environment_copy(ctx: &mut Context, wide: bool) -> u32 {
+    let block = environment_block(wide);
+    let addr = lock()
+        .process_heap
+        .alloc(&mut ctx.memory, block.len() as u32);
+    if addr == 0 || !crate::guest::write_bytes(&mut ctx.memory, addr, &block) {
+        return 0;
+    }
     addr
 }
 
-/// An empty block, as GetEnvironmentStrings's (the UCRT needs one: it has no ANSI fallback).
+/// GetEnvironmentStrings(A). Wine: dlls/kernelbase/process.c GetEnvironmentStringsA: a copy of
+/// the environment, converted to the ANSI code page, on the process heap (each call a new
+/// copy, freed by FreeEnvironmentStringsA). The block lists the variables the program set:
+/// the THESEUS_ENV_ configuration ones the host passes (env_get) aren't enumerable here.
+#[win32_derive::dllexport]
+pub fn GetEnvironmentStrings(ctx: &mut Context) -> u32 {
+    environment_copy(ctx, false)
+}
+
+/// GetEnvironmentStringsW. Wine: dlls/kernelbase/process.c GetEnvironmentStringsW: a copy of
+/// the environment on the process heap (the UCRT needs one: it has no ANSI fallback).
 #[win32_derive::dllexport]
 pub fn GetEnvironmentStringsW(ctx: &mut Context) -> u32 {
-    let addr = lock().process_heap.alloc(&mut ctx.memory, 4);
-    ctx.memory[addr..][..4].fill(0);
-    addr
+    environment_copy(ctx, true)
 }
 
 /// The guest's environment variables: what the program set, else what's passed as
 /// THESEUS_ENV_<name> (see host::env_var). The host's own variables (PATH, TEMP...) mean
-/// nothing to Windows code. Names are case-insensitive.
-static SET_VARS: std::sync::Mutex<Option<std::collections::HashMap<String, Option<String>>>> =
-    std::sync::Mutex::new(None);
+/// nothing to Windows code. Names are case-insensitive: keyed by their uppercase form, each
+/// keeps the name as the program spelled it, and a value of None is a variable it deleted.
+type Vars = std::collections::BTreeMap<String, (String, Option<String>)>;
+static SET_VARS: std::sync::Mutex<Option<Vars>> = std::sync::Mutex::new(None);
 
 pub fn env_get(name: &str) -> Option<String> {
     let key = name.to_ascii_uppercase();
-    if let Some(v) = SET_VARS.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
+    if let Some((_, v)) = SET_VARS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key))
+    {
         return v.clone();
     }
     host::env_var(&format!("THESEUS_ENV_{name}"))
@@ -51,9 +77,9 @@ pub fn env_get(name: &str) -> Option<String> {
 pub fn env_set(name: &str, value: Option<String>) {
     SET_VARS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
-        .insert(name.to_ascii_uppercase(), value);
+        .insert(name.to_ascii_uppercase(), (name.to_string(), value));
 }
 
 #[win32_derive::dllexport]
@@ -80,14 +106,16 @@ pub fn GetEnvironmentVariableA(
     b.len() as u32
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn FreeEnvironmentStringsA(_ctx: &mut Context, _penv: Ptr<u8>) -> bool {
-    //sys.memory().process_heap.free(sys.mem(), penv);
-    stub!(true) // success
+/// FreeEnvironmentStringsA/W. Wine: dlls/kernelbase/process.c FreeEnvironmentStringsW:
+/// HeapFree(GetProcessHeap(), 0, ptr) (kernel32's A export is the same function).
+#[win32_derive::dllexport]
+pub fn FreeEnvironmentStringsA(ctx: &mut Context, penv: Ptr<u8>) -> bool {
+    let heap = super::GetProcessHeap(ctx);
+    super::HeapFree(ctx, heap, 0, Ptr::new(penv.addr))
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn FreeEnvironmentStringsW(_ctx: &mut Context, _penv: Ptr<u16>) -> bool {
-    //sys.memory().process_heap.free(sys.mem(), penv);
-    stub!(true) // success
+#[win32_derive::dllexport]
+pub fn FreeEnvironmentStringsW(ctx: &mut Context, penv: Ptr<u16>) -> bool {
+    let heap = super::GetProcessHeap(ctx);
+    super::HeapFree(ctx, heap, 0, Ptr::new(penv.addr))
 }

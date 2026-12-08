@@ -294,8 +294,12 @@ pub fn FindNextFileW(
     lpFindFileData: Ptr<WIN32_FIND_DATAW>,
 ) -> bool {
     let mut kernel32 = lock();
+    // Wine: dlls/kernelbase/file.c FindNextFileW: a handle that isn't a search is
+    // ERROR_INVALID_HANDLE.
     let Some(Object::FindHandle(find)) = kernel32.objects.get_mut(hFindFile) else {
+        drop(kernel32);
         log::warn!("FindNextFileW({hFindFile:?}): unknown handle");
+        set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
     let Some(entry) = find.entries.get(find.index) else {
@@ -454,8 +458,13 @@ pub fn CopyFileW(
 }
 
 #[win32_derive::dllexport]
-pub fn SetUnhandledExceptionFilter(_ctx: &mut Context, _lpTopLevelExceptionFilter: u32) -> u32 {
-    0 // no previous filter
+pub fn SetUnhandledExceptionFilter(_ctx: &mut Context, lpTopLevelExceptionFilter: u32) -> u32 {
+    // Wine: dlls/kernelbase/debug.c SetUnhandledExceptionFilter: swaps in the new top-level
+    // filter and returns the old one (UnhandledExceptionFilter calls it).
+    super::TOP_FILTER.swap(
+        lpTopLevelExceptionFilter,
+        std::sync::atomic::Ordering::AcqRel,
+    )
 }
 
 #[win32_derive::dllexport]

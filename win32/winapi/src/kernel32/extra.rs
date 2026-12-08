@@ -144,15 +144,50 @@ pub fn GetUserDefaultLangID(_ctx: &mut Context) -> u16 {
     LCID_EN_US as u16
 }
 
+/// IsValidLocale. Wine: dlls/kernelbase/locale.c IsValidLocale: valid when locale.nls has
+/// it (LOCALE_NEUTRAL, LOCALE_USER_DEFAULT and LOCALE_SYSTEM_DEFAULT aren't: locale.c
+/// 3188-3227). winapi carries US English only (locale_info): any other locale is reported
+/// invalid, counted as faked.
 #[win32_derive::dllexport]
 pub fn IsValidLocale(_ctx: &mut Context, Locale: u32, _dwFlags: u32) -> bool {
-    Locale & 0xffff == LCID_EN_US
+    if Locale == LCID_EN_US {
+        return true;
+    }
+    if !matches!(Locale, 0 | 0x400 | 0x800) {
+        crate::faked::faked!(
+            "kernel32",
+            "IsValidLocale: a locale other than en-US (0x409) is reported invalid (only en-US's data is carried)"
+        );
+    }
+    false
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn EnumSystemLocalesA(_ctx: &mut Context, _lpLocaleEnumProc: u32, _dwFlags: u32) -> bool {
-    // Only reached for setlocale() with a named locale; report none.
-    log::warn!("EnumSystemLocalesA: no locales enumerated");
+/// EnumSystemLocalesA. Wine: dlls/kernelbase/locale.c EnumSystemLocalesA: each locale's LCID
+/// as "%08x" to the callback (stdcall, one argument) until it returns FALSE; flags 0 is
+/// LCID_SUPPORTED; default sorts for LCID_INSTALLED/LCID_SUPPORTED (1, 2), alternate sorts
+/// for LCID_ALTERNATE_SORTS (4); TRUE. winapi has one locale, en-US (default sort), so it is
+/// the only one enumerated (counted as faked: Wine lists every locale of locale.nls).
+#[win32_derive::dllexport]
+pub fn EnumSystemLocalesA(ctx: &mut Context, lpLocaleEnumProc: u32, dwFlags: u32) -> bool {
+    let flags = if dwFlags == 0 { 2 } else { dwFlags };
+    if flags & 3 == 0 {
+        return true; // only alternate sorts asked for: en-US has none
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "EnumSystemLocalesA: only en-US (00000409) is enumerated"
+    );
+    // The name lives on the guest's stack, as Wine's `char name[10]`.
+    let esp = ctx.cpu.regs.esp;
+    let name = esp.wrapping_sub(16) & !3;
+    if !crate::guest::write_cstr(&mut ctx.memory, name, b"00000409") {
+        return true;
+    }
+    let f = ctx.indirect32(lpLocaleEnumProc);
+    let saved = ctx.cpu.regs.esp;
+    ctx.cpu.regs.esp = name.wrapping_sub(16);
+    ctx.call_guest(f, &[name]);
+    ctx.cpu.regs.esp = saved;
     true
 }
 
@@ -506,20 +541,51 @@ pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
     ctx.memory.write::<u16>(p + 34, 0x0303); // wProcessorRevision
 }
 
+/// GlobalMemoryStatus. Wine: dlls/kernel32/heap.c GlobalMemoryStatus: GlobalMemoryStatusEx's
+/// figures as DWORDs (at most MAXDWORD; the total page file at most 0xfff7ffff); for a
+/// program without IMAGE_FILE_LARGE_ADDRESS_AWARE the physical and virtual ones at most
+/// MAXLONG; the free page file cut so that it and the free physical memory stay below 2 GB;
+/// for a program built for Windows before 4.0 the page file ones at most MAXLONG.
 #[win32_derive::dllexport]
 pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
-    let vals = [
-        32u32,       // dwLength
-        10,          // dwMemoryLoad
-        256 << 20,   // dwTotalPhys
-        192 << 20,   // dwAvailPhys
-        512 << 20,   // dwTotalPageFile
-        384 << 20,   // dwAvailPageFile
-        0x7ffe_0000, // dwTotalVirtual
-        0x6000_0000, // dwAvailVirtual
-    ];
-    for (i, v) in vals.iter().enumerate() {
-        ctx.memory.write::<u32>(lpBuffer + 4 * i as u32, *v);
+    let (load, [tp, ap, tpf, apf, tv, av]) = super::memory_status();
+    let dw = |v: u64| v.min(u32::MAX as u64) as u32;
+    let (mut tp, mut ap, mut tpf, mut apf, mut tv, mut av) = (
+        dw(tp),
+        dw(ap),
+        tpf.min(0xfff7_ffff) as u32,
+        dw(apf),
+        dw(tv),
+        dw(av),
+    );
+    // The program's PE header (RtlImageNtHeader(GetModuleHandleW(0))).
+    let base = super::lock().image_base;
+    let rd16 = |ctx: &Context, a: u32| Ptr::<u16>::new(a).read(&ctx.memory);
+    let nt = Ptr::<u32>::new(base.wrapping_add(0x3c))
+        .read(&ctx.memory)
+        .map(|off| base.wrapping_add(off));
+    let characteristics = nt.and_then(|nt| rd16(ctx, nt.wrapping_add(0x16)));
+    let os_major = nt.and_then(|nt| rd16(ctx, nt.wrapping_add(0x18 + 0x28)));
+    let subsys_major = nt.and_then(|nt| rd16(ctx, nt.wrapping_add(0x18 + 0x30)));
+    const LARGE_ADDRESS_AWARE: u16 = 0x20;
+    const MAXLONG: u32 = 0x7fff_ffff;
+    if characteristics.is_none_or(|c| c & LARGE_ADDRESS_AWARE == 0) {
+        tp = tp.min(MAXLONG);
+        ap = ap.min(MAXLONG);
+        tv = tv.min(MAXLONG);
+        av = av.min(MAXLONG);
+    }
+    if (ap as u64).wrapping_add(apf as u64) >= 2 << 30 {
+        apf = (2u32 << 30).wrapping_sub(ap).wrapping_sub(1);
+    }
+    if subsys_major.is_some_and(|v| v < 4) || os_major.is_some_and(|v| v < 4) {
+        tpf = tpf.min(MAXLONG);
+        apf = apf.min(MAXLONG);
+    }
+    let vals = [32u32, load, tp, ap, tpf, apf, tv, av];
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &bytes) {
+        crate::guest::bad_pointer("GlobalMemoryStatus", lpBuffer);
     }
 }
 

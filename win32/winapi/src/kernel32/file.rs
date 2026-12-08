@@ -264,22 +264,50 @@ fn overlay() -> Option<&'static std::path::Path> {
         .as_deref()
 }
 
+/// The process's standard handles (Wine: the PEB's ProcessParameters hStdInput/Output/Error),
+/// as SetStdHandle left them.
+static STD_HANDLES: std::sync::Mutex<[HANDLE; 3]> =
+    std::sync::Mutex::new([STDIN_HFILE, STDOUT_HFILE, STDERR_HFILE]);
+
+const ERROR_INVALID_HANDLE_STD: u32 = 6;
+
+/// STD_INPUT_HANDLE (-10), STD_OUTPUT_HANDLE (-11), STD_ERROR_HANDLE (-12): the slot.
+fn std_slot(n: u32) -> Option<usize> {
+    match n as i32 {
+        -10 => Some(0),
+        -11 => Some(1),
+        -12 => Some(2),
+        _ => None,
+    }
+}
+
+/// GetStdHandle. Wine: dlls/kernelbase/process.c GetStdHandle: another number is
+/// ERROR_INVALID_HANDLE and INVALID_HANDLE_VALUE.
 #[win32_derive::dllexport]
 pub fn GetStdHandle(_ctx: &mut Context, nStdHandle: u32) -> u32 {
-    match nStdHandle as i32 {
-        -10 => STDIN_HFILE,
-        -11 => STDOUT_HFILE,
-        -12 => STDERR_HFILE,
-        _ => {
-            log::error!("GetStdHandle: invalid handle");
-            0
+    match std_slot(nStdHandle) {
+        Some(i) => STD_HANDLES.lock().unwrap_or_else(|e| e.into_inner())[i],
+        None => {
+            super::set_last_error(ERROR_INVALID_HANDLE_STD);
+            u32::MAX // INVALID_HANDLE_VALUE
         }
     }
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn SetStdHandle(_ctx: &mut Context, _nStdHandle: u32, _hHandle: u32) -> u32 {
-    crate::stub!(1)
+/// SetStdHandle. Wine: dlls/kernelbase/process.c SetStdHandle: stores the handle as is (no
+/// check of it); another number is ERROR_INVALID_HANDLE.
+#[win32_derive::dllexport]
+pub fn SetStdHandle(_ctx: &mut Context, nStdHandle: u32, hHandle: u32) -> bool {
+    match std_slot(nStdHandle) {
+        Some(i) => {
+            STD_HANDLES.lock().unwrap_or_else(|e| e.into_inner())[i] = hHandle;
+            true
+        }
+        None => {
+            super::set_last_error(ERROR_INVALID_HANDLE_STD);
+            false
+        }
+    }
 }
 
 #[win32_derive::dllexport]
@@ -950,8 +978,12 @@ pub fn FindNextFileA(
     lpFindFileData: Ptr<WIN32_FIND_DATAA>,
 ) -> bool {
     let mut kernel32 = lock();
+    // Wine: dlls/kernelbase/file.c FindNextFileW: a handle that isn't a search is
+    // ERROR_INVALID_HANDLE.
     let Some(Object::FindHandle(find)) = kernel32.objects.get_mut(hFindFile) else {
+        drop(kernel32);
         log::warn!("FindNextFileA({hFindFile:?}): unknown handle");
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
     let Some(entry) = find.entries.get(find.index) else {
@@ -970,9 +1002,19 @@ pub fn FindNextFileA(
     true
 }
 
+/// FindClose. Wine: dlls/kernelbase/file.c FindClose: frees the search; NULL,
+/// INVALID_HANDLE_VALUE or an address that faults is ERROR_INVALID_HANDLE (another object's
+/// handle is never closed by it).
 #[win32_derive::dllexport]
 pub fn FindClose(_ctx: &mut Context, hFindFile: crate::HANDLE) -> bool {
-    lock().objects.remove(hFindFile).is_some()
+    let mut kernel32 = lock();
+    if let Some(Object::FindHandle(_)) = kernel32.objects.get(hFindFile) {
+        kernel32.objects.remove(hFindFile);
+        return true;
+    }
+    drop(kernel32);
+    super::set_last_error(6); // ERROR_INVALID_HANDLE
+    false
 }
 
 #[cfg(test)]

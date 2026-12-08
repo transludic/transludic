@@ -1,0 +1,1179 @@
+//! Wine's kernel32 conformance checks (third_party/wine/wine-12.0-rc1/dlls/kernel32/tests),
+//! ported to call winapi's exports directly. Each test names the Wine test function and lines
+//! it ports. Expected values are Wine's (the `ok()` conditions, without the `broken()`
+//! alternatives for old Windows versions), never what winapi happens to return.
+//! Checks a test leaves out are listed with the reason, and what winapi does less than Wine
+//! is in the faked registry (faked.rs).
+
+use super::*;
+use crate::Ptr;
+use crate::test_util::{context, in_own_process};
+
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_INVALID_FLAGS: u32 = 1004;
+const ERROR_NOT_OWNER: u32 = 288;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_NO_MORE_FILES: u32 = 18;
+
+const BUF: u32 = 0x3000;
+
+fn put_w(ctx: &mut runtime::Context, addr: u32, s: &[u16]) {
+    for (i, &u) in s.iter().enumerate() {
+        ctx.memory.write::<u16>(addr + 2 * i as u32, u);
+    }
+}
+
+fn get_w(ctx: &runtime::Context, addr: u32, n: usize) -> Vec<u16> {
+    (0..n)
+        .map(|i| ctx.memory.read::<u16>(addr + 2 * i as u32))
+        .collect()
+}
+
+fn put_a(ctx: &mut runtime::Context, addr: u32, s: &[u8]) {
+    for (i, &b) in s.iter().enumerate() {
+        ctx.memory.write::<u8>(addr + i as u32, b);
+    }
+}
+
+fn get_a(ctx: &runtime::Context, addr: u32, n: usize) -> Vec<u8> {
+    (0..n)
+        .map(|i| ctx.memory.read::<u8>(addr + i as u32))
+        .collect()
+}
+
+// ---- code pages: locale.c test_GetCPInfo (5029-5100)
+
+/// locale.c:5035-5039 CP_SYMBOL fails with ERROR_INVALID_PARAMETER; 5041-5056 UTF-7: '?' and 0
+/// default characters, no lead bytes, MaxCharSize 5; 5072-5087 UTF-8: the same with 4.
+/// (GetCPInfoExW's checks are left out: winapi has no GetCPInfoExW.)
+#[test]
+fn get_cp_info() {
+    let mut ctx = context();
+    set_last_error(0xdeadbeef);
+    assert!(!GetCPInfo(&mut ctx, 42, Ptr::new(BUF)));
+    assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+    for (cp, max) in [(65000u32, 5u32), (65001, 4)] {
+        put_a(&mut ctx, BUF, &[b'-'; 20]);
+        assert!(GetCPInfo(&mut ctx, cp, Ptr::new(BUF)), "cp {cp}");
+        assert_eq!(ctx.memory.read::<u32>(BUF), max, "MaxCharSize of {cp}");
+        assert_eq!(get_a(&ctx, BUF + 4, 2), [0x3f, 0], "DefaultChar of {cp}");
+        assert_eq!(get_a(&ctx, BUF + 6, 12), [0; 12], "LeadByte of {cp}");
+    }
+}
+
+/// GetCPInfo of the ANSI and OEM code pages the program is told about (GetACP, GetOEMCP) and
+/// of CP_ACP succeeds: codepage.c:1157-1172 (GetCPInfo(CP_ACP), CP_THREAD_ACP) and
+/// kernelbase/locale.c get_codepage_table; a NULL CPINFO is ERROR_INVALID_PARAMETER.
+#[test]
+fn get_cp_info_of_the_process_code_pages() {
+    let mut ctx = context();
+    for cp in [GetACP(&mut ctx), GetOEMCP(&mut ctx), 0, 1, 3] {
+        assert!(GetCPInfo(&mut ctx, cp, Ptr::new(BUF)), "cp {cp}");
+        assert_eq!(ctx.memory.read::<u32>(BUF), 1);
+    }
+    set_last_error(0xdeadbeef);
+    assert!(!GetCPInfo(&mut ctx, 0, Ptr::new(0)));
+    assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+}
+
+// ---- character types: locale.c test_GetStringTypeW (5282-5455)
+
+const C1_UPPER: u16 = 0x1;
+const C1_LOWER: u16 = 0x2;
+const C1_DIGIT: u16 = 0x4;
+const C1_SPACE: u16 = 0x8;
+const C1_PUNCT: u16 = 0x10;
+const C1_CNTRL: u16 = 0x20;
+const C1_BLANK: u16 = 0x40;
+const C1_ALPHA: u16 = 0x100;
+const C1_DEFINED: u16 = 0x200;
+const C3_HIGHSURROGATE: u16 = 0x800;
+const C3_LOWSURROGATE: u16 = 0x1000;
+const C3_KASHIDA: u16 = 0x200;
+
+fn types_w(ctx: &mut runtime::Context, ty: u32, s: &[u16]) -> Vec<u16> {
+    put_w(ctx, 0x2000, s);
+    put_w(ctx, BUF, &[0; 32]);
+    assert!(GetStringTypeW(
+        ctx,
+        ty,
+        Ptr::new(0x2000),
+        s.len() as i32,
+        Ptr::new(BUF)
+    ));
+    get_w(ctx, BUF, s.len())
+}
+
+#[test]
+fn get_string_type_w() {
+    let mut ctx = context();
+    // locale.c:5355-5368: a NULL source is ERROR_INVALID_PARAMETER whatever the count.
+    for (count, out) in [(0, 0), (0, BUF), (5, BUF)] {
+        set_last_error(0xdeadbeef);
+        assert!(!GetStringTypeW(
+            &mut ctx,
+            1,
+            Ptr::new(0),
+            count,
+            Ptr::new(out)
+        ));
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+    }
+    // 5370-5373 blanks
+    let blanks = [0x9, 0x20, 0xa0, 0x3000, 0xfeff];
+    let blanks_new = [
+        C1_SPACE | C1_CNTRL | C1_BLANK | C1_DEFINED,
+        C1_SPACE | C1_BLANK | C1_DEFINED,
+        C1_SPACE | C1_BLANK | C1_DEFINED,
+        C1_SPACE | C1_BLANK | C1_DEFINED,
+        C1_CNTRL | C1_BLANK | C1_DEFINED,
+    ];
+    assert_eq!(types_w(&mut ctx, 1, &blanks), blanks_new);
+    // 5375-5378 alpha (Lu, Ll, Lt)
+    let alpha_old = [
+        C1_UPPER | C1_ALPHA,
+        C1_LOWER | C1_ALPHA,
+        C1_UPPER | C1_LOWER | C1_ALPHA,
+    ];
+    let got = types_w(&mut ctx, 1, &[0x47, 0x67, 0x1c5]);
+    for i in 0..3 {
+        assert_eq!(got[i], C1_DEFINED | alpha_old[i]);
+    }
+    // 5379-5382 undefined
+    assert_eq!(
+        types_w(&mut ctx, 1, &[0x378, 0x379, 0x5ff, 0xfff8, 0xfffe]),
+        [0; 5]
+    );
+    // 5384-5387 oldpunc
+    let oldpunc = [0x2c2, 0x2e5, 0x322, 0x482, 0x6de, 0xffe0, 0xffe9, 0x2153];
+    assert_eq!(types_w(&mut ctx, 1, &oldpunc), [C1_DEFINED; 8]);
+    // 5389-5392 changed
+    let changed = [0x2b0, 0x2160, 0x600, 0xad, 0x1f88, 0x294, 0x903];
+    let changed_new = [
+        C1_ALPHA | C1_DEFINED,
+        C1_ALPHA | C1_DEFINED,
+        C1_CNTRL | C1_DEFINED,
+        C1_PUNCT | C1_CNTRL | C1_DEFINED,
+        C1_UPPER | C1_LOWER | C1_ALPHA | C1_DEFINED,
+        C1_ALPHA | C1_DEFINED,
+        C1_DEFINED,
+    ];
+    assert_eq!(types_w(&mut ctx, 1, &changed), changed_new);
+    // 5394-5397 punct
+    let punct = [0x5f, 0x2d, 0x28, 0x29, 0xab, 0xbb, 0x21];
+    assert_eq!(types_w(&mut ctx, 1, &punct), [C1_PUNCT | C1_DEFINED; 7]);
+    // 5400-5418: the special cases have the bit.
+    let punct_special = [
+        0x24, 0x2b, 0x3c, 0x3e, 0x5e, 0x60, 0x7c, 0x7e, 0xa2, 0xbe, 0xd7, 0xf7,
+    ];
+    for (c, t) in punct_special
+        .iter()
+        .zip(types_w(&mut ctx, 1, &punct_special))
+    {
+        assert!(t & C1_PUNCT != 0, "{c:#x}: {t:#x}");
+    }
+    for (c, t) in [0xb2, 0xb3, 0xb9]
+        .iter()
+        .zip(types_w(&mut ctx, 1, &[0xb2, 0xb3, 0xb9]))
+    {
+        assert!(t & C1_DIGIT != 0, "{c:#x}: {t:#x}");
+    }
+    for t in types_w(&mut ctx, 1, &[0x2071, 0x207f]) {
+        assert!(t & C1_LOWER != 0);
+    }
+    let cntrl_special = [
+        0x070f, 0x200c, 0x200d, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x206a,
+        0x206b, 0x206c, 0x206d, 0x206e, 0x206f, 0xfeff, 0xfff9, 0xfffa, 0xfffb,
+    ];
+    for (c, t) in cntrl_special
+        .iter()
+        .zip(types_w(&mut ctx, 1, &cntrl_special))
+    {
+        assert!(t & C1_CNTRL != 0, "{c:#x}: {t:#x}");
+    }
+    for t in types_w(&mut ctx, 1, &[0x09, 0x0d, 0x85]) {
+        assert!(t & C1_SPACE != 0);
+    }
+    // 5420-5424 alpha_thai
+    let alpha_thai = [
+        0xe31, 0xe34, 0xe35, 0xe36, 0xe37, 0xe38, 0xe39, 0xe3a, 0xe47, 0xe48, 0xe49, 0xe4a, 0xe4b,
+        0xe4c, 0xe4d, 0xe4e, 0x1885, 0x1886,
+    ];
+    assert_eq!(
+        types_w(&mut ctx, 1, &alpha_thai),
+        [C1_ALPHA | C1_DEFINED; 18]
+    );
+    // 5426-5438 surrogates
+    assert_eq!(types_w(&mut ctx, 4, &[0xd800]), [C3_HIGHSURROGATE]);
+    assert_eq!(types_w(&mut ctx, 4, &[0xdc00]), [C3_LOWSURROGATE]);
+    // 5440-5446 Zl, Zp
+    assert_eq!(
+        types_w(&mut ctx, 1, &[0x2028, 0x2029]),
+        [C1_DEFINED | C1_SPACE; 2]
+    );
+    // 5448-5457 kashida
+    for c in 0x600..=0x6ffu16 {
+        let t = types_w(&mut ctx, 4, &[c])[0];
+        assert_eq!(t & C3_KASHIDA != 0, c == 0x640, "{c:#x}: {t:#x}");
+    }
+}
+
+/// GetStringTypeW with a count of -1 classifies the terminator too (Wine: lstrlenW(src) + 1),
+/// and a type other than CT_CTYPE1/2/3 is ERROR_INVALID_PARAMETER (kernelbase/locale.c
+/// GetStringTypeW). GetStringTypeA classifies the Windows-1252 characters as GetStringTypeW
+/// classifies their Unicode equivalents (kernelbase/locale.c GetStringTypeA).
+#[test]
+fn get_string_type_lengths_and_ansi() {
+    let mut ctx = context();
+    let counted = types_w(&mut ctx, 1, &[0x41, 0x20, 0]);
+    put_w(&mut ctx, 0x2000, &[0x41, 0x20, 0]);
+    put_w(&mut ctx, BUF, &[0xffff; 4]);
+    assert!(GetStringTypeW(
+        &mut ctx,
+        1,
+        Ptr::new(0x2000),
+        -1,
+        Ptr::new(BUF)
+    ));
+    assert_eq!(get_w(&ctx, BUF, 4), [counted, vec![0xffff]].concat());
+    set_last_error(0xdeadbeef);
+    assert!(!GetStringTypeW(
+        &mut ctx,
+        3,
+        Ptr::new(0x2000),
+        1,
+        Ptr::new(BUF)
+    ));
+    assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+
+    // 0x80 is the euro sign (U+20AC) in 1252, 0xe9 e-acute (U+00E9).
+    put_a(&mut ctx, 0x2100, &[b'g', b'7', 0x80, 0xe9, 0]);
+    assert!(GetStringTypeA(
+        &mut ctx,
+        0x409,
+        1,
+        Ptr::new(0x2100),
+        -1,
+        Ptr::new(BUF)
+    ));
+    let a = get_w(&ctx, BUF, 5);
+    let w = types_w(&mut ctx, 1, &[0x67, 0x37, 0x20ac, 0xe9, 0]);
+    assert_eq!(a, w);
+    set_last_error(0xdeadbeef);
+    assert!(!GetStringTypeA(
+        &mut ctx,
+        0x409,
+        8,
+        Ptr::new(0x2100),
+        1,
+        Ptr::new(BUF)
+    ));
+    assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+}
+
+// ---- LCMapString: locale.c test_LCMapStringA (2332-2496), test_lcmapstring_unicode
+
+const LOCALE_USER_DEFAULT: u32 = 0x400;
+const LOCALE_USE_CP_ACP: u32 = 0x4000_0000;
+
+fn lcmap_a(ctx: &mut runtime::Context, flags: u32, src: &[u8], dst: u32, dstlen: i32) -> i32 {
+    put_a(ctx, 0x2000, src);
+    put_a(ctx, 0x2000 + src.len() as u32, &[0]);
+    LCMapStringA(
+        ctx,
+        LOCALE_USER_DEFAULT,
+        flags,
+        Ptr::new(0x2000),
+        -1,
+        Ptr::new(dst),
+        dstlen,
+    )
+}
+
+#[test]
+fn lcmap_string_a() {
+    let mut ctx = context();
+    let upper: &[u8] = b"\tJUST! A, TEST; STRING 1/*+-.\r\n";
+    let lower: &[u8] = b"\tjust! a, test; string 1/*+-.\r\n";
+    let stripped: &[u8] = b"justateststring1";
+    // 2340-2346 LOCALE_USE_CP_ACP | LCMAP_LOWERCASE
+    let n = lcmap_a(
+        &mut ctx,
+        LOCALE_USE_CP_ACP | LCMAP_LOWERCASE,
+        lower,
+        BUF,
+        256,
+    );
+    assert_eq!(n, lower.len() as i32 + 1);
+    assert_eq!(get_a(&ctx, BUF, lower.len()), lower);
+    // 2348-2352 lower and upper together: ERROR_INVALID_FLAGS
+    set_last_error(0xdeadbeef);
+    assert_eq!(
+        lcmap_a(&mut ctx, LCMAP_LOWERCASE | LCMAP_UPPERCASE, upper, BUF, 256),
+        0
+    );
+    assert_eq!(last_error(), ERROR_INVALID_FLAGS);
+    // 2354-2365 lcmap_invalid_flags (2304-2330)
+    const HIRA: u32 = 0x10_0000;
+    const KATA: u32 = 0x20_0000;
+    const HALF: u32 = 0x40_0000;
+    const FULL: u32 = 0x80_0000;
+    const SIMP: u32 = 0x200_0000;
+    const TRAD: u32 = 0x400_0000;
+    let invalid = [
+        0,
+        HIRA | KATA,
+        HALF | FULL,
+        TRAD | SIMP,
+        LCMAP_LOWERCASE | SORT_STRINGSORT,
+        LCMAP_UPPERCASE | NORM_IGNORESYMBOLS,
+        LCMAP_LOWERCASE | NORM_IGNORESYMBOLS,
+        LCMAP_UPPERCASE | NORM_IGNORENONSPACE,
+        LCMAP_LOWERCASE | NORM_IGNORENONSPACE,
+        HIRA | NORM_IGNORENONSPACE,
+        HIRA | NORM_IGNORESYMBOLS,
+        HIRA | SIMP,
+        HIRA | TRAD,
+        KATA | NORM_IGNORENONSPACE,
+        KATA | NORM_IGNORESYMBOLS,
+        KATA | SIMP,
+        KATA | TRAD,
+        FULL | NORM_IGNORENONSPACE,
+        FULL | NORM_IGNORESYMBOLS,
+        FULL | SIMP,
+        FULL | TRAD,
+        HALF | NORM_IGNORENONSPACE,
+        HALF | NORM_IGNORESYMBOLS,
+        HALF | SIMP,
+        HALF | TRAD,
+    ];
+    for f in invalid {
+        put_a(&mut ctx, BUF, b"foo\0");
+        set_last_error(0xdeadbeef);
+        assert_eq!(lcmap_a(&mut ctx, f, lower, BUF, 256), 0, "flags {f:#x}");
+        assert_eq!(last_error(), ERROR_INVALID_FLAGS, "flags {f:#x}");
+    }
+    // 2367-2381 LCMAP_LOWERCASE, LCMAP_UPPERCASE
+    assert_eq!(
+        lcmap_a(&mut ctx, LCMAP_LOWERCASE, upper, BUF, 256),
+        upper.len() as i32 + 1
+    );
+    assert_eq!(get_a(&ctx, BUF, lower.len() + 1), [lower, b"\0"].concat());
+    assert_eq!(
+        lcmap_a(&mut ctx, LCMAP_UPPERCASE, lower, BUF, 256),
+        lower.len() as i32 + 1
+    );
+    assert_eq!(get_a(&ctx, BUF, upper.len() + 1), [upper, b"\0"].concat());
+    // 2383-2388 overflow
+    set_last_error(0xdeadbeef);
+    assert_eq!(lcmap_a(&mut ctx, LCMAP_UPPERCASE, lower, BUF, 4), 0);
+    assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
+    // 2390-2413 in place
+    for (flags, from, to) in [
+        (LCMAP_UPPERCASE, lower, upper),
+        (LCMAP_LOWERCASE, upper, lower),
+    ] {
+        put_a(&mut ctx, 0x2000, from);
+        put_a(&mut ctx, 0x2000 + from.len() as u32, &[0]);
+        let n = LCMapStringA(
+            &mut ctx,
+            LOCALE_USER_DEFAULT,
+            flags,
+            Ptr::new(0x2000),
+            -1,
+            Ptr::new(0x2000),
+            256,
+        );
+        assert_eq!(n, from.len() as i32 + 1);
+        assert_eq!(get_a(&ctx, 0x2000, to.len()), to);
+    }
+    // 2415-2422 otherwise src == dst fails
+    set_last_error(0xdeadbeef);
+    let n = LCMapStringA(
+        &mut ctx,
+        LOCALE_USER_DEFAULT,
+        LCMAP_SORTKEY | LCMAP_UPPERCASE,
+        Ptr::new(0x2000),
+        10,
+        Ptr::new(0x2000),
+        256,
+    );
+    assert_eq!(n, 0);
+    assert_eq!(last_error(), ERROR_INVALID_FLAGS);
+    // (2424-2464, LCMAP_SORTKEY: winapi doesn't build sort keys; unimplemented_call.)
+    // 2466-2472 NORM_IGNORENONSPACE leaves an ASCII string as it is
+    put_a(&mut ctx, BUF, b"foo\0");
+    assert_eq!(
+        lcmap_a(&mut ctx, NORM_IGNORENONSPACE, lower, BUF, 256),
+        lower.len() as i32 + 1
+    );
+    assert_eq!(get_a(&ctx, BUF, lower.len()), lower);
+    // 2474-2488 NORM_IGNORESYMBOLS (with or without NORM_IGNORENONSPACE)
+    for f in [NORM_IGNORESYMBOLS, NORM_IGNORESYMBOLS | NORM_IGNORENONSPACE] {
+        put_a(&mut ctx, BUF, b"foo\0");
+        assert_eq!(
+            lcmap_a(&mut ctx, f, lower, BUF, 256),
+            stripped.len() as i32 + 1
+        );
+        assert_eq!(
+            get_a(&ctx, BUF, stripped.len() + 1),
+            [stripped, b"\0"].concat()
+        );
+    }
+    // 2490-2495 srclen 0
+    set_last_error(0xdeadbeef);
+    let n = LCMapStringA(
+        &mut ctx,
+        LOCALE_USER_DEFAULT,
+        0,
+        Ptr::new(0x2000),
+        0,
+        Ptr::new(BUF),
+        256,
+    );
+    assert_eq!(n, 0);
+    assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+}
+
+fn lcmap_w(
+    ctx: &mut runtime::Context,
+    flags: u32,
+    src: &[u16],
+    srclen: i32,
+    dst: u32,
+    dstlen: i32,
+) -> i32 {
+    put_w(ctx, 0x2000, src);
+    LCMapStringW(
+        ctx,
+        LOCALE_USER_DEFAULT,
+        flags,
+        Ptr::new(0x2000),
+        srclen,
+        Ptr::new(dst),
+        dstlen,
+    )
+}
+
+fn w(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// locale.c test_lcmapstring_unicode (2512-2856), the checks of what winapi implements: case
+/// mapping, in-place mapping, overflow, size queries, the source length and symbols. (Kana, width, Chinese and sort-key checks are left out: winapi doesn't carry
+/// Wine's charmaps or sort keys, an unimplemented_call.)
+#[test]
+fn lcmap_string_w() {
+    let mut ctx = context();
+    let upper = w("\tJUST! A, TEST; STRING 1/*+-.\r\n");
+    let lower = w("\tjust! a, test; string 1/*+-.\r\n");
+    let stripped = w("justateststring1");
+    let n = upper.len() as i32;
+    // lowercase, uppercase
+    assert_eq!(lcmap_w(&mut ctx, LCMAP_LOWERCASE, &upper, -1, BUF, 256), n);
+    assert_eq!(get_w(&ctx, BUF, lower.len()), lower);
+    assert_eq!(lcmap_w(&mut ctx, LCMAP_UPPERCASE, &lower, -1, BUF, 256), n);
+    assert_eq!(get_w(&ctx, BUF, upper.len()), upper);
+    // lower and upper: ERROR_INVALID_FLAGS
+    set_last_error(0xdeadbeef);
+    assert_eq!(
+        lcmap_w(
+            &mut ctx,
+            LCMAP_LOWERCASE | LCMAP_UPPERCASE,
+            &upper,
+            -1,
+            BUF,
+            256
+        ),
+        0
+    );
+    assert_eq!(last_error(), ERROR_INVALID_FLAGS);
+    // a size query
+    assert_eq!(lcmap_w(&mut ctx, LCMAP_UPPERCASE, &lower, -1, 0, 0), n);
+    // overflow
+    set_last_error(0xdeadbeef);
+    assert_eq!(lcmap_w(&mut ctx, LCMAP_UPPERCASE, &lower, -1, BUF, 4), 0);
+    assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
+    // in place
+    put_w(&mut ctx, 0x2000, &lower);
+    let r = LCMapStringW(
+        &mut ctx,
+        LOCALE_USER_DEFAULT,
+        LCMAP_UPPERCASE,
+        Ptr::new(0x2000),
+        -1,
+        Ptr::new(0x2000),
+        256,
+    );
+    assert_eq!(r, n);
+    assert_eq!(get_w(&ctx, 0x2000, upper.len()), upper);
+    // otherwise src == dst is ERROR_INVALID_FLAGS
+    set_last_error(0xdeadbeef);
+    let r = LCMapStringW(
+        &mut ctx,
+        LOCALE_USER_DEFAULT,
+        LCMAP_SORTKEY | LCMAP_UPPERCASE,
+        Ptr::new(0x2000),
+        10,
+        Ptr::new(0x2000),
+        256,
+    );
+    assert_eq!(r, 0);
+    assert_eq!(last_error(), ERROR_INVALID_FLAGS);
+    // NORM_IGNORESYMBOLS
+    assert_eq!(
+        lcmap_w(&mut ctx, NORM_IGNORESYMBOLS, &lower, -1, BUF, 256),
+        stripped.len() as i32
+    );
+    assert_eq!(get_w(&ctx, BUF, stripped.len()), stripped);
+    // srclen 0, a negative dstlen
+    for (srclen, dstlen) in [(0, 256), (-1, -1)] {
+        set_last_error(0xdeadbeef);
+        assert_eq!(
+            lcmap_w(&mut ctx, LCMAP_UPPERCASE, &upper, srclen, BUF, dstlen),
+            0
+        );
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+    }
+    // a NULL source
+    set_last_error(0xdeadbeef);
+    let r = LCMapStringW(
+        &mut ctx,
+        LOCALE_USER_DEFAULT,
+        LCMAP_UPPERCASE,
+        Ptr::new(0),
+        -1,
+        Ptr::new(BUF),
+        256,
+    );
+    assert_eq!(r, 0);
+    assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+}
+
+/// locale.c test_SpecialCasing (7810-7930): characters whose full case mapping is several
+/// characters map to themselves (one unit), and Greek with YPOGEGRAMMENI/PROSGEGRAMMENI to its
+/// titlecase pair, with and without LCMAP_LINGUISTIC_CASING (no row has a linguistic value
+/// of its own). LCMapStringEx's locale is the table's; LCMapStringW of the default locale
+/// is the same function here (kernelbase/locale.c LCMapStringW).
+#[test]
+fn lcmap_string_special_casing() {
+    let mut ctx = context();
+    // (upper?, ch, exp: 0 if itself)
+    let rows: [(bool, u16, u16); 71] = [
+        (true, 0x00DF, 0),
+        (true, 0xFB00, 0),
+        (true, 0xFB01, 0),
+        (true, 0xFB02, 0),
+        (true, 0xFB03, 0),
+        (true, 0xFB04, 0),
+        (true, 0xFB05, 0),
+        (true, 0xFB06, 0),
+        (true, 0x0587, 0),
+        (true, 0xFB13, 0),
+        (true, 0xFB14, 0),
+        (true, 0xFB15, 0),
+        (true, 0xFB16, 0),
+        (true, 0xFB17, 0),
+        (true, 0x0149, 0),
+        (true, 0x0390, 0),
+        (true, 0x03B0, 0),
+        (true, 0x01F0, 0),
+        (true, 0x1E96, 0),
+        (true, 0x1E97, 0),
+        (true, 0x1E98, 0),
+        (true, 0x1E99, 0),
+        (true, 0x1E9A, 0),
+        (true, 0x1F50, 0),
+        (true, 0x1F52, 0),
+        (true, 0x1F54, 0),
+        (true, 0x1F56, 0),
+        (true, 0x1FB6, 0),
+        (true, 0x1FC6, 0),
+        (true, 0x1FD2, 0),
+        (true, 0x1FD3, 0),
+        (true, 0x1FD6, 0),
+        (true, 0x1FD7, 0),
+        (true, 0x1FE2, 0),
+        (true, 0x1FE3, 0),
+        (true, 0x1FE4, 0),
+        (true, 0x1FE6, 0),
+        (true, 0x1FE7, 0),
+        (true, 0x1FF6, 0),
+        (true, 0x1F80, 0x1F88),
+        (true, 0x1F81, 0x1F89),
+        (true, 0x1F82, 0x1F8A),
+        (true, 0x1F83, 0x1F8B),
+        (true, 0x1F84, 0x1F8C),
+        (true, 0x1F85, 0x1F8D),
+        (true, 0x1F86, 0x1F8E),
+        (true, 0x1F87, 0x1F8F),
+        (false, 0x1F88, 0x1F80),
+        (false, 0x1F89, 0x1F81),
+        (false, 0x1F8A, 0x1F82),
+        (false, 0x1F8B, 0x1F83),
+        (false, 0x1F8C, 0x1F84),
+        (false, 0x1F8D, 0x1F85),
+        (false, 0x1F8E, 0x1F86),
+        (false, 0x1F8F, 0x1F87),
+        (true, 0x1F90, 0x1F98),
+        (true, 0x1F91, 0x1F99),
+        (true, 0x1F92, 0x1F9A),
+        (true, 0x1F93, 0x1F9B),
+        (true, 0x1F94, 0x1F9C),
+        (true, 0x1F95, 0x1F9D),
+        (true, 0x1F96, 0x1F9E),
+        (true, 0x1F97, 0x1F9F),
+        (false, 0x1FA8, 0x1FA0),
+        (false, 0x1FA9, 0x1FA1),
+        (false, 0x1FAA, 0x1FA2),
+        (false, 0x1FAB, 0x1FA3),
+        (false, 0x1FAC, 0x1FA4),
+        (false, 0x1FAD, 0x1FA5),
+        (false, 0x1FAE, 0x1FA6),
+        (false, 0x1FAF, 0x1FA7),
+    ];
+    for (upper, ch, exp) in rows {
+        let exp = if exp == 0 { ch } else { exp };
+        let flags = if upper {
+            LCMAP_UPPERCASE
+        } else {
+            LCMAP_LOWERCASE
+        };
+        for f in [flags, flags | LCMAP_LINGUISTIC_CASING] {
+            put_w(&mut ctx, BUF, &[0; 8]);
+            assert_eq!(lcmap_w(&mut ctx, f, &[ch], 1, BUF, 8), 1, "{ch:#x}");
+            assert_eq!(get_w(&ctx, BUF, 1), [exp], "{ch:#x} flags {f:#x}");
+        }
+    }
+}
+
+// ---- standard handles: console.c test_GetSetStdHandle (1742-1776)
+
+#[test]
+fn get_set_std_handle() {
+    let mut ctx = context();
+    set_last_error(0xdeadbeef);
+    assert_eq!(GetStdHandle(&mut ctx, 42), u32::MAX);
+    assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+    set_last_error(0xdeadbeef);
+    let h = GetStdHandle(&mut ctx, -10i32 as u32);
+    assert_eq!(last_error(), 0xdeadbeef);
+    set_last_error(0xdeadbeef);
+    assert!(!SetStdHandle(&mut ctx, 42, h));
+    assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+    set_last_error(0xdeadbeef);
+    assert!(SetStdHandle(&mut ctx, -10i32 as u32, h));
+    assert_eq!(last_error(), 0xdeadbeef);
+    // console.c:4777-4780 SetStdHandle stores any value; GetStdHandle gives it back.
+    assert!(SetStdHandle(&mut ctx, -10i32 as u32, 0xdeadbeef));
+    assert_eq!(GetStdHandle(&mut ctx, -10i32 as u32), 0xdeadbeef);
+    assert!(SetStdHandle(&mut ctx, -10i32 as u32, h));
+    assert_eq!(GetStdHandle(&mut ctx, -10i32 as u32), h);
+}
+
+// ---- environment: environ.c test_GetEnvironmentStringsW (877-889), test_SetEnvironmentStrings
+
+/// Each GetEnvironmentStrings(W) is a new copy (environ.c:882-886), freed with
+/// FreeEnvironmentStrings (970-971: TRUE); the block lists `name=value` strings, each
+/// terminated, then a nul (kernelbase/process.c GetEnvironmentStringsA/W).
+#[test]
+fn environment_strings() {
+    in_own_process(concat!(module_path!(), "::environment_strings"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        env_set("testenv1", Some("heis".into()));
+        env_set("Testenv2", Some("dyo".into()));
+        let e1 = GetEnvironmentStringsW(&mut ctx);
+        let e2 = GetEnvironmentStringsW(&mut ctx);
+        assert!(e1 != 0 && e2 != 0 && e1 != e2);
+        let want = w("testenv1=heis\0Testenv2=dyo\0");
+        assert_eq!(get_w(&ctx, e1, want.len()), want);
+        assert!(FreeEnvironmentStringsW(&mut ctx, Ptr::new(e1)));
+        assert!(FreeEnvironmentStringsW(&mut ctx, Ptr::new(e2)));
+
+        let a1 = GetEnvironmentStrings(&mut ctx);
+        let a2 = GetEnvironmentStrings(&mut ctx);
+        assert!(a1 != 0 && a1 != a2);
+        let want = b"testenv1=heis\0Testenv2=dyo\0\0";
+        assert_eq!(get_a(&ctx, a1, want.len()), want);
+        assert!(FreeEnvironmentStringsA(&mut ctx, Ptr::new(a1)));
+        assert!(FreeEnvironmentStringsA(&mut ctx, Ptr::new(a2)));
+        // A deleted variable leaves the block.
+        env_set("testenv1", None);
+        env_set("testenv2", None);
+        let e = GetEnvironmentStringsW(&mut ctx);
+        assert_eq!(get_w(&ctx, e, 2), [0, 0]);
+        assert!(FreeEnvironmentStringsW(&mut ctx, Ptr::new(e)));
+    });
+}
+
+// ---- file searches: file.c test_FindNextFileA (2952-2967), test_FindFirstFileExA
+
+/// FindFirstFile on a directory gives ".", then "..", then its entries (file.c:2996-3021), and
+/// FindNextFile at the end fails with ERROR_NO_MORE_FILES (2961-2966); FindClose closes it
+/// (TRUE). A handle that isn't a search is ERROR_INVALID_HANDLE for both (kernelbase/file.c
+/// FindNextFileW, FindClose).
+#[test]
+fn find_next_file() {
+    in_own_process(concat!(module_path!(), "::find_next_file"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        // A directory of the current one (an absolute path is under C:'s root, the initial
+        // current directory).
+        let base = std::env::temp_dir();
+        std::env::set_current_dir(&base).unwrap();
+        let rel = format!("winapi-k32cov-find-{}", std::process::id());
+        let dir = base.join(&rel);
+        std::fs::create_dir_all(dir.join("dir1")).unwrap();
+        std::fs::write(dir.join("file1"), b"").unwrap();
+        std::fs::write(dir.join("file2"), b"").unwrap();
+        let pattern = format!("{rel}\\*\0");
+        put_a(&mut ctx, 0x2000, pattern.as_bytes());
+        let h = FindFirstFileA(&mut ctx, Ptr::new(0x2000), Ptr::new(BUF));
+        assert!(!h.is_invalid());
+        let name = |ctx: &runtime::Context| ctx.memory.read_str(BUF + 44);
+        assert_eq!(name(&ctx), ".");
+        assert!(FindNextFileA(&mut ctx, h, Ptr::new(BUF)));
+        assert_eq!(name(&ctx), "..");
+        let mut rest = Vec::new();
+        while FindNextFileA(&mut ctx, h, Ptr::new(BUF)) {
+            rest.push(name(&ctx));
+        }
+        assert_eq!(last_error(), ERROR_NO_MORE_FILES);
+        rest.sort();
+        assert_eq!(rest, ["dir1", "file1", "file2"]);
+        assert!(FindClose(&mut ctx, h));
+
+        set_last_error(0xdeadbeef);
+        assert!(!FindNextFileA(&mut ctx, h, Ptr::new(BUF)));
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+        set_last_error(0xdeadbeef);
+        assert!(!FindClose(&mut ctx, crate::HANDLE::invalid()));
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+
+        // The W functions, the same way.
+        let pw: Vec<u16> = pattern.encode_utf16().collect();
+        put_w(&mut ctx, 0x2000, &pw);
+        let h = FindFirstFileW(&mut ctx, Ptr::new(0x2000), Ptr::new(BUF));
+        assert!(!h.is_invalid());
+        let mut n = 1;
+        while FindNextFileW(&mut ctx, h, Ptr::new(BUF)) {
+            n += 1;
+        }
+        assert_eq!((n, last_error()), (5, ERROR_NO_MORE_FILES));
+        assert!(FindClose(&mut ctx, h));
+        set_last_error(0xdeadbeef);
+        assert!(!FindNextFileW(&mut ctx, h, Ptr::new(BUF)));
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}
+
+// ---- synchronization: sync.c test_mutex (283-390), test_semaphore (713-757)
+
+#[test]
+fn mutexes() {
+    in_own_process(concat!(module_path!(), "::mutexes"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        put_a(&mut ctx, 0x2000, b"WineTestMutex\0");
+        put_a(&mut ctx, 0x2100, b"WINETESTMUTEX\0");
+        // sync.c:297-299 created: last error 0 (kernelbase CreateMutexExW: NtCreateMutant)
+        set_last_error(0xdeadbeef);
+        let h = CreateMutexA(&mut ctx, Ptr::new(0), false, Ptr::new(0x2000));
+        assert!(!h.is_null());
+        assert_eq!(last_error(), 0);
+        // 313-317 it can be waited for repeatedly by its owner
+        for _ in 0..31 {
+            assert_eq!(WaitForSingleObject(&mut ctx, h, u32::MAX), 0);
+        }
+        for _ in 0..31 {
+            assert!(ReleaseMutex(&mut ctx, h));
+        }
+        // 351-354 releasing it once more: ERROR_NOT_OWNER
+        set_last_error(0xdeadbeef);
+        assert!(!ReleaseMutex(&mut ctx, h));
+        assert_eq!(last_error(), ERROR_NOT_OWNER);
+        // 378-388 the same name again: ERROR_ALREADY_EXISTS; another case: a new one, 0
+        set_last_error(0xdeadbeef);
+        let h2 = CreateMutexA(&mut ctx, Ptr::new(0), false, Ptr::new(0x2000));
+        assert!(!h2.is_null());
+        assert_eq!(last_error(), ERROR_ALREADY_EXISTS);
+        assert!(CloseHandle(&mut ctx, h2));
+        set_last_error(0xdeadbeef);
+        let h3 = CreateMutexA(&mut ctx, Ptr::new(0), false, Ptr::new(0x2100));
+        assert!(!h3.is_null() && h3 != h);
+        assert_eq!(last_error(), 0);
+        assert!(CloseHandle(&mut ctx, h3));
+        // An initially owned mutex is released once (kernelbase ReleaseMutex), not twice.
+        let h4 = CreateMutexA(&mut ctx, Ptr::new(0), true, Ptr::new(0));
+        assert!(ReleaseMutex(&mut ctx, h4));
+        set_last_error(0xdeadbeef);
+        assert!(!ReleaseMutex(&mut ctx, h4));
+        assert_eq!(last_error(), ERROR_NOT_OWNER);
+        // A name of another type: ERROR_INVALID_HANDLE (NtCreateSemaphore's
+        // STATUS_OBJECT_TYPE_MISMATCH).
+        set_last_error(0xdeadbeef);
+        let s = CreateSemaphoreA(&mut ctx, Ptr::new(0), 0, 1, Ptr::new(0x2000));
+        assert!(s.is_null());
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+        // ReleaseMutex of something else: ERROR_INVALID_HANDLE (NtReleaseMutant).
+        let e = CreateEventA(&mut ctx, Ptr::new(0), false, false, Ptr::new(0));
+        set_last_error(0xdeadbeef);
+        assert!(!ReleaseMutex(&mut ctx, e));
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+        assert!(CloseHandle(&mut ctx, h));
+    });
+}
+
+#[test]
+fn semaphores() {
+    in_own_process(concat!(module_path!(), "::semaphores"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        put_a(&mut ctx, 0x2000, b"sync.c: Test Semaphore\0");
+        put_a(&mut ctx, 0x2100, b"sync.c: TEST SEMAPHORE\0");
+        // sync.c:719-722
+        set_last_error(0xdeadbeef);
+        let h = CreateSemaphoreA(&mut ctx, Ptr::new(0), 0, 1, Ptr::new(0x2000));
+        assert!(!h.is_null());
+        assert_eq!(last_error(), 0);
+        // 724-728
+        set_last_error(0xdeadbeef);
+        let h2 = CreateSemaphoreA(&mut ctx, Ptr::new(0), 0, 1, Ptr::new(0x2000));
+        assert!(!h2.is_null());
+        assert_eq!(last_error(), ERROR_ALREADY_EXISTS);
+        assert!(CloseHandle(&mut ctx, h2));
+        // 730-734
+        set_last_error(0xdeadbeef);
+        let h3 = CreateSemaphoreA(&mut ctx, Ptr::new(0), 0, 1, Ptr::new(0x2100));
+        assert!(!h3.is_null());
+        assert_eq!(last_error(), 0);
+        assert!(CloseHandle(&mut ctx, h3));
+        // Releasing: the previous count; past the maximum, ERROR_TOO_MANY_POSTS
+        // (NtReleaseSemaphore's STATUS_SEMAPHORE_LIMIT_EXCEEDED).
+        ctx.memory.write::<u32>(BUF, 0xdead);
+        assert!(ReleaseSemaphore(&mut ctx, h, 1, Ptr::new(BUF)));
+        assert_eq!(ctx.memory.read::<u32>(BUF), 0);
+        set_last_error(0xdeadbeef);
+        assert!(!ReleaseSemaphore(&mut ctx, h, 1, Ptr::new(BUF)));
+        assert_eq!(last_error(), 298);
+        assert_eq!(WaitForSingleObject(&mut ctx, h, 0), 0);
+        assert_eq!(WaitForSingleObject(&mut ctx, h, 0), 0x102); // WAIT_TIMEOUT
+        // Counts NtCreateSemaphore refuses: ERROR_INVALID_PARAMETER, NULL.
+        for (initial, max) in [(2u32, 1u32), (0, 0), (-1i32 as u32, 1), (0, -1i32 as u32)] {
+            set_last_error(0xdeadbeef);
+            let bad = CreateSemaphoreW(&mut ctx, Ptr::new(0), initial, max, Ptr::new(0));
+            assert!(bad.is_null(), "{initial} {max}");
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        }
+        assert!(CloseHandle(&mut ctx, h));
+    });
+}
+
+/// ntdll/tests/rtl.c:3044-3052 (test_RtlInitializeCriticalSectionEx): a fresh section has
+/// LockCount -1, RecursionCount 0, LockSemaphore NULL and SpinCount 0 (one processor);
+/// kernel32/tests/sync.c:2996-3004: it can be entered, and DeleteCriticalSection leaves
+/// DebugInfo NULL. (rtl.c's DebugInfo == ~0 check after initializing is left out: winapi's
+/// sections have no debug info marker, which programs don't read.)
+#[test]
+fn delete_critical_section() {
+    let mut ctx = context();
+    let cs = 0x2000;
+    for i in 0..6 {
+        ctx.memory.write::<u32>(cs + 4 * i, 0x1111_1111);
+    }
+    assert!(InitializeCriticalSectionAndSpinCount(&mut ctx, cs, 4000));
+    assert_eq!(ctx.memory.read::<u32>(cs + 4), u32::MAX); // LockCount
+    assert_eq!(ctx.memory.read::<u32>(cs + 8), 0); // RecursionCount
+    assert_eq!(ctx.memory.read::<u32>(cs + 16), 0); // LockSemaphore
+    assert_eq!(ctx.memory.read::<u32>(cs + 20), 0); // SpinCount
+    assert!(TryEnterCriticalSection(&mut ctx, cs));
+    LeaveCriticalSection(&mut ctx, cs);
+    ctx.memory.write::<u32>(cs, 0x1111_1111);
+    DeleteCriticalSection(&mut ctx, cs);
+    assert_eq!(ctx.memory.read::<u32>(cs), 0); // DebugInfo
+}
+
+// ---- pointers: virtual.c test_IsBadReadPtr (1744-1773), test_IsBadWritePtr,
+// test_IsBadCodePtr
+
+/// NULL with a size of 0 isn't bad, with 1 is; 0xdeadbeef (past guest memory here) is bad; a
+/// stack variable isn't. (The checks on the guard page below the stack, 1768-1772, are left
+/// out: guest memory has no page protection; IsBad*Ptr check bounds only.)
+#[test]
+fn is_bad_ptr() {
+    let mut ctx = context();
+    let ptr = 0xdeadbeef;
+    let stackvar = crate::test_util::STACK - 16;
+    for f in [IsBadReadPtr, IsBadWritePtr] {
+        assert!(!f(&mut ctx, 0, 0));
+        assert!(f(&mut ctx, 0, 1));
+        assert!(!f(&mut ctx, ptr, 0));
+        assert!(f(&mut ctx, ptr, 1));
+        assert!(!f(&mut ctx, stackvar, 0));
+        assert!(!f(&mut ctx, stackvar, 1));
+    }
+    assert!(IsBadCodePtr(&mut ctx, 0));
+    assert!(IsBadCodePtr(&mut ctx, ptr));
+    assert!(!IsBadCodePtr(&mut ctx, stackvar));
+}
+
+// ---- fiber local storage: fiber.c test_FiberLocalStorage (572-701),
+// test_FiberLocalStorageCallback (705-739)
+
+#[test]
+fn fiber_local_storage_exports() {
+    in_own_process(
+        concat!(module_path!(), "::fiber_local_storage_exports"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            // A thread's FLS data exists once it has used FLS (fiber.c:441-449: RtlFlsGetValue
+            // before any is STATUS_INVALID_PARAMETER): this thread sets one first.
+            let first = FlsAlloc(&mut ctx, 0);
+            assert!(FlsSetValue(&mut ctx, first, 1));
+            // 576-580 freeing an unallocated index fails
+            set_last_error(0xdeadbeef);
+            assert!(!FlsFree(&mut ctx, 127));
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+            // 582-584 its value is NULL; 594-602 it can be set and read back, ERROR_SUCCESS
+            assert_eq!(FlsGetValue(&mut ctx, 127), 0);
+            assert!(FlsSetValue(&mut ctx, 127, 0x217));
+            set_last_error(0xdeadbeef);
+            assert_eq!(FlsGetValue(&mut ctx, 127), 0x217);
+            assert_eq!(last_error(), 0);
+            // 614-628 out of bounds: FlsFree fails; set/get fail with ERROR_INVALID_PARAMETER or
+            // work
+            set_last_error(0xdeadbeef);
+            assert!(!FlsFree(&mut ctx, 128));
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+            set_last_error(0xdeadbeef);
+            let ok = FlsSetValue(&mut ctx, 128, 0x217);
+            assert!(ok || last_error() == ERROR_INVALID_PARAMETER);
+            set_last_error(0xdeadbeef);
+            let v = FlsGetValue(&mut ctx, 128);
+            assert!(last_error() == ERROR_INVALID_PARAMETER || v == 0x217);
+            // 631-656 index 0
+            set_last_error(0xdeadbeef);
+            assert_eq!(FlsGetValue(&mut ctx, 0), 0);
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+            set_last_error(0xdeadbeef);
+            assert!(!FlsSetValue(&mut ctx, 0, 0xdeadbeef));
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+            set_last_error(0xdeadbeef);
+            assert_eq!(FlsGetValue(&mut ctx, 0), 0);
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+            // 658-672 a new index
+            let fls = FlsAlloc(&mut ctx, 0);
+            assert!(fls != u32::MAX && fls != 0);
+            assert_eq!(FlsGetValue(&mut ctx, fls), 0);
+            set_last_error(0xdeadbeef);
+            assert!(FlsSetValue(&mut ctx, fls, 0xdeadbeef));
+            assert_eq!(last_error(), 0xdeadbeef);
+            set_last_error(0xdeadbeef);
+            assert_eq!(FlsGetValue(&mut ctx, fls), 0xdeadbeef);
+            assert_eq!(last_error(), 0);
+            assert!(FlsFree(&mut ctx, fls));
+            // 674-686 after FlsFree: NULL, ERROR_SUCCESS; settable
+            set_last_error(0xdeadbeef);
+            assert_eq!(FlsGetValue(&mut ctx, fls), 0);
+            assert_eq!(last_error(), 0);
+            assert!(FlsSetValue(&mut ctx, fls, 0xdeadbabe));
+            assert_eq!(FlsGetValue(&mut ctx, fls), 0xdeadbabe);
+            // 688-699 the same index again, NULL or the old value
+            let fls2 = FlsAlloc(&mut ctx, 0);
+            assert_eq!(fls2, fls);
+            set_last_error(0xdeadbeef);
+            let v = FlsGetValue(&mut ctx, fls2);
+            assert!(v == 0 || v == 0xdeadbabe);
+            assert_eq!(last_error(), 0);
+            assert!(FlsFree(&mut ctx, fls2));
+
+            // test_FiberLocalStorageCallback (705-739): FlsFree calls the callback for a non-null
+            // value, not for NULL.
+            use crate::test_util::{CALLBACK_1, ON_CALLBACK};
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let seen = calls.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |_ctx, addr, args| {
+                    seen.borrow_mut().push((addr, args[0]));
+                }))
+            });
+            let fls = FlsAlloc(&mut ctx, CALLBACK_1);
+            assert!(fls != u32::MAX);
+            assert!(FlsSetValue(&mut ctx, fls, 0x1587));
+            assert_eq!(FlsGetValue(&mut ctx, fls), 0x1587);
+            assert!(FlsFree(&mut ctx, fls));
+            assert_eq!(*calls.borrow(), [(CALLBACK_1, 0x1587)]);
+            calls.borrow_mut().clear();
+            let fls = FlsAlloc(&mut ctx, CALLBACK_1);
+            assert!(FlsSetValue(&mut ctx, fls, 0));
+            assert!(FlsFree(&mut ctx, fls));
+            assert!(calls.borrow().is_empty());
+        },
+    );
+}
+
+// ---- locales: locale.c test_EnumSystemLocalesA (4495-4530), IsValidLocale (3180-3236),
+// test_ConvertDefaultLocale (4308-4390)
+
+#[test]
+fn system_locales() {
+    let mut ctx = context();
+    use crate::test_util::{CALLBACK_1, ON_CALLBACK};
+    let names = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = names.clone();
+    ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move |ctx, _addr, args| {
+            seen.borrow_mut().push(ctx.memory.read_str(args[0]));
+            ctx.cpu.regs.eax = 1; // TRUE: go on
+        }))
+    });
+    // 4506-4527: flags 0, LCID_INSTALLED, LCID_SUPPORTED: default sorts seen, no alternate
+    // ones (the callback parses each name as hex: SORTIDFROMLCID == SORT_DEFAULT).
+    for flags in [0, 1, 2] {
+        names.borrow_mut().clear();
+        assert!(EnumSystemLocalesA(&mut ctx, CALLBACK_1, flags));
+        let got = names.borrow().clone();
+        assert!(!got.is_empty(), "flags {flags}");
+        for n in got {
+            let lcid = u32::from_str_radix(&n, 16).unwrap();
+            assert_eq!((lcid >> 16) & 0xf, 0, "{n}: an alternate sort");
+        }
+    }
+    ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+    // 3188, 3219, 3227: LOCALE_NEUTRAL, LOCALE_SYSTEM_DEFAULT, LOCALE_USER_DEFAULT aren't valid;
+    // 4658: an enumerated locale (00000409) is.
+    assert!(!IsValidLocale(&mut ctx, 0, 0));
+    assert!(!IsValidLocale(&mut ctx, 0x800, 0));
+    assert!(!IsValidLocale(&mut ctx, 0x400, 0));
+    assert!(IsValidLocale(&mut ctx, 0x409, 2));
+    // 4327-4328, 4341-4342, 4378-4383: ConvertDefaultLocale
+    let user = GetUserDefaultLCID(&mut ctx);
+    for (src, want) in [
+        (0x409, 0x409),
+        (0x809, 0x809),
+        (0x09, 0x409),
+        (0x400, user),
+        (0, user),
+        (0xc00, user),
+        (0x1000, user),
+        (0x7f, 0x7f),
+    ] {
+        assert_eq!(ConvertDefaultLocale(&mut ctx, src), want, "{src:#x}");
+    }
+}
+
+// ---- memory status: heap.c test_GlobalMemoryStatus (3612-3690)
+
+#[test]
+fn global_memory_status() {
+    in_own_process(concat!(module_path!(), "::global_memory_status"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        // 3623-3626 dwLength 0: ERROR_INVALID_PARAMETER
+        ctx.memory.write::<u32>(BUF, 0);
+        set_last_error(0xdeadbeef);
+        assert!(!GlobalMemoryStatusEx(&mut ctx, BUF));
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        // 3627-3629 GlobalMemoryStatus leaves the last error
+        set_last_error(0xdeadbeef);
+        GlobalMemoryStatus(&mut ctx, 0x2000);
+        assert_eq!(last_error(), 0xdeadbeef);
+        ctx.memory.write::<u32>(BUF, 64);
+        assert!(GlobalMemoryStatusEx(&mut ctx, BUF));
+        GetSystemInfo(&mut ctx, 0x2800);
+        let ex = |i: u32| ctx.memory.read::<u64>(BUF + 8 + 8 * i);
+        let (load, total_phys, avail_phys) = (ctx.memory.read::<u32>(BUF + 4), ex(0), ex(1));
+        let (total_pf, avail_pf, total_v, avail_v) = (ex(2), ex(3), ex(4), ex(5));
+        // 3650, 3662: the load from the physical figures
+        assert_eq!(load as u64, (total_phys - avail_phys) / (total_phys / 100));
+        // 3655, 3667: the virtual range is GetSystemInfo's (HighestUserAddress -
+        // LowestUserAddress + 1); 3669: no extended virtual memory
+        let (lo, hi) = (
+            ctx.memory.read::<u32>(0x2808),
+            ctx.memory.read::<u32>(0x280c),
+        );
+        assert_eq!(total_v, (hi - lo) as u64 + 1);
+        assert!(avail_v <= total_v);
+        assert_eq!(ex(6), 0);
+        // 3671-3687 MEMORYSTATUS from the same figures (the test program isn't
+        // LARGE_ADDRESS_AWARE: the physical ones at most MAXLONG, "~(SIZE_T)0 >> 1")
+        let m = |i: u32| ctx.memory.read::<u32>(0x2000 + 4 * i);
+        assert_eq!(m(0), 32);
+        assert_eq!(m(1), load);
+        assert_eq!(m(2) as u64, total_phys.min(0x7fff_ffff));
+        assert_eq!(m(3) as u64, avail_phys.min(0x7fff_ffff));
+        // (heap.c:3679-3682 wants min(~0, total) under todo_wine_if(total > 0xfff7ffff): Wine
+        // keeps the total page file at most 0xfff7ffff, kernel32/heap.c GlobalMemoryStatus.)
+        assert_eq!(m(4) as u64, total_pf.min(0xfff7_ffff));
+        let _ = avail_pf; // (IS_WITHIN_RANGE of the free page file: heap.c:3684)
+        assert_eq!(m(6) as u64, total_v);
+        assert_eq!(m(7) as u64, avail_v);
+    });
+}
+
+// ---- debugger.c test_unhandled_exception_filter (2449-2515), without a debug port
+
+#[test]
+fn unhandled_exception_filter() {
+    in_own_process(
+        concat!(module_path!(), "::unhandled_exception_filter"),
+        || {
+            use crate::test_util::{CALLBACK_1, ON_CALLBACK};
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = calls.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, _addr, _args| {
+                    seen.set(seen.get() + 1);
+                    ctx.cpu.regs.eax = 0; // test_unhandled_exception_filter_topfilter: CONTINUE_SEARCH
+                }))
+            });
+            // EXCEPTION_RECORD { .ExceptionCode = 0xbeef } and EXCEPTION_POINTERS
+            let (rec, ep) = (0x2000, 0x2100);
+            for i in 0..20 {
+                ctx.memory.write::<u32>(rec + 4 * i, 0);
+            }
+            ctx.memory.write::<u32>(rec, 0xbeef);
+            ctx.memory.write::<u32>(ep, rec);
+            ctx.memory.write::<u32>(ep + 4, 0);
+            // 2486-2498: the top filter is called; EXCEPTION_EXECUTE_HANDLER
+            let old = SetUnhandledExceptionFilter(&mut ctx, CALLBACK_1);
+            assert_eq!(UnhandledExceptionFilter(&mut ctx, Ptr::new(ep)), 1);
+            assert_eq!(calls.get(), 1);
+            // 2500: SetUnhandledExceptionFilter returns the filter it replaces
+            assert_eq!(SetUnhandledExceptionFilter(&mut ctx, 0), CALLBACK_1);
+            // 2502-2507: a nested call: not called, EXCEPTION_CONTINUE_SEARCH
+            calls.set(0);
+            ctx.memory.write::<u32>(rec + 4, 0x10);
+            assert_eq!(UnhandledExceptionFilter(&mut ctx, Ptr::new(ep)), 0);
+            assert_eq!(calls.get(), 0);
+            ctx.memory.write::<u32>(rec + 4, 0);
+            // 2509-2512: no filter: EXCEPTION_EXECUTE_HANDLER
+            assert_eq!(UnhandledExceptionFilter(&mut ctx, Ptr::new(ep)), 1);
+            assert_eq!(calls.get(), 0);
+            assert_eq!(SetUnhandledExceptionFilter(&mut ctx, old), 0);
+            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+        },
+    );
+}
+
+// ---- debugger.c test_OutputDebugString (2422-2440)
+
+#[test]
+fn output_debug_string() {
+    let mut ctx = context();
+    put_a(&mut ctx, 0x2000, b"test\0");
+    set_last_error(0xdeadbeef);
+    OutputDebugStringA(&mut ctx, Ptr::new(0x2000));
+    assert_eq!(last_error(), 0xdeadbeef);
+    set_last_error(0xdeadbeef);
+    OutputDebugStringW(&mut ctx, Ptr::new(0));
+    assert_eq!(last_error(), 0xdeadbeef);
+}

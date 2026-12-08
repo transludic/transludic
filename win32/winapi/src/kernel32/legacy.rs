@@ -307,12 +307,25 @@ pub fn GetStringTypeExA(
     super::GetStringTypeA(ctx, Locale, dwInfoType, lpSrcStr, cchSrc, lpCharType)
 }
 
-/// ConvertDefaultLocale: the neutral and default locales are US English.
+/// ConvertDefaultLocale. Wine: dlls/kernelbase/locale.c ConvertDefaultLocale
+/// (NlsValidateLocale): LOCALE_NEUTRAL, LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT,
+/// LOCALE_CUSTOM_DEFAULT and LOCALE_CUSTOM_UNSPECIFIED are the user's (system's) default
+/// locale, US English here, as is English with SUBLANG_NEUTRAL (locale.c 4342); other
+/// locales are returned as they are (Wine maps every neutral language to its default
+/// sublanguage from locale.nls, which winapi doesn't carry).
 #[win32_derive::dllexport]
 pub fn ConvertDefaultLocale(_ctx: &mut Context, Locale: u32) -> u32 {
     match Locale {
-        0 | 0x400 | 0x800 => 0x409,
-        l => l,
+        0 | 0x400 | 0x800 | 0xc00 | 0x1000 | 0x09 => 0x409,
+        l => {
+            if l & 0xfc00 == 0 {
+                crate::faked::faked!(
+                    "kernel32",
+                    "ConvertDefaultLocale: a neutral language other than English isn't mapped to its default sublanguage"
+                );
+            }
+            l
+        }
     }
 }
 

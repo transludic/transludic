@@ -195,10 +195,47 @@ pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>
     true
 }
 
+/// The top-level exception filter SetUnhandledExceptionFilter installed (0: none).
+pub static TOP_FILTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// UnhandledExceptionFilter. Wine: dlls/kernelbase/debug.c UnhandledExceptionFilter, for a
+/// process without a debugger (no debug port, never BeingDebugged here): CONTROL_C_EXIT ends
+/// the process; otherwise the top-level filter runs unless the record has
+/// EXCEPTION_NESTED_CALL, and its answer stands unless it is EXCEPTION_CONTINUE_SEARCH; then
+/// no debugger starts, and the answer is EXCEPTION_EXECUTE_HANDLER (EXCEPTION_CONTINUE_SEARCH
+/// for a nested call). (Wine's first step, making a write-faulted resource page writable
+/// (check_resource_write), has no counterpart: guest memory has no page protection.)
 #[win32_derive::dllexport]
-pub fn UnhandledExceptionFilter(_ctx: &mut Context, _ExceptionInfo: Ptr<()>) -> i32 {
-    // "The process is being debugged, so the exception should be passed (as second chance) to the application's debugger."
-    0 // EXCEPTION_CONTINUE_SEARCH
+pub fn UnhandledExceptionFilter(ctx: &mut Context, ExceptionInfo: Ptr<()>) -> i32 {
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
+    const EXCEPTION_NESTED_CALL: u32 = 0x10;
+    const CONTROL_C_EXIT: u32 = 0xc000_013a;
+    let rec = Ptr::<u32>::new(ExceptionInfo.addr).read(&ctx.memory);
+    let code = rec.and_then(|r| Ptr::<u32>::new(r).read(&ctx.memory));
+    let flags = rec.and_then(|r| Ptr::<u32>::new(r.wrapping_add(4)).read(&ctx.memory));
+    let (Some(code), Some(flags)) = (code, flags) else {
+        crate::guest::bad_pointer("UnhandledExceptionFilter", ExceptionInfo.addr);
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
+    if code == CONTROL_C_EXIT {
+        let me = super::GetCurrentProcess(ctx);
+        super::TerminateProcess(ctx, me, 1);
+    }
+    let nested = flags & EXCEPTION_NESTED_CALL != 0;
+    let filter = TOP_FILTER.load(std::sync::atomic::Ordering::Acquire);
+    if filter != 0 && !nested {
+        let f = ctx.indirect32(filter);
+        let ret = ctx.call_guest(f, &[ExceptionInfo.addr]) as i32;
+        if ret != EXCEPTION_CONTINUE_SEARCH {
+            return ret;
+        }
+    }
+    if nested {
+        EXCEPTION_CONTINUE_SEARCH
+    } else {
+        EXCEPTION_EXECUTE_HANDLER
+    }
 }
 
 /// Windows' allocation granularity: VirtualAlloc hands out whole 64 KiB units. Allocators rely
@@ -434,6 +471,11 @@ mod tests {
 
 #[win32_derive::dllexport]
 pub fn OutputDebugStringA(ctx: &mut Context, lpOutputString: Ptr<u8>) {
+    // Wine: dlls/kernelbase/debug.c OutputDebugStringA: NULL is an empty string; the last
+    // error is left alone (debugger.c:2428-2436). No debugger listens: it is logged.
+    if lpOutputString.addr == 0 {
+        return;
+    }
     log::debug!(
         "OutputDebugString: {}",
         ctx.memory.read_str(lpOutputString.addr).trim_end()
@@ -442,6 +484,10 @@ pub fn OutputDebugStringA(ctx: &mut Context, lpOutputString: Ptr<u8>) {
 
 #[win32_derive::dllexport]
 pub fn OutputDebugStringW(ctx: &mut Context, lpOutputString: Ptr<u16>) {
+    // Wine: dlls/kernelbase/debug.c OutputDebugStringW: NULL is accepted (debugger.c:2438-2440).
+    if lpOutputString.addr == 0 {
+        return;
+    }
     let text = ctx.memory.read_wstr(lpOutputString.addr).to_string_lossy();
     log::debug!("OutputDebugString: {}", text.trim_end());
 }

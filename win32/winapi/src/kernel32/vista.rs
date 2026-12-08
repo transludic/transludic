@@ -173,22 +173,59 @@ pub fn GetProcessId(_ctx: &mut Context, Process: u32) -> u32 {
     1
 }
 
+/// The memory figures GlobalMemoryStatusEx reports: (dwMemoryLoad, TotalPhys, AvailPhys,
+/// TotalPageFile, AvailPageFile, TotalVirtual, AvailVirtual). Wine: dlls/kernelbase/memory.c
+/// GlobalMemoryStatusEx computes them from the system's page counts; here "physical memory"
+/// is twice the guest memory with half of it free, the page file twice that (made-up sizes,
+/// counted as faked), the virtual range GetSystemInfo's (0x10000..=0x7ffeffff) and the load
+/// Wine's formula.
+pub(crate) fn memory_status() -> (u32, [u64; 6]) {
+    crate::faked::faked!(
+        "kernel32",
+        "GlobalMemoryStatus(Ex): physical and page-file sizes are made up from the guest memory size"
+    );
+    let total = runtime::guest_size() as u64; // (at most 4 GB: no overflow below)
+    let (total_phys, avail_phys) = (total.wrapping_mul(2), total);
+    let total_virtual = 0x7ffe_0000u64; // HighestUserAddress - LowestUserAddress + 1
+    let load = total_phys
+        .wrapping_sub(avail_phys)
+        .checked_div(total_phys.checked_div(100).unwrap_or(0))
+        .unwrap_or(0) as u32;
+    (
+        load,
+        [
+            total_phys,
+            avail_phys,
+            total.wrapping_mul(4),
+            total.wrapping_mul(3),
+            total_virtual,
+            0x6000_0000,
+        ],
+    )
+}
+
+/// GlobalMemoryStatusEx. Wine: dlls/kernelbase/memory.c GlobalMemoryStatusEx: a dwLength
+/// other than sizeof(MEMORYSTATUSEX) (64) is ERROR_INVALID_PARAMETER.
 #[win32_derive::dllexport]
 pub fn GlobalMemoryStatusEx(ctx: &mut Context, lpBuffer: u32) -> bool {
-    // MEMORYSTATUSEX: dwLength, dwMemoryLoad, then 7 u64s.
-    let total = runtime::guest_size() as u64;
-    let vals: [u64; 7] = [
-        2 * total, // ullTotalPhys
-        total,     // ullAvailPhys
-        4 * total, // ullTotalPageFile
-        3 * total, // ullAvailPageFile
-        0x7ffe_0000,
-        0x6000_0000,
-        0,
-    ];
-    ctx.memory.write::<u32>(lpBuffer + 4, 10);
-    for (i, v) in vals.iter().enumerate() {
-        ctx.memory.write::<u64>(lpBuffer + 8 + 8 * i as u32, *v);
+    let Some(len) = Ptr::<u32>::new(lpBuffer).read(&ctx.memory) else {
+        crate::guest::bad_pointer("GlobalMemoryStatusEx", lpBuffer);
+        return false;
+    };
+    if len != 64 {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let (load, vals) = memory_status();
+    let mut out = Vec::with_capacity(64);
+    out.extend(64u32.to_le_bytes());
+    out.extend(load.to_le_bytes());
+    for v in vals.iter().chain(&[0u64]) {
+        out.extend(v.to_le_bytes()); // ..., ullAvailExtendedVirtual 0
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &out) {
+        crate::guest::bad_pointer("GlobalMemoryStatusEx", lpBuffer);
+        return false;
     }
     true
 }

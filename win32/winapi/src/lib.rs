@@ -701,6 +701,9 @@ pub(crate) mod test_util {
     /// A stdcall callback of four arguments (LPDSENUMCALLBACK...): ON_CALLBACK gets them in the
     /// first four slots, the fifth is whatever is above them on the stack.
     pub const CALLBACK_4: u32 = 0x1300;
+    /// A stdcall callback of one argument (PFLS_CALLBACK_FUNCTION, LOCALE_ENUMPROCA...): ON_CALLBACK
+    /// gets it in the first slot.
+    pub const CALLBACK_1: u32 = 0x1400;
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
@@ -729,11 +732,15 @@ pub(crate) mod test_util {
     fn callback_4(ctx: &mut Context) -> Cont {
         callback_n(ctx, CALLBACK_4, 4)
     }
-    static BLOCKS: [(u32, ContFn); 4] = [
+    fn callback_1(ctx: &mut Context) -> Cont {
+        callback_n(ctx, CALLBACK_1, 1)
+    }
+    static BLOCKS: [(u32, ContFn); 5] = [
         (RET, ret),
         (CALLBACK_A, callback_a),
         (CALLBACK_B, callback_b),
         (CALLBACK_4, callback_4),
+        (CALLBACK_1, callback_1),
     ];
 
     pub fn context() -> Context {
