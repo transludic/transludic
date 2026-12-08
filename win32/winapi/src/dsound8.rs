@@ -66,8 +66,12 @@ fn buffer_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
             dsound::IDirectSoundBuffer::AddRef(ctx, this);
             this
         }
-        0x279a_fa86 => IDirectSound3DBuffer::of_buffer(ctx, this),
-        0x279a_fa84 => IDirectSound3DListener::new(ctx, this),
+        // The 3D interfaces as dsound.rs's buffer QueryInterface answers them (Wine buffer.c:920-933:
+        // a CTRL3D secondary's IDirectSound3DBuffer; IDirectSound3DListener only on the primary,
+        // never on a secondary buffer).
+        0x279a_fa86 | 0x279a_fa84 => {
+            return dsound::IDirectSoundBuffer::QueryInterface(ctx, this, riid, ppv);
+        }
         0xb021_0783 => {
             crate::faked::qi_stub_object("dsound", "IDirectSoundBuffer", "IID_IDirectSoundNotify");
             IDirectSoundNotify::new(ctx)

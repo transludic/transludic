@@ -950,5 +950,17 @@ fn ds3d_reference_counts() {
         assert_eq!(L3::QueryInterface(&mut ctx, l3, riid, out), 0x8000_4002);
         assert_eq!(ctx.memory.read::<u32>(out), 0);
         assert_eq!(L3::Release(&mut ctx, l3), 0, "ds3d.c:1227");
+        // A secondary buffer (through IDirectSoundBuffer8) has no listener (Wine buffer.c:930),
+        // and asking doesn't make it the listener's buffer.
+        let second = 0x7000_0041;
+        lock().buffers.insert(second, buffer(64, 1, 16));
+        iid(&mut ctx, "IID_IDirectSound3DListener");
+        assert_eq!(
+            crate::dsound8::IDirectSoundBuffer8::QueryInterface(&mut ctx, second, riid, out),
+            0x8000_4002
+        );
+        iid(&mut ctx, "IID_IDirectSoundBuffer");
+        assert_eq!(L3::QueryInterface(&mut ctx, l3, riid, out), DS_OK);
+        assert_eq!(ctx.memory.read::<u32>(out), primary, "still the primary's");
     });
 }
