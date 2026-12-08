@@ -775,11 +775,26 @@ pub fn glUnlockArraysEXT(_ctx: &mut Context) {}
 
 // ---- Textures.
 
+const GL_INVALID_ENUM: u32 = 0x0500;
+
+/// The unit `texture` names (GL_TEXTURE0 + i), or None outside the units there are.
+fn valid_unit(texture: u32) -> Option<usize> {
+    let i = texture.wrapping_sub(0x84C0) as usize;
+    (i < UNITS).then_some(i)
+}
+// A unit outside GL_TEXTURE0..GL_TEXTURE0 + units is GL_INVALID_ENUM and changes nothing (ARB_multitexture;
+// Mesa: main/texstate.c active_texture, _mesa_ClientActiveTexture).
 pub fn glActiveTextureARB(_ctx: &mut Context, texture: u32) {
-    w(|f| f.st.active = unit_of(texture))
+    w(|f| match valid_unit(texture) {
+        Some(i) => f.st.active = i,
+        None => f.set_error(GL_INVALID_ENUM),
+    })
 }
 pub fn glClientActiveTextureARB(_ctx: &mut Context, texture: u32) {
-    w(|f| f.st.client_active = unit_of(texture))
+    w(|f| match valid_unit(texture) {
+        Some(i) => f.st.client_active = i,
+        None => f.set_error(GL_INVALID_ENUM),
+    })
 }
 pub fn glGenTextures(ctx: &mut Context, n: u32, textures: u32) {
     let names = with(|f| f.gen_names(n as usize)).unwrap_or_default();
@@ -1317,4 +1332,80 @@ pub fn swap_buffers(ctx: &mut Context) {
     #[cfg(not(target_family = "wasm"))]
     crate::webgpu::native::show(ctx);
     let _ = ctx;
+}
+
+/// ARB_multitexture's and EXT_compiled_vertex_array's entry points against their specs and Mesa.
+#[cfg(test)]
+mod multitexture_tests {
+    use super::*;
+
+    const GL_TEXTURE0: u32 = 0x84C0;
+
+    /// The front end is one global: tests that use it run one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn setup() -> (std::sync::MutexGuard<'static, ()>, Context) {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = crate::test_util::context();
+        super::super::create(64, 64);
+        // A clean slate: unit 0 active, no pending error.
+        with(|f| {
+            f.st.active = 0;
+            f.st.client_active = 0;
+            f.error = 0;
+        });
+        (guard, ctx)
+    }
+
+    #[test]
+    fn active_texture_selects_and_rejects() {
+        let (_g, mut ctx) = setup();
+        glActiveTextureARB(&mut ctx, GL_TEXTURE0 + 2);
+        assert_eq!(with(|f| f.st.active), Some(2));
+        assert_eq!(glGetError(&mut ctx), 0);
+        // One past the last unit: INVALID_ENUM, the active unit unchanged (Mesa active_texture).
+        glActiveTextureARB(&mut ctx, GL_TEXTURE0 + UNITS as u32);
+        assert_eq!(with(|f| f.st.active), Some(2));
+        assert_eq!(glGetError(&mut ctx), GL_INVALID_ENUM);
+        assert_eq!(glGetError(&mut ctx), 0, "glGetError clears the flag");
+        glActiveTextureARB(&mut ctx, 0);
+        assert_eq!(glGetError(&mut ctx), GL_INVALID_ENUM);
+        // The range accepted is what GL_MAX_TEXTURE_UNITS_ARB reports.
+        assert_eq!(with(|f| get(f, 0x84E2)).flatten(), Some(vec![UNITS as f32]));
+    }
+
+    #[test]
+    fn client_active_texture_selects_and_rejects() {
+        let (_g, mut ctx) = setup();
+        glClientActiveTextureARB(&mut ctx, GL_TEXTURE0 + 1);
+        assert_eq!(with(|f| f.st.client_active), Some(1));
+        glClientActiveTextureARB(&mut ctx, GL_TEXTURE0 + 99);
+        assert_eq!(with(|f| f.st.client_active), Some(1));
+        assert_eq!(glGetError(&mut ctx), GL_INVALID_ENUM);
+    }
+
+    #[test]
+    fn multitexcoord_sets_its_unit_only() {
+        let (_g, mut ctx) = setup();
+        let before = with(|f| f.st.units[0].texcoord).unwrap();
+        // (s, t) with r = 0 and q = 1 (GL 1.3 spec 2.7), on the unit named, whichever is active.
+        glMultiTexCoord2fARB(&mut ctx, GL_TEXTURE0 + 1, 0.25, 0.75);
+        assert_eq!(
+            with(|f| f.st.units[1].texcoord),
+            Some([0.25, 0.75, 0.0, 1.0])
+        );
+        assert_eq!(with(|f| f.st.units[0].texcoord), Some(before));
+        assert_eq!(glGetError(&mut ctx), 0);
+    }
+
+    #[test]
+    fn lock_arrays_is_a_hint() {
+        let (_g, mut ctx) = setup();
+        glActiveTextureARB(&mut ctx, GL_TEXTURE0 + 1);
+        glLockArraysEXT(&mut ctx, 0, 16);
+        glUnlockArraysEXT(&mut ctx);
+        // No error and no state change (EXT_compiled_vertex_array; Mesa main/varray.c).
+        assert_eq!(glGetError(&mut ctx), 0);
+        assert_eq!(with(|f| f.st.active), Some(1));
+    }
 }
