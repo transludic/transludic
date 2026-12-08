@@ -122,6 +122,8 @@ pub const CLASSES: &[&str] = &[
     "CLSID_DirectSound",
     "CLSID_DirectSound8",
     "CLSID_DxDiagProvider",
+    "CLSID_DirectPlay",
+    "CLSID_DirectPlayLobby",
 ];
 
 const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
@@ -136,18 +138,29 @@ pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
     ("CLSID_DirectSound", CLSID_DIRECTSOUND, "dsound"),
     ("CLSID_DirectSound8", CLSID_DIRECTSOUND8, "dsound"),
     ("CLSID_DxDiagProvider", CLSID_DXDIAGPROVIDER, "dxdiagn"),
+    (
+        "CLSID_DirectPlay",
+        crate::dplayx::CLSID_DIRECTPLAY,
+        "dplayx",
+    ),
+    (
+        "CLSID_DirectPlayLobby",
+        crate::dplayx::CLSID_DIRECTPLAYLOBBY,
+        "dplayx",
+    ),
 ];
 
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
-/// starts the same) and the DxDiag provider (dxdiagn.rs). Others, such as the A3D and EAX drivers that audio libraries probe for,
-/// are reported as not registered.
+/// starts the same), the DxDiag provider (dxdiagn.rs) and DirectPlay and its lobby (dplayx.rs).
+/// Others, such as the A3D and EAX drivers that audio libraries probe for, are reported as not
+/// registered.
 // Wine: dlls/combase/combase.c CoCreateInstance (CoCreateInstanceEx: REGDB_E_CLASSNOTREG for a class
 // without a registered server)
 #[win32_derive::dllexport]
 pub fn CoCreateInstance(
     ctx: &mut Context,
     rclsid: u32,
-    _pUnkOuter: u32,
+    pUnkOuter: u32,
     _dwClsContext: u32,
     riid: u32,
     ppv: u32,
@@ -171,6 +184,18 @@ pub fn CoCreateInstance(
                 return hr;
             }
         },
+        // Wine: dlls/dplayx/dpclassfactory.c IClassFactoryImpl_CreateInstance -> dplay_create,
+        // dplobby_create
+        crate::dplayx::CLSID_DIRECTPLAY | crate::dplayx::CLSID_DIRECTPLAYLOBBY => {
+            let lobby = clsid == crate::dplayx::CLSID_DIRECTPLAYLOBBY;
+            match crate::dplayx::create_instance(ctx, lobby, pUnkOuter, riid) {
+                Ok(obj) => obj,
+                Err(hr) => {
+                    ctx.memory.write::<u32>(ppv, 0);
+                    return hr;
+                }
+            }
+        }
         _ => {
             log::info!("CoCreateInstance: class {clsid:032x} not available");
             // A class Windows has (iids.rs) is a faked feature; others (A3D, EAX drivers
@@ -306,6 +331,17 @@ mod tests {
                         "dxdiagn" => &[
                             crate::dxdiagn::IDxDiagProvider::EXPORTS,
                             crate::dxdiagn::IDxDiagContainer::EXPORTS,
+                        ],
+                        "dplayx" => &[
+                            crate::dplayx::IDirectPlay::EXPORTS,
+                            crate::dplayx::IDirectPlay2A::EXPORTS,
+                            crate::dplayx::IDirectPlay2::EXPORTS,
+                            crate::dplayx::IDirectPlay3A::EXPORTS,
+                            crate::dplayx::IDirectPlay3::EXPORTS,
+                            crate::dplayx::IDirectPlay4A::EXPORTS,
+                            crate::dplayx::IDirectPlay4::EXPORTS,
+                            crate::dplayx::IDirectPlayLobby3::EXPORTS,
+                            crate::dplayx::IDirectPlayLobby3A::EXPORTS,
                         ],
                         _ => panic!("{dll}: add its interfaces to this test"),
                     }

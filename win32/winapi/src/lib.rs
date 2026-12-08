@@ -51,6 +51,7 @@ pub mod ddraw;
 pub mod dinput;
 pub mod dinput8;
 mod dllexport;
+pub mod dplayx;
 pub mod dsound;
 pub mod dsound8;
 pub mod dsound_propset;
@@ -226,6 +227,18 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ),
     // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
     ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
+    // DirectPlay's and DirectPlayLobby's COM methods and class objects (dplayx.rs), last, so no
+    // program's builtins renumber.
+    ("dplayx", dplayx::IDirectPlay::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay2A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay2::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay3A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay3::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay4A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay4::EXPORTS),
+    ("dplayx", dplayx::IDirectPlayLobby3::EXPORTS),
+    ("dplayx", dplayx::IDirectPlayLobby3A::EXPORTS),
+    ("dplayx", dplayx::IClassFactory::EXPORTS),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
