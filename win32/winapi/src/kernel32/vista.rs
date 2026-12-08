@@ -1079,6 +1079,10 @@ mod temp_tests {
                 !root.join("TEMP").join("winABCD.tmp").exists(),
                 "only named"
             );
+            // ... so deleting it fails with ERROR_FILE_NOT_FOUND (path.c checks this).
+            set_last_error(0xdead_beef);
+            assert!(!kernel32::DeleteFileA(&mut ctx, Ptr::new(0x3000)));
+            assert_eq!(kernel32::last_error(), 2);
 
             let n = GetTempFileNameA(&mut ctx, dir, 0, 0, 0x3000);
             assert!(n != 0 && n <= 0xffff);
