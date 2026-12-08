@@ -440,6 +440,7 @@ pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
     s.strings[i]
 }
 
+// Mesa: main/get.c _mesa_GetIntegerv (masks, stencil, front face, line width, hints as set)
 #[win32_derive::dllexport]
 pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
     if crate::gl::active() {
@@ -451,6 +452,13 @@ pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
         let v = crate::opengl32_core::shared::get_integers(pname).unwrap_or(vec![0]);
         for (i, x) in v.iter().enumerate() {
             ctx.memory.write::<i32>(params + 4 * i as u32, *x);
+        }
+        return;
+    }
+    if let Some(v) = front::get(pname) {
+        for (i, x) in v.iter().enumerate() {
+            let a = params.wrapping_add((i as u32).wrapping_mul(4));
+            ctx.memory.write::<i32>(a, x.round() as i32);
         }
         return;
     }
@@ -478,6 +486,12 @@ fn get_values(
     const GL_MODELVIEW_MATRIX: u32 = 0x0ba6;
     const GL_PROJECTION_MATRIX: u32 = 0x0ba7;
     const GL_TEXTURE_MATRIX: u32 = 0x0ba8;
+    if let Some(v) = front::get(pname) {
+        for (i, x) in v.into_iter().enumerate() {
+            write(ctx, params.wrapping_add((i as u32).wrapping_mul(size)), x);
+        }
+        return;
+    }
     let n = match pname {
         GL_MODELVIEW_MATRIX | GL_PROJECTION_MATRIX | GL_TEXTURE_MATRIX => 16,
         _ => {
@@ -522,6 +536,7 @@ pub fn glGetDoublev(ctx: &mut Context, pname: u32, params: u32) {
     });
 }
 
+// Mesa: main/get.c _mesa_GetBooleanv (any nonzero value is GL_TRUE)
 #[win32_derive::dllexport]
 pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
     if crate::gl::active() {
@@ -537,7 +552,7 @@ pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
         return;
     }
     get_values(ctx, pname, params, 1, |ctx, a, v| {
-        ctx.memory.write::<u8>(a, v as u8)
+        ctx.memory.write::<u8>(a, (v != 0.) as u8)
     });
 }
 
@@ -568,6 +583,7 @@ pub fn glGetError(_ctx: &mut Context) -> u32 {
     0
 }
 
+// Mesa: main/enable.c _mesa_IsEnabled
 #[win32_derive::dllexport]
 pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
     if crate::gl::active() {
@@ -578,7 +594,7 @@ pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
         return crate::opengl32_core::shared::is_enabled(cap);
     }
 
-    0
+    front::is_enabled(cap) as u32
 }
 
 #[win32_derive::dllexport]
@@ -1130,6 +1146,7 @@ pub fn glTexGenfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     );
 }
 
+// Mesa: main/stencil.c _mesa_ClearStencil
 #[win32_derive::dllexport]
 pub fn glClearStencil(_ctx: &mut Context, a0: i32) {
     if crate::gl::active() {
@@ -1140,6 +1157,8 @@ pub fn glClearStencil(_ctx: &mut Context, a0: i32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::clear_stencil(a0);
     }
+
+    front::clear_stencil(a0);
 }
 
 #[win32_derive::dllexport]
@@ -1240,6 +1259,7 @@ pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {
     );
 }
 
+// Mesa: main/blend.c _mesa_ColorMask
 #[win32_derive::dllexport]
 pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     if crate::gl::active() {
@@ -1250,6 +1270,8 @@ pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::color_mask([a0 != 0, a1 != 0, a2 != 0, a3 != 0]);
     }
+
+    front::color_mask([a0 != 0, a1 != 0, a2 != 0, a3 != 0]);
 }
 
 #[win32_derive::dllexport]
@@ -1266,6 +1288,7 @@ pub fn glShadeModel(_ctx: &mut Context, a0: u32) {
     );
 }
 
+// Mesa: main/polygon.c _mesa_FrontFace
 #[win32_derive::dllexport]
 pub fn glFrontFace(_ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1276,8 +1299,11 @@ pub fn glFrontFace(_ctx: &mut Context, a0: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::front_face(a0);
     }
+
+    front::front_face(a0);
 }
 
+// Mesa: main/hint.c _mesa_Hint (stores the mode; drawing ignores it)
 #[win32_derive::dllexport]
 pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {
     if crate::gl::active() {
@@ -1285,7 +1311,9 @@ pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {
         crate::gl::exports::glHint(_ctx, a0 as _, a1 as _);
         return;
     }
-    // GL 1.x front: nothing to do. A hint may be ignored (GL 1.1 spec 5.6; Mesa: main/hint.c only stores it).
+    // GL 1.x front: hints don't change drawing (GL 1.5 5.6 lets an implementation ignore
+    // them); the mode is kept for glGet.
+    front::hint(a0, a1);
 }
 
 #[win32_derive::dllexport]
@@ -1437,6 +1465,7 @@ pub fn glFogiv(ctx: &mut Context, a0: u32, a1: u32) {
     front::fog(a0, &v);
 }
 
+// Mesa: main/lines.c _mesa_LineWidth (width <= 0: GL_INVALID_VALUE, unchanged)
 #[win32_derive::dllexport]
 pub fn glLineWidth(_ctx: &mut Context, a0: f32) {
     if crate::gl::active() {
@@ -1447,6 +1476,8 @@ pub fn glLineWidth(_ctx: &mut Context, a0: f32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::line_width(a0);
     }
+
+    front::line_width(a0);
 }
 
 #[win32_derive::dllexport]
@@ -1521,6 +1552,7 @@ pub fn glPopClientAttrib(_ctx: &mut Context) {
     );
 }
 
+// Mesa: main/stencil.c _mesa_StencilFunc (both faces)
 #[win32_derive::dllexport]
 pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
     if crate::gl::active() {
@@ -1531,8 +1563,11 @@ pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_func(a0, a1, a2);
     }
+
+    front::stencil_func(a0, a1, a2);
 }
 
+// Mesa: main/stencil.c _mesa_StencilOp (both faces)
 #[win32_derive::dllexport]
 pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if crate::gl::active() {
@@ -1543,8 +1578,11 @@ pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_op(a0, a1, a2);
     }
+
+    front::stencil_op(a0, a1, a2);
 }
 
+// Mesa: main/stencil.c _mesa_StencilMask (both faces)
 #[win32_derive::dllexport]
 pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1555,6 +1593,8 @@ pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_mask(a0);
     }
+
+    front::stencil_mask(a0);
 }
 
 #[win32_derive::dllexport]
@@ -1817,24 +1857,6 @@ pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {
 }
 
 // Without the x64 feature these are stubs (see front.rs's versions).
-#[cfg(not(feature = "x64"))]
-#[win32_derive::dllexport]
-pub fn glTexParameterf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexParameterf(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    if crate::opengl32_core::active() {
-        return crate::opengl32_core::shared::tex_parameter(
-            None,
-            a0,
-            a1,
-            crate::opengl32_core::shared::TexParam::F(a2),
-        );
-    }
-}
-
 #[cfg(not(feature = "x64"))]
 #[win32_derive::dllexport]
 pub fn glTranslatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
