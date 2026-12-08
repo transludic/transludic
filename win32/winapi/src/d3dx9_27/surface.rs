@@ -219,7 +219,7 @@ fn load_surface_from_memory(
     let aligned = aligned_rect(rect, desc.width, desc.height, &dd);
     if desc.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0 {
         // Wine locks a copy (lock_surface's temporary surface) and UpdateSurface()s it in; here
-        // the render target's guest copy is written, which GL may not take up (issue 324).
+        // the render target's guest copy is written, which GL may not take up (issue 330).
         faked!(
             "d3dx9",
             "D3DXLoadSurfaceFromMemory into a render target or depth surface: only its guest copy is written"
