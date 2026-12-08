@@ -99,8 +99,8 @@ fn logfont_w(fields: [i32; 5], bytes: [u8; 8], name: &[u16]) -> LogFontW {
 }
 
 fn put(dst: &mut [u8], at: usize, src: &[u8]) {
-    if let Some(d) = dst.get_mut(at..at.saturating_add(src.len())) {
-        d.copy_from_slice(src);
+    for (d, s) in dst.iter_mut().skip(at).zip(src) {
+        *d = *s;
     }
 }
 
@@ -225,54 +225,31 @@ pub(crate) fn stock_font(state: &mut State, i: u32) -> HGDIOBJ {
 
 // --- a DC's font -----------------------------------------------------------------------------
 
-/// A DC's font realised: a face of ours, or, when its file can't be read, nominal metrics (8x16
-/// cells) that draw nothing (faked!), as before fonts existed.
+/// A DC's font realised, and the face name GetTextFace reports. (Without the face's file its
+/// metrics still hold, every character is the average width, and nothing is drawn: font.rs
+/// font_file, faked!.)
 #[derive(Clone)]
 pub(crate) enum DcFont {
     Real(Arc<Realized>, String),
-    Nominal(TextMetric, String),
 }
 
 impl DcFont {
     fn tm(&self) -> &TextMetric {
         match self {
             DcFont::Real(r, _) => &r.tm,
-            DcFont::Nominal(tm, _) => tm,
         }
     }
 
     fn name(&self) -> &str {
         match self {
-            DcFont::Real(_, n) | DcFont::Nominal(_, n) => n,
+            DcFont::Real(_, n) => n,
         }
     }
 
     fn advances(&self, text: &[u32]) -> Vec<i32> {
         match self {
             DcFont::Real(r, _) => r.advances(text),
-            DcFont::Nominal(tm, _) => vec![tm.ave_char_width; text.len()],
         }
-    }
-}
-
-fn nominal_tm() -> TextMetric {
-    TextMetric {
-        height: 16,
-        ascent: 13,
-        descent: 3,
-        internal_leading: 0,
-        external_leading: 0,
-        ave_char_width: 8,
-        max_char_width: 8,
-        weight: font::FW_NORMAL as i32,
-        digitized_aspect_x: 96,
-        digitized_aspect_y: 96,
-        first_char: 0x20,
-        last_char: 0xff,
-        default_char: 0x1f,
-        break_char: 0x20,
-        pitch_and_family: font::FF_MODERN,
-        ..Default::default()
     }
 }
 
@@ -291,19 +268,9 @@ fn realize(state: &mut State, hdc: HDC) -> Option<DcFont> {
         _ => stock_logfont(SYSTEM_FONT),
     };
     let lf = logfont_parse(&raw);
-    let f = match Realized::new(&lf) {
-        Some(r) => {
-            let name = font::reported_name(&lf, r.face);
-            DcFont::Real(Arc::new(r), name)
-        }
-        None => {
-            crate::faked::faked!(
-                "gdi32",
-                "a font whose file isn't in C:\\windows\\Fonts: nominal 8x16 metrics, no text drawn"
-            );
-            DcFont::Nominal(nominal_tm(), lf.face_name.clone())
-        }
-    };
+    let r = Realized::new(&lf);
+    let name = font::reported_name(&lf, r.face);
+    let f = DcFont::Real(Arc::new(r), name);
     state.dcs.get_mut(hdc)?.realized = Some(f.clone());
     Some(f)
 }
@@ -912,8 +879,8 @@ pub fn GetCharWidthA(ctx: &mut Context, hdc: HDC, iFirst: u32, iLast: u32, lpBuf
 fn nearest_index(palette: &[gdi32::COLORREF], [r, g, b]: [u8; 3]) -> u32 {
     let dist = |c: &gdi32::COLORREF| {
         let [pr, pg, pb] = c.to_rgb();
-        let d = |a: u8, b: u8| (a as i32 - b as i32).pow(2);
-        d(r, pr) + d(g, pg) + d(b, pb)
+        let d = |a: u8, b: u8| (a.abs_diff(b) as u32).pow(2);
+        d(r, pr).saturating_add(d(g, pg)).saturating_add(d(b, pb))
     };
     palette
         .iter()
@@ -980,7 +947,12 @@ impl<'a, 'm> Canvas<'a, 'm> {
         } else {
             let old = self.get(x, y);
             let mix = |n: u8, o: u8| {
-                ((n as u32 * cov as u32 + o as u32 * (255 - cov as u32) + 127) / 255) as u8
+                // At most 255 * 255 + 255 * 255 + 127: no overflow, and / 255 fits a u8.
+                let (n, o, c) = (n as u32, o as u32, cov as u32);
+                let sum = n
+                    .saturating_mul(c)
+                    .saturating_add(o.saturating_mul(255u32.saturating_sub(c)));
+                (sum.saturating_add(127).checked_div(255).unwrap_or(0)).min(255) as u8
             };
             [
                 mix(rgb[0], old[0]),
@@ -1010,7 +982,7 @@ impl<'a, 'm> Canvas<'a, 'm> {
             8 => (x, vec![nearest_index(&self.bmp.palette, rgb) as u8]),
             4 | 1 => {
                 let bits = self.bmp.bit_count as usize;
-                let at = x.saturating_mul(bits) / 8;
+                let at = x.saturating_mul(bits) >> 3;
                 let addr = base.saturating_add(row_at).saturating_add(at) as u32;
                 let Some(old) = guest::bytes(self.mem, addr, 1).and_then(|b| b.first().copied())
                 else {
@@ -1044,6 +1016,57 @@ impl<'a, 'm> Canvas<'a, 'm> {
     }
 }
 
+/// A RECT: left, top, right, bottom.
+pub(crate) type Rect = (i32, i32, i32, i32);
+
+pub(crate) fn read_rect(mem: &Memory, addr: u32) -> Option<Rect> {
+    if addr == 0 {
+        return None;
+    }
+    let r = read_ints(mem, addr, 4);
+    let get = |i: usize| r.get(i).copied().unwrap_or(0);
+    Some((get(0), get(1), get(2), get(3)))
+}
+
+/// The DC's font's TEXTMETRIC (None: no such DC), for user32's text functions.
+pub(crate) fn dc_text_metrics(hdc: HDC) -> Option<TextMetric> {
+    realize(&mut gdi32::lock(), hdc).map(|f| f.tm().clone())
+}
+
+/// The characters' advances in the DC's font (None: no such DC).
+pub(crate) fn dc_advances(hdc: HDC, text: &[u32]) -> Option<Vec<i32>> {
+    realize(&mut gdi32::lock(), hdc).map(|f| f.advances(text))
+}
+
+/// The DC's background mode (0: no such DC).
+pub(crate) fn dc_bk_mode(hdc: HDC) -> i32 {
+    gdi32::lock().dcs.get(hdc).map_or(0, |dc| dc.bk_mode)
+}
+
+pub(crate) fn read_text_a(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
+    read_a(mem, addr, count)
+}
+
+pub(crate) fn read_text_w(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
+    read_w(mem, addr, count)
+}
+
+/// A line in the text color from x0 to x1 (inclusive) at y: DrawText's prefix underscore
+/// (Wine: user32/text.c TEXT_DrawUnderscore, a 1-pixel solid pen in the text color).
+pub(crate) fn draw_text_hline(ctx: &mut Context, hdc: HDC, x0: i32, x1: i32, y: i32) {
+    let state = gdi32::lock();
+    let Some(dc) = state.dcs.get(hdc) else {
+        return;
+    };
+    let (rgb, bmp, hwnd) = (colorref_rgb(dc.text_color), dc.bitmap().clone(), dc.hwnd);
+    drop(state);
+    Canvas::new(&bmp, &mut ctx.memory)
+        .fill((x0, y, x1.saturating_add(1), y.saturating_add(1)), rgb);
+    if hwnd != 0 {
+        WINDOW_DRAWN.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn colorref_rgb(c: u32) -> [u8; 3] {
     let [r, g, b, _] = c.to_le_bytes();
     [r, g, b]
@@ -1059,13 +1082,13 @@ pub static WINDOW_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 /// Wine: dlls/win32u/font.c NtGdiExtTextOutW (alignment, TA_UPDATECP, the opaque box), then
 /// dlls/win32u/dibdrv/graphics.c dibdrv_ExtTextOut (the glyphs in the text color).
-fn ext_text_out(
+pub(crate) fn ext_text_out(
     ctx: &mut Context,
     hdc: HDC,
     mut x: i32,
     mut y: i32,
     mut flags: u32,
-    rect: u32,
+    rect: Option<Rect>,
     text: &[u32],
     dx: Option<Vec<i32>>,
 ) -> bool {
@@ -1093,7 +1116,7 @@ fn ext_text_out(
     };
     let width = advances.iter().fold(0i32, |w, &a| w.saturating_add(a));
     match align & TA_CENTER {
-        TA_CENTER => x = x.saturating_sub(width / 2),
+        TA_CENTER => x = x.saturating_sub(width.checked_div(2).unwrap_or(0)),
         TA_RIGHT => {
             x = x.saturating_sub(width);
             if align & TA_UPDATECP != 0 {
@@ -1124,10 +1147,7 @@ fn ext_text_out(
     drop(state);
 
     let mut canvas = Canvas::new(&bmp, &mut ctx.memory);
-    let rc = if rect != 0 && flags & (ETO_OPAQUE | ETO_CLIPPED) != 0 {
-        let r = read_ints(canvas.mem, rect, 4);
-        let get = |i: usize| r.get(i).copied().unwrap_or(0);
-        let rc = (get(0), get(1), get(2), get(3));
+    let rc = if let Some(rc) = rect.filter(|_| flags & (ETO_OPAQUE | ETO_CLIPPED) != 0) {
         if flags & ETO_OPAQUE != 0 {
             canvas.fill(rc, bk_rgb);
         }
@@ -1167,18 +1187,20 @@ fn ext_text_out(
             }
             let (w, h, cov) = r.rasterize_dx(text, Some(&advances));
             let top = y.saturating_sub(tm.ascent);
-            for (j, row) in cov.chunks(w.max(1) as usize).take(h as usize).enumerate() {
-                for (i, &v) in row.iter().enumerate() {
-                    canvas.put(
-                        x.saturating_add(i as i32),
-                        top.saturating_add(j as i32),
-                        text_rgb,
-                        v,
-                    );
-                }
+            let w = w.max(1) as usize;
+            for (at, &v) in cov.iter().enumerate().take(w.saturating_mul(h as usize)) {
+                let (j, i) = (
+                    at.checked_div(w).unwrap_or(0),
+                    at.checked_rem(w).unwrap_or(0),
+                );
+                canvas.put(
+                    x.saturating_add(i as i32),
+                    top.saturating_add(j as i32),
+                    text_rgb,
+                    v,
+                );
             }
         }
-        DcFont::Nominal(..) => {}
     }
     if hwnd != 0 {
         WINDOW_DRAWN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1211,7 +1233,8 @@ pub fn ExtTextOutW(
     let text = read_w(&ctx.memory, lpString, c as usize);
     let n = if options & ETO_PDY != 0 { 2 } else { 1 };
     let dx = (lpDx != 0).then(|| read_ints(&ctx.memory, lpDx, (c as usize).saturating_mul(n)));
-    ext_text_out(ctx, hdc, x, y, options, lprect, &text, dx)
+    let rect = read_rect(&ctx.memory, lprect);
+    ext_text_out(ctx, hdc, x, y, options, rect, &text, dx)
 }
 
 // Wine: dlls/gdi32/text.c ExtTextOutA (the bytes through the ANSI code page; single-byte, so
@@ -1237,7 +1260,8 @@ pub fn ExtTextOutA(
     let text = read_a(&ctx.memory, lpString, c as usize);
     let n = if options & ETO_PDY != 0 { 2 } else { 1 };
     let dx = (lpDx != 0).then(|| read_ints(&ctx.memory, lpDx, (c as usize).saturating_mul(n)));
-    ext_text_out(ctx, hdc, x, y, options, lprect, &text, dx)
+    let rect = read_rect(&ctx.memory, lprect);
+    ext_text_out(ctx, hdc, x, y, options, rect, &text, dx)
 }
 
 // Wine: dlls/gdi32/text.c TextOutW
@@ -1250,6 +1274,407 @@ pub fn TextOutW(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lpString: u32, c: i
 #[win32_derive::dllexport]
 pub fn TextOutA(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lpString: u32, c: i32) -> bool {
     ExtTextOutA(ctx, hdc, x, y, 0, 0, lpString, c as u32, 0)
+}
+
+// --- enumeration -----------------------------------------------------------------------------
+
+const TRUETYPE_FONTTYPE: u32 = 4;
+const NTM_ITALIC: u32 = 0x1;
+const NTM_BOLD: u32 = 0x20;
+const NTM_REGULAR: u32 = 0x40;
+const OUT_STROKE_PRECIS: u8 = 3;
+const CLIP_STROKE_PRECIS: u8 = 2;
+const DRAFT_QUALITY: u8 = 1;
+
+/// One enumerated face: ENUMLOGFONTEXW's fields and NEWTEXTMETRICEXW's.
+struct EnumEntry {
+    lf: LogFontW,
+    full_name: String,
+    style: String,
+    script: &'static str,
+    tm: TextMetric,
+    ntm_flags: u32,
+    size_em: u32,
+    cell_height: u32,
+    avg_width: u32,
+    /// FONTSIGNATURE fsCsb[0].
+    csb0: u32,
+}
+
+/// The families as Wine lists them: ours, and the replacement names over Liberation's
+/// (win32u/font.c's family tree, by name without case). Each with its faces.
+fn families() -> Vec<(String, Vec<&'static font::Face>)> {
+    let mut names: Vec<(String, &'static str)> = font::FACES
+        .iter()
+        .map(|f| (f.family.to_string(), f.family))
+        .collect();
+    for (from, to) in [
+        ("Arial", "Liberation Sans"),
+        ("Times New Roman", "Liberation Serif"),
+        ("Courier New", "Liberation Mono"),
+    ] {
+        names.push((from.to_string(), to));
+    }
+    names.sort_by_key(|(n, _)| n.to_ascii_lowercase());
+    names.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    names
+        .into_iter()
+        .map(|(name, real)| {
+            let faces = font::FACES
+                .iter()
+                .filter(|f| f.family.eq_ignore_ascii_case(real))
+                .collect();
+            (name, faces)
+        })
+        .collect()
+}
+
+/// Wine: dlls/win32u/font.c get_face_enum_data (the metrics at the em square, the
+/// NEWTEXTMETRIC ones scaled to a 32-pixel em) and enum_face_charsets.
+fn enum_entry(
+    family: &str,
+    face: &'static font::Face,
+    charset: u8,
+    subst: Option<&str>,
+) -> EnumEntry {
+    let m = font::metrics(face);
+    let upem = m.upem.max(1) as i32;
+    let mut lf = LogFont {
+        height: upem.saturating_neg(),
+        weight: face.weight as i32,
+        italic: face.italic as u8,
+        face_name: face.family.to_string(),
+        ..Default::default()
+    };
+    lf.charset = charset;
+    let r = Realized::new(&lf);
+    let big = &r.tm;
+    let cell_height = big.height;
+    let mut tm = big.clone();
+    let ntm_height = (32i64)
+        .saturating_mul(cell_height as i64)
+        .checked_div(upem as i64)
+        .unwrap_or(0) as i32;
+    let scale = |v: i32| -> i32 {
+        if big.height == 0 {
+            0
+        } else {
+            (ntm_height as i64)
+                .saturating_mul(v as i64)
+                .checked_div(big.height as i64)
+                .unwrap_or(0) as i32
+        }
+    };
+    tm.height = ntm_height;
+    tm.ascent = scale(big.ascent);
+    tm.descent = ntm_height.saturating_sub(tm.ascent);
+    tm.internal_leading = scale(big.internal_leading);
+    tm.external_leading = scale(big.external_leading);
+    tm.ave_char_width = scale(big.ave_char_width);
+    tm.max_char_width = scale(big.max_char_width);
+    tm.charset = charset;
+    let bold = face.weight >= font::FW_BOLD;
+    let mut flags = 0;
+    if face.italic {
+        flags |= NTM_ITALIC;
+    }
+    if bold {
+        flags |= NTM_BOLD;
+    }
+    if flags == 0 {
+        flags = NTM_REGULAR;
+    }
+    let style = match (bold, face.italic) {
+        (false, false) => "Regular",
+        (true, false) => "Bold",
+        (false, true) => "Italic",
+        (true, true) => "Bold Italic",
+    };
+    let full_name = if style == "Regular" {
+        face.family.to_string()
+    } else {
+        format!("{} {style}", face.family)
+    };
+    let name = subst.unwrap_or(family);
+    let name: Vec<u16> = name.encode_utf16().collect();
+    let lf = logfont_w(
+        [tm.height, tm.ave_char_width, 0, 0, tm.weight],
+        [
+            tm.italic,
+            tm.underlined,
+            tm.struck_out,
+            charset,
+            OUT_STROKE_PRECIS,
+            CLIP_STROKE_PRECIS,
+            DRAFT_QUALITY,
+            (tm.pitch_and_family & 0xf1).wrapping_add(1),
+        ],
+        &name,
+    );
+    EnumEntry {
+        lf,
+        full_name,
+        style: style.to_string(),
+        script: if charset == font::SYMBOL_CHARSET {
+            "Symbol"
+        } else {
+            "Western"
+        },
+        tm,
+        ntm_flags: flags,
+        size_em: upem as u32,
+        cell_height: cell_height as u32,
+        avg_width: m.avg_width as u32,
+        csb0: if face.symbol { 0x8000_0000 } else { 1 },
+    }
+}
+
+fn wide_field(s: &str, chars: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = s
+        .encode_utf16()
+        .take(chars.saturating_sub(1))
+        .flat_map(|c| c.to_le_bytes())
+        .collect();
+    v.resize(chars.saturating_mul(2), 0);
+    v
+}
+
+fn ansi_field(s: &str, chars: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = s
+        .encode_utf16()
+        .take(chars.saturating_sub(1))
+        .map(|c| crate::kernel32::unicode_to_cp1252(c).unwrap_or(b'?'))
+        .collect();
+    v.resize(chars, 0);
+    v
+}
+
+/// ENUMLOGFONTEXW (348 bytes) or ENUMLOGFONTEXA (188), and NEWTEXTMETRICEXW (100) or
+/// NEWTEXTMETRICEXA (96). Wine: gdi32/text.c logfontex_WtoA, text_metric_ex_WtoA.
+fn enum_structs(e: &EnumEntry, ansi: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut elf;
+    let mut ntm;
+    if ansi {
+        elf = logfont_w_to_a(&e.lf).to_vec();
+        elf.extend(ansi_field(&e.full_name, 64));
+        elf.extend(ansi_field(&e.style, 32));
+        elf.extend(ansi_field(e.script, 32));
+        ntm = textmetric_a(&e.tm);
+    } else {
+        elf = e.lf.to_vec();
+        elf.extend(wide_field(&e.full_name, 64));
+        elf.extend(wide_field(&e.style, 32));
+        elf.extend(wide_field(e.script, 32));
+        ntm = textmetric_w(&e.tm);
+    }
+    for v in [e.ntm_flags, e.size_em, e.cell_height, e.avg_width] {
+        ntm.extend(v.to_le_bytes());
+    }
+    // FONTSIGNATURE: fsUsb[4] (Basic Latin for a text face), fsCsb[2].
+    let usb0: u32 = if e.csb0 == 1 { 1 } else { 0 };
+    for v in [usb0, 0, 0, 0, e.csb0, 0] {
+        ntm.extend(v.to_le_bytes());
+    }
+    (elf, ntm)
+}
+
+/// Wine: dlls/win32u/font.c font_EnumFonts and dlls/gdi32/text.c EnumFontFamiliesExW: each
+/// family once (its first face) without a name, else every face of the named family (or of
+/// its substitute), in each charset asked for that the face has; the callback's last answer.
+fn enum_fonts(ctx: &mut Context, lf: Option<LogFont>, proc_: u32, lparam: u32, ansi: bool) -> i32 {
+    let charset = lf.as_ref().map_or(font::DEFAULT_CHARSET, |l| l.charset);
+    let name = lf
+        .as_ref()
+        .map(|l| l.face_name.trim().to_string())
+        .filter(|n| !n.is_empty());
+    let families = families();
+    let mut entries = Vec::new();
+    let mut add = |family: &str, face: &'static font::Face, subst: Option<&str>| {
+        // Our faces have one charset each (ANSI, or SYMBOL for symbol fonts): Windows' and
+        // Wine's list every charset the face covers (faked!).
+        let own = if face.symbol {
+            font::SYMBOL_CHARSET
+        } else {
+            font::ANSI_CHARSET
+        };
+        if charset == font::DEFAULT_CHARSET || charset == own {
+            entries.push(enum_entry(family, face, own, subst));
+        }
+    };
+    match &name {
+        Some(name) => {
+            let (family_name, subst) =
+                match families.iter().find(|(f, _)| f.eq_ignore_ascii_case(name)) {
+                    Some(_) => (name.clone(), None),
+                    None => match font::substitute(name) {
+                        Some(to) => (to.to_string(), Some(name.as_str())),
+                        None => (name.clone(), None),
+                    },
+                };
+            for (family, faces) in &families {
+                if family.eq_ignore_ascii_case(&family_name) {
+                    for face in faces {
+                        add(family, face, subst);
+                    }
+                }
+            }
+        }
+        None => {
+            for (family, faces) in &families {
+                if let Some(face) = faces.first() {
+                    add(family, face, None);
+                }
+            }
+        }
+    }
+    if !entries.is_empty() {
+        crate::faked::faked!(
+            "gdi32",
+            "EnumFontFamilies: each face in its one charset only"
+        );
+    }
+    let callback = ctx.indirect32(proc_);
+    let mut ret = 1;
+    for e in &entries {
+        let (elf, ntm) = enum_structs(e, ansi);
+        // The structures live below the stack pointer for the call (Wine passes its own
+        // buffers), out of the callback's way.
+        let saved_esp = ctx.cpu.regs.esp;
+        let elf_at = saved_esp.wrapping_sub(0x400) & !3;
+        let ntm_at = elf_at.wrapping_sub(0x100) & !3;
+        guest::write_bytes(&mut ctx.memory, elf_at, &elf);
+        guest::write_bytes(&mut ctx.memory, ntm_at, &ntm);
+        ctx.cpu.regs.esp = ntm_at.wrapping_sub(16);
+        ret = ctx.call_guest(callback, &[elf_at, ntm_at, TRUETYPE_FONTTYPE, lparam]) as i32;
+        ctx.cpu.regs.esp = saved_esp;
+        if ret == 0 {
+            break;
+        }
+    }
+    ret
+}
+
+fn read_logfont(ctx: &Context, addr: u32, ansi: bool) -> Option<LogFont> {
+    if addr == 0 {
+        return None;
+    }
+    let raw = if ansi {
+        logfont_a_to_w(guest::bytes(&ctx.memory, addr, LOGFONTA_SIZE).unwrap_or_default())
+    } else {
+        let mut raw = [0u8; LOGFONTW_SIZE];
+        put(
+            &mut raw,
+            0,
+            guest::bytes(&ctx.memory, addr, LOGFONTW_SIZE).unwrap_or_default(),
+        );
+        raw
+    };
+    Some(logfont_parse(&raw))
+}
+
+// Wine: dlls/gdi32/text.c EnumFontFamiliesExW
+#[win32_derive::dllexport]
+pub fn EnumFontFamiliesExW(
+    ctx: &mut Context,
+    _hdc: HDC,
+    lpLogfont: u32,
+    lpProc: u32,
+    lParam: u32,
+    _dwFlags: u32,
+) -> i32 {
+    let lf = read_logfont(ctx, lpLogfont, false);
+    enum_fonts(ctx, lf, lpProc, lParam, false)
+}
+
+// Wine: dlls/gdi32/text.c EnumFontFamiliesExA (enum_proc_WtoA)
+#[win32_derive::dllexport]
+pub fn EnumFontFamiliesExA(
+    ctx: &mut Context,
+    _hdc: HDC,
+    lpLogfont: u32,
+    lpProc: u32,
+    lParam: u32,
+    _dwFlags: u32,
+) -> i32 {
+    let lf = read_logfont(ctx, lpLogfont, true);
+    enum_fonts(ctx, lf, lpProc, lParam, true)
+}
+
+/// EnumFontFamilies' LOGFONT: the family (an empty one enumerates nothing: 1), any charset.
+/// Wine: dlls/gdi32/text.c EnumFontFamiliesW.
+fn family_logfont(name: Option<String>) -> Result<Option<LogFont>, i32> {
+    match name {
+        None => Ok(None),
+        Some(n) if n.is_empty() => Err(1),
+        Some(n) => Ok(Some(LogFont {
+            charset: font::DEFAULT_CHARSET,
+            face_name: n.chars().take(31).collect(),
+            ..Default::default()
+        })),
+    }
+}
+
+fn read_cstr_w(ctx: &Context, addr: u32) -> Option<String> {
+    (addr != 0).then(|| {
+        let chars: Vec<u16> = read_w(&ctx.memory, addr, 64)
+            .into_iter()
+            .map(|c| c as u16)
+            .take_while(|&c| c != 0)
+            .collect();
+        String::from_utf16_lossy(&chars)
+    })
+}
+
+fn read_cstr_a(ctx: &Context, addr: u32) -> Option<String> {
+    (addr != 0).then(|| {
+        read_a(&ctx.memory, addr, 64)
+            .into_iter()
+            .take_while(|&c| c != 0)
+            .filter_map(char::from_u32)
+            .collect()
+    })
+}
+
+// Wine: dlls/gdi32/text.c EnumFontFamiliesW
+#[win32_derive::dllexport]
+pub fn EnumFontFamiliesW(
+    ctx: &mut Context,
+    _hdc: HDC,
+    lpszFamily: u32,
+    lpProc: u32,
+    lParam: u32,
+) -> i32 {
+    match family_logfont(read_cstr_w(ctx, lpszFamily)) {
+        Ok(lf) => enum_fonts(ctx, lf, lpProc, lParam, false),
+        Err(r) => r,
+    }
+}
+
+// Wine: dlls/gdi32/text.c EnumFontFamiliesA
+#[win32_derive::dllexport]
+pub fn EnumFontFamiliesA(
+    ctx: &mut Context,
+    _hdc: HDC,
+    lpszFamily: u32,
+    lpProc: u32,
+    lParam: u32,
+) -> i32 {
+    match family_logfont(read_cstr_a(ctx, lpszFamily)) {
+        Ok(lf) => enum_fonts(ctx, lf, lpProc, lParam, true),
+        Err(r) => r,
+    }
+}
+
+// Wine: dlls/gdi32/text.c EnumFontsW (EnumFontFamiliesW)
+#[win32_derive::dllexport]
+pub fn EnumFontsW(ctx: &mut Context, hdc: HDC, lpLogfont: u32, lpProc: u32, lParam: u32) -> i32 {
+    EnumFontFamiliesW(ctx, hdc, lpLogfont, lpProc, lParam)
+}
+
+// Wine: dlls/gdi32/text.c EnumFontsA (EnumFontFamiliesA)
+#[win32_derive::dllexport]
+pub fn EnumFontsA(ctx: &mut Context, hdc: HDC, lpLogfont: u32, lpProc: u32, lParam: u32) -> i32 {
+    EnumFontFamiliesA(ctx, hdc, lpLogfont, lpProc, lParam)
 }
 
 #[cfg(test)]
@@ -1530,5 +1955,100 @@ mod tests {
             guest::bytes(&ctx.memory, PIXELS, 1).unwrap(),
             &[0b1011_1111]
         );
+    }
+
+    /// EnumFontFamilies: each family once without a name (Arial among them, Wine's
+    /// replacement), every face of a named one, a substitute under the asked name, the
+    /// callback's 0 stopping it.
+    #[test]
+    fn enum_font_families_as_wine() {
+        use crate::test_util::{CALLBACK_4, ON_CALLBACK};
+        let mut ctx = context();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let s = seen.clone();
+        let stop_after = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
+        let stop = stop_after.clone();
+        ON_CALLBACK.with(|c| {
+            *c.borrow_mut() = Some(Box::new(move |ctx, _, args| {
+                let lf: LogFontW = guest::bytes(&ctx.memory, args[0], 92)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let lf = logfont_parse(&lf);
+                let style = String::from_utf16_lossy(
+                    &read_w(&ctx.memory, args[0] + 92 + 128, 32)
+                        .into_iter()
+                        .map(|c| c as u16)
+                        .take_while(|&c| c != 0)
+                        .collect::<Vec<_>>(),
+                );
+                let ntm_height = ctx.memory.read::<i32>(args[1]);
+                s.borrow_mut()
+                    .push((lf.face_name, style, args[2], args[3], ntm_height, lf.weight));
+                ctx.cpu.regs.eax = (s.borrow().len() < stop.get()) as u32;
+            }))
+        });
+        let esp = ctx.cpu.regs.esp;
+        assert_eq!(
+            EnumFontFamiliesW(&mut ctx, HDC::null(), 0, CALLBACK_4, 7),
+            1
+        );
+        assert_eq!(ctx.cpu.regs.esp, esp);
+        let names: Vec<String> = seen.borrow().iter().map(|e| e.0.clone()).collect();
+        for want in [
+            "Arial",
+            "Courier New",
+            "Liberation Sans",
+            "Tahoma",
+            "Times New Roman",
+            "Wingdings",
+        ] {
+            assert!(names.iter().any(|n| n == want), "{want} in {names:?}");
+        }
+        assert_eq!(names.iter().filter(|n| *n == "Tahoma").count(), 1);
+        assert!(
+            seen.borrow()
+                .iter()
+                .all(|e| e.2 == TRUETYPE_FONTTYPE && e.3 == 7)
+        );
+
+        seen.borrow_mut().clear();
+        let name: Vec<u8> = "arial\0"
+            .encode_utf16()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        guest::write_bytes(&mut ctx.memory, STR, &name);
+        EnumFontFamiliesW(&mut ctx, HDC::null(), STR, CALLBACK_4, 0);
+        let styles: Vec<String> = seen.borrow().iter().map(|e| e.1.clone()).collect();
+        assert_eq!(styles, ["Regular", "Bold", "Italic", "Bold Italic"]);
+        assert!(seen.borrow().iter().all(|e| e.0 == "Arial"));
+        assert_eq!(seen.borrow()[1].5, 700);
+
+        // A substitute: listed under the name asked for.
+        seen.borrow_mut().clear();
+        let name: Vec<u8> = "MS Shell Dlg 2\0"
+            .encode_utf16()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        guest::write_bytes(&mut ctx.memory, STR, &name);
+        EnumFontFamiliesW(&mut ctx, HDC::null(), STR, CALLBACK_4, 0);
+        assert_eq!(seen.borrow().len(), 2);
+        assert!(seen.borrow().iter().all(|e| e.0 == "MS Shell Dlg 2"));
+
+        // The callback's 0 stops it, and is returned.
+        seen.borrow_mut().clear();
+        stop_after.set(2);
+        assert_eq!(
+            EnumFontFamiliesW(&mut ctx, HDC::null(), 0, CALLBACK_4, 0),
+            0
+        );
+        assert_eq!(seen.borrow().len(), 2);
+        // An empty name: nothing, 1.
+        guest::write_bytes(&mut ctx.memory, STR, &[0, 0]);
+        assert_eq!(
+            EnumFontFamiliesW(&mut ctx, HDC::null(), STR, CALLBACK_4, 0),
+            1
+        );
+        ON_CALLBACK.with(|c| *c.borrow_mut() = None);
     }
 }
