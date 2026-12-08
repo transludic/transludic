@@ -201,16 +201,20 @@ impl Region {
     }
 
     /// ExtCreateRegion's reading of an RGNDATA (`bytes`, at least the header): None when it
-    /// isn't one Wine takes (dlls/win32u/region.c NtGdiExtCreateRegion: dwSize must be
-    /// sizeof(RGNDATAHEADER) and iType RDH_RECTANGLES; nCount rectangles follow the header).
+    /// isn't one Wine takes (dlls/win32u/region.c NtGdiExtCreateRegion: dwSize must be at least
+    /// sizeof(RGNDATAHEADER); another iType is only warned about, "XP doesn't care about the
+    /// type"; nCount rectangles follow at Buffer, offset 32).
     pub fn from_rgndata(bytes: &[u8]) -> Option<Region> {
         let word = |i: usize| -> Option<u32> {
             Some(u32::from_le_bytes(
                 bytes.get(i * 4..i * 4 + 4)?.try_into().ok()?,
             ))
         };
-        if word(0)? != 32 || word(1)? != 1 {
+        if word(0)? < 32 {
             return None;
+        }
+        if word(1)? != 1 {
+            log::warn!("region data of type {} read as RDH_RECTANGLES", word(1)?);
         }
         let n = word(2)? as usize;
         let mut rects = Vec::with_capacity(n.min(4096));

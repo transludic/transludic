@@ -897,6 +897,16 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// The bytes from one row to the next: the description's pitch (SetSurfaceDesc may give one
+    /// wider than the row, kept as Wine keeps it: dlls/wined3d/texture.c
+    /// wined3d_texture_update_desc), else the row's bytes.
+    pub fn stride(&self) -> u32 {
+        match self.desc.lPitch_dwLinearSize {
+            0 => self.width.saturating_mul(self.bytes_per_pixel),
+            p => p,
+        }
+    }
+
     pub fn lock(&mut self, mem: &mut Memory) -> u32 {
         match self.pixels {
             Some(addr) => addr,

@@ -1045,10 +1045,10 @@ pub fn set_surface_desc(ctx: &mut Context, this: u32, desc: u32, flags: u32) -> 
     sb.desc.dwWidth = width;
     sb.desc.dwHeight = height;
     sb.desc.lPitch_dwLinearSize = pitch;
-    if pitch != width * sb.bytes_per_pixel {
+    if width.checked_mul(sb.bytes_per_pixel) != Some(pitch) {
         crate::faked::faked!(
             "ddraw",
-            "SetSurfaceDesc: a pitch other than the row's bytes isn't honored by blits"
+            "SetSurfaceDesc: a pitch other than the row's bytes is honored by fills and blits only (not by presenting or GetDC)"
         );
     }
     DD::OK
@@ -1300,7 +1300,11 @@ pub fn blt_fast(
         None if src_rect != 0 => return DD::ERR_INVALIDPARAMS,
         None => RECT::from_size(s.borrow().width, s.borrow().height),
     };
-    let (sw, sh) = ((sr.right - sr.left) as u32, (sr.bottom - sr.top) as u32);
+    // A guest RECT: wrapping, so a reversed or huge one is a large width and INVALIDRECT.
+    let (sw, sh) = (
+        sr.right.wrapping_sub(sr.left) as u32,
+        sr.bottom.wrapping_sub(sr.top) as u32,
+    );
     if sw > dw || x > dw - sw || sh > dh || y > dh - sh {
         return DD::ERR_INVALIDRECT;
     }
@@ -1359,7 +1363,7 @@ fn fill_rect(ctx: &mut Context, dst: &SurfRc, rect: RECT, color: u32) {
         return;
     }
     let base = d.lock(&mut ctx.memory);
-    let stride = d.width as usize * bpp;
+    let stride = d.stride() as usize;
     let bytes = &color.to_le_bytes()[..bpp];
     let row: Vec<u8> = bytes
         .iter()
@@ -1403,7 +1407,7 @@ fn stretch(
         let mut s = src.borrow_mut();
         let bpp = s.bytes_per_pixel as usize;
         let base = s.lock(&mut ctx.memory);
-        let stride = s.width as usize * bpp;
+        let stride = s.stride() as usize;
         let mut rows = Vec::with_capacity(sw as usize * sh as usize * bpp);
         for y in sr.top..sr.bottom {
             let at = base as usize + y as usize * stride + sr.left as usize * bpp;
@@ -1432,7 +1436,7 @@ fn stretch(
         );
     }
     let base = d.lock(&mut ctx.memory) as usize;
-    let stride = d.width as usize * bpp;
+    let stride = d.stride() as usize;
     let src_row_bytes = sw as usize * bpp;
     for y in 0..dh {
         let mut sy = (y as i64 * sh as i64 / dh as i64) as usize;

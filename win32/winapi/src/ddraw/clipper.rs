@@ -288,7 +288,13 @@ pub mod IDirectDrawClipper {
             });
             match data.and_then(Region::from_rgndata) {
                 Some(r) => Some(r),
-                None => return DD::ERR_GENERIC,
+                None => {
+                    // Wine deletes the old region before ExtCreateRegion fails, leaving none.
+                    if let Some(c) = clippers().get_mut(&this) {
+                        c.region = None;
+                    }
+                    return DD::ERR_GENERIC;
+                }
             }
         };
         if let Some(c) = clippers().get_mut(&this) {
