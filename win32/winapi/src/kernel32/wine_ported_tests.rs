@@ -1114,10 +1114,12 @@ fn global_memory_status() {
         // (IS_WITHIN_RANGE of the free page file: heap.c:3684.) Wine's cut, kernel32/heap.c
         // GlobalMemoryStatus: free physical + free page file stay below 2 GB.
         let ap32 = m(3) as u64;
-        let want_apf = if ap32 + avail_pf.min(0xffff_ffff) >= 2 << 30 {
+        // (two DWORDs: the sum wraps, kernel32/heap.c:474)
+        let apf32 = avail_pf.min(0xffff_ffff) as u32;
+        let want_apf = if (ap32 as u32).wrapping_add(apf32) >= 0x8000_0000 {
             (2u64 << 30) - ap32 - 1
         } else {
-            avail_pf
+            apf32 as u64
         };
         assert_eq!(m(5) as u64, want_apf);
         // Issue 457: the made-up figures leave a free page file (Halo Trial's hardware check).
@@ -1153,6 +1155,9 @@ fn unhandled_exception_filter() {
             ctx.memory.write::<u32>(rec, 0xbeef);
             ctx.memory.write::<u32>(ep, rec);
             ctx.memory.write::<u32>(ep + 4, 0);
+            // winetest's main sets SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
+            // (include/wine/test.h)
+            SetErrorMode(&mut ctx, 0x1 | 0x2);
             // 2486-2498: the top filter is called; EXCEPTION_EXECUTE_HANDLER
             let old = SetUnhandledExceptionFilter(&mut ctx, CALLBACK_1);
             assert_eq!(UnhandledExceptionFilter(&mut ctx, Ptr::new(ep)), 1);
@@ -1168,6 +1173,10 @@ fn unhandled_exception_filter() {
             // 2509-2512: no filter: EXCEPTION_EXECUTE_HANDLER
             assert_eq!(UnhandledExceptionFilter(&mut ctx, Ptr::new(ep)), 1);
             assert_eq!(calls.get(), 0);
+            // Without SEM_NOGPFAULTERRORBOX Wine starts the AeDebug debugger; with none here
+            // the search goes on (misc.rs, a "differs" fake).
+            SetErrorMode(&mut ctx, 0);
+            assert_eq!(UnhandledExceptionFilter(&mut ctx, Ptr::new(ep)), 0);
             assert_eq!(SetUnhandledExceptionFilter(&mut ctx, old), 0);
             ON_CALLBACK.with(|c| *c.borrow_mut() = None);
         },

@@ -211,10 +211,14 @@ pub static TOP_FILTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 /// UnhandledExceptionFilter. Wine: dlls/kernelbase/debug.c UnhandledExceptionFilter, for a
 /// process without a debugger (no debug port, never BeingDebugged here): CONTROL_C_EXIT ends
 /// the process; otherwise the top-level filter runs unless the record has
-/// EXCEPTION_NESTED_CALL, and its answer stands unless it is EXCEPTION_CONTINUE_SEARCH; then
-/// no debugger starts, and the answer is EXCEPTION_EXECUTE_HANDLER (EXCEPTION_CONTINUE_SEARCH
-/// for a nested call). (Wine's first step, making a write-faulted resource page writable
-/// (check_resource_write), has no counterpart: guest memory has no page protection.)
+/// EXCEPTION_NESTED_CALL, and its answer stands unless it is EXCEPTION_CONTINUE_SEARCH. Then,
+/// with SEM_NOGPFAULTERRORBOX set (as winetest sets it), the answer is
+/// EXCEPTION_EXECUTE_HANDLER (EXCEPTION_CONTINUE_SEARCH for a nested call). Without it Wine
+/// starts the AeDebug debugger (winedbg in a default prefix), which reports the crash. There is
+/// no debugger here: the answer is EXCEPTION_CONTINUE_SEARCH, so the exception reaches seh.rs's
+/// unhandled-exception report instead of a CRT filter's silent _exit (a "differs" fake).
+/// (Wine's first step, making a write-faulted resource page writable (check_resource_write),
+/// has no counterpart: guest memory has no page protection.)
 #[win32_derive::dllexport]
 pub fn UnhandledExceptionFilter(ctx: &mut Context, ExceptionInfo: Ptr<()>) -> i32 {
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
@@ -240,6 +244,17 @@ pub fn UnhandledExceptionFilter(ctx: &mut Context, ExceptionInfo: Ptr<()>) -> i3
         if ret != EXCEPTION_CONTINUE_SEARCH {
             return ret;
         }
+    }
+    const SEM_NOGPFAULTERRORBOX: u32 = 0x2;
+    let mode = super::ERROR_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    if mode & SEM_NOGPFAULTERRORBOX == 0 {
+        log::warn!("UnhandledExceptionFilter: code {code:#x}: no debugger; continuing the search");
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "UnhandledExceptionFilter: no AeDebug debugger: EXCEPTION_CONTINUE_SEARCH (the crash is reported)"
+        );
+        return EXCEPTION_CONTINUE_SEARCH;
     }
     if nested {
         EXCEPTION_CONTINUE_SEARCH

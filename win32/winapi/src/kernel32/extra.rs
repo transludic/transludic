@@ -577,7 +577,8 @@ pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
         tv = tv.min(MAXLONG);
         av = av.min(MAXLONG);
     }
-    if (ap as u64).wrapping_add(apf as u64) >= 2 << 30 {
+    // (Wine adds the two DWORDs: the sum wraps, and a wrapped sum below 2 GB cuts nothing.)
+    if ap.wrapping_add(apf) >= 0x8000_0000 {
         apf = (2u32 << 30).wrapping_sub(ap).wrapping_sub(1);
     }
     if subsys_major.is_some_and(|v| v < 4) || os_major.is_some_and(|v| v < 4) {
