@@ -120,6 +120,7 @@ fn int31_0301_0302_real_mode_calls() {
         c.memory.write::<u32>(at + 0x10, 0x77); // ebx
         c.memory.write::<u16>(at + 0x2e, 0x0100); // sp
         c.memory.write::<u16>(at + 0x30, 0x1234); // ss
+        c.memory.write::<u16>(0x12440, 0xbeef); // the real-mode stack's top word
         let esp = c.cpu.regs.esp;
         c.cpu.regs.set_ax(0x0301);
         int31(&mut c);
@@ -128,14 +129,34 @@ fn int31_0301_0302_real_mode_calls() {
         let seen = calls();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].1.edi, 0x3000, "ES:EDI = its structure");
-        // DPMI 0.9 0303h: ES:EDI the structure's selector:offset, DS:ESI a selector for the
-        // real-mode SS and SP (not linear addresses through the flat selector).
-        assert_eq!(seen[0].1.es, SEL_DATA, "ES = the structure's selector");
-        assert_eq!(seen[0].1.esi, 0x0100, "ESI = SP");
+        // The real-mode stack through DS:ESI reads the same word whether the code applies DS's
+        // base (the interpreter) or takes DS as base 0 (translated flat-DOS code, issue 540).
+        let r = &seen[0].1;
+        assert_eq!(runtime::dos::seg_base_of(r.ds), 0, "DS has base 0");
         assert_eq!(
-            runtime::dos::seg_base_of(seen[0].1.ds),
-            0x12340,
-            "DS = a selector for SS"
+            c.memory.read::<u16>(r.esi),
+            0xbeef,
+            "[esi] is SS:SP's top word"
+        );
+        assert_eq!(r.es, SEL_DATA, "ES = the structure's (flat) selector");
+        // A structure selector that isn't flat: ES:EDI is the flat selector and its linear
+        // address, which [edi] and es:[edi] both reach.
+        let sel = 0x1ff0 & !7 | 7;
+        runtime::dos::set_seg_base(sel, 0x2800);
+        let entry = state().callbacks[0];
+        let (psel, pofs, _, _) = entry.expect("callback 0");
+        state().callbacks[0] = Some((psel, pofs, sel, 0x800));
+        let at = rm_call(&mut c, cs, ip, 0x55aa);
+        c.memory.write::<u32>(at + 0x10, 0x77); // ebx
+        c.cpu.regs.set_ax(0x0301);
+        int31(&mut c);
+        assert!(!cf(&c));
+        let seen = calls();
+        assert_eq!((seen[0].1.es, seen[0].1.edi), (SEL_DATA, 0x3000));
+        assert_eq!(
+            c.memory.read::<u32>(at + 0x1c),
+            0xcafe,
+            "its answer comes back"
         );
         assert_eq!(
             c.memory.read::<u32>(0x3000 + 0x10),
