@@ -13,6 +13,8 @@
 
 #[cfg(test)]
 mod batch2_tests;
+#[cfg(test)]
+mod batch3_tests;
 mod heap;
 mod math;
 mod musl;
@@ -67,6 +69,10 @@ pub const DATA_EXPORTS: &[&str] = &[
     "_adjust_fdiv",
     "__mb_cur_max",
     "_pctype",
+    "_osver",
+    "_winmajor",
+    "_winminor",
+    "_winver",
 ];
 
 /// Host-side C runtime state, for the whole process.
@@ -89,6 +95,8 @@ struct State {
     /// getenv's guest copies of kernel32's variables (not set through _putenv), by uppercase
     /// name: (value, address of the value).
     kernel32_env: HashMap<Vec<u8>, (Vec<u8>, u32)>,
+    /// _wgetenv's guest copies (UTF-16) of values, by uppercase name: (value, address).
+    wide_env: HashMap<Vec<u8>, (Vec<u16>, u32)>,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.
@@ -172,7 +180,9 @@ impl Tls {
     const ASCTIME: u32 = 48;
     /// strerror's message.
     const STRERROR: u32 = 80;
-    const SIZE: u32 = 192;
+    /// _wasctime/_wctime's 26 wide characters.
+    const WASCTIME: u32 = 192;
+    const SIZE: u32 = 244;
 }
 
 fn tls(ctx: &mut Context) -> u32 {
@@ -188,6 +198,11 @@ fn tls(ctx: &mut Context) -> u32 {
 fn set_errno(ctx: &mut Context, err: i32) {
     let at = tls(ctx) + Tls::ERRNO;
     ctx.memory.write::<i32>(at, err);
+}
+
+fn errno_value(ctx: &mut Context) -> i32 {
+    let at = tls(ctx).wrapping_add(Tls::ERRNO);
+    ctx.memory.read::<i32>(at)
 }
 
 const ENOENT: i32 = 2;
@@ -280,8 +295,39 @@ pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
             let table = string::pctype_table(ctx);
             block(ctx, "_pctype", ps, |ctx, a| write_ptr(ctx, a, table))
         }
+        // Wine: dlls/msvcrt/data.c msvcrt_init_args: from GetVersionExW, _winver =
+        // major << 8 | minor, _winmajor, _winminor, _osver = the build number.
+        "_osver" | "_winmajor" | "_winminor" | "_winver" => {
+            let key = match name {
+                "_osver" => "_osver",
+                "_winmajor" => "_winmajor",
+                "_winminor" => "_winminor",
+                _ => "_winver",
+            };
+            block(ctx, key, 4, |ctx, a| {
+                let (major, minor, build) = os_version(ctx);
+                let value = match key {
+                    "_osver" => build,
+                    "_winmajor" => major,
+                    "_winminor" => minor,
+                    _ => (major << 8) | minor,
+                };
+                ctx.memory.write::<u32>(a, value)
+            })
+        }
         _ => return None,
     })
+}
+
+/// (major, minor, build) as kernel32's GetVersionExA reports them.
+fn os_version(ctx: &mut Context) -> (u32, u32, u32) {
+    let info = galloc(ctx, 148);
+    ctx.memory.write::<u32>(info, 148);
+    kernel32::GetVersionExA(ctx, crate::Ptr::new(info));
+    let at = |ctx: &Context, o: u32| ctx.memory.read::<u32>(info.wrapping_add(o));
+    let version = (at(ctx, 4), at(ctx, 8), at(ctx, 12));
+    kernel32::lock().process_heap.free(&mut ctx.memory, info);
+    version
 }
 
 /// The environment as a guest char*[] (NULL-terminated), rebuilt after each _putenv.

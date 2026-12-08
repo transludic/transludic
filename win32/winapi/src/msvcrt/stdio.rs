@@ -8,7 +8,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use runtime::Context;
 
-use super::{EBADF, EINVAL, ENOENT, block, galloc, io_errno, ptr_size, set_errno, state};
+use super::{
+    EBADF, EINVAL, ENOENT, block, errno_value, galloc, io_errno, ptr_size, set_errno, state,
+};
 use crate::kernel32::{self, Object};
 
 const IOB_ENTRIES: u32 = 20;
@@ -959,4 +961,383 @@ pub fn _mkdir(ctx: &mut Context, path: u32) -> i32 {
             -1
         }
     }
+}
+
+/// putchar: fputc to stdout.
+// Wine: dlls/msvcrt/file.c putchar (fputc(c, stdout)).
+#[win32_derive::dllexport(cdecl)]
+pub fn putchar(ctx: &mut Context, c: i32) -> i32 {
+    let stdout = iob(ctx).wrapping_add(file_size(ctx));
+    fputc(ctx, c, stdout)
+}
+
+/// _O_ flags (fcntl.h).
+const O_WRONLY: i32 = 0x1;
+const O_RDWR: i32 = 0x2;
+const O_APPEND: i32 = 0x8;
+const O_CREAT: i32 = 0x100;
+const O_TRUNC: i32 = 0x200;
+const O_EXCL: i32 = 0x400;
+
+/// _sopen's work: open `path` with _O_ flags (the share mode isn't enforced: see below) and
+/// give it a descriptor; -1 with errno and _doserrno as msvcrt_set_errno maps the error.
+// Wine: dlls/msvcrt/file.c _wsopen_dispatch: access from _O_RDONLY/_O_WRONLY/_O_RDWR; creation
+// CREATE_NEW (_O_CREAT|_O_EXCL), CREATE_ALWAYS (_O_CREAT|_O_TRUNC), OPEN_ALWAYS (_O_CREAT),
+// TRUNCATE_EXISTING (_O_TRUNC), else OPEN_EXISTING; text unless _O_BINARY, or _fmode's default
+// when neither _O_TEXT nor _O_BINARY is given (split_oflags); CreateFileW's error through
+// msvcrt_set_errno. The share flags become CreateFileW's sharing, which kernel32's host files
+// don't enforce (a faked site when a program asks to deny access).
+fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32) -> i32 {
+    let mut opts = host::fs::OpenOptions::new();
+    match oflag & 3 {
+        0 => opts.read(true),
+        O_WRONLY => opts.write(true),
+        _ => opts.read(true).write(true),
+    };
+    if oflag & O_CREAT != 0 {
+        if oflag & O_EXCL != 0 {
+            opts.write(true).create_new(true);
+        } else {
+            opts.write(true).create(true);
+        }
+    }
+    if oflag & O_TRUNC != 0 {
+        opts.write(true).truncate(true);
+    }
+    if shflag != 0x40 {
+        // _SH_DENYNO is 0x40; _SH_DENYRW/_SH_DENYWR/_SH_DENYRD/_SH_SECURE ask for exclusion.
+        crate::faked::faked!(
+            kind: "flag",
+            "msvcrt",
+            "_sopen/_fsopen share mode other than _SH_DENYNO ignored (host files aren't locked)"
+        );
+    }
+    let text = if oflag & O_BINARY != 0 {
+        false
+    } else if oflag & O_TEXT != 0 {
+        true
+    } else {
+        super::data_export(ctx, "_fmode")
+            .map_or(true, |a| ctx.memory.read::<i32>(a) & O_BINARY == 0)
+    };
+    match opts.open(kernel32::resolve_path(path)) {
+        Ok(file) => {
+            let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
+            new_fd(Target::File(h), text, oflag & O_APPEND != 0)
+        }
+        Err(e) => {
+            super::path::set_oserr(ctx, kernel32::io_error_code(&e));
+            -1
+        }
+    }
+}
+
+/// _open(path, oflag[, pmode]): _sopen with _SH_DENYNO.
+// Wine: dlls/msvcrt/file.c _open (pmode only with _O_CREAT; read-only creation isn't modelled).
+#[win32_derive::dllexport(cdecl)]
+pub fn _open(ctx: &mut Context, path: u32, oflag: i32) -> i32 {
+    let p = ctx.memory.read_str(path);
+    sopen(ctx, &p, oflag, 0x40)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn _wopen(ctx: &mut Context, path: u32, oflag: i32) -> i32 {
+    let p = read_wide(ctx, path);
+    sopen(ctx, &p, oflag, 0x40)
+}
+
+// Wine: dlls/msvcrt/file.c _sopen (_sopen_dispatch with the share mode).
+#[win32_derive::dllexport(cdecl)]
+pub fn _sopen(ctx: &mut Context, path: u32, oflag: i32, shflag: i32) -> i32 {
+    let p = ctx.memory.read_str(path);
+    sopen(ctx, &p, oflag, shflag)
+}
+
+// Wine: dlls/msvcrt/file.c _wsopen.
+#[win32_derive::dllexport(cdecl)]
+pub fn _wsopen(ctx: &mut Context, path: u32, oflag: i32, shflag: i32) -> i32 {
+    let p = read_wide(ctx, path);
+    sopen(ctx, &p, oflag, shflag)
+}
+
+/// _fsopen: fopen with a share mode (not enforced: see sopen).
+// Wine: dlls/msvcrt/file.c _fsopen/_wfsopen (msvcrt_get_flags, then _wsopen with the share mode).
+#[win32_derive::dllexport(cdecl)]
+pub fn _fsopen(ctx: &mut Context, path: u32, mode: u32, shflag: i32) -> u32 {
+    if shflag != 0x40 {
+        crate::faked::faked!(
+            kind: "flag",
+            "msvcrt",
+            "_sopen/_fsopen share mode other than _SH_DENYNO ignored (host files aren't locked)"
+        );
+    }
+    fopen(ctx, path, mode)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn _wfsopen(ctx: &mut Context, path: u32, mode: u32, shflag: i32) -> u32 {
+    if shflag != 0x40 {
+        crate::faked::faked!(
+            kind: "flag",
+            "msvcrt",
+            "_sopen/_fsopen share mode other than _SH_DENYNO ignored (host files aren't locked)"
+        );
+    }
+    _wfopen(ctx, path, mode)
+}
+
+/// _isatty: 0 for files; the console descriptors are a terminal (0x40, WX_TTY).
+// Wine: dlls/msvcrt/file.c _isatty: the descriptor's WX_TTY flag (GetFileType == FILE_TYPE_CHAR
+// at startup); an unknown descriptor has none.
+#[win32_derive::dllexport(cdecl)]
+pub fn _isatty(ctx: &mut Context, fd: i32) -> i32 {
+    ensure_std(ctx);
+    match fd_info(fd) {
+        Some((Target::Console(_), _, _)) => 0x40,
+        _ => 0,
+    }
+}
+
+/// _eof: 1 at the end of the file, 0 before it, -1 for no file (errno untouched).
+// Wine: dlls/msvcrt/file.c _eof: the EOF flag of a text descriptor, else whether the position is
+// the file's size.
+#[win32_derive::dllexport(cdecl)]
+pub fn _eof(_ctx: &mut Context, fd: i32) -> i32 {
+    if state().fd(fd).is_some_and(|f| f.at_eof) {
+        return 1;
+    }
+    let cur = fd_seek(fd, SeekFrom::Current(0));
+    let end = fd_seek(fd, SeekFrom::End(0));
+    match (cur, end) {
+        (Ok(cur), Ok(end)) => {
+            let _ = fd_seek(fd, SeekFrom::Start(cur));
+            (cur >= end) as i32
+        }
+        // Wine: an unknown descriptor gives -1 without touching errno.
+        _ => -1,
+    }
+}
+
+/// _tell: _lseek(fd, 0, SEEK_CUR).
+// Wine: dlls/msvcrt/file.c _tell.
+#[win32_derive::dllexport(cdecl)]
+pub fn _tell(ctx: &mut Context, fd: i32) -> i32 {
+    _lseek(ctx, fd, 0, 1)
+}
+
+/// _lseeki64: _lseek with a 64-bit offset and result.
+// Wine: dlls/msvcrt/file.c _lseeki64: EINVAL for a negative result or a bad origin, EBADF.
+#[win32_derive::dllexport(cdecl)]
+pub fn _lseeki64(ctx: &mut Context, fd: i32, offset_lo: u32, offset_hi: u32, origin: i32) -> i64 {
+    // The __int64 offset arrives as two stack words, low first.
+    let offset = ((u64::from(offset_hi) << 32) | u64::from(offset_lo)) as i64;
+    match whence(offset, origin).map(|p| fd_seek(fd, p)) {
+        Some(Ok(p)) => p as i64,
+        Some(Err(e)) => {
+            set_errno(ctx, e);
+            -1
+        }
+        None => {
+            set_errno(ctx, EINVAL);
+            -1
+        }
+    }
+}
+
+/// _chsize: set the file's size, zero-filling when it grows; the position stays.
+// Wine: dlls/msvcrt/file.c _chsize (_chsize_s: EINVAL for a negative size, then SetEndOfFile at
+// the size, the position restored).
+#[win32_derive::dllexport(cdecl)]
+pub fn _chsize(ctx: &mut Context, fd: i32, size: i32) -> i32 {
+    let Ok(size) = u64::try_from(size) else {
+        set_errno(ctx, EINVAL);
+        return -1;
+    };
+    let Some((Target::File(h), _, _)) = fd_info(fd) else {
+        // Wine's _chsize_s returns *_errno() for an unknown descriptor without setting it, so
+        // _chsize gives 0 when errno was 0 (recorded: _chsize(99)=0 errno=0) and -1 otherwise.
+        return if errno_value(ctx) == 0 { 0 } else { -1 };
+    };
+    match with_file(h, |f| f.set_len(size)) {
+        Some(Ok(())) => 0,
+        Some(Err(e)) => {
+            set_errno(ctx, io_errno(&e));
+            -1
+        }
+        None => {
+            set_errno(ctx, EBADF);
+            -1
+        }
+    }
+}
+
+/// _get_osfhandle: the descriptor's kernel32 handle; the console's are the standard handles.
+// Wine: dlls/msvcrt/file.c _get_osfhandle: INVALID_HANDLE_VALUE (-1) with EBADF for no handle.
+#[win32_derive::dllexport(cdecl)]
+pub fn _get_osfhandle(ctx: &mut Context, fd: i32) -> u32 {
+    ensure_std(ctx);
+    match fd_info(fd) {
+        Some((Target::File(h), _, _)) => h,
+        Some((Target::Console(n), _, _)) => {
+            // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: -10, -11, -12.
+            let which = (-10i32).wrapping_sub(i32::from(n)) as u32;
+            kernel32::GetStdHandle(ctx, which)
+        }
+        None => {
+            set_errno(ctx, EBADF);
+            u32::MAX
+        }
+    }
+}
+
+/// _open_osfhandle: a descriptor for a kernel32 file handle (_O_APPEND, _O_TEXT, _O_RDONLY).
+// Wine: dlls/msvcrt/file.c _open_osfhandle: -1 with EBADF for a handle GetFileType doesn't know;
+// binary unless _O_TEXT is given (Wine adds _O_BINARY when neither mode is).
+#[win32_derive::dllexport(cdecl)]
+pub fn _open_osfhandle(ctx: &mut Context, handle: u32, flags: i32) -> i32 {
+    let known = matches!(
+        kernel32::lock()
+            .objects
+            .get(crate::HANDLE::from_raw(handle)),
+        Some(Object::File(_))
+    );
+    if !known {
+        set_errno(ctx, EBADF);
+        return -1;
+    }
+    new_fd(
+        Target::File(handle),
+        flags & O_TEXT != 0,
+        flags & O_APPEND != 0,
+    )
+}
+
+/// _filbuf: the next character of an empty stream buffer (EOF at the end). Streams here are
+/// unbuffered (_cnt stays 0), so getc's inline expansion always lands here.
+// Wine: dlls/msvcrt/file.c _filbuf (refills the buffer and returns its first byte).
+#[win32_derive::dllexport(cdecl)]
+pub fn _filbuf(ctx: &mut Context, file: u32) -> i32 {
+    fgetc(ctx, file)
+}
+
+/// _flsbuf: write `c` when the stream buffer is full (putc's inline expansion); unbuffered here.
+// Wine: dlls/msvcrt/file.c _flsbuf (flushes the buffer and writes c, returning it or EOF).
+#[win32_derive::dllexport(cdecl)]
+pub fn _flsbuf(ctx: &mut Context, c: i32, file: u32) -> i32 {
+    fputc(ctx, c, file)
+}
+
+/// struct _stat (32-bit): st_dev, st_ino, st_mode, st_nlink, st_uid, st_gid, st_rdev, st_size,
+/// st_atime, st_mtime, st_ctime; times unknown (0), as _stat64's.
+// Wine: dlls/msvcrt/file.c _stat (_stat64 converted): -1 with ENOENT for no such path.
+#[win32_derive::dllexport(cdecl)]
+pub fn _stat(ctx: &mut Context, path: u32, buf: u32) -> i32 {
+    let name = ctx.memory.read_str(path);
+    let Some((size, dir)) = stat_path(&name) else {
+        set_errno(ctx, ENOENT);
+        return -1;
+    };
+    for i in 0..36u32 {
+        ctx.memory.write::<u8>(buf.wrapping_add(i), 0);
+    }
+    let drive = kernel32::drive_letter(&name).map_or(2, |d| u32::from(d.wrapping_sub(b'A')));
+    let mode = if dir { S_IFDIR | 0o111 } else { S_IFREG } | 0o444 | 0o222;
+    ctx.memory.write::<u32>(buf, drive);
+    ctx.memory.write::<u16>(buf.wrapping_add(6), mode);
+    ctx.memory.write::<i16>(buf.wrapping_add(8), 1);
+    ctx.memory.write::<u32>(buf.wrapping_add(16), drive);
+    ctx.memory.write::<u32>(
+        buf.wrapping_add(20),
+        u32::try_from(size).unwrap_or(u32::MAX),
+    );
+    0
+}
+
+/// struct _finddata_t (32-bit): attrib, time_create, time_access, time_write, size, name[260].
+fn write_find32(ctx: &mut Context, buf: u32, e: &kernel32::FindEntry) {
+    for i in 0..280u32 {
+        ctx.memory.write::<u8>(buf.wrapping_add(i), 0);
+    }
+    ctx.memory
+        .write::<u32>(buf, if e.is_dir { 0x10 } else { 0x20 });
+    ctx.memory.write::<u32>(
+        buf.wrapping_add(16),
+        u32::try_from(e.size).unwrap_or(u32::MAX),
+    );
+    for (i, &c) in e.name.as_bytes().iter().take(259).enumerate() {
+        ctx.memory
+            .write::<u8>(buf.wrapping_add(20).wrapping_add(i as u32), c);
+    }
+}
+
+/// _findfirst: the first match of a pattern, and a handle for _findnext; -1 with ENOENT.
+// Wine: dlls/msvcrt/dir.c _findfirst (FindFirstFileA, msvcrt_fttofd for the entry).
+#[win32_derive::dllexport(cdecl)]
+pub fn _findfirst(ctx: &mut Context, pattern: u32, buf: u32) -> i32 {
+    let pattern = ctx.memory.read_str(pattern);
+    let entries = kernel32::find_entries(&pattern);
+    let Some(first) = entries.first() else {
+        set_errno(ctx, ENOENT);
+        return -1;
+    };
+    write_find32(ctx, buf, first);
+    kernel32::lock()
+        .objects
+        .add(Object::FindHandle(kernel32::FindHandle {
+            entries,
+            index: 1,
+        }))
+        .to_raw() as i32
+}
+
+/// _findnext: the next match; -1 with ENOENT after the last.
+// Wine: dlls/msvcrt/dir.c _findnext (FindNextFileA).
+#[win32_derive::dllexport(cdecl)]
+pub fn _findnext(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
+    let entry = {
+        let mut k = kernel32::lock();
+        match k.objects.get_mut(crate::HANDLE::from_raw(handle)) {
+            Some(Object::FindHandle(find)) => {
+                let e = find.entries.get(find.index).map(|e| kernel32::FindEntry {
+                    name: e.name.clone(),
+                    size: e.size,
+                    is_dir: e.is_dir,
+                });
+                find.index = find.index.wrapping_add(1);
+                e
+            }
+            _ => None,
+        }
+    };
+    match entry {
+        Some(e) => {
+            write_find32(ctx, buf, &e);
+            0
+        }
+        None => {
+            set_errno(ctx, ENOENT);
+            -1
+        }
+    }
+}
+
+/// _chmod: only _S_IWRITE (0x80) matters on Windows (read-only or not); files here carry no
+/// read-only attribute, so making one read-only is a faked site. -1 with ENOENT for no file.
+// Wine: dlls/msvcrt/file.c _chmod/_wchmod: GetFileAttributesW, then SetFileAttributesW with
+// FILE_ATTRIBUTE_READONLY set or cleared.
+#[win32_derive::dllexport(cdecl)]
+pub fn _chmod(ctx: &mut Context, path: u32, mode: i32) -> i32 {
+    let name = ctx.memory.read_str(path);
+    if !host::fs::exists(&kernel32::resolve_path(&name)) {
+        super::path::set_oserr(ctx, 2);
+        return -1;
+    }
+    if mode & 0x80 == 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "msvcrt",
+            "_chmod read-only ignored (files carry no read-only attribute)"
+        );
+    }
+    0
 }

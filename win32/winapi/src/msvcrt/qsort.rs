@@ -188,3 +188,31 @@ pub fn qsort(ctx: &mut Context, base: u32, nmemb: u32, size: u32, compar: u32) {
     }
     .sort(base, nmemb);
 }
+
+/// bsearch: the element of the sorted array at `base` that compares equal to `key`, or NULL.
+/// Not part of the FreeBSD port above: a plain binary search probing the middle element
+/// (lower middle) first, as msvcrt's does, so the comparator sees the same calls.
+// Wine: dlls/msvcrt/misc.c bsearch (bsearch_s: probes min + (max - min) / 2; EINVAL and NULL
+// for a zero size or a NULL comparator).
+#[win32_derive::dllexport(cdecl)]
+pub fn bsearch(ctx: &mut Context, key: u32, base: u32, nmemb: u32, size: u32, compar: u32) -> u32 {
+    if size == 0 || compar == 0 {
+        super::set_errno(ctx, super::EINVAL);
+        return 0;
+    }
+    let (mut min, mut max) = (0i64, i64::from(nmemb).wrapping_sub(1));
+    while min <= max {
+        let cursor = min.wrapping_add(max.wrapping_sub(min) / 2);
+        let elem = base.wrapping_add((cursor as u32).wrapping_mul(size));
+        let ret = super::call_cdecl(ctx, compar, &[key, elem]);
+        if ret == 0 {
+            return elem;
+        }
+        if ret < 0 {
+            max = cursor.wrapping_sub(1);
+        } else {
+            min = cursor.wrapping_add(1);
+        }
+    }
+    0
+}

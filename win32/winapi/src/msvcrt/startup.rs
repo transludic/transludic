@@ -598,3 +598,118 @@ mod lock_tests {
         _unlock(&mut ctx, -1);
     }
 }
+
+/// _wgetenv: getenv's value as UTF-16, in a guest copy kept while the value stays the same.
+// Wine: dlls/msvcrt/environ.c _wgetenv (NULL name: EINVAL and NULL; otherwise the value in
+// _wenviron, or NULL).
+#[win32_derive::dllexport(cdecl)]
+pub fn _wgetenv(ctx: &mut Context, name: u32) -> u32 {
+    if name == 0 {
+        super::set_errno(ctx, EINVAL);
+        return 0;
+    }
+    // The name and value convert through the ANSI code page (Wine keeps _wenviron in step with
+    // _environ by MultiByteToWideChar(CP_ACP)); an unmappable name character becomes '?'.
+    let wname: Vec<u8> = ctx
+        .memory
+        .read_wstr(name)
+        .into_vec()
+        .into_iter()
+        .map(|c| kernel32::unicode_to_cp1252(c).unwrap_or(b'?'))
+        .collect();
+    let narrow = gstr(ctx, &wname);
+    let value = getenv(ctx, narrow);
+    kernel32::lock().process_heap.free(&mut ctx.memory, narrow);
+    if value == 0 {
+        return 0;
+    }
+    let text: Vec<u16> = ctx
+        .memory
+        .read_cstr(value)
+        .iter()
+        .map(|&b| kernel32::cp1252_to_unicode(b))
+        .collect();
+    let key = wname.to_ascii_uppercase();
+    if let Some((v, addr)) = state().wide_env.get(&key) {
+        if *v == text {
+            return *addr;
+        }
+    }
+    let bytes = u32::try_from(text.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(1)
+        .saturating_mul(2);
+    let addr = galloc(ctx, bytes);
+    for (i, &c) in text.iter().enumerate() {
+        ctx.memory
+            .write::<u16>(addr.wrapping_add((i as u32).wrapping_mul(2)), c);
+    }
+    state().wide_env.insert(key, (text, addr));
+    addr
+}
+
+/// system: there is no command interpreter to run commands with. system(NULL) says so (0,
+/// errno ENOENT) and a command fails (-1, ENOENT), as msvcrt does when it can't start one.
+// Wine: dlls/msvcrt/process.c system/_wsystem: NULL asks whether %COMSPEC% (default "cmd")
+// exists (1); a command runs as "comspec /c cmd" through msvcrt_spawn, which gives -1 with
+// msvcrt_set_errno(GetLastError()) when CreateProcess fails. Wine always finds cmd; we have
+// none, so we differ (faked).
+#[win32_derive::dllexport(cdecl)]
+pub fn system(ctx: &mut Context, cmd: u32) -> i32 {
+    crate::faked::faked!(
+        kind: "differs",
+        "msvcrt",
+        "system: no command interpreter (system(NULL) is 0, commands fail with ENOENT)"
+    );
+    super::set_errno(ctx, super::ENOENT);
+    if cmd == 0 { 0 } else { -1 }
+}
+
+/// _beginthreadex: CreateThread with the program's start routine (already __stdcall
+/// unsigned (void *), so it needs no trampoline here); 0 and EINVAL for no routine.
+// Wine: dlls/msvcrt/thread.c _beginthreadex (MSVCRT_CHECK_PMT(start_address), then CreateThread
+// via a trampoline that calls _endthreadex with the routine's result; a failed CreateThread
+// gives 0 with msvcrt_set_errno).
+#[win32_derive::dllexport(cdecl)]
+pub fn _beginthreadex(
+    ctx: &mut Context,
+    security: u32,
+    stack_size: u32,
+    start: u32,
+    arg: u32,
+    flags: u32,
+    id: u32,
+) -> u32 {
+    if start == 0 {
+        super::set_errno(ctx, EINVAL);
+        return 0;
+    }
+    kernel32::CreateThread(
+        ctx,
+        crate::Ptr::new(security),
+        stack_size,
+        crate::Ptr::new(start),
+        crate::Ptr::new(arg),
+        flags,
+        crate::Ptr::new(id),
+    )
+    .to_raw()
+}
+
+/// _endthreadex: end the calling thread with `code`.
+// Wine: dlls/msvcrt/thread.c _endthreadex (frees the thread data, then ExitThread(retval)).
+#[win32_derive::dllexport(cdecl)]
+pub fn _endthreadex(ctx: &mut Context, code: u32) {
+    kernel32::ExitThread(ctx, code);
+}
+
+/// _chkesp: debug builds call it after each call to check the stack pointer (ZF set when it
+/// matched). msvcrt only reports a mismatch, then continues; here no check is made. It must
+/// keep eax (the checked call's result), so it returns it.
+// Wine: dlls/msvcrt/misc.c _chkesp (asm: returns if ZF; otherwise chkesp_fail logs ERR and
+// DebugBreak()s, then returns with eax, ecx and edx kept).
+#[win32_derive::dllexport(cdecl)]
+pub fn _chkesp(ctx: &mut Context) -> u32 {
+    crate::faked::faked!("msvcrt", "_chkesp: stack pointer check not made");
+    ctx.cpu.regs.eax
+}
