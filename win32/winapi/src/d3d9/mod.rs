@@ -174,6 +174,8 @@ pub struct Object {
     pub format: u32,
     pub usage: u32,
     pub pool: u32,
+    /// Textures and buffers in D3DPOOL_MANAGED: SetPriority's value (wined3d resource priority).
+    pub priority: u32,
     pub size: u32,
     /// Guest memory behind Lock, allocated on the first lock (0 until then).
     pub data: u32,
@@ -1629,6 +1631,24 @@ fn set_private_data(
         com_release(ctx, private_object(&old));
     }
     S_OK
+}
+
+/// SetPriority of a texture or buffer: a managed resource keeps the new priority and answers the
+/// previous one; any other pool ignores it and answers 0.
+// Wine: dlls/wined3d/resource.c wined3d_resource_set_priority (d3d9/texture.c, buffer.c);
+// checks: dlls/d3d9/tests/device.c test_resource_priority.
+fn set_priority(this: u32, priority: u32) -> u32 {
+    const D3DPOOL_MANAGED: u32 = 1;
+    match lock().objects.get_mut(&this) {
+        Some(o) if o.pool == D3DPOOL_MANAGED => std::mem::replace(&mut o.priority, priority),
+        _ => 0,
+    }
+}
+
+/// GetPriority of a texture or buffer.
+// Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
+fn get_priority(this: u32) -> u32 {
+    lock().objects.get(&this).map_or(0, |o| o.priority)
 }
 
 /// GetPrivateData: the entry's size through `size`; its bytes too when `data` isn't null and
@@ -5965,17 +5985,19 @@ pub mod IDirect3DVertexBuffer9 {
     }
 
     /// DWORD (DWORD PriorityNew)
+    // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
     #[win32_derive::dllexport]
-    pub fn SetPriority(_ctx: &mut Context, _this: u32, _PriorityNew: u32) -> u32 {
+    pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DVertexBuffer9::SetPriority");
-        0
+        set_priority(this, PriorityNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
     #[win32_derive::dllexport]
-    pub fn GetPriority(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexBuffer9::GetPriority");
-        0
+        get_priority(this)
     }
 
     /// void ()
@@ -6149,17 +6171,19 @@ pub mod IDirect3DIndexBuffer9 {
     }
 
     /// DWORD (DWORD PriorityNew)
+    // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
     #[win32_derive::dllexport]
-    pub fn SetPriority(_ctx: &mut Context, _this: u32, _PriorityNew: u32) -> u32 {
+    pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DIndexBuffer9::SetPriority");
-        0
+        set_priority(this, PriorityNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
     #[win32_derive::dllexport]
-    pub fn GetPriority(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DIndexBuffer9::GetPriority");
-        0
+        get_priority(this)
     }
 
     /// void ()
@@ -6334,17 +6358,19 @@ pub mod IDirect3DTexture9 {
     }
 
     /// DWORD (DWORD PriorityNew)
+    // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
     #[win32_derive::dllexport]
-    pub fn SetPriority(_ctx: &mut Context, _this: u32, _PriorityNew: u32) -> u32 {
+    pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DTexture9::SetPriority");
-        0
+        set_priority(this, PriorityNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
     #[win32_derive::dllexport]
-    pub fn GetPriority(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::GetPriority");
-        0
+        get_priority(this)
     }
 
     /// void ()
@@ -6586,17 +6612,19 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// DWORD (DWORD PriorityNew)
+    // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
     #[win32_derive::dllexport]
-    pub fn SetPriority(_ctx: &mut Context, _this: u32, _PriorityNew: u32) -> u32 {
+    pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DCubeTexture9::SetPriority");
-        0
+        set_priority(this, PriorityNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
     #[win32_derive::dllexport]
-    pub fn GetPriority(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::GetPriority");
-        0
+        get_priority(this)
     }
 
     /// void ()
@@ -6831,17 +6859,19 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// DWORD (DWORD PriorityNew)
+    // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
     #[win32_derive::dllexport]
-    pub fn SetPriority(_ctx: &mut Context, _this: u32, _PriorityNew: u32) -> u32 {
+    pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DVolumeTexture9::SetPriority");
-        0
+        set_priority(this, PriorityNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
     #[win32_derive::dllexport]
-    pub fn GetPriority(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GetPriority");
-        0
+        get_priority(this)
     }
 
     /// void ()

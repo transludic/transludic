@@ -1017,3 +1017,79 @@ fn private_data_null_empty() {
         assert_eq!(ctx.memory.read::<u32>(size), 0);
     });
 }
+
+/// SetPriority/GetPriority as Wine's test_resource_priority (dlls/d3d9/tests/device.c): a
+/// managed texture or buffer keeps its priority (SetPriority answers the previous one), other
+/// pools answer 0 and keep nothing, surfaces always answer 0.
+/// Found by: mutation (tools/mutation_check.py: SetPriority's result was never checked).
+#[test]
+fn resource_priority() {
+    in_own_process(concat!(module_path!(), "::resource_priority"), || {
+        let mut ctx = context();
+        // (pool, can_set_priority): Wine's test_data.
+        for (k, (pool, can)) in [(0u32, false), (2, false), (1, true), (3, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let base = 0x9000_0100 + 0x10 * k as u32;
+            let (tex, cube, vol, vb, ib, surf) =
+                (base, base + 1, base + 2, base + 3, base + 4, base + 5);
+            {
+                let mut st = lock();
+                for o in [tex, cube, vol, vb, ib, surf] {
+                    st.objects.insert(
+                        o,
+                        Object {
+                            refs: 1,
+                            pool,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            type Pri = fn(&mut Context, u32, u32) -> u32;
+            type Get = fn(&mut Context, u32) -> u32;
+            let ifaces: [(u32, Pri, Get); 5] = [
+                (
+                    tex,
+                    IDirect3DTexture9::SetPriority,
+                    IDirect3DTexture9::GetPriority,
+                ),
+                (
+                    cube,
+                    IDirect3DCubeTexture9::SetPriority,
+                    IDirect3DCubeTexture9::GetPriority,
+                ),
+                (
+                    vol,
+                    IDirect3DVolumeTexture9::SetPriority,
+                    IDirect3DVolumeTexture9::GetPriority,
+                ),
+                (
+                    vb,
+                    IDirect3DVertexBuffer9::SetPriority,
+                    IDirect3DVertexBuffer9::GetPriority,
+                ),
+                (
+                    ib,
+                    IDirect3DIndexBuffer9::SetPriority,
+                    IDirect3DIndexBuffer9::GetPriority,
+                ),
+            ];
+            for (o, set, get) in ifaces {
+                assert_eq!(get(&mut ctx, o), 0, "pool {pool}");
+                assert_eq!(set(&mut ctx, o, 1), 0, "pool {pool}");
+                if can {
+                    assert_eq!(get(&mut ctx, o), 1);
+                    assert_eq!(set(&mut ctx, o, 2), 1);
+                    assert_eq!(get(&mut ctx, o), 2);
+                } else {
+                    assert_eq!(get(&mut ctx, o), 0, "pool {pool}");
+                }
+            }
+            assert_eq!(IDirect3DSurface9::GetPriority(&mut ctx, surf), 0);
+            assert_eq!(IDirect3DSurface9::SetPriority(&mut ctx, surf, 1), 0);
+            assert_eq!(IDirect3DSurface9::GetPriority(&mut ctx, surf), 0);
+        }
+    });
+}
