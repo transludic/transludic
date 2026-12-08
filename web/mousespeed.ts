@@ -4,9 +4,11 @@
 //
 // The default is below 1. The page hands a program the browser's movementX/Y, the pointer's motion in CSS
 // pixels, as Windows hands a program the cursor's motion. These games were tuned for the 400-800 DPI mice of
-// their day. Deus Ex at its default MouseSensitivity 3 turns about 0.17 degrees per count (native dxd_prog,
-// THESEUS_INPUT look:40,0: a 38 px shift at 640x480, 90 degree FOV). That is 70 degrees per inch on a 400 DPI
-// mouse, but 270 on today's 1600 DPI ones, and a player on the live demo spun "wildly". At 0.5 the game cursor
+// their day. Deus Ex at its default MouseSensitivity 3 turns about 0.13 degrees per count, linearly (native
+// dxd_prog, THESEUS_INPUT: look:2,0 shifts the view 2 px at 640x480, look:40,0 37 px; DefaultFOV 75; the page
+// under pointer lock at speed 1: 19 px for 20 px of motion, in 1 or 10 px steps alike). That is about 50
+// degrees per inch on a 400 DPI mouse, but 210 on today's 1600 DPI ones, and a player on the live demo spun
+// around. At 0.5 the game cursor
 // also moves about as fast on screen as the desktop pointer does on a page that shows the game's 640x480 at
 // twice its size. That is also how fast it moves without the lock, where it goes under the pointer.
 
