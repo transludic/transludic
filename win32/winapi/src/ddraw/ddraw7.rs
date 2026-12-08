@@ -553,6 +553,7 @@ pub mod IDirectDrawSurface7 {
         todo!()
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_Flip
     #[win32_derive::dllexport]
     pub fn Flip(
         ctx: &mut Context,
@@ -644,6 +645,7 @@ pub mod IDirectDrawSurface7 {
         todo!()
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_GetPixelFormat
     #[win32_derive::dllexport]
     pub fn GetPixelFormat(ctx: &mut Context, _this: u32, _lpDDPixelFormat: u32) -> DD {
         let Some(bpp) = state()
@@ -705,6 +707,7 @@ pub mod IDirectDrawSurface7 {
         DD::OK // our surfaces are never lost
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_Lock
     #[win32_derive::dllexport]
     pub fn Lock(
         ctx: &mut Context,
@@ -775,6 +778,7 @@ pub mod IDirectDrawSurface7 {
         todo!()
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_Unlock
     #[win32_derive::dllexport]
     pub fn Unlock(ctx: &mut Context, _this: u32, _lpSurfaceData: u32) -> DD {
         let surfaces = state().surf.borrow_mut();

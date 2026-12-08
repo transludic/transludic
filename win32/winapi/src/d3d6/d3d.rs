@@ -974,6 +974,7 @@ pub mod IDirect3DDevice3 {
         DD_OK
     }
 
+    // Wine: dlls/ddraw/device.c d3d_device3_SetLightState
     /// HRESULT (D3DLIGHTSTATETYPE dwLightStateType; DWORD dwLightState)
     #[win32_derive::dllexport]
     pub fn SetLightState(

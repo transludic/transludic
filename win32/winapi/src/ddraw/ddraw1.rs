@@ -478,6 +478,7 @@ pub mod IDirectDrawSurface {
         todo!()
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface1_Flip
     #[win32_derive::dllexport]
     pub fn Flip(
         ctx: &mut Context,
@@ -565,6 +566,7 @@ pub mod IDirectDrawSurface {
         todo!()
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface1_GetPixelFormat
     #[win32_derive::dllexport]
     pub fn GetPixelFormat(ctx: &mut Context, this: u32, lpDDPixelFormat: u32) -> DD {
         let Some(bpp) = state()
@@ -722,6 +724,7 @@ pub mod IDirectDrawSurface {
         DD::OK
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface1_Unlock
     #[win32_derive::dllexport]
     pub fn Unlock(ctx: &mut Context, this: u32, _lpRect: u32) -> DD {
         let surfaces = state().surf.borrow_mut();
