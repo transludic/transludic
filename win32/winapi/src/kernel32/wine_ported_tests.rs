@@ -1248,6 +1248,75 @@ fn copy_file_w() {
     });
 }
 
+// ---- file.c test_CreateFileA (1302-1313): GetTempFileNameA makes the file; CREATE_NEW of it
+// fails with ERROR_FILE_EXISTS (issue 494)
+
+#[test]
+fn create_new_existing_file() {
+    in_own_process(
+        concat!(module_path!(), "::create_new_existing_file"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("createnew");
+            put_a(&mut ctx, 0x2000, b".\\\0");
+            put_a(&mut ctx, 0x2100, b"pfx\0");
+            // 1305-1306 GetTempFileNameA(unique 0) creates a file
+            assert_ne!(GetTempFileNameA(&mut ctx, 0x2000, 0x2100, 0, 0x2200), 0);
+            // 1308-1313
+            set_last_error(0xdeadbeef);
+            let h = CreateFileA(
+                &mut ctx,
+                Ptr::new(0x2200),
+                0x8000_0000,
+                0,
+                Ptr::new(0),
+                Ok(CreationDisposition::CREATE_NEW),
+                0x1000_0000, // FILE_FLAG_RANDOM_ACCESS
+                0,
+            );
+            assert!(h.is_invalid());
+            assert_eq!(last_error(), 80); // ERROR_FILE_EXISTS
+            // A second GetTempFileNameA(unique 0) skips the existing name and makes another.
+            assert_ne!(GetTempFileNameA(&mut ctx, 0x2000, 0x2100, 0, 0x2400), 0);
+            assert_ne!(get_a(&ctx, 0x2200, 16), get_a(&ctx, 0x2400, 16));
+            std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
+}
+
+// ---- timer.c test_timer (25-50): SetWaitableTimer takes a positive due time (an absolute
+// FILETIME) and a negative one (relative); NtSetTimer: an absolute time already past (the
+// test's 10000, in 1601) fires at once, one in the future doesn't.
+
+#[test]
+fn waitable_timer_due_times() {
+    in_own_process(
+        concat!(module_path!(), "::waitable_timer_due_times"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let h = CreateWaitableTimerA(&mut ctx, 0, true, 0);
+            assert!(!h.is_null());
+            // 35-37 (and past: signalled at once)
+            ctx.memory.write::<i64>(BUF, 10000);
+            assert!(SetWaitableTimer(&mut ctx, h, BUF, 0x1f4, 0, 0, false));
+            assert_eq!(WaitForSingleObject(&mut ctx, h, 0), 0);
+            // An hour from now (GetSystemTimeAsFileTime + 36e9): not yet.
+            GetSystemTimeAsFileTime(&mut ctx, BUF);
+            let now = ctx.memory.read::<i64>(BUF);
+            ctx.memory.write::<i64>(BUF, now + 36_000_000_000);
+            assert!(SetWaitableTimer(&mut ctx, h, BUF, 0, 0, 0, false));
+            assert_eq!(WaitForSingleObject(&mut ctx, h, 0), 0x102); // WAIT_TIMEOUT
+            // 45-47 relative: an hour from now, not yet
+            ctx.memory.write::<i64>(BUF, -36_000_000_000);
+            assert!(SetWaitableTimer(&mut ctx, h, BUF, 0x1f4, 0, 0, false));
+            assert_eq!(WaitForSingleObject(&mut ctx, h, 0), 0x102);
+            assert!(CloseHandle(&mut ctx, h));
+        },
+    );
+}
+
 // ---- file.c test_LockFile (2292-2352)
 
 #[test]

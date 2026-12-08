@@ -69,9 +69,12 @@ fn index_of(atom: u16) -> Option<usize> {
     atom.checked_sub(0xc000).map(usize::from)
 }
 
-/// An integral atom: a pointer with a zero high word (MAKEINTATOM) is one, 0 with
-/// ERROR_INVALID_PARAMETER from 0xC000 on; a string "#<decimal>" is one too (below 0xC000).
-/// None: a string atom's name.
+/// An integral atom. Wine: dlls/kernel32/atom.c check_integral_atom: a pointer with a zero
+/// high word (MAKEINTATOM) is one, 0 with ERROR_INVALID_PARAMETER from 0xC000 on. Then
+/// dlls/ntdll/unix/sync.c is_integral_atom (NtAddAtom/NtFindAtom): a name that is '#' and
+/// nothing but one or more decimal digits is one, the number taken mod 0x10000 (RTL_ATOM
+/// arithmetic: "#70000" is 4464); 0 or 0xC000 and up is ERROR_INVALID_PARAMETER ("#0",
+/// "#49152"). Anything else ("#", "#+5", "#12a") is a string atom's name: None.
 fn int_atom(ctx: &Context, p: u32) -> Option<u16> {
     if p >> 16 == 0 {
         if p >= 0xc000 {
@@ -81,9 +84,19 @@ fn int_atom(ctx: &Context, p: u32) -> Option<u16> {
         return Some(p as u16);
     }
     let s = ctx.memory.read_str(p);
-    s.strip_prefix('#')
-        .and_then(|n| n.parse::<u16>().ok())
-        .filter(|&n| n < 0xc000)
+    let digits = s.strip_prefix('#')?;
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let atom = digits.bytes().fold(0u16, |a, c| {
+        a.wrapping_mul(10)
+            .wrapping_add(u16::from(c.wrapping_sub(b'0')))
+    });
+    if atom == 0 || atom >= 0xc000 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return Some(0);
+    }
+    Some(atom)
 }
 
 /// The longest atom name (MAX_ATOM_LEN).
@@ -137,6 +150,11 @@ pub fn GlobalFindAtomA(ctx: &mut Context, lpString: u32) -> u16 {
         return a;
     }
     let s = ctx.memory.read_str(lpString);
+    // Wine: an empty name converts to no characters: ERROR_INVALID_PARAMETER.
+    if s.is_empty() {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     let found = atoms()
         .names
         .iter()
@@ -404,6 +422,37 @@ mod edge_tests {
             assert_eq!(GlobalGetAtomNameA(&mut ctx, a, 0x3000, 4), 3);
             assert_eq!(ctx.memory.read::<[u8; 4]>(0x3000), *b"Abc\0");
             assert_eq!(GlobalGetAtomNameA(&mut ctx, 0xffff, 0x3000, 16), 0);
+            // Wine's is_integral_atom (dlls/ntdll/unix/sync.c): "#<digits>" is integral, its
+            // number taken mod 0x10000; 0 and 0xC000 up are ERROR_INVALID_PARAMETER; "#",
+            // "#+5" and "#12a" are string names. An empty name is ERROR_INVALID_PARAMETER for
+            // GlobalFindAtomA too (atom.c: no characters converted).
+            for (name, want, err) in [
+                (&b"#1234\0"[..], 1234u16, None),
+                (b"#70000\0", 4464, None),
+                (b"#0\0", 0, Some(87)),
+                (b"#49152\0", 0, Some(87)),
+            ] {
+                put(&mut ctx, name);
+                super::super::set_last_error(0xdeadbeef);
+                assert_eq!(GlobalAddAtomA(&mut ctx, s), want, "{name:?}");
+                assert_eq!(GlobalFindAtomA(&mut ctx, s), want, "{name:?}");
+                assert_eq!(
+                    super::super::last_error(),
+                    err.unwrap_or(0xdeadbeef),
+                    "{name:?}"
+                );
+            }
+            for name in [&b"#\0"[..], b"#+5\0", b"#12a\0"] {
+                put(&mut ctx, name);
+                let atom = GlobalAddAtomA(&mut ctx, s);
+                assert!(atom >= 0xc000, "{name:?} is a string atom");
+                assert_eq!(GlobalDeleteAtom(&mut ctx, atom), 0);
+            }
+            put(&mut ctx, b"\0");
+            super::super::set_last_error(0xdeadbeef);
+            assert_eq!(GlobalFindAtomA(&mut ctx, s), 0);
+            assert_eq!(super::super::last_error(), 87);
+
             // A full table: 0x4000 string atoms, then none.
             for i in 1..0x4000 {
                 put(&mut ctx, format!("n{i}\0").as_bytes());

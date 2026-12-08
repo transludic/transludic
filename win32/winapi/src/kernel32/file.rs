@@ -467,7 +467,10 @@ pub(super) fn create_file(
     }
     match dwCreationDisposition {
         CreationDisposition::CREATE_NEW => {
-            opts.create_new(true);
+            // Windows creates the file even for read-only access (Wine's file.c
+            // test_CreateFileA opens its temp file GENERIC_READ, CREATE_NEW); the host's
+            // create_new needs write access.
+            opts.write(true).create_new(true);
         }
         CreationDisposition::CREATE_ALWAYS => {
             opts.create(true).truncate(true);
@@ -509,7 +512,14 @@ pub(super) fn create_file(
             } else {
                 log::debug!("CreateFile({name:?} => {path:?}): {err} (again)");
             }
-            let code = super::io_error_code(&err);
+            // Wine: dlls/kernelbase/file.c CreateFileW: a CREATE_NEW refused because the file
+            // exists (STATUS_OBJECT_NAME_COLLISION) is ERROR_FILE_EXISTS, not
+            // ERROR_ALREADY_EXISTS (issue 494: GetTempFileName's loop retries only on 80).
+            let code = if err.kind() == std::io::ErrorKind::AlreadyExists {
+                80 // ERROR_FILE_EXISTS
+            } else {
+                super::io_error_code(&err)
+            };
             super::set_last_error(code);
             if plain_open && err.kind() == std::io::ErrorKind::NotFound {
                 missing(name, Some((code, generation)));

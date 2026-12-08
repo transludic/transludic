@@ -759,8 +759,13 @@ impl FileMapping {
     }
 }
 
-/// The views mapped, by address: their mapping names (for Mappings::remove).
-static VIEWS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+/// The file views mapped: (address, length, mapping name for Mappings::remove).
+static VIEWS: Mutex<Vec<(u32, u32, String)>> = Mutex::new(Vec::new());
+
+/// The views of shared memory handed out: (view address, the shared memory's base). Each
+/// holds the memory until UnmapViewOfFile lets go of it (issue 492: an unmap of an address
+/// that is no view must not drop a hold that another view or the mapping handle owns).
+static SHARED_VIEWS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
 /// Paging-file backed mappings' memory: (address, size, holds). A mapping object holds its
 /// memory until its last handle is closed, and each view of it until unmapped; the memory is
@@ -868,6 +873,31 @@ pub fn CreateFileMappingW(
     )
 }
 
+/// A name already in use: another handle to that mapping with ERROR_ALREADY_EXISTS, or, for
+/// an object of another kind (event, mutex...), NULL with ERROR_INVALID_HANDLE. Wine:
+/// NtCreateSection fails with STATUS_OBJECT_TYPE_MISMATCH (ERROR_INVALID_HANDLE) on a name
+/// of another object type, as the event/mutex/semaphore constructors do (event.rs named()).
+/// `None`: the name is free (or there is none).
+fn existing_mapping(name: &Option<String>) -> Option<HANDLE> {
+    let name = name.as_ref()?;
+    let mut k = lock();
+    let h = *k.names.get(name)?;
+    match k.objects.get_mut(h) {
+        Some(Object::FileMapping(m)) => {
+            m.refs = m.refs.saturating_add(1);
+            drop(k);
+            set_last_error(ERROR_ALREADY_EXISTS);
+            Some(h)
+        }
+        Some(_) => {
+            drop(k);
+            set_last_error(ERROR_INVALID_HANDLE);
+            Some(HANDLE::null())
+        }
+        None => None,
+    }
+}
+
 fn create_file_mapping(
     ctx: &mut Context,
     hFile: HANDLE,
@@ -885,16 +915,8 @@ fn create_file_mapping(
         }
         // A name made before (by this process: there is no other) is the same mapping, another
         // handle to it, with ERROR_ALREADY_EXISTS (its size stays).
-        if let Some(name) = &name {
-            let mut k = lock();
-            if let Some(&h) = k.names.get(name) {
-                if let Some(Object::FileMapping(m)) = k.objects.get_mut(h) {
-                    m.refs = m.refs.saturating_add(1);
-                    drop(k);
-                    set_last_error(ERROR_ALREADY_EXISTS);
-                    return h;
-                }
-            }
+        if let Some(h) = existing_mapping(&name) {
+            return h;
         }
         if !room_for(size as u64) {
             log::warn!("CreateFileMappingA: no room for {size:#x} bytes of shared memory");
@@ -921,6 +943,9 @@ fn create_file_mapping(
         set_last_error(0);
         return h;
     }
+    if let Some(h) = existing_mapping(&name) {
+        return h;
+    }
     let mut k = lock();
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
         log::warn!("CreateFileMappingA({hFile:?}): only file-backed mappings are supported");
@@ -942,12 +967,16 @@ fn create_file_mapping(
             "CreateFileMappingA: protect {flProtect:#x}: writes to views aren't written back"
         );
     }
-    k.objects.add(Object::FileMapping(FileMapping {
+    let h = k.objects.add(Object::FileMapping(FileMapping {
         file: hFile,
         size,
         memory: None,
         refs: 1,
-    }))
+    }));
+    if let Some(name) = name {
+        k.names.insert(name, h);
+    }
+    h
 }
 
 #[win32_derive::dllexport]
@@ -976,7 +1005,12 @@ pub fn MapViewOfFile(
         }
         drop(k);
         shared_hold(addr);
-        return addr + offset as u32;
+        let view = addr + offset as u32;
+        SHARED_VIEWS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((view, addr));
+        return view;
     }
     let (file_h, size) = (m.file, m.size);
     let len = if dwNumberOfBytesToMap != 0 {
@@ -1011,22 +1045,51 @@ pub fn MapViewOfFile(
     }
     let _ = file.seek(SeekFrom::Start(pos));
     drop(k);
-    VIEWS.lock().unwrap().push((addr, desc));
+    VIEWS.lock().unwrap().push((addr, len.max(1), desc));
     addr
 }
 
+/// UnmapViewOfFile. Wine: dlls/kernelbase/memory.c UnmapViewOfFile -> NtUnmapViewOfSection:
+/// an address in a view unmaps that view (dlls/ntdll/unix/virtual.c find_view); any other is
+/// STATUS_NOT_MAPPED_VIEW, ERROR_INVALID_ADDRESS (kernel32/tests/virtual.c 1150-1162: memory
+/// from VirtualAlloc, an address inside it, 0xdeadbeef). A view of shared memory lets go of
+/// its hold on the memory; its last holder unmaps it.
 #[win32_derive::dllexport]
 pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
-    let mut views = VIEWS.lock().unwrap();
-    let Some(i) = views.iter().position(|(a, _)| *a == lpBaseAddress) else {
-        // A view of shared memory (not in VIEWS): its hold on the memory goes.
+    const ERROR_INVALID_ADDRESS: u32 = 487;
+    let a = lpBaseAddress;
+    let mut views = VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(i) = views
+        .iter()
+        .position(|&(v, len, _)| a >= v && a.wrapping_sub(v) < len)
+    {
+        let (addr, _, desc) = views.remove(i);
         drop(views);
-        return shared_release(lpBaseAddress);
-    };
-    let (addr, desc) = views.remove(i);
+        super::state::mappings().remove(addr, &desc);
+        return true;
+    }
     drop(views);
-    super::state::mappings().remove(addr, &desc);
-    true
+    let mut shared_views = SHARED_VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The view at this address, else the nearest one below it in the same shared memory.
+    let size_of = |base: u32| shared().iter().find(|e| e.0 == base).map_or(0, |e| e.1);
+    let found = shared_views
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(v, base))| v <= a && a >= base && a.wrapping_sub(base) < size_of(base))
+        .max_by_key(|&(_, &(v, _))| v)
+        .map(|(i, _)| i);
+    let Some(i) = found else {
+        drop(shared_views);
+        set_last_error(ERROR_INVALID_ADDRESS);
+        return false;
+    };
+    let (_, base) = shared_views.remove(i);
+    drop(shared_views);
+    shared_release(base)
 }
 
 /// The CRT's _endthreadex in a DLL-loaded thread: the library isn't unloaded.
@@ -1105,6 +1168,37 @@ mod tests {
                 assert!(mapped(view), "a view still holds the memory");
                 assert!(UnmapViewOfFile(&mut ctx, view));
                 assert!(!mapped(view), "nothing holds the memory");
+
+                // Issue 492: unmapping it again, or an address that is no view, fails
+                // with ERROR_INVALID_ADDRESS (kernel32/tests/virtual.c 1150-1162) and leaves
+                // other holds alone.
+                let h4 = create(&mut ctx, 0x1000);
+                let v4 = MapViewOfFile(&mut ctx, h4, 6, 0, 0, 0);
+                assert!(UnmapViewOfFile(&mut ctx, v4));
+                crate::kernel32::set_last_error(0xdeadbeef);
+                assert!(!UnmapViewOfFile(&mut ctx, v4));
+                assert_eq!(crate::kernel32::last_error(), 487);
+                assert!(!UnmapViewOfFile(&mut ctx, 0xdeadbeef));
+                assert_eq!(crate::kernel32::last_error(), 487);
+                assert!(mapped(v4), "the handle still holds the memory");
+                assert!(crate::kernel32::CloseHandle(&mut ctx, h4));
+                assert!(!mapped(v4));
+
+                // A name that belongs to an event: ERROR_INVALID_HANDLE, and the event keeps
+                // its name.
+                ctx.memory[name..][..4].copy_from_slice(b"evt\0");
+                let ev = crate::kernel32::CreateEventA(
+                    &mut ctx,
+                    Ptr::new(0),
+                    true,
+                    false,
+                    Ptr::new(name),
+                );
+                assert!(!ev.is_null());
+                assert!(create(&mut ctx, 0x1000).is_null());
+                assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_HANDLE);
+                assert!(crate::kernel32::CloseHandle(&mut ctx, ev));
+                ctx.memory[name..][..4].copy_from_slice(b"map\0");
 
                 // The name went with the mapping: a new one.
                 let h3 = create(&mut ctx, 0x1000);

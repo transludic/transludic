@@ -37,8 +37,12 @@ pub fn lstrlenA(ctx: &mut Context, lpString: Ptr<u8>) -> i32 {
 pub fn lstrcpyA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> u32 {
     // Wine: dlls/kernel32/virtual.c lstrcpyA: strcpy under __TRY; a fault is NULL with
     // ERROR_INVALID_PARAMETER.
+    // (a NULL source faults in strlen too: the same answer)
     let bytes = ctx.memory.read_cstr(lpString2.addr).to_vec();
-    if lpString1.addr == 0 || !crate::guest::write_cstr(&mut ctx.memory, lpString1.addr, &bytes) {
+    if lpString1.addr == 0
+        || lpString2.addr == 0
+        || !crate::guest::write_cstr(&mut ctx.memory, lpString1.addr, &bytes)
+    {
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
@@ -52,7 +56,9 @@ pub fn lstrcatA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> u3
     let dst_len = ctx.memory.read_cstr(lpString1.addr).len() as u32;
     let bytes = ctx.memory.read_cstr(lpString2.addr).to_vec();
     let end = lpString1.addr.checked_add(dst_len);
+    // (a NULL source faults in strcat too: the same answer)
     if lpString1.addr == 0
+        || lpString2.addr == 0
         || !end.is_some_and(|end| crate::guest::write_cstr(&mut ctx.memory, end, &bytes))
     {
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
@@ -166,6 +172,22 @@ pub fn lstrcmpiA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i
 mod tests {
     use super::*;
     use crate::test_util::context;
+
+    /// lstrcpyA/lstrcatA with a NULL source: Wine's strcpy/strcat fault under __TRY
+    /// (dlls/kernel32/virtual.c lstrcpyA, lstrcatA): NULL with ERROR_INVALID_PARAMETER, the
+    /// destination untouched.
+    #[test]
+    fn lstrcpy_lstrcat_null_source() {
+        let mut ctx = context();
+        ctx.memory.write::<[u8; 4]>(0x2000, *b"abc\0");
+        crate::kernel32::set_last_error(0xdeadbeef);
+        assert_eq!(lstrcpyA(&mut ctx, Ptr::new(0x2000), Ptr::new(0)), 0);
+        assert_eq!(crate::kernel32::last_error(), 87);
+        crate::kernel32::set_last_error(0xdeadbeef);
+        assert_eq!(lstrcatA(&mut ctx, Ptr::new(0x2000), Ptr::new(0)), 0);
+        assert_eq!(crate::kernel32::last_error(), 87);
+        assert_eq!(ctx.memory.read::<[u8; 4]>(0x2000), *b"abc\0");
+    }
 
     /// lstrlenA/W of a string that faults (kernel32/tests/thread.c's 0xdeadbeef, null) is 0
     /// with ERROR_INVALID_PARAMETER, as Wine's KERNELBASE_lstrlenA/W; a real string its length.

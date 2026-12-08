@@ -693,8 +693,8 @@ pub fn CreateWaitableTimerA(
     })
 }
 
-/// SetWaitableTimer: the due time is FILETIME units, negative for relative ones (absolute
-/// times count from now too: the guest's clock is the host's); `lPeriod` in ms. Completion
+/// SetWaitableTimer: the due time is FILETIME units, negative for relative ones, positive an
+/// absolute UTC time (against GetSystemTimeAsFileTime's clock); `lPeriod` in ms. Completion
 /// routines aren't supported (none was seen).
 // Wine: dlls/kernelbase/sync.c SetWaitableTimer (NtSetTimer; its completion routine, an APC,
 // isn't queued here: faked)
@@ -715,16 +715,19 @@ pub fn SetWaitableTimer(
             "SetWaitableTimer: the completion routine (an APC) isn't queued"
         );
     }
-    // A relative due time (negative, 100 ns units), in ms: at most i32::MAX (the timer's due
-    // is compared as a signed difference), so even i64::MIN doesn't overflow.
-    let ms = if due < 0 {
+    // Wine: dlls/kernelbase/sync.c SetWaitableTimer -> NtSetTimer: a negative due time is
+    // relative (100 ns units), a positive one an absolute FILETIME (UTC); one already past
+    // fires at once. In ms from now: at most i32::MAX (the timer's due is compared as a signed
+    // difference), so even i64::MIN doesn't overflow.
+    let ticks = if due < 0 {
         due.unsigned_abs()
-            .checked_div(10_000)
-            .unwrap_or(0)
-            .min(i32::MAX as u64) as u32
     } else {
-        0
+        // Now as a FILETIME (GetSystemTimeAsFileTime's clock: host wall clock).
+        let (ms_1970, _) = host::wall_clock();
+        let now = ((ms_1970 / 1000.0 + 11_644_473_600.0) * 1e7) as u64;
+        (due as u64).saturating_sub(now)
     };
+    let ms = ticks.checked_div(10_000).unwrap_or(0).min(i32::MAX as u64) as u32;
     let mut k = lock();
     match k.objects.get_mut(hTimer) {
         Some(Object::Timer(t)) => {
