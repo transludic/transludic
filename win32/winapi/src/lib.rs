@@ -137,9 +137,11 @@ pub mod x3daudio1_1;
 ///   source), shader.c (<= 36, < 42, == 42/43) and include/d3dx9shader.h (< 43), and main.c
 ///   D3DXCheckVersion (the DLL's own version: winapi's d3dx9_27 has no D3DXCheckVersion, so no
 ///   alias answers it wrongly). Every one of those gives the same result for 27 and 30, so 30's
-///   effect vtable, IID and exports behave as 27's. (29, 31 and 35 would too; 41 differs in the
-///   <= 36 compile flag, which only HLSL source compilation reads. They aren't listed: their
-///   catalog importers, bf2142demo's RendDX9.dll for 29 among them, take exports winapi lacks.)
+///   effect vtable, IID and exports behave as 27's. Wine's d3dx9_30.spec gives the three the
+///   same signatures as d3dx9_27.spec; 30 only adds the D3DXPreprocessShader* exports, which
+///   winapi doesn't have under either name. Other versions aren't listed: bf2142demo's
+///   RendDX9.dll takes d3dx9_29 exports winapi lacks, and the importers of 31, 35 and 41
+///   haven't been checked.
 pub const DLL_ALIASES: &[(&str, &str)] = &[("sdl264", "sdl2"), ("d3dx9_30", "d3dx9_27")];
 
 /// The winapi module serving an import-table DLL stem (DLL_ALIASES, else the stem itself).

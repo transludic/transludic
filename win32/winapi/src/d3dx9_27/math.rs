@@ -61,7 +61,7 @@ fn sub3(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-/// Wine: math.c D3DXVec3Normalize (a zero vector stays zero).
+/// Wine: dlls/d3dx9_36/math.c D3DXVec3Normalize (a zero vector stays zero).
 fn normalize3(v: V3) -> V3 {
     let norm = length3(v);
     if norm == 0.0 {
@@ -71,7 +71,7 @@ fn normalize3(v: V3) -> V3 {
     }
 }
 
-/// Wine: math.c D3DXMatrixMultiply: each element m1[i][0]*m2[0][j] + ... + m1[i][3]*m2[3][j].
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixMultiply: each element m1[i][0]*m2[0][j] + ... + m1[i][3]*m2[3][j].
 fn multiply(a: &M, b: &M) -> M {
     let mut out = [[0.0f32; 4]; 4];
     for (orow, arow) in out.iter_mut().zip(a) {
@@ -83,7 +83,7 @@ fn multiply(a: &M, b: &M) -> M {
     out
 }
 
-/// Wine: math.c D3DXMatrixInverse: the inverse (Wine's cofactor order), or None when the
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixInverse: the inverse (Wine's cofactor order), or None when the
 /// determinant is 0 (Wine returns NULL and leaves the output alone).
 fn inverse(pm: &M) -> Option<(M, f32)> {
     let m = |i: usize, j: usize| pm.get(i).and_then(|r| r.get(j)).copied().unwrap_or(0.0);
@@ -154,7 +154,7 @@ fn inverse(pm: &M) -> Option<(M, f32)> {
     Some((out, det))
 }
 
-/// Wine: math.c D3DXVec3TransformCoord: (v, 1) * M divided by its w.
+/// Wine: dlls/d3dx9_36/math.c D3DXVec3TransformCoord: (v, 1) * M divided by its w.
 fn transform_coord(v: V3, m: &M) -> V3 {
     let norm = m[0][3] * v[0] + m[1][3] * v[1] + m[2][3] * v[2] + m[3][3];
     [
@@ -164,7 +164,7 @@ fn transform_coord(v: V3, m: &M) -> V3 {
     ]
 }
 
-/// Wine: math.c D3DXMatrixRotationX (identity, then cos/sin in rows 1-2); returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixRotationX (identity, then cos/sin in rows 1-2); returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXMatrixRotationX(ctx: &mut Context, pOut: u32, angle: f32) -> u32 {
     note("D3DXMatrixRotationX");
@@ -177,7 +177,7 @@ pub fn D3DXMatrixRotationX(ctx: &mut Context, pOut: u32, angle: f32) -> u32 {
     pOut
 }
 
-/// Wine: math.c D3DXMatrixRotationY; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixRotationY; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXMatrixRotationY(ctx: &mut Context, pOut: u32, angle: f32) -> u32 {
     note("D3DXMatrixRotationY");
@@ -190,7 +190,7 @@ pub fn D3DXMatrixRotationY(ctx: &mut Context, pOut: u32, angle: f32) -> u32 {
     pOut
 }
 
-/// Wine: math.c D3DXMatrixRotationZ; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixRotationZ; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXMatrixRotationZ(ctx: &mut Context, pOut: u32, angle: f32) -> u32 {
     note("D3DXMatrixRotationZ");
@@ -203,7 +203,7 @@ pub fn D3DXMatrixRotationZ(ctx: &mut Context, pOut: u32, angle: f32) -> u32 {
     pOut
 }
 
-/// Wine: math.c D3DXMatrixRotationAxis (the axis normalized first; a zero axis gives zeros);
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixRotationAxis (the axis normalized first; a zero axis gives zeros);
 /// returns out.
 #[win32_derive::dllexport]
 pub fn D3DXMatrixRotationAxis(ctx: &mut Context, pOut: u32, pV: u32, angle: f32) -> u32 {
@@ -238,7 +238,7 @@ pub fn D3DXMatrixRotationAxis(ctx: &mut Context, pOut: u32, pV: u32, angle: f32)
     pOut
 }
 
-/// Wine: math.c D3DXMatrixRotationQuaternion (no normalization of q); returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixRotationQuaternion (no normalization of q); returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXMatrixRotationQuaternion(ctx: &mut Context, pOut: u32, pQ: u32) -> u32 {
     note("D3DXMatrixRotationQuaternion");
@@ -257,7 +257,7 @@ pub fn D3DXMatrixRotationQuaternion(ctx: &mut Context, pOut: u32, pQ: u32) -> u3
     pOut
 }
 
-/// Wine: math.c D3DXMatrixTranslation; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixTranslation; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXMatrixTranslation(ctx: &mut Context, pOut: u32, x: f32, y: f32, z: f32) -> u32 {
     note("D3DXMatrixTranslation");
@@ -269,7 +269,7 @@ pub fn D3DXMatrixTranslation(ctx: &mut Context, pOut: u32, x: f32, y: f32, z: f3
     pOut
 }
 
-/// Wine: math.c D3DXMatrixOrthoLH (no checks for w, h or zf == zn); returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixOrthoLH (no checks for w, h or zf == zn); returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXMatrixOrthoLH(ctx: &mut Context, pOut: u32, w: f32, h: f32, zn: f32, zf: f32) -> u32 {
     note("D3DXMatrixOrthoLH");
@@ -282,7 +282,7 @@ pub fn D3DXMatrixOrthoLH(ctx: &mut Context, pOut: u32, w: f32, h: f32, zn: f32, 
     pOut
 }
 
-/// Wine: math.c D3DXMatrixOrthoOffCenterLH; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixOrthoOffCenterLH; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXMatrixOrthoOffCenterLH(
     ctx: &mut Context,
@@ -306,7 +306,7 @@ pub fn D3DXMatrixOrthoOffCenterLH(
     pOut
 }
 
-/// Wine: math.c D3DXMatrixPerspectiveFovLH; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixPerspectiveFovLH; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXMatrixPerspectiveFovLH(
     ctx: &mut Context,
@@ -328,7 +328,7 @@ pub fn D3DXMatrixPerspectiveFovLH(
     pOut
 }
 
-/// Wine: math.c D3DXMatrixLookAtRH: right = up x dir and upn = dir x right, each normalized
+/// Wine: dlls/d3dx9_36/math.c D3DXMatrixLookAtRH: right = up x dir and upn = dir x right, each normalized
 /// after both crosses (Wine's order); returns out.
 #[win32_derive::dllexport]
 pub fn D3DXMatrixLookAtRH(ctx: &mut Context, pOut: u32, pEye: u32, pAt: u32, pUp: u32) -> u32 {
@@ -351,7 +351,7 @@ pub fn D3DXMatrixLookAtRH(ctx: &mut Context, pOut: u32, pEye: u32, pAt: u32, pUp
     pOut
 }
 
-/// Wine: math.c D3DXPlaneFromPointNormal: (n, -point.n), read in Wine's order; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXPlaneFromPointNormal: (n, -point.n), read in Wine's order; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXPlaneFromPointNormal(ctx: &mut Context, pOut: u32, pPoint: u32, pNormal: u32) -> u32 {
     note("D3DXPlaneFromPointNormal");
@@ -368,7 +368,7 @@ fn plane_from_point_normal(ctx: &mut Context, out: u32, point: u32, n: V3) {
     ctx.memory.write::<f32>(out.wrapping_add(12), -dot3(p, n));
 }
 
-/// Wine: math.c D3DXPlaneFromPoints: the normalized (v2-v1) x (v3-v1) through v1; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXPlaneFromPoints: the normalized (v2-v1) x (v3-v1) through v1; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXPlaneFromPoints(ctx: &mut Context, pOut: u32, pV1: u32, pV2: u32, pV3: u32) -> u32 {
     note("D3DXPlaneFromPoints");
@@ -380,7 +380,7 @@ pub fn D3DXPlaneFromPoints(ctx: &mut Context, pOut: u32, pV1: u32, pV2: u32, pV3
     pOut
 }
 
-/// Wine: math.c D3DXPlaneIntersectLine: NULL for a line parallel to the plane (n.dir == 0),
+/// Wine: dlls/d3dx9_36/math.c D3DXPlaneIntersectLine: NULL for a line parallel to the plane (n.dir == 0),
 /// else pout.
 #[win32_derive::dllexport]
 pub fn D3DXPlaneIntersectLine(ctx: &mut Context, pOut: u32, pP: u32, pV1: u32, pV2: u32) -> u32 {
@@ -406,7 +406,7 @@ pub fn D3DXPlaneIntersectLine(ctx: &mut Context, pOut: u32, pP: u32, pV1: u32, p
     pOut
 }
 
-/// Wine: math.c D3DXPlaneNormalize: divided by |(a, b, c)|, or all zero when that is 0;
+/// Wine: dlls/d3dx9_36/math.c D3DXPlaneNormalize: divided by |(a, b, c)|, or all zero when that is 0;
 /// returns out.
 #[win32_derive::dllexport]
 pub fn D3DXPlaneNormalize(ctx: &mut Context, pOut: u32, pP: u32) -> u32 {
@@ -422,7 +422,7 @@ pub fn D3DXPlaneNormalize(ctx: &mut Context, pOut: u32, pP: u32) -> u32 {
     pOut
 }
 
-/// Wine: math.c D3DXPlaneTransform: M * plane (column-wise); returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXPlaneTransform: M * plane (column-wise); returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXPlaneTransform(ctx: &mut Context, pOut: u32, pPlane: u32, pM: u32) -> u32 {
     note("D3DXPlaneTransform");
@@ -437,7 +437,7 @@ pub fn D3DXPlaneTransform(ctx: &mut Context, pOut: u32, pPlane: u32, pM: u32) ->
     pOut
 }
 
-/// Wine: math.c D3DXQuaternionMultiply: q1 * q2 in D3DX's order (q2 applied after q1);
+/// Wine: dlls/d3dx9_36/math.c D3DXQuaternionMultiply: q1 * q2 in D3DX's order (q2 applied after q1);
 /// returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXQuaternionMultiply(ctx: &mut Context, pOut: u32, pQ1: u32, pQ2: u32) -> u32 {
@@ -454,7 +454,7 @@ pub fn D3DXQuaternionMultiply(ctx: &mut Context, pOut: u32, pQ1: u32, pQ2: u32) 
     pOut
 }
 
-/// Wine: math.c D3DXQuaternionNormalize: divided by its length (a zero quaternion gives NaNs,
+/// Wine: dlls/d3dx9_36/math.c D3DXQuaternionNormalize: divided by its length (a zero quaternion gives NaNs,
 /// as in Wine); returns out.
 #[win32_derive::dllexport]
 pub fn D3DXQuaternionNormalize(ctx: &mut Context, pOut: u32, pQ: u32) -> u32 {
@@ -466,7 +466,7 @@ pub fn D3DXQuaternionNormalize(ctx: &mut Context, pOut: u32, pQ: u32) -> u32 {
     pOut
 }
 
-/// Wine: math.c D3DXQuaternionRotationMatrix: from the trace when it is > 1, else from the
+/// Wine: dlls/d3dx9_36/math.c D3DXQuaternionRotationMatrix: from the trace when it is > 1, else from the
 /// largest diagonal element; returns out.
 #[win32_derive::dllexport]
 pub fn D3DXQuaternionRotationMatrix(ctx: &mut Context, pOut: u32, pM: u32) -> u32 {
@@ -524,7 +524,7 @@ pub fn D3DXQuaternionRotationMatrix(ctx: &mut Context, pOut: u32, pM: u32) -> u3
     pOut
 }
 
-/// Wine: math.c D3DXQuaternionToAxisAngle: the axis is (x, y, z) as it is, the angle
+/// Wine: dlls/d3dx9_36/math.c D3DXQuaternionToAxisAngle: the axis is (x, y, z) as it is, the angle
 /// 2 acos(w); either output may be NULL. Returns nothing.
 #[win32_derive::dllexport]
 pub fn D3DXQuaternionToAxisAngle(ctx: &mut Context, pQ: u32, pAxis: u32, pAngle: u32) {
@@ -538,7 +538,7 @@ pub fn D3DXQuaternionToAxisAngle(ctx: &mut Context, pQ: u32, pAxis: u32, pAngle:
     }
 }
 
-/// Wine: math.c D3DXQuaternionSlerp: the shorter arc (t negated for a negative dot), linear
+/// Wine: dlls/d3dx9_36/math.c D3DXQuaternionSlerp: the shorter arc (t negated for a negative dot), linear
 /// when 1 - dot <= 0.001; returns out.
 #[win32_derive::dllexport]
 pub fn D3DXQuaternionSlerp(ctx: &mut Context, pOut: u32, pQ1: u32, pQ2: u32, t: f32) -> u32 {
@@ -565,7 +565,7 @@ pub fn D3DXQuaternionSlerp(ctx: &mut Context, pOut: u32, pQ1: u32, pQ2: u32, t: 
     pOut
 }
 
-/// Wine: math.c D3DXVec2Normalize (a zero vector stays zero); returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXVec2Normalize (a zero vector stays zero); returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXVec2Normalize(ctx: &mut Context, pOut: u32, pV: u32) -> u32 {
     note("D3DXVec2Normalize");
@@ -580,7 +580,7 @@ pub fn D3DXVec2Normalize(ctx: &mut Context, pOut: u32, pV: u32) -> u32 {
     pOut
 }
 
-/// Wine: math.c D3DXVec3CatmullRom; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXVec3CatmullRom; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXVec3CatmullRom(
     ctx: &mut Context,
@@ -610,7 +610,7 @@ pub fn D3DXVec3CatmullRom(
     pOut
 }
 
-/// Wine: math.c D3DXVec3Hermite; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXVec3Hermite; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXVec3Hermite(
     ctx: &mut Context,
@@ -657,7 +657,7 @@ fn wvp(ctx: &Context, projection: u32, view: u32, world: u32) -> M {
     m
 }
 
-/// Wine: math.c D3DXVec3Project: transformed by world*view*projection, then mapped to the
+/// Wine: dlls/d3dx9_36/math.c D3DXVec3Project: transformed by world*view*projection, then mapped to the
 /// viewport when there is one; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXVec3Project(
@@ -682,7 +682,7 @@ pub fn D3DXVec3Project(
     pOut
 }
 
-/// Wine: math.c D3DXVec3Unproject: the viewport mapping undone, then transformed by the
+/// Wine: dlls/d3dx9_36/math.c D3DXVec3Unproject: the viewport mapping undone, then transformed by the
 /// inverse of world*view*projection (left as it is when singular); returns out.
 #[win32_derive::dllexport]
 pub fn D3DXVec3Unproject(
@@ -710,7 +710,7 @@ pub fn D3DXVec3Unproject(
     pOut
 }
 
-/// Wine: math.c D3DXVec3TransformCoord; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXVec3TransformCoord; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXVec3TransformCoord(ctx: &mut Context, pOut: u32, pV: u32, pM: u32) -> u32 {
     note("D3DXVec3TransformCoord");
@@ -719,7 +719,7 @@ pub fn D3DXVec3TransformCoord(ctx: &mut Context, pOut: u32, pV: u32, pM: u32) ->
     pOut
 }
 
-/// Wine: math.c D3DXVec3TransformCoordArray: element i from in + instride*i to
+/// Wine: dlls/d3dx9_36/math.c D3DXVec3TransformCoordArray: element i from in + instride*i to
 /// out + outstride*i, in order (overlapping arrays behave as in Wine); returns out.
 #[win32_derive::dllexport]
 pub fn D3DXVec3TransformCoordArray(
@@ -743,7 +743,7 @@ pub fn D3DXVec3TransformCoordArray(
     pOut
 }
 
-/// Wine: math.c D3DXVec3TransformNormal: v * the upper 3x3 of M; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXVec3TransformNormal: v * the upper 3x3 of M; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXVec3TransformNormal(ctx: &mut Context, pOut: u32, pV: u32, pM: u32) -> u32 {
     note("D3DXVec3TransformNormal");
@@ -758,7 +758,7 @@ pub fn D3DXVec3TransformNormal(ctx: &mut Context, pOut: u32, pV: u32, pM: u32) -
     pOut
 }
 
-/// Wine: d3dx_helpers.c float_32_to_16: round half to even, overflow and infinity to 0x7fff
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c float_32_to_16: round half to even, overflow and infinity to 0x7fff
 /// (0xffff negative; native d3dx9 has no half infinity), NaN as infinity, denormals kept.
 pub(super) fn float_32_to_16(input: f32) -> u16 {
     let mut exp: i32 = 0;
@@ -813,7 +813,7 @@ pub(super) fn float_32_to_16(input: f32) -> u16 {
     (ret as u16) | if sign { 0x8000 } else { 0 }
 }
 
-/// Wine: math.c D3DXFloat32To16Array: n halves, each float_32_to_16; returns pout.
+/// Wine: dlls/d3dx9_36/math.c D3DXFloat32To16Array: n halves, each float_32_to_16; returns pout.
 #[win32_derive::dllexport]
 pub fn D3DXFloat32To16Array(ctx: &mut Context, pOut: u32, pIn: u32, n: u32) -> u32 {
     note("D3DXFloat32To16Array");
@@ -839,7 +839,7 @@ const D3DFVF_PSIZE: u32 = 0x020;
 const D3DFVF_DIFFUSE: u32 = 0x040;
 const D3DFVF_SPECULAR: u32 = 0x080;
 
-/// Wine: mesh.c D3DXGetFVFVertexSize: the position, normal, colours, point size and each of
+/// Wine: dlls/d3dx9_36/mesh.c D3DXGetFVFVertexSize: the position, normal, colours, point size and each of
 /// the (FVF >> 8) & 0xf texture coordinate sets (1-4 floats by its TEXCOORDSIZE bits).
 #[win32_derive::dllexport]
 pub fn D3DXGetFVFVertexSize(_ctx: &mut Context, FVF: u32) -> u32 {
@@ -872,7 +872,7 @@ pub fn D3DXGetFVFVertexSize(_ctx: &mut Context, FVF: u32) -> u32 {
     size
 }
 
-/// Wine: math.c D3DXComputeBoundingBox: D3DERR_INVALIDCALL for a NULL positions, min or max
+/// Wine: dlls/d3dx9_36/math.c D3DXComputeBoundingBox: D3DERR_INVALIDCALL for a NULL positions, min or max
 /// pointer; else the componentwise min and max of the vertices (min and max start at the
 /// first position, so 0 vertices give it), D3D_OK.
 #[win32_derive::dllexport]
@@ -906,7 +906,7 @@ pub fn D3DXComputeBoundingBox(
     S_OK
 }
 
-/// Wine: math.c D3DXComputeBoundingSphere: D3DERR_INVALIDCALL for a NULL positions, center
+/// Wine: dlls/d3dx9_36/math.c D3DXComputeBoundingSphere: D3DERR_INVALIDCALL for a NULL positions, center
 /// or radius pointer; else the centroid and the largest distance from it, D3D_OK (0 vertices
 /// give a NaN center and radius 0, as in Wine).
 #[win32_derive::dllexport]

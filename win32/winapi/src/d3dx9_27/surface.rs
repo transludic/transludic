@@ -108,7 +108,7 @@ fn read_palette(ctx: &Context, p: u32) -> Option<Vec<[u8; 4]>> {
     )
 }
 
-/// Wine: d3dx9_private.h d3dx9_handle_load_filter: D3DX_DEFAULT is TRIANGLE | DITHER; an
+/// Wine: dlls/d3dx9_36/d3dx9_private.h d3dx9_handle_load_filter: D3DX_DEFAULT is TRIANGLE | DITHER; an
 /// invalid filter is D3DERR_INVALIDCALL.
 fn handle_load_filter(filter: u32) -> Result<u32, u32> {
     let filter = if filter == D3DX_DEFAULT {
@@ -123,7 +123,7 @@ fn handle_load_filter(filter: u32) -> Result<u32, u32> {
     }
 }
 
-/// Wine: d3dx_helpers.c get_aligned_rect: out to whole blocks, not past the surface.
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c get_aligned_rect: out to whole blocks, not past the surface.
 fn aligned_rect(r: [i32; 4], w: u32, h: u32, d: &Desc) -> [i32; 4] {
     let (bw, bh) = (d.bw as i32, d.bh as i32);
     let mut a = r;
@@ -156,7 +156,7 @@ fn fill_from_guest(ctx: &Context, px: &mut Px, d: &Desc, addr: u32) -> Option<()
     Some(())
 }
 
-/// Wine: surface.c d3dx_load_surface_from_memory (after the export's checks).
+/// Wine: dlls/d3dx9_36/surface.c d3dx_load_surface_from_memory (after the export's checks).
 #[allow(clippy::too_many_arguments)]
 fn load_surface_from_memory(
     ctx: &mut Context,
@@ -260,7 +260,7 @@ fn load_surface_from_memory(
     unlock(ctx, dst_surface)
 }
 
-/// Wine: surface.c D3DXLoadSurfaceFromMemory: D3DERR_INVALIDCALL for a NULL surface, source or
+/// Wine: dlls/d3dx9_36/surface.c D3DXLoadSurfaceFromMemory: D3DERR_INVALIDCALL for a NULL surface, source or
 /// source rect or an invalid filter; E_FAIL for D3DFMT_UNKNOWN or an empty or inverted source
 /// rect; E_NOTIMPL for a source format D3DX doesn't know (and, as Wine, for conversions it
 /// can't do); else the pixels converted and filtered into the destination rect (D3D_OK, or
@@ -342,7 +342,7 @@ const fn cc(s: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*s)
 }
 
-/// Wine: d3dx_helpers.c dds_pixel_formats (the first entry for a format), as
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c dds_pixel_formats (the first entry for a format), as
 /// (flags, fourcc, bpp, rmask, gmask, bmask, amask).
 fn dds_pixel_format(id: Id) -> Option<[u32; 7]> {
     use Id::*;
@@ -692,7 +692,7 @@ fn encode_png(px: &Px, id: Id) -> Vec<u8> {
     out
 }
 
-/// Wine: d3dx_helpers.c d3dx_save_pixels_to_memory (d3dx9's file formats).
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_save_pixels_to_memory (d3dx9's file formats).
 fn save_pixels(src: &Px, sd: &Desc, file_format: u32) -> Result<Vec<u8>, u32> {
     let dst_id = match file_format {
         D3DXIFF_DDS => {
@@ -798,7 +798,7 @@ fn save_pixels(src: &Px, sd: &Desc, file_format: u32) -> Result<Vec<u8>, u32> {
     }
 }
 
-/// Wine: surface.c D3DXSaveSurfaceToFileInMemory, the file's bytes: D3DERR_INVALIDCALL for a
+/// Wine: dlls/d3dx9_36/surface.c D3DXSaveSurfaceToFileInMemory, the file's bytes: D3DERR_INVALIDCALL for a
 /// NULL surface, a format past D3DXIFF_PFM or an invalid rect; E_NOTIMPL for PPM, HDR and PFM
 /// (Wine's FIXME), an unknown surface format, or an index format without a palette.
 pub(super) fn save_surface(
@@ -887,7 +887,7 @@ fn hresult_from_win32(e: u32) -> u32 {
     }
 }
 
-/// Wine: util.c write_buffer_to_file: CreateFile(CREATE_ALWAYS) and WriteFile, their errors
+/// Wine: dlls/d3dx9_36/util.c write_buffer_to_file: CreateFile(CREATE_ALWAYS) and WriteFile, their errors
 /// as HRESULT_FROM_WIN32(GetLastError()).
 fn write_file(ctx: &mut Context, name: u32, data: &[u8]) -> u32 {
     let h = kernel32::CreateFileA(
@@ -927,7 +927,7 @@ fn write_file(ctx: &mut Context, name: u32, data: &[u8]) -> u32 {
     hr
 }
 
-/// Wine: surface.c D3DXSaveSurfaceToFileA: D3DERR_INVALIDCALL for a NULL name; the surface
+/// Wine: dlls/d3dx9_36/surface.c D3DXSaveSurfaceToFileA: D3DERR_INVALIDCALL for a NULL name; the surface
 /// saved as D3DXSaveSurfaceToFileInMemory does (DDS, TGA, BMP, DIB and PNG written; JPG
 /// refused, see the module comment) and written to the file.
 #[win32_derive::dllexport]

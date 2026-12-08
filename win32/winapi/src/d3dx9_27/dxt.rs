@@ -573,7 +573,7 @@ pub(super) fn compress_alpha_block(src: [u8; 16]) -> [u8; 8] {
     out
 }
 
-/// Wine: d3dx_helpers.c d3dx_compress_block for DXT1-5 (`kind` 1-5): DXT1 stb without alpha;
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_compress_block for DXT1-5 (`kind` 1-5): DXT1 stb without alpha;
 /// DXT2/3 the 4-bit alphas by hand (each byte's high nibbles), then stb without alpha on the
 /// block with its alphas set to 255; DXT4/5 stb with alpha.
 pub(super) fn encode(kind: u32, block: &Block) -> Vec<u8> {

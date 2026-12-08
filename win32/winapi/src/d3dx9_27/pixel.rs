@@ -33,13 +33,13 @@ const CONV_PM_ALPHA_OUT: u32 = 2;
 const CONV_SRGB_IN: u32 = 4;
 const CONV_SRGB_OUT: u32 = 8;
 
-/// Wine: d3dx_helpers.c d3dx_validate_filter: D3DERR_INVALIDCALL for unknown bits or a filter
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_validate_filter: D3DERR_INVALIDCALL for unknown bits or a filter
 /// type outside NONE..BOX.
 pub(super) fn validate_filter(filter: u32) -> bool {
     filter & D3DX_FILTER_INVALID_BITS == 0 && filter & 7 != 0 && filter & 7 <= D3DX_FILTER_BOX
 }
 
-/// Wine: d3dx_helpers.c d3dx_conv_flags_from_filter (both IN and OUT of a pair: neither).
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_conv_flags_from_filter (both IN and OUT of a pair: neither).
 fn conv_flags(filter: u32) -> u32 {
     let mut flags = 0;
     if filter & D3DX_FILTER_PMA != 0 && filter & D3DX_FILTER_PMA != D3DX_FILTER_PMA {
@@ -140,7 +140,7 @@ pub(super) struct Desc {
     pub flags: u32,
 }
 
-/// Wine: d3dx_helpers.c formats[] (the D3DFORMAT ones).
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c formats[] (the D3DFORMAT ones).
 pub(super) fn desc(id: Id) -> Desc {
     use Ct::*;
     use Id::*;
@@ -210,7 +210,7 @@ const fn fourcc(s: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*s)
 }
 
-/// Wine: util.c d3dx_pixel_format_id_from_d3dformat (None: D3DX_PIXEL_FORMAT_COUNT, unknown).
+/// Wine: dlls/d3dx9_36/util.c d3dx_pixel_format_id_from_d3dformat (None: D3DX_PIXEL_FORMAT_COUNT, unknown).
 pub(super) fn from_d3dformat(format: u32) -> Option<Id> {
     use Id::*;
     Some(match format {
@@ -467,7 +467,7 @@ fn range(t: Ct) -> (bool, bool) {
     }
 }
 
-/// Wine: d3dx_helpers.c float_16_to_32 (native's: exponent 31 is a number, not inf/NaN).
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c float_16_to_32 (native's: exponent 31 is a number, not inf/NaN).
 pub(super) fn float_16_to_32(v: u16) -> f32 {
     let s = v & 0x8000;
     let e = (v & 0x7c00) >> 10;
@@ -487,7 +487,7 @@ pub(super) fn float_16_to_32(v: u16) -> f32 {
 /// component_offsets: channel c (alpha, red, green, blue) is v[3], v[0], v[1], v[2].
 const OFFSETS: [usize; 4] = [3, 0, 1, 2];
 
-/// Wine: d3dx_helpers.c format_to_d3dx_color.
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c format_to_d3dx_color.
 fn to_color(f: &Desc, src: &[u8; 16], palette: Option<&[[u8; 4]]>) -> Color {
     let (rgb_unorm, rgb_snorm) = range(f.rgb);
     let (a_unorm, a_snorm) = range(f.a);
@@ -561,7 +561,7 @@ fn to_color(f: &Desc, src: &[u8; 16], palette: Option<&[[u8; 4]]>) -> Color {
     c
 }
 
-/// Wine: d3dx_helpers.c d3dx_clamp (NaN is the maximum).
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_clamp (NaN is the maximum).
 fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
     if v.is_nan() {
         return hi;
@@ -581,7 +581,7 @@ fn f2u(v: f32) -> u32 {
     (v as i64) as u32
 }
 
-/// Wine: d3dx_helpers.c format_from_d3dx_color.
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c format_from_d3dx_color.
 fn from_color(f: &Desc, c: &Color) -> [u8; 16] {
     let mut dst = [0u8; 16];
     for ch in 0..4usize {
@@ -1212,7 +1212,7 @@ fn is_pow2(v: u32) -> bool {
     v & v.wrapping_sub(1) == 0
 }
 
-/// Wine: d3dx_helpers.c d3dx_load_pixels_from_pixels: a plain copy when nothing changes, else
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_load_pixels_from_pixels: a plain copy when nothing changes, else
 /// conversion (E_NOTIMPL from or to a packed format, or to an index or signed HILO format, as
 /// Wine), decompressing and recompressing DXT around it; filters NONE (convert), BOX (when
 /// exactly half size and a power of two, else as LINEAR or TRIANGLE) and POINT, which Wine also
@@ -1332,16 +1332,11 @@ pub(super) fn load(
     match filter & 0xf {
         D3DX_FILTER_NONE => convert_pixels(src, ssize, dst, dsize, &conv),
         D3DX_FILTER_BOX => box_filter(src, ssize, dst, &conv),
-        f => {
-            if f != D3DX_FILTER_POINT {
-                crate::faked::faked!(
-                    kind: "flag",
-                    "d3dx9",
-                    "D3DX_FILTER_LINEAR/TRIANGLE: a point filter (as Wine)"
-                );
-            }
-            point_filter(src, ssize, dst, dsize, &conv);
-        }
+        // LINEAR and TRIANGLE (D3DX_DEFAULT's) are a point filter, as in Wine (Wine:
+        // dlls/d3dx9_36/d3dx_helpers.c d3dx_load_pixels_from_pixels, "Unhandled filter" FIXME);
+        // not a faked! site: it does what Wine does, and D3DX_DEFAULT would make every
+        // converting load fatal under THESEUS_STRICT.
+        _ => point_filter(src, ssize, dst, dsize, &conv),
     }
     Ok(())
 }
