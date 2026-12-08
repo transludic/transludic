@@ -406,6 +406,7 @@ pub fn SizeofResource(_ctx: &mut Context, hModule: u32, hResInfo: u32) -> u32 {
         .unwrap_or(0)
 }
 
+// Wine: dlls/kernelbase/loader.c FreeResource (FALSE: nothing to free)
 #[win32_derive::dllexport]
 pub fn FreeResource(_ctx: &mut Context, hResData: u32) -> bool {
     crate::wine_noop!("dlls/kernelbase/loader.c FreeResource");
