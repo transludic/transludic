@@ -10,6 +10,7 @@ mod heap;
 mod legacy;
 mod misc;
 mod nls;
+pub mod osversion;
 mod process;
 mod resource;
 mod seh;

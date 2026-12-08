@@ -1529,6 +1529,10 @@ fn get_version_ex() {
         );
     }
     assert_eq!(ctx.memory.read::<u32>(wp), 276); // (the size isn't rewritten)
+    // matches_GetVersion=1: GetVersion's low bytes are GetVersionExW's major and minor.
+    let v = GetVersion(&mut ctx);
+    assert_eq!(v & 0xff, ctx.memory.read::<u32>(wp + 4));
+    assert_eq!((v >> 8) & 0xff, ctx.memory.read::<u32>(wp + 8));
     assert_eq!(ctx.memory.read::<u32>(wp + 16), 2); // platform
     assert_eq!(ctx.memory.read::<u16>(wp + 20), 0); // szCSDVersion[0]
     for size in [275, 277] {
@@ -1547,6 +1551,111 @@ fn get_version_ex() {
     set_last_error(0xdeadbeef);
     assert!(!GetVersionExA(&mut ctx, Ptr::new(ap)));
     assert_eq!(last_error(), 0x7a);
+}
+
+/// tools/wineprobe/kernel32_version.c: Wine's GetVersion and GetVersionExA for each of its
+/// version names (HKCU\Software\Wine Version), the per-title override (osversion.rs).
+#[test]
+fn version_override() {
+    in_own_process(concat!(module_path!(), "::version_override"), || {
+        // name, GetVersion, major.minor.build, platform, szCSDVersion, sp major, suite, product
+        let rows: &[(&str, u32, [u32; 4], &str, u16, u16, u8)] = &[
+            ("win95", 0xc0000004, [4, 0, 67109814, 1], "", 0, 0, 0),
+            ("win98", 0xc0000a04, [4, 10, 67766446, 1], " A ", 0, 0, 0),
+            ("winme", 0xc0005a04, [4, 90, 73010104, 1], " ", 0, 0, 0),
+            (
+                "nt40",
+                0x05650004,
+                [4, 0, 1381, 2],
+                "Service Pack 6a",
+                6,
+                0,
+                1,
+            ),
+            (
+                "win2k",
+                0x08930005,
+                [5, 0, 2195, 2],
+                "Service Pack 4",
+                4,
+                0,
+                1,
+            ),
+            (
+                "winxp",
+                0x0a280105,
+                [5, 1, 2600, 2],
+                "Service Pack 3",
+                3,
+                0x100,
+                1,
+            ),
+            (
+                "vista",
+                0x17720006,
+                [6, 0, 6002, 2],
+                "Service Pack 2",
+                2,
+                0x100,
+                1,
+            ),
+            (
+                "win7",
+                0x1db10106,
+                [6, 1, 7601, 2],
+                "Service Pack 1",
+                1,
+                0x100,
+                3,
+            ),
+            (
+                "win2k8r2",
+                0x1db10106,
+                [6, 1, 7601, 2],
+                "Service Pack 1",
+                1,
+                0x100,
+                1,
+            ),
+            ("win8", 0x23f00206, [6, 2, 9200, 2], "", 0, 0x100, 1),
+            ("win81", 0x23f00206, [6, 2, 9200, 2], "", 0, 0x100, 1),
+            ("win10", 0x23f00206, [6, 2, 9200, 2], "", 0, 0x100, 1),
+        ];
+        let mut ctx = context();
+        let ap = 0x2000;
+        for &(name, gv, nums, csd, sp, suite, product) in rows {
+            osversion::set_for_test(Some(osversion::by_name(name).unwrap()));
+            assert_eq!(GetVersion(&mut ctx), gv, "{name}");
+            put_a(&mut ctx, ap, &[0; 156]);
+            ctx.memory.write::<u32>(ap, 156);
+            assert!(GetVersionExA(&mut ctx, Ptr::new(ap)));
+            for (i, &n) in nums.iter().enumerate() {
+                assert_eq!(ctx.memory.read::<u32>(ap + 4 + 4 * i as u32), n, "{name}");
+            }
+            let mut want = csd.as_bytes().to_vec();
+            want.push(0);
+            assert_eq!(get_a(&ctx, ap + 20, want.len()), want, "{name}");
+            assert_eq!(ctx.memory.read::<u16>(ap + 148), sp, "{name}");
+            assert_eq!(ctx.memory.read::<u16>(ap + 150), 0, "{name}");
+            assert_eq!(ctx.memory.read::<u16>(ap + 152), suite, "{name}");
+            assert_eq!(ctx.memory.read::<u8>(ap + 154), product, "{name}");
+            // GetVersionExW agrees (GetVersionExA is built from it in Wine).
+            let wp = 0x2400;
+            put_a(&mut ctx, wp, &[0; 284]);
+            ctx.memory.write::<u32>(wp, 284);
+            assert!(GetVersionExW(&mut ctx, wp));
+            for (i, &n) in nums.iter().enumerate() {
+                assert_eq!(ctx.memory.read::<u32>(wp + 4 + 4 * i as u32), n, "{name}");
+            }
+            let csd_w: Vec<u16> = csd.encode_utf16().chain([0]).collect();
+            assert_eq!(get_w(&ctx, wp + 20, csd_w.len()), csd_w, "{name}");
+            assert_eq!(ctx.memory.read::<u16>(wp + 280), suite, "{name}");
+            assert_eq!(ctx.memory.read::<u8>(wp + 282), product, "{name}");
+        }
+        // Wine's names are matched without case (wcsicmp); an unknown one is no entry.
+        assert!(osversion::by_name("WinXP").is_some());
+        assert!(osversion::by_name("win12").is_none());
+    });
 }
 
 /// "SetErrorMode initial=0 then=1 then=3 then=0"

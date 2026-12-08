@@ -608,9 +608,9 @@ pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
 
 /// GetVersionExW. Wine: dlls/kernelbase/version.c GetVersionExW: dwOSVersionInfoSize must be
 /// sizeof(OSVERSIONINFOW) (276) or sizeof(OSVERSIONINFOEXW) (284), else FALSE with the last
-/// error left alone; the numbers are GetVersionExA's (misc.rs: NT 6.0), szCSDVersion empty;
-/// the EX fields: service pack 0.0, suite mask 0, VER_NT_WORKSTATION, wReserved untouched
-/// (recorded under Wine: tools/wineprobe/kernel32_k32cov.c).
+/// error left alone; the fields are the reported version's (osversion.rs: one source with
+/// GetVersion and GetVersionExA), wReserved untouched (recorded under Wine:
+/// tools/wineprobe/kernel32_k32cov.c).
 #[win32_derive::dllexport]
 pub fn GetVersionExW(ctx: &mut Context, lpVersionInformation: u32) -> bool {
     let p = lpVersionInformation;
@@ -621,15 +621,8 @@ pub fn GetVersionExW(ctx: &mut Context, lpVersionInformation: u32) -> bool {
     if size != 276 && size != 284 {
         return false;
     }
-    let mut out: Vec<u8> = [6u32, 0, 0, 2]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    out.extend([0u8; 256]); // szCSDVersion: empty
-    if size == 284 {
-        out.extend([0u8, 0, 0, 0, 0, 0]); // wServicePackMajor/Minor, wSuiteMask
-        out.push(1); // wProductType: VER_NT_WORKSTATION
-    }
+    let pe = super::osversion::pe_os_version(ctx);
+    let out = super::osversion::info_bytes(&super::osversion::reported(pe), true, size == 284);
     if !crate::guest::write_bytes(&mut ctx.memory, p.wrapping_add(4), &out) {
         crate::guest::bad_pointer("GetVersionExW", p);
         return false;

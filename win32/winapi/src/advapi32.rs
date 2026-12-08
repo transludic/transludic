@@ -253,6 +253,21 @@ mod registry {
     }
 }
 
+/// A REG_SZ/REG_EXPAND_SZ value from the registry file (THESEUS_REGISTRY), for winapi's own
+/// configuration read the way Wine reads its own (e.g. HKCU\Software\Wine\Version): `None`
+/// when the key or value is missing or isn't a string.
+pub(crate) fn registry_string(root: HKEY, key: &str, name: &str) -> Option<String> {
+    let h = registry::open(root, key)?;
+    let v = registry::value(h, name);
+    registry::close(h);
+    let (ty, data) = v?;
+    if ty != 1 && ty != 2 {
+        return None;
+    }
+    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+    Some(String::from_utf8_lossy(data.get(..end)?).into_owned())
+}
+
 #[win32_derive::dllexport]
 pub fn RegCloseKey(_ctx: &mut Context, hKey: HKEY) -> u32 /* WIN32_ERROR */ {
     registry::close(hKey);

@@ -154,9 +154,11 @@ pub fn GetStartupInfoA(ctx: &mut Context, lpStartupInfo: Ptr<STARTUPINFOA>) {
 }
 
 #[win32_derive::dllexport]
-pub fn GetVersion(_ctx: &mut Context) -> u32 {
-    // Win95, version 4.0.
-    (1 << 31) | 0x4
+pub fn GetVersion(ctx: &mut Context) -> u32 {
+    // Wine: dlls/kernelbase/version.c GetVersion: built from GetVersionExW's answer, so the
+    // two agree (osversion.rs; issue 0441: this answered Win95 while GetVersionEx said NT 6.0).
+    let pe = super::osversion::pe_os_version(ctx);
+    super::osversion::get_version_number(&super::osversion::reported(pe))
 }
 
 #[repr(C)]
@@ -186,17 +188,9 @@ pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>
     }
 
     // Wine stores the fields after dwOSVersionInfoSize (it is left as the program set it):
-    // NT 6.0 (platform VER_PLATFORM_WIN32_NT), szCSDVersion empty, and for OSVERSIONINFOEXA
-    // service pack 0.0, suite mask 0, VER_NT_WORKSTATION.
-    let mut out: Vec<u8> = [6u32, 0, 0, 2]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    out.extend([0u8; 128]); // szCSDVersion
-    if size == 156 {
-        out.extend([0u8, 0, 0, 0, 0, 0]);
-        out.push(1); // wProductType
-    }
+    // GetVersionExW's (osversion.rs), szCSDVersion converted to the ANSI code page.
+    let pe = super::osversion::pe_os_version(ctx);
+    let out = super::osversion::info_bytes(&super::osversion::reported(pe), false, size == 156);
     let at = lpVersionInformation.addr.wrapping_add(4);
     if !crate::guest::write_bytes(&mut ctx.memory, at, &out) {
         crate::guest::bad_pointer("GetVersionExA", lpVersionInformation.addr);
