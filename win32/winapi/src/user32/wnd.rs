@@ -242,13 +242,21 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
         Err(name) => name,
         Ok(atom) => format!("#{atom}"),
     };
+    // (The atom keeps the name as registered, for GetClassName; `name` is the lookup key.)
+    let spelled = if name_ptr < 0x1_0000 {
+        name.clone()
+    } else if wide {
+        ctx.memory.read_wstr(name_ptr).to_string_lossy()
+    } else {
+        ctx.memory.read_str(name_ptr).to_string()
+    };
     if find_class(ctx, &Err(name.clone())).is_some() {
         crate::kernel32::set_last_error(1410); // ERROR_CLASS_ALREADY_EXISTS
         return 0;
     }
     // The class's atom: its name's in the user atom table (Wine: dlls/win32u/class.c
     // NtUserRegisterClassExWOW, server/class.c create_class: add_global_atom).
-    let Some(atom) = user_atom(&name) else {
+    let Some(atom) = user_atom(&spelled) else {
         return 0;
     };
     let mut ws = state().windows.borrow_mut();
@@ -1699,4 +1707,103 @@ pub fn UnregisterClassA(ctx: &mut Context, lpClassName: u32, _hInstance: u32) ->
 #[win32_derive::dllexport]
 pub fn UnregisterClassW(ctx: &mut Context, lpClassName: u32, _hInstance: u32) -> bool {
     unregister_class(ctx, lpClassName, true)
+}
+
+/// A window's class name, as registered (Wine: dlls/win32u/class.c NtUserGetClassName reads
+/// the class's name; ours is its atom's in the user atom table).
+fn class_name_of(hwnd: u32) -> Option<String> {
+    let ws = state().windows.borrow();
+    let atom = ws.windows.get(&hwnd)?.class;
+    let spelled = atom
+        .checked_sub(0xc000)
+        .and_then(|i| ws.atoms.get(usize::from(i)))
+        .cloned();
+    Some(spelled.unwrap_or_else(|| {
+        ws.classes
+            .iter()
+            .find(|c| c.atom == atom)
+            .map_or_else(|| format!("#{atom}"), |c| c.name.clone())
+    }))
+}
+
+/// GetClassNameA/W's lookup: the name, or 0 with ERROR_INVALID_WINDOW_HANDLE (a legacy host
+/// window keeps no class name: faked).
+fn class_name_for(hwnd: u32) -> Option<String> {
+    if let Some(name) = class_name_of(hwnd) {
+        return Some(name);
+    }
+    if is_window(hwnd) {
+        crate::faked::faked!(
+            "user32",
+            "GetClassName: the legacy host window's class has no name"
+        );
+    }
+    crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    None
+}
+
+/// Wine: dlls/user32/class.c GetClassNameW (win32u NtUserGetClassName): a buffer of one unit or
+/// less is 0 with ERROR_INSUFFICIENT_BUFFER; else up to count - 1 units and a NUL, their count
+/// returned.
+#[win32_derive::dllexport]
+pub fn GetClassNameW(ctx: &mut Context, hWnd: HWND, lpClassName: u32, nMaxCount: i32) -> i32 {
+    if nMaxCount <= 1 {
+        crate::kernel32::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    let Some(name) = class_name_for(hWnd.to_raw()) else {
+        return 0;
+    };
+    let units: Vec<u16> = name
+        .encode_utf16()
+        .take(nMaxCount.wrapping_sub(1) as usize)
+        .collect();
+    for (i, u) in units.iter().chain(std::iter::once(&0)).enumerate() {
+        ctx.memory
+            .write::<u16>(lpClassName.wrapping_add((i as u32).wrapping_mul(2)), *u);
+    }
+    units.len() as i32
+}
+
+/// Wine: dlls/user32/class.c GetClassNameA: a count of 0 or less is 0; else the name in the
+/// ANSI code page, up to count - 1 bytes and a NUL, their count returned.
+#[win32_derive::dllexport]
+pub fn GetClassNameA(ctx: &mut Context, hWnd: HWND, lpClassName: u32, nMaxCount: i32) -> i32 {
+    if nMaxCount <= 0 {
+        return 0;
+    }
+    let Some(name) = class_name_for(hWnd.to_raw()) else {
+        return 0;
+    };
+    let bytes: Vec<u8> = name
+        .encode_utf16()
+        .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .take(nMaxCount.wrapping_sub(1) as usize)
+        .collect();
+    for (i, b) in bytes.iter().chain(std::iter::once(&0)).enumerate() {
+        ctx.memory
+            .write::<u8>(lpClassName.wrapping_add(i as u32), *b);
+    }
+    bytes.len() as i32
+}
+
+/// Wine: dlls/user32/dialog.c GetDlgCtrlID: GetWindowLongPtrW(GWLP_ID) (0 with
+/// ERROR_INVALID_WINDOW_HANDLE for no window).
+#[win32_derive::dllexport]
+pub fn GetDlgCtrlID(_ctx: &mut Context, hWnd: HWND) -> i32 {
+    match with_window(hWnd, |w| w.id) {
+        Some(id) => id as i32,
+        None => {
+            crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+            0
+        }
+    }
+}
+
+/// Wine: dlls/win32u/sysparams.c NtUserMessageBeep: TRUE (the driver beeps; no sound here:
+/// faked).
+#[win32_derive::dllexport]
+pub fn MessageBeep(_ctx: &mut Context, _uType: u32) -> bool {
+    crate::faked::faked!("user32", "MessageBeep: no sound");
+    true
 }

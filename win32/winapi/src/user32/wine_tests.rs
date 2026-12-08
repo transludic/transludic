@@ -1115,3 +1115,105 @@ fn class_info() {
         assert_eq!(last_error(), 998); // ERROR_NOACCESS
     });
 }
+
+/// Wine's dlls/user32/tests/class.c checks of GetClassNameA (check_class_name_a: the name as
+/// registered, by atom too; truncated to the buffer, test_instances' "__t" of 4) and
+/// GetClassNameW's one-unit buffer (dlls/win32u/class.c NtUserGetClassName:
+/// ERROR_INSUFFICIENT_BUFFER); a builtin class answers Wine's spelling (win32u/class.c
+/// builtin_classes, "Static"); GetDlgCtrlID is the GWLP_ID (dlls/user32/dialog.c).
+#[test]
+fn class_name_and_ctrl_id() {
+    in_own_process(concat!(module_path!(), "::class_name_and_ctrl_id"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        let atom = register(ctx, "WineTestClassName", 0);
+        assert_ne!(atom, 0);
+        let top = create(ctx, "winetestclassname", WS_POPUP, [0, 0, 10, 10], 0, 0);
+        assert_ne!(top, 0);
+        let buf = STR + 0x800;
+        let name = |ctx: &mut Context| ctx.memory.read_str(buf).to_string();
+        let a = |ctx: &mut Context, h: u32, n: i32| GetClassNameA(ctx, HWND::from_raw(h), buf, n);
+        assert_eq!(a(ctx, top, 256), 17);
+        assert_eq!(name(ctx), "WineTestClassName");
+        assert_eq!(a(ctx, top, 4), 3);
+        assert_eq!(name(ctx), "Win");
+        assert_eq!(a(ctx, top, 0), 0);
+        set_last_error(DEADBEEF);
+        assert_eq!(GetClassNameW(ctx, HWND::from_raw(top), buf, 1), 0);
+        assert_eq!(last_error(), 122); // ERROR_INSUFFICIENT_BUFFER
+        assert_eq!(GetClassNameW(ctx, HWND::from_raw(top), buf, 256), 17);
+        assert_eq!(
+            ctx.memory.read_wstr(buf).to_string_lossy(),
+            "WineTestClassName"
+        );
+        set_last_error(DEADBEEF);
+        assert_eq!(a(ctx, 0xdead, 256), 0);
+        assert_eq!(last_error(), ERROR_INVALID_WINDOW_HANDLE);
+
+        let child = create(ctx, "static", WS_CHILD, [0, 0, 5, 5], top, 0x77);
+        assert_ne!(child, 0);
+        assert_eq!(a(ctx, child, 256), 6);
+        assert_eq!(name(ctx), "Static");
+        assert_eq!(GetDlgCtrlID(ctx, HWND::from_raw(child)), 0x77);
+        set_last_error(DEADBEEF);
+        assert_eq!(GetDlgCtrlID(ctx, HWND::from_raw(0xdead)), 0);
+        assert_eq!(last_error(), ERROR_INVALID_WINDOW_HANDLE);
+    });
+}
+
+/// Wine's dlls/user32/tests/msg.c test_set_hook: a thread hook needs no module, a global one
+/// does (ERROR_HOOK_NEEDS_HMOD), journal hooks are refused (ERROR_ACCESS_DENIED, or
+/// ERROR_GLOBAL_ONLY_HOOK for a thread), as are the low-level and WH_SYSMSGFILTER ones for a
+/// thread; no procedure is ERROR_INVALID_FILTER_PROC; unhooking an unknown hook is
+/// ERROR_INVALID_HOOK_HANDLE. Per hook id WH_MIN..WH_MAX with a module: set and unhooked.
+#[test]
+fn hooks_set_and_unhook() {
+    in_own_process(concat!(module_path!(), "::hooks_set_and_unhook"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        const WH_CBT: i32 = 5;
+        const WH_JOURNALRECORD: i32 = 0;
+        const PROC: u32 = 0x40_1000;
+        const HMOD: u32 = 0x40_0000;
+        let tid = crate::kernel32::GetCurrentThreadId(ctx);
+        let h = SetWindowsHookExA(ctx, WH_CBT, PROC, 0, tid);
+        assert_ne!(h, 0, "a local hook needs no module");
+        assert!(UnhookWindowsHookEx(ctx, h));
+        set_last_error(DEADBEEF);
+        assert_eq!(SetWindowsHookExA(ctx, WH_CBT, PROC, 0, 0), 0);
+        assert_eq!(last_error(), 1428); // ERROR_HOOK_NEEDS_HMOD
+        set_last_error(DEADBEEF);
+        assert_eq!(SetWindowsHookExA(ctx, WH_JOURNALRECORD, PROC, 0, 0), 0);
+        assert_eq!(last_error(), ERROR_ACCESS_DENIED);
+        set_last_error(DEADBEEF);
+        assert_eq!(SetWindowsHookExA(ctx, WH_CBT, 0, HMOD, tid), 0);
+        assert_eq!(last_error(), 1427); // ERROR_INVALID_FILTER_PROC
+        set_last_error(DEADBEEF);
+        assert!(!UnhookWindowsHookEx(ctx, DEADBEEF));
+        assert_eq!(last_error(), 1404); // ERROR_INVALID_HOOK_HANDLE
+        for id in -1..=14 {
+            set_last_error(DEADBEEF);
+            let h = SetWindowsHookExA(ctx, id, PROC, HMOD, 0);
+            if id == 0 || id == 1 {
+                assert_eq!(h, 0, "{id}");
+                assert_eq!(last_error(), ERROR_ACCESS_DENIED, "{id}");
+            } else {
+                assert_ne!(h, 0, "{id}");
+                assert!(UnhookWindowsHookEx(ctx, h), "{id}");
+            }
+            set_last_error(DEADBEEF);
+            let h = SetWindowsHookExA(ctx, id, PROC, HMOD, tid);
+            if matches!(id, 0 | 1 | 6 | 13 | 14) {
+                assert_eq!(h, 0, "{id}");
+                assert_eq!(last_error(), 1429, "{id}"); // ERROR_GLOBAL_ONLY_HOOK
+            } else {
+                assert_ne!(h, 0, "{id}");
+                assert!(UnhookWindowsHookEx(ctx, h), "{id}");
+            }
+        }
+        // (A hook is never called here, so CallNextHookEx has no next hook: 0.)
+        assert_eq!(CallNextHookEx(ctx, 0, 0, 0, 0), 0);
+    });
+}

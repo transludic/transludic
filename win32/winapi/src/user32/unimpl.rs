@@ -12,11 +12,6 @@ pub fn AttachThreadInput(_ctx: &mut Context, _a0: u32, _a1: u32, _a2: u32) -> u3
 }
 
 #[win32_derive::dllexport]
-pub fn CallNextHookEx(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("user32!CallNextHookEx", 0x0u32, a0, a1, a2, a3)
-}
-
-#[win32_derive::dllexport]
 pub fn CopyImage(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
     crate::unimplemented_call!("user32!CopyImage", 0x0u32, a0, a1, a2, a3, a4)
 }
@@ -79,11 +74,6 @@ pub fn FlashWindowEx(_ctx: &mut Context, _a0: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn GetClassNameA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetClassNameA", 0x0u32, a0, a1, a2)
-}
-
-#[win32_derive::dllexport]
 pub fn GetClipCursor(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("user32!GetClipCursor", 0x0u32, a0)
 }
@@ -91,11 +81,6 @@ pub fn GetClipCursor(_ctx: &mut Context, a0: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn GetClipboardSequenceNumber(_ctx: &mut Context) -> u32 {
     0x0
-}
-
-#[win32_derive::dllexport]
-pub fn GetDlgCtrlID(_ctx: &mut Context, a0: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetDlgCtrlID", 0x0u32, a0)
 }
 
 #[win32_derive::dllexport]
@@ -154,11 +139,6 @@ pub fn IsDialogMessageA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn MessageBeep(_ctx: &mut Context, _a0: u32) -> u32 {
-    0x1
-}
-
-#[win32_derive::dllexport]
 pub fn RegisterDeviceNotificationW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("user32!RegisterDeviceNotificationW", 0x0u32, a0, a1, a2)
 }
@@ -195,22 +175,12 @@ pub fn SetWindowTextW(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn SetWindowsHookExW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("user32!SetWindowsHookExW", 0x0u32, a0, a1, a2, a3)
-}
-
-#[win32_derive::dllexport]
 pub fn ToUnicode(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32) -> u32 {
     crate::unimplemented_call!("user32!ToUnicode", 0x0u32, a0, a1, a2, a3, a4, a5)
 }
 
 #[win32_derive::dllexport]
 pub fn TrackMouseEvent(_ctx: &mut Context, _a0: u32) -> u32 {
-    0x1
-}
-
-#[win32_derive::dllexport]
-pub fn UnhookWindowsHookEx(_ctx: &mut Context, _a0: u32) -> u32 {
     0x1
 }
 
