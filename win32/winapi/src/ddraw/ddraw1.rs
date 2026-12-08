@@ -519,9 +519,10 @@ pub mod IDirectDrawSurface {
         crate::ddraw::ddraw::set_color_key(ctx, this, dwFlags, lpDDColorKey)
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface1_GetDC (ddraw_surface7_GetDC)
     #[win32_derive::dllexport]
-    pub fn GetDC(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn GetDC(ctx: &mut Context, this: u32, lphDC: u32) -> DD {
+        crate::ddraw::ddraw::get_dc(ctx, this, lphDC)
     }
 
     #[win32_derive::dllexport]
@@ -617,9 +618,10 @@ pub mod IDirectDrawSurface {
         DD::OK
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface1_ReleaseDC (ddraw_surface7_ReleaseDC)
     #[win32_derive::dllexport]
-    pub fn ReleaseDC(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn ReleaseDC(ctx: &mut Context, this: u32, hDC: u32) -> DD {
+        crate::ddraw::ddraw::release_dc(ctx, this, crate::gdi32::HDC::from_raw(hDC))
     }
 
     #[win32_derive::dllexport]

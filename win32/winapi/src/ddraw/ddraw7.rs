@@ -600,18 +600,10 @@ pub mod IDirectDrawSurface7 {
         crate::ddraw::ddraw::get_color_key(ctx, this, dwFlags, lpDDColorKey)
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_GetDC
     #[win32_derive::dllexport]
     pub fn GetDC(ctx: &mut Context, this: u32, lphDC: u32) -> DD {
-        let surfaces = state().surf.borrow_mut();
-        let mut surface = surfaces.get(&this).unwrap().borrow_mut();
-        let pixels = surface.lock(&mut ctx.memory);
-        let dc = gdi32::lock().new_memory_dc(gdi32::Bitmap::new_simple(
-            surface.width,
-            surface.height,
-            pixels,
-        ));
-        ctx.memory.write(lphDC, dc.to_raw());
-        stub!(DD::OK)
+        crate::ddraw::ddraw::get_dc(ctx, this, lphDC)
     }
 
     #[win32_derive::dllexport]
@@ -700,13 +692,10 @@ pub mod IDirectDrawSurface7 {
         DD::OK
     }
 
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_ReleaseDC
     #[win32_derive::dllexport]
     pub fn ReleaseDC(ctx: &mut Context, this: u32, hDC: HDC) -> DD {
-        let surfaces = state().surf.borrow_mut();
-        let mut surface = surfaces.get(&this).unwrap().borrow_mut();
-        gdi32::lock().release_dc(hDC);
-        surface.unlock(&mut ctx.memory);
-        DD::OK
+        crate::ddraw::ddraw::release_dc(ctx, this, hDC)
     }
 
     #[win32_derive::dllexport]

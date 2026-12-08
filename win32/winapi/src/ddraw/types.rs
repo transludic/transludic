@@ -17,6 +17,9 @@ pub enum DD {
     ERR_NOCOLORKEY = 0x887600d4,
     ERR_NOTFOUND = 0x887600ff,
     ERR_SURFACEALREADYATTACHED = 0x8876019a,
+    ERR_CANTCREATEDC = 0x88760249,
+    ERR_NODC = 0x8876024a,
+    ERR_DCALREADYCREATED = 0x8876026c,
 }
 
 /// DDCKEY_* flags, selecting which of a surface's color keys an operation
