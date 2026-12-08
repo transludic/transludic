@@ -103,7 +103,7 @@ pub const USAGE_COLOR: u8 = 10;
 
 /// MAX_FVF_DECL_SIZE (MAXD3DDECLLENGTH + 1).
 pub const MAX_FVF_DECL_SIZE: usize = 65;
-const D3DX_PI: f32 = 3.141_592_654;
+const D3DX_PI: f32 = std::f32::consts::PI;
 
 /// include/d3dx9mesh.h.
 pub const IID_ID3DXBASEMESH: [u8; 16] = guid(

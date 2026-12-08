@@ -111,7 +111,7 @@ fn compare_mesh(c: &mut Context, name: &str, m: u32, e: &Expected) {
     d3d9::release(c, ib);
 }
 
-const PI: f32 = 3.141_592_654;
+const PI: f32 = std::f32::consts::PI;
 
 fn sincos(start: f32, step: f32, n: u32) -> (Vec<f32>, Vec<f32>) {
     let mut a = start;
