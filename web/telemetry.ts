@@ -4,10 +4,12 @@
 //   on devices with no debugger to attach, such as an iPad. Nothing is sent without the
 //   parameter, and a server without the endpoint just ignores the posts.
 // - A hosted build with a telemetry endpoint (config.ts TELEMETRY_URL; publish/cloudflare/): every
-//   visitor who hasn't opted out (telemetryAllowed) sends crash and error reports; a fraction of
-//   sessions (`sampled`) also frame statistics, marks and the program's log. Nothing is posted
-//   before the start screen's tap (`release`), so the notice there (telemetryNotice) can turn it
-//   off first; input recordings are never sent.
+//   visitor who hasn't opted out (telemetryAllowed) sends crash and error reports; a random
+//   fraction of sessions (`sampled`, telemetrySampled) also frame statistics, marks and the
+//   program's log. Nothing is posted before the start screen's tap (`release`), so the notice there
+//   (telemetryNotice), which says so, can turn it off first; input recordings are never sent.
+//   ?telemetry samples a hosted session only in a browser whose visitor allowed it with the
+//   notice's control (stored): someone else's link turns nothing on.
 
 type Sample = Record<string, unknown>;
 
@@ -42,7 +44,7 @@ export class Telemetry {
   private queue: Sample[] = [];
   readonly session = Math.random().toString(36).slice(2, 10);
   private readonly hosted: boolean;
-  private readonly sampled: boolean;
+  private sampled: boolean;
   /** Hosted: no post until the start screen's tap (release); off: nothing at all (disable). */
   private held: boolean;
   private off = false;
@@ -122,6 +124,20 @@ export class Telemetry {
     const first = this.queue.find((s) => s["kind"] === "start");
     if (first) Object.assign(first, start);
     void this.post(false);
+  }
+
+  /** Whether this session sends everything (frame statistics, marks, the log). */
+  get sendsLog(): boolean {
+    return this.sampled && !this.off;
+  }
+
+  /** Hosted, before the tap: the visitor allowed the log for this session (the notice's control
+   * on a ?telemetry link). What was dropped before (marks) stays dropped; the log is all kept. */
+  sampleThis(): void {
+    if (!this.held) return;
+    this.sampled = true;
+    const first = this.queue.find((s) => s["kind"] === "start");
+    if (first) first["sampled"] = true;
   }
 
   /** The visitor turned telemetry off: nothing queued or later is sent. */
@@ -350,8 +366,10 @@ function hostedParams(): string {
   return q ? `?${q}` : "";
 }
 
-/** localStorage's key for a visitor's choice ("off": no telemetry from this browser). */
+/** localStorage's key for a visitor's choice: "off" (no telemetry from this browser) or LINK_LOGS. */
 const OPT_OUT_KEY = "theseus-telemetry";
+/** The visitor allowed ?telemetry links in this browser to send the log (the notice's "Allow"). */
+const LINK_LOGS = "logs";
 
 function storage(): Storage | undefined {
   try {
@@ -359,6 +377,46 @@ function storage(): Storage | undefined {
   } catch {
     return undefined;
   }
+}
+
+function choice(): string | null {
+  try {
+    return storage()?.getItem(OPT_OUT_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a hosted session also sends frame statistics, marks and the program's log: a random
+ * `fraction` of sessions (`random` below it), or one opened with ?telemetry in a browser whose
+ * visitor allowed that here before (allowLinkLogs, stored). The parameter alone does nothing, so a
+ * link someone else shares never turns on log upload. */
+export function telemetrySampled(params: URLSearchParams, fraction: number, random = Math.random()): boolean {
+  return (params.has("telemetry") && choice() === LINK_LOGS) || random < fraction;
+}
+
+/** The notice's "Allow": ?telemetry links opened in this browser send the log, until "Turn off". */
+export function allowLinkLogs(): void {
+  try {
+    storage()?.setItem(OPT_OUT_KEY, LINK_LOGS);
+  } catch {}
+}
+
+/** The start screen's sentence about telemetry: what is sent, from which sessions, and what the
+ * log holds. `on`: telemetry runs (off: by the visitor's choice); `sampled`: this session sends the
+ * log; `byLink`: because of an allowed ?telemetry link; `fraction`: of sessions sampled at random. */
+export function noticeText(s: { on: boolean; sampled: boolean; byLink: boolean; fraction: number }): string {
+  if (!s.on) return "Crash reports and logs are off for this browser. ";
+  const pct = `${+(s.fraction * 100).toFixed(1)}%`;
+  const log = "the game's full log (the text the game and the emulator print: files it opens, settings, warnings and errors)";
+  const extra = s.byLink
+    ? `This session sends ${log} and performance statistics, because this browser allowed it for ?telemetry links. `
+    : s.sampled
+      ? `This session is one of a random ${pct} that also send ${log} and performance statistics. `
+      : s.fraction > 0
+        ? `A random ${pct} of sessions also send ${log} and performance statistics. `
+        : "";
+  return `This page sends crash reports, with the end of the game's log, to help fix bugs. ${extra}Never your keystrokes or saved games. `;
 }
 
 /** Whether a hosted page may send telemetry: not after ?notelemetry (which also turns it off for
@@ -379,17 +437,35 @@ export function telemetryAllowed(params: URLSearchParams): boolean {
   return !(nav.globalPrivacyControl === true || nav.doNotTrack === "1");
 }
 
-/** The start screen's one line about telemetry, with a link that turns it off (or, when off by
- * the visitor's choice, back on from the next start). Returns the line, to remove at the tap. */
-export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | undefined): HTMLElement {
+/** The start screen's lines about telemetry (noticeText), with a link that turns it off (or, when
+ * off by the visitor's choice, back on from the next start); on a ?telemetry link, a second that
+ * allows such links to send the log from this browser. Returns the line, to remove at the tap.
+ * `fraction`: of sessions sampled at random (config.ts TELEMETRY_FRAMES). */
+export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | undefined, fraction: number): HTMLElement {
   const line = document.createElement("p");
   line.className = "small";
   line.id = "telemetry-notice";
   const link = document.createElement("a");
   link.href = "#";
+  const params = new URLSearchParams(location.search);
   const show = (on: boolean) => {
     link.textContent = on ? "Turn off" : "Turn on";
-    line.replaceChildren(on ? "This page sends crash reports and anonymous performance statistics to help fix bugs. " : "Crash reports are off for this browser. ", link);
+    const byLink = on && params.has("telemetry") && choice() === LINK_LOGS;
+    line.replaceChildren(noticeText({ on, sampled: on && !!telemetry?.sendsLog, byLink, fraction }), link);
+    // (The control a ?telemetry link needs: the parameter alone samples nothing.)
+    if (on && params.has("telemetry") && !byLink) {
+      const allow = document.createElement("a");
+      allow.href = "#";
+      allow.id = "telemetry-allow";
+      allow.textContent = "Allow";
+      allow.onclick = (e) => {
+        e.preventDefault();
+        allowLinkLogs();
+        telemetry?.sampleThis();
+        show(true);
+      };
+      line.append(document.createElement("br"), "This link (?telemetry) asks to send the full log from every session opened with it in this browser. ", allow);
+    }
   };
   link.onclick = (e) => {
     e.preventDefault();

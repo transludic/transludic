@@ -27,7 +27,9 @@ Object.assign(globalThis, {
   fetch: (url, init) => { posts.push(JSON.parse(init.body)); return Promise.resolve(); },
 });
 Object.defineProperty(globalThis, "navigator", { value: { userAgent: "test", hardwareConcurrency: 4, sendBeacon() {} }, configurable: true });
-const { Telemetry } = await import("./telemetry.ts");
+const store = new Map();
+globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+const { Telemetry, telemetrySampled, noticeText, allowLinkLogs } = await import("./telemetry.ts");
 
 const kinds = () => posts.flatMap((p) => p.samples.map((s) => s.kind));
 const t = new Telemetry("https://example.test/api/telemetry", { hosted: true, sampled: false });
@@ -50,4 +52,29 @@ s.sample({ kind: "mark", name: "level" });
 s.release();
 await s.flush();
 assert.deepEqual(kinds(), ["start", "mark"]);
+
+// Who sends the full log: a random fraction of sessions; a ?telemetry link only in a browser whose
+// visitor allowed it here before (stored). Someone else's link turns nothing on.
+const link = new URLSearchParams("?exe=sc_prog&telemetry");
+assert.equal(telemetrySampled(new URLSearchParams("?exe=sc_prog"), 0.1, 0.05), true, "the random draw");
+assert.equal(telemetrySampled(new URLSearchParams("?exe=sc_prog"), 0.1, 0.5), false);
+assert.equal(telemetrySampled(link, 0.1, 0.5), false, "a ?telemetry link alone samples nothing");
+allowLinkLogs();
+assert.equal(store.get("theseus-telemetry"), "logs");
+assert.equal(telemetrySampled(link, 0.1, 0.5), true, "the link, in a browser that allowed it");
+assert.equal(telemetrySampled(new URLSearchParams("?exe=sc_prog"), 0.1, 0.5), false, "the opt-in alone: the random draw as usual");
+assert.equal(telemetrySampled(link, 0, 0.5), true);
+store.clear();
+
+// The notice says that logs go, from how many sessions, what is in them, and how to turn it off.
+const unsampled = noticeText({ on: true, sampled: false, byLink: false, fraction: 0.1 });
+assert.match(unsampled, /random 10% of sessions/);
+assert.match(unsampled, /log/);
+assert.match(unsampled, /files|settings|errors/);
+const picked = noticeText({ on: true, sampled: true, byLink: false, fraction: 0.1 });
+assert.match(picked, /This session/);
+assert.match(picked, /random 10%/);
+assert.match(noticeText({ on: true, sampled: true, byLink: true, fraction: 0.1 }), /This session sends the game's full log/);
+assert.doesNotMatch(noticeText({ on: true, sampled: false, byLink: false, fraction: 0 }), /%/, "no sampling: no sentence about it");
+assert.match(noticeText({ on: false, sampled: false, byLink: false, fraction: 0.1 }), /off for this browser/);
 console.log("telemetry: ok");
