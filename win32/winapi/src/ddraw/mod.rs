@@ -15,6 +15,8 @@ pub mod surface;
 mod surface1;
 mod surface7;
 pub mod types;
+#[cfg(test)]
+mod wine_probe_tests;
 
 pub use clipper::IDirectDrawClipper;
 pub use ddraw::*;

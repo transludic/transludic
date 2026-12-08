@@ -99,7 +99,15 @@ pub fn initialize(this: u32) -> DD {
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
-    DD::ERR_ALREADYINITIALIZED
+    // Wine: dlls/ddraw/ddraw.c ddraw7_Initialize (the GUID is ignored, as Wine's FIXME says).
+    let mut dd = state().ddraw.borrow_mut();
+    match dd.as_mut() {
+        Some(dd) if !dd.initialized => {
+            dd.initialized = true;
+            DD::OK
+        }
+        _ => DD::ERR_ALREADYINITIALIZED,
+    }
 }
 
 /// The fake raster position Wine gives (dlls/wined3d/directx.c

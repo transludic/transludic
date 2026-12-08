@@ -39,6 +39,9 @@ pub struct DirectDraw {
     pub scl_ddraw1: bool,
     pub bytes_per_pixel: u32,
     pub window: Option<Rc<RefCell<user32::Window>>>,
+    /// Initialize has run, or the object came from DirectDrawCreate(Ex) (Wine: DDRAW_INITIALIZED;
+    /// an object CoCreateInstance made starts without it).
+    pub initialized: bool,
 }
 
 impl DirectDraw {
@@ -330,6 +333,7 @@ const DDSCAPS2_CUBEMAP: u32 = 0x200;
 const DDSCAPS2_CUBEMAP_ALLFACES: u32 = 0xfc00;
 const DDSCAPS2_TEXTUREMANAGE: u32 = 0x10;
 const DDSCAPS2_D3DTEXTUREMANAGE: u32 = 0x20000;
+const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x10000;
 
 /// Whether surfaces of this pixel format can be made here: 8-bit palette-indexed, and RGB at
 /// 16, 24 and 32 bits (what Surface::to_rgba converts), as Wine's
@@ -342,7 +346,35 @@ pub fn format_supported(pf: &DDPIXELFORMAT) -> bool {
     if pf.dwFlags & DDPF_PALETTEINDEXED8 != 0 {
         return pf.dwRGBBitCount == 8;
     }
+    if pf.dwFlags & DDPF_ZBUFFER != 0 {
+        return zbuffer_bytes(pf).is_some();
+    }
     pf.dwFlags & DDPF_RGB != 0 && matches!(pf.dwRGBBitCount, 16 | 24 | 32)
+}
+
+const DDPF_ZBUFFER: u32 = 0x400;
+const DDPF_STENCILBUFFER: u32 = 0x4000;
+
+/// A Z buffer format's bytes per pixel, or None for one Wine has no format for. Wine:
+/// dlls/ddraw/utils.c wined3dformat_from_ddrawformat (DDPF_ZBUFFER: 16 bits D16, 24 X8D24,
+/// 32 with mask 0xffffff/0xffffff00 X8D24 or 0xffffffff D32; with DDPF_STENCILBUFFER 16/1
+/// S1D15, 32/8 D24S8, 32/4 S4X4D24). The union: dwZBufferBitDepth is dwRGBBitCount,
+/// dwStencilBitDepth dwRBitMask, dwZBitMask dwGBitMask.
+fn zbuffer_bytes(pf: &DDPIXELFORMAT) -> Option<u32> {
+    let (depth, stencil, zmask) = (pf.dwRGBBitCount, pf.dwRBitMask, pf.dwGBitMask);
+    if pf.dwFlags & DDPF_STENCILBUFFER != 0 {
+        return match (depth, stencil) {
+            (16, 1) => Some(2),
+            (32, 8 | 4) => Some(4),
+            _ => None,
+        };
+    }
+    match depth {
+        16 => Some(2),
+        24 => Some(4),
+        32 if matches!(zmask, 0x00ff_ffff | 0xffff_ff00 | 0xffff_ffff) => Some(4),
+        _ => None,
+    }
 }
 
 /// Make a surface (with its flip chain) for IDirectDraw*::CreateSurface. Wine:
@@ -523,19 +555,19 @@ pub fn create_surface_chain(
         // in system memory through wined3d. Refused, and logged.
         crate::faked::faked!(
             "ddraw",
-            "CreateSurface: pixel formats other than 8/16/24/32-bit RGB are refused (DDERR_INVALIDPIXELFORMAT)"
+            "CreateSurface: pixel formats other than 8-bit palettized, 16/24/32-bit RGB and Z buffers are refused (DDERR_INVALIDPIXELFORMAT)"
         );
         return Err(DD::ERR_INVALIDPIXELFORMAT);
     }
-    if has(&desc, DDSCAPS::MIPMAP) && desc.dwMipMapCount_dwRefreshRate_dwSrcVBHandle > 1
-        || caps2(&desc) & DDSCAPS2_CUBEMAP != 0
-    {
+    if caps2(&desc) & DDSCAPS2_CUBEMAP != 0 {
         crate::faked::faked!(
             "ddraw",
-            "CreateSurface: mipmap sublevels and cube map faces aren't made (the top level only)"
+            "CreateSurface: cube map faces aren't made (the positive X face only)"
         );
     }
-    let bytes_per_pixel = desc.ddpfPixelFormat.dwRGBBitCount.div_ceil(8);
+    let bytes_per_pixel = zbuffer_bytes(&desc.ddpfPixelFormat)
+        .filter(|_| desc.ddpfPixelFormat.dwFlags & DDPF_ZBUFFER != 0)
+        .unwrap_or(desc.ddpfPixelFormat.dwRGBBitCount.div_ceil(8));
     // The pitch is the row's bytes: every blit and lock here assumes rows that touch. (Wine's
     // wined3d aligns rows to DDRAW_PITCH_ALIGNMENT, 8 bytes; the same for the widths games use,
     // multiples of 8 pixels.)
@@ -586,12 +618,6 @@ pub fn create_surface_chain(
             });
         }
     }
-    if back_count > 1 {
-        crate::faked::faked!(
-            "ddraw",
-            "CreateSurface: a flip chain of more than one back buffer flips its first back buffer only"
-        );
-    }
     let mut last = root.clone();
     for i in 0..back_count {
         let Some(addr) = new_surface_iface(ctx, iface) else {
@@ -628,6 +654,55 @@ pub fn create_surface_chain(
         }
         last.borrow_mut().attached = Some(back.clone());
         last = back;
+    }
+    if back_count > 0 {
+        last.borrow_mut().ring_root = Some(Rc::downgrade(&root));
+    }
+    // A mipmap's sublevels, each half the last (at least 1 pixel), chained from the top level.
+    // Wine: dlls/ddraw/surface.c ddraw_texture_init (level j: the mip's size, dwMipMapCount
+    // levels - j, DDSCAPS2_MIPMAPSUBLEVEL, its own pitch; prev_level->complex_array[0] = mip).
+    let levels = if has(&desc, DDSCAPS::MIPMAP) && caps2(&desc) & DDSCAPS2_CUBEMAP == 0 {
+        desc.dwMipMapCount_dwRefreshRate_dwSrcVBHandle
+    } else {
+        1
+    };
+    let mut prev = root.clone();
+    for j in 1..levels {
+        let (w, h) = ((desc.dwWidth >> j).max(1), (desc.dwHeight >> j).max(1));
+        let Some(addr) = new_surface_iface(ctx, iface) else {
+            let root_addr = root.borrow().addr;
+            release_surface(ctx, root_addr);
+            return Err(DD::ERR_GENERIC);
+        };
+        let level_params = SurfaceParams {
+            is_primary: false,
+            width: w,
+            height: h,
+            ..params
+        };
+        let Some(mut dd) = state().get_ddraw(this) else {
+            return Err(DD::ERR_INVALIDOBJECT);
+        };
+        let mip = dd.create_one_surface(addr, &level_params, window.clone());
+        drop(dd);
+        {
+            let mut m = mip.borrow_mut();
+            let mut d = desc.clone();
+            d.dwWidth = w;
+            d.dwHeight = h;
+            d.lPitch_dwLinearSize = w.saturating_mul(bytes_per_pixel);
+            d.dwFlags.remove(DDSD::LPSURFACE);
+            d.lpSurface = 0;
+            d.dwMipMapCount_dwRefreshRate_dwSrcVBHandle = levels - j;
+            d.ddsCaps.dwCaps2 |= DDSCAPS2_MIPMAPSUBLEVEL;
+            m.desc = d;
+            m.dd_version = version;
+            m.primary = Some(prev.clone());
+            m.src_color_key = root.borrow().src_color_key;
+            m.dst_color_key = root.borrow().dst_color_key;
+        }
+        prev.borrow_mut().attached = Some(mip.clone());
+        prev = mip;
     }
     Ok(root)
 }
@@ -697,6 +772,7 @@ impl DirectDraw {
             overlay: None,
             explicit: Vec::new(),
             attached_by: None,
+            ring_root: None,
             clipper: None,
             width: params.width,
             height: params.height,
@@ -785,6 +861,10 @@ pub struct Surface {
     /// on the interface it was attached through (`attached_by`).
     pub explicit: Vec<Rc<RefCell<Surface>>>,
     pub attached_by: Option<u32>,
+    /// A flip chain's last back buffer: the front buffer, the chain's next after it (Wine:
+    /// ddraw_surface_create sets the last surface's complex_array[0] to the root, closing the
+    /// ring). Weak: the front buffer owns the chain.
+    pub ring_root: Option<std::rc::Weak<RefCell<Surface>>>,
     pub width: u32,
     pub height: u32,
     pub bytes_per_pixel: u32,
@@ -1292,6 +1372,7 @@ fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: 
     }
     let mut dd = DirectDraw {
         bytes_per_pixel: 4,
+        initialized: true,
         ..Default::default()
     };
     dd.ifaces[iface as usize] = addr;
@@ -1388,6 +1469,38 @@ pub fn ddraw_release(this: u32) -> u32 {
 /// Release a reference an object (a palette, a surface) holds on a DirectDraw interface.
 pub fn release_by_holder(iface: u32) -> u32 {
     ddraw_release(iface)
+}
+
+/// CoCreateInstance(CLSID_DirectDraw or CLSID_DirectDraw7): a DirectDraw object not yet
+/// initialized, handed out as `riid`. Wine: dlls/ddraw/main.c CF_CreateDirectDraw -> DDRAW_Create
+/// (NULL driver GUID; the object is made, queried for `iid`, and its IDirectDraw7 reference
+/// released); the flag DDRAW_INITIALIZED is set only by ddraw7_Initialize.
+pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) -> u32 {
+    let iid7 = IID_IDIRECTDRAW7;
+    let hr = create(ctx, 0, ppv, Some(iid7), outer);
+    if hr != DD::OK {
+        return hr as u32;
+    }
+    let v7 = ctx.memory.read::<u32>(ppv);
+    if let Some(dd) = state().ddraw.borrow_mut().as_mut() {
+        dd.initialized = false;
+    }
+    let hr = ddraw_query_interface(ctx, v7, riid, ppv);
+    ddraw_release(v7);
+    hr as u32
+}
+
+/// CoCreateInstance(CLSID_DirectDrawClipper). Wine: dlls/ddraw/main.c CF_CreateDirectDrawClipper
+/// (DirectDrawCreateClipper, then QueryInterface for `riid`).
+pub fn class_create_clipper(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) -> u32 {
+    let hr = crate::ddraw::clipper::create_clipper(ctx, 0, ppv, outer);
+    if hr != DD::OK {
+        return hr as u32;
+    }
+    let c = ctx.memory.read::<u32>(ppv);
+    let hr = crate::ddraw::IDirectDrawClipper::QueryInterface(ctx, c, riid, ppv);
+    crate::ddraw::IDirectDrawClipper::Release(ctx, c);
+    hr as u32
 }
 
 /// Wine: dlls/ddraw/main.c DirectDrawCreateClipper (clipper.rs create_clipper).

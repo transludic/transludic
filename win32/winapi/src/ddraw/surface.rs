@@ -780,8 +780,9 @@ pub fn get_attached_surface(ctx: &mut Context, this: u32, caps: u32, out: u32) -
         let sb = s.borrow();
         sb.attached
             .iter()
-            .chain(sb.explicit.iter())
             .cloned()
+            .chain(sb.ring_root.as_ref().and_then(|r| r.upgrade()))
+            .chain(sb.explicit.iter().cloned())
             .collect()
     };
     let found = candidates.into_iter().find(|c| {
@@ -822,8 +823,9 @@ pub fn enum_attached_surfaces(ctx: &mut Context, this: u32, context: u32, callba
         let sb = s.borrow();
         sb.attached
             .iter()
-            .chain(sb.explicit.iter())
             .cloned()
+            .chain(sb.ring_root.as_ref().and_then(|r| r.upgrade()))
+            .chain(sb.explicit.iter().cloned())
             .collect()
     };
     for a in list {
@@ -1514,11 +1516,19 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
     } else {
         chain.len() - 1
     };
-    // Rotate the pixels: front <- chain[1] <- ... <- chain[stop] <- old front (Wine's
-    // ddraw_texture_rename_to walk).
-    let pixels: Vec<Option<u32>> = chain[..=stop].iter().map(|c| c.borrow().pixels).collect();
-    for (i, c) in chain[..=stop].iter().enumerate() {
-        c.borrow_mut().pixels = pixels[(i + 1) % (stop + 1)];
+    if target != 0 {
+        // An override swaps the front buffer's pixels with that surface's only (Wine: the
+        // src_impl branch, one ddraw_texture_rename_to each way).
+        let (front, other) = (chain[0].borrow().pixels, chain[stop].borrow().pixels);
+        chain[0].borrow_mut().pixels = other;
+        chain[stop].borrow_mut().pixels = front;
+    } else {
+        // Rotate the pixels: front <- chain[1] <- ... <- chain[stop] <- old front (Wine's
+        // ddraw_texture_rename_to walk around the ring).
+        let pixels: Vec<Option<u32>> = chain[..=stop].iter().map(|c| c.borrow().pixels).collect();
+        for (i, c) in chain[..=stop].iter().enumerate() {
+            c.borrow_mut().pixels = pixels[(i + 1) % (stop + 1)];
+        }
     }
     s.borrow_mut().present(&mut ctx.memory);
     // A frame flip is the one thing a game does every frame no matter what it's doing, so it's
