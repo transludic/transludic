@@ -231,13 +231,13 @@ fn process_id(ctx: &mut Context) -> u32 {
 // Wine: dlls/dplayx/dplay.c dplay_create
 pub(crate) fn dplay_create(ctx: &mut Context, iid: u128) -> Result<u32, u32> {
     let ifaces = [
-        IDirectPlay::new(ctx),
-        IDirectPlay2A::new(ctx),
-        IDirectPlay2::new(ctx),
-        IDirectPlay3A::new(ctx),
-        IDirectPlay3::new(ctx),
-        IDirectPlay4A::new(ctx),
-        IDirectPlay4::new(ctx),
+        IDirectPlay::new(ctx)?,
+        IDirectPlay2A::new(ctx)?,
+        IDirectPlay2::new(ctx)?,
+        IDirectPlay3A::new(ctx)?,
+        IDirectPlay3::new(ctx)?,
+        IDirectPlay4A::new(ctx)?,
+        IDirectPlay4::new(ctx)?,
     ];
     let kinds = [Dp::V1, Dp::V2A, Dp::V2, Dp::V3A, Dp::V3, Dp::V4A, Dp::V4];
     let obj = state(|s| {
@@ -1011,7 +1011,7 @@ mod dp1 {
 /// A new lobby object, as `riid` asks: Wine's dplobby_create.
 // Wine: dlls/dplayx/dplobby.c dplobby_create
 pub(crate) fn dplobby_create(ctx: &mut Context, iid: u128) -> Result<u32, u32> {
-    let ifaces = [IDirectPlayLobby3::new(ctx), IDirectPlayLobby3A::new(ctx)];
+    let ifaces = [IDirectPlayLobby3::new(ctx)?, IDirectPlayLobby3A::new(ctx)?];
     let obj = state(|s| {
         s.lobbies.push(Lobby { ifaces, refs: 1 });
         let obj = s.lobbies.len().saturating_sub(1);
@@ -2036,17 +2036,25 @@ pub fn DllGetClassObject(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) ->
         CLSID_DIRECTPLAYLOBBY => true,
         _ => return CLASS_E_CLASSNOTAVAILABLE,
     };
-    let factory = class_object(ctx, lobby);
-    IClassFactory::QueryInterface(ctx, factory, riid, ppv)
+    match class_object(ctx, lobby) {
+        Ok(factory) => IClassFactory::QueryInterface(ctx, factory, riid, ppv),
+        Err(hr) => {
+            if ppv != 0 {
+                ctx.memory.write::<u32>(ppv, 0);
+            }
+            hr
+        }
+    }
 }
 
 /// The class object of DirectPlay or (`lobby`) DirectPlayLobby: static, one each.
-fn class_object(ctx: &mut Context, lobby: bool) -> u32 {
+/// REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic dplayx".
+fn class_object(ctx: &mut Context, lobby: bool) -> Result<u32, u32> {
     let have = state(|s| if lobby { s.factories.1 } else { s.factories.0 });
     if have != 0 {
-        return have;
+        return Ok(have);
     }
-    let f = IClassFactory::new(ctx);
+    let f = IClassFactory::new(ctx)?;
     state(|s| {
         if lobby {
             s.factories.1 = f;
@@ -2054,7 +2062,7 @@ fn class_object(ctx: &mut Context, lobby: bool) -> u32 {
             s.factories.0 = f;
         }
     });
-    f
+    Ok(f)
 }
 
 /// CoCreateInstance of CLSID_DirectPlay or CLSID_DirectPlayLobby (ole32.rs): the class
@@ -2088,8 +2096,10 @@ pub mod IClassFactory {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+    /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
+    /// dplayx" (com::try_new_object, issue 302).
+    pub fn new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
@@ -2210,8 +2220,10 @@ pub mod IDirectPlay {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+    /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
+    /// dplayx" (com::try_new_object, issue 302).
+    pub fn new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
@@ -2486,8 +2498,10 @@ pub mod IDirectPlay2A {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+    /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
+    /// dplayx" (com::try_new_object, issue 302).
+    pub fn new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
@@ -2829,8 +2843,10 @@ pub mod IDirectPlay2 {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+    /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
+    /// dplayx" (com::try_new_object, issue 302).
+    pub fn new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
@@ -3187,8 +3203,10 @@ pub mod IDirectPlay3A {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+    /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
+    /// dplayx" (com::try_new_object, issue 302).
+    pub fn new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
@@ -3693,8 +3711,10 @@ pub mod IDirectPlay3 {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+    /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
+    /// dplayx" (com::try_new_object, issue 302).
+    pub fn new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
@@ -4205,8 +4225,10 @@ pub mod IDirectPlay4A {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+    /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
+    /// dplayx" (com::try_new_object, issue 302).
+    pub fn new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
@@ -4781,8 +4803,10 @@ pub mod IDirectPlay4 {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+    /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
+    /// dplayx" (com::try_new_object, issue 302).
+    pub fn new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
@@ -5323,8 +5347,10 @@ pub mod IDirectPlayLobby3 {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+    /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
+    /// dplayx" (com::try_new_object, issue 302).
+    pub fn new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
@@ -5571,8 +5597,10 @@ pub mod IDirectPlayLobby3A {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+    /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
+    /// dplayx" (com::try_new_object, issue 302).
+    pub fn new(ctx: &mut Context) -> Result<u32, u32> {
+        com::try_new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
@@ -6044,6 +6072,42 @@ mod tests {
             assert_eq!(
                 IClassFactory::CreateInstance(ctx, lf, 0, r, OUT),
                 E_NOINTERFACE
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+        });
+    }
+
+    /// A layout that didn't opt in to "dynamic dplayx" (the methods have no addresses): every way
+    /// in refuses, faked, instead of new_object's panic (issue 302): DirectPlayCreate as Wine's
+    /// failed dplay_create (DPERR_UNAVAILABLE), the lobby and CoCreateInstance REGDB_E_CLASSNOTREG.
+    #[test]
+    fn without_layout_opt_in() {
+        in_own_process(concat!(module_path!(), "::without_layout_opt_in"), || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+            let null = iid(ctx, GUID_NULL);
+            ctx.memory.write::<u32>(OUT, 0xdead);
+            assert_eq!(DirectPlayCreate(ctx, null, OUT, 0), DPERR_UNAVAILABLE);
+            assert_eq!(ctx.memory.read::<u32>(OUT), 0xdead);
+            assert_eq!(
+                DirectPlayLobbyCreateA(ctx, 0, OUT, 0, 0, 0),
+                crate::com::REGDB_E_CLASSNOTREG
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+            let c = clsid(ctx, CLSID_DIRECTPLAY);
+            let r = iid(ctx, IID_ICLASSFACTORY);
+            ctx.memory.write::<u32>(OUT, 0xdead);
+            assert_eq!(
+                DllGetClassObject(ctx, c, r, OUT),
+                crate::com::REGDB_E_CLASSNOTREG
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+            let r = iid(ctx, IID_IDIRECTPLAY4A);
+            assert_eq!(
+                crate::ole32::CoCreateInstance(ctx, c, 0, 1, r, OUT),
+                crate::com::REGDB_E_CLASSNOTREG
             );
             assert_eq!(ctx.memory.read::<u32>(OUT), 0);
         });
