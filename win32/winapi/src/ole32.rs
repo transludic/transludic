@@ -138,11 +138,22 @@ pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
     ("CLSID_DirectSound", CLSID_DIRECTSOUND, "dsound"),
     ("CLSID_DirectSound8", CLSID_DIRECTSOUND8, "dsound"),
     ("CLSID_DxDiagProvider", CLSID_DXDIAGPROVIDER, "dxdiagn"),
+    (
+        "CLSID_DirectPlay",
+        crate::dplayx::CLSID_DIRECTPLAY,
+        "dplayx",
+    ),
+    (
+        "CLSID_DirectPlayLobby",
+        crate::dplayx::CLSID_DIRECTPLAYLOBBY,
+        "dplayx",
+    ),
 ];
 
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
-/// starts the same), the DxDiag provider (dxdiagn.rs) and DirectPlay and its lobby (dplayx.rs). Others, such as the A3D and EAX drivers that audio libraries probe for,
-/// are reported as not registered.
+/// starts the same), the DxDiag provider (dxdiagn.rs) and DirectPlay and its lobby (dplayx.rs).
+/// Others, such as the A3D and EAX drivers that audio libraries probe for, are reported as not
+/// registered.
 // Wine: dlls/combase/combase.c CoCreateInstance (CoCreateInstanceEx: REGDB_E_CLASSNOTREG for a class
 // without a registered server)
 #[win32_derive::dllexport]
@@ -320,6 +331,17 @@ mod tests {
                         "dxdiagn" => &[
                             crate::dxdiagn::IDxDiagProvider::EXPORTS,
                             crate::dxdiagn::IDxDiagContainer::EXPORTS,
+                        ],
+                        "dplayx" => &[
+                            crate::dplayx::IDirectPlay::EXPORTS,
+                            crate::dplayx::IDirectPlay2A::EXPORTS,
+                            crate::dplayx::IDirectPlay2::EXPORTS,
+                            crate::dplayx::IDirectPlay3A::EXPORTS,
+                            crate::dplayx::IDirectPlay3::EXPORTS,
+                            crate::dplayx::IDirectPlay4A::EXPORTS,
+                            crate::dplayx::IDirectPlay4::EXPORTS,
+                            crate::dplayx::IDirectPlayLobby3::EXPORTS,
+                            crate::dplayx::IDirectPlayLobby3A::EXPORTS,
                         ],
                         _ => panic!("{dll}: add its interfaces to this test"),
                     }
