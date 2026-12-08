@@ -594,10 +594,10 @@ mod tests {
         );
     }
 
-    // AlphaBlend's expected pixels come from Wine (wine-9.0's msimg32!AlphaBlend over 32-bit
-    // BI_RGB top-down DIB sections, recorded by deusex-web's tools/wineprobe/msimg32_alphablend.c,
-    // whose header holds the output); the argument checks are
-    // Wine's dlls/gdi32/tests/bitmap.c test_GdiAlphaBlend's (MM_TEXT, BI_RGB ones).
+    // AlphaBlend's expected pixels come from Wine: Wine 12.0-rc1's msimg32!AlphaBlend over 32-bit
+    // BI_RGB top-down DIB sections, recorded by deusex-web's tools/wine_probe.py from
+    // tools/wineprobe/msimg32_alphablend.c (its output: msimg32_alphablend.wine.txt). The argument
+    // checks are Wine's dlls/gdi32/tests/bitmap.c test_GdiAlphaBlend's (MM_TEXT, BI_RGB ones).
     const AB_SRC: [u32; 4] = [0x80ff4020, 0x00000000, 0xffffffff, 0x40102030];
     const AB_DST: [u32; 4] = [0x40102030, 0xff808080, 0x00000000, 0x12345678];
     const AB_PREMUL: [u32; 4] = [0x80402010, 0x00000000, 0xff00ff00, 0x40100804];
