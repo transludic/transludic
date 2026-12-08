@@ -1391,6 +1391,183 @@ pub fn GetKerningPairsA(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u3
     write_kerning_pairs(ctx, &ansi, nPairs, lpKernPair)
 }
 
+const GCP_REORDER: u32 = 0x0002;
+const GCP_USEKERNING: u32 = 0x0008;
+
+/// GCP_RESULTS: lStructSize, then lpOutString, lpOrder, lpDx, lpCaretPos, lpClass, lpGlyphs,
+/// nGlyphs, nMaxFit (the same layout for A and W).
+struct GcpResults {
+    out_string: u32,
+    order: u32,
+    dx: u32,
+    caret_pos: u32,
+    class: u32,
+    glyphs: u32,
+    n_glyphs: u32,
+}
+
+impl GcpResults {
+    fn read(mem: &Memory, at: u32) -> Option<Self> {
+        let v = read_ints(mem, at, 8);
+        let f = |i: usize| v.get(i).map(|&x| x as u32);
+        Some(Self {
+            out_string: f(1)?,
+            order: f(2)?,
+            dx: f(3)?,
+            caret_pos: f(4)?,
+            class: f(5)?,
+            glyphs: f(6)?,
+            n_glyphs: f(7)?,
+        })
+    }
+}
+
+/// Right-to-left characters (Hebrew, Arabic and their presentation forms), which
+/// GCP_REORDER's BiDi pass would move.
+fn is_rtl(c: u32) -> bool {
+    matches!(c, 0x0590..=0x08ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff)
+}
+
+/// GetCharacterPlacementW for `text` (characters), writing what `results` asks for; `ansi`:
+/// lpOutString takes bytes. Wine: dlls/gdi32/text.c GetCharacterPlacementW, kern_string;
+/// GetCharacterPlacementA.
+fn character_placement(
+    ctx: &mut Context,
+    hdc: HDC,
+    text: &[u32],
+    results: u32,
+    flags: u32,
+    ansi: bool,
+) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let Some(f) = realize(&mut gdi32::lock(), hdc) else {
+        return 0;
+    };
+    let advances = f.advances(text);
+    let width = advances.iter().fold(0i32, |w, &a| w.saturating_add(a));
+    let height = f.tm().height;
+    let make_long = |cx: i32| (cx as u32 & 0xffff) | ((height as u32 & 0xffff) << 16);
+    if results == 0 {
+        return make_long(width);
+    }
+    let Some(r) = GcpResults::read(&ctx.memory, results) else {
+        return 0;
+    };
+    if flags & !(GCP_REORDER | GCP_USEKERNING) != 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "GetCharacterPlacement: flags other than GCP_REORDER and GCP_USEKERNING ignored (as Wine's FIXME)"
+        );
+    }
+    if r.class != 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "GetCharacterPlacement: lpClass not filled (as Wine's FIXME)"
+        );
+    }
+    let n = text.len().min(r.n_glyphs as usize);
+    let set = text.get(..n).unwrap_or_default();
+    ctx.memory
+        .write::<u32>(results.saturating_add(28), n as u32);
+
+    // Without GCP_REORDER the string and order are copied; with it Wine runs BIDI_Reorder
+    // (WINE_GCPW_FORCE_LTR), which leaves left-to-right text as it is.
+    if flags & GCP_REORDER != 0 && set.iter().any(|&c| is_rtl(c)) {
+        crate::faked::faked!(
+            "gdi32",
+            "GetCharacterPlacement: GCP_REORDER of right-to-left text left in logical order"
+        );
+    }
+    if r.out_string != 0 {
+        let bytes: Vec<u8> = if ansi {
+            set.iter()
+                .map(|&c| font::ansi_byte(c).map_or(b'?', |b| b as u8))
+                .collect()
+        } else {
+            set.iter().flat_map(|&c| (c as u16).to_le_bytes()).collect()
+        };
+        guest::write_bytes(&mut ctx.memory, r.out_string, &bytes);
+    }
+    if r.order != 0 {
+        let order: Vec<i32> = (0..n as i32).collect();
+        write_ints(&mut ctx.memory, r.order, &order);
+    }
+
+    // Kerning between each character and the next (none after the last).
+    let mut kern = vec![0i32; n];
+    if flags & GCP_USEKERNING != 0 {
+        let pairs = kerning_pairs(hdc).unwrap_or_default();
+        for (i, k) in kern.iter_mut().enumerate() {
+            let (Some(&a), Some(&b)) = (set.get(i), set.get(i.saturating_add(1))) else {
+                continue;
+            };
+            *k = pairs
+                .iter()
+                .find(|p| p.0 as u32 == a && p.1 as u32 == b)
+                .map_or(0, |p| p.2);
+        }
+    }
+    let kern_total = kern.iter().fold(0i32, |t, &k| t.saturating_add(k));
+    if r.dx != 0 {
+        let dx: Vec<i32> = advances
+            .iter()
+            .zip(&kern)
+            .map(|(&a, &k)| a.saturating_add(k))
+            .collect();
+        write_ints(&mut ctx.memory, r.dx, &dx);
+    }
+    if r.caret_pos != 0 && flags & GCP_REORDER == 0 {
+        let mut pos = 0i32;
+        let mut carets = vec![0i32];
+        for i in 0..n.saturating_sub(1) {
+            pos = pos
+                .saturating_add(kern.get(i).copied().unwrap_or(0))
+                .saturating_add(advances.get(i).copied().unwrap_or(0));
+            carets.push(pos);
+        }
+        write_ints(&mut ctx.memory, r.caret_pos, &carets);
+    }
+    if r.glyphs != 0 {
+        glyph_indices(ctx, hdc, set, r.glyphs, 0);
+    }
+    make_long(width.saturating_add(kern_total))
+}
+
+// Wine: dlls/gdi32/text.c GetCharacterPlacementW
+#[win32_derive::dllexport]
+pub fn GetCharacterPlacementW(
+    ctx: &mut Context,
+    hdc: HDC,
+    lpString: u32,
+    nCount: i32,
+    nMaxExtent: i32,
+    lpResults: u32,
+    dwFlags: u32,
+) -> u32 {
+    let _ = nMaxExtent; // Wine ignores it too (nMaxFit isn't set)
+    let text = read_w(&ctx.memory, lpString, nCount.max(0) as usize);
+    character_placement(ctx, hdc, &text, lpResults, dwFlags, false)
+}
+
+// Wine: dlls/gdi32/text.c GetCharacterPlacementA (the string through the ANSI code page,
+// lpOutString back to it)
+#[win32_derive::dllexport]
+pub fn GetCharacterPlacementA(
+    ctx: &mut Context,
+    hdc: HDC,
+    lpString: u32,
+    nCount: i32,
+    nMaxExtent: i32,
+    lpResults: u32,
+    dwFlags: u32,
+) -> u32 {
+    let _ = nMaxExtent;
+    let text = read_a(&ctx.memory, lpString, nCount.max(0) as usize);
+    character_placement(ctx, hdc, &text, lpResults, dwFlags, true)
+}
+
 // --- drawing ---------------------------------------------------------------------------------
 
 /// The palette entry nearest a color. Wine: dlls/win32u/dibdrv/primitives.c
@@ -3558,5 +3735,54 @@ mod tests {
             0,
             "a bitmap face has none"
         );
+    }
+
+    /// Wine's gdi32 font.c test_GetCharacterPlacement (a new memory DC's System font): the
+    /// glyphs and caret positions, nGlyphs; a count of 0 fails touching nothing; without
+    /// results, and with GCP_REORDER, the same size.
+    #[test]
+    fn character_placement_as_wine() {
+        let mut ctx = context();
+        font::use_wine_fonts();
+        let hdc = gdi32::lock().new_memory_dc(dib(32, 4, 4, false));
+        const RES: u32 = 0x3800;
+        const POS: u32 = 0x3900;
+        let results = |ctx: &mut Context| {
+            // lStructSize, lpCaretPos = POS, lpGlyphs = BUF, nGlyphs = 20.
+            let fields: [u32; 9] = [36, 0, 0, 0, POS, 0, BUF, 20, 0];
+            let r: Vec<u8> = fields.iter().flat_map(|v| v.to_le_bytes()).collect();
+            guest::write_bytes(&mut ctx.memory, RES, &r);
+            ctx.memory.write::<i32>(POS, -1);
+            guest::write_bytes(&mut ctx.memory, BUF, &[b'!', 0]);
+        };
+        guest::write_bytes(&mut ctx.memory, STR, b"Wine Test");
+        let n_glyphs = |ctx: &Context| read_ints(&ctx.memory, RES + 28, 1)[0];
+        let first = |ctx: &Context| guest::bytes(&ctx.memory, BUF, 2).unwrap().to_vec();
+
+        results(&mut ctx);
+        let size = GetCharacterPlacementA(&mut ctx, hdc, STR, 9, 0, RES, 0);
+        assert_ne!(size, 0);
+        assert_eq!(n_glyphs(&ctx), 9);
+        assert_eq!(first(&ctx), [b'W', 0]);
+        assert_eq!(read_ints(&ctx.memory, POS, 1)[0], 0);
+
+        results(&mut ctx);
+        assert_eq!(GetCharacterPlacementA(&mut ctx, hdc, STR, 0, 0, RES, 0), 0);
+        assert_eq!(n_glyphs(&ctx), 20);
+        assert_eq!(first(&ctx), [b'!', 0]);
+        assert_eq!(read_ints(&ctx.memory, POS, 1)[0], -1);
+
+        assert_eq!(GetCharacterPlacementA(&mut ctx, hdc, STR, 9, 0, 0, 0), size);
+        assert_eq!(
+            GetCharacterPlacementA(&mut ctx, hdc, STR, 9, 1024, 0, GCP_REORDER),
+            size
+        );
+        results(&mut ctx);
+        assert_eq!(
+            GetCharacterPlacementA(&mut ctx, hdc, STR, 9, 1024, RES, GCP_REORDER),
+            size
+        );
+        assert_eq!(n_glyphs(&ctx), 9);
+        assert_eq!(first(&ctx), [b'W', 0]);
     }
 }
