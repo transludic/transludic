@@ -36,7 +36,9 @@ fn expect<const N: usize>(expected: [f32; N], got: [f32; N], max: u32) {
 fn rows(m: [f32; 16]) -> [[f32; 4]; 4] {
     let mut out = [[0.0; 4]; 4];
     for (row, chunk) in out.iter_mut().zip(m.chunks_exact(4)) {
-        row.copy_from_slice(chunk);
+        for (o, x) in row.iter_mut().zip(chunk) {
+            *o = *x;
+        }
     }
     out
 }
