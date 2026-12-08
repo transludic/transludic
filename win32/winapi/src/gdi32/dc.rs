@@ -40,6 +40,10 @@ pub struct DC {
     pub text_align: u32,
     /// The window a window DC (GetDC, BeginPaint) draws into: drawing marks its pixels dirty.
     pub hwnd: u32,
+    /// The mapping mode and the window/viewport origins and extents (mapping.rs).
+    pub mapping: super::Mapping,
+    /// A DC of the display (CreateDC("DISPLAY"), GetDC(NULL)): OBJ_DC, not OBJ_MEMDC.
+    pub display: bool,
 }
 
 impl DC {
@@ -56,6 +60,8 @@ impl DC {
             bk_mode: super::text::OPAQUE,
             text_align: 0,
             hwnd: 0,
+            mapping: super::Mapping::default(),
+            display: false,
         }
     }
 

@@ -73,7 +73,6 @@ pub enum GetDeviceCapsArg {
 
 #[win32_derive::dllexport]
 pub fn GetDeviceCaps(_ctx: &mut Context, _hdc: HDC, index: Result<GetDeviceCapsArg, u32>) -> i32 {
-    use GetDeviceCapsArg::*;
     // An index not in the enum (SHADEBLENDCAPS 120, COLORMGMTCAPS 121, a garbage one): 0, as
     // for the known ones not answered.
     let index = match index {
@@ -83,7 +82,17 @@ pub fn GetDeviceCaps(_ctx: &mut Context, _hdc: HDC, index: Result<GetDeviceCapsA
             return 0;
         }
     };
+    device_caps(index)
+}
+
+/// The display's capabilities (every DC answers for it).
+pub(crate) fn device_caps(index: GetDeviceCapsArg) -> i32 {
+    use GetDeviceCapsArg::*;
     match index {
+        // Wine: dlls/win32u/driver.c nulldrv_GetDeviceCaps: HORZSIZE/VERTSIZE in millimetres
+        // from the resolution and LOGPIXELS (muldiv(res, 254, dpi * 10)).
+        HORZSIZE => super::muldiv(device_caps(HORZRES), 254, device_caps(LOGPIXELSX) * 10),
+        VERTSIZE => super::muldiv(device_caps(VERTRES), 254, device_caps(LOGPIXELSY) * 10),
         NUMCOLORS => -1i32, // true color
         BITSPIXEL => 32,
         PLANES => 1,

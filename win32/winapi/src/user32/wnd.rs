@@ -1538,7 +1538,7 @@ fn get_class_long(hwnd: HWND, index: i32) -> u32 {
             i => {
                 let i = usize::try_from(i).ok()?;
                 let b = c.extra.get(i..i.checked_add(4)?)?;
-                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                u32::from_le_bytes(b.try_into().ok()?)
             }
         })
     });
@@ -1579,7 +1579,7 @@ fn set_class_long(hwnd: HWND, index: i32, value: u32) -> u32 {
                 else {
                     return Err(ERROR_INVALID_INDEX);
                 };
-                let old = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let old = u32::from_le_bytes(b.try_into().unwrap_or([0; 4]));
                 b.copy_from_slice(&value.to_le_bytes());
                 return Ok(old);
             }

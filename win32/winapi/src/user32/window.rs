@@ -736,8 +736,12 @@ pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bo
 pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
     if hWnd.is_null() || hWnd.to_raw() == DESKTOP_HWND {
         // The screen: only used as a reference DC (device caps, CreateDIBSection), so a
-        // memory DC will do.
-        return gdi32::CreateCompatibleDC(ctx, HDC::null());
+        // memory DC will do; a display DC all the same (GetObjectType: OBJ_DC, as Wine's).
+        let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+        if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
+            dc.display = true;
+        }
+        return hdc;
     }
 
     let state = state();
