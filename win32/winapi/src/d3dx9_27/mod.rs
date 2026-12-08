@@ -25,6 +25,9 @@ mod line_tests;
 mod math;
 #[cfg(test)]
 mod math_tests;
+pub mod mesh;
+#[cfg(test)]
+mod mesh_tests;
 mod pixel;
 pub mod preshader;
 pub mod render;
@@ -61,6 +64,7 @@ pub use compile::*;
 pub use effect::ID3DXEffect;
 pub use line::*;
 pub use math::*;
+pub use mesh::*;
 pub use render::*;
 pub use shader::*;
 pub use surface::*;
