@@ -447,6 +447,22 @@ static FILES: Mutex<Option<HashMap<&'static str, Option<Arc<Vec<u8>>>>>> = Mutex
 #[cfg(test)]
 pub(crate) static TEST_FONTS_DIR: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 
+/// THESEUS_FONTS: the one directory holding the fonts every program shares (natively; on the
+/// web the page's file index maps C:\\windows\\Fonts to the site's one copy). A program's own
+/// C:\\windows\\Fonts\\<file> wins when it has one.
+pub const FONTS_ENV: &str = "THESEUS_FONTS";
+
+/// Where a face's file is read from: the program's tree if it's there, else THESEUS_FONTS's.
+fn shared_font_path(in_tree: std::path::PathBuf, file: &str) -> std::path::PathBuf {
+    if host::fs::exists(&in_tree) {
+        return in_tree;
+    }
+    match std::env::var_os(FONTS_ENV) {
+        Some(dir) => std::path::Path::new(&dir).join(file),
+        None => in_tree,
+    }
+}
+
 /// A face's file, read once (None if it isn't there: logged once).
 pub fn font_file(face: &Face) -> Option<Arc<Vec<u8>>> {
     let mut files = FILES
@@ -456,16 +472,16 @@ pub fn font_file(face: &Face) -> Option<Arc<Vec<u8>>> {
     if let Some(f) = files.get(face.file) {
         return f.clone();
     }
+    let in_tree = crate::kernel32::resolve_real(&format!("{FONTS_DIR}\\{}", face.file));
     #[cfg(test)]
-    let path = TEST_FONTS_DIR
+    let in_tree = TEST_FONTS_DIR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .map(|dir| dir.join(face.file))
         .find(|p| p.exists())
-        .unwrap_or_else(|| crate::kernel32::resolve_real(&format!("{FONTS_DIR}\\{}", face.file)));
-    #[cfg(not(test))]
-    let path = crate::kernel32::resolve_real(&format!("{FONTS_DIR}\\{}", face.file));
+        .unwrap_or(in_tree);
+    let path = shared_font_path(in_tree, face.file);
     let data = match host::fs::read(&path) {
         Ok(d) if ttf_parser::Face::parse(&d, 0).is_ok() => Some(Arc::new(d)),
         Ok(_) => {
@@ -1564,5 +1580,26 @@ mod tests {
                 "{face}: below the baseline"
             );
         }
+    }
+
+    /// Natively the fonts come from THESEUS_FONTS when the program's tree has none.
+    #[test]
+    fn fonts_from_the_shared_directory() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::fonts_from_the_shared_directory"),
+            || {
+                let face = FACES.iter().find(|f| f.file == "tahoma.ttf").unwrap();
+                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../wine/wine-12.0-rc1/fonts");
+                unsafe { std::env::set_var(FONTS_ENV, &dir) };
+                assert!(font_file(face).is_some());
+                let other = FACES
+                    .iter()
+                    .find(|f| f.file == "LiberationSans-Regular.ttf")
+                    .unwrap();
+                // Not in that directory (nor the tree): none, and no panic.
+                assert!(font_file(other).is_none());
+            },
+        );
     }
 }
