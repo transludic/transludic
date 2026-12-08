@@ -1,32 +1,23 @@
-//! The system API exposed by DOS, e.g. opening files.
+//! DOS's real-mode side: what int 21h does differently for a real-mode (16-bit MZ) program
+//! than for a flat one. The int 21h dispatcher is the flat layer's (flat/int21.rs `services`,
+//! one DOS for both layers, its pointers DS:DX as segment:offset in real mode); its arms
+//! guarded by `ctx.cpu.real_mode` call these: the interrupt vectors are the IVT's (25h, 35h),
+//! memory is the DOS arena of memory control blocks (48h-4Ah), the PSP is a segment (51h,
+//! 62h), overlays load into conventional memory (4B03h), and the DOS data the program may
+//! look into (the InDOS flag, 34h; the swappable data area, 5D06h) is in low memory.
 
-use runtime::{Context, SegOfs};
+use runtime::{Context, Flags};
 
-use crate::{ivt, state};
-
-/// Open file.
-#[derive(Default)]
-pub struct File {
-    pub buf: Vec<u8>,
-    /// Current read/write offset.
-    ofs: u32,
-}
-
-macro_rules! trace {
-    ($func:expr, $($arg:expr),*) => {
-        {
-            let args: &[String] = &[$(format!("{}={:x?}", std::stringify!($arg), $arg)),*];
-            log::info!("dos: {}({})", $func, args.join(" "));
-        }
-    };
-    ($func:expr) => { trace!($func,) }
-}
+use crate::{flat, ivt, state};
 
 /// A DOS error: CF set, the code in AX.
-fn fail(ctx: &mut Context, code: u16) -> Option<runtime::Cont> {
+fn fail(ctx: &mut Context, code: u16) {
     ctx.cpu.regs.set_ax(code);
-    ctx.cpu.flags.insert(runtime::Flags::CF);
-    None
+    ctx.cpu.flags.insert(Flags::CF);
+}
+
+fn ok(ctx: &mut Context) {
+    ctx.cpu.flags.remove(Flags::CF);
 }
 
 /// The first memory control block of the chain 48h-4Ah walk: the program's own (its PSP's).
@@ -181,325 +172,210 @@ pub mod mcb {
     }
 }
 
-/// int21 is used for system calls, like file i/o and exiting.
-pub fn int21(ctx: &mut Context) -> Option<runtime::Cont> {
-    let func = ctx.cpu.regs.get_ah();
-    match func {
-        // write to stdout
-        0x09 => {
-            let addr = SegOfs::new(ctx.cpu.regs.get_ds(), ctx.cpu.regs.get_dx());
-            let buf = &ctx.memory[addr.abs()..];
-            let end = buf.iter().position(|&c| c == b'$').unwrap();
-            let buf = &buf[..end];
-            //trace!("write_stdout", buf);
-            use std::io::Write;
-            std::io::stdout().lock().write(buf).unwrap();
-            ctx.cpu.regs.set_al(b'$');
-        }
-        // write to interrupt table
-        0x25 => {
-            let int = ctx.cpu.regs.get_al();
-            let segofs = SegOfs::new(ctx.cpu.regs.get_ds(), ctx.cpu.regs.get_dx());
-            trace!("write_ivt", int, segofs);
-            ivt(&mut ctx.memory)[int as usize] = segofs;
-        }
-        // get DOS version
-        0x30 => {
-            trace!("get_dos_version");
-            // these values match dosbox
-            ctx.cpu.regs.set_ax(5);
-            ctx.cpu.regs.set_bx(0xff00);
-            ctx.cpu.regs.set_cx(0);
-        }
-        // terminate and stay resident
-        0x31 => {
-            let exit_code = ctx.cpu.regs.get_al();
-            let size = ctx.cpu.regs.get_dx() as u32 * 0x10;
-            trace!("TSR", exit_code, size);
+/// Set interrupt vector AL to DS:DX (RBIL INT 21/AH=25h): the IVT's entry.
+pub fn set_vector(ctx: &mut Context) {
+    let n = ctx.cpu.regs.get_al();
+    let v = runtime::SegOfs::new(ctx.cpu.regs.ds, ctx.cpu.regs.get_dx());
+    log::info!("dos: vector {n:02x}h -> {v}");
+    ivt(&mut ctx.memory)[n as usize] = v;
+}
 
-            // When a TSR exits it returns to this address, if any.
-            let ret = ivt(&mut ctx.memory)[0x22];
-            if !ret.is_null() {
-                return Some(ctx.jmpf16(ret.seg, ret.ofs));
-            }
-            return Some(super::exit(ctx));
-        }
-        // read from interrupt table
-        0x35 => {
-            let int = ctx.cpu.regs.get_al();
-            trace!("read_ivt", int);
-            let segofs = ivt(&mut ctx.memory)[int as usize];
-            ctx.cpu.regs.set_es(segofs.seg);
-            ctx.cpu.regs.set_bx(segofs.ofs);
-        }
-        // Open (RBIL INT 21/AH=3Dh): AL bits 2-0 the access (0 read, 1 write, 2 both; the
-        // sharing bits 6-4 don't matter with one program), DS:DX the name -> AX the handle.
-        // This layer's files are read-only (the program's data, or read_file's): opening
-        // one for writing is 05h, access denied, as on a read-only medium (logged); a
-        // missing file is 02h; an access code above 2 is 0Ch.
-        0x3d => {
-            let access = ctx.cpu.regs.get_al() & 7;
-            let addr = SegOfs::new(ctx.cpu.regs.get_ds(), ctx.cpu.regs.get_dx());
-            let name = ctx.memory.read_str(addr.abs());
-            trace!("handle_get", access, name);
-            if access > 2 {
-                return fail(ctx, 0x0c);
-            }
-            let mut state = state();
-            let Some(buf) = state.read_file(&name) else {
-                log::warn!("open {name:?}: not found");
-                drop(state);
-                return fail(ctx, 2);
-            };
-            if access != 0 {
-                log::warn!(
-                    "open {name:?} for writing (access {access}): the files are read-only here"
-                );
-                drop(state);
-                return fail(ctx, 5);
-            }
-            let file = Some(File { buf, ofs: 0 });
-            let handle = match state.files.iter().skip(5).position(|f| f.is_none()) {
-                Some(i) => {
-                    state.files[i + 5] = file;
-                    i + 5
-                }
-                None => {
-                    state.files.push(file);
-                    state.files.len() - 1
-                }
-            };
-            drop(state);
-            ctx.cpu.regs.set_ax(handle as u16);
-            ctx.cpu.flags.remove(runtime::Flags::CF);
-        }
-        // Close (RBIL INT 21/AH=3Eh): BX the handle; 06h if it isn't open. The standard
-        // devices' handles (0-4) close as DOS closes them, and stay usable here.
-        0x3e => {
-            let handle = ctx.cpu.regs.get_bx() as usize;
-            trace!("handle_delete", handle);
-            let mut state = state();
-            let open = state.files.get(handle).is_some_and(|f| f.is_some());
-            if handle >= 5 && open {
-                state.files[handle] = None;
-            }
-            drop(state);
-            if handle < 5 || open {
-                ctx.cpu.flags.remove(runtime::Flags::CF);
-            } else {
-                return fail(ctx, 6);
-            }
-        }
-        // Read (RBIL INT 21/AH=3Fh): CX bytes from handle BX to DS:DX -> AX the bytes read (0
-        // at the end of the file); 06h if the handle isn't open. Standard input reads nothing
-        // (there is no keyboard in this layer: logged).
-        0x3f => {
-            let handle = ctx.cpu.regs.get_bx() as usize;
-            let len = ctx.cpu.regs.get_cx() as usize;
-            let addr = SegOfs::new(ctx.cpu.regs.get_ds(), ctx.cpu.regs.get_dx());
-            trace!("handle_read", handle, len, addr);
-            if handle < 5 {
-                log::warn!("read of device handle {handle}: no input in this layer");
-                ctx.cpu.regs.set_ax(0);
-                ctx.cpu.flags.remove(runtime::Flags::CF);
-                return None;
-            }
-            let mut state = state();
-            let Some(Some(file)) = state.files.get_mut(handle) else {
-                drop(state);
-                return fail(ctx, 6);
-            };
-            let at = (file.ofs as usize).min(file.buf.len());
-            let n = len.min(file.buf.len() - at);
-            let dst = addr.abs() as usize;
-            ctx.memory.bytes[dst..dst + n].copy_from_slice(&file.buf[at..at + n]);
-            file.ofs = (at + n) as u32;
-            drop(state);
-            ctx.cpu.regs.set_ax(n as u16);
-            ctx.cpu.flags.remove(runtime::Flags::CF);
-        }
-        // write to file
-        0x40 => {
-            use std::io::Write;
-            let handle = ctx.cpu.regs.get_bx();
-            let len = ctx.cpu.regs.get_cx();
-            let addr = SegOfs::new(ctx.cpu.regs.get_ds(), ctx.cpu.regs.get_dx());
-            let buf = &ctx.memory[addr.abs()..][..len as usize];
-            trace!("handle_write", handle, len, addr);
-            match handle {
-                1 => std::io::stdout().lock().write_all(buf).unwrap(),
-                2 => std::io::stderr().lock().write_all(buf).unwrap(),
-                _ => log::error!("TODO: dos write to file {handle} {buf:?}"),
-            }
-            ctx.cpu.regs.set_ax(len); // bytes written
-            ctx.cpu.flags.remove(runtime::Flags::CF); // no error
-        }
-        // Seek (RBIL INT 21/AH=42h): origin AL (0 start, 1 current, 2 end), offset CX:DX ->
-        // DX:AX the new position; 01h for another origin, 06h for a handle not open.
-        0x42 => {
-            let origin = ctx.cpu.regs.get_al();
-            let handle = ctx.cpu.regs.get_bx() as usize;
-            let offset =
-                (((ctx.cpu.regs.get_cx() as u32) << 16) | (ctx.cpu.regs.get_dx() as u32)) as i32;
-            trace!("handle_seek", handle, origin, offset);
-            if origin > 2 {
-                return fail(ctx, 1);
-            }
-            let mut state = state();
-            let Some(Some(file)) = state.files.get_mut(handle) else {
-                drop(state);
-                return fail(ctx, 6);
-            };
-            let offset = match origin {
-                0 => offset,
-                1 => file.ofs as i32 + offset,
-                _ => file.buf.len() as i32 + offset,
-            } as u32;
-            file.ofs = offset;
-            drop(state);
+/// Get interrupt vector AL -> ES:BX (RBIL INT 21/AH=35h).
+pub fn get_vector(ctx: &mut Context) {
+    let n = ctx.cpu.regs.get_al();
+    let v = ivt(&mut ctx.memory)[n as usize];
+    ctx.cpu.regs.es = v.seg;
+    ctx.cpu.regs.set_bx(v.ofs);
+}
 
-            ctx.cpu.flags.remove(runtime::Flags::CF); // no error
-            ctx.cpu.regs.set_dx((offset >> 16) as u16);
-            ctx.cpu.regs.set_ax(offset as u16);
+/// Allocate memory (RBIL INT 21/AH=48h): BX paragraphs -> AX the block's segment; 08h with
+/// BX = the largest block available if none is that large.
+pub fn alloc(ctx: &mut Context) {
+    let paras = ctx.cpu.regs.get_bx();
+    let owner = state().psp_segment;
+    match mcb::alloc(&mut ctx.memory, first_mcb(), owner, paras) {
+        Ok(seg) => {
+            ctx.cpu.regs.set_ax(seg);
+            ok(ctx);
         }
-        // IOCTL.
-        0x44 => {
-            let cmd = ctx.cpu.regs.get_al();
-            let handle = ctx.cpu.regs.get_bx() as usize;
-            let open = handle < 5 || state().files.get(handle).is_some_and(|f| f.is_some());
-            match cmd {
-                // Get device information (RBIL INT 21/AX=4400h) -> DX: for the standard
-                // devices, bit 7 (a device) with bits 0/1 the console's input/output (the values
-                // DOSBox gives: CON 80D3h, AUX 80C0h, PRN 80E0h... as before); for a file,
-                // bits 5-0 the drive (2 = C:) and bit 6, not written since opened (these files
-                // never are). 06h for a handle not open.
-                0x00 if open => {
-                    trace!("handle_info", handle);
-                    let info = match handle {
-                        0..=2 => 0x80d3,
-                        3 => 0x80c0,
-                        4 => 0x80e0,
-                        _ => 0x0042,
-                    };
-                    ctx.cpu.regs.set_ax(info);
-                    ctx.cpu.regs.set_dx(info);
-                    ctx.cpu.flags.remove(runtime::Flags::CF);
-                }
-                // Get output status (RBIL INT 21/AX=4407h) -> AL FFh ready (files always are).
-                0x07 if open => {
-                    ctx.cpu.regs.set_al(0xff);
-                    ctx.cpu.flags.remove(runtime::Flags::CF);
-                }
-                0x00 | 0x07 => return fail(ctx, 6),
-                _ => {
-                    log::error!("TODO: dos file i/o cmd={cmd:x}");
-                    return fail(ctx, 1);
-                }
-            }
+        Err(mcb::Error::TooLarge(largest)) => {
+            ctx.cpu.regs.set_bx(largest);
+            fail(ctx, 8);
         }
-        // Allocate memory (RBIL INT 21/AH=48h): BX paragraphs -> AX the block's segment;
-        // 08h with BX = the largest block available if none is that large.
-        0x48 => {
-            let paras = ctx.cpu.regs.get_bx();
-            trace!("memory_alloc", paras);
-            let owner = state().psp_segment;
-            match mcb::alloc(&mut ctx.memory, first_mcb(), owner, paras) {
-                Ok(seg) => {
-                    ctx.cpu.regs.set_ax(seg);
-                    ctx.cpu.flags.remove(runtime::Flags::CF);
-                }
-                Err(mcb::Error::TooLarge(largest)) => {
-                    ctx.cpu.regs.set_bx(largest);
-                    return fail(ctx, 8);
-                }
-                Err(mcb::Error::Bad(code)) => return fail(ctx, code),
-            }
-        }
-        // Free memory (RBIL INT 21/AH=49h): the block at ES; 09h if ES isn't one.
-        0x49 => {
-            let seg = ctx.cpu.regs.es;
-            trace!("memory_release", seg);
-            match mcb::free(&mut ctx.memory, seg) {
-                Ok(()) => ctx.cpu.flags.remove(runtime::Flags::CF),
-                Err(_) => return fail(ctx, 9),
-            }
-        }
-        // Resize memory (RBIL INT 21/AH=4Ah): the block at ES to BX paragraphs, in place;
-        // 08h with BX = the most it can have if the memory after it is in use, 09h if ES isn't
-        // a block.
-        0x4a => {
-            let size = ctx.cpu.regs.get_bx(); // in paragraphs
-            let seg = ctx.cpu.regs.es;
-            trace!("memory_resize", seg, size);
-            match mcb::resize(&mut ctx.memory, seg, size) {
-                Ok(()) => {
-                    ctx.cpu.flags.remove(runtime::Flags::CF); // no error
-                    // DOSBox leaves AX = the segment; the docs don't say.
-                    ctx.cpu.regs.set_ax(ctx.cpu.regs.es);
-                }
-                Err(mcb::Error::TooLarge(max)) => {
-                    ctx.cpu.regs.set_bx(max);
-                    return fail(ctx, 8);
-                }
-                Err(mcb::Error::Bad(_)) => return fail(ctx, 9),
-            }
-        }
-        // load a program for execution
-        0x4b => {
-            let func = ctx.cpu.regs.get_al();
-            let cmd_addr = SegOfs::new(ctx.cpu.regs.get_ds(), ctx.cpu.regs.get_dx());
-            let params_addr = SegOfs::new(ctx.cpu.regs.get_es(), ctx.cpu.regs.get_bx());
-
-            let cmd = ctx.memory.read_str(cmd_addr.abs());
-            trace!("load_program", func, cmd, params_addr);
-
-            match func {
-                0 => todo!("load+run exe {cmd}"),
-                1 => todo!("load exe {cmd}"),
-                3 => {
-                    // overlay load
-                    #[repr(C)]
-                    #[derive(zerocopy::FromBytes)]
-                    struct Params {
-                        /// segment at which to load overlay
-                        seg: u16,
-                        /// relocation factor to apply to overlay if in .EXE format
-                        relo: u16,
-                    }
-                    let params = ctx.memory.read::<Params>(params_addr.abs());
-                    let load_addr = SegOfs::new(params.seg, 0);
-
-                    let Some(buf) = state().read_file(&cmd) else {
-                        panic!()
-                    };
-                    let header = exe::DOS::parse(&buf).unwrap();
-                    let data = header.image(&buf);
-                    log::info!("load {cmd:?} load_addr={load_addr} size={:x}", data.len());
-                    let image = &mut ctx.memory[load_addr.abs()..][..data.len()];
-                    image.copy_from_slice(data);
-                    log::info!("relocating to {:x}", params.relo);
-                    header.apply_relocations(params.relo, image);
-
-                    ctx.cpu.flags.remove(runtime::Flags::CF); // no error
-                    // on success, no register values are known; match dosbox here
-                    ctx.cpu.regs.set_ax(0);
-                    ctx.cpu.regs.set_dx(0);
-                }
-                _ => panic!("int21 4b invalid func"),
-            }
-        }
-        // Terminate with return code AL (RBIL INT 21/AH=4Ch).
-        0x4c => {
-            let code = ctx.cpu.regs.get_al();
-            trace!("exit", code);
-            crate::flat::exit(code);
-        }
-        // get psp segment
-        0x51 => {
-            trace!("get_psp");
-            ctx.cpu.regs.set_bx(state().psp_segment);
-        }
-        _ => log::error!("TODO: dos int 21h ({func:02x})"),
+        Err(mcb::Error::Bad(code)) => fail(ctx, code),
     }
-    None
+}
+
+/// Free memory (RBIL INT 21/AH=49h): the block at ES; 09h if ES isn't one.
+pub fn free(ctx: &mut Context) {
+    match mcb::free(&mut ctx.memory, ctx.cpu.regs.es) {
+        Ok(()) => ok(ctx),
+        Err(_) => fail(ctx, 9),
+    }
+}
+
+/// Resize memory (RBIL INT 21/AH=4Ah): the block at ES to BX paragraphs, in place; 08h with
+/// BX = the most it can have if the memory after it is in use, 09h if ES isn't a block.
+pub fn resize(ctx: &mut Context) {
+    let paras = ctx.cpu.regs.get_bx();
+    match mcb::resize(&mut ctx.memory, ctx.cpu.regs.es, paras) {
+        Ok(()) => {
+            ok(ctx);
+            // DOSBox leaves AX = the segment; the docs don't say.
+            ctx.cpu.regs.set_ax(ctx.cpu.regs.es);
+        }
+        Err(mcb::Error::TooLarge(max)) => {
+            ctx.cpu.regs.set_bx(max);
+            fail(ctx, 8);
+        }
+        Err(mcb::Error::Bad(_)) => fail(ctx, 9),
+    }
+}
+
+/// An MZ file's load image (RBIL INT 21/AH=4Bh, "Format of .EXE file header"): the image's
+/// start and end in the file (the header's paragraphs to the size its page counts give) and
+/// its relocations (offset, segment, in the image). None if the header is damaged.
+struct Mz {
+    image: (usize, usize),
+    relocs: Vec<(u16, u16)>,
+}
+
+fn mz(buf: &[u8]) -> Option<Mz> {
+    let w =
+        |o: usize| -> Option<u16> { Some(u16::from_le_bytes([*buf.get(o)?, *buf.get(o + 1)?])) };
+    let (last, pages, nrel, hdr, rel) = (w(2)?, w(4)?, w(6)?, w(8)?, w(0x18)?);
+    let size = match last {
+        0 => pages as usize * 512,
+        n => (pages as usize).checked_sub(1)? * 512 + n as usize,
+    };
+    let end = size.min(buf.len());
+    let start = hdr as usize * 16;
+    if start > end {
+        return None;
+    }
+    let relocs = (0..nrel as usize)
+        .map(|i| Some((w(rel as usize + i * 4)?, w(rel as usize + i * 4 + 2)?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Mz {
+        image: (start, end),
+        relocs,
+    })
+}
+
+/// Load overlay (RBIL INT 21/AX=4B03h): DS:DX the file, ES:BX the parameter block (WORD the
+/// segment to load at, WORD the relocation factor). An MZ file's load image goes there, its
+/// relocations adjusted by the factor; another file is loaded whole, as it is. A missing file
+/// is 02h; a damaged MZ header, or an image that doesn't fit in memory, 0Bh (invalid
+/// format). On success AX and DX are 0 (DOSBox's; RBIL leaves them undefined).
+pub fn load_overlay(ctx: &mut Context) {
+    let name = ctx
+        .memory
+        .read_str(runtime::SegOfs::new(ctx.cpu.regs.ds, ctx.cpu.regs.get_dx()).abs());
+    let params = runtime::SegOfs::new(ctx.cpu.regs.es, ctx.cpu.regs.get_bx()).abs();
+    let seg = ctx.memory.read::<u16>(params);
+    let relo = ctx.memory.read::<u16>(params + 2);
+    let found = flat::state().files.read_whole(&name);
+    let buf = match found {
+        Some(b) => b,
+        None => {
+            log::warn!("dos: load overlay {name:?}: not found");
+            return fail(ctx, 2);
+        }
+    };
+    let is_mz = buf.starts_with(b"MZ") || buf.starts_with(b"ZM");
+    let (image, relocs) = if is_mz {
+        match mz(&buf) {
+            Some(m) => (&buf[m.image.0..m.image.1], m.relocs),
+            None => {
+                log::warn!("dos: load overlay {name:?}: damaged MZ header");
+                return fail(ctx, 0x0b);
+            }
+        }
+    } else {
+        (&buf[..], vec![])
+    };
+    let at = seg as usize * 16;
+    let Some(dest) = ctx.memory.bytes.get_mut(at..at + image.len()) else {
+        log::warn!(
+            "dos: load overlay {name:?}: {:#x} bytes don't fit at {seg:04x}",
+            image.len()
+        );
+        return fail(ctx, 0x0b);
+    };
+    dest.copy_from_slice(image);
+    for (ofs, rseg) in relocs {
+        let o = at + rseg as usize * 16 + ofs as usize;
+        let Some(word) = ctx.memory.bytes.get_mut(o..o + 2) else {
+            log::warn!(
+                "dos: load overlay {name:?}: relocation {rseg:04x}:{ofs:04x} outside memory"
+            );
+            return fail(ctx, 0x0b);
+        };
+        let v = u16::from_le_bytes([word[0], word[1]]).wrapping_add(relo);
+        word.copy_from_slice(&v.to_le_bytes());
+    }
+    log::info!(
+        "dos: overlay {name:?} ({}) at {seg:04x}, relocated by {relo:04x}",
+        if is_mz { "MZ" } else { "not MZ: as it is" }
+    );
+    ok(ctx);
+    ctx.cpu.regs.set_ax(0);
+    ctx.cpu.regs.set_dx(0);
+}
+
+/// DOS's data in low memory: the swappable data area (RBIL INT 21/AX=5D06h, "Format of DOS 4.0-6
+/// swappable data area": 00h BYTE critical error flag, 01h BYTE InDOS flag, ...), at
+/// 0070:0100h (below the environment and the program). Our DOS calls finish before anything
+/// else runs, so neither flag is ever set.
+pub const SDA: (u16, u16) = (0x0070, 0x0100);
+/// The SDA's size: swapped while in DOS (CX), always swapped (DX).
+pub const SDA_SIZE: (u16, u16) = (0x20, 0x10);
+
+/// Get the InDOS flag's address (RBIL INT 21/AH=34h) -> ES:BX.
+pub fn indos(ctx: &mut Context) {
+    ctx.cpu.regs.es = SDA.0;
+    ctx.cpu.regs.set_bx(SDA.1 + 1);
+}
+
+/// Int 21h 5Dh, the network/SDA functions: 06h, get the swappable data area's address (RBIL
+/// INT 21/AX=5D06h): DS:SI, CX the size swapped while in DOS, DX the size always swapped.
+/// The others (server calls, SHARE, network printing, the DOS 4 SDA list) aren't provided:
+/// AX = 01h, invalid function, CF set, logged.
+pub fn sda(ctx: &mut Context) {
+    match ctx.cpu.regs.get_al() {
+        0x06 => {
+            ctx.cpu.regs.ds = SDA.0;
+            ctx.cpu.regs.set_si(SDA.1);
+            ctx.cpu.regs.set_cx(SDA_SIZE.0);
+            ctx.cpu.regs.set_dx(SDA_SIZE.1);
+            ok(ctx);
+        }
+        al => {
+            flat::info_once(format!(
+                "int 21h 5d{al:02x}h: network/SHARE function not provided (AX = 01h, CF set)"
+            ));
+            fail(ctx, 1);
+        }
+    }
+}
+
+/// Get the disk transfer area (RBIL INT 21/AH=2Fh) -> ES:BX, as 1Ah set it (the PSP's 80h at
+/// first).
+pub fn get_dta(ctx: &mut Context) {
+    let (seg, ofs) = state().dta;
+    ctx.cpu.regs.es = seg;
+    ctx.cpu.regs.set_bx(ofs);
+}
+
+/// Terminate and stay resident (RBIL INT 21/AH=31h): AL the return code, DX the paragraphs to
+/// keep. The program's run ends (`start` returns) with its memory as it is, so whoever
+/// embeds it can call into what stayed resident (sbaitso's SBTALKER); nothing else runs after
+/// it. (DOS would return to its parent through vector 22h; there is no parent here.)
+pub fn tsr(ctx: &mut Context) -> runtime::Cont {
+    flat::info_once(format!(
+        "int 21h 31h: terminate and stay resident (code {}, {:#x} paragraphs): the run ends, memory kept",
+        ctx.cpu.regs.get_al(),
+        ctx.cpu.regs.get_dx()
+    ));
+    crate::exit(ctx)
 }

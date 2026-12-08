@@ -12,12 +12,37 @@ pub struct Files {
     pub search: Vec<host::fs::DirEntry>,
     /// The host directory that is C:\ (the host's current directory; unit tests use their own).
     pub root: std::path::PathBuf,
+    /// The program's files supplied by whoever embeds it (crate::set_read_file: a page or a
+    /// program crate that carries them), by name; when set, they are all the files there are,
+    /// read-only: a missing one is 02h, opening one to write or create 05h (access denied, as
+    /// on a read-only medium; logged).
+    pub provider: Option<Provider>,
 }
 
+pub type Provider = Box<dyn FnMut(&str) -> Option<Vec<u8>>>;
+
 pub struct Handle {
-    file: host::fs::File,
+    file: Backing,
     pub name: String,
 }
+
+/// A handle's file: the host's, or one the provider supplied (in memory, read-only).
+enum Backing {
+    Host(host::fs::File),
+    Mem(std::io::Cursor<Vec<u8>>),
+}
+
+impl Backing {
+    fn rw(&mut self) -> &mut dyn ReadSeek {
+        match self {
+            Backing::Host(f) => f,
+            Backing::Mem(c) => c,
+        }
+    }
+}
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
 
 pub const STDIN: u16 = 0;
 pub const STDOUT: u16 = 1;
@@ -32,7 +57,21 @@ impl Files {
             cwd: String::new(),
             search: Vec::new(),
             root: std::path::PathBuf::from("."),
+            provider: None,
         }
+    }
+
+    /// A whole file by DOS name (the provider's when there is one, else the host's): None if
+    /// there is no such file.
+    pub fn read_whole(&mut self, path: &str) -> Option<Vec<u8>> {
+        if let Some(p) = self.provider.as_mut() {
+            return p(path);
+        }
+        let host = self.host_path(path);
+        if host::fs::is_dir(&host) {
+            return None;
+        }
+        host::fs::read(&host).ok()
     }
 
     /// A DOS path relative to the host's current directory (C:\), as DOS components.
@@ -101,6 +140,22 @@ impl Files {
     /// Open (mode: 0 read, 1 write, 2 both) or create (truncating) a file: the handle, or a
     /// DOS error code.
     pub fn open(&mut self, path: &str, mode: u8, create: bool) -> Result<u16, u16> {
+        if let Some(p) = self.provider.as_mut() {
+            let Some(data) = p(path) else {
+                log::info!("dos: open {path:?}: not among the supplied files");
+                return Err(2);
+            };
+            if create || mode & 3 != 0 {
+                log::warn!("dos: open {path:?} for writing: the supplied files are read-only");
+                return Err(5);
+            }
+            let h = self.add(Handle {
+                file: Backing::Mem(std::io::Cursor::new(data)),
+                name: path.to_string(),
+            });
+            log::info!("dos: open {path:?} (supplied) -> {h}");
+            return Ok(h);
+        }
         let host_path = self.host_path(path);
         // A directory (or an empty name, which is the current one) isn't a file.
         if path.trim().is_empty() || host::fs::is_dir(&host_path) {
@@ -119,7 +174,7 @@ impl Files {
         match opts.open(&host_path) {
             Ok(file) => {
                 let h = self.add(Handle {
-                    file,
+                    file: Backing::Host(file),
                     name: path.to_string(),
                 });
                 log::info!("dos: open {path:?} ({}) -> {h}", host_path.display());
@@ -162,7 +217,7 @@ impl Handle {
     pub fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut total = 0;
         while total < buf.len() {
-            let n = self.file.read(&mut buf[total..])?;
+            let n = self.file.rw().read(&mut buf[total..])?;
             if n == 0 {
                 break;
             }
@@ -172,13 +227,16 @@ impl Handle {
     }
 
     pub fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let Backing::Host(file) = &mut self.file else {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        };
         if buf.is_empty() {
             // DOS: writing 0 bytes truncates at the current position.
-            let pos = self.file.stream_position()?;
-            self.file.set_len(pos)?;
+            let pos = file.stream_position()?;
+            file.set_len(pos)?;
             return Ok(0);
         }
-        self.file.write_all(buf)?;
+        file.write_all(buf)?;
         Ok(buf.len())
     }
 
@@ -188,13 +246,14 @@ impl Handle {
             1 => SeekFrom::Current(offset as i64),
             _ => SeekFrom::End(offset as i64),
         };
-        self.file.seek(pos)
+        self.file.rw().seek(pos)
     }
 
     pub fn len(&mut self) -> std::io::Result<u64> {
-        let pos = self.file.stream_position()?;
-        let len = self.file.seek(SeekFrom::End(0))?;
-        self.file.seek(SeekFrom::Start(pos))?;
+        let f = self.file.rw();
+        let pos = f.stream_position()?;
+        let len = f.seek(SeekFrom::End(0))?;
+        f.seek(SeekFrom::Start(pos))?;
         Ok(len)
     }
 }

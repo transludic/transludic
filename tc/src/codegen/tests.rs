@@ -180,7 +180,7 @@ fn gen16_dos(bytes: &[u8]) -> String {
         module: Module::DOS(crate::DOSModule::default()),
         ..Default::default()
     };
-    let cg = CodeGen::new(&state, false, false, false);
+    let mut cg = CodeGen::new(&state, false, false, false);
     let iced =
         iced_x86::Decoder::with_ip(16, bytes, 0x100, iced_x86::DecoderOptions::NONE).decode();
     assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
@@ -327,4 +327,61 @@ fn fnstsw_top_with_static_stack() {
     );
     // Dynamic stack: the runtime's status word, which includes TOP.
     assert!(gen32_fpu(&[0xdf, 0xe0], None).contains("ctx.cpu.fpu.status()"));
+}
+
+/// The text tc generates for the instruction in `bytes`, decoded as 16-bit real-mode code at
+/// 0823:0100h in a DOS (MZ/COM) module.
+fn gen16(bytes: &[u8]) -> String {
+    let state = State {
+        module: Module::DOS(crate::DOSModule {
+            is_com: true,
+            psp_segment: 0x813,
+            load_segment: 0x823,
+            stack_segment: 0x823,
+            stack_pointer: 0xfffe,
+            entry_point: 0x100,
+            code_memory: 0..0x10000,
+        }),
+        ..Default::default()
+    };
+    let mut cg = CodeGen::new(&state, false, false, false);
+    let iced =
+        iced_x86::Decoder::with_ip(16, bytes, 0x100, iced_x86::DecoderOptions::NONE).decode();
+    assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
+    let instr = Instr {
+        ip: state.module.local_addr(0x100),
+        iced,
+        hint: None,
+    };
+    cg.gen_instr(&instr).unwrap();
+    cg.buf.split_once('\n').unwrap().1.trim().to_string()
+}
+
+/// Port I/O in real-mode code: byte forms call dos::in_/out, word forms (`in ax,dx`, `out
+/// dx,ax`, `out 40h,ax`) dos::in16/out16 (each takes and returns the whole word; a byte call
+/// would not compile).
+#[test]
+fn real_mode_port_io_sizes() {
+    let in8 = gen16(&[0xec]); // in al,dx
+    assert!(
+        in8.contains("dos::in_(ctx, ") && !in8.contains("in16"),
+        "{in8}"
+    );
+    let in16 = gen16(&[0xed]); // in ax,dx
+    assert!(in16.contains("dos::in16(ctx, "), "{in16}");
+    assert!(in16.contains("set_ax(input)"), "{in16}");
+    let out8 = gen16(&[0xee]); // out dx,al
+    assert!(
+        out8.starts_with("dos::out(ctx, ") && out8.contains("get_al()"),
+        "{out8}"
+    );
+    let out16 = gen16(&[0xef]); // out dx,ax
+    assert!(
+        out16.starts_with("dos::out16(ctx, ") && out16.contains("get_ax()"),
+        "{out16}"
+    );
+    let out16i = gen16(&[0xe7, 0x40]); // out 40h,ax
+    assert_eq!(out16i, "dos::out16(ctx, 0x40u16, ctx.cpu.regs.get_ax());");
+    let in8i = gen16(&[0xe4, 0x60]); // in al,60h
+    assert!(in8i.contains("dos::in_(ctx, 0x60"), "{in8i}");
 }

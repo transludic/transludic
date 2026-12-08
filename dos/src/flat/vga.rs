@@ -20,9 +20,11 @@ pub const VESA_MODES: [(u16, u32, u32); 4] = [
     (0x105, 1024, 768),
 ];
 
-/// Whether the guest memory has room for the framebuffer (else there is no VBE).
-pub fn vesa_available() -> bool {
-    runtime::guest_size() as u64 >= (LFB_BASE + VRAM) as u64 + 0x10_0000
+/// Whether the guest memory (`mem_len` bytes: a real-mode program's is 1 MB) has room for
+/// the framebuffer (else there is no VBE).
+pub fn vesa_available(mem_len: usize) -> bool {
+    let guest = (runtime::guest_size() as u64).min(mem_len as u64);
+    guest >= (LFB_BASE + VRAM) as u64 + 0x10_0000
 }
 
 /// A VBE mode in use.
