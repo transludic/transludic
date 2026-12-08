@@ -42,9 +42,10 @@ void main() {
     gl_Position = u_mvp * a_pos;
     v_uv = a_uv;
     v_color = a_color;
-    // The fog coordinate: eye-space distance as |z_eye| (Mesa: ffvertex_prog.c build_fog,
-    // EYE_PLANE_ABSOLUTE).
-    v_fogc = abs(dot(u_fog[0], a_pos));
+    // The fog coordinate: eye-space z, interpolated signed and made |z_eye| per fragment
+    // (Mesa: ffvertex_prog.c build_fog, EYE_PLANE_ABSOLUTE): abs per vertex over-fogs a
+    // primitive that straddles the eye plane (piglit gl-1.0-fog-linear-floor, Mesa #15407).
+    v_fogc = dot(u_fog[0], a_pos);
 }";
 
 const FRAGMENT: &str = "#version 300 es
@@ -64,7 +65,7 @@ void main() {
     // Fog blends the colour, not alpha, before the alpha test (GL 1.1 spec 3.9, 4.1).
     int fog_mode = int(u_fog[1].x);
     if (fog_mode != 0) {
-        float z = v_fogc, f = 1.0;
+        float z = abs(v_fogc), f = 1.0;
         if (fog_mode == 1) f = (u_fog[1].y - z) * u_fog[1].z;
         else if (fog_mode == 2) f = exp(-u_fog[1].w * z);
         else f = exp(-(u_fog[1].w * z) * (u_fog[1].w * z));
