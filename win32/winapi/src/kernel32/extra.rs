@@ -66,6 +66,41 @@ pub fn IsBadCodePtr(ctx: &mut Context, lpfn: u32) -> bool {
     bad_ptr(ctx, lpfn, 1)
 }
 
+/// IsBadStringPtrA/W: NULL is bad; otherwise the string is read up to its terminator or `max`
+/// characters, and a character outside guest memory makes it bad.
+// Wine: dlls/kernel32/virtual.c IsBadStringPtrA, dlls/kernelbase/memory.c IsBadStringPtrW
+fn bad_string(ctx: &Context, p: u32, max: u32, unit: u32) -> bool {
+    if p == 0 {
+        return true;
+    }
+    let len = ctx.memory.bytes.len();
+    for i in 0..max as usize {
+        let at = (p as usize).saturating_add(i.saturating_mul(unit as usize));
+        if at.saturating_add(unit as usize) > len {
+            return true;
+        }
+        let c = if unit == 2 {
+            ctx.memory.read::<u16>(at as u32) as u32
+        } else {
+            ctx.memory.read::<u8>(at as u32) as u32
+        };
+        if c == 0 {
+            break;
+        }
+    }
+    false
+}
+
+#[win32_derive::dllexport]
+pub fn IsBadStringPtrA(ctx: &mut Context, lpsz: u32, ucchMax: u32) -> bool {
+    bad_string(ctx, lpsz, ucchMax, 1)
+}
+
+#[win32_derive::dllexport]
+pub fn IsBadStringPtrW(ctx: &mut Context, lpsz: u32, ucchMax: u32) -> bool {
+    bad_string(ctx, lpsz, ucchMax, 2)
+}
+
 // ---- console
 
 #[win32_derive::dllexport]
@@ -766,6 +801,27 @@ pub fn DisableThreadLibraryCalls(_ctx: &mut Context, _hLibModule: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::mapped;
+
+    /// Wine's kernel32 tests (virtual.c test_IsBadStringPtr...): NULL is bad, a string in memory
+    /// isn't, whatever `max`; one running off the end of guest memory is.
+    #[test]
+    fn is_bad_string_ptr() {
+        let mut ctx = crate::test_util::context();
+        for (i, u) in "ab\0".encode_utf16().enumerate() {
+            ctx.memory.write::<u16>(0x2000 + 2 * i as u32, u);
+        }
+        assert!(super::IsBadStringPtrW(&mut ctx, 0, 4));
+        assert!(!super::IsBadStringPtrW(&mut ctx, 0x2000, 4));
+        assert!(!super::IsBadStringPtrW(&mut ctx, 0x2000, u32::MAX));
+        assert!(!super::IsBadStringPtrW(&mut ctx, 0x2000, 0));
+        ctx.memory.write::<[u8; 3]>(0x2100, *b"ab\0");
+        assert!(!super::IsBadStringPtrA(&mut ctx, 0x2100, u32::MAX));
+        assert!(super::IsBadStringPtrA(&mut ctx, 0, 1));
+        let end = ctx.memory.bytes.len() as u32 - 2;
+        ctx.memory.write::<u16>(end, 0x41);
+        assert!(super::IsBadStringPtrW(&mut ctx, end, 4));
+        assert!(!super::IsBadStringPtrW(&mut ctx, end, 1));
+    }
 
     fn m(addr: u32, size: u32) -> runtime::Mapping {
         runtime::Mapping {

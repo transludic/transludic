@@ -369,6 +369,12 @@ pub fn inet_addr(ctx: &mut Context, cp: u32) -> u32 {
 pub fn ntohl(_ctx: &mut Context, netlong: u32) -> u32 {
     netlong.swap_bytes()
 }
+/// htonl: the long in network (big-endian) order.
+// Wine: dlls/ws2_32/protocol.c htonl
+#[win32_derive::dllexport]
+pub fn htonl(_ctx: &mut Context, hostlong: u32) -> u32 {
+    hostlong.swap_bytes()
+}
 /// inet_ntoa: the dotted address in one buffer per thread on Windows; one shared buffer here.
 #[win32_derive::dllexport]
 pub fn inet_ntoa(ctx: &mut Context, addr: u32) -> u32 {
@@ -437,6 +443,14 @@ pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> u32 {
 
 #[cfg(test)]
 mod edge_tests {
+    /// htonl and ntohl swap a long's bytes (Wine: dlls/ws2_32/protocol.c).
+    #[test]
+    fn byte_order() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(super::htonl(&mut ctx, 0x1234_5678), 0x7856_3412);
+        assert_eq!(super::ntohl(&mut ctx, 0x7856_3412), 0x1234_5678);
+    }
+
     /// __WSAFDIsSet of an fd_set at the top of the address space: the entries past 4 GB aren't
     /// read (no overflow); one in the set is found.
     #[test]
