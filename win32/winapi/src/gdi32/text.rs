@@ -727,6 +727,30 @@ fn text_extent(
         .unwrap_or_default(),
         false => f.advances(text),
     };
+    let mut advances = advances;
+    let (extra, break_extra, break_rem) = gdi32::lock().dcs.get(hdc).map_or((0, 0, 0), |dc| {
+        (dc.char_extra, dc.break_extra, dc.break_rem)
+    });
+    let break_char = f.tm().break_char as u32;
+    let break_glyph = match indices {
+        true => with_face(hdc, |r, face| {
+            face.map(|face| r.glyph_indices(face, &[break_char], false))
+        })
+        .flatten()
+        .and_then(|g| g.first().copied())
+        .map(u32::from),
+        false => Some(break_char),
+    };
+    justify(
+        &mut advances,
+        |i| text.get(i).copied() == break_glyph,
+        break_extra,
+        break_rem,
+    );
+    // Wine: font.c NtGdiGetTextExtentExW: char_extra after every character.
+    for a in advances.iter_mut() {
+        *a = a.saturating_add(extra);
+    }
     for a in advances {
         x = x.saturating_add(a);
         pos.push(x);
@@ -772,6 +796,62 @@ pub fn GetTextExtentExPointW(
     }
     let text = read_w(&ctx.memory, lpszString, cchString as usize);
     text_extent(ctx, hdc, &text, false, nMaxExtent, lpnFit, lpnDx, lpSize)
+}
+
+/// Each character's advance with the DC's justification added: break_extra for every break
+/// character (tmBreakChar; with glyph indices, its glyph), and one more pixel for each of the
+/// first break_rem of them. Wine: dlls/win32u/font.c get_char_positions,
+/// get_char_positions_indices.
+fn justify(advances: &mut [i32], is_break: impl Fn(usize) -> bool, extra: i32, rem: i32) {
+    if extra == 0 && rem == 0 {
+        return;
+    }
+    let mut rem = rem;
+    for (i, a) in advances.iter_mut().enumerate() {
+        if is_break(i) {
+            *a = a.saturating_add(extra);
+            if rem > 0 {
+                *a = a.saturating_add(1);
+                rem = rem.saturating_sub(1);
+            }
+        }
+    }
+}
+
+// Wine: dlls/gdi32/dc.c SetTextCharacterExtra (the previous value; 0x80000000 for a bad DC)
+#[win32_derive::dllexport]
+pub fn SetTextCharacterExtra(_ctx: &mut Context, hdc: HDC, extra: i32) -> i32 {
+    set_dc_value(hdc, 0x8000_0000, |dc| {
+        std::mem::replace(&mut dc.char_extra, extra) as u32
+    }) as i32
+}
+
+// Wine: dlls/gdi32/dc.c GetTextCharacterExtra (0x80000000 for a bad DC)
+#[win32_derive::dllexport]
+pub fn GetTextCharacterExtra(_ctx: &mut Context, hdc: HDC) -> i32 {
+    set_dc_value(hdc, 0x8000_0000, |dc| dc.char_extra as u32) as i32
+}
+
+// Wine: dlls/win32u/font.c NtGdiSetTextJustification: the extra pixels (MM_TEXT: as given,
+// made positive) over `breaks` break characters, the remainder one pixel each over the first
+// ones; no extra, no breaks. FALSE for a bad DC.
+#[win32_derive::dllexport]
+pub fn SetTextJustification(_ctx: &mut Context, hdc: HDC, extra: i32, count: i32) -> bool {
+    set_dc_value(hdc, 0, |dc| {
+        let extra = extra.saturating_abs();
+        let breaks = if extra == 0 { 0 } else { count };
+        match extra.checked_div(breaks) {
+            Some(each) if breaks != 0 => {
+                dc.break_extra = each;
+                dc.break_rem = extra.saturating_sub(breaks.saturating_mul(each));
+            }
+            _ => {
+                dc.break_extra = 0;
+                dc.break_rem = 0;
+            }
+        }
+        1
+    }) != 0
 }
 
 // Wine: dlls/gdi32/text.c GetTextExtentExPointI, dlls/win32u/font.c NtGdiGetTextExtentExW
@@ -2101,7 +2181,9 @@ pub(crate) fn ext_text_out(
         (x, y) = (dc.pos.x, dc.pos.y);
     }
     let tm = f.tm().clone();
-    let advances = match dx {
+    // Wine: font.c NtGdiExtTextOutW: lpDx's spacing plus char_extra; without it the extents'
+    // (justification and char_extra included).
+    let mut advances: Vec<i32> = match dx {
         Some(dx) if flags & ETO_PDY != 0 => {
             crate::faked::faked!("gdi32", "ExtTextOut ETO_PDY: the vertical offsets ignored");
             dx.chunks(2)
@@ -2109,8 +2191,21 @@ pub(crate) fn ext_text_out(
                 .collect()
         }
         Some(dx) => dx,
-        None => f.advances(text),
+        None => {
+            let mut a = f.advances(text);
+            let break_char = tm.break_char as u32;
+            justify(
+                &mut a,
+                |i| text.get(i).copied() == Some(break_char),
+                dc.break_extra,
+                dc.break_rem,
+            );
+            a
+        }
     };
+    for a in advances.iter_mut() {
+        *a = a.saturating_add(dc.char_extra);
+    }
     let width = advances.iter().fold(0i32, |w, &a| w.saturating_add(a));
     match align & TA_CENTER {
         TA_CENTER => x = x.saturating_sub(width.checked_div(2).unwrap_or(0)),
@@ -4324,5 +4419,63 @@ mod tests {
         };
         assert_eq!(max_width(&mut ctx, 400), max_width(&mut ctx, 700));
         assert!(RemoveFontResourceExA(&mut ctx, STR, 0, 0));
+    }
+
+    /// Wine's gdi32 font.c test_SetTextJustification (MM_TEXT part): breaks share the extra
+    /// pixels, the remainder one each; SetTextCharacterExtra adds after every character;
+    /// GetTextExtentExPointI's justification goes by the break character's glyph; an empty
+    /// string is 0 x 0.
+    #[test]
+    fn text_justification_as_wine() {
+        let mut ctx = context();
+        let hdc = glyph_dc(&mut ctx, "Times New Roman", 20, 0, false);
+        let size = |ctx: &mut Context, s: &[u8]| {
+            guest::write_bytes(&mut ctx.memory, STR, s);
+            assert!(GetTextExtentPoint32A(ctx, hdc, STR, s.len() as i32, OUT));
+            read_ints(&ctx.memory, OUT, 2)
+        };
+        guest::write_bytes(&mut ctx.memory, STR, b"A ");
+        assert_eq!(GetGlyphIndicesA(&mut ctx, hdc, STR, 2, BUF, 0), 2);
+        assert!(SetTextJustification(&mut ctx, hdc, 0, 0));
+        let expect = size(&mut ctx, b" ")[0];
+        assert_eq!(size(&mut ctx, b"   ")[0], 3 * expect);
+        SetTextJustification(&mut ctx, hdc, 4, 1);
+        assert_eq!(size(&mut ctx, b" ")[0], expect + 4);
+        SetTextJustification(&mut ctx, hdc, 9, 2);
+        assert_eq!(size(&mut ctx, b"  ")[0], 2 * expect + 9);
+        SetTextJustification(&mut ctx, hdc, 7, 3);
+        assert_eq!(size(&mut ctx, b"   ")[0], 3 * expect + 7);
+        assert_eq!(SetTextCharacterExtra(&mut ctx, hdc, 2), 0);
+        assert_eq!(size(&mut ctx, b"   ")[0], 3 * (expect + 2) + 7);
+        SetTextJustification(&mut ctx, hdc, 0, 0);
+        assert_eq!(SetTextCharacterExtra(&mut ctx, hdc, 0), 2);
+        guest::write_bytes(&mut ctx.memory, OUT, &[0xd2; 8]);
+        assert!(GetTextExtentPoint32A(&mut ctx, hdc, STR, 0, OUT));
+        assert_eq!(read_ints(&ctx.memory, OUT, 2), [0, 0]);
+        assert!(GetTextExtentExPointI(&mut ctx, hdc, BUF, 2, -1, 0, 0, OUT));
+        let expect_i = read_ints(&ctx.memory, OUT, 1)[0];
+        SetTextJustification(&mut ctx, hdc, 5, 1);
+        assert!(GetTextExtentExPointI(&mut ctx, hdc, BUF, 2, -1, 0, 0, OUT));
+        assert_eq!(read_ints(&ctx.memory, OUT, 1)[0], expect_i + 5);
+        SetTextJustification(&mut ctx, hdc, 0, 0);
+        let a = size(&mut ctx, b"A")[0];
+        for i in 0..10 {
+            SetTextCharacterExtra(&mut ctx, hdc, i);
+            assert_eq!(size(&mut ctx, b"A")[0], a + i);
+            assert!(GetTextExtentExPointI(&mut ctx, hdc, BUF, 1, -1, 0, 0, OUT));
+            let one = read_ints(&ctx.memory, OUT, 1)[0];
+            SetTextCharacterExtra(&mut ctx, hdc, 0);
+            assert!(GetTextExtentExPointI(&mut ctx, hdc, BUF, 1, -1, 0, 0, OUT));
+            assert_eq!(one, read_ints(&ctx.memory, OUT, 1)[0] + i);
+        }
+        assert_eq!(
+            SetTextCharacterExtra(&mut ctx, HDC::null(), 1),
+            0x8000_0000u32 as i32
+        );
+        assert_eq!(
+            GetTextCharacterExtra(&mut ctx, HDC::null()),
+            0x8000_0000u32 as i32
+        );
+        assert!(!SetTextJustification(&mut ctx, HDC::null(), 1, 1));
     }
 }
