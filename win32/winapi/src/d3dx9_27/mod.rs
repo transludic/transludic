@@ -45,8 +45,8 @@ mod values;
 
 pub use effect::ID3DXEffect;
 pub use math::*;
-pub use surface::*;
 pub use shader::*;
+pub use surface::*;
 pub use texture::*;
 
 use std::{collections::HashMap, sync::Mutex};

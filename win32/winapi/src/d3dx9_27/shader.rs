@@ -4,8 +4,9 @@
 //!
 //! The bytecode walks (comments, END, dcl tokens) read guest memory through guest::bytes and
 //! stop where it ends, where Wine would read on. D3DXAssembleShader is refused: Wine forwards
-//! it to d3dcompiler's D3DAssemble (vkd3d-shader's assembler), and winapi has no assembler
-//! (issue 343).
+//! it to d3dcompiler's D3DAssemble, vkd3d's preprocessor then Wine's own assembler
+//! (dlls/d3dcompiler_43 asmshader.l/.y, asmparser.c, bytecodewriter.c: some 6500 lines), and
+//! winapi has no assembler (issue 343).
 
 use super::preshader::{ConstDesc, parse_ctab_constants};
 use super::*;
@@ -376,7 +377,8 @@ pub(super) fn shader_semantics(
                     .unwrap_or(DECL_COLOR);
                 out.push((usage, reg & 0x7ff));
             } else if (!output && reg_type == INPUT) || (output && reg_type == OUTPUT) {
-                out.push((usage_token & 0x1f, (usage_token & 0xf_0000) >> 16));
+                // D3DSP_DCL_USAGE_MASK 0xf, D3DSP_DCL_USAGEINDEX_MASK 0xf0000 (include/d3d9types.h).
+                out.push((usage_token & 0xf, (usage_token & 0xf_0000) >> 16));
             }
             p = at(p, 3);
         } else if !has_dcl {
@@ -493,7 +495,7 @@ pub fn D3DXGetShaderOutputSemantics(
 fn refuse_assembler(ctx: &mut Context, shader: u32, error_messages: u32) -> u32 {
     faked!(
         "d3dx9",
-        "D3DXAssembleShader: no shader assembler (Wine: d3dcompiler D3DAssemble): D3DXERR_INVALIDDATA, as Wine's answer to a failed assembly"
+        "D3DXAssembleShader: no shader assembler (Wine: d3dcompiler_43 D3DAssemble): D3DXERR_INVALIDDATA, Wine's answer to source it can't assemble"
     );
     for p in [shader, error_messages] {
         if p != 0 {
@@ -506,8 +508,10 @@ fn refuse_assembler(ctx: &mut Context, shader: u32, error_messages: u32) -> u32 
 /// HRESULT (const char *data; UINT data_len; const D3DXMACRO *defines; ID3DXInclude *include;
 /// DWORD flags; ID3DXBuffer **shader; ID3DXBuffer **error_messages)
 ///
-/// Wine forwards to d3dcompiler's D3DAssemble and maps its E_FAIL to D3DXERR_INVALIDDATA;
-/// winapi has no assembler, so every source fails that way, with no shader and no messages.
+/// Wine forwards to d3dcompiler's D3DAssemble, whose assemble_shader answers
+/// D3DXERR_INVALIDDATA (with its parser's messages, if any, in error_messages) for source it
+/// can't assemble; winapi has no assembler, so every source fails that way, with no shader and
+/// no messages.
 // Wine: dlls/d3dx9_36/shader.c D3DXAssembleShader
 #[win32_derive::dllexport]
 #[allow(clippy::too_many_arguments)]
@@ -1253,7 +1257,7 @@ fn set_array(
     })
 }
 
-/// ID3DXConstantTable: 28 methods (IUnknown, ID3DXBuffer, its own), in Wine's vtable order.
+/// ID3DXConstantTable: 27 methods (IUnknown, ID3DXBuffer, its own), in Wine's vtable order.
 pub mod ID3DXConstantTable {
     use super::*;
 
