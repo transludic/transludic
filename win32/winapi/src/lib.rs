@@ -768,11 +768,16 @@ pub(crate) mod test_util {
     /// host, which belongs to the first thread that used it (SDL is single-threaded), where the
     /// other tests' threads would interfere. Headless, as context().
     pub fn in_own_process(test: &str, f: impl FnOnce()) {
+        in_own_process_output(test, f);
+    }
+
+    /// in_own_process, returning the child's output (stdout then stderr; empty in the child).
+    pub fn in_own_process_output(test: &str, f: impl FnOnce()) -> String {
         const VAR: &str = "THESEUS_OWN_PROCESS_TEST";
         let test = test.strip_prefix("winapi::").unwrap_or(test);
         if std::env::var(VAR).as_deref() == Ok(test) {
             f();
-            return;
+            return String::new();
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact", "--test-threads=1", "--nocapture"])
@@ -791,6 +796,7 @@ pub(crate) mod test_util {
             out.status.success() && text.contains("1 passed"),
             "{test}, in its own process:\n{text}"
         );
+        text
     }
 
     /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller
